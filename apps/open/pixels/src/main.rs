@@ -408,7 +408,10 @@ impl Editor {
         let Some(i) = at.place_at(x, y) else { return false };
         self.keep();
         self.stroke = Some((!self.grid.0[i], None, (x, y)));
-        self.put(i);
+        // a dot drawn is felt (pixels.js `put`)
+        if self.put(i) {
+            fp::feel::haptic("tick");
+        }
         true
     }
 
@@ -427,6 +430,10 @@ impl Editor {
         if let Some(stroke) = self.stroke.as_mut() {
             stroke.2 = (x, y);
         }
+        // one tick for the dots of this step (the reference's one a dot is held to the gap)
+        if changed {
+            fp::feel::haptic("tick");
+        }
         changed
     }
 
@@ -441,6 +448,7 @@ impl Editor {
 
     fn undo(&mut self) {
         if let Some(g) = self.history.pop() {
+            fp::feel::haptic("tick");
             self.grid = g;
             self.settle();
         }
@@ -448,6 +456,7 @@ impl Editor {
 
     fn clear(&mut self) {
         if self.grid.any() {
+            fp::feel::haptic("commit");
             self.keep();
             self.grid = Grid([false; N * N]);
             self.settle();
@@ -455,6 +464,7 @@ impl Editor {
     }
 
     fn system(&mut self) {
+        fp::feel::haptic("tick");
         self.keep();
         self.grid = Grid::of(&self.system);
         self.settle();
@@ -477,9 +487,15 @@ impl Editor {
                     }
                 }
             }
+            let came = due > a.rings;
             a.rings = a.rings.max(due);
             if a.rings >= RINGS {
                 self.arriving = None;
+                // the agent's picture has arrived
+                fp::feel::haptic("success");
+            } else if came {
+                // a ring of it
+                fp::feel::haptic("tick");
             }
         }
         for m in self.shown.iter_mut() {
@@ -492,6 +508,16 @@ impl Editor {
                 m.advance(now, &spring::SNAP, 0.002);
             }
         }
+    }
+}
+
+/// What a key is felt as on touch-down (fp-button's press): Create (accent), the agent's key
+/// (square, accent), Back (square), Use (strong) and Mirror while it is on (strong).
+fn key_feel(hit: Hit, mirror: bool) -> Option<&'static str> {
+    match hit {
+        Hit::Create | Hit::Go | Hit::Back | Hit::Use => Some("press"),
+        Hit::Mirror if mirror => Some("press"),
+        _ => None,
     }
 }
 
@@ -790,7 +816,10 @@ impl Icons {
             Hit::System => self.editor.as_mut().map_or((), |e| e.system()),
             Hit::Undo => self.editor.as_mut().map_or((), |e| e.undo()),
             Hit::Clear => self.editor.as_mut().map_or((), |e| e.clear()),
-            Hit::Mirror => self.editor.as_mut().map_or((), |e| e.mirror = !e.mirror),
+            Hit::Mirror => self.editor.as_mut().map_or((), |e| {
+                fp::feel::haptic("tick");
+                e.mirror = !e.mirror
+            }),
             Hit::Use => self.use_picture(),
             Hit::Field => self.typing = Some(field),
             Hit::FieldClear => {
@@ -877,6 +906,8 @@ impl Icons {
             self.notice = Some(Notice { heading: app.name, message: "has no room for another picture", until: Instant::now() + Duration::from_millis(2000) });
             return;
         }
+        // a picture given to an application
+        fp::feel::haptic("success");
         self.notice = Some(Notice { heading: app.name, message: if same { "has the system’s picture" } else { "has your picture" }, until: Instant::now() + Duration::from_millis(2000) });
         self.close();
     }
@@ -946,6 +977,13 @@ impl Icons {
                     }
                 }
                 self.pressed = self.hit(x, y).filter(|h| self.enabled(*h));
+                // the strong, accent and square keys are felt as they go down
+                if let Some(hit) = self.pressed {
+                    let mirror = self.editor.as_ref().is_some_and(|e| e.mirror);
+                    if let Some(feel) = key_feel(hit, mirror) {
+                        fp::feel::haptic(feel);
+                    }
+                }
                 self.pressed.is_some()
             }
             device::TOUCH_MOVE => {
@@ -1003,6 +1041,10 @@ impl Icons {
                     if let Some((_, _, _, true, _)) = down {
                         let travel = self.sheet_grid().1;
                         if self.sheet.value + project(speed, gesture::DECELERATION_FAST) > travel * gesture::DISMISS_FRACTION {
+                            // a sheet flicked away is felt (sheet.js)
+                            if speed.abs() > gesture::FLICK_VELOCITY {
+                                fp::feel::haptic("commit");
+                            }
                             self.hide_sheet(speed);
                         } else {
                             self.sheet.to(0.0, true, speed, Instant::now());
@@ -1019,6 +1061,8 @@ impl Icons {
                         let push = &fp::interactions::push::DISMISS;
                         let k = (self.slide.value + project(speed, gesture::DECELERATION_FAST)) / W;
                         if k > *push {
+                            // let go far enough: the builder goes (pane.js)
+                            fp::feel::haptic("tick");
                             self.close_at(speed);
                         } else {
                             self.slide.to(0.0, true, speed, Instant::now());
@@ -1184,7 +1228,8 @@ impl Icons {
         // grained key keeps its surface when pressed, so it shows the press by its travel
         let travel = if pressed { fp::tokens::press::TRAVEL } else { 0.0 };
         parts::key_plate(cv, fp::bounds(kx + travel, ky + travel, kw - 2.0 * travel, kh - 2.0 * travel), Tone::Accent, pressed);
-        let glyph = size::ICON_SM;
+        // pressed, its icon shrinks with it round the same middle (parts::key)
+        let glyph = size::ICON_SM * (kh - 2.0 * travel) / kh;
         if loading {
             let turn = Instant::now().duration_since(*started()).as_secs_f32() * 1000.0 / SPIN_MS;
             spinner(cv, kx + kw / 2.0, ky + kh / 2.0, glyph, turn.fract(), bx.on_accent, bx.accent);
@@ -1583,6 +1628,40 @@ mod tests {
         assert_eq!(icons.hit(180.0, 747.0), Some(Hit::Create));
         // the list ends 24 under its last row
         assert_eq!(icons.content(), 16.0 + 8.0 + 7.0 * 64.0 + 6.0 * 4.0 + 24.0);
+    }
+
+    /// pixels.js: a dot drawn ticks, Clear commits, Undo ticks; Create (accent) presses as it
+    /// goes down, a row of the list does not.
+    #[test]
+    fn a_dot_drawn_ticks_clear_commits_and_create_presses_on_touch_down() {
+        let _look = wearing();
+        wear(settings_from(&[]));
+        use violet::faceplate::feel;
+        let mut icons = Icons::new();
+        icons.apps = applications_with(catalog(), &[]);
+        feel::record(true);
+        icons.touch(device::TOUCH_DOWN, fp::px(180.0), fp::px(747.0));
+        assert_eq!(icons.pressed, Some(Hit::Create), "pressed on the frame it goes down");
+        assert_eq!(feel::take(), ["press"]);
+        icons.touch(device::TOUCH_UP, fp::px(180.0), fp::px(747.0));
+        assert!(icons.editor.is_some(), "the builder comes");
+        feel::take();
+        let at = Builder::at();
+        let e = icons.editor.as_mut().unwrap();
+        let (x, y) = (at.left + BOARD_PAD + 1.0, BOARD_Y + BOARD_PAD + 1.0);
+        assert!(e.begin(&at, x, y));
+        assert_eq!(feel::take(), ["tick"]);
+        e.follow(&at, x + 3.0 * at.place(), y);
+        assert_eq!(feel::take(), ["tick"], "one tick for the dots of one step");
+        e.end();
+        e.clear();
+        assert_eq!(feel::take(), ["commit"]);
+        e.undo();
+        assert_eq!(feel::take(), ["tick"]);
+        assert_eq!(key_feel(Hit::Row(0), false), None);
+        assert_eq!(key_feel(Hit::Mirror, false), None);
+        assert_eq!(key_feel(Hit::Mirror, true), Some("press"));
+        feel::record(false);
     }
 
     #[test]

@@ -153,6 +153,15 @@ pub const POWER_SUSPEND_AUTO: u32 = 0x800;
 // GET POWER_ACCEL: live accelerometer reading in phone frame (value: state,
 // arg: chip kind << 8 | chip id, data words 0..4: seq, x_um_s2, y_um_s2, z_um_s2).
 pub const POWER_ACCEL: u32 = 0x900;
+// EXECUTE POWER_HAPTIC|n: play n steps (at most 8) on the vibration motor,
+// little-endian u16 ms in data (on, off, on ...), replacing any pattern still
+// playing; n = 0 only asks for the motor's state. The reply is a reading of
+// the power key, as GET POWER_KEY's (the Open Runtime's haptic request stands
+// in for its key question on Power's lane, runtime/open/haptic.rs), with the
+// motor's report in data and tail (services/power/motor.rs `Survey::report`:
+// b"VIB1", state 1 ready / 2 no motor / 3 write failed, then the bytes read).
+// GET POWER_HAPTIC: the same report, the value 0.
+pub const POWER_HAPTIC: u32 = 0xa00;
 pub const POWER_INFO_SENSOR: u32 = 1;
 pub const POWER_INFO_SENSOR_FAILED: u32 = 2;
 pub const POWER_INFO_DVFS: u32 = 4;

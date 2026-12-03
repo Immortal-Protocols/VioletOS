@@ -210,7 +210,14 @@ fn block_key(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, wo
     let travel = if pressed { tokens::press::TRAVEL } else { 0.0 };
     // the system's plate: the accent key lit from its corner and grained (round 25, `accentKey`)
     parts::key_plate(cv, fp::bounds(x + travel, y + travel, w - 2.0 * travel, h - 2.0 * travel), tone, pressed);
-    let (style, side, gap, pad) = (look.key_text(), size::ICON_LG, space::S8, space::S24);
+    // what the key is (split or not) is decided at rest; pressed, its word and icon are drawn
+    // `k` the size round the key's middle (parts::key; the owner, 3 December)
+    let split = look.is("keys", "split") && w > 2.0 * h;
+    let k = (h - 2.0 * travel) / h;
+    let (x, y, w, h) = (x + w * (1.0 - k) / 2.0, y + h * (1.0 - k) / 2.0, w * k, h * k);
+    let base = look.key_text();
+    let style = fp::Style { size: base.size * k, line: base.line * k, ..base };
+    let (side, gap, pad) = (size::ICON_LG * k, space::S8 * k, space::S24 * k);
     let mid = y + (h - side) / 2.0;
     let top = y + (h - style.line) / 2.0;
     let Some(name) = glyph else {
@@ -222,7 +229,7 @@ fn block_key(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, wo
         return;
     }
     let text_w = f.width(style, word);
-    if look.is("keys", "split") && w > 2.0 * h {
+    if split {
         let small = side * look.key_icon_scale;
         f.label(cv, style, word, x + pad, top, ink);
         fp::icon(cv, name, x + w - pad - side + (side - small) / 2.0, y + (h - small) / 2.0, small, ink);
@@ -288,6 +295,14 @@ fn veil(cv: &mut Canvas, area: Rect, tone: Color, share: f32) {
 enum Field {
     Search,
     Address,
+}
+
+/// What a key is felt as on touch-down (fp-button's press): Add an app and Hand to the agent
+/// (accent), Ask the agent (strong) and the bin beside it (accent), the page's Back (square),
+/// Get (strong) and its agent's key (square). A row's own key is not a strong key: its fetch
+/// is felt instead.
+fn key_feel(target: Target) -> Option<&'static str> {
+    matches!(target, Target::Add | Target::SheetKey | Target::Ask | Target::Dismiss | Target::PageBack | Target::PageGet | Target::PageAsk).then_some("press")
 }
 
 /// What a finger came down on.
@@ -452,6 +467,10 @@ impl Store {
     /// arrive under a name of its own.)
     fn arrivals(&mut self) {
         let here: Vec<String> = self.entries.iter().filter(|e| e.installed && self.asked.contains(&e.key)).map(|e| e.key.clone()).collect();
+        // an application installed (store.js: as its bar is full)
+        if !here.is_empty() {
+            fp::feel::haptic("success");
+        }
         for id in here {
             self.asked.remove(&id);
             self.fetching.remove(&id);
@@ -709,6 +728,8 @@ impl Store {
             return;
         }
         self.fetching.insert(entry.key.clone(), Instant::now());
+        // a fetch begins (store.js `fetch`)
+        fp::feel::haptic("press");
         if self.ask(&format!("Find or build the {} application for this phone", entry.title)) {
             self.asked.insert(entry.key.clone());
         } else {
@@ -805,6 +826,8 @@ impl Store {
             }
             Target::Add => self.show_sheet(),
             Target::Build => {
+                // handing words to the agent (the system's offer bar)
+                fp::feel::haptic("press");
                 let request = format!("Build {}", self.query.trim());
                 self.ask(&request);
             }
@@ -826,6 +849,8 @@ impl Store {
             }
             Target::Kind(i) => {
                 if i != self.kind {
+                    // a choice in the segmented control
+                    fp::feel::haptic("tick");
                     self.kind = i;
                     let velocity = self.thumb.velocity;
                     self.thumb.to(i as f32, velocity);
@@ -903,6 +928,10 @@ impl Store {
                 };
                 if busy {
                     self.pressed = None;
+                }
+                // the strong, accent and square keys are felt as they go down (fp-button)
+                if let Some(feel) = self.pressed.and_then(key_feel) {
+                    fp::feel::haptic(feel);
                 }
                 // a list still moving is caught where it is: that touch presses nothing
                 let t_us = fp::scroll::stamp(self.stamp, now);
@@ -1022,6 +1051,8 @@ impl Store {
                     let velocity = down.speed(now, x, y).0;
                     let gone = self.page.as_ref().is_some_and(|p| p.at.value + springs::project(velocity, gesture::DECELERATION_FAST) > W * interactions::push::DISMISS);
                     if gone {
+                        // let go far enough: the page goes (pane.js)
+                        fp::feel::haptic("tick");
                         self.close_page(velocity);
                     } else if let Some(page) = self.page.as_mut() {
                         page.send(0.0, velocity);
@@ -1032,6 +1063,10 @@ impl Store {
                     let velocity = down.speed(now, x, y).1;
                     let travel = self.sheet_travel();
                     if self.sheet.value + springs::project(velocity, gesture::DECELERATION_FAST) > travel * gesture::DISMISS_FRACTION {
+                        // flicked away (sheet.js)
+                        if velocity.abs() > gesture::FLICK_VELOCITY {
+                            fp::feel::haptic("commit");
+                        }
                         self.hide_sheet(velocity);
                     } else {
                         self.sheet.to(0.0, true, velocity, Instant::now());
@@ -1627,6 +1662,26 @@ mod tests {
         assert_eq!(s.results().iter().map(|e| e.title.as_str()).collect::<Vec<_>>(), ["Camera", "Calendar"]);
         s.tap(Target::Clear);
         assert_eq!(s.results().len(), 7, "the kind is kept under a search");
+    }
+
+    /// store.js: Add an app (accent) is felt as it goes down; a kind chosen ticks, once.
+    #[test]
+    fn add_presses_on_touch_down_and_a_new_kind_ticks() {
+        use violet::faceplate::feel;
+        let mut s = store();
+        feel::record(true);
+        let (y, h) = s.add_key();
+        s.touch(device::TOUCH_DOWN, fp::px(180.0), fp::px(y + h / 2.0));
+        assert_eq!(s.pressed, Some(Target::Add), "pressed on the frame it goes down");
+        assert_eq!(feel::take(), ["press"]);
+        s.touch(device::TOUCH_UP, fp::px(180.0), fp::px(y + h / 2.0));
+        assert_eq!(feel::take(), Vec::<&str>::new(), "a sheet coming up is felt by its key alone");
+        s.hide_sheet(0.0);
+        s.tap(Target::Kind(1));
+        s.tap(Target::Kind(1));
+        assert_eq!(feel::take(), ["tick"]);
+        assert_eq!(key_feel(Target::RowKey(0)), None);
+        feel::record(false);
     }
 
     #[test]

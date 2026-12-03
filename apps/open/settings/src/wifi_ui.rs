@@ -359,7 +359,10 @@ fn connect(c: &mut Canvas, f: &Typography, r: Rect, v: &View, ready: bool) {
         if let Some(fill) = fill {
             fp::plate(c, fp::bounds(x + travel, y + travel, w - 2.0 * travel, h - 2.0 * travel), fill);
         }
-        let style = fp::look().key_text();
+        // pressed, the word shrinks with the plate round its middle (parts::key)
+        let k = (h - 2.0 * travel) / h;
+        let base = fp::look().key_text();
+        let style = fp::Style { size: base.size * k, line: base.line * k, ..base };
         f.label_mid(c, style, "Connect", x, x + w, y + (h - style.line) / 2.0, ink);
     }
 }

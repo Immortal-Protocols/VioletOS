@@ -452,6 +452,8 @@ impl Recorder {
         self.paused = false;
         self.finishing = false;
         self.page = Page::Live;
+        // recording begins
+        fp::feel::haptic("commit");
         match self.simulated {
             Some(limit) => {
                 let columns = library::voice_peaks(&library::voice(600., id as u32));
@@ -472,6 +474,8 @@ impl Recorder {
                 self.book.clips.insert(0, clip);
                 self.book.next = id + 1;
                 self.save();
+                // a recording kept
+                fp::feel::haptic("success");
                 if interrupted {
                     self.say("Recording interrupted", "What was heard is kept")
                 } else {
@@ -1127,6 +1131,8 @@ impl Recorder {
         let r = &mut self.book.clips[self.index];
         if r.speed != speed {
             r.speed = speed;
+            // a step of the slider: a firmer one at either end (slider.js)
+            fp::feel::haptic(if speed <= 0.5 || speed >= 2.0 { "commit" } else { "tick" });
             let playing = self.player.take().is_some();
             if playing {
                 self.play()
@@ -1134,10 +1140,25 @@ impl Recorder {
         }
     }
 
+    /// What a key is felt as on touch-down: Record (accent), Finish, More, Trim and the strong
+    /// keys of a sheet (strong), Back (square); the others give nothing.
+    fn key_feel(&self, hit: Hit) -> Option<&'static str> {
+        let strong = match hit {
+            Hit::Record | Hit::Finish | Hit::More | Hit::ApplyTrim | Hit::Back => true,
+            Hit::Part(n) => matches!(self.sheet_parts().get(n), Some(Part::Key { tone: Tone::Strong | Tone::Accent, .. })),
+            _ => false,
+        };
+        strong.then_some("press")
+    }
+
     fn touch_down(&mut self, k: &Kit, x: f32, y: f32, device: (i32, i32)) {
         let now = Instant::now();
         let hit = self.hit(k, x, y);
         self.pressed = hit.filter(|h| !matches!(h, Hit::Outside));
+        // the strong, accent and square keys are felt as they go down (fp-button's press)
+        if let Some(feel) = self.pressed.and_then(|h| self.key_feel(h)) {
+            fp::feel::haptic(feel);
+        }
         let drag = if hit == Some(Hit::Undo) { Drag::None } else { self.drag_at(k, x, y) };
         // a bar of the list may be swiped aside: the row under the finger, where it stands now
         let mut target = None;
@@ -1225,6 +1246,10 @@ impl Recorder {
                 if let Some((a, b)) = self.trim {
                     let gap = (RATE * 3 / 10).min(self.pcm.len());
                     let now = if first { (at.min(b.saturating_sub(gap)), b) } else { (a, at.max(a + gap).min(self.pcm.len())) };
+                    // a handle moved is felt (recorder.js; the gap keeps it under 25 a second)
+                    if Some(now) != self.trim {
+                        fp::feel::haptic("tick");
+                    }
                     self.trim = Some(now);
                     self.position = now.0;
                 }
@@ -1257,6 +1282,8 @@ impl Recorder {
                 return;
             }
             Drag::Wave { playing, .. } if down.moved => {
+                // the waveform let go
+                fp::feel::haptic("tick");
                 if playing {
                     self.play()
                 }
@@ -1275,6 +1302,10 @@ impl Recorder {
         }
         let here = self.hit(k, x, y);
         if here == Some(Hit::Outside) && self.hit(k, down.x, down.y) == Some(Hit::Outside) {
+            // "Delete all for good?" must be answered: a touch beside it is a warning (sheet.js)
+            if self.sheet == Sheet::Erase {
+                fp::feel::haptic("warning");
+            }
             self.sheet = if self.sheet == Sheet::Erase { Sheet::Erase } else { Sheet::None };
             return;
         }
@@ -1293,6 +1324,7 @@ impl Recorder {
         }
         match hit {
             Hit::Offer => {
+                fp::feel::haptic("press");
                 let _ = fp::ask_agent(&format!("Find in my recordings: {}", self.search.trim()));
             }
             Hit::Undo => {
@@ -1323,12 +1355,14 @@ impl Recorder {
                 }
             },
             Hit::Recover(index) => {
+                fp::feel::haptic("success");
                 self.book.clips[index].deleted = false;
                 self.save()
             }
             Hit::Erase => self.sheet = Sheet::Erase,
             Hit::Pause => {
                 if !self.finishing {
+                    fp::feel::haptic("commit");
                     self.paused ^= true;
                     if let Some(cap) = &self.capture {
                         cap.pause(self.paused)
@@ -1350,6 +1384,8 @@ impl Recorder {
                 self.sheet = Sheet::Trim
             }
             Hit::Item(n) => {
+                // a choice in the menu
+                fp::feel::haptic("tick");
                 self.sheet = Sheet::None;
                 match n {
                     0 => {
@@ -1377,6 +1413,8 @@ impl Recorder {
             }
             Hit::Part(n) => self.choose(n),
             Hit::Row(n) => {
+                // a switch thrown
+                fp::feel::haptic("commit");
                 let r = &mut self.book.clips[i];
                 if n == 0 { r.skip ^= true } else { r.enhance ^= true }
                 let playing = self.player.take().is_some();
@@ -1424,6 +1462,7 @@ impl Recorder {
                     return;
                 }
                 let Some((a, b)) = self.trim.take() else { return };
+                fp::feel::haptic("success");
                 let mut r = self.book.clips[i].clone();
                 let base = r.start;
                 r.start = base + a;
@@ -1754,6 +1793,32 @@ mod tests {
         assert_eq!(app.list(false), [0, 1]);
         // (where the library cannot be written, as in this test, a notice says so)
         assert!(app.notice.as_ref().is_none_or(|n| n.undo.is_none()));
+    }
+
+    /// recorder.js: Record (accent) is felt as it goes down; a recording begins with a commit;
+    /// a touch beside "Delete all for good?" warns; a switch thrown commits.
+    #[test]
+    fn record_presses_on_touch_down_and_the_sheet_that_must_be_answered_warns() {
+        use violet::faceplate::feel;
+        let (mut app, k) = (app(), Kit::load());
+        feel::record(true);
+        app.touch_down(&k, 180., 750., (fp::px(180.), fp::px(750.)));
+        assert_eq!(app.pressed, Some(Hit::Record), "pressed on the frame it goes down");
+        assert_eq!(feel::take(), ["press"]);
+        assert_eq!(app.key_feel(Hit::Bar(0)), None);
+        assert_eq!(app.key_feel(Hit::Back), Some("press"));
+        app.down = None;
+        app.pressed = None;
+        app.sheet = Sheet::Erase;
+        assert_eq!(app.key_feel(Hit::Part(1)), None, "Delete all is a fault key, not a strong one");
+        app.down = Some(Down { x: 180., y: 20., drag: Drag::None, moved: false });
+        app.touch_up(&k, 180., 20., (fp::px(180.), fp::px(20.)));
+        assert_eq!(app.sheet, Sheet::Erase);
+        assert_eq!(feel::take(), ["warning"]);
+        app.sheet = Sheet::None;
+        app.act(Hit::Row(0));
+        assert_eq!(feel::take(), ["commit"]);
+        feel::record(false);
     }
 
     /// HANDOFF round 17: found by name or by day; "Recently deleted" is not shown while

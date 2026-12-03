@@ -81,11 +81,15 @@ pub fn back_hit(x: f32, y: f32) -> bool {
     x >= BACK.0 - grow && x < BACK.0 + BACK.2 + grow + space::S16 && y >= TOP && y < BACK.1 + BACK.2 + grow
 }
 
-/// A small square key (32) with a 16 px icon: back, close, delete, more.
+/// A small square key (32) with a 16 px icon: back, close, delete, more. Pressed it travels
+/// 2 px per edge (fp-button shape="square" travels as every key does) and its icon shrinks
+/// with it round the same middle (as `key`; the owner, 3 December).
 pub fn square_key(cv: &mut Canvas, x: f32, y: f32, name: &str, pressed: bool) {
     let side = size::CONTROL_SM;
-    super::plate(cv, bounds(x, y, side, side), if pressed { b().key_pressed } else { b().key });
-    icon(cv, name, x + (side - size::ICON_XS) / 2.0, y + (side - size::ICON_XS) / 2.0, size::ICON_XS, b().ink_1);
+    let travel = if pressed { super::tokens::press::TRAVEL } else { 0.0 };
+    super::plate(cv, bounds(x + travel, y + travel, side - 2.0 * travel, side - 2.0 * travel), if pressed { b().key_pressed } else { b().key });
+    let small = size::ICON_XS * (side - 2.0 * travel) / side;
+    icon(cv, name, x + (side - small) / 2.0, y + (side - small) / 2.0, small, b().ink_1);
 }
 
 /// Where the name of a screen stands: on a first screen 16 under the band, on a page 16 under

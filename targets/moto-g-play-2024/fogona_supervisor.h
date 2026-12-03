@@ -131,6 +131,7 @@ static struct device_page fg_low_devices[] = {
     {POWER, 0x01479000u, 0x09013000u, 0},
     {POWER, 0x026e0000u,             0x09001000u, 0}, /* PON write channel */
     {CAMERA, 0x02740000u,            0x0901a000u, 0}, /* PM6125 GPIO1 (APID 0x94): camera_ldo_8m_dvdd */
+    {POWER, 0x027c0000u,             0x0901b000u, 0}, /* PM6125 GPIO9 (APID 0x9c): the vibrator's LDO, written only once verified (services/power/motor.rs) */
     {POWER, 0x03e04000u,             0x09000000u, 0},
     {POWER, 0x0440b000u,             0x09016000u, 0}, /* PS_HOLD */
     {STORAGE, 0x04804000u,           0x0a004000u, 0}, /* UFSHCI */

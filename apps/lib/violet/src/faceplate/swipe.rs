@@ -46,9 +46,14 @@ impl SwipeRow {
         }
         None
     }
-    fn set_full(&mut self, full: bool) {
+    /// The row has left (or come back under the finger); `feel`: a commit as it leaves, a
+    /// tick as it comes back (swipe.js `setFull`).
+    fn set_full(&mut self, full: bool, feel: bool) {
         if self.full != full {
             self.full = full;
+            if feel {
+                super::feel::haptic(if full { "commit" } else { "tick" });
+            }
             self.expansion
                 .to(if full { 1. } else { 0. }, self.expansion.velocity);
         }
@@ -107,6 +112,7 @@ impl SwipeRow {
             dx.abs() > 8.
                 && -raw > Self::rest(r)
                 && (-raw > width - 30. || (x - r.x0) as f32 / SCALE < width * 0.2),
+            true,
         );
         true
     }
@@ -118,6 +124,8 @@ impl SwipeRow {
         let Some((_, r)) = self.row else { return false };
         if self.dragging {
             if self.full {
+                // let go far enough: the row is deleted (swipe.js `remove`)
+                super::feel::haptic("commit");
                 self.deleting = Some(Instant::now());
             } else {
                 let recent = self
@@ -144,10 +152,11 @@ impl SwipeRow {
         }
         if self.offset.value < 0. && r.contains(x, y) {
             if x > r.x1 + ((self.offset.value + layout::SEAM) * SCALE) as i32 {
-                self.set_full(true);
+                self.set_full(true, false);
+                super::feel::haptic("commit");
                 self.deleting = Some(Instant::now());
             } else {
-                self.set_full(false);
+                self.set_full(false, false);
                 self.offset.to(0., 0.);
             }
             return true;
@@ -212,5 +221,35 @@ impl SwipeRow {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::faceplate::feel;
+
+    /// swipe.js: crossing the full-swipe line the row leaves with a commit and comes back
+    /// under the finger with a tick; let go while it has left, it is deleted with a commit.
+    #[test]
+    fn a_row_swiped_far_enough_commits_and_back_ticks() {
+        feel::record(true);
+        let row = Rect::new(24, 400, 696, 532);
+        let mut s = SwipeRow::default();
+        s.begin(Some((0, row)), 680, 460);
+        let mut felt = Vec::new();
+        for x in (100..=680).rev().step_by(40) {
+            s.follow(x, 460);
+            felt.extend(feel::take());
+        }
+        assert_eq!(felt, ["commit"], "the row leaves");
+        s.follow(600, 460);
+        assert_eq!(feel::take(), ["tick"], "and comes back under the finger");
+        s.follow(60, 460);
+        feel::take();
+        assert!(s.release(60, 460));
+        assert_eq!(feel::take(), ["commit"], "let go: deleted");
+        assert!(s.committed() == Some(0));
+        feel::record(false);
     }
 }

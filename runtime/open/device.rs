@@ -285,6 +285,8 @@ struct MotionMeter {
     /// not a slow frame, so the gap across the release is counted from the release.
     release_at: u64,
     still: u64,
+    /// A closing: how far its tile gave way as it landed (0: it went to the middle, no tile).
+    nudge: f32,
 }
 
 impl MotionMeter {
@@ -339,16 +341,29 @@ impl MotionMeter {
             self.draw_max as f64 / 1e6,
         );
         crate::log!(
-            "{what}: longest gap at frame {} of {}, let go at {} after {:.0} ms still, display held {:.1} ms, hand-over {:.1} ms",
+            "{what}: longest gap at frame {} of {}, let go at {} after {:.0} ms still, display held {:.1} ms, hand-over {:.1} ms{}",
             self.gap_at,
             self.frames,
             self.released,
             self.still as f64 / 1e6,
             self.busy_max as f64 / 1e6,
             self.handed as f64 / 1e6,
+            match (what, self.nudge) {
+                ("close", n) if n > 0.0 => alloc::format!(", landed in its tile, which gave {:.1} %", n * 100.0),
+                ("close", _) => String::from(", landed in the middle (no tile)"),
+                _ => String::new(),
+            },
         );
     }
 }
+
+/// Home's tiles, where each stands now (apps/open/home: written whenever something comes in
+/// front of Home; app_motion.rs `Tile::from_home` reads a line).
+const HOME_TILES: &str = "/tmp/.home-tiles";
+/// Sent to Home alone (a lifecycle event) the frame an application lands in its tile: x and y
+/// the tile's middle, `code` how far it gives way in ten-thousandths of its size
+/// (app_motion.rs `nudge`). Home answers it by drawing that tile giving way and coming back.
+const LIFECYCLE_LANDED: i32 = 6;
 
 #[derive(Default)]
 pub struct Shell {
@@ -892,8 +907,16 @@ impl Runtime {
         let owner = app.pid;
         if down && !self.shell.held && y >= H - EDGE {
             if !self.shell.motion.is_some_and(|m| m.owner == owner) {
-                let tile = self.shell.origin.filter(|&(pid, _)| pid == owner).map_or(Tile::fallback(), |(_,t)| t);
-                self.shell.motion = Some(Motion::opened(owner, tile, now));
+                // Into the tile Home shows for it now (its list, written whenever something came
+                // in front of it: after a scroll, a resize in edit mode, for an app opened from
+                // search, the agent or another app); else the tile it was opened from; else the
+                // middle of the glass.
+                let listed = self.fs.with(HOME_TILES, |d| Tile::from_home(core::str::from_utf8(d).unwrap_or(""), |path| self.started_from(i, path))).flatten();
+                let opened_from = self.shell.origin.filter(|&(pid, t)| pid == owner && t.on_glass()).map(|(_, t)| t);
+                let tile = listed.or(opened_from);
+                let mut motion = Motion::opened(owner, tile.unwrap_or(Tile::fallback()), now);
+                motion.at_home = tile.is_some();
+                self.shell.motion = Some(motion);
             }
             self.shell.motion.as_mut().unwrap().grab(x, y, now);
         } else if let Some(m) = self.shell.motion.as_mut().filter(|m| m.owner == owner && m.has_contact()) {
@@ -904,6 +927,8 @@ impl Runtime {
             // that went sideways or down. It reaches the app as it happened, from its start.
             let handed = if down { m.let_go() } else { tap };
             let closing = !down && m.goal == 0.0;
+            // let go short of closing: it goes back (for the meter, as a closing's release is)
+            let back = !down && handed.is_none() && m.went_back();
             let idle = !m.has_contact() && m.p >= 1.0 && m.goal == 1.0;
             if let Some((ox, oy)) = handed {
                 if idle {
@@ -927,6 +952,10 @@ impl Runtime {
                 self.shell.meter.release_at = now;
                 self.shell.meter.handed = sys::now_ns().saturating_sub(t0);
                 return true;
+            }
+            if back {
+                self.shell.meter.released = self.shell.meter.frames;
+                self.shell.meter.release_at = now;
             }
         } else { return false; }
         self.shell.held = down;
@@ -1020,7 +1049,19 @@ impl Runtime {
         motion.painted(now, period);
         if done {
             self.shell.motion = None;
-            self.shell.meter.report(if motion.goal == 0.0 { "close" } else { "open" });
+            if motion.landed() {
+                // The app is in its tile on this frame: felt now (not when the finger let go),
+                // and Home's tile gives way under it (os/shell.js plays `commit` for an
+                // application closing to Home; the owner, 3 December: at the landing).
+                super::haptic::play("commit");
+                self.shell.meter.nudge = if motion.at_home { motion.nudge() } else { 0.0 };
+                if let (true, Some(h)) = (motion.at_home, self.home.filter(|&h| self.apps[h].is_some())) {
+                    let (x, y) = motion.tile.centre();
+                    let code = (motion.nudge() * 10_000.0) as u16;
+                    self.event(h, InputEvent { timestamp_us: now / 1000, kind: EVENT_LIFECYCLE, code, x, y, value: LIFECYCLE_LANDED });
+                }
+            }
+            self.shell.meter.report(if motion.goal == 0.0 { "close" } else if motion.went_back() { "back" } else { "open" });
             self.shell.meter = MotionMeter::default();
             if motion.goal == 0.0 {
                 // Home is in front already when the close was decided by a release: show
@@ -1037,7 +1078,10 @@ impl Runtime {
         let Some(tile) = tile else { return false };
         let pid = self.apps[i].as_ref().unwrap().pid;
         self.shell.origin = Some((pid,tile));
-        self.shell.motion = Some(super::app_motion::Motion::opening(pid,tile,sys::now_ns()));
+        let mut motion = super::app_motion::Motion::opening(pid,tile,sys::now_ns());
+        // (Home's own tile: caught while it opens and swiped home, it lands back in it)
+        motion.at_home = true;
+        self.shell.motion = Some(motion);
         true
     }
 
@@ -1084,7 +1128,9 @@ impl Runtime {
         // sample need not carry a position (QEMU's is 0, 0).
         let (x, y) = if kind == EVENT_TOUCH_UP { self.shell.last_xy } else { (x, y) };
         self.shell.last_xy = (x, y);
-        if let (false, Some((_, sy, t))) = (down, self.shell.down_at) {
+        // (with the band over the app, Display keeps a press held on the band and says so with
+        // EV_HOME; one that reaches here was handed over as the app's, a pull from the top edge)
+        if let (false, Some((_, sy, t)), false) = (down, self.shell.down_at, cfg!(band_over_app)) {
             if sy < 48 && now - t > 1_000_000_000 {
                 self.shell.held = false;
                 self.shell.down_at = None;
@@ -1098,8 +1144,9 @@ impl Runtime {
             }
         }
         self.shell.held = down;
-        // A press that began on the band is the system's (holding it goes Home).
-        if self.shell.in_band {
+        // A press that began on the band is the system's (holding it goes Home). With the band
+        // over the app Display has already decided: one that reaches here is the app's.
+        if self.shell.in_band && !cfg!(band_over_app) {
             return;
         }
         self.event(i, InputEvent { timestamp_us: now / 1000, kind, code: 0, x, y, value: 0 });
@@ -2006,7 +2053,10 @@ impl Runtime {
                         String::from("ok\n")
                     } else {
                         if key == "fp.edgeRows" {
-                            super::trusted_ui::edge_rows_set(value == "three");
+                            super::trusted_ui::edge_rows_set(matches!(value, "ramp" | "three"));
+                        }
+                        if key == "fp.agentDrop" {
+                            super::trusted_ui::drop_top_set(value == "top");
                         }
                         let mut lines: Vec<String> = self.settings_text().lines()
                             .filter(|l| l.split_once('=').map_or(false, |(k, _)| k != key)).map(String::from).collect();
@@ -2177,6 +2227,14 @@ impl Runtime {
                 }
             }
             Some(verb @ ("passcode" | "lock" | "brightness" | "consent" | "notify" | "notifications")) => self.ui_sys(i, verb, line),
+            // the motor, for the app in front (apps/lib/violet/src/haptic.rs)
+            Some("haptic") => match words.next() {
+                Some(kind) if self.foreground == Some(i) || self.home == Some(i) => {
+                    if super::haptic::play(kind) { String::from("ok\n") } else { String::from("error no motor\n") }
+                }
+                Some(_) => String::from("error not in front\n"),
+                None => String::from("error usage: haptic tick|press|commit|success|warning|error\n"),
+            },
             _ => String::from("error unknown command\n"),
         }
     }

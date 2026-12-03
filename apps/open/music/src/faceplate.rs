@@ -155,6 +155,46 @@ struct Down {
     moved: bool,
     last: (f32, f32, Instant),
     speed: (f32, f32),
+    /// Winding: the second under the line when it was last felt, and whether the tape stood
+    /// at one of its ends.
+    wound: (u64, bool),
+}
+
+/// What a key gives as it goes down (fp-button's `pressable`): every strong, accent and square
+/// key "press" (the Generate keys, the play key, the square keys: back, close, the mini
+/// player's, the one that clears the search); a tile, a row, the previous and next keys nothing.
+fn press_feel(hit: Hit) -> Option<&'static str> {
+    match hit {
+        // the accent key and the strong one
+        Hit::Generate | Hit::Play => fp::feel::key_press(true, false),
+        Hit::Back | Hit::Close | Hit::MiniKey | Hit::Clear => fp::feel::key_press(false, true),
+        Hit::Prev | Hit::Next => fp::feel::key_press(false, false),
+        Hit::Search | Hit::Item(_) | Hit::Row(_) | Hit::Mini | Hit::Offer => None,
+    }
+}
+
+/// Winding is felt (os/apps/music.js, interactions.haptics.scrub): every second that passes
+/// under the line a tick, every fifteenth (a long mark) a press, and either end of the tape a
+/// commit, once, as it is reached. `wound` is (the second last felt, at an end); `want` is
+/// where the finger asks for (ms, before it is held to the tape), `length` the tape's.
+fn scrub_feel(wound: &mut (u64, bool), want: f32, length: f32) -> Option<&'static str> {
+    use fp::interactions::haptics::scrub;
+    let at = want <= 0. || want >= length;
+    let second = (want.clamp(0., length) / 1000.) as u64;
+    let mut felt = None;
+    if at != wound.1 {
+        wound.1 = at;
+        if at {
+            felt = Some(scrub::END);
+        }
+    }
+    if second != wound.0 {
+        if !at {
+            felt = felt.or(Some(if second % scrub::LONG as u64 == 0 { scrub::LONG_MARK } else { scrub::SECOND }));
+        }
+        wound.0 = second;
+    }
+    felt
 }
 
 /// The eased sound of one grille and the size every hole has now.
@@ -298,11 +338,13 @@ pub struct Music {
     /// The speed (logical px a second, downward) of the hand that threw the player shut: the
     /// glide it leaves on begins at that speed (round 27, `glide`).
     thrown: f32,
+    /// The volume bar's steps under the finger: a tick at each, a commit at either end.
+    notches: fp::feel::Notches,
 }
 
 impl Music {
     pub fn new() -> Self {
-        Self { native: true, patterns: Vec::new(), k: Kit::load(), scroll: fp::scroll::Scroller::new(1.0, 0.0), stamp: 0, offer: Default::default(), pressed: None, down: None, swing: Motion::at(0.), leaving: None, began: Instant::now(), search: String::new(), typing: false, keys: Keyboard::with_action("search"), on_keys: false, stale: false, kept: Vec::new(), thrown: 0. }
+        Self { native: true, patterns: Vec::new(), k: Kit::load(), scroll: fp::scroll::Scroller::new(1.0, 0.0), stamp: 0, offer: Default::default(), pressed: None, down: None, swing: Motion::at(0.), leaving: None, began: Instant::now(), search: String::new(), typing: false, keys: Keyboard::with_action("search"), on_keys: false, stale: false, kept: Vec::new(), thrown: 0., notches: Default::default() }
     }
 
     /// A screen comes into view: its list starts at its top and nothing is held.
@@ -611,12 +653,20 @@ impl Music {
                 if caught {
                     self.pressed = None;
                 }
+                // a key is felt as it goes down, on the frame it is drawn down
+                if let Some(kind) = self.pressed.and_then(press_feel) {
+                    fp::feel::haptic(kind);
+                }
                 if drag == Drag::Grille && self.leaving.is_none() {
                     self.swing.set(self.swing.value);
                 }
-                self.down = Some(Down { x, y, drag, moved: caught, last: (x, y, now), speed: (0., 0.) });
+                self.down = Some(Down { x, y, drag, moved: caught, last: (x, y, now), speed: (0., 0.), wound: (s.pos_ms / 1000, false) });
                 if drag == Drag::Volume {
-                    asked.push(Action::Volume(Self::volume_at(x)));
+                    // the bar answers where the finger comes down: a step is felt (slider.js onTap)
+                    let level = Self::volume_at(x);
+                    self.notches.start(s.volume.min(15) as f32 / 15.);
+                    self.notches.moved(level as f32 / 15.);
+                    asked.push(Action::Volume(level));
                 }
             }
             TOUCH_MOVE => {
@@ -650,12 +700,17 @@ impl Music {
                         }
                         if down.moved {
                             let length = s.current.map_or(0, |t| t.duration_ms) as f32;
-                            asked.push(Action::Seek((from as f32 - dx / PIXELS_A_SECOND * 1000.).clamp(0., length) as u64));
+                            let want = from as f32 - dx / PIXELS_A_SECOND * 1000.;
+                            if let Some(kind) = scrub_feel(&mut down.wound, want, length) {
+                                fp::feel::haptic(kind);
+                            }
+                            asked.push(Action::Seek(want.clamp(0., length) as u64));
                         }
                     }
                     Drag::Volume => {
                         down.moved = true;
                         let level = Self::volume_at(x);
+                        self.notches.moved(level as f32 / 15.);
                         if level != s.volume {
                             asked.push(Action::Volume(level));
                         }
@@ -695,6 +750,8 @@ impl Music {
                             let rest = self.swing.value + project(vx, gesture::DECELERATION_FAST);
                             if rest.abs() > W / 2. && s.current.is_some() {
                                 let d: isize = if rest < 0. { 1 } else { -1 };
+                                // thrown: felt as it is let go (music.js: haptic('tick'))
+                                fp::feel::haptic("tick");
                                 self.leaving = Some(d);
                                 self.swing.to(-(d as f32) * (W + space::S48), vx);
                             } else {
@@ -704,6 +761,8 @@ impl Music {
                         Drag::Handle => {
                             if y - down.y + project(vy, gesture::DECELERATION_FAST) > H * gesture::DISMISS_FRACTION {
                                 self.thrown = vy.max(0.);
+                                // let go far enough: it goes (os/pane.js: haptic('tick'))
+                                fp::feel::haptic("tick");
                                 asked.push(Action::ClosePlayer);
                             }
                         }
@@ -750,7 +809,11 @@ impl Music {
                     Hit::Prev => Action::Step(-1),
                     Hit::Next => Action::Step(1),
                     // the search found nothing: the agent makes it (os.offer)
-                    Hit::Offer => Action::Ask(format!("Make me a mixtape: {}", self.search.trim())),
+                    Hit::Offer => {
+                        // handing words to the agent (os/shell.js `.os-offer`)
+                        fp::feel::haptic("press");
+                        Action::Ask(format!("Make me a mixtape: {}", self.search.trim()))
+                    }
                     Hit::Generate => Action::Ask(match s.view {
                         View::Playlist(PlaylistKind::Genre(g)) => format!("Make me a mixtape of {g}"),
                         View::Playlist(kind) => format!("Make a new track for the mixtape “{}”", kind.title()),
@@ -1116,16 +1179,24 @@ mod tests {
         Scene { view, tracks, filtered, current, playing: current.is_some(), pos_ms: 0, bands: [0.; BANDS], level: 0., volume: 12 }
     }
 
-    /// handoff/screens/music-shelf.json: three mixtapes, their names, tracks and lengths; in
-    /// Round 23 each stands in its genre.
+    /// The reference's library (os/synth.js `library`): every genre's tapes, the built-in one
+    /// first, then the stand-ins named by a day. handoff/screens/music-shelf.json: Lo-Fi
+    /// Hip-Hop holds Field tape (4 tracks, 5:51) and 2 December (4 tracks, 9:49).
     #[test]
     fn the_shelf_holds_the_mixtapes_of_the_reference() {
         let tracks = library();
         let shown: Vec<_> = tapes::tapes(&tracks).iter().map(|k| (k.genre, k.name.clone(), k.tracks.len(), time(k.length_ms()))).collect();
+        assert_eq!(shown.len(), 31);
+        assert_eq!(&shown[..2], [("Future French House", "2 December".into(), 5, "8:56".into()), ("Future French House", "30 November".into(), 4, "7:27".into())]);
+        let lofi: Vec<_> = shown.iter().filter(|k| k.0 == "Lo-Fi Hip-Hop").cloned().collect();
+        assert_eq!(lofi, [("Lo-Fi Hip-Hop", "Field tape".into(), 4, "5:51".into()), ("Lo-Fi Hip-Hop", "2 December".into(), 4, "9:49".into())]);
+        let built: Vec<_> = shown.iter().filter(|k| !k.1.chars().next().unwrap().is_ascii_digit()).cloned().collect();
         assert_eq!(
-            shown,
-            [("Lo-Fi Hip-Hop", "Field tape".into(), 4, "5:51".into()), ("Synth-Pop", "Night drive".into(), 4, "5:51".into()), ("Cool Jazz", "Workshop".into(), 4, "5:57".into())]
+            built,
+            [("Synth-Pop", "Night drive".into(), 4, "5:51".into()), ("Lo-Fi Hip-Hop", "Field tape".into(), 4, "5:51".into()), ("Cool Jazz", "Workshop".into(), 4, "5:57".into())]
         );
+        // every genre has a tape to open
+        assert!(crate::library::STATIONS.iter().all(|g| shown.iter().any(|k| k.0 == *g)));
         let field: Vec<_> = tracks.iter().filter(|t| tapes::tape_of(t) == "Field tape").map(|t| (t.title.as_str(), time(t.duration_ms))).collect();
         assert_eq!(field, [("Side A", "1:26".into()), ("Grey room", "1:27".into()), ("Line out", "1:30".into()), ("Rotary", "1:29".into())]);
     }
@@ -1153,7 +1224,8 @@ mod tests {
         // a genre's screen: its title on the page, its mixtapes, the key one module high (the
         // title's line at 92 under the back key since round 25: music-tape measures the list at 146)
         assert_eq!(face.list_frame(&scene(&genre, &tracks, &[], None)), (707., None, (146., 703.)));
-        assert_eq!(face.shelf(&scene(&genre, &tracks, &[], None)).items, [(Item::Tape(2), 12., 0., 336., 144.)]);
+        // (Cool Jazz: Workshop, then 2 December; tiles 144 high, 4 apart)
+        assert_eq!(face.shelf(&scene(&genre, &tracks, &[], None)).items, [(Item::Tape(17), 12., 0., 336., 144.), (Item::Tape(18), 12., 148., 336., 144.)]);
         assert_eq!(face.list_frame(&scene(&tape, &tracks, &[0, 1, 2, 3], None)), (724., None, (146., 720.)));
         // with something playing the mini player stands over the key, one seam apart
         assert_eq!(face.list_frame(&scene(&tape, &tracks, &[0, 1, 2, 3], Some(&tracks[2]))), (724., Some(656.), (146., 652.)));
@@ -1203,10 +1275,11 @@ mod tests {
         face.type_key(Key::Go);
         assert!(!face.typing);
         assert_eq!(tap(&mut face, &s, 180, 240), [Action::OpenTape("Cool Jazz".into(), "Workshop".into())]);
+        // (and the tapes with a track whose title has it: Greenhouse, Lighthouse, as the reference finds them)
         face.search = "house".into();
-        assert_eq!(found(&face), ["Future French House", "Latin House", "House"]);
+        assert_eq!(found(&face), ["Future French House", "Latin House", "House", "30 November", "2 December", "30 November", "2 December"]);
         assert_eq!(tap(&mut face, &s, 100, 400), [Action::OpenGenre("House".into())]);
-        face.search = "night".into();
+        face.search = "night drive".into();
         assert_eq!(tap(&mut face, &s, 180, 240), [Action::OpenTape("Synth-Pop".into(), "Night drive".into())]);
         face.search = "zzz".into();
         assert!(found(&face).is_empty() && tap(&mut face, &s, 180, 240).is_empty());
@@ -1222,8 +1295,8 @@ mod tests {
         assert_eq!(tap(&mut face, &s, 180, 200), [Action::OpenTape("Cool Jazz".into(), "Workshop".into())]);
         assert_eq!(tap(&mut face, &s, 28, 60), [Action::Back]);
         assert_eq!(tap(&mut face, &s, 180, 750), [Action::Ask("Make me a mixtape of Cool Jazz".into())]);
-        // a genre with no tape: one line, nothing to touch
-        let empty = View::Playlist(PlaylistKind::Genre("House".into()));
+        // a genre with no tape (one of Locomo's that is not one of the eighteen): one line, nothing to touch
+        let empty = View::Playlist(PlaylistKind::Genre("Polka".into()));
         assert_eq!(tap(&mut face, &scene(&empty, &tracks, &[], None), 180, 200), []);
         let tape = View::Playlist(PlaylistKind::Tape("Lo-Fi Hip-Hop".into(), "Field tape".into()));
         let list = [0, 1, 2, 3];
@@ -1248,6 +1321,112 @@ mod tests {
         wound.pos_ms = 10_000;
         face.down.as_mut().unwrap().drag = Drag::Scale(10_000);
         assert_eq!(face.touch(TOUCH_MOVE, 2 * 216, 2 * 620, &wound), [Action::Seek(8_000)]);
+    }
+
+    /// Where Music is felt (os/apps/music.js and the parts it is built of; the haptics table):
+    /// the accent, strong and square keys as they go down, a tile or a row or the previous and
+    /// next keys never; winding a tick a second, a press at a long mark, a commit at an end;
+    /// a step of the volume a tick, its ends a commit; the grille thrown and the player let go
+    /// a tick; the bar that hands words to the agent a press.
+    #[test]
+    fn music_is_felt_where_the_reference_feels_it() {
+        use violet::faceplate::feel;
+        let _look = crate::kit::tests::wearing();
+        wear(settings_from(&[]));
+        let tracks = library();
+        let mut face = Music::new();
+        feel::record(true);
+        let tap = |face: &mut Music, s: &Scene, x: i32, y: i32| {
+            face.touch(TOUCH_DOWN, 2 * x, 2 * y, s);
+            let down = feel::take();
+            face.touch(TOUCH_UP, 2 * x, 2 * y, s);
+            (down, feel::take())
+        };
+        let none = Vec::<&str>::new;
+        let first = View::Stations;
+        let s = scene(&first, &tracks, &[], None);
+        assert_eq!(tap(&mut face, &s, 100, 250), (none(), none()), "a genre tile");
+        assert_eq!(tap(&mut face, &s, 180, 750), (vec!["press"], none()), "the accent key, as it goes down");
+        face.search = "zzz".into();
+        assert_eq!(tap(&mut face, &s, 180, 200), (none(), vec!["press"]), "words handed to the agent");
+        face.search.clear();
+        let tape = View::Playlist(PlaylistKind::Tape("Lo-Fi Hip-Hop".into(), "Field tape".into()));
+        let list = [0, 1, 2, 3];
+        let s = scene(&tape, &tracks, &list, Some(&tracks[2]));
+        assert_eq!(tap(&mut face, &s, 180, 250), (none(), none()), "a row");
+        assert_eq!(tap(&mut face, &s, 28, 60), (vec!["press"], none()), "the square back key");
+        assert_eq!(tap(&mut face, &s, 316, 690), (vec!["press"], none()), "the mini player's square key");
+        assert_eq!(tap(&mut face, &s, 100, 690), (none(), none()), "the mini player");
+        let player = View::NowPlaying;
+        let t = &tracks[1];
+        let s = scene(&player, &tracks, &list, Some(t));
+        assert_eq!(tap(&mut face, &s, 50, 700), (none(), none()), "previous");
+        assert_eq!(tap(&mut face, &s, 180, 700), (vec!["press"], none()), "the strong key");
+        assert_eq!(tap(&mut face, &s, 300, 700), (none(), none()), "next");
+        assert_eq!(tap(&mut face, &s, 28, 60), (vec!["press"], none()), "close");
+        // winding from 0:10: 16 px is two seconds back, a tick each (a step a frame here)
+        let mut at = scene(&player, &tracks, &list, Some(t));
+        at.pos_ms = 10_000;
+        face.touch(TOUCH_DOWN, 2 * 200, 2 * 620, &at);
+        let mut felt = Vec::new();
+        for x in (200..=216).step_by(2) {
+            face.touch(TOUCH_MOVE, 2 * x, 2 * 620, &at);
+            felt.extend(feel::take());
+        }
+        assert_eq!(felt, ["tick", "tick"]);
+        // on to 0:00 and past it: a second a tick, 0:00 a long mark (a press), and the start
+        // of the tape a commit, felt once however far the finger goes
+        for x in (218..=300).step_by(2) {
+            face.touch(TOUCH_MOVE, 2 * x, 2 * 620, &at);
+            felt.extend(feel::take());
+        }
+        assert_eq!(felt, ["tick"; 9].iter().chain(&["press", "commit"]).copied().collect::<Vec<_>>());
+        face.touch(TOUCH_UP, 2 * 300, 2 * 620, &at);
+        assert_eq!(feel::take(), none());
+        // the volume, from 12 of 15: a tick a step, a commit at the top
+        face.touch(TOUCH_DOWN, 2 * (12 + 336 * 12 / 15), 2 * 760, &s);
+        assert_eq!(feel::take(), none(), "where it already stands");
+        face.touch(TOUCH_MOVE, 2 * (12 + 336 * 13 / 15), 2 * 760, &s);
+        assert_eq!(feel::take(), ["tick"]);
+        face.touch(TOUCH_MOVE, 2 * 348, 2 * 760, &s);
+        assert_eq!(feel::take(), ["commit"]);
+        face.touch(TOUCH_UP, 2 * 348, 2 * 760, &s);
+        // the grille thrown aside: one tick as it is let go; carried and put back: nothing
+        face.touch(TOUCH_DOWN, 2 * 180, 2 * 300, &s);
+        for x in [170, 140, 100, 60, 20] {
+            std::thread::sleep(Duration::from_millis(8));
+            face.touch(TOUCH_MOVE, 2 * x, 2 * 300, &s);
+        }
+        face.touch(TOUCH_UP, 2 * 20, 2 * 300, &s);
+        assert_eq!(feel::take(), ["tick"]);
+        let mut face = Music::new();
+        face.touch(TOUCH_DOWN, 2 * 180, 2 * 300, &s);
+        face.touch(TOUCH_MOVE, 2 * 170, 2 * 300, &s);
+        std::thread::sleep(Duration::from_millis(120));
+        face.touch(TOUCH_MOVE, 2 * 168, 2 * 300, &s);
+        face.touch(TOUCH_UP, 2 * 168, 2 * 300, &s);
+        assert_eq!(feel::take(), none());
+        // the player pulled down by its top and let go far enough: a tick, and it goes
+        face.touch(TOUCH_DOWN, 2 * 180, 2 * 70, &s);
+        for y in [90, 200, 400, 600] {
+            face.touch(TOUCH_MOVE, 2 * 180, 2 * y, &s);
+        }
+        assert_eq!(face.touch(TOUCH_UP, 2 * 180, 2 * 600, &s), [Action::ClosePlayer]);
+        assert_eq!(feel::take(), ["tick"]);
+        feel::record(false);
+    }
+
+    /// The tape's own rule, step by step: (second, at an end) after each place the finger asks for.
+    #[test]
+    fn winding_is_felt_by_the_second() {
+        let mut w = (10, false);
+        assert_eq!(scrub_feel(&mut w, 10_400., 60_000.), None, "within the second");
+        assert_eq!(scrub_feel(&mut w, 9_900., 60_000.), Some("tick"));
+        assert_eq!(scrub_feel(&mut w, 15_100., 60_000.), Some("press"), "a long mark");
+        assert_eq!(scrub_feel(&mut w, 61_000., 60_000.), Some("commit"), "the end");
+        assert_eq!(scrub_feel(&mut w, 64_000., 60_000.), None, "held past it: felt once");
+        assert_eq!(scrub_feel(&mut w, 58_500., 60_000.), Some("tick"), "back onto the tape");
+        assert_eq!(w, (58, false));
     }
 
     #[test]

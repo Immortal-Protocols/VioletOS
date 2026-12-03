@@ -65,6 +65,68 @@ pub fn opens(sp: f32, velocity: f32) -> bool {
     sp + project(velocity, gesture::DECELERATION_FAST) / reach() > threshold()
 }
 
+/// Search's picture drawn ahead: `ROWS` rows a frame while Home is idle, from the top of what
+/// a pull draws down; `next` is the first row not yet drawn, `query` what it was drawn for.
+struct Ahead {
+    cv: Option<Canvas>,
+    next: i32,
+    query: String,
+}
+
+thread_local! {
+    static AHEAD: std::cell::RefCell<Ahead> = const { std::cell::RefCell::new(Ahead { cv: None, next: 0, query: String::new() }) };
+}
+
+/// Rows of search's picture drawn in one idle frame (about 4 ms on the phone).
+const ROWS: i32 = 96;
+
+/// What Home shows has changed: the picture drawn ahead is drawn again.
+pub fn forget() {
+    AHEAD.with(|a| a.borrow_mut().next = 0);
+}
+
+/// Draw the next strip of search's picture. True once all of it is there.
+pub fn prepare(home: &mut Home, state: &State, fonts: &Fonts) -> bool {
+    AHEAD.with(|a| {
+        let a = &mut *a.borrow_mut();
+        let r = area();
+        if a.query != home.query {
+            a.query = home.query.clone();
+            a.next = 0;
+        }
+        if a.next >= r.y1 {
+            return true;
+        }
+        let y0 = a.next.max(r.y0);
+        let strip = Rect::new(0, y0, W as i32, (y0 + ROWS).min(r.y1));
+        let cv = a.cv.get_or_insert_with(|| Canvas::new(W, H));
+        let mut released = state.clone();
+        released.pressed = None;
+        let saved = home.searching;
+        home.searching = true;
+        cv.set_clip(strip);
+        home.draw(cv, fonts, &released, strip);
+        cv.set_clip(cv.bounds());
+        home.searching = saved;
+        a.next = strip.y1;
+        a.next >= r.y1
+    })
+}
+
+/// The picture drawn ahead, if all of it is there and it was drawn for this query.
+fn ready(query: &str) -> Option<Canvas> {
+    AHEAD.with(|a| {
+        let a = &mut *a.borrow_mut();
+        if a.next < area().y1 || a.query != query {
+            return None;
+        }
+        let cv = a.cv.as_ref()?;
+        let mut copy = Canvas::new(W, H);
+        copy.px.copy_from_slice(&cv.px);
+        Some(copy)
+    })
+}
+
 pub struct Pull {
     tiles: Canvas,
     results: Option<Canvas>,
@@ -151,6 +213,10 @@ impl Pull {
         let now = self.sp.value > threshold();
         let crossed = now != self.over;
         self.over = now;
+        // one tick where letting go would open search, and back (os/shell.js)
+        if crossed {
+            violet::haptic("tick");
+        }
         crossed
     }
 
@@ -167,6 +233,8 @@ impl Pull {
     /// 1)`; the keyboard rises on the same glide): `velocity` the finger's, in heights of
     /// `reach` a second.
     fn open(&mut self, velocity: f32) {
+        // search opening is felt (os/shell.js `openSearch`)
+        violet::haptic("tick");
         let now = Instant::now();
         self.since = Some(now);
         self.target = Some(1.0);
@@ -232,13 +300,16 @@ impl Pull {
         let y = v * reach();
         let shift = fp::px(y);
         if self.results.is_none() {
-            // what search looks like once it is open: the field, what was found, the keyboard
-            let mut results = Canvas::new(W, H);
-            let saved = home.searching;
-            home.searching = true;
-            home.draw(&mut results, fonts, state, area());
-            home.searching = saved;
-            self.results = Some(results);
+            // what search looks like once it is open: the field, what was found, the keyboard;
+            // drawn ahead while Home was idle (`prepare`), or now if it was not ready
+            self.results = Some(ready(&home.query).unwrap_or_else(|| {
+                let mut results = Canvas::new(W, H);
+                let saved = home.searching;
+                home.searching = true;
+                home.draw(&mut results, fonts, state, area());
+                home.searching = saved;
+                results
+            }));
         }
         let results = self.results.as_ref().unwrap();
         // the field: with "pull" it comes down from under the top edge with the pull

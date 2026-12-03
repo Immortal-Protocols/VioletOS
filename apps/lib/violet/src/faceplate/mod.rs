@@ -4,6 +4,8 @@
 pub mod art;
 pub mod colours;
 pub mod edge;
+/// What a touch feels like: the six haptic signals, at their moments (src/motion/haptics.js).
+pub mod feel;
 pub mod interactions;
 pub mod look;
 pub mod looks;

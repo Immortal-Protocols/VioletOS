@@ -13,6 +13,7 @@ mod kit;
 mod marks;
 mod marks_data;
 mod tapes;
+mod tapes_data;
 
 use library::{Track, STATIONS};
 use std::collections::HashSet;
@@ -383,9 +384,12 @@ fn main() {
                 }
                 SyncEvent::LibraryUpdated(new_tracks) => {
                     println!("music: synced {} tracks from Mac", new_tracks.len());
-                    tracks = new_tracks;
+                    // the Mac's library replaces Locomo's tracks; Music's own mixtapes stay, with
+                    // their favourites and plays, and are kept in library.json with the rest (the
+                    // one place the Mac's library is written: sync.rs leaves it to this)
                     local_ids = library::scan_local_ids();
-                    synth::include(&mut tracks,&mut local_ids);
+                    synth::take_in(&mut tracks, new_tracks, &mut local_ids);
+                    library::save_index(&tracks);
                     filtered = compute_filtered(&tracks, &view, &query);
                     // Automatically sync Favorites over fast LAN on first connect!
                     if !auto_synced_favs && link == LinkMode::Lan {
@@ -1027,7 +1031,6 @@ fn main() {
                     is_playing,
                     pos_ms,
                     bands,
-                    level: player.as_ref().map_or(0., player::Player::level),
                     vinyl_angle,
                     eq_phase,
                     shuffle: prefs.shuffle,

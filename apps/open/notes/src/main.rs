@@ -258,6 +258,15 @@ enum Page {
     Edit(usize),
 }
 
+/// What a key of Notes is felt as on touch-down: New note is strong, Back and the bin are
+/// square keys (fp-button's press); the rest give nothing.
+fn key_feel(press: Option<Press>) -> Option<&'static str> {
+    match press? {
+        Press::New | Press::Back | Press::Trash => Some("press"),
+        _ => None,
+    }
+}
+
 /// What is under the finger and shows it.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Press {
@@ -963,9 +972,15 @@ impl Notes {
         match what {
             Some(Press::Undo) => self.undo(),
             Some(Press::Offer) => {
+                // handing words to the agent (shell.js: an offer is felt as a press)
+                fp::feel::haptic("press");
                 let _ = fp::ask_agent(&format!("Write a note: {}", self.search.trim()));
             }
-            Some(Press::New) => self.write_new(),
+            Some(Press::New) => {
+                // notes.js: a new note is felt as it is made
+                fp::feel::haptic("press");
+                self.write_new()
+            }
             Some(Press::Bar(i)) => self.open(i),
             Some(Press::Back) => self.close(0.0),
             Some(Press::Trash) => self.delete_open(),
@@ -1053,6 +1068,10 @@ impl Notes {
                     self.swiped = None;
                     return true;
                 }
+                // New note (strong) and the square keys of a note are felt as they go down
+                if let Some(feel) = key_feel(self.pressed) {
+                    fp::feel::haptic(feel);
+                }
                 if self.page == Page::List && self.pressed != Some(Press::Undo) {
                     let (top, foot) = self.frame(self.typing).window;
                     let target = self.hits.iter().copied().find(|(_, r)| y >= top && y < foot && r.contains(px, py));
@@ -1118,6 +1137,8 @@ impl Notes {
                     let speed = Self::pane_speed(&pane.trail);
                     pane.held = false;
                     if pane.at.value + project(speed, gesture::DECELERATION_FAST) > W * fp::interactions::push::DISMISS {
+                        // let go far enough: the page goes (pane.js)
+                        fp::feel::haptic("tick");
                         self.close(speed);
                     } else {
                         pane.way = Way::Back;
@@ -1304,6 +1325,25 @@ mod tests {
         assert_eq!(page(0.0), (100.0, 128.0, 764.0));
         assert_eq!(trash_key(), (316.0, 44.0, 32.0));
         assert!(trash_hit(330.0, 60.0) && !trash_hit(180.0, 60.0) && !trash_hit(330.0, 120.0));
+    }
+
+    /// New note is a strong key: felt as it goes down (fp-button), and again as the note is
+    /// made (notes.js); the bars of the list are not keys and give nothing.
+    #[test]
+    fn new_note_is_felt_as_it_goes_down_and_as_the_note_is_made() {
+        let _look = dressed(&[]);
+        let mut notes = fresh("feel");
+        let (kx, ky, kw, kh) = frame(0.0, key_height(0.0)).key;
+        let (x, y) = (fp::px(kx + kw / 2.0), fp::px(ky + kh / 2.0));
+        fp::feel::record(true);
+        notes.touch(device::TOUCH_DOWN, x, y);
+        assert_eq!(notes.pressed, Some(Press::New), "pressed on the frame it goes down");
+        assert_eq!(fp::feel::take(), ["press"]);
+        notes.touch(device::TOUCH_UP, x, y);
+        assert_eq!(fp::feel::take(), ["press"]);
+        assert_eq!(key_feel(Some(Press::Bar(0))), None);
+        assert_eq!(key_feel(Some(Press::Trash)), Some("press"));
+        fp::feel::record(false);
     }
 
     #[test]

@@ -11,6 +11,8 @@
     tools/moto.py tap X Y          a tap, in logical pixels (360 x 800)
     tools/moto.py swipe X0 Y0 X1 Y1 [STEPS]   a drag, in logical pixels
     tools/moto.py smooth           a measured tour: opens, closes, throws, the tremble, against 16.7 ms
+    tools/moto.py closes [X Y [N]] the close N times each way (fast flick, slow drag, cancelled)
+                                   from the app at X Y on Home: lands in its tile, or goes back
 
 Rules it keeps, whatever it is asked: only slot A is ever written, never slot B; an image is
 installed only after the same bytes started and showed Home from memory; nothing is written
@@ -379,6 +381,112 @@ def _home_at_top():
         pass
 
 
+def _watch(seconds, kinds, before=None):
+    """The log lines of `kinds` that come in the next `seconds`, read often: the status page
+    keeps only the last ~500 bytes of the log, and a closing's two meter lines and Home's
+    landing line come within a few hundred ms of each other, with Home's own lines after."""
+    seen = before if before is not None else log_lines(status())
+    found = []
+    end = time.time() + seconds
+    while time.time() < end:
+        now = log_lines(status())
+        for line in _new_lines_since(seen, now):
+            if any(k in line for k in kinds):
+                found.append(line)
+        seen = now
+        time.sleep(0.05)
+    return found
+
+
+def _new_lines_since(before, now):
+    for k in range(min(len(before), len(now)), 0, -1):
+        if before[-k:] == now[:k]:
+            return now[k:]
+    return now
+
+
+def _gesture(points, pause=0.0, hold_end=0.0):
+    """One finger along `points` (logical), as fast as the cable sends (50 to 85 ms a move),
+    `pause` s between moves, held `hold_end` s at the last before it lifts."""
+    for i, (x, y) in enumerate(points):
+        touch(x, y, True)
+        if pause and i < len(points) - 1:
+            time.sleep(pause)
+    if hold_end:
+        time.sleep(hold_end)
+    touch(points[-1][0], points[-1][1], False)
+
+
+# The lead's checks of the close (round 30): each from an application opened from its tile.
+#   fast flick   a short, fast swipe up from the foot: closes, lands in the tile
+#   slow drag    a long slow drag up, held still, then let go: closes, lands in the tile
+#   cancelled    up, then back down to the foot before lifting: the app glides back ("back:")
+CLOSES = {
+    "fast flick": dict(points=[(180, 796), (180, 760), (180, 690), (180, 600)], want="close"),
+    "slow drag": dict(points=[(180, 796 - 16 * i) for i in range(31)], pause=0.04, hold_end=0.35, want="close"),
+    "cancelled": dict(points=[(180, 796 - 25 * i) for i in range(9)] + [(180, 600 + 25 * i) for i in range(1, 8)], want="back"),
+}
+
+
+def _close_check(label, open_at, points, want, pause=0.0, hold_end=0.0):
+    """Open the application at `open_at` from its tile, then close it with the gesture; the
+    runtime's meter lines (`close: movement ...`, its second line `close: longest gap ...
+    landed in its tile, which gave N %`, or `back: movement ...`) and Home's `home: landing`."""
+    before = log_lines(status())
+    cmd_tap(*open_at)
+    opened = _watch(1.5, ("open: movement",), before)
+    if not opened:
+        return [(label, "no open measured: was the tile there?", False)]
+    time.sleep(0.6)
+    before = log_lines(status())
+    _gesture(points, pause, hold_end)
+    lines = _watch(2.0, (f"{want}: ", "home: landing", "close: ", "back: "), before)
+    if want == "back":
+        # the app is in front again: home for the next check, by a plain swipe
+        time.sleep(0.5)
+        cmd_swipe(180, 796, 180, 300, 30)
+        _watch(1.5, ("close: movement",))
+    movement = next((l for l in lines if f"{want}: movement" in l), None)
+    second = next((l for l in lines if f"{want}: longest gap" in l), None)
+    wrong = next((l for l in lines if ("close: movement" in l) != (want == "close") and " movement " in l), None)
+    ok = movement is not None and wrong is None
+    if movement and second:
+        # while the cable's finger is down its moves come 50 to 85 ms apart (no finger does
+        # that): a gap before the release is the cable's. After it every frame is the phone's,
+        # and the longest gap there must be within a frame.
+        gap_at = _number(second, "longest gap at frame")
+        let_go = _number(second, "let go at")
+        longest = _number(movement, "max")
+        if gap_at is not None and let_go is not None and let_go > 0 and gap_at > let_go:
+            ok = ok and longest is not None and longest <= 20.0
+    if want == "close":
+        ok = ok and second is not None and "landed in its tile" in second
+    out = [(label, movement or f"no {want} measured ({'; '.join(lines[-3:]) or 'nothing'})", ok)]
+    out += [(label, l, None) for l in lines if l is not movement and (l is second or "home: landing" in l or l is wrong)]
+    return out
+
+
+def cmd_closes(app_x=265, app_y=420, rounds=3):
+    """The close, again and again: a fast flick, a slow drag and a cancelled drag, `rounds`
+    times each, from the application at (app_x, app_y) on Home (Notes on a Home at the top).
+    Every close must land in its tile within the frame budget; a cancelled one must go back."""
+    hands_off()
+    os.environ["MOTO_FORCE"] = "1"
+    _home_at_top()
+    rows = []
+    for r in range(int(rounds)):
+        for label, g in CLOSES.items():
+            rows += _close_check(f"{label} {r + 1}", (float(app_x), float(app_y)), g["points"], g["want"], g.get("pause", 0.0), g.get("hold_end", 0.0))
+    failed = 0
+    for label, line, ok in rows:
+        mark = "" if ok is None else "ok   " if ok else "BAD  "
+        failed += ok is False
+        print(f"{mark}{label:14} {line}")
+    checks = sum(ok is not None for _, _, ok in rows)
+    print(f"\n{checks - failed} of {checks} closes as they should be (landed in the tile, or back; after the release no gap over 20 ms)")
+    return failed
+
+
 def cmd_smooth():
     """A tour of the interactions on the phone through the cable, each measured by the
     phone's own meters: opening and closing applications (the runtime's), throws (each
@@ -395,6 +503,10 @@ def cmd_smooth():
         if name == "Settings":
             results += _measure("throw Settings", lambda: cmd_swipe(180, 650, 180, 250, 6))
         results += _measure(f"close {name}", lambda: cmd_swipe(180, 796, 180, 300, 30), kinds=("close: movement",))
+    # the close as the owner asked for it (round 30): a fast flick, a slow drag, a cancelled one
+    closes = []
+    for label, g in CLOSES.items():
+        closes += _close_check(label, (265, 420), g["points"], g["want"], g.get("pause", 0.0), g.get("hold_end", 0.0))
     # a throw: the coast after the finger has gone (while the cable's finger is down, its moves
     # come as the cable sends them, 50 to 85 ms apart, which no finger does)
     results += _measure("coast of Home", lambda: cmd_swipe(180, 650, 180, 350, 5), settle=2.5, kinds=("home: coast",))
@@ -436,15 +548,22 @@ def cmd_smooth():
         failed += not (ok or cable)
         verdict = "ok" if ok else "ok (cable)" if cable else "SLOW"
         print(f"{name:16} {frames or 0:6.0f} {avg or 0:8.1f} {mx or 0:6.1f} {over:8.0f} {waited:7.0f}  {verdict}")
+    for label, line, ok in closes:
+        mark = "" if ok is None else "ok   " if ok else "BAD  "
+        failed += ok is False
+        print(f"{mark}{label:14} {line}")
     if not results:
         print("nothing measured: was the phone on Home?")
-    print(f"\n{len(results) - failed} of {len(results)} within the budget (a frame every 16.7 ms, none over 20 ms, no waiting)")
+    # (the close checks count with the rows: a BAD one is a failure like a SLOW row)
+    checks = len(results) + sum(ok is not None for _, _, ok in closes)
+    print(f"\n{checks - failed} of {checks} within the budget (a frame every 16.7 ms, none over 20 ms, no waiting; every close in its tile, every cancel back)")
     if failed:
         raise SystemExit(1)
 
 
 COMMANDS = {"ship": cmd_ship, "build": cmd_build, "try": cmd_try, "install": cmd_install, "meter": cmd_meter,
-            "status": cmd_status, "shot": cmd_shot, "tap": cmd_tap, "swipe": cmd_swipe, "smooth": cmd_smooth}
+            "status": cmd_status, "shot": cmd_shot, "tap": cmd_tap, "swipe": cmd_swipe, "smooth": cmd_smooth,
+            "closes": lambda *a: sys.exit(1 if cmd_closes(*a) else 0)}
 
 if __name__ == "__main__":
     if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:

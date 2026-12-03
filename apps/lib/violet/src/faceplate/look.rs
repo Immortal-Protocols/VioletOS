@@ -43,9 +43,12 @@ pub const OPTIONS: &[(&str, &[&str])] = &[
     // round 22: what stands in the middle of the top edge while the agent is there (with the
     // edge or the voices; a lamp and a word in use)
     ("agentIsle", &["word", "tab", "hidden", "line"]),
-    // round 27: the agent's edge in two rows, or three rows of slightly smaller dots to try
-    // (`interactions::edge_rows`; Settings › Look › The agent's edge)
-    ("edgeRows", &["two", "three"]),
+    // the agent's edge (`interactions::edge_rows`; Settings › Look › The agent's edge): round
+    // 32, two rows, or three as a ramp (round 27's "three" is now the ramp)
+    ("edgeRows", &["two", "ramp"]),
+    // round 34: the black liquid the agent's screen is pulled out of, beside the power key or at
+    // the top edge over the front camera (`interactions::droplet::top`)
+    ("agentDrop", &["side", "top"]),
     // round 26: Home's top edge is glass (a real blur, nothing laid over it, the default) or
     // frost (the same glass with the ground's tone thinly over it); round 24's "blur" is glass
     ("topEdge", &["glass", "frost"]),
@@ -144,7 +147,7 @@ pub const FIELD: &[(&str, &str, &str)] = &[("plan", "400", "300"), ("navy", "300
 
 /// Stored values of round 25 and earlier that are now another (round 26: the top edge's "blur"
 /// is glass; frost stays frost).
-const RENAMED: &[(&str, &str, &str)] = &[("topEdge", "blur", "glass")];
+const RENAMED: &[(&str, &str, &str)] = &[("topEdge", "blur", "glass"), ("edgeRows", "three", "ramp")];
 
 fn step_name(step: Option<usize>) -> &'static str {
     step.map_or("theme", |i| RAMP[i])
@@ -820,8 +823,12 @@ mod round26_tests {
     fn the_edge_has_two_rows_unless_three_are_chosen() {
         let mut s = Settings::default();
         assert_eq!(s.get("edgeRows"), "two");
-        assert!(s.put("edgeRows", "three") && s.is("edgeRows", "three"));
-        assert!(!s.put("edgeRows", "four") && s.is("edgeRows", "three"));
+        assert!(s.put("edgeRows", "ramp") && s.is("edgeRows", "ramp"));
+        // round 27's three rows, stored before round 32, are the ramp
+        assert!(s.put("edgeRows", "three") && s.is("edgeRows", "ramp"));
+        assert!(!s.put("edgeRows", "four") && s.is("edgeRows", "ramp"));
+        assert_eq!(s.get("agentDrop"), "side");
+        assert!(s.put("agentDrop", "top") && s.is("agentDrop", "top"));
         // the two others of round 25 are kept
         assert!(s.put("mapStyle", "survey") && s.put("accentKey", "plain"));
     }

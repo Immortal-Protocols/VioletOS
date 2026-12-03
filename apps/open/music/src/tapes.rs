@@ -1,11 +1,14 @@
 //! The genres and their mixtapes (HANDOFF Round 23, "Music begins with the genres").
 //!
 //! A track's genre is its `station`. Its tape is the tracks of that station made on the same
-//! day, named by the day ("2 December", from `created_at`). The three tapes built into Music
-//! keep their names and stand in a genre: Field tape in Lo-Fi Hip-Hop, Night drive in
-//! Synth-Pop, Workshop in Cool Jazz. The eighteen stations come first and in their order (a
+//! day, named by the day ("2 December", from `created_at`). The library Music carries
+//! (synth.rs, the reference's own: os/synth.js `library`) names its tapes and genres itself:
+//! the three built in keep their names and stand in a genre (Field tape in Lo-Fi Hip-Hop,
+//! Night drive in Synth-Pop, Workshop in Cool Jazz), and every genre has the stand-in tapes for
+//! what Locomo makes, named by a day. The eighteen stations come first and in their order (a
 //! place in the feed is learnt); a genre that is not one of them adds a tile at the end.
 use crate::library::{Track, STATIONS};
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 /// One mixtape: the genre it stands in, its name, its tracks in the library's order.
@@ -52,29 +55,21 @@ pub fn day_name(created_at: i64) -> Option<String> {
     Some(format!("{day} {}", MONTHS[month as usize - 1]))
 }
 
-/// The genre of a built-in tape.
-pub fn built_in_genre(tape: &str) -> &'static str {
-    match tape {
-        "Night drive" => "Synth-Pop",
-        "Workshop" => "Cool Jazz",
-        _ => "Lo-Fi Hip-Hop",
-    }
-}
-
 /// The genre a track stands in.
 pub fn genre_of(t: &Track) -> &str {
     match crate::synth::song(&t.id) {
-        Some(song) => built_in_genre(song.tape),
+        Some(song) => song.genre,
         None => t.station.as_str(),
     }
 }
 
 /// The name of the tape a track is on. A track with no day (one that came over the relay,
 /// which gives none) is on the tape named after its station, as Music named its tapes before.
-pub fn tape_of(t: &Track) -> String {
+/// (Borrowed where it can be: the lists ask it for every track, every frame they are drawn.)
+pub fn tape_of(t: &Track) -> Cow<'_, str> {
     match crate::synth::song(&t.id) {
-        Some(song) => song.tape.to_owned(),
-        None => day_name(t.created_at).unwrap_or_else(|| t.station.clone()),
+        Some(song) => Cow::Borrowed(song.tape),
+        None => day_name(t.created_at).map_or(Cow::Borrowed(t.station.as_str()), Cow::Owned),
     }
 }
 
@@ -97,7 +92,7 @@ pub fn tapes(tracks: &[Track]) -> Vec<Tape<'_>> {
         let (genre, name) = (genre_of(t), tape_of(t));
         match all.iter_mut().find(|k| k.genre == genre && k.name == name) {
             Some(tape) => tape.tracks.push(t),
-            None => all.push(Tape { genre, name, tracks: vec![t] }),
+            None => all.push(Tape { genre, name: name.into_owned(), tracks: vec![t] }),
         }
     }
     all
@@ -130,23 +125,25 @@ mod tests {
         crate::synth::include(&mut tracks, &mut Default::default());
         let all = tapes(&tracks);
         let names: Vec<_> = all.iter().map(|k| (k.genre, k.name.as_str(), k.tracks.len())).collect();
+        // the library's tapes of a genre are named by a day as Locomo's are: a track made that
+        // day in that genre is on the same tape (House has one stand-in tape of six, Techno's
+        // first is 2 December)
+        let stand = |g: &str, n: &str| crate::synth::all().iter().filter(|s| s.genre == g && s.tape == n).count();
+        assert_eq!((stand("House", "2 December"), stand("Techno", "2 December")), (6, 6));
         assert_eq!(
-            names,
-            [
-                ("House", "2 December", 2),
-                ("Techno", "2 December", 1),
-                ("House", "3 December", 1),
-                ("Polka", "Polka", 1),
-                ("Lo-Fi Hip-Hop", "Field tape", 4),
-                ("Synth-Pop", "Night drive", 4),
-                ("Cool Jazz", "Workshop", 4)
-            ]
+            names[..5],
+            [("House", "2 December", 2 + 6), ("Techno", "2 December", 1 + 6), ("House", "3 December", 1), ("Polka", "Polka", 1), ("Future French House", "2 December", 5)]
         );
+        // every other tape of the library, once, in the reference's order: 31 less the two above
+        assert_eq!(all.len(), 4 + 31 - 2);
+        let field = all.iter().position(|k| k.name == "Field tape").unwrap();
+        assert_eq!((all[field].genre, all[field + 1].genre, all[field + 1].name.as_str()), ("Lo-Fi Hip-Hop", "Lo-Fi Hip-Hop", "2 December"));
         // the eighteen in their order, and a genre that is not one of them at the end
         let g = genres(&tracks);
         assert_eq!((g.len(), g[0], g[17], g[18]), (19, "Future French House", "Cinematic Hip-Hop", "Polka"));
         // a tape plays through, then the next tape of its genre
-        assert_eq!(genre_queue(&tracks, "House"), ["1", "3", "4"]);
+        let queue = genre_queue(&tracks, "House");
+        assert_eq!((queue.len(), &queue[..3], queue.last().unwrap().as_str()), (9, &["1".to_string(), "3".into(), "locomo-house-2-december-1".into()][..], "4"));
         set_city(0);
     }
 }

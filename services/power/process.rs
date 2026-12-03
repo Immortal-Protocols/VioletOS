@@ -10,6 +10,10 @@ pub mod charger;
 /// Suspend to RAM's decisions (the handset's sleeps; host-tested).
 #[path = "suspend.rs"]
 pub mod suspend;
+/// The vibration motor's gate and pattern steps (the handset; host-tested).
+#[cfg_attr(not(fogona_power), allow(dead_code))]
+#[path = "motor.rs"]
+pub mod motor;
 
 use crate::{power_backend, protocol::*};
 use policy::{Edge, LockError, Manager};
@@ -23,6 +27,12 @@ const RADIO_BADGE: u32 = 7;
 /// low half, which wraps in about a minute in QEMU).
 pub fn now_ms() -> u64 {
     counter() / u64::from(unsafe { ticks_per_ms }.max(1))
+}
+
+/// Microseconds since boot (the motor's steps are a few milliseconds).
+#[cfg_attr(not(fogona_power), allow(dead_code))]
+pub fn now_us() -> u64 {
+    (u128::from(counter()) * 1000 / u128::from(unsafe { ticks_per_ms }.max(1))) as u64
 }
 
 /// The 64-bit virtual counter: CP15 on AArch32, CNTVCT_EL0 on AArch64.
@@ -197,7 +207,13 @@ pub fn run() -> ! {
     manager.dvfs.current = board.start_point();
     #[cfg(fogona_power)]
     manager.tick(&mut board, now_ms());
+    // When the governors last ran (they wait while the motor plays).
+    let mut governed = now_ms();
     loop {
+        // The motor's step that is due ends first (a pattern's steps are
+        // milliseconds long).
+        #[cfg(fogona_power)]
+        board.motor_tick(now_us());
         // The governors, the lapse of locks and the wake sources run on every
         // request and, with the timekeeper, on Power's own deadlines while
         // something is pending (policy `next_tick`). Without it they run when
@@ -219,18 +235,48 @@ pub fn run() -> ! {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
+            // While a pattern plays, only its next step (the governors wait
+            // for its end, below: their deadline would only wake Power for
+            // nothing, again and again once it is due).
+            #[cfg(fogona_power)]
+            let next = board.motor_wake_ms(now_us()).or(next);
             if let Some(ms) = next {
                 unsafe { timekeeper_arm_ms(ms.min(60_000) as u32) };
             }
         }
         let (caller,m) = Message::receive(SERVER);
+        // The motor before anything else: a haptic starts at once, and a
+        // step that is due ends at once (the governors below may read the
+        // battery over I2C). The haptic's answer is also the power key's
+        // reading (protocol.rs POWER_HAPTIC).
+        #[cfg(fogona_power)]
+        let mut haptic = if caller == 3 && m.key == POWER && m.op == EXECUTE && m.value & !0xff == POWER_HAPTIC {
+            Some(board.haptic(m.value & 0xff, &m.data, now_us(), unsafe { timekeeper_live() } != 0))
+        } else {
+            board.motor_tick(now_us());
+            None
+        };
+        // While a pattern plays the governors wait for its end (a pattern is
+        // at most a few hundred ms): their work would hold a step's end. A
+        // stream of patterns holds them a quarter of a second at most.
+        #[cfg(fogona_power)]
+        let playing = board.motor_playing();
+        #[cfg(not(fogona_power))]
+        let playing = false;
         let now = now_ms();
-        manager.tick(&mut board, now);
+        if !playing || now.saturating_sub(governed) >= 250 {
+            manager.tick(&mut board, now);
+            governed = now;
+        }
         if caller & TIMER_BADGE != 0 {
             // A deadline, not a message: nobody is waiting for a reply.
             continue;
         }
         let reply = match (caller,m.key,m.op) {
+            #[cfg(fogona_power)]
+            (3,POWER,EXECUTE) if haptic.is_some() => haptic.take().unwrap_or_default(),
+            #[cfg(fogona_power)]
+            (3,POWER,GET) if m.value == POWER_HAPTIC => board.motor_status(),
             #[cfg(fogona_power)]
             (0,0x4062,EXECUTE) if m.value == 1 => power_backend::prepare_bootloader(),
             #[cfg(moto_board)]

@@ -692,7 +692,7 @@ fn disc_rows(p: &mut Pen<impl Hardware>, cx: f32, cy: f32, r: f32, color: u32, a
 /// response 0.3 (the button hints); the swell on 1.0 and 0.4; the zoom to the whole screen on
 /// 1.1 and 0.424 (the camera's launch from its button).
 pub mod droplet {
-    use super::super::sinf;
+    use super::super::{expf, sinf};
 
     const SCALE: f32 = 2.0;
     const W: f32 = 360.0;
@@ -700,21 +700,21 @@ pub mod droplet {
     /// interactions::agent_open::spring (round 31): iOS's full-screen cover, response 0.344 s,
     /// damping ratio 1.
     const OPEN_RESPONSE: f32 = 0.344;
+    /// interactions::agent_open::close_tau (rounds 33 and 34): closing is the exponential curve
+    /// at full speed from the first frame, x = e^(−t / tau): 63 % of the way back after 75 ms,
+    /// 95 % after 225. One movement, and nothing follows it (no wobble).
+    const CLOSE_TAU: f32 = 0.075;
     /// The power key on the Moto G Play 2024: logical rows 261 to 334 at the right edge
     /// (measured from Motorola's renders, ±5).
     pub const KEY_Y: f32 = 297.5;
     pub const KEY_LEN: f32 = 72.0;
     // interactions::droplet (round 32): a liquid, not a box with fillets. From the edge an S
-    // down to a flat middle, the middle, an S back: the plateau PLATEAU long, OUT out at rest;
-    // each shoulder SHOULDER + SHOULDER_GROWS per px it stands out, one cubic with its first
+    // to a flat middle, the middle, an S back: the plateau `plateau` long, `out` from the edge
+    // at rest; each shoulder `shoulder` + `grows` per px it stands out, one cubic with its first
     // handle on the edge EASE.0 of the shoulder before its end and its second on the plateau's
     // line EASE.1 before its end (tangent at both ends: no corner)
-    const OUT: f32 = 15.0;
-    const PLATEAU: f32 = 46.0;
-    const SHOULDER: f32 = 30.0;
-    const SHOULDER_GROWS: f32 = 0.9;
     const EASE: (f32, f32) = (0.42, 0.62);
-    /// Alive: it breathes, and every BECKON_EVERY s it bulges in once (a kick of BECKON px/s on
+    /// Alive: it breathes, and every BECKON_EVERY s it bulges once (a kick of BECKON px/s on
     /// the wobble spring) to say it can be pulled.
     const BREATH: f32 = 1.6;
     const BREATH_RATE: f32 = 2.1;
@@ -731,18 +731,49 @@ pub mod droplet {
     pub const COMMIT: f32 = 96.0;
     const FLICK: f32 = 550.0;
     pub const PUSH_AWAY: f32 = 14.0;
-    /// The agent's screen poured out of it: out to W + SWEEP, the plateau's half to H/2 + SWEEP,
-    /// the shoulders longer by WAVE·sin(πp); its black gives way to the screen's tone over the
-    /// first MELTS of the way.
+    /// The agent's screen poured out of it: in to the far side + SWEEP, the plateau's half to
+    /// half the edge + SWEEP, the shoulders longer by WAVE·sin(πp); its black gives way to the
+    /// screen's tone over the first MELTS of the way.
     const SWEEP: f32 = 60.0;
     const WAVE: f32 = 150.0;
     const MELTS: f32 = 0.25;
+    /// interactions::droplet::dots (round 33): three dots in the accent on the black while it
+    /// has not been pulled, GAP apart along the liquid, radius R; one after another swells from
+    /// LOW of that to all of it, a round every PERIOD s, each 0.18 of a round after the one
+    /// before. They go as it is pulled (gone at GONE_AT px) and as the screen pours out.
+    const DOT_R: f32 = 1.7;
+    const DOT_GAP: f32 = 7.0;
+    const DOT_LOW: f32 = 0.5;
+    const DOT_PERIOD: f32 = 1.2;
+    const DOT_GONE_AT: f32 = 22.0;
+
+    /// The liquid's numbers on one edge (interactions::droplet, and its `top`, round 33).
+    #[derive(Clone, Copy)]
+    struct Shape {
+        out: f32,
+        plateau: f32,
+        shoulder: f32,
+        grows: f32,
+        /// its middle along the edge
+        mid: f32,
+    }
+    /// Beside the power key (round 32).
+    const SIDE: Shape = Shape { out: 15.0, plateau: 46.0, shoulder: 30.0, grows: 0.9, mid: KEY_Y };
+    /// Hanging from the middle of the top edge over the front camera (round 33, `agentDrop`:
+    /// top): pulled DOWN. The camera's hole is NOT measured on the phone: `top.camera` (middle
+    /// 180 across and 18 down, radius 10) is the design's estimate from the room the phone's own
+    /// band keeps free and Motorola's drawings; OUT reaches 39 down, past it.
+    const TOP: Shape = Shape { out: 39.0, plateau: 34.0, shoulder: 12.0, grows: 0.55, mid: 180.0 };
+    /// On the top one the dots lie this far down (under the camera), as it stands at rest.
+    const TOP_DOTS_AT: f32 = 33.5;
 
     pub const HIDDEN: u8 = 0;
     pub const SHOWN: u8 = 1;
     pub const HELD: u8 = 2;
     pub const LAUNCH: u8 = 3;
     pub const FADE: u8 = 4;
+    /// The agent's screen running back into it (rounds 33 and 34).
+    pub const CLOSING: u8 = 5;
 
     /// What a release did.
     pub const NOTHING: u8 = 0;
@@ -786,6 +817,8 @@ pub mod droplet {
 
     pub struct Droplet {
         pub phase: u8,
+        /// At the top edge (round 33) rather than beside the power key.
+        top: bool,
         out: Spr,
         plateau: Spr,
         cy: Spr,
@@ -795,7 +828,12 @@ pub mod droplet {
         pour: Spr,
         from: (f32, f32, f32, f32),
         alpha: f32,
-        /// The finger: where it came down, how far in it has pulled, its speed in.
+        /// Closing: how long it has run, and whether the liquid goes into the edge with it (the
+        /// agent goes) or stays (round 34).
+        close_t: f32,
+        going: bool,
+        /// The finger, in the edge's terms (along it, in from it): where it came down, how far
+        /// in it has pulled, its speed in.
         start: (f32, f32),
         held_cy: f32,
         pull: f32,
@@ -836,10 +874,47 @@ pub mod droplet {
     impl Droplet {
         pub fn new() -> Self {
             Droplet {
-                phase: HIDDEN, out: Spr::at(0.0), plateau: Spr::at(PLATEAU), cy: Spr::at(KEY_Y), wobble: Spr::at(0.0),
-                pour: Spr::at(0.0), from: (0.0, 0.0, KEY_Y, SHOULDER), alpha: 1.0, start: (0.0, 0.0), held_cy: KEY_Y,
+                phase: HIDDEN, top: false, out: Spr::at(0.0), plateau: Spr::at(SIDE.plateau), cy: Spr::at(KEY_Y), wobble: Spr::at(0.0),
+                pour: Spr::at(0.0), from: (0.0, 0.0, KEY_Y, SIDE.shoulder), alpha: 1.0, close_t: 0.0, going: false, start: (0.0, 0.0), held_cy: KEY_Y,
                 pull: 0.0, last: (0.0, 0.0), speed: 0.0, t: 0.0, beckon_in: BECKON_EVERY, tone: 0xff00_0000,
             }
+        }
+
+        fn g(&self) -> Shape {
+            if self.top { TOP } else { SIDE }
+        }
+        /// The edge's length and the screen's depth from it (logical px).
+        fn along(&self) -> f32 {
+            if self.top { W } else { H }
+        }
+        fn depth(&self) -> f32 {
+            if self.top { H } else { W }
+        }
+        /// A logical point in the edge's terms: (along it, in from it).
+        fn edge_xy(&self, x: f32, y: f32) -> (f32, f32) {
+            if self.top { (x, y) } else { (y, W - x) }
+        }
+
+        /// At the top edge or beside the power key (`agentDrop`): taken at once, unless it is
+        /// pouring, closing or held (then when it is next at rest).
+        pub fn set_top(&mut self, top: bool) {
+            if top == self.top || matches!(self.phase, HELD | LAUNCH | FADE | CLOSING) {
+                return;
+            }
+            let (phase, tone, t) = (self.phase, self.tone, self.t);
+            *self = Droplet::new();
+            (self.top, self.tone, self.t) = (top, tone, t);
+            let g = self.g();
+            self.cy = Spr::at(g.mid);
+            self.plateau = Spr::at(g.plateau);
+            if phase != HIDDEN {
+                self.phase = SHOWN;
+                self.out = Spr { x: 0.0, v: 0.0, to: g.out };
+            }
+        }
+
+        pub fn top(&self) -> bool {
+            self.top
         }
 
         /// It comes out of the edge (the agent has come): a wide, shallow bulge that gathers
@@ -848,12 +923,15 @@ pub mod droplet {
             if self.phase != HIDDEN {
                 return;
             }
-            let tone = self.tone;
+            let (tone, top) = (self.tone, self.top);
             *self = Droplet::new();
-            self.tone = tone;
+            (self.tone, self.top) = (tone, top);
+            let g = self.g();
             self.phase = SHOWN;
-            self.plateau.x = PLATEAU * 1.7;
-            self.out.to = OUT;
+            self.cy = Spr::at(g.mid);
+            self.held_cy = g.mid;
+            self.plateau = Spr { x: g.plateau * 1.7, v: 0.0, to: g.plateau };
+            self.out.to = g.out;
         }
 
         /// It goes back into the edge.
@@ -861,33 +939,77 @@ pub mod droplet {
             if matches!(self.phase, SHOWN | HELD) {
                 self.phase = HIDDEN;
                 self.out.to = 0.0;
-                self.plateau.to = PLATEAU * 0.6;
+                self.plateau.to = self.g().plateau * 0.6;
                 self.wobble.to = 0.0;
             }
         }
 
-        /// The shape now: out, the plateau's half, the middle, the shoulder (logical px).
+        /// The agent's screen has left: it runs back into the liquid on the closing curve
+        /// (rounds 33 and 34), from filling the screen to the liquid at rest; `going` (the agent
+        /// has gone too) and the liquid runs back into the edge on the same curve from the same
+        /// moment, so everything goes into the edge without a stop on the way.
+        pub fn close(&mut self, going: bool) {
+            let (tone, top, t) = (self.tone, self.top, self.t);
+            *self = Droplet::new();
+            (self.tone, self.top, self.t) = (tone, top, t);
+            let g = self.g();
+            self.phase = CLOSING;
+            self.going = going;
+            self.close_t = 0.0;
+            self.out = Spr::at(g.out);
+            self.plateau = Spr::at(g.plateau);
+            self.cy = Spr::at(g.mid);
+            self.held_cy = g.mid;
+        }
+
+        /// The agent has gone while its screen runs back: the liquid goes with it.
+        pub fn go_too(&mut self) {
+            if self.phase == CLOSING {
+                self.going = true;
+            }
+        }
+
+        /// How much of the screen the closing still fills (1 to 0).
+        fn closing(&self) -> f32 {
+            expf(-self.close_t / CLOSE_TAU)
+        }
+
+        /// The shape now in the edge's terms: out, the plateau's half, its middle along the
+        /// edge, the shoulder (logical px).
         fn shape(&self) -> (f32, f32, f32, f32) {
-            if matches!(self.phase, LAUNCH | FADE) {
-                let p = self.pour.x.clamp(0.0, 1.05);
-                let (o, half, cy, sh) = self.from;
-                let lerp = |a: f32, b: f32, k: f32| a + (b - a) * k;
-                return (
-                    lerp(o, W + SWEEP, p),
-                    lerp(half, H / 2.0 + SWEEP, (1.2 * p).min(1.0)),
-                    lerp(cy, H / 2.0, p),
+            let lerp = |a: f32, b: f32, k: f32| a + (b - a) * k;
+            let pour = |(o, half, cy, sh): (f32, f32, f32, f32), p: f32| {
+                (
+                    lerp(o, self.depth() + SWEEP, p),
+                    lerp(half, self.along() / 2.0 + SWEEP, (1.2 * p).min(1.0)),
+                    lerp(cy, self.along() / 2.0, p),
                     sh + WAVE * sinf(core::f32::consts::PI * p.min(1.0)),
-                );
+                )
+            };
+            if matches!(self.phase, LAUNCH | FADE) {
+                return pour(self.from, self.pour.x.clamp(0.0, 1.05));
+            }
+            let g = self.g();
+            if self.phase == CLOSING {
+                // the outline of opening, run back from the whole screen to the liquid at rest;
+                // going, from a liquid that is itself running back into the edge
+                let p = self.closing();
+                let o = if self.going { g.out * p } else { g.out };
+                return pour((o, g.plateau / 2.0, g.mid, g.shoulder + g.grows * o), p);
             }
             let alive = if self.phase == SHOWN { BREATH * sinf(self.t * BREATH_RATE) } else { 0.0 };
             let o = (self.out.x + self.wobble.x + if self.out.x > 0.5 { alive } else { 0.0 }).max(0.0);
-            (o, self.plateau.x / 2.0, self.cy.x, SHOULDER + SHOULDER_GROWS * o)
+            (o, self.plateau.x / 2.0, self.cy.x, g.shoulder + g.grows * o)
         }
 
-        /// How far in from the right edge the droplet reaches on logical row `y` (0: not there).
-        pub fn reach_at(&self, y: f32) -> f32 {
+        /// How far in from its edge the droplet reaches at `a` along it (logical px; 0: not
+        /// there): rows down the right edge beside the power key, columns across the top.
+        pub fn reach_at(&self, a: f32) -> f32 {
             let (o, half, cy, sh) = self.shape();
-            let d = (y - cy).abs();
+            if o < 0.3 {
+                return 0.0;
+            }
+            let d = (a - cy).abs();
             if d <= half {
                 return o;
             }
@@ -895,12 +1017,14 @@ pub mod droplet {
         }
 
         /// The colour it is drawn in now: black, giving way to the agent's screen's tone over
-        /// the first quarter of the pour.
+        /// the first quarter of the pour (and back to black over the last of the closing).
         pub fn colour(&self) -> u32 {
-            if !matches!(self.phase, LAUNCH | FADE) {
-                return 0xff00_0000;
-            }
-            let k = (self.pour.x / MELTS).clamp(0.0, 1.0);
+            let p = match self.phase {
+                LAUNCH | FADE => self.pour.x,
+                CLOSING => self.closing(),
+                _ => return 0xff00_0000,
+            };
+            let k = (p / MELTS).clamp(0.0, 1.0);
             let ch = |s: u32| (((self.tone >> s) & 255) as f32 * k) as u32;
             0xff00_0000 | ch(16) << 16 | ch(8) << 8 | ch(0)
         }
@@ -910,15 +1034,16 @@ pub mod droplet {
             if self.phase != SHOWN {
                 return false;
             }
+            let (a, d) = self.edge_xy(x, y);
             let (o, half, cy, sh) = self.shape();
-            if x < W - (o + 30.0) || (y - cy).abs() > half + sh * 0.5 + 24.0 {
+            if d > o + 30.0 || (a - cy).abs() > half + sh * 0.5 + 24.0 {
                 return false;
             }
             self.phase = HELD;
-            self.start = (x, y);
+            self.start = (a, d);
             self.held_cy = self.cy.x;
             self.pull = 0.0;
-            self.last = (x, t);
+            self.last = (d, t);
             self.speed = 0.0;
             self.wobble = Spr::at(0.0);
             true
@@ -930,14 +1055,17 @@ pub mod droplet {
             if self.phase != HELD {
                 return;
             }
-            self.pull = (self.start.0 - x).max(-OUT);
+            let g = self.g();
+            let (a, d) = self.edge_xy(x, y);
+            self.pull = (d - self.start.1).max(-g.out);
             let dt = t - self.last.1;
             if dt > 0.004 {
-                let v = (self.last.0 - x) / dt;
+                let v = (d - self.last.0) / dt;
                 self.speed = self.speed * 0.4 + v * 0.6;
-                self.last = (x, t);
+                self.last = (d, t);
             }
-            for (s, to) in [(&mut self.out, OUT + self.pull), (&mut self.plateau, PLATEAU + self.pull.max(0.0) / 4.0), (&mut self.cy, self.held_cy + (y - self.start.1) * FOLLOWS)] {
+            let follow = (a - self.start.0).clamp(-70.0, 70.0) * FOLLOWS;
+            for (s, to) in [(&mut self.out, g.out + self.pull), (&mut self.plateau, g.plateau + self.pull.max(0.0) / 4.0), (&mut self.cy, self.held_cy + follow)] {
                 s.to = to;
                 s.x = to;
                 s.v = 0.0;
@@ -950,7 +1078,9 @@ pub mod droplet {
             if self.phase != HELD {
                 return NOTHING;
             }
-            if self.pull >= COMMIT || (self.speed >= FLICK && self.pull >= 20.0) {
+            let g = self.g();
+            // (os/agent.js: pulled `commit − out` from where it stands, or flicked in)
+            if self.pull >= COMMIT - g.out || self.speed >= FLICK {
                 self.launch();
                 return OPEN;
             }
@@ -960,10 +1090,10 @@ pub mod droplet {
                 return AWAY;
             }
             self.phase = SHOWN;
-            self.out.to = OUT;
+            self.out.to = g.out;
             self.out.v = self.speed.clamp(-2000.0, 2000.0);
-            self.plateau.to = PLATEAU;
-            self.cy.to = KEY_Y;
+            self.plateau.to = g.plateau;
+            self.cy.to = g.mid;
             self.beckon_in = BECKON_EVERY;
             NOTHING
         }
@@ -971,8 +1101,7 @@ pub mod droplet {
         /// The agent's screen pours out of it (round 32): cut by the same outline as it grows
         /// on Apple's cover spring.
         fn launch(&mut self) {
-            let (o, half, cy, sh) = self.shape();
-            self.from = (o, half, cy, sh);
+            self.from = self.shape();
             self.phase = LAUNCH;
             self.pour = Spr { x: 0.0, v: 0.0, to: 1.0 };
         }
@@ -989,6 +1118,25 @@ pub mod droplet {
             let dt = dt.clamp(0.0, 0.05);
             self.t += dt;
             let mut moving = false;
+            if self.phase == CLOSING {
+                self.close_t += dt;
+                if self.closing() < 0.002 {
+                    let (tone, top, t) = (self.tone, self.top, self.t);
+                    let going = self.going;
+                    *self = Droplet::new();
+                    (self.tone, self.top, self.t) = (tone, top, t);
+                    if !going {
+                        // the liquid at rest, and still (round 34: no wobble after it)
+                        let g = self.g();
+                        self.phase = SHOWN;
+                        self.out = Spr::at(g.out);
+                        self.plateau = Spr::at(g.plateau);
+                        self.cy = Spr::at(g.mid);
+                        self.held_cy = g.mid;
+                    }
+                }
+                return true;
+            }
             if matches!(self.phase, LAUNCH | FADE) {
                 moving |= self.pour.step(dt, (OPEN_RESPONSE, 1.0));
             } else {
@@ -1008,9 +1156,9 @@ pub mod droplet {
             if self.phase == FADE {
                 self.alpha = (self.alpha - dt / 0.18).max(0.0);
                 if self.alpha <= 0.0 {
-                    let tone = self.tone;
+                    let (tone, top) = (self.tone, self.top);
                     *self = Droplet::new();
-                    self.tone = tone;
+                    (self.tone, self.top) = (tone, top);
                     return true;
                 }
                 moving = true;
@@ -1029,15 +1177,22 @@ pub mod droplet {
             matches!(self.phase, LAUNCH | FADE)
         }
 
+        /// Logical (along, in) ranges to device (x0, y0, x1, y1).
+        fn device(&self, a0: f32, a1: f32, d: f32) -> (u32, u32, u32, u32) {
+            let (a0, a1) = (a0.max(0.0), a1.min(self.along()));
+            let d = d.min(self.depth());
+            if self.top {
+                ((a0 * SCALE) as u32, 0, (a1 * SCALE) as u32, (d * SCALE) as u32)
+            } else {
+                (((W - d) * SCALE) as u32, (a0 * SCALE) as u32, (W * SCALE) as u32, (a1 * SCALE) as u32)
+            }
+        }
+
         /// The device rows and columns it can reach this frame (x0, y0, x1, y1).
         pub fn bounds(&self) -> (u32, u32, u32, u32) {
             let (o, half, cy, sh) = self.shape();
-            let reach = o + BREATH + 2.0;
-            let half = half + sh + 1.0;
-            let x0 = ((W - reach).max(0.0) * SCALE) as u32;
-            let y0 = ((cy - half).max(0.0) * SCALE) as u32;
-            let y1 = ((cy + half).min(H) * SCALE) as u32;
-            (x0, y0, (W * SCALE) as u32, y1.max(y0))
+            let (x0, y0, x1, y1) = self.device(cy - half - sh - 1.0, cy + half + sh + 1.0, o + BREATH + 2.0);
+            (x0, y0, x1.max(x0), y1.max(y0))
         }
 
         /// The hit area for a finger, device px (x0, y0, x1, y1), while it can be taken.
@@ -1047,46 +1202,92 @@ pub mod droplet {
             }
             let (o, half, cy, sh) = self.shape();
             let half = half + sh * 0.5 + 24.0;
-            let x0 = ((W - (o + 30.0)).max(0.0) * SCALE) as u32;
-            Some((x0, ((cy - half).max(0.0) * SCALE) as u32, (W * SCALE) as u32, ((cy + half).min(H) * SCALE) as u32))
+            Some(self.device(cy - half, cy + half, o + 30.0))
         }
 
         /// How much of the device pixel (px, py) the droplet covers, 0 to 1.
         pub fn cover(&self, px: u32, py: u32) -> f32 {
-            let reach = self.reach_at((py as f32 + 0.5) / SCALE) * SCALE;
-            let edge = W * SCALE - reach;
-            ((px as f32 + 1.0 - edge).clamp(0.0, 1.0)) * self.alpha
+            let (a, d) = if self.top { (px, py) } else { (py, (W * SCALE) as u32 - 1 - px) };
+            let reach = self.reach_at((a as f32 + 0.5) / SCALE) * SCALE;
+            ((reach - d as f32).clamp(0.0, 1.0)) * self.alpha
         }
 
         pub fn alpha(&self) -> f32 {
             self.alpha
         }
+
+        /// The three loading dots (round 33), device px: their middles and radii, while it has
+        /// not been pulled.
+        pub fn dots(&self, mut f: impl FnMut(f32, f32, f32)) {
+            if !matches!(self.phase, SHOWN | HELD) {
+                return;
+            }
+            let g = self.g();
+            let (o, _, cy, _) = self.shape();
+            let seen = (1.0 - self.pull.max(0.0) / DOT_GONE_AT).clamp(0.0, 1.0) * (self.out.x / g.out).clamp(0.0, 1.0);
+            if seen < 0.02 {
+                return;
+            }
+            // half way out beside the key; under the camera at the top
+            let d = if self.top { TOP_DOTS_AT + (o - g.out) } else { (o / 2.0 + 0.5).max(5.0) };
+            for i in 0..3 {
+                let a = cy + (i as f32 - 1.0) * DOT_GAP;
+                let u = 0.5 + 0.5 * sinf((self.t / DOT_PERIOD - i as f32 * 0.18) * core::f32::consts::TAU);
+                let r = DOT_R * (DOT_LOW + (1.0 - DOT_LOW) * u) * seen;
+                let (x, y) = if self.top { (a, d) } else { (W - d, a) };
+                f(x * SCALE, y * SCALE, r * SCALE);
+            }
+        }
     }
 }
 
-/// The droplet over what is under it, inside its bounds: each row a span from the edge, its
-/// inner end the only pixel that is mixed.
+/// The droplet over what is under it, inside its bounds: beside the power key each row a span
+/// from the edge, at the top each column one, its inner end the only pixel that is mixed; then
+/// its three dots in the accent.
 pub fn paint_droplet(p: &mut Pen<impl Hardware>, d: &droplet::Droplet) {
     let (x0, y0, x1, y1) = d.bounds();
     let colour = d.colour() & 0x00ff_ffff;
     let alpha = d.alpha();
     let clip = p.clip;
-    for py in y0.max(clip.y0)..y1.min(super::H).min(clip.y1) {
-        let reach = d.reach_at((py as f32 + 0.5) / 2.0) * 2.0;
-        if reach <= 0.0 {
-            continue;
-        }
-        let edge = W as f32 - reach;
-        let first = (floor(edge).max(x0 as i32).max(clip.x0 as i32)) as u32;
-        let dest = p.hw.scanout();
-        let row = py as usize * W as usize;
-        for px in first..x1.min(W).min(clip.x1) {
-            let a = ((px as f32 + 1.0 - edge).clamp(0.0, 1.0)) * alpha;
-            if a <= 0.0 {
+    let (ys, ye) = (y0.max(clip.y0), y1.min(super::H).min(clip.y1));
+    let (xs, xe) = (x0.max(clip.x0), x1.min(W).min(clip.x1));
+    if d.top() {
+        // down from the top: each column's reach, once for the rows of this strip
+        for px in xs..xe {
+            let reach = d.reach_at((px as f32 + 0.5) / 2.0) * 2.0;
+            if reach <= ys as f32 {
                 continue;
             }
-            let at = row + px as usize;
-            dest[at] = if a >= 1.0 { 0xff00_0000 | colour } else { mix(dest[at], colour, a) };
+            let dest = p.hw.scanout();
+            for py in ys..ye.min(ceil(reach) as u32) {
+                let a = ((reach - py as f32).clamp(0.0, 1.0)) * alpha;
+                if a <= 0.0 {
+                    continue;
+                }
+                let at = py as usize * W as usize + px as usize;
+                dest[at] = if a >= 1.0 { 0xff00_0000 | colour } else { mix(dest[at], colour, a) };
+            }
+        }
+    } else {
+        for py in ys..ye {
+            let reach = d.reach_at((py as f32 + 0.5) / 2.0) * 2.0;
+            if reach <= 0.0 {
+                continue;
+            }
+            let edge = W as f32 - reach;
+            let first = (floor(edge).max(xs as i32)) as u32;
+            let dest = p.hw.scanout();
+            let row = py as usize * W as usize;
+            for px in first..xe {
+                let a = ((px as f32 + 1.0 - edge).clamp(0.0, 1.0)) * alpha;
+                if a <= 0.0 {
+                    continue;
+                }
+                let at = row + px as usize;
+                dest[at] = if a >= 1.0 { 0xff00_0000 | colour } else { mix(dest[at], colour, a) };
+            }
         }
     }
+    let accent = colors::ACCENT & 0x00ff_ffff;
+    d.dots(|cx, cy, r| disc_rows(p, cx, cy, r, accent, 1.0, super::H as i32));
 }

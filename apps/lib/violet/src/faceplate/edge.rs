@@ -98,27 +98,31 @@ pub fn smooth(x: f32) -> f32 {
     super::spring::smoothstep(0.0, 1.0, x)
 }
 
-/// The rows of the edge (`interactions.edgeRows`): how many, from dot to dot along the edge,
-/// the outer row in from the edge, from row to row, and a dot's radius at rest and fully lit.
+/// The rows of the edge (`interactions.edgeRows`, round 32): how many, from dot to dot along
+/// the edge, the outer row in from the edge, from row to row, a dot's radius from hardly lit
+/// (`min`) to wholly (`max`: solid dots carry their strength in their size, never their
+/// transparency), and how far along its length each row runs (a ramp's inner rows end sooner).
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Rows {
     pub rows: usize,
     pub pitch: f32,
     pub first: f32,
     pub gap: f32,
-    pub rest: f32,
-    pub lit: f32,
+    pub min: f32,
+    pub max: f32,
+    pub reach: [f32; 3],
 }
 
 impl Rows {
     /// Two rows: the form in use.
-    pub const TWO: Rows = Rows { rows: edge_rows::two::ROWS as usize, pitch: edge_rows::two::PITCH, first: edge_rows::two::FIRST, gap: edge_rows::two::GAP, rest: edge_rows::two::REST, lit: edge_rows::two::LIT };
-    /// Three rows of slightly smaller dots, to try (round 27).
-    pub const THREE: Rows = Rows { rows: edge_rows::three::ROWS as usize, pitch: edge_rows::three::PITCH, first: edge_rows::three::FIRST, gap: edge_rows::three::GAP, rest: edge_rows::three::REST, lit: edge_rows::three::LIT };
+    pub const TWO: Rows = Rows { rows: edge_rows::two::ROWS as usize, pitch: edge_rows::two::PITCH, first: edge_rows::two::FIRST, gap: edge_rows::two::GAP, min: edge_rows::two::MIN, max: edge_rows::two::MAX, reach: [edge_rows::two::REACH[0], edge_rows::two::REACH[1], 1.0] };
+    /// Three rows as a ramp (round 32: "rather two rows of dots, or three rows but with a ramp").
+    pub const RAMP: Rows = Rows { rows: edge_rows::ramp::ROWS as usize, pitch: edge_rows::ramp::PITCH, first: edge_rows::ramp::FIRST, gap: edge_rows::ramp::GAP, min: edge_rows::ramp::MIN, max: edge_rows::ramp::MAX, reach: edge_rows::ramp::REACH };
 
-    /// The rows the look in use asks for (the setting `edgeRows`).
+    /// The rows the look in use asks for (the setting `edgeRows`: two, or ramp; the earlier
+    /// "three" is read as the ramp).
     pub fn chosen() -> Rows {
-        if super::look().is("edgeRows", "three") { Rows::THREE } else { Rows::TWO }
+        if super::look().is("edgeRows", "ramp") { Rows::RAMP } else { Rows::TWO }
     }
 }
 
@@ -211,9 +215,12 @@ impl Edge {
                     (r_screen - th.cos() * r, r_screen - th.sin() * r, n / r * r_screen)
                 };
                 let a = s.abs() as f32;
-                let far = a / if s > 0.0 { TOP as f32 } else { SIDE as f32 };
-                dots.push(Dot { a, far, row, x: x as f32, y: y as f32, end: ((1.0 - far) / 0.2).min(1.0) });
+                let far = a / (if s > 0.0 { TOP as f32 } else { SIDE as f32 } * rows.reach[row.min(2)]);
                 u += pitch;
+                if far > 1.0 {
+                    continue;
+                }
+                dots.push(Dot { a, far, row, x: x as f32, y: y as f32, end: ((1.0 - far) / 0.2).min(1.0) });
             }
         }
         dots
@@ -249,10 +256,11 @@ impl Edge {
             return;
         }
         for sd in 0..2 {
-            // the agent is there while it listens: its outer row lit softly near the corner,
-            // breathing slowly, and yours the same (round 27); the two sides out of step
+            // the agent is there while it listens: its rows lit softly near the corner,
+            // breathing slowly, and yours the same; each side on its own breath (design:
+            // sin(t · 1.25 + side · 1.6))
             let reach = if sd == 0 { edge_listening::REACH } else { edge_listening::you::REACH };
-            let breath = reach + edge_listening::BREATH * (self.t * core::f32::consts::TAU / edge_listening::PERIOD + sd as f32 * 1.6).sin();
+            let breath = reach + edge_listening::BREATH * (self.t * 1.25 + sd as f32 * 1.6).sin();
             self.side[sd].step(dt);
             let thinking = sd == 0 && self.phase == Phase::Thinking;
             for i in 0..self.dots.len() {
@@ -267,12 +275,12 @@ impl Edge {
                     let lv = self.side[sd].ago(a / SPEED + row_f * 0.02);
                     (smooth((lv * 1.3 - far - row_f * 0.04) / 0.2), 0.62 + 0.38 * (lv * 1.4).min(1.0))
                 };
-                // round 27: while it listens only the outer row is lit, on its side and on yours
-                // (yours in ink, at you::BRIGHT); the rows further in are only marked. Round 29:
-                // while the agent speaks every row of its side is lit, the voice running through
-                if (row as f32) < edge_listening::ROWS || (sd == 0 && self.phase == Phase::Speaking) {
+                // round 31: while it listens ALL its rows are lit, each a little less than the one
+                // outside it (ROW_BRIGHT), and yours the same at you::BRIGHT (round 27's one row
+                // was a misreading); while the agent speaks the voice runs through them
+                {
                     let bright = if sd == 0 { edge_listening::BRIGHT } else { edge_listening::you::BRIGHT };
-                    let here = bright * smooth((breath - far) / edge_listening::SOFT);
+                    let here = bright * edge_listening::ROW_BRIGHT[row.min(2)] * smooth((breath - far - row_f * 0.03) / edge_listening::SOFT);
                     if here > want * glow {
                         want = here;
                         glow = 1.0;
@@ -293,25 +301,32 @@ impl Edge {
             return;
         }
         let show = smooth(self.born);
-        let Rows { rest: small, lit: large, .. } = self.rows;
+        let Rows { min, max, .. } = self.rows;
         for sd in 0..2 {
             let color = if sd == 0 { accent } else { ink };
             let marked = if sd == 0 { edge_listening::MARKED } else { edge_listening::you::MARKED };
             for (i, dot) in self.dots.iter().enumerate() {
-                let on = if self.reduced { self.want[sd][i] } else { self.lit[sd][i] };
-                // every row is marked, fading along the edge, an inner row less and sooner
-                let f1 = (1.0 - dot.far).max(0.0);
-                let rest = marked[dot.row.min(marked.len() - 1)] * f1.powf(0.9 + dot.row as f32 * 0.3);
-                let alpha = (rest + on * self.glow[sd][i]).min(1.0) * show * dot.end;
-                if alpha < 0.02 {
-                    continue;
-                }
+                let Some(r) = self.radius(sd, i, marked, min, max, show) else { continue };
                 let x = if sd == 1 { self.width - dot.x } else { dot.x };
-                // every row's dots 0.8 the size of the row outside it, lit or not
-                let r = (small + (large - small) * on) * edge_listening::INNER.powi(dot.row as i32);
-                disc(cv, x * SCALE, (top + dot.y) * SCALE, r * SCALE, color, alpha);
+                let half = |v: f32| (v * SCALE * 2.0 + 0.5).floor() / 2.0;
+                disc(cv, half(x), half(top + dot.y), r * SCALE, color, (show * 1.5).min(1.0));
             }
         }
+    }
+}
+
+impl Edge {
+    /// A dot's radius (logical px), None when it is not drawn. Round 32: solid dots. How lit a
+    /// dot is, is its size (min to max, × INNER a row inward), never its transparency; every row
+    /// is marked, fading along the edge, an inner row less and sooner.
+    fn radius(&self, sd: usize, i: usize, marked: [f32; 3], min: f32, max: f32, show: f32) -> Option<f32> {
+        let dot = self.dots[i];
+        let on = if self.reduced { self.want[sd][i] } else { self.lit[sd][i] };
+        let f1 = (1.0 - dot.far).max(0.0);
+        let rest = marked[dot.row.min(marked.len() - 1)] * f1.powf(0.9 + dot.row as f32 * 0.3);
+        let level = (rest + on * self.glow[sd][i]).min(1.0) * dot.end;
+        let r = (min + (max - min) * level) * edge_listening::INNER.powi(dot.row as i32) * (0.35 + 0.65 * show);
+        (level >= 0.04 && r >= 0.3).then_some(r)
     }
 }
 
@@ -345,29 +360,33 @@ mod tests {
 
     #[test]
     fn rows_a_pitch_apart_along_their_own_line() {
-        for rows in [Rows::TWO, Rows::THREE] {
+        for rows in [Rows::TWO, Rows::RAMP] {
             let e = Edge::with_rows(360.0, RADIUS, rows);
             assert_eq!(e.rows(), rows);
             for row in 0..rows.rows {
                 let dots: Vec<&Dot> = e.dots.iter().filter(|d| d.row == row).collect();
-                assert!(dots.len() > 25, "{}", dots.len());
+                assert!(dots.len() > 8, "{}", dots.len());
                 for pair in dots.windows(2) {
                     let gap = (pair[1].x - pair[0].x).hypot(pair[1].y - pair[0].y);
                     // a pitch along the row's own line (round the corner the chord is a hair shorter)
                     assert!((rows.pitch * 0.93..=rows.pitch + 0.01).contains(&gap), "row {row}: {gap}");
                 }
-                // the row keeps its depth: straight down the side and straight along the top
+                // the row keeps its depth: straight along the top, and straight down the side
+                // where it runs that far (a ramp's inner rows end round the corner)
                 let depth = rows.first + rows.gap * row as f32;
-                assert!((dots[0].x - depth).abs() < 0.01 && (dots[dots.len() - 1].y - depth).abs() < 0.01);
+                assert!((dots[dots.len() - 1].y - depth).abs() < 0.01);
+                assert!(rows.reach[row] < 1.0 || (dots[0].x - depth).abs() < 0.01);
             }
             let per_row: Vec<usize> = (0..rows.rows).map(|r| e.dots.iter().filter(|d| d.row == r).count()).collect();
             assert!(per_row.windows(2).all(|p| p[0] > p[1]), "{per_row:?}");
-            // nothing reaches 12 in from the top edge along the top, even lit, or below the field
-            assert!(e.dots.iter().all(|d| d.y < HEIGHT && (d.x < 24.0 || d.y + rows.lit < 12.0)), "{rows:?}");
+            // nothing reaches 13 in from the top edge along the top, even lit (the ramp's inner
+            // row stands 11.6 in), or below the field
+            assert!(e.dots.iter().all(|d| d.y < HEIGHT && (d.x < 24.0 || d.y + rows.max < 13.0)), "{rows:?}");
         }
-        // the numbers of round 27: two rows 4 and 8.5 in, three 3.2, 6.7 and 10.2
-        assert_eq!((Rows::TWO.rows, Rows::TWO.pitch, Rows::TWO.first, Rows::TWO.gap, Rows::TWO.rest, Rows::TWO.lit), (2, 5.0, 4.0, 4.5, 0.6, 1.15));
-        assert_eq!((Rows::THREE.rows, Rows::THREE.pitch, Rows::THREE.first, Rows::THREE.gap, Rows::THREE.rest, Rows::THREE.lit), (3, 4.2, 3.2, 3.5, 0.5, 0.95));
+        // the numbers of round 32: two rows 4 and 8.6 in; the ramp 3.8, 7.7 and 11.6, its inner
+        // rows running 0.68 and 0.4 as far
+        assert_eq!((Rows::TWO.rows, Rows::TWO.pitch, Rows::TWO.first, Rows::TWO.gap, Rows::TWO.min, Rows::TWO.max), (2, 5.0, 4.0, 4.6, 0.5, 1.3));
+        assert_eq!((Rows::RAMP.rows, Rows::RAMP.pitch, Rows::RAMP.first, Rows::RAMP.gap, Rows::RAMP.min, Rows::RAMP.max, Rows::RAMP.reach), (3, 4.6, 3.8, 3.9, 0.46, 1.2, [1.0, 0.68, 0.4]));
         // with the default look, two
         assert_eq!(Edge::with(360.0, RADIUS).rows(), Rows::TWO);
     }
@@ -379,15 +398,17 @@ mod tests {
         wear(settings_from(&[]));
         let mut e = Edge::new(360.0);
         assert_eq!(e.rows(), Rows::TWO);
-        // the owner chooses three rows: the edge takes them when it next comes into view, and
-        // keeps what it is doing
-        wear(settings_from(&[("edgeRows", "three")]));
-        e.phase = Phase::Listening;
-        e.start();
-        assert_eq!((e.rows(), e.phase), (Rows::THREE, Phase::Listening));
-        assert_eq!(e.dots.iter().map(|d| d.row).max(), Some(2));
-        assert!(e.lit.iter().chain(&e.want).chain(&e.glow).all(|v| v.len() == e.dots.len()));
-        run(&mut e, 0.5);
+        // the owner chooses the ramp: the edge takes it when it next comes into view, and keeps
+        // what it is doing (the earlier "three" is the ramp too)
+        for choice in ["ramp", "three"] {
+            wear(settings_from(&[("edgeRows", choice)]));
+            e.phase = Phase::Listening;
+            e.start();
+            assert_eq!((e.rows(), e.phase), (Rows::RAMP, Phase::Listening));
+            assert_eq!(e.dots.iter().map(|d| d.row).max(), Some(2));
+            assert!(e.lit.iter().chain(&e.want).chain(&e.glow).all(|v| v.len() == e.dots.len()));
+            run(&mut e, 0.5);
+        }
         // one made with `with` stays at two whatever the setting
         let mut fixed = Edge::with(360.0, RADIUS);
         fixed.start();
@@ -407,27 +428,28 @@ mod tests {
     }
 
     #[test]
-    fn listening_only_the_outer_row_is_lit_on_both_sides_and_breathes_without_sound() {
-        for rows in [Rows::TWO, Rows::THREE] {
+    fn listening_every_row_is_lit_on_both_sides_a_little_less_inward_and_breathes_without_sound() {
+        for rows in [Rows::TWO, Rows::RAMP] {
             let mut e = Edge::with_rows(360.0, RADIUS, rows);
             e.phase = Phase::Listening;
             e.start();
             run(&mut e, 3.0);
-            let near = |row: usize| e.dots.iter().position(|d| d.row == row && d.a < 1.0).unwrap();
-            // the agent's outer row, silent: bright near the corner, at most BRIGHT
-            assert!(e.lit[0][near(0)] > 0.8 && e.lit[0][near(0)] <= edge_listening::BRIGHT + 0.001, "{}", e.lit[0][near(0)]);
-            // yours the same, at you::BRIGHT
-            assert!(e.lit[1][near(0)] > 0.6 && e.lit[1][near(0)] <= edge_listening::you::BRIGHT + 0.001, "{}", e.lit[1][near(0)]);
-            // the rows further in are not lit, only marked
-            for sd in 0..2 {
-                assert!(e.dots.iter().zip(&e.lit[sd]).filter(|(d, _)| d.row > 0).all(|(_, v)| *v < 0.01));
+            let near = |row: usize| e.dots.iter().position(|d| d.row == row && d.a < 3.0).unwrap();
+            for row in 0..rows.rows {
+                let most = edge_listening::ROW_BRIGHT[row];
+                // the agent's rows, silent: lit near the corner, each at most BRIGHT × its row's
+                let v = e.lit[0][near(row)];
+                assert!(v > 0.7 * edge_listening::BRIGHT * most && v <= edge_listening::BRIGHT * most + 0.001, "row {row}: {v}");
+                // yours the same, at you::BRIGHT
+                let v = e.lit[1][near(row)];
+                assert!(v > 0.7 * edge_listening::you::BRIGHT * most && v <= edge_listening::you::BRIGHT * most + 0.001, "row {row}: {v}");
             }
-            // and beyond its reach the outer row is dark
+            // beyond its reach the outer row is dark
             let far = e.dots.iter().position(|d| d.row == 0 && d.far > 0.95).unwrap();
             assert!(e.lit[0][far] < 0.05, "{}", e.lit[0][far]);
             // it breathes
             let lit_now: f32 = e.lit[0].iter().sum();
-            run(&mut e, 2.5);
+            run(&mut e, 1.2);
             let lit_later: f32 = e.lit[0].iter().sum();
             assert!((lit_now - lit_later).abs() > 0.05, "{lit_now} {lit_later}");
             // sound on your side does not move the agent's
@@ -439,43 +461,30 @@ mod tests {
         }
     }
 
-    /// The largest radius drawn (device px) and the strongest alpha of a dot's middle, by row,
-    /// on one side.
-    fn drawn(e: &Edge, sd: usize) -> Vec<(f32, f32)> {
-        let mut cv = Canvas::new(720, 128);
-        e.draw(&mut cv, 0.0, 0xffff_ffff, 0xffff_ffff);
-        let mut out = vec![(0.0f32, 0.0f32); e.rows.rows];
-        for (i, d) in e.dots.iter().enumerate() {
-            if d.a > 2.0 || d.x > 30.0 {
-                continue;
-            }
-            let x = if sd == 1 { e.width - d.x } else { d.x };
-            let (cx, cy) = ((x * SCALE) as usize, (d.y * SCALE) as usize);
-            let alpha = (cv.px[cy * 720 + cx] & 0xff) as f32 / 255.0;
-            let on = e.lit[sd][i];
-            let r = (e.rows.rest + (e.rows.lit - e.rows.rest) * on) * edge_listening::INNER.powi(d.row as i32);
-            let o = &mut out[d.row];
-            *o = (o.0.max(r), o.1.max(alpha));
-        }
-        out
-    }
-
     #[test]
-    fn inner_rows_are_marked_and_their_dots_smaller_than_the_row_outside() {
-        let mut e = Edge::with_rows(360.0, RADIUS, Rows::THREE);
+    fn solid_dots_their_light_is_their_size_and_inner_rows_are_smaller() {
+        let mut e = Edge::with_rows(360.0, RADIUS, Rows::RAMP);
         e.phase = Phase::Listening;
         e.start();
         run(&mut e, 3.0);
+        let Rows { min, max, .. } = e.rows;
         for sd in 0..2 {
-            let rows = drawn(&e, sd);
             let marked = if sd == 0 { edge_listening::MARKED } else { edge_listening::you::MARKED };
-            // the outer row lit, the inner ones at their marks near the corner
-            assert!(rows[0].1 > 0.7, "{sd} {rows:?}");
-            for (row, (r, alpha)) in rows.iter().enumerate().skip(1) {
-                assert!((alpha - marked[row]).abs() < 0.04, "{sd} row {row}: {alpha} (marked {})", marked[row]);
-                assert!((r / rows[row - 1].0) < 0.81, "{sd} row {row}: {r} after {}", rows[row - 1].0);
-            }
+            // near the corner each row's dot is smaller than the one outside it
+            let r: Vec<f32> = (0..3).map(|row| {
+                let i = e.dots.iter().position(|d| d.row == row && d.a < 3.0).unwrap();
+                e.radius(sd, i, marked, min, max, 1.0).unwrap()
+            }).collect();
+            assert!(r[0] > r[1] && r[1] > r[2], "{sd} {r:?}");
+            assert!(r[0] <= max + 1e-4 && r[2] >= min * edge_listening::INNER.powi(2) - 1e-4, "{r:?}");
         }
+        // drawn, a dot's middle is wholly the colour (solid, not see-through)
+        let mut cv = Canvas::new(720, 128);
+        e.draw(&mut cv, 0.0, 0xffff_ffff, 0xffff_ffff);
+        let i = e.dots.iter().position(|d| d.row == 0 && d.a < 3.0).unwrap();
+        let d = e.dots[i];
+        let (cx, cy) = (((d.x * SCALE * 2.0 + 0.5).floor() / 2.0) as usize, ((d.y * SCALE * 2.0 + 0.5).floor() / 2.0) as usize);
+        assert_eq!(cv.px[cy * 720 + cx] & 0xff, 0xff);
     }
 
     /// The top of a screen with the edge listening (two rows, or three with `VIOLET_EDGE_ROWS`
@@ -485,7 +494,7 @@ mod tests {
     #[ignore]
     fn draw_the_edge_listening() {
         let Ok(out) = std::env::var("VIOLET_DRAW_TO") else { return };
-        let rows = if std::env::var("VIOLET_EDGE_ROWS").as_deref() == Ok("three") { Rows::THREE } else { Rows::TWO };
+        let rows = if std::env::var("VIOLET_EDGE_ROWS").as_deref() == Ok("ramp") { Rows::RAMP } else { Rows::TWO };
         let you: f32 = std::env::var("VIOLET_EDGE_YOU").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
         let mut e = Edge::with_rows(360.0, RADIUS, rows);
         e.phase = Phase::Listening;
@@ -519,10 +528,10 @@ mod tests {
         e.phase = Phase::Thinking;
         e.start();
         run(&mut e, 1.5);
-        // a bead is lit on an inner row, where nothing listens; your side has only its
-        // listening floor (the outer row)
-        assert!(e.dots.iter().zip(&e.lit[0]).any(|(d, v)| d.row == 1 && d.far > 0.3 && *v > 0.2));
-        assert!(e.dots.iter().zip(&e.lit[1]).all(|(d, v)| d.row == 0 || *v < 0.01));
+        // a bead is lit beyond where listening reaches, on the agent's side; yours has only its
+        // listening floor there (nothing)
+        assert!(e.dots.iter().zip(&e.lit[0]).any(|(d, v)| d.far > 0.86 && d.far < 0.97 && *v > 0.05), "no bead");
+        assert!(e.dots.iter().zip(&e.lit[1]).all(|(d, v)| d.far < 0.86 || *v < 0.02));
         let mut cv = Canvas::new(720, 128);
         e.draw(&mut cv, 0.0, ACCENT, INK);
         assert!(cv.px.iter().any(|p| p & 0x00ff_ffff != 0));

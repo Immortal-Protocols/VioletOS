@@ -440,6 +440,8 @@ impl App {
             let j = self.joining.take().unwrap();
             let ok = self.state.connected != 0
                 && matches!(&self.state.last, Some((what, true, _)) if what == "join");
+            // joined, or refused (handset.js `join`)
+            violet::faceplate::feel::haptic(if ok { "success" } else { "error" });
             if ok {
                 println!("wifi: joined {}", j.net.name());
                 let key = joined_key(j.key, self.state.keys, self.state.transition_disable);
@@ -655,12 +657,20 @@ impl App {
                 self.touch = Some(Touch { start: (x, y), last: (x, y), scroll0: self.scroll, dragging: false });
                 if on_keys {
                     self.keyboard.pressed = self.keyboard.key_at(x, y);
+                    // every key of the keyboard is felt as it goes down (keyboard.js)
+                    if self.keyboard.pressed.is_some() {
+                        violet::faceplate::feel::haptic("tick");
+                    }
                     if self.keyboard.pressed == Some(Key::Back) {
                         self.held_back = Some(Instant::now());
                         self.type_key(Key::Back);
                     }
                 } else {
                     self.pressed = self.hit(x, y);
+                    // the back key (square) and Join (strong) are felt as they go down
+                    if matches!(self.pressed, Some(Hit::Home | Hit::Connect)) {
+                        violet::faceplate::feel::haptic("press");
+                    }
                 }
             }
             TOUCH_MOVE => {
@@ -672,6 +682,10 @@ impl App {
                     let k = self.keyboard.key_at(x, y);
                     if k != self.keyboard.pressed {
                         self.held_back = None;
+                        // slid onto another key
+                        if k.is_some() {
+                            violet::faceplate::feel::haptic("tick");
+                        }
                     }
                     self.keyboard.pressed = k;
                     return;

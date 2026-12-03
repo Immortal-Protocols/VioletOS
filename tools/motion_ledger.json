@@ -13,6 +13,11 @@
   "found": "blocked",
   "note": "The nod changes only the island's height (ih0 + nod, 7 or 9 px on snap). The island is drawn in the top band by system/compositor. I searched apps/open/agent/src, the faceplate lib and runtime/open for nod, island and pull and found no island dip. edge.rs:146 has a `pull` field, but only its test at edge.rs:357 sets it."
  },
+ "os/agent.js js: const out = new SpringValue(0, { spring: N.shape, precision: 0.01 }), bump = new SpringValue(0, { spring: N.wobble, precision: 0.01 }), grow2 = new SpringValue(": {
+  "value": "const out = new SpringValue(0, { spring: N.shape, precision: 0.01 }), bump = new SpringValue(0, { spring: N.wobble, precision: 0.01 }), grow2 = new SpringValue(0, { spring: N.hint, precision: 0.01 }), cS = new SpringValue(N.keyY, { spring: N.shape, precision: 0.01 });",
+  "status": "todo",
+  "where": ""
+ },
  "os/agent.js js: const p = new SpringValue(0, { spring: 'sheet', precision: 0.0015, onUpdate: () => place() }); // 0 the island · 1 the whole screen": {
   "value": "const p = new SpringValue(0, { spring: 'sheet', precision: 0.0015, onUpdate: () => place() }); // 0 the island · 1 the whole screen",
   "status": "todo",
@@ -49,9 +54,10 @@
   "note": "Design (agent.js:186): a new message rises 36 px from scale 0.92 and opacity 0 to its place over 340 ms on cubic-bezier(0.2,0.9,0.25,1). Port: the conversation is laid out from the bottom and every line is drawn at its final place each frame. No per-message time or Motion exists. The only Instants in agent/src/faceplate.rs are the dictation start, the figure clock and the grille clock (lines 22, 34, 39)."
  },
  "os/agent.js js: function grow(velocity = 0) { if (!active) return; open = true; closing = false; clearTimeout(hush); haptic('commit'); const thrown = Math.abs(velocity) > 0.4; ": {
-  "value": "function grow(velocity = 0) { if (!active) return; open = true; closing = false; clearTimeout(hush); haptic('commit'); const thrown = Math.abs(velocity) > 0.4; p.to(1, thrown ? { spring: 'throw', velocity } : { spring: OPENS, velocity: (1 - p.value) / OPEN.tau }).then(() => { if (open) e.set(0); }); scrollEnd(); }",
+  "value": "function grow(velocity = 0) { if (!active) return; open = true; closing = false; clearTimeout(hush); haptic('commit'); const thrown = Math.abs(velocity) > 0.4; void thrown; p.to(1, { spring: OPEN.spring, velocity }).then(() => { if (open) e.set(0); }); scrollEnd(); }",
   "status": "todo",
-  "where": ""
+  "where": "",
+  "previous": "function grow(velocity = 0) { if (!active) return; open = true; closing = false; clearTimeout(hush); haptic('commit'); const thrown = Math.abs(velocity) > 0.4; p.to(1, thrown ? { spring: 'throw', velocity } : { spring: OPENS, velocity: (1 - p.value) / OPEN.tau }).then(() => { if (open) e.set(0); }); scrollEnd(); }"
  },
  "os/agent.js js: function grow(velocity = 0) { if (!active) return; open = true; closing = false; clearTimeout(hush); haptic('commit'); p.to(1, { spring: Math.abs(velocity) > 0.": {
   "value": "function grow(velocity = 0) { if (!active) return; open = true; closing = false; clearTimeout(hush); haptic('commit'); p.to(1, { spring: Math.abs(velocity) > 0.4 ? 'throw' : 'sheet', velocity }).then(() => { if (open) e.set(0); }); scrollEnd(); }",

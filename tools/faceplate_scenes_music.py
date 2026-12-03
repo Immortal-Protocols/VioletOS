@@ -1,9 +1,10 @@
 """Scenes of Music for tools/faceplate_host.py (see tools/faceplate_scenes.py).
 
 Round 23: Music opens on the genres, two to a row (166 square, 4 apart, the list from 162);
-a genre opens to its tapes. The three mixtapes are the application's own
-(apps/open/music/src/synth.rs): Field tape in Lo-Fi Hip-Hop, Night drive in Synth-Pop,
-Workshop in Cool Jazz.
+a genre opens to its tapes. The mixtapes are the reference's own library (os/synth.js
+`library`, apps/open/music/src/tapes_data.rs by tools/locomo_tapes.py): in every genre its
+built-in tape (Field tape in Lo-Fi Hip-Hop, Night drive in Synth-Pop, Workshop in Cool Jazz)
+and the stand-ins for what Locomo makes, named by a day.
 
 The pictures of the player show a track at 0:04 with its grille alive. So that the same
 moment can be drawn every time, VIOLET_MUSIC_HOLD=3750 makes the application wind a track
@@ -35,6 +36,13 @@ def tape(session):
     session.tap(*LOFI)
     session.settle()
     session.tap(*FIRST_TAPE)
+    session.settle()
+
+
+def genre(session):
+    """Lo-Fi Hip-Hop: Field tape and 2 December (handoff/screens/music-shelf)."""
+    lift(session, 400)
+    session.tap(*LOFI)
     session.settle()
 
 
@@ -79,6 +87,7 @@ SCENES = {
     "music-genres-end": app("music", then=lambda s: [lift(s, 450) for _ in range(3)]),
     "music-find": app("music", then=typed(*FIELD, "house")),
     "music-none": held(1300, app("music", then=typed(*FIELD, "dsd"))),
+    "music-shelf": app("music", then=genre),
     "music-tape": app("music", then=tape),
     "music-player": app("music", then=play(2), env=HOLD),
     "music-player-bars": app("music", then=play(1), env=HOLD),

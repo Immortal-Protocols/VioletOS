@@ -138,6 +138,8 @@ impl Model {
             }
             ["paired", addr] => {
                 self.pairing = None;
+                // a device paired
+                violet::faceplate::feel::haptic("success");
                 let name = self.nearby.iter().find(|n| n.addr == *addr).map_or_else(|| addr.to_string(), |n| n.name.clone());
                 self.note = format!("Paired with {name}");
                 self.note_bad = false;
@@ -414,7 +416,13 @@ impl App {
             return;
         }
         match kind {
-            TOUCH_DOWN => self.pressed = self.hit(x, y),
+            TOUCH_DOWN => {
+                self.pressed = self.hit(x, y);
+                // the back key is square: felt as it goes down
+                if self.pressed == Some(Hit::Back) {
+                    violet::faceplate::feel::haptic("press");
+                }
+            }
             TOUCH_UP => {
                 let Some(h) = self.pressed.take() else { return };
                 if self.hit(x, y) != Some(h) {

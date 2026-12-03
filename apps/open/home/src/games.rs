@@ -104,10 +104,11 @@ pub fn with(list: &[String], id: &str, on: bool) -> Vec<String> {
     out
 }
 
-/// The games on Home until the owner changes it: Meld and Moon Lander, which the owner kept
-/// on Home on 3 December ("remove all the apps from the home screen we haven't built, except
-/// for the meld ball thing and the moonlander game"); the Arcade's key takes them off.
-pub const FIRST: [&str; 2] = ["meld", "moonlander"];
+/// The games on Home until the owner changes it: none, as in the reference (`homeGames: []`
+/// in os/shell.js; a game lives in the Arcade, whose key puts it on Home). The owner, 3
+/// December: "Keep Wonderdawg's other apps off the home screen" (Meld and Moon Lander had been
+/// kept on Home by default earlier that day).
+pub const FIRST: [&str; 0] = [];
 
 /// The games that have a tile on Home, as stored now (never stored: `FIRST`; stored as none:
 /// "-" in every part).
@@ -193,14 +194,11 @@ mod first_tests {
     use super::*;
 
     #[test]
-    fn never_stored_is_the_owners_first_pick_on_the_phone_and_stored_none_is_none() {
+    fn never_stored_puts_no_game_on_home_and_stored_none_is_none() {
         let _look = violet::faceplate::look::hold_worn();
+        // never stored: no game on Home, on the phone as on the Mac (the reference's Home)
         let never = stored_or_first(&["", "error unknown", "", ""]);
-        if cfg!(target_os = "macos") {
-            assert!(never.is_empty());
-        } else {
-            assert_eq!(never, ["meld", "moonlander"]);
-        }
+        assert!(never.is_empty(), "{never:?}");
         assert!(stored_or_first(&["-", "-", "-", "-"]).is_empty());
         assert_eq!(stored_or_first(&["chess", "-", "-", "-"]), ["chess"]);
     }

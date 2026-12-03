@@ -172,6 +172,11 @@ test-unit:
 	python3 tools/test_net_relay.py
 	"$(HOST_RUSTC)" --edition=2021 --test -O services/power/policy.rs -o build/tests/power_policy
 	build/tests/power_policy
+	@# The vibration motor (PM6125 GPIO9, behind its read-only check) and the runtime's haptics.
+	"$(HOST_RUSTC)" --edition=2021 --test -O services/power/motor.rs -o build/tests/power_motor
+	build/tests/power_motor
+	"$(HOST_RUSTC)" --edition=2021 --test -O runtime/open/haptic.rs -o build/tests/haptic_host
+	build/tests/haptic_host
 	"$(HOST_RUSTC)" --edition=2021 --test -O -A dead_code runtime/open/tests/powerctl_host.rs -o build/tests/powerctl_host
 	build/tests/powerctl_host
 	@mkdir -p build/tests/power2

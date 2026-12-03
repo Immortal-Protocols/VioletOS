@@ -185,6 +185,8 @@ impl Calc {
                     self.current = number(compute(a, op, b));
                 }
                 self.fresh = true;
+                // equals is felt as the sum is worked out, or refused (calculator.js)
+                fp::feel::haptic(if self.current == "Error" { "error" } else { "commit" });
             }
             "+" | "−" | "×" | "÷" => {
                 self.accumulator = if let Some(op) = self.op.filter(|_| !self.fresh) {
@@ -203,6 +205,7 @@ impl Calc {
     }
     fn backspace(&mut self) {
         if !self.fresh && self.current != "Error" {
+            fp::feel::haptic("tick");
             self.current.pop();
             if self.current.is_empty() || self.current == "-" {
                 self.current = "0".into()
@@ -373,6 +376,12 @@ impl Face {
     }
 }
 
+/// Every key of the deck is square but the zero, which spans two columns (calculator.js:
+/// `shape="square"` but for the zero's `label`): a square key is felt as it goes down.
+fn square(i: usize) -> bool {
+    i != 16
+}
+
 fn key_at(x: i32, y: i32) -> Option<usize> {
     (0..KEYS.len()).find(|&i| cell_rect(i).contains(x, y))
 }
@@ -444,6 +453,10 @@ fn main() {
             } else if e.kind == device::TOUCH_DOWN {
                 let hit = key_at(e.x, e.y);
                 face.held = hit;
+                // the key is felt as it goes down, on the frame it is drawn down
+                if let Some(i) = hit {
+                    fp::feel::key_down(face.calc.key(i).1, square(i));
+                }
                 start = Some((e.x, e.y, hit));
                 hit.map_or(nothing, cell_rect)
             } else if e.kind == device::TOUCH_MOVE {
@@ -533,6 +546,31 @@ mod tests {
         c.press("=");
         assert_eq!(c.current, "7087.5");
     }
+    #[test]
+    fn equals_is_felt_as_a_commit_or_an_error_and_a_swipe_back_as_a_tick() {
+        use violet::faceplate::feel;
+        feel::record(true);
+        let mut c = Calc::new();
+        for k in ["1", "2", "+", "3"] {
+            c.press(k)
+        }
+        assert_eq!(feel::take(), Vec::<&str>::new(), "digits and operations are felt as they go down, not here");
+        c.backspace();
+        assert_eq!(feel::take(), ["tick"]);
+        c.press("4");
+        c.press("=");
+        assert_eq!(feel::take(), ["commit"]);
+        for k in ["÷", "0", "="] {
+            c.press(k)
+        }
+        assert_eq!(feel::take(), ["error"]);
+        c.backspace();
+        assert_eq!(feel::take(), Vec::<&str>::new(), "nothing to take back from an error");
+        feel::record(false);
+        // every key but the wide zero is square: all of them press as they go down but the zero
+        assert!(square(0) && square(18) && !square(16));
+    }
+
     #[test]
     fn zero_division_and_recovery() {
         let mut c = Calc::new();

@@ -54,6 +54,20 @@ const BECOMES: [u8; 4] = *b"qrbn";
 const GRAB: (f32, f32) = (space::S32, space::S4);
 const SHEET_BEYOND: f32 = space::S8;
 
+/// What a move made is felt as (chess.js `make`): the game over, a king in check, a piece
+/// taken, or a plain move.
+fn move_feel(over: bool, check: bool, took: bool) -> &'static str {
+    if over {
+        "success"
+    } else if check {
+        "warning"
+    } else if took {
+        "commit"
+    } else {
+        "press"
+    }
+}
+
 fn safe_bottom() -> f32 {
     tokens::device::HANDSET.safe_bottom
 }
@@ -509,11 +523,15 @@ impl Game {
         self.carry = None;
         self.back = None;
         self.promotion = None;
+        // a move is felt (chess.js `make`): the end of the game, a check, a piece taken, a move
+        fp::feel::haptic(move_feel(self.over(), self.pos.check(self.pos.turn), taken != b'.'));
     }
 
     fn choose(&mut self, sq: usize) {
         self.picked = Some(sq);
         self.picked_at = Instant::now();
+        // a piece lifted
+        fp::feel::haptic("tick");
     }
 
     /// A pawn that reaches the far row becomes the piece that is chosen.
@@ -577,11 +595,18 @@ impl Game {
             Target::Scrim => self.close_sheet(),
             Target::Board(sq) => self.select(sq),
             Target::Other(i) => {
+                // a choice in the segmented control is felt when it changes
+                if self.phone != (i == 1) {
+                    fp::feel::haptic("tick");
+                }
                 self.set_other(i == 1);
                 let velocity = self.seat.velocity;
                 self.seat.to(i as f32, velocity);
             }
-            Target::NewGame => self.fresh(),
+            Target::NewGame => {
+                fp::feel::haptic("commit");
+                self.fresh()
+            }
             Target::Nothing => {}
         }
     }
@@ -864,6 +889,10 @@ fn main() {
                 let target = game.hit(x, y);
                 game.pressed = target == Target::NewGame;
                 dirty |= game.pressed;
+                if game.pressed {
+                    // New game is a strong key: felt as it goes down
+                    fp::feel::key_down(Tone::Strong, false);
+                }
                 down = Some((x, y, target));
             }
             device::TOUCH_MOVE => {
@@ -977,6 +1006,40 @@ mod tests {
         assert_eq!(g.pos.board[at("e4")], b'P');
         assert_eq!(g.flights.len(), 1);
         assert!(g.last.is_some_and(|m| m.from == at("e2") && m.to == at("e4")));
+    }
+
+    #[test]
+    fn a_piece_lifted_ticks_and_a_move_is_felt_by_what_it_does() {
+        use violet::faceplate::feel;
+        feel::record(true);
+        let mut g = game();
+        g.select(at("e2"));
+        assert_eq!(feel::take(), ["tick"]);
+        g.select(at("e4"));
+        assert_eq!(feel::take(), ["press"]);
+        let mut felt = Vec::new();
+        for (from, to) in [("d7", "d5"), ("e4", "d5")] {
+            g.select(at(from));
+            felt.extend(feel::take());
+            g.select(at(to));
+            felt.extend(feel::take());
+        }
+        assert_eq!(felt, ["tick", "press", "tick", "commit"]);
+        // the fool's mate ends in success
+        let mut g = game();
+        for (from, to) in [("f2", "f3"), ("e7", "e5"), ("g2", "g4"), ("d8", "h4")] {
+            g.select(at(from));
+            g.select(at(to));
+        }
+        assert_eq!(feel::take().last(), Some(&"success"));
+        assert_eq!(move_feel(false, true, true), "warning");
+        // the other side: a tick only when the choice changes; New game commits
+        g.tap(Target::Other(0));
+        assert_eq!(feel::take(), Vec::<&str>::new());
+        g.tap(Target::Other(1));
+        g.tap(Target::NewGame);
+        assert_eq!(feel::take(), ["tick", "commit"]);
+        feel::record(false);
     }
 
     #[test]

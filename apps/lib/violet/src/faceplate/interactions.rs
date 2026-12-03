@@ -173,6 +173,7 @@ pub mod agent_open {
     #[allow(unused_imports)]
     use super::*;
     pub const SPRING: Spring = spring(0.344, 1.0);
+    pub const CLOSE_TAU: f32 = 0.075;
     pub const SEEN_FROM: f32 = 0.88;
     pub const WHOLE_AT: f32 = 0.995;
     pub const SCALE_FROM: f32 = 0.96;
@@ -183,16 +184,52 @@ pub mod droplet {
     use super::*;
     pub const KEY_Y: f32 = 297.5;
     pub const KEY_LEN: f32 = 72.0;
-    pub const OUT: f32 = 16.0;
-    pub const CORNER: f32 = 14.0;
-    pub const FILLET: f32 = 12.0;
+    pub const OUT: f32 = 15.0;
+    pub const PLATEAU: f32 = 46.0;
+    pub const SHOULDER: f32 = 30.0;
+    pub const SHOULDER_GROWS: f32 = 0.9;
+    pub const EASE: [f32; 2] = [0.42, 0.62];
     pub const SWELL: f32 = 0.25;
+    pub const FOLLOWS: f32 = 0.5;
     pub const COMMIT: f32 = 96.0;
     pub const FLICK: f32 = 550.0;
     pub const PUSH_AWAY: f32 = 14.0;
-    pub const SHAPE: Spring = spring(0.3, 0.7);
+    pub const SHAPE: Spring = spring(0.34, 0.62);
+    pub const WOBBLE: Spring = spring(0.5, 0.42);
+    pub const BREATH: f32 = 1.6;
+    pub const BREATH_RATE: f32 = 2.1;
+    pub const BECKON_EVERY: f32 = 3.2;
+    pub const BECKON: f32 = 150.0;
     pub const HINT: Spring = spring(0.4, 1.0);
     pub const HINT_BY: f32 = 10.0;
+    pub const SWEEP: f32 = 60.0;
+    pub const WAVE: f32 = 150.0;
+    pub const MELTS: f32 = 0.25;
+    pub mod dots {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const R: f32 = 1.7;
+        pub const GAP: f32 = 7.0;
+        pub const LOW: f32 = 0.5;
+        pub const PERIOD: f32 = 1.2;
+        pub const GONE_AT: f32 = 22.0;
+    }
+    pub mod top {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const CENTRE: f32 = 180.0;
+        pub mod camera {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const Y: f32 = 18.0;
+            pub const R: f32 = 10.0;
+        }
+        pub const OUT: f32 = 39.0;
+        pub const PLATEAU: f32 = 34.0;
+        pub const SHOULDER: f32 = 12.0;
+        pub const SHOULDER_GROWS: f32 = 0.55;
+        pub const DOTS_AT: f32 = 33.5;
+    }
 }
 pub mod chess {
     #[allow(unused_imports)]
@@ -277,14 +314,14 @@ pub mod edge_listening {
     pub const PERIOD: f32 = 5.03;
     pub const ROWS: f32 = 3.0;
     pub const ROW_BRIGHT: [f32; 3] = [1.0, 0.84, 0.68];
-    pub const INNER: f32 = 0.86;
-    pub const MARKED: [f32; 3] = [0.56, 0.42, 0.32];
+    pub const INNER: f32 = 0.82;
+    pub const MARKED: [f32; 3] = [0.2, 0.14, 0.1];
     pub mod you {
         #[allow(unused_imports)]
         use super::*;
-        pub const BRIGHT: f32 = 0.74;
+        pub const BRIGHT: f32 = 0.8;
         pub const REACH: f32 = 0.8;
-        pub const MARKED: [f32; 3] = [0.5, 0.38, 0.28];
+        pub const MARKED: [f32; 3] = [0.2, 0.14, 0.1];
     }
 }
 pub mod edge_rows {
@@ -296,19 +333,21 @@ pub mod edge_rows {
         pub const ROWS: f32 = 2.0;
         pub const PITCH: f32 = 5.0;
         pub const FIRST: f32 = 4.0;
-        pub const GAP: f32 = 4.5;
-        pub const REST: f32 = 0.6;
-        pub const LIT: f32 = 1.15;
+        pub const GAP: f32 = 4.6;
+        pub const MIN: f32 = 0.5;
+        pub const MAX: f32 = 1.3;
+        pub const REACH: [f32; 2] = [1.0, 1.0];
     }
-    pub mod three {
+    pub mod ramp {
         #[allow(unused_imports)]
         use super::*;
         pub const ROWS: f32 = 3.0;
-        pub const PITCH: f32 = 4.4;
-        pub const FIRST: f32 = 3.4;
-        pub const GAP: f32 = 3.8;
-        pub const REST: f32 = 0.62;
-        pub const LIT: f32 = 1.05;
+        pub const PITCH: f32 = 4.6;
+        pub const FIRST: f32 = 3.8;
+        pub const GAP: f32 = 3.9;
+        pub const MIN: f32 = 0.46;
+        pub const MAX: f32 = 1.2;
+        pub const REACH: [f32; 3] = [1.0, 0.68, 0.4];
     }
 }
 pub mod island {

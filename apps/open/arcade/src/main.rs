@@ -257,6 +257,8 @@ impl Arcade {
     fn edit(&mut self, on: bool) {
         if self.editing != on {
             self.editing = on;
+            // edit mode begins with a commit and ends with a tick (arcade.js `edit`)
+            fp::feel::haptic(if on { "commit" } else { "tick" });
             self.edit_began = Instant::now();
             self.stale = true;
             if !on {
@@ -277,6 +279,8 @@ impl Arcade {
         }
         self.on_home = next;
         self.stale = true;
+        // a game put on Home is a success; taken off, a tick
+        fp::feel::haptic(if on { "success" } else { "tick" });
         // a notice already out stays where it is and says the new thing; else it comes out
         let now = Instant::now();
         let mut drop = self.notice.take().map_or(Glide::at(0.0), |n| n.drop);
@@ -328,6 +332,10 @@ impl Arcade {
                 self.down = Some(Down { x, y, at: now, dragging: caught, held: false });
                 // (in edit mode a touch on a tile does not open it, nor press it)
                 self.pressed = if caught { None } else { self.hit(x, y).filter(|h| !(self.editing && matches!(h, Hit::Game(_)))) };
+                // the key at the foot (Done, strong; Make a game, accent) is felt as it goes down
+                if self.pressed == Some(Hit::Foot) {
+                    fp::feel::key_down(if self.editing { Tone::Strong } else { Tone::Accent }, false);
+                }
                 self.stale = true;
                 true
             }
@@ -690,6 +698,7 @@ mod tests {
         let mut arcade = Arcade::new();
         arcade.games = games_of("chess\tChess\nmeld\tMeld\n", &[]);
         let (x, y) = (fp::px(100.0), fp::px(350.0));
+        fp::feel::record(true);
         arcade.touch(device::TOUCH_DOWN, x, y);
         assert_eq!(arcade.pressed, Some(Hit::Game(1)));
         assert!(arcade.hold_due().is_some_and(|d| d > Duration::ZERO));
@@ -699,6 +708,7 @@ mod tests {
         assert!(arcade.editing);
         // the lift of the finger that held opens nothing
         arcade.touch(device::TOUCH_UP, x, y);
+        assert_eq!(fp::feel::take(), ["commit"], "edit mode begins with a commit");
         assert!(arcade.editing && arcade.pressed.is_none());
         // a touch on a tile in edit mode does nothing; beside the tiles it ends edit mode
         arcade.touch(device::TOUCH_DOWN, x, y);
@@ -707,6 +717,8 @@ mod tests {
         arcade.touch(device::TOUCH_DOWN, fp::px(260.0), fp::px(350.0));
         arcade.touch(device::TOUCH_UP, fp::px(260.0), fp::px(350.0));
         assert!(!arcade.editing);
+        assert_eq!(fp::feel::take(), ["tick"], "and ends with a tick");
+        fp::feel::record(false);
     }
 
     /// os/apps/arcade.js: the tiles tremble as Home's, every second one (`nth-child(even)`, the

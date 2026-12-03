@@ -67,7 +67,7 @@ struct State {
     /// The prompt Display was asked to show (pid, capability bit).
     asked: Option<(u32, u32)>,
     /// What the last SYNC said, to send another when it changes.
-    told: [u32; 9],
+    told: [u32; 10],
     /// The island's answer (os/agent.js `e`): set when the agent begins to speak, gone 2.6 s
     /// after it has fallen silent.
     answered: bool,
@@ -75,6 +75,9 @@ struct State {
     hush_at: u64,
     /// `fp.edgeRows` is three (None: not read yet).
     pub(super) edge_rows: Option<bool>,
+    /// The agent's liquid at the top edge over the front camera (round 34's `agentDrop`: top),
+    /// or beside the power key: read once, and again whenever it is set.
+    pub(super) drop_top: Option<bool>,
     battery_checked: Option<u64>,
     battery_present: bool,
     synced_ns: u64,
@@ -98,11 +101,12 @@ fn st() -> &'static mut State {
             front: 0,
             front_owner: String::new(),
             asked: None,
-            told: [u32::MAX; 9],
+            told: [u32::MAX; 10],
             answered: false,
             spoke: false,
             hush_at: 0,
             edge_rows: None,
+            drop_top: None,
             battery_checked: None,
             battery_present: false,
             synced_ns: 0,
@@ -186,6 +190,11 @@ pub fn set_voice(active: bool, muted: bool, out_level: u8, in_level: u8, now: u6
 /// `fp.edgeRows` was set: the agent's edge in three rows, or two.
 pub fn edge_rows_set(three: bool) {
     st().edge_rows = Some(three);
+}
+
+/// `fp.agentDrop` was set: the agent's liquid at the top edge, or beside the power key.
+pub fn drop_top_set(top: bool) {
+    st().drop_top = Some(top);
 }
 
 pub fn on_voice_cmd(cmd: &str, now: u64) {
@@ -404,7 +413,12 @@ impl Runtime {
         let minute = (super::timesync::wall_ns(now) / 60_000_000_000 % 1440) as u32;
         let status = (1 << 31) | minute | ((self.wifi.linked() as u32) << 16) | ((st().battery_present as u32) << 17);
         let island = self.island_word(now, v_flags & VOICE_ACTIVE != 0);
-        let told = [key[0], key[1], key[2], key[3], counts, flags, voice_word, status, island];
+        if st().drop_top.is_none() {
+            st().drop_top = Some(self.setting("fp.agentDrop").is_some_and(|v| v.trim() == "top"));
+        }
+        // tail[7]: bit 0, the agent's liquid at the top edge (round 34)
+        let drop = st().drop_top == Some(true);
+        let told = [key[0], key[1], key[2], key[3], counts, flags, voice_word, status, island, drop as u32];
         let sync_period = if v_flags & VOICE_ACTIVE != 0 {
             if cfg!(any(moto_board, fogona_board)) { 80_000_000 } else { 40_000_000 }
         } else {
@@ -433,7 +447,7 @@ impl Runtime {
             m.tail[4] = v_flags;
             m.tail[5] = v_out;
             m.tail[6] = v_in;
-            m.tail[7] = 0;
+            m.tail[7] = drop as u8;
             let r = call(m);
             if r.op == OK {
                 self.ui_events(r.arg, u32::from_le_bytes([r.data[0], r.data[1], r.data[2], r.data[3]]), now);

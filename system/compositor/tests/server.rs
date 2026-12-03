@@ -384,12 +384,35 @@ fn touches_on_the_band_never_reach_the_open_runtime_and_holding_it_goes_home() {
     let (mut d, mut p) = phone(None);
     assert!(tap(&mut d, &mut p, 360, 10).is_empty());
     assert_eq!(tap(&mut d, &mut p, 360, BAND_H as i32), vec![(360, BAND_H as i32, true), (360, BAND_H as i32, false)]);
-    // A gesture that starts on the band is the band's to the end, even on the app's rows.
-    finger(&mut d, &mut p, 360, 5, true);
-    assert!(finger(&mut d, &mut p, 360, 900, true).is_empty());
-    p.now += 1_200_000_000;
-    assert!(finger(&mut d, &mut p, 360, 900, false).is_empty());
-    assert_eq!(sync(&mut d, &mut p, SYNC_FOCUSED, "").arg & EV_HOME, EV_HOME);
+    if cfg!(band_over_app) {
+        // Over the app, a finger that comes down on the band and goes DOWN is the app's from
+        // where it came down (Home pulls search from the very top edge): the press there first,
+        // then every move and the lift, also on the band's rows, and no Home after a long pull.
+        assert!(finger(&mut d, &mut p, 360, 5, true).is_empty());
+        assert!(finger(&mut d, &mut p, 362, 15, true).is_empty(), "not yet: under the slop");
+        assert_eq!(finger(&mut d, &mut p, 364, 40, true), vec![(360, 5, true), (364, 40, true)]);
+        assert_eq!(finger(&mut d, &mut p, 364, 30, true), vec![(364, 30, true)]);
+        assert_eq!(finger(&mut d, &mut p, 364, 400, true), vec![(364, 400, true)]);
+        p.now += 1_200_000_000;
+        assert_eq!(finger(&mut d, &mut p, 364, 400, false), vec![(364, 400, false)]);
+        assert_eq!(sync(&mut d, &mut p, SYNC_FOCUSED, "").arg & EV_HOME, 0);
+        // Sideways it stays the band's, and held still a second it goes Home.
+        finger(&mut d, &mut p, 360, 5, true);
+        assert!(finger(&mut d, &mut p, 460, 30, true).is_empty());
+        assert!(finger(&mut d, &mut p, 460, 900, true).is_empty());
+        assert!(finger(&mut d, &mut p, 460, 900, false).is_empty());
+        finger(&mut d, &mut p, 360, 5, true);
+        p.now += 1_200_000_000;
+        assert!(finger(&mut d, &mut p, 360, 5, false).is_empty());
+        assert_eq!(sync(&mut d, &mut p, SYNC_FOCUSED, "").arg & EV_HOME, EV_HOME);
+    } else {
+        // A gesture that starts on the band is the band's to the end, even on the app's rows.
+        finger(&mut d, &mut p, 360, 5, true);
+        assert!(finger(&mut d, &mut p, 360, 900, true).is_empty());
+        p.now += 1_200_000_000;
+        assert!(finger(&mut d, &mut p, 360, 900, false).is_empty());
+        assert_eq!(sync(&mut d, &mut p, SYNC_FOCUSED, "").arg & EV_HOME, EV_HOME);
+    }
     // A short press does not.
     finger(&mut d, &mut p, 360, 5, true);
     p.now += 100_000_000;
@@ -1123,6 +1146,95 @@ fn on_the_handset_the_power_keys_droplet_comes_out_and_is_pulled_to_open_the_age
     finger(&mut d, &mut p, 452, 595, false);
     let ev = sync_island(&mut d, &mut p, [0xd8, 0xd7, 0xd0, 1 << 3 | 0x40]).arg;
     assert_eq!(ev & EV_AGENT_OPEN, EV_AGENT_OPEN, "pulled in: the agent's page");
+}
+
+#[test]
+fn the_agents_screen_runs_back_into_the_liquid_in_one_movement() {
+    use ui::{droplet, Droplet};
+    let step = |d: &mut Droplet, ms: u32| {
+        for _ in 0..ms / 4 {
+            d.step(0.004);
+        }
+    };
+    // rounds 33 and 34: from filling the screen, on e^(−t / 0.075): at full speed from the first
+    // frame, two thirds back after 75 ms, all but gone after a third of a second
+    let mut d = Droplet::new();
+    d.show();
+    step(&mut d, 1000);
+    d.close(false);
+    assert_eq!(d.phase, droplet::CLOSING);
+    assert!(d.reach_at(400.0) > 360.0, "it fills the screen as it begins");
+    // (how much of the way from the liquid at rest, 15 in, to past the far side, 420)
+    let way = |d: &Droplet| (d.reach_at(297.5) - 15.0) / 405.0;
+    step(&mut d, 16);
+    assert!((0.78..0.84).contains(&way(&d)), "a fifth of the way in the first frame: {}", way(&d));
+    step(&mut d, 60);
+    assert!((0.33..0.40).contains(&way(&d)), "e^-1 of the way left after 75 ms: {}", way(&d));
+    // and the closing is the agent's tone, black again only at its end
+    d.tone = 0xff20_4060;
+    assert_ne!(d.colour(), 0xff00_0000);
+    step(&mut d, 500);
+    // the key on its screen: the liquid stands at rest, still (no wobble after it)
+    assert_eq!(d.phase, droplet::SHOWN);
+    let rest = d.reach_at(297.5);
+    step(&mut d, 30);
+    assert!((d.reach_at(297.5) - rest).abs() < 0.2, "still: {rest} {}", d.reach_at(297.5));
+    // the power key pressed twice: the liquid runs into the edge with it, the same moment
+    let mut d = Droplet::new();
+    d.show();
+    step(&mut d, 1000);
+    d.close(true);
+    step(&mut d, 600);
+    assert_eq!(d.phase, droplet::HIDDEN);
+    assert!(!d.visible());
+    // and the agent going while it runs back takes the liquid too
+    let mut d = Droplet::new();
+    d.show();
+    step(&mut d, 1000);
+    d.close(false);
+    step(&mut d, 40);
+    d.go_too();
+    step(&mut d, 600);
+    assert_eq!(d.phase, droplet::HIDDEN);
+}
+
+#[test]
+fn the_liquid_at_the_top_edge_hangs_over_the_camera_and_is_pulled_down() {
+    use ui::{droplet, Droplet};
+    let step = |d: &mut Droplet, ms: u32| {
+        for _ in 0..ms / 4 {
+            d.step(0.004);
+        }
+    };
+    let mut d = Droplet::new();
+    d.set_top(true);
+    d.show();
+    step(&mut d, 1500);
+    // it hangs from the middle of the top edge about 39 down, past the camera's hole (an
+    // estimate: middle 180 across and 18 down, radius 10), and is about 100 across at the edge
+    let (x0, y0, x1, y1) = d.bounds();
+    assert_eq!(y0, 0);
+    assert!((40..=45).contains(&(y1 / 2)), "{y1}");
+    assert!(x0 / 2 < 140 && x1 / 2 > 220, "{x0} {x1}");
+    assert!(d.reach_at(180.0) > 18.0 + 10.0 + 6.0, "under the hole: {}", d.reach_at(180.0));
+    assert!(d.cover(360, 40) > 0.99 && d.cover(360, 90) == 0.0 && d.cover(80, 4) == 0.0);
+    // three dots under the camera, across
+    let mut dots = Vec::new();
+    d.dots(|x, y, r| dots.push((x, y, r)));
+    assert_eq!(dots.len(), 3);
+    assert!(dots.iter().all(|&(_, y, r)| (y / 2.0 - 33.5).abs() < 3.0 && r > 0.5));
+    assert!((dots[2].0 - dots[0].0 - 28.0).abs() < 0.5, "7 apart: {dots:?}");
+    // pulled down past commit − out (57) it opens the agent's page
+    assert!(d.press(180.0, 20.0, 0.0));
+    for k in 1..=12 {
+        d.drag(180.0, 20.0 + k as f32 * 5.0, k as f32 * 0.05);
+    }
+    assert_eq!(d.release(), droplet::OPEN);
+    // beside the power key it is not where the top one is
+    let mut side = Droplet::new();
+    side.show();
+    step(&mut side, 1500);
+    assert!(side.cover(715, 595) > 0.99 && side.cover(360, 40) == 0.0);
 }
 
 #[test]

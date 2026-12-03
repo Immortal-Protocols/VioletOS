@@ -633,12 +633,17 @@ impl Agent {
                 }
             }
             "state" => {
+                let was = self.activity;
                 self.activity = match v["state"].as_str() {
                     Some("thinking") => Activity::Thinking,
                     Some("speaking") => Activity::Speaking,
                     Some("building") => Activity::Building,
                     _ => Activity::Listening,
                 };
+                // it has heard that you stopped speaking (agent.js: a tick as it begins to think)
+                if was == Activity::Listening && self.activity == Activity::Thinking && !self.muted {
+                    violet::faceplate::feel::haptic("tick");
+                }
                 if let Some(s) = v["detail"].as_str() {
                     self.status = s.to_string();
                 }
@@ -793,6 +798,10 @@ impl Agent {
             result
         };
         let ok = r.starts_with("ok");
+        // an application installed
+        if ok {
+            violet::faceplate::feel::haptic("success");
+        }
         let ms = i.started.elapsed().as_millis() as u64;
         println!("agent: install {} -> {r} in {ms} ms", i.name);
         // The runtime stored a package that replaces one but unpacks it at the next start.
@@ -944,6 +953,10 @@ impl Agent {
                 self.pending_mic_wake = !self.muted && self.session.is_none();
                 self.update_mic();
                 let listening = !self.muted;
+                // speaking here begins (agent.js `talkHere`: a commit as it comes up)
+                if listening {
+                    violet::faceplate::feel::haptic("commit");
+                }
                 self.send_json(json!({"t": "hello", "listening": listening}));
             }
         self.dirty = true;

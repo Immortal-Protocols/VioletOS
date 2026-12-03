@@ -7,6 +7,7 @@ pub mod compositor;
 pub mod device;
 pub mod faceplate;
 pub mod frame;
+pub mod haptic;
 #[cfg(feature = "net")]
 pub mod http;
 pub mod keyboard;
@@ -21,6 +22,7 @@ pub mod wifi;
 pub use canvas::{mix, rgb, Canvas, Color, Rect};
 pub use compositor::Compositor;
 pub use device::{events, fields, home, log, sys, Event, Events, Screen, H, W};
+pub use haptic::haptic;
 pub use text::{Face, Fonts};
 
 /// The shared look of the open apps: dark paper and cream ink (see paper.rs).

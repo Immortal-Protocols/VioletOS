@@ -409,7 +409,8 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
             // (round 20: the edge is the form, motes are gone; the reference's order)
             pick("agentForm", "At the top it is", ["edge", "voices", "line", "orb", "ring", "grain"].iter().map(|o| o.to_string()), s.get("agentForm")),
             // (round 27, settings.js `look`: the edge's rows, right after the form at the top)
-            seg("edgeRows", "The agent\u{2019}s edge", Some("The rows of dots in the top corners while the agent is there. Two, or three rows of slightly smaller dots.")),
+            seg("agentDrop", "The agent\u{2019}s liquid", Some("The black liquid the agent\u{2019}s screen is pulled out of. Side: beside the power key. Top: over the front camera, pulled down.")),
+            seg("edgeRows", "The agent\u{2019}s edge", Some("The rows of dots in the top corners while the agent is there. Two rows, or three that thin out toward the screen.")),
             // (round 22, settings.js at 8727d28: the island, right after the form at the top)
             seg("agentIsle", "The island", Some("What stands in the middle of the top edge while the agent is there. Word: a lamp and a word for what it is doing. Tab: a grip hanging from the edge. Hidden: nothing until there is an answer. Line: one line that grows with a voice.")),
             Part::Note("Edge: two rows of fine dots along the edge in the two top corners, the agent at the left in orange, you at the right; a voice runs along them. Voices: two voices, left and right. Or one line, or one figure of fine points that a voice runs over: a sphere, a ring of dust, a ball in halftone."),
@@ -923,7 +924,11 @@ impl Dialog {
             if let Some(fill) = fill {
                 fp::plate(cv, fp::bounds(x + travel, ky + travel, FULL - 2.0 * travel, h - 2.0 * travel), fill);
             }
-            f.label_mid(cv, fp::t().label, word, x, x + FULL, ky + (h - fp::t().label.line) / 2.0, ink);
+            // pressed, the word shrinks with the plate round its middle (parts::key)
+            let k = (h - 2.0 * travel) / h;
+            let base = fp::t().label;
+            let style = fp::Style { size: base.size * k, line: base.line * k, ..base };
+            f.label_mid(cv, style, word, x, x + FULL, ky + (h - style.line) / 2.0, ink);
         }
     }
 
@@ -940,7 +945,13 @@ impl Dialog {
     pub fn touch(&mut self, f: &Typography, kind: u16, x: f32, y: f32) -> Option<bool> {
         use violet::device::*;
         match kind {
-            TOUCH_DOWN => self.pressed = self.key_at(f, x, y),
+            TOUCH_DOWN => {
+                self.pressed = self.key_at(f, x, y);
+                // it must be answered: a touch beside it is a warning (sheet.js, modal)
+                if self.pressed.is_none() && y < self.frames(f).0 {
+                    fp::feel::haptic("warning");
+                }
+            }
             TOUCH_MOVE => {
                 if self.pressed.is_some() && self.key_at(f, x, y) != self.pressed {
                     self.pressed = None;
@@ -999,6 +1010,8 @@ pub struct Menu {
     back_pressed: bool,
     /// The application of the page Settings › Applications › one (its name).
     app: Option<String>,
+    /// The steps of the bar under the finger, felt (slider.js).
+    notches: fp::feel::Notches,
 }
 
 struct Down {
@@ -1037,6 +1050,7 @@ impl Menu {
             blink_drawn: Cell::new(false),
             back_pressed: false,
             app: None,
+            notches: fp::feel::Notches::default(),
         }
     }
 
@@ -1655,7 +1669,14 @@ impl Menu {
         }
         if self.page() != Page::Root {
             self.back_pressed = match kind {
-                TOUCH_DOWN => parts::back_hit(x, y),
+                TOUCH_DOWN => {
+                    // the back key is square: felt as it goes down
+                    let on = parts::back_hit(x, y);
+                    if on {
+                        fp::feel::haptic("press");
+                    }
+                    on
+                }
                 TOUCH_MOVE => self.back_pressed && parts::back_hit(x, y),
                 _ => false,
             };
@@ -1666,6 +1687,8 @@ impl Menu {
             let (ky, kh) = self.add_key();
             if (layout::MARGIN..layout::MARGIN + FULL).contains(&x) && y >= ky && y < ky + kh {
                 self.adding_pressed = true;
+                // "Add a setting" is an accent key: felt as it goes down
+                fp::feel::haptic("press");
                 self.down = Some(Down { x, y, dragged: false, slider: false, caught: false, foot: true });
                 return None;
             }
@@ -1688,7 +1711,19 @@ impl Menu {
                 .hit(st, x, y)
                 .filter(|(_, _, act)| !matches!(act, Act::Set(..) | Act::UsePreset(_) | Act::City(_) | Act::Shield(_) | Act::Relay(_) | Act::May(..) | Act::Choose(..)))
                 .map(|(n, i, _)| (n, i));
-            return if slider { self.slide_to(st, x, y) } else { None };
+            // a strong or accent key is felt as it goes down (fp-button)
+            if let Some((n, _)) = self.pressed {
+                if matches!(self.parts(st).get(n), Some(Part::Key { tone: Tone::Strong | Tone::Accent, .. })) {
+                    fp::feel::haptic("press");
+                }
+            }
+            if slider {
+                if let Some(key) = self.slider_under(st, y) {
+                    self.notches.start(slider_share(key, st));
+                }
+                return self.slide_to(st, x, y);
+            }
+            return None;
         }
         let Some(down) = self.down.as_mut() else { return None };
         if down.foot {
@@ -1766,8 +1801,11 @@ impl Menu {
             self.typing = true;
             return None;
         }
-        let (_, _, act) = self.hit(st, x, y)?;
+        let (n, i, act) = self.hit(st, x, y)?;
         self.stop_typing();
+        if let Some(feel) = self.tap_feel(st, n, i, &act) {
+            fp::feel::haptic(feel);
+        }
         match act {
             Act::None => None,
             Act::Ask => {
@@ -1861,10 +1899,36 @@ impl Menu {
         }
     }
 
+    /// What a touch on part `n` (its row or place `i`) that does `act` is felt as, at the
+    /// moment it is let go: a switch thrown commits (and what it does with it: handset.js
+    /// `may`, `release`); a new choice in a segmented control ticks, as does a new code;
+    /// handing words to the agent presses.
+    fn tap_feel(&self, st: &Status, n: usize, i: usize, act: &Act) -> Option<&'static str> {
+        match act {
+            Act::Shield(_) | Act::Relay(_) | Act::May(..) | Act::Release(_) => Some("commit"),
+            Act::NewCode => Some("tick"),
+            Act::Ask => Some("press"),
+            Act::Set(..) | Act::Choose(..) => {
+                let s = &fp::look().settings;
+                let chosen = match self.parts(st).get(n)? {
+                    Part::Seg { key, options, .. } => options.iter().position(|o| *o == s.get(key)).unwrap_or(0),
+                    Part::Choice { chosen, .. } => *chosen,
+                    _ => return None,
+                };
+                (chosen != i).then_some("tick")
+            }
+            _ => None,
+        }
+    }
+
     /// A finger on a bar: the bar follows it.
     fn slide_to(&mut self, st: &Status, x: f32, y: f32) -> Option<Action> {
         let share = ((x - layout::MARGIN) / FULL).clamp(0.0, 1.0);
-        match self.slider_under(st, y)? {
+        let key = self.slider_under(st, y)?;
+        // a step of the bar is felt, a firmer one at either end (slider.js)
+        let steps = if key == "brightness" { 100.0 } else { 15.0 };
+        self.notches.moved((share * steps).round() / steps);
+        match key {
             "brightness" => Some(Action::Brightness((share * 100.0).round() as u8)),
             "volume" => {
                 let _ = violet::sys(&format!("volume {}", (share * 15.0).round() as u32));
@@ -1928,7 +1992,7 @@ mod tests {
             (Page::Colours, &["presets", "ground", "box", "tones", "theme", "appearance"]),
             (Page::Icons, &["iconTheme", "pixelGrid", "notesIcon", "dots", "join", "icons", "motion"]),
             (Page::Home, &["searchBar", "searchMove", "home", "topEdge", "accentKey"]),
-            (Page::AgentLook, &["agentLook", "agentForm", "edgeRows", "agentIsle", "agentShade"]),
+            (Page::AgentLook, &["agentLook", "agentForm", "agentDrop", "edgeRows", "agentIsle", "agentShade"]),
             (Page::Parts, &["switchStyle", "recKeys"]),
         ];
         let st = Status::default();
@@ -1985,10 +2049,14 @@ mod tests {
         look::wear(Settings::default());
         let parts = page(Page::AgentLook, &Status::default());
         let form = parts.iter().position(|p| matches!(p, Part::Rows { label: Some("At the top it is"), .. })).unwrap();
-        let Part::Seg { key, label, options, caption } = &parts[form + 1] else { panic!("the edge's rows after the form") };
-        assert_eq!((*key, *label, *options), ("edgeRows", "The agent\u{2019}s edge", &["two", "three"][..]));
-        assert_eq!(caption.unwrap(), "The rows of dots in the top corners while the agent is there. Two, or three rows of slightly smaller dots.");
-        let Part::Seg { key, label, options, caption } = &parts[form + 2] else { panic!("the island after the edge's rows") };
+        // round 34: the agent's liquid, side or top, first (settings.js at a601680)
+        let Part::Seg { key, label, options, caption } = &parts[form + 1] else { panic!("the liquid after the form") };
+        assert_eq!((*key, *label, *options), ("agentDrop", "The agent\u{2019}s liquid", &["side", "top"][..]));
+        assert_eq!(caption.unwrap(), "The black liquid the agent\u{2019}s screen is pulled out of. Side: beside the power key. Top: over the front camera, pulled down.");
+        let Part::Seg { key, label, options, caption } = &parts[form + 2] else { panic!("the edge's rows after the liquid") };
+        assert_eq!((*key, *label, *options), ("edgeRows", "The agent\u{2019}s edge", &["two", "ramp"][..]));
+        assert_eq!(caption.unwrap(), "The rows of dots in the top corners while the agent is there. Two rows, or three that thin out toward the screen.");
+        let Part::Seg { key, label, options, caption } = &parts[form + 3] else { panic!("the island after the edge's rows") };
         assert_eq!((*key, *label, *options), ("agentIsle", "The island", &["word", "tab", "hidden", "line"][..]));
         assert!(caption.unwrap().starts_with("What stands in the middle of the top edge while the agent is there. Word: a lamp"));
     }
@@ -2166,6 +2234,41 @@ mod tests {
         assert!((kb - (ky + kh) - 8.0).abs() < 0.5, "8 over the keyboard: {}", kb - (ky + kh));
         menu.search = "wi".into();
         assert!(!menu.adding(&st), "something found: no key");
+    }
+
+    /// handset.js and the shared parts: a switch thrown commits, a new choice of a segmented
+    /// control ticks (the one already chosen does not), the back key presses on touch-down,
+    /// and a touch beside a dialog that must be answered warns.
+    #[test]
+    fn switches_commit_a_new_choice_ticks_and_a_dialog_warns() {
+        use violet::device::TOUCH_DOWN;
+        use violet::faceplate::feel;
+        look::wear(Settings::default());
+        let st = Status::default();
+        let mut menu = Menu::new();
+        menu.open("Parts");
+        let list = menu.parts(&st);
+        let (n, chosen, count) = list
+            .iter()
+            .enumerate()
+            .find_map(|(n, p)| match p {
+                Part::Seg { key, options, .. } => Some((n, options.iter().position(|o| *o == fp::look().settings.get(key)).unwrap_or(0), options.len())),
+                _ => None,
+            })
+            .expect("a segmented control on Parts");
+        assert_eq!(menu.tap_feel(&st, n, chosen, &Act::Set("switchStyle", String::new())), None);
+        assert_eq!(menu.tap_feel(&st, n, (chosen + 1) % count, &Act::Set("switchStyle", String::new())), Some("tick"));
+        assert_eq!(menu.tap_feel(&st, 0, 0, &Act::Shield(true)), Some("commit"));
+        assert_eq!(menu.tap_feel(&st, 0, 0, &Act::Open(Page::Look)), None);
+        feel::record(true);
+        menu.touch(&st, TOUCH_DOWN, fp::px(30.0), fp::px(60.0));
+        assert!(menu.back_pressed, "pressed on the frame it goes down");
+        assert_eq!(feel::take(), ["press"]);
+        let f = Typography::load();
+        let mut ask = Dialog::new("Delete Chess?", "It cannot be brought back.", "Delete", Tone::Fault);
+        assert_eq!(ask.touch(&f, TOUCH_DOWN, 180.0, 100.0), None);
+        assert_eq!(feel::take(), ["warning"]);
+        feel::record(false);
     }
 
     /// Round 27: the search keyboard rises and falls on the glide; a page found by search

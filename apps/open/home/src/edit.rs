@@ -74,10 +74,10 @@ impl Layout {
                 .position(|n| n == &a.name)
                 .unwrap_or(usize::MAX)
         });
-        // round 29: Community is not built (taken off); its tile stays on Home and opens its
-        // page in the Store, "not built yet · Ask the agent", until an application of that name
-        // is installed
-        if PHONE && !installed.iter().any(|a| a.name == "community") && !self.hidden.contains(&format!("{SUGGEST}community")) {
+        // round 29: Community is not built (taken off, "make it the build screen ... don't like
+        // it yet"); its tile stays on Home and opens its page in the Store, "not built yet · Ask
+        // the agent", even where the earlier Community (round 27) is still installed
+        if PHONE && !self.hidden.contains(&format!("{SUGGEST}community")) {
             apps.push(App { name: format!("{SUGGEST}community"), title: "Community".to_string() });
         }
         // (on the phone no tile offers an application that is not built: the Store has them)
@@ -100,13 +100,16 @@ impl Layout {
 /// The phone (and its emulator), not the Mac that draws the design's scenes.
 const PHONE: bool = cfg!(not(target_os = "macos"));
 
-/// The applications other than games that Home shows on the phone: the design's own (Round
-/// 25: the Arcade and Community too). A game is on Home when its owner put it there (games.rs).
+/// The applications other than games that Home shows on the phone: the design's own (os/shell.js
+/// CORE at 6c4c3f4: Music, Recorder, Calculator, Compass, Notes, Maps, the Arcade, Health,
+/// Pixels, the Store and Settings; Chess and Meld are games, on Home when their owner puts them
+/// there, games.rs). Community is not built (round 29): its tile is the Store's offer of it
+/// (`visible`), never the earlier application.
 pub fn on_home(name: &str) -> bool {
     matches!(
         name,
         "music" | "locomo" | "recorder" | "calculator" | "compass" | "notes" | "faceplate-notes" | "maps" | "arcade"
-            | "health" | "pixels" | "community" | "store" | "violet-repos" | "settings"
+            | "health" | "pixels" | "store" | "violet-repos" | "settings"
     )
 }
 pub fn protected(id: &str) -> bool {
@@ -163,12 +166,12 @@ mod tests {
     }
 
     #[test]
-    fn on_the_phone_home_keeps_the_designs_apps_the_arcade_and_community_and_no_game() {
+    fn on_the_phone_home_keeps_the_designs_apps_and_the_arcade_and_no_game() {
         let _look = violet::faceplate::look::hold_worn();
         let installed = listed(&["music", "meld", "moonlander", "hypernova", "orbit", "ladybird", "bitchat", "fingerid", "chess", "arcade", "community"]);
         let mut names: Vec<_> = installed.iter().filter(|a| on_home(&a.name)).map(|a| a.name.clone()).collect();
         names.sort();
-        assert_eq!(names, ["arcade", "community", "music"]);
+        assert_eq!(names, ["arcade", "music"]);
     }
 
     /// Round 25: a game is on Home only once its owner put it there (the Arcade's key), even if

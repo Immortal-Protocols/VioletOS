@@ -8,7 +8,7 @@ use super::world::*;
 use std::path::Path;
 use std::time::Instant;
 use violet::faceplate::tokens::{device::HANDSET, gesture, layout, size, space, spring as named};
-use violet::faceplate::{self as fp, parts, spring::project, Typography};
+use violet::faceplate::{self as fp, interactions, parts, spring::project, Typography};
 use violet::location::{Location, Point};
 use violet::{mix, Canvas};
 
@@ -161,6 +161,23 @@ pub struct Compass {
     pick: [usize; 2],
     pub target: Option<Place>,
     touch: Option<Touch>,
+    /// What is felt as the dial turns: the last mark of thirty degrees passed (none before the
+    /// heading is known) and which of the two rows is faced (bit 0 water, bit 1 a place).
+    felt: (Option<i32>, u8),
+}
+
+/// The mark of `every` degrees a heading `a` (0 to 360) is in, and whether it is clear of the
+/// mark's edges by `past` (compass.js: a hand that trembles on a mark does not rattle).
+pub fn mark_cell(a: f64, every: f64, past: f64) -> (i32, bool) {
+    let cell = (a / every).floor();
+    let off = a - cell * every;
+    (cell as i32, off.min(every - off) >= past)
+}
+
+/// What passing into the mark nearest `a` is felt as: the four points of the compass firmly.
+pub fn mark_feel(a: f64, every: f64) -> &'static str {
+    let mark = ((a / every).round() * every) % 360.0;
+    if mark % 90.0 == 0.0 { interactions::haptics::compass::CARDINAL } else { interactions::haptics::compass::MARK }
 }
 
 impl Compass {
@@ -178,6 +195,34 @@ impl Compass {
             pick: [0, 0],
             target: super::destination::take(),
             touch: None,
+            felt: (None, 0),
+        }
+    }
+
+    /// Feel the dial where it stands now (compass.js `draw`): every mark of thirty degrees that
+    /// passes under the line, whoever turns the dial, and turning to face a row's point.
+    fn feel(&mut self) {
+        use interactions::haptics::compass as h;
+        let a = self.heading();
+        let (cell, clear) = mark_cell(a, f64::from(h::EVERY), f64::from(h::PAST));
+        match self.felt.0 {
+            None => self.felt.0 = Some(cell),
+            Some(last) if last != cell && clear => {
+                self.felt.0 = Some(cell);
+                fp::feel::haptic(mark_feel(a, f64::from(h::EVERY)));
+            }
+            _ => {}
+        }
+        let within = f64::from(h::FACING_WITHIN);
+        let facing = [true, false].into_iter().enumerate().fold(0u8, |bits, (k, water)| {
+            let on = self.nearest(water).is_some_and(|m| rel(m.bearing, a).round().abs() <= within);
+            bits | (u8::from(on) << k)
+        });
+        if facing != self.felt.1 {
+            self.felt.1 = facing;
+            if facing != 0 {
+                fp::feel::haptic(h::FACING);
+            }
         }
     }
 
@@ -240,13 +285,17 @@ impl Compass {
     }
 
     /// The nearest of a kind that the row shows now.
+    /// (No allocation: `feel` asks this at every frame of a turning dial.)
     fn nearest(&self, water: bool) -> Option<&Mark> {
-        let of: Vec<&Mark> = self.points.iter().filter(|p| p.water == water).collect();
-        if of.is_empty() { None } else { Some(of[self.pick[usize::from(!water)] % of.len()]) }
+        let of = || self.points.iter().filter(move |p| p.water == water);
+        let n = of().count();
+        if n == 0 { None } else { of().nth(self.pick[usize::from(!water)] % n) }
     }
 
     pub fn advance(&mut self, now: Instant) -> bool {
-        self.heading.advance(now)
+        let moving = self.heading.advance(now);
+        self.feel();
+        moving
     }
 
     pub fn arrive(&mut self) {
@@ -258,6 +307,7 @@ impl Compass {
 
     pub fn leave(&mut self) {
         self.touch = None;
+        self.felt = (None, 0);
         self.fix = None;
         self.places.clear();
         self.points.clear();
@@ -387,6 +437,7 @@ impl Compass {
                 if touch.slid {
                     self.heading.set(touch.from - (x - touch.start.0) * 0.5);
                     touch.trail.push(now, x, y);
+                    self.feel();
                 }
             }
             Hold::Row(_) => {
@@ -408,7 +459,11 @@ impl Compass {
                     self.heading.thrown(to, -speed * 0.5, &named::SETTLE);
                 }
             }
-            Hold::Row(k) => self.pick[k] += 1,
+            Hold::Row(k) => {
+                // the next of that kind (compass.js: a tick)
+                fp::feel::haptic("tick");
+                self.pick[k] += 1
+            }
             _ => {}
         }
     }
@@ -447,6 +502,42 @@ fn turned_icon(cv: &mut Canvas, name: &str, quarters: usize, x: f32, y: f32, sid
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mark_is_felt_once_the_heading_is_clear_of_it_and_the_four_points_firmly() {
+        // (interactions.haptics.compass: every 30°, felt 1.5° past)
+        assert_eq!(mark_cell(31.0, 30.0, 1.5), (1, false), "a hand trembling on the mark does not rattle");
+        assert_eq!(mark_cell(32.0, 30.0, 1.5), (1, true));
+        assert_eq!(mark_cell(359.0, 30.0, 1.5), (11, false));
+        assert_eq!(mark_feel(32.0, 30.0), "tick");
+        assert_eq!(mark_feel(88.0, 30.0), "press");
+        assert_eq!(mark_feel(358.0, 30.0), "press", "north");
+    }
+
+    /// compass.js `draw`: nothing in the first moment; a mark passed is felt once (the four
+    /// points firmly), and turning to face a row's point commits once, not at every frame.
+    #[test]
+    fn the_dial_is_felt_mark_by_mark_and_facing_a_point_commits_once() {
+        use violet::faceplate::feel;
+        let mut c = Compass::new();
+        let mark = |water, bearing| Mark { water, name: String::new(), icon: "", bearing, metres: 100.0 };
+        c.points = vec![mark(true, 90.0), mark(false, 200.0)];
+        feel::record(true);
+        let mut at = |c: &mut Compass, deg: f32| {
+            c.heading.set(deg);
+            c.feel();
+            feel::take()
+        };
+        assert_eq!(at(&mut c, 0.0), Vec::<&str>::new(), "the first moment: nothing");
+        assert_eq!(at(&mut c, 20.0), Vec::<&str>::new());
+        assert_eq!(at(&mut c, 30.5), Vec::<&str>::new(), "on the mark, not yet past it");
+        assert_eq!(at(&mut c, 33.0), ["tick"]);
+        assert_eq!(at(&mut c, 34.0), Vec::<&str>::new(), "held on it: once");
+        assert_eq!(at(&mut c, 85.0), ["press", "commit"], "east, and facing the water");
+        assert_eq!(at(&mut c, 86.0), Vec::<&str>::new());
+        assert_eq!(at(&mut c, 120.0), Vec::<&str>::new(), "on the next mark, and no longer facing it");
+        feel::record(false);
+    }
 
     #[test]
     fn the_heading_is_called_by_its_eighth() {

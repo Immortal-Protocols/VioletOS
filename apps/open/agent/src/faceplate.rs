@@ -87,6 +87,22 @@ pub enum Press {
     New,
     Foot,
     Local,
+    /// The three keys of the composer: the plus, the microphone, the orange key.
+    Plus,
+    Mic,
+    Send,
+}
+
+impl Press {
+    /// What the key is felt as when it goes down (fp-button's press): the square keys and the
+    /// orange one press; the key at the foot of the pairing screen (a plain key) and the
+    /// emulator's own key give nothing.
+    pub fn feel(self) -> Option<&'static str> {
+        match self {
+            Press::Close | Press::New | Press::Plus | Press::Mic | Press::Send => Some("press"),
+            Press::Foot | Press::Local => None,
+        }
+    }
 }
 /// A finger on the agent's screen: where it came down, and whether the conversation took it.
 #[derive(Clone, Copy, Debug)]
@@ -319,9 +335,13 @@ impl Composer {
             .collect()
     }
 }
-fn square(cv: &mut Canvas, x: f32, y: f32, side: f32, icon: &str, color: u32, ink: u32) {
-    fp::plate(cv, fp::bounds(x, y, side, side), color);
-    let size = if side < 36. { 16. } else { 20. };
+/// A square key with its icon. Pressed it travels 2 px per edge, and its icon shrinks with it
+/// round the same middle (parts::key; the owner, 3 December).
+fn square(cv: &mut Canvas, x: f32, y: f32, side: f32, icon: &str, color: u32, ink: u32, pressed: bool) {
+    let travel = if pressed { tokens::press::TRAVEL } else { 0. };
+    fp::plate(cv, fp::bounds(x + travel, y + travel, side - 2. * travel, side - 2. * travel), color);
+    let k = (side - 2. * travel) / side;
+    let size = (if side < 36. { 16. } else { 20. }) * k;
     fp::icon(
         cv,
         icon,
@@ -810,7 +830,7 @@ pub fn pairing(a: &Agent, cv: &mut Canvas, f: &Typography) {
     cv.fill(cv.bounds(), d.chassis);
     let press = a.composer.press;
     let tone = |p: Press| if press == Some(p) { d.key_pressed } else { d.key };
-    square(cv, HEAD_KEY.0, HEAD_KEY.1, HEAD_KEY.2, "chevron-down", tone(Press::Close), d.ink_1);
+    square(cv, HEAD_KEY.0, HEAD_KEY.1, HEAD_KEY.2, "chevron-down", tone(Press::Close), d.ink_1, press == Some(Press::Close));
     if a.emulator && mode == Pairing::Code {
         let (x, y, w, h) = local_key(f, a);
         fp::plate(cv, fp::bounds(x, y, w, h), tone(Press::Local));
@@ -930,8 +950,12 @@ fn large_key(cv: &mut Canvas, f: &Typography, (x, y, w, h): (f32, f32, f32, f32)
     let travel = if pressed { tokens::press::TRAVEL } else { 0. };
     fp::plate(cv, fp::bounds(x + travel, y + travel, w - 2. * travel, h - 2. * travel), if pressed { d.key_pressed } else { d.key });
     let look = fp::look();
-    let style = fp::Style { tracking_em: fp::t().title.tracking_em, ..look.key_text() };
-    let (side, gap, pad) = (tokens::size::ICON_LG, tokens::space::S8, tokens::space::S24);
+    // pressed, the word and the picture shrink with the plate round its middle (parts::key)
+    let k = (h - 2. * travel) / h;
+    let (x, y, w, h) = (x + w * (1. - k) / 2., y + h * (1. - k) / 2., w * k, h * k);
+    let base = look.key_text();
+    let style = fp::Style { tracking_em: fp::t().title.tracking_em, size: base.size * k, line: base.line * k, ..base };
+    let (side, gap, pad) = (tokens::size::ICON_LG * k, tokens::space::S8 * k, tokens::space::S24 * k);
     let top = y + (h - style.line) / 2.;
     if look.is("keys", "split") {
         let small = side * look.key_icon_scale;
@@ -954,8 +978,8 @@ pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
     let field_y = edit.field_y(rows.len());
     let dress = &fp::look().opposite;
     let tone = |p: Press| if edit.press == Some(p) { dress.key_pressed } else { dress.key };
-    square(cv, HEAD_KEY.0, HEAD_KEY.1, HEAD_KEY.2, "chevron-up", tone(Press::Close), dress.ink_1);
-    square(cv, NEW_KEY.0, NEW_KEY.1, NEW_KEY.2, "plus", tone(Press::New), dress.ink_1);
+    square(cv, HEAD_KEY.0, HEAD_KEY.1, HEAD_KEY.2, "chevron-up", tone(Press::Close), dress.ink_1, edit.press == Some(Press::Close));
+    square(cv, NEW_KEY.0, NEW_KEY.1, NEW_KEY.2, "plus", tone(Press::New), dress.ink_1, edit.press == Some(Press::New));
     if a.lines.iter().all(|(user, _)| !*user) && a.partial.is_none() {
         // the first screen: the agent's figure at rest, the heading, four suggestions
         let first = edit.first(f);
@@ -1063,7 +1087,10 @@ pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
         }
     }
     cv.reset_clip();
-    square(cv, 20., tools_y, 32., "plus", fp::look().opposite.key_well, fp::look().opposite.ink_1);
+    // a key in the well, pressed, takes 30 % of the ink (parts::key_tones, Tone::Well)
+    let well = |on: bool| if on { violet::mix(dress.key_well, dress.ink_1, 0.3) } else { dress.key_well };
+    let (plus, mic, send) = (edit.press == Some(Press::Plus), edit.press == Some(Press::Mic), edit.press == Some(Press::Send));
+    square(cv, 20., tools_y, 32., "plus", well(plus), dress.ink_1, plus);
     square(
         cv,
         272.,
@@ -1074,16 +1101,17 @@ pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
         } else {
             "mic"
         },
-        if edit.dictation.is_some() {
-            fp::look().opposite.strong
-        } else {
-            fp::look().opposite.key_well
+        match (edit.dictation.is_some(), mic) {
+            (true, false) => dress.strong,
+            (true, true) => dress.strong_pressed,
+            (false, on) => well(on),
         },
         if edit.dictation.is_some() {
-            fp::look().opposite.on_strong
+            dress.on_strong
         } else {
-            fp::look().opposite.ink_1
+            dress.ink_1
         },
+        mic,
     );
     // the orange key: the accent of the agent's dress, lit from its corner and grained as
     // every accent key is (the library's surface, round 25)
@@ -1098,9 +1126,12 @@ pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
     let (kx, side) = (308., tokens::size::CONTROL_SM);
     let step = fp::parts::grain_step();
     edit.grain_drawn.set(step);
-    fp::parts::grain_surface(cv, fp::bounds(kx, tools_y, side, side), fp::look().corner.key * fp::SCALE, fp::look().opposite.accent, step);
-    let small = tokens::size::ICON_XS;
-    fp::icon(cv, glyph, kx + (side - small) / 2., tools_y + (side - small) / 2., small, fp::look().opposite.on_accent);
+    // pressed, it travels 2 px per edge in the accent's pressed tone, its icon with it
+    let travel = if send { tokens::press::TRAVEL } else { 0. };
+    let fill = if send { dress.accent_pressed } else { dress.accent };
+    fp::parts::grain_surface(cv, fp::bounds(kx + travel, tools_y + travel, side - 2. * travel, side - 2. * travel), fp::look().corner.key * fp::SCALE, fill, step);
+    let small = tokens::size::ICON_XS * (side - 2. * travel) / side;
+    fp::icon(cv, glyph, kx + (side - small) / 2., tools_y + (side - small) / 2., small, dress.on_accent);
     if !edit.message.is_empty() {
         f.label(cv, fp::t().caption, &edit.message, 24., top - 22., fp::look().opposite.ink_2)
     }
@@ -1288,11 +1319,36 @@ impl Agent {
             pair_hit(self, f, lx, ly)
         };
         let edit = &mut self.composer;
-        let free = paired && talk && !edit.menu && !edit.attachment_menu && !(edit.typing && y >= violet::keyboard::TOP);
+        let on_keys = edit.typing && y >= violet::keyboard::TOP;
+        let free = paired && talk && !edit.menu && !edit.attachment_menu && !on_keys;
         let foot = edit.plate_y(edit.field_rows(f).len()) - tokens::layout::SEAM;
         let scrolling = free && (tokens::layout::MARGIN..tokens::layout::MARGIN + FULL).contains(&lx) && (WINDOW_TOP..foot).contains(&ly);
         let caught = scrolling && edit.log.borrow_mut().scroll.down(ly, fp::scroll::stamp(t_us, now), now);
+        // the composer's three keys, where compose_tap takes them
+        let tools_y = edit.tool_y();
+        let tool = (paired && !on_keys && (tools_y..tools_y + 40.).contains(&ly)).then(|| {
+            if lx >= 306. {
+                Some(Press::Send)
+            } else if lx >= 268. {
+                Some(Press::Mic)
+            } else if lx <= 55. {
+                Some(Press::Plus)
+            } else {
+                None
+            }
+        });
+        let press = press.or(tool.flatten());
         edit.press = if caught || edit.menu || edit.attachment_menu { None } else { press };
+        // a key is felt and drawn down on the frame the finger lands (fp-button; keyboard.js)
+        if let Some(feel) = edit.press.and_then(Press::feel) {
+            fp::feel::haptic(feel);
+        }
+        if on_keys && paired && !edit.menu && !edit.attachment_menu && edit.dictation.is_none() {
+            edit.keys.pressed = edit.keys.key_for_text(x, y, &edit.draft);
+            if edit.keys.pressed.is_some() {
+                fp::feel::haptic("tick");
+            }
+        }
         edit.touch = Some(Touch { x: lx, y: ly, scrolling, caught, moved: caught });
         self.dirty = true;
     }
@@ -1304,7 +1360,7 @@ impl Agent {
         let edit = &mut self.composer;
         let Some(touch) = edit.touch.as_mut() else { return };
         let (dx, dy) = (lx - touch.x, ly - touch.y);
-        if dx.abs().max(dy.abs()) > tokens::press::CANCEL_DISTANCE && edit.press.take().is_some() {
+        if dx.abs().max(dy.abs()) > tokens::press::CANCEL_DISTANCE && (edit.press.take().is_some() | edit.keys.pressed.take().is_some()) {
             self.dirty = true;
         }
         if !touch.scrolling {
@@ -1327,7 +1383,7 @@ impl Agent {
     /// The finger lifted. True when the touch was the conversation's (it presses nothing).
     pub fn touch_up(&mut self, t_us: u64) -> bool {
         let edit = &mut self.composer;
-        if edit.press.take().is_some() {
+        if edit.press.take().is_some() | edit.keys.pressed.take().is_some() {
             self.dirty = true;
         }
         let Some(touch) = edit.touch.take() else { return false };
@@ -1352,6 +1408,8 @@ impl Agent {
         }
     }
     fn dictate(&mut self) {
+        // the microphone key (agent.js: felt as it is let go, too)
+        fp::feel::haptic("press");
         if let Some(d) = self.composer.dictation.as_mut() {
             if !d.finishing {
                 d.ready = false;
@@ -1457,6 +1515,8 @@ impl Agent {
             self.composer.message = "Waiting for the paired Mac".into();
             return;
         }
+        // handing words to the agent (agent.js `say`)
+        fp::feel::haptic("press");
         self.send_json(serde_json::json!({"t":"typed","text":message}));
         self.composer.typing = false;
         self.composer.draft.clear();
@@ -1470,6 +1530,8 @@ impl Agent {
             edit.attachment_menu = false;
             let start = edit.tool_y() - 180.;
             if (20. ..20. + attach_menu_w(f)).contains(&lx) && (start..start + 176.).contains(&ly) {
+                // a choice in a menu (menu.js)
+                fp::feel::haptic("tick");
                 let i = ((ly - start) / 44.) as usize;
                 if !edit.attachments.contains(&i) {
                     edit.attachments.push(i);
@@ -1481,6 +1543,10 @@ impl Agent {
         if edit.menu {
             edit.menu = false;
             let n = ((ly - 97.) / 52.).floor() as i32;
+            if lx >= 92. && ly >= 97. && n <= 1 + i32::from(self.built.is_some()) {
+                // a choice in a menu (menu.js)
+                fp::feel::haptic("tick");
+            }
             if lx >= 92. && ly >= 97. {
                 if n == 0 {
                     // a new conversation (the reference draws the log anew)
@@ -1562,6 +1628,15 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_square_keys_and_the_orange_key_press_as_they_go_down_and_the_plain_ones_do_not() {
+        for p in [Press::Close, Press::New, Press::Plus, Press::Mic, Press::Send] {
+            assert_eq!(p.feel(), Some("press"), "{p:?}");
+        }
+        assert_eq!(Press::Foot.feel(), None);
+        assert_eq!(Press::Local.feel(), None);
+    }
 
     #[test]
     fn the_ring_stands_where_the_answer_will_be() {

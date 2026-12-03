@@ -205,6 +205,8 @@ impl App {
                 Ok(v) => {
                     println!("settings: update staged version={v}");
                     set(Phase::Ready(v));
+                    // the update is ready (handset.js `update`)
+                    violet::faceplate::feel::haptic("success");
                 }
                 Err(e) => {
                     println!("settings: update failed: {e}");
@@ -251,6 +253,10 @@ impl App {
             TOUCH_DOWN => {
                 self.pressed = self.on_key(x, y) && !self.busy();
                 self.back = parts::back_hit(x, y);
+                // Download and install (strong) and the back key (square) are felt as they go down
+                if self.pressed || self.back {
+                    violet::faceplate::feel::haptic("press");
+                }
             }
             TOUCH_MOVE => {
                 self.pressed &= self.on_key(x, y);

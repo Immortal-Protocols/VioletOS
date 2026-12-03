@@ -26,6 +26,7 @@ pub mod gpu;
 pub mod pcmmix;
 pub mod flip;
 mod app_motion;
+pub mod haptic;
 mod location;
 pub mod frames;
 pub mod fs;

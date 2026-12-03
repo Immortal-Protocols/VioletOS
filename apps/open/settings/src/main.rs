@@ -489,6 +489,10 @@ fn main() {
                     let speed = edge.speed();
                     let w = violet::W as f32;
                     let leave = at / SCALE + project(speed, gesture::DECELERATION_FAST) > w / SCALE * push::DISMISS;
+                    // let go far enough: the page goes, and that is felt (pane.js)
+                    if leave {
+                        violet::faceplate::feel::haptic("tick");
+                    }
                     // round 27: let go, the page glides out (closing) or back (opening); a hand
                     // faster than the curve begins shortens it, so nothing jumps and nothing
                     // passes its place (the bouncing `push.thrown` is gone)

@@ -348,11 +348,16 @@ impl Keyboard {
                 if held.key.is_none_or(is_letter) && (held.aimed || (x - held.from.0).hypot(y - held.from.1) >= AIM) {
                     held.aimed = true;
                     held.gone |= y - tray_top() < -HEIGHT * 0.2;
+                    let was = held.key;
                     held.key = if held.gone {
                         None // off the top: nothing will be written, even if it comes back
                     } else {
                         nearest(&keys(self.page, self.address), x, y, true)
                     };
+                    // the finger has slid onto another letter: it is felt, as a key is
+                    if held.key.is_some() && held.key != was {
+                        fp::feel::haptic("tick");
+                    }
                 }
                 self.held = Some(held);
                 self.pressed = held.key;
@@ -384,6 +389,8 @@ impl Keyboard {
         // (what has just been written counts for the weighing of this touch)
         let written: String = out.iter().filter_map(|k| if let Key::Char(c) = k { Some(*c) } else { None }).collect();
         let Some(key) = self.read(x, y, &format!("{context}{written}")) else { return };
+        // every key is felt as it goes down (keyboard.js: one tick on pointerdown)
+        fp::feel::haptic("tick");
         let mut held = Held { key: Some(key), from: (x, y), last: (x, y), aimed: false, repeat: None, gone: false };
         self.pressed = Some(key);
         self.shown = None;
@@ -731,6 +738,30 @@ mod tests {
             k.touch(TOUCH_MOVE, x, y - step * 40, "");
         }
         assert!(k.touch(TOUCH_UP, x, TOP - 400, "").is_empty());
+    }
+
+    /// keyboard.js: a key is felt as it goes down, and again as a sliding finger reaches
+    /// another letter; nothing as it lifts.
+    #[test]
+    fn a_key_ticks_as_it_goes_down_and_as_the_finger_slides_onto_another() {
+        use crate::faceplate::feel;
+        feel::record(true);
+        let mut k = Keyboard::default();
+        let (x, y) = at(Key::Char('h'));
+        let (jx, jy) = at(Key::Char('j'));
+        k.touch(TOUCH_DOWN, x, y, "");
+        assert_eq!(feel::take(), ["tick"]);
+        k.touch(TOUCH_MOVE, x + 8, y, "");
+        assert_eq!(feel::take(), Vec::<&str>::new(), "aiming within the key: nothing");
+        let mut felt = Vec::new();
+        for step in 1..=6 {
+            k.touch(TOUCH_MOVE, x + (jx - x) * step / 6, jy, "");
+            felt.extend(feel::take());
+        }
+        assert_eq!(felt, ["tick"], "one letter reached, one tick");
+        k.touch(TOUCH_UP, jx, jy, "");
+        assert_eq!(feel::take(), Vec::<&str>::new());
+        feel::record(false);
     }
 
     #[test]

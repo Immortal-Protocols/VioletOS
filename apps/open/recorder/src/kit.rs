@@ -178,28 +178,33 @@ pub fn key_in(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, s
     if let Some(fill) = fill {
         fp::plate(cv, fp::bounds(x + travel, y + travel, w - 2.0 * travel, h - 2.0 * travel), fill);
     }
-    let side = size.icon();
+    // pressed, its word and icon are drawn `k` the size round the key's middle (parts::key;
+    // the owner, 3 December)
+    let k = (h - 2.0 * travel) / h;
+    let (x, y, w, h) = (x + w * (1.0 - k) / 2.0, y + h * (1.0 - k) / 2.0, w * k, h * k);
+    let (side, pad, gap) = (size.icon() * k, size.pad() * k, size.gap() * k);
     if word.is_empty() {
         if let Some(name) = glyph {
             fp::icon(cv, name, x + (w - side) / 2.0, y + (h - side) / 2.0, side, ink);
         }
         return;
     }
-    let style = size.style();
+    let base = size.style();
+    let style = fp::Style { size: base.size * k, line: base.line * k, ..base };
     let text_w = f.width(style, word);
     let top = y + (h - style.line) / 2.0;
     match glyph {
         None => f.label(cv, style, word, x + (w - text_w) / 2.0, top, ink),
         Some(name) if fp::look().is("keys", "split") => {
             let small = side * fp::look().key_icon_scale;
-            f.label(cv, style, word, x + size.pad(), top, ink);
-            let right = x + w - size.pad() - side;
+            f.label(cv, style, word, x + pad, top, ink);
+            let right = x + w - pad - side;
             fp::icon(cv, name, right + (side - small) / 2.0, y + (h - small) / 2.0, small, ink);
         }
         Some(name) => {
-            let left = x + (w - side - size.gap() - text_w) / 2.0;
+            let left = x + (w - side - gap - text_w) / 2.0;
             fp::icon(cv, name, left, y + (h - side) / 2.0, side, ink);
-            f.label(cv, style, word, left + side + size.gap(), top, ink);
+            f.label(cv, style, word, left + side + gap, top, ink);
         }
     }
 }

@@ -148,7 +148,6 @@ pub struct UiState<'a> {
     pub is_playing: bool,
     pub pos_ms: u64,
     pub bands: [f32; BANDS],
-    pub level: f32,
     pub vinyl_angle: f32,
     pub eq_phase: u32,
     pub shuffle: bool,

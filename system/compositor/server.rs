@@ -63,6 +63,11 @@ const PUSH_AWAY: i32 = 28;
 /// The top strip as the agent's handle (round 22). The owner, 3 December: the power key's
 /// droplet is "the trigger instead of the top dynamic island".
 const TOP_STRIP_PULL: bool = false;
+/// A finger that came down on the band over an app and goes down this far (px, more down than
+/// sideways) is the app's from where it came down: Home pulls search from the very top edge
+/// (the owner, 3 December: the top-edge pull "still buggy"; a pull begun on the band never
+/// reached Home). Twenty px is Home's own slop for that pull, ten logical px.
+const BAND_HANDOFF: i32 = 20;
 
 pub trait Board: Hardware {
     /// A monotonic clock.
@@ -369,6 +374,10 @@ pub struct Display {
     droplet_drawn: Rect,
     droplet_dirty: bool,
     droplet_cover: bool,
+    /// The agent's liquid at the top edge (`agentDrop`: top, round 34), and whether the agent's
+    /// page was in front at the last pass (its leaving runs the liquid's closing).
+    drop_top: bool,
+    agent_was_front: bool,
     /// Notifications and Shield warnings, the lock screen's counts.
     counts: (u32, u32),
     /// The Open Runtime is in front (Runtime said so), and the screen is on.
@@ -397,6 +406,10 @@ pub struct Display {
     pub touched_ns: u64,
     /// A press on the band that began then (while no overlay is up).
     band_press: Option<BandPress>,
+    /// A press on the band handed to the app (BAND_HANDOFF): its touches are the app's until
+    /// it lifts; `band_down` the press the app is still to be told of, where it began.
+    band_handed: bool,
+    band_down: Option<(i32, i32)>,
     /// Debounce clock for short left/right voice ear taps on the band.
     last_voice_tap_ns: u64,
     /// The key block's wrapping salt for the next passcode change.
@@ -433,6 +446,8 @@ impl Display {
             droplet_drawn: Rect::new(0, 0, 0, 0),
             droplet_dirty: false,
             droplet_cover: false,
+            drop_top: false,
+            agent_was_front: false,
             counts: (0, 0),
             focused: false,
             off: false,
@@ -448,6 +463,8 @@ impl Display {
             sampled: None,
             touched_ns: 0,
             band_press: None,
+            band_handed: false,
+            band_down: None,
             last_voice_tap_ns: 0,
             kek: [0; 16],
             pair_by: if cfg!(bt_service) { BLUETOOTH } else { OPEN },
@@ -795,6 +812,7 @@ impl Display {
         self.front_pid = u32::from_le_bytes([m.tail[0], m.tail[1], m.tail[2], m.tail[3]]);
         self.voice.update(m.tail[4], m.tail[5], m.tail[6]);
         self.island.update([m.data[28], m.data[29], m.data[30], m.data[31]], m.tail[4] & VOICE_ACTIVE != 0);
+        self.drop_top = m.tail[7] & 1 != 0;
         self.work(hw, now);
         let _ = self.idle(now);
         Message::result(0)
@@ -878,15 +896,23 @@ impl Display {
             }
             *n += 1;
         };
-        while n < TOUCH_REPORTS {
+        // (a press on the band may be handed over: room for it and the move that hands it)
+        let room = |n: usize, band: bool| n + (band as usize) < TOUCH_REPORTS;
+        while room(n, self.band_press.is_some()) {
             let Some((x, y, down)) = hw.ring_next() else { break };
             if let Some((x, y, down)) = self.panel(x, y, down, now) {
+                if let Some((bx, by)) = self.band_down.take() {
+                    push(bx, by, true, &mut n);
+                }
                 push(x, y, down, &mut n);
             }
         }
-        if m.value & TOUCH_SAMPLE != 0 && n < TOUCH_REPORTS {
+        if m.value & TOUCH_SAMPLE != 0 && room(n, self.band_press.is_some()) {
             if let Some(s) = self.sample(hw) {
                 if let Some((x, y, down)) = self.panel(s.0, s.1, s.2, now) {
+                    if let Some((bx, by)) = self.band_down.take() {
+                        push(bx, by, true, &mut n);
+                    }
                     push(x, y, down, &mut n);
                 }
             }
@@ -902,6 +928,21 @@ impl Display {
             self.touched_ns = now;
         }
         self.down = down;
+        // a press on the band handed to the app: the app's until it lifts
+        if self.band_handed {
+            self.band_handed = down;
+            return self.focused.then_some((x, y, down));
+        }
+        if let Some(p) = self.band_press.filter(|_| down && cfg!(band_over_app) && self.focused && self.ui.mode() == Mode::App) {
+            let (dx, dy) = (x - p.sx, y - p.sy);
+            // (decided by the first way it goes: one that went sideways first stays the band's)
+            if !p.moved && dy >= BAND_HANDOFF && dy > dx.abs() && !(TOP_STRIP_PULL && self.island.shown) {
+                self.band_press = None;
+                self.band_handed = true;
+                self.band_down = Some((p.sx, p.sy));
+                return Some((x, y, down));
+            }
+        }
         match self.comp.scene.route(x, y, down, false, false) {
             Route::Client(c) if c == OPEN && self.focused => Some((x, y, down)),
             Route::System => {
@@ -1117,6 +1158,18 @@ impl Display {
     fn settle_droplet(&mut self, mode: Mode, now: u64) {
         let agent_front = &self.band.title[..self.band.len] == b"AGENT";
         let want = self.over_app && self.focused && !self.off && mode == Mode::App && self.voice.active && !agent_front;
+        self.droplet.set_top(self.drop_top);
+        // the agent's page has left (its key, or the power key pressed twice): it runs back into
+        // the liquid in one movement, and the liquid with it into the edge if the agent has gone
+        // too (rounds 33 and 34)
+        if self.agent_was_front && !agent_front && self.over_app && self.focused && !self.off && mode == Mode::App {
+            self.droplet.close(!self.voice.active);
+            self.droplet_dirty = true;
+        }
+        self.agent_was_front = agent_front;
+        if !self.voice.active {
+            self.droplet.go_too();
+        }
         if want {
             self.droplet.show();
         } else if !self.droplet.covers() {
@@ -1192,14 +1245,23 @@ impl Display {
         // shows the app's pixels without the droplet over them (the owner, 3 December: "the
         // whole screen glitches and flashes")
         let launching = self.droplet.phase == ui::droplet::LAUNCH;
+        // where the band lies over the app's top rows, a strip given back is the band's too: it
+        // is printed again under the liquid (the top one lies over it)
+        let band_rows = if self.edge_on { ui::edge::ROWS } else { BAND_H };
+        let level = self.voice.out_env.max(self.voice.in_env);
+        let (voice, island) = (self.voice.render(), self.island.view(level));
         let mut y = area.y0;
         while y < area.y1 {
             let strip = Rect::new(area.x0, y, area.x1, (y + STRIP).min(area.y1));
             if !launching {
                 self.comp.recopy(hw, strip);
             }
+            let mut pen = Pen { hw: &mut *hw, clip: strip };
+            if !launching && strip.y0 < band_rows {
+                let edge = self.edge_on.then_some(&self.edge);
+                ui::band_over_app(&mut pen, self.band.status, self.band.indicators, &voice, &island, edge);
+            }
             if self.droplet.visible() {
-                let mut pen = Pen { hw: &mut *hw, clip: strip };
                 ui::paint_droplet(&mut pen, &self.droplet);
             }
             y = strip.y1;
@@ -1237,6 +1299,10 @@ impl Display {
             let mut pen = Pen { hw: &mut *hw, clip: strip };
             let edge = self.edge_on.then_some(&self.edge);
             ui::band_over_app(&mut pen, self.band.status, self.band.indicators, &voice, &island, edge);
+            // the liquid at the top edge lies over the band: printed with it, never erased by it
+            if self.droplet.visible() && !self.droplet.covers() {
+                ui::paint_droplet(&mut pen, &self.droplet);
+            }
             y = strip.y1;
         }
         self.comp.top_wanted = false;

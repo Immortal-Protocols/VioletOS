@@ -136,6 +136,12 @@ struct Seen {
     radius: f32,
 }
 
+/// What a part is felt as when the finger comes down on it: the square keys and the strong
+/// one press (fp-button's press); the rest give nothing until they act.
+fn key_feel(hold: Hold) -> Option<&'static str> {
+    matches!(hold, Hold::Locate | Hold::Pen | Hold::Close | Hold::Guide).then_some("press")
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Hold {
     Map,
@@ -685,13 +691,11 @@ impl Maps {
         let (g, b) = (fp::g(), fp::b());
         let pressed = self.touch.as_ref().map(|t| t.hold);
         // the key that floats: back to where you are
-        let travel = if pressed == Some(Hold::Locate) { fp::tokens::press::TRAVEL } else { 0.0 };
-        fp::plate(cv, fp::bounds(KEY.0 + travel, KEY.1 + travel, KEY.2 - 2.0 * travel, KEY.2 - 2.0 * travel), if travel > 0.0 { b.key_pressed } else { b.key });
-        fp::icon(cv, "locate", KEY.0 + (KEY.2 - size::ICON_SM) / 2.0, KEY.1 + (KEY.2 - size::ICON_SM) / 2.0, size::ICON_SM, b.ink_1);
+        let on = pressed == Some(Hold::Locate);
+        square_key(cv, (KEY.0, KEY.1, KEY.2), "locate", if on { b.key_pressed } else { b.key }, b.ink_1, on);
         // the pen under it: how the map is drawn
-        let travel = if pressed == Some(Hold::Pen) { fp::tokens::press::TRAVEL } else { 0.0 };
-        fp::plate(cv, fp::bounds(PEN.0 + travel, PEN.1 + travel, PEN.2 - 2.0 * travel, PEN.2 - 2.0 * travel), if travel > 0.0 { b.key_pressed } else { b.key });
-        fp::icon(cv, "edit", PEN.0 + (PEN.2 - size::ICON_SM) / 2.0, PEN.1 + (PEN.2 - size::ICON_SM) / 2.0, size::ICON_SM, b.ink_1);
+        let on = pressed == Some(Hold::Pen);
+        square_key(cv, (PEN.0, PEN.1, PEN.2), "edit", if on { b.key_pressed } else { b.key }, b.ink_1, on);
         let status = self.status();
         if !status.is_empty() {
             if matches!(self.location, Location::TestFix(_)) && !self.ground.is_empty() {
@@ -968,9 +972,8 @@ impl Maps {
             let bearing = (site.x - self.you.0).atan2(site.y - self.you.1).to_degrees().rem_euclid(360.0);
             let facts = format!("{} · {} · {:.0}° from you", place.kind_name(), far(metres), bearing.round() % 360.0);
             f.label(cv, t.label, &f.fit(t.label, &facts, key - space::S12 - inset), inset, y + t.readout_sm.line + space::S4, b.ink_2);
-            let travel = if pressed == Some(Hold::Close) { fp::tokens::press::TRAVEL } else { 0.0 };
-            fp::plate(cv, fp::bounds(key + travel, y + travel, size::CONTROL_MD - 2.0 * travel, size::CONTROL_MD - 2.0 * travel), if travel > 0.0 { fp::parts::sunk() } else { b.key_well });
-            fp::icon(cv, "close", key + (size::CONTROL_MD - size::ICON_SM) / 2.0, y + (size::CONTROL_MD - size::ICON_SM) / 2.0, size::ICON_SM, b.ink_1);
+            let on = pressed == Some(Hold::Close);
+            square_key(cv, (key, y, size::CONTROL_MD), "close", if on { fp::parts::sunk() } else { b.key_well }, b.ink_1, on);
             y += (t.readout_sm.line + space::S4 + t.label.line).max(size::CONTROL_MD) + space::S8;
             let lines = self.note_lines(place);
             if !lines.is_empty() {
@@ -1132,6 +1135,11 @@ impl Maps {
                 Hold::Nothing
             }
         };
+        // the square keys (where you are, the pen, the card's close) and Guide me there (strong)
+        // are felt as they go down (fp-button)
+        if let Some(feel) = key_feel(hold) {
+            fp::feel::haptic(feel);
+        }
         self.touch = Some(Touch { hold, start: (x, y), last: (x, y), way: 0.0, slid: false, from, trail: Trail::default() });
     }
 
@@ -1202,10 +1210,13 @@ impl Maps {
                 self.typing = false;
             }
             Hold::Ways(row) => {
+                // how the map is drawn, chosen (maps.js: a commit)
+                fp::feel::haptic("commit");
                 self.draw_as(row);
                 self.show_list(false, now);
             }
             Hold::Locate => {
+                fp::feel::haptic("tick");
                 // back to where you are, at the first scale
                 self.fly(self.you.0, self.you.1, camera::FIRST);
                 self.panned = false;
@@ -1239,7 +1250,12 @@ impl Maps {
                 self.settle(TRAY, 0.0);
             }
             Hold::Layers => {
-                self.layer = parts::segment_at(x, layout::MARGIN, parts::FULL, LAYERS.len());
+                let layer = parts::segment_at(x, layout::MARGIN, parts::FULL, LAYERS.len());
+                // a new choice of the segmented control
+                if layer != self.layer {
+                    fp::feel::haptic("tick");
+                }
+                self.layer = layer;
                 self.scroll.set(0.0);
                 self.show();
                 if self.picked.is_some_and(|site| !self.shown.contains(&site)) {
@@ -1261,6 +1277,8 @@ impl Maps {
             }
             Hold::Close => self.pick(None, false),
             Hold::Offer => {
+                // handing words to the agent
+                fp::feel::haptic("press");
                 let _ = fp::ask_agent(&format!("Where is {}?", self.query.trim()));
             }
             Hold::Guide => {
@@ -1299,11 +1317,14 @@ impl Maps {
                 }
             }
             if let Some(site) = best {
+                // a point chosen (maps.js: a tick)
+                fp::feel::haptic("tick");
                 self.pick(Some(site), false);
                 self.last_tap = None;
                 return;
             }
             if let Some((gx, gy)) = many {
+                fp::feel::haptic("tick");
                 self.zoom_at(gx, gy, 2.4);
             } else if self.last_tap.is_some_and(|last| now.saturating_duration_since(last).as_millis() < 320) {
                 self.zoom_at(x, y, 2.0);
@@ -1352,11 +1373,24 @@ fn guide_key(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, pr
     if let Some(fill) = fill {
         fp::plate(cv, fp::bounds(x + travel, y + travel, w - 2.0 * travel, h - 2.0 * travel), fill);
     }
-    // a key one module high carries the large icon (32) and its word in the key's own style
-    let (style, side, gap, word) = (fp::look().key_text(), size::ICON_LG, space::S8, "Guide me there");
+    // a key one module high carries the large icon (32) and its word in the key's own style;
+    // pressed, both shrink with the plate round its middle (parts::key; the owner, 3 December)
+    let k = if pressed { (h - 2.0 * travel) / h } else { 1.0 };
+    let base = fp::look().key_text();
+    let style = fp::Style { size: base.size * k, line: base.line * k, ..base };
+    let (side, gap, word) = (size::ICON_LG * k, space::S8 * k, "Guide me there");
     let left = x + (w - side - gap - f.width(style, word)) / 2.0;
     fp::icon(cv, "arrow-up-right", left, y + (h - side) / 2.0, side, ink);
     f.label(cv, style, word, left + side + gap, y + (h - style.line) / 2.0, ink);
+}
+
+/// A square key with its icon (fp-button shape="square"): pressed it travels 2 px per edge and
+/// its icon shrinks with it round the same middle (parts::key; the owner, 3 December).
+fn square_key(cv: &mut Canvas, (x, y, side): (f32, f32, f32), glyph: &str, fill: u32, ink: u32, pressed: bool) {
+    let travel = if pressed { fp::tokens::press::TRAVEL } else { 0.0 };
+    fp::plate(cv, fp::bounds(x + travel, y + travel, side - 2.0 * travel, side - 2.0 * travel), fill);
+    let icon = size::ICON_SM * (side - 2.0 * travel) / side;
+    fp::icon(cv, glyph, x + (side - icon) / 2.0, y + (side - icon) / 2.0, icon, ink);
 }
 
 #[cfg(test)]
@@ -1652,11 +1686,16 @@ mod tests {
         };
         let pen = (PEN.0 + PEN.2 / 2.0, PEN.1 + PEN.2 / 2.0);
         assert_eq!((maps.style, maps.styles_open), (0, false));
-        tap(&mut maps, pen.0, pen.1);
+        fp::feel::record(true);
+        maps.down(pen.0, pen.1, at);
+        assert_eq!(fp::feel::take(), ["press"], "the pen is a square key: felt as it goes down");
+        maps.up(pen.0, pen.1, at);
         assert!(maps.styles_open);
         // the fourth row: the sea chart; the list closes
         let stamp = maps.stamp;
         tap(&mut maps, x + w / 2.0, y + 3.5 * 44.0);
+        assert_eq!(fp::feel::take(), ["commit"], "a way of drawing chosen");
+        fp::feel::record(false);
         assert_eq!((maps.style, maps.styles_open), (3, false));
         assert!(maps.stamp > stamp, "the ground is drawn anew");
         // a touch beside the list closes it and chooses nothing, and goes on to what it

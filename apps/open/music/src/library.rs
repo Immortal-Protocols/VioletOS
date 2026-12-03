@@ -4,7 +4,6 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub const DATA_DIR: &str = "/data/music";
 pub const TRACKS_DIR: &str = "/data/music/tracks";
 pub const INDEX_PATH: &str = "/data/music/library.json";
 pub const PREFS_PATH: &str = "/data/music/prefs.json";
