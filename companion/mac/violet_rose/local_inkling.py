@@ -17,6 +17,30 @@ from typing import Callable
 
 _THINK_BLOCK_RE = re.compile(r"<\|content_thinking\|>.*?(?:<\|end_message\|>|$)", re.DOTALL)
 _CTRL_TAG_RE = re.compile(r"<\|[^|>]+\|>")
+_TOOL_INTENT_RE = re.compile(
+    r"\b("
+    r"app|apps|build|make me|create|modify|edit|change my|update my|"
+    r"open|launch|start|close|remove|delete|uninstall|list|installed|"
+    r"share|publish|github|search|find|"
+    r"screen|display|look at|what'?s on|what is on|showing|read the|"
+    r"stopwatch|settings|music|timer|calculator|counter|weather|tracker"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def needs_tools(text: str, history: list[dict] | None = None) -> bool:
+    """Fast intent check: pure conversation skips tool schemas so nano_server force-prefills
+    `<|message_model|><|content_text|>` (zero thinking tokens, ~300-480ms warm turns)."""
+    if _TOOL_INTENT_RE.search(text or ""):
+        return True
+    # Short confirmations ("yes", "go ahead", "do it") right after assistant asked to confirm a tool action
+    if history and len(history) >= 1 and history[-1].get("role") == "assistant":
+        prev = (history[-1].get("content") or "").lower()
+        if any(k in prev for k in ("remove", "delete", "sure you want", "publish", "share", "build")):
+            if re.search(r"\b(yes|yeah|yep|sure|go ahead|do it|confirm|ok|okay)\b", (text or "").lower()):
+                return True
+    return False
 
 
 def sanitize_inkling_text(text: str) -> str:
@@ -35,46 +59,52 @@ class _StreamSanitizer:
         self._emit = emit
         self._buf = ""
         self._in_thinking = False
+        self._emitted_text = False
+        self._done = False
 
     def feed(self, chunk: str) -> None:
-        if not chunk:
+        if not chunk or self._done:
             return
         self._buf += chunk
-        while self._buf:
+        while self._buf and not self._done:
             if self._in_thinking:
                 end = self._buf.find("<|end_message|>")
                 if end != -1:
                     self._buf = self._buf[end + len("<|end_message|>"):]
                     self._in_thinking = False
                     continue
-                # Hold back potential partial `<|end_message|>` suffix
                 keep = self._buf[-15:]
                 self._buf = keep if "<" in keep else ""
                 return
             tag_start = self._buf.find("<|")
             if tag_start == -1:
-                # Hold back trailing '<' in case a tag starts on the next chunk
                 if self._buf.endswith("<"):
                     safe, self._buf = self._buf[:-1], "<"
                 else:
                     safe, self._buf = self._buf, ""
                 if safe:
+                    self._emitted_text = True
                     self._emit(safe)
                 return
             if tag_start > 0:
+                self._emitted_text = True
                 self._emit(self._buf[:tag_start])
                 self._buf = self._buf[tag_start:]
             tag_end = self._buf.find("|>")
             if tag_end == -1:
-                # Wait for closing `|>`
                 return
             tag = self._buf[:tag_end + 2]
             self._buf = self._buf[tag_end + 2:]
             if tag == "<|content_thinking|>":
                 self._in_thinking = True
+            elif tag == "<|end_message|>" and self._emitted_text:
+                # End of the model's visible text turn: ignore any trailing duplicate block
+                self._done = True
+                self._buf = ""
+                return
 
     def flush(self) -> None:
-        if not self._in_thinking and self._buf and not self._buf.startswith("<|"):
+        if not self._done and not self._in_thinking and self._buf and not self._buf.startswith("<|"):
             self._emit(self._buf)
         self._buf = ""
 
@@ -250,12 +280,13 @@ class LocalInklingChat:
             sys_prompt = self.system()
             if self.local_only:
                 sys_prompt += (
-                    "\nReply in 1-2 short spoken sentences with plain words (no markdown or lists). "
+                    "\nReply in 1 short spoken sentence with plain words (no markdown, no lists, no follow-up questions). "
                     "When the user names an app to open, edit, or publish, call open_app, build_app, or share_app directly without calling list_apps first. "
                     "Before calling remove_app, ask for spoken confirmation without calling any tool."
                 )
             messages = [{"role": "system", "content": sys_prompt}, *self.history, {"role": "user", "content": text.strip()}]
-            tools = VIOLET_LOCAL_TOOLS if (self.local_only or self.tool_executor) else None
+            use_tools = (self.local_only or self.tool_executor is not None) and needs_tools(text, self.history)
+            tools = VIOLET_LOCAL_TOOLS if use_tools else None
 
             for _step in range(4):
                 if cancelled():

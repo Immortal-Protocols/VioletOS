@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from violet_rose.local_inkling import _StreamSanitizer, sanitize_inkling_text
+from violet_rose.local_inkling import _StreamSanitizer, needs_tools, sanitize_inkling_text
 
 
 class TestLocalInklingSanitizer(unittest.TestCase):
@@ -53,6 +53,15 @@ class TestLocalInklingSanitizer(unittest.TestCase):
             s.feed(c)
         s.flush()
         self.assertEqual("".join(out), "")
+
+    def test_needs_tools_fast_chat_routing(self):
+        self.assertFalse(needs_tools("Hey there."))
+        self.assertFalse(needs_tools("I wanna rename you. Can I rename you to my dude?"))
+        self.assertFalse(needs_tools("What is 12 times 9?"))
+        self.assertTrue(needs_tools("Make me a simple tip calculator app."))
+        self.assertTrue(needs_tools("Open settings on my phone."))
+        self.assertTrue(needs_tools("What's on my screen right now?"))
+        self.assertTrue(needs_tools("Yes, go ahead.", [{"role": "assistant", "content": "Are you sure you want to remove counter?"}]))
 
 
 if __name__ == "__main__":
