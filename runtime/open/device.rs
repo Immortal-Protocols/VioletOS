@@ -725,7 +725,7 @@ impl Runtime {
     fn settings_text(&self) -> String {
         self.fs.with(SETTINGS, |d| String::from_utf8_lossy(d).into_owned()).unwrap_or_default()
     }
-    fn setting(&self, key: &str) -> Option<String> {
+    pub(super) fn setting(&self, key: &str) -> Option<String> {
         if is_ephemeral_setting(key) {
             return self.ephemeral_settings.get(key).cloned();
         }
