@@ -284,7 +284,7 @@ impl Radio {
         if self.draining {
             self.draining = unsafe { fg_driver_leave_step() } != 1;
         }
-        if self.job.is_none() && !self.waiting {
+        if self.job.is_none() && !self.waiting && !self.draining {
             if let Some((_, n, since)) = &self.recovery {
                 if elapsed(*since, now, [500, 2000, 4000][*n]) {
                     let (profile, n, _) = self.recovery.take().unwrap();
@@ -318,7 +318,25 @@ impl Radio {
             Operation::Join { mut profile, purpose, phase } => {
                 let phase = match phase {
                     Phase::Drain if self.draining => {
-                        if elapsed(since, now, 2000) { return self.failed_attempt(profile, purpose, JOIN_NO_ANSWER, now); }
+                        if elapsed(since, now, 2000) {
+                            // Firmware still owns the previous buffers. Preserve the known-good
+                            // profile and spend no association attempts until STOPPED arrives.
+                            let error = match purpose {
+                                Purpose::Switch { previous, .. } => {
+                                    self.recovery = previous.map(|p| (p, 0, now));
+                                    join_error(OFFLINE, JOIN_NO_ANSWER)
+                                }
+                                Purpose::Rollback(error) => {
+                                    self.recovery = Some((profile, 0, now));
+                                    error
+                                }
+                                Purpose::Recover(attempt) => {
+                                    self.recovery = Some((profile, attempt, now));
+                                    return;
+                                }
+                            };
+                            return self.finish(error);
+                        }
                         Phase::Drain
                     }
                     Phase::Drain => {
@@ -350,6 +368,17 @@ impl Radio {
                     }
                     Phase::Address => {
                         let status = unsafe { station_net_join_step() };
+                        // Polling DHCP can also process a link-loss event on the receive
+                        // path. Only commit the target while the association is still up.
+                        let link = unsafe { fg_driver_link() };
+                        if link != 1 {
+                            let code = match link {
+                                -3 => { unsafe { fg_wifi_event(6, 0); } JOIN_AUTH }
+                                -2 => JOIN_HANDSHAKE_TIMEOUT,
+                                _ => JOIN_NO_ANSWER,
+                            };
+                            return self.failed_attempt(profile, purpose, code, now);
+                        }
                         if status == 1 {
                             self.connected = profile.id;
                             self.key = Some(profile.key);
@@ -358,7 +387,7 @@ impl Radio {
                             reply.data[0] = if profile.ap.open { 0 } else { 2 };
                             return self.finish(match purpose { Purpose::Rollback(original) => original, _ => reply });
                         }
-                        if status < 0 || unsafe { fg_driver_link() } != 1 || elapsed(since, now, 30000) {
+                        if status < 0 || elapsed(since, now, 30000) {
                             unsafe { fg_wifi_event(8, 0); }
                             return self.failed_attempt(profile, purpose, JOIN_NO_ADDRESS, now);
                         }
