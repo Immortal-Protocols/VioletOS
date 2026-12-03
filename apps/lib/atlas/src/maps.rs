@@ -84,6 +84,8 @@ enum Hold {
     Close,
     Guide,
     Keys,
+    /// The bar a search that found nothing offers: it hands the words to the agent.
+    Offer,
     Nothing,
 }
 
@@ -125,6 +127,8 @@ pub struct Maps {
     typing: bool,
     keys: Keyboard,
     pub picked: Option<usize>,
+    /// The film of the bar that hands an empty search to the agent.
+    offer: parts::OfferClock,
     grown: Sprung,
     tray: Sprung,
     scroll: Sprung,
@@ -175,6 +179,7 @@ impl Maps {
             typing: false,
             keys: Keyboard::with_action("Search"),
             picked: None,
+            offer: Default::default(),
             grown: Sprung::at(0.0, &named::SNAP, 0.002),
             tray: Sprung::at(PEEK, &named::SHEET, 0.2),
             scroll: Sprung::at(0.0, &named::SETTLE, 0.2),
@@ -492,6 +497,9 @@ impl Maps {
         }
         let cam = self.camera();
         self.seen.clear();
+        // the bar's film plays while a search finds nothing
+        let words = (self.picked.is_none() && !self.query.trim().is_empty() && self.results().is_empty()).then(|| self.query.trim().to_string());
+        moving |= self.offer.track(words.as_deref());
         if self.origin.is_none() || cam.z < 0.03 {
             return moving;
         }
@@ -771,7 +779,11 @@ impl Maps {
         let (list_top, foot, _) = self.list_window(results.len());
         let window = Rect::new(map.x0, fp::px(list_top), map.x1, fp::px(foot)).intersect(map);
         cv.set_clip(window);
-        if results.is_empty() {
+        if results.is_empty() && !self.query.trim().is_empty() {
+            // a search that found nothing offers to ask: the bar that hands it to the agent, set
+            // into the tray (key-well, its key key)
+            parts::offer(cv, f, left, list_top, parts::FULL, "Ask the agent", self.query.trim(), self.offer.frame(), true, pressed == Some(Hold::Offer));
+        } else if results.is_empty() {
             f.label(cv, t.label, "Nothing found", left + layout::PAD, list_top + space::S16, b.ink_1);
         }
         let (row, caption) = (self.row(), parts::caption_style());
@@ -863,6 +875,8 @@ impl Maps {
                 Hold::Search
             } else if inside(x, y, layout::MARGIN, layers, parts::FULL, field) {
                 Hold::Layers
+            } else if y >= list_top && y < foot && results.is_empty() && !self.query.trim().is_empty() {
+                if parts::offer_hit(x, y, layout::MARGIN, list_top, parts::FULL) { Hold::Offer } else { Hold::Nothing }
             } else if y >= list_top && y < foot {
                 from = self.scroll.value();
                 self.scroll.set(from);
@@ -918,7 +932,7 @@ impl Maps {
                     self.key(key);
                 }
             }
-            Hold::Locate | Hold::Search | Hold::Layers | Hold::Close | Hold::Guide => {
+            Hold::Locate | Hold::Search | Hold::Layers | Hold::Close | Hold::Guide | Hold::Offer => {
                 // a press is let go once the finger has left the part
                 if off > fp::tokens::press::CANCEL_DISTANCE + size::CONTROL_MD / 2.0 {
                     touch.hold = Hold::Nothing;
@@ -988,6 +1002,9 @@ impl Maps {
                 }
             }
             Hold::Close => self.pick(None, false),
+            Hold::Offer => {
+                let _ = fp::ask_agent(&format!("Where is {}?", self.query.trim()));
+            }
             Hold::Guide => {
                 if let Some(site) = self.picked {
                     let _ = super::destination::open(&self.sites[site].place);
