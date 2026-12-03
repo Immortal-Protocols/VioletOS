@@ -39,9 +39,11 @@ enum {
   FG_PA_DWC3_D000   = 0x04e0d000u,
   FG_PA_QSCRATCH    = 0x04ef8000u,
   FG_PA_IMEM        = 0x0c125000u,
+  FG_PA_MDSS_SMMU_CB3 = 0x0c643000u,
   FG_PA_OSM_LITTLE  = 0x0f521000u,
   FG_PA_OSM_BIG     = 0x0f523000u,
   FG_PA_FB          = 0x5c000000u,
+  FG_PA_FB1         = 0x5c600000u,
   FG_PA_LOG         = 0xaf000000u,
   FG_PA_NET         = 0xc4000000u,
   FG_PA_TOUCH_MBOX  = 0xc5006000u,
@@ -75,8 +77,21 @@ enum {
   FG_VA_TSENS_SROT  = 0x0e072000u,
   FG_VA_TSENS_TM    = 0x0e073000u,
   FG_VA_INSTALL     = 0x0e100000u, /* 17 pages: install control + 64 KiB data */
-  FG_VA_GPU_HANDOFF = 0x0e074000u,
-  FG_VA_FB_TOP      = 0x0e800000u,
+  FG_VA_GPU_HANDOFF  = 0x0e074000u,
+  FG_VA_MDSS_MDP_TOP = 0x0e075000u,
+  FG_VA_MDSS_CTL0    = 0x0e076000u,
+  FG_VA_MDSS_VIG0    = 0x0e077000u,
+  FG_VA_MDSS_HW_RO   = 0x0e078000u,
+  FG_VA_MDSS_INTF1_RO = 0x0e079000u,
+  FG_VA_MDSS_SMMU_CB3_RO = 0x0e07a000u,
+  FG_VA_DISPLAY_STATUS = 0x0e07b000u,
+  FG_VA_TOUCH_RING   = 0x0e07c000u,
+  FG_VA_TLMM_GPIO80  = 0x0e07d000u,
+  FG_VA_MDSS_DMA0_RO = 0x0e07e000u,
+  FG_VA_FB1_TOP      = 0x0e200000u,
+  FG_VA_FB_TOP       = 0x0e800000u,
+  FG_DISPLAY_MDSS_VA = 0x09830000u,
+  FG_OPEN_INTF_VA    = 0x09804000u,
 };
 
 #ifndef FOGONA_WLAN_LOADER
@@ -268,6 +283,16 @@ struct fg_dwc3_trb { unsigned bpl, bph, status, ctrl; };
 
 static volatile unsigned fg_usb_ready, fg_log_mapped, fg_open_log_mapped, fg_touch_mbox_mapped;
 static volatile unsigned fg_osm_mapped, fg_tsens_mapped, fg_gpu_mapped;
+static volatile unsigned fg_fb1_top_mapped, fg_mdss_root_mapped, fg_mdss_ro_mapped, fg_mdss_cb3_mapped, fg_disp_status_mapped;
+static volatile unsigned fg_touch_gpio80_mapped, fg_touch_ring_mapped;
+static volatile seL4_CPtr fg_touch_inject_note;
+static volatile const unsigned *fg_disp_status;
+static seL4_CPtr fg_mdss_caps[8], fg_mdss_cb3_cap;
+static unsigned fg_mdss_boot_layer0;
+static const unsigned fg_mdss_pas[8] = {
+    0x05e00000u, 0x05e01000u, 0x05e02000u, 0x05e05000u,
+    0x05e25000u, 0x05e45000u, 0x05e6b000u, 0x05e94000u,
+};
 static volatile unsigned fg_therm_little, fg_therm_big;
 static unsigned fg_osm_lut_little, fg_osm_lut_big;
 static unsigned long long fg_therm_last_tick;
@@ -834,6 +859,12 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
     p = fg_append_kv(dst, p, cap, "touch_xy     ", ((unsigned long)tm[5] << 16) | (tm[6] & 0xffffu));
     p = fg_append_kv(dst, p, cap, "touch_down   ", tm[7]);
   }
+  if (fg_touch_ring_mapped) {
+    volatile const unsigned *tr = (volatile const unsigned *)FG_VA_TOUCH_RING;
+    p = fg_append_kv(dst, p, cap, "touch_ring   ", ((unsigned long)tr[3] << 32) | (unsigned long)tr[2]);
+    p = fg_append_kv(dst, p, cap, "touch_ring_st ",
+                     ((unsigned long)(tr[1] == 0x4556494cu) << 32) | (unsigned long)tr[261]);
+  }
   if (fg_fp_status && fg_fp_status[0] == 0x31305046u) {
     p = fg_append_kv(dst, p, cap, "fp_state     ", fg_fp_status[1]);
     p = fg_append_kv(dst, p, cap, "fp_hwid      ", fg_fp_status[2]);
@@ -865,6 +896,26 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
        HS series, one 4 KiB and one 64 KiB read (10 us units). */
     p = fg_append_kv(dst, p, cap, "ufs_link     ", storage_ready[5]);
     p = fg_append_kv(dst, p, cap, "ufs_mode_lat ", storage_ready[6]);
+  }
+  if (fg_mdss_root_mapped) {
+    unsigned vig0 = *(volatile unsigned *)(FG_VA_MDSS_VIG0 + 0x014u);
+    p = fg_append_kv(dst, p, cap, "mdss_vig0    ", vig0);
+  }
+  if (fg_mdss_ro_mapped) {
+    unsigned hw_st = *(volatile unsigned *)(FG_VA_MDSS_HW_RO + 0x010u);
+    unsigned fc = *(volatile unsigned *)(FG_VA_MDSS_INTF1_RO + 0x8acu);
+    p = fg_append_kv(dst, p, cap, "mdss_hw_fc   ", ((unsigned long)hw_st << 32) | fc);
+  }
+  if (fg_mdss_cb3_mapped) {
+    unsigned sctlr = *(volatile unsigned *)(FG_VA_MDSS_SMMU_CB3_RO + 0x00u);
+    unsigned fsr = *(volatile unsigned *)(FG_VA_MDSS_SMMU_CB3_RO + 0x58u);
+    p = fg_append_kv(dst, p, cap, "mdss_cb3     ", ((unsigned long)sctlr << 32) | fsr);
+  }
+  if (fg_disp_status_mapped && fg_disp_status) {
+    p = fg_append_kv(dst, p, cap, "disp_flips   ", fg_disp_status[13]);
+    p = fg_append_kv(dst, p, cap, "disp_irqs    ", fg_disp_status[14]);
+    p = fg_append_kv(dst, p, cap, "mdss_zc      ",
+                     ((unsigned long)fg_disp_status[441] << 32) | fg_disp_status[442]);
   }
   if (fg_open_log_mapped) {
     volatile unsigned *ring = (volatile unsigned *)FG_VA_OPEN_LOG;
@@ -1014,6 +1065,8 @@ static void fg_handle_setup(void) {
         unsigned sample = (1u << 31) | ((wVal >> 15) << 30) |
                           ((wIdx & 0x7fffu) << 15) | (wVal & 0x7fffu);
         __atomic_store_n((unsigned *)FG_VA_TOUCH_MBOX, sample, __ATOMIC_RELEASE);
+        seL4_CPtr note = fg_touch_inject_note;
+        if (note) seL4_Signal(note);
       }
       fg_ep0_state = 2; return;
     }
@@ -1021,7 +1074,30 @@ static void fg_handle_setup(void) {
       /* Live framebuffer row read (360x800 half-res RGB): wVal = row y (0..1599). */
       unsigned len = 0;
       if (fg_fb_top_mapped && wVal < 1600u) {
-        volatile unsigned *row = (volatile unsigned *)FG_VA_FB_TOP + (unsigned)wVal * 720u;
+        unsigned long row_va = 0;
+        if (fg_mdss_root_mapped) {
+          unsigned vig0_addr = *(volatile unsigned *)(FG_VA_MDSS_VIG0 + 0x14u);
+          unsigned vig0_out_y = (*(volatile unsigned *)(FG_VA_MDSS_VIG0 + 0x10u) >> 16) & 0xffffu;
+          unsigned pipe_act = *(volatile unsigned *)(FG_VA_MDSS_CTL0 + 0xfcu);
+          if ((vig0_addr & 0xff000000u) == 0xd6000000u && wVal >= vig0_out_y) {
+            unsigned idx = (vig0_addr >= 0xd6800000u) ? 1u : 0u;
+            if (fg_open_surf_mapped & (1u << idx)) {
+              row_va = (unsigned long)(FG_VA_OPEN_SURF_BASE + idx * SURFACE_STEP) +
+                       (unsigned long)wVal * 720ul * 4ul;
+            }
+          } else if ((vig0_addr & 0xff000000u) == 0xd6000000u && wVal < vig0_out_y &&
+                     (pipe_act & 1u) && fg_mdss_ro_mapped) {
+            unsigned dma0_addr = *(volatile unsigned *)(FG_VA_MDSS_DMA0_RO + 0x14u);
+            unsigned fb_va = (fg_fb1_top_mapped && dma0_addr == FG_PA_FB1) ? FG_VA_FB1_TOP : FG_VA_FB_TOP;
+            row_va = (unsigned long)fb_va + (unsigned long)wVal * 720ul * 4ul;
+          } else if (fg_fb1_top_mapped && vig0_addr == FG_PA_FB1) {
+            row_va = (unsigned long)FG_VA_FB1_TOP + (unsigned long)wVal * 720ul * 4ul;
+          }
+        }
+        if (!row_va) {
+          row_va = (unsigned long)FG_VA_FB_TOP + (unsigned long)wVal * 720ul * 4ul;
+        }
+        volatile unsigned *row = (volatile unsigned *)row_va;
         len = 360u * 3u;
         if (len > wLen) len = wLen;
         for (unsigned i = 0; i < len / 3u; i++) {
@@ -1262,8 +1338,11 @@ static void fg_dwc3_poll(void) {
     cnt -= 4u;
     if (ev & 1u) {
       unsigned type = (ev >> 8) & 0xfu;
-      if ((type == 0u || type == 1u) && fg_touch_mbox_mapped)
+      if ((type == 0u || type == 1u) && fg_touch_mbox_mapped) {
         __atomic_store_n((unsigned *)FG_VA_TOUCH_MBOX, 0, __ATOMIC_RELEASE);
+        seL4_CPtr note = fg_touch_inject_note;
+        if (note) seL4_Signal(note);
+      }
       if (type == 0u || type == 1u) {
         /* Disconnect or bus reset: the bulk endpoint waits for the next
          * SET_CONFIGURATION, and a held commit is dropped with its block. */
@@ -1575,6 +1654,16 @@ static void fogona_wire_devices(void) {
   fg_open_log_mapped = 0;
   fg_touch_mbox_mapped = 0;
   fg_fb_top_mapped = 0;
+  fg_fb1_top_mapped = 0;
+  fg_mdss_root_mapped = 0;
+  fg_mdss_ro_mapped = 0;
+  fg_mdss_cb3_mapped = 0;
+  fg_open_surf_mapped = 0;
+  fg_disp_status_mapped = 0;
+  fg_disp_status = 0;
+  fg_touch_gpio80_mapped = 0;
+  fg_touch_ring_mapped = 0;
+  fg_touch_inject_note = 0;
   fg_osm_mapped = 0;
   fg_tsens_mapped = 0;
   fg_fp_status = 0;
@@ -1656,6 +1745,19 @@ static void fogona_wire_devices(void) {
     fg_low_devices[i].pieces = WINDOW_COUNT;
     fg_low_devices[i].piece_bits = window_bits;
   }
+  /* Minimal MDSS/DSI0 pages (0x05e00000..0x05e94000), strictly ascending after
+   * CAMERA (0x05cb3000) and before ADSP/AUDIO/IMEM (>= 0x0a600000).
+   * MDP_TOP, CTL_0, and SSPP_VIG0 stay mapped in bootstrap for dismantle(). */
+  for (unsigned k = 0; k < 8u; k++) {
+    unsigned va = (k >= 1u && k <= 3u)
+                      ? (FG_VA_MDSS_MDP_TOP + (k - 1u) * PAGE)
+                      : (0x0c0d0000u + k * PAGE);
+    device(0, fg_mdss_pas[k], va, 12);
+    fg_mdss_caps[k] = WINDOW_FIRST;
+  }
+  if (!fg_mdss_boot_layer0)
+    fg_mdss_boot_layer0 = *(volatile unsigned *)(FG_VA_MDSS_CTL0 + 0x000u);
+  fg_mdss_root_mapped = 1;
 #ifdef FOGONA_DAILY_AUDIO
   fg_radio_window(0x0a600000u, PAGE, seL4_AllRights);
   fg_radio_window(0x0a620000u, PAGE, seL4_AllRights);
@@ -1664,6 +1766,12 @@ static void fogona_wire_devices(void) {
   fg_radio_window(0x0a7c5000u, PAGE, seL4_CanRead);
 #endif
   device(0, FG_PA_IMEM,      FG_VA_IMEM,      12);
+  /* Read-only apps-smmu CB3 (0x0c643000): strictly ascending between IMEM
+   * (0x0c125000) and WLAN CE (0x0ca40000), for EL0 confinement verification. */
+  mapping = &bootstrap;
+  map_device_rights(FG_PA_MDSS_SMMU_CB3, FG_VA_MDSS_SMMU_CB3_RO, 12, seL4_CanRead);
+  fg_mdss_cb3_cap = WINDOW_FIRST;
+  fg_mdss_cb3_mapped = 1;
 #ifdef FOGONA_WLAN_LOADER
   fg_radio_window(FG_WLAN_CE, 0xd000u, seL4_AllRights);
 #endif
@@ -1744,6 +1852,25 @@ static void fogona_wire_devices(void) {
   fg_bar(2, 0xff38df82u);
 }
 
+static void fg_mdss_quiesce_irqs(void) {
+  if (!fg_mdss_root_mapped) return;
+  volatile unsigned *mdp  = (volatile unsigned *)FG_VA_MDSS_MDP_TOP;
+  volatile unsigned *intf = (volatile unsigned *)(0x0c0d0000u + 6u * PAGE);
+  volatile unsigned *dsi  = (volatile unsigned *)(0x0c0d0000u + 7u * PAGE);
+  mdp[0x010u / 4u] = 0u;
+  mdp[0x018u / 4u] = 0xffffffffu;
+  mdp[0x008u / 4u] = 0u;
+  mdp[0x02cu / 4u] = 0xffffffffu;
+  mdp[0x01cu / 4u] = 0u;
+  mdp[0x024u / 4u] = 0xffffffffu;
+  intf[0x9c0u / 4u] = 0u;
+  intf[0x9c8u / 4u] = 0xffffffffu;
+  dsi[0x10cu / 4u]  = 0xffffffffu;
+  unsigned dsi_ic = dsi[0x110u / 4u];
+  dsi[0x110u / 4u] = (dsi_ic & ~0xa22aaa02u) | (dsi_ic & 0x57115501u);
+  __asm__ volatile("dsb sy" ::: "memory");
+}
+
 static void fogona_map_devices(void) {
   /* seL4 checks a nonzero SMC badge against the requested function ID. */
   check(seL4_CNode_Mint(procs[POWER].task.caps, 14, CAP_BITS, seL4_CapInitThreadCNode,
@@ -1808,6 +1935,19 @@ static void fogona_map_devices(void) {
       check(seL4_ARM_Page_Map(d.frame + k, t->pd, d.va + ((seL4_Word)k << d.piece_bits),
                               seL4_AllRights, seL4_ARM_ExecuteNever));
     }
+    if (d.pa == FG_PA_TLMM_GPIO80) {
+      seL4_CPtr copy = next_slot++;
+      ensure_table(&bootstrap, FG_VA_TLMM_GPIO80);
+      check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
+                            seL4_CapInitThreadCNode, d.frame, SEL4_DEPTH, seL4_AllRights));
+      check(seL4_ARM_Page_Map(copy, bootstrap.pd, FG_VA_TLMM_GPIO80,
+                              seL4_AllRights, seL4_ARM_ExecuteNever));
+      /* Quiesce GPIO80 before INTID 259 is wired; Touch arms falling-edge when ready. */
+      *(volatile unsigned *)(FG_VA_TLMM_GPIO80 + 0x08u) = 0xe0u;
+      *(volatile unsigned *)(FG_VA_TLMM_GPIO80 + 0x0cu) = 0u;
+      __asm__ volatile("dsb sy" ::: "memory");
+      fg_touch_gpio80_mapped = 1;
+    }
   }
 #ifdef FOGONA_GPU
   if (procs[GPU].task.pd) {
@@ -1821,6 +1961,42 @@ static void fogona_map_devices(void) {
     }
   }
 #endif
+  fg_mdss_quiesce_irqs();
+  for (unsigned k = 0; k < 8u; k++) {
+    if (k == 0u || k >= 4u)
+      check(seL4_ARM_Page_Unmap(fg_mdss_caps[k]));
+    if (k == 0u || k == 4u || k == 6u) {
+      unsigned ro_va = k == 0u ? FG_VA_MDSS_HW_RO : k == 4u ? FG_VA_MDSS_DMA0_RO : FG_VA_MDSS_INTF1_RO;
+      seL4_CPtr ro_copy = next_slot++;
+      ensure_table(&bootstrap, ro_va);
+      check(seL4_CNode_Copy(seL4_CapInitThreadCNode, ro_copy, SEL4_DEPTH,
+                            seL4_CapInitThreadCNode, fg_mdss_caps[k], SEL4_DEPTH, seL4_CanRead));
+      check(seL4_ARM_Page_Map(ro_copy, bootstrap.pd, ro_va, seL4_CanRead, seL4_ARM_ExecuteNever));
+    }
+    if (procs[DISPLAY].task.pd) {
+      seL4_CPtr copy = next_slot++;
+      seL4_CapRights_t rights = (k == 0u) ? seL4_CanRead : seL4_AllRights;
+      check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
+                            seL4_CapInitThreadCNode, fg_mdss_caps[k], SEL4_DEPTH, rights));
+      check(seL4_ARM_Page_Map(copy, procs[DISPLAY].task.pd,
+                              FG_DISPLAY_MDSS_VA + k * PAGE, rights, seL4_ARM_ExecuteNever));
+    }
+    if (k == 6u && procs[OPEN_RT].task.pd) {
+      seL4_CPtr copy = next_slot++;
+      check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
+                            seL4_CapInitThreadCNode, fg_mdss_caps[k], SEL4_DEPTH, seL4_CanRead));
+      check(seL4_ARM_Page_Map(copy, procs[OPEN_RT].task.pd,
+                              FG_OPEN_INTF_VA, seL4_CanRead, seL4_ARM_ExecuteNever));
+    }
+  }
+  if (fg_mdss_cb3_mapped && procs[DISPLAY].task.pd) {
+    seL4_CPtr cb3_copy = next_slot++;
+    check(seL4_CNode_Copy(seL4_CapInitThreadCNode, cb3_copy, SEL4_DEPTH,
+                          seL4_CapInitThreadCNode, fg_mdss_cb3_cap, SEL4_DEPTH, seL4_CanRead));
+    check(seL4_ARM_Page_Map(cb3_copy, procs[DISPLAY].task.pd,
+                            FG_DISPLAY_MDSS_VA + 8u * PAGE, seL4_CanRead, seL4_ARM_ExecuteNever));
+  }
+  fg_mdss_ro_mapped = 1;
   /* RAM-backed virtual devices (Normal Cacheable, non-exec so atomics work on Kryo silicon). */
   seL4_ARM_VMAttributes ram_attrs = seL4_ARM_PageCacheable | seL4_ARM_ExecuteNever;
   for (unsigned i = 0; i < sizeof(fg_ram_devices) / sizeof(*fg_ram_devices); i++) {
@@ -1996,6 +2172,13 @@ static void fogona_display_map(void) {
   fg_wire_stage = 8;
   /* Share first 64 KiB of framebuffer already mapped at FG_VA_FB_TOP into Display (uncached). */
   struct task *disp = &procs[DISPLAY].task;
+  if (disp->pd) {
+    seL4_CPtr disp_status = create(ram, seL4_ARM_SmallPageObject);
+    map_shared(disp_status, disp, 0x09811000u, seL4_AllRights);
+    map_shared(disp_status, &bootstrap, FG_VA_DISPLAY_STATUS, seL4_CanRead);
+    fg_disp_status = (volatile const unsigned *)FG_VA_DISPLAY_STATUS;
+    fg_disp_status_mapped = 1;
+  }
   for (unsigned k = 0; k < fg_fb_count; k++) {
     seL4_CPtr copy = next_slot++;
     check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
@@ -2015,6 +2198,18 @@ static void fogona_display_map(void) {
                               seL4_AllRights, seL4_ARM_ExecuteNever));
     }
   }
+  /* Second scanout buffer at 0x5c600000..0x5ca6ffff (4.5 MiB, double-buffered MDSS flip). */
+  for (unsigned off = 0u; off < 720u * 1600u * 4u; off += 65536u) {
+    device(0, FG_PA_FB1 + off, FG_VA_FB1_TOP + off, 16);
+    for (unsigned k = 0; k < WINDOW_COUNT; k++) {
+      seL4_CPtr copy = next_slot++;
+      check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
+                            seL4_CapInitThreadCNode, WINDOW_FIRST + k, SEL4_DEPTH, seL4_AllRights));
+      check(seL4_ARM_Page_Map(copy, disp->pd, 0x08800000u + off + k * WINDOW_STEP,
+                              seL4_AllRights, seL4_ARM_ExecuteNever));
+    }
+  }
+  fg_fb1_top_mapped = 1;
   /* Map 64 KiB pstore/seL4 console log AFTER 0x5c000000 (strictly ascending PA). */
   device(0, FG_PA_LOG, FG_VA_LOG, 16);
   if (fg_trace->magic == FG_TRACE_MAGIC &&

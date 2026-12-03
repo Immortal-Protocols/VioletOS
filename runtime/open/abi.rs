@@ -142,6 +142,12 @@ pub const EVENT_LIFECYCLE: u16 = 7;  // value = LIFECYCLE_*
 pub const EVENT_TEXT: u16 = 8;
 /// A Bluetooth mouse moved: x and y the motion, code the wheel, value the buttons held.
 pub const EVENT_POINTER: u16 = 9;
+/// Multi-touch contact slot events (`code` = hardware tracking slot id, `x`/`y` =
+/// screen pixels, `value` = active contact count in low byte). Additive alongside
+/// primary EVENT_TOUCH_DOWN/MOVE/UP; delivered when opted in via /dev/violet/sys.
+pub const EVENT_TOUCH_SLOT_DOWN: u16 = 10;
+pub const EVENT_TOUCH_SLOT_MOVE: u16 = 11;
+pub const EVENT_TOUCH_SLOT_UP: u16 = 12;
 
 pub const KEY_VOL_UP: u16 = 1;
 pub const KEY_VOL_DOWN: u16 = 2;

@@ -111,6 +111,7 @@ drop_to_el1:
 
     .globl enter_kernel
 enter_kernel:
+    msr     cntp_ctl_el0, xzr
     msr     tpidr_el1, xzr
     dsb     sy
     ic      iallu
@@ -230,6 +231,7 @@ sec_mmu_on:
     dsb     sy
 
     // seL4 AArch64 SMP contract: tpidr_el1 holds linear logical core ID (0..N-1).
+    msr     cntp_ctl_el0, xzr
     msr     tpidr_el1, x19
     isb
 

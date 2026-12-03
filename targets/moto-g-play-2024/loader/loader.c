@@ -647,6 +647,169 @@ static void fogona_probe_touch_spi(void) {
     logx("touch: gpio80_run ", mmio_r32(0x00550004ul));
 }
 
+/* SM6225 (Khaje / SM6115) per-GPIO TLMM tile base (verified against pinctrl-sm6115.c):
+ *   WEST  = 0x0050_0000: 0..7, 12..17, 65..71, 80..86, 89, 92..97
+ *   SOUTH = 0x0090_0000: 72..79, 98..112
+ *   EAST  = 0x00d0_0000: 8..11, 18..64, 87..88, 90..91
+ * Strictly skips TZ-locked GPIOs 14..17 (overlay tlmm-tz = <0x0e 0x0f 0x10 0x11>). */
+static u64 fogona_tlmm_gpio_pa(u32 g) {
+    u64 tile;
+    if ((g <= 7u) || (g >= 12u && g <= 17u) || (g >= 65u && g <= 71u) ||
+        (g >= 80u && g <= 86u) || g == 89u || (g >= 92u && g <= 97u)) {
+        tile = 0x00500000ul; /* WEST */
+    } else if ((g >= 72u && g <= 79u) || (g >= 98u && g <= 112u)) {
+        tile = 0x00900000ul; /* SOUTH */
+    } else {
+        tile = 0x00d00000ul; /* EAST */
+    }
+    return tile + ((u64)g << 12);
+}
+
+/* Quiesce all Normal-World TLMM GPIO interrupts before seL4 starts so ONLY
+ * Touch's GPIO 80 can raise the shared TLMM summary GIC SPI 227 (INTID 259). */
+static void fogona_quiesce_tlmm_irqs(void) {
+    u32 masked = 0u, cleared = 0u, logged = 0u;
+    for (u32 g = 0u; g <= 112u; g++) {
+        if (g >= 14u && g <= 17u) continue; /* TZ-locked QUPv3 SE5 (XPU3 protected) */
+        u64 pa = fogona_tlmm_gpio_pa(g);
+        u32 cfg = mmio_r32(pa + 0x08ul);
+        u32 st  = mmio_r32(pa + 0x0cul);
+        if ((cfg & 1u) != 0u || (st & 1u) != 0u) {
+            if (logged < 16u) {
+                logx("tlmm: quiesce_pin ", ((u64)g << 48) | ((u64)(cfg & 0xffffu) << 16) | (st & 0xffffu));
+                logged++;
+            }
+            if ((cfg & 1u) != 0u) {
+                mmio_w32(pa + 0x08ul, cfg & ~1u);
+                masked++;
+            }
+            if ((st & 1u) != 0u) {
+                mmio_w32(pa + 0x0cul, 0u);
+                cleared++;
+            }
+        }
+    }
+    logx("tlmm: quiesced    ", ((u64)masked << 32) | cleared);
+}
+
+/* Confine MDSS apps-smmu@0x0c600000 CB3 (SID 0x420/0x422, ABL SMR[4] -> CB3)
+ * with 1:1 read-only 2 MiB L2 block mappings covering ONLY:
+ *   - 0x5c000000..0x5cffffff (16 MiB: SCANOUT[0/1])
+ *   - 0xd6000000..0xd6ffffff (16 MiB: OPEN_SURFACE[0/1])
+ * Page tables live in reserved DRAM 0xc6909000..0xc690bfff (clear of audio
+ * 0xc6900000..2fff, camera 0xc6904000..5fff, FastRPC 0xc6906000..8fff and
+ * CAL_SCRATCH 0xc6910000..). Switches SCTLR.M=1 in VBlank and verifies one live
+ * scanout frame with FSR==0, rolling back to ABL bypass on any mismatch/fault. */
+static void fogona_mdss_smmu_map(void) {
+    const u64 smmu = 0x0c600000ul;
+    const u64 l1_pa = 0xc6909000ul;
+    const u64 l2_fb_pa = 0xc690a000ul;
+    const u64 l2_open_pa = 0xc690b000ul;
+    const u64 ro_block_attr = (3ul << 53) | 0x7c1ul; /* UXN|PXN|AF|SH_IS|AP_RO|Attr0(NC)|L2_BLOCK */
+
+    if (mmio_r32(smmu + 0x20ul) != 0x4c017e32u ||
+        mmio_r32(smmu + 0x24ul) != 0x50000030u ||
+        (mmio_r32(smmu) & 0x409u) != 0x400u) {
+        log("mdss: smmu_cb3_skip not_ready\n");
+        return;
+    }
+
+    /* Confirm live VIG0 scans inside 0x5c000000..0x5cffffff before enabling Stage-1. */
+    u32 vig0_addr = mmio_r32(0x05e05014ul);
+    if ((vig0_addr & 0xff000000u) != 0x5c000000u) {
+        logx("mdss: smmu_cb3_skip vig0 ", vig0_addr);
+        return;
+    }
+
+    /* Locate ABL's SMR slot matching MDSS SID 0x420 and confirm it routes to CB3. */
+    u32 bank = 0xffffffffu;
+    for (u32 slot = 0u; slot < 50u; slot++) {
+        u32 smr = mmio_r32(smmu + 0x800ul + 4ul * slot);
+        if ((smr >> 31) == 0u) continue;
+        if (((smr ^ 0x420u) & ~(smr >> 16) & 0x7fffu) == 0u) {
+            u32 s2cr = mmio_r32(smmu + 0xc00ul + 4ul * slot);
+            if (((s2cr >> 16) & 3u) == 0u) bank = s2cr & 0xffu;
+            break;
+        }
+    }
+    if (bank != 3u) {
+        logx("mdss: smmu_cb3_skip bank ", bank);
+        return;
+    }
+
+    u64 cb = smmu + 0x40000ul + (u64)bank * 4096ul;
+    u32 orig_sctlr = mmio_r32(cb + 0x00ul);
+    if (orig_sctlr & 1u) {
+        logx("mdss: smmu_cb3_skip sctlr ", orig_sctlr);
+        return;
+    }
+
+    /* Build 1:1 Stage-1 L1 + L2 block tables in DRAM (MMU/cache off in loader). */
+    const u64 tables[3] = { l1_pa, l2_fb_pa, l2_open_pa };
+    for (u32 t = 0u; t < 3u; t++) {
+        volatile u64 *p = (volatile u64 *)tables[t];
+        for (u32 i = 0u; i < 512u; i++) p[i] = 0ul;
+    }
+    ((volatile u64 *)l1_pa)[1] = l2_fb_pa | 3ul;   /* 0x40000000..0x7fffffff */
+    ((volatile u64 *)l1_pa)[3] = l2_open_pa | 3ul; /* 0xc0000000..0xffffffff */
+
+    const u32 fb_l2 = (0x5c000000u >> 21) & 511u;
+    const u32 open_l2 = (0xd6000000u >> 21) & 511u;
+    for (u32 b = 0u; b < 8u; b++) {
+        ((volatile u64 *)l2_fb_pa)[fb_l2 + b] = (0x5c000000ul + ((u64)b << 21)) | ro_block_attr;
+        ((volatile u64 *)l2_open_pa)[open_l2 + b] = (0xd6000000ul + ((u64)b << 21)) | ro_block_attr;
+    }
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    /* Program CB3 translation state while M=0 (bypass active, live scanout undisturbed). */
+    mmio_w32(smmu + 0x1800ul + 4ul * bank, 1u);
+    mmio_w32(smmu + 0x1000ul + 4ul * bank, 0x1f300u);
+    mmio_w32(cb + 0x10ul, 0x38010u);
+    mmio_w32(cb + 0x30ul, 0x803020u);
+    u64 ttbr = ((0x100ul + (u64)bank) << 48) | l1_pa;
+    *(volatile u64 *)(cb + 0x20ul) = ttbr;
+    *(volatile u64 *)(cb + 0x28ul) = 0ul;
+    mmio_w32(cb + 0x38ul, 0x44u);
+    mmio_w32(cb + 0x3cul, 0u);
+    u32 stale_fsr = mmio_r32(cb + 0x58ul) & 0xc00001feu;
+    if (stale_fsr) mmio_w32(cb + 0x58ul, stale_fsr);
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    /* Invalidate CB3 TLB before enabling translation. */
+    mmio_w32(cb + 0x610ul, 0x100u + bank);
+    mmio_w32(cb + 0x7f0ul, 0u);
+    for (u32 i = 0u; i < 10000u && (mmio_r32(cb + 0x7f4ul) & 1u); i++) {}
+
+    /* Wait for VBlank (INTF_1 LINE_COUNT >= 1600, bounded 25 ms) so VIG0 is idle. */
+    u64 hz = read_cntfrq();
+    if (!hz) hz = 19200000ul;
+    if (mmio_r32(0x05e6b800ul) & 1u) {
+        u64 deadline = read_counter() + hz / 40ul;
+        while (mmio_r32(0x05e6b8b0ul) < 1600u && read_counter() < deadline) {}
+    }
+
+    /* Enable Stage-1 translation (M=1, TRE=1, AFE=1, CFRE=1, HUPCF=1; no stall/IRQ). */
+    mmio_w32(cb + 0x00ul, 0x1027u);
+    u32 sctlr = mmio_r32(cb + 0x00ul);
+    u64 got_ttbr = *(volatile u64 *)(cb + 0x20ul);
+
+    /* Verify one live scanout frame completes cleanly with zero SMMU fault bits
+     * (mask 0xc00001fe: MULTI|SS|UUT|TLBLKF|TLBMCF|EF|PF|AFF|TF; ignore RO bit 10 FORMAT). */
+    if (mmio_r32(0x05e6b800ul) & 1u) {
+        u32 fc0 = mmio_r32(0x05e6b8acul);
+        u64 deadline = read_counter() + hz / 40ul;
+        while (mmio_r32(0x05e6b8acul) == fc0 && read_counter() < deadline) {}
+    }
+    u32 fsr = mmio_r32(cb + 0x58ul) & 0xc00001feu;
+    if ((sctlr & 1u) == 0u || got_ttbr != ttbr || fsr != 0u) {
+        mmio_w32(cb + 0x00ul, orig_sctlr);
+        if (fsr) mmio_w32(cb + 0x58ul, fsr);
+        logx("mdss: smmu_cb3_err ", ((u64)sctlr << 32) | fsr);
+        return;
+    }
+    logx("mdss: smmu_cb3_ok  ", ((u64)sctlr << 32) | (u32)got_ttbr);
+}
+
 #ifdef FOGONA_COMBINED_FIRMWARE
 /* APPS_PA is populated with initfs later. Wipe all temporary firmware first. */
 static void boot_paged_dsp(const u8 *blob, const u8 *blob_end,
@@ -724,6 +887,85 @@ static void fogona_log_clocks_and_thermals(void) {
     if (fogona_tsens_mc(12u, &little_mc)) logx("tsens: little_mc  ", (u32)little_mc);
 }
 
+static u32 mdss_be32(const u8 *p) {
+    return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | (u32)p[3];
+}
+
+static int mdss_str_eq(const u8 *a, u32 max_a, const char *b) {
+    u32 i = 0u;
+    while (b[i]) {
+        if (i >= max_a || a[i] != (u8)b[i]) return 0;
+        i++;
+    }
+    return i < max_a && a[i] == 0u;
+}
+
+/* Read-only ABL FDT /chosen panel helper (logs panel_name and mmi,panel_id). */
+static void fogona_probe_fdt_panel(u64 fdt_pa, u64 img0, u64 img1) {
+    if (fdt_pa < 0x40000000ul || fdt_pa >= 0xc0000000ul || (fdt_pa & 3ul) != 0ul) return;
+    if (fdt_pa >= img0 && fdt_pa < img1) return;
+    const u8 *fdt = (const u8 *)(uintptr_t)fdt_pa;
+    if (mdss_be32(fdt) != 0xd00dfeedu) return;
+    u32 size = mdss_be32(fdt + 4u);
+    u32 off_struct = mdss_be32(fdt + 8u);
+    u32 off_strings = mdss_be32(fdt + 12u);
+    u32 size_strings = mdss_be32(fdt + 32u);
+    u32 size_struct = mdss_be32(fdt + 36u);
+    if (size < 40u || size > 4u * 1024u * 1024u ||
+        off_struct > size || size_struct > size - off_struct ||
+        off_strings > size || size_strings > size - off_strings)
+        return;
+    const u8 *p = fdt + off_struct;
+    const u8 *end = p + size_struct;
+    const u8 *strings = fdt + off_strings;
+    u32 depth = 0u, chosen = 0u;
+    int got_name = 0, got_id = 0;
+    while ((u64)(end - p) >= 4ul) {
+        u32 tag = mdss_be32(p);
+        p += 4;
+        if (tag == 1u) {
+            u32 len = 0u;
+            while (p + len < end && p[len]) len++;
+            u32 aligned = (len + 4u) & ~3u;
+            if ((u64)aligned > (u64)(end - p)) return;
+            depth++;
+            if (depth == 2u && len == 6u && mdss_str_eq(p, len + 1u, "chosen")) chosen = 1u;
+            p += aligned;
+        } else if (tag == 2u) {
+            if (!depth) return;
+            if (depth == 2u) chosen = 0u;
+            depth--;
+        } else if (tag == 3u) {
+            if ((u64)(end - p) < 8ul) return;
+            u32 len = mdss_be32(p), nameoff = mdss_be32(p + 4u);
+            p += 8;
+            u64 aligned = ((u64)len + 3ul) & ~3ul;
+            if (aligned > (u64)(end - p)) return;
+            if (chosen && depth == 2u && nameoff < size_strings) {
+                const u8 *pname = strings + nameoff;
+                u32 pmax = size_strings - nameoff;
+                if (!got_name && mdss_str_eq(pname, pmax, "mmi,panel_name") && len > 0u) {
+                    log("mdss: panel_name  ");
+                    for (u32 i = 0u; i < len && i < 96u && p[i]; i++)
+                        pstore_putc((char)p[i]);
+                    log("\n");
+                    got_name = 1;
+                } else if (!got_id && mdss_str_eq(pname, pmax, "mmi,panel_id") && len >= 4u) {
+                    u64 id = (len >= 8u) ? (((u64)mdss_be32(p) << 32) | mdss_be32(p + 4u)) : (u64)mdss_be32(p);
+                    logx("mdss: panel_id    ", id);
+                    got_id = 1;
+                }
+            }
+            p += aligned;
+            if (got_name && got_id) return;
+        } else if (tag == 9u) {
+            return;
+        } else if (tag != 4u) {
+            return;
+        }
+    }
+}
+
 void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
     (void)entry_ticks;
     loader_base = img0;
@@ -734,6 +976,7 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
     logx("loader: image     ", img0);
     logx("loader: image_end ", img1);
     fogona_log_clocks_and_thermals();
+    fogona_probe_fdt_panel(fdt, img0, img1);
 
 #ifdef FOGONA_WLAN_LOADER
     volatile struct FgWlanHandoff *wlan = (void *)(uintptr_t)FG_WLAN_HANDOFF;
@@ -751,6 +994,7 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
     extern void fogona_fp_probe(void (*)(const char *), void (*)(const char *, u64));
     fogona_fp_probe(log, logx);
 #endif
+    fogona_quiesce_tlmm_irqs();
     if (fdt >= img0 && fdt < img1) {
         logx("modem: boot image overlaps FDT ", fdt);
     } else {
@@ -812,6 +1056,7 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
     extern void fogona_gpu_init(void (*)(const char *, u64));
     fogona_gpu_init(logx);
 #endif
+    fogona_mdss_smmu_map();
     u64 vrk_len = (u64)(vrk_blob_end - vrk_blob);
     extern const u8 fogona_image_stamp[];
     fast_copy(ROOT_KEY_PA + 128, fogona_image_stamp, 40);

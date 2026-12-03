@@ -468,6 +468,12 @@ pub const SCREEN_BACK: u32 = 0x5c07;
 /// Set or query panel backlight brightness (value 0..=100, or u32::MAX to query).
 /// Reply arg is the active brightness percent (0..=100).
 pub const SCREEN_BRIGHTNESS: u32 = 0x5c08;
+/// Active multi-touch client contacts cached from the last SCREEN_TOUCH sample.
+/// Reply arg: count (0..=TOUCH_SLOTS) | (primary_id << 8); data+tail: count * 6 bytes
+/// each: x (u16 LE), y (u16 LE), slot_id (u8), flags (bit 0: down, bit 1: primary,
+/// bits 2..4: controller event 0..=4). Only Open Runtime contacts are included.
+pub const SCREEN_TOUCH_SLOTS: u32 = 0x5c09;
+pub const TOUCH_SLOTS: usize = 6;
 pub const SYNC_FOCUSED: u32 = 1;
 pub const SYNC_APP: u32 = 2;
 pub const SYNC_INSTALLED: u32 = 4;
@@ -489,6 +495,8 @@ pub const ST_EVENTS: u32 = 1 << 14;
 pub const ST_STARTED: u32 = 1 << 15;
 /// A passcode is being checked or derived: SYNC again soon, each call does a slice.
 pub const ST_CHECKING: u32 = 1 << 16;
+/// Multi-touch contacts active or transitioning (call SCREEN_TOUCH_SLOTS).
+pub const ST_MULTI: u32 = 1 << 17;
 /// The passcode was set, changed or removed (ST_PIN_SET says which).
 pub const EV_CHANGED: u32 = 1;
 /// The passcode opened the volume just now: load /data.

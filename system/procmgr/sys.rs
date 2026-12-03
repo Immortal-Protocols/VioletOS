@@ -28,9 +28,6 @@ pub const SLOT_PD: u32 = 4;
 pub const SLOT_ASID: u32 = 5;
 pub const SLOT_KERNEL: u32 = 6;
 pub const SLOT_AUTHORITY: u32 = 7;
-/// More kernel memory for app slices, on a board whose supervisor has it
-/// (supervisor.c PM_SLOT_KERNEL_MORE); empty elsewhere.
-pub const SLOT_KERNEL_MORE: u32 = 12;
 /// The Open Runtime's fault endpoint: each app thread's fault endpoint is
 /// a badged copy of it, in the app's CNode.
 pub const SLOT_FAULT_EP: u32 = 8;
@@ -40,6 +37,13 @@ pub const SLOT_RT_CNODE: u32 = 9;
 pub const SLOT_RT_PD: u32 = 10;
 /// The file bridge's VSpace (AArch64), where its heap is mapped.
 pub const SLOT_FILES_PD: u32 = 11;
+/// Dedicated 8 MiB untyped for pool/view page tables when provided by supervisor.
+pub const SLOT_TABLES: u32 = 12;
+/// Additional app-slice kernel untypeds on Fogona (32 + 16 + 16 MiB = 16 more 4 MiB slices).
+/// Slot 15 is FAULT_SLOT in supervisor.c, so KERNEL4 uses free slot 24 (clear of POOL 16..21 and REPLY 31).
+pub const SLOT_KERNEL2: u32 = 13;
+pub const SLOT_KERNEL3: u32 = 14;
+pub const SLOT_KERNEL4: u32 = 24;
 /// The pool untypeds, one slot each: from 16, or on the 64-bit handset,
 /// whose 21 pieces would reach SLOT_REPLY, from 32 (supervisor.c PM_SLOT_POOL).
 pub const SLOT_POOL: u32 = if cfg!(all(moto_board, target_arch = "aarch64")) { 32 } else { 16 };

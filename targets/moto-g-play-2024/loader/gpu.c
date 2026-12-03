@@ -349,7 +349,7 @@ static int gpu_smmu_cb0_init(void (*logx)(const char *, uint64_t), uint32_t *err
 
     /* Build 3-level AArch64 Stage-1 1:1 tables at 0xf1000000..0xf1003fff:
      *   T0SZ=32 (32-bit IOVA, 4 x 1 GiB L1 entries, AttrIdx 0 = 0x44 NC).
-     *   L1[1] -> L2_FB   : 0x5c000000..0x5c5fffff (3 x 2 MiB = 6 MiB, covers 720x1600x4 FB)
+     *   L1[1] -> L2_FB   : 0x5c000000..0x5cbfffff (6 x 2 MiB = 12 MiB, covers double-buffered 720x1600x4 FB[0..1])
      *   L1[3] -> L2_GPU  : 0xf1000000..0xf11fffff via L3_GPU0 (4 KiB: SQE/shaders AP=11 RO+X,
      *                      since ARMv8 VMSAv8-64 makes EL0-writable AP=01 implicitly PXN;
      *                      RB0/fences AP=01 RW) + 0xf1200000..0xf1ffffff (7 x 2 MiB RW blocks).
@@ -368,7 +368,7 @@ static int gpu_smmu_cb0_init(void (*logx)(const char *, uint64_t), uint32_t *err
     const uint64_t page_rw = 0x743ull; /* L3 4 KiB page: AP=01 (RW, NC) */
     const uint64_t page_rx = 0x7c3ull; /* L3 4 KiB page: AP=11 (RO+X for both PNU=1 & PNU=0) */
     const uint32_t fb_l2_idx = (0x5c000000u >> 21) & 511u; /* 0x0e0 */
-    for (uint32_t b = 0; b < 3u; ++b) {
+    for (uint32_t b = 0; b < 6u; ++b) {
         uint64_t pa = 0x5c000000ull + ((uint64_t)b << 21);
         l2_fb[fb_l2_idx + b] = pa | (3ull << 53) | blk_rw;
     }
