@@ -16,31 +16,25 @@ pub mod push {
     pub const UNDER: f32 = 0.3;
     pub const DISMISS: f32 = 0.5;
 }
-pub mod slide {
+pub mod hold {
     #[allow(unused_imports)]
     use super::*;
-    pub const COMPLETE: f32 = 0.6;
-    pub const COMPLETE_MOVING: f32 = 0.4;
-    pub const SPEED: f32 = 150.0;
-    pub const WORDS_FADE: f32 = 0.15;
-    pub const WORDS_BACK: f32 = 0.15;
-    pub const HOME: Spring = spring(0.3, 1.0);
-    pub const THROUGH: Spring = spring(0.28, 1.0);
-    pub const TRACK: f32 = 81.0;
-    pub const KNOB: f32 = 73.0;
-    pub const INSET: f32 = 4.0;
+    pub const SECONDS: f32 = 3.0;
+    pub const BACK: f32 = 0.2;
+    pub const TICKS: [f32; 2] = [1.0, 2.0];
+    pub const PRINT_TURNS: [f32; 2] = [0.68, 0.78];
+    pub const WORDS: [&str; 3] = ["Hold to power off", "Keep holding", "Powering off"];
     pub const HOLD_AT_END: f32 = 0.35;
+    pub const HEIGHT: f32 = 81.0;
 }
 pub mod soft_edge {
     #[allow(unused_imports)]
     use super::*;
-    pub const TOP: f32 = 64.0;
-    pub const BOTTOM: f32 = 44.0;
+    pub const HEIGHT: f32 = 72.0;
     pub const APPEARS: f32 = 24.0;
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct Layer { pub blur: f32, pub solid_to: f32, pub gone_at: f32, }
-    pub const LAYERS: [Layer; 4] = [Layer { blur: 1.5, solid_to: 0.62, gone_at: 1.0 }, Layer { blur: 4.0, solid_to: 0.44, gone_at: 0.82 }, Layer { blur: 10.0, solid_to: 0.28, gone_at: 0.64 }, Layer { blur: 22.0, solid_to: 0.12, gone_at: 0.46 }];
-    pub const TINT: [[f32; 2]; 4] = [[0.0, 0.86], [0.4, 0.62], [0.74, 0.22], [1.0, 0.0]];
+    pub const LAYERS: [Layer; 6] = [Layer { blur: 0.75, solid_to: 0.78, gone_at: 1.0 }, Layer { blur: 1.5, solid_to: 0.62, gone_at: 0.88 }, Layer { blur: 3.0, solid_to: 0.48, gone_at: 0.74 }, Layer { blur: 6.0, solid_to: 0.34, gone_at: 0.6 }, Layer { blur: 12.0, solid_to: 0.2, gone_at: 0.46 }, Layer { blur: 24.0, solid_to: 0.08, gone_at: 0.32 }];
 }
 pub mod edge_listening {
     #[allow(unused_imports)]
@@ -51,6 +45,15 @@ pub mod edge_listening {
     pub const BREATH: f32 = 0.045;
     pub const PERIOD: f32 = 5.03;
     pub const INNER_ROW_LESS: f32 = 0.1;
+}
+pub mod island {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const WORD: [f32; 3] = [96.0, 24.0, 6.0];
+    pub const LINE: [f32; 3] = [72.0, 24.0, 6.0];
+    pub const TAB: [f32; 3] = [48.0, 22.0, -8.0];
+    pub const TAB_ANSWERED: f32 = 10.0;
+    pub const HIDDEN: [f32; 3] = [48.0, 32.0, -8.0];
 }
 pub mod island_line {
     #[allow(unused_imports)]

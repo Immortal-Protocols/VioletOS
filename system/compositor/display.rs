@@ -132,6 +132,9 @@ pub struct Compositor {
     /// late, without the end-of-frame signal (FLIP_LATE_MS).
     pub flips: u32,
     pub late_flips: u32,
+    /// The client's rows under the band changed and wait for the band to be printed over
+    /// them (`recopy_top`, then the band, at once: never one without the other).
+    pub top_wanted: bool,
 }
 
 impl Compositor {
@@ -146,6 +149,7 @@ impl Compositor {
             pending: None,
             flips: 0,
             late_flips: 0,
+            top_wanted: false,
         }
     }
 
@@ -331,8 +335,16 @@ impl Compositor {
         // The layer shows the surface itself: its changed rows need only
         // reach memory (Display's clean), and scanout is not written.
         let layer = self.layer.filter(|l| *l == allowed);
+        // under the band the rows are left for the band's own step (`recopy_top`), which
+        // copies them and prints the band over them at once
+        let under = layer.is_none() && self.scene.under();
+        let band = self.scene.band_rows();
         for i in 0..self.scene.damage.len() {
-            let r = self.scene.damage.rect(i).intersect(&allowed);
+            let mut r = self.scene.damage.rect(i).intersect(&allowed);
+            if under && r.y0 < band {
+                self.top_wanted |= !r.is_empty();
+                r = r.intersect(&Rect::new(0, band, W, H));
+            }
             if r.is_empty() {
                 continue;
             }
@@ -352,6 +364,20 @@ impl Compositor {
         }
         // Cleaned band by band above.
         self.record(hw, t0, pixels, lo, hi, false);
+    }
+
+    /// The app's own pixels on rows `0..rows` again, from its surface (the band is drawn
+    /// over them anew: what was drawn there before must not show through twice).
+    pub fn recopy_top(&mut self, hw: &mut impl Hardware, rows: u32) -> bool {
+        let Some(buf) = self.pending.map(|(b, _)| b).or(self.front) else { return false };
+        let r = Rect::new(0, 0, W, rows.min(H));
+        let t0 = hw.ticks();
+        // by the processor, never the GPU's copy: the band is printed over these rows by the
+        // processor right after, reading what is under it
+        copy_rows(hw, buf, r);
+        self.top_wanted = false;
+        self.finish(hw, t0, r.area(), 0, r.y1);
+        true
     }
 
     /// The system's own drawing: `r` filled with `color`, where it is the
@@ -424,6 +450,11 @@ fn copy_open(hw: &mut impl Hardware, buf: usize, r: Rect) {
     if hw.blit_open(buf, r) {
         return;
     }
+    copy_rows(hw, buf, r);
+}
+
+/// The same by the processor, OPEN_BAND rows at a time.
+fn copy_rows(hw: &mut impl Hardware, buf: usize, r: Rect) {
     let mut y = r.y0;
     while y < r.y1 {
         let end = (y + OPEN_BAND).min(r.y1);

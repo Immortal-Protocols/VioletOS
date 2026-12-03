@@ -43,6 +43,7 @@ pub mod light {
     pub const KEY: Color = 0xFFF3F2ED;
     pub const KEY_PRESSED: Color = 0xFFEBEAE4;
     pub const KEY_WELL: Color = 0xFFE0DFD8;
+    pub const KEY_QUIET: Color = 0xFFE0DFD8;
     pub const STRONG: Color = 0xFF2A2826;
     pub const STRONG_PRESSED: Color = 0xFF4B4A46;
     pub const ON_STRONG: Color = 0xFFF3F2ED;
@@ -89,6 +90,7 @@ pub mod dark {
     pub const KEY: Color = 0xFF353431;
     pub const KEY_PRESSED: Color = 0xFF4B4A46;
     pub const KEY_WELL: Color = 0xFF2A2826;
+    pub const KEY_QUIET: Color = 0xFF4B4A46;
     pub const STRONG: Color = 0xFFBEBDB4;
     pub const STRONG_PRESSED: Color = 0xFFA5A49B;
     pub const ON_STRONG: Color = 0xFF1F1D1C;
@@ -276,6 +278,7 @@ pub mod theme {
             pub const KEY: Color = 0xFFF3F2ED;
             pub const KEY_PRESSED: Color = 0xFFEBEAE4;
             pub const KEY_WELL: Color = 0xFFE0DFD8;
+            pub const KEY_QUIET: Color = 0xFFE0DFD8;
             pub const STRONG: Color = 0xFF2A2826;
             pub const STRONG_PRESSED: Color = 0xFF4B4A46;
             pub const ON_STRONG: Color = 0xFFF3F2ED;
@@ -322,6 +325,7 @@ pub mod theme {
             pub const KEY: Color = 0xFF353431;
             pub const KEY_PRESSED: Color = 0xFF4B4A46;
             pub const KEY_WELL: Color = 0xFF2A2826;
+            pub const KEY_QUIET: Color = 0xFF4B4A46;
             pub const STRONG: Color = 0xFFBEBDB4;
             pub const STRONG_PRESSED: Color = 0xFFA5A49B;
             pub const ON_STRONG: Color = 0xFF1F1D1C;
@@ -506,6 +510,7 @@ pub mod theme {
             pub const KEY: Color = 0xFFF3F2ED;
             pub const KEY_PRESSED: Color = 0xFFEBEAE4;
             pub const KEY_WELL: Color = 0xFFE0DFD8;
+            pub const KEY_QUIET: Color = 0xFFE0DFD8;
             pub const STRONG: Color = 0xFF2A2826;
             pub const STRONG_PRESSED: Color = 0xFF4B4A46;
             pub const ON_STRONG: Color = 0xFFF3F2ED;
@@ -552,6 +557,7 @@ pub mod theme {
             pub const KEY: Color = 0xFF353431;
             pub const KEY_PRESSED: Color = 0xFF4B4A46;
             pub const KEY_WELL: Color = 0xFF2A2826;
+            pub const KEY_QUIET: Color = 0xFF4B4A46;
             pub const STRONG: Color = 0xFFBEBDB4;
             pub const STRONG_PRESSED: Color = 0xFFA5A49B;
             pub const ON_STRONG: Color = 0xFF1F1D1C;
@@ -736,6 +742,7 @@ pub mod theme {
             pub const KEY: Color = 0xFFEDEBE8;
             pub const KEY_PRESSED: Color = 0xFFE4E2DE;
             pub const KEY_WELL: Color = 0xFFDBD7D3;
+            pub const KEY_QUIET: Color = 0xFFDBD7D3;
             pub const STRONG: Color = 0xFF2C2625;
             pub const STRONG_PRESSED: Color = 0xFF474340;
             pub const ON_STRONG: Color = 0xFFEDEBE8;
@@ -782,6 +789,7 @@ pub mod theme {
             pub const KEY: Color = 0xFF37302E;
             pub const KEY_PRESSED: Color = 0xFF474340;
             pub const KEY_WELL: Color = 0xFF2C2625;
+            pub const KEY_QUIET: Color = 0xFF474340;
             pub const STRONG: Color = 0xFFB9B4AD;
             pub const STRONG_PRESSED: Color = 0xFFA09B94;
             pub const ON_STRONG: Color = 0xFF201C1B;
@@ -966,6 +974,7 @@ pub mod theme {
             pub const KEY: Color = 0xFFF8F8F7;
             pub const KEY_PRESSED: Color = 0xFFF0F0EE;
             pub const KEY_WELL: Color = 0xFFE5E5E2;
+            pub const KEY_QUIET: Color = 0xFFE5E5E2;
             pub const STRONG: Color = 0xFF292927;
             pub const STRONG_PRESSED: Color = 0xFF4A4B46;
             pub const ON_STRONG: Color = 0xFFF8F8F7;
@@ -1012,6 +1021,7 @@ pub mod theme {
             pub const KEY: Color = 0xFF343531;
             pub const KEY_PRESSED: Color = 0xFF4A4B46;
             pub const KEY_WELL: Color = 0xFF292927;
+            pub const KEY_QUIET: Color = 0xFF4A4B46;
             pub const STRONG: Color = 0xFFC3C4BD;
             pub const STRONG_PRESSED: Color = 0xFFABADA2;
             pub const ON_STRONG: Color = 0xFF1E1F1C;
@@ -1196,6 +1206,7 @@ pub mod theme {
             pub const KEY: Color = 0xFFF3F1ED;
             pub const KEY_PRESSED: Color = 0xFFEDE9E2;
             pub const KEY_WELL: Color = 0xFFE4DFD4;
+            pub const KEY_QUIET: Color = 0xFFE4DFD4;
             pub const STRONG: Color = 0xFF2D2A23;
             pub const STRONG_PRESSED: Color = 0xFF524C3F;
             pub const ON_STRONG: Color = 0xFFF3F1ED;
@@ -1242,6 +1253,7 @@ pub mod theme {
             pub const KEY: Color = 0xFF3A352C;
             pub const KEY_PRESSED: Color = 0xFF524C3F;
             pub const KEY_WELL: Color = 0xFF2D2A23;
+            pub const KEY_QUIET: Color = 0xFF524C3F;
             pub const STRONG: Color = 0xFFC8BEAA;
             pub const STRONG_PRESSED: Color = 0xFFB5A78B;
             pub const ON_STRONG: Color = 0xFF211F1A;
@@ -1426,6 +1438,7 @@ pub mod theme {
             pub const KEY: Color = 0xFFEFF2EE;
             pub const KEY_PRESSED: Color = 0xFFE6EBE4;
             pub const KEY_WELL: Color = 0xFFDAE1D7;
+            pub const KEY_QUIET: Color = 0xFFDAE1D7;
             pub const STRONG: Color = 0xFF262B25;
             pub const STRONG_PRESSED: Color = 0xFF454F42;
             pub const ON_STRONG: Color = 0xFFEFF2EE;
@@ -1472,6 +1485,7 @@ pub mod theme {
             pub const KEY: Color = 0xFF31372F;
             pub const KEY_PRESSED: Color = 0xFF454F42;
             pub const KEY_WELL: Color = 0xFF262B25;
+            pub const KEY_QUIET: Color = 0xFF454F42;
             pub const STRONG: Color = 0xFFB4C3AF;
             pub const STRONG_PRESSED: Color = 0xFF99AD93;
             pub const ON_STRONG: Color = 0xFF1C201B;
@@ -1656,6 +1670,7 @@ pub mod theme {
             pub const KEY: Color = 0xFFEEF0F2;
             pub const KEY_PRESSED: Color = 0xFFE4E7EB;
             pub const KEY_WELL: Color = 0xFFD7DBE1;
+            pub const KEY_QUIET: Color = 0xFFD7DBE1;
             pub const STRONG: Color = 0xFF272829;
             pub const STRONG_PRESSED: Color = 0xFF46484B;
             pub const ON_STRONG: Color = 0xFFEEF0F2;
@@ -1702,6 +1717,7 @@ pub mod theme {
             pub const KEY: Color = 0xFF313335;
             pub const KEY_PRESSED: Color = 0xFF46484B;
             pub const KEY_WELL: Color = 0xFF272829;
+            pub const KEY_QUIET: Color = 0xFF46484B;
             pub const STRONG: Color = 0xFFB0B8C2;
             pub const STRONG_PRESSED: Color = 0xFF949EAC;
             pub const ON_STRONG: Color = 0xFF1D1D1E;
@@ -1886,6 +1902,7 @@ pub mod theme {
             pub const KEY: Color = 0xFFF0F0F0;
             pub const KEY_PRESSED: Color = 0xFFE8E8E8;
             pub const KEY_WELL: Color = 0xFFDCDCDC;
+            pub const KEY_QUIET: Color = 0xFFDCDCDC;
             pub const STRONG: Color = 0xFF282828;
             pub const STRONG_PRESSED: Color = 0xFF484848;
             pub const ON_STRONG: Color = 0xFFF0F0F0;
@@ -1932,6 +1949,7 @@ pub mod theme {
             pub const KEY: Color = 0xFF333333;
             pub const KEY_PRESSED: Color = 0xFF484848;
             pub const KEY_WELL: Color = 0xFF282828;
+            pub const KEY_QUIET: Color = 0xFF484848;
             pub const STRONG: Color = 0xFFB9B9B9;
             pub const STRONG_PRESSED: Color = 0xFFA0A0A0;
             pub const ON_STRONG: Color = 0xFF1E1E1E;
@@ -2116,6 +2134,7 @@ pub mod theme {
             pub const KEY: Color = 0xFFEFF0F1;
             pub const KEY_PRESSED: Color = 0xFFE6E8E9;
             pub const KEY_WELL: Color = 0xFFDADCDE;
+            pub const KEY_QUIET: Color = 0xFFDADCDE;
             pub const STRONG: Color = 0xFF272829;
             pub const STRONG_PRESSED: Color = 0xFF47484A;
             pub const ON_STRONG: Color = 0xFFEFF0F1;
@@ -2162,6 +2181,7 @@ pub mod theme {
             pub const KEY: Color = 0xFF323334;
             pub const KEY_PRESSED: Color = 0xFF47484A;
             pub const KEY_WELL: Color = 0xFF272829;
+            pub const KEY_QUIET: Color = 0xFF47484A;
             pub const STRONG: Color = 0xFFB6B9BD;
             pub const STRONG_PRESSED: Color = 0xFF9BA0A5;
             pub const ON_STRONG: Color = 0xFF1D1E1E;
@@ -2346,6 +2366,7 @@ pub mod theme {
             pub const KEY: Color = 0xFFF1F0EF;
             pub const KEY_PRESSED: Color = 0xFFE8E8E7;
             pub const KEY_WELL: Color = 0xFFDDDDDB;
+            pub const KEY_QUIET: Color = 0xFFDDDDDB;
             pub const STRONG: Color = 0xFF292827;
             pub const STRONG_PRESSED: Color = 0xFF4A4947;
             pub const ON_STRONG: Color = 0xFFF1F0EF;
@@ -2392,6 +2413,7 @@ pub mod theme {
             pub const KEY: Color = 0xFF343432;
             pub const KEY_PRESSED: Color = 0xFF4A4947;
             pub const KEY_WELL: Color = 0xFF292827;
+            pub const KEY_QUIET: Color = 0xFF4A4947;
             pub const STRONG: Color = 0xFFBBBAB7;
             pub const STRONG_PRESSED: Color = 0xFFA3A29D;
             pub const ON_STRONG: Color = 0xFF1E1E1D;
@@ -2576,6 +2598,7 @@ pub mod theme {
             pub const KEY: Color = 0xFFF3F1EC;
             pub const KEY_PRESSED: Color = 0xFFE8E6E1;
             pub const KEY_WELL: Color = 0xFFDEDBD6;
+            pub const KEY_QUIET: Color = 0xFFDEDBD6;
             pub const STRONG: Color = 0xFF2B2726;
             pub const STRONG_PRESSED: Color = 0xFF494643;
             pub const ON_STRONG: Color = 0xFFF3F1EC;
@@ -2622,6 +2645,7 @@ pub mod theme {
             pub const KEY: Color = 0xFF363230;
             pub const KEY_PRESSED: Color = 0xFF494643;
             pub const KEY_WELL: Color = 0xFF2B2726;
+            pub const KEY_QUIET: Color = 0xFF494643;
             pub const STRONG: Color = 0xFFBCB8B0;
             pub const STRONG_PRESSED: Color = 0xFFA2A098;
             pub const ON_STRONG: Color = 0xFF201C1C;
@@ -2806,6 +2830,7 @@ pub mod theme {
             pub const KEY: Color = 0xFFF1F1F1;
             pub const KEY_PRESSED: Color = 0xFFE8E8E8;
             pub const KEY_WELL: Color = 0xFFDDDDDD;
+            pub const KEY_QUIET: Color = 0xFFDDDDDD;
             pub const STRONG: Color = 0xFF282828;
             pub const STRONG_PRESSED: Color = 0xFF494949;
             pub const ON_STRONG: Color = 0xFFF1F1F1;
@@ -2852,6 +2877,7 @@ pub mod theme {
             pub const KEY: Color = 0xFF333333;
             pub const KEY_PRESSED: Color = 0xFF494949;
             pub const KEY_WELL: Color = 0xFF282828;
+            pub const KEY_QUIET: Color = 0xFF494949;
             pub const STRONG: Color = 0xFFBABABA;
             pub const STRONG_PRESSED: Color = 0xFFA1A1A1;
             pub const ON_STRONG: Color = 0xFF1D1D1D;
@@ -3036,6 +3062,7 @@ pub mod theme {
             pub const KEY: Color = 0xFFF1F2F3;
             pub const KEY_PRESSED: Color = 0xFFE7E9EA;
             pub const KEY_WELL: Color = 0xFFDBDDDF;
+            pub const KEY_QUIET: Color = 0xFFDBDDDF;
             pub const STRONG: Color = 0xFF26282A;
             pub const STRONG_PRESSED: Color = 0xFF46494C;
             pub const ON_STRONG: Color = 0xFFF1F2F3;
@@ -3082,6 +3109,7 @@ pub mod theme {
             pub const KEY: Color = 0xFF313436;
             pub const KEY_PRESSED: Color = 0xFF46494C;
             pub const KEY_WELL: Color = 0xFF26282A;
+            pub const KEY_QUIET: Color = 0xFF46494C;
             pub const STRONG: Color = 0xFFB7BABD;
             pub const STRONG_PRESSED: Color = 0xFF9EA2A6;
             pub const ON_STRONG: Color = 0xFF1C1D1F;
@@ -3266,6 +3294,7 @@ pub mod theme {
             pub const KEY: Color = 0xFFF0F0F0;
             pub const KEY_PRESSED: Color = 0xFFE6E6E6;
             pub const KEY_WELL: Color = 0xFFDBDBDB;
+            pub const KEY_QUIET: Color = 0xFFDBDBDB;
             pub const STRONG: Color = 0xFF2F3032;
             pub const STRONG_PRESSED: Color = 0xFF4A4B4D;
             pub const ON_STRONG: Color = 0xFFF0F0F0;
@@ -3312,6 +3341,7 @@ pub mod theme {
             pub const KEY: Color = 0xFF3F4042;
             pub const KEY_PRESSED: Color = 0xFF4A4B4D;
             pub const KEY_WELL: Color = 0xFF2F3032;
+            pub const KEY_QUIET: Color = 0xFF4A4B4D;
             pub const STRONG: Color = 0xFFBDBDBE;
             pub const STRONG_PRESSED: Color = 0xFFA9AAAB;
             pub const ON_STRONG: Color = 0xFF222324;
@@ -3563,6 +3593,7 @@ pub mod spring {
     pub const SNAP: Spring = Spring { response: 0.24, damping_ratio: 0.8, stiffness: 685.389, damping: 41.888 };
     pub const MOVE: Spring = Spring { response: 0.35, damping_ratio: 1.0, stiffness: 322.273, damping: 35.904 };
     pub const SHEET: Spring = Spring { response: 0.42, damping_ratio: 1.0, stiffness: 223.801, damping: 29.92 };
+    pub const PUSH: Spring = Spring { response: 0.35, damping_ratio: 1.0, stiffness: 322.273, damping: 35.904 };
     pub const THROW: Spring = Spring { response: 0.4, damping_ratio: 0.8, stiffness: 246.74, damping: 25.133 };
     pub const SETTLE: Spring = Spring { response: 0.55, damping_ratio: 1.0, stiffness: 130.507, damping: 22.848 };
 }

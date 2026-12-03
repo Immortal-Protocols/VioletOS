@@ -360,9 +360,11 @@ impl Home {
         let top_of_tiles = FIELD_Y;
         let look = fp::look();
         let (ground, boxes) = (&look.ground, &look.boxes);
+        // the tiles scroll up to the top of the glass, under the status band and the soft edge
+        // (Round 22); the results of a search stay under the field
         let visible = canvas.clip().intersect(Rect::new(
             0,
-            fp::px(top_of_tiles),
+            if self.searching { fp::px(top_of_tiles) } else { 0 },
             violet::W as i32,
             violet::H as i32,
         ));
@@ -558,7 +560,9 @@ impl Home {
             }
         }
         canvas.set_clip(previous.intersect(clip));
-        if let Some(time) = &state.now {
+        // on the handset the system's band prints the time and the charge over Home's own rows
+        let own_status = cfg!(target_os = "macos");
+        if let (true, Some(time)) = (own_status, &state.now) {
             self.fonts.label(
                 canvas,
                 fp::t().caption,
@@ -568,7 +572,7 @@ impl Home {
                 fp::g().ink_1,
             );
         }
-        if state.wifi == WifiStatus::Connected {
+        if own_status && state.wifi == WifiStatus::Connected {
             fp::icon(
                 canvas,
                 "wifi",
@@ -578,7 +582,7 @@ impl Home {
                 fp::g().ink_1,
             );
         }
-        if state.battery >= 0 {
+        if own_status && state.battery >= 0 {
             fp::icon(
                 canvas,
                 "battery",
@@ -599,7 +603,7 @@ impl Home {
         if let Some(dy) = bar_at {
             let field = field().offset(0, dy);
             let top = field.y0 as f32 / fp::SCALE;
-            canvas.set_clip(previous.intersect(clip).intersect(Rect::new(0, fp::px(device::HANDSET.safe_top), violet::W as i32, violet::H as i32)));
+            canvas.set_clip(previous.intersect(clip).intersect(Rect::new(0, if self.searching { fp::px(device::HANDSET.safe_top) } else { 0 }, violet::W as i32, violet::H as i32)));
             fp::plate(canvas, field, boxes.key);
             let placeholder = self.query.is_empty();
             let dim = if self.editing { 0.35 } else { 1.0 };
@@ -695,7 +699,7 @@ impl Home {
         let bottom = r.y1 - fp::px(layout::PAD_LG) + fp::px(space::S4);
         let area = Rect::new(left, bottom - side - fp::px(space::S8), left + side + fp::px(space::S8), bottom).intersect(Rect::new(
             0,
-            fp::px(FIELD_Y),
+            0,
             violet::W as i32,
             violet::H as i32,
         ));
@@ -714,7 +718,7 @@ impl Home {
         } else {
             Rect::new(r.x0 + pad, r.y1 - pad - side, r.x0 + pad + side, r.y1 - pad)
         };
-        let area = area.intersect(r).intersect(Rect::new(0, fp::px(FIELD_Y), violet::W as i32, violet::H as i32));
+        let area = area.intersect(r).intersect(Rect::new(0, 0, violet::W as i32, violet::H as i32));
         (!area.is_empty()).then_some(area)
     }
 

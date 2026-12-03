@@ -409,6 +409,12 @@ pub fn band_system<B: Hardware>(p: &mut Pen<B>, mode: Mode, indicators: u32) {
     lamps(p, indicators, 290, 362);
 }
 
+/// The band over the app's own pixels: the time, the charge and the lamps, in an ink that
+/// reads on what lies under them, and no ground.
+pub fn band_over_app<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32, voice: &VoiceRender) {
+    status_band::paint_over(p, status, indicators, voice);
+}
+
 /// The app's name and origin are also retained for system permission prompts.
 pub fn band_app<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32, voice: &VoiceRender) {
     status_band::paint(p, status, indicators, voice);

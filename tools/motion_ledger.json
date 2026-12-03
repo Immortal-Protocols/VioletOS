@@ -77,11 +77,12 @@
   "note": "The agent's pending reply (its thinking figure) is drawn in its place at full opacity on the first frame it shows. The log lines also appear at once. There is no 12 px rise, no fade, no 260 ms ease-standard and no 120 ms delay."
  },
  "os/agent.js js: setTimeout(() => { if (active) return; sy.to(-1, { spring: QUICK, velocity: -2 }).then((done) => { closing = false; if (done && !active) { strip.hidden = true; ": {
-  "value": "setTimeout(() => { if (active) return; sy.to(-1, { spring: QUICK, velocity: -2 }).then((done) => { closing = false; if (done && !active) { strip.hidden = true; win.hidden = true; sides?.stop(); pulse.stop(); tape2.stop(); tape1?.stop(); } }); }, was ? 140 : 70);",
-  "status": "blocked",
+  "value": "setTimeout(() => { if (active) return; sy.to(-1, { spring: QUICK, velocity: -2 }).then((done) => { closing = false; if (done && !active) { strip.hidden = true; win.hidden = true; sides?.stop(); pulse.stop(); tape1?.stop(); } }); }, was ? 140 : 70);",
+  "status": "todo",
   "where": "system/compositor (top band); apps/lib/violet/src/faceplate/edge.rs:145 (pull only)",
   "found": "blocked",
-  "note": "sy moves the agent's 36 px strip at the top edge (place(): down = (1+sy)*36) up out of sight on QUICK (0.26/1.0) with velocity -2, 140 or 70 ms after dismiss. That strip is the agent's edge and island band, which system/compositor draws, so the port may not change it."
+  "note": "sy moves the agent's 36 px strip at the top edge (place(): down = (1+sy)*36) up out of sight on QUICK (0.26/1.0) with velocity -2, 140 or 70 ms after dismiss. That strip is the agent's edge and island band, which system/compositor draws, so the port may not change it.",
+  "previous": "setTimeout(() => { if (active) return; sy.to(-1, { spring: QUICK, velocity: -2 }).then((done) => { closing = false; if (done && !active) { strip.hidden = true; win.hidden = true; sides?.stop(); pulse.stop(); tape2.stop(); tape1?.stop(); } }); }, was ? 140 : 70);"
  },
  "os/apps/calculator.js js: const size = new SpringValue(1, { spring: 'snap', precision: 0.001, onUpdate: (v) => { out.style.transform = `scale(${v})`; } });": {
   "value": "const size = new SpringValue(1, { spring: 'snap', precision: 0.001, onUpdate: (v) => { out.style.transform = `scale(${v})`; } });",
@@ -152,6 +153,16 @@
   "where": "apps/lib/atlas/src/compass.rs:401-409",
   "found": "ported",
   "note": "On release after sliding: to = heading - project(speed, gesture::DECELERATION) * 0.5 / 3, then heading.thrown(to, -speed * 0.5, &named::SETTLE). Same formula, spring and velocity."
+ },
+ "os/apps/handset.js js: deck.addEventListener('click', (e) => { if (!e.target.closest?.('[data-swap]')) return; clearTimeout(t1); mode = mode === 'code' ? 'scan' : 'code'; draw(); if (": {
+  "value": "deck.addEventListener('click', (e) => { if (!e.target.closest?.('[data-swap]')) return; clearTimeout(t1); mode = mode === 'code' ? 'scan' : 'code'; draw(); if (mode === 'scan') t1 = setTimeout(found, 2600); });",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/handset.js js: else if (k === 'update') { if (['checking', 'down', 'verify'].includes(sim.upd)) return; sim.upd = 'checking'; sim.pct = 0; sim.err = ''; api.refresh(); later(9": {
+  "value": "else if (k === 'update') { if (['checking', 'down', 'verify'].includes(sim.upd)) return; sim.upd = 'checking'; sim.pct = 0; sim.err = ''; api.refresh(); later(900, () => { sim.upd = 'down'; }); const tick = () => { if (!['down', 'verify'].includes(sim.upd)) return; sim.pct += sim.upd === 'down' ? 4 : 12; if (sim.pct >= 100) { sim.pct = 0; sim.upd = sim.upd === 'down' ? 'verify' : 'ready'; if (sim.upd === 'ready') haptic('success'); } api.refresh(); if (sim.upd !== 'ready') setTimeout(tick, 240); }; setTimeout(tick, 1200); }",
+  "status": "todo",
+  "where": ""
  },
  "os/apps/maps.js js: const fly = (x, y, z) => { wrap(); fineness(); vx.to(x, { spring: TURNING }); vy.to(y, { spring: TURNING }); lz.to(Math.log2(z), { spring: FLY }); };": {
   "value": "const fly = (x, y, z) => { wrap(); fineness(); vx.to(x, { spring: TURNING }); vy.to(y, { spring: TURNING }); lz.to(Math.log2(z), { spring: FLY }); };",
@@ -342,12 +353,27 @@
   "found": "n/a",
   "note": "This is dead markup in the reference: since round 17, .ag-said (the answer written into the island) is display:none, so the colour transition never shows. It would also be inside the island in the top band (blocked)."
  },
+ "os/os.css .ag-says i {transition}": {
+  "value": "background-color var(--fp-duration-base) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
  "os/os.css .ag-tip {animation}": {
   "value": "ag-rise var(--fp-duration-slow) var(--fp-ease-standard) backwards",
   "status": "todo",
   "where": "apps/open/agent/src/faceplate.rs:327-340",
   "found": "missing",
   "note": "The four tips are drawn in place and fully opaque from the first frame. In the design each one rises 16 px from opacity 0 over 360 ms (duration-slow) on ease-standard, with a delay of i*50 + 80 ms."
+ },
+ "os/os.css .hs-finger circle {transition}": {
+  "value": "opacity var(--fp-duration-base) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "os/os.css .os-agentwin[data-phase=\"thinking\"] .ag-says i {animation}": {
+  "value": "ag-think 0.8s ease-in-out infinite alternate",
+  "status": "todo",
+  "where": ""
  },
  "os/os.css .os-cell {transition}": {
   "value": "scale var(--fp-duration-quick) var(--fp-ease-standard)",
@@ -412,6 +438,11 @@
   "found": "missing",
   "note": "The 'Ask,' heading and the TIPS tiles of an empty conversation are drawn in place and fully opaque from the first frame. The design's ag-rise moves them from translateY 16 px and opacity 0 to none over 360 ms on ease-standard, with a delay of i*50 + 80 ms (os.css)."
  },
+ "os/os.css @keyframes ag-think": {
+  "value": "to { opacity: 0.25; }",
+  "status": "todo",
+  "where": ""
+ },
  "os/os.css @keyframes os-tremble": {
   "value": "from { rotate: -0.7deg; } to { rotate: 0.7deg; }",
   "status": "todo",
@@ -433,6 +464,11 @@
   "found": "partial",
   "note": "Music and Recorder slide their panes in on spring::SHEET (0.42, 1), as in the design. Notes, Pixels and Settings now slide on fp::interactions::push::SPRING (0.35, 1) instead of 'sheet' (0.42, 1). They also shift what lies under by push::UNDER, 0.3 of the travel, which pane.js does not do. This came in with commit b0bdbf1 ('Faceplate 0.21')."
  },
+ "os/pane.js js: const pos = new SpringValue(size(), { spring: rest, onUpdate: (v) => { el.style.transform = horizontal ? `translateX(${v}px)` : `translateY(${v}px)`; if (under)": {
+  "value": "const pos = new SpringValue(size(), { spring: rest, onUpdate: (v) => { el.style.transform = horizontal ? `translateX(${v}px)` : `translateY(${v}px)`; if (under) under.style.translate = v >= size() - 0.5 ? '' : `${(-(size() - v) * PUSH.under).toFixed(2)}px 0`; } });",
+  "status": "todo",
+  "where": ""
+ },
  "os/pane.js js: else pos.to(0, { spring: Math.abs(v) > G['flick-velocity'] ? 'throw' : 'sheet', velocity: v });": {
   "value": "else pos.to(0, { spring: Math.abs(v) > G['flick-velocity'] ? 'throw' : 'sheet', velocity: v });",
   "status": "todo",
@@ -440,12 +476,22 @@
   "found": "partial",
   "note": "Notes and Pixels spring a dragged-back pane home with the release speed and choose by |v| > 300 (push::FLICK, the same as flick-velocity). Above it they use push::THROWN (0.4, 0.8), the same values as 'throw', so that matches. Below it they use push::SPRING (0.35, 1) instead of 'sheet' (0.42, 1). The Music and Recorder panes cannot be dragged back at all."
  },
+ "os/pane.js js: else pos.to(0, { spring: Math.abs(v) > G['flick-velocity'] ? 'throw' : rest, velocity: v });": {
+  "value": "else pos.to(0, { spring: Math.abs(v) > G['flick-velocity'] ? 'throw' : rest, velocity: v });",
+  "status": "todo",
+  "where": ""
+ },
  "os/pane.js js: pos.to(size(), { spring: Math.abs(velocity) > G['flick-velocity'] ? 'throw' : 'sheet', velocity }).then((done) => { if (done) { el.remove(); } });": {
   "value": "pos.to(size(), { spring: Math.abs(velocity) > G['flick-velocity'] ? 'throw' : 'sheet', velocity }).then((done) => { if (done) { el.remove(); } });",
   "status": "todo",
   "where": "apps/open/notes/src/main.rs:783-792, 836-837; apps/open/pixels/src/main.rs:640-647, 996-1001, 1063-1064; apps/open/music/src/main.rs:942-952; apps/open/recorder/src/main.rs:1434-1443; apps/open/settings/src/main.rs:339-349",
   "found": "partial",
   "note": "On a drag release, Notes and Pixels choose by |v| > 300 and keep the finger's velocity. Above it they use push::THROWN (0.4, 0.8), the same as 'throw'. Below it they use push::SPRING (0.35, 1) instead of 'sheet' (0.42, 1). Pixels' close key uses aim(1.0) on SPRING with the velocity it already has. Settings closes on push::SPRING with zero velocity. Music and Recorder close with pos.to(far, 0.0) on SHEET, which matches the no-velocity case, but never carry a flick's velocity."
+ },
+ "os/pane.js js: pos.to(size(), { spring: Math.abs(velocity) > G['flick-velocity'] ? 'throw' : rest, velocity }).then((done) => { if (done) { el.remove(); if (under) under.style": {
+  "value": "pos.to(size(), { spring: Math.abs(velocity) > G['flick-velocity'] ? 'throw' : rest, velocity }).then((done) => { if (done) { el.remove(); if (under) under.style.translate = ''; } });",
+  "status": "todo",
+  "where": ""
  },
  "os/shell.js js: bar.style.visibility = 'visible'; sp.to(state.searchBar === 'pull' ? 1 : 0, { spring: pulled ? PULLED : 'sheet', velocity }); go.to(1);": {
   "value": "bar.style.visibility = 'visible'; sp.to(state.searchBar === 'pull' ? 1 : 0, { spring: pulled ? PULLED : 'sheet', velocity }); go.to(1);",
@@ -558,6 +604,21 @@
   "where": "apps/open/home/src/pull.rs:26-27, 167-173, 189-197",
   "found": "ported",
   "note": "close() sends sp to 0 on BACK = spring(0.36, 0.86) with the release velocity, and go to 0 on SHEET (precision 0.002), as in the design."
+ },
+ "os/system.js js: async say(text, wrong = false) { line(text); if (wrong) { draw('fault'); haptic('error'); shake.set(10); await shake.to(0); await new Promise((r) => setTimeout(": {
+  "value": "async say(text, wrong = false) { line(text); if (wrong) { draw('fault'); haptic('error'); shake.set(10); await shake.to(0); await new Promise((r) => setTimeout(r, 650)); typed = ''; draw(); } /* (the red lamps stand a moment after the shake: long enough to be read as an answer) */ else await new Promise((r) => setTimeout(r, 500)); },",
+  "status": "todo",
+  "where": ""
+ },
+ "os/system.js js: const shake = new SpringValue(0, { spring: 'snap', onUpdate: (v) => { lamps.style.translate = `${v.toFixed(2)}px 0`; } });": {
+  "value": "const shake = new SpringValue(0, { spring: 'snap', onUpdate: (v) => { lamps.style.translate = `${v.toFixed(2)}px 0`; } });",
+  "status": "todo",
+  "where": ""
+ },
+ "os/system.js js: const still = () => { const s = rest(); for (const b of p.$$('[data-n], [data-abc]')) b.toggleAttribute('disabled', s > 0 || (b.dataset.n === 'ok' && typed.leng": {
+  "value": "const still = () => { const s = rest(); for (const b of p.$$('[data-n], [data-abc]')) b.toggleAttribute('disabled', s > 0 || (b.dataset.n === 'ok' && typed.length < 4)); keys.toggleAttribute('disabled', s > 0); if (s > 0) { line(`try again in ${s < 90 ? `${s} s` : `${Math.ceil(s / 60)} min`}`); timer = setTimeout(still, 500); } else if (head.getAttribute('secondary').startsWith('try again')) line(hint); };",
+  "status": "todo",
+  "where": ""
  },
  "os/world.js js: const FIGURE = { tap: 'tap', spring: 'drop', pump: 'pump', 'water tower': 'drop', hospital: 'aid', clinic: 'aid', pharmacy: 'pill', doctor: 'plus', dentist: 'to": {
   "value": "const FIGURE = { tap: 'tap', spring: 'drop', pump: 'pump', 'water tower': 'drop', hospital: 'aid', clinic: 'aid', pharmacy: 'pill', doctor: 'plus', dentist: 'tooth', 'fire station': 'flame', police: 'shield', shelter: 'roof', 'community building': 'people',",

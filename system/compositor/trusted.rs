@@ -25,7 +25,9 @@ pub const HEIGHT: u32 = 1600;
 /// The rows y0..y1 of an app's present that may reach the screen: none while
 /// an overlay is up, and never the band (scene.rs enforces the same in Display).
 pub fn app_rows(y0: u32, y1: u32, covered: bool) -> Option<(u32, u32)> {
-    let y0 = y0.max(BAND_H);
+    // (the band is drawn over the app's own top rows on a board that copies them: they are
+    // the app's too, and the beam is watched for them as well)
+    let y0 = if cfg!(fogona_board) { y0 } else { y0.max(BAND_H) };
     (!covered && y0 < y1).then_some((y0, y1))
 }
 

@@ -230,6 +230,8 @@ def interactions(repo):
                 out.append(f"{pad}pub const {const}: &str = {json.dumps(value)};")
             elif isinstance(value, list) and value and all(isinstance(v, (int, float)) for v in value):
                 out.append(f"{pad}pub const {const}: [f32; {len(value)}] = [{', '.join(num(v) for v in value)}];")
+            elif isinstance(value, list) and value and all(isinstance(v, str) for v in value):
+                out.append(f"{pad}pub const {const}: [&str; {len(value)}] = [{', '.join(json.dumps(v) for v in value)}];")
             elif isinstance(value, list) and value and all(isinstance(v, list) for v in value):
                 n = len(value[0])
                 rows = ", ".join("[" + ", ".join(num(x) for x in row) + "]" for row in value)

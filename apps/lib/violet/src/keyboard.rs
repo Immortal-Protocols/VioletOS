@@ -475,12 +475,14 @@ impl Keyboard {
             let bg = match (strong, function, down) {
                 (true, _, true) => ground.strong_pressed,
                 (true, _, _) => ground.strong,
-                (_, true, true) => ground.level_soft,
+                // shift, delete and the layer key have their own tone (Round 22, key-quiet),
+                // `level` pressed
+                (_, true, true) => boxes.level,
                 (_, _, true) => boxes.key_pressed,
-                (_, true, _) => ground.chassis,
+                (_, true, _) => boxes.key_quiet,
                 _ => boxes.key,
             };
-            let ink = if strong { ground.on_strong } else if function { ground.ink_1 } else { boxes.ink_1 };
+            let ink = if strong { ground.on_strong } else if function && down { boxes.on_level } else { boxes.ink_1 };
             // a pressed key is drawn a little smaller and is still the same target
             let k = if down { 0.94 } else { 1.0 };
             c.round_rect(fp::bounds(x + w * (1.0 - k) / 2.0, y + h * (1.0 - k) / 2.0, w * k, h * k), CORNER * fp::SCALE, bg);

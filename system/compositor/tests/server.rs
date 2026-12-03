@@ -297,10 +297,15 @@ fn the_open_runtimes_surface_is_shown_below_the_band_only_on(layer: bool) {
     assert_eq!(mode(&mut d, &mut p), Mode::App);
     // Coming to the front composed its surface below the band, and the band is Display's.
     assert_eq!(p.pixel(360, 800), p.surface[(800 * W + 360) as usize]);
-    assert!((0..BAND_H).all(|y| (0..W).all(|x| {
-        let px = p.pixel(x, y);
-        px == ui::BAND_BG || px == ui::INK || px == ui::VOICE_REST_COLOR || px == ui::VOICE_REST_DARK
-    })));
+    if cfg!(fogona_board) && !layer {
+        // the handset: the app's rows reach the top, the band's words printed over them
+        assert_eq!(p.pixel(5, 40), p.surface[(40 * W + 5) as usize]);
+    } else {
+        assert!((0..BAND_H).all(|y| (0..W).all(|x| {
+            let px = p.pixel(x, y);
+            px == ui::BAND_BG || px == ui::INK || px == ui::VOICE_REST_COLOR || px == ui::VOICE_REST_DARK
+        })));
+    }
     // It draws everywhere, the band rows included, and names them all.
     p.surface.fill(0xffe0_1020);
     for r in [Rect::new(0, 0, W, H), Rect::new(0, 0, W, BAND_H), Rect::new(100, 10, 300, 200), Rect::new(0, 1599, 720, 1600)] {
@@ -308,7 +313,11 @@ fn the_open_runtimes_surface_is_shown_below_the_band_only_on(layer: bool) {
         assert_eq!(a.op, OK);
     }
     assert!((BAND_H..H).all(|y| p.pixel(5, y) == 0xffe0_1020), "its rows are shown");
-    assert!(!(0..BAND_H).any(|y| (0..W).any(|x| p.pixel(x, y) == 0xffe0_1020)), "its pixels reached the band");
+    if cfg!(fogona_board) && !layer {
+        assert_eq!(p.pixel(5, 10), 0xffe0_1020, "under the band, its own pixels");
+    } else {
+        assert!(!(0..BAND_H).any(|y| (0..W).any(|x| p.pixel(x, y) == 0xffe0_1020)), "its pixels reached the band");
+    }
     // Out of the surface, it is refused whole; not in front, nothing is shown.
     assert_eq!(show(&mut d, &mut p, Rect::new(0, 0, 721, 10)).op, INVALID);
     sync(&mut d, &mut p, 0, "");
@@ -366,7 +375,7 @@ fn the_lock_screen_is_displays_and_takes_every_touch_on(layer: bool) {
     assert!(st & ST_LOCKED == 0 && st & ST_OPENED != 0 && mode(&mut d, &mut p) == Mode::App);
     // Uncovered, its rows come back from the surface, and touches reach it again.
     assert_eq!(p.pixel(360, 800), secret_px);
-    assert_eq!(p.pixel(2, 2), ui::BAND_BG);
+    assert_eq!(p.pixel(2, 2), if cfg!(fogona_board) && !layer { secret_px } else { ui::BAND_BG });
     assert_eq!(tap(&mut d, &mut p, 360, 800), vec![(360, 800, true), (360, 800, false)]);
 }
 
@@ -820,6 +829,11 @@ fn sync_voice(d: &mut Display, p: &mut Phone, flags: u32, title: &str, v_flags: 
 #[test]
 fn faceplate_band_shows_live_voice_bars_and_routes_short_taps() {
     let (mut d, mut p) = phone(None);
+    if cfg!(fogona_board) {
+        // the handset's band is printed over Home's own ground
+        p.surface.fill(ui::HOME_BAND_BG);
+        show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    }
     // The resting band has no horizon lines across it.
     sync_voice(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "Home", 0, 0, 0);
     assert_eq!(p.pixel(150, 10), ui::HOME_BAND_BG);
@@ -906,4 +920,24 @@ fn faceplate_band_shows_live_voice_bars_and_routes_short_taps() {
         sync_voice(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "SETTINGS", VOICE_ACTIVE, 220, 220);
     }
     dump("voice_dark_both", &p);
+}
+
+#[test]
+fn on_the_handset_the_band_is_printed_again_over_every_frame_that_reaches_the_top() {
+    // the owner's phone: Home scrolled under the band, and the band's print went with it
+    if !cfg!(fogona_board) {
+        return;
+    }
+    let (mut d, mut p) = phone(None);
+    for _ in 0..8 {
+        p.now += 33_000_000;
+        sync_voice(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "Home", VOICE_ACTIVE, 210, 200);
+    }
+    assert_eq!(p.pixel(160, 32), 0xffe0683a, "the agent's bars are printed");
+    for (fill, r) in [(0xff20_2020, Rect::new(0, 0, W, H)), (0xff30_3030, Rect::new(0, 0, W, BAND_H)), (0xff40_4040, Rect::new(0, 40, W, 400))] {
+        p.surface.fill(fill);
+        assert_eq!(show(&mut d, &mut p, r).op, OK);
+        assert_eq!(p.pixel(160, 32), 0xffe0683a, "the bars are still there after the app drew {r:?}");
+        assert_eq!(p.pixel(5, 60), fill, "under the band, the app's own pixels");
+    }
 }

@@ -10,6 +10,7 @@ pub mod looks;
 pub mod orb;
 pub mod parts;
 pub mod scroll;
+pub mod soft;
 pub mod spring;
 pub mod themes;
 pub mod tokens;

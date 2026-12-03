@@ -917,6 +917,11 @@ impl Runtime {
         self.shell.motion.is_some()
     }
 
+    /// The app in front is shown as it is: no opening or closing moves it.
+    pub fn app_shown(&self) -> bool {
+        self.shell.motion.is_none_or(|m| m.shows_app())
+    }
+
     pub fn motion_tick(&mut self, now: u64) {
         use super::app_motion::{W, H};
         let Some(mut motion) = self.shell.motion else { return };
@@ -937,7 +942,9 @@ impl Runtime {
         // A cold app may take longer than the whole spring to publish its first frame. The
         // movement starts at the tap all the same (os/shell.js open()): the tile's face grows,
         // and waits at the point where the app would begin to show through until it has drawn.
-        if self.shell.meter.began == 0 {
+        // (counted from when the movement shows: a finger resting in the edge strip, a tap there
+        // that goes to the app, is not a movement; it once read as a close begun 35 s early)
+        if self.shell.meter.began == 0 && !motion.shows_app() {
             self.shell.meter = MotionMeter { began: now, ..Default::default() };
         }
         if app.is_none() && motion.goal == 1.0 && !motion.dragging() && motion.p >= super::app_motion::FACE_ONLY {
@@ -951,7 +958,8 @@ impl Runtime {
         }
         let done = motion.advance(now);
         if let (Some(home), true) = (home, motion.dirty) {
-            let band = super::sysui::BAND_H;
+            // (on the Moto G Play the app's top rows are its own, under the band drawn over them)
+            let band = if cfg!(fogona_board) { 0 } else { super::sysui::BAND_H };
             let Some(dst) = super::scanout::target(0, band, W as u32, H as u32) else {
                 // Leave the last visible position and spring time intact while Display owns the buffer.
                 self.shell.motion.as_mut().unwrap().retry_at(now);

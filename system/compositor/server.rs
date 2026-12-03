@@ -214,6 +214,9 @@ pub struct Display {
     band: Band,
     /// What the band showed when it was last drawn (None: draw it).
     drawn_band: Option<(Mode, Band)>,
+    /// The band is drawn over the app's own pixels (a board without a hardware layer, the app
+    /// in front): the app has every row.
+    over_app: bool,
     /// Pixel V10 dual-ear top voice glow animation state.
     voice: VoiceState,
     /// Notifications and Shield warnings, the lock screen's counts.
@@ -269,6 +272,7 @@ impl Display {
             ui: Ui::new(),
             band,
             drawn_band: None,
+            over_app: false,
             voice: VoiceState::default(),
             counts: (0, 0),
             focused: false,
@@ -668,6 +672,10 @@ impl Display {
         let before = self.comp.budget.frames;
         match self.comp.present_open(hw, OPEN, r, buf) {
             Ok(_) => {
+                // its top rows and the band over them, in the same step
+                if self.over_app {
+                    self.print_band(hw, Mode::App);
+                }
                 let mut a = Message::result(0);
                 if self.comp.budget.frames != before {
                     a.arg = super::scene::ticks_us(self.comp.budget.last, self.comp.budget.ticks_per_ms);
@@ -878,7 +886,13 @@ impl Display {
             self.wait = wait;
             self.dirty |= mode != Mode::App;
         }
+        // The band over the app (the owner, 3 December: "it should flow beyond that, at the whole
+        // screen"): on a board whose app rows are copied (no hardware layer) the app has every
+        // row, and the band is the time, the charge and the lamps drawn over its pixels, with no
+        // ground of its own. System UI keeps its own band.
+        self.over_app = cfg!(fogona_board) && mode == Mode::App && !hw.has_open_layer();
         self.comp.scene.set_band(BAND_H);
+        self.comp.scene.set_under(self.over_app);
         if mode == Mode::App && self.focused && !self.off {
             self.voice.step(now);
         }
@@ -887,6 +901,27 @@ impl Display {
         // off; on again once the client's rows are its own.
         self.comp.sync_layer(hw, if self.focused && !self.off { OPEN } else { 0 });
         self.draw(hw, mode);
+    }
+
+    /// The band over the app's own top rows: those rows copied from its surface anew and the
+    /// time, the charge and the lamps printed over them, one right after the other, whenever
+    /// the rows or the band changed.
+    fn print_band(&mut self, hw: &mut impl Board, mode: Mode) {
+        let band = (mode, self.band);
+        if !(self.comp.top_wanted || self.drawn_band != Some(band) || self.voice.dirty) {
+            return;
+        }
+        if !self.comp.recopy_top(hw, BAND_H) {
+            return;
+        }
+        self.drawn_band = Some(band);
+        self.voice.dirty = false;
+        let t0 = hw.ticks();
+        {
+            let mut pen = Pen { hw: &mut *hw, clip: Rect::new(0, 0, W, BAND_H) };
+            ui::band_over_app(&mut pen, self.band.status, self.band.indicators, &self.voice.render());
+        }
+        self.comp.finish(hw, t0, (W * BAND_H) as u64, 0, BAND_H);
     }
 
     fn draw(&mut self, hw: &mut impl Board, mode: Mode) {
@@ -912,6 +947,14 @@ impl Display {
             };
             let pixels = (W * (y1 - y0)) as u64;
             self.comp.finish(hw, t0, pixels, y0, y1);
+        }
+        if self.over_app {
+            // the app's rows, then the band over its top rows when they or the band changed
+            if !self.comp.scene.damage.is_empty() {
+                self.comp.compose_open(hw);
+            }
+            self.print_band(hw, mode);
+            return;
         }
         let band = (mode, self.band);
         if self.drawn_band != Some(band) || (mode == Mode::App && self.voice.dirty) {

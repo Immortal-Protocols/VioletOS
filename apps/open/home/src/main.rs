@@ -47,13 +47,87 @@ impl Drag {
 
 use violet::CITIES;
 
+/// The soft edge over the top of Home (Round 22: blur alone, six layers, there as Home has
+/// scrolled): Home draws into the screen's own surface, so the sharp rows under the edge are
+/// kept here and every present lays the blur over them anew from these.
+struct Edge {
+    soft: violet::faceplate::soft::Soft,
+    clean: Vec<u32>,
+    blurred: bool,
+}
+
+thread_local! {
+    static EDGE: std::cell::RefCell<Edge> = std::cell::RefCell::new(Edge { soft: violet::faceplate::soft::Soft::new(), clean: Vec::new(), blurred: false });
+}
+
+/// How much of the edge Home has now.
+fn edge_amount(home: &bento::Home, s: &ui::State) -> f32 {
+    if home.searching || home.editing || s.sheet.is_some() {
+        0.0
+    } else {
+        violet::faceplate::soft::amount(home.scroll)
+    }
+}
+
+/// The sharp rows back on the screen's surface, before anything reads them.
+fn unblur(c: &mut Canvas) {
+    EDGE.with(|e| {
+        let mut e = e.borrow_mut();
+        if e.blurred {
+            let n = violet::faceplate::soft::rows() * c.w;
+            c.px[..n].copy_from_slice(&e.clean[..n]);
+            e.blurred = false;
+        }
+    });
+}
+
+/// Present `r`, with the soft edge laid over the top as Home has it.
+fn show(c: &mut Canvas, screen: &mut Screen, r: Rect, home: &bento::Home, s: &ui::State) {
+    let amount = edge_amount(home, s);
+    let rows = violet::faceplate::soft::rows() as i32;
+    let blurred = EDGE.with(|e| e.borrow().blurred);
+    if r.is_empty() || (amount <= 0.0 && !blurred) {
+        screen.show(c, r);
+        return;
+    }
+    let w = c.w;
+    let reach = violet::faceplate::soft::rows() + violet::faceplate::soft::PAD;
+    EDGE.with(|e| {
+        let e = &mut *e.borrow_mut();
+        e.clean.resize(reach * w, 0);
+        if !e.blurred {
+            e.clean.copy_from_slice(&c.px[..reach * w]);
+        } else {
+            // what was drawn since is sharp on the surface; the rows under the edge always are
+            let fresh = r.intersect(Rect::new(0, 0, w as i32, rows));
+            for y in fresh.y0..fresh.y1 {
+                let at = y as usize * w;
+                e.clean[at + fresh.x0 as usize..at + fresh.x1 as usize].copy_from_slice(&c.px[at + fresh.x0 as usize..at + fresh.x1 as usize]);
+            }
+            let under = rows as usize * w;
+            e.clean[under..].copy_from_slice(&c.px[under..reach * w]);
+        }
+        let n = rows as usize * w;
+        if amount > 0.0 {
+            e.soft.apply(&e.clean, &mut c.px[..n], w, amount);
+            e.blurred = true;
+        } else {
+            c.px[..n].copy_from_slice(&e.clean[..n]);
+            e.blurred = false;
+        }
+    });
+    screen.show(c, r.union(Rect::new(0, 0, w as i32, rows)));
+}
+
 /// Keys from the keyboard while Home searches: letters narrow what is found; the black key
 /// opens the first result, or asks the agent when nothing matches.
 /// The tiles moved from `was` to `home.scroll`: what is on screen is moved with them and only
 /// the strip that comes into view (and the mark at the foot, which stays) is drawn anew.
 /// Drawing every tile for every frame took most of a frame on the phone.
 fn scroll_tiles(c: &mut Canvas, home: &bento::Home, s: &ui::State, fonts: &Fonts, screen: &mut Screen, was: f32, whole: bool) {
-    let r = Rect::new(0, violet::faceplate::px(bento::FIELD_Y), violet::W as i32, violet::H as i32);
+    // the tiles run to the top of the glass, under the band and the soft edge
+    let r = Rect::new(0, 0, violet::W as i32, violet::H as i32);
+    unblur(c);
     let shift = violet::faceplate::px(home.scroll) - violet::faceplate::px(was);
     if whole || shift.abs() >= r.height() / 2 || home.editing {
         home.draw(c, fonts, s, r);
@@ -76,7 +150,7 @@ fn scroll_tiles(c: &mut Canvas, home: &bento::Home, s: &ui::State, fonts: &Fonts
     } else {
         return;
     }
-    screen.show(c, r);
+    show(c, screen, r, home, s);
 }
 
 /// The window the tiles scroll in (logical).
@@ -104,7 +178,7 @@ fn typed(home: &mut bento::Home, s: &ui::State, keys: Vec<violet::keyboard::Key>
     let top = if changed { violet::faceplate::px(bento::FIELD_Y) } else { violet::keyboard::TOP - violet::faceplate::px(64.0) };
     let area = Rect::new(0, top, violet::W as i32, violet::H as i32);
     home.draw(c, fonts, s, area);
-    screen.show(c, area);
+    show(c, screen, area, home, s);
 }
 
 /// The city whose time Home shows: the shared setting time.city, chosen in Settings.
@@ -236,8 +310,9 @@ fn main() {
     };
     let draw = |c: &mut Canvas, s: &mut ui::State, home: &bento::Home, glance: &Option<Glance>, screen: &mut Screen| {
         s.now = glance.as_ref().and_then(|g| g.now());
-        home.draw(c, &fonts, s, c.bounds());
-        screen.show_all(c);
+        let all = c.bounds();
+        home.draw(c, &fonts, s, all);
+        show(c, screen, all, home, s);
     };
     status(&mut s);
     let mut installed=s.apps.clone();
@@ -464,7 +539,7 @@ fn main() {
                 s.pressed = home.hit(&s.apps, e.x, e.y);
                 if let Some(r) = s.pressed.and_then(|i| home.tile_rect(i)).filter(|_| !home.searching) {
                     home.draw(&mut c, &fonts, &s, r);
-                    screen.show(&c, r);
+                    show(&mut c, &mut screen, r, &home, &s);
                 }
             }
             Ok(e) if e.kind == TOUCH_MOVE && on_keys => {
@@ -610,7 +685,7 @@ fn main() {
                 if pressed != up {
                     if let Some(rect) = pressed.and_then(|i| home.tile_rect(i)) {
                         home.draw(&mut c, &fonts, &s, rect);
-                        screen.show(&c, rect);
+                        show(&mut c, &mut screen, rect, &home, &s);
                     }
                 }
                 if home.searching && pressed.is_none() && up.is_none() {
@@ -640,7 +715,7 @@ fn main() {
                     }
                     if let Some(r) = home.tile_rect(i).filter(|_| !home.searching) {
                         home.draw(&mut c, &fonts, &s, r);
-                        screen.show(&c, r);
+                        show(&mut c, &mut screen, r, &home, &s);
                     }
                     if i == bento::ASK {
                         if open_agent_draft(&home.query).is_err(){ s.launch_error=Some("Couldn’t open Agent".into()); }
@@ -660,7 +735,7 @@ fn main() {
                                     s.agent.phase = ui::AgentPhase::Connecting;
                                     let r = bento::mic();
                                     home.draw(&mut c, &fonts, &s, r);
-                                    screen.show(&c, r);
+                                    show(&mut c, &mut screen, r, &home, &s);
                                 }
                             }
                             ui::AgentPhase::Listening => {
@@ -668,28 +743,28 @@ fn main() {
                                 s.agent.phase = ui::AgentPhase::Muted;
                                 let r = bento::mic();
                                 home.draw(&mut c, &fonts, &s, r);
-                                screen.show(&c, r);
+                                show(&mut c, &mut screen, r, &home, &s);
                             }
                             ui::AgentPhase::Muted => {
                                 send_agent_cmd(&mut cmd_seq, "talk");
                                 s.agent.phase = ui::AgentPhase::Listening;
                                 let r = bento::mic();
                                 home.draw(&mut c, &fonts, &s, r);
-                                screen.show(&c, r);
+                                show(&mut c, &mut screen, r, &home, &s);
                             }
                             ui::AgentPhase::Speaking => {
                                 send_agent_cmd(&mut cmd_seq, "barge");
                                 s.agent.phase = ui::AgentPhase::Listening;
                                 let r = bento::mic();
                                 home.draw(&mut c, &fonts, &s, r);
-                                screen.show(&c, r);
+                                show(&mut c, &mut screen, r, &home, &s);
                             }
                             ui::AgentPhase::Connecting => {
                                 send_agent_cmd(&mut cmd_seq, "end");
                                 s.agent.phase = ui::AgentPhase::Idle;
                                 let r = bento::mic();
                                 home.draw(&mut c, &fonts, &s, r);
-                                screen.show(&c, r);
+                                show(&mut c, &mut screen, r, &home, &s);
                             }
                         }
                         continue;
@@ -700,7 +775,7 @@ fn main() {
                         s.agent.line.clear();
                         let r = bento::mic();
                         home.draw(&mut c, &fonts, &s, r);
-                        screen.show(&c, r);
+                        show(&mut c, &mut screen, r, &home, &s);
                         continue;
                     }
                     if i == ui::MIC_OPEN {
@@ -744,7 +819,7 @@ fn main() {
                         draw(&mut c, &mut s, &home, &glance, &mut screen);
                     } else {
                         p.draw(&mut c, &mut home, &s, &fonts);
-                        screen.show(&c, pull::area());
+                        show(&mut c, &mut screen, pull::area(), &home, &s);
                         // one frame for each frame of the panel: wait for the next one to
                         // begin instead of a timer that drifts against it (a timer where
                         // the screen cannot say)
@@ -827,7 +902,7 @@ fn main() {
                 tremble::compose(&mut c, still, &rects, tiles, home.motion_ms, violet::faceplate::g().chassis);
                 home.draw_done(&mut c);
             }
-            screen.show(&c,tiles);
+            show(&mut c, &mut screen, tiles, &home, &s);
             if tremble_meter.0 == 0 {
                 tremble_meter.2 = drawing;
             }
@@ -884,7 +959,7 @@ fn main() {
                     dirty = dirty.union(r);
                 }
             }
-            screen.show(&c, dirty);
+            show(&mut c, &mut screen, dirty, &home, &s);
             let took = pictures_began.elapsed();
             if took > Duration::from_millis(12) {
                 println!("home: pictures took {} ms ({} running, area {}x{})", took.as_millis(), s.running.len(), dirty.width(), dirty.height());

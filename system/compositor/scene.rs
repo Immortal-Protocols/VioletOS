@@ -194,6 +194,9 @@ pub struct Scene {
     scale: (u32, u32),
     /// Rows at the top that are the system's.
     band: u32,
+    /// The client's pixels reach the band's rows too, the band printed over them (its
+    /// touches stay the system's).
+    under: bool,
     covered: bool,
     on: bool,
     grab: Grab,
@@ -202,7 +205,7 @@ pub struct Scene {
 
 impl Scene {
     pub const fn new() -> Scene {
-        Scene { front: 0, scale: (1, 1), band: 0, covered: false, on: true, grab: Grab::None, damage: Damage::new() }
+        Scene { front: 0, scale: (1, 1), band: 0, under: false, covered: false, on: true, grab: Grab::None, damage: Damage::new() }
     }
     pub fn front(&self) -> u32 {
         self.front
@@ -218,12 +221,20 @@ impl Scene {
         if self.covered || !self.on {
             Rect::default()
         } else {
-            Rect::new(0, self.band.min(H), W, H)
+            Rect::new(0, self.top(), W, H)
         }
+    }
+    /// The first row of the client's pixels.
+    fn top(&self) -> u32 {
+        if self.under { 0 } else { self.band.min(H) }
+    }
+    /// The rows a finger landing on is the client's (never the band's).
+    fn touch_region(&self) -> Rect {
+        if self.covered || !self.on { Rect::default() } else { Rect::new(0, self.band.min(H), W, H) }
     }
     /// The rows below the band, the client's when nothing covers them.
     pub fn client_rows(&self) -> Rect {
-        Rect::new(0, self.band.min(H), W, H)
+        Rect::new(0, self.top(), W, H)
     }
     /// The rows only the system draws.
     pub fn system_region(&self) -> Rect {
@@ -264,6 +275,22 @@ impl Scene {
             let changed = Rect::new(0, self.band.min(rows), W, self.band.max(rows));
             self.band = rows;
             self.damage.add(changed);
+        }
+    }
+
+    /// The client's pixels reach under the band, the band printed over them.
+    pub fn under(&self) -> bool {
+        self.under
+    }
+    /// The band's rows.
+    pub fn band_rows(&self) -> u32 {
+        self.band.min(H)
+    }
+    /// The client's pixels reach under the band (true) or stop below it.
+    pub fn set_under(&mut self, on: bool) {
+        if on != self.under {
+            self.under = on;
+            self.damage.add(Rect::new(0, 0, W, self.band.min(H)));
         }
     }
 
@@ -353,7 +380,7 @@ impl Scene {
         if synthetic {
             // Never to system UI, never while it is up or holds a finger,
             // never from an app, and never onto the band.
-            let ok = trusted && self.on && !self.covered && self.grab != Grab::System && self.front != 0 && self.client_region().contains(x, y);
+            let ok = trusted && self.on && !self.covered && self.grab != Grab::System && self.front != 0 && self.touch_region().contains(x, y);
             return if ok { Route::Client(self.front) } else { Route::Nowhere };
         }
         if self.grab == Grab::None {
@@ -361,7 +388,7 @@ impl Scene {
                 return Route::Nowhere;
             }
             // A finger landing decides who has the whole gesture.
-            self.grab = if !self.on || self.covered || self.front == 0 || !self.client_region().contains(x, y) {
+            self.grab = if !self.on || self.covered || self.front == 0 || !self.touch_region().contains(x, y) {
                 Grab::System
             } else {
                 Grab::Client(self.front)

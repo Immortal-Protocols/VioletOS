@@ -93,13 +93,17 @@ impl Default for Settings {
 
 /// The phone's own defaults over the design's (the owner, 3 December): dark, the ground the
 /// darkest step of the ramp and the boxes the second darkest, the large keys split, small type.
-pub const PHONE_BASE: &[(&str, &str)] = &[("appearance", "dark"), ("ground", "950"), ("box", "900"), ("keys", "split"), ("typeScale", "small")];
+// (3 December, later: "make the light Elfenbein the default, not the dark mode"; the dark one
+// stays the preset the switch to dark takes, ground 950 and boxes 900)
+pub const PHONE_BASE: &[(&str, &str)] = &[("appearance", "light"), ("theme", "ivory"), ("ground", "100"), ("box", "0"), ("keys", "split"), ("typeScale", "small")];
 
 /// The light preset of the phone, "Elfenbein": the ivory theme on its own ground and boxes, as
 /// the owner's picture of the light phone shows it. Switching Appearance to light dresses the
 /// phone in it; switching back to dark, in the phone's dark default.
 pub fn elfenbein() -> Preset {
-    Preset { name: "Elfenbein".into(), theme: THEMES.iter().position(|t| t.name == "ivory"), ground: None, boxes: None, fixed: true }
+    // the owner's picture of it (3 December), measured: ground #E0DFD9 (stone 100), boxes
+    // #F3F2ED (stone 0), print #5F5F5A; stated as steps so it is that whatever the theme
+    Preset { name: "Elfenbein".into(), theme: THEMES.iter().position(|t| t.name == "ivory"), ground: step("100"), boxes: step("0"), fixed: true }
 }
 
 /// The phone's dark default as a preset.
@@ -281,6 +285,9 @@ pub fn colours(theme: &Theme, dark_appearance: bool, lifted: bool, ground: Optio
     b.key = tone(bd.base);
     b.key_pressed = tone(bd.pressed);
     b.key_well = tone(bd.well);
+    // shift, delete and the layer key (Round 22, key-quiet): the well's step under light boxes,
+    // the pressed step under dark ones
+    b.key_quiet = if b_dark { tone(bd.pressed) } else { tone(bd.well) };
     b.recess = tone(bd.recess);
     b.level_soft = tone(bd.level_soft);
     b.level = tone(bd.level);
@@ -393,14 +400,15 @@ pub fn read() -> Settings {
         store("agentForm", "edge");
         store("v", "12");
     }
-    // version 13 (3 December): a new phone, and every phone once, takes the phone's defaults
-    // (PHONE_BASE). The Mac build, which draws the reference's scenes, keeps the design's.
-    if cfg!(not(target_os = "macos")) && stored("v").parse::<u32>().unwrap_or(0) < 13 {
+    // version 14 (3 December): a new phone, and every phone once, takes the phone's defaults
+    // (PHONE_BASE: Elfenbein, light; version 13 was the dark one). The Mac build, which draws
+    // the reference's scenes, keeps the design's.
+    if cfg!(not(target_os = "macos")) && stored("v").parse::<u32>().unwrap_or(0) < 14 {
         for (key, value) in PHONE_BASE {
             settings.put(key, value);
             store(key, value);
         }
-        store("v", "13");
+        store("v", "14");
     }
     for slot in 1..=OWN_PRESETS {
         let value = stored(&format!("preset{slot}"));
@@ -677,5 +685,20 @@ mod tests {
         assert!(s.put("theme", "anthracite") && s.put("appearance", "dark") && s.put("depth", "lifted"));
         let look = Look::of(s);
         assert_eq!(look.ground.chassis, look.theme.dark.key_well);
+    }
+}
+
+#[cfg(test)]
+mod elfenbein_tests {
+    use super::*;
+
+    #[test]
+    fn elfenbein_is_the_owners_picture() {
+        let p = elfenbein();
+        let theme = &THEMES[p.theme.unwrap()];
+        let (ground, boxes, _) = colours(theme, false, false, p.ground, p.boxes);
+        eprintln!("ground {:08x} key {:08x} ink1 {:08x} ink2 {:08x} | box ink1 {:08x} ink2 {:08x}", ground.chassis, boxes.key, ground.ink_1, ground.ink_2, boxes.ink_1, boxes.ink_2);
+        assert_eq!(ground.chassis & 0xffffff, 0xe0dfd8);
+        assert_eq!(boxes.key & 0xffffff, 0xf3f2ed);
     }
 }
