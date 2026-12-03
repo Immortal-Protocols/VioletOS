@@ -9,10 +9,104 @@ from __future__ import annotations
 import base64
 import json
 import os
+import re
 import threading
 import time
 import urllib.request
 from typing import Callable
+
+_THINK_BLOCK_RE = re.compile(r"<\|content_thinking\|>.*?(?:<\|end_message\|>|$)", re.DOTALL)
+_CTRL_TAG_RE = re.compile(r"<\|[^|>]+\|>")
+_TOOL_INTENT_RE = re.compile(
+    r"\b("
+    r"app|apps|build|make me|create|modify|edit|change my|update my|"
+    r"open|launch|start|close|remove|delete|uninstall|list|installed|"
+    r"share|publish|github|search|find|"
+    r"screen|display|look at|what'?s on|what is on|showing|read the|"
+    r"stopwatch|settings|music|timer|calculator|counter|weather|tracker"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def needs_tools(text: str, history: list[dict] | None = None) -> bool:
+    """Fast intent check: pure conversation skips tool schemas so nano_server force-prefills
+    `<|message_model|><|content_text|>` (zero thinking tokens, ~300-480ms warm turns)."""
+    if _TOOL_INTENT_RE.search(text or ""):
+        return True
+    # Short confirmations ("yes", "go ahead", "do it") right after assistant asked to confirm a tool action
+    if history and len(history) >= 1 and history[-1].get("role") == "assistant":
+        prev = (history[-1].get("content") or "").lower()
+        if any(k in prev for k in ("remove", "delete", "sure you want", "publish", "share", "build")):
+            if re.search(r"\b(yes|yeah|yep|sure|go ahead|do it|confirm|ok|okay)\b", (text or "").lower()):
+                return True
+    return False
+
+
+def sanitize_inkling_text(text: str) -> str:
+    """Strip any leaked Inkling `<|content_thinking|>...` blocks or `<|...|>` control tokens."""
+    if not text:
+        return ""
+    cleaned = _THINK_BLOCK_RE.sub("", text)
+    cleaned = _CTRL_TAG_RE.sub("", cleaned)
+    return cleaned.strip()
+
+
+class _StreamSanitizer:
+    """Incrementally strips `<|content_thinking|>...` and `<|...|>` tokens from SSE deltas."""
+
+    def __init__(self, emit: Callable[[str], None]):
+        self._emit = emit
+        self._buf = ""
+        self._in_thinking = False
+        self._emitted_text = False
+        self._done = False
+
+    def feed(self, chunk: str) -> None:
+        if not chunk or self._done:
+            return
+        self._buf += chunk
+        while self._buf and not self._done:
+            if self._in_thinking:
+                end = self._buf.find("<|end_message|>")
+                if end != -1:
+                    self._buf = self._buf[end + len("<|end_message|>"):]
+                    self._in_thinking = False
+                    continue
+                keep = self._buf[-15:]
+                self._buf = keep if "<" in keep else ""
+                return
+            tag_start = self._buf.find("<|")
+            if tag_start == -1:
+                if self._buf.endswith("<"):
+                    safe, self._buf = self._buf[:-1], "<"
+                else:
+                    safe, self._buf = self._buf, ""
+                if safe:
+                    self._emitted_text = True
+                    self._emit(safe)
+                return
+            if tag_start > 0:
+                self._emitted_text = True
+                self._emit(self._buf[:tag_start])
+                self._buf = self._buf[tag_start:]
+            tag_end = self._buf.find("|>")
+            if tag_end == -1:
+                return
+            tag = self._buf[:tag_end + 2]
+            self._buf = self._buf[tag_end + 2:]
+            if tag == "<|content_thinking|>":
+                self._in_thinking = True
+            elif tag == "<|end_message|>" and self._emitted_text:
+                # End of the model's visible text turn: ignore any trailing duplicate block
+                self._done = True
+                self._buf = ""
+                return
+
+    def flush(self) -> None:
+        if not self._done and not self._in_thinking and self._buf and not self._buf.startswith("<|"):
+            self._emit(self._buf)
+        self._buf = ""
 
 DEFAULT_PORT = int(os.environ.get("VIOLET_NANO_PORT", "8080"))
 DEFAULT_MODEL = os.environ.get("VIOLET_NANO_MODEL", "flint")
@@ -85,6 +179,7 @@ def _chat_stream(port: int, payload: dict, on_delta: Callable[[str], None], canc
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     full = []
     tool_calls: dict[int, dict] = {}
+    sanitizer = _StreamSanitizer(lambda s: (full.append(s), on_delta(s)))
     with opener.open(req, timeout=timeout) as r:
         for raw_line in r:
             if cancelled():
@@ -102,8 +197,7 @@ def _chat_stream(port: int, payload: dict, on_delta: Callable[[str], None], canc
             delta = (chunk.get("choices") or [{}])[0].get("delta") or {}
             text_part = delta.get("content")
             if text_part:
-                full.append(text_part)
-                on_delta(text_part)
+                sanitizer.feed(text_part)
             for tc in delta.get("tool_calls") or []:
                 idx = tc.get("index", 0)
                 cur = tool_calls.setdefault(idx, {"id": tc.get("id", f"call_{idx}"), "type": "function",
@@ -113,8 +207,9 @@ def _chat_stream(port: int, payload: dict, on_delta: Callable[[str], None], canc
                     cur["function"]["name"] += fn["name"]
                 if fn.get("arguments"):
                     cur["function"]["arguments"] += fn["arguments"]
+    sanitizer.flush()
     ordered_tools = [tool_calls[k] for k in sorted(tool_calls)]
-    return "".join(full).strip(), ordered_tools
+    return sanitize_inkling_text("".join(full)), ordered_tools
 
 
 class LocalInklingChat:
@@ -193,7 +288,8 @@ class LocalInklingChat:
         with self._lock:
             sys_prompt = self.system()
             messages = [{"role": "system", "content": sys_prompt}, *self.history, {"role": "user", "content": text.strip()}]
-            tools = VIOLET_LOCAL_TOOLS if (self.local_only or self.tool_executor) else None
+            use_tools = (self.local_only or self.tool_executor is not None) and needs_tools(text, self.history)
+            tools = VIOLET_LOCAL_TOOLS if use_tools else None
 
             for _step in range(4):
                 if cancelled():
@@ -202,7 +298,7 @@ class LocalInklingChat:
                     "model": self.model,
                     "messages": messages,
                     "temperature": 0.0,
-                    "max_tokens": 96 if not tools else 160,
+                    "max_tokens": 96 if not tools else 256,
                 }
                 if tools:
                     payload["tools"] = tools
@@ -215,8 +311,19 @@ class LocalInklingChat:
                         body = _chat_completion(self.port, payload, timeout=45.0)
                         msg = body["choices"][0]["message"]
                         tool_calls = msg.get("tool_calls") or []
-                        content = (msg.get("content") or "").strip()
-                        if not tool_calls and content and not cancelled():
+                        content = sanitize_inkling_text(msg.get("content") or "")
+                        if not tool_calls and not content and not cancelled():
+                            # Model got truncated inside thinking on a tool turn: retry once on
+                            # the fast zero-think chat path so the user always gets a clean reply.
+                            fast_payload = {
+                                "model": self.model,
+                                "messages": messages,
+                                "temperature": 0.0,
+                                "max_tokens": 96,
+                            }
+                            content, tool_calls = _chat_stream(self.port, fast_payload, on_piece, cancelled, timeout=45.0)
+                            msg = {"role": "assistant", "content": content}
+                        elif not tool_calls and content and not cancelled():
                             for piece in _chunk_speech(content):
                                 if cancelled():
                                     break

@@ -34,7 +34,7 @@ final class NanoServer {
         let env = ProcessInfo.processInfo.environment
         guard let runtime = RoseAgent.environment(repo: repo) else { return onReady(false) }
         let nano = runtime.appendingPathComponent("nanoattention-0.3.4")
-        let adapter = env["VIOLET_NANO_ADAPTER"] ?? nano.appendingPathComponent("tools/inkling_adapter.py").path
+        let adapter = env["VIOLET_NANO_ADAPTER"] ?? repo.appendingPathComponent("companion/mac/violet_builder/nano_server.py").path
         let binary = env["VIOLET_NANO_BINARY"] ?? nano.appendingPathComponent("nano").path
         let receipt = runtime.appendingPathComponent(".violet-inkling-snapshot")
         guard let checkpoint = env["VIOLET_INKLING_SNAPSHOT"] ?? (try? String(contentsOf: receipt, encoding: .utf8)) else {
@@ -63,6 +63,7 @@ final class NanoServer {
         p.executableURL = URL(fileURLWithPath: python)
         p.arguments = args
         var childEnv = env
+        childEnv["VIOLET_NANO_TOOLS"] = env["VIOLET_NANO_TOOLS"] ?? nano.appendingPathComponent("tools").path
         childEnv["HF_HUB_OFFLINE"] = "1"
         childEnv["TRANSFORMERS_OFFLINE"] = "1"
         childEnv["PYTHONUNBUFFERED"] = "1"

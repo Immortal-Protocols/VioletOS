@@ -378,7 +378,8 @@ class InklingConductor(LocalVioletConductor):
     def instruction_settings(self):
         from violet_rose.local_inkling import VIOLET_LOCAL_TOOLS
         rules = (f"You are {self.identity.name}, the owner's voice agent on their VioletOS phone. "
-                 "Reply in short spoken sentences. Use the available tools when asked to act. "
+                 "Reply in one short spoken sentence with plain words, without markdown, lists or follow-up questions. "
+                 "When the user names an app to open, edit or publish, call open_app, build_app or share_app directly. "
                  "Ask for confirmation before removing an app.")
         result = instructions.preview(self.instruction_file, rules,
                                       [tool["function"]["name"] for tool in VIOLET_LOCAL_TOOLS], self.identity.name)
