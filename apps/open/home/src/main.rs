@@ -558,6 +558,12 @@ fn main() {
                     continue;
                 }
                 if let Some(i) = pressed.filter(|&i| up == Some(i)) {
+                    if i == bento::CLEAR {
+                        home.query.clear();
+                        home.searching = true;
+                        draw(&mut c, &mut s, &home, &glance, &mut screen);
+                        continue;
+                    }
                     if i == bento::SEARCH {
                         if !home.searching {
                             let p = pull.get_or_insert_with(|| pull::Pull::begin(&mut home,&s,&fonts,&c));

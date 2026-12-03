@@ -26,6 +26,8 @@ const DECK: f32 = WIDTH - 2.0 * layout::MARGIN;
 const STEP: f32 = (DECK + layout::SEAM) / layout::COLS_COMPACT;
 pub const ASK: usize = usize::MAX - 7;
 pub const SEARCH: usize = usize::MAX - 6;
+/// The quiet key at the field's right end that empties it (search stays open).
+pub const CLEAR: usize = usize::MAX - 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TileSize {
@@ -283,7 +285,12 @@ impl Home {
         // the field: where it stands in search, or above the tiles when it is always there
         let bar = if self.searching { Some(0) } else if bar_always() && !self.editing { Some(-fp::px(self.scroll)) } else { None };
         if let Some(dy) = bar {
-            if field().offset(0, dy).contains(x, y) {
+            let f = field().offset(0, dy);
+            // the clear key: a square the field's height at its right end, shown with text
+            if !self.query.is_empty() && f.contains(x, y) && x >= f.x1 - fp::px(size::CONTROL_MD) {
+                return Some(CLEAR);
+            }
+            if f.contains(x, y) {
                 return Some(SEARCH);
             }
             if mic().offset(0, dy).contains(x, y) {
@@ -702,5 +709,22 @@ fn picture(id: &str) -> &str {
         "obskura" => "camera",
         "buzz" => "messages",
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_cross_in_the_field_clears_it_and_the_rest_of_the_field_is_the_field() {
+        let mut home = Home::new();
+        home.searching = true;
+        let f = field();
+        let (right, left, mid) = (f.x1 - 10, f.x0 + 20, (f.y0 + f.y1) / 2);
+        assert_eq!(home.hit(&[], right, mid), Some(SEARCH), "no text: no cross, the field");
+        home.query = "wet".into();
+        assert_eq!(home.hit(&[], right, mid), Some(CLEAR));
+        assert_eq!(home.hit(&[], left, mid), Some(SEARCH));
     }
 }

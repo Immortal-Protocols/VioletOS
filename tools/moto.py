@@ -150,6 +150,7 @@ def checked(s):
 
 GPU_FIRMWARE = FIRMWARE / "service-ref/vendor-files/firmware"
 RADIO_RAW = ROOT / "build/moto-fogona/radio-assets/radio.raw"
+GPU_ZAP = ROOT / "build/moto-fogona/gpu-zap"
 
 
 def hardware():
@@ -157,8 +158,10 @@ def hardware():
     service (#127), when this Mac has the phone's own firmware for them. Without the files the
     image is built as before, and the build says so."""
     extra = ""
-    if (GPU_FIRMWARE / "a630_sqe.fw").is_file() and (GPU_FIRMWARE / "a610_zap.mdt").is_file():
-        extra += f" --gpu-firmware '{GPU_FIRMWARE}'"
+    if (GPU_FIRMWARE / "a630_sqe.fw").is_file() and (GPU_ZAP / "a610_zap.mdt").is_file():
+        # the zap image TrustZone accepts is the radio partition's /image copy: the vendor
+        # partition's a610_zap.mdt differs and is refused at PAS init (gpu_err 0x302)
+        extra += f" --gpu-firmware '{GPU_FIRMWARE}' --gpu-zap-dir '{GPU_ZAP}'"
     else:
         say("no Adreno firmware on this Mac: the image has no GPU")
     if RADIO_RAW.is_file():
