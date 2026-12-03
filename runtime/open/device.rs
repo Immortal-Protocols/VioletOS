@@ -1105,10 +1105,14 @@ impl Runtime {
         // The movement is read at the refresh its frame is shown on, on the panel's own grid, not
         // whenever the loop reaches this (after the poll, the touches and the band, which wander
         // by milliseconds from frame to frame): it wakes half a refresh ahead to draw (budget),
-        // and a frame begun with less than a quarter of one left is the next refresh's.
+        // and a frame begun with less than an eighth of one left is the next refresh's (a frame
+        // draws in 3 to 8 ms: with a quarter a wake 5 ms late gave up a whole refresh, a 24 to
+        // 28 ms gap at the start of a cold open on the phone). The grid is the movement's own,
+        // from its first frame: the beam's frame_ns is when the loop noticed the scan line wrap,
+        // which after an idle can sit anywhere in the frame, and anchored there the first
+        // frames of a movement lost a refresh.
         let budget = period / 2;
-        let vsync = (self.beam.frame_ns != 0).then_some(self.beam.frame_ns);
-        let at = motion.frame_at(now, period, period / 4, vsync);
+        let at = motion.frame_at(now, period, period / 8, None);
         let drawn = |pid: u32| self.apps.iter().flatten().find(|a| a.pid == pid).and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame);
         let app = owner.and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame);
         let home_surface = self.home.and_then(|i| self.apps[i].as_ref()).and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame);
