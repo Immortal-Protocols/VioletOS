@@ -58,12 +58,38 @@ def main() -> int:
 
     # When we prefilled `<|message_model|><|content_text|>`, the model's completion starts
     # directly with the text content and ends at `<|end_message|>`; normalize it for the parser.
+    # Also ensure truncated or escaped `<|content_thinking|>` blocks NEVER leak into `content`.
+    import re
+
+    _THINK_BLOCK_RE = re.compile(r"<\|content_thinking\|>.*?(?:<\|end_message\|>|$)", re.DOTALL)
+    _CTRL_TAG_RE = re.compile(r"<\|[^|>]+\|>")
+
+    def _sanitize_content(text: str) -> str:
+        if not text:
+            return ""
+        cleaned = _THINK_BLOCK_RE.sub("", text)
+        cleaned = _CTRL_TAG_RE.sub("", cleaned)
+        return cleaned.strip()
+
     orig_parse = inkling_adapter.base.parse_completion
 
     def patched_parse(raw_text, *pa, **pkw):
-        if isinstance(raw_text, str) and "<|message_model|>" not in raw_text:
-            raw_text = "<|message_model|><|content_text|>" + raw_text
-        return orig_parse(raw_text, *pa, **pkw)
+        text_in = raw_text
+        if isinstance(text_in, str):
+            # If the model started directly with text (prefilled) and then tried to open a
+            # thinking block after `<|end_message|>`, keep the prefilled text prefix intact.
+            if not text_in.startswith("<|message_model|>"):
+                text_in = "<|message_model|><|content_text|>" + text_in
+        parsed = orig_parse(text_in, *pa, **pkw)
+        # Guarantee zero thinking traces or Inkling control tokens ever leak into visible content.
+        if isinstance(parsed, tuple) and len(parsed) >= 1 and isinstance(parsed[0], str):
+            sanitized = _sanitize_content(parsed[0])
+            parsed = (sanitized, *parsed[1:])
+        elif isinstance(parsed, dict) and isinstance(parsed.get("content"), str):
+            parsed = dict(parsed, content=_sanitize_content(parsed["content"]))
+        elif hasattr(parsed, "content") and isinstance(parsed.content, str):
+            parsed.content = _sanitize_content(parsed.content)
+        return parsed
 
     inkling_adapter.base.parse_completion = patched_parse
 
