@@ -247,6 +247,11 @@ test-unit:
 	HOST_RUSTC="$(HOST_RUSTC)" targets/qemu/test_shield_host.sh
 	HOST_RUSTC="$(HOST_RUSTC)" tools/shield-trainer/test_shield_data.sh
 	companion/mac/Tests/shield_host.sh
+ifeq ($(shell uname -s),Darwin)
+	@mkdir -p build/tests/companion-publisher
+	swiftc companion/mac/VioletAgent/Publisher.swift companion/mac/Tests/PublisherHost.swift -o build/tests/companion-publisher/host
+	build/tests/companion-publisher/host
+endif
 	python3 companion/mac/violet_rose/test_share.py
 	python3 companion/mac/violet_rose/test_companion_accounts.py
 	python3 tools/test_chariot_app.py

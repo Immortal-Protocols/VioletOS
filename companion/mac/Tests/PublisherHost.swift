@@ -48,6 +48,7 @@ private final class Transport: URLProtocol {
                 result = ["workspace": workspace, "publishing_token": "grant", "revision": 9]
             case "/workspace/publish":
                 precondition(grant == "grant" && body["workspace"] == AnyHashable(workspace))
+                if Self.revisions.count == 2 { precondition(body["source"]?.base is NSNull) }
                 let revision = body["revision"] as! Int
                 Self.revisions.append(revision)
                 result = ["app": label, "url": "https://" + label + ".apps.chariots.sh", "revision": revision + 1]
@@ -78,7 +79,13 @@ private final class Transport: URLProtocol {
         precondition(!String(decoding: pending, as: UTF8.self).contains(code))
         try await client.link(code: code)
         for _ in 0..<2 { _ = try await client.publish(key: "notes", source: "export default {}") }
-        precondition(Transport.revisionReads == 1 && Transport.revisions == [0, 1])
+        _ = try await client.publish(key: "notes", source: nil)
+        do {
+            try await client.link(code: code, firstPairing: true)
+            fatalError("Pairing must not replace an existing link without an explicit relink.")
+        } catch is PublisherFailure {}
+        precondition(Transport.linkBodies.count == 2 && Transport.revisionReads == 2)
+        precondition(Transport.revisions == [0, 1, 2])
         print("Companion link replay, account exchange, and publish revisions passed.")
     }
 }
