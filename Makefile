@@ -123,10 +123,10 @@ test-agent:
 	VIOLET_AGENT_RELAY=http://violet-relay.test VIOLET_AGENT_STUN=violet-relay.test:3478 VIOLET_OPEN_NO_PYTHON=1 $(MAKE) qemu32-image
 	$(PYTHON) targets/qemu/test_agent.py
 
-# Rose as the agent, end to end (needs Codex signed in and companion/mac/violet_rose/setup.sh).
-test-rose:
+# Violet voice server end to end (needs Codex signed in and companion/mac/voice/setup.sh).
+test-voice:
 	VIOLET_AGENT_RELAY=http://violet-relay.test VIOLET_AGENT_STUN=violet-relay.test:3478 VIOLET_OPEN_NO_PYTHON=1 $(MAKE) qemu32-image
-	$(PYTHON) targets/qemu/test_rose.py
+	$(PYTHON) targets/qemu/test_voice.py
 
 # Uses the downloaded Mac app and its installed models. Runs locally only.
 LOCOMO_APP ?= /Applications/Locomo Music.app
@@ -255,8 +255,9 @@ ifeq ($(shell uname -s),Darwin)
 	swiftc companion/mac/VioletAgent/AppModel.swift companion/mac/Tests/AppModelHost.swift -o build/tests/companion-app-model/host
 	build/tests/companion-app-model/host
 endif
-	python3 companion/mac/violet_rose/test_share.py
-	python3 companion/mac/violet_rose/test_companion_accounts.py
+	python3 companion/mac/scripts/test_share.py
+	python3 companion/mac/scripts/test_companion_accounts.py
+	python3 companion/mac/voice/violet_voice/tests/test_local_inkling.py
 	python3 tools/test_chariot_app.py
 	python3 tools/chariot-host/test_host.py
 	HOST_RUSTC="$(HOST_RUSTC)" tools/shield-trainer/test_pairing.sh

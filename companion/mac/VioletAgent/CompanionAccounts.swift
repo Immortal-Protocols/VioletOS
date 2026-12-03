@@ -55,7 +55,7 @@ struct CompanionSettingsView: View {
             Section("GitHub") {
                 GitHubSetupButton()
             }
-            RoseInstructionSection()
+            VoiceInstructionSection()
         }
         .formStyle(.grouped)
         .frame(minWidth: 520, minHeight: 520)

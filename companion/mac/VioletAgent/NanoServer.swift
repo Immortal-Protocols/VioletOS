@@ -1,5 +1,5 @@
 // Supervises the local nanoattention Inkling 2 Mini + DFlash2 loopback server
-// so one resident model instance powers both Rose conversation and app builds.
+// so one resident model instance powers both Violet conversation and app builds.
 import AppKit
 import Foundation
 
@@ -40,7 +40,8 @@ final class NanoServer {
             return
         }
         let python = env["VIOLET_NANO_PYTHON"]
-            ?? repo.appendingPathComponent("build/rose-env/bin/python").path
+            ?? VoiceAgent.environment(repo: repo)?.appendingPathComponent("bin/python").path
+            ?? repo.appendingPathComponent("build/voice-env/bin/python").path
         var args = [
             adapter, checkpoint,
             "--engine", "native",

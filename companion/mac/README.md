@@ -1,6 +1,6 @@
 # Violet Agent for macOS
 
-The Mac half of the VioletOS voice agent. **The agent is Rose**, RoseOS's voice agent, brought over whole: her listener and speaker, her Codex conversation with its barge-in, holds and heard-text record, her tasks and their announcements, her name and voices, her transcripts, and her life and journal. Choose **Pair my phone**: either this Mac shows a one-time code and the phone reads it (**Scan the Mac's code** in Agent on the phone), or you show the phone's code to this Mac's camera. Then talk: the phone streams its microphone here, Rose hears it, answers and speaks on the phone. Ask for an app and she first searches GitHub for public repositories with the `violetos` topic, the main place apps come from; when one fits, the builder fetches it (the `get_github_app` tool, [GitHubApps.swift](VioletAgent/GitHubApps.swift)), builds it and installs it on the phone. When nothing fits ("Make me a simple scorekeeper") she starts a build task: Codex writes it, builds it in the app workspace and installs it on the phone, where it stays after a restart, and she tells you when it is ready.
+The Mac companion for VioletOS. Choose **Pair my phone**: either this Mac shows a one-time code and the phone reads it (**Scan the Mac's code** in Agent on the phone), or you show the phone's code to this Mac's camera. Then talk: the phone streams its microphone here, Violet hears it, answers, and speaks on the phone. Ask for an app and Violet first searches GitHub for public repositories with the `violetos` topic (`get_github_app`, [GitHubApps.swift](VioletAgent/GitHubApps.swift)), builds it and installs it on the phone. When nothing fits ("Make me a simple scorekeeper"), Violet starts a build task, compiles it in the app workspace, installs it on the phone, and announces when it is ready.
 
 ```sh
 cd companion/mac
@@ -10,30 +10,33 @@ xcodebuild -scheme VioletAgent -configuration Release -derivedDataPath ../../bui
 cp -R "../../build/mac-agent/Build/Products/Release/Violet Agent.app" ~/Applications/   # launch it from Finder
 ```
 
-Choose **Set up GitHub** to publish and share your app’s source code. While GitHub is signed out, a gold-outlined card appears above the conversation when you scroll past the setup carousel. GitHub is also available in **Advanced Options** and **Violet Agent → Settings**. Finish GitHub sign-in in Terminal. Violet Agent bundles GitHub CLI 2.106.0 and shares the publishing account with Rose.
+Choose **Set up GitHub** to publish and share your app’s source code. While GitHub is signed out, a gold-outlined card appears above the conversation when you scroll past the setup carousel. GitHub is also available in **Advanced Options** and **Violet Agent → Settings**. Finish GitHub sign-in in Terminal. Violet Agent bundles GitHub CLI 2.106.0 and shares the publishing account with the voice server.
 
 Pair a handset provisioned for Chariot publishing to publish a backend or see its usage in Settings. The handset authorizes each request over the encrypted pairing link. The builder writes `servers/NAME/worker.mjs` and receives the published revision and HTTPS URL. Reuse the same app key and record IDs on updates. See the [phone publishing protocol](../../docs/agent-protocol.md#chariot-publishing-over-the-paired-link).
 
-On the Agent tab, pair your phone while Violet downloads the local voice and conversation models automatically. **Details** shows download progress. Chat becomes available once the models are running. The bundled Codex harness sends inference to the on-device model for conversation, tool calls, and app builds by default. To use a ChatGPT model, click **Sign in with ChatGPT…** on the slow-build suggestion or **Sign in with ChatGPT…** in **Advanced Options**. The companion starts sign-in using Codex CLI and opens the browser so you can complete it. Click **Restart sign-in…** to start over. Violet Agent starts Rose and the builder when sign-in completes. The companion keeps its Codex configuration and sign-in in `~/Library/Application Support/Violet Agent/Codex` and shares them across its phone profiles. Rose requires GPT 6.1 Terra Fast on the signed-in account.
+## Voice & Inference Modes
 
-Set up Rose's Python environment and voice models with `companion/mac/violet_rose/setup.sh`. It creates `build/rose-env`. Set `ROSE_ENV` to use a different environment. The app builder uses the build tools of this checkout, which `make moto` uses to build the handset image. macOS asks for camera access if you scan a pairing code with the Mac.
+Violet Agent supports three modes (configured in **Advanced Options**):
 
-## Rose
+1. **Local Inkling (default):** Runs the local MLX voice server ([voice](voice)) with Inkling 2 Mini ([NanoServer.swift](VioletAgent/NanoServer.swift)) for all conversation, tools, screen inspection, and local app builds ([violet_builder](violet_builder)). No Codex CLI or ChatGPT account needed. Pass `--local-inkling` to force this mode even when signed into Codex.
+2. **Local Inkling + Codex CLI:** Install Codex CLI 0.167.1 or later and Node (`brew install node`), then choose **Sign in with ChatGPT…** in **Advanced Options**. Inkling 2 Mini handles fast local conversation while Codex CLI (GPT 6.1 Terra Fast) handles complex turns, phone vision tasks, background journal, and app builds. Codex sign-in lives in `~/Library/Application Support/Violet Agent/Codex` and is shared across phone profiles.
+3. **Bro (`pixel-voice`):** Switch **Voice Backend** to **Bro (Pixel Voice)** in **Advanced Options** to stream audio directly to `wss://127.0.0.1:9443/violet/voice` via [BroAgent.swift](VioletAgent/BroAgent.swift), bypassing the local Python voice server completely.
 
-[roseos](roseos) is Rose from RoseOS, unchanged, in RoseOS's own folder layout; [ROSE_VERSION](roseos/ROSE_VERSION) names the commit. `python3 tools/sync_rose.py` brings a newer Rose (`--rev`, `--rose` for another checkout). Violet's parts live beside her in [violet_rose](violet_rose) and never edit her files:
+Set up the local voice environment (Silero VAD, Smart-Turn, Nemotron/Parakeet ASR, Phonon TTS) with `companion/mac/voice/setup.sh`. It creates `build/voice-env`. Set `VOICE_ENV` to use a different environment. macOS asks for camera access if you scan a pairing code with the Mac.
 
-| | |
+## Voice Server (`companion/mac/voice`)
+
+| Piece | Role |
 | --- | --- |
-| [host.py](violet_rose/host.py) | runs Rose's own server (`rose.app.Server`: listener, speaker, the Codex conductor, tasks, identity, transcripts, life) for the phone, and serves her dashboard and HTTP API on 127.0.0.1 |
-| [transport.py](violet_rose/transport.py) | Rose's audio transport with the phone at the far end: its microphone in, her speech to its player, the player's reports back |
-| [share.py](violet_rose/share.py) | `share_app`: publishes Python or Rust client sources and the app’s backend as a public GitHub repository with the `violetos` topic, through the Mac's `gh` sign-in |
-| [conductor.py](violet_rose/conductor.py) | her Codex conductor plus VioletOS's app tools (`build_app` as one of her tasks, `open_app`, `list_apps`, `remove_app`, `share_app`); it withholds the tools whose far end is Rose Agent on Android, and keeps her to one app task at a time |
-| [phone.py](violet_rose/phone.py) | the VioletOS phone as Rose's phone: her vision sessions (`phone_task`, her life's app work) see it by screenshots and work it by touch, and `look_at_screen` sees it; on the screen you see, since VioletOS has no hidden workspace |
-| [RoseAgent.swift](VioletAgent/RoseAgent.swift) | starts the host and carries its frames: audio, her bus events, her calls and builds |
+| [host.py](voice/violet_voice/host.py) | Direct voice server entrypoint: wires MLX runtime, VAD/ASR listener, Phonon TTS speaker, phone proxy, journal, and conductor over stdin/stdout frames |
+| [transport.py](voice/violet_voice/transport.py) | Audio transport between Violet Agent's framed link and the local speech pipeline |
+| [conductor.py](voice/violet_voice/conductor.py) | Conversation conductor with VioletOS tools (`find_apps`, `build_app`, `open_app`, `list_apps`, `remove_app`, `share_app`), local Inkling routing, and single-app task guard |
+| [local_inkling.py](voice/violet_voice/local_inkling.py) | Inkling 2 Mini chat, tool execution, and multimodal screen inspection client over NanoServer |
+| [phone.py](voice/violet_voice/phone.py) | VioletOS phone proxy and screenshot/touch `VisionSession` |
+| [codex-bridge](voice/codex-bridge) | Minimal Node.js stdio bridge to `codex app-server` for Codex CLI mode and journal research |
+| [scripts](scripts) | Standalone non-voice helpers: `companion_accounts.py`, `publishing_account.py`, `github_source.py`, and `share.py` |
 
-On startup, the Agent tab restores up to 200 recent transcript entries from the same profile. The local Codex harness uses up to 12 recent entries as context for the next conversation.
-
-She keeps her state in the profile's `rose` folder: `identity.json` (her name and voice), `rosie-life/` (her life and journal), `transcripts/`. Her name starts as the one this app already used (Violet until you rename her: **Rename…** in the window, `--name`, or just ask). Interrupting works as in RoseOS: tap the circle on the phone, say "wait", or talk over her. `rose.log` in the support folder is her log.
+On startup, the Agent tab restores up to 200 recent transcript entries from the profile. Voice server state lives in the profile's `voice` folder: `identity.json` (name and voice), `journal/` (diary and memory), `transcripts/`, and `violet-instructions.json`. The default assistant name is **Violet** (rename anytime via **Rename…**, `--name`, or by asking). Interrupting works by tapping the circle on the phone, saying "wait", or talking over Violet. `voice.log` in the support folder is the voice server log.
 
 ## Connect the emulator on this Mac
 
@@ -50,27 +53,21 @@ For paired Agent telemetry, Sentinel polls the active TCP proxy over an authenti
 | Pairing, keys and the encrypted link | [Secure.swift](VioletAgent/Secure.swift), [PhoneLink.swift](VioletAgent/PhoneLink.swift), [docs/agent-protocol.md](../../docs/agent-protocol.md) |
 | The relay connection (the Chariot service or a local relay) | [Relay.swift](VioletAgent/Relay.swift), [tools/chariot-relay](../../tools/chariot-relay) |
 | Identity and paired phones, in the login Keychain | [Store.swift](VioletAgent/Store.swift) |
-| The agent: Rose | [RoseAgent.swift](VioletAgent/RoseAgent.swift), [violet_rose](violet_rose), [roseos](roseos) |
-| The builder (`codex app-server`, sandboxed to the workspace) | [Codex.swift](VioletAgent/Codex.swift) |
-| Rose's calls and builds, installs and timings | [AgentModel.swift](VioletAgent/AgentModel.swift) |
+| Voice backends (Local Inkling / Codex / Bro) | [VoiceAgent.swift](VioletAgent/VoiceAgent.swift), [BroAgent.swift](VioletAgent/BroAgent.swift), [NanoServer.swift](VioletAgent/NanoServer.swift), [voice](voice) |
+| App builders (Local Inkling or Codex) | [LocalInklingBuilder.swift](VioletAgent/LocalInklingBuilder.swift), [violet_builder](violet_builder), [Codex.swift](VioletAgent/Codex.swift) |
+| Orchestration, installs and timings | [AgentModel.swift](VioletAgent/AgentModel.swift) |
 | The camera scanner, and the code this Mac shows | [Scanner.swift](VioletAgent/Scanner.swift), `PairSheet` in [VioletAgentApp.swift](VioletAgent/VioletAgentApp.swift) |
 | The direct UDP path (STUN, hole punching, ordered delivery) | [Direct.swift](VioletAgent/Direct.swift) |
 
-**Builds are Rose's tasks.** When you ask for an app she calls `build_app`, which starts one of her tasks and returns at once, so she keeps talking with you. This app's builder (a Codex thread in the workspace) carries it out and reports each step into the task; `list_tasks`, `update_task` and `cancel_task` work on it as on any of her tasks, and she announces the result when nobody is talking. `list_apps` and `remove_app` let you free the phone's app space by voice; she removes only apps you agreed to remove.
+**Sharing apps.** Ask Violet to publish a named app to GitHub. It uses the publishing account in Settings and tags the public repository `violetos`. The repository has the Python or Rust client at its root. A full-stack app also includes `server/` and build instructions. To install it for another user, the companion fetches the source and the builder deploys the server to that user's Chariot before building the client with `VIOLET_APP_BASE_URL`. Sharing again updates the published source files.
 
-**Sharing apps.** Ask Rose to publish a named app to GitHub. She uses the publishing account in Settings and tags the public repository `violetos`. The repository has the Python or Rust client at its root. A full-stack app also includes `server/` and build instructions. To install it for another user, the companion fetches the source and the builder deploys the server to that user's Chariot before building the client with `VIOLET_APP_BASE_URL`. Sharing again updates the published source files.
-
-**Rose’s instructions.** Open Settings to edit speaking style, follow-up behavior, and app search and building guidance, including before sign-in. The local voice and Codex conversation share the style and follow-up preferences. When Rose is running, the conductor also supplies the full effective Codex instructions, read-only permission rules, and active tools. Save applies the edit to the next conversation. Restore defaults clears the profile override.
+**Violet’s instructions.** Open Settings to edit speaking style, follow-up behavior, and app search and building guidance, including before sign-in. Save applies the edit to the next conversation. Restore defaults clears the profile override.
 
 The builder works in `build/agent-workspace` ([tools/agent_build.py](../../tools/agent_build.py)): the recipe in [AGENTS.md](../../tools/agent-workspace/AGENTS.md), a working Rust example (`apps/example`), a working Python example (`python/tally`) and `./build NAME`. Rust builds run offline from a warm cache. Python apps use the [violet module](../../apps/lib/python/violet.py) (screen, touch, the Go fonts, sound, saved state and verified HTTPS); `./build` runs them once against a fake screen with taps across it, so errors show up before the install. The builder runs with a workspace-write profile that denies the Chariot CLI directory and network access to shell tools, and installs only through the `install_app` tool this app provides. Native apps build for AArch64, the phone's default; set `VIOLET_ARCH=aarch32` in the app's environment for the 32-bit system. The companion installs Python with the first Python app on phones that lack it, and upgrades older runtimes when installing an app that requests network access (`build/python-package-https-v1-aarch64.vgz`, or `build/python-package-https-v1-aarch32.vgz` on 32-bit, about 6 MB, made by [tools/build_python_package.py](../../tools/build_python_package.py) when missing).
 
-**Direct path.** Once the phone is online the two look for a direct UDP path and use it when they find one; the window says *Direct path to the phone* or *Through the relay*. On a network that blocks UDP, or behind two strict NATs, everything keeps going through the relay. macOS must allow Violet Agent on the local network (System Settings → Privacy & Security → Local Network): without it the Mac reaches the phone only by its public address, which most home routers don't loop back, and every session stays on the relay. Details in [docs/agent-protocol.md](../../docs/agent-protocol.md#direct-path).
+**Direct path.** Once the phone is online the two look for a direct UDP path and use it when they find one; the window says *Direct path to the phone* or *Through the relay*. Details in [docs/agent-protocol.md](../../docs/agent-protocol.md#direct-path).
 
-**Local chat.** Rose answers turns that are only conversation (greetings, small talk, jokes, explanations) with a local model on this Mac, about 0.3 s to her first sound instead of about 3 s: [local_chat.py](violet_rose/local_chat.py) runs `mlx-community/Qwen3.5-35B-A3B-4bit` (`VIOLET_ROSE_LOCAL_BRAIN` names another) on Rose's own GPU runtime. Before it speaks, the model picks a route; anything that needs a tool, a build or task, the phone, current facts, her memory, or her name and voice goes to her Codex conversation (Terra Fast) as before, with a note of what was said locally. When the model is not on the Mac, Rose downloads it herself on first start (about 19 GB into the Hugging Face cache, resuming a partial download; not when the disk has under 30 GB free); `setup.sh` fetches it too (`setup.sh --no-local-chat` skips it). Until it has downloaded and loaded (about 10 s once here), and with `VIOLET_ROSE_LOCAL_CHAT=0` in the app's environment, every turn goes to Codex.
-
-**Logs and timings** are in `~/Library/Application Support/Violet Agent`: `agent.log`, `status.json` and `timings.jsonl` (request, install and first open, in seconds).
-
-**Shield training data.** The Mac companion appends each new verdict to `shield-verdicts.jsonl` in its Application Support profile directory. The file includes the canonical telemetry window and, for AI verdicts, the model input, side features, and class probabilities. Verdicts are predictions. Human labels remain in `shield-feedback.jsonl` and reference the verdict ID. Both files are local to the Mac.
+**Logs and timings** are in `~/Library/Application Support/Violet Agent`: `agent.log`, `voice.log`, `status.json` and `timings.jsonl`.
 
 ## Testing without a person
 
@@ -81,15 +78,17 @@ The builder works in `build/agent-workspace` ([tools/agent_build.py](../../tools
 | `--relay URL` | the relay this Mac's own code names (else `VIOLET_AGENT_RELAY`, else `https://relay.chariots.sh`) |
 | `--no-direct` | keep to the relay (`VIOLET_AGENT_STUN=off` does too; `VIOLET_AGENT_STUN=HOST:PORT` names another STUN server) |
 | `--wait-direct` | with `--install`, install once the direct path is open (or after 20 s) |
-| `--say TEXT` | send a typed request once the phone is online; repeat it for more, `--say-gap SECONDS` apart (10 by default), e.g. to ask questions during a build |
+| `--backend local\|bro` | choose the voice backend (`local` or `bro`) |
+| `--local-inkling` | force 100%-local Inkling 2 Mini mode even if Codex CLI is signed in |
+| `--say TEXT` | send a typed request once the phone is online; repeat it for more, `--say-gap SECONDS` apart (10 by default) |
 | `--say-after-install TEXT` | a typed turn once an app (not Python) is installed (tests) |
 | `--install NAME=PATH` | install a built program once online (repeatable; a Python script installs Python first if the phone lacks it) |
 | `--record-mic` | keep the phone's microphone stream as `mic.wav` |
-| `--no-speech` | no agent at all (Rose is not started) |
-| `--name NAME` | the agent's name, for a new Rose profile |
+| `--no-speech` | no voice server at all |
+| `--name NAME` | the agent's name, for a new profile |
 | `--unpair`, `--unpair-remote` | forget the phone here, or tell the phone too |
 
-`VIOLET_AGENT_PROFILE=test` keeps a separate identity; `make test-agent` uses it to pair with the phone in QEMU through a local relay, install a program, restart the phone, check the program is still there and runs, and unpair. `make test-rose` runs Rose too: a typed request for a Python app becomes her build task, the app is installed on the phone in QEMU, she answers a question during the build and announces the result, each reply heard in full. `violet_rose/test_transport.py` checks the transport and `violet_rose/test_phone.py` Rose's vision session on a fake VioletOS phone, without Rose's server or a device (run them with `build/rose-env/bin/python`).
+`VIOLET_AGENT_PROFILE=test` keeps a separate identity; `make test-agent` pairs with the phone in QEMU through a local relay, installs a program, restarts the phone, checks the program is still there and runs, and unpairs. `make test-voice` runs the voice server end to end in QEMU. Host unit tests live in `companion/mac/scripts/test_*.py` and `companion/mac/voice/violet_voice/tests/test_*.py`.
 
 ## Locomo Music
 
@@ -99,9 +98,7 @@ The builder works in `build/agent-workspace` ([tools/agent_build.py](../../tools
 4. Return to Home and open **Locomo Music**. In **Generate**, choose a station and song length, then make one song or start an automatic run. **Overnight** arms Locomo's own batch when the Mac is on power and idle. The first finished track plays on arrival. The rest of an automatic run appears in the Mac library as Locomo finishes it.
 5. In **Library**, search song titles or stations, browse **Favorites** or **Mac Library**, or choose **Cloud Songs** for the streamed Glass Orchard album. Tap a track to play it. **Refresh** fetches the latest page from the Mac.
 
-Phone selections for song length and automatic song count update the corresponding Locomo preferences on the Mac. If the companion asks for a Mac-side click, apply those selections in Locomo Settings and start the chosen station. For a single song, click **Stop** once generation starts. The adapter reads the 0.1.14 library in read-only mode and sends audio over Agent's existing encrypted connection. **Remove Plugin** removes the tab and disables requests from the paired device. The Mac app, downloaded models, and songs stay on disk.
-
-The smoke test uses a separate pairing and disposable QEMU disk. Build the Mac companion in Debug under `build/mac-agent` and run these commands from the repo root with Locomo ready.
+The smoke test uses a separate pairing and disposable QEMU disk. Build the Mac companion in Debug under `build/mac-agent` and run:
 
 ```sh
 make test-locomo LOCOMO_APP="/Applications/Locomo Music.app"
