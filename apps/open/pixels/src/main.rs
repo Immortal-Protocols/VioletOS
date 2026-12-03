@@ -549,6 +549,9 @@ struct Icons {
     sheet_thrown: bool,
     /// A cell was touched: the application it gives the picture to, when.
     giving: Option<(usize, Instant)>,
+    /// While the builder slides in or out nothing on either screen changes: both are drawn
+    /// once and only moved (drawing them anew every frame took 49 ms a frame on the phone).
+    sliding: std::cell::RefCell<Option<(Canvas, Canvas)>>,
 }
 
 impl Icons {
@@ -575,6 +578,7 @@ impl Icons {
             sheet_shown: false,
             sheet_thrown: false,
             giving: None,
+            sliding: std::cell::RefCell::new(None),
         };
         me.read();
         me
@@ -864,6 +868,8 @@ impl Icons {
 
     /// A touch, in device pixels. True when the screen changed.
     fn touch(&mut self, kind: u16, px: i32, py: i32) -> bool {
+        // what is under a finger may change: the screens are drawn anew
+        self.sliding.get_mut().take();
         // a touch that begins on the keyboard is the keyboard's until it lifts
         if self.typing.is_some() && (self.on_keys || (kind == device::TOUCH_DOWN && py >= keyboard::TOP)) {
             self.on_keys = kind != device::TOUCH_UP;
@@ -1049,7 +1055,13 @@ impl Icons {
             }
         }
         if let Some(e) = self.editor.as_mut() {
+            if e.moving() {
+                self.sliding.get_mut().take();
+            }
             e.advance(now);
+        }
+        if self.keyboard.moving() || self.scroll.moving() || self.sheet.moving() {
+            self.sliding.get_mut().take();
         }
         if self.slide.target == 1.0 && !self.slide.moving() && self.editor.is_some() {
             self.editor = None;
@@ -1086,10 +1098,14 @@ impl Icons {
         match &self.editor {
             Some(e) if off <= 0 => self.draw_editor(cv, e),
             Some(e) => {
-                let mut under = Canvas::new(cv.w, cv.h);
-                self.draw_list(&mut under);
-                let mut pane = Canvas::new(cv.w, cv.h);
-                self.draw_editor(&mut pane, e);
+                let mut cache = self.sliding.borrow_mut();
+                let (under, pane) = cache.get_or_insert_with(|| {
+                    let mut under = Canvas::new(cv.w, cv.h);
+                    self.draw_list(&mut under);
+                    let mut pane = Canvas::new(cv.w, cv.h);
+                    self.draw_editor(&mut pane, e);
+                    (under, pane)
+                });
                 let (w, h) = (cv.w, cv.h);
                 let off = (off as usize).min(w);
                 for y in 0..h {
@@ -1099,6 +1115,9 @@ impl Icons {
                 }
             }
             None => self.draw_list(cv),
+        }
+        if off <= 0 || self.editor.is_none() {
+            self.sliding.borrow_mut().take();
         }
         if self.sheet_shown {
             self.draw_sheet(cv);
