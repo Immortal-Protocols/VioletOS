@@ -651,7 +651,7 @@ final class AgentModel: ObservableObject {
             "path": ["type": "string", "description": "The path ./build printed"]],
                          "required": ["name", "title", "path"]]],
         ["type": "function", "name": "deploy_backend",
-         "description": "Deploy servers/NAME (server.py, standard-library Python) to its own Chariot agent and return its public HTTPS URL once /health answers. Redeploying keeps the server's DATA_DIR. Takes up to a few minutes.",
+         "description": "Publish servers/NAME/worker.mjs to the linked metered Chariot workspace and return its HTTPS URL. Keep NAME on edits. Existing server.py projects use the dedicated-agent deployment instead.",
          "inputSchema": ["type": "object", "properties": [
             "name": ["type": "string", "description": "The folder in servers/ (lowercase letters, digits, hyphens)"]],
                          "required": ["name"]]],
