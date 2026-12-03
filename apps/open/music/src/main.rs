@@ -10,6 +10,9 @@ mod sync;
 mod ui;
 mod faceplate;
 mod kit;
+mod marks;
+mod marks_data;
+mod tapes;
 
 use library::{Track, STATIONS};
 use std::collections::HashSet;
@@ -47,7 +50,8 @@ fn compute_filtered(tracks: &[Track], view: &View, query: &str) -> Vec<usize> {
         .enumerate()
         .filter_map(|(i, tr)| {
             let matches_view = match view {
-                View::Playlist(PlaylistKind::Tape(name)) => tr.station == *name,
+                View::Playlist(PlaylistKind::Tape(genre, name)) => tapes::genre_of(tr) == genre && tapes::tape_of(tr) == *name,
+                View::Playlist(PlaylistKind::Genre(genre)) => tapes::genre_of(tr) == genre,
                 View::Playlist(PlaylistKind::Favorites) => tr.favorite,
                 View::Playlist(PlaylistKind::AllSongs) => true,
                 View::Playlist(PlaylistKind::Station(si)) => {
@@ -99,6 +103,8 @@ fn main() {
     let fonts = Fonts::load();
     let mut frame = screen.canvas();
 
+    // the days that name the tapes are the days of the city Settings has chosen
+    tapes::set_city(violet::sys("get time.city").trim().parse().unwrap_or(0));
     let mut prefs = library::load_prefs();
     let mut tracks = library::load_index();
     let mut local_ids: HashSet<String> = library::scan_local_ids();
@@ -123,6 +129,8 @@ fn main() {
     let mut sliding: Option<(Vec<u32>, violet::faceplate::spring::Motion, bool, bool)> = None;
     let mut view = View::Stations;
     let mut prev_view = View::Stations;
+    // the screens under the one in view, for the back key (the genres, a genre, a tape)
+    let mut trail: Vec<View> = Vec::new();
     let mut scroll = 0.0f32;
     let mut velocity = 0.0f32;
     let mut picker_scroll = 0.0f32;
@@ -266,19 +274,32 @@ fn main() {
     macro_rules! carry_out {
         ($action:expr) => {
             match $action {
-                Action::OpenTape(name) => {
-                    view = View::Playlist(PlaylistKind::Tape(name));
+                Action::OpenGenre(genre) => {
+                    trail.push(view.clone());
+                    view = View::Playlist(PlaylistKind::Genre(genre));
                     query.clear();
                     filtered = compute_filtered(&tracks, &view, &query);
-                    face.enter();
+                    face.deeper();
+                }
+                Action::OpenTape(genre, name) => {
+                    trail.push(view.clone());
+                    view = View::Playlist(PlaylistKind::Tape(genre, name));
+                    query.clear();
+                    filtered = compute_filtered(&tracks, &view, &query);
+                    face.deeper();
                 }
                 Action::Back => {
-                    view = View::Stations;
-                    face.enter();
+                    view = trail.pop().unwrap_or(View::Stations);
+                    filtered = compute_filtered(&tracks, &view, &query);
+                    face.back();
                 }
                 Action::PlayRow(n) => {
                     if let Some(&i) = filtered.get(n) {
-                        queue = filtered.iter().map(|&j| tracks[j].id.clone()).collect();
+                        // a tape plays through, then the next tape of its genre (Round 23)
+                        queue = match &view {
+                            View::Playlist(PlaylistKind::Tape(genre, _)) => tapes::genre_queue(&tracks, genre),
+                            _ => filtered.iter().map(|&j| tracks[j].id.clone()).collect(),
+                        };
                         let id = tracks[i].id.clone();
                         held = None;
                         play_track(id, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg);
@@ -439,7 +460,9 @@ fn main() {
             while let Ok(done_id) = p.finished.try_recv() {
                 if current_id.as_deref() == Some(done_id.as_str()) {
                     let (shuffle, repeat) = if face.native { (false, 0) } else { (prefs.shuffle, prefs.repeat) };
-                    if let Some(next_id) = pick_next(&queue, &current_id, shuffle, repeat, 1) {
+                    // the last tape of a genre played through: the player stops there (os/apps/music.js `step`)
+                    let at_end = face.native && queue.last() == current_id.as_ref();
+                    if let Some(next_id) = pick_next(&queue, &current_id, shuffle, repeat, 1).filter(|_| !at_end) {
                         play_track(
                             next_id,
                             &mut tracks,
@@ -776,7 +799,7 @@ fn main() {
                                     gen_picker = None;
                                     view = View::Generate;
                                 }
-                                PlaylistKind::Tape(_) | PlaylistKind::AllSongs => {
+                                PlaylistKind::Tape(..) | PlaylistKind::Genre(_) | PlaylistKind::AllSongs => {
                                     sync_msg = "Refreshing library…".into();
                                     let _ = sync_tx.send(SyncCmd::RefreshLibrary);
                                 }
@@ -933,8 +956,9 @@ fn main() {
                 // going deeper arrives from the right, the player from the bottom; leaving retraces it
                 let depth = |v: &View| match v {
                     View::Stations => 0,
-                    View::NowPlaying => 2,
-                    _ => 1,
+                    View::Playlist(PlaylistKind::Genre(_)) => 1,
+                    View::NowPlaying => 3,
+                    _ => 2,
                 };
                 if let Some(before) = shown_view.as_ref().filter(|before| **before != view && **before != View::Generate) {
                     let from_right = !(view == View::NowPlaying || *before == View::NowPlaying);
@@ -949,7 +973,9 @@ fn main() {
                 match &mut sliding {
                     Some((shot, pos, from_right, opening)) => {
                         face.draw(&mut stage, &scene);
-                        pos.advance(Instant::now(), &violet::faceplate::tokens::spring::SHEET, 0.5);
+                        // a page from the right moves on the push spring (Round 21), the player from below on the sheet's
+                        let spring = if *from_right { &violet::faceplate::tokens::spring::PUSH } else { &violet::faceplate::tokens::spring::SHEET };
+                        pos.advance(Instant::now(), spring, 0.5);
                         if *opening {
                             kit::slide(&mut frame, shot, &stage.px, pos.value.round() as i32, *from_right)
                         } else {

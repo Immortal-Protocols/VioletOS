@@ -107,6 +107,11 @@ impl Atlas {
             .collect();
         let visible = |b| queries.iter().any(|&q| intersects(b, q));
         let mut scene = Scene::default();
+        // A bound for a damaged or foreign file, not for a real set: the centre of Berlin
+        // (berlin.vmap, round 23) holds 10 366 shapes within the reach Maps reads at its first
+        // scale (3 km and more, kept while it comes closer), and at 8192 buildings were dropped
+        // where the blocks ran out (seen at street scale).
+        const SHAPES: usize = 32_768;
         let mut file = self.file.borrow_mut();
         let mut data = Vec::new();
         for block in self.blocks.iter().filter(|b| visible(b.bounds)) {
@@ -130,7 +135,7 @@ impl Atlas {
                 }
                 let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
                 match kind {
-                    0 if shapes && scene.shapes.len() < 8192 => unpack(geo, |vertices| {
+                    0 if shapes && scene.shapes.len() < SHAPES => unpack(geo, |vertices| {
                         scene.shapes.push(Shape {
                             layer: text(layer),
                             class: text(class),
@@ -154,7 +159,7 @@ impl Atlas {
         scene.shapes.sort_by_key(|s| match s.layer.as_str() {
             "land" => 0,
             "water" | "river" => 1,
-            "building" => 2,
+            "building" | "bldg" => 2,
             "road" => 3,
             _ => 4,
         });

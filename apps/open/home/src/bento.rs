@@ -1,8 +1,10 @@
 //! Faceplate Home. Grid coordinates and sizes are in the reference's 360 × 800 space.
 use crate::ui::{App, State, WifiStatus};
 use std::collections::HashMap;
+use std::time::Instant;
 use violet::faceplate::{
     self as fp,
+    interactions::edit_foot,
     tokens::{device, layout, size, space},
     Typography,
 };
@@ -36,16 +38,27 @@ pub enum TileSize {
     Quarter,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cell {
-    column: usize,
-    row: usize,
-    width: usize,
-    height: usize,
+    pub column: usize,
+    pub row: usize,
+    pub width: usize,
+    pub height: usize,
+}
+
+impl TileSize {
+    /// Columns of four and rows of one module (os/shell.js `SIZE`).
+    pub fn modules(self) -> (usize, usize) {
+        match self {
+            TileSize::Full => (4, 2),
+            TileSize::Half => (2, 2),
+            TileSize::Quarter => (2, 1),
+        }
+    }
 }
 
 impl Cell {
-    fn rect(self, scroll: f32) -> Rect {
+    pub fn rect(self, scroll: f32) -> Rect {
         fp::bounds(
             layout::MARGIN + self.column as f32 * STEP,
             grid_y() + self.row as f32 * STEP - scroll,
@@ -96,9 +109,29 @@ pub fn phone_size(i: usize, n: usize) -> TileSize {
     }
 }
 
+/// The size a tile has unless its owner gave it one (os/shell.js `sizeOf`): on the Mac the
+/// design's (the first full, the next four halves, or two with more than nine, the rest
+/// quarters), on the phone its own (`phone_size`).
+pub fn default_size(i: usize, n: usize) -> TileSize {
+    let halves = if n > 9 { 2 } else { 4 };
+    if !cfg!(target_os = "macos") {
+        phone_size(i, n)
+    } else if i == 0 {
+        TileSize::Full
+    } else if i <= halves {
+        TileSize::Half
+    } else {
+        TileSize::Quarter
+    }
+}
+
+/// The size of the tile `i` of `n`: the one its owner gave it, else the default.
+pub fn size_of(app: &App, i: usize, n: usize, sizes: &HashMap<String, TileSize>) -> TileSize {
+    sizes.get(&app.name).copied().unwrap_or_else(|| default_size(i, n))
+}
+
 /// First fit, followed by the four hole-closing passes from os/shell.js.
 pub fn pack(apps: &[App], sizes: &HashMap<String, TileSize>, index: bool) -> Vec<Cell> {
-    let halves = if apps.len() > 9 { 2 } else { 4 };
     let mut used = Vec::new();
     let mut cells = Vec::with_capacity(apps.len());
     for (i, app) in apps.iter().enumerate() {
@@ -111,20 +144,7 @@ pub fn pack(apps: &[App], sizes: &HashMap<String, TileSize>, index: bool) -> Vec
             });
             continue;
         }
-        let default = if !cfg!(target_os = "macos") {
-            phone_size(i, apps.len())
-        } else if i == 0 {
-            TileSize::Full
-        } else if i <= halves {
-            TileSize::Half
-        } else {
-            TileSize::Quarter
-        };
-        let (width, height) = match sizes.get(&app.name).unwrap_or(&default) {
-            TileSize::Full => (4, 2),
-            TileSize::Half => (2, 2),
-            TileSize::Quarter => (2, 1),
-        };
+        let (width, height) = size_of(app, i, apps.len(), sizes).modules();
         let tile = (0..)
             .find_map(|row| {
                 (0..=4 - width)
@@ -202,6 +222,13 @@ pub struct Home {
     pub bar_hidden: bool,
     /// Tiles whose application makes or hears sound move with it (by the application's name).
     pub live: HashMap<String, fp::Live>,
+    /// A tile on its way into the bin: not drawn in its place (its movement is drawn apart).
+    pub gone: Option<String>,
+    /// The key at the foot of edit mode: its bin and its lid (foot.rs).
+    pub foot: crate::foot::Foot,
+    /// Each tile's place in the tremble, by name, kept for as long as Home is edited: a tile
+    /// that changes its place or size trembles on as it did (os.css: `--i` stays with the cell).
+    pub phases: Vec<String>,
 }
 
 impl Home {
@@ -222,7 +249,35 @@ impl Home {
             motion_ms: 0.0,
             bar_hidden: false,
             live: HashMap::new(),
+            gone: None,
+            foot: Default::default(),
+            phases: Vec::new(),
         }
+    }
+
+    /// The place in the tremble of every tile of `apps`, in their order.
+    pub fn phases_of(&mut self, apps: &[App]) -> Vec<usize> {
+        apps.iter()
+            .map(|a| match self.phases.iter().position(|n| *n == a.name) {
+                Some(k) => k,
+                None => {
+                    self.phases.push(a.name.clone());
+                    self.phases.len() - 1
+                }
+            })
+            .collect()
+    }
+
+    /// Where every tile stands now, on the glass, by name.
+    pub fn rects(&self, apps: &[App]) -> HashMap<String, Rect> {
+        apps.iter()
+            .zip(&self.cells)
+            .map(|(a, c)| (a.name.clone(), c.rect(self.scroll)))
+            .collect()
+    }
+
+    pub fn cell(&self, i: usize) -> Option<Cell> {
+        self.cells.get(i).copied()
     }
 
     pub fn arrange(&mut self, apps: &[App]) {
@@ -230,33 +285,110 @@ impl Home {
         self.scroll = self.scroll.clamp(0.0, self.max_scroll());
     }
 
-    pub fn resize(&mut self, app: &App, i: usize) {
-        let c = self.cells[i];
-        self.layout.sizes.insert(
-            app.name.clone(),
-            match (c.width, c.height) {
-                (4, 2) => TileSize::Quarter,
-                (2, 1) => TileSize::Half,
-                _ => TileSize::Full,
-            },
-        );
+    /// The size the key in the corner of tile `i` steps it to: quarter, half, full and round
+    /// again (from the size it shows, os/shell.js).
+    pub fn next_size(&self, i: usize) -> TileSize {
+        match self.cells.get(i).map(|c| (c.width, c.height)) {
+            Some((4, 2)) => TileSize::Quarter,
+            Some((2, 1)) => TileSize::Half,
+            _ => TileSize::Full,
+        }
+    }
+
+    /// Round 24 (os/shell.js `resizeInPlace`): the tile `id` is given the size `next` and keeps
+    /// its place: its row, and its column unless it becomes the full width, which begins at the
+    /// left. Where a tile stands follows from the order alone, so the order is what changes:
+    /// first the others pushed straight down (or let straight up) in their own columns, read
+    /// row by row; then the tile alone moved to every other place in the order. The order that
+    /// leaves it nearest its place, and then moves the others least, is taken. Every tile is
+    /// given its present size, so none changes size because its place in the order changed.
+    /// `apps` is Home as it is (the suggestion, if there is one, last).
+    pub fn resize_in_place(&mut self, apps: &[App], id: &str, next: TileSize) {
+        let n = apps.len();
+        let now = pack(apps, &self.layout.sizes, false);
+        let Some(me_at) = apps.iter().position(|a| a.name == id) else { return };
+        let cur = now[me_at];
+        let mut sizes: HashMap<String, TileSize> = apps
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (a.name.clone(), size_of(a, i, n, &self.layout.sizes)))
+            .collect();
+        sizes.insert(id.to_string(), next);
+        let sug = apps.last().filter(|a| a.name.starts_with(crate::edit::SUGGEST));
+        let base: Vec<&App> = apps.iter().filter(|a| sug.is_none_or(|s| s.name != a.name)).collect();
+        let me = &apps[me_at];
+        let others: Vec<&App> = base.iter().copied().filter(|a| a.name != id).collect();
+        let want_c = if next == TileSize::Full { 0 } else { cur.column };
+        let mut best: Option<(f32, Vec<String>)> = None;
+        let mut weigh = |order: Vec<&App>, bias: f32| {
+            let names: Vec<String> = order.iter().map(|a| a.name.clone()).collect();
+            let mut list: Vec<App> = order.iter().map(|a| (*a).clone()).collect();
+            if let Some(s) = sug.filter(|s| s.name != id) {
+                list.push(s.clone());
+            }
+            let lay = pack(&list, &sizes, false);
+            let Some(t) = list.iter().position(|a| a.name == id) else { return };
+            let moved: f32 = list
+                .iter()
+                .enumerate()
+                .filter(|&(k, _)| k != t)
+                .filter_map(|(k, a)| {
+                    let o = now[apps.iter().position(|b| b.name == a.name)?];
+                    Some(lay[k].row.abs_diff(o.row) as f32 + 3.0 * lay[k].column.abs_diff(o.column) as f32)
+                })
+                .sum();
+            let cost = lay[t].row.abs_diff(cur.row) as f32 * 100.0 + lay[t].column.abs_diff(want_c) as f32 * 10.0 + moved * 0.1 + bias;
+            if best.as_ref().is_none_or(|(c, _)| cost < *c) {
+                best = Some((cost, names));
+            }
+        };
+        // first: the others pushed straight down, or let straight up, in their own columns
+        {
+            #[derive(Clone, Copy)]
+            struct Put { k: usize, r: usize, c: usize, w: usize, h: usize }
+            let hits = |a: &Put, b: &Put| a.c < b.c + b.w && b.c < a.c + a.w && a.r < b.r + b.h && b.r < a.r + a.h;
+            let (w, h) = next.modules();
+            let mut put = vec![Put { k: me_at, r: cur.row, c: want_c, w, h }];
+            let mut rest: Vec<usize> = (0..n).filter(|&k| k != me_at && sug.is_none_or(|s| s.name != apps[k].name)).collect();
+            rest.sort_by_key(|&k| (now[k].row, now[k].column));
+            for k in rest {
+                let (xw, xh) = sizes.get(&apps[k].name).map_or((now[k].width, now[k].height), |s| s.modules());
+                let mut p = Put { k, r: now[k].row, c: if xw == 4 { 0 } else { now[k].column }, w: xw, h: xh };
+                while put.iter().any(|o| hits(&p, o)) {
+                    p.r += 1;
+                }
+                put.push(p);
+            }
+            for _ in 0..6 {
+                let mut by: Vec<usize> = (0..put.len()).collect();
+                by.sort_by_key(|&j| (put[j].r, put[j].c));
+                for j in by {
+                    if put[j].k == me_at {
+                        continue;
+                    }
+                    while put[j].r > 0 && !put.iter().enumerate().any(|(o, other)| o != j && hits(&Put { r: put[j].r - 1, ..put[j] }, other)) {
+                        put[j].r -= 1;
+                    }
+                }
+            }
+            put.sort_by_key(|p| (p.r, p.c));
+            weigh(put.iter().map(|p| &apps[p.k]).filter(|a| base.iter().any(|b| b.name == a.name)).collect(), 0.0);
+        }
+        // then: the tile alone moved to every other place in the order (the others keep theirs)
+        let was = base.iter().position(|a| a.name == id).map_or(-1.0, |p| p as f32);
+        for at in 0..=others.len() {
+            let mut order = others.clone();
+            order.insert(at, me);
+            weigh(order, 0.01 + (at as f32 - was).abs() * 0.001);
+        }
+        if let Some((_, order)) = best {
+            self.layout.order = order;
+        }
+        self.layout.sizes = sizes;
     }
     pub fn size_key(&self, i: usize) -> Option<Rect> {
         let c = self.cells.get(i)?;
-        let r = c.rect(self.scroll);
-        let side = fp::px(space::S24);
-        let inset = fp::px(if c.height == 1 { space::S12 } else { space::S8 });
-        let top = if c.height == 1 {
-            r.y0 + (r.height() - side) / 2
-        } else {
-            r.y0 + inset
-        };
-        Some(Rect::new(
-            r.x1 - fp::px(space::S32 - space::S2) - inset,
-            top,
-            r.x1 - inset,
-            top + side,
-        ))
+        Some(key_rect(c.rect(self.scroll), *c))
     }
     pub fn over_remove_key(x: i32, y: i32) -> bool {
         let r = Self::done();
@@ -272,6 +404,14 @@ impl Home {
             size::CONTROL_MD,
         )
     }
+    /// Home's foot (Rounds 21 and 22): the tiles run to the bottom edge of the glass, with no
+    /// strip and no soft edge there; at the end the last row rests `safe-bottom + 16` above the
+    /// edge (os.css: the tiles' `safe-bottom + 8` and the display's 8 under them), 28 on the
+    /// handset.
+    pub fn foot() -> f32 {
+        device::HANDSET.safe_bottom + space::S8 + space::S8
+    }
+
     pub fn max_scroll(&self) -> f32 {
         let rows = self
             .cells
@@ -279,8 +419,7 @@ impl Home {
             .map(|t| t.row + t.height)
             .max()
             .unwrap_or(0);
-        (grid_y() + STEP * rows as f32 - layout::SEAM + device::HANDSET.safe_bottom
-            - device::HANDSET.height)
+        (grid_y() + STEP * rows as f32 - layout::SEAM + Self::foot() - device::HANDSET.height)
             .max(0.0)
     }
 
@@ -344,7 +483,8 @@ impl Home {
         }
         self.cells
             .iter()
-            .position(|t| t.rect(self.scroll).contains(x, y))
+            .enumerate()
+            .position(|(i, t)| t.rect(self.scroll).contains(x, y) && apps.get(i).is_none_or(|a| self.gone.as_deref() != Some(a.name.as_str())))
     }
 
     pub fn draw(
@@ -443,8 +583,11 @@ impl Home {
                 .filter(|i| Some(*i) != lifted)
                 .chain(lifted)
             {
-                let cell = &self.cells[i];
-                let app = &state.apps[i];
+                // (a tile going into the bin is drawn by the bin's own movement, not here)
+                if self.gone.as_deref() == Some(state.apps[i].name.as_str()) {
+                    continue;
+                }
+                let cell = self.cells[i];
                 let mut r = cell.rect(self.scroll);
                 if lifted == Some(i) {
                     let (_, x, y) = self.lifted.as_ref().unwrap();
@@ -454,109 +597,10 @@ impl Home {
                         (self.motion_ms + i as f64 * 37.0) / (if i % 2 == 0 { 140. } else { 160. });
                     r = r.offset(0, (phase * std::f64::consts::PI).sin().round() as i32);
                 }
-
                 if !r.touches(visible) {
                     continue;
                 }
-                let pressed = state.pressed == Some(i);
-                // the first tile may lead: the black of a strong key, with light print
-                let lead = i == 0 && look.is("tones", "lead") && !self.index;
-                let (fill, ink) = match (lead, pressed) {
-                    (true, false) => (boxes.strong, boxes.on_strong),
-                    (true, true) => (boxes.strong_pressed, boxes.on_strong),
-                    (false, false) => (boxes.key, boxes.ink_2),
-                    (false, true) => (boxes.key_pressed, boxes.ink_1),
-                };
-                fp::tile(
-                    canvas,
-                    if pressed {
-                        r.inset(fp::px(fp::tokens::press::TRAVEL))
-                    } else {
-                        r
-                    },
-                    fill,
-                );
-                let x = r.x0 as f32 / fp::SCALE;
-                let y = r.y0 as f32 / fp::SCALE;
-                let w = r.width() as f32 / fp::SCALE;
-                let h = r.height() as f32 / fp::SCALE;
-                let bar = cell.height == 1;
-                let style = if self.index {
-                    fp::t().readout_sm
-                } else if !bar && cell.width == 4 {
-                    fp::t().title
-                } else {
-                    fp::t().heading
-                };
-                let side = picture_side(cell);
-                // optical alignment: on a tile the picture meets the left and the bottom edge of
-                // the padding box by what is lit in it; in a row the right edge and the middle
-                let (pic_x, pic_y, hold) = if bar {
-                    (x + w - layout::PAD_LG - side, y + ((h - side) / 2.0).round(), (fp::Hold::End, fp::Hold::Centre))
-                } else {
-                    (x + layout::PAD_LG, y + h - layout::PAD_LG - side, (fp::Hold::Start, fp::Hold::End))
-                };
-                let label_top = if bar {
-                    y + (h - style.line) / 2.0
-                } else {
-                    y + layout::PAD_LG
-                };
-                let label_edge = if bar {
-                    fp::px(pic_x - layout::SEAM)
-                } else {
-                    r.x1 - fp::px(layout::PAD_LG)
-                };
-                canvas.set_clip(visible.intersect(Rect::new(r.x0, r.y0, label_edge, r.y1)));
-                self.fonts.label(
-                    canvas,
-                    style,
-                    crate::ui::display_label(app),
-                    x + layout::PAD_LG,
-                    label_top,
-                    ink,
-                );
-                canvas.set_clip(visible);
-                let running = state.running.contains(&app.path());
-                if running && !bar {
-                    let lamp = size::LAMP_MD / 2.0;
-                    canvas.circle(
-                        (x + w - layout::PAD_LG - lamp) * fp::SCALE,
-                        (y + layout::PAD_LG + layout::SEAM + lamp) * fp::SCALE,
-                        lamp * fp::SCALE,
-                        boxes.accent,
-                    );
-                }
-                let name = picture(&app.name);
-                let frame = fp::film_frame(name, self.motion_ms - 60.0 * i as f64, running);
-                if !(bar && self.editing && !self.index) {
-                    canvas.set_clip(visible.intersect(r));
-                    fp::picture(canvas, name, frame, pic_x, pic_y, side, hold, ink, self.live.get(&app.name));
-                    canvas.set_clip(visible);
-                }
-                if self.editing && self.lifted.is_none() && !self.index {
-                    // one quiet key on each tile: a small picture of Home's grid, the squares
-                    // this tile takes in the first ink
-                    let key = self.size_key(i).unwrap();
-                    fp::inner(canvas, key, ground.chassis);
-                    let cell = self.cells[i];
-                    for row in 0..2 {
-                        for col in 0..4 {
-                            let active = row < cell.height && col < cell.width;
-                            let ink = if active {
-                                ground.ink_1
-                            } else {
-                                violet::canvas::mix(
-                                    ground.chassis,
-                                    ground.line_strong,
-                                    (ground.line_strong >> 24) as f32 / 255.,
-                                )
-                            };
-                            let x = key.x0 as f32 / fp::SCALE + space::S4 + col as f32 * (space::S4 + space::S2);
-                            let y = key.y0 as f32 / fp::SCALE + (space::S24 - 2.0 * space::S4 - space::S2) / 2.0 + row as f32 * (space::S4 + space::S2);
-                            canvas.round_rect(fp::bounds(x, y, space::S4, space::S4), fp::SCALE, ink);
-                        }
-                    }
-                }
+                self.draw_tile(canvas, state, i, r, cell, visible, 1.0);
             }
         }
         canvas.set_clip(previous.intersect(clip));
@@ -604,7 +648,8 @@ impl Home {
             let field = field().offset(0, dy);
             let top = field.y0 as f32 / fp::SCALE;
             canvas.set_clip(previous.intersect(clip).intersect(Rect::new(0, if self.searching { fp::px(device::HANDSET.safe_top) } else { 0 }, violet::W as i32, violet::H as i32)));
-            fp::plate(canvas, field, boxes.key);
+            // the search field's own tone (round 23, key-field)
+            fp::plate(canvas, field, fp::parts::field_tone());
             let placeholder = self.query.is_empty();
             let dim = if self.editing { 0.35 } else { 1.0 };
             self.fonts.label(
@@ -613,11 +658,20 @@ impl Home {
                 if placeholder { "Search or ask" } else { &self.query },
                 layout::MARGIN + space::S16,
                 top + (size::CONTROL_MD - fp::t().label.line) / 2.0,
-                violet::mix(boxes.key, if placeholder { boxes.ink_4 } else { boxes.ink_1 }, dim),
+                // (round 24: the words that say what is searched are the third ink)
+                violet::mix(boxes.key, if placeholder { boxes.ink_3 } else { boxes.ink_1 }, dim),
             );
             if !placeholder {
-                // a quiet key that clears the field
-                fp::icon(canvas, "close", field.x1 as f32 / fp::SCALE - space::S12 - size::ICON_XS, top + (size::CONTROL_MD - size::ICON_XS) / 2.0, size::ICON_XS, boxes.ink_1);
+                // the key that clears the field, always in its box (round 24): a square of 32
+                // in the well's tone, 8 from the field's right, top and bottom edges; pressed,
+                // a step deeper
+                let key = fp::bounds(field.x1 as f32 / fp::SCALE - space::S8 - size::CONTROL_SM, top + space::S8, size::CONTROL_SM, size::CONTROL_SM);
+                // (a well on the field, which is a box: the boxes' well; os/input.js variant "well",
+                // pressed `line-strong`)
+                let well = fp::parts::well(true);
+                let deeper = violet::mix(fp::parts::field_tone(), ground.line_strong, (ground.line_strong >> 24) as f32 / 255.);
+                fp::plate(canvas, key, if state.pressed == Some(CLEAR) { deeper } else { well });
+                fp::icon(canvas, "close", key.x0 as f32 / fp::SCALE + (size::CONTROL_SM - size::ICON_XS) / 2.0, top + (size::CONTROL_MD - size::ICON_XS) / 2.0, size::ICON_XS, boxes.ink_1);
             }
             if self.searching {
                 let caret = layout::MARGIN + space::S16 + if placeholder { 0.0 } else { self.fonts.width(fp::t().label, &self.query) };
@@ -644,26 +698,198 @@ impl Home {
         canvas.set_clip(previous);
     }
 
-    /// Edit mode's key at the foot, over the tiles: "Done", or red "Remove" for as long as a
-    /// tile is carried (larger with the finger over it). It does not tremble.
-    pub fn draw_done(&self, canvas: &mut Canvas) {
-        let ground = &fp::look().ground;
-        let remove = self
-            .lifted
-            .as_ref()
-            .is_some_and(|(id, _, _)| !crate::edit::protected(id));
-        let caption = if remove { "Remove" } else { "Done" };
-        let key = Self::done();
-        let grown = if remove && self.over_remove { key.inset(-fp::px(size::CONTROL_MD * 0.06)) } else { key };
-        fp::plate(canvas, grown, if remove { ground.fault } else { ground.strong });
+    /// One tile, its box at `r` and its inside laid out for `cell` (a row or a tile, its type):
+    /// in its place, carried, or on its way to another place or size in edit mode (glide.rs),
+    /// where the box changes its real width and height and its name and picture stay in their
+    /// corners. `key_scale`: the size key's own size (it starts larger when it is touched).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_tile(&self, canvas: &mut Canvas, state: &State, i: usize, r: Rect, cell: Cell, visible: Rect, key_scale: f32) {
+        let look = fp::look();
+        let (ground, boxes) = (&look.ground, &look.boxes);
+        let app = &state.apps[i];
+        let pressed = state.pressed == Some(i);
+        // the first tile may lead: the black of a strong key, with light print
+        let lead = i == 0 && look.is("tones", "lead") && !self.index;
+        let (fill, ink) = match (lead, pressed) {
+            (true, false) => (boxes.strong, boxes.on_strong),
+            (true, true) => (boxes.strong_pressed, boxes.on_strong),
+            (false, false) => (boxes.key, boxes.ink_2),
+            (false, true) => (boxes.key_pressed, boxes.ink_1),
+        };
+        canvas.set_clip(visible);
+        fp::tile(
+            canvas,
+            if pressed {
+                r.inset(fp::px(fp::tokens::press::TRAVEL))
+            } else {
+                r
+            },
+            fill,
+        );
+        let x = r.x0 as f32 / fp::SCALE;
+        let y = r.y0 as f32 / fp::SCALE;
+        let w = r.width() as f32 / fp::SCALE;
+        let h = r.height() as f32 / fp::SCALE;
+        let bar = cell.height == 1;
+        let style = if self.index {
+            fp::t().readout_sm
+        } else if !bar && cell.width == 4 {
+            fp::t().title
+        } else {
+            fp::t().heading
+        };
+        let side = picture_side(&cell);
+        // optical alignment: on a tile the picture meets the left and the bottom edge of
+        // the padding box by what is lit in it; in a row the right edge and the middle
+        let (pic_x, pic_y, hold) = if bar {
+            (x + w - layout::PAD_LG - side, y + ((h - side) / 2.0).round(), (fp::Hold::End, fp::Hold::Centre))
+        } else {
+            (x + layout::PAD_LG, y + h - layout::PAD_LG - side, (fp::Hold::Start, fp::Hold::End))
+        };
+        let label_top = if bar {
+            y + (h - style.line) / 2.0
+        } else {
+            y + layout::PAD_LG
+        };
+        let label_edge = if bar {
+            fp::px(pic_x - layout::SEAM)
+        } else {
+            r.x1 - fp::px(layout::PAD_LG)
+        };
+        canvas.set_clip(visible.intersect(Rect::new(r.x0, r.y0, label_edge, r.y1)));
         self.fonts.label(
             canvas,
-            fp::t().label,
-            caption,
-            (WIDTH - self.fonts.width(fp::t().label, caption)) / 2.,
-            key.y0 as f32 / fp::SCALE + (size::CONTROL_MD - fp::t().label.line) / 2.,
-            if remove { ground.on_fault } else { ground.on_strong },
+            style,
+            crate::ui::display_label(app),
+            x + layout::PAD_LG,
+            label_top,
+            ink,
         );
+        canvas.set_clip(visible);
+        let running = state.running.contains(&app.path());
+        if running && !bar {
+            let lamp = size::LAMP_MD / 2.0;
+            canvas.circle(
+                (x + w - layout::PAD_LG - lamp) * fp::SCALE,
+                (y + layout::PAD_LG + layout::SEAM + lamp) * fp::SCALE,
+                lamp * fp::SCALE,
+                boxes.accent,
+            );
+        }
+        let name = picture(&app.name);
+        let frame = fp::film_frame(name, self.motion_ms - 60.0 * i as f64, running);
+        if !(bar && self.editing && !self.index) {
+            canvas.set_clip(visible.intersect(r));
+            fp::picture(canvas, name, frame, pic_x, pic_y, side, hold, ink, self.live.get(&app.name));
+            canvas.set_clip(visible);
+        }
+        if self.editing && !self.index {
+            // one quiet key on each tile: a small picture of Home's grid, the squares this
+            // tile takes in the first ink (shown while a tile is carried too, as the reference
+            // has it: home-edit-carry)
+            let key = key_rect(r, cell);
+            let (kx, ky) = (key.x0 as f32 / fp::SCALE, key.y0 as f32 / fp::SCALE);
+            let (cx, cy) = ((key.x0 + key.x1) as f32 / (2.0 * fp::SCALE), (key.y0 + key.y1) as f32 / (2.0 * fp::SCALE));
+            // about its middle, `key_scale` times its size
+            let at = |px: f32, py: f32| (cx + (px - cx) * key_scale, cy + (py - cy) * key_scale);
+            let (x0, y0) = at(kx, ky);
+            let (x1, y1) = at(key.x1 as f32 / fp::SCALE, key.y1 as f32 / fp::SCALE);
+            fp::inner(canvas, fp::bounds(x0, y0, x1 - x0, y1 - y0), ground.chassis);
+            for row in 0..2 {
+                for col in 0..4 {
+                    let active = row < cell.height && col < cell.width;
+                    let ink = if active {
+                        ground.ink_1
+                    } else {
+                        violet::canvas::mix(
+                            ground.chassis,
+                            ground.line_strong,
+                            (ground.line_strong >> 24) as f32 / 255.,
+                        )
+                    };
+                    let (sx, sy) = at(
+                        kx + space::S4 + col as f32 * (space::S4 + space::S2),
+                        ky + (space::S24 - 2.0 * space::S4 - space::S2) / 2.0 + row as f32 * (space::S4 + space::S2),
+                    );
+                    canvas.round_rect(fp::bounds(sx, sy, space::S4 * key_scale, space::S4 * key_scale), fp::SCALE, ink);
+                }
+            }
+        }
+    }
+
+    /// Does the key at the foot say Delete: a tile that can be taken off Home is carried, or
+    /// has just gone into the bin.
+    pub fn deleting(&self) -> bool {
+        self.lifted.as_ref().is_some_and(|(id, _, _)| !crate::edit::protected(id)) || self.foot.dropped()
+    }
+
+    /// The key at the foot as it stands now: its frame (logical x, y, width, height before it
+    /// grows), how far it has grown, its word and where the word and the bin begin.
+    fn foot_frame(&self, now: Instant) -> FootFrame {
+        let delete = self.deleting();
+        let word = if delete { edit_foot::CARRYING } else { edit_foot::REST };
+        let bin = self.foot.bin(now);
+        let bin_w = edit_foot::bin::COLS * edit_foot::bin::PITCH;
+        let content = (bin_w + space::S12) * bin + self.fonts.width(fp::t().label, word);
+        let base = Self::done();
+        let h = size::CONTROL_MD;
+        // .os-done: at least one module and a half wide, 32 of padding either side
+        let w = (1.5 * (STEP - layout::SEAM)).max(2.0 * space::S32 + content);
+        let x = (WIDTH - w) / 2.0;
+        let y = base.y0 as f32 / fp::SCALE;
+        let left = WIDTH / 2.0 - content / 2.0;
+        FootFrame { x, y, w, h, scale: 1.0 + (edit_foot::OVER - 1.0) * self.foot.grown(now), word, delete, bin, bin_left: left, word_left: left + (bin_w + space::S12) * bin }
+    }
+
+    /// Edit mode's key at the foot, over the tiles (interactions.editFoot): "Done"; red
+    /// "Delete" for as long as a tile is carried; with the tile over it it grows and a bin of
+    /// nine by nine dots comes in beside the word, its lid open; let go there and the lid
+    /// shuts on the tile. It does not tremble.
+    pub fn draw_done(&self, canvas: &mut Canvas) {
+        let ground = &fp::look().ground;
+        let now = Instant::now();
+        let f = self.foot_frame(now);
+        let (fill, ink) = if f.delete { (ground.fault, ground.on_fault) } else { (ground.strong, ground.on_strong) };
+        // everything about the key's middle, `scale` times its size (CSS `scale`)
+        let (cx, cy) = (f.x + f.w / 2.0, f.y + f.h / 2.0);
+        let k = f.scale;
+        let at = |px: f32, py: f32| (cx + (px - cx) * k, cy + (py - cy) * k);
+        let (x0, y0) = at(f.x, f.y);
+        fp::plate(canvas, fp::bounds(x0, y0, f.w * k, f.h * k), fill);
+        let label = fp::t().label;
+        let style = fp::Style { size: label.size * k, line: label.line * k, ..label };
+        let (wx, wy) = at(f.word_left, f.y + (f.h - label.line) / 2.0);
+        self.fonts.label(canvas, style, f.word, wx, wy, ink);
+        if f.bin > 0.0 {
+            let colour = violet::mix(fill, ink, f.bin);
+            let top = cy - edit_foot::bin::ROWS * edit_foot::bin::PITCH / 2.0;
+            let lid = (edit_foot::bin::LID_OPEN * self.foot.lid(now)).to_radians();
+            for (c, r, on_lid) in crate::foot::BIN {
+                let (mut px, mut py) = (f.bin_left + c * edit_foot::bin::PITCH + edit_foot::bin::DOT / 2.0, top + r * edit_foot::bin::PITCH + edit_foot::bin::DOT / 2.0);
+                if on_lid {
+                    // the lid turns about its left end (the middle of its first dot)
+                    let (ox, oy) = (f.bin_left + edit_foot::bin::DOT / 2.0, top + edit_foot::bin::PITCH + edit_foot::bin::DOT / 2.0);
+                    let (dx, dy) = (px - ox, py - oy);
+                    px = ox + dx * lid.cos() - dy * lid.sin();
+                    py = oy + dx * lid.sin() + dy * lid.cos();
+                }
+                let (sx, sy) = at(px, py);
+                canvas.circle(sx * fp::SCALE, sy * fp::SCALE, edit_foot::bin::DOT / 2.0 * k * fp::SCALE, colour);
+            }
+        }
+    }
+
+    /// Where the key at the foot can be drawn, at its largest (for a frame of the bin alone).
+    pub fn foot_area() -> Rect {
+        let key = Self::done();
+        let grow = fp::px(size::CONTROL_MD * (edit_foot::OVER - 1.0)) + 2;
+        Rect::new(0, key.y0 - grow, violet::W as i32, (key.y1 + grow).min(violet::H as i32))
+    }
+
+    /// The middle of the key at the foot (device pixels): where a tile goes into the bin.
+    pub fn foot_middle() -> (f32, f32) {
+        let key = Self::done();
+        ((key.x0 + key.x1) as f32 / 2.0, (key.y0 + key.y1) as f32 / 2.0)
     }
 
     fn ask(&self, count: usize) -> Rect {
@@ -727,6 +953,27 @@ impl Home {
     }
 }
 
+/// The key in a tile's corner that changes its size, for a tile whose box is `r`.
+pub fn key_rect(r: Rect, cell: Cell) -> Rect {
+    let side = fp::px(space::S24);
+    let inset = fp::px(if cell.height == 1 { space::S12 } else { space::S8 });
+    let top = if cell.height == 1 { r.y0 + (r.height() - side) / 2 } else { r.y0 + inset };
+    Rect::new(r.x1 - fp::px(space::S32 - space::S2) - inset, top, r.x1 - inset, top + side)
+}
+
+struct FootFrame {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    scale: f32,
+    word: &'static str,
+    delete: bool,
+    bin: f32,
+    bin_left: f32,
+    word_left: f32,
+}
+
 /// The picture on a tile: 32 in a row, 48 on a tile, and on the full-width tile 48 or 64
 /// by the setting `fullIcon`.
 fn picture_side(cell: &Cell) -> f32 {
@@ -766,8 +1013,89 @@ mod tests {
         assert_eq!(home.hit(&[], right, mid), Some(CLEAR));
         assert_eq!(home.hit(&[], left, mid), Some(SEARCH));
     }
+
+    #[test]
+    fn at_the_end_the_last_row_rests_twenty_eight_above_the_edge() {
+        assert_eq!(Home::foot(), 28.0);
+        let mut home = Home::new();
+        home.cells = (0..24).map(|i| Cell { column: (i % 2) * 2, row: i / 2, width: 2, height: 1 }).collect();
+        home.scroll = home.max_scroll();
+        assert!(home.scroll > 0.0, "twenty-four quarters overflow the glass");
+        let last = home.cells.iter().map(|c| c.rect(home.scroll).y1).max().unwrap();
+        assert_eq!(fp::px(device::HANDSET.height) - last, fp::px(28.0));
+    }
 }
 
+
+#[cfg(all(test, target_os = "macos"))]
+mod resize_tests {
+    use super::*;
+
+    fn apps(order: &[String]) -> Vec<App> {
+        let mut list: Vec<App> = "music recorder calculator compass notes maps chess health pixels store settings"
+            .split(' ')
+            .map(|n| App { name: n.into(), title: n.into() })
+            .collect();
+        list.sort_by_key(|a| order.iter().position(|n| *n == a.name).unwrap_or(usize::MAX));
+        list
+    }
+    fn cell(home: &Home, apps: &[App], name: &str) -> Cell {
+        home.cells[apps.iter().position(|a| a.name == name).unwrap()]
+    }
+
+    /// home-edit-resized (round 24): Compass made a half from a quarter keeps its place; the
+    /// tiles of the other column do not move; none crosses another.
+    #[test]
+    fn a_tile_given_another_size_keeps_its_place_and_the_other_column_stays() {
+        let mut home = Home::new();
+        home.layout = Default::default();
+        let list = apps(&[]);
+        home.arrange(&list);
+        let was: Vec<(String, Cell)> = list.iter().map(|a| (a.name.clone(), cell(&home, &list, &a.name))).collect();
+        let compass = cell(&home, &list, "compass");
+        assert_eq!((compass.width, compass.height), (2, 1));
+        let i = list.iter().position(|a| a.name == "compass").unwrap();
+        let next = home.next_size(i);
+        assert_eq!(next, TileSize::Half);
+        home.resize_in_place(&list, "compass", next);
+        let list = apps(&home.layout.order);
+        home.arrange(&list);
+        let now = cell(&home, &list, "compass");
+        assert_eq!((now.row, now.column, now.width, now.height), (compass.row, compass.column, 2, 2));
+        for (name, before) in &was {
+            let after = cell(&home, &list, name);
+            if before.column == 2 && before.row <= compass.row + 2 && name != "compass" {
+                assert_eq!((after.row, after.column), (before.row, before.column), "{name} is in the other column and stays");
+            }
+        }
+        // no two tiles share a module
+        let mut used = std::collections::HashSet::new();
+        for c in &home.cells {
+            for r in c.row..c.row + c.height {
+                for k in c.column..c.column + c.width {
+                    assert!(used.insert((r, k)), "two tiles in one place");
+                }
+            }
+        }
+        // and every tile was given its present size
+        assert_eq!(home.layout.sizes.len(), list.len());
+    }
+
+    #[test]
+    fn a_tile_made_full_begins_at_the_left_and_keeps_its_row() {
+        let mut home = Home::new();
+        home.layout = Default::default();
+        let list = apps(&[]);
+        home.arrange(&list);
+        let notes = cell(&home, &list, "notes");
+        assert_eq!(notes.column, 2);
+        home.resize_in_place(&list, "notes", TileSize::Full);
+        let list = apps(&home.layout.order);
+        home.arrange(&list);
+        let now = cell(&home, &list, "notes");
+        assert_eq!((now.row, now.column, now.width), (notes.row, 0, 4));
+    }
+}
 
 #[cfg(test)]
 mod phone_tests {

@@ -11,6 +11,7 @@
 //! slightest rows at the foot stay as sharp as they are in the reference.
 use super::interactions::soft_edge;
 use super::{px, SCALE};
+use crate::Color;
 
 /// The edge's height in device rows, and the rows under it its blur reads.
 pub fn rows() -> usize {
@@ -53,8 +54,24 @@ impl Soft {
     }
 
     /// Blur the top of the picture `src` (`w` wide, at least `rows() + PAD` rows) into `dst`'s
-    /// first `rows()` rows, the blur laid over by `amount` (0: a copy).
-    pub fn apply(&mut self, src: &[u32], dst: &mut [u32], w: usize, amount: f32) {
+    /// first `rows()` rows, the blur laid over by `amount` (0: a copy), and over it the ground's
+    /// tone `tint` as round 24 lays it (topEdge "frost"; None for blur alone).
+    pub fn apply(&mut self, src: &[u32], dst: &mut [u32], w: usize, amount: f32, tint: Option<Color>) {
+        self.blur(src, dst, w, amount);
+        let (Some(c), true) = (tint, amount > 0.0) else { return };
+        let rows = rows();
+        for y in 0..rows {
+            let a = amount.clamp(0.0, 1.0) * frost((y as f32 + 0.5) / rows as f32);
+            if a <= 0.0 {
+                continue;
+            }
+            for px in &mut dst[y * w..(y + 1) * w] {
+                *px = crate::mix(*px, c | 0xff00_0000, a);
+            }
+        }
+    }
+
+    fn blur(&mut self, src: &[u32], dst: &mut [u32], w: usize, amount: f32) {
         let rows = rows();
         let amount = amount.clamp(0.0, 1.0);
         if amount <= 0.0 {
@@ -152,6 +169,19 @@ impl Soft {
     }
 }
 
+/// How much of the ground's tone lies over the row at `t` of the edge's height (round 24,
+/// `softEdge.tint`: 0.88 at the top, 0.66 at 0.3, 0.24 at 0.62, nothing at the foot).
+pub fn frost(t: f32) -> f32 {
+    let stops = soft_edge::TINT;
+    for pair in stops.windows(2) {
+        let ([t0, a0], [t1, a1]) = (pair[0], pair[1]);
+        if t <= t1 {
+            return a0 + (a1 - a0) * ((t - t0) / (t1 - t0)).clamp(0.0, 1.0);
+        }
+    }
+    0.0
+}
+
 /// A box blur of radius `r` (in 256ths, a fraction at its ends) along a row, the row's ends
 /// held beyond it.
 fn across(src: &[u32], dst: &mut [u32], r: u32) {
@@ -211,8 +241,9 @@ mod tests {
 
     #[test]
     fn the_top_is_blurred_most_and_the_foot_hardly() {
-        assert!(sigma(0.0) > 26.0 && sigma(0.0) < 28.0, "all six layers at the top: {}", sigma(0.0));
-        assert!(sigma(0.5) > 4.5 && sigma(0.5) < 5.5, "{}", sigma(0.5));
+        // round 23: six layers up to a blur of 10 (it was 24): √170.25 at the top
+        assert!(sigma(0.0) > 12.5 && sigma(0.0) < 13.5, "all six layers at the top: {}", sigma(0.0));
+        assert!(sigma(0.5) > 4.0 && sigma(0.5) < 4.7, "{}", sigma(0.5));
         assert!(sigma(0.95) < 0.4);
         assert_eq!(sigma(1.0), 0.0);
         assert_eq!(amount(0.0), 0.0);
@@ -227,16 +258,17 @@ mod tests {
         // white columns 40 wide every 80 on black
         let src: Vec<u32> = (0..w * h).map(|k| if (k % w) / 40 % 2 == 0 { 0xffff_ffff } else { 0xff00_0000 }).collect();
         let mut dst = vec![0; w * rows()];
-        Soft::new().apply(&src, &mut dst, w, 1.0);
+        Soft::new().apply(&src, &mut dst, w, 1.0, None);
         let grey = |p: u32| (p & 0xff) as i32;
         // at the top the stripes are one grey
-        assert!((grey(dst[5 * w + 340]) - grey(dst[5 * w + 380])).abs() < 16, "{} {}", grey(dst[5 * w + 340]), grey(dst[5 * w + 380]));
+        // (round 23's blur leaves them out of focus, not dissolved: well inside 255 apart)
+        assert!((grey(dst[5 * w + 340]) - grey(dst[5 * w + 380])).abs() < 48, "{} {}", grey(dst[5 * w + 340]), grey(dst[5 * w + 380]));
         // at the foot they are as they were
         let foot = (rows() - 1) * w;
         assert!(grey(dst[foot + 20]) > 240 && grey(dst[foot + 60]) < 15);
         // nothing at all when the edge is not there
         let mut same = vec![0; w * rows()];
-        Soft::new().apply(&src, &mut same, w, 0.0);
+        Soft::new().apply(&src, &mut same, w, 0.0, None);
         assert_eq!(&same[..], &src[..w * rows()]);
     }
 }
@@ -255,7 +287,7 @@ mod bench {
         let mut soft = Soft::new();
         let t0 = std::time::Instant::now();
         for _ in 0..100 {
-            soft.apply(&src, &mut dst, w, 1.0);
+            soft.apply(&src, &mut dst, w, 1.0, Some(0xffe0_dfd8));
         }
         println!("the soft edge: {:.3} ms", t0.elapsed().as_secs_f64() * 1000.0 / 100.0);
     }

@@ -44,14 +44,17 @@ fn land_class(class: &str) -> Option<u8> {
     LAND.iter().position(|(name, _)| *name == class).map(|i| i as u8)
 }
 
-/// The rank of a road by Lastbook's class (OpenStreetMap's): 0 a path … 5 a motorway.
+/// The rank of a road by Lastbook's class (OpenStreetMap's): 0 a path … 5 a motorway. The
+/// table of the design's tools/map/lastbook.py (round 23): motorway, trunk 5 · primary 4 ·
+/// secondary, tertiary 3 · residential, unclassified, living street 2 · pedestrian, service 1 ·
+/// footway, path, track 0.
 pub fn road_rank(class: &str) -> u8 {
     match class {
-        "motorway" | "trunk" | "motorway_link" => 5,
-        "primary" | "primary_link" => 4,
-        "secondary" | "secondary_link" | "tertiary" => 3,
-        "residential" | "living_street" | "unclassified" => 2,
-        "service" | "track" => 1,
+        "motorway" | "trunk" => 5,
+        "motorway_link" | "trunk_link" | "primary" => 4,
+        "primary_link" | "secondary" | "secondary_link" | "tertiary" => 3,
+        "tertiary_link" | "residential" | "living_street" | "unclassified" => 2,
+        "service" | "pedestrian" => 1,
         _ => 0,
     }
 }
@@ -83,7 +86,8 @@ impl Ground {
                     }
                 }
                 "water" => ground.water.push(feature(0)),
-                "building" => ground.buildings.push(feature(0)),
+                // Lastbook's own sets call the layer "bldg" (HANDOFF round 23); the bundled one "building"
+                "building" | "bldg" => ground.buildings.push(feature(0)),
                 "road" | "roads" => ground.roads.push(feature(road_rank(&shape.class))),
                 "rail" | "railway" => ground.rail.push(feature(0)),
                 _ => ground.streams.push(feature(if shape.class == "river" { 2 } else { 1 })),

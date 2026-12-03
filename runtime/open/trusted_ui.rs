@@ -67,7 +67,12 @@ struct State {
     /// The prompt Display was asked to show (pid, capability bit).
     asked: Option<(u32, u32)>,
     /// What the last SYNC said, to send another when it changes.
-    told: [u32; 8],
+    told: [u32; 9],
+    /// The island's answer (os/agent.js `e`): set when the agent begins to speak, gone 2.6 s
+    /// after it has fallen silent.
+    answered: bool,
+    spoke: bool,
+    hush_at: u64,
     battery_checked: Option<u64>,
     battery_present: bool,
     synced_ns: u64,
@@ -91,7 +96,10 @@ fn st() -> &'static mut State {
             front: 0,
             front_owner: String::new(),
             asked: None,
-            told: [u32::MAX; 8],
+            told: [u32::MAX; 9],
+            answered: false,
+            spoke: false,
+            hush_at: 0,
             battery_checked: None,
             battery_present: false,
             synced_ns: 0,
@@ -387,7 +395,8 @@ impl Runtime {
         }
         let minute = (super::timesync::wall_ns(now) / 60_000_000_000 % 1440) as u32;
         let status = (1 << 31) | minute | ((self.wifi.linked() as u32) << 16) | ((st().battery_present as u32) << 17);
-        let told = [key[0], key[1], key[2], key[3], counts, flags, voice_word, status];
+        let island = self.island_word(now, v_flags & VOICE_ACTIVE != 0);
+        let told = [key[0], key[1], key[2], key[3], counts, flags, voice_word, status, island];
         let sync_period = if v_flags & VOICE_ACTIVE != 0 {
             if cfg!(any(moto_board, fogona_board)) { 80_000_000 } else { 40_000_000 }
         } else {
@@ -409,6 +418,8 @@ impl Runtime {
             m.arg = counts;
             put_title(&mut m, &title);
             m.data[24..28].copy_from_slice(&status.to_le_bytes());
+            // the island (round 22): its tone, then its version, the phase, answered
+            m.data[28..32].copy_from_slice(&island.to_be_bytes());
             // The app in front, which a pairing prompt is shown over (Display's rule).
             m.tail[..4].copy_from_slice(&st().front.to_le_bytes());
             m.tail[4] = v_flags;
@@ -514,11 +525,75 @@ impl Runtime {
             let left = events & EV_VOICE_LEFT != 0;
             self.dispatch_voice_action(now, if left { VoiceAction::ToggleStop } else { VoiceAction::ToggleMute }, "trusted ui");
         }
+        if events & (EV_AGENT_OPEN | EV_AGENT_AWAY) != 0 {
+            self.agent_pull(events, now);
+        }
+    }
+
+    /// The top strip pulled down (EV_AGENT_OPEN) or pushed up (EV_AGENT_AWAY) while the agent
+    /// is there (Faceplate 0.22: "the island is a sign, not the only handle").
+    fn agent_pull(&mut self, events: u32, now: u64) {
+        if !self.focused || covers() || !st().voice.active {
+            return;
+        }
+        if events & EV_AGENT_AWAY != 0 {
+            self.dispatch_voice_action(now, VoiceAction::ToggleStop, "top strip");
+        } else if events & EV_AGENT_OPEN != 0 {
+            let path = "/apps/agent";
+            if let Some(n) = (0..self.apps.len()).find(|&n| self.started_from(n, path)) {
+                if self.foreground != Some(n) {
+                    self.set_foreground(Some(n));
+                    self.refresh(n);
+                    self.lifecycle(n, super::abi::LIFECYCLE_FOCUS_GAINED);
+                }
+            } else if let Ok(n) = self.launch(path, &[], None) {
+                self.set_foreground(Some(n));
+            }
+            crate::log!("top strip: the agent's screen");
+        }
     }
 
     /// Start or end the live Agent voice call (used by Power double-press).
     pub fn toggle_agent_voice_call(&mut self, now: u64) -> &'static str {
         self.dispatch_voice_action(now, VoiceAction::ToggleStop, "power double")
+    }
+
+    /// The island in Display's band (Faceplate 0.22): its tone r, g, b and a byte of its
+    /// version (bits 3-5: 1 word, 2 tab, 3 hidden, 4 line; 0 none), whether the agent has
+    /// answered (bit 2) and its phase (bits 0-1: listening, thinking, speaking). The agent's
+    /// app says the version and the tone (`agent.isle`: "word|rrggbb|thinking", empty when its
+    /// form has no island) and its phase (`agent.ui`).
+    fn island_word(&mut self, now: u64, active: bool) -> u32 {
+        let isle = self.ephemeral_settings.get("agent.isle").cloned().unwrap_or_default();
+        let mut parts = isle.split('|');
+        let style: u32 = match parts.next().unwrap_or("") {
+            "word" => 1,
+            "tab" => 2,
+            "hidden" => 3,
+            "line" => 4,
+            _ => 0,
+        };
+        let tone = parts.next().and_then(|t| u32::from_str_radix(t, 16).ok()).unwrap_or(0x00d0_cfcd) & 0x00ff_ffff;
+        let thinking = parts.next() == Some("1");
+        let edged = parts.next() == Some("edge");
+        let speaking = self.ephemeral_settings.get("agent.ui").is_some_and(|u| u.split('|').nth(1) == Some("speaking"));
+        let s = st();
+        if !active {
+            s.answered = false;
+            s.spoke = false;
+        } else if speaking {
+            s.answered = true;
+            s.spoke = true;
+            s.hush_at = 0;
+        } else if s.spoke {
+            s.spoke = false;
+            s.hush_at = now + 2_600_000_000;
+        } else if s.hush_at != 0 && now >= s.hush_at {
+            s.answered = false;
+            s.hush_at = 0;
+        }
+        let phase: u32 = if speaking { 2 } else if thinking { 1 } else { 0 };
+        tone << 8 | (edged as u32) << 6 | style << 3 | (s.answered as u32) << 2 | phase
     }
 
     fn dispatch_voice_action(&mut self, now: u64, action: VoiceAction, source: &str) -> &'static str {

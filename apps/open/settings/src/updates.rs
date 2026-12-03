@@ -16,53 +16,20 @@
 //! without one says so.
 use std::sync::{Arc, Mutex};
 
-use violet::device::{TOUCH_DOWN, TOUCH_UP};
-use violet::{Canvas, Color, Fonts, Rect, HOME_BOX, W};
-
-// Swiss Editorial Light tokens
-#[allow(non_snake_case)]
-fn PAPER() -> Color {
-    violet::faceplate::g().chassis
-}
-#[allow(non_snake_case)]
-fn PAPER_RAISED() -> Color {
-    violet::faceplate::b().key
-}
-#[allow(non_snake_case)]
-fn PAPER_PRESSED() -> Color {
-    violet::faceplate::b().key_pressed
-}
-#[allow(non_snake_case)]
-fn CREAM() -> Color {
-    violet::faceplate::g().ink_1
-}
-#[allow(non_snake_case)]
-fn MUTED() -> Color {
-    violet::faceplate::g().ink_2
-}
-#[allow(non_snake_case)]
-fn VIOLET() -> Color {
-    violet::faceplate::g().accent
-}
-#[allow(non_snake_case)]
-fn GOOD() -> Color {
-    violet::faceplate::g().active
-}
-#[allow(non_snake_case)]
-fn ALERT() -> Color {
-    violet::faceplate::g().fault
-}
-
-fn slab(c: &mut Canvas, r: Rect, radius: f32, bg: Color) {
-    c.round_rect(r, radius, bg);
-}
+use violet::device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
+use violet::faceplate::{
+    self as fp,
+    parts::{self, Row, Tone, FULL},
+    tokens::{layout, space},
+    Typography,
+};
+use violet::{Canvas, Fonts};
 
 pub const URL: Option<&str> = option_env!("VIOLET_UPDATE_URL");
 const PIECE: usize = 64 << 10;
 const HASH_STEP: u32 = 2048;
 /// Settings' own file, which no other app can write or read (runtime/open/update.rs `staging`).
 const STAGING: &str = "/data/settings.ota-staging";
-pub const INSTALL: Rect = Rect::new(40, 900, W as i32 - 40, 1010);
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase {
@@ -177,13 +144,22 @@ pub struct App {
     phase: Arc<Mutex<Phase>>,
     /// The running system's version, once the supervisor has said.
     system: Option<u32>,
+    /// Which slot runs ("Running from slot A", or that there is no second one), and whether
+    /// it is still on trial.
     slot: String,
+    trial: bool,
     pressed: bool,
+    back: bool,
+    fonts: Typography,
 }
 
 impl App {
     pub fn new() -> App {
-        App { exit: false, phase: Arc::new(Mutex::new(Phase::Idle)), system: None, slot: String::new(), pressed: false }
+        App { exit: false, phase: Arc::new(Mutex::new(Phase::Idle)), system: None, slot: String::new(), trial: false, pressed: false, back: false, fonts: Typography::load() }
+    }
+    /// An update is staged: the next start runs it.
+    pub fn ready(&self) -> bool {
+        matches!(self.phase(), Phase::Ready(_))
     }
     fn phase(&self) -> Phase {
         self.phase.lock().unwrap().clone()
@@ -198,10 +174,10 @@ impl App {
         let fields = violet::fields(&info);
         self.slot = match (fields.get("slot").map(String::as_str), fields.get("running")) {
             (Some("0") | None, _) => "No second system slot on this phone".into(),
-            (_, Some(r)) if fields.get("trial").map(String::as_str) == Some("1") => format!("Running from slot {}, still on trial", r.to_uppercase()),
             (_, Some(r)) => format!("Running from slot {}", r.to_uppercase()),
             _ => String::new(),
         };
+        self.trial = fields.get("trial").map(String::as_str) == Some("1");
         // A check with no update staged still says which version runs.
         self.system = field(&violet::sys("update check"), "system");
         println!("settings: updates, system={:?} {}", self.system, self.slot);
@@ -237,76 +213,125 @@ impl App {
             }
         });
     }
+    /// The page from its top: the list, the progress and its line, the note, and the key
+    /// the page is for at the end of its body (handset.js `updates`). Logical pixels: the
+    /// tops of the list, the progress, the line, the note and the key.
+    fn plan(&self, phase: &Phase) -> (f32, Option<f32>, f32, f32, Option<f32>) {
+        let f = &self.fonts;
+        let gap = layout::STACK_LG;
+        let mut y = parts::title_top(true) + fp::t().readout_md.line + layout::STACK_MD;
+        let list = y + parts::caption_style().line + layout::STACK_SM;
+        y = list + parts::list_height(f, &self.rows(), FULL) + gap;
+        let bar = matches!(phase, Phase::Checking | Phase::Downloading { .. } | Phase::Verifying { .. } | Phase::Ready(_)).then_some(y);
+        if bar.is_some() {
+            y += BAR + layout::STACK_MD;
+        }
+        let line = y;
+        y += parts::wrap(f, fp::t().label, &line_of(phase).0, FULL - 2.0 * layout::PAD).len() as f32 * fp::t().label.line + gap;
+        let note = y;
+        y += parts::note_height(f, NOTE, FULL) + gap;
+        let key = (URL.is_some() && !matches!(phase, Phase::Ready(_))).then_some(y);
+        (list, bar, line, note, key)
+    }
+
+    fn rows(&self) -> Vec<Row> {
+        let version = Row::new("VioletOS").value(self.system.map_or(String::new(), |v| format!("version {v}")));
+        let slot = if self.trial { Row::new(self.slot.clone()).caption("still on trial") } else { Row::new(self.slot.clone()) };
+        if self.slot.is_empty() { vec![version] } else { vec![version, slot] }
+    }
+
+    fn on_key(&self, x: f32, y: f32) -> bool {
+        let Some(top) = self.plan(&self.phase()).4 else { return false };
+        (layout::MARGIN..layout::MARGIN + FULL).contains(&x) && y >= top && y < top + fp::look().key
+    }
+
     pub fn touch(&mut self, kind: u16, x: i32, y: i32) {
+        let (x, y) = (x as f32 / fp::SCALE, y as f32 / fp::SCALE);
         match kind {
-            TOUCH_DOWN => self.pressed = INSTALL.contains(x, y),
+            TOUCH_DOWN => {
+                self.pressed = self.on_key(x, y) && !self.busy();
+                self.back = parts::back_hit(x, y);
+            }
+            TOUCH_MOVE => {
+                self.pressed &= self.on_key(x, y);
+                self.back &= parts::back_hit(x, y);
+            }
             TOUCH_UP => {
-                if HOME_BOX.contains(x, y) && !self.busy() {
+                if self.back && parts::back_hit(x, y) && !self.busy() {
                     self.exit = true;
-                } else if self.pressed && INSTALL.contains(x, y) {
+                } else if self.pressed && self.on_key(x, y) {
                     self.start();
                 }
                 self.pressed = false;
+                self.back = false;
             }
             _ => {}
         }
     }
-    pub fn draw(&self, c: &mut Canvas, f: &Fonts) {
-        draw(c, f, &self.phase(), self.system, &self.slot, self.pressed);
+
+    pub fn draw(&self, c: &mut Canvas, _old: &Fonts) {
+        let f = &self.fonts;
+        let phase = self.phase();
+        parts::ground(c);
+        parts::back(c, self.back);
+        parts::title(c, f, "Updates", true);
+        let x = layout::MARGIN;
+        let (list, bar, line, note, key) = self.plan(&phase);
+        parts::note(c, f, "This system", x, list - parts::caption_style().line - layout::STACK_SM, FULL);
+        parts::list(c, f, x, list, FULL, &self.rows(), None);
+        let g = fp::g();
+        if let Some(y) = bar {
+            // fp-progress lg: level while it downloads (to 80) and verifies (80 to 100), full and
+            // active when ready
+            let (share, tone) = match &phase {
+                Phase::Downloading { done, total } => (*done as f32 / (*total).max(1) as f32 * 0.8, fp::b().level),
+                Phase::Verifying { done, total } => (0.8 + *done as f32 / (*total).max(1) as f32 * 0.2, fp::b().level),
+                Phase::Ready(_) => (1.0, fp::b().active),
+                _ => (0.0, fp::b().level),
+            };
+            let (bx, w) = (x + layout::PAD, FULL - 2.0 * layout::PAD);
+            let trough = fp::bounds(bx, y, w, BAR);
+            fp::inner(c, trough, parts::well(false));
+            let clip = c.clip();
+            c.set_clip(clip.intersect(fp::bounds(bx, y, w * share.clamp(0.0, 1.0), BAR)));
+            fp::inner(c, trough, tone);
+            c.set_clip(clip);
+        }
+        let (words, fault) = line_of(&phase);
+        for (i, l) in parts::wrap(f, fp::t().label, &words, FULL - 2.0 * layout::PAD).iter().enumerate() {
+            f.label(c, fp::t().label, l, x + layout::PAD, line + i as f32 * fp::t().label.line, if fault { g.fault } else { g.ink_2 });
+        }
+        parts::note(c, f, NOTE, x, note, FULL);
+        if let Some(y) = key {
+            let h = fp::look().key;
+            if self.busy() {
+                // loading: the key keeps its tone and shows only the spinner
+                parts::key(c, f, x, y, FULL, h, "", None, Tone::Strong, false);
+                let b = fp::b();
+                super::faceplate::spinner(c, x + FULL / 2.0, y + h / 2.0, fp::tokens::size::ICON_MD, b.on_strong, b.strong);
+            } else {
+                parts::large_key(c, f, (x, y, FULL, h), "Download and install", "download", Tone::Strong, self.pressed);
+            }
+        }
+        fp::home_indicator(c);
     }
 }
 
-pub fn draw(c: &mut Canvas, f: &Fonts, phase: &Phase, system: Option<u32>, slot: &str, pressed: bool) {
-    c.fill(c.bounds(), PAPER());
-    f.bold(24.0).draw(c, "< Settings", 34, 130, CREAM());
+/// fp-progress size lg: 12 high (handoff/screens/updates-downloading.json).
+const BAR: f32 = space::S12;
+const NOTE: &str = "The new system starts as a trial. It is kept once it has run without trouble; if it does not start properly, the phone goes back to this one by itself.";
 
-    f.bold(48.0).draw(c, "Updates", 34, 204, CREAM());
-    let card = Rect::new(40, 230, W as i32 - 40, 420);
-    slab(c, card, 30.0, PAPER_RAISED());
-    f.medium(23.0).draw(c, "THIS SYSTEM", 80, 284, MUTED());
-    let version = system.map_or("VioletOS".to_string(), |v| format!("VioletOS, version {v}"));
-    f.medium(34.0).draw(c, &version, 80, 336, CREAM());
-    f.regular(26.0).draw(c, slot, 80, 382, MUTED());
-    let (line, tint) = match phase {
-        Phase::Idle if URL.is_none() => ("This build has no update server".to_string(), MUTED()),
-        Phase::Idle => ("Updates come signed by VioletOS's own key".to_string(), MUTED()),
-        Phase::Checking => ("Checking the update…".to_string(), CREAM()),
-        Phase::Downloading { done, total } => (format!("Downloading… {}%", done * 100 / (*total).max(1)), CREAM()),
-        Phase::Verifying { done, total } => (format!("Verifying… {}%", u64::from(*done) * 100 / u64::from(*total).max(1)), CREAM()),
-        Phase::Ready(v) => (format!("Version {v} is ready. Restart the phone to start it."), GOOD()),
-        Phase::Failed(e) => (e.clone(), ALERT()),
-    };
-    let face = f.regular(28.0);
-    face.draw(c, &face.fit(&line, W as i32 - 88), 44, 500, tint);
-    let fraction = match phase {
-        Phase::Downloading { done, total } => Some(*done as f32 / (*total).max(1) as f32 * 0.8),
-        Phase::Verifying { done, total } => Some(0.8 + *done as f32 / (*total).max(1) as f32 * 0.2),
-        _ => None,
-    };
-    if let Some(p) = fraction {
-        let bar = Rect::new(44, 560, W as i32 - 44, 584);
-        c.round_rect(bar, 12.0, PAPER_RAISED());
-        c.round_rect(Rect::new(bar.x0, bar.y0, bar.x0 + ((bar.width() as f32) * p.clamp(0.0, 1.0)) as i32, bar.y1), 12.0, VIOLET());
-    }
-    let note = "The new system starts as a trial. It is kept once it has run without trouble; if it doesn't start properly, the phone goes back to this one by itself.";
-    let small = f.regular(25.0);
-    let mut y = 640;
-    let mut text = String::new();
-    for word in note.split_whitespace() {
-        let next = if text.is_empty() { word.to_string() } else { format!("{text} {word}") };
-        if small.width(&next) > W as i32 - 88 && !text.is_empty() {
-            small.draw(c, &text, 44, y, MUTED());
-            y += 36;
-            text = word.to_string();
-        } else {
-            text = next;
-        }
-    }
-    small.draw(c, &text, 44, y, MUTED());
-    if URL.is_some() && !matches!(phase, Phase::Ready(_)) {
-        let busy = matches!(phase, Phase::Checking | Phase::Downloading { .. } | Phase::Verifying { .. });
-        let bg = if pressed { PAPER_PRESSED() } else if busy { PAPER_RAISED() } else { VIOLET() };
-        violet::button(c, &f.medium(34.0), INSTALL, "Download and install", bg, if busy { MUTED() } else { PAPER() });
+/// The line under the progress, and whether it reports a fault.
+fn line_of(phase: &Phase) -> (String, bool) {
+    match phase {
+        Phase::Idle if URL.is_none() => ("This build has no update server".into(), false),
+        Phase::Idle => ("Updates come signed by the system\u{2019}s own key".into(), false),
+        Phase::Checking => ("Checking the update\u{2026}".into(), false),
+        Phase::Downloading { done, total } => (format!("Downloading\u{2026} {}%", done * 100 / (*total).max(1)), false),
+        Phase::Verifying { done, total } => (format!("Verifying\u{2026} {}%", u64::from(*done) * 100 / u64::from(*total).max(1)), false),
+        // (the phone has no restart and is to have none: it is powered off and on)
+        Phase::Ready(v) => (format!("Version {v} is ready. Power the phone off and on to start it."), false),
+        Phase::Failed(e) => (e.clone(), true),
     }
 }
 
@@ -434,9 +459,13 @@ mod tests {
         let Ok(dir) = std::env::var("SETTINGS_PREVIEW") else { return };
         let fonts = Fonts::load();
         let mut c = Canvas::new(violet::W, violet::H);
+        let mut app = App::new();
+        app.system = Some(2);
+        app.slot = "Running from slot A".into();
         for (name, phase) in [("updates", Phase::Idle), ("updates-progress", Phase::Downloading { done: 6 << 20, total: 20 << 20 }),
                               ("updates-ready", Phase::Ready(3))] {
-            draw(&mut c, &fonts, &phase, Some(2), "Running from slot A", false);
+            *app.phase.lock().unwrap() = phase;
+            app.draw(&mut c, &fonts);
             let bytes: Vec<u8> = c.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
             std::fs::write(format!("{dir}/{name}.rgba"), bytes).unwrap();
         }

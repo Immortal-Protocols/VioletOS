@@ -27,9 +27,22 @@ const TRAVEL: f32 = H as f32 * 0.7;
 // The Home edge sets a 4 logical-pixel slop in os/shell.js.
 const SLOP: i32 = (4.0 * tokens::device::HANDSET.scale) as i32;
 const PRECISION: f32 = 0.0015;
-/// A flick upward faster than this (heights of TRAVEL a second, about 450 device px a
-/// second) closes the application whatever its length.
-const FLICK: f32 = 0.4;
+/// A flick upward faster than this (device px a second) closes the application whatever its
+/// length.
+const FLICK: f32 = 280.0;
+/// Risen this far (64 logical px, a twelfth of the screen) the app closes when the finger lets
+/// go, unless it is on its way back down: a swipe that slows before it lifts, as a thumb's
+/// does, was read as a drag that changed its mind ("the swipe up doesn't work", 3 December;
+/// a 140 px swipe in 300 ms went back).
+const FAR: f32 = 64.0 * tokens::device::HANDSET.scale;
+/// Coming back down faster than this at the release (device px a second): the finger changed
+/// its mind.
+const RETURNING: f32 = 170.0;
+/// How far a throw is carried on (s): a scroll's deceleration, 0.998 a ms, carries a speed
+/// v a further v · 0.998 / (1000 · 0.002) (iOS, WWDC 2018 "Designing Fluid Interfaces").
+const CARRY: f32 = 0.499;
+/// The part of the finger's path its speed at the release is read from (ns).
+const RECENT: u64 = 50_000_000;
 const ONE_TILE_ROW: i32 = (((tokens::device::HANDSET.width - 2.0 * layout::MARGIN + layout::SEAM)
     / layout::COLS_COMPACT
     - layout::SEAM)
@@ -69,6 +82,46 @@ impl Tile {
             h: 160,
         }
     }
+    /// Where the app's foot is at `p` (device rows): the edge the finger holds.
+    pub fn foot_at(self, p: f32) -> f32 {
+        let lerp = |a: f32, b: f32| a + (b - a) * p;
+        let scale = lerp(self.w as f32 / W as f32, 1.0);
+        let visible = lerp(self.h as f32 * W as f32 / self.w as f32, H as f32).min(H as f32);
+        lerp(self.y as f32, 0.0) + visible * scale
+    }
+
+    /// The `p` at which the app's foot has risen `rise` rows from the bottom of the glass: the
+    /// app follows the finger one to one (it ran ahead of the finger, or fell behind it, by
+    /// as much as the tile was low or high on Home). Below the glass's foot it gives way, a
+    /// quarter as much.
+    pub fn p_for_rise(self, rise: f32) -> f32 {
+        if rise <= 0.0 {
+            return (1.0 - rise / H as f32 * 0.25).min(1.04);
+        }
+        let want = H as f32 - rise;
+        let (mut lo, mut hi) = (0.0f32, 1.0f32);
+        if self.foot_at(lo) >= want {
+            return 0.02;
+        }
+        for _ in 0..24 {
+            let mid = (lo + hi) / 2.0;
+            if self.foot_at(mid) < want {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        ((lo + hi) / 2.0).max(0.02)
+    }
+
+    /// How far the app's foot has risen at `p`.
+    pub fn rise_at(self, p: f32) -> f32 {
+        if p > 1.0 {
+            return -(p - 1.0) * H as f32 * 4.0;
+        }
+        H as f32 - self.foot_at(p)
+    }
+
     pub fn at(self, p: f32) -> Self {
         let lerp = |a: f32, b: f32| a + (b - a) * p;
         let scale = lerp(self.w as f32 / W as f32, 1.0);
@@ -147,13 +200,17 @@ impl Contact {
         }
     }
 
+    /// The finger's speed as it lets go, device px a second (down is positive): over its last
+    /// 50 ms (over the whole 100 ms window a finger that had turned back down still read as a
+    /// flick up, and closed the app it meant to keep).
     fn velocity(&self) -> f32 {
-        let (y, t) = self.samples[0];
         let (last_y, last_t) = self.samples[self.count - 1];
+        let from = (0..self.count).find(|&k| last_t.saturating_sub(self.samples[k].1) <= RECENT).unwrap_or(0).min(self.count.saturating_sub(2));
+        let (y, t) = self.samples[from];
         if last_t <= t {
             return 0.0;
         }
-        (last_y - y) as f32 * 1e9 / (last_t - t) as f32 / TRAVEL
+        (last_y - y) as f32 * 1e9 / (last_t - t) as f32
     }
 }
 
@@ -280,7 +337,10 @@ impl Motion {
             };
         }
         if let Drag::Vertical { initial, slop } = contact.drag {
-            let p = (initial + (dy - slop) as f32 / TRAVEL).clamp(0.02, 1.04);
+            // the app's foot under the finger: where it was when the finger took it, and as far
+            // again as the finger has risen since
+            let rise = self.tile.rise_at(initial) - (dy - slop) as f32;
+            let p = self.tile.p_for_rise(rise).clamp(0.02, 1.04);
             self.dirty |= p != self.p;
             self.p = p;
         }
@@ -295,16 +355,20 @@ impl Motion {
         }
         contact.add(contact.last.1, now);
         self.initial = self.p;
-        self.initial_velocity = contact.velocity();
-        // Where the throw would end with the normal deceleration of a scroll (0.998 a ms, as
-        // iOS projects a gesture: WWDC 2018 "Designing Fluid Interfaces"), and a flick upward
-        // closes whatever its length: a swipe the finger meant was too often read as a small
-        // drag that went back (the fast deceleration, 0.99, made a 600 px/s flick a few px).
-        let d = gesture::DECELERATION;
-        let projected = self.p + self.initial_velocity * d / (1000.0 * (1.0 - d));
-        let flick = self.initial_velocity < -FLICK && self.p < 0.985;
-        self.goal = if projected < 0.6 || flick { 0.0 } else { 1.0 };
-        self.thrown = self.goal == 1.0 || self.initial_velocity.abs() > 0.5;
+        // the finger's speed as the app's: rows a second turned into p a second where it is
+        let speed = contact.velocity();
+        let rise = self.tile.rise_at(self.p);
+        let per_row = self.tile.p_for_rise(rise + 1.0) - self.tile.p_for_rise(rise);
+        self.initial_velocity = -speed * per_row;
+        // Where the throw would end with the deceleration of a scroll, a flick upward, or a
+        // rise of a tenth of the screen: it closes, unless the finger is coming back down
+        let projected = self.tile.p_for_rise(rise - speed * CARRY);
+        let flick = speed < -FLICK && self.p < 0.985;
+        let returning = speed > RETURNING;
+        let far = rise >= FAR;
+        let _ = gesture::DECELERATION;
+        self.goal = if !returning && (far || flick || projected < 0.8) { 0.0 } else { 1.0 };
+        self.thrown = self.goal == 1.0 || speed.abs() > 0.5 * TRAVEL;
         self.elapsed = 0.0;
         self.stepped = now;
         self.dirty = true;
@@ -379,23 +443,18 @@ mod tests {
         m.moved(359, 1584, 1_000_000);
         assert_eq!(m.p, 1.0);
         m.moved(359, 1580, 2_000_000);
-        assert!((m.p - (1.0 - 2.0 / TRAVEL)).abs() < 1e-6);
+        // the app's foot is under the finger: 2 rows past the slop
+        assert!((m.tile.rise_at(m.p) - 2.0).abs() < 0.05, "rise {}", m.tile.rise_at(m.p));
         m.moved(359, 1460, 16_000_000);
+        assert!((m.tile.rise_at(m.p) - 122.0).abs() < 0.05);
         m.release(18_000_000);
         assert_eq!(m.goal, 0.0);
-        // the closing spring, response 0.42 and damping 0.82, from 1 - 122/1120 at the finger's
-        // -130 px in 18 ms: it lands a hundredth past the tile and settles
-        for (ms, expected) in [
-            (16, 0.784164),
-            (64, 0.471273),
-            (125, 0.191389),
-            (188, 0.048662),
-        ] {
-            m.advance(18_000_000 + ms * 1_000_000);
-            assert!((m.p - expected).abs() < 0.0003, "t={ms}, p={}", m.p);
-        }
-        for i in 12..90 {
+        // it goes on at the finger's speed and lands in the tile
+        let mut last = m.p;
+        for i in 1..90 {
             m.advance(18_000_000 + i * 16_666_667);
+            assert!(m.p <= last + 0.02, "no swing back up: {} after {}", m.p, last);
+            last = m.p;
         }
         assert_eq!(m.p, 0.0);
     }
@@ -420,7 +479,7 @@ mod tests {
         assert!(m.dragging());
         assert_eq!(m.p, 1.0);
         m.moved(365, 1571, 14_000_000);
-        assert!((m.p - (1.0 - 3.0 / TRAVEL)).abs() < 1e-6);
+        assert!((m.tile.rise_at(m.p) - 3.0).abs() < 0.05);
     }
 
     #[test]
@@ -490,6 +549,43 @@ mod tests {
         }
         m.release(1_000_000_000);
         assert_eq!(m.goal, 1.0, "a slow short drag goes back");
+    }
+    #[test]
+    fn the_app_follows_the_finger_one_to_one_wherever_its_tile_is() {
+        for tile in [Tile { x: 24, y: 160, w: 672, h: 330 }, Tile { x: 368, y: 1300, w: 328, h: 160 }, Tile::fallback()] {
+            let mut m = Motion::opened(1, tile, 0);
+            m.grab(360, 1590, 0);
+            m.moved(360, 1582, 8_000_000);
+            for (k, y) in [1500, 1300, 1000, 700].iter().enumerate() {
+                m.moved(360, *y, 16_000_000 * (k as u64 + 2));
+                let rise = m.tile.rise_at(m.p);
+                let want = (1582 - y) as f32;
+                // a tile high on Home: its foot reaches where the finger is; one low on Home is
+                // reached once the app is that small
+                assert!((rise - want).abs() < 0.5 || m.p <= 0.0201, "tile {:?}: rise {rise} for {want}", (tile.y, tile.h));
+            }
+        }
+    }
+    #[test]
+    fn a_thumbs_swipe_that_slows_before_it_lifts_closes() {
+        // 140 logical px in 300 ms, easing out to a stop: closes
+        let mut m = opened();
+        m.grab(360, 1590, 0);
+        for k in 1..=37u64 {
+            let f = k as f32 / 37.0;
+            let f = 1.0 - (1.0 - f) * (1.0 - f);
+            m.moved(360, 1590 - (280.0 * f) as i32, k * 8_000_000);
+        }
+        m.release(380_000_000);
+        assert_eq!(m.goal, 0.0);
+        // up, then back down on the way out: stays
+        let mut m = opened();
+        m.grab(360, 1590, 0);
+        for (k, y) in [1560, 1480, 1400, 1380, 1420, 1470].iter().enumerate() {
+            m.moved(360, *y, 16_000_000 * (k as u64 + 1));
+        }
+        m.release(110_000_000);
+        assert_eq!(m.goal, 1.0);
     }
     #[test]
     fn a_swipe_can_begin_34_points_above_the_bottom() {

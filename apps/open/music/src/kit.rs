@@ -183,14 +183,17 @@ pub fn bar(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, share: f32, 
 
 /// A pane that arrives over a screen (os/pane.js): from the right when it goes deeper, from
 /// the bottom when it is a task. `shown` is the screen as it stood, `pane` the one arriving
-/// or leaving, `offset` how far the pane still is from its place, in device pixels.
+/// or leaving, `offset` how far the pane still is from its place, in device pixels. What lies
+/// under a page from the right gives way by 0.3 of the page's travel, one movement with it
+/// (HANDOFF Round 21, `interactions.push`).
 pub fn slide(cv: &mut Canvas, under: &[Color], pane: &[Color], offset: i32, from_right: bool) {
     let (w, h) = (cv.w, cv.h);
     if from_right {
         let off = offset.clamp(0, w as i32) as usize;
+        let give = ((w - off) as f32 * 0.3).round() as usize;
         for y in 0..h {
             let row = y * w;
-            cv.px[row..row + off].copy_from_slice(&under[row..row + off]);
+            cv.px[row..row + off].copy_from_slice(&under[row + give..row + give + off]);
             cv.px[row + off..row + w].copy_from_slice(&pane[row..row + w - off]);
         }
     } else {

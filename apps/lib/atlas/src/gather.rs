@@ -267,10 +267,10 @@ mod tests {
     }
 
     /// The places of the bundled map set, on the ground about the reference's home.
-    pub(crate) fn kronberg() -> Vec<Spot> {
+    pub(crate) fn berlin() -> Vec<Spot> {
         use violet::location::Point;
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/maps/kronberg.vmap");
-        let home = Point { lat: 50.1802, lon: 8.5088 };
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/maps/berlin.vmap");
+        let home = Point { lat: 52.52, lon: 13.405 };
         let places = crate::world::Atlas::open(std::path::Path::new(path)).unwrap().places(home, 30_000.0).unwrap();
         places
             .iter()
@@ -346,7 +346,7 @@ mod tests {
 
     #[test]
     fn the_order_is_by_identifier_not_by_how_the_places_are_given() {
-        let spots = kronberg();
+        let spots = berlin();
         assert!(spots.len() > 100);
         let mut turned = spots.clone();
         turned.reverse();
@@ -364,7 +364,7 @@ mod tests {
         assert_eq!(names(&spots, &found), vec![vec!["a", "c"], vec!["b"]]);
         assert!(found[1].own && !found[0].own);
         // in the real town, at every step, the chosen place is alone and no one joins it
-        let spots = kronberg();
+        let spots = berlin();
         let chosen = spots[spots.len() / 2].id.clone();
         for level in -8..=4 {
             let found = groups(&spots, Some(&chosen), level);
@@ -377,7 +377,7 @@ mod tests {
 
     #[test]
     fn every_place_is_in_exactly_one_group_at_every_step() {
-        let spots = kronberg();
+        let spots = berlin();
         for level in -8..=4 {
             let found = groups(&spots, None, level);
             let mut seen = vec![0; spots.len()];
@@ -396,7 +396,7 @@ mod tests {
     #[test]
     fn discs_never_overlap() {
         // Markers show from z 0.03; the map goes as near as 3.2: the steps −11 to 3.
-        let spots = kronberg();
+        let spots = berlin();
         for level in -11..=3 {
             let found = groups(&spots, None, level);
             // the farthest view at which this step is still held: there the discs are closest
@@ -415,7 +415,7 @@ mod tests {
 
     #[test]
     fn moving_the_map_never_changes_the_groups_and_they_are_worked_out_once_per_step() {
-        let spots = kronberg();
+        let spots = berlin();
         let mut gathering = Gathering::default();
         assert!(gathering.decide(0.24, 0, None, &spots));
         let before = gathering.groups().to_vec();

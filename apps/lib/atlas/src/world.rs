@@ -75,6 +75,8 @@ fn word(kind: &str) -> &str {
         "doctors" => "doctor",
         "fire_station" => "fire station",
         "supermarket" | "convenience" => "food shop",
+        "doityourself" => "hardware",
+        "perennial_veg" => "berries",
         "camp_site" => "campsite",
         "town_hall" => "town hall",
         "community_centre" => "community building",
@@ -95,6 +97,7 @@ impl Place {
         match word(&self.kind) {
             "tap" => "Drinking water".into(),
             "pump" => "Well".into(),
+            "hardware" => "Hardware store".into(),
             other => {
                 let other = other.replace('_', " ");
                 let mut letters = other.chars();
@@ -105,12 +108,14 @@ impl Place {
             }
         }
     }
-    /// 0 help · 1 water · 2 supplies · 3 food · 4 places.
+    /// 0 help · 1 water · 2 supplies · 3 food · 4 places: Lastbook's own groups (round 23,
+    /// its web/map.js; os/data/map.json of the design). Schools, universities and the rest
+    /// that no layer of Lastbook's holds are places.
     pub fn layer(&self) -> usize {
         match word(&self.kind) {
-            "hospital" | "clinic" | "pharmacy" | "doctor" | "dentist" | "fire station"
-            | "police" | "shelter" | "community building" => 0,
-            "tap" | "spring" | "pump" | "water tower" | "reservoir" => 1,
+            "hospital" | "clinic" | "pharmacy" | "chemist" | "doctor" | "dentist" | "fire station"
+            | "police" | "shelter" | "community building" | "town hall" | "library" => 0,
+            "tap" | "spring" | "pump" | "water tower" | "reservoir" | "lake" | "pond" | "dam" => 1,
             "food shop" | "hardware" | "fuel" | "campsite" => 2,
             "orchard" | "vineyard" | "berries" => 3,
             _ => PLACE,
@@ -124,7 +129,10 @@ impl Place {
             "tap" => Some("Drinking-water tap. Check that it still runs."),
             "orchard" => Some("From the land-use map: usually right for large orchards."),
             "shelter" => Some("A structure for shelter. It may be locked or in use."),
-            "pharmacy" | "food shop" => Some("Opening hours are not known offline."),
+            "pharmacy" | "food shop" | "hardware" => Some("Opening hours are not known offline."),
+            "chemist" => Some("A chemist’s shop, not a pharmacy. Opening hours are not known offline."),
+            "water tower" => Some("A water tower: a landmark, not a place to draw water."),
+            "pond" | "lake" | "reservoir" => Some("Untested water. Filter, then boil or disinfect before drinking."),
             _ => None,
         }
     }
@@ -151,9 +159,10 @@ impl Place {
     pub fn large(&self) -> bool {
         matches!(self.kind.as_str(), "city" | "town" | "suburb" | "village")
     }
-    /// A landmark that stays on the map whatever layer is shown.
+    /// A landmark that stays on the map whatever layer is shown (SHOWN_PLACES of os/apps/maps.js;
+    /// round 23: a town hall is help now, in Lastbook's groups).
     pub fn landmark(&self) -> bool {
-        matches!(word(&self.kind), "castle" | "station" | "town hall")
+        matches!(word(&self.kind), "castle" | "station")
     }
     /// What the point is called by, so every list of points can be put in one order that
     /// has nothing to do with the view: its name (or kind) and where it is.
@@ -239,6 +248,19 @@ mod tests {
             assert!(s.places.iter().any(|p| !p.name.is_empty()));
         }
     }
+    #[test]
+    fn the_bundled_set_is_read_whole() {
+        // apps/lib/atlas/maps/berlin.vmap, from the design's os/data/map.json (f0176a7): 5194
+        // buildings, 4252 roads, 678 pieces of green, 15 waters, 21 streams, 206 rails, 420 points
+        // and 2 names. Maps reads the ground once at its first scale (a reach of 3 km and more) and
+        // keeps it while coming closer, so every shape must come back, not the first 8192
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/maps/berlin.vmap");
+        let s = Atlas::open(Path::new(path)).unwrap().around(Point { lat: 52.52, lon: 13.405 }, 3000.).unwrap();
+        let count = |layer: &str| s.shapes.iter().filter(|x| x.layer == layer).count();
+        assert_eq!((count("building"), count("road"), count("land"), count("water"), count("river"), count("rail")), (5194, 4252, 678, 15, 21, 206));
+        assert_eq!(s.places.len(), 422);
+        assert_eq!(s.places.iter().filter(|p| p.settlement()).count(), 2);
+    }
     fn place(kind: &str, name: &str) -> Place {
         Place { kind: kind.into(), name: name.into(), point: Point { lat: 50.18, lon: 8.51 } }
     }
@@ -249,7 +271,7 @@ mod tests {
             ("pharmacy", "pill", 0), ("doctor", "plus", 0), ("dentist", "tooth", 0), ("fire station", "flame", 0), ("police", "shield", 0),
             ("shelter", "roof", 0), ("community building", "people", 0), ("tap", "tap", 1), ("spring", "drop", 1), ("pump", "pump", 1),
             ("food shop", "bag", 2), ("hardware", "box", 2), ("fuel", "fuel", 2), ("campsite", "tent", 2), ("orchard", "tree", 3),
-            ("castle", "castle", 4), ("viewpoint", "eye", 4), ("town hall", "flag", 4), ("school", "book", 4), ("church", "chapel", 4),
+            ("castle", "castle", 4), ("viewpoint", "eye", 4), ("town hall", "flag", 0), ("school", "book", 4), ("church", "chapel", 4),
             ("station", "train", 4), ("hill", "peak", 4),
         ] {
             let p = place(kind, "");
@@ -264,6 +286,28 @@ mod tests {
         assert_eq!((place("fire_station", "").figure(), place("supermarket", "").kind_name()), ("flame", "food shop".to_string()));
         assert_eq!(place("spring", "").note(), Some("Mapped spring. Treat the water before drinking."));
         assert_eq!(place("castle", "").note(), None);
+    }
+    #[test]
+    fn the_points_stand_in_lastbooks_own_groups() {
+        // round 23 (HANDOFF "Maps shows Lastbook's map"; lastbook web/map.js): chemist, library and
+        // town hall are help, do-it-yourself stores hardware, schools and universities places
+        for (kind, layer) in [
+            ("hospital", 0), ("clinic", 0), ("doctors", 0), ("chemist", 0), ("community_centre", 0), ("town_hall", 0), ("library", 0),
+            ("drinking_water", 1), ("water_well", 1), ("reservoir", 1), ("lake", 1), ("pond", 1), ("dam", 1), ("water_tower", 1),
+            ("supermarket", 2), ("convenience", 2), ("doityourself", 2), ("hardware", 2), ("camp_site", 2),
+            ("orchard", 3), ("vineyard", 3), ("berries", 3), ("perennial_veg", 3),
+            ("school", 4), ("university", 4),
+        ] {
+            assert_eq!(place(kind, "").layer(), layer, "{kind}");
+        }
+        assert_eq!((place("doityourself", "").kind_name(), place("doityourself", "").label()), ("hardware".to_string(), "Hardware store".to_string()));
+        assert_eq!((place("chemist", "").figure(), place("library", "").figure(), place("pond", "").figure()), ("pill", "book", "drop"));
+        assert_eq!(place("chemist", "").note(), Some("A chemist\u{2019}s shop, not a pharmacy. Opening hours are not known offline."));
+        assert_eq!(place("water tower", "").note(), Some("A water tower: a landmark, not a place to draw water."));
+        assert_eq!(place("pond", "").note(), Some("Untested water. Filter, then boil or disinfect before drinking."));
+        assert_eq!(place("hardware", "").note(), Some("Opening hours are not known offline."));
+        // a town hall is no longer a landmark that stays whatever layer is shown (os/apps/maps.js)
+        assert!(!place("town hall", "Rotes Rathaus").landmark() && place("station", "").landmark());
     }
     #[test]
     fn a_place_is_called_by_its_name_or_by_what_it_is() {

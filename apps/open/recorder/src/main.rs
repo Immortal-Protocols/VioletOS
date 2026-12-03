@@ -342,9 +342,10 @@ impl Recorder {
         (self.deck_row(), h)
     }
 
-    /// The search field under the headline, pinned with it.
+    /// The search field under the headline, pinned with it: 8 under the title (Round 23, the
+    /// pattern's head).
     fn search_top(&self) -> f32 {
-        parts::title_top(false) + fp::t().readout_md.line + layout::STACK_MD
+        parts::head_follows(false)
     }
 
     fn set_typing(&mut self, on: bool) {
@@ -584,7 +585,7 @@ impl Recorder {
         if self.page == Page::Deleted {
             return (parts::title_top(true) + 2. * fp::t().readout_sm.line + layout::STACK_MD, kit::deck_top(1) - layout::SEAM);
         }
-        (self.search_top() + size::CONTROL_MD + layout::STACK_MD, self.deck_row() - layout::SEAM)
+        (parts::head_foot(false, size::CONTROL_MD), self.deck_row() - layout::SEAM)
     }
 
     fn deleted_row(&self) -> Row {
@@ -773,7 +774,7 @@ impl Recorder {
             kit::round_corners(cv, row);
         }
         cv.set_clip(clip);
-        parts::round_window(cv, layout::MARGIN, top, FULL, bottom - top);
+        parts::scroll_window(cv, layout::MARGIN, top, FULL, bottom - top, self.scroll.offset());
         let ((y, h), held) = (self.record_frame(), self.pressed == Some(Hit::Record));
         let (fill, ink) = parts::key_tones(Tone::Accent, held);
         kit::key_in(cv, f, layout::MARGIN, y, FULL, h, Size::Key, word("Record"), Some("record"), fill, ink, held);
@@ -800,11 +801,11 @@ impl Recorder {
             }
         }
         cv.set_clip(clip);
-        parts::round_window(cv, layout::MARGIN, top, FULL, bottom - top);
+        parts::scroll_window(cv, layout::MARGIN, top, FULL, bottom - top, self.scroll.offset());
         let y = kit::deck_top(1);
         if rows.is_empty() {
             // nothing to delete: the key lies in the recess and cannot be pressed
-            kit::key_in(cv, f, layout::MARGIN, y, FULL, Size::Key.height(), Size::Key, "Delete all", None, Some(fp::g().recess), fp::g().ink_4, false);
+            kit::key_in(cv, f, layout::MARGIN, y, FULL, Size::Key.height(), Size::Key, "Delete all", None, Some(fp::b().recess), fp::b().ink_4, false);
         } else {
             kit::key(cv, f, layout::MARGIN, y, FULL, Size::Key, "Delete all", None, Tone::Fault, self.pressed == Some(Hit::Erase));
         }
@@ -1541,8 +1542,8 @@ mod tests {
         let (app, k) = (app(), Kit::load());
         assert_eq!(bar_height(), 66.);
         // the search field stands under the headline, the list a rhythm under it
-        assert_eq!((app.search_top(), app.window()), (106., (170., 703.)));
-        assert_eq!(app.bar_frame(&k, 1), Some((12., 240., 336., 66.)));
+        assert_eq!((app.search_top(), app.window()), (98., (162., 703.)));
+        assert_eq!(app.bar_frame(&k, 1), Some((12., 232., 336., 66.)));
         assert_eq!(app.record_frame(), (707., 81.));
         // a recording being made: the waveform at 187.25, 364.5 high, the time 16 under it
         assert_eq!(stage(false, 1, false), Stage { wave: 187.25, height: 364.5, clock: 567.75, overview: None });
@@ -1571,16 +1572,17 @@ mod tests {
     #[test]
     fn a_touch_finds_what_is_under_it() {
         let (mut app, k) = (app(), Kit::load());
-        assert_eq!(app.hit(&k, 180., 204.), Some(Hit::Bar(0)));
-        assert_eq!(app.hit(&k, 180., 264.), Some(Hit::Bar(1)));
-        assert_eq!(app.hit(&k, 180., 238.), None, "the seam between two bars is no bar");
-        assert_eq!(app.hit(&k, 180., 130.), Some(Hit::Search));
+        // Round 23: the field at 98, the bars from 162, 66 high and 4 apart
+        assert_eq!(app.hit(&k, 180., 196.), Some(Hit::Bar(0)));
+        assert_eq!(app.hit(&k, 180., 256.), Some(Hit::Bar(1)));
+        assert_eq!(app.hit(&k, 180., 230.), None, "the seam between two bars is no bar");
+        assert_eq!(app.hit(&k, 180., 122.), Some(Hit::Search));
         assert_eq!(app.hit(&k, 180., 750.), Some(Hit::Record));
         // deleted, a recording leaves the list, a row to what was deleted appears, and Undo brings it back
         app.delete_clip(0);
         assert_eq!(app.list(false), [1]);
-        assert_eq!(app.hit(&k, 180., 204.), Some(Hit::Bar(1)));
-        assert_eq!(app.hit(&k, 180., 170. + 66. + 24. + 20.), Some(Hit::Deleted));
+        assert_eq!(app.hit(&k, 180., 196.), Some(Hit::Bar(1)));
+        assert_eq!(app.hit(&k, 180., 162. + 66. + 24. + 20.), Some(Hit::Deleted));
         let (x, y, w, h) = app.notice_key(&k).unwrap();
         assert_eq!(app.hit(&k, x + w / 2., y + h / 2.), Some(Hit::Undo));
         app.act(Hit::Undo);

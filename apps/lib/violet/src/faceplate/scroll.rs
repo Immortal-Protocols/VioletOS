@@ -108,6 +108,12 @@ impl Scroller {
         self.offset
     }
 
+    /// How far the soft edge at the top of its window has come in (Round 23,
+    /// `interactions.windowEdge`): 0 at the start, 1 once the list has scrolled 24.
+    pub fn edge(&self) -> f32 {
+        super::window::amount(self.offset)
+    }
+
     /// Put the list somewhere at once (a page opened, its own scroll restored).
     pub fn set(&mut self, offset: f32) {
         self.offset = offset;

@@ -115,7 +115,7 @@ table{border-collapse:collapse;font-variant-numeric:tabular-nums}th,td{text-alig
 Open a pair to see it at handset resolution. The edge count samples visible flat box boundaries.
 The pixel comparison includes the live clock, application data, icon animation and playback position.
 “Home device catalog” uses the Moto application's list in QEMU. The regular QEMU build also lists its ABI test applications.
-The Maps and Compass captures use a simulated fix inside the bundled Kronberg map. Wi-Fi shows the emulator’s networks.
+The Maps and Compass captures use a simulated fix at the middle of the bundled Berlin map (Lastbook's map set, the centre of Berlin). Wi-Fi shows the emulator’s networks.
 Hotspot and Flight mode are unavailable. The Store includes the five reference entries and the actual installed catalog.</p>"""
         + timings(args.captures) + "<main>" + "\n".join(gallery) + "</main></html>\n")
     print(f"Compared {len(records)} scenes in {args.captures}")

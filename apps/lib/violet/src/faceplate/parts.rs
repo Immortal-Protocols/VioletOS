@@ -41,9 +41,25 @@ pub fn caption_style() -> Style {
 }
 
 /// The colour of a well: what `recess` means on the surface a control sits on. In a box it
-/// is the box's well, on the ground the ground's recess (`ctx('recess')` in the reference).
+/// is the box's well, on the ground the recess of the boxes' dress (`ctx('recess')` in the
+/// reference is the part's own, a box's): with a chosen dark dress the ground's recess was the
+/// tone of the box key, and the thumb of a segmented control or a switch's knob vanished in it.
 pub fn well(on_box: bool) -> Color {
-    if on_box { b().key_well } else { g().recess }
+    if on_box { b().key_well } else { b().recess }
+}
+
+/// The fill of a key in the well tone (Calculator's AC, ± and %): the boxes' recess, unless
+/// that is the ground itself (the darkest pair: the key would vanish), then the ground's.
+pub fn well_key() -> Color {
+    if b().recess != g().chassis { b().recess } else { g().recess }
+}
+
+/// A key in a well, pressed: it sinks into the recess. Where the dress has no step between
+/// the two (the darkest pair, 950 and 900: the well is the recess) it takes the pressed tone
+/// of a key instead, so the press still shows.
+pub fn sunk() -> Color {
+    let bx = b();
+    if bx.recess != bx.key_well { bx.recess } else { bx.key_pressed }
 }
 
 // ---------------------------------------------------------------- the screen
@@ -83,6 +99,43 @@ pub fn title(cv: &mut Canvas, f: &Typography, text: &str, page: bool) -> f32 {
     let (style, top) = (t().readout_md, title_top(page));
     f.label(cv, style, text, layout::INSET, top, g().ink_1);
     top + style.line
+}
+
+/// The head of a screen with a pinned title (Round 23, src/patterns/screen.js): the title, 8
+/// (`stack-sm`), what follows it in the head (a search field, the words for the agent), then
+/// 16 (`stack-md`) to what scrolls. "There should be a universal padding": every application's.
+/// Where what follows the title stands.
+pub fn head_follows(page: bool) -> f32 {
+    title_top(page) + t().readout_md.line + layout::STACK_SM
+}
+
+/// Where what scrolls begins under the head: 16 under what follows the title, `follows` high
+/// (a search field: `size::CONTROL_MD`). With nothing after the title (0), 16 under the title.
+pub fn head_foot(page: bool, follows: f32) -> f32 {
+    if follows > 0.0 {
+        head_follows(page) + follows + layout::STACK_MD
+    } else {
+        title_top(page) + t().readout_md.line + layout::STACK_MD
+    }
+}
+
+/// A head with its search field: the title, 8, the field across the screen. Returns where
+/// what scrolls begins (16 under the field).
+#[allow(clippy::too_many_arguments)]
+pub fn head_search(cv: &mut Canvas, f: &Typography, name: &str, page: bool, placeholder: &str, text: &str, caret: bool) -> f32 {
+    title(cv, f, name, page);
+    search(cv, f, layout::MARGIN, head_follows(page), FULL, placeholder, text, caret);
+    head_foot(page, size::CONTROL_MD)
+}
+
+/// What scrolls, cut round, and soft at its top once it has been scrolled (Round 23,
+/// `fp-screen window`, `interactions.windowEdge`): what passes the window's top edge goes out
+/// of focus and thins into the ground over its first 16, all of it coming in over the first 24
+/// of scrolling. Call it where `round_window` was called, after the content is drawn, with
+/// the list's offset (`Scroller::offset`). At the foot a window ends as before.
+pub fn scroll_window(cv: &mut Canvas, x: f32, y: f32, w: f32, h: f32, scroll: f32) {
+    super::window::soften(cv, x, y, w, h, scroll);
+    round_window(cv, x, y, w, h);
 }
 
 /// What scrolls is cut round: paint the four corners of a window back in the ground's tone
@@ -274,6 +327,35 @@ pub fn note_height(f: &Typography, text: &str, w: f32) -> f32 {
     wrap(f, caption_style(), text, w - 2.0 * layout::PAD).len() as f32 * caption_style().line
 }
 
+/// How far apart two groups an application labels itself stand (`.app-group`, Round 23).
+pub const GROUP_GAP: f32 = space::S24;
+
+/// The label over a group an application sets itself (Round 23, `.app-cap` in os/os.css): the
+/// list's own rule, one for every application. `caption` with its own tracking, the ground's
+/// second ink, as far in as a box's content (12), 8 over its group; groups are `GROUP_GAP`
+/// apart. `x` and `w` are the group's. Returns where the group begins.
+pub fn group_label(cv: &mut Canvas, f: &Typography, text: &str, x: f32, y: f32, w: f32) -> f32 {
+    let style = t().caption;
+    let lines = wrap(f, style, text, w - 2.0 * layout::PAD);
+    for (i, line) in lines.iter().enumerate() {
+        f.label(cv, style, line, x + layout::PAD, y + i as f32 * style.line, g().ink_2);
+    }
+    y + group_label_height(f, text, w)
+}
+
+/// The room a group's label takes, the 8 under it included.
+pub fn group_label_height(f: &Typography, text: &str, w: f32) -> f32 {
+    let style = t().caption;
+    wrap(f, style, text, w - 2.0 * layout::PAD).len() as f32 * style.line + space::S8
+}
+
+/// A name on one line (Round 23, `.clip`): it never wraps, and too long it ends in an ellipsis.
+#[allow(clippy::too_many_arguments)]
+pub fn clip(cv: &mut Canvas, f: &Typography, style: Style, text: &str, x: f32, top: f32, w: f32, ink: Color) {
+    let line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    f.label(cv, style, &f.fit(style, &line, w), x, top, ink);
+}
+
 // ---------------------------------------------------------------- the switch (HANDOFF 5.6)
 
 /// The cut of the ink switch: thumb width, thumb height, the air round it, its travel, and
@@ -330,21 +412,40 @@ pub fn segment_at(x: f32, left: f32, w: f32, count: usize) -> usize {
 
 // ---------------------------------------------------------------- fields
 
+/// The tone of a field that is searched or asked in (Round 23, `--fp-key-field`): a shade off
+/// the boxes it stands among, so it is found at a glance and never shouts. Stone 50 where a box
+/// is #F3F2ED; with chosen colours the pressed step under light boxes, the well's under dark
+/// ones (os/colours.js). A field set into a box that has its own context (the map's tray)
+/// keeps that context's tone instead, and is not drawn with this.
+pub fn field_tone() -> Color {
+    // the owner (round 23): "the search bar should always have a bit more contrast compared to
+    // the other widgets ... very, very subtle". Where the rule gives the ground itself (the
+    // darkest pair, 950 and 900) the field takes the pressed step instead, so it never vanishes
+    let field = b().key_field;
+    if field == g().chassis { b().key_pressed } else { field }
+}
+
 /// A search field: 48 high, no icon; the placeholder says what it searches. With the caret
-/// in it the accent caret stands after what is typed.
+/// in it the accent caret stands after what is typed. Its plate is `field_tone`.
 #[allow(clippy::too_many_arguments)]
 pub fn search(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, placeholder: &str, text: &str, caret: bool) {
     let bx = b();
     let h = size::CONTROL_MD;
-    super::plate(cv, bounds(x, y, w, h), bx.key);
+    super::plate(cv, bounds(x, y, w, h), field_tone());
     let top = y + (h - t().label.line) / 2.0;
     let left = x + space::S16;
     if text.is_empty() {
-        f.label(cv, t().label, placeholder, left, top, bx.ink_4);
+        // (round 24: the words that say what is searched are the third ink; the fourth was too
+        // faint on the field's own tone)
+        f.label(cv, t().label, placeholder, left, top, bx.ink_3);
     } else {
         f.label(cv, t().label, &f.fit(t().label, text, w - space::S16 - size::CONTROL_MD), left, top, bx.ink_1);
-        // a quiet key that clears the field
-        icon(cv, "close", x + w - space::S4 - size::CONTROL_SM + (size::CONTROL_SM - size::ICON_XS) / 2.0, y + (h - size::ICON_XS) / 2.0, size::ICON_XS, bx.ink_2);
+        // the key that clears the field, always in its box (round 24, fp-button variant
+        // "well"): a square of 32 in the well's tone, 8 from the field's right, top and bottom
+        // edges, the cross in it
+        let key = bounds(x + w - space::S8 - size::CONTROL_SM, y + space::S8, size::CONTROL_SM, size::CONTROL_SM);
+        super::plate(cv, key, well(true));
+        icon(cv, "close", x + w - space::S8 - size::CONTROL_SM + (size::CONTROL_SM - size::ICON_XS) / 2.0, y + (h - size::ICON_XS) / 2.0, size::ICON_XS, bx.ink_1);
     }
     if caret {
         let at = left + if text.is_empty() { 0.0 } else { f.width(t().label, text).min(w - space::S16 - size::CONTROL_MD) };
@@ -432,8 +533,8 @@ pub fn key_tones(tone: Tone, pressed: bool) -> (Option<Color>, Color) {
     match (tone, pressed) {
         (Tone::Key, false) => (Some(bx.key), bx.ink_1),
         (Tone::Key, true) => (Some(bx.key_pressed), bx.ink_1),
-        (Tone::Well, false) => (Some(g().recess), bx.ink_1),
-        (Tone::Well, true) => (Some(crate::mix(g().recess, g().ink_1, 0.3)), bx.ink_1),
+        (Tone::Well, false) => (Some(well_key()), bx.ink_1),
+        (Tone::Well, true) => (Some(crate::mix(well_key(), bx.ink_1, 0.3)), bx.ink_1),
         (Tone::Strong, false) => (Some(bx.strong), bx.on_strong),
         (Tone::Strong, true) => (Some(bx.strong_pressed), bx.on_strong),
         (Tone::Accent, false) => (Some(bx.accent), bx.on_accent),
@@ -585,7 +686,7 @@ pub fn offer(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, verb: &str
     let lead = f.width(heading, &format!("{verb} "));
     f.label(cv, heading, &f.fit(heading, &format!("\u{201c}{words}\u{201d}"), room - lead), text_x + lead, top, bx.ink_1);
     let (kx, ky) = (x + w - gap - square, y + (h - square) / 2.0);
-    plate(cv, bounds(kx, ky, square, square), if pressed { bx.recess } else if in_tray { bx.key } else { bx.key_well });
+    plate(cv, bounds(kx, ky, square, square), if pressed { sunk() } else if in_tray { bx.key } else { bx.key_well });
     let glyph = size::ICON_SM;
     icon(cv, "arrow-right", kx + (square - glyph) / 2.0, ky + (square - glyph) / 2.0, glyph, bx.ink_1);
 }
@@ -720,6 +821,88 @@ mod tests {
         crate::faceplate::look::wear(crate::faceplate::look::settings_from(&[("ground", "850"), ("box", "700")]));
         assert_eq!(raised(), crate::mix(g().chassis, b().key, 0.42));
         crate::faceplate::look::wear(crate::faceplate::look::settings_from(&[]));
+    }
+
+    #[test]
+    fn the_head_is_title_8_field_16_as_the_reference_measures_it() {
+        wear(settings_from(&[]));
+        // handoff/screens/settings.json at f0176a7: the field at 98, the first plate at 162
+        assert_eq!(head_follows(false), 98.0);
+        assert_eq!(head_foot(false, size::CONTROL_MD), 162.0);
+        // with nothing after the title, 16 under it (a page's head)
+        assert_eq!(head_foot(true, 0.0), title_top(true) + t().readout_md.line + layout::STACK_MD);
+    }
+
+    #[test]
+    fn a_group_label_is_a_caption_8_over_its_group() {
+        wear(settings_from(&[]));
+        let f = Typography::load();
+        // handoff/screens/icons.json at f0176a7: "Applications" at 162, 16 high, its group at 186
+        let mut cv = Canvas::new(720, 400);
+        assert_eq!(group_label(&mut cv, &f, "Applications", layout::MARGIN, 162.0, FULL), 186.0);
+        assert_eq!(GROUP_GAP, 24.0);
+    }
+
+    #[test]
+    fn the_search_field_is_a_shade_off_the_boxes() {
+        // the light default: stone 50 where a box is #F3F2ED; the dark: stone 850 where a box is 800
+        wear(settings_from(&[]));
+        assert_eq!(field_tone(), b().key_pressed);
+        assert_ne!(field_tone(), b().key);
+        wear(settings_from(&[("appearance", "dark")]));
+        assert_eq!(field_tone(), b().key_well);
+        assert_ne!(field_tone(), b().key);
+        wear(settings_from(&[]));
+    }
+
+    /// Settings' first page scrolled by 44 (handoff/screens/settings-scrolled at f0176a7), drawn
+    /// with the shared parts into `VIOLET_DRAW_TO` (720 × 1600, 0xAARRGGBB, little-endian), in
+    /// the look `VIOLET_DRAW_LOOK` (`dark` or `elfenbein`; the reference's when unset).
+    #[test]
+    #[ignore]
+    fn draw_a_scrolled_window() {
+        let Ok(out) = std::env::var("VIOLET_DRAW_TO") else { return };
+        let pairs: &[(&str, &str)] = match std::env::var("VIOLET_DRAW_LOOK").as_deref() {
+            Ok("dark") => &[("appearance", "dark"), ("ground", "950"), ("box", "900")],
+            Ok("elfenbein") => &[("ground", "100"), ("box", "0")],
+            _ => &[],
+        };
+        wear(settings_from(pairs));
+        let f = Typography::load();
+        let mut cv = Canvas::new(720, 1600);
+        ground(&mut cv);
+        let foot = head_search(&mut cv, &f, "Settings", false, "Search settings", "", false);
+        let scroll = 44.0;
+        let bottom = H - HANDSET.safe_bottom;
+        let clip = cv.clip();
+        cv.set_clip(clip.intersect(bounds(layout::MARGIN, foot, FULL, bottom - foot)));
+        let groups: [&[Row]; 3] = [
+            &[Row::new("Wi-Fi").icon("wifi").value("Studio").trail(Trail::Chevron), Row::new("Bluetooth").icon("bluetooth").value("Braun LE 1").trail(Trail::Chevron), Row::new("Hotspot").icon("hotspot").value("Off").trail(Trail::Chevron), Row::new("Flight mode").icon("flight").trail(Trail::Switch(0.0))],
+            &[Row::new("Agent").icon("agent").value("On").trail(Trail::Chevron), Row::new("Applications").icon("apps").value("8").trail(Trail::Chevron)],
+            &[Row::new("Look").icon("look").value("Faceplate").trail(Trail::Chevron), Row::new("Display").icon("sun").trail(Trail::Chevron), Row::new("Sound").icon("volume").trail(Trail::Chevron), Row::new("Touch").icon("touch").trail(Trail::Chevron), Row::new("Privacy").icon("lock").trail(Trail::Chevron)],
+        ];
+        let mut y = foot - scroll;
+        for rows in groups {
+            let tops = list(&mut cv, &f, layout::MARGIN, y, FULL, rows, None);
+            y = tops[tops.len() - 1] + GROUP_GAP;
+        }
+        cv.set_clip(clip);
+        scroll_window(&mut cv, layout::MARGIN, foot, FULL, bottom - foot, scroll);
+        let bytes: Vec<u8> = cv.px.iter().flat_map(|p| p.to_le_bytes()).collect();
+        std::fs::write(out, bytes).unwrap();
+        wear(settings_from(&[]));
+    }
+
+    #[test]
+    #[ignore]
+    fn print_the_field_tone_of_chosen_colours() {
+        // os/colours.js: key-field is the pressed step under light boxes, the well's under dark
+        for pairs in [&[("ground", "100"), ("box", "0")][..], &[("appearance", "dark"), ("ground", "950"), ("box", "900")][..], &[("ground", "800"), ("box", "700")][..], &[("ground", "300"), ("box", "100")][..], &[("ground", "600"), ("box", "400")][..], &[("ground", "850"), ("box", "100")][..]] {
+            wear(settings_from(pairs));
+            let bx = b();
+            println!("{pairs:?}: key {:08x} pressed {:08x} well {:08x} key_field {:08x}", bx.key, bx.key_pressed, bx.key_well, bx.key_field);
+        }
+        wear(settings_from(&[]));
     }
 
     #[test]

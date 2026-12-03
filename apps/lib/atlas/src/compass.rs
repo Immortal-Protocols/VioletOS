@@ -497,7 +497,7 @@ mod tests {
     #[test]
     fn the_line_of_guidance_reads_as_the_design_has_it() {
         assert_eq!(guide("Spring", 700.0, 3.0), "to spring · 700 m · straight ahead");
-        assert_eq!(guide("Burg Kronberg", 1240.0, -41.6), "to burg kronberg · 1.2 km · turn 42° left");
+        assert_eq!(guide("Rotes Rathaus", 1240.0, -41.6), "to rotes rathaus · 1.2 km · turn 42° left");
         assert_eq!(guide("Rewe", 240.0, 9.0), "to rewe · 240 m · turn 9° right");
     }
 
@@ -514,20 +514,21 @@ mod tests {
 
     #[test]
     fn the_dial_marks_the_nearest_waters_and_places_of_the_map() {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/maps/kronberg.vmap");
-        let home = Point { lat: 50.1802, lon: 8.5088 };
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/maps/berlin.vmap");
+        let home = Point { lat: 52.52, lon: 13.405 };
         let places = Atlas::open(Path::new(path)).unwrap().places(home, REGION).unwrap();
         let found = marks(&places, home);
         assert_eq!(found.iter().filter(|m| m.water).count(), WATERS);
         assert_eq!(found.iter().filter(|m| !m.water).count(), PLACES);
-        // handoff/screens/compass.json: the nearest place is the church, 30 m away
+        // handoff/screens/compass.json (round 23, Lastbook's Berlin): the nearest place is a faculty
+        // of the Humboldt University, 190 m away
         let place = found.iter().find(|m| !m.water).unwrap();
-        assert_eq!((place.name.as_str(), far(place.metres).as_str(), place.icon), ("Stadtkirche St. Johann", "30 m", "home"));
-        // the nearest water is the spring the reference shows at 700 m. The reference's own data
-        // counts 110 574 m to a degree of latitude; with R = 6 371 000 m (HANDOFF 7.1) it is 111 195,
-        // so the handset measures the same spring a little farther north: 709 m, shown as 710 m.
+        assert_eq!((place.name.as_str(), far(place.metres).as_str(), place.icon), ("Wirtschaftswissenschaftliche Fakultät der HU", "190 m", "home"));
+        // the nearest water is the tap the reference shows at 390 m. The reference's own data counts
+        // 110 574 m to a degree of latitude; with R = 6 371 000 m (HANDOFF 7.1) it is 111 195, so the
+        // handset measures a point a little farther north or south than the reference does.
         let water = found.iter().find(|m| m.water).unwrap();
-        assert_eq!((water.name.as_str(), water.icon), ("Spring", "drop"));
-        assert!((water.metres - 705.0).abs() < 705.0 * 0.01, "{}", water.metres);
+        assert_eq!((water.name.as_str(), water.icon), ("Drinking water", "drop"));
+        assert!((water.metres - 390.0).abs() < 390.0 * 0.01, "{}", water.metres);
     }
 }

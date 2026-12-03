@@ -155,10 +155,10 @@ fn screen() -> &'static tokens::Profile {
     &tokens::device::HANDSET
 }
 
-/// Where the search field stands, and where the window of the list begins under it.
+/// Where the search field stands, and where the window of the list begins under it (Round 23,
+/// the pattern's head: the title, 8, the field, 16).
 fn head() -> (f32, f32) {
-    let field = parts::title_top(false) + fp::t().readout_md.line + layout::STACK_MD;
-    (field, field + size::CONTROL_MD + layout::STACK_MD)
+    (parts::head_follows(false), parts::head_foot(false, size::CONTROL_MD))
 }
 
 /// A key a module high as the reference's `fp-button size="key"` draws it: the word in the
@@ -847,7 +847,7 @@ impl Store {
     #[allow(clippy::too_many_arguments)]
     fn row_key(&self, cv: &mut Canvas, x: f32, y: f32, state: KeyState, drawn: f32, pressed: bool, spun: f32) {
         let bx = fp::b();
-        let fill = if pressed { bx.recess } else { bx.key_well };
+        let fill = if pressed { fp::parts::sunk() } else { bx.key_well };
         fp::plate(cv, fp::bounds(x, y, SQUARE, SQUARE), fill);
         let glyph = size::ICON_SM;
         let (gx, gy) = (x + (SQUARE - glyph) / 2.0, y + (SQUARE - glyph) / 2.0);
@@ -923,7 +923,7 @@ impl Store {
             self.row_key(cv, key_x, y + (h - SQUARE) / 2.0, state, drawn, self.pressed == Some(Target::RowKey(i)), spun);
         }
         cv.set_clip(outer);
-        parts::round_window(cv, x, top, FULL, foot - top);
+        parts::scroll_window(cv, x, top, FULL, foot - top, self.scroll);
     }
 
     fn draw_suggestion(&self, cv: &mut Canvas, f: &Typography, entry: &Entry) {
@@ -995,8 +995,8 @@ impl Store {
             self.draw_suggestion(cv, f, entry);
             return;
         }
-        let foot = parts::title(cv, f, "Store", false);
-        parts::search(cv, f, layout::MARGIN, foot + layout::STACK_MD, FULL, "Search applications", &self.query, self.typing == Some(Field::Search));
+        parts::title(cv, f, "Store", false);
+        parts::search(cv, f, layout::MARGIN, head().0, FULL, "Search applications", &self.query, self.typing == Some(Field::Search));
         self.draw_rows(cv, f);
         // while the sheet is up the large key under it is out of sight; it is back the moment
         // the sheet starts to leave
@@ -1136,18 +1136,18 @@ mod tests {
     #[test]
     fn the_parts_stand_where_the_reference_measures_them() {
         let s = store();
-        // handoff/screens/store.json: the field 106, the first row 170, the key 707 × 81
-        assert_eq!(head(), (106.0, 170.0));
+        // handoff/screens/store.json (Round 23): the field 98, the first row 162, the key 707 × 81
+        assert_eq!(head(), (98.0, 162.0));
         assert_eq!(s.add_key(), (707.0, 81.0));
-        assert_eq!(s.window(), (170.0, 703.0));
-        assert_eq!(s.row_top(1), 238.0);
+        assert_eq!(s.window(), (162.0, 703.0));
+        assert_eq!(s.row_top(1), 230.0);
         assert_eq!(s.most_scroll(), 0.0, "five rows fit");
         // the key's square and its target at the end of the row
-        assert_eq!(s.hit(316.0, 202.0), Target::RowKey(0));
-        assert_eq!(s.hit(290.0, 172.0), Target::RowKey(0));
-        assert_eq!(s.hit(200.0, 202.0), Target::Row(0));
-        assert_eq!(s.hit(200.0, 236.0), Target::List, "the seam between two rows");
-        assert_eq!(s.hit(200.0, 130.0), Target::Search);
+        assert_eq!(s.hit(316.0, 194.0), Target::RowKey(0));
+        assert_eq!(s.hit(290.0, 164.0), Target::RowKey(0));
+        assert_eq!(s.hit(200.0, 194.0), Target::Row(0));
+        assert_eq!(s.hit(200.0, 228.0), Target::List, "the seam between two rows");
+        assert_eq!(s.hit(200.0, 122.0), Target::Search);
         assert_eq!(s.hit(200.0, 750.0), Target::Add);
     }
 

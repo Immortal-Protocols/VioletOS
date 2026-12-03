@@ -1,59 +1,36 @@
 //! Settings › Bluetooth: the system's Bluetooth host through
 //! /dev/violet/bluetooth (services/bluetooth/README.md has its lines).
 //!
-//! - The devices the phone is bonded with, from `bonds`; tap one, then
-//!   **Forget** (tap twice), and the host deletes its keys.
+//! - The devices the phone is bonded with, from `bonds`; tap one for its page,
+//!   then **Forget this device**, which asks first (a dialog), and the host
+//!   deletes its keys.
 //! - Devices nearby while the page is open (`scan on`): the ones that take
 //!   connections and say their name. Tap one to pair: the host connects and
 //!   pairs, and the six digits to compare (or to type on a keyboard) are
 //!   shown by the system's own prompt (Display's trusted UI), never by this
-//!   app. Settings only hears `paired` or `pair-failed`.
+//!   app. Settings only hears `paired` or `pair-failed`, and says it in a
+//!   notice.
+//!
+//! The page is Faceplate's (os/apps/handset.js `bt`, `device`): rows in lists, a
+//! lamp and a word for the state, a spinner while it pairs or scans. Bluetooth has
+//! no switch here: it runs while Wi-Fi is on and cannot be turned off by itself.
 //!
 //! The parsing and the page's state are plain code (`Model`), tested here;
 //! the device is only opened in `App::enter`.
 use std::fs::File;
 use std::io::{Read, Write};
+use std::time::Instant;
 
-use violet::{Canvas, Color, Fonts, Rect, HOME_BOX, W};
-
-// Swiss Editorial Light tokens
-#[allow(non_snake_case)]
-fn PAPER() -> Color {
-    violet::faceplate::g().chassis
-}
-#[allow(non_snake_case)]
-fn PAPER_RAISED() -> Color {
-    violet::faceplate::b().key
-}
-#[allow(non_snake_case)]
-fn PAPER_PRESSED() -> Color {
-    violet::faceplate::b().key_pressed
-}
-#[allow(non_snake_case)]
-fn CREAM() -> Color {
-    violet::faceplate::g().ink_1
-}
-#[allow(non_snake_case)]
-fn MUTED() -> Color {
-    violet::faceplate::g().ink_2
-}
-#[allow(non_snake_case)]
-fn VIOLET() -> Color {
-    violet::faceplate::g().accent
-}
-#[allow(non_snake_case)]
-fn ALERT() -> Color {
-    violet::faceplate::g().fault
-}
-
-fn slab(c: &mut Canvas, r: Rect, radius: f32, bg: Color) {
-    c.round_rect(r, radius, bg);
-}
+use super::faceplate::{self as fpage, Dialog, Lamp};
+use violet::faceplate::{
+    self as fp,
+    parts::{self, Row, Tone, Trail, FULL, H},
+    tokens::{device::HANDSET, layout},
+    Typography,
+};
+use violet::{Canvas, Fonts};
 
 const DEVICE: &str = "/dev/violet/bluetooth";
-const LIST_TOP: i32 = 470;
-const ROW_H: i32 = 118;
-pub const SCAN: Rect = Rect::new(60, 1440, W as i32 - 60, 1550);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Bonded {
@@ -79,9 +56,8 @@ pub struct Model {
     pub pairing: Option<String>,
     pub note: String,
     pub note_bad: bool,
-    /// A bonded device opened (its index), and whether Forget was tapped once.
+    /// A bonded device opened (its index).
     pub open: Option<usize>,
-    pub confirm: bool,
 }
 
 fn unhex(s: &str) -> Option<Vec<u8>> {
@@ -174,7 +150,6 @@ impl Model {
             ["forgot", addr] => {
                 self.bonds.retain(|b| b.addr != *addr);
                 self.open = None;
-                self.confirm = false;
             }
             ["error", "connect", ..] => {
                 self.pairing = None;
@@ -206,24 +181,28 @@ pub struct App {
     pub pressed: Option<Hit>,
     pub exit: bool,
     scan_until: Option<std::time::Instant>,
+    fonts: Typography,
+    /// "Forget {name}?", asked before the keys are deleted.
+    dialog: Option<Dialog>,
+    /// What the host last said that the user should hear (paired, failed), and since when.
+    notice: Option<(String, Instant)>,
 }
 
-pub fn row(i: usize) -> Rect {
-    let y = LIST_TOP + i as i32 * ROW_H;
-    Rect::new(40, y, W as i32 - 40, y + ROW_H - 12)
+/// One thing on the page: a label over a list, a list, or a line for an empty list.
+enum Block {
+    Label(&'static str, f32),
+    List { y: f32, rows: Vec<Row>, hits: Vec<Option<Hit>>, lamps: Vec<Lamp>, spin: Vec<bool> },
+    Empty(&'static str, f32),
 }
-/// Nearby device `j`, below `bonds` rows of bonded ones (at least one: "None yet").
-pub fn near_row(bonds: usize, j: usize) -> Rect {
-    let r = row(bonds.max(1) + j);
-    Rect::new(r.x0, r.y0 + 50, r.x1, r.y1 + 50)
+
+/// Where the page's parts begin: under the name of the page (as every Settings page).
+fn window_top() -> f32 {
+    parts::title_top(true) + fp::t().readout_md.line + layout::STACK_MD
 }
-/// At most this many nearby devices fit above the Scan button.
-pub const NEAR_SHOWN: usize = 6;
-const FORGET: Rect = Rect::new(40, 520, W as i32 - 40, 630);
 
 impl App {
     pub fn new() -> App {
-        App { model: Model::default(), dev: None, pressed: None, exit: false, scan_until: None }
+        App { model: Model::default(), dev: None, pressed: None, exit: false, scan_until: None, fonts: Typography::load(), dialog: None, notice: None }
     }
     fn say(&mut self, line: &str) {
         println!("settings: bluetooth {line}");
@@ -235,6 +214,8 @@ impl App {
     pub fn enter(&mut self) {
         use std::os::unix::fs::OpenOptionsExt;
         self.exit = false;
+        self.dialog = None;
+        self.notice = None;
         self.model = Model::default();
         self.dev = std::fs::OpenOptions::new().read(true).write(true).custom_flags(0o4000).open(DEVICE).ok();
         if self.dev.is_none() {
@@ -256,10 +237,15 @@ impl App {
     pub fn scanning(&self) -> bool {
         self.scan_until.is_some()
     }
+    /// A dialog is rising: it needs every frame.
+    pub fn moving(&self) -> bool {
+        self.dialog.as_ref().is_some_and(Dialog::moving)
+    }
     /// Reads what the host said. True when something changed.
     pub fn tick(&mut self) -> bool {
         let mut changed = false;
         let mut buf = [0u8; 1024];
+        let said = self.model.note.clone();
         while let Some(d) = self.dev.as_mut() {
             match d.read(&mut buf) {
                 Ok(n) if n > 0 => {
@@ -280,6 +266,14 @@ impl App {
                 _ => break,
             }
         }
+        // a result of pairing is a notice from the top edge (handset.js: "Paired with {name}")
+        if self.model.note != said && !self.model.note.is_empty() && self.model.pairing.is_none() {
+            self.notice = Some((self.model.note.clone(), Instant::now()));
+        }
+        if self.notice.as_ref().is_some_and(|(_, at)| !fpage::notice_up(*at)) {
+            self.notice = None;
+            changed = true;
+        }
         if self.scan_until.is_some_and(|t| std::time::Instant::now() > t) && self.model.pairing.is_none() {
             self.scan_until = None;
             self.say("scan off");
@@ -287,22 +281,122 @@ impl App {
         }
         changed
     }
-    pub fn hit(&self, x: i32, y: i32) -> Option<Hit> {
-        if HOME_BOX.contains(x, y) {
+
+    /// The page as blocks, top to bottom, in logical pixels.
+    fn plan(&self) -> Vec<Block> {
+        let f = &self.fonts;
+        let m = &self.model;
+        let gap = layout::STACK_LG;
+        let label_gap = layout::STACK_SM;
+        let mut out = Vec::new();
+        let mut y = window_top();
+        let list = |out: &mut Vec<Block>, y: &mut f32, rows: Vec<(Row, Option<Hit>, Lamp, bool)>| {
+            let h = parts::list_height(f, &rows.iter().map(|r| r.0.clone()).collect::<Vec<_>>(), FULL);
+            let (rows, rest): (Vec<Row>, Vec<_>) = rows.into_iter().map(|(r, hit, lamp, spin)| (r, (hit, lamp, spin))).unzip();
+            let hits = rest.iter().map(|r| r.0).collect();
+            let lamps = rest.iter().map(|r| r.1).collect();
+            let spin = rest.iter().map(|r| r.2).collect();
+            out.push(Block::List { y: *y, rows, hits, lamps, spin });
+            *y += h;
+        };
+        if let Some(b) = m.open.and_then(|i| m.bonds.get(i)) {
+            let kind = if b.hid { Row::new("Keyboard or mouse").caption("reconnects by itself") } else { Row::new("Paired") };
+            list(&mut out, &mut y, vec![(kind, None, Lamp::Link, false), (Row::new("Address").value(b.addr.clone()), None, Lamp::None, false)]);
+            y += gap;
+            list(&mut out, &mut y, vec![(Row::new("Forget this device").icon("trash"), Some(Hit::Forget), Lamp::None, false)]);
+            return out;
+        }
+        let (caption, lamp) = if m.ready {
+            ("Pair keyboards, mice and other devices below", Lamp::On)
+        } else if m.down {
+            ("It runs while Wi-Fi is on: the two share a chip", Lamp::None)
+        } else if self.dev.is_none() {
+            ("Not available on this phone", Lamp::None)
+        } else {
+            ("", Lamp::Busy)
+        };
+        let state = if caption.is_empty() { Row::new("Bluetooth") } else { Row::new("Bluetooth").caption(caption) };
+        list(&mut out, &mut y, vec![(state, None, lamp, false)]);
+        if !m.ready {
+            return out;
+        }
+        y += gap;
+        out.push(Block::Label("My devices", y));
+        y += parts::caption_style().line + label_gap;
+        if m.bonds.is_empty() {
+            out.push(Block::Empty("None yet", y));
+            y += fp::t().readout_sm.line;
+        } else {
+            let rows = m.bonds.iter().enumerate().map(|(i, b)| (Row::new(b.name.clone()).caption(if b.hid { "Keyboard or mouse" } else { "Paired" }).trail(Trail::Chevron), Some(Hit::Bond(i)), Lamp::None, false)).collect();
+            list(&mut out, &mut y, rows);
+        }
+        y += gap;
+        let scanning = self.scanning();
+        out.push(Block::Label(if scanning { "Nearby \u{b7} looking\u{2026}" } else { "Nearby" }, y));
+        y += parts::caption_style().line + label_gap;
+        // as many as stand above Scan again
+        let scan_h = Row::new("Scan again").icon("refresh").height(f, FULL);
+        let room = H - HANDSET.safe_bottom - gap - scan_h - gap - y;
+        let fits = (room / fp::look().row).floor().max(0.0) as usize;
+        if m.nearby.is_empty() {
+            out.push(Block::Empty(if scanning { "Looking for devices" } else { "No devices found" }, y));
+            y += fp::t().readout_sm.line;
+        } else {
+            let rows = m
+                .nearby
+                .iter()
+                .take(fits.max(1))
+                .enumerate()
+                .map(|(i, n)| {
+                    let here = m.pairing.as_deref() == Some(n.addr.as_str());
+                    // (pairing: an empty trail of the spinner's width keeps the value left of it)
+                    let row = Row::new(n.name.clone()).value(if here { "pairing\u{2026}" } else { "pair" });
+                    (if here { row.trail(Trail::Check(false)) } else { row }, Some(Hit::Near(i)), Lamp::None, here)
+                })
+                .collect();
+            list(&mut out, &mut y, rows);
+        }
+        y += gap;
+        list(&mut out, &mut y, vec![(Row::new(if scanning { "Scanning\u{2026}" } else { "Scan again" }).icon("refresh"), Some(Hit::Scan), Lamp::None, scanning)]);
+        out
+    }
+
+    /// What is under a point, in logical pixels.
+    pub fn hit(&self, x: f32, y: f32) -> Option<Hit> {
+        if parts::back_hit(x, y) {
             return Some(Hit::Back);
         }
-        if self.model.open.is_some() {
-            return FORGET.contains(x, y).then_some(Hit::Forget);
+        if !(layout::MARGIN..layout::MARGIN + FULL).contains(&x) {
+            return None;
         }
-        if SCAN.contains(x, y) {
-            return Some(Hit::Scan);
+        for block in self.plan() {
+            if let Block::List { y: top, rows, hits, .. } = block {
+                let mut edge = top;
+                for (row, hit) in rows.iter().zip(hits) {
+                    let h = row.height(&self.fonts, FULL);
+                    if y >= edge && y < edge + h {
+                        return hit;
+                    }
+                    edge += h;
+                }
+            }
         }
-        let rows = self.model.bonds.len();
-        let shown = self.model.nearby.len().min(NEAR_SHOWN.saturating_sub(rows.saturating_sub(1)));
-        (0..rows).find(|&i| row(i).contains(x, y)).map(Hit::Bond).or_else(|| (0..shown).find(|&j| near_row(rows, j).contains(x, y)).map(Hit::Near))
+        None
     }
+
     pub fn touch(&mut self, kind: u16, x: i32, y: i32) {
         use violet::device::{TOUCH_DOWN, TOUCH_UP};
+        let (x, y) = (x as f32 / fp::SCALE, y as f32 / fp::SCALE);
+        if let Some(dialog) = self.dialog.as_mut() {
+            let Some(yes) = dialog.touch(&self.fonts, kind, x, y) else { return };
+            self.dialog = None;
+            if yes {
+                if let Some(b) = self.model.open.and_then(|i| self.model.bonds.get(i)).cloned() {
+                    self.say(&format!("forget {}", b.addr));
+                }
+            }
+            return;
+        }
         match kind {
             TOUCH_DOWN => self.pressed = self.hit(x, y),
             TOUCH_UP => {
@@ -311,25 +405,21 @@ impl App {
                     return;
                 }
                 match h {
-                    Hit::Back if self.model.open.is_some() => {
-                        self.model.open = None;
-                        self.model.confirm = false;
-                    }
+                    Hit::Back if self.model.open.is_some() => self.model.open = None,
                     Hit::Back => {
                         self.leave();
                         self.exit = true;
                     }
                     Hit::Bond(i) => self.model.open = Some(i),
-                    Hit::Forget if self.model.confirm => {
-                        if let Some(b) = self.model.open.and_then(|i| self.model.bonds.get(i)).cloned() {
-                            self.say(&format!("forget {}", b.addr));
+                    Hit::Forget => {
+                        if let Some(b) = self.model.open.and_then(|i| self.model.bonds.get(i)) {
+                            self.dialog = Some(Dialog::new(format!("Forget {}?", b.name), "It has to be paired again before it can be used.", "Forget", Tone::Fault));
                         }
                     }
-                    Hit::Forget => self.model.confirm = true,
                     Hit::Near(i) if self.model.pairing.is_none() => {
                         if let Some(n) = self.model.nearby.get(i).cloned() {
                             self.model.pairing = Some(n.addr.clone());
-                            self.model.note = format!("Pairing with {}…", n.name);
+                            self.model.note = format!("Pairing with {}\u{2026}", n.name);
                             self.model.note_bad = false;
                             self.say(&format!("pair {}", n.addr));
                         }
@@ -342,70 +432,41 @@ impl App {
         }
     }
 
-    pub fn draw(&self, c: &mut Canvas, f: &Fonts) {
-        draw(c, f, &self.model, self.pressed, self.scanning());
+    pub fn draw(&self, c: &mut Canvas, _old: &Fonts) {
+        let f = &self.fonts;
+        let m = &self.model;
+        parts::ground(c);
+        parts::back(c, self.pressed == Some(Hit::Back));
+        let title = m.open.and_then(|i| m.bonds.get(i)).map_or("Bluetooth".to_string(), |b| f.fit(fp::t().readout_md, &b.name, FULL - layout::INSET));
+        parts::title(c, f, &title, true);
+        let x = layout::MARGIN;
+        for block in self.plan() {
+            match block {
+                Block::Label(text, y) => {
+                    parts::note(c, f, text, x, y, FULL);
+                }
+                Block::Empty(text, y) => f.label(c, fp::t().readout_sm, text, x + layout::PAD, y, fp::g().ink_1),
+                Block::List { y, rows, hits, lamps, spin } => {
+                    let pressed = self.pressed.and_then(|p| hits.iter().position(|h| *h == Some(p)));
+                    let tops = parts::list(c, f, x, y, FULL, &rows, pressed);
+                    for i in 0..rows.len() {
+                        let h = tops[i + 1] - tops[i];
+                        fpage::row_lamp(c, x, FULL, tops[i], h, lamps[i]);
+                        if spin[i] {
+                            fpage::row_spinner(c, x, FULL, tops[i], h);
+                        }
+                    }
+                }
+            }
+        }
+        fp::home_indicator(c);
+        if let Some(d) = &self.dialog {
+            d.draw(c, f);
+        }
+        if let Some((heading, _)) = &self.notice {
+            parts::notice(c, f, heading, "", None, false, parts::NOTICE_TOP);
+        }
     }
-}
-
-pub fn draw(c: &mut Canvas, f: &Fonts, m: &Model, pressed: Option<Hit>, scanning: bool) {
-    c.fill(c.bounds(), PAPER());
-    let bg = |h: Hit| if pressed == Some(h) { PAPER_PRESSED() } else { PAPER_RAISED() };
-    if let Some(i) = m.open {
-        let Some(b) = m.bonds.get(i) else { return };
-        f.bold(24.0).draw(c, "< Bluetooth", 34, 130, if pressed == Some(Hit::Back) { VIOLET() } else { CREAM() });
-
-        let title = f.bold(48.0);
-        title.draw(c, &title.fit(&b.name, W as i32 - 68), 34, 204, CREAM());
-        let kind = if b.hid { "Keyboard or mouse · reconnects by itself" } else { "Paired" };
-        f.regular(25.0).draw(c, kind, 36, 256, MUTED());
-        f.regular(23.0).draw(c, &b.addr, 36, 298, MUTED());
-        slab(c, FORGET, 22.0, bg(Hit::Forget));
-        let label = if m.confirm { "Tap again to forget" } else { "Forget this device" };
-        f.bold(30.0).centered(c, label, FORGET.x0, FORGET.x1, FORGET.y0 + 66, ALERT());
-        return;
-    }
-    f.bold(24.0).draw(c, "< Settings", 34, 130, if pressed == Some(Hit::Back) { VIOLET() } else { CREAM() });
-
-    f.bold(48.0).draw(c, "Bluetooth", 34, 204, CREAM());
-    let card = Rect::new(40, 220, W as i32 - 40, 360);
-    slab(c, card, 30.0, PAPER_RAISED());
-    let (head, line) = if m.ready {
-        ("On", if m.note.is_empty() { "Pair keyboards, mice and other devices below" } else { m.note.as_str() })
-    } else if m.down {
-        ("Off", "It runs while Wi-Fi is on (it shares the chip)")
-    } else {
-        ("Starting…", if m.note.is_empty() { "" } else { m.note.as_str() })
-    };
-    f.medium(36.0).draw(c, head, 80, 290, if m.ready { VIOLET() } else { CREAM() });
-    let small = f.regular(25.0);
-    small.draw(c, &small.fit(line, card.width() - 80), 80, 334, if m.note_bad { ALERT() } else { MUTED() });
-    let label = f.medium(23.0);
-    label.draw(c, "MY DEVICES", 48, LIST_TOP - 20, MUTED());
-    let (name, sub) = (f.medium(33.0), f.regular(24.0));
-    for (i, b) in m.bonds.iter().enumerate() {
-        let r = row(i);
-        slab(c, r, 24.0, bg(Hit::Bond(i)));
-        name.draw(c, &name.fit(&b.name, r.width() - 120), r.x0 + 32, r.y0 + 50, CREAM());
-        sub.draw(c, if b.hid { "Keyboard or mouse" } else { "Paired" }, r.x0 + 32, r.y0 + 88, MUTED());
-    }
-    if m.bonds.is_empty() {
-        sub.draw(c, "None yet", 48, LIST_TOP + 40, MUTED());
-    }
-    let top = near_row(m.bonds.len(), 0).y0;
-    label.draw(c, if scanning { "NEARBY · LOOKING…" } else { "NEARBY" }, 48, top - 20, MUTED());
-    let shown = NEAR_SHOWN.saturating_sub(m.bonds.len().saturating_sub(1));
-    for (i, n) in m.nearby.iter().take(shown).enumerate() {
-        let r = near_row(m.bonds.len(), i);
-        slab(c, r, 24.0, bg(Hit::Near(i)));
-        name.draw(c, &name.fit(&n.name, r.width() - 120), r.x0 + 32, r.y0 + 50, CREAM());
-        let state = if m.pairing.as_deref() == Some(n.addr.as_str()) { "Pairing…" } else { "Tap to pair" };
-        sub.draw(c, state, r.x0 + 32, r.y0 + 88, if m.pairing.is_some() { VIOLET() } else { MUTED() });
-    }
-    if m.nearby.is_empty() && m.ready {
-        sub.draw(c, if scanning { "Looking for devices…" } else { "No devices found" }, 48, top + 44, MUTED());
-    }
-    slab(c, SCAN, 30.0, bg(Hit::Scan));
-    f.bold(34.0).centered(c, if scanning { "Scanning…" } else { "Scan again" }, SCAN.x0, SCAN.x1, SCAN.y0 + 70, if scanning { MUTED() } else { CREAM() });
 }
 
 #[cfg(test)]
@@ -442,15 +503,15 @@ mod tests {
     fn preview() {
         let Ok(dir) = std::env::var("SETTINGS_PREVIEW") else { return };
         let fonts = Fonts::load();
-        let mut m = Model::default();
+        let mut app = App::new();
         for l in ["ready 00:00:46:76:63:01/p", "bond e1:00:00:00:00:0b/p hid authenticated 4b6579626f617264",
                   "adv d0:01:02:03:04:05/p -60 4 04094d6163", "adv c0:01:02:03:04:06/r -70 4 0609536570656b"] {
-            m.line(l);
+            app.model.line(l);
         }
         let mut c = Canvas::new(violet::W, violet::H);
         for (name, open) in [("bluetooth-list", None), ("bluetooth-device", Some(0))] {
-            m.open = open;
-            draw(&mut c, &fonts, &m, None, true);
+            app.model.open = open;
+            app.draw(&mut c, &fonts);
             let bytes: Vec<u8> = c.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
             std::fs::write(format!("{dir}/{name}.rgba"), bytes).unwrap();
         }

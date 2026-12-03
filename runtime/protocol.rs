@@ -508,6 +508,10 @@ pub const EV_HOME: u32 = 128;
 pub const EV_VOICE_LEFT: u32 = 256;
 /// Short tap on the right ear of the top band (start when off, mute/unmute when on).
 pub const EV_VOICE_RIGHT: u32 = 512;
+/// The top strip pulled down while the agent is there: its own screen (Faceplate 0.22).
+pub const EV_AGENT_OPEN: u32 = 1024;
+/// The top strip pushed up while the agent is there: the agent goes away.
+pub const EV_AGENT_AWAY: u32 = 2048;
 /// Voice glow state flags in SCREEN_SYNC request tail[4].
 pub const VOICE_ACTIVE: u8 = 1;
 pub const VOICE_MUTED: u8 = 2;

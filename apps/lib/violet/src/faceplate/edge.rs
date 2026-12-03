@@ -1,20 +1,23 @@
-//! Edge (round 19 as corrected the same evening; os/edge.js in the Faceplate reference,
-//! ported as written): the agent's two sides as the system's own dots, set along the edge of
-//! the screen in each top corner. The agent at the left in accent, you at the right in the
-//! softer ink (`ink-2`), in a field the height of `HEIGHT` that follows the screen's corners.
+//! Edge (round 20, with round 21's listening; os/edge.js at ba503af, ported as written): the
+//! agent's two sides as the system's own dots, set along the edge of the screen in each top
+//! corner. The agent at the left in accent, you at the right in the softer ink (`ink-2`), in a
+//! field the height of `HEIGHT` that follows the screen's corners.
 //!
-//! Three rows of dots follow the edge: down the side a little way, round the corner, along
-//! the top toward the middle. In every row the dots are six apart along the row's own line,
-//! so round the corner an inner row has fewer dots and never closer ones. At rest the outer
-//! row is lit faintly near the corner. A voice runs along the rows from the corner outward:
-//! a dot is lit as far as the level, as it was when it left the corner, reaches it. While
-//! the agent thinks, beads of light run outward along its rows. It does not answer a touch.
+//! Two rows of fine dots follow the edge, 4 and 8.5 in from it: down the side a little way,
+//! round the corner, along the top toward the middle. In every row the dots are five apart
+//! along the row's own line, so round the corner the inner row has fewer dots and never closer
+//! ones. A dot at rest is 1.2 across, a lit one 2.3: light is what changes. At rest the outer
+//! row is marked faintly near the corner. A voice runs along the rows from the corner outward
+//! at 320 px a second, read from a history kept in time. While it listens the agent's side is
+//! lit softly near the corner and breathes, once in five seconds; it does not move with sound
+//! (round 21, `interactions::edge_listening`). While the agent thinks, beads of light run
+//! outward along its rows. It does not answer a touch.
+use super::interactions::edge_listening;
 use super::SCALE;
 use crate::{Canvas, Color};
 
-const HIST: usize = 128;
-/// The height of the field.
-pub const HEIGHT: f32 = 128.0;
+/// The height of the field (the reference's canvas, `os-sides`, is 64 high).
+pub const HEIGHT: f32 = 64.0;
 /// The radius of the screen's corners the field follows.
 pub const RADIUS: f32 = 24.0;
 
@@ -25,31 +28,6 @@ pub enum Phase {
     Listening,
     Thinking,
     Speaking,
-}
-
-/// One side's voice: its level, the level followed (up at `rise` a second, down at `fall`),
-/// and what that was over the last frames.
-#[derive(Clone)]
-pub(super) struct Side {
-    pub level: f32,
-    pub eased: f32,
-    hist: [f32; HIST],
-    at: usize,
-}
-
-impl Side {
-    pub fn new() -> Self {
-        Side { level: 0.0, eased: 0.0, hist: [0.0; HIST], at: 0 }
-    }
-    pub fn follow(&mut self, dt: f32, rise: f32, fall: f32) {
-        self.eased += (self.level - self.eased) * (1.0 - (-dt * if self.level > self.eased { rise } else { fall }).exp());
-        self.at = (self.at + 1) % HIST;
-        self.hist[self.at] = self.eased;
-    }
-    /// The level as it was when it left the corner: it runs along the edge at about 300 px a second.
-    pub fn heard(&self, along: f32) -> f32 {
-        self.hist[(self.at + HIST - ((along * 0.2) as usize).min(HIST - 1)) % HIST]
-    }
 }
 
 /// How many of a voice's past levels are kept, and how many a second (`memory` in os/edge.js).
@@ -116,34 +94,44 @@ pub fn smooth(x: f32) -> f32 {
     super::spring::smoothstep(0.0, 1.0, x)
 }
 
-/// From dot to dot along a row, and from row to row.
-const PITCH: f64 = 6.0;
-const ROWS: usize = 3;
-/// The outer row, in from the edge.
-const FIRST: f64 = 5.0;
+/// From dot to dot along the edge · rows · the outer row, in from the edge · from row to row.
+const PITCH: f64 = 5.0;
+const ROWS: usize = 2;
+const FIRST: f64 = 4.0;
+const GAP: f64 = 4.5;
 /// How far the rows run along the top and down the side, from the middle of the corner.
-const TOP: f64 = 150.0;
-const SIDE: f64 = 66.0;
+const TOP: f64 = 104.0;
+const SIDE: f64 = 50.0;
+/// The radius of a dot at rest and fully lit.
+const REST: f32 = 0.6;
+const LIT: f32 = 1.15;
+/// How fast a voice runs along the edge (px a second).
+const SPEED: f32 = 320.0;
 
 #[derive(Clone, Copy, Debug)]
 struct Dot {
-    /// Its place measured on the outer edge: what the voice's delay and reach are counted by.
-    s: f32,
+    /// How far along the outer edge from the middle of the corner (what the voice's delay is
+    /// counted by), and that as a share of the row's run.
+    a: f32,
+    far: f32,
     row: usize,
     x: f32,
     y: f32,
+    /// The row fades out over its last fifth.
+    end: f32,
 }
 
 pub struct Edge {
     dots: Vec<Dot>,
     lit: [Vec<f32>; 2],
-    side: [Side; 2],
+    /// What each dot asks for at this moment, and its glow (for reduced motion and the draw).
+    want: [Vec<f32>; 2],
+    glow: [Vec<f32>; 2],
+    side: [Memory; 2],
     t: f32,
     born: f32,
     width: f32,
     pub phase: Phase,
-    /// How far the island is pulled down (0 to 1).
-    pub pull: f32,
     /// With reduced motion a dot is lit and goes out without easing.
     pub reduced: bool,
 }
@@ -155,18 +143,18 @@ impl Edge {
     }
 
     pub fn with(width: f32, radius: f32) -> Self {
-        let r_screen = (radius as f64).max(FIRST + PITCH * ROWS as f64);
+        let r_screen = (radius as f64).max(FIRST + GAP * ROWS as f64 + 2.0);
         let arc = r_screen * core::f64::consts::FRAC_PI_4;
         let mut dots = Vec::new();
         for row in 0..ROWS {
             // the row's own radius round the corner, and half its arc
-            let d = FIRST + row as f64 * PITCH;
+            let d = FIRST + row as f64 * GAP;
             let r = r_screen - d;
             let half = r * core::f64::consts::FRAC_PI_4;
             let mut u = -(SIDE - arc + half);
             while u <= TOP - arc + half {
                 // the middle of the arc is a dot's place in every row
-                let n = (u / PITCH + 0.5).floor() * PITCH;
+                let n = (u / PITCH).round() * PITCH;
                 let (x, y, s) = if n > half {
                     (r_screen + (n - half), d, arc + (n - half))
                 } else if n < -half {
@@ -175,12 +163,15 @@ impl Edge {
                     let th = core::f64::consts::FRAC_PI_4 + n / r;
                     (r_screen - th.cos() * r, r_screen - th.sin() * r, n / r * r_screen)
                 };
-                dots.push(Dot { s: s as f32, row, x: x as f32, y: y as f32 });
+                let a = s.abs() as f32;
+                let far = a / if s > 0.0 { TOP as f32 } else { SIDE as f32 };
+                dots.push(Dot { a, far, row, x: x as f32, y: y as f32, end: ((1.0 - far) / 0.2).min(1.0) });
                 u += PITCH;
             }
         }
         let n = dots.len();
-        Self { dots, lit: [vec![0.0; n], vec![0.0; n]], side: [Side::new(), Side::new()], t: 0.0, born: 0.0, width, phase: Phase::Idle, pull: 0.0, reduced: false }
+        let zero = || [vec![0.0; n], vec![0.0; n]];
+        Self { dots, lit: zero(), want: zero(), glow: [vec![1.0; n], vec![1.0; n]], side: [Memory::default(), Memory::default()], t: 0.0, born: 0.0, width, phase: Phase::Idle, reduced: false }
     }
 
     /// Dots to a corner.
@@ -188,11 +179,11 @@ impl Edge {
         self.dots.len()
     }
 
-    /// The strip has come into view.
+    /// The edge has come into view.
     pub fn start(&mut self) {
         self.born = 0.0;
         self.lit.iter_mut().for_each(|l| l.iter_mut().for_each(|v| *v = 0.0));
-        self.side = [Side::new(), Side::new()];
+        self.side.iter_mut().for_each(Memory::clear);
     }
 
     /// The two levels of this moment, 0 to 1: the agent's voice and yours.
@@ -201,56 +192,70 @@ impl Edge {
         self.side[1].level = if you.is_finite() { you.clamp(0.0, 1.0) } else { 0.0 };
     }
 
-    /// How far a dot wants to be lit: the level has to reach it, and further along the edge
-    /// and further in asks for more.
-    fn want(&self, side: usize, dot: &Dot) -> f32 {
-        let along = dot.s.abs();
-        let far = along / if dot.s > 0.0 { TOP as f32 } else { SIDE as f32 };
-        if side == 0 && self.phase == Phase::Thinking {
-            (self.t * 5.4 - along / 11.0 - dot.row as f32 * 0.5).sin().max(0.0).powi(3) * (1.0 - far) * if dot.row == 2 { 0.5 } else { 1.0 }
-        } else {
-            ((self.side[side].heard(along) * 1.3 - far * 0.9 - dot.row as f32 * 0.2) * 3.4).clamp(0.0, 1.0)
-        }
-    }
-
+    /// One frame of `dt` seconds (at most 0.05 is counted, as the reference does).
     pub fn step(&mut self, dt: f32) {
+        let dt = dt.clamp(0.0, 0.05);
         self.t += dt;
-        self.born = (self.born + dt / 0.5).min(1.0);
+        self.born = (self.born + dt / 0.45).min(1.0);
         if self.phase == Phase::Idle {
             return;
         }
-        for side in 0..2 {
-            self.side[side].follow(dt, 40.0, 9.0);
+        // the agent is there while it listens: lit softly near the corner, breathing
+        let breath = edge_listening::REACH + edge_listening::BREATH * (self.t * core::f32::consts::TAU / edge_listening::PERIOD).sin();
+        for sd in 0..2 {
+            self.side[sd].step(dt);
+            let thinking = sd == 0 && self.phase == Phase::Thinking;
             for i in 0..self.dots.len() {
-                let want = self.want(side, &self.dots[i]);
-                // lit at once, going out a little slower
-                let lit = &mut self.lit[side][i];
-                *lit += (want - *lit) * (1.0 - (-dt * if want > *lit { 34.0 } else { 10.0 }).exp());
+                let Dot { a, far, row, .. } = self.dots[i];
+                let row_f = row as f32;
+                let (mut want, mut glow) = if thinking {
+                    let wave = 0.5 + 0.5 * (((a - self.t * 84.0) / 44.0 - row_f * 0.12) * core::f32::consts::TAU).cos();
+                    (wave.powi(5) * (1.0 - far).max(0.0).powf(0.7) * if row > 0 { 0.7 } else { 1.0 }, 1.0)
+                } else {
+                    // what the voice was when it left the corner; the inner row a moment later
+                    let lv = self.side[sd].ago(a / SPEED + row_f * 0.02);
+                    (smooth((lv * 1.3 - far - row_f * 0.12) / 0.2), 0.62 + 0.38 * (lv * 1.4).min(1.0))
+                };
+                if sd == 0 {
+                    let here = edge_listening::BRIGHT * smooth((breath - far - edge_listening::INNER_ROW_LESS * row_f) / edge_listening::SOFT);
+                    if here > want * glow {
+                        want = here;
+                        glow = 1.0;
+                    }
+                }
+                self.want[sd][i] = want;
+                self.glow[sd][i] = glow;
+                let lit = &mut self.lit[sd][i];
+                *lit += (want - *lit) * (1.0 - (-dt * if want > *lit { 28.0 } else { 9.0 }).exp());
             }
         }
     }
 
     /// Draw the rows with the field's top left at (0, top) in logical pixels: filled circles,
-    /// `accent` at the left, `ink` (the softer ink of the ground, `ink-2`) at the right.
+    /// `accent` at the left, `ink` (the softer ink of what lies under them, `ink-2`) at the right.
     pub fn draw(&self, cv: &mut Canvas, top: f32, accent: Color, ink: Color) {
         if self.phase == Phase::Idle {
             return;
         }
-        let fade = 1.0 - ((self.pull - 0.3) * 3.2).clamp(0.0, 1.0);
-        for side in 0..2 {
-            let color = if side == 0 { accent } else { ink };
+        let show = smooth(self.born);
+        for sd in 0..2 {
+            let color = if sd == 0 { accent } else { ink };
             for (i, dot) in self.dots.iter().enumerate() {
-                let far = dot.s.abs() / if dot.s > 0.0 { TOP as f32 } else { SIDE as f32 };
-                let on = if self.reduced { self.want(side, dot) } else { self.lit[side][i] };
-                // the edge is marked: the outer row faintly, the others barely
-                let rest = if dot.row == 0 { 0.34 * (1.0 - far).max(0.0).powf(1.4) } else { 0.1 * (1.0 - far).max(0.0).powi(2) };
-                let foot = if dot.y > HEIGHT - 16.0 { ((HEIGHT - dot.y) / 16.0).max(0.0) } else { 1.0 };
-                let alpha = (rest + on).min(1.0) * fade * self.born * foot;
+                let on = if self.reduced { self.want[sd][i] } else { self.lit[sd][i] };
+                // the agent's side at rest is marked more strongly than yours (round 24)
+                let f1 = (1.0 - dot.far).max(0.0);
+                let rest = match (sd, dot.row) {
+                    (0, 0) => edge_listening::MARKED[0] * f1.powf(0.9),
+                    (0, _) => edge_listening::MARKED[1] * f1.powf(1.2),
+                    (_, 0) => 0.36 * f1.powf(1.2),
+                    _ => 0.18 * f1.powf(1.6),
+                };
+                let alpha = (rest + on * self.glow[sd][i]).min(1.0) * show * dot.end;
                 if alpha < 0.02 {
                     continue;
                 }
-                let x = if side == 1 { self.width - dot.x } else { dot.x };
-                disc(cv, x * SCALE, (top + dot.y) * SCALE, (0.75 + 1.15 * on) * SCALE, color, alpha);
+                let x = if sd == 1 { self.width - dot.x } else { dot.x };
+                disc(cv, x * SCALE, (top + dot.y) * SCALE, (REST + (LIT - REST) * on) * SCALE, color, alpha);
             }
         }
     }
@@ -285,78 +290,85 @@ mod tests {
     }
 
     #[test]
-    fn every_row_has_the_same_six_from_dot_to_dot() {
+    fn two_rows_five_apart_along_their_own_line() {
         let e = Edge::new(360.0);
         for row in 0..ROWS {
             let dots: Vec<&Dot> = e.dots.iter().filter(|d| d.row == row).collect();
             assert!(dots.len() > 25, "{}", dots.len());
             for pair in dots.windows(2) {
                 let gap = (pair[1].x - pair[0].x).hypot(pair[1].y - pair[0].y);
-                // six along the row's own line (round the corner the chord is a hair shorter)
-                assert!((5.6..=6.01).contains(&gap), "row {row}: {gap}");
+                // five along the row's own line (round the corner the chord is a hair shorter)
+                assert!((4.7..=5.01).contains(&gap), "row {row}: {gap}");
             }
             // the row keeps its depth: straight down the side and straight along the top
-            let depth = 5.0 + 6.0 * row as f32;
+            let depth = 4.0 + 4.5 * row as f32;
             assert!((dots[0].x - depth).abs() < 0.01 && (dots[dots.len() - 1].y - depth).abs() < 0.01);
         }
-        // an inner row has fewer dots round the corner, never closer ones
         let per_row: Vec<usize> = (0..ROWS).map(|r| e.dots.iter().filter(|d| d.row == r).count()).collect();
-        assert!(per_row[0] > per_row[1] && per_row[1] > per_row[2], "{per_row:?}");
-        // rows are six apart
-        let on_top: Vec<f32> = (0..ROWS).map(|r| e.dots.iter().filter(|d| d.row == r).last().unwrap().y).collect();
-        assert_eq!(on_top, [5.0, 11.0, 17.0]);
+        assert!(per_row[0] > per_row[1], "{per_row:?}");
+        // nothing reaches 10 in from the top edge along the top, or below the field
+        assert!(e.dots.iter().all(|d| d.y < HEIGHT && (d.x < 24.0 || d.y < 10.0)));
     }
 
     #[test]
-    fn at_rest_the_outer_row_marks_the_edge_and_idle_draws_nothing() {
+    fn idle_draws_nothing() {
         let mut e = Edge::new(360.0);
-        let mut cv = Canvas::new(720, 256);
-        e.draw(&mut cv, 0.0, ACCENT, INK2);
-        assert!(cv.px.iter().all(|p| p & 0x00ff_ffff == 0));
-        e.phase = Phase::Listening;
-        e.start();
+        let mut cv = Canvas::new(720, 128);
         run(&mut e, 1.0);
         e.draw(&mut cv, 0.0, ACCENT, INK2);
-        let strength = |x: f32, y: f32| (cv.px[(y * 2.0) as usize * 720 + (x * 2.0) as usize] >> 16 & 0xff) as i32;
-        // near the corner the outer row is there, the inner ones barely; far along the top it fades out
-        let near = e.dots.iter().find(|d| d.row == 0 && d.s > 20.0).unwrap();
-        let inner = e.dots.iter().find(|d| d.row == 2 && d.s > 20.0).unwrap();
-        let far = e.dots.iter().filter(|d| d.row == 0).last().unwrap();
-        assert!(strength(near.x, near.y) > strength(inner.x, inner.y) && strength(inner.x, inner.y) > 0);
-        assert!(strength(far.x, far.y) == 0, "the end of the row is gone");
+        assert!(cv.px.iter().all(|p| p & 0x00ff_ffff == 0));
     }
 
     #[test]
-    fn a_voice_lights_the_dots_along_the_edge_as_far_as_it_reaches() {
+    fn listening_the_agents_side_is_lit_softly_and_breathes_without_sound() {
+        let mut e = Edge::new(360.0);
+        e.phase = Phase::Listening;
+        e.start();
+        run(&mut e, 3.0);
+        // the agent's side, silent: at least 0.58 · smooth((0.5 + breath − far − 0.1 row) / 0.3)
+        let near = e.dots.iter().position(|d| d.row == 0 && d.a < 1.0).unwrap();
+        assert!(e.lit[0][near] > 0.5 && e.lit[0][near] <= edge_listening::BRIGHT + 0.001, "{}", e.lit[0][near]);
+        let far = e.dots.iter().position(|d| d.row == 0 && d.far > 0.7).unwrap();
+        assert!(e.lit[0][far] < 0.01);
+        // your side is only marked
+        assert!(e.lit[1].iter().all(|v| *v < 0.01));
+        // it breathes: the reach moves with sin(1.25 t)
+        let lit_now: f32 = e.lit[0].iter().sum();
+        run(&mut e, 2.5);
+        let lit_later: f32 = e.lit[0].iter().sum();
+        assert!((lit_now - lit_later).abs() > 0.05, "{lit_now} {lit_later}");
+        // sound on your side does not move the agent's
+        let before = e.lit[0].clone();
+        e.push(0.0, 1.0);
+        run(&mut e, 0.02);
+        let moved = e.lit[0].iter().zip(&before).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(moved < 0.05, "{moved}");
+    }
+
+    #[test]
+    fn a_voice_runs_along_the_edge_and_wins_where_it_asks_for_more() {
         let reach = |level: f32| {
             let mut e = Edge::new(360.0);
-            e.phase = Phase::Listening;
+            e.phase = Phase::Speaking;
             e.start();
-            e.push(0.0, level);
+            e.push(level, 0.0);
             run(&mut e, 2.0);
-            // only your side
-            assert!(e.lit[0].iter().all(|v| *v < 0.01));
-            let far = e.dots.iter().zip(&e.lit[1]).filter(|(d, l)| d.row == 0 && d.s > 0.0 && **l > 0.5).map(|(d, _)| d.s).fold(0.0, f32::max);
-            let rows = (0..ROWS).filter(|r| e.dots.iter().zip(&e.lit[1]).any(|(d, l)| d.row == *r && *l > 0.5)).count();
-            (far, rows)
+            e.dots.iter().zip(&e.lit[0]).filter(|(d, l)| d.row == 0 && **l > 0.62).map(|(d, _)| d.a).fold(0.0, f32::max)
         };
-        let (soft_far, soft_rows) = reach(0.25);
-        let (full_far, full_rows) = reach(1.0);
-        // a soft voice lights the outer row a short way, a full one all three rows far along the top
-        assert!(soft_rows == 1 && soft_far > 0.0 && soft_far < 60.0, "{soft_far} {soft_rows}");
-        assert!(full_rows == 3 && full_far > 120.0, "{full_far} {full_rows}");
+        // the soft floor reaches about half way; a full voice lights the row further out
+        assert!(reach(1.0) > reach(0.0) + 20.0, "{} {}", reach(1.0), reach(0.0));
     }
 
     #[test]
-    fn thinking_runs_beads_outward_on_the_agents_side_only_and_a_pull_fades_the_rows() {
+    fn thinking_runs_beads_outward_on_the_agents_side_only() {
         let mut e = Edge::new(360.0);
         e.phase = Phase::Thinking;
         e.start();
         run(&mut e, 1.5);
-        assert!(e.lit[0].iter().any(|v| *v > 0.3) && e.lit[1].iter().all(|v| *v < 0.01));
-        e.pull = 0.62;
-        let mut cv = Canvas::new(720, 256);
+        // beyond the listening floor (which ends about half way) a bead is lit
+        assert!(e.dots.iter().zip(&e.lit[0]).any(|(d, v)| d.far > 0.5 && *v > 0.2) && e.lit[1].iter().all(|v| *v < 0.01));
+        let mut cv = Canvas::new(720, 128);
         e.draw(&mut cv, 0.0, ACCENT, INK2);
-        assert!(cv.px.iter().all(|p| p & 0x00ff_ffff == 0), "gone at 0.61");
+        assert!(cv.px.iter().any(|p| p & 0x00ff_ffff != 0));
     }
 }

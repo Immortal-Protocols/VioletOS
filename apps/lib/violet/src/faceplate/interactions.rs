@@ -16,35 +16,122 @@ pub mod push {
     pub const UNDER: f32 = 0.3;
     pub const DISMISS: f32 = 0.5;
 }
+pub mod power {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const HEIGHT: f32 = 81.0;
+    pub const KEY: &str = "fault";
+    pub const BAR: &str = "fault-level";
+    pub const PRINT: &str = "on-fault";
+    pub const HOLD_AT_END: f32 = 0.35;
+}
 pub mod hold {
     #[allow(unused_imports)]
     use super::*;
     pub const SECONDS: f32 = 3.0;
     pub const BACK: f32 = 0.2;
     pub const TICKS: [f32; 2] = [1.0, 2.0];
-    pub const PRINT_TURNS: [f32; 2] = [0.68, 0.78];
     pub const WORDS: [&str; 3] = ["Hold to power off", "Keep holding", "Powering off"];
-    pub const HOLD_AT_END: f32 = 0.35;
-    pub const HEIGHT: f32 = 81.0;
+}
+pub mod slide {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const COMPLETE: f32 = 0.5;
+    pub mod flick {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const SHARE: f32 = 0.3;
+        pub const SPEED: f32 = 150.0;
+    }
+    pub const HOME: Spring = spring(0.3, 1.0);
+    pub const THROUGH: Spring = spring(0.28, 1.0);
+    pub const WORDS: [&str; 3] = ["Slide to power off", "Let go", "Powering off"];
 }
 pub mod soft_edge {
     #[allow(unused_imports)]
     use super::*;
     pub const HEIGHT: f32 = 72.0;
+    pub const TINT: [[f32; 2]; 4] = [[0.0, 0.88], [0.3, 0.66], [0.62, 0.24], [1.0, 0.0]];
     pub const APPEARS: f32 = 24.0;
     #[derive(Clone, Copy, Debug, PartialEq)]
     pub struct Layer { pub blur: f32, pub solid_to: f32, pub gone_at: f32, }
-    pub const LAYERS: [Layer; 6] = [Layer { blur: 0.75, solid_to: 0.78, gone_at: 1.0 }, Layer { blur: 1.5, solid_to: 0.62, gone_at: 0.88 }, Layer { blur: 3.0, solid_to: 0.48, gone_at: 0.74 }, Layer { blur: 6.0, solid_to: 0.34, gone_at: 0.6 }, Layer { blur: 12.0, solid_to: 0.2, gone_at: 0.46 }, Layer { blur: 24.0, solid_to: 0.08, gone_at: 0.32 }];
+    pub const LAYERS: [Layer; 6] = [Layer { blur: 0.5, solid_to: 0.85, gone_at: 1.0 }, Layer { blur: 1.0, solid_to: 0.7, gone_at: 0.92 }, Layer { blur: 2.0, solid_to: 0.55, gone_at: 0.8 }, Layer { blur: 4.0, solid_to: 0.4, gone_at: 0.66 }, Layer { blur: 7.0, solid_to: 0.26, gone_at: 0.52 }, Layer { blur: 10.0, solid_to: 0.12, gone_at: 0.38 }];
+}
+pub mod resize {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const TAU: f32 = 0.085;
+    pub const DURATION: f32 = 0.6;
+    pub const KEY: &str = "press";
+    pub const PULSE: f32 = 1.3;
+}
+pub mod edit_foot {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const REST: &str = "Done";
+    pub const CARRYING: &str = "Delete";
+    pub const OVER: f32 = 1.12;
+    pub mod bin {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const COLS: f32 = 9.0;
+        pub const ROWS: f32 = 9.0;
+        pub const PITCH: f32 = 2.5;
+        pub const DOT: f32 = 2.0;
+        pub const APPEARS: f32 = 0.18;
+        pub const LID_OPEN: f32 = -34.0;
+        pub const LID_SHUTS: f32 = 0.3;
+        pub const SHUT_AFTER: f32 = 0.1;
+        pub const CLACK: &str = "press";
+        pub const STAYS: f32 = 0.75;
+    }
+    pub const SWALLOW: f32 = 0.2;
+}
+pub mod window_edge {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const HEIGHT: f32 = 24.0;
+    pub const APPEARS: f32 = 24.0;
+    pub const THIN: f32 = 16.0;
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    pub struct Layer { pub blur: f32, pub solid_to: f32, pub gone_at: f32, }
+    pub const LAYERS: [Layer; 4] = [Layer { blur: 1.0, solid_to: 0.7, gone_at: 1.0 }, Layer { blur: 2.0, solid_to: 0.45, gone_at: 0.8 }, Layer { blur: 4.0, solid_to: 0.22, gone_at: 0.58 }, Layer { blur: 8.0, solid_to: 0.06, gone_at: 0.36 }];
+}
+pub mod haptics {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const GAP: f32 = 40.0;
+    pub mod compass {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const EVERY: f32 = 30.0;
+        pub const MARK: &str = "tick";
+        pub const CARDINAL: &str = "press";
+        pub const PAST: f32 = 1.5;
+        pub const FACING: &str = "commit";
+        pub const FACING_WITHIN: f32 = 8.0;
+    }
+    pub mod scrub {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const SECOND: &str = "tick";
+        pub const LONG: f32 = 15.0;
+        pub const LONG_MARK: &str = "press";
+        pub const END: &str = "commit";
+    }
+    pub const TABLE: [[&str; 3]; 6] = [["tick", "a step that is one of many", "a key of the keyboard · a step of a slider, a dial, a stepper · a choice in a segmented control, a menu, a checkbox · a dot drawn in Icons · a second on the tape scale · a mark of the compass · a tile changing its size · a piece lifted in Chess · letting go of something that then goes back (the key that powers off, a row swiped aside) · the agent hearing that you stopped"], ["press", "a key that does something at once", "every strong, accent and square key · a digit on the passcode keypad · taking hold of the key that powers off · a long mark on the tape scale · a point of the compass · handing words to the agent"], ["commit", "a state that is now different", "a switch thrown · a sheet or the agent coming up · an application closing to Home · Home entering its edit mode · a tile dropped in its new place · a row swiped far enough to delete when let go · a slider at its end · a marker chosen on the map · facing the point you are guided to · a move made in Chess · the end of the tape while winding"], ["success", "something finished as asked", "the passcode accepted · a fingerprint learnt · a device paired · a picture given to an application · a recording kept · an application installed · the phone powering off"], ["warning", "this cannot be left yet", "a touch beside a sheet that must be answered"], ["error", "refused", "a wrong passcode · a password a network refused · a sum that cannot be worked out"]];
+    pub const NONE: [&str; 6] = ["scrolling, and reaching the end of a list", "a page arriving from the right or a sheet settling (its key already answered)", "the agent speaking, its voices and its edge", "a notice arriving while the phone is in the hand (the island moves; a notice that arrives while the screen is off is the one case with a pattern of its own, to come)", "typing a letter into a field beyond the key itself", "anything that repeats faster than twenty times a second"];
 }
 pub mod edge_listening {
     #[allow(unused_imports)]
     use super::*;
-    pub const BRIGHT: f32 = 0.58;
-    pub const REACH: f32 = 0.5;
+    pub const BRIGHT: f32 = 0.94;
+    pub const REACH: f32 = 0.8;
     pub const SOFT: f32 = 0.3;
     pub const BREATH: f32 = 0.045;
     pub const PERIOD: f32 = 5.03;
     pub const INNER_ROW_LESS: f32 = 0.1;
+    pub const MARKED: [f32; 2] = [0.56, 0.34];
 }
 pub mod island {
     #[allow(unused_imports)]

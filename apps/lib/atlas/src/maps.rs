@@ -737,7 +737,7 @@ impl Maps {
             let facts = format!("{} · {} · {:.0}° from you", place.kind_name(), far(metres), bearing.round() % 360.0);
             f.label(cv, t.label, &f.fit(t.label, &facts, key - space::S12 - inset), inset, y + t.readout_sm.line + space::S4, b.ink_2);
             let travel = if pressed == Some(Hold::Close) { fp::tokens::press::TRAVEL } else { 0.0 };
-            fp::plate(cv, fp::bounds(key + travel, y + travel, size::CONTROL_MD - 2.0 * travel, size::CONTROL_MD - 2.0 * travel), if travel > 0.0 { b.recess } else { b.key_well });
+            fp::plate(cv, fp::bounds(key + travel, y + travel, size::CONTROL_MD - 2.0 * travel, size::CONTROL_MD - 2.0 * travel), if travel > 0.0 { fp::parts::sunk() } else { b.key_well });
             fp::icon(cv, "close", key + (size::CONTROL_MD - size::ICON_SM) / 2.0, y + (size::CONTROL_MD - size::ICON_SM) / 2.0, size::ICON_SM, b.ink_1);
             y += (t.readout_sm.line + space::S4 + t.label.line).max(size::CONTROL_MD) + space::S8;
             let lines = self.note_lines(place);
@@ -795,7 +795,7 @@ impl Maps {
             }
             let site = &self.sites[index];
             let held = pressed == Some(Hold::List(Some(i)));
-            fp::plate(cv, fp::bounds(left, y, parts::FULL, row), if held { b.recess } else { b.key_well });
+            fp::plate(cv, fp::bounds(left, y, parts::FULL, row), if held { fp::parts::sunk() } else { b.key_well });
             // the marker of the map in the tone of the list (round 18: dark discs in a light
             // list were too heavy): round, in `key-well` as the row is, the figure in ink
             let disc = left + layout::PAD_LG - space::S4;
@@ -1121,11 +1121,12 @@ mod tests {
     }
     use std::time::Duration;
 
-    const HOME: Point = Point { lat: 50.1802, lon: 8.5088 };
+    /// Where the reference's "you" stands: the middle of Lastbook's Berlin set (os/earth.js, round 23).
+    const HOME: Point = Point { lat: 52.52, lon: 13.405 };
 
-    /// Maps over the bundled town, standing at the reference's home, with no handset under it.
+    /// Maps over the bundled map set, standing at the reference's home, with no handset under it.
     fn town() -> Maps {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/maps/kronberg.vmap");
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/maps/berlin.vmap");
         let places = Atlas::open(Path::new(path)).unwrap().places(HOME, REGION).unwrap();
         let mut maps = Maps::with(Vec::new());
         maps.place(places, HOME);
@@ -1250,16 +1251,17 @@ mod tests {
         let mut maps = town();
         // handoff/screens/maps-list.json
         let names: Vec<String> = maps.results().iter().take(6).map(|&i| maps.sites[i].place.label()).collect();
-        assert_eq!(names, ["Hof-Apotheke", "Sultan's Garten", "Park-Apotheke", "Flach", "Rewe", "Stadthalle Kronberg"]);
+        assert_eq!(names, ["Shelter", "Lido Multishop", "Humboldt-Universität zu Berlin Universitätsbibliothek Zweigbibliothek Theologie", "dm", "REWE City", "Apotheke Hackesches Quartier"]);
         assert!(maps.results().len() <= RESULTS);
         assert!(maps.results().iter().all(|&i| maps.sites[i].place.layer() != PLACE), "places are not listed under All");
         // the water layer: its own points on the map, and the landmarks that always stay
         maps.layer = 2;
         maps.show();
         assert!(maps.results().iter().all(|&i| maps.sites[i].place.layer() == 1));
-        assert_eq!(maps.sites[maps.results()[0]].place.label(), "Spring");
+        // handoff/screens/maps-card.json: the nearest water is a tap, 390 m away
+        assert_eq!(maps.sites[maps.results()[0]].place.label(), "Drinking water");
+        // (the centre of Berlin has no castle and no station among its points: no landmark stays)
         assert!(maps.shown.iter().all(|&i| maps.sites[i].place.layer() == 1 || maps.sites[i].place.landmark()));
-        assert!(maps.shown.iter().any(|&i| maps.sites[i].place.landmark()));
         // search looks in the name, the kind and the layer, whatever layer is shown
         maps.query = "apo".into();
         let found: Vec<String> = maps.results().iter().map(|&i| maps.sites[i].place.label()).collect();

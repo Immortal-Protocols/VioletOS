@@ -959,7 +959,7 @@ impl Runtime {
         let done = motion.advance(now);
         if let (Some(home), true) = (home, motion.dirty) {
             // (on the Moto G Play the app's top rows are its own, under the band drawn over them)
-            let band = if cfg!(fogona_board) { 0 } else { super::sysui::BAND_H };
+            let band = if cfg!(band_over_app) { 0 } else { super::sysui::BAND_H };
             let Some(dst) = super::scanout::target(0, band, W as u32, H as u32) else {
                 // Leave the last visible position and spring time intact while Display owns the buffer.
                 self.shell.motion.as_mut().unwrap().retry_at(now);

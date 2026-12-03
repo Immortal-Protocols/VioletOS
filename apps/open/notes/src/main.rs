@@ -144,12 +144,13 @@ fn key_height(up: f32) -> f32 {
     keyboard::key_height(fp::look().key, up)
 }
 
-/// The head is pinned: the title, 16 under it the search field, 16 under that the window.
+/// The head is pinned (Round 23, the pattern's): the title, 8 under it the search field, 16
+/// under that the window.
 /// The deck is one module high at rest and rides on the keyboard, getting low with its key
 /// (`81 − (81 − 48) · up`); the key, `high` now, stands in the middle of the row (as the
 /// reference's pictures measure it: `notes-typing`, `home-compact-apps`).
 fn frame(up: f32, high: f32) -> Frame {
-    let search = parts::title_top(false) + fp::t().readout_md.line + layout::STACK_MD;
+    let search = parts::head_follows(false);
     // (the row is as high as its key gets low: a key kept at its own height keeps its row)
     let module = tokens::module(W, layout::COLS_COMPACT);
     let module = if high < fp::look().key { keyboard::key_height(module, (fp::look().key - high) / (fp::look().key - size::CONTROL_MD)) } else { module };
@@ -157,7 +158,7 @@ fn frame(up: f32, high: f32) -> Frame {
     let high = high.min(module);
     Frame {
         search,
-        window: (search + size::CONTROL_MD + layout::STACK_MD, deck - layout::SEAM),
+        window: (parts::head_foot(false, size::CONTROL_MD), deck - layout::SEAM),
         key: (layout::MARGIN, deck + (module - high) / 2.0, FULL, high),
     }
 }
@@ -582,11 +583,12 @@ impl Notes {
                 }
             }
         }
-        // what scrolls is cut round where the window cuts it
+        // what scrolls is cut round where the window cuts it, and soft at its top once it has
+        // been scrolled
         let half = (foot - top) / 2.0;
         if self.scroll > 0.0 {
             cv.set_clip(clip.intersect(fp::bounds(layout::MARGIN, top, FULL, half)));
-            parts::round_window(cv, layout::MARGIN, top, FULL, foot - top);
+            parts::scroll_window(cv, layout::MARGIN, top, FULL, foot - top, self.scroll);
         }
         if y - layout::SEAM > foot {
             cv.set_clip(clip.intersect(fp::bounds(layout::MARGIN, top + half, FULL, foot - top - half)));
@@ -1286,13 +1288,13 @@ mod tests {
         assert_eq!(bars[1].day, when(now - 2 * 86400));
     }
 
-    /// handoff/screens/notes.json: the head is pinned, the bars follow in the window.
+    /// handoff/screens/notes.json (Round 23): the head is pinned, the bars follow in the window.
     #[test]
     fn the_first_screen_measures_as_the_reference_does() {
         let _look = dressed(&[]);
         let notes = fresh("measures");
         let at = frame(0.0, key_height(0.0));
-        assert_eq!(at, Frame { search: 106.0, window: (170.0, 703.0), key: (12.0, 707.0, 336.0, 81.0) });
+        assert_eq!(at, Frame { search: 98.0, window: (162.0, 703.0), key: (12.0, 707.0, 336.0, 81.0) });
         let heights: Vec<f32> = notes.bars().iter().map(|b| b.height).collect();
         assert_eq!(heights, [82.0, 66.0, 66.0]);
         // the day stands on the baseline of the first line: 8 lower in small type
@@ -1321,7 +1323,7 @@ mod tests {
         // handoff/screens/home-compact-apps.json: 56 high, in the middle of its module
         let _look = dressed(&[("density", "compact")]);
         assert_eq!(frame(0.0, key_height(0.0)).key, (12.0, 719.5, 336.0, 56.0));
-        assert_eq!(frame(0.0, key_height(0.0)).window, (170.0, 703.0));
+        assert_eq!(frame(0.0, key_height(0.0)).window, (162.0, 703.0));
     }
 
     /// Round 17, handoff/screens/notes-typing.json: over the keyboard the key is a control high.
@@ -1369,11 +1371,11 @@ mod tests {
 
     #[test]
     fn large_type_moves_the_head_and_raises_the_bars() {
-        // handoff/screens/look-large-type-notes.json
+        // handoff/screens/look-large-type-notes.json (Round 23): the field 108, the first bar 172
         let _look = dressed(&[("typeScale", "large")]);
         let notes = fresh("large");
-        assert_eq!(frame(0.0, key_height(0.0)).search, 116.0);
-        assert_eq!(frame(0.0, key_height(0.0)).window.0, 180.0);
+        assert_eq!(frame(0.0, key_height(0.0)).search, 108.0);
+        assert_eq!(frame(0.0, key_height(0.0)).window.0, 172.0);
         let heights: Vec<f32> = notes.bars().iter().map(|b| b.height).collect();
         assert_eq!(heights, [84.0, 68.0, 68.0]);
         assert_eq!(baseline(&notes.fonts, fp::t().heading) - baseline(&notes.fonts, fp::t().fine), 10.0);
@@ -1464,7 +1466,9 @@ mod tests {
 
     #[test]
     fn a_bar_is_drawn_in_the_roles_of_a_box_on_the_ground_of_the_look() {
-        // handoff/screens/colours-graphite-notes.json: ground 800, boxes 700
+        // handoff/screens/colours-graphite-notes.json (Round 23): ground 800, boxes 700; the
+        // first bar at 162, the search field at 98 in its own tone, `key-field`: under dark
+        // boxes the well's step, here stone 800 (#353431), the ground's
         let _look = dressed(&[("ground", "800"), ("box", "700")]);
         let mut notes = fresh("graphite");
         let mut cv = Canvas::new(violet::W, violet::H);
@@ -1472,7 +1476,11 @@ mod tests {
         let rgb = |x: f32, y: f32| cv.get(fp::px(x), fp::px(y)) & 0x00ff_ffff;
         assert_eq!(rgb(6.0, 400.0), 0x353431);
         assert_eq!(rgb(180.0, 176.0), 0x4B4A46);
-        assert_eq!(rgb(180.0, 112.0), 0x4B4A46);
+        // (the reference draws the field in the ground's own tone here, #353431; the owner asked
+        // that it always stand a little apart, so where the rule gives the ground the port takes
+        // the pressed step: parts::field_tone)
+        assert_eq!(rgb(180.0, 112.0), fp::parts::field_tone() & 0x00ff_ffff);
+        assert_ne!(rgb(180.0, 112.0), 0x353431, "the field stands apart from the ground");
         // the large key is the black key of the boxes: on a dark box it is light
         assert_eq!(rgb(20.0, 715.0), 0xBEBDB4);
         assert_eq!(notes.hits.len(), 3);

@@ -122,7 +122,7 @@ fn reboot(v: &Model, now: u64) -> Pass {
 
 #[test]
 fn band_rows() {
-    if cfg!(fogona_board) {
+    if cfg!(band_over_app) {
         // the handset: the app's top rows are shown, the band printed over them
         assert_eq!(app_rows(0, 1600, false), Some((0, 1600)));
         assert_eq!(app_rows(10, 20, false), Some((10, 20)));

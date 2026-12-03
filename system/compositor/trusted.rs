@@ -27,7 +27,7 @@ pub const HEIGHT: u32 = 1600;
 pub fn app_rows(y0: u32, y1: u32, covered: bool) -> Option<(u32, u32)> {
     // (the band is drawn over the app's own top rows on a board that copies them: they are
     // the app's too, and the beam is watched for them as well)
-    let y0 = if cfg!(fogona_board) { y0 } else { y0.max(BAND_H) };
+    let y0 = if cfg!(band_over_app) { y0 } else { y0.max(BAND_H) };
     (!covered && y0 < y1).then_some((y0, y1))
 }
 

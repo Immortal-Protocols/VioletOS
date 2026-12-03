@@ -1,14 +1,16 @@
-//! Music as Faceplate draws it (os/apps/music.js): a shelf of mixtapes, one tape and its
-//! tracks, the mini player, and the player built like a pocket radio: a loudspeaker grille,
-//! a label plate, a tape scale behind a fixed line, a few large keys and a bar for the volume.
+//! Music as Faceplate draws it (os/apps/music.js): the genres (Round 23: two to a row, each
+//! Home's own square half tile with its name and its mark), a genre's mixtapes, one tape and
+//! its tracks, the mini player, and the player built like a pocket radio: a loudspeaker
+//! grille, a label plate, a tape scale behind a fixed line, a few large keys and a bar for
+//! the volume.
 use crate::{
     kit::{self, Kit, Size, H, W},
     library::Track,
     player::BANDS,
-    ui::View,
+    tapes::{self, Tape},
+    ui::{PlaylistKind, View},
 };
 use std::{
-    collections::BTreeMap,
     f32::consts::PI,
     time::{Duration, Instant},
 };
@@ -25,12 +27,50 @@ use violet::{
     Canvas,
 };
 
-pub fn tapes(tracks: &[Track]) -> Vec<(&str, Vec<&Track>)> {
-    let mut tapes = BTreeMap::<&str, Vec<&Track>>::new();
-    for t in tracks {
-        tapes.entry(t.station.as_str()).or_default().push(t)
+/// The screen in view is a list of tracks (a tape, or one of the older look's lists).
+fn rows_page(view: &View) -> bool {
+    matches!(view, View::Playlist(kind) if !matches!(kind, PlaylistKind::Genre(_)))
+}
+
+/// The genre whose mixtapes are in view.
+fn genre_page(view: &View) -> Option<&str> {
+    match view {
+        View::Playlist(PlaylistKind::Genre(g)) => Some(g),
+        _ => None,
     }
-    tapes.into_iter().collect()
+}
+
+/// What the first screen and a genre's screen hold: a genre (its place in the feed) or a tape
+/// (its place among all tapes).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Item {
+    Genre(usize),
+    Tape(usize),
+}
+
+/// The genres and tapes of the library, and where each one shown stands in the list
+/// (x, y from the top of what scrolls, width, height).
+struct Shelf<'a> {
+    genres: Vec<&'a str>,
+    tapes: Vec<Tape<'a>>,
+    items: Vec<(Item, f32, f32, f32, f32)>,
+    height: f32,
+}
+
+/// A name broken into lines no wider than `width`; a name that takes two lines is broken
+/// where the two are most alike in length (`text-wrap: balance`: "Future / French House").
+fn balanced(f: &fp::Typography, style: Style, text: &str, width: f32) -> Vec<String> {
+    let lines = parts::wrap(f, style, text, width);
+    if lines.len() != 2 {
+        return lines;
+    }
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let longer = |(a, b): &(String, String)| f.width(style, a).max(f.width(style, b));
+    (1..words.len())
+        .map(|at| (words[..at].join(" "), words[at..].join(" ")))
+        .filter(|pair| longer(pair) <= width)
+        .min_by(|p, q| longer(p).total_cmp(&longer(q)))
+        .map_or(lines, |(a, b)| vec![a, b])
 }
 
 /// Minutes and seconds, to the nearest second (`short` of the reference).
@@ -57,7 +97,10 @@ pub struct Scene<'a> {
 /// What a touch asks for; the application carries it out.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Action {
-    OpenTape(String),
+    /// A genre opens to its mixtapes.
+    OpenGenre(String),
+    /// A mixtape: its genre and its name.
+    OpenTape(String, String),
     Back,
     /// Play a track of the list in view (its place in the list) and open the player.
     PlayRow(usize),
@@ -77,7 +120,8 @@ enum Hit {
     /// The search field, and the quiet key in it that clears it.
     Search,
     Clear,
-    Tile(usize),
+    /// A genre or a tape of the list in view (its place in `Shelf::items`).
+    Item(usize),
     Row(usize),
     Back,
     Close,
@@ -249,11 +293,14 @@ pub struct Music {
     on_keys: bool,
     /// How far the keyboard is up, 0 to 1: the deck rides on it and its key gives way.
     stale: bool,
+    /// Where the lists under the screen in view stood when it was opened over them: going
+    /// back finds each where it was left.
+    kept: Vec<f32>,
 }
 
 impl Music {
     pub fn new() -> Self {
-        Self { native: true, patterns: Vec::new(), k: Kit::load(), scroll: fp::scroll::Scroller::new(1.0, 0.0), stamp: 0, offer: Default::default(), pressed: None, down: None, swing: Motion::at(0.), leaving: None, began: Instant::now(), search: String::new(), typing: false, keys: Keyboard::with_action("search"), on_keys: false, stale: false }
+        Self { native: true, patterns: Vec::new(), k: Kit::load(), scroll: fp::scroll::Scroller::new(1.0, 0.0), stamp: 0, offer: Default::default(), pressed: None, down: None, swing: Motion::at(0.), leaving: None, began: Instant::now(), search: String::new(), typing: false, keys: Keyboard::with_action("search"), on_keys: false, stale: false, kept: Vec::new() }
     }
 
     /// A screen comes into view: its list starts at its top and nothing is held.
@@ -265,6 +312,20 @@ impl Music {
         self.leaving = None;
         self.pressed = None;
         self.down = None;
+    }
+
+    /// A page opens over the screen in view (a genre, a tape): its list starts at its top,
+    /// and the one under it is kept where it stands.
+    pub fn deeper(&mut self) {
+        self.kept.push(self.scroll.offset());
+        self.enter();
+    }
+
+    /// Back to the screen under this one, its list where it was left.
+    pub fn back(&mut self) {
+        let at = self.kept.pop().unwrap_or(0.);
+        self.enter();
+        self.scroll.set(at);
     }
 
     /// The player comes or goes: nothing is held, and the list under it stays where it was.
@@ -318,10 +379,36 @@ impl Music {
         self.keys.next_tick().filter(|_| self.typing).map(|at| at.saturating_duration_since(Instant::now()))
     }
 
-    /// The mixtapes on the shelf: all of them, or those the search finds by their name or by a track on them.
-    fn shown<'a>(&self, tracks: &'a [Track]) -> Vec<(&'a str, Vec<&'a Track>)> {
+    /// What the first screen or a genre's screen shows, and where. The first screen: the
+    /// genres, two to a row, in their fixed order; with words in the field, the genres that
+    /// have them in their name, then every tape that has them in its name or in a track's
+    /// title. A genre's screen: its mixtapes, one under the other.
+    fn shelf<'a>(&self, s: &Scene<'a>) -> Shelf<'a> {
+        let (genres, tapes) = (tapes::genres(s.tracks), tapes::tapes(s.tracks));
         let q = self.search.trim().to_lowercase();
-        tapes(tracks).into_iter().filter(|(name, list)| q.is_empty() || name.to_lowercase().contains(&q) || list.iter().any(|t| t.title.to_lowercase().contains(&q))).collect()
+        let has = |v: &str| v.to_lowercase().contains(&q);
+        let (grid, list): (Vec<usize>, Vec<usize>) = match genre_page(s.view) {
+            Some(g) => (Vec::new(), (0..tapes.len()).filter(|&i| tapes[i].genre == g).collect()),
+            None if q.is_empty() => ((0..genres.len()).collect(), Vec::new()),
+            None => (
+                (0..genres.len()).filter(|&i| has(genres[i])).collect(),
+                (0..tapes.len()).filter(|&i| has(&tapes[i].name) || tapes[i].tracks.iter().any(|t| has(&t.title))).collect(),
+            ),
+        };
+        // a genre is Home's square half tile: two modules by two
+        let half = kit::columns(0, 2).1;
+        let mut items = Vec::new();
+        let mut y = 0.;
+        for (n, &g) in grid.iter().enumerate() {
+            let x = kit::columns(2 * (n % 2), 2).0;
+            items.push((Item::Genre(g), x, (n / 2) as f32 * (half + layout::SEAM), half, half));
+            y = (n / 2 + 1) as f32 * (half + layout::SEAM);
+        }
+        for &t in &list {
+            items.push((Item::Tape(t), layout::MARGIN, y, FULL, tile_height()));
+            y += tile_height() + layout::SEAM;
+        }
+        Shelf { genres, tapes, items, height: (y - layout::SEAM).max(0.) }
     }
 
     /// Let what moves by itself move on. A grille thrown off the screen asks for its track.
@@ -357,15 +444,27 @@ impl Music {
         s.current.is_some()
     }
 
+    /// The key at the foot: its top, its height and its size. On the first screen it rides on
+    /// the keyboard; on a genre's screen it is a key one module high, on a tape one of 64.
+    fn key_box(&self, s: &Scene) -> (f32, f32, Size) {
+        if rows_page(s.view) {
+            (kit::foot() - Size::Lg.height(), Size::Lg.height(), Size::Lg)
+        } else if genre_page(s.view).is_some() {
+            (kit::foot() - Size::Key.height(), Size::Key.height(), Size::Key)
+        } else {
+            let (top, h) = self.key_frame();
+            (top, h, Size::Key)
+        }
+    }
+
     /// The top of the deck's key, the top of the mini player if there is one, and the window
-    /// the list scrolls in, on the shelf (a key one module high) or on a tape (a key of 64).
+    /// the list scrolls in.
     fn list_frame(&self, s: &Scene) -> (f32, Option<f32>, (f32, f32)) {
         let page = matches!(s.view, View::Playlist(_));
-        let key = if page { kit::foot() - Size::Lg.height() } else { self.deck_row() };
+        let key = self.key_box(s).0;
         let mini = Self::has_mini(s).then(|| key - layout::SEAM - row_height());
-        let head = parts::title_top(page) + fp::t().readout_md.line + layout::STACK_MD;
-        // on the shelf the search field stands under the headline, pinned with it
-        let top = if page { head } else { head + size::CONTROL_MD + layout::STACK_MD };
+        // the head of a screen: the title, 8, the search field, 16 (Round 23); a page has no field
+        let top = parts::head_foot(page, if page { 0. } else { size::CONTROL_MD });
         (key, mini, (top, mini.unwrap_or(key) - layout::SEAM))
     }
 
@@ -390,22 +489,15 @@ impl Music {
         (self.deck_row(), h)
     }
 
+    /// The search field stands 8 under the title (Round 23: "title, 8, search field, 16").
     fn search_top() -> f32 {
-        parts::title_top(false) + fp::t().readout_md.line + layout::STACK_MD
-    }
-
-    fn step(s: &Scene) -> f32 {
-        layout::SEAM + if matches!(s.view, View::Playlist(_)) { row_height() } else { tile_height() }
-    }
-
-    fn count(&self, s: &Scene) -> usize {
-        if matches!(s.view, View::Playlist(_)) { s.filtered.len() } else { self.shown(s.tracks).len() }
+        parts::head_follows(false)
     }
 
     fn most_scroll(&self, s: &Scene) -> f32 {
         let (_, _, (top, bottom)) = self.list_frame(s);
-        let height = self.count(s) as f32 * Self::step(s) - layout::SEAM + space::S24;
-        (height - (bottom - top)).max(0.)
+        let height = if rows_page(s.view) { s.filtered.len() as f32 * (row_height() + layout::SEAM) - layout::SEAM } else { self.shelf(s).height };
+        (height + space::S24 - (bottom - top)).max(0.)
     }
 
     fn hit(&self, s: &Scene, x: f32, y: f32) -> Option<Hit> {
@@ -425,30 +517,34 @@ impl Music {
         if page && parts::back_hit(x, y) {
             return Some(Hit::Back);
         }
-        let (key, mini, (top, bottom)) = self.list_frame(s);
+        let (_, mini, (top, bottom)) = self.list_frame(s);
         if !across {
             return None;
         }
-        let (key_top, key_h) = if page { (key, Size::Lg.height()) } else { self.key_frame() };
+        let (key_top, key_h, _) = self.key_box(s);
         if y >= key_top && y < key_top + key_h {
             return Some(Hit::Generate);
         }
         if !page && y >= Self::search_top() && y < Self::search_top() + size::CONTROL_MD {
             return Some(if !self.search.is_empty() && parts::search_clear_hit(x, layout::MARGIN, FULL) { Hit::Clear } else { Hit::Search });
         }
-        if let Some(my) = mini.filter(|my| y >= *my && y < my + row_height()) {
-            let _ = my;
+        if mini.is_some_and(|my| y >= my && y < my + row_height()) {
             return Some(if x >= layout::MARGIN + FULL - space::S8 - size::CONTROL_MD - space::S8 { Hit::MiniKey } else { Hit::Mini });
         }
         if y < top || y >= bottom {
             return None;
         }
-        if !page && self.shown(s.tracks).is_empty() && parts::offer_hit(x, y, layout::MARGIN, top - self.scroll.offset(), FULL) {
+        let at = y - top + self.scroll.offset();
+        if rows_page(s.view) {
+            let step = row_height() + layout::SEAM;
+            let n = (at / step) as usize;
+            return (n < s.filtered.len() && at - n as f32 * step < row_height()).then_some(Hit::Row(n));
+        }
+        let shelf = self.shelf(s);
+        if !page && shelf.items.is_empty() && parts::offer_hit(x, y, layout::MARGIN, top - self.scroll.offset(), FULL) {
             return Some(Hit::Offer);
         }
-        let at = y - top + self.scroll.offset();
-        let (step, n) = (Self::step(s), (at / Self::step(s)) as usize);
-        (n < self.count(s) && at - n as f32 * step < step - layout::SEAM).then(|| if page { Hit::Row(n) } else { Hit::Tile(n) })
+        shelf.items.iter().position(|&(_, ix, iy, w, h)| x >= ix && x < ix + w && at >= iy && at < iy + h).map(Hit::Item)
     }
 
     fn drag_at(&self, s: &Scene, y: f32) -> Drag {
@@ -627,10 +723,14 @@ impl Music {
                 }
                 asked.push(match hit {
                     Hit::Search | Hit::Clear => return asked,
-                    Hit::Tile(n) => match self.shown(s.tracks).get(n) {
-                        Some((name, _)) => Action::OpenTape((*name).to_owned()),
-                        None => return asked,
-                    },
+                    Hit::Item(n) => {
+                        let shelf = self.shelf(s);
+                        match shelf.items.get(n) {
+                            Some((Item::Genre(g), ..)) => Action::OpenGenre(shelf.genres[*g].to_owned()),
+                            Some((Item::Tape(t), ..)) => Action::OpenTape(shelf.tapes[*t].genre.to_owned(), shelf.tapes[*t].name.clone()),
+                            None => return asked,
+                        }
+                    }
                     Hit::Row(n) => Action::PlayRow(n),
                     Hit::Back => Action::Back,
                     Hit::Close => Action::ClosePlayer,
@@ -641,6 +741,7 @@ impl Music {
                     // the search found nothing: the agent makes it (os.offer)
                     Hit::Offer => Action::Ask(format!("Make me a mixtape: {}", self.search.trim())),
                     Hit::Generate => Action::Ask(match s.view {
+                        View::Playlist(PlaylistKind::Genre(g)) => format!("Make me a mixtape of {g}"),
                         View::Playlist(kind) => format!("Make a new track for the mixtape “{}”", kind.title()),
                         _ => "Make me a new mixtape".into(),
                     }),
@@ -710,7 +811,7 @@ impl Music {
     pub fn draw(&mut self, cv: &mut Canvas, s: &Scene) {
         parts::ground(cv);
         match s.view {
-            View::Stations => self.draw_shelf(cv, s),
+            View::Stations | View::Playlist(PlaylistKind::Genre(_)) => self.draw_shelf(cv, s),
             View::Playlist(_) => self.draw_tape(cv, s),
             View::NowPlaying => self.draw_player(cv, s),
             View::Generate => {}
@@ -722,53 +823,109 @@ impl Music {
         }
     }
 
+    /// The first screen (the genres, or what a search finds) and a genre's screen (its mixtapes).
     fn draw_shelf(&mut self, cv: &mut Canvas, s: &Scene) {
-        parts::title(cv, &self.k.f, "Music", false);
-        parts::search(cv, &self.k.f, layout::MARGIN, Self::search_top(), FULL, "Search music", &self.search, self.typing);
+        let genre = genre_page(s.view);
+        match genre {
+            Some(g) => {
+                parts::back(cv, self.pressed == Some(Hit::Back));
+                parts::title(cv, &self.k.f, g, true);
+            }
+            None => {
+                parts::title(cv, &self.k.f, "Music", false);
+                parts::search(cv, &self.k.f, layout::MARGIN, Self::search_top(), FULL, "Search music", &self.search, self.typing);
+            }
+        }
         let (_, mini, (top, bottom)) = self.list_frame(s);
         let clip = cv.clip();
         cv.set_clip(clip.intersect(fp::bounds(layout::MARGIN, top, FULL, bottom - top)));
-        let (bx, h) = (fp::b(), tile_height());
-        let shown = self.shown(s.tracks);
+        let shelf = self.shelf(s);
         let words = self.search.trim().to_string();
-        if self.offer.track(shown.is_empty().then_some(words.as_str())) {
+        let nothing = shelf.items.is_empty();
+        if self.offer.track((genre.is_none() && nothing && !words.is_empty()).then_some(words.as_str())) {
             // a search that found nothing offers to make it: the bar that hands it to the agent
             parts::offer(cv, &self.k.f, layout::MARGIN, top - self.scroll.offset(), FULL, "Generate", &words, self.offer.frame(), false, self.pressed == Some(Hit::Offer));
+        } else if genre.is_some() && nothing {
+            // a genre with no tape: one line, on the ground (fp-empty, round 17)
+            let style = fp::t().readout_sm;
+            self.k.f.label(cv, style, "No tapes", layout::MARGIN + layout::PAD, top - self.scroll.offset(), fp::g().ink_1);
         }
-        for (i, (name, list)) in shown.iter().enumerate() {
-            let y = top + i as f32 * (h + layout::SEAM) - self.scroll.offset();
+        for (n, &(item, x, y, w, h)) in shelf.items.iter().enumerate() {
+            let y = top + y - self.scroll.offset();
             if y + h < top || y > bottom {
                 continue;
             }
-            // a mixtape: a tile like the ones on Home. Its name at the top, the picture its music makes at the bottom.
-            let held = self.pressed == Some(Hit::Tile(i));
-            let ink = if held { bx.ink_1 } else { bx.ink_2 };
-            fp::tile(cv, fp::bounds(layout::MARGIN, y, FULL, h), if held { bx.key_pressed } else { bx.key });
-            let (left, right) = (layout::MARGIN + layout::PAD_LG, layout::MARGIN + FULL - layout::PAD_LG);
-            let title = fp::t().title;
-            let here = s.current.filter(|t| t.station == *name);
-            let name_room = right - left - if here.is_some() { size::LAMP_MD + space::S8 } else { 0. };
-            self.k.f.label(cv, title, &self.k.f.fit(title, name, name_room), left, y + layout::PAD_LG, ink);
-            if here.is_some() {
-                let lamp = if s.playing { bx.accent } else { bx.lamp_off };
-                parts::lamp(cv, right - size::LAMP_MD / 2., y + layout::PAD_LG + space::S4 + size::LAMP_MD / 2., size::LAMP_MD, lamp);
+            let held = self.pressed == Some(Hit::Item(n));
+            match item {
+                Item::Genre(g) => self.genre_tile(cv, s, shelf.genres[g], g, x, y, w, h, held),
+                // searching, a tape's fine line begins with its genre
+                Item::Tape(t) => self.tape_tile(cv, s, &shelf.tapes[t], x, y, w, h, held, genre.is_none()),
             }
-            // the tape that is playing shows what plays, live; the others the picture of their first track
-            let shown = here.filter(|_| s.playing).unwrap_or(list[0]);
-            self.grille(cv, shown, s, left, y + h - layout::PAD_LG - size::CONTROL_LG, size::CONTROL_LG, HOLES_TILE, ink);
-            let fine = fp::t().fine;
-            let summary = format!("{} tracks · {}", list.len(), time(list.iter().map(|t| t.duration_ms).sum()));
-            self.k.f.label_end(cv, fine, &summary, right, y + h - layout::PAD_LG - fine.line, bx.ink_2);
         }
         cv.set_clip(clip);
-        parts::round_window(cv, layout::MARGIN, top, FULL, bottom - top);
+        parts::scroll_window(cv, layout::MARGIN, top, FULL, bottom - top, self.scroll.offset());
         if let Some(y) = mini {
             self.mini(cv, s, y)
         }
         let held = self.pressed == Some(Hit::Generate);
         let (fill, ink) = parts::key_tones(Tone::Accent, held);
-        let (key_top, key_h) = self.key_frame();
-        kit::key_in(cv, &self.k.f, layout::MARGIN, key_top, FULL, key_h, Size::Key, "Generate", Some("plus"), fill, ink, held);
+        let (key_top, key_h, size) = self.key_box(s);
+        let word = if genre.is_some() { "Generate a tape" } else { "Generate" };
+        kit::key_in(cv, &self.k.f, layout::MARGIN, key_top, FULL, key_h, size, word, Some("plus"), fill, ink, held);
+    }
+
+    /// A genre: Home's own square half tile (`fp-app span="2" rows="2" wrap`). Its name at
+    /// the top left (heading, two lines if it needs them), its mark at the bottom left (48),
+    /// a lamp at the top right when what plays is in it. Nothing else: no count.
+    #[allow(clippy::too_many_arguments)]
+    fn genre_tile(&self, cv: &mut Canvas, s: &Scene, name: &str, index: usize, x: f32, y: f32, w: f32, h: f32, held: bool) {
+        let (f, bx) = (&self.k.f, fp::b());
+        // pressed, it takes the pressed tone, travels and its print darkens (as on Home)
+        let travel = if held { press::TRAVEL } else { 0. };
+        fp::plate(cv, fp::bounds(x + travel, y + travel, w - 2. * travel, h - 2. * travel), if held { bx.key_pressed } else { bx.key });
+        let ink = if held { bx.ink_1 } else { bx.ink_2 };
+        let here = s.current.is_some_and(|c| tapes::genre_of(c) == name);
+        if here {
+            // `now` while it plays, `on` while it waits
+            let lamp = if s.playing { bx.accent } else { bx.active };
+            parts::lamp(cv, x + w - layout::PAD_LG - size::LAMP_MD / 2., y + layout::PAD_LG + layout::SEAM + size::LAMP_MD / 2., size::LAMP_MD, lamp);
+        }
+        let style = fp::t().heading;
+        let room = w - 2. * layout::PAD_LG - if here { size::LAMP_MD + space::S8 } else { 0. };
+        let lines = balanced(f, style, name, room);
+        for (i, line) in lines.iter().take(2).enumerate() {
+            // a third line is not drawn: the second ends in an ellipsis (`line-clamp: 2`)
+            let line = if i == 1 && lines.len() > 2 { f.fit(style, &lines[1..].join(" "), room) } else { f.fit(style, line, room) };
+            f.label(cv, style, &line, x + layout::PAD_LG, y + layout::PAD_LG + i as f32 * style.line, ink);
+        }
+        crate::marks::draw(cv, index, x + layout::PAD_LG, y + h - layout::PAD_LG - space::S48, space::S48, ink);
+    }
+
+    /// A mixtape: a tile like the ones on Home. Its name at the top, the picture its music
+    /// makes at the bottom, how many tracks and how long at the bottom right; found by a
+    /// search, that line begins with its genre.
+    #[allow(clippy::too_many_arguments)]
+    fn tape_tile(&mut self, cv: &mut Canvas, s: &Scene, tape: &Tape, x: f32, y: f32, w: f32, h: f32, held: bool, with_genre: bool) {
+        let bx = fp::b();
+        let ink = if held { bx.ink_1 } else { bx.ink_2 };
+        fp::tile(cv, fp::bounds(x, y, w, h), if held { bx.key_pressed } else { bx.key });
+        let (left, right) = (x + layout::PAD_LG, x + w - layout::PAD_LG);
+        let title = fp::t().title;
+        let here = s.current.filter(|c| tape.holds(c));
+        let name_room = right - left - if here.is_some() { size::LAMP_MD + space::S8 } else { 0. };
+        self.k.f.label(cv, title, &self.k.f.fit(title, &tape.name, name_room), left, y + layout::PAD_LG, ink);
+        if here.is_some() {
+            let lamp = if s.playing { bx.accent } else { bx.lamp_off };
+            parts::lamp(cv, right - size::LAMP_MD / 2., y + layout::PAD_LG + space::S4 + size::LAMP_MD / 2., size::LAMP_MD, lamp);
+        }
+        // the tape that is playing shows what plays, live; the others the picture of their first track
+        let shown = here.filter(|_| s.playing).unwrap_or(tape.tracks[0]);
+        self.grille(cv, shown, s, left, y + h - layout::PAD_LG - size::CONTROL_LG, size::CONTROL_LG, HOLES_TILE, ink);
+        let fine = fp::t().fine;
+        let summary = format!("{} tracks · {}", tape.tracks.len(), time(tape.length_ms()));
+        let summary = if with_genre { format!("{} · {summary}", tape.genre) } else { summary };
+        let room = right - left - size::CONTROL_LG - space::S12;
+        self.k.f.label_end(cv, fine, &self.k.f.fit(fine, &summary, room), right, y + h - layout::PAD_LG - fine.line, bx.ink_2);
     }
 
     fn draw_tape(&mut self, cv: &mut Canvas, s: &Scene) {
@@ -800,7 +957,7 @@ impl Music {
             self.k.f.label_end(cv, data, &length, right, y + (h - data.line) / 2., bx.ink_2);
         }
         cv.set_clip(clip);
-        parts::round_window(cv, layout::MARGIN, top, FULL, bottom - top);
+        parts::scroll_window(cv, layout::MARGIN, top, FULL, bottom - top, self.scroll.offset());
         if let Some(y) = mini {
             self.mini(cv, s, y)
         }
@@ -821,7 +978,7 @@ impl Music {
         let (text_left, top) = (left + size::ICON_LG + space::S12, y + (h - name.line - tape.line) / 2.);
         let room = key - space::S12 - text_left;
         f.label(cv, name, &f.fit(name, &t.title, room), text_left, top, bx.ink_1);
-        f.label(cv, tape, &f.fit(tape, &t.station, room), text_left, top + name.line, bx.ink_2);
+        f.label(cv, tape, &f.fit(tape, &tapes::tape_of(t), room), text_left, top + name.line, bx.ink_2);
         // a key set into a key: the well, and the recess while it is held
         let held = self.pressed == Some(Hit::MiniKey);
         kit::key_in(cv, f, key, y + (h - side) / 2., side, side, Size::Md, "", Some(if s.playing { "pause" } else { "play" }), Some(if held { bx.recess } else { bx.key_well }), bx.ink_1, held);
@@ -840,7 +997,9 @@ impl Music {
     fn plate(&self, cv: &mut Canvas, s: &Scene, t: &Track) {
         let (f, bx, p, h) = (&self.k.f, fp::b(), player(), fp::look().control_lg);
         fp::tile(cv, fp::bounds(layout::MARGIN, p.plate, FULL, h), bx.key);
-        let number = s.tracks.iter().filter(|r| r.station == t.station).position(|r| r.id == t.id).unwrap_or(0) + 1;
+        // its place on its tape
+        let (genre, on) = (tapes::genre_of(t), tapes::tape_of(t));
+        let number = s.tracks.iter().filter(|r| tapes::genre_of(r) == genre && tapes::tape_of(r) == on).position(|r| r.id == t.id).unwrap_or(0) + 1;
         let (number, left, right) = (format!("{number:02}"), layout::MARGIN + layout::PAD_LG, layout::MARGIN + FULL - layout::PAD_LG);
         fp::numerals(cv, &number, left, p.plate + (h - size::ICON_LG) / 2., size::ICON_LG, bx.ink_1);
         let (name, tape, data, fine) = (tight(fp::t().heading, 1.15), micro(), fp::t().data, fp::t().fine);
@@ -852,7 +1011,7 @@ impl Music {
         let room = right - f.width(data, &at).max(f.width(fine, &length)) - space::S16 - text_left;
         let top = p.plate + (h - name.line - tape.line) / 2.;
         f.label(cv, name, &f.fit(name, &t.title, room), text_left, top, bx.ink_1);
-        f.label(cv, tape, &f.fit(tape, &t.station, room), text_left, top + name.line, bx.ink_2);
+        f.label(cv, tape, &f.fit(tape, &on, room), text_left, top + name.line, bx.ink_2);
     }
 
     /// The tape scale (`drawScale`): seconds as ticks sliding behind a fixed line. The line is now.
@@ -932,7 +1091,6 @@ pub fn level_now(player: Option<&crate::player::Player>) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ui::PlaylistKind;
     use violet::faceplate::look::{settings_from, wear};
 
     fn library() -> Vec<Track> {
@@ -945,37 +1103,50 @@ mod tests {
         Scene { view, tracks, filtered, current, playing: current.is_some(), pos_ms: 0, bands: [0.; BANDS], level: 0., volume: 12 }
     }
 
-    /// handoff/screens/music-shelf.json: three mixtapes, their names, tracks and lengths.
+    /// handoff/screens/music-shelf.json: three mixtapes, their names, tracks and lengths; in
+    /// Round 23 each stands in its genre.
     #[test]
     fn the_shelf_holds_the_mixtapes_of_the_reference() {
         let tracks = library();
-        let shown: Vec<_> = tapes(&tracks).iter().map(|(name, list)| (name.to_string(), list.len(), time(list.iter().map(|t| t.duration_ms).sum()))).collect();
-        assert_eq!(shown, [("Field tape".into(), 4, "5:51".into()), ("Night drive".into(), 4, "5:51".into()), ("Workshop".into(), 4, "5:57".into())]);
-        let field: Vec<_> = tracks.iter().filter(|t| t.station == "Field tape").map(|t| (t.title.as_str(), time(t.duration_ms))).collect();
+        let shown: Vec<_> = tapes::tapes(&tracks).iter().map(|k| (k.genre, k.name.clone(), k.tracks.len(), time(k.length_ms()))).collect();
+        assert_eq!(
+            shown,
+            [("Lo-Fi Hip-Hop", "Field tape".into(), 4, "5:51".into()), ("Synth-Pop", "Night drive".into(), 4, "5:51".into()), ("Cool Jazz", "Workshop".into(), 4, "5:57".into())]
+        );
+        let field: Vec<_> = tracks.iter().filter(|t| tapes::tape_of(t) == "Field tape").map(|t| (t.title.as_str(), time(t.duration_ms))).collect();
         assert_eq!(field, [("Side A", "1:26".into()), ("Grey room", "1:27".into()), ("Line out", "1:30".into()), ("Rotary", "1:29".into())]);
     }
 
-    /// handoff/screens/music-shelf.json, music-tape.json, music-mini.json, music-player.json.
+    /// handoff/screens/music-genres.json (Round 23), music-tape.json, music-mini.json, music-player.json.
     #[test]
     fn the_screens_measure_as_the_reference_s() {
         wear(settings_from(&[]));
         let tracks = library();
-        let (shelf, tape) = (View::Stations, View::Playlist(PlaylistKind::Tape("Field tape".into())));
+        let (first, tape) = (View::Stations, View::Playlist(PlaylistKind::Tape("Lo-Fi Hip-Hop".into(), "Field tape".into())));
+        let genre = View::Playlist(PlaylistKind::Genre("Cool Jazz".into()));
         assert_eq!(tile_height(), 144.);
         let mut face = Music::new();
-        // on the shelf the search field stands at 106, the tiles a rhythm under it
-        assert_eq!((Music::search_top(), face.list_frame(&scene(&shelf, &tracks, &[], None))), (106., (707., None, (170., 703.))));
+        // the head: the title, 8, the search field (98), 16, the genres (162)
+        assert_eq!((Music::search_top(), face.list_frame(&scene(&first, &tracks, &[], None))), (98., (707., None, (162., 703.))));
+        // the genres: Home's square half tiles, 166 by 166, two to a row with 4 between
+        let shelf = face.shelf(&scene(&first, &tracks, &[], None));
+        assert_eq!(shelf.items.len(), 18);
+        assert_eq!(&shelf.items[..3], &[(Item::Genre(0), 12., 0., 166., 166.), (Item::Genre(1), 182., 0., 166., 166.), (Item::Genre(2), 12., 170., 166., 166.)]);
+        assert_eq!((shelf.genres[8], shelf.genres[17], shelf.height), ("Lo-Fi Hip-Hop", "Cinematic Hip-Hop", 9. * 170. - 4.));
+        // a genre's screen: its title on the page, its mixtapes, the key one module high
+        assert_eq!(face.list_frame(&scene(&genre, &tracks, &[], None)), (707., None, (154., 703.)));
+        assert_eq!(face.shelf(&scene(&genre, &tracks, &[], None)).items, [(Item::Tape(2), 12., 0., 336., 144.)]);
         assert_eq!(face.list_frame(&scene(&tape, &tracks, &[0, 1, 2, 3], None)), (724., None, (154., 720.)));
         // with something playing the mini player stands over the key, one seam apart
         assert_eq!(face.list_frame(&scene(&tape, &tracks, &[0, 1, 2, 3], Some(&tracks[2]))), (724., Some(656.), (154., 652.)));
-        // the keyboard up: the shelf's key rides on it and is a control high (round 17)
+        // the keyboard up: the first screen's key rides on it and is a control high (round 17)
         face.set_typing(true);
         // (it starts from under the edge: nothing has moved yet)
         assert_eq!((face.deck_row(), face.key_frame()), (707., (707., 81.)));
         face.keys.stand();
         // (handoff/screens/notes-typing.json, 2 December: the key at 512, 48 high, 8 above the keyboard)
         assert_eq!((keyboard::HEIGHT, face.deck_row(), face.key_frame()), (232., 512., (512., 48.)));
-        assert_eq!(face.list_frame(&scene(&shelf, &tracks, &[], None)).2 .1, 508.);
+        assert_eq!(face.list_frame(&scene(&first, &tracks, &[], None)).2 .1, 508.);
         let p = player();
         assert_eq!((p.plate, p.scale, p.keys, p.bar), (535., 603., 655., 740.));
         // the grille: 80 % of the smaller of the face's width less 24 and its height, in the middle
@@ -992,31 +1163,50 @@ mod tests {
             face.touch(TOUCH_DOWN, 2 * x, 2 * y, s);
             face.touch(TOUCH_UP, 2 * x, 2 * y, s)
         };
-        let shelf = View::Stations;
-        let s = scene(&shelf, &tracks, &[], None);
-        assert_eq!(tap(&mut face, &s, 180, 364), [Action::OpenTape("Night drive".into())]);
-        assert_eq!(tap(&mut face, &s, 180, 316), [], "the seam between two tiles is no tile");
-        // a tape is found by its name or by a track on it; nothing found is one line and no tile
-        assert_eq!(tap(&mut face, &s, 100, 130), []);
+        let first = View::Stations;
+        let s = scene(&first, &tracks, &[], None);
+        assert_eq!(tap(&mut face, &s, 100, 250), [Action::OpenGenre("Future French House".into())]);
+        assert_eq!(tap(&mut face, &s, 260, 250), [Action::OpenGenre("Latin House".into())]);
+        assert_eq!(tap(&mut face, &s, 260, 400), [Action::OpenGenre("Synth-Pop".into())]);
+        assert_eq!(tap(&mut face, &s, 180, 250), [], "the seam between two tiles is no tile");
+        assert_eq!(tap(&mut face, &s, 100, 330), [], "nor the seam between two rows");
+        // searching: the genres with the words in their name, then the tapes that have them
+        assert_eq!(tap(&mut face, &s, 100, 120), []);
         assert!(face.typing);
         for c in "solder".chars() {
             face.type_key(Key::Char(c));
         }
-        assert_eq!(face.shown(&tracks).iter().map(|(name, _)| *name).collect::<Vec<_>>(), ["Workshop"]);
+        let found = |face: &Music| {
+            let shelf = face.shelf(&s);
+            shelf.items.iter().map(|(item, ..)| match *item { Item::Genre(g) => shelf.genres[g].to_owned(), Item::Tape(t) => shelf.tapes[t].name.clone() }).collect::<Vec<_>>()
+        };
+        assert_eq!(found(&face), ["Workshop"]);
         face.type_key(Key::Go);
         assert!(!face.typing);
-        assert_eq!(tap(&mut face, &s, 180, 240), [Action::OpenTape("Workshop".into())]);
+        assert_eq!(tap(&mut face, &s, 180, 240), [Action::OpenTape("Cool Jazz".into(), "Workshop".into())]);
+        face.search = "house".into();
+        assert_eq!(found(&face), ["Future French House", "Latin House", "House"]);
+        assert_eq!(tap(&mut face, &s, 100, 400), [Action::OpenGenre("House".into())]);
         face.search = "night".into();
-        assert_eq!(face.shown(&tracks).len(), 1);
+        assert_eq!(tap(&mut face, &s, 180, 240), [Action::OpenTape("Synth-Pop".into(), "Night drive".into())]);
         face.search = "zzz".into();
-        assert!(face.shown(&tracks).is_empty() && tap(&mut face, &s, 180, 240).is_empty());
+        assert!(found(&face).is_empty() && tap(&mut face, &s, 180, 240).is_empty());
         // the search found nothing: the bar under it hands the words to the agent
         assert_eq!(tap(&mut face, &s, 180, 200), [Action::Ask("Make me a mixtape: zzz".into())]);
         face.search.clear();
         assert_eq!(tap(&mut face, &s, 180, 750), [Action::Ask("Make me a new mixtape".into())]);
         // nothing stands at the top right: the key that led to the older look is gone
         assert_eq!(tap(&mut face, &s, 332, 60), []);
-        let tape = View::Playlist(PlaylistKind::Tape("Field tape".into()));
+        // a genre's screen: its mixtapes, back, and the key that asks for a tape of it
+        let genre = View::Playlist(PlaylistKind::Genre("Cool Jazz".into()));
+        let s = scene(&genre, &tracks, &[], None);
+        assert_eq!(tap(&mut face, &s, 180, 200), [Action::OpenTape("Cool Jazz".into(), "Workshop".into())]);
+        assert_eq!(tap(&mut face, &s, 28, 60), [Action::Back]);
+        assert_eq!(tap(&mut face, &s, 180, 750), [Action::Ask("Make me a mixtape of Cool Jazz".into())]);
+        // a genre with no tape: one line, nothing to touch
+        let empty = View::Playlist(PlaylistKind::Genre("House".into()));
+        assert_eq!(tap(&mut face, &scene(&empty, &tracks, &[], None), 180, 200), []);
+        let tape = View::Playlist(PlaylistKind::Tape("Lo-Fi Hip-Hop".into(), "Field tape".into()));
         let list = [0, 1, 2, 3];
         let s = scene(&tape, &tracks, &list, Some(&tracks[2]));
         assert_eq!(tap(&mut face, &s, 180, 250), [Action::PlayRow(1)]);
@@ -1039,6 +1229,20 @@ mod tests {
         wound.pos_ms = 10_000;
         face.down.as_mut().unwrap().drag = Drag::Scale(10_000);
         assert_eq!(face.touch(TOUCH_MOVE, 2 * 216, 2 * 620, &wound), [Action::Seek(8_000)]);
+    }
+
+    #[test]
+    fn going_back_finds_the_list_where_it_was_left() {
+        let mut face = Music::new();
+        face.scroll.set(340.);
+        face.deeper();
+        assert_eq!(face.scroll.offset(), 0.);
+        face.scroll.set(50.);
+        face.deeper();
+        face.back();
+        assert_eq!(face.scroll.offset(), 50.);
+        face.back();
+        assert_eq!(face.scroll.offset(), 340.);
     }
 
     #[test]

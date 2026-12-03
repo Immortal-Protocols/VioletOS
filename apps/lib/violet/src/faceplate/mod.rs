@@ -15,6 +15,8 @@ pub mod spring;
 pub mod themes;
 pub mod tokens;
 pub mod voice;
+/// Round 23: the soft edge at the top of a scrolling window (`fp-screen window`).
+pub mod window;
 
 pub mod swipe;
 pub mod tape;

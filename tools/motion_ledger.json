@@ -48,6 +48,11 @@
   "found": "missing",
   "note": "Design (agent.js:186): a new message rises 36 px from scale 0.92 and opacity 0 to its place over 340 ms on cubic-bezier(0.2,0.9,0.25,1). Port: the conversation is laid out from the bottom and every line is drawn at its final place each frame. No per-message time or Motion exists. The only Instants in agent/src/faceplate.rs are the dictation start, the figure clock and the grille clock (lines 22, 34, 39)."
  },
+ "os/agent.js js: function grow(velocity = 0) { if (!active) return; open = true; closing = false; clearTimeout(hush); haptic('commit'); const thrown = Math.abs(velocity) > 0.4; ": {
+  "value": "function grow(velocity = 0) { if (!active) return; open = true; closing = false; clearTimeout(hush); haptic('commit'); const thrown = Math.abs(velocity) > 0.4; p.to(1, thrown ? { spring: 'throw', velocity } : { spring: OPENS, velocity: (1 - p.value) / OPEN.tau }).then(() => { if (open) e.set(0); }); scrollEnd(); }",
+  "status": "todo",
+  "where": ""
+ },
  "os/agent.js js: function grow(velocity = 0) { if (!active) return; open = true; closing = false; clearTimeout(hush); haptic('commit'); p.to(1, { spring: Math.abs(velocity) > 0.": {
   "value": "function grow(velocity = 0) { if (!active) return; open = true; closing = false; clearTimeout(hush); haptic('commit'); p.to(1, { spring: Math.abs(velocity) > 0.4 ? 'throw' : 'sheet', velocity }).then(() => { if (open) e.set(0); }); scrollEnd(); }",
   "status": "todo",
@@ -83,6 +88,16 @@
   "found": "blocked",
   "note": "sy moves the agent's 36 px strip at the top edge (place(): down = (1+sy)*36) up out of sight on QUICK (0.26/1.0) with velocity -2, 140 or 70 ms after dismiss. That strip is the agent's edge and island band, which system/compositor draws, so the port may not change it.",
   "previous": "setTimeout(() => { if (active) return; sy.to(-1, { spring: QUICK, velocity: -2 }).then((done) => { closing = false; if (done && !active) { strip.hidden = true; win.hidden = true; sides?.stop(); pulse.stop(); tape2.stop(); tape1?.stop(); } }); }, was ? 140 : 70);"
+ },
+ "os/apps/arcade.js .ar-editing .ar-cell {animation}": {
+  "value": "os-tremble 0.14s ease-in-out infinite alternate",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/calculator.js js: const size = new SpringValue(1, { spring: 'snap', precision: 0.001, onUpdate: (v) => { out.style.transform = `scale(${v})`; expr.style.transform = `translateY($": {
+  "value": "const size = new SpringValue(1, { spring: 'snap', precision: 0.001, onUpdate: (v) => { out.style.transform = `scale(${v})`; expr.style.transform = `translateY(${((1 - v) * out.offsetHeight * 0.74).toFixed(1)}px)`; } });",
+  "status": "todo",
+  "where": ""
  },
  "os/apps/calculator.js js: const size = new SpringValue(1, { spring: 'snap', precision: 0.001, onUpdate: (v) => { out.style.transform = `scale(${v})`; } });": {
   "value": "const size = new SpringValue(1, { spring: 'snap', precision: 0.001, onUpdate: (v) => { out.style.transform = `scale(${v})`; } });",
@@ -226,6 +241,21 @@
   "where": "apps/lib/atlas/src/maps.rs:4, 444-450; apps/lib/atlas/src/camera.rs:19-23",
   "found": "missing",
   "note": "The port has no globe key and no zoom out to the whole Earth. maps.rs:4 says the Earth beyond the town is not built, and FARTHEST is 0.06. The FLY spring (0.85, 1) exists only in fly() (maps.rs:449). The Locate key and picking a place use it; no globe toggle does."
+ },
+ "os/apps/meld.js .ml-ladder i {transition}": {
+  "value": "background-color var(--fp-duration-base) var(--fp-ease-standard), scale var(--fp-spring-snap-duration) var(--fp-spring-snap)",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/meld.js .ml-say {transition}": {
+  "value": "opacity var(--fp-duration-quick) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/meld.js js: os.on((key) => { if (['theme', 'appearance', 'ground', 'box'].includes(key)) setTimeout(size, 60); });": {
+  "value": "os.on((key) => { if (['theme', 'appearance', 'ground', 'box'].includes(key)) setTimeout(size, 60); });",
+  "status": "todo",
+  "where": ""
  },
  "os/apps/music.js js: const x = new SpringValue(0, { spring: 'throw', onUpdate: (v) => { stage.style.transform = `translateX(${v}px)`; stage.style.opacity = String(1 - Math.min(1, Ma": {
   "value": "const x = new SpringValue(0, { spring: 'throw', onUpdate: (v) => { stage.style.transform = `translateX(${v}px)`; stage.style.opacity = String(1 - Math.min(1, Math.abs(v) / 320) * 0.7); } });",
@@ -375,6 +405,11 @@
   "status": "todo",
   "where": ""
  },
+ "os/os.css .os-bin-lid {transition}": {
+  "value": "rotate 0.3s linear(0, 0.2979, 0.5071, 0.6539, 0.757, 0.8294, 0.8802, 0.9159, 0.9409, 0.9585, 0.9709, 0.9795, 0.9856, 0.9899, 0.9929, 0.995, 1)",
+  "status": "todo",
+  "where": ""
+ },
  "os/os.css .os-cell {transition}": {
   "value": "scale var(--fp-duration-quick) var(--fp-ease-standard)",
   "status": "todo",
@@ -443,6 +478,11 @@
   "status": "todo",
   "where": ""
  },
+ "os/os.css @keyframes os-grain": {
+  "value": "0% { background-position: 0 0, 0 0; } 25% { background-position: 37px 11px, 0 0; } 50% { background-position: 13px 43px, 0 0; } 75% { background-position: 51px 29px, 0 0; }",
+  "status": "todo",
+  "where": ""
+ },
  "os/os.css @keyframes os-tremble": {
   "value": "from { rotate: -0.7deg; } to { rotate: 0.7deg; }",
   "status": "todo",
@@ -450,12 +490,22 @@
   "found": "partial",
   "note": "The keyframe itself matches: -0.7 deg to 0.7 deg, 0.14 s each way, ease-in-out, tile i 0.037 s ahead, turned about its middle. Differs: (1) os.css:42 `.os-editing .os-cell:nth-child(even) { animation-direction: alternate-reverse; animation-duration: 0.16s; }`. Every second tile turns the opposite way and more slowly, so neighbours rock against each other and drift in and out of phase. tremble::angle gives every tile 0.14 s and the same direction. (2) While a tile is carried, the port stops the tremble for all tiles (main.rs:787, 795, `home.lifted.is_none()`). It draws the others with a leftover ±1 px vertical bob instead (bento.rs:424-427, 140/160 ms by parity). In the design only the lifted cell stops (os.css:45) and the rest keep trembling. (3) Reduced motion (os.css:43) is not honoured."
  },
+ "os/os.css data-accentkey=\"live\"] fp-button[variant=\"accent\"]:not([disabled])::part(surface), [data-accentkey=\"live\"] .os-offer-key {animation}": {
+  "value": "os-grain 0.5s steps(1) infinite",
+  "status": "todo",
+  "where": ""
+ },
  "os/os.css o sides stand in the corners the status bar's time and charge step back, so nothing is printed through them) */ .os-band {transition}": {
   "value": "opacity var(--fp-duration-base) var(--fp-ease-standard)",
   "status": "blocked",
   "where": "system/compositor (status band)",
   "found": "blocked",
   "note": "This fades the status band's opacity over 220 ms when the agent's edge or voices are shown. It lives only in the top band, which the port may not change."
+ },
+ "os/os.css then it takes its room beside the word with its lid open, and when the tile is let go the lid shuts on it */ .os-bin {transition}": {
+  "value": "width 0.18s cubic-bezier(0.2, 0, 0, 1), margin-right 0.18s cubic-bezier(0.2, 0, 0, 1), opacity 0.18s cubic-bezier(0.2, 0, 0, 1)",
+  "status": "todo",
+  "where": ""
  },
  "os/pane.js js: const pos = new SpringValue(size(), { spring: 'sheet', onUpdate: (v) => { el.style.transform = horizontal ? `translateX(${v}px)` : `translateY(${v}px)`; } });": {
   "value": "const pos = new SpringValue(size(), { spring: 'sheet', onUpdate: (v) => { el.style.transform = horizontal ? `translateX(${v}px)` : `translateY(${v}px)`; } });",
@@ -514,6 +564,11 @@
   "found": "missing",
   "note": "A tile dropped on Remove goes into layout.hidden, and the grid is re-packed at once (arrange). The tile does not shrink from 1.04 to 0.3 and fade over 180 ms on cubic-bezier(0.4,0,1,1). The other tiles jump instead of gliding. The home app has no Motion outside pull.rs."
  },
+ "os/shell.js js: cell.animate([{ scale: 1.04, opacity: 1 }, { translate: to, scale: 0.12, opacity: 0 }], { duration: (F.swallow * 1000) / motion.timeScale, easing: 'cubic-bezier": {
+  "value": "cell.animate([{ scale: 1.04, opacity: 1 }, { translate: to, scale: 0.12, opacity: 0 }], { duration: (F.swallow * 1000) / motion.timeScale, easing: 'cubic-bezier(0.4, 0, 1, 1)', fill: 'forwards' }).finished.then(() => setTimeout(() => glide(() => { if (catalogue.some((e) => e.id === id) && !state.installed.includes(id)) os.dismiss(id); else os.remove(id); }), Math.max(0, F.bin.shutAfter + F.bin.lidShuts + 0.05 - F.swallow) * 1000)); // (the others close up once the lid is shut)",
+  "status": "todo",
+  "where": ""
+ },
  "os/shell.js js: const back = [new SpringValue(0, { spring: 'move', onUpdate: (v) => { tx = v; show(); } }), new SpringValue(0, { spring: 'move', onUpdate: (v) => { ty = v; show": {
   "value": "const back = [new SpringValue(0, { spring: 'move', onUpdate: (v) => { tx = v; show(); } }), new SpringValue(0, { spring: 'move', onUpdate: (v) => { ty = v; show(); } })];",
   "status": "todo",
@@ -542,6 +597,11 @@
   "found": "ported",
   "note": "sp is a Motion on named::SHEET, advanced with precision 0.002. Small shared difference: the rest test stops when velocity < precision*10 (faceplate/spring.rs:66); the design uses precision*20 (spring.js:103)."
  },
+ "os/shell.js js: if (moved) c.animate([{ translate: `${(a.left - b.left) / k}px ${(a.top - b.top) / k}px` }, { translate: '0px 0px' }], time);": {
+  "value": "if (moved) c.animate([{ translate: `${(a.left - b.left) / k}px ${(a.top - b.top) / k}px` }, { translate: '0px 0px' }], time);",
+  "status": "todo",
+  "where": ""
+ },
  "os/shell.js js: if (rest < 0.6) { haptic('commit'); close(v); } else m.p.to(1, { spring: 'throw', velocity: v });": {
   "value": "if (rest < 0.6) { haptic('commit'); close(v); } else m.p.to(1, { spring: 'throw', velocity: v });",
   "status": "todo",
@@ -549,12 +609,18 @@
   "found": "partial",
   "note": "Matches: the 0.6 threshold, p clamped to 0.02..1.04 while dragging, going back to the app on THROW with the release velocity, and closing on THROW when |v| > 0.5, otherwise MOVE. Differs: (1) The projection uses gesture::DECELERATION 0.998 (:297); the design uses deceleration-fast 0.99 (shell.js:572), so the same release projects about 5x further. (2) An extra flick rule (v < -0.4 and p < 0.985 closes whatever the length, :299). (3) There is no haptic('commit'): no haptic exists anywhere in runtime or apps, only the tokens."
  },
+ "os/shell.js js: if (sized) { const box = c.querySelector('fp-app'); c.classList.add('os-sizing'); box.animate([{ width: `${a.width / k}px`, height: `${a.height / k}px` }, { wid": {
+  "value": "if (sized) { const box = c.querySelector('fp-app'); c.classList.add('os-sizing'); box.animate([{ width: `${a.width / k}px`, height: `${a.height / k}px` }, { width: `${b.width / k}px`, height: `${b.height / k}px` }], time).finished.then(() => c.classList.remove('os-sizing'), () => c.classList.remove('os-sizing')); }",
+  "status": "todo",
+  "where": ""
+ },
  "os/shell.js js: if (sz) { const id = sz.dataset.sz, now = Object.keys(SIZE).find((k) => { const c = sz.parentElement.querySelector('fp-app'); return SIZE[k][0] === +c.getAttrib": {
-  "value": "if (sz) { const id = sz.dataset.sz, now = Object.keys(SIZE).find((k) => { const c = sz.parentElement.querySelector('fp-app'); return SIZE[k][0] === +c.getAttribute('span') && SIZE[k][1] === +c.getAttribute('rows'); }) || 'half', next = { quarter: 'half', half: 'full', full: 'quarter' }[now]; glide(() => { os.set('sizes', { ...state.sizes, [id]: next }); relayout(); }); haptic('tick'); sz.animate([{ scale: 1 }, { scale: 1.25 }, { scale: 1 }], { duration: 260, easing: 'cubic-bezier(0.2, 0, 0, 1)' }); return; }",
+  "value": "if (sz) { const id = sz.dataset.sz, now = Object.keys(SIZE).find((k) => { const c = sz.parentElement.querySelector('fp-app'); return SIZE[k][0] === +c.getAttribute('span') && SIZE[k][1] === +c.getAttribute('rows'); }) || 'half', next = { quarter: 'half', half: 'full', full: 'quarter' }[now]; resizeInPlace(id, next); haptic(INTERACTIONS.resize.key); sz.animate([{ scale: INTERACTIONS.resize.pulse }, { scale: 1 }], { duration: (INTERACTIONS.resize.duration * 1000) / motion.timeScale, easing: EXPO }); return; }",
   "status": "todo",
   "where": "apps/open/home/src/main.rs:571-576; apps/open/home/src/bento.rs:202-217 (arrange, resize)",
   "found": "missing",
-  "note": "Design (shell.js:389): a tap on the size key (1) pulses the key 1 to 1.25 to 1 over 260 ms on cubic-bezier(0.2,0,0,1) and (2) runs glide(): every tile FLIPs from its old rect to its new one over 320 ms on cubic-bezier(0.2,0,0,1). Port: home.resize() then home.arrange() re-pack the cells, and the next draw shows the new layout at once. There is no Motion or timer in bento.rs or main.rs for either the pulse or the glide. The same glide() is also missing when tiles re-order while one is carried."
+  "note": "Design (shell.js:389): a tap on the size key (1) pulses the key 1 to 1.25 to 1 over 260 ms on cubic-bezier(0.2,0,0,1) and (2) runs glide(): every tile FLIPs from its old rect to its new one over 320 ms on cubic-bezier(0.2,0,0,1). Port: home.resize() then home.arrange() re-pack the cells, and the next draw shows the new layout at once. There is no Motion or timer in bento.rs or main.rs for either the pulse or the glide. The same glide() is also missing when tiles re-order while one is carried.",
+  "previous": "if (sz) { const id = sz.dataset.sz, now = Object.keys(SIZE).find((k) => { const c = sz.parentElement.querySelector('fp-app'); return SIZE[k][0] === +c.getAttribute('span') && SIZE[k][1] === +c.getAttribute('rows'); }) || 'half', next = { quarter: 'half', half: 'full', full: 'quarter' }[now]; glide(() => { os.set('sizes', { ...state.sizes, [id]: next }); relayout(); }); haptic('tick'); sz.animate([{ scale: 1 }, { scale: 1.25 }, { scale: 1 }], { duration: 260, easing: 'cubic-bezier(0.2, 0, 0, 1)' }); return; }"
  },
  "os/shell.js js: kb.setAttribute('layer', 'letters'); kb.context = before(); kb.hidden = false; kbH = kb.offsetHeight || kbH; kbTell(); ky.to(0, { spring: RISE }); screen.setAtt": {
   "value": "kb.setAttribute('layer', 'letters'); kb.context = before(); kb.hidden = false; kbH = kb.offsetHeight || kbH; kbTell(); ky.to(0, { spring: RISE }); screen.setAttribute('data-typing', '');",
@@ -610,6 +676,11 @@
   "status": "todo",
   "where": ""
  },
+ "os/system.js js: const bar = new SpringValue(0, { spring: W.home, precision: 0.001, onUpdate: show });": {
+  "value": "const bar = new SpringValue(0, { spring: W.home, precision: 0.001, onUpdate: show });",
+  "status": "todo",
+  "where": ""
+ },
  "os/system.js js: const shake = new SpringValue(0, { spring: 'snap', onUpdate: (v) => { lamps.style.translate = `${v.toFixed(2)}px 0`; } });": {
   "value": "const shake = new SpringValue(0, { spring: 'snap', onUpdate: (v) => { lamps.style.translate = `${v.toFixed(2)}px 0`; } });",
   "status": "todo",
@@ -617,6 +688,16 @@
  },
  "os/system.js js: const still = () => { const s = rest(); for (const b of p.$$('[data-n], [data-abc]')) b.toggleAttribute('disabled', s > 0 || (b.dataset.n === 'ok' && typed.leng": {
   "value": "const still = () => { const s = rest(); for (const b of p.$$('[data-n], [data-abc]')) b.toggleAttribute('disabled', s > 0 || (b.dataset.n === 'ok' && typed.length < 4)); keys.toggleAttribute('disabled', s > 0); if (s > 0) { line(`try again in ${s < 90 ? `${s} s` : `${Math.ceil(s / 60)} min`}`); timer = setTimeout(still, 500); } else if (head.getAttribute('secondary').startsWith('try again')) line(hint); };",
+  "status": "todo",
+  "where": ""
+ },
+ "os/system.js js: else { armed = false; haptic('tick'); word.textContent = W.words[0]; bar.to(0, { spring: W.home, velocity: v / width }); }": {
+  "value": "else { armed = false; haptic('tick'); word.textContent = W.words[0]; bar.to(0, { spring: W.home, velocity: v / width }); }",
+  "status": "todo",
+  "where": ""
+ },
+ "os/system.js js: if (p >= W.complete || (p >= W.flick.share && v >= W.flick.speed)) { done = true; bar.to(1, { spring: W.through, velocity: v / width }).then(() => { done = fals": {
+  "value": "if (p >= W.complete || (p >= W.flick.share && v >= W.flick.speed)) { done = true; bar.to(1, { spring: W.through, velocity: v / width }).then(() => { done = false; off(); }); }",
   "status": "todo",
   "where": ""
  },

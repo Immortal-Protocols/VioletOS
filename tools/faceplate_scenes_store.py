@@ -10,9 +10,10 @@ STORE_SCENE_MS, which only the Mac build of the Store reads.
 KEY_DOWN, KEY_ENTER = 4, 0x100 | 0x28
 LIFECYCLE, APPS_CHANGED = 7, 5
 NAMES = {"weather": "Weather", "browser": "Browser", "camera": "Camera", "messages": "Messages", "calendar": "Calendar"}
-# rows are 64 high and 4 apart from 170 down; the key is the square of 40 at the right end
-ROW = lambda i: 170 + 68 * i + 32
-KEY_X, FIELD = 316, (120, 130)
+# round 23 (handoff/screens/store.json): the field at 98, 48 high; rows 64 high and 4 apart
+# from 162 down; the key is the square of 40 at the right end
+ROW = lambda i: 162 + 68 * i + 32
+KEY_X, FIELD = 316, (120, 122)
 
 
 def store(settings=None, installed=(), then=None, held_ms=None):

@@ -297,7 +297,7 @@ fn the_open_runtimes_surface_is_shown_below_the_band_only_on(layer: bool) {
     assert_eq!(mode(&mut d, &mut p), Mode::App);
     // Coming to the front composed its surface below the band, and the band is Display's.
     assert_eq!(p.pixel(360, 800), p.surface[(800 * W + 360) as usize]);
-    if cfg!(fogona_board) && !layer {
+    if cfg!(band_over_app) && !layer {
         // the handset: the app's rows reach the top, the band's words printed over them
         assert_eq!(p.pixel(5, 40), p.surface[(40 * W + 5) as usize]);
     } else {
@@ -313,7 +313,7 @@ fn the_open_runtimes_surface_is_shown_below_the_band_only_on(layer: bool) {
         assert_eq!(a.op, OK);
     }
     assert!((BAND_H..H).all(|y| p.pixel(5, y) == 0xffe0_1020), "its rows are shown");
-    if cfg!(fogona_board) && !layer {
+    if cfg!(band_over_app) && !layer {
         assert_eq!(p.pixel(5, 10), 0xffe0_1020, "under the band, its own pixels");
     } else {
         assert!(!(0..BAND_H).any(|y| (0..W).any(|x| p.pixel(x, y) == 0xffe0_1020)), "its pixels reached the band");
@@ -375,7 +375,7 @@ fn the_lock_screen_is_displays_and_takes_every_touch_on(layer: bool) {
     assert!(st & ST_LOCKED == 0 && st & ST_OPENED != 0 && mode(&mut d, &mut p) == Mode::App);
     // Uncovered, its rows come back from the surface, and touches reach it again.
     assert_eq!(p.pixel(360, 800), secret_px);
-    assert_eq!(p.pixel(2, 2), if cfg!(fogona_board) && !layer { secret_px } else { ui::BAND_BG });
+    assert_eq!(p.pixel(2, 2), if cfg!(band_over_app) && !layer { secret_px } else { ui::BAND_BG });
     assert_eq!(tap(&mut d, &mut p, 360, 800), vec![(360, 800, true), (360, 800, false)]);
 }
 
@@ -829,7 +829,7 @@ fn sync_voice(d: &mut Display, p: &mut Phone, flags: u32, title: &str, v_flags: 
 #[test]
 fn faceplate_band_shows_live_voice_bars_and_routes_short_taps() {
     let (mut d, mut p) = phone(None);
-    if cfg!(fogona_board) {
+    if cfg!(band_over_app) {
         // the handset's band is printed over Home's own ground
         p.surface.fill(ui::HOME_BAND_BG);
         show(&mut d, &mut p, Rect::new(0, 0, W, H));
@@ -900,7 +900,7 @@ fn faceplate_band_shows_live_voice_bars_and_routes_short_taps() {
         sync_voice(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "Home", VOICE_ACTIVE, 210, 200);
     }
     assert!(d.next_tick_ms(p.now, false).is_some_and(|ms| ms <= 50), "animates smoothly while active");
-    assert_eq!(p.pixel(160, 32), 0xffe0683a, "left bars use the agent's accent");
+    assert_eq!(p.pixel(160, 32), 0xffff5a14, "left bars use the agent's accent (round 25: #FF5A14)");
     assert_eq!(p.pixel(668, 32), 0xff1e1e1d, "right bars use voice ink");
     assert_eq!(p.pixel(360, 12), ui::HOME_BAND_BG, "center camera cutout stays untouched");
     dump("voice_home_both", &p);
@@ -925,7 +925,7 @@ fn faceplate_band_shows_live_voice_bars_and_routes_short_taps() {
 #[test]
 fn on_the_handset_the_band_is_printed_again_over_every_frame_that_reaches_the_top() {
     // the owner's phone: Home scrolled under the band, and the band's print went with it
-    if !cfg!(fogona_board) {
+    if !cfg!(band_over_app) {
         return;
     }
     let (mut d, mut p) = phone(None);
@@ -933,11 +933,165 @@ fn on_the_handset_the_band_is_printed_again_over_every_frame_that_reaches_the_to
         p.now += 33_000_000;
         sync_voice(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "Home", VOICE_ACTIVE, 210, 200);
     }
-    assert_eq!(p.pixel(160, 32), 0xffe0683a, "the agent's bars are printed");
+    assert_eq!(p.pixel(160, 32), 0xffff5a14, "the agent's bars are printed");
     for (fill, r) in [(0xff20_2020, Rect::new(0, 0, W, H)), (0xff30_3030, Rect::new(0, 0, W, BAND_H)), (0xff40_4040, Rect::new(0, 40, W, 400))] {
         p.surface.fill(fill);
         assert_eq!(show(&mut d, &mut p, r).op, OK);
-        assert_eq!(p.pixel(160, 32), 0xffe0683a, "the bars are still there after the app drew {r:?}");
+        assert_eq!(p.pixel(160, 32), 0xffff5a14, "the bars are still there after the app drew {r:?}");
         assert_eq!(p.pixel(5, 60), fill, "under the band, the app's own pixels");
     }
+}
+
+fn sync_island(d: &mut Display, p: &mut Phone, isle: [u8; 4]) -> Message {
+    let mut m = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP);
+    m.put_text(b"Home");
+    m.tail[4] = VOICE_ACTIVE;
+    m.data[28..32].copy_from_slice(&isle);
+    d.call(p, OPEN, m)
+}
+
+#[test]
+fn on_the_handset_the_island_stands_in_the_band() {
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let (mut d, mut p) = phone(None);
+    p.surface.fill(0xff13_1211);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    // the word island (style 1 << 3), listening, in a tone of #3a3835
+    for _ in 0..40 {
+        p.now += 16_000_000;
+        sync_island(&mut d, &mut p, [0x3a, 0x38, 0x35, 1 << 3]);
+    }
+    if let Ok(dir) = std::env::var("DUMP_ISLAND_DIR") {
+        let mut out = format!("P6\n{W} 72\n255\n").into_bytes();
+        for y in 0..72 {
+            for x in 0..W {
+                let px = p.pixel(x, y);
+                out.extend([(px >> 16) as u8, (px >> 8) as u8, px as u8]);
+            }
+        }
+        std::fs::write(format!("{dir}/island_word.ppm"), out).unwrap();
+    }
+    // the box: 192 wide at 12, centred; its tone a little inside its left edge
+    assert_eq!(p.pixel(360 - 90, 30), 0xff3a_3835, "the island's box");
+    assert_eq!(p.pixel(360 - 110, 30), 0xff13_1211, "the app's own ground beside it");
+    // a lamp and a word in it: lighter print somewhere in the middle
+    assert!((300..420).any(|x| (p.pixel(x, 36) >> 16) & 255 > 0x80), "the word is printed");
+    // the strip is no longer the agent's handle: the power key's droplet is
+    p.now += 900_000_000;
+    finger(&mut d, &mut p, 360, 20, true);
+    p.now += 60_000_000;
+    finger(&mut d, &mut p, 360, 110, true);
+    p.now += 60_000_000;
+    finger(&mut d, &mut p, 360, 110, false);
+    let ev = sync_island(&mut d, &mut p, [0x3a, 0x38, 0x35, 1 << 3]).arg;
+    assert_eq!(ev & (EV_AGENT_OPEN | EV_AGENT_AWAY), 0, "the strip opens nothing now");
+    // without the agent there is no island and no pull
+    let mut m = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP);
+    m.put_text(b"Home");
+    d.call(&mut p, OPEN, m);
+    p.now += 100_000_000;
+    d.call(&mut p, OPEN, Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP));
+    p.surface.fill(0xff13_1211);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    assert_eq!(p.pixel(360 - 90, 30), 0xff13_1211, "no island without the agent");
+}
+
+#[test]
+fn on_the_handset_the_agents_edge_lights_the_top_corners_over_any_app() {
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let (mut d, mut p) = phone(None);
+    p.surface.fill(0xff13_1211);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    // the word island with the edge as the agent's form (bit 6), listening, for a second
+    for _ in 0..60 {
+        p.now += 16_700_000;
+        let _ = d.next_tick_ms(p.now, false);
+        sync_island(&mut d, &mut p, [0x3a, 0x38, 0x35, 1 << 3 | 0x40]);
+    }
+    if let Ok(dir) = std::env::var("DUMP_ISLAND_DIR") {
+        let mut out = format!("P6\n{W} 128\n255\n").into_bytes();
+        for y in 0..128 {
+            for x in 0..W {
+                let px = p.pixel(x, y);
+                out.extend([(px >> 16) as u8, (px >> 8) as u8, px as u8]);
+            }
+        }
+        std::fs::write(format!("{dir}/edge.ppm"), out).unwrap();
+    }
+    // the agent's side breathes in the accent near the left corner, even while silent
+    let warm = (0..128).flat_map(|y| (0..120).map(move |x| (x, y))).filter(|&(x, y)| {
+        let c = p.pixel(x, y);
+        (c >> 16) & 255 > 0x60 && (c & 255) < 0x50
+    }).count();
+    assert!(warm > 20, "the agent's side is lit: {warm} warm pixels");
+    // below the edge's rows the app's own pixels are untouched
+    assert_eq!(p.pixel(5, 200), 0xff13_1211);
+}
+
+#[test]
+fn on_the_handset_the_power_keys_droplet_comes_out_and_is_pulled_to_open_the_agent() {
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let (mut d, mut p) = phone(None);
+    p.surface.fill(0xfff3_f2ed);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    let tick = |d: &mut Display, p: &mut Phone, n: usize| {
+        for _ in 0..n {
+            p.now += 16_700_000;
+            sync_island(d, p, [0xd8, 0xd7, 0xd0, 1 << 3 | 0x40]);
+        }
+    };
+    // the agent is there: within half a second the droplet stands out of the edge at the key
+    tick(&mut d, &mut p, 40);
+    if let Ok(dir) = std::env::var("DUMP_ISLAND_DIR") {
+        let (x0, y0) = (520u32, 440u32);
+        let mut out = format!("P6\n200 320\n255\n").into_bytes();
+        for y in y0..y0 + 320 {
+            for x in x0..x0 + 200 {
+                let px = p.pixel(x, y);
+                out.extend([(px >> 16) as u8, (px >> 8) as u8, px as u8]);
+            }
+        }
+        std::fs::write(format!("{dir}/droplet.ppm"), out).unwrap();
+    }
+    assert_eq!(p.pixel(715, 595), 0xff00_0000, "black at the key");
+    assert_eq!(p.pixel(715, 400), 0xfff3_f2ed, "the app above it");
+    assert_eq!(p.pixel(600, 595), 0xfff3_f2ed, "the app beside it");
+    // a short pull goes back
+    p.now += 100_000_000;
+    finger(&mut d, &mut p, 712, 595, true);
+    for k in 1..6 {
+        p.now += 16_700_000;
+        finger(&mut d, &mut p, 712 - k * 10, 595, true);
+    }
+    p.now += 200_000_000;
+    finger(&mut d, &mut p, 662, 595, true);
+    finger(&mut d, &mut p, 662, 595, false);
+    let ev = sync_island(&mut d, &mut p, [0xd8, 0xd7, 0xd0, 1 << 3 | 0x40]).arg;
+    assert_eq!(ev & EV_AGENT_OPEN, 0, "a short pull goes back");
+    // a touch on it never reached the app
+    tick(&mut d, &mut p, 30);
+    // a long pull opens the agent's page
+    finger(&mut d, &mut p, 712, 595, true);
+    for k in 1..14 {
+        p.now += 16_700_000;
+        finger(&mut d, &mut p, 712 - k * 20, 595, true);
+    }
+    finger(&mut d, &mut p, 452, 595, false);
+    let ev = sync_island(&mut d, &mut p, [0xd8, 0xd7, 0xd0, 1 << 3 | 0x40]).arg;
+    assert_eq!(ev & EV_AGENT_OPEN, EV_AGENT_OPEN, "pulled in: the agent's page");
+}
+
+#[test]
+fn display_fits_its_two_pages_of_stack() {
+    // services/display runs on two pages of stack (system/supervisor SERVICE_STACK_TOP); the
+    // Display lives on it, with room left for a frame's work
+    let size = core::mem::size_of::<Display>();
+    eprintln!("Display: {size} bytes");
+    assert!(size < 3 * 1024, "Display takes {size} bytes of an 8 KiB stack");
 }

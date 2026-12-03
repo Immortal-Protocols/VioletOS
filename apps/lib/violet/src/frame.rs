@@ -79,10 +79,28 @@ fn next_after(next: u64, at: u64) -> u64 {
     (next + p).max(at.saturating_sub(p / 2))
 }
 
+/// The next frame shown is paced on purpose: a picture's film playing at its own frames a
+/// second (12 to 20), not a movement that should take every frame of the panel. The meter
+/// neither counts it nor joins it to a movement; a movement under way ends with it.
+pub fn paced() {
+    PACED.store(true, Relaxed);
+}
+
+static PACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// A frame (or a part of one) was shown now.
 pub fn presented() {
     let now = Instant::now();
     let at = nanos(now);
+    if PACED.swap(false, Relaxed) {
+        // (the next frame after it begins a movement afresh: no gap is measured from here)
+        LAST.store(0, Relaxed);
+        if let Ok(mut m) = METER.lock() {
+            report(&mut m);
+            m.since = None;
+        }
+        return;
+    }
     let last = LAST.swap(at, Relaxed);
     if last == 0 {
         return;

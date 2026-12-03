@@ -24,4 +24,13 @@ for name in ("wifi", "battery"):
                 radius = pitch * .25
                 draw.ellipse((cx-radius, cy-radius, cx+radius, cy+radius), fill=255)
     atlas.extend(cell.resize((32, 32), Image.Resampling.LANCZOS).tobytes())
+# round 22: the island's words, in the caption type (13 at the phone's scale of 2, medium), each
+# in a strip WORD_W wide, its first column where the word begins (status_band.rs WORDS)
+WORD_W = 160
+for word in ("listening", "thinking", "speaking", "pull down"):
+    cell = Image.new("L", (WORD_W, 32))
+    ascent, descent = font.getmetrics()
+    ImageDraw.Draw(cell).text((0, round((32 + ascent - descent) / 2)), word, font=font, fill=255, anchor="ls")
+    atlas.extend(cell.tobytes())
+    print(word, round(font.getlength(word)))
 (ROOT / "system/compositor/faceplate-band.alpha").write_bytes(atlas)

@@ -1,7 +1,9 @@
 """Scenes of Music for tools/faceplate_host.py (see tools/faceplate_scenes.py).
 
-The three mixtapes are the application's own (apps/open/music/src/synth.rs), so a fresh
-start shows the reference's shelf.
+Round 23: Music opens on the genres, two to a row (166 square, 4 apart, the list from 162);
+a genre opens to its tapes. The three mixtapes are the application's own
+(apps/open/music/src/synth.rs): Field tape in Lo-Fi Hip-Hop, Night drive in Synth-Pop,
+Workshop in Cool Jazz.
 
 The pictures of the player show a track at 0:04 with its grille alive. So that the same
 moment can be drawn every time, VIOLET_MUSIC_HOLD=3750 makes the application wind a track
@@ -11,12 +13,27 @@ shows there; the sound stops. What the grille shows at that moment is its own li
 from faceplate_scenes import app
 
 HOLD = {"VIOLET_MUSIC_HOLD": "3750"}
-FIRST_TAPE = (180, 242)                    # the tile "Field tape": 170 to 314, under the search field
+FIELD = (120, 122)                         # the search field: 98 to 146
+LOFI = (95, 520)                           # Lo-Fi Hip-Hop (row 5, left) once the list is moved up 400
+FIRST_TAPE = (180, 226)                    # the first tape of a genre: 154 to 298
 TRACK = lambda n: (180, 154 + 68 * (n - 1) + 32)   # a track of the tape, counted from 1
 CLOSE = (28, 60)                           # the square key at the top left of the player
 
 
+def lift(session, by):
+    """Move the list up `by` (slowly, so it is not thrown) and let it rest."""
+    end = (180, 640 - by)
+    session.drag([(180, 640 - by * k / 20) for k in range(21)], step=.03, lift=False)
+    session.wait(.4)                       # held still: let go with no speed, so it is not thrown
+    session.up(*end)
+    session.settle(quiet=.8)
+
+
 def tape(session):
+    """Lo-Fi Hip-Hop, then its first tape (Field tape), as the reference's scene does."""
+    lift(session, 400)
+    session.tap(*LOFI)
+    session.settle()
     session.tap(*FIRST_TAPE)
     session.settle()
 
@@ -57,8 +74,11 @@ def typed(x, y, words):
 
 
 SCENES = {
-    "music-shelf": app("music"),
-    "music-none": held(1300, app("music", then=typed(120, 130, "dsd"))),
+    "music-genres": app("music"),
+    "music-genres-dark": app("music", settings={"fp.appearance": "dark"}),
+    "music-genres-end": app("music", then=lambda s: [lift(s, 450) for _ in range(3)]),
+    "music-find": app("music", then=typed(*FIELD, "house")),
+    "music-none": held(1300, app("music", then=typed(*FIELD, "dsd"))),
     "music-tape": app("music", then=tape),
     "music-player": app("music", then=play(2), env=HOLD),
     "music-player-bars": app("music", then=play(1), env=HOLD),

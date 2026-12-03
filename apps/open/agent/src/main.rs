@@ -155,6 +155,10 @@ struct Agent {
     /// Scanning: the camera thread's stop flag, and the last frame.
     scanning: Option<Arc<AtomicBool>>,
     preview: Option<(usize, usize, Vec<u8>)>,
+    /// The camera did not start while scanning ("No camera here").
+    camera_failed: bool,
+    /// What the agent's screen has to say for a moment (a notice).
+    notice: Option<faceplate::Notice>,
     /// The direct path: its thread, generation and key, where it is open,
     /// and when to try again.
     direct: Option<Sender<direct::Cmd>>,
@@ -268,6 +272,12 @@ impl Agent {
         self.link = Some(link::spawn(self.using.clone(), self.room, "phone", tx));
         self.update_mic();
         self.dirty = true;
+    }
+
+    /// The conversation's status word once a session is up, with its path (HANDOFF @fcf999b:
+    /// "Connected to {mac} · direct" or "· relay").
+    fn connected(&self) -> String {
+        format!("Connected to {} · {}", self.mac_name(), if self.direct_up.is_some() { "direct" } else { "relay" })
     }
 
     fn mac_name(&self) -> String {
@@ -459,7 +469,8 @@ impl Agent {
             self.saved.relay = scanned.map(|i| i.relay).filter(|r| *r != self.relay);
             self.saved.save();
             self.lines.clear();
-            self.lines.push((false, "Paired. Say hello!".into()));
+            // the screen closes into the conversation; a notice says so (handset.js: 2.4 s)
+            self.notice = Some(faceplate::Notice::new(format!("Paired with {}", self.mac_name()), "Say hello", 2400));
             // Both sides move to the session room now.
             self.connect();
             return;
@@ -469,7 +480,7 @@ impl Agent {
         self.shield_polled = None;
         self.shield_on = shield_link_on();
         self.shield_checked = Some(Instant::now());
-        self.status = format!("Connected to {}", self.mac_name());
+        self.status = self.connected();
         let listening = !self.muted;
         let device = if self.emulator { "VioletOS emulator" } else { "Moto G Pure" };
         self.send_json(json!({"t": "hello", "name": device, "version": 1, "listening": listening, "python": has_python(), "python_https": std::path::Path::new("/lib/python3.12/violet-https-v1").is_file(), "python_arch": true, "arch": if cfg!(target_pointer_width = "64") { "aarch64" } else { "aarch32" }, "speech_mulaw": true, "shield": self.shield_on}));
@@ -593,7 +604,7 @@ impl Agent {
                     self.saved.name = agent.chars().take(24).collect();
                     self.saved.save();
                 }
-                self.status = format!("Connected to {}", self.mac_name());
+                self.status = self.connected();
             }
             // The Mac's candidates for the direct path, or word that it failed there.
             "direct" => {
@@ -838,6 +849,7 @@ impl Agent {
             }
         });
         self.scanning = Some(stop);
+        self.camera_failed = false;
         self.preview = None;
         self.status = "Point the camera at the code on your Mac".into();
     }
@@ -855,7 +867,12 @@ impl Agent {
         }
         match s {
             scan::Scan::Preview(w, h, g) => self.preview = Some((w, h, g)),
-            scan::Scan::Failed(why) => self.status = why,
+            scan::Scan::Failed(why) => {
+                // the plate says "No camera here"; the sentence says what to do instead
+                println!("agent: camera: {why}");
+                self.camera_failed = true;
+                self.status = why;
+            }
             scan::Scan::Code(text) => {
                 self.stop_scan();
                 if let Some(inv) = secure::parse_invitation(&text) {
@@ -891,21 +908,21 @@ impl Agent {
 
     fn tap(&mut self, x: i32, y: i32, f:&violet::faceplate::Typography) {
         if self.paired() { self.compose_tap(x,y,f); return; }
-        if violet::HOME_BOX.contains(x, y) {
-            violet::home();
-        } else if self.emulator && !self.paired() && !self.local_pending
-            && self.scanning.is_none() && self.invitation.is_none() && LOCAL_BOX.contains(x, y)
-        {
-            self.pair_local();
-        } else if !self.paired() && !self.local_pending && SCAN_BOX.contains(x, y) {
-            if self.scanning.is_some() || self.invitation.is_some() {
-                // Back to showing our own code.
-                self.stop_scan();
-                self.invitation = None;
-                self.connect();
-            } else {
-                self.start_scan();
+        let (lx, ly) = (x as f32 / violet::faceplate::SCALE, y as f32 / violet::faceplate::SCALE);
+        match faceplate::pair_hit(self, f, lx, ly) {
+            Some(faceplate::Press::Close) => violet::home(),
+            Some(faceplate::Press::Local) if !self.local_pending => self.pair_local(),
+            Some(faceplate::Press::Foot) if !self.local_pending => {
+                if self.scanning.is_some() || self.invitation.is_some() {
+                    // Back to showing our own code.
+                    self.stop_scan();
+                    self.invitation = None;
+                    self.connect();
+                } else {
+                    self.start_scan();
+                }
             }
+            _ => {}
         }
         self.dirty = true;
     }
@@ -923,6 +940,21 @@ impl Agent {
         self.dirty = true;
     }
 }
+
+/// On the Mac only: the agent's phase for a picture (`VIOLET_AGENT_PHASE`), set again when the
+/// screen comes to the front (which otherwise ends a voice session).
+#[cfg(target_os = "macos")]
+fn host_phase(a: &mut Agent) {
+    match std::env::var("VIOLET_AGENT_PHASE").as_deref() {
+        Ok("listening") => { a.home_session = true; a.muted = false; }
+        Ok("thinking") => { a.home_session = true; a.muted = false; a.activity = Activity::Thinking; }
+        Ok("speaking") => { a.home_session = true; a.muted = false; a.speaking = true; a.activity = Activity::Speaking; }
+        _ => {}
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn host_phase(_: &mut Agent) {}
 
 /// Settings' choice for Violet Shield's link to the Mac (runtime "shield-link").
 fn shield_link_on() -> bool {
@@ -1146,6 +1178,8 @@ fn main() {
         relay_set,
         invitation: None,
         scanning: None,
+        camera_failed: false,
+        notice: None,
         preview: None,
         direct: None,
         direct_gen: 0,
@@ -1192,6 +1226,16 @@ fn main() {
     a.composer.receive();
     let mut touch_start=None;
     a.connect();
+    // For the pictures of the agent's screens on the Mac: a conversation to show
+    // (`VIOLET_AGENT_TALK`, lines split by `|`, yours starting with `>`), a listening agent
+    // (`VIOLET_AGENT_PHASE=listening|thinking|speaking`) and a camera that is not there.
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(talk) = std::env::var("VIOLET_AGENT_TALK") {
+            a.lines = talk.split('|').map(|l| match l.strip_prefix('>') { Some(you) => (true, you.to_string()), None => (false, l.to_string()) }).collect();
+        }
+    }
+    host_phase(&mut a);
     let mut c = screen.canvas();
     let mut last_draw = Instant::now() - Duration::from_secs(1);
     let mut last_home_ipc = Instant::now() - Duration::from_secs(1);
@@ -1200,6 +1244,7 @@ fn main() {
     let mut mic_glow_level: f32 = 0.0;
     let mut last_cmd = String::new();
     let mut last_ui_pub = String::new();
+    let mut last_isle = String::new();
     let mut last_line_pub = String::new();
     loop {
         let mut first = match rx.recv_timeout(Duration::from_millis(20)) {
@@ -1216,13 +1261,13 @@ fn main() {
                     a.dirty = true;
                     a.focused = true;
                     a.composer.grille.borrow_mut().tape.start();
-                    a.composer.strip.borrow_mut().tape.start();
                     if a.home_session && !a.muted {
                         a.home_session = false;
                         a.pending_mic_wake = false;
                         a.muted = true;
                         a.send_json(json!({"t":"mic","listening":false,"end":true}));
                     }
+                    host_phase(&mut a);
                     a.composer.receive();
                     a.update_mic();
                     a.dirty = true;
@@ -1233,12 +1278,15 @@ fn main() {
                     a.focused = false;
                     a.update_mic();
                 }
-                Msg::Ui(e) if e.kind == violet::device::TOUCH_DOWN => touch_start=Some((e.x,e.y)),
+                Msg::Ui(e) if e.kind == violet::device::TOUCH_DOWN => { touch_start=Some((e.x,e.y)); a.touch_down(e.x, e.y, e.t_us, &typography); }
                 Msg::Ui(e) if e.kind == violet::device::TOUCH_MOVE => {
                     if touch_start.is_some_and(|(x,y): (i32,i32)|(x-e.x).abs().max((y-e.y).abs())>violet::faceplate::px(violet::faceplate::tokens::gesture::SLOP)){touch_start=None}
+                    a.touch_move(e.x, e.y, e.t_us);
                 }
                 Msg::Ui(e) if e.kind == violet::device::TOUCH_UP => {
-                    if touch_start.take().is_some_and(|(x,y)|(x-e.x).abs().max((y-e.y).abs())<=violet::faceplate::px(violet::faceplate::tokens::gesture::SLOP)){a.tap(e.x,e.y,&typography)}
+                    // a touch the conversation took for a scroll presses nothing
+                    let taken = a.touch_up(e.t_us);
+                    if touch_start.take().is_some_and(|(x,y)|(x-e.x).abs().max((y-e.y).abs())<=violet::faceplate::px(violet::faceplate::tokens::gesture::SLOP)) && !taken {a.tap(e.x,e.y,&typography)}
                 }
                 Msg::Ui(e) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::APPS_CHANGED => a.ensure_python(),
                 Msg::Ui(e) if a.paired() && a.composer.typing && violet::keyboard::from_event(&e).is_some() => a.typed_key(violet::keyboard::from_event(&e).unwrap()),
@@ -1260,7 +1308,8 @@ fn main() {
                     if !a.paired() {
                         match result {
                             Ok(invitation) => { a.invitation = Some(invitation); a.connect(); }
-                            Err(why) => { a.status = why; a.dirty = true; }
+                            // a Mac that does not answer or is busy: a notice; the screen shows the code again
+                            Err(why) => { a.notice = Some(faceplate::Notice::new(why.clone(), "", 4000)); a.status = why; a.dirty = true; }
                         }
                     }
                 }
@@ -1431,6 +1480,13 @@ fn main() {
             };
             let lvl = (((active_lvl * 100.0).clamp(0.0, 100.0)) as u32 / 10) * 10;
             let ui_pub = format!("{}|{}|{}", if a.paired() { 1 } else { 0 }, phase, lvl);
+            // the island in the band (round 22): its version, its tone and whether the agent
+            // thinks; Display draws it from these (runtime/open/trusted_ui.rs `island_word`)
+            let isle = island_word(a.activity == Activity::Thinking);
+            if isle != last_isle {
+                last_isle = isle.clone();
+                let _ = violet::sys(&format!("set agent.isle {isle}"));
+            }
             if ui_pub != last_ui_pub {
                 last_ui_pub = ui_pub.clone();
                 let _ = violet::sys(&format!("set agent.ui {ui_pub}"));
@@ -1485,7 +1541,12 @@ fn main() {
             a.since = Instant::now();
         }
         // the agent's figure moves with a voice and while it thinks: drawn again without news
-        if a.focused && a.paired() && a.composer.lively() && last_draw.elapsed() > Duration::from_millis(33) {
+        if a.focused && (if a.paired() { a.composer.lively() } else { faceplate::pairing_lively(&a) }) && last_draw.elapsed() > Duration::from_millis(33) {
+            a.dirty = true;
+        }
+        // a notice goes when its time is up
+        if a.notice.as_ref().is_some_and(|n| n.over()) {
+            a.notice = None;
             a.dirty = true;
         }
         a.out_level = (playing.load(Ordering::Relaxed).min(32767) as f32 / 7500.0).clamp(0.0, 1.0);
@@ -1530,3 +1591,16 @@ mod tests {
         std::fs::write(out, ppm).unwrap();
     }
 }
+
+/// The island Display draws in the band while the agent is there (Faceplate 0.22): its version
+/// (agentIsle) with the edge or the two voices, none with a figure; its tone, `raised` in
+/// os/agent.js (the boxes' pressed key on a light screen, their key mixed 42 % into the ground
+/// on a dark one); and whether the agent thinks. "word|rrggbb|1".
+fn island_word(thinking: bool) -> String {
+    let look = violet::faceplate::look();
+    let form = look.settings.get("agentForm");
+    let style = if matches!(form, "edge" | "voices") { look.settings.get("agentIsle") } else { "" };
+    let tone = if look.dark { mix(look.ground.chassis, look.boxes.key, 0.42) } else { look.boxes.key_pressed };
+    format!("{style}|{:06x}|{}|{form}", tone & 0x00ff_ffff, thinking as u8)
+}
+

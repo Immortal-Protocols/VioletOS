@@ -2,6 +2,8 @@
 mod bento;
 mod clock;
 mod edit;
+mod foot;
+mod glide;
 mod pull;
 mod sheet;
 mod tremble;
@@ -109,7 +111,9 @@ fn show(c: &mut Canvas, screen: &mut Screen, r: Rect, home: &bento::Home, s: &ui
         }
         let n = rows as usize * w;
         if amount > 0.0 {
-            e.soft.apply(&e.clean, &mut c.px[..n], w, amount);
+            let look = violet::faceplate::look();
+            let tint = (!look.settings.is("topEdge", "blur")).then_some(look.ground.chassis);
+            e.soft.apply(&e.clean, &mut c.px[..n], w, amount, tint);
             e.blurred = true;
         } else {
             c.px[..n].copy_from_slice(&e.clean[..n]);
@@ -213,6 +217,24 @@ fn open_agent_draft(request: &str) -> std::io::Result<()> {
         return Err(std::io::Error::other("Couldn’t open Agent"));
     }
     Ok(())
+}
+
+/// A tile that went into the bin is taken off Home now, if its movement has not done it yet
+/// (edit mode ends, a tile is picked up, Home is shown anew), and the key at the foot is at
+/// rest.
+fn bin_now(home: &mut bento::Home, s: &mut ui::State, installed: &[ui::App], visit: usize, swallow: &mut Option<glide::Swallow>) {
+    if let Some(sw) = swallow.take() {
+        if !sw.closed {
+            home.layout.hidden.insert(sw.id);
+            if let Err(err) = home.layout.save() {
+                println!("home: layout save: {err}")
+            }
+            s.apps = home.layout.visible(installed, visit);
+        }
+    }
+    home.gone = None;
+    home.foot.reset();
+    home.arrange(&s.apps);
 }
 
 fn send_agent_cmd(seq: &mut u32, cmd: &str) {
@@ -349,8 +371,15 @@ fn main() {
     // already closed the search (os/shell.js: the edge goes back to Home's tiles).
     let mut edge: Option<(i32, i32, bool)> = None;
     let mut last_sound = Instant::now();
-    // edit mode: Home drawn once without the tremble, turned tile by tile each frame
-    let mut flat: Option<Canvas> = None;
+    // edit mode: Home drawn once without the tremble, turned tile by tile each frame; the
+    // last one is kept a while after something happened (a glide takes its tiles from it)
+    let mut flat: Option<glide::Still> = None;
+    let mut was_flat: Option<glide::Still> = None;
+    // edit mode's one movement (glide.rs): tiles going to new places and sizes; a tile going
+    // into the bin
+    let mut stage = glide::Stage::default();
+    let mut gliding: Option<glide::Glide> = None;
+    let mut swallow: Option<glide::Swallow> = None;
     // frames, the time drawing them, the first and the last: for the log
     let mut tremble_meter = (0u32, Duration::ZERO, Instant::now(), Instant::now());
     // the tiles' physics: thrown, and past the foot it gives and comes back (the top is the
@@ -361,8 +390,9 @@ fn main() {
     loop {
         let timeout = if focused && pull.is_some() && (pull_needs_draw || pull.as_ref().is_some_and(|p| p.target.is_some())) {
             next_pull_draw.saturating_duration_since(Instant::now())
-        } else if focused && (grid.moving() || (home.editing && home.lifted.is_none())) {
-            // a throw, or edit mode's tremble: a frame for every frame of the panel
+        } else if focused && (grid.moving() || (home.editing && (home.lifted.is_none() || home.foot.moving(Instant::now())))) {
+            // a throw, or edit mode's tremble (or the bin in the key at the foot while a tile is
+            // carried): a frame for every frame of the panel
             violet::frame::due()
         } else if focused && s.agent.animating() {
             Duration::from_millis(125)
@@ -378,8 +408,11 @@ fn main() {
         // lifecycle event in order, even when several moves arrive during a draw.
         let mut event = deferred_event.take().map_or_else(|| events.recv_timeout(timeout), Ok);
         if event.is_ok() {
-            // something may change what Home shows: edit mode's still picture is drawn anew
-            flat = None;
+            // something may change what Home shows: edit mode's still picture is drawn anew (the
+            // last one is kept for a glide to take its tiles from)
+            if let Some(f) = flat.take() {
+                was_flat = Some(f);
+            }
         }
         if matches!(&event, Ok(e) if e.kind == TOUCH_MOVE) && drag.as_ref().is_some_and(|d| d.moved) {
             while let Ok(next) = events.try_recv() {
@@ -420,6 +453,8 @@ fn main() {
                 if !matches!(restore.trim(),""|"empty"|"-") && !restore.starts_with("error"){let _=violet::sys("set home.restore -");}
                 s.apps=home.layout.visible(&installed,visit);
                 home.lifted=None;home.over_remove=false;
+                gliding = None;
+                bin_now(&mut home, &mut s, &installed, visit, &mut swallow);
                 home.arrange(&s.apps);
                 let open_request = violet::faceplate::OPEN_REQUEST;
                 if let Ok(name) = std::fs::read_to_string(open_request) {
@@ -567,9 +602,25 @@ fn main() {
                                     let r = home.tile_rect(i).unwrap();
                                     (d.start_x - r.x0, d.start_y - r.y0)
                                 });
+                                if home.lifted.is_none() {
+                                    // picked up: a tile still going into the bin is gone now, the
+                                    // others stand where they are going
+                                    if swallow.is_some() {
+                                        // (taking the tile off Home shifts the indices: the finger
+                                        // keeps the tile it came down on, by name)
+                                        let name = s.apps.get(i).map(|a| a.name.clone());
+                                        bin_now(&mut home, &mut s, &installed, visit, &mut swallow);
+                                        d.tile = name.and_then(|n| s.apps.iter().position(|a| a.name == n));
+                                    }
+                                    gliding = None;
+                                    home.foot.carry();
+                                }
+                                let Some(i) = d.tile.filter(|&i| i < s.apps.len()) else { continue };
                                 let id=s.apps[i].name.clone();
                                 home.lifted=Some((id.clone(),e.x-offset.0,e.y-offset.1));
                                 home.over_remove=bento::Home::over_remove_key(e.x,e.y);
+                                // over the key at the foot the bin comes in, its lid open
+                                home.foot.hover(home.over_remove && !edit::protected(&id), Instant::now());
                                 if !home.over_remove {
                                     if e.y<violet::faceplate::px(bento::FIELD_Y+16.){home.scroll=(home.scroll-12.).max(0.)}
                                     if e.y>violet::H as i32-96{home.scroll=(home.scroll+12.).min(home.max_scroll())}
@@ -640,17 +691,61 @@ fn main() {
                 grid.set(home.scroll);
                 let lifted=home.lifted.take();
                 let d=drag.take();
-                if let Some((id,_,_))=lifted {
-                    if bento::Home::over_remove_key(e.x,e.y)&&!edit::protected(&id){home.layout.hidden.insert(id);s.apps=home.layout.visible(&installed,visit);}
+                let tiles=Rect::new(0,violet::faceplate::px(bento::FIELD_Y),violet::W as i32,violet::H as i32);
+                if let Some((id,lx,ly))=lifted {
+                    if bento::Home::over_remove_key(e.x,e.y)&&!edit::protected(&id){
+                        // into the bin (Round 24): the tile goes small toward the middle of the
+                        // key, the lid shuts on it, then the others close up; edit mode's frames
+                        // draw all of it
+                        home.foot.drop(Instant::now());
+                        home.over_remove=false;
+                        if let Some(i)=s.apps.iter().position(|a|a.name==id) {
+                            let r=home.tile_rect(i).unwrap();
+                            if let Some(sprite)=glide::draw_alone(&home,&s,i,r.width(),r.height()) {
+                                swallow=Some(glide::Swallow { id:id.clone(), sprite, from:((lx+r.width()/2) as f32,(ly+r.height()/2) as f32), closed:false });
+                            }
+                        }
+                        home.gone=Some(id);
+                        gliding=None;
+                        s.pressed=None;
+                        continue;
+                    }
+                    home.foot.hover(false, Instant::now());
                     if let Err(err)=home.layout.save(){println!("home: layout save: {err}")}
                 }else if let Some(d)=d.filter(|d|!d.moved) {
                     if bento::Home::done().contains(e.x,e.y)||d.tile.is_none(){home.editing=false;}
                     else if !home.index && d.began.elapsed()<Duration::from_millis(violet::faceplate::tokens::gesture::LONG_PRESS as u64){
                         let i=d.tile.unwrap();
                         if home.size_key(i).is_some_and(|r|r.inset(-16).contains(e.x,e.y)&&r.inset(-16).contains(d.start_x,d.start_y)){
-                            home.resize(&s.apps[i],i);if let Err(err)=home.layout.save(){println!("home: layout save: {err}")}
+                            // another size (Round 24): the tile keeps its place, the others are
+                            // pushed down or let up, and all of them glide there (glide.rs)
+                            let now=Instant::now();
+                            let from=gliding.as_ref().map_or_else(|| home.rects(&s.apps), |g| g.rects(&home,&s,now));
+                            let name=s.apps[i].name.clone();
+                            let top=home.tile_rect(i).map_or(0,|r|r.y0);
+                            let next=home.next_size(i);
+                            home.resize_in_place(&s.apps,&name,next);
+                            if let Err(err)=home.layout.save(){println!("home: layout save: {err}")}
+                            s.apps=home.layout.visible(&installed,visit);
+                            home.arrange(&s.apps);
+                            // if it had to change its row, the screen goes with it: under the
+                            // finger it has not moved
+                            if let Some(r)=s.apps.iter().position(|a|a.name==name).and_then(|j|home.tile_rect(j)) {
+                                if r.y0!=top {
+                                    home.scroll=(home.scroll+(r.y0-top) as f32/violet::faceplate::SCALE).clamp(0.0,home.max_scroll());
+                                    grid.set(home.scroll);
+                                }
+                            }
+                            let still=flat.take().or_else(|| was_flat.take());
+                            gliding=Some(glide::Glide::start(&home,&s,&fonts,&mut stage,tiles,from,Some(name),still,gliding.take()));
+                            s.pressed=None;
+                            continue;
                         }
                     }
+                }
+                if !home.editing {
+                    gliding=None;
+                    bin_now(&mut home, &mut s, &installed, visit, &mut swallow);
                 }
                 home.arrange(&s.apps);s.pressed=None;home.over_remove=false;
                 draw(&mut c,&mut s,&home,&glance,&mut screen);
@@ -877,6 +972,20 @@ fn main() {
         if !home.editing || home.lifted.is_some() {
             flat = None;
         }
+        if !home.editing {
+            home.phases.clear();
+            gliding = None;
+            if swallow.is_some() || home.gone.is_some() {
+                bin_now(&mut home, &mut s, &installed, visit, &mut swallow);
+            }
+        }
+        // the bin while a tile is carried and the finger rests: the key alone, drawn anew
+        if home.editing && home.lifted.is_some() && home.foot.moving(Instant::now()) && tremble.elapsed() >= DISPLAY_PERIOD - Duration::from_millis(4) {
+            tremble = Instant::now();
+            let r = bento::Home::foot_area();
+            home.draw(&mut c, &fonts, &s, r);
+            show(&mut c, &mut screen, r, &home, &s);
+        }
         if !home.editing && tremble_meter.0 > 0 {
             let (n, drew, first, last) = tremble_meter;
             println!("home: tremble {} frames, drawn avg {:.1} ms, a frame every {:.1} ms", n, drew.as_secs_f64() * 1000.0 / n as f64, last.duration_since(first).as_secs_f64() * 1000.0 / (n.max(2) - 1) as f64);
@@ -886,22 +995,66 @@ fn main() {
         // passed; a whole one, measured to the nanosecond, was missed by a hair every other frame)
         if home.editing && home.lifted.is_none() && tremble.elapsed() >= DISPLAY_PERIOD - Duration::from_millis(4) {
             tremble=Instant::now();home.motion_ms=boot_at.elapsed().as_secs_f64()*1000.;
+            let now = Instant::now();
             let tiles=Rect::new(0,violet::faceplate::px(bento::FIELD_Y),violet::W as i32,violet::H as i32);
-            // the reference's tremble: Home drawn once still, every tile turned on its middle
-            // each frame (tremble.rs)
-            if flat.is_none() {
-                let mut still = Canvas::new(violet::W, violet::H);
-                home.still = true;
-                home.draw(&mut still,&fonts,&s,tiles);
-                home.still = false;
-                flat = Some(still);
+            // a tile let go into the bin: once the lid is shut the others close up, on the
+            // curve of edit mode; `stays` after the drop the key says Done again
+            if let Some(t) = home.foot.since_drop(now) {
+                use violet::faceplate::interactions::edit_foot;
+                // (os/shell.js: the gap closes 0.05 s after the lid has landed, 0.45 s after the drop)
+                let close = edit_foot::SWALLOW + (edit_foot::bin::SHUT_AFTER + edit_foot::bin::LID_SHUTS + 0.05 - edit_foot::SWALLOW).max(0.0);
+                if let Some(sw) = swallow.as_mut().filter(|sw| !sw.closed && t >= close) {
+                    sw.closed = true;
+                    let from = gliding.as_ref().map_or_else(|| home.rects(&s.apps), |g| g.rects(&home, &s, now));
+                    // (a finger already down on a tile keeps that tile, by name, as the indices shift)
+                    let held = drag.as_ref().and_then(|d| d.tile).and_then(|i| s.apps.get(i)).map(|a| a.name.clone());
+                    home.layout.hidden.insert(sw.id.clone());
+                    if let Err(err) = home.layout.save() { println!("home: layout save: {err}") }
+                    s.apps = home.layout.visible(&installed, visit);
+                    if let Some(d) = drag.as_mut() {
+                        d.tile = held.and_then(|n| s.apps.iter().position(|a| a.name == n));
+                    }
+                    home.gone = None;
+                    home.arrange(&s.apps);
+                    let still = flat.take().or_else(|| was_flat.take());
+                    gliding = Some(glide::Glide::start(&home, &s, &fonts, &mut stage, tiles, from, None, still, gliding.take()));
+                }
+                if t >= edit_foot::bin::STAYS {
+                    home.foot.rest(now);
+                    swallow = None;
+                }
             }
+            let phases = home.phases_of(&s.apps);
             let drawing = Instant::now();
-            if let Some(still) = flat.as_ref() {
-                let rects: Vec<Rect> = (0..s.apps.len()).filter_map(|i| home.tile_rect(i)).collect();
-                tremble::compose(&mut c, still, &rects, tiles, home.motion_ms, violet::faceplate::g().chassis);
-                home.draw_done(&mut c);
+            if let Some(g) = gliding.as_mut() {
+                if let Some(still) = g.frame(&mut c, &mut stage, &home, &s, tiles, &phases, home.motion_ms, now) {
+                    println!("home: glide {} frames, drawn avg {:.1} ms, longest {:.1} ms", g.frames, g.drawing.as_secs_f64() * 1000.0 / g.frames.max(1) as f64, g.longest.as_secs_f64() * 1000.0);
+                    flat = Some(still);
+                    gliding = None;
+                }
+            } else {
+                // the reference's tremble: Home drawn once still, every tile turned on its middle
+                // each frame (tremble.rs)
+                if flat.is_none() {
+                    let mut still = was_flat.take().map(|f| f.canvas).filter(|c| c.w == violet::W && c.h == violet::H).unwrap_or_else(|| Canvas::new(violet::W, violet::H));
+                    home.still = true;
+                    home.draw(&mut still,&fonts,&s,tiles);
+                    home.still = false;
+                    flat = Some(glide::Still { canvas: still, rects: home.rects(&s.apps) });
+                }
+                if let Some(still) = flat.as_ref() {
+                    let mut rects = vec![Rect::new(0, 0, 0, 0); phases.iter().map(|p| p + 1).max().unwrap_or(0)];
+                    for (i, app) in s.apps.iter().enumerate() {
+                        if home.gone.as_deref() == Some(app.name.as_str()) { continue; }
+                        if let (Some(r), Some(&p)) = (home.tile_rect(i), phases.get(i)) { rects[p] = r; }
+                    }
+                    tremble::compose(&mut c, &still.canvas, &rects, tiles, home.motion_ms, violet::faceplate::g().chassis);
+                }
             }
+            if let (Some(sw), Some(t)) = (swallow.as_ref(), home.foot.since_drop(now)) {
+                sw.draw(&mut c, t, tiles);
+            }
+            home.draw_done(&mut c);
             show(&mut c, &mut screen, tiles, &home, &s);
             if tremble_meter.0 == 0 {
                 tremble_meter.2 = drawing;
@@ -958,6 +1111,11 @@ fn main() {
                     home.draw(&mut c, &fonts, &s, r);
                     dirty = dirty.union(r);
                 }
+            }
+            // the pictures' films go at their own pace (12 to 20 a second): not a movement for
+            // the meter, whose "home: movement" lines are for the tiles under a finger
+            if !dirty.is_empty() && !grid.moving() && drag.as_ref().is_none_or(|d| !d.moved) {
+                violet::frame::paced();
             }
             show(&mut c, &mut screen, dirty, &home, &s);
             let took = pictures_began.elapsed();
@@ -1063,6 +1221,86 @@ mod preview {
             pull.at(1.0, 0.1 + 0.8 * (i % 30) as f32 / 30.0);
             pull.draw(&mut cv, &mut home, &s, &fonts);
         }));
+    }
+
+    /// What a frame of edit mode costs while tiles glide to new places and sizes (Round 24):
+    /// `cargo test -p home --release -- --ignored --nocapture glide_frame_time`. Compass is
+    /// stepped through its three sizes; each glide is drawn frame by frame at 60 a second.
+    #[test]
+    #[ignore]
+    fn glide_frame_time() {
+        use std::time::{Duration, Instant};
+        use violet::{Canvas, Fonts, Rect, H, W};
+        violet::faceplate::look::wear(violet::faceplate::look::Settings::default());
+        let fonts = Fonts::faceplate();
+        let mut s = state(0);
+        s.apps = "music recorder calculator compass notes maps chess health pixels store settings"
+            .split(' ')
+            .map(|n| ui::App { name: n.into(), title: n.into() })
+            .collect();
+        let mut home = super::bento::Home::new();
+        home.layout = Default::default();
+        home.editing = true;
+        home.arrange(&s.apps);
+        let tiles = Rect::new(0, violet::faceplate::px(super::bento::FIELD_Y), W as i32, H as i32);
+        let mut cv = Canvas::new(W, H);
+        let mut stage = super::glide::Stage::default();
+        let still_of = |home: &mut super::bento::Home, s: &ui::State| {
+            let mut still = Canvas::new(W, H);
+            home.still = true;
+            home.draw(&mut still, &fonts, s, tiles);
+            home.still = false;
+            super::glide::Still { canvas: still, rects: home.rects(&s.apps) }
+        };
+        let began = Instant::now();
+        let full = still_of(&mut home, &s);
+        println!("edit mode's still picture drawn anew: {:.2} ms", began.elapsed().as_secs_f64() * 1000.0);
+        let mut still = Some(full);
+        for step in 0..3 {
+            let i = s.apps.iter().position(|a| a.name == "compass").unwrap();
+            let from = home.rects(&s.apps);
+            let next = home.next_size(i);
+            home.resize_in_place(&s.apps.clone(), "compass", next);
+            let order = home.layout.order.clone();
+            s.apps.sort_by_key(|a| order.iter().position(|n| *n == a.name).unwrap_or(usize::MAX));
+            home.arrange(&s.apps);
+            let began = Instant::now();
+            let mut g = super::glide::Glide::start(&home, &s, &fonts, &mut stage, tiles, from, Some("compass".into()), still.take(), None);
+            let start = began.elapsed();
+            let phases = home.phases_of(&s.apps);
+            let t0 = Instant::now();
+            let mut times = Vec::new();
+            for f in 0..40 {
+                let now = t0 + Duration::from_micros(16_667 * f);
+                let drawing = Instant::now();
+                let done = g.frame(&mut cv, &mut stage, &home, &s, tiles, &phases, f as f64 * 16.7, now);
+                times.push(drawing.elapsed().as_secs_f64() * 1000.0);
+                if let Some(st) = done {
+                    still = Some(st);
+                    break;
+                }
+            }
+            let mean = times.iter().sum::<f64>() / times.len() as f64;
+            let most = times.iter().cloned().fold(0.0, f64::max);
+            println!("compass to {next:?}: the glide's start {:.2} ms; {} frames, a frame {mean:.2} ms on average, {most:.2} ms at most", start.as_secs_f64() * 1000.0, times.len());
+        }
+        // the trembling alone, for comparison (tremble.rs, the same picture)
+        let st = still.unwrap();
+        let phases = home.phases_of(&s.apps);
+        let mut rects = vec![Rect::new(0, 0, 0, 0); phases.len()];
+        for (i, p) in phases.iter().enumerate() {
+            rects[*p] = home.tile_rect(i).unwrap();
+        }
+        let began = Instant::now();
+        for f in 0..60 {
+            super::tremble::compose(&mut cv, &st.canvas, &rects, tiles, f as f64 * 16.7, violet::faceplate::g().chassis);
+        }
+        println!("a frame of trembling alone: {:.2} ms", began.elapsed().as_secs_f64() * 1000.0 / 60.0);
+        let began = Instant::now();
+        for _ in 0..60 {
+            home.draw_done(&mut cv);
+        }
+        println!("the key at the foot: {:.3} ms", began.elapsed().as_secs_f64() * 1000.0 / 60.0);
     }
 
     fn state(extra: usize) -> ui::State {

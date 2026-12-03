@@ -1,31 +1,36 @@
-//! Icons (os/apps/pixels.js, Faceplate round 20): the owner makes the picture of an
+//! Icons (os/apps/pixels.js, Faceplate round 23): the owner makes the picture of an
 //! application on the sixteen by sixteen dots every picture is made of, by words or by hand.
 //!
-//! The first screen begins with the words: a field, "Describe a picture", and the agent's
-//! orange key, the pair that search on Home is. With words the key sends them (the arrow up),
-//! with none it summons the agent (the microphone). Then one bar, "Draw one yourself", and
-//! under "On Home" the applications, each with the picture it has now.
+//! The first screen: the title, 8 under it the words (a field, "Describe a picture", and the
+//! agent's orange key, the pair that search on Home is; with words the key sends them, the
+//! arrow up, with none it summons the agent, the microphone), 16 under them the label
+//! "Applications" (the list's own label: caption, the ground's second ink, 12 in, 8 over its
+//! group) and the applications, each with the picture it has now. At the foot the key
+//! "Create your own icon" (key height, the accent, plus): an empty board.
 //!
 //! One builder for every way in: the back key and the name (an application's, or "New
-//! icon"), the same field and key ("Describe it, the agent draws"), the board of 256 places,
-//! the tile as it will be on Home, and at the foot Undo, Mirror, Clear and the black key
-//! "Use for …". Words sent: the key turns for about half a second, then the picture arrives
-//! ring by ring from the middle of the board, 46 ms a ring; it is one step for Undo and can
-//! be drawn over at once. The board is as large as its room allows: with the keyboard up it
-//! is smaller, never cut. Come from an application, "Use for Notes" gives it the picture;
-//! come from a new picture, "Use for an application" asks which in a sheet of the
-//! applications three to a row.
+//! icon", and for an application the key System), the same field and key ("Describe it,
+//! the agent draws"), the board as wide as the screen allows, 4 under it Undo, Mirror and
+//! Clear (a control high, a third each, an icon and a word; Mirror strong while it is on),
+//! and at the foot the black key "Use for …". Nothing on it moves or shrinks when the
+//! keyboard comes: the keyboard lies over the key at the foot, whose black key says send.
+//! Words sent: the key turns, then the picture arrives ring by ring from the middle of the
+//! board, 46 ms a ring; it is one step for Undo and can be drawn over at once. Come from an
+//! application, "Use for Notes" gives it the picture; come from a new picture, "Use for an
+//! application" asks which in a sheet of the applications three to a row.
 //!
 //! The hand draws with one finger and no tools (the first place touched decides: on an empty
 //! one the finger draws, on a lit one it erases, and every place it passes follows). Mirror
 //! draws the opposite place in the row too; Undo takes one step back (up to sixty), Clear
 //! puts every dot out; "System" puts the system's own picture on the board.
 //!
-//! Not here: the reference's ticks (a place, a ring) and its success and commit; the handset
-//! has no way for an application to make one. On the handset the words go to the agent (its
-//! composer, "Draw an icon: …"); the sixteen rows the design has come back have no way back
-//! yet (no message of the agent's protocol carries a picture), so the board waits for the
-//! hand. The Mac build draws the reference's own stand-in (`conjure`), as its scenes do.
+//! Not here: the reference's ticks (a place, a ring) and its success and commit (touch
+//! signals are another piece of work). On the handset the words go to the agent (its
+//! composer, "Draw an icon: …"), which opens: the design's agent that comes to the edge and
+//! thinks while this screen stays (`os.agent.work`) has no call an application can make, and
+//! the sixteen rows the design has come back have no way back yet (no message of the agent's
+//! protocol carries a picture), so the board waits for the hand. The Mac build draws the
+//! reference's own stand-in (`conjure`), as its scenes do.
 use std::fs;
 use std::time::{Duration, Instant};
 use violet::{
@@ -34,8 +39,8 @@ use violet::{
         self as fp, art, look,
         parts::{self, Tone, FULL, H, TOP, W},
         spring::{project, rubberband, Motion},
-        tokens::{self, gesture, layout, size, space, spring},
-        Hold, Typography,
+        tokens::{gesture, layout, size, space, spring},
+        Typography,
     },
     keyboard::{self, Key, Keyboard},
     Canvas, Color, Fonts, Rect, Screen,
@@ -53,12 +58,9 @@ const BOARD_PAD: f32 = space::S8;
 const DOT: f32 = 0.64;
 const POINT: f32 = 0.3;
 const FAINT: f32 = 0.16;
-/// The tile under the board, as it will be on Home: two modules wide, one row (in a row a
-/// module high).
-const TILE_W: f32 = 2.0 * 81.0 + layout::SEAM;
-const TILE_H: f32 = size::CONTROL_MD;
-/// The agent's hand: it thinks about half a second, then lays the picture ring by ring.
-const THINK_MS: u128 = 520;
+/// The agent's hand: it thinks 1.1 s (os/apps/pixels.js, round 23), then lays the picture
+/// ring by ring.
+const THINK_MS: u128 = 1100;
 const RING_MS: u128 = 46;
 const RINGS: usize = 8;
 /// The which sheet: a cell three to a row, 82 high.
@@ -76,39 +78,45 @@ const fn parts_safe() -> f32 {
     fp::tokens::device::HANDSET.safe_bottom
 }
 
-/// Where the first screen's words stand: under the title.
+/// Where the first screen's words stand: the head of a screen (round 23), the title and 8
+/// under it what follows it in the head.
 fn front_y() -> f32 {
-    parts::title_top(false) + fp::t().readout_md.line + layout::STACK_MD
+    parts::head_follows(false)
 }
 
-/// The first screen's window: from under the words to over the keyboard (or the foot).
+/// The key at the foot of a screen with the keyboard `up` (0 to 1): its top and its height.
+/// At rest a key's height over the safe foot; on the first screen it rides on the keyboard a
+/// control high (the system's rule for the large key of a deck).
+fn deck(up: f32) -> (f32, f32) {
+    let h = keyboard::key_height(look().key, up);
+    (H - keyboard::HEIGHT * up - keyboard::foot(up) - h, h)
+}
+
+/// The first screen's window: from 16 under the words to a seam over the key at the foot.
 fn window(up: f32) -> (f32, f32) {
-    (front_y() + size::CONTROL_MD + layout::STACK_MD, H - keyboard::HEIGHT * up - parts_safe() - layout::SEAM)
+    (parts::head_foot(false, size::CONTROL_MD), deck(up).0 - layout::SEAM)
 }
 
 const ROW: f32 = size::CONTROL_LG;
 
-/// The builder's measures with the keyboard `up` (0 to 1): the board's side and left, the
-/// tile's top, the deck's row, the Use key's top and height. The board shrinks to the room it
-/// has between the words and the tile; the key rides on the keyboard, 8 over it.
+/// The builder's measures: the board's side and left, the row of Undo, Mirror and Clear, the
+/// Use key's top and height. They do not depend on the keyboard: nothing on this screen moves
+/// or shrinks when it comes (round 23); it lies over the Use key.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Builder {
     side: f32,
     left: f32,
-    tile_y: f32,
     key_row: f32,
     use_y: f32,
     use_h: f32,
 }
 
 impl Builder {
-    fn at(up: f32) -> Self {
-        let use_h = keyboard::key_height(look().key, up);
-        let use_y = H - keyboard::HEIGHT * up - keyboard::foot(up) - use_h;
-        let key_row = use_y - layout::SEAM - size::CONTROL_MD;
-        let room = (key_row - layout::SEAM) - BOARD_Y - layout::SEAM - look().key;
-        let side = FULL.min(room);
-        Builder { side, left: layout::MARGIN + (FULL - side) / 2.0, tile_y: BOARD_Y + side + layout::SEAM, key_row, use_y, use_h }
+    fn at() -> Self {
+        let (use_y, use_h) = deck(0.0);
+        // the board as wide as the screen allows, the keys a seam under it
+        let side = FULL;
+        Builder { side, left: layout::MARGIN, key_row: BOARD_Y + side + layout::SEAM, use_y, use_h }
     }
     fn place(&self) -> f32 {
         (self.side - 2.0 * BOARD_PAD) / N as f32
@@ -319,8 +327,6 @@ struct Editor {
     mirror: bool,
     /// The stroke in hand: whether it draws, the last place it changed, the last point.
     stroke: Option<(bool, Option<usize>, (f32, f32))>,
-    /// The tile under the board, made anew when a stroke ends.
-    preview: [u16; 16],
     /// The words for the agent, in the builder's own field.
     words: String,
     arriving: Option<Arrival>,
@@ -337,7 +343,7 @@ impl Editor {
         };
         let grid = Grid::of(&start);
         let shown = grid.0.iter().map(|on| Motion::at(if *on { 1.0 } else { POINT })).collect();
-        Self { app: app.map(|(i, _)| i), system, grid, shown, history: Vec::new(), mirror: false, stroke: None, preview: start, words: String::new(), arriving: None }
+        Self { app: app.map(|(i, _)| i), system, grid, shown, history: Vec::new(), mirror: false, stroke: None, words: String::new(), arriving: None }
     }
 
     fn keep(&mut self) {
@@ -417,7 +423,6 @@ impl Editor {
 
     fn end(&mut self) {
         if self.stroke.take().is_some() {
-            self.preview = self.grid.rows();
             // a stroke that changed nothing is no step for Undo
             if self.history.last() == Some(&self.grid) {
                 self.history.pop();
@@ -428,7 +433,6 @@ impl Editor {
     fn undo(&mut self) {
         if let Some(g) = self.history.pop() {
             self.grid = g;
-            self.preview = g.rows();
             self.settle();
         }
     }
@@ -437,7 +441,6 @@ impl Editor {
         if self.grid.any() {
             self.keep();
             self.grid = Grid([false; N * N]);
-            self.preview = [0; 16];
             self.settle();
         }
     }
@@ -445,7 +448,6 @@ impl Editor {
     fn system(&mut self) {
         self.keep();
         self.grid = Grid::of(&self.system);
-        self.preview = self.system;
         self.settle();
     }
 
@@ -469,7 +471,6 @@ impl Editor {
             a.rings = a.rings.max(due);
             if a.rings >= RINGS {
                 self.arriving = None;
-                self.preview = self.grid.rows();
             }
         }
         for m in self.shown.iter_mut() {
@@ -488,7 +489,7 @@ impl Editor {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Hit {
     Row(usize),
-    Draw,
+    Create,
     Back,
     System,
     Undo,
@@ -571,7 +572,8 @@ impl Icons {
             down: None,
             trail: Vec::new(),
             notice: None,
-            keyboard: Keyboard::with_action("search"),
+            // the fields hand words to the agent: the keyboard's black key says send
+            keyboard: Keyboard::with_action("send"),
             kb_on: false,
             on_keys: false,
             typing: None,
@@ -601,15 +603,16 @@ impl Icons {
     }
 
     fn builder(&self) -> Builder {
-        Builder::at(self.up())
+        Builder::at()
     }
 
     // ------------------------------------------------------------ the first screen
 
-    /// The list in the window: the bar, the caption, the applications, and room under them.
+    /// The list in the window: the label of the group, 8 under it the applications, and 24
+    /// under them (`.px-list:last-child`).
     fn content(&self) -> f32 {
         let n = self.apps.len() as f32;
-        ROW + layout::STACK_MD + parts::caption_style().line + layout::STACK_MD + n * ROW + (n - 1.0).max(0.0) * layout::SEAM + 2.0 * layout::STACK_LG
+        parts::caption_style().line + layout::STACK_SM + n * ROW + (n - 1.0).max(0.0) * layout::SEAM + space::S24
     }
 
     fn reach(&self) -> f32 {
@@ -617,15 +620,18 @@ impl Icons {
         (self.content() - (foot - top)).max(0.0)
     }
 
-    /// The top of "Draw one yourself", the caption, and the first application, as they scroll.
-    fn draw_y(&self) -> f32 {
+    /// The top of the label "Applications" and of an application's row, as they scroll.
+    fn caption_y(&self) -> f32 {
         window(self.up()).0 - self.scroll.offset()
     }
-    fn caption_y(&self) -> f32 {
-        self.draw_y() + ROW + layout::STACK_MD
-    }
     fn row_y(&self, i: usize) -> f32 {
-        self.caption_y() + parts::caption_style().line + layout::STACK_MD + i as f32 * (ROW + layout::SEAM)
+        self.caption_y() + parts::caption_style().line + layout::STACK_SM + i as f32 * (ROW + layout::SEAM)
+    }
+
+    /// The key at the foot, "Create your own icon".
+    fn create_key(&self) -> (f32, f32, f32, f32) {
+        let (y, h) = deck(self.up());
+        (layout::MARGIN, y, FULL, h)
     }
 
     fn open(&mut self, app: Option<usize>, words: &str) {
@@ -746,12 +752,12 @@ impl Icons {
             }
             return None;
         }
+        if inside(self.create_key()) {
+            return Some(Hit::Create);
+        }
         let (top, foot) = window(self.up());
         if y < top || y >= foot {
             return None;
-        }
-        if inside((layout::MARGIN, self.draw_y(), FULL, ROW)) {
-            return Some(Hit::Draw);
         }
         (0..self.apps.len()).find(|i| inside((layout::MARGIN, self.row_y(*i), FULL, ROW))).map(Hit::Row)
     }
@@ -764,7 +770,7 @@ impl Icons {
         let field = if self.editing() { Field::Builder } else { Field::Front };
         match hit {
             Hit::Row(i) => self.open(Some(i), ""),
-            Hit::Draw => self.open(None, ""),
+            Hit::Create => self.open(None, ""),
             Hit::Back => self.close(),
             Hit::Notice => self.notice = None,
             Hit::System => self.editor.as_mut().map_or((), |e| e.system()),
@@ -928,7 +934,7 @@ impl Icons {
             }
             device::TOUCH_MOVE => {
                 if let Some(e) = self.editor.as_mut().filter(|e| e.stroke.is_some()) {
-                    let at = Builder::at(if self.typing.is_some() || self.keyboard.moving() { self.keyboard.up() } else { 0.0 });
+                    let at = Builder::at();
                     return e.follow(&at, x, y);
                 }
                 let Some((x0, y0, from, dragging, at)) = self.down else { return false };
@@ -1185,14 +1191,8 @@ impl Icons {
         let side = size::ICON_LG;
         let chevron = W - layout::MARGIN - space::S12 - size::ICON_SM;
         let name_x = lead + space::S40 + space::S12;
-        // "Draw one yourself": the system's own picture of Icons, its words, a chevron
-        let y = self.draw_y();
-        fp::plate(cv, fp::bounds(layout::MARGIN, y, FULL, ROW), if self.pressed == Some(Hit::Draw) { bx.key_pressed } else { bx.key });
-        fp::application_picture(cv, "pixels", 0, lead + (space::S40 - side) / 2.0, y + (ROW - side) / 2.0, side, bx.ink_1);
-        f.label(cv, heading, "Draw one yourself", name_x, y + (ROW - heading.line) / 2.0, bx.ink_1);
-        fp::icon(cv, "chevron-right", chevron, y + (ROW - size::ICON_SM) / 2.0, size::ICON_SM, bx.ink_3);
-        // "On Home", then the applications
-        f.label(cv, parts::caption_style(), "On Home", layout::MARGIN + layout::PAD, self.caption_y(), fp::g().ink_2);
+        // the label of the group (`.app-cap`: the list's own), then the applications
+        f.label(cv, parts::caption_style(), "Applications", layout::MARGIN + layout::PAD, self.caption_y(), fp::g().ink_2);
         for (i, app) in self.apps.iter().enumerate() {
             let y = self.row_y(i);
             if y + ROW < top || y > foot {
@@ -1212,7 +1212,10 @@ impl Icons {
             fp::icon(cv, "chevron-right", chevron, y + (ROW - size::ICON_SM) / 2.0, size::ICON_SM, bx.ink_3);
         }
         cv.set_clip(clip);
-        parts::round_window(cv, layout::MARGIN, top, FULL, foot - top);
+        parts::scroll_window(cv, layout::MARGIN, top, FULL, foot - top, self.scroll.offset());
+        // at the foot the key that opens an empty board, in the accent
+        let (x, y, w, h) = self.create_key();
+        parts::large_key(cv, f, (x, y, w, h), "Create your own icon", "plus", Tone::Accent, self.pressed == Some(Hit::Create));
     }
 
     fn draw_editor(&self, cv: &mut Canvas, e: &Editor) {
@@ -1243,45 +1246,22 @@ impl Icons {
             let (cx, cy) = ((left + (i % N) as f32 * place + place / 2.0) * fp::SCALE, (top + (i / N) as f32 * place + place / 2.0) * fp::SCALE);
             disc(cv, cx, cy, r, bx.ink_1, alpha);
         }
-        // the tile as it will be on Home, and what it is
-        self.draw_tile(cv, app.map_or("Icon", |a| a.name.as_str()), at.tile_y, &e.preview);
-        let fine = fp::t().fine;
-        f.label(cv, fine, "as it will be on home", layout::MARGIN + TILE_W + layout::SEAM + space::S12, at.tile_y + TILE_H - fine.line - 1.5, fp::g().ink_2);
-        // the deck
-        for (i, (hit, word)) in [(Hit::Undo, "Undo"), (Hit::Mirror, "Mirror"), (Hit::Clear, "Clear")].into_iter().enumerate() {
+        // 4 under the board Undo, Mirror and Clear: a control high, a third each, an icon and a word
+        for (i, (hit, word, glyph)) in [(Hit::Undo, "Undo", "undo"), (Hit::Mirror, "Mirror", "mirror"), (Hit::Clear, "Clear", "trash")].into_iter().enumerate() {
             let (x, y, w, h) = at.deck_key(i);
             if !self.enabled(hit) {
-                off_key(cv, f, x, y, w, h, word, None, false);
+                off_key(cv, f, x, y, w, h, word, Some(glyph), false);
             } else {
                 let tone = if hit == Hit::Mirror && e.mirror { Tone::Strong } else { Tone::Key };
-                parts::key(cv, f, x, y, w, h, word, None, tone, self.pressed == Some(hit));
+                parts::key(cv, f, x, y, w, h, word, Some(glyph), tone, self.pressed == Some(hit));
             }
         }
+        // at the foot "Use for …", where it always is (the keyboard lies over it while typing)
         let label = app.map_or("Use for an application".to_string(), |a| format!("Use for {}", a.name));
         if self.enabled(Hit::Use) {
-            block_key(cv, f, layout::MARGIN, at.use_y, FULL, at.use_h, &label, "check", Tone::Strong, self.pressed == Some(Hit::Use));
+            parts::large_key(cv, f, (layout::MARGIN, at.use_y, FULL, at.use_h), &label, "check", Tone::Strong, self.pressed == Some(Hit::Use));
         } else {
             off_key(cv, f, layout::MARGIN, at.use_y, FULL, at.use_h, &label, Some("check"), true);
-        }
-    }
-
-    /// Home's tile in a row: the name at the left, the picture at the right, held by what is
-    /// lit in it (bento.rs).
-    fn draw_tile(&self, cv: &mut Canvas, name: &str, y: f32, rows: &[u16; 16]) {
-        let bx = fp::b();
-        let (x, w, h) = (layout::MARGIN, TILE_W, TILE_H);
-        fp::tile(cv, fp::bounds(x, y, w, h), bx.key);
-        let style = fp::t().heading;
-        let side = size::ICON_LG;
-        let pic_x = x + w - layout::PAD_LG - side;
-        let clip = cv.clip();
-        cv.set_clip(clip.intersect(fp::bounds(x, y, pic_x - layout::SEAM - x, h)));
-        self.f.label(cv, style, name, x + layout::PAD_LG, y + (h - style.line) / 2.0, bx.ink_2);
-        cv.set_clip(clip);
-        if rows.iter().any(|r| *r != 0) {
-            // the drawing as its own picture, under a name no application has
-            look::wear(look::with_own_icon(look().settings.clone(), "own-preview", *rows));
-            fp::picture(cv, "own-preview", 0, pic_x, y + ((h - side) / 2.0).round(), side, (Hold::End, Hold::Centre), bx.ink_2, None);
         }
     }
 
@@ -1327,43 +1307,27 @@ fn agent_draws(words: &str) -> Option<Grid> {
     None
 }
 
-/// A key a module high as the reference's `fp-button size="key"` draws it (the Store's):
-/// the word in the large key's print and the icon at 32, at any height.
-#[allow(clippy::too_many_arguments)]
-fn block_key(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, word: &str, glyph: &str, tone: Tone, pressed: bool) {
-    let look = look();
-    let (fill, ink) = parts::key_tones(tone, pressed);
-    let travel = if pressed { tokens::press::TRAVEL } else { 0.0 };
-    if let Some(fill) = fill {
-        fp::plate(cv, fp::bounds(x + travel, y + travel, w - 2.0 * travel, h - 2.0 * travel), fill);
-    }
-    let (style, side, gap, pad) = (look.key_text(), size::ICON_LG, space::S8, space::S24);
-    let top = y + (h - style.line) / 2.0;
-    let text_w = f.width(style, word);
-    if look.is("keys", "split") && w > 2.0 * h {
-        let small = side * look.key_icon_scale;
-        f.label(cv, style, word, x + pad, top, ink);
-        fp::icon(cv, glyph, x + w - pad - side + (side - small) / 2.0, y + (h - small) / 2.0, small, ink);
-        return;
-    }
-    let left = x + (w - side - gap - text_w) / 2.0;
-    fp::icon(cv, glyph, left, y + (h - side) / 2.0, side, ink);
-    f.label(cv, style, word, left + side + gap, top, ink);
-}
-
 /// A key that cannot be pressed now: in the recess, its print the faintest ink. `large`: the
-/// large key's print and picture at any height (the Use key).
+/// large key's print and picture at any height (the Use key, as `parts::large_key` sets it).
+/// Its word and picture stand where the same key's stand when it can be pressed: centred, or
+/// with `keys: split` the word at the left and the picture, a little smaller, at the right.
 #[allow(clippy::too_many_arguments)]
 fn off_key(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, word: &str, glyph: Option<&str>, large: bool) {
-    let g = fp::g();
+    // a key is a part: the boxes' recess and their faintest print
+    let (g, look) = (fp::b(), look());
     fp::plate(cv, fp::bounds(x, y, w, h), g.recess);
-    let large = large || h >= look().key;
-    let style = if large { look().key_text() } else { fp::t().label };
-    let side = if large { size::ICON_LG } else { size::ICON_SM };
+    let large = large || h >= look.key;
+    let style = if large { fp::Style { tracking_em: fp::t().title.tracking_em, ..look.key_text() } } else { fp::t().label };
+    let (side, pad) = if large { (size::ICON_LG, space::S24) } else { (size::ICON_SM, space::S20) };
     let text_w = f.width(style, word);
     let top = y + (h - style.line) / 2.0;
     match glyph {
         None => f.label(cv, style, word, x + (w - text_w) / 2.0, top, g.ink_4),
+        Some(name) if look.is("keys", "split") && (large || w > 2.0 * h) => {
+            let small = side * look.key_icon_scale;
+            f.label(cv, style, word, x + pad, top, g.ink_4);
+            fp::icon(cv, name, x + w - pad - side + (side - small) / 2.0, y + (h - small) / 2.0, small, g.ink_4);
+        }
         Some(name) => {
             let left = x + (w - side - space::S8 - text_w) / 2.0;
             fp::icon(cv, name, left, y + (h - side) / 2.0, side, g.ink_4);
@@ -1499,36 +1463,48 @@ mod tests {
     #[test]
     fn the_first_screen_is_laid_out_as_the_reference_measures_it() {
         wear(settings_from(&[]));
-        // handoff/screens/icons.json at 0.20: the words at 106, the window from 170 to 784,
-        // "Draw one yourself" at 170, "On Home" at 250, the first application at 282
+        // handoff/screens/icons.json at round 23: the words 8 under the title, at 98; the label
+        // "Applications" at 162, the first application at 186, 64 high and 4 apart; the window
+        // ends a seam over the key "Create your own icon" (12, 707, 336, 81)
         let mut icons = Icons::new();
         icons.apps = applications(catalog());
-        assert_eq!(front_y(), 106.0);
-        assert_eq!(window(0.0), (170.0, 784.0));
-        assert_eq!((icons.draw_y(), icons.caption_y(), icons.row_y(0), icons.row_y(1)), (170.0, 250.0, 282.0, 350.0));
+        assert_eq!(front_y(), 98.0);
+        assert_eq!(window(0.0), (162.0, 703.0));
+        assert_eq!((icons.caption_y(), icons.row_y(0), icons.row_y(1)), (162.0, 186.0, 254.0));
+        assert_eq!(icons.create_key(), (12.0, 707.0, 336.0, 81.0));
         let ((fx, fy, fw, fh), (kx, ky, kw, kh)) = icons.ask_frames();
-        assert_eq!((fx, fy, fw, fh, kx, ky, kw, kh), (12.0, 106.0, 284.0, 48.0, 300.0, 106.0, 48.0, 48.0));
-        assert_eq!(icons.hit(180.0, 200.0), Some(Hit::Draw));
-        assert_eq!(icons.hit(180.0, 300.0), Some(Hit::Row(0)));
-        assert_eq!(icons.hit(320.0, 130.0), Some(Hit::Go));
+        assert_eq!((fx, fy, fw, fh, kx, ky, kw, kh), (12.0, 98.0, 284.0, 48.0, 300.0, 98.0, 48.0, 48.0));
+        assert_eq!(icons.hit(180.0, 200.0), Some(Hit::Row(0)));
+        assert_eq!(icons.hit(180.0, 260.0), Some(Hit::Row(1)));
+        assert_eq!(icons.hit(180.0, 170.0), None, "the label is no key");
+        assert_eq!(icons.hit(320.0, 120.0), Some(Hit::Go));
+        assert_eq!(icons.hit(180.0, 747.0), Some(Hit::Create));
+        // the list ends 24 under its last row
+        assert_eq!(icons.content(), 16.0 + 8.0 + 7.0 * 64.0 + 6.0 * 4.0 + 24.0);
     }
 
     #[test]
-    fn the_builder_is_laid_out_as_the_reference_measures_it_and_fits_with_the_keyboard_up() {
+    fn the_builder_is_laid_out_as_the_reference_measures_it_and_nothing_moves_for_the_keyboard() {
         wear(settings_from(&[]));
-        // icons-editor: board (12, 136, 336), tile 476, deck 655, Use (12, 707, 336, 81)
-        let rest = Builder::at(0.0);
-        assert_eq!((ASK_Y, BOARD_Y, rest.side, rest.left, rest.tile_y), (84.0, 136.0, 336.0, 12.0, 476.0));
-        assert_eq!((rest.key_row, rest.use_y, rest.use_h, rest.place()), (655.0, 707.0, 81.0, 20.0));
+        // icons-editor and icons-new: board (12, 136, 336), Undo, Mirror, Clear at 476 (a
+        // third each, 48 high), Use (12, 707, 336, 81)
+        let rest = Builder::at();
+        assert_eq!((ASK_Y, BOARD_Y, rest.side, rest.left), (84.0, 136.0, 336.0, 12.0));
+        assert_eq!((rest.key_row, rest.use_y, rest.use_h, rest.place()), (476.0, 707.0, 81.0, 20.0));
         let (x, y, w, h) = rest.deck_key(1);
-        assert!((x - 125.33).abs() < 0.01 && y == 655.0 && (w - 109.33).abs() < 0.01 && h == 48.0);
+        assert!((x - 125.33).abs() < 0.01 && y == 476.0 && (w - 109.33).abs() < 0.01 && h == 48.0);
         assert_eq!((rest.place_at(20.0, 144.0), rest.place_at(339.9, 463.9), rest.place_at(19.0, 144.0)), (Some(0), Some(255), None));
-        // icons-words-typing: board (62.5, 136, 235), tile 375, deck 460, Use (12, 512, 336, 48)
-        let up = Builder::at(1.0);
-        assert_eq!((up.side, up.left, up.tile_y, up.key_row, up.use_y, up.use_h), (235.0, 62.5, 375.0, 460.0, 512.0, 48.0));
-        let half = Builder::at(0.5);
-        assert!((half.side - 332.5).abs() < 0.01, "{}", half.side);
-        let icons = Icons::new();
+        // icons-words-typing: the same measures with the keyboard up; the three keys stay in
+        // view over it (it begins at 568) and it lies over the Use key
+        let mut icons = Icons::new();
+        icons.open(None, "");
+        icons.slide.set(0.0);
+        icons.typing = Some(Field::Builder);
+        icons.keyboard.stand();
+        assert_eq!(icons.up(), 1.0);
+        assert_eq!(icons.builder(), rest);
+        assert!(rest.key_row + size::CONTROL_MD <= H - keyboard::HEIGHT, "{}", H - keyboard::HEIGHT);
+        assert!(rest.use_y >= H - keyboard::HEIGHT);
         let (sx, sy, sw, sh) = icons.system_key();
         assert!((sx - 280.77).abs() < 0.5 && sy == 44.0 && (sw - 67.23).abs() < 0.5 && sh == 32.0, "{sx} {sw}");
     }
@@ -1557,15 +1533,15 @@ mod tests {
         e.ask(next);
         assert!(e.loading() && e.history.len() == 1);
         let sent = e.arriving.as_ref().unwrap().sent;
-        e.advance(sent + Duration::from_millis(519));
+        e.advance(sent + Duration::from_millis(1099));
         assert!(!e.grid.any(), "it thinks first");
-        e.advance(sent + Duration::from_millis(520));
+        e.advance(sent + Duration::from_millis(1100));
         assert!(e.grid.0[7 * N + 7] && !e.grid.0[0], "the middle first");
-        e.advance(sent + Duration::from_millis(520 + 3 * 46));
+        e.advance(sent + Duration::from_millis(1100 + 3 * 46));
         assert!(e.grid.0[4 * N + 4] && !e.grid.0[3 * N + 3]);
-        e.advance(sent + Duration::from_millis(520 + 7 * 46));
-        assert!(e.arriving.is_none() && e.grid == next && e.preview == next.rows());
-        let at = Builder::at(0.0);
+        e.advance(sent + Duration::from_millis(1100 + 7 * 46));
+        assert!(e.arriving.is_none() && e.grid == next);
+        let at = Builder::at();
         assert!(e.begin(&at, 20.0, 144.0), "and the hand can draw over it at once");
         e.end();
         e.undo();
@@ -1577,7 +1553,7 @@ mod tests {
     fn one_finger_draws_or_erases_by_the_first_place_and_leaves_no_gaps() {
         wear(settings_from(&[]));
         let app = App { id: "notes".into(), name: "Notes".into() };
-        let at = Builder::at(0.0);
+        let at = Builder::at();
         let place = at.place();
         let mut e = Editor::new(Some((0, &app)));
         e.grid = Grid([false; N * N]);

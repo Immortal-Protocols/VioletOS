@@ -39,6 +39,11 @@ pub const OPTIONS: &[(&str, &[&str])] = &[
     // round 20: edge is the agent's form and the default; motes are gone; the others stay
     ("agentForm", &["edge", "voices", "line", "orb", "ring", "grain"]),
     ("agentShade", &["grey", "warm"]),
+    // round 22: what stands in the middle of the top edge while the agent is there (with the
+    // edge or the voices; a lamp and a word in use)
+    ("agentIsle", &["word", "tab", "hidden", "line"]),
+    // round 24: the ground's tone over Home's top blur (frost), or the blur alone
+    ("topEdge", &["frost", "blur"]),
     ("switchStyle", &["ink", "tight", "slim", "soft"]),
     ("recKeys", &["words", "icons"]),
     // Not a row of Appearance (the reference keeps it under Sound and touch): parts change
@@ -95,7 +100,9 @@ impl Default for Settings {
 /// darkest step of the ramp and the boxes the second darkest, the large keys split, small type.
 // (3 December, later: "make the light Elfenbein the default, not the dark mode"; the dark one
 // stays the preset the switch to dark takes, ground 950 and boxes 900)
-pub const PHONE_BASE: &[(&str, &str)] = &[("appearance", "light"), ("theme", "ivory"), ("ground", "100"), ("box", "0"), ("keys", "split"), ("typeScale", "small")];
+// (and the agent in dots along the edge, with a lamp and a word for an island: "the dotted one
+// for the edges that I liked ... is not live and not the default")
+pub const PHONE_BASE: &[(&str, &str)] = &[("appearance", "light"), ("theme", "ivory"), ("ground", "100"), ("box", "0"), ("keys", "split"), ("typeScale", "small"), ("agentForm", "edge"), ("agentIsle", "word")];
 
 /// The light preset of the phone, "Elfenbein": the ivory theme on its own ground and boxes, as
 /// the owner's picture of the light phone shows it. Switching Appearance to light dresses the
@@ -216,6 +223,9 @@ pub struct Look {
     pub boxes: Roles,
     /// The agent's window, the island and a notice: the other appearance.
     pub opposite: Roles,
+    /// The same appearance without the grey dress's casing and keys: a part set into the
+    /// agent's window (its keyboard) keeps its own plain key on its own recess.
+    pub opposite_part: Roles,
     /// Is the screen dark, as it is dressed now.
     pub dark: bool,
     pub theme: &'static Theme,
@@ -288,6 +298,9 @@ pub fn colours(theme: &Theme, dark_appearance: bool, lifted: bool, ground: Optio
     // shift, delete and the layer key (Round 22, key-quiet): the well's step under light boxes,
     // the pressed step under dark ones
     b.key_quiet = if b_dark { tone(bd.pressed) } else { tone(bd.well) };
+    // the search field (round 23, key-field in os/colours.js): a step off the boxes beside it,
+    // the well's step under dark boxes, the pressed step under light ones
+    b.key_field = if b_dark { tone(bd.well) } else { tone(bd.pressed) };
     b.recess = tone(bd.recess);
     b.level_soft = tone(bd.level_soft);
     b.level = tone(bd.level);
@@ -300,14 +313,22 @@ pub fn colours(theme: &Theme, dark_appearance: bool, lifted: bool, ground: Optio
 /// neutral grey one step lighter than the system's dark: the dark values of `ash`, its
 /// key-well as the casing, its level-soft as key, its level as the pressed key (HANDOFF 6).
 /// `warm` is the theme's own. On a dark screen it is the theme's light appearance.
-fn opposite(theme: &Theme, dark: bool, grey: bool) -> Roles {
-    if dark {
-        return theme.light;
-    }
+fn opposite_part(theme: &Theme, dark: bool, grey: bool) -> Roles {
     if !grey {
-        return theme.dark;
+        return if dark { theme.light } else { theme.dark };
     }
-    let ash = THEMES.iter().find(|t| t.name == "ash").unwrap_or(theme).dark;
+    let ash = THEMES.iter().find(|t| t.name == "ash").unwrap_or(theme);
+    if dark { ash.light } else { ash.dark }
+}
+
+fn opposite(theme: &Theme, dark: bool, grey: bool) -> Roles {
+    if !grey {
+        return if dark { theme.light } else { theme.dark };
+    }
+    // on a dark screen too the agent's window is ash in grey, light (os/agent.js: theme ash,
+    // shade grey, appearance the opposite; os.css: key-well the casing, level-soft the key)
+    let ash = THEMES.iter().find(|t| t.name == "ash").unwrap_or(theme);
+    let ash = if dark { ash.light } else { ash.dark };
     Roles { chassis: ash.key_well, key: ash.level_soft, key_pressed: ash.level, ..ash }
 }
 
@@ -321,6 +342,7 @@ impl Look {
             ground,
             boxes,
             opposite: opposite(theme, dark, settings.is("agentShade", "grey")),
+            opposite_part: opposite_part(theme, dark, settings.is("agentShade", "grey")),
             dark,
             theme,
             text: if settings.is("typeScale", "large") { looks::LARGE } else { looks::SMALL },
@@ -400,15 +422,15 @@ pub fn read() -> Settings {
         store("agentForm", "edge");
         store("v", "12");
     }
-    // version 14 (3 December): a new phone, and every phone once, takes the phone's defaults
-    // (PHONE_BASE: Elfenbein, light; version 13 was the dark one). The Mac build, which draws
-    // the reference's scenes, keeps the design's.
-    if cfg!(not(target_os = "macos")) && stored("v").parse::<u32>().unwrap_or(0) < 14 {
+    // version 15 (3 December): a new phone, and every phone once, takes the phone's defaults
+    // (PHONE_BASE: Elfenbein, light, the agent's edge; version 13 was the dark one, 14 had no
+    // edge). The Mac build, which draws the reference's scenes, keeps the design's.
+    if cfg!(not(target_os = "macos")) && stored("v").parse::<u32>().unwrap_or(0) < 15 {
         for (key, value) in PHONE_BASE {
             settings.put(key, value);
             store(key, value);
         }
-        store("v", "14");
+        store("v", "15");
     }
     for slot in 1..=OWN_PRESETS {
         let value = stored(&format!("preset{slot}"));

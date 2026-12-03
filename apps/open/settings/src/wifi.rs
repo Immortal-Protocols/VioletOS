@@ -210,7 +210,6 @@ pub struct App {
     keyboard: Keyboard,
     /// When the backspace key went down, for repeating while held.
     held_back: Option<Instant>,
-    started: Instant,
 }
 
 impl App {
@@ -230,7 +229,6 @@ impl App {
             pressed: None,
             keyboard: Keyboard::default(),
             held_back: None,
-            started: Instant::now(),
         };
         println!("wifi: ready, {} saved networks", app.saved.0.len());
         app
@@ -302,7 +300,6 @@ impl App {
             scroll: self.scroll,
             pressed: self.pressed,
             keyboard: &self.keyboard,
-            phase: (self.started.elapsed().as_millis() % 1000) as f32 / 1000.0,
         }
     }
 
@@ -490,7 +487,7 @@ impl App {
                 None
             }
             Page::Enterprise { .. } => {
-                if ui::FORM_CONNECT.contains(x, y) {
+                if ui::form_connect().contains(x, y) {
                     return Some(Hit::Connect);
                 }
                 (0..ui::FIELDS.len()).find(|&i| ui::field_rect(i).contains(x, y)).map(Hit::Field)
@@ -498,7 +495,7 @@ impl App {
             Page::Password { .. } => {
                 if ui::SHOW.contains(x, y) {
                     Some(Hit::Show)
-                } else if ui::CONNECT.contains(x, y) {
+                } else if ui::connect_rect().contains(x, y) {
                     Some(Hit::Connect)
                 } else {
                     None
@@ -506,9 +503,10 @@ impl App {
             }
             Page::Details { net } => {
                 let here = self.state.is_joined(net);
-                if here && ui::DISCONNECT.contains(x, y) {
+                let (disconnect, forget) = ui::detail_rects(here, self.saved.contains(&net.ssid));
+                if disconnect.is_some_and(|r| r.contains(x, y)) {
                     Some(Hit::Disconnect)
-                } else if self.saved.contains(&net.ssid) && ui::FORGET.contains(x, y) {
+                } else if forget.is_some_and(|r| r.contains(x, y)) {
                     Some(Hit::Forget)
                 } else {
                     None
@@ -812,7 +810,7 @@ mod preview {
         let idle = wifi::State::default();
         let base = |page: &'static Page| ui::View {
             page, nets: &nets, state: &joined, connected_name: "LouieDog".into(), hosting: false, busy: None,
-            joining: None, saved: vec![b"LouieDog".as_slice()], message: None, scroll: 0, pressed: None, keyboard: &kb, phase: 0.3,
+            joining: None, saved: vec![b"LouieDog".as_slice()], message: None, scroll: 0, pressed: None, keyboard: &kb,
         };
         let list: &'static Page = Box::leak(Box::new(Page::List));
         let pw: &'static Page = Box::leak(Box::new(Page::Password {

@@ -594,9 +594,12 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
             if asset.suffix == ".ttf":
                 data = trim_font(data)
             files[f"etc/fonts/{asset.relative_to(fonts)}"] = (data, 0o100444)
-    # Ship the handoff’s real neighbourhood as the default offline region.
-    # A regional Lastbook import can replace it without changing the apps.
-    map_file = os.environ.get("VIOLET_LASTBOOK_MAP", ROOT / "apps/lib/atlas/maps/kronberg.vmap")
+    # Ship the handoff's offline region by default: Lastbook's own map set, the centre of
+    # Berlin (Faceplate round 23). A regional Lastbook import can replace it without changing
+    # the apps (VIOLET_LASTBOOK_MAP: a .vmap, or a Lastbook map database that is packed here;
+    # empty ships no map). Every map is OpenStreetMap data under the ODbL: its notice ships
+    # beside it, always, whichever map it is.
+    map_file = os.environ.get("VIOLET_LASTBOOK_MAP", ROOT / "apps/lib/atlas/maps/berlin.vmap")
     if map_file:
         from pack_lastbook import pack
         src = Path(map_file)
@@ -604,9 +607,11 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
             packed = work / "region.vmap"
             pack(src, packed)
             src = packed
+        notice = ROOT / "apps/lib/atlas/maps/NOTICE"
+        if not notice.is_file():
+            raise SystemExit(f"{notice} is missing: a map is never shipped without its notice")
         files["etc/lastbook-map.vmap"] = (src.read_bytes(), 0o100444)
-        if src.name == "kronberg.vmap":
-            files["etc/kronberg-map-notice"] = ((ROOT / "apps/lib/atlas/maps/NOTICE").read_bytes(), 0o100444)
+        files["etc/lastbook-map-notice"] = (notice.read_bytes(), 0o100444)
     cargo_out = None
     fixed_ok = set()
     sys.path.insert(0, str(ROOT / "tools"))

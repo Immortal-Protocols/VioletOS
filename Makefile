@@ -51,6 +51,15 @@ $(VIEWER): build/sel4/viewer tools/emulator/Info.plist tools/emulator/VioletOS.i
 endif
 emulator: qemu-image $(VIEWER)
 	$(PYTHON) tools/run.py $(VIEWER)
+# The phone in a window on this Mac, like a simulator: the emulator with the handset's look
+# (the band printed over the app, Elfenbein by default). Homebrew's qemu and sdl2 on PATH.
+# What it cannot show: the GPU, the fingerprint reader, vibration, the phone's own speed.
+.PHONY: phone
+phone: export VIOLET_PHONE_BAND=1
+phone: export PATH := /opt/homebrew/bin:$(PATH)
+phone:
+	$(MAKE) qemu-image $(VIEWER)
+	$(PYTHON) tools/run.py $(VIEWER)
 emulator32: qemu32-image $(VIEWER)
 	VIOLET_ARCH=aarch32 $(PYTHON) tools/run.py $(VIEWER)
 test-emulator: qemu-image
@@ -239,6 +248,8 @@ test-unit:
 	@mkdir -p build/tests/display
 	"$(HOST_RUSTC)" --edition=2021 --test -O system/compositor/tests/host.rs -o build/tests/display/host
 	build/tests/display/host
+	"$(HOST_RUSTC)" --edition=2021 --test -O --cfg band_over_app system/compositor/tests/host.rs -o build/tests/display/host-phone-band
+	build/tests/display/host-phone-band
 	@mkdir -p build/tests/power-key
 	@printf '#![no_std]\nextern crate alloc;\nextern crate std;\n#[path = "../../../runtime/open/lock.rs"]\nmod lock;\n' > build/tests/power-key/lock_test.rs
 	"$(HOST_RUSTC)" --edition=2021 --test -O -A dead_code build/tests/power-key/lock_test.rs -o build/tests/power-key/lock

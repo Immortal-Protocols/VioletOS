@@ -135,6 +135,12 @@ pub struct Compositor {
     /// The client's rows under the band changed and wait for the band to be printed over
     /// them (`recopy_top`, then the band, at once: never one without the other).
     pub top_wanted: bool,
+    /// How far down the band's print reaches over the app (the band, or the agent's edge).
+    pub top_rows: u32,
+    /// Rows and columns the system draws over the app (the power key's droplet): the app's
+    /// pixels there are copied by the processor and the droplet drawn over them at once.
+    pub overlay: Rect,
+    pub overlay_wanted: bool,
 }
 
 impl Compositor {
@@ -150,6 +156,9 @@ impl Compositor {
             flips: 0,
             late_flips: 0,
             top_wanted: false,
+            top_rows: 0,
+            overlay: Rect::new(0, 0, 0, 0),
+            overlay_wanted: false,
         }
     }
 
@@ -338,7 +347,7 @@ impl Compositor {
         // under the band the rows are left for the band's own step (`recopy_top`), which
         // copies them and prints the band over them at once
         let under = layer.is_none() && self.scene.under();
-        let band = self.scene.band_rows();
+        let band = self.scene.band_rows().max(self.top_rows);
         for i in 0..self.scene.damage.len() {
             let mut r = self.scene.damage.rect(i).intersect(&allowed);
             if under && r.y0 < band {
@@ -346,6 +355,23 @@ impl Compositor {
                 r = r.intersect(&Rect::new(0, band, W, H));
             }
             if r.is_empty() {
+                continue;
+            }
+            // the rows the droplet stands on are copied by the processor (never the GPU's copy:
+            // the droplet is drawn over them by the processor right after)
+            let ov = self.overlay;
+            if layer.is_none() && !ov.is_empty() && r.y0 < ov.y1 && ov.y0 < r.y1 {
+                self.overlay_wanted = true;
+                let mid = Rect::new(r.x0, r.y0.max(ov.y0), r.x1, r.y1.min(ov.y1));
+                for part in [Rect::new(r.x0, r.y0, r.x1, mid.y0), Rect::new(r.x0, mid.y1, r.x1, r.y1)] {
+                    if !part.is_empty() {
+                        copy_open(hw, buf, part);
+                    }
+                }
+                copy_rows(hw, buf, mid);
+                pixels += r.area();
+                lo = lo.min(r.y0);
+                hi = hi.max(r.y1);
                 continue;
             }
             if layer.is_some() {
@@ -377,6 +403,17 @@ impl Compositor {
         copy_rows(hw, buf, r);
         self.top_wanted = false;
         self.finish(hw, t0, r.area(), 0, r.y1);
+        true
+    }
+
+    /// The app's own pixels in `r` again, by the processor (the droplet is drawn over them).
+    pub fn recopy(&mut self, hw: &mut impl Hardware, r: Rect) -> bool {
+        let Some(buf) = self.pending.map(|(b, _)| b).or(self.front) else { return false };
+        let r = r.intersect(&SCREEN);
+        if r.is_empty() {
+            return false;
+        }
+        copy_rows(hw, buf, r);
         true
     }
 

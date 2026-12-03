@@ -109,13 +109,16 @@ pub enum PlaylistKind {
     Favorites,
     AllSongs,
     Station(usize),
-    Tape(String),
+    /// A genre of the feed: its mixtapes (Round 23).
+    Genre(String),
+    /// A mixtape: its genre and its name.
+    Tape(String, String),
 }
 
 impl PlaylistKind {
     pub fn title(&self) -> &str {
         match self {
-            Self::Tape(name) => name,
+            Self::Tape(_, name) | Self::Genre(name) => name,
             Self::Favorites => "Favorites",
             Self::AllSongs => "All Songs",
             Self::Station(i) => STATIONS.get(*i).copied().unwrap_or("Station"),
@@ -529,7 +532,7 @@ fn draw_playlist(c: &mut Canvas, f: &Fonts, s: &UiState, kind: &PlaylistKind) {
         let right_label = match kind {
             PlaylistKind::Favorites => "Save All",
             PlaylistKind::Station(_) => "+ Generate",
-            PlaylistKind::Tape(_) | PlaylistKind::AllSongs => "Refresh",
+            PlaylistKind::Tape(..) | PlaylistKind::Genre(_) | PlaylistKind::AllSongs => "Refresh",
         };
         style::outline(c, PL_ACTION_BTN, 20.0, t.border, t.card);
         f.bold(23.0).centered(c, right_label, PL_ACTION_BTN.x0, PL_ACTION_BTN.x1, PL_ACTION_BTN.y0 + 44, t.ink);

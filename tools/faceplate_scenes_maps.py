@@ -1,8 +1,10 @@
 """Scenes of Maps for tools/faceplate_host.py (see tools/faceplate_scenes.py).
 
 The handset of these scenes stands where the reference stands: it holds the bundled map set
-(apps/lib/atlas/maps/kronberg.vmap, the same piece of OpenStreetMap as the reference's
-os/data/map.json) and its location service answers with a fix at the reference's home.
+(apps/lib/atlas/maps/berlin.vmap: Lastbook's own map set, the centre of Berlin, the same shapes
+and points as the reference's os/data/map.json since Faceplate round 23; its licence is in
+apps/lib/atlas/maps/NOTICE) and its location service answers with a fix at the reference's
+home, the middle of that map.
 Everything else is done with what the handset has: one finger."""
 import shutil
 import struct
@@ -11,14 +13,14 @@ from pathlib import Path
 from faceplate_scenes import CATALOG
 
 ROOT = Path(__file__).resolve().parents[1]
-HOME = (50.1802, 8.5088)          # os/earth.js: where the map's "you" stands
+HOME = (52.52, 13.405)            # round 23 (HANDOFF "Maps shows Lastbook's map"): "you" at the middle
 
 
 def handset(Session, name, settings=None):
     """A session of `name` on a handset that has the map set and knows where it is."""
     store = ROOT / "build/faceplate-host/store-atlas"
     (store / "data").mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(ROOT / "apps/lib/atlas/maps/kronberg.vmap", store / "data/lastbook-map.vmap")
+    shutil.copyfile(ROOT / "apps/lib/atlas/maps/berlin.vmap", store / "data/lastbook-map.vmap")
 
     class Handset(Session):
         def answer(self, line):
@@ -51,9 +53,10 @@ def twice(session, x, y):
 
 def street(session):
     # The reference turns the wheel sixteen times over the point 250 under the band's foot:
-    # the ground under it (233 m north of you) stays there until the map is as near as it
-    # goes, 3.2 px a metre, with the camera 219.9 m north of you. One finger gets there
-    # with four double taps: three over the same point, the fourth 19.5 higher.
+    # the ground under it stays there until the map is as near as it goes, 3.2 px a metre.
+    # One finger gets there with four double taps: three over the same point, the fourth
+    # 19.5 higher. (Measured on round 22's Kronberg map, 233 m north of you, the camera
+    # 219.9 m north; the taps still land on Berlin, the metres are to be measured again.)
     for _ in range(3):
         twice(session, 180, 286)
     twice(session, 180, 266.5)

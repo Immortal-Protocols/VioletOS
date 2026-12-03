@@ -197,6 +197,9 @@ pub struct Scene {
     /// The client's pixels reach the band's rows too, the band printed over them (its
     /// touches stay the system's).
     under: bool,
+    /// A part of the client's rows a finger landing in belongs to the system (the power key's
+    /// droplet).
+    claim: Rect,
     covered: bool,
     on: bool,
     grab: Grab,
@@ -205,7 +208,7 @@ pub struct Scene {
 
 impl Scene {
     pub const fn new() -> Scene {
-        Scene { front: 0, scale: (1, 1), band: 0, under: false, covered: false, on: true, grab: Grab::None, damage: Damage::new() }
+        Scene { front: 0, scale: (1, 1), band: 0, under: false, claim: Rect::new(0, 0, 0, 0), covered: false, on: true, grab: Grab::None, damage: Damage::new() }
     }
     pub fn front(&self) -> u32 {
         self.front
@@ -276,6 +279,11 @@ impl Scene {
             self.band = rows;
             self.damage.add(changed);
         }
+    }
+
+    /// Fingers landing in `r` are the system's.
+    pub fn set_claim(&mut self, r: Rect) {
+        self.claim = r;
     }
 
     /// The client's pixels reach under the band, the band printed over them.
@@ -388,7 +396,7 @@ impl Scene {
                 return Route::Nowhere;
             }
             // A finger landing decides who has the whole gesture.
-            self.grab = if !self.on || self.covered || self.front == 0 || !self.touch_region().contains(x, y) {
+            self.grab = if !self.on || self.covered || self.front == 0 || !self.touch_region().contains(x, y) || self.claim.contains(x, y) {
                 Grab::System
             } else {
                 Grab::Client(self.front)

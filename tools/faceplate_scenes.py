@@ -43,6 +43,26 @@ def held(session):
     session.wait(.4)
 
 
+def carried(to, x=265, y=420):
+    """Round 24 (tools/export-handoff.mjs at 630c489): in edit mode the tile Notes (its middle,
+    as home-edit.json has it) is carried in twenty steps of 16 ms to `to` and held there."""
+    def then(session):
+        held(session)
+        session.wait(.3)
+        tx, ty = to
+        session.drag([(x, y)] + [(x + (tx - x) * i / 20, y + (ty - y) * i / 20) for i in range(1, 21)], lift=False)
+        session.wait(.7)
+    return then
+
+
+def resized(session):
+    """Round 24: in edit mode the key in Compass's corner (home-edit.json) is touched once."""
+    held(session)
+    session.wait(.3)
+    session.tap(151, 420)
+    session.wait(1.1)
+
+
 SCENES = {
     "home-bento": home(),
     "home-bar": home({"searchBar": "always"}),
@@ -55,6 +75,10 @@ SCENES = {
     "home-search": home(then=pulled()),
     "home-search-typed": home(then=pulled("co")),
     "home-edit": home(then=held),
+    # the key at the foot is at (180, 756); carried to 150 above its middle, then onto it
+    "home-edit-carry": home(then=carried((180, 606))),
+    "home-edit-delete": home(then=carried((180, 756))),
+    "home-edit-resized": home(then=resized),
     "icons-pixel": home({"iconTheme": "pixel"}),
     "icons-pixel-coarse": home({"iconTheme": "pixel", "pixelGrid": "coarse"}),
     "look-round": home({"corner": "round"}),

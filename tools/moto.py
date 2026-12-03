@@ -399,6 +399,22 @@ def cmd_smooth():
         time.sleep(3)
         cmd_tap(180, 756)
     results += _measure("tremble", tremble, settle=1.5, kinds=("tremble ",))
+    # Done (round 24's key at the foot's middle): a tap while the lifted tile still settles can
+    # be lost, and the tour must never leave Home in edit mode, so look and tap again
+    for _ in range(3):
+        cmd_shot("smooth-check")
+        try:
+            from PIL import Image
+            im = Image.open(ROOT / "build/phone/smooth-check.png").convert("RGB")
+            W, H = im.size
+            if sum(im.getpixel((W // 2, int(H * 0.945)))) >= 200:
+                break
+        except ImportError:
+            break
+        cmd_tap(180, 756)
+        time.sleep(1.5)
+    else:
+        print("Home is still in edit mode after the tour: tap Done")
     failed = 0
     print(f"{'':16} {'frames':>6} {'gap avg':>8} {'max':>6} {'over 20':>8} {'waited':>7}  verdict")
     for name, line in results:

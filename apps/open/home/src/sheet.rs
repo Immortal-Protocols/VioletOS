@@ -1,8 +1,8 @@
 //! Home's power sheet, which the held power key brings up (runtime/open/power.rs
-//! sends KEY_POWER to Home). Styled in Swiss Editorial Light to match Home.
-use violet::{rgb, Canvas, Fonts, Rect, H, W};
+//! sends KEY_POWER to Home), in the look's own tones.
+use violet::{Canvas, Fonts, Rect, H, W};
 
-use crate::ui::{center_baseline, swiss_card, CARD_BORDER, CARD_WHITE, DANGER, INK, MUTED, OPEN_BG};
+use crate::ui::center_baseline;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum SheetHit {
@@ -33,25 +33,28 @@ pub fn sheet_hit(x: i32, y: i32) -> Option<SheetHit> {
 }
 
 pub fn draw_sheet(c: &mut Canvas, f: &Fonts, s: &Sheet) {
-    c.round_rect_alpha(Rect::new(0, 0, W as i32, H as i32), 0.0, INK, 0.52);
+    // in the look's own tones, light or dark (the design's hold-to-power-off sheet of 0.22 is
+    // still to come): the scrim, a box with no line round it, the fault key and a plain key
+    let fp = violet::faceplate::look();
+    let (g, b) = (&fp.ground, &fp.boxes);
+    c.round_rect_alpha(Rect::new(0, 0, W as i32, H as i32), 0.0, g.scrim | 0xff00_0000, (g.scrim >> 24) as f32 / 255.0);
     if s.going {
-        f.bold(40.0).centered(c, "Powering off…", 0, W as i32, H as i32 / 2, CARD_WHITE);
+        f.bold(40.0).centered(c, "Powering off…", 0, W as i32, H as i32 / 2, g.ink_1);
         return;
     }
-    swiss_card(c, CARD, 32.0);
-    f.bold(17.0).centered(c, "SYSTEM", CARD.x0, CARD.x1, CARD.y0 + 52, MUTED);
-    f.bold(44.0).centered(c, "Power", CARD.x0, CARD.x1, CARD.y0 + 114, INK);
+    c.round_rect(CARD, 32.0, b.key);
+    f.bold(44.0).centered(c, "Power", CARD.x0, CARD.x1, CARD.y0 + 114, b.ink_1);
 
     let face = f.bold(30.0);
     let pressed = |h| s.pressed == Some(h);
 
-    let off_bg = if pressed(SheetHit::Off) { rgb(164, 42, 42) } else { DANGER };
-    c.round_rect(OFF, OFF.height() as f32 * 0.5, off_bg);
-    face.centered(c, "Power off", OFF.x0, OFF.x1, center_baseline(&face, OFF), CARD_WHITE);
+    let off_bg = if pressed(SheetHit::Off) { b.fault_pressed } else { b.fault };
+    c.round_rect(OFF, 16.0, off_bg);
+    face.centered(c, "Power off", OFF.x0, OFF.x1, center_baseline(&face, OFF), b.on_fault);
 
-    let cancel_bg = if pressed(SheetHit::Cancel) { CARD_BORDER } else { OPEN_BG };
-    c.round_rect(CANCEL, CANCEL.height() as f32 * 0.5, cancel_bg);
-    face.centered(c, "Cancel", CANCEL.x0, CANCEL.x1, center_baseline(&face, CANCEL), INK);
+    let cancel_bg = if pressed(SheetHit::Cancel) { b.key_pressed } else { b.key_well };
+    c.round_rect(CANCEL, 16.0, cancel_bg);
+    face.centered(c, "Cancel", CANCEL.x0, CANCEL.x1, center_baseline(&face, CANCEL), b.ink_1);
 }
 
 #[cfg(test)]

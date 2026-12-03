@@ -456,10 +456,12 @@ impl Keyboard {
     /// Under the agent's screen the keyboard takes the agent's appearance.
     pub fn draw_dark(&self, c: &mut Canvas, _fonts: &Fonts) { self.draw_with_appearance(c, true); }
     fn draw_with_appearance(&self, c: &mut Canvas, opposite: bool) {
-        // Under chosen colours the tray is the ground's recess, the letter keys the box's key,
-        // the function keys the ground; under the agent's screen all of it is the agent's dress.
+        // The keyboard is a part: every tone of it is the boxes' dress (`ctx()` in the
+        // reference), the tray their recess. (Its tray was the ground's recess, which under a
+        // chosen dark dress is the tone of the letter keys: the keys vanished into it.) Under the
+        // agent's screen all of it is the agent's dress.
         let look = fp::look();
-        let (ground, boxes) = if opposite { (&look.opposite, &look.opposite) } else { (&look.ground, &look.boxes) };
+        let (ground, boxes) = if opposite { (&look.opposite_part, &look.opposite_part) } else { (&look.boxes, &look.boxes) };
         #[cfg(all(target_os = "macos", violet_mac_host))]
         mac_synth::record_draw(self.page, self.address, self.shift);
         let fonts = self.typeface.get_or_init(Typography::load);
