@@ -667,6 +667,32 @@ static void fogona_thermal_guard(void) {
     fg_thermal_update_domain("lit_therm ", FG_VA_OSM_LITTLE, fg_osm_lut_little, little_mc, &fg_therm_little);
 }
 
+#ifdef FOGONA_WLAN_LOADER
+static unsigned fg_wifi_health(unsigned char *dst, unsigned cap) {
+    if (!fg_wlan_status) return 0;
+    unsigned p = 0;
+    p = fg_append_kv(dst, p, cap, "wifi_stage ", fg_wlan_status->stage);
+    p = fg_append_kv(dst, p, cap, "wifi_rekeys ", fg_wlan_status->wifi_rekeys);
+    p = fg_append_kv(dst, p, cap, "wifi_reason ", fg_wlan_status->wifi_reason);
+    p = fg_append_kv(dst, p, cap, "wifi_stop_timeouts ", fg_wlan_status->wifi_stop_failures);
+    volatile const struct FgWifiTotals *totals = fg_wifi_totals(fg_wlan_status);
+    p = fg_append_kv(dst, p, cap, "wifi_scan_ok ", totals->scan_ok);
+    p = fg_append_kv(dst, p, cap, "wifi_scan_fail ", totals->scan_fail);
+    p = fg_append_kv(dst, p, cap, "wifi_link_lost ", totals->link_lost);
+    p = fg_append_kv(dst, p, cap, "wifi_auth_fail ", totals->auth_fail);
+    p = fg_append_kv(dst, p, cap, "wifi_dhcp_ok ", totals->dhcp_ok);
+    p = fg_append_kv(dst, p, cap, "wifi_dhcp_fail ", totals->dhcp_fail);
+    p = fg_append_kv(dst, p, cap, "wifi_transport_lost ", totals->transport_lost);
+    unsigned head = fg_wlan_status->wifi_head;
+    for (unsigned n = head < 16 ? head : 16; n; --n) {
+      volatile const struct FgWifiEventRecord *e = &fg_wlan_status->wifi_events[(head - n) % 16];
+      p = fg_append_kv(dst, p, cap, "wifi_event_ms ", e->ms);
+      p = fg_append_kv(dst, p, cap, "wifi_event_code_detail ", ((unsigned long)e->code << 32) | e->detail);
+    }
+    return p;
+}
+#endif
+
 static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
   unsigned p = 0;
   p = fg_append_str(dst, p, cap, "=== VioletOS AArch64 (fogona) ===\n");
@@ -814,6 +840,9 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
     p = fg_append_kv(dst, p, cap, "modem_seen   ", fg_wlan_status->modem_sampled);
     p = fg_append_kv(dst, p, cap, "modem_state  ", fg_wlan_status->modem_state);
     p = fg_append_kv(dst, p, cap, "modem_changes ", fg_wlan_status->modem_changes);
+    p = fg_append_kv(dst, p, cap, "wifi_rekeys ", fg_wlan_status->wifi_rekeys);
+    p = fg_append_kv(dst, p, cap, "wifi_reason ", fg_wlan_status->wifi_reason);
+    p = fg_append_kv(dst, p, cap, "wifi_stop_timeouts ", fg_wlan_status->wifi_stop_failures);
     p = fg_append_kv(dst, p, cap, "wifi_ready   ", fg_wlan_status->ready);
 #ifdef FOGONA_DAILY_AUDIO
     p = fg_append_kv(dst, p, cap, "hp_wcd_irq ", fg_wlan_status->hp_wcd_irq);
@@ -1016,6 +1045,16 @@ static void fg_handle_setup(void) {
       return;
     }
   } else if ((bmReq & 0x60) == 0x40) {
+#ifdef FOGONA_WLAN_LOADER
+    if (bmReq == 0xc0 && bReq == 0x57) {
+      static unsigned char health[2048];
+      unsigned len = fg_wifi_health(health, wLen < sizeof(health) ? wLen : sizeof(health));
+      for (unsigned i = 0; i < len; ++i) fg_ep0_data_buf[i] = health[i];
+      fg_ep0_tx_len = len; fg_ep0_state = 1;
+      fg_ep0_trb(1, fg_pa_ep0 + 256, len, 5);
+      return;
+    }
+#endif
     if (bReq == 0x51) {
       /* Status + Open Runtime log summary (chunked by wVal * 256). */
       static unsigned char status_buf[3584];

@@ -87,7 +87,7 @@ pub enum WifiStatus {
     #[default]
     Off,
     Loading,
-    Connected,
+    Connected(u32),
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -973,11 +973,11 @@ fn draw_wifi_badge(c: &mut Canvas, s: &State) {
     let a1 = PI * 0.75;
 
     match s.wifi {
-        WifiStatus::Connected => {
+        WifiStatus::Connected(bars) => {
             c.circle(cx, cy, 2.4, GOOD);
-            c.arc(cx, cy, 7.2, 2.5, a0, a1, GOOD);
-            c.arc(cx, cy, 12.2, 2.5, a0, a1, GOOD);
-            c.arc(cx, cy, 17.2, 2.5, a0, a1, GOOD);
+            c.arc(cx, cy, 7.2, 2.5, a0, a1, if bars >= 1 { GOOD } else { DIVIDER });
+            c.arc(cx, cy, 12.2, 2.5, a0, a1, if bars >= 2 { GOOD } else { DIVIDER });
+            c.arc(cx, cy, 17.2, 2.5, a0, a1, if bars >= 3 { GOOD } else { DIVIDER });
         }
         WifiStatus::Loading => {
             let step = (s.anim_tick / 2) % 4;

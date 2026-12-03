@@ -166,7 +166,9 @@ int main(int argc, char **argv) {
     }
 
     int rc = 0;
-    if (strcmp(cmd, "status") == 0) {
+    if (strcmp(cmd, "wifi-health") == 0) {
+        rc = dump_req(h, 0x57);
+    } else if (strcmp(cmd, "status") == 0) {
         rc = dump_req(h, 0x51);
     } else if (strcmp(cmd, "log") == 0) {
         rc = dump_req(h, 0x52);
@@ -310,7 +312,7 @@ int main(int argc, char **argv) {
         if (rc == 0) fprintf(stderr, "Sent reboot (0x5f)\n");
     } else {
         rc = LIBUSB_ERROR_INVALID_PARAM;
-        fprintf(stderr, "Usage: %s [--location HEX] [list|status|log|all|touch X Y DOWN|fp ...|screenshot OUT|bundle-push=NAME[:TITLE] < FILE|mic-record|mic-stop|mic-play|reboot-bootloader|reboot]\n", argv[0]);
+        fprintf(stderr, "Usage: %s [--location HEX] [list|status|wifi-health|log|all|touch X Y DOWN|fp ...|screenshot OUT|bundle-push=NAME[:TITLE] < FILE|mic-record|mic-stop|mic-play|reboot-bootloader|reboot]\n", argv[0]);
     }
 
     if (rc < 0) fprintf(stderr, "%s: %s\n", cmd, libusb_error_name(rc));

@@ -45,6 +45,8 @@ pub struct AccessPoint {
     pub ssid: [u8; 32],
     pub ssid_len: usize,
     pub channel: u8,
+    /// Received signal estimate in dBm; zero when the driver has no sample.
+    pub rssi: i8,
     pub rates: [u8; 16],
     pub rate_count: usize,
     /// Joinable with a passphrase: CCMP-128 with `akm`, and `mfp` when not 0.
@@ -99,6 +101,7 @@ impl Default for AccessPoint {
             ssid: [0; 32],
             ssid_len: 0,
             channel: 0,
+            rssi: 0,
             rates: [0; 16],
             rate_count: 0,
             wpa2_psk_ccmp: false,
@@ -272,18 +275,27 @@ pub fn offer(rsn: &[u8], when_offered: bool) -> Option<(u8, u16, bool, bool, u8)
 /// Access points one scan keeps. Busy buildings show dozens.
 pub const MAX_APS: usize = 32;
 
-#[derive(Default)]
-pub struct Results {
+pub type Results = ScanResults<MAX_APS>;
+
+pub struct ScanResults<const N: usize> {
     pub preferred_ssid: [u8; 32],
     pub preferred_len: usize,
-    pub aps: [AccessPoint; MAX_APS],
+    pub aps: [AccessPoint; N],
     pub ap_count: usize,
     pub frames: u32,
     pub name: [u8; 32],
     pub name_len: usize,
     pub channels: u8,
 }
-impl Results {
+impl<const N: usize> Default for ScanResults<N> {
+    fn default() -> Self {
+        Self {
+            preferred_ssid: [0; 32], preferred_len: 0, aps: [AccessPoint::default(); N],
+            ap_count: 0, frames: 0, name: [0; 32], name_len: 0, channels: 0,
+        }
+    }
+}
+impl<const N: usize> ScanResults<N> {
     /// Empty the results in place (they are too large to rebuild on the stack).
     pub fn clear(&mut self) {
         self.preferred_ssid = [0; 32];
@@ -295,10 +307,15 @@ impl Results {
         self.channels = 0;
     }
     pub fn frame(&mut self, frame: &[u8]) {
+        self.frame_with_signal(frame, 0);
+    }
+
+    pub fn frame_with_signal(&mut self, frame: &[u8], rssi: i8) {
         if frame.len() < 36 || !matches!(frame[0], 0x80 | 0x50) || frame[1] & 3 != 0 {
             return;
         }
         let mut ap = AccessPoint::default();
+        ap.rssi = rssi;
         ap.bssid.copy_from_slice(&frame[16..22]);
         let mut wpa_element = false;
         let mut tags = &frame[36..];
@@ -405,6 +422,13 @@ impl Results {
                     || p.ssid[..p.ssid_len] != ap.ssid[..ap.ssid_len]
             }) {
                 *other = ap;
+            }
+        } else if rssi < 0 {
+            if let Some(weak) = self.aps.iter_mut()
+                .filter(|p| self.preferred_len == 0 || p.ssid[..p.ssid_len] != self.preferred_ssid[..self.preferred_len])
+                .min_by_key(|p| if p.rssi == 0 { i8::MIN } else { p.rssi })
+            {
+                if weak.rssi == 0 || rssi > weak.rssi { *weak = ap; }
             }
         }
     }

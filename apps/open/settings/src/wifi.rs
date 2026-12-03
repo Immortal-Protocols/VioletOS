@@ -33,6 +33,16 @@ enum Secret {
 }
 
 impl Secret {
+    fn security(&self) -> Security {
+        match self {
+            Secret::Open => Security::Open,
+            Secret::Psk(_) => Security::Wpa2,
+            Secret::Sae(None, _) => Security::Wpa3,
+            Secret::Sae(Some(_), _) => Security::Wpa2Wpa3,
+            Secret::Eap(_) => Security::Enterprise,
+        }
+    }
+
     fn pmk(&self) -> Option<[u8; 32]> {
         match self {
             Secret::Psk(k) => Some(*k),
@@ -52,7 +62,7 @@ impl Secret {
 /// in hex and then "KEY" (WPA2), "open", "sae PMK|- CRED" or "eap CRED", all
 /// in hex; the Open Runtime reads the same file (runtime/open/wifi.rs SAVED)
 /// to rejoin them on its own after a restart.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Saved(Vec<(Vec<u8>, Secret)>);
 
 impl Saved {
@@ -97,6 +107,25 @@ impl Saved {
             println!("wifi: could not save networks: {e}");
         }
     }
+    /// Commit a user-requested replacement without changing join priority.
+    fn edit_password(&mut self, ssid: &[u8], key: Secret, write: impl FnOnce(&str) -> std::io::Result<()>) -> std::io::Result<()> {
+        let mut next = self.clone();
+        let entry = next.0.iter_mut().find(|(name, _)| name == ssid)
+            .ok_or(std::io::ErrorKind::NotFound)?;
+        entry.1 = match (&entry.1, key) {
+            (Secret::Psk(_), key @ Secret::Psk(_)) => key,
+            (Secret::Sae(old_pmk, old), Secret::Sae(pmk, record)) if old_pmk.is_some() == pmk.is_some() => {
+                let flags = credential::parse(old).ok_or(std::io::ErrorKind::InvalidData)?.flags;
+                let record = wifi::with_flags(&record, flags).ok_or(std::io::ErrorKind::InvalidData)?;
+                Secret::Sae(pmk, record)
+            }
+            _ => return Err(std::io::ErrorKind::InvalidInput.into()),
+        };
+        write(&next.text())?;
+        *self = next;
+        Ok(())
+    }
+
     fn text(&self) -> String {
         self.0
             .iter()
@@ -215,10 +244,10 @@ pub struct App {
 
 impl App {
     pub fn new() -> App {
-        let app = App {
+        let mut app = App {
             exit: false,
             page: Page::List,
-            nets: wifi::networks(),
+            nets: Vec::new(),
             state: wifi::state(),
             saved: Saved::load(),
             joining: None,
@@ -232,6 +261,7 @@ impl App {
             held_back: None,
             started: Instant::now(),
         };
+        app.refresh_networks();
         println!("wifi: ready, {} saved networks", app.saved.0.len());
         app
     }
@@ -310,8 +340,21 @@ impl App {
         self.state.busy.is_some() || self.joining.is_some() || self.leaving || self.scanning
     }
 
+    fn refresh_networks(&mut self) {
+        self.nets = wifi::networks();
+        for (ssid, key) in &self.saved.0 {
+            if self.nets.iter().any(|n| n.ssid == *ssid) { continue; }
+            let security = key.security();
+            self.nets.push(Network { id: 0, ssid: ssid.clone(), channel: 0, rssi: None, security });
+        }
+    }
+
+    fn user_busy(&self) -> bool {
+        self.joining.is_some() || self.leaving || self.scanning || (self.state.busy.is_some() && !self.state.auto)
+    }
+
     fn scan(&mut self) {
-        if self.busy() {
+        if self.user_busy() {
             return;
         }
         match wifi::scan() {
@@ -326,10 +369,10 @@ impl App {
     }
 
     fn join(&mut self, net: Network, key: Secret, typed: Option<String>, form: Option<Form>) {
-        if self.busy() {
+        if self.user_busy() {
             return;
         }
-        println!("wifi: joining {}", net.name());
+        println!("wifi: joining");
         match wifi::join(net.id, key.pmk().as_ref(), key.credential()) {
             Ok(()) => {
                 self.message = None;
@@ -344,10 +387,10 @@ impl App {
     /// A tap on a network in the list.
     fn choose(&mut self, i: usize) {
         let Some(net) = self.nets.get(i).cloned() else { return };
-        if self.busy() {
+        if self.user_busy() {
             return;
         }
-        if self.state.is_joined(&net) {
+        if self.state.is_joined(&net) || net.id == 0 {
             self.page = Page::Details { net };
             return;
         }
@@ -366,7 +409,7 @@ impl App {
 
     fn ask_password(&mut self, net: Network, text: String, error: Option<String>) {
         self.keyboard = Keyboard::default();
-        self.page = Page::Password { net, text, show: false, error };
+        self.page = Page::Password { net, text, show: false, error, save_only: false };
     }
 
     /// The Enterprise page, filled in from `form` (a failed attempt) or empty.
@@ -414,7 +457,7 @@ impl App {
         let mut changed = was != self.state;
         // Something else (the runtime rejoining a saved network) finished: show its scan.
         if finished && was.busy.is_some() && !self.scanning && self.joining.is_none() && !self.leaving {
-            self.nets = wifi::networks();
+            self.refresh_networks();
             self.scroll = self.scroll.min(ui::max_scroll(self.nets.len()));
             changed = true;
         }
@@ -426,13 +469,14 @@ impl App {
                 }
                 _ => {}
             }
-            self.nets = wifi::networks();
+            self.refresh_networks();
             self.scroll = self.scroll.min(ui::max_scroll(self.nets.len()));
             println!("wifi: found {} networks", self.nets.len());
             changed = true;
         }
         if finished && self.leaving {
             self.leaving = false;
+            self.refresh_networks();
             self.message = Some(if self.state.connected == 0 { "Disconnected".into() } else { "Couldn't disconnect".into() });
             if matches!(self.page, Page::Details { .. }) {
                 self.page = Page::List;
@@ -441,10 +485,12 @@ impl App {
         }
         if finished && self.joining.is_some() {
             let j = self.joining.take().unwrap();
+            self.refresh_networks();
+            self.scroll = self.scroll.min(ui::max_scroll(self.nets.len()));
             let ok = self.state.connected != 0
                 && matches!(&self.state.last, Some((what, true, _)) if what == "join");
             if ok {
-                println!("wifi: joined {}", j.net.name());
+                println!("wifi: joined");
                 let key = joined_key(j.key, self.state.keys, self.state.transition_disable);
                 self.saved.put_first(&j.net.ssid, key);
                 self.saved.store();
@@ -452,7 +498,7 @@ impl App {
                 self.page = Page::List;
             } else {
                 let code = self.state.last.as_ref().map_or(0, |l| l.2);
-                println!("wifi: joining {} failed ({code})", j.net.name());
+                println!("wifi: join failed ({code})");
                 let why = wifi::reason(code).to_string();
                 // Only a refused handshake (52) means the password may be wrong. The
                 // saved key stays saved either way: a timeout or a weak signal must
@@ -465,6 +511,8 @@ impl App {
                     if let Page::Password { error, text: t, .. } = &mut self.page {
                         *error = Some(why);
                         *t = text;
+                    } else {
+                        self.message = Some(why);
                     }
                 } else {
                     self.message = Some(why);
@@ -485,7 +533,11 @@ impl App {
                     return Some(Hit::Scan);
                 }
                 if (ui::LIST_TOP..ui::LIST_BOTTOM).contains(&y) {
-                    return (0..self.nets.len()).find(|&i| ui::row_rect(i, self.scroll).contains(x, y)).map(Hit::Row);
+                    return (0..self.nets.len()).find(|&i| ui::row_rect(i, self.scroll).contains(x, y)).map(|i| {
+                        if self.saved.contains(&self.nets[i].ssid) && x >= ui::row_rect(i, self.scroll).x1 - 96 {
+                            Hit::Inspect(i)
+                        } else { Hit::Row(i) }
+                    });
                 }
                 None
             }
@@ -506,7 +558,11 @@ impl App {
             }
             Page::Details { net } => {
                 let here = self.state.is_joined(net);
-                if here && ui::DISCONNECT.contains(x, y) {
+                if self.saved.contains(&net.ssid) && net.security.personal() && ui::EDIT.contains(x, y) {
+                    Some(Hit::Edit)
+                } else if !here && net.id != 0 && self.saved.contains(&net.ssid) && ui::DISCONNECT.contains(x, y) {
+                    Some(Hit::ConnectSaved)
+                } else if here && ui::DISCONNECT.contains(x, y) {
                     Some(Hit::Disconnect)
                 } else if self.saved.contains(&net.ssid) && ui::FORGET.contains(x, y) {
                     Some(Hit::Forget)
@@ -527,6 +583,30 @@ impl App {
                 self.message = None;
                 self.scan();
             }
+            Hit::Inspect(i) => {
+                if let Some(net) = self.nets.get(i).cloned() { self.page = Page::Details { net }; }
+            }
+            Hit::ConnectSaved => {
+                if let Page::Details { net } = &self.page {
+                    if let Some(i) = self.nets.iter().position(|n| n.id != 0 && n.ssid == net.ssid && n.security == net.security) {
+                        self.choose(i);
+                    }
+                }
+            }
+            Hit::Edit => {
+                if self.user_busy() { return; }
+                if let Page::Details { net } = &self.page {
+                    let save_only = net.id == 0 || self.state.is_joined(net);
+                    let mut net = net.clone();
+                    if save_only {
+                        let Some(key) = self.saved.get(&net.ssid) else { return };
+                        net.security = key.security();
+                        if !net.security.personal() { return; }
+                    }
+                    self.keyboard = Keyboard::default();
+                    self.page = Page::Password { net, text: String::new(), error: None, show: false, save_only };
+                }
+            }
             Hit::Row(i) => self.choose(i),
             Hit::Show => {
                 if let Page::Password { show, .. } = &mut self.page {
@@ -534,7 +614,7 @@ impl App {
                 }
             }
             Hit::Connect => {
-                if self.busy() {
+                if self.user_busy() {
                     return;
                 }
                 if let Page::Enterprise { net, form, error } = &mut self.page {
@@ -549,7 +629,7 @@ impl App {
                     self.join(net, Secret::Eap(record), None, Some(form));
                     return;
                 }
-                let Page::Password { net, text, error, .. } = &mut self.page else { return };
+                let Page::Password { net, text, error, save_only, .. } = &mut self.page else { return };
                 let key = match typed_key(net, text) {
                     Ok(key) => key,
                     Err(e) => {
@@ -558,6 +638,22 @@ impl App {
                     }
                 };
                 *error = None;
+                if *save_only {
+                    let result = self.saved.edit_password(&net.ssid, key, |contents| {
+                        // The staging name is private to Settings under the existing file policy.
+                        let staging = "/data/settings.wifi-edit";
+                        let result = std::fs::write(staging, contents).and_then(|()| std::fs::rename(staging, SAVED));
+                        if result.is_err() { let _ = std::fs::remove_file(staging); }
+                        result
+                    });
+                    if result.is_err() {
+                        *error = Some("Couldn't save the password. Try again.".into());
+                        return;
+                    }
+                    self.page = Page::List;
+                    self.message = Some("Password saved for the next connection".into());
+                    return;
+                }
                 let (net, text) = (net.clone(), text.clone());
                 self.join(net, key, Some(text), None);
             }
@@ -584,7 +680,7 @@ impl App {
                 }
             }
             Hit::Disconnect => {
-                if self.busy() {
+                if self.user_busy() {
                     return;
                 }
                 match wifi::leave() {
@@ -600,6 +696,7 @@ impl App {
                 let net = net.clone();
                 if self.saved.remove(&net.ssid) {
                     self.saved.store();
+                    self.refresh_networks();
                 }
                 if self.state.is_joined(&net) && !self.busy() && wifi::leave().is_ok() {
                     self.leaving = true;
@@ -713,7 +810,24 @@ mod tests {
     use super::*;
 
     fn net(security: Security) -> Network {
-        Network { id: 7, channel: 6, security, ssid: b"Home".to_vec() }
+        Network { id: 7, rssi: None, channel: 6, security, ssid: b"Home".to_vec() }
+    }
+
+    #[test]
+    fn editing_a_saved_password_keeps_priority_and_preserves_the_old_key_on_write_failure() {
+        let mut saved = Saved::default();
+        saved.put_first(b"offline", Secret::Psk([1; 32]));
+        saved.put_first(b"current", Secret::Psk([2; 32]));
+        let before = saved.text();
+        assert!(saved.edit_password(b"offline", Secret::Psk([3; 32]), |_| Err(std::io::ErrorKind::Other.into())).is_err());
+        assert_eq!(saved.text(), before);
+        saved.edit_password(b"offline", Secret::Psk([3; 32]), |s| {
+            let parsed = Saved::parse(s);
+            assert_eq!(parsed.0[0].0, b"current");
+            assert_eq!(parsed.get(b"offline"), Some(&Secret::Psk([3; 32])));
+            Ok(())
+        }).unwrap();
+        assert_eq!(saved.get(b"offline"), Some(&Secret::Psk([3; 32])));
     }
 
     #[test]
@@ -791,7 +905,7 @@ mod preview {
     use crate::wifi_ui as ui;
 
     fn net(id: u32, name: &str, channel: u32, security: Security) -> Network {
-        Network { id, channel, security, ssid: name.as_bytes().to_vec() }
+        Network { id, channel, rssi: None, security, ssid: name.as_bytes().to_vec() }
     }
 
     #[test]
@@ -816,7 +930,7 @@ mod preview {
         };
         let list: &'static Page = Box::leak(Box::new(Page::List));
         let pw: &'static Page = Box::leak(Box::new(Page::Password {
-            net: nets[2].clone(), text: "hunter2!".into(), show: false, error: Some(wifi::reason(52).into()),
+            net: nets[2].clone(), text: "hunter2!".into(), save_only: false, show: false, error: Some(wifi::reason(52).into()),
         }));
         let details: &'static Page = Box::leak(Box::new(Page::Details { net: nets[0].clone() }));
         let certs = vec![
@@ -834,7 +948,7 @@ mod preview {
             ..Default::default()
         };
         let enterprise: &'static Page = Box::leak(Box::new(Page::Enterprise { net: nets[3].clone(), form, error: None }));
-        let wpa3: &'static Page = Box::leak(Box::new(Page::Password { net: nets[4].clone(), text: "pw".into(), show: false, error: None }));
+        let wpa3: &'static Page = Box::leak(Box::new(Page::Password { net: nets[4].clone(), text: "pw".into(), save_only: false, show: false, error: None }));
         let mut joining = base(list);
         joining.state = &idle;
         joining.joining = Some(9);

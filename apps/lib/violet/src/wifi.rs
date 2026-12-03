@@ -59,6 +59,7 @@ pub struct Network {
     /// Radio's profile ID for this access point.
     pub id: u32,
     pub channel: u32,
+    pub rssi: Option<i8>,
     pub security: Security,
     pub ssid: Vec<u8>,
 }
@@ -69,14 +70,20 @@ impl Network {
         let s = String::from_utf8_lossy(&self.ssid).into_owned();
         if s.trim().is_empty() { "(hidden network)".to_string() } else { s }
     }
+    pub fn bars(&self) -> u32 {
+        signal_bars(self.rssi)
+    }
     pub fn band(&self) -> &'static str {
-        if self.channel == 0 {
-            ""
-        } else if self.channel <= 14 {
-            "2.4 GHz"
-        } else {
-            "5 GHz"
-        }
+        if self.channel == 0 { "" } else if self.channel <= 14 { "2.4 GHz" } else { "5 GHz" }
+    }
+}
+
+pub fn signal_bars(rssi: Option<i8>) -> u32 {
+    match rssi {
+        Some(-55..=0) => 3,
+        Some(-67..=-56) | None => 2,
+        Some(-79..=-68) => 1,
+        _ => 0,
     }
 }
 
@@ -85,6 +92,12 @@ impl Network {
 pub struct State {
     /// "scanning", "joining" or "leaving" while a request runs.
     pub busy: Option<String>,
+    pub auto: bool,
+    pub link: String,
+    pub channel: u32,
+    pub rssi: Option<i8>,
+    pub rekeys: u32,
+    pub deauth: u32,
     /// The joined network's profile ID, 0 for none.
     pub connected: u32,
     pub ssid: Vec<u8>,
@@ -113,6 +126,12 @@ pub fn state() -> State {
     let f = fields(&sys("wifi"));
     let get = |k: &str| f.get(k).map(String::as_str).unwrap_or("");
     State {
+        link: get("link").into(),
+        channel: get("channel").parse().unwrap_or(0),
+        rssi: get("rssi").parse().ok().filter(|v| *v < 0),
+        rekeys: get("rekeys").parse().unwrap_or(0),
+        deauth: get("deauth").parse().unwrap_or(0),
+        auto: get("auto") == "1",
         busy: Some(get("state")).filter(|s| !s.is_empty() && *s != "idle").map(String::from),
         connected: get("connected").parse().unwrap_or(0),
         ssid: unhex(get("ssid")).unwrap_or_default(),
@@ -152,6 +171,7 @@ pub fn networks() -> Vec<Network> {
         }
         out.push(Network {
             id,
+            rssi: f.get("rssi").and_then(|v| v.parse().ok()),
             channel: f.get("channel").and_then(|v| v.parse().ok()).unwrap_or(0),
             security: match f.get("security").map(String::as_str) {
                 Some("wpa2") => Security::Wpa2,

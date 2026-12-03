@@ -267,6 +267,11 @@ pub const SCAN_EAP: u32 = 1 << 19;
 /// and data[1] the Transition Disable bits the access point sent (bit 0: use
 /// WPA3-Personal only from now on).
 pub const PROFILE: u32 = 27;
+/// GET PROFILE arg flag: Radio can validate a switch target and attempt rollback.
+/// Its data bytes 0..4 hold channel, signed RSSI (zero if unknown), reconnecting,
+/// and available. Bytes 4..8 and 8..12 hold the group rekey response count and
+/// last disconnect reason as little-endian u32s.
+pub const PROFILE_SWITCH: u32 = 1 << 8;
 /// The network is no longer in range (or was not in the last scan).
 pub const JOIN_NOT_FOUND: u32 = 49;
 /// No access point with that name answered association.

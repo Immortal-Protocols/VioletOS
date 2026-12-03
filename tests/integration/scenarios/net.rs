@@ -44,11 +44,11 @@ fn fogona_advertises_only_joinable_access_points_as_wpa2() {
     assert_eq!(&row.text()[..11], b"violet-test");
     let unavailable = fogona_scan::scan_entry(&results, 1);
     assert_eq!(unavailable.arg, 36);
-    assert!(fogona_scan::select(&results, unavailable.value).is_none());
+    assert!(fogona_scan::select(&results, &[], unavailable.value).is_none());
     results.aps.swap(0, 1);
     assert_eq!(fogona_scan::scan_entry(&results, 0).value, row.value);
-    let (selected, mhz) = fogona_scan::select(&results, row.value).unwrap();
-    assert_eq!((selected.bssid, selected.mfp, mhz), (ap.bssid, 0, 5180));
+    let (selected, id) = fogona_scan::select(&results, &[], row.value).unwrap();
+    assert_eq!((selected.bssid, selected.mfp, id), (ap.bssid, 0, row.value));
     assert_eq!(fogona_scan::scan_entry(&results, 2).value, 0);
 }
 
@@ -83,15 +83,59 @@ fn fogona_joins_a_dual_band_network_on_5_ghz_dfs_included() {
     assert_eq!(fogona_scan::scan_entry(&results, 0).arg, 132 | SCAN_WPA2);
     assert_eq!(fogona_scan::scan_entry(&results, 2).arg, 6 | SCAN_WPA2);
     // A network saved on its 2.4 GHz radio is joined on its 5 GHz one.
-    let (joined, mhz) = fogona_scan::select(&results, slow.profile_id()).unwrap();
-    assert_eq!((joined.bssid, mhz), (fast.bssid, 5660));
+    let (joined, _) = fogona_scan::select(&results, &[], slow.profile_id()).unwrap();
+    assert_eq!((joined.bssid, fogona_scan::frequency(&joined).unwrap()), (fast.bssid, 5660));
+    results.aps[2].rssi = -83;
+    results.aps[0].rssi = -65;
+    let (joined, _) = fogona_scan::select(&results, &[], fast.profile_id()).unwrap();
+    assert_eq!(joined.bssid, slow.bssid);
+    assert_eq!(fogona_scan::next_candidate(&results, &joined, Some(&joined)).unwrap().bssid, fast.bssid);
+    assert_eq!((fogona_scan::scan_entry(&results, 1).arg >> 8) & 255, 63);
     // Without a 5 GHz radio of the same name (and security), the 2.4 GHz one.
     results.aps[2] = AccessPoint { akm: 6, ..fast };
-    let (joined, mhz) = fogona_scan::select(&results, slow.profile_id()).unwrap();
-    assert_eq!((joined.bssid, mhz), (slow.bssid, 2437));
+    let (joined, _) = fogona_scan::select(&results, &[], slow.profile_id()).unwrap();
+    assert_eq!((joined.bssid, fogona_scan::frequency(&joined).unwrap()), (slow.bssid, 2437));
+    // A stronger open AP sharing the secured network's name stays a separate candidate.
+    results.aps[2] = AccessPoint { open: true, akm: 0, wpa2_psk_ccmp: false, ..fast };
+    assert_eq!(fogona_scan::select(&results, &[], slow.profile_id()).unwrap().0.bssid, slow.bssid);
+    assert!(fogona_scan::select(&results, &[], fast.profile_id()).unwrap().0.open);
+    // Settings still has the former 2.4 GHz row when only a replacement radio remains.
+    let previous = [fogona_scan::ScanIdentity::from_ap(&slow)];
+    results.aps[0] = AccessPoint { bssid: [2, 0, 0, 0, 0, 99], ..slow };
+    let (selected, replacement_id) = fogona_scan::select(&results, &previous, slow.profile_id()).unwrap();
+    assert_eq!(selected.bssid, results.aps[0].bssid);
+    assert_eq!(replacement_id, selected.profile_id());
+    // Only the open namesake remains, or the old ID now names a different ESS.
+    results.aps[0] = other;
+    assert!(fogona_scan::select(&results, &previous, slow.profile_id()).is_none());
+    results.aps[0] = AccessPoint { bssid: slow.bssid, ..other };
+    assert!(fogona_scan::select(&results, &previous, slow.profile_id()).is_none());
     // DFS channels outside the scan are not joined.
     results.aps[2] = AccessPoint { channel: 169, ..fast };
-    assert!(fogona_scan::select(&results, results.aps[2].profile_id()).is_none());
+    assert!(fogona_scan::select(&results, &[], results.aps[2].profile_id()).is_none());
+}
+
+#[test]
+fn fogona_failed_switch_restores_the_prior_link_and_returns_the_target_error() {
+    use crate::protocol::{Message, JOIN_AUTH, JOIN_NO_ANSWER, OFFLINE};
+    use fogona_scan::passive_scan::AccessPoint;
+    let old = AccessPoint { channel: 6, ..Default::default() };
+    let target = AccessPoint { channel: 36, ..Default::default() };
+    let alternate = AccessPoint { channel: 11, ..Default::default() };
+    let (mut active, mut attempts) = (1, Vec::new());
+    let reply = fogona_scan::join_or_restore(2, target, &[2; 32], Some((1, old, &[1; 32])),
+        |ap| (ap.channel == 36).then_some(alternate),
+        |id, ap, key| {
+            attempts.push((id, ap.channel));
+            assert_eq!(*key, [id as u8; 32]);
+            if id == 1 { active = 1; return Message::result(1); }
+            active = 0;
+            let mut r = Message::error(OFFLINE);
+            r.value = if ap.channel == 36 { JOIN_NO_ANSWER } else { JOIN_AUTH };
+            r
+        });
+    assert_eq!(attempts, [(2, 36), (2, 11), (1, 6)]);
+    assert_eq!((active, reply.op, reply.value), (1, OFFLINE, JOIN_AUTH));
 }
 
 const AF_INET: u32 = 2;
