@@ -148,7 +148,7 @@ impl Beam {
             intf::Event::Off(why) => {
                 let g = self.scan.regs;
                 crate::log!(
-                    "scanout: beam refused: {:?}; INTF_1 en {:#x} config {:#x} hsync {:#x} vperiod {:#x} vpulse {:#x} vstart {:#x} vend {:#x} skew {:#x} count_en {:#x} frame {} line {} fetch_start {:#x}; presents keep the 60 Hz clock and never wait",
+                    "scanout: beam refused: {}; INTF_1 en {:#x} config {:#x} hsync {:#x} vperiod {:#x} vpulse {:#x} vstart {:#x} vend {:#x} skew {:#x} count_en {:#x} frame {} line {} fetch_start {:#x}; presents keep the 60 Hz clock and never wait",
                     why, g.en, g.config, g.hsync, g.vperiod, g.vpulse, g.vstart, g.vend, g.skew, g.count_en, g.frame, g.line, g.fetch_start,
                 );
             }

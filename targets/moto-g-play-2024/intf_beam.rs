@@ -152,6 +152,27 @@ pub enum Refused {
     Clock,
 }
 
+/// The refusal as the log says it, in the derived Debug's words: written by hand because
+/// printing with the derived one links core's struct builders (2 KiB) into the Open Runtime,
+/// whose catalog has a fixed window on the handset.
+impl core::fmt::Display for Refused {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        match *self {
+            Refused::Off { en } => write!(f, "Off {{ en: {en} }}"),
+            Refused::NotCounting { count_en } => write!(f, "NotCounting {{ count_en: {count_en} }}"),
+            Refused::Hsync { ctl } => write!(f, "Hsync {{ ctl: {ctl} }}"),
+            Refused::Vsync { period } => write!(f, "Vsync {{ period: {period} }}"),
+            Refused::Rows { first, last } => write!(f, "Rows {{ first: {first}, last: {last} }}"),
+            Refused::Stuck { line } => write!(f, "Stuck {{ line: {line} }}"),
+            Refused::Range { line } => write!(f, "Range {{ line: {line} }}"),
+            Refused::Backwards { from, to } => write!(f, "Backwards {{ from: {from}, to: {to} }}"),
+            Refused::Rate { period_ns } => write!(f, "Rate {{ period_ns: {period_ns} }}"),
+            Refused::Drift { ppm } => write!(f, "Drift {{ ppm: {ppm} }}"),
+            Refused::Clock => f.write_str("Clock"),
+        }
+    }
+}
+
 /// The registers describe a running engine sending 1600 rows.
 pub fn timing(g: &Regs) -> Result<Timing, Refused> {
     if g.en & 1 == 0 {

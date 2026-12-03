@@ -330,31 +330,50 @@ impl MotionMeter {
         let span = self.last.saturating_sub(self.began);
         let gaps = self.frames.saturating_sub(1).max(1) as u64;
         crate::log!(
-            "{what}: movement {} frames in {} ms, first after {} ms (waited for the app {} ms), gap avg {:.1} max {:.1} ms, over 20 ms {}, draw avg {:.1} max {:.1} ms",
+            "{what}: movement {} frames in {} ms, first after {} ms (waited for the app {} ms), gap avg {} max {} ms, over 20 ms {}, draw avg {} max {} ms",
             self.frames,
             span / 1_000_000,
             self.first / 1_000_000,
             self.waited / 1_000_000,
-            (self.last.saturating_sub(self.began).saturating_sub(self.first).saturating_sub(self.still)) as f64 / gaps as f64 / 1e6,
-            self.gap_max as f64 / 1e6,
+            Tenths::ms((self.last.saturating_sub(self.began).saturating_sub(self.first).saturating_sub(self.still)) / gaps),
+            Tenths::ms(self.gap_max),
             self.over,
-            self.draw_ns as f64 / self.frames as f64 / 1e6,
-            self.draw_max as f64 / 1e6,
+            Tenths::ms(self.draw_ns / self.frames.max(1) as u64),
+            Tenths::ms(self.draw_max),
         );
         crate::log!(
-            "{what}: longest gap at frame {} of {}, let go at {} after {:.0} ms still, display held {:.1} ms, hand-over {:.1} ms{}",
+            "{what}: longest gap at frame {} of {}, let go at {} after {} ms still, display held {} ms, hand-over {} ms{}",
             self.gap_at,
             self.frames,
             self.released,
-            self.still as f64 / 1e6,
-            self.busy_max as f64 / 1e6,
-            self.handed as f64 / 1e6,
+            (self.still + 500_000) / 1_000_000,
+            Tenths::ms(self.busy_max),
+            Tenths::ms(self.handed),
             match (what, self.nudge) {
-                ("close", n) if n > 0.0 => alloc::format!(", landed in its tile, which gave {:.1} %", n * 100.0),
+                ("close", n) if n > 0.0 => alloc::format!(", landed in its tile, which gave {} %", Tenths((n * 1000.0 + 0.5) as u64)),
                 ("close", _) => String::from(", landed in the middle (no tile)"),
                 _ => String::new(),
             },
         );
+    }
+}
+
+/// A count of tenths written as "16.7", with integers alone: printing a float links core's
+/// float formatting (12 KiB) into the Open Runtime, whose catalog has a fixed window on the
+/// handset (image/packages/package_format.py HANDSET_LIMIT). The movement lines read as before
+/// (tools/moto.py meter and smooth parse them).
+struct Tenths(u64);
+
+impl Tenths {
+    /// Nanoseconds as milliseconds, rounded to a tenth.
+    fn ms(ns: u64) -> Tenths {
+        Tenths((ns + 50_000) / 100_000)
+    }
+}
+
+impl core::fmt::Display for Tenths {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        write!(f, "{}.{}", self.0 / 10, self.0 % 10)
     }
 }
 
