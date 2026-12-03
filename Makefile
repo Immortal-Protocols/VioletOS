@@ -178,6 +178,8 @@ test-unit:
 	@# Which core Storage and Radio run on (service_core.h).
 	cc -std=gnu11 -O1 -Wall -Wextra system/supervisor/tests/service_core_test.c -o build/tests/aarch64-supervisor/service_core_test
 	build/tests/aarch64-supervisor/service_core_test
+	cc -std=gnu11 -O1 -Wall -Wextra -DVIOLET_FOGONA system/supervisor/tests/service_core_test.c -o build/tests/aarch64-supervisor/service_core_fogona_test
+	build/tests/aarch64-supervisor/service_core_fogona_test
 	"$(HOST_RUSTC)" --edition=2021 --test -O targets/moto-g-pure/test_power_tables.rs -o build/tests/power2/power_tables_test
 	build/tests/power2/power_tables_test
 	python3 tools/test_power_tables.py

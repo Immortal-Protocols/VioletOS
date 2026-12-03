@@ -407,6 +407,10 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 *(["--cfg", "fogona_board"] if target=="fogona" and name in ("open", "procmgr", "files", "storage") else []),
                 *(["--cfg", "fogona_fp_rpmb"] if target=="fogona" and name == "storage" and fingerprint_backend else []),
                 *(["--cfg", "fogona_gpu"] if gpu_backend is not None and name == "display" else []),
+                # The SM6225's cores have the ARMv8 SHA-256 instructions: the
+                # runtime checks installed bundles' chunks with them
+                # (runtime/open/bundle.rs chunk_digest).
+                *(["--cfg", "sha2_instructions"] if target=="fogona" and name == "open" else []),
                 # QEMU's Mac install window (runtime/open/mod.rs usb_installs):
                 # 0x09500000 is a socket page on the Moto G Play 2024.
                 *(["--cfg", "qemu_board"] if target=="qemu" and name == "open" else []),

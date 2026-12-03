@@ -111,11 +111,19 @@ use pool::Kernel;
 use procmgr::Space;
 use sys::Object;
 
-/// The app table: the most apps that may run at once on any board. How many
-/// actually may is `Runtime::app_limit`, set at boot from the kernel memory
-/// slices that fit and what the pool holds (lifecycle::app_limit). Socket
-/// floors (slots.rs) are kept for this many. Fault badges are app << 12.
-pub const MAX_APPS: usize = 12;
+/// Apps the socket and name quotas are kept for (slots.rs floors, Radio's
+/// name questions; tools/test_net_layout.py checks they add up). An app is
+/// its owner, however many processes it runs.
+pub const QUOTA_APPS: usize = 12;
+/// The app table: the most processes that may run at once on any board. How
+/// many actually may is `Runtime::app_limit`, set at boot from the kernel
+/// memory slices that fit and what the pool holds (lifecycle::app_limit).
+/// Fault badges are app << 12. The Moto G Play has up to 16 (the process
+/// manager's SLOTS; 14 kernel slices fit today): a browser alone runs
+/// eleven (its own, and network, render, GPU, image, media, video and
+/// audio processes), and with twelve a new site's network process had no
+/// slot, so every page after a busy one failed to load.
+pub const MAX_APPS: usize = memory::proto::SLOTS;
 /// `wake`'s result for a thread in Wait::Page: an empty answer to its
 /// fault (no system call result is this).
 pub const PAGE_RESUME: i32 = i32::MIN;
@@ -1070,6 +1078,16 @@ impl Runtime {
         self.update_pressure(sys::now_ns());
         let Some(v) = self.victim(caller, 3) else { return false };
         self.close_for_memory(v, "low memory");
+        true
+    }
+
+    /// An app slot for a new process of app `caller`, the app in front:
+    /// close one app behind it (never one of its own, Home or the agent:
+    /// `candidates`), frozen ones first.
+    pub(crate) fn reclaim_slot(&mut self, caller: usize) -> bool {
+        self.update_pressure(sys::now_ns());
+        let Some(v) = self.victim(Some(caller), 3) else { return false };
+        self.close_for_memory(v, "the app in front needed its slot");
         true
     }
 
@@ -2331,6 +2349,18 @@ impl Runtime {
         }
     }
 
+    /// The installed app whose program app `i` runs, if `i` is one of an
+    /// installed app's programs (not in the boot image): the Shield's owner,
+    /// which every program of a bundle shares, whatever path it was started
+    /// by (musl's loader). A browser's GPU, network and render processes may
+    /// not trace their parents back to the browser (a helper that started
+    /// them exited), but while the app is in front none of them is closed
+    /// for memory, or the page in front loses its renderer.
+    fn bundle_of(&self, i: usize) -> Option<&str> {
+        let a = self.apps[i].as_ref()?;
+        (a.new_hash && !a.owner.is_empty()).then_some(a.owner.as_str())
+    }
+
     /// The oldest ancestor of app `i` still running (lifecycle::root_of).
     fn root(&self, i: usize) -> usize {
         let index_of = |pid: u32| (0..MAX_APPS).find(|&p| pid != 0 && self.apps[p].as_ref().is_some_and(|q| q.pid == pid));
@@ -2344,12 +2374,14 @@ impl Runtime {
     fn candidates(&self, caller: Option<usize>) -> Vec<Option<lifecycle::Candidate>> {
         let now = sys::now_ns();
         let family = caller.map(|c| self.root(c));
+        let front_bundle = self.foreground.and_then(|f| self.bundle_of(f));
         (0..MAX_APPS)
             .map(|i| {
                 let app = self.apps[i].as_ref()?;
                 let f = self.life_facts(i, app, now);
                 let r = self.root(i);
-                let kept = self.foreground == Some(r) || self.home == Some(r) || Some(r) == family;
+                let kept = self.foreground == Some(r) || self.home == Some(r) || Some(r) == family
+                    || (front_bundle.is_some() && self.bundle_of(i) == front_bundle);
                 Some(lifecycle::Candidate {
                     state: lifecycle::next_state(&f, now, self.life.pressure),
                     protected: f.front || f.home || f.shield || kept || app.path == appstore::INSTALLER,
@@ -2372,7 +2404,9 @@ impl Runtime {
     /// children; only frozen and cached ones for anyone else.
     fn fault_victim_for(&self, i: usize) -> Option<usize> {
         let r = self.root(i);
-        let privileged = self.foreground == Some(r) || self.home == Some(r) || self.apps[r].as_ref().is_some_and(|a| a.path == appstore::INSTALLER);
+        let front_bundle = self.foreground.and_then(|f| self.bundle_of(f));
+        let privileged = self.foreground == Some(r) || self.home == Some(r) || self.apps[r].as_ref().is_some_and(|a| a.path == appstore::INSTALLER)
+            || (front_bundle.is_some() && self.bundle_of(i) == front_bundle);
         lifecycle::fault_victim(&self.candidates(Some(i)), privileged)
     }
 
@@ -2618,6 +2652,18 @@ pub fn run() -> ! {
             rt.run()
         }
     }
+    let rt = boot();
+    contain::STATE.settle(rt as *mut Runtime as usize);
+    rt.run()
+}
+
+/// The runtime, made and moved to the heap for good, so a restart after a
+/// fault finds it (contain.rs). In a function of its own: `Runtime` is
+/// built on the stack (the app table alone is tens of KiB),
+/// and in `run`, which never returns, that copy stayed for the life of the
+/// process and left the serve loop too little of its 64 KiB stack.
+#[inline(never)]
+fn boot() -> &'static mut Runtime {
     Log::init();
     unsafe { heap::HEAP.add(core::ptr::addr_of_mut!(BOOT_HEAP) as usize, 128 * 8) };
     let mut rt = match Runtime::new() {
@@ -2654,10 +2700,8 @@ pub fn run() -> ! {
     match n {
         1 => log!("scheduling: {}, 1 core", if sys::mcs() { "MCS budgets" } else { "static priorities" }),
         2 => log!("scheduling: {}, 2 cores online (the app in front on core 1, others share both)", if sys::mcs() { "MCS budgets" } else { "static priorities" }),
+        _ if cores::BIG_FIRST && n >= 8 => log!("scheduling: {}, {} cores online (this process and the services that wait on it on core 1, the app in front on 4, its other processes on 2-3, Storage, Radio and others on 5-7)", if sys::mcs() { "MCS budgets" } else { "static priorities" }, n),
         _ => log!("scheduling: {}, {} cores online (this process and the services on core 0, the app in front and its other processes on core 1, others on 2-{})", if sys::mcs() { "MCS budgets" } else { "static priorities" }, n, n - 1),
     }
-    // On the heap for good, so a restart after a fault finds it (contain.rs).
-    let rt = alloc::boxed::Box::leak(alloc::boxed::Box::new(rt));
-    contain::STATE.settle(rt as *mut Runtime as usize);
-    rt.run()
+    alloc::boxed::Box::leak(alloc::boxed::Box::new(rt))
 }

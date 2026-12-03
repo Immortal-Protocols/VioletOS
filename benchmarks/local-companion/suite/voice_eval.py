@@ -146,6 +146,8 @@ CASES: tuple[VoiceCase, ...] = (
 def _is_spoken_clean(text: str) -> bool:
     if not text.strip():
         return False
+    if "<|" in text or "content_thinking" in text:
+        return False
     if "```" in text or "**" in text or re.search(r"(?m)^\s*[-*]\s+", text):
         return False
     # Reasonable length for 1-2 spoken sentences
