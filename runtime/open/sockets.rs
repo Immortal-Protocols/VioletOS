@@ -99,7 +99,7 @@ impl Runtime {
     /// front and its other processes, which take what the others do not need.
     fn net_apps(&self, i: usize) -> usize {
         let front = self.apps[i].as_ref().is_some_and(|a| self.shield_front(&a.owner));
-        super::MAX_APPS | if front { super::slots::FRONT } else { 0 }
+        super::QUOTA_APPS | if front { super::slots::FRONT } else { 0 }
     }
     /// The app (App::owner) app `i` is part of; forked children share it.
     fn owner_of(&self, i: usize) -> &str {
@@ -273,12 +273,34 @@ impl Runtime {
         self.add_fd(i, file)
     }
 
+    /// A loopback connection for app `i` (loopback.rs `Budget`): the app in
+    /// front and its other processes are not held to the per-app share. A
+    /// refusal is said in the log, once a second at most.
+    fn open_pipe(&mut self, i: usize) -> Result<(loopback::End, loopback::End), i32> {
+        let front = self.apps[i].as_ref().is_some_and(|a| self.shield_front(&a.owner));
+        let r = self.net.pipes.open_for(self.owner_of(i), front);
+        if let Err(e) = &r {
+            static TOLD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+            let now = super::sys::now_ns();
+            if now.wrapping_sub(TOLD.load(core::sync::atomic::Ordering::Relaxed)) > 1_000_000_000 {
+                TOLD.store(now, core::sync::atomic::Ordering::Relaxed);
+                let owner = self.owner_of(i);
+                crate::log!(
+                    "pipes: none for {} (pid {}, errno {}): it holds {} and {} of {} are open{}",
+                    owner, self.pid_of(i), -e, self.net.pipes.held(owner), self.net.pipes.live(), loopback::MAX_PIPES,
+                    if front { ", in front" } else { "" }
+                );
+            }
+        }
+        r
+    }
+
     /// socketpair(2): AF_UNIX stream sockets, as a loopback connection with SCM_RIGHTS queues.
     fn socketpair(&mut self, i: usize, domain: u32, kind: u32, sv: Va) -> i32 {
         if domain != AF_UNIX || kind & 0xf != SOCK_STREAM {
             return EOPNOTSUPP;
         }
-        let (a, b) = match self.net.pipes.open(self.owner_of(i)) {
+        let (a, b) = match self.open_pipe(i) {
             Ok(p) => p,
             Err(e) => return e,
         };
@@ -575,7 +597,7 @@ impl Runtime {
             _ => 0,
         };
         let Some(me) = (if bound != 0 { Some(bound) } else { self.ephemeral(false) }) else { return Some(EADDRNOTAVAIL) };
-        let (mine, theirs) = match self.net.pipes.open(self.owner_of(i)) {
+        let (mine, theirs) = match self.open_pipe(i) {
             Ok(p) => p,
             Err(e) => return Some(e),
         };

@@ -291,7 +291,24 @@ impl Net {
             return Err(-101);
         }
         let r = call(request(proto::OPEN, owner, cmd, apps as u32, &w));
-        let slot = result(&r)? as usize;
+        let slot = match result(&r) {
+            Ok(slot) => slot as usize,
+            Err(e) => {
+                // Out of socket slots (slots.rs): said once a second at most,
+                // since a browser asks again and again.
+                if e == slots::EMFILE || e == slots::ENFILE {
+                    static TOLD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+                    let now = super::sys::now_ns();
+                    if now.wrapping_sub(TOLD.load(core::sync::atomic::Ordering::Relaxed)) > 1_000_000_000 {
+                        TOLD.store(now, core::sync::atomic::Ordering::Relaxed);
+                        let held = state().owners.iter().flatten().count();
+                        let own = state().owners.iter().flatten().filter(|&&o| o == owner).count();
+                        crate::log!("net: no socket for owner {} ({}): {} of {} slots in use, {} its own", owner, if e == slots::EMFILE { "its share is taken" } else { "none free" }, held, SLOTS, own);
+                    }
+                }
+                return Err(e);
+            }
+        };
         if slot >= SLOTS {
             return Err(EINVAL);
         }

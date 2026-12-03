@@ -14,8 +14,12 @@ use alloc::vec::Vec;
 
 /// The shared window: requests' and replies' bulk data.
 pub const WINDOW: usize = 0x1_0000;
-/// App slots the process manager keeps (runtime/open/mod.rs MAX_APPS).
-pub const SLOTS: usize = 12;
+/// App slots (processes) the process manager keeps (runtime/open/mod.rs
+/// MAX_APPS). Up to 16 on the Moto G Play: as many 4 MiB slices as its
+/// 64 MiB of kernel memory holds after this process's own tables, 14
+/// (supervisor.c OPEN_KERNEL_BITS; twelve left a browser no slot for a new
+/// site's network process).
+pub const SLOTS: usize = if cfg!(fogona_board) { 16 } else { 12 };
 
 // ---- boot ----
 /// The runtime's heap: answered with `value` = app slots made (kernel

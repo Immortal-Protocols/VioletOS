@@ -65,12 +65,19 @@ for bad in [".unwrap()", ".expect(", "panic!", "assert!", "assert_eq!", "unreach
 #    and puts itself where a warm start will find it.
 mod = source("runtime/open/mod.rs")
 run = body(mod, "pub fn run() -> ! {")
-for later in ["Log::init()", "heap::HEAP.add", "Runtime::new()"]:
-    check(before(run, "contain::STATE.enter()", later), f"mod.rs run(): contain::STATE.enter() must come before {later}")
+# The runtime is made in boot(), a function of its own (so the copy built on
+# the stack does not stay under the event loop), which run() calls only after
+# it has asked which start this is.
+boot = body(mod, "fn boot() -> &'static mut Runtime {")
+check(before(run, "contain::STATE.enter()", "boot()"), "mod.rs run(): contain::STATE.enter() must come before boot()")
+for made in ["Log::init()", "heap::HEAP.add", "Runtime::new()"]:
+    check(made in boot and made not in run, f"mod.rs: {made} belongs in boot(), after run() has entered")
+check("#[inline(never)]\nfn boot()" in mod, "mod.rs boot(): never inlined into run(), whose frame stays for good")
 check("contain::Entry::Boot => halt()" in run, "mod.rs run(): a fault during boot must stay down, suspended")
 halt = body(mod, "fn halt() -> ! {")
 check("sys::tcb_suspend(sys::SLOT_AUTHORITY)" in halt, "mod.rs halt(): suspends the runtime's own thread (not a yield spin)")
-check(run.count("contain::STATE.settle(") == 1 and before(run, "Box::leak", "contain::STATE.settle("),
+check(boot.rstrip().endswith("Box::leak(alloc::boxed::Box::new(rt))\n}"), "mod.rs boot(): the runtime is leaked onto the heap")
+check(run.count("contain::STATE.settle(") == 1 and before(run, "boot()", "contain::STATE.settle("),
       "mod.rs run(): the runtime is leaked onto the heap, then settled")
 check(run.rstrip().endswith("rt.run()\n}"), "mod.rs run(): ends in the event loop")
 

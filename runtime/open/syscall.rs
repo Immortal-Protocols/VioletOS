@@ -3510,6 +3510,20 @@ impl Runtime {
         }
     }
 
+    /// A new process of app `i` was refused for want of an app slot: who
+    /// holds them, in the log.
+    fn no_slot(&self, i: usize, limit: usize) {
+        let a = self.apps[i].as_ref().unwrap();
+        let mut held = String::new();
+        for b in self.apps[..limit].iter().flatten() {
+            if !held.is_empty() {
+                held.push(' ');
+            }
+            held.push_str(&b.name);
+        }
+        crate::log!("apps: no slot for a new process of {} (pid {}): all {} are running ({})", a.owner, a.pid, limit, held);
+    }
+
     /// fork, and clone without CLONE_VM: a new app slot with a copy of the
     /// caller's memory (procmgr.rs `fork_into`), its descriptors (shared open
     /// files, as on Linux), signal actions and mask, and one thread: the
@@ -3526,7 +3540,17 @@ impl Runtime {
             return Done(EAGAIN);
         }
         let limit = self.app_limit.min(self.untypeds.len());
-        let Some(j) = self.apps[..limit].iter().position(|a| a.is_none()) else { return Done(EAGAIN) };
+        // The app in front (and its other processes) may close an app behind
+        // it for the slot, as opening an app does; anyone else is refused.
+        // A browser starts a process for a new site's network and images:
+        // refused, the page showed "unable to connect".
+        if self.apps[..limit].iter().all(Option::is_some) && self.apps[i].as_ref().is_some_and(|a| self.shield_front(&a.owner)) {
+            self.reclaim_slot(i);
+        }
+        let Some(j) = self.apps[..limit].iter().position(|a| a.is_none()) else {
+            self.no_slot(i, limit);
+            return Done(EAGAIN);
+        };
         let (resident, _) = self.apps[i].as_ref().unwrap().space.usage();
         // The page cache kept for apps that ran goes before a fork is refused.
         if self.pool.available() < resident + FORK_SPARE {
@@ -4168,7 +4192,16 @@ impl Runtime {
             let limit = self.app_limit.min(self.untypeds.len());
             let system = self.holds(i, super::policy::Cap::System);
             while system && self.apps[..limit].iter().all(Option::is_some) && self.reclaim(Some(i)) {}
-            let Some(j) = self.apps[..limit].iter().position(|a| a.is_none()) else { return Done(EAGAIN) };
+            // The app in front (and its other processes) may close one app
+            // behind it for the slot (mod.rs `reclaim_slot`): a browser
+            // starts a process for a new site's network and images.
+            if self.apps[..limit].iter().all(Option::is_some) && self.apps[i].as_ref().is_some_and(|a| self.shield_front(&a.owner)) {
+                self.reclaim_slot(i);
+            }
+            let Some(j) = self.apps[..limit].iter().position(|a| a.is_none()) else {
+                self.no_slot(i, limit);
+                return Done(EAGAIN);
+            };
             let (mut space, cnode, loaded) = match self.load_into(j, image, ld, &args, &envp, random, layout) {
                 Ok(l) => l,
                 Err(e) => {

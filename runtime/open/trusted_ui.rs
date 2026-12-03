@@ -60,6 +60,10 @@ struct State {
     shown: Mode,
     /// The pid of the app on screen (0: none, or the runtime not in front).
     front: u32,
+    /// The installed app on screen, if it is one (mod.rs `bundle_of`: the
+    /// Shield's owner all its programs share). A browser's renderer, which
+    /// is never the process on screen, asks for the app's capabilities too.
+    front_owner: String,
     /// The prompt Display was asked to show (pid, capability bit).
     asked: Option<(u32, u32)>,
     /// What the last SYNC said, to send another when it changes.
@@ -83,6 +87,7 @@ fn st() -> &'static mut State {
             word: 0,
             shown: Mode::App,
             front: 0,
+            front_owner: String::new(),
             asked: None,
             told: [u32::MAX; 7],
             synced_ns: 0,
@@ -252,16 +257,25 @@ pub fn private_path(path: &str) -> bool {
 /// it across restarts in /data/.grants); Ask while the prompt is up, and the
 /// caller asks again later (EAGAIN, or a wait that asks again). Deny at once,
 /// with nothing remembered, when the app is not the one on screen, the phone
-/// is locked or the passcode pad is up, or another prompt is up.
+/// is locked or the passcode pad is up, or another prompt is up. Another
+/// process of the installed app on screen asks as that app: LibJS's JIT
+/// runs in a browser's render process, which was refused at once, never
+/// asked, and ended on every page with a script.
 pub fn request_consent(pid: u32, owner: &str, cap: Cap) -> Decision {
     let s = st();
     let blocked = s.word & (ST_LOCKED | ST_ENTRY) != 0;
-    let front = pid != 0 && s.front == pid;
+    let front = pid != 0 && (s.front == pid || on_screen(&s.front_owner, owner));
     match s.consent.request(pid, owner, sysui::Cap(cap.bit() as u32), front, blocked) {
         sysui::Decision::Allow => Decision::Allow,
         sysui::Decision::Deny => Decision::Deny,
         sysui::Decision::Prompt => Decision::Ask,
     }
+}
+
+/// Whether `owner` is the installed app on screen (`front_owner`; empty: the
+/// app on screen is from the boot image, where only its own process asks).
+fn on_screen(front_owner: &str, owner: &str) -> bool {
+    !front_owner.is_empty() && front_owner == owner
 }
 
 /// App `pid`'s prompt for `cap` is up and unanswered: a system call that
@@ -338,9 +352,14 @@ impl Runtime {
     pub fn ui_tick(&mut self, now: u64) {
         let front = if self.focused { self.foreground.and_then(|f| self.apps[f].as_ref()).map_or(0, |a| a.pid) } else { 0 };
         st().front = front;
-        // A prompt whose app went away or left the screen is withdrawn.
+        let owner = if self.focused { self.foreground.and_then(|f| self.bundle_of(f)) } else { None };
+        if st().front_owner.as_str() != owner.unwrap_or("") {
+            st().front_owner = String::from(owner.unwrap_or(""));
+        }
+        // A prompt whose app went away or left the screen is withdrawn (one
+        // raised by another process of the app on screen stays).
         let s = st();
-        if let Some(pid) = s.consent.prompt.as_ref().map(|p| p.pid).filter(|&p| p != s.front) {
+        if let Some(pid) = s.consent.prompt.as_ref().filter(|p| p.pid != s.front && !on_screen(&s.front_owner, &p.owner)).map(|p| p.pid) {
             s.consent.cancel(pid);
         }
         self.ui_prompt();

@@ -167,7 +167,7 @@ def main():
 
     # The quotas add up: every app its floor, the system its reserve.
     runtime = (ROOT / "runtime/open/mod.rs").read_text()
-    apps = max(int(n) for n in re.findall(r"pub const MAX_APPS: usize = (\d+);", runtime))
+    apps = max(int(n) for n in re.findall(r"pub const QUOTA_APPS: usize = (\d+);", runtime))
     assert slots["RESERVED"] + apps * slots["APP_FLOOR"] <= count
     assert slots["APP_FLOOR"] <= slots["APP_MAX"] <= count - slots["RESERVED"]
     # Names lwIP may be asking for: every app its questions, the Open Runtime

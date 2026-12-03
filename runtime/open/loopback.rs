@@ -8,7 +8,12 @@
 //! - each direction of a pipe holds at most `CAP` bytes (then EAGAIN);
 //! - at most `MAX_PIPES` pipes are open on the phone (ENFILE) and
 //!   `APP_PIPES` of them opened by one app (EMFILE), counted until both ends
-//!   are closed, wherever they are (an app's descriptors or a backlog). An app
+//!   are closed, wherever they are (an app's descriptors or a backlog). The
+//!   app in front (`open_for`) is not held to `APP_PIPES`: it takes what the
+//!   others do not need, as it does of the socket slots (slots.rs). A
+//!   browser's processes hold a pipe for every connection between them and
+//!   one for every request in flight; with 64, a page whose trackers left
+//!   requests hanging (ign.com) made every later request fail. An app
 //!   is its owner (App::owner, which forked children and the programs it
 //!   starts share), not a pid; and the last `FLOOR_POOL` pipes go only to
 //!   apps holding fewer than `PIPE_FLOOR`, so busy apps never leave another
@@ -32,8 +37,10 @@ use core::cell::RefCell;
 
 /// Bytes one direction of a connection holds.
 pub const CAP: usize = 32 << 10;
-/// Pipes on the phone, and pipes one app may have opened.
-pub const MAX_PIPES: usize = 224;
+/// Pipes on the phone, and pipes one app may have opened. The Moto G Play's
+/// runtime has a 64 MiB heap (pages.rs), so its bound is higher: at the
+/// worst (every pipe full both ways) 384 pipes hold 24 MiB.
+pub const MAX_PIPES: usize = if cfg!(fogona_board) { 384 } else { 224 };
 pub const APP_PIPES: usize = 64;
 /// What every app can open however busy the others are, and the pipes kept for that.
 pub const PIPE_FLOOR: usize = 2;
@@ -131,12 +138,17 @@ impl Budget {
     }
     /// A new connection opened by app `owner`: its two ends (0 the opener's).
     pub fn open(&self, owner: &str) -> Result<(End, End), i32> {
+        self.open_for(owner, false)
+    }
+    /// `open`, for the app in front when `front`: past `APP_PIPES` it may
+    /// take every pipe but the floor pool, which stays the other apps'.
+    pub fn open_for(&self, owner: &str, front: bool) -> Result<(End, End), i32> {
         let mut v = self.0.borrow_mut();
         let mine = v.iter().filter(|o| *o == owner).count();
         if v.len() >= MAX_PIPES || (mine >= PIPE_FLOOR && v.len() >= MAX_PIPES - FLOOR_POOL) {
             return Err(ENFILE);
         }
-        if mine >= APP_PIPES {
+        if mine >= APP_PIPES && !front {
             return Err(EMFILE);
         }
         if v.try_reserve(1).is_err() {
@@ -324,6 +336,24 @@ impl Lo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_app_in_front_is_not_held_to_one_apps_share_but_leaves_the_floor_pool() {
+        let b = Budget::new();
+        let mut held = Vec::new();
+        // In the background: its share and no more.
+        for _ in 0..APP_PIPES {
+            held.push(b.open_for("browser", false).unwrap());
+        }
+        assert_eq!(b.open_for("browser", false).err(), Some(EMFILE));
+        // In front: every pipe but the last FLOOR_POOL, which stay for apps
+        // that hold fewer than PIPE_FLOOR.
+        while b.live() < MAX_PIPES - FLOOR_POOL {
+            held.push(b.open_for("browser", true).unwrap());
+        }
+        assert_eq!(b.open_for("browser", true).err(), Some(ENFILE));
+        assert!(b.open("other").is_ok(), "another app still gets its first pipe");
+    }
 
     #[test]
     fn bytes_cross_both_ways_and_end() {
