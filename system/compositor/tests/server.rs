@@ -1132,3 +1132,77 @@ fn display_fits_its_two_pages_of_stack() {
     eprintln!("Display: {size} bytes");
     assert!(size < 3 * 1024, "Display takes {size} bytes of an 8 KiB stack");
 }
+
+/// Pictures of the droplet and the agent's edge as Display draws them, for people to look at
+/// (not a check): `FILM_DIR=dir`, run with `--ignored film_`.
+#[test]
+#[ignore]
+fn film_of_the_droplet_and_the_edge() {
+    let Ok(dir) = std::env::var("FILM_DIR") else { return };
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let dump = |p: &Phone, name: &str, x0: u32, y0: u32, w: u32, h: u32| {
+        let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+        for y in y0..y0 + h {
+            for x in x0..x0 + w {
+                let px = p.pixel(x, y);
+                out.extend([(px >> 16) as u8, (px >> 8) as u8, px as u8]);
+            }
+        }
+        std::fs::write(format!("{dir}/{name}.ppm"), out).unwrap();
+    };
+    // the droplet over Home's ivory: appearing, pulled, let go to open the agent
+    let (mut d, mut p) = phone(None);
+    p.surface.fill(0xfff3_f2ed);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    let isle = [0xd8, 0xd7, 0xd0, 1 << 3 | 0x40];
+    let mut frame = 0;
+    let tick = |d: &mut Display, p: &mut Phone, n: usize| {
+        for _ in 0..n {
+            p.now += 16_700_000;
+            sync_island(d, p, isle);
+        }
+    };
+    for (n, name) in [(3, "a-appears-50ms"), (3, "b-100ms"), (6, "c-200ms"), (30, "d-rest")] {
+        tick(&mut d, &mut p, n);
+        dump(&p, &format!("droplet-{name}"), 440, 400, 280, 400);
+        frame += 1;
+    }
+    finger(&mut d, &mut p, 712, 595, true);
+    for k in 1..=12 {
+        p.now += 16_700_000;
+        finger(&mut d, &mut p, 712 - k * 12, 595, true);
+        if k == 4 || k == 8 || k == 12 {
+            dump(&p, &format!("droplet-e-pull-{}", k * 12 / 2), 440, 400, 280, 400);
+        }
+    }
+    // on past the line (96 logical) and let go: the agent's screen
+    for k in 13..=20 {
+        p.now += 16_700_000;
+        finger(&mut d, &mut p, 712 - k * 12, 595, true);
+    }
+    dump(&p, "droplet-e-pull-120", 0, 0, W, H);
+    finger(&mut d, &mut p, 472, 595, false);
+    for (n, name) in [(2, "f-open-33ms"), (3, "g-83ms"), (6, "h-183ms")] {
+        tick(&mut d, &mut p, n);
+        dump(&p, &format!("droplet-{name}"), 0, 0, W, H);
+    }
+    let _ = frame;
+    // the edge, listening, two rows and three, on a light and a dark app
+    for (ground, gname) in [(0xfff3_f2ed_u32, "light"), (0xff1e_1e1d, "dark")] {
+        for (bit, rows) in [(0u8, "two"), (0x80, "three")] {
+            for (phase, pname) in [(0u8, "listening"), (1, "thinking")] {
+                let (mut d, mut p) = phone(None);
+                p.surface.fill(ground);
+                show(&mut d, &mut p, Rect::new(0, 0, W, H));
+                for _ in 0..70 {
+                    p.now += 16_700_000;
+                    let _ = d.next_tick_ms(p.now, false);
+                    sync_island(&mut d, &mut p, [0x3a, 0x38, 0x35, 1 << 3 | 0x40 | bit | phase]);
+                }
+                dump(&p, &format!("edge-{gname}-{rows}-{pname}"), 0, 0, W, 128);
+            }
+        }
+    }
+}
