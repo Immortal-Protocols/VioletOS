@@ -49,8 +49,13 @@ const BAND: f32 = 260.0;
 /// `home.spring` `snappy` (read when Home is shown anew, `read_spring`) takes the Spotlight's
 /// snappy scale spring instead (`SBSpotlightSettings`, 0.30 s, 0.68), which sets off faster
 /// and follows through by about 5 %, to feel the two on the phone.
-const SPRING_RESPONSE: f32 = 0.47;
-const SPRING_DAMPING: f32 = 0.8;
+///
+/// The owner, 3 December, on the phone: the pull to search "feels too instant ... make this more
+/// physically smooth and satisfying". A softer spring of the same family takes it on: response
+/// 0.55 s (from 0.47), damping ratio 0.82, the finger's speed still carried, so search settles
+/// in rather than snapping into place, with a hint of follow-through.
+const SPRING_RESPONSE: f32 = 0.55;
+const SPRING_DAMPING: f32 = 0.82;
 const SNAPPY_RESPONSE: f32 = 0.30;
 const SNAPPY_DAMPING: f32 = 0.68;
 /// The spring has come to rest within this of its place (pt) and slower than this (pt/s):
@@ -121,17 +126,24 @@ pub fn undrawn(sp: f32) -> f32 {
 /// there, only once search opens.
 pub fn gives_way(sp: f32, go: f32) -> f32 {
     let go = go.clamp(0.0, 1.0);
-    if always() { go } else { go.max(smoothstep(0.3, 0.95, sp)) }
+    // (over the field's whole way down and a little past it, eased at both ends: it stepped back
+    // over a third of it, which read as instant, the owner, 3 December)
+    if always() { go } else { go.max(smoothstep(0.15, 1.1, sp)) }
 }
 
-/// How far what was found has taken the tiles' place under a pull (0 to 1), straight with the
-/// finger's travel: from a quarter of the way the four come in as the tiles go, one in the
-/// measure the other leaves (never both at full, a double exposure), all in at the mark where
-/// letting go opens search (round 4, the owner: "the suggestions just appear"; they faded in
-/// over 16 pt and stood still meanwhile). Nothing with the field always there.
+/// How far what was found has taken the tiles' place under a pull (0 to 1), with the finger's
+/// travel: the four come in as the tiles go, one in the measure the other leaves (never both at
+/// full, a double exposure), over the field's whole way down from a sixth of it, eased in and
+/// out, all in once the field stands in its place; a release past the mark where letting go
+/// opens search carries the rest on the spring (round 4, the owner: "the suggestions just
+/// appear"; then, 3 December: the swap over a sixth of the pull "feels too instant").
+/// Nothing with the field always there.
 pub fn reveal(sp: f32) -> f32 {
-    if always() { 0.0 } else { ((sp - 0.25) / (threshold() - 0.25)).clamp(0.0, 1.0) }
+    if always() { 0.0 } else { smoothstep(REVEAL_FROM, 1.0, sp) }
 }
+
+/// Where in the field's way down the four begin to come in.
+const REVEAL_FROM: f32 = 0.15;
 
 /// How fast Home is drawn down for a finger's speed when it is drawn down `sp`: one to one
 /// until the field is down (with the field always there, from the start), then the rubber
@@ -1308,13 +1320,15 @@ pub(crate) mod tests {
     fn home_gives_way_under_the_finger() {
         let _look = violet::faceplate::look::hold_worn();
         wear(settings_from(&[]));
-        // nothing yet for the first quarter of the pull …
-        assert_eq!(gives_way(0.3, 0.0), 0.0);
-        assert_eq!(reveal(0.25), 0.0);
-        // … at the mark where letting go opens search the four are all there, the tiles gone
-        assert!((reveal(0.62) - 1.0).abs() < 1e-6);
-        // straight with the finger in between
-        assert!((reveal(0.435) - 0.5).abs() < 1e-3);
+        // nothing yet for the first sixth of the pull …
+        assert_eq!(gives_way(0.15, 0.0), 0.0);
+        assert_eq!(reveal(0.15), 0.0);
+        // … over the field's whole way down: about half at the mark where letting go opens
+        // search, all in with the field in its place, eased at both ends
+        assert!((0.45..0.65).contains(&reveal(0.62)), "{}", reveal(0.62));
+        assert!((reveal(1.0) - 1.0).abs() < 1e-6);
+        assert!(reveal(0.2) < 0.02 && reveal(0.95) > 0.98);
+        assert!((reveal(0.575) - 0.5).abs() < 1e-3);
         // once search is open it is open, wherever the field is on its way
         assert_eq!(gives_way(0.1, 1.0), 1.0);
         // with the field always there the tiles stay until search opens
@@ -1590,7 +1604,8 @@ pub(crate) mod tests {
         for ms in (4..1200).step_by(4) {
             let done = p.step_at(t0 + Duration::from_millis(ms));
             most = most.max(p.sp.value);
-            if ms == 300 {
+            // (the softer spring of 3 December: in its place within half a point by 400 ms)
+            if ms == 400 {
                 at_300 = Some(p.sp.value);
             }
             if done && rest.is_none() {
@@ -1628,9 +1643,9 @@ pub(crate) mod tests {
             most = most.max(p.sp.value);
         }
         let over = (most - 1.0) * r;
-        assert!((4.0..7.5).contains(&over), "{over}");
+        assert!((4.0..9.0).contains(&over), "{over}");
         assert_eq!(p.sp.value, 1.0);
-        assert!(rest.is_some_and(|ms| ms <= 650), "{rest:?}");
+        assert!(rest.is_some_and(|ms| ms <= 800), "{rest:?}");
         // the snappy choice sets off faster from still, and follows through more
         SNAPPY.with(|s| s.set(true));
         let (mut a, mut b) = (pull_at(0.7, 0.0), pull_at(0.7, 0.0));
@@ -1790,8 +1805,8 @@ pub(crate) mod tests {
             }
             assert!(a >= last_found_alpha, "only ever more as the finger goes on");
             last_found_alpha = a;
-            if d >= 13.5 {
-                assert!(a > 0.0, "{d}: seen from a quarter of the way");
+            if d >= 10.5 {
+                assert!(a > 0.0, "{d}: seen from a sixth of the way");
             }
         }
         assert_eq!(last_found_alpha, 1.0);
