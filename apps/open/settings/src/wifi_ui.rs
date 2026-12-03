@@ -35,6 +35,7 @@ pub const SHOW: Rect = Rect::new(W as i32 - 170, 296, W as i32 - 56, 374);
 pub const CONNECT: Rect = Rect::new(40, 480, W as i32 - 40, 590);
 // The details page.
 pub const DISCONNECT: Rect = Rect::new(40, 795, W as i32 - 40, 905);
+pub const EDIT: Rect = Rect::new(40, 1075, W as i32 - 40, 1185);
 pub const FORGET: Rect = Rect::new(40, 935, W as i32 - 40, 1045);
 // The Enterprise page: one row per field, the Connect button, the keyboard below.
 pub const FORM_TOP: i32 = 214;
@@ -94,7 +95,7 @@ impl Form {
 
 pub enum Page {
     List,
-    Password { net: Network, text: String, show: bool, error: Option<String> },
+    Password { net: Network, text: String, show: bool, save_only: bool, error: Option<String> },
     Enterprise { net: Network, form: Form, error: Option<String> },
     Details { net: Network },
 }
@@ -107,6 +108,7 @@ pub enum Hit {
     Row(usize),
     Inspect(usize),
     Edit,
+    ConnectSaved,
     Show,
     Connect,
     Disconnect,
@@ -154,7 +156,7 @@ pub fn draw(c: &mut Canvas, f: &Fonts, v: &View) {
     c.fill(c.bounds(), BACKGROUND);
     match v.page {
         Page::List => list(c, f, v),
-        Page::Password { net, text, show, error } => password(c, f, v, net, text, *show, error.as_deref()),
+        Page::Password { net, text, show, save_only, error } => password(c, f, v, net, text, *show, *save_only, error.as_deref()),
         Page::Enterprise { net, form, error } => enterprise(c, f, v, net, form, error.as_deref()),
         Page::Details { net } => details(c, f, v, net),
     }
@@ -284,7 +286,7 @@ fn list(c: &mut Canvas, f: &Fonts, v: &View) {
     } else {
         ("Not connected".to_string(), v.message.unwrap_or("Choose a network below").to_string(), false)
     };
-    signal(c, 112.0, 312.0, 1.3, if on { v.nets.iter().find(|n| v.state.is_joined(n)).map_or(2, Network::bars) } else { 0 }, if on { ACCENT } else { MUTED }, mix(MUTED, PANEL, 0.5));
+    signal(c, 112.0, 312.0, 1.3, if on { violet::wifi::signal_bars(v.state.rssi.or_else(|| v.nets.iter().find(|n| v.state.is_joined(n)).and_then(|n| n.rssi))) } else { 0 }, if on { ACCENT } else { MUTED }, mix(MUTED, PANEL, 0.5));
     if v.busy.is_some() || joining.is_some() {
         spinner(c, (CARD.x1 - 56) as f32, 290.0, 20.0, v.phase, ACCENT);
     }
@@ -305,11 +307,11 @@ fn list(c: &mut Canvas, f: &Fonts, v: &View) {
     violet::button(c, &f.bold(34.0), SCAN, label, bg, if idle { INK } else { MUTED });
 }
 
-fn password(c: &mut Canvas, f: &Fonts, v: &View, net: &Network, text: &str, show: bool, error: Option<&str>) {
+fn password(c: &mut Canvas, f: &Fonts, v: &View, net: &Network, text: &str, show: bool, save_only: bool, error: Option<&str>) {
     back(c, f, v, "‹ Back");
     let title = f.bold(44.0);
     title.draw(c, &title.fit(&net.name(), W as i32 - 80), 40, 180, INK);
-    f.medium(26.0).draw(c, "Enter the network's password", 42, 240, MUTED);
+    f.medium(26.0).draw(c, if save_only { "New password for the next connection" } else { "Enter the network's password" }, 42, 240, MUTED);
 
     c.round_rect(FIELD, 24.0, ACCENT);
     c.round_rect(FIELD.inset(3), 22.0, PANEL);
@@ -352,7 +354,7 @@ fn password(c: &mut Canvas, f: &Fonts, v: &View, net: &Network, text: &str, show
     } else {
         (ACCENT, BACKGROUND)
     };
-    violet::button(c, &f.bold(36.0), CONNECT, if joining { "Connecting…" } else { "Connect" }, bg, ink);
+    violet::button(c, &f.bold(36.0), CONNECT, if joining { "Connecting…" } else if save_only { "Save password" } else { "Connect" }, bg, ink);
     if joining {
         spinner(c, (CONNECT.x1 - 60) as f32, (CONNECT.y0 + CONNECT.height() / 2) as f32, 20.0, v.phase, INK);
         if let Some(m) = v.message {
@@ -378,12 +380,13 @@ fn details(c: &mut Canvas, f: &Fonts, v: &View, net: &Network) {
     };
     row(c, "Status", if here { "Connected" } else { "Not connected" });
     row(c, "Security", net.security.name());
-    let channel = if net.channel == 0 { "—".to_string() } else { format!("{} · {}", net.channel, net.band()) };
+    let current_channel = if here && v.state.channel != 0 { v.state.channel } else { net.channel };
+    let channel = if current_channel == 0 { "—".to_string() } else { format!("{} · {}", current_channel, if current_channel <= 14 { "2.4 GHz" } else { "5 GHz" }) };
     row(c, "Channel", &channel);
     if let Some(rssi) = if here { v.state.rssi.or(net.rssi) } else { net.rssi } { row(c, "Signal", &format!("{rssi} dBm")); }
     let secret = if net.security == Security::Enterprise { "Sign-in" } else { "Password" };
     row(c, secret, if v.is_saved(&net.ssid) { "Saved on this phone" } else { "Not saved" });
-    if here && v.state.rssi.is_some() {
+    if here && v.state.channel != 0 {
         row(c, "Group rekeys", &v.state.rekeys.to_string());
         if v.state.deauth != 0 { row(c, "Last disconnect", &v.state.deauth.to_string()); }
     }
@@ -392,8 +395,11 @@ fn details(c: &mut Canvas, f: &Fonts, v: &View, net: &Network) {
         let bg = if v.pressed == Some(Hit::Disconnect) { ROW_PRESSED } else { PANEL };
         violet::button(c, &f.bold(34.0), DISCONNECT, if v.busy == Some("leaving") { "Disconnecting…" } else { "Disconnect" }, bg, if busy { MUTED } else { INK });
     }
-    if !here && net.id != 0 && net.security.personal() {
-        violet::button(c, &f.bold(34.0), DISCONNECT, "Change password", PANEL, if busy { MUTED } else { INK });
+    if !here && net.id != 0 && v.is_saved(&net.ssid) {
+        violet::button(c, &f.bold(34.0), DISCONNECT, "Connect", PANEL, if busy { MUTED } else { INK });
+    }
+    if v.is_saved(&net.ssid) && net.security.personal() {
+        violet::button(c, &f.bold(34.0), EDIT, "Change password", PANEL, if busy { MUTED } else { INK });
     }
     if v.is_saved(&net.ssid) {
         let bg = if v.pressed == Some(Hit::Forget) { ROW_PRESSED } else { PANEL };

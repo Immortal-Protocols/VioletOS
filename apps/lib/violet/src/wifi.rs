@@ -94,6 +94,7 @@ pub struct State {
     pub busy: Option<String>,
     pub auto: bool,
     pub link: String,
+    pub channel: u32,
     pub rssi: Option<i8>,
     pub rekeys: u32,
     pub deauth: u32,
@@ -126,6 +127,7 @@ pub fn state() -> State {
     let get = |k: &str| f.get(k).map(String::as_str).unwrap_or("");
     State {
         link: get("link").into(),
+        channel: get("channel").parse().unwrap_or(0),
         rssi: get("rssi").parse().ok().filter(|v| *v < 0),
         rekeys: get("rekeys").parse().unwrap_or(0),
         deauth: get("deauth").parse().unwrap_or(0),

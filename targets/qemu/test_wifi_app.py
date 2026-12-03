@@ -118,9 +118,14 @@ if STAGE == "second":
     until("VIOLET LAB rejoins on its own", lambda: "wifi: auto-join result 0" in everything(), 40)
     print("wifi: VIOLET LAB rejoined by itself after a restart", file=sys.stderr)
     time.sleep(1.5)  # the app notices and shows the list again
-    tap(360, ROW(2))
-    until("VIOLET HOME joins with its saved key", lambda: count(r"wifi: joined\b") >= 1, 30)
-    print("wifi: VIOLET HOME joined with one tap after a restart", file=sys.stderr)
+    tap(635, ROW(2))  # Saved profile details on a disconnected network.
+    tap(360, 850)  # Connect with the replacement saved on the first boot.
+    until("the edited password is used after reboot", lambda: "wifi: join failed (52)" in everything(), 30)
+    time.sleep(.5)
+    type_text("violet-home")
+    tap(*CONNECT)
+    until("VIOLET HOME joins after correcting the saved password", lambda: count(r"wifi: joined\b") >= 1, 30)
+    print("wifi: connected-profile edit persisted; corrected password joined after a restart", file=sys.stderr)
     time.sleep(1.5)
     sys.exit(0)
 
@@ -141,7 +146,19 @@ if STAGE == "weak":
 if STAGE == "after":
     if "wifi: ready, 2 saved networks" not in everything():
         fail("a handshake timeout lost a saved network")
-    print("wifi: both saved networks are still there", file=sys.stderr)
+    # The saved personal network is absent on this boot; Settings appends it
+    # after the two visible networks. Editing it must not submit a join.
+    tap(360, ROW(2))
+    tap(360, 1130)
+    type_text("offlineedit")
+    tap(*CONNECT)
+    time.sleep(1)
+    scans = count(r"wifi: scanning")
+    tap(360, 1490)
+    until("offline edit returned to the nearby network list", lambda: count(r"wifi: scanning") > scans, 10)
+    if count(r"wifi: joining\b"):
+        fail("editing an out-of-range profile attempted a join")
+    print("wifi: both profiles survived timeout; out-of-range password edited without joining", file=sys.stderr)
     sys.exit(0)
 
 tap(360, ROW(2))  # VIOLET HOME (WPA2): asks for the password
@@ -156,6 +173,11 @@ type_text("violet-home")
 tap(*CONNECT)
 until("VIOLET HOME joins", lambda: count(r"wifi: joined\b") >= 1, 20)
 print("wifi: joined VIOLET HOME with its password", file=sys.stderr)
+time.sleep(1)
+tap(360, ROW(2))  # Connected details, then edit the next connection's password.
+tap(360, 1130)
+type_text("updatedpass")
+tap(*CONNECT)
 time.sleep(1)
 tap(360, ROW(0))  # VIOLET LAB (open): leave VIOLET HOME, scan, join
 until("VIOLET LAB joins", lambda: count(r"wifi: joined\b") >= 2, 30)
@@ -178,6 +200,8 @@ with TemporaryDirectory() as tmp:
     run.IMAGE = image
     for stage in ("first", "second", "weak", "after"):
         os.environ.pop("VIOLET_NETWORKS", None)
+        if stage == "after":
+            os.environ["VIOLET_NETWORKS"] = json.dumps(run.DEFAULT_NETWORKS[:2])
         if stage == "weak":
             os.environ["VIOLET_NETWORKS"] = json.dumps(
                 [n if n != run.DEFAULT_NETWORKS[2] else dict(n, stalls=True) for n in run.DEFAULT_NETWORKS])
