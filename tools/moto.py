@@ -343,12 +343,22 @@ def _number(line, key):
 
 
 def _home_at_top():
-    """Home in front, its tiles at the top, search closed."""
-    cmd_swipe(180, 796, 180, 300, 30)          # whatever is open goes (on Home: nothing much)
-    time.sleep(2)
+    """Home in front, its tiles at the top, search closed: only from a Home just started
+    (`try`), never one in edit mode or in someone's use, whose tiles a tour would move."""
+    out = ROOT / "build/phone/smooth-check.png"
+    cmd_shot("smooth-check")
+    try:
+        from PIL import Image
+        im = Image.open(out).convert("RGB")
+        # edit mode's "Done" key, black at the foot's middle
+        if sum(im.getpixel((360, 1512))) < 200:
+            raise SystemExit("Home is in edit mode (someone left it so): not touching it; `tools/moto.py try` first")
+        if "home: shown" not in "\n".join(log_lines(status())[-40:]) and state().get("tried", {}).get("at", "") < time.strftime("%Y-%m-%d"):
+            raise SystemExit("run the tour on a Home just started: `tools/moto.py try` first")
+    except ImportError:
+        pass
     cmd_swipe(180, 250, 180, 750, 12)          # the tiles to the top (or search comes down)
     time.sleep(2)
-    out = ROOT / "build/phone/smooth-check.png"
     cmd_shot("smooth-check")
     try:
         from PIL import Image
