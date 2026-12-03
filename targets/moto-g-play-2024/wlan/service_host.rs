@@ -239,3 +239,83 @@ fn late_stop_unblocks_the_next_request_after_a_foreground_timeout() {
     complete(&mut r, 2005);
     assert_eq!(r.dispatch(&next).op, OK);
 }
+
+#[test]
+fn stalled_switch_keeps_the_previous_profile_until_a_late_stop() {
+    let _lock = SERIAL.lock().unwrap();
+    let a = ap(1, 1, 6);
+    let b = ap(2, 2, 36);
+    let mut r = radio(&[a, b]);
+    let first = join(&mut r, a);
+    complete(&mut r, 1);
+    assert_eq!(r.dispatch(&first).op, OK);
+    hardware::with(|h| h.stopped = false);
+    let next = join(&mut r, b);
+    for t in [2_004, 4_005, 8_006] {
+        advance(&mut r, t);
+    }
+    assert_eq!(r.dispatch(&next).value, JOIN_NO_ANSWER);
+    // Even a stop later than every backoff interval must preserve recovery.
+    for t in [12_007, 20_008, 30_009, 40_010, 50_011] {
+        advance(&mut r, t);
+    }
+    hardware::with(|h| assert_eq!(h.attempts, [1]));
+    assert_eq!(r.dispatch(&Message::new(GET, PROFILE, 0)).data[2], 1);
+    hardware::with(|h| h.stopped = true);
+    complete(&mut r, 50_012);
+    assert_eq!(r.connected, a.profile_id());
+    hardware::with(|h| assert_eq!(h.attempts, [1, 1]));
+}
+
+#[test]
+fn a_dhcp_offer_at_link_loss_does_not_complete_a_switch() {
+    let _lock = SERIAL.lock().unwrap();
+    let a = ap(1, 1, 6);
+    let b = ap(2, 2, 36);
+    let mut r = radio(&[a, b]);
+    let first = join(&mut r, a);
+    complete(&mut r, 1);
+    assert_eq!(r.dispatch(&first).op, OK);
+    let next = join(&mut r, b);
+    advance(&mut r, 4);
+    advance(&mut r, 5);
+    hardware::with(|h| {
+        h.link = -1;
+        h.dhcp = 1;
+    });
+    advance(&mut r, 6);
+    assert_eq!(r.dispatch(&next).op, RADIO_PENDING);
+    complete(&mut r, 7);
+    let reply = r.dispatch(&next);
+    assert_eq!((reply.op, reply.value), (OFFLINE, JOIN_NO_ANSWER));
+    assert_eq!(r.connected, a.profile_id());
+}
+
+#[test]
+fn user_disconnect_cancels_a_deferred_rollback_after_target_failure() {
+    let _lock = SERIAL.lock().unwrap();
+    let a = ap(1, 1, 6);
+    let b = ap(2, 2, 36);
+    let mut r = radio(&[a, b]);
+    let first = join(&mut r, a);
+    complete(&mut r, 1);
+    assert_eq!(r.dispatch(&first).op, OK);
+    let next = join(&mut r, b);
+    advance(&mut r, 4);
+    hardware::with(|h| {
+        h.link = -3;
+        h.stopped = false;
+    });
+    advance(&mut r, 5);
+    advance(&mut r, 2_005);
+    let error = r.dispatch(&next);
+    assert_eq!((error.op, error.value), (OFFLINE, JOIN_AUTH));
+    assert_eq!(r.dispatch(&Message::new(GET, PROFILE, 0)).data[2], 1);
+    let leave = r.dispatch(&Message::new(EXECUTE, PROFILE, 0));
+    hardware::with(|h| h.stopped = true);
+    advance(&mut r, 2_006);
+    assert_eq!(r.dispatch(&leave).op, OK);
+    complete(&mut r, 10_000);
+    assert_eq!(r.connected, 0);
+    hardware::with(|h| assert_eq!(h.attempts, [1, 2]));
+}
