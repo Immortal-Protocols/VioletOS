@@ -482,7 +482,14 @@ impl Keyboard {
         // for pixel (diag-look: they stepped a logical pixel at a time against them)
         let drop = fp::snap(self.drop());
         let shift = c.shift_by(fp::px(drop));
-        c.fill(Rect::new(0, TOP + (drop * fp::SCALE) as i32, W as i32, c.bounds().y1), ground.recess);
+        // the tray, its two top corners round (Faceplate c4a31a6, the owner: "rounded corners at
+        // the top edge instead of just a straight hard edge"): a key's corner plus the room
+        // between the keys and the tray's edge, so the tray's corner and the first key's corner
+        // are concentric
+        let top = TOP + (drop * fp::SCALE) as i32;
+        let r = (CORNER + PAD_TOP) * fp::SCALE;
+        c.round_rect(Rect::new(0, top, W as i32, top + 2 * r as i32), r, ground.recess);
+        c.fill(Rect::new(0, top + r as i32, W as i32, c.bounds().y1), ground.recess);
         let upper = self.page == Page::Letters && self.shift != Shift::Off;
         let all = keys(self.page, self.address);
         for &(key, x, y, w, h) in &all {
