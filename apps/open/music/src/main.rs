@@ -528,6 +528,7 @@ fn main() {
             if face.native && view != View::Generate && matches!(e.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP) {
                 let asked = {
                     let scene = scene!();
+                    face.stamp = e.t_us;
                     face.touch(e.kind, e.x, e.y, &scene)
                 };
                 for action in asked {

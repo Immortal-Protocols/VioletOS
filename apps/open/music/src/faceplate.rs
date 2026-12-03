@@ -227,7 +227,10 @@ pub struct Music {
     pub native: bool,
     patterns: Vec<Pattern>,
     k: Kit,
-    scroll: Motion,
+    /// The list's physics (thrown, past its ends and back).
+    scroll: fp::scroll::Scroller,
+    /// The touch being handled was sampled at this time (`Event::t_us`).
+    pub stamp: u64,
     pressed: Option<Hit>,
     down: Option<Down>,
     /// How far the grille is carried to the side, and the track it is leaving for.
@@ -246,7 +249,7 @@ pub struct Music {
 
 impl Music {
     pub fn new() -> Self {
-        Self { native: true, patterns: Vec::new(), k: Kit::load(), scroll: Motion::at(0.), pressed: None, down: None, swing: Motion::at(0.), leaving: None, began: Instant::now(), search: String::new(), typing: false, keys: Keyboard::with_action("search"), on_keys: false, stale: false }
+        Self { native: true, patterns: Vec::new(), k: Kit::load(), scroll: fp::scroll::Scroller::new(1.0, 0.0), stamp: 0, pressed: None, down: None, swing: Motion::at(0.), leaving: None, began: Instant::now(), search: String::new(), typing: false, keys: Keyboard::with_action("search"), on_keys: false, stale: false }
     }
 
     /// A screen comes into view: its list starts at its top and nothing is held.
@@ -318,7 +321,7 @@ impl Music {
     /// Let what moves by itself move on. A grille thrown off the screen asks for its track.
     pub fn tick(&mut self) -> Vec<Action> {
         let now = Instant::now();
-        self.scroll.advance(now, &spring::SETTLE, 0.05);
+        self.scroll.step(now);
         self.swing.advance(now, &spring::THROW, 0.5);
         self.keys.advance(now);
         if self.typing {
@@ -434,7 +437,7 @@ impl Music {
         if y < top || y >= bottom {
             return None;
         }
-        let at = y - top + self.scroll.value;
+        let at = y - top + self.scroll.offset();
         let (step, n) = (Self::step(s), (at / Self::step(s)) as usize);
         (n < self.count(s) && at - n as f32 * step < step - layout::SEAM).then(|| if page { Hit::Row(n) } else { Hit::Tile(n) })
     }
@@ -479,17 +482,30 @@ impl Music {
             TOUCH_DOWN => {
                 self.pressed = self.hit(s, x, y);
                 let drag = self.drag_at(s, y);
-                self.scroll.set(self.scroll.value);
+                let t_us = fp::scroll::stamp(self.stamp, now);
+                // a list still moving is caught where it is: that touch presses nothing
+                let mut caught = false;
+                if drag == Drag::Scroll {
+                    let (_, _, (top, bottom)) = self.list_frame(s);
+                    self.scroll.resize(bottom - top, self.most_scroll(s));
+                    caught = self.scroll.down(y, t_us, now);
+                } else if self.scroll.moving() {
+                    let at = self.scroll.offset();
+                    self.scroll.set(at);
+                }
+                if caught {
+                    self.pressed = None;
+                }
                 if drag == Drag::Grille && self.leaving.is_none() {
                     self.swing.set(self.swing.value);
                 }
-                self.down = Some(Down { x, y, scroll: self.scroll.value, drag, moved: false, last: (x, y, now), speed: (0., 0.) });
+                self.down = Some(Down { x, y, scroll: self.scroll.offset(), drag, moved: caught, last: (x, y, now), speed: (0., 0.) });
                 if drag == Drag::Volume {
                     asked.push(Action::Volume(Self::volume_at(x)));
                 }
             }
             TOUCH_MOVE => {
-                let most = self.most_scroll(s);
+                let t_us = fp::scroll::stamp(self.stamp, now);
                 let Some(down) = &mut self.down else { return asked };
                 let (dx, dy) = (x - down.x, y - down.y);
                 let dt = now.duration_since(down.last.2).as_secs_f32();
@@ -507,7 +523,10 @@ impl Music {
                             self.pressed = None;
                         }
                         if down.moved {
-                            self.scroll.set((down.scroll - dy).clamp(0., most));
+                            // one to one with the finger, and it gives past its ends
+                            self.scroll.moved(y, t_us);
+                        } else {
+                            self.scroll.sample(y, t_us);
                         }
                     }
                     Drag::Scale(from) => {
@@ -546,14 +565,16 @@ impl Music {
             TOUCH_UP => {
                 let pressed = self.pressed.take();
                 let Some(down) = self.down.take() else { return asked };
+                if down.drag == Drag::Scroll && !down.moved {
+                    self.scroll.cancel(now);
+                }
                 let fresh = down.last.2.elapsed().as_millis() < gesture::VELOCITY_WINDOW as u128;
                 let (vx, vy) = if fresh { down.speed } else { (0., 0.) };
                 if down.moved {
                     match down.drag {
                         Drag::Scroll => {
-                            // let go, the list runs on by its momentum and settles
-                            let rest = (self.scroll.value + project(-vy, gesture::DECELERATION)).clamp(0., self.most_scroll(s));
-                            self.scroll.to(rest, -vy);
+                            // let go, the list runs on by its momentum, or comes back from past an end
+                            self.scroll.up(fp::scroll::stamp(self.stamp, now), now);
                         }
                         Drag::Grille if self.leaving.is_none() => {
                             let rest = self.swing.value + project(vx, gesture::DECELERATION_FAST);
@@ -703,7 +724,7 @@ impl Music {
             self.k.f.label(cv, fp::t().readout_sm, "Nothing found", layout::MARGIN + space::S4, top, fp::g().ink_1);
         }
         for (i, (name, list)) in shown.iter().enumerate() {
-            let y = top + i as f32 * (h + layout::SEAM) - self.scroll.value;
+            let y = top + i as f32 * (h + layout::SEAM) - self.scroll.offset();
             if y + h < top || y > bottom {
                 continue;
             }
@@ -748,7 +769,7 @@ impl Music {
         cv.set_clip(window);
         let (bx, h) = (fp::b(), row_height());
         for (row, &i) in s.filtered.iter().enumerate() {
-            let y = top + row as f32 * (h + layout::SEAM) - self.scroll.value;
+            let y = top + row as f32 * (h + layout::SEAM) - self.scroll.offset();
             if y + h < top || y > bottom {
                 continue;
             }
