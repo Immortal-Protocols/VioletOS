@@ -21,7 +21,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::time::Instant;
 
-use super::faceplate::{self as fpage, Dialog, Lamp};
+use super::faceplate::{self as fpage, Dialog, Lamp, Notice};
 use violet::faceplate::{
     self as fp,
     parts::{self, Row, Tone, Trail, FULL, H},
@@ -184,8 +184,10 @@ pub struct App {
     fonts: Typography,
     /// "Forget {name}?", asked before the keys are deleted.
     dialog: Option<Dialog>,
-    /// What the host last said that the user should hear (paired, failed), and since when.
-    notice: Option<(String, Instant)>,
+    /// The dialog answered or cancelled, falling away (round 27: on the glide).
+    closing: Option<Dialog>,
+    /// What the host last said that the user should hear (paired, failed).
+    notice: Option<Notice>,
 }
 
 /// One thing on the page: a label over a list, a list, or a line for an empty list.
@@ -202,7 +204,7 @@ fn window_top() -> f32 {
 
 impl App {
     pub fn new() -> App {
-        App { model: Model::default(), dev: None, pressed: None, exit: false, scan_until: None, fonts: Typography::load(), dialog: None, notice: None }
+        App { model: Model::default(), dev: None, pressed: None, exit: false, scan_until: None, fonts: Typography::load(), dialog: None, closing: None, notice: None }
     }
     fn say(&mut self, line: &str) {
         println!("settings: bluetooth {line}");
@@ -215,6 +217,7 @@ impl App {
         use std::os::unix::fs::OpenOptionsExt;
         self.exit = false;
         self.dialog = None;
+        self.closing = None;
         self.notice = None;
         self.model = Model::default();
         self.dev = std::fs::OpenOptions::new().read(true).write(true).custom_flags(0o4000).open(DEVICE).ok();
@@ -237,9 +240,9 @@ impl App {
     pub fn scanning(&self) -> bool {
         self.scan_until.is_some()
     }
-    /// A dialog is rising: it needs every frame.
+    /// A dialog rising or falling away, a notice coming or going: it needs every frame.
     pub fn moving(&self) -> bool {
-        self.dialog.as_ref().is_some_and(Dialog::moving)
+        self.dialog.as_ref().is_some_and(Dialog::moving) || self.closing.is_some() || self.notice.as_ref().is_some_and(Notice::moving)
     }
     /// Reads what the host said. True when something changed.
     pub fn tick(&mut self) -> bool {
@@ -268,10 +271,16 @@ impl App {
         }
         // a result of pairing is a notice from the top edge (handset.js: "Paired with {name}")
         if self.model.note != said && !self.model.note.is_empty() && self.model.pairing.is_none() {
-            self.notice = Some((self.model.note.clone(), Instant::now()));
+            self.notice = Some(Notice::new(self.model.note.clone(), "", self.notice.take()));
         }
-        if self.notice.as_ref().is_some_and(|(_, at)| !fpage::notice_up(*at)) {
+        // it comes out of the island and goes back on the glide (round 27)
+        changed |= self.notice.as_mut().is_some_and(|n| n.step(Instant::now()));
+        if self.notice.as_ref().is_some_and(Notice::gone) {
             self.notice = None;
+            changed = true;
+        }
+        if self.closing.as_ref().is_some_and(Dialog::gone) {
+            self.closing = None;
             changed = true;
         }
         if self.scan_until.is_some_and(|t| std::time::Instant::now() > t) && self.model.pairing.is_none() {
@@ -387,9 +396,16 @@ impl App {
     pub fn touch(&mut self, kind: u16, x: i32, y: i32) {
         use violet::device::{TOUCH_DOWN, TOUCH_UP};
         let (x, y) = (x as f32 / fp::SCALE, y as f32 / fp::SCALE);
+        if self.closing.is_some() && self.dialog.is_none() {
+            // it is still falling away over its scrim: nothing under it is touched
+            return;
+        }
         if let Some(dialog) = self.dialog.as_mut() {
             let Some(yes) = dialog.touch(&self.fonts, kind, x, y) else { return };
-            self.dialog = None;
+            if let Some(dialog) = self.dialog.take() {
+                dialog.close();
+                self.closing = Some(dialog);
+            }
             if yes {
                 if let Some(b) = self.model.open.and_then(|i| self.model.bonds.get(i)).cloned() {
                     self.say(&format!("forget {}", b.addr));
@@ -460,11 +476,11 @@ impl App {
             }
         }
         fp::home_indicator(c);
-        if let Some(d) = &self.dialog {
+        if let Some(d) = self.dialog.as_ref().or(self.closing.as_ref()) {
             d.draw(c, f);
         }
-        if let Some((heading, _)) = &self.notice {
-            parts::notice(c, f, heading, "", None, false, parts::NOTICE_TOP);
+        if let Some(n) = &self.notice {
+            n.draw(c, f);
         }
     }
 }

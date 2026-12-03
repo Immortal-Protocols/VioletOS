@@ -36,8 +36,73 @@ pub fn parse_installed(text: &str) -> Vec<Installed> {
         .collect()
 }
 
+/// What an application may use of the phone, as Settings › Applications › an application
+/// lists it (handset.js `MAY`, round 26): the runtime's word for the capability
+/// (system/sentinel/common.rs `CAPS`, each one the user is asked for: `CONSENT`), the row's
+/// label, its icon and the word of what that is.
+pub const MAY: [(&str, &str, &str, &str); 6] = [
+    ("net", "The network", "wifi", "Reach other machines"),
+    ("location", "Where you are", "locate", "Read the phone\u{2019}s position"),
+    ("mic", "The microphone", "mic", "Hear"),
+    ("camera", "The camera", "camera", "See"),
+    ("bluetooth", "Bluetooth", "bluetooth", "Reach devices near you"),
+    ("install-apps", "Install applications", "download", "Put other applications on the phone"),
+];
+
+/// The application whose page is open, and what it may use: one answer for each of `MAY`,
+/// None while the system has not told (see `read_uses`).
+#[derive(Clone, PartialEq, Debug)]
+pub struct Uses {
+    pub name: String,
+    pub may: Option<[bool; MAY.len()]>,
+}
+
+/// The runtime's answers about one application's capabilities, "net=allow location=deny …"
+/// (the verb is asked for in the port's needs: the runtime keeps these answers sealed and has
+/// no verb that tells another application's). allow is on; deny and an unanswered ask are
+/// off, as the design's switch has two places. None when the answer is not that.
+pub fn parse_uses(text: &str) -> Option<[bool; MAY.len()]> {
+    let f = violet::fields(text);
+    if f.is_empty() || text.trim_start().starts_with("error") {
+        return None;
+    }
+    let mut out = [false; MAY.len()];
+    for (i, (cap, ..)) in MAY.iter().enumerate() {
+        out[i] = f.get(*cap).is_some_and(|v| v == "allow");
+    }
+    Some(out)
+}
+
+/// The command that reads an application's answers, and the one that changes one of them.
+pub fn uses_command(name: &str) -> String {
+    format!("consents {name}")
+}
+pub fn may_command(name: &str, cap: &str, allow: bool) -> String {
+    format!("consent-set {name} {cap} {}", if allow { "allow" } else { "deny" })
+}
+
+/// What the shield does (handset.js `shieldmode`, round 26): its words in the segmented
+/// control, the runtime's words (runtime/open/shield.rs `Mode::parse`), and the line under it.
+pub const SHIELD_MODES: [(&str, &str, &str); 3] = [
+    ("Monitor", "monitor", "Monitor: your Mac is told what applications do. Nothing is stopped."),
+    ("Enforce", "enforce", "Enforce: an application that breaks a rule is frozen until you release it."),
+    ("Strict", "strict", "Strict: an application your Mac has not checked does not start."),
+];
+
+/// The mode in "shield-mode"'s answer ("mode=enforce quarantined=- …"): its place in
+/// `SHIELD_MODES`.
+pub fn parse_shield_mode(text: &str) -> Option<usize> {
+    let f = violet::fields(text);
+    let mode = f.get("mode")?;
+    SHIELD_MODES.iter().position(|(_, word, _)| word == mode)
+}
+
 #[derive(Clone, Default, PartialEq)]
 pub struct Status {
+    /// What the shield does, a place in `SHIELD_MODES`; None while the runtime has not said.
+    pub shield_mode: Option<usize>,
+    /// The application whose page is open (Settings › Applications › one), and what it may use.
+    pub uses: Option<Uses>,
     pub wifi: String,
     pub usb_phase: Option<u32>,
     pub bt_on: bool,
@@ -130,4 +195,24 @@ pub fn link_value(s: &Status) -> String {
     };
     let parts: Vec<&str> = [shield, net].into_iter().filter(|p| !p.is_empty()).collect();
     if parts.is_empty() { "Not linked".into() } else { parts.join(" · ") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_an_application_may_use_is_read_from_the_answer() {
+        assert_eq!(parse_uses("net=allow location=deny mic=ask install-apps=allow\n"), Some([true, false, false, false, false, true]));
+        assert_eq!(parse_uses("error unknown command\n"), None);
+        assert_eq!(parse_uses(""), None);
+        assert_eq!(may_command("weather", "mic", true), "consent-set weather mic allow");
+    }
+
+    #[test]
+    fn what_the_shield_does_is_read_from_its_answer() {
+        assert_eq!(parse_shield_mode("mode=strict quarantined=- denied=0 reported=0 scored=0 warned=0 model=00000000\n"), Some(2));
+        assert_eq!(parse_shield_mode("mode=enforce quarantined=maps"), Some(1));
+        assert_eq!(parse_shield_mode("ok"), None);
+    }
 }

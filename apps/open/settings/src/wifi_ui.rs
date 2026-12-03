@@ -279,8 +279,9 @@ fn list(c: &mut Canvas, f: &Typography, v: &View) {
             }
         }
         c.set_clip(clip);
-        // what scrolls is cut round, and soft at its top once it has been scrolled
-        parts::scroll_window(c, x, list_top, FULL, bottom - list_top, v.scroll as f32 / fp::SCALE);
+        // what scrolls is cut by the window's round corners and nothing else (round 27: no
+        // blurred edge inside an application)
+        parts::round_window(c, x, list_top, FULL, bottom - list_top);
     }
     let scan = scan_rect(v.nets.len());
     let scanning = v.busy == Some("scanning");

@@ -4,7 +4,8 @@ The globe turns by itself; for a picture its clock is held at one moment with
 COMMUNITY_SCENE_MS, which only the Mac build of Community reads. The people are the
 project's own (apps/open/community/data/contributors.tsv), not the reference's stand-ins:
 the figure, the names and the list differ from the reference's picture on purpose, and as
-the log has no places there are no contributors' dots on the globe.
+the log has no places there are no contributors' points of light on the globe (round 27:
+the Earth at night, the land alone, lit from the upper left).
 """
 from faceplate_scenes import app
 
@@ -21,5 +22,7 @@ def contributors(session):
 
 SCENES = {
     "community": app("community", env=HELD),
+    # round 27: in dark appearance the strong tone of the ball is light
+    "community-dark": app("community", settings={"fp.appearance": "dark"}, env=HELD),
     "community-list": app("community", env=HELD, then=contributors),
 }

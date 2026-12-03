@@ -43,8 +43,12 @@ pub const OPTIONS: &[(&str, &[&str])] = &[
     // round 22: what stands in the middle of the top edge while the agent is there (with the
     // edge or the voices; a lamp and a word in use)
     ("agentIsle", &["word", "tab", "hidden", "line"]),
-    // round 24: the ground's tone over Home's top blur (frost), or the blur alone
-    ("topEdge", &["frost", "blur"]),
+    // round 27: the agent's edge in two rows, or three rows of slightly smaller dots to try
+    // (`interactions::edge_rows`; Settings › Look › The agent's edge)
+    ("edgeRows", &["two", "three"]),
+    // round 26: Home's top edge is glass (a real blur, nothing laid over it, the default) or
+    // frost (the same glass with the ground's tone thinly over it); round 24's "blur" is glass
+    ("topEdge", &["glass", "frost"]),
     ("switchStyle", &["ink", "tight", "slim", "soft"]),
     ("recKeys", &["words", "icons"]),
     // round 25: the accent key flat, lit from its corner with a grain, or that grain never
@@ -132,6 +136,15 @@ fn step(value: &str) -> Option<usize> {
     RAMP.iter().position(|s| *s == value)
 }
 
+/// The themes that are a field (round 26, `FIELD` in os/shell.js): in light appearance the
+/// ground is a mid tone of the theme's ramp and the boxes a step lighter, unless the owner has
+/// chosen steps of their own. The theme, its ground and its boxes.
+pub const FIELD: &[(&str, &str, &str)] = &[("lichen", "300", "200"), ("lilac", "300", "200"), ("mauve", "300", "200")];
+
+/// Stored values of round 25 and earlier that are now another (round 26: the top edge's "blur"
+/// is glass; frost stays frost).
+const RENAMED: &[(&str, &str, &str)] = &[("topEdge", "blur", "glass")];
+
 fn step_name(step: Option<usize>) -> &'static str {
     step.map_or("theme", |i| RAMP[i])
 }
@@ -171,6 +184,7 @@ impl Settings {
             // The reference keeps the face with the look; the handset has one.
             "typeface" => return false,
             _ => {
+                let value = RENAMED.iter().find(|(k, old, _)| *k == key && *old == value).map_or(value, |(_, _, new)| *new);
                 let Some(at) = OPTIONS.iter().position(|(k, _)| *k == key) else { return false };
                 let Some(choice) = OPTIONS[at].1.iter().position(|o| *o == value) else { return false };
                 self.values[at].1 = choice;
@@ -181,6 +195,22 @@ impl Settings {
 
     pub fn dark_appearance(&self) -> bool {
         self.is("appearance", "dark")
+    }
+
+    /// The ground and the boxes the system is dressed in (`chosen()` in os/shell.js): the
+    /// owner's own steps, else, for a theme that is a field and in light appearance, the
+    /// field's; else none (the theme as it is).
+    pub fn chosen(&self) -> (Option<usize>, Option<usize>) {
+        let field = (!self.dark_appearance()).then(|| FIELD.iter().find(|(name, _, _)| *name == THEMES[self.theme].name)).flatten();
+        (self.ground.or_else(|| field.and_then(|f| step(f.1))), self.boxes.or_else(|| field.and_then(|f| step(f.2))))
+    }
+
+    /// Is the system dressed in a ground or boxes of the ramp (`data-colours` in os/shell.js):
+    /// steps the owner chose, or a field's. Ask this, not `ground`/`boxes` alone, where a part
+    /// changes with a chosen dress, so a field theme counts as one.
+    pub fn dressed(&self) -> bool {
+        let (ground, boxes) = self.chosen();
+        ground.is_some() || boxes.is_some()
     }
 
     /// The looks the handset can wear: those of the reference whose typeface is installed.
@@ -309,8 +339,9 @@ pub fn colours(theme: &Theme, dark_appearance: bool, lifted: bool, ground: Optio
     // the pressed step under dark ones
     b.key_quiet = if b_dark { tone(bd.pressed) } else { tone(bd.well) };
     // the search field (round 23, key-field in os/colours.js): a step off the boxes beside it,
-    // the well's step under dark boxes, the pressed step under light ones
-    b.key_field = if b_dark { tone(bd.well) } else { tone(bd.pressed) };
+    // the well's step under dark boxes, the pressed step under light ones; never the ground's
+    // own step (round 26)
+    b.key_field = tone(bd.field);
     b.recess = tone(bd.recess);
     b.level_soft = tone(bd.level_soft);
     b.level = tone(bd.level);
@@ -345,7 +376,8 @@ fn opposite(theme: &Theme, dark: bool, grey: bool) -> Roles {
 impl Look {
     pub fn of(settings: Settings) -> Self {
         let theme = &THEMES[settings.theme];
-        let (ground, boxes, dark) = colours(theme, settings.dark_appearance(), settings.is("depth", "lifted"), settings.ground, settings.boxes);
+        let (chosen_ground, chosen_boxes) = settings.chosen();
+        let (ground, boxes, dark) = colours(theme, settings.dark_appearance(), settings.is("depth", "lifted"), chosen_ground, chosen_boxes);
         let round = settings.is("corner", "round");
         let compact = settings.is("density", "compact");
         Self {
@@ -597,6 +629,14 @@ pub fn drop_preset(name: &str) {
     }
 }
 
+/// The look is one for the whole process: a test that wears one holds this meanwhile, so a
+/// test in another module does not change it under it.
+#[cfg(test)]
+pub(crate) fn hold_look() -> std::sync::MutexGuard<'static, ()> {
+    static LOOK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOOK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// For tests and tools: put a look in place without the shared settings.
 pub fn wear(settings: Settings) -> &'static Look {
     install(current().map_or(0, |(rev, _)| *rev), Look::of(settings))
@@ -730,6 +770,96 @@ mod tests {
         assert!(s.put("theme", "anthracite") && s.put("appearance", "dark") && s.put("depth", "lifted"));
         let look = Look::of(s);
         assert_eq!(look.ground.chassis, look.theme.dark.key_well);
+    }
+}
+
+#[cfg(test)]
+mod round26_tests {
+    use super::*;
+
+    fn hex(c: Color) -> u32 {
+        c & 0x00ff_ffff
+    }
+
+    #[test]
+    fn the_six_themes_of_round_25_are_gone_and_a_stored_one_falls_back_to_the_default() {
+        for gone in ["chart", "lagoon", "blueprint", "glacier", "blush", "phosphor"] {
+            let mut s = Settings::default();
+            assert!(!s.put("theme", gone), "{gone}");
+            assert_eq!(THEMES[s.theme].name, THEMES[Settings::default().theme].name);
+        }
+        for new in ["honey", "leaf", "et66", "lichen", "lilac", "mauve", "crate", "poster"] {
+            let s = settings_from(&[("theme", new)]);
+            assert_eq!(THEMES[s.theme].name, new);
+            assert_eq!(s.text("theme"), new);
+        }
+    }
+
+    #[test]
+    fn the_top_edge_is_glass_or_frost_and_round_24s_blur_reads_as_glass() {
+        let mut s = Settings::default();
+        assert_eq!(s.get("topEdge"), "glass");
+        assert!(s.put("topEdge", "frost") && s.is("topEdge", "frost"));
+        assert!(s.put("topEdge", "blur") && s.is("topEdge", "glass"));
+        assert!(!s.put("topEdge", "fog") && s.is("topEdge", "glass"));
+    }
+
+    #[test]
+    fn the_edge_has_two_rows_unless_three_are_chosen() {
+        let mut s = Settings::default();
+        assert_eq!(s.get("edgeRows"), "two");
+        assert!(s.put("edgeRows", "three") && s.is("edgeRows", "three"));
+        assert!(!s.put("edgeRows", "four") && s.is("edgeRows", "three"));
+        // the two others of round 25 are kept
+        assert!(s.put("mapStyle", "survey") && s.put("accentKey", "plain"));
+    }
+
+    #[test]
+    fn a_field_is_its_ramps_300_with_boxes_of_200_in_light_appearance() {
+        for (name, _, _) in FIELD {
+            let look = Look::of(settings_from(&[("theme", name)]));
+            let ramp = super::super::colours::Ramp::of(&look.theme.stone);
+            let at = |s: &str| ramp.colour(super::super::colours::place(RAMP.iter().position(|r| *r == s).unwrap()));
+            assert_eq!(hex(look.ground.chassis), hex(at("300")), "{name}");
+            assert_eq!(hex(look.boxes.key), hex(at("200")), "{name}");
+            // the same engine as a chosen pair: the print reads on both
+            let chosen = Look::of(settings_from(&[("theme", name), ("ground", "300"), ("box", "200")]));
+            assert_eq!((look.ground.ink_1, look.boxes.ink_1, look.boxes.key_field), (chosen.ground.ink_1, chosen.boxes.ink_1, chosen.boxes.key_field));
+            // the search field is never the ground's own tone (os/colours.js, round 26)
+            assert_ne!(hex(look.boxes.key_field), hex(look.ground.chassis), "{name}");
+            // an owner's own steps override it
+            let own = Look::of(settings_from(&[("theme", name), ("ground", "100"), ("box", "0")]));
+            assert_eq!(hex(own.ground.chassis), hex(at("100")));
+            // in dark appearance it is the theme as it is
+            let dark = Look::of(settings_from(&[("theme", name), ("appearance", "dark")]));
+            assert!(dark.dark && dark.ground.chassis == dark.theme.dark.chassis);
+        }
+        // a theme that is not a field keeps its own ground
+        let honey = Look::of(settings_from(&[("theme", "honey")]));
+        assert_eq!(honey.ground.chassis, honey.theme.light.chassis);
+        assert_eq!(settings_from(&[("theme", "honey")]).chosen(), (None, None));
+        // a field counts as a chosen dress (`data-colours`), in light appearance only; an
+        // owner's own steps always do
+        assert!(settings_from(&[("theme", "lichen")]).dressed());
+        assert!(!settings_from(&[("theme", "lichen"), ("appearance", "dark")]).dressed());
+        assert!(!settings_from(&[("theme", "honey")]).dressed());
+        assert!(settings_from(&[("theme", "honey"), ("box", "100")]).dressed());
+        // a chosen ground alone keeps the field's boxes (chosen() in os/shell.js, key by key)
+        assert_eq!(settings_from(&[("theme", "mauve"), ("ground", "400")]).chosen(), (step("400"), step("200")));
+    }
+
+    #[test]
+    fn a_search_field_one_step_off_light_boxes_takes_the_other_side_when_that_step_is_the_ground() {
+        // ivory, ground 100 and boxes 50: the pressed step under light boxes is 100, the
+        // ground's own, so the field is the step on the box's other side (0)
+        let theme = THEMES.iter().find(|t| t.name == "ivory").unwrap();
+        let at = |s: &str| RAMP.iter().position(|r| *r == s);
+        let (ground, boxes, _) = colours(theme, false, false, at("100"), at("50"));
+        assert_ne!(boxes.key_field, ground.chassis);
+        assert_eq!(hex(boxes.key_field), hex(colours(theme, false, false, None, at("0")).1.key));
+        // where the pressed step is not the ground's, it is the pressed step, as before
+        let (_, boxes, _) = colours(theme, false, false, at("300"), at("100"));
+        assert_eq!(boxes.key_field, boxes.key_pressed);
     }
 }
 

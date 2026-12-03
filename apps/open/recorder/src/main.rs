@@ -3,6 +3,7 @@
 mod audio;
 mod kit;
 mod library;
+mod motion;
 use audio::{Capture, Player, Update};
 use kit::{Item, Kit, Part, Size, H, W};
 use library::{day, short, Clip, Library, COLUMNS, RATE};
@@ -16,8 +17,8 @@ use violet::{
     faceplate::{
         self as fp,
         parts::{self, Row, Tone, Trail, FULL},
-        spring::Motion,
-        tokens::{gesture, layout, press, size, space, spring},
+        spring::Glide,
+        tokens::{gesture, layout, press, size, space},
     },
     keyboard::{Key, Keyboard},
     Canvas, Fonts, Rect, Screen,
@@ -157,6 +158,14 @@ struct Recorder {
     swiped: Option<Rect>,
     pressed: Option<Hit>,
     down: Option<Down>,
+    /// The sheet on the screen: the one asked for (`sheet`), or one on its way down.
+    drawn: Sheet,
+    /// How far the drawn sheet stands under its place, and the menu's scale and fade (round 27:
+    /// they come and go on the glide).
+    rise: motion::Rise,
+    pop: motion::Pop,
+    /// The menu is drawn here at rest while it scales, then put on the screen.
+    scratch: std::cell::RefCell<Option<Canvas>>,
 }
 
 /// What the microphone hears now, 0 to 1: its peak while a recording runs, nothing while it
@@ -186,11 +195,18 @@ struct Stage {
     overview: Option<f32>,
 }
 
+/// Where the heading of a page stands (it has no title): 16 under the bar of 48 that holds
+/// the back key (recorder-detail measures 100). A page's title stands higher since round 25
+/// (`parts::title_top(true)`), the heading of a recording does not.
+fn page_top() -> f32 {
+    parts::title_top(false) + size::CONTROL_MD
+}
+
 /// The waveform is four and a half modules high where there is room, never under two, and
 /// stands with the time in the middle of what the heading and the deck leave free.
 fn stage(page: bool, deck_rows: usize, trimming: bool) -> Stage {
     let u = kit::module();
-    let top = parts::title_top(page) + 2. * fp::t().readout_sm.line + layout::STACK_MD;
+    let top = if page { page_top() } else { parts::title_top(false) } + 2. * fp::t().readout_sm.line + layout::STACK_MD;
     let bottom = kit::deck_top(deck_rows) - layout::SEAM - layout::STACK_LG;
     let trim = if trimming { layout::STACK_MD + size::CONTROL_MD + layout::STACK_SM + fp::t().data.line } else { 0. };
     let rest = layout::STACK_MD + fp::t().readout_lg.line + trim;
@@ -228,8 +244,11 @@ fn wave(cv: &mut Canvas, k: &Kit, levels: &[f32], t: f32, y: f32, height: f32) {
             cv.fill(Rect::new((dev(x) - r) as i32, (top + r).round() as i32, (dev(x) + r) as i32, (foot - r).round() as i32), tone);
         }
     }
-    // the time scale lies under the sound, on the line the playhead stands on
-    cv.fill(fp::bounds(0., y + base, W, size::STROKE_HAIR), kit::stack(g.chassis, &[g.line]));
+    // the time scale lies under the sound, on the line the playhead stands on; and the same
+    // line lies over it (round 27, "the recorder app misses a top line": the sound lies between two)
+    let line = kit::stack(g.chassis, &[g.line]);
+    cv.fill(fp::bounds(0., y + base, W, size::STROKE_HAIR), line);
+    cv.fill(fp::bounds(0., y, W, size::STROKE_HAIR), line);
     let fine = fp::Style { tracking_em: 0., ..fp::t().fine };
     let from = (((t - cx / PIXELS_A_SECOND) * 2.).floor() / 2.).max(0.);
     let mut half_seconds = (from * 2.) as i32;
@@ -305,6 +324,10 @@ impl Recorder {
             swiped: None,
             pressed: None,
             down: None,
+            drawn: Sheet::None,
+            rise: Default::default(),
+            pop: Default::default(),
+            scratch: Default::default(),
         }
     }
 
@@ -556,13 +579,14 @@ impl Recorder {
         let words = (self.page == Page::Library && self.searching() && self.shown().is_empty()).then(|| self.search.trim().to_string());
         self.offer.track(words.as_deref());
         changed |= self.offer.playing();
+        changed |= self.settle(Instant::now());
         changed
     }
 
     /// How long the screen may rest before something on it moves by itself.
     fn rest(&self) -> Option<Duration> {
         let recording = self.capture.is_some() || self.stand_in.as_ref().is_some_and(|s| !self.paused && s.limit.is_none_or(|l| s.given < l));
-        if self.swipe.animating() || self.scroll.moving() || self.keyboard.moving() || self.offer.playing() {
+        if self.swipe.animating() || self.scroll.moving() || self.keyboard.moving() || self.offer.playing() || self.rise.moving() || self.pop.moving() {
             return Some(violet::frame::due());
         }
         let mut wait = if recording || self.player.is_some() { Some(Duration::from_millis(if self.player.is_some() { 33 } else { 50 })) } else { None };
@@ -583,7 +607,7 @@ impl Recorder {
     /// The window the list scrolls in: under the pinned head, over the deck.
     fn window(&self) -> (f32, f32) {
         if self.page == Page::Deleted {
-            return (parts::title_top(true) + 2. * fp::t().readout_sm.line + layout::STACK_MD, kit::deck_top(1) - layout::SEAM);
+            return (page_top() + 2. * fp::t().readout_sm.line + layout::STACK_MD, kit::deck_top(1) - layout::SEAM);
         }
         (parts::head_foot(false, size::CONTROL_MD), self.deck_row() - layout::SEAM)
     }
@@ -648,13 +672,23 @@ impl Recorder {
     }
 
     fn menu_frame(&self, k: &Kit) -> (f32, f32, f32, f32) {
+        kit::menu_frame(&k.f, &Self::menu_items(), self.more_frame())
+    }
+
+    /// The key the menu opens at (the deck's fourth column).
+    fn more_frame(&self) -> (f32, f32, f32, f32) {
         let (x, w) = kit::columns(3, 1);
-        kit::menu_frame(&k.f, &Self::menu_items(), (x, kit::deck_top(1), w, Size::Key.height()))
+        (x, kit::deck_top(1), w, Size::Key.height())
     }
 
     fn sheet_parts(&self) -> Vec<Part> {
+        self.parts_of(self.sheet)
+    }
+
+    /// The parts of `sheet` (the one asked for, or one on its way down).
+    fn parts_of(&self, sheet: Sheet) -> Vec<Part> {
         let key = |word, tone| Part::Key { word, tone };
-        match self.sheet {
+        match sheet {
             Sheet::Options => {
                 let r = &self.book.clips[self.index];
                 let switch = |on: bool| Trail::Switch(if on { 1. } else { 0. });
@@ -690,8 +724,71 @@ impl Recorder {
 
     /// Where a sheet's stack ends: over the bottom edge, or over the keyboard it rides on.
     fn sheet_foot(&self) -> f32 {
-        let edge = if self.sheet == Sheet::Rename { violet::keyboard::TOP as f32 / fp::SCALE } else { H };
+        Self::foot_of(self.sheet)
+    }
+
+    fn foot_of(sheet: Sheet) -> f32 {
+        let edge = if sheet == Sheet::Rename { violet::keyboard::TOP as f32 / fp::SCALE } else { H };
         edge - layout::MARGIN.max(fp::tokens::device::HANDSET.safe_bottom)
+    }
+
+    /// Bring what is drawn of the sheets and the menu to what is asked for (round 27: a sheet
+    /// rises from the bottom edge and goes back down on the glide, a menu scales and fades in
+    /// and out). True while something of it moves or what is drawn changed.
+    fn settle(&mut self, now: Instant) -> bool {
+        let is_sheet = |s: Sheet| !matches!(s, Sheet::None | Sheet::More);
+        let before = self.drawn;
+        self.pop.turn(self.sheet == Sheet::More, now);
+        self.pop.advance(now);
+        if is_sheet(self.sheet) {
+            if self.drawn != self.sheet && is_sheet(self.drawn) && self.rise.opening() {
+                // one sheet in the place of another: the new one stands where the old one was
+                self.drawn = self.sheet;
+            } else if self.drawn != self.sheet || !self.rise.opening() {
+                self.drawn = self.sheet;
+                self.rise.open(now);
+            }
+        } else if is_sheet(self.drawn) {
+            if self.rise.opening() {
+                self.rise.close(now);
+            }
+            if self.rise.gone() {
+                self.drawn = Sheet::None;
+            }
+        }
+        self.rise.advance(now);
+        if is_sheet(self.drawn) && self.rise.gone() {
+            self.drawn = Sheet::None;
+        }
+        self.drawn != before || self.rise.moving() || self.pop.moving()
+    }
+
+    /// The menu as it stands in its movement: at rest drawn as it is; scaling, drawn at rest
+    /// into the scratch screen and put on the screen round the corner nearest its key.
+    fn draw_menu(&self, cv: &mut Canvas, k: &Kit, scale: f32, alpha: f32) {
+        let pressed = match self.pressed {
+            Some(Hit::Item(i)) if self.sheet == Sheet::More => Some(i),
+            _ => None,
+        };
+        let frame = self.menu_frame(k);
+        if scale >= 0.999 && alpha >= 0.999 {
+            kit::menu(cv, &k.f, &Self::menu_items(), frame, pressed);
+            return;
+        }
+        let mut scratch = self.scratch.borrow_mut();
+        let s = scratch.get_or_insert_with(|| Canvas::new(cv.w, cv.h));
+        if (s.w, s.h) != (cv.w, cv.h) {
+            *s = Canvas::new(cv.w, cv.h);
+        }
+        let (x, y, w, h) = frame;
+        let plate = fp::bounds(x, y, w, h);
+        s.fill(plate, fp::b().strong);
+        kit::menu(s, &k.f, &Self::menu_items(), frame, pressed);
+        // the corner nearest the key (`openAt`: --_ox, --_oy)
+        let (ax, ay, _, ah) = self.more_frame();
+        let ox = if (x - ax).abs() < 0.5 { x } else { x + w };
+        let oy = if y >= ay + ah { y } else { y + h };
+        motion::scaled(cv, s, plate, fp::look().corner.tile * fp::SCALE, (ox * fp::SCALE, oy * fp::SCALE), scale, alpha);
     }
 
     // ------------------------------------------------------------ drawing
@@ -704,23 +801,22 @@ impl Recorder {
             Page::Live => self.draw_live(cv, k),
             Page::Detail => self.draw_detail(cv, k),
         }
-        match self.sheet {
-            Sheet::None => {}
-            Sheet::More => {
-                let pressed = match self.pressed {
-                    Some(Hit::Item(i)) => Some(i),
-                    _ => None,
-                };
-                kit::menu(cv, &k.f, &Self::menu_items(), self.menu_frame(k), pressed)
-            }
-            _ => {
-                kit::scrim(cv, 1.);
-                let pressed = match self.pressed {
-                    Some(Hit::Part(i)) => Some(i),
-                    _ => None,
-                };
-                kit::sheet(cv, k, &self.sheet_parts(), self.sheet_foot(), pressed, self.sheet != Sheet::Erase);
-            }
+        // the menu and the sheet where their movement has them (round 27)
+        if let Some((scale, alpha)) = self.pop.frame(Instant::now()) {
+            self.draw_menu(cv, k, scale, alpha);
+        }
+        if !matches!(self.drawn, Sheet::None | Sheet::More) {
+            let share = self.rise.value().clamp(0., 1.);
+            // the scrim clears with the sheet's place, not on a timer
+            kit::scrim(cv, 1. - share);
+            let pressed = match self.pressed {
+                Some(Hit::Part(i)) if self.drawn == self.sheet => Some(i),
+                _ => None,
+            };
+            let (list, foot) = (self.parts_of(self.drawn), Self::foot_of(self.drawn));
+            // its way: from its place to under the bottom edge, its grab line included
+            let top = kit::sheet_tops(&k.f, &list, foot).first().copied().unwrap_or(foot) - 2. * space::S4;
+            kit::sheet(cv, k, &list, foot + share * (H - top), pressed, self.drawn != Sheet::Erase);
         }
         if self.sheet == Sheet::Rename || ((self.typing || self.keyboard.moving()) && self.page == Page::Library) {
             self.keyboard.draw(cv, fonts)
@@ -774,16 +870,16 @@ impl Recorder {
             kit::round_corners(cv, row);
         }
         cv.set_clip(clip);
-        parts::scroll_window(cv, layout::MARGIN, top, FULL, bottom - top, self.scroll.offset());
+        parts::round_window(cv, layout::MARGIN, top, FULL, bottom - top);
         let ((y, h), held) = (self.record_frame(), self.pressed == Some(Hit::Record));
-        let (fill, ink) = parts::key_tones(Tone::Accent, held);
-        kit::key_in(cv, f, layout::MARGIN, y, FULL, h, Size::Key, word("Record"), Some("record"), fill, ink, held);
+        // the accent key: lit from its corner and grained (round 25, `parts::key_plate`)
+        kit::key_toned(cv, f, layout::MARGIN, y, FULL, h, Size::Key, word("Record"), Some("record"), Tone::Accent, held);
     }
 
     fn draw_deleted(&self, cv: &mut Canvas, k: &Kit) {
         let f = &k.f;
         parts::back(cv, self.pressed == Some(Hit::Back));
-        kit::heading(cv, f, "Recently deleted", "kept until you clear them", parts::title_top(true));
+        kit::heading(cv, f, "Recently deleted", "kept until you clear them", page_top());
         let (top, bottom) = self.window();
         let rows = self.deleted_rows();
         let clip = cv.clip();
@@ -801,7 +897,7 @@ impl Recorder {
             }
         }
         cv.set_clip(clip);
-        parts::scroll_window(cv, layout::MARGIN, top, FULL, bottom - top, self.scroll.offset());
+        parts::round_window(cv, layout::MARGIN, top, FULL, bottom - top);
         let y = kit::deck_top(1);
         if rows.is_empty() {
             // nothing to delete: the key lies in the recess and cannot be pressed
@@ -847,7 +943,7 @@ impl Recorder {
         let r = &self.book.clips[self.index];
         let t = self.position as f32 / RATE as f32;
         parts::back(cv, self.pressed == Some(Hit::Back));
-        kit::heading(cv, f, &r.title, &format!("{} · {}", day(r.created), short(r.duration())), parts::title_top(true));
+        kit::heading(cv, f, &r.title, &format!("{} · {}", day(r.created), short(r.duration())), page_top());
         let stage = self.stage();
         wave(cv, k, &self.levels, t, stage.wave, stage.height);
         self.clock(cv, k, self.position, stage.clock);
@@ -1416,8 +1512,10 @@ fn main() {
     // a page is drawn here first, so that it can arrive over the one before it (os/pane.js)
     let mut page = Canvas::new(cv.w, cv.h);
     let mut shown = app.page;
-    let mut arriving: Option<(Vec<u32>, Motion, bool, bool)> = None;
+    let mut arriving: Option<(Vec<u32>, Glide, bool, bool)> = None;
     let mut dirty = true;
+    // where the live grain of the accent key stood when the page was last drawn (round 25)
+    let mut grain = parts::grain_step();
     println!("recorder: ready");
     loop {
         dirty |= app.tick();
@@ -1427,21 +1525,28 @@ fn main() {
             }
             dirty = true;
         }
+        // the Record key (the recordings' page) is drawn again when the live grain has stepped on
+        if app.active && app.page == Page::Library && parts::grain_step() != grain {
+            grain = parts::grain_step();
+            dirty = true;
+        }
         if app.active && (dirty || arriving.is_some()) {
             if app.page != shown {
                 // going deeper arrives from the right, a task from the bottom; leaving retraces it
                 let from_right = !(app.page == Page::Live || shown == Page::Live);
                 let opening = shown == Page::Library;
                 let far = if from_right { cv.w } else { cv.h } as f32;
-                let mut pos = Motion::at(if opening { far } else { 0. });
-                pos.to(if opening { 0. } else { far }, 0.);
+                // round 27: one movement for all that opens and closes, x(t) = 1 − e^(−t/tau),
+                // tau 0.085 s opening and 0.07 closing, never past its place
+                let mut pos = Glide::at(if opening { far } else { 0. });
+                pos.to(if opening { 0. } else { far }, opening, 0., Instant::now());
                 arriving = Some((cv.px.to_vec(), pos, from_right, opening));
                 shown = app.page;
             }
             app.draw(&mut page, &k, &fonts);
             match &mut arriving {
                 Some((shot, pos, from_right, opening)) => {
-                    pos.advance(Instant::now(), &spring::SHEET, 0.5);
+                    pos.advance(Instant::now());
                     if *opening {
                         kit::slide(&mut cv, shot, &page.px, pos.value.round() as i32, *from_right)
                     } else {
@@ -1458,6 +1563,11 @@ fn main() {
             dirty = false
         }
         let wait = if arriving.is_some() { Some(violet::frame::due()) } else { app.rest() };
+        // while in front, the live grain of the accent key steps on the clock, eight times a second
+        let wait = match (wait, parts::grain_wait().filter(|_| app.active && app.page == Page::Library)) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         let event = match wait {
             Some(wait) => match input.recv_timeout(wait) {
                 Ok(e) => e,
@@ -1552,6 +1662,56 @@ mod tests {
         // trimming takes room: the waveform gives way, but never under two modules
         let trim = stage(true, 2, true);
         assert!(trim.height >= 162. && trim.height < 364.5 && trim.overview.is_some());
+    }
+
+    #[test]
+    fn the_sound_lies_between_two_lines() {
+        // round 27: the hairline under the sound (the time scale's) and the same one over it
+        let (_app, k) = (app(), Kit::load());
+        let mut cv = Canvas::new(violet::W, violet::H);
+        cv.fill(cv.bounds(), fp::g().chassis);
+        let st = stage(false, 1, false);
+        wave(&mut cv, &k, &[], 0., st.wave, st.height);
+        let line = kit::stack(fp::g().chassis, &[fp::g().line]);
+        let top = fp::px((st.wave * fp::SCALE).floor() / fp::SCALE);
+        // away from the playhead, at the left
+        assert_eq!(cv.get(20, top), line, "the line over the sound");
+        assert_ne!(cv.get(20, top + 4), line);
+    }
+
+    #[test]
+    fn a_sheet_and_the_menu_come_and_go_on_the_glide() {
+        // round 27: a sheet rises from the bottom edge and goes back down; it stays on the
+        // screen until it is gone. The menu scales and fades in and out.
+        let mut a = app();
+        let t0 = Instant::now();
+        let later = |ms: u64| t0 + Duration::from_millis(ms);
+        a.sheet = Sheet::Erase;
+        a.settle(t0);
+        assert_eq!(a.drawn, Sheet::Erase);
+        assert!(a.rise.moving() && a.rise.value() > 0.99, "it starts under the edge");
+        a.settle(later(85));
+        assert!((a.rise.value() - (-1f32).exp()).abs() < 0.02, "63 % of the way after tau: {}", a.rise.value());
+        assert!(!a.settle(later(2000)) && a.rise.value() == 0.0, "at rest at its place");
+        a.sheet = Sheet::None;
+        assert!(a.settle(later(2000)));
+        assert_eq!(a.drawn, Sheet::Erase, "going down it is still drawn");
+        a.settle(later(2070));
+        assert!((a.rise.value() - (1. - (-1f32).exp())).abs() < 0.02, "closing, tau 0.07: {}", a.rise.value());
+        a.settle(later(4000));
+        assert_eq!(a.drawn, Sheet::None, "gone");
+        // the menu
+        a.sheet = Sheet::More;
+        a.settle(later(4000));
+        let (scale, alpha) = a.pop.frame(later(4000)).unwrap();
+        assert!(scale < 0.93 && alpha < 0.01, "it opens small and clear");
+        a.settle(later(6000));
+        assert_eq!(a.pop.frame(later(6000)), Some((1.0, 1.0)));
+        assert_eq!(a.drawn, Sheet::None, "a menu is not a sheet");
+        a.sheet = Sheet::None;
+        a.settle(later(6000));
+        a.settle(later(8000));
+        assert_eq!(a.pop.frame(later(8000)), None);
     }
 
     #[test]

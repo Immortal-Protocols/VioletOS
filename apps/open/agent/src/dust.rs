@@ -25,6 +25,8 @@ pub const FIRST_POINTS: usize = 640;
 /// Points of the ring where the answer will stand while it thinks (agent.js `wait`): 300, so
 /// 1,020 grains, 48 across.
 pub const PENDING_POINTS: usize = 300;
+/// Points of the ring in the plate while the phone pairs (handset.js `pairing`: 640, 96 across).
+pub const PAIRING_POINTS: usize = 640;
 /// How many grains a point makes (orb.js: `points * 3.4`).
 const GRAINS: f32 = 3.4;
 /// The ring's radius, of the side (orb.js `side * 0.33`).

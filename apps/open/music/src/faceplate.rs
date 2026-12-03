@@ -151,7 +151,6 @@ enum Drag {
 struct Down {
     x: f32,
     y: f32,
-    scroll: f32,
     drag: Drag,
     moved: bool,
     last: (f32, f32, Instant),
@@ -296,11 +295,14 @@ pub struct Music {
     /// Where the lists under the screen in view stood when it was opened over them: going
     /// back finds each where it was left.
     kept: Vec<f32>,
+    /// The speed (logical px a second, downward) of the hand that threw the player shut: the
+    /// glide it leaves on begins at that speed (round 27, `glide`).
+    thrown: f32,
 }
 
 impl Music {
     pub fn new() -> Self {
-        Self { native: true, patterns: Vec::new(), k: Kit::load(), scroll: fp::scroll::Scroller::new(1.0, 0.0), stamp: 0, offer: Default::default(), pressed: None, down: None, swing: Motion::at(0.), leaving: None, began: Instant::now(), search: String::new(), typing: false, keys: Keyboard::with_action("search"), on_keys: false, stale: false, kept: Vec::new() }
+        Self { native: true, patterns: Vec::new(), k: Kit::load(), scroll: fp::scroll::Scroller::new(1.0, 0.0), stamp: 0, offer: Default::default(), pressed: None, down: None, swing: Motion::at(0.), leaving: None, began: Instant::now(), search: String::new(), typing: false, keys: Keyboard::with_action("search"), on_keys: false, stale: false, kept: Vec::new(), thrown: 0. }
     }
 
     /// A screen comes into view: its list starts at its top and nothing is held.
@@ -372,6 +374,11 @@ impl Music {
     /// Has the keyboard changed what the screen shows since this was last asked.
     pub fn stale(&mut self) -> bool {
         std::mem::take(&mut self.stale)
+    }
+
+    /// The speed of the hand that threw the player shut, once (0 when a key closed it).
+    pub fn take_thrown(&mut self) -> f32 {
+        std::mem::take(&mut self.thrown)
     }
 
     /// How long the keyboard can wait before it wants its time (delete repeats while held).
@@ -497,7 +504,10 @@ impl Music {
     fn most_scroll(&self, s: &Scene) -> f32 {
         let (_, _, (top, bottom)) = self.list_frame(s);
         let height = if rows_page(s.view) { s.filtered.len() as f32 * (row_height() + layout::SEAM) - layout::SEAM } else { self.shelf(s).height };
-        (height + space::S24 - (bottom - top)).max(0.)
+        // under the last tile or row: the list's own 24 (`.mu-genres`, `.mu-shelf`, `.mu-tracks`)
+        // and the display zone's 24 (`fp-display`: bottom padding stack-lg); music-genres-end
+        // measures the last row's foot 48 over the window's
+        (height + space::S24 + layout::STACK_LG - (bottom - top)).max(0.)
     }
 
     fn hit(&self, s: &Scene, x: f32, y: f32) -> Option<Hit> {
@@ -604,7 +614,7 @@ impl Music {
                 if drag == Drag::Grille && self.leaving.is_none() {
                     self.swing.set(self.swing.value);
                 }
-                self.down = Some(Down { x, y, scroll: self.scroll.offset(), drag, moved: caught, last: (x, y, now), speed: (0., 0.) });
+                self.down = Some(Down { x, y, drag, moved: caught, last: (x, y, now), speed: (0., 0.) });
                 if drag == Drag::Volume {
                     asked.push(Action::Volume(Self::volume_at(x)));
                 }
@@ -693,6 +703,7 @@ impl Music {
                         }
                         Drag::Handle => {
                             if y - down.y + project(vy, gesture::DECELERATION_FAST) > H * gesture::DISMISS_FRACTION {
+                                self.thrown = vy.max(0.);
                                 asked.push(Action::ClosePlayer);
                             }
                         }
@@ -863,19 +874,19 @@ impl Music {
             }
         }
         cv.set_clip(clip);
-        parts::scroll_window(cv, layout::MARGIN, top, FULL, bottom - top, self.scroll.offset());
+        parts::round_window(cv, layout::MARGIN, top, FULL, bottom - top);
         if let Some(y) = mini {
             self.mini(cv, s, y)
         }
         let held = self.pressed == Some(Hit::Generate);
-        let (fill, ink) = parts::key_tones(Tone::Accent, held);
         let (key_top, key_h, size) = self.key_box(s);
         let word = if genre.is_some() { "Generate a tape" } else { "Generate" };
-        kit::key_in(cv, &self.k.f, layout::MARGIN, key_top, FULL, key_h, size, word, Some("plus"), fill, ink, held);
+        // the accent key: lit from its corner and grained (round 25, `parts::key_plate`)
+        kit::key_toned(cv, &self.k.f, layout::MARGIN, key_top, FULL, key_h, size, word, Some("plus"), Tone::Accent, held);
     }
 
     /// A genre: Home's own square half tile (`fp-app span="2" rows="2" wrap`). Its name at
-    /// the top left (heading, two lines if it needs them), its mark at the bottom left (48),
+    /// the top left (heading, two lines if it needs them), its mark at the bottom left (85),
     /// a lamp at the top right when what plays is in it. Nothing else: no count.
     #[allow(clippy::too_many_arguments)]
     fn genre_tile(&self, cv: &mut Canvas, s: &Scene, name: &str, index: usize, x: f32, y: f32, w: f32, h: f32, held: bool) {
@@ -898,7 +909,9 @@ impl Music {
             let line = if i == 1 && lines.len() > 2 { f.fit(style, &lines[1..].join(" "), room) } else { f.fit(style, line, room) };
             f.label(cv, style, &line, x + layout::PAD_LG, y + layout::PAD_LG + i as f32 * style.line, ink);
         }
-        crate::marks::draw(cv, index, x + layout::PAD_LG, y + h - layout::PAD_LG - space::S48, space::S48, ink);
+        // round 27: wonderdawg's drawing in dots of ten sizes, a module and 4 across (85: pitch 1.77)
+        let side = kit::module() + space::S4;
+        crate::marks::draw(cv, index, x + layout::PAD_LG, y + h - layout::PAD_LG - side, side, ink);
     }
 
     /// A mixtape: a tile like the ones on Home. Its name at the top, the picture its music
@@ -957,7 +970,7 @@ impl Music {
             self.k.f.label_end(cv, data, &length, right, y + (h - data.line) / 2., bx.ink_2);
         }
         cv.set_clip(clip);
-        parts::scroll_window(cv, layout::MARGIN, top, FULL, bottom - top, self.scroll.offset());
+        parts::round_window(cv, layout::MARGIN, top, FULL, bottom - top);
         if let Some(y) = mini {
             self.mini(cv, s, y)
         }
@@ -1120,6 +1133,7 @@ mod tests {
     /// handoff/screens/music-genres.json (Round 23), music-tape.json, music-mini.json, music-player.json.
     #[test]
     fn the_screens_measure_as_the_reference_s() {
+        let _look = crate::kit::tests::wearing();
         wear(settings_from(&[]));
         let tracks = library();
         let (first, tape) = (View::Stations, View::Playlist(PlaylistKind::Tape("Lo-Fi Hip-Hop".into(), "Field tape".into())));
@@ -1133,12 +1147,16 @@ mod tests {
         assert_eq!(shelf.items.len(), 18);
         assert_eq!(&shelf.items[..3], &[(Item::Genre(0), 12., 0., 166., 166.), (Item::Genre(1), 182., 0., 166., 166.), (Item::Genre(2), 12., 170., 166., 166.)]);
         assert_eq!((shelf.genres[8], shelf.genres[17], shelf.height), ("Lo-Fi Hip-Hop", "Cinematic Hip-Hop", 9. * 170. - 4.));
-        // a genre's screen: its title on the page, its mixtapes, the key one module high
-        assert_eq!(face.list_frame(&scene(&genre, &tracks, &[], None)), (707., None, (154., 703.)));
+        // scrolled to its end the last row's foot stands 48 over the window's (24 of the list,
+        // 24 of the display zone): music-genres-end measures it at 655 with the window to 703
+        assert_eq!(face.most_scroll(&scene(&first, &tracks, &[], None)), 9. * 170. - 4. + 48. - (703. - 162.));
+        // a genre's screen: its title on the page, its mixtapes, the key one module high (the
+        // title's line at 92 under the back key since round 25: music-tape measures the list at 146)
+        assert_eq!(face.list_frame(&scene(&genre, &tracks, &[], None)), (707., None, (146., 703.)));
         assert_eq!(face.shelf(&scene(&genre, &tracks, &[], None)).items, [(Item::Tape(2), 12., 0., 336., 144.)]);
-        assert_eq!(face.list_frame(&scene(&tape, &tracks, &[0, 1, 2, 3], None)), (724., None, (154., 720.)));
+        assert_eq!(face.list_frame(&scene(&tape, &tracks, &[0, 1, 2, 3], None)), (724., None, (146., 720.)));
         // with something playing the mini player stands over the key, one seam apart
-        assert_eq!(face.list_frame(&scene(&tape, &tracks, &[0, 1, 2, 3], Some(&tracks[2]))), (724., Some(656.), (154., 652.)));
+        assert_eq!(face.list_frame(&scene(&tape, &tracks, &[0, 1, 2, 3], Some(&tracks[2]))), (724., Some(656.), (146., 652.)));
         // the keyboard up: the first screen's key rides on it and is a control high (round 17)
         face.set_typing(true);
         // (it starts from under the edge: nothing has moved yet)
@@ -1156,6 +1174,7 @@ mod tests {
 
     #[test]
     fn a_touch_asks_for_what_is_under_it() {
+        let _look = crate::kit::tests::wearing();
         wear(settings_from(&[]));
         let tracks = library();
         let mut face = Music::new();

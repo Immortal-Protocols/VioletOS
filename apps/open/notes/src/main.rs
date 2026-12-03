@@ -8,9 +8,9 @@ use std::{fs, io};
 use violet::faceplate::{
     self as fp,
     parts::{self, Tone, FULL, H, TOP, W},
-    spring::{project, rubberband, Motion},
+    spring::{project, rubberband, Glide},
     swipe::SwipeRow,
-    tokens::{self, gesture, layout, size, space, spring, Spring},
+    tokens::{self, gesture, layout, size, space},
     Style, Typography,
 };
 use violet::{
@@ -165,7 +165,8 @@ fn frame(up: f32, high: f32) -> Frame {
 
 /// One note: where the day it was made and its text begin, and where the text ends.
 fn page(up: f32) -> (f32, f32, f32) {
-    let day = parts::title_top(true);
+    // (a page without a title: 16 under the bar that holds the back key; notes-note measures 100)
+    let day = parts::page_top();
     let text = day + fp::t().fine.line + layout::STACK_MD;
     (day, text, H - keyboard_height(up) - foot_room(up) - layout::STACK_LG)
 }
@@ -279,8 +280,9 @@ enum Said {
 struct Notice {
     said: Said,
     since: Instant,
-    /// How far it has dropped in: 0 above the screen, 1 in its place.
-    drop: Motion,
+    /// How far it has dropped in: 0 above the screen, 1 in its place (on the glide of round
+    /// 27, as everything that opens and closes).
+    drop: Glide,
     leaving: bool,
 }
 
@@ -314,12 +316,12 @@ enum Way {
     Out,
 }
 
-/// A note on its way in from the right, or out to it (os/pane.js).
+/// A note on its way in from the right, or out to it (os/pane.js), on the one movement of
+/// round 27 (`spring::Glide`): opening in, closing out, a throw shortening it.
 struct Pane {
     shot: Canvas,
     /// How far it is from its place, in logical pixels: 0 in, the screen's width out.
-    at: Motion,
-    spring: Spring,
+    at: Glide,
     way: Way,
     /// The finger holds it.
     held: bool,
@@ -412,8 +414,8 @@ impl Notes {
     fn aim_key(&mut self) {}
 
     fn say(&mut self, said: Said) {
-        let mut drop = Motion::at(0.0);
-        drop.to(1.0, 0.0);
+        let mut drop = Glide::at(0.0);
+        drop.to(1.0, true, 0.0, Instant::now());
         self.notice = Some(Notice { said, since: Instant::now(), drop, leaving: false });
     }
 
@@ -583,12 +585,12 @@ impl Notes {
                 }
             }
         }
-        // what scrolls is cut round where the window cuts it, and soft at its top once it has
-        // been scrolled
+        // what scrolls is cut round where the window cuts it, and by nothing else (round 27:
+        // no blurred edge inside an application)
         let half = (foot - top) / 2.0;
         if self.scroll > 0.0 {
             cv.set_clip(clip.intersect(fp::bounds(layout::MARGIN, top, FULL, half)));
-            parts::scroll_window(cv, layout::MARGIN, top, FULL, foot - top, self.scroll);
+            parts::round_window(cv, layout::MARGIN, top, FULL, foot - top);
         }
         if y - layout::SEAM > foot {
             cv.set_clip(clip.intersect(fp::bounds(layout::MARGIN, top + half, FULL, foot - top - half)));
@@ -768,9 +770,9 @@ impl Notes {
         self.keys = Keyboard::with_action("return");
         self.relay();
         let shot = self.shot(i, false);
-        let mut at = Motion::at(W);
-        at.to(0.0, 0.0);
-        self.pane = Some(Pane { shot, at, spring: fp::interactions::push::SPRING, way: Way::In, held: false, trail: Vec::new() });
+        let mut at = Glide::at(W);
+        at.to(0.0, true, 0.0, Instant::now());
+        self.pane = Some(Pane { shot, at, way: Way::In, held: false, trail: Vec::new() });
     }
 
     fn write_new(&mut self) {
@@ -786,12 +788,11 @@ impl Notes {
         let Page::Edit(i) = self.page else { return };
         let mut pane = self.pane.take().unwrap_or_else(|| {
             let shot = self.shot(i, self.typing);
-            Pane { shot, at: Motion::at(0.0), spring: fp::interactions::push::SPRING, way: Way::Out, held: false, trail: Vec::new() }
+            Pane { shot, at: Glide::at(0.0), way: Way::Out, held: false, trail: Vec::new() }
         });
         pane.way = Way::Out;
         pane.held = false;
-        pane.spring = if velocity.abs() > fp::interactions::push::FLICK { fp::interactions::push::THROWN } else { fp::interactions::push::SPRING };
-        pane.at.to(W, velocity);
+        pane.at.to(W, false, velocity, Instant::now());
         if self.book.notes[i].2.trim().is_empty() {
             self.book.notes.remove(i);
         }
@@ -836,7 +837,7 @@ impl Notes {
         }
         let mut landed = None;
         if let Some(pane) = self.pane.as_mut().filter(|p| !p.held) {
-            pane.at.advance(now, &pane.spring, 0.5);
+            pane.at.advance(now);
             dirty = true;
             if !pane.at.moving() {
                 landed = Some(pane.way);
@@ -864,10 +865,10 @@ impl Notes {
         if let Some(notice) = self.notice.as_mut() {
             if !notice.leaving && notice.since.elapsed() >= NOTICE {
                 notice.leaving = true;
-                notice.drop.to(0.0, 0.0);
+                notice.drop.to(0.0, false, 0.0, now);
             }
             if notice.drop.moving() {
-                notice.drop.advance(now, &spring::MOVE, 0.002);
+                notice.drop.advance(now);
                 dirty = true;
             }
             if notice.leaving && !notice.drop.moving() {
@@ -1076,7 +1077,7 @@ impl Notes {
                 }
                 if let (true, true, Page::Edit(i)) = (edge, moved && dx > 0.0 && dx.abs() > dy.abs(), self.page) {
                     let shot = self.shot(i, self.typing);
-                    self.pane = Some(Pane { shot, at: Motion::at(dx), spring: fp::interactions::push::SPRING, way: Way::Back, held: true, trail: vec![(Instant::now(), x)] });
+                    self.pane = Some(Pane { shot, at: Glide::at(dx), way: Way::Back, held: true, trail: vec![(Instant::now(), x)] });
                     return true;
                 }
                 if self.page == Page::List && self.swipe.follow(px, py) {
@@ -1119,9 +1120,8 @@ impl Notes {
                     if pane.at.value + project(speed, gesture::DECELERATION_FAST) > W * fp::interactions::push::DISMISS {
                         self.close(speed);
                     } else {
-                        pane.spring = if speed.abs() > fp::interactions::push::FLICK { fp::interactions::push::THROWN } else { fp::interactions::push::SPRING };
                         pane.way = Way::Back;
-                        pane.at.to(0.0, speed);
+                        pane.at.to(0.0, true, speed, Instant::now());
                     }
                     return true;
                 }
@@ -1147,7 +1147,7 @@ impl Notes {
         self.swiped = None;
         if let Some(pane) = self.pane.as_mut().filter(|p| p.held) {
             pane.held = false;
-            pane.at.to(0.0, 0.0);
+            pane.at.to(0.0, true, 0.0, Instant::now());
         }
     }
 }
@@ -1462,6 +1462,34 @@ mod tests {
         assert_eq!((notes.page, notes.book.notes.len()), (Page::List, 2));
         assert!(matches!(notes.notice.as_ref().map(|n| &n.said), Some(Said::Deleted(0, _))));
         assert!(notes.pane.as_ref().is_some_and(|p| p.way == Way::Out));
+    }
+
+    #[test]
+    fn a_note_and_the_notice_open_and_close_on_the_glide() {
+        let _look = dressed(&[]);
+        let mut notes = fresh("glide");
+        notes.open(0);
+        let t0 = Instant::now();
+        // in from the right: never past its place, and at rest in the end
+        let pane = notes.pane.as_mut().unwrap();
+        let mut last = W;
+        for ms in (0..1200).step_by(8) {
+            let at = pane.at.advance(t0 + Duration::from_millis(ms));
+            assert!(at >= 0.0 && at <= last, "{at} after {last}");
+            last = at;
+        }
+        assert!(!pane.at.moving());
+        // drawn back and thrown out faster than the curve begins: it goes on at the hand's speed
+        notes.pane = None;
+        notes.close(8000.0);
+        let pane = notes.pane.as_ref().unwrap();
+        assert!(pane.at.target == W && (pane.at.velocity() - 8000.0).abs() < 1.0, "{}", pane.at.velocity());
+        // the notice drops in on the opening glide, at the curve's own speed
+        notes.pane = None;
+        notes.say(Said::Failed);
+        let drop = &notes.notice.as_ref().unwrap().drop;
+        assert!(drop.target == 1.0 && drop.moving());
+        assert!((drop.velocity() - 1.0 / tokens::glide::OPEN).abs() < 0.05);
     }
 
     #[test]

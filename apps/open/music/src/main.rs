@@ -126,7 +126,9 @@ fn main() {
     // A screen is drawn here first when it arrives over the one before it (os/pane.js).
     let mut stage = violet::Canvas::new(frame.w, frame.h);
     let mut shown_view: Option<View> = None;
-    let mut sliding: Option<(Vec<u32>, violet::faceplate::spring::Motion, bool, bool)> = None;
+    let mut sliding: Option<(Vec<u32>, violet::faceplate::spring::Glide, bool, bool)> = None;
+    // where the live grain of the accent key stood when the screen was last drawn (round 25)
+    let mut grain = violet::faceplate::parts::grain_step();
     let mut view = View::Stations;
     let mut prev_view = View::Stations;
     // the screens under the one in view, for the back key (the genres, a genre, a tape)
@@ -520,6 +522,8 @@ fn main() {
 
         // the keyboard of the search field wants its own time (delete repeats while held)
         let wait = if face.native { face.wait().map_or(wait, |w| w.min(wait)) } else { wait };
+        // while in front, the live grain of the accent key steps on the clock, eight times a second
+        let wait = if face.native && focused { violet::faceplate::parts::grain_wait().map_or(wait, |g| g.min(wait)) } else { wait };
 
         // Process all pending events so touch moves stay silky smooth
         let mut first_ev = match events.recv_timeout(wait) {
@@ -933,6 +937,11 @@ fn main() {
 
         let is_playing = player.as_ref().is_some_and(|p| p.is_playing());
         let faceplate_drawn = face.native && view != View::Generate;
+        // the accent key is drawn again when the live grain has stepped on
+        if faceplate_drawn && focused && violet::faceplate::parts::grain_step() != grain {
+            grain = violet::faceplate::parts::grain_step();
+            dirty = true;
+        }
         // a picture of the player is asked for: at the moment named, what is shown holds and the sound stops
         if let (Some(at), None) = (hold_ms, held.as_ref()) {
             if let Some(p) = player.as_ref().filter(|p| is_playing && p.position_ms() >= at) {
@@ -964,8 +973,12 @@ fn main() {
                     let from_right = !(view == View::NowPlaying || *before == View::NowPlaying);
                     let opening = depth(&view) > depth(before);
                     let far = if from_right { frame.w } else { frame.h } as f32;
-                    let mut pos = violet::faceplate::spring::Motion::at(if opening { far } else { 0. });
-                    pos.to(if opening { 0. } else { far }, 0.);
+                    // round 27: one movement for all that opens and closes, x(t) = 1 − e^(−t/tau),
+                    // tau 0.085 s opening and 0.07 closing; the player thrown shut leaves at the
+                    // hand's speed (device px a second)
+                    let thrown = face.take_thrown() * violet::faceplate::SCALE;
+                    let mut pos = violet::faceplate::spring::Glide::at(if opening { far } else { 0. });
+                    pos.to(if opening { 0. } else { far }, opening, if opening { 0. } else { thrown }, Instant::now());
                     sliding = Some((frame.px.to_vec(), pos, from_right, opening));
                 }
                 shown_view = Some(view.clone());
@@ -973,9 +986,7 @@ fn main() {
                 match &mut sliding {
                     Some((shot, pos, from_right, opening)) => {
                         face.draw(&mut stage, &scene);
-                        // a page from the right moves on the push spring (Round 21), the player from below on the sheet's
-                        let spring = if *from_right { &violet::faceplate::tokens::spring::PUSH } else { &violet::faceplate::tokens::spring::SHEET };
-                        pos.advance(Instant::now(), spring, 0.5);
+                        pos.advance(Instant::now());
                         if *opening {
                             kit::slide(&mut frame, shot, &stage.px, pos.value.round() as i32, *from_right)
                         } else {

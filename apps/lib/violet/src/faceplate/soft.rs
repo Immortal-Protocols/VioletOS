@@ -1,176 +1,90 @@
-//! The soft edge at the top of Home (Round 22: `.os-soft` in os/os.css, `interactions.softEdge`).
+//! Home's top edge: glass (round 26, `.os-soft` in os/os.css, `interactions.softEdge`, the
+//! setting `topEdge`: glass · frost) as round 27 has it ("Home's top blur, and why it failed").
 //!
-//! In the reference it is six layers over one another, each blurring what is behind it and
-//! masked so that it is solid from the top edge to `solid_to` of the height and gone at
-//! `gone_at`; nothing is laid over the blur. Its opacity is `clamp(scrollTop / appears, 0, 1)`.
+//! What passes under the status bar is blurred, strongly under the bar and less and less below
+//! it, with a fifth more colour, and nothing is laid over it (glass). Frost is the same glass
+//! with the ground's tone thinly over it toward the top.
 //!
-//! Here one blur does the six: at a row the layers that reach it add their spread (variances
-//! add when blurs are stacked), so each row is blurred by its own amount. It is done at half
-//! the resolution (a logical pixel), two box passes each way with a fractional radius (about a
-//! Gaussian), and laid over the sharp picture as much as the row's blur is wide, so the
-//! slightest rows at the foot stay as sharp as they are in the reference.
+//! Round 27: the edge is **never faded in**. It is always there on Home and its height follows
+//! the scrolling: `soft_edge::REST` (36, the status bar alone, where no tile is at rest) at rest,
+//! growing to `soft_edge::HEIGHT` (80) over the first `soft_edge::APPEARS` (24) of scrolling.
+//! The radius of a row is `radiusAt(row × 80 / the height now)`.
+//!
+//! The phone's recipe (HANDOFF round 26, "How to afford it"): take the strip of the composed
+//! Home under the edge, reduce it to a quarter, blur it there with three passes of a box of 7,
+//! and draw each row as a mix of the sharp strip and the blurred one enlarged again, the
+//! blurred one's share being `radius / 30`. Like a backdrop filter, the blur reads only what is
+//! inside the strip (its edges held beyond it), so the top of the screen does not darken.
+//!
+//! Round 23's soft edge of a window is withdrawn (round 27): it lived in `window.rs`, not here.
 use super::interactions::soft_edge;
 use super::{px, SCALE};
 use crate::Color;
 
-/// The edge's height in device rows, and the rows under it its blur reads.
+/// Pixels of the panel, each way, to one pixel of the small picture the blur works on.
+pub const QUARTER: usize = 4;
+/// The box of the blur: half its width in pixels of the small picture (a box of 7 each side
+/// of the middle; three passes of it are about the 30 of the top at full size).
+pub const BOX: usize = 7;
+/// Passes of the box, each way.
+pub const PASSES: usize = 3;
+
+/// The edge's whole height in device rows (80 logical): the most it can have.
 pub fn rows() -> usize {
     px(soft_edge::HEIGHT) as usize
 }
-pub const PAD: usize = 16;
 
-/// How strong the edge is when the content has scrolled `scroll` (logical px).
-pub fn amount(scroll: f32) -> f32 {
+/// The edge's height (logical) when Home has scrolled `scroll` (logical): the status bar's own
+/// 36 at rest, 80 once Home has scrolled 24, straight between.
+pub fn height(scroll: f32) -> f32 {
+    let grown = (scroll / soft_edge::APPEARS).clamp(0.0, 1.0);
+    soft_edge::REST + (soft_edge::HEIGHT - soft_edge::REST) * grown
+}
+
+/// The edge's height in device rows when Home has scrolled `scroll`.
+pub fn rows_at(scroll: f32) -> usize {
+    (px(height(scroll)) as usize).min(rows())
+}
+
+/// How far the edge has grown from its rest (0 at rest, 1 at its whole height): what frost's
+/// tone is faded by (os/shell.js `through()`: the tone's layer has the opacity `grown`; the
+/// blurs never do).
+pub fn grown(scroll: f32) -> f32 {
     (scroll / soft_edge::APPEARS).clamp(0.0, 1.0)
 }
 
-/// The spread (logical px) the layers give the row at `t` of the edge's height.
-pub fn sigma(t: f32) -> f32 {
-    let mut v = 0.0;
-    for l in soft_edge::LAYERS.iter() {
-        let a = if t <= l.solid_to {
-            1.0
-        } else if t >= l.gone_at {
-            0.0
-        } else {
-            1.0 - (t - l.solid_to) / (l.gone_at - l.solid_to)
-        };
-        v += a * l.blur * l.blur;
+/// The blur's radius (logical) at `d` (logical) from the top edge of the whole 80
+/// (`softEdge.radiusAt`: 30 to 32, then 22 at 42, 14 at 50, 8 at 60, 3 at 70, 0 at 80).
+pub fn radius_at(d: f32) -> f32 {
+    let stops = soft_edge::RADIUS_AT;
+    if d <= stops[0][0] {
+        return stops[0][1];
     }
-    v.sqrt()
+    for pair in stops.windows(2) {
+        let ([d0, r0], [d1, r1]) = (pair[0], pair[1]);
+        if d <= d1 {
+            return r0 + (r1 - r0) * ((d - d0) / (d1 - d0)).clamp(0.0, 1.0);
+        }
+    }
+    stops[stops.len() - 1][1]
 }
 
-/// Buffers kept from frame to frame.
-#[derive(Default)]
-pub struct Soft {
-    planes: [Vec<u32>; 3],
-    tmp: Vec<u32>,
-    prefix: Vec<u32>,
+/// The radius of the row at `y` (logical, from the top) of an edge that is `h` high now: the
+/// layers keep their shares of whatever height it has.
+pub fn row_radius(y: f32, h: f32) -> f32 {
+    if h <= 0.0 {
+        return 0.0;
+    }
+    radius_at(y * soft_edge::HEIGHT / h)
 }
 
-impl Soft {
-    pub fn new() -> Self {
-        Soft::default()
-    }
-
-    /// Blur the top of the picture `src` (`w` wide, at least `rows() + PAD` rows) into `dst`'s
-    /// first `rows()` rows, the blur laid over by `amount` (0: a copy), and over it the ground's
-    /// tone `tint` as round 24 lays it (topEdge "frost"; None for blur alone).
-    pub fn apply(&mut self, src: &[u32], dst: &mut [u32], w: usize, amount: f32, tint: Option<Color>) {
-        self.blur(src, dst, w, amount);
-        let (Some(c), true) = (tint, amount > 0.0) else { return };
-        let rows = rows();
-        for y in 0..rows {
-            let a = amount.clamp(0.0, 1.0) * frost((y as f32 + 0.5) / rows as f32);
-            if a <= 0.0 {
-                continue;
-            }
-            for px in &mut dst[y * w..(y + 1) * w] {
-                *px = crate::mix(*px, c | 0xff00_0000, a);
-            }
-        }
-    }
-
-    fn blur(&mut self, src: &[u32], dst: &mut [u32], w: usize, amount: f32) {
-        let rows = rows();
-        let amount = amount.clamp(0.0, 1.0);
-        if amount <= 0.0 {
-            dst[..rows * w].copy_from_slice(&src[..rows * w]);
-            return;
-        }
-        let half = (SCALE as usize).max(1);
-        let (hw, hh) = (w / half, (rows + PAD) / half);
-        for p in self.planes.iter_mut() {
-            p.clear();
-            p.resize(hw * hh, 0);
-        }
-        // a logical pixel is the sum of its device pixels
-        for j in 0..hh {
-            for i in 0..hw {
-                let mut acc = [0u32; 3];
-                for dy in 0..half {
-                    let row = (j * half + dy) * w;
-                    for dx in 0..half {
-                        let p = src[row + i * half + dx];
-                        acc[0] += (p >> 16) & 0xff;
-                        acc[1] += (p >> 8) & 0xff;
-                        acc[2] += p & 0xff;
-                    }
-                }
-                for c in 0..3 {
-                    self.planes[c][j * hw + i] = acc[c];
-                }
-            }
-        }
-        // each logical row's radius: two box passes of width 2r + 1 have a variance of (w² - 1) / 6
-        let radius: Vec<u32> = (0..hh)
-            .map(|j| {
-                let s = sigma((j as f32 + 0.5) * half as f32 / rows as f32);
-                ((((6.0 * s * s + 1.0).sqrt() - 1.0) / 2.0) * 256.0) as u32
-            })
-            .collect();
-        let Soft { planes, tmp, prefix } = self;
-        tmp.resize(hw * hh, 0);
-        for plane in planes.iter_mut() {
-            // down the columns first, every row by its own radius from the sharp picture, then
-            // along the row: each row is blurred as a whole picture would be by its own spread
-            down(plane, tmp, prefix, hw, hh, &radius);
-            for j in 0..hh {
-                let row = j * hw;
-                across(&tmp[row..row + hw], &mut plane[row..row + hw], radius[j]);
-                across(&plane[row..row + hw], &mut tmp[row..row + hw], radius[j]);
-            }
-            core::mem::swap(plane, tmp);
-        }
-        // laid over the sharp picture, as much as the row is blurred and the edge is there
-        let norm = (half * half) as u32;
-        let cols: Vec<(usize, usize, u32)> = (0..w)
-            .map(|x| {
-                let fx = ((x as f32 + 0.5) / half as f32 - 0.5).max(0.0);
-                let i0 = (fx as usize).min(hw - 1);
-                (i0, (i0 + 1).min(hw - 1), ((fx - i0 as f32) * 256.0) as u32)
-            })
-            .collect();
-        let mut mixed = [vec![0u32; hw], vec![0u32; hw], vec![0u32; hw]];
-        for y in 0..rows {
-            let s = sigma((y as f32 + 0.5) / rows as f32) * SCALE;
-            let k = (amount * s.min(1.0) * 256.0) as u32;
-            let line = y * w;
-            if k == 0 {
-                dst[line..line + w].copy_from_slice(&src[line..line + w]);
-                continue;
-            }
-            // where the row stands between two logical rows
-            let fy = ((y as f32 + 0.5) / half as f32 - 0.5).max(0.0);
-            let j0 = (fy as usize).min(hh - 1);
-            let j1 = (j0 + 1).min(hh - 1);
-            let wy = ((fy - j0 as f32) * 256.0) as u32;
-            // the row between its two logical rows, once for the three colours
-            for c in 0..3 {
-                let p = &planes[c];
-                let (r0, r1) = (&p[j0 * hw..j0 * hw + hw], &p[j1 * hw..j1 * hw + hw]);
-                for (i, m) in mixed[c].iter_mut().enumerate() {
-                    *m = (r0[i] * (256 - wy) + r1[i] * wy) / norm;
-                }
-            }
-            for x in 0..w {
-                let (i0, i1, wx) = cols[x];
-                let orig = src[line + x];
-                let mut out = 0xff00_0000u32;
-                for (c, m) in mixed.iter().enumerate() {
-                    let blur = ((m[i0] * (256 - wx) + m[i1] * wx) >> 16).min(255);
-                    let shift = 16 - 8 * c as u32;
-                    let o = (orig >> shift) & 0xff;
-                    out |= ((o * (256 - k) + blur * k) >> 8) << shift;
-                }
-                dst[line + x] = out;
-            }
-        }
-    }
+/// The blurred picture's share of a row whose radius is `r`: `r / 30`.
+pub fn share(r: f32) -> f32 {
+    (r / soft_edge::RADIUS_AT[0][1]).clamp(0.0, 1.0)
 }
 
-/// How much of the ground's tone lies over the row at `t` of the edge's height (round 24,
-/// `softEdge.tint`: 0.88 at the top, 0.66 at 0.3, 0.24 at 0.62, nothing at the foot).
+/// How much of the ground's tone lies over the row at `t` of the edge's height with frost
+/// (`softEdge.tint`: 0.46 at the top, 0.3 at 0.36, nothing from 0.78).
 pub fn frost(t: f32) -> f32 {
     let stops = soft_edge::TINT;
     for pair in stops.windows(2) {
@@ -182,55 +96,272 @@ pub fn frost(t: f32) -> f32 {
     0.0
 }
 
-/// A box blur of radius `r` (in 256ths, a fraction at its ends) along a row, the row's ends
-/// held beyond it.
-fn across(src: &[u32], dst: &mut [u32], r: u32) {
-    let n = src.len() as i32;
-    let (whole, frac) = ((r >> 8) as i32, r & 0xff);
-    let at = |i: i32| src[i.clamp(0, n - 1) as usize];
-    let den = (2 * whole as u32 + 1) * 256 + 2 * frac;
-    let mut sum: u32 = (-whole..=whole).map(at).sum();
-    for i in 0..n {
-        let ends = at(i - whole - 1) + at(i + whole + 1);
-        dst[i as usize] = (sum * 256 + ends * frac) / den;
-        sum = sum + at(i + whole + 1) - at(i - whole);
+/// The blurs the glass mixes between, each laid over the one before so that their spreads add:
+/// the half-width of the box in pixels of the small picture, and its passes. The last is the
+/// strong blur under the status bar (about the reference's 30); the two before it are what
+/// the rows further down mix toward, so that a row of radius 5 is blurred by 5 and not a sixth
+/// of the way to 30 (the sharp picture would show through it).
+pub const LEVELS: [(usize, usize); 3] = [(1, PASSES), (3, PASSES), (BOX_STRONG, PASSES)];
+/// The strong blur's box at a quarter (with the two before it: a spread of 29 logical).
+pub const BOX_STRONG: usize = 14;
+
+/// The spread (logical) of the blur `LEVELS[k]` with the ones before it.
+pub fn level_radius(k: usize) -> f32 {
+    let mut v = 0.0;
+    for &(r, passes) in LEVELS.iter().take(k + 1) {
+        let w = (2 * r + 1) as f32;
+        v += passes as f32 * (w * w - 1.0) / 12.0;
+    }
+    v.sqrt() * QUARTER as f32 / SCALE
+}
+
+/// The buffers of the glass, kept from frame to frame.
+#[derive(Default)]
+pub struct Glass {
+    /// The small picture, one plane a colour, each pixel the sum of its 4 × 4 (× 16).
+    planes: [Vec<u32>; 3],
+    /// The blurs of the small picture, weakest first.
+    levels: Vec<[Vec<u32>; 3]>,
+    tmp: Vec<u32>,
+    /// A row with its ends held out beyond it; the sums of the columns.
+    line: Vec<u32>,
+    sums: Vec<u32>,
+    /// One row of a blur between two of its rows, its colours packed as a pixel's; for the
+    /// two pictures a row mixes.
+    packed: [Vec<u32>; 2],
+}
+
+impl Glass {
+    pub fn new() -> Self {
+        Glass::default()
+    }
+
+    /// The glass over Home scrolled by `scroll`: the sharp strip `src` (the composed Home, `w`
+    /// wide, at least `rows_at(scroll)` rows) is drawn blurred into `dst`'s first
+    /// `rows_at(scroll)` rows, and with frost (`tint`, the ground's tone) the tone thinly over
+    /// it. Returns the rows drawn.
+    pub fn draw(&mut self, src: &[u32], dst: &mut [u32], w: usize, scroll: f32, tint: Option<Color>) -> usize {
+        let n = rows_at(scroll).min(src.len() / w.max(1)).min(dst.len() / w.max(1));
+        if n == 0 || w < QUARTER {
+            return 0;
+        }
+        let h = height(scroll);
+        self.shrink(src, w, n);
+        self.blur(w / QUARTER, n.div_ceil(QUARTER));
+        self.saturate();
+        self.compose(src, dst, w, n, h);
+        if let Some(c) = tint {
+            let fade = grown(scroll);
+            for y in 0..n {
+                let a = fade * frost((y as f32 + 0.5) / n as f32);
+                if a <= 0.0 {
+                    continue;
+                }
+                for p in &mut dst[y * w..(y + 1) * w] {
+                    *p = crate::mix(*p, c | 0xff00_0000, a);
+                }
+            }
+        }
+        n
+    }
+
+    /// The strip reduced to a quarter each way: a small pixel is the sum of its 4 × 4.
+    fn shrink(&mut self, src: &[u32], w: usize, n: usize) {
+        let (qw, qh) = (w / QUARTER, n.div_ceil(QUARTER));
+        for p in self.planes.iter_mut() {
+            p.clear();
+            p.resize(qw * qh, 0);
+        }
+        for j in 0..qh {
+            for dy in 0..QUARTER {
+                // the last small row may reach past the strip: its last row stands in
+                let row = (j * QUARTER + dy).min(n - 1) * w;
+                let [pr, pg, pb] = &mut self.planes;
+                for i in 0..qw {
+                    // red and blue side by side in one word, green in another
+                    let (mut rb, mut g) = (0u32, 0u32);
+                    for &p in &src[row + i * QUARTER..row + i * QUARTER + QUARTER] {
+                        rb += p & 0x00ff_00ff;
+                        g += (p >> 8) & 0xff;
+                    }
+                    pr[j * qw + i] += rb >> 16;
+                    pg[j * qw + i] += g;
+                    pb[j * qw + i] += rb & 0xffff;
+                }
+            }
+        }
+    }
+
+    /// Each blur of `LEVELS` over the one before, its passes of the box each way over the
+    /// small picture, its edges held beyond it.
+    fn blur(&mut self, qw: usize, qh: usize) {
+        let Glass { planes, levels, tmp, line, sums, .. } = self;
+        levels.resize_with(LEVELS.len(), Default::default);
+        tmp.resize(qw * qh, 0);
+        for (k, &(r, passes)) in LEVELS.iter().enumerate() {
+            let (done, rest) = levels.split_at_mut(k);
+            let level = &mut rest[0];
+            for c in 0..3 {
+                let from = if k == 0 { &planes[c] } else { &done[k - 1][c] };
+                let plane = &mut level[c];
+                plane.clear();
+                plane.extend_from_slice(&from[..qw * qh]);
+                for j in 0..qh {
+                    let row = &mut plane[j * qw..(j + 1) * qw];
+                    for _ in 0..passes {
+                        across(row, line, r);
+                    }
+                }
+                for _ in 0..passes {
+                    down(plane, &mut tmp[..qw * qh], sums, qw, qh, r);
+                    plane.copy_from_slice(&tmp[..qw * qh]);
+                }
+            }
+        }
+    }
+
+    /// A fifth more colour (`softEdge.saturate`, CSS `saturate(1.2)` on the strongest layer of
+    /// the reference) on the strong blur: it comes with that blur's share.
+    fn saturate(&mut self) {
+        let s = soft_edge::SATURATE;
+        let most = 255.0 * (QUARTER * QUARTER) as f32;
+        let Some([r, g, b]) = self.levels.last_mut() else { return };
+        for ((r, g), b) in r.iter_mut().zip(g.iter_mut()).zip(b.iter_mut()) {
+            let (fr, fg, fb) = (*r as f32, *g as f32, *b as f32);
+            let l = 0.2126 * fr + 0.7152 * fg + 0.0722 * fb;
+            *r = (l + (fr - l) * s).clamp(0.0, most) as u32;
+            *g = (l + (fg - l) * s).clamp(0.0, most) as u32;
+            *b = (l + (fb - l) * s).clamp(0.0, most) as u32;
+        }
+    }
+
+    /// Every row of the edge: between the two pictures whose spreads its radius lies between
+    /// (the sharp strip, then the blurs enlarged again), mixed by where it lies.
+    fn compose(&mut self, src: &[u32], dst: &mut [u32], w: usize, n: usize, h: f32) {
+        let (qw, qh) = (w / QUARTER, n.div_ceil(QUARTER));
+        // the four columns of the panel over a small column i lie 0.375 and 0.125 before its
+        // middle and 0.125 and 0.375 after it: between i − 1 and i, then between i and i + 1
+        // (at the ends the small column itself stands in for the one beyond)
+        const TOWARD: [u32; QUARTER] = [160, 224, 32, 96];
+        for p in self.packed.iter_mut() {
+            p.resize(qw, 0);
+        }
+        let spreads: Vec<f32> = (0..LEVELS.len()).map(level_radius).collect();
+        // a small pixel holds 16 pixels' sum and the weight between two rows is in 256ths
+        let shift = 4 + 8;
+        for y in 0..n {
+            let r = row_radius((y as f32 + 0.5) / SCALE, h);
+            let line = y * w;
+            if r <= 0.0 {
+                dst[line..line + w].copy_from_slice(&src[line..line + w]);
+                continue;
+            }
+            // the pictures below and above the row's radius (None: the sharp strip) and the
+            // share of the one above
+            let above = spreads.iter().position(|&s| r < s);
+            let (lower, upper, k) = match above {
+                None => (None, LEVELS.len() - 1, 256),
+                Some(0) => (None, 0, (256.0 * r / spreads[0]).round() as u32),
+                Some(i) => (Some(i - 1), i, (256.0 * (r - spreads[i - 1]) / (spreads[i] - spreads[i - 1])).round() as u32),
+            };
+            let fy = ((y as f32 + 0.5) / QUARTER as f32 - 0.5).max(0.0);
+            let j0 = (fy as usize).min(qh - 1);
+            let j1 = (j0 + 1).min(qh - 1);
+            let wy = ((fy - j0 as f32) * 256.0) as u32;
+            // the row of each picture between its two small rows, packed as pixels
+            for (slot, level) in [(0, lower), (1, Some(upper))] {
+                let Some(level) = level else { continue };
+                let [pr, pg, pb] = &self.levels[level];
+                let (a, b) = (j0 * qw, j1 * qw);
+                let between = |p: &[u32], i: usize| ((p[a + i] * (256 - wy) + p[b + i] * wy + (1 << (shift - 1))) >> shift).min(255);
+                for (i, out) in self.packed[slot].iter_mut().enumerate() {
+                    *out = (between(pr, i) << 16) | (between(pg, i) << 8) | between(pb, i);
+                }
+            }
+            let [lo_row, hi_row] = &self.packed;
+            let (row_out, row_in) = (&mut dst[line..line + qw * QUARTER], &src[line..line + qw * QUARTER]);
+            for (i, (outs, sharps)) in row_out.chunks_exact_mut(QUARTER).zip(row_in.chunks_exact(QUARTER)).enumerate() {
+                let (before, after) = (i.saturating_sub(1), (i + 1).min(qw - 1));
+                for d in 0..QUARTER {
+                    let (a, b) = if d < QUARTER / 2 { (before, i) } else { (i, after) };
+                    let hi = lerp(hi_row[a], hi_row[b], TOWARD[d]);
+                    outs[d] = 0xff00_0000
+                        | if k >= 256 {
+                            hi
+                        } else {
+                            let lo = if lower.is_some() { lerp(lo_row[a], lo_row[b], TOWARD[d]) } else { sharps[d] };
+                            lerp(lo, hi, k)
+                        };
+                }
+            }
+            // (a width that is not four times the small one keeps its last columns sharp)
+            dst[line + qw * QUARTER..line + w].copy_from_slice(&src[line + qw * QUARTER..line + w]);
+        }
     }
 }
 
-/// The same two passes down the columns, at once (two boxes of width L are a tent of width
-/// 2L - 1: a second difference of the sums of the sums of the column), each row by its own
-/// radius, the column's ends held beyond it.
-fn down(src: &[u32], dst: &mut [u32], sums: &mut Vec<u32>, w: usize, h: usize, radius: &[u32]) {
-    let pad = radius.iter().map(|r| (r >> 8) as usize * 2 + 4).max().unwrap_or(4);
-    let n = h + 2 * pad;
+/// Between two pixels' colours, `t` of the way (in 256ths): red and blue at once, then green.
+#[inline]
+fn lerp(a: u32, b: u32, t: u32) -> u32 {
+    let u = 256 - t;
+    let rb = (((a & 0x00ff_00ff) * u + (b & 0x00ff_00ff) * t) >> 8) & 0x00ff_00ff;
+    let g = (((a & 0x0000_ff00) * u + (b & 0x0000_ff00) * t) >> 8) & 0x0000_ff00;
+    rb | g
+}
+
+/// What a box of half-width `r` divides by, as a multiplier of 2^24 (a division a pixel cost
+/// most of the blur's time).
+fn reciprocal(r: usize) -> u64 {
+    (1u64 << 24) / (2 * r as u64 + 1)
+}
+
+/// One pass of a box of half-width `r` along `row`, in place, its ends held beyond it (`pad`:
+/// room for the row with its ends).
+fn across(row: &mut [u32], pad: &mut Vec<u32>, r: usize) {
+    let n = row.len();
+    if n == 0 {
+        return;
+    }
+    pad.clear();
+    pad.extend(std::iter::repeat_n(row[0], r + 1));
+    pad.extend_from_slice(row);
+    pad.extend(std::iter::repeat_n(row[n - 1], r + 1));
+    let inv = reciprocal(r);
+    // pad[k + 1 ..= k + 2r + 1] is the box round row[k]
+    let mut sum: u32 = pad[1..2 * r + 2].iter().sum();
+    for (k, out) in row.iter_mut().enumerate() {
+        *out = ((sum as u64 * inv + (1 << 23)) >> 24) as u32;
+        sum = sum + pad[k + 2 * r + 2] - pad[k + 1];
+    }
+}
+
+/// One pass of a box of half-width `r` down every column of `src` (`w` × `h`) into `dst` at
+/// once, its ends held beyond it.
+fn down(src: &[u32], dst: &mut [u32], sums: &mut Vec<u32>, w: usize, h: usize, r: usize) {
+    if h == 0 {
+        return;
+    }
+    let row = |j: isize| -> &[u32] {
+        let j = j.clamp(0, h as isize - 1) as usize;
+        &src[j * w..(j + 1) * w]
+    };
+    let inv = reciprocal(r);
+    let r = r as isize;
     sums.clear();
-    sums.resize((n + 2) * w, 0);
-    // sums[m] = Σ_{i<m} P1[i], P1[i] = Σ_{k<i} x[k]
-    let mut p1 = vec![0u32; w];
-    for m in 0..=n {
-        let row = (m.saturating_sub(pad)).min(h - 1) * w;
-        for i in 0..w {
-            sums[(m + 1) * w + i] = sums[m * w + i].wrapping_add(p1[i]);
-            p1[i] = p1[i].wrapping_add(src[row + i]);
+    sums.resize(w, 0);
+    for j in -r..=r {
+        for (s, &v) in sums.iter_mut().zip(row(j)) {
+            *s += v;
         }
     }
-    let tent = |at: usize, l: usize, i: usize| -> u64 {
-        // the rows at - l + 1 ..= at + l - 1 weighed by a tent, of the padded column
-        let (a, b, c) = (sums[(at + l + 1) * w + i], sums[(at + 1) * w + i], sums[(at + 1 - l) * w + i]);
-        a.wrapping_sub(b).wrapping_sub(b.wrapping_sub(c)) as u64
-    };
-    for j in 0..h {
-        let (whole, frac) = ((radius[j] >> 8) as usize, (radius[j] & 0xff) as u64);
-        let (l0, l1) = (2 * whole + 1, 2 * whole + 3);
-        let (q0, q1) = ((l0 * l0) as u64, (l1 * l1) as u64);
-        let at = j + pad;
-        for i in 0..w {
-            let v = if frac == 0 {
-                tent(at, l0, i) / q0
-            } else {
-                (tent(at, l0, i) * (256 - frac) * q1 + tent(at, l1, i) * frac * q0) / (256 * q0 * q1)
-            };
-            dst[j * w + i] = v as u32;
+    for j in 0..h as isize {
+        let out = &mut dst[j as usize * w..(j as usize + 1) * w];
+        for (o, &s) in out.iter_mut().zip(sums.iter()) {
+            *o = ((s as u64 * inv + (1 << 23)) >> 24) as u32;
+        }
+        let (add, take) = (row(j + r + 1), row(j - r));
+        for ((s, &a), &t) in sums.iter_mut().zip(add).zip(take) {
+            *s = *s + a - t;
         }
     }
 }
@@ -240,36 +371,125 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_top_is_blurred_most_and_the_foot_hardly() {
-        // round 23: six layers up to a blur of 10 (it was 24): √170.25 at the top
-        assert!(sigma(0.0) > 12.5 && sigma(0.0) < 13.5, "all six layers at the top: {}", sigma(0.0));
-        assert!(sigma(0.5) > 4.0 && sigma(0.5) < 4.7, "{}", sigma(0.5));
-        assert!(sigma(0.95) < 0.4);
-        assert_eq!(sigma(1.0), 0.0);
-        assert_eq!(amount(0.0), 0.0);
-        assert_eq!(amount(12.0), 0.5);
-        assert_eq!(amount(100.0), 1.0);
+    fn its_height_follows_the_scrolling_and_it_is_never_faded() {
+        // round 27: the status bar's 36 at rest, 80 after 24 of scrolling, straight between
+        assert_eq!(height(0.0), 36.0);
+        assert_eq!(height(12.0), 58.0);
+        assert_eq!(height(24.0), 80.0);
+        assert_eq!(height(500.0), 80.0);
+        assert_eq!(rows_at(0.0), 72);
+        assert_eq!(rows_at(96.0), rows());
+        // Home scrolled by 14 (home-scrolled-little): already there, 61.7 high
+        assert!((height(14.0) - (36.0 + 44.0 * 14.0 / 24.0)).abs() < 1e-4);
     }
 
     #[test]
-    fn a_sharp_line_spreads_at_the_top_and_stays_sharp_at_the_foot() {
+    fn a_row_has_the_radius_of_its_share_of_the_height() {
+        assert_eq!(radius_at(0.0), 30.0);
+        assert_eq!(radius_at(32.0), 30.0);
+        assert_eq!(radius_at(42.0), 22.0);
+        assert_eq!(radius_at(46.0), 18.0);
+        assert_eq!(radius_at(65.0), 5.5);
+        assert_eq!(radius_at(80.0), 0.0);
+        assert_eq!(radius_at(90.0), 0.0);
+        // the whole height: a row by its own distance
+        assert_eq!(row_radius(50.0, 80.0), 14.0);
+        // at rest (36 high) the middle of the band is where 40 of the 80 is
+        assert!((row_radius(18.0, 36.0) - radius_at(40.0)).abs() < 1e-4);
+        assert_eq!(row_radius(36.0, 36.0), 0.0);
+        assert_eq!(share(30.0), 1.0);
+        assert_eq!(share(15.0), 0.5);
+        assert_eq!(share(0.0), 0.0);
+    }
+
+    #[test]
+    fn frost_is_thin_and_gone_by_the_foot() {
+        assert!((frost(0.0) - 0.46).abs() < 1e-6);
+        assert!((frost(0.36) - 0.3).abs() < 1e-6);
+        assert!((frost(0.57) - 0.15).abs() < 1e-6);
+        assert_eq!(frost(0.78), 0.0);
+        assert_eq!(frost(1.0), 0.0);
+    }
+
+    fn grey(p: u32) -> i32 {
+        (p & 0xff) as i32
+    }
+
+    #[test]
+    fn a_sharp_line_dissolves_at_the_top_and_stays_sharp_at_the_foot() {
         let w = 720;
-        let h = rows() + PAD;
+        let n = rows();
         // white columns 40 wide every 80 on black
-        let src: Vec<u32> = (0..w * h).map(|k| if (k % w) / 40 % 2 == 0 { 0xffff_ffff } else { 0xff00_0000 }).collect();
-        let mut dst = vec![0; w * rows()];
-        Soft::new().apply(&src, &mut dst, w, 1.0, None);
-        let grey = |p: u32| (p & 0xff) as i32;
+        let src: Vec<u32> = (0..w * n).map(|k| if (k % w) / 40 % 2 == 0 { 0xffff_ffff } else { 0xff00_0000 }).collect();
+        let mut dst = vec![0; w * n];
+        assert_eq!(Glass::new().draw(&src, &mut dst, w, 96.0, None), n);
         // at the top the stripes are one grey
-        // (round 23's blur leaves them out of focus, not dissolved: well inside 255 apart)
-        assert!((grey(dst[5 * w + 340]) - grey(dst[5 * w + 380])).abs() < 48, "{} {}", grey(dst[5 * w + 340]), grey(dst[5 * w + 380]));
+        assert!((grey(dst[5 * w + 340]) - grey(dst[5 * w + 380])).abs() < 24, "{} {}", grey(dst[5 * w + 340]), grey(dst[5 * w + 380]));
         // at the foot they are as they were
-        let foot = (rows() - 1) * w;
+        let foot = (n - 1) * w;
         assert!(grey(dst[foot + 20]) > 240 && grey(dst[foot + 60]) < 15);
-        // nothing at all when the edge is not there
-        let mut same = vec![0; w * rows()];
-        Soft::new().apply(&src, &mut same, w, 0.0, None);
-        assert_eq!(&same[..], &src[..w * rows()]);
+    }
+
+    #[test]
+    fn a_flat_ground_stays_the_ground_to_its_edges() {
+        // like a backdrop filter the blur reads only the strip, its edges held: no dark rim
+        // at the top or the sides, and a grey keeps its colour
+        let w = 720;
+        let n = rows();
+        for ground in [0xffe0_dfd8u32, 0xff1f_1d1c, 0xff80_8080] {
+            let src = vec![ground; w * n];
+            let mut dst = vec![0; w * n];
+            Glass::new().draw(&src, &mut dst, w, 96.0, None);
+            for &p in [dst[0], dst[w - 1], dst[(n / 2) * w + 360], dst[n * w - 1]].iter() {
+                for s in [16, 8, 0] {
+                    let (a, b) = ((p >> s) & 0xff, (ground >> s) & 0xff);
+                    assert!((a as i32 - b as i32).abs() <= 2, "{p:08x} for {ground:08x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn at_rest_it_is_the_status_bars_height_and_already_blurs() {
+        // round 27: never faded; a Home that scrolls by less than 24 is blurred at once
+        let w = 720;
+        let src: Vec<u32> = (0..w * rows()).map(|k| if (k % w) / 40 % 2 == 0 { 0xffff_ffff } else { 0xff00_0000 }).collect();
+        let mut dst = vec![0; w * rows()];
+        let drawn = Glass::new().draw(&src, &mut dst, w, 4.0, None);
+        assert_eq!(drawn, rows_at(4.0));
+        assert!((grey(dst[4 * w + 340]) - grey(dst[4 * w + 380])).abs() < 40);
+        // nothing below its height is touched
+        assert_eq!(dst[drawn * w], 0);
+    }
+
+    #[test]
+    fn frost_lays_the_ground_thinly_once_home_has_scrolled() {
+        let w = 720;
+        let white = vec![0xffff_ffffu32; w * rows()];
+        let mut dst = vec![0; w * rows()];
+        Glass::new().draw(&white, &mut dst, w, 96.0, Some(0xff00_0000));
+        // 0.46 of black over white at the top, nothing at the foot
+        assert!((grey(dst[0]) - 138).abs() <= 3, "{}", grey(dst[0]));
+        assert_eq!(grey(dst[(rows() - 1) * w]), 255);
+        // at rest the tone is not there yet (os/shell.js: the tone's opacity is `grown`)
+        Glass::new().draw(&white, &mut dst, w, 0.0, Some(0xff00_0000));
+        assert_eq!(grey(dst[0]), 255);
+    }
+
+    #[test]
+    fn colour_is_a_fifth_stronger_under_the_bar() {
+        let w = 720;
+        let n = rows();
+        let src = vec![0xffc0_8080u32; w * n];
+        let mut dst = vec![0; w * n];
+        Glass::new().draw(&src, &mut dst, w, 96.0, None);
+        let p = dst[10 * w + 360];
+        let (r, g) = ((p >> 16) & 0xff, (p >> 8) & 0xff);
+        // luminance about 0x8d: red 0x8d + 1.2 × (0xc0 − 0x8d), green 0x8d − 1.2 × (0x8d − 0x80)
+        assert!(r > 0xc6 && g < 0x7e, "{p:08x}");
+        // and next to none at the foot (its radius is 0.08 of 30)
+        let foot = dst[(n - 1) * w + 360];
+        assert!(((foot >> 16) & 0xff) >= 0xbf && ((foot >> 8) & 0xff) <= 0x81, "{foot:08x}");
     }
 }
 
@@ -277,18 +497,33 @@ mod tests {
 mod bench {
     use super::*;
 
+    /// `cargo test -p violet --release -- --ignored --nocapture how_long_the_glass_takes`
     #[test]
     #[ignore]
-    fn how_long_the_edge_takes() {
+    fn how_long_the_glass_takes() {
         let w = 720;
-        let h = rows() + PAD;
-        let src: Vec<u32> = (0..w * h).map(|k| 0xff00_0000 | (k as u32 * 2654435761)).collect();
+        let src: Vec<u32> = (0..w * rows()).map(|k| 0xff00_0000 | (k as u32).wrapping_mul(2654435761) >> 8).collect();
         let mut dst = vec![0; w * rows()];
-        let mut soft = Soft::new();
-        let t0 = std::time::Instant::now();
-        for _ in 0..100 {
-            soft.apply(&src, &mut dst, w, 1.0, Some(0xffe0_dfd8));
+        let mut glass = Glass::new();
+        for (label, scroll, tint) in [("whole height, glass", 96.0, None), ("whole height, frost", 96.0, Some(0xffe0_dfd8)), ("at rest", 0.0, None)] {
+            let t0 = std::time::Instant::now();
+            for _ in 0..200 {
+                glass.draw(&src, &mut dst, w, scroll, tint);
+            }
+            println!("the glass, {label}: {:.3} ms", t0.elapsed().as_secs_f64() * 1000.0 / 200.0);
         }
-        println!("the soft edge: {:.3} ms", t0.elapsed().as_secs_f64() * 1000.0 / 100.0);
+        // its parts, at the whole height
+        let (n, qw) = (rows(), w / QUARTER);
+        let each = |label: &str, f: &mut dyn FnMut()| {
+            let t0 = std::time::Instant::now();
+            for _ in 0..200 {
+                f();
+            }
+            println!("  {label}: {:.3} ms", t0.elapsed().as_secs_f64() * 1000.0 / 200.0);
+        };
+        each("reduced to a quarter", &mut || glass.shrink(&src, w, n));
+        each("blurred", &mut || glass.blur(qw, n.div_ceil(QUARTER)));
+        each("coloured", &mut || glass.saturate());
+        each("enlarged and mixed", &mut || glass.compose(&src, &mut dst, w, n, 80.0));
     }
 }

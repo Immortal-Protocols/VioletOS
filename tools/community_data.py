@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
 """Write the data of Community (apps/open/community/data/), once, by hand.
 
-  tools/community_data.py [--design PATH] [--commit a4d9ef6]
+  tools/community_data.py [--design PATH] [--commit a445383] [--land-only]
 
 Two files, both read into the application when it is built (it has no network):
 
-  land.bits         which of the 5,600 points of the globe lie on land (HANDOFF round 25,
-                    "Community"): point i of an even spiral over the ball, at height
-                    1 - (2i + 1) / N and turned 2.39996323 a step, as os/apps/community.js
-                    places them; kept where os/earth.js says the point is on land (Natural
-                    Earth's land at 1:110 million, os/data/land.json of the design, public
-                    domain). One bit a point, the first point in the lowest bit of the first
-                    byte. The application computes the points' places itself from their
-                    numbers; only the answer "land or not" comes from here.
+  land.bits         which points of the globe's grid lie on land (HANDOFF round 27,
+                    "Community", `landDots` of os/apps/community.js): rows along the
+                    parallels 2.1 degrees apart, from -88 up to 88 (the latitude summed 2.1 at
+                    a time, as the reference does), each row of round(360 cos(lat) / 2.1)
+                    points (at least one) evenly round it from -180, every other row (the
+                    rounded lat / 2.1 odd) shifted by half a step; kept where os/earth.js says
+                    the point is on land (Natural Earth's land at 1:110 million,
+                    os/data/land.json of the design, public domain). One bit a point, row by
+                    row from the south, the first point in the lowest bit of the first byte.
+                    The application lays out the same grid itself (globe.rs `grid`); only the
+                    answer "land or not" comes from here.
 
   contributors.tsv  the project's contributors as `git log origin/main` of this repository
                     names them: the name, how many commits, the time of the last one (Unix
@@ -33,10 +36,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "apps/open/community/data"
 DESIGN = Path.home() / "Desktop/CLAUDE CODE/faceplate"
-N = 5600
-STEP = 2.39996323
+STEP = 2.1
 RAD = math.pi / 180
-TAU = math.pi * 2
 
 
 def unit(lat, lon):
@@ -67,17 +68,27 @@ def holds(r, lon, lat):
     return inside
 
 
+def grid():
+    """The grid of `landDots` (degrees): (lat, lon) row by row from the south."""
+    out = []
+    lat = -88.0
+    while lat <= 88:
+        n = max(1, math.floor(360 * math.cos(lat * RAD) / STEP + 0.5))
+        shift = 0.5 if math.floor(lat / STEP + 0.5) & 1 else 0.0
+        out += [(lat, -180 + ((i + shift) * 360) / n) for i in range(n)]
+        lat += STEP
+    return out
+
+
 def land_bits(land):
     rings = [ring(ll) for ll in land]
-    bits = bytearray((N + 7) // 8)
-    for i in range(N):
-        y = 1 - (2 * (i + 0.5)) / N
-        lat = math.asin(y)
-        lon = ((i * STEP) % TAU + TAU) % TAU - math.pi
-        p = unit(lat, lon)
-        if any(p[0] * r["c"][0] + p[1] * r["c"][1] + p[2] * r["c"][2] >= math.cos(r["r"]) - 0.001 and holds(r, lon / RAD, lat / RAD) for r in rings):
+    points = grid()
+    bits = bytearray((len(points) + 7) // 8)
+    for i, (lat, lon) in enumerate(points):
+        p = unit(lat * RAD, lon * RAD)
+        if any(p[0] * r["c"][0] + p[1] * r["c"][1] + p[2] * r["c"][2] >= math.cos(r["r"]) - 0.001 and holds(r, lon, lat) for r in rings):
             bits[i >> 3] |= 1 << (i & 7)
-    return bytes(bits)
+    return bytes(bits), len(points)
 
 
 def contributors():
@@ -102,16 +113,19 @@ def contributors():
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--design", default=str(DESIGN))
-    parser.add_argument("--commit", default="a4d9ef6")
+    parser.add_argument("--commit", default="a445383")
+    parser.add_argument("--land-only", action="store_true", help="write land.bits alone; leave contributors.tsv as it is")
     args = parser.parse_args()
     raw = subprocess.run(["git", "-C", args.design, "show", f"{args.commit}:os/data/land.json"],
                          check=True, capture_output=True).stdout
-    bits = land_bits(json.loads(raw)["land"])
+    bits, total = land_bits(json.loads(raw)["land"])
     OUT.mkdir(parents=True, exist_ok=True)
     (OUT / "land.bits").write_bytes(bits)
-    (OUT / "contributors.tsv").write_text(contributors())
     kept = sum(bin(b).count("1") for b in bits)
-    print(f"land.bits: {kept} of {N} points on land · contributors.tsv: {(OUT / 'contributors.tsv').read_text().count(chr(10)) - 1} people")
+    print(f"land.bits: {kept} of {total} points on land")
+    if not args.land_only:
+        (OUT / "contributors.tsv").write_text(contributors())
+        print(f"contributors.tsv: {(OUT / 'contributors.tsv').read_text().count(chr(10)) - 1} people")
 
 
 if __name__ == "__main__":

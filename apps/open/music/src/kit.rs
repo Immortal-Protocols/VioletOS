@@ -124,9 +124,16 @@ impl Size {
 /// the icon, a little smaller, at the right. Pressed, it takes the pressed tone and travels.
 #[allow(clippy::too_many_arguments)]
 pub fn key(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, size: Size, word: &str, glyph: Option<&str>, tone: Tone, pressed: bool) {
-    let h = size.height();
-    let (fill, ink) = parts::key_tones(tone, pressed);
-    key_in(cv, f, x, y, w, h, size, word, glyph, fill, ink, pressed)
+    key_toned(cv, f, x, y, w, size.height(), size, word, glyph, tone, pressed)
+}
+
+/// A key in a tone, `h` high: its plate is the system's own (`parts::key_plate`), so the
+/// accent key is lit from its corner and grained as the look has it (round 25, `accentKey`).
+#[allow(clippy::too_many_arguments)]
+pub fn key_toned(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, size: Size, word: &str, glyph: Option<&str>, tone: Tone, pressed: bool) {
+    let travel = if pressed { press::TRAVEL } else { 0.0 };
+    parts::key_plate(cv, fp::bounds(x + travel, y + travel, w - 2.0 * travel, h - 2.0 * travel), tone, pressed);
+    key_in(cv, f, x, y, w, h, size, word, glyph, None, parts::key_tones(tone, pressed).1, pressed)
 }
 
 /// The same key in tones of the caller's choosing (a key set into a box, a key that cannot be pressed).
@@ -204,9 +211,15 @@ pub fn slide(cv: &mut Canvas, under: &[Color], pane: &[Color], offset: i32, from
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use violet::faceplate::look::{settings_from, wear};
+
+    /// The look a test wears is the process's own: tests that wear one take turns.
+    pub fn wearing() -> std::sync::MutexGuard<'static, ()> {
+        static LOOK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOOK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 
     #[test]
     fn a_tone_with_its_own_opacity_lies_on_a_box_as_the_reference_shows_it() {
@@ -217,6 +230,7 @@ mod tests {
 
     #[test]
     fn keys_measure_as_the_reference_s() {
+        let _look = wearing();
         wear(settings_from(&[]));
         assert_eq!((module(), foot()), (81.0, 788.0));
         assert_eq!((columns(0, 1), columns(1, 2), columns(3, 1)), ((12.0, 81.0), (97.0, 166.0), (267.0, 81.0)));

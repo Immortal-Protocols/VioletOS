@@ -88,10 +88,18 @@ pub fn square_key(cv: &mut Canvas, x: f32, y: f32, name: &str, pressed: bool) {
     icon(cv, name, x + (side - size::ICON_XS) / 2.0, y + (side - size::ICON_XS) / 2.0, size::ICON_XS, b().ink_1);
 }
 
-/// Where the name of a screen stands and where what follows it begins: on a first screen
-/// 16 under the band, on a page 16 under the bar that holds the back key.
+/// Where the name of a screen stands: on a first screen 16 under the band, on a page 16 under
+/// the back key (the references since round 25 measure the title's line at 52 and at 92:
+/// about, applications, bluetooth-devices, date-time, phone-link, settings-display,
+/// settings-wifi, updates, wifi-details, community-list).
 pub fn title_top(page: bool) -> f32 {
-    TOP + if page { size::CONTROL_MD } else { 0.0 } + layout::STACK_MD
+    if page { BACK.1 + BACK.2 + layout::STACK_MD } else { TOP + layout::STACK_MD }
+}
+
+/// Where a page without a title begins: 16 under the bar of 48 that holds the back key (a
+/// note's day, a recording's heading: notes-note and recorder-detail measure 100).
+pub fn page_top() -> f32 {
+    TOP + size::CONTROL_MD + layout::STACK_MD
 }
 
 /// The name of an application's screen, alone (`fp-heading kind="title"`). Returns its foot.
@@ -128,13 +136,11 @@ pub fn head_search(cv: &mut Canvas, f: &Typography, name: &str, page: bool, plac
     head_foot(page, size::CONTROL_MD)
 }
 
-/// What scrolls, cut round, and soft at its top once it has been scrolled (Round 23,
-/// `fp-screen window`, `interactions.windowEdge`): what passes the window's top edge goes out
-/// of focus and thins into the ground over its first 16, all of it coming in over the first 24
-/// of scrolling. Call it where `round_window` was called, after the content is drawn, with
-/// the list's offset (`Scroller::offset`). At the foot a window ends as before.
-pub fn scroll_window(cv: &mut Canvas, x: f32, y: f32, w: f32, h: f32, scroll: f32) {
-    super::window::soften(cv, x, y, w, h, scroll);
+/// What scrolls, cut round by the window's corners and by nothing else (round 27: the soft
+/// edge of round 23, `interactions.windowEdge`, is withdrawn; the one blur of the system is
+/// Home's). Call it after the content is drawn; `scroll` (the list's offset) no longer
+/// changes anything.
+pub fn scroll_window(cv: &mut Canvas, x: f32, y: f32, w: f32, h: f32, _scroll: f32) {
     round_window(cv, x, y, w, h);
 }
 
@@ -170,6 +176,10 @@ pub fn hairline(cv: &mut Canvas, x: f32, y: f32, w: f32, roles: &Roles) {
 }
 
 // ---------------------------------------------------------------- rows and lists
+
+/// How much further in a value ends when nothing follows it in its row: 16 + 12 = 28 from
+/// the plate's edge.
+const VALUE_END: f32 = space::S12;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Trail {
@@ -230,6 +240,7 @@ impl Row {
             width -= f.width(t().label, value).min(w / 2.0) + space::S12;
         }
         width -= match self.trail {
+            Trail::None if self.value.is_some() => VALUE_END,
             Trail::None => 0.0,
             Trail::Chevron => size::ICON_XS + space::S12,
             Trail::Check(_) => size::ICON_SM + space::S12,
@@ -283,7 +294,13 @@ pub fn list(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, rows: &[Row
         }
         let mut right = x + w - layout::PAD_LG;
         match row.trail {
-            Trail::None => {}
+            // a value with nothing after it ends where a chevron's would begin: 28 in from the
+            // plate's edge (round 25 references: about, applications, date-time)
+            Trail::None => {
+                if row.value.is_some() {
+                    right -= VALUE_END;
+                }
+            }
             Trail::Chevron => {
                 icon(cv, "chevron-right", right - size::ICON_XS, top + (h - size::ICON_XS) / 2.0, size::ICON_XS, bx.ink_3);
                 right -= size::ICON_XS + space::S12;
@@ -399,7 +416,9 @@ pub fn segmented(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, option
     super::plate(cv, bounds(x, y, w, h), well(on_box));
     let cell = (w - 2.0 * inset) / options.len() as f32;
     super::inner(cv, bounds(x + inset + at * cell, y + inset, cell, h - 2.0 * inset), if on_box { bx.key } else { bx.key });
-    let (ink_on, ink_off) = if on_box { (bx.ink_1, bx.ink_2) } else { (bx.ink_1, g().ink_2) };
+    // the words not chosen stand in the trough, a box's tone: the boxes' second ink, on a box
+    // or on the ground (round 25)
+    let (ink_on, ink_off) = (bx.ink_1, bx.ink_2);
     for (i, option) in options.iter().enumerate() {
         let left = x + inset + i as f32 * cell;
         f.label_mid(cv, t().label, option, left, left + cell, y + (h - t().label.line) / 2.0, if i == chosen { ink_on } else { ink_off });
@@ -1115,14 +1134,9 @@ mod tests {
     }
 
     use super::*;
-    use crate::faceplate::look::{settings_from, wear};
-
-    /// The look is one for the whole process: a test of these parts that wears one holds this
-    /// meanwhile, so another does not change it under it.
-    static LOOK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    fn hold_look() -> std::sync::MutexGuard<'static, ()> {
-        LOOK.lock().unwrap_or_else(|e| e.into_inner())
-    }
+    // (the look is one for the whole process: a test that wears one holds the shared lock,
+    // `look::hold_look`, so a test in another module does not change it under it)
+    use crate::faceplate::look::{hold_look, settings_from, wear};
 
     #[test]
     fn a_notice_measures_as_the_reference_and_takes_the_tone_of_a_pressed_box() {
@@ -1150,6 +1164,80 @@ mod tests {
         assert_eq!(head_foot(false, size::CONTROL_MD), 162.0);
         // with nothing after the title, 16 under it (a page's head)
         assert_eq!(head_foot(true, 0.0), title_top(true) + t().readout_md.line + layout::STACK_MD);
+    }
+
+    #[test]
+    fn a_pages_title_stands_16_under_the_back_key() {
+        let _look = hold_look();
+        wear(settings_from(&[]));
+        // about.json, settings-wifi.json … at a445383: the title's line at 92 under the back
+        // key, at 52 on a first screen; the plate 16 under the title (146)
+        assert_eq!((title_top(false), title_top(true)), (52.0, 92.0));
+        assert_eq!(head_foot(true, 0.0), 146.0);
+        // what has no title stands 16 under the bar (notes-note, recorder-detail: 100)
+        assert_eq!(page_top(), 100.0);
+    }
+
+    /// The device pixels where something other than `under` begins and ends in a row.
+    fn ink_span(cv: &Canvas, y: f32, x0: f32, x1: f32, under: Color) -> Option<(f32, f32)> {
+        let row = (y * SCALE) as usize * cv.w;
+        let hits: Vec<usize> = (px(x0) as usize..px(x1) as usize).filter(|&x| cv.px[row + x] & 0x00ff_ffff != under & 0x00ff_ffff).collect();
+        Some((*hits.first()? as f32 / SCALE, (*hits.last()? + 1) as f32 / SCALE))
+    }
+
+    #[test]
+    fn a_value_with_nothing_after_it_ends_28_from_the_plate() {
+        let _look = hold_look();
+        wear(settings_from(&[]));
+        let f = Typography::load();
+        let mut cv = Canvas::new(720, 400);
+        // about.json: "VioletOS" ends at 320 in a plate from 12 to 348
+        let tops = list(&mut cv, &f, layout::MARGIN, 10.0, FULL, &[Row::new("System").value("VioletOS"), Row::new("Wi-Fi").value("Studio").trail(Trail::Chevron)], None);
+        let middle = |i: usize| (tops[i] + tops[i + 1]) / 2.0;
+        let (_, end) = ink_span(&cv, middle(0), 200.0, 347.0, b().key).unwrap();
+        assert!((end - 320.0).abs() <= 1.0, "{end}");
+        // with a chevron the chevron's box ends 16 from the edge, as before (its stroke a
+        // little inside it), and the value 12 before the box
+        let (_, end) = ink_span(&cv, middle(1), 200.0, 347.0, b().key).unwrap();
+        assert!((324.0..=332.0).contains(&end), "{end}");
+        let (_, end) = ink_span(&cv, middle(1), 200.0, 314.0, b().key).unwrap();
+        assert!((end - 304.0).abs() <= 1.0, "{end}");
+    }
+
+    #[test]
+    fn the_words_not_chosen_are_in_the_boxes_second_ink_on_the_ground_too() {
+        let _look = hold_look();
+        // a dark ground with light boxes: the ground's second ink would be light on light
+        wear(settings_from(&[("ground", "850"), ("box", "100")]));
+        let f = Typography::load();
+        let mut cv = Canvas::new(720, 200);
+        segmented(&mut cv, &f, layout::MARGIN, 10.0, FULL, &["One", "Two"], 0.0, 0, false);
+        let y = ((10.0 + size::CONTROL_MD / 2.0) * SCALE) as usize;
+        let row = &cv.px[y * 720 + px(200.0) as usize..y * 720 + px(340.0) as usize];
+        let darkest = row.iter().map(|p| crate::faceplate::colours::luminance(*p)).fold(1.0, f64::min);
+        assert!((darkest - crate::faceplate::colours::luminance(b().ink_2)).abs() < 0.05, "{darkest}");
+        wear(settings_from(&[]));
+    }
+
+    #[test]
+    fn a_window_is_cut_by_its_corners_and_nothing_else() {
+        let _look = hold_look();
+        wear(settings_from(&[]));
+        // round 27: scrolled or not, the inside of a window is left as it is drawn
+        let mut cv = Canvas::new(720, 400);
+        for (k, p) in cv.px.iter_mut().enumerate() {
+            *p = if (k % 720) / 20 % 2 == 0 { 0xffff_ffff } else { 0xff00_0000 };
+        }
+        let before: Vec<u32> = cv.px.to_vec();
+        scroll_window(&mut cv, layout::MARGIN, 20.0, FULL, 160.0, 80.0);
+        let changed: Vec<usize> = (0..cv.px.len()).filter(|&i| cv.px[i] != before[i]).collect();
+        // only the four corners (8 round) were painted back
+        assert!(!changed.is_empty());
+        assert!(changed.iter().all(|&i| {
+            let (x, y) = ((i % 720) as f32 / SCALE, (i / 720) as f32 / SCALE);
+            let near = |a: f32, b: f32| (a - b).abs() <= look().corner.plate + 0.5;
+            (near(x, layout::MARGIN) || near(x, layout::MARGIN + FULL)) && (near(y, 20.0) || near(y, 180.0))
+        }));
     }
 
     #[test]

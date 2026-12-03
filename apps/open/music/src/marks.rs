@@ -1,40 +1,59 @@
-//! The marks of the genres, in dots on a fine grid.
+//! The marks of the genres: wonderdawg's station drawings in dots of ten sizes (round 27).
 //!
-//! The owner, 3 December: "expand the dotted grid so it has more resolution, more dots, and
-//! then make the design wonderdawg had for the icons of the genres, in the dotted style".
 //! wonderdawg's design is the station artwork of Locomo Music (an instrument or a thing for
 //! each of the eighteen stations: a synthesiser, a conga, a mixer, a keyboard, guitars, an
-//! amplifier, a safety pin, a boombox, a cassette, a hat, a saxophone ...; CC0). Its masks are
-//! sampled onto a grid of 32 by 32 by tools/genre_marks.py (marks_data.rs): four times the dots
-//! of an application's picture (16 by 16), each dot the system's own (fp::matrix, the shape
-//! Settings chooses, never melted into lines). A genre that is not one of the eighteen takes
-//! one of his six earlier station emblems (style.rs `station_emblem`), drawn here the same way.
-use violet::faceplate::{self as fp, Dots, Hold};
+//! amplifier, a safety pin, a boombox, a cassette, a hat, a saxophone ...; CC0). The owner,
+//! round 27: "you did a bad job at one to one translating the Locomo SVGs into the dotted
+//! design, try that again." Dots that are on or off cannot carry these drawings, so a dot has
+//! a size: every mark is 48 rows of 48 figures, 0 (no dot) to 9 (a full one, radius 0.46 of
+//! the pitch), the design's own (os/data/genre-marks.json, handoff/data/genres.json), brought
+//! here by tools/genre_marks.py (marks_data.rs). On a genre's tile the mark is 85 across (pitch
+//! 1.77), drawn in the tile's ink as round dots whatever shape of dot Settings chooses (the
+//! design cuts the ink with a picture of circles, `markUrl()` in os/genres.js).
+//!
+//! 2304 dots of a size each are too many to draw one by one for every tile of every frame: a
+//! mark is drawn once per size into a mask of coverage (device pixels, kept), and a tile lays
+//! its ink through that mask, a row at a time.
+//!
+//! A genre that is not one of the eighteen takes one of the six earlier station emblems
+//! (style.rs `station_emblem`), its dots all full.
+use crate::marks_data::{FULL, MARKS};
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
+use violet::faceplate as fp;
 use violet::{Canvas, Color};
 
 /// The dots across and down.
-pub const GRID: usize = 32;
+pub const GRID: usize = crate::marks_data::GRID;
 
-/// The mark of the genre at `index` in the stations: its rows, the lowest bit the left dot.
-pub fn rows(index: usize) -> [u32; GRID] {
-    if let Some(mark) = crate::marks_data::MARKS.get(index) {
-        return *mark;
+/// A mark: the figure (0 to 9) of every cell, row by row.
+pub type Figures = [[u8; GRID]; GRID];
+
+/// The mark of the genre at `index` in the stations.
+pub fn figures(index: usize) -> Figures {
+    if let Some(mark) = MARKS.get(index) {
+        let mut out = [[0u8; GRID]; GRID];
+        for (row, line) in out.iter_mut().zip(mark.iter()) {
+            for (cell, &c) in row.iter_mut().zip(line.iter()) {
+                *cell = c.saturating_sub(b'0').min(9);
+            }
+        }
+        return out;
     }
     emblem(index)
 }
 
-/// One of the six earlier emblems, for a genre beyond the eighteen.
-pub fn emblem(index: usize) -> [u32; GRID] {
-    let mut rows = [0u32; GRID];
+/// One of the six earlier emblems, for a genre beyond the eighteen: full dots where it is.
+pub fn emblem(index: usize) -> Figures {
+    let mut rows = [[0u8; GRID]; GRID];
     // the emblem spans −1..1 round its middle (wonderdawg's r); a dot is lit where its centre
     // falls in a shape, and a stroke is at least a dot wide so no line breaks up
     let pitch = 2.0 * SPAN / GRID as f32;
-    for (row, bits) in rows.iter_mut().enumerate() {
-        for col in 0..GRID {
+    for (row, cells) in rows.iter_mut().enumerate() {
+        for (col, cell) in cells.iter_mut().enumerate() {
             let u = -SPAN + (col as f32 + 0.5) * pitch;
             let v = -SPAN + (row as f32 + 0.5) * pitch;
             if lit(index % 6, u, v, pitch) {
-                *bits |= 1 << col;
+                *cell = 9;
             }
         }
     }
@@ -95,60 +114,158 @@ fn lit(which: usize, u: f32, v: f32, pitch: f32) -> bool {
     }
 }
 
+/// The coverage of a mark drawn `side` device pixels across: `side` rows of `side` values,
+/// 255 where a dot covers the pixel wholly.
+pub struct Mask {
+    pub side: usize,
+    pub rows: Vec<u8>,
+}
+
+/// How finely a pixel is sampled across and down to find how much of it a dot covers.
+const SAMPLES: usize = 4;
+
+/// The coverage of `figures` drawn `side` device pixels across: every dot a circle of radius
+/// FULL × pitch × figure / 9 in the middle of its cell (the dots of one mark never touch:
+/// a full one is 0.92 of its cell across).
+pub fn mask_of(figures: &Figures, side: usize) -> Mask {
+    let mut rows = vec![0u8; side * side];
+    let pitch = side as f32 / GRID as f32;
+    let step = 1.0 / SAMPLES as f32;
+    for (y, line) in figures.iter().enumerate() {
+        for (x, &figure) in line.iter().enumerate() {
+            if figure == 0 {
+                continue;
+            }
+            let r = FULL * pitch * figure as f32 / 9.0;
+            let (cx, cy) = ((x as f32 + 0.5) * pitch, (y as f32 + 0.5) * pitch);
+            let (x0, x1) = (((cx - r).floor().max(0.0)) as usize, ((cx + r).ceil() as usize).min(side));
+            let (y0, y1) = (((cy - r).floor().max(0.0)) as usize, ((cy + r).ceil() as usize).min(side));
+            for py in y0..y1 {
+                for px in x0..x1 {
+                    let mut inside = 0;
+                    for sy in 0..SAMPLES {
+                        let dy = py as f32 + (sy as f32 + 0.5) * step - cy;
+                        for sx in 0..SAMPLES {
+                            let dx = px as f32 + (sx as f32 + 0.5) * step - cx;
+                            if dx * dx + dy * dy <= r * r {
+                                inside += 1;
+                            }
+                        }
+                    }
+                    if inside > 0 {
+                        let a = (inside * 255 / (SAMPLES * SAMPLES)) as u8;
+                        let cell = &mut rows[py * side + px];
+                        *cell = cell.saturating_add(a);
+                    }
+                }
+            }
+        }
+    }
+    Mask { side, rows }
+}
+
+thread_local! {
+    /// The masks drawn so far, by genre and size in device pixels.
+    static MASKS: RefCell<HashMap<(usize, usize), Rc<Mask>>> = RefCell::new(HashMap::new());
+}
+
+/// The mask of genre `index` at `side` device pixels, drawn the first time it is asked for.
+pub fn mask(index: usize, side: usize) -> Rc<Mask> {
+    MASKS.with_borrow_mut(|all| all.entry((index, side)).or_insert_with(|| Rc::new(mask_of(&figures(index), side))).clone())
+}
+
 /// Draw the mark of genre `index` in a square `side` logical px at (x, y), in `color`.
 pub fn draw(canvas: &mut Canvas, index: usize, x: f32, y: f32, side: f32, color: Color) {
-    let rows = rows(index);
-    let shape = fp::look().settings.get("dots");
-    fp::matrix(canvas, &rows, GRID, x, y, side, color, Dots { shape, join: "dots", hold: (Hold::Start, Hold::End), live: None, alpha: 1.0 });
+    let n = fp::px(side).max(1) as usize;
+    let (ox, oy) = (fp::px(x), fp::px(y));
+    let m = mask(index, n);
+    for (row, line) in m.rows.chunks_exact(m.side).enumerate() {
+        canvas.blend_row(ox, oy + row as i32, line, color);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn dots(f: &Figures) -> usize {
+        f.iter().flatten().filter(|&&c| c > 0).count()
+    }
+
     #[test]
-    fn eighteen_marks_each_its_own() {
-        let all: Vec<_> = (0..18).map(rows).collect();
+    fn eighteen_marks_each_its_own_in_ten_sizes() {
+        let all: Vec<_> = (0..18).map(figures).collect();
         for (i, a) in all.iter().enumerate() {
-            let lit: u32 = a.iter().map(|r| r.count_ones()).sum();
-            assert!((40..900).contains(&lit), "mark {i}: {lit} dots");
+            let n = dots(a);
+            assert!((200..2304).contains(&n), "mark {i}: {n} dots");
+            assert!(a.iter().flatten().all(|&c| c <= 9));
             for b in &all[i + 1..] {
                 assert_ne!(a, b);
             }
         }
+        // the dots have sizes: every figure from 2 to 9 is used somewhere (nothing under an
+        // eighth of a cell is a dot, and 9 × 0.125^0.75 rounds to 2)
+        for figure in 2..=9u8 {
+            assert!(all.iter().any(|m| m.iter().flatten().any(|&c| c == figure)), "no dot of size {figure}");
+        }
+    }
+
+    #[test]
+    fn the_marks_are_the_design_s() {
+        // handoff/data/genres.json at a445383: Boom Bap's boombox, its handle at row 9 from
+        // column 11, and its first row of dots at row 13 (the top of the body)
+        let boom = figures(7);
+        assert!(boom[..9].iter().flatten().all(|&c| c == 0));
+        assert_eq!(&boom[9][9..14], &[0, 0, 4, 5, 5]);
+        assert_eq!(&boom[14][..4], &[5, 8, 7, 7]);
     }
 
     #[test]
     fn six_emblems_for_genres_beyond_the_eighteen() {
         let all: Vec<_> = (0..6).map(emblem).collect();
         for (i, a) in all.iter().enumerate() {
-            let lit: u32 = a.iter().map(|r| r.count_ones()).sum();
-            assert!((60..700).contains(&lit), "mark {i}: {lit} dots");
+            let n = dots(a);
+            assert!((100..1600).contains(&n), "mark {i}: {n} dots");
             for b in &all[i + 1..] {
                 assert_ne!(a, b);
             }
         }
-        assert_eq!(rows(18), emblem(0));
-        assert_eq!(rows(23), emblem(5));
+        assert_eq!(figures(18), emblem(0));
+        assert_eq!(figures(23), emblem(5));
     }
 
     #[test]
-    fn the_rings_are_unbroken() {
-        // the outer ring of the vinyl lights a dot in every column it crosses at its top
-        let r = emblem(0);
-        let top = r.iter().position(|row| *row != 0).unwrap();
-        assert!(top <= 2, "the ring reaches the top: {top}");
-        assert!(r[GRID / 2] & 1 != 0 || r[GRID / 2] & 2 != 0, "and the left side");
+    fn a_dot_is_as_large_as_its_figure() {
+        // one full dot and one of figure 3 in a mark 48 device px across (pitch 1): the full
+        // one covers about π 0.46², the small one a ninth of that
+        let mut f = [[0u8; GRID]; GRID];
+        f[10][10] = 9;
+        f[20][20] = 3;
+        let m = mask_of(&f, 48 * 8);
+        let area = |r0: usize, c0: usize| -> f32 { (r0 * 8..r0 * 8 + 8).flat_map(|y| (c0 * 8..c0 * 8 + 8).map(move |x| (y, x))).map(|(y, x)| m.rows[y * m.side + x] as f32 / 255.0).sum::<f32>() / 64.0 };
+        let full = core::f32::consts::PI * FULL * FULL;
+        assert!((area(10, 10) - full).abs() < 0.03, "{}", area(10, 10));
+        assert!((area(20, 20) - full / 9.0).abs() < 0.02, "{}", area(20, 20));
+        assert_eq!(area(30, 30), 0.0);
+    }
+
+    #[test]
+    fn a_mask_is_made_once_per_size() {
+        let a = mask(3, 170);
+        let b = mask(3, 170);
+        assert!(Rc::ptr_eq(&a, &b));
+        assert_eq!(a.rows.len(), 170 * 170);
+        assert!(!Rc::ptr_eq(&a, &mask(3, 96)));
     }
 
     /// The marks as text, to look at: `cargo test -p music marks -- --ignored --nocapture`.
     #[test]
     #[ignore]
     fn print_the_marks() {
-        for i in 0..6 {
+        for i in 0..18 {
             println!("mark {i}");
-            for row in rows(i) {
-                println!("{}", (0..GRID).map(|c| if row >> c & 1 == 1 { '●' } else { '·' }).collect::<String>());
+            for row in figures(i) {
+                println!("{}", row.iter().map(|&c| if c == 0 { ' ' } else { (b'0' + c) as char }).collect::<String>());
             }
         }
     }

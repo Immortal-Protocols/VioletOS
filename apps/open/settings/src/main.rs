@@ -36,7 +36,11 @@ fn status() -> Status {
     let st = violet::fields(&violet::sys("status"));
     let pw = violet::fields(&violet::sys("power"));
     let percent = |v: Option<&String>| v.and_then(|v| v.parse().ok()).filter(|b| (0..=100).contains(b));
+    // what the shield does is asked only while it is on: the page shows it then alone
+    let on = sh.get("on").is_some_and(|v| v == "1");
     Status {
+        shield_mode: if on { pages::parse_shield_mode(&violet::sys("shield-mode")) } else { None },
+        uses: None,
         usb_phase: st.get("usb_phase").and_then(|s| s.parse().ok()),
         wifi: wifi::App::summary(),
         bt_on: bt.get("on").is_some_and(|v| v == "1"),
@@ -121,6 +125,8 @@ impl App {
         if self.section == Section::Menu {
             relay_state(&mut self.status);
         }
+        // the application whose page is open: what it may use
+        self.status.uses = self.menu.app().map(|name| pages::Uses { may: pages::parse_uses(&violet::sys(&pages::uses_command(&name))), name });
         self.status.relay_on = self.relay_on;
         self.status.code = self.code.clone();
         self.status.update_ready = self.updates.ready();
@@ -178,6 +184,44 @@ impl App {
                     }
                 }
                 self.refresh();
+                // its own page goes when the application has gone (handset.js `appdel`)
+                if self.menu.app().is_some_and(|open| !self.status.installed.iter().any(|a| a.name == open)) {
+                    self.menu.back();
+                    self.refresh();
+                }
+            }
+            Action::App => self.refresh(),
+            Action::May(name, cap, allow) => {
+                let answer = violet::sys(&pages::may_command(&name, cap, allow));
+                println!("settings: {name} may use {cap}: {allow} -> {answer}");
+                self.refresh();
+            }
+            Action::ShieldMode(i) => {
+                let (_, word, _) = pages::SHIELD_MODES[i.min(pages::SHIELD_MODES.len() - 1)];
+                let answer = violet::sys(&format!("shield-mode {word}"));
+                println!("settings: shield mode {word} -> {answer}");
+                match answer.as_str() {
+                    "ok saved" => {}
+                    "ok unsaved" => self.menu.tell("Could not save", "this lasts until a restart"),
+                    _ => self.menu.tell("Could not change Violet Shield", ""),
+                }
+                self.refresh();
+            }
+            Action::Release(name) => {
+                let answer = violet::sys(&format!("shield-release {name}"));
+                println!("settings: release {name} -> {answer}");
+                // (handset.js `release`: the notice "{name} · runs again")
+                if answer == "ok" {
+                    self.menu.tell(name, "runs again");
+                } else {
+                    self.menu.tell(format!("Could not release {name}"), "");
+                }
+                self.refresh();
+            }
+            Action::Lock => {
+                // the system's lock screen takes the screen (sysui.rs: Settings in front)
+                let answer = violet::sys("lock");
+                println!("settings: lock now -> {answer}");
             }
             // The runtime takes the screen and asks for the digits itself; Settings hears
             // FOCUS_GAINED when it is done, and says what changed.
@@ -247,7 +291,7 @@ impl App {
 
 /// A page drawn back by the finger from the left edge (Faceplate round 21, pane.js; as
 /// Notes does): it follows the finger one to one, the wrong way it resists; let go, it
-/// leaves when its momentum points past half the width, on the throw spring when flicked.
+/// leaves when its momentum points past half the width; it glides there (round 27).
 struct EdgeDrag {
     /// Where a finger came down in the strip at the left edge, on a page that can go back.
     from: Option<(f32, f32)>,
@@ -315,19 +359,20 @@ fn main() {
             Section::Updates => app.updates.draw(c, &fonts),
         }
     };
-    // A page from the right, and back (Faceplate round 21, interactions.push): the page moves
-    // on Apple's push, response 0.35 and critically damped (UIKit's
-    // _UINavigationParallaxTransition); what lies under it gives way the other way by 0.3 of
-    // its travel. One frame for each frame of the panel.
+    // A page from the right, and back (Faceplate round 27, the one movement): the page glides,
+    // x(t) = 1 − e^(−t / tau), tau 0.085 s coming in and 0.07 s going out (spring::Glide),
+    // full speed at the first frame and never past its place; what lies under it gives way
+    // the other way by 0.3 of its travel (interactions.push.under). One frame for each frame
+    // of the panel.
     let slide = |screen: &mut Screen, c: &mut Canvas, from: &Canvas, to: &Canvas, push: bool| {
-        use violet::faceplate::{interactions, spring::Motion};
+        use violet::faceplate::{interactions, spring::Glide};
         let (w, h) = (violet::W, violet::H);
         // the page's left edge, in device pixels: from the right edge in, or out to it
-        let mut x = Motion::at(if push { w as f32 } else { 0.0 });
-        x.to(if push { 0.0 } else { w as f32 }, 0.0);
+        let mut x = Glide::at(if push { w as f32 } else { 0.0 });
+        x.to(if push { 0.0 } else { w as f32 }, push, 0.0, Instant::now());
         let (page, under) = if push { (to, from) } else { (from, to) };
         loop {
-            x.advance(Instant::now(), &interactions::push::SPRING, 0.5);
+            x.advance(Instant::now());
             let split = (x.value.round().max(0.0) as usize).min(w);
             let shift = ((w - split) as f32 * interactions::push::UNDER).round() as usize;
             for y in 0..h {
@@ -382,6 +427,11 @@ fn main() {
             || (app.section == Section::Updates && app.updates.animating());
         if app.section == Section::Menu {
             dirty |= app.menu.tick();
+            // a dialog's answer is done once the dialog has fallen away (round 27)
+            if let Some(action) = app.menu.answered() {
+                app.act(action);
+                dirty = true;
+            }
         }
         let timeout = if dirty { violet::frame::due() } else if animating { Duration::from_millis(120) } else { Duration::from_secs(1) };
         let timeout = app.menu.wait().filter(|_| app.section == Section::Menu).map_or(timeout, |w| w.min(timeout));
@@ -406,7 +456,7 @@ fn main() {
                 }
                 dirty = true;
             } else if matches!(e.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP) {
-                use violet::faceplate::{interactions::push, spring::{project, rubberband, Motion}, tokens::gesture, SCALE};
+                use violet::faceplate::{interactions::push, spring::{project, rubberband, Glide}, tokens::gesture, SCALE};
                 app.menu.stamp = e.t_us;
                 let (lx, ly) = (e.x as f32 / SCALE, e.y as f32 / SCALE);
                 if e.kind == TOUCH_DOWN {
@@ -439,11 +489,13 @@ fn main() {
                     let speed = edge.speed();
                     let w = violet::W as f32;
                     let leave = at / SCALE + project(speed, gesture::DECELERATION_FAST) > w / SCALE * push::DISMISS;
-                    let spring = if speed.abs() > push::FLICK { push::THROWN } else { push::SPRING };
-                    let mut m = Motion::at(at);
-                    m.to(if leave { w } else { 0.0 }, speed * SCALE);
+                    // round 27: let go, the page glides out (closing) or back (opening); a hand
+                    // faster than the curve begins shortens it, so nothing jumps and nothing
+                    // passes its place (the bouncing `push.thrown` is gone)
+                    let mut m = Glide::at(at);
+                    m.to(if leave { w } else { 0.0 }, !leave, speed * SCALE, Instant::now());
                     loop {
-                        m.advance(Instant::now(), &spring, 0.5);
+                        m.advance(Instant::now());
                         compose(&mut c, &from_buf, &to_buf, m.value.clamp(0.0, w));
                         screen.show_all(&c);
                         if !m.moving() {
@@ -492,6 +544,7 @@ mod preview {
 
     fn status() -> Status {
         Status {
+            shield_mode: Some(1), uses: None,
             wifi: "LouieDog".into(), bt_on: true, bt_open: false, bt_bonds: 1, shield_known: true, shield_on: true, shield_linked: true, shield_rules: 3,
             usb_phase: None, frozen: vec![], relay: "off".into(), relay_failure: 0, relay_on: false, code: "3FA94C0B17DE".into(), battery: 82, charge: "charging".into(), volume: 8, brightness: 100, city: 1,
             clock_set: true, minute: 29_924_807, // 2026-11-24 02:47 UTC

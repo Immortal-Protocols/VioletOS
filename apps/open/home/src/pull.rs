@@ -5,8 +5,9 @@
 //! field and the seam under it: 1 = the field stands where it belongs). `go`: 0 Home, 1
 //! search (the tiles have made room, what was found stands there). While the finger is down
 //! the field and every tile move by the same amount, one to one until the field is down and
-//! then less and less (a rubber band); let go, and it springs to where it belongs with the
-//! speed the finger gave it.
+//! then less and less (a rubber band); let go, and it glides to where it belongs (round 27:
+//! the one movement, `spring::Glide`, tau 0.085 s opening and 0.07 s closing, shortened by
+//! the finger's speed; no bounce).
 use crate::{
     bento::{Home, FIELD_Y},
     ui::State,
@@ -16,15 +17,12 @@ use violet::{
     canvas::mix_w,
     faceplate::{
         self as fp,
-        spring::{project, rubberband, smoothstep, spring, Motion},
-        tokens::{device, gesture, layout, size, spring as named, Spring},
+        spring::{project, rubberband, smoothstep, Glide},
+        tokens::{device, gesture, layout, size},
     },
     Canvas, Fonts, Rect, H, W,
 };
 
-/// Arriving after a pull: a little bounce. Let go early: back up, almost without one.
-const PULLED: Spring = spring(0.44, 0.74);
-const BACK: Spring = spring(0.36, 0.86);
 /// The size of the part a rubber band stretches against.
 const BAND: f32 = 260.0;
 
@@ -70,16 +68,25 @@ pub fn opens(sp: f32, velocity: f32) -> bool {
 pub struct Pull {
     tiles: Canvas,
     results: Option<Canvas>,
-    sp: Motion,
-    go: Motion,
-    keyboard: Motion,
-    sp_spring: Spring,
+    sp: Glide,
+    go: Glide,
+    keyboard: Glide,
     /// Where search is going: Some(1.0) open, Some(0.0) Home; None while the finger leads.
     pub target: Option<f32>,
     /// Where `sp` was when the finger took hold of Home again.
     from: f32,
     /// Letting go here would open search: one tick each time that changes.
     over: bool,
+    /// When search began to open or close by itself.
+    since: Option<Instant>,
+}
+
+/// For pictures of search on its way (tools/faceplate_scenes_home27.py, on the host only):
+/// `VIOLET_HOME_HOLD_MS` stops the glides that long after search began to open or close, as
+/// the reference takes its picture `home-search-arriving` 200 ms after the key.
+fn hold() -> Option<std::time::Duration> {
+    static HOLD: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
+    *HOLD.get_or_init(|| std::env::var("VIOLET_HOME_HOLD_MS").ok().and_then(|v| v.parse().ok()).map(std::time::Duration::from_millis))
 }
 
 impl Pull {
@@ -117,13 +124,13 @@ impl Pull {
         Self {
             tiles,
             results,
-            sp: Motion::at(if always() { 0.0 } else { p }),
-            go: Motion::at(p),
-            keyboard: Motion::at(p),
-            sp_spring: named::SHEET,
+            sp: Glide::at(if always() { 0.0 } else { p }),
+            go: Glide::at(p),
+            keyboard: Glide::at(p),
             target: None,
             from: 0.0,
             over: false,
+            since: None,
         }
     }
 
@@ -136,7 +143,7 @@ impl Pull {
     /// crosses the point from which letting go would open search (one tick).
     pub fn follow(&mut self, distance: f32) -> bool {
         if self.target.is_some() {
-            // caught again while it was still springing back
+            // caught again while it was still gliding
             self.from = self.sp.value * reach();
             self.target = None;
         }
@@ -150,31 +157,37 @@ impl Pull {
     /// The finger has let go with a speed in px a second (downward positive).
     pub fn release(&mut self, speed: f32) {
         if opens(self.sp.value, speed) {
-            self.open(speed / reach(), true)
+            self.open(speed / reach())
         } else {
             self.close(speed / reach())
         }
     }
 
-    fn open(&mut self, velocity: f32, pulled: bool) {
+    /// Search opens (os/shell.js `openSearch`: `glideTo(sp, 1, { velocity })`, `glideTo(go,
+    /// 1)`; the keyboard rises on the same glide): `velocity` the finger's, in heights of
+    /// `reach` a second.
+    fn open(&mut self, velocity: f32) {
+        let now = Instant::now();
+        self.since = Some(now);
         self.target = Some(1.0);
-        self.sp_spring = if pulled { PULLED } else { named::SHEET };
-        self.sp.to(if always() { 0.0 } else { 1.0 }, velocity);
-        self.go.to(1.0, 0.0);
-        self.keyboard.to(1.0, 0.0);
+        self.sp.to(if always() { 0.0 } else { 1.0 }, true, velocity, now);
+        self.go.to(1.0, true, 0.0, now);
+        self.keyboard.to(1.0, true, 0.0, now);
     }
 
+    /// Search closes (`closeSearch`: the same glides, closing).
     fn close(&mut self, velocity: f32) {
+        let now = Instant::now();
+        self.since = Some(now);
         self.target = Some(0.0);
-        self.sp_spring = BACK;
-        self.sp.to(0.0, velocity);
-        self.go.to(0.0, 0.0);
-        self.keyboard.to(0.0, 0.0);
+        self.sp.to(0.0, false, velocity, now);
+        self.go.to(0.0, false, 0.0, now);
+        self.keyboard.to(0.0, false, 0.0, now);
     }
 
     /// Open or close without a pull (a touch on the field, a touch beside the results).
     pub fn settle(&mut self, open: bool, velocity: f32) {
-        if open { self.open(velocity, false) } else { self.close(velocity) }
+        if open { self.open(velocity) } else { self.close(velocity) }
     }
 
     /// Put the pull at a moment of its way, for measuring what a frame costs.
@@ -185,15 +198,29 @@ impl Pull {
         self.keyboard.set(go);
     }
 
-    /// Advance the springs. True when everything has come to rest.
+    /// Advance the glides. True when everything has come to rest.
     pub fn step(&mut self) -> bool {
+        self.step_at(Instant::now())
+    }
+
+    /// Held for a picture (`VIOLET_HOME_HOLD_MS`) and drawn there a while already: nothing
+    /// more to draw.
+    pub fn held(&self) -> bool {
+        matches!((hold(), self.since), (Some(h), Some(at)) if at.elapsed() >= h + std::time::Duration::from_millis(100))
+    }
+
+    /// The glides at `now`.
+    pub fn step_at(&mut self, now: Instant) -> bool {
         if self.target.is_none() {
             return false;
         }
-        let now = Instant::now();
-        self.sp.advance(now, &self.sp_spring, 0.002);
-        self.go.advance(now, &named::SHEET, 0.002);
-        self.keyboard.advance(now, &named::SHEET, 0.002);
+        let now = match (hold(), self.since) {
+            (Some(h), Some(at)) => now.min(at + h),
+            _ => now,
+        };
+        self.sp.advance(now);
+        self.go.advance(now);
+        self.keyboard.advance(now);
         !(self.sp.moving() || self.go.moving() || self.keyboard.moving())
     }
 
@@ -332,6 +359,72 @@ mod tests {
         wear(settings_from(&[("searchBar", "always")]));
         assert_eq!(gives_way(0.9, 0.0), 0.0);
         wear(settings_from(&[]));
+    }
+
+    fn pull_at(sp: f32, go: f32) -> Pull {
+        Pull { tiles: Canvas::new(1, 1), results: None, sp: Glide::at(sp), go: Glide::at(go), keyboard: Glide::at(go), target: None, from: 0.0, over: false, since: None }
+    }
+
+    #[test]
+    fn search_glides_open_and_shut_and_never_passes_its_place() {
+        use std::time::Duration;
+        use violet::faceplate::tokens::glide;
+        wear(settings_from(&[]));
+        // let go past the mark, still: opening on tau 0.085 s
+        let mut p = pull_at(0.7, 0.0);
+        let t0 = Instant::now();
+        p.release(0.0);
+        assert_eq!(p.target, Some(1.0));
+        let mut last = (p.sp.value, p.go.value, p.keyboard.value);
+        let mut at_tau = None;
+        let mut rest = None;
+        for ms in (5..1000).step_by(5) {
+            let now = t0 + Duration::from_millis(ms);
+            let done = p.step_at(now);
+            // no bounce: every value goes one way and none passes 1
+            assert!(p.sp.value >= last.0 && p.go.value >= last.1 && p.keyboard.value >= last.2);
+            assert!(p.sp.value <= 1.0 && p.go.value <= 1.0 && p.keyboard.value <= 1.0);
+            last = (p.sp.value, p.go.value, p.keyboard.value);
+            if ms == (glide::OPEN * 1000.0) as u64 {
+                at_tau = Some(p.go.value);
+            }
+            if done {
+                rest = Some(ms);
+                break;
+            }
+        }
+        // 63 % of the way after one tau (the step's own clock is a hair behind t0)
+        let g = at_tau.unwrap();
+        assert!((0.6..0.66).contains(&g), "{g}");
+        assert!(rest.is_some_and(|ms| ms < 700), "{rest:?}");
+        assert_eq!((p.sp.value, p.go.value, p.keyboard.value), (1.0, 1.0, 1.0));
+        // closed: the quicker tau, down to 0 and not past it
+        let t1 = Instant::now();
+        p.settle(false, 0.0);
+        p.step_at(t1 + Duration::from_millis((glide::CLOSE * 1000.0) as u64));
+        assert!((0.34..0.4).contains(&p.go.value), "{}", p.go.value);
+        p.step_at(t1 + Duration::from_secs(2));
+        assert_eq!((p.sp.value, p.go.value, p.keyboard.value), (0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn a_throw_shortens_the_glide_and_does_not_overshoot() {
+        use std::time::Duration;
+        wear(settings_from(&[]));
+        // a short pull thrown down hard: the field starts at the hand's speed, not past 1
+        let mut p = pull_at(0.3, 0.0);
+        let t0 = Instant::now();
+        p.release(2000.0);
+        assert_eq!(p.target, Some(1.0));
+        p.step_at(t0 + Duration::from_millis(40));
+        let early = p.sp.value;
+        // way 0.7 at 2000 / 52 = 38 heights a second: tau 0.04 (the least), 63 % in 40 ms
+        assert!(early > 0.3 + 0.7 * 0.55, "{early}");
+        for ms in (45..800).step_by(5) {
+            p.step_at(t0 + Duration::from_millis(ms));
+            assert!(p.sp.value <= 1.0);
+        }
+        assert_eq!(p.sp.value, 1.0);
     }
 
     #[test]

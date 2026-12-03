@@ -108,8 +108,8 @@ impl Scroller {
         self.offset
     }
 
-    /// How far the soft edge at the top of its window has come in (Round 23,
-    /// `interactions.windowEdge`): 0 at the start, 1 once the list has scrolled 24.
+    /// How far the list has left its start, 0 to 1 over the first 24 (round 23's measure of
+    /// the window's soft edge, which round 27 withdrew: nothing is drawn by it).
     pub fn edge(&self) -> f32 {
         super::window::amount(self.offset)
     }

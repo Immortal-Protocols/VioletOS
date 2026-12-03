@@ -11,7 +11,7 @@ use super::world::*;
 use std::path::Path;
 use std::time::Instant;
 use violet::faceplate::tokens::{gesture, layout, size, space, spring as named};
-use violet::faceplate::{self as fp, parts, spring::project, Typography};
+use violet::faceplate::{self as fp, parts, spring::{self as glides, project}, Typography};
 use violet::keyboard::{self, Key, Keyboard};
 use violet::location::{Location, Point};
 use super::draw::mixed as mix;
@@ -34,12 +34,56 @@ const UNDER_PEN: f32 = 6.0;
 /// would run past the margin it ends at the point instead (here: its right edge is the pen's
 /// left), and where there is no room under the point it stands over it.
 pub fn list_frame() -> (f32, f32, f32, f32) {
+    list_place().0
+}
+
+/// The list's frame, and the corner it grows from (`--_ox`, `--_oy` of fp-menu: the left
+/// edge when it runs right of the point, else the right; its top when it stands under the
+/// point, else its foot), in logical px.
+fn list_place() -> ((f32, f32, f32, f32), (f32, f32)) {
     let w = 2.0 * fp::tokens::module(WIDTH, layout::COLS_COMPACT) + layout::SEAM;
     let h = STYLES.len() as f32 * size::ROW_SM;
     let (ax, ay) = (PEN.0, PEN.1 + PEN.2 + UNDER_PEN);
-    let x = (if ax + w <= WIDTH - layout::MARGIN { ax } else { ax - w }).clamp(layout::MARGIN, (WIDTH - layout::MARGIN - w).max(layout::MARGIN));
-    let y = if ay + layout::SEAM + h <= parts::H - layout::MARGIN { ay + layout::SEAM } else { (ay - layout::SEAM - h).max(layout::MARGIN) };
-    (x, y, w, h)
+    let left = ax + w <= WIDTH - layout::MARGIN;
+    let below = ay + layout::SEAM + h <= parts::H - layout::MARGIN;
+    let x = (if left { ax } else { ax - w }).clamp(layout::MARGIN, (WIDTH - layout::MARGIN - w).max(layout::MARGIN));
+    let y = if below { ay + layout::SEAM } else { (ay - layout::SEAM - h).max(layout::MARGIN) };
+    ((x, y, w, h), (if left { x } else { x + w }, if below { y } else { y + h }))
+}
+
+/// How small the list is when it begins to open and when it has closed (`enter.scale-from` of
+/// the design's dist/tokens.js; the port's tokens.rs does not carry `enter`).
+const LIST_FROM: f32 = 0.92;
+
+/// The list's opacity on its way: from what it was to what it goes to, over
+/// `duration::QUICK` on the standard easing (the CSS transition of fp-menu's plate).
+#[derive(Clone, Copy, Debug)]
+struct Fade {
+    from: f32,
+    to: f32,
+    at: Instant,
+}
+
+impl Fade {
+    fn at(&self, now: Instant) -> f32 {
+        let t = now.saturating_duration_since(self.at).as_secs_f32() * 1000.0 / fp::tokens::duration::QUICK;
+        self.from + (self.to - self.from) * glides::ease(t.min(1.0))
+    }
+
+    fn done(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.at).as_secs_f32() * 1000.0 >= fp::tokens::duration::QUICK
+    }
+}
+
+/// How much of a rounded rectangle (device px, its corner `r`) covers a point.
+fn covers(frame: Rect, r: f32, x: f32, y: f32) -> f32 {
+    let (x0, y0, x1, y1) = (frame.x0 as f32, frame.y0 as f32, frame.x1 as f32, frame.y1 as f32);
+    let (dx, dy) = ((x0 + r - x).max(x - (x1 - r)), (y0 + r - y).max(y - (y1 - r)));
+    if dx > 0.0 && dy > 0.0 {
+        (r + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0)
+    } else {
+        ((x - x0).min(x1 - x).min(y - y0).min(y1 - y) + 0.5).clamp(0.0, 1.0)
+    }
 }
 /// The spring the map comes closer on by itself (round 18).
 const GLIDE: fp::tokens::Spring = fp::spring::spring(0.6, 1.0);
@@ -150,6 +194,12 @@ pub struct Maps {
     pub style: usize,
     /// The list of the ways is open.
     pub styles_open: bool,
+    /// The list on its way (round 27: a menu opens and closes on the one movement): its scale
+    /// from `LIST_FROM` to 1 on the glide, about the corner it grows from, and its opacity.
+    list_scale: glides::Glide,
+    list_fade: Option<Fade>,
+    /// Its opacity as of the last frame.
+    list_shown: f32,
     query: String,
     typing: bool,
     keys: Keyboard,
@@ -157,7 +207,9 @@ pub struct Maps {
     /// The film of the bar that hands an empty search to the agent.
     offer: parts::OfferClock,
     grown: Sprung,
-    tray: Sprung,
+    /// The tray's height: a sheet, so it opens and closes on the one movement of round 27
+    /// (`spring::Glide`), rising opening and falling closing, a throw shortening it.
+    tray: glides::Glide,
     scroll: Sprung,
     /// The places the layer shows (indices of sites) and the same as spots of the ground.
     shown: Vec<usize>,
@@ -204,13 +256,16 @@ impl Maps {
             layer: 0,
             style: sheets::chosen(),
             styles_open: false,
+            list_scale: glides::Glide::at(LIST_FROM),
+            list_fade: None,
+            list_shown: 0.0,
             query: String::new(),
             typing: false,
             keys: Keyboard::with_action("Search"),
             picked: None,
             offer: Default::default(),
             grown: Sprung::at(0.0, &named::SNAP, 0.002),
-            tray: Sprung::at(PEEK, &named::SHEET, 0.2),
+            tray: glides::Glide::at(PEEK),
             scroll: Sprung::at(0.0, &named::SETTLE, 0.2),
             shown: Vec::new(),
             spots: Vec::new(),
@@ -403,7 +458,7 @@ impl Maps {
 
     fn tray_top(&self) -> f32 {
         // pulled past its height the tray gives nothing more
-        BOTTOM - self.tray.value().min(TRAY)
+        BOTTOM - self.tray.value.min(TRAY)
     }
 
     fn row(&self) -> f32 {
@@ -430,8 +485,10 @@ impl Maps {
         }
     }
 
+    /// The tray goes to a height: up is opening, down closing; `velocity` is the hand's (up).
     fn settle(&mut self, to: f32, velocity: f32) {
-        self.tray.thrown(to, velocity, &named::SHEET);
+        let opening = to >= self.tray.value;
+        self.tray.to(to, opening, velocity, Instant::now());
     }
 
     /// Where the list's window begins and ends on the screen, and how far the list can be
@@ -509,8 +566,24 @@ impl Maps {
         let dt = self.frame.map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f64() * 1000.0);
         self.frame = Some(now);
         let mut moving = false;
-        for sprung in [&mut self.vx, &mut self.vy, &mut self.lz, &mut self.gl, &mut self.grown, &mut self.tray, &mut self.scroll] {
+        for sprung in [&mut self.vx, &mut self.vy, &mut self.lz, &mut self.gl, &mut self.grown, &mut self.scroll] {
             moving |= sprung.advance(now);
+        }
+        if self.tray.moving() {
+            self.tray.advance(now);
+            moving = true;
+        }
+        if self.list_scale.moving() || self.list_fade.is_some() {
+            self.list_scale.advance(now);
+            if self.list_fade.is_some_and(|f| f.done(now)) {
+                self.list_fade = None;
+                // closed and faded: what is left of its shrinking is not seen
+                if !self.styles_open {
+                    self.list_scale.set(LIST_FROM);
+                }
+            }
+            self.list_shown = self.list_alpha(now);
+            moving = true;
         }
         if let Some(g) = self.glide {
             let (x, y, l) = g.at(f64::from(self.gl.value()));
@@ -630,8 +703,13 @@ impl Maps {
         cv.set_clip(map);
         self.draw_tray(cv, pressed);
         cv.reset_clip();
-        if self.styles_open {
-            self.draw_ways(cv, pressed);
+        if self.styles_open || self.list_shown > 0.0 {
+            let (scale, alpha) = (self.list_scale.value, self.list_shown);
+            if scale >= 1.0 - 1e-4 && alpha >= 1.0 - 1e-3 {
+                self.draw_ways(cv, pressed);
+            } else if alpha > 0.0 {
+                self.draw_ways_on_their_way(cv, pressed, scale, alpha);
+            }
         }
         if self.typing {
             self.keys.draw(cv, old);
@@ -667,6 +745,79 @@ impl Maps {
                 }
             }
         }
+    }
+
+    /// The list on its way in or out: drawn as it stands, then laid back over what lies under
+    /// it at `scale` about the corner it grows from and at `alpha` (fp-menu's plate: `scale`,
+    /// `opacity`, `transform-origin`).
+    fn draw_ways_on_their_way(&self, cv: &mut Canvas, pressed: Option<Hold>, scale: f32, alpha: f32) {
+        let ((x, y, w, h), (ox, oy)) = list_place();
+        let frame = fp::bounds(x, y, w, h);
+        let area = frame.intersect(cv.bounds());
+        if area.is_empty() {
+            return;
+        }
+        let (aw, ah) = (area.width() as usize, area.height() as usize);
+        let grab = |cv: &Canvas| {
+            let mut out = Vec::with_capacity(aw * ah);
+            for py in area.y0..area.y1 {
+                let row = py as usize * cv.w;
+                out.extend_from_slice(&cv.px[row + area.x0 as usize..row + area.x1 as usize]);
+            }
+            out
+        };
+        let under = grab(cv);
+        self.draw_ways(cv, pressed);
+        let list = grab(cv);
+        let (ox, oy) = (ox * fp::SCALE, oy * fp::SCALE);
+        let r = fp::look().corner.tile * fp::SCALE;
+        let at = |sx: i32, sy: i32| list[(sy.clamp(0, ah as i32 - 1) as usize) * aw + sx.clamp(0, aw as i32 - 1) as usize];
+        for py in area.y0..area.y1 {
+            let row = py as usize * cv.w;
+            for px in area.x0..area.x1 {
+                let below = under[(py - area.y0) as usize * aw + (px - area.x0) as usize];
+                // where this pixel's middle comes from in the list as it stands
+                let (sx, sy) = (ox + (px as f32 + 0.5 - ox) / scale, oy + (py as f32 + 0.5 - oy) / scale);
+                let cover = covers(frame, r, sx, sy) * alpha;
+                cv.px[row + px as usize] = if cover <= 0.0 {
+                    below
+                } else {
+                    // the list there, between its four nearest pixels
+                    let (fx, fy) = (sx - 0.5 - area.x0 as f32, sy - 0.5 - area.y0 as f32);
+                    let (ix, iy) = (fx.floor() as i32, fy.floor() as i32);
+                    let (tx, ty) = (fx - ix as f32, fy - iy as f32);
+                    let top = mix(at(ix, iy), at(ix + 1, iy), tx);
+                    let foot = mix(at(ix, iy + 1), at(ix + 1, iy + 1), tx);
+                    mix(below, mix(top, foot, ty), cover)
+                };
+            }
+        }
+    }
+
+    /// Open or close the list of the ways (fp-menu's `open`): opening, it begins small and
+    /// unseen (`openAt`) and grows on the opening glide as it comes in; closing, it shrinks on
+    /// the closing glide as it goes.
+    fn show_list(&mut self, open: bool, now: Instant) {
+        if open == self.styles_open {
+            return;
+        }
+        // (how clear it is now, read before it is told which way it goes)
+        let from = self.list_alpha(now);
+        self.styles_open = open;
+        if open {
+            self.list_scale.set(LIST_FROM);
+            self.list_scale.to(1.0, true, 0.0, now);
+            self.list_fade = Some(Fade { from: 0.0, to: 1.0, at: now });
+        } else {
+            self.list_scale.to(LIST_FROM, false, 0.0, now);
+            self.list_fade = Some(Fade { from, to: 0.0, at: now });
+        }
+        self.list_shown = self.list_alpha(now);
+    }
+
+    /// How clear the list is at `now`.
+    fn list_alpha(&self, now: Instant) -> f32 {
+        self.list_fade.map_or(if self.styles_open { 1.0 } else { 0.0 }, |f| f.at(now))
     }
 
     /// The row of the list under a point, if the point is on the list.
@@ -914,7 +1065,7 @@ impl Maps {
         self.typing && self.key(key)
     }
 
-    pub fn down(&mut self, x: f32, y: f32, _now: Instant) {
+    pub fn down(&mut self, x: f32, y: f32, now: Instant) {
         let top = self.tray_top();
         let mut from = 0.0;
         // while the list is open a touch on it is for a row; anywhere else it closes the list
@@ -922,7 +1073,7 @@ impl Maps {
         // (on the pen: closed and opened again)
         let way = if self.styles_open { Self::way_at(x, y) } else { None };
         if way.is_none() {
-            self.styles_open = false;
+            self.show_list(false, now);
         }
         let hold = if let Some(row) = way {
             Hold::Ways(row)
@@ -944,7 +1095,7 @@ impl Maps {
             self.look_at(cam.x, cam.y, cam.z);
             Hold::Map
         } else if y < top + GRAB + space::S8 {
-            from = self.tray.value();
+            from = self.tray.value;
             self.tray.set(from);
             Hold::Grab
         } else if let Some(site) = self.picked {
@@ -1047,12 +1198,12 @@ impl Maps {
         match touch.hold {
             Hold::Map => self.lift(&touch, x, y, now),
             Hold::Pen => {
-                self.styles_open = true;
+                self.show_list(true, now);
                 self.typing = false;
             }
             Hold::Ways(row) => {
                 self.draw_as(row);
-                self.styles_open = false;
+                self.show_list(false, now);
             }
             Hold::Locate => {
                 // back to where you are, at the first scale
@@ -1063,14 +1214,14 @@ impl Maps {
             Hold::Grab => {
                 if !touch.slid {
                     if self.picked.is_none() {
-                        let to = if self.tray.target() == PEEK { TRAY } else { PEEK };
+                        let to = if self.tray.target == PEEK { TRAY } else { PEEK };
                         self.typing &= to == TRAY;
                         self.settle(to, 0.0);
                     }
                     return;
                 }
                 let speed = touch.trail.speed(now).map_or(0.0, |v| v.1);
-                let rest = self.tray.value() - project(speed, gesture::DECELERATION_FAST);
+                let rest = self.tray.value - project(speed, gesture::DECELERATION_FAST);
                 let stops = self.stops();
                 if self.picked.is_some() && rest < stops[0] * 0.55 {
                     return self.pick(None, false);
@@ -1177,6 +1328,9 @@ impl Maps {
     pub fn leave(&mut self) {
         self.touch = None;
         self.styles_open = false;
+        self.list_scale.set(LIST_FROM);
+        self.list_fade = None;
+        self.list_shown = 0.0;
         self.last_tap = None;
         self.location = Location::Acquiring;
         self.forget();
@@ -1332,14 +1486,33 @@ mod tests {
         assert_eq!(own[0].members.iter().map(|&m| maps.shown[m]).collect::<Vec<_>>(), vec![site]);
         // the map went to it, at 0.8 px a metre, and it stands in the middle of what the card leaves free
         let card = maps.card_height(&maps.sites[site].place);
-        assert_eq!(maps.tray.value(), card);
+        assert_eq!(maps.tray.value, card);
         let cam = maps.camera();
         assert!((cam.z - 0.8).abs() < 1e-3);
         let (px, py) = cam.to_px(maps.sites[site].x, maps.sites[site].y);
         assert!((px - WIDTH / 2.0).abs() < 0.5 && (py - (TOP + (HEIGHT - card) / 2.0)).abs() < 0.5, "{px},{py}");
-        // let go, the tray is search and kinds again
+        // let go, the tray is search and kinds again: it falls on the closing glide, at the
+        // curve's own speed, and never below its place
         maps.pick(None, false);
-        assert_eq!(maps.tray.target(), PEEK);
+        assert_eq!(maps.tray.target, PEEK);
+        assert!((maps.tray.velocity() - (PEEK - card) / fp::tokens::glide::CLOSE).abs() < 0.5);
+        let t0 = Instant::now();
+        let mut least = f32::MAX;
+        for ms in (0..1000).step_by(8) {
+            least = least.min(maps.tray.advance(t0 + Duration::from_millis(ms)));
+        }
+        assert!(least >= PEEK && !maps.tray.moving());
+    }
+
+    #[test]
+    fn the_tray_pulled_up_rises_on_the_opening_glide_and_a_throw_shortens_it() {
+        let mut maps = town();
+        maps.settle(TRAY, 0.0);
+        assert!(maps.tray.target == TRAY && (maps.tray.velocity() - (TRAY - PEEK) / fp::tokens::glide::OPEN).abs() < 0.5);
+        // thrown down faster than the curve begins: it goes on at the hand's speed
+        maps.tray.set(TRAY);
+        maps.settle(PEEK, -6000.0);
+        assert!((maps.tray.velocity() + 6000.0).abs() < 1.0, "{}", maps.tray.velocity());
     }
 
     #[test]
@@ -1353,6 +1526,76 @@ mod tests {
         let hall = Place { kind: "town hall".into(), name: "Rathaus".into(), point: HOME };
         assert_eq!(maps.card_height(&hall), 179.0, "no caution, no plate for it");
         assert_eq!(maps.stops(), vec![PEEK, TRAY]);
+    }
+
+    #[test]
+    fn the_list_of_the_ways_opens_and_closes_on_the_glide_and_fades() {
+        let mut maps = town();
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let pen = (PEN.0 + PEN.2 / 2.0, PEN.1 + PEN.2 / 2.0);
+        maps.down(pen.0, pen.1, t0);
+        maps.up(pen.0, pen.1, t0);
+        // it begins small and unseen, and grows at the opening curve's own speed
+        assert!(maps.styles_open && maps.list_scale.value == LIST_FROM && maps.list_shown < 1e-6);
+        assert!((maps.list_scale.velocity() - (1.0 - LIST_FROM) / fp::tokens::glide::OPEN).abs() < 1e-3);
+        let mut last = LIST_FROM;
+        for n in (8..800).step_by(8) {
+            maps.advance(ms(n));
+            let s = maps.list_scale.value;
+            assert!(s >= last && s <= 1.0, "{s} after {last}");
+            last = s;
+        }
+        assert!(maps.list_scale.value == 1.0 && !maps.list_scale.moving() && maps.list_shown == 1.0 && maps.list_fade.is_none());
+        // a touch beside it closes it: it shrinks on the closing glide and fades over the quick
+        // duration, and once faded it is gone
+        maps.down(60.0, 400.0, ms(1000));
+        maps.up(60.0, 400.0, ms(1000));
+        assert!(!maps.styles_open && maps.list_scale.target == LIST_FROM);
+        assert!((maps.list_scale.velocity() + (1.0 - LIST_FROM) / fp::tokens::glide::CLOSE).abs() < 1e-3);
+        maps.advance(ms(1070));
+        assert!(maps.list_shown > 0.0 && maps.list_shown < 1.0 && maps.list_scale.value < 1.0);
+        maps.advance(ms(1000 + fp::tokens::duration::QUICK as u64 + 8));
+        assert!(maps.list_shown == 0.0 && !maps.list_scale.moving() && maps.list_fade.is_none());
+    }
+
+    #[test]
+    fn the_list_on_its_way_is_the_list_made_smaller_about_its_corner() {
+        let mut maps = town();
+        let old = Fonts::load();
+        let t0 = Instant::now();
+        maps.down(PEN.0 + 10.0, PEN.1 + 10.0, t0);
+        maps.up(PEN.0 + 10.0, PEN.1 + 10.0, t0);
+        // at rest, open: the list as it stands
+        maps.list_scale.set(1.0);
+        maps.list_fade = None;
+        maps.list_shown = 1.0;
+        let mut open = Canvas::new(device::W, device::H);
+        maps.draw(&mut open, &old);
+        // fully clear at full size on its way: the same picture
+        let mut same = Canvas::new(device::W, device::H);
+        maps.list_shown = 0.9995;
+        maps.draw(&mut same, &old);
+        let ((x, y, w, h), (ox, oy)) = list_place();
+        let frame = fp::bounds(x, y, w, h);
+        let differ = (frame.y0..frame.y1).flat_map(|py| (frame.x0..frame.x1).map(move |px| (px, py))).filter(|&(px, py)| open.get(px, py) != same.get(px, py)).count();
+        assert!(differ * 50 < (frame.width() * frame.height()) as usize, "{differ}");
+        // smaller: the corner it grows from stays where it is, the far corner is the map
+        maps.list_scale.set(LIST_FROM);
+        maps.list_shown = 1.0 - 1e-2;
+        let mut small = Canvas::new(device::W, device::H);
+        maps.draw(&mut small, &old);
+        let mut none = Canvas::new(device::W, device::H);
+        maps.styles_open = false;
+        maps.list_shown = 0.0;
+        maps.draw(&mut none, &old);
+        let (cx, cy) = ((ox * fp::SCALE) as i32, (oy * fp::SCALE) as i32);
+        // just inside the corner it grows from (right edge, top): the list's tone
+        let near = (cx - 30, cy + 30);
+        assert!(small.get(near.0, near.1) | 0xff00_0000 != none.get(near.0, near.1) | 0xff00_0000);
+        // the far corner (left, foot), inside the frame at full size: the map again
+        let far = (frame.x0 + 6, frame.y1 - 6);
+        assert_eq!(small.get(far.0, far.1) | 0xff00_0000, none.get(far.0, far.1) | 0xff00_0000);
     }
 
     #[test]

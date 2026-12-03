@@ -76,7 +76,7 @@ pub struct Ramp {
 }
 
 /// A step of the ramp (0 to 12) as a place in `INKS`.
-fn place(step: usize) -> usize {
+pub fn place(step: usize) -> usize {
     step + 1
 }
 
@@ -187,6 +187,9 @@ pub struct Dress {
     pub level: usize,
     pub on_level: usize,
     pub inks: [usize; 4],
+    /// A field that is searched in (`key-field`): one step off the boxes, never the ground's
+    /// own step (a ground one step from its boxes takes the step on the box's other side).
+    pub field: usize,
 }
 
 /// `dress` in os/colours.js: the roles of the ground (when one is chosen) and of the boxes,
@@ -209,6 +212,7 @@ pub fn dress(ramp: &Ramp, ground: Option<usize>, boxes: Option<usize>, dark: boo
             level: place(level),
             on_level: ramp.inks(level, &[level], &[])[0],
             inks: ramp.inks(g, &[g], &[recess]),
+            field: place(g),
         }
     });
     let pressed = ramp.beside(bx, if b_dark { -1 } else { 1 }, GUARD_PRESSED, true).unwrap_or(bx);
@@ -222,6 +226,13 @@ pub fn dress(ramp: &Ramp, ground: Option<usize>, boxes: Option<usize>, dark: boo
         _ => well,
     };
     let level = step(bx, if b_dark { -2 } else { 4 });
+    // a field that is searched in: one step off the boxes. If that step is the ground's own (a
+    // ground one step from its boxes), the step on the other side of the box, so the field is
+    // never lost in the ground (round 26, os/colours.js)
+    let mut field = if b_dark { well } else { pressed };
+    if ground == Some(field) {
+        field = ramp.beside(bx, if b_dark { 1 } else { -1 }, GUARD_PRESSED, true).unwrap_or(if b_dark { pressed } else { well });
+    }
     let b = Dress {
         base: place(bx),
         pressed: place(pressed),
@@ -231,6 +242,7 @@ pub fn dress(ramp: &Ramp, ground: Option<usize>, boxes: Option<usize>, dark: boo
         level: place(level),
         on_level: ramp.inks(level, &[level], &[])[0],
         inks: ramp.inks(bx, &[bx, well], &[pressed, recess]),
+        field: place(field),
     };
     (g_dark, b_dark, g, b)
 }

@@ -17,7 +17,7 @@ use violet::{
         self as fp,
         interactions,
         parts::{self, Tone, FULL, H},
-        spring::Motion,
+        spring::{Glide, Motion},
         tokens::{self, layout, size, space, spring},
         Style, Typography,
     },
@@ -334,7 +334,8 @@ struct Game {
     seat: Motion,
     /// The sheet "The pawn becomes": seen, and how far below its rest it stands.
     sheet_shown: bool,
-    sheet: Motion,
+    /// (It opens and closes on the one movement of round 27, `spring::Glide`.)
+    sheet: Glide,
     pressed: bool,
 }
 
@@ -362,7 +363,7 @@ impl Game {
             lit: [Fade::at(0.0); 2],
             seat: Motion::at(if phone { 1.0 } else { 0.0 }),
             sheet_shown: false,
-            sheet: Motion::at(0.0),
+            sheet: Glide::at(0.0),
             pressed: false,
         };
         game.lit = [Fade::at(game.lit_now(-1)), Fade::at(game.lit_now(1))];
@@ -521,7 +522,7 @@ impl Game {
             self.carry = None;
             self.sheet_shown = true;
             self.sheet.set(table().sheet_travel());
-            self.sheet.to(0.0, 0.0);
+            self.sheet.to(0.0, true, 0.0, Instant::now());
         } else {
             self.make(m, b'q', carried)
         }
@@ -541,7 +542,7 @@ impl Game {
 
     fn close_sheet(&mut self) {
         self.promotion = None;
-        self.sheet.to(table().sheet_travel(), 0.0);
+        self.sheet.to(table().sheet_travel(), false, 0.0, Instant::now());
     }
 
     fn hit(&self, x: f32, y: f32) -> Target {
@@ -589,7 +590,7 @@ impl Game {
         let now = Instant::now();
         self.answer(now);
         self.seat.advance(now, &spring::SNAP, 0.002);
-        self.sheet.advance(now, &spring::SHEET, 0.05);
+        self.sheet.advance(now);
         if self.sheet_shown && self.promotion.is_none() && !self.sheet.moving() {
             self.sheet_shown = false;
         }
@@ -1175,5 +1176,24 @@ mod tests {
         g.tap(Target::Become(1));
         assert_eq!(g.pos.board[at("a8")], b'R');
         assert!(g.promotion.is_none());
+        // the sheet goes down on the closing glide: at the curve's own speed, never past its place
+        let travel = table().sheet_travel();
+        assert!(g.sheet.target == travel && g.sheet.moving());
+        let t0 = Instant::now();
+        let mut most: f32 = 0.0;
+        for ms in (0..1000).step_by(8) {
+            most = most.max(g.sheet.advance(t0 + Duration::from_millis(ms)));
+        }
+        assert!(most <= travel && !g.sheet.moving());
+    }
+
+    #[test]
+    fn the_sheet_rises_on_the_opening_glide() {
+        let mut g = game();
+        set(&mut g, &[("e8", b'k'), ("a7", b'P'), ("e1", b'K')]);
+        g.select(at("a7"));
+        g.select(at("a8"));
+        let travel = table().sheet_travel();
+        assert!(g.sheet.target == 0.0 && (g.sheet.velocity() + travel / tokens::glide::OPEN).abs() < 0.5);
     }
 }

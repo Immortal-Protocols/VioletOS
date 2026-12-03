@@ -159,9 +159,16 @@ impl Size {
 /// the icon, a little smaller, at the right. Pressed, it takes the pressed tone and travels.
 #[allow(clippy::too_many_arguments)]
 pub fn key(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, size: Size, word: &str, glyph: Option<&str>, tone: Tone, pressed: bool) {
-    let h = size.height();
-    let (fill, ink) = parts::key_tones(tone, pressed);
-    key_in(cv, f, x, y, w, h, size, word, glyph, fill, ink, pressed)
+    key_toned(cv, f, x, y, w, size.height(), size, word, glyph, tone, pressed)
+}
+
+/// A key in a tone, `h` high: its plate is the system's own (`parts::key_plate`), so the
+/// accent key is lit from its corner and grained as the look has it (round 25, `accentKey`).
+#[allow(clippy::too_many_arguments)]
+pub fn key_toned(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, size: Size, word: &str, glyph: Option<&str>, tone: Tone, pressed: bool) {
+    let travel = if pressed { press::TRAVEL } else { 0.0 };
+    parts::key_plate(cv, fp::bounds(x + travel, y + travel, w - 2.0 * travel, h - 2.0 * travel), tone, pressed);
+    key_in(cv, f, x, y, w, h, size, word, glyph, None, parts::key_tones(tone, pressed).1, pressed)
 }
 
 /// The same key in tones of the caller's choosing (a key set into a box, a key that cannot be pressed).

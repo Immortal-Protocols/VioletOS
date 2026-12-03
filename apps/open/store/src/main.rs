@@ -27,8 +27,8 @@ use violet::{
     faceplate::{
         self as fp, art, interactions,
         parts::{self, Row, Tone, FULL, H, W},
-        spring::{self as springs, Motion},
-        tokens::{self, gesture, layout, size, space, spring, Spring},
+        spring::{self as springs, Glide, Motion},
+        tokens::{self, gesture, layout, size, space, spring},
         Hold, Typography,
     },
     keyboard::{self, Key, Keyboard},
@@ -157,7 +157,9 @@ const PLACE: f32 = space::S16;
 /// Where the parts of a page stand, from the top of what scrolls on it (store.js `inspect`):
 /// its window begins under the bar of the back key; the picture 8 into it.
 fn page_top() -> f32 {
-    parts::title_top(true)
+    // 16 under the bar of 48 that holds the back key (store-page measures 100); a page's title
+    // stands higher since round 25 (`parts::title_top(true)`), this window does not
+    parts::title_top(false) + size::CONTROL_MD
 }
 
 /// The picture of an application on its page (`fp-dots size="xl"`).
@@ -171,9 +173,8 @@ fn fact_h() -> f32 {
 /// The page of one application, coming in from the right (`pane` in os/pane.js) or there.
 struct Page {
     id: String,
-    /// How far right of its place the page stands.
-    at: Motion,
-    spring: &'static Spring,
+    /// How far right of its place the page stands: it moves on the one glide of round 27.
+    at: Glide,
     /// It was sent away: it goes on to the right and is gone.
     leaving: bool,
     scroll: f32,
@@ -185,15 +186,16 @@ struct Page {
 impl Page {
     /// A page that comes in from `from` (the right edge, or where one on its way out stood).
     fn new(id: &str, from: f32) -> Self {
-        let mut at = Motion::at(from);
-        at.to(0.0, 0.0);
-        Self { id: id.into(), at, spring: &interactions::push::SPRING, leaving: false, scroll: 0.0, list: fp::scroll::Scroller::new(1.0, 0.0), content: 0.0 }
+        let mut at = Glide::at(from);
+        at.to(0.0, true, 0.0, Instant::now());
+        Self { id: id.into(), at, leaving: false, scroll: 0.0, list: fp::scroll::Scroller::new(1.0, 0.0), content: 0.0 }
     }
 
-    /// Thrown pages keep the finger's speed on the spring a throw has.
+    /// Back to its place (opening) or away to the right (closing), on the one glide (round 27:
+    /// tau 0.085 s opening, 0.07 closing); thrown, it leaves at the finger's speed and never
+    /// passes its place.
     fn send(&mut self, to: f32, velocity: f32) {
-        self.spring = if velocity.abs() > interactions::push::FLICK { &interactions::push::THROWN } else { &interactions::push::SPRING };
-        self.at.to(to, velocity);
+        self.at.to(to, to <= 0.0, velocity, Instant::now());
     }
 }
 
@@ -204,11 +206,10 @@ impl Page {
 #[allow(clippy::too_many_arguments)]
 fn block_key(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, word: &str, glyph: Option<&str>, glyph_last: bool, tone: Tone, pressed: bool) {
     let look = fp::look();
-    let (fill, ink) = parts::key_tones(tone, pressed);
+    let ink = parts::key_tones(tone, pressed).1;
     let travel = if pressed { tokens::press::TRAVEL } else { 0.0 };
-    if let Some(fill) = fill {
-        fp::plate(cv, fp::bounds(x + travel, y + travel, w - 2.0 * travel, h - 2.0 * travel), fill);
-    }
+    // the system's plate: the accent key lit from its corner and grained (round 25, `accentKey`)
+    parts::key_plate(cv, fp::bounds(x + travel, y + travel, w - 2.0 * travel, h - 2.0 * travel), tone, pressed);
     let (style, side, gap, pad) = (look.key_text(), size::ICON_LG, space::S8, space::S24);
     let mid = y + (h - side) / 2.0;
     let top = y + (h - style.line) / 2.0;
@@ -366,9 +367,7 @@ struct Store {
     /// The sheet: asked for, still to be seen, and how far below its rest it stands.
     sheet_open: bool,
     sheet_shown: bool,
-    sheet: Motion,
-    /// The sheet was let go with a flick: it goes on at the finger's speed.
-    sheet_thrown: bool,
+    sheet: Glide,
     /// Fetches in progress and when each began.
     fetching: HashMap<String, Instant>,
     /// What the Agent was asked for and has not arrived yet.
@@ -409,8 +408,7 @@ impl Store {
             kb_on: false,
             sheet_open: false,
             sheet_shown: false,
-            sheet: Motion::at(0.0),
-            sheet_thrown: false,
+            sheet: Glide::at(0.0),
             fetching: HashMap::new(),
             asked: HashSet::new(),
             landed: HashMap::new(),
@@ -718,7 +716,7 @@ impl Store {
         }
     }
 
-    /// Open the page of one application: it comes in from the right on the spring pages move on.
+    /// Open the page of one application: it comes in from the right on the glide (round 27).
     fn inspect(&mut self, id: &str) {
         if self.page.as_ref().is_some_and(|p| !p.leaving) {
             return;
@@ -741,9 +739,9 @@ impl Store {
         self.message.clear();
         self.sheet_open = true;
         self.sheet_shown = true;
-        self.sheet_thrown = false;
+        // round 27: the sheet rises on the one glide (tau 0.085 s), never past its place
         self.sheet.set(self.sheet_travel());
-        self.sheet.to(0.0, 0.0);
+        self.sheet.to(0.0, true, 0.0, Instant::now());
     }
 
     fn hide_sheet(&mut self, velocity: f32) {
@@ -751,8 +749,8 @@ impl Store {
         if self.typing == Some(Field::Address) {
             self.typing = None;
         }
-        self.sheet_thrown = velocity > gesture::FLICK_VELOCITY;
-        self.sheet.to(self.sheet_travel(), velocity);
+        // closing (tau 0.07 s); flicked, it leaves at the finger's speed
+        self.sheet.to(self.sheet_travel(), false, velocity, Instant::now());
     }
 
     /// Hand what is written in the sheet to the Agent.
@@ -1036,8 +1034,7 @@ impl Store {
                     if self.sheet.value + springs::project(velocity, gesture::DECELERATION_FAST) > travel * gesture::DISMISS_FRACTION {
                         self.hide_sheet(velocity);
                     } else {
-                        self.sheet_thrown = velocity.abs() > gesture::FLICK_VELOCITY;
-                        self.sheet.to(0.0, velocity);
+                        self.sheet.to(0.0, true, velocity, Instant::now());
                     }
                 }
                 true
@@ -1057,7 +1054,7 @@ impl Store {
             self.kb_on = on;
         }
         self.keyboard.advance(now);
-        self.sheet.advance(now, if self.sheet_thrown { &spring::THROW } else { &spring::SHEET }, 0.05);
+        self.sheet.advance(now);
         if self.sheet_shown && !self.sheet_open && !self.sheet.moving() {
             self.sheet_shown = false;
             self.sheet.set(0.0);
@@ -1080,7 +1077,7 @@ impl Store {
         let dragging = self.down.as_ref().is_some_and(|d| d.dragged);
         let mut paging = false;
         if let Some(page) = self.page.as_mut() {
-            page.at.advance(now, page.spring, 0.05);
+            page.at.advance(now);
             page.list.resize(page_foot - page_top, page_most);
             if page.list.moving() {
                 page.list.step(now);
@@ -1217,7 +1214,7 @@ impl Store {
             self.row_key(cv, key_x, y + (h - SQUARE) / 2.0, state, drawn, self.pressed == Some(Target::RowKey(i)), spun);
         }
         cv.set_clip(outer);
-        parts::scroll_window(cv, x, top, FULL, foot - top, self.scroll);
+        parts::round_window(cv, x, top, FULL, foot - top);
     }
 
     fn draw_suggestion(&self, cv: &mut Canvas, f: &Typography, entry: &Entry) {
@@ -1343,7 +1340,7 @@ impl Store {
         }
         let reach = y + scroll - top;
         cv.set_clip(outer);
-        parts::scroll_window(cv, x, top, FULL, foot - top, scroll);
+        parts::round_window(cv, x, top, FULL, foot - top);
         parts::back(cv, self.pressed == Some(Target::PageBack));
         // the deck: Get (strong; the spinner while it is fetched, then Open) and the agent's key
         let (deck, get_w, ask_x) = self.page_deck();
@@ -1469,10 +1466,17 @@ fn main() {
     app.enter();
     let mut active = true;
     let mut dirty = true;
+    // where the live grain of the accent keys stood when the screen was last drawn (round 25)
+    let mut grain = parts::grain_step();
     println!("store: ready");
     loop {
         let moving = app.advance();
         dirty |= app.tick();
+        // every screen of the Store shows an accent key: drawn again when the live grain steps on
+        if active && parts::grain_step() != grain {
+            grain = parts::grain_step();
+            dirty = true;
+        }
         if active && dirty {
             app.draw(&mut cv, &f, &old);
             scr.show_all(&cv);
@@ -1480,6 +1484,11 @@ fn main() {
         }
         // one frame at a time while something moves; else until the keyboard needs its time
         let timeout = if active && moving { Some(violet::frame::due()) } else { app.wait().filter(|_| active) };
+        // while in front, the live grain steps on the clock, eight times a second
+        let timeout = match (timeout, parts::grain_wait().filter(|_| active)) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         let mut next = match timeout {
             Some(wait) => match events.recv_timeout(wait) {
                 Ok(e) => Some(e),
@@ -1665,6 +1674,42 @@ mod tests {
         assert_eq!(s.hit(40.0, 250.0), Target::Build);
         assert_eq!(s.hit(320.0, 250.0), Target::Build);
         assert_eq!(s.hit(40.0, 300.0), Target::List);
+    }
+
+    #[test]
+    fn the_sheet_and_the_page_glide_and_never_pass_their_place() {
+        use std::time::Duration;
+        // round 27: one movement, x(t) = 1 − e^(−t/tau); 95 % of the way after three tau
+        let mut s = store();
+        s.show_sheet();
+        let (travel, t0) = (s.sheet_travel(), Instant::now());
+        let mut sheet = s.sheet;
+        assert!((sheet.advance(t0 + Duration::from_millis(255)) - travel * 0.05).abs() < travel * 0.02);
+        let mut least = f32::MAX;
+        for ms in (0..1500).step_by(8) {
+            least = least.min(sheet.advance(t0 + Duration::from_millis(ms)));
+        }
+        assert!(least >= 0.0 && !sheet.moving(), "the sheet passed its place: {least}");
+        // flicked down it leaves at the finger's speed: further after 30 ms than when let go still
+        s.sheet.set(0.0);
+        s.hide_sheet(0.0);
+        let (mut still, t1) = (s.sheet, Instant::now());
+        s.show_sheet();
+        s.sheet.set(0.0);
+        s.hide_sheet(9000.0);
+        let mut flicked = s.sheet;
+        let at = |g: &mut Glide, t: Instant| g.advance(t + Duration::from_millis(30));
+        assert!(at(&mut flicked, t1) > at(&mut still, t1));
+        // a page comes in from the right on the opening glide and goes on the closing one
+        let mut page = Page::new("weather", W);
+        let t2 = Instant::now();
+        assert!((page.at.advance(t2 + Duration::from_millis(255)) - W * 0.05).abs() < W * 0.02);
+        page.at.set(0.0);
+        page.send(W, 0.0);
+        let t3 = Instant::now();
+        // closing, tau 0.07: 1 − e^(−1) of the way after 70 ms
+        assert!((page.at.advance(t3 + Duration::from_millis(70)) - W * 0.632).abs() < W * 0.02);
+        assert!(page.at.advance(t3 + Duration::from_secs(2)) <= W && !page.at.moving());
     }
 
     #[test]

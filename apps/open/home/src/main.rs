@@ -51,78 +51,102 @@ impl Drag {
 
 use violet::CITIES;
 
-/// The soft edge over the top of Home (Round 22: blur alone, six layers, there as Home has
-/// scrolled): Home draws into the screen's own surface, so the sharp rows under the edge are
-/// kept here and every present lays the blur over them anew from these.
+/// Home's top edge, the glass (round 26; round 27: never faded in, its height follows the
+/// scrolling, `violet::faceplate::soft`). Home draws into the screen's own surface, so the
+/// sharp rows under the edge are kept here. The glass is drawn anew only when what lies under
+/// it has changed (Home scrolled, a part drawn there, the edge grown or the tone chosen anew):
+/// at rest the strip on the surface is kept.
 struct Edge {
-    soft: violet::faceplate::soft::Soft,
+    glass: violet::faceplate::soft::Glass,
+    /// the sharp rows under the edge (its whole height)
     clean: Vec<u32>,
-    blurred: bool,
+    /// the rows of the surface that hold the glass now (0: none)
+    rows: usize,
+    /// the scroll and the tone the glass on the surface was drawn for
+    drawn: (f32, Option<u32>),
 }
 
 thread_local! {
-    static EDGE: std::cell::RefCell<Edge> = std::cell::RefCell::new(Edge { soft: violet::faceplate::soft::Soft::new(), clean: Vec::new(), blurred: false });
+    static EDGE: std::cell::RefCell<Edge> = std::cell::RefCell::new(Edge { glass: violet::faceplate::soft::Glass::new(), clean: Vec::new(), rows: 0, drawn: (0.0, None) });
 }
 
-/// How much of the edge Home has now.
-fn edge_amount(home: &bento::Home, s: &ui::State) -> f32 {
-    if home.searching || home.editing || s.sheet.is_some() {
-        0.0
+/// How far Home has scrolled under its top edge, when the glass is there: always on Home (in
+/// edit mode too), not while search or the power sheet stands over it. At rest nothing but
+/// the ground lies under the status bar, and the glass of a flat ground is the ground.
+fn edge_scroll(home: &bento::Home, s: &ui::State) -> Option<f32> {
+    if home.searching || s.sheet.is_some() || home.scroll <= 0.0 {
+        None
     } else {
-        violet::faceplate::soft::amount(home.scroll)
+        Some(home.scroll)
     }
 }
 
-/// The sharp rows back on the screen's surface, before anything reads them.
+/// The ground's tone over the glass with frost (`topEdge`); anything else is glass.
+fn edge_tint() -> Option<u32> {
+    let look = violet::faceplate::look();
+    tint_of(&look.settings, look.ground.chassis)
+}
+
+/// `topEdge` read by name: frost lays the ground's tone (`chassis`), glass and anything else
+/// nothing.
+fn tint_of(settings: &violet::faceplate::look::Settings, chassis: u32) -> Option<u32> {
+    settings.is("topEdge", "frost").then_some(chassis)
+}
+
+/// The sharp rows back on the screen's surface, before anything reads or moves them.
 fn unblur(c: &mut Canvas) {
     EDGE.with(|e| {
         let mut e = e.borrow_mut();
-        if e.blurred {
-            let n = violet::faceplate::soft::rows() * c.w;
+        if e.rows > 0 {
+            let n = e.rows * c.w;
             c.px[..n].copy_from_slice(&e.clean[..n]);
-            e.blurred = false;
+            e.rows = 0;
         }
     });
 }
 
-/// Present `r`, with the soft edge laid over the top as Home has it.
+/// Present `r`, with the glass over the top as Home has it now.
 fn show(c: &mut Canvas, screen: &mut Screen, r: Rect, home: &bento::Home, s: &ui::State) {
-    let amount = edge_amount(home, s);
-    let rows = violet::faceplate::soft::rows() as i32;
-    let blurred = EDGE.with(|e| e.borrow().blurred);
-    if r.is_empty() || (amount <= 0.0 && !blurred) {
-        screen.show(c, r);
-        return;
-    }
+    use violet::faceplate::soft;
+    let scroll = edge_scroll(home, s);
     let w = c.w;
-    let reach = violet::faceplate::soft::rows() + violet::faceplate::soft::PAD;
     EDGE.with(|e| {
         let e = &mut *e.borrow_mut();
-        e.clean.resize(reach * w, 0);
-        if !e.blurred {
-            e.clean.copy_from_slice(&c.px[..reach * w]);
-        } else {
-            // what was drawn since is sharp on the surface; the rows under the edge always are
-            let fresh = r.intersect(Rect::new(0, 0, w as i32, rows));
-            for y in fresh.y0..fresh.y1 {
-                let at = y as usize * w;
-                e.clean[at + fresh.x0 as usize..at + fresh.x1 as usize].copy_from_slice(&c.px[at + fresh.x0 as usize..at + fresh.x1 as usize]);
+        let need = scroll.map_or(0, soft::rows_at);
+        let band = need.max(e.rows);
+        if band == 0 {
+            screen.show(c, r);
+            return;
+        }
+        let tint = scroll.and_then(|_| edge_tint());
+        let key = (scroll.unwrap_or(-1.0), tint);
+        let fresh = r.intersect(Rect::new(0, 0, w as i32, band as i32));
+        if fresh.is_empty() && need == e.rows && key == e.drawn {
+            screen.show(c, r);
+            return;
+        }
+        // the sharp strip: what was drawn since is sharp on the surface, and so is every row
+        // the glass did not cover; the others are the kept ones
+        e.clean.resize(soft::rows() * w, 0);
+        for y in 0..band {
+            let at = y * w;
+            if y >= e.rows {
+                e.clean[at..at + w].copy_from_slice(&c.px[at..at + w]);
+            } else if (fresh.y0..fresh.y1).contains(&(y as i32)) {
+                let (x0, x1) = (at + fresh.x0 as usize, at + fresh.x1 as usize);
+                e.clean[x0..x1].copy_from_slice(&c.px[x0..x1]);
             }
-            let under = rows as usize * w;
-            e.clean[under..].copy_from_slice(&c.px[under..reach * w]);
         }
-        let n = rows as usize * w;
-        if amount > 0.0 {
-            let look = violet::faceplate::look();
-            let tint = (!look.settings.is("topEdge", "blur")).then_some(look.ground.chassis);
-            e.soft.apply(&e.clean, &mut c.px[..n], w, amount, tint);
-            e.blurred = true;
-        } else {
-            c.px[..n].copy_from_slice(&e.clean[..n]);
-            e.blurred = false;
+        if let Some(scroll) = scroll {
+            e.glass.draw(&e.clean[..need * w], &mut c.px[..need * w], w, scroll, tint);
         }
+        if e.rows > need {
+            c.px[need * w..e.rows * w].copy_from_slice(&e.clean[need * w..e.rows * w]);
+        }
+        e.rows = need;
+        e.drawn = key;
+        screen.show(c, r.union(Rect::new(0, 0, w as i32, band as i32)));
     });
-    screen.show(c, r.union(Rect::new(0, 0, w as i32, rows)));
 }
 
 /// Keys from the keyboard while Home searches: letters narrow what is found; the black key
@@ -391,7 +415,7 @@ fn main() {
     // frames of a coast, its first and last, the longest gap
     let mut coast = (0u32, Instant::now(), Instant::now(), Duration::ZERO);
     loop {
-        let timeout = if focused && pull.is_some() && (pull_needs_draw || pull.as_ref().is_some_and(|p| p.target.is_some())) {
+        let timeout = if focused && pull.is_some() && (pull_needs_draw || pull.as_ref().is_some_and(|p| p.target.is_some() && !p.held())) {
             next_pull_draw.saturating_duration_since(Instant::now())
         } else if focused && (grid.moving() || (home.editing && (home.lifted.is_none() || home.foot.moving(Instant::now())))) {
             // a throw, or edit mode's tremble (or the bin in the key at the foot while a tile is
@@ -911,7 +935,7 @@ fn main() {
             if let Some(p) = pull.as_mut() {
                 let now = Instant::now();
                 let settling = p.target.is_some();
-                if now >= next_pull_draw && (settling || pull_needs_draw) {
+                if now >= next_pull_draw && ((settling && !p.held()) || pull_needs_draw) {
                     next_pull_draw = now + DISPLAY_PERIOD;
                     pull_needs_draw = false;
                     if settling && p.step() {
@@ -1188,6 +1212,30 @@ fn main() {
 #[cfg(test)]
 mod preview {
     use super::ui;
+
+    #[test]
+    fn the_glass_is_on_home_once_scrolled_and_frost_alone_lays_the_tone() {
+        // round 27: always there on Home (edit mode too) once it has scrolled; not under search
+        // or the power sheet; at 0 only the ground lies under the status bar
+        let mut s = state(0);
+        let mut home = super::bento::Home::new();
+        assert_eq!(super::edge_scroll(&home, &s), None);
+        home.scroll = 14.0;
+        assert_eq!(super::edge_scroll(&home, &s), Some(14.0));
+        home.editing = true;
+        assert_eq!(super::edge_scroll(&home, &s), Some(14.0));
+        home.searching = true;
+        assert_eq!(super::edge_scroll(&home, &s), None);
+        home.searching = false;
+        s.sheet = Some(Default::default());
+        assert_eq!(super::edge_scroll(&home, &s), None);
+        // topEdge by name: frost the tone, glass (and round 24's blur, read as glass) none
+        use violet::faceplate::look::settings_from;
+        assert_eq!(super::tint_of(&settings_from(&[("topEdge", "frost")]), 0xff12_3456), Some(0xff12_3456));
+        assert_eq!(super::tint_of(&settings_from(&[("topEdge", "glass")]), 0xff12_3456), None);
+        assert_eq!(super::tint_of(&settings_from(&[("topEdge", "blur")]), 0xff12_3456), None);
+        assert_eq!(super::tint_of(&settings_from(&[]), 0xff12_3456), None);
+    }
 
     /// How long one frame takes to draw on the processor (the software path), for the
     /// report on smoothness: `cargo test -p home --release -- --ignored --nocapture frame_time`.

@@ -1,14 +1,20 @@
-//! Community (HANDOFF round 25, "Community"; os/apps/community.js at a4d9ef6): the people who
-//! build the system, on the Earth.
+//! Community (HANDOFF rounds 25 and 27, "Community"; os/apps/community.js at a445383): the
+//! people who build the system, on the Earth.
 //!
 //!   the figure     how many contributors there are (`readout-xl`), and under it in fine print
 //!                  with a lamp "contributors · N at work now"
-//!   the globe      the Earth as dots, turning by itself and under the finger (globe.rs); a dot
-//!                  for each contributor with a place, lit while they are at work
+//!   the globe      the Earth at night (globe.rs): a ball in the strong tone as wide as the
+//!                  boxes, land in rows of dots lit from one side, a point of light for each
+//!                  contributor with a place, in the accent with a glow while they are at work.
+//!                  It turns by itself, and under the finger; let go, it keeps the hand's speed
+//!                  and falls back to its own
 //!   the line       under the globe, who it was last: name, place, state, their number; a touch
-//!                  on a dot makes it about them
-//!   the deck       Contributors (a list of everyone, the most contributions first) and the
-//!                  agent's key ("How can I contribute to the system?")
+//!                  on a point makes it about them
+//!   the deck       one key, Contributors (a list of everyone, the most contributions first);
+//!                  the agent's key is gone (round 27)
+//!
+//! The list's page comes from the right and goes back on the one movement of round 27
+//! (`spring::Glide`); its window is cut by its round corners and nothing else.
 //!
 //! The people are the project's own (people.rs: a snapshot of its log, built in).
 mod globe;
@@ -26,8 +32,8 @@ use violet::{
         interactions::push,
         parts::{self, Tone},
         scroll::Scroller,
-        spring::{self as springs, Motion},
-        tokens::{device::HANDSET, gesture, layout, press, size, space, Spring},
+        spring::{self as springs, Glide},
+        tokens::{device::HANDSET, gesture, layout, press, size, space},
         Style, Typography,
     },
     Canvas, Color, Screen,
@@ -39,7 +45,10 @@ const H: f32 = parts::H;
 const GLOBE_SLOP: f32 = 3.0;
 /// How many of the finger's last samples are kept for its speed.
 const TRAIL: usize = 16;
-const ASK: &str = "How can I contribute to the system?";
+/// The globe's turning is sampled no more often than this (s) for the hand's speed, and a
+/// hand still for longer than this (s) before it lifts throws nothing (`onMove`, `onEnd`).
+const SPIN_SAMPLE: f32 = 0.004;
+const SPIN_STILL: f32 = 0.09;
 
 // ---------------------------------------------------------------- where things stand
 
@@ -63,10 +72,11 @@ fn line_top() -> f32 {
     deck_top() - layout::SEAM - fp::look().control_lg
 }
 
-/// The globe's room: everything between the fine print and the line, a seam from each.
+/// The globe's room: as wide as the boxes, everything between the fine print and the line, a
+/// seam from each.
 fn globe_room() -> (f32, f32, f32, f32) {
     let top = now_top() + fp::t().fine.line + layout::SEAM;
-    (0.0, top, W, line_top() - layout::SEAM - top)
+    (layout::MARGIN, top, parts::FULL, line_top() - layout::SEAM - top)
 }
 
 fn ball() -> Ball {
@@ -74,14 +84,9 @@ fn ball() -> Ball {
     Ball::in_room(x, y, w, h)
 }
 
+/// The one key at the foot, as wide as the boxes.
 fn contributors_key() -> (f32, f32, f32, f32) {
-    let k = fp::look().key;
-    (layout::MARGIN, deck_top(), parts::FULL - k - layout::SEAM, k)
-}
-
-fn ask_key() -> (f32, f32, f32, f32) {
-    let k = fp::look().key;
-    (W - layout::MARGIN - k, deck_top(), k, k)
+    (layout::MARGIN, deck_top(), parts::FULL, fp::look().key)
 }
 
 /// The list's page: the back key, the title 16 under it, what scrolls 16 under the title.
@@ -120,7 +125,6 @@ fn data_style() -> Style {
 enum Target {
     Globe,
     Contributors,
-    Ask,
     Back,
     /// The strip at the list page's left edge: it draws the page back (os/pane.js, the grip).
     Grip,
@@ -141,11 +145,34 @@ struct Down {
     /// The finger's last samples across (x, µs), the newest at `next - 1`, for the grip's speed.
     trail: [(f32, u64); TRAIL],
     next: usize,
+    /// The globe's turning under the finger: the yaw and the time (µs) of the last sample,
+    /// and the speed (rad a second), each new sample weighing half.
+    spun: (f32, u64, f32),
 }
 
 impl Down {
     fn at(target: Target, x: f32, y: f32, turn: Turn, t_us: u64) -> Self {
-        Down { target, x, y, turn, moved: false, trail: [(x, t_us); TRAIL], next: 1 }
+        Down { target, x, y, turn, moved: false, trail: [(x, t_us); TRAIL], next: 1, spun: (turn.yaw, t_us, 0.0) }
+    }
+
+    /// The globe stands turned to `yaw` at `t_us`: the hand's speed is read again.
+    fn spin(&mut self, yaw: f32, t_us: u64) {
+        let (was, at, speed) = self.spun;
+        let dt = t_us.saturating_sub(at) as f32 / 1e6;
+        if dt > SPIN_SAMPLE {
+            self.spun = (yaw, t_us, speed * 0.5 + (yaw - was) / dt * 0.5);
+        }
+    }
+
+    /// The speed the globe keeps when the finger lifts at `t_us`: the hand's, at most
+    /// `THROWN_MOST`, or its own if the hand had stopped.
+    fn thrown(&self, t_us: u64) -> f32 {
+        let (_, at, speed) = self.spun;
+        if (t_us.saturating_sub(at) as f32 / 1e6) < SPIN_STILL {
+            speed.clamp(-globe::THROWN_MOST, globe::THROWN_MOST)
+        } else {
+            globe::SPIN
+        }
     }
 
     /// A new sample of the finger across.
@@ -191,6 +218,12 @@ struct Community {
     marks: Vec<Mark>,
     owner: Vec<usize>,
     turn: Turn,
+    /// How fast the globe turns by itself now (rad a second): its own, or a hand's falling
+    /// back to it.
+    speed: f32,
+    /// Whether the marks have been told once who is at work (a flare is for someone who
+    /// begins while the application is open, not for all who were at work when it opened).
+    primed: bool,
     /// The person whose dot was touched.
     chosen: Option<usize>,
     page: Page,
@@ -210,7 +243,7 @@ impl Community {
         let mut owner = Vec::new();
         for (i, p) in people.iter().enumerate() {
             if let Some(place) = &p.place {
-                marks.push(Mark { at: globe::unit(place.lat.to_radians(), place.lon.to_radians()), on: false, id: i });
+                marks.push(Mark { at: globe::unit(place.lat.to_radians(), place.lon.to_radians()), on: false, id: i, began: None });
                 owner.push(i);
             }
         }
@@ -218,7 +251,7 @@ impl Community {
         if let Some(t) = held {
             turn.yaw += globe::SPIN * t;
         }
-        Self { people, marks, owner, turn, chosen: None, page: Page::Globe, scroll: Scroller::new(1.0, 0.0), down: None, pressed: Target::None, t: held.unwrap_or(0.0), ticked: Instant::now(), held }
+        Self { people, marks, owner, turn, speed: globe::SPIN, primed: false, chosen: None, page: Page::Globe, scroll: Scroller::new(1.0, 0.0), down: None, pressed: Target::None, t: held.unwrap_or(0.0), ticked: Instant::now(), held }
     }
 
     fn at_work(&self, now: i64) -> usize {
@@ -234,7 +267,8 @@ impl Community {
         }
     }
 
-    /// The globe moves on: it turns by itself unless a finger holds it.
+    /// The globe moves on: it turns by itself unless a finger holds it, at the speed a hand
+    /// left it falling back to its own.
     fn tick(&mut self, now_unix: i64) {
         let now = Instant::now();
         let dt = now.duration_since(self.ticked).as_secs_f32().min(0.05);
@@ -243,12 +277,19 @@ impl Community {
             self.t += dt;
             // a finger resting on the globe does not hold it; one that turns it does
             if !self.down.is_some_and(|d| d.target == Target::Globe && d.moved) {
-                self.turn.yaw += globe::SPIN * dt;
+                self.speed = globe::fall_back(self.speed, dt);
+                self.turn.yaw += self.speed * dt;
             }
         }
         for m in &mut self.marks {
-            m.on = self.people[m.id].on(now_unix);
+            let on = self.people[m.id].on(now_unix);
+            if on && !m.on && self.primed {
+                // someone begins: their glow flares once
+                m.began = Some(self.t);
+            }
+            m.on = on;
         }
+        self.primed = true;
     }
 
     /// The globe needs frames: it is shown and its clock runs.
@@ -259,7 +300,6 @@ impl Community {
     fn hit(&self, x: f32, y: f32) -> Target {
         match self.page {
             Page::Globe if inside(contributors_key(), x, y) => Target::Contributors,
-            Page::Globe if inside(ask_key(), x, y) => Target::Ask,
             Page::Globe if inside(globe_room(), x, y) => Target::Globe,
             Page::Globe => Target::None,
             Page::List if parts::back_hit(x, y) => Target::Back,
@@ -297,6 +337,7 @@ impl Community {
         let (x, y, w, h) = globe_room();
         let clip = cv.clip();
         cv.set_clip(clip.intersect(fp::bounds(x, y, w, h)));
+        // nothing is drawn beyond the ball: the room round it is the ground
         cv.fill(cv.clip(), fp::g().chassis);
         let chosen = self.chosen.and_then(|p| self.owner.iter().position(|&o| o == p));
         globe::draw(cv, ball(), self.turn, &self.marks, chosen, self.t);
@@ -327,10 +368,8 @@ impl Community {
         let block = t.label.line + t.fine.line;
         parts::clip(cv, f, t.label, &words.who, text_x, ly + (lh - block) / 2.0, room, bx.ink_1);
         parts::clip(cv, f, t.fine, &words.what, text_x, ly + (lh - block) / 2.0 + t.label.line, room, bx.ink_2);
-        // the deck
+        // the deck: one key
         parts::large_key(cv, f, contributors_key(), "Contributors", "people", Tone::Strong, self.pressed == Target::Contributors);
-        let (ax, ay, aw, ah) = ask_key();
-        parts::key(cv, f, ax, ay, aw, ah, "", Some("mic"), Tone::Accent, self.pressed == Target::Ask);
         fp::home_indicator(cv);
     }
 
@@ -375,7 +414,8 @@ impl Community {
             y += h + layout::SEAM;
         }
         cv.set_clip(clip);
-        parts::scroll_window(cv, 0.0, top, W, foot - top, scroll);
+        // the window is cut by its round corners and nothing else (round 27: no blurred edge)
+        parts::round_window(cv, 0.0, top, W, foot - top);
         fp::home_indicator(cv);
     }
 
@@ -414,20 +454,33 @@ fn held_seconds() -> Option<f32> {
     None
 }
 
-/// A page on its way: how far the list page still is from its place (device px), a picture
-/// of the globe's screen and one of the list, the spring it moves on, and whether a finger
-/// holds it (drawing it back from the left edge).
+/// A page on its way: how far the list page still is from its place (device px), on the one
+/// movement of round 27, a picture of the globe's screen and one of the list, and whether a
+/// finger holds it (drawing it back from the left edge).
 struct Sliding {
-    pos: Motion,
+    pos: Glide,
     under: Vec<Color>,
     page: Vec<Color>,
-    spring: Spring,
     held: bool,
 }
 
 impl Sliding {
-    fn new(pos: Motion, under: Vec<Color>, page: Vec<Color>) -> Self {
-        Sliding { pos, under, page, spring: push::SPRING, held: false }
+    fn new(pos: Glide, under: Vec<Color>, page: Vec<Color>) -> Self {
+        Sliding { pos, under, page, held: false }
+    }
+
+    /// The page arrives from the right (opening) …
+    fn opening(under: Vec<Color>, page: Vec<Color>, now: Instant) -> Self {
+        let mut pos = Glide::at(violet::W as f32);
+        pos.to(0.0, true, 0.0, now);
+        Sliding::new(pos, under, page)
+    }
+
+    /// … and goes back to the right, what lies under coming out from under it (closing).
+    fn closing(under: Vec<Color>, page: Vec<Color>, now: Instant) -> Self {
+        let mut pos = Glide::at(0.0);
+        pos.to(violet::W as f32, false, 0.0, now);
+        Sliding::new(pos, under, page)
     }
 }
 
@@ -440,16 +493,16 @@ fn pictures(app: &Community, fonts: &Typography, now: i64) -> (Vec<Color>, Vec<C
     (under.px.to_vec(), page.px.to_vec())
 }
 
-/// The list page let go at `at` (device px from its place) with the finger's speed `v`
+/// The list page let go where it is (device px from its place) with the finger's speed `v`
 /// (logical px a second): it leaves if where its momentum points is past half the screen
-/// (os/pane.js), on the thrown spring when it was flicked. Whether it leaves.
-fn let_go(s: &mut Sliding, v: f32) -> bool {
+/// (os/pane.js), closing; else it goes back to its place, opening. Either way on the glide,
+/// shortened by a hand faster than the curve begins. Whether it leaves.
+fn let_go(s: &mut Sliding, v: f32, now: Instant) -> bool {
     let w = violet::W as f32;
     let v = v * fp::SCALE;
     let gone = s.pos.value + springs::project(v, gesture::DECELERATION_FAST) > w * push::DISMISS;
     s.held = false;
-    s.spring = if v.abs() > push::FLICK * fp::SCALE { push::THROWN } else { push::SPRING };
-    s.pos.to(if gone { w } else { 0.0 }, v);
+    s.pos.to(if gone { w } else { 0.0 }, !gone, v, now);
     gone
 }
 
@@ -476,7 +529,7 @@ fn handle(app: &mut Community, shell: &mut Shell, event: &violet::Event, fonts: 
         app.pressed = Target::None;
         // a page the finger was drawing back is let go where it is
         if let Some(s) = shell.sliding.as_mut().filter(|s| s.held) {
-            if let_go(s, 0.0) {
+            if let_go(s, 0.0, Instant::now()) {
                 app.page = Page::Globe;
             }
         }
@@ -492,7 +545,7 @@ fn handle(app: &mut Community, shell: &mut Shell, event: &violet::Event, fonts: 
     match event.kind {
         device::TOUCH_DOWN => {
             let target = app.hit(x, y);
-            app.pressed = if matches!(target, Target::Contributors | Target::Ask | Target::Back) { target } else { Target::None };
+            app.pressed = if matches!(target, Target::Contributors | Target::Back) { target } else { Target::None };
             if target == Target::List {
                 let (top, foot) = window();
                 app.scroll.resize(foot - top, most_scroll(fonts, app.people.len()));
@@ -508,6 +561,7 @@ fn handle(app: &mut Community, shell: &mut Shell, event: &violet::Event, fonts: 
                 Target::Globe => {
                     // the globe turns with the finger
                     if app.drag_globe(&mut down, x, y) {
+                        down.spin(app.turn.yaw, stamp);
                         shell.dirty |= app.held.is_some();
                     }
                 }
@@ -527,7 +581,7 @@ fn handle(app: &mut Community, shell: &mut Shell, event: &violet::Event, fonts: 
                         down.moved = true;
                         down.x += dx.signum() * dx.abs().min(gesture::SLOP);
                         let (under, page) = pictures(app, fonts, now);
-                        shell.sliding = Some(Sliding { held: true, ..Sliding::new(Motion::at(0.0), under, page) });
+                        shell.sliding = Some(Sliding { held: true, ..Sliding::new(Glide::at(0.0), under, page) });
                     }
                     down.sample(x, stamp);
                     if let Some(s) = shell.sliding.as_mut() {
@@ -559,9 +613,11 @@ fn handle(app: &mut Community, shell: &mut Shell, event: &violet::Event, fonts: 
             let pressed = std::mem::replace(&mut app.pressed, Target::None);
             match down.target {
                 Target::Globe if !down.moved => app.choose(x, y),
+                // let go, the globe keeps the hand's speed and falls back to its own
+                Target::Globe => app.speed = down.thrown(stamp),
                 Target::Grip if down.moved => {
                     if let Some(s) = shell.sliding.as_mut() {
-                        if let_go(s, down.speed(x, stamp)) {
+                        if let_go(s, down.speed(x, stamp), Instant::now()) {
                             app.page = Page::Globe;
                         }
                     }
@@ -572,20 +628,13 @@ fn handle(app: &mut Community, shell: &mut Shell, event: &violet::Event, fonts: 
                     app.scroll.set(0.0);
                     app.page = Page::List;
                     let (under, page) = pictures(app, fonts, now);
-                    let mut pos = Motion::at(violet::W as f32);
-                    pos.to(0.0, 0.0);
-                    shell.sliding = Some(Sliding::new(pos, under, page));
+                    shell.sliding = Some(Sliding::opening(under, page, Instant::now()));
                 }
                 Target::Back if pressed == Target::Back => {
                     // and goes back to the right, the globe coming out from under it
                     let (under, page) = pictures(app, fonts, now);
                     app.page = Page::Globe;
-                    let mut pos = Motion::at(0.0);
-                    pos.to(violet::W as f32, 0.0);
-                    shell.sliding = Some(Sliding::new(pos, under, page));
-                }
-                Target::Ask if pressed == Target::Ask => {
-                    let _ = fp::ask_agent(ASK);
+                    shell.sliding = Some(Sliding::closing(under, page, Instant::now()));
                 }
                 _ => {}
             }
@@ -620,10 +669,10 @@ fn main() {
                 said = Some((now, app.chosen));
             }
             if let Some(s) = shell.sliding.as_mut() {
-                // a page on its way: on its spring, or where the finger holds it
+                // a page on its way: on its glide, or where the finger holds it
                 if !s.held || shell.dirty {
                     if !s.held {
-                        s.pos.advance(Instant::now(), &s.spring, 0.5);
+                        s.pos.advance(Instant::now());
                     }
                     slide(&mut cv, &s.under, &s.page, s.pos.value.round() as i32);
                     screen.show_all(&cv);
@@ -692,14 +741,15 @@ mod tests {
     #[test]
     fn the_parts_stand_where_the_reference_measures_them() {
         let _look = dressed(&[]);
-        // handoff/screens/community.json at a4d9ef6: the figure's line from 106, the lamp at
-        // 171, the globe's room 186 to 635, the line 639 (64 high), the deck 707 (81 high)
+        // handoff/screens/community.json at a445383: the figure's line from 106, the lamp at
+        // 171, the globe's canvas 12, 186, 336 × 449 (the ball 168 round in its middle), the
+        // line 639 (64 high), the one key 12, 707, 336 × 81
         assert_eq!(figure_top(), 106.0);
         assert_eq!(now_top() + (fp::t().fine.line - size::LAMP_MD) / 2.0, 171.0);
-        assert_eq!(globe_room(), (0.0, 186.0, 360.0, 449.0));
+        assert_eq!(globe_room(), (12.0, 186.0, 336.0, 449.0));
+        assert_eq!(ball(), Ball { cx: 180.0, cy: 410.5, r: 168.0 });
         assert_eq!(line_top(), 639.0);
-        assert_eq!(contributors_key(), (12.0, 707.0, 251.0, 81.0));
-        assert_eq!(ask_key(), (267.0, 707.0, 81.0, 81.0));
+        assert_eq!(contributors_key(), (12.0, 707.0, 336.0, 81.0));
         // community-list.json: the title's text at 89 (its line from 92), the label at 146,
         // the first row at 170
         assert_eq!(page_title_top(), 92.0);
@@ -810,7 +860,7 @@ mod tests {
         assert!(s.held && (s.pos.value - (80.0 - 10.0 - gesture::SLOP) * fp::SCALE).abs() < 1e-3);
         handle(&mut app, &mut shell, &touch(device::TOUCH_UP, 80.0, 401.0, 1_400_000), &f, now);
         let s = shell.sliding.as_ref().unwrap();
-        assert!(!s.held && s.pos.target == 0.0 && app.page == Page::List);
+        assert!(!s.held && s.pos.target == 0.0 && s.pos.moving() && app.page == Page::List);
         // a drag past half the screen: it leaves, and the globe's screen is there again
         shell.sliding = None;
         handle(&mut app, &mut shell, &touch(device::TOUCH_DOWN, 10.0, 400.0, 2_000_000), &f, now);
@@ -848,18 +898,73 @@ mod tests {
 
     #[test]
     fn a_page_let_go_leaves_where_its_momentum_points() {
+        use violet::faceplate::tokens::glide;
         let w = violet::W as f32;
-        let page = |at: f32| Sliding::new(Motion::at(at), Vec::new(), Vec::new());
-        // slow, short of half: back to its place on the page's spring
+        let page = |at: f32| Sliding::new(Glide::at(at), Vec::new(), Vec::new());
+        let now = Instant::now();
+        // slow, short of half: back to its place, opening (the curve's own speed: way / tau)
         let mut s = page(100.0);
-        assert!(!let_go(&mut s, 0.0));
-        assert_eq!((s.pos.target, s.spring.response), (0.0, push::SPRING.response));
-        // slow, past half: it leaves
+        assert!(!let_go(&mut s, 0.0, now));
+        assert!(s.pos.target == 0.0 && (s.pos.velocity() + 100.0 / glide::OPEN).abs() < 1e-2);
+        // slow, past half: it leaves, closing
         let mut s = page(w * 0.6);
-        assert!(let_go(&mut s, 0.0) && s.pos.target == w);
-        // flicked from near its place: it leaves on the thrown spring
+        assert!(let_go(&mut s, 0.0, now) && s.pos.target == w);
+        assert!((s.pos.velocity() - (w * 0.4) / glide::CLOSE).abs() < 1e-2);
+        // flicked from near its place: it leaves, and a hand faster than the curve begins
+        // shortens it so that it goes on at the hand's speed (no jump, nothing past its place)
         let mut s = page(40.0);
-        assert!(let_go(&mut s, 2000.0) && s.spring.response == push::THROWN.response);
+        assert!(let_go(&mut s, 8000.0, now));
+        assert!((s.pos.velocity() - 8000.0 * fp::SCALE).abs() < 1.0, "{}", s.pos.velocity());
+        let mut most: f32 = 0.0;
+        for ms in (0..1000).step_by(8) {
+            most = most.max(s.pos.advance(now + std::time::Duration::from_millis(ms)));
+        }
+        assert!(most <= w && !s.pos.moving());
+    }
+
+    #[test]
+    fn the_list_opens_and_closes_on_the_glide() {
+        use std::time::Duration;
+        let now = Instant::now();
+        let w = violet::W as f32;
+        // a page from the right: 95 % of the way after three taus, never past its place
+        let mut s = Sliding::opening(Vec::new(), Vec::new(), now);
+        let at = s.pos.advance(now + Duration::from_millis(255));
+        assert!((at - w * 0.05).abs() < 4.0 && at >= 0.0, "{at}");
+        let mut s = Sliding::closing(Vec::new(), Vec::new(), now);
+        let at = s.pos.advance(now + Duration::from_millis(210));
+        assert!((at - w * 0.95).abs() < 4.0 && at <= w, "{at}");
+    }
+
+    #[test]
+    fn let_go_the_globe_keeps_the_hands_speed_at_most_four() {
+        let mut down = Down::at(Target::Globe, 100.0, 400.0, Turn::default(), 1_000_000);
+        // turned 0.05 rad every 16 ms: about 3 rad a second, read with each sample weighing half
+        for i in 1..=12u64 {
+            down.spin(globe::YAW + 0.05 * i as f32, 1_000_000 + 16_000 * i);
+        }
+        let v = down.thrown(1_000_000 + 16_000 * 12 + 10_000);
+        assert!((v - 3.125).abs() < 0.01, "{v}");
+        // lifted after the hand had stopped: the globe's own speed
+        assert_eq!(down.thrown(1_000_000 + 16_000 * 12 + 200_000), globe::SPIN);
+        // faster than four: four
+        let mut fast = Down::at(Target::Globe, 100.0, 400.0, Turn::default(), 0);
+        for i in 1..=12u64 {
+            fast.spin(globe::YAW - 0.5 * i as f32, 16_000 * i);
+        }
+        assert_eq!(fast.thrown(16_000 * 12), -globe::THROWN_MOST);
+    }
+
+    #[test]
+    fn someone_who_begins_flares_but_not_those_at_work_when_it_opened() {
+        let now = 1_796_300_000;
+        let people = vec![someone("a", 1, now - 60, Some(("Berlin", 52.52, 13.4))), someone("b", 1, now - 99_999, Some(("Lima", -12.05, -77.04)))];
+        let mut app = Community::new(people, Some(1.0));
+        app.tick(now);
+        assert!(app.marks[0].on && app.marks[0].began.is_none());
+        app.people[1].last = now;
+        app.tick(now);
+        assert!(app.marks[1].on && app.marks[1].began == Some(1.0));
     }
 
     #[test]

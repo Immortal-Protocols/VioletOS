@@ -419,8 +419,16 @@ impl Home {
             .map(|t| t.row + t.height)
             .max()
             .unwrap_or(0);
-        (grid_y() + STEP * rows as f32 - layout::SEAM + Self::foot() - device::HANDSET.height)
+        (grid_y() + STEP * rows as f32 - layout::SEAM + Self::foot() + Self::room() - device::HANDSET.height)
             .max(0.0)
+    }
+
+    /// Room given at Home's foot for the pictures of the top edge (`VIOLET_HOME_ROOM`, logical;
+    /// none on the phone): the reference's pictures of a scrolled Home give the grid 500 at its
+    /// foot (tools/export-handoff.mjs `paddingBottom`) so that it can be scrolled by 96 or 215.
+    fn room() -> f32 {
+        static ROOM: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+        *ROOM.get_or_init(|| std::env::var("VIOLET_HOME_ROOM").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0))
     }
 
     fn results(&self, apps: &[App]) -> Vec<usize> {
@@ -548,7 +556,7 @@ impl Home {
                 let y = rect.y0 as f32 / fp::SCALE;
                 // one bar like the tiles above it, a light grey: the agent's mark, the words, what was typed
                 let asked = state.pressed == Some(ASK);
-                fp::tile(canvas, rect, if asked { boxes.level_soft } else if look.settings.ground.is_some() || look.settings.boxes.is_some() { boxes.key_pressed } else { boxes.level });
+                fp::tile(canvas, rect, if asked { boxes.level_soft } else if look.settings.dressed() { boxes.key_pressed } else { boxes.level });
                 let left = layout::MARGIN + layout::PAD_LG;
                 let mid = y + size::CONTROL_LG / 2.0;
                 for (i, h) in [6., 12., 16., 9., 4.].iter().enumerate() {
@@ -678,7 +686,8 @@ impl Home {
                 canvas.fill(fp::bounds(caret, top + (size::CONTROL_MD - fp::t().label.line) / 2.0 - 1.0, 1.5, fp::t().label.line + 2.0), boxes.accent);
             }
             let mic = mic().offset(0, dy);
-            fp::plate(canvas, mic, if state.pressed == Some(crate::ui::MIC) { boxes.accent_pressed } else { boxes.accent });
+            // the accent key, lit and grained as the look has it (round 25 `accentKey`)
+            fp::parts::key_plate(canvas, mic, fp::parts::Tone::Accent, state.pressed == Some(crate::ui::MIC));
             fp::icon(
                 canvas,
                 "mic",

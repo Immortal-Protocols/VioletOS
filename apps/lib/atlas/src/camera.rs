@@ -39,7 +39,9 @@ impl Camera {
         (self.x + f64::from(px - MIDDLE.0) / self.z, self.y - f64::from(py - MIDDLE.1) / self.z)
     }
     /// Where the camera must stand at the scale `z` so that the ground now under a point of
-    /// the screen is still under it (`zoomAt` in os/apps/maps.js, near the ground).
+    /// the screen is still under it (`zoomAt` in os/apps/maps.js, near the ground). (Only the
+    /// tests use it now: the map comes closer on `Closer` in maps.rs.)
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn about(&self, px: f32, py: f32, z: f64) -> (f64, f64) {
         let (ox, oy) = (f64::from(px - MIDDLE.0), f64::from(py - MIDDLE.1));
         (self.x + (ox / self.z - ox / z), self.y - (oy / self.z - oy / z))

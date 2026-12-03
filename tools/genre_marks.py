@@ -1,101 +1,126 @@
 #!/usr/bin/env python3
-"""The genre marks of Music, in dots, from wonderdawg's station artwork.
+"""The genre marks of Music, in dots of ten sizes, from wonderdawg's station artwork.
 
-  /usr/bin/python3 tools/genre_marks.py MASKS_DIR [--preview OUT.png]
+  /usr/bin/python3 tools/genre_marks.py [--design REPO] [--commit SHA] [--json FILE] [--preview OUT.png]
 
-MASKS_DIR holds the eighteen station masks of Locomo Music (github.com/wonderdawg/locomo-music-oss,
-src/renderer/public/assets/station-masks/*.svg, CC0 1.0: see that repository's ASSET_LICENSES.md),
-rendered to PNG first (macOS: `qlmanage -t -s 512 -o MASKS_DIR *.svg`, which names them NAME.svg.png).
+The marks are wonderdawg's own drawings for the stations of Locomo Music
+(github.com/wonderdawg/locomo-music-oss, src/renderer/public/assets/station-masks/*.svg, CC0 1.0: see
+that repository's ASSET_LICENSES.md): a boombox for Boom Bap, a cassette for Lo-Fi Hip-Hop, a safety pin
+for Punk Rock, a saxophone for Cool Jazz ...
 
-Each silhouette is cut to its own extent, set square in the middle of a grid of 32 by 32 and
-sampled cell by cell: a dot is lit where the ink covers enough of its cell. The rows go to
-apps/open/music/src/marks_data.rs in the order of library::STATIONS. Nothing here is drawn by
-hand: change the threshold or the grid and run it again.
+Round 27 of Faceplate (the owner: "you did a bad job at one to one translating the Locomo SVGs into the
+dotted design, try that again"): a dot that is on or off cannot carry these drawings, so a dot has a SIZE.
+The design cuts each drawing to its extent, sets it square in a grid of 48 by 48 and gives every cell a
+figure 0 to 9: the share of the cell that is ink, raised to 0.75, nothing under an eighth (its
+tools/genre-marks.py, kept in os/data/genre-marks.json and handed over as handoff/data/genres.json). A dot's
+radius is 0.46 (the design's "full") x the pitch x figure / 9.
+
+This tool does not cut the drawings again: it takes the design's own figures, so that the phone and the
+reference show the same marks. By default it reads handoff/data/genres.json of the design at the commit the
+port follows (`git show COMMIT:handoff/data/genres.json`); --json reads a file instead (genres.json, or
+os/data/genre-marks.json, whose marks are keyed by the station's name in lower case with dashes). The rows
+go to apps/open/music/src/marks_data.rs in the order of library::STATIONS.
 """
-import sys
+import argparse
+import json
+import re
+import subprocess
 from pathlib import Path
-from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "apps/open/music/src/marks_data.rs"
-GRID = 32
-# a dot where at least this share of its cell is ink
-COVER = 0.42
-# a line through the middle of a cell, inked at least this much along it
-LINE = 0.5
-STATIONS = ["future-french-house", "latin-house", "house", "synth-pop", "indie-pop", "classic-rock", "punk-rock",
-            "boom-bap", "lo-fi-hip-hop", "country-pop", "cool-jazz", "jazz-fusion", "techno", "latin-techno",
-            "indie-folk", "thrash-metal", "progressive-metal", "cinematic-hip-hop"]
+DESIGN = Path.home() / "Desktop/CLAUDE CODE/faceplate"
+COMMIT = "a445383"
+# library::STATIONS
+STATIONS = ["Future French House", "Latin House", "House", "Synth-Pop", "Indie Pop", "Classic Rock", "Punk Rock",
+            "Boom Bap", "Lo-Fi Hip-Hop", "Country Pop", "Cool Jazz", "Jazz Fusion", "Techno", "Latin Techno",
+            "Indie Folk", "Thrash Metal", "Progressive Metal", "Cinematic Hip-Hop"]
 
 
-def ink(path):
-    """The silhouette as an L image, ink 255."""
-    im = Image.open(path).convert("RGBA")
-    rgb = im.convert("L")
-    alpha = im.split()[3]
-    # the masks are dark shapes on white (or on nothing): ink is dark and not transparent
-    return Image.eval(rgb, lambda v: 255 - v).point(lambda v: 255 if v > 128 else 0).convert("L") if alpha.getextrema()[0] == 255 \
-        else Image.composite(Image.eval(rgb, lambda v: 255 - v), Image.new("L", im.size, 0), alpha).point(lambda v: 255 if v > 128 else 0)
+def key(name):
+    """os/genres.js: the name in lower case, every run of other characters a dash."""
+    return re.sub(r"[^a-z]+", "-", name.lower())
 
 
-def rows(path):
-    shape = ink(path)
-    box = shape.getbbox()
-    shape = shape.crop(box)
-    w, h = shape.size
-    side = max(w, h)
-    square = Image.new("L", (side, side), 0)
-    square.paste(shape, ((side - w) // 2, (side - h) // 2))
-    # the share of each cell that is ink: an area average down to the grid; and a line thinner
-    # than a cell (a guitar's neck, a strap) lights the dots it runs through: the middle third
-    # of the cell is inked along its length, across or down
-    cells = square.resize((GRID, GRID), Image.Resampling.BOX)
-    fine = square.resize((GRID * 3, GRID * 3), Image.Resampling.BOX)
+def load(args):
+    if args.json:
+        data = json.loads(Path(args.json).read_text())
+        source = args.json
+    else:
+        text = subprocess.run(["git", "-C", str(args.design), "show", f"{args.commit}:handoff/data/genres.json"],
+                              check=True, capture_output=True, text=True).stdout
+        data = json.loads(text)
+        source = f"Faceplate {args.commit} handoff/data/genres.json"
+    if "genres" in data:
+        marks = {g["name"]: g["mark"] for g in data["genres"]}
+    else:
+        by_key = data["marks"]
+        marks = {name: by_key[key(name)] for name in STATIONS if key(name) in by_key}
+    grid = data.get("grid", 48)
+    # the radius of a full dot, as a share of the pitch: the design's (os/data/genre-marks.json
+    # "full", which genres.json does not repeat)
+    full = data.get("full")
+    if full is None and not args.json:
+        text = subprocess.run(["git", "-C", str(args.design), "show", f"{args.commit}:os/data/genre-marks.json"],
+                              check=True, capture_output=True, text=True).stdout
+        full = json.loads(text).get("full")
+    if full is None:
+        raise SystemExit(f"no size of a full dot (\"full\") in {source}: give os/data/genre-marks.json")
     out = []
-    for y in range(GRID):
-        bits = 0
-        for x in range(GRID):
-            middle = [fine.getpixel((3 * x + i, 3 * y + j)) for i in range(3) for j in range(3)]
-            across = min(middle[1], middle[4], middle[7])          # the middle column, top to foot
-            down = min(middle[3], middle[4], middle[5])            # the middle row, left to right
-            # and the two diagonals (a neck held on a slant)
-            slant = max(min(middle[0], middle[4], middle[8]), min(middle[6], middle[4], middle[2]))
-            if cells.getpixel((x, y)) >= COVER * 255 or max(across, down, slant) >= LINE * 255:
-                bits |= 1 << x
-        out.append(bits)
-    return out
+    for name in STATIONS:
+        rows = marks.get(name)
+        if rows is None:
+            raise SystemExit(f"no mark for {name} in {source}")
+        if len(rows) != grid or any(len(r) != grid or not r.isdigit() for r in rows):
+            raise SystemExit(f"the mark of {name} is not {grid} rows of {grid} figures")
+        out.append(rows)
+    return grid, full, out, source
 
 
 def main():
-    masks = Path(sys.argv[1])
-    marks = [rows(masks / f"{name}.svg.png") for name in STATIONS]
-    lines = ["// Generated by tools/genre_marks.py from wonderdawg's station masks (Locomo Music,",
-             "// CC0 1.0). Do not edit by hand.",
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--design", default=str(DESIGN), help="the Faceplate repository")
+    p.add_argument("--commit", default=COMMIT, help="the design's commit to read")
+    p.add_argument("--json", help="read this file instead of the repository")
+    p.add_argument("--preview", help="also draw the eighteen marks to this PNG (needs Pillow)")
+    args = p.parse_args()
+    grid, full, marks, source = load(args)
+    lines = ["// Generated by tools/genre_marks.py from " + source + ": wonderdawg's station",
+             "// drawings for Locomo Music (station-masks/*.svg, CC0 1.0), in dots of ten sizes. Do not edit by hand.",
              "",
-             "/// The marks of the eighteen stations, in the order of library::STATIONS: 32 rows of 32",
-             "/// dots, the lowest bit the left dot.",
-             f"pub const MARKS: [[u32; {GRID}]; {len(marks)}] = ["]
+             "/// The dots across and down.",
+             f"pub const GRID: usize = {grid};",
+             "",
+             "/// A full dot (figure 9) has a radius of FULL x the pitch; a figure f, FULL x the pitch x f / 9.",
+             f"pub const FULL: f32 = {full};",
+             "",
+             f"/// The marks of the eighteen stations, in the order of library::STATIONS: {grid} rows of {grid}",
+             "/// figures, the left dot first; a figure (b'0' to b'9') is the size of the dot in that cell.",
+             f"pub const MARKS: [[&[u8; GRID]; GRID]; {len(marks)}] = ["]
     for name, mark in zip(STATIONS, marks):
         lines.append(f"    // {name}")
-        lines.append("    [" + ", ".join(f"0x{r:08x}" for r in mark) + "],")
+        lines.append("    [")
+        lines.extend(f'        b"{row}",' for row in mark)
+        lines.append("    ],")
     lines.append("];")
     OUT.write_text("\n".join(lines) + "\n")
-    print(f"wrote {OUT.relative_to(ROOT)}: {len(marks)} marks, {GRID} x {GRID}")
-    if "--preview" in sys.argv:
-        out = Path(sys.argv[sys.argv.index("--preview") + 1])
-        cell, pad = 8, 24
-        sheet = Image.new("RGB", (6 * (GRID * cell + pad) + pad, 3 * (GRID * cell + pad) + pad), (243, 242, 237))
-        from PIL import ImageDraw
+    print(f"wrote {OUT.relative_to(ROOT)}: {len(marks)} marks of {grid} x {grid} from {source}")
+    if args.preview:
+        from PIL import Image, ImageDraw
+        cell, pad = 6, 24
+        side = grid * cell
+        sheet = Image.new("RGB", (6 * (side + pad) + pad, 3 * (side + pad) + pad), (243, 242, 237))
         d = ImageDraw.Draw(sheet)
         for i, mark in enumerate(marks):
-            ox, oy = pad + (i % 6) * (GRID * cell + pad), pad + (i // 6) * (GRID * cell + pad)
-            for y, r in enumerate(mark):
-                for x in range(GRID):
-                    if r >> x & 1:
-                        cx, cy = ox + x * cell + cell / 2, oy + y * cell + cell / 2
-                        d.ellipse((cx - cell * 0.36, cy - cell * 0.36, cx + cell * 0.36, cy + cell * 0.36), fill=(31, 29, 28))
-        sheet.save(out)
-        print(f"preview: {out}")
+            ox, oy = pad + (i % 6) * (side + pad), pad + (i // 6) * (side + pad)
+            for y, row in enumerate(mark):
+                for x, figure in enumerate(row):
+                    r = full * cell * int(figure) / 9
+                    if r > 0:
+                        cx, cy = ox + (x + 0.5) * cell, oy + (y + 0.5) * cell
+                        d.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(95, 95, 89))
+        sheet.save(args.preview)
+        print(f"preview: {args.preview}")
 
 
 if __name__ == "__main__":

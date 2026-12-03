@@ -142,13 +142,13 @@ impl Glide {
     }
 
     /// Where it is at `now`; it comes to rest once less than half a thousandth of the way is
-    /// left (and at least a px of 2 at the scale it is used: callers round).
+    /// left, whatever the unit (a 0-to-1 value as much as px), so the end is never a jump.
     pub fn advance(&mut self, now: Instant) -> f32 {
         let Some(t0) = self.at else { return self.value };
         let t = now.saturating_duration_since(t0).as_secs_f32();
         let left = (-t / self.tau).exp();
         self.value = self.target - (self.target - self.from) * left;
-        if left < 0.0005 || (self.target - self.value).abs() < 0.01 {
+        if left < 0.0005 {
             self.set(self.target);
         }
         self.value
@@ -235,6 +235,18 @@ mod tests {
             most = most.max(g.advance(t0 + Duration::from_millis(ms)));
         }
         assert!(most <= 100.0 && !g.moving());
+        // a 0-to-1 value comes to rest without a jump: the last step is under a thousandth
+        let mut g = Glide::at(0.0);
+        g.to(1.0, false, 0.0, t0);
+        let mut last = 0.0f32;
+        for ms in (0..1500).step_by(16) {
+            let v = g.advance(t0 + Duration::from_millis(ms));
+            if !g.moving() {
+                assert!(v - last < 0.001, "the end jumped {}", v - last);
+                break;
+            }
+            last = v;
+        }
         // closing is quicker; a hand slower than the curve's start leaves tau as it is, a
         // faster one shortens it to way / speed, never under LEAST
         assert_eq!(glide_tau(100.0, 500.0, 0.07), 0.07);

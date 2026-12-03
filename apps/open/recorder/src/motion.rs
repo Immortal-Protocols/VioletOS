@@ -1,0 +1,253 @@
+//! How Recorder's sheets and its menu come and go (round 27: everything that opens or closes by
+//! itself moves on the one glide, `fp::spring::Glide`, x(t) = 1 − e^(−t / tau), tau
+//! `glide::OPEN` opening and `glide::CLOSE` closing, never past its place).
+//!
+//! A sheet (src/components/sheet.js) rises from the bottom edge and goes back down; the scrim
+//! clears with its place, not on a timer. A menu (src/components/menu.js `openAt`) scales from
+//! `MENU_FROM` of its size to its size round the corner nearest its key, on the glide, while it
+//! fades in over `duration::QUICK` on the standard easing; closed, it goes back the same way.
+use std::time::Instant;
+use violet::{
+    faceplate::{self as fp, spring::Glide},
+    Canvas, Rect,
+};
+
+/// A menu opens from this much of its size (dist/tokens.js `enter['scale-from']`; not among
+/// the tokens the port imports).
+pub const MENU_FROM: f32 = 0.92;
+
+/// Motion is reduced (Settings › Sound and touch): everything is where it goes at once.
+fn reduced() -> bool {
+    fp::look().is("reduce", "on")
+}
+
+/// How far a sheet stands under its place, as a share of its way (1: gone under the bottom
+/// edge, 0: at rest), and whether it is coming (opening) or going.
+#[derive(Clone, Copy, Debug)]
+pub struct Rise {
+    glide: Glide,
+}
+
+impl Default for Rise {
+    fn default() -> Self {
+        Rise { glide: Glide::at(1.0) }
+    }
+}
+
+impl Rise {
+    /// Up from under the edge to its place.
+    pub fn open(&mut self, now: Instant) {
+        if reduced() {
+            self.glide.set(0.0);
+        } else {
+            if !self.glide.moving() && self.glide.value <= 0.0 {
+                self.glide.set(1.0);
+            }
+            self.glide.to(0.0, true, 0.0, now);
+        }
+    }
+
+    /// Back down under the edge.
+    pub fn close(&mut self, now: Instant) {
+        if reduced() {
+            self.glide.set(1.0);
+        } else {
+            self.glide.to(1.0, false, 0.0, now);
+        }
+    }
+
+    /// Where it is at `now`.
+    pub fn advance(&mut self, now: Instant) -> f32 {
+        self.glide.advance(now)
+    }
+
+    pub fn value(&self) -> f32 {
+        self.glide.value
+    }
+
+    pub fn moving(&self) -> bool {
+        self.glide.moving()
+    }
+
+    /// It is on its way up or at its place (not going down, not gone).
+    pub fn opening(&self) -> bool {
+        self.glide.target <= 0.0
+    }
+
+    /// It has gone down and come to rest.
+    pub fn gone(&self) -> bool {
+        !self.glide.moving() && self.glide.value >= 1.0
+    }
+}
+
+/// A menu's scale and fade.
+#[derive(Clone, Copy, Debug)]
+pub struct Pop {
+    scale: Glide,
+    open: bool,
+    fade_from: f32,
+    fade_at: Option<Instant>,
+}
+
+impl Default for Pop {
+    fn default() -> Self {
+        Pop { scale: Glide::at(MENU_FROM), open: false, fade_from: 0.0, fade_at: None }
+    }
+}
+
+impl Pop {
+    /// Open (true) or close, from where it is now.
+    pub fn turn(&mut self, open: bool, now: Instant) {
+        if self.open == open {
+            return;
+        }
+        self.fade_from = self.opacity(now);
+        self.open = open;
+        if reduced() {
+            self.scale.set(if open { 1.0 } else { MENU_FROM });
+            self.fade_at = None;
+            return;
+        }
+        if open && !self.scale.moving() && self.fade_from <= 0.0 {
+            self.scale.set(MENU_FROM);
+        }
+        self.scale.to(if open { 1.0 } else { MENU_FROM }, open, 0.0, now);
+        self.fade_at = Some(now);
+    }
+
+    fn opacity(&self, now: Instant) -> f32 {
+        let to = if self.open { 1.0 } else { 0.0 };
+        let Some(at) = self.fade_at else { return to };
+        let t = now.saturating_duration_since(at).as_secs_f32() * 1000.0 / fp::tokens::duration::QUICK;
+        if t >= 1.0 {
+            return to;
+        }
+        self.fade_from + (to - self.fade_from) * fp::spring::ease(t)
+    }
+
+    /// Bring it to `now`.
+    pub fn advance(&mut self, now: Instant) {
+        self.scale.advance(now);
+        if self.fade_at.is_some_and(|at| now.saturating_duration_since(at).as_secs_f32() * 1000.0 >= fp::tokens::duration::QUICK) {
+            self.fade_at = None;
+        }
+    }
+
+    /// Its scale and opacity at `now`, or None when it is closed and at rest (not drawn).
+    pub fn frame(&self, now: Instant) -> Option<(f32, f32)> {
+        let alpha = self.opacity(now);
+        (self.open || self.scale.moving() || alpha > 0.0).then_some((self.scale.value, alpha))
+    }
+
+    pub fn moving(&self) -> bool {
+        self.scale.moving() || self.fade_at.is_some()
+    }
+}
+
+/// How much of a pixel at (x, y) (device px) a rounded rectangle covers, softened over `soft`.
+fn covers(r: Rect, radius: f32, x: f32, y: f32, soft: f32) -> f32 {
+    let (cx, cy) = ((r.x0 + r.x1) as f32 / 2.0, (r.y0 + r.y1) as f32 / 2.0);
+    let (hw, hh) = (r.width() as f32 / 2.0, r.height() as f32 / 2.0);
+    let radius = radius.min(hw).min(hh);
+    let (qx, qy) = ((x - cx).abs() - (hw - radius), (y - cy).abs() - (hh - radius));
+    let outside = (qx.max(0.0).powi(2) + qy.max(0.0).powi(2)).sqrt() + qx.max(qy).min(0.0) - radius;
+    (0.5 - outside / soft).clamp(0.0, 1.0)
+}
+
+/// Put what `src` holds inside `plate` (device px, corners of `radius` device px) onto `dst`
+/// at `scale` round `anchor` (device px) and at `alpha`: a menu drawn at rest into `src`,
+/// where its movement has it now. Only the pixels the scaled plate covers are touched.
+pub fn scaled(dst: &mut Canvas, src: &Canvas, plate: Rect, radius: f32, anchor: (f32, f32), scale: f32, alpha: f32) {
+    if alpha <= 0.0 || scale <= 0.0 {
+        return;
+    }
+    let place = |x: i32, y: i32| (anchor.0 + (x as f32 - anchor.0) * scale, anchor.1 + (y as f32 - anchor.1) * scale);
+    let (x0, y0) = place(plate.x0, plate.y0);
+    let (x1, y1) = place(plate.x1, plate.y1);
+    let area = Rect::new(x0.floor() as i32, y0.floor() as i32, x1.ceil() as i32, y1.ceil() as i32).intersect(dst.clip()).intersect(src.bounds());
+    let at = |px: i32, py: i32| src.get(px.clamp(plate.x0, plate.x1 - 1), py.clamp(plate.y0, plate.y1 - 1));
+    let sample = |x: f32, y: f32| {
+        // bilinear, inside the plate
+        let (x, y) = (x - 0.5, y - 0.5);
+        let (fx, fy) = (x.floor(), y.floor());
+        let (tx, ty) = (x - fx, y - fy);
+        let (a, b) = (at(fx as i32, fy as i32), at(fx as i32 + 1, fy as i32));
+        let (c, d) = (at(fx as i32, fy as i32 + 1), at(fx as i32 + 1, fy as i32 + 1));
+        let ch = |v: u32, s: u32| ((v >> s) & 0xff) as f32;
+        let mixed = |s: u32| {
+            let top = ch(a, s) + (ch(b, s) - ch(a, s)) * tx;
+            let low = ch(c, s) + (ch(d, s) - ch(c, s)) * tx;
+            (top + (low - top) * ty).round().clamp(0.0, 255.0) as u32
+        };
+        0xff00_0000 | mixed(16) << 16 | mixed(8) << 8 | mixed(0)
+    };
+    for y in area.y0..area.y1 {
+        for x in area.x0..area.x1 {
+            // the point of the menu at rest that lands on this pixel's middle
+            let (sx, sy) = (anchor.0 + (x as f32 + 0.5 - anchor.0) / scale, anchor.1 + (y as f32 + 0.5 - anchor.1) / scale);
+            let cover = covers(plate, radius, sx, sy, 1.0 / scale);
+            if cover > 0.0 {
+                dst.blend(x, y, sample(sx, sy), cover * alpha);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn a_sheet_rises_and_goes_on_the_glide_and_never_passes_its_place() {
+        let t0 = Instant::now();
+        let mut r = Rise::default();
+        assert!(r.gone());
+        r.open(t0);
+        // opening, tau 0.085 s: 63 % of the way after one tau, 95 % after three
+        assert!((r.advance(t0 + Duration::from_millis(85)) - (-1.0f32).exp()).abs() < 0.01);
+        assert!((r.advance(t0 + Duration::from_millis(255)) - 0.05).abs() < 0.01);
+        let mut least = f32::MAX;
+        for ms in (0..2000).step_by(8) {
+            least = least.min(r.advance(t0 + Duration::from_millis(ms)));
+        }
+        assert!(least >= 0.0 && !r.moving() && r.value() == 0.0);
+        // closing, tau 0.07 s: 63 % of the way down after 70 ms, then gone
+        let t1 = Instant::now();
+        r.close(t1);
+        assert!((r.advance(t1 + Duration::from_millis(70)) - (1.0 - (-1.0f32).exp())).abs() < 0.01);
+        assert!(r.advance(t1 + Duration::from_secs(2)) <= 1.0 && r.gone());
+    }
+
+    #[test]
+    fn a_menu_scales_and_fades_in_and_out() {
+        let t0 = Instant::now();
+        let mut p = Pop::default();
+        assert_eq!(p.frame(t0), None, "closed and at rest it is not drawn");
+        p.turn(true, t0);
+        p.advance(t0);
+        let (s, a) = p.frame(t0).unwrap();
+        assert!((s - MENU_FROM).abs() < 1e-3 && a < 0.01, "it begins small and clear");
+        let later = t0 + Duration::from_secs(2);
+        p.advance(later);
+        assert_eq!(p.frame(later), Some((1.0, 1.0)));
+        assert!(!p.moving());
+        p.turn(false, later);
+        let gone = later + Duration::from_secs(2);
+        p.advance(gone);
+        assert_eq!(p.frame(gone), None);
+    }
+
+    #[test]
+    fn a_scaled_menu_stays_inside_its_scaled_plate() {
+        let mut src = Canvas::new(100, 100);
+        let plate = Rect::new(20, 20, 80, 80);
+        src.fill(plate, 0xff11_2233);
+        let mut dst = Canvas::new(100, 100);
+        dst.fill(dst.bounds(), 0xffff_ffff);
+        // round its foot right corner, half its size
+        scaled(&mut dst, &src, plate, 0.0, (80.0, 80.0), 0.5, 1.0);
+        assert_eq!(dst.get(70, 70), 0xff11_2233);
+        assert_eq!(dst.get(30, 30), 0xffff_ffff, "nothing outside the scaled plate");
+    }
+}

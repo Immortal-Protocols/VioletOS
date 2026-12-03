@@ -993,6 +993,7 @@ mod tests {
 
     #[test]
     fn a_film_played_once_comes_to_rest_and_plays_again_after_three_seconds() {
+        let _look = look::hold_look();
         look::wear(look::Settings::default());
         assert_eq!(film_frame_with("music", 0.0, false, 3000.0), 1);
         assert_eq!(film_frame_with("music", 1.0e5, false, 0.0), 0);

@@ -69,7 +69,7 @@ pub struct Keyboard {
     /// The key under the finger, for applications that draw a press themselves.
     pub pressed: Option<Key>,
     /// How far the tray is still down, 1 to 0 (0: up, where a new keyboard stands).
-    sunk: fp::spring::Motion,
+    sunk: fp::spring::Glide,
     /// `show` or `hide` has been called: the application moves it.
     shown_once: bool,
 }
@@ -216,9 +216,9 @@ fn meant(keys: &[(Key, f32, f32, f32, f32)], x: f32, y: f32, prior: Option<&[f32
     best
 }
 
-/// The tray rises on a spring without bounce and falls on a quicker one (round 18).
-pub const RISE: fp::tokens::Spring = fp::spring::spring(0.4, 1.0);
-pub const FALL: fp::tokens::Spring = fp::spring::spring(0.32, 1.0);
+// The tray rises and falls on the one movement (round 27, `glide`): x(t) = 1 − e^(−t / tau),
+// tau 0.085 s up and 0.07 s down; full speed at once, a long soft end, never past its place.
+// (Round 18's springs, 0.4 up and 0.32 down from standstill, are gone.)
 /// The keys keep their own corner whatever the look says: "round" does not reach the keyboard.
 const CORNER: f32 = 8.0;
 
@@ -243,13 +243,20 @@ impl Keyboard {
             self.sunk.set(1.0);
         }
         self.shown_once = true;
-        self.sunk.aim(0.0);
+        self.glide(0.0);
     }
 
     /// Let it fall back under the edge.
     pub fn hide(&mut self) {
         self.shown_once = true;
-        self.sunk.aim(1.0);
+        self.glide(1.0);
+    }
+
+    /// Up (0) opens, down (1) closes; asked again for where it is already going, it goes on.
+    fn glide(&mut self, to: f32) {
+        if self.sunk.target != to || (!self.sunk.moving() && self.sunk.value != to) {
+            self.sunk.to(to, to == 0.0, 0.0, Instant::now());
+        }
     }
 
     /// Stand up at once, with no movement.
@@ -274,8 +281,7 @@ impl Keyboard {
 
     /// One frame of its rise or fall.
     pub fn advance(&mut self, now: Instant) {
-        let spring = if self.sunk.target == 0.0 { &RISE } else { &FALL };
-        self.sunk.advance(now, spring, 0.0015);
+        self.sunk.advance(now);
     }
 
     /// How far it is drawn below its place, in logical pixels.
@@ -549,21 +555,38 @@ mod tests {
     }
 
     #[test]
-    fn it_rises_without_a_bounce_and_the_large_key_moves_with_it() {
+    fn it_rises_on_the_glide_without_a_bounce_and_the_large_key_moves_with_it() {
         let kb = Keyboard::default();
         // an application that never moves it has it standing
         assert_eq!((kb.up(), kb.in_view()), (1.0, true));
         let mut kb = Keyboard::default();
+        let t0 = Instant::now();
         kb.show();
-        assert_eq!(kb.up(), 0.0);
+        assert!(kb.up() < 0.01);
         let (mut last, mut t) = (0.0, 0.0);
+        let mut at_tau = 0.0;
         while kb.moving() && t < 2.0 {
-            kb.sunk.step(1.0 / 60.0, &RISE, 0.0015);
+            t += 1.0 / 120.0;
+            kb.advance(t0 + Duration::from_secs_f32(t));
             assert!(kb.up() >= last && kb.up() <= 1.0, "no bounce");
+            if t <= fp::tokens::glide::OPEN {
+                at_tau = kb.up();
+            }
             last = kb.up();
-            t += 1.0 / 60.0;
         }
+        // the exponential: 63 % of the way after tau (0.085 s), all of it in well under a second
+        assert!((at_tau - 0.632).abs() < 0.06, "{at_tau}");
         assert!(kb.up() == 1.0 && t < 0.9, "{t}");
+        // down on the closing tau, quicker
+        let t1 = Instant::now();
+        kb.hide();
+        kb.advance(t1 + Duration::from_secs_f32(fp::tokens::glide::CLOSE));
+        assert!((kb.up() - (-1.0f32).exp()).abs() < 0.06, "{}", kb.up());
+        // asked again on its way, it does not begin again
+        let mid = kb.up();
+        kb.hide();
+        assert!((kb.up() - mid).abs() < 0.02);
+        kb.show();
         // the key above it: a module at rest, a control's height up; the room under it 12 to 8
         assert_eq!((key_height(81.0, 0.0), key_height(81.0, 1.0), key_height(81.0, 0.5)), (81.0, 48.0, 64.5));
         assert_eq!((foot(0.0), foot(1.0)), (device::HANDSET.safe_bottom, 8.0));

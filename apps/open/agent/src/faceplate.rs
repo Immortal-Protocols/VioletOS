@@ -1,4 +1,6 @@
-use super::{dust, Activity, Agent};
+use super::{dust, motion, Activity, Agent};
+use std::cell::{Cell, RefCell};
+use std::time::Instant;
 use violet::{
     faceplate::{
         self as fp,
@@ -115,6 +117,49 @@ pub struct Composer {
     pub message: String,
     /// Where the live grain of the orange key stood when it was last drawn (`grain_step`).
     grain_drawn: std::cell::Cell<usize>,
+    /// The pairing screen's moving parts.
+    pub pair: PairView,
+    /// The two menus as they open and close (round 27: on the glide).
+    menu_pop: Cell<motion::Pop>,
+    attach_pop: Cell<motion::Pop>,
+    /// The keyboard: how far up it is (the text box rides on it), and whether it was asked up.
+    kb: Cell<motion::Slide>,
+    kb_on: Cell<bool>,
+    /// The pairing screen as a pane from the bottom: how far up it stands (1: it is the
+    /// screen), whether the phone was paired at the last frame, and the picture it moves over
+    /// (or the picture of it, while it leaves).
+    pane: Cell<motion::Slide>,
+    pane_was: Cell<Option<bool>>,
+    pane_under: RefCell<Option<Canvas>>,
+    /// A screen to draw a part at rest into, before it is put where its movement has it.
+    scratch: RefCell<Option<Canvas>>,
+}
+/// What moves on the pairing screen (round 26): the code arriving ring by ring since it was
+/// shown, and the agent's ring of fine dust in the plate while it pairs.
+pub struct PairView {
+    ring: std::cell::RefCell<Ring>,
+    /// When the code was last shown (another state in between shows it anew).
+    code_shown: std::cell::Cell<Option<std::time::Instant>>,
+    /// The code's modules for the address they were made from: encoded once, not at every
+    /// frame (the screen is drawn 30 times a second while the code arrives or the relay is
+    /// being reached, and choosing a code's mask is the costly part on the phone).
+    code: RefCell<Option<(String, Option<super::code::Code>)>>,
+}
+impl PairView {
+    fn new() -> Self {
+        PairView { ring: std::cell::RefCell::new(Ring::new(dust::PAIRING_POINTS)), code_shown: std::cell::Cell::new(None), code: RefCell::new(None) }
+    }
+    /// The code for `url`, made again only when the address changes.
+    fn code(&self, url: &str) -> std::cell::Ref<'_, Option<super::code::Code>> {
+        if self.code.borrow().as_ref().is_none_or(|(made, _)| made != url) {
+            *self.code.borrow_mut() = Some((url.to_string(), super::code::Code::new(url)));
+        }
+        std::cell::Ref::map(self.code.borrow(), |c| &c.as_ref().unwrap().1)
+    }
+    /// The code is still arriving (and motion is not reduced).
+    fn arriving(&self) -> bool {
+        !fp::look().is("reduce", "on") && self.code_shown.get().is_some_and(|t| t.elapsed().as_secs_f32() < super::code::arrival())
+    }
 }
 impl Composer {
     pub fn new() -> Self {
@@ -134,6 +179,15 @@ impl Composer {
             keys: Keyboard::with_action("send"),
             message: String::new(),
             grain_drawn: std::cell::Cell::new(0),
+            pair: PairView::new(),
+            menu_pop: Cell::new(motion::Pop::default()),
+            attach_pop: Cell::new(motion::Pop::default()),
+            kb: Cell::new(motion::Slide::at(0.)),
+            kb_on: Cell::new(false),
+            pane: Cell::new(motion::Slide::at(0.)),
+            pane_was: Cell::new(None),
+            pane_under: RefCell::new(None),
+            scratch: RefCell::new(None),
         }
     }
     /// The live grain of the orange key has stepped on since it was drawn (eight times a
@@ -180,6 +234,27 @@ impl Composer {
         let down = (WINDOW_TOP + tokens::space::S32 - ring).max(0.);
         First { ring: ring + down, heading: heading + down, lines, tips: tips + down }
     }
+    /// The keyboard follows `typing`, gliding up or down from where it is (round 27; the
+    /// library's keyboard stands, and is drawn lower by as much as it is still down). Returns
+    /// how far up it is at `now`.
+    fn keyboard_at(&self, now: Instant) -> f32 {
+        let mut kb = self.kb.get();
+        if self.kb_on.get() != self.typing {
+            kb.go(self.typing, now);
+            self.kb_on.set(self.typing);
+        }
+        let up = kb.at_now(now);
+        self.kb.set(kb);
+        up
+    }
+    /// Something on the agent's screens opens or closes now: it is drawn again at every frame.
+    pub fn moving(&self) -> bool {
+        self.menu_pop.get().moving() || self.attach_pop.get().moving() || self.kb.get().moving() || self.kb_on.get() != self.typing || self.pane.get().moving()
+    }
+    /// The screen-sized canvas to draw a part at rest into.
+    fn scratch(&self, w: usize, h: usize) -> std::cell::RefMut<'_, Canvas> {
+        std::cell::RefMut::map(self.scratch.borrow_mut(), |s| s.get_or_insert_with(|| Canvas::new(w, h)))
+    }
     /// Is the ring moving: the screen is then drawn again without waiting for news.
     pub fn lively(&self) -> bool {
         self.first_ring.borrow().dust.lively() || self.pending_ring.borrow().dust.lively() || self.log.borrow().scroll.moving() || self.sides.borrow().edge.phase != fp::edge::Phase::Idle
@@ -187,7 +262,7 @@ impl Composer {
     /// The row of keys in the text box: the plate stands 12 over the bottom edge, or over the
     /// keyboard while it is up, and its keys 8 above its foot.
     fn tool_y(&self) -> f32 {
-        let floor = tokens::device::HANDSET.height - if self.typing { violet::keyboard::HEIGHT } else { 0. };
+        let floor = tokens::device::HANDSET.height - violet::keyboard::HEIGHT * self.kb.get().value();
         floor - tokens::layout::MARGIN - tokens::space::S8 - tokens::size::CONTROL_SM
     }
     fn field_rows(&self, f: &Typography) -> Vec<String> {
@@ -291,40 +366,80 @@ fn in_key(k: (f32, f32, f32), x: f32, y: f32) -> bool {
     x >= k.0 && x < k.0 + k.2 && y >= k.1 && y < k.1 + k.2
 }
 
-/// What a notice says, since when, and for how long (os/isle.js: 4 s unless told otherwise).
+/// What a notice says, since when, for how long (os/isle.js: 4 s unless told otherwise), and
+/// how far it is out of the island (round 27: it comes and goes on the glide).
 pub struct Notice {
     pub heading: String,
     pub message: String,
     pub shown: std::time::Instant,
     pub lasts: std::time::Duration,
+    isle: Cell<motion::Slide>,
 }
 impl Notice {
     pub fn new(heading: impl Into<String>, message: impl Into<String>, ms: u64) -> Self {
-        Notice { heading: heading.into(), message: message.into(), shown: std::time::Instant::now(), lasts: std::time::Duration::from_millis(ms) }
+        let now = Instant::now();
+        let mut isle = motion::Slide::at(0.);
+        isle.go(true, now);
+        Notice { heading: heading.into(), message: message.into(), shown: now, lasts: std::time::Duration::from_millis(ms), isle: Cell::new(isle) }
     }
+    /// Its time is up: it goes back into the island.
     pub fn over(&self) -> bool {
         self.shown.elapsed() >= self.lasts
+    }
+    /// How far out it is at `now`, 0 to 1; once its time is up it goes.
+    fn out(&self, now: Instant) -> f32 {
+        let mut isle = self.isle.get();
+        if self.over() {
+            isle.go(false, now);
+        }
+        let v = isle.at_now(now);
+        self.isle.set(isle);
+        v
+    }
+    /// It is back in the island: it can be let go.
+    pub fn gone(&self) -> bool {
+        self.over() && self.out(Instant::now()) <= 0. && !self.isle.get().moving()
+    }
+    pub fn moving(&self) -> bool {
+        self.isle.get().moving() || (self.over() && self.isle.get().value() > 0.)
     }
 }
 
 /// A notice over the agent's screen: a box of the screen it stands on (os/isle.js), so in the
-/// agent's dress: its `raised` tone, `ink-1` for the heading and `ink-2` for the line.
+/// agent's dress: its `raised` tone, `ink-1` for the heading and `ink-2` for the line. It comes
+/// out of the island as isle.js has it: from a plate of 72 × 24 at 44 over its place to its
+/// size and place, its words fading in over the second half of the way.
 fn draw_notice(a: &Agent, cv: &mut Canvas, f: &Typography, dress: &fp::Roles, dark: bool) {
-    let Some(n) = a.notice.as_ref().filter(|n| !n.over()) else { return };
+    let Some(n) = a.notice.as_ref() else { return };
+    let v = n.out(Instant::now());
+    if v <= 0. {
+        return;
+    }
     let ((x, y, w, h), _) = fp::parts::notice_frames(f, &n.heading, &n.message, None, fp::parts::NOTICE_TOP);
+    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t;
+    let (pw, ph) = (lerp(72., w, v), lerp(24., h, v));
+    let (px, py) = (x + (w - pw) / 2., y + lerp(-44., 0., (v * 3.).min(1.)));
     let raised = if dark { violet::mix(dress.chassis, dress.key, 0.42) } else { dress.key_pressed };
-    cv.round_rect(fp::bounds(x, y, w, h), tokens::space::S12 * fp::SCALE, raised);
+    cv.round_rect(fp::bounds(px, py, pw, ph), tokens::space::S12 * fp::SCALE, raised);
+    let words = ((v - 0.5) * 2.4).clamp(0., 1.);
+    if words <= 0. {
+        return;
+    }
+    // the words stand in the middle of the plate as it grows, cut by it
+    let (dx, dy) = (px + pw / 2. - (x + w / 2.), py + ph / 2. - (y + h / 2.));
+    cv.set_clip(fp::bounds(px, py, pw, ph).intersect(cv.bounds()));
     let style = fp::t().label;
     let pad = tokens::space::S16;
     let room = w - 2. - 2. * pad;
     let heading = f.fit(style, &n.heading, room);
-    let top = y + (h - style.line) / 2.;
-    let left = x + 1. + pad;
-    f.label(cv, style, &heading, left, top, dress.ink_1);
+    let top = y + dy + (h - style.line) / 2.;
+    let left = x + dx + 1. + pad;
+    f.label(cv, style, &heading, left, top, violet::mix(raised, dress.ink_1, words));
     let said = f.width(style, &heading) + f.width(style, " ");
     if !n.message.is_empty() && room - said > 0. {
-        f.label(cv, style, &f.fit(style, &n.message, room - said), left + said, top, dress.ink_2);
+        f.label(cv, style, &f.fit(style, &n.message, room - said), left + said, top, violet::mix(raised, dress.ink_2, words));
     }
+    cv.reset_clip();
 }
 
 /// Paint the corners of a window back in `ground` after what scrolls in it is drawn (the
@@ -499,7 +614,8 @@ fn draw_sides(a: &Agent, cv: &mut Canvas, dress: &fp::Roles) {
     let its = if phase == fp::edge::Phase::Speaking { a.out_level } else { 0. };
     sides.edge.push(its, you);
     sides.edge.step(dt);
-    sides.edge.draw(cv, 0., dress.accent, dress.ink_2);
+    // your side in the print of what lies under it, `ink-1` (round 27; it was ink-2 and faint)
+    sides.edge.draw(cv, 0., dress.accent, dress.ink_1);
 }
 
 // ---------------------------------------------------------------- pairing (HANDOFF @fcf999b, 2)
@@ -573,9 +689,10 @@ pub fn pair_hit(a: &Agent, f: &Typography, x: f32, y: f32) -> Option<Press> {
     }
 }
 
-/// The pairing screen moves: a ring turns while it pairs or while the relay is being reached.
+/// The pairing screen moves: the code arriving, the agent's ring while it pairs, a small ring
+/// while the relay is being reached.
 pub fn pairing_lively(a: &Agent) -> bool {
-    !fp::look().is("reduce", "on") && (pair_mode(a) == Pairing::Pairing || !a.relay_up)
+    !fp::look().is("reduce", "on") && (pair_mode(a) == Pairing::Pairing || !a.relay_shown() || a.composer.pair.arriving())
 }
 
 /// A turning quarter of a ring on a track (fp-progress ring indeterminate, fp-spinner): the
@@ -618,55 +735,34 @@ fn balanced(f: &Typography, style: fp::Style, text: &str, width: f32) -> Vec<Str
     fp::parts::wrap(f, style, text, hi)
 }
 
-/// One or two sentences (`.hs-line`): label type, the first in `ink-1`, the rest in `ink-2`.
-/// Returns how many lines.
-#[allow(clippy::too_many_arguments)]
-fn sentences(cv: &mut Canvas, f: &Typography, first: &str, rest: &str, x: f32, y: f32, width: f32, ink_1: u32, ink_2: u32) -> usize {
-    let style = fp::t().label;
-    let words: Vec<(bool, &str)> = first.split_whitespace().map(|w| (true, w)).chain(rest.split_whitespace().map(|w| (false, w))).collect();
-    let mut rows: Vec<Vec<(bool, &str)>> = vec![Vec::new()];
-    for word in words {
-        let row = rows.last_mut().unwrap();
-        let mut line = row.iter().map(|(_, w)| *w).collect::<Vec<_>>().join(" ");
-        if !line.is_empty() {
-            line.push(' ');
+/// The steps counted in a box (`.hs-steps`, round 26): one row a step, at least a control
+/// high, the figure in `data` type and `ink-3` in a column of 24, the words in `label` 12
+/// after it (wrapped when they need two lines), a hairline between the rows. Returns its height.
+fn steps(cv: &mut Canvas, f: &Typography, d: &fp::Roles, y: f32, list: &[&str]) -> f32 {
+    let (label, data) = (fp::t().label, fp::t().data);
+    let (pad, column, gap) = (tokens::layout::PAD, tokens::space::S24, tokens::space::S12);
+    let left = tokens::layout::MARGIN + pad + column + gap;
+    let room = tokens::layout::MARGIN + FULL - tokens::layout::PAD_LG - left;
+    let rows: Vec<Vec<String>> = list.iter().map(|words| fp::parts::wrap(f, label, words, room)).collect();
+    let tall = |lines: &Vec<String>| (label.line * lines.len() as f32 + 2. * tokens::space::S8).max(tokens::size::CONTROL_MD);
+    let height = rows.iter().map(tall).sum();
+    fp::plate(cv, fp::bounds(tokens::layout::MARGIN, y, FULL, height), d.key);
+    let mut top = y;
+    for (i, lines) in rows.iter().enumerate() {
+        let h = tall(lines);
+        if i > 0 {
+            // `box-shadow: inset 0 1px 0 var(--fp-line)`: the row's own top pixel
+            fp::parts::hairline(cv, tokens::layout::MARGIN, top + tokens::size::STROKE_HAIR, FULL, d);
         }
-        line.push_str(word.1);
-        if !row.is_empty() && f.width(style, &line) > width {
-            rows.push(vec![word]);
-        } else {
-            row.push(word);
+        let x = tokens::layout::MARGIN + pad;
+        f.label_mid(cv, data, &(i + 1).to_string(), x, x + column, top + (h - data.line) / 2., d.ink_3);
+        let first = top + (h - label.line * lines.len() as f32) / 2.;
+        for (n, line) in lines.iter().enumerate() {
+            f.label(cv, label, line, left, first + label.line * n as f32, d.ink_1);
         }
+        top += h;
     }
-    for (i, row) in rows.iter().enumerate() {
-        let lead = row.iter().filter(|(b, _)| *b).map(|(_, w)| *w).collect::<Vec<_>>().join(" ");
-        let tail = row.iter().filter(|(b, _)| !*b).map(|(_, w)| *w).collect::<Vec<_>>().join(" ");
-        let top = y + style.line * i as f32;
-        let mut left = x;
-        if !lead.is_empty() {
-            f.label(cv, style, &lead, left, top, ink_1);
-            left += f.width(style, &format!("{lead} "));
-        }
-        if !tail.is_empty() {
-            f.label(cv, style, &tail, left, top, ink_2);
-        }
-    }
-    rows.len()
-}
-
-/// The code that pairs this phone (version and level M by the standard, a four-module quiet
-/// zone inside the plate): squares, never dots, without smoothing, on the whole plate.
-fn draw_code(cv: &mut Canvas, text: &str, x: f32, y: f32, side: f32, ink: u32) {
-    let Ok(q) = qrcodegen::QrCode::encode_text(text, qrcodegen::QrCodeEcc::Medium) else { return };
-    let n = (q.size() + 8) as f32;
-    let at = |o: f32, k: i32| ((o + k as f32 * side / n) * fp::SCALE).round() as i32;
-    for my in 0..q.size() {
-        for mx in 0..q.size() {
-            if q.get_module(mx, my) {
-                cv.fill(violet::Rect::new(at(x, mx + 4), at(y, my + 4), at(x, mx + 5), at(y, my + 5)), ink);
-            }
-        }
-    }
+    height
 }
 
 /// The camera's picture, turned upright (the sensor lies on its side), filling the square and
@@ -703,9 +799,10 @@ fn corner_marks(cv: &mut Canvas, x: f32, y: f32, side: f32, ink: u32) {
     }
 }
 
-/// Pairing the agent with a Mac (HANDOFF @fcf999b, 2): the key that closes, a two-line heading,
-/// the plate (the code, the camera, or a turning ring), one or two sentences, the relay's
-/// state in a list of one row, and at the foot one key.
+/// Pairing the agent with a Mac (HANDOFF round 26, os/apps/handset.js `pairing`): the key that
+/// closes, a two-line heading, the plate (the code in dots on a light plate 3.6 modules high,
+/// the camera's view, or the agent's ring while it pairs), the steps counted in a box, the
+/// relay's state in a list of one row, and at the foot one key.
 pub fn pairing(a: &Agent, cv: &mut Canvas, f: &Typography) {
     let d = pair_dress();
     let theme = pair_theme();
@@ -733,15 +830,40 @@ pub fn pairing(a: &Agent, cv: &mut Canvas, f: &Typography) {
     for (i, row) in rows.iter().enumerate() {
         f.label(cv, head, row, tokens::layout::INSET, top + head.line * (i + 1) as f32, d.ink_3);
     }
-    // the plate: a square as wide as the boxes, corner 8
+    // the plate: as wide as the boxes, corner 8; square, but for the code 3.6 modules high
     let (px, side) = (tokens::layout::MARGIN, FULL);
     let py = top + head.line * (1 + rows.len()) as f32 + tokens::layout::STACK_MD;
     let corner = fp::look().corner.tile;
-    match mode {
+    let view = &a.composer.pair;
+    let reduced = fp::look().is("reduce", "on");
+    if mode == Pairing::Code {
+        if view.code_shown.get().is_none() {
+            view.code_shown.set(Some(std::time::Instant::now()));
+        }
+    } else {
+        view.code_shown.set(None);
+    }
+    let mut ring = view.ring.borrow_mut();
+    if mode != Pairing::Pairing {
+        ring.hide();
+    }
+    // the display ends a seam over the deck's key (fp-screen no-scroll: what does not fit is
+    // cut there, as the relay's row is while the camera's view stands)
+    let deck = mode != Pairing::Pairing;
+    if deck {
+        cv.set_clip(fp::bounds(0., 0., tokens::device::HANDSET.width, foot_key().1 - tokens::layout::SEAM));
+    }
+    let high = match mode {
         Pairing::Code => {
             // always light, whatever the screen's colours: a scanner needs dark on light
-            fp::tile(cv, fp::bounds(px, py, side, side), theme.light.key);
-            draw_code(cv, &a.pairing_url(), px, py, side, theme.light.ink_1);
+            let high = tokens::module(tokens::device::HANDSET.width, tokens::layout::COLS_COMPACT) * super::code::PLATE_MODULES;
+            let light = theme.light;
+            fp::tile(cv, fp::bounds(px, py, side, high), light.key);
+            if let Some(code) = view.code(&a.pairing_url()).as_ref() {
+                let shown = if reduced { None } else { view.code_shown.get().map(|t| t.elapsed().as_secs_f32()) };
+                code.draw(cv, px + (side - high) / 2., py, high, light.ink_1, light.key, shown);
+            }
+            high
         }
         Pairing::Scan | Pairing::NoCamera => {
             let dark = theme.dark;
@@ -754,29 +876,37 @@ pub fn pairing(a: &Agent, cv: &mut Canvas, f: &Typography) {
                 f.label_mid(cv, style, "No camera here", px, px + side, py + (side - style.line) / 2., dark.ink_2);
             }
             corner_marks(cv, px, py, side, dark.ink_1);
+            side
         }
         Pairing::Pairing => {
             fp::tile(cv, fp::bounds(px, py, side, side), d.key);
-            // fp-progress ring lg: 48 across (r 15.9155 of 36), 3 thick, the track line-strong
-            let track = violet::mix(d.key, d.line_strong | 0xff00_0000, (d.line_strong >> 24) as f32 / 255.);
-            turning(cv, px + side / 2., py + side / 2., tokens::space::S48 * 15.9155 / 36., tokens::size::STROKE_BOLD, track, d.ink_1);
+            // the agent's ring of fine dust, 96 across, in the accent, its brighter part
+            // running round (`createOrb(…, { points: 640, form: 'ring', fine: true })`, think)
+            let across = tokens::space::S96;
+            ring.step(dust::Mode::Think, 0.);
+            ring.dust.draw(cv, px + (side - across) / 2., py + (side - across) / 2., across, d.accent);
+            side
         }
-    }
-    let (first, rest) = match mode {
-        Pairing::Code => ("Open Violet Agent on your Mac.", "Show it this code to pair.".to_string()),
-        Pairing::Scan => ("", "Point the camera at the code on your Mac.".to_string()),
-        Pairing::NoCamera => ("", "The camera did not start. Show your own code instead.".to_string()),
-        Pairing::Pairing => ("", format!("Pairing with {name}…")),
     };
-    let ly = py + side + tokens::layout::STACK_MD;
-    let n = sentences(cv, f, first, &rest, tokens::layout::PAD, ly, tokens::device::HANDSET.width - 2. * tokens::layout::PAD, d.ink_1, d.ink_2);
+    drop(ring);
+    // the steps, counted (handoff round 26: the words are the phone's own states)
+    let found = format!("Found {name}");
+    let list: [&str; 2] = match mode {
+        Pairing::Code => ["Open Violet Agent on your Mac", "Show it this code to pair"],
+        Pairing::Scan => ["Open Violet Agent on your Mac", "Point the camera at the code it shows"],
+        Pairing::NoCamera => ["The camera did not start", "Show your own code instead"],
+        Pairing::Pairing => [&found, "Keys are being exchanged"],
+    };
+    let ly = py + high + tokens::layout::STACK_MD;
+    let box_h = steps(cv, f, &d, ly, &list);
     // the relay's state: a list of one row with a lamp, or a small ring while it is reached
     let label = fp::t().label;
-    let (ry, rh) = (ly + label.line * n as f32 + tokens::layout::STACK_MD, fp::look().row);
+    let up = a.relay_shown();
+    let (ry, rh) = (ly + box_h + tokens::layout::STACK_MD, fp::look().row);
     fp::tile(cv, fp::bounds(tokens::layout::MARGIN, ry, FULL, rh), d.key);
-    f.label(cv, label, if a.relay_up { "Relay connected" } else { "Connecting to the relay" }, tokens::layout::MARGIN + tokens::layout::PAD_LG, ry + (rh - label.line) / 2., d.ink_1);
+    f.label(cv, label, if up { "Relay connected" } else { "Connecting to the relay" }, tokens::layout::MARGIN + tokens::layout::PAD_LG, ry + (rh - label.line) / 2., d.ink_1);
     let right = tokens::layout::MARGIN + FULL - tokens::layout::PAD_LG;
-    if a.relay_up {
+    if up {
         let lamp = tokens::size::LAMP_MD;
         fp::parts::lamp(cv, right - lamp / 2., ry + rh / 2., lamp, d.active);
     } else {
@@ -784,7 +914,8 @@ pub fn pairing(a: &Agent, cv: &mut Canvas, f: &Typography) {
         let s = tokens::size::ICON_SM;
         turning(cv, right - s / 2., ry + rh / 2., s * 9. / 24., tokens::size::STROKE_MARK, violet::mix(d.key, d.ink_1, 0.2), d.ink_1);
     }
-    if mode != Pairing::Pairing {
+    cv.reset_clip();
+    if deck {
         let (word, glyph) = if mode == Pairing::Code { ("Scan the Mac’s code", "camera") } else { ("Show my code instead", "qr") };
         large_key(cv, f, foot_key(), word, glyph, press == Some(Press::Foot), &d);
     }
@@ -815,6 +946,8 @@ fn large_key(cv: &mut Canvas, f: &Typography, (x, y, w, h): (f32, f32, f32, f32)
 pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
     cv.fill(cv.bounds(), fp::look().opposite.chassis);
     let edit = &a.composer;
+    let now = Instant::now();
+    let up = edit.keyboard_at(now);
     let rows = edit.field_rows(f);
     let top = edit.plate_y(rows.len());
     let tools_y = edit.tool_y();
@@ -971,43 +1104,130 @@ pub fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
     if !edit.message.is_empty() {
         f.label(cv, fp::t().caption, &edit.message, 24., top - 22., fp::look().opposite.ink_2)
     }
-    if edit.typing {
-        edit.keys.draw_dark(cv, fonts)
-    } else {
+    if !edit.typing {
         fp::home_indicator(cv)
     }
-    if edit.attachment_menu {
+    if up >= 1. {
+        edit.keys.draw_dark(cv, fonts)
+    } else if up > 0. {
+        // the keyboard drawn standing, then put as far down as it still is
+        let mut s = edit.scratch(cv.w, cv.h);
+        edit.keys.draw_dark(&mut s, fonts);
+        motion::lowered(cv, &s, violet::keyboard::TOP, fp::px((1. - up) * violet::keyboard::HEIGHT));
+    }
+    // the menu of the plus key opens above it, from its corner by the key
+    let mut pop = edit.attach_pop.get();
+    if edit.attachment_menu { pop.show(now) } else { pop.hide(now) }
+    if let Some((scale, alpha)) = pop.frame(now) {
         let start = tools_y - 180.;
-        // the menu is the strong plate with its own print (os/menu.js), in the agent's dress
+        let frame = fp::bounds(20., start, attach_menu_w(f), 176.);
         let dress = &fp::look().opposite;
-        let (row, label, icon_side) = (tokens::size::ROW_SM, fp::t().label, tokens::size::ICON_SM);
-        let menu_w = attach_menu_w(f);
-        fp::plate(cv, fp::bounds(20., start, menu_w, 176.), dress.strong);
-        for (i, (name, _, icon)) in ATTACHMENTS.iter().enumerate() {
-            let y = start + i as f32 * row;
-            let lead = 20. + tokens::layout::PAD_LG;
-            fp::icon(cv, icon, lead, y + (row - icon_side) / 2., icon_side, dress.on_strong);
-            f.label(cv, label, name, lead + icon_side + tokens::space::S12, y + (row - label.line) / 2., dress.on_strong);
-            // rows of 44 separated by a hairline (fp-menu-item), the last without
-            if i + 1 < ATTACHMENTS.len() {
-                let hair = tokens::size::STROKE_HAIR;
-                cv.round_rect_alpha(fp::bounds(20., y + row - hair, menu_w, hair), 0., dress.strong_line, (dress.strong_line >> 24) as f32 / 255.);
-            }
-        }
+        popped(edit, cv, &[(frame, fp::look().corner.key, dress.strong)], (20., start + 176.), scale, alpha, |cv| draw_attach_menu(cv, f, start));
     }
-    if edit.menu {
+    edit.attach_pop.set(pop);
+    // the conversation's menu opens under the key at the top right, from its corner
+    let mut pop = edit.menu_pop.get();
+    if edit.menu { pop.show(now) } else { pop.hide(now) }
+    if let Some((scale, alpha)) = pop.frame(now) {
         let labels = menu(a);
-        for (i, label) in labels.iter().enumerate() {
-            let y = 97. + 52. * i as f32;
-            fp::plate(cv, fp::bounds(92., y, 256., 48.), fp::look().opposite.key);
-            f.label(cv, fp::t().body, label, 108., y + 12., fp::look().opposite.ink_1)
-        }
+        let plates: Vec<_> = (0..labels.len()).map(|i| (fp::bounds(92., 97. + 52. * i as f32, 256., 48.), fp::look().corner.key, fp::look().opposite.key)).collect();
+        popped(edit, cv, &plates, (348., 97.), scale, alpha, |cv| {
+            for (i, label) in labels.iter().enumerate() {
+                let y = 97. + 52. * i as f32;
+                fp::plate(cv, fp::bounds(92., y, 256., 48.), fp::look().opposite.key);
+                f.label(cv, fp::t().body, label, 108., y + 12., fp::look().opposite.ink_1)
+            }
+        });
     }
+    edit.menu_pop.set(pop);
     // over everything: the two sides along the top edge, then a notice
     let dress = fp::look().opposite;
     draw_sides(a, cv, &dress);
     draw_notice(a, cv, f, &dress, !fp::look().dark);
 }
+/// The menu of the plus key: the strong plate with its own print (os/menu.js), in the agent's
+/// dress, its rows of 44 separated by a hairline (fp-menu-item), the last without.
+fn draw_attach_menu(cv: &mut Canvas, f: &Typography, start: f32) {
+    let dress = &fp::look().opposite;
+    let (row, label, icon_side) = (tokens::size::ROW_SM, fp::t().label, tokens::size::ICON_SM);
+    let menu_w = attach_menu_w(f);
+    fp::plate(cv, fp::bounds(20., start, menu_w, 176.), dress.strong);
+    for (i, (name, _, icon)) in ATTACHMENTS.iter().enumerate() {
+        let y = start + i as f32 * row;
+        let lead = 20. + tokens::layout::PAD_LG;
+        fp::icon(cv, icon, lead, y + (row - icon_side) / 2., icon_side, dress.on_strong);
+        f.label(cv, label, name, lead + icon_side + tokens::space::S12, y + (row - label.line) / 2., dress.on_strong);
+        if i + 1 < ATTACHMENTS.len() {
+            let hair = tokens::size::STROKE_HAIR;
+            cv.round_rect_alpha(fp::bounds(20., y + row - hair, menu_w, hair), 0., dress.strong_line, (dress.strong_line >> 24) as f32 / 255.);
+        }
+    }
+}
+
+/// A menu as it opens or closes (`motion::Pop`): at rest drawn as it is; moving, drawn at rest
+/// into the scratch screen over its plates' own tones, then put onto the screen at `scale`
+/// round `anchor` (logical px) and at `alpha`, cut by its plates (frame, corner, tone).
+#[allow(clippy::too_many_arguments)]
+fn popped(edit: &Composer, cv: &mut Canvas, plates: &[(violet::Rect, f32, u32)], anchor: (f32, f32), scale: f32, alpha: f32, draw: impl FnOnce(&mut Canvas)) {
+    if scale >= 0.999 && alpha >= 0.999 {
+        draw(cv);
+        return;
+    }
+    let mut s = edit.scratch(cv.w, cv.h);
+    for &(frame, _, tone) in plates {
+        s.fill(frame, tone);
+    }
+    draw(&mut s);
+    let shapes: Vec<_> = plates.iter().map(|&(frame, corner, _)| (frame, corner * fp::SCALE)).collect();
+    motion::scaled(cv, &s, &shapes, (anchor.0 * fp::SCALE, anchor.1 * fp::SCALE), scale, alpha);
+}
+
+/// The agent's screen as it stands now: the conversation once paired, else the pairing screen,
+/// which comes and goes as a pane from the bottom (handset.js `pane(host, { from: 'bottom' })`,
+/// round 27: on the glide). Pairing done, it goes down off the conversation (the last picture
+/// of it); unpaired, it comes up over the conversation, both drawn as they are.
+pub fn frame(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
+    let edit = &a.composer;
+    let paired = a.paired();
+    let now = Instant::now();
+    let mut pane = edit.pane.get();
+    match edit.pane_was.replace(Some(paired)) {
+        None => pane.set(if paired { 0. } else { 1. }),
+        Some(was) if was != paired => {
+            if paired && !motion::reduced() {
+                let mut last = Canvas::new(cv.w, cv.h);
+                last.copy_rows(cv, 0, cv.h as i32);
+                *edit.pane_under.borrow_mut() = Some(last);
+            }
+            if !paired {
+                // a new pane: its code arrives anew, ring by ring
+                edit.pair.code_shown.set(None);
+            }
+            pane.go(!paired, now);
+        }
+        Some(_) => {}
+    }
+    let v = pane.at_now(now);
+    edit.pane.set(pane);
+    let down = fp::px((1. - v) * tokens::device::HANDSET.height);
+    if !pane.moving() {
+        edit.pane_under.borrow_mut().take();
+    }
+    if !pane.moving() {
+        if paired { draw(a, cv, f, fonts) } else { pairing(a, cv, f) }
+    } else if paired {
+        draw(a, cv, f, fonts);
+        if let Some(last) = edit.pane_under.borrow().as_ref() {
+            motion::lowered(cv, last, 0, down);
+        }
+    } else {
+        draw(a, cv, f, fonts);
+        let mut s = edit.scratch(cv.w, cv.h);
+        pairing(a, &mut s, f);
+        motion::lowered(cv, &s, 0, down);
+    }
+}
+
 /// Talking with the agent here, on its own screen (a voice session while the screen is open).
 fn talking(a: &Agent) -> bool {
     a.home_session && !a.muted
@@ -1390,6 +1610,12 @@ mod tests {
         assert_eq!(first.ring, 254.);
         assert_eq!(first.heading - first.ring, 147.5);
         c.typing = true;
+        // the keyboard glides up (round 27); once there, the text box rides on it
+        let now = Instant::now();
+        assert_eq!(c.keyboard_at(now), 0.);
+        let half = c.keyboard_at(now + std::time::Duration::from_secs_f32(tokens::glide::OPEN));
+        assert!((half - 0.632).abs() < 0.01 && c.tool_y() < 748. && c.tool_y() > 516.);
+        c.keyboard_at(now + std::time::Duration::from_secs(2));
         assert_eq!(c.tool_y(), 516.);
         let up = c.first(&f);
         // the keyboard up, it no longer fits: it starts at the window's top (agent-app-typing)

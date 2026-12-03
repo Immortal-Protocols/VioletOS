@@ -5,12 +5,14 @@
 //! meet through the Chariot relay from any network, switch to a direct UDP
 //! path when the networks allow one, and encrypt end to end:
 //! docs/agent-protocol.md.
+mod code;
 mod control;
 mod dust;
 mod faceplate;
 mod direct;
 mod link;
 mod locomo;
+mod motion;
 mod scan;
 mod secure;
 mod voice;
@@ -279,6 +281,12 @@ impl Agent {
     /// "Connected to {mac} · direct" or "· relay").
     fn connected(&self) -> String {
         format!("Connected to {} · {}", self.mac_name(), if self.direct_up.is_some() { "direct" } else { "relay" })
+    }
+
+    /// The relay is reached, as the pairing screen says it (on the Mac, for a picture,
+    /// `VIOLET_AGENT_RELAY=up` says so: the relay of the pictures is never there).
+    fn relay_shown(&self) -> bool {
+        self.relay_up || host_relay_up()
     }
 
     fn mac_name(&self) -> String {
@@ -957,10 +965,40 @@ fn host_phase(a: &mut Agent) {
     if std::env::var("VIOLET_AGENT_DICTATING").as_deref() == Ok("1") && a.composer.dictation.is_none() {
         a.composer.dictation = Some(faceplate::Dictation { token: 0, ready: true, finishing: false, heard: String::new(), began: Instant::now() });
     }
+    // a notice, as one comes (`VIOLET_AGENT_NOTICE=heading|message`), to watch it come and go
+    if let Ok(n) = std::env::var("VIOLET_AGENT_NOTICE") {
+        if a.notice.is_none() {
+            let (heading, message) = n.split_once('|').unwrap_or((n.as_str(), ""));
+            a.notice = Some(faceplate::Notice::new(heading, message, 2400));
+        }
+    }
+    // the pairing screen in a state the Mac cannot reach by itself: the camera's view (with no
+    // picture in it), and pairing with a Mac by the name given (`VIOLET_AGENT_PAIR=scan`,
+    // `pairing:Studio Mac`); "No camera here" is reached by touching the key at the foot
+    if !a.paired() {
+        match std::env::var("VIOLET_AGENT_PAIR").as_deref() {
+            Ok("scan") if a.scanning.is_none() => a.scanning = Some(Arc::new(AtomicBool::new(true))),
+            Ok(p) if p.starts_with("pairing:") && a.invitation.is_none() => {
+                let name = p["pairing:".len()..].to_string();
+                a.invitation = Some(secure::Invitation { relay: a.relay.clone(), key: [0; 32], secret: [0; 32], name, from_mac: true });
+            }
+            _ => {}
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
 fn host_phase(_: &mut Agent) {}
+
+#[cfg(target_os = "macos")]
+fn host_relay_up() -> bool {
+    std::env::var("VIOLET_AGENT_RELAY").as_deref() == Ok("up")
+}
+
+#[cfg(not(target_os = "macos"))]
+fn host_relay_up() -> bool {
+    false
+}
 
 /// Settings' choice for Violet Shield's link to the Mac (runtime "shield-link").
 fn shield_link_on() -> bool {
@@ -1546,15 +1584,17 @@ fn main() {
             a.since = Instant::now();
         }
         // the agent's figure moves with a voice and while it thinks: drawn again without news
-        if a.focused && (if a.paired() { a.composer.lively() } else { faceplate::pairing_lively(&a) }) && last_draw.elapsed() > Duration::from_millis(33) {
+        // and while something opens or closes (round 27: the glide)
+        let opening = a.composer.moving() || a.notice.as_ref().is_some_and(|n| n.moving());
+        if a.focused && (opening || if a.paired() { a.composer.lively() } else { faceplate::pairing_lively(&a) }) && last_draw.elapsed() > Duration::from_millis(33) {
             a.dirty = true;
         }
         // the live grain of the orange key steps on eight times a second
         if a.focused && a.paired() && a.composer.grain_due() {
             a.dirty = true;
         }
-        // a notice goes when its time is up
-        if a.notice.as_ref().is_some_and(|n| n.over()) {
+        // a notice goes when its time is up and it is back in the island
+        if a.notice.as_ref().is_some_and(|n| n.gone()) {
             a.notice = None;
             a.dirty = true;
         }
@@ -1562,7 +1602,7 @@ fn main() {
         if a.dirty && a.focused && last_draw.elapsed() > Duration::from_millis(if a.composer.lively() { 30 } else { 60 }) {
             a.dirty = false;
             last_draw = Instant::now();
-            if a.paired(){ faceplate::draw(&a,&mut c,&typography,&fonts) }else{ faceplate::pairing(&a,&mut c,&typography) }
+            faceplate::frame(&a, &mut c, &typography, &fonts);
             screen.show_all(&c);
         }
     }
@@ -1582,13 +1622,18 @@ mod tests {
         assert!(!super::installed_python_app(".free\t1024\t\n", |_| panic!()));
     }
 
-    /// The pairing screen's code, drawn as on the phone, for the Mac's decoder
-    /// (companion/mac/Tests/decode_qr.swift reads it back).
+    /// The pairing screen's code, drawn as on the phone (round 26: in dots, on its light plate
+    /// 3.6 modules high), for the Mac's decoder (companion/mac/Tests/decode_qr.swift reads it
+    /// back).
     #[test]
     fn pairing_code_draws() {
         let mut c = violet::Canvas::new(720, 1600);
         let url = "violet-agent:1?r=https://example.apps.chariots.sh&k=nif642QP8M59daxr5YLqmjdgUWfZVPTYZFsd-zX23_Y&s=Cgs7s24Ubm5GCft4oiKaZJgeb61R67Vkao0TtA2kv0U&n=Moto";
-        super::draw_qr(&mut c, url, violet::Rect::new(80, 330, 640, 890));
+        let (paper, ink) = (0xfff1_f0ef, 0xff1e_1e1d);
+        c.fill(c.bounds(), ink);
+        let high = violet::faceplate::tokens::module(360., 4.) * super::code::PLATE_MODULES;
+        c.round_rect(violet::faceplate::bounds(12., 204., 336., high), 16., paper);
+        super::code::Code::new(url).unwrap().draw(&mut c, 12. + (336. - high) / 2., 204., high, ink, paper, None);
         let mut ppm = b"P6\n720 1600\n255\n".to_vec();
         for y in 0..1600 {
             for x in 0..720 {

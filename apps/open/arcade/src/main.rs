@@ -24,6 +24,7 @@ use violet::{
         self as fp, look,
         parts::{self, Tone, FULL, H},
         scroll::Scroller,
+        spring::Glide,
         tokens::{gesture, layout, size, space},
         Typography,
     },
@@ -164,6 +165,17 @@ struct Notice {
     heading: String,
     message: &'static str,
     until: Instant,
+    /// How far it has come out of the island: 0 above the screen, 1 in its place. It comes
+    /// and goes on the one movement of round 27 (`spring::Glide`).
+    drop: Glide,
+    leaving: bool,
+}
+
+impl Notice {
+    /// Where its box stands now (logical px).
+    fn top(&self) -> f32 {
+        parts::NOTICE_TOP - (1.0 - self.drop.value) * (parts::NOTICE_TOP + parts::NOTICE_HIGH)
+    }
 }
 
 struct Arcade {
@@ -265,7 +277,11 @@ impl Arcade {
         }
         self.on_home = next;
         self.stale = true;
-        self.notice = Some(Notice { heading: game.name.clone(), message: if on { "is on Home as well" } else { "is off Home" }, until: Instant::now() + NOTICE });
+        // a notice already out stays where it is and says the new thing; else it comes out
+        let now = Instant::now();
+        let mut drop = self.notice.take().map_or(Glide::at(0.0), |n| n.drop);
+        drop.to(1.0, true, 0.0, now);
+        self.notice = Some(Notice { heading: game.name.clone(), message: if on { "is on Home as well" } else { "is off Home" }, until: now + NOTICE, drop, leaving: false });
         println!("arcade: {} {}", game.id, if on { "on Home" } else { "off Home" });
     }
 
@@ -395,10 +411,22 @@ impl Arcade {
             self.stale = true;
             changed = true;
         }
-        if self.notice.as_ref().is_some_and(|n| now >= n.until) {
-            self.notice = None;
-            self.stale = true;
-            changed = true;
+        if let Some(n) = self.notice.as_mut() {
+            if !n.leaving && now >= n.until {
+                // its time is up: it goes back into the island, closing
+                n.leaving = true;
+                n.drop.to(0.0, false, 0.0, now);
+            }
+            if n.drop.moving() {
+                n.drop.advance(now);
+                self.stale = true;
+                changed = true;
+            }
+            if n.leaving && !n.drop.moving() {
+                self.notice = None;
+                self.stale = true;
+                changed = true;
+            }
         }
         if self.frames() != drawn {
             self.stale = true;
@@ -461,7 +489,8 @@ impl Arcade {
             }
         }
         cv.set_clip(clip);
-        parts::scroll_window(cv, layout::MARGIN, a, FULL, b - a, at);
+        // the window is cut by its round corners and nothing else (round 27: no blurred edge)
+        parts::round_window(cv, layout::MARGIN, a, FULL, b - a);
     }
 
     /// What stands over the tiles: the key at the foot, a notice, the mark at the foot.
@@ -479,7 +508,7 @@ impl Arcade {
             parts::large_key(cv, &self.f, (layout::MARGIN, y, FULL, h), "Make a game", "plus", Tone::Accent, pressed);
         }
         if let Some(n) = &self.notice {
-            parts::notice(cv, &self.f, &n.heading, n.message, None, false, parts::NOTICE_TOP);
+            parts::notice(cv, &self.f, &n.heading, n.message, None, false, n.top());
         }
         fp::home_indicator(cv);
     }
@@ -738,5 +767,36 @@ mod tests {
         // (the keys' corners, which the tremble barely moves)
         assert_eq!(at(&cv, 324.0, 117.0), look().ground.chassis | 0xff00_0000);
         assert_eq!(at(&cv, 154.0, 287.0), look().ground.strong | 0xff00_0000);
+    }
+
+    /// A notice comes out of the island on the opening glide and goes back on the closing one,
+    /// never past its place.
+    #[test]
+    fn the_notice_comes_and_goes_on_the_glide() {
+        use violet::faceplate::tokens::glide;
+        wear(settings_from(&[]));
+        let mut arcade = Arcade::new();
+        let now = Instant::now();
+        let mut drop = Glide::at(0.0);
+        drop.to(1.0, true, 0.0, now);
+        let n = Notice { heading: "Chess".into(), message: "is on Home as well", until: now + NOTICE, drop, leaving: false };
+        assert_eq!(n.top(), -parts::NOTICE_HIGH, "above the screen at first");
+        assert!((n.drop.velocity() - 1.0 / glide::OPEN).abs() < 1e-3);
+        let mut d = n.drop;
+        let mut most: f32 = 0.0;
+        for ms in (0..1000).step_by(8) {
+            most = most.max(d.advance(now + Duration::from_millis(ms)));
+        }
+        assert!(most <= 1.0 && !d.moving());
+        arcade.notice = Some(Notice { drop: d, ..n });
+        assert_eq!(arcade.notice.as_ref().unwrap().top(), parts::NOTICE_TOP);
+        // its time up, it leaves closing, and is gone once it is back in the island
+        arcade.notice.as_mut().unwrap().until = now;
+        assert!(arcade.advance(&[]));
+        let n = arcade.notice.as_ref().unwrap();
+        assert!(n.leaving && n.drop.target == 0.0 && (n.drop.velocity() + 1.0 / glide::CLOSE).abs() < 0.05);
+        arcade.notice.as_mut().unwrap().drop.set(0.0);
+        arcade.advance(&[]);
+        assert!(arcade.notice.is_none());
     }
 }
