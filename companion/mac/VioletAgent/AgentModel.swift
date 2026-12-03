@@ -1277,6 +1277,9 @@ final class AgentModel: ObservableObject {
             outcomes.append(reply)
         }
         if !ok && reply.isEmpty && !b.cancelled { outcomes.append("The builder stopped before finishing.") }
+        // A local build's result is spoken as it is: when the app is installed, the builder's own
+        // sentence ("X is ready: ...") says it all. The install sentence is written for a model to read.
+        if b.local != nil, ok, !b.cancelled, b.install?.ok == true, !reply.isEmpty { outcomes = [reply] }
         let result = outcomes.joined(separator: " ")
         log("build \(b.task) \(status) in \(Int(Date().timeIntervalSince(b.started))) s: \(result)")
         agent.buildDone(b.task, status: status, result: result)
