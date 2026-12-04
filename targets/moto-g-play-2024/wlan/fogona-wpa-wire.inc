@@ -148,6 +148,8 @@ static int station_send_data(const uint8_t *destination, unsigned ether_type,
 }
 
 #ifdef FOGONA_RADIO
+#include "htt_rx.h"
+
 /* Received Ethernet frames waiting for lwIP. One HTT indication can carry
    many; past the queue they are dropped (and TCP resends them), which held
    downloads to about 14 Mbps with 8. 32 fit Radio's 256 KiB of RAM. */
@@ -171,7 +173,7 @@ static void station_ether_rx(const volatile uint8_t *frame, unsigned hdr, unsign
         out[i] = frame[4 + i];
         out[6 + i] = frame[16 + i];
     }
-    for (unsigned i = 12; i < len; ++i) out[i] = frame[hdr + i - 6];
+    fg_htt_copy_rx(out + 12, frame + hdr + 6, len - 12);
     ethernet_rx[slot].len = len;
     ++ethernet_tail;
     FG_WIFI_COUNT(rx_delivered);
