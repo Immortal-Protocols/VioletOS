@@ -5,7 +5,15 @@
 import CryptoKit
 import Foundation
 
+protocol PhoneRelay: AnyObject {
+    func send(_ data: Data)
+    func stop()
+}
+extension RelayLink: PhoneRelay {}
+
 final class PhoneLink {
+    static let emulatorRelay = "http://agent-relay.violet"
+    typealias OpenRelay = (String, Data, @escaping (RelayLink.Event) -> Void) -> PhoneRelay?
     enum Event {
         case relay(Bool)
         case paired(PairedPhone)
@@ -22,7 +30,8 @@ final class PhoneLink {
 
     private let identity: Curve25519.Signing.PrivateKey
     private let onEvent: (Event) -> Void
-    private var relay: RelayLink?
+    private let openRelay: OpenRelay
+    private var relay: PhoneRelay?
     private var room = Data()
     private var session: Session?
     private var pairing: Invitation?
@@ -34,7 +43,10 @@ final class PhoneLink {
 
     var online: Bool { session != nil }
 
-    init(identity: Curve25519.Signing.PrivateKey, onEvent: @escaping (Event) -> Void) {
+    init(identity: Curve25519.Signing.PrivateKey, openRelay: @escaping OpenRelay = {
+        RelayLink(relay: $0, room: $1, role: "mac", onEvent: $2)
+    }, onEvent: @escaping (Event) -> Void) {
+        self.openRelay = openRelay
         self.identity = identity
         self.onEvent = onEvent
     }
@@ -76,7 +88,7 @@ final class PhoneLink {
     private func open(_ given: String) {
         // VIOLET_AGENT_RELAY_MAP="FROM=TO" reaches a relay the phone names differently (tests).
         var relayURL = given
-        if given == LocalCompanion.relay {
+        if given == Self.emulatorRelay {
             guard let localRelayPort else { return }
             relayURL = "http://127.0.0.1:\(localRelayPort)"
         }
@@ -84,7 +96,7 @@ final class PhoneLink {
             let from = String(map[..<eq]), to = String(map[map.index(after: eq)...])
             if relayURL.hasPrefix(from) { relayURL = to + relayURL.dropFirst(from.count) }
         }
-        relay = RelayLink(relay: relayURL, room: room, role: "mac") { [weak self] e in self?.on(e) }
+        relay = openRelay(relayURL, room) { [weak self] e in self?.on(e) }
         if relay == nil { NSLog("Violet Agent: bad relay address \(relayURL)") }
     }
 
@@ -137,12 +149,11 @@ final class PhoneLink {
             let o = Offer(identity: identity, role: Wire.mac, mode: Wire.pairing, room: room, answering: h.x)
             relay?.send(o.message)
             guard Session(ours: o, theirs: h, role: Wire.mac, room: room, phone: h.ed, mac: macKey) != nil else { return }
-            let name = inv.relay == LocalCompanion.relay ? "VioletOS emulator" : "VioletOS phone"
+            let name = inv.relay == Self.emulatorRelay ? "VioletOS emulator" : "VioletOS phone"
             let p = PairedPhone(key: h.ed.hex, name: name, relay: inv.relay)
             inviting = nil
-            onEvent(.note(inv.relay == LocalCompanion.relay ? "paired with the local emulator" : "paired: the phone read this Mac's code"))
+            onEvent(.note(inv.relay == Self.emulatorRelay ? "paired with the local emulator" : "paired: the phone read this Mac's code"))
             onEvent(.paired(p))
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.connect(p) }
             return
         }
         if let inv = pairing {
@@ -159,10 +170,9 @@ final class PhoneLink {
         relay?.send(o.message)
         guard let s = Session(ours: o, theirs: h, role: Wire.mac, room: room, phone: h.ed, mac: macKey) else { return }
         if let inv = pairing {
+            pairing = nil
             let p = PairedPhone(key: inv.phoneKey.hex, name: inv.name, relay: inv.relay)
             onEvent(.paired(p))
-            // Both sides move to the pair's own room.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.connect(p) }
             return
         }
         session = s

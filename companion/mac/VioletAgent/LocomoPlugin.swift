@@ -89,10 +89,24 @@ enum LocomoPlugin {
         }
     }
 
+    @MainActor static let generationQueue = HostJobQueue()
+    @MainActor private static var stationOwner: String?
+    @MainActor private static var batchOwner: String?
+    @MainActor private static var controlling = false
+    @MainActor private static var controlWaiter: CheckedContinuation<Void, Never>?
+
     @MainActor
-    static func run(app: URL, options: Options, status: @escaping (String) -> Void) async throws -> Song? {
+    static func run(app: URL, options: Options, owner: String, valid: () -> Bool,
+                    status: @escaping (String) -> Void) async throws -> Song? {
+        let id = UUID()
+        await withCheckedContinuation { (turn: CheckedContinuation<Void, Never>) in
+            generationQueue.submit(id) { turn.resume() }
+            if generationQueue.queued > 0 { status("Queued behind another song on this Mac…") }
+        }
+        defer { generationQueue.finish(id) }
+        if controlling { await withCheckedContinuation { controlWaiter = $0 } }
+        guard valid() else { throw CancellationError() }
         try verify(app)
-        let started = Int64(Date().timeIntervalSince1970 * 1000)
         let running = try await NSWorkspace.shared.openApplication(at: app, configuration: .init())
         guard running.bundleURL?.resolvingSymlinksInPath() == app.resolvingSymlinksInPath() else {
             throw Failure.release
@@ -105,10 +119,30 @@ enum LocomoPlugin {
                 status("In Locomo Settings, use Overnight Batch → Arm.")
                 return nil
             }
+            batchOwner = owner
             status("Overnight batch armed on your Mac.")
             return nil
         }
 
+        // A multi-song request can leave Locomo's automatic station running
+        // after its first MP3 is delivered. Let the owning phone finish that batch.
+        if AXIsProcessTrusted(), let previous = stationOwner, previous != owner {
+            let deadline = Date().addingTimeInterval(900)
+            var notified = false
+            while controls(application).contains(where: { label($0) == "Stop continuous generation" }) {
+                guard valid() else { throw CancellationError() }
+                guard Date() < deadline else { throw Failure.timeout }
+                if !notified {
+                    status("Waiting for the previous automatic station to finish…")
+                    notified = true
+                }
+                try await Task.sleep(for: .seconds(2))
+            }
+        }
+        if controlling { await withCheckedContinuation { controlWaiter = $0 } }
+        guard valid() else { throw CancellationError() }
+        stationOwner = owner
+        let started = Int64(Date().timeIntervalSince1970 * 1000)
         let triggered = AXIsProcessTrusted() ? await startStation(application, options: options) : false
         if triggered {
             status("Locomo is making \(options.station) music…")
@@ -133,7 +167,17 @@ enum LocomoPlugin {
     }
 
     @MainActor
-    static func control(app: URL, action: String) async throws -> String {
+    static func control(app: URL, action: String, owner: String) async throws -> String {
+        guard owner == (action == "disarm" ? batchOwner : stationOwner) else {
+            return "This phone has no matching Locomo job to stop."
+        }
+        guard !controlling else { return "The Mac is handling the previous Locomo control." }
+        controlling = true
+        defer {
+            controlling = false
+            controlWaiter?.resume()
+            controlWaiter = nil
+        }
         try verify(app)
         let running = try await NSWorkspace.shared.openApplication(at: app, configuration: .init())
         guard running.bundleURL?.resolvingSymlinksInPath() == app.resolvingSymlinksInPath() else {
@@ -446,25 +490,35 @@ enum LocomoPlugin {
 /// library in milliseconds and stream/cache MP3s at Wi-Fi speed.
 final class LocomoServer {
     static let shared = LocomoServer()
-    let token: String = {
-        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Violet Agent", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let file = dir.appendingPathComponent("locomo-token")
-        if let existing = try? String(contentsOf: file, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
-           existing.count >= 16 {
-            return existing
-        }
-        let fresh = (0..<16).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined()
-        try? fresh.write(to: file, atomically: true, encoding: .utf8)
-        return fresh
-    }()
+    private let tokenLock = NSLock()
+    private var tokens: [String: String] = [:]
+
+    func token(for owner: String) -> String {
+        tokenLock.lock()
+        defer { tokenLock.unlock() }
+        if let token = tokens[owner] { return token }
+        let token = UUID().uuidString + UUID().uuidString
+        tokens[owner] = token
+        return token
+    }
+
+    func revoke(_ owner: String) {
+        tokenLock.lock()
+        tokens.removeValue(forKey: owner)
+        tokenLock.unlock()
+    }
+
+    private func owner(for token: String) -> String? {
+        tokenLock.lock()
+        defer { tokenLock.unlock() }
+        return tokens.first { $0.value == token }?.key
+    }
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "com.immortal.violet.locomo-http", qos: .userInitiated)
     private(set) var port: UInt16 = 0
     private var logFn: ((String) -> Void)?
-    private var statusMessage = "Ready — Mac Locomo Music connected."
-    private var generating = false
+    @MainActor private var statusMessages: [String: String] = [:]
+    @MainActor private var generating: Set<String> = []
 
     var urls: [String] {
         guard port > 0 else { return [] }
@@ -526,9 +580,8 @@ final class LocomoServer {
                 }
             }
 
-            let authOk = headers["authorization"] == "Bearer \(self.token)"
-                || query.contains("token=\(self.token)")
-            guard authOk else {
+            let bearer = headers["authorization"].flatMap { $0.hasPrefix("Bearer ") ? String($0.dropFirst(7)) : nil }
+            guard let token = bearer ?? self.parseQuery(query)["token"], let owner = self.owner(for: token) else {
                 self.reply(conn, status: "401 Unauthorized", contentType: "application/json", body: Data(#"{"error":"unauthorized"}"#.utf8))
                 return
             }
@@ -541,7 +594,7 @@ final class LocomoServer {
             }
 
             DispatchQueue.global(qos: .userInitiated).async {
-                self.dispatch(conn, method: method, path: path, query: query, range: headers["range"], bodyData: bodyData)
+                self.dispatch(conn, method: method, path: path, query: query, range: headers["range"], bodyData: bodyData, owner: owner, token: token)
             }
         }
     }
@@ -559,15 +612,18 @@ final class LocomoServer {
         return out
     }
 
-    private func dispatch(_ conn: NWConnection, method: String, path: String, query: String, range: String?, bodyData: Data) {
+    private func dispatch(_ conn: NWConnection, method: String, path: String, query: String, range: String?, bodyData: Data, owner: String, token: String) {
         if method == "GET" && path == "/v1/ping" {
             reply(conn, status: "200 OK", contentType: "application/json", body: Data(#"{"ok":true}"#.utf8))
             return
         }
         if method == "GET" && path == "/v1/status" {
-            let obj: [String: Any] = ["status": statusMessage, "generating": generating]
-            let body = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{}".utf8)
-            reply(conn, status: "200 OK", contentType: "application/json", body: body)
+            Task { @MainActor in
+                let obj: [String: Any] = ["status": statusMessages[owner] ?? "Ready — Mac Locomo Music connected.",
+                                          "generating": generating.contains(owner)]
+                let body = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{}".utf8)
+                reply(conn, status: "200 OK", contentType: "application/json", body: body)
+            }
             return
         }
         if (method == "POST" || method == "GET") && path == "/v1/generate" {
@@ -589,22 +645,17 @@ final class LocomoServer {
                 reply(conn, status: "500 Internal Server Error", contentType: "application/json", body: Data(#"{"error":"Locomo Music app not found"}"#.utf8))
                 return
             }
-            if generating {
-                reply(conn, status: "200 OK", contentType: "application/json", body: Data(#"{"ok":true,"status":"Already generating on Mac…"}"#.utf8))
-                return
-            }
-            generating = true
-            statusMessage = "Starting \(opts.station) on Mac…"
             Task { @MainActor in
-                defer { self.generating = false }
+                guard self.generating.insert(owner).inserted else { return }
+                defer { self.generating.remove(owner) }
+                self.statusMessages[owner] = "Starting \(opts.station) on Mac…"
                 do {
-                    if let song = try await LocomoPlugin.run(app: app, options: opts, status: { msg in
-                        self.statusMessage = msg
-                    }) {
-                        self.statusMessage = "Finished \(song.title)!"
+                    if let song = try await LocomoPlugin.run(app: app, options: opts, owner: owner,
+                        valid: { self.owner(for: token) == owner }, status: { self.statusMessages[owner] = $0 }) {
+                        self.statusMessages[owner] = "Finished \(song.title)!"
                     }
                 } catch {
-                    self.statusMessage = error.localizedDescription
+                    self.statusMessages[owner] = error.localizedDescription
                 }
             }
             reply(conn, status: "200 OK", contentType: "application/json", body: Data(#"{"ok":true}"#.utf8))
@@ -618,9 +669,9 @@ final class LocomoServer {
                 .first(where: { FileManager.default.fileExists(atPath: $0.path) })
             if let app {
                 Task { @MainActor in
-                    let msg = (try? await LocomoPlugin.control(app: app, action: action)) ?? "Stopped."
-                    self.statusMessage = msg
-                    self.generating = false
+                    guard self.owner(for: token) == owner else { return }
+                    let msg = (try? await LocomoPlugin.control(app: app, action: action, owner: owner)) ?? "Control failed."
+                    self.statusMessages[owner] = msg
                 }
             }
             reply(conn, status: "200 OK", contentType: "application/json", body: Data(#"{"ok":true}"#.utf8))

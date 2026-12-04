@@ -41,8 +41,8 @@ def _copy_source(src: Path, dst: Path):
 
 
 def portable_client(src, language):
-    """Parameterize the exact per-app URL literal used by the legacy builder."""
-    old_url = r"https://agent-[0-9a-f]{32}\.apps\.chariots\.sh"
+    """Replace a published app's literal Chariot origin with its build-time URL."""
+    old_url = r"https://(?:agent-[0-9a-f]{32}|a[0-9a-f]{40})\.apps\.chariots\.sh"
     files = [src / "main.py"] if language == "Python" else sorted((src / "src").rglob("*.rs"))
     for f in files:
         original = f.read_text()
@@ -81,15 +81,17 @@ def update_sources(staged, work):
     index.write_text(json.dumps(current, indent=2) + "\n")
 
 
-def share_app(workspace, name, description="", run=subprocess.run, gh=None):
+def share_app(workspace, name, description="", run=subprocess.run, gh=None, *, namespace=""):
     """Publish the app sources; returns {"ok": True, "url": ..., "repository": ..., "topic": ...} or {"ok": False, "reason": ...}."""
     try:
-        return _share(Path(workspace).resolve(), str(name).strip(), str(description or "").strip(), run, gh or find_gh())
+        return _share(Path(workspace).resolve(), str(name).strip(), str(description or "").strip(), run, gh or find_gh(), namespace)
     except (ShareError, OSError, UnicodeError, subprocess.TimeoutExpired) as e:
         return {"ok": False, "reason": str(e)}
 
 
-def _share(workspace, name, description, run, gh):
+def _share(workspace, name, description, run, gh, namespace):
+    if namespace and not re.fullmatch(r"[0-9a-f]{12,64}", namespace):
+        raise ShareError("Invalid phone publishing namespace.")
     if not NAME.fullmatch(name):
         raise ShareError(f"{name!r} is not an app name (the app's folder name: up to 12 lowercase letters, digits, -).")
     src = workspace / "python" / name
@@ -106,8 +108,8 @@ def _share(workspace, name, description, run, gh):
         if directory.resolve() != directory.absolute():
             raise ShareError(f"{directory.name} must be a source directory inside the workspace.")
     if server.exists() and not any((server / f).is_file() and not (server / f).is_symlink()
-                                   for f in ("server.py", "Cargo.toml")):
-        raise ShareError(f"The backend for {name} needs a Rust Cargo.toml or legacy server.py.")
+                                   for f in ("worker.mjs", "server.py", "Cargo.toml")):
+        raise ShareError(f"The backend for {name} needs a worker.mjs, Rust Cargo.toml or legacy server.py.")
     if gh is None:
         raise ShareError("The GitHub CLI isn't installed on the Mac (brew install gh, then gh auth login).")
     env = {**os.environ, "GH_HOST": "github.com", "GH_PROMPT_DISABLED": "1", "GIT_TERMINAL_PROMPT": "0",
@@ -124,7 +126,8 @@ def _share(workspace, name, description, run, gh):
     if account["state"] != "ready":
         raise ShareError(account["message"])
     owner = account["username"]
-    repo = f"{owner}/{name}"
+    repo_name = f"{name}-{namespace}" if namespace else name
+    repo = f"{owner}/{repo_name}"
     title = (src / "app.txt").read_text(errors="replace").strip() if (src / "app.txt").is_file() else name
     description = description or f"{title}, a {language} app for VioletOS"
     git = ["git", "-c", f"user.name={owner}", "-c", f"user.email={owner}@users.noreply.github.com"]
@@ -133,7 +136,7 @@ def _share(workspace, name, description, run, gh):
     if exists and TOPIC not in metadata.stdout.splitlines():
         raise ShareError(f"{repo} already exists and is not a published VioletOS app.")
     with tempfile.TemporaryDirectory(prefix="violet-share-") as tmp:
-        work = Path(tmp).resolve() / name
+        work = Path(tmp).resolve() / repo_name
         staged = Path(tmp).resolve() / ".sources"
         if exists:
             sh(gh, "repo", "clone", repo, str(work), "--", "--depth", "1")

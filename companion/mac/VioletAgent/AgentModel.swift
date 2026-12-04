@@ -44,11 +44,8 @@ final class AgentModel: ObservableObject {
     @Published var relayUp = false
     @Published var online = false
     @Published var phone: PairedPhone?
-    @Published private var phonesWithFirstApp: Set<String> = []
+    @Published private(set) var hasMadeFirstApp = false
 
-    var hasMadeFirstApp: Bool {
-        phone.map { phonesWithFirstApp.contains($0.key) } ?? false
-    }
     @Published var lines: [Line] = []
     private var didRestoreConversation = false
     @Published var heard = ""
@@ -56,11 +53,11 @@ final class AgentModel: ObservableObject {
     @Published private(set) var codexSignIn: CodexSignIn = .checking
     @Published private(set) var codexConnectionMessage: String?
     @Published private(set) var showingCodexBuildOffer = false
-    @Published private(set) var githubSharingDismissed = UserDefaults.standard.bool(forKey: AgentModel.githubSharingDismissedKey)
-    private static let codexBuildOffersKey = "codexBuildOffers"
-    private static let githubSharingDismissedKey = "githubSharingDismissed"
+    @Published private(set) var githubSharingDismissed = false
+    private let codexBuildOffersKey: String
+    private let githubSharingDismissedKey: String
     private lazy var codexBuildOffers: CodexBuildOffers = {
-        guard let data = UserDefaults.standard.data(forKey: Self.codexBuildOffersKey),
+        guard let data = UserDefaults.standard.data(forKey: codexBuildOffersKey),
               let history = try? JSONDecoder().decode(CodexBuildOffers.self, from: data) else {
             return CodexBuildOffers()
         }
@@ -71,20 +68,7 @@ final class AgentModel: ObservableObject {
     @Published var tasks: [Int: [String: Any]] = [:]
     @Published var workspaceState = "Preparing the app workspace…"
     @Published var activity = "idle"
-    @Published var scanning = false
-    /// The one-time code this Mac shows for the phone's camera, while pairing.
-    @Published var showingCode: String?
-    /// Where the direct path to the phone goes, when it is open.
     @Published var directPath: String?
-    @Published var localReady = false
-    let pairingKeysAvailable: Bool
-    /// The relay this Mac names in its own code: --relay, VIOLET_AGENT_RELAY or the Chariot relay.
-    nonisolated static let productionRelay = "https://relay.chariots.sh"
-    let relayURL: String = {
-        let args = CommandLine.arguments
-        if let i = args.firstIndex(of: "--relay"), i + 1 < args.count { return args[i + 1] }
-        return ProcessInfo.processInfo.environment["VIOLET_AGENT_RELAY"] ?? AgentModel.productionRelay
-    }()
     @Published var lastTiming: String?
     @Published var agentName = "Violet"
     @Published var backendKind: AgentBackendKind = .local
@@ -94,7 +78,8 @@ final class AgentModel: ObservableObject {
     @Published private(set) var locomoInstalling = false
     private var locomoJob: (id: UUID, phone: String, status: String, song: LocomoPlugin.Song?)?
     @Published private(set) var locomoRunning = false
-    private var locomoRegistration: URL { support.appendingPathComponent("locomo-plugin") }
+    var locomoToken: String { phone.map { LocomoServer.shared.token(for: $0.key) } ?? "" }
+    private var locomoRegistration: URL { host.support.appendingPathComponent("locomo-plugin") }
 
     @Published var phoneApps: [PhoneApp] = []
     @Published var phoneAppsFreeBytes: Int64?
@@ -104,14 +89,13 @@ final class AgentModel: ObservableObject {
     @Published var activeMirrorPackage: String?
     @Published var activeMirrorStatus = ""
     @Published var activeMirrorError: String?
-    lazy var macRunner = MacAppRunner(support: support, repo: repo, workspace: workspace)
+    lazy var macRunner = MacAppRunner(support: support, repo: repo, workspace: workspace, codexHome: codexHome)
 
-    private var saved: Saved
-    private let identity: Curve25519.Signing.PrivateKey
+    unowned let host: HostModel
+    let shield: Shield
     private var link: PhoneLink!
-    private var local: LocalCompanion?
-    private var localInvite: UUID?
     private var shieldSession: UUID?
+    private var idleSince: Date?
     private var started = false
     /// Active voice backend: VoiceAgent (Local Inkling / Inkling + Codex) or BroAgent (pixel-voice).
     private var agent: any VoiceBackend = VoiceAgent()
@@ -150,35 +134,42 @@ final class AgentModel: ObservableObject {
     private var nanoServer: NanoServer?
     private var localBuilder: LocalInklingBuilder?
     /// Phone apps' questions (AppModel.swift), answered by the builder's model.
-    private let appModel = AppModelService()
+    private var appModel: AppModelService { host.appModel }
     /// The sign-in the Codex builder runs on, for the apps' Codex.
     private var appCodex: CodexLogin?
-    /// Phone apps may use the model (Saved.appModel).
-    @Published var appModelEnabled = true {
-        didSet {
-            guard appModelEnabled != oldValue else { return }
-            saved.appModel = appModelEnabled
-            Store.save(saved)
-            appModel.enabled = appModelEnabled
+    var appModelEnabled: Bool {
+        get { phone?.appModel ?? true }
+        set {
+            updateProfile { $0.appModel = newValue }
+            if !newValue, let key = phone?.key { appModel.drop(phone: key) }
             appModelChanged()
         }
     }
+    private var appModelAvailable: Bool { appModelEnabled && appModel.available }
     @Published private(set) var appModelState = "Waiting for the builder's model…"
     private let codexHome: URL
     private var activeLogin: CodexLogin?
     private var terminalLogin: (command: CodexLogin.TerminalCommand, deadline: Date, restart: Bool)?
     private var refreshBuilderAfterBuild = false
     /// Optional Codex app builder (when signed into ChatGPT).
-    private var builder: Codex!
+    private var builder: Codex?
+    private var accountCheck: Codex?
+    private var builderArch: String?
+    private var idleBuilder: DispatchWorkItem?
+    private var localCompletion: (ok: Bool, summary: String)?
+    private var localInstallPending = false
     /// The build in flight: its task id, when it started, whether it was cancelled.
     private struct Build {
         let id = UUID()
         let task: Int
         let started = Date()
+        var request = ""
+        var running = false
         var cancelled = false
         var backend: (ok: Bool, text: String)?
         var install: (ok: Bool, text: String)?
     }
+    var buildingApp: Bool { building != nil }
     private var building: Build?
     private var builderReply = ""
     /// Whether the phone has Python (its hello says); nil until it says.
@@ -188,7 +179,7 @@ final class AgentModel: ObservableObject {
     /// (its heap still held the Python it replaced): don't send it again meanwhile.
     private var pythonRestartPeer: String?
     private var pythonAfterRestart: Bool { pythonRestartPeer != nil && pythonRestartPeer == phone?.key }
-    private var phoneArch: String?
+    @Published private(set) var phoneArch: String?
     /// The phone counts Python only when it runs there ("python_arch" in its hello):
     /// its answer is then enough, without this Mac's record of what it sent.
     private var phoneChecksPython = false
@@ -198,6 +189,7 @@ final class AgentModel: ObservableObject {
     // PhoneLink delivers its connection and decrypted message callbacks on the main queue.
     @MainActor lazy var publisher: Publisher = {
         let client = Publisher()
+        client.allowsPublishing = { [weak self] in self?.phone.map { $0.allowPublishing != false } ?? false }
         client.send = { [weak self] in self?.link.send($0) }
         return client
     }()
@@ -239,80 +231,45 @@ final class AgentModel: ObservableObject {
     private var micSince = Date()
     private var lastPhoneVoiceNotice: (text: String, uptime: TimeInterval)?
 
-    init() {
-        let stored = Store.initial
-        pairingKeysAvailable = stored != nil
-        saved = stored ?? Saved(seed: "", phones: [])
-        identity = Store.identity(saved)
+    init(host: HostModel, phone: PairedPhone, directory: URL) {
+        self.host = host
+        let suffix = phone.key == host.legacyWorkspaceOwner ? "" : "." + phone.key
+        codexBuildOffersKey = "codexBuildOffers" + suffix
+        githubSharingDismissedKey = "githubSharingDismissed" + suffix
+        githubSharingDismissed = UserDefaults.standard.bool(forKey: githubSharingDismissedKey)
+        self.phone = phone
+        support = directory
+        workspace = directory.appendingPathComponent("workspace")
+        shield = Shield(dataDirectory: directory.appendingPathComponent("shield"))
+        repo = host.repo
+        codexHome = host.codexHome
+        phoneArch = phone.architecture
+        agentName = phone.agentName ?? "Violet"
+        backendKind = AgentBackendKind.parse(phone.backend) ?? .local
+        hasMadeFirstApp = host.saved.phonesWithFirstApp?.contains(phone.key) == true
+        link = PhoneLink(identity: host.identity) { [weak self] e in self?.on(e) }
         let fm = FileManager.default
-        let profile = ProcessInfo.processInfo.environment["VIOLET_AGENT_PROFILE"] ?? ""
-        let applicationSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        support = applicationSupport.appendingPathComponent(profile.isEmpty ? "Violet Agent" : "Violet Agent \(profile)")
-        codexHome = ProcessInfo.processInfo.environment["VIOLET_AGENT_CODEX_HOME"]
-            .map { URL(fileURLWithPath: $0, isDirectory: true) }
-            ?? applicationSupport.appendingPathComponent("Violet Agent/Codex")
-        try? fm.createDirectory(at: support, withIntermediateDirectories: true)
-        let path = Bundle.main.object(forInfoDictionaryKey: "VioletRepoPath") as? String ?? ""
-        // The checkout it was built from, else ~/VioletOS (a worktree may be gone).
-        let built = URL(fileURLWithPath: ProcessInfo.processInfo.environment["VIOLET_REPO"] ?? path).standardizedFileURL
-        let fallback = URL(fileURLWithPath: NSHomeDirectory() + "/VioletOS")
-        repo = fm.fileExists(atPath: built.appendingPathComponent("tools/agent_build.py").path) ? built : fallback
-        workspace = repo.appendingPathComponent("build/agent-workspace")
-        try? fm.createDirectory(at: workspace, withIntermediateDirectories: true)
-        link = PhoneLink(identity: identity) { [weak self] e in self?.on(e) }
-        phone = saved.phones.first
-        phonesWithFirstApp = saved.phonesWithFirstApp ?? []
-        agentName = saved.name ?? "Violet"
-        if let kind = AgentBackendKind.parse(saved.backend) {
-            backendKind = kind
-        }
-        let legacyProfile = support.appendingPathComponent("rose")
-        let currentProfile = support.appendingPathComponent("voice")
-        if !fm.fileExists(atPath: currentProfile.path), fm.fileExists(atPath: legacyProfile.path) {
-            try? fm.moveItem(at: legacyProfile, to: currentProfile)
-        }
         if let environment = VoiceAgent.environment(repo: repo) {
             voiceModelsDownloaded = fm.fileExists(atPath: environment.appendingPathComponent(".violet-voice-models-ready").path)
         }
         loadCachedPhoneApps()
-        appModelEnabled = saved.appModel ?? true
-        appModel.enabled = appModelEnabled
-        appModel.log = { [weak self] s in self?.log(s) }
-        appModel.send = { [weak self] m in self?.link.send(m) }
-        appModel.make = { [weak self] backend in
-            guard let self else { return nil }
-            switch backend {
-            case .chat(let port):
-                return ChatCompletionsAnswerer(port: port)
-            case .codex:
-                guard let codex = self.appCodex else { return nil }
-                return CodexAnswerer(login: codex,
-                                     workspace: self.support.appendingPathComponent("app-model"), log: { [weak self] s in self?.log(s) })
-            }
-        }
-        log("Violet Agent started; Mac key \(identity.publicKey.rawRepresentation.hex.prefix(16)); repo \(repo.path); backend \(backendKind.rawValue)")
     }
 
-    // MARK: start
+    func connect(localPort: UInt16?) {
+        guard let phone else { return }
+        link.localRelayPort = localPort
+        if phone.relay != LocalCompanion.relay || localPort != nil { link.connect(phone) }
+        else { link.stop(); relayUp = false }
+    }
 
-    func start() {
-        guard !started else { return }
-        started = true
-        Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-            self?.checkTerminalLogin()
-            self?.refreshModelProgress()
-            self?.writeStatus()
-        }
-        let args = CommandLine.arguments
-        if let i = args.firstIndex(of: "--unpair"), i >= 0 { saved.phones = []; Store.save(saved); phone = nil }
+    func configureCommandLine(_ args: [String]) {
         for (i, a) in args.enumerated() where a == "--say" && i + 1 < args.count { pendingSays.append(args[i + 1]) }
         for (i, a) in args.enumerated() where a == "--say-after-install" && i + 1 < args.count { afterInstall.append(args[i + 1]) }
         if args.contains("--record-mic") { recording = Data() }
-        if let i = args.firstIndex(of: "--name"), i + 1 < args.count { agentName = args[i + 1]; saved.name = agentName; Store.save(saved) }
+        if let i = args.firstIndex(of: "--name"), i + 1 < args.count { agentName = args[i + 1]; updateProfile { $0.agentName = agentName } }
         if let i = args.firstIndex(of: "--backend"), i + 1 < args.count, let kind = AgentBackendKind.parse(args[i + 1]) {
             backendKind = kind
-            saved.backend = kind.rawValue
-            Store.save(saved)
+            updateProfile { $0.backend = kind.rawValue }
         }
         for (i, a) in args.enumerated() where a == "--install" && i + 1 < args.count {
             if let eq = args[i + 1].firstIndex(of: "=") {
@@ -324,22 +281,13 @@ final class AgentModel: ObservableObject {
                 pendingInstalls.append((name, title, String(spec[spec.index(after: eq)...])))
             }
         }
-        if let p = phone, p.relay != LocalCompanion.relay { link.connect(p) }
-        let key = ProcessInfo.processInfo.environment["VIOLET_SHIELD_KEY"].map { URL(fileURLWithPath: $0) }
-            ?? repo.appendingPathComponent("build/shield/companion-signing.pem")
-        Shield.shared.start(emulatorKey: key, dataDirectory: support)
-        let companion = LocalCompanion(repo: repo, invitation: { [weak self] in self?.inviteEmulator() }) { [weak self] port in
-            guard let self else { return }
-            self.localReady = port != nil
-            self.link.localRelayPort = port
-            if let p = self.phone, p.relay == LocalCompanion.relay {
-                if port != nil { self.link.connect(p) } else { self.link.stop(); self.relayUp = false }
-            }
-        }
-        local = companion
-        companion.start()
-        if let i = args.firstIndex(of: "--pair"), i + 1 < args.count, let inv = Invitation(args[i + 1]) { pair(inv) }
-        if args.contains("--show-code") { showCode() }
+    }
+
+    func start() {
+        guard !started, phone != nil else { return }
+        started = true
+        idleSince = nil
+        let args = CommandLine.arguments
         if let i = args.firstIndex(of: "--locomo-app"), i + 1 < args.count {
             enableLocomo(URL(fileURLWithPath: args[i + 1]))
         } else if FileManager.default.fileExists(atPath: locomoRegistration.path),
@@ -352,11 +300,13 @@ final class AgentModel: ObservableObject {
             startBro()
         }
         prepareWorkspace()
-        if backendKind == .local && !voiceModelsDownloaded { downloadVoiceModels() }
+        if backendKind == .local && !voiceModelsDownloaded { host.requestModels(for: self) }
         startBuilder()
     }
 
-    func setupLog(_ name: String) -> URL { support.appendingPathComponent(name) }
+    func setupLog(_ name: String) -> URL {
+        (name == "workspace-setup.log" ? host.support : support).appendingPathComponent(name)
+    }
 
     func retryWorkspace() {
         guard workspaceCanRetry else { return }
@@ -366,17 +316,28 @@ final class AgentModel: ObservableObject {
     private func prepareWorkspace() {
         workspacePreparing = true
         workspaceState = "Preparing the app workspace…"
-        let script = repo.appendingPathComponent("tools/agent_build.py")
-        let started = Date()
         Task { @MainActor in
-            let ok = await AgentSetupTool.run("/usr/bin/python3", [script.path, "setup", workspace.path],
-                                              log: support.appendingPathComponent("workspace-setup.log"))
+            let ok = await host.buildServices.warm(repo: repo, log: host.support.appendingPathComponent("workspace-setup.log"))
+            // Legacy projects must also be ready for sharing and preview before the first build.
+            var ready = ok
+            if ok, let key = phone?.key, host.legacyWorkspaceOwner == key {
+                ready = await ensureWorkspace()
+            }
+            workspaceReady = ready
             workspacePreparing = false
-            workspaceReady = ok
-            workspaceState = ok ? String(format: "App workspace ready (warmed in %.0f s)", Date().timeIntervalSince(started))
-                : "Workspace setup failed. See workspace-setup.log."
+            workspaceState = ready ? "App workspace ready" : "Workspace setup failed. See workspace-setup.log."
             log(workspaceState)
         }
+    }
+
+    @MainActor private func ensureWorkspace() async -> Bool {
+        let template = repo.appendingPathComponent("build/agent-workspace-template")
+        guard await host.buildServices.warm(repo: repo, log: host.support.appendingPathComponent("workspace-setup.log")) else { return false }
+        var args = [repo.appendingPathComponent("tools/agent_build.py").path, "clone", template.path, workspace.path]
+        if let key = phone?.key, key == host.legacyWorkspaceOwner {
+            args.append(repo.appendingPathComponent("build/agent-workspace").path)
+        }
+        return await AgentSetupTool.run("/usr/bin/python3", args, log: support.appendingPathComponent("workspace-clone.log"))
     }
 
     func recheckCodexInstallation() {
@@ -395,7 +356,19 @@ final class AgentModel: ObservableObject {
         startBuilder()
     }
 
-    func downloadVoiceModels() {
+    func downloadVoiceModels() { host.requestModels(for: self) }
+
+    func modelSetupFinished(ready: Bool, error: String?) {
+        if ready { modelsInstalled() }
+        else { modelSetupMessage = error }
+    }
+
+    func modelsInstalled() {
+        voiceModelsDownloaded = true
+        if started, phone != nil { startVoiceModels() }
+    }
+
+    func runModelDownload() {
         guard modelSetupEnabled, backendKind == .local, !downloadingVoiceModels else { return }
         downloadingVoiceModels = true
         modelSetupMessage = nil
@@ -412,6 +385,7 @@ final class AgentModel: ObservableObject {
             }
             defer {
                 downloadingVoiceModels = false
+                host.modelsFinished(self)
                 modelDownloadProgress = nil
                 modelProgressPath = nil
                 try? FileManager.default.removeItem(at: progress)
@@ -434,8 +408,6 @@ final class AgentModel: ObservableObject {
                 return
             }
             voiceModelsDownloaded = true
-            downloadingVoiceModels = false
-            startVoiceModels()
         }
     }
 
@@ -469,8 +441,7 @@ final class AgentModel: ObservableObject {
         refreshVoiceInstructions()
         inklingStartupError = nil
         backendKind = kind
-        saved.backend = kind.rawValue
-        Store.save(saved)
+        updateProfile { $0.backend = kind.rawValue }
         switch kind {
         case .bro:
             if speechEnabled { startBro() }
@@ -484,27 +455,34 @@ final class AgentModel: ObservableObject {
 
     private func wireBackend(_ target: any VoiceBackend, label: String) {
         target.onBus = { [weak self, weak target] m in
-            guard let self, let target, self.agent === target else { return }
+            guard let self, let target, self.started, self.phone != nil, self.agent === target else { return }
             self.bus(m)
         }
-        target.onControl = { [weak self] m in self?.link.send(["t": "audio", "ctl": m]) }
-        target.onPCM = { [weak self] seg, pcm in self?.sendSpeech(seg, pcm) }
-        target.onCall = { [weak self] id, name, args in self?.call(id, name, args) }
-        target.onBuild = { [weak self] task, request in self?.startBuild(task, request) }
-        target.onBuildUpdate = { [weak self] task, instruction in
-            guard let self, self.building?.task == task else { return }
-            self.log("build \(task): more from the owner: \(instruction)")
-            if self.useCodexBuilder { self.builder?.say(instruction) }
-            else { self.localBuilder?.build(instruction) }
+        let current: () -> AgentModel? = { [weak self, weak target] in
+            guard let self, let target, self.started, self.phone != nil, self.agent === target else { return nil }
+            return self
         }
-        target.onBuildCancel = { [weak self] task in
-            guard let self, self.building?.task == task else { return }
+        target.onControl = { m in current()?.link.send(["t": "audio", "ctl": m]) }
+        target.onPCM = { seg, pcm in current()?.sendSpeech(seg, pcm) }
+        target.onCall = { id, name, args in current()?.call(id, name, args) }
+        target.onBuild = { task, request in current()?.startBuild(task, request) }
+        target.onBuildUpdate = { task, instruction in
+            guard let self = current(), self.building?.task == task else { return }
+            self.log("build \(task): more from the owner: \(instruction)")
+            if self.useCodexBuilder && self.building?.running == true { self.builder?.say(instruction) }
+            else { self.building?.request += "\n" + instruction }
+        }
+        target.onBuildCancel = { task in
+            guard let self = current(), self.building?.task == task else { return }
             self.building?.cancelled = true
-            if self.useCodexBuilder { self.builder?.interrupt() }
-            else { self.localBuilder?.cancel() }
+            if self.useCodexBuilder, self.builder?.activeTurn != nil { self.builder?.interrupt() }
+            else {
+                self.reapBuilder()
+                self.buildEnded(false)
+            }
         }
         target.onFailed = { [weak self, weak target] why in
-            guard let self, let target, self.agent === target else { return }
+            guard let self, let target, self.started, self.phone != nil, self.agent === target else { return }
             let wasReady = self.voiceReady
             self.voiceReady = false
             if wasReady {
@@ -529,7 +507,7 @@ final class AgentModel: ObservableObject {
     }
 
     private func startVoice(login: CodexLogin?, nanoPort: Int) {
-        guard speechEnabled, backendKind == .local, voiceModelsDownloaded, !downloadingVoiceModels else { return }
+        guard phone != nil, started, speechEnabled, backendKind == .local, voiceModelsDownloaded, !downloadingVoiceModels else { return }
         agent.terminate()
         modelStartupDetail = "Loading voice models on this Mac…"
         voiceReady = false
@@ -538,7 +516,7 @@ final class AgentModel: ObservableObject {
         wireBackend(voice, label: "Violet")
         speechState = login == nil ? "Starting Violet (Local Inkling)…" : "Starting Violet (Inkling + Codex)…"
         voiceStarting = true
-        if voice.start(repo: repo, workspace: workspace, profile: voiceProfile, name: agentName, voice: saved.voice,
+        if voice.start(repo: repo, workspace: workspace, profile: voiceProfile, name: agentName, voice: phone?.voice,
                        log: support.appendingPathComponent("voice.log"), login: login, nanoPort: nanoPort) {
             voice.phone(online: online)
         }
@@ -638,13 +616,11 @@ final class AgentModel: ObservableObject {
         case "assistant_name":
             let n = m["name"] as? String ?? agentName
             agentName = n
-            saved.name = n
-            Store.save(saved)
+            updateProfile { $0.agentName = n }
             link.send(["t": "hello", "name": Host.current().localizedName ?? "Mac", "agent_name": n, "shield": true])
             log("the agent is now called \(n)")
         case "voice":
-            saved.voice = m["voice"] as? String
-            Store.save(saved)
+            updateProfile { $0.voice = m["voice"] as? String }
         case "barge", "speech_start", "turn_end", "warning":
             log("Voice \(m["kind"] ?? ""): \(m["stage"] ?? m["text"] ?? m["message"] ?? "") \(m["reason"] ?? "")")
         case "inkling_unavailable":
@@ -767,53 +743,105 @@ final class AgentModel: ObservableObject {
 
     private var useCodexBuilder: Bool { !forceLocalInkling && activeLogin != nil && builder?.thread != nil }
 
-    func stopBuilder() {
+    private func reapBuilder() {
+        idleBuilder?.cancel()
+        idleBuilder = nil
         builder?.stop()
         localBuilder?.stop()
-        nanoServer?.stop()
+        builder = nil
+        localBuilder = nil
+        builderArch = nil
+        localCompletion = nil
+        localInstallPending = false
     }
 
+    func stopBuilder() {
+        accountCheck?.stop()
+        accountCheck = nil
+        if let current = building {
+            building = nil
+            host.buildServices.builds.finish(current.id)
+        }
+        reapBuilder()
+        nanoServer?.stop()
+        nanoServer = nil
+    }
+
+    /// Check the shared account with a short-lived connection. Only an actual
+    /// phone build opens a builder thread and its private workspace.
     private func startBuilder() {
-        if forceLocalInkling {
+        accountCheck?.stop()
+        accountCheck = nil
+        reapBuilder()
+        guard !forceLocalInkling, let binary = Codex.cloudBinary() else {
+            codexSignIn = .required
+            activeLogin = nil
+            appCodex = nil
             startLocalInklingStack()
             return
         }
-        launchBuilder(instructions: Self.builderInstructions)
-    }
-
-    private func launchBuilder(instructions: String) {
+        codexInstalled = true
         codexSignIn = .checking
         codexState = "Checking ChatGPT sign-in…"
-        codexInstalled = Codex.cloudBinary() != nil
-        guard let binary = Codex.cloudBinary() else {
-            codexSignIn = .required
-            codexState = "Using Local Inkling (install Codex CLI to add ChatGPT mode)."
-            startLocalInklingStack()
-            return
-        }
         let login = CodexLogin(home: codexHome, binary: binary)
+        let probe = Codex("account", workspace: support, instructions: "", tools: [])
+        accountCheck = probe
         do { try login.prepare() } catch {
             codexSignIn = .required
-            codexState = "Using Local Inkling (Codex setup: \(error.localizedDescription))."
+            accountCheck = nil
+            activeLogin = nil
+            appCodex = nil
             startLocalInklingStack()
             return
         }
-        let builder = Codex("builder", workspace: workspace, instructions: instructions, tools: Self.builderTools)
+        probe.start(login: login, accountOnly: true, account: { [weak self, weak probe] signedIn in
+            guard let self, let probe, self.accountCheck === probe else { return }
+            self.codexSignIn = signedIn ? .signedIn : .required
+            self.activeLogin = signedIn ? login : nil
+        }, ready: { [weak self, weak probe] error in
+            guard let self, let probe, self.accountCheck === probe else { return }
+            self.accountCheck = nil
+            probe.stop()
+            if error == nil, let login = self.activeLogin, self.codexSignIn == .signedIn {
+                self.codexState = "ChatGPT connected"
+                self.appCodex = login
+                self.setAppBackend(.codex(home: login.home.path, provider: nil), label: "ChatGPT")
+                self.dismissCodexBuildOffer()
+                if self.codexConnectionMessage != nil { self.reportCodexConnection("ChatGPT connected.") }
+                if self.speechEnabled && self.backendKind == .local { self.startHybridInklingAndCodex(login: login) }
+            } else {
+                self.activeLogin = nil
+                self.appCodex = nil
+                self.codexSignIn = .required
+                self.startLocalInklingStack()
+            }
+        })
+    }
+
+    private func launchBuilder(login: CodexLogin, architecture: String, ready: @escaping (String?) -> Void) {
+        let builder = Codex("builder", workspace: workspace, instructions: Self.builderInstructions, tools: Self.builderTools)
+        builder.architecture = architecture
+        builder.deniedDirectories = [support.deletingLastPathComponent(), codexHome, repo.appendingPathComponent("build/agent-workspace")]
         builder.onStop = { [weak self, weak builder] in
-            guard let self, self.builder === builder else { return }
-            if self.useCodexBuilder { self.appCodex = nil; self.setAppBackend(nil, label: "") }
+            guard let self, let builder, self.builder === builder else { return }
+            self.builder = nil
+            if self.building?.running == true { self.buildEnded(false) }
         }
-        self.builder?.stop()
         self.builder = builder
         builder.onLog = { [weak self] s in self?.log(s) }
-        builder.onMessage = { [weak self] _, t in self?.builderReply = t }
-        builder.onProgress = { [weak self] p in
-            guard let self, let b = self.building else { return }
+        builder.onMessage = { [weak self, weak builder] _, text in
+            guard let self, let builder, self.builder === builder else { return }
+            self.builderReply = text
+        }
+        builder.onProgress = { [weak self, weak builder] p in
+            guard let self, let builder, self.builder === builder, let b = self.building else { return }
             self.log("builder: \(p)")
             self.agent.buildProgress(b.task, p)
         }
-        builder.onTool = { [weak self] tool, args, done in
-            guard let self else { return }
+        builder.onTool = { [weak self, weak builder] tool, args, done in
+            guard let self, let builder, self.builder === builder, self.building?.running == true else {
+                return done(["success": false, "contentItems": [["type": "inputText", "text": "The build ended."]]])
+            }
             if tool == "get_github_app" {
                 let repo = args["repo"] as? String ?? ""
                 if let b = self.building { self.agent.buildProgress(b.task, "Fetching \(repo) from GitHub.") }
@@ -851,55 +879,22 @@ final class AgentModel: ObservableObject {
                 done(["success": ok, "contentItems": [["type": "inputText", "text": text]]])
             }
         }
-        builder.onTurnEnd = { [weak self] ok in self?.buildEnded(ok) }
-        builder.start(login: login, account: { [weak self] signedIn in
-            guard let self else { return }
-            self.codexSignIn = signedIn ? .signedIn : .required
-            if signedIn {
-                self.activeLogin = login
-                if self.codexConnectionMessage != nil {
-                    self.reportCodexConnection("ChatGPT connected.")
-                }
-                self.dismissCodexBuildOffer()
-                guard self.speechEnabled, self.backendKind == .local else { return }
-                self.startHybridInklingAndCodex(login: login)
-            } else {
-                if self.codexConnectionMessage != nil {
-                    self.reportCodexConnection("Could not confirm ChatGPT sign-in. Try again.")
-                }
-                self.activeLogin = nil
-                self.startLocalInklingStack()
-            }
-        }, ready: { [weak self, weak builder] error in
+        builder.onTurnEnd = { [weak self, weak builder] ok in
             guard let self, let builder, self.builder === builder else { return }
-            if let error {
-                if self.codexSignIn == .checking {
-                    self.codexSignIn = .required
-                    self.codexState = "Using Local Inkling."
-                    self.startLocalInklingStack()
-                } else if self.codexSignIn == .signedIn {
-                    self.codexState = error
-                }
-                self.log("builder: \(error)")
-                builder.stop()
-            } else {
-                self.codexState = "Codex builder ready (\(builder.model))"
-                // Phone apps ask the same model as the builder.
-                self.appCodex = login
-                self.setAppBackend(.codex(home: login.home.path, provider: nil), label: "Codex (\(builder.model))")
-            }
-        })
+            self.buildEnded(ok)
+        }
+        builder.start(login: login, account: { _ in }, ready: ready)
     }
 
     /// The model phone apps ask (AppModel.swift): the builder's, as it becomes ready.
     private func setAppBackend(_ backend: AppModelService.Backend?, label: String) {
-        appModel.setBackend(backend)
-        appModelState = backend == nil ? "No model for apps" : "Apps ask \(label)"
-        appModelChanged()
+        guard let key = phone?.key else { return }
+        host.configureAppModel(backend, for: key, label: label, login: appCodex)
     }
 
-    private func appModelChanged() {
-        if online { link.send(["t": "llm_available", "enabled": appModel.available]) }
+    func appModelChanged(label: String? = nil) {
+        if let label { appModelState = label.isEmpty ? "No model for apps" : "Apps ask \(label)" }
+        if online { link.send(["t": "llm_available", "enabled": appModelAvailable]) }
     }
 
     /// Mode B: Local Inkling (fast local chat when available) + Codex CLI (tools, builds, journal).
@@ -957,84 +952,111 @@ final class AgentModel: ObservableObject {
         if codexSignIn != .signedIn {
             codexState = "Starting Local Inkling 2 Mini server…"
         }
-        let startWithServer: (NanoServer) -> Void = { [weak self] server in
-            guard let self else { return }
-            self.setAppBackend(.chat(port: server.port), label: "Inkling 2 Mini (local)")
-            let lb = LocalInklingBuilder(repo: self.repo, workspace: self.workspace, port: server.port)
-            lb.onLog = { [weak self] line in self?.log(line) }
-            lb.onProgress = { [weak self] detail in
-                guard let self, let task = self.building?.task else { return }
-                self.agent.buildProgress(task, detail)
-            }
-            lb.onInstall = { [weak self] name, title, path in
-                guard let self else { return }
-                self.install(["name": name, "title": title, "path": path], fromBuilder: true) { ok, text in
-                    self.building?.install = (ok, text)
-                }
-            }
-            lb.onDone = { [weak self] ok, summary in
-                guard let self else { return }
-                self.builderReply = summary
-                self.buildEnded(ok)
-            }
-            self.localBuilder?.stop()
-            self.localBuilder = lb
-            lb.start { [weak self] err in
-                guard let self else { return }
-                if let err {
-                    self.codexState = err
-                    if self.speechEnabled && self.backendKind == .local {
-                        self.voiceStarting = false
-                        self.speechState = "Violet could not start: \(err)"
-                    }
-                    return
-                }
-                self.codexState = "Local Inkling 2 Mini ready (port \(server.port))"
-                if self.speechEnabled && self.backendKind == .local {
-                    self.startVoice(login: nil, nanoPort: server.port)
-                }
-            }
-        }
         startInklingServer { [weak self] server, ready in
-            guard let self else { return }
+            guard let self, self.activeLogin == nil || self.forceLocalInkling else { return }
             guard ready else {
                 self.codexState = "Local Inkling server unavailable on port \(server.port)"
                 self.setAppBackend(nil, label: "")
                 return
             }
-            startWithServer(server)
+            self.setAppBackend(.chat(port: server.port), label: "Inkling 2 Mini (local)")
+            self.codexState = "Local Inkling 2 Mini ready (port \(server.port))"
+            self.startVoice(login: nil, nanoPort: server.port)
         }
+    }
+
+    private func launchLocalBuilder(port: Int, architecture: String, ready: @escaping (String?) -> Void) {
+        let worker = LocalInklingBuilder(repo: repo, workspace: workspace, codexHome: codexHome, port: port, architecture: architecture)
+        localBuilder = worker
+        worker.onLog = { [weak self] line in self?.log(line) }
+        worker.onProgress = { [weak self, weak worker] detail in
+            guard let self, let worker, self.localBuilder === worker, let task = self.building?.task else { return }
+            self.agent.buildProgress(task, detail)
+        }
+        worker.onInstall = { [weak self, weak worker] name, title, path in
+            guard let self, let worker, self.localBuilder === worker, let id = self.building?.id else { return }
+            self.localInstallPending = true
+            self.install(["name": name, "title": title, "path": path], fromBuilder: true) { ok, text in
+                guard self.building?.id == id else { return }
+                self.building?.install = (ok, text)
+                self.localInstallPending = false
+                self.finishLocalBuild()
+            }
+        }
+        worker.onDone = { [weak self, weak worker] ok, summary in
+            guard let self, let worker, self.localBuilder === worker else { return }
+            self.localCompletion = (ok, summary)
+            self.finishLocalBuild()
+        }
+        worker.onStop = { [weak self, weak worker] in
+            guard let self, let worker, self.localBuilder === worker else { return }
+            self.localBuilder = nil
+            if self.building?.running == true { self.buildEnded(false) }
+        }
+        worker.start(ready)
+    }
+
+    private func finishLocalBuild() {
+        guard let result = localCompletion, !localInstallPending else { return }
+        localCompletion = nil
+        builderReply = result.summary
+        buildEnded(result.ok)
     }
 
     private func startBuild(_ task: Int, _ request: String) {
-        if useCodexBuilder {
-            if building != nil {
-                builder.say(request)
-                return
-            }
-            beginBuild(task)
-            builderReply = ""
-            log("build \(task): \(request)")
-            builder.say(request)
-            return
+        guard phone != nil, building == nil else {
+            return agent.buildDone(task, status: "failed", result: "This phone already has a build or is unpaired.")
         }
-        guard let lb = localBuilder, lb.ready else {
-            return agent.buildDone(task, status: "failed", result: "The local Inkling builder isn't ready yet.")
-        }
-        beginBuild(task)
+        idleBuilder?.cancel()
         builderReply = ""
-        log("local build \(task): \(request)")
-        lb.build(request)
-    }
-
-    private func beginBuild(_ task: Int) {
-        let build = Build(task: task)
+        let build = Build(task: task, request: request)
         building = build
+        host.buildServices.builds.submit(build.id) { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.building?.id == build.id else { return }
+                self.building?.running = true
+                guard await self.ensureWorkspace() else {
+                    if self.building?.id == build.id {
+                        self.builderReply = "The private app workspace could not be prepared."
+                        self.buildEnded(false)
+                    }
+                    return
+                }
+                guard self.building?.id == build.id else { return }
+                self.runBuild(build.id)
+            }
+        }
+        if host.buildServices.builds.queued > 0 {
+            agent.buildProgress(task, "Queued behind another build on this Mac…")
+        }
         // Check the specific build again after the deadline. A cancelled or
         // completed build must never spend an offer meant for a slow build.
         DispatchQueue.main.asyncAfter(deadline: .now() + CodexBuildOffers.buildDelay) { [weak self] in
             self?.offerCodex(for: build.id)
         }
+    }
+
+    private func runBuild(_ id: UUID) {
+        let arch = pythonArch
+        if builderArch != arch { reapBuilder() }
+        builderArch = arch
+        let ready: (String?) -> Void = { [weak self] error in
+            guard let self, let current = self.building, current.id == id else { return }
+            if let error {
+                self.builderReply = error
+                self.reapBuilder()
+                return self.buildEnded(false)
+            }
+            self.log("build \(current.task): \(current.request)")
+            if self.useCodexBuilder { self.builder?.say(current.request) }
+            else if let local = self.localBuilder, local.ready { local.build(current.request) }
+            else { self.buildEnded(false) }
+        }
+        if useCodexBuilder || localBuilder?.ready == true { return ready(nil) }
+        if let login = activeLogin { launchBuilder(login: login, architecture: arch, ready: ready) }
+        else if let server = nanoServer, server.ready {
+            launchLocalBuilder(port: server.port, architecture: arch, ready: ready)
+        } else { ready("The local Inkling server is unavailable.") }
     }
 
     private func offerCodex(for buildID: UUID) {
@@ -1043,7 +1065,7 @@ final class AgentModel: ObservableObject {
               codexSignIn == .required || (!codexInstalled && codexSignIn == .checking),
               codexBuildOffers.recordOffer(at: Date()) else { return }
         if let data = try? JSONEncoder().encode(codexBuildOffers) {
-            UserDefaults.standard.set(data, forKey: Self.codexBuildOffersKey)
+            UserDefaults.standard.set(data, forKey: codexBuildOffersKey)
         }
         showingCodexBuildOffer = true
         let text = "This build is taking a while. Sign in with ChatGPT for faster builds next time."
@@ -1061,12 +1083,19 @@ final class AgentModel: ObservableObject {
 
     func dismissGitHubSharing() {
         githubSharingDismissed = true
-        UserDefaults.standard.set(true, forKey: Self.githubSharingDismissedKey)
+        UserDefaults.standard.set(true, forKey: githubSharingDismissedKey)
     }
 
     private func buildEnded(_ ok: Bool) {
         guard let b = building else { return }
         building = nil
+        host.buildServices.builds.finish(b.id)
+        idleBuilder?.cancel()
+        let idle = DispatchWorkItem { [weak self] in
+            if self?.building == nil { self?.reapBuilder() }
+        }
+        idleBuilder = idle
+        DispatchQueue.main.asyncAfter(deadline: .now() + 600, execute: idle)
         let reply = builderReply.trimmingCharacters(in: .whitespacesAndNewlines)
         let installed = b.install?.ok == true
         let status = b.cancelled ? "cancelled" : (installed && b.backend?.ok != false ? "done" : "failed")
@@ -1121,96 +1150,73 @@ final class AgentModel: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + gap) { [weak self] in self?.sayPending() }
     }
 
-    // MARK: pairing
-
-    func pair(_ inv: Invitation) {
-        guard pairingKeysAvailable else { return }
-        localInvite = nil
-        scanning = false
-        log("pairing with \(inv.name) through \(inv.relay)")
-        link.pair(inv)
+    func updateProfile(_ change: (inout PairedPhone) -> Void) {
+        guard var p = phone else { return }
+        change(&p)
+        host.update(p)
     }
 
-    private func inviteEmulator() -> String? {
-        guard pairingKeysAvailable, localReady, phone == nil, !scanning, showingCode == nil else { return nil }
-        let id = UUID()
-        localInvite = id
-        let code = link.invite(relay: LocalCompanion.relay, name: Host.current().localizedName ?? "Mac")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 45) { [weak self] in
-            guard let self, self.localInvite == id else { return }
-            self.localInvite = nil
-            self.link.cancelInvite()
-            self.relayUp = false
+    func tick() {
+        guard started else { return }
+        // Keep a disconnected phone's worker briefly for reconnects and background results.
+        if !online, phone?.isPrimary != true, let idleSince, Date().timeIntervalSince(idleSince) > 600,
+           building == nil, !locomoRunning, terminalLogin == nil, !downloadingVoiceModels {
+            started = false
+            self.idleSince = nil
+            agent.terminate()
+            stopBuilder()
+            voiceReady = false
+            voiceStarting = false
+            if let key = phone?.key { host.configureAppModel(nil, for: key, label: "", login: nil) }
+            return
         }
-        return code
+        checkTerminalLogin()
+        refreshModelProgress()
+        writeStatus()
     }
 
-    /// Show a one-time code for the phone to read with its camera.
-    func showCode() {
-        guard pairingKeysAvailable else { return }
-        localInvite = nil
-        let code = link.invite(relay: relayURL, name: Host.current().localizedName ?? "Mac")
-        showingCode = code
-        log("showing a pairing code for the phone's camera through \(relayURL)")
-        // For tests and setups without a person at the Mac: the code, as text and a picture.
-        try? code.write(to: support.appendingPathComponent("pairing-code.txt"), atomically: true, encoding: .utf8)
-        if let png = qrPNG(code) { try? png.write(to: support.appendingPathComponent("pairing-code.png")) }
-    }
-
-    func cancelCode() {
-        guard showingCode != nil else { return }
-        showingCode = nil
-        link.cancelInvite()
-        try? FileManager.default.removeItem(at: support.appendingPathComponent("pairing-code.txt"))
-        if let p = phone { link.connect(p) }
-    }
+    func sendModel(_ message: [String: Any]) { link.send(message) }
 
     func unpair() {
-        disconnectPublisher()
+        guard let key = phone?.key else { return }
         link.send(["t": "unpair"])
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [self] in
-            link.stop()
-            saved.phones = []
-            Store.save(saved)
-            phone = nil
-            disconnectPublisher()
-            online = false
-            phoneApps = []
-            phoneAppsFreeBytes = nil
-            activeMirrorFrame = nil
-            activeMirrorPackage = nil
-            activeMirrorError = nil
-            macRunner.stop()
-            log("unpaired")
-        }
+        host.forget(key)
+    }
+
+    func close() {
+        detach()
+        link.stop()
+    }
+
+    func detach() {
+        guard let key = phone?.key else { return }
+        on(.online(false))
+        LocomoServer.shared.revoke(key)
+        phone = nil
+        agent.terminate()
+        stopBuilder()
+        macRunner.stop()
     }
 
     private func on(_ e: PhoneLink.Event) {
+        guard phone != nil else { return }
         switch e {
         case .relay(let up):
             relayUp = up
-        case .paired(let p):
-            disconnectPublisher()
-            localInvite = nil
-            saved.phones = [p]
-            Store.save(saved)
-            phone = p
-            if showingCode != nil {
-                showingCode = nil
-                scanning = false
-                try? FileManager.default.removeItem(at: support.appendingPathComponent("pairing-code.txt"))
-            }
-            lines.append(Line(user: false, text: "Paired with \(p.name)."))
-            log("paired with \(p.name)")
+        case .paired:
+            break // Only the host's invitation link enters a pairing room.
         case .online(let up):
             if up != online {
                 log(up ? "phone online" : "phone offline")
                 lastPhoneVoiceNotice = nil
             }
             online = up
-            if let session = shieldSession { Shield.shared.disconnectAgent(session) }
+            idleSince = up ? nil : Date()
+            if up { start() }
+            if let session = shieldSession { shield.disconnectAgent(session) }
             shieldSession = up ? UUID() : nil
             if !up {
+                shield.setEnabled(false)
                 disconnectPublisher()
                 // A transfer in flight is lost with the link: fail it now rather than at its timeout.
                 let interrupted = installs
@@ -1219,7 +1225,6 @@ final class AgentModel: ObservableObject {
                 phoneAppsSyncing = false
                 phonePython = nil
                 phonePythonHTTPS = nil
-                phoneArch = nil
                 phoneChecksPython = false
                 phoneMulaw = false
                 if let key = phone?.key { appModel.drop(phone: key) }
@@ -1228,21 +1233,21 @@ final class AgentModel: ObservableObject {
             if up {
                 var hello: [String: Any] = ["t": "hello", "name": Host.current().localizedName ?? "Mac",
                                             "agent_name": agentName, "shield": true, "locomo": locomoApp != nil,
-                                            "llm": appModel.available]
+                                            "llm": appModelAvailable]
                 if locomoApp != nil {
                     hello["locomo_lan"] = LocomoServer.shared.urls
-                    hello["locomo_token"] = LocomoServer.shared.token
+                    hello["locomo_token"] = locomoToken
                 }
                 link.send(hello)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
                     self?.refreshPhoneApps()
                 }
                 sayPending()
-                if CommandLine.arguments.contains("--unpair-remote") {
+                if host.commandTarget == phone?.key, CommandLine.arguments.contains("--unpair-remote") {
                     log("unpairing (--unpair-remote)")
                     unpair()
                 }
-                if let ui = CommandLine.arguments.firstIndex(of: "--uninstall"), ui + 1 < CommandLine.arguments.count {
+                if host.commandTarget == phone?.key, let ui = CommandLine.arguments.firstIndex(of: "--uninstall"), ui + 1 < CommandLine.arguments.count {
                     let target = CommandLine.arguments[ui + 1]
                     log("uninstalling \(target) (--uninstall)")
                     link.send(["t": "uninstall", "name": target])
@@ -1273,10 +1278,10 @@ final class AgentModel: ObservableObject {
                 if recording!.count % (32000 * 5) < pcm.count { saveRecording() }
             }
         case .appImage(let data):
-            appModel.part(data)
+            if let key = phone?.key { appModel.part(data, phone: key) }
         case .shield(let data):
             guard let session = shieldSession else { return }
-            Shield.shared.receiveAgent(data, session: session) { [weak self] warning in
+            shield.receiveAgent(data, session: session) { [weak self] warning in
                 DispatchQueue.main.async {
                     guard let self, self.shieldSession == session else { return }
                     self.link.send(kind: 0x32, warning)
@@ -1288,7 +1293,11 @@ final class AgentModel: ObservableObject {
     }
 
     func setupLocomo() {
-        guard !locomoInstalling, locomoApp == nil else { return }
+        guard locomoApp == nil else { return }
+        guard !host.tenants.values.contains(where: { $0.locomoInstalling }) else {
+            locomoStatus = "Locomo setup is already running on this Mac."
+            return
+        }
         locomoInstalling = true
         locomoStatus = "Downloading and verifying Locomo Music…"
         Task { @MainActor in
@@ -1302,7 +1311,7 @@ final class AgentModel: ObservableObject {
                 locomoStatus = "Preparing Locomo’s music models…"
                 try await LocomoSetup.prepareModels(app) { self.locomoStatus = $0 }
                 try Data().write(to: locomoRegistration, options: .atomic)
-                enableLocomo(app)
+                host.locomoChanged(app)
             } catch {
                 locomoStatus = error.localizedDescription
             }
@@ -1310,17 +1319,25 @@ final class AgentModel: ObservableObject {
     }
 
     func removeLocomo() {
-        guard !locomoRunning else { return }
+        guard !host.tenants.values.contains(where: { $0.locomoRunning }) else { return }
         do {
             if FileManager.default.fileExists(atPath: locomoRegistration.path) {
                 try FileManager.default.removeItem(at: locomoRegistration)
             }
+            host.locomoChanged(nil)
+        } catch {
+            locomoStatus = error.localizedDescription
+        }
+    }
+
+    func setLocomo(_ url: URL?) {
+        if let url { enableLocomo(url) }
+        else {
             locomoApp = nil
+            if let key = phone?.key { LocomoServer.shared.revoke(key) }
             locomoJob = nil
             locomoStatus = "Downloads Locomo Music and prepares its local models."
             link.send(["t": "locomo_available", "enabled": false])
-        } catch {
-            locomoStatus = error.localizedDescription
         }
     }
 
@@ -1335,7 +1352,7 @@ final class AgentModel: ObservableObject {
             log("locomo: enabled \(url.path) (encoder: \(LocomoPlugin.encoder ?? "missing"))")
             link.send(["t": "locomo_available", "enabled": true,
                        "locomo_lan": LocomoServer.shared.urls,
-                       "locomo_token": LocomoServer.shared.token])
+                       "locomo_token": locomoToken])
         } catch {
             locomoStatus = error.localizedDescription
             log("locomo: failed to enable \(url.path): \(error.localizedDescription)")
@@ -1377,7 +1394,8 @@ final class AgentModel: ObservableObject {
                 if let track {
                     song = try await Task.detached(priority: .utility) { try LocomoPlugin.read(track) }.value
                 } else if let options {
-                    song = try await LocomoPlugin.run(app: app, options: options, status: progress)
+                    song = try await LocomoPlugin.run(app: app, options: options, owner: phone.key,
+                        valid: { self.phone?.key == phone.key && self.locomoApp == app }, status: progress)
                 } else {
                     return
                 }
@@ -1485,7 +1503,10 @@ final class AgentModel: ObservableObject {
                     publisherAvailable = publisher.connected
                 }
             }
-            if let arch = o["arch"] as? String, ["aarch32", "aarch64"].contains(arch) { phoneArch = arch }
+            if let arch = o["arch"] as? String, ["aarch32", "aarch64"].contains(arch), arch != phoneArch {
+                phoneArch = arch
+                updateProfile { $0.architecture = arch }
+            }
             if let https = o["python_https"] as? Bool { phonePythonHTTPS = https }
             if let checks = o["python_arch"] as? Bool { phoneChecksPython = checks }
             if let m = o["speech_mulaw"] as? Bool { phoneMulaw = m }
@@ -1497,7 +1518,7 @@ final class AgentModel: ObservableObject {
             }
             // Violet Shield runs only while the phone's Settings has it on
             // (an older phone that does not say is treated as off).
-            Shield.shared.setEnabled(o["shield"] as? Bool == true)
+            if let enabled = o["shield"] as? Bool { shield.setEnabled(enabled) }
             if let py = o["python"] as? Bool {
                 phonePython = py
                 if py { pythonRestartPeer = nil }
@@ -1505,9 +1526,7 @@ final class AgentModel: ObservableObject {
             // A phone paired by reading our code is named once it says hello.
             if let name = o["name"] as? String, !name.isEmpty, var p = phone, p.name != name {
                 p.name = name
-                phone = p
-                saved.phones = [p]
-                Store.save(saved)
+                host.update(p)
             }
         case "ensure_python":
             let peer = phone?.key
@@ -1520,14 +1539,14 @@ final class AgentModel: ObservableObject {
         case "shield":
             let on = o["on"] as? Bool == true
             log("Violet Shield \(on ? "on" : "off") on the phone")
-            Shield.shared.setEnabled(on)
+            shield.setEnabled(on)
         case "locomo_control":
             guard let app = locomoApp, let peer = phone?.key,
                   let action = o["control"] as? String, ["stop", "disarm"].contains(action) else { return }
             Task { @MainActor in
                 let message: String
                 do {
-                    message = try await LocomoPlugin.control(app: app, action: action)
+                    message = try await LocomoPlugin.control(app: app, action: action, owner: peer)
                 } catch {
                     message = error.localizedDescription
                 }
@@ -1536,7 +1555,12 @@ final class AgentModel: ObservableObject {
                 }
             }
         case "llm":
-            appModel.receive(o, phone: phone?.key ?? "")
+            guard let key = phone?.key else { return }
+            if appModelEnabled { appModel.receive(o, phone: key) }
+            else if let id = o["id"] {
+                link.send(["t": "llm_result", "id": id, "ok": false, "code": "unavailable",
+                           "error": "Model access is turned off for this phone."])
+            }
         case "llm_cancel":
             if let id = o["id"] as? Int { appModel.cancel(id: id, phone: phone?.key ?? "") }
         case "locomo_browse":
@@ -1591,12 +1615,7 @@ final class AgentModel: ObservableObject {
             }
         case "unpair":
             log("the phone unpaired")
-            link.stop()
-            saved.phones = []
-            Store.save(saved)
-            phone = nil
-            disconnectPublisher()
-            online = false
+            if let key = phone?.key { host.forget(key) }
         default:
             break
         }
@@ -1606,7 +1625,15 @@ final class AgentModel: ObservableObject {
 
     /// open_app, list_apps, remove_app from the conversation, answered from the phone.
     private func call(_ id: Int, _ name: String, _ args: [String: Any]) {
-        let answer: ([String: Any]) -> Void = { [weak self] result in self?.agent.answer(id, result) }
+        let worker = agent
+        let answer: ([String: Any]) -> Void = { [weak self, weak worker] result in
+            guard let self, let worker, self.agent === worker, self.phone != nil else { return }
+            worker.answer(id, result)
+        }
+        if name == "publishing_allowed" {
+            guard let phone, phone.allowPublishing != false else { return answer(["ok": false]) }
+            return answer(["ok": true, "namespace": phone.key == host.legacyWorkspaceOwner ? "" : String(phone.key.prefix(12))])
+        }
         guard online else { return answer(["ok": false, "reason": "The phone is offline."]) }
         switch name {
         case "list_apps":
@@ -1709,7 +1736,9 @@ final class AgentModel: ObservableObject {
         let title = args["title"] as? String ?? name
         let path = URL(fileURLWithPath: args["path"] as? String ?? "").standardizedFileURL
         let artifact: Data?
-        if path.path.hasPrefix(workspace.appendingPathComponent("target").path + "/") || pendingInstallAllowed(path) {
+        let realPath = path.resolvingSymlinksInPath().standardizedFileURL
+        let output = workspace.resolvingSymlinksInPath().appendingPathComponent("target")
+        if realPath.path.hasPrefix(output.path + "/") || (!fromBuilder && pendingInstallAllowed(realPath)) {
             artifact = try? Data(contentsOf: path)
         } else {
             artifact = nil
@@ -1723,6 +1752,10 @@ final class AgentModel: ObservableObject {
             }
             let language = data.starts(with: Data("#!".utf8)) ? "python" : "apps"
             let source = workspace.appendingPathComponent(language).appendingPathComponent(name)
+            guard source.resolvingSymlinksInPath().path == workspace.resolvingSymlinksInPath()
+                .appendingPathComponent(language).appendingPathComponent(name).path else {
+                return done(false, "The app sources must be in this phone's workspace.")
+            }
             do {
                 try AppManifest.check(program: data, source: source)
             } catch {
@@ -1937,7 +1970,7 @@ final class AgentModel: ObservableObject {
 
     /// Tests may install a program from anywhere under the checkout's build/.
     private func pendingInstallAllowed(_ path: URL) -> Bool {
-        CommandLine.arguments.contains("--install") && path.path.hasPrefix(repo.appendingPathComponent("build").path)
+        CommandLine.arguments.contains("--install") && path.path.hasPrefix(repo.resolvingSymlinksInPath().appendingPathComponent("build").path + "/")
     }
 
     private func finishTiming() {
@@ -1959,7 +1992,6 @@ final class AgentModel: ObservableObject {
 
     func log(_ s: String) {
         let line = "\(ISO8601DateFormatter().string(from: Date())) \(s)\n"
-        NSLog("Violet Agent: %@", s)
         let file = support.appendingPathComponent("agent.log")
         if let h = try? FileHandle(forWritingTo: file) {
             h.seekToEndOfFile()
@@ -1973,7 +2005,7 @@ final class AgentModel: ObservableObject {
     private func writeStatus() {
         let s: [String: Any] = [
             "relay": relayUp, "online": online, "phone": phone?.name ?? "", "codex": codexState,
-            "direct": directPath ?? "", "showing_code": showingCode != nil,
+            "direct": directPath ?? "", "architecture": phoneArch ?? "", "showing_code": host.showingCode != nil,
             "speech": speechState, "workspace": workspaceState, "activity": activity,
             "last_timing": lastTiming ?? "", "lines": lines.suffix(8).map { ($0.user ? "user: " : "agent: ") + $0.text },
         ]
@@ -1991,17 +2023,17 @@ final class AgentModel: ObservableObject {
     }
 
     private func appsCacheURL(for phoneKey: String) -> URL {
-        support.appendingPathComponent("apps-cache-\(phoneKey.prefix(12)).json")
+        support.appendingPathComponent("apps-cache.json")
     }
 
     private func recordFirstApp(on phoneKey: String) {
-        guard phonesWithFirstApp.insert(phoneKey).inserted else { return }
-        saved.phonesWithFirstApp = phonesWithFirstApp
-        Store.save(saved)
+        guard phoneKey == phone?.key, !hasMadeFirstApp else { return }
+        hasMadeFirstApp = true
+        host.recordFirstApp(phoneKey)
     }
 
     private func recognizePreviouslyBuiltApp(_ apps: [PhoneApp], on phoneKey: String) {
-        guard !phonesWithFirstApp.contains(phoneKey) else { return }
+        guard !hasMadeFirstApp else { return }
         let resources = FileManager.default
         let found = apps.contains { app in
             guard !app.builtIn, let bytes = app.bytes, bytes > 0,

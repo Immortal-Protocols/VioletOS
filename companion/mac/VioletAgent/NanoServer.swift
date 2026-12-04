@@ -3,23 +3,76 @@
 import AppKit
 import Foundation
 
+/// Per-phone subscription to a single local inference process on this port.
 final class NanoServer {
+    private static var hosts: [Int: NanoProcess] = [:]
     let port: Int
     var onLog: (String) -> Void = { _ in }
     var onReady: (Bool) -> Void = { _ in }
-
-    private var process: Process?
-    private var observer: NSObjectProtocol?
-    private(set) var ready = false
+    var ready: Bool { host?.ready == true }
+    private var host: NanoProcess?
 
     init(port: Int = Int(ProcessInfo.processInfo.environment["VIOLET_NANO_PORT"] ?? "8080") ?? 8080) {
         self.port = port
     }
 
+    func start(repo: URL) {
+        let host = Self.hosts[port] ?? NanoProcess(port: port)
+        Self.hosts[port] = host
+        self.host = host
+        host.clients.add(self)
+        if host.ready { complete(true) }
+        else if !host.starting { host.start(repo: repo) }
+    }
+
+    fileprivate func complete(_ ready: Bool) {
+        let callback = onReady
+        onReady = { _ in }
+        callback(ready)
+    }
+
+    func stop() {
+        guard let host else { return }
+        self.host = nil
+        host.clients.remove(self)
+        onLog = { _ in }
+        onReady = { _ in }
+        if host.clients.allObjects.isEmpty {
+            host.stop()
+            Self.hosts.removeValue(forKey: port)
+        }
+    }
+
+    deinit { stop() }
+}
+
+private final class NanoProcess {
+    let port: Int
+    let clients = NSHashTable<NanoServer>.weakObjects()
+    private(set) var starting = false
+    private var stopped = false
+    private func onLog(_ message: String) {
+        for client in clients.allObjects { client.onLog(message) }
+    }
+    private func onReady(_ ready: Bool) {
+        starting = false
+        for client in clients.allObjects { client.complete(ready) }
+    }
+
+    private var process: Process?
+    private var observer: NSObjectProtocol?
+    private(set) var ready = false
+
+    init(port: Int) {
+        self.port = port
+    }
+
     /// Start nanoattention if not already reachable on `port`.
     func start(repo: URL) {
+        starting = true
+        stopped = false
         checkHealth { [weak self] alive in
-            guard let self else { return }
+            guard let self, !self.stopped else { return }
             if alive {
                 self.ready = true
                 self.onLog("NanoServer: attached to existing Inkling server on 127.0.0.1:\(self.port)")
@@ -110,17 +163,19 @@ final class NanoServer {
         guard let process else { return }
         guard attempts > 0 else {
             onLog("NanoServer: timed out waiting for 127.0.0.1:\(port)")
+            stop()
             onReady(false)
             return
         }
         checkHealth { [weak self] alive in
-            guard let self, self.process === process else { return }
+            guard let self, !self.stopped, self.process === process else { return }
             if alive {
                 self.ready = true
                 self.onLog("NanoServer: Inkling 2 Mini ready on 127.0.0.1:\(self.port)")
                 self.onReady(true)
             } else {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                    guard !self.stopped, self.process === process else { return }
                     self.pollUntilReady(attempts: attempts - 1)
                 }
             }
@@ -146,6 +201,8 @@ final class NanoServer {
     }
 
     func stop() {
+        stopped = true
+        starting = false
         if let observer { NotificationCenter.default.removeObserver(observer); self.observer = nil }
         if process?.isRunning == true { process?.terminate() }
         process = nil

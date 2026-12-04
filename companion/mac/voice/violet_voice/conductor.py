@@ -284,10 +284,14 @@ class VioletConductor(CodexConductor):
             task = self.start_build(str(a.get("request", "")))
             return {"ok": True, "task_id": task.id, "status": task.status}, None
         if name == "share_app":
+            permission = self.bridge.call("publishing_allowed", {})
+            if permission.get("ok") is not True:
+                return {"ok": False, "error": "Publishing is disabled for this phone."}, None
             from scripts.share import share_app
 
             workspace = os.environ.get("VIOLET_WORKSPACE") or WORKSPACE
-            return share_app(workspace, a.get("name", ""), a.get("description", "")), None
+            return share_app(workspace, a.get("name", ""), a.get("description", ""),
+                             namespace=permission.get("namespace", "")), None
         if name == "find_apps":
             return github_search(a.get("query", "")), None
         if name in ("open_app", "list_apps", "remove_app"):

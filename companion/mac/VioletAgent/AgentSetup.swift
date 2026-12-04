@@ -158,7 +158,7 @@ struct AdvancedAgentOptions: View {
 
             Divider()
 
-            Toggle("Phone apps may ask this model", isOn: $model.appModelEnabled)
+            Toggle("Apps on this phone may ask this model", isOn: $model.appModelEnabled)
             Text("Apps with the llm permission send questions and photos here, such as a meal to fill in. " + model.appModelState + ".")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -216,19 +216,10 @@ struct AgentSetupView: View {
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityAddTraits(.isHeader)
                 if let phone = model.phone {
-                    Label(model.online ? "\(phone.name) connected" : "Paired with \(phone.name)",
+                    Label(model.online ? "\(phone.displayName) connected" : "Paired with \(phone.displayName)",
                           systemImage: model.online ? "checkmark.circle.fill" : "iphone")
                         .font(.callout)
                         .foregroundStyle(TileWall.muted)
-                } else {
-                    Button("Pair my phone") { model.scanning = true }
-                        .buttonStyle(TileWallButton(primary: true))
-                        .disabled(!model.pairingKeysAvailable)
-                    if !model.pairingKeysAvailable {
-                        Text("Violet couldn’t access its pairing keys.")
-                            .font(.caption)
-                            .foregroundStyle(TileWall.muted)
-                    }
                 }
                 VStack(alignment: .leading, spacing: 5) {
                     Text("Try saying").font(.caption).foregroundStyle(TileWall.muted)

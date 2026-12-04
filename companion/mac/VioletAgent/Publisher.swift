@@ -23,7 +23,22 @@ final class Publisher {
     }
     private var connection: Connection?
     private var pending: (id: String, reply: CheckedContinuation<String, Error>)?
-    private var busy = false
+    private static var busy = false
+    private static var waiters: [CheckedContinuation<Void, Never>] = []
+    var allowsPublishing: () -> Bool = { true }
+
+    private static func acquire() async {
+        if busy {
+            await withCheckedContinuation { waiters.append($0) }
+        } else {
+            busy = true
+        }
+    }
+
+    private static func release() {
+        if waiters.isEmpty { busy = false }
+        else { waiters.removeFirst().resume() }
+    }
     private let edge: URL
     private let appsDomain: String
     private let defaults: UserDefaults
@@ -108,9 +123,7 @@ final class Publisher {
     }
 
     private func perform(_ operation: String, _ fields: [String: Any], using phone: Connection) async throws -> [String: Any] {
-        guard !busy else { throw PublisherFailure("Another publishing operation is in progress.") }
-        busy = true
-        defer { busy = false }
+        guard connection == phone else { throw PublisherFailure("The publishing phone disconnected.") }
         var body = fields
         body["workspace"] = phone.workspace
         let bytes = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
@@ -123,6 +136,9 @@ final class Publisher {
         binding["challenge"] = challenge
         let proof = try await getProof(binding)
         guard connection == phone else { throw PublisherFailure("The publishing phone disconnected.") }
+        if operation == "publish" && !allowsPublishing() {
+            throw PublisherFailure("Publishing is disabled for this phone on this Mac.")
+        }
         let result = try await post(operation, ["workspace": phone.workspace, "payload": String(decoding: bytes, as: UTF8.self),
                                            "challenge": challenge, "proof": proof])
         guard connection == phone else { throw PublisherFailure("The phone disconnected after submission. Check the revision before retrying.") }
@@ -136,6 +152,11 @@ final class Publisher {
 
     func publish(key: String, source: String?, revision: Int? = nil) async throws -> (url: String, revision: Int) {
         let phone = try activePhone()
+        await Self.acquire()
+        defer { Self.release() }
+        guard allowsPublishing() else { throw PublisherFailure("Publishing is disabled for this phone on this Mac.") }
+        // The edge derives the public app label from (phone-proved workspace, app key).
+        // Keeping that namespace also preserves every existing single-phone URL.
         let cacheKey = "violet.publisher.revision." + phone.workspace + "." + key
         let body: [String: Any] = ["app_key": key, "source": source as Any? ?? NSNull(),
                                    "revision": revision ?? defaults.integer(forKey: cacheKey)]
@@ -150,7 +171,10 @@ final class Publisher {
     }
 
     func usage() async throws -> String {
-        let reply = try await perform("usage", [:], using: activePhone())
+        let phone = try activePhone()
+        await Self.acquire()
+        defer { Self.release() }
+        let reply = try await perform("usage", [:], using: phone)
         guard let capacity = reply["capacity"] as? [String: [String: Any]], let period = reply["period"] as? String else {
             throw PublisherFailure("Missing workspace usage.")
         }

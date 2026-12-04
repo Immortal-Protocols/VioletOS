@@ -1,6 +1,7 @@
 // Account controls live in the companion. Builders only receive deployment results.
 import Foundation
 import SwiftUI
+import LocalAuthentication
 
 struct CompanionAccountResult: Decodable {
     var state: String?
@@ -61,6 +62,43 @@ struct CompanionSettingsView: View {
         .frame(minWidth: 520, minHeight: 520)
         .task {
             await accounts.refreshGitHub()
+        }
+    }
+}
+
+/// macOS Settings contains the shared inspection policy. Publishing and the
+/// voice profile live in the selected phone's Settings tab.
+struct HostPrivacySettings: View {
+    @AppStorage("authenticatePhoneInspection") private var authenticate = false
+    @State private var error: String?
+    @State private var checking = false
+
+    var body: some View {
+        Form {
+            Section("Phone privacy") {
+                Toggle("Require Touch ID or the Mac password to inspect discreet phones",
+                       isOn: Binding(get: { authenticate }, set: update))
+                    .disabled(checking)
+                Text("Discreet phones lock when you switch profiles, leave Violet Agent or stop interacting for five minutes.")
+                    .font(.callout).foregroundStyle(.secondary)
+                if let error { Text(error).font(.callout).foregroundStyle(.secondary) }
+            }
+        }
+        .formStyle(.grouped)
+        .frame(width: 460)
+    }
+
+    private func update(_ enabled: Bool) {
+        checking = true
+        error = nil
+        Task { @MainActor in
+            defer { checking = false }
+            do {
+                if try await LAContext().evaluatePolicy(.deviceOwnerAuthentication,
+                    localizedReason: "Change phone inspection settings in Violet Agent.") {
+                    authenticate = enabled
+                }
+            } catch { self.error = error.localizedDescription }
         }
     }
 }

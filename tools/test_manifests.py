@@ -56,6 +56,30 @@ class Manifests(unittest.TestCase):
         self.assertIn("@settings\ncaps: net wifi-admin system audio-out bluetooth\ndata: networks relay certificates\n", text)
         self.assertIn("@home\ncaps: net system\n", text)
 
+    def test_phone_workspaces_clone_the_warm_template_without_copying_another_phone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            template = root / "build/template"
+            (template / "target").mkdir(parents=True)
+            (template / "target/warm").write_bytes(b"cached")
+            relative_sdk = os.path.relpath(ROOT / "apps/lib/violet", template)
+            (template / "Cargo.toml").write_text(f'violet = {{ path = "{relative_sdk}" }}')
+            legacy = root / "legacy"
+            (legacy / "apps/private").mkdir(parents=True)
+            (legacy / "apps/private/app.txt").write_text("Owner only")
+            one = root / "phones/a/workspace"
+            two = root / "phones/b/workspace"
+            agent_build.clone_workspace(template, one, legacy=legacy)
+            agent_build.clone_workspace(template, two)
+            self.assertEqual((one / "apps/private/app.txt").read_text(), "Owner only")
+            self.assertFalse((two / "apps/private").exists())
+            self.assertIn(str(ROOT / "apps/lib/violet"), (two / "Cargo.toml").read_text())
+            (one / "target/warm").write_bytes(b"modified")
+            self.assertEqual((two / "target/warm").read_bytes(), b"cached")
+            self.assertEqual((template / "target/warm").read_bytes(), b"cached")
+            agent_build.clone_workspace(template, one)
+            self.assertEqual((one / "target/warm").read_bytes(), b"modified")
+
     def test_agent_build_rejects_misnamed_capabilities_before_compiling(self):
         for language, entry, manifest in [("apps", "Cargo.toml", "manifest.yaml"), ("python", "main.py", "manifest.yml")]:
             with self.subTest(language=language), tempfile.TemporaryDirectory() as tmp:

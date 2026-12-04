@@ -1,7 +1,9 @@
 """PhoneTransport unit tests: python3 -m unittest companion/mac/voice/violet_voice/tests/test_transport.py"""
 import sys
+import threading
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
 import numpy as np
 
@@ -68,10 +70,55 @@ class PhoneTransportTest(unittest.TestCase):
         self.t.mic((np.ones(400, dtype="<i2") * 1000).tobytes())
         self.assertEqual([len(f) for f in got], [512, 512])
 
+    def test_mic_frames_do_not_span_a_reconnect(self):
+        received = []
+        self.t.on_mic = received.append
+        self.t.set_online(True)
+        self.t.mic(np.full(256, 12345, dtype="<i2").tobytes())
+        self.t.set_online(False)
+        self.t.set_online(True)
+        self.t.mic(np.zeros(512, dtype="<i2").tobytes())
+        self.assertEqual(len(received), 1)
+        self.assertFalse(received[0].any())
+
     def test_dropping_the_phone_stops_what_was_playing(self):
         self.t.set_online(True)
         self.t.set_online(False)
         self.assertEqual(self.reports, [{"type": "stopped", "seg": -1, "samples": 0, "reason": "disconnected"}])
+
+
+class ListenerConnectionTest(unittest.TestCase):
+    def test_silence_needs_no_gpu_and_a_disconnect_releases_the_active_stream(self):
+        from violet_voice.bus import Bus
+        from violet_voice.listener import FRAME, Listener
+        from violet_voice.runtime import Runtime
+
+        runtime = Runtime(gpu=False)
+        models, stream_started = Mock(), threading.Event()
+        def call(command, **args):
+            if command == "stream_reset" and args["active"]:
+                stream_started.set()
+            return {"deltas": [], "pending": False, "queued": 0}
+        models.call.side_effect = call
+        listener = Listener(runtime, Bus(), lambda event: None, models)
+        listener._vad = Mock(side_effect=lambda frame: float(frame.max()))
+        try:
+            listener.start()
+            listener._consume(np.zeros(20 * FRAME, dtype=np.float32))
+            models.call.assert_not_called()
+            self.assertIsNone(listener._job)
+            listener._consume(np.ones(3 * FRAME, dtype=np.float32))
+            self.assertTrue(stream_started.wait(2))
+            listener.stop()
+            models.call.assert_called_with("stream_reset", active=False)
+            self.assertFalse(listener.in_speech)
+            models.reset_mock()
+            listener.start()
+            listener._consume(np.zeros(20 * FRAME, dtype=np.float32))
+            models.call.assert_not_called()
+        finally:
+            listener.stop()
+            runtime.stop()
 
 
 if __name__ == "__main__":

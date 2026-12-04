@@ -43,11 +43,12 @@ import traceback
 from dataclasses import dataclass, field
 from typing import Callable
 
-import mlx.core as mx
+import json
+from pathlib import Path
 import numpy as np
 
 from .bus import Bus
-from .runtime import LISTEN, Job, Runtime, Sleep
+from .runtime import Cancelled, LISTEN, Job, Runtime, Sleep
 from .textnorm import speakable
 
 SR = 16_000
@@ -63,7 +64,7 @@ STREAM_ASR_REPO = "mlx-community/nemotron-3.5-asr-streaming-0.6b"
 # (one ~20 ms unit per 80 ms) against ~9 % for 3; the final text is Parakeet's.
 STREAM_ATT_CONTEXT = [56, 0]
 STREAM_IDLE_S = 0.03
-STREAM_MAX_QUEUED = 20 * SR  # the session refuses more than 30 s of input
+STREAM_MAX_QUEUED = 20 * SR  # Nemotron refuses more than 30 seconds of queued samples.
 STREAM_HOLD_FRAMES = 10  # silence kept for the streaming session across a held dip
 
 # Words that almost never end a finished turn.
@@ -164,18 +165,26 @@ class SileroCPU:
     so numpy matches MLX's speed and keeps MLX off the listener thread.
     """
 
-    def __init__(self, model):
-        branch = model.vad_16k
-        cfg = branch.config
-        self.cutoff, self.pad, self.context = cfg.cutoff, cfg.pad, cfg.context_size
-        self.filter, self.hop = cfg.filter_length, cfg.hop_length
-        self.stft = _np(branch.stft_conv.weight)[:, :, 0].T  # (filter, 2 * cutoff)
-        self.convs = []
-        for conv, stride in ((branch.conv1, 1), (branch.conv2, 2), (branch.conv3, 2), (branch.conv4, 1)):
-            weight = _np(conv.weight)  # (out, k, in)
-            self.convs.append((weight.reshape(weight.shape[0], -1).T, _np(conv.bias), weight.shape[1], stride))
-        self.wx, self.wh, self.bias = _np(branch.lstm.Wx).T, _np(branch.lstm.Wh).T, _np(branch.lstm.bias)
-        self.wf, self.bf = _np(branch.final_conv.weight)[:, 0, :].T, _np(branch.final_conv.bias)
+    def __init__(self):
+        from huggingface_hub import snapshot_download
+        from safetensors import safe_open
+
+        # Only the tiny 16 kHz branch lives in a phone worker. Reading numpy
+        # weights directly keeps Metal out of the worker process entirely.
+        path = Path(snapshot_download(VAD_REPO, local_files_only=True))
+        cfg = json.loads((path / "config.json").read_text())["branch_16k"]
+        self.cutoff, self.pad, self.context = cfg["cutoff"], cfg["pad"], cfg["context_size"]
+        self.filter, self.hop = cfg["filter_length"], cfg["hop_length"]
+        with safe_open(path / "model.safetensors", framework="numpy") as weights:
+            def get(name):
+                return weights.get_tensor("vad_16k." + name).astype(np.float32, copy=False)
+            self.stft = get("stft_conv.weight")[:, :, 0].T
+            self.convs = []
+            for layer, stride in enumerate((1, 2, 2, 1), start=1):
+                weight, bias = get(f"conv{layer}.weight"), get(f"conv{layer}.bias")
+                self.convs.append((weight.reshape(weight.shape[0], -1).T, bias, weight.shape[1], stride))
+            self.wx, self.wh, self.bias = get("lstm.Wx").T, get("lstm.Wh").T, get("lstm.bias")
+            self.wf, self.bf = get("final_conv.weight")[:, 0, :].T, get("final_conv.bias")
         self.reset()
 
     def reset(self) -> None:
@@ -263,7 +272,7 @@ class _Utterance:
 
 class Listener:
     def __init__(self, runtime: Runtime, bus: Bus, on_event: Callable[[ListenEvent], None],
-                 config: Endpointing | None = None):
+                 models, config: Endpointing | None = None):
         self.runtime = runtime
         self.bus = bus
         self.on_event = on_event
@@ -276,7 +285,8 @@ class Listener:
         self.vad_ms: collections.deque[float] = collections.deque(maxlen=500)
         self.early_asr = collections.Counter()  # early final-ASR runs: used / discarded
 
-        self._vad = self._turn = self._final = self._stream = None
+        self._vad = None
+        self.models = models
         self._q: queue.SimpleQueue[np.ndarray | None] = queue.SimpleQueue()
         self._stopping = threading.Event()
         self._thread: threading.Thread | None = None
@@ -301,26 +311,8 @@ class Listener:
 
     # ------------------------------------------------------------ lifecycle
     def load(self) -> None:
-        def load_models():
-            from mlx_audio.stt.utils import load_model
-            from mlx_audio.vad import load as load_vad
-
-            vad, turn = SileroCPU(load_vad(VAD_REPO)), load_vad(TURN_REPO)
-            final, stream = load_model(FINAL_ASR_REPO), load_model(STREAM_ASR_REPO)
-            stream.default_att_context_size = list(STREAM_ATT_CONTEXT)
-            # Compile kernels now so the first turn is not the slow one.
-            noise = (np.random.default_rng(0).standard_normal(SR) * 0.01).astype(np.float32)
-            turn.predict_endpoint(noise, sample_rate=SR)
-            final.generate(mx.array(noise))
-            session = stream.create_streaming_session(language="en")
-            session.feed(noise)
-            for _ in range(16):
-                session.step(max_decode_tokens=8)
-            session.cancel()
-            return vad, turn, final, stream
-
-        self._vad, self._turn, self._final, self._stream = self.runtime.run(
-            load_models, priority=LISTEN, name="listener-load", timeout=600)
+        self._vad = SileroCPU()
+        self.models.call("load_listener")
 
     def start(self) -> None:
         if self._vad is None:
@@ -332,7 +324,6 @@ class Listener:
             # by stop() would end the new thread at once, and a thread still finishing
             # a decision after stop() must exit rather than share the new queue.
             self._stopping, self._q = threading.Event(), queue.SimpleQueue()
-        self._job = self.runtime.submit(self._asr_loop, priority=LISTEN, name="stream-asr")
         self._thread = threading.Thread(target=self._run, args=(self._stopping, self._q),
                                         name="listener", daemon=True)
         self._thread.start()
@@ -341,9 +332,26 @@ class Listener:
         self._stopping.set()
         self._q.put(None)
         if self._thread is not None:
-            self._thread.join(timeout=5)
-        if self._job is not None:
-            self._job.cancel()
+            self._thread.join()
+        with self._lock:
+            job = self._job
+        if job is not None:
+            job.cancel()
+            try:
+                job.result()
+            except (Cancelled, ConnectionError):
+                pass
+        # A reconnect starts a fresh utterance, even when USB or Wi-Fi dropped
+        # halfway through a word. Keep the worker's personal conversation.
+        self._job = self._utt = None
+        self._recent.clear()
+        self._rest = np.zeros(0, np.float32)
+        self._hot = self._asr_utt = 0
+        self._asr_audio.clear()
+        self.in_speech = False
+        self.utterance_started_at = None
+        if self._vad is not None:
+            self._vad.reset()
 
     def push(self, samples: np.ndarray) -> None:
         samples = np.asarray(samples, dtype=np.float32).reshape(-1)
@@ -371,7 +379,7 @@ class Listener:
         # No MLX on this thread (see module docstring); VAD is numpy.
         while not stopping.is_set():
             try:
-                chunk = q.get(timeout=self.cfg.event_interval_s / 2)
+                chunk = q.get(timeout=self.cfg.event_interval_s / 2 if self._utt else None)
             except queue.Empty:
                 self._flush_partial()
                 continue
@@ -453,6 +461,8 @@ class Listener:
             self._asr_hold = False
             self._asr_audio = [audio]
             self._asr_text = (u.id, "")
+            if self._job is None or self._job.future.done():
+                self._job = self.runtime.submit(self._asr_loop, priority=LISTEN, name="stream-asr")
         self.in_speech = True
         self.utterance_started_at = time.monotonic()
         self._emit("speech_start", u, t_audio=round(u.start / SR, 3))
@@ -487,19 +497,19 @@ class Listener:
         t = time.perf_counter()
         audio = u.audio()
         keep = int(self.cfg.turn_audio_s * SR)
-        turn = self.runtime.call(lambda: _timed(self._turn.predict_endpoint, audio[-keep:], sample_rate=SR),
+        turn = self.runtime.call(lambda: _timed(self.models.call, "endpoint", audio=audio[-keep:].tobytes()),
                                  priority=LISTEN, name="smart-turn")
         self.early_asr["used" if u.asr_job else "late"] += 1
         asr, u.asr_job = u.asr_job or self._asr_job(audio), None
         try:
             result, u.turn_ms = turn.result(timeout=15)
-            u.turn_p = float(result.probability)
+            u.turn_p = result["probability"]
         except Exception as exc:  # the silence timer decides instead
             self.bus.emit("warning", message=f"listener: smart-turn failed ({type(exc).__name__})")
             u.turn_p = 0.0
         try:
             result, u.asr_ms = asr.result(timeout=15)
-            u.text = result.text.strip()
+            u.text = result["text"].strip()
         except Exception as exc:  # fall back to the streaming text
             self.bus.emit("warning", message=f"listener: final ASR failed ({type(exc).__name__})")
             with self._lock:
@@ -523,12 +533,12 @@ class Listener:
         u = self._utt
         if u is None or u.id != uid or not u.paused and u.low == 0:
             return
-        text = fut.result()[0].text.strip()
+        text = fut.result()[0]["text"].strip()
         if has_words(text):
             self._emit("tentative", u, text=text, t_audio=round(u.voice_end / SR, 3))
 
     def _asr_job(self, audio: np.ndarray) -> Job:
-        return self.runtime.call(lambda: _timed(lambda: self._final.generate(mx.array(audio))),
+        return self.runtime.call(lambda: _timed(self.models.call, "transcribe", audio=audio.tobytes()),
                                  priority=LISTEN, name="final-asr")
 
     def _resume(self, u: _Utterance) -> None:
@@ -603,11 +613,16 @@ class Listener:
         A failing session costs that utterance its partials, not the job: a dead
         job would silently end partials (and word-based barge-in) for good."""
 
-        session, utt, text, backlog = None, 0, "", []
+        active, utt, text, pending = False, 0, "", False
+        backlog = collections.deque()
+        queued = 0
         try:
             while not self._stopping.is_set():
                 with self._lock:
                     want, held = self._asr_utt, self._asr_hold and self._asr_utt == utt
+                    if not want:
+                        self._job = None
+                        break
                     audio = [] if held else self._asr_audio
                     if not held:
                         self._asr_audio = []
@@ -617,21 +632,27 @@ class Listener:
                 deltas = None
                 try:
                     if want != utt:
-                        if session is not None:
-                            session.cancel()
-                        session, utt, text, backlog = None, want, "", []
-                        if want:
-                            session = self._stream.create_streaming_session(language="en")
-                    if session is not None:
+                        self.models.call("stream_reset", active=bool(want))
+                        active, utt, text, pending = bool(want), want, "", False
+                        backlog.clear()
+                        queued = 0
+                    if active:
                         backlog.extend(audio)
-                        while backlog and getattr(session, "_queued", 0) < STREAM_MAX_QUEUED:
-                            session.feed(backlog.pop(0))
-                        deltas = session.step(max_decode_tokens=8)
+                    if active and (backlog or pending):
+                        batch = []
+                        while backlog and queued < STREAM_MAX_QUEUED:
+                            samples = backlog.popleft()
+                            batch.append(samples.tobytes())
+                            queued += len(samples)
+                        reply = self.models.call("stream_step", audio=b"".join(batch))
+                        deltas, pending, queued = reply["deltas"], reply["pending"], reply["queued"]
                 except Exception as exc:
                     traceback.print_exc()
                     self.bus.emit("warning", message=f"listener: streaming ASR failed ({type(exc).__name__})")
-                    session, backlog = None, []
-                if session is None:
+                    if active:
+                        self.models.call("stream_reset", active=False)
+                    active, pending = False, False
+                if not active:
                     yield Sleep(STREAM_IDLE_S)
                     continue
                 if deltas:
@@ -640,13 +661,13 @@ class Listener:
                         if self._asr_utt == utt:
                             self._asr_text = (utt, text)
                     yield None
-                elif backlog or _pending(session):
+                elif backlog or pending:
                     yield None
                 else:
                     yield Sleep(STREAM_IDLE_S)
         finally:
-            if session is not None:
-                session.cancel()
+            if active:
+                self.models.call("stream_reset", active=False)
 
     # ----------------------------------------------------------------- events
     def _emit(self, kind: str, u: _Utterance | None, *, text: str = "", speech_ms: float | None = None,
@@ -663,10 +684,6 @@ class Listener:
             self.on_event(ev)
         except Exception:
             traceback.print_exc()
-
-
-def _np(a: mx.array) -> np.ndarray:
-    return np.array(a.astype(mx.float32), dtype=np.float32)
 
 
 def _sigmoid(x: np.ndarray) -> np.ndarray:

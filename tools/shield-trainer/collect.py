@@ -14,7 +14,7 @@ file layout and what the numbers can and cannot say. In short:
 RECORDS are Sentinel record files: tab-separated lines (`t_ms pid app sha8 kind
 flags idle_s detail target`, e.g. build/shield/qemu-traces/enforce-last.log),
 the JSON lines `companion_sim.py --record` writes, or the Mac's Violet Agent
-verdict log (`~/Library/Application Support/Violet Agent/shield-verdicts.jsonl`),
+verdict log (`~/Library/Application Support/Violet Agent/phones/<phone-key>/shield/shield-verdicts.jsonl`),
 whose windows are rebuilt into records one boot at a time
 (traces_from_status.py says what that keeps and what it guesses).
 

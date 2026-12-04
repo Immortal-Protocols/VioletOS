@@ -1,7 +1,60 @@
 // Violet's local voice server (companion/mac/voice/violet_voice/host.py):
 // runs VAD, streaming ASR, Smart-Turn, and Phonon TTS on MLX, and routes turns
 // to Local Inkling 2 Mini (default) or Local Inkling + Codex CLI (when signed in).
+import AppKit
 import Foundation
+
+/// The companion owns one speech model process. A worker's stdin/stdout pipes
+/// and its private model socket connection end independently of other phones.
+private final class SpeechDaemon {
+    static let shared = SpeechDaemon()
+    private var process: Process?
+    private var socket: URL?
+    private var lifetime: Pipe?
+    private var observer: NSObjectProtocol?
+
+    func endpoint(repo: URL, python: URL) throws -> URL {
+        if process?.isRunning == true, let socket { return socket }
+        // Darwin's sockaddr_un.sun_path is 104 bytes, shorter than many
+        // Application Support and TMPDIR paths. Use a private directory.
+        let directory = URL(fileURLWithPath: "/tmp").appendingPathComponent("violet-voice-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                               attributes: [.posixPermissions: 0o700])
+        let socket = directory.appendingPathComponent("models.sock")
+        let parentPipe = Pipe()
+        let child = Process()
+        child.executableURL = python
+        child.arguments = ["-m", "violet_voice.model_daemon", socket.path]
+        child.currentDirectoryURL = repo.appendingPathComponent("companion/mac/voice")
+        var environment = ProcessInfo.processInfo.environment
+        environment["HF_HUB_OFFLINE"] = "1"
+        child.environment = environment
+        child.standardInput = parentPipe
+        child.standardOutput = FileHandle.nullDevice
+        child.terminationHandler = { [weak self] process in
+            DispatchQueue.main.async {
+                if self?.process === process {
+                    self?.process = nil
+                    self?.lifetime = nil
+                }
+                try? FileManager.default.removeItem(at: directory)
+            }
+        }
+        do { try child.run() } catch {
+            try? FileManager.default.removeItem(at: directory)
+            throw error
+        }
+        process = child
+        lifetime = parentPipe
+        self.socket = socket
+        if observer == nil {
+            observer = NotificationCenter.default.addObserver(
+                forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+            ) { [weak self] _ in self?.lifetime?.fileHandleForWriting.closeFile() }
+        }
+        return socket
+    }
+}
 
 final class VoiceAgent: VoiceBackend {
     var onBus: ([String: Any]) -> Void = { _ in }
@@ -49,9 +102,16 @@ final class VoiceAgent: VoiceBackend {
         }
         let p = Process()
         p.executableURL = env.appendingPathComponent("bin/python")
+        let socket: URL
+        do { socket = try SpeechDaemon.shared.endpoint(repo: repo, python: env.appendingPathComponent("bin/python")) }
+        catch {
+            onFailed("Could not start shared voice models: \(error.localizedDescription)")
+            return false
+        }
         var args = [
             repo.appendingPathComponent("companion/mac/voice/violet_voice/host.py").path,
             "--profile", profile.path,
+            "--model-socket", socket.path,
             "--name", name,
         ]
         if let voice { args += ["--voice", voice] }
@@ -190,5 +250,10 @@ final class VoiceAgent: VoiceBackend {
         }
     }
 
-    func terminate() { process?.terminate() }
+    func terminate() {
+        if process?.isRunning == true { process?.terminate() }
+        input = nil
+    }
+
+    deinit { terminate() }
 }

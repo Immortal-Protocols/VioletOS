@@ -23,7 +23,6 @@ from dataclasses import dataclass, field
 from collections.abc import Generator
 from typing import Any, Callable, Iterator
 
-import mlx.core as mx
 
 LISTEN, SPEAK, TALK, BACKGROUND = 0, 1, 2, 3
 NAMES = {LISTEN: "listen", SPEAK: "speak", TALK: "talk", BACKGROUND: "background"}
@@ -67,7 +66,11 @@ class Job:
 
 
 class Runtime:
-    def __init__(self):
+    def __init__(self, *, gpu=True):
+        self._gpu = gpu
+        if gpu:
+            # Detect unavailable Metal before starting the scheduler.
+            import mlx.core
         self._cond = threading.Condition()
         self._ready: list[tuple[int, int, Job]] = []  # (priority, seq, job)
         self._sleeping: list[tuple[float, int, Job]] = []
@@ -86,6 +89,8 @@ class Runtime:
                on_item: Callable[[Any], None] | None = None) -> Job:
         job = Job(name=name, priority=priority, make_gen=make_gen, on_item=on_item)
         with self._cond:
+            if self._stop:
+                raise RuntimeError("Voice scheduler has stopped")
             heapq.heappush(self._ready, (priority, next(self._seq), job))
             self._cond.notify()
         return job
@@ -110,6 +115,8 @@ class Runtime:
         with self._cond:
             self._stop = True
             self._cond.notify()
+        if not self.on_thread():
+            self._thread.join()
 
     def on_thread(self) -> bool:
         return threading.get_ident() == self.thread_ident
@@ -119,7 +126,15 @@ class Runtime:
         with self._cond:
             while True:
                 if self._stop:
-                    return None
+                    # Release streams on their owning thread before the caller
+                    # closes the model connection (including jobs asleep for
+                    # playback backpressure or an idle ASR stream).
+                    pending = self._ready or self._sleeping
+                    if not pending:
+                        return None
+                    job = heapq.heappop(pending)[2]
+                    job.cancel()
+                    return job
                 now = time.perf_counter()
                 while self._sleeping and self._sleeping[0][0] <= now:
                     _, _, job = heapq.heappop(self._sleeping)
@@ -131,14 +146,13 @@ class Runtime:
 
     def _run(self) -> None:
         self.thread_ident = threading.get_ident()
-        stream = mx.new_stream(mx.gpu)
-        mx.set_default_stream(stream)
-        try:
-            # Keep model weights wired so an idle pause never pages them out
-            # (stream_generate does this; our own loops must too).
-            mx.set_wired_limit(mx.device_info()["max_recommended_working_set_size"])
-        except Exception:
-            pass
+        if self._gpu:
+            import mlx.core as mx
+            mx.set_default_stream(mx.new_stream(mx.gpu))
+            try:
+                mx.set_wired_limit(mx.device_info()["max_recommended_working_set_size"])
+            except Exception:
+                pass
         while True:
             job = self._next_job()
             if job is None:

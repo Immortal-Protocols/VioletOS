@@ -265,6 +265,7 @@ class LocalInklingChat:
         system: Callable[[], str],
         *,
         port: int = DEFAULT_PORT,
+        history: list[dict] | None = None,
         model: str = DEFAULT_MODEL,
         local_only: bool = False,
         tool_executor: Callable[[str, dict], dict] | None = None,
@@ -277,7 +278,8 @@ class LocalInklingChat:
         self.tool_executor = tool_executor
         self.log = log
         self.ready = threading.Event()
-        self.history: list[dict] = []
+        self.history = [{"role": "user" if row["user"] else "assistant", "content": row["text"]}
+                        for row in (history or [])[-2 * MAX_HISTORY_TURNS:]]
         self._lock = threading.Lock()
 
     def start(self) -> None:
@@ -296,6 +298,10 @@ class LocalInklingChat:
             raise InklingUnavailable("Inkling 2 Mini did not respond to its startup check") from exc
         self.ready.set()
         self.log(f"[violet] Inkling 2 Mini ready on port {self.port} in {time.monotonic() - started:.1f}s")
+
+    def reset(self) -> None:
+        with self._lock:
+            self.history.clear()
 
     def _trim(self) -> None:
         if len(self.history) > MAX_HISTORY_TURNS * 2:
