@@ -37,6 +37,7 @@ struct FgWifiTotals {
     uint32_t beacons, tx_submitted, tx_busy, tx_no_ack, rx_delivered, rx_queue_full, tx_slots;
     uint32_t assoc_fail, eapol_m1, eapol_ok, eapol_fail, peer_disconnect, kickout, key_install_fail;
     uint32_t keepalive_capability, keepalive_submissions, keepalive_interval;
+    uint32_t link_sample;
 };
 struct FgWlanHandoff {
     uint32_t ready, stage;

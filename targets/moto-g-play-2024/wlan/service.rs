@@ -29,6 +29,7 @@ extern "C" {
     fn fg_driver_leave_step() -> i32;
     fn fg_driver_mac(mac: *mut u8);
     fn fg_radio_stage(stage: u32);
+    fn fg_wifi_signal(channel: u32, rssi: i32);
     fn ipc_try_receive(slot: u32, message: *mut Message) -> u32;
     fn open_sockets_poll(base: *mut u8, online: u32);
     fn station_net_begin_join(mac: *const u8) -> i32;
@@ -195,8 +196,26 @@ struct Radio {
 }
 
 impl Radio {
+    // Preserve the last measured signal for the active radio if a later scan
+    // omits it. Publish exactly the same sample to Settings and USB.
+    fn publish_signal(&self) -> (u8, i8) {
+        let sample = if self.connected == 0 {
+            (0, 0)
+        } else {
+            let ap = unsafe { &mut *addr_of_mut!(SELECTED) };
+            let results = unsafe { &*addr_of_mut!(RESULTS) };
+            if let Some(row) = results.aps[..results.ap_count].iter().find(|row| row.bssid == ap.bssid && row.rssi < 0) {
+                ap.rssi = row.rssi;
+            }
+            (ap.channel, ap.rssi)
+        };
+        unsafe { fg_wifi_signal(u32::from(sample.0), i32::from(sample.1)); }
+        sample
+    }
+
     fn close_link(&mut self) {
         self.connected = 0;
+        self.publish_signal();
         self.key = None;
         self.draining = true;
         unsafe {
@@ -303,7 +322,10 @@ impl Radio {
                 if !self.draining {
                     let status = unsafe { fg_driver_scan((!started) as i32) };
                     started = true;
-                    if status == 1 { return self.finish(Message::result(1)); }
+                    if status == 1 {
+                        self.publish_signal();
+                        return self.finish(Message::result(1));
+                    }
                     if status < 0 { return self.finish(Message::error(OFFLINE)); }
                     if !scanning && unsafe { fg_driver_scan_started() } != 0 {
                         scanning = true;
@@ -382,6 +404,7 @@ impl Radio {
                         if status == 1 {
                             self.connected = profile.id;
                             self.key = Some(profile.key);
+                            self.publish_signal();
                             unsafe { fg_wifi_event(7, 0); fg_radio_stage(6); }
                             let mut reply = Message::result(self.connected);
                             reply.data[0] = if profile.ap.open { 0 } else { 2 };
@@ -431,13 +454,9 @@ impl Radio {
             }
             (GET, PROFILE) => {
                 let mut r = Message::result(self.connected).with_arg(self.enabled as u32 | PROFILE_SWITCH);
-                if self.connected != 0 {
-                    let ap = unsafe { &*addr_of_mut!(SELECTED) };
-                    let results = unsafe { &*addr_of_mut!(RESULTS) };
-                    r.data[0] = ap.channel;
-                    r.data[1] = results.aps[..results.ap_count].iter().find(|p| p.bssid == ap.bssid)
-                        .map_or(ap.rssi, |p| p.rssi) as u8;
-                }
+                let (channel, rssi) = self.publish_signal();
+                r.data[0] = channel;
+                r.data[1] = rssi as u8;
                 r.data[2] = (self.recovery.is_some() || matches!(&self.job, Some(Job { op: Operation::Join { purpose: Purpose::Recover(_), .. }, .. }))) as u8;
                 r.data[3] = self.available as u8;
                 let (mut rekeys, mut reason) = (0, 0);

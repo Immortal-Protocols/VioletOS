@@ -71,6 +71,12 @@ void fg_wifi_event(unsigned code, unsigned detail)
     s->wifi_head = head + 1;
 }
 
+void fg_wifi_signal(uint32_t channel, int32_t rssi)
+{
+    uint32_t magnitude = rssi < 0 && rssi >= -128 ? (uint32_t)-rssi : 0;
+    fg_wifi_totals(handoff)->link_sample = (magnitude << 8) | channel;
+}
+
 void fg_wifi_counts(uint32_t *rekeys, uint32_t *reason)
 {
     volatile struct FgWlanHandoff *s = handoff;

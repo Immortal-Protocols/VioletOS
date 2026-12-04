@@ -697,6 +697,9 @@ static unsigned fg_wifi_health(unsigned char *dst, unsigned cap) {
     p = fg_append_kv(dst, p, cap, "wifi_peer_disconnect ", totals->peer_disconnect);
     p = fg_append_kv(dst, p, cap, "wifi_kickout ", totals->kickout);
     p = fg_append_kv(dst, p, cap, "wifi_key_install_fail ", totals->key_install_fail);
+    unsigned link_sample = totals->link_sample;
+    p = fg_append_kv(dst, p, cap, "wifi_channel ", link_sample & 255);
+    p = fg_append_kv(dst, p, cap, "wifi_signal_dbm_magnitude ", (link_sample >> 8) & 255);
     p = fg_append_kv(dst, p, cap, "wifi_keepalive_capability ", totals->keepalive_capability);
     p = fg_append_kv(dst, p, cap, "wifi_keepalive_submissions ", totals->keepalive_submissions);
     p = fg_append_kv(dst, p, cap, "wifi_keepalive_interval ", totals->keepalive_interval);

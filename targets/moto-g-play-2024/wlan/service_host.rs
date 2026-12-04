@@ -17,6 +17,7 @@ mod hardware {
         pub stopped: bool,
         pub attempts: Vec<u8>,
         pub stage: u32,
+        pub signal: (u32, i32),
         pub now: u32,
     }
     thread_local! { static HW: RefCell<Fake> = RefCell::new(Fake::default()); }
@@ -71,6 +72,10 @@ mod hardware {
     #[no_mangle]
     extern "C" fn fg_radio_stage(stage: u32) {
         with(|h| h.stage = stage);
+    }
+    #[no_mangle]
+    extern "C" fn fg_wifi_signal(channel: u32, rssi: i32) {
+        with(|h| h.signal = (channel, rssi));
     }
     #[no_mangle]
     extern "C" fn fg_wifi_counts(_: *mut u32, _: *mut u32) {}
@@ -318,4 +323,30 @@ fn user_disconnect_cancels_a_deferred_rollback_after_target_failure() {
     complete(&mut r, 10_000);
     assert_eq!(r.connected, 0);
     hardware::with(|h| assert_eq!(h.attempts, [1, 2]));
+}
+
+#[test]
+fn usb_and_profile_share_the_last_connected_signal_until_disconnect() {
+    let _lock = SERIAL.lock().unwrap();
+    let a = AccessPoint {
+        rssi: -63,
+        ..ap(1, 1, 6)
+    };
+    let mut r = radio(&[a]);
+    let token = join(&mut r, a);
+    complete(&mut r, 1);
+    assert_eq!(r.dispatch(&token).op, OK);
+    hardware::with(|h| assert_eq!(h.signal, (6, -63)));
+    unsafe {
+        (*addr_of_mut!(RESULTS)).aps[0].rssi = -51;
+    }
+    let profile = r.dispatch(&Message::new(GET, PROFILE, 0));
+    assert_eq!((profile.data[0], profile.data[1] as i8), (6, -51));
+    unsafe {
+        (*addr_of_mut!(RESULTS)).clear();
+    }
+    assert_eq!(r.publish_signal(), (6, -51));
+    hardware::with(|h| assert_eq!(h.signal, (6, -51)));
+    r.dispatch(&Message::new(EXECUTE, PROFILE, 0));
+    hardware::with(|h| assert_eq!(h.signal, (0, 0)));
 }
