@@ -2089,7 +2089,7 @@ static void fogona_map_devices(void) {
       seL4_CPtr copy = next_slot++;
       check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
                             seL4_CapInitThreadCNode, d.frame, SEL4_DEPTH, seL4_AllRights));
-      check(seL4_ARM_Page_Map(copy, procs[RADIO].task.pd, 0x0b100000u, seL4_AllRights, ram_attrs));
+      check(seL4_ARM_Page_Map(copy, procs[RADIO].task.pd, FG_RADIO_AUDIO_CONTROL_VA, seL4_AllRights, ram_attrs));
     }
 #endif
     for (unsigned k = 0; k < d.pieces; k++) {
@@ -2164,7 +2164,7 @@ static void fogona_open_memory(struct task *t) {
   /* Radio owns ADSP SMEM GLINK and publishes live SNS accel samples here. */
   seL4_CPtr accel_page = create(ram, seL4_ARM_SmallPageObject);
   if (procs[RADIO].task.pd)
-    map_shared(accel_page, &procs[RADIO].task, 0x0b101000u, seL4_AllRights);
+    map_shared(accel_page, &procs[RADIO].task, FG_RADIO_ACCEL_SAMPLE_VA, seL4_AllRights);
   map_shared(accel_page, &procs[POWER].task, 0x0901a000u, seL4_CanRead);
   map_shared(accel_page, &bootstrap, 0x0e00d000u, seL4_CanRead);
   fg_accel_sample = (volatile const unsigned *)0x0e00d000u;

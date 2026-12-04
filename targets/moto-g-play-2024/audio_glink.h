@@ -160,6 +160,6 @@ struct FgAccelSample {
     volatile uint32_t qrtr_svcs[16];
 };
 #ifdef FOGONA_AUDIO_RUNTIME
-#define FG_ACCEL_SAMPLE ((struct FgAccelSample *)(uintptr_t)0x0b101000u)
+#define FG_ACCEL_SAMPLE ((struct FgAccelSample *)(uintptr_t)FG_RADIO_ACCEL_SAMPLE_VA)
 #endif
 #endif
