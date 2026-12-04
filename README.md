@@ -314,6 +314,7 @@ The handset image and handset tests need the factory files and run locally. The 
 
 ## Design documents
 
+- [Free, metered Chariot app backends](docs/chariot-app-backends-rfc.md) proposes one function, database and file store per publisher and estimates monthly costs at three scales.
 - [Open app model RFC](docs/open-app-model-rfc.md), with its implementation status.
 - [Cellular relay plan](docs/cellular-relay-plan.md) for Phone Internet.
 - [Cellular](docs/cellular.md), [Biometrics](docs/biometrics.md) and [GPU, video and the display engine](docs/gpu-video.md): what the device has, what VioletOS drives of it, and why the rest is not done.
