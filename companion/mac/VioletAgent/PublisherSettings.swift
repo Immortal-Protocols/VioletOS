@@ -1,6 +1,38 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+struct ChariotStatusRow: View {
+    @ObservedObject var model: AgentModel
+    var title = "Chariot"
+    @State private var result: (connection: UUID, status: String)?
+
+    private func status(for connection: UUID?) -> String {
+        guard model.online else { return "Phone offline" }
+        guard let connection else { return "No Chariot key reported" }
+        return result?.connection == connection ? result?.status ?? "Checking…" : "Checking…"
+    }
+
+    var body: some View {
+        let connection = model.publisherConnectionID
+        LabeledContent(title, value: status(for: connection))
+            .task(id: connection) {
+                result = nil
+                guard let connection, !Task.isCancelled else { return }
+                let status: String
+                do {
+                    _ = try await model.publisher.usage()
+                    status = "Authenticated"
+                } catch let error as PublisherFailure where error.authorizationDenied {
+                    status = "Authorization denied"
+                } catch {
+                    status = "Couldn’t verify"
+                }
+                guard !Task.isCancelled else { return }
+                result = (connection, status)
+            }
+    }
+}
+
 struct PublisherSettings: View {
     @EnvironmentObject var model: AgentModel
     @State private var retire = false

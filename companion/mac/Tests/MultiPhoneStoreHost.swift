@@ -5,6 +5,15 @@ enum MultiPhoneStoreHost {
     static func main() throws {
         let alice = String(repeating: "a", count: 64)
         let bob = String(repeating: "b", count: 64)
+        var fresh = Saved(seed: alice, phones: [])
+        let first = fresh.paired(PairedPhone(key: alice, name: "Moto", relay: "local"))
+        precondition(first.isPrimary == true && !first.discreet)
+        let second = fresh.paired(PairedPhone(key: bob, name: "QEMU", relay: "local"))
+        precondition(second.isPrimary == false && second.discreet)
+        fresh.phones[0].isPrimary = false
+        fresh.phones[0].discreetOnMac = true
+        let repairedFirst = fresh.paired(PairedPhone(key: alice, name: "Moto", relay: "new"))
+        precondition(repairedFirst.isPrimary == false && repairedFirst.discreet)
         let legacy: [String: Any] = ["seed": alice, "phones": [["key": alice, "name": "Moto", "relay": "old"]],
                                      "name": "Iris", "voice": "blue", "backend": "bro"]
         var saved = try JSONDecoder().decode(Saved.self, from: JSONSerialization.data(withJSONObject: legacy))
