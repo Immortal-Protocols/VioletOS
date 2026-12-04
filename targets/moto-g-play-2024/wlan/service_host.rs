@@ -98,6 +98,57 @@ fn ap(id: u8, name: u8, channel: u8) -> AccessPoint {
         ..AccessPoint::default()
     }
 }
+
+#[test]
+fn full_scan_admits_the_observed_active_radio_and_keeps_switch_targets() {
+    for open in [false, true] {
+        let mut results = Results::default();
+        let active = AccessPoint { open, rssi: -90, ..ap(1, 11, 6) };
+        let pin = Some(active.bssid);
+        // Other radios sharing the name fill the entire table before the active one.
+        for id in 2..66 {
+            let neighbor = AccessPoint { open, rssi: if id == 9 { -75 } else { -55 }, ..ap(id, 11, 36) };
+            results.record(neighbor, pin);
+        }
+        assert_eq!(results.ap_count, 64);
+        assert!(!results.aps.iter().any(|p| p.bssid == active.bssid));
+        results.record(active, pin);
+        assert!(results.aps.iter().any(|p| p.bssid == active.bssid));
+        assert!(!results.aps.iter().any(|p| p.bssid == ap(9, 11, 36).bssid));
+        assert!(select(&results, &[], active.profile_id()).is_some());
+
+        let other = AccessPoint { rssi: -30, ..ap(66, 12, 36) };
+        results.record(other, pin);
+        assert!(results.aps.iter().any(|p| p.bssid == active.bssid));
+        assert!(select(&results, &[], other.profile_id()).is_some());
+        assert_eq!(results.ap_count, 64);
+
+        // Later observations still update the active row's signal and eligibility.
+        let unsupported = AccessPoint { channel: 169, rssi: -86, ..active };
+        results.record(unsupported, pin);
+        assert!(results.aps.iter().any(|p| p.bssid == active.bssid && p.rssi == -86));
+        assert!(select(&results, &[], active.profile_id()).is_none());
+    }
+}
+
+#[test]
+fn disconnected_scan_ranks_all_radios_and_g_pure_keeps_its_ssid_preference() {
+    use scan::passive_scan::ScanResults;
+    let weak = AccessPoint { rssi: -90, ..ap(1, 11, 6) };
+    let known = AccessPoint { rssi: -80, ..ap(2, 11, 6) };
+    let strong = AccessPoint { rssi: -30, ..ap(3, 12, 36) };
+    let mut results = ScanResults::<2>::default();
+    for entry in [weak, known, strong] { results.record(entry, None); }
+    assert!(!results.aps.iter().any(|p| p.bssid == weak.bssid));
+    assert!(results.aps.iter().any(|p| p.bssid == strong.bssid));
+
+    results.clear();
+    results.preferred_ssid = weak.ssid;
+    results.preferred_len = weak.ssid_len;
+    for entry in [weak, strong, known] { results.record(entry, None); }
+    assert!(results.aps.iter().all(|p| p.ssid == weak.ssid));
+}
+
 fn radio(aps: &[AccessPoint]) -> Radio {
     hardware::with(|h| {
         *h = hardware::Fake {
@@ -367,7 +418,7 @@ fn completed_scan_count_uses_the_current_access_point_table() {
     let _r = radio(&[ap(1, 1, 6), ap(2, 1, 36)]);
     unsafe {
         assert_eq!(fg_station_scan_result_count(), 2);
-        fg_station_clear(0);
+        fg_station_clear();
         assert_eq!(fg_station_scan_result_count(), 0);
     }
 }

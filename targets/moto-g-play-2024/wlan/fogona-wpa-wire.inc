@@ -15,7 +15,7 @@ static unsigned secret_ready;
 static uint8_t station_secret[STATION_PMK_BYTES+STATION_ENTROPY_BYTES];
 static unsigned secret_n, secret_ready, entropy_pos;
 #endif
-static unsigned supplicant_state, key_head, key_tail, key_installed, peer_authorized;
+static unsigned supplicant_state, key_head, key_tail, key_installed;
 static unsigned station_rx_producer=HTT_RX_COUNT-1, station_tx_in_use;
 static unsigned station_tx_base; /* 16-slot window in the 1056-entry HTT bank */
 static uint8_t driver_key[4][120];

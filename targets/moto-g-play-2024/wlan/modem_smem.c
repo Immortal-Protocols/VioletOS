@@ -1887,7 +1887,7 @@ void fogona_modem_glink(void (*log_value)(const char *, unsigned long))
 #ifdef FOGONA_RADIO
 extern void fg_radio_log(const char *, unsigned long);
 extern void delay_ms(unsigned);
-extern void fg_station_clear(unsigned);
+extern void fg_station_clear(void);
 extern unsigned fg_station_pick(uint8_t *, unsigned *, uint8_t *);
 extern void station_wpa_close(void);
 
@@ -1988,7 +1988,7 @@ int fg_driver_scan(int start)
     if (!discovery.running || wlfw_stage == WLFW_FAILED) return -1;
     if (start) wlan_scan_requested = 1;
     if (start && (station_scan_done || wlan_scan_failed) && (station_stage == JOIN_IDLE || station_stage == JOIN_ASSOCIATED)) {
-        fg_station_clear(station_stage == JOIN_ASSOCIATED);
+        fg_station_clear();
         wmi_aps = wmi_beacons = station_scan_done = wlan_scan_failed = 0;
         wmi_scan_id = 0xa000u | ((wmi_scan_id + 1) & 0xfffu);
         wmi_scan_stage = wlan_vdev_created ? 3 : 1;

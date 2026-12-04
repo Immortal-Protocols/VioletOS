@@ -49,9 +49,9 @@ extern "C" {
 // The Radio process serves IPC and invokes the firmware driver on one thread.
 // Only the callbacks below borrow mutable scan state.
 #[no_mangle]
-unsafe extern "C" fn fogona_station_beacon(data: *const u8, count: usize, rssi: i32) {
+unsafe extern "C" fn fogona_station_beacon(data: *const u8, count: usize, rssi: i32, active: *const [u8; 6]) {
     if (36..=768).contains(&count) {
-        (*addr_of_mut!(RESULTS)).frame_with_signal(slice::from_raw_parts(data, count), rssi as i8);
+        (*addr_of_mut!(RESULTS)).frame_with_signal(slice::from_raw_parts(data, count), rssi as i8, active.as_ref().copied());
     }
 }
 
@@ -62,18 +62,13 @@ unsafe extern "C" fn fg_station_scan_result_count() -> u8 {
 }
 
 #[no_mangle]
-unsafe extern "C" fn fg_station_clear(connected: u32) {
+unsafe extern "C" fn fg_station_clear() {
     let results = &mut *addr_of_mut!(RESULTS);
     PREVIOUS_COUNT = results.ap_count;
     for (slot, ap) in (*addr_of_mut!(PREVIOUS)).iter_mut().zip(&results.aps[..results.ap_count]) {
         *slot = scan::ScanIdentity::from_ap(ap);
     }
     results.clear();
-    if connected != 0 {
-        let ap = &*addr_of_mut!(SELECTED);
-        results.preferred_ssid = ap.ssid;
-        results.preferred_len = ap.ssid_len;
-    }
 }
 
 #[no_mangle]

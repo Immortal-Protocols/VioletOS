@@ -307,10 +307,10 @@ impl<const N: usize> ScanResults<N> {
         self.channels = 0;
     }
     pub fn frame(&mut self, frame: &[u8]) {
-        self.frame_with_signal(frame, 0);
+        self.frame_with_signal(frame, 0, None);
     }
 
-    pub fn frame_with_signal(&mut self, frame: &[u8], rssi: i8) {
+    pub fn frame_with_signal(&mut self, frame: &[u8], rssi: i8, active_bssid: Option<[u8; 6]>) {
         if frame.len() < 36 || !matches!(frame[0], 0x80 | 0x50) || frame[1] & 3 != 0 {
             return;
         }
@@ -403,6 +403,12 @@ impl<const N: usize> ScanResults<N> {
         if ap.bssid == [0; 6] || ap.bssid[0] & 1 != 0 {
             return;
         }
+        self.record(ap, active_bssid);
+    }
+
+    /// Store the latest parsed observation. A connected scan keeps the actual
+    /// active radio when observed, even if it arrives after the table filled.
+    pub fn record(&mut self, ap: AccessPoint, active_bssid: Option<[u8; 6]>) {
         if let Some(old) = self.aps[..self.ap_count]
             .iter_mut()
             .find(|p| p.bssid == ap.bssid)
@@ -423,12 +429,15 @@ impl<const N: usize> ScanResults<N> {
             }) {
                 *other = ap;
             }
-        } else if rssi < 0 {
+        } else if ap.rssi < 0 || active_bssid == Some(ap.bssid) {
             if let Some(weak) = self.aps.iter_mut()
+                .filter(|p| Some(p.bssid) != active_bssid)
                 .filter(|p| self.preferred_len == 0 || p.ssid[..p.ssid_len] != self.preferred_ssid[..self.preferred_len])
                 .min_by_key(|p| if p.rssi == 0 { i8::MIN } else { p.rssi })
             {
-                if weak.rssi == 0 || rssi > weak.rssi { *weak = ap; }
+                if active_bssid == Some(ap.bssid) || weak.rssi == 0 || ap.rssi > weak.rssi {
+                    *weak = ap;
+                }
             }
         }
     }

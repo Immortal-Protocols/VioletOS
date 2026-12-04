@@ -1,6 +1,6 @@
 /* Fogona station management over the WLAN firmware's WMI transport. */
 #ifdef FOGONA_RADIO
-extern void fogona_station_beacon(const uint8_t *, unsigned long, int);
+extern void fogona_station_beacon(const uint8_t *, unsigned long, int, const uint8_t (*)[6]);
 #else
 extern void fogona_station_beacon(const uint8_t *, unsigned long);
 #endif
@@ -19,6 +19,9 @@ enum JoinStage {
 };
 
 static enum JoinStage station_stage;
+#ifdef FOGONA_WPA
+static unsigned peer_authorized;
+#endif
 static unsigned station_scan_done, station_freq, station_aid, station_caps, station_tries, station_descriptor;
 static unsigned station_ssid_len;
 static unsigned long station_due;
@@ -127,7 +130,8 @@ static void station_accept_management(const uint8_t *f, unsigned count, int rssi
         if (station_ssid_len && station_stage==JOIN_IDLE) {
 #endif
 #ifdef FOGONA_RADIO
-            fogona_station_beacon(f, count, rssi);
+            fogona_station_beacon(f, count, rssi,
+                station_stage == JOIN_ASSOCIATED && peer_authorized ? &station_bssid : 0);
 #else
             (void)rssi;
             fogona_station_beacon(f,count);
