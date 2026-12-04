@@ -1004,8 +1004,16 @@ final class AgentModel: ObservableObject {
     }
 
     private func startBuild(_ task: Int, _ request: String) {
-        guard phone != nil, building == nil else {
-            return agent.buildDone(task, status: "failed", result: "This phone already has a build or is unpaired.")
+        guard phone != nil else {
+            return agent.buildDone(task, status: "failed", result: "This phone is unpaired.")
+        }
+        // A repeated start for the running task is a duplicate event; ignore it.
+        // A different task must not be folded into the running build.
+        if let active = building {
+            if active.task != task {
+                agent.buildDone(task, status: "failed", result: "Build task \(active.task) is already running.")
+            }
+            return
         }
         idleBuilder?.cancel()
         builderReply = ""
