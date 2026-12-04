@@ -317,15 +317,8 @@ static err_t on_received(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t e
   // Not while the peer keeps to the window. lwIP offers the bytes again.
   if (used > RX || p->tot_len > RX - used) return ERR_MEM;
   unsigned char *r = rx_ring(i);
-  for (struct pbuf *b = p; b; b = b->next) {
-    if (!b->len) continue;
-    const unsigned char *src = b->payload;
-    unsigned at = in % RX, first = b->len;
-    if (first > RX - at) first = RX - at;
-    memcpy(r + at, src, first);
-    if (first < b->len) memcpy(r, src + first, b->len - first);
-    in += b->len;
-  }
+  for (struct pbuf *b = p; b; b = b->next)
+    for (unsigned k = 0; k < b->len; k++) r[(in++) % RX] = ((unsigned char *)b->payload)[k];
   s[i].owed += p->tot_len;
   if (s[i].phase == P_UP) {
     barrier();
