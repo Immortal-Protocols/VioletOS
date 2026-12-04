@@ -196,6 +196,37 @@ fn failed_switch_tries_an_alternate_and_returns_original_error_after_rollback() 
     hardware::with(|h| assert_eq!(h.attempts, [1, 2, 3, 1]));
 }
 #[test]
+fn rollback_recovers_the_old_network_on_another_ap_after_returning_the_target_error() {
+    let _lock = SERIAL.lock().unwrap();
+    let old = ap(1, 1, 36);
+    let other_radio = ap(2, 1, 6);
+    let target = ap(3, 2, 36);
+    let mut r = radio(&[old, other_radio, target]);
+    let first = join(&mut r, old);
+    complete(&mut r, 1);
+    assert_eq!(r.dispatch(&first).value, old.profile_id());
+
+    let ticket = join(&mut r, target);
+    advance(&mut r, 4);
+    hardware::with(|h| h.link = -3);
+    advance(&mut r, 5); // The requested profile refuses authentication.
+    advance(&mut r, 6);
+    hardware::with(|h| h.link = -1);
+    advance(&mut r, 7); // The previously connected AP is unavailable.
+    let reply = r.dispatch(&ticket);
+    assert_eq!((reply.op, reply.value), (OFFLINE, JOIN_AUTH));
+    assert_eq!(r.dispatch(&Message::new(GET, PROFILE, 0)).data[2], 1);
+    hardware::with(|h| assert_eq!(h.attempts, [1, 3, 1]));
+
+    // Only a different AP on the same saved network receives the recovery join.
+    advance(&mut r, 2_006);
+    hardware::with(|h| assert_eq!(h.attempts, [1, 3, 1]));
+    complete(&mut r, 2_007);
+    assert_eq!(r.dispatch(&Message::new(GET, PROFILE, 0)).value, old.profile_id());
+    hardware::with(|h| assert_eq!(h.attempts, [1, 3, 1, 2]));
+}
+
+#[test]
 fn dhcp_timeout_and_status_read_while_acquiring() {
     let _lock = SERIAL.lock().unwrap();
     let a = ap(1, 1, 6);

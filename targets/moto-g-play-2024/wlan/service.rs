@@ -280,6 +280,12 @@ impl Radio {
         })
     }
 
+    fn retry_recovery(&mut self, mut profile: Profile, attempt: usize, now: u32) {
+        let results = unsafe { &*addr_of_mut!(RESULTS) };
+        if let Some(ap) = scan::relink_candidate(results, &profile.ap) { profile.ap = ap; }
+        self.recovery = Some((profile, attempt, now));
+    }
+
     fn failed_attempt(&mut self, mut profile: Profile, purpose: Purpose, code: u32, now: u32) {
         self.close_link();
         let error = join_error(OFFLINE, code);
@@ -297,10 +303,15 @@ impl Radio {
                     self.schedule(Operation::Join { profile, purpose: Purpose::Rollback(error), phase: Phase::Drain }, now);
                 } else { self.finish(error); }
             }
-            Purpose::Rollback(original) => self.finish(original),
+            Purpose::Rollback(original) => {
+                // The saved AP may have moved or stopped answering during the switch.
+                // Return the target's error now and give its old network the remaining
+                // two ordinary recovery attempts. An explicit leave still cancels them.
+                if code != JOIN_AUTH { self.retry_recovery(profile, 1, now); }
+                self.finish(original);
+            }
             Purpose::Recover(n) if n < 2 && code != JOIN_AUTH => {
-                if let Some(ap) = scan::relink_candidate(results, &profile.ap) { profile.ap = ap; }
-                self.recovery = Some((profile, n + 1, now));
+                self.retry_recovery(profile, n + 1, now);
             }
             Purpose::Recover(_) => {}
         }
