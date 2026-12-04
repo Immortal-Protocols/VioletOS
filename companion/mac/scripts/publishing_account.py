@@ -37,8 +37,3 @@ def publishing_account(run=subprocess.run, gh=None):
 if __name__ == "__main__":
     import json
     print(json.dumps(publishing_account()))
-
-
-if __name__ == "__main__":
-    import json
-    print(json.dumps(publishing_account()))

@@ -507,23 +507,36 @@ struct AgentModelStatusView: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            if model.downloadingVoiceModels || model.voiceStarting {
-                ProgressView().controlSize(.mini)
-            }
-            Text(status)
-            if model.backendKind == .local || !model.voiceReady {
-                Button("Details") { details.toggle() }
-                    .buttonStyle(.borderless)
-                    .foregroundStyle(TileWall.ink)
-                    .sheet(isPresented: $details) {
-                        AgentModalPanel(title: "Local models") {
-                            AgentModelDetailsView(model: model)
-                        }
-                    }
+            if let error = model.inklingStartupError, !model.downloadingVoiceModels {
+                Label(error, systemImage: "exclamationmark.circle.fill")
+                    .foregroundStyle(.red)
+                if model.voiceCanStart {
+                    Button("Retry startup", action: model.startVoiceModels)
+                        .buttonStyle(.borderless)
+                }
+            } else {
+                modelStatus
             }
         }
         .font(.caption)
         .foregroundStyle(.secondary)
+    }
+
+    @ViewBuilder private var modelStatus: some View {
+        if model.downloadingVoiceModels || model.voiceStarting {
+            ProgressView().controlSize(.mini)
+        }
+        Text(status)
+        if model.backendKind == .local || !model.voiceReady {
+            Button("Details") { details.toggle() }
+                .buttonStyle(.borderless)
+                .foregroundStyle(TileWall.ink)
+                .sheet(isPresented: $details) {
+                    AgentModalPanel(title: "Local models") {
+                        AgentModelDetailsView(model: model)
+                    }
+                }
+        }
     }
 
     private var status: String {

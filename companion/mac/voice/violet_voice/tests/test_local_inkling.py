@@ -4,9 +4,14 @@ from __future__ import annotations
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from violet_voice.local_inkling import _StreamSanitizer, needs_tools, sanitize_inkling_text
+from violet_voice.codex_conductor import CodexConductor, Session
+from violet_voice.conductor import VioletConductor
+from violet_voice.local_inkling import (
+    InklingUnavailable, LocalInklingChat, _ChatRoute, _StreamSanitizer, needs_tools, sanitize_inkling_text,
+)
 
 
 class TestLocalInklingSanitizer(unittest.TestCase):
@@ -69,6 +74,98 @@ class TestLocalInklingSanitizer(unittest.TestCase):
         self.assertTrue(
             needs_tools("Yes, go ahead.", [{"role": "assistant", "content": "Are you sure you want to remove counter?"}])
         )
+
+
+class TestLocalChatAvailability(unittest.TestCase):
+    def test_startup_requires_a_chat_response(self):
+        chat = LocalInklingChat(lambda: "", log=Mock())
+        with patch("violet_voice.local_inkling._chat_completion", side_effect=ConnectionRefusedError):
+            with self.assertRaises(InklingUnavailable):
+                chat.start()
+        self.assertFalse(chat.ready.is_set())
+
+        with patch("violet_voice.local_inkling._chat_completion",
+                   return_value={"choices": [{"message": {"content": "ok"}}]}):
+            chat.start()
+        self.assertTrue(chat.ready.is_set())
+
+        with patch("violet_voice.local_inkling._chat_completion", return_value={}):
+            with self.assertRaises(InklingUnavailable):
+                chat.start()
+        self.assertFalse(chat.ready.is_set())
+
+    def test_only_the_reply_is_spoken_with_a_chat_route(self):
+        spoken = []
+        route = _ChatRoute(spoken.append)
+        for piece in ("Ro", "ute: ch", "at", "\n", "Hello"):
+            route.feed(piece)
+        route.finish()
+        self.assertEqual(route.route, "chat")
+        self.assertEqual("".join(spoken), "Hello")
+
+    def test_a_codex_route_speaks_nothing(self):
+        spoken = []
+        route = _ChatRoute(spoken.append)
+        for piece in ("Route:", " codex", "\n", "Do not speak this."):
+            route.feed(piece)
+        route.finish()
+        self.assertEqual(route.route, "codex")
+        self.assertEqual(spoken, [])
+
+    def test_empty_reply_retries_locally_with_more_tokens(self):
+        spoken, limits = [], []
+        chat = LocalInklingChat(lambda: "")
+        chat.ready.set()
+
+        def stream(_port, payload, on_piece, _cancelled, **_kwargs):
+            limits.append(payload["max_tokens"])
+            response = "Route: chat" if len(limits) == 1 else "Route: chat\nHere is a joke."
+            on_piece(response)
+            return response, []
+
+        with patch("violet_voice.local_inkling._chat_stream", side_effect=stream):
+            reply = chat.turn("Tell me a joke.", spoken.append, lambda: False)
+        self.assertEqual(limits, [256, 512])
+        self.assertEqual(reply, "Here is a joke.")
+        self.assertEqual(spoken, ["Here is a joke."])
+        self.assertEqual(len(chat.history), 2)
+
+    def test_empty_retry_shows_an_error_without_calling_codex(self):
+        conductor = VioletConductor(phone=Mock(), bus=Mock(), speaker=None,
+                                   transcripts=Mock(), client_factory=Mock())
+        session = Session("conversation")
+        conductor.sessions["conversation"] = session
+        conductor.local = LocalInklingChat(lambda: "")
+        conductor.local.ready.set()
+
+        with patch.object(CodexConductor, "_submit") as cloud_submit, \
+             patch("violet_voice.local_inkling._chat_stream", return_value=("", [])) as stream:
+            conductor._submit(session, "Tell me a joke.")
+            self.assertEqual(stream.call_count, 2)
+            cloud_submit.assert_not_called()
+        self.assertEqual(conductor.local.history, [])
+        conductor.bus.emit.assert_any_call("assistant_turn", id=session.rid,
+                                            text="Inkling couldn’t finish that reply. Please try again.",
+                                            interrupted=False)
+
+    def test_inkling_connection_failure_does_not_submit_to_codex(self):
+        conductor = VioletConductor(phone=Mock(), bus=Mock(), speaker=None,
+                                   transcripts=Mock(), client_factory=Mock())
+        session = Session("conversation")
+        conductor.sessions["conversation"] = session
+        chat = LocalInklingChat(lambda: "")
+        conductor.local = chat
+
+        with patch.object(CodexConductor, "_submit") as cloud_submit:
+            conductor._submit(session, "Hello")
+            conductor.bus.emit.assert_called_with("inkling_unavailable")
+
+            chat.ready.set()
+            with patch("violet_voice.local_inkling._chat_stream", side_effect=ConnectionRefusedError):
+                conductor._submit(session, "Hello again")
+            conductor.bus.emit.assert_called_with("inkling_unavailable")
+            self.assertFalse(chat.ready.is_set())
+            cloud_submit.assert_not_called()
 
 
 if __name__ == "__main__":
