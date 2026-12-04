@@ -207,6 +207,32 @@ fn check(c: &mut Canvas, cx: f32, cy: f32, ink: Color) {
     c.line(cx - 4.0, cy + 10.0, cx + 16.0, cy - 12.0, 6.0, ink);
 }
 
+/// A failed switch keeps its request pending while Radio restores the previous connection.
+pub(super) fn status_card(v: &View, joining: Option<&Network>) -> (String, String, bool) {
+    if v.state.link == "reconnecting" && !matches!(v.busy, Some("scanning" | "leaving")) {
+        ("Reconnecting…".to_string(), String::new(), false)
+    } else if let Some(n) = joining {
+        ("Connecting…".to_string(), n.name(), true)
+    } else if v.busy == Some("joining") {
+        ("Connecting…".to_string(), "Saved network".to_string(), true)
+    } else if v.busy == Some("scanning") {
+        ("Scanning…".to_string(), v.connected_name.clone(), v.state.connected != 0)
+    } else if v.busy == Some("leaving") {
+        ("Disconnecting…".to_string(), v.connected_name.clone(), true)
+    } else if v.state.link == "unavailable" {
+        ("Wi-Fi unavailable".to_string(), String::new(), false)
+    } else if v.state.link == "off" {
+        ("Wi-Fi off".to_string(), String::new(), false)
+    } else if v.hosting {
+        ("Phone Internet is on".to_string(), "Choose a network to use Wi-Fi instead".to_string(), true)
+    } else if v.state.connected != 0 {
+        let n = if v.connected_name.is_empty() { "Online".to_string() } else { v.connected_name.clone() };
+        ("Connected".to_string(), v.message.map_or(n, String::from), true)
+    } else {
+        ("Not connected".to_string(), v.message.unwrap_or("Choose a network below").to_string(), false)
+    }
+}
+
 fn list(c: &mut Canvas, f: &Fonts, v: &View) {
     let (name, sub) = (f.medium(34.0), f.regular(25.0));
     // The rows first; the header and footer are drawn over whatever scrolled past.
@@ -222,7 +248,7 @@ fn list(c: &mut Canvas, f: &Fonts, v: &View) {
         let bg = if pressed { ROW_PRESSED } else { PANEL };
         swiss_slab(c, r, 22.0, bg);
         let here = v.state.is_joined(n);
-        let joining = v.joining == Some(n.id);
+        let joining = v.joining == Some(n.id) && v.state.link != "reconnecting";
         let supported = n.security != Security::Other;
         signal(c, 96.0, (r.y0 + 70) as f32, 0.9, if n.id == 0 { 0 } else { n.bars() }, if here { ACCENT } else if supported && n.id != 0 { INK } else { MUTED }, mix(MUTED, bg, 0.5));
         if n.security != Security::Open {
@@ -277,28 +303,7 @@ fn list(c: &mut Canvas, f: &Fonts, v: &View) {
     swiss_slab(c, CARD, 24.0, PANEL);
     let (title, line) = (f.bold(34.0), f.medium(26.0));
     let joining = v.joining.or(v.state.target).and_then(|id| v.nets.iter().find(|n| n.id == id));
-    let (head, detail, on) = if let Some(n) = joining {
-        ("Connecting…".to_string(), n.name(), true)
-    } else if v.busy == Some("joining") {
-        ("Connecting…".to_string(), "Saved network".to_string(), true)
-    } else if v.busy == Some("scanning") {
-        ("Scanning…".to_string(), v.connected_name.clone(), v.state.connected != 0)
-    } else if v.busy == Some("leaving") {
-        ("Disconnecting…".to_string(), v.connected_name.clone(), true)
-    } else if v.state.link == "reconnecting" {
-        ("Reconnecting…".to_string(), String::new(), false)
-    } else if v.state.link == "unavailable" {
-        ("Wi-Fi unavailable".to_string(), String::new(), false)
-    } else if v.state.link == "off" {
-        ("Wi-Fi off".to_string(), String::new(), false)
-    } else if v.hosting {
-        ("Phone Internet is on".to_string(), "Choose a network to use Wi-Fi instead".to_string(), true)
-    } else if v.state.connected != 0 {
-        let n = if v.connected_name.is_empty() { "Online".to_string() } else { v.connected_name.clone() };
-        ("Connected".to_string(), v.message.map_or(n, String::from), true)
-    } else {
-        ("Not connected".to_string(), v.message.unwrap_or("Choose a network below").to_string(), false)
-    };
+    let (head, detail, on) = status_card(v, joining);
     signal(c, 112.0, 312.0, 1.3, if on { violet::wifi::signal_bars(v.state.rssi.or_else(|| v.nets.iter().find(|n| v.state.is_joined(n)).and_then(|n| n.rssi))) } else { 0 }, if on { ACCENT } else { MUTED }, mix(MUTED, PANEL, 0.5));
     if v.busy.is_some() || joining.is_some() {
         spinner(c, (CARD.x1 - 56) as f32, 290.0, 20.0, v.phase, ACCENT);
