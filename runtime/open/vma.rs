@@ -264,7 +264,7 @@ pub fn refuses(vmas: &[Vma], start: Va, end: Va, prot: u32, fresh: bool) -> bool
             if v.start >= end {
                 break;
             }
-            if v.prot & PROT_EXEC == 0 {
+            if v.prot & PROT_EXEC == 0 || v.prot & PROT_JIT != 0 {
                 return true;
             }
         }
