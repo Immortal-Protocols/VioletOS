@@ -63,6 +63,21 @@ fn a_name_resolved_connected_and_echoed_through_the_bridge() {
 }
 
 #[test]
+fn streaming_reads_preserve_byte_order_across_receive_ring_wraps() {
+    let _b = bridge(1, 32);
+    let mut n = netlink::Net::new(true);
+    let slot = n.connect_for(A, 12, 0x0a00_0001, 80).unwrap();
+    radio::pass();
+    for pass in 0..21 {
+        let sent: Vec<u8> = (0..4087).map(|i| ((i + pass) % 251) as u8).collect();
+        assert_eq!(n.send(slot, &sent), sent.len());
+        radio::pass();
+        assert_eq!(n.recv(slot, 7), sent[..7]);
+        assert_eq!(n.recv(slot, sent.len()), sent[7..]);
+    }
+}
+
+#[test]
 fn a_request_about_a_slot_is_served_only_for_its_owner() {
     let _b = bridge(1, 32);
     let mut n = netlink::Net::new(true);
