@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import sys
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -166,6 +168,62 @@ class TestLocalChatAvailability(unittest.TestCase):
             conductor.bus.emit.assert_called_with("inkling_unavailable")
             self.assertFalse(chat.ready.is_set())
             cloud_submit.assert_not_called()
+
+
+class TestBuildTaskIsolation(unittest.TestCase):
+    def setUp(self):
+        self.agent = VioletConductor(phone=Mock(), bus=Mock(), speaker=None,
+                                     transcripts=Mock(), client_factory=Mock())
+        self.agent.bridge = Mock()
+
+    def tool(self, name, **arguments):
+        return self.agent._conversation_tool(name, arguments)[0]
+
+    def test_new_build_does_not_steer_an_active_build(self):
+        first = self.tool("build_app", request="Build a music app")
+        second = self.tool("build_app", request="Build a video app")
+        self.assertEqual(second["reason"], "build_busy")
+        self.assertEqual(second["active_task_id"], first["task_id"])
+        self.assertNotIn("task_id", second)
+        self.agent.bridge.send.assert_called_once_with("build", task=first["task_id"], request="Build a music app")
+        self.assertEqual(self.agent.tasks[first["task_id"]].updates, [])
+
+    def test_simultaneous_new_requests_start_only_one_build(self):
+        ready = Barrier(2, timeout=5)
+
+        def request(goal):
+            ready.wait()
+            return self.tool("build_app", request=goal)
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            results = list(workers.map(request, ("Build a music app", "Build a video app")))
+        started, busy = sorted(results, key=lambda result: not result["ok"])
+        self.assertTrue(started["ok"])
+        self.assertEqual(busy["reason"], "build_busy")
+        self.assertEqual(busy["active_task_id"], started["task_id"])
+        self.assertEqual(self.agent.bridge.send.call_count, 1)
+        self.assertEqual(len(self.agent.tasks), 1)
+
+    def test_only_an_explicit_update_reaches_the_running_build(self):
+        first = self.tool("build_app", request="Build a music app")
+        task_id = first["task_id"]
+        result = self.tool("update_task", task_id=task_id, instruction="Add a shuffle button")
+        self.assertEqual(result["task_id"], task_id)
+        self.agent.bridge.send.assert_called_with("build_update", task=task_id, instruction="Add a shuffle button")
+
+    def test_update_of_finished_build_does_not_create_a_new_build(self):
+        first = self.tool("build_app", request="Build a music app")
+        self.agent.build_done(first["task_id"], "done", "Installed")
+        self.agent.bridge.reset_mock()
+        result = self.tool("update_task", task_id=first["task_id"], instruction="Add a shuffle button")
+        self.assertEqual(result["reason"], "build_finished")
+        self.assertEqual(result["task_id"], first["task_id"])
+        self.agent.bridge.send.assert_not_called()
+
+        revision = self.tool("build_app", request="Add a shuffle button to the music app")
+        self.assertNotEqual(revision["task_id"], first["task_id"])
+        self.agent.bridge.send.assert_called_once_with("build", task=revision["task_id"],
+                                                      request="Add a shuffle button to the music app")
 
 
 if __name__ == "__main__":

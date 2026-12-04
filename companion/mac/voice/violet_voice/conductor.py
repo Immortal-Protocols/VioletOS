@@ -66,7 +66,7 @@ VIOLET_TOOLS = [
         "build_app",
         'Install an app found with find_apps (say "Install the VioletOS app from GitHub OWNER/REPO"), '
         "build a new app for the owner's VioletOS phone, or change one built before. "
-        "Runs in the background as a task; its result is announced when it is installed.",
+        "Runs in the background as a separate task. One build can run at a time.",
         request="string",
     ),
     _named("open_app", "Open an installed app on the VioletOS phone's screen."),
@@ -98,6 +98,10 @@ Phone tasks use one visible app at a time, screenshots and touch. The phone has 
 open_app opens an installed app. list_apps reports apps and room left. Call remove_app only for apps the owner agreed to remove.
 Only when the owner explicitly asks to publish or share an app, use share_app. Give them the returned repository link.
 A build has installed an app only when its task reports installation. A working shared service requires a confirmed deployment URL.
+For a status question, read list_tasks and answer about the requested task. If it is unclear which task the owner means, ask.
+Use update_task with the running build’s ID only when the owner requests a change to that build.
+When the owner requests a new revision of an installed app, use build_app. If a build is already running, report it to the owner.
+Never redirect a separate build request into the running build.
 """
 
 NO_PUBLISH = "Never send messages, pay, publish,"
@@ -281,8 +285,7 @@ class VioletConductor(CodexConductor):
     # ------------------------------------------------------------- tools
     def _conversation_tool(self, name, a, page=None, call_id=None):
         if name == "build_app":
-            task = self.start_build(str(a.get("request", "")))
-            return {"ok": True, "task_id": task.id, "status": task.status}, None
+            return self.start_build(str(a.get("request", ""))), None
         if name == "share_app":
             permission = self.bridge.call("publishing_allowed", {})
             if permission.get("ok") is not True:
@@ -297,7 +300,7 @@ class VioletConductor(CodexConductor):
         if name in ("open_app", "list_apps", "remove_app"):
             return self.bridge.call(name, a, timeout=20), None
         if name == "update_task" and self._build(a.get("task_id")):
-            return {"ok": self.update_build(int(a["task_id"]), str(a.get("instruction", "")))}, None
+            return self.update_build(int(a["task_id"]), str(a.get("instruction", ""))), None
         if name == "cancel_task" and self._build(a.get("task_id")):
             return {"ok": self.cancel_build(int(a["task_id"]))}, None
         return super()._conversation_tool(name, a, page=page, call_id=call_id)
@@ -313,24 +316,32 @@ class VioletConductor(CodexConductor):
     def start_build(self, request):
         with self._lock:
             running = next((t for t in self.tasks.values() if t.kind == "build" and t.status == "running"), None)
-        if running is not None:
-            self.update_build(running.id, request)
-            return running
-        with self._lock:
+            if running is not None:
+                return {
+                    "ok": False, "reason": "build_busy",
+                    "active_task_id": running.id, "active_goal": running.goal,
+                    "message": "A build is already running. This request did not start.",
+                }
             task = Task(next(self._ids), "build", request)
             task.detail = "Starting the build."
             self.tasks[task.id] = task
-        self._publish(task)
-        self.bridge.send("build", task=task.id, request=request)
-        return task
+            self._publish(task)
+            self.bridge.send("build", task=task.id, request=request)
+            return {"ok": True, "task_id": task.id, "status": task.status}
 
     def update_build(self, task_id, instruction):
-        t = self._build(task_id)
-        if t is None or t.status != "running":
-            return bool(t and self.start_build(instruction))
-        t.updates.append(instruction)
-        self.bridge.send("build_update", task=t.id, instruction=instruction)
-        return True
+        with self._lock:
+            task = self._build(task_id)
+            if task is None:
+                return {"ok": False, "reason": "unknown_build", "task_id": task_id}
+            if task.status != "running":
+                return {
+                    "ok": False, "reason": "build_finished", "task_id": task.id, "status": task.status,
+                    "message": "Use build_app for a new revision if the owner asks for one.",
+                }
+            task.updates.append(instruction)
+            self.bridge.send("build_update", task=task.id, instruction=instruction)
+            return {"ok": True, "task_id": task.id, "status": task.status}
 
     def cancel_build(self, task_id):
         t = self._build(task_id)
@@ -349,12 +360,13 @@ class VioletConductor(CodexConductor):
             self._publish(t)
 
     def build_done(self, task_id, status, result):
-        t = self._build(task_id)
-        if t is None or t.status != "running":
-            return
-        t.status = status if status in ("done", "failed", "cancelled") else "failed"
-        t.result, t.detail, t.finished = str(result), "", time.time()
-        self._publish(t)
+        with self._lock:
+            t = self._build(task_id)
+            if t is None or t.status != "running":
+                return
+            t.status = status if status in ("done", "failed", "cancelled") else "failed"
+            t.result, t.detail, t.finished = str(result), "", time.time()
+            self._publish(t)
         s = self.sessions["conversation"]
         self._announcements.put(TaskAnnouncement(self.conversation, t.id, t.result, s.thread, s.turn))
 
