@@ -256,11 +256,30 @@ impl Wifi {
         self.has_scan = true;
     }
 
+    fn observe_profile(&mut self, p: &Message) {
+        self.connected = p.value;
+        self.radio_enabled = p.arg & 1 != 0;
+        self.diagnostic = (p.arg & PROFILE_SWITCH != 0).then(|| p.data[..12].try_into().unwrap());
+        self.observed_at = Some(sys::now_ns());
+    }
+
+    fn profile_stale(&self) -> bool {
+        self.observed_at.is_none_or(|t| sys::now_ns().saturating_sub(t) >= 1_000_000_000)
+    }
+
     /// Advance the running request and start the next one.
     fn poll(&mut self) {
         loop {
             if let Some((step, ticket)) = self.job {
-                let key = if self.superseded && step == Step::Join { RADIO_CANCEL } else { 0 };
+                let key = if self.superseded && step == Step::Join {
+                    RADIO_CANCEL
+                } else if matches!(step, Step::Scan | Step::Join | Step::Leave)
+                    && self.diagnostic.is_some() && self.profile_stale()
+                {
+                    PROFILE
+                } else {
+                    0
+                };
                 let mut p = Message::new(POLL, key, ticket).call(sys::SLOT_RUNTIME);
                 // A credential piece is answered at once unless Radio is busy
                 // (joining or rejoining): wait a little for it, not a loop turn.
@@ -271,6 +290,7 @@ impl Wifi {
                     p = Message::new(POLL, 0, ticket).call(sys::SLOT_RUNTIME);
                 }
                 if p.op == BUSY {
+                    if key == PROFILE && p.arg & PROFILE_SWITCH != 0 { self.observe_profile(&p); }
                     return;
                 }
                 self.job = None;
@@ -280,10 +300,7 @@ impl Wifi {
                     continue;
                 }
                 if matches!(step, Step::Check | Step::Snapshot | Step::PrepareJoin) && p.op == OK {
-                    self.connected = p.value;
-                    self.radio_enabled = p.arg & 1 != 0;
-                    self.diagnostic = (p.arg & PROFILE_SWITCH != 0).then(|| p.data[..12].try_into().unwrap());
-                    self.observed_at = Some(sys::now_ns());
+                    self.observe_profile(&p);
                 }
                 if step == Step::Snapshot { continue; }
                 if step == Step::Scan && p.op == OK { self.read_scan(); }
@@ -497,7 +514,7 @@ impl Wifi {
         match sub {
             None | Some("state" | "info") => {
                 self.poll();
-                if self.job.is_none() && self.observed_at.is_none_or(|t| sys::now_ns().saturating_sub(t) >= 1_000_000_000) {
+                if self.job.is_none() && self.profile_stale() {
                     self.queue.push_back((Step::Snapshot, Message::new(GET, PROFILE, 0)));
                     self.poll();
                 }

@@ -182,7 +182,11 @@ fn failed_switch_tries_an_alternate_and_returns_original_error_after_rollback() 
     advance(&mut r, 8);
     hardware::with(|h| h.link = -3);
     advance(&mut r, 9);
+    assert_eq!(r.dispatch(&Message::new(GET, PROFILE, 0)).data[2], 1);
+    assert!(r.dispatch(&Message::new(GET, RADIO, 0)).text().starts_with(b"WIFI RECONNECTING"));
+    assert_eq!(r.dispatch(&token).op, RADIO_PENDING);
     complete(&mut r, 10);
+    assert_eq!(r.dispatch(&Message::new(GET, PROFILE, 0)).data[2], 0);
     let response = r.dispatch(&token);
     assert_eq!((response.op, response.value), (OFFLINE, JOIN_AUTH));
     assert_eq!(

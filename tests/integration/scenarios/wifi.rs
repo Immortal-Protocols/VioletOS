@@ -750,6 +750,59 @@ fn settings_leave_cancels_a_held_auto_join_before_its_deadline() {
 }
 
 #[test]
+fn busy_fogona_switch_publishes_rollback_without_consuming_the_join_result() {
+    let finish = Rc::new(std::cell::Cell::new(false));
+    let restored = finish.clone();
+    let mut held = false;
+    let mut ticket = 0;
+    let mut reply = Message::result(0);
+    kernel::ipc::serve(kernel::sys::SLOT_RUNTIME, move |m| {
+        if m.op == POLL {
+            assert_eq!(m.value, ticket);
+            if !held { return reply; }
+            if restored.get() {
+                held = false;
+                let mut failed = Message::error(OFFLINE);
+                failed.value = JOIN_NO_ANSWER;
+                return failed;
+            }
+            let mut busy = Message::error(BUSY);
+            if m.key == PROFILE {
+                busy.arg = PROFILE_SWITCH | 1;
+                busy.data[2] = 1;
+                busy.data[3] = 1;
+            }
+            return busy;
+        }
+        assert!(!held, "every status read must use the existing join ticket");
+        ticket += 1;
+        reply = Message::result(0);
+        if (m.op, m.key) == (GET, PROFILE) {
+            reply = Message::result(5).with_arg(PROFILE_SWITCH | 1);
+            reply.data[0] = 6;
+            reply.data[3] = 1;
+        }
+        held = (m.op, m.key, m.value) == (EXECUTE, PROFILE, 8);
+        Message::result(ticket)
+    });
+    let mut wifi = Wifi::default();
+    assert_eq!(wifi.command(true, &mut "join 8".split_whitespace()), "ok\n");
+    assert!(wifi.command(false, &mut "state".split_whitespace()).contains("link=connecting"));
+    kernel::clock::advance_ns(1_000_000_000);
+    let rollback = wifi.command(false, &mut "state".split_whitespace());
+    for field in ["state=joining", "connected=0", "link=reconnecting", "last=-"] {
+        assert!(rollback.split_whitespace().any(|s| s == field), "{rollback}");
+    }
+    assert!(wifi.command(false, &mut "info".split_whitespace()).starts_with("channel=0 "));
+    finish.set(true);
+    let restored = wifi.command(false, &mut "state".split_whitespace());
+    for field in ["state=idle", "connected=5", "link=up", "last=join", "result=failed"] {
+        assert!(restored.split_whitespace().any(|s| s == field), "{restored}");
+    }
+    assert!(restored.contains(&format!("reason={JOIN_NO_ANSWER} ")));
+}
+
+#[test]
 fn failed_direct_switch_reports_the_error_while_the_old_link_is_active() {
     let mut wifi = Wifi::default();
     let commands = Rc::new(RefCell::new(Vec::new()));

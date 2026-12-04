@@ -46,8 +46,10 @@ mod lanes {
         /// sample lane 4 holds (`sample`): set by a test, per thread.
         pub static DONE: Cell<bool> = const { Cell::new(false) };
         pub static TOUCH: Cell<Option<Message>> = const { Cell::new(None) };
+        pub static PROFILE_SAMPLE: Cell<Option<Message>> = const { Cell::new(None) };
     }
-    pub fn take(_lane: u32, _index: u32) -> Option<Message> {
+    pub fn take(lane: u32, index: u32) -> Option<Message> {
+        if (lane, index) == (7, 16) { return PROFILE_SAMPLE.with(Cell::take); }
         DONE.with(|d| d.get()).then(|| Message::result(0))
     }
     pub fn sample(lane: u32, _index: u32, _who: u32, _m: Message) -> Message {

@@ -474,7 +474,8 @@ impl Radio {
                 let (channel, rssi) = self.publish_signal();
                 r.data[0] = channel;
                 r.data[1] = rssi as u8;
-                r.data[2] = (self.recovery.is_some() || matches!(&self.job, Some(Job { op: Operation::Join { purpose: Purpose::Recover(_), .. }, .. }))) as u8;
+                r.data[2] = (self.recovery.is_some() || matches!(self.job.as_ref().map(|j| &j.op),
+                    Some(Operation::Join { purpose: Purpose::Recover(_) | Purpose::Rollback(_), .. }))) as u8;
                 r.data[3] = self.available as u8;
                 let (mut rekeys, mut reason) = (0, 0);
                 unsafe { fg_wifi_counts(&mut rekeys, &mut reason) };
