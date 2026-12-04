@@ -396,7 +396,8 @@ fn details(c: &mut Canvas, f: &Fonts, v: &View, net: &Network) {
     let mut y = 270;
     let mut row = |c: &mut Canvas, label: &str, value: &str| {
         f.medium(24.0).draw(c, label, 44, y, MUTED);
-        line.draw(c, &line.fit(value, W as i32 - 300), 260, y, INK);
+        let value_x = 292;
+        line.draw(c, &line.fit(value, W as i32 - value_x - 40), value_x, y, INK);
         y += 64;
     };
     row(c, "Status", if here { "Connected" } else { "Not connected" });
@@ -410,7 +411,13 @@ fn details(c: &mut Canvas, f: &Fonts, v: &View, net: &Network) {
     if here && v.state.channel != 0 {
         row(c, "Group-key replies", &format!("{} submitted", v.state.rekeys));
         if v.state.gtk_install_seen { row(c, "Group key installed", "Seen since radio start"); }
-        if v.state.deauth != 0 { row(c, "Last disconnect", &v.state.deauth.to_string()); }
+    }
+    // Radio keeps one reason for all networks since startup. Keep it apart
+    // from this profile's live link fields and its own last join failure.
+    if v.state.deauth != 0 {
+        f.medium(24.0).draw(c, "All networks since Wi-Fi started", 44, DISCONNECT.y0 - 88, MUTED);
+        let reason = format!("Last access point disconnect · reason {}", v.state.deauth);
+        f.medium(28.0).draw(c, &reason, 44, DISCONNECT.y0 - 42, INK);
     }
     if let Some(code) = v.detail_failure {
         f.medium(24.0).draw(c, "Last connection attempt in Settings", 44, EDIT.y1 + 72, MUTED);

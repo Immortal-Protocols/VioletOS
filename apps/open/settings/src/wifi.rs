@@ -919,6 +919,38 @@ mod tests {
     }
 
     #[test]
+    fn radio_disconnect_history_stays_visible_across_profiles_and_link_loss() {
+        let mut app = test_app();
+        let first = net(Security::Wpa2);
+        let other = Network { id: 9, ssid: b"Other".to_vec(), ..first.clone() };
+        let fonts = Fonts::load();
+        let history = |app: &App| {
+            let mut canvas = Canvas::new(violet::W, violet::H);
+            app.draw(&mut canvas, &fonts);
+            // Only the history section above the buttons, after the last live link row.
+            let top = (ui::DISCONNECT.y0 - 122) as usize * violet::W;
+            let end = ui::DISCONNECT.y0 as usize * violet::W;
+            canvas.px[top..end].to_vec()
+        };
+        app.page = Page::Details { net: first.clone() };
+        let empty = history(&app);
+        app.state.deauth = 4;
+        let disconnected = history(&app);
+        assert!(disconnected != empty, "the reason must be visible even with no connection");
+
+        app.state.connected = other.id;
+        app.state.ssid = other.ssid.clone();
+        app.state.channel = 6;
+        app.state.rssi = Some(-55);
+        app.state.gtk_install_seen = true;
+        assert!(history(&app) == disconnected, "viewing another profile keeps the radio history");
+        app.page = Page::Details { net: other };
+        assert!(history(&app) == disconnected, "live link rows stay clear of the history section");
+        app.state.deauth = 0;
+        assert!(history(&app) == empty, "an absent reason leaves the section hidden");
+    }
+
+    #[test]
     fn rollback_card_replaces_the_pending_target_with_reconnecting() {
         let mut app = test_app();
         let target = net(Security::Wpa2);
@@ -1207,7 +1239,9 @@ mod preview {
             net(13, "Old router", 6, Security::Other),
         ];
         let kb = Keyboard::default();
-        let joined = wifi::State { connected: 7, ssid: b"LouieDog".to_vec(), ..Default::default() };
+        let joined = wifi::State { connected: 7, ssid: b"LouieDog".to_vec(), channel: 6, rssi: Some(-55),
+            rekeys: 2, gtk_install_seen: true, deauth: 4, ..Default::default() };
+        let disconnected = wifi::State { deauth: 4, ..Default::default() };
         let idle = wifi::State::default();
         let base = |page: &'static Page| ui::View {
             page, nets: &nets, state: &joined, connected_name: "LouieDog".into(), hosting: false, busy: None,
@@ -1239,6 +1273,7 @@ mod preview {
         saved_list.nets = &saved_rows;
         saved_list.saved = vec![&saved_rows[1].ssid];
         let mut failed = base(Box::leak(Box::new(Page::Details { net: saved_rows[1].clone() })));
+        failed.state = &disconnected;
         failed.detail_failure = Some(61);
         failed.saved = vec![&saved_rows[1].ssid];
         let mut joining = base(list);
