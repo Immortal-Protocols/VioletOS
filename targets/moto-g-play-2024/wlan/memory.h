@@ -1,5 +1,10 @@
 #pragma once
 
+/* Radio virtual addresses for its two shared control pages. Socket pages
+ * occupy 0x0b000000 through at most 0x0b2fffff (sockets.c MAX_EXTENT). */
+#define FG_RADIO_AUDIO_CONTROL_VA  0x0b300000u
+#define FG_RADIO_ACCEL_SAMPLE_VA   0x0b301000u
+
 /* Physical addresses, mapped identically within the Radio process where
  * applicable. SMMU programming and secure assignments stay in the loader. */
 #define FG_WLAN_SMEM           0x46000000u
