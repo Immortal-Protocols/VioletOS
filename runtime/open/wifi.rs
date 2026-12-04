@@ -259,7 +259,8 @@ impl Wifi {
     fn poll(&mut self) {
         loop {
             if let Some((step, ticket)) = self.job {
-                let mut p = Message::new(POLL, 0, ticket).call(sys::SLOT_RUNTIME);
+                let key = if self.superseded && step == Step::Join { RADIO_CANCEL } else { 0 };
+                let mut p = Message::new(POLL, key, ticket).call(sys::SLOT_RUNTIME);
                 // A credential piece is answered at once unless Radio is busy
                 // (joining or rejoining): wait a little for it, not a loop turn.
                 let mut spins = 0;
@@ -444,7 +445,7 @@ impl Wifi {
         };
         self.auto.target = String::from(ssid);
         self.queue.extend(before_join(credential.as_deref()));
-        self.auto_start(Step::Join, join_message(id, key, self.wall_s));
+        self.auto_start(Step::Join, join_message(id, key, self.wall_s).with_arg(RADIO_AUTO_JOIN));
     }
 
     /// An auto-connector request finished.

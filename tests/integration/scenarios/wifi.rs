@@ -666,6 +666,47 @@ fn settings_leave_supersedes_a_busy_auto_check_without_starting_its_scan() {
 }
 
 #[test]
+fn settings_leave_cancels_a_held_auto_join_before_its_deadline() {
+    let trace = Rc::new(RefCell::new(Vec::new()));
+    let observed = trace.clone();
+    let mut id = 0;
+    let mut held = None;
+    let mut reply = Message::result(0);
+    kernel::ipc::serve(kernel::sys::SLOT_RUNTIME, move |m| {
+        if m.op == POLL {
+            assert_eq!(m.value, id);
+            if held == Some(id) {
+                if m.key != RADIO_CANCEL { return Message::error(BUSY); }
+                observed.borrow_mut().push((m.op, m.key));
+                held = None;
+                return Message::error(OFFLINE);
+            }
+            return reply;
+        }
+        assert!(held.is_none(), "a new request cannot occupy the held join cell");
+        id += 1;
+        reply = Message::result(0);
+        if (m.op, m.key, m.value) == (GET, SCAN, 0) {
+            reply = Message::result(7).with_arg(SCAN_OPEN);
+            reply.put_text(b"A");
+        }
+        if (m.op, m.key, m.value) == (EXECUTE, PROFILE, 7) {
+            assert_eq!(m.arg, RADIO_AUTO_JOIN);
+            held = Some(id);
+        }
+        observed.borrow_mut().push((m.op, m.key));
+        Message::result(id)
+    });
+    let mut fs = Fs::new(&[]);
+    *fs.writable(crate::open::wifi::SAVED, true, true, 0).unwrap() = b"41 open\n".to_vec();
+    let mut wifi = Wifi::default();
+    run_for(&mut wifi, &fs, 10);
+    assert_eq!(trace.borrow().last(), Some(&(EXECUTE, PROFILE)));
+    assert_eq!(wifi.command(true, &mut "leave".split_whitespace()), "ok\n");
+    assert!(trace.borrow().ends_with(&[(POLL, RADIO_CANCEL), (EXECUTE, WIFI_SECRET), (EXECUTE, PROFILE)]));
+}
+
+#[test]
 fn failed_direct_switch_reports_the_error_while_the_old_link_is_active() {
     let mut wifi = Wifi::default();
     let commands = Rc::new(RefCell::new(Vec::new()));

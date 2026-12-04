@@ -502,6 +502,9 @@ pub fn run() -> ! {
                     Message::error(INVALID).reply();
                     continue;
                 };
+                if who == OPEN_APPS && job.lane == 7 && m.op == POLL && m.key == RADIO_CANCEL {
+                    crate::lanes::cancel_auto_join();
+                }
                 if job.lane != 0 {
                     if let Some(r) = crate::lanes::take(job.lane, who) {
                         job.result = r;
