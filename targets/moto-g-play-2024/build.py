@@ -73,7 +73,7 @@ def module(name, path):
 
 
 def find_rustc(target):
-    """Find a rustc with `target` installed (supports rustup even when ~/.cargo/bin isn't in PATH)."""
+    """Find rustc with the target installed, including the checkout's AArch64 toolchain."""
     candidates = [os.environ.get("RUSTC"), os.environ.get("VIOLET_HOST_RUSTC"), shutil.which("rustc")]
     if shutil.which("rustup"):
         r = subprocess.run(["rustup", "which", "rustc"], capture_output=True, text=True)
@@ -82,13 +82,15 @@ def find_rustc(target):
     home_cargo = Path.home() / ".cargo/bin/rustc"
     if home_cargo.exists():
         candidates.append(str(home_cargo))
+    candidates.extend(sorted((REPO / "build/rust-aarch64/rustup").glob("toolchains/*/bin/rustc")))
     for rustc in filter(None, candidates):
         if not Path(rustc).exists():
             continue
         sysroot = subprocess.run([rustc, "--print", "sysroot"], capture_output=True, text=True).stdout.strip()
         if sysroot and (Path(sysroot) / "lib/rustlib" / target).is_dir():
-            return rustc
-    sys.exit(f"No rustc with target {target}: run `rustup target add {target}`")
+            return str(rustc)
+    sys.exit(f"No rustc with target {target}: run `rustup target add {target}` "
+             "or prepare the checkout's toolchain with `python3 targets/qemu64/toolchain.py`")
 
 
 def cmake_cache_matches(cache, expected):
