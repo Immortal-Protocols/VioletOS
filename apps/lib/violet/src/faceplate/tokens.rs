@@ -4607,7 +4607,7 @@ pub mod press {
     pub const TRAVEL: f32 = 2.0;
     pub const SCALE_MIN: f32 = 0.9;
     pub const SCALE_MAX: f32 = 0.99;
-    pub const CANCEL_DISTANCE: f32 = 10.0;
+    pub const CANCEL_DISTANCE: f32 = 15.0;
     pub const GRAB_SCALE: f32 = 1.25;
 }
 

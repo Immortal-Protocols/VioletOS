@@ -139,21 +139,26 @@ fn draw_tile(canvas: &mut Canvas, fonts: &Typography, r: Rect, (width, height): 
     };
     let label_top = if bar { y + (h - style.line) / 2.0 } else { y + layout::PAD_LG };
     let label_edge = if bar { fp::px(pic_x - layout::SEAM) } else { r.x1 - fp::px(layout::PAD_LG) };
-    canvas.set_clip(visible.intersect(Rect::new(r.x0, r.y0, label_edge, r.y1)));
-    if rigid {
-        rigid_label(canvas, fonts, style.into(), face.label, x + layout::PAD_LG, label_top, r.y0, ink);
-    } else {
-        fonts.label(canvas, style, face.label, x + layout::PAD_LG, label_top, ink);
+    let label_clip = visible.intersect(Rect::new(r.x0, r.y0, label_edge, r.y1));
+    let label_band = Rect::new(r.x0, fp::px(label_top - 4.0), label_edge, fp::px(label_top + style.line + 4.0));
+    if label_band.touches(label_clip) {
+        canvas.set_clip(label_clip);
+        if rigid {
+            rigid_label(canvas, fonts, style.into(), face.label, x + layout::PAD_LG, label_top, r.y0, ink);
+        } else {
+            fonts.label(canvas, style, face.label, x + layout::PAD_LG, label_top, ink);
+        }
+        canvas.set_clip(visible);
     }
-    canvas.set_clip(visible);
     if face.running && !bar {
         let lamp = size::LAMP_MD / 2.0;
-        canvas.circle(
-            (x + w - layout::PAD_LG - lamp) * fp::SCALE,
-            (y + layout::PAD_LG + layout::SEAM + lamp) * fp::SCALE,
-            lamp * fp::SCALE,
-            boxes.accent,
-        );
+        let lx = (x + w - layout::PAD_LG - lamp) * fp::SCALE;
+        let ly = (y + layout::PAD_LG + layout::SEAM + lamp) * fp::SCALE;
+        let lr = lamp * fp::SCALE;
+        let lamp_box = Rect::new((lx - lr).floor() as i32 - 1, (ly - lr).floor() as i32 - 1, (lx + lr).ceil() as i32 + 1, (ly + lr).ceil() as i32 + 1);
+        if lamp_box.touches(visible) {
+            canvas.circle(lx, ly, lr, boxes.accent);
+        }
     }
     if !face.bare {
         canvas.set_clip(visible.intersect(r));

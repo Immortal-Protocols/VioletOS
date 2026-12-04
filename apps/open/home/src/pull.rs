@@ -781,6 +781,13 @@ impl Pull {
         }
     }
 
+    /// Feed a coalesced touch sample to an active stretch without changing the drawn offset.
+    pub fn stretch_sample(&mut self, y: f32, t_us: u64) {
+        if let Some(s) = self.stretch.as_mut() {
+            s.sample(y, t_us);
+        }
+    }
+
     /// A stretch let go (at `t_us`): it comes back on the lists' physics with the finger's
     /// speed; search stays open.
     pub fn stretch_up(&mut self, t_us: u64, now: Instant) {

@@ -1034,7 +1034,7 @@ fn main() {
         // (asked once a pass), not after a fixed 16 ms
         let due_now = dirty && face.native && (grid_due || violet::frame::due().is_zero());
         drew = false;
-        if dirty && (dragging || velocity.abs() > 0.4 || sliding.is_some() || face.animating() || due_now || (!face.native && last_draw.elapsed() >= Duration::from_millis(33))) {
+        if dirty && if face.native { due_now } else { dragging || velocity.abs() > 0.4 || last_draw.elapsed() >= Duration::from_millis(33) } {
             drew = true;
             if faceplate_drawn {
                 // going deeper arrives from the right, the player from the bottom; leaving retraces it

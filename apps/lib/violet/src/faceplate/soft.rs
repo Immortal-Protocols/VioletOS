@@ -161,13 +161,15 @@ impl Glass {
         }
         if let Some(c) = tint {
             let fade = grown(scroll);
+            let tone = c | 0xff00_0000;
             for y in 0..n {
                 let a = fade * frost((y as f32 + 0.5) / n as f32);
-                if a <= 0.0 {
+                let w_tint = (a.clamp(0.0, 1.0) * 256.0) as u32;
+                if w_tint == 0 {
                     continue;
                 }
                 for p in &mut dst[y * w..(y + 1) * w] {
-                    *p = crate::mix(*p, c | 0xff00_0000, a);
+                    *p = crate::canvas::mix_w(*p, tone, w_tint);
                 }
             }
         }
@@ -255,7 +257,10 @@ impl Glass {
         for p in self.packed.iter_mut() {
             p.resize(qw, 0);
         }
-        let spreads: Vec<f32> = (0..LEVELS.len()).map(level_radius).collect();
+        let mut spreads = [0.0f32; LEVELS.len()];
+        for (i, slot) in spreads.iter_mut().enumerate() {
+            *slot = level_radius(i);
+        }
         // a small pixel holds 16 pixels' sum and the weight between two rows is in 256ths
         let shift = 4 + 8;
         for y in 0..n {
@@ -277,30 +282,57 @@ impl Glass {
             let j0 = (fy as usize).min(qh - 1);
             let j1 = (j0 + 1).min(qh - 1);
             let wy = ((fy - j0 as f32) * 256.0) as u32;
+            let wy_inv = 256 - wy;
             // the row of each picture between its two small rows, packed as pixels
             for (slot, level) in [(0, lower), (1, Some(upper))] {
                 let Some(level) = level else { continue };
                 let [pr, pg, pb] = &self.levels[level];
                 let (a, b) = (j0 * qw, j1 * qw);
-                let between = |p: &[u32], i: usize| ((p[a + i] * (256 - wy) + p[b + i] * wy + (1 << (shift - 1))) >> shift).min(255);
-                for (i, out) in self.packed[slot].iter_mut().enumerate() {
-                    *out = (between(pr, i) << 16) | (between(pg, i) << 8) | between(pb, i);
+                let (pr_a, pr_b) = (&pr[a..a + qw], &pr[b..b + qw]);
+                let (pg_a, pg_b) = (&pg[a..a + qw], &pg[b..b + qw]);
+                let (pb_a, pb_b) = (&pb[a..a + qw], &pb[b..b + qw]);
+                let round = 1u32 << (shift - 1);
+                for (i, out) in self.packed[slot][..qw].iter_mut().enumerate() {
+                    let rv = ((pr_a[i] * wy_inv + pr_b[i] * wy + round) >> shift).min(255);
+                    let gv = ((pg_a[i] * wy_inv + pg_b[i] * wy + round) >> shift).min(255);
+                    let bv = ((pb_a[i] * wy_inv + pb_b[i] * wy + round) >> shift).min(255);
+                    *out = (rv << 16) | (gv << 8) | bv;
                 }
             }
             let [lo_row, hi_row] = &self.packed;
+            let hi_slice = &hi_row[..qw];
+            let lo_slice = &lo_row[..qw];
             let (row_out, row_in) = (&mut dst[line..line + qw * QUARTER], &src[line..line + qw * QUARTER]);
-            for (i, (outs, sharps)) in row_out.chunks_exact_mut(QUARTER).zip(row_in.chunks_exact(QUARTER)).enumerate() {
-                let (before, after) = (i.saturating_sub(1), (i + 1).min(qw - 1));
-                for d in 0..QUARTER {
-                    let (a, b) = if d < QUARTER / 2 { (before, i) } else { (i, after) };
-                    let hi = lerp(hi_row[a], hi_row[b], TOWARD[d]);
-                    outs[d] = 0xff00_0000
-                        | if k >= 256 {
-                            hi
-                        } else {
-                            let lo = if lower.is_some() { lerp(lo_row[a], lo_row[b], TOWARD[d]) } else { sharps[d] };
-                            lerp(lo, hi, k)
-                        };
+            if k >= 256 {
+                for (i, outs) in row_out.chunks_exact_mut(QUARTER).enumerate() {
+                    let h_cur = hi_slice[i];
+                    let h_prev = hi_slice[i.saturating_sub(1)];
+                    let h_next = hi_slice[(i + 1).min(qw - 1)];
+                    outs[0] = 0xff00_0000 | lerp(h_prev, h_cur, TOWARD[0]);
+                    outs[1] = 0xff00_0000 | lerp(h_prev, h_cur, TOWARD[1]);
+                    outs[2] = 0xff00_0000 | lerp(h_cur, h_next, TOWARD[2]);
+                    outs[3] = 0xff00_0000 | lerp(h_cur, h_next, TOWARD[3]);
+                }
+            } else if lower.is_some() {
+                for (i, outs) in row_out.chunks_exact_mut(QUARTER).enumerate() {
+                    let prev = i.saturating_sub(1);
+                    let next = (i + 1).min(qw - 1);
+                    let (h_prev, h_cur, h_next) = (hi_slice[prev], hi_slice[i], hi_slice[next]);
+                    let (l_prev, l_cur, l_next) = (lo_slice[prev], lo_slice[i], lo_slice[next]);
+                    outs[0] = 0xff00_0000 | lerp(lerp(l_prev, l_cur, TOWARD[0]), lerp(h_prev, h_cur, TOWARD[0]), k);
+                    outs[1] = 0xff00_0000 | lerp(lerp(l_prev, l_cur, TOWARD[1]), lerp(h_prev, h_cur, TOWARD[1]), k);
+                    outs[2] = 0xff00_0000 | lerp(lerp(l_cur, l_next, TOWARD[2]), lerp(h_cur, h_next, TOWARD[2]), k);
+                    outs[3] = 0xff00_0000 | lerp(lerp(l_cur, l_next, TOWARD[3]), lerp(h_cur, h_next, TOWARD[3]), k);
+                }
+            } else {
+                for (i, (outs, sharps)) in row_out.chunks_exact_mut(QUARTER).zip(row_in.chunks_exact(QUARTER)).enumerate() {
+                    let h_cur = hi_slice[i];
+                    let h_prev = hi_slice[i.saturating_sub(1)];
+                    let h_next = hi_slice[(i + 1).min(qw - 1)];
+                    outs[0] = 0xff00_0000 | lerp(sharps[0], lerp(h_prev, h_cur, TOWARD[0]), k);
+                    outs[1] = 0xff00_0000 | lerp(sharps[1], lerp(h_prev, h_cur, TOWARD[1]), k);
+                    outs[2] = 0xff00_0000 | lerp(sharps[2], lerp(h_cur, h_next, TOWARD[2]), k);
+                    outs[3] = 0xff00_0000 | lerp(sharps[3], lerp(h_cur, h_next, TOWARD[3]), k);
                 }
             }
             // (a width that is not four times the small one keeps its last columns sharp)

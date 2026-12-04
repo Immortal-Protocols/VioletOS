@@ -656,50 +656,57 @@ impl Home {
         };
         if let Some(dy) = bar_at {
             let field = field().offset(0, dy);
-            let top = field.y0 as f32 / fp::SCALE;
-            canvas.set_clip(previous.intersect(clip).intersect(Rect::new(0, if self.searching { fp::px(device::HANDSET.safe_top) } else { 0 }, violet::W as i32, violet::H as i32)));
-            // Home's field in the tiles' own tone (the owner, 3 December: "search bar should
-            // have same colour as the widgets"; round 23's key-field stays for the fields set
-            // among other boxes in the applications)
-            fp::plate(canvas, field, field_fill());
-            let placeholder = self.query.is_empty();
-            let dim = if self.editing { 0.35 } else { 1.0 };
-            self.fonts.label(
-                canvas,
-                fp::t().label,
-                if placeholder { "Search or ask" } else { &self.query },
-                layout::MARGIN + space::S16,
-                top + (size::CONTROL_MD - fp::t().label.line) / 2.0,
-                // (round 24: the words that say what is searched are the third ink)
-                violet::mix(boxes.key, if placeholder { boxes.ink_3 } else { boxes.ink_1 }, dim),
-            );
-            if !placeholder {
-                // the key that clears the field, always in its box (round 24): a square of 32
-                // in the well's tone, 8 from the field's right, top and bottom edges; pressed,
-                // a step deeper
-                let key = fp::bounds(field.x1 as f32 / fp::SCALE - space::S8 - size::CONTROL_SM, top + space::S8, size::CONTROL_SM, size::CONTROL_SM);
-                // (a well on the field, which is a box: the boxes' well; os/input.js variant "well",
-                // pressed `line-strong`)
-                let well = fp::parts::well(true);
-                let deeper = violet::mix(field_fill(), ground.line_strong, (ground.line_strong >> 24) as f32 / 255.);
-                fp::plate(canvas, key, if state.pressed == Some(CLEAR) { deeper } else { well });
-                fp::icon(canvas, "close", key.x0 as f32 / fp::SCALE + (size::CONTROL_SM - size::ICON_XS) / 2.0, top + (size::CONTROL_MD - size::ICON_XS) / 2.0, size::ICON_XS, boxes.ink_1);
-            }
-            if self.searching && !self.no_caret {
-                canvas.fill(self.caret().offset(0, dy), boxes.accent);
-            }
             let mic = mic().offset(0, dy);
-            // the accent key, lit and grained as the look has it (round 25 `accentKey`)
-            fp::parts::key_plate(canvas, mic, fp::parts::Tone::Accent, state.pressed == Some(crate::ui::MIC));
-            fp::icon(
-                canvas,
-                "mic",
-                WIDTH - layout::MARGIN - (size::CONTROL_MD + size::ICON_SM) / 2.0,
-                top + (size::CONTROL_MD - size::ICON_SM) / 2.0,
-                size::ICON_SM,
-                boxes.on_accent,
-            );
-            canvas.set_clip(previous.intersect(clip));
+            let bar_clip = previous.intersect(clip).intersect(Rect::new(0, if self.searching { fp::px(device::HANDSET.safe_top) } else { 0 }, violet::W as i32, violet::H as i32));
+            if field.touches(bar_clip) || mic.touches(bar_clip) {
+                let top = field.y0 as f32 / fp::SCALE;
+                canvas.set_clip(bar_clip);
+                if field.touches(bar_clip) {
+                    // Home's field in the tiles' own tone (the owner, 3 December: "search bar should
+                    // have same colour as the widgets"; round 23's key-field stays for the fields set
+                    // among other boxes in the applications)
+                    fp::plate(canvas, field, field_fill());
+                    let placeholder = self.query.is_empty();
+                    let dim = if self.editing { 0.35 } else { 1.0 };
+                    self.fonts.label(
+                        canvas,
+                        fp::t().label,
+                        if placeholder { "Search or ask" } else { &self.query },
+                        layout::MARGIN + space::S16,
+                        top + (size::CONTROL_MD - fp::t().label.line) / 2.0,
+                        // (round 24: the words that say what is searched are the third ink)
+                        violet::mix(boxes.key, if placeholder { boxes.ink_3 } else { boxes.ink_1 }, dim),
+                    );
+                    if !placeholder {
+                        // the key that clears the field, always in its box (round 24): a square of 32
+                        // in the well's tone, 8 from the field's right, top and bottom edges; pressed,
+                        // a step deeper
+                        let key = fp::bounds(field.x1 as f32 / fp::SCALE - space::S8 - size::CONTROL_SM, top + space::S8, size::CONTROL_SM, size::CONTROL_SM);
+                        // (a well on the field, which is a box: the boxes' well; os/input.js variant "well",
+                        // pressed `line-strong`)
+                        let well = fp::parts::well(true);
+                        let deeper = violet::mix(field_fill(), ground.line_strong, (ground.line_strong >> 24) as f32 / 255.);
+                        fp::plate(canvas, key, if state.pressed == Some(CLEAR) { deeper } else { well });
+                        fp::icon(canvas, "close", key.x0 as f32 / fp::SCALE + (size::CONTROL_SM - size::ICON_XS) / 2.0, top + (size::CONTROL_MD - size::ICON_XS) / 2.0, size::ICON_XS, boxes.ink_1);
+                    }
+                    if self.searching && !self.no_caret {
+                        canvas.fill(self.caret().offset(0, dy), boxes.accent);
+                    }
+                }
+                if mic.touches(bar_clip) {
+                    // the accent key, lit and grained as the look has it (round 25 `accentKey`)
+                    fp::parts::key_plate(canvas, mic, fp::parts::Tone::Accent, state.pressed == Some(crate::ui::MIC));
+                    fp::icon(
+                        canvas,
+                        "mic",
+                        WIDTH - layout::MARGIN - (size::CONTROL_MD + size::ICON_SM) / 2.0,
+                        top + (size::CONTROL_MD - size::ICON_SM) / 2.0,
+                        size::ICON_SM,
+                        boxes.on_accent,
+                    );
+                }
+                canvas.set_clip(previous.intersect(clip));
+            }
         }
         if !self.still && (self.editing || self.foot.shown()) {
             self.draw_done(canvas);
@@ -960,6 +967,7 @@ impl Home {
         if cell.height == 1 {
             return None;
         } // Compact pictures are still 9 × 9 glyphs.
+        let area = self.film_area(i)?;
         let app = &state.apps[i];
         let name = picture(&app.name);
         let running = state.running.contains(&app.path());
@@ -969,7 +977,7 @@ impl Home {
         {
             return None;
         }
-        self.film_area(i)
+        Some(area)
     }
 
     /// How long (ms) until a picture in sight shows another frame of its film than it does at

@@ -454,8 +454,21 @@ fn main() {
     let mut others = true;
     // another application is in front
     let mut behind = false;
+    // a frame wanted before the panel's next 60 Hz grid slot waits for it (120 Hz touch coalescing)
+    let mut pending: Option<Duration> = None;
+    let mut grid_due = false;
     loop {
         if dirty || slide.is_some() {
+            let ready = std::mem::take(&mut grid_due) || {
+                let d = violet::frame::due();
+                if d.is_zero() {
+                    true
+                } else {
+                    pending = Some(d);
+                    false
+                }
+            };
+            if ready {
             // the instant of the frame being drawn, on the panel's grid (diag-perf M1)
             let now = violet::frame::time();
             let asked = if !dirty {
@@ -535,6 +548,7 @@ fn main() {
                     others = false;
                 }
             }
+            }
         }
         let moving = match app.section {
             Section::Menu => app.menu.animating(),
@@ -563,7 +577,17 @@ fn main() {
                 others = true;
             }
         }
-        let timeout = if dirty || slide.is_some() { violet::frame::due() } else if animating { Duration::from_millis(120) } else { Duration::from_secs(1) };
+        let timeout = if let Some(d) = pending.take() {
+            d
+        } else if dirty || slide.is_some() {
+            let d = violet::frame::due();
+            grid_due = d.is_zero();
+            d
+        } else if animating {
+            Duration::from_millis(120)
+        } else {
+            Duration::from_secs(1)
+        };
         let timeout = app.menu.wait().filter(|_| app.section == Section::Menu && !behind).map_or(timeout, |w| w.min(timeout));
         let mut next = match events.recv_timeout(timeout) {
             Ok(e) => Some(e),
@@ -628,13 +652,12 @@ fn main() {
                 }
                 if let (TOUCH_MOVE, Some(_)) = (e.kind, edge.from) {
                     let held = edge.at.is_some();
-                    if let Some(at) = edge.follow(lx, ly, t_us) {
+                    if edge.follow(lx, ly, t_us).is_some() {
                         if !held {
                             // the page lets go of the touch and follows the finger
                             app.menu.cancel_touch();
                         }
-                        compose(&mut c, &top, &under, at);
-                        screen.show_all(&c);
+                        dirty = true;
                         next = events.try_recv().ok();
                         continue;
                     }

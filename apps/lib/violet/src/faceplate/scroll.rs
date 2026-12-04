@@ -59,6 +59,10 @@ const STALE_US: u64 = 40_000;
 const STEP_US: f64 = 16_667.0;
 /// A bounce is over within a quarter of a point of the end, slower than REST.
 const SETTLED: f32 = 0.25;
+/// Below this speed (pt/s) and within `TAP_THROUGH_BOUNCE` of an edge, a finger landing on a
+/// nearly-stopped list taps through instead of being swallowed as a catch.
+const TAP_THROUGH_SPEED: f32 = 60.0;
+const TAP_THROUGH_BOUNCE: f32 = 2.0;
 /// How many of the finger's last samples are kept.
 const TRAIL: usize = 20;
 
@@ -230,12 +234,43 @@ impl Scroller {
         }
     }
 
-    /// A finger came down at `y` (at `t_us`, see `stamp`). True when the list was moving: it is
-    /// caught where it is drawn, and this touch only stops it (it presses nothing); the list is
-    /// the finger from now on, with no slop.
+    /// Instantaneous speed (pt/s) and distance past an edge (pt) at `now`, both non-negative.
+    fn motion_at(&self, now: Instant) -> (f32, f32) {
+        match self.phase {
+            Phase::Coast { x0, v, at } => {
+                let (_, speed) = coast(x0, v, now.saturating_duration_since(at).as_secs_f32());
+                (speed.abs(), 0.0)
+            }
+            Phase::Edge { s0, u0, at, .. } => {
+                if now < at {
+                    if let Some((x0, v, from)) = self.coast_until {
+                        let (_, speed) = coast(x0, v, now.saturating_duration_since(from).as_secs_f32());
+                        return (speed.abs(), 0.0);
+                    }
+                }
+                let (s, speed) = bounce(s0, u0, now.saturating_duration_since(at).as_secs_f32());
+                (speed.abs(), s.abs())
+            }
+            _ => (0.0, 0.0),
+        }
+    }
+
+    /// A finger came down at `y` (at `t_us`, see `stamp`). True when the list was moving fast
+    /// enough (or stretched noticeably past an edge) to catch: it stops where it is drawn, and
+    /// this touch only stops it (it presses nothing); the list is the finger from now on, with
+    /// no slop. A nearly-stopped coast (< 60 pt/s and bounce <= 2 pt) settles and lets the tap
+    /// pass through.
     pub fn down(&mut self, y: f32, t_us: u64, now: Instant) -> bool {
-        let _ = now;
-        let was = self.moving();
+        let was_moving = self.moving();
+        let was = if was_moving {
+            let (speed, past) = self.motion_at(now);
+            !(speed < TAP_THROUGH_SPEED && past <= TAP_THROUGH_BOUNCE)
+        } else {
+            false
+        };
+        if was_moving && !was {
+            self.offset = self.offset.clamp(0.0, self.max);
+        }
         // (where the last step left it is the frame on the glass: `at(now)` would be up to a
         // frame further on, a jump the moment the finger lands)
         self.coast_until = None;
@@ -798,5 +833,48 @@ mod tests {
         assert!(!s.down(300.0, 1_000_000, t0));
         s.up(1_050_000, t0 + Duration::from_millis(50));
         assert!(!s.moving() && s.offset() == 0.0);
+    }
+
+    #[test]
+    fn a_nearly_stopped_coast_lets_a_tap_through() {
+        let t0 = Instant::now();
+        let mut s = Scroller::new(800.0, 5000.0);
+        s.set(500.0);
+        // slow throw (~250 pt/s): after 800 ms, speed is ~250 * e^(-0.8/0.4995) ≈ 50 pt/s < 60,
+        // still moving (> REST = 10 pt/s), so a tap should pass through rather than being swallowed.
+        let (lift, t_up) = flick(&mut s, t0, 500.0, -2.0, 10);
+        assert!(s.moving());
+        let tail = lift + Duration::from_millis(800);
+        assert!(s.step(tail), "list should still be crawling at tail");
+        assert!(!s.down(400.0, t_up + 800 * MS, tail), "slow tail coast should tap through");
+        assert!(!s.moving());
+    }
+
+    #[test]
+    fn a_small_settling_bounce_taps_through_but_an_active_bounce_catches() {
+        let t0 = Instant::now();
+        let mut s = Scroller::new(800.0, 300.0);
+        s.set(300.0);
+        // pull 40 pt past bottom and release still
+        s.down(400.0, 1_000_000, t0);
+        let mut y = 400.0;
+        while s.offset() < 340.0 {
+            y -= 2.0;
+            s.moved(y, 1_000_000);
+        }
+        let lift = t0 + Duration::from_millis(200);
+        s.up(1_200_000, lift);
+        // 50 ms in: still ~24 pt past edge -> must catch
+        let early = lift + Duration::from_millis(50);
+        assert!(s.step(early));
+        assert!(s.offset() > 310.0);
+        let mut early_s = s.clone();
+        assert!(early_s.down(400.0, 1_250_000, early), "active bounce must catch");
+        // 350 ms in: within 2 pt of edge and slow -> taps through and settles onto edge
+        let late = lift + Duration::from_millis(350);
+        assert!(s.step(late));
+        assert!(s.offset() > 300.0 && s.offset() <= 302.0, "{}", s.offset());
+        assert!(!s.down(400.0, 1_550_000, late), "tiny settling bounce should tap through");
+        assert_eq!(s.offset(), 300.0);
     }
 }

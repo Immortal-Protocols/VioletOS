@@ -1881,6 +1881,9 @@ impl Menu {
             let (dx, dy) = (x - down.x, y - down.y);
             if down.ox.is_none() && kind == TOUCH_MOVE {
                 if dx.hypot(dy) <= SLOP {
+                    if down.y >= top {
+                        self.list.sample(y, fp::scroll::stamp(self.stamp, Instant::now()));
+                    }
                     return None;
                 }
                 if dy.abs() > dx.abs() {
@@ -1938,6 +1941,8 @@ impl Menu {
                 if let Some(page) = self.stack.last_mut() {
                     page.1 = at;
                 }
+            } else if began >= top {
+                self.list.sample(y, fp::scroll::stamp(self.stamp, Instant::now()));
             }
             return None;
         }

@@ -1217,15 +1217,15 @@ impl Notes {
                     self.pressed = None;
                     return true;
                 }
+                let within = match self.page {
+                    Page::List => {
+                        let (top, foot) = self.frame(self.typing).window;
+                        began >= top && began < foot
+                    }
+                    Page::Edit(_) => began >= page(self.up()).1,
+                };
                 if moved && (scrolling || dy.abs() > dx.abs()) {
                     // the list under its pinned head, or a long note, follows the finger
-                    let within = match self.page {
-                        Page::List => {
-                            let (top, foot) = self.frame(self.typing).window;
-                            began >= top && began < foot
-                        }
-                        Page::Edit(_) => began >= page(self.up()).1,
-                    };
                     if within {
                         if let Some(down) = self.down.as_mut() {
                             down.scrolling = true;
@@ -1235,6 +1235,8 @@ impl Notes {
                         self.flow.moved(y, fp::scroll::stamp(self.stamp, Instant::now()));
                         self.take_flow();
                     }
+                } else if within {
+                    self.flow.sample(y, fp::scroll::stamp(self.stamp, Instant::now()));
                 }
                 true
             }
