@@ -159,6 +159,18 @@ static int station_send_data(const uint8_t *destination, unsigned ether_type,
 static struct { unsigned len; uint8_t data[1518]; } ethernet_rx[FG_RX_DEPTH];
 static unsigned ethernet_head, ethernet_tail;
 
+static void station_observe_rx(const volatile uint32_t *desc, uint32_t attention, int normal_indication)
+{
+    // rx_msdu_start_common.info1 lies two dwords into MSDU start;
+    // rx_msdu_end_common.info0 lies four dwords into MSDU end.
+    int confirmed = normal_indication && (attention & FG_RX_MSDU_DONE) &&
+                    fg_rx_ccmp_confirmed(attention, desc[FG_RX_MPDU_START],
+                                         desc[FG_RX_MSDU_START + 2], desc[FG_RX_MSDU_END + 4]);
+    volatile uint32_t *count = confirmed ? &FG_WIFI_METRICS->rx_wpa2_ccmp_confirmed
+                                         : &FG_WIFI_METRICS->rx_wpa2_unclassified;
+    if (*count != UINT32_MAX) ++*count;
+}
+
 static void station_ether_rx(const volatile uint8_t *frame, unsigned hdr, unsigned n)
 {
     if (ethernet_tail - ethernet_head >= FG_RX_DEPTH) { FG_WIFI_COUNT(rx_queue_full); return; }
@@ -268,6 +280,9 @@ static void station_htt_event(const volatile uint8_t *p, unsigned n,
     unsigned count=p[6]|(unsigned)p[7]<<8;
     if (count>(n-8)/12 || count>HTT_RX_COUNT) return;
     static unsigned logged;
+#ifdef FOGONA_RADIO
+    int normal_indication = fg_rx_normal_indication(p[1], p[4]); // info and vdev in htt_rx_in_ord_ind
+#endif
     volatile unsigned long *ring=(volatile unsigned long *)(unsigned long)(WLAN_DMA_PA+HTT_PTRS);
     for (unsigned i=0;i<count;++i) {
         unsigned offset=8+12*i;
@@ -277,13 +292,23 @@ static void station_htt_event(const volatile uint8_t *p, unsigned n,
         if (index%HTT_FRAME_SIZE || index>=HTT_RX_COUNT*HTT_FRAME_SIZE) continue;
         unsigned length=p[offset+8]|(unsigned)p[offset+9]<<8;
         const volatile uint8_t *frame=(const volatile uint8_t *)(unsigned long)(WLAN_DMA_PA+HTT_FRAME+index);
-        if (station_stage==JOIN_ASSOCIATED && length>=32 && length<=HTT_FRAME_SIZE-360) {
+        if (station_stage==JOIN_ASSOCIATED && length>=32 && length<=HTT_FRAME_SIZE-4*FG_RX_PAYLOAD) {
             if (logged++<4) log_value("wlan WPA2: HTT data candidate bytes ",length);
-            unsigned attention = *word(WLAN_DMA_PA+HTT_FRAME+index+4);
-            if (!(attention & 0x60010000u))
-                station_data_rx(frame+360,length,log_value);
+            const volatile uint32_t *desc = word(WLAN_DMA_PA+HTT_FRAME+index);
+            unsigned attention = desc[FG_RX_ATTENTION];
+            if (!(attention & 0x60010000u)) {
+#ifdef FOGONA_RADIO
+                // Only an ordinary, authorized Ethernet delivery advances this queue.
+                unsigned previous_tail = ethernet_tail;
+#endif
+                station_data_rx(frame+4*FG_RX_PAYLOAD,length,log_value);
+#ifdef FOGONA_RADIO
+                if (!station_open && previous_tail != ethernet_tail)
+                    station_observe_rx(desc, attention, normal_indication);
+#endif
+            }
         }
-        dma_write(WLAN_DMA_PA+HTT_FRAME+index+4,0);
+        dma_write(WLAN_DMA_PA+HTT_FRAME+index+4*FG_RX_ATTENTION,0);
         ring[station_rx_producer]=addr;
         station_rx_producer=(station_rx_producer+1)%HTT_RX_COUNT;
     }

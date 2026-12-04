@@ -5,6 +5,7 @@ void live_usb_poll(void);
 #include <stdint.h>
 #include "memory.h"
 #include "ce_rx.h"
+#include "htt_rx_observation.h"
 #include "scan_request.h"
 
 #define SMEM_BASE 0x46000000ul
@@ -729,7 +730,8 @@ static int wlan_htt_rx_ring(void)
     wlfw_put(message+22,HTT_FRAME_SIZE,2);
     wlfw_put(message+24,0xffff,2);
     wlfw_put(message+26,0,2);
-    static const unsigned offsets[]={74,90,27,37,4,26,7,12,1,2};
+    static const unsigned offsets[] = {74, FG_RX_PAYLOAD, 27, 37, FG_RX_MPDU_START, 26,
+                                       FG_RX_MSDU_START, FG_RX_MSDU_END, FG_RX_ATTENTION, 2};
     for (unsigned i=0;i<10;++i) wlfw_put(message+28+i*2,offsets[i],2);
     return wlan_htc_send(htt_endpoint,message,sizeof(message));
 }

@@ -695,6 +695,8 @@ static unsigned fg_wifi_health(unsigned char *dst, unsigned cap) {
     p = fg_append_kv(dst, p, cap, "wifi_tx_busy ", totals->tx_busy);
     p = fg_append_kv(dst, p, cap, "wifi_tx_no_ack ", totals->tx_no_ack);
     p = fg_append_kv(dst, p, cap, "wifi_rx_delivered ", totals->rx_delivered);
+    p = fg_append_kv(dst, p, cap, "wifi_rx_wpa2_ccmp_confirmed ", totals->rx_wpa2_ccmp_confirmed);
+    p = fg_append_kv(dst, p, cap, "wifi_rx_wpa2_unclassified ", totals->rx_wpa2_unclassified);
     p = fg_append_kv(dst, p, cap, "wifi_rx_queue_full ", totals->rx_queue_full);
     p = fg_append_kv(dst, p, cap, "wifi_tx_slots ", totals->tx_slots);
     p = fg_append_kv(dst, p, cap, "wifi_assoc_fail ", totals->assoc_fail);
