@@ -111,9 +111,40 @@ const CARRY: f32 = 0.099;
 const SWIPE_CARD: bool = cfg!(swipe_card);
 /// The morning's window at its smallest on its path: about its tile.
 const SMALLEST: f32 = 0.02;
-/// At its smallest the window no longer follows the finger: a throw there reaches the tile in at
-/// most this (s), from rest it settles.
-const LAST_REACH: f32 = 0.04;
+/// Held, the window follows the finger one to one down to HELD_SOFT of its way, and from there
+/// gives way less and less, never smaller than HELD_LEAST (a rubber band): it is never in its
+/// tile under the finger, so letting go always leaves it a way to fly, on the close spring,
+/// carrying the throw. (The morning's window reached its tile under a fast finger and then
+/// went the last two percent in 40 ms: the owner, 4 December, "when you swipe fast the app
+/// closes super fast and instantaneous, not smooth at all".)
+const HELD_SOFT: f32 = 0.45;
+const HELD_LEAST: f32 = 0.22;
+/// A throw home takes at least this long to land (s): the hand's speed is carried, but a
+/// flick no faster than this, so the window is seen going into its tile.
+const MIN_FLIGHT: f32 = 0.18;
+/// The fastest a throw home leaves, in the even speed over MIN_FLIGHT: it glides in slowing to
+/// a tenth of it.
+const GLIDE_MOST: f32 = 2.5;
+
+/// The window's place on its path for the finger's `raw` one (HELD_SOFT, HELD_LEAST).
+fn held_p(raw: f32) -> f32 {
+    if raw >= HELD_SOFT {
+        raw.min(1.04)
+    } else {
+        // (as steep as the finger where it begins)
+        HELD_SOFT - band((HELD_SOFT - raw) / 0.55, HELD_SOFT - HELD_LEAST)
+    }
+}
+
+/// `held_p` undone.
+fn raw_for(p: f32) -> f32 {
+    if p >= HELD_SOFT {
+        p
+    } else {
+        HELD_SOFT - 0.55 * unband(HELD_SOFT - p, HELD_SOFT - HELD_LEAST)
+    }
+}
+
 /// The throw into the tile is the finger's speed over its last 50 ms, its lift counted where it
 /// was last (the morning's: a finger held still before it lets go throws nothing).
 const RECENT: u64 = 50_000_000;
@@ -359,6 +390,18 @@ impl Tile {
             }
         }
         ((lo + hi) / 2.0).max(SMALLEST)
+    }
+
+    /// `p_for_rise`, carried on past the tile (below 0) at the whole way home's rate: the finger's
+    /// own place for the window once it has gone above the tile's foot, which the rubber band
+    /// (`held_p`) still answers.
+    pub fn raw_for_rise(self, rise: f32) -> f32 {
+        let beyond = rise - (H as f32 - self.foot_at(0.0));
+        if beyond > 0.0 {
+            -beyond / (H as f32 - self.foot_at(0.0)).max(EDGE as f32)
+        } else {
+            self.p_for_rise(rise)
+        }
     }
 
     /// How far the app's foot has risen at `p`.
@@ -942,6 +985,9 @@ pub struct Motion {
     /// in THROWN_PX a second (wherever its tile is). A window at its smallest when the finger lets go creeps the last
     /// two percent into its tile, and the throw would be lost there; the tile takes this.
     thrown: f32,
+    /// A throw home glides into its tile on this τ (s) instead of its spring (`glide_for`); 0:
+    /// the spring.
+    glide: f32,
     /// The app has not drawn its first frame: only the face is drawn (`surface`).
     face_only: bool,
     /// The app's first frame came after the face had grown past FACE_ONLY: the face fades from
@@ -978,6 +1024,7 @@ impl Motion {
             at_home: false,
             landing: 0.0,
             thrown: 0.0,
+            glide: 0.0,
             face_only: false,
             reveal: None,
             under: None,
@@ -1030,6 +1077,7 @@ impl Motion {
             self.stepped = now;
             self.landing = 0.0;
         self.thrown = 0.0;
+        self.glide = 0.0;
             self.dirty = true;
             return;
         }
@@ -1287,7 +1335,7 @@ impl Motion {
             // the app's foot under the finger: where it was when the finger took it, and as far
             // again as the finger has risen since
             let rise = self.tile.rise_at(initial) - (y - from_y) as f32;
-            let p = self.tile.p_for_rise(rise).clamp(SMALLEST, 1.04);
+            let p = held_p(self.tile.raw_for_rise(rise).min(1.04));
             self.dirty |= p != self.p;
             self.p = p;
         }
@@ -1311,18 +1359,20 @@ impl Motion {
         if !SWIPE_CARD {
             // the morning's window: it stops where it is (an opening, a swipe going back) and its
             // foot follows the finger from there, already for the report that made it the gesture
-            let initial = match self.mode {
+            // (`initial`: the finger's own place for it, under the rubber band)
+            let initial = raw_for(match self.mode {
                 Mode::Path | Mode::Follow { .. } => self.p,
                 _ => self.card.a.clamp(SMALLEST, 1.0),
-            };
+            }).max(SMALLEST);
             self.mode = Mode::Follow { initial };
             let rise = self.tile.rise_at(initial) - (c.last.1 - from_y) as f32;
-            self.p = self.tile.p_for_rise(rise).clamp(SMALLEST, 1.04);
+            self.p = held_p(self.tile.raw_for_rise(rise).min(1.04));
             self.goal = 1.0;
             self.released = false;
             self.reveal = None;
             self.landing = 0.0;
         self.thrown = 0.0;
+        self.glide = 0.0;
             self.dirty = true;
             self.stepped = now.max(self.stepped);
             return;
@@ -1354,6 +1404,7 @@ impl Motion {
         self.reveal = None;
         self.landing = 0.0;
         self.thrown = 0.0;
+        self.glide = 0.0;
         self.dirty = true;
         self.stepped = now.max(self.stepped);
     }
@@ -1394,22 +1445,25 @@ impl Motion {
         let now = now.max(self.stepped);
         let rise = self.tile.rise_at(self.p);
         let mut per_row = self.tile.p_for_rise(rise + 1.0) - self.tile.p_for_rise(rise);
-        // At its smallest (the finger has gone on above the foot of a tile low on Home) the app no
-        // longer follows the finger, and its speed read through it was 0: there it goes on at the
-        // finger's speed as the whole way home measures it (the foot from the glass's to the
-        // tile's), so a flick lands within four frames, and a finger held still lets it settle.
-        let smallest = self.p <= SMALLEST + 1e-4;
-        if smallest {
+        // Under the rubber band (HELD_SOFT) the app hardly follows the finger, and its speed read
+        // through it would be lost: there it goes on at the finger's speed as the whole way home
+        // measures it (the foot from the glass's to the tile's), and a finger held still lets it
+        // settle.
+        let banded = self.p < HELD_SOFT;
+        if banded {
             per_row = -1.0 / (H as f32 - self.tile.foot_at(0.0)).max(EDGE as f32);
         }
         self.mode = Mode::Path;
         self.initial = self.p;
         self.initial_velocity = -speed * per_row;
-        if smallest {
-            let most = self.p / LAST_REACH;
-            self.initial_velocity = self.initial_velocity.clamp(-most, most);
-        }
         self.goal = if d.home { 0.0 } else { 1.0 };
+        if d.home {
+            // at most so fast that it glides in over MIN_FLIGHT without a leap on its first frame
+            // (GLIDE_MOST times the even speed)
+            let most = GLIDE_MOST * self.p / MIN_FLIGHT;
+            self.initial_velocity = self.initial_velocity.max(-most);
+        }
+        self.glide = if d.home { self.glide_for(self.initial_velocity) } else { 0.0 };
         self.released = true;
         self.landing = 0.0;
         // (up is below 0)
@@ -1467,6 +1521,7 @@ impl Motion {
         self.stepped = now;
         self.landing = 0.0;
         self.thrown = 0.0;
+        self.glide = 0.0;
         self.dirty = true;
     }
 
@@ -1513,7 +1568,6 @@ impl Motion {
         if !matches!(self.mode, Mode::Path) || self.goal != 0.0 || self.has_contact() || self.landing > 0.0 {
             return None;
         }
-        let spring = self.spring();
         let d = self.initial - self.goal;
         if d <= 0.0 {
             return None;
@@ -1521,7 +1575,7 @@ impl Motion {
         let mut t = self.elapsed;
         while t < self.elapsed + 1.5 {
             t += 0.0005;
-            let (position, velocity) = spring_at(&spring, d, self.initial_velocity, t);
+            let (position, velocity) = self.path_at(d, self.initial_velocity, t);
             if position <= 0.0 {
                 return Some((t - self.elapsed, self.rate_at_tile(velocity).max(self.thrown)));
             }
@@ -1530,6 +1584,45 @@ impl Motion {
             }
         }
         None
+    }
+
+    /// A throw home the close spring would land sooner than MIN_FLIGHT: it glides instead,
+    /// leaving at the hand's speed and slowing as a coasting scroll does (e^(−t/τ)), into its
+    /// tile at MIN_FLIGHT, still moving. The τ (s) for that, or 0: the spring.
+    fn glide_for(&self, v: f32) -> f32 {
+        let d = self.p;
+        if d <= 0.0 || v >= 0.0 || -v * MIN_FLIGHT <= d {
+            return 0.0;
+        }
+        let spring = self.tile.close_spring();
+        let mut t = 0.0;
+        while t < MIN_FLIGHT {
+            t += 0.002;
+            if spring_at(&spring, d, v, t).0 <= 0.0 {
+                break;
+            }
+        }
+        if t >= MIN_FLIGHT {
+            return 0.0;
+        }
+        // −v τ (1 − e^(−T/τ)) = d: the way grows with τ from 0 to −v T
+        let (mut lo, mut hi) = (1e-4f32, 50.0f32);
+        for _ in 0..40 {
+            let mid = math::sqrtf(lo * hi);
+            if -v * mid * (1.0 - math::expf(-MIN_FLIGHT / mid)) < d { lo = mid } else { hi = mid }
+        }
+        hi
+    }
+
+    /// Where the window is on its way `t` s after it was let go, from `d` of its way going `v`,
+    /// and how fast: its glide (`glide`), or its spring.
+    fn path_at(&self, d: f32, v: f32, t: f32) -> (f32, f32) {
+        if self.glide > 0.0 {
+            let k = math::expf(-t / self.glide);
+            (d + v * self.glide * (1.0 - k), v * k)
+        } else {
+            spring_at(&self.spring(), d, v, t)
+        }
     }
 
     /// The app's shrinking as it lands, a part of its size a second, for a speed of `v` along
@@ -1615,9 +1708,8 @@ impl Motion {
             self.reveal = (!over).then_some((t, r));
             self.dirty = true;
         }
-        let spring = self.spring();
         let d = self.initial - self.goal;
-        let (position, velocity) = spring_at(&spring, d, self.initial_velocity, self.elapsed);
+        let (position, velocity) = self.path_at(d, self.initial_velocity, self.elapsed);
         // Never past its place: the app lands in its tile the moment it reaches it (what is left
         // of its speed the tile takes, `nudge`), and it fills the glass again without going
         // beyond it. (iPhone's springs would carry it on by a percent or two and back.)
@@ -2539,9 +2631,13 @@ mod tests {
                 m.moved(360, *y, 16_000_000 * (k as u64 + 2));
                 let rise = m.tile.rise_at(m.p);
                 let want = (1582 - y) as f32;
-                // a tile high on Home: its foot reaches where the finger is; one low on Home is
-                // reached once the app is that small
-                assert!((rise - want).abs() < 0.5 || m.p <= SMALLEST + 1e-4, "tile {:?}: rise {rise} for {want}", (tile.y, tile.h));
+                // one to one down to HELD_SOFT of its way; from there it gives way less and less,
+                // never into its tile under the finger
+                if m.p > HELD_SOFT + 1e-3 {
+                    assert!((rise - want).abs() < 0.5, "tile {:?}: rise {rise} for {want}", (tile.y, tile.h));
+                } else {
+                    assert!(m.p > HELD_LEAST && rise <= want + 0.5, "tile {:?}: p {}", (tile.y, tile.h), m.p);
+                }
             }
         }
     }
@@ -2567,7 +2663,7 @@ mod tests {
     }
     #[cfg(not(swipe_card))]
     #[test]
-    fn the_window_keeps_the_fingers_speed_into_its_tile_without_a_jump() {
+    fn the_window_keeps_the_fingers_speed_into_its_tile_without_a_leap() {
         for tile in TILES {
             let mut m = Motion::opened(1, tile, 0);
             m.grab(360, 1590, 0);
@@ -2581,7 +2677,10 @@ mod tests {
             m.release(10 * 16_666_667 + 2_000_000);
             m.advance(11 * 16_666_667);
             let first = last - m.p;
-            assert!(first > 0.0 && first < step * 2.0 + 0.01, "the first frame after the release goes on as the finger did: {first} after {step}");
+            // as the finger did, or (under the rubber band, where the window held back) thrown
+            // on at the hand's speed, never faster than the glide's start (GLIDE_MOST)
+            let most = GLIDE_MOST * last / MIN_FLIGHT / 60.0;
+            assert!(first > 0.0 && first < (step * 2.0 + 0.01).max(most * 1.1), "the first frame after the release goes on as the finger did: {first} after {step}");
         }
     }
     #[cfg(not(swipe_card))]
@@ -2603,7 +2702,8 @@ mod tests {
             assert!(!look.small && !look.small_soon, "sampled whole");
             faces.push(look.cover);
         }
-        assert!(faces.first() == Some(&0) && faces.last() == Some(&256), "the face comes in as it shrinks: {faces:?}");
+        // (most of the way in under the finger, whole once it flies home)
+        assert!(faces.first() == Some(&0) && *faces.last().unwrap() >= 200, "the face comes in as it shrinks: {faces:?}");
         assert!(faces.windows(2).all(|w| w[1] >= w[0]), "{faces:?}");
     }
     #[cfg(not(swipe_card))]
@@ -2640,29 +2740,31 @@ mod tests {
     }
     #[cfg(not(swipe_card))]
     #[test]
-    fn a_flick_past_a_low_tile_keeps_its_speed_and_lands_at_once() {
-        // the finger rises above the foot of a row low on Home: the app is at its smallest under
-        // it, and the flick's speed must not be lost there
-        let tile = TILES[2];
-        let mut m = Motion::opened(1, tile, 0);
-        let at = swipe(&mut m, 4, 60, 12_000_000);
-        assert!(m.p <= SMALLEST + 1e-4 && m.goal == 0.0, "{}", m.p);
-        let fr = frames(&mut m, at);
-        assert!(fr.len() <= 5 && m.landed(), "a flick lands within five frames: {fr:?}");
-        // easing in: each frame a smaller step than the last, the first no jump from rest
-        let mut was = m.tile.at(SMALLEST).y;
-        let mut last_step = i32::MAX;
-        for &(p, _) in &fr {
-            assert!(p >= 0.0);
-            let y = m.tile.at(p).y;
-            assert!(y - was <= last_step && y - was <= 14, "{fr:?}");
-            last_step = y - was;
-            was = y;
+    fn a_flick_flies_into_its_tile_and_is_seen_going() {
+        // a fast flick: the window is short of its tile under the finger, and let go it flies
+        // the rest on the close spring, at the hand's speed but for MIN_FLIGHT at least, each
+        // frame a smaller step than the last (the owner, 4 December: a fast swipe closed
+        // "super fast and instantaneous, not smooth at all")
+        for tile in TILES {
+            let mut m = Motion::opened(1, tile, 0);
+            let at = swipe(&mut m, 4, 60, 12_000_000);
+            assert!(m.p > HELD_LEAST && m.goal == 0.0, "{}", m.p);
+            let fr = frames(&mut m, at);
+            assert!(m.landed(), "{fr:?}");
+            let took = fr.len() as f32 / 60.0;
+            assert!(took >= MIN_FLIGHT && took < 0.45, "{took} s: {fr:?}");
+            let mut was = m.initial;
+            let mut last_step = f32::MAX;
+            for &(p, _) in &fr {
+                let step = was - p;
+                // (a throw slower than the spring's own pull, into a tile far from the finger
+                // or above the glass, picks up speed from it first, never with a leap)
+                assert!(step >= 0.0 && step <= last_step * 1.6 + 1e-4, "{tile:?}: {fr:?}");
+                last_step = step;
+                was = p;
+            }
         }
     }
-    /// Home is told of the landing as the window is let go: the time told is the frame it
-    /// lands on (within that frame), and how hard is what it lands with; a hard flick gives
-    /// way faster than a slow drag (the owner, 4 December: the bounce felt delayed).
     #[cfg(not(swipe_card))]
     #[test]
     fn the_landing_is_known_as_the_window_is_let_go() {
