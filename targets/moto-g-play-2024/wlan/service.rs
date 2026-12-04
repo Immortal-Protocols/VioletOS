@@ -22,6 +22,7 @@ extern "C" {
     fn fg_driver_available() -> i32;
     fn fg_driver_start() -> i32;
     fn fg_driver_poll();
+    fn fg_driver_rx_ready() -> i32;
     fn fg_driver_scan_started() -> i32;
     fn fg_driver_scan(start: i32) -> i32;
     fn fg_driver_join(pmk: *const u8, open: u32) -> i32;
@@ -551,9 +552,9 @@ pub fn run() -> ! {
         }
         let mut request = Message::default();
         if unsafe { ipc_try_receive(SERVER, &mut request) } == 0 {
-            // While frames are arriving go round again at once (giving the
-            // CPU to any service of Radio's priority); nap only when quiet.
-            if state.connected != 0 && unsafe { station_net_frames() } != 0 {
+            // A completion can contain control work before the next Ethernet
+            // indication. Check the next ready descriptors before the idle nap.
+            if state.connected != 0 && unsafe { station_net_frames() != 0 || fg_driver_rx_ready() != 0 } {
                 unsafe { yield_cpu() };
             } else {
                 unsafe { delay_ms(1) };

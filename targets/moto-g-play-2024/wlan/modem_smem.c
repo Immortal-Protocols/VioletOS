@@ -4,6 +4,7 @@ void live_usb_poll(void);
  */
 #include <stdint.h>
 #include "memory.h"
+#include "ce_rx.h"
 
 #define SMEM_BASE 0x46000000ul
 #define SMEM_TOC 0x1ff000u
@@ -555,7 +556,6 @@ static unsigned wlan_context_base;
 #include "wlan_dma.inc"
 #endif
 
-struct WlanCeSlot { unsigned long address; unsigned short bytes, flags; unsigned hash; };
 static unsigned ce_receive;
 #ifndef FOGONA_RADIO
 static unsigned long next_ce_report;
@@ -1164,7 +1164,6 @@ static void wlan_receive_once(void (*log_value)(const char *, unsigned long))
         wmi_scan_stats_pending=0;
         log_value("wlan RF: requested aggregate pdev stats ",1);
     }
-    static const unsigned receive_pipes[]={1,2,9,10};
     for (unsigned i=0;i<sizeof(receive_pipes)/sizeof(receive_pipes[0]);++i) {
         unsigned index=receive_pipes[i];
         if (!(ce_receive&(1u<<index))) continue;
@@ -1905,6 +1904,12 @@ static void fg_sample_modem(volatile struct FgWlanHandoff *status)
         status->modem_sampled = 1;
         break;
     }
+}
+
+int fg_driver_rx_ready(void)
+{
+    return discovery.running && fg_ce_rx_ready((const volatile uint8_t *)(uintptr_t)WLAN_DMA_PA,
+                                               ce_receive, ce_read_index);
 }
 
 void fg_driver_poll(void)
