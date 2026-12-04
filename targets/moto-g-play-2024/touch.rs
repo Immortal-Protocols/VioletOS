@@ -551,8 +551,13 @@ pub extern "C" fn touch_irq_start() -> bool {
     // enable INTR_ENABLE. (SM6225 pinctrl-msm.c: intr_detection_width=2 requires
     // POLARITY=1 for EDGE_FALLING and intr_ack_high=0 so write 0 clears INTR_STATUS.)
     wr32(GPIO80_VA + 0x08, GPIO80_INTR_CFG_MASKED);
+    let _ = rd32(GPIO80_VA + 0x08);
     wr32(GPIO80_VA + 0x0c, 0);
+    // Read back INTR_STATUS so the posted TLMM AHB write clears the latch before
+    // INTR_ENABLE turns on (GIC INTID 259 is already enabled at the distributor).
+    let _ = rd32(GPIO80_VA + 0x0c);
     wr32(GPIO80_VA + 0x08, GPIO80_INTR_CFG_ARMED);
+    let _ = rd32(GPIO80_VA + 0x08);
     true
 }
 
@@ -563,8 +568,10 @@ pub extern "C" fn touch_irq_take() -> bool {
         return false;
     }
     // Clear INTR_STATUS BEFORE reading SPI so any fresh falling edge arriving during
-    // the ~550 us SPI transaction re-latches cleanly.
+    // the ~550 us SPI transaction re-latches cleanly, and read back to flush the
+    // posted write out of the TLMM AHB bridge before any GIC deactivation.
     wr32(GPIO80_VA + 0x0c, 0);
+    let _ = rd32(GPIO80_VA + 0x0c);
     unsafe {
         IRQ_LO_COUNT = IRQ_LO_COUNT.wrapping_add(1);
         telem_set(4, IRQ_LO_COUNT);
@@ -583,6 +590,7 @@ pub extern "C" fn touch_irq_still_low() -> bool {
         return false;
     }
     wr32(GPIO80_VA + 0x0c, 0);
+    let _ = rd32(GPIO80_VA + 0x0c);
     unsafe {
         IRQ_LO_COUNT = IRQ_LO_COUNT.wrapping_add(1);
         telem_set(4, IRQ_LO_COUNT);
@@ -594,7 +602,9 @@ pub extern "C" fn touch_irq_still_low() -> bool {
 #[no_mangle]
 pub extern "C" fn touch_irq_stop() {
     wr32(GPIO80_VA + 0x08, GPIO80_INTR_CFG_OFF);
+    let _ = rd32(GPIO80_VA + 0x08);
     wr32(GPIO80_VA + 0x0c, 0);
+    let _ = rd32(GPIO80_VA + 0x0c);
 }
 
 #[cfg(not(test))]

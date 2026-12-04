@@ -1698,4 +1698,122 @@ fn fogona_zerocopy_dual_pipe_app_band_and_covered_transitions() {
     let _ = b.vsync(&mut d);
     assert!(b.zc_hw_active, "returning to Mode::App re-enables zero-copy dual-pipe mode");
     assert_eq!(b.shown_pixel(360, 800), 0xffaa_bbcc);
+
+    // 6. Partial-width dirty rect overlapping the band passes only the clipped
+    //    sub-band x0..x1 rect to clean_open (never rows 0..72, never full-width).
+    b.cleaned_open.clear();
+    let mut tile = protocol::Message::new(protocol::EXECUTE, protocol::SCREEN_SHOW, (40 << 16) | 80);
+    tile.arg = (494 << 16) | 194; // 114x454 tile extending into rows 40..72
+    tile.data[0] = 0;
+    assert_eq!(d.call(&mut b, open, tile).op, protocol::OK);
+    assert_eq!(b.cleaned_open, vec![(0, Rect::new(80, 72, 194, 494))]);
+    assert!(b.vsync(&mut d));
+}
+
+#[test]
+fn fogona_vsync_drain_never_writes_mdp_intr_while_gic_unmasked() {
+    // Models Fogona Board's INTID 218 state machine in services/display/process.rs:
+    // MDP_INTR_EN=0 and MDP_INTR_CLEAR must NEVER be written while !frame_masked
+    // (GIC INTID 218 Inactive & Enabled), avoiding GICv3 ICC_IAR1_EL1==1023 spurious IRQs.
+    struct IrqModel {
+        frame_wanted: bool,
+        frame_masked: bool,
+        fg_drain_vsync: bool,
+        fg_pending_fc: u32,
+        fb_pending: Option<usize>,
+        fc: u32,
+        mdp_intr_en: bool,
+        spurious_races: u32,
+        completed: Vec<usize>,
+    }
+    impl IrqModel {
+        fn want(&mut self, on: bool) {
+            if on {
+                if !self.frame_wanted {
+                    self.frame_wanted = true;
+                    // MDP_INTR_EN was 0 so clearing status cannot deassert an active wire.
+                    assert!(!self.mdp_intr_en);
+                    self.mdp_intr_en = true;
+                }
+                if self.frame_masked {
+                    self.frame_masked = false; // irq_ack(SLOT_FRAME_IRQ)
+                }
+            } else if self.frame_wanted {
+                if !self.frame_masked {
+                    self.fg_drain_vsync = true;
+                } else {
+                    self.frame_wanted = false;
+                    self.mdp_intr_en = false;
+                }
+            }
+        }
+        fn commit(&mut self, buf: usize) {
+            self.fg_pending_fc = self.fc;
+            self.fb_pending = Some(buf);
+            self.want(true);
+        }
+        fn wait_ready(&mut self) {
+            if let Some(buf) = self.fb_pending.take() {
+                self.fc += 1; // VSync latched old flip
+                self.completed.push(buf);
+                self.want(false);
+                if !self.frame_masked && !self.mdp_intr_en {
+                    self.spurious_races += 1;
+                }
+            }
+        }
+        fn frame_signal(&mut self) {
+            self.frame_masked = true; // GIC holds INTID 218 Active until irq_ack
+            if self.fg_drain_vsync {
+                self.fg_drain_vsync = false;
+                if self.fb_pending.is_none() {
+                    self.want(false);
+                    return;
+                }
+                if self.fc == self.fg_pending_fc {
+                    self.frame_masked = false; // re-ack for newer flip
+                    return;
+                }
+            }
+            if let Some(buf) = self.fb_pending.take() {
+                self.completed.push(buf);
+                self.want(false);
+            }
+        }
+    }
+
+    // Case 1: wait_scanout_ready() followed by no new commit drains cleanly without race.
+    let mut m = IrqModel {
+        frame_wanted: false,
+        frame_masked: true,
+        fg_drain_vsync: false,
+        fg_pending_fc: 0,
+        fb_pending: None,
+        fc: 10,
+        mdp_intr_en: false,
+        spurious_races: 0,
+        completed: Vec::new(),
+    };
+    m.commit(1);
+    assert!(!m.frame_masked && m.mdp_intr_en);
+    m.wait_ready();
+    assert_eq!(m.spurious_races, 0);
+    assert!(m.mdp_intr_en, "MDP_INTR_EN stayed armed until GIC masked it");
+    m.frame_signal();
+    assert!(m.frame_masked && !m.mdp_intr_en, "frame_signal masked MDP_INTR_EN while Active");
+    assert_eq!(m.completed, vec![1]);
+
+    // Case 2: wait_scanout_ready() immediately followed by a new commit before drained VSync arrives.
+    m.commit(0);
+    m.wait_ready(); // fc becomes 12, buf 0 completed
+    m.commit(1);    // fg_pending_fc = 12, buf 1 armed
+    m.frame_signal(); // drained VSync from fc 11->12 arrives while fc == 12
+    assert_eq!(m.fb_pending, Some(1), "drained VSync must not prematurely complete buf 1");
+    assert!(!m.frame_masked && m.mdp_intr_en, "re-acked for buf 1's own VSync");
+    m.fc += 1;      // real VSync for buf 1 (fc 12->13)
+    m.frame_signal();
+    assert_eq!(m.fb_pending, None);
+    assert!(m.frame_masked && !m.mdp_intr_en);
+    assert_eq!(m.completed, vec![1, 0, 1]);
+    assert_eq!(m.spurious_races, 0);
 }

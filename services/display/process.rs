@@ -272,6 +272,11 @@ struct Board {
     zc_flips: u32,
     gpu_blits: u32,
     fg_boot_layer0: u32,
+    /// An in-flight VSync IRQ left armed across `wait_scanout_ready()` / `scanout_poll_late()`
+    /// so `MDP_INTR_EN` and `MDP_INTR_CLEAR` are never written while GIC INTID 218 is unmasked.
+    fg_drain_vsync: bool,
+    /// `INTF_FRAME_COUNT` captured just before `CTL_FLUSH` for the current pending flip.
+    fg_pending_fc: u32,
 }
 
 fn mdss_r32(addr: usize) -> u32 {
@@ -286,6 +291,19 @@ fn mdss_w32(addr: usize, val: u32) {
     }
 }
 
+/// Clear MDP_TOP interrupt status bits and read back `MDP_INTR_STATUS` so the
+/// posted AHB write crosses into the MDSS clock domain and deasserts the GIC
+/// level-high line before `MDP_INTR_EN` is enabled or INTID 218 is deactivated.
+fn fg_clear_mdp_intr(mask: u32) {
+    mdss_w32(FG_MDP_TOP + MDP_INTR_CLEAR, mask);
+    let check = mask & MDP_INTR_INTF1_VSYNC;
+    for _ in 0..64 {
+        if (mdss_r32(FG_MDP_TOP + MDP_INTR_STATUS) & check) == 0 {
+            break;
+        }
+    }
+}
+
 fn fg_clear_stray_mdss_irqs() {
     mdss_w32(FG_MDP_TOP + MDP_INTR2_EN, 0);
     mdss_w32(FG_MDP_TOP + MDP_INTR2_CLEAR, 0xffff_ffff);
@@ -296,11 +314,13 @@ fn fg_clear_stray_mdss_irqs() {
     mdss_w32(FG_DSI0 + DSI_ERR_INT_MASK0, 0xffff_ffff);
     let dsi_ic = mdss_r32(FG_DSI0 + DSI_INT_CTRL);
     mdss_w32(FG_DSI0 + DSI_INT_CTRL, (dsi_ic & !0xa22a_aa02) | (dsi_ic & 0x5711_5501));
+    let _ = mdss_r32(FG_MDP_TOP + MDP_INTR_STATUS);
 }
 
 fn fg_quiesce_all_mdss_irqs() {
     mdss_w32(FG_MDP_TOP + MDP_INTR_EN, 0);
-    mdss_w32(FG_MDP_TOP + MDP_INTR_CLEAR, 0xffff_ffff);
+    let _ = mdss_r32(FG_MDP_TOP + MDP_INTR_EN);
+    fg_clear_mdp_intr(0xffff_ffff);
     fg_clear_stray_mdss_irqs();
 }
 
@@ -358,6 +378,40 @@ unsafe fn dcache(mut a: usize, end: usize, invalidate: bool) {
         while a < end {
             core::arch::asm!("dc cvac, {0}", in(reg) a);
             a += line;
+        }
+    }
+    core::arch::asm!("dsb sy");
+}
+
+/// Clean a 2D pixel rectangle `r` in a `W`-wide BGRA surface to Point of
+/// Coherency with one `CTR_EL0` read and one trailing `dsb sy`. Full-width
+/// rects run as one contiguous pass; partial-width rects clean only `x0..x1`
+/// per row instead of the full scanline width.
+#[cfg(target_arch = "aarch64")]
+unsafe fn dcache_clean_rect(base: usize, r: Rect) {
+    if r.is_empty() {
+        return;
+    }
+    let ctr: u64;
+    core::arch::asm!("mrs {0}, ctr_el0", out(reg) ctr);
+    let line = 4usize << ((ctr >> 16) & 0xf);
+    let mask = !(line - 1);
+    if r.x0 == 0 && r.x1 == W {
+        let mut a = (base + (r.y0 * W) as usize * 4) & mask;
+        let end = base + (r.y1 * W) as usize * 4;
+        while a < end {
+            core::arch::asm!("dc cvac, {0}", in(reg) a);
+            a += line;
+        }
+    } else {
+        for y in r.y0..r.y1 {
+            let row = base + (y * W) as usize * 4;
+            let mut a = (row + r.x0 as usize * 4) & mask;
+            let end = row + r.x1 as usize * 4;
+            while a < end {
+                core::arch::asm!("dc cvac, {0}", in(reg) a);
+                a += line;
+            }
         }
     }
     core::arch::asm!("dsb sy");
@@ -909,20 +963,8 @@ impl Hardware for Board {
         let idx = buf & 1;
         if !self.gpu_dma[idx] {
             #[cfg(target_arch = "aarch64")]
-            {
-                let surface = OPEN_SURFACE[idx];
-                let (mut a, end) = (surface + (r.y0 * W) as usize * 4, surface + (r.y1 * W) as usize * 4);
-                unsafe {
-                    let ctr: u64;
-                    core::arch::asm!("mrs {0}, ctr_el0", out(reg) ctr);
-                    let line = 4usize << ((ctr >> 16) & 0xf);
-                    a &= !(line - 1);
-                    while a < end {
-                        core::arch::asm!("dc cvac, {0}", in(reg) a);
-                        a += line;
-                    }
-                    core::arch::asm!("dsb sy");
-                }
+            unsafe {
+                dcache_clean_rect(OPEN_SURFACE[idx], r);
             }
         }
         let h = r.y1 - r.y0;
@@ -962,27 +1004,20 @@ impl Hardware for Board {
         if !cfg!(moto_board) {
             return;
         }
-        let (mut a, end) = (SCANOUT + (y0 * W) as usize * 4, SCANOUT + (y1 * W) as usize * 4);
+        let (a, end) = (SCANOUT + (y0 * W) as usize * 4, SCANOUT + (y1 * W) as usize * 4);
         #[cfg(target_arch = "aarch64")]
         unsafe {
-            // EL0 may clean by address (the kernel sets SCTLR_EL1.UCI,
-            // CONFIG_AARCH64_USER_CACHE_ENABLE): no system call a line.
-            let ctr: u64;
-            core::arch::asm!("mrs {0}, ctr_el0", out(reg) ctr);
-            let line = 4usize << ((ctr >> 16) & 0xf);
-            a &= !(line - 1);
-            while a < end {
-                core::arch::asm!("dc cvac, {0}", in(reg) a);
-                a += line;
-            }
-            core::arch::asm!("dsb sy");
+            dcache(a, end, false);
         }
         #[cfg(not(target_arch = "aarch64"))]
-        while a < end {
-            // One 64 KiB frame at a time (the kernel refuses a range across one).
-            let next = ((a & !0xffff) + 0x10000).min(end);
-            unsafe { vspace_clean(SLOT_VSPACE, a, next) };
-            a = next;
+        {
+            let mut a = a;
+            while a < end {
+                // One 64 KiB frame at a time (the kernel refuses a range across one).
+                let next = ((a & !0xffff) + 0x10000).min(end);
+                unsafe { vspace_clean(SLOT_VSPACE, a, next) };
+                a = next;
+            }
         }
     }
     fn glyph(&self, c: u8) -> Option<[u8; 5]> {
@@ -1042,45 +1077,53 @@ impl Hardware for Board {
     fn clean_open(&mut self, buf: usize, r: Rect) {
         // The Open Runtime writes its surfaces cached; the layer reads memory.
         // Display maps them read-only, which a clean by address needs (EL0, as
-        // for scanout in `clean`). Whole rows: one contiguous range. On Fogona,
-        // GPU-DMA-written surfaces are already in DRAM so cache clean is skipped.
+        // for scanout in `clean`). Clamped to the active layer bounds so rows
+        // covered by DMA0 (0..72) are never cleaned for VIG0, and partial-width
+        // rects clean only x0..x1 per row. On Fogona, GPU-DMA-written surfaces
+        // are already in DRAM so cache clean is skipped.
         #[cfg(target_arch = "aarch64")]
-        if ((cfg!(moto_board) && self.engine.is_some()) || (FLIPS && self.zc_ready)) && r.y0 < r.y1 {
+        if (cfg!(moto_board) && self.engine.is_some()) || (FLIPS && self.zc_ready) {
             let idx = buf & 1;
             if cfg!(fogona_board) && self.gpu_dma[idx] {
                 return;
             }
-            let surface = OPEN_SURFACE[idx];
-            let (mut a, end) = (surface + (r.y0 * W) as usize * 4, surface + (r.y1 * W) as usize * 4);
-            unsafe {
-                let ctr: u64;
-                core::arch::asm!("mrs {0}, ctr_el0", out(reg) ctr);
-                let line = 4usize << ((ctr >> 16) & 0xf);
-                a &= !(line - 1);
-                while a < end {
-                    core::arch::asm!("dc cvac, {0}", in(reg) a);
-                    a += line;
-                }
-                core::arch::asm!("dsb sy");
+            let r = r.intersect(&self.layer.unwrap_or(SCREEN));
+            if !r.is_empty() {
+                unsafe { dcache_clean_rect(OPEN_SURFACE[idx], r) };
             }
         }
         let _ = (buf, r);
     }
     fn want_frame_done(&mut self, on: bool) {
         if cfg!(fogona_board) {
-            if !self.writable || on == self.frame_wanted {
+            if !self.writable {
                 return;
             }
-            self.frame_wanted = on;
             if on {
-                // Only clear INTF status while masked before unmasking INTR_EN.
-                mdss_w32(FG_MDP_TOP + MDP_INTR_CLEAR, 0xffff_ffff);
-                mdss_w32(FG_MDP_TOP + MDP_INTR_EN, MDP_INTR_INTF1_VSYNC);
-            } else {
-                mdss_w32(FG_MDP_TOP + MDP_INTR_EN, 0);
-            }
-            if on && self.frame_masked && self.frame_strays < 16 {
-                self.frame_masked = unsafe { irq_ack(SLOT_FRAME_IRQ) } != 0;
+                if !self.frame_wanted {
+                    self.frame_wanted = true;
+                    // Clear stale status while MDP_INTR_EN is still 0 (with readback
+                    // confirming bit 27 cleared), then enable VSync + readback before
+                    // deactivating GIC INTID 218.
+                    fg_clear_mdp_intr(0xffff_ffff);
+                    mdss_w32(FG_MDP_TOP + MDP_INTR_EN, MDP_INTR_INTF1_VSYNC);
+                    let _ = mdss_r32(FG_MDP_TOP + MDP_INTR_EN);
+                }
+                if self.frame_masked && self.frame_strays < 16 {
+                    self.frame_masked = unsafe { irq_ack(SLOT_FRAME_IRQ) } != 0;
+                }
+            } else if self.frame_wanted {
+                if !self.frame_masked {
+                    // Never clear MDP_INTR_EN while GIC INTID 218 is unmasked:
+                    // deasserting a level-high SPI before Core 0 reads ICC_IAR1_EL1
+                    // produces a GICv3 spurious interrupt (1023). Let the in-flight
+                    // VSync complete and mask MDP_INTR_EN inside `frame_signal()`.
+                    self.fg_drain_vsync = true;
+                } else {
+                    self.frame_wanted = false;
+                    mdss_w32(FG_MDP_TOP + MDP_INTR_EN, 0);
+                    let _ = mdss_r32(FG_MDP_TOP + MDP_INTR_EN);
+                }
             }
             return;
         }
@@ -1142,12 +1185,17 @@ impl Hardware for Board {
         if fb_p.is_none() && zc_p.is_none() {
             return;
         }
-        self.want_frame_done(false);
         let fc0 = mdss_r32(FG_INTF_1 + INTF_FRAME_COUNT);
         let start = self.ticks();
         let limit = 25 * self.ticks_per_ms().max(1);
         while mdss_r32(FG_INTF_1 + INTF_FRAME_COUNT) == fc0 && self.ticks().wrapping_sub(start) < limit {}
-        mdss_w32(FG_MDP_TOP + MDP_INTR_CLEAR, 0xffff_ffff);
+        // Leave MDP_INTR_EN / MDP_INTR_CLEAR untouched while INTID 218 is unmasked;
+        // `want_frame_done(false)` marks `fg_drain_vsync` so `frame_signal()` clears
+        // and masks safely while INTID 218 is Active in GIC.
+        self.want_frame_done(false);
+        if self.frame_masked {
+            fg_clear_mdp_intr(0xffff_ffff);
+        }
         if let Some((buf, _)) = fb_p {
             self.fb_front = buf;
             self.fb_back = 1 - buf;
@@ -1244,6 +1292,7 @@ impl Hardware for Board {
                 mdss_w32(FG_CTL_0 + CTL_LAYER_0, CTL_LAYER0_DUAL);
                 fg_clear_layer_ext();
                 mdss_w32(FG_CTL_0 + CTL_FETCH_PIPE_ACTIVE, CTL_FETCH_VIG0 | CTL_FETCH_DMA0);
+                self.fg_pending_fc = mdss_r32(FG_INTF_1 + INTF_FRAME_COUNT);
                 mdss_w32(
                     FG_CTL_0 + CTL_FLUSH,
                     CTL_FLUSH_VIG0 | CTL_FLUSH_DMA0 | CTL_FLUSH_LM0 | CTL_FLUSH_CTL,
@@ -1265,6 +1314,7 @@ impl Hardware for Board {
                     flush |= CTL_FLUSH_DMA0;
                     self.fb_pending = Some((back, now));
                 }
+                self.fg_pending_fc = mdss_r32(FG_INTF_1 + INTF_FRAME_COUNT);
                 mdss_w32(FG_CTL_0 + CTL_FLUSH, flush);
             }
             self.want_frame_done(true);
@@ -1288,6 +1338,7 @@ impl Hardware for Board {
             mdss_w32(FG_CTL_0 + CTL_LAYER_0, self.fg_boot_layer0);
             fg_clear_layer_ext();
             mdss_w32(FG_CTL_0 + CTL_FETCH_PIPE_ACTIVE, CTL_FETCH_VIG0);
+            self.fg_pending_fc = mdss_r32(FG_INTF_1 + INTF_FRAME_COUNT);
             mdss_w32(
                 FG_CTL_0 + CTL_FLUSH,
                 CTL_FLUSH_VIG0 | CTL_FLUSH_DMA0 | CTL_FLUSH_LM0 | CTL_FLUSH_CTL,
@@ -1300,6 +1351,7 @@ impl Hardware for Board {
             }
         } else if fb_update {
             mdss_w32(FG_VIG0 + SSPP_SRC0_ADDR, FG_SCANOUT_PA[back]);
+            self.fg_pending_fc = mdss_r32(FG_INTF_1 + INTF_FRAME_COUNT);
             mdss_w32(FG_CTL_0 + CTL_FLUSH, CTL_FLUSH_VIG0 | CTL_FLUSH_CTL);
             self.fb_pending = Some((back, now));
         } else {
@@ -1318,11 +1370,27 @@ impl Board {
             self.frame_masked = true;
             self.frame_irqs = self.frame_irqs.wrapping_add(1);
             let status = mdss_r32(FG_MDP_TOP + MDP_INTR_STATUS);
-            mdss_w32(FG_MDP_TOP + MDP_INTR_CLEAR, status | MDP_INTR_INTF1_VSYNC);
+            fg_clear_mdp_intr(status | MDP_INTR_INTF1_VSYNC);
             let done = status & MDP_INTR_INTF1_VSYNC != 0;
             if !done {
                 self.frame_strays = self.frame_strays.wrapping_add(1);
                 fg_clear_stray_mdss_irqs();
+            }
+            if self.fg_drain_vsync {
+                self.fg_drain_vsync = false;
+                let has_pending = self.fb_pending.is_some() || self.zc_pending.is_some();
+                if !has_pending {
+                    self.want_frame_done(false);
+                    return false;
+                }
+                if done && mdss_r32(FG_INTF_1 + INTF_FRAME_COUNT) == self.fg_pending_fc {
+                    // This VSync belonged to the flip drained by `wait_scanout_ready()`
+                    // or `scanout_poll_late()`; keep waiting for the newer flip's VSync.
+                    if self.frame_wanted && self.frame_strays < 16 {
+                        self.frame_masked = unsafe { irq_ack(SLOT_FRAME_IRQ) } != 0;
+                    }
+                    return false;
+                }
             }
             let mut flipped = false;
             if done {
@@ -1544,6 +1612,8 @@ pub fn run() -> ! {
         zc_flips: 0,
         gpu_blits: 0,
         fg_boot_layer0: (1 << 24) | (2 << 0),
+        fg_drain_vsync: false,
+        fg_pending_fc: 0,
     };
     board.probe();
     // The beam's registers and its burst (4 ms), once, before anything is
