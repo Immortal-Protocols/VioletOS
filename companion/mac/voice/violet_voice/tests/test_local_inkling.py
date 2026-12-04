@@ -1,6 +1,7 @@
 """Unit tests verifying Inkling thinking traces and control tokens never leak into speech/UI."""
 from __future__ import annotations
 
+import json
 import sys
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -79,6 +80,33 @@ class TestLocalInklingSanitizer(unittest.TestCase):
 
 
 class TestLocalChatAvailability(unittest.TestCase):
+    def test_explicit_app_retry_confirms_only_a_submitted_build(self):
+        request = "Dice roller for D20, D10, D6 and D4"
+        tool = Mock(return_value={"ok": True, "task_id": 1})
+        chat = LocalInklingChat(lambda: "", local_only=True, tool_executor=tool)
+        chat.ready.set()
+        spoken = []
+        with patch("violet_voice.local_inkling._chat_completion") as complete:
+            complete.return_value = {"choices": [{"message": {"content": "Trying again now."}}]}
+            reply = chat.turn("Okay, can you try that dice rolling app again, please?", spoken.append, lambda: False)
+            self.assertIn("couldn’t queue", reply)
+            self.assertEqual(spoken, [reply])
+            tool.assert_not_called()
+            self.assertEqual(complete.call_args.args[1]["tool_choice"]["function"]["name"], "build_app")
+            complete.return_value = {"choices": [{"message": {"tool_calls": [{
+                "function": {"name": "build_app", "arguments": json.dumps({"request": request})}
+            }]}}]}
+            self.assertEqual(chat.turn("Retry the dice roller app.", spoken.append, lambda: False),
+                             "I queued the build.")
+            tool.assert_called_once_with("build_app", {"request": request})
+            tool.return_value = {"ok": False, "message": "A build is already running."}
+            self.assertEqual(chat.turn("Retry the dice roller app.", spoken.append, lambda: False),
+                             "A build is already running.")
+        with patch("violet_voice.local_inkling._chat_completion") as complete:
+            complete.return_value = {"choices": [{"message": {"content": "The build failed."}}]}
+            chat.turn("Why did the retry of the app fail?", spoken.append, lambda: False)
+            self.assertNotIn("tool_choice", complete.call_args.args[1])
+
     def test_startup_requires_a_chat_response(self):
         chat = LocalInklingChat(lambda: "", log=Mock())
         with patch("violet_voice.local_inkling._chat_completion", side_effect=ConnectionRefusedError):

@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -35,7 +36,8 @@ class BuildResult:
 
 
 def _call_nano(port: int, messages: list[dict], *, model: str = "flint", max_tokens: int = 1600,
-               temperature: float = 0.0, reasoning_effort: str = "none", timeout: float = 90.0) -> tuple[str, float]:
+               temperature: float = 0.0, reasoning_effort: str = "none", timeout: float = 90.0,
+               busy_timeout: float = 45.0, on_busy: Callable[[], None] | None = None) -> tuple[str, float]:
     url = f"http://127.0.0.1:{port}/v1/chat/completions"
     payload = {
         "model": model,
@@ -50,8 +52,29 @@ def _call_nano(port: int, messages: list[dict], *, model: str = "flint", max_tok
     )
     t0 = time.monotonic()
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(req, timeout=timeout) as r:
-        body = json.load(r)
+    busy_deadline = t0 + busy_timeout
+    delay = 0.25
+    waiting = False
+    while True:
+        try:
+            with opener.open(req, timeout=timeout) as response:
+                body = json.load(response)
+            break
+        except urllib.error.HTTPError as error:
+            if error.code != 429:
+                error.close()
+                raise
+            error.close()
+            # Inkling runs one native sequence. Voice may still be finishing
+            # the turn that submitted this build.
+            remaining = busy_deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError("Inkling stayed busy. Try the build again when the conversation is idle.") from error
+            if not waiting and on_busy is not None:
+                on_busy()
+            waiting = True
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2, 2.0)
     dt = time.monotonic() - t0
     msg = body["choices"][0]["message"]
     content = msg.get("content") or ""
@@ -161,6 +184,8 @@ def build_app_local(
                 port, messages, model=model,
                 max_tokens=1800 if chosen_lang == "rust" else 1400,
                 reasoning_effort=effort,
+                on_busy=(lambda: on_progress("Waiting for local Inkling to finish its current request…"))
+                if on_progress is not None else None,
             )
         except Exception as exc:
             last_err = f"Local model request failed: {exc}"

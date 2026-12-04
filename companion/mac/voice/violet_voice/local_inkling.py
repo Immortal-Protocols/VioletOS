@@ -28,6 +28,14 @@ _TOOL_INTENT_RE = re.compile(
 )
 
 
+_APP_RETRY_RE = re.compile(
+    r"^\s*(?:okay[, ]+)?(?:(?:can|could|would) you )?(?:please )?"
+    r"(?:(?:retry|rebuild) [^.!?]*\bapp|try [^.!?]*\bapp again)"
+    r"(?:[, ]+please)?[.!?]?\s*$",
+    re.IGNORECASE,
+)
+
+
 def needs_tools(text: str, history: list[dict] | None = None) -> bool:
     """Fast intent check: pure conversation skips tool schemas so nano_server force-prefills
     `<|message_model|><|content_text|>` (zero thinking tokens, ~300-480ms warm turns)."""
@@ -343,8 +351,13 @@ class LocalInklingChat:
                 sys_prompt += (
                     "\nReply in 1 short spoken sentence with plain words (no markdown, no lists, no follow-up questions). "
                     "When the user names an app to open, edit, or publish, call open_app, build_app, or share_app directly without calling list_apps first. "
+                    "Only say an app build started after build_app returns ok. "
                     "Before calling remove_app, ask for spoken confirmation without calling any tool."
                 )
+            retry_app = self.local_only and self.tool_executor is not None and bool(_APP_RETRY_RE.search(text))
+            if retry_app:
+                sys_prompt += ("\nThe owner explicitly asked to retry an app build. Call build_app with the full app "
+                               "requirements from this conversation. If you don’t know the requirements, ask for them.")
             messages = [{"role": "system", "content": sys_prompt}, *self.history, {"role": "user", "content": text.strip()}]
             use_tools = (self.local_only or self.tool_executor is not None) and needs_tools(text, self.history)
             tools = VIOLET_LOCAL_TOOLS if use_tools else None
@@ -358,10 +371,14 @@ class LocalInklingChat:
                     "temperature": 0.0,
                     "max_tokens": 256,
                 }
-                if tools:
+                if retry_app:
+                    payload["tools"] = VIOLET_LOCAL_TOOLS
+                    payload["tool_choice"] = {"type": "function", "function": {"name": "build_app"}}
+                    payload["parallel_tool_calls"] = False
+                elif tools:
                     payload["tools"] = tools
                 try:
-                    if not tools:
+                    if not tools and not retry_app:
                         content, tool_calls = self._stream_reply(payload, on_piece, cancelled)
                         if content is None:
                             return None
@@ -371,7 +388,13 @@ class LocalInklingChat:
                         msg = body["choices"][0]["message"]
                         tool_calls = msg.get("tool_calls") or []
                         content = sanitize_inkling_text(msg.get("content") or "")
-                        if not tool_calls and not content and not cancelled():
+                        if retry_app:
+                            if cancelled():
+                                return ""
+                            content = self._submit_app_retry(tool_calls)
+                            tool_calls = []
+                            on_piece(content)
+                        elif not tool_calls and not content and not cancelled():
                             chat_payload = {key: value for key, value in payload.items() if key != "tools"}
                             content, tool_calls = self._stream_reply(chat_payload, on_piece, cancelled)
                             if content is None:
@@ -429,6 +452,21 @@ class LocalInklingChat:
                 self._trim()
                 return content
             return ""
+
+    def _submit_app_retry(self, calls: list[dict]) -> str:
+        if len(calls) == 1 and self.tool_executor is not None:
+            function = calls[0].get("function", {})
+            try:
+                arguments = json.loads(function.get("arguments") or "{}")
+            except ValueError:
+                arguments = {}
+            request = arguments.get("request") if isinstance(arguments, dict) else None
+            if function.get("name") == "build_app" and isinstance(request, str) and request.strip():
+                result = self.tool_executor("build_app", {"request": request})
+                if result.get("ok") is True:
+                    return "I queued the build."
+                return result.get("message") or "I couldn’t queue that build."
+        return "I couldn’t queue the retry. Tell me what the app should do."
 
     def record(self, user: str, reply: str) -> None:
         if self.ready.is_set():
