@@ -464,9 +464,22 @@ class VerificationReport:
         }
 
 
+# Explicitly audited read-only hardware timing MMIO pages shared across components:
+# PA -> (sole_writer, allowed_ro_readers). Any Write by a non-writer, or any sharing
+# of any other MMIO page, remains a hard Theorem A violation.
+_AUDITED_RO_SHARED_MMIO: Dict[int, Tuple[str, Set[str]]] = {
+    # SM6225 MDSS INTF_1 (0x05e6b000): DISPLAY is sole R|W owner; OPEN_RT maps RO
+    # at FG_OPEN_INTF_VA for frame-pacing line/VSync reads (PROCMGR/OPEN_APP inherit
+    # RO transitively via OPEN_RT's VSpace).
+    0x05E6B000: ("DISPLAY", {"OPEN_RT", "PROCMGR", "OPEN_APP"}),
+}
+
+
 def _check_theorem_a_exclusive_mmio(graph: CapGraph, closure: AuthorityClosure) -> TheoremResult:
-    """Theorem A: Every device MMIO page in fg_low_devices[] (and GPU/Radio MMIO)
-    is mapped into at most one non-supervisor component."""
+    """Theorem A: Every device MMIO page in fg_low_devices[] (and GPU/Radio/MDSS MMIO)
+    is mapped into at most one non-supervisor component, except audited RO timing
+    registers where the hardware owner remains the sole writer and all other holders
+    are strictly read-only."""
     violations: List[Violation] = []
     mmio_objs = [
         o
@@ -485,13 +498,24 @@ def _check_theorem_a_exclusive_mmio(graph: CapGraph, closure: AuthorityClosure) 
             if e.subject != "SUPERVISOR" and e.mechanism in ("page_map", "cnode_copy", "cnode_mint")
         }
         # Also check transitive non-supervisor Read/Write holders
-        trans_holders = {
+        writers = {
             s
-            for s in (closure.subjects_with(AUTH_READ, obj.obj_id) | closure.subjects_with(AUTH_WRITE, obj.obj_id))
+            for s in closure.subjects_with(AUTH_WRITE, obj.obj_id)
             if s != "SUPERVISOR"
         }
-        holders = direct_holders | trans_holders
+        readers = {
+            s
+            for s in closure.subjects_with(AUTH_READ, obj.obj_id)
+            if s != "SUPERVISOR"
+        }
+        holders = direct_holders | writers | readers
         if len(holders) > 1:
+            if obj.paddr in _AUDITED_RO_SHARED_MMIO:
+                sole_writer, allowed_ro = _AUDITED_RO_SHARED_MMIO[obj.paddr]
+                extra_writers = writers - {sole_writer}
+                extra_holders = holders - ({sole_writer} | allowed_ro)
+                if not extra_writers and not extra_holders:
+                    continue
             sample_subj = sorted(holders)[0]
             w = closure.witness(sample_subj, AUTH_WRITE, obj.obj_id) or closure.witness(sample_subj, AUTH_READ, obj.obj_id)
             violations.append(

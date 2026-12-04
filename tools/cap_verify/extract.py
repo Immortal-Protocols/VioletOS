@@ -1071,12 +1071,15 @@ class FogonaExtractor:
         self.fg_ram_devices: List[DeviceRow] = []
         self.fg_pool: List[Tuple[int, int, int]] = []
         self.fp_smc_caps: List[Tuple[int, int, int]] = []
+        self.fg_mdss_pas: List[int] = []
 
         # Dynamic symbolic registers matching supervisor globals
         self.mapping_target: str = "SUPERVISOR"
         self.window_first: Optional[CapHandle] = None
         self.fg_fb_first: Optional[CapHandle] = None
         self.fg_modem_toc: Optional[CapHandle] = None
+        self.fg_mdss_caps: Dict[int, CapHandle] = {}
+        self.fg_mdss_cb3_cap: Optional[CapHandle] = None
         self.display_note: Optional[CapHandle] = None
         self.life_ep: Optional[CapHandle] = None
         self.tk_ntfn: Optional[CapHandle] = None
@@ -1186,6 +1189,13 @@ class FogonaExtractor:
 
         for vals, _raw, ln in parse_struct_array(fg, "fp_smc_caps", self.env):
             self.fp_smc_caps.append((vals[0], vals[1], ln))
+
+        m_mdss = re.search(r"\bfg_mdss_pas\s*\[[^\]]*\]\s*=\s*\{([^}]+)\}", fg, re.S)
+        if m_mdss:
+            for item in _split_top_level(m_mdss.group(1), ","):
+                tok = item.strip()
+                if tok:
+                    self.fg_mdss_pas.append(eval_c_expr(tok, self.env))
 
     def _build_component_roster(self) -> None:
         # Core component names from supervisor.c enums
@@ -1471,12 +1481,19 @@ class FogonaExtractor:
             if arr == "fp_smc_caps":
                 return len(self.fp_smc_caps)
         merged = ChainMap(locals_int, self.env) if locals_int else self.env
-        # Replace simple net_page(...) / bt_page(...) / files_run() / own_stack(...) calls
-        if "(" in s or "procs[" in s:
+        # Replace simple net_page(...) / bt_page(...) / files_run() / own_stack(...) / fg_mdss_pas[...] calls
+        if "(" in s or "procs[" in s or "fg_mdss_pas[" in s:
             s = self._subst_known_predicates(s, merged)
         return eval_c_expr(s, merged)
 
     def _subst_known_predicates(self, expr: str, merged: Dict[str, int]) -> str:
+        # fg_mdss_pas[k]
+        if "fg_mdss_pas[" in expr and self.fg_mdss_pas:
+            def repl_mdss_pa(m: re.Match) -> str:
+                idx = eval_c_expr(m.group(1), merged)
+                return str(self.fg_mdss_pas[idx])
+            expr = re.sub(r"\bfg_mdss_pas\s*\[([^\]]+)\]", repl_mdss_pa, expr)
+
         # files_run()
         files_present = 1 if self.env.get("FILES", -1) in self.present_procs else 0
         expr = re.sub(r"\bfiles_run\s*\(\s*\)", str(files_present), expr)
@@ -1619,6 +1636,13 @@ class FogonaExtractor:
             return self.fg_fb_first
         if base == "fg_modem_toc" and self.fg_modem_toc is not None:
             return self.fg_modem_toc
+        if base == "fg_mdss_cb3_cap" and self.fg_mdss_cb3_cap is not None:
+            return self.fg_mdss_cb3_cap
+        m_mc = re.match(r"^fg_mdss_caps\s*\[([^\]]+)\]$", base)
+        if m_mc:
+            idx = self._eval_int(m_mc.group(1), locals_int)
+            if idx in self.fg_mdss_caps:
+                return self.fg_mdss_caps[idx]
         if base == "life" and self.life_ep is not None:
             return self.life_ep
         if base == "display_note" and self.display_note is not None:
@@ -2038,7 +2062,7 @@ class FogonaExtractor:
             return
 
         # Track `seL4_CapRights_t rights = ...;` or `rights = seL4_CanRead;`
-        m_r = re.match(r"^(?:seL4_CapRights_t\s+)?(\w+)\s*=\s*(.+)$", raw)
+        m_r = re.match(r"^(?:seL4_CapRights_t\s+)?(\w+)\s*=\s*(.+)$", raw, re.S)
         if m_r and (
             raw.startswith("seL4_CapRights_t ")
             or m_r.group(1) in locals_rights
@@ -2052,7 +2076,7 @@ class FogonaExtractor:
                 pass
 
         # Track `unsigned bits = ...;` or simple int assignments
-        m_int_decl = re.match(r"^(?:unsigned|int|seL4_Word)\s+(\w+)\s*=\s*(.+)$", raw)
+        m_int_decl = re.match(r"^(?:unsigned|int|seL4_Word)\s+(\w+)\s*=\s*(.+)$", raw, re.S)
         if m_int_decl and not any(
             kw in m_int_decl.group(2)
             for kw in ("create(", "allocate(", "tk_make(", "tk_mint(", "spare_ram", "next_slot", "device(", "WINDOW_FIRST", "fg_radio_windows", "fg_fp_windows", "procs[")
@@ -2074,7 +2098,14 @@ class FogonaExtractor:
             locals_int[f"{arr_name}[{idx_v}].va"] = rec.va
             return
 
-        # Track `fg_fb_first = WINDOW_FIRST;` / `fg_modem_toc = WINDOW_FIRST;` / `seL4_CPtr saved = WINDOW_FIRST;`
+        # Track `fg_mdss_caps[k] = WINDOW_FIRST;`
+        m_mc_wf = re.match(r"^fg_mdss_caps\s*\[([^\]]+)\]\s*=\s*WINDOW_FIRST$", raw)
+        if m_mc_wf and self.window_first is not None:
+            idx = self._eval_int(m_mc_wf.group(1), locals_int)
+            self.fg_mdss_caps[idx] = self.window_first
+            return
+
+        # Track `fg_fb_first = WINDOW_FIRST;` / `fg_modem_toc = WINDOW_FIRST;` / `fg_mdss_cb3_cap = WINDOW_FIRST;`
         m_wf = re.match(r"^(?:seL4_CPtr\s+|unsigned\s+)?(\w+)\s*=\s*WINDOW_FIRST$", raw)
         if m_wf and self.window_first is not None:
             vname = m_wf.group(1)
@@ -2082,8 +2113,16 @@ class FogonaExtractor:
                 self.fg_fb_first = self.window_first
             elif vname == "fg_modem_toc":
                 self.fg_modem_toc = self.window_first
+            elif vname == "fg_mdss_cb3_cap":
+                self.fg_mdss_cb3_cap = self.window_first
             else:
                 locals_cap[vname] = self.window_first
+            return
+
+        # Track `fg_mdss_cb3_mapped = 0/1;` / `fg_mdss_root_mapped = 0/1;`
+        m_flag = re.match(r"^(fg_mdss_cb3_mapped|fg_mdss_root_mapped|fg_mdss_ro_mapped)\s*=\s*([01])$", raw)
+        if m_flag:
+            self.env[m_flag.group(1)] = int(m_flag.group(2))
             return
 
         # Track `fg_low_devices[i].frame = WINDOW_FIRST;` (or fg_gpu_low_devices / fg_ram_devices)
