@@ -350,3 +350,38 @@ fn usb_and_profile_share_the_last_connected_signal_until_disconnect() {
     r.dispatch(&Message::new(EXECUTE, PROFILE, 0));
     hardware::with(|h| assert_eq!(h.signal, (0, 0)));
 }
+
+// Run the worker cell transitions alongside the actual Radio dispatcher.
+#[path = "../../../runtime/lanes.rs"]
+mod lanes;
+
+#[test]
+fn cancel_a_pending_join_during_association_or_dhcp_and_fence_the_next_one() {
+    let _lock = SERIAL.lock().unwrap();
+    for advance_to_dhcp in [false, true] {
+        let a = ap(1, 1, 6);
+        let b = ap(2, 2, 36);
+        let mut r = radio(&[a, b]);
+        let first = join(&mut r, a);
+        complete(&mut r, 1);
+        assert_eq!(r.dispatch(&first).op, OK);
+        let pending = join(&mut r, b);
+        advance(&mut r, 4);
+        if advance_to_dhcp {
+            advance(&mut r, 5);
+        }
+        let cancel = Message::new(RADIO_CANCEL, 0, pending.value);
+        assert_eq!(r.dispatch(&Message::new(RADIO_CANCEL, 0, first.value)).op, INVALID);
+        assert_eq!(r.dispatch(&cancel).op, OFFLINE);
+        assert_eq!(r.dispatch(&pending).op, INVALID);
+        assert_eq!(r.dispatch(&Message::new(GET, PROFILE, 0)).data[2], 1);
+        hardware::with(|h| h.stopped = false);
+        let next = join(&mut r, a);
+        advance(&mut r, 7);
+        hardware::with(|h| assert_eq!(h.attempts, [1, 2]));
+        assert_eq!(r.dispatch(&cancel).op, INVALID);
+        hardware::with(|h| h.stopped = true);
+        complete(&mut r, 8);
+        assert_eq!(r.dispatch(&next).value, a.profile_id());
+    }
+}

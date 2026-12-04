@@ -5,7 +5,7 @@ use core::{
     cell::UnsafeCell,
     sync::atomic::{
         AtomicU32,
-        Ordering::{Acquire, Release},
+        Ordering::{Acquire, Release, AcqRel},
     },
 };
 const BASE: usize = 0x07400000;
@@ -15,6 +15,42 @@ struct Cell {
     owner: UnsafeCell<u32>,
     message: UnsafeCell<Message>,
 }
+// States 3 and 4 are still owned by the worker. Only a cooperative Radio
+// response to the Open Runtime's marked auto-join may enter this transition.
+const AUTO_JOIN_PENDING: u32 = 3;
+const AUTO_JOIN_CANCELLED: u32 = 4;
+
+impl Cell {
+    fn cancel_auto_join(&self) {
+        let _ = self.state.compare_exchange(AUTO_JOIN_PENDING, AUTO_JOIN_CANCELLED, AcqRel, Acquire);
+    }
+
+    fn next_request(&self) -> Option<Message> {
+        let state = self.state.load(Acquire);
+        if !matches!(state, 1 | AUTO_JOIN_PENDING | AUTO_JOIN_CANCELLED) { return None; }
+        let mut request = unsafe { *self.message.get() };
+        if state == AUTO_JOIN_CANCELLED { request.op = RADIO_CANCEL; }
+        Some(request)
+    }
+
+    fn publish(&self, lane: u32, owner: u32, request: Message, reply: Message) -> bool {
+        unsafe { *self.message.get() = reply; }
+        if lane == 7 && reply.op == RADIO_PENDING {
+            // Never overwrite a cancellation that arrived during a continuation poll.
+            if owner == OPEN_APPS && request.op == EXECUTE && request.key == PROFILE &&
+                request.value != 0 && request.arg == RADIO_AUTO_JOIN {
+                self.state.store(AUTO_JOIN_PENDING, Release);
+            }
+            true
+        } else {
+            self.state.store(2, Release);
+            false
+        }
+    }
+}
+
+pub fn cancel_auto_join() { cell(7, OPEN_APPS).cancel_auto_join(); }
+
 // 32 cells and the mark at 4080 share one 4 KiB page per lane, on either word size.
 const _: () = assert!(core::mem::size_of::<Cell>() == 64 && 32 * 64 <= 4080);
 fn cell(lane: u32, index: u32) -> &'static Cell {
@@ -149,10 +185,7 @@ pub fn work(lane: u32) -> ! {
         }
         for i in 0..32 {
             let c = cell(lane, i);
-            if c.state.load(Acquire) != 1 {
-                continue;
-            }
-            let request = unsafe { *c.message.get() };
+            let Some(request) = c.next_request() else { continue };
             if lane == 7 && pending_radio.is_some() && request.op == EXECUTE {
                 continue;
             }
@@ -160,18 +193,13 @@ pub fn work(lane: u32) -> ! {
             unsafe {
                 (*mark).store(ticks() | 1, Release);
             }
-            let r = unsafe { execute(lane, *c.owner.get(), request) };
-            unsafe {
-                *c.message.get() = r;
-                (*mark).store(0, Release);
-            }
-            if lane == 7 && r.op == RADIO_PENDING {
-                // The cell now holds only the continuation token. Also service
-                // other cells in this pass, including reads during DHCP.
+            let owner = unsafe { *c.owner.get() };
+            let reply = execute(lane, owner, request);
+            unsafe { (*mark).store(0, Release); }
+            if c.publish(lane, owner, request, reply) {
                 pending_radio = Some(i);
-            } else {
-                if pending_radio == Some(i) { pending_radio = None; }
-                c.state.store(2, Release);
+            } else if pending_radio == Some(i) {
+                pending_radio = None;
             }
         }
     }
@@ -186,5 +214,43 @@ pub fn initialize(lane: u32, owner: u32, m: Message) -> Message {
         unsafe {
             delay_ms(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_live_marked_auto_join_continuation_can_be_cancelled() {
+        let cell = Cell {
+            state: AtomicU32::new(1),
+            owner: UnsafeCell::new(OPEN_APPS),
+            message: UnsafeCell::new(Message::default()),
+        };
+        let auto = Message::new(EXECUTE, PROFILE, 7).with_arg(RADIO_AUTO_JOIN);
+        let pending = Message::new(RADIO_PENDING, 0, 12);
+        cell.cancel_auto_join(); // Submission hasn't produced a continuation yet.
+        assert_eq!(cell.state.load(Acquire), 1);
+        assert!(cell.publish(7, OPEN_APPS, auto, pending));
+        let outstanding_poll = cell.next_request().unwrap();
+        cell.cancel_auto_join();
+        // The ordinary poll finishing BUSY must not lose the intervening cancellation.
+        assert!(cell.publish(7, OPEN_APPS, outstanding_poll, pending));
+        let cancel = cell.next_request().unwrap();
+        assert_eq!((cancel.op, cancel.value), (RADIO_CANCEL, 12));
+        assert!(!cell.publish(7, OPEN_APPS, cancel, Message::error(OFFLINE)));
+        cell.cancel_auto_join();
+        assert!(cell.next_request().is_none());
+
+        // Reuse the cell for a foreground join. No old cancellation carries over.
+        cell.state.store(1, Release);
+        assert!(cell.publish(7, OPEN_APPS, auto.with_arg(0), pending));
+        cell.cancel_auto_join();
+        assert_eq!(cell.next_request().unwrap().op, RADIO_PENDING);
+        // A legacy board completed the initial call without a continuation.
+        assert!(!cell.publish(7, OPEN_APPS, auto, Message::result(7)));
+        cell.cancel_auto_join();
+        assert!(cell.next_request().is_none());
     }
 }

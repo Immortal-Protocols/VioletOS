@@ -424,11 +424,27 @@ impl Radio {
     }
 
     fn dispatch(&mut self, m: &Message) -> Message {
-        if m.op == RADIO_PENDING {
+        if matches!(m.op, RADIO_PENDING | RADIO_CANCEL) {
             if !self.waiting || m.value != self.token { return Message::error(INVALID); }
             if let Some(reply) = self.result.take() {
                 self.waiting = false;
                 return reply;
+            }
+            if m.op == RADIO_CANCEL {
+                if !matches!(&self.job, Some(Job { op: Operation::Join { .. }, .. })) {
+                    return Message::error(INVALID);
+                }
+                if let Some(Job { op: Operation::Join { profile, purpose, .. }, .. }) = self.job.take() {
+                    let now = unsafe { ticks() };
+                    self.recovery = match purpose {
+                        Purpose::Switch { previous, .. } => previous.map(|p| (p, 0, now)),
+                        Purpose::Rollback(_) => Some((profile, 0, now)),
+                        Purpose::Recover(attempt) => Some((profile, attempt, now)),
+                    };
+                }
+                self.close_link();
+                self.waiting = false;
+                return Message::error(OFFLINE);
             }
             return Message::new(RADIO_PENDING, 0, self.token);
         }
