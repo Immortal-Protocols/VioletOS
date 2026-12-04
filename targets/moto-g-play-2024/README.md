@@ -101,6 +101,8 @@ success, DHCP failure and modem transport loss, respectively. The low word
 carries the firmware scan reason or the AP disconnect reason where available.
 Channel and signal come from the same connected sample as Settings. The USB signal is the magnitude of the negative dBm estimate (zero means unknown). Both fields clear on disconnect. The packet fields count beacon observations, submitted transmissions, busy submissions, unacknowledged completions, delivered receive packets and full receive queues. The TX slot field is a bitmap of outstanding transmissions. Association refusals, EAPOL first messages, successful handshakes, rejected or timed-out handshakes, key-install failures, AP disconnects and firmware kickouts have separate totals. The keepalive capability field is 0 until firmware reports its services, 1 when the service is absent and 2 when present. Submissions count keepalive commands accepted by the host transport. The interval is the requested period in seconds for the current connection and clears on teardown or transport loss. Observing an over-the-air keepalive requires separate verification.
 
+For the latest successful scan, `wifi_scan_time_valid` indicates that Radio observed both WMI STARTED and COMPLETED. `wifi_scan_ms` measures the elapsed time between those notifications. `wifi_scan_visit_samples` counts foreign-channel entries paired with an exit or return-to-BSS notification, and `wifi_scan_visit_max_ms` gives the longest such interval. Radio timestamps event receipt. A zero sample count means no complete visit was observed. Durations and counts saturate at 65,535.
+
 The regular `status` command also reads application logs.
 
 ## On-device checkpoints

@@ -620,6 +620,7 @@ enum { WMI_SCAN_REQUESTOR = 0xa001 };
 static unsigned wmi_scan_id = WMI_SCAN_REQUESTOR;
 #ifdef FOGONA_RADIO
 static unsigned keepalive_supported, keepalive_configured, no_ack_streak;
+static struct FgScanTiming scan_timing;
 static unsigned wlan_vdev_created, wlan_scan_requested, wlan_scan_failed, station_stopped, stop_pending;
 #endif
 static unsigned wmi_service_ready, wmi_init_sent, wmi_scan_stage, wmi_beacons, htt_beacons;
@@ -844,6 +845,7 @@ static void wlan_wmi_passive_scan(void (*log_value)(const char *, unsigned long)
         ++wmi_scan_stage;
 #ifdef FOGONA_RADIO
         if (wmi_scan_stage == 3) wlan_vdev_created = 1;
+        if (wmi_scan_stage == 4) scan_timing = (struct FgScanTiming){0};
 #endif
         wmi_scan_due=read_counter()+read_cntfrq()/10;
     }
@@ -1090,6 +1092,13 @@ static void wlan_htc_frame(volatile const uint8_t *p, unsigned count,
                 unsigned kind=wlan_dma_load32(p+i), reason=wlan_dma_load32(p+i+4);
                 unsigned request=wlan_dma_load32(p+i+12), scan=wlan_dma_load32(p+i+16);
                 if (request==WMI_SCAN_REQUESTOR && scan==wmi_scan_id) {
+#ifdef FOGONA_RADIO
+                    if (wlan_dma_load32(p+i+20) == 0) {
+                        fg_scan_observe(&scan_timing, kind, read_counter() / (read_cntfrq() / 1000));
+                        if (kind == FG_WMI_SCAN_COMPLETED && !reason)
+                            __atomic_store_n(&FG_WIFI_METRICS->last_scan_sample, scan_timing.sample.word, __ATOMIC_RELAXED);
+                    }
+#endif
                     log_value("wlan RF: scan event and reason ",((unsigned long)kind<<32)|reason);
                     if (kind==8) log_value("wlan RF: scanned frequency ",wlan_dma_load32(p+i+8));
                     if (kind&0x72) {

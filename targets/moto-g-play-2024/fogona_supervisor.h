@@ -676,6 +676,11 @@ static unsigned fg_wifi_health(unsigned char *dst, unsigned cap) {
     p = fg_append_kv(dst, p, cap, "wifi_reason ", fg_wlan_status->wifi_reason);
     p = fg_append_kv(dst, p, cap, "wifi_stop_timeouts ", fg_wlan_status->wifi_stop_failures);
     volatile const struct FgWifiTotals *totals = fg_wifi_totals(fg_wlan_status);
+    union FgScanSample scan = { .word = __atomic_load_n(&totals->last_scan_sample, __ATOMIC_RELAXED) };
+    p = fg_append_kv(dst, p, cap, "wifi_scan_time_valid ", scan.values.valid);
+    p = fg_append_kv(dst, p, cap, "wifi_scan_ms ", scan.values.duration_ms);
+    p = fg_append_kv(dst, p, cap, "wifi_scan_visit_samples ", scan.values.visits);
+    p = fg_append_kv(dst, p, cap, "wifi_scan_visit_max_ms ", scan.values.max_visit_ms);
     p = fg_append_kv(dst, p, cap, "wifi_scan_ok ", totals->scan_ok);
     p = fg_append_kv(dst, p, cap, "wifi_scan_fail ", totals->scan_fail);
     p = fg_append_kv(dst, p, cap, "wifi_link_lost ", totals->link_lost);

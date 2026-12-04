@@ -150,6 +150,8 @@ test-unit:
 	HOST_RUSTC="$(HOST_RUSTC)" tests/integration/run.sh
 	"$(HOST_RUSTC)" --edition=2021 --test -O targets/moto-g-play-2024/wlan/service_host.rs -o build/tests/fogona-radio
 	build/tests/fogona-radio
+	cc -std=c11 -Wall -Wextra -O2 targets/moto-g-play-2024/wlan/test_scan_timing.c -o build/tests/fogona-scan-timing
+	build/tests/fogona-scan-timing
 	"$(HOST_RUSTC)" --edition=2021 --test -O services/audio/mic.rs -o build/tests/mic
 	build/tests/mic
 	"$(HOST_RUSTC)" --edition=2021 --test -O services/audio/protect.rs -o build/tests/protect

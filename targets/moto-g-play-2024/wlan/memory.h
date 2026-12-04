@@ -22,6 +22,7 @@
 
 #ifndef __ASSEMBLER__
 #include <stdint.h>
+#include "scan_timing.h"
 
 struct FgWlanBlob {
     uint32_t offset, size;
@@ -38,6 +39,7 @@ struct FgWifiTotals {
     uint32_t assoc_fail, eapol_m1, eapol_ok, eapol_fail, peer_disconnect, kickout, key_install_fail;
     uint32_t keepalive_capability, keepalive_submissions, keepalive_interval;
     uint32_t link_sample;
+    uint64_t last_scan_sample;
 };
 struct FgWlanHandoff {
     uint32_t ready, stage;
