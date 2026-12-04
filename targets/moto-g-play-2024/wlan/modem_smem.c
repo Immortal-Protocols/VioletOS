@@ -969,6 +969,7 @@ static void wlan_htc_frame(volatile const uint8_t *p, unsigned count,
         }
         log_value("wlan WMI: event ",message);
         log_value("wlan WMI: event bytes ",bytes);
+        unsigned service_bitmap_seen = 0;
         for (unsigned i=12, end=bytes+8; i+4<=end;) {
             unsigned size=p[i]|p[i+1]<<8, tag=p[i+2]|p[i+3]<<8;
             i+=4;
@@ -980,14 +981,21 @@ static void wlan_htc_frame(volatile const uint8_t *p, unsigned count,
                     log_value("wlan WMI: service-ready data word ",((unsigned long)(j/4)<<32)|v);
                 }
             }
-            if (message==1 && tag==16 && size>=80) {
+            // SERVICE_READY contains more than one UINT32 array. Only its first
+            // array is the service bitmap (one low nibble per little-endian word).
+            if (message==1 && tag==16 && !service_bitmap_seen) {
+                service_bitmap_seen = 1;
                 static const unsigned services[]={1,29,61,65,76};
                 for (unsigned j=0;j<sizeof(services)/sizeof(services[0]);++j) {
                     unsigned id=services[j];
-                    unsigned set=(wlan_dma_load32(p+i+4*(id/4))>>(id%4))&1;
+                    unsigned offset = 4 * (id / 4);
+                    unsigned set = offset + 4 <= size && ((wlan_dma_load32(p+i+offset) >> (id%4)) & 1);
                     log_value("wlan WMI: service ID and enabled ",((unsigned long)id<<32)|set);
 #ifdef FOGONA_RADIO
-                    if (id==29) keepalive_supported=set; // WMI_TLV_SERVICE_STA_KEEP_ALIVE
+                    if (id==29) { // WMI_TLV_SERVICE_STA_KEEP_ALIVE
+                        keepalive_supported = set;
+                        FG_WIFI_METRICS->keepalive_capability = set ? 2 : 1;
+                    }
 #endif
                     if (id==61) extscan_available=set;
                 }
@@ -1921,9 +1929,16 @@ void fg_driver_poll(void)
         wlfw_put(command + 16, 1, 4);
         wlfw_put(command + 20, 30, 4);
         wlfw_put(command + 24, (0x80u << 16) | 16, 4);
-        keepalive_configured = wlan_htc_send(wmi_endpoint, command, sizeof(command)) != 0;
+        if (wlan_htc_send(wmi_endpoint, command, sizeof(command))) {
+            keepalive_configured = 1;
+            FG_WIFI_COUNT(keepalive_submissions);
+            FG_WIFI_METRICS->keepalive_interval = 30;
+        }
     }
-    if (!running) fg_wifi_event(FG_TRANSPORT_LOST, 0);
+    if (!running) {
+        FG_WIFI_METRICS->keepalive_interval = 0;
+        fg_wifi_event(FG_TRANSPORT_LOST, 0);
+    }
     discovery.running = running;
     status->poll_exit = status->poll_enter;
 }
@@ -1985,6 +2000,7 @@ int fg_driver_leave_step(void)
     if (!leaving) {
         leaving = 1;
         keepalive_configured = no_ack_streak = 0;
+        FG_WIFI_METRICS->keepalive_interval = 0;
         peer_authorized = 0;
         supplicant_state = 3;
         station_stage = JOIN_FAILED;
