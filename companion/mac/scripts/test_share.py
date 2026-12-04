@@ -89,12 +89,34 @@ class ShareTest(unittest.TestCase):
         self.assertIn("Wi-Fi Speed, a Python app for VioletOS", create)
         self.assertIn(["/opt/homebrew/bin/gh", "repo", "edit", "owner/wifispeed", "--add-topic", "violetos"], gh.calls)
 
+    def test_phones_publish_separate_repositories_under_the_same_account(self):
+        gh = FakeGitHub()
+        for namespace in ("123456789abc", "fedcba987654"):
+            result = share_app(self.ws, "wifispeed", run=gh, gh="gh", namespace=namespace)
+            self.assertTrue(result["ok"], result)
+            self.assertEqual(result["repository"], "owner/wifispeed-" + namespace)
+        self.assertEqual(len(gh.repos), 2)
+
     def test_sharing_again_pushes_current_code(self):
         gh = FakeGitHub(existing={"owner/wifispeed"})
         r = share_app(self.ws, "wifispeed", run=gh, gh="/opt/homebrew/bin/gh")
         self.assertTrue(r["ok"] and r["updated"] and not r["unchanged"], r)
         self.assertEqual(gh.pushed["owner/wifispeed"], ["LICENSE", "app.txt", "main.py", "manifest.txt"])
         self.assertFalse(any(c[1:3] == ["repo", "create"] for c in gh.calls))
+
+    def test_phone_authorized_backend_is_portable_across_publishing_phones(self):
+        url = "https://a" + "f" * 40 + ".apps.chariots.sh"
+        app = self.ws / "python/wifispeed/main.py"
+        app.write_text(f'url = "{url}"\n')
+        server = self.ws / "servers/wifispeed"
+        server.mkdir(parents=True)
+        (server / "worker.mjs").write_text("export default {}")
+        gh = FakeGitHub()
+        published = share_app(self.ws, "wifispeed", run=gh, gh="gh", namespace="def012345678")
+        self.assertTrue(published["ok"], published)
+        self.assertEqual(gh.contents["server/worker.mjs"], b"export default {}")
+        self.assertIn(b"@VIOLET_APP_BASE_URL@", gh.contents["main.py"])
+        self.assertIn(url, app.read_text())
 
     def test_full_stack_exports_both_languages_and_keeps_original_endpoint(self):
         url = "https://agent-" + "f" * 32 + ".apps.chariots.sh"

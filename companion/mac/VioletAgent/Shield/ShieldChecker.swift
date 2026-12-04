@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import Darwin
 import Network
 import os
@@ -43,7 +44,7 @@ private struct TrainingScores {
 }
 
 struct ShieldSnapshot {
-    var modelState = "loading"
+    var modelState = "off"
     var computeUnits = ""
     var signer = ""
     var link = "waiting for VioletOS"
@@ -60,21 +61,78 @@ struct ShieldSnapshot {
     var lastLatencyMs: Double = 0
 }
 
-@MainActor
 final class ShieldUI: ObservableObject {
-    static let shared = ShieldUI()
-    @Published var snap = ShieldSnapshot()
+    // All publications are delivered on the main queue.
+    @Published fileprivate(set) var snap = ShieldSnapshot()
 }
 
-final class Shield {
-    static let shared = Shield()
-
+/// Mutable device state and the signer use a common serial queue. Model
+/// inference runs on a separate queue so every stream can keep ingesting.
+private final class ShieldEngine: @unchecked Sendable {
+    static let shared = ShieldEngine()
     let queue = DispatchQueue(label: "com.immortal.violet.shield")
-    private let modelQueue = DispatchQueue(label: "com.immortal.violet.shield.model", qos: .userInitiated)
-    private var model: ShieldModel?
-    private var signer: ShieldSigner!
+    let modelQueue = DispatchQueue(label: "com.immortal.violet.shield.model", qos: .userInitiated)
+    var signer: ShieldSigner?
+    private(set) var model: ShieldModel?
+    private var loading = false
+    private var loadError: String?
+    private let devices = NSHashTable<Shield>.weakObjects()
+
+    func acquire(_ device: Shield) {
+        devices.add(device)
+        if model != nil || loadError != nil {
+            device.modelChanged(error: loadError)
+            return
+        }
+        guard !loading else { return }
+        loading = true
+        Task.detached {
+            let loaded: Result<ShieldModel, Error>
+            do { loaded = .success(try await ShieldModel.load()) }
+            catch { loaded = .failure(error) }
+            self.queue.async {
+                self.loading = false
+                let enabled = self.devices.allObjects
+                guard !enabled.isEmpty else { return }
+                switch loaded {
+                case .success(let model):
+                    self.model = model
+                    self.modelQueue.async {
+                        _ = try? model.embed("APP=/apps/warmup SHA=00000000 NEW_HASH=0 BG=0 USER_IDLE=0s DEV_PUSH=0\nKNOWN_HOSTS=")
+                    }
+                case .failure(let error):
+                    self.loadError = error.localizedDescription
+                }
+                for device in enabled { device.modelChanged(error: self.loadError) }
+            }
+        }
+    }
+
+    func release(_ device: Shield) {
+        devices.remove(device)
+        if devices.allObjects.isEmpty {
+            model = nil
+            loadError = nil
+        }
+    }
+}
+
+/// One phone's Sentinel streams, evidence, novelty history, UI and files.
+/// The SOCKS server owns a separate instance for its local emulator.
+final class Shield {
+    static let shared = Shield(dataDirectory: FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0])
+    let ui = ShieldUI()
+    private let engine = ShieldEngine.shared
+    var queue: DispatchQueue { engine.queue }
+    private var modelQueue: DispatchQueue { engine.modelQueue }
+    private var model: ShieldModel? { engine.model }
     private let novelty = AppNoveltyIndex()
-    private var dataDirectory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    private var dataDirectory: URL
+
+    init(dataDirectory: URL) {
+        self.dataDirectory = dataDirectory
+    }
+
     private lazy var feedback = AlertFeedbackStore(directory: dataDirectory)
     private var tracks: [UInt32: AppTrack] = [:]
     private var link: SentinelLink?
@@ -119,10 +177,12 @@ final class Shield {
 
     /// At launch: where files go and the signing key. Shield stays off.
     func start(emulatorKey: URL? = nil, dataDirectory: URL? = nil) {
-        if let dataDirectory { self.dataDirectory = dataDirectory }
-        signer = ShieldSigner(emulatorKey: emulatorKey)
-        snap.signer = signer.keyDescription
-        showOff()
+        queue.sync {
+            if let dataDirectory { self.dataDirectory = dataDirectory }
+            engine.signer = ShieldSigner(emulatorKey: emulatorKey)
+            snap.signer = engine.signer?.keyDescription ?? ""
+            showOff()
+        }
     }
 
     /// The phone turned Violet Shield on or off.
@@ -146,7 +206,7 @@ final class Shield {
         snap.link = "off (turn it on in the phone's Settings › Phone Link)"
         snap.linkUp = false
         let s = snap
-        DispatchQueue.main.async { ShieldUI.shared.snap = s }
+        DispatchQueue.main.async { self.ui.snap = s }
     }
 
     private func halt() {
@@ -156,7 +216,7 @@ final class Shield {
             link.close()
             linkClosed(link, "Violet Shield turned off")
         }
-        model = nil
+        engine.release(self)
         tracks.removeAll()
         scoring.removeAll()
         pending.removeAll()
@@ -168,26 +228,14 @@ final class Shield {
     private func run() {
         snap.modelState = "loading"
         snap.link = "waiting for VioletOS"
-        Task.detached { [weak self] in
-            do {
-                let m = try await ShieldModel.load()
-                self?.queue.async {
-                    guard let self, self.enabled else { return }
-                    self.model = m
-                    self.snap.modelState = "EmbeddingGemma 2 (270M, int8) + hybrid head"
-                    self.snap.computeUnits = m.computeUnits
-                    self.publish()
-                    if UserDefaults.standard.bool(forKey: "shieldSelfTest") { self.selfTest() }
-                    self.warmUp()
-                }
-            } catch {
-                self?.queue.async {
-                    guard let self, self.enabled else { return }
-                    self.snap.modelState = "model unavailable: \(error.localizedDescription) (Tier 0 only)"
-                    self.publish()
-                }
-            }
+        snap.signer = engine.signer?.keyDescription ?? ""
+        do {
+            try FileManager.default.createDirectory(at: dataDirectory, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+        } catch {
+            shieldLog.error("Could not create Shield directory: \(error.localizedDescription, privacy: .public)")
         }
+        engine.acquire(self)
         let t = DispatchSource.makeTimerSource(queue: queue)
         t.schedule(deadline: .now() + 0.25, repeating: 0.25)
         t.setEventHandler { [weak self] in self?.tick() }
@@ -197,11 +245,15 @@ final class Shield {
     }
     private var timer: DispatchSourceTimer?
 
-    private func warmUp() {
-        guard let model else { return }
-        modelQueue.async {
-            _ = try? model.embed("APP=/apps/warmup SHA=00000000 NEW_HASH=0 BG=0 USER_IDLE=0s DEV_PUSH=0\nKNOWN_HOSTS=")
+    fileprivate func modelChanged(error: String?) {
+        if let model {
+            snap.modelState = "EmbeddingGemma 2 (270M, int8) + hybrid head"
+            snap.computeUnits = model.computeUnits
+            if UserDefaults.standard.bool(forKey: "shieldSelfTest") { selfTest() }
+        } else if let error {
+            snap.modelState = "model unavailable: \(error) (Tier 0 only)"
         }
+        publish()
     }
 
     // MARK: - SOCKS hooks (relay queue)
@@ -232,20 +284,18 @@ final class Shield {
     /// The emulator's Sentinel reached `sentinel.violet` through the relay:
     /// it connects only when its Settings turned Violet Shield on.
     func attachSentinel(_ conn: NWConnection) {
+        attachSentinel(SentinelLink(conn: conn, queue: queue, shield: self))
+    }
+
+    func attachSentinel(_ next: SentinelLink) {
         queue.async {
             self.enable(true)
-            guard self.agentSession == nil else {
-                conn.cancel()
-                return
-            }
-            let next = SentinelLink(conn: conn, queue: self.queue, shield: self)
             self.replaceLink(next, route: "SOCKS relay")
             next.start()
         }
     }
 
-    /// The handset has an authenticated Agent session with this Mac. Use its
-    /// Sentinel stream ahead of the emulator's local SOCKS endpoint.
+    /// Receive a frame from this tenant's authenticated Agent link.
     func receiveAgent(_ data: Data, session: UUID, send: @escaping (Data) -> Void) {
         queue.async {
             guard self.enabled else { return }
@@ -297,7 +347,10 @@ final class Shield {
 
     fileprivate func linkClosed(_ l: SentinelLink, _ why: String) {
         guard link === l else { return }
+        let wasSOCKS = agentSession == nil
         link = nil
+        tracks.removeAll()
+        scoring.removeAll()
         resetProxy()
         agentSession = nil
         lastAgentFrame = nil
@@ -305,6 +358,7 @@ final class Shield {
         linkUpSince = nil
         snap.linkUp = false
         snap.link = "offline (\(why))"
+        if wasSOCKS && enabled { enable(false) }
         publish()
     }
 
@@ -317,7 +371,7 @@ final class Shield {
                 if part.hasPrefix("boot=") { snap.bootId = String(part.dropFirst(5).prefix(12)) }
                 if part.hasPrefix("chain=") { snap.chain = String(part.dropFirst(6).prefix(16)) }
             }
-            shieldLog.info("sentinel hello: \(text, privacy: .public)")
+            shieldLog.info("sentinel hello: \(text, privacy: .private)")
         case 0x02:
             let now = Date()
             var n = 0
@@ -346,7 +400,7 @@ final class Shield {
                     shieldLog.info("VioletOS verified \(what, privacy: .public)")
                 } else {
                     snap.shieldsRejected += 1
-                    shieldLog.error("VioletOS rejected \(what, privacy: .public): \(f.dropFirst(2).joined(separator: " "), privacy: .public)")
+                    shieldLog.error("VioletOS rejected \(what, privacy: .public): \(f.dropFirst(2).joined(separator: " "), privacy: .private)")
                 }
             }
         default:
@@ -438,7 +492,7 @@ final class Shield {
                 evaluate(t)
             }
         }
-        publish()
+        flushStatus()
     }
 
     private func socksSeen(_ now: Date) -> Set<String>? {
@@ -501,7 +555,7 @@ final class Shield {
                                                pMalicious: pMal, action: ShieldSchema.actions[ai], tags: tags.map { ($0.0, $0.1) }, novelty: dist,
                                                tokens: e.tokens, latencyMs: ms, hosts: Array(Set(hosts)).sorted(), window: window.canonicalText(),
                                                warned: false, note: "")
-                        shieldLog.info("scored \(t.name, privacy: .public) pid \(t.pid): \(d.verdict, privacy: .public) p_mal=\(pMal) \(d.action, privacy: .public) \(Int(ms))ms")
+                        shieldLog.info("scored \(t.name, privacy: .private) pid \(t.pid): \(d.verdict, privacy: .public) p_mal=\(pMal) \(d.action, privacy: .public) \(Int(ms))ms")
                         if out.verdict[0] >= 0.9 {
                             // Confidently benign: it becomes this app's history.
                             self.novelty.recordBenign(key: key, embedding: e.embedding)
@@ -541,7 +595,7 @@ final class Shield {
     /// Repeated windows from one app share a warning for one minute.
     private func warn(_ track: AppTrack) -> Bool {
         let now = Date()
-        guard let link, now.timeIntervalSince(track.lastWarning) >= 60 else { return false }
+        guard let signer = engine.signer, let link, now.timeIntervalSince(track.lastWarning) >= 60 else { return false }
         do {
             let (envelope, seq) = try signer.warning()
             pending[seq] = "Home warning"
@@ -598,8 +652,8 @@ final class Shield {
         record(d)
         // The model's own view of the same evidence, for the record.
         if let model {
-            let text = window.fitText(countTokens: model.countTokens)
             modelQueue.async {
+                let text = window.fitText(countTokens: model.countTokens)
                 guard let e = try? model.embed(text),
                       let out = try? model.score(embedding: e.embedding, side: window.sideFeatures(minCosineDistance: ShieldSchema.noHistory)) else { return }
                 self.queue.async {
@@ -621,13 +675,30 @@ final class Shield {
     // MARK: - Status
 
     private var lastPublish = Date.distantPast
+    private var statusDirty = false
+    private var lastObserver = ""
+
+    private var observer: String {
+        if agentSession == nil { return snap.linkUp ? "Mac" : "" }
+        return Date().timeIntervalSince(proxyReceived) < 5 ? proxySnapshot?.source ?? "" : ""
+    }
+
     private func publish() {
         let s = snap
-        DispatchQueue.main.async { ShieldUI.shared.snap = s }
-        if enabled, Date().timeIntervalSince(lastPublish) > 0.5 {
-            lastPublish = Date()
-            writeStatus(s)
-        }
+        DispatchQueue.main.async { self.ui.snap = s }
+        statusDirty = true
+        flushStatus()
+    }
+
+    /// Coalesce bursts of frames and persist observer expiry without repeatedly
+    /// refreshing an unchanged phone row or rewriting an idle device's status.
+    private func flushStatus() {
+        guard enabled, (statusDirty || observer != lastObserver),
+              Date().timeIntervalSince(lastPublish) > 0.5 else { return }
+        statusDirty = false
+        lastObserver = observer
+        lastPublish = Date()
+        writeStatus(snap)
     }
 
     private var verdictWriteFailed = false
@@ -680,7 +751,7 @@ final class Shield {
     private func writeStatus(_ s: ShieldSnapshot) {
         let decisions = s.decisions.prefix(30).map(decisionFields)
         let obj: [String: Any] = ["model": s.modelState, "compute_units": s.computeUnits, "signer": s.signer, "link": s.link, "link_up": s.linkUp,
-                                  "flow_observer": agentSession == nil ? (s.linkUp ? "Mac" : "") : (Date().timeIntervalSince(proxyReceived) < 5 ? proxySnapshot?.source ?? "" : ""),
+                                  "flow_observer": lastObserver,
                                   "boot_id": s.bootId, "chain": s.chain, "heartbeat": s.heartbeat, "events": s.events,
                                   "windows_scored": s.windowsScored, "shields_sent": s.shieldsSent, "shields_accepted": s.shieldsAccepted,
                                   "shields_rejected": s.shieldsRejected, "auto_contain": false,

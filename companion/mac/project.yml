@@ -18,6 +18,18 @@ targets:
     sources:
       - VioletAgent
       - ../ios/App/Socks5Server.swift
+      # make shield-train produces these assets before xcodegen runs.
+      - path: ../../build/shield/VioletShieldEmbedder.mlpackage
+        optional: true
+      - path: ../../build/shield/VioletShieldHead.mlpackage
+        optional: true
+      - path: ../../build/shield/ShieldTokenizer
+        optional: true
+        type: folder
+        buildPhase: resources
+      - path: ../../build/shield/ShieldFixtures.json
+        optional: true
+        buildPhase: resources
       - path: scripts/publishing_account.py
         buildPhase: resources
     postBuildScripts:

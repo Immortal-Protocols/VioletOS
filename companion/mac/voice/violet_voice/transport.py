@@ -96,6 +96,7 @@ class PhoneTransport:
         was, self.online = self.online, online
         with self._lock:
             self._stops.clear()
+            self._pending = np.zeros(0, dtype=np.float32)
         if was and not online:
             self._report({"type": "stopped", "seg": -1, "samples": 0, "reason": "disconnected"})
 

@@ -60,10 +60,8 @@ def everything():
     seen += t
     return seen
 def mac_log():
-    try:
-        return open(os.path.join(SUPPORT, "agent.log")).read()
-    except OSError:
-        return ""
+    from pathlib import Path
+    return "".join(p.read_text(errors="replace") for p in Path(SUPPORT).glob("phones/*/agent.log"))
 mac = None
 def fail(why):
     print("voice test failed:", why, "\n--- guest log ---\n" + everything()[-2500:] + "\n--- mac log ---\n" + mac_log()[-3500:], file=sys.stderr)

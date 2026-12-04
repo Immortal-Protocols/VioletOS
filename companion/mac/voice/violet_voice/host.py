@@ -39,7 +39,6 @@ sys.path.insert(0, str(MAC_ROOT))
 from violet_voice import frames  # noqa: E402
 
 QUIET = {"vad", "level", "stats"}
-KEEPALIVE_IDLE_S = 0.25
 
 
 class Bridge:
@@ -71,57 +70,6 @@ class Bridge:
         if waiting:
             waiting[1]["result"] = result
             waiting[0].set()
-
-
-class GpuKeepalive:
-    """Tiny periodic MLX op so macOS Metal stays warm between turns."""
-
-    def __init__(self, runtime, idle_s: float = KEEPALIVE_IDLE_S, poll_s: float = 0.05):
-        self.runtime, self.idle_s, self.poll_s = runtime, idle_s, poll_s
-        self._own_s = 0.0
-        self._stop = threading.Event()
-
-    def start(self) -> None:
-        threading.Thread(target=self._run, name="gpu-keepalive", daemon=True).start()
-
-    def stop(self) -> None:
-        self._stop.set()
-
-    @staticmethod
-    def _ping() -> None:
-        import mlx.core as mx
-
-        mx.eval(mx.sum(mx.ones((64,), dtype=mx.float32)))
-
-    def _busy_s(self, last: float) -> float:
-        try:
-            return sum(list(self.runtime.busy_s.values())) - self._own_s
-        except RuntimeError:
-            return last
-
-    def _run(self) -> None:
-        from violet_voice.runtime import BACKGROUND
-
-        total = self._busy_s(0.0)
-        last_work = last_ping = time.monotonic()
-        pending = None
-        while not self._stop.wait(self.poll_s):
-            now = time.monotonic()
-            busy = self._busy_s(total)
-            if busy - total > 0.0005:
-                total = busy
-                last_work = now
-                continue
-            if pending is not None and not pending.done():
-                continue
-            if now - max(last_work, last_ping) < self.idle_s:
-                continue
-            last_ping = now
-            t0 = time.monotonic()
-            pending = self.runtime.submit_fn(self._ping, name="gpu-keepalive", priority=BACKGROUND)
-            with contextlib.suppress(Exception):
-                pending.result(timeout=2.0)
-                self._own_s += time.monotonic() - t0
 
 
 def seed_identity(profile: Path, name: str | None, voice: str | None) -> None:
@@ -181,12 +129,14 @@ class VoiceServer:
         nano_port: int,
         phone_control: bool,
         bridge: Bridge,
+        model_socket: str | None = None,
+        on_model_disconnect=None,
     ):
         from violet_voice.bus import Bus
         from violet_voice.phone import VioletPhone
         from violet_voice.transcripts import Transcripts
         from violet_voice.transport import PhoneTransport
-        from violet_voice.voice_identity import VoiceIdentity
+        from violet_voice.voice_identity import IdentityStore, VoiceIdentity
 
         self.profile = profile
         self.local_only = local_only
@@ -194,8 +144,8 @@ class VoiceServer:
         self.phone_control = phone_control
         self.bridge = bridge
         self.bus = Bus()
-        self.identity = VoiceIdentity(profile)
-        self.voice = voice or self.identity.voice
+        self.identity = VoiceIdentity(IdentityStore(profile))
+        self.voice = self.identity.startup_voice(voice)
         self.transcripts = Transcripts(profile / "transcripts")
         self.transport = PhoneTransport()
         self.phone = VioletPhone(lambda name, args: bridge.call(name, args, timeout=25))
@@ -205,7 +155,11 @@ class VoiceServer:
         self.listener = None
         self.speaker = None
         self.conductor = None
-        self.keepalive = None
+        self.model_socket = model_socket
+        self.on_model_disconnect = on_model_disconnect
+        self.models = None
+        self.local_model_runtime = None
+        self._audio_lock = threading.Lock()
         self.ready = False
         self._stopping = threading.Event()
         self._load_s: dict[str, float] = {}
@@ -241,10 +195,17 @@ class VoiceServer:
             from violet_voice.runtime import Runtime
             from violet_voice.speaker import Speaker
 
-            self.runtime = rt = Runtime()
-            self.listener = Listener(rt, self.bus, on_event=self._on_listen)
+            from violet_voice.model_daemon import Engine, Session, SpeechModels, WorkerConnection
+
+            if self.model_socket:
+                self.models = WorkerConnection.connect(self.model_socket, on_disconnect=self.on_model_disconnect)
+            else:  # Standalone voice server outside the companion.
+                self.local_model_runtime = Runtime()
+                self.models = Session(Engine(self.local_model_runtime, SpeechModels()))
+            self.runtime = rt = Runtime(gpu=False)
+            self.listener = Listener(rt, self.bus, on_event=self._on_listen, models=self.models)
             self._step("listener", "Loading speech detection and transcription", self.listener.load)
-            self.speaker = Speaker(rt, self.bus, self.transport)
+            self.speaker = Speaker(rt, self.bus, self.transport, self.models)
             self.speaker.on_audible = self.listener.set_assistant_audible
             self._step("speaker", f"Loading voice ({self.voice})", self._load_voice)
             self.identity.loaded(getattr(self.speaker, "voice", None) or self.voice)
@@ -287,6 +248,7 @@ class VoiceServer:
                 conductor.local = LocalInklingChat(
                     system=conductor.local_system,
                     port=self.nano_port,
+                    history=recent_conversation(self.transcripts.directory),
                     local_only=self.local_only,
                     tool_executor=exec_tool if self.local_only else None,
                     log=lambda line: print(line, flush=True),
@@ -297,10 +259,12 @@ class VoiceServer:
 
             self.transport.on_mic = self.listener.push
             self.transport.on_client = self._on_client
-            self.listener.start()
-            self.keepalive = GpuKeepalive(rt)
-            self.keepalive.start()
-            self.ready = True
+            with self._audio_lock:
+                if self._stopping.is_set():
+                    return
+                self.ready = True
+                if self.transport.online:
+                    self.listener.start()
             seconds = round(time.monotonic() - t0, 1)
             print(f"[violet] voice server ready in {seconds} s", flush=True)
             self.bus.emit("ready", seconds=seconds, load_s=dict(self._load_s))
@@ -327,15 +291,32 @@ class VoiceServer:
         for obj, method in (
             (self.listener, "stop"),
             (self.conductor, "stop"),
-            (self.keepalive, "stop"),
             (self.transport, "stop"),
             (self.runtime, "stop"),
+            (self.models, "close"),
+            (self.local_model_runtime, "stop"),
         ):
             if obj is not None and hasattr(obj, method):
                 with contextlib.suppress(Exception):
                     getattr(obj, method)()
         with contextlib.suppress(Exception):
             self.phone.close()
+
+    def set_online(self, online):
+        with self._audio_lock:
+            if self._stopping.is_set() or online == self.transport.online:
+                return
+            self.transport.set_online(online)
+            self.phone.set_connected(online)
+            if self.ready:
+                if online:
+                    self.listener.start()
+                else:
+                    self.speaker.stop()
+                    self.listener.stop()
+                    # End a speech-start/duck that did not reach an endpoint.
+                    from violet_voice.listener import ListenEvent
+                    self.conductor.on_listen(ListenEvent("noise"))
 
     def _on_listen(self, ev) -> None:
         if self.conductor is not None:
@@ -357,6 +338,7 @@ def main() -> int:
     frames.take_stdout()
     ap = argparse.ArgumentParser(description="Violet voice server for the VioletOS phone")
     ap.add_argument("--profile", type=Path, required=True, help="Profile directory: identity, journal, transcripts")
+    ap.add_argument("--model-socket", help="Connect to the companion's shared speech models")
     ap.add_argument("--name", help="Assistant name for a new profile")
     ap.add_argument("--voice", help="Voice name for a new profile")
     ap.add_argument("--no-phone-control", action="store_true", help="Withhold phone_task and look_at_screen")
@@ -374,13 +356,17 @@ def main() -> int:
     profile = a.profile.expanduser()
     profile.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.environ["VIOLET_VOICE_CONFIG_DIR"] = str(profile)
-    os.environ.setdefault("VIOLET_TRANSCRIPT_DIR", str(profile / "transcripts"))
+    if a.model_socket:
+        os.environ["VIOLET_TRANSCRIPT_DIR"] = str(profile / "transcripts")
+    else:
+        os.environ.setdefault("VIOLET_TRANSCRIPT_DIR", str(profile / "transcripts"))
     seed_identity(profile, a.name, a.voice)
 
     history = recent_conversation(Path(os.environ["VIOLET_TRANSCRIPT_DIR"]).resolve())
     frames.event(ev="bus", msg={"kind": "conversation_history", "lines": history})
 
     bridge = Bridge()
+    stop_event = threading.Event()
     server = VoiceServer(
         profile,
         voice=a.voice,
@@ -388,10 +374,10 @@ def main() -> int:
         nano_port=nano_port,
         phone_control=not a.no_phone_control,
         bridge=bridge,
+        model_socket=a.model_socket,
+        on_model_disconnect=stop_event.set,
     )
     server.bus.subscribe(lambda msg: msg.get("kind") in QUIET or frames.event(ev="bus", msg=msg))
-
-    stop_event = threading.Event()
 
     def handle_signal(_signum, _frame):
         stop_event.set()
@@ -402,7 +388,8 @@ def main() -> int:
     def commands():
         for kind, body in frames.frames():
             if kind == frames.MIC:
-                server.transport.mic(body)
+                if server.transport.online:
+                    server.transport.mic(body)
                 continue
             try:
                 c = json.loads(body)
@@ -411,8 +398,7 @@ def main() -> int:
             cmd = c.get("cmd")
             conductor = server.conductor
             if cmd == "phone":
-                server.transport.set_online(bool(c.get("online")))
-                server.phone.set_connected(bool(c.get("online")))
+                server.set_online(bool(c.get("online")))
             elif cmd == "client":
                 server.transport.report(c.get("msg") or {})
             elif cmd == "text" and conductor is not None:

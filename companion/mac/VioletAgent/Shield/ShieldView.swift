@@ -2,7 +2,13 @@ import SwiftUI
 
 /// The Mac's Shield model, VioletOS link, and recent verdicts.
 struct ShieldSection: View {
-    @ObservedObject var ui = ShieldUI.shared
+    let shield: Shield
+    @ObservedObject private var ui: ShieldUI
+
+    init(shield: Shield) {
+        self.shield = shield
+        self.ui = shield.ui
+    }
 
     var body: some View {
         let s = ui.snap
@@ -35,7 +41,7 @@ struct ShieldSection: View {
         if !s.decisions.isEmpty {
             Section("Verdicts") {
                 ForEach(s.decisions.prefix(8)) { d in
-                    DecisionRow(d: d)
+                    DecisionRow(d: d, shield: shield)
                 }
             }
         }
@@ -52,6 +58,7 @@ struct ShieldSection: View {
 
 private struct DecisionRow: View {
     let d: ShieldDecision
+    let shield: Shield
 
     var color: Color {
         if d.pMalicious >= 0.9 { return .red }
@@ -78,8 +85,8 @@ private struct DecisionRow: View {
             if d.warned {
                 Text("Home warning sent").font(.caption).foregroundStyle(.orange)
                 HStack {
-                    Button("Mark Benign") { Shield.shared.label(d, benign: true) }
-                    Button("Mark Threat") { Shield.shared.label(d, benign: false) }
+                    Button("Mark Benign") { shield.label(d, benign: true) }
+                    Button("Mark Threat") { shield.label(d, benign: false) }
                 }
                 .buttonStyle(.bordered).controlSize(.small)
             }

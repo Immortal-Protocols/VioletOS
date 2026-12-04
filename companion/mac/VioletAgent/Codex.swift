@@ -28,22 +28,30 @@ final class Codex {
     private let tools: [[String: Any]]
     var onStop: () -> Void = {}
     /// A question asked with `ask`: its last message, and who hears the answer.
-    private var asking: (reply: String?, done: (String?, String?) -> Void)?
+    private var asking: (id: UUID, reply: String?, done: (String?, String?) -> Void)?
+    private var isAppAnswerer: Bool { label == "apps" }
     private var isBuilder: Bool { label == "builder" }
     private static let builderPermissions = "violet_phone_builder"
 
     private var permissionArguments: [String] {
+        if isAppAnswerer { return AppQuestionPermissions.arguments }
         guard isBuilder else { return [] }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.withoutEscapingSlashes]
         let cliHome = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".chariot").path
-        let path = String(decoding: try! encoder.encode(cliHome), as: UTF8.self)
-        let profile = "permissions.\(Self.builderPermissions)={ extends = \":workspace\", filesystem = { \(path) = \"deny\" }, network = { enabled = false } }"
+        func path(_ value: String) -> String { String(decoding: try! encoder.encode(value), as: UTF8.self) }
+        let denied = ([cliHome] + deniedDirectories.map(\.path)).map { "\(path($0)) = \"deny\"" }
+        // The narrower workspace grant carves this phone out of the denied phones
+        // directory. The denial also covers phones paired after this thread starts.
+        let rules = (denied + ["\(path(workspace.path)) = \"write\""]).joined(separator: ", ")
+        let profile = "permissions.\(Self.builderPermissions)={ extends = \":workspace\", filesystem = { \(rules) }, network = { enabled = false } }"
         return ["--strict-config", "-c", "default_permissions=\"\(Self.builderPermissions)\"", "-c", profile]
     }
     private let sandbox: String
     private let effort: String
     let label: String
+    var architecture: String?
+    var deniedDirectories: [URL] = []
 
     init(_ label: String, workspace: URL, instructions: String, tools: [[String: Any]], sandbox: String = "workspace-write", effort: String = "low") {
         self.label = label
@@ -78,12 +86,14 @@ final class Codex {
         return binary() ?? bundledBinary()
     }
 
-    func start(login: CodexLogin, account: @escaping (Bool) -> Void, ready: @escaping (String?) -> Void) {
+    func start(login: CodexLogin, accountOnly: Bool = false, account: @escaping (Bool) -> Void, ready: @escaping (String?) -> Void) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: login.binary)
         p.arguments = ["app-server"] + permissionArguments
         p.currentDirectoryURL = workspace
-        p.environment = AgentSetupTool.withoutChariot(login.environment)
+        var env = AgentSetupTool.withoutChariot(login.environment)
+        if let architecture { env["VIOLET_ARCH"] = architecture }
+        p.environment = env
         let inPipe = Pipe(), outPipe = Pipe()
         p.standardInput = inPipe
         p.standardOutput = outPipe
@@ -122,14 +132,16 @@ final class Codex {
                 }
                 let signedIn = (r?["account"] as? [String: Any])?["type"] as? String == "chatgpt"
                 account(signedIn)
+                if accountOnly { return ready(nil) }
                 guard signedIn else { return ready("Builder is waiting for ChatGPT sign-in") }
-                self.call("model/list", [:]) { r, _ in
+                self.call("model/list", [:]) { r, error in
+                    if self.isAppAnswerer, let error { return ready(error) }
                     let models = (r?["data"] as? [[String: Any]]) ?? []
                     let chosen = models.first { $0["id"] as? String == self.model } ?? models.first { $0["isDefault"] as? Bool == true }
                     if let m = chosen?["id"] as? String { self.model = m }
                     let tiers = ((chosen?["serviceTiers"] as? [[String: Any]]) ?? []).compactMap { $0["id"] as? String }
                     self.tier = tiers.contains("ultrafast") ? "ultrafast" : tiers.contains("priority") ? "priority" : "default"
-                    self.newThread(ready)
+                    if self.isAppAnswerer { ready(nil) } else { self.newThread(ready) }
                 }
             }
         }
@@ -141,6 +153,7 @@ final class Codex {
             "model": model, "serviceTier": tier, "developerInstructions": instructions, "dynamicTools": tools,
         ]
         if isBuilder {
+            params["ephemeral"] = true
             params.removeValue(forKey: "sandbox")
             params["permissions"] = Self.builderPermissions
             params["runtimeWorkspaceRoots"] = [workspace.path]
@@ -164,29 +177,67 @@ final class Codex {
     /// One question on a fresh ephemeral thread (phone apps' requests,
     /// AppModel.swift): the final message, or an error. `schema` constrains
     /// the final message (the turn's outputSchema). One at a time.
-    func ask(_ input: [[String: Any]], schema: [String: Any]?, done: @escaping (String?, String?) -> Void) {
-        let params: [String: Any] = [
-            "cwd": workspace.path, "approvalPolicy": "never", "sandbox": sandbox, "ephemeral": true,
-            "model": model, "serviceTier": tier, "developerInstructions": instructions,
-        ]
-        call("thread/start", params) { [weak self] r, err in
-            guard let self else { return }
-            guard err == nil, let id = (r?["thread"] as? [String: Any])?["id"] as? String else { return done(nil, err ?? "Codex did not start a thread") }
-            self.thread = id
-            self.asking = (nil, done)
-            var turn: [String: Any] = ["threadId": id, "input": input, "effort": self.effort, "serviceTierForTurn": self.tier]
-            if let schema { turn["outputSchema"] = schema }
-            self.call("turn/start", turn) { [weak self] r, err in
-                guard let self else { return }
-                if let err {
-                    let asked = self.asking
-                    self.asking = nil
-                    asked?.done(nil, err)
-                } else if let t = (r?["turn"] as? [String: Any])?["id"] as? String {
-                    self.activeTurn = t
+    func ask(_ input: [[String: Any]], schema: [String: Any]?, done: @escaping (String?, String?) -> Void) -> () -> Void {
+        let request = UUID()
+        asking = (request, nil, done)
+        thread = nil
+        activeTurn = nil
+        call("config/read", ["cwd": workspace.path, "includeLayers": false]) { [weak self] r, _ in
+            guard let self, self.asking?.id == request else { return }
+            guard let config = r?["config"] as? [String: Any], AppQuestionPermissions.verified(config) else {
+                return self.finishQuestion(error: AppQuestionPermissions.failure)
+            }
+            var params = AppQuestionPermissions.execution
+            params["cwd"] = self.workspace.path
+            params["approvalPolicy"] = "never"
+            params["ephemeral"] = true
+            params["model"] = self.model
+            params["serviceTier"] = self.tier
+            params["developerInstructions"] = self.instructions
+            params["dynamicTools"] = []
+            params["selectedCapabilityRoots"] = []
+            self.call("thread/start", params) { [weak self] r, err in
+                guard let self, self.asking?.id == request else { return }
+                if let err { return self.finishQuestion(error: err) }
+                guard let id = (r?["thread"] as? [String: Any])?["id"] as? String,
+                      (r?["activePermissionProfile"] as? [String: Any])?["id"] as? String == AppQuestionPermissions.id,
+                      r?["runtimeWorkspaceRoots"] as? [String] == [] else {
+                    return self.finishQuestion(error: AppQuestionPermissions.failure)
+                }
+                self.thread = id
+                var turn = AppQuestionPermissions.execution
+                turn["threadId"] = id
+                turn["input"] = input
+                turn["effort"] = self.effort
+                turn["serviceTierForTurn"] = self.tier
+                turn["outputSchema"] = schema
+                self.call("turn/start", turn) { [weak self] r, err in
+                    guard let self else { return }
+                    let turnID = (r?["turn"] as? [String: Any])?["id"] as? String
+                    guard self.asking?.id == request else {
+                        // Cancellation can arrive before the server assigns the turn ID.
+                        if let turnID { self.call("turn/interrupt", ["threadId": id, "turnId": turnID]) { _, _ in } }
+                        return
+                    }
+                    if let err { self.finishQuestion(error: err) } else { self.activeTurn = turnID }
                 }
             }
         }
+        return { [weak self] in
+            guard let self, self.asking?.id == request else { return }
+            self.interrupt()
+            self.asking = nil
+            self.thread = nil
+            self.activeTurn = nil
+        }
+    }
+
+    private func finishQuestion(error: String?) {
+        guard let asked = asking else { return }
+        asking = nil
+        thread = nil
+        activeTurn = nil
+        asked.done(error == nil ? asked.reply : nil, error)
     }
 
     /// A user turn, or more input for the turn in progress.
@@ -253,7 +304,7 @@ final class Codex {
         let p = e["params"] as? [String: Any] ?? [:]
         if let id = e["id"] {
             // A request from the server: tool calls are ours; anything else is refused.
-            if method == "item/tool/call", let tool = p["tool"] as? String {
+            if !isAppAnswerer, method == "item/tool/call", let tool = p["tool"] as? String {
                 onTool(tool, p["arguments"] as? [String: Any] ?? [:]) { [weak self] result in
                     self?.write(["id": id, "result": result])
                 }
@@ -262,7 +313,9 @@ final class Codex {
             }
             return
         }
-        if let t = p["threadId"] as? String, t != thread { return }
+        if isAppAnswerer {
+            guard asking != nil, let thread, p["threadId"] as? String == thread else { return }
+        } else if let t = p["threadId"] as? String, t != thread { return }
         switch method {
         case "item/agentMessage/delta":
             if let item = p["itemId"] as? String, let delta = p["delta"] as? String { onDelta(item, delta) }
@@ -292,9 +345,8 @@ final class Codex {
             activeTurn = nil
             onActivity("idle")
             let status = (p["turn"] as? [String: Any])?["status"] as? String ?? "completed"
-            if let asked = asking {
-                asking = nil
-                asked.done(status == "completed" ? asked.reply : nil, status == "completed" ? nil : "The turn \(status).")
+            if asking != nil {
+                finishQuestion(error: status == "completed" ? nil : "The turn \(status).")
                 return
             }
             onTurnEnd(status == "completed")

@@ -26,6 +26,8 @@ final class MacAppRunner: ObservableObject {
     var onSysCommand: ((String) -> String)?
 
     private let support: URL
+    private let codexHome: URL
+    private let sessions = URL(fileURLWithPath: "/private/tmp/violet-preview-" + String(getuid()), isDirectory: true)
     private let repo: URL
     private let workspace: URL
 
@@ -64,7 +66,8 @@ final class MacAppRunner: ObservableObject {
     private let colorSpace = CGColorSpaceCreateDeviceRGB()
     private let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
 
-    init(support: URL, repo: URL, workspace: URL) {
+    init(support: URL, repo: URL, workspace: URL, codexHome: URL) {
+        self.codexHome = codexHome
         _ = Self.ignoreSigpipe
         self.support = support
         self.repo = repo
@@ -288,6 +291,28 @@ final class MacAppRunner: ObservableObject {
         return newest
     }
 
+    /// Cargo build scripts and native/Python previews run on the Mac. Confine them
+    /// to this phone's data when accessing the companion's private directories.
+    private func restrictToPhone(_ process: Process, session: URL? = nil) {
+        let profile = """
+        (version 1)
+        (allow default)
+        (deny file-read* file-write* (subpath (param "PHONES")) (subpath (param "SESSIONS")))
+        (allow file-read* file-write* (subpath (param "TENANT")) (subpath (param "SESSION")))
+        (allow file-read-metadata (literal (param "PHONES")) (literal (param "SESSIONS")))
+        (deny file-read* file-write* (subpath (param "CODEX")) (subpath (param "LEGACY")))
+        """
+        let executable = process.executableURL!.path
+        let arguments = process.arguments ?? []
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
+        process.arguments = ["-D", "PHONES=" + support.deletingLastPathComponent().resolvingSymlinksInPath().path,
+                             "-D", "TENANT=" + support.resolvingSymlinksInPath().path,
+                             "-D", "SESSIONS=" + sessions.path, "-D", "SESSION=" + (session ?? support).path,
+                             "-D", "CODEX=" + codexHome.resolvingSymlinksInPath().path,
+                             "-D", "LEGACY=" + repo.appendingPathComponent("build/agent-workspace").resolvingSymlinksInPath().path,
+                             "-p", profile, executable] + arguments
+    }
+
     private func prepareExecutable(for source: AppSourceKind, appTitle: String, progress: @escaping (String) -> Void) throws -> URL {
         switch source {
         case .python(_, let script, _):
@@ -352,7 +377,8 @@ final class MacAppRunner: ObservableObject {
             } else {
                 env["RUSTFLAGS"] = extraFlags
             }
-            p.environment = env
+            p.environment = AgentSetupTool.withoutChariot(env)
+            restrictToPhone(p)
 
             let errPipe = Pipe()
             p.standardOutput = FileHandle.nullDevice
@@ -384,12 +410,14 @@ final class MacAppRunner: ObservableObject {
         locomoToken: String
     ) {
         let shortId = String(UUID().uuidString.prefix(8)).lowercased()
-        let dir = URL(fileURLWithPath: "/tmp/violet-mac-\(shortId)", isDirectory: true)
+        let dir = sessions.appendingPathComponent(shortId, isDirectory: true)
         let dataRoot = support.appendingPathComponent("host-data", isDirectory: true)
         let fm = FileManager.default
 
         do {
-            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            try fm.createDirectory(at: sessions, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            try fm.createDirectory(at: dir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            sessionDir = dir
             try fm.createDirectory(at: dir.appendingPathComponent("apps/.icons"), withIntermediateDirectories: true)
             try fm.createDirectory(at: dir.appendingPathComponent("tmp"), withIntermediateDirectories: true)
             try fm.createDirectory(at: dataRoot.appendingPathComponent("data"), withIntermediateDirectories: true)
@@ -447,7 +475,6 @@ final class MacAppRunner: ObservableObject {
             let eListen = try listenUnixSocket(at: dir.appendingPathComponent("events.sock"))
             let sListen = try listenUnixSocket(at: dir.appendingPathComponent("sys.sock"))
 
-            sessionDir = dir
             hostQueue.sync {
                 presentListenFD = pListen
                 eventsListenFD = eListen
@@ -475,7 +502,8 @@ final class MacAppRunner: ObservableObject {
                 child.executableURL = executable
                 child.currentDirectoryURL = dir
             }
-            child.environment = env
+            child.environment = AgentSetupTool.withoutChariot(env)
+            restrictToPhone(child, session: dir)
 
             let out = Pipe()
             child.standardOutput = out

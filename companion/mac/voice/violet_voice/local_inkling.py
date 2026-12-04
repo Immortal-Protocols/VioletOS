@@ -224,6 +224,7 @@ class LocalInklingChat:
         system: Callable[[], str],
         *,
         port: int = DEFAULT_PORT,
+        history: list[dict] | None = None,
         model: str = DEFAULT_MODEL,
         local_only: bool = False,
         tool_executor: Callable[[str, dict], dict] | None = None,
@@ -237,11 +238,21 @@ class LocalInklingChat:
         self.log = log
         self.ready = threading.Event()
         self.failed: str | None = None
-        self.history: list[dict] = []
+        self.history = [{"role": "user" if row["user"] else "assistant", "content": row["text"]}
+                        for row in (history or [])[-2 * MAX_HISTORY_TURNS:]]
         self._lock = threading.Lock()
 
-    def start(self) -> None:
-        threading.Thread(target=self._probe, name="inkling-chat-probe", daemon=True).start()
+    def start(self, *, wait=False) -> None:
+        if wait:
+            self._probe()
+            if not self.ready.is_set():
+                raise RuntimeError("Local Inkling did not become ready")
+        else:
+            threading.Thread(target=self._probe, name="inkling-chat-probe", daemon=True).start()
+
+    def reset(self) -> None:
+        with self._lock:
+            self.history.clear()
 
     def _probe(self) -> None:
         t0 = time.monotonic()

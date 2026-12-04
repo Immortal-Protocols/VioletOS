@@ -1,7 +1,6 @@
 // Phone apps' requests to the model (VioletAgent/AppModel.swift), with a fake
 // model: the queue, images arriving in pieces, the schema check and its one
-// retry, cancels and a phone that goes away. make test-unit builds it with
-// AppModel.swift alone.
+// retry, cancels and a phone that goes away.
 import AppKit
 import Foundation
 
@@ -31,7 +30,9 @@ func part(_ id: UInt32, _ index: UInt8, _ offset: UInt32, _ bytes: Data) -> Data
 
 @main
 enum AppModelHost {
-    static func main() {
+    static func main() throws {
+        if CommandLine.arguments.dropFirst().first == "app-server" { return AppModelCodexHost.serve() }
+        try AppModelCodexHost.run()
         // JSON in a reply, and the schema check.
         let macros: [String: Any] = ["type": "object", "required": ["kcal", "protein_g"], "additionalProperties": false,
                                      "properties": ["kcal": ["type": "number", "minimum": 0], "protein_g": ["type": "number"]]]
@@ -57,7 +58,8 @@ enum AppModelHost {
         let service = AppModelService()
         let model = FakeModel()
         var sent: [[String: Any]] = []
-        service.send = { sent.append($0) }
+        var recipients: [String] = []
+        service.send = { phone, message in recipients.append(phone); sent.append(message) }
         service.make = { _ in model }
         service.receive(["t": "llm", "id": 1, "app": "meals", "prompt": "hi"], phone: "p")
         precondition(sent.last?["code"] as? String == "unavailable", "no backend yet")
@@ -84,9 +86,9 @@ enum AppModelHost {
         service.receive(["t": "llm", "id": 4, "app": "snap", "prompt": "what is this?",
                          "images": [["type": "rgb", "width": 4, "height": 2, "bytes": rgb.count]]], phone: "p")
         precondition(model.asked.isEmpty, "asked before the image arrived")
-        service.part(part(4, 0, 0, rgb.prefix(10)))
+        service.part(part(4, 0, 0, rgb.prefix(10)), phone: "p")
         precondition(model.asked.isEmpty)
-        service.part(part(4, 0, 10, rgb.dropFirst(10)))
+        service.part(part(4, 0, 10, rgb.dropFirst(10)), phone: "p")
         spin()
         precondition(model.asked.count == 1 && model.asked[0].images.first?.mime == "image/jpeg")
         precondition(NSBitmapImageRep(data: model.asked[0].images[0].data)?.pixelsWide == 4)
@@ -104,10 +106,38 @@ enum AppModelHost {
         spin()
         precondition(sent.last?["id"] as? Int == 6 && sent.last?["text"] as? String == "two done", "\(sent.last!)")
 
+        // The same app-local ID can be streaming on both phones. A ready request
+        // passes an incomplete upload. A repeated chunk cannot fill a missing range.
+        let imageRequest: [String: Any] = ["id": 1, "images": [["type": "rgb", "width": 4, "height": 2, "bytes": rgb.count]]]
+        service.receive(imageRequest, phone: "a")
+        service.receive(imageRequest, phone: "b")
+        let count = model.asked.count
+        service.part(part(1, 0, 10, rgb.dropFirst(10)), phone: "b")
+        service.part(part(1, 0, 10, rgb.dropFirst(10)), phone: "b")
+        service.part(part(1, 0, 0, rgb.prefix(10)), phone: "a")
+        precondition(model.asked.count == count)
+        service.part(part(1, 0, 0, rgb.prefix(10)), phone: "b")
+        precondition(model.asked.count == count + 1 && recipients.last == "b")
+        service.part(part(1, 0, 10, rgb.dropFirst(10)), phone: "a")
+        service.drop(phone: "b")
+        precondition(model.asked.count == count + 2 && recipients.last == "a")
+        let afterDrop = sent.count
+        model.pending.removeFirst()(.success("stale reply for b"))
+        precondition(sent.count == afterDrop)
+        model.pending.removeFirst()(.success("only for a"))
+        precondition(recipients.last == "a" && sent.last?["text"] as? String == "only for a")
+
         // A phone that goes away takes its requests with it; a full queue is busy.
-        for id in 10..<(10 + AppModelService.maxQueue) { service.receive(["t": "llm", "id": id, "app": "a", "prompt": "q"], phone: "p") }
+        for id in 10..<(10 + AppModelService.maxPerPhone) { service.receive(["t": "llm", "id": id, "app": "a", "prompt": "q"], phone: "p") }
         service.receive(["t": "llm", "id": 99, "app": "a", "prompt": "q"], phone: "p")
         precondition(sent.last?["code"] as? String == "busy")
+        for phone in ["r", "s"] {
+            for id in 0..<AppModelService.maxPerPhone { service.receive(["id": id, "prompt": phone], phone: phone) }
+        }
+        service.receive(["id": 77], phone: "other")
+        precondition(recipients.last == "other" && sent.last?["code"] as? String == "busy")
+        service.drop(phone: "r")
+        service.drop(phone: "s")
         service.drop(phone: "p")
         let before = model.asked.count
         service.receive(["t": "llm", "id": 100, "app": "a", "prompt": "after"], phone: "q")

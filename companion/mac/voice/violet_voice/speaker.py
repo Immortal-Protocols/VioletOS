@@ -32,14 +32,13 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator
 
-import mlx.core as mx
 import numpy as np
 
 from .bus import Bus
 from .runtime import SPEAK, Job, Runtime, Sleep
 from .textnorm import speakable
 from .transport import Transport
-from .voice_catalog import VOICES, VOICE_REPO, VOICE_REVISION, verify_voice_file
+from .voice_catalog import VOICES
 
 REPO = os.environ.get("VIOLET_TTS", "gradium/phonon-31m-en")
 
@@ -150,13 +149,6 @@ def _chunk_kind(text: str) -> str:
 
 
 # --------------------------------------------------------------- state
-@dataclass
-class _Voice:
-    name: str
-    state: dict
-    base: int
-
-
 @dataclass(eq=False)
 class _Seg:
     id: int
@@ -353,21 +345,19 @@ class Utterance:
 
     def _speak(self, seg: _Seg) -> Iterator[Any]:
         sp = self.speaker
-        model, voice = sp.model, sp._voice
-        if model is None or voice is None:
-            raise RuntimeError("Speaker.load() was not called")
         sp.bus.emit("assistant_say", id=self.id, seg=seg.id, text=seg.text, spoken=seg.spoken)
-        model._slice_flow_cache(voice.state, voice.base)
-        frames = model.generate_audio_stream(voice.state, seg.spoken)
+        sp.models.call("speak", voice=sp.voice, text=seg.spoken)
         lead_keep = FIRST_MARGIN if self.first_audio_at is None else LEAD_KEEP
         held: list[np.ndarray] = []   # silent frames not sent yet
         pending: list[np.ndarray] = []
         pos = 0                       # samples of this segment emitted so far
         voiced = False
         try:
-            for frame in frames:
-                mx.eval(frame)
-                x = np.array(frame, dtype=np.float32).reshape(-1)
+            while not self._cancelled:
+                reply = sp.models.call("speech_frame")
+                if reply.get("finished"):
+                    break
+                x = np.frombuffer(reply["audio"], dtype=np.float32)
                 loud = np.flatnonzero(np.abs(x) > SILENCE)
                 if loud.size == 0:
                     held.append(x)
@@ -402,7 +392,7 @@ class Utterance:
                     seg.complete = True
                     sp._learn_rate(seg)
         finally:
-            frames.close()
+            sp.models.call("cancel_speech")
 
     def _emit(self, seg: _Seg, audio: np.ndarray) -> Iterator[Any]:
         sp = self.speaker
@@ -455,18 +445,16 @@ def _prefix(seg: _Seg, samples_per_unit: float) -> str:
 class Speaker:
     voices: dict[str, str] = dict(VOICES)
 
-    def __init__(self, runtime: Runtime, bus: Bus, transport: Transport):
+    def __init__(self, runtime: Runtime, bus: Bus, transport: Transport, models):
         self.runtime, self.bus, self.transport = runtime, bus, transport
         if getattr(transport, "on_client", None) is None:
             transport.on_client = self.on_client
-        self.model: Any = None
+        self.models = models
         self.voice: str | None = None
         self.on_audible: Callable[[bool], None] | None = None  # called on audible changes
         self.ducked = False
         self.paused = False
         self.load_s = 0.0
-        self._voice: _Voice | None = None
-        self._voice_cache: dict[str, _Voice] = {}
         self._lock = threading.RLock()
         self._segs: dict[int, _Seg] = {}    # open segments by id
         self._active: list[Utterance] = []  # not done yet
@@ -482,38 +470,11 @@ class Speaker:
     def load(self, voice: str = "zoey") -> None:
         t = time.perf_counter()
 
-        def _load():
-            from mlx_audio.tts.utils import load_model
-
-            self.model = load_model(REPO)
-
-        self.runtime.run(_load, priority=SPEAK, name="tts-load")
         self.set_voice(voice)
-        self.runtime.run(self._warmup, priority=SPEAK, name="tts-warmup")
         self.load_s = time.perf_counter() - t
 
     def set_voice(self, voice: str) -> None:
-        name = voice.lower() if voice.lower() in self.voices else voice
-        voice_id = self.voices.get(name, name)
-        if name not in self.voices and voice_id not in self.voices.values():
-            raise ValueError(f"unknown voice {voice!r}; choose from {', '.join(self.voices)}")
-        if name not in self._voice_cache:
-            path = _voice_file(voice_id)  # file lookup (or download) off the MLX thread
-            self._voice_cache[name] = self.runtime.run(
-                lambda: self._build_voice(name, path), priority=SPEAK, name="tts-voice")
-        self._voice = self._voice_cache[name]
-        self.voice = name
-
-    def _build_voice(self, name: str, path: str) -> _Voice:
-        state =self.model.get_state_for_audio_prompt(self.model._resolve_audio_prompt(path, None, False))
-        return _Voice(name, state, self.model._get_flow_cache_num_frames(state))
-
-    def _warmup(self) -> None:
-        voice = self._voice
-        self.model._slice_flow_cache(voice.state, voice.base)
-        for frame in self.model.generate_audio_stream(voice.state, "Hi there."):
-            mx.eval(frame)
-        self.model._slice_flow_cache(voice.state, voice.base)
+        self.voice = self.models.call("load_voice", voice=voice)["voice"]
 
     # ------------------------------------------------------------ speaking
     def utterance(self, reply_id: int, t_user_end: float | None) -> Utterance:
@@ -664,20 +625,3 @@ class Speaker:
                     import traceback
 
                     traceback.print_exc()
-
-
-def _voice_file(voice_id: str) -> str:
-    """Local path of a Phonon voice; downloads only that small file if missing."""
-
-    from huggingface_hub import hf_hub_download
-
-    name = f"voices/{voice_id}.safetensors"
-    try:
-        path = hf_hub_download(VOICE_REPO, name, revision=VOICE_REVISION, local_files_only=True)
-    except Exception:
-        try:
-            path = hf_hub_download(VOICE_REPO, name, revision=VOICE_REVISION)
-        except Exception as exc:
-            raise RuntimeError(f"voice {voice_id} is not cached and could not be downloaded "
-                               f"({type(exc).__name__})") from None
-    return verify_voice_file(voice_id, path)

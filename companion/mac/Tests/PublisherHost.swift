@@ -54,6 +54,17 @@ private final class Transport: URLProtocol {
 
 @main struct PublisherTest {
     @MainActor static func main() async throws {
+        let queue = HostJobQueue()
+        let first = UUID(), second = UUID(), third = UUID(), withdrawn = UUID()
+        var ran: [UUID] = []
+        for id in [first, second, withdrawn, third] { queue.submit(id) { ran.append(id) } }
+        precondition(ran == [first] && queue.queued == 3)
+        queue.finish(withdrawn)
+        queue.finish(first)
+        precondition(ran == [first, second] && queue.queued == 1)
+        queue.finish(second)
+        precondition(ran == [first, second, third] && queue.queued == 0)
+
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [Transport.self]
         let suite = UUID().uuidString
@@ -71,8 +82,13 @@ private final class Transport: URLProtocol {
             client.receive(peer: "a", id: "old", proof: nil)
             client.receive(peer: "a", id: id, proof: signature)
         }
-        for _ in 0..<2 { _ = try await client.publish(key: "counter", source: "export default {}") }
+        async let a = client.publish(key: "counter", source: "export default {}")
+        async let b = client.publish(key: "counter", source: "export default {}")
+        _ = try await (a, b)
         precondition(Transport.revisions == [0,1])
+        client.allowsPublishing = { false }
+        do { _ = try await client.publish(key: "counter", source: nil); fatalError("publishing disabled") } catch is PublisherFailure {}
+        client.allowsPublishing = { true }
         client.send = { message in
             client.disconnect()
             client.connect(peer: "a", workspace: workspace)
