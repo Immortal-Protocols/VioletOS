@@ -38,7 +38,11 @@ static int is_violet_fogona(libusb_device *dev, libusb_device_handle **out_handl
     if (libusb_open(dev, &h) != 0) return 0;
     unsigned char prod[128] = {0};
     int nprod = libusb_get_string_descriptor_ascii(h, d.iProduct, prod, sizeof(prod));
+#ifdef FOGONA_RESET_PRODUCT
+    const char product[] = FOGONA_RESET_PRODUCT;
+#else
     const char product[] = "VioletOS Fogona";
+#endif
     if (nprod == (int)sizeof(product) - 1 && memcmp(prod, product, (size_t)nprod) == 0) {
         if (out_handle) *out_handle = h;
         else libusb_close(h);

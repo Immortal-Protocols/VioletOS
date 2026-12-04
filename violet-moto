@@ -26,6 +26,7 @@ import warnings
 PRODUCT = "fogona"
 SKU = "XT2413-2"
 VOLUME_SIZE = 500 * 1024 * 1024
+MIN_USERDATA_SIZE = 50_000_004_096
 BUILDER = Path("targets/moto-g-play-2024/build.py")
 DEFAULT_IMAGE = Path("build/sel4/fogona/boot.img")
 BUILD_CACHE = DEFAULT_IMAGE.with_name(".violet-moto-cache.json")
@@ -57,9 +58,13 @@ def fastboot(*args, timeout=15, check=True):
     return result
 
 
-def select_device(serial):
+def fastboot_devices():
     listing = [line.split() for line in fastboot("devices").stdout.splitlines()]
-    devices = [fields[0] for fields in listing if fields[1:2] == ["fastboot"]]
+    return [fields[0] for fields in listing if fields[1:2] == ["fastboot"]]
+
+
+def select_device(serial):
+    devices = fastboot_devices()
     if serial is None:
         if not devices:
             raise CliError("No Fastboot phone found. Connect the phone in bootloader Fastboot.")
@@ -254,6 +259,92 @@ def prepare_image(directory, *, rebuild):
         return staged
 
 
+def verify_reset_target(serial):
+    require_device(serial)
+    expect(serial, "current-slot", "a")
+    expect(serial, "ro.carrier", "retus")
+    size = partition_size(serial, "userdata")
+    if size < MIN_USERDATA_SIZE:
+        raise CliError("Reset requires the 64 GB XT2413-2 userdata layout.")
+    return size
+
+
+def wait_for_bootloader(serial):
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        try:
+            if serial in fastboot_devices() and getvar(serial, "is-userspace").lower() == "no":
+                return
+        except (CliError, subprocess.TimeoutExpired):
+            pass  # USB can enumerate before the bootloader accepts commands.
+        time.sleep(1)
+    raise CliError("Hold Power and Volume Down to return the phone to bootloader Fastboot.")
+
+
+def run_reset_image(serial, directory, size, *, apply):
+    output = Path(directory) / "reset"
+    build = [sys.executable, str(BUILDER.with_name("build_backup.py")), str(output),
+             "--reset-id", secrets.token_hex(8), "--userdata-bytes", str(size)]
+    if apply:
+        build.append("--apply")
+    if subprocess.run(build).returncode:
+        raise CliError("Could not build the temporary reset image or its USB helper.")
+    if verify_reset_target(serial) != size:
+        raise CliError("The phone's storage geometry changed before the reset.")
+    print("Quick-formatting VioletOS storage…" if apply else "Checking the storage layout from RAM…", flush=True)
+    fastboot("-s", serial, "boot", str(output / "boot.img"), timeout=180)
+    tool = str(output / "reset-host")
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        log = subprocess.run([tool, "log"], capture_output=True, text=True, timeout=40)
+        if log.returncode == 0:
+            result = re.search(r"^reset result 0x([01])$", log.stdout, re.M)
+            if result:
+                failure = re.search(r"^reset failed: (.*?) 0x0$", log.stdout, re.M)
+                if result[1] == "1":
+                    print("Quick format verified." if apply else "Storage layout verified.", flush=True)
+                else:
+                    print(f"Reset failed: {failure[1] if failure else 'storage validation or I/O failed'}.",
+                          file=sys.stderr, flush=True)
+                # USB teardown can hang after the handset has accepted the request.
+                with subprocess.Popen([tool, "reboot-bootloader"]) as helper:
+                    try:
+                        wait_for_bootloader(serial)
+                    finally:
+                        if helper.poll() is None:
+                            helper.kill()
+                if result[1] != "1":
+                    raise CliError("Reset stopped before the slot A flash.")
+                return
+        time.sleep(1)
+    raise CliError("Lost contact with the reset image. Check USB and return the phone to bootloader Fastboot.")
+
+
+def flash_partition(serial, partition, image):
+    written = fastboot("-s", serial, "flash", partition, str(image), timeout=180)
+    print(written.stdout.strip(), flush=True)
+
+
+def reset(args):
+    serial = select_device(args.serial)
+    userdata_size = verify_reset_target(serial)
+    with tempfile.TemporaryDirectory(prefix="violet-moto-") as directory:
+        if not args.apply:
+            run_reset_image(serial, directory, userdata_size, apply=False)
+            print(f"Verified {serial}. A reset would quick-format VioletOS storage and reinstall on slot A.")
+            return
+        image, size, digest = prepare_image(directory, rebuild=False)
+        if size > partition_size(serial, "boot_a"):
+            raise CliError("The image exceeds the size of boot_a.")
+        print(f"SHA-256 {digest}", flush=True)
+        run_reset_image(serial, directory, userdata_size, apply=True)
+        print("Quick format complete. Reinstalling VioletOS on slot A…", flush=True)
+        verify_reset_target(serial)
+        flash_partition(serial, "boot_a", image)
+        fastboot("-s", serial, "reboot")
+        print("Clean install flashed. Set up the phone when VioletOS reaches Home.")
+
+
 def boot_or_flash(args):
     serial = require_device(args.serial)
     if args.command == "flash":
@@ -306,8 +397,7 @@ def boot_or_flash(args):
                     code = prompt_station_key(auto_ticket=mode != "ticket", fetch_token=mode == "gcloud")
                 publisher = (adapter, host, code)
 
-        written = fastboot("-s", serial, "flash", partition, str(image), timeout=180)
-        print(written.stdout.strip(), flush=True)
+        flash_partition(serial, partition, image)
         if args.slot == "b":
             activate_slot_b(serial)
         fastboot("-s", serial, "reboot")
@@ -345,7 +435,7 @@ def choose_flash_publisher():
         raise CliError("Choose --paste-token, --gcloud, or --skip-provision for a noninteractive flash.")
     while True:
         try:
-            choice = input("Chariot provisioning [p] paste token, [g] Google Cloud, [s] skip (default p): ")
+            choice = input("Chariot provisioning [p] paste token, [g] Google Cloud, [s] skip or keep existing (default p): ")
         except EOFError:
             raise CliError("Chariot provisioning choice cancelled.") from None
         mode = choices.get(choice.strip().lower())
@@ -614,7 +704,7 @@ def add_publisher_options(parser, *, allow_skip=False):
         options.add_argument("--gcloud", dest="publisher_mode", action="store_const", const="gcloud",
                              help="retrieve the station token and create the ticket through Google Cloud")
         options.add_argument("--skip-provision", dest="publisher_mode", action="store_const", const="skip",
-                             help="flash without provisioning a Chariot key")
+                             help="skip provisioning or keep the existing Chariot key")
 
 
 def main():
@@ -634,6 +724,8 @@ command boots the image once from RAM.
 Provision creates a test shipment ticket with your Google Cloud login
 and prompts privately for the station token. Flash offers paste, Google Cloud,
 or skip, then writes any issued phone key after reboot.
+For a clean install, reset --apply quick-formats VioletOS storage and
+reinstalls on A. Run reset without --apply to check the layout and return to Fastboot.
 
 Board guide
 https://github.com/Immortal-Protocols/VioletOS/blob/main/targets/moto-g-play-2024/README.md
@@ -660,6 +752,9 @@ https://github.com/Immortal-Protocols/VioletOS/blob/main/companion/mac/README.md
     key.add_argument("--repo", type=Path, default=Path.cwd(), help="path to the VioletOS checkout")
     key.add_argument("--location", type=location_arg, help="select a phone when several are connected")
     add_publisher_options(key)
+    clean = commands.add_parser("reset", help="erase handset data and reinstall VioletOS on slot A")
+    clean.add_argument("--serial", help="select a phone when several are connected")
+    clean.add_argument("--apply", action="store_true", help="quick-format VioletOS storage, then reinstall on A")
 
     args = parser.parse_args()
     try:
@@ -669,6 +764,8 @@ https://github.com/Immortal-Protocols/VioletOS/blob/main/companion/mac/README.md
             storage(args)
         elif args.command == "provision":
             provision(args)
+        elif args.command == "reset":
+            reset(args)
         else:
             boot_or_flash(args)
     except (CliError, OSError, subprocess.TimeoutExpired) as error:
