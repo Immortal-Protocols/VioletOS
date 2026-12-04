@@ -9,6 +9,7 @@ and -port 19823. Set VIOLET_TEST_RELAY_PASSWORD to its test pairing secret.
 Both upstreams are loopback-only. Each run uses a fresh guest disk and Mac profile.
 """
 import argparse
+import base64
 import functools
 import json
 import mmap
@@ -23,6 +24,7 @@ import tempfile
 import threading
 import time
 import uuid
+from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "tools"), str(Path(__file__).resolve().parent)]
@@ -55,48 +57,64 @@ def proxy_only(port, password, target_port):
         conn.sendall(b"proxy-only test")
 
 
-def viewer(ram):
+def tap(x, y, duration=0.15):
+    os.write(1, bytes([9, x >> 4, y >> 4, ((x & 15) << 4) | (y & 15), 1, 1]))
+    time.sleep(duration)
+    os.write(1, bytes(6))
+    time.sleep(0.35)
+
+
+def viewer(ram, open_icon):
     config = json.loads(os.environ["SHIELD_PROXY_TEST"])
     base = Path(config["directory"])
     support = Path.home() / "Library/Application Support" / ("Violet Agent " + config["profile"])
-    icons = json.loads(os.environ["HOME_ICONS"])
-
-    def tap(x, y):
-        os.write(1, bytes([9, x >> 4, y >> 4, ((x & 15) << 4) | (y & 15), 1, 1]))
-        time.sleep(0.15)
-        os.write(1, bytes(6))
-        time.sleep(0.35)
 
     def rows():
-        log = support / "shield-verdicts.jsonl"
+        log = shield_directory / "shield-verdicts.jsonl"
         return [json.loads(line) for line in log.open() if line.endswith("\n")] if log.exists() else []
 
     def connected():
-        status = support / "shield-status.json"
+        status = shield_directory / "shield-status.json"
         if status.exists():
             data = json.loads(status.read_text())
             return data["link"] == "Mac Agent" and data["flow_observer"] == config["source"]
 
     with open(ram, "rb") as f, mmap.mmap(f.fileno(), 4096, access=mmap.ACCESS_READ, offset=0x9220000) as log:
-        def guest_log():
+        def guest_log(start=0):
             n = int.from_bytes(log[4:8], "little")
             ring = log[8:]
             pos = n % len(ring)
-            return (ring[:n] if n <= len(ring) else ring[pos:] + ring[:pos]).decode(errors="replace")
+            data = ring[:n] if n <= len(ring) else ring[pos:] + ring[:pos]
+            return data[max(0, len(data) - (n - start)):].decode(errors="replace")
+
+        def back_home():
+            start = int.from_bytes(log[4:8], "little")
+            tap(360, 20, duration=1.4)
+            wait_for("return to Home", lambda: "home: shown" in guest_log(start))
 
         wait_for("Home", lambda: "home: ready" in guest_log())
         time.sleep(2)
-        tap(*icons["agent"])
+        open_icon("settings")
+        wait_for("Settings", lambda: "settings: ready" in guest_log())
+        tap(360, 536)  # Phone Link, the third row in the Connectivity group
+        wait_for("Phone Link", lambda: "settings: PhoneLink" in guest_log())
+        tap(555, 291)
+        wait_for("Shield enabled", lambda: "settings: Violet Shield on -> ok saved" in guest_log())
+        back_home()
+        open_icon("agent")
         code = wait_for("pairing invitation", lambda: re.search(r"agent: pairing code (\S+)", guest_log()))[1]
+        encoded_key = parse_qs(urlsplit(code).query)["k"][0]
+        key = base64.urlsafe_b64decode(encoded_key + "==").hex()
+        shield_directory = support / "phones" / key / "shield"
         env = dict(os.environ, VIOLET_REPO=str(base), VIOLET_AGENT_PROFILE=config["profile"])
         mac = subprocess.Popen([config["mac"], "-ApplePersistenceIgnoreState", "YES", "--no-speech", "--pair", code],
                                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             wait_for("paired " + config["source"] + " proxy", connected, 180)
             time.sleep(4)
-            tap(100, 113)
-            time.sleep(1)
-            tap(*icons["flowcheck"])
+            back_home()
+            open_icon("flowcheck")
+            wait_for("Flowcheck launch", lambda: "home: opening flowcheck" in guest_log())
             match = f"127.0.0.1:{config['matched']} SOCKS5_SEEN=1"
             wait_for("corroborated guest socket", lambda: any(r["app"] == "flowcheck" and match in r["window"] for r in rows()))
             if config["source"] == "Mac":
@@ -141,6 +159,7 @@ def main():
         app = base / "apps/flowcheck"
         app.mkdir(parents=True)
         (app / "app.txt").write_text("Flowcheck\n")
+        (app / "manifest.txt").write_text("caps: net\n")
         (app / "main.rs").write_text(
             'use std::{io::Write, net::TcpStream, thread, time::Duration};\nfn main() {\n'
             f'    let mut stream = TcpStream::connect(("127.0.0.1", {matched.server_address[1]})).unwrap();\n'
@@ -168,13 +187,14 @@ def main():
             if args.source == "iPhone":
                 os.environ.update(VIOLET_NET_SOCKS=f"127.0.0.1:{args.ios_port}",
                                   VIOLET_NET_SOCKS_PASS=os.environ["VIOLET_TEST_RELAY_PASSWORD"])
-            names = home_grid.apps((image / "initfs.cpio").read_bytes())
-            os.environ["HOME_ICONS"] = json.dumps({n: home_grid.icon(i, names) for i, n in enumerate(names)})
             os.environ["SHIELD_PROXY_TEST"] = json.dumps(dict(directory=directory, source=args.source, mac=str(args.mac.resolve()),
                 profile="flow-" + uuid.uuid4().hex[:12], matched=matched.server_address[1],
                 unmatched=unmatched.server_address[1], ios_port=args.ios_port))
             launcher = base / "viewer"
-            launcher.write_text(f"#!{sys.executable}\nimport runpy\nrunpy.run_path({str(Path(__file__).resolve())!r}, run_name='__main__')\n")
+            script = (f"#!{sys.executable}\nimport sys\n"
+                      f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\n"
+                      "from test_shield_proxy import tap, viewer\nviewer(sys.argv[1], open_icon)\n")
+            launcher.write_text(home_grid.viewer(script, (image / "initfs.cpio").read_bytes()))
             launcher.chmod(0o755)
             if run.main(str(launcher)):
                 raise SystemExit("Proxy cross-check failed")
@@ -187,7 +207,4 @@ def main():
 
 
 if __name__ == "__main__":
-    if os.environ.get("SHIELD_PROXY_TEST"):
-        viewer(sys.argv[1])
-    else:
-        main()
+    main()

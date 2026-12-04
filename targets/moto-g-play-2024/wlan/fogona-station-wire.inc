@@ -1,5 +1,9 @@
 /* Fogona station management over the WLAN firmware's WMI transport. */
+#ifdef FOGONA_RADIO
+extern void fogona_station_beacon(const uint8_t *, unsigned long, int);
+#else
 extern void fogona_station_beacon(const uint8_t *, unsigned long);
+#endif
 #ifndef FOGONA_RADIO
 extern unsigned fogona_station_select(const uint8_t *, unsigned long, uint8_t *, unsigned *);
 #endif
@@ -20,7 +24,8 @@ static unsigned station_ssid_len;
 static unsigned long station_due;
 static uint8_t station_ssid[32], station_bssid[6];
 #ifdef FOGONA_RADIO
-static unsigned station_selected;
+static unsigned station_selected, vdev_started, peer_created, vdev_up;
+static unsigned auth_refused, station_open;
 #else
 static unsigned station_written;
 
@@ -49,13 +54,17 @@ struct BeaconSecurity {
     unsigned rsn_len, rsnxe_len;
 };
 #ifdef FOGONA_RADIO
-static struct BeaconSecurity security[32];
+static struct BeaconSecurity selected_security;
 #else
 static struct BeaconSecurity security[8];
 #endif
-static unsigned security_count, offered_assoc_len;
+static unsigned offered_assoc_len;
+#ifndef FOGONA_RADIO
+static unsigned security_count;
+#endif
 static uint8_t offered_assoc[32];
 
+#ifndef FOGONA_RADIO
 static void station_save_beacon_ies(const uint8_t *frame, unsigned count)
 {
     const uint8_t *SSID=0,*rsn=0,*rsnxe=0;
@@ -90,6 +99,8 @@ static void station_save_beacon_ies(const uint8_t *frame, unsigned count)
     if (slot==security_count) ++security_count;
 }
 
+#endif
+
 static void station_save_assoc_ies(const uint8_t *frame, unsigned count)
 {
     for (unsigned i=28;i+2<=count;) {
@@ -105,22 +116,43 @@ static void station_save_assoc_ies(const uint8_t *frame, unsigned count)
 }
 #endif
 
-static void station_accept_management(const uint8_t *f, unsigned count,
+static void station_accept_management(const uint8_t *f, unsigned count, int rssi,
                                       void (*log_value)(const char *, unsigned long))
 {
     if (f[0]==0x80 || f[0]==0x50) {
 #ifdef FOGONA_RADIO
-        if (station_stage==JOIN_IDLE && wmi_scan_stage >= 3 && !station_scan_done) {
+        if ((station_stage==JOIN_IDLE || station_stage==JOIN_ASSOCIATED) && wmi_scan_stage == 4 && !station_scan_done) {
 #else
         if (station_ssid_len && station_stage==JOIN_IDLE) {
 #endif
+#ifdef FOGONA_RADIO
+            fogona_station_beacon(f, count, rssi);
+#else
+            (void)rssi;
             fogona_station_beacon(f,count);
-#ifdef FOGONA_WPA
+#endif
+#if defined(FOGONA_WPA) && !defined(FOGONA_RADIO)
             station_save_beacon_ies(f,count);
 #endif
         }
         return;
     }
+#ifdef FOGONA_RADIO
+    if (station_stage == JOIN_ASSOCIATED && count >= 26 && (f[0] == 0xc0 || f[0] == 0xa0)) {
+        unsigned broadcast = 1, local = 1;
+        for (unsigned i = 0; i < 6; ++i) {
+            if (f[10+i] != station_bssid[i] || f[16+i] != station_bssid[i]) return;
+            broadcast &= f[4+i] == 255;
+            local &= f[4+i] == wmi_mac[i];
+        }
+        if (local || broadcast) {
+            fg_wifi_event(FG_LINK_LOST, f[24] | (unsigned)f[25] << 8);
+            log_value("wlan: AP disconnected station, reason ", f[24] | (unsigned)f[25] << 8);
+            station_stage = JOIN_FAILED;
+        }
+        return;
+    }
+#endif
     if (station_stage!=JOIN_WAIT_AUTH && station_stage!=JOIN_WAIT_ASSOC) return;
     unsigned assoc=station_stage==JOIN_WAIT_ASSOC;
     unsigned outcome=fogona_station_response(f,count,wmi_mac,assoc);
@@ -255,7 +287,11 @@ static void station_poll(void (*log_value)(const char *, unsigned long))
         for (unsigned i=0;i<6;++i) packet[8+i]=station_bssid[i];
         wlfw_put(packet+20,1,4);
         wlfw_put(packet+24,station_aid,4);
-        wlfw_put(packet+28,5,4); /* Authenticated, four-way still required. */
+#ifdef FOGONA_RADIO
+        wlfw_put(packet+28,station_open ? 1 : 5,4);
+#else
+        wlfw_put(packet+28,5,4);
+#endif
         wlfw_put(packet+32,station_caps,4);
         wlfw_put(packet+36,1,4);
         wlfw_put(packet+56,1,4); /* One spatial stream. */
@@ -276,6 +312,11 @@ static void station_poll(void (*log_value)(const char *, unsigned long))
     if (!count || !wlan_htc_send(wmi_endpoint,packet,count)) return;
     log_value("wlan join: station command sent ",wlfw_get(packet,4));
     if (station_stage==JOIN_VDEV) station_due=now+2*hz;
+#ifdef FOGONA_RADIO
+    if (station_stage == JOIN_VDEV) vdev_started = 1;
+    if (station_stage == JOIN_PEER) peer_created = 1;
+    if (station_stage == JOIN_UP) vdev_up = 1;
+#endif
     ++station_stage;
     if (station_stage==JOIN_ASSOCIATED) log_value("wlan join: associated, waiting for EAPOL ",1);
 }

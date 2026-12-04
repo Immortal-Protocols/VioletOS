@@ -11,12 +11,24 @@
 use super::sys;
 use crate::protocol::*;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MultiSlot {
+    pub id: u8,
+    pub x: i32,
+    pub y: i32,
+    pub down: bool,
+    pub ev: u8,
+    pub p: u8,
+}
+
 #[derive(Default)]
 pub struct Ring {
     /// Display says Touch's interrupt ring runs (handset).
     live: bool,
     /// A finger is on the glass (as Display last said).
     pub down: bool,
+    /// Display says multi-touch slots are active or transitioning.
+    pub multi: bool,
     /// When the last report arrived.
     pub last_ns: u64,
     /// When Touch was last asked to sample (the watchdog's liveness poll).
@@ -30,15 +42,20 @@ impl Ring {
         self.live
     }
 
+    fn note_status(&mut self, value: u32) {
+        super::trusted_ui::note_word(value);
+        self.live = value & ST_RING != 0;
+        self.down = value & ST_DOWN != 0;
+        self.multi = value & ST_MULTI != 0;
+    }
+
     /// The reports Display has for this process (`sample`: and the
-    /// controller's state now), in order: x, y, down.
-    pub fn take(&mut self, sample: bool) -> ([(i32, i32, bool); TOUCH_REPORTS], usize) {
-        let mut out = [(0, 0, false); TOUCH_REPORTS];
+    /// controller's state now), in order: x, y, down, optional primary slot id.
+    pub fn take(&mut self, sample: bool) -> ([(i32, i32, bool, Option<u8>); TOUCH_REPORTS], usize) {
+        let mut out = [(0, 0, false, None); TOUCH_REPORTS];
         let r = Message::new(EXECUTE, SCREEN_TOUCH, sample as u32 * TOUCH_SAMPLE).call(sys::SLOT_DISPLAY);
-        super::trusted_ui::note_word(r.value);
         self.signalled = false;
-        self.live = r.value & ST_RING != 0;
-        self.down = r.value & ST_DOWN != 0;
+        self.note_status(r.value);
         if sample {
             self.polled_ns = sys::now_ns();
         }
@@ -49,7 +66,36 @@ impl Ring {
         let n = (r.arg as usize).min(TOUCH_REPORTS);
         for (k, o) in out.iter_mut().enumerate().take(n) {
             let b = &text[k * 6..k * 6 + 6];
-            *o = (u16::from_le_bytes([b[0], b[1]]) as i32, u16::from_le_bytes([b[2], b[3]]) as i32, b[4] != 0);
+            let slot_id = (b[5] & 0x80 != 0).then_some(b[5] & 0x0f);
+            *o = (u16::from_le_bytes([b[0], b[1]]) as i32, u16::from_le_bytes([b[2], b[3]]) as i32, b[4] != 0, slot_id);
+        }
+        if n > 0 {
+            self.last_ns = sys::now_ns();
+        }
+        (out, n)
+    }
+
+    /// Fetch cached Open-owned multi-touch slots from Display (only called when `self.multi` is true;
+    /// zero extra controller SPI reads).
+    pub fn take_slots(&mut self) -> ([MultiSlot; TOUCH_SLOTS], usize) {
+        let mut out = [MultiSlot::default(); TOUCH_SLOTS];
+        let r = Message::new(EXECUTE, SCREEN_TOUCH_SLOTS, 0).call(sys::SLOT_DISPLAY);
+        self.note_status(r.value);
+        if r.op != OK {
+            return (out, 0);
+        }
+        let text = r.text();
+        let n = (r.arg as usize & 0xff).min(TOUCH_SLOTS);
+        for (k, o) in out.iter_mut().enumerate().take(n) {
+            let b = &text[k * 6..k * 6 + 6];
+            *o = MultiSlot {
+                x: u16::from_le_bytes([b[0], b[1]]) as i32,
+                y: u16::from_le_bytes([b[2], b[3]]) as i32,
+                id: b[4],
+                down: b[5] & 1 != 0,
+                ev: (b[5] >> 1) & 7,
+                p: b[5] & 0xf0,
+            };
         }
         if n > 0 {
             self.last_ns = sys::now_ns();

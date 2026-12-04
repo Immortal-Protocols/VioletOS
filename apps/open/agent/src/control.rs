@@ -1,5 +1,5 @@
 //! The agent's eyes and hands on this phone, for Rose's phone tasks and
-//! look_at_screen (companion/mac/violet_rose/phone.py). The paired Mac sends
+//! look_at_screen (companion/mac/voice/violet_voice/phone.py). The paired Mac sends
 //! {"t":"phone","id":N,"action":...}; the answer is {"t":"phone_result","id":N,
 //! "result":{...}} in the shapes Rose's vision controller reads: a screenshot
 //! is {"status":"ok","imageBase64":PNG,"width","height","displayWidth",

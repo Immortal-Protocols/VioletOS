@@ -41,7 +41,11 @@ const QEMU_PERIOD_NS: u64 = 16_666_667;
 #[derive(Default)]
 pub struct Beam {
     line: u32,
+    raw_line: u32,
     moved_ns: u64,
+    hw_frame: u32,
+    have_hw_frame: bool,
+    v_total: u32,
     /// Frames scanned since start: the VSync sequence.
     pub frame: u64,
     pub frame_ns: u64,
@@ -72,7 +76,49 @@ impl Beam {
         }
         (now - self.moved_ns < STALLED_NS).then_some(line)
     }
-    #[cfg(not(moto_board))]
+    #[cfg(fogona_board)]
+    fn read(&mut self, now: u64) -> Option<u32> {
+        let (v_total, seed_period) = super::display::timings();
+        self.v_total = v_total;
+        let raw = super::display::raw_line();
+        let line = super::display::scan_line();
+        let hw_frame = super::display::frame_count();
+        if !self.have_hw_frame {
+            self.have_hw_frame = true;
+            self.hw_frame = hw_frame;
+            self.frame_ns = now;
+            self.period_ns = seed_period;
+            self.line = line;
+            self.raw_line = raw;
+            self.moved_ns = now;
+            return Some(line);
+        }
+        let df = hw_frame.wrapping_sub(self.hw_frame);
+        if df != 0 {
+            if df == 1 && self.frame_ns != 0 {
+                let p = now.saturating_sub(self.frame_ns);
+                if (8_000_000..=25_000_000).contains(&p) {
+                    self.period_ns = if self.period_ns == 0 || (self.period_ns > 13_500_000 && p < 12_500_000) {
+                        p
+                    } else {
+                        (self.period_ns * 7 + p) / 8
+                    };
+                }
+            }
+            self.hw_frame = hw_frame;
+            self.frame = self.frame.wrapping_add(u64::from(df));
+            self.frame_ns = now;
+        } else if self.period_ns == 0 {
+            self.period_ns = seed_period;
+        }
+        if raw != self.raw_line || df != 0 {
+            self.raw_line = raw;
+            self.line = line;
+            self.moved_ns = now;
+        }
+        (now.saturating_sub(self.moved_ns) < STALLED_NS).then_some(line)
+    }
+    #[cfg(not(any(moto_board, fogona_board)))]
     fn read(&mut self, now: u64) -> Option<u32> {
         let frame = now / QEMU_PERIOD_NS;
         if frame != self.frame {
@@ -115,13 +161,21 @@ impl Beam {
         if line >= leave || line + MARGIN < y0 {
             return 0;
         }
-        // About 1640 lines a frame, counting the blanking.
-        let per_line = if self.period_ns == 0 { 10_200 } else { self.period_ns / 1640 };
+        let total = u64::from(if self.v_total > 0 { self.v_total } else { 1640 });
+        let per_line = if self.period_ns == 0 { 10_200 } else { self.period_ns / total };
         u64::from(leave - line) * per_line
     }
 
     pub fn period_us(&self) -> u32 {
-        (if self.period_ns == 0 { QEMU_PERIOD_NS } else { self.period_ns } / 1000) as u32
+        let ns = if self.period_ns != 0 {
+            self.period_ns
+        } else {
+            #[cfg(fogona_board)]
+            { super::display::timings().1 }
+            #[cfg(not(fogona_board))]
+            { QEMU_PERIOD_NS }
+        };
+        (ns / 1000) as u32
     }
 }
 
@@ -281,9 +335,17 @@ pub fn show_drawn() {
     }
 }
 
+/// Whether Display double-buffers hardware scanout pages (`SCANOUT[0/1]`).
+static mut DOUBLE_BUFFERED: bool = false;
+
+pub fn double_buffered() -> bool {
+    unsafe { DOUBLE_BUFFERED }
+}
+
 fn answered(r: &Message) {
     if r.data[3] == ANSWERED {
         flip().answered(r.data[0] as usize, r.data[1] != 0, r.data[2] != 0);
+        unsafe { DOUBLE_BUFFERED = r.data[4] != 0 };
     }
 }
 

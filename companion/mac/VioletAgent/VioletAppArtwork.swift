@@ -24,6 +24,7 @@ enum VioletPalette {
 /// Squircle icon view matching VioletOS Home's Swiss vector artwork and Person-App portraits.
 struct VioletAppIconView: View {
     let app: PhoneApp
+    let iconDirectory: URL
     var size: CGFloat = 78
     var pressed: Bool = false
 
@@ -31,7 +32,7 @@ struct VioletAppIconView: View {
 
     var body: some View {
         ZStack {
-            if let url = PhoneAppCatalog.customIconURL(for: app.name),
+            if let url = PhoneAppCatalog.customIconURL(for: app.name, in: iconDirectory),
                let img = NSImage(contentsOf: url) {
                 photoTile(img)
             } else {

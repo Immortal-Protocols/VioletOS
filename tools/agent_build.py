@@ -14,26 +14,28 @@ offline and writes only inside DIR, so it runs inside Codex's workspace-write
 sandbox. It prints a JSON line: the program's path, size and build time.
 
 An app's manifest.txt (next to its app.txt) says what it may use on the
-phone ("caps: net mic camera audio-out bluetooth"; runtime/open/policy.rs;
+phone ("caps: net mic camera audio-out bluetooth llm"; runtime/open/policy.rs;
 raw "hci" is for the boot image's apps only). The
 program at `path` then ends with it (the manifest, its length, "VMF1"),
 which the phone splits off at install.
 
 Native apps are built for the phone's architecture: AArch64 by default,
 VIOLET_ARCH=aarch32 for the 32-bit system (tools/build_initfs.py ARCHES). Without one the app gets only its
-own /data, the screen and touch. Net, the microphone and the camera are
-asked of the user the first time the app uses them.
+own /data, the screen and touch. Net, the microphone, the camera and the
+Agent's model (llm) are asked of the user the first time the app uses them.
 
 A folder python/NAME with main.py is a Python app: `build` checks it with this Mac's
 Python 3.12, runs it once against a fake screen with taps across it (errors
 fail the build), and writes it as one #!/bin/python3 file.
 """
+import fcntl
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -60,13 +62,15 @@ def environment(work):
     if not bins:
         raise SystemExit("Install the Android NDK (its clang builds ring)")
     key = a["target"].replace("-", "_")
+    # Each target's link inputs must also be writable in the phone's own workspace.
+    seal = build_initfs.relro_seal(work / "target" / a["target"] / "relro-seal.o", arch=arch) if build_initfs.pie() else None
     env = dict(os.environ, **{
         f"CC_{key}": str(bins[0] / "clang"),
         f"AR_{key}": str(bins[0] / "llvm-ar"),
         f"CFLAGS_{key}": a["cflags"],
         f"CARGO_TARGET_{key.upper()}_LINKER": str(lld),
         f"CARGO_TARGET_{key.upper()}_RUSTFLAGS": " ".join(["-C", "linker-flavor=ld.lld", *a["cpu"],
-                                                               *map(str, build_initfs.pie_flags(rustc, arch=arch))]),
+                                                               *map(str, build_initfs.pie_flags(rustc, seal=seal, arch=arch))]),
         "CARGO_TARGET_DIR": str(work / "target"),
         "CARGO_HOME": str(work / ".cargo-home"),
         "RUSTC": str(rustc),
@@ -152,6 +156,63 @@ def setup(work):
         subprocess.run([cargo, "fetch", "--locked", "--manifest-path", rust_server / "Cargo.toml"],
                        cwd=work, env=env, check=True)
     return build(work, "example")
+
+
+def refresh_sdk(template, work):
+    """Refresh the generated SDK at its current checkout path, leaving phone projects intact."""
+    original = os.path.relpath(ROOT / "apps/lib/violet", template)
+    manifest = (template / "Cargo.toml").read_text().replace(
+        f'path = "{original}"', "path = " + json.dumps(str(ROOT / "apps/lib/violet")))
+    for path in ("Cargo.toml", "build", "build-server", "release", "AGENTS.md", "violet.py",
+                 "pylib/violet.py", "pylib/violet_font.bin"):
+        src, dest = template / path, work / path
+        if not src.is_file():
+            continue
+        if dest.parent.is_symlink() or dest.is_symlink():
+            raise ValueError(f"Expected a regular workspace SDK path: {dest}")
+        data = manifest.encode() if path == "Cargo.toml" else src.read_bytes()
+        if dest.is_file() and dest.read_bytes() == data and dest.stat().st_mode == src.stat().st_mode:
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as out:
+            pending = Path(out.name)
+            try:
+                out.write(data)
+                out.flush()
+                pending.chmod(src.stat().st_mode & 0o777)
+                pending.replace(dest)
+            finally:
+                pending.unlink(missing_ok=True)
+
+
+def clone_workspace(template, work, legacy=None):
+    """Install a tenant workspace atomically. Clone immutable starter bytes on APFS.
+    A legacy workspace is copied only for the explicitly identified original phone."""
+    if work.is_symlink():
+        raise ValueError("The phone workspace must be a directory in its profile.")
+    if work.is_dir():
+        refresh_sdk(template, work)
+        return
+    work.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=work.parent, prefix=".workspace-") as staging:
+        scratch = Path(staging) / "workspace"
+        if sys.platform == "darwin":
+            subprocess.run(["/bin/cp", "-cR", str(template), str(scratch)], check=True)
+        else:
+            shutil.copytree(template, scratch, symlinks=True)
+        refresh_sdk(template, scratch)
+        if legacy and legacy.is_dir():
+            # Keep the existing user's projects; today's SDK and warmed compiler
+            # cache come from the clean template, even for the migrating phone.
+            for folder in ("apps", "python", "servers", "github"):
+                source = legacy / folder
+                if source.is_dir() and not source.is_symlink():
+                    shutil.copytree(source, scratch / folder, dirs_exist_ok=True, symlinks=True)
+        try:
+            scratch.rename(work)
+        except OSError:
+            if not work.is_dir() or work.is_symlink():
+                raise
 
 
 def endpoint_url():
@@ -287,8 +348,23 @@ def build(work, name):
 
 def main():
     args = sys.argv[1:]
-    if not args or args[0] not in ("setup", "build"):
+    if not args or args[0] not in ("setup", "warm", "build", "clone"):
         raise SystemExit(__doc__)
+    if args[0] == "clone":
+        if len(args) not in (3, 4):
+            raise SystemExit("usage: agent_build.py clone TEMPLATE WORKSPACE [LEGACY]")
+        template = Path(args[1]).resolve()
+        with template.with_suffix(".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            return clone_workspace(template, Path(args[2]).absolute(),
+                                   Path(args[3]).resolve() if len(args) == 4 else None)
+    if args[0] == "warm":
+        template = Path(args[1]).resolve()
+        template.parent.mkdir(parents=True, exist_ok=True)
+        # Other companion profiles may warm or clone the same checkout concurrently.
+        with template.with_suffix(".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return setup(template)
     if args[0] == "setup":
         work = Path(args[1]).resolve() if len(args) > 1 else DEFAULT
         return setup(work)

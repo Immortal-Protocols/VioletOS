@@ -1,23 +1,29 @@
 // Local Inkling 2 Mini app builder bridge (replaces Codex.swift in local-only mode).
 // Speaks newline-delimited JSON over stdio to `companion/mac/violet_builder/server.py`.
 import Foundation
+import Darwin
 
 final class LocalInklingBuilder {
     var onProgress: (String) -> Void = { _ in }
     var onInstall: (String, String, String) -> Void = { _, _, _ in }  // name, title, path
     var onDone: (Bool, String) -> Void = { _, _ in }                  // ok, summary
+    var onStop: () -> Void = {}
     var onLog: (String) -> Void = { _ in }
 
     private let repo: URL
     private let workspace: URL
+    private let codexHome: URL
     private let port: Int
+    private let architecture: String
     private var process: Process?
     private var stdin: FileHandle?
     private var buffer = Data()
     private var nextID = 1
     private(set) var ready = false
 
-    init(repo: URL, workspace: URL, port: Int) {
+    init(repo: URL, workspace: URL, codexHome: URL, port: Int, architecture: String) {
+        self.codexHome = codexHome
+        self.architecture = architecture
         self.repo = repo
         self.workspace = workspace
         self.port = port
@@ -31,11 +37,31 @@ final class LocalInklingBuilder {
             return onReady("LocalInklingBuilder: missing python3.12 or violet_builder/server.py")
         }
         let p = Process()
-        p.executableURL = URL(fileURLWithPath: py)
-        p.arguments = [server.path, "--workspace", workspace.path, "--port", String(port)]
+        let workspace = self.workspace.resolvingSymlinksInPath()
+        let tenants = workspace.deletingLastPathComponent().deletingLastPathComponent()
+        // The harness runs generated Python in its smoke test and runs Cargo build
+        // scripts. Both inherit this policy, including for phones paired later.
+        let sandbox = """
+        (version 1)
+        (allow default)
+        (deny file-read* (require-all (subpath (param "PHONES")) (require-not (subpath (param "WORKSPACE")))))
+        (allow file-read-metadata (literal (param "PHONES")) (literal (param "TENANT")))
+        (deny file-read* (subpath (param "LEGACY")) (subpath (param "CODEX")) (subpath (param "CHARIOT")))
+        (deny file-write* (require-not (subpath (param "WORKSPACE"))))
+        """
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/sandbox-exec")
+        p.arguments = ["-D", "PHONES=" + tenants.path, "-D", "TENANT=" + workspace.deletingLastPathComponent().path,
+                       "-D", "WORKSPACE=" + workspace.path,
+                       "-D", "LEGACY=" + repo.appendingPathComponent("build/agent-workspace").resolvingSymlinksInPath().path,
+                       "-D", "CODEX=" + codexHome.resolvingSymlinksInPath().path,
+                       "-D", "CHARIOT=" + FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".chariot").path,
+                       "-p", sandbox, py, server.path, "--workspace", workspace.path, "--port", String(port)]
         p.currentDirectoryURL = workspace
-        var env = ProcessInfo.processInfo.environment
+        var env = AgentSetupTool.withoutChariot(ProcessInfo.processInfo.environment)
+        env["VIOLET_ARCH"] = architecture
         env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
+        env["TMPDIR"] = workspace.appendingPathComponent("target/tmp").path
         p.environment = env
         let inPipe = Pipe(), outPipe = Pipe()
         p.standardInput = inPipe
@@ -53,8 +79,11 @@ final class LocalInklingBuilder {
         }
         p.terminationHandler = { [weak self] proc in
             DispatchQueue.main.async {
-                self?.ready = false
-                self?.onLog("LocalInklingBuilder stopped (status \(proc.terminationStatus))")
+                guard let self, self.process === proc else { return }
+                self.ready = false
+                if !signalled { signalled = true; onReady("The local builder stopped before it was ready.") }
+                self.onStop()
+                self.onLog("LocalInklingBuilder stopped (status \(proc.terminationStatus))")
             }
         }
         do {
@@ -79,7 +108,11 @@ final class LocalInklingBuilder {
     }
 
     func stop() {
-        if process?.isRunning == true { process?.terminate() }
+        if let process, process.isRunning {
+            let pid = process.processIdentifier
+            if getpgid(pid) == pid { killpg(pid, SIGTERM) }
+            else { process.terminate() }
+        }
         process = nil
         stdin = nil
         ready = false

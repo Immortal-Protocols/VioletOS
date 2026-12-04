@@ -54,15 +54,63 @@ const COVERED_RING_MS: u32 = 250;
 const CHECKING_MS: u32 = 8;
 const VOICE_ANIM_MS: u32 = 50;
 
+/// One multi-touch contact read from Touch's controller snapshot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TouchSlot {
+    pub id: u8,
+    pub x: i32,
+    pub y: i32,
+    pub ev: u8,
+    pub p: u8,
+    pub down: bool,
+}
+
+/// Primary single-touch state plus up to `TOUCH_SLOTS` concurrent contacts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TouchSample {
+    pub x: i32,
+    pub y: i32,
+    pub down: bool,
+    pub any_down: bool,
+    pub primary_id: u8,
+    pub count: usize,
+    pub slots: [TouchSlot; TOUCH_SLOTS],
+}
+
 pub trait Board: Hardware {
     /// A monotonic clock.
     fn now_ns(&mut self) -> u64;
     /// The next report Touch put in its interrupt ring (handset), oldest first.
     fn ring_next(&mut self) -> Option<(i32, i32, bool)>;
+    /// Same as `ring_next`, plus optional primary slot metadata (`0x80 | (slot_id & 0x0f)`).
+    fn ring_next_meta(&mut self) -> Option<(i32, i32, bool, u8)> {
+        self.ring_next().map(|(x, y, d)| (x, y, d, 0))
+    }
+    /// Next multi-touch snapshot Touch put in its interrupt ring (Fogona), oldest first.
+    fn ring_mt_next(&mut self) -> Option<TouchSample> {
+        None
+    }
     /// Touch's interrupt ring is running.
     fn ring_live(&mut self) -> bool;
     /// The controller's state now, from Touch: x, y, finger down.
     fn sample(&mut self) -> Option<(i32, i32, bool)>;
+    /// Multi-touch controller snapshot (`TOUCH_SLOTS` max). Defaults to wrapping `sample()`.
+    fn sample_multi(&mut self) -> Option<TouchSample> {
+        let (x, y, down) = self.sample()?;
+        let mut s = TouchSample {
+            x,
+            y,
+            down,
+            any_down: down,
+            primary_id: 0,
+            count: usize::from(down),
+            slots: [TouchSlot::default(); TOUCH_SLOTS],
+        };
+        if down {
+            s.slots[0] = TouchSlot { id: 0, x, y, ev: 2, p: 0, down: true };
+        }
+        Some(s)
+    }
     /// The page Display shares with Storage for the key block's requests.
     fn key_window(&mut self) -> &mut [u8];
     /// Send Storage the request in the first `len` bytes of the window: its
@@ -226,6 +274,13 @@ pub struct Display {
     down: bool,
     /// The last sample from Touch, to pass on changes only.
     sampled: Option<(i32, i32, bool)>,
+    /// Client-owned multi-touch contacts cached from the latest hardware sample.
+    client_slots: [TouchSlot; TOUCH_SLOTS],
+    client_slot_count: usize,
+    client_primary_id: u8,
+    client_any_down: bool,
+    mt_latched: bool,
+    mt_dirty: bool,
     /// When the last finger came down: the idle lock's clock.
     pub touched_ns: u64,
     /// A press on the band that began then (while no overlay is up).
@@ -269,6 +324,12 @@ impl Display {
             last_xy: (-1, -1),
             down: false,
             sampled: None,
+            client_slots: [TouchSlot::default(); TOUCH_SLOTS],
+            client_slot_count: 0,
+            client_primary_id: 0,
+            client_any_down: false,
+            mt_latched: false,
+            mt_dirty: false,
             touched_ns: 0,
             band_press: None,
             last_voice_tap_ns: 0,
@@ -306,6 +367,7 @@ impl Display {
             // The screen going off locks the phone, if there is a passcode.
             self.ui.pass.lock();
             self.settle(hw, now);
+            hw.scanout_commit();
             return Message::result(0);
         }
         if m.op != EXECUTE || m.key != PRESENT || !is_app(m.value) {
@@ -323,7 +385,10 @@ impl Display {
         }
         self.comp.scene.set_power(true);
         match self.comp.present_classic(hw, m.value, first, end) {
-            Ok(_) => Message::result(0),
+            Ok(_) => {
+                hw.scanout_commit();
+                Message::result(0)
+            }
             Err(_) => Message::error(INVALID),
         }
     }
@@ -347,6 +412,7 @@ impl Display {
                 Message::result(0)
             }
             SCREEN_TOUCH => self.touches(hw, &m, now),
+            SCREEN_TOUCH_SLOTS => self.touch_slots(),
             SCREEN_PASSCODE => self.passcode(hw, &m),
             SCREEN_PROMPT => {
                 let ok = if m.value == 0 {
@@ -386,14 +452,24 @@ impl Display {
             _ => Message::error(INVALID),
         };
         self.settle(hw, now);
+        hw.scanout_commit();
         if m.key == SCREEN_SHOW || m.key == SCREEN_BACK {
-            // The surface to draw next, after the layer is settled.
+            // The surface to draw next, after the layer and scanout flip are settled.
+            // With copied double-buffered scanout (`SCANOUT[0/1]`), Open's OTHER
+            // compositor surface (`b.buf`) is already free to draw the next frame
+            // in parallel with VSync once Display has copied the current frame out
+            // of Open's front surface (`!open_queued`). Only throttle when an
+            // uncopied Open frame is still waiting for VSync so band/voice ticks
+            // on VSync can never starve Open for 100 ms.
             let b = self.comp.back();
+            let open_queued = !self.comp.scene.damage.is_empty();
+            let back_ready = b.ready && (!hw.scanout_double_buffered() || hw.scanout_ready() || !open_queued);
             r.data[0] = b.buf as u8;
-            r.data[1] = b.ready as u8;
+            r.data[1] = back_ready as u8;
             r.data[2] = b.layer as u8;
             // The mark that these say where to draw (runtime/open/scanout.rs).
             r.data[3] = 0x5f;
+            r.data[4] = hw.scanout_double_buffered() as u8;
         }
         if m.key == SCREEN_SYNC {
             r.arg = core::mem::take(&mut self.events);
@@ -416,13 +492,18 @@ impl Display {
             | (self.events != 0) as u32 * ST_EVENTS
             | (self.started as u32) * ST_STARTED
             | (p.busy() as u32) * ST_CHECKING
+            | (self.client_multi() as u32) * ST_MULTI
     }
 
     /// A finger is down, as the Open Runtime may know it: only while nothing
     /// of the system covers its rows (not a key of the lock screen or the
     /// pad). Held when an overlay goes, it is told so in that answer.
     fn client_down(&self) -> bool {
-        self.down && self.focused && self.ui.mode() == Mode::App
+        (self.down || self.client_any_down) && self.focused && self.ui.mode() == Mode::App
+    }
+
+    fn client_multi(&self) -> bool {
+        self.mt_dirty && self.focused && self.ui.mode() == Mode::App
     }
 
     /// The idle lock: no touch for trusted::AUTO_LOCK_NS. Run on every
@@ -451,6 +532,7 @@ impl Display {
         self.work(hw, now);
         self.comp.frame_done(hw, true);
         self.settle(hw, now);
+        hw.scanout_commit();
     }
 
     /// Touch signalled a report in its ring (handset). True: the Open
@@ -496,10 +578,14 @@ impl Display {
     /// Every report Touch has for Display while an overlay is up: they are
     /// all the system's (the scene routes nothing to a covered client).
     fn system_touches(&mut self, hw: &mut impl Board, now: u64) {
+        self.clear_client_mt();
         for _ in 0..4 * TOUCH_REPORTS {
             let Some((x, y, down)) = hw.ring_next() else { break };
+            self.sampled = Some((x, y, down));
             let _ = self.panel(x, y, down, now);
         }
+        // Discard any MT snapshots recorded while covered so lockscreen/pad touches never leak.
+        while hw.ring_mt_next().is_some() {}
         if !hw.ring_live() {
             if let Some((x, y, down)) = self.sample(hw) {
                 let _ = self.panel(x, y, down, now);
@@ -507,16 +593,20 @@ impl Display {
         }
     }
 
-    /// Touch's state now, if it changed since the last sample: a press, a
-    /// finger that moved, a release.
-    fn sample(&mut self, hw: &mut impl Board) -> Option<(i32, i32, bool)> {
-        let s = hw.sample()?;
+    fn primary_changed(&mut self, s: (i32, i32, bool)) -> Option<(i32, i32, bool)> {
         let changed = match self.sampled {
             Some((x, y, d)) => d != s.2 || (s.2 && (x, y) != (s.0, s.1)),
             None => s.2,
         };
         self.sampled = Some(s);
         changed.then_some(s)
+    }
+
+    /// Touch's state now, if it changed since the last sample: a press, a
+    /// finger that moved, a release.
+    fn sample(&mut self, hw: &mut impl Board) -> Option<(i32, i32, bool)> {
+        let s = hw.sample()?;
+        self.primary_changed(s)
     }
 
     /// The first call: what Storage says of the key block (a passcode locks
@@ -651,11 +741,12 @@ impl Display {
         }
         let r = Rect::new(m.value & 0xffff, m.value >> 16, m.arg & 0xffff, m.arg >> 16);
         hw.set_open_gpu_dma(buf, m.data[1] != 0);
-        let before = self.comp.budget.frames;
+        let saved = self.comp.budget;
         match self.comp.present_open(hw, OPEN, r, buf) {
             Ok(_) => {
+                let did_compose = self.comp.budget.frames != saved.frames;
                 let mut a = Message::result(0);
-                if self.comp.budget.frames != before {
+                if did_compose {
                     a.arg = super::scene::ticks_us(self.comp.budget.last, self.comp.budget.ticks_per_ms);
                 }
                 a
@@ -668,37 +759,128 @@ impl Display {
         }
     }
 
+    fn put_report(out: &mut Message, idx: usize, b: [u8; 6]) {
+        let at = idx * 6;
+        for (k, v) in b.iter().enumerate() {
+            let i = at + k;
+            if i < 32 {
+                out.data[i] = *v;
+            } else if i < 40 {
+                out.tail[i - 32] = *v;
+            }
+        }
+    }
+
+    fn clear_client_mt(&mut self) {
+        self.client_slots = [TouchSlot::default(); TOUCH_SLOTS];
+        self.client_slot_count = 0;
+        self.client_primary_id = 0;
+        self.client_any_down = false;
+        self.mt_latched = false;
+        self.mt_dirty = false;
+    }
+
+    fn route_mt_slots(&mut self, ms: &TouchSample, now: u64) {
+        if ms.any_down {
+            self.touched_ns = now;
+        }
+        let mut present_mask = 0u16;
+        let mut routed = [TouchSlot::default(); TOUCH_SLOTS];
+        let mut rcount = 0usize;
+        let mut active_down = 0usize;
+        for slot in &ms.slots[..ms.count.min(TOUCH_SLOTS)] {
+            if slot.id < 16 {
+                present_mask |= 1u16 << slot.id;
+            }
+            if let Route::Client(c) = self.comp.scene.route_slot(slot.id, slot.x, slot.y, slot.down) {
+                if c == OPEN && self.focused && self.ui.mode() == Mode::App && rcount < TOUCH_SLOTS {
+                    routed[rcount] = *slot;
+                    rcount += 1;
+                    if slot.down {
+                        active_down += 1;
+                    }
+                }
+            }
+        }
+        self.comp.scene.clear_stale_slots(present_mask);
+        let allow_client = self.focused && self.ui.mode() == Mode::App && self.comp.scene.is_on() && !self.comp.scene.covered();
+        if !allow_client {
+            self.clear_client_mt();
+            return;
+        }
+        self.client_any_down = active_down > 0;
+        let was_latched = self.mt_latched;
+        if active_down >= 2 {
+            self.mt_latched = true;
+        } else if active_down == 0 {
+            self.mt_latched = false;
+        }
+        let changed = rcount != self.client_slot_count
+            || routed[..rcount] != self.client_slots[..self.client_slot_count]
+            || ms.primary_id != self.client_primary_id;
+        self.client_slots = routed;
+        self.client_slot_count = rcount;
+        self.client_primary_id = ms.primary_id;
+        if (self.mt_latched || was_latched) && changed {
+            self.mt_dirty = true;
+        }
+    }
+
+    fn touch_slots(&mut self) -> Message {
+        let mut out = Message::result(0);
+        if !self.focused || self.ui.mode() != Mode::App || !self.comp.scene.is_on() || self.comp.scene.covered() {
+            self.clear_client_mt();
+            return out;
+        }
+        self.mt_dirty = false;
+        let n = self.client_slot_count.min(TOUCH_SLOTS);
+        out.arg = (n as u32) | ((self.client_primary_id as u32) << 8);
+        for k in 0..n {
+            let s = self.client_slots[k];
+            let mut b = [0u8; 6];
+            b[..2].copy_from_slice(&(s.x.clamp(0, 0xffff) as u16).to_le_bytes());
+            b[2..4].copy_from_slice(&(s.y.clamp(0, 0xffff) as u16).to_le_bytes());
+            b[4] = s.id;
+            b[5] = (s.down as u8) | ((s.ev & 7) << 1) | (s.p & 0xf0);
+            Self::put_report(&mut out, k, b);
+        }
+        out
+    }
+
     fn touches(&mut self, hw: &mut impl Board, m: &Message, now: u64) -> Message {
         let mut out = Message::result(0);
         let mut n = 0usize;
-        let mut push = |x: i32, y: i32, down: bool, n: &mut usize| {
-            let at = *n * 6;
-            let bytes = [x.clamp(0, 0xffff) as u16, y.clamp(0, 0xffff) as u16];
+        let mut push = |x: i32, y: i32, down: bool, slot_meta: u8, n: &mut usize| {
             let mut b = [0u8; 6];
-            b[..2].copy_from_slice(&bytes[0].to_le_bytes());
-            b[2..4].copy_from_slice(&bytes[1].to_le_bytes());
+            b[..2].copy_from_slice(&(x.clamp(0, 0xffff) as u16).to_le_bytes());
+            b[2..4].copy_from_slice(&(y.clamp(0, 0xffff) as u16).to_le_bytes());
             b[4] = down as u8;
-            for (k, v) in b.iter().enumerate() {
-                let i = at + k;
-                if i < 32 {
-                    out.data[i] = *v;
-                } else {
-                    out.tail[i - 32] = *v;
-                }
-            }
+            b[5] = slot_meta;
+            Self::put_report(&mut out, *n, b);
             *n += 1;
         };
+        let mut ring_primary_seen = false;
         while n < TOUCH_REPORTS {
-            let Some((x, y, down)) = hw.ring_next() else { break };
+            let Some((x, y, down, slot_meta)) = hw.ring_next_meta() else { break };
+            ring_primary_seen = true;
+            self.sampled = Some((x, y, down));
             if let Some((x, y, down)) = self.panel(x, y, down, now) {
-                push(x, y, down, &mut n);
+                push(x, y, down, slot_meta, &mut n);
             }
         }
-        if m.value & TOUCH_SAMPLE != 0 && n < TOUCH_REPORTS {
-            if let Some(s) = self.sample(hw) {
-                if let Some((x, y, down)) = self.panel(s.0, s.1, s.2, now) {
-                    push(x, y, down, &mut n);
+        let mut ring_mt_seen = false;
+        while let Some(ms) = hw.ring_mt_next() {
+            ring_mt_seen = true;
+            self.route_mt_slots(&ms, now);
+        }
+        if m.value & TOUCH_SAMPLE != 0 && n < TOUCH_REPORTS && !(hw.ring_live() && (ring_primary_seen || ring_mt_seen)) {
+            if let Some(ms) = hw.sample_multi() {
+                if let Some(s) = self.primary_changed((ms.x, ms.y, ms.down)) {
+                    if let Some((x, y, down)) = self.panel(s.0, s.1, s.2, now) {
+                        push(x, y, down, (ms.primary_id & 0x0f) | 0x80, &mut n);
+                    }
                 }
+                self.route_mt_slots(&ms, now);
             }
         }
         out.arg = n as u32;
@@ -707,7 +889,7 @@ impl Display {
 
     /// A report from the panel. Some: the Open Runtime's to pass on.
     pub fn panel(&mut self, x: i32, y: i32, down: bool, now: u64) -> Option<(i32, i32, bool)> {
-        let (x, y) = if down { self.last_xy = (x, y); (x, y) } else { self.last_xy };
+        let (x, y) = if down || x != 0 || y != 0 { self.last_xy = (x, y); (x, y) } else { self.last_xy };
         if down && !self.down {
             self.touched_ns = now;
         }
@@ -876,13 +1058,14 @@ impl Display {
     }
 
     fn draw(&mut self, hw: &mut impl Board, mode: Mode) {
-        if !self.focused || self.off {
+        if !self.focused || self.off || !hw.scanout_ready() {
             return;
         }
         let clip = self.comp.scene.system_region();
         if mode != Mode::App && self.dirty {
             self.dirty = false;
             let t0 = hw.ticks();
+            let was_clear = self.clear;
             let (y0, y1) = {
                 let mut pen = Pen { hw: &mut *hw, clip };
                 if mode == Mode::Prompt {
@@ -896,6 +1079,12 @@ impl Display {
                     (BAND_H, H)
                 }
             };
+            let painted = if mode == Mode::Prompt && !was_clear {
+                Rect::new(40, trusted::PROMPT_Y, 680, trusted::PROMPT_Y + trusted::PROMPT_H)
+            } else {
+                Rect::new(0, y0, W, y1)
+            };
+            hw.scanout_wrote(painted);
             let pixels = (W * (y1 - y0)) as u64;
             self.comp.finish(hw, t0, pixels, y0, y1);
         }
@@ -913,11 +1102,15 @@ impl Display {
                     ui::band_app(&mut pen, title, self.band.installed && self.band.app, self.band.indicators, &self.voice.render());
                 }
             }
+            hw.scanout_wrote(Rect::new(0, 0, W, BAND_H));
             self.comp.finish(hw, t0, (W * BAND_H) as u64, 0, BAND_H);
         }
         // The client's rows that show someone else's pixels (it came back
         // to the front, or an overlay went): from its surface, now.
-        if mode == Mode::App && !self.comp.scene.damage.is_empty() {
+        if mode == Mode::App
+            && (!self.comp.scene.damage.is_empty()
+                || (hw.open_layer_shadow_latched() && self.comp.pending.is_some()))
+        {
             self.comp.compose_open(hw);
         }
     }

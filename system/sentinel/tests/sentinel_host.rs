@@ -131,9 +131,9 @@ fn well_summed_nonsense_is_refused_not_obeyed() {
         let (words, out) = serve(e, 1, op, a, b, fields);
         assert_eq!((words[0], words[1], words[2], out.len()), (wire::REPLY_MAGIC, 1, wire::V_BAD, 0), "op {} a {} b {} {:?}", op, a, b, fields);
     };
-    // No such origin, no such capability (8 is reserved for pairing, 12 is past the last), wrong field counts.
+    // No such origin, no such capability (8 is reserved for pairing, 13 is past the last), wrong field counts.
     bad(&mut e, wire::OP_ASK, 3, Cap::Net as u8, &[b"home", b"caps: net"]);
-    bad(&mut e, wire::OP_ASK, 0, 12, &[b"home", b"caps: net"]);
+    bad(&mut e, wire::OP_ASK, 0, 13, &[b"home", b"caps: net"]);
     bad(&mut e, wire::OP_ASK, 0, 8, &[b"home", b"caps: net"]);
     bad(&mut e, wire::OP_ASK, 0, 0, &[b"home"]);
     bad(&mut e, wire::OP_ASK, 0, 0, &[b"home", b"caps: net", b"extra"]);
@@ -147,7 +147,7 @@ fn well_summed_nonsense_is_refused_not_obeyed() {
     bad(&mut e, wire::OP_PATH, 0, 0, &[b"home", b"", &[b'/'; wire::PATH_MAX + 1]]);
     bad(&mut e, wire::OP_EXEC, 2, 0, &[b"notes", b"/apps/other/x"]);
     bad(&mut e, wire::OP_SYS, 0, 0, &[]);
-    bad(&mut e, wire::OP_RECORD, 12, 1, &[b"notes"]);
+    bad(&mut e, wire::OP_RECORD, 13, 1, &[b"notes"]);
     bad(&mut e, wire::OP_RECORD, 0, 2, &[b"notes"]);
     bad(&mut e, wire::OP_EXPORT, 0, 0, &[b"x"]);
     // Operations that do not exist, and the scorer's where there is none.
@@ -253,7 +253,7 @@ fn the_stub_answers_exactly_what_the_sentinel_decides() {
     }
     // The matrix reaches every answer.
     assert!(seen.iter().all(|n| *n > 0), "{:?}", seen);
-    for path in ["/dev/violet/screen", "/dev/violet/events", "/dev/violet/sys", "/dev/violet/audio", "/dev/violet/mic", "/dev/violet/camera", "/dev/violet/hci", "/dev/violet/nfc", "/dev/violet/", "/dev/null", "/data/x"] {
+    for path in ["/dev/violet/screen", "/dev/violet/events", "/dev/violet/sys", "/dev/violet/audio", "/dev/violet/mic", "/dev/violet/camera", "/dev/violet/hci", "/dev/violet/agent", "/dev/violet/nfc", "/dev/violet/", "/dev/null", "/data/x"] {
         assert_eq!(policy::device_cap(path).map(|c| c.map(|c| c as u8)), decide::device_cap(path).map(|c| c.map(|c| c as u8)), "{}", path);
     }
     let long = format!("log {}", "x".repeat(5000));

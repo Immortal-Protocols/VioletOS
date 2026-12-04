@@ -96,8 +96,10 @@ enum { SENTINEL_ROOT_KEY = 0x09320000 };
 enum { PROCMGR = SENTINEL + 1, OPEN_SLOT_PROCMGR = 18, OPEN_SLOT_FAULT_EP = 8,
        PM_SLOT_CNODE = 3, PM_SLOT_PD = 4, PM_SLOT_ASID = 5, PM_SLOT_KERNEL = 6, PM_SLOT_AUTHORITY = 7,
        PM_SLOT_FAULT_EP = 8, PM_SLOT_RT_CNODE = 9, PM_SLOT_RT_PD = 10, PM_SLOT_FILES_PD = 11,
-       // More kernel memory for app slices, where a board has it (Fogona).
-       PM_SLOT_KERNEL_MORE = 12,
+       PM_SLOT_TABLES = 12,
+       // Extra app-slice untypeds on Fogona (32 + 16 + 16 MiB beside PM_SLOT_KERNEL's 64 MiB = 32 x 4 MiB).
+       // Note: slot 15 is FAULT_SLOT (occupied by prepare_process), so KERNEL4 uses free slot 24.
+       PM_SLOT_KERNEL2 = 13, PM_SLOT_KERNEL3 = 14, PM_SLOT_KERNEL4 = 24,
        // The pool's untypeds, one slot each (procmgr sys.rs SLOT_POOL): the
        // 64-bit handset's 21 (moto_pool.h) from 32, clear of its reply slot 31.
 #if defined(VIOLET_MOTO) && VM_AARCH64
@@ -120,6 +122,9 @@ enum { PROCMGR = SENTINEL + 1, OPEN_SLOT_PROCMGR = 18, OPEN_SLOT_FAULT_EP = 8,
        // The Open Runtime's own kernel objects: its endpoints, Reply objects
        // and threads (the apps' are the process manager's).
        OPEN_OWN_KERNEL_BITS = 20 };
+_Static_assert(PM_SLOT_TABLES != FAULT_SLOT && PM_SLOT_KERNEL2 != FAULT_SLOT &&
+                   PM_SLOT_KERNEL3 != FAULT_SLOT && PM_SLOT_KERNEL4 != FAULT_SLOT,
+               "procmgr untyped slots must not collide with FAULT_SLOT");
 // The network bridge (28, services/net/), AArch64 only: open apps' sockets
 // and the phone's resolver. It maps the pages Radio (on QEMU the emulator's
 // host relay) serves sockets through, at 0x09400000 as the Open Runtime did,
@@ -206,7 +211,8 @@ enum { OPEN_WINDOW = 0xa0000, SERVICE_WINDOW = 0x80000 };
 // Touch's signal end its receive, so the trusted UI's idle lock, passcode
 // check and touches under an overlay do not wait for the Open Runtime.
 enum { DISPLAY_SLOT_TOUCH = 4, DISPLAY_SLOT_STORAGE = 5, DISPLAY_SLOT_VSPACE = 6, DISPLAY_SLOT_OPEN_WAKE = 7,
-       DISPLAY_SLOT_GPU = 9, DISPLAY_TOUCH_BADGE = 1u << 26 };
+       DISPLAY_SLOT_FRAME_IRQ = 8, DISPLAY_SLOT_GPU = 9,
+       DISPLAY_FRAME_BADGE = 1u << 25, DISPLAY_TOUCH_BADGE = 1u << 26 };
 static seL4_CPtr display_note;
 // The Open Runtime's CSpace and the capabilities the supervisor places in it.
 // Runtime knows it as client 9, an identity no catalog app uses.
@@ -229,7 +235,13 @@ enum { PROCMGR_BITS = 20 };
 enum { PROCMGR_BITS = 20 };
 #endif
 enum { OPEN_BITS = 14 };
-enum { OPEN_RUNTIME_BADGE = 9, OPEN_STACK_TOP = 0x02c00000, OPEN_STACK_PAGES = 16,
+#ifdef VIOLET_FOGONA
+// 128 KiB stack on Fogona: 32 app slots enlarge Runtime built in boot() before Box::new.
+enum { OPEN_STACK_PAGES = 32 };
+#else
+enum { OPEN_STACK_PAGES = 16 };
+#endif
+enum { OPEN_RUNTIME_BADGE = 9, OPEN_STACK_TOP = 0x02c00000,
        OPEN_SLOT_RUNTIME = 2, OPEN_SLOT_CNODE = 3, OPEN_SLOT_PD = 4, OPEN_SLOT_ASID = 5,
        OPEN_SLOT_KERNEL = 6, OPEN_SLOT_AUTHORITY = 7, OPEN_SLOT_TIMER = 10, OPEN_SLOT_WAKE = 11,
        OPEN_SLOT_SCHED_CONTROL = 13, OPEN_SLOT_SCHED_CORES = 20,
@@ -250,11 +262,8 @@ enum { OPEN_RUNTIME_BADGE = 9, OPEN_STACK_TOP = 0x02c00000, OPEN_STACK_PAGES = 1
 // The 64-bit handsets (Moto G Pure and Fogona): 64 MiB, twelve 4 MiB slices
 // (an app's page tables for up to about 2 GiB, system/procmgr/process.rs
 // APP_KERNEL_BITS) after the process manager's own tables for the 2 GiB pool
-// (about 4 MiB). Fogona's process manager cuts every slice the 64 MiB
-// holds, 14, and 8 more from a second untyped of 32 MiB
-// (PM_SLOT_KERNEL_MORE; proto.rs SLOTS): a browser alone runs eleven to
-// fifteen processes. 64-bit QEMU the same, from the 64 MiB its kernel has at
-// 0x70000000 (qemu64-memory.dts).
+// (about 4 MiB). Fogona gets separate table memory and up to 32 app slices
+// from four untypeds. 64-bit QEMU uses the 64 MiB at 0x70000000.
 #if VM_AARCH64
 enum { OPEN_KERNEL_BITS = 26 };
 #else
@@ -291,7 +300,12 @@ enum { TOUCH_RING_VA = 0x0970a000, TOUCH_HEARTBEAT = 1023 };
 static volatile unsigned *touch_heartbeat;
 static unsigned heartbeat;
 #endif
-enum { TOUCH_GIC_IRQ = 203, TOUCH_IRQ_BADGE = 1u << 20, OPEN_TOUCH_BADGE = 1u << 26,
+#ifdef VIOLET_FOGONA
+enum { TOUCH_GIC_IRQ = 259, TOUCH_INJECT_BADGE = 1u << 21, TOUCH_EVENT_PRIORITY = 151 };
+#else
+enum { TOUCH_GIC_IRQ = 203, TOUCH_EVENT_PRIORITY = OPEN_EVENT_PRIORITY };
+#endif
+enum { TOUCH_IRQ_BADGE = 1u << 20, OPEN_TOUCH_BADGE = 1u << 26,
        TOUCH_SLOT_IRQ = 9, TOUCH_SLOT_OPEN = 10, TOUCH_SLOT_TCB = 11 };
 static struct process procs[TOTAL];
 // Whether Storage takes requests yet: a page Storage writes STORAGE_SERVING
@@ -925,7 +939,7 @@ static void display_iommu_watch(void) {
 // controller (sysirq, MCUCFG 0xa80) inverts it for the GIC, as Linux's
 // mtk-sysirq does; bound to Display's notification with its own badge. The
 // handler is kept (ovl_irq_handler) and deleted by dismantle(), as Touch's is.
-enum { OVL0_SPI = 217, DISPLAY_SLOT_FRAME_IRQ = 8, DISPLAY_FRAME_BADGE = 1u << 25 };
+enum { OVL0_SPI = 217 };
 static seL4_CPtr ovl_irq_handler;
 static void display_frame_irq(void) {
   if (!display_note) return;
@@ -1462,6 +1476,10 @@ static seL4_CPtr spare_section(void) {
 // Open Runtime clears its first frame before it shows anything.
 enum { OPEN_SURFACE_VA = 0x08000000, DISPLAY_SURFACE_VA = 0x0a200000, SURFACE_STEP = 0x00800000,
        SURFACE_BYTES = 720 * 1600 * 4 + 4096 };
+#ifdef VIOLET_FOGONA
+enum { FG_VA_OPEN_SURF_BASE = 0x10000000u };
+static volatile unsigned fg_open_surf_mapped;
+#endif
 static void open_surface(unsigned pa, unsigned n) {
   struct task *t = &procs[OPEN_RT].task, *d = &procs[DISPLAY].task;
   if (!t->pd || !d->pd) return;
@@ -1480,7 +1498,19 @@ static void open_surface(unsigned pa, unsigned n) {
                             seL4_ARM_PageCacheable | seL4_ARM_ExecuteNever));
     check(seL4_ARM_Page_Map(copy, d->pd, DISPLAY_SURFACE_VA + n * SURFACE_STEP + off, seL4_CanRead,
                             seL4_ARM_PageCacheable | seL4_ARM_ExecuteNever));
+#ifdef VIOLET_FOGONA
+    /* Non-cacheable RO mapping in bootstrap so USB 0x55 reads the exact DRAM
+     * bytes SSPP_VIG0 scans out (whether CPU-cleaned or GPU-DMA written). */
+    unsigned root_copy = next_slot++;
+    check(seL4_CNode_Copy(seL4_CapInitThreadCNode, root_copy, SEL4_DEPTH, seL4_CapInitThreadCNode, frame, SEL4_DEPTH,
+                          seL4_CanRead));
+    check(seL4_ARM_Page_Map(root_copy, bootstrap.pd, FG_VA_OPEN_SURF_BASE + n * SURFACE_STEP + off, seL4_CanRead,
+                            seL4_ARM_ExecuteNever));
+#endif
   }
+#ifdef VIOLET_FOGONA
+  fg_open_surf_mapped |= 1u << n;
+#endif
 }
 // How far Open Runtime setup got, and the root CNode's use, for the boot harness.
 volatile unsigned open_setup[4], open_fault[6];
@@ -1560,6 +1590,87 @@ static void procmgr_setup(struct task *t, struct task *pm) {
 }
 #ifdef VIOLET_FOGONA
 #include "fogona_supervisor.h"
+// MDSS VSync interrupt (SM6225 GIC SPI 186 -> INTID 218, level-high) for
+// tear-free double-buffered scanout flips in Display, routed to Core 0 (proven
+// hardware-IRQ core) which signals `display_note` to wake Display on Core 1.
+// Cleared and released on dismantle().
+enum { FG_MDSS_GIC_IRQ = 218 };
+static seL4_CPtr fg_mdss_irq_handler;
+static void fg_mdss_frame_irq(void) {
+  if (!display_note || !procs[DISPLAY].task.pd) return;
+  if (fg_mdss_root_mapped) {
+    *(volatile unsigned *)(FG_VA_MDSS_MDP_TOP + 0x010u) = 0u;
+    *(volatile unsigned *)(FG_VA_MDSS_MDP_TOP + 0x018u) = 0xffffffffu;
+    *(volatile unsigned *)(FG_VA_MDSS_MDP_TOP + 0x008u) = 0u;
+    *(volatile unsigned *)(FG_VA_MDSS_MDP_TOP + 0x02cu) = 0xffffffffu;
+    *(volatile unsigned *)(FG_VA_MDSS_MDP_TOP + 0x01cu) = 0u;
+    *(volatile unsigned *)(FG_VA_MDSS_MDP_TOP + 0x024u) = 0xffffffffu;
+    __asm__ volatile("dsb sy" ::: "memory");
+  }
+  seL4_CPtr badged = next_slot++, irq = next_slot++;
+  check(seL4_CNode_Mint(seL4_CapInitThreadCNode, badged, SEL4_DEPTH,
+                        seL4_CapInitThreadCNode, display_note, SEL4_DEPTH,
+                        seL4_AllRights, DISPLAY_FRAME_BADGE));
+  seL4_Error err = seL4_IRQControl_GetTrigger(
+      seL4_CapIRQControl, FG_MDSS_GIC_IRQ, 0,
+      seL4_CapInitThreadCNode, irq, SEL4_DEPTH);
+  if (err) return;
+  fg_mdss_irq_handler = irq;
+  if (!seL4_IRQHandler_SetNotification(irq, badged)) {
+    seL4_CNode_Copy(
+        procs[DISPLAY].task.caps, DISPLAY_SLOT_FRAME_IRQ, CAP_BITS,
+        seL4_CapInitThreadCNode, irq, SEL4_DEPTH, seL4_AllRights);
+  }
+}
+static void fg_mdss_release(void) {
+  fg_mdss_ro_mapped = 0;
+  fg_mdss_cb3_mapped = 0;
+  fg_open_surf_mapped = 0;
+  fg_disp_status_mapped = 0;
+  fg_disp_status = 0;
+  if (!fg_mdss_root_mapped) return;
+  fg_mdss_root_mapped = 0;
+  *(volatile unsigned *)(FG_VA_MDSS_MDP_TOP + 0x010u) = 0u;
+  *(volatile unsigned *)(FG_VA_MDSS_MDP_TOP + 0x018u) = 0xffffffffu;
+  *(volatile unsigned *)(FG_VA_MDSS_MDP_TOP + 0x008u) = 0u;
+  *(volatile unsigned *)(FG_VA_MDSS_MDP_TOP + 0x02cu) = 0xffffffffu;
+  *(volatile unsigned *)(FG_VA_MDSS_MDP_TOP + 0x01cu) = 0u;
+  *(volatile unsigned *)(FG_VA_MDSS_MDP_TOP + 0x024u) = 0xffffffffu;
+  /* Restore single-pipe full-screen VIG0 -> FG_PA_FB and unstage DMA0 cleanly. */
+  *(volatile unsigned *)(FG_VA_MDSS_VIG0 + 0x000u) = (1600u << 16) | 720u;
+  *(volatile unsigned *)(FG_VA_MDSS_VIG0 + 0x004u) = (1600u << 16) | 720u;
+  *(volatile unsigned *)(FG_VA_MDSS_VIG0 + 0x008u) = 0u;
+  *(volatile unsigned *)(FG_VA_MDSS_VIG0 + 0x00cu) = (1600u << 16) | 720u;
+  *(volatile unsigned *)(FG_VA_MDSS_VIG0 + 0x010u) = 0u;
+  *(volatile unsigned *)(FG_VA_MDSS_VIG0 + 0x014u) = FG_PA_FB;
+  *(volatile unsigned *)(FG_VA_MDSS_VIG0 + 0x100u) = 0u;
+  *(volatile unsigned *)(FG_VA_MDSS_VIG0 + 0x104u) = 0u;
+  *(volatile unsigned *)(FG_VA_MDSS_VIG0 + 0x108u) = (1600u << 16) | 720u;
+  *(volatile unsigned *)(FG_VA_MDSS_VIG0 + 0x110u) = 0u;
+  *(volatile unsigned *)(FG_VA_MDSS_VIG0 + 0x114u) = 0u;
+  *(volatile unsigned *)(FG_VA_MDSS_VIG0 + 0x118u) = (1600u << 16) | 720u;
+  *(volatile unsigned *)(FG_VA_MDSS_VIG0 + 0x120u) = 0u;
+  *(volatile unsigned *)(FG_VA_MDSS_VIG0 + 0x124u) = 0u;
+  *(volatile unsigned *)(FG_VA_MDSS_VIG0 + 0x128u) = (1600u << 16) | 720u;
+  *(volatile unsigned *)(FG_VA_MDSS_CTL0 + 0x000u) = fg_mdss_boot_layer0 ? fg_mdss_boot_layer0 : 0x01000002u;
+  *(volatile unsigned *)(FG_VA_MDSS_CTL0 + 0x040u) = 0u;
+  *(volatile unsigned *)(FG_VA_MDSS_CTL0 + 0x070u) = 0u;
+  *(volatile unsigned *)(FG_VA_MDSS_CTL0 + 0x0a0u) = 0u;
+  *(volatile unsigned *)(FG_VA_MDSS_CTL0 + 0x0b8u) = 0u;
+  *(volatile unsigned *)(FG_VA_MDSS_CTL0 + 0x0fcu) = 0x00010000u;
+  __asm__ volatile("dsb sy" ::: "memory");
+  *(volatile unsigned *)(FG_VA_MDSS_CTL0 + 0x018u) = (1u << 0) | (1u << 6) | (1u << 11) | (1u << 17);
+  __asm__ volatile("dsb sy" ::: "memory");
+}
+static void fg_touch_release(void) {
+  fg_touch_ring_mapped = 0;
+  fg_touch_inject_note = 0;
+  if (!fg_touch_gpio80_mapped) return;
+  fg_touch_gpio80_mapped = 0;
+  *(volatile unsigned *)(FG_VA_TLMM_GPIO80 + 0x08u) = 0xe0u;
+  *(volatile unsigned *)(FG_VA_TLMM_GPIO80 + 0x0cu) = 0u;
+  __asm__ volatile("dsb sy" ::: "memory");
+}
 #endif
 // The Open Runtime builds app processes itself: it gets its own CSpace and
 // VSpace, the ASID pool, kernel memory for app objects, a pool of physical
@@ -1609,23 +1720,43 @@ static void open_runtime(void) {
       give_open(OPEN_SLOT_WAKE, wake);
     }
   }
-#ifdef VIOLET_MOTO
-  // Touch interrupts (services/touch/events.c): the controller's EINT 10
-  // reaches GIC interrupt 203, bound to Touch's thread. Touch reads each
-  // report as it arrives into a ring Display maps read-only at 0x09807000
-  // (Display routes every touch, system/compositor/server.rs), then signals
-  // Display's notification. While nothing covers the Open Runtime's rows
-  // Display passes the signal on to the Open Runtime's, which asks Display
-  // for its touches; while the lock screen, the pad or a prompt is up it
-  // reads them itself and the Open Runtime is not woken. (Without Display's
-  // notification Touch signals the Open Runtime, as before.)
+  bool display_open_wake_granted = false;
+#ifdef VIOLET_FOGONA
+  if (procs[DISPLAY].task.pd) {
+    grant(&procs[DISPLAY].task, DISPLAY_SLOT_OPEN_WAKE, wake, OPEN_TOUCH_BADGE, false);
+    display_open_wake_granted = true;
+  }
+#endif
+#if defined(VIOLET_MOTO) || defined(VIOLET_FOGONA)
+  // Touch interrupts (services/touch/events.c): the controller's interrupt line
+  // (Moto EINT 10 -> GIC 203; Fogona TLMM summary GPIO80 -> GIC 259) reaches
+  // Touch's bound notification. Touch reads each report as it arrives into a
+  // ring Display maps read-only at 0x09807000 (Display routes every touch,
+  // system/compositor/server.rs), then signals Display's notification. While
+  // nothing covers the Open Runtime's rows Display passes the signal on to the
+  // Open Runtime's, which asks Display for its touches; while the lock screen,
+  // the pad or a prompt is up it reads them itself and the Open Runtime is not
+  // woken. (Without Display's notification Touch signals the Open Runtime.)
   // The mark in word 0 tells Touch its capabilities are in place.
   if (procs[TOUCH].package) {
     unsigned ring = create(ram, seL4_ARM_SmallPageObject);
+#ifdef VIOLET_FOGONA
+    unsigned touch_ring_va = FG_VA_TOUCH_RING;
+#else
+    unsigned touch_ring_va = TOUCH_RING_VA;
+#endif
     map_shared(ring, &procs[TOUCH].task, 0x09007000, seL4_AllRights);
-    map_shared(ring, &procs[DISPLAY].task, 0x09807000, seL4_CanRead);
-    map_shared(ring, &bootstrap, TOUCH_RING_VA, seL4_AllRights);
-    touch_heartbeat = (volatile unsigned *)TOUCH_RING_VA + TOUCH_HEARTBEAT;
+    if (procs[DISPLAY].task.pd)
+      map_shared(ring, &procs[DISPLAY].task, 0x09807000, seL4_CanRead);
+    map_shared(ring, &bootstrap, touch_ring_va, seL4_AllRights);
+    volatile unsigned *ring_words = (volatile unsigned *)(unsigned long)touch_ring_va;
+    for (unsigned i = 0; i < 1024; i++) ring_words[i] = 0;
+#ifdef VIOLET_MOTO
+    touch_heartbeat = ring_words + TOUCH_HEARTBEAT;
+#endif
+#ifdef VIOLET_FOGONA
+    fg_touch_ring_mapped = 1;
+#endif
     seL4_CPtr notification = create(ram, seL4_NotificationObject);
     seL4_CPtr badged_touch = next_slot++, irq = next_slot++;
     check(seL4_CNode_Mint(seL4_CapInitThreadCNode, badged_touch, SEL4_DEPTH, seL4_CapInitThreadCNode,
@@ -1638,20 +1769,31 @@ static void open_runtime(void) {
                               irq, SEL4_DEPTH, seL4_AllRights));
         if (display_note) {
           grant(&procs[TOUCH].task, TOUCH_SLOT_OPEN, display_note, DISPLAY_TOUCH_BADGE, false);
-          grant(&procs[DISPLAY].task, DISPLAY_SLOT_OPEN_WAKE, wake, OPEN_TOUCH_BADGE, false);
+          if (!display_open_wake_granted && procs[DISPLAY].task.pd) {
+            grant(&procs[DISPLAY].task, DISPLAY_SLOT_OPEN_WAKE, wake, OPEN_TOUCH_BADGE, false);
+            display_open_wake_granted = true;
+          }
         } else {
           grant(&procs[TOUCH].task, TOUCH_SLOT_OPEN, wake, OPEN_TOUCH_BADGE, false);
         }
-        // Its own thread: it rises to the Open Runtime's priority once its
-        // firmware is loaded, so a report is read as soon as it arrives.
-        check(seL4_TCB_SetMCPriority(procs[TOUCH].task.thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
+#ifdef VIOLET_FOGONA
+        seL4_CPtr badged_inject = next_slot++;
+        check(seL4_CNode_Mint(seL4_CapInitThreadCNode, badged_inject, SEL4_DEPTH,
+                              seL4_CapInitThreadCNode, notification, SEL4_DEPTH,
+                              seL4_AllRights, TOUCH_INJECT_BADGE));
+        fg_touch_inject_note = badged_inject;
+#endif
+        // Its own thread: it rises to TOUCH_EVENT_PRIORITY once its
+        // controller is ready, so a report is read as soon as it arrives.
+        check(seL4_TCB_SetMCPriority(procs[TOUCH].task.thread, seL4_CapInitThreadTCB, TOUCH_EVENT_PRIORITY));
         check(seL4_CNode_Copy(procs[TOUCH].task.caps, TOUCH_SLOT_TCB, CAP_BITS, seL4_CapInitThreadCNode,
                               procs[TOUCH].task.thread, SEL4_DEPTH, seL4_AllRights));
-        ((volatile unsigned *)TOUCH_RING_VA)[0] = 0x31515249; // "IRQ1"
+        ring_words[0] = 0x31515249; // "IRQ1"
       }
     }
   }
 #endif
+  (void)display_open_wake_granted;
 #ifdef VIOLET_QEMU
   seL4_CPtr kernel_memory = spare_ram(seL4_UntypedObject, OPEN_KERNEL_BITS);
   if (!kernel_memory) kernel_memory = spare_ram(seL4_UntypedObject, OPEN_KERNEL_BITS - 1);
@@ -1663,16 +1805,22 @@ static void open_runtime(void) {
   if (!kernel_memory) kernel_memory = spare_ram(seL4_UntypedObject, OPEN_KERNEL_BITS - 1);
 #endif
   // The apps' kernel memory is the process manager's; the Open Runtime keeps
-  // a little for its own objects.
+  // a little for its own objects. On Fogona, place PROCMGR's pool/view page
+  // tables (~5 MiB for the 2 GiB pool) in a separate 8 MiB untyped so all
+  // 64 MiB of PM_SLOT_KERNEL stays aligned (16 x 4 MiB), then add 32 + 16 + 16
+  // MiB of spare untypeds (strictly never from shared `ram`) for 32 x 4 MiB
+  // total app kernel slices.
   if (kernel_memory) give_pm(PM_SLOT_KERNEL, kernel_memory);
 #ifdef VIOLET_FOGONA
-  // Eight more 4 MiB app slices (22 in all; proto.rs SLOTS): 32 MiB, from
-  // a spare untyped or this supervisor's own 64 MiB one, of which it uses
-  // under 4 MiB. No untyped here is larger than 64 MiB (seL4's boot objects
-  // sit at the top of the 128 MiB at 0xf8000000), so the apps' kernel
-  // memory comes in two pieces.
-  seL4_CPtr more_kernel = spare_ram(seL4_UntypedObject, 25);
-  if (more_kernel) give_pm(PM_SLOT_KERNEL_MORE, more_kernel);
+  seL4_CPtr table_memory = spare_ram_in(seL4_UntypedObject, 23, false);
+  if (!table_memory) table_memory = spare_ram(seL4_UntypedObject, 23);
+  if (table_memory) give_pm(PM_SLOT_TABLES, table_memory);
+  seL4_CPtr kernel_memory2 = spare_ram_in(seL4_UntypedObject, 25, false);
+  if (kernel_memory2) give_pm(PM_SLOT_KERNEL2, kernel_memory2);
+  seL4_CPtr kernel_memory3 = spare_ram_in(seL4_UntypedObject, 24, false);
+  if (kernel_memory3) give_pm(PM_SLOT_KERNEL3, kernel_memory3);
+  seL4_CPtr kernel_memory4 = spare_ram_in(seL4_UntypedObject, 24, false);
+  if (kernel_memory4) give_pm(PM_SLOT_KERNEL4, kernel_memory4);
 #endif
   seL4_CPtr own_kernel = spare_ram(seL4_UntypedObject, OPEN_OWN_KERNEL_BITS);
   if (own_kernel) give_open(OPEN_SLOT_KERNEL, own_kernel);
@@ -2187,8 +2335,17 @@ static void wire(void) {
     check(seL4_CNode_Mint(seL4_CapInitThreadCNode, gpu_badged, SEL4_DEPTH,
                           seL4_CapInitThreadCNode, gpu_note, SEL4_DEPTH,
                           seL4_AllRights, GPU_IRQ_BADGE));
-    if (!seL4_IRQControl_GetTrigger(seL4_CapIRQControl, GPU_IRQ_GIC, 0,
-                                    seL4_CapInitThreadCNode, gpu_irq, SEL4_DEPTH)) {
+#ifdef CONFIG_ENABLE_SMP_SUPPORT
+    unsigned gpu_core = service_core(SERVICE_CORE_RUNTIME, (unsigned)boot->numNodes);
+    seL4_Error gpu_irq_err = seL4_IRQControl_GetTriggerCore(
+        seL4_CapIRQControl, GPU_IRQ_GIC, 0,
+        seL4_CapInitThreadCNode, gpu_irq, SEL4_DEPTH, gpu_core);
+#else
+    seL4_Error gpu_irq_err = seL4_IRQControl_GetTrigger(
+        seL4_CapIRQControl, GPU_IRQ_GIC, 0,
+        seL4_CapInitThreadCNode, gpu_irq, SEL4_DEPTH);
+#endif
+    if (!gpu_irq_err) {
       gpu_irq_handler = gpu_irq;
       if (!seL4_IRQHandler_SetNotification(gpu_irq, gpu_badged) &&
           !seL4_TCB_BindNotification(procs[GPU].task.thread, gpu_note)) {
@@ -2304,6 +2461,7 @@ static void wire(void) {
 #ifdef VIOLET_QEMU
 #ifdef VIOLET_FOGONA
   fogona_map_devices();
+  fg_mdss_frame_irq();
 #else
   for (unsigned i = 0; i < sizeof(devices) / sizeof(*devices); i++) {
     struct device_page d = devices[i];
@@ -2734,6 +2892,10 @@ static void dismantle(void) {
 #if defined(VIOLET_MOTO) && VM_AARCH64 && defined(VIOLET_DISPLAY_OVERLAY)
   display_engine_release();
 #endif
+#ifdef VIOLET_FOGONA
+  fg_mdss_release();
+  fg_touch_release();
+#endif
   for (unsigned i = boot->untyped.start; i < boot->untyped.end; i++)
     check(seL4_CNode_Revoke(seL4_CapInitThreadCNode, i, SEL4_DEPTH));
   // The last handler capability: the interrupt is free for the next build.
@@ -2753,6 +2915,12 @@ static void dismantle(void) {
   if (ovl_irq_handler) {
     seL4_CNode_Delete(seL4_CapInitThreadCNode, ovl_irq_handler, SEL4_DEPTH);
     ovl_irq_handler = 0;
+  }
+#endif
+#ifdef VIOLET_FOGONA
+  if (fg_mdss_irq_handler) {
+    seL4_CNode_Delete(seL4_CapInitThreadCNode, fg_mdss_irq_handler, SEL4_DEPTH);
+    fg_mdss_irq_handler = 0;
   }
 #endif
 }

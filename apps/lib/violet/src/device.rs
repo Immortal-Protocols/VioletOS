@@ -122,6 +122,11 @@ pub const LIFECYCLE: u16 = 7;
 pub const TEXT: u16 = 8;
 /// A Bluetooth mouse moved: x and y, `code` the wheel, `value` the buttons.
 pub const POINTER: u16 = 9;
+/// Multi-touch contact slot events (`code` = tracking slot id, `x`/`y` = screen pixels,
+/// `value` = active contact count in low byte).
+pub const MT_DOWN: u16 = 10;
+pub const MT_MOVE: u16 = 11;
+pub const MT_UP: u16 = 12;
 /// KEY_DOWN codes of a Bluetooth keyboard: KEY_HID | its HID usage.
 pub const KEY_HID: u16 = 0x100;
 pub const KEY_ENTER: u16 = KEY_HID | 0x28;
@@ -205,6 +210,183 @@ pub fn home() {
     sys("home");
 }
 
+/// Opt this process into multi-touch slot events (`MT_DOWN`, `MT_MOVE`, `MT_UP`)
+/// alongside primary `TOUCH_DOWN`, `TOUCH_MOVE`, and `TOUCH_UP`.
+pub fn enable_multitouch() -> bool {
+    sys("multitouch 1") == "ok"
+}
+
+/// Two-finger pinch and pan recognizer fed by `MT_DOWN`, `MT_MOVE`, and `MT_UP`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PinchEvent {
+    /// Two tracked contacts are now down (`cx`, `cy`: centroid; `span`: distance between contacts).
+    Start { cx: f32, cy: f32, span: f32 },
+    /// Centroid moved by `(dx, dy)` and span changed by multiplicative `scale` around `(cx, cy)`.
+    Move { cx: f32, cy: f32, dx: f32, dy: f32, scale: f32, span: f32 },
+    /// Pinch ended because one of the two tracked contacts lifted; `remaining` is the surviving contact `(slot_id, x, y)` if one remains down.
+    End { cx: f32, cy: f32, remaining: Option<(u16, f32, f32)> },
+}
+
+/// Stateful 2-finger pinch recognizer (ignores a 3rd contact while a pair is active).
+#[derive(Clone, Copy, Debug)]
+pub struct Pinch {
+    slots: [Option<(u16, f32, f32)>; 6],
+    pair: Option<(u16, u16)>,
+    min_span: f32,
+    cx: f32,
+    cy: f32,
+    span: f32,
+}
+
+impl Default for Pinch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Pinch {
+    /// Default recognizer using a 24 px minimum span in raw 720x1600 event coordinates.
+    pub const fn new() -> Self {
+        Self::with_min_span(24.0)
+    }
+
+    /// Recognizer with a caller-scaled minimum span threshold (`min_span > 0`).
+    pub const fn with_min_span(min_span: f32) -> Self {
+        Self {
+            slots: [None; 6],
+            pair: None,
+            min_span,
+            cx: 0.0,
+            cy: 0.0,
+            span: 0.0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.slots = [None; 6];
+        self.pair = None;
+        self.cx = 0.0;
+        self.cy = 0.0;
+        self.span = 0.0;
+    }
+
+    pub fn active(&self) -> bool {
+        self.pair.is_some()
+    }
+
+    pub fn count(&self) -> usize {
+        self.slots.iter().filter(|s| s.is_some()).count()
+    }
+
+    pub fn slot(&self, id: u16) -> Option<(f32, f32)> {
+        self.slots.iter().flatten().find(|s| s.0 == id).map(|s| (s.1, s.2))
+    }
+
+    /// Feed a raw `Event` in screen pixel coordinates.
+    pub fn feed(&mut self, e: &Event) -> Option<PinchEvent> {
+        self.touch(e.kind, e.code, e.x as f32, e.y as f32)
+    }
+
+    /// Process one `MT_DOWN`, `MT_MOVE`, or `MT_UP` event in caller coordinates.
+    pub fn touch(&mut self, kind: u16, id: u16, x: f32, y: f32) -> Option<PinchEvent> {
+        match kind {
+            MT_DOWN => {
+                self.upsert(id, x, y);
+                if let Some((a, b)) = self.pair {
+                    if id == a || id == b {
+                        self.reanchor_pair();
+                    }
+                    None
+                } else {
+                    self.try_start()
+                }
+            }
+            MT_MOVE => {
+                self.upsert(id, x, y);
+                if let Some((a, b)) = self.pair {
+                    if id != a && id != b {
+                        return None;
+                    }
+                    let ((ax, ay), (bx, by)) = (self.slot(a)?, self.slot(b)?);
+                    let (cx, cy) = ((ax + bx) * 0.5, (ay + by) * 0.5);
+                    let nspan = (bx - ax).hypot(by - ay);
+                    let (dx, dy) = (cx - self.cx, cy - self.cy);
+                    let scale = if self.span >= self.min_span && nspan >= self.min_span {
+                        let s = (nspan / self.span).clamp(0.5, 2.0);
+                        self.span = nspan;
+                        s
+                    } else {
+                        if nspan >= self.min_span {
+                            self.span = nspan;
+                        }
+                        1.0
+                    };
+                    self.cx = cx;
+                    self.cy = cy;
+                    Some(PinchEvent::Move { cx, cy, dx, dy, scale, span: nspan })
+                } else if self.count() >= 2 {
+                    self.try_start()
+                } else {
+                    None
+                }
+            }
+            MT_UP => {
+                self.remove(id);
+                let (a, b) = self.pair?;
+                if id != a && id != b {
+                    return None;
+                }
+                self.pair = None;
+                let other = if id == a { b } else { a };
+                let remaining = self.slot(other).map(|(rx, ry)| (other, rx, ry));
+                Some(PinchEvent::End { cx: self.cx, cy: self.cy, remaining })
+            }
+            _ => None,
+        }
+    }
+
+    fn upsert(&mut self, id: u16, x: f32, y: f32) {
+        for slot in self.slots.iter_mut() {
+            if matches!(slot, Some((sid, _, _)) if *sid == id) {
+                *slot = Some((id, x, y));
+                return;
+            }
+        }
+        if let Some(empty) = self.slots.iter_mut().find(|s| s.is_none()) {
+            *empty = Some((id, x, y));
+        }
+    }
+
+    fn remove(&mut self, id: u16) {
+        for slot in self.slots.iter_mut() {
+            if matches!(slot, Some((sid, _, _)) if *sid == id) {
+                *slot = None;
+            }
+        }
+    }
+
+    fn reanchor_pair(&mut self) {
+        if let Some((a, b)) = self.pair {
+            if let (Some((ax, ay)), Some((bx, by))) = (self.slot(a), self.slot(b)) {
+                self.cx = (ax + bx) * 0.5;
+                self.cy = (ay + by) * 0.5;
+                self.span = (bx - ax).hypot(by - ay);
+            }
+        }
+    }
+
+    fn try_start(&mut self) -> Option<PinchEvent> {
+        let mut iter = self.slots.iter().flatten().copied();
+        let (a, ax, ay) = iter.next()?;
+        let (b, bx, by) = iter.next()?;
+        self.pair = Some((a, b));
+        self.cx = (ax + bx) * 0.5;
+        self.cy = (ay + by) * 0.5;
+        self.span = (bx - ax).hypot(by - ay);
+        Some(PinchEvent::Start { cx: self.cx, cy: self.cy, span: self.span })
+    }
+}
+
 /// A line in the system log (the USB diagnostics log on the handset).
 pub fn log(line: &str) {
     sys(&format!("log {line}"));
@@ -234,5 +416,74 @@ mod interpreter_tests {
         assert!(super::python_runs_here(&[0x7f, b'E', b'L', b'F', here]));
         assert!(!super::python_runs_here(&[0x7f, b'E', b'L', b'F', other]));
         assert!(!super::python_runs_here(b"#!/bi"));
+    }
+}
+
+#[cfg(test)]
+mod pinch_tests {
+    use super::*;
+
+    fn evt(kind: u16, code: u16, x: i32, y: i32) -> Event {
+        Event { kind, code, x, y, value: 0 }
+    }
+
+    #[test]
+    fn single_finger_never_activates_pinch() {
+        let mut p = Pinch::new();
+        assert_eq!(p.touch(MT_DOWN, 0, 100.0, 200.0), None);
+        assert!(!p.active());
+        assert_eq!(p.touch(MT_MOVE, 0, 150.0, 250.0), None);
+        assert_eq!(p.touch(MT_UP, 0, 150.0, 250.0), None);
+        assert_eq!(p.count(), 0);
+    }
+
+    #[test]
+    fn two_finger_zoom_pan_ignores_third_and_returns_remaining() {
+        let mut p = Pinch::new();
+        assert_eq!(p.feed(&evt(MT_DOWN, 0, 100, 200)), None);
+        assert_eq!(
+            p.feed(&evt(MT_DOWN, 1, 200, 200)),
+            Some(PinchEvent::Start { cx: 150.0, cy: 200.0, span: 100.0 })
+        );
+        assert!(p.active());
+        // Third finger touches: stays locked to slots (0, 1).
+        assert_eq!(p.feed(&evt(MT_DOWN, 2, 300, 400)), None);
+        assert_eq!(p.feed(&evt(MT_MOVE, 2, 310, 410)), None);
+        // Spread slot 1 from 200 -> 250 (+25 centroid dx, span 100 -> 150 = 1.5x).
+        assert_eq!(
+            p.feed(&evt(MT_MOVE, 1, 250, 200)),
+            Some(PinchEvent::Move { cx: 175.0, cy: 200.0, dx: 25.0, dy: 0.0, scale: 1.5, span: 150.0 })
+        );
+        // Primary slot 0 lifts first: remaining must report surviving slot 1.
+        assert_eq!(
+            p.feed(&evt(MT_UP, 0, 100, 200)),
+            Some(PinchEvent::End { cx: 175.0, cy: 200.0, remaining: Some((1, 250.0, 200.0)) })
+        );
+        assert!(!p.active());
+        assert_eq!(p.feed(&evt(MT_UP, 1, 250, 200)), None);
+        p.reset();
+        assert_eq!(p.count(), 0);
+    }
+
+    #[test]
+    fn tiny_span_does_not_spike_scale_across_threshold() {
+        let mut p = Pinch::with_min_span(24.0);
+        assert_eq!(p.touch(MT_DOWN, 0, 100.0, 100.0), None);
+        assert!(matches!(p.touch(MT_DOWN, 1, 110.0, 100.0), Some(PinchEvent::Start { .. })));
+        // 10 -> 20 (< 24): scale stays 1.0.
+        assert_eq!(
+            p.touch(MT_MOVE, 1, 120.0, 100.0),
+            Some(PinchEvent::Move { cx: 110.0, cy: 100.0, dx: 5.0, dy: 0.0, scale: 1.0, span: 20.0 })
+        );
+        // Crosses threshold 20 -> 30: adopts baseline cleanly with scale 1.0 (no 30/10=3x jump!).
+        assert_eq!(
+            p.touch(MT_MOVE, 1, 130.0, 100.0),
+            Some(PinchEvent::Move { cx: 115.0, cy: 100.0, dx: 5.0, dy: 0.0, scale: 1.0, span: 30.0 })
+        );
+        // Now 30 -> 45: clean 1.5x zoom.
+        assert_eq!(
+            p.touch(MT_MOVE, 1, 145.0, 100.0),
+            Some(PinchEvent::Move { cx: 122.5, cy: 100.0, dx: 7.5, dy: 0.0, scale: 1.5, span: 45.0 })
+        );
     }
 }

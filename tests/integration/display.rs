@@ -50,6 +50,8 @@ pub struct Board {
     pub frame_wanted: bool,
     /// Where a finger is on the glass now.
     pub finger: Option<(i32, i32)>,
+    /// Multi-touch snapshot override when set (None delegates to `self.sample()`).
+    pub mt_sample: Option<server::TouchSample>,
     /// Touch's interrupt ring (the handset's): reports not yet read.
     pub ring: VecDeque<(i32, i32, bool)>,
     pub ring_live: bool,
@@ -111,6 +113,17 @@ impl server::Board for Board {
             None => (0, 0, false),
         })
     }
+    fn sample_multi(&mut self) -> Option<server::TouchSample> {
+        if let Some(s) = self.mt_sample {
+            return Some(s);
+        }
+        let (x, y, down) = self.sample()?;
+        let mut s = server::TouchSample { x, y, down, any_down: down, primary_id: 0, count: usize::from(down), slots: [server::TouchSlot::default(); TOUCH_SLOTS] };
+        if down {
+            s.slots[0] = server::TouchSlot { id: 0, x, y, ev: 2, p: 0, down: true };
+        }
+        Some(s)
+    }
     fn key_window(&mut self) -> &mut [u8] {
         &mut self.window
     }
@@ -158,6 +171,7 @@ pub fn start() {
         layer_buf: 0,
         frame_wanted: false,
         finger: None,
+        mt_sample: None,
         ring: VecDeque::new(),
         ring_live: false,
         window: vec![0; 4096],

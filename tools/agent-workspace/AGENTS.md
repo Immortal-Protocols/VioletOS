@@ -40,7 +40,23 @@ An app gets only its own `/data`, the screen and touch unless it says what else 
 caps: net audio-out
 ```
 
-The words: `net` (the internet: sockets, HTTP, name lookups), `audio-out` (`/dev/violet/audio`, sounds), `mic` (`/dev/violet/mic`), `camera` (`/dev/violet/camera`), `bluetooth` (`/dev/violet/bluetooth`, Bluetooth LE: below). Raw HCI (`hci`) is only for the phone's own apps: an app you build cannot have it. List only what the app uses; an unknown word fails the build. The phone asks the user the first time the app uses `net`, `mic`, `camera` or `bluetooth`; until the user allows it the call fails at once (a permission error, it does not wait), so ask first and wait for the answer (Python: `violet.ask("net")`, True if allowed; Rust: write `consent net` to `/dev/violet/sys` and read `allow`, `deny` or `pending` until it is not `pending`), and handle a no on screen instead of crashing. A new install of the same name is asked again. `./build` adds the manifest to the end of the program it writes.
+The words: `net` (the internet: sockets, HTTP, name lookups), `audio-out` (`/dev/violet/audio`, sounds), `mic` (`/dev/violet/mic`), `camera` (`/dev/violet/camera`), `bluetooth` (`/dev/violet/bluetooth`, Bluetooth LE: below), `llm` (`/dev/violet/agent`: ask the paired Mac's model, below). Raw HCI (`hci`) is only for the phone's own apps: an app you build cannot have it. List only what the app uses; an unknown word fails the build. The phone asks the user the first time the app uses `net`, `mic`, `camera`, `bluetooth` or `llm`; until the user allows it the call fails at once (a permission error, it does not wait), so ask first and wait for the answer (Python: `violet.ask("net")`, True if allowed; Rust: write `consent net` to `/dev/violet/sys` and read `allow`, `deny` or `pending` until it is not `pending`), and handle a no on screen instead of crashing. A new install of the same name is asked again. `./build` adds the manifest to the end of the program it writes.
+
+### The paired Mac's model (`caps: llm`)
+
+An app can ask the model on the paired Mac (the one that builds apps) a question, to read photos or to fill in structured data, such as macronutrients from a meal's description. Ask `violet.ask("llm")` (Rust: `consent llm`) first, show a waiting state (answers take seconds, longer with photos), and handle failure on screen: the phone may be away from the Mac.
+
+```python
+MACROS = {"type": "object", "required": ["kcal", "protein_g", "carbs_g", "fat_g"],
+          "properties": {k: {"type": "number"} for k in ("kcal", "protein_g", "carbs_g", "fat_g")}}
+try:
+    meal = violet.llm("2 eggs and toast with butter", schema=MACROS)   # a dict matching MACROS
+    what = violet.llm("What food is this?", images=[jpeg_bytes])       # text; or (w, h, rgb_bytes)
+except violet.AgentError as e:                                         # e.code: offline, unavailable, denied, busy, ...
+    show(e.message)
+```
+
+Rust: `violet::agent::Ask::new("2 eggs").schema(MACROS_JSON).send()` gives an `Answer` with `text` and `json` (`violet::agent::Json`: `get`, `as_f64`, `as_str`); `.image(violet::agent::Image::Rgb { width, height, data })` adds a camera frame. Keep images small (a few hundred KB at most).
 
 ### Bluetooth LE (`caps: bluetooth`)
 
@@ -59,8 +75,8 @@ Keyboards, mice and the phone's bonds are the system's: an app cannot connect to
 
 When the request needs data shared between phones or people (a feed, a chat, a leaderboard, "post it so my other phone sees it"), the app needs a server. Don't keep such data on the phone and call it shared.
 
-1. Copy `servers/example` to `servers/NAME/` (NAME as for the app). `server.py` is the backend: Python 3, standard library only, an `http.server` on `HOST`:`PORT` from the environment, `GET /health` answering 200, data kept as files under `DATA_DIR` (kept across redeploys; nothing else on its disk is). Change the routes and the stored fields to fit the app; keep it one file. Check it with `python3 -c "import ast; ast.parse(open('servers/NAME/server.py').read())"` (you cannot open sockets here).
-2. Call `deploy_backend` with `name`. It runs on the Mac: it puts the folder on the app's own Chariot agent and returns the public URL, `https://agent-….apps.chariots.sh`, once `/health` answers (a minute or two the first time). If it fails, say so in your reply; don't claim the data is shared.
+1. Write `servers/NAME/worker.mjs` as an ES module exporting a default object with `async fetch(request, env)`. Persist records with `await env.records.call({op: "get", collection, id})` (read its `value`) and `await env.records.call({op: "put", collection, id, value, request_id: crypto.randomUUID()})`. Preserve the app key, collection, IDs and stored data format when revising it. The handler receives public requests and controls visitor access. Check the module with `node --check servers/NAME/worker.mjs`.
+2. Call `deploy_backend` with `name` while the provisioned phone is connected. Use the returned revision and public HTTPS URL. Keep the module for retry if the phone or gateway is unavailable.
 3. Give the phone client `caps: net` in `manifest.txt`. Keep the source reusable across owners. In Rust use `const BASE: &str = env!("VIOLET_APP_BASE_URL");`. In Python use `BASE = "@VIOLET_APP_BASE_URL@"`. Request network consent and handle denial on screen.
 4. For a Rust client use `violet::http::get` or `violet::http::post` and inspect the returned status and body. For a Python client use `violet.https_request("GET", BASE + "/items.txt")` or supply method, URL, body bytes and content type for a POST. It returns (status, body bytes). Catch `OSError` for transport and TLS failures. Update the display when a request fails so the owner can retry.
 5. Run `VIOLET_APP_BASE_URL='<deployed HTTPS route>' ./build NAME` and install the resulting client. Report the backend URL and the phone installation outcome separately. If installing fails after deployment, retry the install using the same backend. Rose can publish the client and server sources together when the owner asks.
@@ -110,9 +126,3 @@ violet.beep(880, 120)                   # a tone; violet.play(pcm) for 48 kHz st
 - Keep big touch targets (at least 120 px tall) and large text (36 px or more), with the header at the top.
 - Be quick: the whole request should take well under a minute. Write the app in one pass, keep it to one file, and don't run anything else (no tests, no `cargo` directly, no searching the web; `get_github_app` is the one way to fetch).
 - Choose sensible defaults instead of asking.
-
-### Shared Chariot trial
-
-When the companion supplies an app ID, server CPU and private release channel, use the assigned workspace and app ID for each edit. Start the backend by copying `servers/rust-example` to `servers/NAME`. Its Rust server receives a listening socket on fd 0 and uses `DATA_DIR` and `DATABASE_PATH`. The other apps in this account can read and write both. Keep schema changes compatible with the previous release.
-
-For a new or changed server, run `./build-server NAME ARCH`, then `./release BINARY --channel CHANNEL` with the binary path printed by the build. Use the acknowledged URL for `VIOLET_APP_BASE_URL=URL ./build NAME`. For client-only changes to an existing app, reuse the working route, build and install the client, and skip the server release. A failed release leaves the current route serving. If the client install fails after a successful release, keep the URL and retry the install. Choose Python for a new trial client unless the user requests Rust. Preserve an existing client’s language.

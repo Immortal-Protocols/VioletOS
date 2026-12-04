@@ -98,6 +98,13 @@ if [[ ! -f "$gate" || -n "$(find platform/sel4/include/watchdog_gate.h tests/int
   rm -f "$gate"
   ar rcs "$gate" "$out/watchdog_gate.o"
 fi
+# Fogona's USB worker priority, as selected by the supervisor at startup.
+usb="$out/libfogonausb.a"
+if [[ ! -f "$usb" || -n "$(find targets/moto-g-play-2024/usb_schedule.h tests/integration/kernel/fogona_usb.c -newer "$usb" -print -quit)" ]]; then
+  cc -O2 -Wall -Wextra -I targets/moto-g-play-2024 -c tests/integration/kernel/fogona_usb.c -o "$out/fogona_usb.o"
+  rm -f "$usb"
+  ar rcs "$usb" "$out/fogona_usb.o"
+fi
 rm -rf "$out/fixtures"
 python3 tools/test_ota_bundle.py --fixtures "$out/fixtures" >/dev/null
 # The supervisor's own update check (verify.rs `ota_verify`, the C entry
@@ -108,7 +115,7 @@ VIOLET_SYSTEM_VERSION=4 VIOLET_PACKAGE_KEYS_RS="$PWD/$out/fixtures/package_keys.
   -L "$out" -l static=packagecrypto  # its own link to BearSSL, so a linker that minds the order (GNU ld) finds it after the rlib
 build() {
   VIOLET_PACKAGE_KEYS_RS="$PWD/$out/fixtures/package_keys.rs" "$RUSTC" --edition=2021 --test -O \
-    "$@" tests/integration/main.rs -L "$out" -l static=packagecrypto -l static=btcrypto -l static=wifitls -l static=watchdoggate --extern violet_verify="$out/libviolet_verify.rlib"
+    "$@" tests/integration/main.rs -L "$out" -l static=packagecrypto -l static=btcrypto -l static=wifitls -l static=watchdoggate -l static=fogonausb --extern violet_verify="$out/libviolet_verify.rlib"
 }
 build -o "$out/integration" &
 small=$!

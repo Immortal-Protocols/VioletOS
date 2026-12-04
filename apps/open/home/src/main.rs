@@ -104,7 +104,6 @@ fn main() {
         let parsed = ui::AgentUi::parse(&ui_val, &line_val, s.shield.linked);
         s.agent = parsed;
     };
-    let boot_at = Instant::now();
     let status = |s: &mut ui::State, art: &mut ui::Art| {
         s.apps = ui::apps(&std::fs::read_to_string("/apps/.home").unwrap_or_default());
         art.prepare(&fonts, &s.apps);
@@ -133,8 +132,8 @@ fn main() {
         };
         let w = violet::wifi::state();
         s.wifi = if w.connected != 0 {
-            ui::WifiStatus::Connected
-        } else if w.busy.is_some() || boot_at.elapsed() < Duration::from_secs(20) {
+            ui::WifiStatus::Connected(violet::wifi::signal_bars(w.rssi))
+        } else if w.busy.is_some() || w.link == "reconnecting" {
             ui::WifiStatus::Loading
         } else {
             ui::WifiStatus::Off
@@ -240,7 +239,7 @@ fn main() {
             Ok(e) if e.kind == TOUCH_MOVE => {
                 if let Some(d) = drag.as_mut() {
                     let dx = e.x - d.start_x;
-                    if !d.moved && dx.abs() >= 12 {
+                    if !d.moved && dx.abs() > 28 {
                         d.moved = true;
                         s.pressed = None;
                     }
@@ -416,7 +415,7 @@ fn main() {
                 s.agent.clone(),
             );
             status(&mut s, &mut art);
-            if wifi != ui::WifiStatus::Connected && s.wifi == ui::WifiStatus::Connected && glance.is_none() {
+            if !matches!(wifi, ui::WifiStatus::Connected(_)) && matches!(s.wifi, ui::WifiStatus::Connected(_)) && glance.is_none() {
                 last_fetch = Instant::now();
                 refresh();
             }
@@ -460,7 +459,7 @@ mod preview {
             notice: None,
             can_lock: true,
             shield: ui::Shield { known: true, on: true, linked: true, warnings: 0 },
-            wifi: ui::WifiStatus::Connected,
+            wifi: ui::WifiStatus::Connected(3),
             battery: 84,
             charging: true,
             listening: true,

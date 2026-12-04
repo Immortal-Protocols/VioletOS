@@ -17,7 +17,6 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
     var onBuild: (Int, String) -> Void = { _, _ in }
     var onBuildUpdate: (Int, String) -> Void = { _, _ in }
     var onBuildCancel: (Int) -> Void = { _ in }
-    var onDashboard: (String) -> Void = { _ in }
     var onFailed: (String) -> Void = { _ in }
     private(set) var ready = false
 
@@ -65,9 +64,19 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
     private let downlinkSpeechThreshold: Float = 0.008 // ~-42 dBFS raw OpenAI Live peak (blocks silence, keeps soft consonants)
     private let downlinkPrebufferBytes = 14400  // 300 ms opening jitter cushion @ 24 kHz s16le
     private let downlinkStreamBytes = 9600      // 200 ms chunks (2 x 4800B OpenAI Live deltas = 5 records/sec, 3x fewer audio_report ACKs)
-    private let downlinkGain: Float = 1.8       // ~+5.1 dB clean speech gain (no static tanh overdrive)
-    private var downlinkEnv: Float = 0          // 24 kHz peak-hold envelope for clean linear limiting
-    private var downlinkHold: Int = 0           // 2 ms hold (48 samples @ 24 kHz) prevents vocal ripple distortion
+    // 3-stage Broadcast Speech Chain @ 24 kHz mono (zero static tanh overdrive):
+    //   Stage 1: 120 Hz 2nd-order Butterworth HPF + subtle +2.2 dB @ 2.8 kHz presence bell (TDF-II)
+    //   Stage 2: True-RMS 4:1 soft-knee vocal compressor (preGain 4.5x / +13.1 dB, -10.3 dBFS target)
+    //   Stage 3: Peak-hold brickwall limiter (0.88 / -1.1 dBFS linear ceiling, 0.94 / -0.5 dBFS C1 catch)
+    private let downlinkPreGain: Float = 4.5        // +13.1 dB nominal vocal lift (noise-floor guarded)
+    private var hpfZ1: Float = 0                    // Stage 1a: 120 Hz Butterworth HPF TDF-II state
+    private var hpfZ2: Float = 0
+    private var eqZ1: Float = 0                     // Stage 1b: +2.2 dB @ 2.8 kHz presence bell state
+    private var eqZ2: Float = 0
+    private var compRms2: Float = 0                 // Stage 2: 15 ms true-RMS energy tracker
+    private var compGainEnv: Float = 1.0            // Stage 2: smoothed 4:1 compressor gain reduction (<= 1.0)
+    private var downlinkEnv: Float = 0              // Stage 3: 24 kHz peak-hold envelope for linear limiting
+    private var downlinkHold: Int = 0               // Stage 3: 2 ms hold (48 samples @ 24 kHz) eliminates ripple
     private var lastPartialSentAt = Date.distantPast
     private var lastStatusSent = ""
     private var lastModelLabel = "Bro"
@@ -152,8 +161,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         downlinkBuffer.removeAll(keepingCapacity: true)
         downlinkPrebuffered = false
         downlinkHangover = 0
-        downlinkEnv = 0
-        downlinkHold = 0
+        resetDownlinkDSP()
         suppressDownlinkUntilNextTurn = false
         suppressedSilentChunks = 0
     }
@@ -256,7 +264,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         let trimmed = assistantBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         assistantBuffer = ""
-        onBus(["kind": "rose_turn", "id": currentReplyId, "text": trimmed, "interrupted": interrupted])
+        onBus(["kind": "assistant_turn", "id": currentReplyId, "text": trimmed, "interrupted": interrupted])
     }
 
     private func flushUplinkChunks() {
@@ -282,27 +290,125 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         return peak
     }
 
-    /// Clean linear speech boost + peak-hold envelope limiter targeting -2.85 dBFS (0.72),
-    /// eliminating static tanh harmonic overdrive and keeping Bro out of µ-law's coarsest bins.
+    private func resetDownlinkDSP() {
+        hpfZ1 = 0
+        hpfZ2 = 0
+        eqZ1 = 0
+        eqZ2 = 0
+        compRms2 = 0
+        compGainEnv = 1.0
+        downlinkEnv = 0
+        downlinkHold = 0
+    }
+
+    /// Clean 3-stage Broadcast Speech Chain @ 24 kHz mono (zero static tanh overdrive):
+    /// 1) 120 Hz 2nd-order Butterworth HPF + subtle +2.2 dB @ 2.8 kHz presence bell (TDF-II)
+    /// 2) True-RMS 4:1 soft-knee vocal compressor (+13.1 dB nominal lift, noise-floor guarded < 0.008)
+    /// 3) Peak-hold envelope brickwall limiter targeting -1.1 dBFS (0.88) with C1 catch at -0.5 dBFS (0.94).
     private func boostDownlinkPCM(_ pcm24k: Data) -> Data {
         let count = pcm24k.count / 2
         var out = Data(count: count * 2)
-        let g = downlinkGain
-        let ceilLevel: Float = 0.72
-        let hardCeil: Float = 0.80
+
+        // Stage 1a: 120 Hz 2nd-order Butterworth HPF @ 24 kHz (Q = 1/sqrt(2), TDF-II)
+        let hpfB0: Float =  0.9780305
+        let hpfB1: Float = -1.9560610
+        let hpfB2: Float =  0.9780305
+        let hpfA1: Float = -1.9555782
+        let hpfA2: Float =  0.9565437
+
+        // Stage 1b: Subtle +2.2 dB presence bell @ 2.8 kHz (Q = 0.7 @ 24 kHz, TDF-II)
+        let eqB0: Float =  1.0854137
+        let eqB1: Float = -1.0458744
+        let eqB2: Float =  0.3219491
+        let eqA1: Float = -1.0458744
+        let eqA2: Float =  0.4073628
+
+        // Stage 2: True-RMS 4:1 soft-knee vocal compressor + noise-floor guard
+        let preGain = downlinkPreGain        // 4.5x (+13.1 dB) nominal speech lift
+        let compThreshDb: Float = -10.3      // ~0.305 linear target loudness
+        let compKneeDb: Float = 4.0          // +/-2 dB smooth C1 soft knee
+        let compHalfKnee: Float = 2.0
+        let compSlope: Float = 0.75          // 4:1 ratio (1 - 1/4)
+        let rmsCoeff: Float = 0.002774       // ~15 ms symmetric true-RMS window @ 24 kHz
+        let compAtk: Float = 0.003466        // ~12 ms gain-reduction attack @ 24 kHz
+        let compRel: Float = 0.0002976       // ~140 ms smooth gain release @ 24 kHz
+        let noiseLow: Float = 0.002          // -54 dBFS: 1.0x (zero noise pumping)
+        let noiseHigh: Float = 0.008         // -42 dBFS: full preGain
+
+        // Stage 3: Peak-hold brickwall limiter
+        let ceilLevel: Float = 0.88          // -1.1 dBFS linear limiter ceiling
+        let hardCeil: Float = 0.94           // -0.5 dBFS C1 soft safety catch
         let head = hardCeil - ceilLevel
+
+        var z1 = hpfZ1
+        var z2 = hpfZ2
+        var ez1 = eqZ1
+        var ez2 = eqZ2
+        var rms2 = compRms2
+        var cGain = compGainEnv
         var env = downlinkEnv
         var hold = downlinkHold
+
         pcm24k.withUnsafeBytes { raw in
             out.withUnsafeMutableBytes { dst in
                 let s = raw.bindMemory(to: Int16.self)
                 let d = dst.bindMemory(to: Int16.self)
                 for i in 0..<count {
-                    var x = (Float(Int16(littleEndian: s[i])) / 32768.0) * g
+                    var x = Float(Int16(littleEndian: s[i])) / 32768.0
+
+                    // Stage 1a: 120 Hz Butterworth HPF (strips sub-120 Hz plosive breath thumps)
+                    let hp = hpfB0 * x + z1
+                    z1 = hpfB1 * x - hpfA1 * hp + z2
+                    z2 = hpfB2 * x - hpfA2 * hp
+                    x = hp
+
+                    // Stage 1b: Gentle +2.2 dB vocal presence bell @ 2.8 kHz
+                    let eq = eqB0 * x + ez1
+                    ez1 = eqB1 * x - eqA1 * eq + ez2
+                    ez2 = eqB2 * x - eqA2 * eq
+                    x = eq
+
+                    // Stage 2: True-RMS 4:1 soft-knee compressor + noise-floor guarded makeup
+                    let sq = x * x
+                    rms2 += (sq - rms2) * rmsCoeff
+                    let rmsRaw = sqrtf(max(rms2, 0))
+
+                    let effectivePreGain: Float
+                    if rmsRaw <= noiseLow {
+                        effectivePreGain = 1.0
+                    } else if rmsRaw < noiseHigh {
+                        let t = (rmsRaw - noiseLow) / (noiseHigh - noiseLow)
+                        let smooth = t * t * (3.0 - 2.0 * t)
+                        effectivePreGain = 1.0 + (preGain - 1.0) * smooth
+                    } else {
+                        effectivePreGain = preGain
+                    }
+
+                    let rmsPre = rmsRaw * effectivePreGain
+                    var targetComp: Float = 1.0
+                    if rmsPre > 1e-6 {
+                        let levelDb = 20.0 * log10f(rmsPre)
+                        let over = levelDb - compThreshDb
+                        if over > -compHalfKnee {
+                            let grDb: Float
+                            if over < compHalfKnee {
+                                let u = over + compHalfKnee
+                                grDb = -compSlope * (u * u) / (2.0 * compKneeDb)
+                            } else {
+                                grDb = -compSlope * over
+                            }
+                            targetComp = powf(10.0, grDb / 20.0)
+                        }
+                    }
+                    let cCoeff = targetComp < cGain ? compAtk : compRel
+                    cGain += (targetComp - cGain) * cCoeff
+                    x *= effectivePreGain * cGain
+
+                    // Stage 3: Peak-hold envelope brickwall limiter (pure linear gain, zero ripple)
                     let mag = abs(x)
                     if mag >= env {
                         env += (mag - env) * 0.25   // ~0.17 ms fast attack @ 24 kHz
-                        hold = 48                    // 2.0 ms peak-hold eliminates ripple
+                        hold = 48                    // 2.0 ms peak-hold eliminates vocal ripple
                     } else if hold > 0 {
                         hold -= 1
                     } else {
@@ -318,10 +424,18 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
                         let shaped = ceilLevel + (head * over) / (over + head)
                         x = x < 0 ? -shaped : shaped
                     }
+                    if !x.isFinite { x = 0 }
                     d[i] = Int16(max(-32700, min(32700, x * 32767.0))).littleEndian
                 }
             }
         }
+
+        hpfZ1 = z1
+        hpfZ2 = z2
+        eqZ1 = ez1
+        eqZ2 = ez2
+        compRms2 = rms2
+        compGainEnv = cGain
         downlinkEnv = env
         downlinkHold = hold
         return out
@@ -342,8 +456,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
             onPCM(segment, tail)
         }
         downlinkPrebuffered = false
-        downlinkEnv = 0
-        downlinkHold = 0
+        resetDownlinkDSP()
         if speaking {
             speaking = false
             emitStatus("listening")
@@ -393,7 +506,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
             speakerReleaseWork?.cancel()
             speakerReleaseWork = nil
             speaking = true
-            onBus(["kind": "rose_audio_start"])
+            onBus(["kind": "assistant_audio_start"])
         }
 
         downlinkBuffer.append(boostDownlinkPCM(pcm24k))
@@ -465,6 +578,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
                     downlinkBuffer.removeAll(keepingCapacity: true)
                     downlinkPrebuffered = false
                     downlinkHangover = 0
+                    resetDownlinkDSP()
                     speaking = false
                     segment &+= 1
                     flushAssistantTurnIfNeeded(interrupted: true)
@@ -494,7 +608,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
             let now = Date()
             if now.timeIntervalSince(lastPartialSentAt) >= 0.25 {
                 lastPartialSentAt = now
-                onBus(["kind": "rose_partial", "id": currentReplyId, "text": assistantBuffer])
+                onBus(["kind": "assistant_partial", "id": currentReplyId, "text": assistantBuffer])
             }
 
         case "watch.progress":
@@ -657,8 +771,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         downlinkBuffer.removeAll(keepingCapacity: true)
         downlinkPrebuffered = false
         downlinkHangover = 0
-        downlinkEnv = 0
-        downlinkHold = 0
+        resetDownlinkDSP()
         suppressDownlinkUntilNextTurn = true
         suppressedSilentChunks = 0
         speaking = false

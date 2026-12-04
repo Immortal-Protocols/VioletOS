@@ -248,3 +248,33 @@ func tier0Rule(app: String, _ w: TelemetryWindow) -> String? {
     }
     return nil
 }
+
+/// Per-app benign history: up to 16 Matryoshka 256-d vectors per (app, binary).
+final class AppNoveltyIndex {
+    private var prototypes: [String: [[Float]]] = [:]
+    private let maxPrototypesPerApp = 16
+
+    func minCosineDistance(key: String, embedding: [Float]) -> Float {
+        guard let bank = prototypes[key], !bank.isEmpty else { return ShieldSchema.noHistory }
+        let q = Array(embedding.prefix(256))
+        return bank.map { Self.cosineDistance(q, $0) }.min() ?? ShieldSchema.noHistory
+    }
+
+    func recordBenign(key: String, embedding: [Float]) {
+        var bank = prototypes[key] ?? []
+        if bank.count >= maxPrototypesPerApp { bank.removeFirst() }
+        bank.append(Array(embedding.prefix(256)))
+        prototypes[key] = bank
+    }
+
+    func count(_ key: String) -> Int { prototypes[key]?.count ?? 0 }
+
+    static func cosineDistance(_ a: [Float], _ b: [Float]) -> Float {
+        let n = min(a.count, b.count)
+        guard n > 0 else { return 1 }
+        var dot: Float = 0, na: Float = 0, nb: Float = 0
+        for i in 0..<n { dot += a[i] * b[i]; na += a[i] * a[i]; nb += b[i] * b[i] }
+        let d = sqrt(na) * sqrt(nb)
+        return d > 0 ? max(0, 1 - dot / d) : 1
+    }
+}

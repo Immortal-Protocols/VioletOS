@@ -123,10 +123,10 @@ test-agent:
 	VIOLET_AGENT_RELAY=http://violet-relay.test VIOLET_AGENT_STUN=violet-relay.test:3478 VIOLET_OPEN_NO_PYTHON=1 $(MAKE) qemu32-image
 	$(PYTHON) targets/qemu/test_agent.py
 
-# Rose as the agent, end to end (needs Codex signed in and companion/mac/violet_rose/setup.sh).
-test-rose:
+# Violet voice server end to end (needs Codex signed in and companion/mac/voice/setup.sh).
+test-voice:
 	VIOLET_AGENT_RELAY=http://violet-relay.test VIOLET_AGENT_STUN=violet-relay.test:3478 VIOLET_OPEN_NO_PYTHON=1 $(MAKE) qemu32-image
-	$(PYTHON) targets/qemu/test_rose.py
+	$(PYTHON) targets/qemu/test_voice.py
 
 # Uses the downloaded Mac app and its installed models. Runs locally only.
 LOCOMO_APP ?= /Applications/Locomo Music.app
@@ -256,8 +256,23 @@ test-unit:
 	HOST_RUSTC="$(HOST_RUSTC)" targets/qemu/test_shield_host.sh
 	HOST_RUSTC="$(HOST_RUSTC)" tools/shield-trainer/test_shield_data.sh
 	companion/mac/Tests/shield_host.sh
-	python3 companion/mac/violet_rose/test_share.py
-	python3 companion/mac/violet_rose/test_companion_accounts.py
+ifeq ($(shell uname -s),Darwin)
+	@mkdir -p build/tests/companion-store
+	swiftc $(addprefix companion/mac/VioletAgent/,Secure.swift Store.swift PhoneApps.swift) companion/mac/Tests/MultiPhoneStoreHost.swift -o build/tests/companion-store/host
+	build/tests/companion-store/host
+	swiftc $(addprefix companion/mac/VioletAgent/,Secure.swift Store.swift PhoneLink.swift Direct.swift Relay.swift) companion/mac/Tests/MultiPhoneRoutingHost.swift -o build/tests/companion-store/routing
+	build/tests/companion-store/routing
+	@mkdir -p build/tests/companion-publisher
+	swiftc companion/mac/VioletAgent/HostJobQueue.swift companion/mac/VioletAgent/Publisher.swift companion/mac/Tests/PublisherHost.swift -o build/tests/companion-publisher/host
+	build/tests/companion-publisher/host
+	@mkdir -p build/tests/companion-app-model
+	swiftc $(addprefix companion/mac/VioletAgent/,AppModel.swift AppModelCodex.swift Codex.swift CodexLogin.swift) $(addprefix companion/mac/Tests/,AppModelHost.swift AppModelCodexHost.swift) -o build/tests/companion-app-model/host
+	build/tests/companion-app-model/host
+endif
+	python3 companion/mac/scripts/test_share.py
+	python3 companion/mac/scripts/test_companion_accounts.py
+	python3 companion/mac/voice/violet_voice/tests/test_local_inkling.py
+	python3 companion/mac/voice/violet_voice/tests/test_model_daemon.py
 	python3 tools/test_chariot_app.py
 	python3 tools/chariot-host/test_host.py
 	HOST_RUSTC="$(HOST_RUSTC)" tools/shield-trainer/test_pairing.sh
@@ -297,6 +312,7 @@ test-unit:
 	python3 tools/test_manifests.py
 	$(MAKE) test-verify
 	cd apps && RUSTC="$(abspath $(HOST_RUSTC))" "$(abspath $(HOST_CARGO))" test --release --locked --lib --bins -p violet -p home -p settings -p bitchat --target-dir ../build/host-tests
+	cd apps && RUSTC="$(abspath $(HOST_RUSTC))" "$(abspath $(HOST_CARGO))" test --release --locked --no-default-features --lib -p violet --target-dir ../build/host-tests -- wifi::tests::pmk_matches_ieee_test_vector
 
 # Storage on the host, longer than CI's run (local, about a minute): more
 # power-cut images per cut point and more random operations against the model.

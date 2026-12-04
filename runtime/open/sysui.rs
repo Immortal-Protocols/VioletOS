@@ -32,6 +32,7 @@ impl Cap {
     pub const HCI: Cap = Cap(CAP_HCI);
     pub const BLUETOOTH: Cap = Cap(CAP_BLUETOOTH);
     pub const JIT: Cap = Cap(CAP_JIT);
+    pub const LLM: Cap = Cap(CAP_LLM);
     /// What the prompt says the app wants to do.
     pub fn words(self) -> Option<&'static str> {
         cap_words(self.0)
@@ -44,6 +45,7 @@ impl Cap {
             "camera" => Cap::CAMERA,
             "bluetooth" => Cap::BLUETOOTH,
             "jit" => Cap::JIT,
+            "llm" => Cap::LLM,
             "hci" => Cap::HCI,
             _ => return None,
         })

@@ -88,10 +88,13 @@ pub enum Cap {
     /// /dev/violet/bio: in-TrustZone fingerprint enrollment, identification,
     /// and template management. Privileged: the boot image's apps only.
     Biometrics = 11,
+    /// /dev/violet/agent: ask the paired Agent's model (the Mac's build
+    /// model) to answer a prompt, read an image or fill in structured data.
+    Llm = 12,
 }
 
 /// Each capability and its word in a manifest.
-pub const CAPS: [(Cap, &str); 11] = [
+pub const CAPS: [(Cap, &str); 12] = [
     (Cap::Net, "net"),
     (Cap::AudioOut, "audio-out"),
     (Cap::Mic, "mic"),
@@ -103,6 +106,7 @@ pub const CAPS: [(Cap, &str); 11] = [
     (Cap::InstallApps, "install-apps"),
     (Cap::Jit, "jit"),
     (Cap::Biometrics, "biometrics"),
+    (Cap::Llm, "llm"),
 ];
 
 impl Cap {
@@ -133,7 +137,8 @@ pub const CONSENT: u16 = 1 << Cap::InstallApps as u8
     | 1 << Cap::Mic as u8
     | 1 << Cap::Camera as u8
     | 1 << Cap::Bluetooth as u8
-    | 1 << Cap::Jit as u8;
+    | 1 << Cap::Jit as u8
+    | 1 << Cap::Llm as u8;
 
 /// Where the running program's bytes came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

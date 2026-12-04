@@ -145,6 +145,8 @@ struct FgAudioLink {
     unsigned seen_ch_name1[8];
 };
 
+_Static_assert(512 + sizeof(struct FgAudioLink) <= FG_WIFI_TOTALS_OFFSET, "audio link overlaps Wi-Fi totals");
+
 #define FG_ACCEL_MAGIC 0x43434156u
 struct FgAccelSample {
     volatile uint32_t magic;

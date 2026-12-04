@@ -17,8 +17,10 @@ struct PhoneAppsView: View {
         selectedApp != nil || mirrorPhoneOnly
     }
 
+    private var iconDirectory: URL { model.support.appendingPathComponent("app-icons", isDirectory: true) }
+
     private var sections: [(category: AppShelfCategory, apps: [PhoneApp])] {
-        PhoneAppCatalog.sections(for: model.phoneApps, search: search)
+        PhoneAppCatalog.sections(for: model.phoneApps, iconDirectory: iconDirectory, search: search)
     }
 
     var body: some View {
@@ -309,7 +311,7 @@ struct PhoneAppsView: View {
         } label: {
             VStack(spacing: 6) {
                 ZStack(alignment: .topTrailing) {
-                    VioletAppIconView(app: app, size: 68, pressed: pressedApp == app.name)
+                    VioletAppIconView(app: app, iconDirectory: iconDirectory, size: 68, pressed: pressedApp == app.name)
                         .overlay(
                             RoundedRectangle(cornerRadius: 16, style: .continuous)
                                 .stroke(isSelected ? VioletPalette.cobalt : .clear, lineWidth: 2.5)
@@ -403,7 +405,7 @@ struct PhoneAppsView: View {
                 .buttonStyle(VioletEditorialButtonStyle(variant: .secondary, compact: true))
 
                 if let app {
-                    VioletAppIconView(app: app, size: 28)
+                    VioletAppIconView(app: app, iconDirectory: iconDirectory, size: 28)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(PhoneAppCatalog.displayLabel(for: app))
                             .font(.headline)
@@ -633,7 +635,7 @@ struct PhoneAppsView: View {
             return handleRunnerSysCommand(cmd, model: model)
         }
         let locomoURLs = model.locomoApp != nil ? LocomoServer.shared.urls : []
-        let locomoToken = model.locomoApp != nil ? LocomoServer.shared.token : ""
+        let locomoToken = model.locomoApp != nil ? model.locomoToken : ""
         runner.launch(
             app,
             source: source,

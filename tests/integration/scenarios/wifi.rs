@@ -639,6 +639,56 @@ fn hexs(b: &[u8]) -> String {
 }
 
 #[test]
+fn settings_leave_supersedes_a_busy_auto_check_without_starting_its_scan() {
+    let blocked = Rc::new(std::cell::Cell::new(true));
+    let busy = blocked.clone();
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let trace = calls.clone();
+    let mut reply = Message::result(0);
+    kernel::ipc::serve(kernel::sys::SLOT_RUNTIME, move |m| {
+        if m.op == POLL {
+            return if busy.get() { Message::error(BUSY) } else { reply };
+        }
+        trace.borrow_mut().push((m.op, m.key, m.value));
+        reply = Message::result(0);
+        Message::result(1)
+    });
+    let mut fs = Fs::new(&[]);
+    *fs.writable(crate::open::wifi::SAVED, true, true, 0).unwrap() = b"41 open\n".to_vec();
+    let mut wifi = Wifi::default();
+    run_for(&mut wifi, &fs, 9);
+    assert_eq!(&*calls.borrow(), &[(GET, PROFILE, 0)]);
+    assert_eq!(wifi.command(true, &mut "leave".split_whitespace()), "ok\n");
+    assert!(wifi.command(true, &mut "state".split_whitespace()).contains("state=leaving"));
+    blocked.set(false);
+    run_for(&mut wifi, &fs, 35);
+    assert_eq!(&*calls.borrow(), &[(GET, PROFILE, 0), (EXECUTE, WIFI_SECRET, 0), (EXECUTE, PROFILE, 0)]);
+}
+
+#[test]
+fn failed_direct_switch_reports_the_error_while_the_old_link_is_active() {
+    let mut wifi = Wifi::default();
+    let commands = Rc::new(RefCell::new(Vec::new()));
+    let trace = commands.clone();
+    serve_through_runtime(move |m| {
+        if m.op == EXECUTE { trace.borrow_mut().push((m.key, m.value)); }
+        match (m.op, m.key) {
+            (GET, PROFILE) => Message::result(1).with_arg(PROFILE_SWITCH | 1),
+            (EXECUTE, PROFILE) => {
+                let mut r = Message::error(OFFLINE);
+                r.value = JOIN_AUTH;
+                r
+            }
+            _ => Message::result(0),
+        }
+    });
+    assert_eq!(wifi.command(true, &mut "join 2".split_whitespace()), "ok\n");
+    let state = wifi.command(true, &mut "state".split_whitespace());
+    assert!(state.contains("connected=1 ") && state.contains("last=join result=failed reason=52"));
+    assert_eq!(&*commands.borrow(), &[(WIFI_SECRET, 0), (PROFILE, 2)]);
+}
+
+#[test]
 fn settings_hands_radio_the_credential_in_pieces_before_the_join() {
     let radio = fake_radio(vec![(7, b"Office", SCAN_EAP)]);
     let mut wifi = Wifi::default();
