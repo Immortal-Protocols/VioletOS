@@ -179,9 +179,23 @@ const CLOSE_BOTTOM: tokens::Spring = tokens::Spring { response: 0.55, damping_ra
 const BACK_CENTRE: tokens::Spring = tokens::Spring { response: 0.30, damping_ratio: 1.1, stiffness: 0.0, damping: 0.0 };
 const BACK_EDGE: f32 = 0.34;
 /// How fast the tile gives way as the app lands in it, and comes back (1/s): a critically
-/// damped spring struck by the landing, at its deepest after 1/LAND_OMEGA s (45 ms), within a
-/// third of a pixel of a tile 330 high after 250 ms. Home draws it (apps/open/home/src/land.rs).
-pub const LAND_OMEGA: f32 = 22.0;
+/// damped spring struck by the landing, at its deepest after 1/omega s. The softest landing
+/// gives way on LAND_OMEGA (deepest after 25 ms), and every bit harder a little faster
+/// (LAND_OMEGA_RATE for each of its size a second the app was shrinking), up to
+/// LAND_OMEGA_MOST (12.5 ms): the tile takes the hit on the frame it comes, the harder the
+/// sooner (the owner, 4 December: the bounce "feels delayed, not coming from the force of
+/// swiping it up"; it was deepest 45 ms after the landing whatever the throw, and Home began
+/// it a frame or two late). Home draws it (apps/open/home/src/land.rs).
+pub const LAND_OMEGA: f32 = 40.0;
+pub const LAND_OMEGA_RATE: f32 = 15.0;
+pub const LAND_OMEGA_MOST: f32 = 80.0;
+/// A finger letting go at this speed (device px a second) lands the app as hard as one
+/// shrinking by its whole size a second: a flick (3000 and up) gives way the most and the
+/// soonest, a slow drag let go (300) about the least.
+const THROWN_PX: f32 = 1000.0;
+/// What the depth was reckoned on before (1/s): a spring this slow struck at the app's rate
+/// reaches `nudge_for`; the depths are as they were.
+const NUDGE_OMEGA: f32 = 22.0;
 /// The least and the most the tile gives way (a part of its size): a few percent, as an icon
 /// on the iPhone is nudged when its app lands in it.
 const NUDGE_LEAST: f32 = 0.012;
@@ -191,6 +205,25 @@ const ONE_TILE_ROW: i32 = (((tokens::device::HANDSET.width - 2.0 * layout::MARGI
     / layout::COLS_COMPACT
     - layout::SEAM)
     * tokens::device::HANDSET.scale) as i32;
+
+/// How far the tile gives way for a landing at `rate` (a part of its size a second): what a
+/// critically damped spring of NUDGE_OMEGA struck at that rate reaches, a hint to a few percent.
+pub fn nudge_for(rate: f32) -> f32 {
+    (rate / (NUDGE_OMEGA * core::f32::consts::E)).clamp(NUDGE_LEAST, NUDGE_MOST)
+}
+
+/// The spring (1/s) the tile gives way on for a landing at `rate`: the harder, the sooner.
+pub fn omega_for(rate: f32) -> f32 {
+    (LAND_OMEGA + LAND_OMEGA_RATE * rate).min(LAND_OMEGA_MOST)
+}
+
+/// The landing as Home is told it (the lifecycle event's `code`): the depth in ten-thousandths
+/// in the low nine bits, the spring in 1/s above them (apps/open/home/src/land.rs `unpack`).
+pub fn landing_code(rate: f32) -> u16 {
+    let depth = ((nudge_for(rate) * 10_000.0) as u16).min(511);
+    let omega = (omega_for(rate) as u16).min(127);
+    omega << 9 | depth
+}
 
 fn round(n: f32) -> i32 {
     (n + if n < 0.0 { -0.5 } else { 0.5 }) as i32
@@ -905,6 +938,10 @@ pub struct Motion {
     /// How fast the window was shrinking into its tile as it landed (a part of its size a
     /// second; 0 until it has).
     landing: f32,
+    /// How hard the hand threw it home, as the same rate: the finger's speed when it let go,
+    /// in THROWN_PX a second (wherever its tile is). A window at its smallest when the finger lets go creeps the last
+    /// two percent into its tile, and the throw would be lost there; the tile takes this.
+    thrown: f32,
     /// The app has not drawn its first frame: only the face is drawn (`surface`).
     face_only: bool,
     /// The app's first frame came after the face had grown past FACE_ONLY: the face fades from
@@ -940,6 +977,7 @@ impl Motion {
             released: false,
             at_home: false,
             landing: 0.0,
+            thrown: 0.0,
             face_only: false,
             reveal: None,
             under: None,
@@ -991,6 +1029,7 @@ impl Motion {
             // and the first step after the turn would jump)
             self.stepped = now;
             self.landing = 0.0;
+        self.thrown = 0.0;
             self.dirty = true;
             return;
         }
@@ -1283,6 +1322,7 @@ impl Motion {
             self.released = false;
             self.reveal = None;
             self.landing = 0.0;
+        self.thrown = 0.0;
             self.dirty = true;
             self.stepped = now.max(self.stepped);
             return;
@@ -1313,6 +1353,7 @@ impl Motion {
         self.released = false;
         self.reveal = None;
         self.landing = 0.0;
+        self.thrown = 0.0;
         self.dirty = true;
         self.stepped = now.max(self.stepped);
     }
@@ -1371,6 +1412,8 @@ impl Motion {
         self.goal = if d.home { 0.0 } else { 1.0 };
         self.released = true;
         self.landing = 0.0;
+        // (up is below 0)
+        self.thrown = if d.home && speed < 0.0 { -speed / THROWN_PX } else { 0.0 };
         self.elapsed = 0.0;
         self.stepped = now;
         self.dirty = true;
@@ -1423,6 +1466,7 @@ impl Motion {
         self.elapsed = 0.0;
         self.stepped = now;
         self.landing = 0.0;
+        self.thrown = 0.0;
         self.dirty = true;
     }
 
@@ -1441,7 +1485,59 @@ impl Motion {
     /// damped spring (`LAND_OMEGA`): struck at the app's rate r (1/s), it is deepest at
     /// r / (LAND_OMEGA e). Kept between a hint and a few percent.
     pub fn nudge(&self) -> f32 {
-        (self.landing / (LAND_OMEGA * core::f32::consts::E)).clamp(NUDGE_LEAST, NUDGE_MOST)
+        nudge_for(self.hit())
+    }
+
+    /// How hard it lands: as it came in, or as it was thrown, the harder.
+    fn hit(&self) -> f32 {
+        self.landing.max(self.thrown)
+    }
+
+    /// The landing as Home is told it (`landing_code`).
+    pub fn landed_code(&self) -> u16 {
+        landing_code(self.hit())
+    }
+
+    /// How fast the tile gives way (1/s): the one at which it starts at the app's own rate,
+    /// for the depth `nudge` (LAND_OMEGA to LAND_OMEGA_MOST).
+    pub fn landing_omega(&self) -> f32 {
+        omega_for(self.hit())
+    }
+
+    /// The landing to come, the moment a window on its path is let go toward its tile: in how
+    /// many seconds from its last step it reaches the tile, and how fast it is shrinking then
+    /// (a part of its size a second). Home is told then, so its tile gives way on the frame
+    /// the window arrives (not a frame or two after Home hears of it). None while a finger
+    /// holds it, on its way back, or on round four's flight.
+    pub fn landing_ahead(&self) -> Option<(f32, f32)> {
+        if !matches!(self.mode, Mode::Path) || self.goal != 0.0 || self.has_contact() || self.landing > 0.0 {
+            return None;
+        }
+        let spring = self.spring();
+        let d = self.initial - self.goal;
+        if d <= 0.0 {
+            return None;
+        }
+        let mut t = self.elapsed;
+        while t < self.elapsed + 1.5 {
+            t += 0.0005;
+            let (position, velocity) = spring_at(&spring, d, self.initial_velocity, t);
+            if position <= 0.0 {
+                return Some((t - self.elapsed, self.rate_at_tile(velocity).max(self.thrown)));
+            }
+            if position.abs() < PRECISION && velocity.abs() < PRECISION * 20.0 {
+                return Some((t - self.elapsed, self.rate_at_tile(velocity).max(self.thrown)));
+            }
+        }
+        None
+    }
+
+    /// The app's shrinking as it lands, a part of its size a second, for a speed of `v` along
+    /// its path.
+    fn rate_at_tile(&self, v: f32) -> f32 {
+        let (w, h) = self.tile.size_at(0.0);
+        let (w1, h1) = self.tile.size_at(0.01);
+        (v.abs() * ((w1 - w) / w).max((h1 - h) / h) / 0.01).max(1e-3)
     }
 
     /// What is drawn now; `corner`: the tile's own corner (device px).
@@ -1472,17 +1568,20 @@ impl Motion {
         let dim = if on_path { 0.0 } else { a * (DIM * card.s.min(1.0)).max(DIM_LEAST) };
         let keep = 32 - round(dim * 32.0).clamp(0, 32) as u32;
         let away = rect != tile && !on_path;
-        // (a swipe's card only: an opening's grows out of the face, and the app it shows is
-        // still drawing its first frames)
+        // (round four's card only: an opening grows out of the face, and the app it shows is
+        // still drawing its first frames; the morning's window is sampled between pixels from
+        // the app's own frame, motion_draw SMOOTH_BELOW: making the half frame during its
+        // flight took a frame from it on the phone, a 26 ms gap after a flick into a half tile)
         let swiped = !on_path;
+        let s = card.s;
         Look {
             rect,
             corner: rounded,
             cover,
             keep,
             hole: (self.at_home && self.ground.is_some() && away).then_some(tile),
-            small: swiped && card.s < SMALL,
-            small_soon: swiped && card.s < SMALL_SOON,
+            small: swiped && s < SMALL,
+            small_soon: swiped && s < SMALL_SOON,
         }
     }
 
@@ -1527,9 +1626,7 @@ impl Motion {
         let done = crossed || settled;
         if done && self.goal == 0.0 {
             // the app's shrinking as it lands, a part of its size a second
-            let (w, h) = self.tile.size_at(0.0);
-            let (w1, h1) = self.tile.size_at(0.01);
-            self.landing = (velocity.abs() * ((w1 - w) / w).max((h1 - h) / h) / 0.01).max(1e-3);
+            self.landing = self.rate_at_tile(velocity);
         }
         let p = if done { self.goal } else { self.goal + position };
         self.dirty |= self.p != p;
@@ -2490,7 +2587,8 @@ mod tests {
     #[cfg(not(swipe_card))]
     #[test]
     fn under_the_window_home_stays_lit_and_its_tile_in_place() {
-        // the morning's window: no dimming, no hole, never sampled small, the tile's face coming in
+        // the morning's window: no dimming, no hole, the tile's face coming in; sampled from
+        // the app's own frame (between pixels once small, motion_draw), never the half frame
         let tile = TILES[1];
         let mut m = Motion::opened(1, tile, 0);
         m.ground = Some(0xffe0_dfd8);
@@ -2561,6 +2659,43 @@ mod tests {
             last_step = y - was;
             was = y;
         }
+    }
+    /// Home is told of the landing as the window is let go: the time told is the frame it
+    /// lands on (within that frame), and how hard is what it lands with; a hard flick gives
+    /// way faster than a slow drag (the owner, 4 December: the bounce felt delayed).
+    #[cfg(not(swipe_card))]
+    #[test]
+    fn the_landing_is_known_as_the_window_is_let_go() {
+        let mut codes = Vec::new();
+        for (steps, dy, dt) in [(4, 60, 12_000_000u64), (12, 40, 30_000_000)] {
+            let tile = TILES[2];
+            let mut m = Motion::opened(1, tile, 0);
+            let at = swipe(&mut m, steps, dy, dt);
+            let first = at + 16_666_667;
+            m.advance(first);
+            let (ahead, rate) = m.landing_ahead().expect("on its way to its tile");
+            let lands = first + (ahead * 1e9) as u64;
+            let mut k = 1u64;
+            while !m.advance(first + k * 16_666_667) {
+                k += 1;
+                assert!(k < 200);
+            }
+            let landed_at = first + k * 16_666_667;
+            assert!(m.landed() && landed_at >= lands && landed_at < lands + 16_666_667, "told {lands}, landed {landed_at}");
+            assert!((m.hit() - rate).abs() <= rate * 0.5, "{} against {rate}", m.hit());
+            assert!(m.landing_ahead().is_none(), "landed: nothing to come");
+            codes.push(landing_code(rate));
+        }
+        let omega = |c: u16| c >> 9;
+        assert!(omega(codes[0]) > omega(codes[1]), "{codes:?}");
+        assert!((LAND_OMEGA as u16..=LAND_OMEGA_MOST as u16).contains(&omega(codes[0])));
+        // caught again: no landing to come
+        let mut m = Motion::opened(1, TILES[2], 0);
+        let at = swipe(&mut m, 12, 40, 30_000_000);
+        m.advance(at + 16_666_667);
+        assert!(m.landing_ahead().is_some());
+        m.grab(360, 900, at + 20_000_000);
+        assert!(m.landing_ahead().is_none());
     }
     #[cfg(not(swipe_card))]
     #[test]

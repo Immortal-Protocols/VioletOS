@@ -6,8 +6,12 @@
 //! The runtime knows where the tile is from Home's own list (`publish`): every tile and where
 //! it stands, written whenever something comes in front of Home, so the app goes back to the
 //! tile as Home shows it now (scrolled, resized in edit mode, a row or a tile), whichever way
-//! the app was opened. The frame it lands, the runtime tells Home (a lifecycle event,
-//! `LANDED`): x and y the tile's middle, `code` how far it gives way in ten-thousandths.
+//! the app was opened. The moment the app is let go toward its tile, the runtime tells Home
+//! (a lifecycle event, `LANDED`) when it will arrive (the event's stamp, ahead) and how hard:
+//! x and y the tile's middle, `code` how far it gives way in ten-thousandths (low nine bits)
+//! and how fast, its spring in 1/s (above them; `unpack`). Home has the tile ready and gives
+//! way from the frame the app arrives, at the speed it came in with. Caught again, the landing
+//! is taken back (`code` 0). (A close Home could not be told of ahead is told on its frame.)
 //!
 //! What it costs: the tile is drawn once on its own (glide.rs `draw_alone`); each frame its
 //! pixels are set smaller about its middle within its own box, nothing else of Home is drawn.
@@ -22,12 +26,14 @@ pub const LANDED: i32 = 6;
 /// Where the runtime reads Home's tiles (runtime/open/device.rs `HOME_TILES`; Home's manifest
 /// lets it write there).
 pub const TILES: &str = "/tmp/.home-tiles";
-/// How fast the tile gives way and comes back (1/s), the runtime's `LAND_OMEGA`: a critically
-/// damped spring struck by the landing, at its deepest after 45 ms, no swing past its size.
+/// How fast the tile gives way and comes back (1/s) when the runtime does not say, its
+/// `LAND_OMEGA`: a critically damped spring struck by the landing, at its deepest after 1/ω
+/// (45 ms here; the runtime's are 25 ms to 12.5 ms, the harder the throw the sooner), no swing
+/// past its size.
 const OMEGA: f32 = 22.0;
-/// When it is over (s): a quarter of a pixel from its size on a tile 330 high, a few percent
-/// deep (then it is drawn whole).
-const SETTLE: f32 = 0.30;
+/// When it is over, in 1/ω: a quarter of a pixel from its size on a tile 330 high, a few
+/// percent deep (then it is drawn whole). 0.30 s at OMEGA.
+const SETTLE: f32 = 6.6;
 /// The most it may give way, whatever the runtime says.
 const MOST: f32 = 0.05;
 /// One frame of the panel (s): a frame drawn now is on the glass this much later, so it is
@@ -36,6 +42,16 @@ const LEAD: f32 = 1.0 / 60.0;
 /// The landing's own time is believed this far back at most (s): a frame and a half, and the
 /// time the event took to come.
 const LATE_MOST: f32 = 0.05;
+/// And this far ahead (s): a slow window let go far from its tile.
+const AHEAD_MOST: f32 = 1.5;
+
+/// The depth (a part of the tile's size) and the spring (1/s) of a landing's `code`
+/// (runtime/open/app_motion.rs `landing_code`). An older runtime's code is the depth alone.
+pub fn unpack(code: u16) -> (f32, f32) {
+    let omega = (code >> 9) as f32;
+    let depth = if omega > 0.0 { code & 511 } else { code } as f32 / 10_000.0;
+    (depth, if omega > 0.0 { omega } else { OMEGA })
+}
 
 /// The phone's CLOCK_MONOTONIC in µs: the clock the runtime stamps its events with
 /// (runtime/open/sys.rs `now_ns`, which the applications' own clock reads too). None where
@@ -73,6 +89,8 @@ pub fn landed_at(now: Instant, clock_us: Option<u64>, t_us: u64) -> Instant {
             let late = std::time::Duration::from_micros(c - t_us).min(std::time::Duration::from_secs_f32(LATE_MOST));
             now.checked_sub(late).unwrap_or(now)
         }
+        // told ahead: the app arrives then
+        Some(c) if t_us != 0 => now + std::time::Duration::from_micros(t_us - c).min(std::time::Duration::from_secs_f32(AHEAD_MOST)),
         _ => now,
     }
 }
@@ -103,14 +121,41 @@ pub fn publish(home: &Home, s: &State) {
     }
 }
 
-/// How far the tile has given way `t` s after the landing, for a deepest `depth`: the impulse
-/// response of a critically damped spring, depth · e · ωt · e^(−ωt).
-pub fn give(depth: f32, t: f32) -> f32 {
+/// How far the tile has given way `t` s after the landing, for a deepest `depth` on a spring
+/// of `omega` (1/s): the impulse response of a critically damped spring,
+/// depth · e · ωt · e^(−ωt). It starts at depth · e · ω a second: the app's own rate.
+pub fn give(depth: f32, omega: f32, t: f32) -> f32 {
     if t <= 0.0 {
         return 0.0;
     }
-    let x = OMEGA * t;
+    let x = omega * t;
     depth * std::f32::consts::E * x * (-x).exp()
+}
+
+/// A landing told ahead, waiting to be made ready: the tile is drawn alone (and the first frame
+/// of it) only shortly before the app arrives, not while the window is still on its way, when
+/// that work took a frame from the window's movement on the phone (a 26 ms gap after a flick).
+#[derive(Clone, Copy, Debug)]
+pub struct Told {
+    pub x: i32,
+    pub y: i32,
+    pub code: u16,
+    pub began: Instant,
+}
+
+/// How long before the app arrives its tile is made ready.
+pub const READY: std::time::Duration = std::time::Duration::from_millis(12);
+
+impl Told {
+    /// From the event (its stamp: when the app arrives).
+    pub fn of(x: i32, y: i32, code: u16, t_us: u64, now: Instant) -> Told {
+        Told { x, y, code, began: landed_at(now, monotonic_us(), t_us) }
+    }
+
+    /// When to make it ready.
+    pub fn due(&self) -> Instant {
+        self.began.checked_sub(READY).unwrap_or(self.began)
+    }
 }
 
 pub struct Landing {
@@ -119,6 +164,7 @@ pub struct Landing {
     sprite: Canvas,
     began: Instant,
     depth: f32,
+    omega: f32,
     /// the last frame drawn
     pub drawn: Instant,
     /// frames, the time drawing them and the longest, for the log ("home: landing")
@@ -134,6 +180,11 @@ impl Landing {
     /// and has drawn the tile: the tile gives way at the rate the app was shrinking, one
     /// movement, instead of standing a frame or two and then dipping.
     pub fn start(home: &Home, s: &State, x: i32, y: i32, code: u16, t_us: u64) -> Option<Landing> {
+        Self::start_at(home, s, x, y, code, landed_at(Instant::now(), monotonic_us(), t_us))
+    }
+
+    /// `start`, the app arriving at `began`.
+    pub fn start_at(home: &Home, s: &State, x: i32, y: i32, code: u16, began: Instant) -> Option<Landing> {
         let i = home.hit(&s.apps, x, y).filter(|&i| i < s.apps.len())?;
         let rect = home.tile_rect(i)?;
         if ((rect.x0 + rect.x1) / 2 - x).abs() > 2 || ((rect.y0 + rect.y1) / 2 - y).abs() > 2 {
@@ -141,22 +192,24 @@ impl Landing {
         }
         let sprite = crate::glide::draw_alone(home, s, i, rect.width(), rect.height())?;
         let now = Instant::now();
-        let began = landed_at(now, monotonic_us(), t_us);
-        Some(Landing { name: s.apps[i].name.clone(), rect, sprite, began, depth: (code as f32 / 10_000.0).clamp(0.0, MOST), drawn: now, frames: 0, drawing: Default::default(), longest: Default::default() })
+        let (depth, omega) = unpack(code);
+        Some(Landing { name: s.apps[i].name.clone(), rect, sprite, began, depth: depth.clamp(0.0, MOST), omega, drawn: now, frames: 0, drawing: Default::default(), longest: Default::default() })
     }
 
     /// Seconds into the landing for a frame drawn at `now`: the time it will be on the glass.
+    /// (Below 0 before the app arrives.)
     fn t(&self, now: Instant) -> f32 {
-        now.saturating_duration_since(self.began).as_secs_f32() + LEAD
+        let ahead = self.began.saturating_duration_since(now).as_secs_f32();
+        now.saturating_duration_since(self.began).as_secs_f32() - ahead + LEAD
     }
 
     pub fn over(&self, now: Instant) -> bool {
-        self.t(now) >= SETTLE
+        self.t(now) >= SETTLE / self.omega
     }
 
     /// Its size at `now`, a part of its own.
     pub fn scale(&self, now: Instant) -> f32 {
-        1.0 - give(self.depth, self.t(now))
+        1.0 - give(self.depth, self.omega, self.t(now))
     }
 
     /// How fast its size changes at `now` (a part of its own a second; below 0 while it gives
@@ -164,12 +217,16 @@ impl Landing {
     pub fn rate(&self, now: Instant) -> f32 {
         let t = self.t(now);
         let h = 0.001;
-        (give(self.depth, t) - give(self.depth, t + h)) / h
+        (give(self.depth, self.omega, t) - give(self.depth, self.omega, t + h)) / h
     }
 
     /// One frame into `out`: the ground of its box, and the tile in it at its size of the moment.
     pub fn frame(&mut self, out: &mut Canvas, now: Instant) {
         self.drawn = now;
+        // (the app has not arrived: the tile is as it stands, under the window)
+        if self.t(now) <= 0.0 && self.frames > 0 {
+            return;
+        }
         let began = Instant::now();
         scaled(out, &self.sprite, self.rect, self.scale(now), violet::faceplate::g().chassis);
         let took = began.elapsed();
@@ -181,11 +238,12 @@ impl Landing {
     /// For the log, when it is over.
     pub fn report(&self) -> String {
         format!(
-            "home: landing in {} {}x{}, gave {:.1} %, {} frames, drawn avg {:.1} ms, longest {:.1} ms",
+            "home: landing in {} {}x{}, gave {:.1} % on {:.0}/s, {} frames, drawn avg {:.1} ms, longest {:.1} ms",
             self.name,
             self.rect.width(),
             self.rect.height(),
             self.depth * 100.0,
+            self.omega,
             self.frames,
             self.drawing.as_secs_f64() * 1000.0 / self.frames.max(1) as f64,
             self.longest.as_secs_f64() * 1000.0
@@ -238,17 +296,37 @@ mod tests {
     #[test]
     fn the_tile_gives_way_a_few_percent_and_is_whole_again_within_a_quarter_second() {
         let depth = 0.03;
-        let deepest = (1..300).map(|ms| give(depth, ms as f32 / 1000.0)).fold(0.0f32, f32::max);
+        let deepest = (1..300).map(|ms| give(depth, OMEGA, ms as f32 / 1000.0)).fold(0.0f32, f32::max);
         assert!((deepest - depth).abs() < 2e-4, "deepest {deepest}");
         // at its deepest about 45 ms after the landing
-        let at = (1..300).max_by(|a, b| give(depth, *a as f32 / 1000.0).total_cmp(&give(depth, *b as f32 / 1000.0))).unwrap();
+        let at = (1..300).max_by(|a, b| give(depth, OMEGA, *a as f32 / 1000.0).total_cmp(&give(depth, OMEGA, *b as f32 / 1000.0))).unwrap();
         assert!((40..=50).contains(&at), "{at} ms");
         // never larger than it is (no swing past its size), and within a third of a pixel of
         // a tile 330 high by 250 ms
-        assert!((0..1000).all(|ms| give(depth, ms as f32 / 1000.0) >= 0.0));
-        assert!(give(depth, 0.25) * 330.0 < 0.75, "{}", give(depth, 0.25) * 330.0);
-        assert!(give(depth, SETTLE) * 330.0 < 0.34);
-        assert_eq!(give(depth, 0.0), 0.0, "it starts from its own size");
+        assert!((0..1000).all(|ms| give(depth, OMEGA, ms as f32 / 1000.0) >= 0.0));
+        assert!(give(depth, OMEGA, 0.25) * 330.0 < 0.75, "{}", give(depth, OMEGA, 0.25) * 330.0);
+        assert!(give(depth, OMEGA, SETTLE / OMEGA) * 330.0 < 0.34);
+        assert_eq!(give(depth, OMEGA, 0.0), 0.0, "it starts from its own size");
+    }
+
+    /// A landing told as the app is let go: its depth and spring travel in the code, the
+    /// spring the harder the throw the faster (the hardest deepest after 12.5 ms); the tile
+    /// stands as it is until the app arrives.
+    #[test]
+    fn a_hard_throw_gives_way_at_once_and_a_soft_one_slowly() {
+        assert_eq!(unpack((80 << 9) | 350), (0.035, 80.0));
+        assert_eq!(unpack(120), (0.012, OMEGA), "an older runtime's code is the depth alone");
+        let deepest_at = |omega: f32| (1..300).max_by(|a, b| give(0.035, omega, *a as f32 / 1000.0).total_cmp(&give(0.035, omega, *b as f32 / 1000.0))).unwrap();
+        assert!((12..=13).contains(&deepest_at(80.0)), "{}", deepest_at(80.0));
+        assert!((44..=46).contains(&deepest_at(OMEGA)));
+        // its first speed is depth · e · ω: 7.6 a second for the hardest
+        let v0 = give(0.035, 80.0, 1e-4) / 1e-4;
+        assert!((v0 - 0.035 * std::f32::consts::E * 80.0).abs() < 0.1, "{v0}");
+        // told 40 ms ahead, a frame drawn now is not into it yet
+        let now = Instant::now();
+        let began = landed_at(now, Some(10_000_000), 10_040_000);
+        assert!(began > now && began - now <= std::time::Duration::from_millis(40));
+        assert_eq!(give(0.035, 80.0, -0.02), 0.0);
     }
 
     /// The landing's clock is the event's: a landing Home hears of 30 ms late, and draws for
@@ -265,7 +343,7 @@ mod tests {
         assert_eq!(landed_at(now, None, 10_000_000), now);
         assert_eq!(landed_at(now, Some(10_000_000), 0), now);
         // the first frame drawn the moment Home has it is drawn for the glass: given way
-        let l = Landing { name: "a".into(), rect: Rect::new(0, 0, 10, 10), sprite: Canvas::new(10, 10), began: now, depth: 0.03, drawn: now, frames: 0, drawing: Default::default(), longest: Default::default() };
+        let l = Landing { name: "a".into(), rect: Rect::new(0, 0, 10, 10), sprite: Canvas::new(10, 10), began: now, depth: 0.03, omega: OMEGA, drawn: now, frames: 0, drawing: Default::default(), longest: Default::default() };
         assert!(1.0 - l.scale(now) > 0.5 * 0.03, "{}", 1.0 - l.scale(now));
         assert!(l.rate(now) < 0.0, "still giving way (its size going down)");
     }

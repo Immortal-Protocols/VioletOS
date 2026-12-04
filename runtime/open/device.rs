@@ -420,6 +420,8 @@ pub struct Shell {
     /// An app still closing into its tile when another was opened (os/shell.js: the old one's
     /// glide goes on while the new one opens): drawn under `motion` until it lands.
     closing: Option<super::app_motion::Motion>,
+    /// Home has been told when the app of this pid lands in its tile (`tell_landing`).
+    told: Option<u32>,
     meter: MotionMeter,
     origin: Option<(u32,super::app_motion::Tile)>,
     pub dirty: bool,
@@ -1528,11 +1530,13 @@ impl Runtime {
             c.dirty = false;
             c.painted(at, period, budget);
         }
+        // (after the frame: Home hears of the landing as this frame goes up)
+        self.tell_landing(&motion, at);
         if closing_done {
-            let landing = self.shell.closing.as_ref().filter(|c| c.landed()).map(|c| (c.at_home, c.tile, c.nudge()));
+            let landing = self.shell.closing.as_ref().filter(|c| c.landed()).map(|c| (c.at_home, c.tile, c.landed_code(), c.owner));
             self.shell.closing = None;
-            if let Some((at_home, tile, nudge)) = landing {
-                self.landed_in_tile(at_home, tile, nudge, now);
+            if let Some((at_home, tile, code, owner)) = landing {
+                self.landed_in_tile(at_home, tile, code, owner, now);
             }
         }
         if done {
@@ -1541,7 +1545,7 @@ impl Runtime {
             self.shell.closing = None;
             if motion.landed() {
                 self.shell.meter.nudge = if motion.at_home { motion.nudge() } else { 0.0 };
-                self.landed_in_tile(motion.at_home, motion.tile, motion.nudge(), now);
+                self.landed_in_tile(motion.at_home, motion.tile, motion.landed_code(), motion.owner, now);
             }
             self.shell.meter.report(if motion.goal == 0.0 { "close" } else if motion.went_back() { "back" } else { "open" });
             self.shell.meter = MotionMeter::default();
@@ -1559,17 +1563,46 @@ impl Runtime {
     /// The app is in its tile on this frame: felt now (not when the finger let go), and Home's
     /// tile gives way under it (os/shell.js plays `commit` for an application closing to Home;
     /// the owner, 3 December: at the landing).
-    fn landed_in_tile(&mut self, at_home: bool, tile: super::app_motion::Tile, nudge: f32, now: u64) {
+    fn landed_in_tile(&mut self, at_home: bool, tile: super::app_motion::Tile, code: u16, owner: u32, now: u64) {
         // (unless the owner turned touch signals off: Settings › Sound and touch, `fp.haptics`,
         // as every app's own signals are, violet::haptic::allowed)
         if self.setting("fp.haptics").map_or(true, |v| v.trim() != "off") {
             super::haptic::play("commit");
         }
+        // (told at the release already: its tile gives way on this frame)
+        if self.shell.told.take_if(|&mut p| p == owner).is_some() {
+            return;
+        }
         if let (true, Some(h)) = (at_home, self.home.filter(|&h| self.apps[h].is_some())) {
             let (x, y) = tile.centre();
-            let code = (nudge * 10_000.0) as u16;
-            self.event(h, InputEvent { timestamp_us: now / 1000, kind: EVENT_LIFECYCLE, code, x, y, value: LIFECYCLE_LANDED });
+            self.event(h, InputEvent { timestamp_us: now / 1000, kind: EVENT_LIFECYCLE, code: code.max(1), x, y, value: LIFECYCLE_LANDED });
         }
+    }
+
+    /// Home is told of a landing the moment the window is let go toward its tile, with the
+    /// time it will arrive (the event's stamp, ahead) and how hard: Home has its tile ready
+    /// and gives way from that very frame, at the speed the window comes in with, instead of
+    /// a frame or two after the landing (the owner, 4 December). Caught again, or sent back,
+    /// the landing is taken back (code 0).
+    fn tell_landing(&mut self, m: &super::app_motion::Motion, at: u64) {
+        let Some(h) = self.home.filter(|&h| self.apps[h].is_some()) else { return };
+        if self.shell.told == Some(m.owner) {
+            if m.goal != 0.0 || m.has_contact() {
+                self.shell.told = None;
+                let (x, y) = m.tile.centre();
+                self.event(h, InputEvent { timestamp_us: at / 1000, kind: EVENT_LIFECYCLE, code: 0, x, y, value: LIFECYCLE_LANDED });
+            }
+            return;
+        }
+        if !m.at_home || self.foreground != Some(h) {
+            return;
+        }
+        let Some((ahead, rate)) = m.landing_ahead() else { return };
+        let (x, y) = m.tile.centre();
+        let when = at + (ahead * 1e9) as u64;
+        self.shell.told = Some(m.owner);
+        let code = super::app_motion::landing_code(rate);
+        self.event(h, InputEvent { timestamp_us: when / 1000, kind: EVENT_LIFECYCLE, code, x, y, value: LIFECYCLE_LANDED });
     }
 
     /// Bring `n` to the front for `i` (`open`) with a movement. An app still closing into Home

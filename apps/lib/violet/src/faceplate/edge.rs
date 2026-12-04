@@ -24,6 +24,17 @@ use crate::{Canvas, Color};
 pub const HEIGHT: f32 = 64.0;
 /// The radius of the screen's corners the field follows.
 pub const RADIUS: f32 = 24.0;
+/// The Moto G Play's own glass is rounder than the reference's screen: on the phone the
+/// outer row, 4 in from a corner of 24, fell outside the glass and was cut off in the
+/// corners (the owner, 4 December: "the agent top edge lines are lost for some part by the
+/// edge of the real phone edge"). The rows follow the glass's corner there instead. (An
+/// estimate from where the dots were lost: the panel's radius is not published.)
+pub const GLASS_RADIUS: f32 = 34.0;
+
+/// The corner the rows follow on this device.
+pub fn glass_radius() -> f32 {
+    if cfg!(target_os = "linux") { GLASS_RADIUS } else { RADIUS }
+}
 
 /// What the agent is doing: what the edge, the grille and the island show.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -172,7 +183,7 @@ impl Edge {
     /// The rows for a screen this wide (logical pixels), as many as the setting `edgeRows`
     /// asks for each time the edge comes into view (`start`).
     pub fn new(width: f32) -> Self {
-        Self { follows: true, ..Self::with_rows(width, RADIUS, Rows::chosen()) }
+        Self { follows: true, ..Self::with_rows(width, glass_radius(), Rows::chosen()) }
     }
 
     /// Two rows, whatever the setting.
@@ -357,6 +368,28 @@ pub(super) fn disc(cv: &mut Canvas, cx: f32, cy: f32, r: f32, color: Color, alph
 
 #[cfg(test)]
 mod tests {
+    /// On the phone every dot lies wholly inside the glass, its corner GLASS_RADIUS round
+    /// (the outer row of a field laid on the reference's 24 fell outside it in the corners).
+    #[test]
+    fn every_dot_is_inside_the_phone_s_glass() {
+        let inside = |e: &Edge, glass: f32| {
+            e.dots.iter().all(|d| {
+                let m = e.rows.max;
+                // in the corner's square, the distance from the corner's middle
+                if d.x < glass && d.y < glass {
+                    let (dx, dy) = (glass - d.x, glass - d.y);
+                    (dx * dx + dy * dy).sqrt() + m <= glass
+                } else {
+                    d.x >= m && d.y >= m
+                }
+            })
+        };
+        for rows in [Rows::TWO, Rows::RAMP] {
+            assert!(inside(&Edge::with_rows(360.0, GLASS_RADIUS, rows), GLASS_RADIUS));
+            assert!(!inside(&Edge::with_rows(360.0, RADIUS, rows), GLASS_RADIUS), "the reference's field is cut by this glass");
+        }
+    }
+
     use super::*;
 
     const ACCENT: Color = 0xffe0_683a;

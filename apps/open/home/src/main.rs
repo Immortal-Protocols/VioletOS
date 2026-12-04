@@ -698,6 +698,8 @@ fn main() {
     let mut coast = (0u32, Instant::now(), Instant::now(), Duration::ZERO);
     // an application that has just landed in its tile: the tile giving way and coming back
     let mut landing: Option<land::Landing> = None;
+    // a landing told ahead, made ready shortly before the app arrives
+    let mut told: Option<land::Told> = None;
     // a tile pressed, going down and coming back on the press spring (press.rs)
     let mut press: Option<press::Press> = None;
     // edit mode's tile carried, or coming down where it belongs (carry.rs)
@@ -725,6 +727,9 @@ fn main() {
             // a throw, or edit mode (its tremble, a carried tile, the key at the foot), or that
             // key going down after it: a frame for every frame of the panel
             violet::frame::due()
+        } else if let Some(t) = told.filter(|_| focused && landing.is_none()) {
+            // a landing told ahead: woken to make it ready
+            t.due().saturating_duration_since(Instant::now())
         } else if focused && (landing.is_some() || press.as_ref().is_some_and(|p| p.moving()) || s.sheet.as_ref().is_some_and(|sh| sh.moving() || sh.animating(Instant::now()))) {
             // the tile an application landed in, a tile pressed: a frame for every frame of the
             // panel
@@ -890,9 +895,22 @@ fn main() {
             }
             // an application closing has landed in its tile (the runtime's frame): the tile
             // gives way under it and comes back (land.rs)
+            // (taken back: the app was caught again before it arrived)
+            Ok(e) if e.kind == violet::device::LIFECYCLE && e.value == land::LANDED && e.code == 0 => {
+                told = None;
+                if let Some(l) = landing.take() {
+                    let r = l.rect;
+                    home.draw(&mut c, &fonts, &s, r);
+                    show(&mut c, &mut screen, r, &home, &s);
+                }
+            }
             Ok(e) if e.kind == violet::device::LIFECYCLE && e.value == land::LANDED => {
-                if focused && !home.editing && !home.searching && s.sheet.is_none() && drag.is_none() && pull.is_none() {
-                    landing = land::Landing::start(&home, &s, e.x, e.y, e.code, e.t_us);
+                let t = land::Told::of(e.x, e.y, e.code, e.t_us, Instant::now());
+                if t.due() > Instant::now() {
+                    told = Some(t);
+                } else if focused && !home.editing && !home.searching && s.sheet.is_none() && drag.is_none() && pull.is_none() {
+                    told = None;
+                    landing = land::Landing::start_at(&home, &s, e.x, e.y, e.code, t.began);
                     if let Some(l) = landing.as_mut() {
                         let r = l.rect;
                         l.frame(&mut c, Instant::now());
@@ -2081,6 +2099,18 @@ fn main() {
             let (keys, redraw) = home.keyboard.tick();
             if redraw || !keys.is_empty() {
                 typed(&mut home, &s, keys, &mut c, &fonts, &mut screen, None);
+            }
+        }
+        // a landing told ahead, made ready now (as the event would have)
+        if let Some(t) = told.filter(|t| Instant::now() >= t.due()) {
+            told = None;
+            if focused && !home.editing && !home.searching && s.sheet.is_none() && drag.is_none() && pull.is_none() {
+                landing = land::Landing::start_at(&home, &s, t.x, t.y, t.code, t.began);
+                if let Some(l) = landing.as_mut() {
+                    let r = l.rect;
+                    l.frame(&mut c, Instant::now());
+                    show(&mut c, &mut screen, r, &home, &s);
+                }
             }
         }
         // the tile an application landed in, a frame each frame of the panel; whole again at the end

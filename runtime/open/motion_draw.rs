@@ -5,9 +5,11 @@
 //!
 //! Round the window Home is copied, darkened by the plan's `keep` (a packed-channel multiply
 //! in the same pass), with the tile's place filled with Home's ground while the window is away.
-//! The window samples the app (nearest, or the app's frame made half size by `halve` when the
-//! window is small, so its text and lines do not crawl from frame to frame) and the tile's face
-//! over it by `cover`.
+//! The window samples the app between its pixels (bilinear, from the app's frame or, when the
+//! window is small, from that frame made half size by `halve`), so its text and lines move
+//! smoothly with it instead of jumping a pixel from frame to frame as nearest sampling made
+//! them (the owner, 4 December: "we still have pixel shift"); at its own size it is copied.
+//! The tile's face is laid over it by `cover`.
 pub const W: usize = 720;
 pub const H: usize = 1600;
 /// The half-size frame: `halve` makes it, `draw` samples it.
@@ -57,6 +59,50 @@ pub struct Plan {
     pub band: usize,
     /// Sample the app from its half-size frame (`small` given to `draw`).
     pub small: bool,
+}
+
+/// `a` toward `b` by `w` 256ths (0xff alpha).
+#[inline(always)]
+fn mix(a: u32, b: u32, w: u32) -> u32 {
+    let v = 256 - w;
+    let rb = (((a & 0x00ff_00ff) * v + (b & 0x00ff_00ff) * w) >> 8) & 0x00ff_00ff;
+    let g = (((a & 0x0000_ff00) * v + (b & 0x0000_ff00) * w) >> 8) & 0x0000_ff00;
+    0xff00_0000 | rb | g
+}
+
+/// The window is sampled between pixels below this part of its size (4/5, as numerator and
+/// denominator): there its text and lines would crawl most, and it costs at most two thirds of
+/// a whole screen's pixels. (Bilinear over the whole screen took a draw from 6 to 15 ms on the
+/// phone, and frames were lost.)
+const SMOOTH_BELOW: (i32, i32) = (4, 5);
+
+/// A pixel's three channels each in a 16-bit lane of its own (blue, red, green from the bottom),
+/// so that one multiply weighs all three.
+#[inline(always)]
+fn spread(p: u32) -> u64 {
+    let p = p as u64;
+    (p & 0x00ff_00ff) | ((p & 0x0000_ff00) << 24)
+}
+const LANES: u64 = 0x0000_00ff_00ff_00ff;
+/// `a` toward `b` by `w` 256ths, both spread.
+#[inline(always)]
+fn mix_spread(a: u64, b: u64, w: u64) -> u64 {
+    ((a * (256 - w) + b * w) >> 8) & LANES
+}
+/// A spread pixel packed again (0xff alpha).
+#[inline(always)]
+fn pack(x: u64) -> u32 {
+    0xff00_0000 | (x & 0x00ff_00ff) as u32 | ((x >> 24) & 0xff00) as u32
+}
+
+/// Where the middle of pixel `d` of a window `rw` wide falls in a frame `src` wide, in 256ths
+/// of the frame's pixels: its column (at most `src` − 2) and how far toward the next.
+#[inline(always)]
+fn between(d: i32, src: i32, rw: i32) -> (usize, u32) {
+    let f = ((2 * d + 1) as i64 * src as i64 * 128 / rw as i64 - 128).max(0) as i32;
+    let i = (f >> 8).min(src - 2);
+    let w = if f >> 8 > src - 2 { 255 } else { (f & 255) as u32 };
+    (i as usize, w)
 }
 
 /// A pixel with `keep` 32nds of its light (0xff alpha).
@@ -182,16 +228,27 @@ pub fn draw<A: Frame + ?Sized, B: Frame + ?Sized>(
     let face_keep = if plan.in_place && !plan.over { keep } else { 32 };
     let small = small.filter(|s| plan.small && cover < 256 && s.len() >= HW * HH);
     let rw = r.w.max(1);
-    // The columns sampled: the app's (in its own pixels) and the face's.
+    // the frame the app is read from: its own, or half size
+    let (src_w, src_h) = if small.is_some() { (HW as i32, HH as i32) } else { (wi, hi) };
+    // Between pixels while the window is under SMOOTH_BELOW of its size (or sampled from the
+    // half frame); larger, nearest, as most of its columns are its own there and the phone
+    // could not draw it between pixels in a frame.
+    let smooth = small.is_some() || rw * SMOOTH_BELOW.1 < wi * SMOOTH_BELOW.0;
+    // The columns sampled: the app's (in its frame's pixels, and how far toward the next) and
+    // the face's.
     let mut app_x = [0u16; W];
+    let mut app_w = [0u8; W];
     let mut cover_x = [0u16; W];
     for x in start..end {
-        app_x[x as usize] = ((x - r.x) * wi / rw).clamp(0, wi - 1) as u16;
+        let (i, w) = if smooth { between(x - r.x, src_w, rw) } else { (((x - r.x) * wi / rw).clamp(0, wi - 1) as usize, 0) };
+        // (a weight of 255 is the next pixel's: 256ths kept in a byte)
+        app_x[x as usize] = i as u16;
+        app_w[x as usize] = w as u8;
         cover_x[x as usize] = if plan.in_place { x as u16 } else { (tile.x + (x - r.x) * tile.w / rw).clamp(0, wi - 1) as u16 };
     }
     // At the beginning of a swipe, most adjacent output pixels sample adjacent source pixels:
     // those runs are found once per frame and each row copied in runs.
-    let bulk = cover == 0 && small.is_none() && r.w >= wi * 7 / 8;
+    let bulk = cover == 0 && !smooth && r.w >= wi * 7 / 8;
     let mut run_end = [0u16; W];
     if bulk {
         for x in (start as usize..end as usize).rev() {
@@ -199,6 +256,14 @@ pub fn draw<A: Frame + ?Sized, B: Frame + ?Sized>(
         }
     }
     let mut app_samples = [0u32; W];
+    // The two rows of the app's frame the window's row lies between, spread (`spread`), over
+    // every column the window samples; kept from row to row, so that a row read once serves
+    // two rows of the window (most rows move on by one: one new row read, not two).
+    let mut rows = [[0u64; W]; 2];
+    let mut held = [usize::MAX; 2];
+    let (span0, span1) = if start < end { (app_x[start as usize] as usize, (app_x[end as usize - 1] as usize + 2).min(src_w as usize)) } else { (0, 0) };
+    // the app's row of the moment, its channels spread
+    let mut app_row = [0u64; W];
     let mut face_samples = [0u32; W];
     let rounded = plan.corner.max(0);
     for y in plan.band as i32..hi {
@@ -225,25 +290,63 @@ pub fn draw<A: Frame + ?Sized, B: Frame + ?Sized>(
         if left >= right {
             continue;
         }
-        let sy = ((y - r.y) * wi / rw).clamp(0, hi - 1) as usize;
-        if bulk {
-            if let Some(app) = app {
-                let mut x = left;
-                while x < right {
-                    let stop = right.min(run_end[x] as usize);
-                    app.read(sy, app_x[x] as usize, &mut row[x..stop]);
-                    x = stop;
+        if !smooth {
+            let sy = ((y - r.y) * wi / rw).clamp(0, hi - 1) as usize;
+            if bulk {
+                if let Some(app) = app {
+                    let mut x = left;
+                    while x < right {
+                        let stop = right.min(run_end[x] as usize);
+                        app.read(sy, app_x[x] as usize, &mut row[x..stop]);
+                        x = stop;
+                    }
+                }
+                continue;
+            }
+            if cover < 256 {
+                if let Some(app) = app {
+                    let (a0, a1) = (app_x[left] as usize, app_x[right - 1] as usize + 1);
+                    app.read(sy, a0, &mut app_samples[a0..a1]);
                 }
             }
-            continue;
         }
-        // Only the columns sampled: the app's from its first to its last, the face's over the
-        // tile's own width (not whole rows of both, every row).
-        let half_row = small.map(|s| &s[(sy / 2).min(HH - 1) * HW..(sy / 2).min(HH - 1) * HW + HW]);
-        if cover < 256 && half_row.is_none() {
-            if let Some(app) = app {
-                let (a0, a1) = (app_x[left] as usize, app_x[right - 1] as usize + 1);
-                app.read(sy, a0, &mut app_samples[a0..a1]);
+        // The two rows the window's row falls between, mixed by how far it lies toward the
+        // second, over the columns sampled only (from the first to one past the last).
+        let (sy, wy) = between(y - r.y, src_w, rw);
+        let (sy, wy) = if sy as i32 > src_h - 2 { ((src_h - 2) as usize, 255) } else { (sy, wy) };
+        if smooth && cover < 256 {
+            let (a0, a1) = (span0, span1);
+            // rows sy and sy + 1 in `rows`, each read at most once while it is needed
+            let mut fetch = |want: usize, rows: &mut [[u64; W]; 2], held: &mut [usize; 2]| -> usize {
+                if let Some(k) = held.iter().position(|&h| h == want) {
+                    return k;
+                }
+                // the slot not holding the other row wanted
+                let k = if held[0] == want + 1 || held[0] + 1 == want { 1 } else { 0 };
+                match small {
+                    Some(h) => app_samples[a0..a1].copy_from_slice(&h[want * HW + a0..want * HW + a1]),
+                    None => {
+                        if let Some(app) = app {
+                            app.read(want, a0, &mut app_samples[a0..a1]);
+                        }
+                    }
+                }
+                for c in a0..a1 {
+                    rows[k][c] = spread(app_samples[c]);
+                }
+                held[k] = want;
+                k
+            };
+            let top = fetch(sy, &mut rows, &mut held);
+            if wy > 0 {
+                let below = fetch(sy + 1, &mut rows, &mut held);
+                let (t, b) = (&rows[top], &rows[below]);
+                let wy = wy as u64;
+                for c in a0..a1 {
+                    app_row[c] = mix_spread(t[c], b[c], wy);
+                }
+            } else {
+                app_row[a0..a1].copy_from_slice(&rows[top][a0..a1]);
             }
         }
         if cover > 0 {
@@ -256,9 +359,13 @@ pub fn draw<A: Frame + ?Sized, B: Frame + ?Sized>(
                 home.read(cy, c0, &mut face_samples[c0..c1]);
             }
         }
-        let pixel = |x: usize| match half_row {
-            Some(h) => h[app_x[x] as usize / 2],
-            None => app_samples[app_x[x] as usize],
+        let pixel = |x: usize| {
+            let c = app_x[x] as usize;
+            if smooth {
+                pack(mix_spread(app_row[c], app_row[c + 1], app_w[x] as u64))
+            } else {
+                app_samples[c]
+            }
         };
         if cover == 0 {
             for x in left..right {
@@ -307,6 +414,7 @@ mod tests {
         let (app, home) = (frame(1), frame(2));
         let rect = Rect { x: 100, y: 300, w: 400, h: 889 };
         let hole = Rect { x: 24, y: 1300, w: 328, h: 160 };
+        // (under SMOOTH_BELOW: between pixels)
         let ground = 0xff20_3040;
         for keep in [32u32, 16, 26] {
             let mut dst = vec![0u32; W * H];
@@ -318,9 +426,13 @@ mod tests {
                     let at = y as usize * W + x as usize;
                     let in_hole = x >= hole.x && x < hole.x + hole.w && y >= hole.y && y < hole.y + hole.h;
                     if inside {
-                        let sx = ((x - rect.x) * W as i32 / rect.w) as usize;
-                        let sy = ((y - rect.y) * W as i32 / rect.w) as usize;
-                        assert_eq!(dst[at], app[sy * W + sx], "the app at {x},{y}");
+                        // between the four pixels round where its middle falls
+                        let (sx, wx) = between(x - rect.x, W as i32, rect.w);
+                        let (sy, wy) = between(y - rect.y, W as i32, rect.w);
+                        let a = |c: usize, r: usize| app[r * W + c];
+                        let left = mix(a(sx, sy), a(sx, sy + 1), wy);
+                        let right = mix(a(sx + 1, sy), a(sx + 1, sy + 1), wy);
+                        assert_eq!(dst[at], mix(left, right, wx), "the app at {x},{y}");
                     } else if in_hole {
                         assert_eq!(dst[at], dim(ground, keep), "the ground at {x},{y}");
                     } else {
@@ -358,6 +470,39 @@ mod tests {
             l.iter().max().unwrap() - l.iter().min().unwrap()
         };
         assert!(swing(true) * 3 < swing(false).max(1), "half frame {} against nearest {}", swing(true), swing(false));
+    }
+
+    /// A one-pixel line in the app, the window shrinking a pixel a frame: where the line is
+    /// drawn (its weighted middle) moves on smoothly, never back and never by more than a
+    /// little over the window's own change; nearest sampling made it stand still and then
+    /// jump (the owner, 4 December: pixel shift).
+    #[test]
+    fn a_line_in_a_shrinking_window_glides() {
+        let mut app = vec![0xff00_0000u32; W * H];
+        for y in 0..H {
+            app[y * W + 500] = 0xffff_ffff;
+        }
+        let home = vec![0xff00_0000u32; W * H];
+        let mut was: Option<f32> = None;
+        for w in (460..560).rev() {
+            let rect = Rect { x: 0, y: 0, w, h: 1200 };
+            let mut dst = vec![0u32; W * H];
+            draw(&mut dst, &plan(rect), Some(&app[..]), &home[..], None, |y| y);
+            let row = &dst[700 * W..701 * W];
+            let (mut sum, mut at) = (0.0f32, 0.0f32);
+            for (x, &p) in row.iter().enumerate() {
+                let v = (p & 0xff) as f32;
+                sum += v;
+                at += v * x as f32;
+            }
+            let middle = at / sum;
+            let exact = (500.5 * w as f32 / W as f32) - 0.5;
+            assert!((middle - exact).abs() < 0.35, "w {w}: drawn at {middle}, belongs at {exact}");
+            if let Some(m) = was {
+                assert!(m - middle >= 0.0 && m - middle < 1.1, "w {w}: {m} to {middle}");
+            }
+            was = Some(middle);
+        }
     }
 
     #[test]
