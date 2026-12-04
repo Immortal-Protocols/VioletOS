@@ -168,7 +168,8 @@ def build_python(work, name):
     """Check a Python app on this Mac, then write it as one file for /apps."""
     app = work / "python" / name
     check_script = app / "main.py"
-    source = check_script.read_text()
+    original = check_script.read_text()
+    source = original
     out_dir = work / "target/python"
     out_dir.mkdir(parents=True, exist_ok=True)
     if "@VIOLET_APP_BASE_URL@" in source:
@@ -176,6 +177,12 @@ def build_python(work, name):
         if not url:
             raise SystemExit("Deploy this backend and set VIOLET_APP_BASE_URL when building its client")
         source = source.replace("@VIOLET_APP_BASE_URL@", url)
+    if "@VIOLET_MUSIC_PCM@" in source:
+        pcm = app / "music.pcm"
+        if pcm.is_symlink() or not pcm.is_file() or not 0 < pcm.stat().st_size <= 20 * 48000 * 4:
+            raise SystemExit("Expected a generated music.pcm clip beside main.py (up to 20 seconds)")
+        source = source.replace("@VIOLET_MUSIC_PCM@", pcm.read_bytes().hex())
+    if source != original:
         check_script = out_dir / f"{name}.check.py"
         check_script.write_text(source)
     start = time.monotonic()

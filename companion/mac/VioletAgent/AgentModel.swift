@@ -670,6 +670,12 @@ final class AgentModel: ObservableObject {
     """
 
     private static let builderTools: [[String: Any]] = [
+        ["type": "function", "name": "generate_music",
+         "description": "Generate an original instrumental clip on the Mac when the owner requests music. Move the returned PCM file to the app folder as music.pcm. For Python use violet.play(bytes.fromhex(\"@VIOLET_MUSIC_PCM@\")); for Rust embed include_bytes!(\"../music.pcm\") and write it to /dev/violet/audio. Declare audio-out.",
+         "inputSchema": ["type": "object", "properties": [
+            "prompt": ["type": "string", "description": "Musical style, mood and instruments"],
+            "seconds": ["type": "integer", "minimum": 10, "maximum": 20]],
+                         "required": ["prompt"]]],
         ["type": "function", "name": "install_app",
          "description": "Install a program built with ./build on the user's phone. Returns once it is installed and listed on the phone.",
          "inputSchema": ["type": "object", "properties": [
@@ -809,6 +815,20 @@ final class AgentModel: ObservableObject {
         }
         builder.onTool = { [weak self] tool, args, done in
             guard let self else { return }
+            if tool == "generate_music" {
+                let script = self.repo.appendingPathComponent("companion/mac/violet_builder/music.py")
+                let log = self.support.appendingPathComponent("music-\(UUID().uuidString).log")
+                let args = ["-I", script.path, "--", self.workspace.path, args["prompt"] as? String ?? "",
+                            String(args["seconds"] as? Int ?? 10)]
+                if let b = self.building { self.agent.buildProgress(b.task, "Generating music on the Mac…") }
+                Task { @MainActor in
+                    defer { try? FileManager.default.removeItem(at: log) }
+                    let ok = await AgentSetupTool.run("/usr/bin/python3", args, log: log)
+                    let text = (try? String(contentsOf: log, encoding: .utf8)) ?? "Music helper failed."
+                    done(["success": ok, "contentItems": [["type": "inputText", "text": text]]])
+                }
+                return
+            }
             if tool == "get_github_app" {
                 let repo = args["repo"] as? String ?? ""
                 if let b = self.building { self.agent.buildProgress(b.task, "Fetching \(repo) from GitHub.") }

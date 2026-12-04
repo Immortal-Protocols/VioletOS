@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.request
 from dataclasses import dataclass, field
@@ -12,6 +13,7 @@ from pathlib import Path
 from typing import Callable
 
 from .linter import lint_and_fix_python, lint_and_fix_rust, parse_model_output, route_language
+from .music import generate_music
 from .prompts import PYTHON_SYSTEM_PROMPT, RUST_SYSTEM_PROMPT
 
 REPO = Path(__file__).resolve().parents[3]
@@ -151,6 +153,7 @@ def build_app_local(
     last_name = forced_name or "app"
     last_title = forced_title or "App"
     last_err = ""
+    music = None
 
     for attempt in range(max_repairs + 1):
         if on_progress:
@@ -187,7 +190,27 @@ def build_app_local(
             messages.append({"role": "user", "content": f"Fix this error and output the complete JSON + code blocks:\n{lint_err}"})
             continue
 
-        _write_app_files(workspace, name, title, chosen_lang, caps, code)
+        wants_clip = "@VIOLET_MUSIC_PCM@" in code if chosen_lang == "python" else "../music.pcm" in code
+        if parsed.music_prompt and not wants_clip:
+            messages.append({"role": "user", "content": "Reference the requested music clip in the app code as instructed."})
+            last_err = "Generated app did not reference its requested soundtrack"
+            continue
+        if wants_clip:
+            if music is None:
+                if on_progress:
+                    on_progress("Generating music on the Mac…")
+                try:
+                    music = generate_music(parsed.music_prompt or request)
+                except Exception as exc:
+                    last_err = f"Music generation failed: {exc}"
+                    break
+            if "audio-out" not in caps:
+                caps.append("audio-out")
+        app = _write_app_files(workspace, name, title, chosen_lang, caps, code)
+        if wants_clip:
+            with tempfile.NamedTemporaryFile(dir=app, delete=False) as clip:
+                clip.write(music)
+            os.replace(clip.name, app / "music.pcm")
         if on_progress:
             on_progress(f"Building {name} ({chosen_lang})…")
         ok, meta, build_err, b_dt = _run_agent_build(workspace, name, host_python=host_python)

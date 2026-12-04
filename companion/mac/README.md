@@ -90,6 +90,18 @@ The builder works in `build/agent-workspace` ([tools/agent_build.py](../../tools
 
 `VIOLET_AGENT_PROFILE=test` keeps a separate identity; `make test-agent` pairs with the phone in QEMU through a local relay, installs a program, restarts the phone, checks the program is still there and runs, and unpairs. `make test-voice` runs the voice server end to end in QEMU. Host unit tests live in `companion/mac/scripts/test_*.py` and `companion/mac/voice/violet_voice/tests/test_*.py`.
 
+## Original music for companion-built apps
+
+On an Apple Silicon Mac, install [ACE-Step 1.5](https://github.com/ACE-Music/ACE-Step-1.5) with its macOS Python environment and Homebrew ffmpeg. Both builders use the same local model server. From the VioletOS checkout run:
+
+```sh
+companion/mac/scripts/start_builder_music.sh
+```
+
+The launcher uses `~/ACE-Step-1.5/.venv/bin/acestep-api`; set `ACESTEP_HOME` for another installation. It binds to `127.0.0.1:8001` and selects XL Turbo and the 1.7B 5 Hz language model with MLX. The first request loads the weights and may download missing checkpoints. Keep the service running while building apps that request music.
+
+For example, ask either builder to “make a stargazing app with a Play button for an original celesta waltz.” Generation runs at build time with `thinking=true`. Codex can request a 10–20 second instrumental cue and Inkling generates a 10-second cue. Clips use stereo 48 kHz signed 16-bit PCM. Rust apps embed the clip with `include_bytes!`; the Python build replaces `@VIOLET_MUSIC_PCM@` inside `bytes.fromhex(...)` with the contents of the app's `music.pcm`. Both declare `audio-out` and can play the installed soundtrack offline.
+
 ## Locomo Music
 
 1. Build and open Violet Agent on an Apple-silicon Mac with macOS 15 or later. Click **+** next to the tabs, then **Set Up Locomo Music**. The companion downloads and verifies the [signed Locomo Music 0.1.14 release](https://github.com/wonderdawg/locomo-music-releases/releases/tag/v0.1.14), installs it in your Applications folder, and opens it to prepare its local models. Setup uses Homebrew to install ffmpeg if needed. The model download is about 10.9 GB and Locomo requires 16 GB free.

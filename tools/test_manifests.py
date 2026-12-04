@@ -86,6 +86,24 @@ class Manifests(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "HTTPS"):
                     agent_build.build(work, "feed")
 
+    def test_music_embedded_in_python_install_artifact(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            app = work / "python" / "tune"
+            app.mkdir(parents=True)
+            source = 'assert bytes.fromhex("@VIOLET_MUSIC_PCM@") == bytes(range(4))'
+            (app / "main.py").write_text(source)
+            (app / "manifest.txt").write_text("caps: audio-out")
+            with self.assertRaisesRegex(SystemExit, "music.pcm"):
+                agent_build.build(work, "tune")
+            (app / "music.pcm").write_bytes(bytes(range(4)))
+            with patch.object(agent_build, "HOST_PYTHON", sys.executable):
+                self.assertEqual(agent_build.build(work, "tune"), 0)
+            artifact = (work / "target/python/tune").read_bytes()
+            self.assertIn(b'bytes.fromhex("00010203")', artifact)
+            self.assertIn(b"audio-out", artifact)
+            self.assertEqual((app / "main.py").read_text(), source)
+
     def test_pack_format(self):
         with tempfile.TemporaryDirectory() as t:
             apps = [folder(t, "b", "caps: net, mic # the microphone\n\n# nothing\n"), folder(t, "a", "caps:\n"), folder(t, "c")]

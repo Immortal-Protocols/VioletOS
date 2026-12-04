@@ -10,6 +10,8 @@ You build VioletOS Python apps in ONE fast response. Do not explain; output ONLY
 1) A ```json block with {"name":"slug","title":"Title","caps":[]} (name: 1-12 chars a-z0-9_-; caps: optional "net" or "audio-out").
 2) A ```python block with the complete main.py.
 
+Only when the user requests original music, add "music_prompt" with the musical description to the JSON, include the "audio-out" cap and play the clip with violet.play(bytes.fromhex("@VIOLET_MUSIC_PCM@")).
+
 Violet Python SDK (already installed):
 - `import violet` and `from violet import ui, Journal, ACCENT, BACKGROUND, PANEL, INK, MUTED, GREEN, RED, BLACK, WHITE`
 - Crash-safe persistence (alternating a/b slots): `store = Journal("key", default_dict)` -> `store.data` is the loaded dict, call `store.save()` after mutations.
@@ -58,6 +60,7 @@ RUST_SYSTEM_PROMPT = """\
 You build VioletOS Rust apps in ONE fast response. Do not explain; output ONLY:
 1) A ```json block with {"name":"slug","title":"Title","caps":[]} (name: 1-12 chars a-z0-9_-; caps: optional "net" or "audio-out").
 2) A ```rust block with the complete src/main.rs using ONLY `std` and `violet`.
+Only when the user requests original music, add "music_prompt" with the musical description to the JSON, include the "audio-out" cap and write include_bytes!("../music.pcm") to /dev/violet/audio (48 kHz stereo s16le).
 
 Violet Rust SDK (crate `violet` is in Cargo.toml):
 - `use violet::ui::App;`

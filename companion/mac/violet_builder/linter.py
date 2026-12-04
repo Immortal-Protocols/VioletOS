@@ -14,6 +14,7 @@ class ParsedOutput:
     lang: str
     caps: list[str]
     code: str
+    music_prompt: str = ""
 
 
 _FENCE_RE = re.compile(r"```([a-zA-Z0-9_-]*)\n(.*?)```", re.DOTALL)
@@ -69,7 +70,8 @@ def parse_model_output(text: str, default_lang: str, fallback_name: str = "app",
     title = str(meta.get("title") or fallback_title).strip() or fallback_title
     raw_caps = meta.get("caps") or []
     caps = [str(c).strip() for c in raw_caps if str(c).strip() in ("net", "mic", "camera", "audio-out", "bluetooth")]
-    return ParsedOutput(name=name, title=title, lang=lang, caps=caps, code=code)
+    return ParsedOutput(name=name, title=title, lang=lang, caps=caps, code=code,
+                        music_prompt=str(meta.get("music_prompt") or "").strip())
 
 
 def lint_and_fix_python(code: str, caps: list[str]) -> tuple[str, list[str], str | None]:
