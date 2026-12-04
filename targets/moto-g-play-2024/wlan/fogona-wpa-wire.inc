@@ -1,3 +1,4 @@
+#include "htt_tx.h"
 #include <stddef.h>
 
 extern int station_wpa_open(void *,const uint8_t *,const uint8_t *,const uint8_t *,size_t,
@@ -112,7 +113,7 @@ static int station_send_data(const uint8_t *destination, unsigned ether_type,
     if (id==TX_COUNT) { FG_WIFI_COUNT(tx_busy); return 0; }
     unsigned offset=TX_ARENA+id*TX_LEN, frame_io=WLAN_DMA_IOVA+offset;
     unsigned cookie=station_tx_base+id;
-    unsigned desc=HTT_TX_BANK+cookie*72;
+    unsigned desc=HTT_TX_BANK+cookie*FG_HTT_TX_DESC_WORDS*sizeof(uint32_t);
     volatile uint8_t *frame=(volatile uint8_t *)(unsigned long)(WLAN_DMA_PA+offset);
     for (unsigned i=0;i<32;++i) frame[i]=0;
     frame[0]=8;
@@ -126,9 +127,7 @@ static int station_send_data(const uint8_t *destination, unsigned ether_type,
     frame[30]=ether_type>>8; frame[31]=ether_type;
     for (unsigned i=0;i<count;++i) frame[32+i]=data[i];
     unsigned frame_size=32+count;
-    for (unsigned i=0;i<72;i+=4) dma_write(WLAN_DMA_PA+desc+i,0);
-    dma_write(WLAN_DMA_PA+desc+24,frame_io);
-    dma_write(WLAN_DMA_PA+desc+28,frame_size<<16);
+    fg_htt_tx_fragment(word(WLAN_DMA_PA+desc), frame_io, frame_size);
     fence();
     uint8_t p[72]={1,0x21};
     if (clear) p[1]|=4;

@@ -152,6 +152,8 @@ test-unit:
 	build/tests/fogona-radio
 	cc -std=c11 -Wall -Wextra -O2 targets/moto-g-play-2024/wlan/test_scan_timing.c -o build/tests/fogona-scan-timing
 	build/tests/fogona-scan-timing
+	cc -std=c11 -Wall -Wextra -O2 targets/moto-g-play-2024/wlan/test_htt_tx.c -o build/tests/fogona-htt-tx
+	build/tests/fogona-htt-tx
 	"$(HOST_RUSTC)" --edition=2021 --test -O services/audio/mic.rs -o build/tests/mic
 	build/tests/mic
 	"$(HOST_RUSTC)" --edition=2021 --test -O services/audio/protect.rs -o build/tests/protect
