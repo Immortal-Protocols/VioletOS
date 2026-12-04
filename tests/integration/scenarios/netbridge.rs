@@ -159,6 +159,36 @@ fn a_close_with_bytes_unsent_lingers_in_the_bridge_until_they_go() {
 }
 
 #[test]
+fn closing_after_peer_eof_waits_for_ack_or_the_existing_linger_deadline() {
+    let _b = bridge(1, 32);
+    let mut n = netlink::Net::new(true);
+    for acknowledged in [true, false] {
+        let s = n.connect_for(A, 12, 0x0a00_0001, 80).unwrap();
+        radio::pass();
+        unsafe { net::host::word(s, 3).write_volatile(net::PEER_CLOSED); }
+        assert_eq!(n.send(s, b"received"), 8);
+        netlink::close(s);
+        assert!(net::in_use(s));
+        unsafe {
+            // Radio moved the final bytes from the app ring into lwIP.
+            net::host::word(s, 80).write_volatile(1);
+            net::host::word(s, 8).write_volatile(8);
+        }
+        net::release(A); // exit after close must retain the delivery deadline
+        net::linger_tick(clock::now_ns());
+        assert!(net::in_use(s));
+        if acknowledged {
+            unsafe { net::host::word(s, 80).write_volatile(0); }
+            net::linger_tick(clock::now_ns());
+        } else {
+            net::linger_tick(clock::now_ns() + 6_000_000_000);
+        }
+        assert!(!net::in_use(s));
+        radio::pass();
+    }
+}
+
+#[test]
 fn the_open_runtime_maps_no_socket_page_on_aarch64() {
     // Its sockets go to the bridge: on AArch64 net is netlink.rs, which
     // names no page of the socket window, and the supervisor maps the

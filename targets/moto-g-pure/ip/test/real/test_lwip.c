@@ -88,7 +88,7 @@ static void segment(struct conn *c, unsigned flags, const void *data, unsigned n
   t[13] = flags;
   put16(t + 14, 65535);
   memcpy(t + 20, data, n);
-  c->mine += n + (flags & 2 ? 1 : 0);
+  c->mine += n + !!(flags & 2) + !!(flags & 1);
   inject(c->host, 6, t, 20 + n);
 }
 static int was_asked(const char *name) {
@@ -319,6 +319,32 @@ static void parked_connections_hold_no_pool_buffers(void) {
   as_owner = 0;
 }
 
+static void a_peer_fin_leaves_the_send_half_open(void) {
+  unsigned host = ip4(203, 0, 113, 77);
+  start(0, CMD_CONNECT, host, 80, NULL);
+  assert(opens(0));
+  struct conn *c = conn_of(s[0].pcb->local_port, host);
+  assert(c);
+  segment(c, 0x11, "done", 4);
+  step(5);
+  assert(state(0) == PEER_CLOSED && ready(0) == 4);
+  slot(0)->rx_tail += 4;
+  assert(!ready(0));
+
+  unsigned before = c->theirs, prior_resets = resets;
+  app_send(0, "received", 8);
+  slot(0)->shut = 1;
+  open_sockets_poll(region, 1);
+  assert(slot(0)->tx_head == slot(0)->tx_tail && slot(0)->tx_pending);
+  network();
+  step(5);
+  assert(c->theirs == before + 8 + 1 && c->fins == 1);
+  assert(state(0) == PEER_CLOSED && !slot(0)->tx_pending);
+  start(0, CMD_CLOSE, 0, 0, NULL);
+  step(5);
+  assert(state(0) == IDLE && resets == prior_resets);
+}
+
 static void closing_connections_give_way_to_new_ones(void) {
   // An app in its share of the slots, against a server that never closes.
   for (int round = 0; round < 100; round++) {
@@ -440,6 +466,7 @@ int main(void) {
   RUN(one_app_cannot_fill_the_name_table);
   RUN(a_listener_takes_connections_from_the_network);
   RUN(parked_connections_hold_no_pool_buffers);
+  RUN(a_peer_fin_leaves_the_send_half_open);
   puts("sockets.c with lwIP: all tests passed");
   return 0;
 }
