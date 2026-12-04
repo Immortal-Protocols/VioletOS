@@ -271,14 +271,14 @@ fn lingering() -> &'static mut (u32, [u64; SLOTS]) {
 /// Finish the closes that were waiting: sent and answered with the peer's
 /// close, failed, or out of time. Run from the loop.
 pub fn linger_tick(now: u64) {
-    let l = lingering();
+    let pending = lingering().0;
     for slot in 0..SLOTS {
-        if l.0 & (1 << slot) == 0 { continue; }
+        if pending & (1 << slot) == 0 { continue; }
         let empty = get(slot, 7) == get(slot, 8);
         core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
         let state = get(slot, 3);
         let finished = get(slot, 1) == CMD_UDP || (state == PEER_CLOSED && get(slot, TX_PENDING) == 0);
-        if (empty && finished) || state == FAILED || now > l.1[slot] {
+        if (empty && finished) || state == FAILED || now > lingering().1[slot] {
             finish_close(slot);
         }
     }
