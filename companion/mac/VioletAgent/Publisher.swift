@@ -3,7 +3,11 @@ import CryptoKit
 
 struct PublisherFailure: LocalizedError {
     let message: String
-    init(_ message: String) { self.message = message }
+    let authorizationDenied: Bool
+    init(_ message: String, authorizationDenied: Bool = false) {
+        self.message = message
+        self.authorizationDenied = authorizationDenied
+    }
     var errorDescription: String? { message }
 }
 
@@ -44,7 +48,7 @@ final class Publisher {
     private let defaults: UserDefaults
     private let session: URLSession
     var send: (([String: Any]) -> Void)?
-    var connected: Bool { connection != nil }
+    var connectionID: UUID? { connection?.generation }
 
     init(edge: URL = URL(string: "https://publish.apps.chariots.sh")!, appsDomain: String = "apps.chariots.sh",
          defaults: UserDefaults = .standard, session: URLSession? = nil) {
@@ -110,7 +114,8 @@ final class Publisher {
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else {
             switch status {
-            case 401, 403: throw PublisherFailure("Chariot denied this phone's publishing proof.")
+            case 401, 403:
+                throw PublisherFailure("Chariot denied this phone's publishing proof.", authorizationDenied: true)
             case 409: throw PublisherFailure("The revision changed. Confirm the current revision before retrying.")
             case 429: throw PublisherFailure("The Chariot allowance or rate limit was reached.")
             default: throw PublisherFailure("Chariot returned HTTP \(status).")

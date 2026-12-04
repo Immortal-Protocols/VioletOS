@@ -197,7 +197,7 @@ final class AgentModel: ObservableObject {
     private func disconnectPublisher() {
         MainActor.assumeIsolated {
             publisher.disconnect()
-            publisherAvailable = false
+            publisherConnectionID = nil
         }
     }
     // Installs and the request they answer, for timing.
@@ -1497,7 +1497,8 @@ final class AgentModel: ObservableObject {
         link.send(["t": "transcript", "who": "agent", "text": text, "final": true])
     }
 
-    @Published private(set) var publisherAvailable = false
+    @Published private(set) var publisherConnectionID: UUID?
+    var publisherAvailable: Bool { publisherConnectionID != nil }
 
     private func phoneMessage(_ o: [String: Any]) {
         switch o["t"] as? String {
@@ -1508,7 +1509,7 @@ final class AgentModel: ObservableObject {
             if online, let peer = phone?.key, o["version"] != nil {
                 MainActor.assumeIsolated {
                     publisher.connect(peer: peer, workspace: o["publisher_workspace"] as? String)
-                    publisherAvailable = publisher.connected
+                    publisherConnectionID = publisher.connectionID
                 }
             }
             if let arch = o["arch"] as? String, ["aarch32", "aarch64"].contains(arch), arch != phoneArch {

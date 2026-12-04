@@ -16,13 +16,13 @@ Choose **Pair Phone…** for each handset. Pairing uses a temporary link. Each p
 
 **Connected Phones** shows names, connectivity, architecture, activity and Shield status. Select a phone and choose **Inspect Phone…** to open its private tabs. On a discreet phone, reveal a message to read it. Revealing another message hides the first. Switching away from the phone locks it again. Mac Settings can require Touch ID or the macOS password for inspection.
 
-Every new pairing starts discreet. To open directly into your own conversation when yours is the only phone, inspect it and choose **Manage → Make this my phone on this Mac**. Upgrading an existing one-phone installation preserves that view, its agent identity, its projects and its conversation history. With multiple phones, the Mac opens on the overview.
+The first phone paired opens directly to its chat and is marked **My phone**, with discreet mode off. Later pairings start discreet. To change which phone is yours, inspect it and choose **Manage → Make this my phone on this Mac**. Upgrading an existing one-phone installation preserves that view, its agent identity, its projects and its conversation history. With multiple phones, the Mac opens on the overview.
 
 The companion keeps a directory per phone under `~/Library/Application Support/Violet Agent/phones/<public-key>/`. Each phone has its own agent name, voice, journal, transcript, Shield history, app catalog, build workspace and device commands. The Mac shares its model weights, Codex and GitHub accounts, and Locomo library. **Manage → Allow publishing** controls whether a phone can use the publishing tools.
 
 Choose **Set up GitHub** to publish and share your app’s source code. While GitHub is signed out, a gold-outlined card appears above the conversation when you scroll past the setup carousel. GitHub is also available in **Advanced Options** and the selected phone’s **Settings** tab. Finish GitHub sign-in in Terminal. Violet Agent bundles GitHub CLI 2.106.0 and shares the publishing account with the voice server.
 
-Pair a handset provisioned for Chariot publishing to publish a backend or see its usage in Settings. The handset authorizes each request over the encrypted pairing link. The builder writes `servers/NAME/worker.mjs` and receives the published revision and HTTPS URL. Reuse the same app key and record IDs on updates. See the [phone publishing protocol](../../docs/agent-protocol.md#chariot-publishing-over-the-paired-link).
+Pair a handset provisioned for Chariot publishing to publish a backend or see its usage in Settings. The handset authorizes each request over the encrypted pairing link. **Advanced Options** shows whether Chariot accepts the connected phone’s authorization. The builder writes `servers/NAME/worker.mjs` and receives the published revision and HTTPS URL. Reuse the same app key and record IDs on updates. See the [phone publishing protocol](../../docs/agent-protocol.md#chariot-publishing-over-the-paired-link).
 
 ## Voice & Inference Modes
 

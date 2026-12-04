@@ -137,6 +137,8 @@ struct AdvancedAgentOptions: View {
                 GitHubSetupButton()
             }
 
+            ChariotStatusRow(model: model)
+
             Divider()
 
             Text("Codex").fontWeight(.semibold)

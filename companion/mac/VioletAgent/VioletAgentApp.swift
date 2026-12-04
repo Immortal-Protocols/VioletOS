@@ -32,6 +32,7 @@ struct VioletAgentApp: App {
 private struct HostWindow: View {
     @ObservedObject var host: HostModel
     @State private var selected: String?
+    @State private var showHostOptions = false
     @State private var drafts: [String: String] = [:]
 
     var body: some View {
@@ -42,6 +43,24 @@ private struct HostWindow: View {
                 Spacer()
                 if selected != nil {
                     Button("Connected Phones") { selected = nil }
+                }
+                if selected == nil {
+                    Button("Advanced Options…", systemImage: "slider.horizontal.3") { showHostOptions = true }
+                        .sheet(isPresented: $showHostOptions) {
+                            AgentModalPanel(title: "Advanced Options") {
+                                VStack(alignment: .leading, spacing: 12) {
+                                    if host.saved.phones.isEmpty {
+                                        LabeledContent("Chariot", value: "No phone paired")
+                                    }
+                                    ForEach(host.saved.phones) { phone in
+                                        if let model = host.tenants[phone.key] {
+                                            ChariotStatusRow(model: model, title: host.saved.phones.count == 1
+                                                             ? "Chariot" : "Chariot · " + phone.displayName)
+                                        }
+                                    }
+                                }
+                            }
+                        }
                 }
                 Button("Pair Phone…", systemImage: "plus") { host.scanning = true }
                     .disabled(!host.pairingKeysAvailable)
@@ -106,16 +125,19 @@ private struct HostWindow: View {
         .background(TileWall.ground)
         .foregroundStyle(TileWall.ink)
         .environment(\.colorScheme, .light)
-        .onAppear {
-            if host.saved.phones.count == 1, let phone = host.saved.phones.first, phone.isPrimary == true, !phone.discreet {
-                selected = phone.key
-            }
-        }
+        .onAppear { openPrimaryChat() }
         .onChange(of: host.saved.phones.map(\.key)) { old, keys in
             for key in old where !keys.contains(key) { drafts.removeValue(forKey: key) }
             if let selected, !keys.contains(selected) { self.selected = nil }
+            if old.isEmpty { openPrimaryChat() }
         }
         .sheet(isPresented: $host.scanning) { PairSheet().environmentObject(host) }
+    }
+
+    private func openPrimaryChat() {
+        guard host.saved.phones.count == 1, let phone = host.saved.phones.first,
+              phone.isPrimary == true, !phone.discreet else { return }
+        selected = phone.key
     }
 }
 

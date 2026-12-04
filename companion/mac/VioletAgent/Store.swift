@@ -52,8 +52,8 @@ struct Saved: Codable {
             return phones[i]
         }
         var phone = incoming
-        phone.isPrimary = false
-        phone.discreetOnMac = true
+        phone.isPrimary = phones.isEmpty
+        phone.discreetOnMac = !phones.isEmpty
         phone.addedAt = Date()
         phones.append(phone)
         return phone
