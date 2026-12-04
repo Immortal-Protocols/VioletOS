@@ -148,7 +148,11 @@ int fogona_usb_secret_commit(void);
 #endif
 void fogona_station_failure(void) { psci_reset(); for (;;) __asm__ volatile("wfe"); }
 #endif
-#ifdef FOGONA_BACKUP
+#ifdef FOGONA_RESET_PRODUCT
+extern int reset_open(void);
+extern int reset_bootloader(void);
+static int reset_finished;
+#elif defined(FOGONA_BACKUP)
 extern int backup_read(u32, u8 *);
 #endif
 static void handle_setup(void) {
@@ -186,7 +190,9 @@ static void handle_setup(void) {
             } else if (dtype == 3) {
                 if (didx == 0) { len = sizeof(str0); for (u32 i = 0; i < len; i++) ep0_data_buf[i] = str0[i]; }
                 else if (didx == 1) len = make_str_desc("VioletOS", ep0_data_buf);
-                #ifdef FOGONA_BACKUP
+#ifdef FOGONA_RESET_PRODUCT
+                else if (didx == 2) len = make_str_desc(FOGONA_RESET_PRODUCT, ep0_data_buf);
+#elif defined(FOGONA_BACKUP)
                 else if (didx == 2) len = make_str_desc("VioletOS Fogona Backup", ep0_data_buf);
 #else
                 else if (didx == 2) len = make_str_desc("VioletOS Fogona", ep0_data_buf);
@@ -220,7 +226,7 @@ static void handle_setup(void) {
             ep0_state=2; return;
         }
 #endif
-#ifdef FOGONA_BACKUP
+#if defined(FOGONA_BACKUP) && !defined(FOGONA_RESET_PRODUCT)
         if (bmReq == 0xc0 && bReq == 0x60 && wLen == sizeof(ep0_data_buf)
             && backup_read(((u32)wIdx << 16) | wVal, ep0_data_buf)) {
             ep0_tx_len = wLen;
@@ -242,7 +248,12 @@ static void handle_setup(void) {
             ep0_start_trb(1, (u64)ep0_data_buf, ep0_tx_len, 5);
             return;
         }
+#ifdef FOGONA_RESET_PRODUCT
+        if (bmReq == 0x40 && !wLen && reset_finished
+            && (bReq == 0x5f || (bReq == 0x5e && reset_bootloader()))) {
+#else
         if (bReq == 0x5f) { /* Reboot now */
+#endif
             reset_requested = 1;
             ep0_state = 2;
             return;
@@ -451,7 +462,12 @@ void probe_main(u64 fdt, u64 entry, u64 img0, u64 img1) {
         for (;;) __asm__ volatile("wfe");
     }
 #endif
-#ifdef FOGONA_BACKUP
+#ifdef FOGONA_RESET_PRODUCT
+    int ok = reset_open();
+    reset_finished = 1;
+    live_modem_log("reset result ", ok);
+    for (;;) live_usb_poll();
+#elif defined(FOGONA_BACKUP)
     extern int backup_open(void);
     live_modem_log("violetdata ready ", backup_open());
     u64 until = read_counter() + 1800 * hz;
@@ -466,10 +482,12 @@ void probe_main(u64 fdt, u64 entry, u64 img0, u64 img1) {
     u64 until = entry + 65 * hz;
 #endif
 #endif
+#ifndef FOGONA_RESET_PRODUCT
     while (read_counter() < until) {
         live_usb_poll();
     }
     wr32(DCTL, rd32(DCTL) & ~(1u << 31));
     psci_reset();
     for (;;) __asm__ volatile("wfe");
+#endif
 }
