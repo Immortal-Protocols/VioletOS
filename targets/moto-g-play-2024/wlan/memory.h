@@ -22,6 +22,7 @@
 
 #ifndef __ASSEMBLER__
 #include <stdint.h>
+#include "scan_timing.h"
 
 struct FgWlanBlob {
     uint32_t offset, size;
@@ -30,10 +31,25 @@ struct FgWlanBlob {
 enum { FG_WLAN_FSG, FG_WLAN_DSP, FG_WLAN_BOARD, FG_WLAN_REGDB, FG_WLAN_BLOBS };
 
 enum FgWifiEvent { FG_SCAN_OK = 1, FG_SCAN_FAIL, FG_LINK_LOST, FG_STOP_TIMEOUT,
-                   FG_KEY_RENEWED, FG_AUTH_FAIL, FG_DHCP_OK, FG_DHCP_FAIL, FG_TRANSPORT_LOST };
+                   FG_GROUP_REPLY_SUBMITTED, FG_AUTH_FAIL, FG_DHCP_OK, FG_DHCP_FAIL, FG_TRANSPORT_LOST };
+/* A terminal GLINK receive outcome is the low word of FG_TRANSPORT_LOST.
+ * Older Radio builds published zero for every such event. */
+enum FgTransportOutcome {
+    FG_TRANSPORT_RUNNING = 0,
+    FG_TRANSPORT_CHANNEL_CLOSED = 1,
+    FG_TRANSPORT_UNKNOWN_CONTROL = 2,
+    FG_TRANSPORT_INVALID_LENGTH = 3,
+};
 struct FgWifiEventRecord { uint32_t ms, code, detail; };
 struct FgWifiTotals {
     uint32_t scan_ok, scan_fail, link_lost, auth_fail, dhcp_ok, dhcp_fail, transport_lost;
+    uint32_t beacons, tx_submitted, tx_busy, tx_no_ack, rx_delivered, rx_queue_full, tx_slots;
+    uint32_t assoc_fail, eapol_m1, eapol_ok, eapol_fail, peer_disconnect, kickout, key_install_fail;
+    uint32_t keepalive_capability, keepalive_submissions, keepalive_interval;
+    uint32_t link_sample;
+    uint64_t last_scan_sample;
+    uint32_t gtk_install_seen;
+    uint32_t rx_wpa2_ccmp_confirmed, rx_wpa2_unclassified, rx_wpa2_rejected;
 };
 struct FgWlanHandoff {
     uint32_t ready, stage;

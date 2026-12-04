@@ -86,8 +86,27 @@ impl App {
 pub enum WifiStatus {
     #[default]
     Off,
-    Loading,
+    Connecting,
+    Reconnecting,
     Connected(u32),
+}
+
+impl WifiStatus {
+    pub fn from_radio(state: &violet::wifi::State) -> Self {
+        match state.link.as_str() {
+            "unavailable" | "off" => Self::Off,
+            "reconnecting" => Self::Reconnecting,
+            "connecting" => Self::Connecting,
+            _ if state.busy.as_deref() == Some("joining") => Self::Connecting,
+            _ if state.connected != 0 => Self::Connected(violet::wifi::signal_bars(state.rssi)),
+            _ if state.busy.is_some() => Self::Connecting,
+            _ => Self::Off,
+        }
+    }
+
+    pub fn animating(self) -> bool {
+        matches!(self, Self::Connecting | Self::Reconnecting)
+    }
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -979,12 +998,12 @@ fn draw_wifi_badge(c: &mut Canvas, s: &State) {
             c.arc(cx, cy, 12.2, 2.5, a0, a1, if bars >= 2 { GOOD } else { DIVIDER });
             c.arc(cx, cy, 17.2, 2.5, a0, a1, if bars >= 3 { GOOD } else { DIVIDER });
         }
-        WifiStatus::Loading => {
+        WifiStatus::Connecting | WifiStatus::Reconnecting => {
             let step = (s.anim_tick / 2) % 4;
-            let c0 = COBALT;
-            let c1 = if step >= 1 { COBALT } else { DIVIDER };
-            let c2 = if step >= 2 { COBALT } else { DIVIDER };
-            let c3 = if step >= 3 { COBALT } else { DIVIDER };
+            let c0 = if s.wifi == WifiStatus::Reconnecting { AMBER } else { COBALT };
+            let c1 = if step >= 1 { c0 } else { DIVIDER };
+            let c2 = if step >= 2 { c0 } else { DIVIDER };
+            let c3 = if step >= 3 { c0 } else { DIVIDER };
             c.circle(cx, cy, 2.4, c0);
             c.arc(cx, cy, 7.2, 2.5, a0, a1, c1);
             c.arc(cx, cy, 12.2, 2.5, a0, a1, c2);

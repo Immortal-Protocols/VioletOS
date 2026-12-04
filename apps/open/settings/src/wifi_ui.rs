@@ -65,6 +65,7 @@ pub fn field_rect(i: usize) -> Rect {
 /// What the Enterprise page holds while it is filled in.
 #[derive(Clone, Debug, Default)]
 pub struct Form {
+    pub save_only: bool,
     /// EAP-TLS instead of PEAP.
     pub tls: bool,
     pub identity: String,
@@ -130,6 +131,7 @@ pub struct View<'a> {
     pub saved: Vec<&'a [u8]>,
     /// A line for the status card: the last result or problem.
     pub message: Option<&'a str>,
+    pub detail_failure: Option<u32>,
     pub scroll: i32,
     pub pressed: Option<Hit>,
     pub keyboard: &'a Keyboard,
@@ -143,13 +145,17 @@ impl View<'_> {
     }
 }
 
-pub fn row_rect(i: usize, scroll: i32) -> Rect {
-    let y = LIST_TOP + i as i32 * ROW_H - scroll;
+const SECTION_GAP: i32 = 48;
+
+pub fn row_rect(nets: &[Network], i: usize, scroll: i32) -> Rect {
+    let gap = if nets[0].id != 0 && nets[i].id == 0 { SECTION_GAP } else { 0 };
+    let y = LIST_TOP + i as i32 * ROW_H + gap - scroll;
     Rect::new(40, y, W as i32 - 40, y + ROW_H - 12)
 }
 
-pub fn max_scroll(rows: usize) -> i32 {
-    (rows as i32 * ROW_H - (LIST_BOTTOM - LIST_TOP)).max(0)
+pub fn max_scroll(nets: &[Network]) -> i32 {
+    if nets.is_empty() { return 0; }
+    (row_rect(nets, nets.len() - 1, 0).y1 + 12 - LIST_BOTTOM).max(0)
 }
 
 pub fn draw(c: &mut Canvas, f: &Fonts, v: &View) {
@@ -201,11 +207,40 @@ fn check(c: &mut Canvas, cx: f32, cy: f32, ink: Color) {
     c.line(cx - 4.0, cy + 10.0, cx + 16.0, cy - 12.0, 6.0, ink);
 }
 
+/// A failed switch keeps its request pending while Radio restores the previous connection.
+pub(super) fn status_card(v: &View, joining: Option<&Network>) -> (String, String, bool) {
+    if v.state.link == "reconnecting" && !matches!(v.busy, Some("scanning" | "leaving")) {
+        ("Reconnecting…".to_string(), String::new(), false)
+    } else if let Some(n) = joining {
+        ("Connecting…".to_string(), n.name(), true)
+    } else if v.busy == Some("joining") {
+        ("Connecting…".to_string(), "Saved network".to_string(), true)
+    } else if v.busy == Some("scanning") {
+        ("Scanning…".to_string(), v.connected_name.clone(), v.state.connected != 0)
+    } else if v.busy == Some("leaving") {
+        ("Disconnecting…".to_string(), v.connected_name.clone(), true)
+    } else if v.state.link == "unavailable" {
+        ("Wi-Fi unavailable".to_string(), String::new(), false)
+    } else if v.state.link == "off" {
+        ("Wi-Fi off".to_string(), String::new(), false)
+    } else if v.hosting {
+        ("Phone Internet is on".to_string(), "Choose a network to use Wi-Fi instead".to_string(), true)
+    } else if v.state.connected != 0 {
+        let n = if v.connected_name.is_empty() { "Online".to_string() } else { v.connected_name.clone() };
+        ("Connected".to_string(), v.message.map_or(n, String::from), true)
+    } else {
+        ("Not connected".to_string(), v.message.unwrap_or("Choose a network below").to_string(), false)
+    }
+}
+
 fn list(c: &mut Canvas, f: &Fonts, v: &View) {
     let (name, sub) = (f.medium(34.0), f.regular(25.0));
     // The rows first; the header and footer are drawn over whatever scrolled past.
     for (i, n) in v.nets.iter().enumerate() {
-        let r = row_rect(i, v.scroll);
+        let r = row_rect(v.nets, i, v.scroll);
+        if n.id == 0 && i > 0 && v.nets[i - 1].id != 0 && (LIST_TOP..LIST_BOTTOM).contains(&(r.y0 - SECTION_GAP)) {
+            f.medium(23.0).draw(c, "SAVED NETWORKS", 48, r.y0 - 15, MUTED);
+        }
         if r.y1 < LIST_TOP || r.y0 > LIST_BOTTOM {
             continue;
         }
@@ -213,9 +248,9 @@ fn list(c: &mut Canvas, f: &Fonts, v: &View) {
         let bg = if pressed { ROW_PRESSED } else { PANEL };
         swiss_slab(c, r, 22.0, bg);
         let here = v.state.is_joined(n);
-        let joining = v.joining == Some(n.id);
+        let joining = v.joining == Some(n.id) && v.state.link != "reconnecting";
         let supported = n.security != Security::Other;
-        signal(c, 96.0, (r.y0 + 70) as f32, 0.9, n.bars(), if here { ACCENT } else if supported { INK } else { MUTED }, mix(MUTED, bg, 0.5));
+        signal(c, 96.0, (r.y0 + 70) as f32, 0.9, if n.id == 0 { 0 } else { n.bars() }, if here { ACCENT } else if supported && n.id != 0 { INK } else { MUTED }, mix(MUTED, bg, 0.5));
         if n.security != Security::Open {
             lock(c, 120.0, (r.y0 + 80) as f32, if supported { INK } else { MUTED }, bg);
         }
@@ -227,7 +262,7 @@ fn list(c: &mut Canvas, f: &Fonts, v: &View) {
         } else if joining {
             "Connecting…"
         } else if n.id == 0 {
-            "Saved · Out of range"
+            "Out of range"
         } else if v.is_saved(&n.ssid) {
             "Saved"
         } else {
@@ -247,7 +282,9 @@ fn list(c: &mut Canvas, f: &Fonts, v: &View) {
         } else if here {
             check(c, cx, cy, ACCENT);
         } else if v.is_saved(&n.ssid) {
-            sub.centered(c, "ⓘ", r.x1 - 92, r.x1, r.y0 + 68, INK);
+            c.circle(cx, cy, 17.0, INK);
+            c.circle(cx, cy, 14.5, bg);
+            f.bold(23.0).centered(c, "i", cx as i32 - 18, cx as i32 + 18, cy as i32 + 8, INK);
         } else if supported {
             c.line(cx - 6.0, cy - 14.0, cx + 6.0, cy, 4.0, MUTED);
             c.line(cx + 6.0, cy, cx - 6.0, cy + 14.0, 4.0, MUTED);
@@ -265,27 +302,8 @@ fn list(c: &mut Canvas, f: &Fonts, v: &View) {
     // The status card.
     swiss_slab(c, CARD, 24.0, PANEL);
     let (title, line) = (f.bold(34.0), f.medium(26.0));
-    let joining = v.joining.and_then(|id| v.nets.iter().find(|n| n.id == id));
-    let (head, detail, on) = if let Some(n) = joining {
-        ("Connecting…".to_string(), n.name(), true)
-    } else if v.busy == Some("joining") {
-        ("Connecting…".to_string(), "Saved network".to_string(), true)
-    } else if v.busy == Some("scanning") {
-        ("Scanning…".to_string(), v.connected_name.clone(), v.state.connected != 0)
-    } else if v.busy == Some("leaving") {
-        ("Disconnecting…".to_string(), v.connected_name.clone(), true)
-    } else if v.state.link == "reconnecting" {
-        ("Reconnecting…".to_string(), String::new(), false)
-    } else if v.state.link == "unavailable" {
-        ("Wi-Fi unavailable".to_string(), String::new(), false)
-    } else if v.hosting {
-        ("Phone Internet is on".to_string(), "Choose a network to use Wi-Fi instead".to_string(), true)
-    } else if v.state.connected != 0 {
-        let n = if v.connected_name.is_empty() { "Online".to_string() } else { v.connected_name.clone() };
-        ("Connected".to_string(), v.message.map_or(n, String::from), true)
-    } else {
-        ("Not connected".to_string(), v.message.unwrap_or("Choose a network below").to_string(), false)
-    };
+    let joining = v.joining.or(v.state.target).and_then(|id| v.nets.iter().find(|n| n.id == id));
+    let (head, detail, on) = status_card(v, joining);
     signal(c, 112.0, 312.0, 1.3, if on { violet::wifi::signal_bars(v.state.rssi.or_else(|| v.nets.iter().find(|n| v.state.is_joined(n)).and_then(|n| n.rssi))) } else { 0 }, if on { ACCENT } else { MUTED }, mix(MUTED, PANEL, 0.5));
     if v.busy.is_some() || joining.is_some() {
         spinner(c, (CARD.x1 - 56) as f32, 290.0, 20.0, v.phase, ACCENT);
@@ -296,7 +314,10 @@ fn list(c: &mut Canvas, f: &Fonts, v: &View) {
     line.draw(c, &line.fit(&detail, CARD.x1 - 230), 200, 326, tint);
 
     let small = f.medium(23.0);
-    small.draw(c, "NETWORKS", 48, LIST_TOP - 22, MUTED);
+    let saved_at_top = v.nets.iter().position(|n| n.id == 0)
+        .is_some_and(|i| i == 0 || row_rect(v.nets, i, v.scroll).y0 - SECTION_GAP < LIST_TOP);
+    let section = if saved_at_top { "SAVED NETWORKS" } else { "NEARBY NETWORKS" };
+    small.draw(c, section, 48, LIST_TOP - 22, MUTED);
     if v.busy == Some("scanning") {
         spinner(c, (W - 62) as f32, (LIST_TOP - 31) as f32, 12.0, v.phase, MUTED);
     }
@@ -375,7 +396,8 @@ fn details(c: &mut Canvas, f: &Fonts, v: &View, net: &Network) {
     let mut y = 270;
     let mut row = |c: &mut Canvas, label: &str, value: &str| {
         f.medium(24.0).draw(c, label, 44, y, MUTED);
-        line.draw(c, &line.fit(value, W as i32 - 300), 260, y, INK);
+        let value_x = 292;
+        line.draw(c, &line.fit(value, W as i32 - value_x - 40), value_x, y, INK);
         y += 64;
     };
     row(c, "Status", if here { "Connected" } else { "Not connected" });
@@ -387,8 +409,19 @@ fn details(c: &mut Canvas, f: &Fonts, v: &View, net: &Network) {
     let secret = if net.security == Security::Enterprise { "Sign-in" } else { "Password" };
     row(c, secret, if v.is_saved(&net.ssid) { "Saved on this phone" } else { "Not saved" });
     if here && v.state.channel != 0 {
-        row(c, "Group rekeys", &v.state.rekeys.to_string());
-        if v.state.deauth != 0 { row(c, "Last disconnect", &v.state.deauth.to_string()); }
+        row(c, "Group-key replies", &format!("{} submitted", v.state.rekeys));
+        if v.state.gtk_install_seen { row(c, "Group key installed", "Seen since radio start"); }
+    }
+    // Radio keeps one reason for all networks since startup. Keep it apart
+    // from this profile's live link fields and its own last join failure.
+    if v.state.deauth != 0 {
+        f.medium(24.0).draw(c, "All networks since Wi-Fi started", 44, DISCONNECT.y0 - 88, MUTED);
+        let reason = format!("Last access point disconnect · reason {}", v.state.deauth);
+        f.medium(28.0).draw(c, &reason, 44, DISCONNECT.y0 - 42, INK);
+    }
+    if let Some(code) = v.detail_failure {
+        f.medium(24.0).draw(c, "Last connection attempt in Settings", 44, EDIT.y1 + 72, MUTED);
+        crate::pages::paragraph(c, &f.medium(28.0), violet::wifi::reason(code), 44, EDIT.y1 + 120, W as i32 - 88, ALERT);
     }
     let busy = v.busy.is_some();
     if here {
@@ -398,8 +431,8 @@ fn details(c: &mut Canvas, f: &Fonts, v: &View, net: &Network) {
     if !here && net.id != 0 && v.is_saved(&net.ssid) {
         violet::button(c, &f.bold(34.0), DISCONNECT, "Connect", PANEL, if busy { MUTED } else { INK });
     }
-    if v.is_saved(&net.ssid) && net.security.personal() {
-        violet::button(c, &f.bold(34.0), EDIT, "Change password", PANEL, if busy { MUTED } else { INK });
+    if v.is_saved(&net.ssid) && (net.security.personal() || net.security == violet::wifi::Security::Enterprise) {
+        violet::button(c, &f.bold(34.0), EDIT, if net.security.personal() { "Change password" } else { "Edit sign-in" }, PANEL, if busy { MUTED } else { INK });
     }
     if v.is_saved(&net.ssid) {
         let bg = if v.pressed == Some(Hit::Forget) { ROW_PRESSED } else { PANEL };
@@ -453,7 +486,7 @@ fn enterprise(c: &mut Canvas, f: &Fonts, v: &View, net: &Network, form: &Form, e
     } else {
         (ACCENT, BACKGROUND)
     };
-    violet::button(c, &f.bold(36.0), FORM_CONNECT, if joining { "Connecting…" } else { "Connect" }, bg, ink);
+    violet::button(c, &f.bold(36.0), FORM_CONNECT, if joining { "Connecting…" } else if form.save_only { "Save sign-in" } else { "Connect" }, bg, ink);
     if joining {
         spinner(c, (FORM_CONNECT.x1 - 60) as f32, (FORM_CONNECT.y0 + FORM_CONNECT.height() / 2) as f32, 20.0, v.phase, INK);
     }

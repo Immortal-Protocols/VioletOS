@@ -102,13 +102,14 @@ impl Saved {
         }
         s
     }
-    fn store(&self) {
-        if let Err(e) = std::fs::write(SAVED, self.text()) {
-            println!("wifi: could not save networks: {e}");
-        }
+    /// The in-memory profile list changes only after its replacement has been saved.
+    fn commit(&mut self, next: Saved, write: impl FnOnce(&str) -> std::io::Result<()>) -> std::io::Result<()> {
+        write(&next.text())?;
+        *self = next;
+        Ok(())
     }
     /// Commit a user-requested replacement without changing join priority.
-    fn edit_password(&mut self, ssid: &[u8], key: Secret, write: impl FnOnce(&str) -> std::io::Result<()>) -> std::io::Result<()> {
+    fn edit_profile(&mut self, ssid: &[u8], key: Secret, write: impl FnOnce(&str) -> std::io::Result<()>) -> std::io::Result<()> {
         let mut next = self.clone();
         let entry = next.0.iter_mut().find(|(name, _)| name == ssid)
             .ok_or(std::io::ErrorKind::NotFound)?;
@@ -119,11 +120,18 @@ impl Saved {
                 let record = wifi::with_flags(&record, flags).ok_or(std::io::ErrorKind::InvalidData)?;
                 Secret::Sae(pmk, record)
             }
+            (Secret::Eap(old), Secret::Eap(record)) => {
+                let previous = credential::parse(old).ok_or(std::io::ErrorKind::InvalidData)?;
+                let next = credential::parse(&record).ok_or(std::io::ErrorKind::InvalidData)?;
+                if previous.ssid != ssid || next.ssid != ssid ||
+                    !matches!(next.method, credential::METHOD_TLS | credential::METHOD_PEAP) {
+                    return Err(std::io::ErrorKind::InvalidInput.into());
+                }
+                Secret::Eap(wifi::with_flags(&record, previous.flags).ok_or(std::io::ErrorKind::InvalidData)?)
+            }
             _ => return Err(std::io::ErrorKind::InvalidInput.into()),
         };
-        write(&next.text())?;
-        *self = next;
-        Ok(())
+        self.commit(next, write)
     }
 
     fn text(&self) -> String {
@@ -153,6 +161,17 @@ impl Saved {
         self.0.retain(|(s, _)| s != ssid);
         self.0.len() != before
     }
+}
+
+fn current_target(selected: &Network, rows: Vec<Network>) -> Option<Network> {
+    rows.into_iter().find(|row| row.id != 0 && row.ssid == selected.ssid && row.security == selected.security)
+}
+
+fn persist_profiles(contents: &str) -> std::io::Result<()> {
+    let staging = "/data/settings.wifi-edit";
+    let result = std::fs::write(staging, contents).and_then(|()| std::fs::rename(staging, SAVED));
+    if result.is_err() { let _ = std::fs::remove_file(staging); }
+    result
 }
 
 fn unhex(s: &str) -> Option<Vec<u8>> {
@@ -207,10 +226,32 @@ fn joined_key(key: Secret, keys: u32, td: u32) -> Secret {
 struct Joining {
     net: Network,
     key: Secret,
-    /// The password typed for it (None: a saved key or an open network).
-    typed: Option<String>,
-    /// The Enterprise page it came from, to show again if it fails.
-    form: Option<Form>,
+    /// False for a one-tap join using a saved key.
+    from_form: bool,
+}
+
+struct JoinFailure {
+    ssid: Vec<u8>,
+    security: Security,
+    code: u32,
+}
+
+impl JoinFailure {
+    fn matches(&self, net: &Network) -> bool {
+        self.ssid == net.ssid && self.security == net.security
+    }
+}
+
+/// Only update the form that initiated the operation if it is still open.
+fn show_form_failure(page: &mut Page, target: &Network, why: &str) -> bool {
+    match page {
+        Page::Enterprise { net, error, .. } | Page::Password { net, error, .. }
+            if net.ssid == target.ssid && net.security == target.security => {
+                *error = Some(why.into());
+                true
+            }
+        _ => false,
+    }
 }
 
 struct Touch {
@@ -229,6 +270,7 @@ pub struct App {
     state: wifi::State,
     saved: Saved,
     joining: Option<Joining>,
+    last_failure: Option<JoinFailure>,
     /// A leave this app asked for.
     leaving: bool,
     scanning: bool,
@@ -251,6 +293,7 @@ impl App {
             state: wifi::state(),
             saved: Saved::load(),
             joining: None,
+            last_failure: None,
             leaving: false,
             scanning: false,
             message: None,
@@ -304,9 +347,16 @@ impl App {
         dirty | self.busy()
     }
 
-    /// The joined network's name, or Phone Internet, for the Settings menu.
+    /// The current Wi-Fi state for the Settings menu.
     pub fn summary() -> String {
         let s = wifi::state();
+        match s.link.as_str() {
+            "unavailable" => return "Wi-Fi unavailable".into(),
+            "off" => return "Wi-Fi off".into(),
+            "reconnecting" => return "Reconnecting…".into(),
+            "connecting" => return "Connecting…".into(),
+            _ => {}
+        }
         if s.hosting {
             "Phone Internet".into()
         } else if s.connected != 0 && !s.ssid.is_empty() {
@@ -329,6 +379,10 @@ impl App {
             joining: self.joining.as_ref().map(|j| j.net.id),
             saved: self.saved.0.iter().map(|(s, _)| s.as_slice()).collect(),
             message: self.message.as_deref(),
+            detail_failure: match &self.page {
+                Page::Details { net } => self.last_failure.as_ref().filter(|e| e.matches(net)).map(|e| e.code),
+                _ => None,
+            },
             scroll: self.scroll,
             pressed: self.pressed,
             keyboard: &self.keyboard,
@@ -341,12 +395,24 @@ impl App {
     }
 
     fn refresh_networks(&mut self) {
-        self.nets = wifi::networks();
+        self.replace_networks(wifi::networks());
+    }
+
+    fn replace_networks(&mut self, mut rows: Vec<Network>) {
         for (ssid, key) in &self.saved.0 {
-            if self.nets.iter().any(|n| n.ssid == *ssid) { continue; }
+            if rows.iter().any(|n| n.ssid == *ssid) { continue; }
             let security = key.security();
-            self.nets.push(Network { id: 0, ssid: ssid.clone(), channel: 0, rssi: None, security });
+            rows.push(Network { id: 0, ssid: ssid.clone(), channel: 0, rssi: None, security });
         }
+        if let Some(Hit::Row(i) | Hit::Inspect(i)) = self.pressed {
+            // A scan can finish between touch-down and lift. Cancel the tap if
+            // the row now names another network or changed to/from saved-only.
+            let same_row = self.nets.get(i).zip(rows.get(i)).is_some_and(|(old, new)| {
+                old.ssid == new.ssid && old.security == new.security && (old.id == 0) == (new.id == 0)
+            });
+            if !same_row { self.pressed = None; }
+        }
+        self.nets = rows;
     }
 
     fn user_busy(&self) -> bool {
@@ -368,16 +434,22 @@ impl App {
         }
     }
 
-    fn join(&mut self, net: Network, key: Secret, typed: Option<String>, form: Option<Form>) {
+    fn join(&mut self, net: Network, key: Secret, from_form: bool) {
         if self.user_busy() {
             return;
         }
+        let Some(net) = current_target(&net, wifi::networks()) else {
+            self.page = Page::List;
+            self.refresh_networks();
+            self.message = Some("Network changed or is out of range. Scan again.".into());
+            return;
+        };
         println!("wifi: joining");
         match wifi::join(net.id, key.pmk().as_ref(), key.credential()) {
             Ok(()) => {
                 self.message = None;
                 self.state.busy = Some("joining".into());
-                self.joining = Some(Joining { net, key, typed, form });
+                self.joining = Some(Joining { net, key, from_form });
             }
             Err(e) if e == "busy" => self.message = Some("Wi-Fi is busy. Try again in a moment.".into()),
             Err(e) => self.message = Some(format!("Couldn't connect: {e}")),
@@ -396,11 +468,11 @@ impl App {
         }
         let saved = self.saved.get(&net.ssid).cloned();
         if let Some(key) = one_tap(net.security, saved) {
-            return self.join(net, key, None, None);
+            return self.join(net, key, false);
         }
         match net.security {
             s if s.personal() => self.ask_password(net, String::new(), None),
-            Security::Enterprise => self.ask_sign_in(net, None, None),
+            Security::Enterprise => self.ask_sign_in(net),
             _ => {
                 self.message = Some(format!("{} uses security this phone can't join", net.name()));
             }
@@ -412,20 +484,12 @@ impl App {
         self.page = Page::Password { net, text, show: false, error, save_only: false };
     }
 
-    /// The Enterprise page, filled in from `form` (a failed attempt) or empty.
-    fn ask_sign_in(&mut self, net: Network, form: Option<Form>, error: Option<String>) {
+    fn ask_sign_in(&mut self, net: Network) {
         self.keyboard = Keyboard::default();
-        let mut form = form.unwrap_or_default();
-        form.certs = wifi::certificates();
-        let authorities: Vec<usize> = (0..form.certs.len()).collect();
-        if form.authority.is_none_or(|i| i >= form.certs.len()) {
-            form.authority = authorities.first().copied();
-        }
-        if form.client.is_none_or(|i| form.certs.get(i).is_none_or(|c| c.key.is_none())) {
-            form.client = form.clients().first().copied();
-        }
-        form.focus = Some(Field::Identity);
-        self.page = Page::Enterprise { net, form, error };
+        let mut form = Form { certs: wifi::certificates(), focus: Some(Field::Identity), ..Default::default() };
+        form.authority = (!form.certs.is_empty()).then_some(0);
+        form.client = form.clients().first().copied();
+        self.page = Page::Enterprise { net, form, error: None };
     }
 
     /// The credential the Enterprise page describes.
@@ -455,10 +519,12 @@ impl App {
         let was = std::mem::replace(&mut self.state, s);
         let finished = self.state.busy.is_none();
         let mut changed = was != self.state;
-        // Something else (the runtime rejoining a saved network) finished: show its scan.
-        if finished && was.busy.is_some() && !self.scanning && self.joining.is_none() && !self.leaving {
+        // An auto-scan may go straight into a join between two UI refreshes.
+        let auto_target_changed = self.state.target.is_some() && self.state.target != was.target;
+        if (auto_target_changed || (finished && was.busy.is_some())) &&
+            !self.scanning && self.joining.is_none() && !self.leaving {
             self.refresh_networks();
-            self.scroll = self.scroll.min(ui::max_scroll(self.nets.len()));
+            self.scroll = self.scroll.min(ui::max_scroll(&self.nets));
             changed = true;
         }
         if finished && self.scanning {
@@ -470,7 +536,7 @@ impl App {
                 _ => {}
             }
             self.refresh_networks();
-            self.scroll = self.scroll.min(ui::max_scroll(self.nets.len()));
+            self.scroll = self.scroll.min(ui::max_scroll(&self.nets));
             println!("wifi: found {} networks", self.nets.len());
             changed = true;
         }
@@ -486,41 +552,42 @@ impl App {
         if finished && self.joining.is_some() {
             let j = self.joining.take().unwrap();
             self.refresh_networks();
-            self.scroll = self.scroll.min(ui::max_scroll(self.nets.len()));
+            self.scroll = self.scroll.min(ui::max_scroll(&self.nets));
             let ok = self.state.connected != 0
                 && matches!(&self.state.last, Some((what, true, _)) if what == "join");
             if ok {
-                println!("wifi: joined");
-                let key = joined_key(j.key, self.state.keys, self.state.transition_disable);
-                self.saved.put_first(&j.net.ssid, key);
-                self.saved.store();
-                self.message = None;
-                self.page = Page::List;
+                self.join_succeeded(j, persist_profiles);
             } else {
                 let code = self.state.last.as_ref().map_or(0, |l| l.2);
                 println!("wifi: join failed ({code})");
-                let why = wifi::reason(code).to_string();
+                let why = wifi::reason(code);
+                if matches!(&self.state.last, Some((what, false, _)) if what == "join") {
+                    self.last_failure = Some(JoinFailure { ssid: j.net.ssid.clone(), security: j.net.security, code });
+                }
                 // Only a refused handshake (52) means the password may be wrong. The
                 // saved key stays saved either way: a timeout or a weak signal must
                 // not lose it, and a new password replaces it only once it works.
-                if let Some(form) = j.form {
-                    self.ask_sign_in(j.net, Some(form), Some(why));
-                } else if code == 52 && j.typed.is_none() && self.saved.contains(&j.net.ssid) {
+                if !j.from_form && code == 52 && j.net.security.personal() && self.saved.contains(&j.net.ssid) {
                     self.ask_password(j.net, String::new(), Some("The saved password didn't work. Enter it again.".into()));
-                } else if let Some(text) = j.typed {
-                    if let Page::Password { error, text: t, .. } = &mut self.page {
-                        *error = Some(why);
-                        *t = text;
-                    } else {
-                        self.message = Some(why);
-                    }
-                } else {
-                    self.message = Some(why);
+                } else if !j.from_form || !show_form_failure(&mut self.page, &j.net, why) {
+                    self.message = Some(why.into());
                 }
             }
             changed = true;
         }
         changed
+    }
+
+    fn join_succeeded(&mut self, j: Joining, write: impl FnOnce(&str) -> std::io::Result<()>) {
+        println!("wifi: joined");
+        if self.last_failure.as_ref().is_some_and(|e| e.matches(&j.net)) {
+            self.last_failure = None;
+        }
+        let key = joined_key(j.key, self.state.keys, self.state.transition_disable);
+        let mut next = self.saved.clone();
+        next.put_first(&j.net.ssid, key);
+        self.message = self.saved.commit(next, write).err().map(|_| "Couldn't save this network".into());
+        self.page = Page::List;
     }
 
     fn hit(&self, x: i32, y: i32) -> Option<Hit> {
@@ -533,8 +600,8 @@ impl App {
                     return Some(Hit::Scan);
                 }
                 if (ui::LIST_TOP..ui::LIST_BOTTOM).contains(&y) {
-                    return (0..self.nets.len()).find(|&i| ui::row_rect(i, self.scroll).contains(x, y)).map(|i| {
-                        if self.saved.contains(&self.nets[i].ssid) && x >= ui::row_rect(i, self.scroll).x1 - 96 {
+                    return (0..self.nets.len()).find(|&i| ui::row_rect(&self.nets, i, self.scroll).contains(x, y)).map(|i| {
+                        if self.saved.contains(&self.nets[i].ssid) && x >= ui::row_rect(&self.nets, i, self.scroll).x1 - 96 {
                             Hit::Inspect(i)
                         } else { Hit::Row(i) }
                     });
@@ -558,13 +625,13 @@ impl App {
             }
             Page::Details { net } => {
                 let here = self.state.is_joined(net);
-                if self.saved.contains(&net.ssid) && net.security.personal() && ui::EDIT.contains(x, y) {
+                if self.saved.contains(&net.ssid) && (net.security.personal() || net.security == Security::Enterprise) && ui::EDIT.contains(x, y) {
                     Some(Hit::Edit)
                 } else if !here && net.id != 0 && self.saved.contains(&net.ssid) && ui::DISCONNECT.contains(x, y) {
                     Some(Hit::ConnectSaved)
                 } else if here && ui::DISCONNECT.contains(x, y) {
                     Some(Hit::Disconnect)
-                } else if self.saved.contains(&net.ssid) && ui::FORGET.contains(x, y) {
+                } else if !self.busy() && self.saved.contains(&net.ssid) && ui::FORGET.contains(x, y) {
                     Some(Hit::Forget)
                 } else {
                     None
@@ -598,6 +665,23 @@ impl App {
                 if let Page::Details { net } = &self.page {
                     let save_only = net.id == 0 || self.state.is_joined(net);
                     let mut net = net.clone();
+                    if net.security == Security::Enterprise {
+                        let Some(Secret::Eap(record)) = self.saved.get(&net.ssid) else { return };
+                        let Some(profile) = credential::parse(record) else { return };
+                        let certs = wifi::certificates();
+                        let form = Form {
+                            save_only: true,
+                            tls: profile.method == credential::METHOD_TLS,
+                            identity: String::from_utf8_lossy(profile.identity).into_owned(),
+                            server: String::from_utf8_lossy(profile.server).into_owned(),
+                            authority: certs.iter().position(|c| c.der == profile.ca),
+                            client: certs.iter().position(|c| c.der == profile.cert && c.key.as_deref() == Some(profile.key)),
+                            certs, focus: Some(Field::Identity), ..Default::default()
+                        };
+                        self.keyboard = Keyboard::default();
+                        self.page = Page::Enterprise { net, form, error: None };
+                        return;
+                    }
                     if save_only {
                         let Some(key) = self.saved.get(&net.ssid) else { return };
                         net.security = key.security();
@@ -625,8 +709,17 @@ impl App {
                         *error = Some("Those details don't fit: a name has at most 64 characters".into());
                         return;
                     };
-                    let (net, form) = (net.clone(), form.clone());
-                    self.join(net, Secret::Eap(record), None, Some(form));
+                    if form.save_only {
+                        if self.saved.edit_profile(&net.ssid, Secret::Eap(record), persist_profiles).is_err() {
+                            *error = Some("Couldn't save sign-in details. Try again.".into());
+                            return;
+                        }
+                        self.page = Page::List;
+                        self.message = Some("Sign-in details saved for the next connection".into());
+                        return;
+                    }
+                    let net = net.clone();
+                    self.join(net, Secret::Eap(record), true);
                     return;
                 }
                 let Page::Password { net, text, error, save_only, .. } = &mut self.page else { return };
@@ -639,13 +732,7 @@ impl App {
                 };
                 *error = None;
                 if *save_only {
-                    let result = self.saved.edit_password(&net.ssid, key, |contents| {
-                        // The staging name is private to Settings under the existing file policy.
-                        let staging = "/data/settings.wifi-edit";
-                        let result = std::fs::write(staging, contents).and_then(|()| std::fs::rename(staging, SAVED));
-                        if result.is_err() { let _ = std::fs::remove_file(staging); }
-                        result
-                    });
+                    let result = self.saved.edit_profile(&net.ssid, key, persist_profiles);
                     if result.is_err() {
                         *error = Some("Couldn't save the password. Try again.".into());
                         return;
@@ -654,8 +741,8 @@ impl App {
                     self.message = Some("Password saved for the next connection".into());
                     return;
                 }
-                let (net, text) = (net.clone(), text.clone());
-                self.join(net, key, Some(text), None);
+                let net = net.clone();
+                self.join(net, key, true);
             }
             Hit::Field(i) => {
                 let Page::Enterprise { form, error, .. } = &mut self.page else { return };
@@ -691,24 +778,33 @@ impl App {
                     Err(e) => self.message = Some(format!("Couldn't disconnect: {e}")),
                 }
             }
-            Hit::Forget => {
-                let Page::Details { net } = &self.page else { return };
-                let net = net.clone();
-                if self.saved.remove(&net.ssid) {
-                    self.saved.store();
-                    self.refresh_networks();
-                }
-                if self.state.is_joined(&net) && !self.busy() && wifi::leave().is_ok() {
-                    self.leaving = true;
-                    self.state.busy = Some("leaving".into());
-                } else {
-                    // Radio may still hold its password from a join that failed.
-                    if !self.busy() {
-                        let _ = wifi::forget();
-                    }
-                    self.page = Page::List;
-                }
-            }
+            Hit::Forget => self.forget(persist_profiles),
+        }
+    }
+
+    fn forget(&mut self, write: impl FnOnce(&str) -> std::io::Result<()>) {
+        // A pending join can still finish and move this profile to the front.
+        if self.busy() { return; }
+        let Page::Details { net } = &self.page else { return };
+        let net = net.clone();
+        let mut next = self.saved.clone();
+        if !next.remove(&net.ssid) { return; }
+        if self.saved.commit(next, write).is_err() {
+            self.message = Some("Couldn't forget this network".into());
+            self.page = Page::List;
+            return;
+        }
+        if self.last_failure.as_ref().is_some_and(|e| e.matches(&net)) {
+            self.last_failure = None;
+        }
+        self.refresh_networks();
+        if self.state.is_joined(&net) && wifi::leave().is_ok() {
+            self.leaving = true;
+            self.state.busy = Some("leaving".into());
+        } else {
+            // Radio may still hold its password from a join that failed.
+            let _ = wifi::forget();
+            self.page = Page::List;
         }
     }
 
@@ -779,7 +875,7 @@ impl App {
                 if matches!(self.page, Page::List) && (y - t.start.1).abs() > 18 {
                     t.dragging = true;
                     self.pressed = None;
-                    self.scroll = (t.scroll0 - (y - t.start.1)).clamp(0, ui::max_scroll(self.nets.len()));
+                    self.scroll = (t.scroll0 - (y - t.start.1)).clamp(0, ui::max_scroll(&self.nets));
                 } else if !t.dragging && self.pressed != self.hit(x, y) {
                     self.pressed = None;
                 }
@@ -813,21 +909,242 @@ mod tests {
         Network { id: 7, rssi: None, channel: 6, security, ssid: b"Home".to_vec() }
     }
 
+    fn test_app() -> App {
+        App {
+            exit: false, page: Page::List, nets: Vec::new(), state: wifi::State::default(), saved: Saved::default(),
+            joining: None, last_failure: None, leaving: false, scanning: false, message: None,
+            scroll: 0, touch: None, pressed: None, keyboard: Keyboard::default(),
+            held_back: None, started: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn radio_disconnect_history_stays_visible_across_profiles_and_link_loss() {
+        let mut app = test_app();
+        let first = net(Security::Wpa2);
+        let other = Network { id: 9, ssid: b"Other".to_vec(), ..first.clone() };
+        let fonts = Fonts::load();
+        let history = |app: &App| {
+            let mut canvas = Canvas::new(violet::W, violet::H);
+            app.draw(&mut canvas, &fonts);
+            // Only the history section above the buttons, after the last live link row.
+            let top = (ui::DISCONNECT.y0 - 122) as usize * violet::W;
+            let end = ui::DISCONNECT.y0 as usize * violet::W;
+            canvas.px[top..end].to_vec()
+        };
+        app.page = Page::Details { net: first.clone() };
+        let empty = history(&app);
+        app.state.deauth = 4;
+        let disconnected = history(&app);
+        assert!(disconnected != empty, "the reason must be visible even with no connection");
+
+        app.state.connected = other.id;
+        app.state.ssid = other.ssid.clone();
+        app.state.channel = 6;
+        app.state.rssi = Some(-55);
+        app.state.gtk_install_seen = true;
+        assert!(history(&app) == disconnected, "viewing another profile keeps the radio history");
+        app.page = Page::Details { net: other };
+        assert!(history(&app) == disconnected, "live link rows stay clear of the history section");
+        app.state.deauth = 0;
+        assert!(history(&app) == empty, "an absent reason leaves the section hidden");
+    }
+
+    #[test]
+    fn rollback_card_replaces_the_pending_target_with_reconnecting() {
+        let mut app = test_app();
+        let target = net(Security::Wpa2);
+        app.joining = Some(Joining { net: target.clone(), key: Secret::Psk([1; 32]), from_form: false });
+        app.state.busy = Some("joining".into());
+        app.state.link = "connecting".into();
+        assert_eq!(ui::status_card(&app.view(), Some(&target)), ("Connecting…".into(), target.name(), true));
+
+        app.state.link = "reconnecting".into();
+        assert_eq!(ui::status_card(&app.view(), Some(&target)), ("Reconnecting…".into(), String::new(), false));
+        assert_eq!(ui::status_card(&app.view(), None), ("Reconnecting…".into(), String::new(), false));
+    }
+
+    #[test]
+    fn pending_join_keeps_forget_disabled_until_its_completion() {
+        let mut app = test_app();
+        let target = net(Security::Wpa2);
+        app.saved.put_first(&target.ssid, Secret::Psk([1; 32]));
+        app.page = Page::Details { net: target.clone() };
+        app.joining = Some(Joining { net: target.clone(), key: Secret::Psk([2; 32]), from_form: true });
+        let (x, y) = (ui::FORGET.x0 + 1, ui::FORGET.y0 + 1);
+        assert_eq!(app.hit(x, y), None);
+        app.forget(|_| panic!("a disabled Forget must leave storage alone"));
+        assert_eq!(app.saved.get(&target.ssid), Some(&Secret::Psk([1; 32])));
+        assert!(matches!(app.page, Page::Details { .. }));
+
+        let finished = app.joining.take().unwrap();
+        app.join_succeeded(finished, |_| Ok(()));
+        assert_eq!(app.saved.get(&target.ssid), Some(&Secret::Psk([2; 32])));
+        app.page = Page::Details { net: target };
+        assert_eq!(app.hit(x, y), Some(Hit::Forget));
+    }
+
+    #[test]
+    fn failed_storage_preserves_join_priority_and_forget_keeps_the_profile_connected() {
+        let mut app = test_app();
+        let target = net(Security::Wpa2);
+        app.saved.put_first(&target.ssid, Secret::Psk([1; 32]));
+        app.saved.put_first(b"Other", Secret::Open);
+        let before = app.saved.text();
+        app.state.connected = target.id;
+        app.state.ssid = target.ssid.clone();
+        app.join_succeeded(Joining { net: target.clone(), key: Secret::Psk([2; 32]), from_form: true }, |text| {
+            let next = Saved::parse(text);
+            assert_eq!(next.0[0], (target.ssid.clone(), Secret::Psk([2; 32])));
+            Err(std::io::ErrorKind::Other.into())
+        });
+        assert_eq!(app.saved.text(), before);
+        assert_eq!(app.message.as_deref(), Some("Couldn't save this network"));
+
+        app.page = Page::Details { net: target.clone() };
+        app.last_failure = Some(JoinFailure { ssid: target.ssid.clone(), security: target.security, code: 52 });
+        app.forget(|text| {
+            assert_eq!(Saved::parse(text).0, vec![(b"Other".to_vec(), Secret::Open)]);
+            Err(std::io::ErrorKind::Other.into())
+        });
+        assert_eq!(app.saved.text(), before);
+        assert!(app.state.is_joined(&target));
+        assert!(!app.leaving && app.last_failure.is_some());
+        assert_eq!(app.message.as_deref(), Some("Couldn't forget this network"));
+    }
+
+    #[test]
+    fn delayed_enterprise_error_keeps_back_navigation_and_the_form_being_edited() {
+        let target = net(Security::Enterprise);
+        let mut page = Page::List;
+        assert!(!show_form_failure(&mut page, &target, "Failed"));
+        assert!(matches!(page, Page::List));
+        let form = Form { focus: Some(Field::Server), ..Default::default() };
+        let mut page = Page::Enterprise { net: target.clone(), form, error: None };
+        assert!(show_form_failure(&mut page, &target, "Failed"));
+        assert!(matches!(page, Page::Enterprise { form, error: Some(reason), .. }
+            if form.focus == Some(Field::Server) && reason == "Failed"));
+    }
+
+    #[test]
+    fn last_error_follows_a_profile_across_scans_but_never_a_reused_id_or_security_change() {
+        let target = net(Security::Wpa2);
+        let error = JoinFailure { ssid: target.ssid.clone(), security: target.security, code: 57 };
+        assert!(error.matches(&Network { id: 0, ..target.clone() }));
+        assert!(!error.matches(&Network { security: Security::Open, ..target.clone() }));
+        assert!(!error.matches(&Network { ssid: b"Other".to_vec(), ..target }));
+    }
+
+    #[test]
+    fn reordered_results_cancel_both_network_and_info_taps() {
+        let first = net(Security::Wpa2);
+        let other = Network { ssid: b"Other".to_vec(), id: 8, ..first.clone() };
+        let y = ui::LIST_TOP + 40;
+        for (x, hit) in [(100, Hit::Row(0)), (650, Hit::Inspect(0))] {
+            let mut app = test_app();
+            if matches!(hit, Hit::Inspect(_)) {
+                app.saved = Saved(vec![(first.ssid.clone(), Secret::Psk([1; 32])), (other.ssid.clone(), Secret::Psk([2; 32]))]);
+            }
+            app.replace_networks(vec![first.clone(), other.clone()]);
+            app.touch(TOUCH_DOWN, x, y);
+            assert_eq!(app.pressed, Some(hit));
+            app.replace_networks(vec![other.clone(), first.clone()]);
+            assert_eq!(app.pressed, None);
+            app.touch(TOUCH_UP, x, y);
+            assert!(matches!(app.page, Page::List));
+        }
+    }
+
+    #[test]
+    fn a_held_row_accepts_a_new_access_point_but_cancels_a_security_or_availability_change() {
+        let mut app = test_app();
+        let first = net(Security::Wpa2);
+        let replacement = Network { id: 42, channel: 11, ..first.clone() };
+        let (x, y) = (100, ui::LIST_TOP + 40);
+        app.replace_networks(vec![first.clone()]);
+        app.touch(TOUCH_DOWN, x, y);
+        app.replace_networks(vec![replacement.clone()]);
+        app.touch(TOUCH_UP, x, y);
+        assert!(matches!(&app.page, Page::Password { net, .. } if net.id == replacement.id));
+
+        app.page = Page::List;
+        app.touch(TOUCH_DOWN, x, y);
+        app.replace_networks(vec![Network { security: Security::Open, ..replacement }]);
+        assert_eq!(app.pressed, None);
+        app.touch(TOUCH_UP, x, y);
+        assert!(matches!(app.page, Page::List));
+
+        app.saved = Saved(vec![(first.ssid.clone(), Secret::Psk([1; 32]))]);
+        app.replace_networks(Vec::new());
+        app.touch(TOUCH_DOWN, x, y);
+        app.replace_networks(vec![first]);
+        assert_eq!(app.pressed, None);
+        app.touch(TOUCH_UP, x, y);
+        assert!(matches!(app.page, Page::List));
+    }
+
+    #[test]
+    fn saved_section_heading_stays_outside_touch_targets_and_last_row_scrolls_into_view() {
+        let nearby = net(Security::Open);
+        let saved = Network { id: 0, ..net(Security::Wpa2) };
+        let mut rows = vec![nearby; 8];
+        rows.push(saved.clone());
+        let a = ui::row_rect(&rows, 7, 0);
+        let b = ui::row_rect(&rows, 8, 0);
+        assert!(b.y0 - a.y1 >= 48);
+        let bottom = ui::row_rect(&rows, 8, ui::max_scroll(&rows));
+        assert!(bottom.y1 <= ui::LIST_BOTTOM && bottom.y0 >= ui::LIST_TOP);
+        assert_eq!(ui::row_rect(&[saved], 0, 0).y0, ui::LIST_TOP);
+        assert_eq!(ui::max_scroll(&[]), 0);
+    }
+
     #[test]
     fn editing_a_saved_password_keeps_priority_and_preserves_the_old_key_on_write_failure() {
         let mut saved = Saved::default();
         saved.put_first(b"offline", Secret::Psk([1; 32]));
         saved.put_first(b"current", Secret::Psk([2; 32]));
         let before = saved.text();
-        assert!(saved.edit_password(b"offline", Secret::Psk([3; 32]), |_| Err(std::io::ErrorKind::Other.into())).is_err());
+        assert!(saved.edit_profile(b"offline", Secret::Psk([3; 32]), |_| Err(std::io::ErrorKind::Other.into())).is_err());
         assert_eq!(saved.text(), before);
-        saved.edit_password(b"offline", Secret::Psk([3; 32]), |s| {
+        saved.edit_profile(b"offline", Secret::Psk([3; 32]), |s| {
             let parsed = Saved::parse(s);
             assert_eq!(parsed.0[0].0, b"current");
             assert_eq!(parsed.get(b"offline"), Some(&Secret::Psk([3; 32])));
             Ok(())
         }).unwrap();
         assert_eq!(saved.get(b"offline"), Some(&Secret::Psk([3; 32])));
+    }
+
+    #[test]
+    fn selection_survives_rescans_and_rejects_reused_ids_or_security_changes() {
+        let selected = net(Security::Wpa2);
+        let reused = Network { ssid: b"Other".to_vec(), ..selected.clone() };
+        let changed = Network { security: Security::Open, ..selected.clone() };
+        let current = Network { id: 42, ..selected.clone() };
+        assert!(current_target(&selected, vec![reused.clone(), changed.clone()]).is_none());
+        assert_eq!(current_target(&selected, vec![changed, reused, current]).unwrap().id, 42);
+    }
+
+    #[test]
+    fn enterprise_edit_checks_profile_identity_and_preserves_the_previous_record_on_failure() {
+        let selected = net(Security::Enterprise);
+        let mut form = Form {
+            identity: "user".into(), password: "example".into(), server: "server.test".into(),
+            certs: vec![wifi::Certificate { name: "test".into(), der: vec![1, 2], key: None }],
+            authority: Some(0), ..Default::default()
+        };
+        let old = App::sign_in(&selected, &form).unwrap();
+        let mut saved = Saved::default();
+        saved.put_first(&selected.ssid, Secret::Eap(old.clone()));
+        form.password = "replacement".into();
+        let next = App::sign_in(&selected, &form).unwrap();
+        assert!(saved.edit_profile(&selected.ssid, Secret::Eap(next.clone()), |_| Err(std::io::ErrorKind::Other.into())).is_err());
+        assert_eq!(saved.get(&selected.ssid), Some(&Secret::Eap(old)));
+        let other = Network { ssid: b"Other".to_vec(), ..selected.clone() };
+        let mismatch = App::sign_in(&other, &form).unwrap();
+        assert!(saved.edit_profile(&selected.ssid, Secret::Eap(mismatch), |_| panic!()).is_err());
+        saved.edit_profile(&selected.ssid, Secret::Eap(next.clone()), |_| Ok(())).unwrap();
+        assert_eq!(saved.get(&selected.ssid), Some(&Secret::Eap(next)));
     }
 
     #[test]
@@ -922,11 +1239,13 @@ mod preview {
             net(13, "Old router", 6, Security::Other),
         ];
         let kb = Keyboard::default();
-        let joined = wifi::State { connected: 7, ssid: b"LouieDog".to_vec(), ..Default::default() };
+        let joined = wifi::State { connected: 7, ssid: b"LouieDog".to_vec(), channel: 6, rssi: Some(-55),
+            rekeys: 2, gtk_install_seen: true, deauth: 4, ..Default::default() };
+        let disconnected = wifi::State { deauth: 4, ..Default::default() };
         let idle = wifi::State::default();
         let base = |page: &'static Page| ui::View {
             page, nets: &nets, state: &joined, connected_name: "LouieDog".into(), hosting: false, busy: None,
-            joining: None, saved: vec![b"LouieDog".as_slice()], message: None, scroll: 0, pressed: None, keyboard: &kb, phase: 0.3,
+            joining: None, saved: vec![b"LouieDog".as_slice()], message: None, detail_failure: None, scroll: 0, pressed: None, keyboard: &kb, phase: 0.3,
         };
         let list: &'static Page = Box::leak(Box::new(Page::List));
         let pw: &'static Page = Box::leak(Box::new(Page::Password {
@@ -949,11 +1268,19 @@ mod preview {
         };
         let enterprise: &'static Page = Box::leak(Box::new(Page::Enterprise { net: nets[3].clone(), form, error: None }));
         let wpa3: &'static Page = Box::leak(Box::new(Page::Password { net: nets[4].clone(), text: "pw".into(), save_only: false, show: false, error: None }));
+        let saved_rows = vec![nets[1].clone(), net(0, "Saved test profile", 0, Security::Enterprise)];
+        let mut saved_list = base(list);
+        saved_list.nets = &saved_rows;
+        saved_list.saved = vec![&saved_rows[1].ssid];
+        let mut failed = base(Box::leak(Box::new(Page::Details { net: saved_rows[1].clone() })));
+        failed.state = &disconnected;
+        failed.detail_failure = Some(61);
+        failed.saved = vec![&saved_rows[1].ssid];
         let mut joining = base(list);
         joining.state = &idle;
         joining.joining = Some(9);
         let mut c = violet::Canvas::new(violet::W, violet::H);
-        for (name, v) in [("list", base(list)), ("joining", joining), ("password", base(pw)), ("details", base(details)), ("enterprise", base(enterprise)), ("wpa3", base(wpa3))] {
+        for (name, v) in [("list", base(list)), ("saved", saved_list), ("failed", failed), ("joining", joining), ("password", base(pw)), ("details", base(details)), ("enterprise", base(enterprise)), ("wpa3", base(wpa3))] {
             ui::draw(&mut c, &fonts, &v);
             let bytes: Vec<u8> = c.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
             std::fs::write(format!("{dir}/{name}.rgba"), bytes).unwrap();

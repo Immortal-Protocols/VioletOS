@@ -1,7 +1,7 @@
 #[path = "../../moto-g-pure/passive_scan.rs"]
 pub mod passive_scan;
 
-use crate::protocol::{Message, JOIN_HANDSHAKE_TIMEOUT, JOIN_NO_ADDRESS, JOIN_NO_ANSWER, OK, SCAN_OPEN, SCAN_WPA2};
+use crate::protocol::{Message, SCAN_OPEN, SCAN_WPA2};
 use passive_scan::{AccessPoint, ScanResults};
 
 pub fn frequency(ap: &AccessPoint) -> Option<u32> {
@@ -33,6 +33,11 @@ fn ranked_candidate<const N: usize>(results: &ScanResults<N>, ssid: &[u8], open:
         .filter(|ap| ap.open == open && &ap.ssid[..ap.ssid_len] == ssid && frequency(ap).is_some())
         .filter(|ap| after.is_none_or(|last| rank(ap) > rank(last)))
         .min_by_key(|ap| rank(ap)).copied()
+}
+
+/// Advance to another currently joinable radio on the same ESS during relink.
+pub fn relink_candidate<const N: usize>(results: &ScanResults<N>, last: &AccessPoint) -> Option<AccessPoint> {
+    next_candidate(results, last, Some(last)).or_else(|| next_candidate(results, last, None))
 }
 
 pub fn scan_entry<const N: usize>(results: &ScanResults<N>, index: usize) -> Message {
@@ -98,28 +103,4 @@ pub fn select<const N: usize>(results: &ScanResults<N>, previous: &[ScanIdentity
     let current_id = if now.is_some() { id } else { ap.profile_id() };
     ap.mfp = 0;
     Some((ap, current_id))
-}
-
-/// Attempt the requested ESS on up to three radios before restoring the old
-/// link. A failed switch always returns the target's failure to Settings.
-pub fn join_or_restore(
-    id: u32, mut candidate: AccessPoint, pmk: &[u8; 32],
-    previous: Option<(u32, AccessPoint, &[u8; 32])>,
-    mut next: impl FnMut(&AccessPoint) -> Option<AccessPoint>,
-    mut attempt: impl FnMut(u32, AccessPoint, &[u8; 32]) -> Message,
-) -> Message {
-    let mut reply = attempt(id, candidate, pmk);
-    for _ in 1..3 {
-        if reply.op == OK || !matches!(reply.value, JOIN_NO_ANSWER | JOIN_HANDSHAKE_TIMEOUT | JOIN_NO_ADDRESS) {
-            break;
-        }
-        let Some(ap) = next(&candidate) else { break };
-        candidate = ap;
-        candidate.mfp = 0;
-        reply = attempt(id, candidate, pmk);
-    }
-    if reply.op != OK {
-        if let Some((old_id, ap, key)) = previous { attempt(old_id, ap, key); }
-    }
-    reply
 }

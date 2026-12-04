@@ -91,7 +91,7 @@ build/sel4/fogona/fogona-host status
 ```
 
 For Wi-Fi trials, use `fogona-host wifi-health`. It requests only the radio
-stage, last AP disconnect reason, per-boot totals for each event type, and
+stage, last AP disconnect reason, modem state change count, packet counters, per-boot totals for each event type, and
 the last 16 Wi-Fi events. Totals continue accumulating after older events
 leave the ring. Each record carries the time in milliseconds since
 boot and an event code in the high 32 bits of `wifi_event_code_detail`.
@@ -99,6 +99,30 @@ Codes 1–9 indicate scan completion, scan failure, AP disconnect or kickout,
 station-stop timeout, group-key reply sent, authentication failure, DHCP
 success, DHCP failure and modem transport loss, respectively. The low word
 carries the firmware scan reason or the AP disconnect reason where available.
+For modem transport loss, detail 1 means the active channel closed, 2 means the
+transport stopped at an unsupported control command, and 3 means a rejected
+record length. Older builds use 0 for an unspecified cause. Waiting for credits
+or more data produces no transport-loss event.
+Channel and signal come from the same connected sample as Settings. The USB signal is the magnitude of the negative dBm estimate (zero means unknown). Both fields clear on disconnect. The packet fields count beacon observations, submitted transmissions, busy submissions, unacknowledged completions, delivered receive packets and full receive queues. The TX slot field is a bitmap of outstanding transmissions. Association refusals, EAPOL first messages, successful handshakes, rejected or timed-out handshakes, key-install failures, AP disconnects and firmware kickouts have separate totals. The keepalive capability field is 0 until firmware reports its services, 1 when the service is absent and 2 when present. Submissions count keepalive commands accepted by the host transport. The interval is the requested period in seconds for the current connection and clears on teardown or transport loss. Observing an over-the-air keepalive requires separate verification.
+
+`wifi_rekeys` (app field `rekeys`) counts post-authorization group-key replies submitted to the local transport, including repeated replies. `wifi_gtk_install_seen` (app field `gtk_install_seen`) becomes 1 when firmware confirms a group-key install submitted on an already-authorized link. The completion identifies the interface, peer, group flag and key index, but carries no request ID. Radio therefore considers only the first group submission for each index since initialization, including index use during the initial handshake. It discards pending observations on teardown or transport loss and retires reused indices. A zero means there is no conclusive observation. A transition to 1 dates one observation to the sampling interval. The value stays set across reconnects until Radio restarts. Access-point acceptance requires separate evidence.
+
+`wifi_rx_wpa2_ccmp_confirmed` and `wifi_rx_wpa2_unclassified` count ordinary WPA2 data deliveries queued for the network stack. They saturate at the maximum unsigned 32-bit value. The confirmed total requires a completed native Wi-Fi descriptor for a single MSDU, with the original Protected bit, CCMP cipher and clear receive error flags. Other deliveries on the authorized WPA2 link, including ambiguous aggregates and fragments, enter the unclassified total. Open links and EAPOL are excluded. `wifi_rx_wpa2_rejected` counts otherwise eligible ordinary data withheld before enqueue when that same complete descriptor positively identifies a protection failure. This includes a clear original frame corroborated by a no-cipher or encryption-required report, and a protected frame using another documented cipher. Contradictory or reserved metadata remains unclassified and follows the usual receive path. Earlier transport, decryption and FCS drops occur before this counter. The inputs are the WCN3990 [HTT ring offsets and descriptor layout](https://codebrowser.dev/linux/linux/drivers/net/wireless/ath/ath10k/htt.h.html#244), [status fields](https://codebrowser.dev/linux/linux/drivers/net/wireless/ath/ath10k/rx_desc.h.html#257) and [Linux first/last MSDU handling](https://codebrowser.dev/linux/linux/drivers/net/wireless/ath/ath10k/htt_rx.c.html#1963).
+
+For the latest successful scan, `wifi_scan_time_valid` indicates that Radio observed both WMI STARTED and COMPLETED. `wifi_scan_ms` measures the elapsed time between those notifications. `wifi_scan_visit_samples` counts foreign-channel entries paired with an exit or return-to-BSS notification, and `wifi_scan_visit_max_ms` gives the longest such interval. Radio timestamps event receipt. A zero sample count means no complete visit was observed. Durations and visit counts saturate at 65,535. `wifi_scan_results` is the number of access-point entries in Radio's scan table at successful completion (0–64). Multiple radios with the same network name may appear as one row in Settings. When all 64 entries are occupied, a connected scan keeps the currently associated radio if the scan observes it. Stronger observations can replace the weakest other entry, even when many radios share the same network name. Joining still requires an eligible entry in the current results.
+
+The passive scan requests 120 ms per channel when the station is associated and authorized, and 150 ms during discovery and recovery. Both requests cover the same 36 channels.
+
+For an idle soak, connect in Settings and supply the verified USB location and duration. Run this from the repository root with `fogona-host` on PATH (or pass `--host` with its path).
+
+```sh
+python3 targets/moto-g-play-2024/wifi_soak.py --location "$FOGONA_LOCATION" --seconds 3600 --interval 30
+```
+
+The observer reads only `wifi-health` and prints one JSON summary of changes since the first sample. `group_reply_submissions` counts submitted replies. The optional sticky `wifi_gtk_install_seen` flag records a firmware-confirmed group install on a previously unused group index after authorization. Only a 0-to-1 transition between continuous samples of the same connected lease dates a confirmation. An initial 1 is historical. A missing or unchanged flag leaves later rotations unverified. Keepalive submissions count firmware configuration requests. RX/TX progress indicates Radio activity; application RTT and packet delivery need a separate traffic test.
+
+Exit 0 indicates sampled stability, 1 an observed failure, and 2 incomplete evidence. Stage 6 and an existing DHCP success are required. Missing reads, gaps over two intervals, counter decreases and a new lease interrupt continuity. An entirely idle trace with no advancing data or rekey counters cannot establish fresh activity. The USB page has no boot identifier; a reset that recreates every sampled counter between polls is undetectable.
+
 The regular `status` command also reads application logs.
 
 ## On-device checkpoints

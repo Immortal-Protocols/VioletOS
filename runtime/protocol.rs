@@ -124,6 +124,12 @@ pub const RADIO_MEMORY: u32 = 0x4058;
 pub const RADIO_PREPARE_POWER: u32 = 0x4052;
 pub const RADIO_RELEASE_POWER:u32=0x405f;
 pub const RADIO_RETAIN_POWER:u32=0x4053;
+// Radio lane worker protocol. Long Fogona operations yield a token; the
+// worker keeps the original caller's ticket pending until the result is ready.
+pub const RADIO_PENDING: u32 = 0x40e0;
+/// Private continuation cancellation and worker-only provenance on a join request.
+pub const RADIO_CANCEL: u32 = 0x40e1;
+pub const RADIO_AUTO_JOIN: u32 = 0x40e2;
 pub const RADIO_DIAGNOSTIC: u32 = 1 << 31;
 pub const POWER_MILLIVOLTS: u32 = 1 << 31;
 // Power sub-requests in `value` under the POWER key (services/power/process.rs).
@@ -269,8 +275,9 @@ pub const SCAN_EAP: u32 = 1 << 19;
 pub const PROFILE: u32 = 27;
 /// GET PROFILE arg flag: Radio can validate a switch target and attempt rollback.
 /// Its data bytes 0..4 hold channel, signed RSSI (zero if unknown), reconnecting,
-/// and available. Bytes 4..8 and 8..12 hold the group rekey response count and
-/// last disconnect reason as little-endian u32s.
+/// and available. Bytes 4..8 and 8..12 hold locally submitted group-key replies
+/// and the last disconnect reason as little-endian u32s. Byte 12 is 1 once
+/// Radio has witnessed a firmware-confirmed group install after authorization.
 pub const PROFILE_SWITCH: u32 = 1 << 8;
 /// The network is no longer in range (or was not in the last scan).
 pub const JOIN_NOT_FOUND: u32 = 49;

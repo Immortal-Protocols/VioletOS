@@ -443,11 +443,18 @@ impl Net {
     /// (the network bridge reads into its window): how many.
     pub fn recv_into(&mut self, slot: usize, out: &mut [u8]) -> usize {
         let n = (self.rx_ready(slot) as usize).min(out.len());
+        if n == 0 { return 0; }
         core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
         let tail = get(slot, 10);
-        for (k, o) in out[..n].iter_mut().enumerate() {
-            *o = unsafe { rx(slot).add((tail.wrapping_add(k as u32) % RX) as usize).read_volatile() };
+        // Radio published these bytes before its head, and cannot reuse their
+        // storage until we publish the tail. The socket window is shared RAM.
+        let start = (tail % RX) as usize;
+        let first = n.min(RX as usize - start);
+        unsafe {
+            core::ptr::copy_nonoverlapping(rx(slot).add(start), out.as_mut_ptr(), first);
+            core::ptr::copy_nonoverlapping(rx(slot), out.as_mut_ptr().add(first), n - first);
         }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
         set(slot, 10, tail.wrapping_add(n as u32));
         n
     }

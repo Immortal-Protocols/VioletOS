@@ -673,9 +673,16 @@ static unsigned fg_wifi_health(unsigned char *dst, unsigned cap) {
     unsigned p = 0;
     p = fg_append_kv(dst, p, cap, "wifi_stage ", fg_wlan_status->stage);
     p = fg_append_kv(dst, p, cap, "wifi_rekeys ", fg_wlan_status->wifi_rekeys);
+    p = fg_append_kv(dst, p, cap, "wifi_gtk_install_seen ", fg_wifi_totals(fg_wlan_status)->gtk_install_seen);
     p = fg_append_kv(dst, p, cap, "wifi_reason ", fg_wlan_status->wifi_reason);
     p = fg_append_kv(dst, p, cap, "wifi_stop_timeouts ", fg_wlan_status->wifi_stop_failures);
     volatile const struct FgWifiTotals *totals = fg_wifi_totals(fg_wlan_status);
+    union FgScanSample scan = { .word = __atomic_load_n(&totals->last_scan_sample, __ATOMIC_RELAXED) };
+    p = fg_append_kv(dst, p, cap, "wifi_scan_time_valid ", scan.values.valid);
+    p = fg_append_kv(dst, p, cap, "wifi_scan_results ", scan.values.result_count);
+    p = fg_append_kv(dst, p, cap, "wifi_scan_ms ", scan.values.duration_ms);
+    p = fg_append_kv(dst, p, cap, "wifi_scan_visit_samples ", scan.values.visits);
+    p = fg_append_kv(dst, p, cap, "wifi_scan_visit_max_ms ", scan.values.max_visit_ms);
     p = fg_append_kv(dst, p, cap, "wifi_scan_ok ", totals->scan_ok);
     p = fg_append_kv(dst, p, cap, "wifi_scan_fail ", totals->scan_fail);
     p = fg_append_kv(dst, p, cap, "wifi_link_lost ", totals->link_lost);
@@ -683,6 +690,30 @@ static unsigned fg_wifi_health(unsigned char *dst, unsigned cap) {
     p = fg_append_kv(dst, p, cap, "wifi_dhcp_ok ", totals->dhcp_ok);
     p = fg_append_kv(dst, p, cap, "wifi_dhcp_fail ", totals->dhcp_fail);
     p = fg_append_kv(dst, p, cap, "wifi_transport_lost ", totals->transport_lost);
+    p = fg_append_kv(dst, p, cap, "wifi_beacons ", totals->beacons);
+    p = fg_append_kv(dst, p, cap, "wifi_tx_submitted ", totals->tx_submitted);
+    p = fg_append_kv(dst, p, cap, "wifi_tx_busy ", totals->tx_busy);
+    p = fg_append_kv(dst, p, cap, "wifi_tx_no_ack ", totals->tx_no_ack);
+    p = fg_append_kv(dst, p, cap, "wifi_rx_delivered ", totals->rx_delivered);
+    p = fg_append_kv(dst, p, cap, "wifi_rx_wpa2_ccmp_confirmed ", totals->rx_wpa2_ccmp_confirmed);
+    p = fg_append_kv(dst, p, cap, "wifi_rx_wpa2_unclassified ", totals->rx_wpa2_unclassified);
+    p = fg_append_kv(dst, p, cap, "wifi_rx_wpa2_rejected ", totals->rx_wpa2_rejected);
+    p = fg_append_kv(dst, p, cap, "wifi_rx_queue_full ", totals->rx_queue_full);
+    p = fg_append_kv(dst, p, cap, "wifi_tx_slots ", totals->tx_slots);
+    p = fg_append_kv(dst, p, cap, "wifi_assoc_fail ", totals->assoc_fail);
+    p = fg_append_kv(dst, p, cap, "wifi_eapol_m1 ", totals->eapol_m1);
+    p = fg_append_kv(dst, p, cap, "wifi_eapol_ok ", totals->eapol_ok);
+    p = fg_append_kv(dst, p, cap, "wifi_eapol_fail ", totals->eapol_fail);
+    p = fg_append_kv(dst, p, cap, "wifi_peer_disconnect ", totals->peer_disconnect);
+    p = fg_append_kv(dst, p, cap, "wifi_kickout ", totals->kickout);
+    p = fg_append_kv(dst, p, cap, "wifi_key_install_fail ", totals->key_install_fail);
+    unsigned link_sample = totals->link_sample;
+    p = fg_append_kv(dst, p, cap, "wifi_channel ", link_sample & 255);
+    p = fg_append_kv(dst, p, cap, "wifi_signal_dbm_magnitude ", (link_sample >> 8) & 255);
+    p = fg_append_kv(dst, p, cap, "wifi_keepalive_capability ", totals->keepalive_capability);
+    p = fg_append_kv(dst, p, cap, "wifi_keepalive_submissions ", totals->keepalive_submissions);
+    p = fg_append_kv(dst, p, cap, "wifi_keepalive_interval ", totals->keepalive_interval);
+    p = fg_append_kv(dst, p, cap, "modem_state_changes ", fg_wlan_status->modem_changes);
     unsigned head = fg_wlan_status->wifi_head;
     for (unsigned n = head < 16 ? head : 16; n; --n) {
       volatile const struct FgWifiEventRecord *e = &fg_wlan_status->wifi_events[(head - n) % 16];
@@ -841,6 +872,7 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
     p = fg_append_kv(dst, p, cap, "modem_state  ", fg_wlan_status->modem_state);
     p = fg_append_kv(dst, p, cap, "modem_changes ", fg_wlan_status->modem_changes);
     p = fg_append_kv(dst, p, cap, "wifi_rekeys ", fg_wlan_status->wifi_rekeys);
+    p = fg_append_kv(dst, p, cap, "wifi_gtk_install_seen ", fg_wifi_totals(fg_wlan_status)->gtk_install_seen);
     p = fg_append_kv(dst, p, cap, "wifi_reason ", fg_wlan_status->wifi_reason);
     p = fg_append_kv(dst, p, cap, "wifi_stop_timeouts ", fg_wlan_status->wifi_stop_failures);
     p = fg_append_kv(dst, p, cap, "wifi_ready   ", fg_wlan_status->ready);
@@ -1047,7 +1079,7 @@ static void fg_handle_setup(void) {
   } else if ((bmReq & 0x60) == 0x40) {
 #ifdef FOGONA_WLAN_LOADER
     if (bmReq == 0xc0 && bReq == 0x57) {
-      static unsigned char health[2048];
+      static unsigned char health[3072];
       unsigned len = fg_wifi_health(health, wLen < sizeof(health) ? wLen : sizeof(health));
       for (unsigned i = 0; i < len; ++i) fg_ep0_data_buf[i] = health[i];
       fg_ep0_tx_len = len; fg_ep0_state = 1;

@@ -148,6 +148,21 @@ test-unit:
 	@# tests inside inflate.rs, slots.rs, names.rs, loopback.rs, sockaddr.rs,
 	@# sntp.rs, lifecycle.rs and the other modules open/mod.rs there builds.
 	HOST_RUSTC="$(HOST_RUSTC)" tests/integration/run.sh
+	"$(HOST_RUSTC)" --edition=2021 --test -O targets/moto-g-play-2024/wlan/service_host.rs -o build/tests/fogona-radio
+	build/tests/fogona-radio
+	cc -std=c11 -Wall -Wextra -O2 targets/moto-g-play-2024/wlan/test_scan_timing.c -o build/tests/fogona-scan-timing
+	build/tests/fogona-scan-timing
+	cc -std=c11 -Wall -Wextra -O2 targets/moto-g-play-2024/wlan/test_scan_request.c -o build/tests/fogona-scan-request
+	build/tests/fogona-scan-request
+	$(PYTHON) targets/moto-g-play-2024/test_wifi_soak.py
+	cc -std=c11 -Wall -Wextra -O2 targets/moto-g-play-2024/wlan/test_htt_tx.c -o build/tests/fogona-htt-tx
+	build/tests/fogona-htt-tx
+	cc -std=c11 -Wall -Wextra -O2 targets/moto-g-play-2024/wlan/test_htt_rx.c -o build/tests/fogona-htt-rx
+	build/tests/fogona-htt-rx
+	cc -std=c11 -Wall -Wextra -O2 targets/moto-g-play-2024/wlan/test_gtk_witness.c -o build/tests/fogona-gtk-witness
+	build/tests/fogona-gtk-witness
+	cc -std=c11 -Wall -Wextra -O2 targets/moto-g-play-2024/wlan/test_ce_rx.c -o build/tests/fogona-ce-rx
+	build/tests/fogona-ce-rx
 	"$(HOST_RUSTC)" --edition=2021 --test -O services/audio/mic.rs -o build/tests/mic
 	build/tests/mic
 	"$(HOST_RUSTC)" --edition=2021 --test -O services/audio/protect.rs -o build/tests/protect

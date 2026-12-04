@@ -219,7 +219,7 @@ int station_relay_info(unsigned char *password, unsigned *len) {
   *len = relay_password_len;
   return 1;
 }
-int station_net_join(const unsigned char *mac) {
+int station_net_begin_join(const unsigned char *mac) {
   station_net_close();
   failed = 0;
   if (!initialized) {
@@ -234,14 +234,25 @@ int station_net_join(const unsigned char *mac) {
   netif_set_default(&iface);
   netif_set_up(&iface);
   netif_set_link_up(&iface);
+  if (dhcp_start(&iface) == ERR_OK) return 1;
+  station_net_close();
+  return 0;
+}
+
+// 1 = bound, 0 = still acquiring, -1 = interface failed.
+int station_net_join_step(void) {
+  if (!attached || failed) return -1;
+  station_net_poll();
+  return failed ? -1 : !!dhcp_supplied_address(&iface);
+}
+
+int station_net_join(const unsigned char *mac) {
+  if (!station_net_begin_join(mac)) return 0;
   unsigned start = sys_now();
-  if (dhcp_start(&iface) == ERR_OK) {
-    // Some networks take well over 15 s to offer an address.
-    while (!failed && sys_now() - start < 30000) {
-      station_net_poll();
-      if (!failed && dhcp_supplied_address(&iface))
-        return 1;
-    }
+  while (sys_now() - start < 30000) {
+    int status = station_net_join_step();
+    if (status > 0) return 1;
+    if (status < 0) break;
   }
   station_net_close();
   return 0;

@@ -61,7 +61,7 @@ void fg_wifi_event(unsigned code, unsigned detail)
     case FG_SCAN_FAIL:      ++totals->scan_fail; break;
     case FG_LINK_LOST:      ++totals->link_lost; s->wifi_reason = detail; break;
     case FG_STOP_TIMEOUT:   ++s->wifi_stop_failures; break;
-    case FG_KEY_RENEWED:    ++s->wifi_rekeys; break;
+    case FG_GROUP_REPLY_SUBMITTED:    ++s->wifi_rekeys; break;
     case FG_AUTH_FAIL:      ++totals->auth_fail; break;
     case FG_DHCP_OK:        ++totals->dhcp_ok; break;
     case FG_DHCP_FAIL:      ++totals->dhcp_fail; break;
@@ -71,11 +71,18 @@ void fg_wifi_event(unsigned code, unsigned detail)
     s->wifi_head = head + 1;
 }
 
-void fg_wifi_counts(uint32_t *rekeys, uint32_t *reason)
+void fg_wifi_signal(uint32_t channel, int32_t rssi)
+{
+    uint32_t magnitude = rssi < 0 && rssi >= -128 ? (uint32_t)-rssi : 0;
+    fg_wifi_totals(handoff)->link_sample = (magnitude << 8) | channel;
+}
+
+unsigned fg_wifi_counts(uint32_t *rekeys, uint32_t *reason)
 {
     volatile struct FgWlanHandoff *s = handoff;
     *rekeys = s->wifi_rekeys;
     *reason = s->wifi_reason;
+    return fg_wifi_totals(s)->gtk_install_seen;
 }
 
 void fg_radio_stage(unsigned stage)

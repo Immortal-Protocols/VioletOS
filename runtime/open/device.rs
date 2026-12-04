@@ -1361,12 +1361,12 @@ impl Runtime {
             Kind::Tcp { slot: None, .. } => return -107, // ENOTCONN
             Kind::Tcp { slot: Some(slot), .. } => {
                 let slot = *slot;
-                let (state, error) = self.net.state(slot);
                 let got = self.net.recv(slot, len as usize);
                 if !got.is_empty() {
                     super::sockets::touch(slot);
                 }
                 if got.is_empty() {
+                    let (state, error) = self.net.state(slot);
                     return match state {
                         super::net::PEER_CLOSED => 0,
                         super::net::FAILED => -error.max(1),
