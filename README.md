@@ -223,6 +223,8 @@ Connect one unlocked XT2413-2 RETUS in bootloader Fastboot. Use the following co
 
 **The default replaces Android's boot image on active slot A.** To keep Android on A, use `--slot b` on a phone with a working slot B bootloader. Use `./violet-moto trial` to test the image in RAM before installing on B. Run `./violet-moto flash` to preview the operation.
 
+To update VioletOS on an active slot B that Fastboot marks successful, run `./violet-moto flash --apply --slot b`. This updates B in place and leaves slot A and `violetdata` intact.
+
 The CLI builds or reuses one validated `build/sel4/fogona/boot.img` in the ignored `build/` directory. A different Git commit or tracked edit triggers a rebuild. Use `--rebuild` to force a fresh build or `--image PATH` to flash a specific image.
 
 Choose a provisioning mode from the Chariot menu.

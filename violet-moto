@@ -125,8 +125,22 @@ def require_device(serial, *, userspace=False):
         expect(serial, "slot-unbootable:a", "no")
     else:
         expect(serial, "sku", SKU)
-        expect(serial, "slot-successful:a", "yes")
     return serial
+
+
+def check_boot_slot(serial, slot):
+    active = getvar(serial, "current-slot")
+    if slot == "a" and active != "a":
+        raise CliError(
+            f"Flashing boot_a requires active slot A. Slot {active.upper()} is active. "
+            "To update a working VioletOS installation on B, use flash --slot b."
+        )
+    if (slot != "a" and active == "b"
+            and getvar(serial, "slot-successful:b") == "yes"
+            and getvar(serial, "slot-unbootable:b") == "no"):
+        return True
+    expect(serial, "slot-successful:a", "yes")
+    return False
 
 
 def partition_size(serial, name):
@@ -262,6 +276,7 @@ def prepare_image(directory, *, rebuild):
 def verify_reset_target(serial):
     require_device(serial)
     expect(serial, "current-slot", "a")
+    expect(serial, "slot-successful:a", "yes")
     expect(serial, "ro.carrier", "retus")
     size = partition_size(serial, "userdata")
     if size < MIN_USERDATA_SIZE:
@@ -347,11 +362,14 @@ def reset(args):
 
 def boot_or_flash(args):
     serial = require_device(args.serial)
-    if args.command == "flash":
-        partition = f"boot_{args.slot}"
-        if args.slot == "a":
-            expect(serial, "current-slot", "a")
+    slot = args.slot if args.command == "flash" else None
+    keep_active_b = check_boot_slot(serial, slot)
+    if slot is not None:
+        partition = f"boot_{slot}"
+        if slot == "a":
             action = "replace the boot image on active slot A and reboot"
+        elif keep_active_b:
+            action = "replace the boot image on active slot B and reboot"
         else:
             action = "flash boot_b, select B and reboot"
         if args.image is None and not args.apply:
@@ -365,6 +383,7 @@ def boot_or_flash(args):
             image, size, digest = stage_image(args.image, directory)
         print(f"SHA-256 {digest}", flush=True)
         if args.command == "trial":
+            check_boot_slot(serial, slot)
             response = fastboot("-s", serial, "boot", str(image), timeout=180)
             print(response.stdout.strip())
             print("Check Home, touch, Wi-Fi and persistent storage, then return to bootloader Fastboot.")
@@ -378,8 +397,6 @@ def boot_or_flash(args):
             print(f"Would {action} {serial}.")
             return
 
-        if args.slot == "a":
-            expect(serial, "current-slot", "a")
         publisher = None
         mode = args.publisher_mode
         if mode == "choose":
@@ -397,8 +414,13 @@ def boot_or_flash(args):
                     code = prompt_station_key(auto_ticket=mode != "ticket", fetch_token=mode == "gcloud")
                 publisher = (adapter, host, code)
 
+        require_device(serial)
+        keep_active_b = check_boot_slot(serial, slot)
         flash_partition(serial, partition, image)
-        if args.slot == "b":
+        if keep_active_b:
+            expect(serial, "current-slot", "b")
+            expect(serial, "slot-unbootable:b", "no")
+        elif slot == "b":
             activate_slot_b(serial)
         fastboot("-s", serial, "reboot")
         print(f"Reboot requested on slot {args.slot.upper()}. Verify that VioletOS reaches Home.")
@@ -712,15 +734,15 @@ def main():
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""Run from a VioletOS checkout with Python 3.11+ and Android Platform-Tools.
-Use an unlocked XT2413-2 RETUS with stock Android verified on slot A.
+Use an unlocked XT2413-2 RETUS with a verified boot on slot A or active slot B.
 Before storage --apply, confirm SKU and slot A in bootloader Fastboot and
 review both Android lpdump slot layouts for free space and an absent violetdata.
 After creating the volume, verify its extents in Android before booting VioletOS.
 With one phone in bootloader Fastboot, run flash --apply to build or reuse the
 current checkout's image and replace the boot image on active slot A.
 Stock Android on A will require its stock boot image to boot again.
-Use --slot b for a handset with a working B bootloader. The optional trial
-command boots the image once from RAM.
+Use --slot b for a handset with a working B bootloader. An active, successful
+slot B can be updated directly. The optional trial command boots from RAM.
 Provision creates a test shipment ticket with your Google Cloud login
 and prompts privately for the station token. Flash offers paste, Google Cloud,
 or skip, then writes any issued phone key after reboot.
