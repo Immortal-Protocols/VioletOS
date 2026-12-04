@@ -227,10 +227,32 @@ fn joined_key(key: Secret, keys: u32, td: u32) -> Secret {
 struct Joining {
     net: Network,
     key: Secret,
-    /// The password typed for it (None: a saved key or an open network).
-    typed: Option<String>,
-    /// The Enterprise page it came from, to show again if it fails.
-    form: Option<Form>,
+    /// False for a one-tap join using a saved key.
+    from_form: bool,
+}
+
+struct JoinFailure {
+    ssid: Vec<u8>,
+    security: Security,
+    code: u32,
+}
+
+impl JoinFailure {
+    fn matches(&self, net: &Network) -> bool {
+        self.ssid == net.ssid && self.security == net.security
+    }
+}
+
+/// Only update the form that initiated the operation if it is still open.
+fn show_form_failure(page: &mut Page, target: &Network, why: &str) -> bool {
+    match page {
+        Page::Enterprise { net, error, .. } | Page::Password { net, error, .. }
+            if net.ssid == target.ssid && net.security == target.security => {
+                *error = Some(why.into());
+                true
+            }
+        _ => false,
+    }
 }
 
 struct Touch {
@@ -249,6 +271,7 @@ pub struct App {
     state: wifi::State,
     saved: Saved,
     joining: Option<Joining>,
+    last_failure: Option<JoinFailure>,
     /// A leave this app asked for.
     leaving: bool,
     scanning: bool,
@@ -271,6 +294,7 @@ impl App {
             state: wifi::state(),
             saved: Saved::load(),
             joining: None,
+            last_failure: None,
             leaving: false,
             scanning: false,
             message: None,
@@ -356,6 +380,10 @@ impl App {
             joining: self.joining.as_ref().map(|j| j.net.id),
             saved: self.saved.0.iter().map(|(s, _)| s.as_slice()).collect(),
             message: self.message.as_deref(),
+            detail_failure: match &self.page {
+                Page::Details { net } => self.last_failure.as_ref().filter(|e| e.matches(net)).map(|e| e.code),
+                _ => None,
+            },
             scroll: self.scroll,
             pressed: self.pressed,
             keyboard: &self.keyboard,
@@ -395,7 +423,7 @@ impl App {
         }
     }
 
-    fn join(&mut self, net: Network, key: Secret, typed: Option<String>, form: Option<Form>) {
+    fn join(&mut self, net: Network, key: Secret, from_form: bool) {
         if self.user_busy() {
             return;
         }
@@ -410,7 +438,7 @@ impl App {
             Ok(()) => {
                 self.message = None;
                 self.state.busy = Some("joining".into());
-                self.joining = Some(Joining { net, key, typed, form });
+                self.joining = Some(Joining { net, key, from_form });
             }
             Err(e) if e == "busy" => self.message = Some("Wi-Fi is busy. Try again in a moment.".into()),
             Err(e) => self.message = Some(format!("Couldn't connect: {e}")),
@@ -429,11 +457,11 @@ impl App {
         }
         let saved = self.saved.get(&net.ssid).cloned();
         if let Some(key) = one_tap(net.security, saved) {
-            return self.join(net, key, None, None);
+            return self.join(net, key, false);
         }
         match net.security {
             s if s.personal() => self.ask_password(net, String::new(), None),
-            Security::Enterprise => self.ask_sign_in(net, None, None),
+            Security::Enterprise => self.ask_sign_in(net),
             _ => {
                 self.message = Some(format!("{} uses security this phone can't join", net.name()));
             }
@@ -445,20 +473,12 @@ impl App {
         self.page = Page::Password { net, text, show: false, error, save_only: false };
     }
 
-    /// The Enterprise page, filled in from `form` (a failed attempt) or empty.
-    fn ask_sign_in(&mut self, net: Network, form: Option<Form>, error: Option<String>) {
+    fn ask_sign_in(&mut self, net: Network) {
         self.keyboard = Keyboard::default();
-        let mut form = form.unwrap_or_default();
-        form.certs = wifi::certificates();
-        let authorities: Vec<usize> = (0..form.certs.len()).collect();
-        if form.authority.is_none_or(|i| i >= form.certs.len()) {
-            form.authority = authorities.first().copied();
-        }
-        if form.client.is_none_or(|i| form.certs.get(i).is_none_or(|c| c.key.is_none())) {
-            form.client = form.clients().first().copied();
-        }
-        form.focus = Some(Field::Identity);
-        self.page = Page::Enterprise { net, form, error };
+        let mut form = Form { certs: wifi::certificates(), focus: Some(Field::Identity), ..Default::default() };
+        form.authority = (!form.certs.is_empty()).then_some(0);
+        form.client = form.clients().first().copied();
+        self.page = Page::Enterprise { net, form, error: None };
     }
 
     /// The credential the Enterprise page describes.
@@ -493,7 +513,7 @@ impl App {
         if (auto_target_changed || (finished && was.busy.is_some())) &&
             !self.scanning && self.joining.is_none() && !self.leaving {
             self.refresh_networks();
-            self.scroll = self.scroll.min(ui::max_scroll(self.nets.len()));
+            self.scroll = self.scroll.min(ui::max_scroll(&self.nets));
             changed = true;
         }
         if finished && self.scanning {
@@ -505,7 +525,7 @@ impl App {
                 _ => {}
             }
             self.refresh_networks();
-            self.scroll = self.scroll.min(ui::max_scroll(self.nets.len()));
+            self.scroll = self.scroll.min(ui::max_scroll(&self.nets));
             println!("wifi: found {} networks", self.nets.len());
             changed = true;
         }
@@ -521,11 +541,14 @@ impl App {
         if finished && self.joining.is_some() {
             let j = self.joining.take().unwrap();
             self.refresh_networks();
-            self.scroll = self.scroll.min(ui::max_scroll(self.nets.len()));
+            self.scroll = self.scroll.min(ui::max_scroll(&self.nets));
             let ok = self.state.connected != 0
                 && matches!(&self.state.last, Some((what, true, _)) if what == "join");
             if ok {
                 println!("wifi: joined");
+                if self.last_failure.as_ref().is_some_and(|e| e.matches(&j.net)) {
+                    self.last_failure = None;
+                }
                 let key = joined_key(j.key, self.state.keys, self.state.transition_disable);
                 self.saved.put_first(&j.net.ssid, key);
                 self.saved.store();
@@ -534,23 +557,17 @@ impl App {
             } else {
                 let code = self.state.last.as_ref().map_or(0, |l| l.2);
                 println!("wifi: join failed ({code})");
-                let why = wifi::reason(code).to_string();
+                let why = wifi::reason(code);
+                if matches!(&self.state.last, Some((what, false, _)) if what == "join") {
+                    self.last_failure = Some(JoinFailure { ssid: j.net.ssid.clone(), security: j.net.security, code });
+                }
                 // Only a refused handshake (52) means the password may be wrong. The
                 // saved key stays saved either way: a timeout or a weak signal must
                 // not lose it, and a new password replaces it only once it works.
-                if let Some(form) = j.form {
-                    self.ask_sign_in(j.net, Some(form), Some(why));
-                } else if code == 52 && j.typed.is_none() && self.saved.contains(&j.net.ssid) {
+                if !j.from_form && code == 52 && j.net.security.personal() && self.saved.contains(&j.net.ssid) {
                     self.ask_password(j.net, String::new(), Some("The saved password didn't work. Enter it again.".into()));
-                } else if let Some(text) = j.typed {
-                    if let Page::Password { error, text: t, .. } = &mut self.page {
-                        *error = Some(why);
-                        *t = text;
-                    } else {
-                        self.message = Some(why);
-                    }
-                } else {
-                    self.message = Some(why);
+                } else if !j.from_form || !show_form_failure(&mut self.page, &j.net, why) {
+                    self.message = Some(why.into());
                 }
             }
             changed = true;
@@ -568,8 +585,8 @@ impl App {
                     return Some(Hit::Scan);
                 }
                 if (ui::LIST_TOP..ui::LIST_BOTTOM).contains(&y) {
-                    return (0..self.nets.len()).find(|&i| ui::row_rect(i, self.scroll).contains(x, y)).map(|i| {
-                        if self.saved.contains(&self.nets[i].ssid) && x >= ui::row_rect(i, self.scroll).x1 - 96 {
+                    return (0..self.nets.len()).find(|&i| ui::row_rect(&self.nets, i, self.scroll).contains(x, y)).map(|i| {
+                        if self.saved.contains(&self.nets[i].ssid) && x >= ui::row_rect(&self.nets, i, self.scroll).x1 - 96 {
                             Hit::Inspect(i)
                         } else { Hit::Row(i) }
                     });
@@ -686,8 +703,8 @@ impl App {
                         self.message = Some("Sign-in details saved for the next connection".into());
                         return;
                     }
-                    let (net, form) = (net.clone(), form.clone());
-                    self.join(net, Secret::Eap(record), None, Some(form));
+                    let net = net.clone();
+                    self.join(net, Secret::Eap(record), true);
                     return;
                 }
                 let Page::Password { net, text, error, save_only, .. } = &mut self.page else { return };
@@ -709,8 +726,8 @@ impl App {
                     self.message = Some("Password saved for the next connection".into());
                     return;
                 }
-                let (net, text) = (net.clone(), text.clone());
-                self.join(net, key, Some(text), None);
+                let net = net.clone();
+                self.join(net, key, true);
             }
             Hit::Field(i) => {
                 let Page::Enterprise { form, error, .. } = &mut self.page else { return };
@@ -749,6 +766,9 @@ impl App {
             Hit::Forget => {
                 let Page::Details { net } = &self.page else { return };
                 let net = net.clone();
+                if self.last_failure.as_ref().is_some_and(|e| e.matches(&net)) {
+                    self.last_failure = None;
+                }
                 if self.saved.remove(&net.ssid) {
                     self.saved.store();
                     self.refresh_networks();
@@ -834,7 +854,7 @@ impl App {
                 if matches!(self.page, Page::List) && (y - t.start.1).abs() > 18 {
                     t.dragging = true;
                     self.pressed = None;
-                    self.scroll = (t.scroll0 - (y - t.start.1)).clamp(0, ui::max_scroll(self.nets.len()));
+                    self.scroll = (t.scroll0 - (y - t.start.1)).clamp(0, ui::max_scroll(&self.nets));
                 } else if !t.dragging && self.pressed != self.hit(x, y) {
                     self.pressed = None;
                 }
@@ -866,6 +886,43 @@ mod tests {
 
     fn net(security: Security) -> Network {
         Network { id: 7, rssi: None, channel: 6, security, ssid: b"Home".to_vec() }
+    }
+
+    #[test]
+    fn delayed_enterprise_error_keeps_back_navigation_and_the_form_being_edited() {
+        let target = net(Security::Enterprise);
+        let mut page = Page::List;
+        assert!(!show_form_failure(&mut page, &target, "Failed"));
+        assert!(matches!(page, Page::List));
+        let form = Form { focus: Some(Field::Server), ..Default::default() };
+        let mut page = Page::Enterprise { net: target.clone(), form, error: None };
+        assert!(show_form_failure(&mut page, &target, "Failed"));
+        assert!(matches!(page, Page::Enterprise { form, error: Some(reason), .. }
+            if form.focus == Some(Field::Server) && reason == "Failed"));
+    }
+
+    #[test]
+    fn last_error_follows_a_profile_across_scans_but_never_a_reused_id_or_security_change() {
+        let target = net(Security::Wpa2);
+        let error = JoinFailure { ssid: target.ssid.clone(), security: target.security, code: 57 };
+        assert!(error.matches(&Network { id: 0, ..target.clone() }));
+        assert!(!error.matches(&Network { security: Security::Open, ..target.clone() }));
+        assert!(!error.matches(&Network { ssid: b"Other".to_vec(), ..target }));
+    }
+
+    #[test]
+    fn saved_section_heading_stays_outside_touch_targets_and_last_row_scrolls_into_view() {
+        let nearby = net(Security::Open);
+        let saved = Network { id: 0, ..net(Security::Wpa2) };
+        let mut rows = vec![nearby; 8];
+        rows.push(saved.clone());
+        let a = ui::row_rect(&rows, 7, 0);
+        let b = ui::row_rect(&rows, 8, 0);
+        assert!(b.y0 - a.y1 >= 48);
+        let bottom = ui::row_rect(&rows, 8, ui::max_scroll(&rows));
+        assert!(bottom.y1 <= ui::LIST_BOTTOM && bottom.y0 >= ui::LIST_TOP);
+        assert_eq!(ui::row_rect(&[saved], 0, 0).y0, ui::LIST_TOP);
+        assert_eq!(ui::max_scroll(&[]), 0);
     }
 
     #[test]
@@ -1013,7 +1070,7 @@ mod preview {
         let idle = wifi::State::default();
         let base = |page: &'static Page| ui::View {
             page, nets: &nets, state: &joined, connected_name: "LouieDog".into(), hosting: false, busy: None,
-            joining: None, saved: vec![b"LouieDog".as_slice()], message: None, scroll: 0, pressed: None, keyboard: &kb, phase: 0.3,
+            joining: None, saved: vec![b"LouieDog".as_slice()], message: None, detail_failure: None, scroll: 0, pressed: None, keyboard: &kb, phase: 0.3,
         };
         let list: &'static Page = Box::leak(Box::new(Page::List));
         let pw: &'static Page = Box::leak(Box::new(Page::Password {
@@ -1036,11 +1093,18 @@ mod preview {
         };
         let enterprise: &'static Page = Box::leak(Box::new(Page::Enterprise { net: nets[3].clone(), form, error: None }));
         let wpa3: &'static Page = Box::leak(Box::new(Page::Password { net: nets[4].clone(), text: "pw".into(), save_only: false, show: false, error: None }));
+        let saved_rows = vec![nets[1].clone(), net(0, "Saved test profile", 0, Security::Enterprise)];
+        let mut saved_list = base(list);
+        saved_list.nets = &saved_rows;
+        saved_list.saved = vec![&saved_rows[1].ssid];
+        let mut failed = base(Box::leak(Box::new(Page::Details { net: saved_rows[1].clone() })));
+        failed.detail_failure = Some(61);
+        failed.saved = vec![&saved_rows[1].ssid];
         let mut joining = base(list);
         joining.state = &idle;
         joining.joining = Some(9);
         let mut c = violet::Canvas::new(violet::W, violet::H);
-        for (name, v) in [("list", base(list)), ("joining", joining), ("password", base(pw)), ("details", base(details)), ("enterprise", base(enterprise)), ("wpa3", base(wpa3))] {
+        for (name, v) in [("list", base(list)), ("saved", saved_list), ("failed", failed), ("joining", joining), ("password", base(pw)), ("details", base(details)), ("enterprise", base(enterprise)), ("wpa3", base(wpa3))] {
             ui::draw(&mut c, &fonts, &v);
             let bytes: Vec<u8> = c.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
             std::fs::write(format!("{dir}/{name}.rgba"), bytes).unwrap();

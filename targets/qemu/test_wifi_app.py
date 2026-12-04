@@ -147,8 +147,8 @@ if STAGE == "after":
     if "wifi: ready, 2 saved networks" not in everything():
         fail("a handshake timeout lost a saved network")
     # The saved personal network is absent on this boot; Settings appends it
-    # after the two visible networks. Editing it must not submit a join.
-    tap(360, ROW(2))
+    # below the Saved networks heading. Editing it must not submit a join.
+    tap(360, ROW(2) + 48)
     tap(360, 1130)
     type_text("offlineedit")
     tap(*CONNECT)

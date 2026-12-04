@@ -131,6 +131,7 @@ pub struct View<'a> {
     pub saved: Vec<&'a [u8]>,
     /// A line for the status card: the last result or problem.
     pub message: Option<&'a str>,
+    pub detail_failure: Option<u32>,
     pub scroll: i32,
     pub pressed: Option<Hit>,
     pub keyboard: &'a Keyboard,
@@ -144,13 +145,17 @@ impl View<'_> {
     }
 }
 
-pub fn row_rect(i: usize, scroll: i32) -> Rect {
-    let y = LIST_TOP + i as i32 * ROW_H - scroll;
+const SECTION_GAP: i32 = 48;
+
+pub fn row_rect(nets: &[Network], i: usize, scroll: i32) -> Rect {
+    let gap = if nets[0].id != 0 && nets[i].id == 0 { SECTION_GAP } else { 0 };
+    let y = LIST_TOP + i as i32 * ROW_H + gap - scroll;
     Rect::new(40, y, W as i32 - 40, y + ROW_H - 12)
 }
 
-pub fn max_scroll(rows: usize) -> i32 {
-    (rows as i32 * ROW_H - (LIST_BOTTOM - LIST_TOP)).max(0)
+pub fn max_scroll(nets: &[Network]) -> i32 {
+    if nets.is_empty() { return 0; }
+    (row_rect(nets, nets.len() - 1, 0).y1 + 12 - LIST_BOTTOM).max(0)
 }
 
 pub fn draw(c: &mut Canvas, f: &Fonts, v: &View) {
@@ -206,7 +211,10 @@ fn list(c: &mut Canvas, f: &Fonts, v: &View) {
     let (name, sub) = (f.medium(34.0), f.regular(25.0));
     // The rows first; the header and footer are drawn over whatever scrolled past.
     for (i, n) in v.nets.iter().enumerate() {
-        let r = row_rect(i, v.scroll);
+        let r = row_rect(v.nets, i, v.scroll);
+        if n.id == 0 && i > 0 && v.nets[i - 1].id != 0 && (LIST_TOP..LIST_BOTTOM).contains(&(r.y0 - SECTION_GAP)) {
+            f.medium(23.0).draw(c, "SAVED NETWORKS", 48, r.y0 - 15, MUTED);
+        }
         if r.y1 < LIST_TOP || r.y0 > LIST_BOTTOM {
             continue;
         }
@@ -216,7 +224,7 @@ fn list(c: &mut Canvas, f: &Fonts, v: &View) {
         let here = v.state.is_joined(n);
         let joining = v.joining == Some(n.id);
         let supported = n.security != Security::Other;
-        signal(c, 96.0, (r.y0 + 70) as f32, 0.9, n.bars(), if here { ACCENT } else if supported { INK } else { MUTED }, mix(MUTED, bg, 0.5));
+        signal(c, 96.0, (r.y0 + 70) as f32, 0.9, if n.id == 0 { 0 } else { n.bars() }, if here { ACCENT } else if supported && n.id != 0 { INK } else { MUTED }, mix(MUTED, bg, 0.5));
         if n.security != Security::Open {
             lock(c, 120.0, (r.y0 + 80) as f32, if supported { INK } else { MUTED }, bg);
         }
@@ -228,7 +236,7 @@ fn list(c: &mut Canvas, f: &Fonts, v: &View) {
         } else if joining {
             "Connecting…"
         } else if n.id == 0 {
-            "Saved · Out of range"
+            "Out of range"
         } else if v.is_saved(&n.ssid) {
             "Saved"
         } else {
@@ -248,7 +256,9 @@ fn list(c: &mut Canvas, f: &Fonts, v: &View) {
         } else if here {
             check(c, cx, cy, ACCENT);
         } else if v.is_saved(&n.ssid) {
-            sub.centered(c, "ⓘ", r.x1 - 92, r.x1, r.y0 + 68, INK);
+            c.circle(cx, cy, 17.0, INK);
+            c.circle(cx, cy, 14.5, bg);
+            f.bold(23.0).centered(c, "i", cx as i32 - 18, cx as i32 + 18, cy as i32 + 8, INK);
         } else if supported {
             c.line(cx - 6.0, cy - 14.0, cx + 6.0, cy, 4.0, MUTED);
             c.line(cx + 6.0, cy, cx - 6.0, cy + 14.0, 4.0, MUTED);
@@ -299,7 +309,10 @@ fn list(c: &mut Canvas, f: &Fonts, v: &View) {
     line.draw(c, &line.fit(&detail, CARD.x1 - 230), 200, 326, tint);
 
     let small = f.medium(23.0);
-    small.draw(c, "NETWORKS", 48, LIST_TOP - 22, MUTED);
+    let saved_at_top = v.nets.iter().position(|n| n.id == 0)
+        .is_some_and(|i| i == 0 || row_rect(v.nets, i, v.scroll).y0 - SECTION_GAP < LIST_TOP);
+    let section = if saved_at_top { "SAVED NETWORKS" } else { "NEARBY NETWORKS" };
+    small.draw(c, section, 48, LIST_TOP - 22, MUTED);
     if v.busy == Some("scanning") {
         spinner(c, (W - 62) as f32, (LIST_TOP - 31) as f32, 12.0, v.phase, MUTED);
     }
@@ -392,6 +405,10 @@ fn details(c: &mut Canvas, f: &Fonts, v: &View, net: &Network) {
     if here && v.state.channel != 0 {
         row(c, "Group rekeys", &v.state.rekeys.to_string());
         if v.state.deauth != 0 { row(c, "Last disconnect", &v.state.deauth.to_string()); }
+    }
+    if let Some(code) = v.detail_failure {
+        f.medium(24.0).draw(c, "Last connection attempt in Settings", 44, EDIT.y1 + 72, MUTED);
+        crate::pages::paragraph(c, &f.medium(28.0), violet::wifi::reason(code), 44, EDIT.y1 + 120, W as i32 - 88, ALERT);
     }
     let busy = v.busy.is_some();
     if here {

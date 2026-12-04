@@ -332,7 +332,7 @@ fn draw_row_badge(c: &mut Canvas, f: &Fonts, section: Section, x: i32, cy: i32) 
     }
 }
 
-fn paragraph(c: &mut Canvas, f: &violet::Face, text: &str, x: i32, mut y: i32, width: i32, ink: Color) -> i32 {
+pub(super) fn paragraph(c: &mut Canvas, f: &violet::Face, text: &str, x: i32, mut y: i32, width: i32, ink: Color) -> i32 {
     let mut line = String::new();
     for word in text.split_whitespace() {
         let next = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
