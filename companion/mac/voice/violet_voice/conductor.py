@@ -10,6 +10,7 @@ from pathlib import Path
 
 from . import instructions
 from .codex_conductor import CodexConductor, PhoneTaskError, TaskAnnouncement, tool
+from .local_inkling import InklingUnavailable
 from .tasks import Task
 from .transcripts import redact
 
@@ -124,8 +125,6 @@ class VioletConductor(CodexConductor):
         if (
             s.task
             or s.workspace_task
-            or lc is None
-            or not lc.ready.is_set()
             or s is not self.sessions.get("conversation")
         ):
             return super()._submit(s, text)
@@ -144,13 +143,15 @@ class VioletConductor(CodexConductor):
                 said["utterance"].add(p)
 
         try:
-            if self.local_only:
-                reply = lc.turn(text, piece, s.cancelled.is_set, force_local=True)
-            else:
-                reply = lc.turn(text, piece, s.cancelled.is_set)
-        except Exception as exc:
-            self.bus.emit("warning", message=f"local chat failed: {type(exc).__name__}")
-            reply = None
+            if lc is None:
+                raise InklingUnavailable("Inkling 2 Mini is not configured")
+            reply = lc.turn(text, piece, s.cancelled.is_set)
+        except InklingUnavailable:
+            if said["utterance"] is not None:
+                said["utterance"].cancel()
+            if not s.cancelled.is_set():
+                self.bus.emit("inkling_unavailable")
+            return
         if reply is None:
             if self.local_only:
                 if said["utterance"] is not None:
@@ -161,6 +162,13 @@ class VioletConductor(CodexConductor):
             with self._lock:
                 self._codex_turns[s.rid] = text
             return super()._submit(s, text)
+        if not reply.strip():
+            if not s.cancelled.is_set():
+                message = "Inkling couldn’t finish that reply. Please try again."
+                self.log(s, "failure", reason="empty_local_reply")
+                self.bus.emit("assistant_turn", id=s.rid, text=message, interrupted=False)
+                self.bus.emit("status", state="listening")
+            return
         self.log(
             s,
             "assistant_message",
@@ -228,6 +236,7 @@ class VioletConductor(CodexConductor):
             self._runtime_policy(),
             sorted(t["name"] for t in self._conversation_tools()),
             self.identity.name,
+            local_only=self.local_only,
         )
 
     def _policy(self):
@@ -382,8 +391,6 @@ class LocalInklingConductor(VioletConductor):
         super().__init__(*args, **kwargs)
 
     def start(self):
-        if self.local is not None:
-            self.local.start(wait=True)
         self._worker.start()
         self.bus.emit("status", state="listening", detail=self.model)
 

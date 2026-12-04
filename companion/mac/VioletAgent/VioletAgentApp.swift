@@ -161,6 +161,10 @@ struct ContentView: View {
                 if model.phone != nil {
                     Button("Unpair", action: model.unpair)
                         .buttonStyle(TileWallButton())
+                } else {
+                    Button("Pair") { model.scanning = true }
+                        .buttonStyle(TileWallButton())
+                        .disabled(!model.pairingKeysAvailable)
                 }
             }
             .padding(.horizontal, 5)

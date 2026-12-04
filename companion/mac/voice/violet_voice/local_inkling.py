@@ -107,6 +107,41 @@ class _StreamSanitizer:
             self._emit(self._buf)
         self._buf = ""
 
+class _ChatRoute:
+    """Read the optional routing line before forwarding any speech."""
+    def __init__(self, emit: Callable[[str], None]):
+        self.emit = emit
+        self.route = None
+        self.prefix = ""
+
+    def feed(self, piece: str) -> None:
+        if self.route is not None:
+            if self.route == "chat":
+                self.emit(piece)
+            return
+
+        self.prefix += piece
+        first, newline, rest = self.prefix.lstrip().partition("\n")
+        heading = first.strip().lower()
+        if newline:
+            if heading == "route: codex":
+                self.route = "codex"
+            else:
+                self.route = "chat"
+                visible = rest if heading == "route: chat" else self.prefix
+                if visible:
+                    self.emit(visible)
+            self.prefix = ""
+        elif not any(marker.startswith(heading) for marker in ("route: chat", "route: codex")):
+            self.route = "chat"
+            self.emit(self.prefix)
+            self.prefix = ""
+
+    def finish(self) -> None:
+        if self.route is None and self.prefix.strip().lower() == "route: codex":
+            self.route = "codex"
+
+
 DEFAULT_PORT = int(os.environ.get("VIOLET_NANO_PORT", "8080"))
 DEFAULT_MODEL = os.environ.get("VIOLET_NANO_MODEL", "flint")
 MAX_HISTORY_TURNS = 24
@@ -193,6 +228,8 @@ def _chat_stream(port: int, payload: dict, on_delta: Callable[[str], None], canc
                 chunk = json.loads(data)
             except ValueError:
                 continue
+            if chunk.get("error"):
+                raise RuntimeError("Inkling reported a streaming error")
             delta = (chunk.get("choices") or [{}])[0].get("delta") or {}
             text_part = delta.get("content")
             if text_part:
@@ -209,6 +246,10 @@ def _chat_stream(port: int, payload: dict, on_delta: Callable[[str], None], canc
     sanitizer.flush()
     ordered_tools = [tool_calls[k] for k in sorted(tool_calls)]
     return sanitize_inkling_text("".join(full)), ordered_tools
+
+
+class InklingUnavailable(RuntimeError):
+    pass
 
 
 class LocalInklingChat:
@@ -236,45 +277,60 @@ class LocalInklingChat:
         self.tool_executor = tool_executor
         self.log = log
         self.ready = threading.Event()
-        self.failed: str | None = None
         self.history: list[dict] = []
         self._lock = threading.Lock()
 
     def start(self) -> None:
-        threading.Thread(target=self._probe, name="inkling-chat-probe", daemon=True).start()
-
-    def _probe(self) -> None:
-        t0 = time.monotonic()
-        for _ in range(90):
-            try:
-                _chat_completion(self.port, {
-                    "model": self.model,
-                    "messages": [{"role": "user", "content": "Say ok."}],
-                    "temperature": 0.0,
-                    "max_tokens": 8,
-                }, timeout=15.0)
-                self.ready.set()
-                mode = "local-only" if self.local_only else "chat"
-                self.log(f"[violet] Inkling 2 Mini ({mode}) ready on 127.0.0.1:{self.port} in {time.monotonic() - t0:.1f}s")
-                return
-            except Exception as exc:
-                self.failed = f"{type(exc).__name__}: {exc}"
-                time.sleep(1.0)
-        self.log(f"[violet] Inkling 2 Mini unavailable on port {self.port} ({self.failed})")
+        self.ready.clear()
+        started = time.monotonic()
+        try:
+            response = _chat_completion(self.port, {
+                "model": self.model,
+                "messages": [{"role": "user", "content": "Say ok."}],
+                "temperature": 0.0,
+                "max_tokens": 8,
+            }, timeout=45.0)
+            if not isinstance(response["choices"][0]["message"], dict):
+                raise ValueError("Inkling returned an invalid chat response")
+        except Exception as exc:
+            raise InklingUnavailable("Inkling 2 Mini did not respond to its startup check") from exc
+        self.ready.set()
+        self.log(f"[violet] Inkling 2 Mini ready on port {self.port} in {time.monotonic() - started:.1f}s")
 
     def _trim(self) -> None:
         if len(self.history) > MAX_HISTORY_TURNS * 2:
             self.history = self.history[-MAX_HISTORY_TURNS * 2:]
 
+    def _stream_reply(self, payload: dict, on_piece: Callable[[str], None],
+                      cancelled: Callable[[], bool]) -> tuple[str | None, list[dict]]:
+        # Inkling also counts reasoning against max_tokens. Give spoken replies room
+        # to finish, and retry locally once if no visible answer made it out.
+        for limit in (256, 512):
+            if cancelled():
+                break
+            route = _ChatRoute(on_piece) if not self.local_only else None
+            emit = route.feed if route is not None else on_piece
+            content, calls = _chat_stream(self.port, {**payload, "max_tokens": limit}, emit, cancelled, timeout=45.0)
+            if route is not None:
+                route.finish()
+                if route.route == "codex":
+                    return None, []
+                if route.route is None:
+                    content = ""
+                else:
+                    content = re.sub(r"^route: chat\s*(?:\n|$)", "", content, count=1, flags=re.IGNORECASE)
+            if content.strip() or calls:
+                return content, calls
+        return "", []
+
     def turn(self, text: str, on_piece: Callable[[str], None], cancelled: Callable[[], bool]) -> str | None:
         """Handle one user turn on Inkling 2 Mini.
 
-        Returns None only when `local_only=False` and the model requests a tool that
-        should be escalated to Codex; otherwise returns the spoken reply after
-        streaming it to `on_piece`.
+        Returns None only when hybrid mode explicitly delegates to Codex.
+        Otherwise streams the local reply to `on_piece` and returns it.
         """
         if not self.ready.is_set():
-            return None
+            raise InklingUnavailable("Inkling 2 Mini is not ready")
         with self._lock:
             sys_prompt = self.system()
             if self.local_only:
@@ -294,14 +350,15 @@ class LocalInklingChat:
                     "model": self.model,
                     "messages": messages,
                     "temperature": 0.0,
-                    "max_tokens": 96 if not tools else 256,
+                    "max_tokens": 256,
                 }
                 if tools:
                     payload["tools"] = tools
                 try:
                     if not tools:
-                        # Pure conversation-only fast path: stream directly into TTS!
-                        content, tool_calls = _chat_stream(self.port, payload, on_piece, cancelled, timeout=45.0)
+                        content, tool_calls = self._stream_reply(payload, on_piece, cancelled)
+                        if content is None:
+                            return None
                         msg = {"role": "assistant", "content": content}
                     else:
                         body = _chat_completion(self.port, payload, timeout=45.0)
@@ -309,15 +366,10 @@ class LocalInklingChat:
                         tool_calls = msg.get("tool_calls") or []
                         content = sanitize_inkling_text(msg.get("content") or "")
                         if not tool_calls and not content and not cancelled():
-                            # Model got truncated inside thinking on a tool turn: retry once on
-                            # the fast zero-think chat path so the user always gets a clean reply.
-                            fast_payload = {
-                                "model": self.model,
-                                "messages": messages,
-                                "temperature": 0.0,
-                                "max_tokens": 96,
-                            }
-                            content, tool_calls = _chat_stream(self.port, fast_payload, on_piece, cancelled, timeout=45.0)
+                            chat_payload = {key: value for key, value in payload.items() if key != "tools"}
+                            content, tool_calls = self._stream_reply(chat_payload, on_piece, cancelled)
+                            if content is None:
+                                return None
                             msg = {"role": "assistant", "content": content}
                         elif not tool_calls and content and not cancelled():
                             for piece in _chunk_speech(content):
@@ -325,8 +377,8 @@ class LocalInklingChat:
                                     break
                                 on_piece(piece)
                 except Exception as exc:
-                    self.log(f"[violet] Inkling turn error: {exc}")
-                    return None
+                    self.ready.clear()
+                    raise InklingUnavailable("Inkling 2 Mini could not complete the turn") from exc
 
                 if tool_calls:
                     if not self.local_only or self.tool_executor is None:
@@ -364,7 +416,7 @@ class LocalInklingChat:
                             })
                     continue
 
-                if cancelled():
+                if cancelled() or not content.strip():
                     return ""
                 self.history.append({"role": "user", "content": text.strip()})
                 self.history.append({"role": "assistant", "content": content})
