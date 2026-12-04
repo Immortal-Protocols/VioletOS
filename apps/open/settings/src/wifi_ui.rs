@@ -408,7 +408,8 @@ fn details(c: &mut Canvas, f: &Fonts, v: &View, net: &Network) {
     let secret = if net.security == Security::Enterprise { "Sign-in" } else { "Password" };
     row(c, secret, if v.is_saved(&net.ssid) { "Saved on this phone" } else { "Not saved" });
     if here && v.state.channel != 0 {
-        row(c, "Group rekeys", &v.state.rekeys.to_string());
+        row(c, "Group-key replies", &format!("{} submitted", v.state.rekeys));
+        if v.state.gtk_install_seen { row(c, "Group key installed", "Seen since radio start"); }
         if v.state.deauth != 0 { row(c, "Last disconnect", &v.state.deauth.to_string()); }
     }
     if let Some(code) = v.detail_failure {

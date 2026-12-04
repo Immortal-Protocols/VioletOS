@@ -673,6 +673,7 @@ static unsigned fg_wifi_health(unsigned char *dst, unsigned cap) {
     unsigned p = 0;
     p = fg_append_kv(dst, p, cap, "wifi_stage ", fg_wlan_status->stage);
     p = fg_append_kv(dst, p, cap, "wifi_rekeys ", fg_wlan_status->wifi_rekeys);
+    p = fg_append_kv(dst, p, cap, "wifi_gtk_install_seen ", fg_wifi_totals(fg_wlan_status)->gtk_install_seen);
     p = fg_append_kv(dst, p, cap, "wifi_reason ", fg_wlan_status->wifi_reason);
     p = fg_append_kv(dst, p, cap, "wifi_stop_timeouts ", fg_wlan_status->wifi_stop_failures);
     volatile const struct FgWifiTotals *totals = fg_wifi_totals(fg_wlan_status);
@@ -868,6 +869,7 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
     p = fg_append_kv(dst, p, cap, "modem_state  ", fg_wlan_status->modem_state);
     p = fg_append_kv(dst, p, cap, "modem_changes ", fg_wlan_status->modem_changes);
     p = fg_append_kv(dst, p, cap, "wifi_rekeys ", fg_wlan_status->wifi_rekeys);
+    p = fg_append_kv(dst, p, cap, "wifi_gtk_install_seen ", fg_wifi_totals(fg_wlan_status)->gtk_install_seen);
     p = fg_append_kv(dst, p, cap, "wifi_reason ", fg_wlan_status->wifi_reason);
     p = fg_append_kv(dst, p, cap, "wifi_stop_timeouts ", fg_wlan_status->wifi_stop_failures);
     p = fg_append_kv(dst, p, cap, "wifi_ready   ", fg_wlan_status->ready);

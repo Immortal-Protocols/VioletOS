@@ -1063,6 +1063,18 @@ static void wlan_htc_frame(volatile const uint8_t *p, unsigned count,
                 }
             }
 #endif
+#ifdef FOGONA_RADIO
+            // wmi_vdev_install_key_complete_event_fixed_param (tag 42).
+            if (message == 0x5003 && tag == 42 && size >= 24 && gtk_witness.pending) {
+                unsigned mac = 0;
+                while (mac < 6 && p[i + 4 + mac] == station_bssid[mac]) ++mac;
+                if (fg_gtk_completed(&gtk_witness, wlan_dma_load32(p + i + 12),
+                                     wlan_dma_load32(p + i + 16), wlan_dma_load32(p + i),
+                                     mac == 6, peer_authorized && station_stage == JOIN_ASSOCIATED
+                                         && supplicant_state == 2, wlan_dma_load32(p + i + 20)))
+                    FG_WIFI_METRICS->gtk_install_seen = 1;
+            }
+#endif
             if (message==0x5003 && tag==42 && size>=24 && key_installed<key_head) {
                 unsigned result=wlan_dma_load32(p+i+20);
                 log_value("wlan WPA2: key install status ",result);
@@ -1959,6 +1971,7 @@ void fg_driver_poll(void)
         }
     }
     if (!running) {
+        fg_gtk_left(&gtk_witness);
         FG_WIFI_METRICS->keepalive_interval = 0;
         fg_wifi_event(FG_TRANSPORT_LOST, 0);
     }
@@ -2022,6 +2035,7 @@ int fg_driver_leave_step(void)
     if (!station_selected) return 1;
     if (!leaving) {
         leaving = 1;
+        fg_gtk_left(&gtk_witness);
         keepalive_configured = no_ack_streak = 0;
         FG_WIFI_METRICS->keepalive_interval = 0;
         peer_authorized = 0;

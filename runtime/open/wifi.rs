@@ -106,7 +106,7 @@ pub struct Wifi {
     observed_at: Option<u64>,
     scan_rows: Vec<Message>,
     has_scan: bool,
-    diagnostic: Option<[u8; 12]>,
+    diagnostic: Option<[u8; 13]>,
     radio_enabled: bool,
     auto: Auto,
     /// Phone Internet: Radio's last answer (op, state, failure code), and
@@ -259,7 +259,7 @@ impl Wifi {
     fn observe_profile(&mut self, p: &Message) {
         self.connected = p.value;
         self.radio_enabled = p.arg & 1 != 0;
-        self.diagnostic = (p.arg & PROFILE_SWITCH != 0).then(|| p.data[..12].try_into().unwrap());
+        self.diagnostic = (p.arg & PROFILE_SWITCH != 0).then(|| p.data[..13].try_into().unwrap());
         self.observed_at = Some(sys::now_ns());
     }
 
@@ -520,8 +520,8 @@ impl Wifi {
                 }
                 if sub == Some("info") {
                     return match self.diagnostic {
-                        Some(d) => format!("channel={} rssi={} rekeys={} reason={}\n", d[0], d[1] as i8,
-                            u32::from_le_bytes(d[4..8].try_into().unwrap()), u32::from_le_bytes(d[8..12].try_into().unwrap())),
+                        Some(d) => format!("channel={} rssi={} rekeys={} reason={} gtk_install_seen={}\n", d[0], d[1] as i8,
+                            u32::from_le_bytes(d[4..8].try_into().unwrap()), u32::from_le_bytes(d[8..12].try_into().unwrap()), d[12]),
                         None => String::from("unavailable\n"),
                     };
                 }
@@ -557,10 +557,15 @@ impl Wifi {
                     else { "down" };
                 let target = if admin && self.auto_job && state == "joining" { self.auto.target.0 } else { 0 };
                 let d = self.diagnostic.unwrap_or_default();
+                let install = match self.diagnostic {
+                    Some(d) if d[12] == 1 => " gtk_install_seen=1",
+                    Some(_) => " gtk_install_seen=0",
+                    None => "",
+                };
                 format!(
-                    "state={} connected={} ssid={} hosting={} last={} result={} reason={} keys={} td={} auto={} link={} channel={} rssi={} rekeys={} deauth={} target={}\n",
+                    "state={} connected={} ssid={} hosting={} last={} result={} reason={} keys={} td={} auto={} link={} channel={} rssi={} rekeys={} deauth={} target={}{}\n",
                     state, self.connected, ssid, (self.connected == HOSTING) as u32, last, result, reason, keys, td, self.auto_job as u8, link,
-                    d[0], d[1] as i8, u32::from_le_bytes(d[4..8].try_into().unwrap()), u32::from_le_bytes(d[8..12].try_into().unwrap()), target
+                    d[0], d[1] as i8, u32::from_le_bytes(d[4..8].try_into().unwrap()), u32::from_le_bytes(d[8..12].try_into().unwrap()), target, install
                 )
             }
             Some("scan") => self.start(admin, &[(Step::Scan, Message::new(EXECUTE, RADIO, 1))]),

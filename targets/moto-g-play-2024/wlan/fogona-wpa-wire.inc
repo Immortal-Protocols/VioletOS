@@ -22,6 +22,8 @@ static uint8_t driver_key[4][120];
 static uint8_t eapol_out[768];
 static unsigned eapol_length;
 #ifdef FOGONA_RADIO
+#include "gtk_witness.h"
+static struct FgGtkWitness gtk_witness;
 static unsigned eapol_m1_count;
 #endif
 static unsigned long eapol_deadline;
@@ -344,13 +346,18 @@ static void station_wpa_tick(void (*log_value)(const char *, unsigned long))
     if (eapol_length && station_send_data(station_bssid,0x888e,eapol_out,eapol_length,!peer_authorized)) {
 #ifdef FOGONA_RADIO
         if (peer_authorized && eapol_length >= 7 && eapol_out[1] == 3 && !(eapol_out[6] & 8))
-            fg_wifi_event(FG_KEY_RENEWED, 0);
+            fg_wifi_event(FG_GROUP_REPLY_SUBMITTED, 0);
 #endif
         station_wipe(eapol_out,eapol_length);
         eapol_length=0;
         log_value("wlan WPA2: EAPOL sent ",1);
     }
     if (key_head<key_tail && wlan_htc_send(wmi_endpoint,driver_key[key_head%4],120)) {
+#ifdef FOGONA_RADIO
+        // These single-byte values were written as little-endian u32s in radio_set_ccmp.
+        const uint8_t *cmd = driver_key[key_head % 4];
+        fg_gtk_submitted(&gtk_witness, cmd[20], cmd[24], peer_authorized);
+#endif
         station_wipe(driver_key[key_head%4],120);
         ++key_head;
         log_value("wlan WPA2: key install sent ",key_head);

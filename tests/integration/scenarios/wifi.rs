@@ -771,6 +771,7 @@ fn busy_fogona_switch_publishes_rollback_without_consuming_the_join_result() {
                 busy.arg = PROFILE_SWITCH | 1;
                 busy.data[2] = 1;
                 busy.data[3] = 1;
+                busy.data[12] = 1;
             }
             return busy;
         }
@@ -781,6 +782,7 @@ fn busy_fogona_switch_publishes_rollback_without_consuming_the_join_result() {
             reply = Message::result(5).with_arg(PROFILE_SWITCH | 1);
             reply.data[0] = 6;
             reply.data[3] = 1;
+            reply.data[12] = 1;
         }
         held = (m.op, m.key, m.value) == (EXECUTE, PROFILE, 8);
         Message::result(ticket)
@@ -790,10 +792,12 @@ fn busy_fogona_switch_publishes_rollback_without_consuming_the_join_result() {
     assert!(wifi.command(false, &mut "state".split_whitespace()).contains("link=connecting"));
     kernel::clock::advance_ns(1_000_000_000);
     let rollback = wifi.command(false, &mut "state".split_whitespace());
-    for field in ["state=joining", "connected=0", "link=reconnecting", "last=-"] {
+    for field in ["state=joining", "connected=0", "link=reconnecting", "last=-", "gtk_install_seen=1"] {
         assert!(rollback.split_whitespace().any(|s| s == field), "{rollback}");
     }
-    assert!(wifi.command(false, &mut "info".split_whitespace()).starts_with("channel=0 "));
+    let info = wifi.command(false, &mut "info".split_whitespace());
+    assert!(info.starts_with("channel=0 "));
+    assert!(info.split_whitespace().any(|s| s == "gtk_install_seen=1"));
     finish.set(true);
     let restored = wifi.command(false, &mut "state".split_whitespace());
     for field in ["state=idle", "connected=5", "link=up", "last=join", "result=failed"] {

@@ -18,6 +18,7 @@ mod hardware {
         pub attempts: Vec<u8>,
         pub stage: u32,
         pub signal: (u32, i32),
+        pub gtk_install_seen: bool,
         pub now: u32,
     }
     thread_local! { static HW: RefCell<Fake> = RefCell::new(Fake::default()); }
@@ -78,7 +79,7 @@ mod hardware {
         with(|h| h.signal = (channel, rssi));
     }
     #[no_mangle]
-    extern "C" fn fg_wifi_counts(_: *mut u32, _: *mut u32) {}
+    extern "C" fn fg_wifi_counts(_: *mut u32, _: *mut u32) -> u32 { with(|h| h.gtk_install_seen as u32) }
     #[no_mangle]
     extern "C" fn fg_wifi_event(_: u32, _: u32) {}
 }
@@ -383,11 +384,14 @@ fn usb_and_profile_share_the_last_connected_signal_until_disconnect() {
     complete(&mut r, 1);
     assert_eq!(r.dispatch(&token).op, OK);
     hardware::with(|h| assert_eq!(h.signal, (6, -63)));
+    assert_eq!(r.dispatch(&Message::new(GET, PROFILE, 0)).data[12], 0);
+    hardware::with(|h| h.gtk_install_seen = true);
     unsafe {
         (*addr_of_mut!(RESULTS)).aps[0].rssi = -51;
     }
     let profile = r.dispatch(&Message::new(GET, PROFILE, 0));
     assert_eq!((profile.data[0], profile.data[1] as i8), (6, -51));
+    assert_eq!(profile.data[12], 1);
     unsafe {
         (*addr_of_mut!(RESULTS)).clear();
     }

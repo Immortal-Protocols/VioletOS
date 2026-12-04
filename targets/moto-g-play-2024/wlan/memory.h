@@ -31,7 +31,7 @@ struct FgWlanBlob {
 enum { FG_WLAN_FSG, FG_WLAN_DSP, FG_WLAN_BOARD, FG_WLAN_REGDB, FG_WLAN_BLOBS };
 
 enum FgWifiEvent { FG_SCAN_OK = 1, FG_SCAN_FAIL, FG_LINK_LOST, FG_STOP_TIMEOUT,
-                   FG_KEY_RENEWED, FG_AUTH_FAIL, FG_DHCP_OK, FG_DHCP_FAIL, FG_TRANSPORT_LOST };
+                   FG_GROUP_REPLY_SUBMITTED, FG_AUTH_FAIL, FG_DHCP_OK, FG_DHCP_FAIL, FG_TRANSPORT_LOST };
 struct FgWifiEventRecord { uint32_t ms, code, detail; };
 struct FgWifiTotals {
     uint32_t scan_ok, scan_fail, link_lost, auth_fail, dhcp_ok, dhcp_fail, transport_lost;
@@ -40,6 +40,7 @@ struct FgWifiTotals {
     uint32_t keepalive_capability, keepalive_submissions, keepalive_interval;
     uint32_t link_sample;
     uint64_t last_scan_sample;
+    uint32_t gtk_install_seen;
 };
 struct FgWlanHandoff {
     uint32_t ready, stage;

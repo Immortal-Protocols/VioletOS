@@ -36,7 +36,7 @@ extern "C" {
     fn station_net_begin_join(mac: *const u8) -> i32;
     fn station_net_join_step() -> i32;
     fn station_net_close();
-    fn fg_wifi_counts(rekeys: *mut u32, reason: *mut u32);
+    fn fg_wifi_counts(rekeys: *mut u32, reason: *mut u32) -> u32;
     fn fg_wifi_event(code: u32, detail: u32);
     fn station_net_has_address() -> i32;
     fn station_net_poll();
@@ -495,7 +495,7 @@ impl Radio {
                     Some(Operation::Join { purpose: Purpose::Recover(_) | Purpose::Rollback(_), .. }))) as u8;
                 r.data[3] = self.available as u8;
                 let (mut rekeys, mut reason) = (0, 0);
-                unsafe { fg_wifi_counts(&mut rekeys, &mut reason) };
+                r.data[12] = unsafe { fg_wifi_counts(&mut rekeys, &mut reason) } as u8;
                 r.data[4..8].copy_from_slice(&rekeys.to_le_bytes());
                 r.data[8..12].copy_from_slice(&reason.to_le_bytes());
                 r
