@@ -210,16 +210,13 @@ const CLOSE_BOTTOM: tokens::Spring = tokens::Spring { response: 0.55, damping_ra
 const BACK_CENTRE: tokens::Spring = tokens::Spring { response: 0.30, damping_ratio: 1.1, stiffness: 0.0, damping: 0.0 };
 const BACK_EDGE: f32 = 0.34;
 /// How fast the tile gives way as the app lands in it, and comes back (1/s): a critically
-/// damped spring struck by the landing, at its deepest after 1/omega s. The softest landing
-/// gives way on LAND_OMEGA (deepest after 25 ms), and every bit harder a little faster
-/// (LAND_OMEGA_RATE for each of its size a second the app was shrinking), up to
-/// LAND_OMEGA_MOST (12.5 ms): the tile takes the hit on the frame it comes, the harder the
-/// sooner (the owner, 4 December: the bounce "feels delayed, not coming from the force of
-/// swiping it up"; it was deepest 45 ms after the landing whatever the throw, and Home began
-/// it a frame or two late). Home draws it (apps/open/home/src/land.rs).
-pub const LAND_OMEGA: f32 = 40.0;
-pub const LAND_OMEGA_RATE: f32 = 15.0;
-pub const LAND_OMEGA_MOST: f32 = 80.0;
+/// damped spring struck by the landing, at its deepest after 45 ms, as deep as the app came in
+/// hard. (A faster spring for a harder throw, 12.5 to 25 ms, and every flick at the deepest,
+/// was tried on 4 December: the owner, "it bounces weird now". The soft one stays; Home is now
+/// told ahead and starts it on the frame the app arrives.) Home draws it
+/// (apps/open/home/src/land.rs).
+pub const LAND_OMEGA: f32 = 22.0;
+pub const LAND_OMEGA_MOST: f32 = 22.0;
 /// A finger letting go at this speed (device px a second) lands the app as hard as one
 /// shrinking by its whole size a second: a flick (3000 and up) gives way the most and the
 /// soonest, a slow drag let go (300) about the least.
@@ -244,8 +241,8 @@ pub fn nudge_for(rate: f32) -> f32 {
 }
 
 /// The spring (1/s) the tile gives way on for a landing at `rate`: the harder, the sooner.
-pub fn omega_for(rate: f32) -> f32 {
-    (LAND_OMEGA + LAND_OMEGA_RATE * rate).min(LAND_OMEGA_MOST)
+pub fn omega_for(_rate: f32) -> f32 {
+    LAND_OMEGA
 }
 
 /// The landing as Home is told it (the lifecycle event's `code`): the depth in ten-thousandths
@@ -1543,9 +1540,9 @@ impl Motion {
         nudge_for(self.hit())
     }
 
-    /// How hard it lands: as it came in, or as it was thrown, the harder.
+    /// How hard it lands: as it came in (it now glides in with the throw, so that carries it).
     fn hit(&self) -> f32 {
-        self.landing.max(self.thrown)
+        self.landing
     }
 
     /// The landing as Home is told it (`landing_code`).
@@ -1577,10 +1574,10 @@ impl Motion {
             t += 0.0005;
             let (position, velocity) = self.path_at(d, self.initial_velocity, t);
             if position <= 0.0 {
-                return Some((t - self.elapsed, self.rate_at_tile(velocity).max(self.thrown)));
+                return Some((t - self.elapsed, self.rate_at_tile(velocity)));
             }
             if position.abs() < PRECISION && velocity.abs() < PRECISION * 20.0 {
-                return Some((t - self.elapsed, self.rate_at_tile(velocity).max(self.thrown)));
+                return Some((t - self.elapsed, self.rate_at_tile(velocity)));
             }
         }
         None
@@ -2788,9 +2785,9 @@ mod tests {
             assert!(m.landing_ahead().is_none(), "landed: nothing to come");
             codes.push(landing_code(rate));
         }
-        let omega = |c: u16| c >> 9;
-        assert!(omega(codes[0]) > omega(codes[1]), "{codes:?}");
-        assert!((LAND_OMEGA as u16..=LAND_OMEGA_MOST as u16).contains(&omega(codes[0])));
+        // the soft spring always; a flick gives way at least as much as a slow drag
+        assert!(codes.iter().all(|c| c >> 9 == LAND_OMEGA as u16), "{codes:?}");
+        assert!(codes[0] & 511 >= codes[1] & 511, "{codes:?}");
         // caught again: no landing to come
         let mut m = Motion::opened(1, TILES[2], 0);
         let at = swipe(&mut m, 12, 40, 30_000_000);
