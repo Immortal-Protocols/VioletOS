@@ -1220,7 +1220,10 @@ impl Runtime {
                 match net.state(*slot).0 {
                     super::net::CONNECTING => 0,
                     super::net::OPEN => (net.rx_ready(*slot) > 0) as u32 | if net.tx_space(*slot) > 0 { 4 } else { 0 },
-                    super::net::PEER_CLOSED => 1 | 0x10 | if net.rx_ready(*slot) > 0 { 0 } else { 0 } | 4,
+                    // EOF is readable even after the ring drains. The peer's FIN
+                    // closes only the read half; the send ring still has normal backpressure.
+                    super::net::PEER_CLOSED => 1 | 0x2000 | if net.send_closed(*slot) { 0x10 | 4 }
+                        else if net.tx_space(*slot) != 0 { 4 } else { 0 },
                     _ => 1 | 4 | 8 | 0x10,
                 }
             }

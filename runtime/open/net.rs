@@ -102,6 +102,8 @@ const HEADERS: usize = 0x1000;
 const HEADER: usize = 512;
 /// The name field of a header: from byte 64, NUL-terminated.
 const NAME: usize = 256;
+// After the name, Radio publishes whether lwIP still owns outgoing payload.
+const TX_PENDING: usize = (64 + NAME) / 4;
 /// Rings: the first run of slots, how many it holds, and the second run.
 const RINGS_A: usize = 0x5000;
 #[cfg(not(wide_sockets))]
@@ -208,17 +210,25 @@ pub fn close(slot: usize) {
     // (linger_tick). As on Linux, `send` then `close` (or exit) delivers
     // what was sent, a datagram included.
     let stream = matches!(get(slot, 1), CMD_CONNECT | CMD_ACCEPT);
-    if (stream || get(slot, 1) == CMD_UDP) && taken(slot) && get(slot, 3) == OPEN && get(slot, 7) != get(slot, 8) {
+    let state = get(slot, 3);
+    let stream_active = stream && matches!(state, OPEN | PEER_CLOSED);
+    let datagram_active = get(slot, 1) == CMD_UDP && state == OPEN;
+    let queued = get(slot, 7) != get(slot, 8);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+    let wait_peer_ack = stream && state == PEER_CLOSED && get(slot, TX_PENDING) != 0;
+    if taken(slot) && (((stream_active || datagram_active) && queued) || wait_peer_ack) {
         let l = lingering();
         if l.0 & (1 << slot) == 0 {
-            if stream {
-                set(slot, 11, 1);
-            }
+            if stream { set(slot, 11, 1); }
             l.0 |= 1 << slot;
             l.1[slot] = super::sys::now_ns() + LINGER_NS;
-            return;
         }
+        return;
     }
+    finish_close(slot);
+}
+
+fn finish_close(slot: usize) {
     lingering().0 &= !(1 << slot);
     set(slot, 1, CMD_CLOSE);
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
@@ -263,12 +273,13 @@ fn lingering() -> &'static mut (u32, [u64; SLOTS]) {
 pub fn linger_tick(now: u64) {
     let l = lingering();
     for slot in 0..SLOTS {
-        if l.0 & (1 << slot) != 0
-            && ((get(slot, 7) == get(slot, 8) && (get(slot, 3) != OPEN || get(slot, 1) == CMD_UDP))
-                || get(slot, 3) == FAILED
-                || now > l.1[slot])
-        {
-            close(slot);
+        if l.0 & (1 << slot) == 0 { continue; }
+        let empty = get(slot, 7) == get(slot, 8);
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+        let state = get(slot, 3);
+        let finished = get(slot, 1) == CMD_UDP || (state == PEER_CLOSED && get(slot, TX_PENDING) == 0);
+        if (empty && finished) || state == FAILED || now > l.1[slot] {
+            finish_close(slot);
         }
     }
 }
@@ -515,6 +526,7 @@ impl Net {
         set(slot, 10, tail.wrapping_add((body + 2) as u32));
         Some(((ip, port), n))
     }
+    pub fn send_closed(&self, slot: usize) -> bool { get(slot, 11) != 0 }
     pub fn shutdown_send(&mut self, slot: usize) {
         if get(slot, 11) == 0 {
             set(slot, 11, 1);

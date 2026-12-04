@@ -88,7 +88,7 @@ struct State {
     /// The owner each slot was opened for, until it is closed.
     owners: [Option<u32>; SLOTS],
     /// Each slot's STATUS words this pass.
-    status: [Option<[u32; 7]>; SLOTS],
+    status: [Option<[u32; 8]>; SLOTS],
     online: Option<u32>,
     /// Some closed slot was still delivering at the last answer.
     lingering: bool,
@@ -227,14 +227,14 @@ impl Net {
     pub fn new(present: bool) -> Net {
         Net { present, pipes: super::loopback::Budget::new(), next_port: super::loopback::EPHEMERAL, last_from: (0, 0) }
     }
-    fn status(&self, slot: usize) -> [u32; 7] {
+    fn status(&self, slot: usize) -> [u32; 8] {
         if let Some(w) = state().status.get(slot).copied().flatten() {
             return w;
         }
         let w = match about(STATUS, slot, 0, &[]) {
             Ok(r) => core::array::from_fn(|i| word(&r, i)),
             // A slot this side never opened (or closed): failed, nothing to move.
-            Err(e) => [FAILED, (-e) as u32, 0, 0, 0, 0, 0],
+            Err(e) => [FAILED, (-e) as u32, 0, 0, 0, 0, 0, 0],
         };
         if slot < SLOTS {
             state().status[slot] = Some(w);
@@ -375,6 +375,7 @@ impl Net {
         let r = about(RECV_DATAGRAM, slot, 0, &[]).ok()?;
         Some(((word(&r, 0), word(&r, 1) as u16), from_window(r.value as usize)))
     }
+    pub fn send_closed(&self, slot: usize) -> bool { self.status(slot)[7] != 0 }
     pub fn shutdown_send(&mut self, slot: usize) {
         let _ = about(SHUTDOWN, slot, 0, &[]);
     }
