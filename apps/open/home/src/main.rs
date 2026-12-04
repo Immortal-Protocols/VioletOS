@@ -74,6 +74,7 @@ fn main() {
         charging: false,
         listening: false,
         agent: Default::default(),
+        setup: ui::Setup::Ready,
         anim_tick: 0,
         row_scroll: [0; ui::CATEGORY_COUNT],
         sheet: None,
@@ -130,7 +131,9 @@ fn main() {
             linked: sh.get("linked").is_some_and(|v| v == "1"),
             warnings: sh.get("warnings").and_then(|v| v.parse().ok()).unwrap_or(0),
         };
-        s.wifi = ui::WifiStatus::from_radio(&violet::wifi::state());
+        let radio = violet::wifi::state();
+        s.wifi = ui::WifiStatus::from_radio(&radio);
+        s.setup = ui::Setup::needed(&radio, st.get("paired").map(|v| v == "1"));
         poll_agent(s, true);
     };
     let draw = |c: &mut Canvas, s: &mut ui::State, art: &ui::Art, glance: &Option<Glance>, screen: &mut Screen| {
@@ -316,6 +319,24 @@ fn main() {
                         let _ = violet::sys("open /apps/agent");
                         continue;
                     }
+                    if i == ui::SETUP {
+                        let path = match s.setup {
+                            ui::Setup::Wifi => {
+                                // Settings opens at its Wi-Fi page (settings main.rs requested_section).
+                                let _ = violet::sys("set ui.settings wifi");
+                                "/apps/settings"
+                            }
+                            _ => "/apps/agent",
+                        };
+                        println!("home: setup {:?} -> {path}", s.setup);
+                        let answer = violet::sys(&format!("open {path}"));
+                        if answer != "ok" {
+                            let reason = answer.strip_prefix("error ").unwrap_or(&answer).trim();
+                            s.launch_error = Some(format!("Couldn’t open app · {reason}"));
+                            draw(&mut c, &mut s, &art, &glance, &mut screen);
+                        }
+                        continue;
+                    }
                     let (name, path) = match s.apps.get(i) {
                         Some(a) => (a.name.clone(), a.path()),
                         None => ("settings".to_string(), "/apps/settings".to_string()),
@@ -395,6 +416,7 @@ fn main() {
         }
         if last_status.elapsed() > Duration::from_secs(2) {
             last_status = Instant::now();
+            let setup = s.setup;
             let (apps, running, shield, wifi, battery, charging, listening, notice, can_lock, agent) = (
                 s.apps.clone(),
                 s.running.clone(),
@@ -424,6 +446,7 @@ fn main() {
                 || notice != s.notice
                 || can_lock != s.can_lock
                 || agent != s.agent
+                || setup != s.setup
             {
                 shown_tick = tick;
                 draw(&mut c, &mut s, &art, &glance, &mut screen);
@@ -457,6 +480,7 @@ mod preview {
             charging: true,
             listening: true,
             agent: Default::default(),
+            setup: ui::Setup::Ready,
             anim_tick: 0,
             row_scroll: [0; ui::CATEGORY_COUNT],
             sheet: None,
@@ -473,6 +497,83 @@ mod preview {
         assert!(ui::WifiStatus::from_radio(&w) == ui::WifiStatus::Reconnecting);
         w.link = "unavailable".into();
         assert!(ui::WifiStatus::from_radio(&w) == ui::WifiStatus::Off);
+    }
+
+    #[test]
+    fn setup_asks_for_wifi_then_pairing() {
+        use ui::Setup;
+        let off = violet::wifi::State { link: "down".into(), ..Default::default() };
+        let joining = violet::wifi::State { link: "connecting".into(), busy: Some("joining".into()), ..Default::default() };
+        let up = violet::wifi::State { link: "up".into(), connected: 3, rssi: Some(-55), ..Default::default() };
+        let hosting = violet::wifi::State { link: "down".into(), hosting: true, ..Default::default() };
+        let no_radio = violet::wifi::State::default();
+        let unavailable = violet::wifi::State { link: "unavailable".into(), ..Default::default() };
+
+        // No Wi-Fi comes first, paired or not.
+        assert_eq!(Setup::needed(&off, Some(false)), Setup::Wifi);
+        assert_eq!(Setup::needed(&off, Some(true)), Setup::Wifi);
+        assert_eq!(Setup::needed(&joining, None), Setup::Wifi);
+        // On Wi-Fi: pair until the agent has a Mac.
+        assert_eq!(Setup::needed(&up, Some(false)), Setup::Pair);
+        assert_eq!(Setup::needed(&up, Some(true)), Setup::Ready);
+        // A runtime that does not say: no pairing button.
+        assert_eq!(Setup::needed(&up, None), Setup::Ready);
+        // Nothing to join with, or online through Phone Internet.
+        assert_eq!(Setup::needed(&no_radio, Some(true)), Setup::Ready);
+        assert_eq!(Setup::needed(&unavailable, Some(false)), Setup::Pair);
+        assert_eq!(Setup::needed(&hosting, Some(true)), Setup::Ready);
+    }
+
+    #[test]
+    fn setup_button_replaces_the_agent_dock() {
+        let mut s = state(0);
+        let (mx, my) = ui::mic_center();
+        let tr = ui::transcript_rect();
+        assert_eq!(ui::hit(&s, mx, my), Some(ui::MIC));
+
+        for setup in [ui::Setup::Wifi, ui::Setup::Pair] {
+            s.setup = setup;
+            // The mic, the Agent card and the button's middle all land on the button.
+            let b = ui::setup_button_rect();
+            assert_eq!(ui::hit(&s, mx, my), Some(ui::SETUP));
+            assert_eq!(ui::hit(&s, (tr.x0 + tr.x1) / 2, (tr.y0 + tr.y1) / 2), Some(ui::SETUP));
+            assert_eq!(ui::hit(&s, (b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2), Some(ui::SETUP));
+            // It is big, inside the card, below every app row and inside what a redraw covers.
+            assert!(b.width() >= 600 && b.height() >= 96);
+            assert!(ui::setup_rect().contains(b.x0, b.y0) && ui::setup_rect().contains(b.x1 - 1, b.y1 - 1));
+            let rows = ui::layout(&s.apps, &s.row_scroll);
+            assert!(rows.iter().all(|r| r.band.y1 <= ui::setup_rect().y0 + 24));
+            let region = ui::region(&s, ui::SETUP);
+            assert!(region.contains(ui::setup_rect().x0, ui::setup_rect().y0 - 4));
+        }
+
+        // A conversation in progress keeps the dock (e.g. Wi-Fi reconnecting mid-call).
+        s.setup = ui::Setup::Wifi;
+        s.agent.phase = ui::AgentPhase::Listening;
+        assert!(!s.setup_shown());
+        assert_eq!(ui::hit(&s, mx, my), Some(ui::MIC));
+    }
+
+    /// HOME_PREVIEW=dir writes Home as raw RGBA (720x1600) with and without the setup button.
+    #[test]
+    fn preview() {
+        let Ok(dir) = std::env::var("HOME_PREVIEW") else { return };
+        let fonts = violet::Fonts::load();
+        let art = ui::Art::new();
+        let mut c = violet::Canvas::new(violet::W, violet::H);
+        let mut s = state(0);
+        for (name, setup, wifi) in [
+            ("ready", ui::Setup::Ready, ui::WifiStatus::Connected(3)),
+            ("wifi", ui::Setup::Wifi, ui::WifiStatus::Off),
+            ("wifi-connecting", ui::Setup::Wifi, ui::WifiStatus::Connecting),
+            ("pair", ui::Setup::Pair, ui::WifiStatus::Connected(3)),
+        ] {
+            s.setup = setup;
+            s.wifi = wifi;
+            ui::draw(&mut c, &fonts, &art, &s);
+            let bytes: Vec<u8> = c.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
+            std::fs::write(format!("{dir}/{name}.rgba"), bytes).unwrap();
+        }
     }
 
     #[test]
