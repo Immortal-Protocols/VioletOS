@@ -32,6 +32,14 @@ enum { FG_WLAN_FSG, FG_WLAN_DSP, FG_WLAN_BOARD, FG_WLAN_REGDB, FG_WLAN_BLOBS };
 
 enum FgWifiEvent { FG_SCAN_OK = 1, FG_SCAN_FAIL, FG_LINK_LOST, FG_STOP_TIMEOUT,
                    FG_GROUP_REPLY_SUBMITTED, FG_AUTH_FAIL, FG_DHCP_OK, FG_DHCP_FAIL, FG_TRANSPORT_LOST };
+/* A terminal GLINK receive outcome is the low word of FG_TRANSPORT_LOST.
+ * Older Radio builds published zero for every such event. */
+enum FgTransportOutcome {
+    FG_TRANSPORT_RUNNING = 0,
+    FG_TRANSPORT_CHANNEL_CLOSED = 1,
+    FG_TRANSPORT_UNKNOWN_CONTROL = 2,
+    FG_TRANSPORT_INVALID_LENGTH = 3,
+};
 struct FgWifiEventRecord { uint32_t ms, code, detail; };
 struct FgWifiTotals {
     uint32_t scan_ok, scan_fail, link_lost, auth_fail, dhcp_ok, dhcp_fail, transport_lost;

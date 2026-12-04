@@ -1573,7 +1573,7 @@ struct Discovery {
 
 static struct Discovery discovery;
 
-static int discover_once(void (*log_value)(const char *, unsigned long))
+static enum FgTransportOutcome discover_once(void (*log_value)(const char *, unsigned long))
 {
     volatile uint32_t *part = discovery.partition;
     volatile uint32_t *ctrl = discovery.control;
@@ -1603,10 +1603,10 @@ static int discover_once(void (*log_value)(const char *, unsigned long))
     if (discovery.rx_credit) {
         if (!discovery.rx_done_queued) {
             if (!send(ctrl, tx, GLINK_RX_DONE, QRTR_CHANNEL, discovery.rx_credit))
-                return 1;
+                return FG_TRANSPORT_RUNNING;
             discovery.rx_done_queued = 1;
         }
-        if (!advertise(ctrl, tx, discovery.rx_credit)) return 1;
+        if (!advertise(ctrl, tx, discovery.rx_credit)) return FG_TRANSPORT_RUNNING;
         discovery.rx_credit = 0;
         discovery.rx_done_queued = 0;
     }
@@ -1682,28 +1682,28 @@ static int discover_once(void (*log_value)(const char *, unsigned long))
     }
 
     struct Item rx=get_item(part,GLINK_RX,0);
-    if (rx.size<16 || rx.size&7u) return 1;
+    if (rx.size<16 || rx.size&7u) return FG_TRANSPORT_RUNNING;
     unsigned head=ctrl[RX_HEAD], tail=ctrl[RX_TAIL];
-    if ((head|tail)&7u || head>=rx.size || tail>=rx.size || head==tail) return 1;
+    if ((head|tail)&7u || head>=rx.size || tail>=rx.size || head==tail) return FG_TRANSPORT_RUNNING;
     unsigned used=(head+rx.size-tail)%rx.size, length=8;
     fence();
     unsigned hdr=peek(rx,tail), value=peek(rx,tail+4);
     unsigned command=hdr&65535u, channel=hdr>>16;
     if (command==GLINK_INTENT) {
-        if (value > (rx.size - 8) / 8) return 0;
+        if (value > (rx.size - 8) / 8) return FG_TRANSPORT_INVALID_LENGTH;
         length+=8*value;
-        if (used<length) return 1;
+        if (used<length) return FG_TRANSPORT_RUNNING;
         if (channel==remote) {
             for (unsigned i=0;i<value;i++)
                 offer(&discovery.intents,peek(rx,tail+12+8*i),peek(rx,tail+8+8*i));
             discovery.intent_requested = 0;
         }
     } else if (command==GLINK_DATA || command==GLINK_DATA_CONT) {
-        if (used<16) return 1;
+        if (used<16) return FG_TRANSPORT_RUNNING;
         unsigned bytes=peek(rx,tail+8), left=peek(rx,tail+12);
-        if (bytes>rx.size-16) return 0;
+        if (bytes>rx.size-16) return FG_TRANSPORT_INVALID_LENGTH;
         length=16+((bytes+7)&~7u);
-        if(used<length)return 1;
+        if(used<length)return FG_TRANSPORT_RUNNING;
         if (channel==remote && value>=1 && value<=8 && left==0) {
             if (command==GLINK_DATA && bytes<=QRTR_INTENT_BYTES) {
                 if (!rfs_enabled || !rfs_request(value,rx,tail+16,bytes,ctrl,tx,&discovery.intents,log_value))
@@ -1712,7 +1712,7 @@ static int discover_once(void (*log_value)(const char *, unsigned long))
             if (!deferred[value - 1].bytes) discovery.rx_credit = value;
         }
     } else if (command==GLINK_INTENT_REQUEST) {
-        if (channel == remote && !send(ctrl,tx,GLINK_INTENT_REQUEST_ACK,QRTR_CHANNEL,0)) return 1;
+        if (channel == remote && !send(ctrl,tx,GLINK_INTENT_REQUEST_ACK,QRTR_CHANNEL,0)) return FG_TRANSPORT_RUNNING;
     } else if (command==GLINK_INTENT_REQUEST_ACK) {
         if (channel == remote && !value) {
             log_value("modem: TFTP receive intent rejected, bytes ", pending_tftp.bytes);
@@ -1721,9 +1721,9 @@ static int discover_once(void (*log_value)(const char *, unsigned long))
         }
     } else if (command==GLINK_OPEN) {
         unsigned name=value&65535u;
-        if (name==0 || name>32) return 0;
+        if (name==0 || name>32) return FG_TRANSPORT_INVALID_LENGTH;
         length+=(name+7)&~7u;
-        if (used<length) return 1;
+        if (used<length) return FG_TRANSPORT_RUNNING;
     } else if (command==GLINK_RX_DONE || command==GLINK_RX_DONE_REUSE) {
         if (channel == remote)
             for (unsigned i = 0; i < 32; ++i)
@@ -1733,21 +1733,21 @@ static int discover_once(void (*log_value)(const char *, unsigned long))
                     break;
                 }
     } else if (command==GLINK_CLOSE) {
-        if (!send(ctrl,tx,GLINK_CLOSE_ACK,channel,0)) return 1;
+        if (!send(ctrl,tx,GLINK_CLOSE_ACK,channel,0)) return FG_TRANSPORT_RUNNING;
         if (channel == remote) {
             // Our QRTR session is gone. Never reuse channel-owned intents.
             ctrl[RX_TAIL]=(tail+length)%rx.size;
             fence();
-            return 0;
+            return FG_TRANSPORT_CHANNEL_CLOSED;
         }
     } else if (command!=GLINK_READ_NOTIF && command!=GLINK_SIGNALS &&
                command!=GLINK_OPEN_ACK && command!=GLINK_CLOSE_ACK) {
-        log_value("modem: QRTR paused at GLINK command ",hdr);
-        return 0;
+        log_value("modem: QRTR transport stopped ", FG_TRANSPORT_UNKNOWN_CONTROL);
+        return FG_TRANSPORT_UNKNOWN_CONTROL;
     }
     ctrl[RX_TAIL]=(tail+length)%rx.size;
     if (command == GLINK_READ_NOTIF) notify_glink();
-    return 1;
+    return FG_TRANSPORT_RUNNING;
 }
 
 static void discover(volatile uint32_t *part, volatile uint32_t *ctrl, struct Item tx,
@@ -1779,7 +1779,7 @@ static void discover(volatile uint32_t *part, volatile uint32_t *ctrl, struct It
             }
         }
 #endif
-        if (!discover_once(log_value)) break;
+        if (discover_once(log_value) != FG_TRANSPORT_RUNNING) break;
     }
 #ifdef FOGONA_WPA
     if (station_watchdog) disarm_ap_watchdog();
@@ -1948,7 +1948,8 @@ void fg_driver_poll(void)
     ++status->poll_enter;
     fg_sample_modem(status);
     notify_batch = 1;
-    int running = discover_once(fg_radio_log);
+    enum FgTransportOutcome outcome = discover_once(fg_radio_log);
+    int running = outcome == FG_TRANSPORT_RUNNING;
     notify_batch = 0;
     if (notify_pending) {
         notify_pending = 0;
@@ -1973,7 +1974,7 @@ void fg_driver_poll(void)
     if (!running) {
         fg_gtk_left(&gtk_witness);
         FG_WIFI_METRICS->keepalive_interval = 0;
-        fg_wifi_event(FG_TRANSPORT_LOST, 0);
+        fg_wifi_event(FG_TRANSPORT_LOST, outcome);
     }
     discovery.running = running;
     status->poll_exit = status->poll_enter;
