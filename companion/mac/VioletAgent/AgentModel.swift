@@ -1000,7 +1000,7 @@ final class AgentModel: ObservableObject {
         guard let result = localCompletion, !localInstallPending else { return }
         localCompletion = nil
         builderReply = result.summary
-        buildEnded(result.ok)
+        buildEnded(result.ok, expectsInstall: result.ok)
     }
 
     private func startBuild(_ task: Int, _ request: String) {
@@ -1019,6 +1019,7 @@ final class AgentModel: ObservableObject {
         builderReply = ""
         let build = Build(task: task, request: request)
         building = build
+        setActivity("building")
         host.buildServices.builds.submit(build.id) { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, self.building?.id == build.id else { return }
@@ -1094,9 +1095,10 @@ final class AgentModel: ObservableObject {
         UserDefaults.standard.set(true, forKey: githubSharingDismissedKey)
     }
 
-    private func buildEnded(_ ok: Bool) {
+    private func buildEnded(_ ok: Bool, expectsInstall: Bool = true) {
         guard let b = building else { return }
         building = nil
+        if activity == "building" { setActivity("listening") }
         host.buildServices.builds.finish(b.id)
         idleBuilder?.cancel()
         let idle = DispatchWorkItem { [weak self] in
@@ -1112,7 +1114,7 @@ final class AgentModel: ObservableObject {
         if let backend = b.backend { outcomes.append(backend.text) }
         if let install = b.install {
             outcomes.append(install.text)
-        } else {
+        } else if expectsInstall {
             outcomes.append("The phone installation was not confirmed.")
         }
         // Direct deployments happen inside the builder. Keep its release result
