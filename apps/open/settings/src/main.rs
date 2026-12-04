@@ -28,6 +28,18 @@ fn new_code() -> String {
     bytes.iter().map(|b| format!("{b:02X}")).collect()
 }
 
+/// The page another app asked Settings to open at ("ui.settings", an in-RAM
+/// setting; Home sets "wifi" for its Connect to Wi-Fi button), taken once.
+fn requested_section() -> Option<Section> {
+    let asked = violet::sys("get ui.settings");
+    let section = match asked.trim() {
+        "wifi" => Section::Wifi,
+        _ => return None,
+    };
+    let _ = violet::sys("set ui.settings -");
+    Some(section)
+}
+
 fn status() -> Status {
     let sh = violet::fields(&violet::sys("shield"));
     let bt = violet::fields(&violet::sys("bluetooth"));
@@ -305,6 +317,9 @@ fn main() {
         app.save_relay();
     }
     relay_state(&mut app.status);
+    if let Some(section) = requested_section() {
+        app.go(section);
+    }
     println!("settings: ready, city={}", CITIES[app.status.city]);
     let draw = |c: &mut Canvas, app: &App| {
         if app.section == Section::Wifi {
@@ -389,7 +404,7 @@ fn main() {
         while let Some(e) = next {
             if e.focus_gained() {
                 app.pressed = None;
-                let section = app.section;
+                let section = requested_section().unwrap_or(app.section);
                 app.go(section);
                 dirty = true;
             } else if matches!(e.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP) {

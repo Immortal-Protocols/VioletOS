@@ -60,6 +60,7 @@ pub const MIC: usize = usize::MAX - 2;
 pub const MIC_END: usize = usize::MAX - 3;
 pub const MIC_OPEN: usize = usize::MAX - 4;
 pub const WIFI: usize = usize::MAX - 5;
+pub const SETUP: usize = usize::MAX - 6;
 
 /// Apps that ship in /apps (kept for test compatibility).
 pub const BUILT_IN: [(&str, &str); 5] = [
@@ -106,6 +107,34 @@ impl WifiStatus {
 
     pub fn animating(self) -> bool {
         matches!(self, Self::Connecting | Self::Reconnecting)
+    }
+}
+
+/// What the phone still needs before the Agent can work: Home shows a big
+/// button for it in place of the Agent dock.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Setup {
+    #[default]
+    Ready,
+    /// Not on Wi-Fi: the button opens Settings › Wi-Fi.
+    Wifi,
+    /// On Wi-Fi, but the Agent has no Mac: the button opens the Agent's pairing code.
+    Pair,
+}
+
+impl Setup {
+    /// `paired` is the runtime's `status` field (None when it does not say).
+    /// A phone with no Wi-Fi radio answering, or one hosting Phone Internet,
+    /// is not asked to join a network.
+    pub fn needed(radio: &violet::wifi::State, paired: Option<bool>) -> Self {
+        let radio_present = !radio.link.is_empty() && radio.link != "unavailable";
+        if radio_present && radio.connected == 0 && !radio.hosting {
+            Self::Wifi
+        } else if paired == Some(false) {
+            Self::Pair
+        } else {
+            Self::Ready
+        }
     }
 }
 
@@ -180,9 +209,17 @@ pub struct State {
     pub charging: bool,
     pub listening: bool,
     pub agent: AgentUi,
+    pub setup: Setup,
     pub anim_tick: u32,
     pub row_scroll: [i32; CATEGORY_COUNT],
     pub sheet: Option<crate::sheet::Sheet>,
+}
+
+impl State {
+    /// The setup button replaces the Agent dock, except during a conversation.
+    pub fn setup_shown(&self) -> bool {
+        self.setup != Setup::Ready && !self.agent.active()
+    }
 }
 
 /// Parse `/apps/.home` lines ("name<TAB>title"), hiding internal/dock-removed apps.
@@ -376,6 +413,17 @@ pub fn mic_open_rect() -> Rect {
     Rect::new(tr.x1 - 110, tr.y0 + 20, tr.x1 - 14, tr.y1 - 20)
 }
 
+/// The big setup card (Connect to Wi-Fi / Pair your Agent), where the Agent dock is.
+pub fn setup_rect() -> Rect {
+    Rect::new(32, 1196, W as i32 - 32, 1524)
+}
+
+/// The cobalt button along the bottom of the setup card (the whole card is tappable).
+pub fn setup_button_rect() -> Rect {
+    let r = setup_rect();
+    Rect::new(r.x0 + 24, r.y1 - 24 - 104, r.x1 - 24, r.y1 - 24)
+}
+
 fn max_scroll_for(count: usize) -> i32 {
     if count == 0 {
         return 0;
@@ -451,13 +499,17 @@ pub fn hit(s: &State, x: i32, y: i32) -> Option<usize> {
     if s.can_lock && lock_rect().contains(x, y) {
         return Some(LOCK);
     }
-    if s.agent.active() && mic_end_rect().contains(x, y) {
+    if s.setup_shown() {
+        if setup_rect().contains(x, y) {
+            return Some(SETUP);
+        }
+    } else if s.agent.active() && mic_end_rect().contains(x, y) {
         return Some(MIC_END);
     }
-    if mic_open_rect().contains(x, y) || transcript_rect().contains(x, y) {
+    if !s.setup_shown() && (mic_open_rect().contains(x, y) || transcript_rect().contains(x, y)) {
         return Some(MIC_OPEN);
     }
-    if mic_rect().contains(x, y) {
+    if !s.setup_shown() && mic_rect().contains(x, y) {
         return Some(MIC);
     }
     for sec in layout(&s.apps, &s.row_scroll) {
@@ -490,7 +542,7 @@ pub fn region(s: &State, i: usize) -> Rect {
     if i == LOCK {
         return lock_rect().inset(-6);
     }
-    if i == MIC || i == MIC_END || i == MIC_OPEN {
+    if i == MIC || i == MIC_END || i == MIC_OPEN || i == SETUP {
         return Rect::new(0, 1184, W as i32, H as i32);
     }
     let r = tile_rect_scrolled(i, &s.apps, &s.row_scroll);
@@ -934,6 +986,75 @@ fn draw_agent_dock(c: &mut Canvas, f: &Fonts, s: &State) {
     f.bold(18.0).centered(c, label, 36, W as i32 - 36, cy + 132, MUTED);
 }
 
+/// Wi-Fi fan (dot and three arcs), centred on (cx, cy).
+fn wifi_glyph(c: &mut Canvas, cx: f32, cy: f32, scale: f32, ink: Color) {
+    let (a0, a1) = (PI * 0.25, PI * 0.75);
+    let w = 2.6 * scale;
+    c.circle(cx, cy, 2.6 * scale, ink);
+    c.arc(cx, cy, 7.4 * scale, w, a0, a1, ink);
+    c.arc(cx, cy, 12.6 * scale, w, a0, a1, ink);
+    c.arc(cx, cy, 17.8 * scale, w, a0, a1, ink);
+}
+
+/// The big setup card: what to do next and one button that does it.
+fn draw_setup(c: &mut Canvas, f: &Fonts, s: &State) {
+    let r = setup_rect();
+    let pressed = s.pressed == Some(SETUP);
+    c.round_rect_alpha(r.offset(0, 4), 32.0, INK, 0.06);
+    swiss_card(c, r, 32.0);
+
+    let connecting = s.wifi.animating();
+    let (eyebrow, title, body, button) = match s.setup {
+        Setup::Wifi if connecting => (
+            "STEP 1 OF 2 · WI-FI",
+            "Connecting to Wi-Fi…",
+            "Tap to pick a different network.",
+            "Wi-Fi settings  ›",
+        ),
+        Setup::Wifi => (
+            "STEP 1 OF 2 · WI-FI",
+            "Connect to Wi-Fi",
+            "Your Agent and new apps need the internet.",
+            "Connect Wi-Fi  ›",
+        ),
+        _ => (
+            "STEP 2 OF 2 · AGENT",
+            "Pair your Agent",
+            "Scan a code with Violet Agent on your Mac.",
+            "Pair Agent  ›",
+        ),
+    };
+
+    // Icon: a cobalt disc with the Wi-Fi fan or the Agent's spark.
+    let (icx, icy) = ((r.x0 + 76) as f32, (r.y0 + 92) as f32);
+    c.circle(icx, icy, 46.0, COBALT);
+    if s.setup == Setup::Wifi {
+        wifi_glyph(c, icx, icy + 14.0, 1.6, CARD_WHITE);
+    } else {
+        c.triangle([[icx, icy - 24.0], [icx - 7.5, icy], [icx + 7.5, icy]], CARD_WHITE);
+        c.triangle([[icx, icy + 24.0], [icx - 7.5, icy], [icx + 7.5, icy]], CARD_WHITE);
+        c.triangle([[icx - 24.0, icy], [icx, icy - 7.5], [icx, icy + 7.5]], CARD_WHITE);
+        c.triangle([[icx + 24.0, icy], [icx, icy - 7.5], [icx, icy + 7.5]], CARD_WHITE);
+    }
+
+    let tx = r.x0 + 144;
+    let tw = r.x1 - 24 - tx;
+    f.bold(15.5).draw(c, eyebrow, tx, r.y0 + 62, MUTED);
+    let tface = f.bold(36.0);
+    tface.draw(c, &fit_text(&tface, title, tw), tx, r.y0 + 108, INK);
+    let (body, body_col) = match &s.launch_error {
+        Some(err) => (err.as_str(), DANGER),
+        None => (body, INK_BODY),
+    };
+    let bface = f.regular(21.0);
+    bface.draw(c, &fit_text(&bface, body, tw), tx, r.y0 + 146, body_col);
+
+    let b = setup_button_rect();
+    let b = if pressed { b.offset(0, 2) } else { b };
+    c.round_rect(b, 30.0, if pressed { mix(COBALT, INK, 0.25) } else { COBALT });
+    f.bold(30.0).centered(c, button, b.x0, b.x1, center_baseline(&f.bold(30.0), b), CARD_WHITE);
+}
+
 pub fn draw(c: &mut Canvas, f: &Fonts, art: &Art, s: &State) {
     c.reset_clip();
     draw_inner(c, f, art, s);
@@ -1116,8 +1237,13 @@ fn draw_inner(c: &mut Canvas, f: &Fonts, art: &Art, s: &State) {
         c.set_clip(prev_clip);
     }
 
-    // 3. Dedicated Agent status card + Pixel-style bottom Agent voice control
-    draw_agent_dock(c, f, s);
+    // 3. The setup button until Wi-Fi and the Agent are ready, then the Agent
+    // status card + Pixel-style bottom Agent voice control.
+    if s.setup_shown() {
+        draw_setup(c, f, s);
+    } else {
+        draw_agent_dock(c, f, s);
+    }
 
     // 4. Power sheet overlay
     if let Some(sheet) = &s.sheet {

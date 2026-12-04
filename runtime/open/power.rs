@@ -119,10 +119,7 @@ impl Runtime {
         if trusted_ui::locked() {
             return;
         }
-        let paired = self
-            .fs
-            .with("/data/agent", |d| d.split(|&b| b == b'\n').any(|l| l.starts_with(b"peer ")))
-            == Some(true);
+        let paired = self.agent_paired();
         if !paired {
             log!("power key double-pressed: agent unpaired, opening agent");
             if let Some(n) = (0..super::MAX_APPS)

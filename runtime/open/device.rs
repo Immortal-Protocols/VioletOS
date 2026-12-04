@@ -522,12 +522,17 @@ fn setting_key(k: &str) -> bool {
 }
 
 /// High-frequency live IPC keys (Home <-> Agent UI state) live strictly in RAM
-/// instead of persisting to UFS flash storage on every tick.
+/// instead of persisting to UFS flash storage on every tick, as do the "ui."
+/// hand-offs between apps (Home's "ui.settings wifi" opens Settings at Wi-Fi).
 fn is_ephemeral_setting(k: &str) -> bool {
-    k.starts_with("agent.")
+    k.starts_with("agent.") || k.starts_with("ui.")
 }
 
 impl Runtime {
+    /// The voice agent has a Mac: "peer" in its state, /data/agent.
+    pub fn agent_paired(&self) -> bool {
+        self.fs.with("/data/agent", |d| d.split(|&b| b == b'\n').any(|l| l.starts_with(b"peer "))) == Some(true)
+    }
     fn settings_text(&self) -> String {
         self.fs.with(SETTINGS, |d| String::from_utf8_lossy(d).into_owned()).unwrap_or_default()
     }
@@ -575,7 +580,7 @@ impl Runtime {
         }
         // A paired voice agent starts behind Home, so it hears the user without
         // being opened first (its state is /data/agent; "peer" once paired).
-        let paired = agent && self.fs.with("/data/agent", |d| d.split(|&b| b == b'\n').any(|l| l.starts_with(b"peer "))) == Some(true);
+        let paired = agent && self.agent_paired();
         if paired && self.fs.stat(super::appstore::INSTALLER).is_some() {
             match self.launch(super::appstore::INSTALLER, &[], None) {
                 Ok(_) => crate::log!("started the agent in the background"),
@@ -1809,14 +1814,16 @@ impl Runtime {
             Some("status") => {
                 let power = request(GET, POWER, 0);
                 let volume = request(GET, VOLUME, 0);
-                // listening=1 while the agent holds the microphone (in front or not).
+                // listening=1 while the agent holds the microphone (in front or not);
+                // paired=1 once the agent has a Mac (Home asks to pair until then).
                 alloc::format!(
-                    "battery={} volume={} headphones={} focused={} listening={} emulator={}{}\n",
+                    "battery={} volume={} headphones={} focused={} listening={} paired={} emulator={}{}\n",
                     if power.op == OK { power.value as i32 } else { -1 },
                     if volume.op == OK { volume.value as i32 } else { -1 },
                     (volume.op == OK && volume.arg & AUDIO_HEADPHONES != 0) as u32,
                     (self.focused && self.foreground == Some(i)) as u32,
                     self.background_listener().is_some() as u32,
+                    self.agent_paired() as u32,
                     (!cfg!(any(moto_board, fogona_board))) as u32,
                     {
                         #[cfg(fogona_usb_status)]
