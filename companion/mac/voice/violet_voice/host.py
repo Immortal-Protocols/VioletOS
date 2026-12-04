@@ -188,10 +188,13 @@ class VoiceServer:
 
     def _load(self) -> None:
         t0 = time.monotonic()
+        from violet_voice.local_inkling import InklingUnavailable, LocalInklingChat
+
         try:
+            if not self.nano_port:
+                raise InklingUnavailable("No local model server was configured")
             from violet_voice.conductor import LocalInklingConductor, VioletConductor
             from violet_voice.listener import Listener
-            from violet_voice.local_inkling import LocalInklingChat
             from violet_voice.runtime import Runtime
             from violet_voice.speaker import Speaker
 
@@ -218,7 +221,7 @@ class VoiceServer:
                     life = WorldLife(WorldStore(journal_dir(self.profile)))
                 except Exception:
                     life = None
-                    self.bus.emit("error", message="Journal storage is unavailable; background journal is disabled.")
+                    self.bus.emit("warning", message="Journal storage is unavailable; background journal is disabled.")
 
             conductor_cls = LocalInklingConductor if self.local_only else VioletConductor
             conductor = conductor_cls(
@@ -232,29 +235,29 @@ class VoiceServer:
             conductor.bridge = self.bridge
             conductor.phone_control = self.phone_control
 
-            if self.nano_port:
-                def exec_tool(name, args):
-                    if name == "look_at_screen":
-                        try:
-                            png = self.phone.screenshot_png()
-                            if png:
-                                return {"ok": True, "png_b64": base64.b64encode(png).decode("ascii")}
-                            return {"ok": False, "error": "No screenshot available"}
-                        except Exception as exc:
-                            return {"ok": False, "error": str(exc)}
-                    res, _ = conductor._conversation_tool(name, args)
-                    return res
+            def exec_tool(name, args):
+                if name == "look_at_screen":
+                    try:
+                        png = self.phone.screenshot_png()
+                        if png:
+                            return {"ok": True, "png_b64": base64.b64encode(png).decode("ascii")}
+                        return {"ok": False, "error": "No screenshot available"}
+                    except Exception as exc:
+                        return {"ok": False, "error": str(exc)}
+                res, _ = conductor._conversation_tool(name, args)
+                return res
 
-                conductor.local = LocalInklingChat(
-                    system=conductor.local_system,
-                    port=self.nano_port,
-                    history=recent_conversation(self.transcripts.directory),
-                    local_only=self.local_only,
-                    tool_executor=exec_tool if self.local_only else None,
-                    log=lambda line: print(line, flush=True),
-                )
+            conductor.local = LocalInklingChat(
+                system=conductor.local_system,
+                port=self.nano_port,
+                history=recent_conversation(self.transcripts.directory),
+                local_only=self.local_only,
+                tool_executor=exec_tool if self.local_only else None,
+                log=lambda line: print(line, flush=True),
+            )
 
             self.conductor = conductor
+            self._step("inkling", "Checking Inkling 2 Mini", conductor.local.start)
             self._step("conductor", "Starting conversation engine", self._start_conductor)
 
             self.transport.on_mic = self.listener.push
@@ -268,6 +271,9 @@ class VoiceServer:
             seconds = round(time.monotonic() - t0, 1)
             print(f"[violet] voice server ready in {seconds} s", flush=True)
             self.bus.emit("ready", seconds=seconds, load_s=dict(self._load_s))
+        except InklingUnavailable:
+            traceback.print_exc()
+            self.bus.emit("inkling_unavailable")
         except Exception as exc:
             traceback.print_exc()
             if self.local_only:
@@ -281,8 +287,6 @@ class VoiceServer:
         if self._stopping.is_set():
             return
         self.conductor.start()
-        if self.conductor.local is not None and not self.local_only:
-            self.conductor.local.start()
 
     def shutdown(self) -> None:
         if self._stopping.is_set():

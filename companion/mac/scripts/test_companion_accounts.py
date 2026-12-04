@@ -2,7 +2,9 @@
 import hashlib
 import io
 import json
+import os
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -67,6 +69,17 @@ class AccountTest(unittest.TestCase):
         failure = status(1, "", "network error with sensitive details")
         self.assertEqual(failure["state"], "unavailable")
         self.assertNotIn("sensitive", str(failure))
+
+    def test_github_helper_emits_one_json_object(self):
+        gh = self.root / "gh"
+        gh.write_text("#!/bin/sh\nprintf '%s\\n' test-user\n")
+        gh.chmod(0o700)
+        result = subprocess.run(
+            [sys.executable, "-E", "-s", "-B", str(Path(__file__).with_name("publishing_account.py"))],
+            env={**os.environ, "VIOLET_GH_BIN": str(gh)},
+            capture_output=True, text=True, check=True,
+        )
+        self.assertEqual(json.loads(result.stdout), {"state": "ready", "username": "test-user"})
 
     def test_release_activation_and_failed_update(self):
         def archive(version):

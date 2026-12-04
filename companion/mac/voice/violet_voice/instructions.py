@@ -33,6 +33,11 @@ You work with a colleague who has tools: it builds, installs, opens, lists and r
 - Never say you did, started, opened, checked or saw anything: only your colleague can. Never make up facts you cannot know."""
 
 
+LOCAL_ONLY_RUNTIME = """You are {name}, the owner's voice agent. Your replies are spoken aloud.
+For ordinary conversation, answer directly. Use the available tools for phone and app requests.
+Take speech recognition mistakes into account. Never claim an action succeeded without a tool result."""
+
+
 def sections(path):
     try:
         overrides = json.loads(path.read_text())
@@ -68,10 +73,11 @@ def save(path, edited):
             Path(temp.name).unlink(missing_ok=True)
 
 
-def preview(path, runtime=None, tools=(), name="Violet"):
+def preview(path, runtime=None, tools=(), name="Violet", *, local_only=False):
     fields = sections(path)
     editable = "\n\n".join(fields.values())
-    local = LOCAL_RUNTIME.format(name=name) + "\n\n" + fields["style"] + "\n\n" + fields["followUp"]
+    local_runtime = LOCAL_ONLY_RUNTIME if local_only else LOCAL_RUNTIME
+    local = local_runtime.format(name=name) + "\n\n" + fields["style"] + "\n\n" + fields["followUp"]
     return {
         "sections": fields,
         "effective": runtime + "\n\n" + editable if runtime else editable,

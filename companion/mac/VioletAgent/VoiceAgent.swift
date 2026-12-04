@@ -94,7 +94,7 @@ final class VoiceAgent: VoiceBackend {
         voice: String?,
         log: URL,
         login: CodexLogin?,
-        nanoPort: Int?
+        nanoPort: Int
     ) -> Bool {
         guard let env = VoiceAgent.environment(repo: repo) else {
             onFailed("Download voice models to run Violet on this Mac.")
@@ -116,7 +116,7 @@ final class VoiceAgent: VoiceBackend {
         ]
         if let voice { args += ["--voice", voice] }
         if login == nil { args.append("--local-only") }
-        if let nanoPort, nanoPort > 0 { args += ["--nano-port", String(nanoPort)] }
+        args += ["--nano-port", String(nanoPort)]
         p.arguments = args
 
         var environment = login?.environment ?? ProcessInfo.processInfo.environment
@@ -126,9 +126,7 @@ final class VoiceAgent: VoiceBackend {
         } else {
             environment["VIOLET_LOCAL_ONLY"] = "1"
         }
-        if let nanoPort, nanoPort > 0 {
-            environment["VIOLET_NANO_PORT"] = String(nanoPort)
-        }
+        environment["VIOLET_NANO_PORT"] = String(nanoPort)
         environment["VIOLET_GH_BIN"] = AgentSetupTool.githubCLI
         environment["PYTHONUNBUFFERED"] = "1"
         environment["HF_HUB_OFFLINE"] = "1"

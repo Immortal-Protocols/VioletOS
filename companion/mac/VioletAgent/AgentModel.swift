@@ -32,6 +32,7 @@ final class AgentModel: ObservableObject {
     @Published private(set) var modelDownloadProgress: ModelDownloadProgress?
     @Published private(set) var modelStartupDetail: String?
     private var modelProgressPath: URL?
+    @Published private(set) var inklingStartupError: String?
     var canCompose: Bool { voiceReady && (backendKind == .bro || voiceModelsDownloaded) }
     @Published private(set) var workspacePreparing = true
     @Published private(set) var workspaceReady = false
@@ -120,6 +121,7 @@ final class AgentModel: ObservableObject {
     let modelSetupEnabled = !CommandLine.arguments.contains("--no-speech")
     var speechEnabled: Bool { modelSetupEnabled && !CommandLine.arguments.contains("--no-inference") }
     var voiceStartupError: String? {
+        if let inklingStartupError { return inklingStartupError }
         let text = speechState
         return text.localizedCaseInsensitiveContains("failed") ||
             text.localizedCaseInsensitiveContains("could not") ||
@@ -419,7 +421,7 @@ final class AgentModel: ObservableObject {
     func startVoiceModels() {
         guard voiceCanStart, !downloadingVoiceModels else { return }
         if !forceLocalInkling, let activeLogin {
-            startVoice(login: activeLogin, nanoPort: nanoServer?.ready == true ? nanoServer?.port : nil)
+            startHybridInklingAndCodex(login: activeLogin)
         } else {
             startLocalInklingStack()
         }
@@ -437,6 +439,7 @@ final class AgentModel: ObservableObject {
         voiceReady = false
         voiceStarting = false
         refreshVoiceInstructions()
+        inklingStartupError = nil
         backendKind = kind
         updateProfile { $0.backend = kind.rawValue }
         switch kind {
@@ -503,7 +506,7 @@ final class AgentModel: ObservableObject {
         }
     }
 
-    private func startVoice(login: CodexLogin?, nanoPort: Int?) {
+    private func startVoice(login: CodexLogin?, nanoPort: Int) {
         guard phone != nil, started, speechEnabled, backendKind == .local, voiceModelsDownloaded, !downloadingVoiceModels else { return }
         agent.terminate()
         modelStartupDetail = "Loading voice models on this Mac…"
@@ -620,6 +623,8 @@ final class AgentModel: ObservableObject {
             updateProfile { $0.voice = m["voice"] as? String }
         case "barge", "speech_start", "turn_end", "warning":
             log("Voice \(m["kind"] ?? ""): \(m["stage"] ?? m["text"] ?? m["message"] ?? "") \(m["reason"] ?? "")")
+        case "inkling_unavailable":
+            inklingUnavailable()
         case "error":
             log("Voice: \(m["message"] ?? "")")
             if !voiceReady {
@@ -771,6 +776,7 @@ final class AgentModel: ObservableObject {
         guard !forceLocalInkling, let binary = Codex.cloudBinary() else {
             codexSignIn = .required
             activeLogin = nil
+            appCodex = nil
             startLocalInklingStack()
             return
         }
@@ -783,6 +789,8 @@ final class AgentModel: ObservableObject {
         do { try login.prepare() } catch {
             codexSignIn = .required
             accountCheck = nil
+            activeLogin = nil
+            appCodex = nil
             startLocalInklingStack()
             return
         }
@@ -891,19 +899,52 @@ final class AgentModel: ObservableObject {
 
     /// Mode B: Local Inkling (fast local chat when available) + Codex CLI (tools, builds, journal).
     private func startHybridInklingAndCodex(login: CodexLogin) {
+        startInklingServer { [weak self] server, ready in
+            guard let self, self.backendKind == .local, self.activeLogin != nil, ready else { return }
+            self.startVoice(login: login, nanoPort: server.port)
+        }
+    }
+
+    private func startInklingServer(onReady: @escaping (NanoServer, Bool) -> Void) {
+        if speechEnabled && backendKind == .local {
+            agent.terminate()
+            agent = VoiceAgent()
+            inklingStartupError = nil
+            voiceReady = false
+            voiceStarting = voiceModelsDownloaded && !downloadingVoiceModels
+            speechState = "Starting Inkling 2 Mini…"
+            modelStartupDetail = speechState
+        }
         if let existing = nanoServer, existing.ready {
-            startVoice(login: login, nanoPort: existing.port)
+            onReady(existing, true)
             return
         }
+        nanoServer?.stop()
         let server = NanoServer()
-        server.onLog = { [weak self] line in self?.log(line) }
-        server.onReady = { [weak self, weak server] ok in
-            guard let self, let server, self.nanoServer === server,
-                  self.backendKind == .local, self.activeLogin != nil else { return }
-            self.startVoice(login: login, nanoPort: ok ? server.port : nil)
-        }
         nanoServer = server
+        server.onLog = { [weak self] line in self?.log(line) }
+        server.onReady = { [weak self, weak server] ready in
+            guard let self, let server, self.nanoServer === server else { return }
+            if !ready { self.inklingUnavailable() }
+            onReady(server, ready)
+        }
         server.start(repo: repo)
+    }
+
+    private func inklingUnavailable() {
+        guard speechEnabled, backendKind == .local else { return }
+        let message = "Inkling 2 Mini is unavailable. Start the local model server, then retry."
+        agent.terminate()
+        agent = VoiceAgent()
+        nanoServer?.stop()
+        voiceReady = false
+        voiceStarting = false
+        modelStartupDetail = nil
+        inklingStartupError = message
+        speechState = message
+        setActivity("idle")
+        log(message)
+        sendPhoneVoiceNotice("Inkling 2 Mini is unavailable. Check Violet on your Mac.")
     }
 
     /// Mode A (default): 100%-local Inkling 2 Mini for voice conversation, tools, and app builds.
@@ -911,32 +952,17 @@ final class AgentModel: ObservableObject {
         if codexSignIn != .signedIn {
             codexState = "Starting Local Inkling 2 Mini server…"
         }
-        let startWithServer: (NanoServer) -> Void = { [weak self] server in
-            guard let self else { return }
-            self.setAppBackend(.chat(port: server.port), label: "Inkling 2 Mini (local)")
-            self.codexState = "Local Inkling 2 Mini ready (port \(server.port))"
-            if self.speechEnabled && self.backendKind == .local { self.startVoice(login: nil, nanoPort: server.port) }
-        }
-        if let existing = nanoServer, existing.ready {
-            startWithServer(existing)
-            return
-        }
-        let server = NanoServer()
-        server.onLog = { [weak self] line in self?.log(line) }
-        server.onReady = { [weak self, weak server] ok in
-            guard let self, let server, self.nanoServer === server, self.activeLogin == nil else { return }
-            guard ok else {
+        startInklingServer { [weak self] server, ready in
+            guard let self, self.activeLogin == nil || self.forceLocalInkling else { return }
+            guard ready else {
                 self.codexState = "Local Inkling server unavailable on port \(server.port)"
                 self.setAppBackend(nil, label: "")
-                if self.speechEnabled && self.backendKind == .local {
-                    self.speechState = "Start Inkling 2 Mini on port \(server.port), or sign in with ChatGPT in Advanced Options."
-                }
                 return
             }
-            startWithServer(server)
+            self.setAppBackend(.chat(port: server.port), label: "Inkling 2 Mini (local)")
+            self.codexState = "Local Inkling 2 Mini ready (port \(server.port))"
+            self.startVoice(login: nil, nanoPort: server.port)
         }
-        nanoServer = server
-        server.start(repo: repo)
     }
 
     private func launchLocalBuilder(port: Int, architecture: String, ready: @escaping (String?) -> Void) {
@@ -1441,6 +1467,7 @@ final class AgentModel: ObservableObject {
 
     private var phoneVoiceUnavailable: String? {
         guard !voiceReady else { return nil }
+        if inklingStartupError != nil { return "Inkling 2 Mini is unavailable. Check Violet on your Mac." }
         if backendKind == .local && !voiceModelsDownloaded {
             if downloadingVoiceModels { return "Downloading voice models on your Mac…" }
             if modelSetupMessage != nil { return "Model download failed. Check Violet on your Mac." }
