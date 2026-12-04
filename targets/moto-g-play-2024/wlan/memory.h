@@ -49,7 +49,7 @@ struct FgWifiTotals {
     uint32_t link_sample;
     uint64_t last_scan_sample;
     uint32_t gtk_install_seen;
-    uint32_t rx_wpa2_ccmp_confirmed, rx_wpa2_unclassified;
+    uint32_t rx_wpa2_ccmp_confirmed, rx_wpa2_unclassified, rx_wpa2_rejected;
 };
 struct FgWlanHandoff {
     uint32_t ready, stage;

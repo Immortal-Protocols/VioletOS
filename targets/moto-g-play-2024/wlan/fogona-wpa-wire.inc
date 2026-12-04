@@ -149,6 +149,12 @@ static int station_send_data(const uint8_t *destination, unsigned ether_type,
     return 1;
 }
 
+struct FgRxDescriptor {
+    const volatile uint32_t *words;
+    uint32_t attention;
+    int normal_indication;
+};
+
 #ifdef FOGONA_RADIO
 #include "htt_rx.h"
 
@@ -159,19 +165,25 @@ static int station_send_data(const uint8_t *destination, unsigned ether_type,
 static struct { unsigned len; uint8_t data[1518]; } ethernet_rx[FG_RX_DEPTH];
 static unsigned ethernet_head, ethernet_tail;
 
-static void station_observe_rx(const volatile uint32_t *desc, uint32_t attention, int normal_indication)
+static enum FgRxProtection station_rx_protection(const struct FgRxDescriptor *rx)
 {
-    // rx_msdu_start_common.info1 lies two dwords into MSDU start;
-    // rx_msdu_end_common.info0 lies four dwords into MSDU end.
-    int confirmed = normal_indication && (attention & FG_RX_MSDU_DONE) &&
-                    fg_rx_ccmp_confirmed(attention, desc[FG_RX_MPDU_START],
-                                         desc[FG_RX_MSDU_START + 2], desc[FG_RX_MSDU_END + 4]);
-    volatile uint32_t *count = confirmed ? &FG_WIFI_METRICS->rx_wpa2_ccmp_confirmed
-                                         : &FG_WIFI_METRICS->rx_wpa2_unclassified;
+    // Offload/fragment indications and unfinished buffers may not contain
+    // the ordinary descriptor fields. Leave them on the existing path.
+    enum FgRxProtection result = FG_RX_UNCLASSIFIED;
+    if (rx->normal_indication && (rx->attention & FG_RX_MSDU_DONE)) {
+        // rx_msdu_start_common.info1 and rx_msdu_end_common.info0.
+        result = fg_rx_protection(rx->normal_indication, rx->attention, rx->words[FG_RX_MPDU_START],
+                                  rx->words[FG_RX_MSDU_START + 2], rx->words[FG_RX_MSDU_END + 4]);
+    }
+    volatile uint32_t *count = &FG_WIFI_METRICS->rx_wpa2_unclassified;
+    if (result == FG_RX_CONFIRMED) count = &FG_WIFI_METRICS->rx_wpa2_ccmp_confirmed;
+    if (result == FG_RX_REJECTED) count = &FG_WIFI_METRICS->rx_wpa2_rejected;
     if (*count != UINT32_MAX) ++*count;
+    return result;
 }
 
-static void station_ether_rx(const volatile uint8_t *frame, unsigned hdr, unsigned n)
+static void station_ether_rx(const volatile uint8_t *frame, unsigned hdr, unsigned n,
+                             const struct FgRxDescriptor *rx)
 {
     if (ethernet_tail - ethernet_head >= FG_RX_DEPTH) { FG_WIFI_COUNT(rx_queue_full); return; }
     if ((frame[4] & 1) == 0) {
@@ -181,6 +193,7 @@ static void station_ether_rx(const volatile uint8_t *frame, unsigned hdr, unsign
     }
     unsigned len = 14 + n - hdr - 8;
     if (len > sizeof(ethernet_rx[0].data)) return;
+    if (!station_open && station_rx_protection(rx) == FG_RX_REJECTED) return;
     unsigned slot = ethernet_tail % FG_RX_DEPTH;
     uint8_t *out = ethernet_rx[slot].data;
     for (unsigned i = 0; i < 6; ++i) {
@@ -196,9 +209,10 @@ static void station_ether_rx(const volatile uint8_t *frame, unsigned hdr, unsign
 #include "fogona-dhcp.inc"
 #endif
 
-static void station_data_rx(const volatile uint8_t *p, unsigned n,
+static void station_data_rx(const struct FgRxDescriptor *rx, unsigned n,
                             void (*log_value)(const char *, unsigned long))
 {
+    const volatile uint8_t *p = (const volatile uint8_t *)(rx->words + FG_RX_PAYLOAD);
     if (n<32 || (p[0]&0x0c)!=8 || (p[1]&3)!=2 || !supplicant_state) return;
     for (unsigned i=0;i<6;++i)
         if (p[10+i]!=station_bssid[i]) return;
@@ -208,7 +222,7 @@ static void station_data_rx(const volatile uint8_t *p, unsigned n,
     unsigned type=(unsigned)p[hdr+6]<<8|p[hdr+7];
     if (type!=0x888e) {
 #ifdef FOGONA_RADIO
-        if (peer_authorized) station_ether_rx(p, hdr, n);
+        if (peer_authorized) station_ether_rx(p, hdr, n, rx);
 #else
         if (peer_authorized && (p[4]&1 || net_match(p+4,wmi_mac,6)))
             dhcp_receive(type,p+hdr+8,n-hdr-8,log_value);
@@ -280,9 +294,7 @@ static void station_htt_event(const volatile uint8_t *p, unsigned n,
     unsigned count=p[6]|(unsigned)p[7]<<8;
     if (count>(n-8)/12 || count>HTT_RX_COUNT) return;
     static unsigned logged;
-#ifdef FOGONA_RADIO
     int normal_indication = fg_rx_normal_indication(p[1], p[4]); // info and vdev in htt_rx_in_ord_ind
-#endif
     volatile unsigned long *ring=(volatile unsigned long *)(unsigned long)(WLAN_DMA_PA+HTT_PTRS);
     for (unsigned i=0;i<count;++i) {
         unsigned offset=8+12*i;
@@ -291,22 +303,12 @@ static void station_htt_event(const volatile uint8_t *p, unsigned n,
         unsigned index=addr-(WLAN_DMA_IOVA+HTT_FRAME);
         if (index%HTT_FRAME_SIZE || index>=HTT_RX_COUNT*HTT_FRAME_SIZE) continue;
         unsigned length=p[offset+8]|(unsigned)p[offset+9]<<8;
-        const volatile uint8_t *frame=(const volatile uint8_t *)(unsigned long)(WLAN_DMA_PA+HTT_FRAME+index);
         if (station_stage==JOIN_ASSOCIATED && length>=32 && length<=HTT_FRAME_SIZE-4*FG_RX_PAYLOAD) {
             if (logged++<4) log_value("wlan WPA2: HTT data candidate bytes ",length);
             const volatile uint32_t *desc = word(WLAN_DMA_PA+HTT_FRAME+index);
-            unsigned attention = desc[FG_RX_ATTENTION];
-            if (!(attention & 0x60010000u)) {
-#ifdef FOGONA_RADIO
-                // Only an ordinary, authorized Ethernet delivery advances this queue.
-                unsigned previous_tail = ethernet_tail;
-#endif
-                station_data_rx(frame+4*FG_RX_PAYLOAD,length,log_value);
-#ifdef FOGONA_RADIO
-                if (!station_open && previous_tail != ethernet_tail)
-                    station_observe_rx(desc, attention, normal_indication);
-#endif
-            }
+            struct FgRxDescriptor rx = {desc, desc[FG_RX_ATTENTION], normal_indication};
+            if (!(rx.attention & 0x60010000u))
+                station_data_rx(&rx, length, log_value);
         }
         dma_write(WLAN_DMA_PA+HTT_FRAME+index+4*FG_RX_ATTENTION,0);
         ring[station_rx_producer]=addr;
