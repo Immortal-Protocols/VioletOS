@@ -105,6 +105,16 @@ For the latest successful scan, `wifi_scan_time_valid` indicates that Radio obse
 
 The passive scan requests 120 ms per channel when the station is associated and authorized, and 150 ms during discovery and recovery. Both requests cover the same 36 channels.
 
+For an idle soak, connect in Settings and supply the verified USB location and duration. Run this from the repository root with `fogona-host` on PATH (or pass `--host` with its path).
+
+```sh
+python3 targets/moto-g-play-2024/wifi_soak.py --location "$FOGONA_LOCATION" --seconds 3600 --interval 30
+```
+
+The observer reads only `wifi-health` and prints one JSON summary of changes since the first sample. `group_reply_submissions` counts submitted replies. The optional sticky `wifi_gtk_install_seen` flag records a firmware-confirmed group install on a previously unused group index after authorization. Only a 0-to-1 transition between continuous samples of the same connected lease dates a confirmation. An initial 1 is historical. A missing or unchanged flag leaves later rotations unverified. Keepalive submissions count firmware configuration requests. RX/TX progress indicates Radio activity; application RTT and packet delivery need a separate traffic test.
+
+Exit 0 indicates sampled stability, 1 an observed failure, and 2 incomplete evidence. Stage 6 and an existing DHCP success are required. Missing reads, gaps over two intervals, counter decreases and a new lease interrupt continuity. An entirely idle trace with no advancing data or rekey counters cannot establish fresh activity. The USB page has no boot identifier; a reset that recreates every sampled counter between polls is undetectable.
+
 The regular `status` command also reads application logs.
 
 ## On-device checkpoints
