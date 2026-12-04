@@ -5,6 +5,7 @@ void live_usb_poll(void);
 #include <stdint.h>
 #include "memory.h"
 #include "ce_rx.h"
+#include "scan_request.h"
 
 #define SMEM_BASE 0x46000000ul
 #define SMEM_TOC 0x1ff000u
@@ -621,6 +622,7 @@ static unsigned wmi_scan_id = WMI_SCAN_REQUESTOR;
 #ifdef FOGONA_RADIO
 static unsigned keepalive_supported, keepalive_configured, no_ack_streak;
 static struct FgScanTiming scan_timing;
+extern uint8_t fg_station_scan_result_count(void);
 static unsigned wlan_vdev_created, wlan_scan_requested, wlan_scan_failed, station_stopped, stop_pending;
 #endif
 static unsigned wmi_service_ready, wmi_init_sent, wmi_scan_stage, wmi_beacons, htt_beacons;
@@ -780,6 +782,8 @@ static int wlan_wmi_request_pdev_stats(void)
     return wlan_htc_send(wmi_endpoint,packet,sizeof(packet));
 }
 
+static unsigned wlan_passive_dwell_ms(void);
+
 static void wlan_wmi_passive_scan(void (*log_value)(const char *, unsigned long))
 {
 #ifdef FOGONA_RADIO
@@ -823,14 +827,8 @@ static void wlan_wmi_passive_scan(void (*log_value)(const char *, unsigned long)
         for (unsigned i=0;i<6;++i) words[5+i/4]|=(unsigned)wmi_mac[i]<<((i%4)*8);
         count=7;
     } else {
-        static const unsigned fields[]={
-            WMI_SCAN_REQUESTOR,WMI_SCAN_REQUESTOR,0,1,0x17f,50,150,50,500,0,0,0,20000,5,0x31,
-            0,count_channels,1,0,0,0,0,0,0,0,
-        };
-        words[0]=0x3001;
-        words[1]=(0x4du<<16)|sizeof(fields);
-        count=2;
-        for (unsigned i=0;i<sizeof(fields)/sizeof(fields[0]);++i) words[count++]=i==0?wmi_scan_id:fields[i];
+        count=fg_scan_start_fields(words, wmi_scan_id, WMI_SCAN_REQUESTOR, count_channels,
+                                   wlan_passive_dwell_ms());
         words[count++]=(0x10u<<16)|(4*count_channels);
         for (unsigned i=0;i<count_channels;++i) words[count++]=channels[i];
         words[count++]=0x13u<<16;
@@ -863,6 +861,15 @@ static void wlan_wmi_passive_scan(void (*log_value)(const char *, unsigned long)
 #include "fogona-wpa-wire.inc"
 #endif
 #endif
+
+static unsigned wlan_passive_dwell_ms(void)
+{
+#ifdef FOGONA_RADIO
+    return fg_scan_passive_dwell_ms(station_stage == JOIN_ASSOCIATED, peer_authorized != 0);
+#else
+    return fg_scan_passive_dwell_ms(0, 0);
+#endif
+}
 
 static void wlan_htc_frame(volatile const uint8_t *p, unsigned count,
                            void (*log_value)(const char *, unsigned long))
@@ -1095,8 +1102,10 @@ static void wlan_htc_frame(volatile const uint8_t *p, unsigned count,
 #ifdef FOGONA_RADIO
                     if (wlan_dma_load32(p+i+20) == 0) {
                         fg_scan_observe(&scan_timing, kind, read_counter() / (read_cntfrq() / 1000));
-                        if (kind == FG_WMI_SCAN_COMPLETED && !reason)
+                        if (kind == FG_WMI_SCAN_COMPLETED && !reason) {
+                            scan_timing.sample.values.result_count = fg_station_scan_result_count();
                             __atomic_store_n(&FG_WIFI_METRICS->last_scan_sample, scan_timing.sample.word, __ATOMIC_RELAXED);
+                        }
                     }
 #endif
                     log_value("wlan RF: scan event and reason ",((unsigned long)kind<<32)|reason);

@@ -152,6 +152,8 @@ test-unit:
 	build/tests/fogona-radio
 	cc -std=c11 -Wall -Wextra -O2 targets/moto-g-play-2024/wlan/test_scan_timing.c -o build/tests/fogona-scan-timing
 	build/tests/fogona-scan-timing
+	cc -std=c11 -Wall -Wextra -O2 targets/moto-g-play-2024/wlan/test_scan_request.c -o build/tests/fogona-scan-request
+	build/tests/fogona-scan-request
 	cc -std=c11 -Wall -Wextra -O2 targets/moto-g-play-2024/wlan/test_htt_tx.c -o build/tests/fogona-htt-tx
 	build/tests/fogona-htt-tx
 	cc -std=c11 -Wall -Wextra -O2 targets/moto-g-play-2024/wlan/test_htt_rx.c -o build/tests/fogona-htt-rx

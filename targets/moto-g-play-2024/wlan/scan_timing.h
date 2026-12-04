@@ -5,9 +5,12 @@
 union FgScanSample {
     uint64_t word;
     struct {
-        uint16_t valid, duration_ms, visits, max_visit_ms;
+        uint8_t valid, result_count;
+        uint16_t duration_ms, visits, max_visit_ms;
     } values;
 };
+
+_Static_assert(sizeof(union FgScanSample) == sizeof(uint64_t), "scan sample must fit one atomic word");
 
 struct FgScanTiming {
     uint32_t start_ms, entered_ms;

@@ -55,6 +55,12 @@ unsafe extern "C" fn fogona_station_beacon(data: *const u8, count: usize, rssi: 
     }
 }
 
+// Snapshot exactly the bounded scan table that supplies Settings' network list.
+#[no_mangle]
+unsafe extern "C" fn fg_station_scan_result_count() -> u8 {
+    (*addr_of_mut!(RESULTS)).ap_count as u8
+}
+
 #[no_mangle]
 unsafe extern "C" fn fg_station_clear(connected: u32) {
     let results = &mut *addr_of_mut!(RESULTS);

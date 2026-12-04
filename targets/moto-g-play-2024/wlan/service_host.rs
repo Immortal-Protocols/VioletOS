@@ -330,6 +330,17 @@ fn user_disconnect_cancels_a_deferred_rollback_after_target_failure() {
 }
 
 #[test]
+fn completed_scan_count_uses_the_current_access_point_table() {
+    let _lock = SERIAL.lock().unwrap();
+    let _r = radio(&[ap(1, 1, 6), ap(2, 1, 36)]);
+    unsafe {
+        assert_eq!(fg_station_scan_result_count(), 2);
+        fg_station_clear(0);
+        assert_eq!(fg_station_scan_result_count(), 0);
+    }
+}
+
+#[test]
 fn usb_and_profile_share_the_last_connected_signal_until_disconnect() {
     let _lock = SERIAL.lock().unwrap();
     let a = AccessPoint {
