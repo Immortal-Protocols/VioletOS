@@ -173,6 +173,10 @@ pub fn apps(listing: &str) -> Vec<App> {
     if found.iter().any(|a| a.name == "locomo") {
         found.retain(|a| a.name != "music");
     }
+    // Prefer built-in `store` over legacy `/data` `violet-repos` when both are present.
+    if found.iter().any(|a| a.name == "store") {
+        found.retain(|a| a.name != "violet-repos");
+    }
     // Home's order (round 25: the Arcade after Maps, its games after it when their owner puts
     // them on Home; round 29: Community is installed, not the system's own, so it comes after
     // the Store and Settings, as os/shell.js's CORE leaves it out), followed by the handset's

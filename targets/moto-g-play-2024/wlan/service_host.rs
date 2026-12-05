@@ -82,6 +82,10 @@ mod hardware {
     extern "C" fn fg_wifi_counts(_: *mut u32, _: *mut u32) -> u32 { with(|h| h.gtk_install_seen as u32) }
     #[no_mangle]
     extern "C" fn fg_wifi_event(_: u32, _: u32) {}
+    #[no_mangle]
+    extern "C" fn fg_location_query(_: u32, _: *mut u8) -> i32 {
+        -1
+    }
 }
 
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());

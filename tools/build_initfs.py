@@ -599,7 +599,7 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
     # the apps (VIOLET_LASTBOOK_MAP: a .vmap, or a Lastbook map database that is packed here;
     # empty ships no map). Every map is OpenStreetMap data under the ODbL: its notice ships
     # beside it, always, whichever map it is.
-    map_file = os.environ.get("VIOLET_LASTBOOK_MAP", ROOT / "apps/lib/atlas/maps/berlin.vmap")
+    map_file = os.environ.get("VIOLET_LASTBOOK_MAP", "" if "maps" in skip else ROOT / "apps/lib/atlas/maps/berlin.vmap")
     if map_file:
         from pack_lastbook import pack
         src = Path(map_file)
@@ -731,12 +731,14 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
     if len(blob) > LIMIT:
         raise SystemExit(f"open apps image is {len(blob)} bytes; the window holds {LIMIT}")
     if compress:
-        import struct
-        from zopfli.gzip import compress as pack_gzip
-
-        # Firmware and the catalog share the space below the stock device tree.
-        # Keep the existing gzip wire format and spend the extra work on the host.
-        packed = pack_gzip(bytes(blob), numiterations=2)
+        import gzip, struct
+        try:
+            from zopfli.gzip import compress as pack_gzip
+            # Firmware and the catalog share the space below the stock device tree.
+            # Keep the existing gzip wire format and spend the extra work on the host.
+            packed = pack_gzip(bytes(blob), numiterations=2)
+        except ModuleNotFoundError:
+            packed = gzip.compress(bytes(blob), compresslevel=9, mtime=0)
         blob = b"VGZ1" + struct.pack("<I", len(packed)) + packed
     out.write_bytes(blob)
     print(f"open apps image: {len(files)} files, {len(blob)} bytes -> {out}")

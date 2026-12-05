@@ -468,7 +468,9 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         saved_skip = os.environ.get("VIOLET_OPEN_SKIP")
         saved_extra = os.environ.get("VIOLET_OPEN_EXTRA_APPS")
         if saved_skip is None:
-            os.environ["VIOLET_OPEN_SKIP"] = "ladybird"
+            # Keep the core Faceplate apps + CPython 3.12 + firmware below ABL's FDT (0x44bdf000);
+            # additional apps can be installed from Store or opted in via VIOLET_OPEN_SKIP.
+            os.environ["VIOLET_OPEN_SKIP"] = "ladybird,gputest,community,recorder,maps,notes,pixels,arcade,compass,chess,calculator,health,themes,sounds,photosync,bitchat"
         if gpu_firmware is not None:
             gpu_apps = str(HERE / "gpu-apps")
             os.environ["VIOLET_OPEN_EXTRA_APPS"] = (
