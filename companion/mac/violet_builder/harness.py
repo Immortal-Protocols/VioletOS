@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -16,6 +17,66 @@ from .linter import lint_and_fix_python, lint_and_fix_rust, parse_model_output, 
 from .prompts import PYTHON_SYSTEM_PROMPT, RUST_SYSTEM_PROMPT
 
 REPO = Path(__file__).resolve().parents[3]
+_STARTER_APPS = frozenset({"example", "tally"})
+_EDIT_INTENT_RE = re.compile(
+    r"\b(update|edit|modify|change|fix|add|remove|improve|tweak|restyle|rename|existing|my)\b",
+    re.IGNORECASE,
+)
+
+
+def _read_manifest_caps(app_dir: Path) -> list[str]:
+    mf = app_dir / "manifest.txt"
+    if not mf.is_file():
+        return []
+    caps: list[str] = []
+    for line in mf.read_text(errors="replace").splitlines():
+        clean = line.split("#", 1)[0].strip()
+        if clean.startswith("caps:"):
+            for word in re.split(r"[\s,]+", clean.split(":", 1)[1].strip()):
+                if word and word not in caps:
+                    caps.append(word)
+    return caps
+
+
+def find_existing_app(workspace: Path, request: str) -> dict | None:
+    """Locate an existing app in workspace when the request asks to edit/update it."""
+    text = (request or "").strip()
+    if not text:
+        return None
+    low = text.lower()
+    has_edit_intent = bool(_EDIT_INTENT_RE.search(low))
+    candidates: list[tuple[int, dict]] = []
+    for lang, root_name, entry_rel in (("python", "python", "main.py"), ("rust", "apps", "src/main.rs")):
+        root = workspace / root_name
+        if not root.is_dir():
+            continue
+        for app_dir in sorted(root.iterdir()):
+            if not app_dir.is_dir():
+                continue
+            name = app_dir.name
+            entry = app_dir / entry_rel
+            if not entry.is_file():
+                continue
+            if name in _STARTER_APPS and not has_edit_intent:
+                continue
+            title_file = app_dir / "app.txt"
+            title = title_file.read_text(errors="replace").strip() if title_file.is_file() else name.title()
+            for needle in (name.lower(), title.lower()):
+                if len(needle) < 2:
+                    continue
+                if re.search(rf"(?<![a-z0-9]){re.escape(needle)}(?![a-z0-9])", low):
+                    candidates.append((len(needle), {
+                        "name": name,
+                        "title": title or name.title(),
+                        "lang": lang,
+                        "code": entry.read_text(errors="replace"),
+                        "caps": _read_manifest_caps(app_dir),
+                    }))
+                    break
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
 
 
 @dataclass
@@ -144,6 +205,7 @@ def build_app_local(
     forced_name: str | None = None,
     forced_title: str | None = None,
     seed_code: str | None = None,
+    seed_caps: list[str] | None = None,
     max_repairs: int = 2,
     host_python: str = "/opt/homebrew/bin/python3.12",
     extra_check: Callable[[Path, str], tuple[bool, str]] | None = None,
@@ -152,6 +214,14 @@ def build_app_local(
     """Generate, lint, auto-build, and repair a VioletOS Python or Rust app in minimal turns."""
     t_start = time.monotonic()
     workspace = Path(workspace).resolve()
+    if seed_code is None and forced_name is None:
+        existing = find_existing_app(workspace, request)
+        if existing is not None:
+            forced_name = existing["name"]
+            forced_title = forced_title or existing["title"]
+            lang = lang or existing["lang"]
+            seed_code = existing["code"]
+            seed_caps = list(existing["caps"])
     chosen_lang = lang or route_language(request)
     sys_prompt = PYTHON_SYSTEM_PROMPT if chosen_lang == "python" else RUST_SYSTEM_PROMPT
 
@@ -201,10 +271,11 @@ def build_app_local(
         title = forced_title or parsed.title
         last_name, last_title = name, title
 
+        merged_caps = list(dict.fromkeys([*(seed_caps or []), *parsed.caps]))
         if chosen_lang == "python":
-            code, caps, lint_err = lint_and_fix_python(parsed.code, parsed.caps)
+            code, caps, lint_err = lint_and_fix_python(parsed.code, merged_caps)
         else:
-            code, caps, lint_err = lint_and_fix_rust(parsed.code, parsed.caps)
+            code, caps, lint_err = lint_and_fix_rust(parsed.code, merged_caps)
 
         if lint_err:
             last_err = lint_err

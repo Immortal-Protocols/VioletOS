@@ -11,6 +11,11 @@ struct PublisherFailure: LocalizedError {
     var errorDescription: String? { message }
 }
 
+private struct PublisherRevisionConflict: Error {
+    let currentRevision: Int?
+    let detail: String?
+}
+
 private final class PublisherRedirects: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask,
                     willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
@@ -116,7 +121,13 @@ final class Publisher {
             switch status {
             case 401, 403:
                 throw PublisherFailure("Chariot denied this phone's publishing proof.", authorizationDenied: true)
-            case 409: throw PublisherFailure("The revision changed. Confirm the current revision before retrying.")
+            case 409:
+                let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                let current = (obj?["current_revision"] as? Int)
+                    ?? (obj?["expected_revision"] as? Int)
+                    ?? (obj?["revision"] as? Int)
+                let detail = (obj?["message"] as? String) ?? (obj?["error"] as? String)
+                throw PublisherRevisionConflict(currentRevision: current, detail: detail)
             case 429: throw PublisherFailure("The Chariot allowance or rate limit was reached.")
             default: throw PublisherFailure("Chariot returned HTTP \(status).")
             }
@@ -155,7 +166,7 @@ final class Publisher {
         return connection
     }
 
-    func publish(key: String, source: String?, revision: Int? = nil) async throws -> (url: String, revision: Int) {
+    func publish(key: String, source: String?, revision: Int? = nil, cachedRevision: Int? = nil) async throws -> (url: String, revision: Int) {
         let phone = try activePhone()
         await Self.acquire()
         defer { Self.release() }
@@ -163,9 +174,32 @@ final class Publisher {
         // The edge derives the public app label from (phone-proved workspace, app key).
         // Keeping that namespace also preserves every existing single-phone URL.
         let cacheKey = "violet.publisher.revision." + phone.workspace + "." + key
-        let body: [String: Any] = ["app_key": key, "source": source as Any? ?? NSNull(),
-                                   "revision": revision ?? defaults.integer(forKey: cacheKey)]
-        let result = try await perform("publish", body, using: phone)
+        let knownRevision = max(defaults.integer(forKey: cacheKey), cachedRevision ?? 0)
+        func submit(expectedRevision: Int) async throws -> [String: Any] {
+            let body: [String: Any] = ["app_key": key, "source": source as Any? ?? NSNull(),
+                                       "revision": expectedRevision]
+            return try await perform("publish", body, using: phone)
+        }
+        let result: [String: Any]
+        do {
+            result = try await submit(expectedRevision: revision ?? knownRevision)
+        } catch let conflict as PublisherRevisionConflict {
+            if revision == nil, let current = conflict.currentRevision, current >= 0, current != knownRevision {
+                defaults.set(current, forKey: cacheKey)
+                do {
+                    result = try await submit(expectedRevision: current)
+                } catch is PublisherRevisionConflict {
+                    throw PublisherFailure("The revision changed (last seen revision \(current)). Confirm the current revision before retrying.")
+                }
+            } else if let current = conflict.currentRevision {
+                defaults.set(current, forKey: cacheKey)
+                throw PublisherFailure("The revision changed (current revision is \(current)). Retry with revision \(current).")
+            } else if let detail = conflict.detail, !detail.isEmpty {
+                throw PublisherFailure("The revision changed (\(detail)). Confirm the current revision before retrying.")
+            } else {
+                throw PublisherFailure("The revision changed. Confirm the current revision before retrying.")
+            }
+        }
         guard let url = result["url"] as? String, let label = result["app"] as? String,
               label.first == "a", Self.isHex(String(label.dropFirst()), length: 40),
               url == "https://" + label + "." + appsDomain, let next = result["revision"] as? Int else {

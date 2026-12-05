@@ -254,5 +254,50 @@ class TestBuildTaskIsolation(unittest.TestCase):
                                                       request="Add a shuffle button to the music app")
 
 
+class TestTextNormAndLocalUpdates(unittest.TestCase):
+    def test_speakable_strips_chariot_and_github_urls(self):
+        from violet_voice.textnorm import speakable
+
+        url = "https://af5e6395ec133947d0faa3e4dcbe1b6418725f119.apps.chariots.sh"
+        out = speakable(f"Published backend revision 1 at {url}. Installed Tally.")
+        self.assertNotIn("https", out.lower())
+        self.assertNotIn("chariots", out.lower())
+        self.assertNotIn("133947", out)
+        self.assertEqual(out, "Published backend revision one. Installed Tally.")
+
+        gh = speakable("Shared at https://github.com/owner/app.")
+        self.assertEqual(gh, "Shared.")
+
+        md = speakable("Check [the site](https://example.com) at 6:30 PM.")
+        self.assertEqual(md, "Check the site at six thirty P M.")
+
+    def test_find_existing_app_loads_workspace_code_and_caps(self):
+        import tempfile
+        from pathlib import Path
+
+        mac_root = Path(__file__).resolve().parents[3]
+        if str(mac_root) not in sys.path:
+            sys.path.insert(0, str(mac_root))
+        from violet_builder.harness import find_existing_app
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            app = ws / "python" / "scorekeep"
+            app.mkdir(parents=True)
+            (app / "app.txt").write_text("Score Keeper\n")
+            (app / "main.py").write_text("print('v1')\n")
+            (app / "manifest.txt").write_text("caps: net audio-out\n")
+
+            found = find_existing_app(ws, "Update my Score Keeper app to add a reset button")
+            self.assertIsNotNone(found)
+            self.assertEqual(found["name"], "scorekeep")
+            self.assertEqual(found["title"], "Score Keeper")
+            self.assertEqual(found["lang"], "python")
+            self.assertEqual(found["caps"], ["net", "audio-out"])
+            self.assertIn("print('v1')", found["code"])
+
+            self.assertIsNone(find_existing_app(ws, "Make me a weather app"))
+
+
 if __name__ == "__main__":
     unittest.main()

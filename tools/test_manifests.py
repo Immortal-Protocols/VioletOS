@@ -110,6 +110,40 @@ class Manifests(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "HTTPS"):
                     agent_build.build(work, "feed")
 
+    def test_python_app_auto_resolves_backend_url_and_guards_mistakes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            app = work / "python" / "feed"
+            app.mkdir(parents=True)
+            source = 'base = "@VIOLET_APP_BASE_URL@"\nassert base.startswith("https://")\n'
+            (app / "main.py").write_text(source)
+            (app / "manifest.txt").write_text("caps: net\n")
+            deployed = "https://a" + "f" * 40 + ".apps.chariots.sh"
+            server = work / "servers" / "feed"
+            server.mkdir(parents=True)
+            (server / "deployment.json").write_text('{"url": "' + deployed + '", "revision": 2}\n')
+            with patch.dict(os.environ, {}, clear=False), patch.object(agent_build, "HOST_PYTHON", sys.executable):
+                os.environ.pop("VIOLET_APP_BASE_URL", None)
+                self.assertEqual(agent_build.build(work, "feed"), 0)
+            self.assertIn(deployed.encode(), (work / "target/python/feed").read_bytes())
+
+            shared = "https://a" + "e" * 40 + ".apps.chariots.sh"
+            (app / "backend_url.txt").write_text(shared + "\n")
+            with patch.object(agent_build, "HOST_PYTHON", sys.executable):
+                self.assertEqual(agent_build.build(work, "feed"), 0)
+            self.assertIn(shared.encode(), (work / "target/python/feed").read_bytes())
+
+            (app / "main.py").write_text('import os\nbase = os.environ.get("VIOLET_APP_BASE_URL", "")\n')
+            with self.assertRaisesRegex(SystemExit, "os.environ"):
+                agent_build.build(work, "feed")
+
+            (app / "main.py").write_text(source)
+            rust = work / "apps" / "feed"
+            rust.mkdir(parents=True)
+            (rust / "Cargo.toml").write_text('[package]\nname = "feed"\n')
+            with self.assertRaisesRegex(SystemExit, "keep only one language"):
+                agent_build.build(work, "feed")
+
     def test_pack_format(self):
         with tempfile.TemporaryDirectory() as t:
             apps = [folder(t, "b", "caps: net, mic # the microphone\n\n# nothing\n"), folder(t, "a", "caps:\n"), folder(t, "c")]

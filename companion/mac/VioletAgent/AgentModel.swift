@@ -12,6 +12,8 @@ struct Line: Identifiable {
     let id = UUID()
     let user: Bool
     let text: String
+    var linkURL: String? = nil
+    var linkLabel: String? = nil
 }
 
 final class AgentModel: ObservableObject {
@@ -82,6 +84,7 @@ final class AgentModel: ObservableObject {
     private var locomoRegistration: URL { host.support.appendingPathComponent("locomo-plugin") }
 
     @Published var phoneApps: [PhoneApp] = []
+    @Published var appBackends: [String: BackendDeployment] = [:]
     @Published var phoneAppsFreeBytes: Int64?
     @Published var phoneAppsPythonInstalled: Bool?
     @Published var phoneAppsSyncing = false
@@ -166,11 +169,12 @@ final class AgentModel: ObservableObject {
         var request = ""
         var running = false
         var cancelled = false
-        var backend: (ok: Bool, text: String)?
-        var install: (ok: Bool, text: String)?
+        var backend: (ok: Bool, text: String, url: String?, revision: Int?)?
+        var install: (ok: Bool, text: String, title: String?)?
     }
     var buildingApp: Bool { building != nil }
     private var building: Build?
+    private var pendingBuildLink: (label: String, url: String)?
     private var builderReply = ""
     /// Whether the phone has Python (its hello says); nil until it says.
     private var phonePython: Bool?
@@ -253,6 +257,11 @@ final class AgentModel: ObservableObject {
             voiceModelsDownloaded = fm.fileExists(atPath: environment.appendingPathComponent(".violet-voice-models-ready").path)
         }
         loadCachedPhoneApps()
+        refreshAppBackends()
+    }
+
+    func refreshAppBackends() {
+        appBackends = ChariotApps.allBackends(workspace: workspace)
     }
 
     func connect(localPort: UInt16?) {
@@ -326,6 +335,7 @@ final class AgentModel: ObservableObject {
             workspaceReady = ready
             workspacePreparing = false
             workspaceState = ready ? "App workspace ready" : "Workspace setup failed. See workspace-setup.log."
+            if ready { refreshAppBackends() }
             log(workspaceState)
         }
     }
@@ -602,7 +612,11 @@ final class AgentModel: ObservableObject {
             let full = (replyText.removeValue(forKey: "\(m["id"] ?? "")") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let interrupted = m["interrupted"] as? Bool ?? false
             let t = Self.shownReply(heard: heardText, full: full)
-            if !t.isEmpty { lines.append(Line(user: false, text: t)) }
+            if !t.isEmpty {
+                let link = pendingBuildLink
+                pendingBuildLink = nil
+                lines.append(Line(user: false, text: t, linkURL: link?.url, linkLabel: link?.label))
+            }
             link.send(["t": "transcript", "who": "agent", "text": t, "final": true])
             log("agent: \(t)\(interrupted ? " (interrupted; heard: \"\(heardText)\")" : "")")
         case "task":
@@ -642,12 +656,16 @@ final class AgentModel: ObservableObject {
 
     private static let builderInstructions = """
     You build apps for the user's VioletOS phone, following AGENTS.md in this workspace. Requests come from the \
-    voice agent the user is talking with. To install an app from GitHub (a repository with the violetos topic), fetch it \
-    with get_github_app and follow "Apps from GitHub" in AGENTS.md; otherwise write it. Build the app, install it with \
-    install_app, then report the result. Follow the owner's language choice and keep an existing app's language and \
-    name on edits. For shared data, follow "Full-stack apps" in AGENTS.md. Pass the deployed HTTPS route to the client \
-    build with VIOLET_APP_BASE_URL. Report backend deployment and client installation separately, including what \
-    succeeded if one failed. Keep sources in the workspace. Violet handles publication when the owner asks to share an app.
+    voice agent the user is talking with. To install or update an app from GitHub (a repository with the violetos \
+    topic), fetch it with get_github_app and follow "Apps from GitHub" in AGENTS.md—NEVER deploy a server or call \
+    deploy_backend when installing from GitHub. Otherwise write or edit the app. Follow the owner's language choice \
+    and keep an existing app's language and name on edits. For a new shared-data app, follow "Full-stack apps" in \
+    AGENTS.md: deploy servers/NAME/worker.mjs with deploy_backend, then put the URL in the app (directly or via \
+    backend_url.txt / @VIOLET_APP_BASE_URL@ / env!("VIOLET_APP_BASE_URL"); ./build automatically injects the saved \
+    URL from backend_url.txt or servers/NAME/deployment.json). On client-only edits to an existing full-stack app, \
+    do not call deploy_backend again. Build the app, install it with install_app, then reply with one short plain \
+    sentence without raw URLs (links are shown in the companion app). Keep sources in the workspace. Violet handles \
+    publication when the owner asks to share an app.
     """
 
     private static let builderTools: [[String: Any]] = [
@@ -659,9 +677,10 @@ final class AgentModel: ObservableObject {
             "path": ["type": "string", "description": "The path ./build printed"]],
                          "required": ["name", "title", "path"]]],
         ["type": "function", "name": "deploy_backend",
-         "description": "Publish servers/NAME/worker.mjs with the connected phone. Returns the revision and stable public HTTPS URL. Keep NAME and record IDs when revising the app.",
+         "description": "Publish servers/NAME/worker.mjs with the connected phone and save its URL/revision to servers/NAME/deployment.json. Only call when creating or changing worker.mjs—never when installing from GitHub or on client-only edits.",
          "inputSchema": ["type": "object", "properties": [
-            "name": ["type": "string", "description": "The folder in servers/ (lowercase letters, digits, hyphens)"]],
+            "name": ["type": "string", "description": "The folder in servers/ (lowercase letters, digits, hyphens)"],
+            "revision": ["type": "integer", "description": "Optional current revision when resolving a revision conflict"]],
                          "required": ["name"]]],
         ["type": "function", "name": "get_github_app",
          "description": "Download a public GitHub repository tagged with the violetos topic into this workspace's github/ folder. Returns the folder and its files.",
@@ -856,14 +875,17 @@ final class AgentModel: ObservableObject {
             }
             if tool == "deploy_backend" {
                 let name = args["name"] as? String ?? ""
+                let explicitRevision = (args["revision"] as? NSNumber)?.intValue
                 let task = self.building?.task
                 if let b = self.building { self.agent.buildProgress(b.task, "Deploying the \(name) backend on Chariot.") }
                 Task { @MainActor in
-                    let (ok, text) = await ChariotApps.deploy(name, workspace: self.workspace, publisher: self.publisher)
+                    let (ok, text, url, rev) = await ChariotApps.deploy(name, workspace: self.workspace, publisher: self.publisher, revision: explicitRevision)
                     if let task, self.building?.task == task {
-                        self.building?.backend = (ok, text)
-                        self.agent.buildProgress(task, text)
+                        self.building?.backend = (ok, text, url, rev)
+                        let progress = ok ? "Deployed backend revision \(rev ?? 0) for \(name)." : text
+                        self.agent.buildProgress(task, progress)
                     }
+                    if ok { self.refreshAppBackends() }
                     self.log("deploy_backend \(name): \(text)")
                     done(["success": ok, "contentItems": [["type": "inputText", "text": text]]])
                 }
@@ -874,8 +896,10 @@ final class AgentModel: ObservableObject {
             }
             if let b = self.building { self.agent.buildProgress(b.task, "Installing \(args["title"] ?? "the app") on the phone.") }
             let task = self.building?.task
+            let title = (args["title"] as? String) ?? (args["name"] as? String)
             self.install(args, fromBuilder: true) { ok, text in
-                if let task, self.building?.task == task { self.building?.install = (ok, text) }
+                if let task, self.building?.task == task { self.building?.install = (ok, text, title) }
+                if ok { self.refreshAppBackends() }
                 done(["success": ok, "contentItems": [["type": "inputText", "text": text]]])
             }
         }
@@ -978,8 +1002,9 @@ final class AgentModel: ObservableObject {
             self.localInstallPending = true
             self.install(["name": name, "title": title, "path": path], fromBuilder: true) { ok, text in
                 guard self.building?.id == id else { return }
-                self.building?.install = (ok, text)
+                self.building?.install = (ok, text, title)
                 self.localInstallPending = false
+                if ok { self.refreshAppBackends() }
                 self.finishLocalBuild()
             }
         }
@@ -1095,6 +1120,15 @@ final class AgentModel: ObservableObject {
         UserDefaults.standard.set(true, forKey: githubSharingDismissedKey)
     }
 
+    private static func stripURLs(_ text: String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: #"https?://[^\s)\]>]+"#) else { return text }
+        let range = NSRange(text.startIndex..., in: text)
+        var cleaned = regex.stringByReplacingMatches(in: text, range: range, withTemplate: "")
+        cleaned = cleaned.replacingOccurrences(of: #"\s+([.,!?;:])"#, with: "$1", options: .regularExpression)
+        cleaned = cleaned.replacingOccurrences(of: #"\s{2,}"#, with: " ", options: .regularExpression)
+        return cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     private func buildEnded(_ ok: Bool, expectsInstall: Bool = true) {
         guard let b = building else { return }
         building = nil
@@ -1107,25 +1141,56 @@ final class AgentModel: ObservableObject {
         idleBuilder = idle
         DispatchQueue.main.asyncAfter(deadline: .now() + 600, execute: idle)
         let reply = builderReply.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanReply = Self.stripURLs(reply)
         let installed = b.install?.ok == true
         let status = b.cancelled ? "cancelled" : (installed && b.backend?.ok != false ? "done" : "failed")
-        var outcomes: [String] = []
-        if b.cancelled { outcomes.append("Stopped the build.") }
-        if let backend = b.backend { outcomes.append(backend.text) }
-        if let install = b.install {
-            outcomes.append(install.text)
+        let title = b.install?.title?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let appLabel = (title?.isEmpty == false ? title! : "the app")
+
+        var logOutcomes: [String] = []
+        if b.cancelled { logOutcomes.append("Stopped the build.") }
+        if let backend = b.backend { logOutcomes.append(backend.text) }
+        if let install = b.install { logOutcomes.append(install.text) }
+        else if expectsInstall { logOutcomes.append("The phone installation was not confirmed.") }
+        if !reply.isEmpty { logOutcomes.append(reply) }
+        let logSummary = logOutcomes.joined(separator: " ")
+
+        let spoken: String
+        if b.cancelled {
+            spoken = "Stopped the build."
+        } else if installed && b.backend?.ok == true {
+            spoken = "Deployed the backend and installed \(appLabel) on your phone. The link is in the companion app."
+        } else if installed && b.backend == nil {
+            spoken = "Installed \(appLabel) on your phone."
+        } else if b.backend?.ok == true {
+            let err = b.install.map { Self.stripURLs($0.text) } ?? "the phone install was not confirmed."
+            spoken = "Deployed the backend, but installing \(appLabel) on your phone failed. \(err)"
+        } else if let backend = b.backend, !backend.ok {
+            let err = Self.stripURLs(backend.text)
+            spoken = installed
+                ? "Installed \(appLabel) on your phone, but updating the backend failed: \(err)"
+                : "Deploying the backend failed: \(err)"
+        } else if let install = b.install, !install.ok {
+            spoken = Self.stripURLs(install.text)
+        } else if !cleanReply.isEmpty {
+            spoken = cleanReply
+        } else if !ok {
+            spoken = "The builder stopped before finishing."
         } else if expectsInstall {
-            outcomes.append("The phone installation was not confirmed.")
+            spoken = "The phone installation was not confirmed."
+        } else {
+            spoken = "Build finished."
         }
-        // Direct deployments happen inside the builder. Keep its release result
-        // and add the independent install acknowledgement from the paired phone.
-        if (b.backend == nil || b.backend?.ok == false) && !b.cancelled && !reply.isEmpty {
-            outcomes.append(reply)
+
+        if let url = b.backend?.url, b.backend?.ok == true {
+            pendingBuildLink = (label: "Backend for \(appLabel)", url: url)
+        } else {
+            pendingBuildLink = nil
         }
-        if !ok && reply.isEmpty && !b.cancelled { outcomes.append("The builder stopped before finishing.") }
-        let result = outcomes.joined(separator: " ")
-        log("build \(b.task) \(status) in \(Int(Date().timeIntervalSince(b.started))) s: \(result)")
-        agent.buildDone(b.task, status: status, result: result)
+
+        refreshAppBackends()
+        log("build \(b.task) \(status) in \(Int(Date().timeIntervalSince(b.started))) s: \(logSummary)")
+        agent.buildDone(b.task, status: status, result: spoken)
         if refreshBuilderAfterBuild {
             refreshBuilderAfterBuild = false
             if codexConnectionMessage != nil { reportCodexConnection("Connecting ChatGPT…") }
@@ -1771,6 +1836,14 @@ final class AgentModel: ObservableObject {
                 try AppManifest.check(program: data, source: source)
             } catch {
                 return done(false, "The install file does not match the app's manifest.txt. Rebuild with a manifest-aware builder and install the path printed by ./build.")
+            }
+            if language == "python", data.range(of: Data("@VIOLET_APP_BASE_URL@".utf8)) != nil {
+                return done(false, "The built Python app still contains @VIOLET_APP_BASE_URL@. Set backend_url.txt or embed the HTTPS URL and rebuild.")
+            }
+            if let deployedURL = building?.backend?.url, building?.backend?.ok == true,
+               let host = URL(string: deployedURL)?.host,
+               data.range(of: Data(host.utf8)) == nil {
+                return done(false, "The built app does not include the deployed backend URL (\(deployedURL)). Embed the URL in the app (or use backend_url.txt / @VIOLET_APP_BASE_URL@ / env!(\"VIOLET_APP_BASE_URL\")) and rebuild.")
             }
         }
         guard online else {
