@@ -447,6 +447,34 @@ struct PhoneAppsView: View {
                 .help("Close interactive runner")
             }
 
+            if let app, let backend = model.appBackends[app.name], let url = URL(string: backend.url) {
+                HStack(spacing: 8) {
+                    Image(systemName: "server.rack")
+                        .font(.caption2)
+                        .foregroundStyle(VioletPalette.cobalt)
+                    Text(backend.url)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(VioletPalette.inkBody)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                    Spacer(minLength: 4)
+                    Button("Copy") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(backend.url, forType: .string)
+                    }
+                    .buttonStyle(VioletEditorialButtonStyle(variant: .secondary, compact: true))
+                    Button("Open") {
+                        NSWorkspace.shared.open(url)
+                    }
+                    .buttonStyle(VioletEditorialButtonStyle(variant: .secondary, compact: true))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(VioletPalette.cardWhite, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(VioletPalette.cardBorder, lineWidth: 1))
+            }
+
             if let app, let cap, !mirrorPhoneOnly, cap.canRunOnMac {
                 HStack(spacing: 3) {
                     modeSegmentButton("Mac Native (60 FPS)", selected: runMode == .macNative) {

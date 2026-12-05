@@ -506,6 +506,27 @@ struct ContentView: View {
                                     if !discreet || revealed == line.id {
                                         Text(line.text)
                                             .font(.body).fixedSize(horizontal: false, vertical: true)
+                                            .textSelection(.enabled)
+                                        if let urlString = line.linkURL, let url = URL(string: urlString) {
+                                            HStack(spacing: 8) {
+                                                Image(systemName: "link")
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                                Link(line.linkLabel ?? url.host ?? urlString, destination: url)
+                                                    .font(.caption.weight(.medium))
+                                                    .lineLimit(1)
+                                                Spacer(minLength: 4)
+                                                Button("Copy URL") {
+                                                    NSPasteboard.general.clearContents()
+                                                    NSPasteboard.general.setString(urlString, forType: .string)
+                                                }
+                                                .buttonStyle(.borderless)
+                                                .font(.caption)
+                                            }
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .background(.black.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                        }
                                     }
                                 }
                                 .padding(.horizontal, 14)

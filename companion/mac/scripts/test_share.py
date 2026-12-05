@@ -104,21 +104,24 @@ class ShareTest(unittest.TestCase):
         self.assertEqual(gh.pushed["owner/wifispeed"], ["LICENSE", "app.txt", "main.py", "manifest.txt"])
         self.assertFalse(any(c[1:3] == ["repo", "create"] for c in gh.calls))
 
-    def test_phone_authorized_backend_is_portable_across_publishing_phones(self):
+    def test_phone_authorized_backend_preserves_url_and_exports_backend_url_txt(self):
         url = "https://a" + "f" * 40 + ".apps.chariots.sh"
         app = self.ws / "python/wifispeed/main.py"
-        app.write_text(f'url = "{url}"\n')
+        app.write_text(f'url = "{url}/items"\n')
         server = self.ws / "servers/wifispeed"
         server.mkdir(parents=True)
         (server / "worker.mjs").write_text("export default {}")
+        (server / "deployment.json").write_text(json.dumps({"url": url, "revision": 3}))
         gh = FakeGitHub()
         published = share_app(self.ws, "wifispeed", run=gh, gh="gh", namespace="def012345678")
         self.assertTrue(published["ok"], published)
         self.assertEqual(gh.contents["server/worker.mjs"], b"export default {}")
-        self.assertIn(b"@VIOLET_APP_BASE_URL@", gh.contents["main.py"])
-        self.assertIn(url, app.read_text())
+        self.assertNotIn("server/deployment.json", gh.contents)
+        self.assertEqual(gh.contents["backend_url.txt"].decode().strip(), url)
+        self.assertIn(f"{url}/items".encode(), gh.contents["main.py"])
+        self.assertIn("do not redeploy".encode(), gh.contents["README.md"].lower())
 
-    def test_full_stack_exports_both_languages_and_keeps_original_endpoint(self):
+    def test_full_stack_exports_both_languages_with_backend_url_and_no_stripping(self):
         url = "https://agent-" + "f" * 32 + ".apps.chariots.sh"
         for language, name in [("Rust", "stopwatch"), ("Python", "wifispeed")]:
             with self.subTest(language=language):
@@ -147,9 +150,18 @@ class ShareTest(unittest.TestCase):
                 self.assertIn("README.md", gh.contents)
                 self.assertNotIn("server/.env", gh.contents)
                 self.assertNotIn("server/target/debug", gh.contents)
-                self.assertNotIn(url.encode(), gh.contents[entry])
-                self.assertIn(b"VIOLET_APP_BASE_URL", gh.contents[entry])
+                self.assertEqual(gh.contents["backend_url.txt"].decode().strip(), url)
+                self.assertIn(url.encode(), gh.contents[entry])
                 self.assertEqual((app / entry).read_text(), code)
+
+    def test_full_stack_requires_backend_url_in_shared_repo(self):
+        server = self.ws / "servers/wifispeed"
+        server.mkdir(parents=True)
+        (server / "worker.mjs").write_text("export default {}")
+        (self.ws / "python/wifispeed/main.py").write_text('base = "@VIOLET_APP_BASE_URL@"\n')
+        result = share_app(self.ws, "wifispeed", run=FakeGitHub(), gh="gh")
+        self.assertFalse(result["ok"])
+        self.assertIn("backend_url.txt", result["reason"])
 
     def test_import_preserves_full_stack_source_and_refuses_links(self):
         from scripts.github_source import unpack

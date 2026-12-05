@@ -5,9 +5,10 @@ The builder can't do this itself: it runs in Codex's workspace-write sandbox,
 which has no network. The voice server calls share_app from the conversation;
 this runs on the Mac, outside that sandbox.
 
-The client stays at the repository root. A full-stack app also carries a
-server/ directory and build instructions. Per-user deploy values are supplied
-when building the phone client and stay out of reusable source.
+The client stays at the repository root. A full-stack app also carries
+`backend_url.txt` (pointing to its published Chariot backend), a `server/`
+directory, and build instructions so installers can build and install the
+client directly without redeploying the server.
 """
 from __future__ import annotations
 
@@ -23,35 +24,57 @@ from .publishing_account import GH_DIRS, find_gh, publishing_account
 
 TOPIC = "violetos"
 NAME = re.compile(r"^[a-z0-9-]{1,12}$")
+HTTPS_URL = re.compile(r"^https://[a-zA-Z0-9.-]+(?::[0-9]{1,5})?(?:/[a-zA-Z0-9._~-]+)*/?$")
+CHARIOT_URL = re.compile(r"https://(?:agent-[0-9a-f]{32}|a[0-9a-f]{40})\.apps\.chariots\.sh(?:/[a-zA-Z0-9._~-]+)*")
 
 
 class ShareError(Exception):
     pass
 
 
-def _copy_source(src: Path, dst: Path):
-    """The app's files, without dot files or caches."""
+def _copy_source(src: Path, dst: Path, *, skip_names=frozenset()):
+    """The app's files, without dot files, caches, or local-only metadata."""
     for f in sorted(src.rglob("*")):
         rel = f.relative_to(src)
         if (any(p.startswith(".") or p in {"__pycache__", "target", "node_modules"} for p in rel.parts)
+                or rel.name in skip_names
                 or f.is_symlink() or not f.is_file()):
             continue
         (dst / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(f, dst / rel)
 
 
-def portable_client(src, language):
-    """Replace a published app's literal Chariot origin with its build-time URL."""
-    old_url = r"https://(?:agent-[0-9a-f]{32}|a[0-9a-f]{40})\.apps\.chariots\.sh"
+def _valid_https_url(raw):
+    value = str(raw or "").strip()
+    if HTTPS_URL.fullmatch(value):
+        return value.rstrip("/")
+    return None
+
+
+def _resolve_backend_url(src: Path, server: Path, language: str):
+    """Find the app's deployed HTTPS backend URL from backend_url.txt, deployment.json, or client source."""
+    url_file = src / "backend_url.txt"
+    if url_file.is_file() and not url_file.is_symlink():
+        found = _valid_https_url(url_file.read_text(errors="replace"))
+        if found:
+            return found
+    deployment = server / "deployment.json"
+    if deployment.is_file() and not deployment.is_symlink():
+        try:
+            meta = json.loads(deployment.read_text(errors="replace"))
+        except ValueError:
+            meta = {}
+        if isinstance(meta, dict):
+            found = _valid_https_url(meta.get("url"))
+            if found:
+                return found
     files = [src / "main.py"] if language == "Python" else sorted((src / "src").rglob("*.rs"))
     for f in files:
-        original = f.read_text()
-        replacement = '"@VIOLET_APP_BASE_URL@"' if language == "Python" else 'env!("VIOLET_APP_BASE_URL")'
-        source = re.sub(r"""(["'])""" + old_url + r"\1", lambda _: replacement, original)
-        if re.search(old_url, source):
-            raise ShareError("Use a build-time VIOLET_APP_BASE_URL for this app before publishing it.")
-        if original != source:
-            f.write_text(source)
+        if f.is_file() and not f.is_symlink():
+            match = CHARIOT_URL.search(f.read_text(errors="replace"))
+            if match:
+                return match.group(0).rstrip("/")
+    return None
 
 
 def update_sources(staged, work):
@@ -94,12 +117,19 @@ def _share(workspace, name, description, run, gh, namespace):
         raise ShareError("Invalid phone publishing namespace.")
     if not NAME.fullmatch(name):
         raise ShareError(f"{name!r} is not an app name (the app's folder name: up to 12 lowercase letters, digits, -).")
-    src = workspace / "python" / name
-    language = "Python"
-    if not (src / "main.py").is_file():
-        src = workspace / "apps" / name
+    py_src = workspace / "python" / name
+    rs_src = workspace / "apps" / name
+    has_py = (py_src / "main.py").is_file()
+    has_rs = (rs_src / "Cargo.toml").is_file() and (rs_src / "src/main.rs").is_file()
+    if has_py and has_rs:
+        raise ShareError(f"Both python/{name} and apps/{name} exist; keep only one before publishing.")
+    if has_py:
+        src = py_src
+        language = "Python"
+    else:
+        src = rs_src
         language = "Rust"
-        if not ((src / "Cargo.toml").is_file() and (src / "src/main.rs").is_file()):
+        if not has_rs:
             raise ShareError(f"Incomplete Rust app {name}." if src.is_dir() else f"There is no app named {name} in the workspace.")
     server = workspace / "servers" / name
     if any((src / file).is_symlink() for file in ("app.txt", "main.py", "Cargo.toml", "src", "src/main.rs")):
@@ -145,16 +175,20 @@ def _share(workspace, name, description, run, gh, namespace):
             sh("git", "init", "-q", "-b", "main", cwd=work)
         _copy_source(src, staged)
         if server.is_dir():
-            portable_client(staged, language)
-            _copy_source(server, staged / "server")
+            backend_url = _resolve_backend_url(src, server, language)
+            if not backend_url:
+                raise ShareError(
+                    f"Deploy the backend for {name} first so backend_url.txt can be included in the shared repository."
+                )
+            (staged / "backend_url.txt").write_text(backend_url + "\n")
+            _copy_source(server, staged / "server", skip_names=frozenset({"deployment.json"}))
             if not (staged / "README.md").exists():
                 client_dir = "python" if language == "Python" else "apps"
                 (staged / "README.md").write_text(
-                    f"# {title}\n\nCopy the client sources at the repository root into "
-                    f"`{client_dir}/{name}/` in the Violet Agent workspace. Copy `server/` "
-                    f"into `servers/{name}/` and deploy it on your own Chariot. "
-                    f"Run `VIOLET_APP_BASE_URL=<your HTTPS route> ./build {name}` "
-                    "and install the returned artifact over the paired link.\n")
+                    f"# {title}\n\nCopy the client files at the repository root (including `backend_url.txt`) "
+                    f"into `{client_dir}/{name}/` in the Violet Agent workspace. Run `./build {name}` "
+                    f"and install the returned artifact over the paired link. The client connects to "
+                    f"the published backend in `backend_url.txt`; do not redeploy `server/` just to install the app.\n")
         update_sources(staged, work)
         sh("git", "add", "-A", cwd=work)
         changed = sh("git", "diff", "--cached", "--quiet", cwd=work, check=False).returncode != 0

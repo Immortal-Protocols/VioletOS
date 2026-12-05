@@ -123,6 +123,7 @@ def _integer(m: re.Match) -> str:
 
 
 _MD = re.compile(r"(\*\*|__|`|#+\s|^\s*[-*•]\s+)", re.M)
+_BARE_URL = re.compile(r"https?://[^\s)\]>]+")
 # Phonon's tokenizer falls back to UTF-8 byte tokens for smart quotes. Use
 # its ordinary punctuation tokens for speech; the displayed text stays intact.
 _SPEECH_QUOTES = str.maketrans({"‘": "'", "’": "'", "“": '"', "”": '"'})
@@ -132,9 +133,21 @@ _SYMBOLS = [("&", " and "), ("%", " percent"), ("+", " plus "), ("=", " equals "
             ("approx.", "about"), ("vs.", "versus"), ("Dr.", "Doctor"), ("St.", "Street")]
 
 
+def _strip_url(m: re.Match) -> str:
+    raw = m.group(0)
+    tail = ""
+    while raw and raw[-1] in ".,!?;:":
+        tail = raw[-1] + tail
+        raw = raw[:-1]
+    return tail
+
+
 def speakable(text: str) -> str:
     t = _MD.sub("", text.translate(_SPEECH_QUOTES))
     t = re.sub(r"\[(.*?)\]\((.*?)\)", r"\1", t)  # links
+    t = _BARE_URL.sub(_strip_url, t)
+    t = re.sub(r"\b(?:at|to|from)\s+([.,!?;:]|$)", r"\1", t)
+    t = re.sub(r"\s+([.,!?;:])", r"\1", t)
     t = re.sub(r"[\U0001F300-\U0001FAFF☀-➿]", "", t)  # emoji
     t = re.sub(r"\b(\d{1,2}):(\d{2})(?:\s*([AaPp]\.?[Mm])\b)?", _time, t)
     t = re.sub(r"\b(\d{1,2})\s*([AaPp])\.?[Mm]\b",
