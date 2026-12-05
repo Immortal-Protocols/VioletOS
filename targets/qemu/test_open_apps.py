@@ -65,7 +65,7 @@ def count(line):
     return everything().count(line)
 def tap(x, y):
     os.write(1, bytes([9, x >> 4, y >> 4, ((x & 15) << 4) | (y & 15), 1, 1]))
-    time.sleep(.15); os.write(1, bytes(6)); time.sleep(.5)
+    time.sleep(.04); os.write(1, bytes(6)); time.sleep(.5)
 def back():
     tap(100, 113)
 def back_to_menu(what):
