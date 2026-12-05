@@ -9,19 +9,28 @@ use std::time::Duration;
 use violet::device::{KEY_DOWN, KEY_FINGER, KEY_UP, TOUCH_DOWN, TOUCH_UP};
 use violet::{rgb, Canvas, Color, Fonts, Rect, Screen, H, HOME_BOX, W};
 
-// Swiss Editorial Light palette matching VioletOS Settings & Home.
-const BG: Color = rgb(246, 245, 241);
-const CARD: Color = rgb(255, 255, 255);
-const BORDER: Color = rgb(228, 226, 218);
-const HERO: Color = rgb(28, 29, 34);
-const INK: Color = rgb(21, 21, 20);
-const MUTED: Color = rgb(109, 107, 100);
-const COBALT: Color = rgb(43, 80, 216);
-const GOOD: Color = rgb(31, 122, 76);
-const AMBER: Color = rgb(224, 122, 22);
-const DANGER: Color = rgb(200, 56, 56);
-const PILL: Color = rgb(234, 232, 225);
-const WHITE: Color = rgb(255, 255, 255);
+// The look's own tones, light or dark (Settings > Colours): the screen's ground, boxes with no
+// line round them, the strong key for the one main action, the fault key for clearing.
+struct Pal { bg: Color, card: Color, hero: Color, ink: Color, muted: Color, main: Color, good: Color, amber: Color, danger: Color, pill: Color, white: Color, quiet: Color, dim: Color }
+
+fn pal() -> Pal {
+    let (g, b) = (violet::faceplate::g(), violet::faceplate::b());
+    Pal {
+        bg: g.chassis,
+        card: b.key,
+        hero: b.strong,
+        ink: b.ink_1,
+        muted: b.ink_2,
+        main: b.accent,
+        good: b.active,
+        amber: b.caution,
+        danger: b.fault,
+        pill: b.level_soft,
+        white: b.on_strong,
+        quiet: b.on_strong_2,
+        dim: b.strong_well,
+    }
+}
 
 const BTN_ENROL: Rect = Rect::new(40, 1010, 348, 1110);
 const BTN_IDENT: Rect = Rect::new(372, 1010, 680, 1110);
@@ -131,8 +140,7 @@ impl State {
 }
 
 fn draw_card(c: &mut Canvas, r: Rect, fill: Color) {
-    c.round_rect(r, 24.0, BORDER);
-    c.round_rect(r.inset(2), 22.0, fill);
+    c.round_rect(r, 24.0, fill);
 }
 
 fn draw_btn(c: &mut Canvas, fonts: &Fonts, r: Rect, label: &str, bg: Color, fg: Color) {
@@ -143,56 +151,58 @@ fn draw_btn(c: &mut Canvas, fonts: &Fonts, r: Rect, label: &str, bg: Color, fg: 
 }
 
 fn render(c: &mut Canvas, fonts: &Fonts, s: &State) {
-    c.fill(Rect::new(0, 0, W as i32, H as i32), BG);
+    violet::faceplate::refresh();
+    let p = pal();
+    c.fill(Rect::new(0, 0, W as i32, H as i32), p.bg);
 
     // Header below BAND_H (72 px)
-    draw_btn(c, fonts, HOME_BOX, "‹ Home", PILL, INK);
-    fonts.bold(44.0).draw(c, "Finger ID", 40, 212, INK);
+    draw_btn(c, fonts, HOME_BOX, "‹ Home", p.pill, p.ink);
+    fonts.bold(44.0).draw(c, "Finger ID", 40, 212, p.ink);
     let sub = if s.bio_available {
-        format!("FPC1520 {}  •  {}", s.hwid, s.svc_state.to_uppercase())
+        format!("FPC1520 {}  •  {}", s.hwid, s.svc_state)
     } else {
         "Fingerprint service unavailable".into()
     };
-    fonts.regular(24.0).draw(c, &sub, 40, 250, MUTED);
+    fonts.regular(24.0).draw(c, &sub, 40, 250, p.muted);
 
     // Level 1 Hero Card: Live Capacitive Side Button
     let hero_r = Rect::new(40, 286, 680, 620);
-    c.round_rect(hero_r, 28.0, HERO);
+    c.round_rect(hero_r, 28.0, p.hero);
     let ring_col = if s.touch_down {
-        GOOD
+        p.good
     } else if s.svc_state == "enrolling" {
-        COBALT
+        p.main
     } else if s.svc_state == "identifying" {
-        AMBER
+        p.amber
     } else {
-        rgb(95, 98, 110)
+        p.quiet
     };
-    c.circle(360.0, 422.0, 86.0, if s.touch_down { rgb(26, 78, 52) } else { rgb(42, 44, 52) });
+    c.circle(360.0, 422.0, 86.0, p.dim);
     c.ring(360.0, 422.0, 86.0, 8.0, ring_col);
     c.ring(360.0, 422.0, 60.0, 4.0, ring_col);
     c.ring(360.0, 422.0, 34.0, 4.0, ring_col);
 
     let touch_txt = if s.touch_down {
-        "FINGER DETECTED"
+        "Finger on the sensor"
     } else if s.svc_state == "enrolling" {
-        "TOUCH SIDE SENSOR TO ENROLL"
+        "Touch the side sensor to enrol"
     } else if s.svc_state == "identifying" {
-        "TOUCH SIDE SENSOR TO MATCH"
+        "Touch the side sensor to match"
     } else {
-        "TOUCH SIDE SENSOR"
+        "Touch the side sensor"
     };
-    fonts.bold(28.0).centered(c, touch_txt, 60, 660, 548, WHITE);
+    fonts.bold(28.0).centered(c, touch_txt, 60, 660, 548, p.white);
     let stats = format!(
         "Taps: {}   •   Holds: {}   •   Last: {} ms",
         s.taps, s.holds, s.last_hold_ms
     );
-    fonts.regular(22.0).centered(c, &stats, 60, 660, 590, rgb(188, 190, 200));
+    fonts.regular(22.0).centered(c, &stats, 60, 660, 590, p.quiet);
 
     // Level 2 Status Card: Templates, Match & Enroll Progress
-    draw_card(c, Rect::new(40, 646, 680, 982), CARD);
-    fonts.bold(26.0).draw(c, "TrustZone Biometrics", 68, 696, INK);
+    draw_card(c, Rect::new(40, 646, 680, 982), p.card);
+    fonts.bold(26.0).draw(c, "TrustZone Biometrics", 68, 696, p.ink);
     let tmpl = format!("Enrolled: {} / 5   (IDs: {})", s.enrolled, s.ids);
-    fonts.regular(24.0).draw(c, &tmpl, 68, 742, INK);
+    fonts.regular(24.0).draw(c, &tmpl, 68, 742, p.ink);
     let db_sz = if s.db_bytes >= 1024 * 1024 {
         format!("{:.2} MB", s.db_bytes as f32 / (1024.0 * 1024.0))
     } else if s.db_bytes >= 1024 {
@@ -207,17 +217,17 @@ fn render(c: &mut Canvas, fonts: &Fonts, s: &State) {
         if s.km_ready { "ok" } else { "no" },
         if s.hat_ready { "ok" } else { "no" }
     );
-    fonts.regular(21.0).draw(c, &db, 68, 782, MUTED);
+    fonts.regular(21.0).draw(c, &db, 68, 782, p.muted);
 
     // Progress / result pill
     let pill_bg = match s.op_status.as_str() {
-        "match" | "done" => GOOD,
-        "nomatch" | "bad_quality" => AMBER,
-        "error" => DANGER,
-        "wait_finger" | "progress" => COBALT,
-        _ => PILL,
+        "match" | "done" => p.good,
+        "nomatch" | "bad_quality" => p.amber,
+        "error" => p.danger,
+        "wait_finger" | "progress" => p.main,
+        _ => p.pill,
     };
-    let pill_fg = if pill_bg == PILL { INK } else { WHITE };
+    let pill_fg = if pill_bg == p.pill { p.ink } else { p.white };
     let msg = if s.svc_state == "enrolling" {
         format!("Enrolling: step {}, {} left", s.enrol_steps, s.enrol_rem)
     } else if !s.banner.is_empty() {
@@ -230,7 +240,7 @@ fn render(c: &mut Canvas, fonts: &Fonts, s: &State) {
 
     // Progress bar for enrollment
     let bar_bg = Rect::new(68, 916, 652, 946);
-    c.round_rect(bar_bg, 12.0, PILL);
+    c.round_rect(bar_bg, 12.0, p.pill);
     let total = (s.enrol_steps + s.enrol_rem).max(1);
     let frac = if s.svc_state == "enrolling" {
         (s.enrol_steps as f32 / total as f32).clamp(0.08, 1.0)
@@ -241,21 +251,21 @@ fn render(c: &mut Canvas, fonts: &Fonts, s: &State) {
     };
     let fw = (bar_bg.width() as f32 * frac) as i32;
     if fw > 8 {
-        c.round_rect(Rect::new(bar_bg.x0, bar_bg.y0, bar_bg.x0 + fw, bar_bg.y1), 12.0, COBALT);
+        c.round_rect(Rect::new(bar_bg.x0, bar_bg.y0, bar_bg.x0 + fw, bar_bg.y1), 12.0, p.main);
     }
 
     // Action buttons
-    draw_btn(c, fonts, BTN_ENROL, "Enroll Finger", COBALT, WHITE);
-    draw_btn(c, fonts, BTN_IDENT, "Identify", GOOD, WHITE);
-    draw_btn(c, fonts, BTN_CANCEL, "Stop / Wake", PILL, INK);
-    draw_btn(c, fonts, BTN_CLEAR, "Clear All", DANGER, WHITE);
+    draw_btn(c, fonts, BTN_ENROL, "Enrol a finger", p.main, p.white);
+    draw_btn(c, fonts, BTN_IDENT, "Identify", p.good, p.white);
+    draw_btn(c, fonts, BTN_CANCEL, "Stop / Wake", p.pill, p.ink);
+    draw_btn(c, fonts, BTN_CLEAR, "Clear all", p.danger, p.white);
 
     // Event log card
-    draw_card(c, Rect::new(40, 1266, 680, 1556), CARD);
-    fonts.bold(22.0).draw(c, "Recent Events", 68, 1308, MUTED);
+    draw_card(c, Rect::new(40, 1266, 680, 1556), p.card);
+    fonts.bold(22.0).draw(c, "Recent events", 68, 1308, p.muted);
     let f_log = fonts.regular(22.0);
     for (idx, line) in s.log_lines.iter().enumerate() {
-        f_log.draw(c, line, 68, 1348 + idx as i32 * 40, INK);
+        f_log.draw(c, line, 68, 1348 + idx as i32 * 40, p.ink);
     }
 }
 

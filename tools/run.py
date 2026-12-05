@@ -149,6 +149,17 @@ def machine(image=None, watchdog=False, scenario=0, disk=None, catalogs=(None,No
         for offset in range(0,20,4):
             value=int.from_bytes(record[offset:offset+4],"little")
             cmd+=["-device",f"loader,addr={0x49001100+i*20+offset},data={value},data-len=4"]
+    # Explicit simulator input only. Production Radio reads its modem instead.
+    gps = os.environ.get("VIOLET_QEMU_TEST_FIX")
+    if gps is not None:
+        import struct
+        lat, lon = (float(v) for v in gps.split(","))
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            raise ValueError("VIOLET_QEMU_TEST_FIX expects latitude,longitude in degrees")
+        payload = struct.pack("<I2d", 0x47505331, lat, lon)
+        for offset in range(0, len(payload), 4):
+            value = int.from_bytes(payload[offset:offset + 4], "little")
+            cmd += ["-device", f"loader,addr={0x49001400 + offset},data={value},data-len=4"]
     for address, value in [("0x49001000",1),("0x49002000",85),("0x49000000", int(watchdog)), ("0x49000010", scenario)]:
         cmd += ["-device", f"loader,addr={address},data={value},data-len=4"]
     return cmd

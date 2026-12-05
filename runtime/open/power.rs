@@ -120,7 +120,14 @@ impl Runtime {
             return;
         }
         let paired = self.agent_paired();
-        if !paired {
+        // On the phone (the band over the app) the agent comes whether or not a Mac is paired:
+        // its edge and the power key's droplet are the system's, to be seen and tried without
+        // one (the owner, 3 December: the pairing screen there meant the agent could not be
+        // tested). It cannot answer until a Mac is paired; the pairing page is in Settings.
+        if !paired && cfg!(band_over_app) {
+            log!("power key double-pressed: agent unpaired, its edge comes all the same");
+        }
+        if !paired && !cfg!(band_over_app) {
             log!("power key double-pressed: agent unpaired, opening agent");
             if let Some(n) = (0..super::MAX_APPS)
                 .find(|&n| self.apps[n].as_ref().is_some_and(|a| a.path == super::appstore::INSTALLER))
@@ -186,6 +193,11 @@ impl Runtime {
             return String::from("error not allowed\n");
         }
         match (words.next(), words.next()) {
+            // Settings › Power › Power off: the sheet the held key brings (hold to power off)
+            (Some("sheet"), None) => {
+                self.power_sheet();
+                String::from("ok\n")
+            }
             (Some("off"), None) => {
                 log!("powering off");
                 // Everything apps saved goes to Storage first, and is

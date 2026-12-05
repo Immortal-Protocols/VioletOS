@@ -339,7 +339,10 @@ impl Store {
             }
             order.push((e, head));
         }
-        order.sort_by_key(|(_, head)| !is_package(head));
+        // packages first, each group in the order read (a partition, not a stable sort: core's
+        // stable sort is kilobytes of the Open Runtime, whose catalog has a fixed window)
+        let (mut order, rest): (Vec<_>, Vec<_>) = order.into_iter().partition(|(_, head)| is_package(head));
+        order.extend(rest);
         for (e, head) in order {
             let sectors = (e.len + 511) / 512;
             if super::bundle::is_bundle(&head) {
@@ -568,7 +571,7 @@ impl Store {
         if let Some(upload) = &self.upload {
             used.push((upload.first, upload.first + upload.total_len.div_ceil(512)));
         }
-        used.sort();
+        super::sort::small(&mut used);
         let mut at = FIRST_DATA;
         for (a, b) in used {
             if a >= at + sectors {

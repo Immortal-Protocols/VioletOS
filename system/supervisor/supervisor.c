@@ -235,12 +235,11 @@ enum { PROCMGR_BITS = 20 };
 enum { PROCMGR_BITS = 20 };
 #endif
 enum { OPEN_BITS = 14 };
-#ifdef VIOLET_FOGONA
-// 128 KiB stack on Fogona: 32 app slots enlarge Runtime built in boot() before Box::new.
+// The Open Runtime's stack: 32 pages (128 KiB) under OPEN_STACK_TOP. With 16 it overflowed by
+// 880 bytes while unpacking an app (open::process::inflate) once main's sockets and data
+// changes met the open/close motion's frames (3 December), and on Fogona 32 app slots
+// enlarge the Runtime built in boot() before Box::new; nothing else of it is mapped below.
 enum { OPEN_STACK_PAGES = 32 };
-#else
-enum { OPEN_STACK_PAGES = 16 };
-#endif
 enum { OPEN_RUNTIME_BADGE = 9, OPEN_STACK_TOP = 0x02c00000,
        OPEN_SLOT_RUNTIME = 2, OPEN_SLOT_CNODE = 3, OPEN_SLOT_PD = 4, OPEN_SLOT_ASID = 5,
        OPEN_SLOT_KERNEL = 6, OPEN_SLOT_AUTHORITY = 7, OPEN_SLOT_TIMER = 10, OPEN_SLOT_WAKE = 11,

@@ -48,7 +48,52 @@ struct Phone {
     frame_wanted: bool,
     cleaned_open: Vec<Rect>,
     layer_switches: u32,
+    /// The board lets Display read the runtime's surfaces (process.rs `open_surface`, as round 4
+    /// asks of it): the band and the liquid are composed in Display's own memory, never read
+    /// back from scanout. False: the old way, painted in scanout over a copy.
+    cached: bool,
+    /// Calls of `scanout()` (each one at least a read or a write of device memory on the phone),
+    /// and the rows and pixels written by `put_row` (a row at y < 128 counted apart: the band's).
+    scanout_calls: u64,
+    put_rows: u64,
+    put_px: u64,
+    band_rows_put: u64,
+    /// Pixels that must never show a colour at the boundary of any call to the board (x, y, the
+    /// colour), and each time one did (x, y, when).
+    watch: Vec<(u32, u32, u32)>,
+    caught: Vec<(u32, u32, u64)>,
+    /// A controller whose lift says where it let go (the cable's injection).
+    lift_at: Option<(i32, i32)>,
+    /// The panel, when modelled: its beam, what it read of each row (the call that last wrote
+    /// it), and what writes cost in time.
+    panel: Option<Panel>,
+    /// The Display call now (`call`), and the call that last wrote each row.
+    gen: u32,
+    row_gen: Vec<u32>,
 }
+
+/// A panel that scans scanout top to bottom LINES lines a frame (the last 40 blanking), and
+/// writes that take time (device memory): what each frame showed, row by row, as the call
+/// that had last written it when the beam read it.
+struct Panel {
+    t0: u64,
+    period: u64,
+    lines: u32,
+    /// Lines scanned since t0.
+    scanned: u64,
+    cur: Vec<u32>,
+    frames: Vec<Vec<u32>>,
+    /// A row's first column (from the left) not of `app` colour, rows EDGE_FROM.., per frame.
+    app: u32,
+    edges: Vec<Vec<u32>>,
+    cur_edges: Vec<u32>,
+    /// ns a pixel written costs, and a read of the beam.
+    px_ns: f64,
+}
+
+const LINES: u32 = 1640;
+const EDGE_FROM: u32 = 96;
+const EDGE_ROWS: u32 = 64;
 
 impl Phone {
     fn new() -> Phone {
@@ -69,6 +114,59 @@ impl Phone {
             frame_wanted: false,
             cleaned_open: Vec::new(),
             layer_switches: 0,
+            cached: true,
+            scanout_calls: 0,
+            put_rows: 0,
+            put_px: 0,
+            band_rows_put: 0,
+            watch: Vec::new(),
+            caught: Vec::new(),
+            lift_at: None,
+            panel: None,
+            gen: 0,
+            row_gen: vec![0; H as usize],
+        }
+    }
+    /// A panel scanning from now, writes costing `px_ns` a pixel.
+    fn with_panel(&mut self, px_ns: f64, app: u32) {
+        self.panel = Some(Panel { t0: self.now, period: 16_666_667, lines: LINES, scanned: 0, cur: vec![0; H as usize], frames: Vec::new(), app, edges: Vec::new(), cur_edges: vec![W; EDGE_ROWS as usize], px_ns });
+    }
+    /// The beam reads every row it passes up to now; and nothing watched shows what it must not.
+    fn at_call(&mut self) {
+        for &(x, y, c) in &self.watch {
+            if self.screen[(y * W + x) as usize] == c {
+                self.caught.push((x, y, self.now));
+            }
+        }
+        let Some(pn) = self.panel.as_mut() else { return };
+        loop {
+            let next = pn.scanned;
+            let at = pn.t0 + (next as f64 * pn.period as f64 / pn.lines as f64) as u64;
+            if at > self.now {
+                break;
+            }
+            let y = (next % pn.lines as u64) as u32;
+            if y < H {
+                pn.cur[y as usize] = self.row_gen[y as usize];
+                if (EDGE_FROM..EDGE_FROM + EDGE_ROWS).contains(&y) {
+                    let row = &self.screen[(y * W) as usize..((y + 1) * W) as usize];
+                    pn.cur_edges[(y - EDGE_FROM) as usize] = row.iter().position(|&c| c != pn.app).unwrap_or(W as usize) as u32;
+                }
+            }
+            if y == pn.lines - 1 {
+                pn.frames.push(pn.cur.clone());
+                pn.edges.push(pn.cur_edges.clone());
+            }
+            pn.scanned += 1;
+        }
+    }
+    /// Writes of `px` pixels to rows y0..y1 by the call now: they take time on the panel's model.
+    fn wrote(&mut self, y0: u32, y1: u32, px: u64) {
+        for y in y0..y1.min(H) {
+            self.row_gen[y as usize] = self.gen;
+        }
+        if let Some(pn) = &self.panel {
+            self.now += (px as f64 * pn.px_ns) as u64;
         }
     }
     /// What the panel shows at (x, y): scanout, or the surface where the
@@ -90,6 +188,12 @@ impl Hardware for Phone {
         out.fill(0xff00_ff00);
     }
     fn scanout(&mut self) -> &mut [u32] {
+        self.at_call();
+        self.scanout_calls += 1;
+        if self.panel.is_some() {
+            // (a read of device memory, or a write the caller makes through it)
+            self.now += 150;
+        }
         &mut self.screen
     }
     fn ticks(&mut self) -> u32 {
@@ -99,10 +203,30 @@ impl Hardware for Phone {
         1000
     }
     fn open_rows(&mut self, buf: usize, r: Rect) {
+        self.at_call();
         for y in r.y0..r.y1 {
             let (a, b) = ((y * W + r.x0) as usize, (y * W + r.x1) as usize);
             self.screen[a..b].copy_from_slice(&self.surfaces[buf][a..b]);
         }
+        self.wrote(r.y0, r.y1, r.area());
+    }
+    fn open_surface(&mut self, buf: usize) -> Option<&[u32]> {
+        self.at_call();
+        if self.cached { Some(&self.surfaces[buf & 1]) } else { None }
+    }
+    fn put_row(&mut self, y: u32, x0: u32, px: &[u32]) {
+        self.at_call();
+        let at = (y * W + x0) as usize;
+        self.screen[at..at + px.len()].copy_from_slice(px);
+        self.put_rows += 1;
+        self.put_px += px.len() as u64;
+        if y < 128 {
+            self.band_rows_put += 1;
+        }
+        self.wrote(y, y + 1, px.len() as u64);
+    }
+    fn clean(&mut self, _y0: u32, _y1: u32) {
+        self.at_call();
     }
     fn glyph(&self, c: u8) -> Option<[u8; 5]> {
         // Every character a solid block: text shows where it is drawn.
@@ -141,10 +265,20 @@ impl Board for Phone {
         self.ring_live
     }
     fn sample(&mut self) -> Option<(i32, i32, bool)> {
-        Some(match self.finger {
-            Some((x, y)) => (x, y, true),
-            None => (0, 0, false),
+        Some(match (self.finger, self.lift_at) {
+            (Some((x, y)), _) => (x, y, true),
+            (None, Some((x, y))) => (x, y, false),
+            (None, None) => (0, 0, false),
         })
+    }
+    fn scan_line(&mut self) -> Option<(u32, u32)> {
+        self.at_call();
+        let pn = self.panel.as_ref()?;
+        let line = ((self.now - pn.t0) as f64 * pn.lines as f64 / pn.period as f64) as u64 % pn.lines as u64;
+        let lines = pn.lines;
+        // (reading the line takes a moment: a wait on it moves on)
+        self.now += 300;
+        Some((line as u32, lines))
     }
     fn key_window(&mut self) -> &mut [u8] {
         &mut self.window
@@ -204,7 +338,14 @@ impl Board for Phone {
 fn sync(d: &mut Display, p: &mut Phone, flags: u32, title: &str) -> Message {
     let mut m = Message::new(EXECUTE, SCREEN_SYNC, flags);
     m.put_text(title.as_bytes());
-    d.call(p, OPEN, m)
+    call(d, p, m)
+}
+/// One of the Open Runtime's calls (a new generation of what it writes).
+fn call(d: &mut Display, p: &mut Phone, m: Message) -> Message {
+    p.gen += 1;
+    let r = d.call(p, OPEN, m);
+    p.at_call();
+    r
 }
 /// The Open Runtime's present: its frame (`p.surface`) drawn into the back
 /// surface Display gave it, handed over with `r` named; then the panel's
@@ -225,12 +366,12 @@ fn show_only(d: &mut Display, p: &mut Phone, r: Rect) -> Message {
     let mut m = Message::new(EXECUTE, SCREEN_SHOW, r.x0 | r.y0 << 16);
     m.arg = r.x1 | r.y1 << 16;
     m.data[0] = back.buf as u8;
-    d.call(p, OPEN, m)
+    call(d, p, m)
 }
 /// The touches Display hands the Open Runtime after the controller says (x, y, down).
 fn finger(d: &mut Display, p: &mut Phone, x: i32, y: i32, down: bool) -> Vec<(i32, i32, bool)> {
     p.finger = down.then_some((x, y));
-    let r = d.call(p, OPEN, Message::new(EXECUTE, SCREEN_TOUCH, TOUCH_SAMPLE));
+    let r = call(d, p, Message::new(EXECUTE, SCREEN_TOUCH, TOUCH_SAMPLE));
     let t = r.text();
     (0..r.arg as usize).map(|k| (u16::from_le_bytes([t[k * 6], t[k * 6 + 1]]) as i32, u16::from_le_bytes([t[k * 6 + 2], t[k * 6 + 3]]) as i32, t[k * 6 + 4] != 0)).collect()
 }
@@ -297,10 +438,15 @@ fn the_open_runtimes_surface_is_shown_below_the_band_only_on(layer: bool) {
     assert_eq!(mode(&mut d, &mut p), Mode::App);
     // Coming to the front composed its surface below the band, and the band is Display's.
     assert_eq!(p.pixel(360, 800), p.surface[(800 * W + 360) as usize]);
-    assert!((0..BAND_H).all(|y| (0..W).all(|x| {
-        let px = p.pixel(x, y);
-        px == ui::BAND_BG || px == ui::INK || px == ui::VOICE_REST_COLOR || px == ui::VOICE_REST_DARK
-    })));
+    if cfg!(band_over_app) && !layer {
+        // the handset: the app's rows reach the top, the band's words printed over them
+        assert_eq!(p.pixel(5, 40), p.surface[(40 * W + 5) as usize]);
+    } else {
+        assert!((0..BAND_H).all(|y| (0..W).all(|x| {
+            let px = p.pixel(x, y);
+            px == ui::BAND_BG || px == ui::INK || px == ui::VOICE_REST_COLOR || px == ui::VOICE_REST_DARK
+        })));
+    }
     // It draws everywhere, the band rows included, and names them all.
     p.surface.fill(0xffe0_1020);
     for r in [Rect::new(0, 0, W, H), Rect::new(0, 0, W, BAND_H), Rect::new(100, 10, 300, 200), Rect::new(0, 1599, 720, 1600)] {
@@ -308,7 +454,11 @@ fn the_open_runtimes_surface_is_shown_below_the_band_only_on(layer: bool) {
         assert_eq!(a.op, OK);
     }
     assert!((BAND_H..H).all(|y| p.pixel(5, y) == 0xffe0_1020), "its rows are shown");
-    assert!(!(0..BAND_H).any(|y| (0..W).any(|x| p.pixel(x, y) == 0xffe0_1020)), "its pixels reached the band");
+    if cfg!(band_over_app) && !layer {
+        assert_eq!(p.pixel(5, 10), 0xffe0_1020, "under the band, its own pixels");
+    } else {
+        assert!(!(0..BAND_H).any(|y| (0..W).any(|x| p.pixel(x, y) == 0xffe0_1020)), "its pixels reached the band");
+    }
     // Out of the surface, it is refused whole; not in front, nothing is shown.
     assert_eq!(show(&mut d, &mut p, Rect::new(0, 0, 721, 10)).op, INVALID);
     sync(&mut d, &mut p, 0, "");
@@ -366,7 +516,7 @@ fn the_lock_screen_is_displays_and_takes_every_touch_on(layer: bool) {
     assert!(st & ST_LOCKED == 0 && st & ST_OPENED != 0 && mode(&mut d, &mut p) == Mode::App);
     // Uncovered, its rows come back from the surface, and touches reach it again.
     assert_eq!(p.pixel(360, 800), secret_px);
-    assert_eq!(p.pixel(2, 2), ui::BAND_BG);
+    assert_eq!(p.pixel(2, 2), if cfg!(band_over_app) && !layer { secret_px } else { ui::BAND_BG });
     assert_eq!(tap(&mut d, &mut p, 360, 800), vec![(360, 800, true), (360, 800, false)]);
 }
 
@@ -375,12 +525,38 @@ fn touches_on_the_band_never_reach_the_open_runtime_and_holding_it_goes_home() {
     let (mut d, mut p) = phone(None);
     assert!(tap(&mut d, &mut p, 360, 10).is_empty());
     assert_eq!(tap(&mut d, &mut p, 360, BAND_H as i32), vec![(360, BAND_H as i32, true), (360, BAND_H as i32, false)]);
-    // A gesture that starts on the band is the band's to the end, even on the app's rows.
-    finger(&mut d, &mut p, 360, 5, true);
-    assert!(finger(&mut d, &mut p, 360, 900, true).is_empty());
-    p.now += 1_200_000_000;
-    assert!(finger(&mut d, &mut p, 360, 900, false).is_empty());
-    assert_eq!(sync(&mut d, &mut p, SYNC_FOCUSED, "").arg & EV_HOME, EV_HOME);
+    if cfg!(band_over_app) {
+        // Over the app, a finger that comes down on the band and goes DOWN is the app's from
+        // where it came down (Home pulls search from the very top edge): the press there first,
+        // then every move and the lift, also on the band's rows, and no Home after a long pull.
+        assert!(finger(&mut d, &mut p, 360, 5, true).is_empty());
+        assert!(finger(&mut d, &mut p, 362, 15, true).is_empty(), "not yet: under the slop");
+        assert_eq!(finger(&mut d, &mut p, 364, 40, true), vec![(360, 5, true), (364, 40, true)]);
+        assert_eq!(finger(&mut d, &mut p, 364, 30, true), vec![(364, 30, true)]);
+        assert_eq!(finger(&mut d, &mut p, 364, 400, true), vec![(364, 400, true)]);
+        p.now += 1_200_000_000;
+        assert_eq!(finger(&mut d, &mut p, 364, 400, false), vec![(364, 400, false)]);
+        assert_eq!(sync(&mut d, &mut p, SYNC_FOCUSED, "").arg & EV_HOME, 0);
+        // and the next tap on the app's rows is the app's (the band's hold on the gesture ended
+        // with the pull: left behind, it swallowed this tap)
+        assert_eq!(tap(&mut d, &mut p, 300, 900), vec![(300, 900, true), (300, 900, false)]);
+        // Sideways it stays the band's, and held still a second it goes Home.
+        finger(&mut d, &mut p, 360, 5, true);
+        assert!(finger(&mut d, &mut p, 460, 30, true).is_empty());
+        assert!(finger(&mut d, &mut p, 460, 900, true).is_empty());
+        assert!(finger(&mut d, &mut p, 460, 900, false).is_empty());
+        finger(&mut d, &mut p, 360, 5, true);
+        p.now += 1_200_000_000;
+        assert!(finger(&mut d, &mut p, 360, 5, false).is_empty());
+        assert_eq!(sync(&mut d, &mut p, SYNC_FOCUSED, "").arg & EV_HOME, EV_HOME);
+    } else {
+        // A gesture that starts on the band is the band's to the end, even on the app's rows.
+        finger(&mut d, &mut p, 360, 5, true);
+        assert!(finger(&mut d, &mut p, 360, 900, true).is_empty());
+        p.now += 1_200_000_000;
+        assert!(finger(&mut d, &mut p, 360, 900, false).is_empty());
+        assert_eq!(sync(&mut d, &mut p, SYNC_FOCUSED, "").arg & EV_HOME, EV_HOME);
+    }
     // A short press does not.
     finger(&mut d, &mut p, 360, 5, true);
     p.now += 100_000_000;
@@ -814,17 +990,22 @@ fn sync_voice(d: &mut Display, p: &mut Phone, flags: u32, title: &str, v_flags: 
     m.tail[4] = v_flags;
     m.tail[5] = out_u8;
     m.tail[6] = in_u8;
-    d.call(p, OPEN, m)
+    call(d, p, m)
 }
 
 #[test]
-fn voice_glow_renders_dual_ears_and_routes_short_taps() {
+fn faceplate_band_shows_live_voice_bars_and_routes_short_taps() {
     let (mut d, mut p) = phone(None);
-    // Resting on Home: Display owns BAND_H with warm alabaster bg and crisp hairlines at y = 35.
+    if cfg!(band_over_app) {
+        // the handset's band is printed over Home's own ground
+        p.surface.fill(ui::HOME_BAND_BG);
+        show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    }
+    // The resting band has no horizon lines across it.
     sync_voice(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "Home", 0, 0, 0);
     assert_eq!(p.pixel(150, 10), ui::HOME_BAND_BG);
-    assert_eq!(p.pixel(150, 35), ui::VOICE_REST_COLOR);
-    assert_eq!(p.pixel(560, 35), ui::VOICE_REST_COLOR);
+    assert_eq!(p.pixel(150, 35), ui::HOME_BAND_BG);
+    assert_eq!(p.pixel(560, 35), ui::HOME_BAND_BG);
     assert_eq!(p.pixel(360, 35), ui::HOME_BAND_BG, "center camera gap stays clear");
 
     // Dump preview band strips when DUMP_VOICE_GLOW_DIR is set for visual QA.
@@ -886,20 +1067,16 @@ fn voice_glow_renders_dual_ears_and_routes_short_taps() {
         sync_voice(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "Home", VOICE_ACTIVE, 210, 200);
     }
     assert!(d.next_tick_ms(p.now, false).is_some_and(|ms| ms <= 50), "animates smoothly while active");
-    let left_px = p.pixel(60, 12);
-    let right_px = p.pixel(660, 12);
-    let (lr, lg, lb) = ((left_px >> 16) & 0xff, (left_px >> 8) & 0xff, left_px & 0xff);
-    let (rr, rg, rb) = ((right_px >> 16) & 0xff, (right_px >> 8) & 0xff, right_px & 0xff);
-    assert!(lr > lg && lg > lb, "left ear should be warm orange-amber, got rgb({lr},{lg},{lb})");
-    assert!(rb > rg && rg > rr, "right ear should be cool cobalt-cyan, got rgb({rr},{rg},{rb})");
+    assert_eq!(p.pixel(160, 32), 0xffff5a14, "left bars use the agent's accent (round 25: #FF5A14)");
+    assert_eq!(p.pixel(668, 32), 0xff1e1e1d, "right bars use voice ink");
     assert_eq!(p.pixel(360, 12), ui::HOME_BAND_BG, "center camera cutout stays untouched");
     dump("voice_home_both", &p);
 
     // Muted: left ear stays warm orange, right ear collapses to resting hairline.
     p.now += 33_000_000;
     sync_voice(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "Home", VOICE_ACTIVE | VOICE_MUTED, 210, 200);
-    assert_eq!(p.pixel(560, 35), ui::VOICE_REST_COLOR, "muted right ear shows resting hairline");
-    assert_eq!(p.pixel(660, 12), ui::HOME_BAND_BG, "muted right ear clears glow");
+    assert_eq!(p.pixel(560, 35), ui::HOME_BAND_BG, "muted right ear shows resting hairline");
+    assert_eq!(p.pixel(668, 32), ui::HOME_BAND_BG, "muted voice clears its bars");
     dump("voice_home_muted", &p);
 
     // Dark app with active dual glow: both glows render cleanly over dark BAND_BG.
@@ -910,4 +1087,2049 @@ fn voice_glow_renders_dual_ears_and_routes_short_taps() {
         sync_voice(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "SETTINGS", VOICE_ACTIVE, 220, 220);
     }
     dump("voice_dark_both", &p);
+}
+
+#[test]
+fn on_the_handset_the_band_is_printed_again_over_every_frame_that_reaches_the_top() {
+    // the owner's phone: Home scrolled under the band, and the band's print went with it
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let (mut d, mut p) = phone(None);
+    for _ in 0..8 {
+        p.now += 33_000_000;
+        sync_voice(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "Home", VOICE_ACTIVE, 210, 200);
+    }
+    assert_eq!(p.pixel(160, 32), 0xffff5a14, "the agent's bars are printed");
+    for (fill, r) in [(0xff20_2020, Rect::new(0, 0, W, H)), (0xff30_3030, Rect::new(0, 0, W, BAND_H)), (0xff40_4040, Rect::new(0, 40, W, 400))] {
+        p.surface.fill(fill);
+        assert_eq!(show(&mut d, &mut p, r).op, OK);
+        assert_eq!(p.pixel(160, 32), 0xffff5a14, "the bars are still there after the app drew {r:?}");
+        assert_eq!(p.pixel(5, 60), fill, "under the band, the app's own pixels");
+    }
+}
+
+fn sync_island(d: &mut Display, p: &mut Phone, isle: [u8; 4]) -> Message {
+    let mut m = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP);
+    m.put_text(b"Home");
+    m.tail[4] = VOICE_ACTIVE;
+    m.data[28..32].copy_from_slice(&isle);
+    call(d, p, m)
+}
+
+#[test]
+fn on_the_handset_there_is_no_island_in_the_band() {
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let (mut d, mut p) = phone(None);
+    p.surface.fill(0xff13_1211);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    // the word island (style 1 << 3), listening, in a tone of #3a3835
+    for _ in 0..40 {
+        p.now += 16_000_000;
+        sync_island(&mut d, &mut p, [0x3a, 0x38, 0x35, 1 << 3]);
+    }
+    if let Ok(dir) = std::env::var("DUMP_ISLAND_DIR") {
+        let mut out = format!("P6\n{W} 72\n255\n").into_bytes();
+        for y in 0..72 {
+            for x in 0..W {
+                let px = p.pixel(x, y);
+                out.extend([(px >> 16) as u8, (px >> 8) as u8, px as u8]);
+            }
+        }
+        std::fs::write(format!("{dir}/island_word.ppm"), out).unwrap();
+    }
+    // round 31: no island, whatever version the agent asks for; the app's own ground there
+    assert_eq!(p.pixel(360 - 90, 30), 0xff13_1211, "no island's box");
+    assert!((300..420).all(|x| (p.pixel(x, 36) >> 16) & 255 < 0x40), "no word printed");
+    // the strip is no longer the agent's handle: the power key's droplet is
+    p.now += 900_000_000;
+    finger(&mut d, &mut p, 360, 20, true);
+    p.now += 60_000_000;
+    finger(&mut d, &mut p, 360, 110, true);
+    p.now += 60_000_000;
+    finger(&mut d, &mut p, 360, 110, false);
+    let ev = sync_island(&mut d, &mut p, [0x3a, 0x38, 0x35, 1 << 3]).arg;
+    assert_eq!(ev & (EV_AGENT_OPEN | EV_AGENT_AWAY), 0, "the strip opens nothing now");
+    // without the agent there is no island and no pull
+    let mut m = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP);
+    m.put_text(b"Home");
+    d.call(&mut p, OPEN, m);
+    p.now += 100_000_000;
+    d.call(&mut p, OPEN, Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP));
+    p.surface.fill(0xff13_1211);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    assert_eq!(p.pixel(360 - 90, 30), 0xff13_1211, "no island without the agent");
+}
+
+#[test]
+fn on_the_handset_the_agents_edge_lights_the_top_corners_over_any_app() {
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let (mut d, mut p) = phone(None);
+    p.surface.fill(0xff13_1211);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    // the word island with the edge as the agent's form (bit 6), listening, for a second
+    for _ in 0..60 {
+        p.now += 16_700_000;
+        let _ = d.next_tick_ms(p.now, false);
+        sync_island(&mut d, &mut p, [0x3a, 0x38, 0x35, 1 << 3 | 0x40]);
+    }
+    if let Ok(dir) = std::env::var("DUMP_ISLAND_DIR") {
+        let mut out = format!("P6\n{W} 128\n255\n").into_bytes();
+        for y in 0..128 {
+            for x in 0..W {
+                let px = p.pixel(x, y);
+                out.extend([(px >> 16) as u8, (px >> 8) as u8, px as u8]);
+            }
+        }
+        std::fs::write(format!("{dir}/edge.ppm"), out).unwrap();
+    }
+    // the agent's side breathes in the accent near the left corner, even while silent
+    let warm = (0..128).flat_map(|y| (0..120).map(move |x| (x, y))).filter(|&(x, y)| {
+        let c = p.pixel(x, y);
+        (c >> 16) & 255 > 0x60 && (c & 255) < 0x50
+    }).count();
+    assert!(warm > 20, "the agent's side is lit: {warm} warm pixels");
+    // below the edge's rows the app's own pixels are untouched
+    assert_eq!(p.pixel(5, 200), 0xff13_1211);
+}
+
+#[test]
+fn the_edge_listening_lights_all_three_rows_each_a_little_less_inside() {
+    // rounds 31-32: while it listens every row is lit, each a little less than the one outside
+    // it, each row's dots 0.82 the size of the row outside; the ramp of three rows
+    let mut e = ui::edge::Edge::new();
+    e.set_rows(true);
+    assert_eq!(e.rows(), 3);
+    e.start();
+    e.phase = ui::edge::LISTENING;
+    for _ in 0..90 {
+        e.push(0.0, 0.0);
+        e.step(1.0 / 60.0);
+    }
+    // the agent's side along the top, near its corner, where the ramp's three rows all run
+    // (its inner rows end at 0.68 and 0.4 of the length): the rows by their height (3.8, 7.7,
+    // 11.6 logical in: 7.6, 15.4, 23.2 device)
+    let mut rows = [(0.0f32, 0.0f32); 3];
+    e.each(|x, y, r, a, left| {
+        if left && x > 50.0 && x < 90.0 {
+            let k = if y < 10.0 { 0 } else if y < 18.0 { 1 } else { 2 };
+            rows[k] = (rows[k].0.max(a), rows[k].1.max(r));
+        }
+    });
+    assert!(rows.iter().all(|&(a, _)| a > 0.5), "every row is lit: {rows:?}");
+    assert!(rows[0].0 >= rows[1].0 && rows[1].0 >= rows[2].0, "each a little less inside: {rows:?}");
+    assert!(rows[1].1 < rows[0].1 && rows[2].1 < rows[1].1, "each row's dots smaller inside: {rows:?}");
+    assert!(rows[0].1 <= 1.2 * 2.0 + 0.01, "the outer dots at most 1.2 (the ramp's max): {rows:?}");
+    // round 32: solid dots, their middles on half pixels
+    e.each(|x, y, _, a, _| assert!(a == 1.0 && (x * 2.0).fract() == 0.0 && (y * 2.0).fract() == 0.0, "{x} {y} {a}"));
+    // two rows when chosen: fewer dots
+    let count = |e: &ui::edge::Edge| { let mut n = 0; e.each(|_, _, _, _, _| n += 1); n };
+    let three = count(&e);
+    e.set_rows(false);
+    for _ in 0..90 {
+        e.push(0.0, 0.0);
+        e.step(1.0 / 60.0);
+    }
+    assert!(count(&e) < three, "two rows have fewer dots");
+}
+
+#[test]
+fn on_the_handset_the_power_keys_droplet_comes_out_and_is_pulled_to_open_the_agent() {
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let (mut d, mut p) = phone(None);
+    p.surface.fill(0xfff3_f2ed);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    let tick = |d: &mut Display, p: &mut Phone, n: usize| {
+        for _ in 0..n {
+            p.now += 16_700_000;
+            sync_island(d, p, [0xd8, 0xd7, 0xd0, 1 << 3 | 0x40]);
+        }
+    };
+    // the agent is there: within half a second the droplet stands out of the edge at the key
+    tick(&mut d, &mut p, 40);
+    if let Ok(dir) = std::env::var("DUMP_ISLAND_DIR") {
+        let (x0, y0) = (520u32, 440u32);
+        let mut out = format!("P6\n200 320\n255\n").into_bytes();
+        for y in y0..y0 + 320 {
+            for x in x0..x0 + 200 {
+                let px = p.pixel(x, y);
+                out.extend([(px >> 16) as u8, (px >> 8) as u8, px as u8]);
+            }
+        }
+        std::fs::write(format!("{dir}/droplet.ppm"), out).unwrap();
+    }
+    assert_eq!(p.pixel(715, 595), 0xff00_0000, "black at the key");
+    assert_eq!(p.pixel(715, 400), 0xfff3_f2ed, "the app above it");
+    assert_eq!(p.pixel(600, 595), 0xfff3_f2ed, "the app beside it");
+    // a short pull goes back
+    p.now += 100_000_000;
+    finger(&mut d, &mut p, 712, 595, true);
+    for k in 1..6 {
+        p.now += 16_700_000;
+        finger(&mut d, &mut p, 712 - k * 10, 595, true);
+    }
+    p.now += 200_000_000;
+    finger(&mut d, &mut p, 662, 595, true);
+    finger(&mut d, &mut p, 662, 595, false);
+    let ev = sync_island(&mut d, &mut p, [0xd8, 0xd7, 0xd0, 1 << 3 | 0x40]).arg;
+    assert_eq!(ev & EV_AGENT_OPEN, 0, "a short pull goes back");
+    // a touch on it never reached the app
+    tick(&mut d, &mut p, 30);
+    // a long pull opens the agent's page
+    finger(&mut d, &mut p, 712, 595, true);
+    for k in 1..14 {
+        p.now += 16_700_000;
+        finger(&mut d, &mut p, 712 - k * 20, 595, true);
+    }
+    finger(&mut d, &mut p, 452, 595, false);
+    let ev = sync_island(&mut d, &mut p, [0xd8, 0xd7, 0xd0, 1 << 3 | 0x40]).arg;
+    assert_eq!(ev & EV_AGENT_OPEN, EV_AGENT_OPEN, "pulled in: the agent's page");
+}
+
+#[test]
+fn the_agents_screen_runs_back_into_the_liquid_in_one_movement() {
+    use ui::{droplet, Droplet};
+    let step = |d: &mut Droplet, ms: u32| {
+        for _ in 0..ms / 4 {
+            d.step(0.004);
+        }
+    };
+    // rounds 33 and 34: from filling the screen, on e^(−t / 0.075): at full speed from the first
+    // frame, two thirds back after 75 ms, all but gone after a third of a second
+    let mut d = Droplet::new();
+    d.show();
+    step(&mut d, 1000);
+    d.close(false);
+    assert_eq!(d.phase, droplet::CLOSING);
+    assert!(d.reach_at(400.0) > 360.0, "it fills the screen as it begins");
+    // (how much of the way from the liquid at rest, 15 in, to past the far side, 420)
+    let way = |d: &Droplet| (d.reach_at(297.5) - 15.0) / 405.0;
+    step(&mut d, 16);
+    assert!((0.78..0.84).contains(&way(&d)), "a fifth of the way in the first frame: {}", way(&d));
+    step(&mut d, 60);
+    assert!((0.33..0.40).contains(&way(&d)), "e^-1 of the way left after 75 ms: {}", way(&d));
+    // and the closing is the agent's tone, black again only at its end
+    d.tone = 0xff20_4060;
+    assert_ne!(d.colour(), 0xff00_0000);
+    step(&mut d, 500);
+    // the key on its screen: the liquid stands at rest, still (no wobble after it)
+    assert_eq!(d.phase, droplet::SHOWN);
+    let rest = d.reach_at(297.5);
+    step(&mut d, 30);
+    assert!((d.reach_at(297.5) - rest).abs() < 0.2, "still: {rest} {}", d.reach_at(297.5));
+    // the power key pressed twice: the liquid runs into the edge with it, the same moment
+    let mut d = Droplet::new();
+    d.show();
+    step(&mut d, 1000);
+    d.close(true);
+    step(&mut d, 600);
+    assert_eq!(d.phase, droplet::HIDDEN);
+    assert!(!d.visible());
+    // and the agent going while it runs back takes the liquid too
+    let mut d = Droplet::new();
+    d.show();
+    step(&mut d, 1000);
+    d.close(false);
+    step(&mut d, 40);
+    d.go_too();
+    step(&mut d, 600);
+    assert_eq!(d.phase, droplet::HIDDEN);
+}
+
+#[test]
+fn the_liquid_at_the_top_edge_hangs_over_the_camera_and_is_pulled_down() {
+    use ui::{droplet, Droplet};
+    let step = |d: &mut Droplet, ms: u32| {
+        for _ in 0..ms / 4 {
+            d.step(0.004);
+        }
+    };
+    let mut d = Droplet::new();
+    d.set_top(true);
+    d.show();
+    // (at rest before its first beckon, 1.4 s after it appears: agent.js `beckonAt`)
+    step(&mut d, 1300);
+    // it hangs from the middle of the top edge about 39 down, past the camera's hole (an
+    // estimate: middle 180 across and 18 down, radius 10), and is about 100 across at the edge
+    let (x0, y0, x1, y1) = d.bounds();
+    assert_eq!(y0, 0);
+    assert!((40..=45).contains(&(y1 / 2)), "{y1}");
+    assert!(x0 / 2 < 140 && x1 / 2 > 220, "{x0} {x1}");
+    assert!(d.reach_at(180.0) > 18.0 + 10.0 + 6.0, "under the hole: {}", d.reach_at(180.0));
+    assert!(d.cover(360, 40) > 0.99 && d.cover(360, 90) == 0.0 && d.cover(80, 4) == 0.0);
+    // three dots under the camera, across
+    let mut dots = Vec::new();
+    d.dots(|x, y, r| dots.push((x, y, r)));
+    assert_eq!(dots.len(), 3);
+    assert!(dots.iter().all(|&(_, y, r)| (y / 2.0 - 33.5).abs() < 3.0 && r > 0.5));
+    assert!((dots[2].0 - dots[0].0 - 28.0).abs() < 0.5, "7 apart: {dots:?}");
+    // pulled down past commit − out (57) it opens the agent's page
+    assert!(d.press(180.0, 20.0, 0.0));
+    for k in 1..=12 {
+        d.drag(180.0, 20.0 + k as f32 * 5.0, k as f32 * 0.05);
+    }
+    assert_eq!(d.release(0.6), droplet::OPEN);
+    // beside the power key it is not where the top one is
+    let mut side = Droplet::new();
+    side.show();
+    step(&mut side, 1500);
+    assert!(side.cover(715, 595) > 0.99 && side.cover(360, 40) == 0.0);
+}
+
+// ---- the motion audit of 3 December (display-agent-*): every movement one strong movement
+
+/// `ms` of frames of 4 ms.
+fn steps(d: &mut ui::Droplet, ms: u32) {
+    for _ in 0..ms / 4 {
+        d.step(0.004);
+    }
+}
+
+/// The liquid beside the key, come out and at rest (before its first beckon at 1.4 s).
+fn rested() -> ui::Droplet {
+    let mut d = ui::Droplet::new();
+    d.show();
+    steps(&mut d, 1300);
+    d
+}
+
+#[test]
+fn thrown_open_the_pour_keeps_the_fingers_speed_and_never_passes_the_screen() {
+    // display-agent-1: agent.js `grow(v / depth())`. A flick: 12 px a frame of 16 ms (750 px/s),
+    // 48 in, short of the line but past FLICK
+    use ui::droplet;
+    let mut d = rested();
+    assert!(d.press(355.0, 297.5, 0.0));
+    for k in 1..=4 {
+        d.drag(355.0 - 12.0 * k as f32, 297.5, 0.016 * k as f32);
+    }
+    let o0 = d.reach_at(297.5);
+    assert_eq!(d.release(0.064), droplet::OPEN);
+    d.step(0.004);
+    let v = (d.reach_at(297.5) - o0) / 0.004;
+    assert!(v > 600.0, "the edge goes on at the finger's speed, not from rest: {v} px/s");
+    // critically damped and never given more than its own w: it never passes the far side
+    let mut most = 0.0f32;
+    for _ in 0..300 {
+        d.step(0.004);
+        most = most.max(d.reach_at(297.5));
+    }
+    assert!(most <= 420.0 + 0.01, "it never passes 1: {most}");
+    // a throw far past any hand's speed is capped the same way
+    let mut d = rested();
+    assert!(d.press(355.0, 297.5, 0.0));
+    for k in 1..=4 {
+        d.drag(355.0 - 30.0 * k as f32, 297.5, 0.004 * k as f32);
+    }
+    assert_eq!(d.release(0.016), droplet::OPEN);
+    let mut most = 0.0f32;
+    for _ in 0..300 {
+        d.step(0.004);
+        most = most.max(d.reach_at(297.5));
+    }
+    assert!(most <= 420.0 + 0.01, "capped at w: {most}");
+}
+
+#[test]
+fn a_pull_held_still_and_then_let_go_is_no_flick() {
+    // display-agent-2: Touch reports changes only; a finger that stops says nothing. 10 px a
+    // frame (600 px/s) to 40 in: let go at once it is a flick; held half a second first, not
+    use ui::droplet;
+    let pull = |hold: f32| {
+        let mut d = rested();
+        assert!(d.press(355.0, 297.5, 0.0));
+        for k in 1..=4 {
+            d.drag(355.0 - 10.0 * k as f32, 297.5, 0.016 * k as f32);
+        }
+        (d.release(0.064 + hold), d)
+    };
+    assert_eq!(pull(0.0).0, droplet::OPEN, "flicked");
+    let (r, mut d) = pull(0.5);
+    assert_eq!(r, droplet::NOTHING, "held still, then let go: it goes back");
+    // and back on its own spring, not thrown in by a speed nobody gave it
+    let mut most = 0.0f32;
+    for _ in 0..100 {
+        d.step(0.004);
+        most = most.max(d.reach_at(297.5));
+    }
+    assert!(most < 15.0 + 40.0 + 2.0, "{most}");
+}
+
+#[test]
+fn on_the_handset_a_flick_is_a_flick_after_days_of_uptime() {
+    // display-agent-3: the gesture's clock counts from the press. As an f32 of nanoseconds
+    // since boot it stepped 33 ms after four days, and a flick read as a slow pull
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let (mut d, mut p) = phone(None);
+    p.now = 4 * 86_400 * 1_000_000_000 + 123_456_789;
+    p.surface.fill(0xfff3_f2ed);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    for _ in 0..40 {
+        p.now += 16_700_000;
+        sync_island(&mut d, &mut p, [0xd8, 0xd7, 0xd0, 1 << 3 | 0x40]);
+    }
+    // three frames of 10 in (600 px/s), 30 in: far short of the line, a flick
+    finger(&mut d, &mut p, 712, 595, true);
+    for k in 1..=3 {
+        p.now += 16_700_000;
+        finger(&mut d, &mut p, 712 - k * 20, 595, true);
+    }
+    finger(&mut d, &mut p, 652, 595, false);
+    let ev = sync_island(&mut d, &mut p, [0xd8, 0xd7, 0xd0, 1 << 3 | 0x40]).arg;
+    assert_eq!(ev & EV_AGENT_OPEN, EV_AGENT_OPEN, "flicked in: the agent's page");
+}
+
+#[test]
+fn the_liquid_leaves_into_the_edge_on_the_closing_curve_without_a_wobble() {
+    // display-agent-4: agent.js `hide`: `bump.set(0); glideTo(out, 0, { kind: 'close', tau:
+    // closeTau })`. Its first beckon (1.4 s) is in flight: folded into the start, not played on
+    use ui::droplet;
+    let mut d = rested();
+    steps(&mut d, 160);
+    let o0 = d.reach_at(297.5);
+    assert!(o0 > 15.0 + 2.0, "a beckon is in flight: {o0}");
+    d.hide();
+    assert_eq!(d.phase, droplet::HIDDEN);
+    assert!((d.reach_at(297.5) - o0).abs() < 0.01, "no jump as it begins");
+    let (mut last, mut ms) = (o0, 0);
+    while d.visible() {
+        d.step(0.004);
+        ms += 4;
+        let r = d.reach_at(297.5);
+        assert!(r <= last + 1e-4, "only ever in, no bounce: {last} {r} at {ms} ms");
+        if ms == 4 {
+            assert!(o0 - r > 0.04 * o0, "at full speed from the first frame: {o0} {r}");
+        }
+        if ms == 76 {
+            assert!((r / o0 - (-76.0f32 / 75.0).exp()).abs() < 0.03, "e^-1 left after 75 ms: {}", r / o0);
+        }
+        last = r;
+    }
+    assert!(ms <= 340, "gone within a third of a second: {ms} ms");
+    // pushed back into the edge (display-agent-15: half as far as the finger, 3 kept) and let
+    // go fast, it goes faster than the curve begins: tau shortened to the hand's
+    let mut d = rested();
+    assert!(d.press(345.0, 297.5, 0.0));
+    d.drag(349.0, 297.5, 0.016);
+    assert!((d.reach_at(297.5) - 13.0).abs() < 0.01, "4 out: half of it: {}", d.reach_at(297.5));
+    for k in 2..=3 {
+        d.drag(345.0 + 6.0 * k as f32, 297.5, 0.016 * k as f32);
+    }
+    let o0 = d.reach_at(297.5);
+    assert!((o0 - 6.0).abs() < 0.01, "18 out: 9 of it: {o0}");
+    assert_eq!(d.release(0.048), droplet::AWAY);
+    steps(&mut d, 40);
+    assert!(d.reach_at(297.5) < 0.45 * o0, "on the hand's tau (0.04), not 0.075: {}", d.reach_at(297.5));
+    let mut d = rested();
+    assert!(d.press(345.0, 297.5, 0.0));
+    d.drag(375.0, 297.5, 0.1);
+    assert!((d.reach_at(297.5) - 3.0).abs() < 0.01, "pushed far it keeps 3: {}", d.reach_at(297.5));
+}
+
+fn sync_titled(d: &mut Display, p: &mut Phone, title: &str, isle: [u8; 4]) -> Message {
+    let mut m = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP);
+    m.put_text(title.as_bytes());
+    m.tail[4] = VOICE_ACTIVE;
+    m.data[28..32].copy_from_slice(&isle);
+    call(d, p, m)
+}
+
+#[test]
+fn on_the_handset_the_edge_leaves_nothing_behind_below_the_band() {
+    // display-agent-7: its dots reach about 110 rows down, the band's print 72. When it goes,
+    // its rows are given back at once (os/edge.js stop() clears its canvas)
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let (mut d, mut p) = phone(None);
+    p.surface.fill(0xff13_1211);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    for _ in 0..60 {
+        p.now += 16_700_000;
+        sync_island(&mut d, &mut p, [0x3a, 0x38, 0x35, 1 << 3 | 0x40]);
+    }
+    let lit = |p: &Phone| (BAND_H..ui::edge::ROWS).flat_map(|y| (0..W).map(move |x| (x, y))).filter(|&(x, y)| p.pixel(x, y) != 0xff13_1211).count();
+    assert!(lit(&p) > 0, "the edge's side rows reach below the band");
+    // the edge is not the agent's form any more: one pass, and nothing of it is left
+    p.now += 16_700_000;
+    sync_island(&mut d, &mut p, [0x3a, 0x38, 0x35, 1 << 3]);
+    assert_eq!(lit(&p), 0, "no dots left frozen below the band");
+}
+
+#[test]
+fn the_closing_ends_in_the_breathing_liquid_and_its_dots_without_a_step() {
+    // display-agent-9: agent.js keeps the breath while it closes, and fades the dots in with
+    // clamp(1 − p · 12); the port added the breath and the dots back at the end, at once
+    use ui::{droplet, Droplet};
+    for wait in [1000, 1150, 1310] {
+        let mut d = Droplet::new();
+        d.show();
+        steps(&mut d, wait);
+        d.close(false);
+        let dot = |d: &Droplet| {
+            let mut r = 0.0f32;
+            d.dots(|_, _, rad| r = r.max(rad));
+            r
+        };
+        let (mut reach, mut size, mut ended) = (d.reach_at(297.5), dot(&d), false);
+        for _ in 0..250 {
+            d.step(0.004);
+            let (r, s) = (d.reach_at(297.5), dot(&d));
+            if d.phase == droplet::SHOWN && !ended {
+                ended = true;
+                assert!((r - reach).abs() < 0.25, "the liquid at its end: {reach} then {r}");
+                assert!((s - size).abs() < 0.3, "its dots at its end: {size} then {s}");
+            }
+            if ended {
+                assert!(s > 0.5, "the dots are there at rest");
+            }
+            (reach, size) = (r, s);
+        }
+        assert!(ended);
+    }
+}
+
+#[test]
+fn the_agents_page_is_seen_from_088_of_the_pour_and_a_late_one_comes_in_on_the_ease() {
+    // display-agent-10: interactions.agentOpen seenFrom 0.88, wholeAt 0.995 (agent.js
+    // `app.style.opacity`), not a linear 0.18 s fade from whenever the page said so
+    use ui::{droplet, Droplet};
+    let open = || {
+        let mut d = rested();
+        assert!(d.press(355.0, 297.5, 0.0));
+        for k in 1..=12 {
+            d.drag(355.0 - 10.0 * k as f32, 297.5, 0.05 * k as f32);
+        }
+        assert_eq!(d.release(0.6), droplet::OPEN);
+        d
+    };
+    // the page is in front at once: nothing of it shows while the pour is short of 0.88
+    let mut d: Droplet = open();
+    d.fade();
+    steps(&mut d, 140);
+    assert_eq!((d.phase, d.alpha()), (droplet::LAUNCH, 1.0), "still pouring, nothing of the page yet");
+    let (mut faded, mut last) = (false, 1.0);
+    for _ in 0..200 {
+        d.step(0.004);
+        if d.phase == droplet::FADE {
+            faded = true;
+            assert!(d.alpha() <= last && d.alpha() > 0.0);
+            last = d.alpha();
+        }
+    }
+    assert!(faded);
+    assert_eq!(d.phase, droplet::HIDDEN, "whole: what filled the screen has gone");
+    // the page came after the pour had settled: on (0.2, 0, 0, 1) over 140 ms, no cut
+    let mut d = open();
+    steps(&mut d, 800);
+    d.fade();
+    d.step(0.004);
+    assert_eq!(d.phase, droplet::FADE);
+    assert!(d.alpha() > 0.95, "no cut: {}", d.alpha());
+    steps(&mut d, 32);
+    assert!(d.alpha() < 0.5, "strong from the start (the ease-out): {}", d.alpha());
+    steps(&mut d, 108);
+    assert_eq!(d.phase, droplet::HIDDEN);
+}
+
+#[test]
+fn a_page_that_came_while_it_poured_is_seen_on_the_pours_progress_whatever_the_frame() {
+    // review of display-agent-10: whether the page fades on the pour's progress or on its own
+    // ease is decided when it comes, not by how far past 0.88 one frame's step landed (at 60 Hz
+    // a step there is up to 0.028 of the pour). On the progress, from 0.88 to 0.995 it takes
+    // about 200 ms; on the late ease, 140
+    use ui::droplet;
+    for frame in [0.0167f32, 0.018, 0.019, 0.02, 0.021, 0.022, 0.023, 0.025, 0.027, 0.03, 0.033] {
+        let mut d = rested();
+        assert!(d.press(355.0, 297.5, 0.0));
+        for k in 1..=12 {
+            d.drag(355.0 - 10.0 * k as f32, 297.5, 0.05 * k as f32);
+        }
+        assert_eq!(d.release(0.6), droplet::OPEN);
+        d.fade();
+        let (mut fading, mut last) = (0.0f32, 1.0f32);
+        for _ in 0..200 {
+            d.step(frame);
+            if d.phase == droplet::FADE {
+                fading += frame;
+                assert!(d.alpha() <= last);
+                last = d.alpha();
+            }
+            if d.phase == droplet::HIDDEN {
+                break;
+            }
+        }
+        assert_eq!(d.phase, droplet::HIDDEN);
+        assert!(fading > 0.17, "on the pour's own progress at frames of {frame}: {fading} s");
+    }
+}
+
+#[test]
+fn on_the_handset_the_closing_waits_for_the_app_under_it_to_hand_over_a_frame() {
+    // display-agent-13: what is given back around the liquid comes from the app's surface,
+    // which holds the agent's last frame until the app now in front hands one over
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let (mut d, mut p) = phone(None);
+    let isle = [0xd8, 0xd7, 0xd0, 1 << 3 | 0x40];
+    let tick = |d: &mut Display, p: &mut Phone, title: &str, n: usize| {
+        for _ in 0..n {
+            p.now += 16_700_000;
+            sync_titled(d, p, title, isle);
+        }
+    };
+    p.surface.fill(0xfff3_f2ed);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    tick(&mut d, &mut p, "Home", 40);
+    // the agent's page in front
+    tick(&mut d, &mut p, "AGENT", 1);
+    p.surface.fill(0xff20_2020);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    tick(&mut d, &mut p, "AGENT", 30);
+    assert_eq!(p.pixel(100, 1200), 0xff20_2020, "the agent's page");
+    // it leaves: Home is in front but has drawn nothing yet. The closing is held (never the
+    // agent's stale page given back around a liquid running in; x 20: 350 in from the key's edge,
+    // which a liquid running in leaves within 17 ms), and while it is held nothing of it is
+    // printed: the agent's last frame stays as it was, not a flat tone for two frames before
+    // anything moves (round 4, diag-agent MISSED; it was printed whole in the tone)
+    tick(&mut d, &mut p, "Home", 1);
+    assert_eq!(p.pixel(20, 1200), 0xff20_2020, "the agent's last frame, as it was");
+    tick(&mut d, &mut p, "Home", 1);
+    assert_eq!(p.pixel(20, 1200), 0xff20_2020, "held: no frame of Home's yet");
+    // Home's frame: the closing runs from this instant, and Home is what it gives back
+    p.surface.fill(0xfff3_f2ed);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    tick(&mut d, &mut p, "Home", 10);
+    assert_eq!(p.pixel(100, 1200), 0xfff3_f2ed, "Home, where the liquid has left");
+    // without a frame it waits two panel frames at most
+    tick(&mut d, &mut p, "AGENT", 2);
+    p.surface.fill(0xff20_2020);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    tick(&mut d, &mut p, "AGENT", 30);
+    tick(&mut d, &mut p, "Home", 12);
+    assert_eq!(p.pixel(100, 1200), 0xff20_2020, "it ran in all the same");
+}
+
+#[test]
+fn on_the_handset_the_pour_is_printed_once_a_panel_frame() {
+    // display-agent-11: every request settles the droplet; while it pours it is printed at most
+    // once in a panel frame, not at each
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let (mut d, mut p) = phone(None);
+    p.surface.fill(0xfff3_f2ed);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    let isle = [0xd8, 0xd7, 0xd0, 1 << 3 | 0x40];
+    for _ in 0..40 {
+        p.now += 16_700_000;
+        sync_island(&mut d, &mut p, isle);
+    }
+    finger(&mut d, &mut p, 712, 595, true);
+    for k in 1..14 {
+        p.now += 16_700_000;
+        finger(&mut d, &mut p, 712 - k * 20, 595, true);
+    }
+    finger(&mut d, &mut p, 452, 595, false);
+    // (below the band and the edge, which are printed on their own)
+    let below = |p: &Phone| p.screen[(300 * W) as usize..(H * W) as usize].to_vec();
+    p.now += 16_700_000;
+    sync_island(&mut d, &mut p, isle);
+    let a = below(&p);
+    p.now += 4_000_000;
+    sync_island(&mut d, &mut p, isle);
+    assert!(a == below(&p), "not printed twice in one panel frame");
+    // and the print held back is made as soon as it may be (15 ms after the last), not on the
+    // timer's next 16 ms from this pass (prints 20 ms apart)
+    let next = d.next_tick_ms(p.now, true).unwrap();
+    assert!(next <= 11, "the held print is due in {next} ms");
+    p.now += 12_700_000;
+    sync_island(&mut d, &mut p, isle);
+    assert!(a != below(&p), "printed again on the next");
+}
+
+#[test]
+fn on_the_handset_the_band_printed_between_two_pour_frames_keeps_the_pour_over_it() {
+    // review of display-agent-11: the band (and the edge) is printed at every pass while the
+    // edge is on, its rows given back from the app's surface. The pour over them is printed at
+    // most once a panel frame: the band's own print must lay the liquid over its rows again, or
+    // the app shows through the top of the pour until the next frame
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let (mut d, mut p) = phone(None);
+    p.surface.fill(0xfff3_f2ed);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    let isle = [0xd8, 0xd7, 0xd0, 1 << 3 | 0x40];
+    for _ in 0..40 {
+        p.now += 16_700_000;
+        sync_island(&mut d, &mut p, isle);
+    }
+    finger(&mut d, &mut p, 712, 595, true);
+    for k in 1..14 {
+        p.now += 16_700_000;
+        finger(&mut d, &mut p, 712 - k * 20, 595, true);
+    }
+    finger(&mut d, &mut p, 452, 595, false);
+    // the pour fills the screen, the band's rows with it
+    for _ in 0..30 {
+        p.now += 16_700_000;
+        sync_island(&mut d, &mut p, isle);
+    }
+    assert!(p.pixel(20, 1200) != 0xfff3_f2ed, "pouring, the screen nearly filled");
+    let app = |p: &Phone| (BAND_H..ui::edge::ROWS).filter(|&y| p.pixel(300, y) == 0xfff3_f2ed).count();
+    assert_eq!(app(&p), 0, "poured over the band's rows");
+    // a pass 4 ms later: the band is printed, the pour is not (once a panel frame)
+    p.now += 4_000_000;
+    sync_island(&mut d, &mut p, isle);
+    assert_eq!(app(&p), 0, "the app never shows through the top of the pour");
+}
+
+#[test]
+fn on_the_handset_what_a_release_starts_begins_at_the_lift() {
+    // display-agent-14: the pour starts at the finger's lift, not at the last pass before it
+    // (the time between, up to 50 ms, was given to its first frame)
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let (mut d, mut p) = phone(None);
+    p.surface.fill(0xfff3_f2ed);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    let isle = [0xd8, 0xd7, 0xd0, 1 << 3 | 0x40];
+    for _ in 0..40 {
+        p.now += 16_700_000;
+        sync_island(&mut d, &mut p, isle);
+    }
+    // a flick, 20 in a frame (1200 px/s), 60 in; let go 40 ms after the last move
+    finger(&mut d, &mut p, 712, 595, true);
+    for k in 1..=3 {
+        p.now += 16_700_000;
+        finger(&mut d, &mut p, 712 - k * 40, 595, true);
+    }
+    p.now += 40_000_000;
+    finger(&mut d, &mut p, 592, 595, false);
+    let ev = sync_island(&mut d, &mut p, isle).arg;
+    assert_eq!(ev & EV_AGENT_OPEN, EV_AGENT_OPEN, "flicked open");
+    // the liquid stood 75 in (150 device px): at the lift it is still about there, not 40 ms on
+    // into its pour (which would have it 150 in)
+    assert!(p.pixel(720 - 140, 595) != 0xfff3_f2ed, "the liquid, 70 in");
+    assert_eq!(p.pixel(720 - 200, 595), 0xfff3_f2ed, "the app, 100 in: the pour has only begun");
+}
+
+#[test]
+fn the_liquid_comes_to_rest_without_a_last_jump() {
+    // display-agent-16: at rest within 0.01 px, not within 0.002 of its place along the edge
+    // (0.6 px at 297.5)
+    use ui::droplet;
+    let mut d = rested();
+    assert!(d.press(350.0, 297.5, 0.0));
+    d.drag(350.0, 357.5, 0.1);
+    assert_eq!(d.release(0.1), droplet::NOTHING);
+    let (mut last, mut jump) = (d.middle(), 0.0f32);
+    for _ in 0..500 {
+        d.step(0.004);
+        let m = d.middle();
+        if m != last {
+            jump = (m - last).abs();
+        }
+        last = m;
+    }
+    assert_eq!(last, 297.5);
+    assert!(jump < 0.02, "the last step to rest: {jump}");
+}
+
+#[test]
+fn the_edge_comes_into_view_on_the_strong_ease_out() {
+    // display-agent-17: the owner's rule overrides os/edge.js's smoothstep in the port: on
+    // (0.2, 0, 0, 1) over its 0.45 s it is half in after a fifth of it (smoothstep: 0.13)
+    let mut e = ui::edge::Edge::new();
+    e.start();
+    e.phase = ui::edge::LISTENING;
+    let mut last = e.shown();
+    assert_eq!(last, 0.0);
+    for k in 1..=30 {
+        e.step(1.0 / 60.0);
+        assert!(e.shown() >= last);
+        last = e.shown();
+        if k == 6 {
+            assert!(last > 0.45, "{last}");
+        }
+    }
+    assert!(last >= 0.999);
+}
+
+#[test]
+fn called_back_while_it_leaves_it_turns_round_where_it_is() {
+    // display-agent-19: agent.js `out.to(G().out)` keeps the spring's place and speed
+    use ui::droplet;
+    let mut d = rested();
+    d.hide();
+    steps(&mut d, 40);
+    let r0 = d.reach_at(297.5);
+    assert!(r0 > 3.0 && r0 < 12.0, "on its way into the edge: {r0}");
+    d.show();
+    assert_eq!(d.phase, droplet::SHOWN);
+    let mut least = r0;
+    for _ in 0..100 {
+        d.step(0.004);
+        least = least.min(d.reach_at(297.5));
+        assert!(d.reach_at(297.5) > 0.0, "never snapped back into the edge");
+    }
+    assert!(r0 - least < r0, "{r0} {least}");
+    assert!((d.reach_at(297.5) - 15.0).abs() < 3.0, "out again: {}", d.reach_at(297.5));
+}
+
+#[test]
+fn it_swells_when_the_agent_has_answered_and_a_tap_kicks_it() {
+    // display-agent-20: agent.js `hint` (plateau + 10 on 0.4/1 and back, with a beckon),
+    // `onTap` (a kick of 1.4 beckons), and the first beckon 1.4 s after it appears
+    use ui::{droplet, Droplet};
+    // the first beckon
+    let mut d = Droplet::new();
+    d.show();
+    steps(&mut d, 1300);
+    let rest = d.reach_at(297.5);
+    let mut most = 0.0f32;
+    for _ in 0..50 {
+        d.step(0.004);
+        most = most.max(d.reach_at(297.5));
+    }
+    assert!(most > rest + 3.0, "it beckons 1.4 s after it came: {rest} {most}");
+    // answered: the plateau swells by 10 (5 a side) and back, beside a twin that was not told
+    let (mut d, mut twin) = (rested(), rested());
+    let edge = 297.5 + 23.0 + 20.0;
+    d.set_answered(true);
+    let mut most = 0.0f32;
+    for _ in 0..100 {
+        d.step(0.004);
+        twin.step(0.004);
+        most = most.max(d.reach_at(edge) - twin.reach_at(edge));
+    }
+    assert!(most > 3.0, "it swells: {most}");
+    steps(&mut d, 2000);
+    steps(&mut twin, 2000);
+    // (told again, it has answered already: nothing more)
+    d.set_answered(true);
+    steps(&mut d, 200);
+    steps(&mut twin, 200);
+    assert!((d.reach_at(edge) - twin.reach_at(edge)).abs() < 0.3, "and back, once: {} {}", d.reach_at(edge), twin.reach_at(edge));
+    // a tap: kicked in
+    let mut d = rested();
+    let rest = d.reach_at(297.5);
+    assert!(d.press(352.0, 297.5, 0.0));
+    assert_eq!(d.release(0.08), droplet::NOTHING);
+    let mut most = 0.0f32;
+    for _ in 0..40 {
+        d.step(0.004);
+        most = most.max(d.reach_at(297.5));
+    }
+    assert!(most > rest + 4.0, "a tap kicks it: {rest} {most}");
+}
+
+#[test]
+fn display_fits_its_two_pages_of_stack() {
+    // services/display runs on two pages of stack (system/supervisor SERVICE_STACK_TOP); the
+    // Display lives on it, with room left for a frame's work
+    let size = core::mem::size_of::<Display>();
+    eprintln!("Display: {size} bytes");
+    assert!(size < 3 * 1024, "Display takes {size} bytes of an 8 KiB stack");
+}
+
+/// Pictures of the droplet and the agent's edge as Display draws them, for people to look at
+/// (not a check): `FILM_DIR=dir`, run with `--ignored film_`.
+#[test]
+#[ignore]
+fn film_of_the_droplet_and_the_edge() {
+    let Ok(dir) = std::env::var("FILM_DIR") else { return };
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let dump = |p: &Phone, name: &str, x0: u32, y0: u32, w: u32, h: u32| {
+        let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+        for y in y0..y0 + h {
+            for x in x0..x0 + w {
+                let px = p.pixel(x, y);
+                out.extend([(px >> 16) as u8, (px >> 8) as u8, px as u8]);
+            }
+        }
+        std::fs::write(format!("{dir}/{name}.ppm"), out).unwrap();
+    };
+    // the droplet over Home's ivory: appearing, pulled, let go to open the agent
+    let (mut d, mut p) = phone(None);
+    p.surface.fill(0xfff3_f2ed);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    let isle = [0xd8, 0xd7, 0xd0, 1 << 3 | 0x40];
+    let mut frame = 0;
+    let tick = |d: &mut Display, p: &mut Phone, n: usize| {
+        for _ in 0..n {
+            p.now += 16_700_000;
+            sync_island(d, p, isle);
+        }
+    };
+    for (n, name) in [(3, "a-appears-50ms"), (3, "b-100ms"), (6, "c-200ms"), (30, "d-rest")] {
+        tick(&mut d, &mut p, n);
+        dump(&p, &format!("droplet-{name}"), 440, 400, 280, 400);
+        frame += 1;
+    }
+    finger(&mut d, &mut p, 712, 595, true);
+    for k in 1..=12 {
+        p.now += 16_700_000;
+        finger(&mut d, &mut p, 712 - k * 12, 595, true);
+        if k == 4 || k == 8 || k == 12 {
+            dump(&p, &format!("droplet-e-pull-{}", k * 12 / 2), 440, 400, 280, 400);
+        }
+    }
+    // on past the line (96 logical) and let go: the agent's screen
+    for k in 13..=20 {
+        p.now += 16_700_000;
+        finger(&mut d, &mut p, 712 - k * 12, 595, true);
+    }
+    dump(&p, "droplet-e-pull-120", 0, 0, W, H);
+    finger(&mut d, &mut p, 472, 595, false);
+    for (n, name) in [(2, "f-open-33ms"), (3, "g-83ms"), (6, "h-183ms")] {
+        tick(&mut d, &mut p, n);
+        dump(&p, &format!("droplet-{name}"), 0, 0, W, H);
+    }
+    let _ = frame;
+    // round 4: the band as the reference prints it (8:14, Wi-Fi, the battery at 91), on the
+    // light ground and a dark one; and the pour with the edge over it
+    for (ground, gname) in [(0xffe0_dfd8_u32, "light"), (0xff1f_1d1c, "dark")] {
+        let (_d, p) = band_over(ground, 8 * 60 + 14, 91);
+        dump(&p, &format!("band-{gname}"), 0, 0, W, 72);
+        let (_d, p) = band_over(ground, 19 * 60 + 1, 91);
+        dump(&p, &format!("band-{gname}-1901"), 0, 0, W, 72);
+    }
+    let (mut d, mut p) = home_with_liquid(EDGE, true);
+    pull_open(&mut d, &mut p, EDGE);
+    for (n, name) in [(3, "a"), (4, "b"), (8, "c")] {
+        for _ in 0..n {
+            p.now += 16_700_000;
+            sync_island(&mut d, &mut p, EDGE);
+        }
+        dump(&p, &format!("pour-edge-{name}"), 0, 0, W, H);
+    }
+    // the edge, listening, two rows and three, on a light and a dark app
+    for (ground, gname) in [(0xfff3_f2ed_u32, "light"), (0xff1e_1e1d, "dark")] {
+        for (bit, rows) in [(0u8, "two"), (0x80, "three")] {
+            for (phase, pname) in [(0u8, "listening"), (1, "thinking")] {
+                let (mut d, mut p) = phone(None);
+                p.surface.fill(ground);
+                show(&mut d, &mut p, Rect::new(0, 0, W, H));
+                for _ in 0..70 {
+                    p.now += 16_700_000;
+                    let _ = d.next_tick_ms(p.now, false);
+                    sync_island(&mut d, &mut p, [0x3a, 0x38, 0x35, 1 << 3 | 0x40 | bit | phase]);
+                }
+                dump(&p, &format!("edge-{gname}-{rows}-{pname}"), 0, 0, W, 128);
+            }
+        }
+    }
+}
+
+// ---- display-agent-5: the agent's screen left from the bottom edge is a tracked gesture
+// (os/agent.js `lip`): while the finger drags the screen IS the liquid's outline at
+// p = clamp(1 + dy / span, 0.02, 1.02); let go, it closes from there at the hand's speed or goes
+// back to 1 on the sheet spring with it
+
+/// How far the outline beside the key stands poured out (0: the liquid at rest, 15 in; 1: past
+/// the far side, 420).
+fn poured(d: &ui::Droplet) -> f32 {
+    (d.reach_at(297.5) - 15.0) / 405.0
+}
+
+#[test]
+fn held_from_the_bottom_edge_the_agents_screen_is_the_outline_at_the_fingers_p() {
+    use ui::{droplet, Droplet};
+    // the agent's page in front: no liquid
+    let mut d = Droplet::new();
+    d.tone = 0xff20_4060;
+    // taken: p is 1, the page seen whole (nothing of the outline over it)
+    assert_eq!(d.track(0.0, false), 1.0);
+    assert_eq!(d.phase, droplet::TRACK);
+    assert_eq!(d.alpha(), 0.0, "the page whole under the finger");
+    // it follows the finger one to one: p = 1 + the way (a share of the span)
+    for way in [-0.03f32, -0.1, -0.25, -0.5, -0.8, -0.4, -0.05] {
+        let p = d.track(way, false);
+        assert!((p - (1.0 + way)).abs() < 1e-6, "{way}: {p}");
+        // the same outline the screen pours out on and runs back into (breathing by 1.6 at most)
+        assert!((poured(&d) - p).abs() < 1.7 / 405.0 + 1e-4, "{way}: the outline at {p}: {}", poured(&d));
+        // the page seen from 0.88 (agent.js `app.style.opacity`), whole at 0.995
+        let seen = ((p - 0.88) / 0.115).clamp(0.0, 1.0);
+        assert!((d.alpha() - (1.0 - seen)).abs() < 1e-5, "{p}: {}", d.alpha());
+        // its colour is the screen's tone once it is a quarter poured
+        if p > 0.25 {
+            assert_eq!(d.colour(), 0xff20_4060);
+        }
+    }
+    // never past 0.02 nor 1.02
+    assert_eq!(d.track(-3.0, false), 0.02);
+    assert_eq!(d.track(0.5, false), 1.02);
+    // held still it does not move on its own: frames change nothing
+    let p = d.track(-0.3, false);
+    let before = d.reach_at(500.0);
+    assert!(!d.step(0.016), "nothing to print while the finger holds it still");
+    assert_eq!(d.tracked().map(|t| t.0), Some(p));
+    // (only the breath of the liquid it runs back into, a third of 1.6 at 0.7)
+    assert!((d.reach_at(500.0) - before).abs() < 0.3 * 1.6 * 2.0 + 0.01);
+    // and it is no droplet a finger can take, nor anything that holds the app's frames back
+    assert!(d.hit().is_none() && !d.covers() && d.visible());
+}
+
+#[test]
+fn let_go_it_closes_from_where_it_stands_at_the_hands_speed() {
+    use ui::{droplet, Droplet};
+    // slow (the hand slower than the curve begins): the closing's own tau 0.075 from p, no jump
+    let mut d = Droplet::new();
+    d.track(-0.4, false);
+    let p0 = poured(&d);
+    d.track_close(-1.0);
+    assert_eq!(d.phase, droplet::CLOSING);
+    assert!((poured(&d) - p0).abs() < 1.7 / 405.0 + 1e-4, "from where it stood: {p0} {}", poured(&d));
+    assert_eq!(d.alpha(), 1.0);
+    steps(&mut d, 76);
+    assert!((poured(&d) / 0.6 - (-76.0f32 / 75.0).exp()).abs() < 0.03, "e^-1 of 0.6 after 75 ms: {}", poured(&d));
+    steps(&mut d, 500);
+    assert_eq!(d.phase, droplet::SHOWN, "into the liquid at rest, which stays (the agent is there)");
+    // thrown: a hand faster than the curve begins shortens tau to the hand's (0.6 / 10 p/s =
+    // 0.06), so the curve begins at the hand's speed
+    let mut d = Droplet::new();
+    d.track(-0.4, false);
+    d.track_close(-10.0);
+    let a = poured(&d);
+    d.step(0.002);
+    let v = (a - poured(&d)) / 0.002;
+    assert!((v - 10.0).abs() < 0.6, "it goes on at the hand's speed: {v} p/s");
+    // faster still: never shorter than the least tau, 0.04
+    let mut d = Droplet::new();
+    d.track(-0.4, false);
+    d.track_close(-60.0);
+    steps(&mut d, 40);
+    assert!((poured(&d) / 0.6 - (-1.0f32).exp()).abs() < 0.03, "tau 0.04: {}", poured(&d));
+    // thrown down while it closes (a mind changed in the last ms, still past the line): no
+    // shortening by a speed the other way
+    let mut d = Droplet::new();
+    d.track(-0.6, false);
+    d.track_close(3.0);
+    steps(&mut d, 76);
+    assert!((poured(&d) / 0.4 - (-76.0f32 / 75.0).exp()).abs() < 0.03, "{}", poured(&d));
+    // the agent gone: the liquid runs into the edge with it
+    let mut d = Droplet::new();
+    d.track(-0.4, true);
+    d.track_close(-2.0);
+    steps(&mut d, 600);
+    assert_eq!(d.phase, droplet::HIDDEN);
+    assert!(!d.visible());
+}
+
+#[test]
+fn let_go_short_it_goes_back_to_one_on_the_sheet_spring_with_the_hands_speed() {
+    use ui::{droplet, Droplet};
+    let mut d = Droplet::new();
+    d.track(-0.2, false);
+    d.track_back(1.5, true);
+    assert_eq!(d.phase, droplet::BACK);
+    let a = d.tracked().unwrap().0;
+    d.step(0.002);
+    let v = (d.tracked().unwrap().0 - a) / 0.002;
+    assert!((v - 1.5).abs() < 0.1, "it goes on at the hand's speed: {v}");
+    // on the sheet spring (0.42 s, critically damped): never past the whole screen; the page
+    // seen again from 0.88 on the way, the outline gone at 1
+    let (mut most, mut last_alpha, mut ms) = (0.0f32, 1.0f32, 0);
+    while d.phase == droplet::BACK {
+        d.step(0.004);
+        ms += 4;
+        if let Some((p, _)) = d.tracked() {
+            most = most.max(p);
+            assert!(d.alpha() <= last_alpha + 1e-6, "the page only comes in");
+            last_alpha = d.alpha();
+        }
+        assert!(ms < 2000);
+    }
+    assert!(most <= 1.0 + 1e-4, "no overshoot: {most}");
+    assert!((300..=900).contains(&ms), "settled on the sheet spring: {ms} ms");
+    assert_eq!(d.phase, droplet::HIDDEN);
+    assert!(!d.visible(), "the page alone again");
+    // caught on its way back, it is taken where it stands: no jump
+    let mut d = Droplet::new();
+    d.track(-0.3, false);
+    d.track_back(0.0, true);
+    steps(&mut d, 60);
+    let at = d.tracked().unwrap().0;
+    assert!(at > 0.7 && at < 0.95, "{at}");
+    assert!((d.track(0.0, false) - at).abs() < 1e-6, "taken where it stood");
+    assert!((d.track(-0.1, false) - (at - 0.1)).abs() < 1e-6, "and it follows from there");
+    // from 1.02 (pulled down past the whole screen) it comes back to 1
+    let mut d = Droplet::new();
+    d.track(0.4, false);
+    d.track_back(0.0, true);
+    steps(&mut d, 1000);
+    assert_eq!(d.phase, droplet::HIDDEN);
+    // let go over the app under it (the surface holds Home's frame, not the page): the page is
+    // not seen through the outline until it is in the surface; in before 0.88 (as the runtime
+    // times it), it is seen on the way's own progress
+    let mut d = Droplet::new();
+    d.track(-0.3, false);
+    d.track_back(0.0, false);
+    steps(&mut d, 60);
+    let p = d.tracked().unwrap().0;
+    assert!(p < 0.88, "{p}");
+    assert_eq!(d.alpha(), 1.0, "the page is not in the surface: not seen");
+    d.page_in();
+    while d.tracked().is_some_and(|t| t.0 < 0.95) {
+        d.step(0.004);
+    }
+    let p = d.tracked().unwrap().0;
+    assert!((d.alpha() - (1.0 - ((p - 0.88) / 0.115).clamp(0.0, 1.0))).abs() < 1e-5, "seen on the way's own progress: {}", d.alpha());
+    // in late (the way past 0.88): it comes in on the opening's own short ease (QUICK, 140 ms),
+    // from not seen, never cut in at the way's place
+    let mut d = Droplet::new();
+    d.track(-0.3, false);
+    d.track_back(0.0, false);
+    steps(&mut d, 200);
+    let p = d.tracked().unwrap().0;
+    assert!(p > 0.9, "past where the page is seen: {p}");
+    assert_eq!(d.alpha(), 1.0, "the page is not in the surface: not seen");
+    d.page_in();
+    d.step(0.004);
+    let a = d.alpha();
+    assert!(a > 0.9 && a < 1.0, "it begins to come in, no jump: {a}");
+    let mut last = a;
+    let mut ms = 4;
+    while d.phase == droplet::BACK {
+        d.step(0.004);
+        ms += 4;
+        if d.phase == droplet::BACK {
+            assert!(d.alpha() <= last + 1e-6, "the page only comes in");
+            last = d.alpha();
+        }
+        assert!(ms < 2000);
+    }
+    assert!(ms >= 140, "whole only after its ease: {ms} ms");
+    assert_eq!(d.phase, droplet::HIDDEN);
+    // back at 1 before the page is in: the tone over all of it, held still (never the app under
+    // it bare), until the page comes
+    let mut d = Droplet::new();
+    d.track(-0.3, false);
+    d.track_back(0.0, false);
+    steps(&mut d, 1500);
+    assert_eq!(d.phase, droplet::BACK);
+    assert_eq!((d.tracked().unwrap().0, d.alpha()), (1.0, 1.0));
+    assert!(!d.step(0.016), "nothing to print while it waits");
+    d.page_in();
+    steps(&mut d, 200);
+    assert_eq!(d.phase, droplet::HIDDEN, "the page whole once it came");
+    // caught again on its way back before the page was in: the hold keeps the page unseen
+    // (the surface holds the app under it still) until it comes
+    let mut d = Droplet::new();
+    d.track(-0.3, false);
+    d.track_back(0.0, false);
+    steps(&mut d, 200);
+    let at = d.tracked().unwrap().0;
+    assert!(at > 0.9);
+    assert!((d.track(0.0, false) - at).abs() < 1e-6, "taken where it stood");
+    assert_eq!(d.alpha(), 1.0, "the app under it is not seen through the outline");
+    d.page_in();
+    let p = d.track(0.01, false);
+    assert!((d.alpha() - (1.0 - ((p - 0.88) / 0.115).clamp(0.0, 1.0))).abs() < 1e-5);
+}
+
+fn lip(d: &mut Display, p: &mut Phone, value: u32, x: f32, under: bool) -> Message {
+    let mut m = Message::new(EXECUTE, SCREEN_LIP, value);
+    m.arg = x.to_bits();
+    m.data[0] = under as u8;
+    // (printed at once: the checks read the screen right after)
+    m.data[1] = 1;
+    call(d, p, m)
+}
+
+/// The agent's page in the tests: its ground, and a block of its content (text, a plate) on it.
+const AGENT_PAGE: u32 = 0xff20_2020;
+const AGENT_TEXT: u32 = 0xffe8_e6e0;
+const TEXT_AT: (u32, u32) = (300, 350);
+
+fn agent_page(p: &mut Phone) {
+    p.surface.fill(AGENT_PAGE);
+    for y in 300..400 {
+        p.surface[(y * W + 200) as usize..(y * W + 500) as usize].fill(AGENT_TEXT);
+    }
+}
+
+/// A phone with Home's frame, then the agent's page in front (its liquid gone).
+fn agent_in_front(isle: [u8; 4]) -> (Display, Phone) {
+    let (mut d, mut p) = phone(None);
+    p.surface.fill(0xfff3_f2ed);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    for title in ["Home"; 40].iter().chain(["AGENT"; 1].iter()) {
+        p.now += 16_700_000;
+        sync_titled(&mut d, &mut p, title, isle);
+    }
+    agent_page(&mut p);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    for _ in 0..30 {
+        p.now += 16_700_000;
+        sync_titled(&mut d, &mut p, "AGENT", isle);
+    }
+    (d, p)
+}
+
+#[test]
+fn the_lip_is_refused_where_there_is_no_agents_screen_to_hold() {
+    let (mut d, mut p) = phone(None);
+    // no band over the app (or not the agent's page in front): no liquid to draw it with
+    assert_eq!(lip(&mut d, &mut p, LIP_HOLD, 0.0, false).op, DENIED);
+    assert_eq!(lip(&mut d, &mut p, LIP_CLOSE, -1.0, true).op, DENIED);
+    assert_eq!(lip(&mut d, &mut p, LIP_HOLD, f32::NAN, false).op, INVALID);
+    assert_eq!(lip(&mut d, &mut p, 9, 0.0, false).op, INVALID);
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let isle = [0xd8, 0xd7, 0xd0, 1 << 3 | 0x40];
+    let (mut d, mut p) = agent_in_front(isle);
+    // let go without a hold: nothing to let go of
+    assert_eq!(lip(&mut d, &mut p, LIP_BACK, 0.0, false).op, DENIED);
+    assert_eq!(lip(&mut d, &mut p, LIP_HOLD, 0.0, false).op, OK);
+}
+
+#[test]
+fn on_the_handset_the_agents_screen_follows_a_finger_from_the_bottom_edge_and_closes_from_there() {
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let isle = [0xd8, 0xd7, 0xd0, 1 << 3 | 0x40];
+    // (round 4: the outline is the agent's screen itself, its page's own ground, not the tone the
+    // agent tells for its island: a light grey over a dark page flashed)
+    let tone = AGENT_PAGE;
+    let (mut d, mut p) = agent_in_front(isle);
+    assert_eq!(p.pixel(100, 1200), AGENT_PAGE, "the agent's page");
+    // taken from the bottom edge: p is 1 and the page is whole
+    let r = lip(&mut d, &mut p, LIP_HOLD, 0.0, false);
+    assert_eq!((r.op, f32::from_bits(r.arg)), (OK, 1.0));
+    assert_eq!(p.pixel(TEXT_AT.0, TEXT_AT.1), AGENT_TEXT, "the page whole under the finger");
+    // drawn up a little: the outline (all of the screen) with the page seen through it
+    let r = lip(&mut d, &mut p, LIP_HOLD, -0.06, false);
+    assert!((f32::from_bits(r.arg) - 0.94).abs() < 1e-6);
+    let c = p.pixel(TEXT_AT.0, TEXT_AT.1);
+    assert!(c != AGENT_TEXT && c != tone, "the page's content seen through its ground: {c:08x}");
+    assert_eq!(p.pixel(100, 1200), AGENT_PAGE, "its ground is its ground");
+    // on past 0.88: the tone alone; the runtime then puts Home's frame in the surface, which is
+    // seen only where the outline has drawn in
+    let r = lip(&mut d, &mut p, LIP_HOLD, -0.3, false);
+    assert!((f32::from_bits(r.arg) - 0.7).abs() < 1e-6);
+    p.surface.fill(0xfff3_f2ed);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    assert_eq!(p.pixel(600, 1200), tone, "inside the outline at 0.7");
+    assert_eq!(p.pixel(100, 1200), 0xfff3_f2ed, "Home beside it (123 px in from the left at 0.7)");
+    // held still: nothing moves while the band and the frames go on
+    for _ in 0..5 {
+        p.now += 16_700_000;
+        sync_titled(&mut d, &mut p, "AGENT", isle);
+    }
+    assert_eq!((p.pixel(600, 1200), p.pixel(100, 1200)), (tone, 0xfff3_f2ed));
+    // (0.7 of the way from 15 to 420 in: 298.5 from the key's edge, 61.5 from the left)
+    assert_eq!(p.pixel(110, 1200), 0xfff3_f2ed);
+    assert_eq!(p.pixel(136, 1200), tone);
+    // let go, thrown up: it closes from 0.7 at once (the surface holds Home already)
+    assert_eq!(lip(&mut d, &mut p, LIP_CLOSE, -3.0, true).op, OK);
+    for _ in 0..6 {
+        p.now += 16_700_000;
+        sync_titled(&mut d, &mut p, "AGENT", isle);
+    }
+    // 100 ms: 0.7 e^(-100/75) = 0.18, in to 88 from the key's edge
+    assert_eq!(p.pixel(300, 1200), 0xfff3_f2ed, "run back from where the finger left it");
+    // only now does the runtime hand over to Home: the closing goes on, not begun again
+    p.now += 16_700_000;
+    sync_titled(&mut d, &mut p, "Home", isle);
+    assert_eq!(p.pixel(300, 1200), 0xfff3_f2ed, "not begun again from the whole screen");
+    assert_eq!(p.pixel(600, 1200), 0xfff3_f2ed);
+    for _ in 0..30 {
+        p.now += 16_700_000;
+        sync_titled(&mut d, &mut p, "Home", isle);
+    }
+    // the liquid at rest beside the key again (the agent is there)
+    assert_eq!(p.pixel(715, 595), 0xff00_0000, "the liquid at rest");
+    assert_eq!(p.pixel(600, 1200), 0xfff3_f2ed);
+}
+
+#[test]
+fn on_the_handset_a_screen_let_go_short_goes_back_and_the_agent_stays() {
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let isle = [0xd8, 0xd7, 0xd0, 1 << 3 | 0x40];
+    let tone = AGENT_PAGE;
+    let (mut d, mut p) = agent_in_front(isle);
+    lip(&mut d, &mut p, LIP_HOLD, 0.0, false);
+    lip(&mut d, &mut p, LIP_HOLD, -0.2, false);
+    p.surface.fill(0xfff3_f2ed);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    assert_eq!(p.pixel(100, 1200), tone, "inside the outline at 0.8 (it covers all)");
+    // let go short: the runtime puts the agent's page back in the surface first, then lets go
+    agent_page(&mut p);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    assert_eq!(p.pixel(TEXT_AT.0, TEXT_AT.1), tone, "the tone over all still: no page shows bare");
+    assert_eq!(lip(&mut d, &mut p, LIP_BACK, 0.5, true).op, OK);
+    let mut events = 0;
+    for _ in 0..50 {
+        p.now += 16_700_000;
+        events |= sync_titled(&mut d, &mut p, "AGENT", isle).arg;
+    }
+    assert_eq!(p.pixel(TEXT_AT.0, TEXT_AT.1), AGENT_TEXT, "the page whole again");
+    assert_eq!(p.pixel(715, 595), AGENT_PAGE, "and no liquid at the key: the page is in front");
+    assert_eq!(events & (EV_AGENT_OPEN | EV_AGENT_AWAY | EV_HOME), 0, "nothing for the runtime to do");
+}
+
+#[test]
+fn on_the_handset_the_agent_leaving_while_held_closes_from_where_it_stands() {
+    // the power key pressed twice (or the agent going) while a finger holds the screen: it runs
+    // back from the finger's p, not from the whole screen
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let isle = [0xd8, 0xd7, 0xd0, 1 << 3 | 0x40];
+    let tone = AGENT_PAGE;
+    let (mut d, mut p) = agent_in_front(isle);
+    lip(&mut d, &mut p, LIP_HOLD, 0.0, false);
+    lip(&mut d, &mut p, LIP_HOLD, -0.4, false);
+    p.surface.fill(0xfff3_f2ed);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    p.now += 16_700_000;
+    sync_titled(&mut d, &mut p, "Home", isle);
+    assert_eq!(p.pixel(100, 1200), 0xfff3_f2ed, "from 0.6, not from the whole screen");
+    assert_eq!(p.pixel(700, 1200), tone);
+    // a hold that comes after it has gone is refused
+    assert_eq!(lip(&mut d, &mut p, LIP_HOLD, -0.4, false).op, DENIED);
+    for _ in 0..40 {
+        p.now += 16_700_000;
+        sync_titled(&mut d, &mut p, "Home", isle);
+    }
+    assert_eq!(p.pixel(600, 1200), 0xfff3_f2ed);
+    assert_eq!(p.pixel(715, 595), 0xff00_0000, "the liquid at rest");
+}
+
+#[test]
+fn on_the_handset_a_fingers_every_move_on_the_agents_screen_is_printed_once_a_panel_frame() {
+    // the touch controller reports about 250 moves a second: the outline (most of the screen)
+    // is printed once a panel frame, the latest p, unless the runtime asks for it at once
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let isle = [0xd8, 0xd7, 0xd0, 1 << 3 | 0x40];
+    let tone = AGENT_PAGE;
+    let (mut d, mut p) = agent_in_front(isle);
+    lip(&mut d, &mut p, LIP_HOLD, 0.0, false);
+    lip(&mut d, &mut p, LIP_HOLD, -0.4, false);
+    p.surface.fill(0xfff3_f2ed);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    assert_eq!(p.pixel(300, 1200), tone);
+    // two moves 4 ms apart, not asked at once: the first frame's print waits
+    let hold = |d: &mut Display, p: &mut Phone, x: f32| {
+        let mut m = Message::new(EXECUTE, SCREEN_LIP, LIP_HOLD);
+        m.arg = x.to_bits();
+        d.call(p, OPEN, m)
+    };
+    p.now += 4_000_000;
+    assert_eq!(f32::from_bits(hold(&mut d, &mut p, -0.7).arg), 0.3);
+    p.now += 4_000_000;
+    assert_eq!(f32::from_bits(hold(&mut d, &mut p, -0.75).arg), 0.25);
+    assert_eq!((p.pixel(300, 1200), p.pixel(300, 700)), (tone, tone), "not printed at each move");
+    // Display's own pass when the frame is up prints the latest
+    let wait = d.next_tick_ms(p.now, false).unwrap();
+    assert!(wait <= 8, "{wait}");
+    p.now += wait as u64 * 1_000_000;
+    d.tick(&mut p);
+    // (at 0.25 its plateau, 116 in, runs about the key's height)
+    assert_eq!(p.pixel(300, 700), 0xfff3_f2ed, "the outline at 0.25");
+    assert_eq!(p.pixel(700, 700), tone);
+}
+
+// ---- round 4: the band and the liquid printed once a frame, in one pass, never the app bare under
+// the liquid (diag-agent 4-10, 12 and MISSED; diag-look 1, 5; diag-swipe-recognition 9 and the lip)
+
+const HOME: u32 = 0xfff3_f2ed;
+/// The agent there, the edge its form (bit 6) or not, in the tone it tells for its island.
+const EDGE: [u8; 4] = [0xd8, 0xd7, 0xd0, 1 << 3 | 0x40];
+const NO_EDGE: [u8; 4] = [0xd8, 0xd7, 0xd0, 1 << 3];
+
+/// Home's frame and the agent there (its liquid out and at rest beside the key).
+fn home_with_liquid(isle: [u8; 4], cached: bool) -> (Display, Phone) {
+    let (mut d, mut p) = phone(None);
+    p.cached = cached;
+    p.surface.fill(HOME);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    for _ in 0..40 {
+        p.now += 16_700_000;
+        sync_island(&mut d, &mut p, isle);
+    }
+    (d, p)
+}
+
+/// Pulled in past its line and let go: its screen pours out.
+fn pull_open(d: &mut Display, p: &mut Phone, isle: [u8; 4]) {
+    finger(d, p, 712, 595, true);
+    for k in 1..14 {
+        p.now += 16_700_000;
+        finger(d, p, 712 - k * 20, 595, true);
+    }
+    finger(d, p, 452, 595, false);
+    assert_eq!(sync_island(d, p, isle).arg & EV_AGENT_OPEN, EV_AGENT_OPEN);
+}
+
+#[test]
+fn round4_the_liquid_at_rest_is_never_given_back_bare_while_the_app_under_it_draws() {
+    // agent-4: the composition copied the liquid's rows bare and the liquid was painted back
+    // only after the band: the panel showed the app without it (the flash). Watched at every
+    // call to the board: never the app's colour where the liquid stands
+    if !cfg!(band_over_app) {
+        return;
+    }
+    // (on a board that does not let Display read the surface, each row is still copied into
+    // scanout and painted over there: a row bare for the moment between, as before; the screens
+    // come out the same, `round4_both_ways_print_the_same`)
+    for cached in [true] {
+        let (mut d, mut p) = home_with_liquid(NO_EDGE, cached);
+        assert_eq!(p.pixel(712, 595), 0xff00_0000, "the liquid at rest");
+        p.watch = vec![(712, 595, HOME), (712, 595, 0xffff_ffff), (705, 590, HOME), (705, 590, 0xffff_ffff)];
+        let mut last = HOME;
+        for k in 0..120 {
+            last = if k % 2 == 0 { 0xffff_ffff } else { HOME };
+            p.surface.fill(last);
+            p.now += 8_300_000;
+            show(&mut d, &mut p, Rect::new(0, 0, W, H));
+            p.now += 8_300_000;
+            sync_island(&mut d, &mut p, NO_EDGE);
+        }
+        assert!(p.caught.is_empty(), "the app shown bare where the liquid stands (cached {cached}): {:?}", &p.caught[..p.caught.len().min(5)]);
+        assert_eq!(p.pixel(600, 595), last, "beside it the app's own new frame");
+        assert_eq!(p.pixel(712, 595), 0xff00_0000);
+    }
+}
+
+#[test]
+fn round4_the_band_is_printed_once_a_panel_frame_whatever_calls_come() {
+    // agent-5: with the voice live the band was given back and printed again at every call (a
+    // touch poll every 4 ms): 18 to 32 strips a call
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let (mut d, mut p) = home_with_liquid(EDGE, true);
+    p.band_rows_put = 0;
+    let start = p.now;
+    for _ in 0..60 {
+        p.now += 4_000_000;
+        finger(&mut d, &mut p, 0, 0, false);
+    }
+    let frames = ((p.now - start) / 16_666_667 + 1) as u64;
+    assert!(p.band_rows_put <= frames * 128, "{} band rows written over {frames} frames", p.band_rows_put);
+    assert!(p.band_rows_put >= (frames - 2) * 128, "the edge moves every frame: {} rows", p.band_rows_put);
+}
+
+/// The first column from x 260 on that is not Home's, on row y (the pour's inner edge; the
+/// agent's dots stand left of 260 and, at the right, inside the pour).
+fn inner_edge(p: &Phone, y: u32) -> u32 {
+    (260..W).find(|&x| p.pixel(x, y) != HOME).unwrap_or(W)
+}
+
+#[test]
+fn round4_no_break_at_the_band_row_while_it_pours() {
+    // agent-6: the band's print (every pass) painted the liquid's newest state over the band's
+    // rows while the rest waited for the 15 ms gate: the outline broke at row 128 by 26-61 px
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let (mut d, mut p) = home_with_liquid(EDGE, true);
+    pull_open(&mut d, &mut p, EDGE);
+    for k in 0..24 {
+        p.now += if k % 2 == 0 { 16_700_000 } else { 5_000_000 };
+        sync_island(&mut d, &mut p, EDGE);
+        let x: Vec<i64> = (125..132).map(|y| inner_edge(&p, y) as i64).collect();
+        if x.iter().all(|&v| v == W as i64) || x.iter().all(|&v| v == 260) {
+            continue;
+        }
+        // (rows 125..131: the step at 127 -> 128 no larger than its neighbours')
+        let at = (x[2] - x[3]).abs();
+        let around = (x[1] - x[2]).abs().max((x[3] - x[4]).abs());
+        assert!(at <= around + 3, "pass {k}: the outline breaks at the band's last row: {x:?}");
+    }
+}
+
+#[test]
+fn round4_a_pour_whose_page_never_comes_still_fades() {
+    // the page fades in only once it is handed over; a runtime that says the agent is in front
+    // and never hands a frame over must not leave the screen poured over for good
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let (mut d, mut p) = home_with_liquid(NO_EDGE, true);
+    pull_open(&mut d, &mut p, NO_EDGE);
+    for _ in 0..20 {
+        p.now += 16_700_000;
+        sync_island(&mut d, &mut p, NO_EDGE);
+    }
+    let pour = p.pixel(20, 1200);
+    assert_ne!(pour, HOME, "poured");
+    // in front, no frame: still poured a moment on
+    for _ in 0..6 {
+        p.now += 16_700_000;
+        sync_titled(&mut d, &mut p, "AGENT", NO_EDGE);
+    }
+    assert_eq!(p.pixel(20, 1200), pour, "waiting for the page");
+    // a quarter second on it fades in whatever the surface holds, and frames show again
+    for _ in 0..40 {
+        p.now += 16_700_000;
+        sync_titled(&mut d, &mut p, "AGENT", NO_EDGE);
+    }
+    assert_eq!(p.pixel(20, 1200), HOME, "faded in: the surface's last frame");
+    p.surface.fill(0xff30_3030);
+    assert_eq!(show(&mut d, &mut p, Rect::new(0, 0, W, H)).op, OK, "the screen is the app's again");
+    assert_eq!(p.pixel(20, 1200), 0xff30_3030);
+}
+
+#[test]
+fn round4_the_band_rows_keep_home_while_it_pours() {
+    // agent-7: the agent's page handed over while it poured was given back on the band's rows (a
+    // dark bar over Home for about 83 ms)
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let page = 0xff20_4060;
+    let (mut d, mut p) = home_with_liquid(NO_EDGE, true);
+    pull_open(&mut d, &mut p, NO_EDGE);
+    p.now += 16_700_000;
+    sync_island(&mut d, &mut p, NO_EDGE);
+    // the runtime hands the page over (its title still Home's)
+    p.surface.fill(page);
+    show_only(&mut d, &mut p, Rect::new(0, 0, W, H));
+    for _ in 0..12 {
+        p.now += 16_700_000;
+        sync_island(&mut d, &mut p, NO_EDGE);
+        for (x, y) in [(300, 8), (300, 60), (60, 100), (300, 200)] {
+            assert_ne!(p.pixel(x, y), page, "the agent's page bare at {x},{y} while it pours");
+        }
+    }
+}
+
+#[test]
+fn round4_the_edge_stays_over_the_pour() {
+    // agent-12 (handoff agent-open-mid.png): the dotted sides at the top corners are drawn over
+    // the pour, the time under it
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let (mut d, mut p) = home_with_liquid(EDGE, true);
+    pull_open(&mut d, &mut p, EDGE);
+    for _ in 0..20 {
+        p.now += 16_700_000;
+        sync_island(&mut d, &mut p, EDGE);
+    }
+    let pour = p.pixel(200, 100);
+    assert_ne!(pour, HOME, "poured over the top corner");
+    let lit = (0..128).flat_map(|y| (0..120).map(move |x| (x, y))).filter(|&(x, y)| {
+        let c = p.pixel(x, y);
+        c != pour && (c >> 16) & 255 > 0xa0 && (c & 255) < 0x60
+    }).count();
+    assert!(lit > 10, "the agent's side, lit over the pour: {lit} pixels");
+}
+
+#[test]
+fn round4_prints_never_read_scanout_where_display_may_read_the_surface() {
+    // agent-8: scanout is device memory on the Moto G Play: the outline's prints read back every
+    // pixel they mixed (1.15 M reads a print). Composed in Display's own memory, they read none
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let (mut d, mut p) = agent_in_front(EDGE);
+    for x in [0.0f32, -0.03, -0.12, -0.3, -0.6] {
+        let before = p.scanout_calls;
+        assert_eq!(lip(&mut d, &mut p, LIP_HOLD, x, false).op, OK);
+        // (a print touches scanout's tail: the viewer's dirty record and the frame budget)
+        assert!(p.scanout_calls - before <= 4, "the outline at {}: {} reads of scanout", 1.0 + x, p.scanout_calls - before);
+    }
+    // a print that changes nothing writes nothing: held still at the whole page
+    let (mut d, mut p) = agent_in_front(EDGE);
+    lip(&mut d, &mut p, LIP_HOLD, 0.0, false);
+    let px = p.put_px;
+    lip(&mut d, &mut p, LIP_HOLD, 0.0, false);
+    assert!(p.put_px - px <= 128 * W as u64, "only the band's rows (the edge moves): {} px", p.put_px - px);
+}
+
+#[test]
+fn round4_a_pour_that_has_filled_the_screen_writes_nothing() {
+    // agent-8 (c): once the pour covers every row in its colour, a frame of it wrote 1,152,000
+    // stores of an unchanged tone
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let (mut d, mut p) = home_with_liquid(NO_EDGE, true);
+    pull_open(&mut d, &mut p, NO_EDGE);
+    let mut frames = Vec::new();
+    for _ in 0..40 {
+        p.now += 16_700_000;
+        let px = p.put_px;
+        sync_island(&mut d, &mut p, NO_EDGE);
+        frames.push(p.put_px - px);
+    }
+    assert!(p.pixel(20, 1200) != HOME && p.pixel(20, 20) != HOME, "poured");
+    assert!(frames[30..].iter().all(|&n| n == 0), "a filled pour writes nothing: {frames:?}");
+    // and while it grows, only what it grew by (and its colour's last change, a quarter in)
+    assert!(frames[12..30].iter().all(|&n| n < 200_000), "{frames:?}");
+}
+
+#[test]
+fn round4_the_pour_is_the_agents_own_ground_once_seen() {
+    // diag-agent MISSED (the biggest): the pour, the outline and the closing were drawn in the
+    // island's tone (a light grey) over a dark page. Once Display has seen the page, its ground
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let (mut d, mut p) = agent_in_front(NO_EDGE);
+    // the agent leaves; Home in front, the liquid back at rest beside the key
+    p.surface.fill(HOME);
+    for _ in 0..3 {
+        p.now += 16_700_000;
+        sync_titled(&mut d, &mut p, "Home", NO_EDGE);
+    }
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    for _ in 0..60 {
+        p.now += 16_700_000;
+        sync_titled(&mut d, &mut p, "Home", NO_EDGE);
+    }
+    assert_eq!(p.pixel(712, 595), 0xff00_0000, "the liquid at rest");
+    pull_open(&mut d, &mut p, NO_EDGE);
+    for _ in 0..16 {
+        p.now += 16_700_000;
+        sync_island(&mut d, &mut p, NO_EDGE);
+    }
+    assert_eq!(p.pixel(20, 1200), AGENT_PAGE, "the agent's screen pours out in its own ground");
+    // the closing too: the page in front, then left with its key
+    for _ in 0..3 {
+        p.now += 16_700_000;
+        sync_titled(&mut d, &mut p, "AGENT", NO_EDGE);
+    }
+    agent_page(&mut p);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    for _ in 0..30 {
+        p.now += 16_700_000;
+        sync_titled(&mut d, &mut p, "AGENT", NO_EDGE);
+    }
+    assert_eq!(p.pixel(TEXT_AT.0, TEXT_AT.1), AGENT_TEXT, "the page whole");
+    p.now += 16_700_000;
+    sync_titled(&mut d, &mut p, "Home", NO_EDGE);
+    p.surface.fill(HOME);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    let c = p.pixel(20, 1200);
+    assert!(c == AGENT_PAGE || c == HOME, "the closing in the page's ground, never a light grey: {c:08x}");
+}
+
+#[test]
+fn round4_the_first_pour_never_floods_the_screen_light() {
+    // the first time after a start Display has not seen the agent's page: the pour was the tone
+    // the agent tells, its island's light grey, a flood of it over Home and then a dark page
+    // crossfading in. Now it stays the liquid's black until the page fades in over it
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let (mut d, mut p) = home_with_liquid(NO_EDGE, true);
+    pull_open(&mut d, &mut p, NO_EDGE);
+    let luma = |c: u32| (((c >> 16) & 255) * 3 + ((c >> 8) & 255) * 6 + (c & 255)) / 10;
+    let mut covered = 0;
+    for k in 0..40 {
+        if k == 4 {
+            // the runtime brings the agent's page
+            agent_page(&mut p);
+            sync_titled(&mut d, &mut p, "AGENT", NO_EDGE);
+            show(&mut d, &mut p, Rect::new(0, 0, W, H));
+        }
+        p.now += 16_700_000;
+        sync_titled(&mut d, &mut p, if k >= 4 { "AGENT" } else { "Home" }, NO_EDGE);
+        for (x, y) in [(20u32, 1200u32), (360, 800), (600, 300)] {
+            let c = p.pixel(x, y);
+            if c != HOME {
+                covered += 1;
+                assert!(luma(c) <= luma(AGENT_PAGE) + 2, "pass {k}: {c:08x} at {x},{y}, lighter than the page and the liquid");
+            }
+        }
+    }
+    assert!(covered > 60, "poured: {covered}");
+    assert_eq!(p.pixel(20, 1200), AGENT_PAGE, "the page in the end");
+}
+
+#[test]
+fn round4_the_pages_ground_is_never_read_from_the_app_under_a_lip() {
+    // held from the bottom edge, the runtime puts Home's frame in the surface while the agent's
+    // title still stands: read then, Home's ground became the agent's, and the next pour came out
+    // in Home's colour (a light flood over a dark page, the flash this round takes away)
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let (mut d, mut p) = agent_in_front(NO_EDGE);
+    lip(&mut d, &mut p, LIP_HOLD, 0.0, false);
+    lip(&mut d, &mut p, LIP_HOLD, -0.3, false);
+    p.surface.fill(HOME);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    assert_eq!(p.pixel(600, 1200), AGENT_PAGE, "inside the outline at 0.7, the page's ground");
+    // let go, thrown up: it closes, and Home comes to the front
+    assert_eq!(lip(&mut d, &mut p, LIP_CLOSE, -3.0, true).op, OK);
+    for _ in 0..6 {
+        p.now += 16_700_000;
+        sync_titled(&mut d, &mut p, "AGENT", NO_EDGE);
+    }
+    for _ in 0..40 {
+        p.now += 16_700_000;
+        sync_titled(&mut d, &mut p, "Home", NO_EDGE);
+    }
+    assert_eq!(p.pixel(712, 595), 0xff00_0000, "the liquid at rest");
+    // opened again: it pours out in the page's own ground, not Home's
+    pull_open(&mut d, &mut p, NO_EDGE);
+    for _ in 0..16 {
+        p.now += 16_700_000;
+        sync_island(&mut d, &mut p, NO_EDGE);
+    }
+    assert_eq!(p.pixel(20, 1200), AGENT_PAGE, "poured in the agent's ground");
+}
+
+#[test]
+fn round4_with_the_beam_every_print_reaches_the_panel_in_one_frame() {
+    // agent-9: nothing was timed to the panel: prints at about 66.7 Hz, every touch report
+    // printing while held, a print straddling the beam (a seam between two states). With the scan
+    // line (Board::scan_line) a print waits until the beam is clear of its rows: each one reaches
+    // the panel whole, in one frame; and at most one a frame however fast the finger reports
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let (frames, seams, per_frame) = beam_run(LINES, 3.0, false);
+    assert!(frames > 60, "{frames} frames");
+    assert!(seams.is_empty(), "prints that reached the panel over two frames (frame, row, call): {:?}", &seams[..seams.len().min(8)]);
+    assert!(per_frame.iter().all(|&n| n <= 2), "prints a frame: {per_frame:?}");
+}
+
+/// The liquid at rest, held and drawn in at 250 reports a second, let go to pour and (`fade`) the
+/// agent's page faded in over it, on a panel of `lines` lines a frame whose writes cost `px_ns` a
+/// pixel, Display's passes as its timer brings them: the frames scanned, the seams (a print
+/// whose rows reached the panel over two frames: frame, row, call) and the prints each frame.
+fn beam_run(lines: u32, px_ns: f64, fade: bool) -> (usize, Vec<(usize, usize, u32)>, Vec<usize>) {
+    let (mut d, mut p) = home_with_liquid(EDGE, true);
+    p.with_panel(px_ns, HOME);
+    p.panel.as_mut().unwrap().lines = lines;
+    for _ in 0..20 {
+        p.now += 16_700_000;
+        sync_island(&mut d, &mut p, EDGE);
+    }
+    finger(&mut d, &mut p, 712, 595, true);
+    for k in 1..60 {
+        p.now += 4_000_000;
+        finger(&mut d, &mut p, 712 - k * 5, 595, true);
+    }
+    finger(&mut d, &mut p, 412, 595, false);
+    for k in 0..240 {
+        if fade && k == 40 {
+            // the runtime brings the agent's page: told in front, its frame handed over
+            p.now += 2_000_000;
+            sync_island(&mut d, &mut p, EDGE);
+            agent_page(&mut p);
+            sync_titled(&mut d, &mut p, "AGENT", EDGE);
+            show(&mut d, &mut p, Rect::new(0, 0, W, H));
+        }
+        // Display's own passes, as its timer would bring them
+        let ms = d.next_tick_ms(p.now, true).unwrap_or(16).max(1);
+        p.now += ms as u64 * 1_000_000;
+        p.gen += 1;
+        d.tick(&mut p);
+        p.at_call();
+    }
+    let frames = &p.panel.as_ref().unwrap().frames;
+    // the frame each row's print first reached the panel in: two neighbouring rows of one print
+    // reaching it in different frames is a seam (the print straddled the beam). (The band's rows
+    // and the liquid's, far apart, may go each when the beam is clear of them.)
+    let mut first = vec![(0u32, 0usize); H as usize];
+    let mut seams = Vec::new();
+    let mut per_frame = vec![0usize; frames.len()];
+    for k in 1..frames.len() {
+        let mut gens = std::collections::BTreeSet::new();
+        for y in 0..H as usize {
+            if frames[k][y] != frames[k - 1][y] {
+                first[y] = (frames[k][y], k);
+                gens.insert(frames[k][y]);
+            }
+        }
+        per_frame[k] = gens.len();
+        for y in 1..H as usize {
+            let (a, b) = (first[y - 1], first[y]);
+            if a.0 == b.0 && a.0 != 0 && a.1 != b.1 && (a.1 == k || b.1 == k) && frames[k][y] == frames[k][y - 1] {
+                seams.push((k, y, a.0));
+            }
+        }
+    }
+    (frames.len(), seams, per_frame)
+}
+
+#[test]
+fn round4_on_the_phones_panel_no_print_straddles_the_beam() {
+    // the Moto G Play's panel scans about 2900 lines a frame, 1300 of them blanking (process.rs
+    // `beam_line`), and the beam goes round from the blanking to row 0: a print begun near the
+    // blanking's end, or with the beam on its rows, was caught up by it (a seam between two
+    // states, worst with a writer quicker or slower than Display thought). Each print now starts
+    // only when the beam reaches its first row next far enough behind it, at the pace its rows
+    // take at the most, or has left its last
+    if !cfg!(band_over_app) {
+        return;
+    }
+    for lines in [LINES, 2900] {
+        for px in [1.0f64, 3.0, 8.0, 16.0] {
+            let (frames, seams, per_frame) = beam_run(lines, px, false);
+            assert!(frames > 60, "{frames} frames");
+            assert!(seams.is_empty(), "{lines} lines, {px} ns a pixel: prints over two frames (frame, row, call): {:?}", &seams[..seams.len().min(8)]);
+            assert!(per_frame.iter().all(|&n| n <= 2), "prints a frame: {per_frame:?}");
+        }
+        // the agent's page faded in over the pour (whole-screen prints of 3.5 to 9 ms): the one
+        // print that may straddle the beam is the page given back whole as the fade ends, under a
+        // liquid by then at under 1 % (a print that cannot wait: the composition left it)
+        for px in [1.0f64, 3.0, 8.0] {
+            let (_, seams, _) = beam_run(lines, px, true);
+            assert!(seams.len() <= 1, "{lines} lines, {px} ns a pixel, the fade: {:?}", &seams[..seams.len().min(8)]);
+        }
+    }
+}
+
+#[test]
+fn round4_a_lift_that_says_where_it_let_go_moves_there_first() {
+    // agent-11 (skeptic): a cable swipe of 494 pt read as its first step and 0 p/s: the lift's own
+    // place was dropped (panel() judged it where the finger was last sampled)
+    let (mut d, mut p) = phone(None);
+    p.now += 900_000_000;
+    assert_eq!(finger(&mut d, &mut p, 360, 1590, true), vec![(360, 1590, true)]);
+    p.now += 60_000_000;
+    assert_eq!(finger(&mut d, &mut p, 360, 1540, true), vec![(360, 1540, true)]);
+    // the controller's lift says where: a move there, then the lift there
+    p.lift_at = Some((360, 600));
+    p.now += 300_000_000;
+    let got = finger(&mut d, &mut p, 0, 0, false);
+    assert_eq!(got, vec![(360, 600, true), (360, 600, false)]);
+    // a lift that says nothing (0, 0) is judged where the finger was
+    p.lift_at = None;
+    p.now += 100_000_000;
+    finger(&mut d, &mut p, 200, 1500, true);
+    assert_eq!(finger(&mut d, &mut p, 0, 0, false), vec![(200, 1500, false)]);
+}
+
+/// The band over a ground, its status word: the minute, Wi-Fi, a battery at `pct`.
+fn band_over(ground: u32, minute: u32, pct: u32) -> (Display, Phone) {
+    let (mut d, mut p) = phone(None);
+    p.surface.fill(ground);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    let status = 1u32 << 31 | minute | 1 << 16 | 1 << 17 | pct << 18;
+    let mut m = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP);
+    m.put_text(b"Home");
+    m.data[24..28].copy_from_slice(&status.to_le_bytes());
+    p.now += 16_700_000;
+    call(&mut d, &mut p, m);
+    (d, p)
+}
+
+/// The box of pixels (x0, y0, x1, y1, exclusive) in x0..x1 of rows 0..72 that are not `ground`
+/// (by more than a faint edge's 24 of 255, as the reference was measured).
+fn ink_box(p: &Phone, x0: u32, x1: u32, ground: u32) -> (u32, u32, u32, u32) {
+    let mut b = (W, H, 0, 0);
+    for y in 0..72 {
+        for x in x0..x1 {
+            if !near(p.pixel(x, y), ground, 24) {
+                b = (b.0.min(x), b.1.min(y), b.2.max(x + 1), b.3.max(y + 1));
+            }
+        }
+    }
+    b
+}
+
+fn near(a: u32, b: u32, d: u32) -> bool {
+    (0..3).all(|k| (((a >> (8 * k)) & 255) as i32 - ((b >> (8 * k)) & 255) as i32).unsigned_abs() <= d)
+}
+
+#[test]
+fn round4_the_band_prints_the_time_wifi_and_battery_as_the_reference() {
+    // look-1 and look-5 (handoff/screens/home-search.png, measured there): the time '8:14' in
+    // tabular figures at 12 px, ink 49..98 x 23..40; Wi-Fi 572..603 x 20..43 (dots 0.72 of their
+    // pitch); the battery a pill 620..668 x 20..44 (corner 6) in the ink at 46 %, filled in the
+    // whole ink as far as the charge, a nub 4 x 8 at 670, and '91' in the ground in its middle
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let ground = 0xffe0_dfd8;
+    let ink = 0xff1f_1d1c;
+    let (_d, p) = band_over(ground, 8 * 60 + 14, 91);
+    assert_eq!(ink_box(&p, 0, 200, ground), (49, 23, 99, 41), "the time");
+    assert_eq!(ink_box(&p, 560, 610, ground), (572, 20, 604, 44), "Wi-Fi");
+    assert_eq!(ink_box(&p, 610, W, ground), (620, 20, 674, 44), "the battery and its nub");
+    assert!(near(p.pixel(624, 32), ink, 2), "filled: {:08x}", p.pixel(624, 32));
+    let soft = 0xff00_0000 | (0..3).fold(0, |a, k| {
+        let (g, i) = (((ground >> (8 * k)) & 255) as f32, ((ink >> (8 * k)) & 255) as f32);
+        a | (((g + (i - g) * 0.46) as u32) << (8 * k))
+    });
+    assert!(near(p.pixel(672, 32), soft, 3), "the nub at 46 %: {:08x} {soft:08x}", p.pixel(672, 32));
+    // the number in the ground over the fill, about 631..657 (reference 631.2..656.8)
+    let number = ink_box_of(&p, |c| near(c, ground, 60));
+    assert!(number.0 >= 629 && number.2 <= 660 && number.1 >= 22 && number.3 <= 42, "the number: {number:?}");
+    // half full: the right half the body's 46 % only
+    let (_d, p) = band_over(ground, 8 * 60 + 14, 50);
+    assert!(near(p.pixel(662, 32), soft, 3), "past the charge, the body only: {:08x} {soft:08x}", p.pixel(662, 32));
+    assert!(near(p.pixel(622, 32), ink, 2));
+    // over a dark ground the print is light, and the number dark
+    let (_d, p) = band_over(0xff14_121a, 17 * 60 + 19, 91);
+    assert!(near(p.pixel(624, 32), ui::LIGHT_INK, 2), "{:08x}", p.pixel(624, 32));
+    assert_eq!(ink_box(&p, 610, W, 0xff14_121a).0, 620);
+}
+
+/// The box of pixels inside the battery's body (clear of its round corners) that `f` picks.
+fn ink_box_of(p: &Phone, f: impl Fn(u32) -> bool) -> (u32, u32, u32, u32) {
+    let mut b = (W, H, 0, 0);
+    for y in 22..42 {
+        for x in 623..665 {
+            if f(p.pixel(x, y)) {
+                b = (b.0.min(x), b.1.min(y), b.2.max(x + 1), b.3.max(y + 1));
+            }
+        }
+    }
+    b
+}
+
+#[test]
+fn round4_the_time_in_tabular_figures() {
+    // look-5: tabular figures, the same advance for every figure (the '1' with its foot, not the
+    // narrow proportional one at the left of a 16 px slot)
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let ground = 0xffe0_dfd8;
+    let (_d, a) = band_over(ground, 11 * 60 + 11, 91);
+    let (_d, b) = band_over(ground, 18 * 60 + 18, 91);
+    // '11:11' and '18:18' take the same width
+    assert_eq!(ink_box(&a, 0, 200, ground).2.abs_diff(ink_box(&b, 0, 200, ground).2) <= 2, true, "{:?} {:?}", ink_box(&a, 0, 200, ground), ink_box(&b, 0, 200, ground));
+    // the '1' has its foot: ink across most of its cell on its last rows
+    let foot = (48..62).filter(|&x| a.pixel(x, 39) != ground).count();
+    assert!(foot >= 8, "the foot of the '1': {foot} px");
+}
+
+#[test]
+fn round4_both_ways_print_the_same() {
+    // a board that lets Display read the surface composes each row in Display's own memory; one
+    // that does not copies it into scanout and paints there: the same pixels either way
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let run = |cached: bool| {
+        let mut shots = Vec::new();
+        let (mut d, mut p) = home_with_liquid(EDGE, cached);
+        shots.push(p.screen[..PIXELS].to_vec());
+        pull_open(&mut d, &mut p, EDGE);
+        for k in 0..30 {
+            p.now += 16_700_000;
+            sync_island(&mut d, &mut p, EDGE);
+            if k % 6 == 0 {
+                shots.push(p.screen[..PIXELS].to_vec());
+            }
+        }
+        let (mut d, mut p) = agent_in_front(EDGE);
+        p.cached = cached;
+        for x in [0.0f32, -0.03, -0.3] {
+            lip(&mut d, &mut p, LIP_HOLD, x, false);
+            shots.push(p.screen[..PIXELS].to_vec());
+        }
+        p.surface.fill(HOME);
+        show(&mut d, &mut p, Rect::new(0, 0, W, H));
+        shots.push(p.screen[..PIXELS].to_vec());
+        shots
+    };
+    let (a, b) = (run(true), run(false));
+    for (k, (a, b)) in a.iter().zip(b.iter()).enumerate() {
+        let off: Vec<usize> = (0..a.len()).filter(|&i| !near(a[i], b[i], 2)).collect();
+        if let (Some(&f), Some(&l)) = (off.first(), off.last()) {
+            eprintln!("shot {k}: {} differ, first {},{} {:08x}/{:08x} last {},{} {:08x}/{:08x}", off.len(), f % 720, f / 720, a[f], b[f], l % 720, l / 720, a[l], b[l]);
+        }
+        assert!(off.len() < 200, "shot {k}: {} pixels differ between the two ways", off.len());
+    }
+}
+
+#[test]
+#[ignore]
+fn round4_timings_on_this_mac() {
+    // what the overlay prints cost on this Mac (the phone is about 6-9 times slower): run with
+    // `--ignored round4_timings --nocapture`
+    use std::time::Instant;
+    let time = |name: &str, n: u32, mut f: Box<dyn FnMut()>| {
+        let t = Instant::now();
+        for _ in 0..n {
+            f();
+        }
+        eprintln!("{name}: {:.1} us a call", t.elapsed().as_secs_f64() * 1e6 / n as f64);
+    };
+    // the liquid at rest and the edge (both every frame)
+    let (mut d, mut p) = home_with_liquid(EDGE, true);
+    time("rest + edge, a frame", 200, Box::new(move || {
+        p.now += 16_700_000;
+        sync_island(&mut d, &mut p, EDGE);
+    }));
+    let (mut d, mut p) = home_with_liquid(NO_EDGE, true);
+    time("rest, no edge, a frame", 200, Box::new(move || {
+        p.now += 16_700_000;
+        sync_island(&mut d, &mut p, NO_EDGE);
+    }));
+    let (mut d, mut p) = phone(None);
+    time("a SYNC with nothing over the app", 200, Box::new(move || {
+        p.now += 16_700_000;
+        sync(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "Home");
+    }));
+    // the band alone, after a frame of Home's that reached it
+    let (mut d, mut p) = home_with_liquid(NO_EDGE, true);
+    time("Home's full frame + the band and the liquid it left", 100, Box::new(move || {
+        p.now += 16_700_000;
+        show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    }));
+    // the outline held at 0.7 (whole, one colour) and at 0.95 (the page seen through it)
+    for x in [-0.3f32, -0.05] {
+        let (mut d, mut p) = agent_in_front(EDGE);
+        lip(&mut d, &mut p, LIP_HOLD, 0.0, false);
+        let mut k = 0;
+        time(&format!("the outline at {:.2}, moved", 1.0 + x), 100, Box::new(move || {
+            k += 1;
+            lip(&mut d, &mut p, LIP_HOLD, x + if k % 2 == 0 { 0.004 } else { 0.0 }, false);
+        }));
+    }
+    // a pour, frame by frame
+    let (mut d, mut p) = home_with_liquid(EDGE, true);
+    pull_open(&mut d, &mut p, EDGE);
+    let t = Instant::now();
+    let mut most = 0.0f64;
+    for _ in 0..30 {
+        p.now += 16_700_000;
+        let f = Instant::now();
+        sync_island(&mut d, &mut p, EDGE);
+        most = most.max(f.elapsed().as_secs_f64() * 1e6);
+    }
+    eprintln!("the pour: {:.1} us a frame, the most {most:.1}", t.elapsed().as_secs_f64() * 1e6 / 30.0);
+    // the same with the beam read and every print's rows costed against it (beam_ready), Display's
+    // own timer bringing its passes
+    let (mut d, mut p) = home_with_liquid(EDGE, true);
+    p.with_panel(0.0, HOME);
+    p.panel.as_mut().unwrap().lines = 2900;
+    pull_open(&mut d, &mut p, EDGE);
+    let t = Instant::now();
+    let mut most = 0.0f64;
+    let start = p.now;
+    let mut passes = 0;
+    while p.now < start + 500_000_000 {
+        let ms = d.next_tick_ms(p.now, true).unwrap_or(16).max(1);
+        p.now += ms as u64 * 1_000_000;
+        let f = Instant::now();
+        d.tick(&mut p);
+        most = most.max(f.elapsed().as_secs_f64() * 1e6);
+        passes += 1;
+    }
+    eprintln!("the pour with the beam: {passes} passes in 0.5 s, {:.1} us a pass, the most {most:.1}", t.elapsed().as_secs_f64() * 1e6 / passes as f64);
 }

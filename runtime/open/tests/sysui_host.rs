@@ -122,9 +122,15 @@ fn reboot(v: &Model, now: u64) -> Pass {
 
 #[test]
 fn band_rows() {
-    assert_eq!(app_rows(0, 1600, false), Some((BAND_H, 1600)));
-    assert_eq!(app_rows(0, BAND_H, false), None);
-    assert_eq!(app_rows(10, 20, false), None);
+    if cfg!(band_over_app) {
+        // the handset: the app's top rows are shown, the band printed over them
+        assert_eq!(app_rows(0, 1600, false), Some((0, 1600)));
+        assert_eq!(app_rows(10, 20, false), Some((10, 20)));
+    } else {
+        assert_eq!(app_rows(0, 1600, false), Some((BAND_H, 1600)));
+        assert_eq!(app_rows(0, BAND_H, false), None);
+        assert_eq!(app_rows(10, 20, false), None);
+    }
     assert_eq!(app_rows(100, 200, false), Some((100, 200)));
     assert_eq!(app_rows(100, 200, true), None);
     assert_eq!(app_rows(0, 1600, true), None);

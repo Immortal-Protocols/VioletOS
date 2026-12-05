@@ -230,7 +230,8 @@ pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str
         ("set", Some("relay" | "stun")) => SYSTEM | USB,
         ("set", _) => FRONT | SYSTEM | USB,
         // Power off (power.rs): from the app on screen, never past the lock screen.
-        ("power", Some("off")) => FRONT | NOT_LOCKED,
+        ("power", Some("off" | "sheet")) => FRONT | NOT_LOCKED,
+        ("location", _) => FRONT | NOT_LOCKED | NOT_COVERED,
         // The governor, the raw power hardware and suspend to RAM (powerctl.rs): the cable or a system app.
         ("power", Some("dvfs" | "hw" | "spm" | "watch" | "suspend" | "spm-firmware" | "spm-start" | "spm-park" | "spm-mcdi")) => SYSTEM | USB,
         // Anyone may ask whether a passcode is set; only Settings in front changes it.
@@ -253,4 +254,3 @@ pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str
     let who = (c.front as u8) * FRONT | (c.system as u8) * SYSTEM | (c.opener as u8) * OPENER | (c.usb as u8) * USB | (c.home as u8) * HOME;
     if rule & who != 0 { Ok(()) } else { Err("error not allowed\n") }
 }
-

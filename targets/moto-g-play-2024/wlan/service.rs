@@ -22,6 +22,7 @@ extern "C" {
     fn fg_driver_available() -> i32;
     fn fg_driver_start() -> i32;
     fn fg_driver_poll();
+    fn fg_location_query(owner: u32, out: *mut u8) -> i32;
     fn fg_driver_rx_ready() -> i32;
     fn fg_driver_scan_started() -> i32;
     fn fg_driver_scan(start: i32) -> i32;
@@ -463,6 +464,14 @@ impl Radio {
         }
         if m.op == EXECUTE && self.waiting { return Message::error(OFFLINE); }
         match (m.op, m.key) {
+            (GET, LOCATION_FIX) => {
+                let mut fix = Message::result(0);
+                match unsafe { fg_location_query(m.value, fix.data.as_mut_ptr()) } {
+                    1 => { fix.value = 1; fix },
+                    0 => fix,
+                    _ => Message::error(OFFLINE),
+                }
+            }
             (GET, RADIO) => {
                 let mut r = Message::result((self.available && self.enabled) as u32);
                 let label: &[u8] = match self.job.as_ref().map(|job| &job.op) {

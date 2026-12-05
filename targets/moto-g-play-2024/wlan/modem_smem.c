@@ -202,6 +202,13 @@ static int advertise(volatile uint32_t *ctrl, struct Item tx, unsigned id)
     return send_frame(ctrl, tx, QRTR_CHANNEL << 16 | GLINK_INTENT, 1, intent, 2);
 }
 
+#include "qmi_location.h"
+
+int fg_location_query(unsigned owner, uint8_t *out)
+{
+    return loc_query(owner, out, read_counter(), read_cntfrq());
+}
+
 static unsigned wlan_notifier_port;
 
 static unsigned wlfw_service_port;
@@ -237,6 +244,10 @@ static void qrtr_server(struct Item rx, unsigned start, unsigned bytes,
     log_value("modem: QRTR service ", service);
     if (service == 0x42 && peek(rx, start + 8) == 0xb401 && !peek(rx, start + 12))
         wlan_notifier_port = peek(rx, start + 16);
+    if (service == LOC_SERVICE && !peek(rx, start + 12)) {
+        unsigned port = peek(rx, start + 16);
+        if (loc.port != port) loc = (struct LocState){.port = port};
+    }
     if (service == WLFW_SERVICE && !peek(rx, start + 12)) {
         wlfw_service_port = peek(rx, start + 16);
         log_value("modem: WLFW instance ", peek(rx, start + 8));
@@ -1456,7 +1467,7 @@ static int rfs_request(unsigned credit, struct Item rx, unsigned start, unsigned
         dst = peek(rx,start+12)>>16;
         header = 16+(first>>24);
     } else return 0;
-    if (type!=1 || node != 0 || (dst!=14 && dst!=52 && dst!=4096 && dst!=4097 && dst!=PDR_CLIENT && dst!=PD_MAPPER_PORT && dst!=WLFW_CLIENT && dst!=WLFW_DAEMON) || header&3 || header>frame_bytes ||
+    if (type!=1 || node != 0 || (dst!=14 && dst!=52 && dst!=4096 && dst!=4097 && dst!=PDR_CLIENT && dst!=PD_MAPPER_PORT && dst!=WLFW_CLIENT && dst!=WLFW_DAEMON && dst!=LOC_CLIENT) || header&3 || header>frame_bytes ||
         body>frame_bytes-header || body>QRTR_INTENT_BYTES || body<2) return 0;
     uint8_t request[QRTR_INTENT_BYTES], response[80];
     for (unsigned i=0;i<body;i++) request[i]=peek(rx,start+header+(i&~3u))>>(8*(i%4));
@@ -1465,6 +1476,10 @@ static int rfs_request(unsigned credit, struct Item rx, unsigned start, unsigned
         int sent = qrtr_send(ctrl, tx, intents, 7, dst, src,
                              (const uint8_t *)resume, sizeof(resume));
         log_value("modem: QRTR resume TX sent ", sent);
+    }
+    if (dst == LOC_CLIENT) {
+        if (src == loc.port) loc_receive(request, body, read_counter());
+        return 1;
     }
     if (dst == WLFW_CLIENT || dst == WLFW_DAEMON) {
         if (src == wlfw_service_port) wlfw_receive(request, body, log_value);
@@ -1615,6 +1630,13 @@ static enum FgTransportOutcome discover_once(void (*log_value)(const char *, uns
     if (!discovery.said_hello) {
         discovery.said_hello=qrtr_send(ctrl,tx,&discovery.intents,QRTR_HELLO,ns,ns,(const uint8_t *)hello,sizeof(hello));
         if (discovery.said_hello) log_value("modem: QRTR hello sent ",1);
+    }
+    if (loc.port && (loc.owner || loc.active || loc.waiting)) {
+        uint8_t packet[32];
+        unsigned long now = read_counter();
+        unsigned n = loc_request(packet, now);
+        if (n && qrtr_send(ctrl, tx, &discovery.intents, 1, LOC_CLIENT, loc.port, packet, n))
+            loc_sent(packet, now, read_cntfrq());
     }
     if (wlfw_service_port) {
         static int attempted;

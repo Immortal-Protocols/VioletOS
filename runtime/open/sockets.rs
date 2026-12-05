@@ -78,7 +78,7 @@ fn live_addresses(apps: &[Option<super::App>]) -> names::Live {
     }
     // Only the resolver's own addresses matter to it.
     live.addresses.retain(|&ip| names::is_stand_in(ip));
-    live.addresses.sort_unstable();
+    super::sort::small(&mut live.addresses);
     live.addresses.dedup();
     live
 }

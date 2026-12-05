@@ -1,46 +1,54 @@
 //! Drawing Settings › Wi-Fi. Everything comes from `View`, so a preview can be
 //! drawn without the devices.
-use std::f32::consts::PI;
-
+use violet::faceplate::{
+    self as fp,
+    parts::{self, Row, Tone, Trail, FULL},
+    tokens::{layout, size, space},
+    Typography,
+};
 use violet::wifi::{Network, Security};
-use violet::{mix, rgb, Canvas, Color, Fonts, Rect, H, W};
+use violet::{Canvas, Fonts, Rect};
 
+use super::faceplate::{self as fpage, Lamp};
 use violet::keyboard::{self, Keyboard};
 
-// Swiss Editorial Light palette
-const BACKGROUND: Color = rgb(246, 245, 241);
-const PANEL: Color = rgb(255, 255, 255);
-const CARD_BORDER: Color = rgb(231, 229, 222);
-const INK: Color = rgb(21, 21, 20);
-const MUTED: Color = rgb(109, 107, 100);
-const ACCENT: Color = rgb(43, 80, 216);
-const GREEN: Color = rgb(31, 122, 76);
-pub const ALERT: Color = rgb(200, 56, 56);
-const ROW_PRESSED: Color = rgb(234, 232, 225);
-
-fn swiss_slab(c: &mut Canvas, r: Rect, radius: f32, bg: Color) {
-    c.round_rect(r, radius, CARD_BORDER);
-    c.round_rect(r.inset(1), (radius - 1.0).max(1.0), bg);
+/// Logical pixels to the panel's.
+fn px(v: f32) -> i32 {
+    (v * fp::SCALE).round() as i32
 }
 
-// The list page.
-pub const CARD: Rect = Rect::new(40, 220, W as i32 - 40, 360);
-pub const LIST_TOP: i32 = 440;
+/// Where a page's parts begin: under the name of the page, as on every Settings page.
+fn window_top() -> f32 {
+    parts::title_top(true) + fp::t().readout_md.line + layout::STACK_MD
+}
+
+/// The list page: the Wi-Fi row (its state), "Networks" over the list, which scrolls in a
+/// window cut round, and Scan again under it.
+pub const LIST_TOP: i32 = 516;
 pub const LIST_BOTTOM: i32 = 1410;
-pub const ROW_H: i32 = 128;
-pub const SCAN: Rect = Rect::new(60, 1440, W as i32 - 60, 1550);
-// The password page.
-pub const FIELD: Rect = Rect::new(40, 280, W as i32 - 40, 390);
-pub const SHOW: Rect = Rect::new(W as i32 - 170, 296, W as i32 - 56, 374);
-pub const CONNECT: Rect = Rect::new(40, 480, W as i32 - 40, 590);
-// The details page.
-pub const DISCONNECT: Rect = Rect::new(40, 795, W as i32 - 40, 905);
-pub const EDIT: Rect = Rect::new(40, 1075, W as i32 - 40, 1185);
-pub const FORGET: Rect = Rect::new(40, 935, W as i32 - 40, 1045);
-// The Enterprise page: one row per field, the Connect button, the keyboard below.
-pub const FORM_TOP: i32 = 214;
+/// A row of the list, in the panel's pixels: a row of the look.
+pub fn row_h() -> i32 {
+    px(fp::look().row)
+}
+pub fn scan_rect(count: usize) -> Rect {
+    let y = (LIST_TOP + count.max(1) as i32 * row_h()).min(LIST_BOTTOM) + px(layout::STACK_LG);
+    Rect::new(px(layout::MARGIN), y, px(layout::MARGIN + FULL), y + row_h())
+}
+// The password page: the field, the line under it (its own part), Show, and Connect, 2 apart
+// as the parts of a sheet are.
+pub const FIELD: Rect = Rect::new(24, 356, 696, 452);
+pub const SHOW: Rect = Rect::new(24, 524, 696, 620);
+pub fn connect_rect() -> Rect {
+    Rect::new(24, 624, 696, 624 + px(fp::look().key))
+}
+// The Enterprise page: one box per field, the line under them, the Connect key, the keyboard
+// below.
+pub const FORM_TOP: i32 = 308;
 pub const FORM_ROW: i32 = 112;
-pub const FORM_CONNECT: Rect = Rect::new(40, 920, W as i32 - 40, 1020);
+pub fn form_connect() -> Rect {
+    let y = FORM_TOP + FIELDS.len() as i32 * FORM_ROW + px(layout::STACK_SM) + px(2.0 * parts::caption_style().line) + px(layout::STACK_MD);
+    Rect::new(24, y, 696, y + px(fp::look().key))
+}
 
 /// A row of the Enterprise page.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -59,13 +67,12 @@ pub const FIELDS: [Field; 5] = [Field::Method, Field::Identity, Field::Secret, F
 
 pub fn field_rect(i: usize) -> Rect {
     let y = FORM_TOP + i as i32 * FORM_ROW;
-    Rect::new(40, y, W as i32 - 40, y + FORM_ROW - 14)
+    Rect::new(24, y, 696, y + FORM_ROW - px(layout::SEAM))
 }
 
 /// What the Enterprise page holds while it is filled in.
 #[derive(Clone, Debug, Default)]
 pub struct Form {
-    pub save_only: bool,
     /// EAP-TLS instead of PEAP.
     pub tls: bool,
     pub identity: String,
@@ -96,20 +103,17 @@ impl Form {
 
 pub enum Page {
     List,
-    Password { net: Network, text: String, show: bool, save_only: bool, error: Option<String> },
+    Password { net: Network, text: String, show: bool, error: Option<String> },
     Enterprise { net: Network, form: Form, error: Option<String> },
     Details { net: Network },
 }
 
 /// Something under the finger, drawn pressed.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Hit {
     Home,
     Scan,
     Row(usize),
-    Inspect(usize),
-    Edit,
-    ConnectSaved,
     Show,
     Connect,
     Disconnect,
@@ -131,366 +135,348 @@ pub struct View<'a> {
     pub saved: Vec<&'a [u8]>,
     /// A line for the status card: the last result or problem.
     pub message: Option<&'a str>,
-    pub detail_failure: Option<u32>,
     pub scroll: i32,
     pub pressed: Option<Hit>,
+    /// How far each key that was touched has gone down (the spring `press`).
+    pub presses: &'a parts::Presses,
     pub keyboard: &'a Keyboard,
-    /// Animation phase for the spinner, 0..1.
-    pub phase: f32,
 }
 
 impl View<'_> {
     fn is_saved(&self, ssid: &[u8]) -> bool {
         self.saved.contains(&ssid)
     }
+
+    /// How far a key stands down now, held or not: down under the finger and back after it
+    /// on the spring `press`, not in one frame.
+    fn travel(&self, key: Hit) -> f32 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        key.hash(&mut h);
+        self.presses.travel(h.finish(), self.pressed == Some(key))
+    }
 }
 
-const SECTION_GAP: i32 = 48;
-
-pub fn row_rect(nets: &[Network], i: usize, scroll: i32) -> Rect {
-    let gap = if nets[0].id != 0 && nets[i].id == 0 { SECTION_GAP } else { 0 };
-    let y = LIST_TOP + i as i32 * ROW_H + gap - scroll;
-    Rect::new(40, y, W as i32 - 40, y + ROW_H - 12)
+pub fn row_rect(i: usize, scroll: i32) -> Rect {
+    let y = LIST_TOP + i as i32 * row_h() - scroll;
+    Rect::new(px(layout::MARGIN), y, px(layout::MARGIN + FULL), y + row_h())
 }
 
-pub fn max_scroll(nets: &[Network]) -> i32 {
-    if nets.is_empty() { return 0; }
-    (row_rect(nets, nets.len() - 1, 0).y1 + 12 - LIST_BOTTOM).max(0)
+pub fn max_scroll(rows: usize) -> i32 {
+    (rows as i32 * row_h() - (LIST_BOTTOM - LIST_TOP)).max(0)
 }
+
+/// The details page: the rows Disconnect and Forget network, in a list under the facts.
+fn detail_rows(here: bool, saved: bool) -> Vec<(Row, Hit)> {
+    let mut rows = Vec::new();
+    if here {
+        rows.push((Row::new("Disconnect").icon("close"), Hit::Disconnect));
+    }
+    if saved {
+        rows.push((Row::new("Forget network").icon("trash"), Hit::Forget));
+    }
+    rows
+}
+
+fn facts_top() -> f32 {
+    window_top()
+}
+
+fn actions_top(f: &Typography) -> f32 {
+    facts_top() + 4.0 * Row::new("Status").height(f, FULL) + layout::STACK_LG
+}
+
+/// Where Disconnect and Forget network stand, in the panel's pixels.
+pub fn detail_rects(here: bool, saved: bool) -> (Option<Rect>, Option<Rect>) {
+    let rows = detail_rows(here, saved);
+    let top = TYPE.with(|f| actions_top(f));
+    let h = fp::look().row;
+    let at = |hit: Hit| rows.iter().position(|(_, h2)| *h2 == hit).map(|i| Rect::new(px(layout::MARGIN), px(top + i as f32 * h), px(layout::MARGIN + FULL), px(top + (i + 1) as f32 * h)));
+    (at(Hit::Disconnect), at(Hit::Forget))
+}
+
+thread_local! { static TYPE: Typography = Typography::load(); }
 
 pub fn draw(c: &mut Canvas, f: &Fonts, v: &View) {
-    c.fill(c.bounds(), BACKGROUND);
-    match v.page {
-        Page::List => list(c, f, v),
-        Page::Password { net, text, show, save_only, error } => password(c, f, v, net, text, *show, *save_only, error.as_deref()),
-        Page::Enterprise { net, form, error } => enterprise(c, f, v, net, form, error.as_deref()),
-        Page::Details { net } => details(c, f, v, net),
-    }
+    parts::ground(c);
+    TYPE.with(|t| match v.page {
+        Page::List => list(c, t, v),
+        Page::Password { net, text, show, error } => password(c, t, f, v, net, text, *show, error.as_deref()),
+        Page::Enterprise { net, form, error } => enterprise(c, t, f, v, net, form, error.as_deref()),
+        Page::Details { net } => details(c, t, v, net),
+    });
 }
 
-fn back(c: &mut Canvas, f: &Fonts, v: &View, label: &str) {
-    let ink = if v.pressed == Some(Hit::Home) { ACCENT } else { INK };
-    let clean = label.replace('‹', "<");
-    f.bold(24.0).draw(c, &clean, 34, 130, ink);
-    let badge = "VIOLET OS";
-    let bw = f.bold(18.0).width(badge);
-    f.bold(18.0).draw(c, badge, W as i32 - 34 - bw, 128, MUTED);
+fn head(c: &mut Canvas, f: &Typography, v: &View, title: &str) {
+    parts::back_moving(c, v.pressed == Some(Hit::Home), v.travel(Hit::Home));
+    parts::title(c, f, &f.fit(fp::t().readout_md, title, FULL - layout::INSET), true);
 }
 
-/// Wi-Fi arcs around a dot at (cx, cy); `bars` of three are lit.
-pub fn signal(c: &mut Canvas, cx: f32, cy: f32, scale: f32, bars: u32, on: Color, off: Color) {
-    c.circle(cx, cy, 5.0 * scale, if bars > 0 { on } else { off });
-    for (k, r) in [16.0, 28.0, 40.0].iter().enumerate() {
-        let ink = if bars as usize > k + 1 { on } else { off };
-        c.arc(cx, cy, r * scale, 6.0 * scale, PI / 4.0, 3.0 * PI / 4.0, ink);
-    }
+/// A row's value at the left of its lamp (the row has no value of its own then).
+fn value_by_lamp(c: &mut Canvas, f: &Typography, top: f32, h: f32, value: &str) {
+    let right = layout::MARGIN + FULL - layout::PAD_LG - size::LAMP_MD - space::S12;
+    f.label_end(c, fp::t().label, value, right, top + (h - fp::t().label.line) / 2.0, fp::b().ink_2);
 }
 
-fn lock(c: &mut Canvas, cx: f32, cy: f32, ink: Color, bg: Color) {
-    c.ring(cx, cy - 8.0, 8.0, 4.0, ink);
-    c.round_rect(Rect::new(cx as i32 - 11, cy as i32 - 6, cx as i32 + 11, cy as i32 + 12), 3.0, ink);
-    c.circle(cx, cy + 3.0, 2.5, bg);
-}
-
-/// Eight dots around a circle, the brightest one going round.
-fn spinner(c: &mut Canvas, cx: f32, cy: f32, r: f32, phase: f32, ink: Color) {
-    let lead = (phase * 8.0) as i32;
-    for k in 0..8 {
-        let a = -(k as f32) * PI / 4.0;
-        let age = (lead - k).rem_euclid(8) as f32;
-        c.circle(cx + a.cos() * r, cy - a.sin() * r, r * 0.2, mix(ink, PANEL, age / 9.0));
-    }
-}
-
-fn check(c: &mut Canvas, cx: f32, cy: f32, ink: Color) {
-    c.line(cx - 14.0, cy, cx - 4.0, cy + 10.0, 6.0, ink);
-    c.line(cx - 4.0, cy + 10.0, cx + 16.0, cy - 12.0, 6.0, ink);
-}
-
-/// A failed switch keeps its request pending while Radio restores the previous connection.
-pub(super) fn status_card(v: &View, joining: Option<&Network>) -> (String, String, bool) {
-    if v.state.link == "reconnecting" && !matches!(v.busy, Some("scanning" | "leaving")) {
-        ("Reconnecting…".to_string(), String::new(), false)
-    } else if let Some(n) = joining {
-        ("Connecting…".to_string(), n.name(), true)
-    } else if v.busy == Some("joining") {
-        ("Connecting…".to_string(), "Saved network".to_string(), true)
-    } else if v.busy == Some("scanning") {
-        ("Scanning…".to_string(), v.connected_name.clone(), v.state.connected != 0)
+fn list(c: &mut Canvas, f: &Typography, v: &View) {
+    head(c, f, v, "Wi-Fi");
+    let x = layout::MARGIN;
+    let status = if let Some(message) = v.message {
+        message
     } else if v.busy == Some("leaving") {
-        ("Disconnecting…".to_string(), v.connected_name.clone(), true)
-    } else if v.state.link == "unavailable" {
-        ("Wi-Fi unavailable".to_string(), String::new(), false)
-    } else if v.state.link == "off" {
-        ("Wi-Fi off".to_string(), String::new(), false)
+        "Disconnecting\u{2026}"
+    } else if v.joining.is_some() {
+        "Connecting\u{2026}"
     } else if v.hosting {
-        ("Phone Internet is on".to_string(), "Choose a network to use Wi-Fi instead".to_string(), true)
+        "Phone internet"
     } else if v.state.connected != 0 {
-        let n = if v.connected_name.is_empty() { "Online".to_string() } else { v.connected_name.clone() };
-        ("Connected".to_string(), v.message.map_or(n, String::from), true)
+        if v.connected_name.is_empty() { "Connected" } else { &v.connected_name }
     } else {
-        ("Not connected".to_string(), v.message.unwrap_or("Choose a network below").to_string(), false)
-    }
-}
-
-fn list(c: &mut Canvas, f: &Fonts, v: &View) {
-    let (name, sub) = (f.medium(34.0), f.regular(25.0));
-    // The rows first; the header and footer are drawn over whatever scrolled past.
-    for (i, n) in v.nets.iter().enumerate() {
-        let r = row_rect(v.nets, i, v.scroll);
-        if n.id == 0 && i > 0 && v.nets[i - 1].id != 0 && (LIST_TOP..LIST_BOTTOM).contains(&(r.y0 - SECTION_GAP)) {
-            f.medium(23.0).draw(c, "SAVED NETWORKS", 48, r.y0 - 15, MUTED);
-        }
-        if r.y1 < LIST_TOP || r.y0 > LIST_BOTTOM {
-            continue;
-        }
-        let pressed = v.pressed == Some(Hit::Row(i));
-        let bg = if pressed { ROW_PRESSED } else { PANEL };
-        swiss_slab(c, r, 22.0, bg);
-        let here = v.state.is_joined(n);
-        let joining = v.joining == Some(n.id) && v.state.link != "reconnecting";
-        let supported = n.security != Security::Other;
-        signal(c, 96.0, (r.y0 + 70) as f32, 0.9, if n.id == 0 { 0 } else { n.bars() }, if here { ACCENT } else if supported && n.id != 0 { INK } else { MUTED }, mix(MUTED, bg, 0.5));
-        if n.security != Security::Open {
-            lock(c, 120.0, (r.y0 + 80) as f32, if supported { INK } else { MUTED }, bg);
-        }
-        let x = 160;
-        name.draw(c, &name.fit(&n.name(), r.x1 - x - 90), x, r.y0 + 54, if supported { INK } else { MUTED });
-        let mut parts: Vec<&str> = Vec::new();
-        let state = if here {
-            "Connected"
-        } else if joining {
-            "Connecting…"
-        } else if n.id == 0 {
-            "Out of range"
-        } else if v.is_saved(&n.ssid) {
-            "Saved"
-        } else {
-            ""
-        };
-        if !state.is_empty() {
-            parts.push(state);
-        }
-        parts.push(n.security.label());
-        if !n.band().is_empty() {
-            parts.push(n.band());
-        }
-        sub.draw(c, &parts.join(" · "), x, r.y0 + 94, if here { ACCENT } else { MUTED });
-        let (cx, cy) = ((r.x1 - 50) as f32, (r.y0 + r.height() / 2) as f32);
-        if joining {
-            spinner(c, cx, cy, 18.0, v.phase, ACCENT);
-        } else if here {
-            check(c, cx, cy, ACCENT);
-        } else if v.is_saved(&n.ssid) {
-            c.circle(cx, cy, 17.0, INK);
-            c.circle(cx, cy, 14.5, bg);
-            f.bold(23.0).centered(c, "i", cx as i32 - 18, cx as i32 + 18, cy as i32 + 8, INK);
-        } else if supported {
-            c.line(cx - 6.0, cy - 14.0, cx + 6.0, cy, 4.0, MUTED);
-            c.line(cx + 6.0, cy, cx - 6.0, cy + 14.0, 4.0, MUTED);
-        }
-    }
+        "Not connected"
+    };
+    // the state of Wi-Fi: a lamp and a word (Wi-Fi has no switch: the radio stays on)
+    let lamp = if v.joining.is_some() || v.busy == Some("leaving") {
+        Lamp::Busy
+    } else if v.state.connected != 0 || v.hosting {
+        Lamp::On
+    } else {
+        Lamp::None
+    };
+    let top = window_top();
+    let tops = parts::list(c, f, x, top, FULL, &[Row::new("Wi-Fi").caption(status)], None);
+    fpage::row_lamp(c, x, FULL, tops[0], tops[1] - tops[0], lamp);
+    parts::note(c, f, "Networks", x, LIST_TOP as f32 / fp::SCALE - parts::caption_style().line - layout::STACK_SM, FULL);
+    let (list_top, list_bottom) = (LIST_TOP as f32 / fp::SCALE, LIST_BOTTOM as f32 / fp::SCALE);
     if v.nets.is_empty() {
-        let text = if v.busy == Some("scanning") { "Looking for networks…" } else { "No networks found" };
-        f.medium(30.0).centered(c, text, 0, W as i32, LIST_TOP + 120, MUTED);
-    }
-    c.fill(Rect::new(0, 0, W as i32, LIST_TOP - 6), BACKGROUND);
-    c.fill(Rect::new(0, LIST_BOTTOM + 6, W as i32, H as i32), BACKGROUND);
-    back(c, f, v, "‹ Settings");
-    f.regular(48.0).draw(c, "Wi-Fi", 40, 180, INK);
-
-    // The status card.
-    swiss_slab(c, CARD, 24.0, PANEL);
-    let (title, line) = (f.bold(34.0), f.medium(26.0));
-    let joining = v.joining.or(v.state.target).and_then(|id| v.nets.iter().find(|n| n.id == id));
-    let (head, detail, on) = status_card(v, joining);
-    signal(c, 112.0, 312.0, 1.3, if on { violet::wifi::signal_bars(v.state.rssi.or_else(|| v.nets.iter().find(|n| v.state.is_joined(n)).and_then(|n| n.rssi))) } else { 0 }, if on { ACCENT } else { MUTED }, mix(MUTED, PANEL, 0.5));
-    if v.busy.is_some() || joining.is_some() {
-        spinner(c, (CARD.x1 - 56) as f32, 290.0, 20.0, v.phase, ACCENT);
-    }
-    title.draw(c, &title.fit(&head, CARD.x1 - 200 - 100), 200, 280, INK);
-    let err = v.message.is_some() && joining.is_none() && v.state.connected == 0;
-    let tint = if err { ALERT } else if on && joining.is_none() { ACCENT } else { MUTED };
-    line.draw(c, &line.fit(&detail, CARD.x1 - 230), 200, 326, tint);
-
-    let small = f.medium(23.0);
-    let saved_at_top = v.nets.iter().position(|n| n.id == 0)
-        .is_some_and(|i| i == 0 || row_rect(v.nets, i, v.scroll).y0 - SECTION_GAP < LIST_TOP);
-    let section = if saved_at_top { "SAVED NETWORKS" } else { "NEARBY NETWORKS" };
-    small.draw(c, section, 48, LIST_TOP - 22, MUTED);
-    if v.busy == Some("scanning") {
-        spinner(c, (W - 62) as f32, (LIST_TOP - 31) as f32, 12.0, v.phase, MUTED);
-    }
-
-    let idle = v.busy.is_none() || v.state.auto;
-    let bg = if v.pressed == Some(Hit::Scan) { ROW_PRESSED } else { PANEL };
-    let label = if v.busy == Some("scanning") { "Scanning…" } else { "Scan again" };
-    violet::button(c, &f.bold(34.0), SCAN, label, bg, if idle { INK } else { MUTED });
-}
-
-fn password(c: &mut Canvas, f: &Fonts, v: &View, net: &Network, text: &str, show: bool, save_only: bool, error: Option<&str>) {
-    back(c, f, v, "‹ Back");
-    let title = f.bold(44.0);
-    title.draw(c, &title.fit(&net.name(), W as i32 - 80), 40, 180, INK);
-    f.medium(26.0).draw(c, if save_only { "New password for the next connection" } else { "Enter the network's password" }, 42, 240, MUTED);
-
-    c.round_rect(FIELD, 24.0, ACCENT);
-    c.round_rect(FIELD.inset(3), 22.0, PANEL);
-    let face = f.medium(38.0);
-    let shown: String = if show { text.to_string() } else { "•".repeat(text.chars().count()) };
-    // Keep the end of a long password (where the caret is) in view.
-    let room = SHOW.x0 - 20 - (FIELD.x0 + 28);
-    let mut visible: Vec<char> = shown.chars().collect();
-    while face.width(&visible.iter().collect::<String>()) > room && !visible.is_empty() {
-        visible.remove(0);
-    }
-    let visible: String = visible.into_iter().collect();
-    let base = FIELD.y0 + 70;
-    let end = face.draw(c, &visible, FIELD.x0 + 28, base, INK);
-    if v.joining.is_none() {
-        c.fill(Rect::new(end + 3, base - 36, end + 6, base + 8), ACCENT);
-    }
-    let bg = if v.pressed == Some(Hit::Show) { ROW_PRESSED } else { BACKGROUND };
-    violet::button(c, &f.medium(26.0), SHOW, if show { "Hide" } else { "Show" }, bg, INK);
-
-    let n = text.len();
-    // WPA3-only networks take shorter passwords; WPA2 (and transition mode,
-    // which WPA2 devices join too) at least 8.
-    let least = if net.security == Security::Wpa3 { 1 } else { 8 };
-    let (hint, tint) = match error {
-        Some(e) => (e.to_string(), ALERT),
-        None if n > 0 && n < least => (format!("{} more character{} at least", least - n, if least - n == 1 { "" } else { "s" }), MUTED),
-        None if net.security == Security::Wpa3 => ("WPA3 network: up to 63 characters".to_string(), MUTED),
-        None => (format!("{} passwords have 8 to 63 characters", net.security.label()), MUTED),
-    };
-    let small = f.medium(25.0);
-    small.draw(c, &small.fit(&hint, W as i32 - 90), 44, 440, tint);
-
-    let ready = if net.security == Security::Wpa3 { violet::wifi::valid_sae_password(text) } else { violet::wifi::valid_passphrase(text) };
-    let joining = v.joining.is_some();
-    let (bg, ink) = if joining || !ready {
-        (PANEL, MUTED)
-    } else if v.pressed == Some(Hit::Connect) {
-        (mix(ACCENT, BACKGROUND, 0.25), BACKGROUND)
+        f.label(c, fp::t().readout_sm, if v.busy == Some("scanning") { "Looking for networks" } else { "No networks found" }, x + layout::PAD, list_top, fp::g().ink_1);
     } else {
-        (ACCENT, BACKGROUND)
-    };
-    violet::button(c, &f.bold(36.0), CONNECT, if joining { "Connecting…" } else if save_only { "Save password" } else { "Connect" }, bg, ink);
-    if joining {
-        spinner(c, (CONNECT.x1 - 60) as f32, (CONNECT.y0 + CONNECT.height() / 2) as f32, 20.0, v.phase, INK);
-        if let Some(m) = v.message {
-            small.centered(c, m, 0, W as i32, CONNECT.y1 + 50, MUTED);
+        let rows: Vec<Row> = v
+            .nets
+            .iter()
+            .map(|net| {
+                let joined = v.state.is_joined(net);
+                let joining = v.joining == Some(net.id);
+                let no = net.security == Security::Other;
+                let word = if joined {
+                    "connected"
+                } else if joining {
+                    "joining\u{2026}"
+                } else if no {
+                    "not supported"
+                } else if v.is_saved(&net.ssid) {
+                    "saved"
+                } else if net.security == Security::Open {
+                    "open"
+                } else {
+                    "secured"
+                };
+                let trail = if joined { Trail::Check(true) } else if joining { Trail::Check(false) } else { Trail::Chevron };
+                let row = Row::new(net.name()).icon(if net.security == Security::Open { "wifi" } else { "lock" }).value(word).trail(trail);
+                Row { disabled: no, ..row }
+            })
+            .collect();
+        let bottom = (list_top + rows.len() as f32 * fp::look().row).min(list_bottom);
+        let clip = c.clip();
+        c.set_clip(clip.intersect(fp::bounds(x, list_top, FULL, bottom - list_top)));
+        let y = list_top - v.scroll as f32 / fp::SCALE;
+        let pressed = match v.pressed {
+            Some(Hit::Row(i)) => Some(i),
+            _ => None,
+        };
+        let tops = parts::list(c, f, x, y, FULL, &rows, pressed);
+        for (i, net) in v.nets.iter().enumerate() {
+            if v.joining == Some(net.id) {
+                fpage::row_spinner(c, x, FULL, tops[i], tops[i + 1] - tops[i]);
+            }
         }
+        c.set_clip(clip);
+        // what scrolls is cut by the window's round corners and nothing else (round 27: no
+        // blurred edge inside an application)
+        parts::round_window(c, x, list_top, FULL, bottom - list_top);
     }
-    if keyboard::TOP > CONNECT.y1 {
-        v.keyboard.draw(c, f);
+    let scan = scan_rect(v.nets.len());
+    let scanning = v.busy == Some("scanning");
+    let sy = scan.y0 as f32 / fp::SCALE;
+    let tops = parts::list(c, f, x, sy, FULL, &[Row::new(if scanning { "Scanning\u{2026}" } else { "Scan again" }).icon("refresh")], (v.pressed == Some(Hit::Scan)).then_some(0));
+    if scanning {
+        fpage::row_spinner(c, x, FULL, tops[0], tops[1] - tops[0]);
+    }
+    fp::home_indicator(c);
+}
+
+/// A field: a box of the keys' tone with what is typed in it, and the caret while typing
+/// (the field's word stands over it). No line round it.
+fn field(c: &mut Canvas, f: &Typography, r: Rect, text: &str, caret: bool) {
+    let (x, y, w, h) = (r.x0 as f32 / fp::SCALE, r.y0 as f32 / fp::SCALE, r.width() as f32 / fp::SCALE, r.height() as f32 / fp::SCALE);
+    let bx = fp::b();
+    fp::plate(c, fp::bounds(x, y, w, h), bx.key);
+    let style = fp::t().label;
+    let room = w - 2.0 * space::S16;
+    // keep the end (where the caret is) in view
+    let mut shown: Vec<char> = text.chars().collect();
+    while f.width(style, &shown.iter().collect::<String>()) > room && !shown.is_empty() {
+        shown.remove(0);
+    }
+    let shown: String = shown.into_iter().collect();
+    let top = y + (h - style.line) / 2.0;
+    f.label(c, style, &shown, x + space::S16, top, bx.ink_1);
+    if caret {
+        let at = x + space::S16 + f.width(style, &shown);
+        c.fill(fp::bounds(at, top - 1.0, size::STROKE_MARK / 2.0 + 0.5, style.line + 2.0), bx.accent);
     }
 }
 
-fn details(c: &mut Canvas, f: &Fonts, v: &View, net: &Network) {
-    back(c, f, v, "‹ Back");
-    let title = f.bold(44.0);
-    title.draw(c, &title.fit(&net.name(), W as i32 - 80), 40, 180, INK);
-    let here = v.state.is_joined(net);
-    let line = f.medium(30.0);
-    let mut y = 270;
-    let mut row = |c: &mut Canvas, label: &str, value: &str| {
-        f.medium(24.0).draw(c, label, 44, y, MUTED);
-        let value_x = 292;
-        line.draw(c, &line.fit(value, W as i32 - value_x - 40), value_x, y, INK);
-        y += 64;
+/// A line under a field, as a part of its own (.hs-note): a box, caption, ink-2, the fault
+/// tone when it reports a refusal. Returns its height.
+fn hs_note(c: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, text: &str, fault: bool) -> f32 {
+    let style = parts::caption_style();
+    let lines = parts::wrap(f, style, text, w - 2.0 * layout::PAD);
+    let h = 2.0 * space::S8 + lines.len() as f32 * style.line;
+    let bx = fp::b();
+    fp::plate(c, fp::bounds(x, y, w, h), bx.key);
+    for (i, l) in lines.iter().enumerate() {
+        f.label(c, style, l, x + layout::PAD, y + space::S8 + i as f32 * style.line, if fault { bx.fault } else { bx.ink_2 });
+    }
+    h
+}
+
+#[allow(clippy::too_many_arguments)]
+fn key_at(c: &mut Canvas, f: &Typography, r: Rect, word: &str, glyph: Option<&str>, tone: Tone, pressed: bool, travel: f32) {
+    let (x, y, w, h) = (r.x0 as f32 / fp::SCALE, r.y0 as f32 / fp::SCALE, r.width() as f32 / fp::SCALE, r.height() as f32 / fp::SCALE);
+    parts::key_moving(c, f, x, y, w, h, word, glyph, tone, pressed, travel);
+}
+
+/// A key that cannot be pressed yet: the key's tone, the print faint (fp-button disabled).
+fn key_off(c: &mut Canvas, f: &Typography, r: Rect, word: &str) {
+    let (x, y, w, h) = (r.x0 as f32 / fp::SCALE, r.y0 as f32 / fp::SCALE, r.width() as f32 / fp::SCALE, r.height() as f32 / fp::SCALE);
+    let bx = fp::b();
+    fp::plate(c, fp::bounds(x, y, w, h), bx.key);
+    let style = fp::look().key_text();
+    f.label_mid(c, style, word, x, x + w, y + (h - style.line) / 2.0, bx.ink_4);
+}
+
+/// The Connect key: strong, turning while it joins, faint until the page is complete.
+fn connect(c: &mut Canvas, f: &Typography, r: Rect, v: &View, ready: bool) {
+    if v.joining.is_some() {
+        key_at(c, f, r, "", None, Tone::Strong, false, v.travel(Hit::Connect));
+        let b = fp::b();
+        let (cx, cy) = ((r.x0 + r.x1) as f32 / 2.0 / fp::SCALE, (r.y0 + r.y1) as f32 / 2.0 / fp::SCALE);
+        fpage::spinner(c, cx, cy, size::ICON_MD, b.on_strong, b.strong);
+    } else if !ready {
+        key_off(c, f, r, "Connect");
+    } else {
+        let (x, y, w, h) = (r.x0 as f32 / fp::SCALE, r.y0 as f32 / fp::SCALE, r.width() as f32 / fp::SCALE, r.height() as f32 / fp::SCALE);
+        let (fill, ink) = parts::key_tones(Tone::Strong, v.pressed == Some(Hit::Connect));
+        // down and back on the spring `press`, the tone at once
+        let travel = v.travel(Hit::Connect);
+        if let Some(fill) = fill {
+            fp::plate(c, fp::bounds(x + travel, y + travel, w - 2.0 * travel, h - 2.0 * travel), fill);
+        }
+        // pressed, the word shrinks with the plate round its middle (parts::key)
+        let k = (h - 2.0 * travel) / h;
+        let base = fp::look().key_text();
+        let style = fp::Style { size: base.size * k, line: base.line * k, ..base };
+        f.label_mid(c, style, "Connect", x, x + w, y + (h - style.line) / 2.0, ink);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn password(c: &mut Canvas, f: &Typography, old: &Fonts, v: &View, net: &Network, text: &str, show: bool, error: Option<&str>) {
+    head(c, f, v, &net.name());
+    let x = layout::MARGIN;
+    parts::note(c, f, &format!("Password for {}", net.name()), x, FIELD.y0 as f32 / fp::SCALE - parts::caption_style().line - layout::STACK_SM, FULL);
+    let shown: String = if show { text.to_string() } else { "\u{2022}".repeat(text.chars().count()) };
+    field(c, f, FIELD, &shown, v.joining.is_none());
+    let n = text.len();
+    // WPA3-only networks take shorter passwords; WPA2 (and transition mode, which WPA2
+    // devices join too) at least 8.
+    let least = if net.security == Security::Wpa3 { 1 } else { 8 };
+    let (hint, fault) = match error {
+        Some(e) => (e.to_string(), true),
+        None if n < least => (format!("{} more {} at least", least - n, if least - n == 1 { "character" } else { "characters" }), false),
+        None if net.security == Security::Wpa3 => ("A WPA3 network: up to 63 characters".to_string(), false),
+        None => ("8 to 63 characters".to_string(), false),
     };
-    row(c, "Status", if here { "Connected" } else { "Not connected" });
-    row(c, "Security", net.security.name());
-    let current_channel = if here && v.state.channel != 0 { v.state.channel } else { net.channel };
-    let channel = if current_channel == 0 { "—".to_string() } else { format!("{} · {}", current_channel, if current_channel <= 14 { "2.4 GHz" } else { "5 GHz" }) };
-    row(c, "Channel", &channel);
-    if let Some(rssi) = if here { v.state.rssi.or(net.rssi) } else { net.rssi } { row(c, "Signal", &format!("{rssi} dBm")); }
-    let secret = if net.security == Security::Enterprise { "Sign-in" } else { "Password" };
-    row(c, secret, if v.is_saved(&net.ssid) { "Saved on this phone" } else { "Not saved" });
-    if here && v.state.channel != 0 {
-        row(c, "Group-key replies", &format!("{} submitted", v.state.rekeys));
-        if v.state.gtk_install_seen { row(c, "Group key installed", "Seen since radio start"); }
-    }
-    // Radio keeps one reason for all networks since startup. Keep it apart
-    // from this profile's live link fields and its own last join failure.
-    if v.state.deauth != 0 {
-        f.medium(24.0).draw(c, "All networks since Wi-Fi started", 44, DISCONNECT.y0 - 88, MUTED);
-        let reason = format!("Last access point disconnect · reason {}", v.state.deauth);
-        f.medium(28.0).draw(c, &reason, 44, DISCONNECT.y0 - 42, INK);
-    }
-    if let Some(code) = v.detail_failure {
-        f.medium(24.0).draw(c, "Last connection attempt in Settings", 44, EDIT.y1 + 72, MUTED);
-        crate::pages::paragraph(c, &f.medium(28.0), violet::wifi::reason(code), 44, EDIT.y1 + 120, W as i32 - 88, ALERT);
-    }
-    let busy = v.busy.is_some();
-    if here {
-        let bg = if v.pressed == Some(Hit::Disconnect) { ROW_PRESSED } else { PANEL };
-        violet::button(c, &f.bold(34.0), DISCONNECT, if v.busy == Some("leaving") { "Disconnecting…" } else { "Disconnect" }, bg, if busy { MUTED } else { INK });
-    }
-    if !here && net.id != 0 && v.is_saved(&net.ssid) {
-        violet::button(c, &f.bold(34.0), DISCONNECT, "Connect", PANEL, if busy { MUTED } else { INK });
-    }
-    if v.is_saved(&net.ssid) && (net.security.personal() || net.security == violet::wifi::Security::Enterprise) {
-        violet::button(c, &f.bold(34.0), EDIT, if net.security.personal() { "Change password" } else { "Edit sign-in" }, PANEL, if busy { MUTED } else { INK });
-    }
-    if v.is_saved(&net.ssid) {
-        let bg = if v.pressed == Some(Hit::Forget) { ROW_PRESSED } else { PANEL };
-        violet::button(c, &f.bold(34.0), FORGET, "Forget network", bg, if busy { MUTED } else { ALERT });
+    hs_note(c, f, x, FIELD.y1 as f32 / fp::SCALE + layout::SEAM_TIGHT, FULL, &hint, fault);
+    key_at(c, f, SHOW, if show { "Hide" } else { "Show" }, None, Tone::Key, v.pressed == Some(Hit::Show), v.travel(Hit::Show));
+    let ready = if net.security == Security::Wpa3 { violet::wifi::valid_sae_password(text) } else { violet::wifi::valid_passphrase(text) };
+    connect(c, f, connect_rect(), v, ready);
+    if keyboard::TOP > connect_rect().y1 {
+        v.keyboard.draw(c, old);
     }
 }
 
-fn enterprise(c: &mut Canvas, f: &Fonts, v: &View, net: &Network, form: &Form, error: Option<&str>) {
-    back(c, f, v, "‹ Back");
-    let title = f.bold(44.0);
-    title.draw(c, &title.fit(&net.name(), W as i32 - 80), 40, 168, INK);
-    let (label, value) = (f.medium(22.0), f.medium(32.0));
+fn details(c: &mut Canvas, f: &Typography, v: &View, net: &Network) {
+    head(c, f, v, &net.name());
+    let x = layout::MARGIN;
+    let here = v.state.is_joined(net);
+    let channel = if net.channel == 0 { "\u{2014}".to_string() } else { format!("{} \u{b7} {}", net.channel, net.band()) };
+    let secret = if net.security == Security::Enterprise { "Sign-in" } else { "Password" };
+    let kept = if net.security == Security::Open { "none" } else if v.is_saved(&net.ssid) { "saved on this phone" } else { "not saved" };
+    let rows = [Row::new("Status"), Row::new("Security").value(net.security.name()), Row::new("Channel").value(channel), Row::new(secret).value(kept)];
+    let tops = parts::list(c, f, x, facts_top(), FULL, &rows, None);
+    let h = tops[1] - tops[0];
+    value_by_lamp(c, f, tops[0], h, if here { "Connected" } else { "Not connected" });
+    fpage::row_lamp(c, x, FULL, tops[0], h, if here { Lamp::On } else { Lamp::Off });
+    let actions = detail_rows(here, v.is_saved(&net.ssid));
+    if !actions.is_empty() {
+        let busy = v.busy.is_some();
+        let rows: Vec<Row> = actions
+            .iter()
+            .map(|(r, hit)| {
+                let r = if *hit == Hit::Disconnect && v.busy == Some("leaving") { Row::new("Disconnecting\u{2026}").icon("close") } else { r.clone() };
+                Row { disabled: busy, ..r }
+            })
+            .collect();
+        let pressed = actions.iter().position(|(_, hit)| v.pressed == Some(*hit));
+        parts::list(c, f, x, actions_top(f), FULL, &rows, pressed);
+    }
+    fp::home_indicator(c);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enterprise(c: &mut Canvas, f: &Typography, old: &Fonts, v: &View, net: &Network, form: &Form, error: Option<&str>) {
+    head(c, f, v, &net.name());
     let name = |i: Option<usize>| i.and_then(|i| form.certs.get(i)).map_or("None installed".to_string(), |c| c.name.clone());
+    let bx = fp::b();
     for (i, field) in FIELDS.iter().enumerate() {
         let r = field_rect(i);
+        let (x, y, w, h) = (r.x0 as f32 / fp::SCALE, r.y0 as f32 / fp::SCALE, r.width() as f32 / fp::SCALE, r.height() as f32 / fp::SCALE);
         let focused = form.focus == Some(*field);
         let pressed = v.pressed == Some(Hit::Field(i));
-        if focused {
-            c.round_rect(r, 22.0, ACCENT);
-            c.round_rect(r.inset(3), 20.0, PANEL);
-        } else {
-            swiss_slab(c, r, 20.0, if pressed { ROW_PRESSED } else { PANEL });
-        }
+        fp::plate(c, fp::bounds(x, y, w, h), if pressed { bx.key_pressed } else { bx.key });
         let (caption, text, typed) = match field {
-            Field::Method => ("METHOD · TAP TO CHANGE", if form.tls { "EAP-TLS (client certificate)".to_string() } else { "PEAP (identity and password)".to_string() }, false),
-            Field::Identity => ("IDENTITY", form.identity.clone(), true),
-            Field::Secret if form.tls => ("CLIENT CERTIFICATE · TAP FOR THE NEXT", name(form.client), false),
-            Field::Secret => ("PASSWORD", "•".repeat(form.password.chars().count()), true),
-            Field::Server => ("SERVER NAME (ON ITS CERTIFICATE)", form.server.clone(), true),
-            Field::Authority => ("CERTIFICATE AUTHORITY · TAP FOR THE NEXT", name(form.authority), false),
+            Field::Method => ("Method", if form.tls { "EAP-TLS: a certificate that is on this phone".to_string() } else { "PEAP: an identity and a password".to_string() }, false),
+            Field::Identity => ("Identity", form.identity.clone(), true),
+            Field::Secret if form.tls => ("Client certificate", name(form.client), false),
+            Field::Secret => ("Password", "\u{2022}".repeat(form.password.chars().count()), true),
+            Field::Server => ("Server name, as it stands on the server\u{2019}s certificate", form.server.clone(), true),
+            Field::Authority => ("Certificate authority", name(form.authority), false),
         };
-        label.draw(c, caption, r.x0 + 24, r.y0 + 32, MUTED);
-        let shown = value.fit(&text, r.width() - 60);
-        let end = value.draw(c, &shown, r.x0 + 24, r.y0 + 78, INK);
+        let cap = parts::caption_style();
+        let block = cap.line + fp::t().label.line;
+        let top = y + (h - block) / 2.0;
+        f.label(c, cap, &f.fit(cap, caption, w - 2.0 * space::S16), x + space::S16, top, bx.ink_2);
+        let shown = f.fit(fp::t().label, &text, w - 2.0 * space::S16);
+        f.label(c, fp::t().label, &shown, x + space::S16, top + cap.line, bx.ink_1);
         if typed && focused && v.joining.is_none() {
-            c.fill(Rect::new(end + 3, r.y0 + 46, end + 6, r.y0 + 84), ACCENT);
+            let at = x + space::S16 + f.width(fp::t().label, &shown);
+            c.fill(fp::bounds(at, top + cap.line - 1.0, size::STROKE_MARK / 2.0 + 0.5, fp::t().label.line + 2.0), bx.accent);
         }
     }
-    let small = f.medium(24.0);
-    let hint = match error {
-        Some(e) => (e.to_string(), ALERT),
-        None if form.certs.is_empty() => ("Put the network's CA certificate in /data/certificates first".to_string(), ALERT),
-        None => ("The server must prove this name and authority".to_string(), MUTED),
+    let (hint, fault) = match error {
+        Some(e) => (e.to_string(), true),
+        None if form.certs.is_empty() => ("Put the network\u{2019}s CA certificate in /data/certificates first".to_string(), true),
+        None => ("The server must prove this name and this authority. Certificates are read from /data/certificates.".to_string(), false),
     };
-    small.draw(c, &small.fit(&hint.0, W as i32 - 90), 44, FORM_CONNECT.y0 - 22, hint.1);
-    let joining = v.joining.is_some();
-    let (bg, ink) = if joining || !form.ready() {
-        (PANEL, MUTED)
-    } else if v.pressed == Some(Hit::Connect) {
-        (mix(ACCENT, BACKGROUND, 0.25), BACKGROUND)
-    } else {
-        (ACCENT, BACKGROUND)
-    };
-    violet::button(c, &f.bold(36.0), FORM_CONNECT, if joining { "Connecting…" } else if form.save_only { "Save sign-in" } else { "Connect" }, bg, ink);
-    if joining {
-        spinner(c, (FORM_CONNECT.x1 - 60) as f32, (FORM_CONNECT.y0 + FORM_CONNECT.height() / 2) as f32, 20.0, v.phase, INK);
+    let x = layout::MARGIN;
+    let below = (FORM_TOP + FIELDS.len() as i32 * FORM_ROW) as f32 / fp::SCALE + layout::STACK_SM;
+    for (i, l) in parts::wrap(f, parts::caption_style(), &hint, FULL - 2.0 * layout::PAD).iter().take(2).enumerate() {
+        let g = fp::g();
+        f.label(c, parts::caption_style(), l, x + layout::PAD, below + i as f32 * parts::caption_style().line, if fault { g.fault } else { g.ink_2 });
     }
+    connect(c, f, form_connect(), v, form.ready());
     if form.focus.is_some() {
-        v.keyboard.draw(c, f);
+        v.keyboard.draw(c, old);
     }
 }

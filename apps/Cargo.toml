@@ -3,7 +3,7 @@
 # ordinary Linux program; lib/violet is their shared crate.
 [workspace]
 resolver = "2"
-members = ["lib/violet", "open/agent", "open/bitchat", "open/fingerid", "open/home", "open/music", "open/settings",
+members = ["lib/violet", "lib/atlas", "open/compass", "open/maps", "open/agent", "open/bitchat", "open/fingerid", "open/home", "open/calculator", "open/chess", "open/arcade", "open/meld", "open/community", "open/health", "open/pixels", "open/notes", "open/recorder", "open/store", "open/music", "open/settings",
            "../targets/qemu/open-test-apps/sounds",
            "shield-demo/notes", "shield-demo/photosync", "shield-demo/themes"]
 

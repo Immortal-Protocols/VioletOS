@@ -15,8 +15,15 @@ pub const ACCENT: u32 = 0xffd1b0fe;
 pub const ALERT: u32 = 0xffff5a5f;
 pub const OK_GREEN: u32 = 0xff6ee7a8;
 pub const AMBER: u32 = 0xffeeb264;
-pub const BAND_BG: u32 = 0xff0c0a10;
-pub const HOME_BAND_BG: u32 = 0xfff6f5f1;
+#[path="status_band.rs"]
+mod status_band;
+pub use status_band::droplet::{self, Droplet};
+pub use status_band::edge::{self, Edge};
+pub use status_band::paint_droplet;
+pub use status_band::{band_ink, dots_box, droplet_row, paint_edge, paint_over, reach_columns, regrow, LIGHT_INK};
+pub use status_band::{IslandView, ISLE_WORD, PHASE_SPEAKING, PHASE_THINKING};
+pub const BAND_BG: u32 = status_band::colors::CHASSIS;
+pub const HOME_BAND_BG: u32 = BAND_BG;
 pub const HOME_MIC_GREEN: u32 = 0xff1f7a4c;
 /// Pixel V10 dual-ear top-band layout around the centered front camera cutout.
 pub const VOICE_LEFT_END: u32 = 304;
@@ -32,6 +39,8 @@ const VOICE_GRID_COLS: usize = (VOICE_EAR_W as usize / VOICE_CELL as usize) + 1;
 /// Voice glow parameters passed from Display to `band_app`.
 #[derive(Clone, Copy, Default, PartialEq)]
 pub struct VoiceRender {
+    pub out_history: [u8; 12],
+    pub in_history: [u8; 12],
     pub active: bool,
     pub muted: bool,
     pub out_env: f32,
@@ -40,6 +49,11 @@ pub struct VoiceRender {
     /// Brief tactile tap-confirmation flash (ear 1 = left, 2 = right, env 0..1).
     pub flash_ear: u8,
     pub flash_env: f32,
+}
+
+impl VoiceRender {
+    /// No voice.
+    pub const ZERO: VoiceRender = VoiceRender { out_history: [0; 12], in_history: [0; 12], active: false, muted: false, out_env: 0.0, in_env: 0.0, clock_s: 0.0, flash_ear: 0, flash_env: 0.0 };
 }
 
 /// Which voice ear `x` falls in (1: left/agent, 2: right/mic, 0: center camera gap).
@@ -53,36 +67,9 @@ pub fn voice_ear_target(x: i32) -> u8 {
     }
 }
 
-/// Exact `#![no_std]` f32 square root (3 Newton steps from IEEE-754 initial guess).
-#[inline]
-pub fn sqrtf(x: f32) -> f32 {
-    if x <= 0.0 {
-        return 0.0;
-    }
-    let mut y = f32::from_bits((x.to_bits() >> 1) + 0x1fc0_0000);
-    y = 0.5 * (y + x / y);
-    y = 0.5 * (y + x / y);
-    0.5 * (y + x / y)
-}
-
-/// Exact `#![no_std]` f32 exponential (`e^x`).
-#[inline]
-pub fn expf(x: f32) -> f32 {
-    if x <= -80.0 {
-        return 0.0;
-    }
-    if x >= 80.0 {
-        return 5.54e34;
-    }
-    const INV_LN2: f32 = 1.442_695_04;
-    const LN2: f32 = 0.693_147_18;
-    let kf = x * INV_LN2;
-    let k = if kf >= 0.0 { (kf + 0.5) as i32 } else { (kf - 0.5) as i32 };
-    let r = x - (k as f32) * LN2;
-    let p = 1.0 + r * (1.0 + r * (0.5 + r * (0.166_666_67 + r * (0.041_666_668 + r * (0.008_333_334 + r * 0.001_388_889)))));
-    let scale = f32::from_bits(((k + 127).clamp(1, 254) as u32) << 23);
-    p * scale
-}
+#[path = "motion_math.rs"]
+mod motion_math;
+pub use motion_math::{expf, sinf, sqrtf};
 
 #[inline]
 fn lnf(x: f32) -> f32 {
@@ -105,24 +92,6 @@ fn lnf(x: f32) -> f32 {
 #[inline]
 fn powf(a: f32, p: f32) -> f32 {
     if a <= 0.0 { 0.0 } else { expf(p * lnf(a)) }
-}
-
-/// `#![no_std]` f32 sine.
-#[inline]
-pub fn sinf(mut x: f32) -> f32 {
-    const PI: f32 = 3.141_592_65;
-    const TAU: f32 = 6.283_185_31;
-    const INV_TAU: f32 = 0.159_154_94;
-    let n = x * INV_TAU;
-    let k = if n >= 0.0 { (n + 0.5) as i32 } else { (n - 0.5) as i32 };
-    x -= (k as f32) * TAU;
-    if x > PI * 0.5 {
-        x = PI - x;
-    } else if x < -PI * 0.5 {
-        x = -PI - x;
-    }
-    let x2 = x * x;
-    x * (1.0 + x2 * (-0.166_666_67 + x2 * (0.008_333_334 - x2 * 0.000_198_412_7)))
 }
 
 #[inline]
@@ -386,21 +355,56 @@ fn draw_voice_band<B: Hardware>(p: &mut Pen<B>, voice: &VoiceRender, rest_y: u32
     }
 }
 
-/// Drawing clipped to `clip`, straight into scanout.
+/// Drawing clipped to `clip`: straight into scanout, or (`row`) into one screen row being
+/// composed in Display's own memory (server.rs `print_overlays`: the band and the liquid are
+/// laid over the app's pixels there and the row written to scanout once, never read back).
 pub struct Pen<'a, B: Hardware> {
     pub hw: &'a mut B,
     pub clip: Rect,
+    /// The row composed (its screen row, and its W pixels), or None: scanout.
+    pub row: Option<(u32, &'a mut [u32])>,
 }
 
-impl<B: Hardware> Pen<'_, B> {
+impl<'a, B: Hardware> Pen<'a, B> {
+    /// Drawing into scanout.
+    pub fn new(hw: &'a mut B, clip: Rect) -> Self {
+        Pen { hw, clip, row: None }
+    }
+
+    /// Columns x0..x1 of row y as far as the clip lets them be drawn: the first column and
+    /// the pixels (None: none of them).
+    pub fn span(&mut self, y: u32, x0: u32, x1: u32) -> Option<(u32, &mut [u32])> {
+        let c = self.clip;
+        let (a, b) = (x0.max(c.x0), x1.min(c.x1).min(W));
+        if y < c.y0 || y >= c.y1 || a >= b {
+            return None;
+        }
+        match &mut self.row {
+            Some((ry, buf)) => {
+                if y != *ry {
+                    return None;
+                }
+                buf.get_mut(a as usize..b as usize).map(|s| (a, s))
+            }
+            None => self.hw.scanout().get_mut((y * W + a) as usize..(y * W + b) as usize).map(|s| (a, s)),
+        }
+    }
+
+    /// The pixel (x, y), if the clip lets it be drawn.
+    pub fn px(&mut self, x: i32, y: i32) -> Option<&mut u32> {
+        if x < 0 || y < 0 {
+            return None;
+        }
+        self.span(y as u32, x as u32, x as u32 + 1).and_then(|(_, s)| s.first_mut())
+    }
+
     pub fn rect(&mut self, x: u32, y: u32, w: u32, h: u32, color: u32) {
         let r = Rect::new(x, y, x.saturating_add(w), y.saturating_add(h)).intersect(&self.clip);
         if r.is_empty() {
             return;
         }
-        let screen = self.hw.scanout();
         for row in r.y0..r.y1 {
-            if let Some(d) = screen.get_mut((row * W + r.x0) as usize..(row * W + r.x1) as usize) {
+            if let Some((_, d)) = self.span(row, r.x0, r.x1) {
                 super::blit::fill(d, color);
             }
         }
@@ -450,26 +454,20 @@ pub fn band_system<B: Hardware>(p: &mut Pen<B>, mode: Mode, indicators: u32) {
     lamps(p, indicators, 290, 362);
 }
 
-/// The band over an app: its name as the Open Runtime gives it (the image's
-/// title, or its file name with INSTALLED for one the Agent installed),
-/// the Pixel V10 dual-ear voice glow / resting hairlines, and MIC and CAM.
-pub fn band_app<B: Hardware>(p: &mut Pen<B>, title: &[u8], installed: bool, indicators: u32, voice: &VoiceRender) {
-    if !installed && title.eq_ignore_ascii_case(b"Home") {
-        draw_voice_band(p, voice, 34, HOME_BAND_BG, VOICE_REST_COLOR);
-        if indicators & 1 != 0 {
-            p.text(W - 16 - 3 * 18, 44, b"MIC", 3, HOME_MIC_GREEN);
-        }
-        if indicators & 2 != 0 {
-            p.text(W - 16 - 7 * 18, 44, b"CAM", 3, ALERT);
-        }
-        return;
+/// The band over the app's own pixels: the time, the charge and the lamps in `ink`, an ink that
+/// reads on what lies under them (`band_ink`), and no ground.
+pub fn band_over_app<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32, voice: &VoiceRender, island: &IslandView, edge: Option<&Edge>, ink: u32) {
+    match edge {
+        // the agent's strip: its two sides as dots along the edge and the island between them
+        Some(e) => status_band::paint_edge(p, e, ink),
+        None => status_band::paint_over(p, status, indicators, voice, ink),
     }
-    draw_voice_band(p, voice, 17, BAND_BG, VOICE_REST_DARK);
-    p.text(16, 44, title, 3, INK);
-    if installed {
-        p.text(16 + (title.len() as u32 + 1) * 18, 47, b"INSTALLED", 2, AMBER);
-    }
-    lamps(p, indicators, W - 16 - 3 * 18, W - 16 - 7 * 18);
+    status_band::island(p, island);
+}
+
+/// The app's name and origin are also retained for system permission prompts.
+pub fn band_app<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32, voice: &VoiceRender) {
+    status_band::paint(p, status, indicators, voice);
 }
 
 /// The lock screen or the passcode pad, below the band. `wait`: seconds of

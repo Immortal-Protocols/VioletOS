@@ -182,15 +182,22 @@ def cargo_build_env(arch):
     return cargo, env
 
 
+def cargo_package(folder):
+    """Resolve a build target even if its desktop fixture shares the app ID."""
+    manifest = (folder / "Cargo.toml").read_text()
+    section = manifest.split("[package]", 1)[1].split("[", 1)[0]
+    return re.search(r'^name\s*=\s*"([^"]+)"', section, re.M).group(1)
+
+
 def build_cargo(work, arch="aarch32"):
     cargo, env = cargo_build_env(arch)
     TARGET = ARCHES[arch]["target"]
     # Only the apps the image takes (VIOLET_OPEN_SKIP leaves some out: CI skips the slow ones).
     skip = {n for n in os.environ.get("VIOLET_OPEN_SKIP", "").split(",") if n}
     listed = re.search(r"members\s*=\s*\[(.*?)\]", (ROOT / "apps/Cargo.toml").read_text(), re.S).group(1)
-    members = [m.split("/")[-1] for m in re.findall(r'"([^"]+)"', listed)]
-    chosen = [arg for m in members if m not in skip for arg in ("-p", m)] if skip else ["--workspace"]
-    subprocess.run([cargo, "build", "--release", "--target", TARGET, *chosen], cwd=ROOT / "apps", env=env, check=True)
+    members = [ROOT / "apps" / m for m in re.findall(r'"([^"]+)"', listed)]
+    chosen = [arg for folder in members if folder.name not in skip for arg in ("-p", cargo_package(folder))] if skip else ["--workspace"]
+    subprocess.run([cargo, "build", "--release", "--target", TARGET, "--features", "violet/image-fonts", *chosen], cwd=ROOT / "apps", env=env, check=True)
     return ROOT / "build/open-cargo" / TARGET / "release"
 
 
@@ -450,7 +457,7 @@ def root_certificates():
 # capabilities, "data:" files directly in /data it shares; '#' starts a comment.
 # An app without one gets only its own /data, the screen and touch.
 MANIFEST = "manifest.txt"
-CAPS = ("net", "audio-out", "mic", "bluetooth", "camera", "hci", "wifi-admin", "system", "install-apps", "biometrics", "llm")
+CAPS = ("net", "audio-out", "mic", "bluetooth", "camera", "hci", "wifi-admin", "system", "install-apps", "biometrics", "location", "llm")
 SHARE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,22}")
 SERVE = ("apps", "lan")
 
@@ -576,6 +583,35 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
     folders = [ROOT / "apps/open"] + [Path(d) for d in os.environ.get("VIOLET_OPEN_EXTRA_APPS", "").split(":") if d]
     skip = set(skip) | {n for n in os.environ.get("VIOLET_OPEN_SKIP", "").split(",") if n}
     apps = sorted((a for d in folders for a in d.iterdir()), key=lambda a: a.name)
+    fonts = ROOT / "apps/lib/violet/fonts"
+    # each font with the outlines no system text reaches emptied (tools/font_trim.py): every
+    # application parses the outlines of the fonts it draws with when it starts
+    sys.path.insert(0, str(ROOT / "tools"))
+    from font_trim import trim as trim_font
+    for asset in sorted(fonts.rglob("*")):
+        if asset.is_file():
+            data = asset.read_bytes()
+            if asset.suffix == ".ttf":
+                data = trim_font(data)
+            files[f"etc/fonts/{asset.relative_to(fonts)}"] = (data, 0o100444)
+    # Ship the handoff's offline region by default: Lastbook's own map set, the centre of
+    # Berlin (Faceplate round 23). A regional Lastbook import can replace it without changing
+    # the apps (VIOLET_LASTBOOK_MAP: a .vmap, or a Lastbook map database that is packed here;
+    # empty ships no map). Every map is OpenStreetMap data under the ODbL: its notice ships
+    # beside it, always, whichever map it is.
+    map_file = os.environ.get("VIOLET_LASTBOOK_MAP", "" if "maps" in skip else ROOT / "apps/lib/atlas/maps/berlin.vmap")
+    if map_file:
+        from pack_lastbook import pack
+        src = Path(map_file)
+        if src.suffix != ".vmap":
+            packed = work / "region.vmap"
+            pack(src, packed)
+            src = packed
+        notice = ROOT / "apps/lib/atlas/maps/NOTICE"
+        if not notice.is_file():
+            raise SystemExit(f"{notice} is missing: a map is never shipped without its notice")
+        files["etc/lastbook-map.vmap"] = (src.read_bytes(), 0o100444)
+        files["etc/lastbook-map-notice"] = (notice.read_bytes(), 0o100444)
     cargo_out = None
     fixed_ok = set()
     sys.path.insert(0, str(ROOT / "tools"))
@@ -600,7 +636,7 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
                     print(f"skipping the Rust apps: {e}", file=sys.stderr)
                     cargo_out = False
             if cargo_out:
-                files[f"apps/{app.name}"] = ((cargo_out / app.name).read_bytes(), 0o100755)
+                files[f"apps/{app.name}"] = ((cargo_out / cargo_package(app)).read_bytes(), 0o100755)
             continue
         if (app / "main.go").exists():
             binary = work / app.name
@@ -670,7 +706,7 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
             if path.is_file():
                 rel = str(path.relative_to(extra))
                 files[rel] = (path.read_bytes(), 0o100755 if os.access(path, os.X_OK) else 0o100644)
-    if bundle_python:
+    if bundle_python and python:
         from build_python_package import runtime_files
         target = build_python.TARGETS[arch]
         binary = target.pyroot / "bin/python3"
@@ -701,7 +737,13 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
         raise SystemExit(f"open apps image is {len(blob)} bytes; the window holds {LIMIT}")
     if compress:
         import gzip, struct
-        packed = gzip.compress(bytes(blob), compresslevel=9, mtime=0)
+        try:
+            from zopfli.gzip import compress as pack_gzip
+            # Firmware and the catalog share the space below the stock device tree.
+            # Keep the existing gzip wire format and spend the extra work on the host.
+            packed = pack_gzip(bytes(blob), numiterations=2)
+        except ModuleNotFoundError:
+            packed = gzip.compress(bytes(blob), compresslevel=9, mtime=0)
         blob = b"VGZ1" + struct.pack("<I", len(packed)) + packed
     out.write_bytes(blob)
     print(f"open apps image: {len(files)} files, {len(blob)} bytes -> {out}")

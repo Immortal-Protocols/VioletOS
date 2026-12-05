@@ -21,6 +21,14 @@ mod server;
 mod trusted;
 #[path = "../../system/compositor/ui.rs"]
 mod ui;
+/// The Moto G Play 2024's beam (the DSI timing engine's line counter).
+#[cfg(fogona_beam)]
+#[path = "../../targets/moto-g-play-2024/intf_beam.rs"]
+mod intf_beam;
+/// Which rows of the Moto G Play 2024's cached scanout Display's cache may hold.
+#[cfg(fogona_cached_scanout)]
+#[path = "../../targets/moto-g-play-2024/scanout_cache.rs"]
+mod scanout_cache;
 use display::{Hardware, CLASSIC_W, FLIP_LATE_MS, PIXELS, TAIL_WORDS};
 use scene::{Damage, Rect, SCREEN, W};
 
@@ -48,6 +56,11 @@ const M4U: usize = 0x0982_2000;
 /// Handset: MIPI DSI0 (0x14014000), for panel backlight DCS 0x51 (WRDISBV)
 /// during video-mode VFP blanking (`DSI_VM_CMD_CON`).
 const DSI0: usize = 0x0982_3000;
+/// Moto G Play 2024: the display engine's DSI timing engine (MDSS INTF_1's
+/// page, 0x05e6b000), for the beam (intf_beam.rs): where the supervisor maps
+/// it with the other MDSS pages (FG_DISPLAY_MDSS_VA + 6 pages, FG_INTF_1).
+#[cfg(fogona_beam)]
+const INTF: usize = 0x0983_6000;
 const DSI_START: usize = 0x000;
 const DSI_VM_CMD_CON: usize = 0x130;
 const DSI_VM_CMD_DATA0: usize = 0x134;
@@ -129,7 +142,14 @@ const LM_BLEND1_CONST_ALPHA: usize = 0x03c;
 const LM_BLEND_OPAQUE_OP: u32 = 0x0000_0100;
 const LM_BLEND_OPAQUE_ALPHA: u32 = 0x00ff_0000;
 const INTF_TIMING_EN: usize = 0x800;
+/// INTF_1's frame and line counters on (bits 0 and 1): the flips wait on the frame count and
+/// the Open Runtime reads the line (runtime/open/display.rs). ABL may leave them off.
+const INTF_FRAME_LINE_COUNT_EN: usize = 0x8a8;
 const INTF_FRAME_COUNT: usize = 0x8ac;
+/// The Moto G Play 2024's page flips (PR 148): two scanout buffers and the zero-copy layer,
+/// flipped on the panel's VSync. Off with the beam (`fogona_beam`, the default), where none of
+/// their code is built: the handset's catalog has a fixed window.
+const FLIPS: bool = cfg!(all(fogona_board, not(fogona_beam)));
 const INTF_INTR_EN: usize = 0x9c0;
 const INTF_INTR_CLEAR: usize = 0x9c8;
 const DSI_ERR_INT_MASK0: usize = 0x10c;
@@ -232,6 +252,10 @@ struct Board {
     gpu_state: u8,
     /// Whether Open surface 0/1 was written directly to DRAM by GPU DMA.
     gpu_dma: [bool; 2],
+    /// Moto G Play 2024: the rows of cached scanout Display touched since
+    /// its cache was last swept over them (scanout_cache.rs).
+    #[cfg(fogona_cached_scanout)]
+    touched: scanout_cache::Touched,
     /// Fogona MDSS double-buffered page-flipping + zero-copy dual-pipe state.
     scanout_db: bool,
     fb_front: usize,
@@ -315,6 +339,51 @@ fn fg_clear_layer_ext() {
     mdss_w32(FG_CTL_0 + CTL_LAYER_EXT3, 0);
 }
 
+/// Clean (and with `invalidate`, also invalidate) the data cache over
+/// [a, end) by address, then wait for it. EL0 may (the kernel sets
+/// SCTLR_EL1.UCI, CONFIG_AARCH64_USER_CACHE_ENABLE), on a read-only mapping
+/// too: neither throws data away.
+#[cfg(target_arch = "aarch64")]
+unsafe fn dcache(mut a: usize, end: usize, invalidate: bool) {
+    let ctr: u64;
+    core::arch::asm!("mrs {0}, ctr_el0", out(reg) ctr);
+    let line = 4usize << ((ctr >> 16) & 0xf);
+    a &= !(line - 1);
+    if invalidate {
+        while a < end {
+            core::arch::asm!("dc civac, {0}", in(reg) a);
+            a += line;
+        }
+    } else {
+        while a < end {
+            core::arch::asm!("dc cvac, {0}", in(reg) a);
+            a += line;
+        }
+    }
+    core::arch::asm!("dsb sy");
+}
+
+/// The counter's time in ns (as `server::Board::now_ns`).
+fn clock_ns() -> u64 {
+    let (count, freq) = counter();
+    (count / freq) * 1_000_000_000 + (count % freq) * 1_000_000_000 / freq
+}
+
+#[cfg(fogona_beam)]
+fn intf(off: usize) -> u32 {
+    unsafe { ((INTF + intf_beam::INTF_IN_PAGE + off) as *const u32).read_volatile() }
+}
+
+/// Moto G Play 2024: the beam (believed once it checked out), in static
+/// memory rather than on Display's two pages of stack (Display is one thread).
+#[cfg(fogona_beam)]
+static mut SCAN: intf_beam::Scanner = intf_beam::Scanner::new();
+
+#[cfg(fogona_beam)]
+fn scan() -> &'static mut intf_beam::Scanner {
+    unsafe { &mut *core::ptr::addr_of_mut!(SCAN) }
+}
+
 fn ovl(reg: usize) -> u32 {
     if cfg!(moto_board) {
         unsafe { ((OVL + reg) as *const u32).read_volatile() }
@@ -325,7 +394,7 @@ fn ovl(reg: usize) -> u32 {
 
 impl Board {
     fn fb_back_va(&self) -> usize {
-        if cfg!(fogona_board) && self.scanout_db {
+        if FLIPS && self.scanout_db {
             SCANOUT_BUFFERS[self.fb_back & 1]
         } else {
             SCANOUT
@@ -446,6 +515,16 @@ impl Board {
         let master = mdss_r32(FG_CTL_0 + CTL_INTF_MASTER);
         let timing_en = mdss_r32(FG_INTF_1 + INTF_TIMING_EN);
         if ver == 0 || ver == 0xffff_ffff || (active & CTL_INTF1_BIT) == 0 || (master & CTL_INTF1_BIT) == 0 || (timing_en & 1) == 0 {
+            return;
+        }
+        // the counters on before anything waits on them (the supervisor turns them on at boot;
+        // a frame count that never moved would hold every wait for a flip to its 25 ms limit)
+        if mdss_r32(FG_INTF_1 + INTF_FRAME_LINE_COUNT_EN) & 3 != 3 {
+            mdss_w32(FG_INTF_1 + INTF_FRAME_LINE_COUNT_EN, 3);
+        }
+        // With the beam (the default: image/packages/build.py `fogona_beam`) one scanout
+        // buffer as the boot loader set it up, written behind the scan line: no flips, no layer.
+        if cfg!(fogona_beam) {
             return;
         }
         let cur_addr = mdss_r32(FG_VIG0 + SSPP_SRC0_ADDR);
@@ -608,7 +687,7 @@ impl Board {
         // frame and late ones, the interrupts and the stray ones, the front surface.
         put(13, d.comp.flips & 0xffff | d.comp.late_flips << 16);
         put(14, self.frame_irqs & 0xffff | self.frame_strays << 16);
-        let (front_w, pend_w, back_w) = if cfg!(fogona_board) && self.scanout_db {
+        let (front_w, pend_w, back_w) = if FLIPS && self.scanout_db {
             (
                 (self.fb_front & 0xff) as u32,
                 self.fb_pending.map_or(0xff, |(b, _)| b as u32 & 0xff),
@@ -725,8 +804,9 @@ fn counter() -> (u64, u64) {
 #[cfg(target_arch = "aarch64")]
 unsafe fn copy64(mut dst: *mut u32, mut src: *const u32, mut n: usize) {
     // Both surfaces start on page boundaries and use the same row offset.
-    // Fogona scanout is device memory. Align the pair transfers even when a
-    // dirty rectangle starts partway through a row.
+    // Align the pair transfers even when a dirty rectangle starts partway
+    // through a row (fogona scanout was Device memory, which needs it; built
+    // without FOGONA_CACHED_SCANOUT it still is).
     while n != 0 && (dst as usize & 15) != 0 {
         dst.write_volatile(src.read_volatile());
         dst = dst.add(1);
@@ -797,6 +877,31 @@ impl Hardware for Board {
     fn set_open_gpu_dma(&mut self, buf: usize, gpu_dma: bool) {
         self.gpu_dma[buf & 1] = gpu_dma;
     }
+    fn open_surface(&mut self, buf: usize) -> Option<&[u32]> {
+        // Mapped here read-only and cached on every board (supervisor.c
+        // `open_surface`). Its lines in this cache are never stale: the
+        // runtime cleans and invalidates the rows it has the GPU write
+        // before it hands them to the GPU (runtime/open/scanout.rs
+        // `target_gpu`), and Display reads only the surface shown, which
+        // the runtime does not write (flip.rs).
+        Some(unsafe { core::slice::from_raw_parts(OPEN_SURFACE[buf & 1] as *const u32, PIXELS) })
+    }
+    fn put_row(&mut self, y: u32, x0: u32, px: &[u32]) {
+        // 32 bytes a pass, stores aligned (copy64: Device memory needs it).
+        if y >= scene::H || x0 >= W || px.len() > (W - x0) as usize {
+            return;
+        }
+        // (the buffer written next: with page-flipped scanout, not the one shown)
+        let dst = (self.fb_back_va() + (y * W + x0) as usize * 4) as *mut u32;
+        #[cfg(target_arch = "arm")]
+        unsafe {
+            blit::copy(core::slice::from_raw_parts_mut(dst, px.len()), px);
+        }
+        #[cfg(not(target_arch = "arm"))]
+        unsafe {
+            copy64(dst, px.as_ptr(), px.len());
+        }
+    }
     fn blit_open(&mut self, buf: usize, r: Rect) -> bool {
         if !self.ensure_gpu_active() || r.x0 != 0 || r.x1 != W || r.y0 >= r.y1 || (r.y1 - r.y0) < 64 {
             return false;
@@ -821,16 +926,38 @@ impl Hardware for Board {
             }
         }
         let h = r.y1 - r.y0;
-        let target = if cfg!(fogona_board) && self.scanout_db && (self.fb_back & 1) == 1 { 3 } else { 2 };
+        let target = if FLIPS && self.scanout_db && (self.fb_back & 1) == 1 { 3 } else { 2 };
         let rep = Message::new(0x10, idx as u32, target).with_arg((r.y0 << 16) | h).call(SLOT_GPU);
-        if rep.op == OK {
+        let ok = rep.op == OK;
+        if ok {
             self.gpu_blits = self.gpu_blits.wrapping_add(1);
-            true
-        } else {
-            false
         }
+        // Cached scanout: the GPU wrote these rows in memory behind this
+        // cache (the call returns once its fence passed). Lines it may still
+        // hold of them, strays next to rows it drew, go now: read back they
+        // would be stale, and written back over the GPU's pixels.
+        #[cfg(all(fogona_cached_scanout, target_arch = "aarch64"))]
+        if ok {
+            for (s0, s1) in self.touched.swept(r.y0, r.y1) {
+                unsafe { dcache(SCANOUT + (s0 * W) as usize * 4, SCANOUT + (s1 * W) as usize * 4, true) };
+            }
+        }
+        ok
     }
     fn clean(&mut self, y0: u32, y1: u32) {
+        // Moto G Play 2024, scanout cached: the rows to memory, where the
+        // display engine reads them, and out of this cache (the GPU writes
+        // the same memory behind it: scanout_cache.rs). (The tail words, the
+        // QEMU viewer's record and the budget, nothing reads here: they may
+        // stay in the cache.)
+        #[cfg(fogona_cached_scanout)]
+        if y0 < y1 {
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                dcache(SCANOUT + (y0 * W) as usize * 4, SCANOUT + (y1.min(scene::H) * W) as usize * 4, true);
+            }
+            self.touched.add(y0, y1);
+        }
         // QEMU models no cache: its viewer reads guest memory as written.
         if !cfg!(moto_board) {
             return;
@@ -863,13 +990,13 @@ impl Hardware for Board {
         alphabet.iter().position(|&a| a == c).and_then(|i| glyphs.get(i)).copied()
     }
     fn has_open_layer(&mut self) -> bool {
-        self.engine.is_some() || (cfg!(fogona_board) && self.zc_ready)
+        self.engine.is_some() || (FLIPS && self.zc_ready)
     }
     fn open_layer_shadow_latched(&self) -> bool {
-        cfg!(fogona_board) && self.zc_ready
+        FLIPS && self.zc_ready
     }
     fn open_layer(&mut self, rows: Option<Rect>, buf: usize) -> bool {
-        if cfg!(fogona_board) && self.zc_ready {
+        if FLIPS && self.zc_ready {
             return match rows {
                 Some(r) => {
                     if r.is_empty() || r.x0 != 0 || r.x1 != W || r.y1 != scene::H || r.y0 == 0 {
@@ -918,7 +1045,7 @@ impl Hardware for Board {
         // for scanout in `clean`). Whole rows: one contiguous range. On Fogona,
         // GPU-DMA-written surfaces are already in DRAM so cache clean is skipped.
         #[cfg(target_arch = "aarch64")]
-        if ((cfg!(moto_board) && self.engine.is_some()) || (cfg!(fogona_board) && self.zc_ready)) && r.y0 < r.y1 {
+        if ((cfg!(moto_board) && self.engine.is_some()) || (FLIPS && self.zc_ready)) && r.y0 < r.y1 {
             let idx = buf & 1;
             if cfg!(fogona_board) && self.gpu_dma[idx] {
                 return;
@@ -1001,7 +1128,7 @@ impl Hardware for Board {
         }
     }
     fn scanout_double_buffered(&self) -> bool {
-        cfg!(fogona_board) && self.scanout_db
+        FLIPS && self.scanout_db
     }
     fn scanout_ready(&self) -> bool {
         !self.scanout_double_buffered() || (self.fb_pending.is_none() && self.zc_pending.is_none())
@@ -1065,6 +1192,16 @@ impl Hardware for Board {
         self.fb_stale[back].subtract(r);
         self.fb_stale[front].add(r);
         self.fb_dirty = true;
+    }
+    fn scanout_sync_back(&mut self) {
+        if !self.scanout_double_buffered() || self.fb_pending.is_some() {
+            return;
+        }
+        let (front, back) = (self.fb_front & 1, self.fb_back & 1);
+        let sync = self.fb_stale[back].take();
+        for piece in sync.rects() {
+            self.copy_fb_rect(front, back, *piece);
+        }
     }
     fn scanout_commit(&mut self) {
         if !self.scanout_double_buffered() || self.fb_pending.is_some() || self.zc_pending.is_some() {
@@ -1177,7 +1314,7 @@ impl Board {
     /// completed, as with the wrong polarity). True: a surface went on the
     /// layer, and the Open Runtime may draw into the other.
     fn frame_signal(&mut self, d: &mut server::Display) -> bool {
-        if cfg!(fogona_board) && self.scanout_db {
+        if FLIPS && self.scanout_db {
             self.frame_masked = true;
             self.frame_irqs = self.frame_irqs.wrapping_add(1);
             let status = mdss_r32(FG_MDP_TOP + MDP_INTR_STATUS);
@@ -1240,12 +1377,41 @@ impl Board {
         }
         flipped
     }
+
+    /// The beam (Moto G Play 2024): the line since row 0 of the panel's
+    /// frame began (rows 0..1600 are sent on lines 0..1600, then the
+    /// blanking up to the second number, the lines a frame: about 2900 at
+    /// 60 Hz, 1940 at 90 Hz) and the lines a frame. None until the counter
+    /// checked out (intf_beam.rs: a burst at start, three later reads), if
+    /// it was refused, while it stands still (the engine stopped), and on
+    /// every other board. One read of a register (about 0.2 us); never the
+    /// checks themselves (`beam_check`, between requests: a burst spins 4 ms,
+    /// never in the middle of a print).
+    fn beam_line(&mut self) -> Option<(u32, u32)> {
+        #[cfg(fogona_beam)]
+        if scan().on() {
+            return scan().step(&mut intf, &mut clock_ns).0.map(|p| (p.line, p.vtotal));
+        }
+        None
+    }
+
+    /// Until the beam is believed or refused, each pass of the loop reads it
+    /// once more (the checks need reads 120 ms to 1 s after the burst; a
+    /// burst the clock disturbed is tried again here a second later).
+    fn beam_check(&mut self) {
+        #[cfg(fogona_beam)]
+        if scan().probing() {
+            let _ = scan().step(&mut intf, &mut clock_ns);
+        }
+    }
 }
 
 impl server::Board for Board {
     fn now_ns(&mut self) -> u64 {
-        let (count, freq) = counter();
-        (count / freq) * 1_000_000_000 + (count % freq) * 1_000_000_000 / freq
+        clock_ns()
+    }
+    fn scan_line(&mut self) -> Option<(u32, u32)> {
+        self.beam_line()
     }
     fn ring_live(&mut self) -> bool {
         ring(1) == RING_LIVE
@@ -1362,6 +1528,8 @@ pub fn run() -> ! {
         sequence: 0,
         gpu_state: 0,
         gpu_dma: [false; 2],
+        #[cfg(fogona_cached_scanout)]
+        touched: scanout_cache::Touched::new(),
         scanout_db: false,
         fb_front: 0,
         fb_back: 1,
@@ -1378,6 +1546,9 @@ pub fn run() -> ! {
         fg_boot_layer0: (1 << 24) | (2 << 0),
     };
     board.probe();
+    // The beam's registers and its burst (4 ms), once, before anything is
+    // drawn; then checked on the loop's passes (`beam_check`).
+    board.beam_check();
     // The end-of-frame interrupt once, to see it come (the status page's count).
     if board.engine.is_some() {
         board.want_frame_done(true);
@@ -1422,11 +1593,13 @@ pub fn run() -> ! {
             }
             let now = board.now_ns();
             board.publish(&d, now);
+            board.beam_check();
             continue;
         }
         d.call(&mut board, badge, m).reply();
         // After the answer: the caller does not wait for the status page.
         let now = board.now_ns();
         board.publish(&d, now);
+        board.beam_check();
     }
 }

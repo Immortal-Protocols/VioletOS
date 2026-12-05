@@ -366,18 +366,17 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 # handset's panel firmware is outside its catalog) it is built
                 # for speed (opt-level=s; tools/loop_bench.py measures it).
                 "-Copt-level=s" if name == "open" and arch == "aarch64" and target in ("qemu", "moto") else
+                # On fogona the drivers that wait on a bus are too (the fingerprint sensor, the
+                # power chip, the touch controller): with the screen's timing and multi-touch the
+                # catalog passed its window (December 3, 2026). Display and audio stay at s.
                 "-Copt-level=z" if name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files")
-                or (arch == "aarch64" and target == "moto") else "-Copt-level=s",
-                # The Open Runtime is also optimised together with core and
-                # alloc (fat LTO): their unused generic code goes, which keeps
-                # the handset catalog inside its 1 MiB banks.
-                # On AArch64 every package is: the handset's catalog holds the
-                # Bluetooth service and the file bridge beside everything else
-                # within its fixed 1.4375 MiB (package_format.HANDSET_LIMIT),
-                # and LTO takes 4 to 12 KiB from nine of its drivers (56 KiB in all).
-                # AArch32's packages stay as they were.
-                *(["-Clto=fat"] if name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files")
-                  or arch == "aarch64" else []),
+                or (arch == "aarch64" and target == "moto")
+                or (arch == "aarch32" and name in ("display", "storage", "radio", "audio", "touch", "power", "camera", "launcher"))
+                or (target == "fogona" and name in ("fingerprint", "power", "touch", "storage", "radio", "display", "camera", "audio")) else "-Copt-level=s",
+                # Every package uses fat LTO so unused generic code from core/alloc
+                # drops out and both the 32-bit (1 MiB) and 64-bit (1.4375 MiB)
+                # catalogs stay inside their fixed boot windows.
+                "-Clto=fat",
                 *(["--cfg", "preserve_plain_volume"] if name == "storage" and target == "fogona" else []),
                 # The file bridge runs data.rs as /data's holder (services/files).
                 *(["--cfg", "files_bridge"] if name == "files" else []),
@@ -389,11 +388,9 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 # The process manager counts its heap's free bytes (heap.rs
                 # FREE, sys.rs `heap_low`); no other component pays for it.
                 *(["--cfg", "heap_free"] if name == "procmgr" else []),
-                # On AArch32 the Open Runtime, the process manager, the
-                # Sentinel and Runtime are Thumb-2 (a quarter smaller): the
-                # 32-bit handset's catalog has to hold the process manager
-                # within its 1.25 MiB beside everything it held before.
-                *(["-Ctarget-feature=+thumb-mode"] if name in ("open", "procmgr", "sentinel", "runtime") and arch == "aarch32" else []),
+                # On AArch32 build packages as Thumb-2 (roughly a quarter smaller) so the
+                # 32-bit catalog stays well inside its 1 MiB / 1.25 MiB boot windows.
+                *(["-Ctarget-feature=+thumb-mode"] if arch == "aarch32" else []),
                 # One codegen unit: smaller code.
                 "-Ccodegen-units=1",
                 *(["--cfg", "daily_audio", "--cfg", "fogona_speaker"] if audio_backend and name == "power" else []),
@@ -404,7 +401,21 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 *(["--cfg", "fogona_wlan"] if radio_objects and name in ("radio", "launcher") else []),
                 *(["--cfg", "moto_touch_assets"] if target == "moto" and name == "touch" else []),
                 *(["--cfg", "moto_board"] if target=="moto" and name in ("power", "open", "launcher", "display", "procmgr", "files", "storage") else []),
-                *(["--cfg", "fogona_board"] if target=="fogona" and name in ("open", "procmgr", "files", "storage") else []),
+                *(["--cfg", "fogona_board"] if target=="fogona" and name in ("open", "procmgr", "files", "storage", "display") else []),
+                # The Moto G Play 2024's screen timing. By default the panel's beam (Faceplate round
+                # four, targets/moto-g-play-2024/intf_beam.rs): one scanout buffer, the Open Runtime
+                # holding presents for the scan line and Display writing behind it, from MDSS
+                # INTF_1's line counter (the supervisor turns it on and maps its page). With
+                # VIOLET_FOGONA_FLIP=1 the page flips of PR 148 instead: two scanout buffers and the
+                # zero-copy layer flipped on the panel's VSync (services/display/process.rs). On the
+                # phone (December 3, 2026) the beam ran the opens and closes at 16.5 ms a frame, none
+                # over 17.3 ms; the flips at 17-18 ms with frames of 30 ms, to be tuned.
+                *(["--cfg", "fogona_beam"] if target == "fogona" and name in ("open", "display")
+                  and os.environ.get("VIOLET_FOGONA_FLIP") != "1" else []),
+                # The app's own pixels reach the top of the glass and Display prints the band over
+                # them (system/compositor/server.rs `over_app`): the handset, and the emulator when
+                # it is to look like the handset (tools/sim.py sets VIOLET_PHONE_BAND=1).
+                *(["--cfg", "band_over_app"] if name in ("open", "display") and (target == "fogona" or (target == "qemu" and os.environ.get("VIOLET_PHONE_BAND") == "1")) else []),
                 *(["--cfg", "fogona_fp_rpmb"] if target=="fogona" and name == "storage" and fingerprint_backend else []),
                 *(["--cfg", "fogona_gpu"] if gpu_backend is not None and name == "display" else []),
                 # The SM6225's cores have the ARMv8 SHA-256 instructions: the

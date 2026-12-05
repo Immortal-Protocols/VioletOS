@@ -1,0 +1,194 @@
+use crate::{bento::TileSize, ui::App};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{HashMap, HashSet},
+    fs, io,
+};
+
+const FILE: &str = "/data/home.layout";
+const TEMP: &str = "/data/home.layout.tmp";
+pub const SUGGEST: &str = "suggest-";
+/// The reference's offer of an application that is not there (the Mac draws the design's
+/// scenes with it; the phone shows only what is built: `on_home`).
+const CATALOG: [(&str, &str, &str); 5] = [
+    ("weather", "Weather", "weather"),
+    ("browser", "Browser", "ladybird"),
+    ("camera", "Camera", "obskura"),
+    ("messages", "Messages", "buzz"),
+    ("calendar", "Calendar", "calendar"),
+];
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Layout {
+    pub order: Vec<String>,
+    pub hidden: HashSet<String>,
+    pub sizes: HashMap<String, TileSize>,
+    /// The games that have a tile on Home (`homeGames`, Round 25): set in the Arcade, so kept
+    /// in the shared settings (games.rs), not in this file. Read when Home is shown.
+    #[serde(skip)]
+    pub games: Vec<String>,
+}
+impl Layout {
+    pub fn load() -> Self {
+        let mut layout: Self = fs::read(FILE)
+            .ok()
+            .and_then(|s| serde_json::from_slice(&s).ok())
+            .unwrap_or_default();
+        layout.games = crate::games::read();
+        layout
+    }
+    /// The application `id` leaves Home (its tile went into the bin). A game goes back to being
+    /// only in the Arcade (it is taken out of `homeGames`); anything else is hidden.
+    pub fn take_off(&mut self, id: &str) {
+        if crate::games::is_game(id) {
+            self.games = crate::games::with(&self.games, id, false);
+            if !crate::games::write(&self.games) {
+                println!("home: the games on Home could not be kept");
+            }
+        } else {
+            self.hidden.insert(id.to_string());
+        }
+    }
+    pub fn save(&self) -> io::Result<()> {
+        fs::write(TEMP, serde_json::to_vec(self)?)?;
+        fs::rename(TEMP, FILE)
+    }
+    pub fn visible(&self, installed: &[App], visit: usize) -> Vec<App> {
+        let mut apps: Vec<_> = installed
+            .iter()
+            // Faceplate opens the system Agent from the power key or Settings.
+            .filter(|a| a.name != "agent")
+            // a game lives in the Arcade; it has a tile on Home only if its owner put one there
+            // (Round 25), and then whether it was hidden before does not matter
+            .filter(|a| if crate::games::is_game(&a.name) { self.games.contains(&a.name) } else {
+                // only what is built for this design (3 December: "remove all the apps from the
+                // home screen we haven't built"); the rest stays installed, off Home
+                (!PHONE || on_home(&a.name)) && (!self.hidden.contains(&a.name) || protected(&a.name))
+            })
+            .cloned()
+            .collect();
+        apps.sort_by_key(|a| {
+            self.order
+                .iter()
+                .position(|n| n == &a.name)
+                .unwrap_or(usize::MAX)
+        });
+        // round 29: Community is not built (taken off, "make it the build screen ... don't like
+        // it yet"); its tile stays on Home and opens its page in the Store, "not built yet · Ask
+        // the agent", even where the earlier Community (round 27) is still installed
+        if PHONE && !self.hidden.contains(&format!("{SUGGEST}community")) {
+            apps.push(App { name: format!("{SUGGEST}community"), title: "Community".to_string() });
+        }
+        // (on the phone no tile offers an application that is not built: the Store has them)
+        let options: Vec<_> = CATALOG
+            .iter()
+            .filter(|(id, label, alias)| {
+                !PHONE
+                    && !self.hidden.contains(&format!("{SUGGEST}{id}"))
+                    && !installed.iter().any(|a| a.name == *alias || a.name == *id || a.title.eq_ignore_ascii_case(label))
+            })
+            .collect();
+        if !options.is_empty() {
+            let (id, title, _) = options[visit % options.len()];
+            apps.push(App { name: format!("{SUGGEST}{id}"), title: title.to_string() })
+        }
+        apps
+    }
+}
+
+/// The phone (and its emulator), not the Mac that draws the design's scenes.
+const PHONE: bool = cfg!(not(target_os = "macos"));
+
+/// The applications other than games that Home shows on the phone: the design's own (os/shell.js
+/// CORE at 6c4c3f4: Music, Recorder, Calculator, Compass, Notes, Maps, the Arcade, Health,
+/// Pixels, the Store and Settings; Chess and Meld are games, on Home when their owner puts them
+/// there, games.rs). Community is not built (round 29): its tile is the Store's offer of it
+/// (`visible`), never the earlier application.
+pub fn on_home(name: &str) -> bool {
+    matches!(
+        name,
+        "music" | "locomo" | "recorder" | "calculator" | "compass" | "notes" | "faceplate-notes" | "maps" | "arcade"
+            | "health" | "pixels" | "store" | "violet-repos" | "settings"
+    )
+}
+pub fn protected(id: &str) -> bool {
+    matches!(id, "settings" | "store" | "violet-repos")
+}
+pub fn open_suggestion(app: &App) -> bool {
+    if app.name.starts_with(SUGGEST) {
+        let path = "/tmp/.faceplate-suggestion";
+        if fs::write(path, app.name.trim_start_matches(SUGGEST)).is_ok() {
+            if violet::sys("open /apps/store") != "ok" {
+                let _ = fs::remove_file(path);
+            }
+        }
+        true
+    } else {
+        false
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn hides_and_restores_without_reinstalling() {
+        let _look = violet::faceplate::look::hold_worn();
+        let installed: Vec<_> = ["notes", "settings", "weather", "music"]
+            .iter()
+            .map(|n| App {
+                name: n.to_string(),
+                title: n.to_string(),
+            })
+            .collect();
+        let mut layout = Layout::default();
+        layout.order = vec!["music".into(), "notes".into()];
+        layout.hidden.insert("notes".into());
+        layout.hidden.insert("settings".into());
+        let names: Vec<_> = layout
+            .visible(&installed, 0)
+            .into_iter()
+            .map(|a| a.name)
+            .collect();
+        // on the phone weather, not built for the design, stays installed, off Home, and no
+        // tile offers what is not there; the Mac draws the reference's Home
+        if PHONE {
+            assert_eq!(names, ["music", "settings", "suggest-community"]);
+        } else {
+            assert_eq!(names, ["music", "settings", "weather", "suggest-browser"]);
+        }
+        layout.hidden.remove("notes");
+        assert_eq!(layout.visible(&installed, 1)[1].name, "notes");
+    }
+
+    fn listed(names: &[&str]) -> Vec<App> {
+        names.iter().map(|n| App { name: n.to_string(), title: n.to_string() }).collect()
+    }
+
+    #[test]
+    fn on_the_phone_home_keeps_the_designs_apps_and_the_arcade_and_no_game() {
+        let _look = violet::faceplate::look::hold_worn();
+        let installed = listed(&["music", "meld", "moonlander", "hypernova", "orbit", "ladybird", "bitchat", "fingerid", "chess", "arcade", "community"]);
+        let mut names: Vec<_> = installed.iter().filter(|a| on_home(&a.name)).map(|a| a.name.clone()).collect();
+        names.sort();
+        assert_eq!(names, ["arcade", "music"]);
+    }
+
+    /// Round 25: a game is on Home only once its owner put it there (the Arcade's key), even if
+    /// its tile had been taken off before; taken off Home it is only in the Arcade again.
+    #[test]
+    fn a_game_has_a_tile_on_home_only_while_its_owner_keeps_it_there() {
+        let _look = violet::faceplate::look::hold_worn();
+        let installed = listed(&["music", "arcade", "chess", "meld", "moonlander", "settings"]);
+        let mut layout = Layout::default();
+        let names = |layout: &Layout| -> Vec<String> { layout.visible(&installed, 0).into_iter().map(|a| a.name).filter(|n| !n.starts_with(SUGGEST)).collect() };
+        assert_eq!(names(&layout), ["music", "arcade", "settings"], "Chess has no tile on Home by default");
+        layout.hidden.insert("meld".into());
+        layout.games = vec!["meld".into(), "chess".into()];
+        assert_eq!(names(&layout), ["music", "arcade", "chess", "meld", "settings"]);
+        // (`take_off` keeps the list in the shared settings; here only the list is changed)
+        layout.games = crate::games::with(&layout.games, "chess", false);
+        assert_eq!(names(&layout), ["music", "arcade", "meld", "settings"]);
+        assert!(!layout.hidden.contains("chess"), "a game taken off Home is not hidden: it stays in the Arcade");
+    }
+}

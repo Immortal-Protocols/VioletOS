@@ -1,6 +1,7 @@
 //! PM6125 PON (SPMI v5), SE2 fuel gauges (CW2217B / RT9426A / SM5602) & speaker amps,
 //! and SE1 battery chargers (SGM41542 / BQ25890 / SC89890H).
 use crate::process::charger::{self, Charger, FOGONA_CANDIDATES};
+use crate::process::motor;
 use crate::process::policy::{AccelSample, Board, DvfsStep, Opp, Reading, Snapshot, Zone};
 use crate::protocol::*;
 
@@ -48,6 +49,177 @@ mod restart;
 
 pub fn prepare_bootloader() -> Message {
     if restart::prepare(pon_read, pon_write) { Message::result(1) } else { Message::error(OFFLINE) }
+}
+
+// ---------- The vibration motor: PM6125 GPIO9 switches its LDO ----------
+// The decisions (the gate, the steps) are services/power/motor.rs's.
+
+/// APID 0x80's observer channel; each APID's is 0x80 bytes on (PON 0x8e at
+/// 0x0900_0700, GPIO5 0x98 at 0x0900_0c00), APIDs 0x80..=0x9f in this page.
+const OBSERVER: usize = 0x0900_0000;
+/// EE0's write channel for APID 0x9c (phys 0x027c0000, fogona_supervisor.h).
+const MOTOR_WRITE: usize = 0x0901_b000;
+
+fn observer_apid(apid: u8, register: u8) -> Option<u8> {
+    if !(0x80..=0x9f).contains(&apid) {
+        return None;
+    }
+    observer_read(OBSERVER + usize::from(apid - 0x80) * 0x80, register)
+}
+
+/// EXT_WRITEL of one byte on APID 0x9c's channel (as `pon_write`): the
+/// arbiter's status (1 done, 2 failed, 4 denied, 8 dropped; 0 no answer).
+/// Only ever called through motor.rs `bring_up` (behind its gate) and,
+/// once that found the motor ready, by `Motor::set`.
+fn motor_write(register: u8, byte: u8) -> u8 {
+    unsafe {
+        let base = MOTOR_WRITE as *mut u32;
+        base.add(4).write_volatile(u32::from(byte));
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+        base.write_volatile(u32::from(register) << 4);
+        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
+        for _ in 0..2048 {
+            let status = base.add(2).read_volatile() & 15;
+            if status != 0 {
+                return status as u8;
+            }
+        }
+    }
+    0
+}
+
+/// Passes of Power's loop (one every few ms, below) on which an off that the
+/// arbiter refused is tried again before Power stops waking for it.
+const OFF_RETRIES: u8 = 200;
+
+struct Motor {
+    survey: motor::Survey,
+    refusal: Option<motor::Refusal>,
+    state: u8,
+    player: motor::Player,
+    /// An off the arbiter refused: tried again on every pass (and Power
+    /// wakes for it every 5 ms this many more times).
+    stuck: u8,
+}
+
+impl Motor {
+    /// Every boot: the reads, the gate, and only then the motor set off and
+    /// enabled, each register read back (motor.rs `bring_up`).
+    fn start() -> Self {
+        let s = motor::bring_up(observer_apid, motor_write);
+        Self { survey: s.survey, refusal: s.refusal, state: s.state, player: motor::Player::new(), stuck: 0 }
+    }
+
+    fn set(&mut self, on: bool) {
+        if self.state != motor::STATE_READY {
+            return;
+        }
+        let mut write = motor_write;
+        if motor::apply(&motor::level_writes(on), &mut write).is_ok() {
+            return;
+        }
+        // The bus refused: never leave it on, nor half on.
+        self.player.stop();
+        let mut refused = None;
+        for _ in 0..3 {
+            match motor::apply(&motor::level_writes(false), &mut write) {
+                Ok(()) => return,
+                Err(r) => refused = Some(r),
+            }
+        }
+        // Off would not go through: no more patterns this boot, and off is
+        // tried again on every pass until it does.
+        self.state = motor::STATE_WRITE_FAILED;
+        self.refusal = refused;
+        self.stuck = OFF_RETRIES;
+    }
+
+    /// An off that was refused, tried again.
+    fn unstick(&mut self) {
+        if self.stuck > 0 {
+            let mut write = motor_write;
+            self.stuck = if motor::apply(&motor::level_writes(false), &mut write).is_ok() { 0 } else { self.stuck - 1 };
+        }
+    }
+
+    fn report(&self, m: &mut Message) {
+        let r = self.survey.report(self.state, self.refusal);
+        m.data.copy_from_slice(&r[..32]);
+        m.tail.copy_from_slice(&r[32..]);
+    }
+}
+
+impl Hardware {
+    /// EXECUTE POWER_HAPTIC|count (protocol.rs): the pattern starts before
+    /// the reply. `live`: the timekeeper wakes Power for each step's end;
+    /// without it the pattern is played here with busy waits, cut to
+    /// motor::SYNC_MAX_MS. The reply is the power key's reading (`key`).
+    pub fn haptic(&mut self, count: u32, data: &[u8], now_us: u64, live: bool) -> Message {
+        if self.motor.state == motor::STATE_READY {
+            if let Some(p) = motor::Pattern::decode(count, data) {
+                if live {
+                    let on = self.motor.player.start(p, now_us);
+                    self.motor.set(on);
+                } else {
+                    if self.motor.player.stop().is_some() {
+                        self.motor.set(false);
+                    }
+                    for (i, &ms) in p.cut(motor::SYNC_MAX_MS).steps().iter().enumerate() {
+                        self.motor.set(i % 2 == 0);
+                        if self.motor.state != motor::STATE_READY {
+                            break;
+                        }
+                        spin_us(u64::from(ms) * 1000);
+                    }
+                    self.motor.set(false);
+                }
+            }
+        }
+        let mut reply = key();
+        self.motor.report(&mut reply);
+        reply
+    }
+
+    /// GET POWER_HAPTIC: the motor's report.
+    pub fn motor_status(&self) -> Message {
+        let mut reply = Message::result(0);
+        self.motor.report(&mut reply);
+        reply
+    }
+
+    /// Ends the step that is due (called on every pass of Power's loop).
+    pub fn motor_tick(&mut self, now_us: u64) {
+        if let Some(on) = self.motor.player.advance(now_us) {
+            self.motor.set(on);
+        }
+        self.motor.unstick();
+    }
+
+    /// Milliseconds until the motor's step ends, while a pattern plays (or
+    /// until a refused off is tried again).
+    pub fn motor_wake_ms(&self, now_us: u64) -> Option<u64> {
+        self.motor.player.wake_in_ms(now_us).or((self.motor.stuck > 0).then_some(5))
+    }
+
+    pub fn motor_playing(&self) -> bool {
+        self.motor.player.playing()
+    }
+}
+
+fn spin_us(us: u64) {
+    let (frequency, start): (u64, u64);
+    unsafe {
+        core::arch::asm!("mrs {}, cntfrq_el0", out(reg) frequency);
+        core::arch::asm!("isb", "mrs {}, cntvct_el0", out(reg) start);
+    }
+    let span = frequency * us / 1_000_000;
+    loop {
+        let now: u64;
+        unsafe { core::arch::asm!("isb", "mrs {}, cntvct_el0", out(reg) now) };
+        if now.wrapping_sub(start) >= span {
+            break;
+        }
+    }
 }
 
 pub fn key() -> Message {
@@ -184,6 +356,7 @@ pub const ZONE: Zone = Zone {
 pub struct Hardware {
     pub charger: Charger,
     se1: Se1Bus,
+    motor: Motor,
 }
 
 #[cfg(daily_audio)]
@@ -197,6 +370,7 @@ impl Hardware {
         Self {
             charger: Charger::new(),
             se1: Se1Bus::new(),
+            motor: Motor::start(),
         }
     }
     pub fn start_point(&self) -> usize { 0 }

@@ -155,6 +155,7 @@ impl Runtime {
     /// The user answered a consent prompt for app `owner` (the trusted UI
     /// calls this): kept in /data/.grants for the next time.
     pub fn record_consent(&mut self, owner: &str, cap: Cap, allow: bool) {
+        if cap == Cap::Location && !allow { self.cancel_location(); }
         self.book.grants.record(owner, cap, allow);
         self.book.told.retain(|t| t.1 != cap.bit());
         self.save_grants();
@@ -175,6 +176,7 @@ impl Runtime {
     /// it starts with none of the answers given to whatever had that name,
     /// neither those kept in /data/.grants nor this boot's in the trusted UI.
     pub fn forget_consent(&mut self, name: &str) {
+        self.cancel_location();
         super::trusted_ui::forget_consent(name);
         self.book.grants.forget(name);
         self.save_grants();

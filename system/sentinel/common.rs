@@ -91,10 +91,12 @@ pub enum Cap {
     /// /dev/violet/agent: ask the paired Agent's model (the Mac's build
     /// model) to answer a prompt, read an image or fill in structured data.
     Llm = 12,
+    /// Foreground-only access to the handset location fix.
+    Location = 13,
 }
 
 /// Each capability and its word in a manifest.
-pub const CAPS: [(Cap, &str); 12] = [
+pub const CAPS: [(Cap, &str); 13] = [
     (Cap::Net, "net"),
     (Cap::AudioOut, "audio-out"),
     (Cap::Mic, "mic"),
@@ -107,6 +109,7 @@ pub const CAPS: [(Cap, &str); 12] = [
     (Cap::Jit, "jit"),
     (Cap::Biometrics, "biometrics"),
     (Cap::Llm, "llm"),
+    (Cap::Location, "location"),
 ];
 
 impl Cap {
@@ -138,7 +141,8 @@ pub const CONSENT: u16 = 1 << Cap::InstallApps as u8
     | 1 << Cap::Camera as u8
     | 1 << Cap::Bluetooth as u8
     | 1 << Cap::Jit as u8
-    | 1 << Cap::Llm as u8;
+    | 1 << Cap::Llm as u8
+    | 1 << Cap::Location as u8;
 
 /// Where the running program's bytes came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

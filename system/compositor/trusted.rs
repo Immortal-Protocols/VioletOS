@@ -25,7 +25,9 @@ pub const HEIGHT: u32 = 1600;
 /// The rows y0..y1 of an app's present that may reach the screen: none while
 /// an overlay is up, and never the band (scene.rs enforces the same in Display).
 pub fn app_rows(y0: u32, y1: u32, covered: bool) -> Option<(u32, u32)> {
-    let y0 = y0.max(BAND_H);
+    // (the band is drawn over the app's own top rows on a board that copies them: they are
+    // the app's too, and the beam is watched for them as well)
+    let y0 = if cfg!(band_over_app) { y0 } else { y0.max(BAND_H) };
     (!covered && y0 < y1).then_some((y0, y1))
 }
 
@@ -46,6 +48,8 @@ pub const CAP_INSTALL_APPS: u32 = 1 << 9;
 pub const CAP_JIT: u32 = 1 << 10;
 /// Requests to the paired Agent's model: policy.rs `Cap::Llm`.
 pub const CAP_LLM: u32 = 1 << 12;
+/// The phone's position, from the app in front only: policy.rs `Cap::Location`.
+pub const CAP_LOCATION: u32 = 1 << 13;
 pub const PAIR_NUMERIC: u8 = 1;
 pub const PAIR_JUST_WORKS: u8 = 2;
 pub const PAIR_PASSKEY: u8 = 3;
@@ -58,6 +62,7 @@ pub fn cap_words(cap: u32) -> Option<&'static str> {
         CAP_BLUETOOTH => "USE BLUETOOTH",
         CAP_JIT => "RUN CODE IT WRITES",
         CAP_LLM => "USE THE PAIRED AGENT",
+        CAP_LOCATION => "Use your location",
         _ => return None,
     })
 }

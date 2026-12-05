@@ -17,6 +17,7 @@ struct Line: Identifiable {
 }
 
 final class AgentModel: ObservableObject {
+    private let handsetDictation = HandsetDictation()
     enum CodexSignIn { case checking, required, inTerminal, signedIn }
 
     struct ModelDownloadProgress: Decodable, Equatable {
@@ -1253,6 +1254,7 @@ final class AgentModel: ObservableObject {
     func sendModel(_ message: [String: Any]) { link.send(message) }
 
     func unpair() {
+        handsetDictation.cancel()
         guard let key = phone?.key else { return }
         link.send(["t": "unpair"])
         host.forget(key)
@@ -1291,6 +1293,7 @@ final class AgentModel: ObservableObject {
             if let session = shieldSession { shield.disconnectAgent(session) }
             shieldSession = up ? UUID() : nil
             if !up {
+                handsetDictation.cancel()
                 shield.setEnabled(false)
                 disconnectPublisher()
                 // A transfer in flight is lost with the link: fail it now rather than at its timeout.
@@ -1337,6 +1340,8 @@ final class AgentModel: ObservableObject {
             log(s)
         case .direct(let addr):
             directPath = addr
+        case .dictationAudio(let id, let pcm):
+            handsetDictation.append(id, pcm: pcm)
         case .mic(let pcm):
             if let notice = phoneVoiceUnavailable {
                 sendPhoneVoiceNotice(notice, speech: pcm)
@@ -1646,6 +1651,19 @@ final class AgentModel: ObservableObject {
         case "locomo_favorite":
             if let raw = o["id"] as? String, let uuid = UUID(uuidString: raw) {
                 Task.detached(priority: .utility) { _ = try? LocomoPlugin.toggleFavorite(uuid) }
+            }
+        case "dictation":
+            guard let id = o["id"] as? UInt32, let action = o["action"] as? String else { return }
+            let reply: ([String: Any]) -> Void = { [weak self] packet in self?.link.send(packet) }
+            switch action {
+            case "start": handsetDictation.begin(id, reply: reply)
+            case "finish": handsetDictation.end(id, reply: reply)
+            case "cancel": handsetDictation.cancel(id)
+            default: break
+            }
+        case "typed":
+            if let text = o["text"] as? String, !text.isEmpty, text.utf8.count <= 4096 {
+                agent.text(text)
             }
         case "mic":
             if let listening = o["listening"] as? Bool {

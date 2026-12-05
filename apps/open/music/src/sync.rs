@@ -300,13 +300,13 @@ fn worker(cmd_rx: Receiver<SyncCmd>, evt: Sender<SyncEvent>) {
     if let Some((url, tok)) = &lan {
         if let Ok((200, body)) = lan_http(url, tok, "GET", "/v1/library", 10) {
             if let Ok(tracks) = serde_json::from_slice::<Vec<Track>>(&body) {
-                library::save_index(&tracks);
+                // (main.rs writes library.json as it takes these in: one writer)
                 let _ = evt.send(SyncEvent::LibraryUpdated(tracks));
             }
         }
     } else if mode == LinkMode::Relay {
         if let Some(tracks) = fetch_library_via_relay(&mut req_counter, &evt) {
-            library::save_index(&tracks);
+            // (main.rs writes library.json as it takes these in: one writer)
             let _ = evt.send(SyncEvent::LibraryUpdated(tracks));
         }
     }
@@ -324,12 +324,12 @@ fn worker(cmd_rx: Receiver<SyncCmd>, evt: Sender<SyncEvent>) {
                 if let Some((url, tok)) = &lan {
                     if let Ok((200, body)) = lan_http(url, tok, "GET", "/v1/library", 10) {
                         if let Ok(tracks) = serde_json::from_slice::<Vec<Track>>(&body) {
-                            library::save_index(&tracks);
+                            // (main.rs writes library.json as it takes these in: one writer)
                             let _ = evt.send(SyncEvent::LibraryUpdated(tracks));
                         }
                     }
                 } else if let Some(tracks) = fetch_library_via_relay(&mut req_counter, &evt) {
-                    library::save_index(&tracks);
+                    // (main.rs writes library.json as it takes these in: one writer)
                     let _ = evt.send(SyncEvent::LibraryUpdated(tracks));
                 }
             }
@@ -471,7 +471,7 @@ fn worker(cmd_rx: Receiver<SyncCmd>, evt: Sender<SyncEvent>) {
                         if let Some((url, tok)) = &lan {
                             if let Ok((200, body)) = lan_http(url, tok, "GET", "/v1/library", 10) {
                                 if let Ok(tracks) = serde_json::from_slice::<Vec<Track>>(&body) {
-                                    library::save_index(&tracks);
+                                    // (main.rs writes library.json as it takes these in: one writer)
                                     let _ = evt.send(SyncEvent::LibraryUpdated(tracks));
                                 }
                             }

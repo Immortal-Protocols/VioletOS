@@ -30,7 +30,7 @@ fn service(key: u32) -> u32 {
     match key {
         SAVE | FILE_LIST..=FILE_DELETE | APPSTORE => 6,
         PRESENT => 5,
-        SCAN | NETWORK | PROFILE | RADIO | RADIO_TEST | RELAY | WIFI_SECRET => 7,
+        SCAN | NETWORK | PROFILE | RADIO | RADIO_TEST | RELAY | WIFI_SECRET | LOCATION_FIX => 7,
         POWER | POWER_KEY => 8,
         CATALOG | INBOX | INSTALL | REMOVE => 9,
         _ => 0,
@@ -44,7 +44,7 @@ const STREAM_KEYS: [u32; STREAMS] = [CONTACT, RADIO, POWER, VOLUME, PLAYBACK, MI
 /// The component whose inventory bit gates a key.
 fn component(key: u32) -> u32 {
     match key {
-        RADIO | NETWORK | PROFILE | RADIO_TEST | SCAN | RELAY | WIFI_SECRET => 7,
+        RADIO | NETWORK | PROFILE | RADIO_TEST | SCAN | RELAY | WIFI_SECRET | LOCATION_FIX => 7,
         POWER | POWER_KEY => 8,
         SAVE | FILE_LIST..=FILE_DELETE | APPSTORE => 6,
         VOLUME | PLAYBACK | MICROPHONE => AUDIO_COMPONENT,
@@ -305,6 +305,7 @@ impl Runtime {
             }
             // The Open Runtime's Wi-Fi settings (the "wifi" commands in
             // /dev/violet/sys, which only /apps/wifi may use to join or leave).
+            (GET, LOCATION_FIX) if who == OPEN_APPS && (m.value == 0 || (self.focus == who && !self.asleep && !self.locked)) => self.forward(who, 7, m),
             (GET, SCAN | PROFILE) | (EXECUTE, PROFILE) if who == OPEN_APPS => self.forward(who, 7, m),
             // A network's credential (WPA3 password, 802.1X sign-in) for its next join.
             (EXECUTE, WIFI_SECRET) if who == OPEN_APPS => self.forward(who, 7, m),
@@ -340,6 +341,9 @@ impl Runtime {
             (EXECUTE, POWER) if who == OPEN_APPS && m.value & !0xff == POWER_LOCK => self.forward(who, 8, m),
             // The governor's mode, from the Open Runtime (only for the cable or a system app, sysui.rs).
             (EXECUTE, POWER) if who == OPEN_APPS && m.value & !0xff == POWER_DVFS => self.forward(who, 8, m),
+            // A haptic pattern on the motor, from the Open Runtime (it plays the apps' signals,
+            // rate-limited there; runtime/open/haptic.rs, services/power/motor.rs).
+            (EXECUTE, POWER) if who == OPEN_APPS && m.value & !0xff == POWER_HAPTIC => self.forward(who, 8, m),
             // Sleeps to RAM, automatic ones and the SPM's firmware choice (`power suspend`, `power spm-firmware`): the same.
             (EXECUTE, POWER) if who == OPEN_APPS && matches!(m.value & !0xff, POWER_SUSPEND | POWER_SUSPEND_FIRMWARE | POWER_SUSPEND_AUTO) =>
                 self.forward(who, 8, m),
@@ -744,6 +748,9 @@ mod tests {
             for value in [POWER_DVFS, POWER_DVFS | 1, POWER_DVFS | 0x13] {
                 assert_eq!(lane_of(&mut rt, who, EXECUTE, POWER, value) == Some(8), who == OPEN_APPS, "governor mode by {who}");
             }
+            // A haptic pattern: the Open Runtime only.
+            assert_eq!(lane_of(&mut rt, who, EXECUTE, POWER, POWER_HAPTIC | 1) == Some(8), who == OPEN_APPS, "haptic by {who}");
+            assert!(denied(&mut rt, who, EXECUTE, POWER, POWER_HAPTIC + 0x100));
             // Suspend to RAM: the same.
             for value in [POWER_SUSPEND, POWER_SUSPEND | 20, POWER_SUSPEND_FIRMWARE | 1, POWER_SUSPEND_AUTO | 1] {
                 assert_eq!(lane_of(&mut rt, who, EXECUTE, POWER, value) == Some(8), who == OPEN_APPS, "suspend {value:#x} by {who}");

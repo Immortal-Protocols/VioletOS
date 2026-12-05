@@ -56,6 +56,7 @@ impl Screen {
         if map == libc::MAP_FAILED {
             return Err(std::io::Error::last_os_error());
         }
+        crate::frame::start_mark("screen");
         Ok(Screen { file, pix: map as *mut u32 })
     }
 
@@ -89,6 +90,8 @@ impl Screen {
             bytes[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
         }
         let _ = self.file.write_all(&bytes);
+        crate::frame::presented();
+        crate::frame::start_mark("first frame");
     }
 
     /// Wait until the panel starts its next frame (SCREEN_IOC_WAIT_VSYNC);
@@ -142,6 +145,10 @@ pub const APPS_CHANGED: i32 = 5;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Event {
+    /// When the touch was sampled (the runtime's monotonic clock, microseconds): for a finger's
+    /// speed, which needs the times the samples were taken, not the times they were handled.
+    /// 0 for events made in the application.
+    pub t_us: u64,
     pub kind: u16,
     pub code: u16,
     pub x: i32,
@@ -170,6 +177,7 @@ pub fn events() -> std::io::Result<Events> {
         while f.read_exact(&mut raw).is_ok() {
             let word = |at: usize| i32::from_le_bytes(raw[at..at + 4].try_into().unwrap());
             let e = Event {
+                t_us: u64::from_le_bytes(raw[0..8].try_into().unwrap()),
                 kind: u16::from_le_bytes([raw[8], raw[9]]),
                 code: u16::from_le_bytes([raw[10], raw[11]]),
                 x: word(12),
@@ -424,7 +432,7 @@ mod pinch_tests {
     use super::*;
 
     fn evt(kind: u16, code: u16, x: i32, y: i32) -> Event {
-        Event { kind, code, x, y, value: 0 }
+        Event { t_us: 0, kind, code, x, y, value: 0 }
     }
 
     #[test]
