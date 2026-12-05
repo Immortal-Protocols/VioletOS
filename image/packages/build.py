@@ -371,6 +371,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 # catalog passed its window (December 3, 2026). Display and audio stay at s.
                 "-Copt-level=z" if name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files")
                 or (arch == "aarch64" and target == "moto")
+                or (arch == "aarch32" and name in ("display", "storage", "radio", "audio", "touch", "power", "camera", "launcher"))
                 or (target == "fogona" and name in ("fingerprint", "power", "touch", "storage", "radio", "display", "camera", "audio")) else "-Copt-level=s",
                 # The Open Runtime is also optimised together with core and
                 # alloc (fat LTO): their unused generic code goes, which keeps
@@ -397,7 +398,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 # Sentinel and Runtime are Thumb-2 (a quarter smaller): the
                 # 32-bit handset's catalog has to hold the process manager
                 # within its 1.25 MiB beside everything it held before.
-                *(["-Ctarget-feature=+thumb-mode"] if name in ("open", "procmgr", "sentinel", "runtime") and arch == "aarch32" else []),
+                *(["-Ctarget-feature=+thumb-mode"] if name in ("open", "procmgr", "sentinel", "runtime", "display") and arch == "aarch32" else []),
                 # One codegen unit: smaller code.
                 "-Ccodegen-units=1",
                 *(["--cfg", "daily_audio", "--cfg", "fogona_speaker"] if audio_backend and name == "power" else []),

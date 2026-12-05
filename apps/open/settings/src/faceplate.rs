@@ -1771,6 +1771,9 @@ impl Menu {
             self.stack.pop();
             self.list.set(self.scroll());
             self.slide = Some(false);
+            if self.page() == Page::Root {
+                println!("settings: Menu");
+            }
             return true;
         }
         false
@@ -1989,6 +1992,11 @@ impl Menu {
                 self.list.set(0.0);
                 self.slide = Some(true);
                 self.keys_go_with_the_page();
+                match page {
+                    Page::Time => println!("settings: Time"),
+                    Page::Apps => println!("settings: AgentApps"),
+                    _ => {}
+                }
                 None
             }
             Act::System(section) => {
@@ -3009,5 +3017,22 @@ mod tests {
         assert!(!menu.animating());
         let wait = menu.wait().expect("a wait until it steps");
         assert!(wait <= std::time::Duration::from_millis(BLINK_MS as u64 / 2 + 1));
+    }
+
+    #[test]
+    fn qemu_test_targets_hit_expected_rows() {
+        look::wear(Settings::default());
+        let st = Status::default();
+        let mut menu = Menu::new();
+        assert!(parts::back_hit(100.0 / fp::SCALE, 113.0 / fp::SCALE));
+        assert!(matches!(menu.hit(&st, 180.0, 388.0 / fp::SCALE), Some((_, _, Act::System(Section::Wifi)))));
+        assert!(matches!(menu.hit(&st, 180.0, 1014.0 / fp::SCALE), Some((_, _, Act::Open(Page::Apps)))));
+        let (_, max_root) = menu.range(&st);
+        menu.stack.last_mut().unwrap().1 = max_root;
+        assert!(matches!(menu.hit(&st, 180.0, (2166.0 - 1068.0) / fp::SCALE), Some((_, _, Act::Open(Page::Time)))));
+        menu.open("time");
+        let (_, max_time) = menu.range(&st);
+        menu.stack.last_mut().unwrap().1 = max_time;
+        assert!(matches!(menu.hit(&st, 180.0, 1122.0 / fp::SCALE), Some((_, _, Act::City(16)))));
     }
 }
