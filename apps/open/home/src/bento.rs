@@ -445,14 +445,61 @@ impl Home {
     }
 
     pub fn max_scroll(&self) -> f32 {
+        self.max_scroll_extra(0.0)
+    }
+
+    pub fn max_scroll_for(&self, state: &State) -> f32 {
+        let extra = if !self.searching && !self.editing && state.setup_shown() {
+            Self::SETUP_CLEARANCE
+        } else {
+            0.0
+        };
+        self.max_scroll_extra(extra)
+    }
+
+    fn max_scroll_extra(&self, extra: f32) -> f32 {
         let rows = self
             .cells
             .iter()
             .map(|t| t.row + t.height)
             .max()
             .unwrap_or(0);
-        (grid_y() + STEP * rows as f32 - layout::SEAM + Self::foot() + Self::room() - device::HANDSET.height)
+        (grid_y() + STEP * rows as f32 - layout::SEAM + Self::foot() + Self::room() + extra - device::HANDSET.height)
             .max(0.0)
+    }
+
+    /// Logical vertical room added below the bento grid while the onboarding card is up.
+    pub const SETUP_CLEARANCE: f32 = 178.0;
+
+    /// Onboarding card bounds at the foot of Home (Faceplate logical grid -> px).
+    pub fn setup_card_rect() -> Rect {
+        let w = WIDTH - 2.0 * layout::MARGIN;
+        let h = 154.0;
+        let y = device::HANDSET.height - 16.0 - h;
+        fp::bounds(layout::MARGIN, y, w, h)
+    }
+
+    /// Accent button inside the onboarding card.
+    pub fn setup_button_rect() -> Rect {
+        let card = Self::setup_card_rect();
+        let pad = layout::PAD_LG;
+        let btn_h = 48.0;
+        let x = card.x0 as f32 / fp::SCALE + pad;
+        let w = card.width() as f32 / fp::SCALE - 2.0 * pad;
+        let y = card.y1 as f32 / fp::SCALE - pad - btn_h;
+        fp::bounds(x, y, w, btn_h)
+    }
+
+    pub fn hit_with(&self, state: &State, x: i32, y: i32) -> Option<usize> {
+        if !self.searching
+            && !self.editing
+            && !self.foot.shown()
+            && state.setup_shown()
+            && Self::setup_card_rect().contains(x, y)
+        {
+            return Some(crate::ui::SETUP);
+        }
+        self.hit(&state.apps, x, y)
     }
 
     /// Room given at Home's foot for the pictures of the top edge (`VIOLET_HOME_ROOM`, logical;
@@ -703,6 +750,8 @@ impl Home {
         }
         if !self.still && (self.editing || self.foot.shown()) {
             self.draw_done(canvas);
+        } else if !self.still && !self.searching && !self.editing && state.setup_shown() {
+            self.draw_setup(canvas, state);
         }
         if let Some(sheet) = &state.sheet {
             crate::sheet::draw_sheet(canvas, &self.fonts, sheet, sheet.bar(std::time::Instant::now()));
@@ -864,6 +913,102 @@ impl Home {
         let y = base.y0 as f32 / fp::SCALE + self.foot.rise() * (h + space::S32);
         let left = WIDTH / 2.0 - content / 2.0;
         FootFrame { x, y, w, h, scale: 1.0 + (edit_foot::OVER - 1.0) * self.foot.grown(now), word, tone: self.foot.tone(now), bin, bin_left: left, word_left: left + (bin_w + space::S12) * bin }
+    }
+
+    /// First-run onboarding card at the foot of Home (Faceplate tokens: Elfenbein/dark/etc.).
+    pub fn draw_setup(&self, canvas: &mut Canvas, state: &State) {
+        let look = fp::look();
+        let (ground, boxes) = (&look.ground, &look.boxes);
+        let card = Self::setup_card_rect();
+        let btn = Self::setup_button_rect();
+        let pressed = state.pressed == Some(crate::ui::SETUP);
+
+        // Soft backdrop strip below the card top so scrolling tiles never fight the card edge.
+        let scrim = Rect::new(0, card.y0 - fp::px(8.0), violet::W as i32, violet::H as i32);
+        canvas.fill(scrim, ground.chassis);
+        fp::tile(canvas, card, boxes.key);
+        // Subtle 1-unit hairline frame so the card separates crisply on every Faceplate theme.
+        let x = card.x0 as f32 / fp::SCALE;
+        let y = card.y0 as f32 / fp::SCALE;
+        let w = card.width() as f32 / fp::SCALE;
+        let pad = layout::PAD_LG;
+
+        let (eyebrow, heading, detail, action, icon_name) = match state.setup {
+            crate::ui::Setup::Wifi if state.wifi == crate::ui::WifiStatus::Loading => (
+                "STEP 1 OF 2 · WI-FI",
+                "Connecting to Wi-Fi...",
+                "Tap to pick a different network",
+                "Wi-Fi settings",
+                "wifi",
+            ),
+            crate::ui::Setup::Wifi => (
+                "STEP 1 OF 2 · WI-FI",
+                "Connect to Wi-Fi",
+                "Join a network to get online and pair",
+                "Connect Wi-Fi",
+                "wifi",
+            ),
+            crate::ui::Setup::Pair => (
+                "STEP 2 OF 2 · PAIR MAC",
+                "Pair your Mac",
+                "Open Violet Agent on Mac and scan the code",
+                "Pair Agent",
+                "link",
+            ),
+            crate::ui::Setup::Ready => return,
+        };
+
+        // Left icon well inside the card header.
+        let well_sz = 40.0;
+        let well = fp::bounds(x + pad, y + pad + 4.0, well_sz, well_sz);
+        fp::plate(canvas, well, fp::parts::well(true));
+        fp::icon(
+            canvas,
+            icon_name,
+            x + pad + (well_sz - size::ICON_MD) / 2.0,
+            y + pad + 4.0 + (well_sz - size::ICON_MD) / 2.0,
+            size::ICON_MD,
+            boxes.accent,
+        );
+
+        let text_x = x + pad + well_sz + space::S12;
+        let max_text_w = (x + w - pad) - text_x;
+        let _ = max_text_w;
+        self.fonts.label(canvas, fp::t().fine, eyebrow, text_x, y + pad, boxes.ink_3);
+        self.fonts.label(canvas, fp::t().label, heading, text_x, y + pad + fp::t().fine.line + 3.0, boxes.ink_1);
+        self.fonts.label(
+            canvas,
+            fp::t().fine,
+            detail,
+            text_x,
+            y + pad + fp::t().fine.line + fp::t().label.line + 6.0,
+            boxes.ink_2,
+        );
+
+        // Full-width Faceplate Accent CTA key.
+        fp::parts::key_plate(canvas, btn, fp::parts::Tone::Accent, pressed);
+        let btn_cx = (btn.x0 + btn.x1) as f32 / (2.0 * fp::SCALE);
+        let btn_cy = (btn.y0 + btn.y1) as f32 / (2.0 * fp::SCALE);
+        let label_w = self.fonts.width(fp::t().label, action);
+        let gap = 6.0;
+        let icon_s = size::ICON_XS;
+        let start_x = btn_cx - (label_w + gap + icon_s) / 2.0;
+        self.fonts.label(
+            canvas,
+            fp::t().label,
+            action,
+            start_x,
+            btn_cy - fp::t().label.line / 2.0,
+            boxes.on_accent,
+        );
+        fp::icon(
+            canvas,
+            "chevron-right",
+            start_x + label_w + gap,
+            btn_cy - icon_s / 2.0,
+            icon_s,
+            boxes.on_accent,
+        );
     }
 
     /// Edit mode's key at the foot, over the tiles (interactions.editFoot): "Done"; red
@@ -1046,6 +1191,9 @@ impl Home {
     }
 
     pub fn tile_rect(&self, i: usize) -> Option<Rect> {
+        if i == crate::ui::SETUP {
+            return Some(Self::setup_card_rect());
+        }
         self.cells.get(i).map(|cell| cell.rect(self.scroll))
     }
 }

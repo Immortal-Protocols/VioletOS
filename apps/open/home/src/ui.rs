@@ -17,6 +17,7 @@ pub const MIC: usize = usize::MAX - 2;
 pub const MIC_END: usize = usize::MAX - 3;
 pub const MIC_OPEN: usize = usize::MAX - 4;
 pub const WIFI: usize = usize::MAX - 5;
+pub const SETUP: usize = usize::MAX - 9;
 
 /// Apps that ship in /apps (kept for test compatibility).
 pub const BUILT_IN: [(&str, &str); 5] = [
@@ -101,6 +102,31 @@ impl AgentUi {
     }
 }
 
+/// First-run step shown at the foot of Home until the phone is online and paired.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Setup {
+    Wifi,
+    Pair,
+    #[default]
+    Ready,
+}
+
+impl Setup {
+    /// Decide what Home should ask for next. Wi-Fi comes first unless there is no
+    /// usable Wi-Fi radio or the phone is already online via Phone Internet; once
+    /// online, ask to pair until the runtime reports `paired=1`.
+    pub fn needed(w: &violet::wifi::State, paired: Option<bool>) -> Self {
+        let can_wifi = !w.link.is_empty() && w.link != "unavailable";
+        if can_wifi && w.connected == 0 && !w.hosting {
+            return Self::Wifi;
+        }
+        if paired == Some(false) {
+            return Self::Pair;
+        }
+        Self::Ready
+    }
+}
+
 #[derive(Clone)]
 pub struct State {
     pub now: Option<Local>,
@@ -116,9 +142,18 @@ pub struct State {
     pub charging: bool,
     pub listening: bool,
     pub agent: AgentUi,
+    pub setup: Setup,
     pub anim_tick: u32,
     pub row_scroll: [i32; CATEGORY_COUNT],
     pub sheet: Option<crate::sheet::Sheet>,
+}
+
+impl State {
+    /// True while Home should show the onboarding card (hidden during an active
+    /// voice conversation so Wi-Fi blips mid-call do not interrupt the user).
+    pub fn setup_shown(&self) -> bool {
+        self.setup != Setup::Ready && !self.agent.active()
+    }
 }
 
 /// Parse `/apps/.home` lines ("name<TAB>title"), hiding internal/dock-removed apps.

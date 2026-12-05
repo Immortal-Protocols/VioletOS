@@ -371,7 +371,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 # catalog passed its window (December 3, 2026). Display and audio stay at s.
                 "-Copt-level=z" if name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files")
                 or (arch == "aarch64" and target == "moto")
-                or (target == "fogona" and name in ("fingerprint", "power", "touch")) else "-Copt-level=s",
+                or (target == "fogona" and name in ("fingerprint", "power", "touch", "storage", "radio", "display", "camera", "audio")) else "-Copt-level=s",
                 # The Open Runtime is also optimised together with core and
                 # alloc (fat LTO): their unused generic code goes, which keeps
                 # the handset catalog inside its 1 MiB banks.
