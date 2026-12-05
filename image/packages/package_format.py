@@ -209,7 +209,7 @@ def pack(packages, floors=None, limit=LIMIT, arch=None):
         + body
     )
     if len(result) > limit:
-        raise ValueError("catalog exceeds boot window")
+        raise ValueError(f"catalog exceeds boot window ({len(result):#x} > {limit:#x})")
     return result
 
 

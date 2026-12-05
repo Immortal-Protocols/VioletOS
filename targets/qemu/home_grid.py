@@ -141,13 +141,13 @@ def settings_open(label):
         if not _settings_at_bottom:
             _drag(1250, 400)
             _drag(1250, 400)
-            _t.sleep(0.8)
+            _t.sleep(1.5)
             _settings_at_bottom = True
         y -= 1068
     elif _settings_at_bottom:
         _drag(450, 1300)
         _drag(450, 1300)
-        _t.sleep(0.8)
+        _t.sleep(1.5)
         _settings_at_bottom = False
     tap(360, y)
 def open_icon(name):
