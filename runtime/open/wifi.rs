@@ -61,6 +61,10 @@ enum Step {
     /// The auto-connector asks which network is joined (GET PROFILE), as a
     /// ticket like the others: Radio may be busy rejoining for many seconds.
     Check,
+    /// Read active profile and switch capability before queuing a legacy leave/scan.
+    PrepareJoin,
+    /// Background status refresh without changing the last user result.
+    Snapshot,
     /// Phone Internet (RELAY): turn it on or off, or ask how it is.
     Relay,
     /// One piece of a network's credential (WIFI_SECRET), before its join.
@@ -73,12 +77,13 @@ enum Step {
 impl Step {
     fn name(self) -> &'static str {
         match self {
+            Step::Snapshot => "state",
             Step::Scan => "scan",
             Step::Join => "join",
             Step::Leave => "leave",
             Step::Check => "check",
             Step::Relay => "relay",
-            Step::Secret => "join",
+            Step::Secret | Step::PrepareJoin => "join",
             Step::Forget => "forget",
         }
     }
@@ -97,6 +102,12 @@ pub struct Wifi {
     name: (u32, Vec<u8>),
     /// The running chain was started by the auto-connector, not by an app.
     auto_job: bool,
+    superseded: bool,
+    observed_at: Option<u64>,
+    scan_rows: Vec<Message>,
+    has_scan: bool,
+    diagnostic: Option<[u8; 13]>,
+    radio_enabled: bool,
     auto: Auto,
     /// Phone Internet: Radio's last answer (op, state, failure code), and
     /// whether the saved choice was restored after boot.
@@ -129,14 +140,14 @@ struct Auto {
     /// point also repeats its first message when our answer was lost, so one 52
     /// does not prove the key is wrong (seen on the handset after a reboot).
     skip: Vec<String>,
-    /// The network a running auto-join is for (its SSID in hex).
-    target: String,
+    /// Profile ID and hex SSID of the saved network being joined.
+    target: (u32, String),
     /// An auto scan finished: choose a network on the next tick.
     scanned: bool,
 }
 
 /// How many scan results Radio reports (targets/moto-g-pure/passive_scan.rs).
-const SCAN_ROWS: u32 = 32;
+const SCAN_ROWS: u32 = 64;
 
 /// Saved networks, as the Wi-Fi app writes them: one per line, most recently
 /// joined first, the SSID in hex then
@@ -237,11 +248,41 @@ fn unhex(s: &str) -> Option<[u8; 32]> {
 impl Wifi {
     pub(super) fn linked(&self) -> bool { self.connected != 0 && self.connected != HOSTING }
 
+    fn read_scan(&mut self) {
+        self.scan_rows.clear();
+        for i in 0..SCAN_ROWS {
+            let row = request(GET, SCAN, i);
+            if row.op != OK || row.value == 0 { break; }
+            self.scan_rows.push(row);
+        }
+        self.has_scan = true;
+    }
+
+    fn observe_profile(&mut self, p: &Message) {
+        self.connected = p.value;
+        self.radio_enabled = p.arg & 1 != 0;
+        self.diagnostic = (p.arg & PROFILE_SWITCH != 0).then(|| p.data[..13].try_into().unwrap());
+        self.observed_at = Some(sys::now_ns());
+    }
+
+    fn profile_stale(&self) -> bool {
+        self.observed_at.is_none_or(|t| sys::now_ns().saturating_sub(t) >= 1_000_000_000)
+    }
+
     /// Advance the running request and start the next one.
     fn poll(&mut self) {
         loop {
             if let Some((step, ticket)) = self.job {
-                let mut p = Message::new(POLL, 0, ticket).call(sys::SLOT_RUNTIME);
+                let key = if self.superseded && step == Step::Join {
+                    RADIO_CANCEL
+                } else if matches!(step, Step::Scan | Step::Join | Step::Leave)
+                    && self.diagnostic.is_some() && self.profile_stale()
+                {
+                    PROFILE
+                } else {
+                    0
+                };
+                let mut p = Message::new(POLL, key, ticket).call(sys::SLOT_RUNTIME);
                 // A credential piece is answered at once unless Radio is busy
                 // (joining or rejoining): wait a little for it, not a loop turn.
                 let mut spins = 0;
@@ -251,9 +292,31 @@ impl Wifi {
                     p = Message::new(POLL, 0, ticket).call(sys::SLOT_RUNTIME);
                 }
                 if p.op == BUSY {
+                    if key == PROFILE && p.arg & PROFILE_SWITCH != 0 { self.observe_profile(&p); }
                     return;
                 }
                 self.job = None;
+                if core::mem::take(&mut self.superseded) {
+                    // The background ticket still owned its reply. The new
+                    // user chain reads current Radio state before switching.
+                    continue;
+                }
+                if matches!(step, Step::Check | Step::Snapshot | Step::PrepareJoin) && p.op == OK {
+                    self.observe_profile(&p);
+                }
+                if step == Step::Snapshot { continue; }
+                if step == Step::Scan && p.op == OK { self.read_scan(); }
+                if matches!(step, Step::Join | Step::Leave | Step::Scan) {
+                    self.observed_at = None;
+                }
+                if step == Step::PrepareJoin && p.op == OK {
+                    if let Some((_, target)) = self.queue.back() {
+                        if p.value != 0 && p.value != target.value && p.arg & PROFILE_SWITCH == 0 {
+                            self.queue.push_front((Step::Scan, Message::new(EXECUTE, RADIO, 1)));
+                            self.queue.push_front((Step::Leave, Message::new(EXECUTE, PROFILE, 0)));
+                        }
+                    }
+                }
                 // Dropping the credential is housekeeping: go on with the
                 // chain whatever Radio said (none left: say nothing).
                 if step == Step::Forget && (p.op != OK || self.queue.is_empty()) {
@@ -272,7 +335,7 @@ impl Wifi {
                     self.keys = (p.data[0], p.data[1]);
                 }
                 match step {
-                    Step::Join | Step::Check if ok => self.connected = p.value,
+                    Step::Join if ok => self.connected = p.value,
                     Step::Leave if ok => self.connected = 0,
                     _ => {}
                 }
@@ -292,6 +355,7 @@ impl Wifi {
             let Some((step, m)) = self.queue.pop_front() else { return };
             match submit(m) {
                 Ok(ticket) => self.job = Some((step, ticket)),
+                Err(_) if step == Step::Snapshot => return,
                 Err(_) if step == Step::Forget && !self.queue.is_empty() => continue,
                 Err(code) => {
                     self.queue.clear();
@@ -306,10 +370,16 @@ impl Wifi {
         }
     }
 
-    fn start(&mut self, steps: &[(Step, Message)]) -> String {
+    fn start(&mut self, preempt: bool, steps: &[(Step, Message)]) -> String {
         self.poll();
-        if self.job.is_some() {
-            return String::from("error busy\n");
+        if let Some((step, _)) = self.job {
+            if self.superseded || (step != Step::Snapshot && (!preempt || !self.auto_job)) {
+                return String::from("error busy\n");
+            }
+            self.queue.clear();
+            self.superseded = true;
+            self.auto.target = Default::default();
+            self.auto.next_ns = sys::now_ns() + WATCH_NS;
         }
         self.last = None;
         self.auto_job = false;
@@ -380,9 +450,7 @@ impl Wifi {
             if self.auto.skip.iter().any(|r| r == ssid) || credential.as_ref().is_some_and(|c| c.len() > CREDENTIAL_MAX) {
                 return None;
             }
-            (0..SCAN_ROWS)
-                .map(|i| request(GET, SCAN, i))
-                .take_while(|r| r.op == OK && r.value != 0)
+            self.scan_rows.iter()
                 .find(|r| {
                     let text = r.text();
                     let n = text.iter().position(|&b| b == 0).unwrap_or(text.len()).min(32);
@@ -396,20 +464,20 @@ impl Wifi {
             self.auto.next_ns = now + backoff_ns(self.auto.tries);
             return;
         };
-        self.auto.target = String::from(ssid);
+        self.auto.target = (id, String::from(ssid));
         self.queue.extend(before_join(credential.as_deref()));
-        self.auto_start(Step::Join, join_message(id, key, self.wall_s));
+        self.auto_start(Step::Join, join_message(id, key, self.wall_s).with_arg(RADIO_AUTO_JOIN));
     }
 
     /// An auto-connector request finished.
     fn auto_done(&mut self, step: Step, ok: bool, reason: u32) {
         let now = sys::now_ns();
-        let name = core::mem::take(&mut self.auto.target);
+        let (_, name) = core::mem::take(&mut self.auto.target);
         if matches!(step, Step::Join | Step::Secret) {
-            log!("wifi: auto-join {} result {}", name, reason);
+            log!("wifi: auto-join result {}", reason);
         }
         if step == Step::Check {
-            if ok && self.connected == 0 {
+            if ok && self.connected == 0 && !self.diagnostic.is_some_and(|d| d[2] != 0) {
                 // Nothing joined: scan first, as the handset joins only what its
                 // last scan found.
                 return self.auto_start(Step::Scan, Message::new(EXECUTE, RADIO, 1));
@@ -446,18 +514,24 @@ impl Wifi {
             return String::from("error denied: only Settings changes the network\n");
         }
         match sub {
-            None | Some("state") => {
+            None | Some("state" | "info") => {
                 self.poll();
-                if self.job.is_none() {
-                    let p = request(GET, PROFILE, 0);
-                    if p.op == OK {
-                        self.connected = p.value;
-                    }
+                if self.job.is_none() && self.profile_stale() {
+                    self.queue.push_back((Step::Snapshot, Message::new(GET, PROFILE, 0)));
+                    self.poll();
                 }
-                let state = match self.job.map(|j| j.0) {
-                    None | Some(Step::Check) => "idle",
+                if sub == Some("info") {
+                    return match self.diagnostic {
+                        Some(d) => format!("channel={} rssi={} rekeys={} reason={} gtk_install_seen={}\n", d[0], d[1] as i8,
+                            u32::from_le_bytes(d[4..8].try_into().unwrap()), u32::from_le_bytes(d[8..12].try_into().unwrap()), d[12]),
+                        None => String::from("unavailable\n"),
+                    };
+                }
+                let visible = if self.superseded { self.queue.back().map(|q| q.0) } else { self.job.map(|j| j.0) };
+                let state = match visible {
+                    None | Some(Step::Check | Step::Snapshot) => "idle",
                     Some(Step::Scan) => "scanning",
-                    Some(Step::Join | Step::Secret) => "joining",
+                    Some(Step::Join | Step::Secret | Step::PrepareJoin) => "joining",
                     Some(Step::Forget) if self.queue.iter().any(|q| q.0 == Step::Join) => "joining",
                     Some(Step::Forget) if self.queue.iter().any(|q| q.0 == Step::Leave) => "leaving",
                     Some(Step::Forget) => "idle",
@@ -468,33 +542,40 @@ impl Wifi {
                     None => ("-", "-", 0),
                     Some((s, ok, r)) => (s.name(), if ok { "ok" } else { "failed" }, r),
                 };
-                if self.job.is_none() && self.connected != 0 && self.connected != HOSTING && self.name.0 != self.connected {
-                    self.name = (self.connected, Vec::new());
-                    if let Some(n) = (0..SCAN_ROWS).map(|i| request(GET, SCAN, i)).take_while(|r| r.op == OK && r.value != 0).find(|r| r.value == self.connected) {
+                if self.connected != 0 && self.connected != HOSTING && self.name.0 != self.connected {
+                    if let Some(n) = self.scan_rows.iter().find(|r| r.value == self.connected) {
                         let text = n.text();
                         let len = text.iter().position(|&b| b == 0).unwrap_or(text.len()).min(32);
-                        self.name.1 = text[..len].to_vec();
+                        self.name = (self.connected, text[..len].to_vec());
                     }
                 }
                 let ssid = if self.connected != 0 && self.name.0 == self.connected { hex(&self.name.1) } else { String::new() };
                 let (keys, td) = if self.connected != 0 { self.keys } else { (0, 0) };
+                let link = if self.diagnostic.is_some_and(|d| d[3] == 0) { "unavailable" }
+                    else if self.diagnostic.is_some_and(|d| d[2] != 0) { "reconnecting" }
+                    else if state == "joining" { "connecting" }
+                    else if self.connected != 0 { "up" }
+                    else if self.diagnostic.is_some() && !self.radio_enabled { "off" }
+                    else { "down" };
+                let target = if admin && self.auto_job && state == "joining" { self.auto.target.0 } else { 0 };
+                let d = self.diagnostic.unwrap_or_default();
+                let install = match self.diagnostic {
+                    Some(d) if d[12] == 1 => " gtk_install_seen=1",
+                    Some(_) => " gtk_install_seen=0",
+                    None => "",
+                };
                 format!(
-                    "state={} connected={} ssid={} hosting={} last={} result={} reason={} keys={} td={}\n",
-                    state, self.connected, ssid, (self.connected == HOSTING) as u32, last, result, reason, keys, td
+                    "state={} connected={} ssid={} hosting={} last={} result={} reason={} keys={} td={} auto={} link={} channel={} rssi={} rekeys={} deauth={} target={}{}\n",
+                    state, self.connected, ssid, (self.connected == HOSTING) as u32, last, result, reason, keys, td, self.auto_job as u8, link,
+                    d[0], d[1] as i8, u32::from_le_bytes(d[4..8].try_into().unwrap()), u32::from_le_bytes(d[8..12].try_into().unwrap()), target, install
                 )
             }
-            Some("scan") => self.start(&[(Step::Scan, Message::new(EXECUTE, RADIO, 1))]),
+            Some("scan") => self.start(admin, &[(Step::Scan, Message::new(EXECUTE, RADIO, 1))]),
             Some("list") => {
                 self.poll();
-                if self.job.is_some() {
-                    return String::from("error busy\n");
-                }
+                if !self.has_scan && self.job.is_none() { self.read_scan(); }
                 let mut out = String::new();
-                for i in 0..SCAN_ROWS {
-                    let r = request(GET, SCAN, i);
-                    if r.op != OK || r.value == 0 {
-                        break;
-                    }
+                for r in &self.scan_rows {
                     let text = r.text();
                     let n = text.iter().position(|&b| b == 0).unwrap_or(text.len()).min(32);
                     let security = match (r.arg & SCAN_WPA2 != 0, r.arg & SCAN_SAE != 0) {
@@ -505,7 +586,10 @@ impl Wifi {
                         _ if r.arg & SCAN_OPEN != 0 => "open",
                         _ => "other",
                     };
-                    out += &format!("id={} channel={} security={} ssid={}\n", r.value, r.arg & 0xff, security, hex(&text[..n]));
+                    out += &format!("id={} channel={} security={} ssid={}", r.value, r.arg & 0xff, security, hex(&text[..n]));
+                    let signal = (r.arg >> 8) & 255;
+                    if signal != 0 { out += &format!(" rssi={}", signal as i32 - 128); }
+                    out.push('\n');
                 }
                 if out.is_empty() {
                     out.push('\n');
@@ -530,23 +614,11 @@ impl Wifi {
                 };
                 let mut join = join_message(id, pmk, self.wall_s);
                 let secret = before_join(credential.as_deref());
-                self.poll();
-                if self.job.is_none() {
-                    let p = request(GET, PROFILE, 0);
-                    if p.op == OK {
-                        self.connected = p.value;
-                    }
-                }
-                // Radio joins one network at a time: leave the current one, scan
-                // again (the handset needs a fresh scan to join), then join.
                 let mut steps = Vec::new();
-                if self.connected != 0 && self.connected != id {
-                    steps.push((Step::Leave, Message::new(EXECUTE, PROFILE, 0)));
-                    steps.push((Step::Scan, Message::new(EXECUTE, RADIO, 1)));
-                }
+                steps.push((Step::PrepareJoin, Message::new(GET, PROFILE, 0)));
                 steps.extend(secret);
                 steps.push((Step::Join, join));
-                let answer = self.start(&steps);
+                let answer = self.start(admin, &steps);
                 for step in &mut steps {
                     (step.1.data, step.1.tail) = ([0; 32], [0; 8]);
                 }
@@ -560,14 +632,14 @@ impl Wifi {
                 answer
             }
             Some("leave") => {
-                let answer = self.start(&[forget(), (Step::Leave, Message::new(EXECUTE, PROFILE, 0))]);
+                let answer = self.start(admin, &[forget(), (Step::Leave, Message::new(EXECUTE, PROFILE, 0))]);
                 if answer == "ok\n" {
                     self.auto.paused = true;
                 }
                 answer
             }
-            Some("forget") => self.start(&[forget()]),
-            Some(_) => String::from("error usage: wifi [state|scan|list|join ID [PMK|-] [CRED]|leave|forget]\n"),
+            Some("forget") => self.start(admin, &[forget()]),
+            Some(_) => String::from("error usage: wifi [state|info|scan|list|join ID [PMK|-] [CRED]|leave|forget]\n"),
         }
     }
 

@@ -13,6 +13,7 @@ Default output: build/sel4/fogona/boot.img. The handset trials used a temporary
 `fastboot boot`. See README.md in this directory for the slot B handoff.
 """
 import argparse
+import fcntl
 import hashlib
 import importlib.util
 import os
@@ -23,6 +24,7 @@ import struct
 import subprocess
 import sys
 import tarfile
+import tempfile
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
@@ -71,7 +73,7 @@ def module(name, path):
 
 
 def find_rustc(target):
-    """Find a rustc with `target` installed (supports rustup even when ~/.cargo/bin isn't in PATH)."""
+    """Find rustc with the target installed, including the checkout's AArch64 toolchain."""
     candidates = [os.environ.get("RUSTC"), os.environ.get("VIOLET_HOST_RUSTC"), shutil.which("rustc")]
     if shutil.which("rustup"):
         r = subprocess.run(["rustup", "which", "rustc"], capture_output=True, text=True)
@@ -80,13 +82,15 @@ def find_rustc(target):
     home_cargo = Path.home() / ".cargo/bin/rustc"
     if home_cargo.exists():
         candidates.append(str(home_cargo))
+    candidates.extend(sorted((REPO / "build/rust-aarch64/rustup").glob("toolchains/*/bin/rustc")))
     for rustc in filter(None, candidates):
         if not Path(rustc).exists():
             continue
         sysroot = subprocess.run([rustc, "--print", "sysroot"], capture_output=True, text=True).stdout.strip()
         if sysroot and (Path(sysroot) / "lib/rustlib" / target).is_dir():
-            return rustc
-    sys.exit(f"No rustc with target {target}: run `rustup target add {target}`")
+            return str(rustc)
+    sys.exit(f"No rustc with target {target}: run `rustup target add {target}` "
+             "or prepare the checkout's toolchain with `python3 targets/qemu64/toolchain.py`")
 
 
 def cmake_cache_matches(cache, expected):
@@ -99,6 +103,36 @@ def cmake_cache_matches(cache, expected):
         if not m or m.group(1).strip() != value:
             return False
     return True
+
+
+def kernel_source(parent, out):
+    """Cache the patched source by its pinned archive and ordered patch contents."""
+    patches = [
+        path.read_bytes()
+        for path in (
+            REPO / "kernel/sel4/aarch64/linux-svc.patch",
+            REPO / "kernel/sel4/aarch64/ellis-timer.patch",
+            HERE / "fogona-reset.patch",
+        )
+    ]
+    key = hashlib.sha256(parent.KERNEL[2].encode("ascii"))
+    for patch in patches:
+        key.update(hashlib.sha256(patch).digest())
+    cache = out / f"sel4-{key.hexdigest()}"
+    cache.mkdir(parents=True, exist_ok=True)
+    src = cache / "upstream"
+    with (cache / "source.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not src.is_dir():
+            # Publish only a fully patched tree, so an interrupted build can retry.
+            with tempfile.TemporaryDirectory(dir=cache) as staging:
+                fresh = Path(staging) / "upstream"
+                parent.source(parent.KERNEL, fresh)
+                git_env = {**os.environ, "GIT_CEILING_DIRECTORIES": staging}
+                for patch in patches:
+                    subprocess.run(["git", "apply"], input=patch, cwd=fresh, env=git_env, check=True)
+                fresh.rename(src)
+    return src
 
 
 def build_kernel(out, timeout_sec=0, cores=8):
@@ -116,8 +150,7 @@ def build_kernel(out, timeout_sec=0, cores=8):
         PATH=os.pathsep.join([str(py.parent), str(bins[0].parent), env["PATH"]]),
         CMAKE_POLICY_VERSION_MINIMUM="3.5",
     )
-    src = out / "upstream"
-    parent.source(parent.KERNEL, src)
+    src = kernel_source(parent, out)
 
     plat = src / "src/plat/fogona"
     plat.mkdir(parents=True, exist_ok=True)
@@ -134,39 +167,13 @@ def build_kernel(out, timeout_sec=0, cores=8):
     (headers / "fogona" / constants).parent.mkdir(parents=True, exist_ok=True)
     parent.update(headers / "fogona" / constants, (headers / "imx8mm-evk" / constants).read_bytes())
 
-    # Upgrade existing builds that grouped the RAM console with 4 KiB UARTs.
-    migration = HERE / "fogona-console.patch"
-    git_env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(src.parent)}
-    if subprocess.run(["git", "apply", "--check", migration], cwd=src, env=git_env,
-                      stderr=subprocess.DEVNULL).returncode == 0:
-        subprocess.run(["git", "apply", migration], cwd=src, env=git_env, check=True)
-
-    for patch in (
-        REPO / "kernel/sel4/aarch64/linux-svc.patch",
-        REPO / "kernel/sel4/aarch64/ellis-timer.patch",
-        HERE / "fogona-reset.patch",
-    ):
-        chk = subprocess.run(
-            ["git", "apply", "--reverse", "--check", patch],
-            cwd=src,
-            stderr=subprocess.DEVNULL,
-            env={**os.environ, "GIT_CEILING_DIRECTORIES": str(src.parent)},
-        )
-        if chk.returncode != 0:
-            subprocess.run(
-                ["git", "apply", patch],
-                cwd=src,
-                check=True,
-                env={**os.environ, "GIT_CEILING_DIRECTORIES": str(src.parent)},
-            )
-
     # seL4's default tick period is 2 ms (500 Hz).
     el1_ticks = timeout_sec * 500 if timeout_sec > 0 else 0
     parent.update(
         src / "include/fogona_timeout.h",
         f"#pragma once\n#undef VIOLET_FOGONA_EL1_TIMEOUT_TICKS\n#define VIOLET_FOGONA_EL1_TIMEOUT_TICKS {el1_ticks}\n".encode(),
     )
-    kernel = out / "kernel"
+    kernel = src.parent / "kernel"
     cache = kernel / "CMakeCache.txt"
     kernel_options = {
         "KernelPlatform": "fogona",

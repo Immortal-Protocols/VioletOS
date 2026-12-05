@@ -38,7 +38,11 @@ static int is_violet_fogona(libusb_device *dev, libusb_device_handle **out_handl
     if (libusb_open(dev, &h) != 0) return 0;
     unsigned char prod[128] = {0};
     int nprod = libusb_get_string_descriptor_ascii(h, d.iProduct, prod, sizeof(prod));
+#ifdef FOGONA_RESET_PRODUCT
+    const char product[] = FOGONA_RESET_PRODUCT;
+#else
     const char product[] = "VioletOS Fogona";
+#endif
     if (nprod == (int)sizeof(product) - 1 && memcmp(prod, product, (size_t)nprod) == 0) {
         if (out_handle) *out_handle = h;
         else libusb_close(h);
@@ -166,7 +170,9 @@ int main(int argc, char **argv) {
     }
 
     int rc = 0;
-    if (strcmp(cmd, "status") == 0) {
+    if (strcmp(cmd, "wifi-health") == 0) {
+        rc = dump_req(h, 0x57);
+    } else if (strcmp(cmd, "status") == 0) {
         rc = dump_req(h, 0x51);
     } else if (strcmp(cmd, "log") == 0) {
         rc = dump_req(h, 0x52);
@@ -221,14 +227,14 @@ int main(int argc, char **argv) {
             fclose(f);
             if (rc == 0) fprintf(stderr, "Saved 360x800 screenshot to %s\n", argv[argi + 1]);
         }
-    } else if (!strncmp(cmd, "bundle-push=", 12) || !strcmp(cmd, "data-push=.publish-code")) {
+    } else if (!strncmp(cmd, "bundle-push=", 12) || !strcmp(cmd, "data-push=.publish-code") || !strcmp(cmd, "data-push=.publish-key")) {
         /* bundle-push=NAME[:TITLE] < FILE.vbdl, as moto-package's: each
          * 64 KiB block as one bulk transfer on EP1 OUT after 0x4b (or, on an
          * image without the endpoint, as 4 KiB control writes, 0x4a), then a
          * commit (0x49) the Open Runtime acknowledges (0x48); an empty block
          * ends it. */
-        const int provisioning = !strcmp(cmd, "data-push=.publish-code");
-        const char *spec = provisioning ? ".publish-code" : cmd + 12, *colon = strchr(spec, ':');
+        const int provisioning = !strncmp(cmd, "data-push=", 10);
+        const char *spec = provisioning ? cmd + 10 : cmd + 12, *colon = strchr(spec, ':');
         char full[192];
         int fl = provisioning ? snprintf(full, sizeof full, "data/%s", spec)
                        : colon ? snprintf(full, sizeof full, "bundle/%.*s\t%s", (int)(colon - spec), spec, colon + 1)
@@ -310,7 +316,7 @@ int main(int argc, char **argv) {
         if (rc == 0) fprintf(stderr, "Sent reboot (0x5f)\n");
     } else {
         rc = LIBUSB_ERROR_INVALID_PARAM;
-        fprintf(stderr, "Usage: %s [--location HEX] [list|status|log|all|touch X Y DOWN|fp ...|screenshot OUT|bundle-push=NAME[:TITLE] < FILE|mic-record|mic-stop|mic-play|reboot-bootloader|reboot]\n", argv[0]);
+        fprintf(stderr, "Usage: %s [--location HEX] [list|status|wifi-health|log|all|touch X Y DOWN|fp ...|screenshot OUT|bundle-push=NAME[:TITLE] < FILE|mic-record|mic-stop|mic-play|reboot-bootloader|reboot]\n", argv[0]);
     }
 
     if (rc < 0) fprintf(stderr, "%s: %s\n", cmd, libusb_error_name(rc));

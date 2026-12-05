@@ -1702,17 +1702,17 @@ impl Runtime {
         }
         // Station-only provisioning. Acknowledge only a committed, verified code.
         // Old firmware rejects this hidden path instead of claiming success.
-        if name == "data/.publish-code" {
-            const PATH: &str = "/data/.publish-code";
+        if matches!(name.as_str(), "data/.publish-code" | "data/.publish-key") {
+            let path = if name == "data/.publish-key" { "/data/.publish-key" } else { "/data/.publish-code" };
             let valid = data.len() == 65 && data[32] == b'.' && data.iter().enumerate().all(|(i,b)|
                 i == 32 || b.is_ascii_digit() || (b'a'..=b'f').contains(b));
             let ok = if len == 0 {
                 offset == 65
             } else {
                 let now = (timesync::wall_ns(sys::now_ns()) / 1_000_000_000) as u32;
-                offset == 0 && valid && self.fs.replace(PATH, data, now)
+                offset == 0 && valid && self.fs.replace(path, data, now)
                     && data::sync(&mut self.fs)
-                    && self.fs.saved(PATH, data)
+                    && self.fs.saved(path, data)
             };
             unsafe {
                 control.add(2).write_volatile(if ok { 0 } else { 1 });

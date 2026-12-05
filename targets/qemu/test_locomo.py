@@ -40,8 +40,7 @@ def everything():
     return (data[end:] + data[:end]).decode(errors="replace")
 
 def mac_log():
-    path = support / "agent.log"
-    return path.read_text(errors="replace") if path.exists() else ""
+    return "".join(p.read_text(errors="replace") for p in support.glob("phones/*/agent.log"))
 
 def fail(reason):
     guest = re.sub(r"(agent: pairing code )\S+", r"\1[redacted]", everything())

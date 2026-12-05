@@ -668,6 +668,63 @@ static void fogona_thermal_guard(void) {
     fg_thermal_update_domain("lit_therm ", FG_VA_OSM_LITTLE, fg_osm_lut_little, little_mc, &fg_therm_little);
 }
 
+#ifdef FOGONA_WLAN_LOADER
+static unsigned fg_wifi_health(unsigned char *dst, unsigned cap) {
+    if (!fg_wlan_status) return 0;
+    unsigned p = 0;
+    p = fg_append_kv(dst, p, cap, "wifi_stage ", fg_wlan_status->stage);
+    p = fg_append_kv(dst, p, cap, "wifi_rekeys ", fg_wlan_status->wifi_rekeys);
+    p = fg_append_kv(dst, p, cap, "wifi_gtk_install_seen ", fg_wifi_totals(fg_wlan_status)->gtk_install_seen);
+    p = fg_append_kv(dst, p, cap, "wifi_reason ", fg_wlan_status->wifi_reason);
+    p = fg_append_kv(dst, p, cap, "wifi_stop_timeouts ", fg_wlan_status->wifi_stop_failures);
+    volatile const struct FgWifiTotals *totals = fg_wifi_totals(fg_wlan_status);
+    union FgScanSample scan = { .word = __atomic_load_n(&totals->last_scan_sample, __ATOMIC_RELAXED) };
+    p = fg_append_kv(dst, p, cap, "wifi_scan_time_valid ", scan.values.valid);
+    p = fg_append_kv(dst, p, cap, "wifi_scan_results ", scan.values.result_count);
+    p = fg_append_kv(dst, p, cap, "wifi_scan_ms ", scan.values.duration_ms);
+    p = fg_append_kv(dst, p, cap, "wifi_scan_visit_samples ", scan.values.visits);
+    p = fg_append_kv(dst, p, cap, "wifi_scan_visit_max_ms ", scan.values.max_visit_ms);
+    p = fg_append_kv(dst, p, cap, "wifi_scan_ok ", totals->scan_ok);
+    p = fg_append_kv(dst, p, cap, "wifi_scan_fail ", totals->scan_fail);
+    p = fg_append_kv(dst, p, cap, "wifi_link_lost ", totals->link_lost);
+    p = fg_append_kv(dst, p, cap, "wifi_auth_fail ", totals->auth_fail);
+    p = fg_append_kv(dst, p, cap, "wifi_dhcp_ok ", totals->dhcp_ok);
+    p = fg_append_kv(dst, p, cap, "wifi_dhcp_fail ", totals->dhcp_fail);
+    p = fg_append_kv(dst, p, cap, "wifi_transport_lost ", totals->transport_lost);
+    p = fg_append_kv(dst, p, cap, "wifi_beacons ", totals->beacons);
+    p = fg_append_kv(dst, p, cap, "wifi_tx_submitted ", totals->tx_submitted);
+    p = fg_append_kv(dst, p, cap, "wifi_tx_busy ", totals->tx_busy);
+    p = fg_append_kv(dst, p, cap, "wifi_tx_no_ack ", totals->tx_no_ack);
+    p = fg_append_kv(dst, p, cap, "wifi_rx_delivered ", totals->rx_delivered);
+    p = fg_append_kv(dst, p, cap, "wifi_rx_wpa2_ccmp_confirmed ", totals->rx_wpa2_ccmp_confirmed);
+    p = fg_append_kv(dst, p, cap, "wifi_rx_wpa2_unclassified ", totals->rx_wpa2_unclassified);
+    p = fg_append_kv(dst, p, cap, "wifi_rx_wpa2_rejected ", totals->rx_wpa2_rejected);
+    p = fg_append_kv(dst, p, cap, "wifi_rx_queue_full ", totals->rx_queue_full);
+    p = fg_append_kv(dst, p, cap, "wifi_tx_slots ", totals->tx_slots);
+    p = fg_append_kv(dst, p, cap, "wifi_assoc_fail ", totals->assoc_fail);
+    p = fg_append_kv(dst, p, cap, "wifi_eapol_m1 ", totals->eapol_m1);
+    p = fg_append_kv(dst, p, cap, "wifi_eapol_ok ", totals->eapol_ok);
+    p = fg_append_kv(dst, p, cap, "wifi_eapol_fail ", totals->eapol_fail);
+    p = fg_append_kv(dst, p, cap, "wifi_peer_disconnect ", totals->peer_disconnect);
+    p = fg_append_kv(dst, p, cap, "wifi_kickout ", totals->kickout);
+    p = fg_append_kv(dst, p, cap, "wifi_key_install_fail ", totals->key_install_fail);
+    unsigned link_sample = totals->link_sample;
+    p = fg_append_kv(dst, p, cap, "wifi_channel ", link_sample & 255);
+    p = fg_append_kv(dst, p, cap, "wifi_signal_dbm_magnitude ", (link_sample >> 8) & 255);
+    p = fg_append_kv(dst, p, cap, "wifi_keepalive_capability ", totals->keepalive_capability);
+    p = fg_append_kv(dst, p, cap, "wifi_keepalive_submissions ", totals->keepalive_submissions);
+    p = fg_append_kv(dst, p, cap, "wifi_keepalive_interval ", totals->keepalive_interval);
+    p = fg_append_kv(dst, p, cap, "modem_state_changes ", fg_wlan_status->modem_changes);
+    unsigned head = fg_wlan_status->wifi_head;
+    for (unsigned n = head < 16 ? head : 16; n; --n) {
+      volatile const struct FgWifiEventRecord *e = &fg_wlan_status->wifi_events[(head - n) % 16];
+      p = fg_append_kv(dst, p, cap, "wifi_event_ms ", e->ms);
+      p = fg_append_kv(dst, p, cap, "wifi_event_code_detail ", ((unsigned long)e->code << 32) | e->detail);
+    }
+    return p;
+}
+#endif
+
 static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
   unsigned p = 0;
   p = fg_append_str(dst, p, cap, "=== VioletOS AArch64 (fogona) ===\n");
@@ -815,6 +872,10 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
     p = fg_append_kv(dst, p, cap, "modem_seen   ", fg_wlan_status->modem_sampled);
     p = fg_append_kv(dst, p, cap, "modem_state  ", fg_wlan_status->modem_state);
     p = fg_append_kv(dst, p, cap, "modem_changes ", fg_wlan_status->modem_changes);
+    p = fg_append_kv(dst, p, cap, "wifi_rekeys ", fg_wlan_status->wifi_rekeys);
+    p = fg_append_kv(dst, p, cap, "wifi_gtk_install_seen ", fg_wifi_totals(fg_wlan_status)->gtk_install_seen);
+    p = fg_append_kv(dst, p, cap, "wifi_reason ", fg_wlan_status->wifi_reason);
+    p = fg_append_kv(dst, p, cap, "wifi_stop_timeouts ", fg_wlan_status->wifi_stop_failures);
     p = fg_append_kv(dst, p, cap, "wifi_ready   ", fg_wlan_status->ready);
 #ifdef FOGONA_DAILY_AUDIO
     p = fg_append_kv(dst, p, cap, "hp_wcd_irq ", fg_wlan_status->hp_wcd_irq);
@@ -1017,6 +1078,16 @@ static void fg_handle_setup(void) {
       return;
     }
   } else if ((bmReq & 0x60) == 0x40) {
+#ifdef FOGONA_WLAN_LOADER
+    if (bmReq == 0xc0 && bReq == 0x57) {
+      static unsigned char health[3072];
+      unsigned len = fg_wifi_health(health, wLen < sizeof(health) ? wLen : sizeof(health));
+      for (unsigned i = 0; i < len; ++i) fg_ep0_data_buf[i] = health[i];
+      fg_ep0_tx_len = len; fg_ep0_state = 1;
+      fg_ep0_trb(1, fg_pa_ep0 + 256, len, 5);
+      return;
+    }
+#endif
     if (bReq == 0x51) {
       /* Status + Open Runtime log summary (chunked by wVal * 256). */
       static unsigned char status_buf[3584];
@@ -2028,7 +2099,7 @@ static void fogona_map_devices(void) {
       seL4_CPtr copy = next_slot++;
       check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
                             seL4_CapInitThreadCNode, d.frame, SEL4_DEPTH, seL4_AllRights));
-      check(seL4_ARM_Page_Map(copy, procs[RADIO].task.pd, 0x0b100000u, seL4_AllRights, ram_attrs));
+      check(seL4_ARM_Page_Map(copy, procs[RADIO].task.pd, FG_RADIO_AUDIO_CONTROL_VA, seL4_AllRights, ram_attrs));
     }
 #endif
     for (unsigned k = 0; k < d.pieces; k++) {
@@ -2103,7 +2174,7 @@ static void fogona_open_memory(struct task *t) {
   /* Radio owns ADSP SMEM GLINK and publishes live SNS accel samples here. */
   seL4_CPtr accel_page = create(ram, seL4_ARM_SmallPageObject);
   if (procs[RADIO].task.pd)
-    map_shared(accel_page, &procs[RADIO].task, 0x0b101000u, seL4_AllRights);
+    map_shared(accel_page, &procs[RADIO].task, FG_RADIO_ACCEL_SAMPLE_VA, seL4_AllRights);
   map_shared(accel_page, &procs[POWER].task, 0x0901a000u, seL4_CanRead);
   map_shared(accel_page, &bootstrap, 0x0e00d000u, seL4_CanRead);
   fg_accel_sample = (volatile const unsigned *)0x0e00d000u;

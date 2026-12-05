@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# The Mac companion's Shield windows and tier-0 rule, compiled with
-# ShieldWindows.swift alone. Seconds; part of `make test-unit` on macOS with
+# The Mac companion's Shield windows, rules and device sessions. Seconds; part of `make test-unit` on macOS with
 # swiftc, skipped elsewhere.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
@@ -13,4 +12,8 @@ for t in ShieldRelayEvidence ShieldTier0; do
   swiftc companion/mac/VioletAgent/Shield/ShieldWindows.swift "companion/mac/Tests/$t.swift" -o "$out/$t"
   "$out/$t"
 done
+shield=companion/mac/VioletAgent/Shield
+swiftc "$shield/ShieldWindows.swift" "$shield/ShieldChecker.swift" "$shield/ShieldSigner.swift" \
+    companion/ios/App/Socks5Server.swift companion/mac/Tests/ShieldMultiDeviceHost.swift -o "$out/ShieldMultiDeviceHost"
+"$out/ShieldMultiDeviceHost"
 echo "companion Shield tests: passed"

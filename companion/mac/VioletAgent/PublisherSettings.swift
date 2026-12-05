@@ -1,60 +1,116 @@
+import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
+
+struct ChariotStatusRow: View {
+    @ObservedObject var model: AgentModel
+    var title = "Chariot"
+    @State private var result: (connection: UUID, status: String)?
+
+    private func status(for connection: UUID?) -> String {
+        guard model.online else { return "Phone offline" }
+        guard let connection else { return "No Chariot key reported" }
+        return result?.connection == connection ? result?.status ?? "Checking…" : "Checking…"
+    }
+
+    var body: some View {
+        let connection = model.publisherConnectionID
+        LabeledContent(title, value: status(for: connection))
+            .task(id: connection) {
+                result = nil
+                guard let connection, !Task.isCancelled else { return }
+                let status: String
+                do {
+                    _ = try await model.publisher.usage()
+                    status = "Authenticated"
+                } catch let error as PublisherFailure where error.authorizationDenied {
+                    status = "Authorization denied"
+                } catch {
+                    status = "Couldn’t verify"
+                }
+                guard !Task.isCancelled else { return }
+                result = (connection, status)
+            }
+    }
+}
 
 struct PublisherSettings: View {
     @EnvironmentObject var model: AgentModel
     @State private var retire = false
-    @State private var scan = false
-    @State private var code = ""
     @State private var key = ""
     @State private var revision = ""
     @State private var message = ""
     @State private var busy = false
     @State private var pick = false
 
+    private var sortedBackends: [BackendDeployment] {
+        model.appBackends.values.sorted { $0.name < $1.name }
+    }
+
     var body: some View {
-        Section("App publishing") {
-            Button("Link with paired phone") { model.requestPublisherLink() }
-                .disabled(!model.online)
-            if !model.publisherMessage.isEmpty { Text(model.publisherMessage) }
-            SecureField("Paper recovery code", text: $code)
-            Button("Scan recovery card…") { scan = true }
-            Button("Link with paper code") {
-                let entered = code.trimmingCharacters(in: .whitespacesAndNewlines)
-                code = ""
-                run {
-                    try await Publisher.shared.link(code: entered)
-                    return "This Mac is linked."
+        Group {
+            Section("App publishing") {
+                Text(model.publisherAvailable ? "Publishing with the connected phone." : "Connect a phone provisioned for Chariot publishing.")
+                Button("Show workspace usage") { run { try await model.publisher.usage() } }
+                TextField("Backend app key", text: $key)
+                TextField("Expected revision (optional)", text: $revision)
+                Button("Publish JavaScript module…") { pick = true }
+                    .disabled(!validKey || !validRevision)
+                Button("Retire backend…", role: .destructive) { retire = true }.disabled(!validKey || !validRevision)
+                if !message.isEmpty { Text(message).textSelection(.enabled) }
+            }
+            .disabled(busy || !model.publisherAvailable)
+            if !sortedBackends.isEmpty {
+                Section("App backend URLs") {
+                    ForEach(sortedBackends) { backend in
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(backend.name).font(.callout.weight(.semibold))
+                                    if let rev = backend.revision {
+                                        Text("rev \(rev)").font(.caption2).foregroundStyle(.secondary)
+                                    } else {
+                                        Text("shared").font(.caption2).foregroundStyle(.secondary)
+                                    }
+                                }
+                                Text(backend.url)
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .textSelection(.enabled)
+                            }
+                            Spacer()
+                            Button("Copy") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(backend.url, forType: .string)
+                            }
+                            if let url = URL(string: backend.url) {
+                                Button("Open") { NSWorkspace.shared.open(url) }
+                            }
+                        }
+                    }
                 }
-            }.disabled(code.isEmpty)
-            Button("Show workspace usage") { run { try await Publisher.shared.usage() } }
-            TextField("Backend app key", text: $key)
-            TextField("Expected revision (optional)", text: $revision)
-            Button("Publish JavaScript module…") { pick = true }
-                .disabled(!validKey || !validRevision)
-            Button("Retire backend…", role: .destructive) { retire = true }.disabled(!validKey || !validRevision)
-            if !message.isEmpty { Text(message).textSelection(.enabled) }
+            }
         }
-        .disabled(busy)
+        .onAppear { model.refreshAppBackends() }
         .confirmationDialog("Retire the published backend for " + key + "?", isPresented: $retire) {
             Button("Retire backend", role: .destructive) {
                 run {
-                    let release = try await Publisher.shared.publish(key: key, source: nil, revision: Int(revision))
+                    let release = try await model.publisher.publish(key: key, source: nil, revision: Int(revision))
                     return "Retired at revision " + String(release.revision)
                 }
             }
         }
-        .sheet(isPresented: $scan) {
-            ScannerView(recovery: true, onCode: { value in code = value; scan = false }, onCancel: { scan = false })
-        }
-        .onDisappear { code = "" }
         .fileImporter(isPresented: $pick, allowedContentTypes: [.javaScript, .plainText]) { result in
             guard case .success(let url) = result else { return }
             run {
                 let scoped = url.startAccessingSecurityScopedResource()
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                 let source = try String(contentsOf: url, encoding: .utf8)
-                let release = try await Publisher.shared.publish(key: key, source: source, revision: Int(revision))
+                let release = try await model.publisher.publish(key: key, source: source, revision: Int(revision))
+                ChariotApps.saveDeployment(name: key, url: release.url, revision: release.revision, workspace: model.workspace)
+                model.refreshAppBackends()
                 return "Revision \(release.revision) · \(release.url)"
             }
         }

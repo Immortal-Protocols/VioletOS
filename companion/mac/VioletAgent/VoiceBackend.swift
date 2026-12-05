@@ -1,5 +1,5 @@
-// Common interface implemented by both RoseAgent (local MLX + RoseOS)
-// and BroAgent (pixel-voice / OpenAI Live + Codex over loopback WebSocket).
+// Common interface implemented by VoiceAgent (local speech + Inkling / optional Codex CLI)
+// and BroAgent (pixel-voice / OpenAI Live over loopback WebSocket).
 import Foundation
 import AVFoundation
 import Speech
@@ -89,14 +89,22 @@ final class HandsetDictation {
 }
 
 enum AgentBackendKind: String, Codable, CaseIterable, Identifiable {
-    case rose
+    case local
     case bro
 
     var id: String { rawValue }
     var label: String {
         switch self {
-        case .rose: return "Rose (Local MLX)"
+        case .local: return "Violet (Local Inkling)"
         case .bro: return "Bro (Pixel Voice)"
+        }
+    }
+
+    static func parse(_ raw: String?) -> AgentBackendKind? {
+        switch raw {
+        case "local", "rose": return .local
+        case "bro": return .bro
+        default: return nil
         }
     }
 }
@@ -109,7 +117,6 @@ protocol VoiceBackend: AnyObject {
     var onBuild: (Int, String) -> Void { get set }
     var onBuildUpdate: (Int, String) -> Void { get set }
     var onBuildCancel: (Int) -> Void { get set }
-    var onDashboard: (String) -> Void { get set }
     var onFailed: (String) -> Void { get set }
     var ready: Bool { get }
 

@@ -422,7 +422,27 @@ fn admits(who: u32, op: u32, key: u32) -> bool {
     }
 }
 
+/// POLL PROFILE can return a numeric snapshot while the Open Runtime's Radio
+/// ticket is BUSY. The worker uses its own cell (clients 1..14, streams 17..30).
+/// A sample left by a completed ticket cannot describe a later operation.
+fn busy_poll(who: u32, key: u32, job: &Job, sampled_ticket: &mut u32) -> Message {
+    if who == OPEN_APPS && key == PROFILE && job.lane == 7 {
+        const SAMPLE_CELL: u32 = 16;
+        if let Some(mut profile) = crate::lanes::take(7, SAMPLE_CELL) {
+            if *sampled_ticket == job.ticket && profile.op == OK && profile.arg & PROFILE_SWITCH != 0 {
+                profile.op = BUSY;
+                return profile;
+            }
+        }
+        if crate::lanes::queue(7, SAMPLE_CELL, OPEN_APPS, Message::new(GET, PROFILE, 0)) {
+            *sampled_ticket = job.ticket;
+        }
+    }
+    Message::error(BUSY)
+}
+
 pub fn run() -> ! {
+    let mut sampled_ticket = 0;
     let inventory = crate::lanes::initialize(9, LAUNCHER, Message::new(GET, INVENTORY, 0)).value;
     let mut startup = Startup::begin(inventory);
     let mut status = Message::result(0);
@@ -506,12 +526,15 @@ pub fn run() -> ! {
                     Message::error(INVALID).reply();
                     continue;
                 };
+                if who == OPEN_APPS && job.lane == 7 && m.op == POLL && m.key == RADIO_CANCEL {
+                    crate::lanes::cancel_auto_join();
+                }
                 if job.lane != 0 {
                     if let Some(r) = crate::lanes::take(job.lane, who) {
                         job.result = r;
                         job.lane = 0;
                     } else if m.op == POLL {
-                        Message::error(BUSY).reply();
+                        busy_poll(who, m.key, job, &mut sampled_ticket).reply();
                         continue;
                     }
                 }
@@ -553,6 +576,25 @@ mod tests {
     const APPS: [u32; 7] = [LAUNCHER, WATCH, 10, 11, 12, 13, APP_LAST];
     const EVERYONE: [u32; 8] = [LAUNCHER, WATCH, 10, 11, 12, 13, APP_LAST, OPEN_APPS];
     const ALL: u32 = u32::MAX;
+
+    #[test]
+    fn profile_sampling_is_read_only_and_bound_to_the_current_open_radio_ticket() {
+        let job = Job { lane: 7, ticket: 8, ..Default::default() };
+        let mut sampled = 7;
+        let p = Message::result(5).with_arg(PROFILE_SWITCH | 1);
+        crate::lanes::PROFILE_SAMPLE.with(|s| s.set(Some(p)));
+        for (owner, key, lane) in [(LAUNCHER, PROFILE, 7), (OPEN_APPS, RADIO, 7), (OPEN_APPS, PROFILE, 8)] {
+            assert_eq!(busy_poll(owner, key, &Job { lane, ..job }, &mut sampled).op, BUSY);
+            assert!(sent().is_empty());
+        }
+        let stale = busy_poll(OPEN_APPS, PROFILE, &job, &mut sampled);
+        assert_eq!((stale.op, stale.arg, sampled), (BUSY, 0, 8));
+        assert_eq!(sent(), [Sent::Lane { lane: 7, owner: OPEN_APPS, op: GET, key: PROFILE }]);
+        crate::lanes::PROFILE_SAMPLE.with(|s| s.set(Some(p)));
+        let fresh = busy_poll(OPEN_APPS, PROFILE, &job, &mut sampled);
+        assert_eq!((fresh.op, fresh.arg, fresh.value), (BUSY, PROFILE_SWITCH | 1, 5));
+        assert!(sent().is_empty());
+    }
 
     fn runtime(inventory: u32, focus: u32) -> Runtime {
         Runtime { inventory, focus, held: false, asleep: false, locked: false, slept: false, ready: Message::result(0), clients: [Client::default(); 15] }

@@ -1,12 +1,19 @@
-// The public app URL can go to the builder. All credentials stay in this process.
 import Foundation
-import Security
 import CryptoKit
 
 struct PublisherFailure: LocalizedError {
     let message: String
-    init(_ message: String) { self.message = message }
+    let authorizationDenied: Bool
+    init(_ message: String, authorizationDenied: Bool = false) {
+        self.message = message
+        self.authorizationDenied = authorizationDenied
+    }
     var errorDescription: String? { message }
+}
+
+private struct PublisherRevisionConflict: Error {
+    let currentRevision: Int?
+    let detail: String?
 }
 
 private final class PublisherRedirects: NSObject, URLSessionTaskDelegate {
@@ -15,187 +22,198 @@ private final class PublisherRedirects: NSObject, URLSessionTaskDelegate {
                     completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
 }
 
-struct PublisherState: Codable {
-    var workspace = ""
-    var grant = ""
-    var revisions: [String: Int] = [:]
-    var pendingCodeHash: String?
-    var pendingRevision: Int?
-    var requestID: String?
-}
+/// The only publishing authority is a fresh response over the authenticated phone link.
+@MainActor
+final class Publisher {
+    private struct Connection: Equatable {
+        let peer: String
+        let workspace: String
+        let generation: UUID
+    }
+    private var connection: Connection?
+    private var pending: (id: String, reply: CheckedContinuation<String, Error>)?
+    private static var busy = false
+    private static var waiters: [CheckedContinuation<Void, Never>] = []
+    var allowsPublishing: () -> Bool = { true }
 
-enum PublisherKeychain {
-    static func item(_ owner: String) -> [String: Any] {
-        [kSecClass as String: kSecClassGenericPassword,
-         kSecAttrService as String: "com.immortal.violet.publisher.v1",
-         kSecAttrAccount as String: owner]
-    }
-    static func load(_ owner: String) throws -> PublisherState {
-        var query = item(owner)
-        query[kSecReturnData as String] = true
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if status == errSecItemNotFound { return PublisherState() }
-        guard status == errSecSuccess, let data = result as? Data else {
-            throw PublisherFailure("Unlock the login Keychain to use publishing.")
+    private static func acquire() async {
+        if busy {
+            await withCheckedContinuation { waiters.append($0) }
+        } else {
+            busy = true
         }
-        return try JSONDecoder().decode(PublisherState.self, from: data)
     }
-    static func save(_ state: PublisherState, _ owner: String) throws {
-        let data = try JSONEncoder().encode(state)
-        let attrs = [kSecValueData as String: data]
-        let query = item(owner)
-        var status = SecItemUpdate(query as CFDictionary, attrs as CFDictionary)
-        if status == errSecItemNotFound {
-            var insert = query
-            insert[kSecValueData as String] = data
-            insert[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-            status = SecItemAdd(insert as CFDictionary, nil)
-        }
-        guard status == errSecSuccess else { throw PublisherFailure("Could not save the publishing link in Keychain.") }
-    }
-}
 
-actor Publisher {
-    static let shared = Publisher()
-    static let issuer = "https://app.chariots.sh"
-    static let edge = "https://publish.apps.chariots.sh"
+    private static func release() {
+        if waiters.isEmpty { busy = false }
+        else { waiters.removeFirst().resume() }
+    }
+    private let edge: URL
+    private let appsDomain: String
+    private let defaults: UserDefaults
     private let session: URLSession
-    private let loginFile: URL
-    private let load: (String) throws -> PublisherState
-    private let save: (PublisherState, String) throws -> Void
+    var send: (([String: Any]) -> Void)?
+    var connectionID: UUID? { connection?.generation }
 
-    init(session: URLSession? = nil, loginFile: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".chariot/config.json"),
-         load: @escaping (String) throws -> PublisherState = PublisherKeychain.load,
-         save: @escaping (PublisherState, String) throws -> Void = PublisherKeychain.save) {
+    init(edge: URL = URL(string: "https://publish.apps.chariots.sh")!, appsDomain: String = "apps.chariots.sh",
+         defaults: UserDefaults = .standard, session: URLSession? = nil) {
+        self.edge = edge
+        self.appsDomain = appsDomain
+        self.defaults = defaults
         self.session = session ?? URLSession(configuration: .ephemeral, delegate: PublisherRedirects(), delegateQueue: nil)
-        self.loginFile = loginFile
-        self.load = load
-        self.save = save
     }
-    private var busy = false
 
-    private func begin() throws {
-        guard !busy else { throw PublisherFailure("Another publishing operation is in progress.") }
-        busy = true
+    func connect(peer: String, workspace: String?) {
+        guard let workspace, Self.isHex(workspace, length: 32) else { return disconnect() }
+        if connection?.peer == peer && connection?.workspace == workspace { return }
+        disconnect()
+        connection = Connection(peer: peer, workspace: workspace, generation: UUID())
     }
-    private func post(_ url: String, _ body: [String: Any], bearer: String, grant: String? = nil) async throws -> [String: Any] {
-        var request = URLRequest(url: URL(string: url)!)
+
+    func disconnect() {
+        connection = nil
+        let waiting = pending
+        pending = nil
+        waiting?.reply.resume(throwing: PublisherFailure("The publishing phone disconnected."))
+    }
+
+    private static func isHex(_ value: String, length: Int) -> Bool {
+        value.utf8.count == length && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    func receive(peer: String, id: String, proof: String?) {
+        guard connection?.peer == peer, let waiting = pending, waiting.id == id else { return }
+        pending = nil
+        guard let proof, Self.isHex(proof, length: 64) else {
+            waiting.reply.resume(throwing: PublisherFailure("The phone could not authorize this workspace."))
+            return
+        }
+        waiting.reply.resume(returning: proof)
+    }
+
+    private func getProof(_ fields: [String: Any]) async throws -> String {
+        let id = UUID().uuidString
+        guard let send else { throw PublisherFailure("The paired phone is unavailable.") }
+        return try await withCheckedThrowingContinuation { reply in
+            pending = (id, reply)
+            var message = fields
+            message["t"] = "publisher_proof_request"
+            message["id"] = id
+            send(message)
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                guard let self, let waiting = self.pending, waiting.id == id else { return }
+                self.pending = nil
+                waiting.reply.resume(throwing: PublisherFailure("The phone did not answer the publishing request."))
+            }
+        }
+    }
+
+    private func post(_ path: String, _ body: [String: Any]) async throws -> [String: Any] {
+        var request = URLRequest(url: edge.appendingPathComponent("phone/" + path))
         request.httpMethod = "POST"
         request.timeoutInterval = 30
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer " + bearer, forHTTPHeaderField: "Authorization")
-        request.setValue(grant, forHTTPHeaderField: "X-Chariot-Companion")
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         let (data, response) = try await session.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else {
-            throw HTTPFailure(status: status)
+            switch status {
+            case 401, 403:
+                throw PublisherFailure("Chariot denied this phone's publishing proof.", authorizationDenied: true)
+            case 409:
+                let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                let current = (obj?["current_revision"] as? Int)
+                    ?? (obj?["expected_revision"] as? Int)
+                    ?? (obj?["revision"] as? Int)
+                let detail = (obj?["message"] as? String) ?? (obj?["error"] as? String)
+                throw PublisherRevisionConflict(currentRevision: current, detail: detail)
+            case 429: throw PublisherFailure("The Chariot allowance or rate limit was reached.")
+            default: throw PublisherFailure("Chariot returned HTTP \(status).")
+            }
         }
         guard let fields = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw PublisherFailure("Unexpected Chariot response.")
         }
         return fields
     }
-    struct HTTPFailure: LocalizedError {
-        let status: Int
-        var errorDescription: String? {
-            switch status {
-            case 401, 403: return "Chariot denied access. Check the signed-in account and companion link."
-            case 409: return "The revision changed. Confirm the current revision before retrying."
-            case 429: return "The Chariot allowance or rate limit was reached."
-            default: return "Chariot returned HTTP \(status)."
-            }
+
+    private func perform(_ operation: String, _ fields: [String: Any], using phone: Connection) async throws -> [String: Any] {
+        guard connection == phone else { throw PublisherFailure("The publishing phone disconnected.") }
+        var body = fields
+        body["workspace"] = phone.workspace
+        let bytes = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
+        let hash = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+        var binding: [String: Any] = ["workspace": phone.workspace, "operation": operation, "hash": hash]
+        let reply = try await post("challenge", binding)
+        guard connection == phone, let challenge = reply["challenge"] as? String else {
+            throw PublisherFailure("The publishing phone or challenge changed.")
         }
-    }
-    private func identity() async throws -> (owner: String, token: String) {
-        guard let data = try? Data(contentsOf: loginFile),
-              let config = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let login = config["token"] as? String, !login.isEmpty,
-              [nil, "", Self.issuer].contains(config["api_url"] as? String) else {
-            throw PublisherFailure("Sign in to the production Chariot account in Settings.")
+        binding["challenge"] = challenge
+        let proof = try await getProof(binding)
+        guard connection == phone else { throw PublisherFailure("The publishing phone disconnected.") }
+        if operation == "publish" && !allowsPublishing() {
+            throw PublisherFailure("Publishing is disabled for this phone on this Mac.")
         }
-        let reply = try await post(Self.issuer + "/v1/publishing/token", [:], bearer: login)
-        // The issuer authenticates this response over TLS. The subject selects a local Keychain item.
-        guard let token = reply["access_token"] as? String else { throw PublisherFailure("Missing publisher token.") }
-        let parts = token.split(separator: ".")
-        guard parts.count == 3 else { throw PublisherFailure("Malformed publisher token.") }
-        var b64 = String(parts[1]).replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
-        b64 += String(repeating: "=", count: (4 - b64.count % 4) % 4)
-        guard let payload = Data(base64Encoded: b64),
-              let claims = try JSONSerialization.jsonObject(with: payload) as? [String: Any],
-              let subject = claims["sub"] as? String, !subject.isEmpty else { throw PublisherFailure("Missing publisher identity.") }
-        return (subject, token)
+        let result = try await post(operation, ["workspace": phone.workspace, "payload": String(decoding: bytes, as: UTF8.self),
+                                           "challenge": challenge, "proof": proof])
+        guard connection == phone else { throw PublisherFailure("The phone disconnected after submission. Check the revision before retrying.") }
+        return result
     }
 
-    static func validCode(_ code: String) -> Bool {
-        code.utf8.count == 65 && code.range(of: #"^[0-9a-f]{32}\.[0-9a-f]{32}$"#, options: .regularExpression) != nil
+    private func activePhone() throws -> Connection {
+        guard let connection else { throw PublisherFailure("Connect a phone provisioned for Chariot publishing.") }
+        return connection
     }
 
-    func link(code: String, firstPairing: Bool = false) async throws {
-        try begin()
-        defer { busy = false }
-        guard Self.validCode(code) else {
-            throw PublisherFailure("Enter the complete code printed with the phone.")
+    func publish(key: String, source: String?, revision: Int? = nil, cachedRevision: Int? = nil) async throws -> (url: String, revision: Int) {
+        let phone = try activePhone()
+        await Self.acquire()
+        defer { Self.release() }
+        guard allowsPublishing() else { throw PublisherFailure("Publishing is disabled for this phone on this Mac.") }
+        // The edge derives the public app label from (phone-proved workspace, app key).
+        // Keeping that namespace also preserves every existing single-phone URL.
+        let cacheKey = "violet.publisher.revision." + phone.workspace + "." + key
+        let knownRevision = max(defaults.integer(forKey: cacheKey), cachedRevision ?? 0)
+        func submit(expectedRevision: Int) async throws -> [String: Any] {
+            let body: [String: Any] = ["app_key": key, "source": source as Any? ?? NSNull(),
+                                       "revision": expectedRevision]
+            return try await perform("publish", body, using: phone)
         }
-        let (owner, bearer) = try await identity()
-        var state = try load(owner)
-        let fingerprint = Data(SHA256.hash(data: Data(code.utf8))).base64EncodedString()
-        if state.pendingCodeHash != fingerprint || state.requestID == nil {
-            let reply = try await post(Self.edge + "/companion/revision", ["code": code], bearer: bearer)
-            guard let revision = reply["revision"] as? Int else { throw PublisherFailure("Missing companion revision.") }
-            if firstPairing && revision != 0 {
-                throw PublisherFailure("Publishing was previously linked. Choose Link with paired phone to replace the active link.")
-            }
-            state.pendingCodeHash = fingerprint
-            state.pendingRevision = revision
-            state.requestID = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-            try save(state, owner)
-        }
-        guard let id = state.requestID, let revision = state.pendingRevision else { throw PublisherFailure("Invalid pending link.") }
-        let reply: [String: Any]
+        let result: [String: Any]
         do {
-            reply = try await post(Self.edge + "/companion/link", ["code": code, "revision": revision, "request_id": id], bearer: bearer)
-        } catch let failure as HTTPFailure where failure.status == 409 {
-            state.requestID = nil
-            try save(state, owner)
-            throw failure
+            result = try await submit(expectedRevision: revision ?? knownRevision)
+        } catch let conflict as PublisherRevisionConflict {
+            if revision == nil, let current = conflict.currentRevision, current >= 0, current != knownRevision {
+                defaults.set(current, forKey: cacheKey)
+                do {
+                    result = try await submit(expectedRevision: current)
+                } catch is PublisherRevisionConflict {
+                    throw PublisherFailure("The revision changed (last seen revision \(current)). Confirm the current revision before retrying.")
+                }
+            } else if let current = conflict.currentRevision {
+                defaults.set(current, forKey: cacheKey)
+                throw PublisherFailure("The revision changed (current revision is \(current)). Retry with revision \(current).")
+            } else if let detail = conflict.detail, !detail.isEmpty {
+                throw PublisherFailure("The revision changed (\(detail)). Confirm the current revision before retrying.")
+            } else {
+                throw PublisherFailure("The revision changed. Confirm the current revision before retrying.")
+            }
         }
-        guard let workspace = reply["workspace"] as? String, workspace == String(code.prefix(32)),
-              let grant = reply["publishing_token"] as? String, !grant.isEmpty else { throw PublisherFailure("Invalid companion grant.") }
-        if state.workspace != workspace { state.revisions = [:] }
-        state.workspace = workspace
-        state.grant = grant
-        state.pendingCodeHash = nil
-        state.requestID = nil
-        state.pendingRevision = nil
-        try save(state, owner)
-    }
-
-    func publish(key: String, source: String?, revision: Int? = nil) async throws -> (url: String, revision: Int) {
-        try begin()
-        defer { busy = false }
-        let (owner, bearer) = try await identity()
-        var state = try load(owner)
-        guard !state.grant.isEmpty else { throw PublisherFailure("Link this Mac in Chariot publishing settings.") }
-        let body: [String: Any] = ["workspace": state.workspace, "app_key": key,
-                                   "source": source as Any? ?? NSNull(), "revision": revision ?? state.revisions[key] ?? 0]
-        let result = try await post(Self.edge + "/workspace/publish", body, bearer: bearer, grant: state.grant)
         guard let url = result["url"] as? String, let label = result["app"] as? String,
-              label.range(of: "^a[0-9a-f]{40}$", options: .regularExpression) != nil,
-              url == "https://" + label + ".apps.chariots.sh", let next = result["revision"] as? Int else {
+              label.first == "a", Self.isHex(String(label.dropFirst()), length: 40),
+              url == "https://" + label + "." + appsDomain, let next = result["revision"] as? Int else {
             throw PublisherFailure("Invalid published app URL or revision.")
         }
-        state.revisions[key] = next
-        try save(state, owner)
+        defaults.set(next, forKey: cacheKey)
         return (url, next)
     }
 
     func usage() async throws -> String {
-        let (owner, bearer) = try await identity()
-        let state = try load(owner)
-        guard !state.grant.isEmpty else { throw PublisherFailure("Link this Mac first.") }
-        let reply = try await post(Self.edge + "/workspace/usage", ["workspace": state.workspace], bearer: bearer, grant: state.grant)
+        let phone = try activePhone()
+        await Self.acquire()
+        defer { Self.release() }
+        let reply = try await perform("usage", [:], using: phone)
         guard let capacity = reply["capacity"] as? [String: [String: Any]], let period = reply["period"] as? String else {
             throw PublisherFailure("Missing workspace usage.")
         }

@@ -30,6 +30,18 @@ fn new_code() -> String {
     bytes.iter().map(|b| format!("{b:02X}")).collect()
 }
 
+/// The page another app asked Settings to open at ("ui.settings", an in-RAM
+/// setting; Home sets "wifi" for its Connect to Wi-Fi button), taken once.
+fn requested_section() -> Option<Section> {
+    let asked = violet::sys("get ui.settings");
+    let section = match asked.trim() {
+        "wifi" => Section::Wifi,
+        _ => return None,
+    };
+    let _ = violet::sys("set ui.settings -");
+    Some(section)
+}
+
 fn status() -> Status {
     let sh = violet::fields(&violet::sys("shield"));
     let bt = violet::fields(&violet::sys("bluetooth"));
@@ -426,6 +438,9 @@ fn main() {
         app.keep_relay();
     }
     app.refresh();
+    if let Some(section) = requested_section() {
+        app.go(section);
+    }
     println!("settings: ready, city={}", CITIES[app.status.city]);
     let draw = |c: &mut Canvas, app: &App| {
         match app.section {
@@ -578,7 +593,7 @@ fn main() {
             } else if e.focus_gained() {
                 behind = false;
                 violet::faceplate::refresh();
-                let section = app.section;
+                let section = requested_section().unwrap_or(app.section);
                 app.go(section);
                 if let Some((kind, was)) = app.passcode_asked.take() {
                     // the design's notices at the end of a passcode flow (os/system.js)

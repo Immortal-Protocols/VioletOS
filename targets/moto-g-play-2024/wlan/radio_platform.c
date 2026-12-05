@@ -48,6 +48,43 @@ void fg_radio_log(const char *event, unsigned long detail)
     state->detail = detail;
 }
 
+void fg_wifi_event(unsigned code, unsigned detail)
+{
+    volatile struct FgWlanHandoff *s = handoff;
+    unsigned head = s->wifi_head;
+    s->wifi_events[head % 16] = (struct FgWifiEventRecord){
+        read_counter() / (read_cntfrq() / 1000), code, detail
+    };
+    volatile struct FgWifiTotals *totals = fg_wifi_totals(s);
+    switch (code) {
+    case FG_SCAN_OK:        ++totals->scan_ok; break;
+    case FG_SCAN_FAIL:      ++totals->scan_fail; break;
+    case FG_LINK_LOST:      ++totals->link_lost; s->wifi_reason = detail; break;
+    case FG_STOP_TIMEOUT:   ++s->wifi_stop_failures; break;
+    case FG_GROUP_REPLY_SUBMITTED:    ++s->wifi_rekeys; break;
+    case FG_AUTH_FAIL:      ++totals->auth_fail; break;
+    case FG_DHCP_OK:        ++totals->dhcp_ok; break;
+    case FG_DHCP_FAIL:      ++totals->dhcp_fail; break;
+    case FG_TRANSPORT_LOST: ++totals->transport_lost; break;
+    }
+    __asm__ volatile("dmb ishst" ::: "memory");
+    s->wifi_head = head + 1;
+}
+
+void fg_wifi_signal(uint32_t channel, int32_t rssi)
+{
+    uint32_t magnitude = rssi < 0 && rssi >= -128 ? (uint32_t)-rssi : 0;
+    fg_wifi_totals(handoff)->link_sample = (magnitude << 8) | channel;
+}
+
+unsigned fg_wifi_counts(uint32_t *rekeys, uint32_t *reason)
+{
+    volatile struct FgWlanHandoff *s = handoff;
+    *rekeys = s->wifi_rekeys;
+    *reason = s->wifi_reason;
+    return fg_wifi_totals(s)->gtk_install_seen;
+}
+
 void fg_radio_stage(unsigned stage)
 {
     ((volatile struct FgWlanHandoff *)handoff)->stage = stage;
@@ -71,6 +108,8 @@ int fg_platform_init(void)
     br_hmac_drbg_init(&rng, &br_sha256_vtable, handoff->seed, sizeof(handoff->seed));
     volatile uint8_t *seed = handoff->seed;
     for (unsigned i = 0; i < sizeof(handoff->seed); ++i) seed[i] = 0;
+    *fg_wifi_totals(handoff) = (struct FgWifiTotals){0};
+    handoff->wifi_head = handoff->wifi_rekeys = handoff->wifi_reason = handoff->wifi_stop_failures = 0;
     handoff->poll_enter = handoff->poll_exit = 0;
     handoff->modem_sampled = handoff->modem_state = handoff->modem_changes = 0;
     fg_firmware_servers(handoff);

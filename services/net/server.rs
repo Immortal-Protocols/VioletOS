@@ -90,7 +90,7 @@ impl Server {
                 Ok(slot) => {
                     let (state, error) = self.net.state(slot);
                     let local = self.net.local(slot);
-                    let w = [state, error as u32, self.net.tx_space(slot), self.net.rx_ready(slot), self.net.waiting(slot), local.0, u32::from(local.1)];
+                    let w = [state, error as u32, self.net.tx_space(slot), self.net.rx_ready(slot), self.net.waiting(slot), local.0, u32::from(local.1), self.net.send_closed(slot) as u32];
                     with_words(answer(Ok(0)), &w)
                 }
                 Err(e) => answer(Err(e)),

@@ -17,8 +17,10 @@ struct PhoneAppsView: View {
         selectedApp != nil || mirrorPhoneOnly
     }
 
+    private var iconDirectory: URL { model.support.appendingPathComponent("app-icons", isDirectory: true) }
+
     private var sections: [(category: AppShelfCategory, apps: [PhoneApp])] {
-        PhoneAppCatalog.sections(for: model.phoneApps, search: search)
+        PhoneAppCatalog.sections(for: model.phoneApps, iconDirectory: iconDirectory, search: search)
     }
 
     var body: some View {
@@ -309,7 +311,7 @@ struct PhoneAppsView: View {
         } label: {
             VStack(spacing: 6) {
                 ZStack(alignment: .topTrailing) {
-                    VioletAppIconView(app: app, size: 68, pressed: pressedApp == app.name)
+                    VioletAppIconView(app: app, iconDirectory: iconDirectory, size: 68, pressed: pressedApp == app.name)
                         .overlay(
                             RoundedRectangle(cornerRadius: 16, style: .continuous)
                                 .stroke(isSelected ? VioletPalette.cobalt : .clear, lineWidth: 2.5)
@@ -403,7 +405,7 @@ struct PhoneAppsView: View {
                 .buttonStyle(VioletEditorialButtonStyle(variant: .secondary, compact: true))
 
                 if let app {
-                    VioletAppIconView(app: app, size: 28)
+                    VioletAppIconView(app: app, iconDirectory: iconDirectory, size: 28)
                     VStack(alignment: .leading, spacing: 1) {
                         Text(PhoneAppCatalog.displayLabel(for: app))
                             .font(.headline)
@@ -443,6 +445,34 @@ struct PhoneAppsView: View {
                 }
                 .buttonStyle(VioletEditorialButtonStyle(variant: .secondary, compact: true))
                 .help("Close interactive runner")
+            }
+
+            if let app, let backend = model.appBackends[app.name], let url = URL(string: backend.url) {
+                HStack(spacing: 8) {
+                    Image(systemName: "server.rack")
+                        .font(.caption2)
+                        .foregroundStyle(VioletPalette.cobalt)
+                    Text(backend.url)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(VioletPalette.inkBody)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                    Spacer(minLength: 4)
+                    Button("Copy") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(backend.url, forType: .string)
+                    }
+                    .buttonStyle(VioletEditorialButtonStyle(variant: .secondary, compact: true))
+                    Button("Open") {
+                        NSWorkspace.shared.open(url)
+                    }
+                    .buttonStyle(VioletEditorialButtonStyle(variant: .secondary, compact: true))
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(VioletPalette.cardWhite, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(VioletPalette.cardBorder, lineWidth: 1))
             }
 
             if let app, let cap, !mirrorPhoneOnly, cap.canRunOnMac {
@@ -633,7 +663,7 @@ struct PhoneAppsView: View {
             return handleRunnerSysCommand(cmd, model: model)
         }
         let locomoURLs = model.locomoApp != nil ? LocomoServer.shared.urls : []
-        let locomoToken = model.locomoApp != nil ? LocomoServer.shared.token : ""
+        let locomoToken = model.locomoApp != nil ? model.locomoToken : ""
         runner.launch(
             app,
             source: source,

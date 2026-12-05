@@ -963,7 +963,7 @@ impl Runtime {
             Kind::Tcp { slot: Some(slot), .. } => {
                 let slot = *slot;
                 match self.net.state(slot) {
-                    (net::OPEN, _) => {}
+                    (net::OPEN | net::PEER_CLOSED, _) if !self.net.send_closed(slot) => {}
                     (net::CONNECTING, _) => return EAGAIN,
                     (net::FAILED, e) => return -e.max(1),
                     _ => return -32, // EPIPE

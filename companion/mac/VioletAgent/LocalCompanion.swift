@@ -5,7 +5,7 @@ import Darwin
 import Foundation
 
 final class LocalCompanion {
-    static let relay = "http://agent-relay.violet"
+    static let relay = PhoneLink.emulatorRelay
 
     private struct Connection: Encodable {
         let pid = ProcessInfo.processInfo.processIdentifier
@@ -112,7 +112,7 @@ final class LocalCompanion {
         }
     }
 
-    private func stop() {
+    func stop() {
         if let observer { NotificationCenter.default.removeObserver(observer); self.observer = nil }
         pipe?.fileHandleForReading.readabilityHandler = nil
         pipe = nil

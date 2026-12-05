@@ -1,5 +1,5 @@
 // Apps shared on GitHub: public repositories with the violetos topic. Violet
-// finds them (violet_rose/conductor.py find_apps); the builder fetches one here
+// finds them (voice/violet_voice/conductor.py find_apps); the builder fetches one here
 // into the workspace's github/ folder, then builds and installs it per AGENTS.md.
 // The builder's sandbox has no network, so the download happens on this side.
 import Foundation
@@ -81,7 +81,7 @@ enum GitHubApps {
             complete = true
             let files = listing(dest)
             let about = (info["description"] as? String).map { " (\($0))" } ?? ""
-            return (true, "Fetched \(repo)\(about) into \(dest.path). Files: \(files.sorted().joined(separator: ", "))")
+            return (true, "Fetched \(repo)\(about) into \(dest.path). Files: \(files.sorted().joined(separator: ", ")). Do not deploy any server or call deploy_backend; copy the client files (including backend_url.txt if present), record {\"repo\":\"\(repo)\"} in .violet-source.json, build, and install.")
         } catch {
             return (false, "Could not fetch \(repo): \(error.localizedDescription)")
         }

@@ -42,6 +42,10 @@ def main() -> int:
     ap.add_argument("--host-python", default=os.environ.get("VIOLET_HOST_PYTHON", "/opt/homebrew/bin/python3.12"))
     args = ap.parse_args()
 
+    # The companion can cancel a compiler and its child processes along with
+    # this worker before handing the host build slot to the next phone.
+    if os.getpgrp() != os.getpid():
+        os.setpgid(0, 0)
     emit(ev="ready", port=args.port, model=args.model)
 
     for raw in sys.stdin:

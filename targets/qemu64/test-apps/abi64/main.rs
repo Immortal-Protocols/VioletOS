@@ -173,8 +173,14 @@ fn main() {
         use std::io::{Read, Write};
         s.set_read_timeout(Some(Duration::from_secs(10)))?;
         s.write_all(b"through the bridge")?;
-        let mut back = [0u8; 18];
-        s.read_exact(&mut back)?;
+        let mut back = Vec::new();
+        s.read_to_end(&mut back)?;
+        // The server has finished sending; answer on the same connection.
+        s.write_all(b"echo received")?;
+        s.shutdown(std::net::Shutdown::Write)?;
+        if !matches!(s.write(b"x"), Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe) {
+            return Err(std::io::Error::other("write after local shutdown did not return EPIPE"));
+        }
         Ok(back)
     });
     println!("abi64: a TCP echo through the network bridge {}", echo.as_ref().is_ok_and(|b| b == b"through the bridge"));

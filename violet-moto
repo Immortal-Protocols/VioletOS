@@ -1,0 +1,803 @@
+#!/usr/bin/env python3
+"""Install VioletOS on the Moto G Play 2024 and provision its Chariot phone key."""
+
+import argparse
+import base64
+import fcntl
+import getpass
+import hashlib
+import hmac
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.error import HTTPError, URLError
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+import warnings
+
+
+PRODUCT = "fogona"
+SKU = "XT2413-2"
+VOLUME_SIZE = 500 * 1024 * 1024
+MIN_USERDATA_SIZE = 50_000_004_096
+BUILDER = Path("targets/moto-g-play-2024/build.py")
+DEFAULT_IMAGE = Path("build/sel4/fogona/boot.img")
+BUILD_CACHE = DEFAULT_IMAGE.with_name(".violet-moto-cache.json")
+HOST = Path("build/sel4/fogona/fogona-host")
+ADAPTER = Path("services/usb-diagnostics/host/provision-publisher")
+KEY_PATTERN = re.compile(r"[0-9a-f]{32}\.[0-9a-f]{32}")
+ENTITLEMENTS_URL = "https://publish.apps.chariots.sh/fulfillment/entitlements"
+STATION_PROJECT = "chariot-500921"
+SHIPMENT_SECRET = "chariot-publishing-shipment-key"
+STATION_SECRET = "chariot-publishing-station-token"
+
+
+class CliError(Exception):
+    pass
+
+
+class NoStationRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def fastboot(*args, timeout=15, check=True):
+    result = subprocess.run(
+        ["fastboot", *args], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, errors="replace", timeout=timeout,
+    )
+    if check and result.returncode:
+        raise CliError(f"fastboot {' '.join(args)} failed.\n{result.stdout.strip()}")
+    return result
+
+
+def fastboot_devices():
+    listing = [line.split() for line in fastboot("devices").stdout.splitlines()]
+    return [fields[0] for fields in listing if fields[1:2] == ["fastboot"]]
+
+
+def select_device(serial):
+    devices = fastboot_devices()
+    if serial is None:
+        if not devices:
+            raise CliError("No Fastboot phone found. Connect the phone in bootloader Fastboot.")
+        if len(devices) > 1:
+            raise CliError("Multiple Fastboot phones found. Disconnect the others or use --serial.")
+        serial = devices[0]
+    if not re.fullmatch(r"[a-zA-Z0-9_.:-]+", serial) or devices.count(serial) != 1:
+        raise CliError(f"Expected one Fastboot device with serial {serial}.")
+    return serial
+
+
+def getvar(serial, name, *, allow_missing_partition=False, allow_unsupported=False):
+    result = fastboot("-s", serial, "getvar", name, check=False)
+    if result.returncode:
+        missing = re.search(r"partition (?:not found|does not exist)", result.stdout, re.I)
+        if allow_missing_partition and missing:
+            return None
+        unsupported = re.search(
+            r"remote:\s*['\"](?:getvar\s+)?(?:variable not found|unknown variable|"
+            r"no such variable|not supported|not found)['\"]", result.stdout, re.I,
+        )
+        if allow_unsupported and unsupported:
+            return None
+        raise CliError(f"Could not read {name}.\n{result.stdout.strip()}")
+    pattern = rf"^(?:\(bootloader\)[ \t]*)?{re.escape(name)}:[ \t]*(\S[^\r\n]*)$"
+    values = re.findall(pattern, result.stdout, re.MULTILINE)
+    if len(values) != 1:
+        raise CliError(f"Unexpected Fastboot response for {name}.")
+    value = values[0].strip()
+    if allow_unsupported and value.lower() in {"not found", "unknown variable", "not supported"}:
+        return None
+    return value
+
+
+def expect(serial, name, expected):
+    actual = getvar(serial, name)
+    if actual.lower() != expected.lower():
+        raise CliError(f"Expected {name} = {expected}. The handset returned {actual}.")
+
+
+def require_unlocked(serial, *, userspace):
+    if not userspace:
+        securestate = getvar(serial, "securestate", allow_unsupported=True)
+        if securestate is not None:
+            if securestate.lower() != "flashing_unlocked":
+                raise CliError(f"Motorola bootloader state is {securestate}. Expected flashing_unlocked.")
+            return
+    if getvar(serial, "unlocked", allow_unsupported=True) != "yes":
+        raise CliError("Fastboot did not confirm an unlocked bootloader.")
+
+
+def require_device(serial, *, userspace=False):
+    serial = select_device(serial)
+    expect(serial, "product", PRODUCT)
+    expect(serial, "is-userspace", "yes" if userspace else "no")
+    require_unlocked(serial, userspace=userspace)
+    if userspace:
+        expect(serial, "slot-unbootable:a", "no")
+    else:
+        expect(serial, "sku", SKU)
+    return serial
+
+
+def check_boot_slot(serial, slot):
+    active = getvar(serial, "current-slot")
+    if slot == "a" and active != "a":
+        raise CliError(
+            f"Flashing boot_a requires active slot A. Slot {active.upper()} is active. "
+            "To update a working VioletOS installation on B, use flash --slot b."
+        )
+    if (slot != "a" and active == "b"
+            and getvar(serial, "slot-successful:b") == "yes"
+            and getvar(serial, "slot-unbootable:b") == "no"):
+        return True
+    expect(serial, "slot-successful:a", "yes")
+    return False
+
+
+def partition_size(serial, name):
+    value = getvar(serial, f"partition-size:{name}")
+    try:
+        return int(value, 0)
+    except ValueError:
+        raise CliError(f"Unexpected partition size for {name}: {value}") from None
+
+
+def storage(args):
+    serial = require_device(args.serial, userspace=True)
+    expect(serial, "current-slot", "a")
+    expect(serial, "snapshot-update-status", "none")
+    logical = getvar(serial, "is-logical:violetdata", allow_missing_partition=True)
+    if logical is not None:
+        if logical.lower() != "yes":
+            raise CliError("There is already a non-logical partition named violetdata.")
+        existing = partition_size(serial, "violetdata")
+        if existing != VOLUME_SIZE:
+            raise CliError(f"violetdata is {existing} bytes. Expected {VOLUME_SIZE}.")
+        print(f"violetdata is already present with {VOLUME_SIZE} bytes.")
+        return
+    if not args.apply:
+        print(f"Would create violetdata ({VOLUME_SIZE} bytes) on {serial}.")
+        return
+    fastboot("-s", serial, "create-logical-partition", "violetdata", str(VOLUME_SIZE))
+    expect(serial, "is-logical:violetdata", "yes")
+    if partition_size(serial, "violetdata") != VOLUME_SIZE:
+        raise CliError("The newly created violetdata volume has an unexpected size.")
+    print("Created violetdata. Verify its extents in Android before the trial.")
+
+
+def stage_image(source, directory):
+    if not source.is_file():
+        raise CliError(f"Boot image not found: {source}")
+    image = Path(directory) / "boot.img"
+    shutil.copyfile(source, image)
+    with image.open("rb") as stream:
+        header = stream.read(4096)
+        if len(header) != 4096 or header[:8] != b"ANDROID!":
+            raise CliError("Expected an Android boot image from the Fogona builder.")
+        kernel_size, ramdisk_size, _, header_size = struct.unpack_from("<4I", header, 8)
+        version, = struct.unpack_from("<I", header, 40)
+        signature_size, = struct.unpack_from("<I", header, 1580)
+        kernel_header = stream.read(104)
+        size = image.stat().st_size
+        padded_size = (kernel_size + 4095) // 4096 * 4096 + 4096
+        if (
+            version != 4 or header_size != 1584 or ramdisk_size or signature_size
+            or kernel_size < 104 or size != padded_size or kernel_header[56:60] != b"ARM\x64"
+            or kernel_header[64:72] != b"FGIMAGE1"
+        ):
+            raise CliError("Expected the Fogona builder's unsigned AArch64 boot image.")
+        # The builder hashes the unpadded kernel with its 32-byte stamp zeroed.
+        stamp = hashlib.sha256(kernel_header[:72] + bytes(32))
+        digest = hashlib.sha256(header + kernel_header)
+        remaining = kernel_size - len(kernel_header)
+        while remaining:
+            chunk = stream.read(min(remaining, 1024 * 1024))
+            if not chunk:
+                raise CliError("The staged Fogona kernel ended early.")
+            stamp.update(chunk)
+            digest.update(chunk)
+            remaining -= len(chunk)
+        if stamp.digest() != kernel_header[72:104]:
+            raise CliError("The Fogona build stamp does not match the kernel.")
+        digest.update(stream.read())
+        return image, size, digest.hexdigest()
+
+
+def build_image():
+    previous = DEFAULT_IMAGE.stat() if DEFAULT_IMAGE.is_file() else None
+    print("Building the VioletOS image for Moto G Play 2024…", flush=True)
+    result = subprocess.run([sys.executable, str(BUILDER)])
+    if result.returncode:
+        raise CliError(f"The VioletOS build failed (exit {result.returncode}).")
+    try:
+        current = DEFAULT_IMAGE.stat()
+    except FileNotFoundError:
+        raise CliError(f"The build did not produce {DEFAULT_IMAGE}.") from None
+    if previous and (current.st_ino, current.st_mtime_ns, current.st_ctime_ns) == (
+        previous.st_ino, previous.st_mtime_ns, previous.st_ctime_ns
+    ):
+        raise CliError(f"The build did not write a new image to {DEFAULT_IMAGE}.")
+
+
+def checkout_key():
+    try:
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], stderr=subprocess.PIPE).strip()
+        changes = subprocess.check_output(
+            ["git", "diff", "--no-ext-diff", "--no-textconv", "--binary", commit.decode("ascii"), "--"],
+            stderr=subprocess.PIPE,
+        )
+    except subprocess.CalledProcessError as error:
+        raise CliError(f"Could not identify the VioletOS checkout.\n{error.stderr.decode(errors='replace').strip()}") from None
+    return hashlib.sha256(commit + b"\n" + changes).hexdigest()
+
+
+def prepare_image(directory, *, rebuild):
+    if not BUILDER.is_file():
+        raise CliError("Run this command from the root of your VioletOS checkout.")
+    BUILD_CACHE.parent.mkdir(parents=True, exist_ok=True)
+    with BUILD_CACHE.with_suffix(".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        key = checkout_key()
+        if not rebuild:
+            try:
+                cached = json.loads(BUILD_CACHE.read_text(encoding="utf-8"))
+            except (FileNotFoundError, ValueError):
+                cached = None
+            if isinstance(cached, dict) and cached.get("checkout") == key:
+                try:
+                    staged = stage_image(DEFAULT_IMAGE, directory)
+                except (CliError, FileNotFoundError):
+                    pass
+                else:
+                    if staged[2] == cached.get("image_sha256"):
+                        print(f"Using cached VioletOS image at {DEFAULT_IMAGE}.", flush=True)
+                        return staged
+
+        build_image()
+        staged = stage_image(DEFAULT_IMAGE, directory)
+        if checkout_key() != key:
+            raise CliError("VioletOS sources changed during the build. Run the command again.")
+        with tempfile.TemporaryDirectory(dir=BUILD_CACHE.parent) as cache_dir:
+            record = Path(cache_dir) / BUILD_CACHE.name
+            record.write_text(json.dumps({"checkout": key, "image_sha256": staged[2]}) + "\n", encoding="utf-8")
+            record.replace(BUILD_CACHE)
+        return staged
+
+
+def verify_reset_target(serial):
+    require_device(serial)
+    expect(serial, "current-slot", "a")
+    expect(serial, "slot-successful:a", "yes")
+    expect(serial, "ro.carrier", "retus")
+    size = partition_size(serial, "userdata")
+    if size < MIN_USERDATA_SIZE:
+        raise CliError("Reset requires the 64 GB XT2413-2 userdata layout.")
+    return size
+
+
+def wait_for_bootloader(serial):
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        try:
+            if serial in fastboot_devices() and getvar(serial, "is-userspace").lower() == "no":
+                return
+        except (CliError, subprocess.TimeoutExpired):
+            pass  # USB can enumerate before the bootloader accepts commands.
+        time.sleep(1)
+    raise CliError("Hold Power and Volume Down to return the phone to bootloader Fastboot.")
+
+
+def run_reset_image(serial, directory, size, *, apply):
+    output = Path(directory) / "reset"
+    build = [sys.executable, str(BUILDER.with_name("build_backup.py")), str(output),
+             "--reset-id", secrets.token_hex(8), "--userdata-bytes", str(size)]
+    if apply:
+        build.append("--apply")
+    if subprocess.run(build).returncode:
+        raise CliError("Could not build the temporary reset image or its USB helper.")
+    if verify_reset_target(serial) != size:
+        raise CliError("The phone's storage geometry changed before the reset.")
+    print("Quick-formatting VioletOS storage…" if apply else "Checking the storage layout from RAM…", flush=True)
+    fastboot("-s", serial, "boot", str(output / "boot.img"), timeout=180)
+    tool = str(output / "reset-host")
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        log = subprocess.run([tool, "log"], capture_output=True, text=True, timeout=40)
+        if log.returncode == 0:
+            result = re.search(r"^reset result 0x([01])$", log.stdout, re.M)
+            if result:
+                failure = re.search(r"^reset failed: (.*?) 0x0$", log.stdout, re.M)
+                if result[1] == "1":
+                    print("Quick format verified." if apply else "Storage layout verified.", flush=True)
+                else:
+                    print(f"Reset failed: {failure[1] if failure else 'storage validation or I/O failed'}.",
+                          file=sys.stderr, flush=True)
+                # USB teardown can hang after the handset has accepted the request.
+                with subprocess.Popen([tool, "reboot-bootloader"]) as helper:
+                    try:
+                        wait_for_bootloader(serial)
+                    finally:
+                        if helper.poll() is None:
+                            helper.kill()
+                if result[1] != "1":
+                    raise CliError("Reset stopped before the slot A flash.")
+                return
+        time.sleep(1)
+    raise CliError("Lost contact with the reset image. Check USB and return the phone to bootloader Fastboot.")
+
+
+def flash_partition(serial, partition, image):
+    written = fastboot("-s", serial, "flash", partition, str(image), timeout=180)
+    print(written.stdout.strip(), flush=True)
+
+
+def reset(args):
+    serial = select_device(args.serial)
+    userdata_size = verify_reset_target(serial)
+    with tempfile.TemporaryDirectory(prefix="violet-moto-") as directory:
+        if not args.apply:
+            run_reset_image(serial, directory, userdata_size, apply=False)
+            print(f"Verified {serial}. A reset would quick-format VioletOS storage and reinstall on slot A.")
+            return
+        image, size, digest = prepare_image(directory, rebuild=False)
+        if size > partition_size(serial, "boot_a"):
+            raise CliError("The image exceeds the size of boot_a.")
+        print(f"SHA-256 {digest}", flush=True)
+        run_reset_image(serial, directory, userdata_size, apply=True)
+        print("Quick format complete. Reinstalling VioletOS on slot A…", flush=True)
+        verify_reset_target(serial)
+        flash_partition(serial, "boot_a", image)
+        fastboot("-s", serial, "reboot")
+        print("Clean install flashed. Set up the phone when VioletOS reaches Home.")
+
+
+def boot_or_flash(args):
+    serial = require_device(args.serial)
+    slot = args.slot if args.command == "flash" else None
+    keep_active_b = check_boot_slot(serial, slot)
+    if slot is not None:
+        partition = f"boot_{slot}"
+        if slot == "a":
+            action = "replace the boot image on active slot A and reboot"
+        elif keep_active_b:
+            action = "replace the boot image on active slot B and reboot"
+        else:
+            action = "flash boot_b, select B and reboot"
+        if args.image is None and not args.apply:
+            print(f"Would prepare {DEFAULT_IMAGE}, {action} {serial}.")
+            return
+    with tempfile.TemporaryDirectory(prefix="violet-moto-") as directory:
+        if args.image is None:
+            image, size, digest = prepare_image(directory, rebuild=args.rebuild)
+            require_device(serial)
+        else:
+            image, size, digest = stage_image(args.image, directory)
+        print(f"SHA-256 {digest}", flush=True)
+        if args.command == "trial":
+            check_boot_slot(serial, slot)
+            response = fastboot("-s", serial, "boot", str(image), timeout=180)
+            print(response.stdout.strip())
+            print("Check Home, touch, Wi-Fi and persistent storage, then return to bootloader Fastboot.")
+            return
+
+        if args.sha256 is not None and digest != args.sha256:
+            raise CliError("The image SHA-256 differs from the supplied digest.")
+        if size > partition_size(serial, partition):
+            raise CliError(f"The image exceeds the size of {partition}.")
+        if not args.apply:
+            print(f"Would {action} {serial}.")
+            return
+
+        publisher = None
+        mode = args.publisher_mode
+        if mode == "choose":
+            mode = choose_flash_publisher()
+        if mode != "skip":
+            from_station = mode in {"station", "gcloud", "ticket"}
+            code = None if from_station else read_key(mode == "stdin", optional=True)
+            if from_station or code is not None:
+                adapter, host = publisher_tools(Path.cwd())
+                if select_device(None) != serial:
+                    raise CliError("The Fastboot phone changed before flashing. Check the USB connection.")
+                if publisher_locations(host):
+                    raise CliError("Disconnect other running VioletOS phones before flashing with a key.")
+                if from_station:
+                    code = prompt_station_key(auto_ticket=mode != "ticket", fetch_token=mode == "gcloud")
+                publisher = (adapter, host, code)
+
+        require_device(serial)
+        keep_active_b = check_boot_slot(serial, slot)
+        flash_partition(serial, partition, image)
+        if keep_active_b:
+            expect(serial, "current-slot", "b")
+            expect(serial, "slot-unbootable:b", "no")
+        elif slot == "b":
+            activate_slot_b(serial)
+        fastboot("-s", serial, "reboot")
+        print(f"Reboot requested on slot {args.slot.upper()}. Verify that VioletOS reaches Home.")
+        if publisher:
+            adapter, host, code = publisher
+            print("Waiting for VioletOS USB to provision the Chariot key…", flush=True)
+            try:
+                location = wait_for_publisher(host)
+                write_key(adapter, host, location, code)
+            except (CliError, OSError, subprocess.TimeoutExpired) as error:
+                raise CliError(f"VioletOS was flashed. {error} Retry the key with ./violet-moto provision.") from None
+        else:
+            print("You can add a Chariot phone key later with ./violet-moto provision.")
+
+
+def activate_slot_b(serial):
+    try:
+        activated = fastboot("-s", serial, "set_active", "b")
+        if re.search(r"\b(?:warning|invalid|failed|force)\b", activated.stdout, re.I):
+            raise CliError(activated.stdout.strip())
+        expect(serial, "current-slot", "b")
+        expect(serial, "slot-unbootable:b", "no")
+    except (CliError, subprocess.TimeoutExpired) as error:
+        raise CliError(
+            f"boot_b was written but B activation could not be verified. "
+            f"Keep the phone in Fastboot and check the VioletOS board guide before any retry.\n{error}"
+        ) from None
+
+
+def choose_flash_publisher():
+    choices = {"": "station", "p": "station", "paste": "station",
+               "g": "gcloud", "gcloud": "gcloud", "s": "skip", "skip": "skip"}
+    if not sys.stdin.isatty():
+        raise CliError("Choose --paste-token, --gcloud, or --skip-provision for a noninteractive flash.")
+    while True:
+        try:
+            choice = input("Chariot provisioning [p] paste token, [g] Google Cloud, [s] skip or keep existing (default p): ")
+        except EOFError:
+            raise CliError("Chariot provisioning choice cancelled.") from None
+        mode = choices.get(choice.strip().lower())
+        if mode is not None:
+            return mode
+        print("Enter p, g, or s.", file=sys.stderr)
+
+
+def read_hidden(prompt, unavailable):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        try:
+            return getpass.getpass(prompt + ": ")
+        except (getpass.GetPassWarning, EOFError):
+            raise CliError(f"A hidden terminal prompt is unavailable. {unavailable}") from None
+
+
+def validate_phone_key(code):
+    if not isinstance(code, str) or not KEY_PATTERN.fullmatch(code):
+        raise CliError("Expected a Chariot phone key with two 32-character lowercase hex parts.")
+    return code
+
+
+def read_key(station_stdin, *, optional=False):
+    if station_stdin:
+        try:
+            request = json.loads(sys.stdin.read(8193))
+        except (ValueError, UnicodeError):
+            raise CliError("Invalid Chariot station JSON.") from None
+        if not isinstance(request, dict) or request.get("kind") != "phone_key":
+            raise CliError("Use the Chariot station's phone_key payload.")
+        code = request.get("code")
+    else:
+        prompt = "Chariot phone publishing key"
+        command = "Use --station-stdin."
+        if optional:
+            prompt += " (Return to skip)"
+            command = "Use --station-stdin or --skip-provision."
+        code = read_hidden(prompt, command)
+        if optional and not code:
+            return None
+    return validate_phone_key(code)
+
+
+def ticket_shipment(ticket):
+    # Read the item ID for the request body. Chariot verifies the signed ticket.
+    try:
+        if len(ticket) > 8192 or not re.fullmatch(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){2}", ticket):
+            raise ValueError
+        payload = ticket.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+        item = claims["sub"]
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError
+        return item
+    except (KeyError, TypeError, ValueError):
+        raise CliError("Enter the signed Chariot shipment ticket for this phone.") from None
+
+
+def station_error(error):
+    status = error.code
+    try:
+        with error:
+            body = json.loads(error.read(4096))
+    except (OSError, ValueError):
+        body = None
+    reason = body.get("error") if isinstance(body, dict) else None
+    if status == 403 and reason == "station authorization required":
+        return f"Chariot rejected the station token (HTTP 403). Use {STATION_SECRET} from Secret Manager in {STATION_PROJECT}."
+    if status == 403 and reason == "shipment authorization required":
+        return "Chariot rejected the signed shipment ticket (HTTP 403). Check its expiration and the production fulfillment signing key."
+    return f"Chariot declined phone key issuance (HTTP {status}) without a recognized error reason."
+
+
+def issue_station_key(token, ticket):
+    if len(token) > 4096 or not re.fullmatch(r"[!-~]+", token):
+        raise CliError("Enter a valid Chariot station token.")
+    shipment = ticket_shipment(ticket)
+    request = Request(
+        ENTITLEMENTS_URL,
+        data=json.dumps({"shipment_item": shipment, "phone_only": True}).encode("utf-8"),
+        headers={"Authorization": f"Bearer {token}", "X-Chariot-Shipment": ticket,
+                 "Content-Type": "application/json"},
+    )
+    try:
+        with build_opener(NoStationRedirect()).open(request, timeout=30) as response:
+            result = json.loads(response.read(8193))
+    except HTTPError as error:
+        raise CliError(station_error(error)) from None
+    except (URLError, TimeoutError):
+        raise CliError("Could not reach Chariot to issue the phone key.") from None
+    except ValueError:
+        raise CliError("Chariot returned an invalid phone key response.") from None
+    return validate_phone_key(result.get("phone_key") if isinstance(result, dict) else None)
+
+
+def signing_key_from_gcloud():
+    try:
+        auth = subprocess.run(
+            ["gcloud", "auth", "print-access-token", "--quiet"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
+        )
+    except FileNotFoundError:
+        raise CliError("Install the Google Cloud CLI and run gcloud auth login, then retry.") from None
+    except subprocess.TimeoutExpired:
+        raise CliError("Google Cloud timed out while checking your login.") from None
+    if auth.returncode:
+        raise CliError("Google Cloud login required. Run gcloud auth login, then retry.")
+    return read_gcloud_secret(SHIPMENT_SECRET)
+
+
+def read_gcloud_secret(name):
+    try:
+        secret = subprocess.run(
+            ["gcloud", "secrets", "versions", "access", "latest", f"--project={STATION_PROJECT}",
+             f"--secret={name}", "--quiet"],
+            capture_output=True, timeout=30,
+        )
+    except FileNotFoundError:
+        raise CliError("Install the Google Cloud CLI and run gcloud auth login, then retry.") from None
+    except subprocess.TimeoutExpired:
+        raise CliError(f"Google Cloud timed out while reading {name}.") from None
+    if secret.returncode:
+        if re.search(rb"gcloud auth login|unauthenticated|invalid_grant|reauth", secret.stderr, re.I):
+            raise CliError("Google Cloud login required. Run gcloud auth login, then retry.")
+        if re.search(rb"permission.denied|secretmanager\.versions\.access|\b403\b", secret.stderr, re.I):
+            raise CliError(f"Your Google Cloud account needs Secret Manager access to {name} in {STATION_PROJECT}.")
+        raise CliError(f"Could not read {name} from Secret Manager in {STATION_PROJECT}.")
+    value = secret.stdout.strip()
+    if len(value) < 32:
+        raise CliError(f"Secret Manager returned an invalid value for {name}.")
+    return value
+
+
+def new_test_ticket(key):
+    shipment = f"qa-production-{secrets.token_hex(12)}"
+    now = int(time.time())
+
+    def encode(data):
+        return base64.urlsafe_b64encode(data).rstrip(b"=")
+
+    header = encode(json.dumps({"alg": "HS256", "typ": "JWT"}).encode())
+    claims = encode(json.dumps({
+        "sub": shipment, "iss": "chariot-fulfillment", "aud": "chariot-station-v1",
+        "scope": "pack", "iat": now, "exp": now + 600,
+    }).encode())
+    payload = header + b"." + claims
+    signature = encode(hmac.digest(key, payload, "sha256"))
+    return (payload + b"." + signature).decode("ascii")
+
+
+def prompt_station_key(*, auto_ticket=False, fetch_token=False):
+    unavailable = "Run in an interactive terminal or supply a phone key via --station-stdin."
+    signing_key = signing_key_from_gcloud() if auto_ticket else None
+    if fetch_token:
+        token = read_gcloud_secret(STATION_SECRET).decode("ascii", errors="replace")
+    else:
+        token = read_hidden("Chariot station token", unavailable).strip()
+    if signing_key is None:
+        ticket = read_hidden("Signed Chariot shipment ticket", unavailable).strip()
+    else:
+        ticket = new_test_ticket(signing_key)
+    print("Requesting a Chariot phone key…", flush=True)
+    return issue_station_key(token, ticket)
+
+
+def publisher_tools(repo):
+    repo = repo.resolve()
+    adapter = repo / ADAPTER
+    host = repo / HOST
+    if not adapter.is_file() or not host.is_file() or not os.access(host, os.X_OK):
+        raise CliError("Build fogona-host in the VioletOS checkout as shown in the board guide.")
+    return adapter, host
+
+
+def publisher_locations(host):
+    listing = subprocess.run(
+        [str(host), "list"], capture_output=True, text=True, timeout=15,
+    )
+    if listing.returncode == 2:
+        return []
+    locations = re.findall(r"^VioletOS Fogona location=(0x[0-9a-f]{8})\s", listing.stdout, re.MULTILINE)
+    if listing.returncode or not locations:
+        raise CliError("Could not enumerate VioletOS USB. Check the fogona-host build.")
+    return locations
+
+
+def wait_for_publisher(host):
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        locations = publisher_locations(host)
+        if len(locations) > 1:
+            raise CliError("Multiple VioletOS phones appeared over USB.")
+        if locations:
+            return locations[0]
+        time.sleep(1)
+    raise CliError("VioletOS did not appear over USB within 90 seconds.")
+
+
+def provision(args):
+    adapter, host = publisher_tools(args.repo)
+    locations = publisher_locations(host)
+    if not locations:
+        raise CliError("No running VioletOS Fogona found over USB.")
+    if args.location is None:
+        if len(locations) != 1:
+            raise CliError("Multiple VioletOS phones found. Disconnect the others or use --location.")
+        location = locations[0]
+    else:
+        location = f"0x{args.location:08x}"
+    if locations.count(location) != 1:
+        raise CliError(f"No unique running VioletOS Fogona at {location}. Check fogona-host list.")
+    mode = args.publisher_mode
+    code = (
+        prompt_station_key(auto_ticket=mode == "station")
+        if mode in {"station", "ticket"} else read_key(mode == "stdin")
+    )
+    write_key(adapter, host, location, code)
+
+
+def write_key(adapter, host, location, code):
+    env = dict(os.environ, FOGONA_LOCATION=location, VIOLET_PUBLISHER_BOARD=PRODUCT,
+               VIOLET_MOTO_PACKAGE=str(host))
+    try:
+        result = subprocess.run(
+            [sys.executable, str(adapter)], input=json.dumps({"kind": "phone_key", "code": code}),
+            text=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=100, env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        raise CliError("Provisioning could not be confirmed. Check the USB connection and retry.") from None
+    if result.returncode:
+        raise CliError("The VioletOS adapter could not confirm the key write. Check USB and storage.")
+    print("The handset acknowledged the Chariot phone key. Link it in Settings → Chariot on the Mac.")
+
+
+def sha256_arg(value):
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", value):
+        raise argparse.ArgumentTypeError("expected a 64-character SHA-256 digest")
+    return value.lower()
+
+
+def location_arg(value):
+    try:
+        number = int(value, 0)
+    except ValueError:
+        number = 0
+    if not 0 < number <= 0xFFFFFFFF:
+        raise argparse.ArgumentTypeError("expected a USB location such as 0x04100000")
+    return number
+
+
+def add_publisher_options(parser, *, allow_skip=False):
+    parser.set_defaults(publisher_mode="choose" if allow_skip else "station")
+    options = parser.add_mutually_exclusive_group()
+    options.add_argument("--station", dest="publisher_mode", action="store_const", const="station",
+                         help=argparse.SUPPRESS)
+    options.add_argument("--phone-key", dest="publisher_mode", action="store_const", const="phone",
+                         help="enter a previously issued phone key")
+    options.add_argument("--station-stdin", dest="publisher_mode", action="store_const", const="stdin",
+                         help="read a Chariot station phone_key JSON payload")
+    options.add_argument("--shipment-ticket", dest="publisher_mode", action="store_const", const="ticket",
+                         help="enter a station token and an existing signed shipment ticket")
+    if allow_skip:
+        options.add_argument("--paste-token", dest="publisher_mode", action="store_const", const="station",
+                             help="paste a station token and use Google Cloud to create the ticket")
+        options.add_argument("--gcloud", dest="publisher_mode", action="store_const", const="gcloud",
+                             help="retrieve the station token and create the ticket through Google Cloud")
+        options.add_argument("--skip-provision", dest="publisher_mode", action="store_const", const="skip",
+                             help="skip provisioning or keep the existing Chariot key")
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Run from a VioletOS checkout with Python 3.11+ and Android Platform-Tools.
+Use an unlocked XT2413-2 RETUS with a verified boot on slot A or active slot B.
+Before storage --apply, confirm SKU and slot A in bootloader Fastboot and
+review both Android lpdump slot layouts for free space and an absent violetdata.
+After creating the volume, verify its extents in Android before booting VioletOS.
+With one phone in bootloader Fastboot, run flash --apply to build or reuse the
+current checkout's image and replace the boot image on active slot A.
+Stock Android on A will require its stock boot image to boot again.
+Use --slot b for a handset with a working B bootloader. An active, successful
+slot B can be updated directly. The optional trial command boots from RAM.
+Provision creates a test shipment ticket with your Google Cloud login
+and prompts privately for the station token. Flash offers paste, Google Cloud,
+or skip, then writes any issued phone key after reboot.
+For a clean install, reset --apply quick-formats VioletOS storage and
+reinstalls on A. Run reset without --apply to check the layout and return to Fastboot.
+
+Board guide
+https://github.com/Immortal-Protocols/VioletOS/blob/main/targets/moto-g-play-2024/README.md
+Chariot publishing
+https://github.com/Immortal-Protocols/VioletOS/blob/main/companion/mac/README.md#metered-chariot-publishing""",
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("devices", help="list USB Fastboot devices")
+    storage_parser = commands.add_parser("storage", help="check or create the 500 MiB dual-boot volume")
+    storage_parser.add_argument("--serial", help="select a phone when several are connected")
+    storage_parser.add_argument("--apply", action="store_true", help="create after reviewing both lpdump layouts")
+    trial = commands.add_parser("trial", help="optionally boot the image once from RAM")
+    flash = commands.add_parser("flash", help="build and install the Fogona image")
+    for command in (trial, flash):
+        command.add_argument("--serial", help="select a phone when several are connected")
+        source = command.add_mutually_exclusive_group()
+        source.add_argument("--image", type=Path, help="use a prebuilt image")
+        source.add_argument("--rebuild", action="store_true", help="ignore the cached build and build a fresh image")
+    flash.add_argument("--sha256", type=sha256_arg, help="verify the image against a known digest")
+    flash.add_argument("--slot", choices=("a", "b"), default="a", help="target slot (default: a, replaces Android's boot image)")
+    flash.add_argument("--apply", action="store_true", help="write the selected boot partition and reboot")
+    add_publisher_options(flash, allow_skip=True)
+    key = commands.add_parser("provision", help="install an issued Chariot phone key over VioletOS USB")
+    key.add_argument("--repo", type=Path, default=Path.cwd(), help="path to the VioletOS checkout")
+    key.add_argument("--location", type=location_arg, help="select a phone when several are connected")
+    add_publisher_options(key)
+    clean = commands.add_parser("reset", help="erase handset data and reinstall VioletOS on slot A")
+    clean.add_argument("--serial", help="select a phone when several are connected")
+    clean.add_argument("--apply", action="store_true", help="quick-format VioletOS storage, then reinstall on A")
+
+    args = parser.parse_args()
+    try:
+        if args.command == "devices":
+            print(fastboot("devices").stdout.strip() or "No Fastboot devices found.")
+        elif args.command == "storage":
+            storage(args)
+        elif args.command == "provision":
+            provision(args)
+        elif args.command == "reset":
+            reset(args)
+        else:
+            boot_or_flash(args)
+    except (CliError, OSError, subprocess.TimeoutExpired) as error:
+        print(f"violet-moto: {error}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("\nviolet-moto: interrupted. Check the handset's state before retrying.", file=sys.stderr)
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

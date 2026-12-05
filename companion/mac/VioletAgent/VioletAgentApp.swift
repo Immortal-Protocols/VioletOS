@@ -1,14 +1,14 @@
 // Violet Agent for macOS: pairs with the VioletOS phone by its QR code and
-// runs its agent, Rose (RoseAgent.swift), who hears the phone, talks, and has
-// the apps she is asked for built and installed. See companion/mac/README.md.
+// runs the local voice server (VoiceAgent.swift), which hears the phone, talks,
+// and has the apps asked for built and installed. See companion/mac/README.md.
 import SwiftUI
+import LocalAuthentication
 
 /// Starts the agent when the app launches, whether or not a window appears
 /// (macOS may not show one, for example while another copy is running).
 final class AppDelegate: NSObject, NSApplicationDelegate {
-    /// One model for the app and its window (the window observes it for the Locomo tab).
-    static let shared = AgentModel()
-    func applicationWillTerminate(_ notification: Notification) { AppDelegate.shared.stopBuilder() }
+    static let shared = HostModel()
+    func applicationWillTerminate(_ notification: Notification) { AppDelegate.shared.stop() }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppDelegate.shared.start()
@@ -18,65 +18,364 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct VioletAgentApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-    @ObservedObject private var model: AgentModel
-    @State private var tab = Tab.agent
-    private enum Tab { case agent, apps, shield, locomo, add }
+    var body: some Scene {
+        Window("Violet Agent", id: "host") {
+            HostWindow(host: AppDelegate.shared)
+        }
+        .defaultSize(width: 1060, height: 820)
+        .windowResizability(.contentMinSize)
+        Settings { HostPrivacySettings() }
+    }
+}
 
-    init() {
-        model = AppDelegate.shared
+/// Only the primary phone may open directly. A shared Mac lands on its overview.
+private struct HostWindow: View {
+    @ObservedObject var host: HostModel
+    @State private var selected: String?
+    @State private var showHostOptions = false
+    @State private var drafts: [String: String] = [:]
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                VioletTitleMark()
+                Text("Violet").font(.title2.weight(.medium))
+                Spacer()
+                if selected != nil {
+                    Button("Connected Phones") { selected = nil }
+                }
+                if selected == nil {
+                    Button("Advanced Options…", systemImage: "slider.horizontal.3") { showHostOptions = true }
+                        .sheet(isPresented: $showHostOptions) {
+                            AgentModalPanel(title: "Advanced Options") {
+                                VStack(alignment: .leading, spacing: 12) {
+                                    if host.saved.phones.isEmpty {
+                                        LabeledContent("Chariot", value: "No phone paired")
+                                    }
+                                    ForEach(host.saved.phones) { phone in
+                                        if let model = host.tenants[phone.key] {
+                                            ChariotStatusRow(model: model, title: host.saved.phones.count == 1
+                                                             ? "Chariot" : "Chariot · " + phone.displayName)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                }
+                Button("Pair Phone…", systemImage: "plus") { host.scanning = true }
+                    .disabled(!host.pairingKeysAvailable)
+            }
+            .buttonStyle(TileWallButton())
+            .padding(12)
+            Divider()
+            HStack(spacing: 0) {
+                if host.saved.phones.count > 1 && selected != nil {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("People").font(.headline).padding(.horizontal, 8)
+                        ScrollView {
+                            VStack(spacing: 6) {
+                                ForEach(host.saved.phones) { phone in
+                                    Button { selected = phone.key } label: {
+                                        Label(phone.displayName, systemImage: phone.isPrimary == true ? "person.crop.circle.fill" : "person.crop.circle")
+                                            .lineLimit(2).frame(maxWidth: .infinity, alignment: .leading)
+                                            .padding(9)
+                                            .background(selected == phone.key ? TileWall.stone : TileWall.tile, in: TileWall.shape)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }.padding(10).frame(width: 174)
+                    Divider()
+                }
+                if let selected, let tenant = host.tenants[selected], let phone = tenant.phone {
+                    PhoneProfile(host: host, model: tenant, phone: phone, draft: Binding(
+                        get: { drafts[selected, default: ""] },
+                        set: { drafts[selected] = $0 }
+                    ))
+                    .id(selected)
+                } else {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text("Connected Phones").font(.largeTitle.weight(.medium))
+                        if host.saved.phones.isEmpty {
+                            Text("Pair a VioletOS phone to use it with this Mac.")
+                                .foregroundStyle(.secondary)
+                        }
+                        if !host.pairingKeysAvailable { Text("The Mac couldn’t access its pairing keys.") }
+                        ScrollView {
+                            VStack(spacing: 8) {
+                                ForEach(host.saved.phones) { phone in
+                                    if let tenant = host.tenants[phone.key] {
+                                        Button { selected = phone.key } label: {
+                                            PhoneStatus(model: tenant, phone: phone, ui: tenant.shield.ui)
+                                                .padding(14).background(TileWall.tile, in: TileWall.shape)
+                                        }.buttonStyle(.plain)
+                                    }
+                                }
+                            }
+                        }
+                        if let issue = host.issue { Text(issue).font(.callout) }
+                        HostStatus(host: host, services: host.buildServices, builds: host.buildServices.builds,
+                                   songs: LocomoPlugin.generationQueue)
+                    }.padding(20).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                }
+            }
+        }
+        .frame(minWidth: host.saved.phones.count > 1 ? 790 : 590, minHeight: 640)
+        .background(TileWall.ground)
+        .foregroundStyle(TileWall.ink)
+        .environment(\.colorScheme, .light)
+        .onAppear { openPrimaryChat() }
+        .onChange(of: host.saved.phones.map(\.key)) { old, keys in
+            for key in old where !keys.contains(key) { drafts.removeValue(forKey: key) }
+            if let selected, !keys.contains(selected) { self.selected = nil }
+            if old.isEmpty { openPrimaryChat() }
+        }
+        .sheet(isPresented: $host.scanning) { PairSheet().environmentObject(host) }
     }
 
-    var body: some Scene {
-        WindowGroup("Violet Agent") {
-            TabView(selection: $tab) {
-                ContentView()
-                    .tabItem { Label("Agent", systemImage: "waveform") }
-                    .tag(Tab.agent)
-                PhoneAppsView(runner: model.macRunner) {
-                    tab = .agent
+    private func openPrimaryChat() {
+        guard host.saved.phones.count == 1, let phone = host.saved.phones.first,
+              phone.isPrimary == true, !phone.discreet else { return }
+        selected = phone.key
+    }
+}
+
+private struct PhoneStatus: View {
+    @ObservedObject var model: AgentModel
+    let phone: PairedPhone
+    @ObservedObject var ui: ShieldUI
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "iphone").font(.title)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(phone.displayName).font(.headline)
+                Text(model.online ? (model.directPath == nil ? "Online · Relay" : "Online · Direct") : "Offline")
+            }
+            Spacer()
+            VStack(alignment: .trailing, spacing: 3) {
+                if let arch = model.phoneArch { Text(arch).font(.caption.monospaced()) }
+                Text(activity)
+            }
+            Label(shieldSummary, systemImage: "shield").font(.caption)
+        }.frame(maxWidth: .infinity)
+    }
+
+    private var activity: String {
+        if model.locomoRunning { return "Generating song" }
+        if model.buildingApp || model.activity == "building" { return "Building an app" }
+        if ["speaking", "thinking", "hearing"].contains(model.activity) { return "Voice active" }
+        return "Idle"
+    }
+
+    private var shieldSummary: String {
+        if ui.snap.modelState == "off" { return "Shield off" }
+        if ui.snap.shieldsSent > 0 { return "Warnings · \(ui.snap.shieldsSent)" }
+        return ui.snap.linkUp ? "Protected" : "Shield waiting"
+    }
+}
+
+private struct HostStatus: View {
+    @ObservedObject var host: HostModel
+    @ObservedObject var services: HostBuildServices
+    @ObservedObject var builds: HostJobQueue
+    @ObservedObject var songs: HostJobQueue
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 3)) { _ in
+            let phones = host.tenants.values.filter { $0.backendKind == .local }
+            VStack(alignment: .leading, spacing: 3) {
+                if phones.contains(where: { $0.voiceReady }) { Text("Voice models ready") }
+                else if phones.contains(where: { $0.downloadingVoiceModels }) { Text("Downloading voice models") }
+                else if phones.contains(where: { $0.voiceStarting }) { Text("Starting voice models") }
+                else { Text("Voice models idle") }
+                Text("Workspace template · " + services.templateState)
+                Text("Queued builds · \(builds.queued)    Queued songs · \(songs.queued)")
+            }.font(.caption).foregroundStyle(.secondary)
+        }
+    }
+}
+
+private struct PhoneProfile: View {
+    @ObservedObject var host: HostModel
+    @ObservedObject var model: AgentModel
+    let phone: PairedPhone
+    @Binding var draft: String
+    @State private var inspected = false
+    @State private var editName = false
+    @State private var label = ""
+    @State private var confirmUnpair = false
+    @State private var authError: String?
+    @State private var authentication: LAContext?
+    @AppStorage("authenticatePhoneInspection") private var authenticate = false
+    private var canView: Bool { !phone.discreet || inspected }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label(phone.displayName, systemImage: "iphone").font(.title3.weight(.medium))
+                if canView {
+                    Text(model.online ? (model.directPath == nil ? "Online · Relay" : "Online · Direct") : "Offline")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
-                    .tabItem { Label("Apps", systemImage: "square.grid.2x2") }
-                    .tag(Tab.apps)
-                List { ShieldSection() }
-                    .tabItem { Label("Violet Shield", systemImage: "shield") }
-                    .tag(Tab.shield)
-                if model.locomoApp != nil {
-                    LocomoView {
-                        tab = .add
-                        model.removeLocomo()
-                    }
-                    .tabItem { Label("Locomo Music", systemImage: "music.note") }
-                    .tag(Tab.locomo)
-                }
-                Form {
-                    Section("Local Plugins") {
-                        Label("Locomo Music", systemImage: "music.note")
-                        Text("Generate songs on this Mac and play them on your paired device.")
-                            .foregroundStyle(.secondary)
-                        if model.locomoApp == nil {
-                            Button("Set Up Locomo Music") { model.setupLocomo() }
-                                .buttonStyle(.borderedProminent)
-                                .disabled(model.locomoInstalling)
-                            if model.locomoInstalling { ProgressView().controlSize(.small) }
-                            Text(model.locomoStatus).foregroundStyle(.secondary)
+                if phone.isPrimary == true { Text("My phone").font(.caption).foregroundStyle(.secondary) }
+                Spacer()
+                if phone.discreet && inspected { Button("Hide phone", systemImage: "lock", action: lock) }
+                Menu("Manage") {
+                    Button("Rename…") { label = phone.displayName; editName = true }
+                    if canView {
+                        if phone.isPrimary == true {
+                            Button("Make discreet on this Mac") {
+                                model.updateProfile { $0.isPrimary = false; $0.discreetOnMac = true }
+                                lock()
+                            }
                         } else {
-                            Button("Open Locomo Music Tab") { tab = .locomo }
+                            Button("Make this my phone on this Mac") { host.makePrimary(phone.key) }
                         }
                     }
+                    Toggle("Allow publishing", isOn: Binding(get: { phone.allowPublishing != false }, set: { allowed in
+                        model.updateProfile { $0.allowPublishing = allowed }
+                    }))
+                    Divider()
+                    Button("Unpair…", role: .destructive) { confirmUnpair = true }
                 }
-                .formStyle(.grouped)
-                .tabItem { Text("+").accessibilityLabel("Add Local Plugin") }
-                .tag(Tab.add)
             }
-                .environmentObject(model)
-                .frame(minWidth: 560, minHeight: 640)
-                .onChange(of: model.locomoApp) { _, app in
-                    if app != nil && tab == .add { tab = .locomo }
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
+            if canView {
+                PhoneTabs(model: model, discreet: phone.discreet, draft: $draft)
+                    .environmentObject(model)
+                    .onAppear { model.start() }
+            } else {
+                PhoneStatus(model: model, phone: phone, ui: model.shield.ui)
+                    .padding(14).background(TileWall.tile, in: TileWall.shape).padding(.horizontal, 12)
+                ContentUnavailableView {
+                    Label("Discreet on this Mac", systemImage: "lock")
+                } description: {
+                    Text("Inspect this phone to open its conversation, apps and screen.")
+                    if let authError { Text(authError) }
+                } actions: {
+                    Button("Inspect Phone…", action: inspect)
+                        .buttonStyle(TileWallButton(primary: true)).disabled(authentication != nil)
                 }
+            }
         }
-        .defaultSize(width: 960, height: 820)
-        .windowResizability(.contentMinSize)
-        Settings { CompanionSettingsView().environmentObject(model) }
+        .alert("Rename phone", isPresented: $editName) {
+            TextField("Name on this Mac", text: $label)
+            Button("Save") { model.updateProfile { $0.label = label.trimmingCharacters(in: .whitespacesAndNewlines) } }
+                .disabled(label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            Button("Cancel", role: .cancel) {}
+        }
+        .confirmationDialog("Unpair " + phone.displayName + " from this Mac?", isPresented: $confirmUnpair) {
+            Button("Unpair", role: .destructive) { model.unpair() }
+            Button("Cancel", role: .cancel) {}
+        }
+        .onDisappear { lock() }
+        .onChange(of: phone.discreet) { _, _ in lock() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            if inspected { lock() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didMiniaturizeNotification)) { _ in lock() }
+        .onChange(of: host.scanning) { _, presenting in if presenting { lock() } }
+        .onChange(of: authenticate) { _, _ in lock() }
+        .task(id: inspected) { @MainActor in
+            guard inspected else { return }
+            let clock = ContinuousClock()
+            var lastInput = clock.now
+            let monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown, .rightMouseDown, .scrollWheel]) { event in
+                lastInput = clock.now
+                return event
+            }
+            defer { if let monitor { NSEvent.removeMonitor(monitor) } }
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(5))
+                guard !Task.isCancelled else { return }
+                if lastInput.duration(to: clock.now) >= .seconds(300) { lock(); return }
+            }
+        }
+    }
+
+    private func inspect() {
+        authError = nil
+        guard authenticate else { inspected = true; return }
+        let context = LAContext()
+        authentication = context
+        Task { @MainActor in
+            do {
+                let ok = try await context.evaluatePolicy(.deviceOwnerAuthentication,
+                    localizedReason: "Inspect " + phone.displayName + " in Violet Agent.")
+                if authentication === context { inspected = ok }
+            } catch {
+                if authentication === context { authError = error.localizedDescription }
+            }
+            if authentication === context { authentication = nil }
+        }
+    }
+
+    private func lock() {
+        authentication?.invalidate()
+        authentication = nil
+        authError = nil
+        inspected = false
+    }
+}
+
+private struct PhoneTabs: View {
+    @ObservedObject var model: AgentModel
+    let discreet: Bool
+    @Binding var draft: String
+    @State private var tab = Tab.agent
+    private enum Tab { case agent, apps, shield, locomo, add, settings }
+
+    var body: some View {
+        TabView(selection: $tab) {
+            ContentView(discreet: discreet, typed: $draft)
+                .tabItem { Label("Agent", systemImage: "waveform") }
+                .tag(Tab.agent)
+            PhoneAppsView(runner: model.macRunner) {
+                tab = .agent
+            }
+                .tabItem { Label("Apps", systemImage: "square.grid.2x2") }
+                .tag(Tab.apps)
+            List { ShieldSection(shield: model.shield) }
+                .tabItem { Label("Violet Shield", systemImage: "shield") }
+                .tag(Tab.shield)
+            if model.locomoApp != nil {
+                LocomoView {
+                    tab = .add
+                    model.removeLocomo()
+                }
+                .tabItem { Label("Locomo Music", systemImage: "music.note") }
+                .tag(Tab.locomo)
+            }
+            CompanionSettingsView()
+                .tabItem { Label("Settings", systemImage: "gearshape") }
+                .tag(Tab.settings)
+            Form {
+                Section("Local Plugins") {
+                    Label("Locomo Music", systemImage: "music.note")
+                    Text("Generate songs on this Mac and play them on your paired device.")
+                        .foregroundStyle(.secondary)
+                    if model.locomoApp == nil {
+                        Button("Set Up Locomo Music") { model.setupLocomo() }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(model.locomoInstalling)
+                        if model.locomoInstalling { ProgressView().controlSize(.small) }
+                        Text(model.locomoStatus).foregroundStyle(.secondary)
+                    } else {
+                        Button("Open Locomo Music Tab") { tab = .locomo }
+                    }
+                }
+            }
+            .formStyle(.grouped)
+            .tabItem { Text("+").accessibilityLabel("Add Local Plugin") }
+            .tag(Tab.add)
+        }
+            .onChange(of: model.locomoApp) { _, app in
+                if app != nil && tab == .add { tab = .locomo }
+            }
+            .onDisappear { model.macRunner.stop() }
     }
 }
 
@@ -116,10 +415,15 @@ struct NameField: View {
     @State private var name = ""
     var body: some View {
         if editing {
-            TextField("Name", text: $name).frame(width: 140).textFieldStyle(.roundedBorder)
+            TextField("Name", text: $name)
+                .textFieldStyle(.plain)
+                .padding(.horizontal, 10)
+                .frame(width: 140, height: 29)
+                .background(TileWall.tile, in: RoundedRectangle(cornerRadius: 7))
                 .onSubmit { model.rename(name); editing = false }
         } else {
             Button("Rename…") { name = model.agentName; editing = true }
+                .buttonStyle(TileWallButton())
         }
     }
 }
@@ -127,100 +431,160 @@ struct NameField: View {
 struct ContentView: View {
     @EnvironmentObject var model: AgentModel
     @ObservedObject private var accounts = CompanionAccounts.shared
-    @State private var setupVisible = true
-    @State private var typed = ""
+    @State private var scrolledDown = false
+    let discreet: Bool
+    @Binding var typed: String
+    @State private var revealed: UUID?
+    @State private var editingDraft = false
     @State private var advancedOptions = false
     @State private var workspaceError = false
     @FocusState private var composerFocused: Bool
 
+    private var githubConnected: Bool { accounts.github.username != nil }
+    private var showGitHubSuggestion: Bool { !githubConnected && !model.githubSharingDismissed }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack {
+        VStack(alignment: .leading, spacing: TileWall.gap) {
+            HStack(spacing: TileWall.gap) {
                 VioletTitleMark()
-                Text(model.agentName).font(.title3.weight(.semibold))
+                Text(model.agentName).font(.title2.weight(.medium))
+                    .lineLimit(1)
                 Spacer()
                 NameField()
                 Button("Advanced Options…", systemImage: "slider.horizontal.3") {
                     advancedOptions.toggle()
                 }
+                .buttonStyle(TileWallButton())
                 .sheet(isPresented: $advancedOptions) {
                     AgentModalPanel(title: "Advanced Options") {
                         AdvancedAgentOptions().environmentObject(model)
                     }
                 }
-                if model.phone != nil {
-                    Button("Unpair", action: model.unpair)
-                }
             }
-            Divider()
+            .padding(.horizontal, 5)
+            .padding(.vertical, 3)
 
+            if scrolledDown && (model.showingCodexBuildOffer || showGitHubSuggestion) {
+                setupCards
+            }
             ScrollViewReader { proxy in
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 15) {
-                        Group {
-                            if model.hasMadeFirstApp {
+                    VStack(alignment: .leading, spacing: TileWall.gap) {
+                        if model.hasMadeFirstApp {
+                            if githubConnected {
                                 VStack(alignment: .leading, spacing: 8) {
                                     Text("Do more with your apps")
                                         .font(.headline)
                                         .accessibilityAddTraits(.isHeader)
                                     GitHubSharingCard()
                                 }
-                            } else {
-                                AgentSetupView { idea in
-                                    typed = idea
-                                    composerFocused = true
-                                }
+                            }
+                        } else {
+                            AgentSetupView { idea in
+                                editingDraft = true
+                                revealed = nil
+                                typed = idea
+                                composerFocused = true
                             }
                         }
-                        .onScrollVisibilityChange(threshold: 0.001) { visible in
-                            setupVisible = visible
+                        ForEach(model.lines) { line in
+                            HStack(spacing: 0) {
+                                if line.user { Spacer(minLength: 30) }
+                                VStack(alignment: .leading, spacing: 6) {
+                                    if discreet {
+                                        HStack {
+                                            Text(line.user ? (model.phone?.displayName ?? "Phone") : model.agentName)
+                                                .font(.caption).foregroundStyle(.secondary)
+                                            Button(revealed == line.id ? "Hide" : "Reveal") {
+                                                editingDraft = false
+                                                composerFocused = false
+                                                revealed = revealed == line.id ? nil : line.id
+                                            }
+                                            .accessibilityLabel(revealed == line.id ? "Hide message" : "Reveal message")
+                                        }
+                                    }
+                                    if !discreet || revealed == line.id {
+                                        Text(line.text)
+                                            .font(.body).fixedSize(horizontal: false, vertical: true)
+                                            .textSelection(.enabled)
+                                        if let urlString = line.linkURL, let url = URL(string: urlString) {
+                                            HStack(spacing: 8) {
+                                                Image(systemName: "link")
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                                Link(line.linkLabel ?? url.host ?? urlString, destination: url)
+                                                    .font(.caption.weight(.medium))
+                                                    .lineLimit(1)
+                                                Spacer(minLength: 4)
+                                                Button("Copy URL") {
+                                                    NSPasteboard.general.clearContents()
+                                                    NSPasteboard.general.setString(urlString, forType: .string)
+                                                }
+                                                .buttonStyle(.borderless)
+                                                .font(.caption)
+                                            }
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .background(.black.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                        }
+                                    }
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 11)
+                                .background(line.user ? TileWall.stone : TileWall.tile, in: TileWall.shape)
+                                if !line.user { Spacer(minLength: 30) }
+                            }
+                            .id(line.id)
                         }
-                        ForEach(model.lines) { l in
-                            Text(l.text)
-                                .padding(10)
-                                .background(l.user ? Color.purple.opacity(0.18) : Color.gray.opacity(0.14), in: RoundedRectangle(cornerRadius: 10))
-                                .frame(maxWidth: .infinity, alignment: l.user ? .trailing : .leading)
-                                .id(l.id)
-                        }
-                        if !model.heard.isEmpty {
-                            Text(model.heard).italic().foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .trailing)
+                        if !discreet && !model.heard.isEmpty {
+                            Text(model.heard).italic().foregroundStyle(TileWall.muted)
+                                .frame(maxWidth: .infinity, alignment: .trailing)
                         }
                     }
                 }
-                .overlay(alignment: .top) {
-                    if !setupVisible, accounts.github.username == nil {
-                        GitHubSharingCard(pinned: true)
-                            .background(AgentGraphite.background)
-                    }
+                .onScrollGeometryChange(for: Bool.self) { geometry in
+                    geometry.contentOffset.y + geometry.contentInsets.top > 1
+                } action: { _, isScrolledDown in
+                    scrolledDown = isScrolledDown
                 }
                 .onChange(of: model.lines.count) { _, _ in
                     if let last = model.lines.last { proxy.scrollTo(last.id, anchor: .bottom) }
                 }
             }
             HStack(spacing: 9) {
-                Image(systemName: "waveform")
-                    .foregroundStyle(Color.purple)
-                    .padding(7)
-                    .background(Color.purple.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
-                    .accessibilityHidden(true)
-                TextField(model.canCompose ? "Type to \(model.agentName)" : "Available when the models are running", text: $typed)
-                    .textFieldStyle(.plain)
-                    .disabled(!model.canCompose)
-                    .focused($composerFocused)
-                    .onSubmit(send)
-                Button(action: send) {
-                    Label("Send", systemImage: "paperplane.fill").labelStyle(.iconOnly)
+                TileWallGlyph.waveform
+                    .frame(width: 23, height: 23)
+                if discreet && !editingDraft && !typed.isEmpty {
+                    Text("Draft hidden").foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Reveal draft") { editingDraft = true; revealed = nil; composerFocused = true }
+                        .buttonStyle(TileWallButton())
+                } else {
+                    TextField(model.canCompose ? "Type to \(model.agentName)" : "Available when the models are running", text: $typed)
+                        .textFieldStyle(.plain)
+                        .disabled(!model.canCompose)
+                        .focused($composerFocused)
+                        .onSubmit(send)
+                    Button(action: send) {
+                        TileWallGlyph.send
+                            .frame(width: 16, height: 16)
+                    }
+                    .accessibilityLabel("Send")
+                    .buttonStyle(TileWallButton())
+                    .disabled(typed.isEmpty || !model.canCompose)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(AgentGraphite.accent)
-                .disabled(typed.isEmpty || !model.canCompose)
             }
-            .padding(7)
-            .background(AgentGraphite.panel, in: RoundedRectangle(cornerRadius: 11))
-            .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(AgentGraphite.rule))
+            .padding(.horizontal, 13)
+            .padding(.vertical, 10)
+            .background(TileWall.tile, in: TileWall.shape)
             HStack {
                 AgentModelStatusView()
                 Spacer()
+                if model.codexSignIn == .signedIn, let message = model.codexConnectionMessage {
+                    Label(message, systemImage: "checkmark.circle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 if model.workspaceFailed {
                     Button {
                         workspaceError.toggle()
@@ -245,18 +609,41 @@ struct ContentView: View {
                     }
                 }
             }
+            .padding(.horizontal, 5)
         }
-        .padding(20)
-        .background(AgentGraphite.background)
-        .foregroundStyle(AgentGraphite.ink)
-        .tint(AgentGraphite.accent)
-        .environment(\.colorScheme, .dark)
+        .padding(12)
+        .background(TileWall.ground)
+        .foregroundStyle(TileWall.ink)
+        .tint(TileWall.ink)
+        .environment(\.colorScheme, .light)
         .task { await accounts.refreshGitHub() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             Task { await accounts.refreshGitHub() }
         }
-        .sheet(isPresented: $model.scanning) {
-            PairSheet().environmentObject(model)
+        .onChange(of: composerFocused) { _, focused in
+            editingDraft = focused
+            if focused { revealed = nil }
+        }
+        .onDisappear { revealed = nil; editingDraft = false }
+    }
+
+    private var setupCards: some View {
+        TileWallRow() {
+            if model.showingCodexBuildOffer {
+                AgentSetupCard(title: "Build faster with ChatGPT",
+                               detail: model.codexConnectionMessage ?? "Violet will use ChatGPT for the apps you build next.",
+                               glyph: .codex,
+                               dismissLabel: "Dismiss ChatGPT suggestion",
+                               dismiss: model.dismissCodexBuildOffer) {
+                    Button(model.codexSignIn == .inTerminal ? "Restart sign-in…" : "Sign in with ChatGPT…",
+                           action: model.signInToCodex)
+                        .buttonStyle(TileWallButton())
+                        .disabled(model.codexSignIn == .checking && model.codexInstalled)
+                }
+            }
+            if showGitHubSuggestion {
+                GitHubSharingCard(dismiss: model.dismissGitHubSharing)
+            }
         }
     }
 
@@ -270,7 +657,7 @@ struct ContentView: View {
 
 /// Pairing: this Mac shows a code for the phone's camera, or reads the phone's.
 struct PairSheet: View {
-    @EnvironmentObject var model: AgentModel
+    @EnvironmentObject var model: HostModel
     @State private var scan = false
 
     var body: some View {
@@ -296,7 +683,7 @@ struct PairSheet: View {
 }
 
 struct CodeView: View {
-    @EnvironmentObject var model: AgentModel
+    @EnvironmentObject var model: HostModel
 
     var body: some View {
         VStack(spacing: 14) {

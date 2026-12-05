@@ -210,11 +210,11 @@ def check_wide(count, hole, limit, stride_narrow):
     assert '"--cfg", "wide_sockets"] if target in ("moto", "fogona") and name == "net" and arch == "aarch64"' in build
     assert '"-DVIOLET_WIDE_SOCKETS"] if arch == "aarch64"' in build
     assert '[*common, "-DVIOLET_WIDE_SOCKETS"]' in (ROOT / "targets/moto-g-play-2024/build.py").read_text()
-    check_fogona(net, stride, count, hole, end)
+    check_fogona(net, stride, count, hole, end, radio["MAX_EXTENT"])
     return end
 
 
-def check_fogona(net, stride, count, hole, end):
+def check_fogona(net, stride, count, hole, end, max_extent):
     """The Moto G Play maps the wide region from fixed rows of clean DRAM
     (fogona_supervisor.h fg_ram_devices), which its loader zeroes."""
     header = (ROOT / "targets/moto-g-play-2024/fogona_supervisor.h").read_text()
@@ -236,6 +236,24 @@ def check_fogona(net, stride, count, hole, end):
     assert used <= mapped, f"fogona: socket pages not mapped from {min(used - mapped):#x}"
     assert max(mapped) + 4096 == end and hole[0] in mapped and hole[0] + 0x1000 in mapped and hole[0] + 0x2000 not in mapped
     assert base + end <= 0xc5000000, "the sockets run into the scratch region"
+
+    # Radio also shares Audio's control page and publishes the accelerometer
+    # sample. Keep both pages outside even the largest supported socket map.
+    board = ROOT / "targets/moto-g-play-2024"
+    layout = defines("targets/moto-g-play-2024/wlan/memory.h")
+    controls = ("FG_RADIO_AUDIO_CONTROL_VA", "FG_RADIO_ACCEL_SAMPLE_VA")
+    control_pages = [int(layout[name].rstrip("u"), 16) for name in controls]
+    radio_map = re.search(r"(0x[0-9a-f]+)u \+ d.va - 0x09400000u", header)
+    assert radio_map, "Fogona Radio socket base missing"
+    radio_socket_base = int(radio_map.group(1), 16)
+    assert len(set(control_pages)) == len(control_pages), "Radio control pages must be distinct"
+    for name, va in zip(controls, control_pages):
+        assert va % 4096 == 0, f"{name} must start on a page boundary"
+        assert va >= radio_socket_base + max_extent, f"{name} overlaps the reserved socket range"
+    assert "procs[RADIO].task.pd, FG_RADIO_AUDIO_CONTROL_VA, seL4_AllRights" in header
+    assert "&procs[RADIO].task, FG_RADIO_ACCEL_SAMPLE_VA, seL4_AllRights" in header
+    assert "word(FG_RADIO_AUDIO_CONTROL_VA)" in (board / "wlan/audio_transport.c").read_text()
+    assert "(uintptr_t)FG_RADIO_ACCEL_SAMPLE_VA" in (board / "audio_glink.h").read_text()
     loader = (ROOT / "targets/moto-g-play-2024/loader/loader.c").read_text()
     assert f"#define NET_PA       {base:#x}ul" in loader and f"#define NET_SIZE     {end:#010x}ul" in loader
     assert "fast_zero(NET_PA, NET_SIZE);" in loader and "inv_range(NET_PA, NET_PA + NET_SIZE);" in loader

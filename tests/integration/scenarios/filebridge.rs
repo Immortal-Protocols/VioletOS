@@ -22,20 +22,21 @@ const EACCES: i32 = -13;
 
 #[test]
 fn factory_code_is_visible_only_to_the_image_agent_after_a_restart() {
-    let path = "/data/.publish-code";
-    let image_agent = Some(App { owner: "agent".into(), origin: 0, manifest: "caps: system".into() });
-    let replacement = Some(App { owner: "agent".into(), origin: 1, manifest: "caps: system".into() });
-    let (mut rt, bridge) = fb::phone(vec![image_agent, replacement, notes()]);
-    assert!(rt.fs.replace(path, b"test credential", 1));
-    assert!(fb::data::sync(&mut rt.fs));
-    fb::restart(&bridge, &mut rt);
-    // Access checks exercise the actual Files service independently of Runtime.
-    let who = rt.who(0, path);
-    assert_eq!(rt.fs.read_at_as(&who, path, 0, 32).as_deref(), Some(&b"test credential"[..]));
-    assert!(!rt.fs.create_as(&who, path, true, true, 2));
-    for i in [1, 2] {
-        let who = rt.who(i, path);
-        assert!(rt.fs.read_at_as(&who, path, 0, 32).is_none());
+    for path in ["/data/.publish-code", "/data/.publish-key"] {
+        let image_agent = Some(App { owner: "agent".into(), origin: 0, manifest: "caps: system".into() });
+        let replacement = Some(App { owner: "agent".into(), origin: 1, manifest: "caps: system".into() });
+        let (mut rt, bridge) = fb::phone(vec![image_agent, replacement, notes()]);
+        assert!(rt.fs.replace(path, b"test credential", 1));
+        assert!(fb::data::sync(&mut rt.fs));
+        fb::restart(&bridge, &mut rt);
+        // Access checks exercise the actual Files service independently of Runtime.
+        let who = rt.who(0, path);
+        assert_eq!(rt.fs.read_at_as(&who, path, 0, 32).as_deref(), Some(&b"test credential"[..]));
+        assert!(!rt.fs.create_as(&who, path, true, true, 2));
+        for i in [1, 2] {
+            let who = rt.who(i, path);
+            assert!(rt.fs.read_at_as(&who, path, 0, 32).is_none());
+        }
     }
 }
 

@@ -803,14 +803,20 @@ fn setting_key(k: &str) -> bool {
 }
 
 /// High-frequency live IPC keys (Home <-> Agent UI state) live strictly in RAM
-/// instead of persisting to UFS flash storage on every tick.
+/// instead of persisting to UFS flash storage on every tick, as do the "ui."
+/// hand-offs between apps (Home's "ui.settings wifi" opens Settings at Wi-Fi).
 fn is_ephemeral_setting(k: &str) -> bool {
     // "sound.<app>": the level of the sound an application makes or hears, about thirty
     // times a second, so that its tile on Home can move with it (Faceplate round 15).
-    k.starts_with("agent.") || k.starts_with("sound.")
+    // "ui.*": transient UI navigation hints (e.g. "ui.settings wifi" from Home setup).
+    k.starts_with("agent.") || k.starts_with("sound.") || k.starts_with("ui.")
 }
 
 impl Runtime {
+    /// The voice agent has a Mac: "peer" in its state, /data/agent.
+    pub fn agent_paired(&self) -> bool {
+        self.fs.with("/data/agent", |d| d.split(|&b| b == b'\n').any(|l| l.starts_with(b"peer "))) == Some(true)
+    }
     fn settings_text(&self) -> String {
         self.fs.with(SETTINGS, |d| String::from_utf8_lossy(d).into_owned()).unwrap_or_default()
     }
@@ -858,7 +864,7 @@ impl Runtime {
         }
         // A paired voice agent starts behind Home, so it hears the user without
         // being opened first (its state is /data/agent; "peer" once paired).
-        let paired = agent && self.fs.with("/data/agent", |d| d.split(|&b| b == b'\n').any(|l| l.starts_with(b"peer "))) == Some(true);
+        let paired = agent && self.agent_paired();
         if paired && self.fs.stat(super::appstore::INSTALLER).is_some() {
             match self.launch(super::appstore::INSTALLER, &[], None) {
                 Ok(_) => crate::log!("started the agent in the background"),
@@ -2257,7 +2263,10 @@ impl Runtime {
                 match net.state(*slot).0 {
                     super::net::CONNECTING => 0,
                     super::net::OPEN => (net.rx_ready(*slot) > 0) as u32 | if net.tx_space(*slot) > 0 { 4 } else { 0 },
-                    super::net::PEER_CLOSED => 1 | 0x10 | if net.rx_ready(*slot) > 0 { 0 } else { 0 } | 4,
+                    // EOF is readable even after the ring drains. The peer's FIN
+                    // closes only the read half; the send ring still has normal backpressure.
+                    super::net::PEER_CLOSED => 1 | 0x2000 | if net.send_closed(*slot) { 0x10 | 4 }
+                        else if net.tx_space(*slot) != 0 { 4 } else { 0 },
                     _ => 1 | 4 | 8 | 0x10,
                 }
             }
@@ -2398,12 +2407,12 @@ impl Runtime {
             Kind::Tcp { slot: None, .. } => return -107, // ENOTCONN
             Kind::Tcp { slot: Some(slot), .. } => {
                 let slot = *slot;
-                let (state, error) = self.net.state(slot);
                 let got = self.net.recv(slot, len as usize);
                 if !got.is_empty() {
                     super::sockets::touch(slot);
                 }
                 if got.is_empty() {
+                    let (state, error) = self.net.state(slot);
                     return match state {
                         super::net::PEER_CLOSED => 0,
                         super::net::FAILED => -error.max(1),
@@ -2863,14 +2872,16 @@ impl Runtime {
             Some("status") => {
                 let power = request(GET, POWER, 0);
                 let volume = request(GET, VOLUME, 0);
-                // listening=1 while the agent holds the microphone (in front or not).
+                // listening=1 while the agent holds the microphone (in front or not);
+                // paired=1 once the agent has a Mac (Home asks to pair until then).
                 alloc::format!(
-                    "battery={} volume={} headphones={} focused={} listening={} emulator={}{}{}\n",
+                    "battery={} volume={} headphones={} focused={} listening={} paired={} emulator={}{}{}\n",
                     if power.op == OK { power.value as i32 } else { -1 },
                     if volume.op == OK { volume.value as i32 } else { -1 },
                     (volume.op == OK && volume.arg & AUDIO_HEADPHONES != 0) as u32,
                     (self.focused && self.foreground == Some(i)) as u32,
                     self.background_listener().is_some() as u32,
+                    self.agent_paired() as u32,
                     (!cfg!(any(moto_board, fogona_board))) as u32,
                     // Display prints the band (and the agent's edge) over the app's own top rows:
                     // an app leaves its own edge to it (the agent's screen)

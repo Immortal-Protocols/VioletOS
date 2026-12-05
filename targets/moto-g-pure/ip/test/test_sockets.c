@@ -892,6 +892,45 @@ static void received_bytes_hold_no_lwip_buffers(void) {
   assert(state(1) == OPEN && app_read(1, back, 10) == 7 && !memcmp(back, "SSH-2.0", 7));
 }
 
+// Retry the same pbuf chain at the end of the ring and of the 32-bit cursor.
+static void retry_wrapped_pbuf_chain(void) {
+  const unsigned ends[] = {3, 4, 6};  // split first segment, exact boundary, split last
+  const unsigned char data[] = {1, 2, 3, 4, 5, 6, 7, 8};
+  for (unsigned i = 0; i < sizeof ends / sizeof ends[0]; ++i) {
+    fresh();
+    open_tcp(0);
+    struct tcp_pcb *pcb = pcb_of(0);
+    volatile struct slot *q = slot(0);
+    unsigned head = 0u - ends[i];
+    q->rx_head = head;
+    q->rx_tail = head - (RX - 5);
+    memset(rx_ring(0), 0xa5, RX);
+
+    struct pbuf *p = pbuf_alloc(PBUF_TRANSPORT, 4, PBUF_RAM);
+    struct pbuf *empty = pbuf_alloc(PBUF_TRANSPORT, 0, PBUF_RAM);
+    struct pbuf *last = pbuf_alloc(PBUF_TRANSPORT, 4, PBUF_RAM);
+    p->next = empty;
+    p->tot_len = 8;
+    empty->next = last;
+    empty->tot_len = 4;
+    empty->payload = NULL;
+    memcpy(p->payload, data, 4);
+    memcpy(last->payload, data + 4, 4);
+
+    assert(pcb->recv(pcb->arg, pcb, p, ERR_OK) == ERR_MEM);
+    assert(live_pbufs == 3 && q->rx_head == head && s[0].owed == 0);
+    for (unsigned k = 0; k < RX; ++k) assert(rx_ring(0)[k] == 0xa5);
+    q->rx_tail += 3;  // now exactly eight bytes free
+    assert(pcb->recv(pcb->arg, pcb, p, ERR_OK) == ERR_OK);
+    assert(live_pbufs == 0 && q->rx_head == head + 8 && s[0].owed == 8);
+    assert(rx_ring(0)[(head - 1) % RX] == 0xa5 && rx_ring(0)[(head + 8) % RX] == 0xa5);
+    q->rx_tail = head;  // the app has consumed the pre-existing bytes
+    unsigned char back[8];
+    assert(app_read(0, back, 3) == 3);
+    assert(app_read(0, back + 3, 5) == 5 && !memcmp(back, data, sizeof data));
+  }
+}
+
 static void stalled_senders_share_the_heap(void) {
   fresh();
   unsigned char data[TX];
@@ -1346,6 +1385,7 @@ int main(void) {
   RUN(relay_handshake_in_pieces);
   RUN(relay_refusals_and_stalls);
   RUN(received_bytes_hold_no_lwip_buffers);
+  RUN(retry_wrapped_pbuf_chain);
   RUN(stalled_senders_share_the_heap);
   RUN(udp_names_resolve_without_waiting);
   RUN(offline_and_restart);
