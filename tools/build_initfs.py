@@ -630,8 +630,13 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
             continue
         if (app / "Cargo.toml").exists():
             if cargo_out is None:
-                cargo_out = build_cargo(work, arch)
-            files[f"apps/{app.name}"] = ((cargo_out / cargo_package(app)).read_bytes(), 0o100755)
+                try:
+                    cargo_out = build_cargo(work, arch)
+                except (SystemExit, subprocess.CalledProcessError) as e:
+                    print(f"skipping the Rust apps: {e}", file=sys.stderr)
+                    cargo_out = False
+            if cargo_out:
+                files[f"apps/{app.name}"] = ((cargo_out / cargo_package(app)).read_bytes(), 0o100755)
             continue
         if (app / "main.go").exists():
             binary = work / app.name
