@@ -1143,7 +1143,7 @@ impl Home {
         let side = fp::px(picture_side(cell)) + 2;
         // (the optical move may put the picture up to a dot's air outside its box)
         let left = r.x0 + fp::px(layout::PAD_LG) - fp::px(space::S4);
-        let bottom = r.y1 - fp::px(layout::PAD_LG) + fp::px(space::S4);
+        let bottom = r.y1 - fp::px(layout::PAD_LG) + fp::px(space::S4) + fp::px(space::S2);
         let area = Rect::new(left, bottom - side - fp::px(space::S8), left + side + fp::px(space::S8), bottom).intersect(Rect::new(
             0,
             0,

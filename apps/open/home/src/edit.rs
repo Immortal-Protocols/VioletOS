@@ -153,7 +153,7 @@ mod tests {
         // on the phone weather, not built for the design, stays installed, off Home, and no
         // tile offers what is not there; the Mac draws the reference's Home
         if PHONE {
-            assert_eq!(names, ["music", "settings"]);
+            assert_eq!(names, ["music", "settings", "suggest-community"]);
         } else {
             assert_eq!(names, ["music", "settings", "weather", "suggest-browser"]);
         }
