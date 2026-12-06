@@ -54,13 +54,24 @@ def everything():
 def fail(why):
     print("open apps test failed:", why, "\n--- log ---\n" + everything()[-3000:], file=sys.stderr)
     sys.exit(1)
-def until(what, check, timeout=15.0):
+FAULT_MARKERS = ("[open] PANIC stack:", "killed by signal ", "panicked at ")
+def check_faults():
+    log_text = everything()
+    for marker in FAULT_MARKERS:
+        if marker in log_text:
+            fail(f"guest fault detected ({marker.strip()})")
+def wait_for(check, timeout=15.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
+        check_faults()
         if check():
-            return
+            return True
         time.sleep(0.05)
-    fail(what)
+    check_faults()
+    return bool(check())
+def until(what, check, timeout=15.0):
+    if not wait_for(check, timeout):
+        fail(what)
 def count(line):
     return everything().count(line)
 def tap(x, y):
@@ -68,15 +79,62 @@ def tap(x, y):
     time.sleep(.04); os.write(1, bytes(6)); time.sleep(.5)
 def back():
     tap(100, 113)
+def tap_until(action, check, what, timeout=15.0, per_attempt=5.0, attempts=3):
+    deadline = time.monotonic() + timeout
+    for attempt in range(attempts):
+        action()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        window = remaining if attempt + 1 == attempts else min(per_attempt, remaining)
+        if wait_for(check, window):
+            return
+        if attempt + 1 < attempts:
+            time.sleep(0.5)
+    check_faults()
+    if not check():
+        fail(what)
+def open_from_home(name, timeout=30.0, attempts=4):
+    opening = f"home: opening {name}"
+    initial_opened = count(opening)
+    deadline = time.monotonic() + timeout
+    saw_edit = False
+    for attempt in range(attempts):
+        opened_before = count(opening)
+        editing_before = count("home: editing")
+        open_icon(name)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        window = remaining if attempt + 1 == attempts else min(8.0, remaining)
+        if wait_for(lambda: count(opening) > opened_before or count("home: editing") > editing_before, window):
+            if count(opening) > opened_before:
+                return
+            # Under runner CPU jitter a tap can be stretched past LONG_PRESS (500 ms)
+            # into Home edit mode; tap empty top margin (y=40, above TOP=80) to exit.
+            saw_edit = True
+            time.sleep(0.6)
+            tap(360, 40)
+            time.sleep(0.5)
+        elif attempt + 1 < attempts:
+            if saw_edit:
+                tap(360, 40)
+            time.sleep(0.5)
+    check_faults()
+    if count(opening) == initial_opened:
+        fail(f"Home did not open {name}")
 def back_to_menu(what):
     before = count("settings: Menu")
-    back()
-    until(what, lambda: count("settings: Menu") > before)
+    tap_until(back, lambda: count("settings: Menu") > before, what, timeout=15.0, per_attempt=5.0, attempts=3)
     time.sleep(1.5)
 
 until("Home starts", lambda: "home: ready" in everything(), 90)
-time.sleep(2)
-open_icon("settings")
+wait_for(lambda: "home: shown" in everything(), 10.0)
+# Wait briefly for background Settings pre-warming to settle so the first tap
+# does not land during a boot-time QEMU stall (which can turn a tap into a long press).
+wait_for(lambda: "[open] lifecycle: froze settings" in everything(), 10.0)
+time.sleep(0.5)
+open_from_home("settings")
 until("Settings starts", lambda: "settings: ready" in everything(), 60)
 if STAGE == "second":
     if "settings: ready, city=Tokyo" not in everything():
@@ -84,28 +142,27 @@ if STAGE == "second":
     print("settings: Tokyo kept across the restart", file=sys.stderr)
     sys.exit(0)
 until("Settings menu shown", lambda: "settings: Menu" in everything(), 60)
-time.sleep(2)
-settings_open("Date & Time")
-until("Date & Time opens", lambda: "settings: Time" in everything())
 time.sleep(1.5)
-_drag(1250, 400)
-_drag(1250, 400)
-time.sleep(2.0)
-tap(360, 1122)  # Tokyo (row 16 in Faceplate Date & Time scrolled to max_scroll=924)
-until("Tokyo chosen", lambda: "settings: time city Tokyo" in everything())
+tap_until(lambda: settings_open("Date & Time"), lambda: "settings: Time" in everything(), "Date & Time opens")
+time.sleep(1.5)
+def pick_tokyo():
+    _drag(1250, 400)
+    _drag(1250, 400)
+    time.sleep(2.0)
+    tap(360, 1122)  # Tokyo (row 16 in Faceplate Date & Time scrolled to max_scroll=924)
+tap_until(pick_tokyo, lambda: "settings: time city Tokyo" in everything(), "Tokyo chosen", timeout=20.0, per_attempt=6.0, attempts=3)
 back_to_menu("back on the menu")
-settings_open("Wi-Fi")
+tap_until(lambda: settings_open("Wi-Fi"), lambda: "settings: Wifi" in everything(), "Wi-Fi opens")
 until("Wi-Fi scans", lambda: "wifi: found" in everything(), 30)
 print("settings:", [l for l in everything().splitlines() if "wifi: found" in l][-1], file=sys.stderr)
 back_to_menu("back on the menu again")
-settings_open("Applications")
-until("Agent Apps opens", lambda: "settings: AgentApps" in everything())
+tap_until(lambda: settings_open("Applications"), lambda: "settings: AgentApps" in everything(), "Agent Apps opens")
 time.sleep(1.5)
 back_to_menu("back on the menu once more")
-leave_to_home(lambda: _drag(1588, 840))
+leave_to_home(swipe_home, timeout=15, attempts=3)
 time.sleep(1)
 if "music" in ICONS:
-    open_icon("music")
+    open_from_home("music")
     until("Music starts", lambda: "music: Locomo Music starting" in everything(), 60)
     print("music: started from Home", file=sys.stderr)
 time.sleep(2)  # the runtime writes /data back on its next pass

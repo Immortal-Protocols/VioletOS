@@ -149,14 +149,21 @@ test-open-apps: qemu-image
 	$(PYTHON) targets/qemu/test_open_apps.py
 
 # Host unit tests (CI): each test finishes in well under a second.
+# Split into disjoint sub-targets so `make test-unit` runs them all sequentially
+# while `make -j$(nproc) test-unit` (used in CI) runs them concurrently.
 HOST_CARGO ?= $(or $(shell command -v cargo),$(dir $(HOST_RUSTC))cargo)
-.PHONY: test-unit
-test-unit:
+.PHONY: test-unit test-unit-integration test-unit-host-a test-unit-host-b test-unit-storage test-unit-apps
+test-unit: test-unit-integration test-unit-host-a test-unit-host-b test-unit-storage test-unit-apps
+
+test-unit-integration:
 	@mkdir -p build/tests
 	@# The integration tests (tests/integration) first. They also run the unit
 	@# tests inside inflate.rs, slots.rs, names.rs, loopback.rs, sockaddr.rs,
 	@# sntp.rs, lifecycle.rs and the other modules open/mod.rs there builds.
 	HOST_RUSTC="$(HOST_RUSTC)" tests/integration/run.sh
+
+test-unit-host-a:
+	@mkdir -p build/tests
 	"$(HOST_RUSTC)" --edition=2021 --test -O targets/moto-g-play-2024/wlan/service_host.rs -o build/tests/fogona-radio
 	build/tests/fogona-radio
 	cc -std=c11 -Wall -Wextra -O2 targets/moto-g-play-2024/wlan/test_scan_timing.c -o build/tests/fogona-scan-timing
@@ -267,6 +274,9 @@ test-unit:
 	build/tests/bt-wifi/hci_host
 	"$(HOST_RUSTC)" --edition=2021 --test -O targets/moto-g-pure/test_sae.rs -o build/tests/bt-wifi/sae
 	build/tests/bt-wifi/sae
+
+test-unit-host-b:
+	@mkdir -p build/tests
 	@mkdir -p build/tests/trustedui
 	"$(HOST_RUSTC)" --edition=2021 --test -O runtime/open/tests/sysui_host.rs -o build/tests/trustedui/sysui_host
 	build/tests/trustedui/sysui_host
@@ -326,13 +336,6 @@ endif
 	build/tests/bootchain/ellis-park
 	$(CC) -std=c11 -Wall -Wextra -Werror targets/moto-g-pure/test_radio_memory.c -o build/tests/bootchain/radio-memory
 	build/tests/bootchain/radio-memory
-	@mkdir -p build/tests/storage
-	"$(HOST_RUSTC)" --edition=2021 --test -O --cfg fogona_migration services/storage/tests/host.rs -o build/tests/storage/host
-	build/tests/storage/host
-	@mkdir -p build/tests/crypt
-	"$(HOST_RUSTC)" --edition=2021 --test -O services/storage/crypt/tests/host.rs -o build/tests/crypt/host
-	build/tests/crypt/host
-	python3 tools/test_root_key.py
 	@mkdir -p build/tests/policy
 	"$(HOST_RUSTC)" --edition=2021 --test -O runtime/open/tests/policy_host.rs -o build/tests/policy/host
 	build/tests/policy/host
@@ -340,6 +343,17 @@ endif
 	"$(HOST_RUSTC)" --edition=2021 --test -O -A dead_code system/sentinel/tests/sentinel_host.rs -o build/tests/sentinel/sentinel_host
 	build/tests/sentinel/sentinel_host
 	python3 tools/test_manifests.py
+
+test-unit-storage:
+	@mkdir -p build/tests/storage
+	"$(HOST_RUSTC)" --edition=2021 --test -O --cfg fogona_migration services/storage/tests/host.rs -o build/tests/storage/host
+	build/tests/storage/host
+	@mkdir -p build/tests/crypt
+	"$(HOST_RUSTC)" --edition=2021 --test -O services/storage/crypt/tests/host.rs -o build/tests/crypt/host
+	build/tests/crypt/host
+	python3 tools/test_root_key.py
+
+test-unit-apps:
 	cd apps && RUSTC="$(abspath $(HOST_RUSTC))" "$(abspath $(HOST_CARGO))" test --release --locked --lib --bins -p violet -p home -p settings -p bitchat --target-dir ../build/host-tests
 	cd apps && RUSTC="$(abspath $(HOST_RUSTC))" "$(abspath $(HOST_CARGO))" test --release --locked --no-default-features --lib -p violet --target-dir ../build/host-tests -- wifi::tests::pmk_matches_ieee_test_vector
 

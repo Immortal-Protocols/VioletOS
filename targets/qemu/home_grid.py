@@ -113,22 +113,52 @@ HOME_ICONS = _json.loads(_os.environ.get("HOME_ICONS", "{}"))
 def home_shown():
     """How many times Home has come to the front (it logs each time)."""
     return everything().count("home: shown") + everything().count("home: ready")
-def leave_to_home(press=lambda: tap(100, 113), timeout=10):
+def leave_to_home(press=lambda: tap(100, 113), timeout=15, attempts=3):
     """Do `press` (an app's ‹ Home button by default) and wait for Home."""
+    import time as _t
     n = home_shown()
-    press()
-    until("back on Home", lambda: home_shown() > n, timeout)
+    deadline = _t.monotonic() + timeout
+    attempts = max(1, attempts)
+    fault_check = globals().get("check_faults")
+    for attempt in range(attempts):
+        press()
+        remaining = deadline - _t.monotonic()
+        if remaining <= 0:
+            break
+        window = remaining if attempt + 1 == attempts else min(5.0, remaining)
+        end = _t.monotonic() + window
+        while _t.monotonic() < end:
+            if fault_check is not None:
+                fault_check()
+            if home_shown() > n:
+                return
+            _t.sleep(0.05)
+        if attempt + 1 < attempts:
+            _t.sleep(0.5)
+    if fault_check is not None:
+        fault_check()
+    if home_shown() > n:
+        return
+    fail("back on Home")
 HOME_SCROLL_LIMIT = int(_os.environ.get("HOME_SCROLL_LIMIT", "0"))
 _home_scroll = 0
-def _drag(y0, y1):
+def _drag(y0, y1, step=0.05, steps=8):
     import time as _t
     x = 360
-    for k in range(9):
-        y = y0 + (y1 - y0) * k // 8
+    for k in range(steps + 1):
+        y = y0 + (y1 - y0) * k // steps
         _os.write(1, bytes([9, x >> 4, y >> 4, ((x & 15) << 4) | (y & 15), 1, 1]))
-        _t.sleep(.05)
+        _t.sleep(step)
     _os.write(1, bytes(6))
     _t.sleep(.3)
+def swipe_home():
+    """Swipe up from the bottom edge strip to return Home.
+
+    Uses a 16 ms step cadence so the first upward move arrives well inside
+    runtime/open/app_motion.rs's PENDING_MAX (120 ms) even under QEMU CPU
+    jitter, keeps each step below JUMP (176 px), and rises > D_HOME (860 px).
+    """
+    _drag(1588, 680, step=0.016, steps=10)
 _settings_at_bottom = False
 def settings_open(label):
     global _settings_at_bottom

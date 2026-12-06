@@ -23,16 +23,57 @@ jobs:
     name: seL4 build and unit tests
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    env:
+      # Skip LTO and single-CGU release builds for host unit tests (matches the mac job).
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
       - name: Install build tools
         run: |
-          sudo apt-get update
-          sudo apt-get install -y device-tree-compiler libxml2-utils ninja-build python3-venv
-          rustup toolchain install 1.91.1 --profile minimal --target armv7a-none-eabi
-          rustup override set 1.91.1
+          (rustup toolchain install 1.91.1 --profile minimal --target armv7a-none-eabi && rustup override set 1.91.1) &
+          rustup_pid=$!
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends device-tree-compiler libxml2-utils ninja-build python3-venv
+          wait "$rustup_pid"
+      - name: Identify host build environment
+        id: host-env
+        run: |
+          echo "python=$(python3 -c 'import sys; print(sys.executable, sys.version)' | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+          echo "cc=$(cc --version | head -n1 | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+          echo "ndk=$(printf '%s' "${ANDROID_NDK_HOME:-}" | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+      - name: Cache the build's Python packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/sel4/venv
+          key: sel4-venv-${{ runner.os }}-${{ steps.host-env.outputs.python }}-${{ hashFiles('tools/requirements-sel4.txt') }}
+      # Pinned upstream tarballs/trees, the 32-bit seL4 kernel CMake build, and
+      # the target BearSSL archive. Every delta check still runs on each build.
+      - name: Cache the 32-bit seL4 kernel and BearSSL build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            build/sel4/downloads
+            build/sel4/dtc-1.7.2
+            build/sel4/bearssl-0.6
+            build/sel4/qemu/upstream
+            build/sel4/qemu/kernel
+            build/sel4/qemu/bearssl-*
+          key: sel4-qemu32-v1-${{ runner.os }}-${{ steps.host-env.outputs.ndk }}-${{ hashFiles('kernel/sel4/build.py', 'kernel/sel4/delta.json', 'kernel/sel4/delta.py', 'platform/sel4/board/**', 'services/radio/build_tls.py', 'services/radio/freestanding/**') }}
+      # Host BearSSL static libraries built by tests/integration/run.sh (~200 C files).
+      - name: Cache the integration tests' BearSSL libraries
+        id: integration-libs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            build/tests/integration/libpackagecrypto.a
+            build/tests/integration/libwifitls.a
+            build/tests/integration/libbtcrypto.a
+            build/tests/integration/libwatchdoggate.a
+            build/tests/integration/libfogonausb.a
+          key: integration-libs-v1-${{ runner.os }}-${{ steps.host-env.outputs.cc }}-${{ hashFiles('kernel/sel4/build.py', 'system/package-manager/verify_crypto.c', 'targets/moto-g-pure/eap_tls_bearssl.c', 'tests/integration/radio/eap_server.c', 'services/bluetooth/crypto.c', 'platform/sel4/include/watchdog_gate.h', 'tests/integration/kernel/watchdog_gate.c', 'targets/moto-g-play-2024/usb_schedule.h', 'tests/integration/kernel/fogona_usb.c') }}
       # The open apps' host tests (make test-unit) compile their dependencies
       # once per Cargo.lock; only the workspace's own crates build each run.
       - name: Cache the apps' host test build
@@ -42,13 +83,20 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             build/host-tests
-          key: host-tests-${{ runner.os }}-1.91.1-${{ hashFiles('apps/Cargo.lock') }}
-          restore-keys: host-tests-${{ runner.os }}-1.91.1-
+          key: host-tests-${{ runner.os }}-1.91.1-fast-${{ hashFiles('apps/Cargo.lock') }}
+          restore-keys: host-tests-${{ runner.os }}-1.91.1-fast-
       # The 32-bit image (AArch64, the default, is built and booted by the mac job).
       - name: Build the 32-bit QEMU image
-        run: make qemu32-image
+        run: |
+          if [[ -f build/sel4/venv/.deps ]]; then touch build/sel4/venv/.deps; fi
+          make qemu32-image
       - name: Unit tests
-        run: make test-unit
+        run: |
+          # Exact-key cache hits are current; checkout gave source files newer mtimes.
+          if [[ "${{ steps.integration-libs.outputs.cache-hit }}" == "true" ]]; then
+            touch build/tests/integration/lib*.a
+          fi
+          make -j"$(nproc)" --output-sync=target test-unit
 
   mac:
     name: QEMU tests
@@ -57,7 +105,7 @@ jobs:
     env:
       # The QEMU test needs Home and Settings; leave out
       # the apps that are slow to build, and skip whole-program optimisation.
-      VIOLET_OPEN_SKIP: ladybird,music,agent,bitchat,recorder,calculator,compass,notes,maps,arcade,chess,meld,health,pixels,store,community
+      VIOLET_OPEN_SKIP: ladybird,music,agent,bitchat,recorder,calculator,compass,notes,maps,arcade,chess,meld,health,pixels,store,community,missions,atlas,sounds,photosync,themes
       CARGO_PROFILE_RELEASE_LTO: "false"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
@@ -66,21 +114,24 @@ jobs:
           persist-credentials: false
       - name: Install build and emulator tools
         run: |
-          brew install dtc ninja qemu
           ndk_version=28.2.13676358
+          (rustup toolchain install 1.91.1 --profile minimal --target aarch64-unknown-none --target aarch64-unknown-linux-musl && rustup override set 1.91.1) &
+          rustup_pid=$!
+          HOMEBREW_NO_INSTALL_CLEANUP=1 brew install dtc ninja qemu
           if [[ ! -f "$ANDROID_HOME/ndk/$ndk_version/source.properties" ]]; then
             "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$ndk_version"
           fi
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ndk_version" >> "$GITHUB_ENV"
-          rustup toolchain install 1.91.1 --profile minimal --target aarch64-unknown-none --target aarch64-unknown-linux-musl
-          rustup override set 1.91.1
+          wait "$rustup_pid"
       # The build's Python packages and the apps' musl C library come from
       # pinned sources (tools/requirements-sel4.txt, tools/build_python.py),
       # so they are kept between runs instead of rebuilt (up to a minute each
       # on a slow runner).
       - name: Name the host Python
         id: python
-        run: echo "id=$(python3 -c 'import sys; print(sys.executable, sys.version)' | shasum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+        run: |
+          echo "id=$(python3 -c 'import sys; print(sys.executable, sys.version)' | shasum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+          echo "ndk=$(printf '%s' "${ANDROID_NDK_HOME:-}" | shasum | cut -c1-12)" >> "$GITHUB_OUTPUT"
       - name: Cache the build's Python packages
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -91,6 +142,19 @@ jobs:
         with:
           path: build/open-toolchain/aarch64/sysroot
           key: musl64-${{ runner.os }}-${{ hashFiles('tools/build_python.py', 'targets/qemu64/musl.py') }}
+      # Pinned upstream tarballs/trees, the AArch64 seL4 kernel CMake build, and
+      # the target BearSSL archive. Every delta and SMC check still runs each build.
+      - name: Cache the AArch64 seL4 kernel and BearSSL build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            build/sel4/downloads
+            build/sel4/dtc-1.7.2
+            build/sel4/bearssl-0.6
+            build/sel4/qemu-aarch64/upstream
+            build/sel4/qemu-aarch64/kernel
+            build/sel4/qemu-aarch64/bearssl-*
+          key: sel4-qemu64-v1-${{ runner.os }}-${{ steps.python.outputs.ndk }}-${{ hashFiles('kernel/sel4/build.py', 'kernel/sel4/delta.json', 'kernel/sel4/delta.py', 'kernel/sel4/aarch64/**', 'platform/sel4/board/**', 'targets/board/qemu64.json', 'services/radio/build_tls.py', 'services/radio/freestanding/**') }}
       - name: Cache the Rust apps' build
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
