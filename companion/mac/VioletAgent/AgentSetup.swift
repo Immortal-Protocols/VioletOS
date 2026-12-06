@@ -734,110 +734,70 @@ private struct LocalModelRowView: View {
         }
     }
 
+    private var statusText: String {
+        if let busy = rowBusyLabel { return busy }
+        switch entry.state {
+        case .running: return "Running"
+        case .ready: return entry.isLoaded ? "Ready" : "Ready"
+        case .starting: return "Starting"
+        case .downloading: return "Downloading"
+        case .paused: return "Paused"
+        case .unavailable: return "Not installed"
+        case .off: return "Off"
+        }
+    }
+
+    private var dotColor: Color {
+        switch entry.state {
+        case .running: return .green
+        case .ready: return entry.isLoaded ? LocalModelState.ready.dotColor : TileWall.muted.opacity(0.45)
+        case .starting, .downloading: return .orange
+        case .paused, .unavailable, .off: return TileWall.muted.opacity(0.35)
+        }
+    }
+
+    private var tooltipText: String {
+        var parts = [entry.identifier, entry.backend]
+        if let task = entry.activeTask { parts.append(task) }
+        if let detail = entry.detail { parts.append(detail) }
+        return parts.joined(separator: " · ")
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(alignment: .center, spacing: 7) {
-                Text(entry.name)
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(TileWall.ink)
-                    .lineLimit(1)
-                Text(entry.role.label)
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(TileWall.muted)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(TileWall.stone.opacity(0.6), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                    .fixedSize()
-                Spacer(minLength: 4)
-                LocalModelStatusPill(state: entry.state, isLoaded: entry.isLoaded)
+        HStack(spacing: 10) {
+            if rowBusyLabel != nil || entry.state == .starting || entry.state == .downloading {
+                ProgressView()
+                    .controlSize(.mini)
+                    .scaleEffect(0.75)
+                    .frame(width: 8, height: 8)
+            } else {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 7, height: 7)
             }
 
-            HStack(spacing: 6) {
-                Text(entry.identifier)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(TileWall.muted)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                    .textSelection(.enabled)
-                Text("·")
+            Text(entry.name)
+                .font(.callout)
+                .foregroundStyle(entry.state == .unavailable || entry.state == .off ? TileWall.muted : TileWall.ink)
+                .lineLimit(1)
+
+            Spacer(minLength: 8)
+
+            if let primary = entry.action, rowBusyLabel == nil {
+                Button(primary.label) { onAction(primary) }
+                    .buttonStyle(LocalModelActionButtonStyle(prominent: false))
+                    .disabled(isDisabled(primary))
+            } else {
+                Text(statusText)
                     .font(.caption)
-                    .foregroundStyle(TileWall.muted.opacity(0.55))
-                Text(entry.backend)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(TileWall.muted)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-                Spacer(minLength: 0)
-            }
-
-            if entry.activeTask != nil || entry.detail != nil {
-                HStack(alignment: .firstTextBaseline, spacing: 5) {
-                    if let task = entry.activeTask {
-                        Text(task)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(entry.state == .running ? LocalModelState.running.pillForeground : TileWall.ink)
-                    }
-                    if entry.activeTask != nil && entry.detail != nil {
-                        Text("·")
-                            .font(.caption)
-                            .foregroundStyle(TileWall.muted.opacity(0.55))
-                    }
-                    if let detail = entry.detail {
-                        Text(detail)
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(entry.state == .unavailable ? Color(red: 0.72, green: 0.14, blue: 0.14) : TileWall.muted)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-            }
-
-            if !entry.submodels.isEmpty {
-                VStack(alignment: .leading, spacing: 2) {
-                    ForEach(entry.submodels, id: \.self) { sub in
-                        Text("└ \(sub)")
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(TileWall.muted.opacity(0.85))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                }
-                .padding(.top, 1)
-            }
-
-            if rowBusyLabel != nil || entry.action != nil || entry.secondaryAction != nil {
-                HStack(spacing: 8) {
-                    if let busy = rowBusyLabel {
-                        HStack(spacing: 5) {
-                            ProgressView()
-                                .controlSize(.mini)
-                                .scaleEffect(0.8)
-                            Text(busy)
-                                .font(.caption)
-                                .foregroundStyle(TileWall.muted)
-                        }
-                    }
-                    Spacer(minLength: 0)
-                    if let secondary = entry.secondaryAction {
-                        Button(secondary.label) { onAction(secondary) }
-                            .buttonStyle(LocalModelActionButtonStyle(prominent: false))
-                            .disabled(isDisabled(secondary))
-                    }
-                    if let primary = entry.action, rowBusyLabel == nil {
-                        Button(primary.label) { onAction(primary) }
-                            .buttonStyle(LocalModelActionButtonStyle(prominent: isProminent(primary)))
-                            .disabled(isDisabled(primary))
-                    }
-                }
-                .padding(.top, 2)
+                    .foregroundStyle(entry.state == .running ? .green : TileWall.muted)
+                    .monospacedDigit()
             }
         }
-        .padding(11)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(TileWall.ground.opacity(0.48), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(TileWall.stone.opacity(0.75), lineWidth: 0.5)
-        )
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .contentShape(Rectangle())
+        .help(tooltipText)
     }
 }
 
@@ -851,12 +811,10 @@ struct LocalModelsListView: View {
     let onAction: (LocalModelAction) -> Void
     let onRefresh: () -> Void
 
-    private var activeEntries: [LocalModelEntry] {
-        entries.filter { $0.state == .running || $0.state == .starting || $0.state == .downloading || $0.isLoaded }
-    }
+    @State private var expandedCategories: Set<LocalModelCategory> = []
 
-    private var standbyEntries: [LocalModelEntry] {
-        entries.filter { !($0.state == .running || $0.state == .starting || $0.state == .downloading || $0.isLoaded) }
+    private var groups: [LocalModelCategoryGroup] {
+        summary.groupedByPurpose
     }
 
     private var hasMissingVoiceStack: Bool {
@@ -865,6 +823,18 @@ struct LocalModelsListView: View {
 
     private var hasStartableVoiceStack: Bool {
         entries.contains { $0.action == .startVoiceModels }
+    }
+
+    private func isExpanded(_ group: LocalModelCategoryGroup) -> Bool {
+        group.hasActivity || expandedCategories.contains(group.category)
+    }
+
+    private func toggleCategory(_ category: LocalModelCategory) {
+        if expandedCategories.contains(category) {
+            expandedCategories.remove(category)
+        } else {
+            expandedCategories.insert(category)
+        }
     }
 
     var body: some View {
@@ -881,13 +851,6 @@ struct LocalModelsListView: View {
                     .font(.callout.weight(.medium))
                     .monospacedDigit()
                 Spacer()
-                if hasMissingVoiceStack && !downloadingVoiceModels {
-                    Button("Install Voice Stack") { onAction(.installVoiceModels) }
-                        .buttonStyle(LocalModelActionButtonStyle(prominent: true))
-                } else if hasStartableVoiceStack && !downloadingVoiceModels {
-                    Button("Start Voice Stack") { onAction(.startVoiceModels) }
-                        .buttonStyle(LocalModelActionButtonStyle(prominent: true))
-                }
                 Button {
                     onRefresh()
                 } label: {
@@ -923,40 +886,80 @@ struct LocalModelsListView: View {
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
-                        if !activeEntries.isEmpty {
-                            modelSection(title: "Active & Loaded", count: activeEntries.count, items: activeEntries)
-                        }
-                        if !standbyEntries.isEmpty {
-                            modelSection(title: activeEntries.isEmpty ? "Local Models" : "Standby & Installable",
-                                         count: standbyEntries.count,
-                                         items: standbyEntries)
+                        ForEach(groups) { group in
+                            categorySection(group)
                         }
                     }
                     .padding(.trailing, 2)
                 }
-                .frame(maxHeight: 430)
+                .frame(maxHeight: 460)
             }
         }
     }
 
-    private func modelSection(title: String, count: Int, items: [LocalModelEntry]) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 5) {
-                Text(title)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(TileWall.muted)
-                Text("\(count)")
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(TileWall.muted.opacity(0.8))
+    private func categorySection(_ group: LocalModelCategoryGroup) -> some View {
+        let expanded = isExpanded(group)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Button {
+                    if !group.hasActivity {
+                        toggleCategory(group.category)
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if !group.hasActivity {
+                            Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(TileWall.muted)
+                                .frame(width: 10)
+                        }
+                        Text(group.category.title)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(group.hasActivity ? TileWall.ink : TileWall.muted)
+                        if !group.hasActivity {
+                            Text("· Unused")
+                                .font(.caption2)
+                                .foregroundStyle(TileWall.muted.opacity(0.75))
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 4)
+
+                if group.category == .localVoice && expanded && !downloadingVoiceModels {
+                    if hasMissingVoiceStack {
+                        Button("Install All") { onAction(.installVoiceModels) }
+                            .buttonStyle(LocalModelActionButtonStyle(prominent: false))
+                    } else if hasStartableVoiceStack {
+                        Button("Start") { onAction(.startVoiceModels) }
+                            .buttonStyle(LocalModelActionButtonStyle(prominent: false))
+                    }
+                }
             }
-            .padding(.horizontal, 2)
-            ForEach(items) { entry in
-                LocalModelRowView(
-                    entry: entry,
-                    importingInkling: importingInkling,
-                    downloadingVoiceModels: downloadingVoiceModels,
-                    locomoInstalling: locomoInstalling,
-                    onAction: onAction
+            .padding(.horizontal, 4)
+
+            if expanded {
+                VStack(spacing: 0) {
+                    ForEach(Array(group.entries.enumerated()), id: \.element.id) { index, entry in
+                        LocalModelRowView(
+                            entry: entry,
+                            importingInkling: importingInkling,
+                            downloadingVoiceModels: downloadingVoiceModels,
+                            locomoInstalling: locomoInstalling,
+                            onAction: onAction
+                        )
+                        if index < group.entries.count - 1 {
+                            Divider()
+                                .padding(.leading, 29)
+                        }
+                    }
+                }
+                .background(TileWall.ground.opacity(0.45), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(TileWall.stone.opacity(0.7), lineWidth: 0.5)
                 )
             }
         }
@@ -972,8 +975,6 @@ struct AgentModelDetailsView: View {
             || model.inklingStartupError != nil
             || model.voiceStartupError != nil
             || model.voiceStarting
-            || (model.voiceModelsDownloaded && (!model.speechEnabled || model.voiceCanStart))
-            || (!model.voiceModelsDownloaded && !model.downloadingVoiceModels && !model.modelSetupEnabled)
     }
 
     var body: some View {

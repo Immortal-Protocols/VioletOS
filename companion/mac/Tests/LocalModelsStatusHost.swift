@@ -11,6 +11,7 @@ enum LocalModelsStatusHost {
         try testModelActionsAndInklingInstaller()
         try testDiskProbes()
         try testHostMergeAndSummary()
+        try testPurposeGrouping()
         print("LocalModelsStatus inventory, probes and state mappings passed")
     }
 
@@ -412,5 +413,40 @@ enum LocalModelsStatusHost {
         precondition(summary.loadedCount == 7, "expected 7 loaded, got \(summary.loadedCount)")
         precondition(summary.shortLabel == "4 running · 7 loaded", "got \(summary.shortLabel)")
         precondition(summary.runningNamesSummary?.contains("+1") == true, "got \(String(describing: summary.runningNamesSummary))")
+    }
+
+    private static func testPurposeGrouping() throws {
+        var input = LocalModelsInput()
+        input.voiceBackendIsBro = true
+        input.bro = BroRuntimeSnapshot(
+            selected: true,
+            hasPairToken: true,
+            endpoint: "wss://127.0.0.1:9443/violet/voice",
+            connecting: false,
+            connected: true,
+            ready: true,
+            muted: false,
+            speaking: false,
+            modelLabel: "GPT-6 Luna",
+            activity: "listening"
+        )
+        input.shield.modelState = "off"
+        input.locomo = LocomoRuntimeSnapshot(
+            appInstalled: true,
+            appRunning: true,
+            repository: "Serveurperso/ACE-Step-1.5-GGUF",
+            files: [LocomoManifestFile(fileName: "model.gguf", role: "dit", quantization: "Q8_0", bytes: 1024)],
+            setupReady: true
+        )
+        let summary = LocalModelsSummary(entries: LocalModelInventory.build(input))
+        let groups = summary.groupedByPurpose
+        precondition(groups.count == 5, "expected 5 purpose categories, got \(groups.count)")
+        // Active/loaded categories (Voice + Music) must float above unused ones.
+        precondition(groups[0].category == .broVoice && groups[0].hasActivity)
+        precondition(groups[1].category == .music && groups[1].hasActivity)
+        precondition(groups[2].category == .localVoice && !groups[2].hasActivity)
+        precondition(groups[3].category == .appBuilding && !groups[3].hasActivity)
+        precondition(groups[4].category == .safetyAndSystem && !groups[4].hasActivity)
+        precondition(groups[2].entries.count == 6, "expected 6 local voice entries, got \(groups[2].entries.count)")
     }
 }

@@ -21,6 +21,56 @@ enum LocalModelRole: String, CaseIterable, Codable, Sendable {
     var label: String { rawValue }
 }
 
+enum LocalModelCategory: String, CaseIterable, Codable, Sendable, Identifiable {
+    case broVoice = "Voice"
+    case music = "Music"
+    case localVoice = "Local Voice"
+    case appBuilding = "App Builder"
+    case safetyAndSystem = "Safety & System"
+
+    var id: String { rawValue }
+    var title: String { rawValue }
+
+    var purpose: String {
+        switch self {
+        case .broVoice:
+            return "Live conversation via Bro"
+        case .music:
+            return "Locomo track generation"
+        case .localVoice:
+            return "Offline Inkling voice stack"
+        case .appBuilding:
+            return "Offline app builder & phone AI"
+        case .safetyAndSystem:
+            return "Shield & dictation"
+        }
+    }
+}
+
+struct LocalModelCategoryGroup: Identifiable, Equatable, Sendable {
+    let category: LocalModelCategory
+    let entries: [LocalModelEntry]
+
+    var id: String { category.id }
+    var runningCount: Int { entries.filter { $0.state == .running }.count }
+    var loadedCount: Int { entries.filter(\.isLoaded).count }
+    var hasActivity: Bool {
+        entries.contains {
+            $0.state == .running || $0.state == .starting || $0.state == .downloading || $0.isLoaded
+        }
+    }
+
+    var badgeText: String {
+        let downloading = entries.filter { $0.state == .downloading }.count
+        if downloading > 0 { return "\(downloading) downloading" }
+        let starting = entries.filter { $0.state == .starting }.count
+        if starting > 0 { return "\(starting) starting" }
+        if runningCount > 0 { return "\(runningCount) running" }
+        if loadedCount > 0 { return "\(loadedCount) loaded" }
+        return "\(entries.count) not in use"
+    }
+}
+
 enum LocalModelState: String, CaseIterable, Codable, Sendable {
     case running
     case ready
@@ -93,6 +143,22 @@ struct LocalModelEntry: Identifiable, Equatable, Codable, Sendable {
     let action: LocalModelAction?
     let secondaryAction: LocalModelAction?
 
+    var category: LocalModelCategory {
+        if id == "bro-voice" {
+            return .broVoice
+        }
+        switch role {
+        case .voiceLLM, .vad, .stt, .turnDetection, .tts:
+            return .localVoice
+        case .appBuilder, .appLLM:
+            return .appBuilding
+        case .music:
+            return .music
+        case .shield, .dictation:
+            return .safetyAndSystem
+        }
+    }
+
     init(
         id: String,
         name: String,
@@ -136,6 +202,21 @@ struct LocalModelsSummary: Equatable, Sendable {
     var readyCount: Int { readyModels.count }
     var startingCount: Int { startingModels.count }
     var downloadingCount: Int { downloadingModels.count }
+
+    /// Groups models by what they are used for, floating active/loaded categories above unused ones.
+    var groupedByPurpose: [LocalModelCategoryGroup] {
+        var buckets: [LocalModelCategory: [LocalModelEntry]] = [:]
+        for entry in entries {
+            buckets[entry.category, default: []].append(entry)
+        }
+        let allGroups = LocalModelCategory.allCases.compactMap { category -> LocalModelCategoryGroup? in
+            guard let items = buckets[category], !items.isEmpty else { return nil }
+            return LocalModelCategoryGroup(category: category, entries: items)
+        }
+        let active = allGroups.filter(\.hasActivity)
+        let inactive = allGroups.filter { !$0.hasActivity }
+        return active + inactive
+    }
 
     /// Concise glanceable status for footers and overview bars.
     var shortLabel: String {
