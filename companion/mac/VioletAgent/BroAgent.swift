@@ -850,13 +850,20 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
 
     func text(_ t: String) {
         guard !stopped else { return }
+        let trimmed = t.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        flushAssistantTurnIfNeeded()
+        lastRole = "user"
+        userBuffer = ""
         suppressDownlinkUntilNextTurn = false
         suppressedSilentChunks = 0
+        onBus(["kind": "user_turn", "text": trimmed])
+        onBus(["kind": "status", "state": "thinking"])
         onStateChange()
         if wsReady {
-            sendJSON(["type": "violet.text", "text": t])
+            sendJSON(["type": "violet.text", "text": trimmed])
         } else {
-            pendingText = t
+            pendingText = trimmed
             connect()
         }
     }
