@@ -548,7 +548,9 @@ impl GpuClient {
             return EINVAL;
         }
         // Drop off-screen presents cleanly (matching /dev/violet/screen present()).
-        if !(rt.focused && rt.foreground == Some(i)) {
+        // (and while Home's swipe moves the app away, as `present` in device.rs: a GPU app that
+        // drew every frame over the movement could not be closed)
+        if !(rt.focused && rt.foreground == Some(i)) || !rt.app_shown() {
             return 0;
         }
         let Some(surf_idx) = super::scanout::target_gpu(y_req, y_req + h) else {

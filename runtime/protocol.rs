@@ -124,6 +124,12 @@ pub const RADIO_MEMORY: u32 = 0x4058;
 pub const RADIO_PREPARE_POWER: u32 = 0x4052;
 pub const RADIO_RELEASE_POWER:u32=0x405f;
 pub const RADIO_RETAIN_POWER:u32=0x4053;
+// Radio lane worker protocol. Long Fogona operations yield a token; the
+// worker keeps the original caller's ticket pending until the result is ready.
+pub const RADIO_PENDING: u32 = 0x40e0;
+/// Private continuation cancellation and worker-only provenance on a join request.
+pub const RADIO_CANCEL: u32 = 0x40e1;
+pub const RADIO_AUTO_JOIN: u32 = 0x40e2;
 pub const RADIO_DIAGNOSTIC: u32 = 1 << 31;
 pub const POWER_MILLIVOLTS: u32 = 1 << 31;
 // Power sub-requests in `value` under the POWER key (services/power/process.rs).
@@ -153,6 +159,15 @@ pub const POWER_SUSPEND_AUTO: u32 = 0x800;
 // GET POWER_ACCEL: live accelerometer reading in phone frame (value: state,
 // arg: chip kind << 8 | chip id, data words 0..4: seq, x_um_s2, y_um_s2, z_um_s2).
 pub const POWER_ACCEL: u32 = 0x900;
+// EXECUTE POWER_HAPTIC|n: play n steps (at most 8) on the vibration motor,
+// little-endian u16 ms in data (on, off, on ...), replacing any pattern still
+// playing; n = 0 only asks for the motor's state. The reply is a reading of
+// the power key, as GET POWER_KEY's (the Open Runtime's haptic request stands
+// in for its key question on Power's lane, runtime/open/haptic.rs), with the
+// motor's report in data and tail (services/power/motor.rs `Survey::report`:
+// b"VIB1", state 1 ready / 2 no motor / 3 write failed, then the bytes read).
+// GET POWER_HAPTIC: the same report, the value 0.
+pub const POWER_HAPTIC: u32 = 0xa00;
 pub const POWER_INFO_SENSOR: u32 = 1;
 pub const POWER_INFO_SENSOR_FAILED: u32 = 2;
 pub const POWER_INFO_DVFS: u32 = 4;
@@ -211,6 +226,8 @@ pub const WHOAMI: u32 = 15;
 pub const WIFI: u32 = 10;
 pub const NETWORK: u32 = 13;
 pub const RADIO_TEST: u32 = 14;
+/// Open Runtime to Radio, keyed by a foreground session. Zero ends acquisition.
+pub const LOCATION_FIX: u32 = 0x40a8;
 
 pub const FILE_LIST: u32 = 21;
 pub const FILE_READ: u32 = 22;
@@ -269,8 +286,9 @@ pub const SCAN_EAP: u32 = 1 << 19;
 pub const PROFILE: u32 = 27;
 /// GET PROFILE arg flag: Radio can validate a switch target and attempt rollback.
 /// Its data bytes 0..4 hold channel, signed RSSI (zero if unknown), reconnecting,
-/// and available. Bytes 4..8 and 8..12 hold the group rekey response count and
-/// last disconnect reason as little-endian u32s.
+/// and available. Bytes 4..8 and 8..12 hold locally submitted group-key replies
+/// and the last disconnect reason as little-endian u32s. Byte 12 is 1 once
+/// Radio has witnessed a firmware-confirmed group install after authorization.
 pub const PROFILE_SWITCH: u32 = 1 << 8;
 /// The network is no longer in range (or was not in the last scan).
 pub const JOIN_NOT_FOUND: u32 = 49;
@@ -443,6 +461,10 @@ pub const SCREEN_SHOW: u32 = 0x5c02;
 pub const SCREEN_TOUCH: u32 = 0x5c03;
 pub const TOUCH_SAMPLE: u32 = 1;
 pub const TOUCH_REPORTS: usize = 6;
+/// A SCREEN_TOUCH report's sixth byte: REPORT_CANCELLED on a lift Display owes for a contact
+/// it cancelled under the app (not the finger's release: nothing is decided by it); 0x80 | slot,
+/// the primary contact's multi-touch slot; 0 from older Displays.
+pub const REPORT_CANCELLED: u8 = 0x40;
 /// Settings asked to set (value 1) or turn off (0) the passcode: data[0..16]
 /// a salt for it, data[16..32] the key block's wrapping salt (random bytes:
 /// Display has no generator). Reply arg: the PBKDF2 iterations a new one gets.
@@ -473,6 +495,21 @@ pub const SCREEN_BACK: u32 = 0x5c07;
 /// Set or query panel backlight brightness (value 0..=100, or u32::MAX to query).
 /// Reply arg is the active brightness percent (0..=100).
 pub const SCREEN_BRIGHTNESS: u32 = 0x5c08;
+/// The agent's screen held from the bottom edge (os/agent.js `lip`): while
+/// the finger drags, the screen is the liquid's outline at p, which Display
+/// draws over what the surface holds. value LIP_HOLD: arg the finger's way up
+/// since the drag began, a share of the span (f32 bits; up is negative),
+/// data[1] 1 to print it at once (else once a panel frame); reply arg the p
+/// drawn (f32 bits). LIP_BACK and LIP_CLOSE: let go, arg the hand's speed in
+/// p a second (f32 bits); back to 1 (data[0] 1: the surface holds the agent's
+/// page already, else it is not seen through the outline until the next
+/// frame handed over), or closing from where it stands (data[0] 1: the
+/// surface holds the app under it already, else the closing waits for its
+/// frame). DENIED: Display draws no liquid here.
+pub const SCREEN_LIP: u32 = 0x5c0a;
+pub const LIP_HOLD: u32 = 1;
+pub const LIP_BACK: u32 = 2;
+pub const LIP_CLOSE: u32 = 3;
 /// Active multi-touch client contacts cached from the last SCREEN_TOUCH sample.
 /// Reply arg: count (0..=TOUCH_SLOTS) | (primary_id << 8); data+tail: count * 6 bytes
 /// each: x (u16 LE), y (u16 LE), slot_id (u8), flags (bit 0: down, bit 1: primary,
@@ -519,6 +556,10 @@ pub const EV_HOME: u32 = 128;
 pub const EV_VOICE_LEFT: u32 = 256;
 /// Short tap on the right ear of the top band (start when off, mute/unmute when on).
 pub const EV_VOICE_RIGHT: u32 = 512;
+/// The top strip pulled down while the agent is there: its own screen (Faceplate 0.22).
+pub const EV_AGENT_OPEN: u32 = 1024;
+/// The top strip pushed up while the agent is there: the agent goes away.
+pub const EV_AGENT_AWAY: u32 = 2048;
 /// Voice glow state flags in SCREEN_SYNC request tail[4].
 pub const VOICE_ACTIVE: u8 = 1;
 pub const VOICE_MUTED: u8 = 2;

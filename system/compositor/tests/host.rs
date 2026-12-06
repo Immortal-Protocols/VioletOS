@@ -741,6 +741,77 @@ fn the_layer_for_the_open_runtime_is_the_highest_free_one_and_never_layer_0() {
 }
 
 #[test]
+fn an_overlay_is_always_left_to_its_print() {
+    // display-agent-5, and round 4's agent-4: the app's pixels under the liquid (at rest beside
+    // the key as much as the agent's screen as its outline) are given back by the liquid's own
+    // print with the liquid over them, never copied there bare a moment before (the panel showed
+    // the app without the liquid: the flash). (Before round 4 an overlay at rest let the
+    // composition copy under it; that case is gone.)
+    let mut seed = 11u32;
+    let mut hw = Fake::new();
+    let mut c = Compositor::new();
+    c.scene.set_band(32);
+    c.scene.set_front(9, 1, 1).unwrap();
+    c.scene.damage.take();
+    let ov = Rect::new(200, 300, W, 1300);
+    c.overlay = ov;
+    for damage in [Rect::new(0, 32, W, H), Rect::new(0, 600, 400, 700)] {
+        hw.screen[..PIXELS].fill(0xdead_0000);
+        c.overlay_wanted = false;
+        c.overlay_left = Rect::new(0, 0, 0, 0);
+        let surface = full_surface(&mut seed);
+        present(&mut c, &mut hw, 9, &surface, damage).unwrap();
+        assert!(c.overlay_wanted, "its print is asked for at once");
+        assert_eq!(c.overlay_left, damage.intersect(&ov), "what it left is what the print gives back");
+        for (x, y) in [(100u32, 800u32), (199, 300), (300, 1400), (300, 299), (400, 800), (719, 300), (200, 1299), (250, 650), (100, 650)] {
+            let at = (y * W + x) as usize;
+            if ov.contains(x as i32, y as i32) {
+                assert_eq!(hw.screen[at], 0xdead_0000, "left to the print at {x},{y}");
+            } else if damage.contains(x as i32, y as i32) {
+                assert_eq!(hw.screen[at], surface[at], "copied at {x},{y}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_print_starts_only_when_the_beam_will_not_catch_it_up() {
+    // round 4 (agent-9): rows y0..y1 written top down reach the panel in one frame when the beam
+    // next reaches y0 far enough behind the writer, or once it has left y1; never with the beam
+    // on them, never just before it comes round from the blanking to row 0
+    use display::{beam_fit, beam_need, BEAM_MARGIN};
+    let (lines, line_ns) = (2900u32, 5_747u64);
+    // a writer of 128 whole rows, 2 us each (faster than the beam's 5.7 us a line): no lead needed
+    // past the margin
+    let need = beam_need(line_ns, |_| 2_000, 128);
+    assert_eq!(need, 2_000, "only its first row");
+    assert_eq!(beam_fit(1700, lines, line_ns, 0, 128, need), None, "in the blanking, far from its end");
+    assert_eq!(beam_fit(400, lines, line_ns, 450, 750, need), None, "above, 50 lines ahead");
+    // on its rows (or within the margin above them): wait until it has left the last
+    assert_eq!(beam_fit(60, lines, line_ns, 0, 128, need), Some(68 * line_ns));
+    assert_eq!(beam_fit(450 - BEAM_MARGIN, lines, line_ns, 450, 750, need), Some((750 - 450 + BEAM_MARGIN) as u64 * line_ns));
+    // about to come round to row 0 (10 lines): too close; it waits until the beam has passed 128
+    assert_eq!(beam_fit(2890, lines, line_ns, 0, 128, need), Some((10 + 128) as u64 * line_ns));
+    // a writer slower than the beam (8 us a row) needs the lead it loses over its 128 rows
+    let slow = beam_need(line_ns, |_| 8_000, 128);
+    assert!(slow > 127 * (8_000 - line_ns) && slow <= 128 * 8_000);
+    let lead = (slow.div_ceil(line_ns) as u32) + BEAM_MARGIN;
+    assert_eq!(beam_fit(2900 - lead, lines, line_ns, 0, 128, slow), None, "just enough lead");
+    assert!(beam_fit(2900 - lead + 2, lines, line_ns, 0, 128, slow).is_some(), "not enough");
+    // a whole-screen print of 12 ms: from the start of the blanking it stays ahead of the next
+    // frame's beam; begun later in the blanking it would not, and waits for the next frame's
+    let full = beam_need(line_ns, |_| 7_500, 1600);
+    assert_eq!(beam_fit(1600, lines, line_ns, 0, 1600, full), None);
+    assert_eq!(beam_fit(2800, lines, line_ns, 0, 1600, full), Some((100 + 1600) as u64 * line_ns));
+    // one no moment could keep ahead of (20 ms) is let go once the beam is off its rows
+    let never = beam_need(line_ns, |_| 12_500, 1600);
+    assert_eq!(beam_fit(2000, lines, line_ns, 0, 1600, never), None);
+    assert_eq!(beam_fit(800, lines, line_ns, 0, 1600, never), Some(800 * line_ns));
+    // nothing to write: at once
+    assert_eq!(beam_fit(60, lines, line_ns, 128, 128, 0), None);
+}
+
+#[test]
 fn damage_subtract_preserves_band_and_partial_regions() {
     let mut d = Damage::new();
     d.add(SCREEN);
@@ -753,6 +824,9 @@ fn damage_subtract_preserves_band_and_partial_regions() {
     assert_eq!(d.rects(), &[Rect::new(0, 200, W, 300), Rect::new(0, 500, W, 600)]);
 }
 
+// (the opaque band's case: with the band over the app, Display prints it over the app's frame,
+// so a sync with no frame yet draws nothing)
+#[cfg(not(band_over_app))]
 #[test]
 fn double_buffered_scanout_stays_pixel_exact_across_partial_band_and_pending_flips() {
     struct DbBoard {

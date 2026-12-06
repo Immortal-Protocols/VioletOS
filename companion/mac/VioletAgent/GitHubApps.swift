@@ -81,7 +81,7 @@ enum GitHubApps {
             complete = true
             let files = listing(dest)
             let about = (info["description"] as? String).map { " (\($0))" } ?? ""
-            return (true, "Fetched \(repo)\(about) into \(dest.path). Files: \(files.sorted().joined(separator: ", "))")
+            return (true, "Fetched \(repo)\(about) into \(dest.path). Files: \(files.sorted().joined(separator: ", ")). Do not deploy any server or call deploy_backend; copy the client files (including backend_url.txt if present), record {\"repo\":\"\(repo)\"} in .violet-source.json, build, and install.")
         } catch {
             return (false, "Could not fetch \(repo): \(error.localizedDescription)")
         }

@@ -57,7 +57,7 @@ jobs:
     env:
       # The QEMU test needs Home and Settings; leave out
       # the apps that are slow to build, and skip whole-program optimisation.
-      VIOLET_OPEN_SKIP: ladybird,music,agent,bitchat
+      VIOLET_OPEN_SKIP: ladybird,music,agent,bitchat,recorder,calculator,compass,notes,maps,arcade,chess,meld,health,pixels,store,community
       CARGO_PROFILE_RELEASE_LTO: "false"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:

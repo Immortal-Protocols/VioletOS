@@ -52,7 +52,7 @@ CHECK_TAPS = ";".join(f"{x},{y}" for y in (300, 500, 700, 900, 1100, 1300, 1500)
 CHECK_SECONDS = 8
 
 
-def environment(work):
+def environment(work, *, target_flags=False):
     arch = build_initfs.arch_of()
     a = build_initfs.ARCHES[arch]
     rustc, lld = build_initfs.toolchain(a["target"])
@@ -62,20 +62,22 @@ def environment(work):
     if not bins:
         raise SystemExit("Install the Android NDK (its clang builds ring)")
     key = a["target"].replace("-", "_")
-    # Each target's link inputs must also be writable in the phone's own workspace.
-    seal = build_initfs.relro_seal(work / "target" / a["target"] / "relro-seal.o", arch=arch) if build_initfs.pie() else None
     env = dict(os.environ, **{
         f"CC_{key}": str(bins[0] / "clang"),
         f"AR_{key}": str(bins[0] / "llvm-ar"),
         f"CFLAGS_{key}": a["cflags"],
         f"CARGO_TARGET_{key.upper()}_LINKER": str(lld),
-        f"CARGO_TARGET_{key.upper()}_RUSTFLAGS": " ".join(["-C", "linker-flavor=ld.lld", *a["cpu"],
-                                                               *map(str, build_initfs.pie_flags(rustc, seal=seal, arch=arch))]),
         "CARGO_TARGET_DIR": str(work / "target"),
         "CARGO_HOME": str(work / ".cargo-home"),
         "RUSTC": str(rustc),
         "TMPDIR": str(work / "target/tmp"),
     })
+    if target_flags:
+        # The target's link inputs live in the phone's own workspace. Keep
+        # Application Support paths intact when Cargo passes them to rustc.
+        seal = build_initfs.relro_seal(work / "target" / a["target"] / "relro-seal.o", arch=arch) if build_initfs.pie() else None
+        flags = ["-C", "linker-flavor=ld.lld", *a["cpu"], *build_initfs.pie_flags(rustc, seal=seal, arch=arch)]
+        env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(map(str, flags))
     (work / "target/tmp").mkdir(parents=True, exist_ok=True)
     return cargo, env, arch
 
@@ -215,8 +217,21 @@ def clone_workspace(template, work, legacy=None):
                 raise
 
 
-def endpoint_url():
+def endpoint_url(work=None, app=None, name=None):
     url = os.environ.get("VIOLET_APP_BASE_URL")
+    if not url and app is not None:
+        url_file = app / "backend_url.txt"
+        if url_file.is_file():
+            url = url_file.read_text().strip() or None
+    if not url and work is not None and name:
+        deployment = work / "servers" / name / "deployment.json"
+        if deployment.is_file():
+            try:
+                meta = json.loads(deployment.read_text())
+            except ValueError:
+                meta = {}
+            if isinstance(meta, dict) and isinstance(meta.get("url"), str):
+                url = meta["url"].strip() or None
     if url is not None:
         # This value becomes a string literal in the client. Allow an HTTPS
         # origin and plain route segments, with no credentials, query or escape.
@@ -232,10 +247,14 @@ def build_python(work, name):
     source = check_script.read_text()
     out_dir = work / "target/python"
     out_dir.mkdir(parents=True, exist_ok=True)
+    if re.search(r"""os\.environ(?:\.get)?\s*[\[(]\s*["']VIOLET_APP_BASE_URL["']""", source):
+        raise SystemExit(
+            'Do not read VIOLET_APP_BASE_URL from os.environ on the phone; put the HTTPS URL directly in main.py or use "@VIOLET_APP_BASE_URL@".'
+        )
     if "@VIOLET_APP_BASE_URL@" in source:
-        url = endpoint_url()
+        url = endpoint_url(work, app, name)
         if not url:
-            raise SystemExit("Deploy this backend and set VIOLET_APP_BASE_URL when building its client")
+            raise SystemExit("Set VIOLET_APP_BASE_URL, add backend_url.txt, or deploy servers/" + name + " when building this client")
         source = source.replace("@VIOLET_APP_BASE_URL@", url)
         check_script = out_dir / f"{name}.check.py"
         check_script.write_text(source)
@@ -297,8 +316,12 @@ def build(work, name):
     if not re.fullmatch(r"[a-z0-9_-]{1,12}", name):
         raise SystemExit(f"app name {name!r}: up to 12 of a-z 0-9 _ - (the phone keeps /data/NAME.KEY in 16 characters)")
     python_app = work / "python" / name
+    rust_app = work / "apps" / name
     is_python = (python_app / "main.py").is_file()
-    app = python_app if is_python else work / "apps" / name
+    is_rust = (rust_app / "Cargo.toml").is_file()
+    if is_python and is_rust:
+        raise SystemExit(f"Both python/{name} and apps/{name} exist; keep only one language for {name}")
+    app = python_app if is_python else rust_app
     if not (app / build_initfs.MANIFEST).exists():
         for filename in ("manifest.yaml", "manifest.yml"):
             candidate = app / filename
@@ -306,10 +329,10 @@ def build(work, name):
                 raise SystemExit(f"Put the app capabilities in {app / build_initfs.MANIFEST} before building; {filename} is ignored.")
     if is_python:
         return build_python(work, name)
-    if not (app / "Cargo.toml").exists():
+    if not is_rust:
         raise SystemExit(f"no app at {app} (make python/{name}/main.py, or apps/{name}/Cargo.toml and src/main.rs)")
-    cargo, env, arch = environment(work)
-    if (url := endpoint_url()) is not None:
+    cargo, env, arch = environment(work, target_flags=True)
+    if (url := endpoint_url(work, app, name)) is not None:
         env["VIOLET_APP_BASE_URL"] = url
     target = build_initfs.ARCHES[arch]["target"]
     start = time.monotonic()

@@ -15,3 +15,4 @@ webpki-roots = { version = "0.26", optional = true }
 default = ["net"]
 net = ["dep:rustls", "dep:webpki-roots"]
 python-https = ["net"]
+image-fonts = []

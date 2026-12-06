@@ -110,6 +110,40 @@ class Manifests(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "HTTPS"):
                     agent_build.build(work, "feed")
 
+    def test_python_app_auto_resolves_backend_url_and_guards_mistakes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            app = work / "python" / "feed"
+            app.mkdir(parents=True)
+            source = 'base = "@VIOLET_APP_BASE_URL@"\nassert base.startswith("https://")\n'
+            (app / "main.py").write_text(source)
+            (app / "manifest.txt").write_text("caps: net\n")
+            deployed = "https://a" + "f" * 40 + ".apps.chariots.sh"
+            server = work / "servers" / "feed"
+            server.mkdir(parents=True)
+            (server / "deployment.json").write_text('{"url": "' + deployed + '", "revision": 2}\n')
+            with patch.dict(os.environ, {}, clear=False), patch.object(agent_build, "HOST_PYTHON", sys.executable):
+                os.environ.pop("VIOLET_APP_BASE_URL", None)
+                self.assertEqual(agent_build.build(work, "feed"), 0)
+            self.assertIn(deployed.encode(), (work / "target/python/feed").read_bytes())
+
+            shared = "https://a" + "e" * 40 + ".apps.chariots.sh"
+            (app / "backend_url.txt").write_text(shared + "\n")
+            with patch.object(agent_build, "HOST_PYTHON", sys.executable):
+                self.assertEqual(agent_build.build(work, "feed"), 0)
+            self.assertIn(shared.encode(), (work / "target/python/feed").read_bytes())
+
+            (app / "main.py").write_text('import os\nbase = os.environ.get("VIOLET_APP_BASE_URL", "")\n')
+            with self.assertRaisesRegex(SystemExit, "os.environ"):
+                agent_build.build(work, "feed")
+
+            (app / "main.py").write_text(source)
+            rust = work / "apps" / "feed"
+            rust.mkdir(parents=True)
+            (rust / "Cargo.toml").write_text('[package]\nname = "feed"\n')
+            with self.assertRaisesRegex(SystemExit, "keep only one language"):
+                agent_build.build(work, "feed")
+
     def test_pack_format(self):
         with tempfile.TemporaryDirectory() as t:
             apps = [folder(t, "b", "caps: net, mic # the microphone\n\n# nothing\n"), folder(t, "a", "caps:\n"), folder(t, "c")]
@@ -138,9 +172,14 @@ class Manifests(unittest.TestCase):
 
     def test_reserved_tmp_names_are_declared_by_both_ends(self):
         text = build_initfs.pack_manifests([a for a in (ROOT / "apps/open").iterdir() if a.is_dir()])
-        self.assertIn("@settings\ncaps: net wifi-admin system audio-out bluetooth\ndata: networks relay certificates\ntmp: .ota-chunk\n", text)
+        self.assertIn("@settings\ncaps: net wifi-admin system audio-out bluetooth\ndata: networks relay certificates\ntmp: .ota-chunk .faceplate-ask .faceplate-open\n", text)
+        def tmp_names(app):
+            section = text.split(f"@{app}\n", 1)[1].split("@", 1)[0]
+            return {name for line in section.splitlines() if line.startswith("tmp:") for name in line[4:].split()}
         for app in ("agent", "music"):
-            self.assertIn("tmp: .locomo\n", text.split(f"@{app}\n", 1)[1].split("@", 1)[0], app)
+            self.assertIn(".locomo", tmp_names(app), app)
+        for app in ("agent", "home", "music", "store"):
+            self.assertIn(".faceplate-ask", tmp_names(app), app)
         # The two ends of the Locomo exchange (the music app's is in sync.rs since d774b54).
         for app, file in (("agent", "locomo.rs"), ("music", "sync.rs")):
             src = (ROOT / f"apps/open/{app}/src/{file}").read_text()

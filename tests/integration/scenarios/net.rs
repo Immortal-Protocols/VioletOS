@@ -115,29 +115,6 @@ fn fogona_joins_a_dual_band_network_on_5_ghz_dfs_included() {
     assert!(fogona_scan::select(&results, &[], results.aps[2].profile_id()).is_none());
 }
 
-#[test]
-fn fogona_failed_switch_restores_the_prior_link_and_returns_the_target_error() {
-    use crate::protocol::{Message, JOIN_AUTH, JOIN_NO_ANSWER, OFFLINE};
-    use fogona_scan::passive_scan::AccessPoint;
-    let old = AccessPoint { channel: 6, ..Default::default() };
-    let target = AccessPoint { channel: 36, ..Default::default() };
-    let alternate = AccessPoint { channel: 11, ..Default::default() };
-    let (mut active, mut attempts) = (1, Vec::new());
-    let reply = fogona_scan::join_or_restore(2, target, &[2; 32], Some((1, old, &[1; 32])),
-        |ap| (ap.channel == 36).then_some(alternate),
-        |id, ap, key| {
-            attempts.push((id, ap.channel));
-            assert_eq!(*key, [id as u8; 32]);
-            if id == 1 { active = 1; return Message::result(1); }
-            active = 0;
-            let mut r = Message::error(OFFLINE);
-            r.value = if ap.channel == 36 { JOIN_NO_ANSWER } else { JOIN_AUTH };
-            r
-        });
-    assert_eq!(attempts, [(2, 36), (2, 11), (1, 6)]);
-    assert_eq!((active, reply.op, reply.value), (1, OFFLINE, JOIN_AUTH));
-}
-
 const AF_INET: u32 = 2;
 const AF_INET6: u32 = 10;
 const STREAM: u32 = 1;

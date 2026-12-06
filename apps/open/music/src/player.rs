@@ -25,8 +25,10 @@ pub struct Player {
     pub playing_id: Option<String>,
     frames: Arc<AtomicI64>,
     pub paused: Arc<AtomicBool>,
+    seek_ms: Arc<AtomicI64>,
     pub failure: Arc<Mutex<String>>,
     bands: Arc<[AtomicU32; BANDS]>,
+    level: Arc<AtomicU32>,
     stop: Option<Arc<AtomicBool>>,
     pub finished: Receiver<String>,
 }
@@ -43,8 +45,10 @@ impl Player {
             playing_id: None,
             frames: Arc::new(AtomicI64::new(0)),
             paused: Arc::new(AtomicBool::new(false)),
+            seek_ms: Arc::new(AtomicI64::new(-1)),
             failure: Arc::new(Mutex::new(String::new())),
             bands: Arc::new(Default::default()),
+            level: Arc::default(),
             stop: None,
             finished,
         })
@@ -63,9 +67,12 @@ impl Player {
         let stop = Arc::new(AtomicBool::new(false));
         self.playing_id = Some(id.clone());
         self.frames = Arc::new(AtomicI64::new(0));
+        self.seek_ms = Arc::new(AtomicI64::new(-1));
         self.paused = Arc::new(AtomicBool::new(false));
         self.failure = Arc::new(Mutex::new(String::new()));
         self.bands = Arc::new(Default::default());
+        self.level = Arc::default();
+        let level = self.level.clone();
         let (finished_tx, finished_rx) = mpsc::channel();
         self.finished = finished_rx;
 
@@ -77,14 +84,15 @@ impl Player {
             self.bands.clone(),
             stop.clone(),
         );
+        let seek_ms = self.seek_ms.clone();
         thread::spawn(move || {
-            let ended = match File::open(&path) {
-                Ok(file) => decode(file, &s, &audio, &frames, &paused, &bands, &failure),
+            let ended = if let Some(song)=crate::synth::song(&id){play_song(song,&s,&audio,&frames,&paused,&bands,&level,&seek_ms)}else{match File::open(&path) {
+                Ok(file) => decode(file, &s, &audio, &frames, &paused, &bands, &level, &failure, &seek_ms),
                 Err(e) => {
                     *failure.lock().unwrap() = format!("Could not open track: {e}");
                     false
                 }
-            };
+            }};
             s.store(true, Relaxed);
             if ended {
                 let _ = finished_tx.send(id);
@@ -93,13 +101,19 @@ impl Player {
         self.stop = Some(stop);
     }
 
+    pub fn seek(&self, ms:u64) { self.seek_ms.store(ms.min(i64::MAX as u64) as i64,Relaxed); }
+
     pub fn position_ms(&self) -> u64 {
         let secs = (self.frames.load(Relaxed) as f32 / 48_000.0 - 0.25).max(0.0);
         (secs * 1000.0) as u64
     }
 
     pub fn is_playing(&self) -> bool {
-        self.playing_id.is_some() && !self.paused.load(Relaxed)
+        self.playing_id.is_some() && !self.paused.load(Relaxed) && self.stop.as_ref().is_some_and(|s|!s.load(Relaxed))
+    }
+
+    pub fn level(&self) -> f32 {
+        f32::from_bits(self.level.load(Relaxed))
     }
 
     pub fn bands(&self) -> [f32; BANDS] {
@@ -121,7 +135,9 @@ fn decode(
     frames: &AtomicI64,
     paused: &AtomicBool,
     bands: &[AtomicU32; BANDS],
+    level: &AtomicU32,
     failure: &Mutex<String>,
+    seek_ms: &AtomicI64,
 ) -> bool {
     let mss = MediaSourceStream::new(Box::new(source), Default::default());
     let mut hint = Hint::new();
@@ -143,6 +159,7 @@ fn decode(
         return false;
     };
     let track_id = track.id;
+    let time_base = track.codec_params.time_base;
     let mut decoder = match symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default()) {
         Ok(d) => d,
         Err(e) => {
@@ -159,9 +176,20 @@ fn decode(
         if stop.load(Relaxed) {
             return false;
         }
-        while paused.load(Relaxed) && !stop.load(Relaxed) {
-            thread::sleep(Duration::from_millis(20));
+        let position = seek_ms.swap(-1, Relaxed);
+        if position >= 0 {
+            use symphonia::core::{formats::{SeekMode,SeekTo},units::Time};
+            let wanted = Time::new(position as u64/1000,(position%1000) as f64/1000.);
+            match format.seek(SeekMode::Accurate, SeekTo::Time{time:wanted,track_id:Some(track_id)}) {
+                Ok(seeked)=>{
+                    decoder.reset();window.clear();resampler=Resampler::new();
+                    let time=time_base.map(|base|base.calc_time(seeked.actual_ts)).unwrap_or(wanted);
+                    frames.store(((time.seconds as f64+time.frac+0.25)*48_000.) as i64,Relaxed);
+                }
+                Err(e)=>*failure.lock().unwrap()=format!("Couldn’t seek this track: {e}"),
+            }
         }
+        if paused.load(Relaxed) { thread::sleep(Duration::from_millis(20)); continue; }
         let packet = match format.next_packet() {
             Ok(p) => p,
             Err(SymError::IoError(_)) | Err(SymError::ResetRequired) => return !stop.load(Relaxed),
@@ -186,10 +214,15 @@ fn decode(
         resampler.push(samples, ch, rate, &mut pcm, &mut window);
 
         if window.len() >= 1024 {
-            spectrum(&window[..1024], bands);
+            spectrum(&window[..1024], bands, level);
             window.clear();
         }
 
+        if !write_pcm(&pcm,audio,stop,paused,frames){return false;}
+    }
+}
+
+fn write_pcm(pcm:&[u8],audio:&Mutex<File>,stop:&AtomicBool,paused:&AtomicBool,frames:&AtomicI64)->bool{
         let mut at = 0;
         while at < pcm.len() && !stop.load(Relaxed) {
             while paused.load(Relaxed) && !stop.load(Relaxed) {
@@ -214,9 +247,22 @@ fn decode(
                 Err(_) => return false,
             }
         }
-    }
+    !stop.load(Relaxed)
 }
-
+fn play_song(song:&crate::synth::Song,stop:&AtomicBool,audio:&Mutex<File>,frames:&AtomicI64,paused:&AtomicBool,bands:&[AtomicU32;BANDS],level:&AtomicU32,seek:&AtomicI64)->bool{
+    let mut at=0;let mut mono=[0.;1024];let mut pcm=Vec::with_capacity(4096);
+    while at<song.length() && !stop.load(Relaxed){
+        let want=seek.swap(-1,Relaxed);
+        if want>=0{at=((want as u64).saturating_mul(48)).min(song.length());frames.store(at as i64,Relaxed)}
+        let n=(song.length()-at).min(mono.len()as u64) as usize;
+        if n==0{break}
+        song.render(at,&mut mono[..n]);spectrum(&mono[..n],bands,level);
+        pcm.clear();for sample in &mono[..n]{let bytes=((sample.clamp(-1.,1.)*32767.)as i16).to_le_bytes();pcm.extend_from_slice(&bytes);pcm.extend_from_slice(&bytes);}
+        if !write_pcm(&pcm,audio,stop,paused,frames){return false}
+        at+=n as u64;
+    }
+    !stop.load(Relaxed)
+}
 /// Simple linear resampler to 48 kHz stereo S16LE.
 struct Resampler {
     pos: f64,
@@ -277,7 +323,9 @@ impl Resampler {
 }
 
 /// 16-band energy analyzer (Goertzel-style log-spaced frequencies) for smooth visual bars.
-fn spectrum(mono: &[f32], bands: &[AtomicU32; BANDS]) {
+fn spectrum(mono: &[f32], bands: &[AtomicU32; BANDS], level: &AtomicU32) {
+    let mean_square = mono.iter().map(|sample| sample * sample).sum::<f32>() / mono.len().max(1) as f32;
+    level.store((mean_square.sqrt() * 128. / 18.).clamp(0., 1.).to_bits(), Relaxed);
     const FREQS: [f32; BANDS] = [
         60.0, 90.0, 130.0, 190.0, 270.0, 380.0, 540.0, 760.0,
         1080.0, 1520.0, 2150.0, 3040.0, 4300.0, 6080.0, 8600.0, 12000.0,

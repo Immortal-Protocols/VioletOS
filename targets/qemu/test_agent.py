@@ -133,10 +133,10 @@ if STAGE == "first":
     print(re.findall(r"agent: install python: .* arrived .*", everything())[-1], file=sys.stderr)
     until("python app", lambda: "test install tally: ok" in mac_log(), 60)
     print("agent: Python installed as a package, then the Python app", file=sys.stderr)
-    # In the background the agent keeps listening: the stream reaches the Mac.
+    # The empty composer's voice key explicitly starts listening and returns to Home.
     n = home_shown()
-    tap(100, 113)
-    until("agent in the background", lambda: "the agent keeps listening in the background" in everything(), 10)
+    tap(646, 1525)
+    until("explicit voice session in the background", mic_on, 10)
     until("back on Home", lambda: home_shown() > n, 10)
     time.sleep(3)
     if not mic_on():
@@ -188,7 +188,7 @@ leave_to_home()
 open_icon("settings")
 until("Settings", lambda: "settings: ready" in everything(), 60)
 time.sleep(1)
-tap(360, 1088)  # Agent Apps (settings pages.rs menu_rect(6): SYSTEM's first row)
+settings_open("Applications")
 until("Agent Apps", lambda: "settings: AgentApps" in everything())
 time.sleep(1)
 # Example was the first installed app. The Python runtime is hidden.

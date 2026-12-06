@@ -44,6 +44,15 @@ pub fn run() -> ! {
             associated = 0;
         }
         match (m.op, m.key) {
+            (GET, LOCATION_FIX) => {
+                let fixture = 0x09000400 as *const u32;
+                if m.value == 0 || unsafe { fixture.read_volatile() } != 0x47505331 { return Message::error(OFFLINE); }
+                let mut reply = Message::result(1).with_arg(1);
+                for (n, bytes) in reply.data[..16].chunks_exact_mut(4).enumerate() {
+                    bytes.copy_from_slice(&unsafe { fixture.add(n + 1).read_volatile() }.to_le_bytes());
+                }
+                reply
+            }
             (GET, RADIO) => Message::result(online as u32),
             (EXECUTE, RADIO) if m.value <= 1 => {
                 unsafe {

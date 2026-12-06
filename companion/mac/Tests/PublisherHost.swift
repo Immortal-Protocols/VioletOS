@@ -10,6 +10,8 @@ private final class Transport: URLProtocol {
     static var paths: [String] = []
     static var hash = ""
     static var revisions: [Int] = []
+    static var usageStatus = 200
+    static var serverRevision: Int? = nil
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func stopLoading() {}
@@ -32,6 +34,7 @@ private final class Transport: URLProtocol {
         precondition(url.host == "publish.apps.chariots.sh" && body["workspace"] as? String == workspace)
         Self.paths.append(url.path)
         let result: [String: Any]
+        var status = 200
         switch url.path {
         case "/phone/challenge":
             Self.hash = body["hash"] as! String
@@ -43,10 +46,21 @@ private final class Transport: URLProtocol {
             let fields = try! JSONSerialization.jsonObject(with: payload) as! [String: Any]
             let revision = fields["revision"] as! Int
             Self.revisions.append(revision)
-            result = ["app": label, "url": "https://" + label + ".apps.chariots.sh", "revision": revision + 1]
+            if let current = Self.serverRevision, revision != current {
+                status = 409
+                result = ["error": "revision conflict", "current_revision": current]
+            } else {
+                let next = revision + 1
+                if Self.serverRevision != nil { Self.serverRevision = next }
+                result = ["app": label, "url": "https://" + label + ".apps.chariots.sh", "revision": next]
+            }
+        case "/phone/usage":
+            precondition(body["challenge"] as? String == ticket && body["proof"] as? String == signature)
+            status = Self.usageStatus
+            result = ["capacity": [:], "period": "2026-12"]
         default: fatalError("unexpected publisher endpoint")
         }
-        client!.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
+        client!.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!, cacheStoragePolicy: .notAllowed)
         client!.urlProtocol(self, didLoad: try! JSONSerialization.data(withJSONObject: result))
         client!.urlProtocolDidFinishLoading(self)
     }
@@ -100,6 +114,47 @@ private final class Transport: URLProtocol {
         client.connect(peer: "b", workspace: nil)
         do { _ = try await client.publish(key: "counter", source: nil); fatalError("missing entitlement") } catch is PublisherFailure {}
         precondition(Transport.paths == ["/phone/challenge", "/phone/publish", "/phone/challenge", "/phone/publish", "/phone/challenge", "/phone/challenge"])
-        print("phone publisher passed disconnected, session replacement, scoped revision and proof checks")
+        precondition(client.connectionID == nil)
+        client.connect(peer: "a", workspace: workspace)
+        let originalConnection = client.connectionID
+        client.connect(peer: "a", workspace: workspace)
+        precondition(originalConnection != nil && client.connectionID == originalConnection)
+        client.disconnect()
+        client.connect(peer: "a", workspace: workspace)
+        precondition(client.connectionID != originalConnection)
+        client.send = { message in
+            precondition(message["operation"] as? String == "usage")
+            client.receive(peer: "a", id: message["id"] as! String, proof: signature)
+        }
+        let usage = try await client.usage()
+        precondition(usage == "Usage for 2026-12")
+        for status in [401, 403, 503] {
+            Transport.usageStatus = status
+            do {
+                _ = try await client.usage()
+                fatalError("usage should fail on HTTP \(status)")
+            } catch let error as PublisherFailure {
+                precondition(error.authorizationDenied == (status != 503))
+            }
+        }
+
+        // Stale local revision recovers automatically from a 409 carrying current_revision,
+        // while an explicit mismatched revision fails cleanly.
+        client.send = { message in
+            client.receive(peer: "a", id: message["id"] as! String, proof: signature)
+        }
+        Transport.revisions = []
+        Transport.serverRevision = 5
+        let recovered = try await client.publish(key: "drifted", source: "export default {}")
+        precondition(recovered.revision == 6 && Transport.revisions == [0, 5])
+        do {
+            _ = try await client.publish(key: "drifted", source: "export default {}", revision: 2)
+            fatalError("explicit revision conflict should fail")
+        } catch let err as PublisherFailure {
+            precondition(err.message.contains("6"))
+        }
+        let hinted = try await client.publish(key: "hinted", source: "export default {}", cachedRevision: 6)
+        precondition(hinted.revision == 7)
+        print("phone publisher passed session, revision, 409 recovery and authorization checks")
     }
 }

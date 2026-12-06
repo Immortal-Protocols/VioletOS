@@ -49,9 +49,27 @@ final class CompanionAccounts: ObservableObject {
 struct CompanionSettingsView: View {
     @EnvironmentObject private var model: AgentModel
     @ObservedObject var accounts = CompanionAccounts.shared
+    @State private var showLocalModels = false
 
     var body: some View {
         Form {
+            Section("Local Models") {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(model.localModelsSummary.shortLabel)
+                            .monospacedDigit()
+                        if let names = model.localModelsSummary.runningNamesSummary {
+                            Text(names)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                    }
+                    Spacer()
+                    Button("Manage Local Models…") { showLocalModels = true }
+                }
+            }
             PublisherSettings()
             Section("GitHub") {
                 GitHubSetupButton()
@@ -60,6 +78,11 @@ struct CompanionSettingsView: View {
         }
         .formStyle(.grouped)
         .frame(minWidth: 520, minHeight: 520)
+        .sheet(isPresented: $showLocalModels) {
+            AgentModalPanel(title: "Local models", width: 560) {
+                AgentModelDetailsView(model: model)
+            }
+        }
         .task {
             await accounts.refreshGitHub()
         }

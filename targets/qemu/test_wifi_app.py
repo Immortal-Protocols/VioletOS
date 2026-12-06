@@ -20,8 +20,11 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT / "targets/qemu"))
 import home_grid
-# This suite boots the 32-bit (AArch32) image: build/sel4/qemu, make qemu32-image.
-os.environ["VIOLET_ARCH"] = "aarch32"
+# Keep the make test-wifi-app default. The handset port also exercises the 64-bit image.
+ARCH = sys.argv[2] if sys.argv[1:2] == ["--arch"] else "aarch32"
+FILES = {"aarch32": ("zImage", "handoff.dtb", "entry.bin", "initfs.cpio"),
+         "aarch64": ("qemu64.bin", "qemu64.json", "initfs.cpio")}
+os.environ["VIOLET_ARCH"] = ARCH
 import run
 
 SCRIPT = r'''#!/usr/bin/env python3
@@ -68,10 +71,10 @@ def pixel(x, y):
 def count(pattern):
     return len(re.findall(pattern, everything()))
 
-# The keyboard's layout (apps/open/settings/src/keyboard.rs).
-UNIT, GAP, ROW_Y, KEY_H = 63.0, 8.0, [1072, 1192, 1312, 1432], 104
+# Centers in the shared Faceplate keyboard, in framebuffer pixels.
+UNIT, GAP, ROW_Y, KEY_H = 64.0, 8.0, [1160, 1264, 1368, 1472], 88
 def rows(page):
-    bottom = lambda mode: [(mode, 2.0), ("SPACE", 6.0), (".", 1.5)]
+    bottom = lambda mode: [(mode, 2.125), ("SPACE", 6.0), ("GO", 2.75)]
     punct = lambda mode: [(mode, 1.5)] + [(c, 1.0) for c in ".,?!'"] + [("BACK", 1.5)]
     chars = lambda s: [(c, 1.0) for c in s]
     if page == "letters":
@@ -97,7 +100,7 @@ def type_text(s):
     if page != "letters":
         tap(*key_center(page, "LETTERS"))
 
-ROW = lambda i: 440 + i * 128 + 58  # the middle of a network's row
+ROW = lambda i: 552 + i * 112 + 56  # the middle of a network's row
 CONNECT = (360, 535)
 
 until("Open Runtime ready", lambda: "[open] ready" in everything(), 60)
@@ -106,7 +109,7 @@ until("Home", lambda: "home: ready" in everything(), 60)
 open_icon("settings")
 until("Settings starts", lambda: "wifi: ready" in everything(), 60)
 time.sleep(1)
-tap(360, 240 + 50)  # Settings' Wi-Fi row
+settings_open("Wi-Fi")
 until("scan finds the three networks", lambda: "wifi: found 3 networks" in everything(), 30)
 time.sleep(.5)
 
@@ -147,8 +150,8 @@ if STAGE == "after":
     if "wifi: ready, 2 saved networks" not in everything():
         fail("a handshake timeout lost a saved network")
     # The saved personal network is absent on this boot; Settings appends it
-    # after the two visible networks. Editing it must not submit a join.
-    tap(360, ROW(2))
+    # below the Saved networks heading. Editing it must not submit a join.
+    tap(360, ROW(2) + 48)
     tap(360, 1130)
     type_text("offlineedit")
     tap(*CONNECT)
@@ -173,6 +176,13 @@ type_text("violet-home")
 tap(*CONNECT)
 until("VIOLET HOME joins", lambda: count(r"wifi: joined\b") >= 1, 20)
 print("wifi: joined VIOLET HOME with its password", file=sys.stderr)
+if os.environ.get("FACEPLATE_CAPTURES"):
+    # The protected status strip displays radio activity when the station is linked.
+    until("Wi-Fi appears at the top right", lambda: any(pixel(x,y) != 0xffdddddb
+          for x in range(594,625) for y in range(17,47)), 12)
+    time.sleep(.5)
+    path = os.path.join(os.environ["FACEPLATE_CAPTURES"], "settings-wifi-connected.bgra")
+    with open(path,"wb") as f: f.write(bytes(screen[:]))
 time.sleep(1)
 tap(360, ROW(2))  # Connected details, then edit the next connection's password.
 tap(360, 1130)
@@ -188,16 +198,19 @@ time.sleep(1.5)  # the runtime writes /data back on its next pass
 
 with TemporaryDirectory() as tmp:
     viewer = Path(tmp) / "input.py"
-    original = run.ROOT / "build/sel4/qemu"
+    original = run.IMAGES[ARCH]
     if not (original / "initfs.cpio").exists():
-        raise SystemExit("Build the 32-bit QEMU image first (make qemu32-image).")
+        raise SystemExit(f"Build the {ARCH} QEMU image first.")
     viewer.write_text(home_grid.viewer(SCRIPT, (original / "initfs.cpio").read_bytes()))
     viewer.chmod(0o755)
     image = Path(tmp) / "image"
     image.mkdir()
-    for name in ("zImage", "handoff.dtb", "entry.bin", "initfs.cpio"):
+    for name in FILES[ARCH]:
         (image / name).symlink_to(original / name)
-    run.IMAGE = image
+    if ARCH == "aarch32":
+        run.IMAGE = image
+    else:
+        run.IMAGES[ARCH] = image
     for stage in ("first", "second", "weak", "after"):
         os.environ.pop("VIOLET_NETWORKS", None)
         if stage == "after":

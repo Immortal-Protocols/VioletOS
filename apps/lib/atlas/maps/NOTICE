@@ -1,0 +1,21 @@
+Offline map data of Maps and Compass
+
+Map data © OpenStreetMap contributors. Open Database License 1.0.
+https://www.openstreetmap.org/copyright
+https://opendatacommons.org/licenses/odbl/1-0/
+
+berlin.vmap: Berlin, its centre (13.385–13.425° E, 52.505–52.535° N)
+Taken from Lastbook's offline map set for the region DE-BE (Berlin), which
+Lastbook builds from Geofabrik's OpenStreetMap extract of Berlin
+(download.geofabrik.de/europe/germany/berlin, 30 November 2026), © OpenStreetMap
+contributors, ODbL 1.0. Faceplate's os/data/map.json (design commit f0176a7,
+made by its tools/map/lastbook.py) chose and simplified the shapes and points;
+tools/lastbook_map.py stores them as geographically indexed blocks with
+Lastbook's delta-encoded coordinates. The adapted map database is available
+under the same license.
+
+kronberg.vmap: Kronberg im Taunus
+Faceplate's earlier os/data/map.json provides the simplified OpenStreetMap
+extract. Kronberg.vmap stores its geometry and places as geographically indexed
+blocks with Lastbook's delta-encoded coordinates. The adapted map database is
+available under the same license.

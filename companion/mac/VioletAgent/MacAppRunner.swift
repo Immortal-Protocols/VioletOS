@@ -313,14 +313,33 @@ final class MacAppRunner: ObservableObject {
                              "-p", profile, executable] + arguments
     }
 
+    private func resolvedBackendURL(for name: String, appDir: URL) -> String? {
+        let localFile = appDir.appendingPathComponent("backend_url.txt")
+        if let raw = try? String(contentsOf: localFile, encoding: .utf8) {
+            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if clean.hasPrefix("https://") { return clean.hasSuffix("/") ? String(clean.dropLast()) : clean }
+        }
+        return ChariotApps.backendURL(for: name, workspace: workspace)
+    }
+
     private func prepareExecutable(for source: AppSourceKind, appTitle: String, progress: @escaping (String) -> Void) throws -> URL {
         switch source {
-        case .python(_, let script, _):
+        case .python(let name, let script, _):
             guard FileManager.default.fileExists(atPath: script.path) else {
                 throw RunnerError.sessionFailed("Python script missing at \(script.path)")
             }
             guard findPython() != nil else {
                 throw RunnerError.missingToolchain("Python 3 is not installed on this Mac.")
+            }
+            if let text = try? String(contentsOf: script, encoding: .utf8),
+               text.contains("@VIOLET_APP_BASE_URL@"),
+               let backendURL = resolvedBackendURL(for: name, appDir: script.deletingLastPathComponent()) {
+                let stagedDir = support.appendingPathComponent("host-apps/python", isDirectory: true)
+                try FileManager.default.createDirectory(at: stagedDir, withIntermediateDirectories: true)
+                let staged = stagedDir.appendingPathComponent("\(name).py")
+                try text.replacingOccurrences(of: "@VIOLET_APP_BASE_URL@", with: backendURL)
+                    .write(to: staged, atomically: true, encoding: .utf8)
+                return staged
             }
             return script
 
@@ -331,6 +350,9 @@ final class MacAppRunner: ObservableObject {
             let releaseDir = targetDir.appendingPathComponent("release")
             let binary = releaseDir.appendingPathComponent(name)
             let dylib = releaseDir.appendingPathComponent("libviolet_host_shim.dylib")
+            let urlStamp = releaseDir.appendingPathComponent("\(name).backend-url")
+            let backendURL = isOpen ? nil : resolvedBackendURL(for: name, appDir: pkgDir)
+            let previousURL = (try? String(contentsOf: urlStamp, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
 
             let fm = FileManager.default
             try fm.createDirectory(at: targetDir, withIntermediateDirectories: true)
@@ -339,7 +361,8 @@ final class MacAppRunner: ObservableObject {
             let srcMtime = max(newestMtime(in: pkgDir), newestMtime(in: violetLib))
             if let binDate = (try? binary.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
                fm.fileExists(atPath: dylib.path),
-               binDate >= srcMtime {
+               binDate >= srcMtime,
+               (backendURL ?? "") == (previousURL ?? "") {
                 return binary
             }
 
@@ -371,6 +394,9 @@ final class MacAppRunner: ObservableObject {
                 env["CARGO_HOME"] = wsCargoHome.path
             }
             env["VIOLET_MAC_HOST"] = "1"
+            if let backendURL {
+                env["VIOLET_APP_BASE_URL"] = backendURL
+            }
             let extraFlags = "-C link-arg=-Wl,-rpath,@executable_path"
             if let prev = env["RUSTFLAGS"], !prev.isEmpty {
                 env["RUSTFLAGS"] = "\(prev) \(extraFlags)"
@@ -392,6 +418,7 @@ final class MacAppRunner: ObservableObject {
                 let tail = text.split(separator: "\n").suffix(12).joined(separator: "\n")
                 throw RunnerError.buildFailed(tail.isEmpty ? "cargo build failed (\(p.terminationStatus))" : tail)
             }
+            try? (backendURL ?? "").write(to: urlStamp, atomically: true, encoding: .utf8)
             return binary
         }
     }

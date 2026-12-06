@@ -127,6 +127,11 @@ pub struct Canvas {
     pub h: usize,
     pub px: Pixels,
     clip: Rect,
+    /// How far what is drawn now stands from where its layout puts it, in whole device pixels
+    /// down (a list scrolled by a whole number of device pixels, a sheet on its way): text is
+    /// set where it would be set at rest and moved by exactly this, so it keeps its distance
+    /// to its box however far the list has moved (`shifted`).
+    shift_y: i32,
 }
 
 fn coverage(d: f32) -> f32 {
@@ -146,7 +151,7 @@ impl Canvas {
     pub fn new(w: usize, h: usize) -> Canvas {
         let mut v = vec![rgb(0, 0, 0); w * h];
         let ptr = v.as_mut_ptr();
-        Canvas { w, h, px: Pixels { ptr, len: w * h, _owned: Some(v) }, clip: Rect::new(0, 0, w as i32, h as i32) }
+        Canvas { w, h, px: Pixels { ptr, len: w * h, _owned: Some(v) }, clip: Rect::new(0, 0, w as i32, h as i32), shift_y: 0 }
     }
 
     /// A canvas drawing straight into `w * h` pixels at `ptr`.
@@ -154,7 +159,40 @@ impl Canvas {
     /// # Safety
     /// The memory must stay mapped and writable for the canvas's lifetime.
     pub unsafe fn from_raw(ptr: *mut Color, w: usize, h: usize) -> Canvas {
-        Canvas { w, h, px: Pixels { ptr, len: w * h, _owned: None }, clip: Rect::new(0, 0, w as i32, h as i32) }
+        Canvas { w, h, px: Pixels { ptr, len: w * h, _owned: None }, clip: Rect::new(0, 0, w as i32, h as i32), shift_y: 0 }
+    }
+
+    /// The whole device pixels what is drawn now stands below its layout (see `shifted`).
+    pub fn shift_y(&self) -> i32 {
+        self.shift_y
+    }
+
+    /// Draw with what follows standing `dy` whole device pixels below (or, negative, above)
+    /// where its layout puts it: a list scrolled by a snapped offset (`faceplate::snap`), a
+    /// sheet or a panel on its way. Boxes and dots drawn at the moved place move by exactly
+    /// `dy` already; text, whose lines are set on whole logical pixels as the browser sets them,
+    /// is set where it stands at rest and moved by `dy`, so nothing shimmers or steps against
+    /// its box as it moves (diag-look: text stepped 2 device px against boxes that moved 1).
+    /// Shifts nest.
+    pub fn shifted<R>(&mut self, dy: i32, draw: impl FnOnce(&mut Canvas) -> R) -> R {
+        let was = self.shift_y;
+        self.shift_y += dy;
+        let out = draw(self);
+        self.shift_y = was;
+        out
+    }
+
+    /// `shifted` for drawing that a closure cannot hold: the shift is set to `dy` more than it
+    /// is, and what it was is returned, to be given back with `set_shift_y` when done.
+    pub fn shift_by(&mut self, dy: i32) -> i32 {
+        let was = self.shift_y;
+        self.shift_y += dy;
+        was
+    }
+
+    /// Give back the shift `shift_by` returned.
+    pub fn set_shift_y(&mut self, shift: i32) {
+        self.shift_y = shift;
     }
 
     pub(crate) fn pixels_ptr(&self) -> *const Color {

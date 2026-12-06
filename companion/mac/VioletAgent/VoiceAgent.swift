@@ -12,6 +12,7 @@ private final class SpeechDaemon {
     private var socket: URL?
     private var lifetime: Pipe?
     private var observer: NSObjectProtocol?
+    var isRunning: Bool { process?.isRunning == true }
 
     func endpoint(repo: URL, python: URL) throws -> URL {
         if process?.isRunning == true, let socket { return socket }
@@ -65,6 +66,15 @@ final class VoiceAgent: VoiceBackend {
     var onBuildUpdate: (Int, String) -> Void = { _, _ in }
     var onBuildCancel: (Int) -> Void = { _ in }
     var onFailed: (String) -> Void = { _ in }
+    var onStateChange: () -> Void = {}
+
+    static var speechDaemonRunning: Bool { SpeechDaemon.shared.isRunning }
+    var isRunning: Bool { process?.isRunning == true }
+    var configuredTTSRepo: String { ProcessInfo.processInfo.environment["VIOLET_TTS"] ?? LocalModelInventory.defaultTTSRepo }
+    private(set) var activeVoice: String?
+    private(set) var loadSeconds: [String: Double] = [:]
+    private(set) var startupDetail: String?
+    private(set) var hearingSpeech = false
 
     private var process: Process?
     private var input: FileHandle?
@@ -145,6 +155,8 @@ final class VoiceAgent: VoiceBackend {
         p.terminationHandler = { [weak self] proc in
             DispatchQueue.main.async {
                 self?.ready = false
+                self?.hearingSpeech = false
+                self?.onStateChange()
                 self?.onFailed("Voice server stopped (status \(proc.terminationStatus)); see voice.log")
             }
         }
@@ -154,6 +166,11 @@ final class VoiceAgent: VoiceBackend {
         }
         process = p
         input = inPipe.fileHandleForWriting
+        activeVoice = voice ?? "zoey"
+        loadSeconds = [:]
+        startupDetail = "Starting the local voice runtime"
+        hearingSpeech = false
+        onStateChange()
         return true
     }
 
@@ -233,7 +250,49 @@ final class VoiceAgent: VoiceBackend {
         switch e["ev"] as? String {
         case "bus":
             guard let m = e["msg"] as? [String: Any] else { return }
-            if m["kind"] as? String == "ready" { ready = true }
+            switch m["kind"] as? String {
+            case "ready":
+                ready = true
+                startupDetail = nil
+                hearingSpeech = false
+                if let loads = m["load_s"] as? [String: Any] {
+                    var parsed: [String: Double] = [:]
+                    for (k, v) in loads {
+                        if let d = v as? Double { parsed[k] = d }
+                        else if let n = v as? NSNumber { parsed[k] = n.doubleValue }
+                    }
+                    loadSeconds = parsed
+                }
+                onStateChange()
+            case "status":
+                if m["state"] as? String == "loading", let detail = m["detail"] as? String {
+                    startupDetail = detail
+                    onStateChange()
+                }
+            case "voice":
+                if let voice = m["voice"] as? String, !voice.isEmpty {
+                    activeVoice = voice
+                    onStateChange()
+                }
+            case "speech_start":
+                if !hearingSpeech {
+                    hearingSpeech = true
+                    onStateChange()
+                }
+            case "partial":
+                let hasText = !(m["text"] as? String ?? "").isEmpty
+                if hasText != hearingSpeech {
+                    hearingSpeech = hasText
+                    onStateChange()
+                }
+            case "turn_end", "user_turn", "barge":
+                if hearingSpeech {
+                    hearingSpeech = false
+                    onStateChange()
+                }
+            default:
+                break
+            }
             onBus(m)
         case "control":
             if let m = e["msg"] as? [String: Any] { onControl(m) }
@@ -253,6 +312,9 @@ final class VoiceAgent: VoiceBackend {
     func terminate() {
         if process?.isRunning == true { process?.terminate() }
         input = nil
+        ready = false
+        hearingSpeech = false
+        onStateChange()
     }
 
     deinit { terminate() }

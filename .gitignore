@@ -1,4 +1,5 @@
 /build/
+/apps/target/
 __pycache__/
 
 # Real Shield traces from a phone stay on the computer that collected them (docs/shield-data.md).

@@ -204,7 +204,58 @@ The Moto G Pure runs it too: `make moto64` builds a boot image whose header asks
 
 ### Moto G Play 2024
 
-The supported model is the **XT2413-2** (board **fogona**, RETUS). The daily image plays Music through the built-in speakers while connected to Wi-Fi. Get the [factory ZIP or cached firmware](targets/moto-g-play-2024/README.md#factory-zip-and-extracted-firmware) for touch, WLAN, audio DSP and speaker calibration. VioletOS boots from slot B with Android on slot A and uses a dedicated 500 MiB UFS logical partition. A VioletOS-only first install uses that partition and physical `userdata` together to provide 10 GB for installed apps and approximately 45.5 GB for encrypted files on the tested 64 GB model. See the [large-storage install procedure](targets/moto-g-play-2024/README.md#violetos-only-first-install-on-a-64-gb-g-play). See the [build instructions](targets/moto-g-play-2024/README.md) and the [migration procedure for existing files and saved Wi-Fi](targets/moto-g-play-2024/storage-migration.md).
+The supported model is the **XT2413-2** (board **fogona**, RETUS). The daily image plays Music through the built-in speakers while connected to Wi-Fi. Get the [factory ZIP or cached firmware](targets/moto-g-play-2024/README.md#factory-zip-and-extracted-firmware) for touch, WLAN, audio DSP and speaker calibration. VioletOS uses a dedicated 500 MiB UFS logical partition. In a dual-boot install, VioletOS boots from slot B and Android boots from slot A. A VioletOS-only first install uses that partition and physical `userdata` together to provide 10 GB for installed apps and approximately 45.5 GB for encrypted files on the tested 64 GB model. See the [large-storage install procedure](targets/moto-g-play-2024/README.md#violetos-only-first-install-on-a-64-gb-g-play). See the [build instructions](targets/moto-g-play-2024/README.md) and the [migration procedure for existing files and saved Wi-Fi](targets/moto-g-play-2024/storage-migration.md).
+
+#### Build and flash with `violet-moto`
+
+Run the CLI from the repository root with Python 3.11 or newer and Android Platform-Tools on your PATH. Prepare the [build dependencies and factory firmware](targets/moto-g-play-2024/README.md#reproduce-the-image). For a first install, follow the [board storage guide](targets/moto-g-play-2024/README.md#storage) to set up `violetdata`. If you plan to provision a Chariot key, install `libusb` and build the USB helper.
+
+```sh
+mkdir -p build/sel4/fogona
+cc -O2 targets/moto-g-play-2024/fogona_host.c $(pkg-config --cflags --libs libusb-1.0) -o build/sel4/fogona/fogona-host
+```
+
+Connect one unlocked XT2413-2 RETUS in bootloader Fastboot. Use the following command for a handset dedicated to VioletOS.
+
+```sh
+./violet-moto flash --apply
+```
+
+**The default replaces Android's boot image on active slot A.** To keep Android on A, use `--slot b` on a phone with a working slot B bootloader. Use `./violet-moto trial` to test the image in RAM before installing on B. Run `./violet-moto flash` to preview the operation.
+
+To update VioletOS on an active slot B that Fastboot marks successful, run `./violet-moto flash --apply --slot b`. This updates B in place and leaves slot A and `violetdata` intact.
+
+The CLI builds or reuses one validated `build/sel4/fogona/boot.img` in the ignored `build/` directory. A different Git commit or tracked edit triggers a rebuild. Use `--rebuild` to force a fresh build or `--image PATH` to flash a specific image.
+
+Choose a provisioning mode from the Chariot menu.
+
+| Choice | What it does |
+| --- | --- |
+| **p** or Return | Paste the station token at a hidden prompt. The CLI creates a test shipment ticket using your Google Cloud login. |
+| **g** | Fetch the station token from Google Cloud Secret Manager and create the test shipment ticket automatically. |
+| **s** | Skip provisioning or keep the existing Chariot key. |
+
+Use `--paste-token`, `--gcloud`, or `--skip-provision` to select a mode directly. For the test-ticket workflow, sign in with `gcloud auth login` and use an account with access to the Chariot fulfillment signing key in `chariot-500921`. The Google Cloud option also needs access to the station token. Fulfillment stations with a signed ticket can use `--shipment-ticket`.
+
+After the phone reboots, the CLI waits for VioletOS USB and writes the issued key. To provision an already-running phone or retry just the key, run `./violet-moto provision`. Once the handset acknowledges it, link the phone in [Settings → Chariot](companion/mac/README.md#metered-chariot-publishing) on the Mac.
+
+#### Reset a Moto G Play for testing
+
+For a clean test install on a dedicated 64 GB XT2413-2 RETUS, start in bootloader Fastboot with slot A active and the 500 MiB `violetdata` partition already set up. Install `libusb` and `pkg-config` for the temporary USB helper. Run `./violet-moto reset` for a read-only storage check. It boots a temporary image from RAM and returns the phone to bootloader Fastboot. The following command **removes access to existing VioletOS data**, initializes fresh storage, and reinstalls on A.
+
+```sh
+./violet-moto reset --apply
+```
+
+Keep the phone plugged in. The RAM image writes and reads back about 2 MiB of storage metadata, including the [large-volume marker](targets/moto-g-play-2024/README.md#violetos-only-first-install-on-a-64-gb-g-play). Old payload blocks can remain on disk until reused. A pending Android update or recovery request stops the format before it begins.
+
+After `Quick format verified.`, the phone briefly returns to bootloader Fastboot. The CLI then flashes slot A and reboots. Verify that VioletOS reaches Home. The fresh install starts without the previous apps, Chariot key, or Agent pairing.
+
+If the format was verified and the CLI stopped **before the slot A flash**, leave the phone in bootloader Fastboot. To finish the install using the image from that reset and keep the phone unprovisioned, run:
+
+```sh
+./violet-moto flash --apply --image build/sel4/fogona/boot.img --skip-provision
+```
 
 ### Moto G Pure
 

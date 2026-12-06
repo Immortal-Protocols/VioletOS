@@ -67,7 +67,24 @@ struct State {
     /// The prompt Display was asked to show (pid, capability bit).
     asked: Option<(u32, u32)>,
     /// What the last SYNC said, to send another when it changes.
-    told: [u32; 7],
+    told: [u32; 10],
+    /// The island's answer (os/agent.js `e`): set when the agent begins to speak, gone 2.6 s
+    /// after it has fallen silent.
+    answered: bool,
+    spoke: bool,
+    hush_at: u64,
+    /// `fp.edgeRows` is three (None: not read yet).
+    pub(super) edge_rows: Option<bool>,
+    /// The agent's liquid at the top edge over the front camera (round 34's `agentDrop`: top),
+    /// or beside the power key: read once, and again whenever it is set.
+    pub(super) drop_top: Option<bool>,
+    /// Cached `time.city` index (`0..20`, default 0 = San Francisco) and `time.24h` (default false = 12-hour).
+    pub(super) time_city: Option<usize>,
+    pub(super) time_24h: Option<bool>,
+    battery_checked: Option<u64>,
+    battery_present: bool,
+    /// Its charge, percent (the band's battery pill prints it: bars.js `.bat`).
+    battery_percent: u32,
     synced_ns: u64,
     /// The screen is off (power.rs): Display locks.
     asleep: bool,
@@ -89,7 +106,17 @@ fn st() -> &'static mut State {
             front: 0,
             front_owner: String::new(),
             asked: None,
-            told: [u32::MAX; 7],
+            told: [u32::MAX; 10],
+            answered: false,
+            spoke: false,
+            hush_at: 0,
+            edge_rows: None,
+            drop_top: None,
+            time_city: None,
+            time_24h: None,
+            battery_checked: None,
+            battery_present: false,
+            battery_percent: 0,
             synced_ns: 0,
             asleep: false,
             usb: false,
@@ -168,6 +195,26 @@ pub fn set_voice(active: bool, muted: bool, out_level: u8, in_level: u8, now: u6
 }
 
 /// Mirror `agent.cmd` writes from Home's bottom mic button into the top voice glow immediately.
+/// `fp.edgeRows` was set: the agent's edge in three rows, or two.
+pub fn edge_rows_set(three: bool) {
+    st().edge_rows = Some(three);
+}
+
+/// `fp.agentDrop` was set: the agent's liquid at the top edge, or beside the power key.
+pub fn drop_top_set(top: bool) {
+    st().drop_top = Some(top);
+}
+
+/// `time.city` was set: city index `0..20` for status-bar local time.
+pub fn time_city_set(city: usize) {
+    st().time_city = Some(city);
+}
+
+/// `time.24h` was set: true for 24-hour clock, false for 12-hour clock (default).
+pub fn time_24h_set(hour_24: bool) {
+    st().time_24h = Some(hour_24);
+}
+
 pub fn on_voice_cmd(cmd: &str, now: u64) {
     let verb = cmd.split_once(':').map_or(cmd, |(_, v)| v);
     let s = st();
@@ -206,6 +253,14 @@ fn demo_wave(ms: u64, period: u64) -> f32 {
     let p = (ms % period) as f32 / (period as f32);
     let tri = if p < 0.5 { p * 2.0 } else { (1.0 - p) * 2.0 };
     tri * tri * (3.0 - 2.0 * tri)
+}
+
+/// The band's status word (system/compositor/status_band.rs `paint_over`): bit 31 valid, bits
+/// 0..16 the minute of the day, 16 Wi-Fi linked, 17 a battery, 18..25 its charge in percent (the
+/// battery pill prints it: bars.js `.bat`; Display draws it again whenever the word changes).
+fn band_status(minute: u32, wifi: bool, battery: bool, percent: u32) -> u32 {
+    let charge = if battery { percent.min(100) << 18 } else { 0 };
+    (1 << 31) | (minute & 0xffff) | (wifi as u32) << 16 | (battery as u32) << 17 | charge
 }
 
 /// Pack `(VOICE_* flags, out_u8, in_u8)` for `SCREEN_SYNC` request `tail[4..7]`.
@@ -376,7 +431,28 @@ impl Runtime {
         let key = sysui::band_key(Mode::App, app.and_then(|f| self.apps[f].as_ref()).map_or(0, |a| a.pid), title.as_bytes(), flags);
         let (v_flags, v_out, v_in) = voice_pack(now);
         let voice_word = (v_flags as u32) | ((v_out as u32) << 8) | ((v_in as u32) << 16);
-        let told = [key[0], key[1], key[2], key[3], counts, flags, voice_word];
+        if st().battery_checked.is_none_or(|t| now.saturating_sub(t) >= 30_000_000_000) {
+            let battery = super::request(GET, POWER, 0);
+            st().battery_checked = Some(now);
+            st().battery_present = battery.op == OK && battery.value <= 100;
+            st().battery_percent = if st().battery_present { battery.value } else { 0 };
+        }
+        if st().time_city.is_none() {
+            st().time_city = Some(self.setting("time.city").and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+        }
+        if st().time_24h.is_none() {
+            st().time_24h = Some(self.setting("time.24h").is_some_and(|v| matches!(v.trim(), "1" | "on" | "true")));
+        }
+        let utc_secs = (super::timesync::wall_ns(now) / 1_000_000_000) as i64;
+        let minute = super::tz::band_minute(utc_secs, st().time_city.unwrap_or(0), st().time_24h.unwrap_or(false));
+        let status = band_status(minute, self.wifi.linked(), st().battery_present, st().battery_percent);
+        let island = self.island_word(now, v_flags & VOICE_ACTIVE != 0);
+        if st().drop_top.is_none() {
+            st().drop_top = Some(self.setting("fp.agentDrop").is_some_and(|v| v.trim() == "top"));
+        }
+        // tail[7]: bit 0, the agent's liquid at the top edge (round 34)
+        let drop = st().drop_top == Some(true);
+        let told = [key[0], key[1], key[2], key[3], counts, flags, voice_word, status, island, drop as u32];
         let sync_period = if v_flags & VOICE_ACTIVE != 0 {
             if cfg!(any(moto_board, fogona_board)) { 80_000_000 } else { 40_000_000 }
         } else {
@@ -397,12 +473,15 @@ impl Runtime {
             let mut m = Message::new(EXECUTE, SCREEN_SYNC, flags);
             m.arg = counts;
             put_title(&mut m, &title);
+            m.data[24..28].copy_from_slice(&status.to_le_bytes());
+            // the island (round 22): its tone, then its version, the phase, answered
+            m.data[28..32].copy_from_slice(&island.to_be_bytes());
             // The app in front, which a pairing prompt is shown over (Display's rule).
             m.tail[..4].copy_from_slice(&st().front.to_le_bytes());
             m.tail[4] = v_flags;
             m.tail[5] = v_out;
             m.tail[6] = v_in;
-            m.tail[7] = 0;
+            m.tail[7] = drop as u8;
             let r = call(m);
             if r.op == OK {
                 self.ui_events(r.arg, u32::from_le_bytes([r.data[0], r.data[1], r.data[2], r.data[3]]), now);
@@ -486,13 +565,16 @@ impl Runtime {
             self.open_data();
         }
         if events & EV_HOME != 0 && self.focused && !covers() {
-            // The band held for a second: the app list (device.rs `touch`
-            // does the same for a press just below it).
-            if let Some(i) = self.foreground {
-                self.lifecycle(i, super::abi::LIFECYCLE_FOCUS_LOST);
+            // The band held for a second: Home (device.rs `touch` does the
+            // same for a press just below it), the app closing into its tile
+            // on the closing movement, as os/shell.js's band hold calls close().
+            if !self.close_to_home() {
+                if let Some(i) = self.foreground {
+                    self.lifecycle(i, super::abi::LIFECYCLE_FOCUS_LOST);
+                }
+                self.set_foreground(None);
+                self.show_home();
             }
-            self.set_foreground(None);
-            self.show_home();
         }
         if (events & (EV_VOICE_LEFT | EV_VOICE_RIGHT) != 0) && self.focused && !covers() {
             // Pixel V10 AgentStatusControls:
@@ -502,11 +584,83 @@ impl Runtime {
             let left = events & EV_VOICE_LEFT != 0;
             self.dispatch_voice_action(now, if left { VoiceAction::ToggleStop } else { VoiceAction::ToggleMute }, "trusted ui");
         }
+        if events & (EV_AGENT_OPEN | EV_AGENT_AWAY) != 0 {
+            self.agent_pull(events, now);
+        }
+    }
+
+    /// The top strip pulled down (EV_AGENT_OPEN) or pushed up (EV_AGENT_AWAY) while the agent
+    /// is there (Faceplate 0.22: "the island is a sign, not the only handle").
+    fn agent_pull(&mut self, events: u32, now: u64) {
+        if !self.focused || covers() || !st().voice.active {
+            return;
+        }
+        if events & EV_AGENT_AWAY != 0 {
+            self.dispatch_voice_action(now, VoiceAction::ToggleStop, "top strip");
+        } else if events & EV_AGENT_OPEN != 0 {
+            let path = "/apps/agent";
+            if let Some(n) = (0..self.apps.len()).find(|&n| self.started_from(n, path)) {
+                if self.foreground != Some(n) {
+                    self.set_foreground(Some(n));
+                    self.refresh(n);
+                    self.lifecycle(n, super::abi::LIFECYCLE_FOCUS_GAINED);
+                }
+            } else if let Ok(n) = self.launch(path, &[], None) {
+                self.set_foreground(Some(n));
+            }
+            crate::log!("top strip: the agent's screen");
+        }
     }
 
     /// Start or end the live Agent voice call (used by Power double-press).
     pub fn toggle_agent_voice_call(&mut self, now: u64) -> &'static str {
         self.dispatch_voice_action(now, VoiceAction::ToggleStop, "power double")
+    }
+
+    /// The island in Display's band (Faceplate 0.22): its tone r, g, b and a byte of its
+    /// version (bits 3-5: 1 word, 2 tab, 3 hidden, 4 line; 0 none), whether the agent has
+    /// answered (bit 2) and its phase (bits 0-1: listening, thinking, speaking). The agent's
+    /// app says the version and the tone (`agent.isle`: "word|rrggbb|thinking", empty when its
+    /// form has no island) and its phase (`agent.ui`).
+    fn island_word(&mut self, now: u64, active: bool) -> u32 {
+        let isle = self.ephemeral_settings.get("agent.isle").cloned().unwrap_or_default();
+        let mut parts = isle.split('|');
+        let style: u32 = match parts.next().unwrap_or("") {
+            "word" => 1,
+            "tab" => 2,
+            "hidden" => 3,
+            "line" => 4,
+            _ => 0,
+        };
+        let tone = parts.next().and_then(|t| u32::from_str_radix(t, 16).ok()).unwrap_or(0x0000_0000) & 0x00ff_ffff; // (until the agent has said its page's colour the liquid pours black, never a light grey)
+        let thinking = parts.next() == Some("1");
+        let edged = parts.next() == Some("edge");
+        let speaking = self.ephemeral_settings.get("agent.ui").is_some_and(|u| u.split('|').nth(1) == Some("speaking"));
+        let s = st();
+        if !active {
+            s.answered = false;
+            s.spoke = false;
+        } else if speaking {
+            s.answered = true;
+            s.spoke = true;
+            s.hush_at = 0;
+        } else if s.spoke {
+            s.spoke = false;
+            s.hush_at = now + 2_600_000_000;
+        } else if s.hush_at != 0 && now >= s.hush_at {
+            s.answered = false;
+            s.hush_at = 0;
+        }
+        let phase: u32 = if speaking { 2 } else if thinking { 1 } else { 0 };
+        // the edge in three rows (round 27's `edgeRows`, a look setting kept in /data/settings):
+        // read once, and again whenever it is set (device.rs "set")
+        if s.edge_rows.is_none() {
+            // round 32: two rows in use; the ramp of three only when chosen ("three" is round 31's
+            // word for it)
+            s.edge_rows = Some(self.setting("fp.edgeRows").is_some_and(|v| matches!(v.trim(), "ramp" | "three")));
+        }
+        let three = s.edge_rows == Some(true);
+        tone << 8 | (three as u32) << 7 | (edged as u32) << 6 | style << 3 | (s.answered as u32) << 2 | phase
     }
 
     fn dispatch_voice_action(&mut self, now: u64, action: VoiceAction, source: &str) -> &'static str {
@@ -567,6 +721,8 @@ impl Runtime {
             // in progress, and no synthetic touch follows.
             self.frames.bench = None;
             self.shell.forget_finger();
+            // a finger holding the agent's screen from the bottom edge: it goes back to 1
+            self.lip_cancel();
             if let Some(f) = self.foreground.filter(|_| self.focused) {
                 self.lifecycle(f, super::abi::LIFECYCLE_FOCUS_LOST);
             }

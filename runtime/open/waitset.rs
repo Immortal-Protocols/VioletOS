@@ -106,7 +106,7 @@ impl WaitSet {
         let mut out = self.always.clone();
         if !self.touched.is_empty() {
             let mut t = core::mem::take(&mut self.touched);
-            t.sort_unstable();
+            super::sort::small(&mut t);
             t.dedup();
             // Taken off once looked at; a thread still waiting is filed again (`refile`).
             self.filed.retain(|&(k, who)| {
@@ -123,7 +123,7 @@ impl WaitSet {
             }
             d > now
         });
-        out.sort_unstable();
+        super::sort::small(&mut out);
         out.dedup();
         Due::Some(out)
     }

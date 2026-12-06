@@ -147,6 +147,7 @@ static struct device_page fg_low_devices[] = {
     {POWER, 0x01479000u, 0x09013000u, 0},
     {POWER, 0x026e0000u,             0x09001000u, 0}, /* PON write channel */
     {CAMERA, 0x02740000u,            0x0901a000u, 0}, /* PM6125 GPIO1 (APID 0x94): camera_ldo_8m_dvdd */
+    {POWER, 0x027c0000u,             0x0901b000u, 0}, /* PM6125 GPIO9 (APID 0x9c): the vibrator's LDO, written only once verified (services/power/motor.rs) */
     {POWER, 0x03e04000u,             0x09000000u, 0},
     {POWER, 0x0440b000u,             0x09016000u, 0}, /* PS_HOLD */
     {STORAGE, 0x04804000u,           0x0a004000u, 0}, /* UFSHCI */
@@ -673,9 +674,16 @@ static unsigned fg_wifi_health(unsigned char *dst, unsigned cap) {
     unsigned p = 0;
     p = fg_append_kv(dst, p, cap, "wifi_stage ", fg_wlan_status->stage);
     p = fg_append_kv(dst, p, cap, "wifi_rekeys ", fg_wlan_status->wifi_rekeys);
+    p = fg_append_kv(dst, p, cap, "wifi_gtk_install_seen ", fg_wifi_totals(fg_wlan_status)->gtk_install_seen);
     p = fg_append_kv(dst, p, cap, "wifi_reason ", fg_wlan_status->wifi_reason);
     p = fg_append_kv(dst, p, cap, "wifi_stop_timeouts ", fg_wlan_status->wifi_stop_failures);
     volatile const struct FgWifiTotals *totals = fg_wifi_totals(fg_wlan_status);
+    union FgScanSample scan = { .word = __atomic_load_n(&totals->last_scan_sample, __ATOMIC_RELAXED) };
+    p = fg_append_kv(dst, p, cap, "wifi_scan_time_valid ", scan.values.valid);
+    p = fg_append_kv(dst, p, cap, "wifi_scan_results ", scan.values.result_count);
+    p = fg_append_kv(dst, p, cap, "wifi_scan_ms ", scan.values.duration_ms);
+    p = fg_append_kv(dst, p, cap, "wifi_scan_visit_samples ", scan.values.visits);
+    p = fg_append_kv(dst, p, cap, "wifi_scan_visit_max_ms ", scan.values.max_visit_ms);
     p = fg_append_kv(dst, p, cap, "wifi_scan_ok ", totals->scan_ok);
     p = fg_append_kv(dst, p, cap, "wifi_scan_fail ", totals->scan_fail);
     p = fg_append_kv(dst, p, cap, "wifi_link_lost ", totals->link_lost);
@@ -683,6 +691,30 @@ static unsigned fg_wifi_health(unsigned char *dst, unsigned cap) {
     p = fg_append_kv(dst, p, cap, "wifi_dhcp_ok ", totals->dhcp_ok);
     p = fg_append_kv(dst, p, cap, "wifi_dhcp_fail ", totals->dhcp_fail);
     p = fg_append_kv(dst, p, cap, "wifi_transport_lost ", totals->transport_lost);
+    p = fg_append_kv(dst, p, cap, "wifi_beacons ", totals->beacons);
+    p = fg_append_kv(dst, p, cap, "wifi_tx_submitted ", totals->tx_submitted);
+    p = fg_append_kv(dst, p, cap, "wifi_tx_busy ", totals->tx_busy);
+    p = fg_append_kv(dst, p, cap, "wifi_tx_no_ack ", totals->tx_no_ack);
+    p = fg_append_kv(dst, p, cap, "wifi_rx_delivered ", totals->rx_delivered);
+    p = fg_append_kv(dst, p, cap, "wifi_rx_wpa2_ccmp_confirmed ", totals->rx_wpa2_ccmp_confirmed);
+    p = fg_append_kv(dst, p, cap, "wifi_rx_wpa2_unclassified ", totals->rx_wpa2_unclassified);
+    p = fg_append_kv(dst, p, cap, "wifi_rx_wpa2_rejected ", totals->rx_wpa2_rejected);
+    p = fg_append_kv(dst, p, cap, "wifi_rx_queue_full ", totals->rx_queue_full);
+    p = fg_append_kv(dst, p, cap, "wifi_tx_slots ", totals->tx_slots);
+    p = fg_append_kv(dst, p, cap, "wifi_assoc_fail ", totals->assoc_fail);
+    p = fg_append_kv(dst, p, cap, "wifi_eapol_m1 ", totals->eapol_m1);
+    p = fg_append_kv(dst, p, cap, "wifi_eapol_ok ", totals->eapol_ok);
+    p = fg_append_kv(dst, p, cap, "wifi_eapol_fail ", totals->eapol_fail);
+    p = fg_append_kv(dst, p, cap, "wifi_peer_disconnect ", totals->peer_disconnect);
+    p = fg_append_kv(dst, p, cap, "wifi_kickout ", totals->kickout);
+    p = fg_append_kv(dst, p, cap, "wifi_key_install_fail ", totals->key_install_fail);
+    unsigned link_sample = totals->link_sample;
+    p = fg_append_kv(dst, p, cap, "wifi_channel ", link_sample & 255);
+    p = fg_append_kv(dst, p, cap, "wifi_signal_dbm_magnitude ", (link_sample >> 8) & 255);
+    p = fg_append_kv(dst, p, cap, "wifi_keepalive_capability ", totals->keepalive_capability);
+    p = fg_append_kv(dst, p, cap, "wifi_keepalive_submissions ", totals->keepalive_submissions);
+    p = fg_append_kv(dst, p, cap, "wifi_keepalive_interval ", totals->keepalive_interval);
+    p = fg_append_kv(dst, p, cap, "modem_state_changes ", fg_wlan_status->modem_changes);
     unsigned head = fg_wlan_status->wifi_head;
     for (unsigned n = head < 16 ? head : 16; n; --n) {
       volatile const struct FgWifiEventRecord *e = &fg_wlan_status->wifi_events[(head - n) % 16];
@@ -841,6 +873,7 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
     p = fg_append_kv(dst, p, cap, "modem_state  ", fg_wlan_status->modem_state);
     p = fg_append_kv(dst, p, cap, "modem_changes ", fg_wlan_status->modem_changes);
     p = fg_append_kv(dst, p, cap, "wifi_rekeys ", fg_wlan_status->wifi_rekeys);
+    p = fg_append_kv(dst, p, cap, "wifi_gtk_install_seen ", fg_wifi_totals(fg_wlan_status)->gtk_install_seen);
     p = fg_append_kv(dst, p, cap, "wifi_reason ", fg_wlan_status->wifi_reason);
     p = fg_append_kv(dst, p, cap, "wifi_stop_timeouts ", fg_wlan_status->wifi_stop_failures);
     p = fg_append_kv(dst, p, cap, "wifi_ready   ", fg_wlan_status->ready);
@@ -1047,7 +1080,7 @@ static void fg_handle_setup(void) {
   } else if ((bmReq & 0x60) == 0x40) {
 #ifdef FOGONA_WLAN_LOADER
     if (bmReq == 0xc0 && bReq == 0x57) {
-      static unsigned char health[2048];
+      static unsigned char health[3072];
       unsigned len = fg_wifi_health(health, wLen < sizeof(health) ? wLen : sizeof(health));
       for (unsigned i = 0; i < len; ++i) fg_ep0_data_buf[i] = health[i];
       fg_ep0_tx_len = len; fg_ep0_state = 1;
@@ -1678,6 +1711,7 @@ static void fg_fp_carve(unsigned pa, unsigned va, unsigned bytes,
 }
 #endif
 
+
 static void fogona_fp_attach(seL4_CPtr state_frame, seL4_CPtr cmd_frame) {
   map_shared(state_frame, &bootstrap, FG_VA_FP_STATUS, seL4_CanRead);
   map_shared(cmd_frame, &bootstrap, FG_VA_FP_CMD, seL4_AllRights);
@@ -1797,6 +1831,14 @@ static void fogona_wire_devices(void) {
   if (!fg_mdss_boot_layer0)
     fg_mdss_boot_layer0 = *(volatile unsigned *)(FG_VA_MDSS_CTL0 + 0x000u);
   fg_mdss_root_mapped = 1;
+  /* INTF_1's frame and line counters on (FRAME_LINE_COUNT_EN, bits 0 and 1), before Display
+   * and the Open Runtime start: Display's flips wait on the frame count, and the beam is read
+   * from the line (intf_beam.rs; Faceplate round four's fogona_intf_counters). */
+  {
+    volatile unsigned *intf = (volatile unsigned *)(0x0c0d0000u + 6u * PAGE);
+    if ((intf[0x8a8u / 4u] & 3u) != 3u) intf[0x8a8u / 4u] = 3u;
+    __asm__ volatile("dsb sy" ::: "memory");
+  }
 #ifdef FOGONA_DAILY_AUDIO
   fg_radio_window(0x0a600000u, PAGE, seL4_AllRights);
   fg_radio_window(0x0a620000u, PAGE, seL4_AllRights);
@@ -2057,7 +2099,7 @@ static void fogona_map_devices(void) {
       seL4_CPtr copy = next_slot++;
       check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
                             seL4_CapInitThreadCNode, d.frame, SEL4_DEPTH, seL4_AllRights));
-      check(seL4_ARM_Page_Map(copy, procs[RADIO].task.pd, 0x0b100000u, seL4_AllRights, ram_attrs));
+      check(seL4_ARM_Page_Map(copy, procs[RADIO].task.pd, FG_RADIO_AUDIO_CONTROL_VA, seL4_AllRights, ram_attrs));
     }
 #endif
     for (unsigned k = 0; k < d.pieces; k++) {
@@ -2132,7 +2174,7 @@ static void fogona_open_memory(struct task *t) {
   /* Radio owns ADSP SMEM GLINK and publishes live SNS accel samples here. */
   seL4_CPtr accel_page = create(ram, seL4_ARM_SmallPageObject);
   if (procs[RADIO].task.pd)
-    map_shared(accel_page, &procs[RADIO].task, 0x0b101000u, seL4_AllRights);
+    map_shared(accel_page, &procs[RADIO].task, FG_RADIO_ACCEL_SAMPLE_VA, seL4_AllRights);
   map_shared(accel_page, &procs[POWER].task, 0x0901a000u, seL4_CanRead);
   map_shared(accel_page, &bootstrap, 0x0e00d000u, seL4_CanRead);
   fg_accel_sample = (volatile const unsigned *)0x0e00d000u;
@@ -2209,7 +2251,11 @@ static void fogona_camera_frame(unsigned off, seL4_Word frame_va, unsigned frame
 
 static void fogona_display_map(void) {
   fg_wire_stage = 8;
-  /* Share first 64 KiB of framebuffer already mapped at FG_VA_FB_TOP into Display (uncached). */
+  /* Display's view of scanout: Device memory, both page-flipped buffers (the MDSS flips
+   * between them on its VSync; services/display/process.rs). The cached view the single
+   * buffer had for a while (Faceplate round four) is not used with the flips. */
+  const seL4_ARM_VMAttributes fb_attrs = seL4_ARM_ExecuteNever;
+  /* Share first 64 KiB of framebuffer already mapped at FG_VA_FB_TOP into Display. */
   struct task *disp = &procs[DISPLAY].task;
   if (disp->pd) {
     seL4_CPtr disp_status = create(ram, seL4_ARM_SmallPageObject);
@@ -2223,10 +2269,10 @@ static void fogona_display_map(void) {
     check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
                           seL4_CapInitThreadCNode, fg_fb_first + k, SEL4_DEPTH, seL4_AllRights));
     check(seL4_ARM_Page_Map(copy, disp->pd, 0x08000000u + k * fg_fb_step,
-                            seL4_AllRights, seL4_ARM_ExecuteNever));
+                            seL4_AllRights, fb_attrs));
   }
-  /* Remaining MDSS scanout framebuffer at 0x5c010000.. (720x1600x4 BGRA8888, uncached).
-   * Map into bootstrap (for USB screenshots at FG_VA_FB_TOP) and share into Display. */
+  /* Remaining MDSS scanout framebuffer at 0x5c010000.. (720x1600x4 BGRA8888).
+   * Map into bootstrap (uncached, for USB screenshots at FG_VA_FB_TOP) and share into Display. */
   for (unsigned off = 65536u; off < 720u * 1600u * 4u; off += 65536u) {
     device(0, FG_PA_FB + off, FG_VA_FB_TOP + off, 16);
     for (unsigned k = 0; k < WINDOW_COUNT; k++) {
@@ -2234,7 +2280,7 @@ static void fogona_display_map(void) {
       check(seL4_CNode_Copy(seL4_CapInitThreadCNode, copy, SEL4_DEPTH,
                             seL4_CapInitThreadCNode, WINDOW_FIRST + k, SEL4_DEPTH, seL4_AllRights));
       check(seL4_ARM_Page_Map(copy, disp->pd, 0x08000000u + off + k * WINDOW_STEP,
-                              seL4_AllRights, seL4_ARM_ExecuteNever));
+                              seL4_AllRights, fb_attrs));
     }
   }
   /* Second scanout buffer at 0x5c600000..0x5ca6ffff (4.5 MiB, double-buffered MDSS flip). */

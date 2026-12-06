@@ -93,10 +93,14 @@ pub struct State {
     /// "scanning", "joining" or "leaving" while a request runs.
     pub busy: Option<String>,
     pub auto: bool,
+    /// Visible saved profile being auto-joined. Only Settings receives this ID.
+    pub target: Option<u32>,
     pub link: String,
     pub channel: u32,
     pub rssi: Option<i8>,
+    /// Submitted group-key replies since Radio initialization.
     pub rekeys: u32,
+    pub gtk_install_seen: bool,
     pub deauth: u32,
     /// The joined network's profile ID, 0 for none.
     pub connected: u32,
@@ -130,8 +134,10 @@ pub fn state() -> State {
         channel: get("channel").parse().unwrap_or(0),
         rssi: get("rssi").parse().ok().filter(|v| *v < 0),
         rekeys: get("rekeys").parse().unwrap_or(0),
+        gtk_install_seen: get("gtk_install_seen") == "1",
         deauth: get("deauth").parse().unwrap_or(0),
         auto: get("auto") == "1",
+        target: get("target").parse().ok().filter(|&id| id != 0),
         busy: Some(get("state")).filter(|s| !s.is_empty() && *s != "idle").map(String::from),
         connected: get("connected").parse().unwrap_or(0),
         ssid: unhex(get("ssid")).unwrap_or_default(),

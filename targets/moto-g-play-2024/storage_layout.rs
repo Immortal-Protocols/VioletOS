@@ -7,6 +7,7 @@ mod sha256;
 pub const APP_FIRST: usize = 2048; // first MiB for checkpoints and private files
 pub const DATA_FIRST: usize = APP_FIRST + 128 * 2048; // installed apps get 128 MiB
 pub const SECTORS: u64 = 500 * 1024 * 1024 / 512;
+const USERDATA_NAME: &[u8] = b"u\0s\0e\0r\0d\0a\0t\0a\0";
 const FORMAT: &[u8] = b"UFS PARTITION MAP";
 const IO: &[u8] = b"UFS READ";
 
@@ -44,7 +45,7 @@ fn overlaps(a: Span, b: Span) -> bool {
     a.first < b.end && b.first < a.end
 }
 
-fn partitions(read: &mut impl FnMut(u64) -> Result<Sector>, capacity: u32) -> Result<(Span, Option<Span>)> {
+fn partitions(read: &mut impl FnMut(u64) -> Result<Sector>, capacity: u32, extra_name: &[u8]) -> Result<(Span, Option<Span>)> {
     let mut h = read(8)?; // native LBA 1
     let size = word(&h, 12) as usize;
     if &h[..8] != b"EFI PART"
@@ -98,7 +99,7 @@ fn partitions(read: &mut impl FnMut(u64) -> Result<Sector>, capacity: u32) -> Re
             }
             parts[used] = s;
             used += 1;
-            if named(&e[56..128], b"u\0s\0e\0r\0d\0a\0t\0a\0") && userdata.replace(s).is_some() {
+            if named(&e[56..128], extra_name) && userdata.replace(s).is_some() {
                 return Err(FORMAT);
             }
             if named(&e[56..128], b"s\0u\0p\0e\0r\0") && found.replace(s).is_some() {
@@ -279,7 +280,7 @@ fn resolve(
         return Err(FORMAT);
     }
     let mut read = |lba| io(lba).map_err(|_| IO);
-    let (sup, userdata) = partitions(&mut read, capacity)?;
+    let (sup, userdata) = partitions(&mut read, capacity, USERDATA_NAME)?;
     let length = sup.end - sup.first;
     if length < SECTORS {
         return Err(FORMAT);
@@ -352,4 +353,54 @@ pub fn find(io: impl FnMut(u64) -> core::result::Result<Sector, ()>, capacity: u
 
 pub fn find_daily(io: impl FnMut(u64) -> core::result::Result<Sector, ()>, capacity: u32) -> Result<Allocation> {
     resolve(io, capacity, true)
+}
+
+/// Physical 4 KiB ranges for a clean reinstall, derived while storage is offline.
+pub struct ResetLayout {
+    logical: Allocation,
+    pub userdata: core::ops::Range<u32>,
+}
+
+impl ResetLayout {
+    /// The private store occupies the first MiB. Both app-directory copies
+    /// fit in the next 4 KiB. Translate their blocks across live LP extents.
+    /// VioletFS recreates a new volume after its first MiB is cleared.
+    pub fn format_blocks(&self) -> impl Iterator<Item = u32> + '_ {
+        let logical = (0..=APP_FIRST / 8).map(|block| {
+            (self.logical.address(block * 8).expect("validated violetdata") / 8) as u32
+        });
+        let fs = self.userdata.start + 1 + ((APP_FIRST + APP_SECTORS - SECTORS as usize) / 8) as u32;
+        logical.chain(fs..fs + 256)
+    }
+}
+
+pub fn reset_layout(
+    mut io: impl FnMut(u64) -> core::result::Result<Sector, ()>,
+    capacity: u32,
+    userdata_bytes: u64,
+) -> Result<ResetLayout> {
+    let logical = find(&mut io, capacity)?;
+    let mut read = |sector| io(sector).map_err(|_| IO);
+    let (_, data) = partitions(&mut read, capacity, USERDATA_NAME)?;
+    let area = data.ok_or(FORMAT)?;
+    if (area.end - area.first) * 512 != userdata_bytes || userdata_bytes < 50_000_004_096 {
+        return Err(b"unexpected userdata size");
+    }
+    let (_, misc) = partitions(&mut read, capacity, b"m\0i\0s\0c\0")?;
+    let misc = misc.ok_or(FORMAT)?;
+    if misc.end - misc.first < 65 { return Err(FORMAT); }
+    if read(misc.first)?[..32].iter().any(|b| *b != 0) {
+        return Err(b"pending bootloader command");
+    }
+    // AOSP misc_virtual_ab_message lives at byte 32768. Accept an unused
+    // zero record or version 2 with a known magic and MergeStatus::NONE.
+    let ab = read(misc.first + 64)?;
+    if ab[..64].iter().any(|b| *b != 0)
+        && !(ab[0] == 2 && word(&ab, 1) == 0x56740ab0 && ab[5] == 0) {
+        return Err(b"pending or unknown Android update");
+    }
+    Ok(ResetLayout {
+        logical,
+        userdata: (area.first / 8) as u32..(area.end / 8) as u32,
+    })
 }

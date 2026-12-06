@@ -1,0 +1,4 @@
+# What the Arcade may use (runtime/open/policy.rs; packed into /apps/.manifests by tools/build_initfs.py).
+# A game is opened through Home (/tmp/.faceplate-open) and "Make a game" asks the agent (/tmp/.faceplate-ask).
+caps:
+tmp: .faceplate-ask .faceplate-open

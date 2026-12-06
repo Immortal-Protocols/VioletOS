@@ -1,9 +1,12 @@
 """Unit tests verifying Inkling thinking traces and control tokens never leak into speech/UI."""
 from __future__ import annotations
 
+import json
 import sys
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -77,6 +80,33 @@ class TestLocalInklingSanitizer(unittest.TestCase):
 
 
 class TestLocalChatAvailability(unittest.TestCase):
+    def test_explicit_app_retry_confirms_only_a_submitted_build(self):
+        request = "Dice roller for D20, D10, D6 and D4"
+        tool = Mock(return_value={"ok": True, "task_id": 1})
+        chat = LocalInklingChat(lambda: "", local_only=True, tool_executor=tool)
+        chat.ready.set()
+        spoken = []
+        with patch("violet_voice.local_inkling._chat_completion") as complete:
+            complete.return_value = {"choices": [{"message": {"content": "Trying again now."}}]}
+            reply = chat.turn("Okay, can you try that dice rolling app again, please?", spoken.append, lambda: False)
+            self.assertIn("couldn’t queue", reply)
+            self.assertEqual(spoken, [reply])
+            tool.assert_not_called()
+            self.assertEqual(complete.call_args.args[1]["tool_choice"]["function"]["name"], "build_app")
+            complete.return_value = {"choices": [{"message": {"tool_calls": [{
+                "function": {"name": "build_app", "arguments": json.dumps({"request": request})}
+            }]}}]}
+            self.assertEqual(chat.turn("Retry the dice roller app.", spoken.append, lambda: False),
+                             "I queued the build.")
+            tool.assert_called_once_with("build_app", {"request": request})
+            tool.return_value = {"ok": False, "message": "A build is already running."}
+            self.assertEqual(chat.turn("Retry the dice roller app.", spoken.append, lambda: False),
+                             "A build is already running.")
+        with patch("violet_voice.local_inkling._chat_completion") as complete:
+            complete.return_value = {"choices": [{"message": {"content": "The build failed."}}]}
+            chat.turn("Why did the retry of the app fail?", spoken.append, lambda: False)
+            self.assertNotIn("tool_choice", complete.call_args.args[1])
+
     def test_startup_requires_a_chat_response(self):
         chat = LocalInklingChat(lambda: "", log=Mock())
         with patch("violet_voice.local_inkling._chat_completion", side_effect=ConnectionRefusedError):
@@ -166,6 +196,107 @@ class TestLocalChatAvailability(unittest.TestCase):
             conductor.bus.emit.assert_called_with("inkling_unavailable")
             self.assertFalse(chat.ready.is_set())
             cloud_submit.assert_not_called()
+
+
+class TestBuildTaskIsolation(unittest.TestCase):
+    def setUp(self):
+        self.agent = VioletConductor(phone=Mock(), bus=Mock(), speaker=None,
+                                     transcripts=Mock(), client_factory=Mock())
+        self.agent.bridge = Mock()
+
+    def tool(self, name, **arguments):
+        return self.agent._conversation_tool(name, arguments)[0]
+
+    def test_new_build_does_not_steer_an_active_build(self):
+        first = self.tool("build_app", request="Build a music app")
+        second = self.tool("build_app", request="Build a video app")
+        self.assertEqual(second["reason"], "build_busy")
+        self.assertEqual(second["active_task_id"], first["task_id"])
+        self.assertNotIn("task_id", second)
+        self.agent.bridge.send.assert_called_once_with("build", task=first["task_id"], request="Build a music app")
+        self.assertEqual(self.agent.tasks[first["task_id"]].updates, [])
+
+    def test_simultaneous_new_requests_start_only_one_build(self):
+        ready = Barrier(2, timeout=5)
+
+        def request(goal):
+            ready.wait()
+            return self.tool("build_app", request=goal)
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            results = list(workers.map(request, ("Build a music app", "Build a video app")))
+        started, busy = sorted(results, key=lambda result: not result["ok"])
+        self.assertTrue(started["ok"])
+        self.assertEqual(busy["reason"], "build_busy")
+        self.assertEqual(busy["active_task_id"], started["task_id"])
+        self.assertEqual(self.agent.bridge.send.call_count, 1)
+        self.assertEqual(len(self.agent.tasks), 1)
+
+    def test_only_an_explicit_update_reaches_the_running_build(self):
+        first = self.tool("build_app", request="Build a music app")
+        task_id = first["task_id"]
+        result = self.tool("update_task", task_id=task_id, instruction="Add a shuffle button")
+        self.assertEqual(result["task_id"], task_id)
+        self.agent.bridge.send.assert_called_with("build_update", task=task_id, instruction="Add a shuffle button")
+
+    def test_update_of_finished_build_does_not_create_a_new_build(self):
+        first = self.tool("build_app", request="Build a music app")
+        self.agent.build_done(first["task_id"], "done", "Installed")
+        self.agent.bridge.reset_mock()
+        result = self.tool("update_task", task_id=first["task_id"], instruction="Add a shuffle button")
+        self.assertEqual(result["reason"], "build_finished")
+        self.assertEqual(result["task_id"], first["task_id"])
+        self.agent.bridge.send.assert_not_called()
+
+        revision = self.tool("build_app", request="Add a shuffle button to the music app")
+        self.assertNotEqual(revision["task_id"], first["task_id"])
+        self.agent.bridge.send.assert_called_once_with("build", task=revision["task_id"],
+                                                      request="Add a shuffle button to the music app")
+
+
+class TestTextNormAndLocalUpdates(unittest.TestCase):
+    def test_speakable_strips_chariot_and_github_urls(self):
+        from violet_voice.textnorm import speakable
+
+        url = "https://af5e6395ec133947d0faa3e4dcbe1b6418725f119.apps.chariots.sh"
+        out = speakable(f"Published backend revision 1 at {url}. Installed Tally.")
+        self.assertNotIn("https", out.lower())
+        self.assertNotIn("chariots", out.lower())
+        self.assertNotIn("133947", out)
+        self.assertEqual(out, "Published backend revision one. Installed Tally.")
+
+        gh = speakable("Shared at https://github.com/owner/app.")
+        self.assertEqual(gh, "Shared.")
+
+        md = speakable("Check [the site](https://example.com) at 6:30 PM.")
+        self.assertEqual(md, "Check the site at six thirty P M.")
+
+    def test_find_existing_app_loads_workspace_code_and_caps(self):
+        import tempfile
+        from pathlib import Path
+
+        mac_root = Path(__file__).resolve().parents[3]
+        if str(mac_root) not in sys.path:
+            sys.path.insert(0, str(mac_root))
+        from violet_builder.harness import find_existing_app
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            app = ws / "python" / "scorekeep"
+            app.mkdir(parents=True)
+            (app / "app.txt").write_text("Score Keeper\n")
+            (app / "main.py").write_text("print('v1')\n")
+            (app / "manifest.txt").write_text("caps: net audio-out\n")
+
+            found = find_existing_app(ws, "Update my Score Keeper app to add a reset button")
+            self.assertIsNotNone(found)
+            self.assertEqual(found["name"], "scorekeep")
+            self.assertEqual(found["title"], "Score Keeper")
+            self.assertEqual(found["lang"], "python")
+            self.assertEqual(found["caps"], ["net", "audio-out"])
+            self.assertIn("print('v1')", found["code"])
+
+            self.assertIsNone(find_existing_app(ws, "Make me a weather app"))
 
 
 if __name__ == "__main__":

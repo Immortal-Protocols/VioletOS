@@ -33,16 +33,6 @@ enum Secret {
 }
 
 impl Secret {
-    fn security(&self) -> Security {
-        match self {
-            Secret::Open => Security::Open,
-            Secret::Psk(_) => Security::Wpa2,
-            Secret::Sae(None, _) => Security::Wpa3,
-            Secret::Sae(Some(_), _) => Security::Wpa2Wpa3,
-            Secret::Eap(_) => Security::Enterprise,
-        }
-    }
-
     fn pmk(&self) -> Option<[u8; 32]> {
         match self {
             Secret::Psk(k) => Some(*k),
@@ -62,7 +52,7 @@ impl Secret {
 /// in hex and then "KEY" (WPA2), "open", "sae PMK|- CRED" or "eap CRED", all
 /// in hex; the Open Runtime reads the same file (runtime/open/wifi.rs SAVED)
 /// to rejoin them on its own after a restart.
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct Saved(Vec<(Vec<u8>, Secret)>);
 
 impl Saved {
@@ -107,25 +97,6 @@ impl Saved {
             println!("wifi: could not save networks: {e}");
         }
     }
-    /// Commit a user-requested replacement without changing join priority.
-    fn edit_password(&mut self, ssid: &[u8], key: Secret, write: impl FnOnce(&str) -> std::io::Result<()>) -> std::io::Result<()> {
-        let mut next = self.clone();
-        let entry = next.0.iter_mut().find(|(name, _)| name == ssid)
-            .ok_or(std::io::ErrorKind::NotFound)?;
-        entry.1 = match (&entry.1, key) {
-            (Secret::Psk(_), key @ Secret::Psk(_)) => key,
-            (Secret::Sae(old_pmk, old), Secret::Sae(pmk, record)) if old_pmk.is_some() == pmk.is_some() => {
-                let flags = credential::parse(old).ok_or(std::io::ErrorKind::InvalidData)?.flags;
-                let record = wifi::with_flags(&record, flags).ok_or(std::io::ErrorKind::InvalidData)?;
-                Secret::Sae(pmk, record)
-            }
-            _ => return Err(std::io::ErrorKind::InvalidInput.into()),
-        };
-        write(&next.text())?;
-        *self = next;
-        Ok(())
-    }
-
     fn text(&self) -> String {
         self.0
             .iter()
@@ -236,18 +207,20 @@ pub struct App {
     scroll: i32,
     touch: Option<Touch>,
     pressed: Option<Hit>,
+    /// How far each key that was touched has gone down: on the spring `press`, not in one
+    /// frame.
+    presses: violet::faceplate::parts::Presses,
     keyboard: Keyboard,
     /// When the backspace key went down, for repeating while held.
     held_back: Option<Instant>,
-    started: Instant,
 }
 
 impl App {
     pub fn new() -> App {
-        let mut app = App {
+        let app = App {
             exit: false,
             page: Page::List,
-            nets: Vec::new(),
+            nets: wifi::networks(),
             state: wifi::state(),
             saved: Saved::load(),
             joining: None,
@@ -257,11 +230,10 @@ impl App {
             scroll: 0,
             touch: None,
             pressed: None,
+            presses: violet::faceplate::parts::Presses::default(),
             keyboard: Keyboard::default(),
             held_back: None,
-            started: Instant::now(),
         };
-        app.refresh_networks();
         println!("wifi: ready, {} saved networks", app.saved.0.len());
         app
     }
@@ -271,6 +243,8 @@ impl App {
         self.exit = false;
         self.page = Page::List;
         self.pressed = None;
+        // (the page is seen anew: a key held as it went is at rest)
+        self.presses.clear();
         self.keyboard.pressed = None;
         self.refresh();
         self.message = None;
@@ -278,7 +252,16 @@ impl App {
     }
 
     pub fn draw(&self, c: &mut Canvas, f: &Fonts) {
+        if self.pressed.is_none() {
+            // a key let go on a page that has gone (Back, Connect) comes back there too
+            self.presses.let_go();
+        }
         ui::draw(c, f, &self.view());
+    }
+
+    /// A key on its way down or back: it needs every frame until it rests.
+    pub fn moving(&self) -> bool {
+        self.presses.moving()
     }
 
     /// Wants frequent redraws: a spinner turns or backspace repeats.
@@ -331,8 +314,8 @@ impl App {
             message: self.message.as_deref(),
             scroll: self.scroll,
             pressed: self.pressed,
+            presses: &self.presses,
             keyboard: &self.keyboard,
-            phase: (self.started.elapsed().as_millis() % 1000) as f32 / 1000.0,
         }
     }
 
@@ -340,21 +323,8 @@ impl App {
         self.state.busy.is_some() || self.joining.is_some() || self.leaving || self.scanning
     }
 
-    fn refresh_networks(&mut self) {
-        self.nets = wifi::networks();
-        for (ssid, key) in &self.saved.0 {
-            if self.nets.iter().any(|n| n.ssid == *ssid) { continue; }
-            let security = key.security();
-            self.nets.push(Network { id: 0, ssid: ssid.clone(), channel: 0, rssi: None, security });
-        }
-    }
-
-    fn user_busy(&self) -> bool {
-        self.joining.is_some() || self.leaving || self.scanning || (self.state.busy.is_some() && !self.state.auto)
-    }
-
     fn scan(&mut self) {
-        if self.user_busy() {
+        if self.busy() {
             return;
         }
         match wifi::scan() {
@@ -369,10 +339,10 @@ impl App {
     }
 
     fn join(&mut self, net: Network, key: Secret, typed: Option<String>, form: Option<Form>) {
-        if self.user_busy() {
+        if self.busy() {
             return;
         }
-        println!("wifi: joining");
+        println!("wifi: joining {}", net.name());
         match wifi::join(net.id, key.pmk().as_ref(), key.credential()) {
             Ok(()) => {
                 self.message = None;
@@ -387,10 +357,10 @@ impl App {
     /// A tap on a network in the list.
     fn choose(&mut self, i: usize) {
         let Some(net) = self.nets.get(i).cloned() else { return };
-        if self.user_busy() {
+        if self.busy() {
             return;
         }
-        if self.state.is_joined(&net) || net.id == 0 {
+        if self.state.is_joined(&net) {
             self.page = Page::Details { net };
             return;
         }
@@ -409,7 +379,7 @@ impl App {
 
     fn ask_password(&mut self, net: Network, text: String, error: Option<String>) {
         self.keyboard = Keyboard::default();
-        self.page = Page::Password { net, text, show: false, error, save_only: false };
+        self.page = Page::Password { net, text, show: false, error };
     }
 
     /// The Enterprise page, filled in from `form` (a failed attempt) or empty.
@@ -457,7 +427,7 @@ impl App {
         let mut changed = was != self.state;
         // Something else (the runtime rejoining a saved network) finished: show its scan.
         if finished && was.busy.is_some() && !self.scanning && self.joining.is_none() && !self.leaving {
-            self.refresh_networks();
+            self.nets = wifi::networks();
             self.scroll = self.scroll.min(ui::max_scroll(self.nets.len()));
             changed = true;
         }
@@ -469,14 +439,13 @@ impl App {
                 }
                 _ => {}
             }
-            self.refresh_networks();
+            self.nets = wifi::networks();
             self.scroll = self.scroll.min(ui::max_scroll(self.nets.len()));
             println!("wifi: found {} networks", self.nets.len());
             changed = true;
         }
         if finished && self.leaving {
             self.leaving = false;
-            self.refresh_networks();
             self.message = Some(if self.state.connected == 0 { "Disconnected".into() } else { "Couldn't disconnect".into() });
             if matches!(self.page, Page::Details { .. }) {
                 self.page = Page::List;
@@ -485,12 +454,12 @@ impl App {
         }
         if finished && self.joining.is_some() {
             let j = self.joining.take().unwrap();
-            self.refresh_networks();
-            self.scroll = self.scroll.min(ui::max_scroll(self.nets.len()));
             let ok = self.state.connected != 0
                 && matches!(&self.state.last, Some((what, true, _)) if what == "join");
+            // joined, or refused (handset.js `join`)
+            violet::faceplate::feel::haptic(if ok { "success" } else { "error" });
             if ok {
-                println!("wifi: joined");
+                println!("wifi: joined {}", j.net.name());
                 let key = joined_key(j.key, self.state.keys, self.state.transition_disable);
                 self.saved.put_first(&j.net.ssid, key);
                 self.saved.store();
@@ -498,7 +467,7 @@ impl App {
                 self.page = Page::List;
             } else {
                 let code = self.state.last.as_ref().map_or(0, |l| l.2);
-                println!("wifi: join failed ({code})");
+                println!("wifi: joining {} failed ({code})", j.net.name());
                 let why = wifi::reason(code).to_string();
                 // Only a refused handshake (52) means the password may be wrong. The
                 // saved key stays saved either way: a timeout or a weak signal must
@@ -511,8 +480,6 @@ impl App {
                     if let Page::Password { error, text: t, .. } = &mut self.page {
                         *error = Some(why);
                         *t = text;
-                    } else {
-                        self.message = Some(why);
                     }
                 } else {
                     self.message = Some(why);
@@ -529,20 +496,16 @@ impl App {
         }
         match &self.page {
             Page::List => {
-                if ui::SCAN.contains(x, y) {
+                if ui::scan_rect(self.nets.len()).contains(x, y) {
                     return Some(Hit::Scan);
                 }
                 if (ui::LIST_TOP..ui::LIST_BOTTOM).contains(&y) {
-                    return (0..self.nets.len()).find(|&i| ui::row_rect(i, self.scroll).contains(x, y)).map(|i| {
-                        if self.saved.contains(&self.nets[i].ssid) && x >= ui::row_rect(i, self.scroll).x1 - 96 {
-                            Hit::Inspect(i)
-                        } else { Hit::Row(i) }
-                    });
+                    return (0..self.nets.len()).find(|&i| ui::row_rect(i, self.scroll).contains(x, y)).map(Hit::Row);
                 }
                 None
             }
             Page::Enterprise { .. } => {
-                if ui::FORM_CONNECT.contains(x, y) {
+                if ui::form_connect().contains(x, y) {
                     return Some(Hit::Connect);
                 }
                 (0..ui::FIELDS.len()).find(|&i| ui::field_rect(i).contains(x, y)).map(Hit::Field)
@@ -550,7 +513,7 @@ impl App {
             Page::Password { .. } => {
                 if ui::SHOW.contains(x, y) {
                     Some(Hit::Show)
-                } else if ui::CONNECT.contains(x, y) {
+                } else if ui::connect_rect().contains(x, y) {
                     Some(Hit::Connect)
                 } else {
                     None
@@ -558,13 +521,10 @@ impl App {
             }
             Page::Details { net } => {
                 let here = self.state.is_joined(net);
-                if self.saved.contains(&net.ssid) && net.security.personal() && ui::EDIT.contains(x, y) {
-                    Some(Hit::Edit)
-                } else if !here && net.id != 0 && self.saved.contains(&net.ssid) && ui::DISCONNECT.contains(x, y) {
-                    Some(Hit::ConnectSaved)
-                } else if here && ui::DISCONNECT.contains(x, y) {
+                let (disconnect, forget) = ui::detail_rects(here, self.saved.contains(&net.ssid));
+                if disconnect.is_some_and(|r| r.contains(x, y)) {
                     Some(Hit::Disconnect)
-                } else if self.saved.contains(&net.ssid) && ui::FORGET.contains(x, y) {
+                } else if forget.is_some_and(|r| r.contains(x, y)) {
                     Some(Hit::Forget)
                 } else {
                     None
@@ -583,30 +543,6 @@ impl App {
                 self.message = None;
                 self.scan();
             }
-            Hit::Inspect(i) => {
-                if let Some(net) = self.nets.get(i).cloned() { self.page = Page::Details { net }; }
-            }
-            Hit::ConnectSaved => {
-                if let Page::Details { net } = &self.page {
-                    if let Some(i) = self.nets.iter().position(|n| n.id != 0 && n.ssid == net.ssid && n.security == net.security) {
-                        self.choose(i);
-                    }
-                }
-            }
-            Hit::Edit => {
-                if self.user_busy() { return; }
-                if let Page::Details { net } = &self.page {
-                    let save_only = net.id == 0 || self.state.is_joined(net);
-                    let mut net = net.clone();
-                    if save_only {
-                        let Some(key) = self.saved.get(&net.ssid) else { return };
-                        net.security = key.security();
-                        if !net.security.personal() { return; }
-                    }
-                    self.keyboard = Keyboard::default();
-                    self.page = Page::Password { net, text: String::new(), error: None, show: false, save_only };
-                }
-            }
             Hit::Row(i) => self.choose(i),
             Hit::Show => {
                 if let Page::Password { show, .. } = &mut self.page {
@@ -614,7 +550,7 @@ impl App {
                 }
             }
             Hit::Connect => {
-                if self.user_busy() {
+                if self.busy() {
                     return;
                 }
                 if let Page::Enterprise { net, form, error } = &mut self.page {
@@ -629,7 +565,7 @@ impl App {
                     self.join(net, Secret::Eap(record), None, Some(form));
                     return;
                 }
-                let Page::Password { net, text, error, save_only, .. } = &mut self.page else { return };
+                let Page::Password { net, text, error, .. } = &mut self.page else { return };
                 let key = match typed_key(net, text) {
                     Ok(key) => key,
                     Err(e) => {
@@ -638,22 +574,6 @@ impl App {
                     }
                 };
                 *error = None;
-                if *save_only {
-                    let result = self.saved.edit_password(&net.ssid, key, |contents| {
-                        // The staging name is private to Settings under the existing file policy.
-                        let staging = "/data/settings.wifi-edit";
-                        let result = std::fs::write(staging, contents).and_then(|()| std::fs::rename(staging, SAVED));
-                        if result.is_err() { let _ = std::fs::remove_file(staging); }
-                        result
-                    });
-                    if result.is_err() {
-                        *error = Some("Couldn't save the password. Try again.".into());
-                        return;
-                    }
-                    self.page = Page::List;
-                    self.message = Some("Password saved for the next connection".into());
-                    return;
-                }
                 let (net, text) = (net.clone(), text.clone());
                 self.join(net, key, Some(text), None);
             }
@@ -680,7 +600,7 @@ impl App {
                 }
             }
             Hit::Disconnect => {
-                if self.user_busy() {
+                if self.busy() {
                     return;
                 }
                 match wifi::leave() {
@@ -696,7 +616,6 @@ impl App {
                 let net = net.clone();
                 if self.saved.remove(&net.ssid) {
                     self.saved.store();
-                    self.refresh_networks();
                 }
                 if self.state.is_joined(&net) && !self.busy() && wifi::leave().is_ok() {
                     self.leaving = true;
@@ -754,12 +673,20 @@ impl App {
                 self.touch = Some(Touch { start: (x, y), last: (x, y), scroll0: self.scroll, dragging: false });
                 if on_keys {
                     self.keyboard.pressed = self.keyboard.key_at(x, y);
+                    // every key of the keyboard is felt as it goes down (keyboard.js)
+                    if self.keyboard.pressed.is_some() {
+                        violet::faceplate::feel::haptic("tick");
+                    }
                     if self.keyboard.pressed == Some(Key::Back) {
                         self.held_back = Some(Instant::now());
                         self.type_key(Key::Back);
                     }
                 } else {
                     self.pressed = self.hit(x, y);
+                    // the back key (square) and Join (strong) are felt as they go down
+                    if matches!(self.pressed, Some(Hit::Home | Hit::Connect)) {
+                        violet::faceplate::feel::haptic("press");
+                    }
                 }
             }
             TOUCH_MOVE => {
@@ -771,6 +698,10 @@ impl App {
                     let k = self.keyboard.key_at(x, y);
                     if k != self.keyboard.pressed {
                         self.held_back = None;
+                        // slid onto another key
+                        if k.is_some() {
+                            violet::faceplate::feel::haptic("tick");
+                        }
                     }
                     self.keyboard.pressed = k;
                     return;
@@ -810,24 +741,7 @@ mod tests {
     use super::*;
 
     fn net(security: Security) -> Network {
-        Network { id: 7, rssi: None, channel: 6, security, ssid: b"Home".to_vec() }
-    }
-
-    #[test]
-    fn editing_a_saved_password_keeps_priority_and_preserves_the_old_key_on_write_failure() {
-        let mut saved = Saved::default();
-        saved.put_first(b"offline", Secret::Psk([1; 32]));
-        saved.put_first(b"current", Secret::Psk([2; 32]));
-        let before = saved.text();
-        assert!(saved.edit_password(b"offline", Secret::Psk([3; 32]), |_| Err(std::io::ErrorKind::Other.into())).is_err());
-        assert_eq!(saved.text(), before);
-        saved.edit_password(b"offline", Secret::Psk([3; 32]), |s| {
-            let parsed = Saved::parse(s);
-            assert_eq!(parsed.0[0].0, b"current");
-            assert_eq!(parsed.get(b"offline"), Some(&Secret::Psk([3; 32])));
-            Ok(())
-        }).unwrap();
-        assert_eq!(saved.get(b"offline"), Some(&Secret::Psk([3; 32])));
+        Network { id: 7, channel: 6, rssi: None, security, ssid: b"Home".to_vec() }
     }
 
     #[test]
@@ -922,15 +836,16 @@ mod preview {
             net(13, "Old router", 6, Security::Other),
         ];
         let kb = Keyboard::default();
+        let presses = violet::faceplate::parts::Presses::default();
         let joined = wifi::State { connected: 7, ssid: b"LouieDog".to_vec(), ..Default::default() };
         let idle = wifi::State::default();
         let base = |page: &'static Page| ui::View {
             page, nets: &nets, state: &joined, connected_name: "LouieDog".into(), hosting: false, busy: None,
-            joining: None, saved: vec![b"LouieDog".as_slice()], message: None, scroll: 0, pressed: None, keyboard: &kb, phase: 0.3,
+            joining: None, saved: vec![b"LouieDog".as_slice()], message: None, scroll: 0, pressed: None, presses: &presses, keyboard: &kb,
         };
         let list: &'static Page = Box::leak(Box::new(Page::List));
         let pw: &'static Page = Box::leak(Box::new(Page::Password {
-            net: nets[2].clone(), text: "hunter2!".into(), save_only: false, show: false, error: Some(wifi::reason(52).into()),
+            net: nets[2].clone(), text: "hunter2!".into(), show: false, error: Some(wifi::reason(52).into()),
         }));
         let details: &'static Page = Box::leak(Box::new(Page::Details { net: nets[0].clone() }));
         let certs = vec![
@@ -948,7 +863,7 @@ mod preview {
             ..Default::default()
         };
         let enterprise: &'static Page = Box::leak(Box::new(Page::Enterprise { net: nets[3].clone(), form, error: None }));
-        let wpa3: &'static Page = Box::leak(Box::new(Page::Password { net: nets[4].clone(), text: "pw".into(), save_only: false, show: false, error: None }));
+        let wpa3: &'static Page = Box::leak(Box::new(Page::Password { net: nets[4].clone(), text: "pw".into(), show: false, error: None }));
         let mut joining = base(list);
         joining.state = &idle;
         joining.joining = Some(9);

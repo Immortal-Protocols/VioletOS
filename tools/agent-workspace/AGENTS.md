@@ -9,9 +9,10 @@ An app is either **Rust** (native, fastest) or **Python** (a single script, no c
 ## Apps from GitHub
 
 1. Call `get_github_app` with `repo` (`OWNER/REPO`). It checks the repository carries the `violetos` topic, returns the downloaded folder under `github/` and lists its files. You have no network yourself; this is the only way to fetch one.
-2. A **Rust** app has `Cargo.toml`, `app.txt` and `src/` at its root (and maybe `manifest.txt`, `build.rs`): copy those into `apps/NAME/`, where NAME is the package name in its `Cargo.toml` (shortened to the rules below if needed, renaming the package to match). A **Python** app has `main.py` at its root or in one `python/NAME/` folder: copy `main.py`, `app.txt` and `manifest.txt` into `python/NAME/`.
-3. If the repository includes `server/`, copy the complete server source into `servers/NAME/`. Deploy it to the owner's Chariot. Pass its returned HTTPS route as `VIOLET_APP_BASE_URL` to `./build NAME`. For a failed deployment, keep the source available for retry and report the failure. A repository's previously deployed URL belongs to its publisher.
-4. Run `./build NAME` (with the URL above for full-stack apps) and `install_app` as in the recipes. Change the app's code only to fix a build error, and say so in your reply. If it needs crates the workspace lacks, it cannot build here offline: say which.
+2. A **Rust** app has `Cargo.toml`, `app.txt` and `src/` at its root (and maybe `manifest.txt`, `backend_url.txt`, `build.rs`): copy those into `apps/NAME/`, where NAME is the package name in its `Cargo.toml` (shortened to the rules below if needed, renaming the package to match). A **Python** app has `main.py` at its root or in one `python/NAME/` folder: copy `main.py`, `app.txt`, `manifest.txt`, and `backend_url.txt` (if present) into `python/NAME/`.
+3. Record the upstream repository in `apps/NAME/.violet-source.json` (or `python/NAME/.violet-source.json`) as `{"repo": "OWNER/REPO"}` so future updates know which repository to re-fetch.
+4. **Never deploy a server when installing or updating an app from GitHub.** Do not copy `server/` into `servers/` and do not call `deploy_backend`. The shared app connects directly to its published backend URL (already in client source or in `backend_url.txt`, which `./build NAME` picks up automatically).
+5. Run `./build NAME` and `install_app` as in the recipes. Change the app's code only to fix a build error, and say so in your reply. If it needs crates the workspace lacks, it cannot build here offline: say which.
 
 ## Rust recipe
 
@@ -73,13 +74,13 @@ Keyboards, mice and the phone's bonds are the system's: an app cannot connect to
 
 ## Full-stack apps (a backend on Chariot)
 
-When the request needs data shared between phones or people (a feed, a chat, a leaderboard, "post it so my other phone sees it"), the app needs a server. Don't keep such data on the phone and call it shared.
+When the owner asks you to **create** an app that needs data shared between phones or people (a feed, a chat, a leaderboard, "post it so my other phone sees it"), the app needs a server. Don't keep such data on the phone and call it shared. (Start from `servers/example/worker.mjs`.)
 
 1. Write `servers/NAME/worker.mjs` as an ES module exporting a default object with `async fetch(request, env)`. Persist records with `await env.records.call({op: "get", collection, id})` (read its `value`) and `await env.records.call({op: "put", collection, id, value, request_id: crypto.randomUUID()})`. Preserve the app key, collection, IDs and stored data format when revising it. The handler receives public requests and controls visitor access. Check the module with `node --check servers/NAME/worker.mjs`.
-2. Call `deploy_backend` with `name` while the provisioned phone is connected. Use the returned revision and public HTTPS URL. Keep the module for retry if the phone or gateway is unavailable.
-3. Give the phone client `caps: net` in `manifest.txt`. Keep the source reusable across owners. In Rust use `const BASE: &str = env!("VIOLET_APP_BASE_URL");`. In Python use `BASE = "@VIOLET_APP_BASE_URL@"`. Request network consent and handle denial on screen.
+2. Call `deploy_backend` with `name` while the provisioned phone is connected. `deploy_backend` saves the returned HTTPS URL and revision to `servers/NAME/deployment.json` (and `backend_url.txt` if the client folder exists). Keep the module for retry if the phone or gateway is unavailable. **On client-only edits to an existing app, do not call `deploy_backend` again**—`./build NAME` automatically reuses the saved URL.
+3. Give the phone client `caps: net` in `manifest.txt` and put the backend URL in the app: either embed the deployed HTTPS URL directly in the client source (and save it in `backend_url.txt`), or use `const BASE: &str = env!("VIOLET_APP_BASE_URL");` (Rust) / `BASE = "@VIOLET_APP_BASE_URL@"` (Python) with `backend_url.txt` / `servers/NAME/deployment.json` (never read `os.environ` at runtime on the phone). Request network consent and handle denial on screen.
 4. For a Rust client use `violet::http::get` or `violet::http::post` and inspect the returned status and body. For a Python client use `violet.https_request("GET", BASE + "/items.txt")` or supply method, URL, body bytes and content type for a POST. It returns (status, body bytes). Catch `OSError` for transport and TLS failures. Update the display when a request fails so the owner can retry.
-5. Run `VIOLET_APP_BASE_URL='<deployed HTTPS route>' ./build NAME` and install the resulting client. Report the backend URL and the phone installation outcome separately. If installing fails after deployment, retry the install using the same backend. Rose can publish the client and server sources together when the owner asks.
+5. Run `./build NAME` (it automatically injects the saved backend URL from `backend_url.txt` or `servers/NAME/deployment.json`) and install the resulting client. In your reply, state plainly whether the backend deployed and whether the app installed—never include raw URLs (they are shown in the companion app, not spoken aloud). If installing fails after deployment, retry the install without redeploying. Violet can publish the client, `backend_url.txt`, and server sources together when the owner asks.
 
 ## Python recipe
 

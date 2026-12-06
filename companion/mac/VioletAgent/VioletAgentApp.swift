@@ -32,6 +32,8 @@ struct VioletAgentApp: App {
 private struct HostWindow: View {
     @ObservedObject var host: HostModel
     @State private var selected: String?
+    @State private var showHostOptions = false
+    @State private var showHostLocalModels = false
     @State private var drafts: [String: String] = [:]
 
     var body: some View {
@@ -42,6 +44,24 @@ private struct HostWindow: View {
                 Spacer()
                 if selected != nil {
                     Button("Connected Phones") { selected = nil }
+                }
+                if selected == nil {
+                    Button("Advanced Options…", systemImage: "slider.horizontal.3") { showHostOptions = true }
+                        .sheet(isPresented: $showHostOptions) {
+                            AgentModalPanel(title: "Advanced Options") {
+                                VStack(alignment: .leading, spacing: 12) {
+                                    if host.saved.phones.isEmpty {
+                                        LabeledContent("Chariot", value: "No phone paired")
+                                    }
+                                    ForEach(host.saved.phones) { phone in
+                                        if let model = host.tenants[phone.key] {
+                                            ChariotStatusRow(model: model, title: host.saved.phones.count == 1
+                                                             ? "Chariot" : "Chariot · " + phone.displayName)
+                                        }
+                                    }
+                                }
+                            }
+                        }
                 }
                 Button("Pair Phone…", systemImage: "plus") { host.scanning = true }
                     .disabled(!host.pairingKeysAvailable)
@@ -65,6 +85,9 @@ private struct HostWindow: View {
                                     .buttonStyle(.plain)
                                 }
                             }
+                        }
+                        HostSidebarModelsButton(host: host) {
+                            showHostLocalModels = true
                         }
                     }.padding(10).frame(width: 174)
                     Divider()
@@ -106,16 +129,24 @@ private struct HostWindow: View {
         .background(TileWall.ground)
         .foregroundStyle(TileWall.ink)
         .environment(\.colorScheme, .light)
-        .onAppear {
-            if host.saved.phones.count == 1, let phone = host.saved.phones.first, phone.isPrimary == true, !phone.discreet {
-                selected = phone.key
-            }
-        }
+        .onAppear { openPrimaryChat() }
         .onChange(of: host.saved.phones.map(\.key)) { old, keys in
             for key in old where !keys.contains(key) { drafts.removeValue(forKey: key) }
             if let selected, !keys.contains(selected) { self.selected = nil }
+            if old.isEmpty { openPrimaryChat() }
         }
         .sheet(isPresented: $host.scanning) { PairSheet().environmentObject(host) }
+        .sheet(isPresented: $showHostLocalModels) {
+            AgentModalPanel(title: "Local models", width: 560) {
+                HostLocalModelsView(host: host)
+            }
+        }
+    }
+
+    private func openPrimaryChat() {
+        guard host.saved.phones.count == 1, let phone = host.saved.phones.first,
+              phone.isPrimary == true, !phone.discreet else { return }
+        selected = phone.key
     }
 }
 
@@ -154,23 +185,131 @@ private struct PhoneStatus: View {
     }
 }
 
+private struct HostSidebarModelsButton: View {
+    @ObservedObject var host: HostModel
+    let openDetails: () -> Void
+
+    private var summary: LocalModelsSummary { host.localModelsSummary }
+
+    private var isBusy: Bool {
+        host.importingInkling
+            || host.hostDownloadingVoiceModels
+            || host.hostLocomoInstalling
+            || summary.downloadingCount > 0
+            || summary.startingCount > 0
+    }
+
+    private var dotColor: Color {
+        if summary.runningCount > 0 { return .green }
+        if summary.loadedCount > 0 { return Color(red: 0.25, green: 0.56, blue: 0.34) }
+        return TileWall.muted.opacity(0.5)
+    }
+
+    var body: some View {
+        Button(action: openDetails) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    if isBusy {
+                        ProgressView().controlSize(.mini).scaleEffect(0.75).frame(width: 8, height: 8)
+                    } else {
+                        Circle().fill(dotColor).frame(width: 7, height: 7)
+                    }
+                    Text("Local models")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(TileWall.ink)
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right")
+                        .font(.caption2)
+                        .foregroundStyle(TileWall.muted)
+                }
+                Text(summary.shortLabel)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(TileWall.muted)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .padding(9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(TileWall.tile, in: TileWall.shape)
+        }
+        .buttonStyle(.plain)
+        .help(summary.runningNamesSummary ?? summary.shortLabel)
+    }
+}
+
 private struct HostStatus: View {
     @ObservedObject var host: HostModel
     @ObservedObject var services: HostBuildServices
     @ObservedObject var builds: HostJobQueue
     @ObservedObject var songs: HostJobQueue
+    @State private var showLocalModels = false
+
+    private var isBusy: Bool {
+        let summary = host.localModelsSummary
+        return host.importingInkling
+            || host.hostDownloadingVoiceModels
+            || host.hostLocomoInstalling
+            || summary.downloadingCount > 0
+            || summary.startingCount > 0
+    }
+
+    private var dotColor: Color {
+        let summary = host.localModelsSummary
+        if summary.runningCount > 0 { return .green }
+        if summary.loadedCount > 0 { return Color(red: 0.25, green: 0.56, blue: 0.34) }
+        if summary.startingCount > 0 || summary.downloadingCount > 0 { return TileWall.signal }
+        return TileWall.muted.opacity(0.55)
+    }
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 3)) { _ in
-            let phones = host.tenants.values.filter { $0.backendKind == .local }
-            VStack(alignment: .leading, spacing: 3) {
-                if phones.contains(where: { $0.voiceReady }) { Text("Voice models ready") }
-                else if phones.contains(where: { $0.downloadingVoiceModels }) { Text("Downloading voice models") }
-                else if phones.contains(where: { $0.voiceStarting }) { Text("Starting voice models") }
-                else { Text("Voice models idle") }
-                Text("Workspace template · " + services.templateState)
-                Text("Queued builds · \(builds.queued)    Queued songs · \(songs.queued)")
-            }.font(.caption).foregroundStyle(.secondary)
+            let summary = host.localModelsSummary
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    if isBusy {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Circle()
+                            .fill(dotColor)
+                            .frame(width: 7.5, height: 7.5)
+                    }
+                    Text(summary.shortLabel)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(TileWall.ink)
+                        .monospacedDigit()
+                        .fixedSize()
+                    if let names = summary.runningNamesSummary {
+                        Text("·")
+                            .font(.caption)
+                            .foregroundStyle(TileWall.muted.opacity(0.55))
+                        Text(names)
+                            .font(.caption)
+                            .foregroundStyle(TileWall.muted)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    Spacer(minLength: 8)
+                    Button("Details") { showLocalModels = true }
+                        .buttonStyle(TileWallButton())
+                        .controlSize(.small)
+                }
+                HStack(spacing: 14) {
+                    Text("Workspace template · " + services.templateState)
+                    Text("Queued builds · \(builds.queued)")
+                    Text("Queued songs · \(songs.queued)")
+                }
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(TileWall.tile, in: TileWall.shape)
+        }
+        .sheet(isPresented: $showLocalModels) {
+            AgentModalPanel(title: "Local models", width: 560) {
+                HostLocalModelsView(host: host)
+            }
         }
     }
 }
@@ -299,12 +438,49 @@ private struct PhoneProfile: View {
     }
 }
 
+private struct MissionBuildsView: View {
+    @ObservedObject var model: AgentModel
+
+    var body: some View {
+        if model.missionBuilds.isEmpty, model.missionBuildError == nil {
+            ContentUnavailableView("No builds", systemImage: "hammer",
+                                   description: Text("Start a mission on your Violet phone."))
+        } else {
+            List {
+                if let error = model.missionBuildError {
+                    Label(error, systemImage: "exclamationmark.circle")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(model.missionBuilds.reversed()) { job in
+                    HStack(alignment: .top, spacing: 12) {
+                        Image(systemName: job.stage == .installed ? "checkmark.circle.fill" : "square.stack.3d.up")
+                            .foregroundStyle(job.stage == .installed ? Color.green : Color.accentColor)
+                            .frame(width: 22)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(job.title).font(.headline)
+                            Text(job.stage.label).foregroundStyle(.secondary)
+                            if !job.detail.isEmpty { Text(job.detail).foregroundStyle(.secondary) }
+                        }
+                        Spacer()
+                        if job.stage == .building || job.stage == .installing {
+                            ProgressView().controlSize(.small).accessibilityLabel(job.stage.label)
+                        } else if job.stage == .failed {
+                            Button(job.artifact == nil ? "Retry Build" : "Retry Install") { model.retryMission(job) }
+                        }
+                    }
+                    .padding(.vertical, 6)
+                }
+            }
+        }
+    }
+}
+
 private struct PhoneTabs: View {
     @ObservedObject var model: AgentModel
     let discreet: Bool
     @Binding var draft: String
     @State private var tab = Tab.agent
-    private enum Tab { case agent, apps, shield, locomo, add, settings }
+    private enum Tab { case agent, apps, builds, shield, locomo, add, settings }
 
     var body: some View {
         TabView(selection: $tab) {
@@ -316,6 +492,9 @@ private struct PhoneTabs: View {
             }
                 .tabItem { Label("Apps", systemImage: "square.grid.2x2") }
                 .tag(Tab.apps)
+            MissionBuildsView(model: model)
+                .tabItem { Label("Builds", systemImage: "hammer") }
+                .tag(Tab.builds)
             List { ShieldSection(shield: model.shield) }
                 .tabItem { Label("Violet Shield", systemImage: "shield") }
                 .tag(Tab.shield)
@@ -359,6 +538,7 @@ private struct PhoneTabs: View {
 
 struct LocomoView: View {
     @EnvironmentObject var model: AgentModel
+    @StateObject private var usbSync = LocomoUsbSync()
     let remove: () -> Void
 
     var body: some View {
@@ -369,8 +549,48 @@ struct LocomoView: View {
                 Button("Remove Plugin", action: remove)
                     .disabled(model.locomoRunning)
             }
+            Section("Sync over USB") {
+                HStack {
+                    if usbSync.devices.isEmpty {
+                        Label("No Violet phone on USB", systemImage: "cable.connector.slash")
+                            .foregroundStyle(.secondary)
+                    } else if usbSync.devices.count == 1, let dev = usbSync.devices.first {
+                        Label(dev.label, systemImage: "cable.connector")
+                    } else {
+                        Picker("Phone", selection: $usbSync.selectedDeviceID) {
+                            ForEach(usbSync.devices) { dev in
+                                Text(dev.label).tag(dev.id)
+                            }
+                        }
+                    }
+                    Spacer()
+                    Button("Refresh") { usbSync.refreshDevices() }
+                        .disabled(usbSync.syncing || usbSync.scanning)
+                }
+                HStack {
+                    Button("Sync Favorites") { usbSync.startSync(all: false) }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(usbSync.syncing || usbSync.devices.isEmpty)
+                    Button("Sync All") { usbSync.startSync(all: true) }
+                        .disabled(usbSync.syncing || usbSync.devices.isEmpty)
+                    if usbSync.syncing {
+                        Button("Stop") { usbSync.cancel() }
+                    }
+                }
+                if usbSync.syncing {
+                    if let fraction = usbSync.progress {
+                        ProgressView(value: fraction)
+                    } else {
+                        ProgressView().controlSize(.small)
+                    }
+                }
+                Text(usbSync.error ?? usbSync.status)
+                    .font(.callout)
+                    .foregroundStyle(usbSync.error == nil ? Color.secondary : Color.red)
+            }
         }
         .formStyle(.grouped)
+        .onAppear { usbSync.refreshDevices() }
     }
 }
 
@@ -484,6 +704,27 @@ struct ContentView: View {
                                     if !discreet || revealed == line.id {
                                         Text(line.text)
                                             .font(.body).fixedSize(horizontal: false, vertical: true)
+                                            .textSelection(.enabled)
+                                        if let urlString = line.linkURL, let url = URL(string: urlString) {
+                                            HStack(spacing: 8) {
+                                                Image(systemName: "link")
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
+                                                Link(line.linkLabel ?? url.host ?? urlString, destination: url)
+                                                    .font(.caption.weight(.medium))
+                                                    .lineLimit(1)
+                                                Spacer(minLength: 4)
+                                                Button("Copy URL") {
+                                                    NSPasteboard.general.clearContents()
+                                                    NSPasteboard.general.setString(urlString, forType: .string)
+                                                }
+                                                .buttonStyle(.borderless)
+                                                .font(.caption)
+                                            }
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 6)
+                                            .background(.black.opacity(0.05), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                        }
                                     }
                                 }
                                 .padding(.horizontal, 14)

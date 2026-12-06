@@ -1,0 +1,1250 @@
+{
+ "os/agent.js js: const e = new SpringValue(0, { spring: { response: 0.4, dampingRatio: 0.88 }, precision: 0.002, onUpdate: () => place() }); // 0 the island · 1 the island showi": {
+  "value": "const e = new SpringValue(0, { spring: { response: 0.4, dampingRatio: 0.88 }, precision: 0.002, onUpdate: () => place() }); // 0 the island · 1 the island showing its pull line",
+  "status": "blocked",
+  "where": "apps/lib/violet/src/faceplate/edge.rs:145 (only `pull` of the island is kept); no spring(0.4, 0.88) anywhere in the port",
+  "found": "blocked",
+  "note": "This spring grows the island by 12 px to show its pull line, with a dip, once the agent has answered. The island is in the top band, which system/compositor draws. A grep of apps/, runtime/ and system/ for 0.88, 'pull line' and 'nod' finds nothing in the port."
+ },
+ "os/agent.js js: const nod = new SpringValue(0, { spring: 'snap', onUpdate: () => place() }); // the small dip that says \"pull me\"": {
+  "value": "const nod = new SpringValue(0, { spring: 'snap', onUpdate: () => place() }); // the small dip that says \"pull me\"",
+  "status": "blocked",
+  "where": "system/compositor (top band); no counterpart in apps/open/agent/src",
+  "found": "blocked",
+  "note": "The nod changes only the island's height (ih0 + nod, 7 or 9 px on snap). The island is drawn in the top band by system/compositor. I searched apps/open/agent/src, the faceplate lib and runtime/open for nod, island and pull and found no island dip. edge.rs:146 has a `pull` field, but only its test at edge.rs:357 sets it."
+ },
+ "os/agent.js js: const out = new SpringValue(0, { spring: N.shape, precision: 0.01 }), bump = new SpringValue(0, { spring: N.wobble, precision: 0.01 }), grow2 = new SpringValue(": {
+  "value": "const out = new SpringValue(0, { spring: N.shape, precision: 0.01 }), bump = new SpringValue(0, { spring: N.wobble, precision: 0.01 }), grow2 = new SpringValue(0, { spring: N.hint, precision: 0.01 }), cS = new SpringValue(N.keyY, { spring: N.shape, precision: 0.01 });",
+  "status": "todo",
+  "where": ""
+ },
+ "os/agent.js js: const p = new SpringValue(0, { spring: 'sheet', precision: 0.0015, onUpdate: () => place() }); // 0 the island · 1 the whole screen": {
+  "value": "const p = new SpringValue(0, { spring: 'sheet', precision: 0.0015, onUpdate: () => place() }); // 0 the island · 1 the whole screen",
+  "status": "todo",
+  "where": "apps/open/agent/src (no Motion or spring); runtime/open/app_motion.rs:301, 313-316",
+  "found": "missing",
+  "note": "The port never grows the agent from the island to the whole screen on 'sheet' (0.42, 1, precision 0.0015). The agent app has no spring at all. It opens like any app, through the runtime's tile-to-screen movement on MOVE (0.35, 1) or THROW."
+ },
+ "os/agent.js js: const ready = () => { const has = field.value.trim() || attached.length, icon = has ? 'arrow-up' : talking ? 'stop' : 'wave'; if (sendKey.getAttribute('icon') !": {
+  "value": "const ready = () => { const has = field.value.trim() || attached.length, icon = has ? 'arrow-up' : talking ? 'stop' : 'wave'; if (sendKey.getAttribute('icon') !== icon) { sendKey.setAttribute('icon', icon); sendKey.animate([{ scale: 0.8 }, { scale: 1.08 }, { scale: 1 }], { duration: 240, easing: 'cubic-bezier(0.2, 0, 0, 1)' }); } sendKey.setAttribute('label', has ? 'Send' : talking ? 'Stop talking' : 'Speak with the agent'); };",
+  "status": "todo",
+  "where": "apps/open/agent/src/faceplate.rs:458-473",
+  "found": "missing",
+  "note": "The port picks the same icon (arrow-up / stop / wave) and draws it each frame with square(). When the icon changes, the design pops the key 0.8 to 1.08 to 1 over 240 ms on cubic-bezier(0.2,0,0,1). The port has no pop, and no state remembers the previous icon."
+ },
+ "os/agent.js js: const sy = new SpringValue(-1, { spring: 'snap', precision: 0.002, onUpdate: (v) => { strip.style.transform = `translateY(${v * 100}%)`; place(); } });": {
+  "value": "const sy = new SpringValue(-1, { spring: 'snap', precision: 0.002, onUpdate: (v) => { strip.style.transform = `translateY(${v * 100}%)`; place(); } });",
+  "status": "blocked",
+  "where": "design os/os.css:82 (.os-agent: inset 0 0 auto 0, height var(--fp-safe-top, 36px)); port system/compositor",
+  "found": "blocked",
+  "note": "The strip that drops in on snap lives in the top band only: the status-bar height at the top edge. The agent app (apps/open/agent/src) has no strip, and grep of system/compositor (status_band.rs, ui.rs, scene.rs) for agent/strip/snap finds no such drop."
+ },
+ "os/agent.js js: const was = open; open = false; closing = true; p.to(0, { spring: QUICK }); e.to(0, { spring: QUICK });": {
+  "value": "const was = open; open = false; closing = true; p.to(0, { spring: QUICK }); e.to(0, { spring: QUICK });",
+  "status": "todo",
+  "where": "apps/open/agent/src (no Motion); runtime/open/power.rs:114-158; runtime/open/app_motion.rs:313-316",
+  "found": "missing",
+  "note": "In the design, on dismiss, the window (p: whole screen to island) and the pull line (e) both go to 0 on QUICK (0.26, 1). In the port the agent has no window that shrinks into the island. It leaves like any app, through app_motion's close on MOVE (0.35/1), or THROW when thrown. The e half lives in the top band and would be blocked."
+ },
+ "os/agent.js js: d.animate([{ transform: 'translateY(36px) scale(0.92)', opacity: 0 }, { transform: 'none', opacity: 1 }], { duration: 340, easing: 'cubic-bezier(0.2, 0.9, 0.25,": {
+  "value": "d.animate([{ transform: 'translateY(36px) scale(0.92)', opacity: 0 }, { transform: 'none', opacity: 1 }], { duration: 340, easing: 'cubic-bezier(0.2, 0.9, 0.25, 1)' });",
+  "status": "todo",
+  "where": "apps/open/agent/src/faceplate.rs:345-372",
+  "found": "missing",
+  "note": "Design (agent.js:186): a new message rises 36 px from scale 0.92 and opacity 0 to its place over 340 ms on cubic-bezier(0.2,0.9,0.25,1). Port: the conversation is laid out from the bottom and every line is drawn at its final place each frame. No per-message time or Motion exists. The only Instants in agent/src/faceplate.rs are the dictation start, the figure clock and the grille clock (lines 22, 34, 39)."
+ },
+ "os/agent.js js: function grow(velocity = 0) { if (!active) return; open = true; closing = false; clearTimeout(hush); haptic('commit'); const thrown = Math.abs(velocity) > 0.4; ": {
+  "value": "function grow(velocity = 0) { if (!active) return; open = true; closing = false; clearTimeout(hush); haptic('commit'); const thrown = Math.abs(velocity) > 0.4; void thrown; p.to(1, { spring: OPEN.spring, velocity }).then(() => { if (open) e.set(0); }); scrollEnd(); }",
+  "status": "todo",
+  "where": "",
+  "previous": "function grow(velocity = 0) { if (!active) return; open = true; closing = false; clearTimeout(hush); haptic('commit'); const thrown = Math.abs(velocity) > 0.4; p.to(1, thrown ? { spring: 'throw', velocity } : { spring: OPENS, velocity: (1 - p.value) / OPEN.tau }).then(() => { if (open) e.set(0); }); scrollEnd(); }"
+ },
+ "os/agent.js js: function grow(velocity = 0) { if (!active) return; open = true; closing = false; clearTimeout(hush); haptic('commit'); p.to(1, { spring: Math.abs(velocity) > 0.": {
+  "value": "function grow(velocity = 0) { if (!active) return; open = true; closing = false; clearTimeout(hush); haptic('commit'); p.to(1, { spring: Math.abs(velocity) > 0.4 ? 'throw' : 'sheet', velocity }).then(() => { if (open) e.set(0); }); scrollEnd(); }",
+  "status": "todo",
+  "where": "runtime/open/app_motion.rs:169, 301, 313-316; apps/open/agent/src (no Motion)",
+  "found": "missing",
+  "note": "In the design the agent's rectangle grows from the island to the whole screen, on 'throw' when |v| > 0.4 and on 'sheet' otherwise, with the release velocity. The port has no island-to-screen growth. The agent opens as an ordinary app through app_motion, from a tile or Tile::fallback. It uses THROW only if the goal is 1 or |v| > 0.5, and MOVE (0.35/1) otherwise."
+ },
+ "os/agent.js js: function shrink(velocity = 0) { talkHere(false); open = false; closing = true; field.blur(); p.to(0, { spring: Math.abs(velocity) > 0.4 ? { response: 0.3, dampi": {
+  "value": "function shrink(velocity = 0) { talkHere(false); open = false; closing = true; field.blur(); p.to(0, { spring: Math.abs(velocity) > 0.4 ? { response: 0.3, dampingRatio: 0.9 } : CLOSE, velocity }).then((done) => { if (done) closing = false; }); }",
+  "status": "todo",
+  "where": "runtime/open/app_motion.rs:283-317",
+  "found": "missing",
+  "note": "Design (agent.js:266): the agent window shrinks back into the island, p to 0 on {response 0.3, damping 0.9} when |v| > 0.4, otherwise CLOSE, with the release velocity. It starts from the island or strip drag (agent.js:269-272). Port: no grow or shrink into the island. A grep for (0.3, 0.9) finds nothing. The agent app closes only by the generic Home swipe: to its tile on THROW (0.4/0.8) when |v| > 0.5, otherwise MOVE (0.35/1)."
+ },
+ "os/agent.js js: function talkHere(on) { if (talking === on || (on && !active)) return; talking = on; win.toggleAttribute('data-talking', on); const box = $('[data-listen]'); bo": {
+  "value": "function talkHere(on) { if (talking === on || (on && !active)) return; talking = on; win.toggleAttribute('data-talking', on); const box = $('[data-listen]'); box.hidden = !on || taped; /* (with the grille on screen there is no second figure: the grille is where a voice shows) */ if (on) { field.blur(); box.animate([{ opacity: 0, transform: 'translateY(16px) scale(0.9)' }, { opacity: 1, transform: 'none' }], { duration: 300, easing: 'cubic-bezier(0.2, 0.9, 0.25, 1)' }); haptic('commit'); set('listening'); } ready(); scrollEnd(); }",
+  "status": "todo",
+  "where": "apps/open/agent/src/faceplate.rs:474-483",
+  "found": "missing",
+  "note": "There is no data-listen 'Listening' box with an entrance: the figure over the text box appears at once when talking starts. The design fades it from opacity 0 to 1 and moves it from translateY 16 px and scale 0.9 to none, over 300 ms on cubic-bezier(0.2,0.9,0.25,1)."
+ },
+ "os/agent.js js: pending.animate([{ transform: 'translateY(12px)', opacity: 0 }, { transform: 'none', opacity: 1 }], { duration: 260, delay: 120, easing: 'cubic-bezier(0.2, 0, 0": {
+  "value": "pending.animate([{ transform: 'translateY(12px)', opacity: 0 }, { transform: 'none', opacity: 1 }], { duration: 260, delay: 120, easing: 'cubic-bezier(0.2, 0, 0, 1)', fill: 'backwards' });",
+  "status": "todo",
+  "where": "apps/open/agent/src/faceplate.rs:342-376, 474-482",
+  "found": "missing",
+  "note": "The agent's pending reply (its thinking figure) is drawn in its place at full opacity on the first frame it shows. The log lines also appear at once. There is no 12 px rise, no fade, no 260 ms ease-standard and no 120 ms delay."
+ },
+ "os/agent.js js: setTimeout(() => { if (active) return; sy.to(-1, { spring: QUICK, velocity: -2 }).then((done) => { closing = false; if (done && !active) { strip.hidden = true; ": {
+  "value": "setTimeout(() => { if (active) return; sy.to(-1, { spring: QUICK, velocity: -2 }).then((done) => { closing = false; if (done && !active) { strip.hidden = true; win.hidden = true; sides?.stop(); pulse.stop(); tape1?.stop(); } }); }, was ? 140 : 70);",
+  "status": "todo",
+  "where": "system/compositor (top band); apps/lib/violet/src/faceplate/edge.rs:145 (pull only)",
+  "found": "blocked",
+  "note": "sy moves the agent's 36 px strip at the top edge (place(): down = (1+sy)*36) up out of sight on QUICK (0.26/1.0) with velocity -2, 140 or 70 ms after dismiss. That strip is the agent's edge and island band, which system/compositor draws, so the port may not change it.",
+  "previous": "setTimeout(() => { if (active) return; sy.to(-1, { spring: QUICK, velocity: -2 }).then((done) => { closing = false; if (done && !active) { strip.hidden = true; win.hidden = true; sides?.stop(); pulse.stop(); tape2.stop(); tape1?.stop(); } }); }, was ? 140 : 70);"
+ },
+ "os/apps/arcade.js .ar-editing .ar-cell {animation}": {
+  "value": "os-tremble 0.14s ease-in-out infinite alternate",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/calculator.js js: const size = new SpringValue(1, { spring: 'snap', precision: 0.001, onUpdate: (v) => { out.style.transform = `scale(${v})`; expr.style.transform = `translateY($": {
+  "value": "const size = new SpringValue(1, { spring: 'snap', precision: 0.001, onUpdate: (v) => { out.style.transform = `scale(${v})`; expr.style.transform = `translateY(${((1 - v) * out.offsetHeight * 0.74).toFixed(1)}px)`; } });",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/calculator.js js: const size = new SpringValue(1, { spring: 'snap', precision: 0.001, onUpdate: (v) => { out.style.transform = `scale(${v})`; } });": {
+  "value": "const size = new SpringValue(1, { spring: 'snap', precision: 0.001, onUpdate: (v) => { out.style.transform = `scale(${v})`; } });",
+  "status": "ported",
+  "where": "apps/open/calculator/src/main.rs:307-321, 399-401 (scale.advance(.., &spring::SNAP, 0.001))",
+  "found": "ported",
+  "note": "The readout scales to min(1, room/width) on SNAP (0.24, 0.8) with precision 0.001, keeping its velocity (aim). One small difference: while it moves, the type size is rounded to whole device pixels (stepped(), main.rs:298-303, 330)."
+ },
+ "os/apps/chess.js .ch-side {transition}": {
+  "value": "background-color var(--fp-duration-base) var(--fp-ease-standard), color var(--fp-duration-base) var(--fp-ease-standard)",
+  "status": "ported",
+  "where": "apps/open/chess/src/motion.rs:25, 102-104; apps/open/chess/src/main.rs:196-218, 457-458, 473-477",
+  "found": "ported",
+  "note": "The bar of the side to move blends from recess to key and its ink from ink_2 to ink_1. It takes TURN_MS = duration::BASE (220 ms) on the standard ease cubic-bezier(0.2,0,0,1), and is caught mid-way through Fade::aim."
+ },
+ "os/apps/chess.js /* where the piece may go: points that open one after the other, the nearest first */ .ch-sq[data-to]::before {animation}": {
+  "value": "ch-pop var(--fp-duration-quick) var(--fp-ease-standard) backwards",
+  "status": "ported",
+  "where": "apps/open/chess/src/motion.rs:21-23,91-99; apps/open/chess/src/main.rs:562",
+  "found": "ported",
+  "note": "Same values: POP_MS = duration::QUICK (140 ms) on ease (0.2,0,0,1), scale 0 to 1, 22 ms more delay per square of distance, nearest first, and the 1.6 scale under the finger (POP_UNDER)."
+ },
+ "os/apps/chess.js @keyframes ch-pop": {
+  "value": "from { scale: 0; }",
+  "status": "ported",
+  "where": "apps/open/chess/src/motion.rs:21-23,91-99,107-109; apps/open/chess/src/main.rs:553-562",
+  "found": "ported",
+  "note": "The target points grow from scale 0 over duration::QUICK (140 ms) with ease() = cubic-bezier(0.2,0,0,1). Each point is delayed 22 ms x the Chebyshev distance far(from,sq), the same as --d in chess.js. POP_UNDER (1.6) is an extra the port adds for the square under the finger."
+ },
+ "os/apps/chess.js js: fig.animate([{ translate: `${(a.left - b.left) / k}px ${(a.top - b.top) / k}px`, scale: lift }, { translate: '0px 0px', scale: 1 }], { duration: 260, easing: 'c": {
+  "value": "fig.animate([{ translate: `${(a.left - b.left) / k}px ${(a.top - b.top) / k}px`, scale: lift }, { translate: '0px 0px', scale: 1 }], { duration: 260, easing: 'cubic-bezier(0.2, 0, 0, 1)' }).finished.then(() => cell.removeAttribute('data-top'), () => {}); };",
+  "status": "ported",
+  "where": "apps/open/chess/src/motion.rs:7-8,57-63; apps/open/chess/src/main.rs:353,356,588",
+  "found": "ported",
+  "note": "GLIDE_MS 260 on ease (0.2,0,0,1) from the old square to the new one. Scale goes from the lift to 1: GLIDE_LIFT 1.2 for the piece and lift 1.0 for the castling rook, as in the design's glide(m.to, from, 1.2) and glide(rook, rookFrom, 1)."
+ },
+ "os/apps/chess.js js: ghost?.animate([{ scale: 1, opacity: 1 }, { scale: 0.3, opacity: 0 }], { duration: 220, delay: wasCarried ? 0 : 110, easing: 'cubic-bezier(0.4, 0, 1, 1)', fill:": {
+  "value": "ghost?.animate([{ scale: 1, opacity: 1 }, { scale: 0.3, opacity: 0 }], { duration: 220, delay: wasCarried ? 0 : 110, easing: 'cubic-bezier(0.4, 0, 1, 1)', fill: 'forwards' }).finished.then(() => ghost.remove(), () => ghost.remove());",
+  "status": "ported",
+  "where": "apps/open/chess/src/motion.rs:16-18,78-87; apps/open/chess/src/main.rs:350,593-596",
+  "found": "ported",
+  "note": "The values match. TAKEN_MS = duration::BASE (220), TAKEN_WAIT_MS 110 only when the taking piece was not carried (waits: !carried, main.rs:350), bezier(0.4,0,1,1), size 1 -> 0.3 and seen 1 -> 0. The port draws the fade as a colour blend toward the square tone (main.rs:595), not as alpha."
+ },
+ "os/apps/chess.js js: if (wasCarried) sq(m.to).querySelector('.ch-fig')?.animate([{ scale: 1.35 }, { scale: 1 }], { duration: 200, easing: 'cubic-bezier(0.2, 0, 0, 1)' }); else glide": {
+  "value": "if (wasCarried) sq(m.to).querySelector('.ch-fig')?.animate([{ scale: 1.35 }, { scale: 1 }], { duration: 200, easing: 'cubic-bezier(0.2, 0, 0, 1)' }); else glide(m.to, from, 1.2);",
+  "status": "ported",
+  "where": "apps/open/chess/src/motion.rs:7-14, 57-73; main.rs:353, 450",
+  "found": "ported",
+  "note": "A carried piece settles from 1.35 to 1 in 200 ms on ease() = cubic-bezier(0.2,0,0,1) (spring.rs:94). Otherwise it glides 260 ms with lift 1.2 on the same curve, and a castling rook glides at lift 1.0. All values match."
+ },
+ "os/apps/compass.js .cp-row [data-arrow] {transition}": {
+  "value": "color var(--fp-duration-quick) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": "apps/lib/atlas/src/compass.rs:356",
+  "found": "missing",
+  "note": "Design (compass.js:59-60): the arrow fades between ink-3 and accent over 140 ms (duration-quick) on the standard ease. Port: turned_icon(..., if turn.abs() <= FACING { accent } else { ink_3 }) switches colour within one frame. There is no fade state, and atlas has no duration::QUICK or ease() use."
+ },
+ "os/apps/compass.js js: const heading = new SpringValue(324, { spring: 'move', precision: 0.02, onUpdate: draw });": {
+  "value": "const heading = new SpringValue(324, { spring: 'move', precision: 0.02, onUpdate: draw });",
+  "status": "ported",
+  "where": "apps/lib/atlas/src/compass.rs:177,249,407-408",
+  "found": "ported",
+  "note": "Sprung::at(.., &named::MOVE, 0.02): same spring and precision. The release throw uses SETTLE with -speed*0.5 and the same projection, as in the design. Only the starting heading differs: 0.0 in the port, 324 in the design."
+ },
+ "os/apps/compass.js js: onEnd: ({ vx }) => { dragging = false; heading.to(heading.value - (project(vx, G.deceleration) * 0.5) / 3, { spring: 'settle', velocity: -vx * 0.5 }); },": {
+  "value": "onEnd: ({ vx }) => { dragging = false; heading.to(heading.value - (project(vx, G.deceleration) * 0.5) / 3, { spring: 'settle', velocity: -vx * 0.5 }); },",
+  "status": "ported",
+  "where": "apps/lib/atlas/src/compass.rs:401-409",
+  "found": "ported",
+  "note": "On release after sliding: to = heading - project(speed, gesture::DECELERATION) * 0.5 / 3, then heading.thrown(to, -speed * 0.5, &named::SETTLE). Same formula, spring and velocity."
+ },
+ "os/apps/handset.js js: deck.addEventListener('click', (e) => { if (!e.target.closest?.('[data-swap]')) return; clearTimeout(t1); mode = mode === 'code' ? 'scan' : 'code'; draw(); if (": {
+  "value": "deck.addEventListener('click', (e) => { if (!e.target.closest?.('[data-swap]')) return; clearTimeout(t1); mode = mode === 'code' ? 'scan' : 'code'; draw(); if (mode === 'scan') t1 = setTimeout(found, 2600); });",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/handset.js js: else if (k === 'update') { if (['checking', 'down', 'verify'].includes(sim.upd)) return; sim.upd = 'checking'; sim.pct = 0; sim.err = ''; api.refresh(); later(9": {
+  "value": "else if (k === 'update') { if (['checking', 'down', 'verify'].includes(sim.upd)) return; sim.upd = 'checking'; sim.pct = 0; sim.err = ''; api.refresh(); later(900, () => { sim.upd = 'down'; }); const tick = () => { if (!['down', 'verify'].includes(sim.upd)) return; sim.pct += sim.upd === 'down' ? 4 : 12; if (sim.pct >= 100) { sim.pct = 0; sim.upd = sim.upd === 'down' ? 'verify' : 'ready'; if (sim.upd === 'ready') haptic('success'); } api.refresh(); if (sim.upd !== 'ready') setTimeout(tick, 240); }; setTimeout(tick, 1200); }",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/maps.js js: const fly = (x, y, z) => { wrap(); fineness(); vx.to(x, { spring: TURNING }); vy.to(y, { spring: TURNING }); lz.to(Math.log2(z), { spring: FLY }); };": {
+  "value": "const fly = (x, y, z) => { wrap(); fineness(); vx.to(x, { spring: TURNING }); vy.to(y, { spring: TURNING }); lz.to(Math.log2(z), { spring: FLY }); };",
+  "status": "ported",
+  "where": "apps/lib/atlas/src/maps.rs:445-449",
+  "found": "ported",
+  "note": "fly() sends vx and vy on spring(0.42, 1.0), which is TURNING, and lz to log2(z) on spring(0.85, 1.0), which is FLY. Each keeps its current velocity (Sprung::to, camera.rs:84-87), like SpringValue.to."
+ },
+ "os/apps/maps.js js: const gl = new SpringValue(0, { spring: { response: 0.6, dampingRatio: 1 }, precision: 0.0004, onUpdate: (u) => { if (!glide) return; const l = glide.l0 + (glid": {
+  "value": "const gl = new SpringValue(0, { spring: { response: 0.6, dampingRatio: 1 }, precision: 0.0004, onUpdate: (u) => { if (!glide) return; const l = glide.l0 + (glide.l1 - glide.l0) * u, z = 2 ** l; lz.set(l); vx.set(glide.ax - (glide.ox / z) * glide.e); vy.set(clamp(glide.ay + glide.oy / z, YMIN, YMAX)); } });",
+  "status": "ported",
+  "where": "apps/lib/atlas/src/maps.rs:26,174,39-49,464-472,486-493",
+  "found": "ported",
+  "note": "Same spring: GLIDE = spring(0.6, 1.0) at precision 0.0004 (maps.rs:174). The height runs straight in octaves (l0 -> l1) and the middle is computed from the height so the point under the finger stays put (Closer::at). Small differences: Closer::at does not clamp y to the pole limits (YMIN/YMAX) and has no east factor (glide.e)."
+ },
+ "os/apps/maps.js js: const grown = new SpringValue(0, { spring: 'snap', onUpdate: () => ask() }); // how far the chosen marker has grown into its balloon": {
+  "value": "const grown = new SpringValue(0, { spring: 'snap', onUpdate: () => ask() }); // how far the chosen marker has grown into its balloon",
+  "status": "ported",
+  "where": "apps/lib/atlas/src/maps.rs:183, 425-428, 677-684",
+  "found": "ported",
+  "note": "`grown` is set to 0 and then goes to 1 on named::SNAP when a place is picked. The marker size is MARKER + 8t, it rises 30t, the tone mixes strong to accent, and the balloon point grows with t. This matches the design. Precision is 0.002."
+ },
+ "os/apps/maps.js js: const home = () => { const a = Math.log2(whole()), b = Math.log2(closest()); if (lz.target < a - 0.001) lz.to(a, { spring: 'snap' }); else if (lz.target > b + 0": {
+  "value": "const home = () => { const a = Math.log2(whole()), b = Math.log2(closest()); if (lz.target < a - 0.001) lz.to(a, { spring: 'snap' }); else if (lz.target > b + 0.001) lz.to(b, { spring: 'snap' }); }; // pulled out past the whole Earth, or closer than there is ground to show: it comes back",
+  "status": "todo",
+  "where": "apps/lib/atlas/src/maps.rs:464-473; apps/lib/atlas/src/camera.rs:57-59",
+  "found": "missing",
+  "note": "zoom_at clamps with camera::limited(.., true) to FARTHEST..NEAREST, so the zoom never passes its limits and nothing springs back on 'snap'. limited(.., false), the band that gives, is used only in tests (camera.rs:157). The port has no pinch. Its limits are town-scale (0.06 to 3.2), where the design's run from the whole Earth to the closest ground."
+ },
+ "os/apps/maps.js js: const lz = new SpringValue(Math.log2(view.z), { spring: 'move', precision: 0.0004, onUpdate: (v) => { view.z = 2 ** v; ask(); } });": {
+  "value": "const lz = new SpringValue(Math.log2(view.z), { spring: 'move', precision: 0.0004, onUpdate: (v) => { view.z = 2 ** v; ask(); } });",
+  "status": "ported",
+  "where": "apps/lib/atlas/src/maps.rs:173,483-488",
+  "found": "ported",
+  "note": "lz is Sprung::at(log2(FIRST), &named::MOVE, 0.0004): same spring and precision, advanced every frame."
+ },
+ "os/apps/maps.js js: const tv = new SpringValue(PEEK, { spring: 'sheet', onUpdate: (v) => { tray.style.transform = `translateY(${Math.max(0, trayH - v)}px)`; ask(); } });": {
+  "value": "const tv = new SpringValue(PEEK, { spring: 'sheet', onUpdate: (v) => { tray.style.transform = `translateY(${Math.max(0, trayH - v)}px)`; ask(); } });",
+  "status": "ported",
+  "where": "apps/lib/atlas/src/maps.rs:184,375-378,405",
+  "found": "ported",
+  "note": "tray = Sprung::at(PEEK, &named::SHEET, 0.2). tray_top = BOTTOM - min(value, TRAY), which matches translateY(max(0, trayH - v)). Throws use thrown(to, velocity, &named::SHEET)."
+ },
+ "os/apps/maps.js js: const vx = new SpringValue(0, { spring: 'settle', onUpdate: (v) => { view.x = v; ask(); } }), vy = new SpringValue(0, { spring: 'settle', onUpdate: (v) => { vie": {
+  "value": "const vx = new SpringValue(0, { spring: 'settle', onUpdate: (v) => { view.x = v; ask(); } }), vy = new SpringValue(0, { spring: 'settle', onUpdate: (v) => { view.y = clamp(v, YMIN, YMAX); ask(); } });",
+  "status": "todo",
+  "where": "apps/lib/atlas/src/maps.rs:171-172, 203",
+  "found": "partial",
+  "note": "Same spring: vx and vy are Sprung on named::SETTLE (0.55/1), in metres as in the design. Differs: precision is 0.5 m in the port against the design default 0.05 (spring.js:75), so it stops 10x sooner. At NEAREST (3.2 px/m) that end-step is up to 1.6 px. The design also clamps view.y to YMIN/YMAX (10 degrees from the poles, maps.js:92, 95), and camera() uses vy unclamped. That clamp cannot matter at the port's town-scale zoom range (FARTHEST 0.06, camera.rs:23)."
+ },
+ "os/apps/maps.js js: cv.addEventListener('wheel', (e) => { e.preventDefault(); const [px, py] = at(e); zoomAt(px, py, Math.exp(-e.deltaY * (e.ctrlKey ? 0.012 : 0.0024)), false); cle": {
+  "value": "cv.addEventListener('wheel', (e) => { e.preventDefault(); const [px, py] = at(e); zoomAt(px, py, Math.exp(-e.deltaY * (e.ctrlKey ? 0.012 : 0.0024)), false); clearTimeout(back); back = setTimeout(home, 160); }, { passive: false });",
+  "status": "n/a",
+  "where": "-",
+  "found": "n/a",
+  "note": "Mouse wheel / trackpad zoom with a 160 ms return timer: desktop input only, the phone has none."
+ },
+ "os/apps/maps.js js: if (e.target.closest?.('[data-globe]')) { haptic('commit'); if (EARTH * 2 ** lz.target > mp.clientWidth * 3) { pick(null); lz.to(Math.log2(whole()), { spring: F": {
+  "value": "if (e.target.closest?.('[data-globe]')) { haptic('commit'); if (EARTH * 2 ** lz.target > mp.clientWidth * 3) { pick(null); lz.to(Math.log2(whole()), { spring: FLY }); } else fly(0, 0, 0.24); } // out to the whole Earth, or back from it",
+  "status": "todo",
+  "where": "apps/lib/atlas/src/maps.rs:4, 444-450; apps/lib/atlas/src/camera.rs:19-23",
+  "found": "missing",
+  "note": "The port has no globe key and no zoom out to the whole Earth. maps.rs:4 says the Earth beyond the town is not built, and FARTHEST is 0.06. The FLY spring (0.85, 1) exists only in fly() (maps.rs:449). The Locate key and picking a place use it; no globe toggle does."
+ },
+ "os/apps/meld.js .ml-ladder i {transition}": {
+  "value": "background-color var(--fp-duration-base) var(--fp-ease-standard), scale var(--fp-spring-snap-duration) var(--fp-spring-snap)",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/meld.js .ml-say {transition}": {
+  "value": "opacity var(--fp-duration-quick) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/meld.js js: os.on((key) => { if (['theme', 'appearance', 'ground', 'box'].includes(key)) setTimeout(size, 60); });": {
+  "value": "os.on((key) => { if (['theme', 'appearance', 'ground', 'box'].includes(key)) setTimeout(size, 60); });",
+  "status": "todo",
+  "where": ""
+ },
+ "os/apps/music.js js: const x = new SpringValue(0, { spring: 'throw', onUpdate: (v) => { stage.style.transform = `translateX(${v}px)`; stage.style.opacity = String(1 - Math.min(1, Ma": {
+  "value": "const x = new SpringValue(0, { spring: 'throw', onUpdate: (v) => { stage.style.transform = `translateX(${v}px)`; stage.style.opacity = String(1 - Math.min(1, Math.abs(v) / 320) * 0.7); } });",
+  "status": "ported",
+  "where": "apps/open/music/src/faceplate.rs:331, 341-349, 562, 589-595, 832-836",
+  "found": "ported",
+  "note": "The swing is a Motion on spring::THROW, follows dx and is released with vx. Past W/2 (projected with DECELERATION_FAST) it leaves to ±(W+48) and the next one comes in from the other side on THROW. Small differences: the dimming is drawn as the ink mixed toward chassis by 1 - min(1,|v|/(W-40)=320)*0.7, not as element opacity. The step fires once the value is within 1 px of `far`, not at the spring's .then()."
+ },
+ "os/apps/music.js js: if (Math.abs(rest) > w / 2) { const d = rest < 0 ? 1 : -1; haptic('tick'); x.to(-d * (w + 48), { velocity: vx }).then(() => { step(d); x.set(d * (w + 48)); x.to": {
+  "value": "if (Math.abs(rest) > w / 2) { const d = rest < 0 ? 1 : -1; haptic('tick'); x.to(-d * (w + 48), { velocity: vx }).then(() => { step(d); x.set(d * (w + 48)); x.to(0, { spring: 'throw' }); }); }",
+  "status": "ported",
+  "where": "apps/open/music/src/faceplate.rs:331,342-349,589-596,834-835",
+  "found": "ported",
+  "note": "Same: the swing runs on THROW, rest = value + project(vx, DECELERATION_FAST), past W/2 it goes to -d*(W+48) with the finger's velocity, then is set at d*(W+48) and returns to 0 on THROW. The ink fades by |x|/320*0.7. Small differences: the step fires once |x| >= far-1 rather than when the spring settles, and there is no tick haptic."
+ },
+ "os/apps/pixels.js .px-board i::before {transition}": {
+  "value": "scale var(--fp-spring-snap-duration) var(--fp-spring-snap), opacity var(--fp-duration-fast) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": "apps/open/pixels/src/main.rs:52-55, 316, 333, 475-483",
+  "found": "partial",
+  "note": "The port moves each place from 0.3 to 1 on spring::SNAP (precision 0.002), as authored for scale. Its opacity (0.16 to 1) is derived from that scale rather than run as its own fade. However, the authored declaration uses --fp-duration-fast, which is defined nowhere at 22be50b, so the whole transition is invalid in the browser. The preview switches dots at once. The phone therefore animates where the preview does not."
+ },
+ "os/apps/pixels.js js: const step = () => { for (let i = 0; i < N * N; i++) if (far(i) === ring && grid[i] !== next[i]) { grid[i] = next[i]; cells[i].toggleAttribute('data-on', !!next": {
+  "value": "const step = () => { for (let i = 0; i < N * N; i++) if (far(i) === ring && grid[i] !== next[i]) { grid[i] = next[i]; cells[i].toggleAttribute('data-on', !!next[i]); } haptic('tick'); if (++ring < 8) busy = setTimeout(step, 46); else { board.removeAttribute('data-busy'); haptic('success'); show(); } };",
+  "status": "ported",
+  "where": "apps/open/pixels/src/main.rs:62-63,456-470",
+  "found": "ported",
+  "note": "8 rings, 46 ms apart (RING_MS 46, RINGS 8), laid from the middle out and changing only the places that differ. The preview is shown at the end. Lit dots spring on SNAP (main.rs:482). Not a movement: the haptic tick per ring and success at the end are absent; main.rs:24 says an app has no way to make one."
+ },
+ "os/apps/settings.js js: os.on((k) => { if (STRUCTURE.has(k)) { clearTimeout(later); later = setTimeout(refresh, 280); } });": {
+  "value": "os.on((k) => { if (STRUCTURE.has(k)) { clearTimeout(later); later = setTimeout(refresh, 280); } });",
+  "status": "todo",
+  "where": "apps/open/settings/src/faceplate.rs:541-547, 907",
+  "found": "missing",
+  "note": "Design (settings.js:143, 216): after a structural setting changes (look, corner, density, appearance, theme, ...), Settings waits 280 ms, debounced, before rebuilding the page. Port: Act::Set applies the value and the page is drawn in its new structure on the next frame, with no delay. A grep for 280/later/debounce in settings/src finds only layout constants. The segmented thumb still finishes its SNAP glide across the redraw, because seg_at keeps its Motion."
+ },
+ "os/apps/store.js .st-key > * {transition}": {
+  "value": "opacity var(--fp-duration-fast) var(--fp-ease-standard), scale var(--fp-spring-move-duration) var(--fp-spring-move)",
+  "status": "ported",
+  "where": "apps/open/store/src/main.rs:848-862; apps/open/store/src/motion.rs:40-62",
+  "found": "ported",
+  "note": "In effect the port matches what the preview shows. The authored rule (store.js:30) fades opacity over var(--fp-duration-fast) and scales 0.6 to 1 on spring-move. But --fp-duration-fast is defined nowhere at 22be50b: dist/tokens.js has only flash, quick, base and slow, and git grep finds it only in store.js:30 and pixels.js:82. The whole transition declaration is therefore invalid at computed-value time, and the browser swaps the glyph at once. The port also swaps download / spinner / check / open within one frame. The check's 360 ms wipe-in (st-check, duration-slow) is separate and is ported (motion.rs:16). If the token is ever defined, this becomes missing: no 0.6 to 1 scale on move and no opacity fade."
+ },
+ "os/apps/store.js /* a bar. The picture and the key each stand in a square of 40, 12 from the top, the bottom and their side */ .st-item {transition}": {
+  "value": "color var(--fp-duration-slow) var(--fp-ease-standard)",
+  "status": "ported",
+  "where": "apps/open/store/src/motion.rs:19, 114-116; apps/open/store/src/main.rs:905-909",
+  "found": "ported",
+  "note": "An app that arrives takes ink_1 from ink_3 over TINT_MS = duration::SLOW (360 ms) on the standard ease. Removal is instant in both: the design re-renders the row."
+ },
+ "os/apps/store.js @keyframes st-check": {
+  "value": "from { clip-path: inset(0 100% 0 0); } to { clip-path: inset(0 0 0 0); }",
+  "status": "ported",
+  "where": "apps/open/store/src/motion.rs:16,83-85,104-106; apps/open/store/src/main.rs:919",
+  "found": "ported",
+  "note": "The check mark draws itself from left to right (a clip share) over CHECK_MS = duration::SLOW (360 ms) on standard (0.2,0,0,1), matching 'st-check var(--fp-duration-slow) var(--fp-ease-standard)'."
+ },
+ "os/apps/store.js js: fill.animate([{ opacity: 1, clipPath: 'inset(0 0 0 0)' }, { opacity: 0.6, clipPath: 'inset(0 0 0 100%)' }], { duration: 360 * k, easing: 'cubic-bezier(0.3, 0, 0": {
+  "value": "fill.animate([{ opacity: 1, clipPath: 'inset(0 0 0 0)' }, { opacity: 0.6, clipPath: 'inset(0 0 0 100%)' }], { duration: 360 * k, easing: 'cubic-bezier(0.3, 0, 0, 1)' }).finished.then(() => { fill.style.width = '0'; }, () => {});",
+  "status": "ported",
+  "where": "apps/open/store/src/motion.rs:11-13,93-101; apps/open/store/src/main.rs:894",
+  "found": "ported",
+  "note": "wipe(): WIPE_MS = duration::SLOW (360 ms), bezier(0.3,0,0,1). The share cut from the left goes 0 -> 1 and the tone goes 1 -> 0.6 (WIPE_FADE). The design's timeScale factor k corresponds to the port's held/slow clock."
+ },
+ "os/apps/store.js om left to right, stands a moment, and gives way to the open mark */ .st-item[data-state=\"done\"] .st-key [data-p=\"done\"] {animation}": {
+  "value": "st-check var(--fp-duration-slow) var(--fp-ease-standard) both",
+  "status": "ported",
+  "where": "apps/open/store/src/motion.rs:16,83-85,104-105; apps/open/store/src/main.rs:852-856,918-920",
+  "found": "ported",
+  "note": "st-check is a clip-path wipe from left to right over 360 ms (duration::SLOW) on cubic-bezier(0.2,0,0,1). The port clips the check glyph to glyph*drawn from its left, with drawn = standard(ms/CHECK_MS)."
+ },
+ "os/isle.js js: const g = new SpringValue(0, { spring: OPEN, precision: 0.001, onUpdate: place });": {
+  "value": "const g = new SpringValue(0, { spring: OPEN, precision: 0.001, onUpdate: place });",
+  "status": "todo",
+  "where": "apps/open/notes/src/main.rs:413-416, 649-655, 863-868; apps/open/recorder/src/kit.rs:389-390; apps/open/pixels/src/main.rs:1145-1146",
+  "found": "partial",
+  "note": "The design comes in on OPEN (0.42, 0.74, a slight overshoot) and leaves on CLOSE (0.34, 1), at precision 0.001. In the port only Notes moves its notice, on spring::MOVE (0.35, 1) both ways at precision 0.002, so there is no overshoot and the timing differs. Recorder and Pixels draw the notice standing at NOTICE_TOP. The port has no (0.42, 0.74) spring; the nearest is Home's PULLED (0.44, 0.74) in pull.rs."
+ },
+ "os/isle.js js: function hide(velocity = 0) { clearTimeout(timer); if (!shown) return; shown = false; g.to(0, { spring: CLOSE, velocity }).then((done) => { if (done && !shown) ": {
+  "value": "function hide(velocity = 0) { clearTimeout(timer); if (!shown) return; shown = false; g.to(0, { spring: CLOSE, velocity }).then((done) => { if (done && !shown) el.hidden = true; }); }",
+  "status": "todo",
+  "where": "apps/open/notes/src/main.rs:413-416, 649-655, 863-868; apps/open/recorder/src/kit.rs:389-390; apps/open/pixels/src/main.rs:1088-1089, 1145-1146",
+  "found": "partial",
+  "note": "Only Notes moves its notice. It leaves after 4000 ms on spring::MOVE (0.35, 1, precision 0.002) with velocity 0 and slides up by NOTICE_TOP + NOTICE_HIGH. The design leaves on CLOSE (0.34, 1) with the push-up velocity (vy/70). Its plate shrinks back to the 72x24 island: width and height lerp, translate to -44, inner scale to 0.9, and a fade. The port's notice cannot be pushed up, so it never gets a velocity. The Recorder and Pixels notices stand at NOTICE_TOP and vanish with no movement."
+ },
+ "os/isle.js js: onEnd: ({ vy }) => { if (g.value < 0.6 || vy < -260) hide(vy / 70); else { g.to(1, { spring: OPEN }); timer = setTimeout(() => hide(), 2400); } } });": {
+  "value": "onEnd: ({ vy }) => { if (g.value < 0.6 || vy < -260) hide(vy / 70); else { g.to(1, { spring: OPEN }); timer = setTimeout(() => hide(), 2400); } } });",
+  "status": "todo",
+  "where": "apps/open/notes/src/main.rs:649-655, 862-873; apps/lib/violet/src/faceplate/parts.rs:373-392 (NOTICE_TOP, notice)",
+  "found": "missing",
+  "note": "Design (isle.js:38-40): the notice is dragged on y (g = 1 + dy/70, clamped 0..1.08). On release it hides when g < 0.6 or vy < -260 (CLOSE 0.34/1 with velocity vy/70). Otherwise it springs back on OPEN (0.42/0.74), and a 2400 ms timer re-arms. Port: no notice takes a touch: no drag, no throw-off, no re-open, no 2400 ms re-arm. Notes drops its notice in and out by timer on spring::MOVE (0.35/1, precision 0.002), not OPEN/CLOSE. It also moves the whole plate down instead of growing it from 72x24 at the island. Pixels and Recorder draw it at NOTICE_TOP with no movement. The notice sits below the band (TOP + 12), so this is not blocked."
+ },
+ "os/isle.js js: shown = true; g.to(1, { spring: OPEN }); timer = setTimeout(() => hide(), duration);": {
+  "value": "shown = true; g.to(1, { spring: OPEN }); timer = setTimeout(() => hide(), duration);",
+  "status": "todo",
+  "where": "apps/open/notes/src/main.rs:112-113, 413-416, 649-655, 863-868; apps/open/pixels/src/main.rs:1145-1146; apps/open/recorder/src/kit.rs:389-390",
+  "found": "partial",
+  "note": "Only Notes moves its notice. It drops in from above and leaves after 4000 ms, as the design's duration, but on spring::MOVE (0.35, 1, precision 0.002) both ways. The design comes in on OPEN (0.42, 0.74; a slight overshoot, precision 0.001) and leaves on CLOSE (0.34, 1). It grows out of the island instead of dropping. The Pixels (2000 ms) and Recorder notices stand at NOTICE_TOP with no motion."
+ },
+ "os/looks.css yle sheet: the roles on the screen and the roles on everything that is a box. Nothing of it is here. */ .os-band::before {transition}": {
+  "value": "background-color var(--fp-duration-base) var(--fp-ease-standard)",
+  "status": "blocked",
+  "where": "system/compositor (status band)",
+  "found": "blocked",
+  "note": ".os-band is the status bar band (shell.js:249, os.css:127-132). Its background colour change lives only in the top band, which system/compositor draws."
+ },
+ "os/os.css .ag-isle > .ag-orb, .ag-isle > .ag-line {transition}": {
+  "value": "color var(--fp-duration-base) var(--fp-ease-standard)",
+  "status": "blocked",
+  "where": "design os/os.css:95,226 (.ag-isle, the island at the top edge); port system/compositor",
+  "found": "blocked",
+  "note": "The colour fade (220 ms, ease-standard) of the orb or line inside the island happens only in the top band, which the compositor draws."
+ },
+ "os/os.css .ag-listen canvas {transition}": {
+  "value": "color var(--fp-duration-base) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": "apps/open/agent/src/faceplate.rs:556-560",
+  "found": "missing",
+  "note": "Design (os.css:235, 259): the listening figure fades between ink-1 and accent over 220 ms (duration-base) on the standard ease. Port: draw_figure sets `color = if thinking || speaking { accent } else { ink_1 }` each frame, so the colour jumps."
+ },
+ "os/os.css .ag-said .ag-orb-s, .ag-said .ag-line-s {transition}": {
+  "value": "color var(--fp-duration-base) var(--fp-ease-standard)",
+  "status": "n/a",
+  "where": "reference os/os.css:97-98 (.ag-said { display: none; })",
+  "found": "n/a",
+  "note": "This is dead markup in the reference: since round 17, .ag-said (the answer written into the island) is display:none, so the colour transition never shows. It would also be inside the island in the top band (blocked)."
+ },
+ "os/os.css .ag-says i {transition}": {
+  "value": "background-color var(--fp-duration-base) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "os/os.css .ag-tip {animation}": {
+  "value": "ag-rise var(--fp-duration-slow) var(--fp-ease-standard) backwards",
+  "status": "todo",
+  "where": "apps/open/agent/src/faceplate.rs:327-340",
+  "found": "missing",
+  "note": "The four tips are drawn in place and fully opaque from the first frame. In the design each one rises 16 px from opacity 0 over 360 ms (duration-slow) on ease-standard, with a delay of i*50 + 80 ms."
+ },
+ "os/os.css .hs-finger circle {transition}": {
+  "value": "opacity var(--fp-duration-base) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": ""
+ },
+ "os/os.css .hs-ring {animation}": {
+  "value": "hs-ring 0.5s linear(0, 0.3, 0.51, 0.66, 0.76, 0.83, 0.88, 0.92, 0.94, 0.96, 0.97, 0.98, 0.99, 1) both",
+  "status": "todo",
+  "where": ""
+ },
+ "os/os.css .os-agentwin[data-phase=\"thinking\"] .ag-says i {animation}": {
+  "value": "ag-think 0.8s ease-in-out infinite alternate",
+  "status": "todo",
+  "where": ""
+ },
+ "os/os.css .os-bin-lid {transition}": {
+  "value": "rotate 0.3s linear(0, 0.2979, 0.5071, 0.6539, 0.757, 0.8294, 0.8802, 0.9159, 0.9409, 0.9585, 0.9709, 0.9795, 0.9856, 0.9899, 0.9929, 0.995, 1)",
+  "status": "todo",
+  "where": ""
+ },
+ "os/os.css .os-cell {transition}": {
+  "value": "scale var(--fp-duration-quick) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": "apps/open/home/src/bento.rs:420-423",
+  "found": "missing",
+  "note": "Design (os.css:44-45): a lifted tile scales to 1.04, transitioning over 140 ms (duration-quick) on the standard ease. Port: the lifted tile is offset to follow the finger at its own size (r.offset) with no scale and no transition. The 'larger' in draw_done refers to the Remove key, not the tile."
+ },
+ "os/os.css .os-done {transition}": {
+  "value": "translate var(--fp-spring-snap-duration) var(--fp-spring-snap), background-color var(--fp-duration-quick) var(--fp-ease-standard), scale var(--fp-duration-quick) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": "apps/open/home/src/bento.rs:608-637",
+  "found": "missing",
+  "note": "The Done/Remove key is drawn still at its place whenever editing is on. In the design it slides up from below (translate 100% + 32 px) on the snap spring, and back down. The fault colour swaps at once, where the design takes 140 ms on ease-standard. Over Remove the key grows at once, by 6% of its height on every edge. The design scales it to 1.12 over 140 ms on ease-standard."
+ },
+ "os/os.css .os-editing .os-cell {animation}": {
+  "value": "os-tremble 0.14s ease-in-out infinite alternate",
+  "status": "ported",
+  "where": "apps/open/home/src/tremble.rs:12-14,19-45; apps/open/home/src/main.rs:795-810",
+  "found": "ported",
+  "note": "Matches: ±0.7°, 0.14 s each way, CSS ease-in-out (0.42,0,0.58,1), alternating, tile i 0.037 s ahead, turned on its middle, redrawn each DISPLAY_PERIOD. Gap from the companion rule os.css:42: even tiles should run 0.16 s with alternate-reverse, but the port uses 0.14 s and the same direction for every tile, so neighbours never move in opposite phase. That is the likely cause of 'they wiggle more' in the preview. The port also stops all trembling while a tile is lifted (main.rs:795, home.lifted.is_none())."
+ },
+ "os/os.css .os-screen::after {transition}": {
+  "value": "opacity var(--fp-duration-base) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": "runtime/open/power.rs:89-103",
+  "found": "missing",
+  "note": "In the design, going to sleep, a stone-950 cover fades in over duration-base (220 ms) on ease-standard, and fades out on wake. In the port, screen_off fills the whole panel black at once (device::fill, power.rs:98) and then turns the panel off. There is no fade either way."
+ },
+ "os/os.css .os-searchbar > * {transition}": {
+  "value": "opacity var(--fp-duration-quick) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": "apps/open/home/src/bento.rs:579-586 (label), 575 (plate), 592-593 (mic)",
+  "found": "partial",
+  "note": "Design (os.css:64-66): in edit mode every child of the bar (the field plate and the mic key) goes to opacity 0.35, fading over 140 ms (duration-quick) on cubic-bezier(0.2,0,0,1). Port: only the label's ink is dimmed, as mix(key, ink, 0.35), and it changes within one frame. The plate (fp::plate boxes.key) and the accent mic key are drawn at full strength. There is no fade."
+ },
+ "os/os.css .os-sz i {transition}": {
+  "value": "background-color var(--fp-duration-base, 200ms) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": "apps/open/home/src/bento.rs:508-530; apps/open/home/src/main.rs:571-576",
+  "found": "missing",
+  "note": "Design (os.css:55-56): each square of the size key fades its background between line-strong and ink-1 over duration-base (220 ms) on the standard ease. Port: the 8 squares are drawn ink_1 or the mixed line_strong from the cell's size. After resize() and arrange() they change within one frame. The key's 1 to 1.25 to 1 pulse (260 ms) is also absent."
+ },
+ "os/os.css /* Home runs through to the top edge: there the status bar has no casing behind it (shell: through) */ .os-band::before {transition}": {
+  "value": "opacity var(--fp-duration-quick) var(--fp-ease-standard)",
+  "status": "blocked",
+  "where": "system/compositor/status_band.rs",
+  "found": "blocked",
+  "note": "This is the backing of the status band (a fade over 140 ms when Home runs through to the top). It lives only in the top band, which system/compositor draws."
+ },
+ "os/os.css /* an empty conversation: the sphere at rest, and what could be asked rising into place */ .ag-first {transition}": {
+  "value": "color var(--fp-duration-base) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": "apps/open/agent/src/faceplate.rs:556-560",
+  "found": "missing",
+  "note": "Design (os.css:235, 262): the first-screen figure fades between ink-1 and accent (thinking/speaking) over 220 ms (duration-base) on the standard ease. Port: draw_figure picks `if thinking || speaking { accent } else { ink_1 }` each frame, so the colour jumps. orb.rs and voice.rs take the colour as given."
+ },
+ "os/os.css @keyframes ag-rise": {
+  "value": "from { opacity: 0; translate: 0 var(--fp-space-16); }",
+  "status": "todo",
+  "where": "apps/open/agent/src/faceplate.rs:320-340",
+  "found": "missing",
+  "note": "The 'Ask,' heading and the TIPS tiles of an empty conversation are drawn in place and fully opaque from the first frame. The design's ag-rise moves them from translateY 16 px and opacity 0 to none over 360 ms on ease-standard, with a delay of i*50 + 80 ms (os.css)."
+ },
+ "os/os.css @keyframes ag-think": {
+  "value": "to { opacity: 0.25; }",
+  "status": "todo",
+  "where": ""
+ },
+ "os/os.css @keyframes hs-ring": {
+  "value": "from { opacity: 0; scale: 0.82; }",
+  "status": "todo",
+  "where": ""
+ },
+ "os/os.css @keyframes os-grain": {
+  "value": "0% { background-position: 0 0, 0 0; } 25% { background-position: 37px 11px, 0 0; } 50% { background-position: 13px 43px, 0 0; } 75% { background-position: 51px 29px, 0 0; }",
+  "status": "todo",
+  "where": ""
+ },
+ "os/os.css @keyframes os-tremble": {
+  "value": "from { rotate: -0.7deg; } to { rotate: 0.7deg; }",
+  "status": "todo",
+  "where": "apps/open/home/src/tremble.rs:12-14, 36-45; apps/open/home/src/main.rs:787-811; apps/open/home/src/bento.rs:424-427",
+  "found": "partial",
+  "note": "The keyframe itself matches: -0.7 deg to 0.7 deg, 0.14 s each way, ease-in-out, tile i 0.037 s ahead, turned about its middle. Differs: (1) os.css:42 `.os-editing .os-cell:nth-child(even) { animation-direction: alternate-reverse; animation-duration: 0.16s; }`. Every second tile turns the opposite way and more slowly, so neighbours rock against each other and drift in and out of phase. tremble::angle gives every tile 0.14 s and the same direction. (2) While a tile is carried, the port stops the tremble for all tiles (main.rs:787, 795, `home.lifted.is_none()`). It draws the others with a leftover ±1 px vertical bob instead (bento.rs:424-427, 140/160 ms by parity). In the design only the lifted cell stops (os.css:45) and the rest keep trembling. (3) Reduced motion (os.css:43) is not honoured."
+ },
+ "os/os.css data-accentkey=\"live\"] fp-button[variant=\"accent\"]:not([disabled])::part(surface), [data-accentkey=\"live\"] .os-offer-key {animation}": {
+  "value": "os-grain 0.5s steps(1) infinite",
+  "status": "todo",
+  "where": ""
+ },
+ "os/os.css o sides stand in the corners the status bar's time and charge step back, so nothing is printed through them) */ .os-band {transition}": {
+  "value": "opacity var(--fp-duration-base) var(--fp-ease-standard)",
+  "status": "blocked",
+  "where": "system/compositor (status band)",
+  "found": "blocked",
+  "note": "This fades the status band's opacity over 220 ms when the agent's edge or voices are shown. It lives only in the top band, which the port may not change."
+ },
+ "os/os.css then it takes its room beside the word with its lid open, and when the tile is let go the lid shuts on it */ .os-bin {transition}": {
+  "value": "width 0.18s cubic-bezier(0.2, 0, 0, 1), margin-right 0.18s cubic-bezier(0.2, 0, 0, 1), opacity 0.18s cubic-bezier(0.2, 0, 0, 1)",
+  "status": "todo",
+  "where": ""
+ },
+ "os/pane.js js: const pos = new SpringValue(size(), { spring: 'sheet', onUpdate: (v) => { el.style.transform = horizontal ? `translateX(${v}px)` : `translateY(${v}px)`; } });": {
+  "value": "const pos = new SpringValue(size(), { spring: 'sheet', onUpdate: (v) => { el.style.transform = horizontal ? `translateX(${v}px)` : `translateY(${v}px)`; } });",
+  "status": "todo",
+  "where": "apps/open/music/src/main.rs:942-952; apps/open/recorder/src/main.rs:1434-1443; apps/open/notes/src/main.rs:769-771, 836-837; apps/open/pixels/src/main.rs:636-638, 1063-1064; apps/open/settings/src/main.rs:339-349",
+  "found": "partial",
+  "note": "Music and Recorder slide their panes in on spring::SHEET (0.42, 1), as in the design. Notes, Pixels and Settings now slide on fp::interactions::push::SPRING (0.35, 1) instead of 'sheet' (0.42, 1). They also shift what lies under by push::UNDER, 0.3 of the travel, which pane.js does not do. This came in with commit b0bdbf1 ('Faceplate 0.21')."
+ },
+ "os/pane.js js: const pos = new SpringValue(size(), { spring: rest, onUpdate: (v) => { el.style.transform = horizontal ? `translateX(${v}px)` : `translateY(${v}px)`; if (under)": {
+  "value": "const pos = new SpringValue(size(), { spring: rest, onUpdate: (v) => { el.style.transform = horizontal ? `translateX(${v}px)` : `translateY(${v}px)`; if (under) under.style.translate = v >= size() - 0.5 ? '' : `${(-(size() - v) * PUSH.under).toFixed(2)}px 0`; } });",
+  "status": "todo",
+  "where": ""
+ },
+ "os/pane.js js: else pos.to(0, { spring: Math.abs(v) > G['flick-velocity'] ? 'throw' : 'sheet', velocity: v });": {
+  "value": "else pos.to(0, { spring: Math.abs(v) > G['flick-velocity'] ? 'throw' : 'sheet', velocity: v });",
+  "status": "todo",
+  "where": "apps/open/notes/src/main.rs:1113-1122; apps/open/pixels/src/main.rs:992-1004, 1063-1064; apps/open/music/src/main.rs:942-952; apps/open/recorder/src/main.rs:1434-1443",
+  "found": "partial",
+  "note": "Notes and Pixels spring a dragged-back pane home with the release speed and choose by |v| > 300 (push::FLICK, the same as flick-velocity). Above it they use push::THROWN (0.4, 0.8), the same values as 'throw', so that matches. Below it they use push::SPRING (0.35, 1) instead of 'sheet' (0.42, 1). The Music and Recorder panes cannot be dragged back at all."
+ },
+ "os/pane.js js: else pos.to(0, { spring: Math.abs(v) > G['flick-velocity'] ? 'throw' : rest, velocity: v });": {
+  "value": "else pos.to(0, { spring: Math.abs(v) > G['flick-velocity'] ? 'throw' : rest, velocity: v });",
+  "status": "todo",
+  "where": ""
+ },
+ "os/pane.js js: pos.to(size(), { spring: Math.abs(velocity) > G['flick-velocity'] ? 'throw' : 'sheet', velocity }).then((done) => { if (done) { el.remove(); } });": {
+  "value": "pos.to(size(), { spring: Math.abs(velocity) > G['flick-velocity'] ? 'throw' : 'sheet', velocity }).then((done) => { if (done) { el.remove(); } });",
+  "status": "todo",
+  "where": "apps/open/notes/src/main.rs:783-792, 836-837; apps/open/pixels/src/main.rs:640-647, 996-1001, 1063-1064; apps/open/music/src/main.rs:942-952; apps/open/recorder/src/main.rs:1434-1443; apps/open/settings/src/main.rs:339-349",
+  "found": "partial",
+  "note": "On a drag release, Notes and Pixels choose by |v| > 300 and keep the finger's velocity. Above it they use push::THROWN (0.4, 0.8), the same as 'throw'. Below it they use push::SPRING (0.35, 1) instead of 'sheet' (0.42, 1). Pixels' close key uses aim(1.0) on SPRING with the velocity it already has. Settings closes on push::SPRING with zero velocity. Music and Recorder close with pos.to(far, 0.0) on SHEET, which matches the no-velocity case, but never carry a flick's velocity."
+ },
+ "os/pane.js js: pos.to(size(), { spring: Math.abs(velocity) > G['flick-velocity'] ? 'throw' : rest, velocity }).then((done) => { if (done) { el.remove(); if (under) under.style": {
+  "value": "pos.to(size(), { spring: Math.abs(velocity) > G['flick-velocity'] ? 'throw' : rest, velocity }).then((done) => { if (done) { el.remove(); if (under) under.style.translate = ''; } });",
+  "status": "todo",
+  "where": ""
+ },
+ "os/shell.js js: bar.style.visibility = 'visible'; sp.to(state.searchBar === 'pull' ? 1 : 0, { spring: pulled ? PULLED : 'sheet', velocity }); go.to(1);": {
+  "value": "bar.style.visibility = 'visible'; sp.to(state.searchBar === 'pull' ? 1 : 0, { spring: pulled ? PULLED : 'sheet', velocity }); go.to(1);",
+  "status": "ported",
+  "where": "apps/open/home/src/pull.rs:26,159-165,151-157,189-196",
+  "found": "ported",
+  "note": "open() sends sp to 1 (or 0 with 'always') on PULLED spring(0.44,0.74) after a pull, or SHEET otherwise, with the release velocity in reach-heights/s. go goes to 1 on SHEET. Edge case: the design's go.to(1) keeps go's current velocity, while the port's go.to(1.0, 0.0) (pull.rs:163) resets it to 0. This differs only when caught mid-flight."
+ },
+ "os/shell.js js: c.animate([{ transformOrigin: '0 0', transform: `translate(${a.left - b.left}px, ${a.top - b.top}px) scale(${a.width / b.width}, ${a.height / b.height})` }, { t": {
+  "value": "c.animate([{ transformOrigin: '0 0', transform: `translate(${a.left - b.left}px, ${a.top - b.top}px) scale(${a.width / b.width}, ${a.height / b.height})` }, { transformOrigin: '0 0', transform: 'none' }], { duration: 320 / motion.timeScale, easing: 'cubic-bezier(0.2, 0, 0, 1)' });",
+  "status": "todo",
+  "where": "apps/open/home/src/main.rs:506-512; apps/open/home/src/bento.rs:202-205",
+  "found": "missing",
+  "note": "The design's glide() is a FLIP of every Home tile whose place or size changed (exchange, resize, remove), over 320 ms on cubic-bezier(0.2,0,0,1). In the port s.apps is reordered and home.arrange() re-packs the cells at once, so the tiles jump. A search of the home app for 320, glide and FLIP finds nothing."
+ },
+ "os/shell.js js: cell.animate([{ scale: 1.04, opacity: 1 }, { scale: 0.3, opacity: 0 }], { duration: 180 / motion.timeScale, easing: 'cubic-bezier(0.4, 0, 1, 1)', fill: 'forward": {
+  "value": "cell.animate([{ scale: 1.04, opacity: 1 }, { scale: 0.3, opacity: 0 }], { duration: 180 / motion.timeScale, easing: 'cubic-bezier(0.4, 0, 1, 1)', fill: 'forwards' }).finished.then(() => glide(() => { if (catalogue.some((e) => e.id === id) && !state.installed.includes(id)) os.dismiss(id); else os.remove(id); }));",
+  "status": "todo",
+  "where": "apps/open/home/src/main.rs:565-566, 578; apps/open/home/src/bento.rs:202-205",
+  "found": "missing",
+  "note": "A tile dropped on Remove goes into layout.hidden, and the grid is re-packed at once (arrange). The tile does not shrink from 1.04 to 0.3 and fade over 180 ms on cubic-bezier(0.4,0,1,1). The other tiles jump instead of gliding. The home app has no Motion outside pull.rs."
+ },
+ "os/shell.js js: cell.animate([{ scale: 1.04, opacity: 1 }, { translate: to, scale: 0.12, opacity: 0 }], { duration: (F.swallow * 1000) / motion.timeScale, easing: 'cubic-bezier": {
+  "value": "cell.animate([{ scale: 1.04, opacity: 1 }, { translate: to, scale: 0.12, opacity: 0 }], { duration: (F.swallow * 1000) / motion.timeScale, easing: 'cubic-bezier(0.4, 0, 1, 1)', fill: 'forwards' }).finished.then(() => setTimeout(() => glide(() => { if (catalogue.some((e) => e.id === id) && !state.installed.includes(id)) os.dismiss(id); else os.remove(id); }), Math.max(0, F.bin.shutAfter + F.bin.lidShuts + 0.05 - F.swallow) * 1000)); // (the others close up once the lid is shut)",
+  "status": "todo",
+  "where": ""
+ },
+ "os/shell.js js: const back = [new SpringValue(0, { spring: 'move', onUpdate: (v) => { tx = v; show(); } }), new SpringValue(0, { spring: 'move', onUpdate: (v) => { ty = v; show": {
+  "value": "const back = [new SpringValue(0, { spring: 'move', onUpdate: (v) => { tx = v; show(); } }), new SpringValue(0, { spring: 'move', onUpdate: (v) => { ty = v; show(); } })];",
+  "status": "todo",
+  "where": "apps/open/home/src/main.rs:562-577; apps/open/home/src/bento.rs:420-423",
+  "found": "missing",
+  "note": "Design (shell.js:336, 360-362): on release the carried tile's translate (tx, ty) springs back to 0 on two 'move' springs (0.35/1), starting with the release velocity vx/vy. Port: TOUCH_UP takes home.lifted, then arrange() and draw(), so the tile appears in its cell within one frame. No Motion holds the offset. The drop into Remove (scale 1.04 to 0.3, opacity 0, 180 ms, cubic-bezier(0.4,0,1,1)) is also absent: the tile is hidden at once."
+ },
+ "os/shell.js js: const go = new SpringValue(0, { spring: 'sheet', precision: 0.002, onUpdate: () => shift() });": {
+  "value": "const go = new SpringValue(0, { spring: 'sheet', precision: 0.002, onUpdate: () => shift() });",
+  "status": "ported",
+  "where": "apps/open/home/src/pull.rs:163,171,195",
+  "found": "ported",
+  "note": "go goes to 1 and 0 with go.advance(now, &named::SHEET, 0.002): same spring and precision. sp uses PULLED (0.44/0.74), BACK (0.36/0.86) and SHEET as in the design."
+ },
+ "os/shell.js js: const ky = new SpringValue(1, { spring: RISE, precision: 0.0015, onUpdate: (v) => { kb.style.transform = `translateY(${v * 100}%)`; kbTell(v); } });": {
+  "value": "const ky = new SpringValue(1, { spring: RISE, precision: 0.0015, onUpdate: (v) => { kb.style.transform = `translateY(${v * 100}%)`; kbTell(v); } });",
+  "status": "ported",
+  "where": "apps/lib/violet/src/keyboard.rs:219-221,240-252,275-284",
+  "found": "ported",
+  "note": "RISE = spring(0.4, 1.0) and FALL = spring(0.32, 1.0), the same as shell.js:492. sunk runs 1 -> 0 with precision 0.0015. drop() = sunk * HEIGHT, the same as translateY(v*100%). stand() at line 256 lets a caller skip the rise."
+ },
+ "os/shell.js js: const sp = new SpringValue(0, { spring: 'sheet', precision: 0.002, onUpdate: () => shift() });": {
+  "value": "const sp = new SpringValue(0, { spring: 'sheet', precision: 0.002, onUpdate: () => shift() });",
+  "status": "ported",
+  "where": "apps/open/home/src/pull.rs:120,123,194",
+  "found": "ported",
+  "note": "sp is a Motion on named::SHEET, advanced with precision 0.002. Small shared difference: the rest test stops when velocity < precision*10 (faceplate/spring.rs:66); the design uses precision*20 (spring.js:103)."
+ },
+ "os/shell.js js: if (moved) c.animate([{ translate: `${(a.left - b.left) / k}px ${(a.top - b.top) / k}px` }, { translate: '0px 0px' }], time);": {
+  "value": "if (moved) c.animate([{ translate: `${(a.left - b.left) / k}px ${(a.top - b.top) / k}px` }, { translate: '0px 0px' }], time);",
+  "status": "todo",
+  "where": ""
+ },
+ "os/shell.js js: if (rest < 0.6) { haptic('commit'); close(v); } else m.p.to(1, { spring: 'throw', velocity: v });": {
+  "value": "if (rest < 0.6) { haptic('commit'); close(v); } else m.p.to(1, { spring: 'throw', velocity: v });",
+  "status": "todo",
+  "where": "runtime/open/app_motion.rs:283-305, 313-317",
+  "found": "partial",
+  "note": "Matches: the 0.6 threshold, p clamped to 0.02..1.04 while dragging, going back to the app on THROW with the release velocity, and closing on THROW when |v| > 0.5, otherwise MOVE. Differs: (1) The projection uses gesture::DECELERATION 0.998 (:297); the design uses deceleration-fast 0.99 (shell.js:572), so the same release projects about 5x further. (2) An extra flick rule (v < -0.4 and p < 0.985 closes whatever the length, :299). (3) There is no haptic('commit'): no haptic exists anywhere in runtime or apps, only the tokens."
+ },
+ "os/shell.js js: if (sized) { const box = c.querySelector('fp-app'); c.classList.add('os-sizing'); box.animate([{ width: `${a.width / k}px`, height: `${a.height / k}px` }, { wid": {
+  "value": "if (sized) { const box = c.querySelector('fp-app'); c.classList.add('os-sizing'); box.animate([{ width: `${a.width / k}px`, height: `${a.height / k}px` }, { width: `${b.width / k}px`, height: `${b.height / k}px` }], time).finished.then(() => c.classList.remove('os-sizing'), () => c.classList.remove('os-sizing')); }",
+  "status": "todo",
+  "where": ""
+ },
+ "os/shell.js js: if (sz) { const id = sz.dataset.sz, now = Object.keys(SIZE).find((k) => { const c = sz.parentElement.querySelector('fp-app'); return SIZE[k][0] === +c.getAttrib": {
+  "value": "if (sz) { const id = sz.dataset.sz, now = Object.keys(SIZE).find((k) => { const c = sz.parentElement.querySelector('fp-app'); return SIZE[k][0] === +c.getAttribute('span') && SIZE[k][1] === +c.getAttribute('rows'); }) || 'half', next = { quarter: 'half', half: 'full', full: 'quarter' }[now]; resizeInPlace(id, next); haptic(INTERACTIONS.resize.key); sz.animate([{ scale: INTERACTIONS.resize.pulse }, { scale: 1 }], { duration: (INTERACTIONS.resize.duration * 1000) / motion.timeScale, easing: EXPO }); return; }",
+  "status": "todo",
+  "where": "apps/open/home/src/main.rs:571-576; apps/open/home/src/bento.rs:202-217 (arrange, resize)",
+  "found": "missing",
+  "note": "Design (shell.js:389): a tap on the size key (1) pulses the key 1 to 1.25 to 1 over 260 ms on cubic-bezier(0.2,0,0,1) and (2) runs glide(): every tile FLIPs from its old rect to its new one over 320 ms on cubic-bezier(0.2,0,0,1). Port: home.resize() then home.arrange() re-pack the cells, and the next draw shows the new layout at once. There is no Motion or timer in bento.rs or main.rs for either the pulse or the glide. The same glide() is also missing when tiles re-order while one is carried.",
+  "previous": "if (sz) { const id = sz.dataset.sz, now = Object.keys(SIZE).find((k) => { const c = sz.parentElement.querySelector('fp-app'); return SIZE[k][0] === +c.getAttribute('span') && SIZE[k][1] === +c.getAttribute('rows'); }) || 'half', next = { quarter: 'half', half: 'full', full: 'quarter' }[now]; glide(() => { os.set('sizes', { ...state.sizes, [id]: next }); relayout(); }); haptic('tick'); sz.animate([{ scale: 1 }, { scale: 1.25 }, { scale: 1 }], { duration: 260, easing: 'cubic-bezier(0.2, 0, 0, 1)' }); return; }"
+ },
+ "os/shell.js js: kb.setAttribute('layer', 'letters'); kb.context = before(); kb.hidden = false; kbH = kb.offsetHeight || kbH; kbTell(); ky.to(0, { spring: RISE }); screen.setAtt": {
+  "value": "kb.setAttribute('layer', 'letters'); kb.context = before(); kb.hidden = false; kbH = kb.offsetHeight || kbH; kbTell(); ky.to(0, { spring: RISE }); screen.setAttribute('data-typing', '');",
+  "status": "ported",
+  "where": "apps/lib/violet/src/keyboard.rs:220-221, 241-247, 276-279",
+  "found": "ported",
+  "note": "RISE = spring(0.4, 1.0) and FALL = spring(0.32, 1.0). show() starts the tray from sunk 1 and aims for 0. advance() uses RISE going up and FALL going down, precision 0.0015, as in the design."
+ },
+ "os/shell.js js: m.p = new SpringValue(0, { spring: 'move', precision: 0.0015, onUpdate: (p) => place(m, p) });": {
+  "value": "m.p = new SpringValue(0, { spring: 'move', precision: 0.0015, onUpdate: (p) => place(m, p) });",
+  "status": "ported",
+  "where": "runtime/open/app_motion.rs:25,173-187,307-351",
+  "found": "ported",
+  "note": "The opening runs from 0 to 1 on spring::MOVE with PRECISION 0.0015, closed-form. Close and release: THROW if the goal is 1 or |v| > 0.5, else MOVE, as the design. The port adds its own early landing when closing (|pos| < 0.01 and |v| < 0.3) and a rest test of velocity < PRECISION*20."
+ },
+ "os/shell.js js: m.p.set(0); m.p.to(1, { spring: 'move' }).then(() => m.api.onOpen?.());": {
+  "value": "m.p.set(0); m.p.to(1, { spring: 'move' }).then(() => m.api.onOpen?.());",
+  "status": "ported",
+  "where": "runtime/open/app_motion.rs:25,173-188,307-352; runtime/open/device.rs:984-989,935-950",
+  "found": "ported",
+  "note": "Motion::opening sets p 0 -> 1 with zero velocity on spring::MOVE (thrown = false), precision 0.0015, through the same tile-to-screen place() (Tile::at, render_motion). One difference: a cold app with no first frame yet is held at FACE_ONLY = 0.2 (device.rs:943-950) until it draws. The design never holds."
+ },
+ "os/shell.js js: m.p.to(0, { spring: Math.abs(velocity) > 0.5 ? 'throw' : 'move', velocity }).then((done) => { if (done && current !== m) m.host.hidden = true; });": {
+  "value": "m.p.to(0, { spring: Math.abs(velocity) > 0.5 ? 'throw' : 'move', velocity }).then((done) => { if (done && current !== m) m.host.hidden = true; });",
+  "status": "todo",
+  "where": "runtime/open/app_motion.rs:25, 297-302, 310-317, 336-339",
+  "found": "partial",
+  "note": "Matches: the close uses THROW when |v| > 0.5, otherwise MOVE, starting with the release velocity in TRAVEL (0.7 H) units, at precision 0.0015. Differs: (1) The port ends the close early, once the app is within 0.01 of its tile and |v| < 0.3 ('landed', :336-337). The design runs to precision 0.0015. (2) The decision adds a flick rule (v < -0.4 closes whatever the length, :299-300). It also projects with DECELERATION 0.998 where the design uses deceleration-fast 0.99, about 5x further. (3) dt is capped at 64 ms per step (:310)."
+ },
+ "os/shell.js js: review.querySelector('#pw').addEventListener('click', () => { power(); setTimeout(power, 120); });": {
+  "value": "review.querySelector('#pw').addEventListener('click', () => { power(); setTimeout(power, 120); });",
+  "status": "n/a",
+  "where": "-",
+  "found": "n/a",
+  "note": "A button in the reference's own review panel that imitates two presses of the power key 120 ms apart. It is tooling, not a movement of the phone."
+ },
+ "os/shell.js js: screen.addEventListener('focusout', () => setTimeout(() => { if (isText(deepActive())) return; typingIn = null; screen.removeAttribute('data-typing'); ky.to(1, ": {
+  "value": "screen.addEventListener('focusout', () => setTimeout(() => { if (isText(deepActive())) return; typingIn = null; screen.removeAttribute('data-typing'); ky.to(1, { spring: FALL }).then((done) => { if (done && !typingIn) kb.hidden = true; }); }, 0));",
+  "status": "todo",
+  "where": "apps/lib/violet/src/keyboard.rs:220-221, 250-253, 276-278; apps/open/home/src/pull.rs:164-171, 195-196",
+  "found": "partial",
+  "note": "The shared keyboard falls on FALL spring(0.32, 1) at precision 0.0015, as in the design. Notes (main.rs:697), Music (faceplate.rs:290), Recorder (main.rs:355), Pixels (main.rs:1055) and Store (main.rs:803) use it. Home's search keyboard falls and rises on named::SHEET (0.42, 1) at precision 0.002, not on FALL (0.32, 1) and RISE (0.4, 1). Maps (maps.rs:412), Settings (faceplate.rs:376) and the Agent (faceplate.rs:58, keys drawn only while edit.typing) never call show or hide. Their keyboard appears and disappears in one frame."
+ },
+ "os/shell.js js: sp.to(0, { spring: BACK, velocity: v }); go.to(0).then((done) => { if (done && !searching) search.hidden = true; });": {
+  "value": "sp.to(0, { spring: BACK, velocity: v }); go.to(0).then((done) => { if (done && !searching) search.hidden = true; });",
+  "status": "ported",
+  "where": "apps/open/home/src/pull.rs:26-27, 167-173, 189-197",
+  "found": "ported",
+  "note": "close() sends sp to 0 on BACK = spring(0.36, 0.86) with the release velocity, and go to 0 on SHEET (precision 0.002), as in the design."
+ },
+ "os/system.js js: async say(text, wrong = false) { line(text); if (wrong) { draw('fault'); haptic('error'); shake.set(10); await shake.to(0); await new Promise((r) => setTimeout(": {
+  "value": "async say(text, wrong = false) { line(text); if (wrong) { draw('fault'); haptic('error'); shake.set(10); await shake.to(0); await new Promise((r) => setTimeout(r, 650)); typed = ''; draw(); } /* (the red lamps stand a moment after the shake: long enough to be read as an answer) */ else await new Promise((r) => setTimeout(r, 500)); },",
+  "status": "todo",
+  "where": ""
+ },
+ "os/system.js js: const bar = new SpringValue(0, { spring: W.home, precision: 0.001, onUpdate: show });": {
+  "value": "const bar = new SpringValue(0, { spring: W.home, precision: 0.001, onUpdate: show });",
+  "status": "todo",
+  "where": ""
+ },
+ "os/system.js js: const shake = new SpringValue(0, { spring: 'snap', onUpdate: (v) => { lamps.style.translate = `${v.toFixed(2)}px 0`; } });": {
+  "value": "const shake = new SpringValue(0, { spring: 'snap', onUpdate: (v) => { lamps.style.translate = `${v.toFixed(2)}px 0`; } });",
+  "status": "todo",
+  "where": ""
+ },
+ "os/system.js js: const still = () => { const s = rest(); for (const b of p.$$('[data-n], [data-abc]')) b.toggleAttribute('disabled', s > 0 || (b.dataset.n === 'ok' && typed.leng": {
+  "value": "const still = () => { const s = rest(); for (const b of p.$$('[data-n], [data-abc]')) b.toggleAttribute('disabled', s > 0 || (b.dataset.n === 'ok' && typed.length < 4)); keys.toggleAttribute('disabled', s > 0); if (s > 0) { line(`try again in ${s < 90 ? `${s} s` : `${Math.ceil(s / 60)} min`}`); timer = setTimeout(still, 500); } else if (head.getAttribute('secondary').startsWith('try again')) line(hint); };",
+  "status": "todo",
+  "where": ""
+ },
+ "os/system.js js: else { armed = false; haptic('tick'); word.textContent = W.words[0]; bar.to(0, { spring: W.home, velocity: v / width }); }": {
+  "value": "else { armed = false; haptic('tick'); word.textContent = W.words[0]; bar.to(0, { spring: W.home, velocity: v / width }); }",
+  "status": "todo",
+  "where": ""
+ },
+ "os/system.js js: if (p >= W.complete || (p >= W.flick.share && v >= W.flick.speed)) { done = true; bar.to(1, { spring: W.through, velocity: v / width }).then(() => { done = fals": {
+  "value": "if (p >= W.complete || (p >= W.flick.share && v >= W.flick.speed)) { done = true; bar.to(1, { spring: W.through, velocity: v / width }).then(() => { done = false; off(); }); }",
+  "status": "todo",
+  "where": ""
+ },
+ "os/world.js js: const FIGURE = { tap: 'tap', spring: 'drop', pump: 'pump', 'water tower': 'drop', hospital: 'aid', clinic: 'aid', pharmacy: 'pill', doctor: 'plus', dentist: 'to": {
+  "value": "const FIGURE = { tap: 'tap', spring: 'drop', pump: 'pump', 'water tower': 'drop', hospital: 'aid', clinic: 'aid', pharmacy: 'pill', doctor: 'plus', dentist: 'tooth', 'fire station': 'flame', police: 'shield', shelter: 'roof', 'community building': 'people',",
+  "status": "n/a",
+  "where": "apps/lib/atlas/src/world.rs:113",
+  "found": "n/a",
+  "note": "Not a movement. This is a table from place kind to figure, and 'spring' here is a water source; it matched only on the word. The port keeps the same kinds (world.rs:113)."
+ },
+ "os/world.js js: const NAME = { tap: 'Drinking water', spring: 'Spring', pump: 'Well', orchard: 'Orchard', shelter: 'Shelter', viewpoint: 'Viewpoint', church: 'Church', school: ": {
+  "value": "const NAME = { tap: 'Drinking water', spring: 'Spring', pump: 'Well', orchard: 'Orchard', shelter: 'Shelter', viewpoint: 'Viewpoint', church: 'Church', school: 'School', 'food shop': 'Food shop', doctor: 'Doctor', pharmacy: 'Pharmacy', fuel: 'Fuel', 'fire station': 'Fire station', 'community building': 'Community building' };",
+  "status": "n/a",
+  "where": "-",
+  "found": "n/a",
+  "note": "Not a movement. This is the table of place-kind names; 'spring' here is a water spring, not a motion spring."
+ },
+ "os/world.js js: spring: 'Mapped spring. Treat the water before drinking.',": {
+  "value": "spring: 'Mapped spring. Treat the water before drinking.',",
+  "status": "n/a",
+  "where": "design os/world.js",
+  "found": "n/a",
+  "note": "Not a movement: this is the text describing a 'spring' (water source) place kind in the map's world data."
+ },
+ "src/components/bars.js $ {transition}": {
+  "value": "background-color var(--fp-duration-base) var(--fp-ease-standard), color var(--fp-duration-base) var(--fp-ease-standard)",
+  "status": "blocked",
+  "where": "system/compositor",
+  "found": "blocked",
+  "note": "This is fp-band, the system status bar: a 220 ms background/colour fade when it turns to ink for trusted system UI. The status bar is drawn by system/compositor."
+ },
+ "src/components/bars.js $ {transition} #2": {
+  "value": "color var(--fp-duration-quick) var(--fp-ease-standard)",
+  "status": "n/a",
+  "where": "none (no text tabs in the port)",
+  "found": "n/a",
+  "note": "This is FpTextTabs (bars.js:109): the selected word's colour fades from ink-3 to ink-1 over 140 ms. No OS screen places <fp-text-tabs>: git grep in os/ at 22be50b finds none. It exists only in the component library and its demo, so the phone never shows it. The port has no text-tabs part either."
+ },
+ "src/components/button.js $ {transition}": {
+  "value": "background-color var(--fp-duration-flash) var(--fp-ease-standard), color var(--fp-duration-quick) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": "apps/lib/violet/src/faceplate/parts.rs:430-447, 452-457",
+  "found": "missing",
+  "note": "key_tones returns the pressed or rest fill and ink at once, so a key changes tone in one frame. The design fades background-color over 80 ms (duration-flash) and color over 140 ms (duration-quick) on ease-standard. The shared lib uses neither FLASH nor QUICK; only chess/motion.rs:21 uses QUICK."
+ },
+ "src/components/checkbox.js .dot {transition}": {
+  "value": "scale var(--fp-spring-snap-duration) var(--fp-spring-snap)",
+  "status": "n/a",
+  "where": "none",
+  "found": "n/a",
+  "note": "FpCheckbox's dot (scale 0 to 1 on snap). No OS screen places <fp-checkbox>. It appears only in shell.js:107 PARTS, a selector list for styling context, and the library demo. The port has no checkbox (only ladybird's HTML '[ ]')."
+ },
+ "src/components/checkbox.js background: $ {transition}": {
+  "value": "background-color var(--fp-duration-quick) var(--fp-ease-standard)",
+  "status": "n/a",
+  "where": "none",
+  "found": "n/a",
+  "note": "FpCheckbox's box background transition. No OS screen places <fp-checkbox> (only shell.js:107 PARTS and the demo), and the port has no checkbox."
+ },
+ "src/components/checkbox.js path {transition}": {
+  "value": "stroke-dashoffset var(--fp-spring-snap-duration) var(--fp-spring-snap)",
+  "status": "n/a",
+  "where": "src/components/checkbox.js",
+  "found": "n/a",
+  "note": "fp-checkbox appears only on the reference's component pages; no OS screen at 22be50b uses it. In os/ it is named only in the PARTS selector string (os/shell.js:107). The port has no checkbox; Trail::Check in parts.rs is a still check in a row."
+ },
+ "src/components/data.js .dots i {transition}": {
+  "value": "background-color var(--fp-duration-quick) var(--fp-ease-standard)",
+  "status": "n/a",
+  "where": "src/components/data.js (fp-pager dots)",
+  "found": "n/a",
+  "note": "These are fp-pager's page dots. fp-pager appears only on the reference's component pages; no OS screen at 22be50b uses it. Nothing on the phone shows them."
+ },
+ "src/components/data.js js: _settle() { const w = this.$('.view').clientWidth; this._x.to(-this.get('index') * w, { spring: 'throw', velocity: this._v || 0 }); this._v = 0; }": {
+  "value": "_settle() { const w = this.$('.view').clientWidth; this._x.to(-this.get('index') * w, { spring: 'throw', velocity: this._v || 0 }); this._v = 0; }",
+  "status": "n/a",
+  "where": "src/components/data.js (fp-pager)",
+  "found": "n/a",
+  "note": "fp-pager appears only on the reference's component pages; no OS screen at 22be50b uses it (no <fp-pager> in os/). The port has no pager, and nothing on the phone shows one."
+ },
+ "src/components/data.js js: this._ms = new SpringValue(1, { spring: 'press', precision: 0.001, onUpdate: (v) => this.style.setProperty('--_ms', v.toFixed(3)) });": {
+  "value": "this._ms = new SpringValue(1, { spring: 'press', precision: 0.001, onUpdate: (v) => this.style.setProperty('--_ms', v.toFixed(3)) });",
+  "status": "n/a",
+  "where": "none",
+  "found": "n/a",
+  "note": "This is FpBars, the data chart (data.js:7, 45): the marker grows to press.grab-scale 1.25 on the press spring. No OS screen places <fp-bars> (git grep os/ finds none), so the phone never shows it. press::GRAB_SCALE and spring::PRESS exist in tokens.rs:3562, 3576 but are unused, and the port has no chart part."
+ },
+ "src/components/data.js js: this._mv = new SpringValue(0, { spring: 'snap', precision: 0.001, onUpdate: (v) => this.style.setProperty('--_mv', v.toFixed(4)) });": {
+  "value": "this._mv = new SpringValue(0, { spring: 'snap', precision: 0.001, onUpdate: (v) => this.style.setProperty('--_mv', v.toFixed(4)) });",
+  "status": "n/a",
+  "where": "src/components/data.js (fp-bars)",
+  "found": "n/a",
+  "note": "fp-bars appears only on the reference's component pages; no OS screen at 22be50b uses it (no <fp-bars> in os/). The port has no bar chart with a scrub marker, and nothing on the phone shows one."
+ },
+ "src/components/data.js js: this._mx = new SpringValue(0, { spring: 'snap', onUpdate: (v) => this.style.setProperty('--_mx', `${v.toFixed(2)}px`) });": {
+  "value": "this._mx = new SpringValue(0, { spring: 'snap', onUpdate: (v) => this.style.setProperty('--_mx', `${v.toFixed(2)}px`) });",
+  "status": "n/a",
+  "where": "src/components/data.js (fp-bars)",
+  "found": "n/a",
+  "note": "fp-bars appears only on the reference's component pages; no OS screen at 22be50b uses it (no <fp-bars> in os/). The port has no chart marker, and nothing on the phone shows one."
+ },
+ "src/components/data.js js: this._x = new SpringValue(0, { spring: 'throw', onUpdate: (x) => this.style.setProperty('--_x', `${x.toFixed(2)}px`) });": {
+  "value": "this._x = new SpringValue(0, { spring: 'throw', onUpdate: (x) => this.style.setProperty('--_x', `${x.toFixed(2)}px`) });",
+  "status": "n/a",
+  "where": "none",
+  "found": "n/a",
+  "note": "FpPager's track on the throw spring (data.js:109). No OS screen places <fp-pager>; it is only in the library and demo. The port has no pager part (the only 'Pager' is runtime/open/pagein.rs, memory paging)."
+ },
+ "src/components/dial.js .disc {transition}": {
+  "value": "background-color var(--fp-duration-flash) var(--fp-ease-standard)",
+  "status": "n/a",
+  "where": "none",
+  "found": "n/a",
+  "note": "The FpDial disc's 80 ms pressed-tone fade. No OS screen places <fp-dial>; it is only in shell.js:107 PARTS and the demo. The port has no dial."
+ },
+ "src/components/dial.js button {transition}": {
+  "value": "background-color var(--fp-duration-flash) var(--fp-ease-standard)",
+  "status": "n/a",
+  "where": "none (no stepper in the port)",
+  "found": "n/a",
+  "note": "This is the button of FpStepper (dial.js:115), whose pressed background fades over 80 ms (flash). No OS screen places <fp-stepper>; it appears only in shell.js:107 PARTS, a style-context selector list, and in the library demo. The port has no stepper. (Port keys in general change their pressed tone within one frame; see list.js/.row and dots.js button.)"
+ },
+ "src/components/dial.js js: this._a = new SpringValue(0, { spring: 'snap', precision: 0.05, onUpdate: (a) => this.style.setProperty('--_a', `${a.toFixed(2)}deg`) });": {
+  "value": "this._a = new SpringValue(0, { spring: 'snap', precision: 0.05, onUpdate: (a) => this.style.setProperty('--_a', `${a.toFixed(2)}deg`) });",
+  "status": "n/a",
+  "where": "src/components/dial.js",
+  "found": "n/a",
+  "note": "fp-dial appears only on the reference's component pages; no OS screen at 22be50b uses it. In os/ it is named only in the PARTS selector string (os/shell.js:107). The port has no dial, and nothing on the phone shows one."
+ },
+ "src/components/dots.js button {transition}": {
+  "value": "background-color var(--fp-duration-flash) var(--fp-ease-standard), color var(--fp-duration-quick) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": "apps/open/home/src/bento.rs:433-447",
+  "found": "missing",
+  "note": "FpApp, the Home tile (dots.js:325): the pressed background fades over 80 ms (flash) and the ink from ink-2 to ink-1 over 140 ms (quick), both on the standard ease. Port: pressed swaps key to key_pressed and ink_2 to ink_1 (strong to strong_pressed for a lead tile) within one frame, with a 2 px inset. No fade; duration::FLASH and QUICK are not used in home."
+ },
+ "src/components/dots.js ce, without the spring of a dot that switches on */ :host([data-live]) rect[data-on], :host([data-live]) circle[data-on] {transition}": {
+  "value": "scale calc(var(--fp-duration-quick) / 2) linear",
+  "status": "todo",
+  "where": "apps/lib/violet/src/faceplate/mod.rs:403-440 (Live), 516-561 (swell applied)",
+  "found": "partial",
+  "note": "Ported: the live swell. Live::push eases up at 26/s and down at 7/s, keeps 24 samples, and swell = 0.7 + 0.56 * past(far*7) * (1 - 0.25 far). Differs: the computed scale is drawn as is each frame. The design also smooths each lit dot's scale linearly over calc(quick/2) = 70 ms."
+ },
+ "src/components/dots.js js: parts.forEach((el, i) => el.animate(el.classList.contains('f') ? [{ opacity: 0 }, { opacity: 1 }] : [{ strokeDashoffset: 1 }, { strokeDashoffset: 0 }], { durati": {
+  "value": "parts.forEach((el, i) => el.animate(el.classList.contains('f') ? [{ opacity: 0 }, { opacity: 1 }] : [{ strokeDashoffset: 1 }, { strokeDashoffset: 0 }], { duration: 520 * k, delay: i * 90 * k, easing: 'cubic-bezier(0.3, 0, 0, 1)', fill: 'backwards' }));",
+  "status": "n/a",
+  "where": "design src/components/dots.js:192,270",
+  "found": "n/a",
+  "note": "Dead path in the reference: `get _pict() { return null; }` (dots.js:192, 'not chosen'), so this stroke-by-stroke draw-in never runs. The port's drawn icons (faceplate/mod.rs:613 drawing) are static, as is the reference in practice."
+ },
+ "src/components/dots.js rect, circle {transition}": {
+  "value": "scale var(--fp-duration-quick) var(--fp-ease-standard), width var(--fp-duration-quick) var(--fp-ease-standard), height var(--fp-duration-quick) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": "apps/lib/violet/src/faceplate/mod.rs:466-594, 884-918",
+  "found": "missing",
+  "note": "In the design a dot going out shrinks to 0 over 140 ms on ease-standard, and width and height change over 140 ms. In the port matrix() draws each film frame with every dot simply on or off (film_frame returns a whole frame index), so dots pop between frames. The only scaling is the live voice swell (mod.rs:437-440)."
+ },
+ "src/components/dots.js rect[data-on], circle[data-on] {transition}": {
+  "value": "scale var(--fp-spring-snap-duration) var(--fp-spring-snap), width var(--fp-duration-base) var(--fp-ease-standard), height var(--fp-duration-base) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": "apps/lib/violet/src/faceplate/mod.rs:466 (matrix), 772 (picture), 884-918 (film_frame_with)",
+  "found": "missing",
+  "note": "Each film frame is drawn as a whole set of lit dots at full size; film_frame returns one frame index. A dot that turns on does not grow on snap (0.24/0.8), and joined dots' width and height do not ease over duration-base. Only the live voice swell scales dots (mod.rs:437-440). Pixels' board springs its own dots on SNAP (pixels/src/main.rs:482), but that board is .px-board, not fp-dots."
+ },
+ "src/components/feedback.js .fill {transition}": {
+  "value": "width var(--fp-spring-move-duration) var(--fp-spring-move)",
+  "status": "todo",
+  "where": "apps/open/settings/src/faceplate.rs:286-290",
+  "found": "missing",
+  "note": "Design: Settings' Battery and Storage pages (settings.js:111, 115) show a determinate fp-progress bar whose fill width moves on spring-move (move-duration, linear() curve). Port: the Battery page is two text rows (Charge, Power source), there is no Storage page, and there is no progress part in parts.rs. Store's fetch fill is a separate constant-rate wipe (store motion.rs:9-11)."
+ },
+ "src/components/feedback.js .v {transition}": {
+  "value": "stroke-dashoffset var(--fp-spring-move-duration) var(--fp-spring-move)",
+  "status": "n/a",
+  "where": "src/components/feedback.js:138; os/apps/settings.js:111,115",
+  "found": "n/a",
+  "note": "The .v stroke belongs to the ring variant of fp-progress. The OS uses only the default bar variant (settings.js:111,115), so no ring appears in the preview."
+ },
+ "src/components/feedback.js :host([indeterminate]) .fill {animation}": {
+  "value": "run var(--fp-loop-run) linear infinite",
+  "status": "n/a",
+  "where": "src/components/feedback.js:132-133; os/apps/settings.js:111,115",
+  "found": "n/a",
+  "note": "No OS screen sets fp-progress to indeterminate (git grep indeterminate in os/: no hits); the OS's progress bars are determinate. The running segment never shows in the preview."
+ },
+ "src/components/feedback.js :host([indeterminate]) svg {animation}": {
+  "value": "turn var(--fp-loop-spin) linear infinite",
+  "status": "n/a",
+  "where": "src/components/feedback.js:139-140",
+  "found": "n/a",
+  "note": "The turning ring is the indeterminate ring variant of fp-progress. The OS uses neither the ring nor indeterminate; settings.js:111,115 are determinate bars."
+ },
+ "src/components/feedback.js @keyframes run": {
+  "value": "from { translate: -100% 0; } to { translate: 334% 0; }",
+  "status": "n/a",
+  "where": "none",
+  "found": "n/a",
+  "note": "The indeterminate fp-progress bar: a 30 % segment crossing -100 % to 334 % every --fp-loop-run, linear. The OS uses fp-progress only as determinate bars (settings.js:111, 115), so this never shows on the phone. The port's Settings update progress is determinate (updates.rs:147, 160)."
+ },
+ "src/components/feedback.js @keyframes turn": {
+  "value": "from { rotate: -90deg; } to { rotate: 270deg; }",
+  "status": "n/a",
+  "where": "none",
+  "found": "n/a",
+  "note": "This is the indeterminate ring of fp-progress (feedback.js:139-140): rotate -90 to 270 deg, --fp-loop-spin, linear, infinite. The OS uses fp-progress only as determinate bars (settings.js:111, 115), never indeterminate or as a ring, so the phone never shows this. The Store's turning spinner is fp-spinner (store motion.rs:20-21), a separate part."
+ },
+ "src/components/feedback.js @keyframes wait": {
+  "value": "to { opacity: var(--fp-opacity-breathe); }",
+  "status": "n/a",
+  "where": "src/components/feedback.js:182-185 (fp-skeleton)",
+  "found": "n/a",
+  "note": "fp-skeleton appears only on the reference's component pages; no OS screen at 22be50b uses it. In os/ it is named only in the PARTS selector string (os/shell.js:107). The port has no skeleton."
+ },
+ "src/components/feedback.js i {animation}": {
+  "value": "wait var(--fp-loop-breathe) var(--fp-ease-standard) infinite alternate",
+  "status": "n/a",
+  "where": "none",
+  "found": "n/a",
+  "note": "The fp-skeleton placeholder breathing (1200 ms opacity to 0.5, alternate). No OS screen places <fp-skeleton>. It appears only in shell.js:107 PARTS and the demo. The port has no skeleton."
+ },
+ "src/components/feedback.js js: onEnd: ({ vy }) => { const y = this._y.value; if (y + project(vy, G['deceleration-fast']) < -plate.offsetHeight * G['dismiss-fraction']) { this._v = vy; this.hi": {
+  "value": "onEnd: ({ vy }) => { const y = this._y.value; if (y + project(vy, G['deceleration-fast']) < -plate.offsetHeight * G['dismiss-fraction']) { this._v = vy; this.hide('swipe'); } else { this._y.to(0, { spring: 'throw', velocity: vy }); this._arm(); } },",
+  "status": "n/a",
+  "where": "none (see the isle.js onEnd item)",
+  "found": "n/a",
+  "note": "This is fp-notice's swipe-up dismiss. No OS screen places <fp-notice>. os.notify goes to the isle (shell.js:204, `notify: (o) => isle.show(o)`), whose drag is judged under the isle.js item. So the phone's preview never runs this code. The port has no swipeable notice either."
+ },
+ "src/components/feedback.js js: setup() { this._y = new SpringValue(0, { spring: 'move', onUpdate: (y) => this.style.setProperty('--_y', `${y.toFixed(2)}px`) }); }": {
+  "value": "setup() { this._y = new SpringValue(0, { spring: 'move', onUpdate: (y) => this.style.setProperty('--_y', `${y.toFixed(2)}px`) }); }",
+  "status": "n/a",
+  "where": "apps/open/notes/src/main.rs:649-655, 865-868 (for reference)",
+  "found": "n/a",
+  "note": "This is fp-notice's _y. No OS screen uses <fp-notice>: os.notify is the isle (shell.js:204), with springs OPEN 0.42/0.74 and CLOSE 0.34/1, judged under the isle.js item. Notes in the port drops its notice in and out on spring::MOVE (precision 0.002). That matches this unused fp-notice spring rather than the isle the preview actually shows. Recorder and Pixels notices do not move."
+ },
+ "src/components/feedback.js js: this._y.to(0, { spring: 'move' });": {
+  "value": "this._y.to(0, { spring: 'move' });",
+  "status": "todo",
+  "where": "apps/open/notes/src/main.rs:413-416, 649-655, 868; apps/open/recorder/src/kit.rs:389-390; apps/open/pixels/src/main.rs:1145-1146",
+  "found": "partial",
+  "note": "Notes' notice drops from above the screen to its place on spring::MOVE (0.35, 1), which matches. The Recorder and Pixels notices stand at NOTICE_TOP with no drop. The design's OS itself shows notices through os/isle.js, not fp-notice."
+ },
+ "src/components/feedback.js js: this._y.to(off, { spring: Math.abs(v) > G['flick-velocity'] ? 'throw' : 'move', velocity: v }).then((done) => { if (done && !this.get('open')) { this.removeAttr": {
+  "value": "this._y.to(off, { spring: Math.abs(v) > G['flick-velocity'] ? 'throw' : 'move', velocity: v }).then((done) => { if (done && !this.get('open')) { this.removeAttribute('data-show'); this.emit('close', { by }); if (this._transient) this.remove(); } });",
+  "status": "todo",
+  "where": "apps/open/notes/src/main.rs:863-868; apps/lib/violet/src/faceplate/parts.rs:373-392",
+  "found": "partial",
+  "note": "Notes' notice leaves after its time on MOVE (0.35, 1) with velocity 0, which matches the timeout branch ('move', v = 0). The swipe branch is missing: throw above the flick speed (300 px/s) with the finger's velocity. No notice in the port can be dragged. The Recorder (kit.rs:389-390) and Pixels (main.rs:1088-1089) notices vanish with no movement. The design's OS sends notices through os/isle.js, not fp-notice."
+ },
+ "src/components/keyboard.js js: if (isLetter(d.k || ' ') && !down.size) { for (const b of this.$$('button')) b.removeAttribute('data-pressed'); clearTimeout(this._gone); this._gone = setTimeou": {
+  "value": "if (isLetter(d.k || ' ') && !down.size) { for (const b of this.$$('button')) b.removeAttribute('data-pressed'); clearTimeout(this._gone); this._gone = setTimeout(paint, 70); } else paint();",
+  "status": "ported",
+  "where": "apps/lib/violet/src/keyboard.rs:67-68, 93, 359-366, 420-421",
+  "found": "ported",
+  "note": "On lift the pressed key is cleared at once. The letter above the finger stays LINGER = 70 ms (shown = now + LINGER), and the wake-up deadline counts that linger."
+ },
+ "src/components/lamp.js :host([state=\"busy\"]) i {animation}": {
+  "value": "blink var(--fp-loop-blink) steps(2, jump-none) infinite",
+  "status": "n/a",
+  "where": "src/components/lamp.js:15-17; os/shell.js:219",
+  "found": "n/a",
+  "note": "No OS screen sets a lamp to 'busy'. os.running is called only with 'now' (music.js:194, recorder.js:154,172), and the Music tape lamp is only now or off. The blink never shows in the preview."
+ },
+ "src/components/lamp.js @keyframes blink": {
+  "value": "50% { background: var(--fp-line-strong); }",
+  "status": "n/a",
+  "where": "src/components/lamp.js:17; os/shell.js:219",
+  "found": "n/a",
+  "note": "The blink belongs to the 'busy' state, which no OS screen uses (os.running is called only with 'now'). It never shows in the preview."
+ },
+ "src/components/lamp.js i {transition}": {
+  "value": "background-color var(--fp-duration-quick) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": "apps/lib/violet/src/faceplate/parts.rs:674-677; apps/open/music/src/faceplate.rs:752-754",
+  "found": "missing",
+  "note": "The lamp switches tone at once, for example the Music tape lamp from lamp_off to accent when play starts. The design changes background-color over 140 ms (duration-quick) on ease-standard."
+ },
+ "src/components/list.js .row {transition}": {
+  "value": "background-color var(--fp-duration-flash) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": "apps/lib/violet/src/faceplate/parts.rs:201-216",
+  "found": "missing",
+  "note": "Design: a pressed list row fades to key-pressed over 80 ms (flash) on the standard ease. Lists are on the phone (Settings and others). Port: parts::list paints the pressed row key_pressed when pressed == Some(i), and drops it, within one frame. No fade; duration::FLASH is unused."
+ },
+ "src/components/media.js button.hub {transition}": {
+  "value": "background-color var(--fp-duration-flash) var(--fp-ease-standard)",
+  "status": "n/a",
+  "where": "none (no click wheel in the port)",
+  "found": "n/a",
+  "note": "FpWheel's hub (media.js:73): pressed background fades over 80 ms. No OS screen places <fp-wheel>. It is only in the library and demo. The port has no wheel (grep wheel/hub in apps finds only lib/violet/src/device.rs, unrelated)."
+ },
+ "src/components/media.js js: this._h = new SpringValue(1, { spring: 'press', precision: 0.0005, onUpdate: (v) => this.style.setProperty('--_h', v.toFixed(4)) });": {
+  "value": "this._h = new SpringValue(1, { spring: 'press', precision: 0.0005, onUpdate: (v) => this.style.setProperty('--_h', v.toFixed(4)) });",
+  "status": "n/a",
+  "where": "none",
+  "found": "n/a",
+  "note": "FpWheel's hub press scale (media.js:93). No OS screen places <fp-wheel>; it is only in the library and demo. The port has no wheel, and spring::PRESS is unused."
+ },
+ "src/components/media.js js: this._s = new SpringValue(1, { spring: 'press', precision: 0.0005, onUpdate: (v) => this.style.setProperty('--_s', v.toFixed(4)) });": {
+  "value": "this._s = new SpringValue(1, { spring: 'press', precision: 0.0005, onUpdate: (v) => this.style.setProperty('--_s', v.toFixed(4)) });",
+  "status": "n/a",
+  "where": "none",
+  "found": "n/a",
+  "note": "FpWheel's press scale (media.js:92). No OS screen places <fp-wheel>, so the phone never shows it. The port has no wheel."
+ },
+ "src/components/menu.js $ {transition}": {
+  "value": "background-color var(--fp-duration-flash) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": "apps/open/recorder/src/kit.rs:361-373; apps/open/agent/src/faceplate.rs:491-507",
+  "found": "missing",
+  "note": "FpMenuItem (menu.js:28): a pressed row fades its background over 80 ms (duration-flash) on the standard ease. Menus are on the phone (agent, calculator, music, recorder, store). Port: a pressed row swaps its fill within one frame (strong to strong_well in Recorder's menu and the agent's menus). duration::FLASH is used nowhere."
+ },
+ "src/components/menu.js .plate {transition}": {
+  "value": "opacity var(--fp-duration-quick) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": "apps/open/recorder/src/kit.rs:361-373; apps/open/agent/src/faceplate.rs:491-507",
+  "found": "missing",
+  "note": "Design (menu.js:71, 93): the menu plate fades over 140 ms (duration-quick) on the standard ease while it scales from 0.92 on 'move' (precision 0.001). Port: Recorder's 'Recording' menu and the agent's attachment and overflow menus appear and vanish within one frame, with no opacity or scale over time. A grep for menu with motion, spring, fade, scale or 0.92 in apps finds nothing."
+ },
+ "src/components/menu.js button {transition}": {
+  "value": "background-color var(--fp-duration-flash) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": "apps/open/recorder/src/kit.rs:362-374",
+  "found": "missing",
+  "note": "In the design a pressed menu item fades its background over 80 ms (duration-flash). In the port kit::menu paints strong_well under the pressed item at once, whenever pressed == Some(i)."
+ },
+ "src/components/menu.js js: this._s = new SpringValue(1, { spring: 'move', precision: 0.001, onUpdate: (v) => this.style.setProperty('--_s', v.toFixed(4)), onRest: () => { if (!this.get('o": {
+  "value": "this._s = new SpringValue(1, { spring: 'move', precision: 0.001, onUpdate: (v) => this.style.setProperty('--_s', v.toFixed(4)), onRest: () => { if (!this.get('open') && !this.get('static')) { this.removeAttribute('data-show'); this.emit('close'); } } });",
+  "status": "todo",
+  "where": "apps/open/recorder/src/kit.rs:362-385; apps/open/recorder/src/main.rs:713; apps/open/agent/src/faceplate.rs:501-502",
+  "found": "missing",
+  "note": "In the design the menu plate grows from its anchor corner, from scale 0.92 (enter scale-from) to 1 on the move spring. Its opacity fades in over 140 ms, and it shrinks back to close. In the port the Recorder and Agent menus are drawn at full size on the frame they open and are gone on the frame they close. There is no scale-from token and no menu Motion (grep SCALE_FROM and scale_from: no hits)."
+ },
+ "src/components/readout.js js: this._spring ??= new SpringValue(this._num, { spring: 'settle', precision: 10 ** -decimals / 4, onUpdate: (v) => { el.isConnected ? (el.textContent = v.toFixed(": {
+  "value": "this._spring ??= new SpringValue(this._num, { spring: 'settle', precision: 10 ** -decimals / 4, onUpdate: (v) => { el.isConnected ? (el.textContent = v.toFixed(this._dec)) : null; } });",
+  "status": "n/a",
+  "where": "src/components/readout.js:51-56; os/apps/settings.js:111,115",
+  "found": "n/a",
+  "note": "A readout rolls only with the `roll` attribute, and no OS screen sets it (git grep -w roll in os/: no hits). In the preview readouts change at once, as the port prints them (settings/src/faceplate.rs). Nothing to port."
+ },
+ "src/components/segmented.js $ {transition}": {
+  "value": "color var(--fp-duration-quick) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": "apps/lib/violet/src/faceplate/parts.rs:311-325",
+  "found": "missing",
+  "note": "The thumb glides: callers move `at` on SNAP (e.g. settings/src/faceplate.rs:543-545, and chess's g.seat). But the label ink switches at once: ink_1 if i == chosen, else ink_2. The design changes the colour over 140 ms (duration-quick) on ease-standard."
+ },
+ "src/components/segmented.js js: this._s = new SpringValue(1, { spring: 'press', precision: 0.001, onUpdate: (v) => this.style.setProperty('--_s', v.toFixed(4)) });": {
+  "value": "this._s = new SpringValue(1, { spring: 'press', precision: 0.001, onUpdate: (v) => this.style.setProperty('--_s', v.toFixed(4)) });",
+  "status": "todo",
+  "where": "apps/lib/violet/src/faceplate/parts.rs:311-319",
+  "found": "missing",
+  "note": "parts::segmented has no scale input. The thumb never shrinks to pressScale while held and does not spring back on the press spring (0.16, 0.9). spring::PRESS (tokens.rs:3562) is used nowhere in apps/ or runtime/. The OS does use fp-segmented (settings.js:159, maps.js:79,83, chess.js:124)."
+ },
+ "src/components/segmented.js js: this._w = new SpringValue(0, { spring: 'snap', onUpdate: set('--_w') });": {
+  "value": "this._w = new SpringValue(0, { spring: 'snap', onUpdate: set('--_w') });",
+  "status": "ported",
+  "where": "apps/lib/violet/src/faceplate/parts.rs:314-320; apps/open/settings/src/faceplate.rs:541-546; apps/open/chess/src/main.rs:435,445",
+  "found": "ported",
+  "note": "The design's trough is equal 1fr columns, so the thumb width never changes and the _w spring has nothing to move. The port draws the thumb one equal cell wide, and its position glides on spring::SNAP (precision 0.002). Not part of this item: the drag of the thumb and its press scale."
+ },
+ "src/components/segmented.js js: this._x = new SpringValue(0, { spring: 'snap', onUpdate: set('--_x') });": {
+  "value": "this._x = new SpringValue(0, { spring: 'snap', onUpdate: set('--_x') });",
+  "status": "todo",
+  "where": "apps/open/settings/src/faceplate.rs:541-547, 586; apps/open/chess/src/main.rs:445, 628; apps/lib/atlas/src/maps.rs:771-777",
+  "found": "partial",
+  "note": "Settings (seg_at, spring::SNAP, precision 0.002) and Chess (seat on spring::SNAP) glide the thumb, as designed, through parts::segmented's fractional `at`. The Maps layer control (All/Help/Water/Supplies/Food) is drawn by hand at the whole index self.layer (maps.rs:774), so its thumb jumps instead of gliding on snap."
+ },
+ "src/components/sheet.js js: else this._y.to(0, { spring: flick ? 'throw' : 'sheet', velocity: vy });": {
+  "value": "else this._y.to(0, { spring: flick ? 'throw' : 'sheet', velocity: vy });",
+  "status": "ported",
+  "where": "apps/open/store/src/main.rs:779-788, 807; apps/open/pixels/src/main.rs:976-987, 1065",
+  "found": "ported",
+  "note": "When a sheet is let go short of dismissing (projected with DECELERATION_FAST vs DISMISS_FRACTION), it returns to 0 with the finger's velocity. It uses THROW when |v| > FLICK_VELOCITY (300), otherwise SHEET. This matches the design."
+ },
+ "src/components/sheet.js js: this._y = new SpringValue(0, { spring: 'sheet', onUpdate: (y) => { this.style.setProperty('--_y', `${y.toFixed(2)}px`); const h = this._h || 1; this.style.setPr": {
+  "value": "this._y = new SpringValue(0, { spring: 'sheet', onUpdate: (y) => { this.style.setProperty('--_y', `${y.toFixed(2)}px`); const h = this._h || 1; this.style.setProperty('--_o', clamp(1 - y / h, 0, 1).toFixed(3)); } });",
+  "status": "todo",
+  "where": "apps/open/chess/src/main.rs:378-380, 446, 604-612; apps/open/pixels/src/main.rs:1065, 1291-1298; apps/open/store/src/main.rs:807, 954-957; apps/open/recorder/src/main.rs:707-721; apps/open/recorder/src/kit.rs:222-226",
+  "found": "partial",
+  "note": "Ported: the Chess, Pixels and Store sheets move on SHEET (0.42/1). Their scrim and grab line follow 1 - y/travel, as the design's onUpdate does. Differs: Recorder's four fp-sheets (Options, Rename, Trim, Erase; recorder.js:221-228) appear and vanish within one frame. The Sheet enum has no Motion, and the scrim is drawn at 1 (kit::scrim(cv, 1.)). Maps' 'Add a point' sheet (maps.js:83) does not exist in the port (grep finds none)."
+ },
+ "src/components/sheet.js js: this._y.to(0, { spring: 'sheet' }).then((done) => { if (done && this.get('open')) this.emit('open'); });": {
+  "value": "this._y.to(0, { spring: 'sheet' }).then((done) => { if (done && this.get('open')) this.emit('open'); });",
+  "status": "ported",
+  "where": "apps/open/pixels/src/main.rs:695-701,1047; apps/open/store/src/main.rs:583-587,807",
+  "found": "ported",
+  "note": "The sheet is set at its travel and goes to 0 with sheet_thrown = false, so it runs on spring::SHEET (0.42/1.0). Hide and drag-back switch to THROW above FLICK_VELOCITY, as the design."
+ },
+ "src/components/sheet.js js: this._y.to(this._h, { spring: v > G['flick-velocity'] ? 'throw' : 'sheet', velocity: v }).then((done) => {": {
+  "value": "this._y.to(this._h, { spring: v > G['flick-velocity'] ? 'throw' : 'sheet', velocity: v }).then((done) => {",
+  "status": "todo",
+  "where": "apps/open/pixels/src/main.rs:704-707, 1065; apps/open/store/src/main.rs:593-596, 807; apps/open/chess/src/main.rs:398-401, 446; apps/open/recorder/src/main.rs:394, 707-721",
+  "found": "partial",
+  "note": "Pixels and Store match: they close on THROW when the velocity is above FLICK_VELOCITY (300), else SHEET, starting with that velocity. Differs: Chess's promotion sheet, non-modal in the design (chess.js:125), cannot be dragged in the port. It closes only by tap, with velocity 0 on SHEET, so no flick dismiss and no throw. Recorder's sheets have no motion at all."
+ },
+ "src/components/sheet.js js: this.on(this.$('.scrim'), 'click', () => { if (this.get('modal')) { this._y.to(0, { spring: 'throw', velocity: 600 }); haptic('warning'); } else this.hide('scri": {
+  "value": "this.on(this.$('.scrim'), 'click', () => { if (this.get('modal')) { this._y.to(0, { spring: 'throw', velocity: 600 }); haptic('warning'); } else this.hide('scrim'); });",
+  "status": "n/a",
+  "where": "src/components/sheet.js:11, 20; os/apps/recorder.js:296",
+  "found": "n/a",
+  "note": "The kick is only for a modal fp-sheet, and no OS screen opens one; Recorder's modal is an fp-dialog. Nothing in the preview does this."
+ },
+ "src/components/slider.js js: this._s = new SpringValue(1, { spring: 'press', precision: 0.001, onUpdate: (v) => this.style.setProperty('--_s', v.toFixed(3)) });": {
+  "value": "this._s = new SpringValue(1, { spring: 'press', precision: 0.001, onUpdate: (v) => this.style.setProperty('--_s', v.toFixed(3)) });",
+  "status": "n/a",
+  "where": "src/components/slider.js:41, 70, 97; os/apps/music.js:216, recorder.js:222, settings.js:158",
+  "found": "n/a",
+  "note": "_s scales only the .head of the scrub variant, and every OS slider is the default bar variant (no variant=\"scrub\" in os/). The grab-scale press never shows in the preview."
+ },
+ "src/components/slider.js js: this._shift = new SpringValue(0, { spring: 'snap', onUpdate: (v) => this.style.setProperty('--_shift', `${v.toFixed(2)}px`) });": {
+  "value": "this._shift = new SpringValue(0, { spring: 'snap', onUpdate: (v) => this.style.setProperty('--_shift', `${v.toFixed(2)}px`) });",
+  "status": "todo",
+  "where": "apps/lib/violet/src/faceplate/parts.rs:653-670 (slider); apps/open/settings/src/faceplate.rs:663-665",
+  "found": "missing",
+  "note": "Design: while it is dragged past either end, the slider shifts by rubberband(over)/10, and on release it snaps back to 0 on the snap spring (0.24/0.8). Port: parts::slider always draws the frame at a fixed x and only clamps the share. rubberband is used in home/pull.rs, notes, pixels and store, but never by the slider. The slider is on the phone (Settings › Display and Sound)."
+ },
+ "src/components/slider.js js: this._shown = new SpringValue(0, { spring: 'snap', precision: 0.0005, onUpdate: (p) => this.style.setProperty('--_p', `${(p * 100).toFixed(3)}%`) });": {
+  "value": "this._shown = new SpringValue(0, { spring: 'snap', precision: 0.0005, onUpdate: (p) => this.style.setProperty('--_p', `${(p * 100).toFixed(3)}%`) });",
+  "status": "todo",
+  "where": "apps/lib/violet/src/faceplate/parts.rs:655-664; apps/open/settings/src/faceplate.rs:662-666, 954-959; apps/open/music/src/faceplate.rs:899-900",
+  "found": "missing",
+  "note": "Slider fills are drawn straight at the current share, so a tap or an outside change moves them in one frame. In the design the shown share moves on 'snap' (0.24, 0.8) at precision 0.0005. The OS uses bar sliders in Settings, Music and Recorder."
+ },
+ "src/components/spinner.js @keyframes blink": {
+  "value": "50% { opacity: var(--fp-opacity-breathe); }",
+  "status": "todo",
+  "where": "apps/open/store/src/main.rs:861; apps/open/store/src/motion.rs:20-21",
+  "found": "missing",
+  "note": "With reduced motion the design's spinner blinks instead of turning: 1000 ms, steps(2), to opacity 0.5. The port's Store spinner always turns at 800 ms a turn and never reads look().is(\"reduce\",\"on\") (look.rs:46). Only edge.rs and tape.rs honour 'reduced'. No blink exists (grep blink/BLINK finds none)."
+ },
+ "src/components/spinner.js @keyframes turn": {
+  "value": "to { rotate: 360deg; }",
+  "status": "ported",
+  "where": "apps/open/store/src/motion.rs:20-25,118-121",
+  "found": "ported",
+  "note": "SPIN_MS = 800 (--fp-loop-spin), constant rate: spin() = (elapsed/800).fract(). The arc is 14.1/(14.1+42.4) of the ring and the track is at 0.2, as in spinner.js. The design's reduced-motion blink was not checked here."
+ },
+ "src/components/spinner.js @media (prefers-reduced-motion: reduce) { svg {animation}": {
+  "value": "blink var(--fp-loop-blink) steps(2, jump-none) infinite !important",
+  "status": "todo",
+  "where": "apps/open/store/src/main.rs:861; apps/open/pixels/src/main.rs:1167-1168",
+  "found": "missing",
+  "note": "With reduced motion the design stops the turn and blinks (1000 ms, steps(2), opacity 0.5). The port's spinners keep turning at 800 ms whatever look().is(\"reduce\",\"on\") says. Only edge.rs:148 and tape.rs:35 read 'reduced'. No blink exists."
+ },
+ "src/components/spinner.js svg {animation}": {
+  "value": "turn var(--fp-loop-spin) linear infinite",
+  "status": "ported",
+  "where": "apps/open/store/src/motion.rs:20-25; apps/open/store/src/main.rs:204-220,861,922",
+  "found": "ported",
+  "note": "Store's spinner is a ring at 0.2 ink with a quarter arc turning once every 800 ms (SPIN_MS = --fp-loop-spin) at a constant rate. Store is where the design uses fp-spinner. Settings' Wi-Fi has its own spinner that is not the design's (settings/src/wifi_ui.rs:208, eight dots stepping, 1000 ms a turn, wifi.rs:305)."
+ },
+ "src/components/swipe.js js: const a = this.animate([{ height: `${h}px`, marginBottom: '0px', opacity: 1 }, { height: '0px', marginBottom: `${-seam}px`, opacity: 0 }], { duration: 300, easi": {
+  "value": "const a = this.animate([{ height: `${h}px`, marginBottom: '0px', opacity: 1 }, { height: '0px', marginBottom: `${-seam}px`, opacity: 0 }], { duration: 300, easing: 'cubic-bezier(0.2, 0, 0, 1)', fill: 'forwards' });",
+  "status": "todo",
+  "where": "apps/lib/violet/src/faceplate/swipe.rs:38-46, 200-213",
+  "found": "partial",
+  "note": "The 180 ms wait, the 300 ms run (480 ms in all) and the distance (height + seam) match. The curve differs: the port uses 1-(1-t)^3 (ease-out cubic), not cubic-bezier(0.2,0,0,1). spring::ease exists (spring.rs:93) but is not used here. The row also does not fade from opacity 1 to 0; the rows below are copied up over it."
+ },
+ "src/components/swipe.js js: this._ex = new SpringValue(0, { spring: 'move', precision: 0.002, onUpdate: place });": {
+  "value": "this._ex = new SpringValue(0, { spring: 'move', precision: 0.002, onUpdate: place });",
+  "status": "ported",
+  "where": "apps/lib/violet/src/faceplate/swipe.rs:38, 49-55, 166-168, 194",
+  "found": "ported",
+  "note": "The expansion is a Motion on spring::MOVE with precision 0.002, aimed at 1 or 0 when the row becomes full, keeping its velocity. It lerps the row toward -(w+seam) and the icon toward min(24, gap/2), as in place()."
+ },
+ "src/components/swipe.js js: this._x = new SpringValue(0, { spring: 'snap', precision: 0.05, onUpdate: place });": {
+  "value": "this._x = new SpringValue(0, { spring: 'snap', precision: 0.05, onUpdate: place });",
+  "status": "ported",
+  "where": "apps/lib/violet/src/faceplate/swipe.rs:37",
+  "found": "ported",
+  "note": "offset.advance(now, &spring::SNAP, 0.05): same spring and precision. The expansion uses MOVE at 0.002."
+ },
+ "src/components/switch.js js: this._s = new SpringValue(1, { spring: 'press', precision: 0.001, onUpdate: (v) => this.style.setProperty('--_s', v.toFixed(4)) });": {
+  "value": "this._s = new SpringValue(1, { spring: 'press', precision: 0.001, onUpdate: (v) => this.style.setProperty('--_s', v.toFixed(4)) });",
+  "status": "todo",
+  "where": "apps/lib/violet/src/faceplate/parts.rs:297-306",
+  "found": "missing",
+  "note": "parts::switch shows 'held' only as a colour, switching from key to key_pressed at once. The knob does not scale to pressScale on the press spring. spring::PRESS is unused in the port. The OS does use fp-switch (settings.js:153, recorder.js:223)."
+ },
+ "src/components/switch.js js: this._x = new SpringValue(0, { spring: 'snap', precision: 0.002, onUpdate: (v) => this.style.setProperty('--_x', v.toFixed(4)) });": {
+  "value": "this._x = new SpringValue(0, { spring: 'snap', precision: 0.002, onUpdate: (v) => this.style.setProperty('--_x', v.toFixed(4)) });",
+  "status": "todo",
+  "where": "apps/open/recorder/src/main.rs:659; apps/lib/violet/src/faceplate/parts.rs:244-246, 297-306",
+  "found": "missing",
+  "note": "parts::switch takes an `on` from 0 to 1, but nothing drives it on a spring. Recorder passes Trail::Switch(0.0 or 1.0), so the knob and the black slot jump. Settings shows a fixed Switch(1.0) (settings/src/faceplate.rs:272). The design moves it on 'snap' (0.24, 0.8) at precision 0.002, with the drag velocity."
+ },
+ "src/components/tile.js .surface {transition}": {
+  "value": "background-color var(--fp-duration-quick) var(--fp-ease-standard)",
+  "status": "n/a",
+  "where": "none",
+  "found": "n/a",
+  "note": "fp-tile's 140 ms pressed-tone fade. No OS screen places <fp-tile>; it is only in shell.js:107 PARTS and the demo. The port has no fp-tile part. Home tiles are fp-app, judged under the dots.js button item."
+ },
+ "src/components/voice.js .bars i {transition}": {
+  "value": "height var(--fp-duration-quick) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": "apps/lib/violet/src/faceplate/voice.rs:46-53 (push), 111-121 (bars)",
+  "found": "partial",
+  "note": "Matches the design: the level is eased by 0.35 per push and the history scrolls one place per push. Differs: each bar is drawn at its history height at once. The design tweens every bar's height over 140 ms (duration-quick) on cubic-bezier(0.2,0,0,1) between pushes, and the port has no such tween."
+ },
+ "src/components/voice.js .gauge b, .edge b {transition}": {
+  "value": "width var(--fp-duration-flash) linear",
+  "status": "todo",
+  "where": "apps/lib/violet/src/faceplate/voice.rs:46-53, 90-97",
+  "found": "partial",
+  "note": "Gauge: the fill follows the level eased by 0.35 per push, as designed. But its width jumps to each new value at the push, with no 80 ms (duration-flash) linear width tween. The 'edge' variant is the agent's edge in the top band (system/compositor), so that half is blocked."
+ },
+ "src/components/voice.js .lamp {transition}": {
+  "value": "scale var(--fp-duration-flash) linear",
+  "status": "todo",
+  "where": "apps/lib/violet/src/faceplate/voice.rs:47-53, 100-104",
+  "found": "partial",
+  "note": "The scale is the same: radius = LAMP_MD/2 * (0.7 + level*1.3). But the level is eased by 0.35 per push, and the dot is drawn straight at it each frame. The design's 80 ms linear scale transition (duration-flash) between pushes is not there. The dot is drawn in the agent's own screen, not the top band."
+ },
+ "src/motion/gesture.js js: const scale = new SpringValue(1, { spring: 'press', precision: 0.0005, onUpdate: (v) => surface.style.setProperty('--fp-press-scale', v.toFixed(4)) });": {
+  "value": "const scale = new SpringValue(1, { spring: 'press', precision: 0.0005, onUpdate: (v) => surface.style.setProperty('--fp-press-scale', v.toFixed(4)) });",
+  "status": "todo",
+  "where": "apps/lib/violet/src/faceplate/parts.rs:449-456 (key), 69-72 (square_key), apps/open/home/src/bento.rs:441-447",
+  "found": "partial",
+  "note": "The port insets a pressed key 2 px per edge (press::TRAVEL) and darkens it, within one frame. It has no press spring (0.16/0.9) in or out, and spring::PRESS is unused. Also, the design scales uniformly by pressScale(min(w,h)) = clamp((side-4)/side, 0.9, 0.99) (spring.js:130). Wide keys therefore shrink much more horizontally in the design (e.g. 320x56: about 11 px each side), while the port is 2 px all round. square_key has no travel at all."
+ },
+ "src/motion/spring.js js: return value.to(target, { spring: { response: 2 * Math.PI * tau, dampingRatio: 1 }, velocity: way / tau });": {
+  "value": "return value.to(target, { spring: { response: 2 * Math.PI * tau, dampingRatio: 1 }, velocity: way / tau });",
+  "status": "todo",
+  "where": ""
+ },
+ "src/patterns/screen.js :host([data-fade]) {transition}": {
+  "value": "background-color var(--fp-duration-slow) var(--fp-ease-standard)",
+  "status": "todo",
+  "where": "none (searched fade/Fade/blend in settings, look.rs, mod.rs)",
+  "found": "missing",
+  "note": "Design (screen.js:36, 89): when a screen's appearance or panel changes, its ground colour fades over 360 ms (duration-slow) on the standard ease, for 500 ms. Port: the new look is drawn in full on the next frame. duration::SLOW is used only in Store's motion.rs:11, 16, 19."
+ }
+}

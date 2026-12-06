@@ -1,0 +1,5 @@
+# What Meld may use (runtime/open/policy.rs; packed into /apps/.manifests by tools/build_initfs.py).
+# audio-out: the note a meld sounds (interactions.meld.sound). "Change this game" hands a draft to
+# the agent (/tmp/.faceplate-ask) and asks Home to open it (/tmp/.faceplate-open).
+caps: audio-out
+tmp: .faceplate-ask .faceplate-open

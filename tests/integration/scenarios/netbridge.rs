@@ -63,6 +63,21 @@ fn a_name_resolved_connected_and_echoed_through_the_bridge() {
 }
 
 #[test]
+fn streaming_reads_preserve_byte_order_across_receive_ring_wraps() {
+    let _b = bridge(1, 32);
+    let mut n = netlink::Net::new(true);
+    let slot = n.connect_for(A, 12, 0x0a00_0001, 80).unwrap();
+    radio::pass();
+    for pass in 0..21 {
+        let sent: Vec<u8> = (0..4087).map(|i| ((i + pass) % 251) as u8).collect();
+        assert_eq!(n.send(slot, &sent), sent.len());
+        radio::pass();
+        assert_eq!(n.recv(slot, 7), sent[..7]);
+        assert_eq!(n.recv(slot, sent.len()), sent[7..]);
+    }
+}
+
+#[test]
 fn a_request_about_a_slot_is_served_only_for_its_owner() {
     let _b = bridge(1, 32);
     let mut n = netlink::Net::new(true);
@@ -141,6 +156,36 @@ fn a_close_with_bytes_unsent_lingers_in_the_bridge_until_they_go() {
     assert!(!net::in_use(s));
     radio::pass();
     assert_eq!(radio::command(s), net::CMD_CLOSE);
+}
+
+#[test]
+fn closing_after_peer_eof_waits_for_ack_or_the_existing_linger_deadline() {
+    let _b = bridge(1, 32);
+    let mut n = netlink::Net::new(true);
+    for acknowledged in [true, false] {
+        let s = n.connect_for(A, 12, 0x0a00_0001, 80).unwrap();
+        radio::pass();
+        unsafe { net::host::word(s, 3).write_volatile(net::PEER_CLOSED); }
+        assert_eq!(n.send(s, b"received"), 8);
+        netlink::close(s);
+        assert!(net::in_use(s));
+        unsafe {
+            // Radio moved the final bytes from the app ring into lwIP.
+            net::host::word(s, 80).write_volatile(1);
+            net::host::word(s, 8).write_volatile(8);
+        }
+        net::release(A); // exit after close must retain the delivery deadline
+        net::linger_tick(clock::now_ns());
+        assert!(net::in_use(s));
+        if acknowledged {
+            unsafe { net::host::word(s, 80).write_volatile(0); }
+            net::linger_tick(clock::now_ns());
+        } else {
+            net::linger_tick(clock::now_ns() + 6_000_000_000);
+        }
+        assert!(!net::in_use(s));
+        radio::pass();
+    }
 }
 
 #[test]

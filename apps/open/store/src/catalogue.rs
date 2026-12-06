@@ -1,0 +1,529 @@
+//! What the Store lists (os/apps/extra.js and os/apps/store.js, HANDOFF section 0, round 25):
+//! the applications that could be fetched, each with its kind, who made it, a line about it,
+//! what of the phone it may use and where it comes from, and the applications on the handset.
+//!
+//! What is real on the handset is used: which applications are here (`/apps/.home`) and what
+//! an application of the image may use (its manifest's `caps:`, `/apps/.manifests`). The
+//! rest of an entry is the design's catalogue (extra.js). How often something was fetched, its
+//! size and its version are stand-ins in the design and the handset has none of them, so they
+//! are not here at all: the page shows the design's own sign for a figure that is missing.
+//! Nothing here draws or reads a clock, so all of it can be checked.
+
+use crate::github::{self, RemoteRepo, RepoKind};
+
+/// The kinds under the search field, pinned with it (`KINDS` in extra.js).
+pub const KINDS: [&str; 5] = ["Top", "Games", "Tools", "Media", "All"];
+pub const TOP: usize = 0;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Kind {
+    Games,
+    Tools,
+    Media,
+}
+
+impl From<RepoKind> for Kind {
+    fn from(k: RepoKind) -> Self {
+        match k {
+            RepoKind::Games => Kind::Games,
+            RepoKind::Tools => Kind::Tools,
+            RepoKind::Media => Kind::Media,
+        }
+    }
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Games => KINDS[1],
+            Kind::Tools => KINDS[2],
+            Kind::Media => KINDS[3],
+        }
+    }
+
+    /// The kind chosen under the search field, if it is one (Top and All are not).
+    pub fn chosen(index: usize) -> Option<Kind> {
+        match index {
+            1 => Some(Kind::Games),
+            2 => Some(Kind::Tools),
+            3 => Some(Kind::Media),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry {
+    /// The application's own name on the handset (what opens it), or the catalogue's name for
+    /// one that is not here.
+    pub id: String,
+    /// What the Store knows it by while it is asked for and arrives: the catalogue's name,
+    /// which stays the same when the application comes under a name of its own (Browser
+    /// arrives as `ladybird`, Camera as `obskura`, Messages as `buzz`).
+    pub key: String,
+    pub title: String,
+    pub picture: String,
+    pub installed: bool,
+    pub kind: Option<Kind>,
+    /// Who made it ("by {maker}").
+    pub maker: Option<String>,
+    /// A line about it.
+    pub line: Option<String>,
+    /// What of the phone it may use, in the manifest's words (`caps:`).
+    pub uses: Vec<String>,
+    /// Where it comes from.
+    pub from: Option<String>,
+}
+
+impl Entry {
+    /// A game is held by the Arcade, not by Home (round 25).
+    pub fn game(&self) -> bool {
+        self.kind == Some(Kind::Games)
+    }
+}
+
+/// One application of the design's catalogue, and the names it may have on the handset.
+struct Known {
+    title: &'static str,
+    picture: &'static str,
+    ids: &'static [&'static str],
+    kind: Kind,
+    maker: &'static str,
+    line: &'static str,
+    uses: &'static [&'static str],
+    from: Option<&'static str>,
+}
+
+/// The maker of the phone's own games (extra.js `by`).
+const WONDERDAWG: &str = "wonderdawg";
+const AGENT: &str = "the agent";
+
+/// The catalogue of extra.js, in its order, without the stand-ins (fetched, size, version).
+const KNOWN: &[Known] = &[
+    Known { title: "Weather", picture: "weather", ids: &["weather"], kind: Kind::Tools, maker: AGENT, line: "The sky over where you are, for the next hours and days.", uses: &["net", "location"], from: None },
+    Known { title: "Browser", picture: "browser", ids: &["ladybird", "browser"], kind: Kind::Tools, maker: "LadybirdBrowser", line: "The web, drawn by Ladybird.", uses: &["net"], from: Some("github.com/LadybirdBrowser/ladybird") },
+    Known { title: "Camera", picture: "camera", ids: &["obskura", "camera"], kind: Kind::Media, maker: AGENT, line: "Stills from the lens at the back, kept on the phone.", uses: &["camera"], from: Some("github.com/wonderdawg/violetos-obskura") },
+    Known { title: "Messages", picture: "messages", ids: &["buzz", "messages"], kind: Kind::Tools, maker: AGENT, line: "Letters to people near you, from phone to phone, without a network.", uses: &["net"], from: None },
+    // round 29: Community is not built yet (its first version was taken off); its tile on Home
+    // opens its page here, "not built yet", and the agent's key
+    Known { title: "Community", picture: "community", ids: &["community"], kind: Kind::Tools, maker: AGENT, line: "The people who build the system: where they are, who is at work now, and what each has given.", uses: &["net"], from: None },
+    Known { title: "Calendar", picture: "calendar", ids: &["calendar"], kind: Kind::Tools, maker: AGENT, line: "Days and what is planned for them.", uses: &[], from: None },
+    Known { title: "Moon Lander", picture: "moonlander", ids: &["moonlander"], kind: Kind::Games, maker: WONDERDAWG, line: "Bring the lander down on the pad with the fuel you have.", uses: &[], from: Some("github.com/wonderdawg/violetos-moonlander") },
+    Known { title: "Hypernova", picture: "hypernova", ids: &["hypernova"], kind: Kind::Games, maker: WONDERDAWG, line: "Hold out as the star comes apart around you.", uses: &[], from: Some("github.com/wonderdawg/violetos-hypernova") },
+    Known { title: "Orbit", picture: "orbit", ids: &["orbit"], kind: Kind::Games, maker: WONDERDAWG, line: "One touch changes your orbit. Miss what crosses it.", uses: &[], from: Some("github.com/wonderdawg/violetos-orbit") },
+    Known { title: "Stack", picture: "stack", ids: &["stack"], kind: Kind::Games, maker: WONDERDAWG, line: "Set each block squarely on the one before. What overhangs is lost.", uses: &[], from: Some("github.com/wonderdawg/violetos-stack") },
+    Known { title: "Bastion", picture: "bastion", ids: &["bastion"], kind: Kind::Games, maker: WONDERDAWG, line: "One tower, and everything that comes for it.", uses: &[], from: Some("github.com/wonderdawg/violetos-bastion") },
+    Known { title: "Skybreak", picture: "skybreak", ids: &["skybreak"], kind: Kind::Games, maker: WONDERDAWG, line: "Fly low and fast under what falls from the sky.", uses: &[], from: Some("github.com/nskpaun/skybreak-arena") },
+    Known { title: "Violet City", picture: "violetcity", ids: &["violetcity"], kind: Kind::Games, maker: WONDERDAWG, line: "A city that grows a block at a time.", uses: &[], from: Some("github.com/wonderdawg/violetos-violetcity") },
+    Known { title: "Dice", picture: "dice", ids: &["dice"], kind: Kind::Tools, maker: WONDERDAWG, line: "One to six dice, thrown by shaking the phone.", uses: &[], from: None },
+    Known { title: "Scorekeeper", picture: "scorekeeper", ids: &["scorekeeper"], kind: Kind::Tools, maker: WONDERDAWG, line: "The score of a game at the table, for up to six.", uses: &[], from: None },
+];
+
+/// What an application of the image may use: the `caps:` of its block in `/apps/.manifests`
+/// ("@NAME", then its checked manifest lines; tools/build_initfs.py `pack_manifests`). None
+/// when the image has no manifest for it (an application that is not here, or one the agent
+/// built, whose manifest travels inside its program).
+pub fn caps_of(manifests: &str, id: &str) -> Option<Vec<String>> {
+    let mut caps: Option<Vec<String>> = None;
+    let mut mine = false;
+    for line in manifests.lines() {
+        if let Some(name) = line.strip_prefix('@') {
+            mine = name.trim() == id;
+            if mine {
+                caps.get_or_insert_with(Vec::new);
+            }
+        } else if let (true, Some(list)) = (mine, caps.as_mut()) {
+            if let Some(words) = line.split('#').next().unwrap_or("").trim().strip_prefix("caps:") {
+                list.extend(words.replace(',', " ").split_whitespace().map(String::from));
+            }
+        }
+    }
+    caps
+}
+
+/// The catalogue from the applications on the handset ("NAME<TAB>TITLE" lines of
+/// `/apps/.home`) and the image's manifests: the design's catalogue in its order, each one
+/// that is here under its own name, then the rest of what is here by name.
+pub fn build(home: &str, manifests: &str) -> Vec<Entry> {
+    build_with_remote(home, manifests, &[])
+}
+
+/// Merge installed apps (`/apps/.home` + `/apps/.manifests`), curated `KNOWN` metadata, and
+/// live/cached `topic:violetos` GitHub repositories without duplicates.
+pub fn build_with_remote(home: &str, manifests: &str, remote: &[RemoteRepo]) -> Vec<Entry> {
+    let mut here: Vec<Entry> = Vec::new();
+    for row in home.lines() {
+        let Some((id, title)) = row.split_once('\t') else { continue };
+        if id.is_empty() || id == "home" || id == "store" || id.starts_with('.') || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            continue;
+        }
+        if !here.iter().any(|e| e.id == id) {
+            here.push(Entry { id: id.into(), key: id.into(), title: title.into(), picture: id.into(), installed: true, kind: None, maker: None, line: None, uses: Vec::new(), from: None });
+        }
+    }
+    here.sort_by_key(|e| e.title.to_lowercase());
+    let mut consumed = vec![false; remote.len()];
+    let mut out = Vec::new();
+    for k in KNOWN {
+        let found = here.iter().position(|e| k.ids.contains(&e.id.as_str()) || e.title.eq_ignore_ascii_case(k.title));
+        let k_norm = k.from.and_then(github::normalize_repo);
+        let r_idx = remote.iter().enumerate().position(|(i, r)| {
+            !consumed[i]
+                && (k_norm.as_ref().is_some_and(|kn| kn.eq_ignore_ascii_case(&r.full_name))
+                    || k.ids.contains(&r.pkg_id.as_str()))
+        });
+        if let Some(i) = r_idx {
+            consumed[i] = true;
+        }
+        let mut entry = found.map(|i| here.remove(i)).unwrap_or_else(|| Entry {
+            id: k.picture.into(),
+            key: k.picture.into(),
+            title: k.title.into(),
+            picture: k.picture.into(),
+            installed: false,
+            kind: None,
+            maker: None,
+            line: None,
+            uses: Vec::new(),
+            from: None,
+        });
+        entry.key = k.picture.into();
+        entry.title = k.title.into();
+        entry.picture = k.picture.into();
+        entry.kind = Some(k.kind);
+        entry.maker = Some(k.maker.into());
+        entry.line = Some(k.line.into());
+        entry.uses = k.uses.iter().map(|u| u.to_string()).collect();
+        entry.from = k
+            .from
+            .map(String::from)
+            .or_else(|| r_idx.map(|i| format!("github.com/{}", remote[i].full_name)));
+        out.push(entry);
+    }
+    for (i, r) in remote.iter().enumerate() {
+        if consumed[i] {
+            continue;
+        }
+        let repo_norm = r.full_name.to_ascii_lowercase();
+        let dup_repo = out.iter().any(|e| {
+            e.from
+                .as_deref()
+                .and_then(github::normalize_repo)
+                .is_some_and(|n| n.eq_ignore_ascii_case(&repo_norm))
+        });
+        if dup_repo || out.iter().any(|e| e.key == r.pkg_id) {
+            continue;
+        }
+        let found = here
+            .iter()
+            .position(|e| e.id == r.pkg_id || (r.pkg_id == "app-store" && e.id == "violet-repos"));
+        let mut entry = found.map(|idx| here.remove(idx)).unwrap_or_else(|| Entry {
+            id: r.pkg_id.clone(),
+            key: r.pkg_id.clone(),
+            title: r.title.clone(),
+            picture: r.pkg_id.clone(),
+            installed: false,
+            kind: None,
+            maker: None,
+            line: None,
+            uses: Vec::new(),
+            from: None,
+        });
+        entry.key = r.pkg_id.clone();
+        if entry.title.is_empty() || !entry.installed {
+            entry.title = r.title.clone();
+        }
+        entry.picture = r.pkg_id.clone();
+        entry.kind = Some(r.kind.into());
+        entry.maker = Some(r.owner.clone());
+        if !r.description.is_empty() {
+            entry.line = Some(r.description.clone());
+        }
+        entry.from = Some(format!("github.com/{}", r.full_name));
+        out.push(entry);
+    }
+    out.extend(here);
+    // what the image's manifest says comes before what the catalogue says
+    for entry in out.iter_mut().filter(|e| e.installed) {
+        if let Some(caps) = caps_of(manifests, &entry.id) {
+            entry.uses = caps;
+        }
+    }
+    out
+}
+
+/// The entries a search shows: those whose name holds what is typed, the earlier it stands
+/// in the name the higher (`draw` in store.js); then those found by their identifier only.
+pub fn narrowed<'a>(entries: &'a [Entry], query: &str) -> Vec<&'a Entry> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return entries.iter().collect();
+    }
+    let mut found: Vec<(usize, &Entry)> = entries
+        .iter()
+        .filter_map(|e| e.title.to_lowercase().find(&q).or_else(|| e.id.contains(&q).then_some(usize::MAX)).map(|at| (at, e)))
+        .collect();
+    found.sort_by_key(|(at, _)| *at);
+    found.into_iter().map(|(_, e)| e).collect()
+}
+
+/// What the list shows, and whether each bar carries its place: searching looks through
+/// everything; otherwise the kind that is chosen. Top is everything with its place. The design
+/// orders Top by how often each was fetched; the handset has no such count, so Top keeps the
+/// catalogue's own order (HANDOFF round 25, "For the port").
+pub fn shown<'a>(entries: &'a [Entry], query: &str, kind: usize) -> (Vec<&'a Entry>, bool) {
+    if !query.trim().is_empty() {
+        return (narrowed(entries, query), false);
+    }
+    match Kind::chosen(kind) {
+        Some(k) => (entries.iter().filter(|e| e.kind == Some(k)).collect(), false),
+        None => (entries.iter().collect(), kind == TOP),
+    }
+}
+
+/// The fine line under a name: who made it, in a kind and in a search. In Top the design
+/// prints how often it was fetched; there is no such figure on the handset, so the line is
+/// left out there.
+pub fn under_name(entry: &Entry, ranked: bool) -> Option<String> {
+    if ranked {
+        return None;
+    }
+    entry.maker.as_ref().map(|m| format!("by {m}").to_lowercase())
+}
+
+/// A capability of the manifest in the phone's own words, with its picture (`USES` in
+/// store.js). One the design does not name is shown by its word, with the picture for
+/// "about" (the design's own fallback).
+pub fn use_row(cap: &str) -> (&'static str, String) {
+    match cap {
+        "net" => ("wifi", "The network".into()),
+        "location" => ("locate", "Where you are".into()),
+        "mic" | "microphone" => ("mic", "The microphone".into()),
+        "camera" => ("camera", "The camera".into()),
+        "audio-out" => ("volume", "The loudspeaker".into()),
+        other => ("info", other.into()),
+    }
+}
+
+// ---------------------------------------------------------------- pictures
+
+/// The pictures of 16 by 16 dots extra.js draws for the catalogue's applications that have
+/// none in the system's art, by its own rules (`pic`): bit 0 is the leftmost column.
+pub fn rule_picture(name: &str) -> Option<[u16; 16]> {
+    type Rule = fn(f32, f32, f32, f32, f32) -> bool;
+    fn between(v: f32, a: f32, b: f32) -> bool {
+        v >= a && v <= b
+    }
+    let rule: Rule = match name {
+        "moonlander" => |_, y, dx, _, _| {
+            (between(y, 3.0, 7.0) && dx.hypot(y - 7.0) <= 4.6)
+                || (between(y, 8.0, 9.0) && dx.abs() <= 4.5)
+                || (between(y, 10.0, 12.0) && (dx.abs() - (2.5 + (y - 9.0))).abs() <= 0.6)
+                || (y == 13.0 && (dx.abs() - 6.0).abs() <= 1.2)
+                || (between(y, 11.0, 12.0) && dx.abs() <= 0.6)
+        },
+        "hypernova" => |_, _, dx, dy, d| {
+            d <= 2.2 || (between(d, 4.0, 7.4) && (dx.abs() <= 0.6 || dy.abs() <= 0.6 || (dx.abs() - dy.abs()).abs() <= 0.6) && (d.round() as i32) % 2 == 0)
+        },
+        "orbit" => |x, y, dx, dy, d| d <= 2.3 || (dx.hypot(dy * 2.1) - 6.6).abs() <= 0.55 || (x - 13.0).hypot(y - 5.5) <= 1.2,
+        "stack" => |x, y, _, _, _| {
+            (between(y, 2.0, 4.0) && between(x, 5.0, 10.0)) || (between(y, 6.0, 8.0) && between(x, 3.0, 12.0)) || (between(y, 10.0, 13.0) && between(x, 1.0, 14.0))
+        },
+        "bastion" => |_, y, dx, _, _| {
+            (between(y, 6.0, 13.0) && dx.abs() <= 5.5 && !(between(y, 9.0, 13.0) && dx.abs() <= 1.5))
+                || (between(y, 2.0, 5.0) && [1.5f32, 5.5].iter().any(|c| (dx.abs() - c).abs() <= 0.6) && dx.abs() <= 6.0)
+        },
+        "skybreak" => |_, y, dx, _, _| between(y, 2.0, 12.0) && dx.abs() <= (y - 2.0) * 0.62 + 0.4 && !(y >= 9.0 && dx.abs() <= (y - 9.0) * 0.7),
+        "violetcity" => |x, y, _, _, _| (between(x, 1.0, 4.0) && y >= 7.0) || (between(x, 6.0, 9.0) && y >= 2.0) || (between(x, 11.0, 14.0) && y >= 5.0),
+        "dice" => |_, _, dx, dy, _| {
+            let edge = dx.abs().max(dy.abs());
+            edge <= 6.5 && !(edge <= 5.4 && ![(-3.0f32, -3.0f32), (3.0, -3.0), (0.0, 0.0), (-3.0, 3.0), (3.0, 3.0)].iter().any(|(a, b)| (dx - a).hypot(dy - b) <= 1.1))
+        },
+        "scorekeeper" => |x, y, _, _, _| {
+            between(y, 3.0, 12.0)
+                && ((between(x, 2.0, 6.0) && (y == 3.0 || y == 12.0 || x == 2.0 || x == 6.0))
+                    || (between(x, 9.0, 13.0) && (x == 13.0 || y == 3.0 || y == 7.0 || y == 8.0 || y == 12.0 || (x == 9.0 && y >= 8.0))))
+        },
+        _ => return None,
+    };
+    let mut rows = [0u16; 16];
+    for (y, row) in rows.iter_mut().enumerate() {
+        for x in 0..16 {
+            let (fx, fy) = (x as f32, y as f32);
+            let (dx, dy) = (fx - 7.5, fy - 7.5);
+            if rule(fx, fy, dx, dy, dx.hypot(dy)) {
+                *row |= 1 << x;
+            }
+        }
+    }
+    Some(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows(text: &[&str]) -> [u16; 16] {
+        let mut out = [0u16; 16];
+        for (y, row) in text.iter().enumerate() {
+            for (x, c) in row.chars().enumerate() {
+                if c == '#' {
+                    out[y] |= 1 << x;
+                }
+            }
+        }
+        out
+    }
+
+    const HOME: &str = "home\tHome\nstore\tStore\nladybird\tLadybird\nmusic\tMusic\nmoonlander\tMoon Lander\n.free\tx\nbad name\tBad\n";
+    const MANIFESTS: &str = "@ladybird\n# a remark\ncaps: net\n@music\ncaps: net audio-out\ntmp: .locomo\n@notes\ncaps:\n";
+
+    #[test]
+    fn the_catalogue_is_the_designs_in_its_order_then_what_is_here() {
+        let all = build(HOME, MANIFESTS);
+        let ids: Vec<_> = all.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(&ids[..8], ["weather", "ladybird", "camera", "messages", "community", "calendar", "moonlander", "hypernova"]);
+        assert_eq!(ids.last(), Some(&"music"), "the handset's own applications come after the catalogue");
+        assert!(!ids.contains(&"home") && !ids.contains(&"store") && !ids.contains(&".free"));
+        let browser = &all[1];
+        assert_eq!((browser.title.as_str(), browser.picture.as_str(), browser.installed), ("Browser", "browser", true));
+        assert_eq!((browser.id.as_str(), browser.key.as_str()), ("ladybird", "browser"), "it opens by its own name; the Store knows it by the catalogue's");
+        assert!(all.iter().all(|e| all.iter().filter(|o| o.key == e.key).count() == 1), "one entry for each key");
+        assert_eq!(browser.maker.as_deref(), Some("LadybirdBrowser"));
+        assert_eq!(browser.from.as_deref(), Some("github.com/LadybirdBrowser/ladybird"));
+        let lander = all.iter().find(|e| e.id == "moonlander").unwrap();
+        assert!(lander.installed && lander.game());
+        let music = all.iter().find(|e| e.id == "music").unwrap();
+        assert_eq!((music.kind, music.maker.as_ref()), (None, None), "nothing is made up for an application the catalogue does not know");
+    }
+
+    #[test]
+    fn what_it_may_use_is_the_manifests_where_the_image_has_one() {
+        assert_eq!(caps_of(MANIFESTS, "music"), Some(vec!["net".to_string(), "audio-out".to_string()]));
+        assert_eq!(caps_of(MANIFESTS, "notes"), Some(vec![]));
+        assert_eq!(caps_of(MANIFESTS, "weather"), None);
+        let all = build(HOME, MANIFESTS);
+        assert_eq!(all.iter().find(|e| e.id == "music").unwrap().uses, ["net", "audio-out"]);
+        assert_eq!(all[0].uses, ["net", "location"], "not here: the catalogue's word");
+        assert_eq!(use_row("net"), ("wifi", "The network".to_string()));
+        assert_eq!(use_row("mic"), ("mic", "The microphone".to_string()));
+        assert_eq!(use_row("audio-out"), ("volume", "The loudspeaker".to_string()));
+        assert_eq!(use_row("bluetooth"), ("info", "bluetooth".to_string()));
+    }
+
+    #[test]
+    fn kinds_filter_top_ranks_and_a_search_looks_through_everything() {
+        let all = build("", "");
+        let names = |q: &str, k: usize| shown(&all, q, k).0.iter().map(|e| e.title.clone()).collect::<Vec<_>>();
+        assert_eq!(names("", 1), ["Moon Lander", "Hypernova", "Orbit", "Stack", "Bastion", "Skybreak", "Violet City"]);
+        assert_eq!(names("", 3), ["Camera"]);
+        assert_eq!(names("", 2).len(), 7, "Tools: and Community, not built yet (round 29)");
+        assert_eq!(names("", TOP), names("", 4), "no counts on the handset: Top keeps the catalogue's order");
+        assert!(shown(&all, "", TOP).1 && !shown(&all, "", 4).1 && !shown(&all, "", 1).1);
+        // a search ignores the kind, and its bars carry no place
+        assert_eq!(names("ca", 1), ["Camera", "Calendar"]);
+        assert!(!shown(&all, "ca", TOP).1);
+        assert!(names("tides", TOP).is_empty());
+    }
+
+    #[test]
+    fn under_a_name_stands_who_made_it_and_never_a_made_up_count() {
+        let all = build("", "");
+        assert_eq!(under_name(&all[0], false).as_deref(), Some("by the agent"));
+        assert_eq!(under_name(&all[1], false).as_deref(), Some("by ladybirdbrowser"));
+        assert_eq!(under_name(&all[0], true), None);
+    }
+
+    #[test]
+    fn typing_narrows_the_list_the_earlier_match_first() {
+        let all = build("", "");
+        let five = &all[..6];
+        let names = |q: &str| narrowed(five, q).iter().map(|e| e.title.as_str()).collect::<Vec<_>>();
+        assert_eq!(names(""), ["Weather", "Browser", "Camera", "Messages", "Community", "Calendar"]);
+        assert_eq!(names("ca"), ["Camera", "Calendar"]);
+        assert_eq!(names("e"), ["Weather", "Messages", "Camera", "Calendar", "Browser"]);
+        assert!(names("tides").is_empty());
+    }
+
+    #[test]
+    fn the_pictures_follow_the_rules_of_extra_js() {
+        // handoff/screens/store-page.json: the dots of Moon Lander
+        let lander = rows(&[
+            "................",
+            "................",
+            "................",
+            "......####......",
+            ".....######.....",
+            "....########....",
+            "....########....",
+            "...##########...",
+            "...##########...",
+            "...##########...",
+            "....#......#....",
+            "...#...##...#...",
+            "..#....##....#..",
+            ".##..........##.",
+            "................",
+            "................",
+        ]);
+        assert_eq!(rule_picture("moonlander"), Some(lander));
+        for name in ["hypernova", "orbit", "stack", "bastion", "skybreak", "violetcity", "dice", "scorekeeper"] {
+            let rows = rule_picture(name).unwrap();
+            assert!(rows.iter().map(|r| r.count_ones()).sum::<u32>() > 12, "{name} draws something");
+        }
+        assert_eq!(rule_picture("weather"), None, "the system's own pictures are the system's");
+    }
+
+    #[test]
+    fn merges_remote_topic_repos_and_dedupes_known_and_installed() {
+        let remote = vec![
+            RemoteRepo {
+                full_name: "wonderdawg/violetos-hypernova".into(),
+                name: "violetos-hypernova".into(),
+                owner: "wonderdawg".into(),
+                description: "Star game".into(),
+                stars: 20,
+                topics: vec!["violetos".into()],
+                default_branch: "main".into(),
+                pkg_id: "hypernova".into(),
+                title: "Hypernova".into(),
+                kind: RepoKind::Games,
+            },
+            RemoteRepo {
+                full_name: "wonderdawg/violetos-kino".into(),
+                name: "violetos-kino".into(),
+                owner: "wonderdawg".into(),
+                description: "Movies on the phone".into(),
+                stars: 18,
+                topics: vec!["violetos".into()],
+                default_branch: "main".into(),
+                pkg_id: "kino".into(),
+                title: "Kino".into(),
+                kind: RepoKind::Media,
+            },
+            RemoteRepo {
+                full_name: "nskpaun/wifispeed".into(),
+                name: "wifispeed".into(),
+                owner: "nskpaun".into(),
+                description: "Measure Wi-Fi throughput".into(),
+                stars: 5,
+                topics: vec!["violetos".into()],
+                default_branch: "main".into(),
+                pkg_id: "wifispeed".into(),
+                title: "WifiSpeed".into(),
+                kind: RepoKind::Tools,
+            },
+        ];
+        let all = build_with_remote("kino\tKino\n", "", &remote);
+        assert_eq!(all.iter().filter(|e| e.key == "hypernova").count(), 1, "KNOWN entry is not duplicated");
+        let hypernova = all.iter().find(|e| e.key == "hypernova").unwrap();
+        assert_eq!(hypernova.from.as_deref(), Some("github.com/wonderdawg/violetos-hypernova"));
+        let kino = all.iter().find(|e| e.key == "kino").unwrap();
+        assert!(kino.installed);
+        assert_eq!(kino.kind, Some(Kind::Media));
+        assert_eq!(kino.from.as_deref(), Some("github.com/wonderdawg/violetos-kino"));
+        let wifi = all.iter().find(|e| e.key == "wifispeed").unwrap();
+        assert!(!wifi.installed);
+        assert_eq!(wifi.kind, Some(Kind::Tools));
+    }
+}

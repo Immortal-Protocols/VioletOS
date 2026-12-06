@@ -106,7 +106,8 @@ pub struct Wifi {
     observed_at: Option<u64>,
     scan_rows: Vec<Message>,
     has_scan: bool,
-    diagnostic: Option<[u8; 12]>,
+    diagnostic: Option<[u8; 13]>,
+    radio_enabled: bool,
     auto: Auto,
     /// Phone Internet: Radio's last answer (op, state, failure code), and
     /// whether the saved choice was restored after boot.
@@ -139,8 +140,8 @@ struct Auto {
     /// point also repeats its first message when our answer was lost, so one 52
     /// does not prove the key is wrong (seen on the handset after a reboot).
     skip: Vec<String>,
-    /// The network a running auto-join is for (its SSID in hex).
-    target: String,
+    /// Profile ID and hex SSID of the saved network being joined.
+    target: (u32, String),
     /// An auto scan finished: choose a network on the next tick.
     scanned: bool,
 }
@@ -245,6 +246,8 @@ fn unhex(s: &str) -> Option<[u8; 32]> {
 }
 
 impl Wifi {
+    pub(super) fn linked(&self) -> bool { self.connected != 0 && self.connected != HOSTING }
+
     fn read_scan(&mut self) {
         self.scan_rows.clear();
         for i in 0..SCAN_ROWS {
@@ -255,11 +258,31 @@ impl Wifi {
         self.has_scan = true;
     }
 
+    fn observe_profile(&mut self, p: &Message) {
+        self.connected = p.value;
+        self.radio_enabled = p.arg & 1 != 0;
+        self.diagnostic = (p.arg & PROFILE_SWITCH != 0).then(|| p.data[..13].try_into().unwrap());
+        self.observed_at = Some(sys::now_ns());
+    }
+
+    fn profile_stale(&self) -> bool {
+        self.observed_at.is_none_or(|t| sys::now_ns().saturating_sub(t) >= 1_000_000_000)
+    }
+
     /// Advance the running request and start the next one.
     fn poll(&mut self) {
         loop {
             if let Some((step, ticket)) = self.job {
-                let mut p = Message::new(POLL, 0, ticket).call(sys::SLOT_RUNTIME);
+                let key = if self.superseded && step == Step::Join {
+                    RADIO_CANCEL
+                } else if matches!(step, Step::Scan | Step::Join | Step::Leave)
+                    && self.diagnostic.is_some() && self.profile_stale()
+                {
+                    PROFILE
+                } else {
+                    0
+                };
+                let mut p = Message::new(POLL, key, ticket).call(sys::SLOT_RUNTIME);
                 // A credential piece is answered at once unless Radio is busy
                 // (joining or rejoining): wait a little for it, not a loop turn.
                 let mut spins = 0;
@@ -269,6 +292,7 @@ impl Wifi {
                     p = Message::new(POLL, 0, ticket).call(sys::SLOT_RUNTIME);
                 }
                 if p.op == BUSY {
+                    if key == PROFILE && p.arg & PROFILE_SWITCH != 0 { self.observe_profile(&p); }
                     return;
                 }
                 self.job = None;
@@ -278,9 +302,7 @@ impl Wifi {
                     continue;
                 }
                 if matches!(step, Step::Check | Step::Snapshot | Step::PrepareJoin) && p.op == OK {
-                    self.connected = p.value;
-                    self.diagnostic = (p.arg & PROFILE_SWITCH != 0).then(|| p.data[..12].try_into().unwrap());
-                    self.observed_at = Some(sys::now_ns());
+                    self.observe_profile(&p);
                 }
                 if step == Step::Snapshot { continue; }
                 if step == Step::Scan && p.op == OK { self.read_scan(); }
@@ -356,7 +378,7 @@ impl Wifi {
             }
             self.queue.clear();
             self.superseded = true;
-            self.auto.target.clear();
+            self.auto.target = Default::default();
             self.auto.next_ns = sys::now_ns() + WATCH_NS;
         }
         self.last = None;
@@ -442,15 +464,15 @@ impl Wifi {
             self.auto.next_ns = now + backoff_ns(self.auto.tries);
             return;
         };
-        self.auto.target = String::from(ssid);
+        self.auto.target = (id, String::from(ssid));
         self.queue.extend(before_join(credential.as_deref()));
-        self.auto_start(Step::Join, join_message(id, key, self.wall_s));
+        self.auto_start(Step::Join, join_message(id, key, self.wall_s).with_arg(RADIO_AUTO_JOIN));
     }
 
     /// An auto-connector request finished.
     fn auto_done(&mut self, step: Step, ok: bool, reason: u32) {
         let now = sys::now_ns();
-        let name = core::mem::take(&mut self.auto.target);
+        let (_, name) = core::mem::take(&mut self.auto.target);
         if matches!(step, Step::Join | Step::Secret) {
             log!("wifi: auto-join result {}", reason);
         }
@@ -494,14 +516,14 @@ impl Wifi {
         match sub {
             None | Some("state" | "info") => {
                 self.poll();
-                if self.job.is_none() && self.observed_at.is_none_or(|t| sys::now_ns().saturating_sub(t) >= 1_000_000_000) {
+                if self.job.is_none() && self.profile_stale() {
                     self.queue.push_back((Step::Snapshot, Message::new(GET, PROFILE, 0)));
                     self.poll();
                 }
                 if sub == Some("info") {
                     return match self.diagnostic {
-                        Some(d) => format!("channel={} rssi={} rekeys={} reason={}\n", d[0], d[1] as i8,
-                            u32::from_le_bytes(d[4..8].try_into().unwrap()), u32::from_le_bytes(d[8..12].try_into().unwrap())),
+                        Some(d) => format!("channel={} rssi={} rekeys={} reason={} gtk_install_seen={}\n", d[0], d[1] as i8,
+                            u32::from_le_bytes(d[4..8].try_into().unwrap()), u32::from_le_bytes(d[8..12].try_into().unwrap()), d[12]),
                         None => String::from("unavailable\n"),
                     };
                 }
@@ -531,13 +553,21 @@ impl Wifi {
                 let (keys, td) = if self.connected != 0 { self.keys } else { (0, 0) };
                 let link = if self.diagnostic.is_some_and(|d| d[3] == 0) { "unavailable" }
                     else if self.diagnostic.is_some_and(|d| d[2] != 0) { "reconnecting" }
+                    else if state == "joining" { "connecting" }
                     else if self.connected != 0 { "up" }
-                    else if state == "joining" { "connecting" } else { "down" };
+                    else if self.diagnostic.is_some() && !self.radio_enabled { "off" }
+                    else { "down" };
+                let target = if admin && self.auto_job && state == "joining" { self.auto.target.0 } else { 0 };
                 let d = self.diagnostic.unwrap_or_default();
+                let install = match self.diagnostic {
+                    Some(d) if d[12] == 1 => " gtk_install_seen=1",
+                    Some(_) => " gtk_install_seen=0",
+                    None => "",
+                };
                 format!(
-                    "state={} connected={} ssid={} hosting={} last={} result={} reason={} keys={} td={} auto={} link={} channel={} rssi={} rekeys={} deauth={}\n",
+                    "state={} connected={} ssid={} hosting={} last={} result={} reason={} keys={} td={} auto={} link={} channel={} rssi={} rekeys={} deauth={} target={}{}\n",
                     state, self.connected, ssid, (self.connected == HOSTING) as u32, last, result, reason, keys, td, self.auto_job as u8, link,
-                    d[0], d[1] as i8, u32::from_le_bytes(d[4..8].try_into().unwrap()), u32::from_le_bytes(d[8..12].try_into().unwrap())
+                    d[0], d[1] as i8, u32::from_le_bytes(d[4..8].try_into().unwrap()), u32::from_le_bytes(d[8..12].try_into().unwrap()), target, install
                 )
             }
             Some("scan") => self.start(admin, &[(Step::Scan, Message::new(EXECUTE, RADIO, 1))]),

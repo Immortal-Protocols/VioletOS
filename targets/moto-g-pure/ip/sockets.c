@@ -115,7 +115,8 @@ struct slot {
   unsigned cmd_seq, cmd, done_seq, state, error, ip, port, tx_head, tx_tail, rx_head, rx_tail, shut;
   unsigned local_port, local_ip, owner, waiting;
   char name[NAME];
-  unsigned char spare[HEADER - 64 - NAME];
+  unsigned tx_pending;  // lwIP has payload awaiting transmission or acknowledgment
+  unsigned char spare[HEADER - 68 - NAME];
 };
 _Static_assert(sizeof(struct slot) == HEADER, "slot header size");
 // A whole window of received bytes always fits an empty receive ring.
@@ -298,7 +299,9 @@ static void on_error(void *arg, err_t err) {
   int i = tagged(arg);
   if (i < 0) return;
   s[i].pcb = NULL;
-  s[i].failed = 1;
+  // lwIP frees a LAST_ACK pcb when the peer acknowledges our FIN.
+  s[i].failed = !(err == ERR_CLSD && s[i].shut && s[i].eof);
+  slot(i)->tx_pending = 0;
 }
 // Received bytes go straight into the slot's ring: the app's once the
 // connection is up, held back (staged) during the relay's handshake.
@@ -771,6 +774,7 @@ static void pump_udp(int i, unsigned now) {
 static void renew(int i) {
   volatile struct slot *q = slot(i);
   drop(i);
+  q->tx_pending = 0;
   q->tx_tail = 0;
   q->rx_head = 0;
   q->local_port = 0;
@@ -836,7 +840,10 @@ static void pump(int i, unsigned now) {
   volatile struct slot *q = slot(i);
   if (s[i].phase != P_UP) return;
   if (s[i].udp) return pump_udp(i, now);
-  if (!s[i].pcb) return fail(i, E_RESET);
+  if (!s[i].pcb) {
+    if (s[i].shut && s[i].eof && !s[i].failed) return;
+    return fail(i, E_RESET);
+  }
   // Bytes from the app to the network, up to this slot's share of lwIP's heap.
   unsigned head = q->tx_head, tail = q->tx_tail;
   if (superseded(i)) return;
@@ -851,14 +858,17 @@ static void pump(int i, unsigned now) {
     if (!n || tcp_write(s[i].pcb, tx_ring(i) + at, n, TCP_WRITE_FLAG_COPY) != ERR_OK) break;
     tail += n;
   }
+  // Publish the lwIP queue before exposing a drained app ring to close().
+  q->tx_pending = tcp_sndbuf(s[i].pcb) < TCP_SND_BUF ||
+                  (s[i].shut && s[i].eof && (s[i].pcb->unsent || s[i].pcb->unacked));
   if (tail != q->tx_tail) {
+    barrier();
     q->tx_tail = tail;
     tcp_output(s[i].pcb);
   }
   // Word 11 is the Open Runtime's: that it was done is kept here.
   if (q->shut == 1 && tail == head && !s[i].shut) {
-    tcp_shutdown(s[i].pcb, 0, 1);
-    s[i].shut = 1;
+    if (tcp_shutdown(s[i].pcb, 0, 1) == ERR_OK) s[i].shut = 1;
   }
   // Bytes from the network are in the ring already (on_received).
   credit(i);

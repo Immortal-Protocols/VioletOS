@@ -25,6 +25,11 @@ pub mod gpu;
 /// Open apps' PCM streams mixed into Audio's ring.
 pub mod pcmmix;
 pub mod flip;
+mod app_motion;
+/// One frame of an app's movement, drawn (device.rs `render_motion`).
+mod motion_draw;
+pub mod haptic;
+mod location;
 pub mod frames;
 pub mod fs;
 pub mod fileops;
@@ -59,6 +64,7 @@ pub mod slots;
 pub mod scanout;
 pub mod sender;
 pub mod sockets;
+pub mod sort;
 pub mod touch;
 pub mod sysui;
 pub mod trusted_ui;
@@ -93,6 +99,7 @@ pub mod wifi;
 pub mod powerctl;
 pub mod sntp;
 pub mod timesync;
+pub mod tz;
 pub mod update;
 pub mod lock;
 pub mod power;
@@ -279,6 +286,9 @@ pub struct Thread {
 pub type FileRef = Rc<RefCell<device::OpenFile>>;
 
 pub struct App {
+    /// Started behind Home so that its first open is as quick as the next (`warm_tick`), and
+    /// not yet opened: Home does not count it as running.
+    pub warm: bool,
     pub pid: u32,
     pub name: String,
     pub path: String,
@@ -355,6 +365,9 @@ pub struct Runtime {
     pub scorer: guard::ScoreLink,
     pub sentinel: sentinel::Sentinel,
     pub last_touch_ns: u64,
+    /// When `warm_tick` looks next, and the apps it could not start.
+    warm_next: u64,
+    warm_failed: Vec<String>,
     /// When the last USB install block was taken (`usb_installs`): the
     /// runtime then polls every millisecond, so the next block is not held
     /// up by the 16 or 50 ms poll.
@@ -363,6 +376,7 @@ pub struct Runtime {
     last_sentinel: u64,
     /// The "wifi" commands' running Radio requests.
     pub wifi: wifi::Wifi,
+    location: location::Location,
     /// Present cost, input-to-frame latency and touch polling (frames.rs).
     pub frames: frames::Frames,
     /// The agent's finger in progress (frames.rs Gesture).
@@ -625,11 +639,14 @@ impl Runtime {
                 sentinel::Sentinel::new(crate::companion_key::COMPANION_KEY, id)
             },
             last_touch_ns: 0,
+            warm_next: 0,
+            warm_failed: Vec::new(),
             usb_install_ns: 0,
             tx_stats: (0..net::SLOTS).map(|_| None).collect(),
             last_sentinel: 0,
             ephemeral_settings: alloc::collections::BTreeMap::new(),
             wifi: wifi::Wifi::default(),
+            location: location::Location::default(),
             frames: frames::Frames::default(),
             gesture: None,
             beam: scanout::Beam::default(),
@@ -679,6 +696,51 @@ impl Runtime {
     /// The /apps/NAME a program running as `path` was started from (fs.rs).
     pub fn started_as<'a>(&self, path: &'a str) -> &'a str {
         self.fs.local().started_as(path)
+    }
+
+    /// Start Home's applications behind it, one at a time while nothing else happens, so that
+    /// the first open of each is as quick as the next (a cold start drew its first frame after
+    /// a quarter to half a second, and the opening waited for it). Only while Home is in front,
+    /// untouched for a second and a half, with no movement; one at a time, 0.4 s apart; only
+    /// into a free slot with another left over and room to spare in the pool: nothing is
+    /// closed for it. Such an app is not "running" for Home until it is opened.
+    fn warm_tick(&mut self, now: u64) {
+        /// Home's own applications (the Faceplate ones); a browser or a test is not warmed.
+        /// In the order they are warmed: the most used first (there are not slots for all).
+        const WARM: [&str; 13] = ["settings", "notes", "music", "locomo", "recorder", "store", "calculator", "compass", "maps", "health", "chess", "pixels", "fingerid"];
+        if now < self.warm_next {
+            return;
+        }
+        self.warm_next = now + 400_000_000;
+        let Some(h) = self.home else { return };
+        if self.foreground != Some(h) || !self.focused || self.shell_moving() || trusted_ui::covers() {
+            return;
+        }
+        if now.saturating_sub(self.last_touch_ns) < 1_500_000_000 || self.apps[h].as_ref().is_none_or(|a| a.surface.as_ref().is_none_or(|s| !s.has_frame)) {
+            return;
+        }
+        let limit = self.app_limit.min(self.untypeds.len());
+        if self.apps[..limit].iter().filter(|a| a.is_none()).count() < 2 || self.pool.available() < 4 * RESERVE_PAGES {
+            return;
+        }
+        let running: Vec<String> = self.apps.iter().flatten().map(|a| String::from(self.started_as(&a.path))).collect();
+        let entries = self.app_entries();
+        let next = WARM.iter().map(|name| alloc::format!("/apps/{}", name)).find(|p| {
+            entries.contains(p) && !running.iter().any(|r| r == p) && !self.warm_failed.contains(p)
+        });
+        let Some(path) = next else { return };
+        match self.launch(&path, &[], None) {
+            Ok(i) => {
+                if let Some(app) = self.apps[i].as_mut() {
+                    app.warm = true;
+                }
+                log!("warmed {} behind Home", path);
+            }
+            Err(e) => {
+                log!("could not warm {}: {}", path, e);
+                self.warm_failed.push(path);
+            }
+        }
     }
 
     /// Start a program from the file system. Scripts name their interpreter
@@ -857,6 +919,7 @@ impl Runtime {
             used_ns: sys::now_ns(),
             life: Default::default(),
             sig: signal::Proc::new(0),
+            warm: false,
             multitouch: false,
         };
         for _ in 0..3 {
@@ -1835,6 +1898,9 @@ impl Runtime {
         }
         if focused && !self.focused {
             self.shell.dirty = true;
+            // (a hold of the agent's screen the screen went off under: over, device.rs; power.rs
+            // turns it off without passing the loss of focus below)
+            self.lip_forget();
             // Display passes on changes only, never idle samples that would
             // arm the shell: a finger already lifted counts as lifted.
             self.shell.arm_with(trusted_ui::word() & ST_DOWN != 0);
@@ -1854,6 +1920,8 @@ impl Runtime {
             if let Some(i) = self.foreground.filter(|_| !trusted_ui::shown_over()) {
                 self.lifecycle(i, abi::LIFECYCLE_FOCUS_LOST);
             }
+            // a finger holding the agent's screen from the bottom edge: no longer (device.rs)
+            self.lip_forget();
         }
         self.focused = focused;
         if !focused {
@@ -1871,9 +1939,7 @@ impl Runtime {
         let sample = !self.ring.live() || stuck || liveness;
         if sample || self.ring.signalled {
             let t = sys::now_ns();
-            let (reports, n) = self.ring.take(sample);
-            let mt = self.ring.multi.then(|| self.ring.take_slots());
-            self.apply_touch_batch(&reports[..n], mt.as_ref().map(|(s, m)| &s[..*m]), t);
+            self.take_touches(sample);
             self.stats.step(2, sys::now_ns() - t);
         }
         if self.foreground.is_none() && self.shell.dirty {
@@ -1950,15 +2016,46 @@ impl Runtime {
     /// Reports Touch has put in the ring since the last pass (it signalled),
     /// as Display routes them, to the app in front.
     fn drain_touch(&mut self) {
-        while self.focused && self.ring.signalled {
-            let now = sys::now_ns();
-            let (reports, n) = self.ring.take(false);
-            let mt = self.ring.multi.then(|| self.ring.take_slots());
-            self.apply_touch_batch(&reports[..n], mt.as_ref().map(|(s, m)| &s[..*m]), now);
-            if n < TOUCH_REPORTS {
-                break;
+        if self.focused && self.ring.signalled {
+            self.take_touches(false);
+        }
+    }
+
+    /// Every report Display has for this process (`sample`: and the controller's state now), in
+    /// order, the poll's and the signal's alike: a full batch is followed by the next in the same
+    /// pass (a lift waiting behind six moves once waited for the 200 ms `stuck` sample, and the
+    /// swipe read no speed). The ring carries no time: a batch that waited behind a frame is
+    /// spread back at the controller's pace (app_motion `report_time`), so the Home gesture reads
+    /// the finger's own speed. Once all are taken, Display's word that no finger is down while
+    /// the shell holds one means its lift was lost (Display took the touch away): the shell lets
+    /// it go (device.rs `touch_lost`).
+    fn take_touches(&mut self, sample: bool) {
+        // (at most eight batches: drain_reports)
+        let mut reports = [(0i32, 0i32, false, false, None); 8 * TOUCH_REPORTS];
+        let prev = self.ring.last_ns;
+        let (n, all) = app_motion::drain_reports(TOUCH_REPORTS, &mut reports, |first| self.ring.take(sample && first));
+        let now = sys::now_ns();
+        // the fingers beside the first, for an app that asked for several (violet::enable_multitouch)
+        let mt = self.ring.multi.then(|| self.ring.take_slots());
+        for (k, &(x, y, down, cancel, slot)) in reports[..n].iter().enumerate() {
+            if cancel {
+                // a lift Display owes for a contact it took away: the contact ends, nothing of it
+                // is decided (touch.rs `Report`)
+                self.touch_lost("Display took the contact away");
+                continue;
             }
+            self.touch_with_slot(x, y, down, slot, mt.is_none(), app_motion::report_time(prev, now, k, n));
+        }
+        if let Some((slots, m)) = mt {
+            self.touch_slots(&slots[..m], now);
+        }
+        if !all {
+            // (more than eight batches waited: the rest on the next pass, not after the next signal)
             self.ring.signalled = true;
+        }
+        // (synthetic touches, the agent's `gesture` and `bench press`, never reach Display)
+        if all && !self.ring.down && self.gesture.is_none() && self.frames.bench.is_none() {
+            self.touch_lost("the lift never came");
         }
     }
 
@@ -2138,7 +2235,10 @@ impl Runtime {
             self.bench_tick(now);
             self.gesture_tick(now);
             self.beam.tick();
+            self.motion_tick(sys::now_ns());
+            self.warm_tick(now);
             self.flush_presents();
+            self.location.tick(self.foreground.filter(|_| self.focused && !trusted_ui::covers()), now);
             // What the runtime drew itself this pass, through Display.
             scanout::show_drawn();
             // Before the waiters: an app back in front runs again this pass.
@@ -2228,6 +2328,9 @@ impl Runtime {
         wake = wake.min(self.last_sentinel + 100_000_000);
         if let Some(b) = self.frames.bench {
             wake = wake.min(b.next_ns);
+        }
+        if let Some(due) = self.motion_deadline(now) {
+            wake = wake.min(due);
         }
         let next_frame = self.beam.frame_ns + u64::from(self.beam.period_us()) * 1000 + 200_000;
         for app in self.apps.iter().flatten().filter(|a| a.life.state != lifecycle::State::Frozen) {
@@ -2319,7 +2422,7 @@ pub fn pipe_bytes(app: &App) -> usize {
         device::Kind::Pipe { buffer, write: true, .. } => Some((Rc::as_ptr(buffer) as usize, buffer.borrow().len())),
         _ => None,
     }).collect();
-    ends.sort_unstable();
+    sort::small(&mut ends);
     ends.dedup_by_key(|e| e.0);
     ends.iter().map(|e| e.1).sum()
 }

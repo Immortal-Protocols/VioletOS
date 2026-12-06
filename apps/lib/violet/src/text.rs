@@ -10,9 +10,21 @@ struct Glyph {
     coverage: Vec<u8>,
 }
 
+/// One font file, parsed when text in it is first drawn (parsing every outline took most of
+/// an application's start: `start:` in the log), and its rasterized glyphs.
 struct Family {
-    font: fontdue::Font,
+    load: Box<dyn Fn() -> std::borrow::Cow<'static, [u8]>>,
+    parsed: std::cell::OnceCell<fontdue::Font>,
     cache: RefCell<HashMap<(char, u32), Rc<Glyph>>>,
+}
+
+impl Family {
+    fn font(&self) -> &fontdue::Font {
+        self.parsed.get_or_init(|| {
+            let bytes = (self.load)();
+            fontdue::Font::from_bytes(&*bytes, fontdue::FontSettings::default()).expect("font")
+        })
+    }
 }
 
 /// The three weights, loaded once.
@@ -23,27 +35,61 @@ pub struct Fonts {
     bold: Rc<Family>,
 }
 
-fn family(bytes: &'static [u8]) -> Rc<Family> {
-    let font = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).expect("font");
-    Rc::new(Family { font, cache: RefCell::new(HashMap::new()) })
+fn family(bytes: &[u8]) -> Rc<Family> {
+    let owned = bytes.to_vec();
+    Rc::new(Family { load: Box::new(move || std::borrow::Cow::Owned(owned.clone())), parsed: Default::default(), cache: RefCell::new(HashMap::new()) })
+}
+
+/// The family of a named font file, one for the whole application (the Faceplate faces and the
+/// keyboard's fonts are the same files: they were parsed twice), parsed on first use.
+pub(crate) fn family_named(key: &'static str, load: impl Fn() -> std::borrow::Cow<'static, [u8]> + 'static) -> Rc<Family> {
+    thread_local! {
+        static FAMILIES: RefCell<HashMap<&'static str, Rc<Family>>> = RefCell::new(HashMap::new());
+    }
+    FAMILIES.with(|all| {
+        all.borrow_mut()
+            .entry(key)
+            .or_insert_with(|| Rc::new(Family { load: Box::new(load), parsed: Default::default(), cache: RefCell::new(HashMap::new()) }))
+            .clone()
+    })
+}
+
+// Image builds ship one copy of each font in /etc. Standalone SDK clients still embed theirs.
+macro_rules! family_file {
+    ($name:literal) => {{
+        #[cfg(feature = "image-fonts")]
+        let loaded = family_named(concat!("/etc/fonts/", $name), || {
+            std::borrow::Cow::Owned(std::fs::read(concat!("/etc/fonts/", $name)).expect(concat!("missing ", $name)))
+        });
+        #[cfg(not(feature = "image-fonts"))]
+        let loaded = family_named(concat!("/etc/fonts/", $name), || std::borrow::Cow::Borrowed(&include_bytes!(concat!("../fonts/", $name))[..]));
+        loaded
+    }};
 }
 
 impl Fonts {
     pub fn load() -> Fonts {
-        Fonts {
-            regular: family(include_bytes!("../fonts/Go-Regular.ttf")),
-            medium: family(include_bytes!("../fonts/Go-Medium.ttf")),
-            bold: family(include_bytes!("../fonts/Go-Bold.ttf")),
-        }
+        crate::frame::start_mark("old fonts begin");
+        let me = Fonts {
+            regular: family_file!("Go-Regular.ttf"),
+            medium: family_file!("Go-Medium.ttf"),
+            bold: family_file!("Go-Bold.ttf"),
+        };
+        crate::frame::start_mark("old fonts");
+        me
+    }
+    pub fn faceplate() -> Fonts {
+        let medium=family_file!("faceplate/SpaceGrotesk-Medium.ttf");
+        Fonts{regular:family_file!("faceplate/SpaceGrotesk-Regular.ttf"),medium:medium.clone(),bold:medium}
     }
     /// The browser uses regular for its toolbar and bold for emphasis.
     /// Share the regular family wherever UI helpers ask for medium.
     pub fn regular_and_bold() -> Fonts {
-        let regular = family(include_bytes!("../fonts/Go-Regular.ttf"));
+        let regular = family_file!("Go-Regular.ttf");
         Fonts {
             medium: regular.clone(),
             regular,
-            bold: family(include_bytes!("../fonts/Go-Bold.ttf")),
+            bold: family_file!("Go-Bold.ttf"),
         }
     }
 
@@ -66,12 +112,25 @@ pub struct Face {
 }
 
 impl Face {
+    pub(crate) fn from_bytes(bytes: &[u8]) -> Face {
+        Face { family: family(bytes), size: 1.0 }
+    }
+
+    /// A named font file's face, shared and parsed on first use (`family_named`).
+    pub(crate) fn named(key: &'static str, load: impl Fn() -> std::borrow::Cow<'static, [u8]> + 'static) -> Face {
+        Face { family: family_named(key, load), size: 1.0 }
+    }
+
+    pub(crate) fn resized(&self, size: f32) -> Face {
+        Face { family: self.family.clone(), size }
+    }
+
     fn glyph(&self, ch: char) -> Rc<Glyph> {
         let key = (ch, (self.size * 4.0) as u32);
         if let Some(g) = self.family.cache.borrow().get(&key) {
             return g.clone();
         }
-        let (metrics, coverage) = self.family.font.rasterize(ch, self.size);
+        let (metrics, coverage) = self.family.font().rasterize(ch, self.size);
         let g = Rc::new(Glyph { metrics, coverage });
         self.family.cache.borrow_mut().insert(key, g.clone());
         g
@@ -82,20 +141,36 @@ impl Face {
     }
 
     pub fn ascent(&self) -> i32 {
-        self.family.font.horizontal_line_metrics(self.size).map_or(self.size * 0.8, |m| m.ascent).round() as i32
+        self.family.font().horizontal_line_metrics(self.size).map_or(self.size * 0.8, |m| m.ascent).round() as i32
     }
     pub fn descent(&self) -> i32 {
-        self.family.font.horizontal_line_metrics(self.size).map_or(-self.size * 0.2, |m| m.descent).round() as i32
+        self.family.font().horizontal_line_metrics(self.size).map_or(-self.size * 0.2, |m| m.descent).round() as i32
+    }
+
+    /// Ascent and descent (both positive) at this size, not rounded.
+    pub fn line_metrics(&self) -> (f32, f32) {
+        self.family.font().horizontal_line_metrics(self.size).map_or((self.size * 0.8, self.size * 0.2), |m| (m.ascent, -m.descent))
     }
 
     /// Draw s with its baseline at y; returns the x where it ended.
     pub fn draw(&self, c: &mut Canvas, s: &str, x: i32, y: i32, color: Color) -> i32 {
+        self.draw_run(c, s, x, y, color, 0.0, false)
+    }
+
+    pub(crate) fn draw_run(&self, c: &mut Canvas, s: &str, x: i32, y: i32, color: Color, tracking: f32, kern: bool) -> i32 {
+        let mut previous = None;
         let mut pen = x as f32;
         let clip = c.clip();
         // A line wholly above or below the clip only needs its advance.
         let (top, bottom) = (y - (self.size * 1.5) as i32, y + (self.size * 0.6) as i32 + 1);
         let visible = bottom > clip.y0 && top < clip.y1;
         for ch in s.chars() {
+            if kern {
+                if let Some(last) = previous {
+                    pen += self.family.font().horizontal_kern(last, ch, self.size).unwrap_or(0.0);
+                }
+            }
+            previous = Some(ch);
             let g = self.glyph(ch);
             let m = &g.metrics;
             let gx = (pen + m.xmin as f32).round() as i32;
@@ -106,9 +181,18 @@ impl Face {
                     c.blend_row(gx, gy + row as i32, &g.coverage[row * m.width..(row + 1) * m.width], color);
                 }
             }
-            pen += m.advance_width;
+            pen += m.advance_width + tracking;
         }
         pen.round() as i32
+    }
+
+    pub(crate) fn tracked_width(&self, s: &str, tracking: f32) -> f32 {
+        let mut previous = None;
+        s.chars().map(|ch| {
+            let kern = previous.and_then(|last| self.family.font().horizontal_kern(last, ch, self.size)).unwrap_or(0.0);
+            previous = Some(ch);
+            self.glyph(ch).metrics.advance_width + tracking + kern
+        }).sum()
     }
 
     pub fn width(&self, s: &str) -> i32 {

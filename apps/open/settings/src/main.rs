@@ -1,8 +1,10 @@
 //! Settings: Wi-Fi, Bluetooth, the phone link (Violet Shield and Phone
-//! Internet), the clock's city, the apps Violet Agent built, the passcode,
-//! power off, and About.
+//! internet), the clock's city, the applications Violet Agent built, the
+//! passcode, power off, and About. Everything but Wi-Fi, Bluetooth and Updates
+//! is a page of the Faceplate menu (faceplate.rs).
 mod bluetooth;
 mod pages;
+mod faceplate;
 mod wifi;
 mod wifi_ui;
 mod fetch;
@@ -11,7 +13,7 @@ mod updates;
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
-use pages::{Hit, Section, Status, MENU};
+use pages::{Section, Status};
 use violet::device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
 use violet::{Canvas, Fonts, Screen, CITIES};
 
@@ -28,13 +30,29 @@ fn new_code() -> String {
     bytes.iter().map(|b| format!("{b:02X}")).collect()
 }
 
+/// The page another app asked Settings to open at ("ui.settings", an in-RAM
+/// setting; Home sets "wifi" for its Connect to Wi-Fi button), taken once.
+fn requested_section() -> Option<Section> {
+    let asked = violet::sys("get ui.settings");
+    let section = match asked.trim() {
+        "wifi" => Section::Wifi,
+        _ => return None,
+    };
+    let _ = violet::sys("set ui.settings -");
+    Some(section)
+}
+
 fn status() -> Status {
     let sh = violet::fields(&violet::sys("shield"));
     let bt = violet::fields(&violet::sys("bluetooth"));
     let st = violet::fields(&violet::sys("status"));
     let pw = violet::fields(&violet::sys("power"));
     let percent = |v: Option<&String>| v.and_then(|v| v.parse().ok()).filter(|b| (0..=100).contains(b));
+    // what the shield does is asked only while it is on: the page shows it then alone
+    let on = sh.get("on").is_some_and(|v| v == "1");
     Status {
+        shield_mode: if on { pages::parse_shield_mode(&violet::sys("shield-mode")) } else { None },
+        uses: None,
         usb_phase: st.get("usb_phase").and_then(|s| s.parse().ok()),
         wifi: wifi::App::summary(),
         bt_on: bt.get("on").is_some_and(|v| v == "1"),
@@ -47,6 +65,8 @@ fn status() -> Status {
         frozen: sh.get("frozen").filter(|v| *v != "-").map(|v| v.split(',').map(String::from).collect()).unwrap_or_default(),
         relay: String::new(),
         relay_failure: 0,
+        relay_on: false,
+        code: String::new(),
         battery: percent(st.get("battery")).or_else(|| percent(pw.get("battery"))).unwrap_or(-1),
         charge: pw.get("charge").cloned().unwrap_or_default(),
         volume: st.get("volume").and_then(|v| v.parse().ok()).unwrap_or(-1),
@@ -56,6 +76,9 @@ fn status() -> Status {
         minute: violet::time::now_utc() / 60,
         installed: pages::parse_installed(&violet::sys("installed")),
         passcode: violet::fields(&violet::sys("passcode")).get("set").is_some_and(|v| v == "1"),
+        update_ready: false,
+        agent_paired: violet::sys("get agent.ui").starts_with("1|"),
+        relay_at: faceplate::relay_host(&violet::sys("get relay")),
     }
 }
 
@@ -66,6 +89,7 @@ fn relay_state(s: &mut Status) {
 }
 
 struct App {
+    menu: faceplate::Menu,
     section: Section,
     status: Status,
     wifi: wifi::App,
@@ -73,37 +97,29 @@ struct App {
     updates: updates::App,
     code: String,
     relay_on: bool,
-    pressed: Option<Hit>,
-    down: Option<(i32, i32)>,
-    confirm: Option<usize>,
-    note: String,
+    /// The system's keypad was asked to set or remove the passcode: what it was before.
+    passcode_asked: Option<(&'static str, bool)>,
 }
 
 impl App {
-    fn view(&self) -> pages::View<'_> {
-        pages::View {
-            section: self.section,
-            status: &self.status,
-            code: &self.code,
-            relay_on: self.relay_on,
-            pressed: self.pressed,
-            confirm: self.confirm,
-            note: &self.note,
-        }
+    /// Keep the choice and the code; false when /data could not take them.
+    fn keep_relay(&self) -> bool {
+        let text = format!("{} {}\n", if self.relay_on { "on" } else { "off" }, self.code);
+        std::fs::write(RELAY_SAVED, text).is_ok()
     }
 
     fn save_relay(&mut self) {
-        let text = format!("{} {}\n", if self.relay_on { "on" } else { "off" }, self.code);
-        if std::fs::write(RELAY_SAVED, text).is_err() {
-            self.note = "Couldn't save the code".into();
+        if !self.keep_relay() {
+            self.menu.tell("Could not save the code", "");
         }
     }
 
     fn go(&mut self, section: Section) {
         println!("settings: {:?}", section);
         self.section = section;
-        self.confirm = None;
-        self.note.clear();
+        if section == Section::Menu {
+            self.menu.reset();
+        }
         self.refresh();
         if section == Section::Wifi {
             self.wifi.enter();
@@ -120,85 +136,125 @@ impl App {
 
     fn refresh(&mut self) {
         self.status = status();
-        if self.section == Section::PhoneLink || self.section == Section::Menu {
+        if self.section == Section::Menu {
             relay_state(&mut self.status);
         }
+        // the application whose page is open: what it may use
+        self.status.uses = self.menu.app().map(|name| pages::Uses { may: pages::parse_uses(&violet::sys(&pages::uses_command(&name))), name });
+        self.status.relay_on = self.relay_on;
+        self.status.code = self.code.clone();
+        self.status.update_ready = self.updates.ready();
     }
 
-    fn activate(&mut self, hit: Hit) {
-        match hit {
-            // Saved settings and Phone Internet are managed by the runtime.
-            // Release this screen's memory when the user returns to Home.
-            Hit::Back if self.section == Section::Menu => std::process::exit(0),
-            Hit::Back => self.go(Section::Menu),
-            Hit::PowerOff if self.confirm == Some(pages::CONFIRM_POWER) => {
-                self.confirm = None;
-                println!("settings: powering off");
-                let answer = violet::sys("power off");
-                // Still here: the phone did not go down.
-                println!("settings: power off -> {answer}");
-                if answer != "ok" {
-                    self.note = "Couldn’t power off".into();
-                }
+    /// What a touch on the menu asked for.
+    fn act(&mut self, action: faceplate::Action) {
+        use faceplate::Action;
+        match action {
+            Action::System(section) => self.go(section),
+            Action::Brightness(pct) => self.set_brightness(pct),
+            Action::OpenAgent => {
+                let _ = violet::sys("open /apps/agent");
             }
-            Hit::PowerOff => self.confirm = Some(pages::CONFIRM_POWER),
-            Hit::Row(i) => self.go(MENU[i].0),
-            Hit::Shield => {
-                let on = !self.status.shield_on;
+            Action::Sound => self.refresh(),
+            Action::Shield(on) => {
                 let answer = violet::sys(if on { "shield-link on" } else { "shield-link off" });
                 println!("settings: Violet Shield {} -> {answer}", if on { "on" } else { "off" });
-                self.note = match answer.as_str() {
-                    "ok saved" => String::new(),
-                    "ok unsaved" => "Couldn't save: this lasts until restart".into(),
-                    _ => "Couldn't change Violet Shield".into(),
-                };
+                match answer.as_str() {
+                    "ok saved" => {}
+                    "ok unsaved" => self.menu.tell("Could not save", "this lasts until a restart"),
+                    _ => self.menu.tell("Could not change Violet Shield", ""),
+                }
                 self.refresh();
             }
-            Hit::Relay => {
-                let answer = if self.relay_on { violet::sys("relay off") } else { violet::sys(&format!("relay on {}", self.code)) };
+            Action::Relay(on) => {
+                let answer = if on { violet::sys(&format!("relay on {}", self.code)) } else { violet::sys("relay off") };
                 if answer == "ok" {
-                    self.relay_on = !self.relay_on;
-                    self.note.clear();
+                    self.relay_on = on;
                     self.save_relay();
-                    println!("settings: phone internet {}", if self.relay_on { "on" } else { "off" });
+                    println!("settings: phone internet {}", if on { "on" } else { "off" });
                 } else {
-                    self.note = "The radio is busy. Try again in a moment.".into();
+                    self.menu.tell("The radio is busy", "try again in a moment");
                 }
-                relay_state(&mut self.status);
+                self.refresh();
             }
-            Hit::NewCode => {
+            Action::NewCode => {
                 self.code = new_code();
                 self.save_relay();
+                self.refresh();
             }
-            Hit::City(i) => {
+            Action::City(i) => {
                 if violet::sys(&format!("set time.city {i}")) == "ok" {
                     self.status.city = i;
                     println!("settings: time city {}", CITIES[i]);
                 }
             }
-            Hit::Delete(i) if self.confirm == Some(i) => {
-                self.confirm = None;
-                let Some(a) = self.status.installed.get(i).cloned() else { return };
-                self.uninstall(&[a]);
+            Action::Uninstall(names) => {
+                for name in &names {
+                    let answer = violet::sys(&format!("uninstall {name}"));
+                    println!("settings: uninstall {name} -> {answer}");
+                    if answer != "ok" {
+                        let title = self.status.installed.iter().find(|a| &a.name == name).map_or(name.clone(), |a| a.title.clone());
+                        self.menu.tell(format!("Could not delete {title}"), "");
+                    }
+                }
+                self.refresh();
+                // its own page goes when the application has gone (handset.js `appdel`)
+                if self.menu.app().is_some_and(|open| !self.status.installed.iter().any(|a| a.name == open)) {
+                    self.menu.back();
+                    self.refresh();
+                }
             }
-            Hit::DeleteAll if self.confirm == Some(usize::MAX) => {
-                self.confirm = None;
-                let all = self.status.installed.clone();
-                self.uninstall(&all);
+            Action::App => self.refresh(),
+            Action::May(name, cap, allow) => {
+                let answer = violet::sys(&pages::may_command(&name, cap, allow));
+                println!("settings: {name} may use {cap}: {allow} -> {answer}");
+                self.refresh();
             }
-            Hit::Delete(i) => self.confirm = Some(i),
-            Hit::DeleteAll => self.confirm = Some(usize::MAX),
-            // The runtime takes the screen and asks for the digits itself;
-            // Settings hears FOCUS_GAINED when it is done, and refreshes.
-            Hit::PassSet | Hit::PassOff => {
-                let answer = violet::sys(if hit == Hit::PassSet { "passcode set" } else { "passcode off" });
-                println!("settings: passcode {} -> {}", if hit == Hit::PassSet { "set" } else { "off" }, answer);
-                self.note = if answer == "ok" { String::new() } else { "Couldn't start. Try again.".into() };
+            Action::ShieldMode(i) => {
+                let (_, word, _) = pages::SHIELD_MODES[i.min(pages::SHIELD_MODES.len() - 1)];
+                let answer = violet::sys(&format!("shield-mode {word}"));
+                println!("settings: shield mode {word} -> {answer}");
+                match answer.as_str() {
+                    "ok saved" => {}
+                    "ok unsaved" => self.menu.tell("Could not save", "this lasts until a restart"),
+                    _ => self.menu.tell("Could not change Violet Shield", ""),
+                }
+                self.refresh();
             }
-            Hit::BrightnessPreset(pct) => self.set_brightness(pct),
-            Hit::BrightnessBar => {
-                if let Some((x, _)) = self.down {
-                    self.set_brightness(pages::brightness_from_x(x));
+            Action::Release(name) => {
+                let answer = violet::sys(&format!("shield-release {name}"));
+                println!("settings: release {name} -> {answer}");
+                // (handset.js `release`: the notice "{name} · runs again")
+                if answer == "ok" {
+                    self.menu.tell(name, "runs again");
+                } else {
+                    self.menu.tell(format!("Could not release {name}"), "");
+                }
+                self.refresh();
+            }
+            Action::Lock => {
+                // the system's lock screen takes the screen (sysui.rs: Settings in front)
+                let answer = violet::sys("lock");
+                println!("settings: lock now -> {answer}");
+            }
+            // The runtime takes the screen and asks for the digits itself; Settings hears
+            // FOCUS_GAINED when it is done, and says what changed.
+            Action::Passcode(kind) => {
+                let answer = violet::sys(&format!("passcode {kind}"));
+                println!("settings: passcode {kind} -> {answer}");
+                if answer == "ok" {
+                    self.passcode_asked = Some((kind, self.status.passcode));
+                } else {
+                    self.menu.tell("Could not start", "try again");
+                }
+            }
+            Action::PowerOff => {
+                println!("settings: powering off");
+                let answer = violet::sys("power off");
+                // Still here: the phone did not go down.
+                println!("settings: power off -> {answer}");
+                if answer != "ok" {
+                    self.menu.tell("Could not power off", "");
                 }
             }
         }
@@ -214,81 +270,161 @@ impl App {
         println!("settings: brightness {}%", self.status.brightness);
     }
 
-    fn uninstall(&mut self, apps: &[pages::Installed]) {
-        self.note.clear();
-        for a in apps {
-            let answer = violet::sys(&format!("uninstall {}", a.name));
-            println!("settings: uninstall {} -> {}", a.name, answer);
-            if answer != "ok" {
-                self.note = format!("Couldn't delete {}", a.title);
-            }
-        }
-        self.refresh();
-    }
-
     /// True when the screen needs drawing.
     fn touch(&mut self, kind: u16, x: i32, y: i32) -> bool {
-        if self.section == Section::Updates {
-            self.updates.touch(kind, x, y);
-            if self.updates.exit {
-                self.go(Section::Menu);
-            }
-            return true;
-        }
-        if self.section == Section::Wifi {
-            self.wifi.touch(kind, x, y);
-            if self.wifi.exit {
-                self.go(Section::Menu);
-            }
-            return true;
-        }
-        if self.section == Section::Bluetooth {
-            self.bt.touch(kind, x, y);
-            if self.bt.exit {
-                self.go(Section::Menu);
-            }
-            return true;
-        }
-        match kind {
-            TOUCH_DOWN => {
-                self.down = Some((x, y));
-                self.pressed = pages::hit(&self.view(), x, y);
-                if self.pressed == Some(Hit::BrightnessBar) {
-                    self.set_brightness(pages::brightness_from_x(x));
+        match self.section {
+            Section::Menu => {
+                let status = self.status.clone();
+                if let Some(action) = self.menu.touch(&status, kind, x, y) {
+                    self.act(action);
                 }
-                if self.pressed.is_none() && !matches!(self.confirm, None) {
-                    self.confirm = None;
+                // (a touch-down is drawn too: a row or key shows its press the moment the finger lands)
+            }
+            Section::Updates => {
+                self.updates.touch(kind, x, y);
+                if self.updates.exit {
+                    self.go(Section::Menu);
                 }
             }
-            TOUCH_MOVE => {
-                self.down = Some((x, y));
-                if self.pressed == Some(Hit::BrightnessBar) {
-                    self.set_brightness(pages::brightness_from_x(x));
-                } else if self.pressed.is_some() && pages::hit(&self.view(), x, y) != self.pressed {
-                    self.pressed = None;
+            Section::Wifi => {
+                self.wifi.touch(kind, x, y);
+                if self.wifi.exit {
+                    self.go(Section::Menu);
                 }
             }
-            TOUCH_UP => {
-                if let Some(h) = self.pressed.take() {
-                    self.activate(h);
+            Section::Bluetooth => {
+                self.bt.touch(kind, x, y);
+                if self.bt.exit {
+                    self.go(Section::Menu);
                 }
             }
-            _ => return false,
         }
         true
+    }
+}
+
+/// A page drawn back by the finger from the left edge (Faceplate round 21, pane.js; as
+/// Notes does): it follows the finger one to one from where it stood, the slop taken out, the
+/// wrong way it resists; let go, it leaves when its momentum points past half the width, and
+/// glides there with the hand's speed.
+#[derive(Default)]
+struct EdgeDrag {
+    /// Where a finger came down in the strip at the left edge, on a page that can go back
+    /// (logical px).
+    from: Option<(f32, f32)>,
+    /// The page's left edge, in the panel's pixels, while it is held.
+    at: Option<f32>,
+    /// Where the page stood when the finger took it (panel px: 0, or where a page on its way
+    /// was caught), and the slop taken out once the drag was recognised (logical px).
+    start: f32,
+    ox: Option<f32>,
+    /// It was caught on its way; and whether the finger has moved it since.
+    caught: bool,
+    moved: bool,
+    /// The finger's samples by the touch's own times (gesture.js Tracker).
+    trail: violet::faceplate::spring::Tracker,
+}
+
+impl EdgeDrag {
+    /// The finger at (lx, ly) logical px, at `t_us`: the page's new left edge (panel px) once
+    /// it is the finger's, else None.
+    fn follow(&mut self, lx: f32, ly: f32, t_us: u64) -> Option<f32> {
+        use violet::faceplate::{spring::rubberband, tokens::gesture, SCALE};
+        let (sx, sy) = self.from?;
+        let (dx, dy) = (lx - sx, ly - sy);
+        self.trail.add(t_us, lx, ly);
+        self.moved |= dx.hypot(dy) > gesture::SLOP;
+        let ox = match self.ox {
+            Some(ox) => ox,
+            None if dx > gesture::SLOP && dx > dy.abs() => *self.ox.insert(gesture::SLOP.min(dx)),
+            None => {
+                // another way past the slop: it is not the edge's (gesture.js drag, axis x)
+                if dx.hypot(dy) > gesture::SLOP {
+                    self.from = None;
+                }
+                return None;
+            }
+        };
+        let v = self.start / SCALE + dx - ox;
+        let v = if v < 0.0 { rubberband(v, violet::W as f32 / SCALE) } else { v };
+        self.at = Some(v * SCALE);
+        self.at
+    }
+
+    /// Let go at `at` (panel px): whether the page leaves, and the speed it goes with
+    /// (logical px a second). Caught on its way and let go without moving it, it goes on to
+    /// its place.
+    fn release(&mut self, at: f32) -> (bool, f32) {
+        use violet::faceplate::{interactions::push, spring::project, tokens::gesture, SCALE};
+        if self.caught && !self.moved {
+            return (false, 0.0);
+        }
+        let speed = self.trail.velocity().0;
+        let w = violet::W as f32 / SCALE;
+        (at / SCALE + project(speed, gesture::DECELERATION_FAST) > w * push::DISMISS, speed)
+    }
+}
+
+/// A page on its way from the right or back to it, drawn over the page under it: its left
+/// edge (panel px) on the one movement (spring::Glide), and whether the page on top is the one
+/// the app shows (it arrives, or comes back) or the one under it (the top one leaves).
+struct Slide {
+    x: violet::faceplate::spring::Glide,
+    on_top: bool,
+}
+
+impl Slide {
+    fn arrive(from: f32, speed: f32, now: Instant) -> Self {
+        let mut x = violet::faceplate::spring::Glide::at(from);
+        x.to(0.0, true, speed, now);
+        Slide { x, on_top: true }
+    }
+    fn leave(from: f32, speed: f32, now: Instant) -> Self {
+        let mut x = violet::faceplate::spring::Glide::at(from);
+        x.to(violet::W as f32, false, speed, now);
+        Slide { x, on_top: false }
+    }
+    /// The page arriving is sent back at once: the same movement turns, with the speed it has.
+    fn turn_back(&mut self, now: Instant) {
+        self.on_top = false;
+        self.x.to(violet::W as f32, false, 0.0, now);
+    }
+    /// A finger at `lx` (logical px) on the strip at the left edge of a page that arrives or
+    /// comes back: it is caught where it is (its left edge, panel px).
+    fn catch(&mut self, lx: f32) -> Option<f32> {
+        use violet::faceplate::{tokens::gesture, SCALE};
+        let left = self.x.value / SCALE;
+        (self.on_top && lx >= left && lx < left + gesture::EDGE_WIDTH).then(|| {
+            self.x.set(self.x.value);
+            self.x.value
+        })
+    }
+}
+
+/// The page with its left edge at `split` (panel pixels) over the page under it, which
+/// gives way by 0.3 of the travel (interactions.push.UNDER).
+fn compose(c: &mut Canvas, page: &Canvas, under: &Canvas, split: f32) {
+    let (w, h) = (violet::W, violet::H);
+    let split = (split.round().max(0.0) as usize).min(w);
+    let shift = ((w - split) as f32 * violet::faceplate::interactions::push::UNDER).round() as usize;
+    for y in 0..h {
+        let row = y * w;
+        c.px[row..row + split].copy_from_slice(&under.px[row + shift..row + shift + split]);
+        c.px[row + split..row + w].copy_from_slice(&page.px[row..row + w - split]);
     }
 }
 
 fn main() {
     let mut screen = Screen::open().expect("no screen");
     let events = violet::events().expect("no events");
-    let fonts = Fonts::load();
+    let fonts = Fonts::faceplate();
     let mut c = screen.canvas();
     let saved = std::fs::read_to_string(RELAY_SAVED).unwrap_or_default();
     let mut words = saved.split_whitespace();
     let relay_on = words.next() == Some("on");
     let code = words.next().filter(|c| c.len() == 12).map(String::from).unwrap_or_else(new_code);
     let mut app = App {
+        menu: faceplate::Menu::new(),
         section: Section::Menu,
         status: status(),
         wifi: wifi::App::new(),
@@ -296,104 +432,248 @@ fn main() {
         updates: updates::App::new(),
         code,
         relay_on,
-        pressed: None,
-        down: None,
-        confirm: None,
-        note: String::new(),
+        passcode_asked: None,
     };
     if saved.is_empty() {
-        app.save_relay();
+        app.keep_relay();
     }
-    relay_state(&mut app.status);
+    app.refresh();
+    if let Some(section) = requested_section() {
+        app.go(section);
+    }
     println!("settings: ready, city={}", CITIES[app.status.city]);
     let draw = |c: &mut Canvas, app: &App| {
-        if app.section == Section::Wifi {
-            app.wifi.draw(c, &fonts);
-        } else if app.section == Section::Bluetooth {
-            app.bt.draw(c, &fonts);
-        } else if app.section == Section::Updates {
-            app.updates.draw(c, &fonts);
-        } else {
-            pages::draw(c, &fonts, &app.view());
+        match app.section {
+            Section::Menu => app.menu.draw(c, &app.status, &fonts),
+            Section::Wifi => app.wifi.draw(c, &fonts),
+            Section::Bluetooth => app.bt.draw(c, &fonts),
+            Section::Updates => app.updates.draw(c, &fonts),
         }
     };
-    let slide = |screen: &mut Screen, c: &mut Canvas, from: &Canvas, to: &Canvas, push: bool| {
-        let w = violet::W;
-        let h = violet::H;
-        let steps = 10;
-        let start = Instant::now();
-        let dur = Duration::from_millis(190);
-        for step in 1..=steps {
-            let t = (step as f32 / steps as f32).clamp(0.0, 1.0);
-            let e = 1.0 - (1.0 - t).powi(3); // ease-out cubic
-            let (bg_src, fg_src, bg_off, fg_x) = if push {
-                // Outgoing menu glides -26% left; incoming subpage slides in from right
-                (from, to, -((e * (w as f32 * 0.26)) as isize), ((1.0 - e) * w as f32) as usize)
-            } else {
-                // Outgoing subpage slides out right; incoming menu glides in from -26%
-                (to, from, -(((1.0 - e) * (w as f32 * 0.26)) as isize), (e * w as f32) as usize)
-            };
-            let split = fg_x.min(w);
-            for y in 0..h {
-                let row = y * w;
-                // Left portion: parallax background screen
-                for x in 0..split {
-                    let sx = (x as isize - bg_off).clamp(0, (w - 1) as isize) as usize;
-                    c.px[row + x] = bg_src.px[row + sx];
-                }
-                // Right portion: sliding foreground screen
-                if split < w {
-                    let count = w - split;
-                    c.px[row + split..row + w].copy_from_slice(&fg_src.px[row..row + count]);
-                }
-            }
-            screen.show_all(c);
-            let target = dur.mul_f32(t);
-            if let Some(rem) = target.checked_sub(start.elapsed()) {
-                std::thread::sleep(rem);
-            }
-        }
-    };
-    let mut from_buf = Canvas::new(violet::W, violet::H);
-    let mut to_buf = Canvas::new(violet::W, violet::H);
+    // A page from the right, and back (spring::Glide, the one movement): it is drawn one frame
+    // at a time in the loop, so the touches go on being read while it moves; what lies under it
+    // gives way the other way by 0.3 of its travel (interactions.push.under). `top` is the
+    // page that moves, `under` the one it moves over.
+    let mut slide: Option<Slide> = None;
+    let mut edge = EdgeDrag::default();
+    let mut top = Canvas::new(violet::W, violet::H);
+    let mut under = Canvas::new(violet::W, violet::H);
     let mut last_section = app.section;
     let mut dirty = true;
     let mut last_poll = Instant::now();
     let mut wifi_poll = Instant::now();
+    // an event was handled since the last frame was drawn
+    let mut touched = true;
+    // something besides the offer's film asked for the next frame (a movement under way or just
+    // ended, a dialog's answer, a status that changed): it is drawn whole
+    let mut others = true;
+    // another application is in front
+    let mut behind = false;
     loop {
-        if dirty {
-            if app.section != last_section && (last_section == Section::Menu || app.section == Section::Menu) {
-                let push = last_section == Section::Menu;
-                from_buf.px.copy_from_slice(&c.px);
-                draw(&mut to_buf, &app);
-                slide(&mut screen, &mut c, &from_buf, &to_buf, push);
-                c.px.copy_from_slice(&to_buf.px);
-                last_section = app.section;
+        if dirty || slide.is_some() {
+            // the instant of the frame being drawn, on the panel's grid (diag-perf M1)
+            let now = violet::frame::time();
+            let asked = if !dirty {
+                None
+            } else if app.section != last_section && (last_section == Section::Menu || app.section == Section::Menu) {
+                Some(last_section == Section::Menu)
             } else {
-                draw(&mut c, &app);
-                screen.show_all(&c);
-                last_section = app.section;
+                // a page of Settings arrives from the right and leaves to the right
+                app.menu.take_slide().filter(|_| app.section == Section::Menu)
+            };
+            match (asked, slide.as_mut()) {
+                // the page that is arriving is sent back: it turns where it is
+                (Some(false), Some(s)) if s.on_top => {
+                    draw(&mut under, &app);
+                    s.turn_back(now);
+                }
+                (Some(push), _) => {
+                    if push {
+                        under.px.copy_from_slice(&c.px);
+                        draw(&mut top, &app);
+                        slide = Some(Slide::arrive(violet::W as f32, 0.0, now));
+                    } else {
+                        top.px.copy_from_slice(&c.px);
+                        draw(&mut under, &app);
+                        slide = Some(Slide::leave(0.0, 0.0, now));
+                    }
+                }
+                // what the app shows changed while a page moves: that page is drawn again
+                (None, Some(s)) if dirty => draw(if s.on_top { &mut top } else { &mut under }, &app),
+                _ => {}
             }
-            dirty = false;
+            last_section = app.section;
+            match slide.as_mut() {
+                Some(s) => {
+                    s.x.advance(now);
+                    compose(&mut c, &top, &under, s.x.value.clamp(0.0, violet::W as f32));
+                    screen.show_all(&c);
+                    // at rest the screen is the page the app shows: drawn whole once more
+                    dirty = !s.x.moving();
+                    others = true;
+                    if dirty {
+                        slide = None;
+                    }
+                }
+                // a page the finger holds stays where the finger has it
+                None if edge.at.is_some() => {
+                    compose(&mut c, &top, &under, edge.at.unwrap_or(0.0));
+                    screen.show_all(&c);
+                    dirty = false;
+                    others = true;
+                }
+                None => {
+                    let alone = !touched && !others && app.section == Section::Menu;
+                    match alone.then(|| app.menu.film_rows(&app.status)).flatten() {
+                        // the offer's film alone (perf-8): drawn in its rows and only they are
+                        // shown, at its own 12 frames a second, not a movement for the meter
+                        Some(rows) => {
+                            c.set_clip(rows);
+                            draw(&mut c, &app);
+                            c.reset_clip();
+                            if !rows.is_empty() {
+                                violet::frame::paced();
+                                screen.show(&c, rows);
+                            }
+                        }
+                        None => {
+                            if alone && app.menu.film_only() {
+                                // (the film alone under something that stands still over it)
+                                violet::frame::paced();
+                            }
+                            draw(&mut c, &app);
+                            screen.show_all(&c);
+                        }
+                    }
+                    dirty = false;
+                    touched = false;
+                    others = false;
+                }
+            }
+        }
+        let moving = match app.section {
+            Section::Menu => app.menu.animating(),
+            Section::Bluetooth => app.bt.moving(),
+            // a key on its way down or back
+            Section::Wifi => app.wifi.moving(),
+            Section::Updates => app.updates.moving(),
+        };
+        if moving {
+            // a thumb or a key is on its way: one frame at a time until it rests
+            dirty = true;
+            others = true;
         }
         let animating = (app.section == Section::Wifi && app.wifi.animating())
             || app.section == Section::Bluetooth
             || (app.section == Section::Updates && app.updates.animating());
-        let timeout = if animating { Duration::from_millis(120) } else { Duration::from_secs(1) };
+        if app.section == Section::Menu {
+            let ticked = app.menu.tick();
+            // behind another application the offer's film does not play on: no frame, and no
+            // wake, for it alone (the search is cleared when Settings comes back)
+            dirty |= ticked && !(behind && app.menu.film_only());
+            // a dialog's answer is done once the dialog has fallen away (round 27)
+            if let Some(action) = app.menu.answered() {
+                app.act(action);
+                dirty = true;
+                others = true;
+            }
+        }
+        let timeout = if dirty || slide.is_some() { violet::frame::due() } else if animating { Duration::from_millis(120) } else { Duration::from_secs(1) };
+        let timeout = app.menu.wait().filter(|_| app.section == Section::Menu && !behind).map_or(timeout, |w| w.min(timeout));
         let mut next = match events.recv_timeout(timeout) {
             Ok(e) => Some(e),
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return,
         };
         // Handle everything that queued up, then draw once.
+        touched |= next.is_some();
         while let Some(e) = next {
-            if e.focus_gained() {
-                app.pressed = None;
-                let section = app.section;
+            if e.kind == violet::device::LIFECYCLE && e.value == violet::device::FOCUS_LOST {
+                behind = true;
+            } else if e.focus_gained() {
+                behind = false;
+                violet::faceplate::refresh();
+                let section = requested_section().unwrap_or(app.section);
                 app.go(section);
+                if let Some((kind, was)) = app.passcode_asked.take() {
+                    // the design's notices at the end of a passcode flow (os/system.js)
+                    match (kind, was, app.status.passcode) {
+                        ("off", true, false) => app.menu.tell("Passcode off", ""),
+                        ("set", false, true) => app.menu.tell("Passcode set", ""),
+                        _ => {}
+                    }
+                }
                 dirty = true;
             } else if matches!(e.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP) {
+                use violet::faceplate::{tokens::gesture, SCALE};
+                app.menu.stamp = e.t_us;
+                let now = Instant::now();
+                let t_us = violet::faceplate::scroll::stamp(e.t_us, now);
+                let (lx, ly) = (e.x as f32 / SCALE, e.y as f32 / SCALE);
+                let deep = app.section == Section::Menu && app.menu.deep();
+                if e.kind == TOUCH_DOWN {
+                    edge = EdgeDrag::default();
+                    match slide.as_mut() {
+                        // a page on its way in (or back) is caught by the strip at its left
+                        // edge, where it is; the finger then carries it
+                        Some(s) if deep => {
+                            if let Some(x) = s.catch(lx) {
+                                slide = None;
+                                app.menu.cancel_touch();
+                                edge = EdgeDrag { from: Some((lx, ly)), at: Some(x), start: x, ox: Some(0.0), caught: true, ..EdgeDrag::default() };
+                                edge.trail.start(t_us, lx, ly);
+                                compose(&mut c, &top, &under, x);
+                                screen.show_all(&c);
+                                next = events.try_recv().ok();
+                                continue;
+                            }
+                        }
+                        Some(_) => {}
+                        None if deep && lx < gesture::EDGE_WIDTH => {
+                            edge.from = Some((lx, ly));
+                            edge.trail.start(t_us, lx, ly);
+                            // the page and the one under it are drawn now, while nothing moves,
+                            // so the first frame of the drag is only put together
+                            let st = app.status.clone();
+                            app.menu.draw_unpressed(&mut top, &st, &fonts);
+                            app.menu.draw_under(&mut under, &st, &fonts);
+                        }
+                        None => {}
+                    }
+                }
+                if let (TOUCH_MOVE, Some(_)) = (e.kind, edge.from) {
+                    let held = edge.at.is_some();
+                    if let Some(at) = edge.follow(lx, ly, t_us) {
+                        if !held {
+                            // the page lets go of the touch and follows the finger
+                            app.menu.cancel_touch();
+                        }
+                        compose(&mut c, &top, &under, at);
+                        screen.show_all(&c);
+                        next = events.try_recv().ok();
+                        continue;
+                    }
+                }
+                if let (TOUCH_UP, Some(at)) = (e.kind, edge.at) {
+                    edge.trail.add(t_us, lx, ly);
+                    let (leave, speed) = edge.release(at);
+                    edge = EdgeDrag::default();
+                    // let go far enough: the page goes, and that is felt (pane.js); it glides
+                    // out (closing) or back (opening) from where it is, at the hand's speed
+                    if leave {
+                        violet::faceplate::feel::haptic("tick");
+                        app.menu.back();
+                        let _ = app.menu.take_slide();
+                        last_section = app.section;
+                        slide = Some(Slide::leave(at, speed * SCALE, now));
+                    } else {
+                        slide = Some(Slide::arrive(at, speed * SCALE, now));
+                    }
+                    next = events.try_recv().ok();
+                    continue;
+                }
                 dirty |= app.touch(e.kind, e.x, e.y);
+            } else if app.section==Section::Menu && app.menu.typing && violet::keyboard::from_event(&e).is_some(){app.menu.key(violet::keyboard::from_event(&e).unwrap()); dirty=true;
             } else if let (Section::Wifi, Some(k)) = (app.section, violet::keyboard::from_event(&e)) {
                 // A Bluetooth keyboard types the password too.
                 app.wifi.hardware_key(k);
@@ -408,11 +688,14 @@ fn main() {
             dirty |= app.wifi.tick(&mut wifi_poll);
         } else if app.section == Section::Bluetooth {
             dirty |= app.bt.tick();
-        } else if last_poll.elapsed() >= Duration::from_secs(if app.section == Section::PhoneLink { 1 } else { 3 }) {
+        } else if last_poll.elapsed() >= Duration::from_secs(if app.menu.on_link() { 1 } else { 3 }) {
             last_poll = Instant::now();
             let before = app.status.clone();
             app.refresh();
-            dirty |= before != app.status;
+            if before != app.status {
+                dirty = true;
+                others = true;
+            }
         }
     }
 }
@@ -423,12 +706,68 @@ mod preview {
 
     fn status() -> Status {
         Status {
+            shield_mode: Some(1), uses: None,
             wifi: "LouieDog".into(), bt_on: true, bt_open: false, bt_bonds: 1, shield_known: true, shield_on: true, shield_linked: true, shield_rules: 3,
-            usb_phase: None, frozen: vec![], relay: "off".into(), relay_failure: 0, battery: 82, charge: "charging".into(), volume: 8, brightness: 100, city: 1,
+            usb_phase: None, frozen: vec![], relay: "off".into(), relay_failure: 0, relay_on: false, code: "3FA94C0B17DE".into(), battery: 82, charge: "charging".into(), volume: 8, brightness: 100, city: 1,
             clock_set: true, minute: 29_924_807, // 2026-11-24 02:47 UTC
             installed: pages::parse_installed("scorekeeper\t412345\tScorekeeper\ntips\t300000\tTip Calculator\n"),
             passcode: true,
+            update_ready: false,
+            agent_paired: false,
+            relay_at: "relay.chariots.sh".into(),
         }
+    }
+
+    /// A page drawn back by the edge follows from where it stood, the slop taken out; its
+    /// speed is read from the touch's own times; caught on its way and let go still, it goes
+    /// on to its place.
+    #[test]
+    fn the_edge_drag_takes_the_slop_out_and_reads_the_touch_times() {
+        use violet::faceplate::SCALE;
+        let mut e = EdgeDrag { from: Some((10.0, 400.0)), ..EdgeDrag::default() };
+        e.trail.start(0, 10.0, 400.0);
+        assert_eq!(e.follow(16.0, 401.0, 16_000), None, "under the slop");
+        let at = e.follow(40.0, 402.0, 32_000).unwrap();
+        assert!((at / SCALE - 20.0).abs() < 1e-3, "{}", at / SCALE);
+        let at = e.follow(110.0, 402.0, 64_000).unwrap();
+        assert!((at / SCALE - 90.0).abs() < 1e-3);
+        // 100 logical px in 64 ms, read from the stamps, not from when they were handled
+        e.trail.add(64_000, 110.0, 402.0);
+        let (leave, speed) = e.release(at);
+        assert!((speed - 100.0 / 0.064).abs() < 1.0 && leave, "{speed}");
+        // a vertical start is not the edge's, even if it turns sideways later
+        let mut e = EdgeDrag { from: Some((10.0, 400.0)), ..EdgeDrag::default() };
+        assert_eq!(e.follow(12.0, 430.0, 16_000), None);
+        assert_eq!(e.follow(60.0, 432.0, 32_000), None);
+        // caught on its way in at 200 panel px and let go still: on to its place
+        let mut s = Slide::arrive(violet::W as f32, 0.0, Instant::now());
+        s.x.set(200.0);
+        s.x.to(0.0, true, 0.0, Instant::now());
+        assert_eq!(s.catch(50.0), None, "away from its edge");
+        let x = s.catch(105.0).expect("on its edge");
+        assert!(x == 200.0 && !s.x.moving());
+        let mut e = EdgeDrag { from: Some((105.0, 400.0)), at: Some(x), start: x, ox: Some(0.0), caught: true, ..EdgeDrag::default() };
+        e.trail.start(0, 105.0, 400.0);
+        e.follow(106.0, 400.0, 16_000);
+        assert_eq!(e.release(e.at.unwrap()), (false, 0.0));
+        // a page leaving cannot be caught: the app already shows the one under it
+        let mut s = Slide::leave(100.0, 0.0, Instant::now());
+        assert_eq!(s.catch(55.0), None);
+    }
+
+    /// A page sent back while it still arrives turns where it is, with the speed it has.
+    #[test]
+    fn a_page_sent_back_on_its_way_turns_with_its_speed() {
+        use std::time::Duration;
+        let t0 = Instant::now();
+        let mut s = Slide::arrive(violet::W as f32, 0.0, t0);
+        let t1 = t0 + Duration::from_millis(80);
+        let at = s.x.advance(t1);
+        s.turn_back(t1);
+        assert!(!s.on_top && s.x.target == violet::W as f32);
+        // it carries on a moment the way it was going, then turns: no jump, no stop
+        let next = s.x.advance(t1 + Duration::from_millis(8));
+        assert!(next < at && at - next < 40.0, "{at} {next}");
     }
 
     #[test]
@@ -439,48 +778,39 @@ mod preview {
         assert_eq!(a[1].title, "raw");
     }
 
+    /// handset.js `linkValue`: the Shield's word only while it is on, "Internet on" while the
+    /// phone shares or waits to.
     #[test]
-    fn shield_is_off_until_turned_on_here() {
+    fn the_phone_link_row_says_what_is_shared() {
         let mut s = status();
-        s.shield_on = false;
+        assert_eq!(pages::link_value(&s), "Shield linked");
         s.shield_linked = false;
-        assert_eq!(pages::menu_value(&s, Section::PhoneLink), ("Shield off".into(), false));
-        let v = pages::View { section: Section::PhoneLink, status: &s, code: "3FA94C0B17DE", relay_on: false, pressed: None, confirm: None, note: "" };
-        let b = pages::SHIELD_BUTTON;
-        assert_eq!(pages::hit(&v, b.x0 + 10, b.y0 + 10), Some(Hit::Shield));
+        assert_eq!(pages::link_value(&s), "Shield waiting");
+        s.shield_on = false;
+        assert_eq!(pages::link_value(&s), "Not linked");
+        s.relay = "waiting".into();
+        assert_eq!(pages::link_value(&s), "Internet on");
+        s.relay = "starting".into();
         s.shield_on = true;
         s.shield_linked = true;
-        assert_eq!(pages::menu_value(&s, Section::PhoneLink), ("Shield linked".into(), true));
+        assert_eq!(pages::link_value(&s), "Shield linked · Starting");
+        // froze: the design says waiting
+        s.frozen = vec!["Maps".into()];
+        assert_eq!(pages::link_value(&s), "Shield waiting · Starting");
     }
 
     #[test]
     fn time_page_lines() {
         let mut s = status();
         // Oakland, the evening before in Pacific standard time.
-        assert_eq!(pages::time_lines(&s), ("18:47 · Nov 23, Mon · PST (UTC-8)".into(), "Set from the network"));
+        assert_eq!(pages::clock(&s), Some(("18:47".into(), "mon 23 november · oakland".into())));
         s.city = 18; // Mumbai
-        assert_eq!(pages::time_lines(&s).0, "8:17 · Nov 24, Tue · IST (UTC+5:30)");
+        assert_eq!(pages::clock(&s).unwrap().0, "8:17");
         s.city = 13; // London, in July: summer time
         s.minute = 29_704_800; // 2026-06-24 08:00 UTC
-        assert_eq!(pages::time_lines(&s).0, "9:00 · Jun 24, Wed · BST (UTC+1)");
+        assert_eq!(pages::clock(&s), Some(("9:00".into(), "wed 24 june · london".into())));
         // Before the network has answered, the build-time clock is not shown as the time.
         s.clock_set = false;
-        assert_eq!(pages::time_lines(&s).0, "Clock not set");
-    }
-
-    /// SETTINGS_PREVIEW=dir cargo test -p settings writes each page as raw 720x1600 RGBA.
-    #[test]
-    fn preview() {
-        let Ok(dir) = std::env::var("SETTINGS_PREVIEW") else { return };
-        let fonts = Fonts::load();
-        let s = status();
-        let mut c = Canvas::new(violet::W, violet::H);
-        for (name, section) in [("menu", Section::Menu), ("phone", Section::PhoneLink),
-                                ("time", Section::Time), ("apps", Section::AgentApps), ("passcode", Section::Passcode), ("about", Section::About), ("power", Section::Power)] {
-            let v = pages::View { section, status: &s, code: "3FA94C0B17DE", relay_on: false, pressed: None, confirm: Some(1), note: "" };
-            pages::draw(&mut c, &fonts, &v);
-            let bytes: Vec<u8> = c.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
-            std::fs::write(format!("{dir}/{name}.rgba"), bytes).unwrap();
-        }
+        assert_eq!(pages::clock(&s), None);
     }
 }

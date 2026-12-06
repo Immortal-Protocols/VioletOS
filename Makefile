@@ -51,6 +51,15 @@ $(VIEWER): build/sel4/viewer tools/emulator/Info.plist tools/emulator/VioletOS.i
 endif
 emulator: qemu-image $(VIEWER)
 	$(PYTHON) tools/run.py $(VIEWER)
+# The phone in a window on this Mac, like a simulator: the emulator with the handset's look
+# (the band printed over the app, Elfenbein by default). Homebrew's qemu and sdl2 on PATH.
+# What it cannot show: the GPU, the fingerprint reader, vibration, the phone's own speed.
+.PHONY: phone
+phone: export VIOLET_PHONE_BAND=1
+phone: export PATH := /opt/homebrew/bin:$(PATH)
+phone:
+	$(MAKE) qemu-image $(VIEWER)
+	$(PYTHON) tools/run.py $(VIEWER)
 emulator32: qemu32-image $(VIEWER)
 	VIOLET_ARCH=aarch32 $(PYTHON) tools/run.py $(VIEWER)
 test-emulator: qemu-image
@@ -157,6 +166,21 @@ test-unit:
 	@# tests inside inflate.rs, slots.rs, names.rs, loopback.rs, sockaddr.rs,
 	@# sntp.rs, lifecycle.rs and the other modules open/mod.rs there builds.
 	HOST_RUSTC="$(HOST_RUSTC)" tests/integration/run.sh
+	"$(HOST_RUSTC)" --edition=2021 --test -O targets/moto-g-play-2024/wlan/service_host.rs -o build/tests/fogona-radio
+	build/tests/fogona-radio
+	cc -std=c11 -Wall -Wextra -O2 targets/moto-g-play-2024/wlan/test_scan_timing.c -o build/tests/fogona-scan-timing
+	build/tests/fogona-scan-timing
+	cc -std=c11 -Wall -Wextra -O2 targets/moto-g-play-2024/wlan/test_scan_request.c -o build/tests/fogona-scan-request
+	build/tests/fogona-scan-request
+	$(PYTHON) targets/moto-g-play-2024/test_wifi_soak.py
+	cc -std=c11 -Wall -Wextra -O2 targets/moto-g-play-2024/wlan/test_htt_tx.c -o build/tests/fogona-htt-tx
+	build/tests/fogona-htt-tx
+	cc -std=c11 -Wall -Wextra -O2 targets/moto-g-play-2024/wlan/test_htt_rx.c -o build/tests/fogona-htt-rx
+	build/tests/fogona-htt-rx
+	cc -std=c11 -Wall -Wextra -O2 targets/moto-g-play-2024/wlan/test_gtk_witness.c -o build/tests/fogona-gtk-witness
+	build/tests/fogona-gtk-witness
+	cc -std=c11 -Wall -Wextra -O2 targets/moto-g-play-2024/wlan/test_ce_rx.c -o build/tests/fogona-ce-rx
+	build/tests/fogona-ce-rx
 	"$(HOST_RUSTC)" --edition=2021 --test -O services/audio/mic.rs -o build/tests/mic
 	build/tests/mic
 	"$(HOST_RUSTC)" --edition=2021 --test -O services/audio/protect.rs -o build/tests/protect
@@ -172,6 +196,16 @@ test-unit:
 	python3 tools/test_net_relay.py
 	"$(HOST_RUSTC)" --edition=2021 --test -O services/power/policy.rs -o build/tests/power_policy
 	build/tests/power_policy
+	@# The vibration motor (PM6125 GPIO9, behind its read-only check) and the runtime's haptics.
+	"$(HOST_RUSTC)" --edition=2021 --test -O services/power/motor.rs -o build/tests/power_motor
+	build/tests/power_motor
+	"$(HOST_RUSTC)" --edition=2021 --test -O runtime/open/haptic.rs -o build/tests/haptic_host
+	build/tests/haptic_host
+	@# How an opening or closing app is drawn, and the fogona scan-line beam and scanout caching.
+	"$(HOST_RUSTC)" --edition=2021 --test -O runtime/open/motion_draw.rs -o build/tests/motion_draw
+	build/tests/motion_draw
+	"$(HOST_RUSTC)" --edition=2021 --test -O targets/moto-g-play-2024/test_intf_beam.rs -o build/tests/intf_beam
+	build/tests/intf_beam
 	"$(HOST_RUSTC)" --edition=2021 --test -O -A dead_code runtime/open/tests/powerctl_host.rs -o build/tests/powerctl_host
 	build/tests/powerctl_host
 	@mkdir -p build/tests/power2
@@ -248,6 +282,8 @@ test-unit:
 	@mkdir -p build/tests/display
 	"$(HOST_RUSTC)" --edition=2021 --test -O system/compositor/tests/host.rs -o build/tests/display/host
 	build/tests/display/host
+	"$(HOST_RUSTC)" --edition=2021 --test -O --cfg band_over_app system/compositor/tests/host.rs -o build/tests/display/host-phone-band
+	build/tests/display/host-phone-band
 	@mkdir -p build/tests/power-key
 	@printf '#![no_std]\nextern crate alloc;\nextern crate std;\n#[path = "../../../runtime/open/lock.rs"]\nmod lock;\n' > build/tests/power-key/lock_test.rs
 	"$(HOST_RUSTC)" --edition=2021 --test -O -A dead_code build/tests/power-key/lock_test.rs -o build/tests/power-key/lock
@@ -268,6 +304,9 @@ ifeq ($(shell uname -s),Darwin)
 	@mkdir -p build/tests/companion-app-model
 	swiftc $(addprefix companion/mac/VioletAgent/,AppModel.swift AppModelCodex.swift Codex.swift CodexLogin.swift) $(addprefix companion/mac/Tests/,AppModelHost.swift AppModelCodexHost.swift) -o build/tests/companion-app-model/host
 	build/tests/companion-app-model/host
+	@mkdir -p build/tests/companion-local-models
+	swiftc companion/mac/VioletAgent/LocalModelsStatus.swift companion/mac/Tests/LocalModelsStatusHost.swift -o build/tests/companion-local-models/host
+	build/tests/companion-local-models/host
 endif
 	python3 companion/mac/scripts/test_share.py
 	python3 companion/mac/scripts/test_companion_accounts.py

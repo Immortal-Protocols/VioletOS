@@ -236,6 +236,7 @@ final class AppModelService {
     var send: (String, [String: Any]) -> Void = { _, _ in }
     /// A model for the backend now set, made when first needed.
     var make: (Backend) -> AppAnswerer? = { _ in nil }
+    var onStateChange: (() -> Void)?
     var enabled = true
     private(set) var backend: Backend?
     private var model: AppAnswerer?
@@ -245,6 +246,9 @@ final class AppModelService {
     private var timer: Timer?
 
     var available: Bool { enabled && backend != nil }
+    var activeApp: String? { queue.first(where: { $0.started != nil })?.question.app }
+    var queuedCount: Int { queue.count }
+    var activeModelLabel: String? { model?.label }
 
     func setBackend(_ b: Backend?) {
         guard b != backend else { return }
@@ -256,6 +260,7 @@ final class AppModelService {
         model?.stop()
         model = nil
         log("app model: \(b.map { "\($0)" } ?? "none")")
+        onStateChange?()
     }
 
     /// `llm` from the phone.
@@ -300,6 +305,7 @@ final class AppModelService {
         if k == 0, queue[0].started != nil { stopAttempt() }
         queue.remove(at: k)
         phoneLog(phone, "app model: request \(id) cancelled")
+        onStateChange?()
         pump()
     }
 
@@ -307,6 +313,7 @@ final class AppModelService {
     func drop(phone: String) {
         if queue.first?.phone == phone, queue.first?.started != nil { stopAttempt() }
         queue.removeAll { $0.phone == phone }
+        onStateChange?()
         pump()
     }
 
@@ -327,6 +334,7 @@ final class AppModelService {
         queue[0].tries += 1
         let token = UUID()
         attempt = token
+        onStateChange?()
         send(head.phone, ["t": "llm_status", "id": head.id, "message": "Asking \(model.label)…"])
         let cancel = model.answer(q) { [weak self] result in
             guard let self, self.attempt == token, let current = self.queue.first else { return }
@@ -373,6 +381,7 @@ final class AppModelService {
         timer?.invalidate()
         cancelRunning = nil
         queue.removeAll { $0.id == p.id && $0.phone == p.phone }
+        onStateChange?()
         let seconds = p.started.map { String(format: "%.1f s", Date().timeIntervalSince($0)) } ?? "-"
         switch result {
         case .success(let text):

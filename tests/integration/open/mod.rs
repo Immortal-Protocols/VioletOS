@@ -35,10 +35,13 @@ macro_rules! shipped {
 }
 shipped! {
     abi = "../../../runtime/open/abi.rs";
+    app_motion = "../../../runtime/open/app_motion.rs";
     // The serve loop's cost report (the `loop` command).
     meter = "../../../runtime/open/meter.rs";
     // Which waiting threads a pass looks at.
     waitset = "../../../runtime/open/waitset.rs";
+    // Sorting the short lists.
+    sort = "../../../runtime/open/sort.rs";
     policy = "../../../runtime/open/policy.rs";
     manifest = "../../../runtime/open/manifest.rs";
     fs = "../../../runtime/open/fs.rs";
@@ -215,6 +218,9 @@ pub struct Runtime {
 }
 
 impl Runtime {
+    // This host runtime has no Radio service or outstanding location request.
+    fn cancel_location(&mut self) {}
+
     /// Who app `i` is to the Shield (guard.rs `subject`, as written there).
     pub fn subject(&self, i: usize) -> Subject {
         let app = self.apps[i].as_ref().unwrap();

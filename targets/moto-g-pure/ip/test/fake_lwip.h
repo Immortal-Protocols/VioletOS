@@ -7,7 +7,7 @@
 
 typedef int8_t err_t;
 typedef uint16_t u16_t;
-enum { ERR_OK = 0, ERR_MEM = -1, ERR_RTE = -4, ERR_INPROGRESS = -5, ERR_VAL = -6, ERR_USE = -8, ERR_ABRT = -13, ERR_RST = -14, ERR_ARG = -16 };
+enum { ERR_OK = 0, ERR_MEM = -1, ERR_RTE = -4, ERR_INPROGRESS = -5, ERR_VAL = -6, ERR_USE = -8, ERR_ABRT = -13, ERR_RST = -14, ERR_CLSD = -15, ERR_ARG = -16 };
 
 // IPv4 addresses in network byte order, as lwIP keeps them.
 typedef struct { uint32_t addr; } ip4_addr_t;

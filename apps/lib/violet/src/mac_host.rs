@@ -119,6 +119,7 @@ pub fn events() -> std::io::Result<Events> {
         while sock.read_exact(&mut raw).is_ok() {
             let word = |at: usize| i32::from_le_bytes(raw[at..at + 4].try_into().unwrap());
             let e = Event {
+                t_us: u64::from_le_bytes(raw[0..8].try_into().unwrap()),
                 kind: u16::from_le_bytes([raw[8], raw[9]]),
                 code: u16::from_le_bytes([raw[10], raw[11]]),
                 x: word(12),
@@ -127,10 +128,10 @@ pub fn events() -> std::io::Result<Events> {
             };
             if let Some(taps) = crate::keyboard::mac_synth::translate(&e) {
                 for (x, y) in taps {
-                    if tx.send(Event { kind: crate::device::TOUCH_DOWN, code: 0, x, y, value: 0 }).is_err() {
+                    if tx.send(Event { t_us: 0, kind: crate::device::TOUCH_DOWN, code: 0, x, y, value: 0 }).is_err() {
                         return;
                     }
-                    if tx.send(Event { kind: crate::device::TOUCH_UP, code: 0, x, y, value: 0 }).is_err() {
+                    if tx.send(Event { t_us: 0, kind: crate::device::TOUCH_UP, code: 0, x, y, value: 0 }).is_err() {
                         return;
                     }
                 }
