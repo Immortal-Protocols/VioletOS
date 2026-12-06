@@ -17,7 +17,7 @@
 //!
 //! A genre that is not one of the eighteen takes one of the six earlier station emblems
 //! (style.rs `station_emblem`), its dots all full.
-use crate::marks_data::{FULL, MARKS};
+use crate::marks_data::{FAVORITES_MARK, FULL, MARKS};
 use std::{collections::HashMap, sync::{Arc, Mutex}};
 use violet::faceplate as fp;
 use violet::{Canvas, Color};
@@ -27,6 +27,20 @@ pub const GRID: usize = crate::marks_data::GRID;
 
 /// A mark: the figure (0 to 9) of every cell, row by row.
 pub type Figures = [[u8; GRID]; GRID];
+
+/// Cache key for the Favorites heart-headphones mark.
+const FAVORITES_CACHE_KEY: usize = usize::MAX;
+
+/// The heart-headphones Favorites mark (40 x 40 in ten dot sizes).
+pub fn favorites_figures() -> Figures {
+    let mut out = [[0u8; GRID]; GRID];
+    for (row, line) in out.iter_mut().zip(FAVORITES_MARK.iter()) {
+        for (cell, &c) in row.iter_mut().zip(line.iter()) {
+            *cell = c.saturating_sub(b'0').min(9);
+        }
+    }
+    out
+}
 
 /// The mark of the genre at `index` in the stations.
 pub fn figures(index: usize) -> Figures {
@@ -207,6 +221,22 @@ pub fn draw(canvas: &mut Canvas, index: usize, x: f32, y: f32, side: f32, color:
     let n = fp::px(side).max(1) as usize;
     let (ox, oy) = (fp::px(x), fp::px(y));
     let m = mask(index, n);
+    for (row, line) in m.rows.chunks_exact(m.side).enumerate() {
+        canvas.blend_row(ox, oy + row as i32, line, color);
+    }
+}
+
+/// Draw the Favorites heart-headphones mark in a square `side` logical px at (x, y), in `color`.
+pub fn draw_favorites(canvas: &mut Canvas, x: f32, y: f32, side: f32, color: Color) {
+    let n = fp::px(side).max(1) as usize;
+    let (ox, oy) = (fp::px(x), fp::px(y));
+    let m = if let Some(cached) = kept(FAVORITES_CACHE_KEY, n) {
+        cached
+    } else {
+        let built = Arc::new(mask_of(&favorites_figures(), n));
+        keep(FAVORITES_CACHE_KEY, n, built.clone());
+        built
+    };
     for (row, line) in m.rows.chunks_exact(m.side).enumerate() {
         canvas.blend_row(ox, oy + row as i32, line, color);
     }
