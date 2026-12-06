@@ -1,2 +1,2 @@
-caps:
+caps: net install-apps
 tmp: .faceplate-ask .faceplate-open .faceplate-suggestion

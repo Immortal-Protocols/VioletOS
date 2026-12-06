@@ -15,12 +15,14 @@
 //! its picture large, its name and maker, three figures, a line about it, what it may use,
 //! its kind and where it comes from, and at the foot Get and the agent's key.
 mod catalogue;
+mod github;
 mod motion;
 
 use catalogue::{Entry, KINDS};
 use motion::KeyState;
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 use violet::{
     device,
@@ -35,10 +37,13 @@ use violet::{
     Canvas, Color, Fonts, Rect, Screen,
 };
 
-/// The catalogue as the handset has it now: what is here and what the image's manifests say.
-fn catalog() -> Vec<Entry> {
+const SHEET_KEY: &str = "__sheet__";
+
+/// The catalogue as the handset has it now: what is here, what the image's manifests say,
+/// and the cached/live `topic:violetos` GitHub apps.
+fn catalog(remote: &[github::RemoteRepo]) -> Vec<Entry> {
     let read = |path: &str| fs::read_to_string(path).unwrap_or_default();
-    catalogue::build(&read("/apps/.home"), &read("/apps/.manifests"))
+    catalogue::build_with_remote(&read("/apps/.home"), &read("/apps/.manifests"), remote)
 }
 
 /// An application's picture in a box `side` square at (x, y): the system's, or for an
@@ -47,8 +52,24 @@ fn catalog() -> Vec<Entry> {
 /// under, read at every 16/9th place; cut in pixels in the pixel theme).
 fn picture(cv: &mut Canvas, name: &str, frame: usize, x: f32, y: f32, side: f32, color: Color) {
     let look = fp::look();
-    let Some(rows) = catalogue::rule_picture(name).filter(|_| look.own_icon(name).is_none()) else {
-        fp::picture(cv, name, frame, x, y, side, (Hold::Grid, Hold::Grid), color, None);
+    let resolved = if look.own_icon(name).is_some()
+        || catalogue::rule_picture(name).is_some()
+        || art::film(name).is_some()
+        || (side <= size::ICON_LG && art::small(name).is_some())
+    {
+        name
+    } else {
+        match name {
+            "locomo" => "music",
+            "obskura" | "kino" | "afterglow" => "camera",
+            "wifispeed" => "globe",
+            "sketch" => "pixels",
+            "violet-repos" | "app-store" => "store",
+            _ => "open",
+        }
+    };
+    let Some(rows) = catalogue::rule_picture(resolved).filter(|_| look.own_icon(resolved).is_none()) else {
+        fp::picture(cv, resolved, frame, x, y, side, (Hold::Grid, Hold::Grid), color, None);
         return;
     };
     let settings = &look.settings;
@@ -68,14 +89,7 @@ fn picture(cv: &mut Canvas, name: &str, frame: usize, x: f32, y: f32, side: f32,
 
 /// What the owner typed as a GitHub address, as "owner/repository"; None if it is not one.
 fn repository(address: &str) -> Option<String> {
-    let address = address.trim().trim_end_matches('/');
-    let repo = address
-        .strip_prefix("https://github.com/")
-        .or_else(|| address.strip_prefix("github.com/"))
-        .unwrap_or(address);
-    let parts: Vec<_> = repo.split('/').collect();
-    let sound = |p: &&str| !p.is_empty() && *p != "." && *p != ".." && p.bytes().all(|v| v.is_ascii_alphanumeric() || matches!(v, b'-' | b'.' | b'_'));
-    (parts.len() == 2 && parts.iter().all(sound)).then(|| repo.to_string())
+    github::normalize_repo(address)
 }
 
 /// A long address as the reference's browser sets it in a caption: where the whole does not
@@ -390,6 +404,18 @@ struct Store {
     sheet: Glide,
     /// Fetches in progress and when each began.
     fetching: HashMap<String, Instant>,
+    /// Active direct GitHub downloads/installs by entry key (or `SHEET_KEY`).
+    downloading: HashMap<String, github::InstallStage>,
+    /// Entries whose GitHub repo had no matching `.elf` release asset (offer Agent fallback).
+    no_release: HashSet<String>,
+    /// Remote `topic:violetos` catalog entries (cached + refreshed from GitHub).
+    remote: Vec<github::RemoteRepo>,
+    refreshing: bool,
+    last_refresh: Option<Instant>,
+    worker_tx: Sender<github::WorkerMsg>,
+    worker_rx: Receiver<github::WorkerMsg>,
+    sheet_busy: bool,
+    sheet_no_release: Option<String>,
     /// What the Agent was asked for and has not arrived yet.
     asked: HashSet<String>,
     /// What has just arrived, and when.
@@ -419,9 +445,12 @@ struct Store {
 
 impl Store {
     fn new() -> Self {
+        let (worker_tx, worker_rx) = mpsc::channel();
+        let remote = github::load_cache();
+        let entries = catalog(&remote);
         Self {
             suggestion: None,
-            entries: catalog(),
+            entries,
             query: String::new(),
             address: String::new(),
             typing: None,
@@ -439,6 +468,15 @@ impl Store {
             sheet_shown: false,
             sheet: Glide::at(0.0),
             fetching: HashMap::new(),
+            downloading: HashMap::new(),
+            no_release: HashSet::new(),
+            remote,
+            refreshing: false,
+            last_refresh: None,
+            worker_tx,
+            worker_rx,
+            sheet_busy: false,
+            sheet_no_release: None,
             asked: HashSet::new(),
             landed: HashMap::new(),
             building: None,
@@ -454,10 +492,91 @@ impl Store {
         }
     }
 
+    fn start_refresh(&mut self) {
+        if self.refreshing {
+            return;
+        }
+        self.refreshing = true;
+        self.last_refresh = Some(Instant::now());
+        github::spawn_catalog_fetch(self.worker_tx.clone());
+    }
+
+    fn rebuild_catalog(&mut self) {
+        self.entries = catalog(&self.remote);
+        self.arrivals();
+        if self.page.as_ref().is_some_and(|p| !self.entries.iter().any(|e| e.key == p.id)) {
+            self.page = None;
+        }
+        self.mark_build();
+    }
+
+    fn poll_worker(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(msg) = self.worker_rx.try_recv() {
+            changed = true;
+            match msg {
+                github::WorkerMsg::Catalog(Ok(repos)) => {
+                    self.refreshing = false;
+                    github::save_cache(&repos);
+                    self.remote = repos;
+                    self.rebuild_catalog();
+                }
+                github::WorkerMsg::Catalog(Err(_)) => {
+                    self.refreshing = false;
+                }
+                github::WorkerMsg::InstallProgress { key, stage } => {
+                    self.downloading.insert(key, stage);
+                }
+                github::WorkerMsg::InstallDone(outcome) => match outcome {
+                    github::InstallOutcome::Ok { key, pkg_id } => {
+                        self.fetching.remove(&key);
+                        self.downloading.remove(&key);
+                        self.no_release.remove(&key);
+                        self.asked.insert(pkg_id);
+                        if key != SHEET_KEY {
+                            self.asked.insert(key.clone());
+                        } else {
+                            self.sheet_busy = false;
+                            self.sheet_no_release = None;
+                            self.address.clear();
+                            if self.sheet_open {
+                                self.hide_sheet(0.0);
+                            }
+                        }
+                        self.message.clear();
+                        self.rebuild_catalog();
+                    }
+                    github::InstallOutcome::NoRelease { key, repo, reason } => {
+                        self.fetching.remove(&key);
+                        self.downloading.remove(&key);
+                        self.message = reason;
+                        if key == SHEET_KEY {
+                            self.sheet_busy = false;
+                            self.sheet_no_release = Some(repo);
+                        } else {
+                            self.no_release.insert(key.clone());
+                            if self.page.as_ref().is_none_or(|p| p.id != key) {
+                                self.inspect(&key);
+                            }
+                        }
+                    }
+                    github::InstallOutcome::Error { key, message } => {
+                        self.fetching.remove(&key);
+                        self.downloading.remove(&key);
+                        if key == SHEET_KEY {
+                            self.sheet_busy = false;
+                        }
+                        self.message = message;
+                    }
+                },
+            }
+        }
+        changed
+    }
+
     /// The Store has the screen again, or the applications on the handset changed.
     fn enter(&mut self) {
-        self.entries = catalog();
-        self.arrivals();
+        self.rebuild_catalog();
         let path = "/tmp/.faceplate-suggestion";
         if let Ok(id) = fs::read_to_string(path) {
             let _ = fs::remove_file(path);
@@ -471,10 +590,6 @@ impl Store {
             self.typing = None;
             self.page = None;
         }
-        // a page of an application that is no longer in the catalogue closes
-        if self.page.as_ref().is_some_and(|p| !self.entries.iter().any(|e| e.key == p.id)) {
-            self.page = None;
-        }
         self.mark_build();
     }
 
@@ -483,28 +598,36 @@ impl Store {
     /// (Asking, fetching and landing go by the catalogue's name, `key`: an application may
     /// arrive under a name of its own.)
     fn arrivals(&mut self) {
-        let here: Vec<String> = self.entries.iter().filter(|e| e.installed && self.asked.contains(&e.key)).map(|e| e.key.clone()).collect();
+        let here: Vec<(String, String)> = self
+            .entries
+            .iter()
+            .filter(|e| e.installed && (self.asked.contains(&e.key) || self.asked.contains(&e.id)))
+            .map(|e| (e.key.clone(), e.id.clone()))
+            .collect();
         // an application installed (store.js: as its bar is full)
         if !here.is_empty() {
             fp::feel::haptic("success");
         }
-        for id in here {
+        for (key, id) in here {
+            self.asked.remove(&key);
             self.asked.remove(&id);
-            self.fetching.remove(&id);
+            self.fetching.remove(&key);
+            self.downloading.remove(&key);
             // a game goes to the Arcade (round 25); the Arcade holds it from here
-            if let Some(game) = self.entries.iter().find(|e| e.key == id && e.game()) {
+            if let Some(game) = self.entries.iter().find(|e| e.key == key && e.game()) {
                 let was = self.notice.take().map(|(_, n)| n);
                 self.notice = Some((game.title.clone(), parts::Dropping::new(NOTICE, was, Instant::now())));
             }
-            self.landed.insert(id, Instant::now());
+            self.landed.insert(key, Instant::now());
         }
     }
 
-    /// Another application has the screen: a bar that was filling is back at rest. What was
-    /// asked for is remembered, so its arrival is shown when the Store is seen again.
+    /// Another application has the screen: a bar that was filling is back at rest (unless a
+    /// direct GitHub download/install is running in the background). What was asked for is
+    /// remembered, so its arrival is shown when the Store is seen again.
     fn leave(&mut self) {
         self.suggestion = None;
-        self.fetching.clear();
+        self.fetching.retain(|k, _| self.downloading.contains_key(k));
         self.down = None;
         self.pressed = None;
         // (a key held as the Store went behind, Ask the agent among them, is at rest when the
@@ -744,19 +867,54 @@ impl Store {
         }
     }
 
-    /// Fetch an application that is not on the handset: the Agent is asked to find or build it.
-    fn fetch(&mut self, entry: &Entry) {
-        if entry.installed || self.fetching.contains_key(&entry.key) {
-            return;
-        }
-        self.fetching.insert(entry.key.clone(), Instant::now());
-        // a fetch begins (store.js `fetch`)
-        fp::feel::haptic("press");
-        if self.ask(&format!("Find or build the {} application for this phone", entry.title)) {
+    fn ask_agent_for(&mut self, entry: &Entry) {
+        let prompt = match entry.from.as_deref().and_then(github::normalize_repo) {
+            Some(repo) => format!("Build and install the VioletOS app at github.com/{repo}"),
+            None => format!("Find or build the {} application for this phone", entry.title),
+        };
+        if self.ask(&prompt) {
             self.asked.insert(entry.key.clone());
         } else {
             self.fetching.remove(&entry.key);
         }
+    }
+
+    fn known_branch(&self, repo: &str) -> Option<String> {
+        self.remote
+            .iter()
+            .find(|r| r.full_name.eq_ignore_ascii_case(repo))
+            .map(|r| r.default_branch.clone())
+    }
+
+    /// Fetch an application that is not on the handset: attempt direct GitHub Release ELF
+    /// (or Python `main.py`) download + `install-app` when it has a GitHub repo, otherwise
+    /// hand off to the Agent.
+    fn fetch(&mut self, entry: &Entry) {
+        if entry.installed || self.fetching.contains_key(&entry.key) {
+            return;
+        }
+        fp::feel::haptic("press");
+        if self.no_release.contains(&entry.key) {
+            self.fetching.insert(entry.key.clone(), Instant::now());
+            self.ask_agent_for(entry);
+            return;
+        }
+        if let Some(repo) = entry.from.as_deref().and_then(github::normalize_repo) {
+            let branch = self.known_branch(&repo);
+            self.fetching.insert(entry.key.clone(), Instant::now());
+            self.downloading.insert(entry.key.clone(), github::InstallStage::Checking);
+            github::spawn_install(
+                self.worker_tx.clone(),
+                entry.key.clone(),
+                repo,
+                Some(entry.id.clone()),
+                Some(entry.title.clone()),
+                branch,
+            );
+            return;
+        }
+        self.fetching.insert(entry.key.clone(), Instant::now());
+        self.ask_agent_for(entry);
     }
 
     /// Open the page of one application: it comes in from the right on the glide (round 27).
@@ -780,6 +938,8 @@ impl Store {
     fn show_sheet(&mut self) {
         self.address.clear();
         self.message.clear();
+        self.sheet_busy = false;
+        self.sheet_no_release = None;
         self.sheet_open = true;
         self.sheet_shown = true;
         // round 27: the sheet rises on the one glide (tau 0.085 s), never past its place
@@ -789,6 +949,7 @@ impl Store {
 
     fn hide_sheet(&mut self, velocity: f32) {
         self.sheet_open = false;
+        self.sheet_no_release = None;
         if self.typing == Some(Field::Address) {
             self.typing = None;
         }
@@ -796,17 +957,29 @@ impl Store {
         self.sheet.to(self.sheet_travel(), false, velocity, Instant::now());
     }
 
-    /// Hand what is written in the sheet to the Agent.
+    /// Try direct GitHub Release install for `owner/repo`, or hand off to the Agent when no
+    /// release binary exists.
     fn hand_over(&mut self) {
+        if self.sheet_busy {
+            return;
+        }
+        if let Some(repo) = self.sheet_no_release.take() {
+            if self.ask(&format!("Build and install the VioletOS app at github.com/{repo}")) {
+                self.address.clear();
+                self.hide_sheet(0.0);
+            }
+            return;
+        }
         let Some(repo) = repository(&self.address) else {
             self.message = "Enter a GitHub owner and repository".into();
             return;
         };
+        let branch = self.known_branch(&repo);
         self.message.clear();
-        if self.ask(&format!("Add the application at github.com/{repo}")) {
-            self.address.clear();
-            self.hide_sheet(0.0);
-        }
+        self.typing = None;
+        self.sheet_busy = true;
+        self.downloading.insert(SHEET_KEY.into(), github::InstallStage::Checking);
+        github::spawn_install(self.worker_tx.clone(), SHEET_KEY.into(), repo, None, None, branch);
     }
 
     fn input(&mut self, key: Key) {
@@ -820,10 +993,15 @@ impl Store {
             Field::Search => &mut self.query,
             Field::Address => &mut self.address,
         };
-        if self.keyboard.press(key, text, 256) && field == Field::Search {
-            self.scroll = 0.0;
-            self.list.set(0.0);
-            self.mark_build();
+        if self.keyboard.press(key, text, 256) {
+            if field == Field::Search {
+                self.scroll = 0.0;
+                self.list.set(0.0);
+                self.mark_build();
+            } else {
+                self.sheet_no_release = None;
+                self.message.clear();
+            }
         }
     }
 
@@ -898,7 +1076,7 @@ impl Store {
             }
             Target::PageGrip | Target::PageBody => {}
             Target::SheetField => {
-                if self.typing != Some(Field::Address) {
+                if !self.sheet_busy && self.typing != Some(Field::Address) {
                     self.typing = Some(Field::Address);
                     self.keyboard = Keyboard::with_action("done");
                 }
@@ -1271,7 +1449,8 @@ impl Store {
         let keys = self.keyboard.next_tick().filter(|_| self.typing.is_some()).map(|at| at.saturating_duration_since(now));
         // a notice that stands wakes the screen when it is time for it to go
         let notice = self.notice.as_ref().and_then(|(_, n)| n.due(now)).filter(|_| held_ms().is_none());
-        [keys, notice].into_iter().flatten().min()
+        let worker = (self.refreshing || !self.downloading.is_empty()).then_some(Duration::from_millis(60));
+        [keys, notice, worker].into_iter().flatten().min()
     }
 
     // ---------------------------------------------------------------- drawing
@@ -1440,7 +1619,18 @@ impl Store {
             // the field's own note, as the system's input says what is wrong
             f.label(cv, fp::t().caption, &self.message, x + layout::PAD, field + size::CONTROL_LG + space::S4, g.fault);
         }
-        block_key(cv, f, x, key, FULL, Self::key_h(), "Hand to the agent", Some("arrow-right"), true, Tone::Accent, self.pressed == Some(Target::SheetKey), self.travel(Target::SheetKey));
+        let (sheet_word, sheet_glyph) = if self.sheet_busy {
+            match self.downloading.get(SHEET_KEY) {
+                Some(github::InstallStage::Downloading) => ("Downloading…", None),
+                Some(github::InstallStage::Installing) => ("Installing…", None),
+                _ => ("Checking…", None),
+            }
+        } else if self.sheet_no_release.is_some() {
+            ("Ask the agent", Some("mic"))
+        } else {
+            ("Add app", Some("download"))
+        };
+        block_key(cv, f, x, key, FULL, Self::key_h(), sheet_word, sheet_glyph, false, Tone::Accent, self.pressed == Some(Target::SheetKey), self.travel(Target::SheetKey));
         cv.set_clip(clip);
     }
 
@@ -1519,7 +1709,13 @@ impl Store {
             let spun = self.fetching.get(&entry.key).map_or(0.0, |began| since(*began));
             spinner(cv, x + get_w / 2.0, deck + h / 2.0, size::ICON_MD, motion::spin(spun), bx.on_strong, bx.strong);
         } else {
-            let (word, glyph) = if entry.installed { ("Open", "arrow-up-right") } else { ("Get", "download") };
+            let (word, glyph) = if entry.installed {
+                ("Open", "arrow-up-right")
+            } else if self.no_release.contains(&entry.key) {
+                ("Ask the agent", "mic")
+            } else {
+                ("Get", "download")
+            };
             block_key(cv, f, x, deck, get_w, h, word, Some(glyph), false, Tone::Strong, self.pressed == Some(Target::PageGet), self.travel(Target::PageGet));
         }
         block_key(cv, f, ask_x, deck, h, h, "", Some("mic"), false, Tone::Accent, self.pressed == Some(Target::PageAsk), self.travel(Target::PageAsk));
@@ -1637,6 +1833,7 @@ fn main() {
     let old = Fonts::load();
     let mut app = Store::new();
     app.enter();
+    app.start_refresh();
     let mut active = true;
     let mut dirty = true;
     // where the live grain of the accent keys stood when the screen was last drawn (round 25)
@@ -1645,6 +1842,10 @@ fn main() {
     let mut clocks_only = false;
     println!("store: ready");
     loop {
+        if app.poll_worker() {
+            dirty = true;
+            clocks_only = false;
+        }
         let moving = app.advance();
         if app.tick() {
             dirty = true;
@@ -1715,6 +1916,9 @@ fn main() {
                 active = true;
                 fp::refresh();
                 app.enter();
+                if app.last_refresh.is_none_or(|at| at.elapsed() > Duration::from_secs(60)) {
+                    app.start_refresh();
+                }
                 dirty = true;
             } else if e.kind == device::LIFECYCLE && e.value == device::APPS_CHANGED {
                 // (behind another application it waits: the catalogue is read again when the
@@ -2224,5 +2428,67 @@ mod tests {
         mv(&mut s, 250.0);
         up(&mut s, 250.0);
         assert!(s.page.as_ref().unwrap().leaving, "drawn past half the screen it goes");
+    }
+
+    #[test]
+    fn no_release_fallback_and_background_download_state_transitions() {
+        let mut s = store();
+        // Known entry with a GitHub repo does not clear its spinner on leave()
+        s.fetching.insert("hypernova".into(), Instant::now());
+        s.downloading.insert("hypernova".into(), github::InstallStage::Checking);
+        s.leave();
+        assert!(s.fetching.contains_key("hypernova"), "active GitHub download survives focus loss");
+
+        // NoRelease on catalog entry opens page and flips Get to Ask the agent
+        let _ = s.worker_tx.send(github::WorkerMsg::InstallDone(github::InstallOutcome::NoRelease {
+            key: "skybreak".into(),
+            repo: "nskpaun/skybreak-arena".into(),
+            reason: "No release binary yet".into(),
+        }));
+        assert!(s.poll_worker());
+        assert_eq!(s.message, "No release binary yet");
+        assert!(s.no_release.contains("skybreak"));
+        assert_eq!(s.page.as_ref().map(|p| p.id.as_str()), Some("skybreak"));
+        assert!(!s.fetching.contains_key("skybreak"));
+
+        // NoRelease on sheet keeps sheet open with Ask the agent fallback
+        s.page = None;
+        s.show_sheet();
+        s.sheet_busy = true;
+        s.downloading.insert(SHEET_KEY.into(), github::InstallStage::Checking);
+        let _ = s.worker_tx.send(github::WorkerMsg::InstallDone(github::InstallOutcome::NoRelease {
+            key: SHEET_KEY.into(),
+            repo: "nskpaun/skybreak-arena".into(),
+            reason: "No release binary yet".into(),
+        }));
+        assert!(s.poll_worker());
+        assert!(s.sheet_open);
+        assert!(!s.sheet_busy);
+        assert_eq!(s.sheet_no_release.as_deref(), Some("nskpaun/skybreak-arena"));
+        assert_eq!(s.message, "No release binary yet");
+
+        // Editing address clears sheet_no_release
+        s.tap(Target::SheetField);
+        s.input(Key::Typed('a'));
+        assert!(s.sheet_no_release.is_none());
+        assert!(s.message.is_empty());
+    }
+
+    #[test]
+    fn install_done_ok_closes_sheet_and_refreshes_catalog() {
+        let mut s = store();
+        s.show_sheet();
+        s.sheet_busy = true;
+        s.address = "wonderdawg/violetos-hypernova".into();
+        s.downloading.insert(SHEET_KEY.into(), github::InstallStage::Installing);
+        let _ = s.worker_tx.send(github::WorkerMsg::InstallDone(github::InstallOutcome::Ok {
+            key: SHEET_KEY.into(),
+            pkg_id: "hypernova".into(),
+        }));
+        assert!(s.poll_worker());
+        assert!(!s.sheet_open);
+        assert!(!s.sheet_busy);
+        assert!(s.address.is_empty());
+        assert!(s.message.is_empty());
     }
 }

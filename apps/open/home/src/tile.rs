@@ -157,8 +157,218 @@ fn draw_tile(canvas: &mut Canvas, fonts: &Typography, r: Rect, (width, height): 
     }
     if !face.bare {
         canvas.set_clip(visible.intersect(r));
-        fp::picture(canvas, face.picture, face.frame, pic_x, pic_y, side, hold, ink, face.live);
+        draw_picture(canvas, face.label, face.picture, face.frame, pic_x, pic_y, side, hold, ink, face.live);
         canvas.set_clip(visible);
+    }
+}
+
+/// Draw an application's picture: Faceplate's built-in/user-drawn artwork when present,
+/// otherwise the Store's dot-matrix picture or a clean dot-matrix monogram so newly installed
+/// apps never appear blank or panic.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_picture(
+    canvas: &mut Canvas,
+    label: &str,
+    name: &str,
+    frame: usize,
+    x: f32,
+    y: f32,
+    side: f32,
+    hold: (fp::Hold, fp::Hold),
+    color: Color,
+    live: Option<&fp::Live>,
+) {
+    if has_faceplate_art(name, frame, side) {
+        fp::picture(canvas, name, frame, x, y, side, hold, color, live);
+        return;
+    }
+    let look = fp::look();
+    let settings = &look.settings;
+    let pixel = settings.is("iconTheme", "pixel");
+    let join = match settings.get("join") {
+        "chosen" => "",
+        other => other,
+    };
+    let how = fp::Dots {
+        shape: if pixel { "pixel" } else { settings.get("dots") },
+        join: if pixel { "" } else { join },
+        hold,
+        live: if pixel { None } else { live },
+        alpha: 1.0,
+    };
+    let (x, y) = (fp::snap(x), fp::snap(y));
+    if let Some(rows16) = rule_picture(name) {
+        if side <= size::ICON_LG {
+            let small = fp::own_small(&rows16);
+            fp::matrix(canvas, &small, 9, x, y, side, color, how);
+        } else {
+            let wide: Vec<u32> = rows16.iter().map(|&r| r as u32).collect();
+            fp::matrix(canvas, &wide, 16, x, y, side, color, how);
+        }
+        return;
+    }
+    let ch = monogram_char(label, name);
+    let glyph = glyph_5x7(ch);
+    if side <= size::ICON_LG {
+        let mut rows = [0u32; 9];
+        for (dy, &bits) in glyph.iter().enumerate() {
+            rows[1 + dy] = (bits as u32) << 2;
+        }
+        fp::matrix(canvas, &rows, 9, x, y, side, color, how);
+    } else {
+        let mut rows = [0u32; 16];
+        rows[0] = 0x3ffe;
+        rows[14] = 0x3ffe;
+        for row in &mut rows[1..14] {
+            *row = 0x4001;
+        }
+        for (dy, &bits) in glyph.iter().enumerate() {
+            rows[4 + dy] |= (bits as u32) << 5;
+        }
+        fp::matrix(canvas, &rows, 16, x, y, side, color, how);
+    }
+}
+
+fn has_faceplate_art(name: &str, frame: usize, side: f32) -> bool {
+    let look = fp::look();
+    if look.own_icon(name).is_some() {
+        return true;
+    }
+    let pic = fp::picture_name(name);
+    let fine = look.settings.is("iconTheme", "pixel")
+        && pic != "build"
+        && look.settings.is("pixelGrid", "fine");
+    if side <= size::ICON_LG
+        && ((frame > 0 && fp::art::small_film(&pic).is_some())
+            || (fine && fp::art::pixel_small(&pic).is_some())
+            || fp::art::small(&pic).is_some())
+    {
+        return true;
+    }
+    (fine && fp::art::pixel_film(&pic).is_some()) || fp::art::film(&pic).is_some()
+}
+
+fn rule_picture(name: &str) -> Option<[u16; 16]> {
+    type Rule = fn(f32, f32, f32, f32, f32) -> bool;
+    fn between(v: f32, a: f32, b: f32) -> bool {
+        v >= a && v <= b
+    }
+    let rule: Rule = match name {
+        "moonlander" => |_, y, dx, _, _| {
+            (between(y, 3.0, 7.0) && dx.hypot(y - 7.0) <= 4.6)
+                || (between(y, 8.0, 9.0) && dx.abs() <= 4.5)
+                || (between(y, 10.0, 12.0) && (dx.abs() - (2.5 + (y - 9.0))).abs() <= 0.6)
+                || (y == 13.0 && (dx.abs() - 6.0).abs() <= 1.2)
+                || (between(y, 11.0, 12.0) && dx.abs() <= 0.6)
+        },
+        "hypernova" => |_, _, dx, dy, d| {
+            d <= 2.2
+                || (between(d, 4.0, 7.4)
+                    && (dx.abs() <= 0.6 || dy.abs() <= 0.6 || (dx.abs() - dy.abs()).abs() <= 0.6)
+                    && (d.round() as i32) % 2 == 0)
+        },
+        "orbit" => |x, y, dx, dy, d| {
+            d <= 2.3 || (dx.hypot(dy * 2.1) - 6.6).abs() <= 0.55 || (x - 13.0).hypot(y - 5.5) <= 1.2
+        },
+        "stack" => |x, y, _, _, _| {
+            (between(y, 2.0, 4.0) && between(x, 5.0, 10.0))
+                || (between(y, 6.0, 8.0) && between(x, 3.0, 12.0))
+                || (between(y, 10.0, 13.0) && between(x, 1.0, 14.0))
+        },
+        "bastion" => |_, y, dx, _, _| {
+            (between(y, 6.0, 13.0) && dx.abs() <= 5.5 && !(between(y, 9.0, 13.0) && dx.abs() <= 1.5))
+                || (between(y, 2.0, 5.0)
+                    && [1.5f32, 5.5].iter().any(|c| (dx.abs() - c).abs() <= 0.6)
+                    && dx.abs() <= 6.0)
+        },
+        "skybreak" => |_, y, dx, _, _| {
+            between(y, 2.0, 12.0)
+                && dx.abs() <= (y - 2.0) * 0.62 + 0.4
+                && !(y >= 9.0 && dx.abs() <= (y - 9.0) * 0.7)
+        },
+        "violetcity" => |x, y, _, _, _| {
+            (between(x, 1.0, 4.0) && y >= 7.0)
+                || (between(x, 6.0, 9.0) && y >= 2.0)
+                || (between(x, 11.0, 14.0) && y >= 5.0)
+        },
+        "dice" => |_, _, dx, dy, _| {
+            let edge = dx.abs().max(dy.abs());
+            edge <= 6.5
+                && !(edge <= 5.4
+                    && ![(-3.0f32, -3.0f32), (3.0, -3.0), (0.0, 0.0), (-3.0, 3.0), (3.0, 3.0)]
+                        .iter()
+                        .any(|(a, b)| (dx - a).hypot(dy - b) <= 1.1))
+        },
+        "scorekeeper" => |x, y, _, _, _| {
+            between(y, 3.0, 12.0)
+                && ((between(x, 2.0, 6.0) && (y == 3.0 || y == 12.0 || x == 2.0 || x == 6.0))
+                    || (between(x, 9.0, 13.0)
+                        && (x == 13.0 || y == 3.0 || y == 7.0 || y == 8.0 || y == 12.0 || (x == 9.0 && y >= 8.0))))
+        },
+        _ => return None,
+    };
+    let mut rows = [0u16; 16];
+    for (y, row) in rows.iter_mut().enumerate() {
+        for x in 0..16 {
+            let (fx, fy) = (x as f32, y as f32);
+            let (dx, dy) = (fx - 7.5, fy - 7.5);
+            if rule(fx, fy, dx, dy, dx.hypot(dy)) {
+                *row |= 1 << x;
+            }
+        }
+    }
+    Some(rows)
+}
+
+fn monogram_char(label: &str, name: &str) -> char {
+    label
+        .chars()
+        .chain(name.chars())
+        .find(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_uppercase())
+        .unwrap_or('*')
+}
+
+#[rustfmt::skip]
+fn glyph_5x7(c: char) -> [u8; 7] {
+    match c {
+        '0' => [0x0e, 0x11, 0x19, 0x15, 0x13, 0x11, 0x0e],
+        '1' => [0x04, 0x06, 0x04, 0x04, 0x04, 0x04, 0x0e],
+        '2' => [0x0e, 0x11, 0x10, 0x08, 0x04, 0x02, 0x1f],
+        '3' => [0x0e, 0x11, 0x10, 0x0c, 0x10, 0x11, 0x0e],
+        '4' => [0x08, 0x0c, 0x0a, 0x09, 0x1f, 0x08, 0x08],
+        '5' => [0x1f, 0x01, 0x0f, 0x10, 0x10, 0x11, 0x0e],
+        '6' => [0x0c, 0x02, 0x01, 0x0f, 0x11, 0x11, 0x0e],
+        '7' => [0x1f, 0x10, 0x08, 0x04, 0x02, 0x02, 0x02],
+        '8' => [0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e],
+        '9' => [0x0e, 0x11, 0x11, 0x1e, 0x10, 0x08, 0x06],
+        'A' => [0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
+        'B' => [0x0f, 0x11, 0x11, 0x0f, 0x11, 0x11, 0x0f],
+        'C' => [0x0e, 0x11, 0x01, 0x01, 0x01, 0x11, 0x0e],
+        'D' => [0x0f, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0f],
+        'E' => [0x1f, 0x01, 0x01, 0x0f, 0x01, 0x01, 0x1f],
+        'F' => [0x1f, 0x01, 0x01, 0x0f, 0x01, 0x01, 0x01],
+        'G' => [0x0e, 0x11, 0x01, 0x1d, 0x11, 0x11, 0x0e],
+        'H' => [0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
+        'I' => [0x0e, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e],
+        'J' => [0x1e, 0x10, 0x10, 0x10, 0x11, 0x11, 0x0e],
+        'K' => [0x11, 0x09, 0x05, 0x03, 0x05, 0x09, 0x11],
+        'L' => [0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x1f],
+        'M' => [0x11, 0x1b, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'N' => [0x11, 0x13, 0x15, 0x19, 0x11, 0x11, 0x11],
+        'O' => [0x0e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
+        'P' => [0x0f, 0x11, 0x11, 0x0f, 0x01, 0x01, 0x01],
+        'Q' => [0x0e, 0x11, 0x11, 0x11, 0x15, 0x09, 0x16],
+        'R' => [0x0f, 0x11, 0x11, 0x0f, 0x05, 0x09, 0x11],
+        'S' => [0x0e, 0x11, 0x01, 0x0e, 0x10, 0x11, 0x0e],
+        'T' => [0x1f, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x0a, 0x0a, 0x04],
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1b, 0x11],
+        'X' => [0x11, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x11],
+        'Y' => [0x11, 0x11, 0x0a, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1f, 0x10, 0x08, 0x04, 0x02, 0x01, 0x1f],
+        _ => [0x04, 0x04, 0x0e, 0x1f, 0x0e, 0x04, 0x04],
     }
 }
 
@@ -203,6 +413,53 @@ mod tests {
             // the name alone set by the line's own rule stepped against the box
             let (a, b) = (draw(false, 0), draw(false, 1));
             assert!(rows(&a, r.y0 - 1) != rows(&b, r.y0));
+        }
+    }
+
+    #[test]
+    fn newly_installed_and_store_apps_render_fallback_icons_without_panicking() {
+        let _look = violet::faceplate::look::hold_worn();
+        violet::faceplate::look::wear(violet::faceplate::look::Settings::default());
+        let fonts = Typography::load();
+        let chassis = fp::look().ground.chassis;
+        for (label, name) in [
+            ("Kino", "kino"),
+            ("TV", "afterglow"),
+            ("WifiSpeed", "wifispeed"),
+            ("Custom App", "customapp"),
+            ("Moon Lander", "moonlander"),
+            ("Hypernova", "hypernova"),
+            ("", ""),
+            ("99x", "99x"),
+            ("αβ", "sym"),
+        ] {
+            for dims in [(4usize, 2usize), (2, 2), (2, 1)] {
+                let mut c = Canvas::new(400, 400);
+                c.fill(c.bounds(), chassis);
+                let r = Rect::new(20, 20, 350, if dims.1 == 2 { 350 } else { 180 });
+                let face = Face {
+                    label,
+                    picture: name,
+                    frame: 0,
+                    live: None,
+                    pressed: false,
+                    lead: false,
+                    running: false,
+                    index: false,
+                    bare: false,
+                };
+                let all = c.bounds();
+                draw_moved(&mut c, &fonts, r, dims, &face, all, false);
+                let icon_region = if dims.1 == 1 {
+                    Rect::new(r.x1 - 120, r.y0 + 10, r.x1 - 10, r.y1 - 10)
+                } else {
+                    Rect::new(r.x0 + 10, r.y1 - 140, r.x0 + 150, r.y1 - 10)
+                };
+                let has_ink = (icon_region.y0..icon_region.y1).any(|y| {
+                    (icon_region.x0..icon_region.x1).any(|x| c.get(x, y) != fp::look().boxes.key)
+                });
+                assert!(has_ink, "expected fallback icon ink for {name} ({dims:?})");
+            }
         }
     }
 }

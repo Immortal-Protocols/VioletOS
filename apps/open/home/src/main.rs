@@ -821,12 +821,15 @@ fn main() {
                         if let Err(err)=home.layout.save(){println!("home: layout save: {err}")}
                     }
                 }
+                installed = ui::apps(&std::fs::read_to_string("/apps/.home").unwrap_or_default());
                 // the games their owner put on Home in the Arcade (or took off) since
                 home.layout.games=games::read();
                 let restore=violet::sys("get home.restore");
-                if home.layout.hidden.remove(&restore){if let Err(err)=home.layout.save(){println!("home: layout save: {err}")}}
-                if !matches!(restore.trim(),""|"empty"|"-") && !restore.starts_with("error"){let _=violet::sys("set home.restore -");}
+                let restore_id=restore.trim();
+                if !restore_id.is_empty() && home.layout.hidden.remove(restore_id){if let Err(err)=home.layout.save(){println!("home: layout save: {err}")}}
+                if !matches!(restore_id,""|"empty"|"-") && !restore_id.starts_with("error"){let _=violet::sys("set home.restore -");}
                 s.apps=home.layout.visible(&installed,visit);
+                art.prepare(&fonts, &s.apps);
                 home.lifted=None;home.over_remove=false;
                 gliding = None;
                 carry = None;
@@ -898,6 +901,24 @@ fn main() {
             // an application closing has landed in its tile (the runtime's frame): the tile
             // gives way under it and comes back (land.rs)
             // (taken back: the app was caught again before it arrived)
+            Ok(e) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::APPS_CHANGED => {
+                installed = ui::apps(&std::fs::read_to_string("/apps/.home").unwrap_or_default());
+                let prev = s.apps.clone();
+                s.apps = home.layout.visible(&installed, visit);
+                if prev != s.apps {
+                    art.prepare(&fonts, &s.apps);
+                    home.arrange(&s.apps);
+                    landing = None;
+                    if !focused {
+                        land::publish(&home, &s);
+                    } else if home.editing {
+                        drop_still(&mut flat, &mut stage);
+                        drop_still(&mut was_flat, &mut stage);
+                    } else if !home.searching && s.sheet.is_none() {
+                        draw(&mut c, &mut s, &home, &glance, &mut screen);
+                    }
+                }
+            }
             Ok(e) if e.kind == violet::device::LIFECYCLE && e.value == land::LANDED && e.code == 0 => {
                 told = None;
                 if let Some(l) = landing.take() {

@@ -206,8 +206,8 @@ pub fn display_label(a: &App) -> &str {
         "buzz" => "Chat",
         "settings" => "Settings",
         // the games' names, as the Arcade prints them (games.rs)
-        game if crate::games::is_game(game) => crate::games::name(game).unwrap_or(&a.title),
-        _ => &a.title,
+        game if crate::games::is_game(game) => crate::games::name(game).unwrap_or(if a.title.is_empty() { &a.name } else { &a.title }),
+        _ => if a.title.is_empty() { &a.name } else { &a.title },
     }
 }
 

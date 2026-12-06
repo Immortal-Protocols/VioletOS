@@ -958,4 +958,17 @@ mod tests {
         arcade.advance(&[]);
         assert!(arcade.notice.is_none());
     }
+
+    #[test]
+    fn store_installed_games_appear_in_arcade_and_render_cleanly() {
+        wear(settings_from(&[]));
+        let listing = "music\tMusic\nkino\tKino\nhypernova\tHypernova\nbastion\tBastion\nstack\tStack\norbit\tOrbit\nmeld\tMeld\nmoonlander\tMoon Lander\nskybreak\tSkybreak\nvioletcity\tViolet City\n";
+        let mut arcade = Arcade::new();
+        arcade.games = games_of(listing, &[]);
+        let ids: Vec<&str> = arcade.games.iter().map(|g| g.id.as_str()).collect();
+        assert_eq!(ids, ["meld", "moonlander", "hypernova", "orbit", "stack", "bastion", "skybreak", "violetcity"]);
+        arcade.shown -= Duration::from_secs(10);
+        let mut cv = Canvas::new(violet::W, violet::H);
+        arcade.draw(&mut cv);
+    }
 }
