@@ -15,7 +15,6 @@ starts with Tokyo still chosen.
 
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import json
 import os
 import sys
 
@@ -31,7 +30,6 @@ ram = open(sys.argv[1], "r+b")
 log = mmap.mmap(ram.fileno(), 0x10000, offset=0x49220000 - 0x40000000)
 # The touch fixture's and the watchdog's counters (targets/qemu/fixture.c).
 fixture = mmap.mmap(ram.fileno(), 0x1000, offset=0x49000000 - 0x40000000)
-ICONS = json.loads(os.environ["OPEN_ICONS"])
 STAGE = os.environ["OPEN_STAGE"]
 
 def text():
@@ -77,13 +75,12 @@ def back_to_menu(what):
 until("Home starts", lambda: "home: ready" in everything(), 90)
 time.sleep(2)
 open_icon("settings")
-until("Settings starts", lambda: "settings: ready" in everything(), 60)
+until("Settings root shown", lambda: "settings: root shown, city=" in everything(), 60)
 if STAGE == "second":
-    if "settings: ready, city=Tokyo" not in everything():
+    if "settings: root shown, city=Tokyo" not in everything():
         fail("the city chosen before the restart was lost")
     print("settings: Tokyo kept across the restart", file=sys.stderr)
     sys.exit(0)
-until("Settings menu shown", lambda: "settings: Menu" in everything(), 60)
 time.sleep(2)
 settings_open("Date & Time")
 until("Date & Time opens", lambda: "settings: Time" in everything())
@@ -104,7 +101,7 @@ time.sleep(1.5)
 back_to_menu("back on the menu once more")
 leave_to_home(lambda: _drag(1588, 840))
 time.sleep(1)
-if "music" in ICONS:
+if "music" in HOME_ICONS:
     open_icon("music")
     until("Music starts", lambda: "music: Locomo Music starting" in everything(), 60)
     print("music: started from Home", file=sys.stderr)
@@ -142,15 +139,14 @@ with TemporaryDirectory() as tmp:
         run.IMAGE = image
     else:
         run.IMAGES[ARCH] = image
-    viewer.write_text(home_grid.viewer(SCRIPT, (original / "initfs.cpio").read_bytes()))
+    cpio = (original / "initfs.cpio").read_bytes()
+    apps = home_grid.fresh_phone_apps(cpio)
+    viewer.write_text(home_grid.viewer(SCRIPT, cpio, apps))
     viewer.chmod(0o755)
-    apps = home_grid.apps((original / "initfs.cpio").read_bytes())
-    icons = {name: home_grid.icon(i, apps) for i, name in enumerate(apps)}
-    os.environ["OPEN_ICONS"] = json.dumps(icons)
     for stage in ("first", "second"):
         os.environ["OPEN_STAGE"] = stage
         # The watchdog armed, as test_guest.py --watchdog-enabled boots it.
         status = run.main(str(viewer), watchdog=True)
         if status != 0:
             raise SystemExit(f"open apps test failed in the {stage} boot (viewer status {status})")
-    print(("AArch64: " if ARCH == "aarch64" else "") + "Open apps verified: Home, Settings (a setting kept across a restart, Wi-Fi, Agent Apps)" + (", Music" if "music" in icons else ""))
+    print(("AArch64: " if ARCH == "aarch64" else "") + "Open apps verified: Home, Settings (a setting kept across a restart, Wi-Fi, Agent Apps)" + (", Music" if "music" in apps else ""))

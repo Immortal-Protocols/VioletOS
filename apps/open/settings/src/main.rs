@@ -489,6 +489,7 @@ fn main() {
     let mut others = true;
     // another application is in front
     let mut behind = false;
+    let mut root_shown = false;
     loop {
         if dirty || slide.is_some() {
             // the instant of the frame being drawn, on the panel's grid (diag-perf M1)
@@ -563,6 +564,13 @@ fn main() {
                             }
                             draw(&mut c, &app);
                             screen.show_all(&c);
+                            // Settings can start and draw while Home warms it in the background.
+                            if !root_shown && app.section == Section::Menu
+                                && violet::fields(&violet::sys("status")).get("focused").is_some_and(|v| *v == "1")
+                            {
+                                root_shown = true;
+                                println!("settings: root shown, city={}", CITIES[app.status.city]);
+                            }
                         }
                     }
                     dirty = false;
