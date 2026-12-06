@@ -169,9 +169,9 @@ pub fn apps(listing: &str) -> Vec<App> {
         }
         found.push(App { name: name.to_string(), title: title.to_string() });
     }
-    // Prefer `locomo` over built-in `music` when both are present.
-    if found.iter().any(|a| a.name == "locomo") {
-        found.retain(|a| a.name != "music");
+    // Prefer built-in `music` (Faceplate Music + Locomo) over legacy `/data` `locomo` when both are present.
+    if found.iter().any(|a| a.name == "music") {
+        found.retain(|a| a.name != "locomo");
     }
     // Prefer built-in `store` over legacy `/data` `violet-repos` when both are present.
     if found.iter().any(|a| a.name == "store") {
@@ -182,7 +182,7 @@ pub fn apps(listing: &str) -> Vec<App> {
     // the Store and Settings, as os/shell.js's CORE leaves it out), followed by the handset's
     // remaining applications.
     let mut out = Vec::with_capacity(found.len());
-    for name in ["locomo", "music", "recorder", "calculator", "compass", "notes", "maps", "arcade", "chess", "meld", "health", "pixels",
+    for name in ["music", "locomo", "recorder", "calculator", "compass", "notes", "maps", "arcade", "chess", "meld", "health", "pixels",
         "violet-repos", "store", "settings", "community", "ladybird"] {
         if let Some(pos) = found.iter().position(|a| a.name == name) {
             out.push(found.remove(pos));

@@ -382,9 +382,9 @@ fn row_height() -> f32 {
     fp::look().control_lg
 }
 
-/// Height of the featured Favorites card at the top of the Genres shelf.
+/// Height of the full-width featured Favorites category tile at the top of the Genres shelf.
 fn fav_height() -> f32 {
-    row_height()
+    tile_height()
 }
 
 /// Preset track counts in Batch generation mode.
@@ -983,11 +983,17 @@ impl Music {
         }
         let found = shelf.items.iter().position(|&(_, ix, iy, w, h)| x >= ix && x < ix + w && at >= iy && at < iy + h);
         if let Some(idx) = found {
-            if let (Item::Favorites, ix, _, w, _) = shelf.items[idx] {
+            if let (Item::Favorites, ix, iy, _, ih) = shelf.items[idx] {
                 if s.link.is_connected() && !tapes::uncached_favorite_ids(s.tracks, s.local_ids).is_empty() {
                     let btn_w = fav_save_all_width(&self.k.f);
-                    let btn_left = ix + w - layout::PAD - btn_w - space::S8;
-                    if x >= btn_left {
+                    let btn_h = size::CONTROL_SM;
+                    let btn_left = ix + layout::PAD_LG;
+                    let btn_top = iy + ih - layout::PAD_LG - btn_h;
+                    if x >= btn_left - space::S4
+                        && x <= btn_left + btn_w + space::S4
+                        && at >= btn_top - space::S4
+                        && at <= btn_top + btn_h + space::S4
+                    {
                         return Some(Hit::SaveAll);
                     }
                 }
@@ -1503,8 +1509,9 @@ impl Music {
         kit::key_toned_moving(cv, &self.k.f, layout::MARGIN, key_top, FULL, key_h, size, word, Some("plus"), Tone::Accent, held, self.travel(Hit::Generate));
     }
 
-    /// Featured Favorites card at the top of the Genres screen: heart well, track + offline
-    /// count, and a compact Save All action when uncached favorites exist and Mac is connected.
+    /// Full-width featured Favorites category tile at the top of the Genres screen,
+    /// matching the Faceplate genre bento tiles with wonderdawg's dot-matrix heart-headphones
+    /// illustration on the right, title + offline count on the left, and Save All when uncached.
     #[allow(clippy::too_many_arguments)]
     fn favorites_tile(&self, cv: &mut Canvas, s: &Scene, x: f32, y: f32, w: f32, h: f32, held: bool) {
         let (f, bx) = (&self.k.f, fp::b());
@@ -1515,62 +1522,33 @@ impl Music {
             fp::bounds(x + travel, y + travel, w - 2.0 * travel, h - 2.0 * travel),
             if held { bx.key_pressed } else { bx.key },
         );
-        // Left heart emblem well
-        let well_side = (h - 2.0 * space::S12).clamp(32.0, space::S40);
-        let wx = x + layout::PAD;
-        let wy = y + (h - well_side) / 2.0;
-        let has_favs = !favs.is_empty();
-        fp::inner(cv, fp::bounds(wx, wy, well_side, well_side), if has_favs { bx.accent_soft } else { bx.key_well });
-        let heart_side = if well_side >= 38.0 { size::ICON_MD } else { size::ICON_SM };
-        fp::icon(
-            cv,
-            "heart",
-            wx + (well_side - heart_side) / 2.0,
-            wy + (well_side - heart_side) / 2.0,
-            heart_side,
-            if has_favs { bx.accent } else { bx.ink_3 },
-        );
-        // Right side: Save All button when uncached favorites exist & Mac connected, else chevron (+ lamp)
-        let show_save = s.link.is_connected() && favs.uncached_count() > 0;
-        let right_edge = if show_save {
-            let btn_w = fav_save_all_width(f);
-            let btn_h = size::CONTROL_SM;
-            let bx_btn = x + w - layout::PAD - btn_w;
-            let by_btn = y + (h - btn_h) / 2.0;
-            let save_held = self.pressed == Some(Hit::SaveAll);
-            kit::key_toned_moving(
+        let ink = if held { bx.ink_1 } else { bx.ink_2 };
+
+        // Right-side wonderdawg heart-headphones dot-matrix widget (matches genre marks style)
+        let art_side = (h - 2.0 * layout::PAD).clamp(84.0, 112.0);
+        let art_x = x + w - layout::PAD_LG - art_side;
+        let art_y = y + (h - art_side) / 2.0;
+        crate::marks::draw_favorites(cv, art_x, art_y, art_side, ink);
+
+        // Live playing lamp at top right when a favorite track is active
+        let here = s.current.is_some_and(|c| c.favorite);
+        if here {
+            let lamp = if s.playing { bx.accent } else { bx.active };
+            parts::lamp(
                 cv,
-                f,
-                bx_btn,
-                by_btn,
-                btn_w,
-                btn_h,
-                Size::Sm,
-                "Save All",
-                Some("download"),
-                Tone::Strong,
-                save_held,
-                self.travel(Hit::SaveAll),
+                x + w - layout::PAD_LG - size::LAMP_MD / 2.0,
+                y + layout::PAD_LG + layout::SEAM + size::LAMP_MD / 2.0,
+                size::LAMP_MD,
+                lamp,
             );
-            bx_btn - space::S8
-        } else {
-            let chev_x = x + w - layout::PAD_LG - size::ICON_XS;
-            fp::icon(cv, "chevron-right", chev_x, y + (h - size::ICON_XS) / 2.0, size::ICON_XS, bx.ink_3);
-            let here = s.current.is_some_and(|c| c.favorite);
-            if here {
-                let lamp = if s.playing { bx.accent } else { bx.active };
-                let lx = chev_x - space::S12 - size::LAMP_MD / 2.0;
-                parts::lamp(cv, lx, y + h / 2.0, size::LAMP_MD, lamp);
-                lx - size::LAMP_MD / 2.0 - space::S8
-            } else {
-                chev_x - space::S8
-            }
-        };
-        let (title_style, fine_style) = (tight(fp::t().heading, 1.15), fp::t().fine);
-        let text_left = wx + well_side + space::S12;
-        let room = (right_edge - text_left).max(24.0);
-        let block_top = y + (h - title_style.line - space::S2 - fine_style.line) / 2.0;
-        f.label(cv, title_style, &f.fit(title_style, "Favorites", room), text_left, block_top, bx.ink_1);
+        }
+
+        // Top-left category heading ("Favorites") + offline track count
+        let text_left = x + layout::PAD_LG;
+        let room = (art_x - space::S12 - text_left).max(40.0);
+        let heading = fp::t().heading;
+        let fine = fp::t().fine;
+        f.label(cv, heading, &f.fit(heading, "Favorites", room), text_left, y + layout::PAD_LG, ink);
         let summary = if favs.is_empty() {
             "No favorites yet".to_string()
         } else {
@@ -1581,7 +1559,30 @@ impl Music {
                 format!("{} {noun} · {} offline", favs.total(), favs.cached_count)
             }
         };
-        f.label(cv, fine_style, &f.fit(fine_style, &summary, room), text_left, block_top + title_style.line + space::S2, bx.ink_2);
+        f.label(cv, fine, &f.fit(fine, &summary, room), text_left, y + layout::PAD_LG + heading.line + space::S4, bx.ink_3);
+
+        // Bottom-left Save All key when uncached favorites exist and Mac is connected
+        let show_save = s.link.is_connected() && favs.uncached_count() > 0;
+        if show_save {
+            let btn_w = fav_save_all_width(f).min(room);
+            let btn_h = size::CONTROL_SM;
+            let by_btn = y + h - layout::PAD_LG - btn_h;
+            let save_held = self.pressed == Some(Hit::SaveAll);
+            kit::key_toned_moving(
+                cv,
+                f,
+                text_left,
+                by_btn,
+                btn_w,
+                btn_h,
+                Size::Sm,
+                "Save All",
+                Some("download"),
+                Tone::Strong,
+                save_held,
+                self.travel(Hit::SaveAll),
+            );
+        }
     }
 
     /// A genre: Home's own square half tile (`fp-app span="2" rows="2" wrap`). Its name at
@@ -2291,23 +2292,23 @@ mod tests {
         let mut face = Music::new();
         // the head: the title, 8, the search field (98), 16, the genres (162)
         assert_eq!((Music::search_top(), face.list_frame(&scene(&first, &tracks, &[], None))), (98., (707., None, (162., 703.))));
-        // the genres screen starts with the full-width Favorites card (64 high + 4 seam = 68),
+        // the genres screen starts with the full-width Favorites category tile (144 high + 4 seam = 148),
         // followed by the 18 genres as Home's square half tiles (166 by 166, two to a row with 4 between)
         let shelf = face.shelf(&scene(&first, &tracks, &[], None));
         assert_eq!(shelf.items.len(), 19);
         assert_eq!(
             &shelf.items[..4],
             &[
-                (Item::Favorites, 12., 0., 336., 64.),
-                (Item::Genre(0), 12., 68., 166., 166.),
-                (Item::Genre(1), 182., 68., 166., 166.),
-                (Item::Genre(2), 12., 238., 166., 166.),
+                (Item::Favorites, 12., 0., 336., 144.),
+                (Item::Genre(0), 12., 148., 166., 166.),
+                (Item::Genre(1), 182., 148., 166., 166.),
+                (Item::Genre(2), 12., 318., 166., 166.),
             ]
         );
-        assert_eq!((shelf.genres[8], shelf.genres[17], shelf.height), ("Lo-Fi Hip-Hop", "Cinematic Hip-Hop", 68. + 9. * 170. - 4.));
+        assert_eq!((shelf.genres[8], shelf.genres[17], shelf.height), ("Lo-Fi Hip-Hop", "Cinematic Hip-Hop", 148. + 9. * 170. - 4.));
         // scrolled to its end the last row's foot stands 48 over the window's (24 of the list,
-        // 24 of the display zone), shifted by the 68 px Favorites card + seam at the top
-        assert_eq!(face.most_scroll(&scene(&first, &tracks, &[], None)), 68. + 9. * 170. - 4. + 48. - (703. - 162.));
+        // 24 of the display zone), shifted by the 148 px Favorites category tile + seam at the top
+        assert_eq!(face.most_scroll(&scene(&first, &tracks, &[], None)), 148. + 9. * 170. - 4. + 48. - (703. - 162.));
         // a genre's screen: its title on the page, its mixtapes, the key one module high (the
         // title's line at 92 under the back key since round 25: music-tape measures the list at 146)
         assert_eq!(face.list_frame(&scene(&genre, &tracks, &[], None)), (707., None, (146., 703.)));
@@ -2343,13 +2344,13 @@ mod tests {
         };
         let first = View::Stations;
         let s = scene(&first, &tracks, &[], None);
-        // Favorites card occupies y = 162..226 (0..64 inside shelf); genres begin at y = 230 (68 inside shelf)
-        assert_eq!(tap(&mut face, &s, 100, 190), [Action::OpenFavorites]);
-        assert_eq!(tap(&mut face, &s, 100, 310), [Action::OpenGenre("Future French House".into())]);
-        assert_eq!(tap(&mut face, &s, 260, 310), [Action::OpenGenre("Latin House".into())]);
-        assert_eq!(tap(&mut face, &s, 260, 460), [Action::OpenGenre("Synth-Pop".into())]);
-        assert_eq!(tap(&mut face, &s, 180, 310), [], "the seam between two tiles is no tile");
-        assert_eq!(tap(&mut face, &s, 100, 398), [], "nor the seam between two rows");
+        // Favorites category tile occupies y = 162..306 (0..144 inside shelf); genres begin at y = 310 (148 inside shelf)
+        assert_eq!(tap(&mut face, &s, 100, 220), [Action::OpenFavorites]);
+        assert_eq!(tap(&mut face, &s, 100, 390), [Action::OpenGenre("Future French House".into())]);
+        assert_eq!(tap(&mut face, &s, 260, 390), [Action::OpenGenre("Latin House".into())]);
+        assert_eq!(tap(&mut face, &s, 260, 540), [Action::OpenGenre("Synth-Pop".into())]);
+        assert_eq!(tap(&mut face, &s, 180, 390), [], "the seam between two tiles is no tile");
+        assert_eq!(tap(&mut face, &s, 100, 478), [], "nor the seam between two rows");
         // searching: the genres with the words in their name, then the tapes that have them
         assert_eq!(tap(&mut face, &s, 100, 120), []);
         assert!(face.typing);
@@ -2730,16 +2731,17 @@ mod tests {
         let lan = LinkMode::Lan;
         let offline = LinkMode::Offline;
 
-        // Connected + 1 uncached favorite: Save All button appears on right of Favorites card
+        // Connected + 1 uncached favorite: Save All button appears at bottom-left of Favorites category tile
+        // (y = 162..306; Save All at x = 28..126, y = 250..290); tapping top/right opens Favorites.
         let mut s = scene(&stations, &tracks, &[], None);
         s.local_ids = &local;
         s.link = &lan;
-        assert_eq!(tap(&mut face, &s, 100, 190), [Action::OpenFavorites]);
-        assert_eq!(tap(&mut face, &s, 300, 190), [Action::SyncFavorites]);
+        assert_eq!(tap(&mut face, &s, 260, 220), [Action::OpenFavorites]);
+        assert_eq!(tap(&mut face, &s, 72, 270), [Action::SyncFavorites]);
 
-        // Offline: Save All is hidden, so tapping right side of Favorites card opens Favorites
+        // Offline: Save All is hidden, so tapping bottom-left of Favorites tile opens Favorites
         s.link = &offline;
-        assert_eq!(tap(&mut face, &s, 300, 190), [Action::OpenFavorites]);
+        assert_eq!(tap(&mut face, &s, 72, 270), [Action::OpenFavorites]);
 
         // Favorites page: footer offers "Save all offline" when connected + uncached, else Generate
         let fav_view = View::Playlist(PlaylistKind::Favorites);
