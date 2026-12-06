@@ -16,8 +16,8 @@ A zero-dependency (Python 3.9+ stdlib) source-driven capability extractor, exact
 
 The extractor:
 1. Preprocesses C `#ifdef` / `#ifndef` / `#if` / `#elif` / `#else` / `#endif` conditionals using the active Fogona feature profile (`full`, `daily`, or `minimal`), preserving exact 1-based line numbers for every extracted capability edge.
-2. Evaluates all `enum` constants, numeric `#define`s, static device/pool/SMC tables (`fg_low_devices[]`, `fg_gpu_low_devices[]`, `fg_ram_devices[]`, `fg_pool[]`, `fp_smc_caps[]`), and helper definitions (`grant()`, `give_open()`, `give_pm()`, `surface()`, `open_surface()`, `camera_frames()`).
-3. Symbolically executes `wire()` and its Fogona callees (`fogona_wire_devices`, `fogona_map_devices`, `fogona_open_memory`, `fogona_display_map`, `procmgr_setup`, `open_runtime`, `workers`, `timekeeper_*`) against seL4 capability operations (`CNode_Mint`, `CNode_Copy`, `CNode_Move`, `ARM_Page_Map`, `ARM_Page_Unmap`, `TCB_BindNotification`, `IRQControl_Get*`, `Untyped_Retype`).
+2. Evaluates all `enum` constants, numeric `#define`s, static device/pool/SMC tables (`fg_low_devices[]`, `fg_gpu_low_devices[]`, `fg_ram_devices[]`, `fg_pool[]`, `fp_smc_caps[]`), and helper implementations (`grant()`, `give_open()`, `give_pm()`, `map_shared()`, `map_lane()`, `share_with_open()`, `share_with_open_attrs()`, `surface()`, `open_surface()`, `camera_frames()`).
+3. Symbolically executes `wire()` and its Fogona callees (`fogona_wire_devices`, `fogona_map_devices`, `fogona_open_memory`, `fogona_display_map`, `procmgr_setup`, `open_runtime`, `workers`, `timekeeper_*`) against seL4 capability operations (`CNode_Mint`, `CNode_Copy`, `CNode_Move`, `ARM_Page_Map`, `ARM_Page_Unmap`, `TCB_BindNotification`, `IRQControl_Get*`, `Untyped_Retype`), deriving framebuffer (`FG_PA_FB`, `FG_PA_FB1`), `/apps` initfs, and GPU DRAM/pool ranges directly from parsed loop bounds.
 4. Explicitly models dynamic `OPEN_APP` processes spawned at runtime by `PROCMGR` from `fg_pool[]` + `PM_SLOT_KERNEL` + badged `Write|GrantReply` on `fault_ep`.
 
 ## Formal Authority Propagation (`verify.py`)
@@ -34,12 +34,12 @@ The extractor:
 
 | Theorem | Property | Current Result (`fogona-full`) |
 | :--- | :--- | :--- |
-| **A** | **Exclusive hardware MMIO ownership:** every page in `fg_low_devices[]`, `fg_gpu_low_devices[]`, and Radio MMIO has at most one non-supervisor owner. | **PASS** (81 MMIO regions checked) |
-| **B** | **Scanout integrity (`FG_PA_FB`):** only `DISPLAY` and `SUPERVISOR` have `Write` authority to `0x5c000000..0x5c470000`; `OPEN_RT`/`OPEN_APP` have zero direct or transitive access; `DISPLAY` maps `open_surface` RO. | **PASS** |
+| **A** | **Exclusive hardware MMIO ownership:** every page in `fg_low_devices[]`, `fg_gpu_low_devices[]`, and Radio/Supervisor MMIO has at most one non-supervisor owner (with audited RO-only sharing of MDSS `INTF_1` `0x05e6b000`). | **PASS** (91 MMIO regions checked) |
+| **B** | **Scanout integrity (`FG_PA_FB` & `FG_PA_FB1`):** only `DISPLAY` and `SUPERVISOR` have `Write` authority to `0x5c000000..0x5c47ffff` and `0x5c600000..0x5ca7ffff`; `OPEN_RT`/`OPEN_APP` have zero direct or transitive access; `DISPLAY` maps `open_surface` RO. | **PASS** (3 FB objects, 2 surfaces) |
 | **C** | **Passcode, root-key & biometric confidentiality:** `OPEN_RT`, `OPEN_APP`, and `PROCMGR` have zero direct or transitive `Read`/`Write`/`Control` authority to `FG_PA_ROOT_KEY` (strictly RO in `STORAGE` + `SENTINEL`), Touch SPI/GPIO/mbox, Display↔Storage passcode page, UFSHCI + UFS DMA, Sentinel private heap, BT sealing key, SMC caps, and Fingerprint MMIO/TA/SHM/DB window. | **PASS** (24 sensitive objects across 14 categories) |
 | **D1** | **No `Grant` on trusted-service IPC endpoints:** zero `grant()`-minted service endpoints (`RUNTIME`, `DISPLAY`, `SENTINEL`, `PROCMGR`, `NET`, `BT`, `FILES`, `GPU`, `life`) carry `seL4_CapRights_Grant`. | **PASS** |
 | **D** | **No capability smuggling across untrusted boundary (strict, all endpoints):** zero IPC endpoints shared between `OPEN_RT`/`OPEN_APP` and any trusted service carry `seL4_CapRights_Grant`. | **PASS** (56 cross-boundary edges checked) |
-| **E** | **Physical region disjointness:** all 207 extracted physical regions (MMIO, DRAM, FB, WLAN, Camera, GPU, FP, `/apps`, surfaces, 2 GiB `fg_pool[]`) are pairwise disjoint. | **PASS** |
+| **E** | **Physical region disjointness:** all 218 extracted physical regions (MMIO, DRAM, FB/FB1, WLAN, Camera, GPU, FP, `/apps`, surfaces, 2 GiB `fg_pool[]`) are pairwise disjoint. | **PASS** |
 
 ### Real Bug Found & Fixed: Over-Broad `Grant` Right on `fault_ep`
 
@@ -55,10 +55,10 @@ Running this verifier against `origin/main` uncovered an over-broad capability c
 Run from the repository root:
 
 ```bash
-# 0. Run the combined formal verification target (cap_verify + tests/formal, also hooked into `make test-unit` / CI)
-make test-verify
+# 0. Runs automatically inside the existing host test target (and CI):
+make test-unit
 
-# 1. Run all unit tests + live C-source mutation tests (<3s, zero dependencies)
+# 1. Run all unit tests + live C-source mutation tests (<4s, zero dependencies)
 python3 -m unittest -v tools/cap_verify/test_cap_verify.py
 
 # 2. Run the verifier on real Fogona sources (full = WLAN+DailyAudio+FP+GPU)

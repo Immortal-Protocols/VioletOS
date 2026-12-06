@@ -15,7 +15,7 @@ import tempfile
 import unittest
 
 from tools.cap_verify.capdl import export_capdl
-from tools.cap_verify.extract import FogonaConfig, eval_c_expr, extract_fogona_graph, preprocess_c
+from tools.cap_verify.extract import ExprError, FogonaConfig, eval_c_expr, extract_fogona_graph, preprocess_c
 from tools.cap_verify.model import ObjectKind, Rights
 from tools.cap_verify.verify import AUTH_CONTROL, AUTH_READ, AUTH_WRITE, main as cli_main, verify_fogona
 
@@ -339,6 +339,79 @@ class TestLiveSourceMutationDetection(unittest.TestCase):
             report = verify_fogona(REPO_ROOT, FogonaConfig.full(), fogona_header_path=fg)
             self.assertFalse(report.theorem("E").passed)
             self.assertFalse(report.theorem("C").passed)
+
+    def test_mutation_7_map_shared_all_rights_caught(self) -> None:
+        """Mutating map_shared() in supervisor.c to ignore `rights` and pass seL4_AllRights
+        must make OPEN_RT writable on SENTINEL_REPLY and fail Theorem C."""
+        src = SUPERVISOR_C.read_text(encoding="utf-8")
+        old = (
+            "  check(\n"
+            "      seL4_ARM_Page_Map(copy, t->pd, va, rights,\n"
+            "                        seL4_ARM_Default_VMAttributes | seL4_ARM_ExecuteNever));"
+        )
+        new = (
+            "  check(\n"
+            "      seL4_ARM_Page_Map(copy, t->pd, va, seL4_AllRights,\n"
+            "                        seL4_ARM_Default_VMAttributes | seL4_ARM_ExecuteNever));"
+        )
+        self.assertIn(old, src)
+        with tempfile.TemporaryDirectory() as tmp:
+            sup = _write_temp(tmp, "supervisor.c", src.replace(old, new, 1))
+            report = verify_fogona(REPO_ROOT, FogonaConfig.full(), supervisor_path=sup)
+            self.assertFalse(report.all_passed)
+            self.assertFalse(report.theorem("C").passed)
+            self.assertTrue(
+                any("Sentinel" in v.summary and "OPEN_RT" in v.subject for v in report.theorem("C").violations)
+            )
+
+    def test_mutation_8_gpu_pool_loop_overlap_fp_shm_caught(self) -> None:
+        """Changing the GPU pool loop start from 0x1c00000u to 0x1400000u (0xf2400000..0xf3ffffff)
+        overlaps Fingerprint SHM (0xf2400000..0xf2bfffff) and must fail Theorem E."""
+        hdr = FOGONA_H.read_text(encoding="utf-8")
+        old = "for (unsigned off = 0x1c00000u; off < 0x3000000u; off += 0x200000u)"
+        new = "for (unsigned off = 0x1400000u; off < 0x3000000u; off += 0x200000u)"
+        self.assertIn(old, hdr)
+        with tempfile.TemporaryDirectory() as tmp:
+            fg = _write_temp(tmp, "fogona_supervisor.h", hdr.replace(old, new, 1))
+            report = verify_fogona(REPO_ROOT, FogonaConfig.full(), fogona_header_path=fg)
+            self.assertFalse(report.all_passed)
+            self.assertFalse(report.theorem("E").passed)
+            self.assertTrue(
+                any("0xf2400000" in v.summary for v in report.theorem("E").violations)
+            )
+
+    def test_mutation_9_gpu_loop_unparseable_fails_closed(self) -> None:
+        """An unrepresentable GPU DRAM loop step/condition must fail closed (raise ExprError)
+        rather than silently emitting hardcoded ranges."""
+        hdr = FOGONA_H.read_text(encoding="utf-8")
+        old = "for (unsigned off = 0x1c00000u; off < 0x3000000u; off += 0x200000u)"
+        new = "for (unsigned off = 0x1c00000u; off != 0x3000000u; off *= 2u)"
+        self.assertIn(old, hdr)
+        with tempfile.TemporaryDirectory() as tmp:
+            fg = _write_temp(tmp, "fogona_supervisor.h", hdr.replace(old, new, 1))
+            with self.assertRaises(ExprError):
+                verify_fogona(REPO_ROOT, FogonaConfig.full(), fogona_header_path=fg)
+
+    def test_mutation_10_second_framebuffer_leak_caught(self) -> None:
+        """Leaking the second scanout framebuffer (FG_PA_FB1) to OPEN_RT must fail Theorem B."""
+        hdr = FOGONA_H.read_text(encoding="utf-8")
+        anchor = "check(seL4_ARM_Page_Map(copy, disp->pd, 0x08800000u + off + k * WINDOW_STEP,"
+        leak = (
+            "seL4_CPtr fb1_leak = next_slot++;\n"
+            "      check(seL4_CNode_Copy(seL4_CapInitThreadCNode, fb1_leak, SEL4_DEPTH,\n"
+            "                            seL4_CapInitThreadCNode, WINDOW_FIRST + k, SEL4_DEPTH, seL4_AllRights));\n"
+            "      check(seL4_ARM_Page_Map(fb1_leak, procs[OPEN_RT].task.pd, 0x09a10000u,\n"
+            "                              seL4_AllRights, seL4_ARM_ExecuteNever));\n      "
+            + anchor
+        )
+        self.assertIn(anchor, hdr)
+        with tempfile.TemporaryDirectory() as tmp:
+            fg = _write_temp(tmp, "fogona_supervisor.h", hdr.replace(anchor, leak, 1))
+            report = verify_fogona(REPO_ROOT, FogonaConfig.full(), fogona_header_path=fg)
+            self.assertFalse(report.theorem("B").passed)
+            self.assertTrue(
+                any(v.subject == "OPEN_RT" and "0x5c600000" in v.summary for v in report.theorem("B").violations)
+            )
 
 
 class TestCapDLExportAndCLI(unittest.TestCase):

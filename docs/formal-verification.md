@@ -15,11 +15,11 @@ Together, Layer 1 proves that the **seL4 capability topology** makes untrusted c
 
 Instead of verifying a hand-written model that can drift from the C supervisor, `tools/cap_verify/extract.py`:
 - Preprocesses the actual C sources with exact Fogona feature flags (`FOGONA_WLAN_LOADER`, `FOGONA_DAILY_AUDIO`, `FOGONA_FP_SERVICE`, `FOGONA_GPU`, `VM_AARCH64=1`, `VIOLET_QEMU=1`, `VIOLET_FOGONA=1`, `CONFIG_KERNEL_MCS=0`, `VIOLET_MOTO=0`), supporting `full`, `daily`, and `minimal` profiles.
-- Extracts all `enum` constants, `#define` addresses, static device/pool/SMC tables (`fg_low_devices[]`, `fg_gpu_low_devices[]`, `fg_ram_devices[]`, `fg_pool[]`, `fp_smc_caps[]`), and helper rights expressions (`grant()`, `give_open()`, `give_pm()`, `surface()`, `open_surface()`, `camera_frames()`).
-- Symbolically executes `wire()` and its Fogona wiring callees (`fogona_wire_devices`, `fogona_map_devices`, `fogona_open_memory`, `fogona_display_map`, `procmgr_setup`, `open_runtime`, `workers`, `timekeeper_*`), recording exact `file:line` provenance and SHA-256 hashes of all parsed C sources.
+- Extracts all `enum` constants, `#define` addresses, static device/pool/SMC tables (`fg_low_devices[]`, `fg_gpu_low_devices[]`, `fg_ram_devices[]`, `fg_pool[]`, `fp_smc_caps[]`), and helper implementations (`grant()`, `give_open()`, `give_pm()`, `map_shared()`, `map_lane()`, `share_with_open()`, `share_with_open_attrs()`, `surface()`, `open_surface()`, `camera_frames()`).
+- Symbolically executes `wire()` and its Fogona wiring callees (`fogona_wire_devices`, `fogona_map_devices`, `fogona_open_memory`, `fogona_display_map`, `procmgr_setup`, `open_runtime`, `workers`, `timekeeper_*`), deriving framebuffer (`FG_PA_FB`, `FG_PA_FB1`), `/apps` initfs, and GPU DRAM/pool ranges directly from parsed C loop bounds and mapping calls, while recording exact `file:line` provenance and SHA-256 hashes of all parsed C sources.
 - Models dynamic `OPEN_APP` processes explicitly (pages retyped solely from `PROCMGR`'s `fg_pool[]`, kernel objects from `PM_SLOT_KERNEL`, badged `Write|GrantReply` on `fault_ep`).
 
-On `fogona-full`, this extracts **28 components**, **422 kernel/physical objects**, and **623 capability edges**.
+On `fogona-full`, this extracts **28 components**, **435 kernel/physical objects**, and **650 capability edges**.
 
 ### Exact Authority Fixpoint & Theorems
 
@@ -27,16 +27,16 @@ On `fogona-full`, this extracts **28 components**, **422 kernel/physical objects
 
 | Theorem | Formal Property Verified | Status (`fogona-full`) |
 | :--- | :--- | :--- |
-| **A** | **Exclusive hardware MMIO ownership:** Every MMIO page in `fg_low_devices[]` (52), `fg_gpu_low_devices[]` (7), and Radio MMIO has at most one non-supervisor owner and zero cross-owner PA overlaps. | **PASS** (81 MMIO regions) |
-| **B** | **Scanout integrity (`FG_PA_FB`):** Only `DISPLAY` and `SUPERVISOR` have `Write` authority to `0x5c000000..0x5c470000`; `OPEN_RT` and `OPEN_APP` have zero direct or transitive `Read`/`Write` authority; `DISPLAY` maps both 8 MiB `open_surface` buffers read-only. | **PASS** |
+| **A** | **Exclusive hardware MMIO ownership:** Every MMIO page in `fg_low_devices[]` (53), `fg_gpu_low_devices[]` (7), and Radio/Supervisor MMIO has at most one non-supervisor owner (with audited RO-only sharing of MDSS `INTF_1` `0x05e6b000`) and zero cross-owner PA overlaps. | **PASS** (91 MMIO regions) |
+| **B** | **Scanout integrity (`FG_PA_FB` & `FG_PA_FB1`):** Only `DISPLAY` and `SUPERVISOR` have `Write` authority to both double-buffered scanout framebuffers (`0x5c000000..0x5c47ffff` and `0x5c600000..0x5ca7ffff`); `OPEN_RT` and `OPEN_APP` have zero direct or transitive `Read`/`Write` authority; `DISPLAY` maps both 8 MiB `open_surface` buffers read-only. | **PASS** (3 FB objects, 2 surfaces) |
 | **C** | **Passcode, root-key & biometric confidentiality:** `OPEN_RT`, `OPEN_APP`, and `PROCMGR` have zero direct or transitive `Read`/`Write`/`Control` authority to `FG_PA_ROOT_KEY` (`0xc5013000`, strictly RO in `STORAGE` + `SENTINEL`), Touch SPI (`FG_PA_QUP_SPI0`) & GPIO80 (`FG_PA_TLMM_GPIO80`), Touch mailbox (`FG_PA_TOUCH_MBOX`), Display↔Storage passcode page (`0x0d320000`/`0x09810000`), UFSHCI (`0x04804000`) & UFS DMA, Sentinel private heap/image, BT sealing key (`STORAGE_BT_KEY`), SMC capabilities (`seL4_CapSMC`), and Fingerprint GPIOs / `FG_PA_FP_TA` / `FG_PA_FP_SHM` / template DB window. | **PASS** (24 sensitive objects across 14 categories) |
 | **D1** | **No `Grant` on trusted-service IPC endpoints:** Zero `grant()`-minted service endpoints held by `OPEN_RT` (`RUNTIME`, `DISPLAY`, `SENTINEL`, `PROCMGR`, `NET`, `BT`, `FILES`, `GPU`, `life`) carry `seL4_CapRights_Grant`. | **PASS** |
 | **D** | **No capability smuggling across untrusted boundary (strict, all endpoints):** Zero IPC endpoints shared between `OPEN_RT`/`OPEN_APP` and any trusted service carry `seL4_CapRights_Grant` in either direction. | **PASS** (56 cross-boundary edges; fixed in `supervisor.c`) |
-| **E** | **Physical region disjointness:** All 207 extracted physical regions (MMIO, FB, pstore log, WLAN/ADSP, Camera, GPU DRAM, FP TA/SHM, `/apps`, surfaces, and 6 `fg_pool[]` pieces totaling 2.0 GiB) are pairwise disjoint. | **PASS** |
+| **E** | **Physical region disjointness:** All 218 extracted physical regions (MMIO, DRAM, FB/FB1, pstore log, WLAN/ADSP, Camera, GPU DRAM, FP TA/SHM, `/apps`, surfaces, and 6 `fg_pool[]` pieces totaling 2.0 GiB) are pairwise disjoint. | **PASS** |
 
 ### CapDL Bridge (`tools/cap_verify/fogona.cdl`)
 
-`tools/cap_verify/capdl.py` emits a valid AArch64 CapDL (`.cdl`) specification directly from the extracted graph, with 100% referential integrity (all 422 objects declared, all referenced targets valid, zero unresolved `0x0` VAs, and source SHA-256 provenance recorded in the header).
+`tools/cap_verify/capdl.py` emits a valid AArch64 CapDL (`.cdl`) specification directly from the extracted graph, with 100% referential integrity (all 435 objects declared, all referenced targets valid, zero unresolved `0x0` VAs, and source SHA-256 provenance recorded in the header).
 
 ---
 
@@ -85,19 +85,21 @@ Formal verification uncovered **three concrete, reproducible bugs** on `origin/m
 
 ## Running All Formal Verification Checks
 
-```bash
-# Single command for both formal verification layers (also run automatically by `make test-unit` and GitHub Actions CI):
-make test-verify
+Both formal verification layers run automatically inside the existing `make test-unit` target (and GitHub Actions CI, following `AGENTS.md`). To run each layer directly:
 
-# Or run each layer individually:
-# 1. seL4 capability-confinement unit + live C-source mutation tests (18 tests, pure Python stdlib)
+```bash
+# Run the full host unit + formal verification suite (same entry point as CI):
+make test-unit
+
+# Or run each formal verification layer directly:
+# 1. seL4 capability-confinement unit + live C-source mutation tests (22 tests, pure Python stdlib)
 python3 -m unittest -v tools/cap_verify/test_cap_verify.py
 
 # 2. Full Fogona capability report (exits 0; all 6 theorems A/B/C/D1/D/E pass)
 python3 -m tools.cap_verify --profile full
 
-# 3. Rust formal proof suite (exhaustive proofs + unbounded-depth BFS model checks)
-cargo test --release --manifest-path tests/formal/Cargo.toml
+# 3. Rust formal proof suite (14 exhaustive proofs + unbounded-depth BFS model checks)
+cargo test --release --tests --manifest-path tests/formal/Cargo.toml
 
 # 4. Existing VioletOS source-level confinement & page-rights checks
 python3 tools/test_open_contain.py

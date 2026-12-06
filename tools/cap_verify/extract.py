@@ -1091,6 +1091,8 @@ class FogonaExtractor:
         self.obj_counter: int = 0
         self.tk_attached: Set[int] = set()
         self.current_file: str = ""
+        self._source_override: Optional[str] = None
+        self._attrs_env: Dict[str, str] = {}
 
     def _rel_label(self, path: Path) -> str:
         try:
@@ -1099,6 +1101,8 @@ class FogonaExtractor:
             return path.name
 
     def _src_loc(self, line: int) -> str:
+        if self._source_override:
+            return self._source_override
         return f"{self.current_file}:{line}"
 
     def _next_id(self, prefix: str) -> str:
@@ -1334,7 +1338,7 @@ class FogonaExtractor:
 
         if pa < 0x0F600000:
             tags.add("mmio")
-        if overlaps("FG_PA_FB", 720 * 1600 * 4):
+        if overlaps("FG_PA_FB", 720 * 1600 * 4) or overlaps("FG_PA_FB1", 720 * 1600 * 4):
             tags.add("framebuffer")
         if overlaps("FG_PA_ROOT_KEY", PAGE_SIZE):
             tags.add("root_key")
@@ -2061,6 +2065,12 @@ class FogonaExtractor:
                     locals_task[dm.group(1)] = self._resolve_task_id(dm.group(2), locals_int, locals_task)
             return
 
+        # Track `const seL4_ARM_VMAttributes fb_attrs = ...;` or `seL4_ARM_VMAttributes cache_attrs = ...;`
+        m_attrs = re.match(r"^(?:const\s+)?seL4_ARM_VMAttributes\s+(\w+)\s*=\s*(.+)$", raw, re.S)
+        if m_attrs:
+            self._attrs_env[m_attrs.group(1)] = m_attrs.group(2).strip()
+            return
+
         # Track `seL4_CapRights_t rights = ...;` or `rights = seL4_CanRead;`
         m_r = re.match(r"^(?:seL4_CapRights_t\s+)?(\w+)\s*=\s*(.+)$", raw, re.S)
         if m_r and (
@@ -2305,7 +2315,7 @@ class FogonaExtractor:
             except ExprError:
                 va = 0
             rights = self._eval_rights(args[3], locals_int, locals_rights)
-            attrs_s = args[4].strip()
+            attrs_s = self._resolve_vm_attrs(args[4].strip())
             cached = ("PageCacheable" in attrs_s) or ("Default_VMAttributes" in attrs_s) or ("ram_attrs" in attrs_s) or ("cache_attrs" in attrs_s)
             xn = ("ExecuteNever" in attrs_s) or ("ram_attrs" in attrs_s) or ("cache_attrs" in attrs_s) or ("attrs" in attrs_s)
             if cap is not None:
@@ -2318,7 +2328,15 @@ class FogonaExtractor:
             va = self._eval_int(args[2], locals_int)
             rights = self._eval_rights(args[3], locals_int, locals_rights)
             if cap is not None:
-                self._op_map_page(dst_pid, cap, va, rights, cached=True, executable=False, source=src)
+                self._exec_map_helper_from_source(
+                    "map_shared",
+                    src,
+                    caps=[cap],
+                    tasks=[dst_pid],
+                    ints=[va],
+                    rights_vals=[rights],
+                    param_kinds=("cap", "task", "int", "rights"),
+                )
             return
 
         if fn == "map_lane" and len(args) == 3:
@@ -2326,14 +2344,42 @@ class FogonaExtractor:
             dst_pid = self._resolve_task_id(args[1], locals_int, locals_task)
             va = self._eval_int(args[2], locals_int)
             if cap is not None:
-                self._op_map_page(dst_pid, cap, va, Rights.ALL, cached=True, executable=False, source=src)
+                self._exec_map_helper_from_source(
+                    "map_lane",
+                    src,
+                    caps=[cap],
+                    tasks=[dst_pid],
+                    ints=[va],
+                    param_kinds=("cap", "task", "int"),
+                )
             return
 
-        if fn in ("share_with_open", "share_with_open_attrs"):
+        if fn == "share_with_open_attrs" and len(args) == 3:
+            cap = self._resolve_cap_handle(args[0], locals_int, locals_cap, locals_task)
+            va = self._eval_int(args[1], locals_int)
+            attrs_expr = self._resolve_vm_attrs(args[2].strip())
+            if cap is not None:
+                self._exec_map_helper_from_source(
+                    "share_with_open_attrs",
+                    src,
+                    caps=[cap],
+                    ints=[va],
+                    attrs_vals=[attrs_expr],
+                    param_kinds=("cap", "int", "attrs"),
+                )
+            return
+
+        if fn == "share_with_open" and len(args) == 2:
             cap = self._resolve_cap_handle(args[0], locals_int, locals_cap, locals_task)
             va = self._eval_int(args[1], locals_int)
             if cap is not None:
-                self._op_map_page(self.env["OPEN_RT"], cap, va, Rights.ALL, cached=False, executable=False, source=src)
+                self._exec_map_helper_from_source(
+                    "share_with_open",
+                    src,
+                    caps=[cap],
+                    ints=[va],
+                    param_kinds=("cap", "int"),
+                )
             return
 
         if fn in ("device", "device_rights", "map_device", "map_device_rights"):
@@ -2440,6 +2486,330 @@ class FogonaExtractor:
         if fn == "timekeeper_attach_all":
             self._run_timekeeper_attach_all()
             return
+
+    def _resolve_vm_attrs(self, expr: str) -> str:
+        s = expr.strip()
+        seen: Set[str] = set()
+        while s in self._attrs_env and s not in seen:
+            seen.add(s)
+            s = self._attrs_env[s]
+        return s
+
+    @staticmethod
+    def _parse_param_names(params_str: str) -> List[str]:
+        if not params_str or params_str.strip() == "void":
+            return []
+        names: List[str] = []
+        for raw_p in _split_top_level(params_str, ","):
+            m = re.search(r"([A-Za-z_]\w*)\s*$", raw_p.strip())
+            if not m:
+                raise ExprError(f"Cannot parse C parameter name from {raw_p!r}")
+            names.append(m.group(1))
+        return names
+
+    def _exec_map_helper_from_source(
+        self,
+        func_name: str,
+        call_src: str,
+        *,
+        param_kinds: Sequence[str],
+        caps: Sequence[CapHandle] = (),
+        tasks: Sequence[int] = (),
+        ints: Sequence[int] = (),
+        rights_vals: Sequence[Rights] = (),
+        attrs_vals: Sequence[str] = (),
+    ) -> None:
+        """Symbolically execute a page-mapping helper (map_shared, map_lane,
+        share_with_open, share_with_open_attrs) directly from its parsed C body
+        in supervisor.c instead of assuming its rights/target behavior."""
+        fb = extract_function_body(self.sources_pp["supervisor.c"], func_name)
+        if fb is None:
+            raise ExprError(f"Helper definition {func_name}() not found in supervisor.c")
+        params_str, body, start_line = fb
+        pnames = self._parse_param_names(params_str)
+        if len(pnames) != len(param_kinds):
+            raise ExprError(
+                f"Helper {func_name}() parameter count mismatch: expected {len(param_kinds)}, got {len(pnames)} ({params_str!r})"
+            )
+        li: Dict[str, int] = {}
+        lc: Dict[str, CapHandle] = {}
+        lt: Dict[str, int] = {}
+        lr: Dict[str, Rights] = {}
+        prev_attrs = dict(self._attrs_env)
+        prev_override = self._source_override
+        prev_file = self.current_file
+        ci = ti = ii = ri = ai = 0
+        for pname, kind in zip(pnames, param_kinds):
+            if kind == "cap":
+                lc[pname] = caps[ci]
+                ci += 1
+            elif kind == "task":
+                lt[pname] = tasks[ti]
+                ti += 1
+            elif kind == "int":
+                li[pname] = ints[ii]
+                ii += 1
+            elif kind == "rights":
+                lr[pname] = rights_vals[ri]
+                ri += 1
+            elif kind == "attrs":
+                self._attrs_env[pname] = attrs_vals[ai]
+                ai += 1
+            else:
+                raise ExprError(f"Unknown helper parameter kind: {kind!r}")
+        stmts = parse_c_statements(body, start_line)
+        self.current_file = self._rel_label(self.supervisor_path)
+        self._source_override = call_src
+        try:
+            lrow: Dict[str, DeviceRow] = {}
+            for st in stmts:
+                try:
+                    self._exec_stmt(st, li, lc, lt, lr, lrow)
+                except _ReturnFunc:
+                    break
+        finally:
+            self.current_file = prev_file
+            self._source_override = prev_override
+            self._attrs_env = prev_attrs
+
+    def _parse_for_loop(self, stmt: ForStmt, locals_int: Dict[str, int]) -> Tuple[str, int, int, int]:
+        """Parse `for ([type] var = start; var <|<= end; var += step)` strictly from C AST."""
+        m_init = re.match(r"^(?:(?:unsigned|int|seL4_Word|size_t)\s+)?([A-Za-z_]\w*)\s*=\s*(.+)$", stmt.init.strip())
+        if not m_init:
+            raise ExprError(f"Unsupported loop initializer at {self.current_file}:{stmt.line}: {stmt.init!r}")
+        var = m_init.group(1)
+        start_val = self._eval_int(m_init.group(2), locals_int)
+        m_cond = re.match(rf"^{re.escape(var)}\s*(<|<=)\s*(.+)$", stmt.cond.strip())
+        if not m_cond:
+            raise ExprError(f"Unsupported loop condition at {self.current_file}:{stmt.line}: {stmt.cond!r}")
+        op = m_cond.group(1)
+        bound = self._eval_int(m_cond.group(2), locals_int)
+        end_val = bound + 1 if op == "<=" else bound
+        step_s = stmt.step.strip()
+        m_plus = re.match(rf"^{re.escape(var)}\s*\+=\s*(.+)$", step_s)
+        if m_plus:
+            step_val = self._eval_int(m_plus.group(1), locals_int)
+        elif step_s in (f"{var}++", f"++{var}"):
+            step_val = 1
+        else:
+            raise ExprError(f"Unsupported loop step at {self.current_file}:{stmt.line}: {stmt.step!r}")
+        if step_val <= 0:
+            raise ExprError(f"Non-positive loop step {step_val} at {self.current_file}:{stmt.line}")
+        return var, start_val, end_val, step_val
+
+    def _eval_device_call_spec(
+        self,
+        stmt: Stmt,
+        locals_int: Dict[str, int],
+        locals_rights: Dict[str, Rights],
+    ) -> Optional[Tuple[int, int, int, int, Rights]]:
+        """Evaluate a `device`/`device_rights`/`map_device`/`map_device_rights` statement
+        into `(target_pid, pa, va, size_bytes, rights)`."""
+        if not isinstance(stmt, SimpleStmt):
+            return None
+        call = _parse_call(_unwrap_check(stmt.text))
+        if not call:
+            return None
+        fn, args = call
+        if fn == "device" and len(args) == 4:
+            target = self._eval_int(args[0], locals_int)
+            pa = self._eval_int(args[1], locals_int)
+            va = self._eval_int(args[2], locals_int)
+            bits = self._eval_int(args[3], locals_int)
+            return target, pa, va, 1 << bits, Rights.ALL
+        if fn == "device_rights" and len(args) == 5:
+            target = self._eval_int(args[0], locals_int)
+            pa = self._eval_int(args[1], locals_int)
+            va = self._eval_int(args[2], locals_int)
+            bits = self._eval_int(args[3], locals_int)
+            rights = self._eval_rights(args[4], locals_int, locals_rights)
+            return target, pa, va, 1 << bits, rights
+        if fn == "map_device" and len(args) == 3:
+            target = next((pid for pid, n in self.id_to_name.items() if n == self.mapping_target), 0)
+            pa = self._eval_int(args[0], locals_int)
+            va = self._eval_int(args[1], locals_int)
+            bits = self._eval_int(args[2], locals_int)
+            return target, pa, va, 1 << bits, Rights.ALL
+        if fn == "map_device_rights" and len(args) == 4:
+            target = next((pid for pid, n in self.id_to_name.items() if n == self.mapping_target), 0)
+            pa = self._eval_int(args[0], locals_int)
+            va = self._eval_int(args[1], locals_int)
+            bits = self._eval_int(args[2], locals_int)
+            rights = self._eval_rights(args[3], locals_int, locals_rights)
+            return target, pa, va, 1 << bits, rights
+        return None
+
+    def _exec_coalesced_device_for(
+        self,
+        for_stmt: ForStmt,
+        li: Dict[str, int],
+        lc: Dict[str, CapHandle],
+        lt: Dict[str, int],
+        lr: Dict[str, Rights],
+        lrow: Dict[str, DeviceRow],
+        *,
+        label_prefix: str,
+        extra_tags: Sequence[str] = (),
+        coalesce_uniform_extra: bool = False,
+    ) -> None:
+        """Evaluate a contiguous physical-mapping `for` loop strictly from its parsed
+        loop bounds and inner device-mapping expression, coalescing contiguous identical
+        segments while faithfully executing every extra/conditional statement."""
+        var, start_val, end_val, step_val = self._parse_for_loop(for_stmt, li)
+        if end_val <= start_val:
+            return
+        count = (end_val - start_val + step_val - 1) // step_val
+        if count > 4096:
+            raise ExprError(
+                f"Device mapping loop at {self.current_file}:{for_stmt.line} exceeds 4096 iterations ({count})"
+            )
+
+        body_stmts = for_stmt.body.stmts if isinstance(for_stmt.body, BlockStmt) else [for_stmt.body]
+        if not body_stmts:
+            return
+
+        # Probe iteration 0 to verify body_stmts[0] is a recognized device-mapping call.
+        probe_li = dict(li)
+        probe_li[var] = start_val
+        first_spec = self._eval_device_call_spec(body_stmts[0], probe_li, lr)
+        if first_spec is None:
+            # Unknown/mutated loop body: execute every iteration directly (never drop/hardcode).
+            val = start_val
+            while val < end_val:
+                iter_li = dict(li)
+                iter_li[var] = val
+                self._exec_stmt(for_stmt.body, iter_li, lc, lt, lr, lrow)
+                val += step_val
+            return
+
+        extra_stmts = body_stmts[1:]
+        src = f"{self.current_file}:{for_stmt.line}"
+
+        # Fast uniform coalescing (for loops like FG_PA_FB, FG_PA_FB1, FG_PA_APPS where
+        # every iteration executes the same device() + unconditional remap/share body).
+        if coalesce_uniform_extra and extra_stmts and not any(isinstance(s, IfStmt) for s in extra_stmts):
+            target0, first_pa, first_va, size0, rights0 = first_spec
+            total_size = size0
+            contiguous = True
+            val = start_val + step_val
+            while val < end_val:
+                iter_li = dict(li)
+                iter_li[var] = val
+                spec = self._eval_device_call_spec(body_stmts[0], iter_li, lr)
+                if spec is None:
+                    raise ExprError(f"Inconsistent device call inside loop at {src}")
+                t_i, pa_i, va_i, sz_i, r_i = spec
+                if (
+                    t_i != target0
+                    or r_i != rights0
+                    or pa_i != first_pa + total_size
+                    or va_i != first_va + total_size
+                ):
+                    contiguous = False
+                    break
+                total_size += sz_i
+                val += step_val
+            if contiguous:
+                oid = self._get_or_create_pa_object(
+                    first_pa,
+                    total_size,
+                    kind=ObjectKind.FRAME,
+                    name=f"{label_prefix} [{first_pa:#x}..{first_pa + total_size - 1:#x}]",
+                    owner=self.id_to_name.get(target0),
+                    source=src,
+                    extra_tags=extra_tags,
+                )
+                handle = CapHandle(oid, Rights.ALL)
+                self.window_first = handle
+                self._op_map_page(target0, handle, first_va, rights0, cached=False, executable=False, source=src)
+                for extra in extra_stmts:
+                    self._exec_stmt(extra, probe_li, lc, lt, lr, lrow)
+                return
+
+        # General per-iteration evaluation with contiguous run coalescing and exact
+        # execution of any conditional/extra statements (e.g., FG_PA_GPU_HANDOFF).
+        handoff_pa = self.env.get("FG_PA_GPU_HANDOFF")
+        run: Optional[List[object]] = None  # [target, start_pa, start_va, total_size, rights]
+
+        def flush_run() -> None:
+            nonlocal run
+            if run is None:
+                return
+            r_target, r_pa, r_va, r_size, r_rights = (
+                int(run[0]),
+                int(run[1]),
+                int(run[2]),
+                int(run[3]),
+                run[4],
+            )
+            assert isinstance(r_rights, Rights)
+            oid = self._get_or_create_pa_object(
+                r_pa,
+                r_size,
+                kind=ObjectKind.FRAME,
+                name=f"{label_prefix} [{r_pa:#x}..{r_pa + r_size - 1:#x}]",
+                owner=self.id_to_name.get(r_target),
+                source=src,
+                extra_tags=extra_tags,
+            )
+            handle = CapHandle(oid, Rights.ALL)
+            self.window_first = handle
+            self._op_map_page(r_target, handle, r_va, r_rights, cached=False, executable=False, source=src)
+            run = None
+
+        val = start_val
+        while val < end_val:
+            iter_li = dict(li)
+            iter_li[var] = val
+            spec = self._eval_device_call_spec(body_stmts[0], iter_li, lr)
+            if spec is None:
+                raise ExprError(f"Failed to evaluate device call inside loop at {src}")
+            t_i, pa_i, va_i, sz_i, r_i = spec
+            has_side_effect = False
+            for s in extra_stmts:
+                if isinstance(s, IfStmt) and s.else_branch is None:
+                    if self._eval_cond(s.cond, iter_li, lt):
+                        has_side_effect = True
+                        break
+                else:
+                    has_side_effect = True
+                    break
+            if not has_side_effect:
+                if (
+                    run is not None
+                    and int(run[0]) == t_i
+                    and run[4] == r_i
+                    and int(run[1]) + int(run[3]) == pa_i
+                    and int(run[2]) + int(run[3]) == va_i
+                ):
+                    run[3] = int(run[3]) + sz_i
+                else:
+                    flush_run()
+                    run = [t_i, pa_i, va_i, sz_i, r_i]
+            else:
+                flush_run()
+                tags_i = list(extra_tags)
+                obj_name = f"{label_prefix} [{pa_i:#x}..{pa_i + sz_i - 1:#x}]"
+                if handoff_pa is not None and pa_i == handoff_pa and sz_i == PAGE_SIZE:
+                    obj_name = "FG_PA_GPU_HANDOFF"
+                    if "gpu_handoff" not in tags_i:
+                        tags_i.append("gpu_handoff")
+                oid = self._get_or_create_pa_object(
+                    pa_i,
+                    sz_i,
+                    kind=ObjectKind.FRAME,
+                    name=obj_name,
+                    owner=self.id_to_name.get(t_i),
+                    source=src,
+                    extra_tags=tags_i,
+                )
+                handle = CapHandle(oid, Rights.ALL)
+                self.window_first = handle
+                self._op_map_page(t_i, handle, va_i, r_i, cached=False, executable=False, source=src)
+                for s in extra_stmts:
+                    self._exec_stmt(s, iter_li, lc, lt, lr, lrow)
+            val += step_val
+        flush_run()
 
     def _handle_device_call(
         self,
@@ -2705,27 +3075,20 @@ class FogonaExtractor:
                             )
                         )
                     continue
-                if isinstance(st, ForStmt) and "0x06000000" in st.cond:
-                    # Coalesce 6 x 16 MiB /apps initfs into one 96 MiB RO region (preserving exact rights from statement!)
-                    pa = self.env["FG_PA_APPS"]
-                    oid = self._get_or_create_pa_object(
-                        pa,
-                        0x06000000,
-                        kind=ObjectKind.FRAME,
-                        name="FG_PA_APPS (/apps initfs, 96 MiB)",
-                        owner="OPEN_RT",
-                        source=f"{self.current_file}:{st.line}",
+                if isinstance(st, ForStmt) and "FG_PA_APPS" in str(st.body):
+                    li_apps = dict(li)
+                    li_apps["window_bits"] = 12
+                    self._exec_coalesced_device_for(
+                        st,
+                        li_apps,
+                        lc,
+                        lt,
+                        lr,
+                        lrow,
+                        label_prefix="FG_PA_APPS (/apps initfs)",
                         extra_tags=("apps_initfs",),
+                        coalesce_uniform_extra=True,
                     )
-                    # Parse actual rights from inner seL4_ARM_Page_Map or map_device_rights
-                    rights = Rights.READ
-                    m_r = re.search(r"seL4_ARM_Page_Map\s*\([^,]+,[^,]+,[^,]+,\s*([^,]+),", str(st.body))
-                    if m_r:
-                        try:
-                            rights = self._eval_rights(m_r.group(1), li, lr)
-                        except ExprError:
-                            pass
-                    self._op_map_page(self.env["OPEN_RT"], CapHandle(oid, Rights.ALL), 0x10000000, rights, cached=True, executable=False, source=f"{self.current_file}:{st.line}")
                     continue
                 ctx = ""
                 if isinstance(st, ForStmt) and "17" in st.cond:
@@ -2749,35 +3112,24 @@ class FogonaExtractor:
             lr: Dict[str, Rights] = {}
             lrow: Dict[str, DeviceRow] = {}
             for st in stmts:
-                # Specialize the 64 KiB framebuffer remainder loop so we emit one contiguous 720*1600*4-64K region
-                # while STILL executing any extra/mutated seL4_ARM_Page_Map calls inside the loop body!
-                if isinstance(st, ForStmt) and "720u * 1600u * 4u" in st.cond:
-                    total_fb = ((720 * 1600 * 4 + 65535) // 65536) * 65536
-                    rem_size = total_fb - 65536
-                    fb_rem_pa = self.env["FG_PA_FB"] + 65536
-                    oid = self._get_or_create_pa_object(
-                        fb_rem_pa,
-                        rem_size,
-                        kind=ObjectKind.FRAME,
-                        name="FG_PA_FB remainder (scanout framebuffer)",
-                        owner="DISPLAY",
-                        source=f"{self.current_file}:{st.line}",
+                # Derive framebuffer loops (FG_PA_FB remainder and FG_PA_FB1 second scanout buffer)
+                # directly from their parsed loop bounds and device() mapping calls while
+                # executing inner copy/map statements (so mutations and leaks are always caught).
+                if isinstance(st, ForStmt) and ("FG_PA_FB" in str(st.body)):
+                    fb_label = "FG_PA_FB1 (scanout framebuffer 1)" if "FG_PA_FB1" in str(st.body) else "FG_PA_FB remainder (scanout framebuffer)"
+                    self._exec_coalesced_device_for(
+                        st,
+                        li,
+                        lc,
+                        lt,
+                        lr,
+                        lrow,
+                        label_prefix=fb_label,
                         extra_tags=("framebuffer",),
+                        coalesce_uniform_extra=True,
                     )
-                    handle = CapHandle(oid, Rights.ALL)
-                    self.window_first = handle
-                    # Map in bootstrap (line `device(0, FG_PA_FB + off, ...)`)
-                    self._op_map_page(0, handle, self.env["FG_VA_FB_TOP"] + 65536, Rights.ALL, cached=False, executable=False, source=f"{self.current_file}:{st.line}")
-                    # Execute inner statements (copies & maps to disp->pd, plus any mutated target!)
-                    li_fb = dict(li)
-                    li_fb["off"] = 65536
-                    if isinstance(st.body, BlockStmt):
-                        for inner in st.body.stmts:
-                            if isinstance(inner, SimpleStmt) and inner.text.strip().startswith("device("):
-                                continue
-                            self._exec_stmt(inner, li_fb, lc, lt, lr, lrow)
                     continue
-                # Specialize GPU DRAM loops cleanly
+                # Derive GPU DRAM & pool ranges strictly from parsed loop bounds and mapping calls
                 if isinstance(st, IfStmt) and "GPU" in st.cond and self.config.gpu:
                     self._exec_gpu_dram_if(st, li, lc, lt, lr, lrow)
                     continue
@@ -2798,7 +3150,7 @@ class FogonaExtractor:
         lr: Dict[str, Rights],
         lrow: Dict[str, DeviceRow],
     ) -> None:
-        if self.env.get("GPU", -1) not in self.present_procs:
+        if not self._eval_cond(stmt.cond, li, lt):
             if stmt.else_branch is not None:
                 self._exec_stmt(stmt.else_branch, li, lc, lt, lr, lrow)
             return
@@ -2806,44 +3158,18 @@ class FogonaExtractor:
         if not isinstance(body, BlockStmt):
             self._exec_stmt(body, li, lc, lt, lr, lrow)
             return
-        gpu_pid = self.env["GPU"]
-        gpu_va = self.env["GPU_DRAM_VA"]
-        handoff_pa = self.env["FG_PA_GPU_HANDOFF"]
         for inner in body.stmts:
-            if isinstance(inner, ForStmt) and "0x40000" in inner.cond:
-                # 0xf1000000..0xf103efff (252 KiB) GPU-only + 0xf103f000 (4 KiB handoff, RO in bootstrap)
-                lo_size = handoff_pa - 0xF1000000
-                if lo_size > 0:
-                    oid_lo = self._get_or_create_pa_object(
-                        0xF1000000, lo_size, kind=ObjectKind.FRAME, name="GPU DRAM ring/ctrl [0xf1000000..0xf103efff]",
-                        owner="GPU", source=f"{self.current_file}:{inner.line}", extra_tags=("gpu_dram",),
-                    )
-                    self._op_map_page(gpu_pid, CapHandle(oid_lo, Rights.ALL), gpu_va, Rights.ALL, cached=False, executable=False, source=f"{self.current_file}:{inner.line}")
-                oid_ho = self._get_or_create_pa_object(
-                    handoff_pa, PAGE_SIZE, kind=ObjectKind.FRAME, name="FG_PA_GPU_HANDOFF",
-                    owner="GPU", source=f"{self.current_file}:{inner.line}", extra_tags=("gpu_dram", "gpu_handoff"),
+            if isinstance(inner, ForStmt):
+                self._exec_coalesced_device_for(
+                    inner,
+                    li,
+                    lc,
+                    lt,
+                    lr,
+                    lrow,
+                    label_prefix="GPU DRAM",
+                    extra_tags=("gpu_dram",),
                 )
-                ho_handle = CapHandle(oid_ho, Rights.ALL)
-                self._op_map_page(gpu_pid, ho_handle, gpu_va + lo_size, Rights.ALL, cached=False, executable=False, source=f"{self.current_file}:{inner.line}")
-                self._op_map_page(0, ho_handle, self.env["FG_VA_GPU_HANDOFF"], Rights.READ, cached=False, executable=False, source=f"{self.current_file}:{inner.line}")
-            elif isinstance(inner, ForStmt) and "0x200000u" in inner.cond and "0x40000" in inner.init:
-                oid = self._get_or_create_pa_object(
-                    0xF1040000, 0x1C0000, kind=ObjectKind.FRAME, name="GPU DRAM [0xf1040000..0xf11fffff]",
-                    owner="GPU", source=f"{self.current_file}:{inner.line}", extra_tags=("gpu_dram",),
-                )
-                self._op_map_page(gpu_pid, CapHandle(oid, Rights.ALL), gpu_va + 0x40000, Rights.ALL, cached=False, executable=False, source=f"{self.current_file}:{inner.line}")
-            elif isinstance(inner, ForStmt) and "0x1000000u" in inner.cond:
-                oid = self._get_or_create_pa_object(
-                    0xF1200000, 0xE00000, kind=ObjectKind.FRAME, name="GPU DRAM [0xf1200000..0xf1ffffff]",
-                    owner="GPU", source=f"{self.current_file}:{inner.line}", extra_tags=("gpu_dram",),
-                )
-                self._op_map_page(gpu_pid, CapHandle(oid, Rights.ALL), gpu_va + 0x200000, Rights.ALL, cached=False, executable=False, source=f"{self.current_file}:{inner.line}")
-            elif isinstance(inner, ForStmt) and "0x3000000u" in inner.cond:
-                oid = self._get_or_create_pa_object(
-                    0xF2C00000, 0x1400000, kind=ObjectKind.FRAME, name="GPU DRAM pool [0xf2c00000..0xf3ffffff]",
-                    owner="GPU", source=f"{self.current_file}:{inner.line}", extra_tags=("gpu_dram",),
-                )
-                self._op_map_page(gpu_pid, CapHandle(oid, Rights.ALL), gpu_va + 0x1C00000, Rights.ALL, cached=False, executable=False, source=f"{self.current_file}:{inner.line}")
             else:
                 self._exec_stmt(inner, li, lc, lt, lr, lrow)
 

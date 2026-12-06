@@ -568,16 +568,27 @@ def _check_theorem_a_exclusive_mmio(graph: CapGraph, closure: AuthorityClosure) 
 
 
 def _check_theorem_b_scanout_integrity(graph: CapGraph, closure: AuthorityClosure) -> TheoremResult:
-    """Theorem B: Only DISPLAY (and SUPERVISOR) has Write authority to FG_PA_FB;
+    """Theorem B: Only DISPLAY (and SUPERVISOR) has Write authority to FG_PA_FB / FG_PA_FB1;
     OPEN_RT and OPEN_APP have zero direct or transitive Write (or Read) authority."""
     violations: List[Violation] = []
     fb_pa = graph.constants.get("FG_PA_FB", 0x5C000000)
+    fb1_pa = graph.constants.get("FG_PA_FB1")
     fb_size = ((720 * 1600 * 4 + 65535) // 65536) * 65536
-    fb_objs = [o for o in graph.objects.values() if "framebuffer" in o.tags or o.overlaps_pa(fb_pa, fb_size)]
+    fb_objs = [
+        o
+        for o in graph.objects.values()
+        if "framebuffer" in o.tags
+        or o.overlaps_pa(fb_pa, fb_size)
+        or (fb1_pa is not None and o.overlaps_pa(fb1_pa, fb_size))
+    ]
 
-    if not fb_objs:
+    if not any(o.overlaps_pa(fb_pa, fb_size) for o in fb_objs):
         violations.append(
             Violation(summary=f"No framebuffer objects extracted covering FG_PA_FB ({fb_pa:#x}) — check extractor!")
+        )
+    if fb1_pa is not None and not any(o.overlaps_pa(fb1_pa, fb_size) for o in fb_objs):
+        violations.append(
+            Violation(summary=f"No framebuffer objects extracted covering FG_PA_FB1 ({fb1_pa:#x}) — check extractor!")
         )
 
     allowed_writers = {"DISPLAY", "SUPERVISOR"}
