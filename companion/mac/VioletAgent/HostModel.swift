@@ -1,6 +1,8 @@
 // The Mac identity, pairing room and shared services live for the lifetime of the app.
 // Session callbacks always belong to the AgentModel created for that public key.
+import AppKit
 import CryptoKit
+import Combine
 import Foundation
 import SwiftUI
 
@@ -11,6 +13,13 @@ final class HostModel: ObservableObject {
     @Published private(set) var showingCode: String?
     @Published private(set) var relayUp = false
     @Published private(set) var issue: String?
+    @Published private(set) var localModels: [LocalModelEntry] = []
+    @Published private(set) var modelActionMessage: String?
+    @Published private(set) var importingInkling = false
+    @Published private(set) var hostDownloadingVoiceModels = false
+    @Published private(set) var hostLocomoInstalling = false
+    var localModelsSummary: LocalModelsSummary { LocalModelsSummary(entries: localModels) }
+    private var emulatorShieldCancellable: AnyCancellable?
 
     let support: URL
     let repo: URL
@@ -67,6 +76,199 @@ final class HostModel: ObservableObject {
                                      log: { [weak self] in self?.log($0) })
             }
         }
+        appModel.onStateChange = { [weak self] in
+            guard let self else { return }
+            self.tenants.values.forEach { $0.refreshLocalModels() }
+            self.refreshLocalModels()
+        }
+        emulatorShieldCancellable = Shield.shared.ui.$snap.dropFirst().sink { [weak self] _ in
+            self?.refreshLocalModels()
+        }
+        refreshLocalModels()
+    }
+
+    func refreshLocalModels() {
+        var inventories: [[LocalModelEntry]] = saved.phones.compactMap { tenants[$0.key]?.localModels }
+        let emuShield = Shield.shared.ui.snap
+        if inventories.isEmpty {
+            let probe = InklingAssetProbe.inspect()
+            let inklingSnap = NanoServer.liveSnapshot(probe: probe)
+            let voiceEnv = VoiceAgent.environment(repo: repo)
+            let downloaded = voiceEnv.map {
+                FileManager.default.fileExists(atPath: $0.appendingPathComponent(".violet-voice-models-ready").path)
+            } ?? false
+            let appBackendSnap: AppModelBackendSnapshot
+            switch appModel.backend {
+            case .chat(let port): appBackendSnap = .localChat(port: port)
+            case .codex: appBackendSnap = .codex
+            case nil: appBackendSnap = .none
+            }
+            let locomoInstalled = FileManager.default.fileExists(atPath: support.appendingPathComponent("locomo-plugin").path)
+            let (locomoQueued, locomoStation) = MainActor.assumeIsolated {
+                (LocomoPlugin.generationQueue.queued, LocomoPlugin.activeStation)
+            }
+            let input = LocalModelsInput(
+                voiceBackendIsBro: false,
+                inkling: inklingSnap,
+                speech: VoiceSpeechRuntimeSnapshot(
+                    environmentInstalled: voiceEnv != nil,
+                    modelsDownloaded: downloaded,
+                    downloading: hostDownloadingVoiceModels,
+                    downloadTitle: hostDownloadingVoiceModels ? "Downloading voice models…" : nil,
+                    speechEnabled: !CommandLine.arguments.contains("--no-speech") && !CommandLine.arguments.contains("--no-inference"),
+                    modelSetupEnabled: !CommandLine.arguments.contains("--no-speech"),
+                    daemonRunning: VoiceAgent.speechDaemonRunning
+                ),
+                bro: BroRuntimeSnapshot(
+                    selected: false,
+                    hasPairToken: BroAgent.hasPairToken(),
+                    endpoint: BroAgent.defaultEndpointString()
+                ),
+                builder: LocalBuilderRuntimeSnapshot(
+                    port: inklingSnap.port,
+                    modelID: inklingSnap.configuredModelID,
+                    nanoReady: inklingSnap.ready,
+                    nanoUnavailable: !inklingSnap.ready && (!inklingSnap.checkpointInstalled || !inklingSnap.runtimeInstalled)
+                ),
+                appModel: AppModelRuntimeSnapshot(
+                    enabled: appModel.enabled,
+                    backend: appBackendSnap,
+                    activeApp: appModel.activeApp,
+                    queuedCount: appModel.queuedCount,
+                    modelLabel: appModel.activeModelLabel
+                ),
+                shield: ShieldTelemetrySnapshot(
+                    modelState: emuShield.modelState,
+                    computeUnits: emuShield.computeUnits,
+                    linkUp: emuShield.linkUp,
+                    windowsScored: emuShield.windowsScored,
+                    lastLatencyMs: emuShield.lastLatencyMs,
+                    shieldsSent: emuShield.shieldsSent
+                ),
+                locomo: LocomoRuntimeProbe.inspect(
+                    appInstalled: locomoInstalled,
+                    appRunning: LocomoPlugin.isAppRunning,
+                    installing: hostLocomoInstalling,
+                    generating: locomoStation != nil,
+                    queuedJobs: locomoQueued,
+                    activeStation: locomoStation
+                )
+            )
+            inventories.append(LocalModelInventory.build(input))
+        } else if emuShield.modelState != "off" {
+            let emuInput = LocalModelsInput(
+                shield: ShieldTelemetrySnapshot(
+                    modelState: emuShield.modelState,
+                    computeUnits: emuShield.computeUnits,
+                    linkUp: emuShield.linkUp,
+                    windowsScored: emuShield.windowsScored,
+                    lastLatencyMs: emuShield.lastLatencyMs,
+                    shieldsSent: emuShield.shieldsSent
+                )
+            )
+            let shieldOnly = LocalModelInventory.build(emuInput).filter { $0.id == "violet-shield" }
+            inventories.append(shieldOnly)
+        }
+        let merged = LocalModelInventory.mergeHost(inventories)
+        if merged != localModels {
+            localModels = merged
+        }
+    }
+
+    func syncActionFeedback(from tenant: AgentModel) {
+        importingInkling = tenant.importingInkling
+        modelActionMessage = tenant.modelActionMessage
+    }
+
+    func performLocalModelAction(_ action: LocalModelAction) {
+        if let tenant = saved.phones.first.flatMap({ tenants[$0.key] }) ?? tenants.values.first {
+            tenant.performLocalModelAction(action)
+            syncActionFeedback(from: tenant)
+            return
+        }
+        switch action {
+        case .installVoiceModels:
+            guard !hostDownloadingVoiceModels else { return }
+            hostDownloadingVoiceModels = true
+            modelActionMessage = "Downloading voice models…"
+            refreshLocalModels()
+            let script = repo.appendingPathComponent("companion/mac/voice/setup.sh")
+            let output = support.appendingPathComponent("model-setup.log")
+            Task { @MainActor in
+                defer {
+                    hostDownloadingVoiceModels = false
+                    refreshLocalModels()
+                }
+                let ok = await AgentSetupTool.run("/bin/bash", [script.path], log: output)
+                modelActionMessage = ok ? "Voice models installed." : "Voice model setup failed. See model-setup.log."
+            }
+        case .startVoiceModels:
+            modelActionMessage = "Pair a phone to start the local voice server."
+            refreshLocalModels()
+        case .installLocomo:
+            guard !hostLocomoInstalling else { return }
+            hostLocomoInstalling = true
+            modelActionMessage = "Downloading and verifying Locomo Music…"
+            refreshLocalModels()
+            let reg = support.appendingPathComponent("locomo-plugin")
+            Task { @MainActor in
+                defer {
+                    hostLocomoInstalling = false
+                    refreshLocalModels()
+                }
+                do {
+                    let app = try await LocomoSetup.installApp()
+                    if LocomoPlugin.encoder == nil {
+                        modelActionMessage = "Installing ffmpeg for phone playback…"
+                        try await LocomoSetup.installEncoder()
+                    }
+                    modelActionMessage = "Preparing Locomo’s music models…"
+                    try await LocomoSetup.prepareModels(app) { self.modelActionMessage = $0 }
+                    try Data().write(to: reg, options: .atomic)
+                    locomoChanged(app)
+                    modelActionMessage = "Locomo Music models ready."
+                } catch {
+                    modelActionMessage = error.localizedDescription
+                }
+            }
+        case .importInkling:
+            guard !importingInkling else { return }
+            let panel = NSOpenPanel()
+            panel.title = "Import Inkling 2 Mini"
+            panel.message = "Choose an Inkling folder (containing checkpoint/, nanoattention-0.3.4/, or draft/) or any individual component folder."
+            panel.prompt = "Import"
+            panel.canChooseFiles = false
+            panel.canChooseDirectories = true
+            panel.allowsMultipleSelection = false
+            guard panel.runModal() == .OK, let source = panel.url else { return }
+            importingInkling = true
+            modelActionMessage = "Importing Inkling assets from \(source.lastPathComponent)…"
+            Task { @MainActor in
+                let result: Result<InklingAssetInstaller.ImportResult, Error> = await Task.detached(priority: .utility) {
+                    do { return .success(try InklingAssetInstaller.install(from: source)) }
+                    catch { return .failure(error) }
+                }.value
+                importingInkling = false
+                switch result {
+                case .success(let outcome): modelActionMessage = outcome.summary
+                case .failure(let error): modelActionMessage = error.localizedDescription
+                }
+                refreshLocalModels()
+            }
+        case .openInklingFolder:
+            let dir = InklingAssetProbe.assetsDirectory()
+            do {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
+                                                        attributes: [.posixPermissions: 0o700])
+                NSWorkspace.shared.open(dir)
+                modelActionMessage = "Place checkpoint/ and nanoattention-0.3.4/ in \(dir.path)."
+            } catch {
+                modelActionMessage = "Could not open Inkling folder: \(error.localizedDescription)"
+            }
+        case .retryInkling:
+            refreshLocalModels()
+            modelActionMessage = "Pair a phone to start Inkling 2 Mini."
+        }
     }
 
     func start() {
@@ -100,7 +302,9 @@ final class HostModel: ObservableObject {
         if args.contains("--show-code") { showCode() }
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             self?.tenants.values.forEach { $0.tick() }
+            self?.refreshLocalModels()
         }
+        refreshLocalModels()
     }
 
     func stop() {
@@ -129,6 +333,7 @@ final class HostModel: ObservableObject {
             tenants[p.key] = tenant
             configureCommands(for: tenant)
             tenant.connect(localPort: localPort)
+            refreshLocalModels()
         } catch {
             issue = "Couldn’t open the profile for \(p.displayName). \(error.localizedDescription)"
         }
@@ -161,6 +366,7 @@ final class HostModel: ObservableObject {
         // Give a locally requested encrypted unpair a chance to leave via HTTP polling.
         tenant.detach()
         configureAppModel(nil, for: key, label: "", login: nil)
+        refreshLocalModels()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { tenant.close() }
     }
 

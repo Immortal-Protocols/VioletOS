@@ -295,6 +295,9 @@ ifeq ($(shell uname -s),Darwin)
 	@mkdir -p build/tests/companion-app-model
 	swiftc $(addprefix companion/mac/VioletAgent/,AppModel.swift AppModelCodex.swift Codex.swift CodexLogin.swift) $(addprefix companion/mac/Tests/,AppModelHost.swift AppModelCodexHost.swift) -o build/tests/companion-app-model/host
 	build/tests/companion-app-model/host
+	@mkdir -p build/tests/companion-local-models
+	swiftc companion/mac/VioletAgent/LocalModelsStatus.swift companion/mac/Tests/LocalModelsStatusHost.swift -o build/tests/companion-local-models/host
+	build/tests/companion-local-models/host
 endif
 	python3 companion/mac/scripts/test_share.py
 	python3 companion/mac/scripts/test_companion_accounts.py

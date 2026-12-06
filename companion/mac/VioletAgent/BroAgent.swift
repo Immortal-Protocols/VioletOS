@@ -18,6 +18,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
     var onBuildUpdate: (Int, String) -> Void = { _, _ in }
     var onBuildCancel: (Int) -> Void = { _ in }
     var onFailed: (String) -> Void = { _ in }
+    var onStateChange: () -> Void = {}
     private(set) var ready = false
 
     private var session: URLSession?
@@ -83,17 +84,43 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
     private var suppressDownlinkUntilNextTurn = false
     private var suppressedSilentChunks = 0
 
-    private let endpointURL: URL = {
-        let raw = ProcessInfo.processInfo.environment["BRO_VOICE_URL"] ?? "wss://127.0.0.1:9443/violet/voice"
-        return URL(string: raw) ?? URL(string: "wss://127.0.0.1:9443/violet/voice")!
-    }()
+    static func defaultEndpointString() -> String {
+        ProcessInfo.processInfo.environment["BRO_VOICE_URL"] ?? "wss://127.0.0.1:9443/violet/voice"
+    }
 
-    private let tokenPath: URL = {
+    static func defaultTokenPath() -> URL {
         if let env = ProcessInfo.processInfo.environment["BRO_PAIR_TOKEN_PATH"] {
             return URL(fileURLWithPath: env)
         }
         return URL(fileURLWithPath: NSHomeDirectory() + "/.config/pixel-voice/pair-token")
+    }
+
+    static func hasPairToken() -> Bool {
+        FileManager.default.isReadableFile(atPath: defaultTokenPath().path)
+    }
+
+    private let endpointURL: URL = {
+        let raw = BroAgent.defaultEndpointString()
+        return URL(string: raw) ?? URL(string: "wss://127.0.0.1:9443/violet/voice")!
     }()
+
+    private let tokenPath: URL = BroAgent.defaultTokenPath()
+
+    func telemetrySnapshot(selected: Bool, activity: String, error: String? = nil) -> BroRuntimeSnapshot {
+        BroRuntimeSnapshot(
+            selected: selected,
+            hasPairToken: FileManager.default.isReadableFile(atPath: tokenPath.path),
+            endpoint: endpointURL.absoluteString,
+            connecting: connecting,
+            connected: wsReady,
+            ready: ready,
+            muted: isMuted,
+            speaking: speaking,
+            modelLabel: lastModelLabel,
+            activity: activity,
+            error: error
+        )
+    }
 
     func start() -> Bool {
         stopped = false
@@ -109,6 +136,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         onBus(["kind": "ready", "seconds": "0", "backend": "bro", "model": note,
                "stateLabel": "Bro is in standby — tap Moto orb to talk"])
         onBus(["kind": "status", "state": "listening"])
+        onStateChange()
     }
 
     private func readPairToken() -> String? {
@@ -126,6 +154,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
 
         connecting = true
         startedAt = Date()
+        onStateChange()
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 15
         let s = URLSession(configuration: cfg, delegate: self, delegateQueue: .main)
@@ -164,6 +193,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         resetDownlinkDSP()
         suppressDownlinkUntilNextTurn = false
         suppressedSilentChunks = 0
+        onStateChange()
     }
 
     private func startHeartbeat() {
@@ -460,6 +490,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         if speaking {
             speaking = false
             emitStatus("listening")
+            onStateChange()
             // Defer both final bubble flush and speaker release by 650 ms so a brief
             // dramatic breath between sentences never splits one reply into two turns,
             // while releasing /dev/violet/audio promptly once Bro actually stops speaking.
@@ -507,6 +538,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
             speakerReleaseWork = nil
             speaking = true
             onBus(["kind": "assistant_audio_start"])
+            onStateChange()
         }
 
         downlinkBuffer.append(boostDownlinkPCM(pcm24k))
@@ -549,6 +581,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
             lastModelLabel = modelLabel
             onBus(["kind": "ready", "seconds": elapsed, "backend": "bro", "model": modelLabel])
             onBus(["kind": "status", "state": "listening"])
+            onStateChange()
             if isMuted {
                 sendJSON(["type": "session.input_audio.mute"])
                 onBus(["kind": "ready", "seconds": elapsed, "backend": "bro", "model": "Muted",
@@ -723,6 +756,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
                 }
                 onBus(["kind": "ready", "seconds": "0", "backend": "bro", "model": "Muted",
                        "stateLabel": "Bro is muted — tap Moto orb to unmute"])
+                onStateChange()
             }
         } else {
             let wasMuted = isMuted
@@ -735,6 +769,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
                 }
                 onBus(["kind": "ready", "seconds": "0", "backend": "bro", "model": lastModelLabel,
                        "stateLabel": "Bro is listening (\(lastModelLabel))"])
+                onStateChange()
             }
         }
     }
@@ -753,6 +788,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         guard !stopped else { return }
         suppressDownlinkUntilNextTurn = false
         suppressedSilentChunks = 0
+        onStateChange()
         if wsReady {
             sendJSON(["type": "violet.text", "text": t])
         } else {
@@ -779,6 +815,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         flushAssistantTurnIfNeeded(interrupted: true)
         onControl(["type": "stop"])
         emitStatus("listening")
+        onStateChange()
     }
 
     func rename(_ name: String) {
