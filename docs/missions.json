@@ -2,86 +2,86 @@
   "schema_version": "1.0.0",
   "repo": "Immortal-Protocols/VioletOS",
   "count": 6,
-  "generated_at": "2026-12-06T06:34:34Z",
+  "generated_at": "2026-12-06T08:31:48Z",
   "missions": [
     {
       "number": 183,
-      "title": "Audit VMF1 & VBDL1 App Sandbox",
+      "title": "App Sandbox",
       "state": "open",
       "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/183",
-      "updated_at": "2026-12-06T06:28:08Z",
+      "updated_at": "2026-12-06T08:31:37Z",
       "labels": [
         "mission",
         "mission:security",
         "tier:medium"
       ],
-      "body": "## Summary\nVerify manifest trailers and bundles cannot escalate capabilities\n\n## Goal\nAudit the installed-app packaging and manifest loading pipeline across `runtime/open/appstore.rs`, `runtime/open/bundle.rs`, `runtime/open/manifest.rs`, and `apps/open/store/src/github.rs`. Verify that crafted `VMF1` manifest trailers, `VBDL1` read-only bundles, reserved package IDs, or forged `/apps/<name>/libexec` paths cannot trick the runtime into assigning `Origin::Image` privileges or granting restricted capabilities.\n\n## Acceptance Criteria\n- [ ] Test boundary conditions in `VMF1` trailer parsing (truncated length, overlapping ELF segments, `u16::MAX` payload, trailing garbage, non-UTF8)\n- [ ] Verify `Origin::Installed` profiles strip or reject image-only directives (such as dot-prefixed `tmp:` entries and privileged capabilities)\n- [ ] Verify `VBDL1` bundle lookup cannot be shadowed by writable paths or path-traversal filenames\n- [ ] Add automated host unit tests locking down all audited edge cases\n- [ ] Report any live privilege escalation privately via GitHub Security Advisories before opening public PRs\n\n## Hints\n- Inspect `runtime/open/appstore.rs`, `runtime/open/bundle.rs`, `runtime/open/manifest.rs` (`Runtime::profile`), and `system/sentinel/`\n- Check `apps/open/store/src/github.rs::wrap_vmf1` and `derive_pkg_id` for store-side validation alignment\n- For live security findings, use `https://github.com/Immortal-Protocols/VioletOS/security/advisories/new`"
+      "body": "## Summary\nMake sure downloaded apps can’t get extra permissions.\n\n## Goal\nVerify that VioletOS enforces an app’s permissions when it installs, loads, and runs.\n\n## Acceptance Criteria\n- [ ] Test boundary conditions in `VMF1` trailer parsing (truncated length, overlapping ELF segments, `u16::MAX` payload, trailing garbage, non-UTF8)\n- [ ] Verify `Origin::Installed` profiles strip or reject image-only directives (such as dot-prefixed `tmp:` entries and privileged capabilities)\n- [ ] Verify `VBDL1` bundle lookup cannot be shadowed by writable paths or path-traversal filenames\n- [ ] Add automated host unit tests locking down all audited edge cases\n- [ ] Report any live privilege escalation privately via GitHub Security Advisories before opening public PRs\n\n## Hints\n- Inspect `runtime/open/appstore.rs`, `runtime/open/bundle.rs`, `runtime/open/manifest.rs` (`Runtime::profile`), and `system/sentinel/`\n- Check `apps/open/store/src/github.rs::wrap_vmf1` and `derive_pkg_id` for store-side validation alignment\n- For live security findings, use `https://github.com/Immortal-Protocols/VioletOS/security/advisories/new`"
     },
     {
       "number": 182,
-      "title": "Fuzz Syscall Paths & Sentinel Policy",
+      "title": "File Safety",
       "state": "open",
       "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/182",
-      "updated_at": "2026-12-06T06:28:06Z",
+      "updated_at": "2026-12-06T08:31:36Z",
       "labels": [
         "mission",
         "mission:security",
         "tier:boss"
       ],
-      "body": "## Summary\nAudit path traversal, dot-files, and Sentinel IPC enforcement\n\n## Goal\nPerform a thorough security audit and host-side fuzzing pass over the Open Runtime path enforcement and Sentinel capability boundary (`runtime/open/syscall.rs`, `runtime/open/manifest.rs`, `runtime/open/policy.rs`, and `system/sentinel/`). Verify that an untrusted installed app can never escape its `/data/<app>` namespace, read `/data/.grants` or `/data/.settings`, access image-only `/tmp/.faceplate-*` handoff files, or bypass Sentinel CRC/IPC checks via malformed syscalls.\n\n## Acceptance Criteria\n- [ ] Audit path canonicalization for `..`, duplicate slashes, trailing slashes, null bytes, symlinks, and rename/openat edge cases\n- [ ] Verify installed apps (`Origin::Installed`) are strictly denied `/tmp/.*` dot-files and other apps' `/data/<other>` directories\n- [ ] Add regression and property/fuzz unit tests to the host policy/syscall test suite covering every tested vector\n- [ ] All existing `runtime/open` and `system/sentinel` host tests pass with zero regressions\n- [ ] If a live exploitable vulnerability is discovered, do NOT disclose details publicly — file a private GitHub Security Advisory instead\n\n## Hints\n- Start with `runtime/open/policy.rs`, `runtime/open/manifest.rs`, `runtime/open/syscall.rs`, and `system/sentinel/common.rs`\n- Check how `path_rule` classifies `/data/.grants`, `/data/.settings`, `/tmp/.faceplate-ask`, and `/tmp/.faceplate-send`\n- For live security bugs, draft a private advisory at `https://github.com/Immortal-Protocols/VioletOS/security/advisories/new`"
+      "body": "## Summary\nCheck that apps can only reach approved files and services.\n\n## Goal\nReview and test the boundaries that keep each app within its own file and service permissions.\n\n## Acceptance Criteria\n- [ ] Audit path canonicalization for `..`, duplicate slashes, trailing slashes, null bytes, symlinks, and rename/openat edge cases\n- [ ] Verify installed apps (`Origin::Installed`) are strictly denied `/tmp/.*` dot-files and other apps' `/data/<other>` directories\n- [ ] Add regression and property/fuzz unit tests to the host policy/syscall test suite covering every tested vector\n- [ ] All existing `runtime/open` and `system/sentinel` host tests pass with zero regressions\n- [ ] If a live exploitable vulnerability is discovered, do NOT disclose details publicly — file a private GitHub Security Advisory instead\n\n## Hints\n- Start with `runtime/open/policy.rs`, `runtime/open/manifest.rs`, `runtime/open/syscall.rs`, and `system/sentinel/common.rs`\n- Check how `path_rule` classifies `/data/.grants`, `/data/.settings`, `/tmp/.faceplate-ask`, and `/tmp/.faceplate-send`\n- For live security bugs, draft a private advisory at `https://github.com/Immortal-Protocols/VioletOS/security/advisories/new`"
     },
     {
       "number": 181,
-      "title": "Keyboard Word-Delete & Smart Period",
+      "title": "Keyboard",
       "state": "open",
       "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/181",
-      "updated_at": "2026-12-06T06:28:05Z",
+      "updated_at": "2026-12-06T08:31:36Z",
       "labels": [
         "mission",
         "mission:os",
         "tier:small"
       ],
-      "body": "## Summary\nHold-backspace word erase and double-space period in violet keyboard\n\n## Goal\nImprove everyday typing speed across every Faceplate app by enhancing the shared on-screen keyboard (`apps/lib/violet/src/keyboard.rs`). Add double-space-to-period smart punctuation (turning trailing `\"  \"` after an alphanumeric word into `\". \"`) and accelerated word-by-word deletion when holding Backspace past the initial repeat threshold.\n\n## Acceptance Criteria\n- [ ] Double-tapping Space quickly after a word replaces the double space with `\". \"` and auto-capitalizes the next letter\n- [ ] Holding Backspace deletes characters initially, then smoothly steps to whole-word deletion without jumping past empty text\n- [ ] Never triggers smart period inside URLs, code paths, or after existing punctuation\n- [ ] Comprehensive host unit tests in `apps/lib/violet/src/keyboard.rs` covering both features and UTF-8 safety\n- [ ] `cargo test -p violet` passes with zero warnings\n\n## Hints\n- Inspect `apps/lib/violet/src/keyboard.rs` for key repeat timing, shift/auto-cap state, and text buffer mutation helpers\n- Ensure all buffer slicing respects UTF-8 character boundaries\n- Test edge cases like empty buffer, multiple spaces, trailing punctuation, and single-character words"
+      "body": "## Summary\nHold Backspace to erase words, or double-tap Space for a period.\n\n## Goal\nBuild both shortcuts into the shared Violet keyboard so they work consistently across Faceplate apps.\n\n## Acceptance Criteria\n- [ ] Double-tapping Space quickly after a word replaces the double space with `\". \"` and auto-capitalizes the next letter\n- [ ] Holding Backspace deletes characters initially, then smoothly steps to whole-word deletion without jumping past empty text\n- [ ] Never triggers smart period inside URLs, code paths, or after existing punctuation\n- [ ] Comprehensive host unit tests in `apps/lib/violet/src/keyboard.rs` covering both features and UTF-8 safety\n- [ ] `cargo test -p violet` passes with zero warnings\n\n## Hints\n- Inspect `apps/lib/violet/src/keyboard.rs` for key repeat timing, shift/auto-cap state, and text buffer mutation helpers\n- Ensure all buffer slicing respects UTF-8 character boundaries\n- Test edge cases like empty buffer, multiple spaces, trailing punctuation, and single-character words"
     },
     {
       "number": 180,
-      "title": "Battery & Thermal Diagnostics",
+      "title": "Battery Monitor",
       "state": "open",
       "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/180",
-      "updated_at": "2026-12-06T06:28:04Z",
+      "updated_at": "2026-12-06T08:31:35Z",
       "labels": [
         "mission",
         "mission:os",
         "tier:medium"
       ],
-      "body": "## Summary\nLive voltage, thermal telemetry, and discharge graph in Settings\n\n## Goal\nAdd a dedicated Battery & Thermal Diagnostics subpage inside VioletOS Settings (`apps/open/settings/`). Surface real-time charge percentage, charging/discharging status, battery voltage/current/temperature readings from `/dev/violet/sys`, and a compact dot-matrix discharge history sparkline so users and developers can inspect hardware power health directly on device.\n\n## Acceptance Criteria\n- [ ] New `Battery` row in Settings linking to a Faceplate Round 5 diagnostics subpage with edge-swipe back\n- [ ] Displays live charge %, charging state, and available power/thermal readings from `violet::sys`\n- [ ] Renders a clean sparkline or sample history card with graceful placeholders when sensors are unavailable in QEMU/host mode\n- [ ] Works cleanly in both light and dark themes with zero clipped or overlapping labels\n- [ ] `cargo test -p settings` and `aarch64-unknown-linux-musl` release build pass with zero warnings\n\n## Hints\n- Inspect `apps/open/settings/src/faceplate.rs`, `apps/open/settings/src/pages.rs`, and `apps/open/settings/src/main.rs`\n- Check `runtime/open/power.rs` and `runtime/open/sys.rs` for available power telemetry queries\n- Keep host/QEMU fallback values deterministic so Settings unit tests remain reliable"
+      "body": "## Summary\nSee battery temperature and how fast it charges or drains.\n\n## Goal\nAdd a Battery page in Settings with live charge, voltage, current, and temperature, plus a discharge history.\n\n## Acceptance Criteria\n- [ ] New `Battery` row in Settings linking to a Faceplate Round 5 diagnostics subpage with edge-swipe back\n- [ ] Displays live charge %, charging state, and available power/thermal readings from `violet::sys`\n- [ ] Renders a clean sparkline or sample history card with graceful placeholders when sensors are unavailable in QEMU/host mode\n- [ ] Works cleanly in both light and dark themes with zero clipped or overlapping labels\n- [ ] `cargo test -p settings` and `aarch64-unknown-linux-musl` release build pass with zero warnings\n\n## Hints\n- Inspect `apps/open/settings/src/faceplate.rs`, `apps/open/settings/src/pages.rs`, and `apps/open/settings/src/main.rs`\n- Check `runtime/open/power.rs` and `runtime/open/sys.rs` for available power telemetry queries\n- Keep host/QEMU fallback values deterministic so Settings unit tests remain reliable"
     },
     {
       "number": 179,
-      "title": "Unit & Currency Converter",
+      "title": "Converter",
       "state": "open",
       "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/179",
-      "updated_at": "2026-12-06T06:28:03Z",
+      "updated_at": "2026-12-06T08:31:34Z",
       "labels": [
         "mission",
         "mission:app",
         "tier:small"
       ],
-      "body": "## Summary\nFast tactile converter with offline rates and Faceplate keypad\n\n## Goal\nBuild a pocket-fast Faceplate utility app for converting everyday units (length, mass, temperature, volume) and major currencies. Include a clean custom Faceplate numeric keypad, one-tap unit swap, and optional live exchange-rate refresh over `violet::http` with graceful offline fallback to cached rates.\n\n## Acceptance Criteria\n- [ ] Supports Length, Mass, Temperature, and Currency tabs in Faceplate Round 5 style\n- [ ] Responsive numeric keypad with decimal, clear, and one-tap swap button\n- [ ] Live currency refresh via `violet::http` with cached offline fallback under `/data/`\n- [ ] Unit tests verify conversion accuracy (including negative temperatures and edge cases)\n- [ ] Builds cleanly for `aarch64-unknown-linux-musl` and installs smoothly on VioletOS\n\n## Hints\n- Inspect `apps/open/calculator/` for tactile keypad ergonomics and layout spacing\n- Inspect `apps/open/store/src/github.rs` for zero-dependency `violet::http` + lightweight JSON parsing\n- Declare `caps: net` in `manifest.txt` if fetching live exchange rates"
+      "body": "## Summary\nConvert units and currencies, even when you’re offline.\n\n## Goal\nUse one keypad to convert length, mass, temperature, volume, and currency, with saved exchange rates for offline use.\n\n## Acceptance Criteria\n- [ ] Supports Length, Mass, Temperature, and Currency tabs in Faceplate Round 5 style\n- [ ] Responsive numeric keypad with decimal, clear, and one-tap swap button\n- [ ] Live currency refresh via `violet::http` with cached offline fallback under `/data/`\n- [ ] Unit tests verify conversion accuracy (including negative temperatures and edge cases)\n- [ ] Builds cleanly for `aarch64-unknown-linux-musl` and installs smoothly on VioletOS\n\n## Hints\n- Inspect `apps/open/calculator/` for tactile keypad ergonomics and layout spacing\n- Inspect `apps/open/store/src/github.rs` for zero-dependency `violet::http` + lightweight JSON parsing\n- Declare `caps: net` in `manifest.txt` if fetching live exchange rates"
     },
     {
       "number": 178,
-      "title": "Focus Timer & Pomodoro",
+      "title": "Focus Timer",
       "state": "open",
       "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/178",
-      "updated_at": "2026-12-06T06:28:01Z",
+      "updated_at": "2026-12-06T08:31:34Z",
       "labels": [
         "mission",
         "mission:app",
         "featured",
         "tier:medium"
       ],
-      "body": "## Summary\nTactile Faceplate timer with dot-matrix ring and haptics\n\n## Goal\nBuild a standalone VioletOS Faceplate Round 5 focus and Pomodoro timer app. Users should be able to pick quick session presets (25/5, 50/10, or custom minutes), start/pause/reset with tactile Faceplate controls, watch progress on a crisp dot-matrix radial ring, feel subtle haptic pulses on start and completion, and review today's completed focus streaks saved locally under `/data/`.\n\n## Acceptance Criteria\n- [ ] Clean Faceplate Round 5 UI supporting both Elfenbein light and dark themes\n- [ ] Dot-matrix countdown dial with preset selector (25/5, 50/10, 15m) and start/pause/reset controls\n- [ ] Subtle haptic feedback via `violet::haptic` on start, pause, and session completion\n- [ ] Persists completed session count and daily streak under `/data/`\n- [ ] Compiles cleanly for `aarch64-unknown-linux-musl` with host unit tests passing\n\n## Hints\n- Reference `apps/open/notes/` and `apps/open/music/src/faceplate.rs` for Faceplate Round 5 tokens, plates, and keys\n- Check `apps/lib/violet/src/haptic.rs` for tactile vibration patterns\n- Include a minimal `manifest.txt` (no `caps: net` required for a purely offline timer)\n- Publish as a GitHub repo tagged with topic `violetos` and attach an `aarch64` `.elf` release asset"
+      "body": "## Summary\nSet a focus timer and take breaks between sessions.\n\n## Goal\nBuild a timer with preset and custom focus sessions, a countdown, and a daily streak.\n\n## Acceptance Criteria\n- [ ] Clean Faceplate Round 5 UI supporting both Elfenbein light and dark themes\n- [ ] Dot-matrix countdown dial with preset selector (25/5, 50/10, 15m) and start/pause/reset controls\n- [ ] Subtle haptic feedback via `violet::haptic` on start, pause, and session completion\n- [ ] Persists completed session count and daily streak under `/data/`\n- [ ] Compiles cleanly for `aarch64-unknown-linux-musl` with host unit tests passing\n\n## Hints\n- Reference `apps/open/notes/` and `apps/open/music/src/faceplate.rs` for Faceplate Round 5 tokens, plates, and keys\n- Check `apps/lib/violet/src/haptic.rs` for tactile vibration patterns\n- Include a minimal `manifest.txt` (no `caps: net` required for a purely offline timer)\n- Publish as a GitHub repo tagged with topic `violetos` and attach an `aarch64` `.elf` release asset"
     }
   ]
 }
