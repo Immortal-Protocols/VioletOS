@@ -9,6 +9,8 @@
 //! are not here at all: the page shows the design's own sign for a figure that is missing.
 //! Nothing here draws or reads a clock, so all of it can be checked.
 
+use crate::github::{self, RemoteRepo, RepoKind};
+
 /// The kinds under the search field, pinned with it (`KINDS` in extra.js).
 pub const KINDS: [&str; 5] = ["Top", "Games", "Tools", "Media", "All"];
 pub const TOP: usize = 0;
@@ -18,6 +20,16 @@ pub enum Kind {
     Games,
     Tools,
     Media,
+}
+
+impl From<RepoKind> for Kind {
+    fn from(k: RepoKind) -> Self {
+        match k {
+            RepoKind::Games => Kind::Games,
+            RepoKind::Tools => Kind::Tools,
+            RepoKind::Media => Kind::Media,
+        }
+    }
 }
 
 impl Kind {
@@ -90,19 +102,19 @@ const AGENT: &str = "the agent";
 const KNOWN: &[Known] = &[
     Known { title: "Weather", picture: "weather", ids: &["weather"], kind: Kind::Tools, maker: AGENT, line: "The sky over where you are, for the next hours and days.", uses: &["net", "location"], from: None },
     Known { title: "Browser", picture: "browser", ids: &["ladybird", "browser"], kind: Kind::Tools, maker: "LadybirdBrowser", line: "The web, drawn by Ladybird.", uses: &["net"], from: Some("github.com/LadybirdBrowser/ladybird") },
-    Known { title: "Camera", picture: "camera", ids: &["obskura", "camera"], kind: Kind::Media, maker: AGENT, line: "Stills from the lens at the back, kept on the phone.", uses: &["camera"], from: None },
+    Known { title: "Camera", picture: "camera", ids: &["obskura", "camera"], kind: Kind::Media, maker: AGENT, line: "Stills from the lens at the back, kept on the phone.", uses: &["camera"], from: Some("github.com/wonderdawg/violetos-obskura") },
     Known { title: "Messages", picture: "messages", ids: &["buzz", "messages"], kind: Kind::Tools, maker: AGENT, line: "Letters to people near you, from phone to phone, without a network.", uses: &["net"], from: None },
     // round 29: Community is not built yet (its first version was taken off); its tile on Home
     // opens its page here, "not built yet", and the agent's key
     Known { title: "Community", picture: "community", ids: &["community"], kind: Kind::Tools, maker: AGENT, line: "The people who build the system: where they are, who is at work now, and what each has given.", uses: &["net"], from: None },
     Known { title: "Calendar", picture: "calendar", ids: &["calendar"], kind: Kind::Tools, maker: AGENT, line: "Days and what is planned for them.", uses: &[], from: None },
     Known { title: "Moon Lander", picture: "moonlander", ids: &["moonlander"], kind: Kind::Games, maker: WONDERDAWG, line: "Bring the lander down on the pad with the fuel you have.", uses: &[], from: Some("github.com/wonderdawg/violetos-moonlander") },
-    Known { title: "Hypernova", picture: "hypernova", ids: &["hypernova"], kind: Kind::Games, maker: WONDERDAWG, line: "Hold out as the star comes apart around you.", uses: &[], from: None },
-    Known { title: "Orbit", picture: "orbit", ids: &["orbit"], kind: Kind::Games, maker: WONDERDAWG, line: "One touch changes your orbit. Miss what crosses it.", uses: &[], from: None },
-    Known { title: "Stack", picture: "stack", ids: &["stack"], kind: Kind::Games, maker: WONDERDAWG, line: "Set each block squarely on the one before. What overhangs is lost.", uses: &[], from: None },
-    Known { title: "Bastion", picture: "bastion", ids: &["bastion"], kind: Kind::Games, maker: WONDERDAWG, line: "One tower, and everything that comes for it.", uses: &[], from: None },
-    Known { title: "Skybreak", picture: "skybreak", ids: &["skybreak"], kind: Kind::Games, maker: WONDERDAWG, line: "Fly low and fast under what falls from the sky.", uses: &[], from: None },
-    Known { title: "Violet City", picture: "violetcity", ids: &["violetcity"], kind: Kind::Games, maker: WONDERDAWG, line: "A city that grows a block at a time.", uses: &[], from: None },
+    Known { title: "Hypernova", picture: "hypernova", ids: &["hypernova"], kind: Kind::Games, maker: WONDERDAWG, line: "Hold out as the star comes apart around you.", uses: &[], from: Some("github.com/wonderdawg/violetos-hypernova") },
+    Known { title: "Orbit", picture: "orbit", ids: &["orbit"], kind: Kind::Games, maker: WONDERDAWG, line: "One touch changes your orbit. Miss what crosses it.", uses: &[], from: Some("github.com/wonderdawg/violetos-orbit") },
+    Known { title: "Stack", picture: "stack", ids: &["stack"], kind: Kind::Games, maker: WONDERDAWG, line: "Set each block squarely on the one before. What overhangs is lost.", uses: &[], from: Some("github.com/wonderdawg/violetos-stack") },
+    Known { title: "Bastion", picture: "bastion", ids: &["bastion"], kind: Kind::Games, maker: WONDERDAWG, line: "One tower, and everything that comes for it.", uses: &[], from: Some("github.com/wonderdawg/violetos-bastion") },
+    Known { title: "Skybreak", picture: "skybreak", ids: &["skybreak"], kind: Kind::Games, maker: WONDERDAWG, line: "Fly low and fast under what falls from the sky.", uses: &[], from: Some("github.com/nskpaun/skybreak-arena") },
+    Known { title: "Violet City", picture: "violetcity", ids: &["violetcity"], kind: Kind::Games, maker: WONDERDAWG, line: "A city that grows a block at a time.", uses: &[], from: Some("github.com/wonderdawg/violetos-violetcity") },
     Known { title: "Dice", picture: "dice", ids: &["dice"], kind: Kind::Tools, maker: WONDERDAWG, line: "One to six dice, thrown by shaking the phone.", uses: &[], from: None },
     Known { title: "Scorekeeper", picture: "scorekeeper", ids: &["scorekeeper"], kind: Kind::Tools, maker: WONDERDAWG, line: "The score of a game at the table, for up to six.", uses: &[], from: None },
 ];
@@ -133,6 +145,12 @@ pub fn caps_of(manifests: &str, id: &str) -> Option<Vec<String>> {
 /// `/apps/.home`) and the image's manifests: the design's catalogue in its order, each one
 /// that is here under its own name, then the rest of what is here by name.
 pub fn build(home: &str, manifests: &str) -> Vec<Entry> {
+    build_with_remote(home, manifests, &[])
+}
+
+/// Merge installed apps (`/apps/.home` + `/apps/.manifests`), curated `KNOWN` metadata, and
+/// live/cached `topic:violetos` GitHub repositories without duplicates.
+pub fn build_with_remote(home: &str, manifests: &str, remote: &[RemoteRepo]) -> Vec<Entry> {
     let mut here: Vec<Entry> = Vec::new();
     for row in home.lines() {
         let Some((id, title)) = row.split_once('\t') else { continue };
@@ -144,9 +162,19 @@ pub fn build(home: &str, manifests: &str) -> Vec<Entry> {
         }
     }
     here.sort_by_key(|e| e.title.to_lowercase());
+    let mut consumed = vec![false; remote.len()];
     let mut out = Vec::new();
     for k in KNOWN {
         let found = here.iter().position(|e| k.ids.contains(&e.id.as_str()) || e.title.eq_ignore_ascii_case(k.title));
+        let k_norm = k.from.and_then(github::normalize_repo);
+        let r_idx = remote.iter().enumerate().position(|(i, r)| {
+            !consumed[i]
+                && (k_norm.as_ref().is_some_and(|kn| kn.eq_ignore_ascii_case(&r.full_name))
+                    || k.ids.contains(&r.pkg_id.as_str()))
+        });
+        if let Some(i) = r_idx {
+            consumed[i] = true;
+        }
         let mut entry = found.map(|i| here.remove(i)).unwrap_or_else(|| Entry {
             id: k.picture.into(),
             key: k.picture.into(),
@@ -166,7 +194,52 @@ pub fn build(home: &str, manifests: &str) -> Vec<Entry> {
         entry.maker = Some(k.maker.into());
         entry.line = Some(k.line.into());
         entry.uses = k.uses.iter().map(|u| u.to_string()).collect();
-        entry.from = k.from.map(String::from);
+        entry.from = k
+            .from
+            .map(String::from)
+            .or_else(|| r_idx.map(|i| format!("github.com/{}", remote[i].full_name)));
+        out.push(entry);
+    }
+    for (i, r) in remote.iter().enumerate() {
+        if consumed[i] {
+            continue;
+        }
+        let repo_norm = r.full_name.to_ascii_lowercase();
+        let dup_repo = out.iter().any(|e| {
+            e.from
+                .as_deref()
+                .and_then(github::normalize_repo)
+                .is_some_and(|n| n.eq_ignore_ascii_case(&repo_norm))
+        });
+        if dup_repo || out.iter().any(|e| e.key == r.pkg_id) {
+            continue;
+        }
+        let found = here
+            .iter()
+            .position(|e| e.id == r.pkg_id || (r.pkg_id == "app-store" && e.id == "violet-repos"));
+        let mut entry = found.map(|idx| here.remove(idx)).unwrap_or_else(|| Entry {
+            id: r.pkg_id.clone(),
+            key: r.pkg_id.clone(),
+            title: r.title.clone(),
+            picture: r.pkg_id.clone(),
+            installed: false,
+            kind: None,
+            maker: None,
+            line: None,
+            uses: Vec::new(),
+            from: None,
+        });
+        entry.key = r.pkg_id.clone();
+        if entry.title.is_empty() || !entry.installed {
+            entry.title = r.title.clone();
+        }
+        entry.picture = r.pkg_id.clone();
+        entry.kind = Some(r.kind.into());
+        entry.maker = Some(r.owner.clone());
+        if !r.description.is_empty() {
+            entry.line = Some(r.description.clone());
+        }
+        entry.from = Some(format!("github.com/{}", r.full_name));
         out.push(entry);
     }
     out.extend(here);
@@ -399,5 +472,58 @@ mod tests {
             assert!(rows.iter().map(|r| r.count_ones()).sum::<u32>() > 12, "{name} draws something");
         }
         assert_eq!(rule_picture("weather"), None, "the system's own pictures are the system's");
+    }
+
+    #[test]
+    fn merges_remote_topic_repos_and_dedupes_known_and_installed() {
+        let remote = vec![
+            RemoteRepo {
+                full_name: "wonderdawg/violetos-hypernova".into(),
+                name: "violetos-hypernova".into(),
+                owner: "wonderdawg".into(),
+                description: "Star game".into(),
+                stars: 20,
+                topics: vec!["violetos".into()],
+                default_branch: "main".into(),
+                pkg_id: "hypernova".into(),
+                title: "Hypernova".into(),
+                kind: RepoKind::Games,
+            },
+            RemoteRepo {
+                full_name: "wonderdawg/violetos-kino".into(),
+                name: "violetos-kino".into(),
+                owner: "wonderdawg".into(),
+                description: "Movies on the phone".into(),
+                stars: 18,
+                topics: vec!["violetos".into()],
+                default_branch: "main".into(),
+                pkg_id: "kino".into(),
+                title: "Kino".into(),
+                kind: RepoKind::Media,
+            },
+            RemoteRepo {
+                full_name: "nskpaun/wifispeed".into(),
+                name: "wifispeed".into(),
+                owner: "nskpaun".into(),
+                description: "Measure Wi-Fi throughput".into(),
+                stars: 5,
+                topics: vec!["violetos".into()],
+                default_branch: "main".into(),
+                pkg_id: "wifispeed".into(),
+                title: "WifiSpeed".into(),
+                kind: RepoKind::Tools,
+            },
+        ];
+        let all = build_with_remote("kino\tKino\n", "", &remote);
+        assert_eq!(all.iter().filter(|e| e.key == "hypernova").count(), 1, "KNOWN entry is not duplicated");
+        let hypernova = all.iter().find(|e| e.key == "hypernova").unwrap();
+        assert_eq!(hypernova.from.as_deref(), Some("github.com/wonderdawg/violetos-hypernova"));
+        let kino = all.iter().find(|e| e.key == "kino").unwrap();
+        assert!(kino.installed);
+        assert_eq!(kino.kind, Some(Kind::Media));
+        assert_eq!(kino.from.as_deref(), Some("github.com/wonderdawg/violetos-kino"));
+        let wifi = all.iter().find(|e| e.key == "wifispeed").unwrap();
+        assert!(!wifi.installed);
+        assert_eq!(wifi.kind, Some(Kind::Tools));
     }
 }

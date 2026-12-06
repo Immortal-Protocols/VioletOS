@@ -608,8 +608,9 @@ impl Home {
                 let center = (r.x0 + r.x1) as f32 / (2.0 * fp::SCALE);
                 let title = crate::ui::display_label(&state.apps[i]);
                 let height = r.height() as f32 / fp::SCALE;
-                fp::picture(
+                crate::tile::draw_picture(
                     canvas,
+                    title,
                     picture(&state.apps[i].name),
                     0,
                     center - size::ICON_LG / 2.0,
