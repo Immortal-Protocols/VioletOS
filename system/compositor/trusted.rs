@@ -239,6 +239,16 @@ pub fn prompt_hit(x: i32, y: i32) -> Option<u8> {
     [DENY, ALLOW].into_iter().find(|&b| inside(prompt_rect(b), x, y))
 }
 
+// The screenshot confirmation is above the outlying keypad keys and uses
+// different targets from ordinary permission and pairing prompts.
+pub fn snapshot_rect(button: u8) -> [u32; 4] {
+    [if button == ALLOW { 80 } else { 380 }, PROMPT_Y + 160, 260, 75]
+}
+
+pub fn snapshot_hit(x: i32, y: i32) -> Option<u8> {
+    [DENY, ALLOW].into_iter().find(|&b| inside(snapshot_rect(b), x, y))
+}
+
 // ---- the passcode ----
 //
 // The passcode is not kept by the trusted UI. Its PBKDF2 value (kdf.rs, in
@@ -770,6 +780,8 @@ pub struct Ui {
     pub pass: Pass,
     /// The prompt up, if any.
     pub prompt: Option<Ask>,
+    /// A separate consent sheet that temporarily covers even the lock UI.
+    pub snapshot_prompt: bool,
     /// The user's last answer (pid, allowed), until the Open Runtime takes it,
     /// and who asked for that prompt (Ask `by`).
     pub answer: Option<(u32, bool)>,
@@ -790,7 +802,7 @@ pub fn band_key(mode: Mode, pid: u32, path: &[u8], indicators: u32) -> [u32; 4] 
 
 impl Ui {
     pub fn new() -> Ui {
-        Ui { pass: Pass::new(), prompt: None, answer: None, answer_by: 0, answer_cap: 0, taps: Taps::default(), armed: Mode::App }
+        Ui { pass: Pass::new(), prompt: None, snapshot_prompt: false, answer: None, answer_by: 0, answer_cap: 0, taps: Taps::default(), armed: Mode::App }
     }
     /// The overlay now up has just been drawn: its buttons arm from `now`.
     /// `held`: a finger is on the glass.
@@ -799,6 +811,13 @@ impl Ui {
         self.taps = if self.armed == Mode::Prompt { Taps::prompt(now, held) } else { Taps::new(now, held) };
     }
     pub fn mode(&self) -> Mode {
+        if self.snapshot_prompt {
+            Mode::Prompt
+        } else {
+            self.underlying_mode()
+        }
+    }
+    pub fn underlying_mode(&self) -> Mode {
         if self.pass.locked {
             Mode::Lock
         } else if self.pass.step.is_some() {

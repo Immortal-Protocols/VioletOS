@@ -136,7 +136,7 @@ fn st() -> &'static mut State {
 }
 
 /// A call to Display; its state word is kept.
-fn call(m: Message) -> Message {
+pub(super) fn call(m: Message) -> Message {
     let r = m.call(sys::SLOT_DISPLAY);
     st().word = r.value;
     r

@@ -240,6 +240,7 @@ impl World {
             life: lifecycle::Book::default(),
             slots: slots::Table::new(),
             names: names::Names::new(),
+            screen_access: open::snapshot::ScreenAccess::default(),
             pipes: open::loopback::Budget::new(),
         };
         let mut w = World { rt, screen: Screen, touch: Touch::default(), image, installed: kept.installed, root: kept.root };

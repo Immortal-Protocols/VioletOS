@@ -247,6 +247,8 @@ pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str
         ("power", Some("off" | "sheet")) => FRONT | NOT_LOCKED,
         ("location", _) => FRONT | NOT_LOCKED | NOT_COVERED,
         // Screen-share revocation is always allowed from the app in front or system/USB.
+        ("screenshot", Some("display")) => SYSTEM,
+        ("screen-access", Some("on" | "off")) => return if c.settings && c.front && !c.locked { Ok(()) } else { Err("error not allowed\n") },
         ("screen-share", Some("stop")) => FRONT | SYSTEM | USB,
         ("screen-share", _) => SYSTEM | USB,
         // The governor, the raw power hardware and suspend to RAM (powerctl.rs): the cable or a system app.

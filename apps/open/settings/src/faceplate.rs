@@ -40,6 +40,7 @@ pub enum Action {
     Brightness(u8),
     /// Violet Shield's link to the Mac, on or off.
     Shield(bool),
+    ScreenAccess(bool),
     /// Phone internet, on or off.
     Relay(bool),
     NewCode,
@@ -119,6 +120,7 @@ enum Act {
     Ask,
     /// A switch: Violet Shield, Phone internet.
     Shield(bool),
+    ScreenAccess(bool),
     Relay(bool),
     NewCode,
     City(usize),
@@ -416,8 +418,7 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
             seg("searchMove", "How Home makes room for search", None),
         ],
         // settings.js `agent` with handset.js's "Your Mac". The phone's agent always answers
-        // the power key (there is no switch that could turn it off), and it has no voices to
-        // choose and no permissions of its own here: those rows are left out.
+        // the power key. Screen access is a separate permission for its paired Mac.
         Page::Agent => {
             let mac = if st.agent_paired {
                 vec![(Row::new("Your Mac").caption("Paired"), Act::OpenAgent, Lamp::On), (Row::new("Relay").value(st.relay_at.clone()), Act::None, Lamp::None)]
@@ -430,6 +431,16 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
             vec![
                 rows(None, vec![(Row::new("Agent").caption("Answers when the power key is pressed twice"), Act::None)]),
                 lit(Some("Your Mac"), mac),
+                rows(Some("Screen sharing"), vec![(
+                    Row::new("Allow screen access")
+                        .caption(if !st.screen_pair_ready { "Pair with your Mac first" } else if st.screen_access {
+                            "On · Your paired Agent can take screenshots on request"
+                        } else {
+                            "Off · Confirm each screenshot on this phone"
+                        })
+                        .trail(Trail::Switch(if st.screen_access { 1.0 } else { 0.0 })),
+                    if st.screen_pair_ready { Act::ScreenAccess(!st.screen_access) } else { Act::None },
+                )]),
                 Part::Rows {
                     lamps: Vec::new(),
                     label: Some("Summon"),
@@ -1485,6 +1496,7 @@ impl Menu {
                         .map(|(r, act)| match act {
                             Act::Shield(to) => r.clone().trail(Trail::Switch(self.seg_at("shield", !*to as usize))),
                             Act::Switch { key, on, .. } => r.clone().trail(Trail::Switch(self.seg_at(key, s.is(key, on) as usize))),
+                            Act::ScreenAccess(to) => r.clone().trail(Trail::Switch(self.seg_at("screenAccess", !*to as usize))),
                             Act::Relay(to) => r.clone().trail(Trail::Switch(self.seg_at("relay", !*to as usize))),
                             Act::May(k, to) => r.clone().trail(Trail::Switch(self.seg_at(MAY_KEYS[*k], !*to as usize))),
                             _ => r.clone(),
@@ -1846,7 +1858,7 @@ impl Menu {
             // (a choice, a switch: what changes is the choice itself, not the row)
             self.pressed = self
                 .hit(st, x, y)
-                .filter(|(_, _, act)| !matches!(act, Act::Set(..) | Act::Switch { .. } | Act::UsePreset(_) | Act::City(_) | Act::Shield(_) | Act::Relay(_) | Act::May(..) | Act::Choose(..)))
+                .filter(|(_, _, act)| !matches!(act, Act::Set(..) | Act::Switch { .. } | Act::UsePreset(_) | Act::City(_) | Act::Shield(_) | Act::ScreenAccess(_) | Act::Relay(_) | Act::May(..) | Act::Choose(..)))
                 .map(|(n, i, _)| (n, i));
             // a strong or accent key is felt as it goes down (fp-button)
             if let Some((n, _)) = self.pressed {
@@ -2030,6 +2042,7 @@ impl Menu {
             Act::OpenAgent => Some(Action::OpenAgent),
             Act::Shield(on) => Some(Action::Shield(on)),
             Act::Relay(on) => Some(Action::Relay(on)),
+            Act::ScreenAccess(on) => Some(Action::ScreenAccess(on)),
             Act::NewCode => Some(Action::NewCode),
             Act::City(i) => Some(Action::City(i)),
             Act::Passcode(kind) => Some(Action::Passcode(kind)),
@@ -2091,7 +2104,7 @@ impl Menu {
     /// handing words to the agent presses.
     fn tap_feel(&self, st: &Status, n: usize, i: usize, act: &Act) -> Option<&'static str> {
         match act {
-            Act::Shield(_) | Act::Relay(_) | Act::May(..) | Act::Release(_) | Act::Switch { .. } => Some("commit"),
+            Act::Shield(_) | Act::ScreenAccess(_) | Act::Relay(_) | Act::May(..) | Act::Release(_) | Act::Switch { .. } => Some("commit"),
             Act::NewCode => Some("tick"),
             Act::Ask => Some("press"),
             Act::Set(..) | Act::Choose(..) => {
@@ -2355,11 +2368,18 @@ mod tests {
         assert_eq!(*label, Some("Your Mac"));
         assert_eq!(rows.iter().map(|(r, _)| r.label.as_str()).collect::<Vec<_>>(), ["Pair with your Mac", "Relay"]);
         assert_eq!((&rows[0].1, rows[1].0.value.as_deref()), (&Act::OpenAgent, Some("relay.chariots.sh")));
-        assert!(matches!(&parts[2], Part::Rows { label: Some("Summon"), .. }));
-        assert!(matches!(&parts[3], Part::Seg { key: "agentLook", .. }));
+        assert!(matches!(&parts[2], Part::Rows { label: Some("Screen sharing"), .. }));
+        assert!(matches!(&parts[3], Part::Rows { label: Some("Summon"), .. }));
+        assert!(matches!(&parts[4], Part::Seg { key: "agentLook", .. }));
         let paired = page(Page::Agent, &Status { agent_paired: true, ..st.clone() });
         let Part::Rows { rows, lamps, .. } = &paired[1] else { panic!() };
         assert_eq!((rows[0].0.label.as_str(), lamps[0]), ("Your Mac", Lamp::On));
+        for current in [false, true] {
+            let access = page(Page::Agent, &Status { screen_pair_ready: true, screen_access: current, ..st.clone() });
+            let Part::Rows { rows, .. } = &access[2] else { panic!() };
+            assert_eq!(rows[0].0.label, "Allow screen access");
+            assert_eq!(rows[0].1, Act::ScreenAccess(!current));
+        }
         // the relay as a host name: the setting's, else the agent's own
         assert_eq!(relay_host("https://relay.chariots.sh/"), "relay.chariots.sh");
         assert_eq!(relay_host("192.168.1.20:8787"), "192.168.1.20:8787");

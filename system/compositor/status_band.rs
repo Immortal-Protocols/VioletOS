@@ -547,7 +547,7 @@ pub mod edge {
     const DOT0: Dot = Dot { a: 0.0, far: 0.0, row: 0, x: 0.0, y: 0.0, end: 0.0 };
 
     /// What the edge keeps from frame to frame: its dots and the two voices' history. In
-    /// Display's static memory, not on its stack: Display runs on two pages of stack, and this
+    /// Display's static memory, not on its stack: this
     /// is most of them (it faulted there on the phone, 3 December).
     struct Data {
         dots: [Dot; MAX],

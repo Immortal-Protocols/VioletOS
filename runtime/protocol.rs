@@ -523,6 +523,27 @@ pub const SCREEN_TOUCH_SLOTS: u32 = 0x5c09;
 pub const SCREEN_SHARE: u32 = 0x5c0b;
 pub const SHARE_REVOKE: u32 = 0;
 pub const SHARE_CONSUME: u32 = 1;
+/// One frozen composed frame. BEGIN returns a request ID in arg. STATUS and
+/// READ require that ID. READ returns the next 40 bytes (arg is the byte
+/// count), and the last chunk consumes the authorization. The signed Agent's
+/// process ID is in request data[0..4] on all operations.
+pub const SCREEN_SNAPSHOT: u32 = 0x5c0c;
+pub const SNAPSHOT_BEGIN: u32 = 0;
+pub const SNAPSHOT_STATUS: u32 = 1;
+pub const SNAPSHOT_READ: u32 = 2;
+pub const SNAPSHOT_CANCEL: u32 = 3;
+/// Open Runtime checked a persistent user grant for the authenticated pairing.
+pub const SNAPSHOT_BEGIN_GRANTED: u32 = 4;
+/// Settings asks for trusted confirmation of a persistent grant, with no capture.
+pub const SNAPSHOT_ASK_GRANT: u32 = 5;
+pub const SNAPSHOT_TAKE_GRANT: u32 = 6;
+/// STATUS response op when the user explicitly pressed Cancel.
+pub const SNAPSHOT_DECLINED: u32 = 0x100;
+/// BEGIN response op for a screen with credential entry or a pairing code.
+pub const SNAPSHOT_PROTECTED: u32 = 0x101;
+pub const SNAPSHOT_W: usize = 360;
+pub const SNAPSHOT_H: usize = 800;
+pub const SNAPSHOT_BYTES: usize = SNAPSHOT_W * SNAPSHOT_H * 3;
 pub const TOUCH_SLOTS: usize = 6;
 pub const SYNC_FOCUSED: u32 = 1;
 pub const SYNC_APP: u32 = 2;

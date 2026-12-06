@@ -2661,9 +2661,15 @@ impl Runtime {
                 return alloc::format!("ok {}\n", front);
             }
             // Explicit screen-share control: revoke immediately or query active share.
+            Some("screen-access") => {
+                let app = self.apps[i].as_ref().unwrap();
+                let image = !app.new_hash && !self.fs.from_layer(&app.path);
+                return self.screen_access_command(app.pid, image && app.path == super::wifi::SETTINGS_APP, image && app.path == super::appstore::INSTALLER, words)
+            }
             Some("screen-share") => match words.next() {
                 Some("stop") => {
                     super::trusted_ui::screen_share_revoke();
+                    self.cancel_display_capture();
                     let _ = self.fs.unlink("/tmp/.agent-screen", false);
                     return String::from("ok\n");
                 }
@@ -2687,6 +2693,11 @@ impl Runtime {
                 });
                 if !image_agent {
                     return String::from("error only the agent sees and touches the screen\n");
+                }
+                if verb == "screenshot" && words.clone().next() == Some("display") {
+                    words.next();
+                    let requester = self.apps[i].as_ref().unwrap().pid;
+                    return self.screenshot_display(requester, words);
                 }
                 if verb == "screenshot" {
                     // Always clear any previously staged frame before checking authorization.

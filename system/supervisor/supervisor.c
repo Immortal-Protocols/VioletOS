@@ -603,7 +603,7 @@ static void private_page(struct process *p, unsigned va,
 // record, violetfs/seal.rs) went past 32 KiB on AArch64. 128 KiB since the
 // eMMC's multi-block runs: their batches put Storage about 2 KiB past 48 KiB
 // on the phone (a VM fault at 0x023f37b0, November 29, 2026). Radio's stack is
-// separate too, and so is every other own_stack service's (two pages at
+// separate too, and so is every other own_stack service's (at
 // SERVICE_STACK_TOP, clear of the private RAM at 0x02800000), so their
 // packages may use the whole SERVICE_WINDOW.
 enum { STORAGE_STACK_TOP = 0x02400000, STORAGE_STACK_PAGES = 32 };
@@ -672,6 +672,11 @@ static void prepare_process(unsigned id) {
   // Audio keeps the microphone recording in 128 KiB of zeroed private RAM.
   if (id == AUDIO)
     for (unsigned off = 0; off < 0x20000; off += PAGE) private_page(p, 0x02800000 + off, 0, 0, false);
+  // Display's consent snapshot is private, zeroed, and never mapped into
+  // Open Runtime. Size is SNAPSHOT_BYTES in runtime/protocol.rs, rounded up.
+  if (id == DISPLAY)
+    for (unsigned off = 0; off < (720u / 2u) * (1600u / 2u) * 3u; off += PAGE)
+      private_page(p, 0x02800000 + off, 0, 0, false);
   // The Sentinel's heap: zeroed, private.
   if (id == SENTINEL)
     for (unsigned off = 0; off < SENTINEL_HEAP_BYTES; off += PAGE) private_page(p, SENTINEL_HEAP + off, 0, 0, false);
@@ -718,7 +723,9 @@ static void prepare_process(unsigned id) {
       private_page(p, OPEN_STACK_TOP - i * PAGE, 0, 0, false);
   } else if (id == BT) {
     // Its stack is the heap section's last 64 KiB (above).
-  } else if (id == FINGERPRINT) {
+  } else if (id == FINGERPRINT || id == DISPLAY) {
+    // Display's AArch64 overlay painting can exceed two pages. Keep a
+    // guard page below the enlarged stack, like the other private stacks.
     for (unsigned i = 1; i <= 4; i++)
       private_page(p, stack_top(id) - i * PAGE, 0, 0, false);
   } else {

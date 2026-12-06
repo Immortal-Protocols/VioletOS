@@ -556,6 +556,27 @@ pub fn overlay<B: Hardware>(p: &mut Pen<B>, ui: &Ui, mode: Mode, wait: u64, note
     }
 }
 
+/// Local confirmation for a still image of the screen that preceded this sheet.
+pub fn snapshot_prompt<B: Hardware>(p: &mut Pen<B>, ongoing: bool) {
+    let y = PROMPT_Y;
+    p.rect(40, y, 640, PROMPT_H, ACCENT);
+    p.rect(46, y + 6, 628, PROMPT_H - 12, PANEL);
+    p.centered(y + 45, b"VIOLET SYSTEM", 3, ACCENT);
+    let (title, first, second, allow): (&[u8], &[u8], &[u8], &[u8]) = if ongoing {
+        (b"ALLOW ONGOING ACCESS?", b"PAIRED AGENT CAN TAKE SCREENSHOTS", b"TURN OFF IN SETTINGS > AGENT", b"ALLOW")
+    } else {
+        (b"SHARE ONE SCREENSHOT?", b"SEND THE SCREEN YOU JUST SAW", b"TO YOUR PAIRED VIOLET AGENT", b"SHARE")
+    };
+    p.centered(y + 96, title, 4, INK);
+    p.centered(y + 309, first, 3, INK);
+    p.centered(y + 362, second, 3, INK);
+    for (button, label, bg, ink) in [(trusted::DENY, &b"CANCEL"[..], BG, INK), (trusted::ALLOW, allow, ACCENT, BG)] {
+        let [x, by, w, h] = trusted::snapshot_rect(button);
+        p.rect(x, by, w, h, bg);
+        p.text(x + (w - (label.len() as u32 * 24 - 4)) / 2, by + (h - 28) / 2, label, 4, ink);
+    }
+}
+
 /// A prompt, over whatever the screen showed (`clear`: the lock screen or
 /// the pad was up, and goes from around it).
 pub fn prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask, clear: bool) {

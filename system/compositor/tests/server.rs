@@ -1936,12 +1936,12 @@ fn it_swells_when_the_agent_has_answered_and_a_tap_kicks_it() {
 }
 
 #[test]
-fn display_fits_its_two_pages_of_stack() {
-    // services/display runs on two pages of stack (system/supervisor SERVICE_STACK_TOP); the
-    // Display lives on it, with room left for a frame's work
+fn display_leaves_room_for_its_rendering_stack_frames() {
+    // Display lives on the service's guarded stack (supervisor.c).
+    // Keep the object small so nested rendering calls have room.
     let size = core::mem::size_of::<Display>();
     eprintln!("Display: {size} bytes");
-    assert!(size < 3 * 1024, "Display takes {size} bytes of an 8 KiB stack");
+    assert!(size < 3 * 1024, "Display takes {size} bytes of its service stack");
 }
 
 /// Pictures of the droplet and the agent's edge as Display draws them, for people to look at

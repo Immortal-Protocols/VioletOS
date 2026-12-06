@@ -17,8 +17,10 @@ const CONSENT_WAIT_POLLS: usize = 60;
 const CONSENT_POLL_MS: u64 = 200;
 
 /// The answer to one phone command.
-pub fn run(action: &str, args: &Value, shot: &mut u64) -> Value {
+pub fn run(action: &str, args: &Value, shot: &mut u64, pairing: Option<&str>, connected: impl Fn() -> bool) -> Value {
     match action {
+        "screenshot_display" => screenshot_display(shot, pairing, connected),
+        "screenshot" if args["mode"].as_str() == Some("display") => screenshot_display(shot, pairing, connected),
         "screenshot" => {
             let mode = args["mode"].as_str().unwrap_or("app");
             screenshot(shot, mode)
@@ -76,6 +78,8 @@ pub fn run(action: &str, args: &Value, shot: &mut u64) -> Value {
 fn screenshot_error(raw: &str) -> Value {
     let code = raw.trim().strip_prefix("error ").unwrap_or(raw.trim());
     match code {
+        "credential_active" => json!({"status": "restricted", "errorCode": code, "reason": "Finish or cancel credential entry or Bluetooth pairing before sharing."}),
+        "display_busy" => json!({"status": "unavailable", "errorCode": code, "reason": "The display is off or changing. Try again with the screen awake and steady."}),
         "denied" => json!({"status": "denied", "errorCode": "consent_denied", "reason": "Screen sharing was declined on the phone."}),
         "consent_required" | "pending" => json!({"status": "consent_required", "errorCode": "consent_timeout", "reason": "Approve the screen-sharing prompt on your phone and try again."}),
         "sensitive_ui" => json!({"status": "restricted", "errorCode": "sensitive_ui", "reason": "Sensitive system screens cannot be shared."}),
@@ -121,15 +125,73 @@ fn screenshot(shot: &mut u64, mode: &str) -> Value {
         r = violet::sys(cmd);
         polls += 1;
     }
+    read_screenshot(shot, &r, "/tmp/.agent-screen")
+}
+
+fn screenshot_display(shot: &mut u64, pairing: Option<&str>, connected: impl Fn() -> bool) -> Value {
+    const PATH: &str = "/tmp/.agent-display";
+    static CAPTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Ok(_capture) = CAPTURE.try_lock() else { return screenshot_error("error display_busy") };
+    let _ = std::fs::remove_file(PATH);
+    let Some(pairing) = pairing else { return screenshot_error("error revoked") };
+    let begin_command = format!("screenshot display paired {pairing}");
+    let mut begin = String::new();
+    for _ in 0..10 {
+        if !connected() {
+            return screenshot_error("error revoked");
+        }
+        begin = violet::sys(&begin_command);
+        if begin.trim() != "error display_busy" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(37));
+    }
+    let Some(id) = begin.trim().strip_prefix("pending ").and_then(|s| s.parse::<u32>().ok()) else {
+        return screenshot_error(&begin);
+    };
+    let cmd = format!("screenshot display {id}");
+    for _ in 0..CONSENT_WAIT_POLLS {
+        std::thread::sleep(Duration::from_millis(CONSENT_POLL_MS));
+        if !connected() {
+            break;
+        }
+        let r = violet::sys(&cmd);
+        if r.starts_with("pending ") {
+            continue;
+        }
+        if connected() {
+            let mut result = read_screenshot(shot, &r, PATH);
+            if result["status"] == "ok" {
+                result["releaseTicket"] = json!(id);
+            }
+            return result;
+        }
+        break;
+    }
+    violet::sys(&format!("{cmd} cancel"));
+    let _ = std::fs::remove_file(PATH);
+    screenshot_error(if connected() { "error pending" } else { "error revoked" })
+}
+
+/// Recheck the grant at the point the main loop hands the result to the paired link.
+pub fn release_display(result: &mut Value) {
+    if let Some(id) = result.as_object_mut().and_then(|fields| fields.remove("releaseTicket")).and_then(|v| v.as_u64()) {
+        if violet::sys(&format!("screen-access release {id}")) != "ok" {
+            *result = screenshot_error("error revoked");
+        }
+    }
+}
+
+fn read_screenshot(shot: &mut u64, r: &str, path: &str) -> Value {
     let f: Vec<&str> = r.split_whitespace().collect();
     if f.first() != Some(&"ok") || f.len() < 6 {
-        let _ = std::fs::remove_file("/tmp/.agent-screen");
-        return screenshot_error(&r);
+        let _ = std::fs::remove_file(path);
+        return screenshot_error(r);
     }
     let num = |i: usize| f[i].parse::<u32>().unwrap_or(0);
     let (w, h, dw, dh) = (num(1), num(2), num(3), num(4));
-    let rgb = std::fs::read("/tmp/.agent-screen");
-    let _ = std::fs::remove_file("/tmp/.agent-screen");
+    let rgb = std::fs::read(path);
+    let _ = std::fs::remove_file(path);
     let Ok(rgb) = rgb else {
         return json!({"status": "unavailable", "errorCode": "no screen image"});
     };
@@ -139,7 +201,8 @@ fn screenshot(shot: &mut u64, mode: &str) -> Value {
     let (ew, eh, encoded) = encode_png_bounded(w, h, &rgb);
     *shot += 1;
     json!({"status": "ok", "imageBase64": base64(&encoded), "width": ew, "height": eh,
-           "displayWidth": dw, "displayHeight": dh, "packageName": f[5], "screenshotId": format!("violet-{shot}")})
+           "displayWidth": dw, "displayHeight": dh, "packageName": f[5], "screenshotId": format!("violet-{shot}"),
+           "scope": if path == "/tmp/.agent-display" { "phone_display" } else { "app" }, "mimeType": "image/png"})
 }
 
 /// A tap ([x, y]) or a swipe ([x1, y1, x2, y2]) in display pixels.

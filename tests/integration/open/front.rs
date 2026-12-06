@@ -161,6 +161,10 @@ impl Runtime {
         if trusted_ui::screen_share_app_gone(pid) {
             let _ = self.fs.unlink("/tmp/.agent-screen", false);
         }
+        if self.apps[i].as_ref().is_some_and(|app| !app.new_hash && app.path == super::INSTALLER) {
+            trusted_ui::call(super::snapshot::process_ended(pid));
+            let _ = self.fs.unlink(super::snapshot::PATH, false);
+        }
         for s in 0..super::slots::SLOTS {
             if self.slots.owner(s) == Some(pid) {
                 self.slots.free(s);
@@ -684,9 +688,15 @@ impl Runtime {
                 let front = self.foreground.and_then(|f| self.apps[f].as_ref()).map_or("apps", |a| a.name.as_str());
                 alloc::format!("ok {}\n", front)
             }
+            "screen-access" => {
+                let app = self.apps[i].as_ref().unwrap();
+                let image = !app.new_hash && !self.fs.from_layer(&app.path);
+                self.screen_access_command(app.pid, image && app.path == super::SETTINGS_APP, image && app.path == super::INSTALLER, words)
+            }
             "screen-share" => match words.next() {
                 Some("stop") => {
                     trusted_ui::screen_share_revoke();
+                    self.cancel_display_capture();
                     let _ = self.fs.unlink("/tmp/.agent-screen", false);
                     String::from("ok\n")
                 }
@@ -702,6 +712,11 @@ impl Runtime {
                 });
                 if !image_agent {
                     return String::from("error only the agent sees and touches the screen\n");
+                }
+                if words.clone().next() == Some("display") {
+                    words.next();
+                    let requester = self.apps[i].as_ref().unwrap().pid;
+                    return self.screenshot_display(requester, words);
                 }
                 let _ = self.fs.unlink("/tmp/.agent-screen", false);
                 if !self.focused || trusted_ui::locked() || trusted_ui::covers() || trusted_ui::with(|s| s.asleep) {

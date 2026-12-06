@@ -51,6 +51,7 @@ shipped! {
     scorer_model = "../../../runtime/open/scorer_model.rs";
     scorer = "../../../runtime/open/scorer.rs";
     sysui = "../../../runtime/open/sysui.rs";
+    snapshot = "../../../runtime/open/snapshot.rs";
     lifecycle = "../../../runtime/open/lifecycle.rs";
     signal = "../../../runtime/open/signal.rs";
     vma = "../../../runtime/open/vma.rs";
@@ -216,6 +217,7 @@ pub struct Runtime {
     /// Radio's socket slots and the resolver's table (net.rs keeps them on the phone).
     pub slots: slots::Table,
     pub names: names::Names,
+    pub screen_access: snapshot::ScreenAccess,
     pub pipes: loopback::Budget,
 }
 

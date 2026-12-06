@@ -1,4 +1,4 @@
 # What the Violet Agent may use (runtime/open/policy.rs; packed into /apps/.manifests by tools/build_initfs.py).
 caps: net mic camera audio-out system
-# /tmp/.locomo.*: Music exchange; /tmp/.agent-screen: user-authorized app-only capture.
-tmp: .locomo .faceplate-ask .faceplate-send .agent-screen
+# /tmp/.locomo.*: Music exchange; /tmp/.agent-screen: user-authorized app-only capture; /tmp/.agent-display: one approved Display snapshot.
+tmp: .locomo .faceplate-ask .faceplate-send .agent-screen .agent-display
