@@ -381,6 +381,7 @@ private struct PhoneTabs: View {
 
 struct LocomoView: View {
     @EnvironmentObject var model: AgentModel
+    @StateObject private var usbSync = LocomoUsbSync()
     let remove: () -> Void
 
     var body: some View {
@@ -391,8 +392,48 @@ struct LocomoView: View {
                 Button("Remove Plugin", action: remove)
                     .disabled(model.locomoRunning)
             }
+            Section("Sync over USB") {
+                HStack {
+                    if usbSync.devices.isEmpty {
+                        Label("No Violet phone on USB", systemImage: "cable.connector.slash")
+                            .foregroundStyle(.secondary)
+                    } else if usbSync.devices.count == 1, let dev = usbSync.devices.first {
+                        Label(dev.label, systemImage: "cable.connector")
+                    } else {
+                        Picker("Phone", selection: $usbSync.selectedDeviceID) {
+                            ForEach(usbSync.devices) { dev in
+                                Text(dev.label).tag(dev.id)
+                            }
+                        }
+                    }
+                    Spacer()
+                    Button("Refresh") { usbSync.refreshDevices() }
+                        .disabled(usbSync.syncing || usbSync.scanning)
+                }
+                HStack {
+                    Button("Sync Favorites") { usbSync.startSync(all: false) }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(usbSync.syncing || usbSync.devices.isEmpty)
+                    Button("Sync All") { usbSync.startSync(all: true) }
+                        .disabled(usbSync.syncing || usbSync.devices.isEmpty)
+                    if usbSync.syncing {
+                        Button("Stop") { usbSync.cancel() }
+                    }
+                }
+                if usbSync.syncing {
+                    if let fraction = usbSync.progress {
+                        ProgressView(value: fraction)
+                    } else {
+                        ProgressView().controlSize(.small)
+                    }
+                }
+                Text(usbSync.error ?? usbSync.status)
+                    .font(.callout)
+                    .foregroundStyle(usbSync.error == nil ? Color.secondary : Color.red)
+            }
         }
         .formStyle(.grouped)
+        .onAppear { usbSync.refreshDevices() }
     }
 }
 

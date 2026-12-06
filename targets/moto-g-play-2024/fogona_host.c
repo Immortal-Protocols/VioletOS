@@ -52,6 +52,22 @@ static int is_violet_fogona(libusb_device *dev, libusb_device_handle **out_handl
     return 0;
 }
 
+static int valid_data_relpath(const char *rel) {
+    if (!strcmp(rel, ".publish-code") || !strcmp(rel, ".publish-key")) return 1;
+    if (!rel[0] || rel[0] == '/' || rel[0] == '.') return 0;
+    const char *p = rel;
+    while (*p) {
+        const char *slash = strchr(p, '/');
+        size_t seg_len = slash ? (size_t)(slash - p) : strlen(p);
+        if (seg_len == 0 || (seg_len == 1 && p[0] == '.') ||
+            (seg_len == 2 && p[0] == '.' && p[1] == '.')) return 0;
+        if (!slash) break;
+        p = slash + 1;
+        if (!*p) return 0;
+    }
+    return 1;
+}
+
 static int dump_req(libusb_device_handle *h, uint8_t req) {
     unsigned char buf[3584];
     for (uint16_t chunk = 0; chunk < 256; chunk += 14) {
@@ -227,19 +243,23 @@ int main(int argc, char **argv) {
             fclose(f);
             if (rc == 0) fprintf(stderr, "Saved 360x800 screenshot to %s\n", argv[argi + 1]);
         }
-    } else if (!strncmp(cmd, "bundle-push=", 12) || !strcmp(cmd, "data-push=.publish-code") || !strcmp(cmd, "data-push=.publish-key")) {
-        /* bundle-push=NAME[:TITLE] < FILE.vbdl, as moto-package's: each
-         * 64 KiB block as one bulk transfer on EP1 OUT after 0x4b (or, on an
-         * image without the endpoint, as 4 KiB control writes, 0x4a), then a
-         * commit (0x49) the Open Runtime acknowledges (0x48); an empty block
-         * ends it. */
-        const int provisioning = !strncmp(cmd, "data-push=", 10);
-        const char *spec = provisioning ? cmd + 10 : cmd + 12, *colon = strchr(spec, ':');
+    } else if (!strncmp(cmd, "bundle-push=", 12) || !strncmp(cmd, "data-push=", 10)) {
+        /* bundle-push=NAME[:TITLE] < FILE.vbdl or data-push=RELPATH < FILE, as
+         * moto-package's: each 64 KiB block as one bulk transfer on EP1 OUT
+         * after 0x4b (or, on an image without the endpoint, as 4 KiB control
+         * writes, 0x4a), then a commit (0x49) the Open Runtime acknowledges
+         * (0x48); an empty block ends it. */
+        const int is_data = !strncmp(cmd, "data-push=", 10);
+        const char *spec = is_data ? cmd + 10 : cmd + 12, *colon = strchr(spec, ':');
+        const int provisioning = is_data && (!strcmp(spec, ".publish-code") || !strcmp(spec, ".publish-key"));
         char full[192];
-        int fl = provisioning ? snprintf(full, sizeof full, "data/%s", spec)
+        int fl = is_data ? snprintf(full, sizeof full, "data/%s", spec)
                        : colon ? snprintf(full, sizeof full, "bundle/%.*s\t%s", (int)(colon - spec), spec, colon + 1)
                        : snprintf(full, sizeof full, "bundle/%s", spec);
-        if (fl < 8 || fl >= (int)sizeof full) { fprintf(stderr, "bundle-push=NAME[:TITLE] < FILE.vbdl\n"); rc = LIBUSB_ERROR_INVALID_PARAM; }
+        if ((is_data && (!valid_data_relpath(spec) || fl < 6)) || (!is_data && fl < 8) || fl >= (int)sizeof full) {
+            fprintf(stderr, "%s\n", is_data ? "data-push=RELPATH < FILE (no leading / or ..)" : "bundle-push=NAME[:TITLE] < FILE.vbdl");
+            rc = LIBUSB_ERROR_INVALID_PARAM;
+        }
         static unsigned char block[65536];
         size_t total = 0;
         unsigned char state[12];
@@ -247,21 +267,23 @@ int main(int argc, char **argv) {
         struct libusb_config_descriptor *cfg = NULL;
         /* macOS leaves a vendor-class device unconfigured: select the
          * configuration, which also starts the handset's bulk endpoint. */
-        if (libusb_get_configuration(h, &active) == 0 && active != 1) libusb_set_configuration(h, 1);
-        if (libusb_get_active_config_descriptor(libusb_get_device(h), &cfg) == 0) {
-            const struct libusb_interface_descriptor *id = cfg->bNumInterfaces ? &cfg->interface[0].altsetting[0] : NULL;
-            for (int e = 0; id && e < id->bNumEndpoints; e++)
-                if (id->endpoint[e].bEndpointAddress == 0x01 && (id->endpoint[e].bmAttributes & 3) == 2)
-                    bulk = libusb_claim_interface(h, 0) == 0;
-            libusb_free_config_descriptor(cfg);
+        if (rc >= 0) {
+            if (libusb_get_configuration(h, &active) == 0 && active != 1) libusb_set_configuration(h, 1);
+            if (libusb_get_active_config_descriptor(libusb_get_device(h), &cfg) == 0) {
+                const struct libusb_interface_descriptor *id = cfg->bNumInterfaces ? &cfg->interface[0].altsetting[0] : NULL;
+                for (int e = 0; id && e < id->bNumEndpoints; e++)
+                    if (id->endpoint[e].bEndpointAddress == 0x01 && (id->endpoint[e].bmAttributes & 3) == 2)
+                        bulk = libusb_claim_interface(h, 0) == 0;
+                libusb_free_config_descriptor(cfg);
+            }
+            fprintf(stderr, "Sending over %s transfers\n", bulk ? "bulk" : "control");
         }
-        fprintf(stderr, "Sending over %s transfers\n", bulk ? "bulk" : "control");
         struct timespec t0, t1;
         clock_gettime(CLOCK_MONOTONIC, &t0);
         while (rc >= 0) {
             size_t n = 0, got;
             while (n < sizeof block && (got = fread(block + n, 1, sizeof block - n, stdin)) > 0) n += got;
-            if (!n && !total) { fprintf(stderr, "bundle-push: empty input\n"); rc = LIBUSB_ERROR_INVALID_PARAM; break; }
+            if (!n && !total) { fprintf(stderr, "%s: empty input\n", is_data ? "data-push" : "bundle-push"); rc = LIBUSB_ERROR_INVALID_PARAM; break; }
             if (n && bulk) {
                 int xfer = 0, w = libusb_control_transfer(h, 0x40, 0x4b, 0, 0, NULL, 0, 3000);
                 if (w < 0) { rc = w; break; }
@@ -305,6 +327,8 @@ int main(int argc, char **argv) {
         clock_gettime(CLOCK_MONOTONIC, &t1);
         double secs = (double)(t1.tv_sec - t0.tv_sec) + (double)(t1.tv_nsec - t0.tv_nsec) / 1e9;
         if (rc >= 0 && provisioning) puts("Phone publishing code committed.");
+        else if (rc >= 0 && is_data) printf("\nSaved /%s (%zu bytes in %.1f s, %.2f MB/s).\n",
+                            full, total, secs, secs > 0 ? total / secs / 1e6 : 0);
         else if (rc >= 0) printf("\nInstalled bundle /apps/%.*s (%zu bytes in %.1f s, %.2f MB/s).\n",
                             colon ? (int)(colon - spec) : (int)strlen(spec), spec, total, secs, secs > 0 ? total / secs / 1e6 : 0);
         if (bulk) libusb_release_interface(h, 0);
@@ -316,7 +340,7 @@ int main(int argc, char **argv) {
         if (rc == 0) fprintf(stderr, "Sent reboot (0x5f)\n");
     } else {
         rc = LIBUSB_ERROR_INVALID_PARAM;
-        fprintf(stderr, "Usage: %s [--location HEX] [list|status|wifi-health|log|all|touch X Y DOWN|fp ...|screenshot OUT|bundle-push=NAME[:TITLE] < FILE|mic-record|mic-stop|mic-play|reboot-bootloader|reboot]\n", argv[0]);
+        fprintf(stderr, "Usage: %s [--location HEX] [list|status|wifi-health|log|all|touch X Y DOWN|fp ...|screenshot OUT|bundle-push=NAME[:TITLE] < FILE|data-push=RELPATH < FILE|mic-record|mic-stop|mic-play|reboot-bootloader|reboot]\n", argv[0]);
     }
 
     if (rc < 0) fprintf(stderr, "%s: %s\n", cmd, libusb_error_name(rc));

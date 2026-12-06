@@ -38,16 +38,25 @@ pub fn song(id: &str) -> Option<&'static Song> {
     }
     BY_ID.get_or_init(|| all().iter().map(|s| (s.id, s)).collect()).get(id).copied()
 }
-/// The library's tracks into `tracks` (those not there yet at the end, in the library's
-/// order); one already there (from library.json) keeps its favourite and its plays and takes
-/// the library's title, tape and length.
+/// The library's tracks into `tracks` (real Mac Locomo tracks first, then Music's own
+/// mixtapes in the library's order); one already there (from library.json) keeps its
+/// favourite and its plays and takes the library's title, tape and length.
 pub fn include(tracks: &mut Vec<Track>, local: &mut std::collections::HashSet<String>) {
-    for t in tracks.iter_mut() {
+    let mut mac = Vec::new();
+    let mut own = Vec::new();
+    let mut have = std::collections::HashSet::new();
+    for mut t in tracks.drain(..) {
         if let Some(s) = song(&t.id) {
-            (t.title, t.station, t.duration_ms) = (s.title.into(), s.tape.into(), s.length() / 48);
+            if have.insert(s.id) {
+                (t.title, t.station, t.duration_ms) = (s.title.into(), s.tape.into(), s.length() / 48);
+                own.push(t);
+            }
+        } else {
+            mac.push(t);
         }
     }
-    let have: std::collections::HashSet<String> = tracks.iter().filter(|t| song(&t.id).is_some()).map(|t| t.id.clone()).collect();
+    tracks.extend(mac);
+    tracks.extend(own);
     for s in all() {
         local.insert(s.id.into());
         if !have.contains(s.id) {
@@ -64,12 +73,48 @@ pub fn include(tracks: &mut Vec<Track>, local: &mut std::collections::HashSet<St
         }
     }
 }
-/// The Mac's library arrives: it replaces Locomo's tracks; Music's own mixtapes stay, with
-/// their favourites and plays (after the Mac's, as `include` leaves them). `local` is the
-/// tracks on the phone, scanned again by the caller.
+/// The Mac's library arrives: it replaces Locomo's tracks while preserving any cached metadata
+/// (`created_at`, `played`, `remake`, non-empty `station`, non-zero `duration_ms`) omitted by
+/// a relay page; Music's own mixtapes stay, with their favourites and plays (after the Mac's,
+/// as `include` leaves them). `local` is the tracks on the phone, scanned again by the caller.
 pub fn take_in(tracks: &mut Vec<Track>, from_mac: Vec<Track>, local: &mut std::collections::HashSet<String>) {
-    let own: Vec<Track> = tracks.drain(..).filter(|t| song(&t.id).is_some()).collect();
-    tracks.extend(from_mac.into_iter().filter(|t| song(&t.id).is_none()));
+    let mut prev_mac: HashMap<String, Track> = HashMap::new();
+    let mut own: Vec<Track> = Vec::new();
+    for t in tracks.drain(..) {
+        if song(&t.id).is_some() {
+            own.push(t);
+        } else {
+            prev_mac.entry(t.id.to_lowercase()).or_insert(t);
+        }
+    }
+    let mut seen_mac = std::collections::HashSet::new();
+    for mut t in from_mac {
+        if song(&t.id).is_some() || t.id.is_empty() {
+            continue;
+        }
+        let key = t.id.to_lowercase();
+        if !seen_mac.insert(key.clone()) {
+            continue;
+        }
+        t.id = key.clone();
+        if let Some(prev) = prev_mac.get(&key) {
+            if t.created_at <= 0 && prev.created_at > 0 {
+                t.created_at = prev.created_at;
+            }
+            if t.station.is_empty() && !prev.station.is_empty() {
+                t.station = prev.station.clone();
+            }
+            if t.duration_ms == 0 && prev.duration_ms > 0 {
+                t.duration_ms = prev.duration_ms;
+            }
+            if t.title.is_empty() && !prev.title.is_empty() {
+                t.title = prev.title.clone();
+            }
+            t.played |= prev.played;
+            t.remake |= prev.remake;
+        }
+        tracks.push(t);
+    }
     tracks.extend(own);
     include(tracks, local);
 }
@@ -324,5 +369,82 @@ mod tests {
         let fav = tracks.iter().find(|t| t.id == "locomo-techno-2-december-2").unwrap();
         assert!(fav.favorite && fav.played && fav.station == "2 December");
         assert_eq!(tracks.iter().filter(|t| t.id == "locomo-techno-2-december-2").count(), 1);
+    }
+
+    #[test]
+    fn include_orders_mac_tracks_ahead_of_synth() {
+        let synth_first = Track {
+            id: "faceplate-tape-0".into(),
+            title: "old".into(),
+            station: "Field tape".into(),
+            duration_ms: 1,
+            favorite: true,
+            played: false,
+            remake: false,
+            created_at: 0,
+        };
+        let mac_second = Track {
+            id: "mac-uuid-1".into(),
+            title: "Velvet Espresso".into(),
+            station: "Cool Jazz".into(),
+            duration_ms: 154_000,
+            favorite: true,
+            played: false,
+            remake: false,
+            created_at: 1_796_202_000,
+        };
+        let mut tracks = vec![synth_first, mac_second];
+        let mut local = HashSet::new();
+        include(&mut tracks, &mut local);
+        assert_eq!(tracks[0].id, "mac-uuid-1");
+        assert_eq!(tracks[0].station, "Cool Jazz");
+        assert_eq!(tracks[0].duration_ms, 154_000);
+        assert_eq!(tracks[0].created_at, 1_796_202_000);
+        assert!(tracks[0].favorite);
+        assert_eq!(tracks[1].id, "faceplate-tape-0");
+        assert!(tracks[1].favorite);
+        assert_eq!(tracks.len(), 1 + 153);
+    }
+
+    #[test]
+    fn take_in_preserves_lan_metadata_across_relay_sync() {
+        let lan_track = Track {
+            id: "A1B2C3D4-0000-0000-0000-000000000001".into(),
+            title: "Late Night Train".into(),
+            station: "Lo-Fi Hip-Hop".into(),
+            duration_ms: 182_340,
+            favorite: false,
+            played: true,
+            remake: true,
+            created_at: 1_796_250_600_000,
+        };
+        let mut tracks = Vec::new();
+        let mut local = HashSet::new();
+        take_in(&mut tracks, vec![lan_track], &mut local);
+        assert_eq!(tracks[0].id, "a1b2c3d4-0000-0000-0000-000000000001");
+        assert_eq!(tracks[0].created_at, 1_796_250_600_000);
+
+        // Now simulate a Relay browse sync where created_at/played/remake are omitted (0/false)
+        // and favorite was toggled on the Mac, plus a duplicate entry from page shift.
+        let relay_track = Track {
+            id: "a1b2c3d4-0000-0000-0000-000000000001".into(),
+            title: "Late Night Train".into(),
+            station: "Lo-Fi Hip-Hop".into(),
+            duration_ms: 182_340,
+            favorite: true,
+            played: false,
+            remake: false,
+            created_at: 0,
+        };
+        take_in(&mut tracks, vec![relay_track.clone(), relay_track], &mut local);
+        assert_eq!(tracks.len(), 1 + 153);
+        let t = &tracks[0];
+        assert_eq!(t.id, "a1b2c3d4-0000-0000-0000-000000000001");
+        assert_eq!(t.station, "Lo-Fi Hip-Hop");
+        assert_eq!(t.duration_ms, 182_340);
+        assert_eq!(t.created_at, 1_796_250_600_000);
+        assert!(t.favorite);
+        assert!(t.played);
+        assert!(t.remake);
     }
 }
