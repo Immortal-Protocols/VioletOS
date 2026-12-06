@@ -1,5 +1,7 @@
 # VioletOS
 
+[![Runtime formally verified](https://github.com/Immortal-Protocols/VioletOS/actions/workflows/runtime-proofs.yml/badge.svg?branch=main)](https://github.com/Immortal-Protocols/VioletOS/actions/workflows/runtime-proofs.yml)
+
 VioletOS is a smartphone operating system built on the seL4 microkernel. VioletOS officially supports the Moto G Pure (XT2163DL) and Moto G Play 2024 (XT2413-2, RETUS). It also runs in QEMU on a Mac. All three run directly on seL4. Drivers and services are separate seL4 processes, mostly written in Rust. Apps come in two kinds:
 
 - **System components** (the boot [launcher](apps/launcher/README.md)) are small `no_std` Rust programs that talk to **Runtime**, VioletOS's own app interface.
@@ -162,7 +164,7 @@ Code that differs between QEMU and the handset lives under `targets/` behind a c
 | If you want to change… | Start here | Where it runs |
 | --- | --- | --- |
 | Home, Settings or another app's screen | Its folder under [apps/open](apps/open); the shared look (paper, icons, buttons) is [paper.rs](apps/lib/violet/src/paper.rs). `HOME_PREVIEW=out.raw cargo test -p home` and `SETTINGS_PREVIEW=dir cargo test -p settings` draw previews on the Mac. | Moto and QEMU |
-| What built-in apps can ask for | [protocol.rs](runtime/protocol.rs) defines the keys; [process.rs](runtime/process.rs) decides who may use them and routes them. | Moto and QEMU |
+| What built-in apps can ask for | [protocol.rs](runtime/protocol.rs) defines the keys; [router.rs](runtime/router.rs) decides who may use them and routes them (verified with Kani in [runtime/verify](runtime/verify/README.md)); [process.rs](runtime/process.rs) connects it to seL4 IPC. | Moto and QEMU |
 | Which Linux calls open apps get | [syscall.rs](runtime/open/syscall.rs), with [sockets.rs](runtime/open/sockets.rs) (its sockets and resolver: [net.rs](runtime/open/net.rs), in the [network bridge](services/net/README.md) on AArch64), [device.rs](runtime/open/device.rs) for `/dev/violet` and the app list, and [vfs.rs](runtime/open/vfs.rs) with [fs.rs](runtime/open/fs.rs) for files (`/data` in the [file bridge](services/files/README.md) on AArch64). | Moto and QEMU |
 | How open apps are loaded and paged | The [process manager](system/procmgr/README.md): [procmgr.rs](system/procmgr/procmgr.rs), [server.rs](system/procmgr/server.rs) and [pool.rs](runtime/open/pool.rs); the Open Runtime's side is [memory.rs](runtime/open/memory.rs). | Moto and QEMU |
 | What goes into `/apps` | [build_initfs.py](tools/build_initfs.py); Python itself comes from [build_python.py](tools/build_python.py). | Build host |

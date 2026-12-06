@@ -3,6 +3,8 @@
 #![allow(dead_code)]
 #[path = "../../../runtime/protocol.rs"]
 mod protocol;
+#[path = "../../../runtime/router.rs"]
+mod router;
 include!("service.rs");
 
 mod hardware {

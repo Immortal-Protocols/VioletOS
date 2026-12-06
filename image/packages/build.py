@@ -318,6 +318,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         body = "process::run()"
         if name == "runtime":
             modules["lanes"] = repo / "runtime/lanes.rs"
+            modules["router"] = repo / "runtime/router.rs"
             body = "if identity>=15 {lanes::work(identity-15+4)} else {process::run()}"
         if name == "touch":
             if touch_backend is not None:
