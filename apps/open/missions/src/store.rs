@@ -152,6 +152,9 @@ pub fn encode_cache(missions: &[Mission]) -> String {
         }
         out.push('{');
         out.push_str(&format!("\"number\":{}", m.number));
+        if let Some(points) = m.points {
+            out.push_str(&format!(",\"points\":{points}"));
+        }
         out.push_str(",\"title\":");
         json::push_escaped(&mut out, &m.title);
         out.push_str(",\"category\":");
@@ -162,6 +165,8 @@ pub fn encode_cache(missions: &[Mission]) -> String {
         out.push_str(&format!(",\"closed\":{}", m.closed));
         out.push_str(",\"summary\":");
         json::push_escaped(&mut out, &m.summary);
+        out.push_str(",\"problem\":");
+        json::push_escaped(&mut out, &m.problem);
         out.push_str(",\"goal\":");
         json::push_escaped(&mut out, &m.goal);
         out.push_str(",\"criteria\":");
@@ -213,6 +218,7 @@ pub fn decode_cache(raw: &str) -> Option<Vec<Mission>> {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        let problem = item.get("problem").and_then(|v| v.as_str()).unwrap_or("").to_string();
         let goal = item
             .get("goal")
             .and_then(|v| v.as_str())
@@ -231,20 +237,25 @@ pub fn decode_cache(raw: &str) -> Option<Vec<Mission>> {
             .unwrap_or("")
             .to_string();
 
-        missions.push(Mission {
+        let mut mission = Mission {
             number,
+            points: item.get("points").and_then(|v| v.as_u64())
+                .and_then(|points| u32::try_from(points).ok()).filter(|&points| points > 0),
             title: title.to_string(),
             category,
             tier,
             featured,
             closed,
             summary,
+            problem,
             goal,
             criteria,
             hints,
             url,
             updated_at,
-        });
+        };
+        crate::model::fill_original_briefing(&mut mission);
+        missions.push(mission);
     }
     sort_missions(&mut missions);
     Some(missions)
@@ -430,12 +441,14 @@ mod tests {
 
         let missions = vec![Mission {
             number: 182,
+            points: Some(480),
             title: "Fuzz Syscall Paths & Sentinel Policy".into(),
             category: Category::Security,
             tier: Tier::Boss,
             featured: false,
             closed: false,
             summary: "Audit path traversal & \"dot\" files".into(),
+            problem: "A real problem to solve.".into(),
             goal: "Verify isolation.\n\nNo escapes allowed.".into(),
             criteria: vec![
                 "Deny /tmp/.faceplate-send".into(),

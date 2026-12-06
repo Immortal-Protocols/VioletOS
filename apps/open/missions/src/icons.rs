@@ -227,6 +227,7 @@ pub fn draw_category(
 
 /// Draw the Featured Hero card's right-hand dot-matrix illustration:
 /// a subtle dot-matrix halo behind the bold 16x16 category emblem.
+#[allow(dead_code)]
 pub fn draw_featured_art(
     cv: &mut Canvas,
     category: Category,

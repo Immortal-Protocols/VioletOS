@@ -24,6 +24,8 @@ pub struct Face<'a> {
     pub lead: bool,
     /// its application runs: a lamp at the top right
     pub running: bool,
+    /// A recently installed app has an accent outline and label until it opens.
+    pub new_install: bool,
     /// a row of the index layout: its name in `readout-sm`
     pub index: bool,
     /// the picture left out (a row's, while Home is edited: its key stands there)
@@ -116,7 +118,15 @@ fn draw_tile(canvas: &mut Canvas, fonts: &Typography, r: Rect, (width, height): 
     let boxes = &fp::look().boxes;
     let (fill, ink) = tones(face.lead, face.pressed);
     canvas.set_clip(visible);
-    fp::tile(canvas, if inset { r.inset(fp::px(fp::tokens::press::TRAVEL)) } else { r }, fill);
+    let frame = if inset { r.inset(fp::px(fp::tokens::press::TRAVEL)) } else { r };
+    if face.new_install {
+        let stroke = fp::px(1.0);
+        let radius = fp::look().corner.tile * fp::SCALE;
+        fp::tile(canvas, frame, boxes.accent);
+        canvas.round_rect(frame.inset(stroke), (radius - stroke as f32).max(0.0), fill);
+    } else {
+        fp::tile(canvas, frame, fill);
+    }
     let x = r.x0 as f32 / fp::SCALE;
     let y = r.y0 as f32 / fp::SCALE;
     let w = r.width() as f32 / fp::SCALE;
@@ -138,15 +148,37 @@ fn draw_tile(canvas: &mut Canvas, fonts: &Typography, r: Rect, (width, height): 
         (x + layout::PAD_LG, y + h - layout::PAD_LG - side, (fp::Hold::Start, fp::Hold::End))
     };
     let label_top = if bar { y + (h - style.line) / 2.0 } else { y + layout::PAD_LG };
-    let label_edge = if bar { fp::px(pic_x - layout::SEAM) } else { r.x1 - fp::px(layout::PAD_LG) };
-    canvas.set_clip(visible.intersect(Rect::new(r.x0, r.y0, label_edge, r.y1)));
-    if rigid {
-        rigid_label(canvas, fonts, style.into(), face.label, x + layout::PAD_LG, label_top, r.y0, ink);
+    let edge = if bar { pic_x - layout::SEAM } else { x + w - layout::PAD_LG };
+    let badge_style = fp::t().caption;
+    let label_x = x + layout::PAD_LG;
+    let label_edge = if face.new_install {
+        edge - fonts.width(badge_style, "New") - space::S8
     } else {
-        fonts.label(canvas, style, face.label, x + layout::PAD_LG, label_top, ink);
+        edge
+    };
+    let fitted;
+    let label = if face.new_install {
+        fitted = fonts.fit(style, face.label, (label_edge - label_x).max(0.));
+        fitted.as_str()
+    } else {
+        face.label
+    };
+    canvas.set_clip(visible.intersect(Rect::new(r.x0, r.y0, fp::px(label_edge), r.y1)));
+    if rigid {
+        rigid_label(canvas, fonts, style.into(), label, label_x, label_top, r.y0, ink);
+    } else {
+        fonts.label(canvas, style, label, label_x, label_top, ink);
     }
     canvas.set_clip(visible);
-    if face.running && !bar {
+    if face.new_install {
+        let badge_x = edge - fonts.width(badge_style, "New");
+        let badge_top = label_top + (style.line - badge_style.line) / 2.0;
+        if rigid {
+            rigid_label(canvas, fonts, badge_style.into(), "New", badge_x, badge_top, r.y0, boxes.accent);
+        } else {
+            fonts.label(canvas, badge_style, "New", badge_x, badge_top, boxes.accent);
+        }
+    } else if face.running && !bar {
         let lamp = size::LAMP_MD / 2.0;
         canvas.circle(
             (x + w - layout::PAD_LG - lamp) * fp::SCALE,
@@ -384,7 +416,7 @@ mod tests {
     use super::*;
 
     fn face() -> Face<'static> {
-        Face { label: "Calculator", picture: "calculator", frame: 0, live: None, pressed: false, lead: false, running: true, index: false, bare: false }
+        Face { label: "Calculator", picture: "calculator", frame: 0, live: None, pressed: false, lead: false, running: true, new_install: false, index: false, bare: false }
     }
 
     /// A tile moved down by one device row is the same tile one row lower, its name too (it
@@ -453,6 +485,7 @@ mod tests {
                     pressed: false,
                     lead: false,
                     running: false,
+                    new_install: false,
                     index: false,
                     bare: false,
                 };

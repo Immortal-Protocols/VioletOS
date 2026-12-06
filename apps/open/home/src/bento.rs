@@ -831,6 +831,7 @@ impl Home {
             // the first tile may lead: the black of a strong key, with light print
             lead: i == 0 && look.is("tones", "lead") && !self.index,
             running,
+            new_install: self.layout.new_apps.contains(&app.name) && !self.editing,
             index: self.index,
             bare: bar && self.editing && !self.index,
         };

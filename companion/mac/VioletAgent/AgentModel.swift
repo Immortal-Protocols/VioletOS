@@ -173,6 +173,7 @@ final class AgentModel: ObservableObject {
     private struct Build {
         let id = UUID()
         let task: Int
+        var mission: UInt64?
         let started = Date()
         var request = ""
         var running = false
@@ -184,6 +185,12 @@ final class AgentModel: ObservableObject {
     private var building: Build?
     private var pendingBuildLink: (label: String, url: String)?
     private var builderReply = ""
+    @Published private(set) var missionBuilds: [MissionBuild] = []
+    @Published private(set) var missionBuildError: String?
+    private let missionStore: MissionBuildStore
+    private var missionDelivery: (number: UInt64, token: UUID)?
+    private var missionStoreUnreadable = false
+    private var phoneHello = false
     /// Whether the phone has Python (its hello says); nil until it says.
     private var phonePython: Bool?
     private var phonePythonHTTPS: Bool?
@@ -251,6 +258,7 @@ final class AgentModel: ObservableObject {
         githubSharingDismissed = UserDefaults.standard.bool(forKey: githubSharingDismissedKey)
         self.phone = phone
         support = directory
+        missionStore = MissionBuildStore(directory: directory.appendingPathComponent("mission-builds"))
         workspace = directory.appendingPathComponent("workspace")
         shield = Shield(dataDirectory: directory.appendingPathComponent("shield"))
         repo = host.repo
@@ -264,6 +272,7 @@ final class AgentModel: ObservableObject {
         if let environment = VoiceAgent.environment(repo: repo) {
             voiceModelsDownloaded = fm.fileExists(atPath: environment.appendingPathComponent(".violet-voice-models-ready").path)
         }
+        restoreMissionBuilds()
         loadCachedPhoneApps()
         refreshAppBackends()
         handsetDictation.onStateChange = { [weak self] in self?.refreshLocalModels() }
@@ -1026,6 +1035,12 @@ final class AgentModel: ObservableObject {
         accountCheck = nil
         if let current = building {
             building = nil
+            if let mission = current.mission {
+                updateMission(mission) { job in
+                    job.stage = job.artifact == nil ? .failed : .ready
+                    job.detail = job.artifact == nil ? "Build interrupted. Try again when ready." : ""
+                }
+            }
             host.buildServices.builds.finish(current.id)
         }
         reapBuilder()
@@ -1082,6 +1097,7 @@ final class AgentModel: ObservableObject {
                 self.codexSignIn = .required
                 self.startLocalInklingStack()
             }
+            self.runQueuedMission()
         })
     }
 
@@ -1103,7 +1119,7 @@ final class AgentModel: ObservableObject {
         builder.onProgress = { [weak self, weak builder] p in
             guard let self, let builder, self.builder === builder, let b = self.building else { return }
             self.log("builder: \(p)")
-            self.agent.buildProgress(b.task, p)
+            if b.mission == nil { self.agent.buildProgress(b.task, p) }
         }
         builder.onTool = { [weak self, weak builder] tool, args, done in
             guard let self, let builder, self.builder === builder, self.building?.running == true else {
@@ -1141,6 +1157,11 @@ final class AgentModel: ObservableObject {
             }
             guard tool == "install_app" else {
                 return done(["success": false, "contentItems": [["type": "inputText", "text": "Unknown tool \(tool)"]]])
+            }
+            if let mission = self.building?.mission {
+                return self.stageMissionArtifact(mission, args) { ok, text in
+                    done(["success": ok, "contentItems": [["type": "inputText", "text": text]]])
+                }
             }
             if let b = self.building { self.agent.buildProgress(b.task, "Installing \(args["title"] ?? "the app") on the phone.") }
             let task = self.building?.task
@@ -1237,11 +1258,13 @@ final class AgentModel: ObservableObject {
             guard ready else {
                 self.codexState = "Local Inkling server unavailable on port \(server.port)"
                 self.setAppBackend(nil, label: "")
+                self.runQueuedMission()
                 return
             }
             self.setAppBackend(.chat(port: server.port), label: "Inkling 2 Mini (local)")
             self.codexState = "Local Inkling 2 Mini ready (port \(server.port))"
             self.startVoice(login: nil, nanoPort: server.port)
+            self.runQueuedMission()
         }
     }
 
@@ -1259,6 +1282,10 @@ final class AgentModel: ObservableObject {
         }
         worker.onInstall = { [weak self, weak worker] name, title, path in
             guard let self, let worker, self.localBuilder === worker, let id = self.building?.id else { return }
+            if let mission = self.building?.mission {
+                self.stageMissionArtifact(mission, ["name": name, "title": title, "path": path]) { _, _ in }
+                return
+            }
             self.localInstallPending = true
             self.install(["name": name, "title": title, "path": path], fromBuilder: true) { ok, text in
                 guard self.building?.id == id else { return }
@@ -1288,7 +1315,166 @@ final class AgentModel: ObservableObject {
         buildEnded(result.ok, expectsInstall: result.ok)
     }
 
-    private func startBuild(_ task: Int, _ request: String) {
+    private func restoreMissionBuilds() {
+        do {
+            missionBuilds = try missionStore.load()
+            var recovered = missionBuilds
+            for i in recovered.indices {
+                switch recovered[i].stage {
+                case .building, .installing:
+                    if recovered[i].artifact != nil {
+                        recovered[i].stage = .ready
+                        recovered[i].detail = ""
+                    } else {
+                        recovered[i].stage = .failed
+                        recovered[i].detail = "Build interrupted. Try again when ready."
+                    }
+                default: break
+                }
+            }
+            if !recovered.isEmpty { _ = saveMissions(recovered) }
+        } catch {
+            missionStoreUnreadable = true
+            missionBuildError = "Violet Agent couldn’t read the saved builds."
+            log("mission builds: \(error.localizedDescription)")
+        }
+    }
+
+    @discardableResult
+    private func saveMissions(_ jobs: [MissionBuild]) -> Bool {
+        do {
+            try missionStore.save(jobs)
+            missionBuilds = jobs
+            missionBuildError = nil
+            return true
+        } catch {
+            missionBuildError = "Violet Agent couldn’t save the build. Check space on this Mac."
+            log("mission builds: \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    @discardableResult
+    private func updateMission(_ number: UInt64, _ change: (inout MissionBuild) -> Void) -> Bool {
+        guard let index = missionBuilds.firstIndex(where: { $0.id == number }) else { return false }
+        var jobs = missionBuilds
+        change(&jobs[index])
+        guard saveMissions(jobs) else { return false }
+        sendMissionStatus(jobs[index])
+        return true
+    }
+
+    private func sendMissionStatus(_ job: MissionBuild) {
+        guard online else { return }
+        link.send(["t": "mission_build", "number": job.id, "title": job.title, "stage": job.stage.rawValue])
+    }
+
+    private func submitMission(_ mission: AppMission) {
+        if let job = missionBuilds.first(where: { $0.id == mission.number }) {
+            sendMissionStatus(job)
+            return
+        }
+        // Always persist the user's intent before starting a worker. A read error
+        // leaves the previous history on disk until it can be opened again.
+        guard !missionStoreUnreadable else {
+            link.send(["t": "mission_build", "number": mission.number, "title": mission.title, "stage": "failed"])
+            return
+        }
+        let job = MissionBuild(mission)
+        if saveMissions(missionBuilds + [job]) {
+            sendMissionStatus(job)
+            runQueuedMission()
+        } else {
+            link.send(["t": "mission_build", "number": job.id, "title": job.title, "stage": "failed"])
+        }
+    }
+
+    func retryMission(_ job: MissionBuild) {
+        guard missionBuilds.first(where: { $0.id == job.id })?.stage == .failed else { return }
+        guard updateMission(job.id, {
+            $0.stage = $0.artifact == nil ? .queued : .ready
+            $0.detail = ""
+        }) else { return }
+        if job.artifact != nil { deliverReadyMission() }
+        else { runQueuedMission() }
+    }
+
+    private func runQueuedMission() {
+        guard started, phone != nil, building == nil, accountCheck == nil,
+              activeLogin != nil || !codexState.hasPrefix("Starting Local Inkling"),
+              let job = missionBuilds.first(where: { $0.stage == .queued }) else { return }
+        let instructions = """
+        Build and test this app in the current phone's app workspace. Use the install_app handoff once the verified artifact is ready. Violet Agent takes care of delivery to the paired phone. Keep the source local.
+
+        \(job.brief)
+        """
+        startBuild(-1, instructions, mission: job.id)
+    }
+
+    private func stageMissionArtifact(_ number: UInt64, _ args: [String: Any], _ done: (Bool, String) -> Void) {
+        guard missionBuilds.first(where: { $0.id == number })?.artifact == nil else {
+            return done(false, "An app artifact is already queued for this mission.")
+        }
+        prepareInstall(args, fromBuilder: true) { artifact, data, error in
+            guard let artifact, let data else { return done(false, error) }
+            guard data.count <= 8 << 20 else { return done(false, "This app is larger than the phone’s install limit.") }
+            do { try missionStore.saveArtifact(data, for: number) }
+            catch { return done(false, "Violet Agent couldn’t save the compiled app.") }
+            guard updateMission(number, { $0.artifact = artifact }) else {
+                return done(false, "Violet Agent couldn’t record the compiled app.")
+            }
+            done(true, "Saved for delivery by Violet Agent. Delivery is independent of this build session.")
+        }
+    }
+
+    private func finishMissionBuild(_ number: UInt64, cancelled: Bool) {
+        updateMission(number) { job in
+            if job.artifact != nil {
+                job.stage = .ready
+                job.detail = ""
+            } else {
+                job.stage = .failed
+                job.detail = cancelled ? "Build stopped." : "The builder didn’t save an app for delivery."
+                let reply = builderReply.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !reply.isEmpty { job.detail += " " + String(Self.stripURLs(reply).prefix(360)) }
+            }
+        }
+    }
+
+    private func deliverReadyMission() {
+        guard online, phoneHello, let peer = phone?.key, missionDelivery == nil, installs.isEmpty,
+              let job = missionBuilds.first(where: { $0.stage == .ready }) else { return }
+        guard let artifact = job.artifact,
+              let data = try? Data(contentsOf: missionStore.artifact(for: job.id)),
+              !data.isEmpty, data.count <= 8 << 20 else {
+            updateMission(job.id) {
+                $0.artifact = nil
+                $0.stage = .failed
+                $0.detail = "The saved app is missing. Retry to rebuild it."
+            }
+            if missionBuilds.first(where: { $0.id == job.id })?.stage == .failed { deliverReadyMission() }
+            return
+        }
+        guard updateMission(job.id, { $0.stage = .installing }) else { return }
+        let token = UUID()
+        missionDelivery = (job.id, token)
+        installArtifact(artifact, data: data, args: [:], fromBuilder: true, delivery: token) { [weak self] ok, detail in
+            guard let self, self.phone?.key == peer, self.missionDelivery?.token == token else { return }
+            self.missionDelivery = nil
+            let saved = self.updateMission(job.id) {
+                $0.stage = ok ? .installed : self.online ? .failed : .ready
+                $0.detail = self.online ? detail : ""
+            }
+            // The receipt is written before removing the staged payload.
+            if saved && ok {
+                try? FileManager.default.removeItem(at: self.missionStore.artifact(for: job.id))
+                self.refreshAppBackends()
+            }
+            if saved { self.deliverReadyMission() }
+        }
+    }
+
+    private func startBuild(_ task: Int, _ request: String, mission: UInt64? = nil) {
         guard phone != nil else {
             return agent.buildDone(task, status: "failed", result: "This phone is unpaired.")
         }
@@ -1302,7 +1488,7 @@ final class AgentModel: ObservableObject {
         }
         idleBuilder?.cancel()
         builderReply = ""
-        let build = Build(task: task, request: request)
+        let build = Build(task: task, mission: mission, request: request)
         building = build
         setActivity("building")
         refreshLocalModels()
@@ -1310,6 +1496,12 @@ final class AgentModel: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self, self.building?.id == build.id else { return }
                 self.building?.running = true
+                if let mission {
+                    guard self.updateMission(mission, { $0.stage = .building }) else {
+                        self.buildEnded(false)
+                        return
+                    }
+                }
                 guard await self.ensureWorkspace() else {
                     if self.building?.id == build.id {
                         self.builderReply = "The private app workspace could not be prepared."
@@ -1319,9 +1511,16 @@ final class AgentModel: ObservableObject {
                 }
                 guard self.building?.id == build.id else { return }
                 self.runBuild(build.id)
+                if mission != nil {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 15 * 60) { [weak self] in
+                        guard let self, self.building?.id == build.id else { return }
+                        self.builderReply = "The build reached its time limit."
+                        self.buildEnded(false)
+                    }
+                }
             }
         }
-        if host.buildServices.builds.queued > 0 {
+        if mission == nil && host.buildServices.builds.queued > 0 {
             agent.buildProgress(task, "Queued behind another build on this Mac…")
         }
         // Check the specific build again after the deadline. A cancelled or
@@ -1342,7 +1541,8 @@ final class AgentModel: ObservableObject {
                 self.reapBuilder()
                 return self.buildEnded(false)
             }
-            self.log("build \(current.task): \(current.request)")
+            if let mission = current.mission { self.log("building app mission #\(mission)") }
+            else { self.log("build \(current.task): \(current.request)") }
             if self.useCodexBuilder { self.builder?.say(current.request) }
             else if let local = self.localBuilder, local.ready { local.build(current.request) }
             else { self.buildEnded(false) }
@@ -1397,6 +1597,18 @@ final class AgentModel: ObservableObject {
         refreshLocalModels()
         host.buildServices.builds.finish(b.id)
         idleBuilder?.cancel()
+        if let mission = b.mission {
+            finishMissionBuild(mission, cancelled: b.cancelled)
+            reapBuilder()
+            if refreshBuilderAfterBuild {
+                refreshBuilderAfterBuild = false
+                startBuilder()
+            }
+            runQueuedMission()
+            deliverReadyMission()
+            return
+        }
+        defer { runQueuedMission() }
         let idle = DispatchWorkItem { [weak self] in
             if self?.building == nil { self?.reapBuilder() }
         }
@@ -1549,6 +1761,7 @@ final class AgentModel: ObservableObject {
                 log(up ? "phone online" : "phone offline")
                 lastPhoneVoiceNotice = nil
             }
+            if online != up { phoneHello = false }
             online = up
             idleSince = up ? nil : Date()
             refreshLocalModels()
@@ -1563,6 +1776,13 @@ final class AgentModel: ObservableObject {
                 let interrupted = installs
                 installs.removeAll()
                 for (name, (_, done)) in interrupted { log("install of \(name) cut off"); done(["ok": false, "error": "the phone went offline during the transfer"]) }
+                if let delivery = missionDelivery {
+                    missionDelivery = nil
+                    updateMission(delivery.number) {
+                        $0.stage = .ready
+                        $0.detail = ""
+                    }
+                }
                 phoneAppsSyncing = false
                 phonePython = nil
                 phonePythonHTTPS = nil
@@ -1884,6 +2104,12 @@ final class AgentModel: ObservableObject {
                 p.name = name
                 host.update(p)
             }
+            if o["version"] != nil {
+                phoneHello = true
+                runQueuedMission()
+                missionBuilds.suffix(12).forEach(sendMissionStatus)
+                deliverReadyMission()
+            }
         case "ensure_python":
             let peer = phone?.key
             let reply: (Bool, String) -> Void = { [weak self] ok, result in
@@ -1938,7 +2164,8 @@ final class AgentModel: ObservableObject {
             }
         case "typed":
             if let text = o["text"] as? String, !text.isEmpty, text.utf8.count <= 4096 {
-                agent.text(text)
+                if let mission = AppMission(brief: text) { submitMission(mission) }
+                else { agent.text(text) }
             }
         case "mic":
             if let listening = o["listening"] as? Bool {
@@ -1961,6 +2188,7 @@ final class AgentModel: ObservableObject {
             if let (_, done) = installs.removeValue(forKey: name) {
                 done(o)
             }
+            deliverReadyMission()
             if o["ok"] as? Bool == true, name != "python" {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in self?.refreshPhoneApps() }
             }
@@ -2102,6 +2330,15 @@ final class AgentModel: ObservableObject {
     }
 
     private func install(_ args: [String: Any], fromBuilder: Bool = false, _ done: @escaping (Bool, String) -> Void) {
+        guard missionDelivery == nil else { return done(false, "Another app is being installed on this phone.") }
+        prepareInstall(args, fromBuilder: fromBuilder) { artifact, data, error in
+            guard let artifact, let data else { return done(false, error) }
+            self.installArtifact(artifact, data: data, args: args, fromBuilder: fromBuilder, done)
+        }
+    }
+
+    private func prepareInstall(_ args: [String: Any], fromBuilder: Bool,
+                                _ done: (MissionBuild.Artifact?, Data?, String) -> Void) {
         let name = args["name"] as? String ?? ""
         let title = args["title"] as? String ?? name
         let path = URL(fileURLWithPath: args["path"] as? String ?? "").standardizedFileURL
@@ -2114,33 +2351,42 @@ final class AgentModel: ObservableObject {
             artifact = nil
         }
         guard let data = artifact, !data.isEmpty else {
-            return done(false, "That program is not in the workspace's build output.")
+            return done(nil, nil, "That program is not in the workspace's build output.")
         }
         if fromBuilder {
             guard name.range(of: #"^[a-z0-9_-]{1,12}$"#, options: .regularExpression) != nil else {
-                return done(false, "Use the app folder name printed by ./build.")
+                return done(nil, nil, "Use the app folder name printed by ./build.")
             }
             let language = data.starts(with: Data("#!".utf8)) ? "python" : "apps"
             let source = workspace.appendingPathComponent(language).appendingPathComponent(name)
             guard source.resolvingSymlinksInPath().path == workspace.resolvingSymlinksInPath()
                 .appendingPathComponent(language).appendingPathComponent(name).path else {
-                return done(false, "The app sources must be in this phone's workspace.")
+                return done(nil, nil, "The app sources must be in this phone's workspace.")
             }
             do {
                 try AppManifest.check(program: data, source: source)
             } catch {
-                return done(false, "The install file does not match the app's manifest.txt. Rebuild with a manifest-aware builder and install the path printed by ./build.")
+                return done(nil, nil, "The install file does not match the app's manifest.txt. Rebuild with a manifest-aware builder and install the path printed by ./build.")
             }
             if language == "python", data.range(of: Data("@VIOLET_APP_BASE_URL@".utf8)) != nil {
-                return done(false, "The built Python app still contains @VIOLET_APP_BASE_URL@. Set backend_url.txt or embed the HTTPS URL and rebuild.")
+                return done(nil, nil, "The built Python app still contains @VIOLET_APP_BASE_URL@. Set backend_url.txt or embed the HTTPS URL and rebuild.")
             }
             if let deployedURL = building?.backend?.url, building?.backend?.ok == true,
                let host = URL(string: deployedURL)?.host,
                data.range(of: Data(host.utf8)) == nil {
-                return done(false, "The built app does not include the deployed backend URL (\(deployedURL)). Embed the URL in the app (or use backend_url.txt / @VIOLET_APP_BASE_URL@ / env!(\"VIOLET_APP_BASE_URL\")) and rebuild.")
+                return done(nil, nil, "The built app does not include the deployed backend URL (\(deployedURL)). Embed the URL in the app (or use backend_url.txt / @VIOLET_APP_BASE_URL@ / env!(\"VIOLET_APP_BASE_URL\")) and rebuild.")
             }
         }
+        done(MissionBuild.Artifact(name: name, title: title), data, "")
+    }
+
+    private func installArtifact(_ artifact: MissionBuild.Artifact, data: Data,
+                                 args: [String: Any], fromBuilder: Bool,
+                                 delivery: UUID? = nil, _ done: @escaping (Bool, String) -> Void) {
+        guard delivery == nil || missionDelivery?.token == delivery else { return }
+        let (name, title) = (artifact.name, artifact.title)
         guard online else {
+            if delivery != nil { return done(false, "The phone went offline.") }
             // The link can drop for a moment (a network change, a relay hiccup): wait for it before giving up.
             let deadline = (args["_wait_until"] as? Date) ?? Date().addingTimeInterval(20)
             guard Date() < deadline else { return done(false, "The phone is offline, so the app could not be installed.") }
@@ -2174,7 +2420,8 @@ final class AgentModel: ObservableObject {
                      : "The phone could not install it: \(error)")
         }
         let app = { [weak self] in
-            self?.send(name: name, title: title, data: data, timeout: 90) { ok, error in finish(ok, error) }
+            guard let self, delivery == nil || (self.missionDelivery?.token == delivery && self.online) else { return }
+            self.send(name: name, title: title, data: data, timeout: 90) { ok, error in finish(ok, error) }
         }
         if python && phonePython == nil {
             // Not known yet (the phone's hello may still be on its way): ask it.
@@ -2182,11 +2429,11 @@ final class AgentModel: ObservableObject {
             // link, and the phone's hello on reconnecting may say it first.
             var answered = false
             let proceed = { [weak self] (python: Bool?) in
-                guard let self, !answered else { return }
+                guard let self, !answered, delivery == nil || self.missionDelivery?.token == delivery else { return }
                 answered = true
                 if let python { self.phonePython = python }
                 if self.phonePython == nil { self.phonePython = false }
-                self.install(args, fromBuilder: fromBuilder, done)
+                self.installArtifact(artifact, data: data, args: args, fromBuilder: fromBuilder, delivery: delivery, done)
             }
             appLists.append { o in
                 if let https = o["python_https"] as? Bool { self.phonePythonHTTPS = https }
@@ -2205,6 +2452,7 @@ final class AgentModel: ObservableObject {
         } else if python && (phonePython != true || (!phoneChecksPython && !pythonCurrent()) ||
                              (AppManifest.needsNetwork(data) && !(phonePythonHTTPS ?? pythonCurrent()))) {
             installPython { [weak self] ok, error in
+                guard delivery == nil || self?.missionDelivery?.token == delivery else { return }
                 guard ok else {
                     return finish(false, "Python could not be installed on the phone: \(error)" +
                                   (error.contains("no room") ? ". The phone's app space is full: say so; the voice agent can offer to remove apps." : ""))
@@ -2333,6 +2581,7 @@ final class AgentModel: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in
             guard self?.installs[name]?.0 == request else { return }
             if let (_, d) = self?.installs.removeValue(forKey: name) { d(["ok": false, "error": "the phone did not answer"]) }
+            self?.deliverReadyMission()
         }
     }
 

@@ -191,6 +191,7 @@ struct Agent {
     /// The agent's own voice now, 0 to 1 (what is being played).
     out_level: f32,
     lines: Vec<(bool, String)>,
+    mission_builds: std::collections::HashMap<u64, faceplate::MissionStage>,
     /// The agent's words so far this turn, shown as they arrive.
     partial: Option<String>,
     install: Option<Install>,
@@ -265,6 +266,7 @@ pub(crate) fn test_agent() -> Agent {
         level: 0.0,
         out_level: 0.0,
         lines: Vec::new(),
+        mission_builds: Default::default(),
         partial: None,
         install: None,
         python_requested: None,
@@ -555,6 +557,7 @@ impl Agent {
             self.saved.relay = scanned.map(|i| i.relay).filter(|r| *r != self.relay);
             self.saved.save();
             self.lines.clear();
+            self.mission_builds.clear();
             // the screen closes into the conversation; a notice says so (handset.js: 2.4 s)
             self.notice = Some(faceplate::Notice::new(format!("Paired with {}", self.mac_name()), "Say hello", 2400));
             // Both sides move to the session room now.
@@ -735,6 +738,7 @@ impl Agent {
                 }
             }
             "dictation" => self.dictation_reply(&v),
+            "mission_build" => self.receive_mission_build(&v),
             "transcript" => {
                 let user = v["who"] == "user";
                 let words = text("text");
@@ -1360,6 +1364,7 @@ fn main() {
         level: 0.0,
         out_level: 0.0,
         lines: Vec::new(),
+        mission_builds: Default::default(),
         partial: None,
         install: None,
         python_requested: None,

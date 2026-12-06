@@ -20,6 +20,26 @@ use violet::{
 const AUTO_REFRESH_SECS: u64 = 60;
 const NOTICE_TTL: Duration = Duration::from_secs(3);
 
+fn initial_missions() -> Vec<model::Mission> {
+    // The built-in view only presents real issue records. An older preview
+    // could leave an offline cache with unpublished missions and blank URLs.
+    let mut cached = store::load_cache().unwrap_or_default();
+    cached.retain(|m| m.url == format!("https://github.com/{}/issues/{}", github::REPO, m.number));
+    let published = github::parse_issues_json(include_bytes!("../../../../docs/missions.json"))
+        .unwrap_or_default();
+    for mission in published {
+        if let Some(old) = cached.iter_mut().find(|m| m.number == mission.number) {
+            if old.updated_at <= mission.updated_at || old.points.is_none() {
+                *old = mission;
+            }
+        } else {
+            cached.push(mission);
+        }
+    }
+    model::sort_missions(&mut cached);
+    cached
+}
+
 struct MissionsApp {
     state: AppState,
     face: Face,
@@ -33,7 +53,7 @@ struct MissionsApp {
 impl MissionsApp {
     fn new() -> Self {
         let (tx, rx) = mpsc::channel();
-        let missions = store::load_cache().unwrap_or_default();
+        let missions = initial_missions();
         let contributors = store::load_leaderboard_cache().unwrap_or_default();
         let started = store::load_started();
         Self {
@@ -142,9 +162,7 @@ fn apply_host_scene(app: &mut MissionsApp) -> bool {
     };
     app.state = faceplate::sample_state();
     match scene.as_str() {
-        "feed" | "feed_light" | "feed_dark" => {
-            app.face.set_filter(faceplate::Filter::All);
-        }
+        "feed" | "feed_light" | "feed_dark" | "done" => {}
         "detail" => {
             app.face.open_detail_immediate(184);
         }
@@ -152,11 +170,8 @@ fn apply_host_scene(app: &mut MissionsApp) -> bool {
             app.face
                 .open_launch_immediate(184, "Use subtle haptic tick on minute change", true);
         }
-        "done" => {
-            app.face.set_filter(faceplate::Filter::Done);
-        }
         "board" => {
-            app.face.set_filter(faceplate::Filter::Board);
+            app.face.open_board_immediate();
         }
         "profile" => {
             app.face.open_profile_immediate("nskpaun");
@@ -169,7 +184,6 @@ fn apply_host_scene(app: &mut MissionsApp) -> bool {
                 error: Some("No network connection. Connect to Wi-Fi and try again.".into()),
                 ..AppState::default()
             };
-            app.face.set_filter(faceplate::Filter::All);
         }
         _ => {}
     }
