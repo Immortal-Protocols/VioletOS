@@ -9,6 +9,7 @@ final class LocalInklingBuilder {
     var onDone: (Bool, String) -> Void = { _, _ in }                  // ok, summary
     var onStop: () -> Void = {}
     var onLog: (String) -> Void = { _ in }
+    var onStateChange: () -> Void = {}
 
     private let repo: URL
     private let workspace: URL
@@ -20,6 +21,11 @@ final class LocalInklingBuilder {
     private var buffer = Data()
     private var nextID = 1
     private(set) var ready = false
+    private(set) var isBuilding = false
+    private(set) var activeModel: String = ProcessInfo.processInfo.environment["VIOLET_NANO_MODEL"] ?? "flint"
+    private(set) var activeProgress: String?
+    var isRunning: Bool { process?.isRunning == true }
+    var serverPort: Int { port }
 
     init(repo: URL, workspace: URL, codexHome: URL, port: Int, architecture: String) {
         self.codexHome = codexHome
@@ -81,6 +87,9 @@ final class LocalInklingBuilder {
             DispatchQueue.main.async {
                 guard let self, self.process === proc else { return }
                 self.ready = false
+                self.isBuilding = false
+                self.activeProgress = nil
+                self.onStateChange()
                 if !signalled { signalled = true; onReady("The local builder stopped before it was ready.") }
                 self.onStop()
                 self.onLog("LocalInklingBuilder stopped (status \(proc.terminationStatus))")
@@ -90,6 +99,7 @@ final class LocalInklingBuilder {
             try p.run()
             process = p
             stdin = inPipe.fileHandleForWriting
+            onStateChange()
         } catch {
             onReady("Could not start LocalInklingBuilder: \(error.localizedDescription)")
         }
@@ -98,12 +108,18 @@ final class LocalInklingBuilder {
     func build(_ request: String, lang: String? = nil) {
         let id = nextID
         nextID += 1
+        isBuilding = true
+        activeProgress = "Starting local build…"
+        onStateChange()
         var payload: [String: Any] = ["cmd": "build", "id": id, "request": request]
         if let lang { payload["lang"] = lang }
         send(payload)
     }
 
     func cancel() {
+        isBuilding = false
+        activeProgress = nil
+        onStateChange()
         send(["cmd": "cancel", "id": max(1, nextID - 1)])
     }
 
@@ -116,6 +132,9 @@ final class LocalInklingBuilder {
         process = nil
         stdin = nil
         ready = false
+        isBuilding = false
+        activeProgress = nil
+        onStateChange()
     }
 
     private func send(_ obj: [String: Any]) {
@@ -136,10 +155,16 @@ final class LocalInklingBuilder {
             switch ev {
             case "ready":
                 ready = true
+                if let model = msg["model"] as? String, !model.isEmpty { activeModel = model }
+                onStateChange()
                 onLog("LocalInklingBuilder ready on 127.0.0.1:\(port)")
                 onReady(nil)
             case "progress":
-                if let detail = msg["detail"] as? String { onProgress(detail) }
+                if let detail = msg["detail"] as? String {
+                    activeProgress = detail
+                    onStateChange()
+                    onProgress(detail)
+                }
             case "install":
                 if let name = msg["name"] as? String,
                    let title = msg["title"] as? String,
@@ -147,6 +172,9 @@ final class LocalInklingBuilder {
                     onInstall(name, title, path)
                 }
             case "done":
+                isBuilding = false
+                activeProgress = nil
+                onStateChange()
                 let ok = msg["ok"] as? Bool ?? false
                 let summary = msg["summary"] as? String ?? (ok ? "Build finished." : "Build failed.")
                 onDone(ok, summary)

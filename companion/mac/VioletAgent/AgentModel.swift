@@ -3,6 +3,7 @@
 // the app builder (LocalInklingBuilder or Codex), and phone installs.
 // Everything runs on the main queue.
 import CryptoKit
+import Combine
 import Foundation
 import SwiftUI
 import CoreImage
@@ -34,6 +35,12 @@ final class AgentModel: ObservableObject {
     @Published private(set) var modelSetupMessage: String?
     @Published private(set) var modelDownloadProgress: ModelDownloadProgress?
     @Published private(set) var modelStartupDetail: String?
+    @Published private(set) var localModels: [LocalModelEntry] = []
+    @Published private(set) var modelActionMessage: String?
+    @Published private(set) var importingInkling = false
+    var localModelsSummary: LocalModelsSummary { LocalModelsSummary(entries: localModels) }
+    private var shieldSnapCancellable: AnyCancellable?
+    private var cachedInklingProbe: (at: Date, value: InklingAssetProbe.Inspection)?
     private var modelProgressPath: URL?
     @Published private(set) var inklingStartupError: String?
     var canCompose: Bool { voiceReady && (backendKind == .bro || voiceModelsDownloaded) }
@@ -259,6 +266,137 @@ final class AgentModel: ObservableObject {
         }
         loadCachedPhoneApps()
         refreshAppBackends()
+        handsetDictation.onStateChange = { [weak self] in self?.refreshLocalModels() }
+        shieldSnapCancellable = shield.ui.$snap.dropFirst().sink { [weak self] _ in
+            self?.refreshLocalModels()
+        }
+        refreshLocalModels(forceProbe: true)
+    }
+
+    func refreshLocalModels(forceProbe: Bool = false) {
+        let now = Date()
+        let probe: InklingAssetProbe.Inspection
+        if !forceProbe, let cached = cachedInklingProbe, now.timeIntervalSince(cached.at) < 2.0 {
+            probe = cached.value
+        } else {
+            let fresh = InklingAssetProbe.inspect()
+            cachedInklingProbe = (now, fresh)
+            probe = fresh
+        }
+
+        let inklingSnap = nanoServer?.snapshot(probe: probe) ?? NanoServer.liveSnapshot(probe: probe)
+        let voiceAgent = agent as? VoiceAgent
+        let broAgent = agent as? BroAgent
+
+        let speechSnap = VoiceSpeechRuntimeSnapshot(
+            environmentInstalled: VoiceAgent.environment(repo: repo) != nil,
+            modelsDownloaded: voiceModelsDownloaded,
+            downloading: downloadingVoiceModels,
+            downloadTitle: modelDownloadProgress?.title,
+            downloadBytes: modelDownloadProgress?.bytes,
+            downloadTotalBytes: modelDownloadProgress?.totalBytes,
+            speechEnabled: speechEnabled,
+            modelSetupEnabled: modelSetupEnabled,
+            setupError: modelSetupMessage,
+            startupError: voiceStartupError,
+            voiceStarting: voiceStarting,
+            voiceReady: voiceReady,
+            daemonRunning: VoiceAgent.speechDaemonRunning,
+            workerRunning: voiceAgent?.isRunning == true,
+            online: online,
+            activity: activity,
+            hearingSpeech: voiceAgent?.hearingSpeech == true || !heard.isEmpty,
+            activeVoice: voiceAgent?.activeVoice ?? phone?.voice ?? "zoey",
+            ttsRepo: voiceAgent?.configuredTTSRepo ?? (ProcessInfo.processInfo.environment["VIOLET_TTS"] ?? LocalModelInventory.defaultTTSRepo),
+            startupDetail: modelStartupDetail ?? voiceAgent?.startupDetail,
+            loadSeconds: voiceAgent?.loadSeconds ?? [:]
+        )
+
+        let broSnap: BroRuntimeSnapshot
+        if let broAgent {
+            broSnap = broAgent.telemetrySnapshot(selected: backendKind == .bro, activity: activity, error: backendKind == .bro ? voiceStartupError : nil)
+        } else {
+            broSnap = BroRuntimeSnapshot(
+                selected: backendKind == .bro,
+                hasPairToken: BroAgent.hasPairToken(),
+                endpoint: BroAgent.defaultEndpointString(),
+                connecting: backendKind == .bro && voiceStarting,
+                connected: false,
+                ready: backendKind == .bro && voiceReady,
+                muted: false,
+                speaking: false,
+                modelLabel: "Bro",
+                activity: activity,
+                error: backendKind == .bro ? voiceStartupError : nil
+            )
+        }
+
+        let builderSnap = LocalBuilderRuntimeSnapshot(
+            workerRunning: localBuilder?.isRunning == true,
+            ready: localBuilder?.ready == true,
+            building: (localBuilder?.isBuilding == true) || (building != nil && !useCodexBuilder),
+            usingCodex: useCodexBuilder,
+            codexSignedIn: codexSignIn == .signedIn,
+            port: localBuilder?.serverPort ?? inklingSnap.port,
+            modelID: localBuilder?.activeModel ?? inklingSnap.configuredModelID,
+            progressDetail: localBuilder?.activeProgress,
+            nanoReady: inklingSnap.ready,
+            nanoUnavailable: inklingStartupError != nil || (!inklingSnap.ready && !inklingSnap.starting && (!inklingSnap.checkpointInstalled || !inklingSnap.runtimeInstalled))
+        )
+
+        let appBackendSnap: AppModelBackendSnapshot
+        switch appModel.backend {
+        case .chat(let port): appBackendSnap = .localChat(port: port)
+        case .codex: appBackendSnap = .codex
+        case nil: appBackendSnap = .none
+        }
+        let appModelSnap = AppModelRuntimeSnapshot(
+            enabled: appModelEnabled,
+            backend: appBackendSnap,
+            activeApp: appModel.activeApp,
+            queuedCount: appModel.queuedCount,
+            modelLabel: appModel.activeModelLabel
+        )
+
+        let rawShield = shield.ui.snap
+        let shieldSnap = ShieldTelemetrySnapshot(
+            modelState: rawShield.modelState,
+            computeUnits: rawShield.computeUnits,
+            linkUp: rawShield.linkUp,
+            windowsScored: rawShield.windowsScored,
+            lastLatencyMs: rawShield.lastLatencyMs,
+            shieldsSent: rawShield.shieldsSent
+        )
+
+        let (locomoQueued, locomoStation) = MainActor.assumeIsolated {
+            (LocomoPlugin.generationQueue.queued, LocomoPlugin.activeStation)
+        }
+        let locomoSnap = LocomoRuntimeProbe.inspect(
+            appInstalled: locomoApp != nil,
+            appRunning: LocomoPlugin.isAppRunning,
+            installing: locomoInstalling,
+            generating: locomoRunning,
+            queuedJobs: locomoQueued,
+            activeStation: locomoStation,
+            statusMessage: locomoStatus
+        )
+
+        let input = LocalModelsInput(
+            voiceBackendIsBro: backendKind == .bro,
+            inkling: inklingSnap,
+            speech: speechSnap,
+            bro: broSnap,
+            builder: builderSnap,
+            appModel: appModelSnap,
+            shield: shieldSnap,
+            locomo: locomoSnap,
+            dictation: handsetDictation.statusSnapshot()
+        )
+        let updated = LocalModelInventory.build(input)
+        if updated != localModels {
+            localModels = updated
+            host.refreshLocalModels()
+        }
     }
 
     func refreshAppBackends() {
@@ -312,6 +450,7 @@ final class AgentModel: ObservableObject {
         prepareWorkspace()
         if backendKind == .local && !voiceModelsDownloaded { host.requestModels(for: self) }
         startBuilder()
+        refreshLocalModels(forceProbe: true)
     }
 
     func setupLog(_ name: String) -> URL {
@@ -372,10 +511,12 @@ final class AgentModel: ObservableObject {
     func modelSetupFinished(ready: Bool, error: String?) {
         if ready { modelsInstalled() }
         else { modelSetupMessage = error }
+        refreshLocalModels(forceProbe: true)
     }
 
     func modelsInstalled() {
         voiceModelsDownloaded = true
+        refreshLocalModels(forceProbe: true)
         if started, phone != nil { startVoiceModels() }
     }
 
@@ -384,6 +525,7 @@ final class AgentModel: ObservableObject {
         downloadingVoiceModels = true
         modelSetupMessage = nil
         modelDownloadProgress = ModelDownloadProgress(title: "Preparing voice model setup", step: 1, stages: 3)
+        refreshLocalModels()
         let progress = support.appendingPathComponent("model-progress-" + UUID().uuidString + ".json")
         modelProgressPath = progress
         let script = repo.appendingPathComponent("companion/mac/voice/setup.sh")
@@ -401,6 +543,7 @@ final class AgentModel: ObservableObject {
                 modelProgressPath = nil
                 try? FileManager.default.removeItem(at: progress)
                 try? FileManager.default.removeItem(at: progress.deletingPathExtension().appendingPathExtension("tmp"))
+                refreshLocalModels(forceProbe: true)
             }
             if !packages.isEmpty {
                 guard let brew = AgentSetupTool.executable("brew") else {
@@ -427,6 +570,7 @@ final class AgentModel: ObservableObject {
               let update = try? JSONDecoder().decode(ModelDownloadProgress.self, from: data),
               update != modelDownloadProgress else { return }
         modelDownloadProgress = update
+        refreshLocalModels()
     }
 
     func startVoiceModels() {
@@ -435,6 +579,89 @@ final class AgentModel: ObservableObject {
             startHybridInklingAndCodex(login: activeLogin)
         } else {
             startLocalInklingStack()
+        }
+    }
+
+    func performLocalModelAction(_ action: LocalModelAction) {
+        switch action {
+        case .installVoiceModels:
+            modelActionMessage = nil
+            downloadVoiceModels()
+        case .startVoiceModels:
+            modelActionMessage = nil
+            startVoiceModels()
+        case .installLocomo:
+            modelActionMessage = nil
+            setupLocomo()
+        case .importInkling:
+            importInklingAssets()
+        case .openInklingFolder:
+            openInklingFolder()
+        case .retryInkling:
+            retryInkling()
+        }
+    }
+
+    func retryInkling() {
+        guard backendKind == .local, speechEnabled else { return }
+        modelActionMessage = nil
+        inklingStartupError = nil
+        refreshLocalModels(forceProbe: true)
+        if !forceLocalInkling, let activeLogin {
+            startHybridInklingAndCodex(login: activeLogin)
+        } else {
+            startLocalInklingStack()
+        }
+    }
+
+    func openInklingFolder() {
+        let dir = InklingAssetProbe.assetsDirectory()
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            NSWorkspace.shared.open(dir)
+            modelActionMessage = "Place checkpoint/ and nanoattention-0.3.4/ in \(dir.path), then click Retry."
+        } catch {
+            modelActionMessage = "Could not open Inkling folder: \(error.localizedDescription)"
+        }
+        host.syncActionFeedback(from: self)
+    }
+
+    func importInklingAssets() {
+        guard !importingInkling else { return }
+        let panel = NSOpenPanel()
+        panel.title = "Import Inkling 2 Mini"
+        panel.message = "Choose an Inkling folder (containing checkpoint/, nanoattention-0.3.4/, or draft/) or any individual component folder."
+        panel.prompt = "Import"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let source = panel.url else { return }
+
+        importingInkling = true
+        modelActionMessage = "Importing Inkling assets from \(source.lastPathComponent)…"
+        host.syncActionFeedback(from: self)
+        Task { @MainActor in
+            let result: Result<InklingAssetInstaller.ImportResult, Error> = await Task.detached(priority: .utility) {
+                do { return .success(try InklingAssetInstaller.install(from: source)) }
+                catch { return .failure(error) }
+            }.value
+            importingInkling = false
+            switch result {
+            case .success(let outcome):
+                modelActionMessage = outcome.summary
+                log("inkling import: \(outcome.summary)")
+                refreshLocalModels(forceProbe: true)
+                host.syncActionFeedback(from: self)
+                if outcome.isComplete && backendKind == .local && speechEnabled {
+                    retryInkling()
+                }
+            case .failure(let error):
+                modelActionMessage = error.localizedDescription
+                log("inkling import failed: \(error.localizedDescription)")
+                refreshLocalModels(forceProbe: true)
+                host.syncActionFeedback(from: self)
+            }
         }
     }
 
@@ -460,6 +687,7 @@ final class AgentModel: ObservableObject {
             if voiceModelsDownloaded { startVoiceModels() }
             else { downloadVoiceModels() }
         }
+        refreshLocalModels()
     }
 
     @Published private(set) var voiceStarting = false
@@ -503,6 +731,18 @@ final class AgentModel: ObservableObject {
             self.refreshVoiceInstructions()
             self.speechState = why
             self.log("\(label): \(why)")
+            self.refreshLocalModels()
+        }
+        if let voice = target as? VoiceAgent {
+            voice.onStateChange = { [weak self, weak voice] in
+                guard let self, let voice, self.agent === voice else { return }
+                self.refreshLocalModels()
+            }
+        } else if let bro = target as? BroAgent {
+            bro.onStateChange = { [weak self, weak bro] in
+                guard let self, let bro, self.agent === bro else { return }
+                self.refreshLocalModels()
+            }
         }
     }
 
@@ -515,6 +755,7 @@ final class AgentModel: ObservableObject {
         if bro.start() {
             bro.phone(online: online)
         }
+        refreshLocalModels()
     }
 
     private func startVoice(login: CodexLogin?, nanoPort: Int) {
@@ -531,6 +772,7 @@ final class AgentModel: ObservableObject {
                        log: support.appendingPathComponent("voice.log"), login: login, nanoPort: nanoPort) {
             voice.phone(online: online)
         }
+        refreshLocalModels()
     }
 
     /// A typed turn from the Mac window, heard by the active agent as if spoken.
@@ -584,11 +826,13 @@ final class AgentModel: ObservableObject {
                 log("Violet voice server ready")
             }
             sayPending()
+            refreshLocalModels()
         case "status":
             if m["state"] as? String == "loading", let detail = m["detail"] as? String {
                 modelStartupDetail = detail
             }
             setActivity(m["state"] as? String ?? "listening")
+            refreshLocalModels()
         case "assistant_audio_start":
             setActivity("speaking")
         case "partial":
@@ -648,6 +892,7 @@ final class AgentModel: ObservableObject {
             } else {
                 sendPhoneVoiceNotice("Voice hit an error. Try again or check your Mac.")
             }
+            refreshLocalModels()
         default:
             break
         }
@@ -773,6 +1018,7 @@ final class AgentModel: ObservableObject {
         builderArch = nil
         localCompletion = nil
         localInstallPending = false
+        refreshLocalModels()
     }
 
     func stopBuilder() {
@@ -785,6 +1031,7 @@ final class AgentModel: ObservableObject {
         reapBuilder()
         nanoServer?.stop()
         nanoServer = nil
+        refreshLocalModels()
     }
 
     /// Check the shared account with a short-lived connection. Only an actual
@@ -920,6 +1167,7 @@ final class AgentModel: ObservableObject {
     func appModelChanged(label: String? = nil) {
         if let label { appModelState = label.isEmpty ? "No model for apps" : "Apps ask \(label)" }
         if online { link.send(["t": "llm_available", "enabled": appModelAvailable]) }
+        refreshLocalModels()
     }
 
     /// Mode B: Local Inkling (fast local chat when available) + Codex CLI (tools, builds, journal).
@@ -948,12 +1196,18 @@ final class AgentModel: ObservableObject {
         let server = NanoServer()
         nanoServer = server
         server.onLog = { [weak self] line in self?.log(line) }
+        server.onStateChange = { [weak self, weak server] in
+            guard let self, let server, self.nanoServer === server else { return }
+            self.refreshLocalModels()
+        }
         server.onReady = { [weak self, weak server] ready in
             guard let self, let server, self.nanoServer === server else { return }
             if !ready { self.inklingUnavailable() }
+            self.refreshLocalModels()
             onReady(server, ready)
         }
         server.start(repo: repo)
+        refreshLocalModels()
     }
 
     private func inklingUnavailable() {
@@ -970,6 +1224,7 @@ final class AgentModel: ObservableObject {
         setActivity("idle")
         log(message)
         sendPhoneVoiceNotice("Inkling 2 Mini is unavailable. Check Violet on your Mac.")
+        refreshLocalModels()
     }
 
     /// Mode A (default): 100%-local Inkling 2 Mini for voice conversation, tools, and app builds.
@@ -994,6 +1249,10 @@ final class AgentModel: ObservableObject {
         let worker = LocalInklingBuilder(repo: repo, workspace: workspace, codexHome: codexHome, port: port, architecture: architecture)
         localBuilder = worker
         worker.onLog = { [weak self] line in self?.log(line) }
+        worker.onStateChange = { [weak self, weak worker] in
+            guard let self, let worker, self.localBuilder === worker else { return }
+            self.refreshLocalModels()
+        }
         worker.onProgress = { [weak self, weak worker] detail in
             guard let self, let worker, self.localBuilder === worker, let task = self.building?.task else { return }
             self.agent.buildProgress(task, detail)
@@ -1046,6 +1305,7 @@ final class AgentModel: ObservableObject {
         let build = Build(task: task, request: request)
         building = build
         setActivity("building")
+        refreshLocalModels()
         host.buildServices.builds.submit(build.id) { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, self.building?.id == build.id else { return }
@@ -1134,6 +1394,7 @@ final class AgentModel: ObservableObject {
         guard let b = building else { return }
         building = nil
         if activity == "building" { setActivity("listening") }
+        refreshLocalModels()
         host.buildServices.builds.finish(b.id)
         idleBuilder?.cancel()
         let idle = DispatchWorkItem { [weak self] in
@@ -1248,6 +1509,7 @@ final class AgentModel: ObservableObject {
         }
         checkTerminalLogin()
         refreshModelProgress()
+        refreshLocalModels()
         writeStatus()
     }
 
@@ -1289,6 +1551,7 @@ final class AgentModel: ObservableObject {
             }
             online = up
             idleSince = up ? nil : Date()
+            refreshLocalModels()
             if up { start() }
             if let session = shieldSession { shield.disconnectAgent(session) }
             shieldSession = up ? UUID() : nil
@@ -1380,8 +1643,12 @@ final class AgentModel: ObservableObject {
         }
         locomoInstalling = true
         locomoStatus = "Downloading and verifying Locomo Music…"
+        refreshLocalModels()
         Task { @MainActor in
-            defer { locomoInstalling = false }
+            defer {
+                locomoInstalling = false
+                refreshLocalModels()
+            }
             do {
                 let app = try await LocomoSetup.installApp()
                 if LocomoPlugin.encoder == nil {
@@ -1418,6 +1685,7 @@ final class AgentModel: ObservableObject {
             locomoJob = nil
             locomoStatus = "Downloads Locomo Music and prepares its local models."
             link.send(["t": "locomo_available", "enabled": false])
+            refreshLocalModels()
         }
     }
 
@@ -1433,9 +1701,11 @@ final class AgentModel: ObservableObject {
             link.send(["t": "locomo_available", "enabled": true,
                        "locomo_lan": LocomoServer.shared.urls,
                        "locomo_token": locomoToken])
+            refreshLocalModels()
         } catch {
             locomoStatus = error.localizedDescription
             log("locomo: failed to enable \(url.path): \(error.localizedDescription)")
+            refreshLocalModels()
         }
     }
 
@@ -1457,6 +1727,7 @@ final class AgentModel: ObservableObject {
         guard track != nil || (options != nil && o["track"] == nil) else { return reply("Locomo request options are invalid.") }
         locomoRunning = true
         locomoJob = (id, phone.key, "Contacting Locomo Music…", nil)
+        refreshLocalModels()
         reply("Contacting Locomo Music…", failed: false)
         if track == nil, let options { log("locomo: requested \(options.station) song") }
         Task { @MainActor in
@@ -1465,10 +1736,14 @@ final class AgentModel: ObservableObject {
                 status = message
                 self.locomoJob?.status = message
                 self.locomoStatus = message
+                self.refreshLocalModels()
                 self.log("locomo: \(message)")
                 if self.phone?.key == phone.key { reply(message, failed: false) }
             }
-            defer { locomoRunning = false }
+            defer {
+                locomoRunning = false
+                refreshLocalModels()
+            }
             do {
                 let song: LocomoPlugin.Song?
                 if let track {
@@ -1823,6 +2098,7 @@ final class AgentModel: ObservableObject {
         activity = state
         link.send(["t": "state", "state": state])
         macRunner.updateAgentState(ui: hostAgentUIString(), line: hostAgentLineString())
+        refreshLocalModels()
     }
 
     private func install(_ args: [String: Any], fromBuilder: Bool = false, _ done: @escaping (Bool, String) -> Void) {
@@ -2105,10 +2381,14 @@ final class AgentModel: ObservableObject {
     }
 
     private func writeStatus() {
+        let summary = localModelsSummary
         let s: [String: Any] = [
             "relay": relayUp, "online": online, "phone": phone?.name ?? "", "codex": codexState,
             "direct": directPath ?? "", "architecture": phoneArch ?? "", "showing_code": host.showingCode != nil,
             "speech": speechState, "workspace": workspaceState, "activity": activity,
+            "local_models_summary": summary.shortLabel,
+            "local_models_running": summary.runningModels.map(\.name),
+            "local_models_loaded": summary.loadedModels.map(\.name),
             "last_timing": lastTiming ?? "", "lines": lines.suffix(8).map { ($0.user ? "user: " : "agent: ") + $0.text },
         ]
         if let d = try? JSONSerialization.data(withJSONObject: s, options: .prettyPrinted) {

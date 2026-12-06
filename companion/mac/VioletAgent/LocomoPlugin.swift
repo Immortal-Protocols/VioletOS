@@ -90,10 +90,15 @@ enum LocomoPlugin {
     }
 
     @MainActor static let generationQueue = HostJobQueue()
+    @MainActor private(set) static var activeStation: String?
     @MainActor private static var stationOwner: String?
     @MainActor private static var batchOwner: String?
     @MainActor private static var controlling = false
     @MainActor private static var controlWaiter: CheckedContinuation<Void, Never>?
+
+    static var isAppRunning: Bool {
+        NSWorkspace.shared.runningApplications.contains { $0.bundleIdentifier == bundleID }
+    }
 
     @MainActor
     static func run(app: URL, options: Options, owner: String, valid: () -> Bool,
@@ -142,6 +147,8 @@ enum LocomoPlugin {
         if controlling { await withCheckedContinuation { controlWaiter = $0 } }
         guard valid() else { throw CancellationError() }
         stationOwner = owner
+        activeStation = options.station
+        defer { if activeStation == options.station { activeStation = nil } }
         let started = Int64(Date().timeIntervalSince1970 * 1000)
         let triggered = AXIsProcessTrusted() ? await startStation(application, options: options) : false
         if triggered {

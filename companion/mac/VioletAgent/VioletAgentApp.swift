@@ -33,6 +33,7 @@ private struct HostWindow: View {
     @ObservedObject var host: HostModel
     @State private var selected: String?
     @State private var showHostOptions = false
+    @State private var showHostLocalModels = false
     @State private var drafts: [String: String] = [:]
 
     var body: some View {
@@ -85,6 +86,9 @@ private struct HostWindow: View {
                                 }
                             }
                         }
+                        HostSidebarModelsButton(host: host) {
+                            showHostLocalModels = true
+                        }
                     }.padding(10).frame(width: 174)
                     Divider()
                 }
@@ -132,6 +136,11 @@ private struct HostWindow: View {
             if old.isEmpty { openPrimaryChat() }
         }
         .sheet(isPresented: $host.scanning) { PairSheet().environmentObject(host) }
+        .sheet(isPresented: $showHostLocalModels) {
+            AgentModalPanel(title: "Local models", width: 560) {
+                HostLocalModelsView(host: host)
+            }
+        }
     }
 
     private func openPrimaryChat() {
@@ -176,23 +185,131 @@ private struct PhoneStatus: View {
     }
 }
 
+private struct HostSidebarModelsButton: View {
+    @ObservedObject var host: HostModel
+    let openDetails: () -> Void
+
+    private var summary: LocalModelsSummary { host.localModelsSummary }
+
+    private var isBusy: Bool {
+        host.importingInkling
+            || host.hostDownloadingVoiceModels
+            || host.hostLocomoInstalling
+            || summary.downloadingCount > 0
+            || summary.startingCount > 0
+    }
+
+    private var dotColor: Color {
+        if summary.runningCount > 0 { return .green }
+        if summary.loadedCount > 0 { return Color(red: 0.25, green: 0.56, blue: 0.34) }
+        return TileWall.muted.opacity(0.5)
+    }
+
+    var body: some View {
+        Button(action: openDetails) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    if isBusy {
+                        ProgressView().controlSize(.mini).scaleEffect(0.75).frame(width: 8, height: 8)
+                    } else {
+                        Circle().fill(dotColor).frame(width: 7, height: 7)
+                    }
+                    Text("Local models")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(TileWall.ink)
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right")
+                        .font(.caption2)
+                        .foregroundStyle(TileWall.muted)
+                }
+                Text(summary.shortLabel)
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(TileWall.muted)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .padding(9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(TileWall.tile, in: TileWall.shape)
+        }
+        .buttonStyle(.plain)
+        .help(summary.runningNamesSummary ?? summary.shortLabel)
+    }
+}
+
 private struct HostStatus: View {
     @ObservedObject var host: HostModel
     @ObservedObject var services: HostBuildServices
     @ObservedObject var builds: HostJobQueue
     @ObservedObject var songs: HostJobQueue
+    @State private var showLocalModels = false
+
+    private var isBusy: Bool {
+        let summary = host.localModelsSummary
+        return host.importingInkling
+            || host.hostDownloadingVoiceModels
+            || host.hostLocomoInstalling
+            || summary.downloadingCount > 0
+            || summary.startingCount > 0
+    }
+
+    private var dotColor: Color {
+        let summary = host.localModelsSummary
+        if summary.runningCount > 0 { return .green }
+        if summary.loadedCount > 0 { return Color(red: 0.25, green: 0.56, blue: 0.34) }
+        if summary.startingCount > 0 || summary.downloadingCount > 0 { return TileWall.signal }
+        return TileWall.muted.opacity(0.55)
+    }
 
     var body: some View {
         TimelineView(.periodic(from: .now, by: 3)) { _ in
-            let phones = host.tenants.values.filter { $0.backendKind == .local }
-            VStack(alignment: .leading, spacing: 3) {
-                if phones.contains(where: { $0.voiceReady }) { Text("Voice models ready") }
-                else if phones.contains(where: { $0.downloadingVoiceModels }) { Text("Downloading voice models") }
-                else if phones.contains(where: { $0.voiceStarting }) { Text("Starting voice models") }
-                else { Text("Voice models idle") }
-                Text("Workspace template · " + services.templateState)
-                Text("Queued builds · \(builds.queued)    Queued songs · \(songs.queued)")
-            }.font(.caption).foregroundStyle(.secondary)
+            let summary = host.localModelsSummary
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    if isBusy {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Circle()
+                            .fill(dotColor)
+                            .frame(width: 7.5, height: 7.5)
+                    }
+                    Text(summary.shortLabel)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(TileWall.ink)
+                        .monospacedDigit()
+                        .fixedSize()
+                    if let names = summary.runningNamesSummary {
+                        Text("·")
+                            .font(.caption)
+                            .foregroundStyle(TileWall.muted.opacity(0.55))
+                        Text(names)
+                            .font(.caption)
+                            .foregroundStyle(TileWall.muted)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    Spacer(minLength: 8)
+                    Button("Details") { showLocalModels = true }
+                        .buttonStyle(TileWallButton())
+                        .controlSize(.small)
+                }
+                HStack(spacing: 14) {
+                    Text("Workspace template · " + services.templateState)
+                    Text("Queued builds · \(builds.queued)")
+                    Text("Queued songs · \(songs.queued)")
+                }
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(TileWall.tile, in: TileWall.shape)
+        }
+        .sheet(isPresented: $showLocalModels) {
+            AgentModalPanel(title: "Local models", width: 560) {
+                HostLocalModelsView(host: host)
+            }
         }
     }
 }

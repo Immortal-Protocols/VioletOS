@@ -9,11 +9,41 @@ final class NanoServer {
     let port: Int
     var onLog: (String) -> Void = { _ in }
     var onReady: (Bool) -> Void = { _ in }
+    var onStateChange: () -> Void = {}
     var ready: Bool { host?.ready == true }
+    var starting: Bool { host?.starting == true }
     private var host: NanoProcess?
 
     init(port: Int = Int(ProcessInfo.processInfo.environment["VIOLET_NANO_PORT"] ?? "8080") ?? 8080) {
         self.port = port
+    }
+
+    static func liveSnapshot(
+        port: Int = Int(ProcessInfo.processInfo.environment["VIOLET_NANO_PORT"] ?? "8080") ?? 8080,
+        probe: InklingAssetProbe.Inspection
+    ) -> InklingRuntimeSnapshot {
+        if let host = hosts[port] {
+            return host.snapshot(probe: probe)
+        }
+        return InklingRuntimeSnapshot(
+            port: port,
+            starting: false,
+            ready: false,
+            attachedExternal: false,
+            servedModels: [],
+            configuredModelID: probe.configuredModelID,
+            checkpointLabel: probe.checkpointLabel,
+            checkpointInstalled: probe.checkpointInstalled,
+            runtimeInstalled: probe.runtimeInstalled,
+            hasDraft: probe.hasDraft,
+            contextLength: probe.contextLength,
+            loopPasses: probe.loopPasses,
+            lastError: nil
+        )
+    }
+
+    func snapshot(probe: InklingAssetProbe.Inspection) -> InklingRuntimeSnapshot {
+        host?.snapshot(probe: probe) ?? Self.liveSnapshot(port: port, probe: probe)
     }
 
     func start(repo: URL) {
@@ -37,6 +67,7 @@ final class NanoServer {
         host.clients.remove(self)
         onLog = { _ in }
         onReady = { _ in }
+        onStateChange = {}
         if host.clients.allObjects.isEmpty {
             host.stop()
             Self.hosts.removeValue(forKey: port)
@@ -54,27 +85,57 @@ private final class NanoProcess {
     private func onLog(_ message: String) {
         for client in clients.allObjects { client.onLog(message) }
     }
+    private func notifyStateChange() {
+        for client in clients.allObjects { client.onStateChange() }
+    }
     private func onReady(_ ready: Bool) {
         starting = false
         for client in clients.allObjects { client.complete(ready) }
+        notifyStateChange()
     }
 
     private var process: Process?
     private var observer: NSObjectProtocol?
     private(set) var ready = false
+    private(set) var attachedExternal = false
+    private(set) var servedModels: [String] = []
+    private(set) var lastError: String?
 
     init(port: Int) {
         self.port = port
+    }
+
+    func snapshot(probe: InklingAssetProbe.Inspection) -> InklingRuntimeSnapshot {
+        InklingRuntimeSnapshot(
+            port: port,
+            starting: starting,
+            ready: ready,
+            attachedExternal: attachedExternal,
+            servedModels: servedModels,
+            configuredModelID: probe.configuredModelID,
+            checkpointLabel: probe.checkpointLabel,
+            checkpointInstalled: probe.checkpointInstalled,
+            runtimeInstalled: probe.runtimeInstalled,
+            hasDraft: probe.hasDraft,
+            contextLength: probe.contextLength,
+            loopPasses: probe.loopPasses,
+            lastError: lastError
+        )
     }
 
     /// Start nanoattention if not already reachable on `port`.
     func start(repo: URL) {
         starting = true
         stopped = false
-        checkHealth { [weak self] alive in
+        lastError = nil
+        notifyStateChange()
+        checkHealth { [weak self] alive, models in
             guard let self, !self.stopped else { return }
             if alive {
                 self.ready = true
+                self.attachedExternal = true
+                self.servedModels = models
+                self.lastError = nil
                 self.onLog("NanoServer: attached to existing Inkling server on 127.0.0.1:\(self.port)")
                 self.onReady(true)
                 return
@@ -94,6 +155,7 @@ private final class NanoProcess {
         let checkpoint = env["VIOLET_INKLING_SNAPSHOT"] ?? assets.appendingPathComponent("checkpoint").path
         guard fm.isReadableFile(atPath: adapter), fm.isExecutableFile(atPath: binary),
               fm.isReadableFile(atPath: URL(fileURLWithPath: checkpoint).appendingPathComponent("config.json").path) else {
+            lastError = "Inkling runtime or checkpoint missing"
             onLog("NanoServer: Inkling runtime or checkpoint is missing from \(assets.path)")
             onReady(false)
             return
@@ -141,19 +203,24 @@ private final class NanoProcess {
                 guard let self, self.process === proc else { return }
                 let starting = !self.ready
                 self.stop()
+                self.lastError = "Inkling server stopped (status \(proc.terminationStatus))"
                 self.onLog("NanoServer stopped (status \(proc.terminationStatus)). See \(log.path)")
+                self.notifyStateChange()
                 if starting { self.onReady(false) }
             }
         }
         do {
             try p.run()
             process = p
+            attachedExternal = false
             onLog("NanoServer: starting Inkling 2 Mini on 127.0.0.1:\(port)…")
+            notifyStateChange()
             observer = NotificationCenter.default.addObserver(
                 forName: NSApplication.willTerminateNotification, object: nil, queue: .main
             ) { [weak self] _ in self?.stop() }
             pollUntilReady(attempts: 90)
         } catch {
+            lastError = "Failed to launch Inkling: \(error.localizedDescription)"
             onLog("NanoServer: failed to launch: \(error.localizedDescription)")
             onReady(false)
         }
@@ -162,15 +229,18 @@ private final class NanoProcess {
     private func pollUntilReady(attempts: Int) {
         guard let process else { return }
         guard attempts > 0 else {
+            lastError = "Timed out waiting for 127.0.0.1:\(port)"
             onLog("NanoServer: timed out waiting for 127.0.0.1:\(port)")
             stop()
             onReady(false)
             return
         }
-        checkHealth { [weak self] alive in
+        checkHealth { [weak self] alive, models in
             guard let self, !self.stopped, self.process === process else { return }
             if alive {
                 self.ready = true
+                self.servedModels = models
+                self.lastError = nil
                 self.onLog("NanoServer: Inkling 2 Mini ready on 127.0.0.1:\(self.port)")
                 self.onReady(true)
             } else {
@@ -182,16 +252,16 @@ private final class NanoProcess {
         }
     }
 
-    private func checkHealth(_ done: @escaping (Bool) -> Void) {
-        guard let url = URL(string: "http://127.0.0.1:\(port)/v1/models") else { return done(false) }
+    private func checkHealth(_ done: @escaping (Bool, [String]) -> Void) {
+        guard let url = URL(string: "http://127.0.0.1:\(port)/v1/models") else { return done(false, []) }
         var req = URLRequest(url: url)
         req.timeoutInterval = 1.5
         req.setValue("Bearer local", forHTTPHeaderField: "Authorization")
         let model = ProcessInfo.processInfo.environment["VIOLET_NANO_MODEL"] ?? "flint"
         URLSession.shared.dataTask(with: req) { data, resp, _ in
-            let ok = (resp as? HTTPURLResponse)?.statusCode == 200
-                && data.flatMap { try? JSONDecoder().decode(Models.self, from: $0) }?.data.contains { $0.id == model } == true
-            DispatchQueue.main.async { done(ok) }
+            let ids = data.flatMap { try? JSONDecoder().decode(Models.self, from: $0) }?.data.map(\.id) ?? []
+            let ok = (resp as? HTTPURLResponse)?.statusCode == 200 && ids.contains(model)
+            DispatchQueue.main.async { done(ok, ids) }
         }.resume()
     }
 
@@ -207,5 +277,8 @@ private final class NanoProcess {
         if process?.isRunning == true { process?.terminate() }
         process = nil
         ready = false
+        attachedExternal = false
+        servedModels = []
+        notifyStateChange()
     }
 }
