@@ -77,6 +77,45 @@ const TOP_STRIP_PULL: bool = false;
 /// (the owner, 3 December: the top-edge pull "still buggy"; a pull begun on the band never
 /// reached Home). Twenty px is Home's own slop for that pull, ten logical px.
 const BAND_HANDOFF: i32 = 20;
+const SNAPSHOT_ANSWER_NS: u64 = 12_000_000_000;
+const SNAPSHOT_READ_NS: u64 = 4_000_000_000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SnapshotState {
+    Idle,
+    Waiting,
+    Approved,
+    Declined,
+}
+
+struct Snapshot {
+    id: u32,
+    until: u64,
+    state: SnapshotState,
+    offset: usize,
+    armed: bool,
+    mode: Mode,
+    front: u32,
+    requester: u32,
+    grant_prompt: bool,
+}
+
+/// Display-private, read/write pages allocated by the supervisor.
+#[cfg(target_os = "none")]
+const SNAPSHOT_RGB: usize = 0x0280_0000;
+
+#[cfg(not(target_os = "none"))]
+std::thread_local! {
+    static SNAPSHOT_RGB: core::cell::RefCell<Vec<u8>> = core::cell::RefCell::new(vec![0; SNAPSHOT_BYTES]);
+}
+
+// Display has a single event loop. Host worlds run on separate test threads.
+fn snapshot_rgb<R>(f: impl FnOnce(&mut [u8]) -> R) -> R {
+    #[cfg(target_os = "none")]
+    return f(unsafe { core::slice::from_raw_parts_mut(SNAPSHOT_RGB as *mut u8, SNAPSHOT_BYTES) });
+    #[cfg(not(target_os = "none"))]
+    return SNAPSHOT_RGB.with(|rgb| f(&mut rgb.borrow_mut()));
+}
 
 /// One multi-touch contact read from Touch's controller snapshot.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -216,7 +255,7 @@ impl Pace {
 }
 
 /// One screen row composed in Display's own memory (`print_overlays`), and the top droplet's
-/// reach a column, now and as last printed: in static memory, not on Display's two pages of stack.
+/// reach a column, now and as last printed: in static memory, not on Display's stack.
 #[cfg(not(test))]
 static mut ROW: [u32; W as usize] = [0; W as usize];
 #[cfg(not(test))]
@@ -357,6 +396,13 @@ struct BandPress {
     sx: i32,
     sy: i32,
     moved: bool,
+}
+
+/// Active user-authorized app-scoped screen share grant owned by Display.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ScreenShare {
+    pid: u32,
+    one_shot: bool,
 }
 
 /// A value on a spring (response s, damping ratio), stepped by the frame.
@@ -732,6 +778,9 @@ pub struct Display {
     bt_state: u32,
     /// Panel backlight brightness (0..=100 percent), restored on screen wake.
     brightness: u8,
+    /// Ephemeral user-authorized screen share grant bound to a foreground pid.
+    screen_share: Option<ScreenShare>,
+    snapshot: Snapshot,
 }
 
 impl Display {
@@ -805,6 +854,144 @@ impl Display {
             front_pid: 0,
             bt_state: 0,
             brightness: 100,
+            screen_share: None,
+            snapshot: Snapshot { id: 0, until: 0, state: SnapshotState::Idle, offset: 0, armed: false, mode: Mode::App, front: 0, requester: 0, grant_prompt: false },
+        }
+    }
+
+    fn revoke_screen_share(&mut self, notify: bool) {
+        if self.screen_share.take().is_some() {
+            if notify {
+                self.events |= EV_SCREEN_REVOKED;
+            }
+            self.band.indicators &= !4;
+            self.band_dirty = true;
+            self.dirty = true;
+        }
+    }
+
+    fn screen_share_prompt_allowed(&self, pid: u32) -> bool {
+        let p = &self.ui.pass;
+        !p.locked && p.step.is_none() && self.focused && !self.off && self.band.app && pid != 0 && pid == self.front_pid
+    }
+
+    fn clear_snapshot(&mut self) {
+        if !self.snapshot.grant_prompt && matches!(self.snapshot.state, SnapshotState::Waiting | SnapshotState::Approved) {
+            snapshot_rgb(|rgb| rgb.fill(0));
+        }
+        self.snapshot.state = SnapshotState::Idle;
+    }
+
+    fn snapshot_valid(&self, now: u64) -> bool {
+        self.focused && !self.off && self.brightness != 0 && now < self.snapshot.until
+            && self.front_pid == self.snapshot.front && self.ui.underlying_mode() == self.snapshot.mode
+    }
+
+    #[inline(never)]
+    fn snapshot_begin(&mut self, hw: &mut impl Board, now: u64, requester: u32, operation: u32) -> Message {
+        if self.snapshot.state != SnapshotState::Idle || !self.focused || self.off || self.brightness == 0 {
+            return Message::error(BUSY);
+        }
+        let mode = self.ui.underlying_mode();
+        let grant_prompt = operation == SNAPSHOT_ASK_GRANT;
+        let approved = operation == SNAPSHOT_BEGIN_GRANTED;
+        if grant_prompt && (mode != Mode::App || self.front_pid != requester) {
+            return Message::error(DENIED);
+        }
+        // Never freeze an entry in progress or Bluetooth's displayed pairing secret.
+        if self.ui.pass.digits.len != 0 || self.ui.pass.busy()
+            || self.ui.prompt.is_some_and(|p| p.cap == trusted::CAP_PAIR && p.kind != trusted::PAIR_JUST_WORKS)
+        {
+            return Message::error(SNAPSHOT_PROTECTED);
+        }
+        if self.down || self.client_any_down || self.ui.taps.held || self.shown != mode {
+            return Message::error(BUSY);
+        }
+        if !grant_prompt && ((mode != Mode::App && self.dirty) || !hw.scanout_ready()
+            || (mode == Mode::App && (self.comp.front.is_none() || !self.comp.scene.damage.is_empty())))
+        {
+            return Message::error(BUSY);
+        }
+
+        let layer = self.comp.layer.zip(self.comp.front);
+        let captured = grant_prompt || snapshot_rgb(|rgb| {
+            for (i, dst) in rgb.chunks_exact_mut(SNAPSHOT_W * 3).enumerate() {
+                let y = i * 2;
+                let src = match layer {
+                    Some((r, buf)) if (r.y0..r.y1).contains(&(y as u32)) => {
+                        let Some(src) = hw.open_surface(buf) else { return false };
+                        &src[y * W as usize..(y + 1) * W as usize]
+                    }
+                    _ => hw.scanout_row(y),
+                };
+                for (&p, pixel) in src.iter().step_by(2).zip(dst.chunks_exact_mut(3)) {
+                    pixel.copy_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
+                }
+            }
+            true
+        });
+        if !captured {
+            snapshot_rgb(|rgb| rgb.fill(0));
+            return Message::error(DENIED);
+        }
+        let id = self.snapshot.id.wrapping_add(1).max(1);
+        self.snapshot = Snapshot {
+            id, until: now + if approved { SNAPSHOT_READ_NS } else { SNAPSHOT_ANSWER_NS },
+            state: if approved { SnapshotState::Approved } else { SnapshotState::Waiting },
+            offset: 0, armed: false, mode, front: self.front_pid, requester, grant_prompt,
+        };
+        if !approved {
+            self.ui.snapshot_prompt = true;
+            self.band_handed = false;
+            self.band_press = None;
+            self.dirty = true;
+        }
+        Message::result(0).with_arg(id)
+    }
+
+    #[inline(never)]
+    fn snapshot_request(&mut self, hw: &mut impl Board, m: &Message, now: u64) -> Message {
+        let requester = u32::from_le_bytes(m.data[..4].try_into().unwrap());
+        if m.op != EXECUTE || requester == 0 {
+            return Message::error(INVALID);
+        }
+        if matches!(m.value, SNAPSHOT_BEGIN | SNAPSHOT_BEGIN_GRANTED | SNAPSHOT_ASK_GRANT) {
+            return self.snapshot_begin(hw, now, requester, m.value);
+        }
+        if m.value == SNAPSHOT_CANCEL && m.arg == 0 && requester == self.snapshot.requester {
+            self.clear_snapshot();
+            return Message::result(0);
+        }
+        if m.arg == 0 || m.arg != self.snapshot.id || requester != self.snapshot.requester || !self.snapshot_valid(now) {
+            return Message::error(DENIED);
+        }
+        match (m.value, self.snapshot.state) {
+            (SNAPSHOT_CANCEL, _) => {
+                self.clear_snapshot();
+                Message::result(0)
+            }
+            (SNAPSHOT_STATUS, SnapshotState::Waiting) => Message::error(BUSY),
+            (SNAPSHOT_STATUS, SnapshotState::Approved) => Message::result(0),
+            (SNAPSHOT_STATUS, SnapshotState::Declined) => {
+                self.clear_snapshot();
+                Message::error(SNAPSHOT_DECLINED)
+            }
+            (SNAPSHOT_TAKE_GRANT, SnapshotState::Approved) if self.snapshot.grant_prompt => {
+                self.clear_snapshot();
+                Message::result(0)
+            }
+            (SNAPSHOT_READ, SnapshotState::Approved) if !self.snapshot.grant_prompt => {
+                let start = self.snapshot.offset;
+                let end = (start + 40).min(SNAPSHOT_BYTES);
+                let mut r = Message::result(0).with_arg((end - start) as u32);
+                snapshot_rgb(|rgb| r.put_text(&rgb[start..end]));
+                self.snapshot.offset = end;
+                if end == SNAPSHOT_BYTES {
+                    self.clear_snapshot();
+                }
+                r
+            }
+            _ => Message::error(DENIED),
         }
     }
 
@@ -830,9 +1017,11 @@ impl Display {
             self.comp.clear(hw);
             self.comp.scene.set_power(false);
             self.off = true;
+            self.clear_snapshot();
             hw.set_brightness(0);
             // The screen going off locks the phone, if there is a passcode.
             self.ui.pass.lock();
+            self.revoke_screen_share(true);
             self.settle(hw, now);
             hw.scanout_commit();
             return Message::result(0);
@@ -846,6 +1035,8 @@ impl Display {
             return Message::error(INVALID);
         }
         // A built-in app in front: the open apps are not, and the band is theirs.
+        self.clear_snapshot();
+        self.ui.snapshot_prompt = false;
         if self.comp.scene.front() == OPEN {
             self.focused = false;
             self.comp.scene.set_band(0);
@@ -869,7 +1060,14 @@ impl Display {
         if self.idle(now) {
             self.settle(hw, now);
         }
+        // Reading a frozen image does not drive animation or touch handling.
+        if m.key == SCREEN_SNAPSHOT && m.value == SNAPSHOT_READ {
+            let mut r = self.snapshot_request(hw, &m, now);
+            r.value = self.state(hw);
+            return r;
+        }
         let mut r = match m.key {
+            SCREEN_SNAPSHOT => self.snapshot_request(hw, &m, now),
             SCREEN_SYNC => self.sync(hw, &m, now),
             SCREEN_SHOW => self.show(hw, &m),
             SCREEN_BACK => {
@@ -889,6 +1087,8 @@ impl Display {
                     // The Bluetooth service asks for its own pairings: a
                     // pairing prompt from the Open Runtime is a forgery.
                     false
+                } else if trusted::is_screen_share_cap(m.value) && !self.screen_share_prompt_allowed(m.arg) {
+                    false
                 } else {
                     let name = m.text();
                     let ask = if m.value == trusted::CAP_PAIR {
@@ -900,9 +1100,40 @@ impl Display {
                 };
                 if ok { Message::result(0) } else { Message::error(DENIED) }
             }
+            SCREEN_SHARE => match m.value {
+                SHARE_REVOKE => {
+                    self.clear_snapshot();
+                    self.revoke_screen_share(false);
+                    Message::result(0)
+                }
+                SHARE_CONSUME => {
+                    let p = &self.ui.pass;
+                    let ok = self.screen_share.is_some_and(|s| {
+                        s.pid == m.arg
+                            && self.front_pid == m.arg
+                            && m.arg != 0
+                            && !p.locked
+                            && p.step.is_none()
+                            && self.focused
+                            && !self.off
+                            && self.ui.mode() == Mode::App
+                    });
+                    if ok {
+                        if self.screen_share.is_some_and(|s| s.one_shot) {
+                            self.revoke_screen_share(false);
+                        }
+                        Message::result(0)
+                    } else {
+                        Message::error(DENIED)
+                    }
+                }
+                _ => Message::error(INVALID),
+            },
             SCREEN_LOCK => {
+                self.clear_snapshot();
                 let mut r = Message::result(0);
                 r.arg = self.ui.pass.lock() as u32;
+                self.revoke_screen_share(true);
                 r
             }
             SCREEN_LIP => self.lip(&m, now),
@@ -974,6 +1205,7 @@ impl Display {
             | (self.started as u32) * ST_STARTED
             | (p.busy() as u32) * ST_CHECKING
             | (self.client_multi() as u32) * ST_MULTI
+            | (self.screen_share.is_some() as u32) * ST_SCREEN_SHARE
     }
 
     /// A finger is down, as the Open Runtime may know it: only while nothing
@@ -993,7 +1225,9 @@ impl Display {
     fn idle(&mut self, now: u64) -> bool {
         let locked = self.started && self.ui.pass.idle(now, self.touched_ns);
         if locked {
+            self.clear_snapshot();
             self.events |= EV_IDLE;
+            self.revoke_screen_share(true);
         }
         locked
     }
@@ -1041,6 +1275,9 @@ impl Display {
         if self.ui.pass.busy() {
             at(CHECKING_MS);
         }
+        if self.snapshot.state != SnapshotState::Idle {
+            at(self.snapshot.until.saturating_sub(now).div_ceil(1_000_000).max(1) as u32);
+        }
         if self.comp.pending.is_some() {
             at(super::display::FLIP_LATE_MS);
         }
@@ -1078,6 +1315,9 @@ impl Display {
     /// all the system's (the scene routes nothing to a covered client).
     fn system_touches(&mut self, hw: &mut impl Board, now: u64) {
         self.clear_client_mt();
+        if self.ui.snapshot_prompt && !hw.scanout_ready() {
+            self.ui.arm(now, self.down);
+        }
         for _ in 0..4 * TOUCH_REPORTS {
             let Some((x, y, down)) = hw.ring_next() else { break };
             self.sampled = Some((x, y, down));
@@ -1177,11 +1417,13 @@ impl Display {
     fn sync(&mut self, hw: &mut impl Board, m: &Message, now: u64) -> Message {
         let asleep = m.value & SYNC_ASLEEP != 0;
         if asleep {
+            self.clear_snapshot();
             self.ui.pass.lock();
+            self.revoke_screen_share(true);
         }
         let text = m.text();
         let mut band = Band { status: u32::from_le_bytes(m.data[24..28].try_into().unwrap()), title: [0; TITLE], len: 0, app: m.value & SYNC_APP != 0, installed: m.value & SYNC_INSTALLED != 0, indicators: 0 };
-        band.indicators = (m.value & SYNC_MIC != 0) as u32 | ((m.value & SYNC_CAM != 0) as u32) << 1;
+        band.indicators = (m.value & SYNC_MIC != 0) as u32 | ((m.value & SYNC_CAM != 0) as u32) << 1 | ((self.screen_share.is_some() as u32) << 2);
         for &b in text[..TITLE].iter().take_while(|&&b| b != 0) {
             band.title[band.len] = trusted::clean(b);
             band.len += 1;
@@ -1374,6 +1616,10 @@ impl Display {
     }
 
     fn touches(&mut self, hw: &mut impl Board, m: &Message, now: u64) -> Message {
+        if self.ui.snapshot_prompt {
+            self.system_touches(hw, now);
+            return Message::result(0);
+        }
         let mut out = Message::result(0);
         let mut n = 0usize;
         // b[5]: REPORT_CANCELLED, the contact was cancelled under it (a lift Display owes it,
@@ -1485,6 +1731,22 @@ impl Display {
     /// on the band (held a second, it goes Home; short tap on left/right ear
     /// controls the voice session).
     fn system_touch(&mut self, x: i32, y: i32, down: bool, now: u64) {
+        if self.ui.snapshot_prompt {
+            if self.snapshot.state == SnapshotState::Waiting && self.snapshot.armed && now < self.snapshot.until {
+                if let Some(button) = self.ui.taps.touch(trusted::snapshot_hit(x, y), down, now) {
+                    if button == trusted::ALLOW {
+                        self.snapshot.state = SnapshotState::Approved;
+                        self.snapshot.until = now + SNAPSHOT_READ_NS;
+                    } else {
+                        if !self.snapshot.grant_prompt {
+                            snapshot_rgb(|rgb| rgb.fill(0));
+                        }
+                        self.snapshot.state = SnapshotState::Declined;
+                    }
+                }
+            }
+            return;
+        }
         if self.ui.mode() == Mode::App && self.droplet_touch(x, y, down, now) {
             return;
         }
@@ -1529,6 +1791,10 @@ impl Display {
             } else if dt <= VOICE_TAP_MAX_NS && !p.moved && (p.sy as u32) < BAND_H {
                 let dx = x - p.sx;
                 let dy = y - p.sy;
+                if self.screen_share.is_some() && dx * dx + dy * dy <= VOICE_TAP_SLOP_SQ && ui::screen_share_hit(p.sx, p.sy) {
+                    self.revoke_screen_share(true);
+                    return;
+                }
                 let debounced = self.last_voice_tap_ns == 0 || now.saturating_sub(self.last_voice_tap_ns) >= VOICE_TAP_DEBOUNCE_NS;
                 if dx * dx + dy * dy <= VOICE_TAP_SLOP_SQ && debounced {
                     match ui::voice_ear_target(p.sx) {
@@ -1604,11 +1870,29 @@ impl Display {
     /// After every request: overlays coming and going (covering the client
     /// or giving its rows back), an answered prompt, and the drawing.
     fn settle<B: Board>(&mut self, hw: &mut B, now: u64) {
+        if self.snapshot.state != SnapshotState::Idle && !self.snapshot_valid(now) {
+            self.clear_snapshot();
+        }
+        if self.ui.snapshot_prompt && self.snapshot.state != SnapshotState::Waiting {
+            self.ui.snapshot_prompt = false;
+            self.ui.arm(now, self.down);
+            self.dirty = true;
+        }
         if let Some((pid, allow)) = self.ui.answer.take() {
+            let cap = self.ui.answer_cap;
             if self.ui.answer_by == BLUETOOTH {
                 // The Bluetooth service's: its next SYNC hears it, the Open Runtime never.
                 self.bt_state = if allow { PROMPT_ALLOWED } else { PROMPT_REFUSED };
             } else {
+                if trusted::is_screen_share_cap(cap) {
+                    if allow && self.screen_share_prompt_allowed(pid) {
+                        self.screen_share = Some(ScreenShare { pid, one_shot: cap == trusted::CAP_SCREEN_ONCE });
+                        self.band_dirty = true;
+                        self.dirty = true;
+                    } else {
+                        self.revoke_screen_share(false);
+                    }
+                }
                 self.events |= EV_ANSWER | if allow { EV_ALLOW } else { 0 };
                 self.answered = pid;
             }
@@ -1619,6 +1903,19 @@ impl Display {
             self.ui.withdraw_by(BLUETOOTH);
             self.bt_state = PROMPT_GONE;
         }
+        // Screen-share prompts stay bound to the foreground app while unlocked and awake.
+        if let Some(p) = self.ui.prompt.filter(|p| p.by == 0 && trusted::is_screen_share_cap(p.cap)) {
+            if !self.screen_share_prompt_allowed(p.pid) {
+                self.ui.withdraw(p.pid);
+            }
+        }
+        // Screen share never survives lock, passcode entry, screen off, or focus loss.
+        if self.ui.pass.locked || self.ui.pass.step.is_some() || self.off || !self.focused {
+            self.revoke_screen_share(true);
+        } else if self.screen_share.is_some_and(|s| s.one_shot && s.pid != self.front_pid) {
+            self.revoke_screen_share(true);
+        }
+        self.band.indicators = (self.band.indicators & 3) | ((self.screen_share.is_some() as u32) << 2);
         let mode = self.ui.mode();
         if mode != self.shown {
             let from = self.shown;
@@ -1629,7 +1926,7 @@ impl Display {
             // Armed from now, when it is drawn: nothing counted before this.
             self.ui.arm(now, self.down || self.ui.taps.held);
             self.dirty = true;
-            self.clear = mode == Mode::Prompt && from != Mode::App;
+            self.clear = mode == Mode::Prompt && from != Mode::App && !self.ui.snapshot_prompt;
             self.band_press = None;
         }
         let wait = self.ui.pass.not_before.saturating_sub(now).div_ceil(1_000_000_000);
@@ -2320,6 +2617,8 @@ impl Display {
         let band_row = y < j.band_rows;
         if band_row && !self.edge_on {
             ui::paint_over(pen, self.band.status, self.band.indicators, &j.voice, j.ink);
+        } else if band_row {
+            ui::screen_share_lamp(pen, self.band.indicators);
         }
         if j.hold {
             if j.was {
@@ -2349,7 +2648,11 @@ impl Display {
                 let mut pen = Pen::new(&mut *hw, clip);
                 if mode == Mode::Prompt {
                     let clear = core::mem::take(&mut self.clear);
-                    if let Some(ask) = self.ui.prompt.as_ref() {
+                    if self.ui.snapshot_prompt {
+                        ui::snapshot_prompt(&mut pen, self.snapshot.grant_prompt);
+                        self.ui.arm(now, self.down);
+                        self.snapshot.armed = true;
+                    } else if let Some(ask) = self.ui.prompt.as_ref() {
                         ui::prompt(&mut pen, ask, clear);
                     }
                     if clear { (BAND_H, H) } else { (trusted::PROMPT_Y, trusted::PROMPT_Y + trusted::PROMPT_H) }

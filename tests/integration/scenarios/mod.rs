@@ -16,6 +16,7 @@ mod policy;
 mod power;
 mod suspend;
 mod restart;
+mod screen_share;
 mod shield;
 mod swap;
 mod encryption;

@@ -198,6 +198,7 @@ impl Runtime {
             random: at_random,
             entry: loaded.entry as u32,
             sp: loaded.sp as u32,
+            frame_color: None,
         });
         Ok(slot)
     }

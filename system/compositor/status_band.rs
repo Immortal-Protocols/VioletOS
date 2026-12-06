@@ -222,6 +222,33 @@ pub fn paint_over(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, voic
             }
         }
     }
+    screen_share_lamp(p, indicators);
+}
+
+/// Trusted screen-share pill in the top band (bit 2 of indicators, set by Display alone).
+/// Positioned in the left ear (`x = 224..284`, clear of the centered camera cutout)
+/// so the user always sees when an app screen share is active and can tap it to revoke.
+pub const SCREEN_SHARE_X0: u32 = 220;
+pub const SCREEN_SHARE_X1: u32 = 288;
+pub const SCREEN_SHARE_PILL: u32 = 0xffff_5a5f;
+
+pub fn screen_share_lamp(p: &mut Pen<impl Hardware>, indicators: u32) {
+    if indicators & 4 == 0 {
+        return;
+    }
+    for dy in 0..24u32 {
+        let inset = if dy == 0 || dy == 23 {
+            4
+        } else if dy == 1 || dy == 22 {
+            2
+        } else if dy == 2 || dy == 21 {
+            1
+        } else {
+            0
+        };
+        p.rect(SCREEN_SHARE_X0 + inset, 20 + dy, (SCREEN_SHARE_X1 - SCREEN_SHARE_X0) - 2 * inset, 1, SCREEN_SHARE_PILL);
+    }
+    p.text(SCREEN_SHARE_X0 + 16, 25, b"SCR", 2, 0xff19_1620);
 }
 
 /// The band on its own ground (a board with the hardware layer: the app's rows start below it).
@@ -520,7 +547,7 @@ pub mod edge {
     const DOT0: Dot = Dot { a: 0.0, far: 0.0, row: 0, x: 0.0, y: 0.0, end: 0.0 };
 
     /// What the edge keeps from frame to frame: its dots and the two voices' history. In
-    /// Display's static memory, not on its stack: Display runs on two pages of stack, and this
+    /// Display's static memory, not on its stack: this
     /// is most of them (it faulted there on the phone, 3 December).
     struct Data {
         dots: [Dot; MAX],

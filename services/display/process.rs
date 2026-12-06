@@ -375,7 +375,7 @@ fn intf(off: usize) -> u32 {
 }
 
 /// Moto G Play 2024: the beam (believed once it checked out), in static
-/// memory rather than on Display's two pages of stack (Display is one thread).
+/// memory rather than on Display's stack (Display is one thread).
 #[cfg(fogona_beam)]
 static mut SCAN: intf_beam::Scanner = intf_beam::Scanner::new();
 
@@ -848,6 +848,11 @@ impl Hardware for Board {
     }
     fn scanout(&mut self) -> &mut [u32] {
         unsafe { core::slice::from_raw_parts_mut(self.fb_back_va() as *mut u32, PIXELS + TAIL_WORDS) }
+    }
+    fn scanout_row(&mut self, y: usize) -> &[u32] {
+        let base = if self.scanout_double_buffered() { SCANOUT_BUFFERS[self.fb_front] } else { SCANOUT };
+        let row = (base as *const u32).wrapping_add(y * W as usize);
+        unsafe { core::slice::from_raw_parts(row, W as usize) }
     }
     fn ticks(&mut self) -> u32 {
         unsafe { ticks() }
