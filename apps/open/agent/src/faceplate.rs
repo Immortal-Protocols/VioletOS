@@ -576,6 +576,109 @@ fn round_corners(cv: &mut Canvas, x: f32, y: f32, w: f32, h: f32, r: f32, ground
     }
 }
 
+const MISSION_CARD_HEIGHT: f32 = 72.;
+
+/// The phone keeps the complete brief in the conversation and sends it over the
+/// existing handoff. The standard Missions header is the card's display data.
+struct MissionCard<'a> {
+    number: u64,
+    title: &'a str,
+    app: bool,
+}
+
+impl<'a> MissionCard<'a> {
+    fn from_brief(text: &'a str) -> Option<Self> {
+        let mut lines = text.lines();
+        let (number, title) = lines.next()?.strip_prefix("VioletOS Mission #")?.split_once(": ")?;
+        let (category, _) = lines.next()?.strip_prefix("Category: ")?.split_once(" | Tier: ")?;
+        let issue = lines.next()?.strip_prefix("Issue: ")?;
+        let number = number.parse::<u64>().ok()?;
+        if title.trim().is_empty() || !issue.starts_with("https://") {
+            return None;
+        }
+        let app = match category {
+            "Apps" => true,
+            "OS" | "Security" => false,
+            _ => return None,
+        };
+        Some(Self { number, title, app })
+    }
+
+    fn status(&self, a: &Agent, queued: bool, latest: bool) -> &'static str {
+        if queued {
+            return "Connecting to Violet Agent…";
+        }
+        if let Some(stage) = a.mission_builds.get(&self.number) {
+            return stage.label();
+        }
+        if self.app {
+            if latest && a.install.as_ref().is_some_and(|install| install.title.eq_ignore_ascii_case(self.title)) {
+                "Installing app…"
+            } else {
+                "App creation requested"
+            }
+        } else {
+            "Mission sent to Violet Agent"
+        }
+    }
+
+    fn draw(&self, cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, status: &str) {
+        let d = &fp::look().opposite;
+        let inset = tokens::space::S16;
+        let side = 36.;
+        let top = y + (MISSION_CARD_HEIGHT - side) / 2.;
+        let left = x + inset;
+        fp::plate(cv, fp::bounds(x, y, w, MISSION_CARD_HEIGHT), d.key);
+        cv.round_rect(fp::bounds(left, top, side, side), 8. * fp::SCALE, violet::mix(d.key, d.accent, 0.20));
+        // Four blocks assembling into an app tile. The last block is offset.
+        for (dx, dy) in [(10., 10.), (19., 8.), (10., 19.), (19., 19.)] {
+            cv.round_rect(fp::bounds(left + dx, top + dy, 7., 7.), 1.5 * fp::SCALE, d.accent);
+        }
+        let label = fp::t().label;
+        let title = fp::t().body;
+        let text_x = left + side + tokens::space::S12;
+        let room = x + w - inset - text_x;
+        let text_y = y + (MISSION_CARD_HEIGHT - title.line - label.line - 3.) / 2.;
+        f.label(cv, title, &f.fit(title, self.title, room), text_x, text_y, d.ink_1);
+        f.label(cv, label, &f.fit(label, status, room), text_x, text_y + title.line + 3., d.ink_2);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum MissionStage {
+    Queued,
+    Building,
+    Ready,
+    Installing,
+    Installed,
+    Failed,
+}
+
+impl MissionStage {
+    fn from_wire(stage: &str) -> Option<Self> {
+        Some(match stage {
+            "queued" => Self::Queued,
+            "building" => Self::Building,
+            "ready" => Self::Ready,
+            "installing" => Self::Installing,
+            "installed" => Self::Installed,
+            "failed" => Self::Failed,
+            _ => return None,
+        })
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Queued => "App build queued",
+            Self::Building => "Creating app…",
+            Self::Ready => "App built · awaiting delivery",
+            Self::Installing => "Installing app…",
+            Self::Installed => "Installed on this phone",
+            Self::Failed => "Check Builds in Violet Agent",
+        }
+    }
+}
+
 /// The conversation (os.css .ag-log in an `fp-screen window`): a window as wide as the boxes
 /// (margin to margin, corner 8) from under the two keys to the seam over the text box. In it
 /// 16 above and below and 16 between: your words in a key box at the right, at most 80 % wide,
@@ -589,18 +692,28 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32, now: Instant) 
     let view = (foot - WINDOW_TOP).max(0.);
     let body = fp::t().body;
     let (pad, pad_lg, gap) = (tokens::layout::PAD, tokens::layout::PAD_LG, tokens::space::S16);
-    let said: Vec<(bool, &str)> = a.lines.iter().map(|(b, v)| (*b, v.as_str())).chain(a.partial.as_deref().map(|s| (false, s))).collect();
-    let ringed = pending(a, &said);
-    let items: Vec<(bool, bool, Vec<String>)> = said
-        .iter()
-        .map(|&(you, text)| (you, false, lines(f, text, if you { 0.8 * w - 2. * pad_lg } else { 0.92 * w - 2. * pad })))
-        .chain(std::iter::once((false, true, Vec::new())).filter(|_| ringed == Some(said.len())))
-        .enumerate()
-        .map(|(i, (you, ring, rows))| (you, ring || ringed == Some(i), rows))
+    let queued = queued_mission(a);
+    let said: Vec<(bool, &str)> = a.lines.iter().map(|(b, v)| (*b, v.as_str()))
+        .chain(a.partial.as_deref().map(|s| (false, s)))
+        .chain(queued.map(|text| (true, text)))
         .collect();
-    let high = |&(you, ring, ref rows): &(bool, bool, Vec<String>)| item_height(you, ring, rows.len());
+    let ringed = pending(a, &said);
+    let items: Vec<_> = said.iter().copied()
+        .chain(std::iter::once((false, "")).filter(|_| ringed == Some(said.len())))
+        .enumerate()
+        .map(|(i, (you, text))| {
+            let card = if you { MissionCard::from_brief(text) } else { None };
+            let rows = if card.is_some() { Vec::new() } else {
+                lines(f, text, if you { 0.8 * w - 2. * pad_lg } else { 0.92 * w - 2. * pad })
+            };
+            (you, ringed == Some(i), rows, card)
+        })
+        .collect();
+    let heights: Vec<_> = items.iter().map(|(you, ring, rows, card)| {
+        if card.is_some() { MISSION_CARD_HEIGHT } else { item_height(*you, *ring, rows.len()) }
+    }).collect();
     // the log's own 16 above and below, and under it the display zone's 24 (fp-display, window)
-    let total = gap + items.iter().map(high).sum::<f32>() + gap * items.len().saturating_sub(1) as f32 + gap + tokens::layout::STACK_LG;
+    let total = gap + heights.iter().sum::<f32>() + gap * items.len().saturating_sub(1) as f32 + gap + tokens::layout::STACK_LG;
     let most = (total - view).max(0.);
     let mut log = a.composer.log.borrow_mut();
     // your words just sent come in (the conversation's jump to its end is covered by them)
@@ -627,14 +740,16 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32, now: Instant) 
     drop(log);
     cv.set_clip(fp::bounds(x, WINDOW_TOP, w, view));
     let mut ring_at = None;
-    for (n, item) in items.iter().enumerate() {
-        let h = high(item);
-        let (you, ring, rows) = item;
+    for (n, ((you, ring, rows, card), h)) in items.iter().zip(heights).enumerate() {
         if *ring {
             ring_at = Some(y);
         }
         if y + h > WINDOW_TOP && y < foot {
-            if *you {
+            if let Some(card) = card {
+                let latest = n + 1 == said.len();
+                let status = card.status(a, latest && queued.is_some(), latest);
+                card.draw(cv, f, x + 0.08 * w, y, 0.92 * w, status);
+            } else if *you {
                 let text_w = rows.iter().map(|r| f.width(body, r)).fold(0., f32::max);
                 let bw = (text_w + 2. * pad_lg).ceil().min(0.8 * w);
                 let words = |cv: &mut Canvas, y: f32| {
@@ -824,7 +939,11 @@ fn pending_index(thinking: bool, speaking: bool, said: &[(bool, &str)]) -> Optio
 
 /// Is there a conversation (the first screen shows what could be asked instead).
 fn has_talk(a: &Agent) -> bool {
-    !(a.lines.iter().all(|(user, _)| !*user) && a.partial.is_none())
+    a.lines.iter().any(|(user, _)| *user) || a.partial.is_some() || queued_mission(a).is_some()
+}
+
+fn queued_mission(a: &Agent) -> Option<&str> {
+    a.pending_send.as_deref().filter(|text| MissionCard::from_brief(text).is_some())
 }
 
 /// The two sides along the top edge over the agent's own screen, with the edge chosen
@@ -1406,7 +1525,7 @@ fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Instant)
     let dress = &fp::look().opposite;
     let tone = |p: Press| if edit.press == Some(p) { dress.key_pressed } else { dress.key };
     let _ = tone;
-    if a.lines.iter().all(|(user, _)| !*user) && a.partial.is_none() {
+    if !has_talk(a) {
         // the first screen: the agent's figure at rest, the heading, four suggestions
         let first = edit.first(f);
         let style = fp::t().readout_md;
@@ -2007,6 +2126,28 @@ impl Agent {
         self.composer.attachments.clear();
         self.composer.message.clear();
     }
+    pub(crate) fn receive_mission_build(&mut self, message: &serde_json::Value) {
+        let Some(number) = message["number"].as_u64().filter(|&n| n > 0) else { return };
+        let Some(title) = message["title"].as_str().filter(|s| !s.is_empty() && !s.contains(['\r', '\n'])) else { return };
+        let Some(stage) = message["stage"].as_str().and_then(MissionStage::from_wire) else { return };
+        self.mission_builds.insert(number, stage);
+        if !self.lines.iter().any(|(user, text)| {
+            *user && MissionCard::from_brief(text).is_some_and(|card| card.number == number)
+        }) {
+            let card = format!("VioletOS Mission #{number}: {title}\nCategory: Apps | Tier: \nIssue: https://github.com/Immortal-Protocols/VioletOS/issues/{number}");
+            self.lines.push((true, card));
+            if self.lines.len() > 12 {
+                self.lines.remove(0);
+            }
+        }
+        self.mission_builds.retain(|&id, _| {
+            self.lines.iter().any(|(user, text)| {
+                *user && MissionCard::from_brief(text).is_some_and(|card| card.number == id)
+            })
+        });
+        self.dirty = true;
+    }
+
     /// Receive any foreground draft (`/tmp/.faceplate-ask`) or one-tap auto-send
     /// (`/tmp/.faceplate-send`) handoff from built-in image apps.
     pub fn receive_handoff(&mut self) {
@@ -2066,6 +2207,7 @@ impl Agent {
         self.pending_send = None;
         self.cancel_dictation();
         self.lines.clear();
+        self.mission_builds.clear();
         self.partial = None
     }
 
@@ -2821,6 +2963,53 @@ mod tests {
         assert!(a.composer.typing);
         assert!(a.pending_send.is_none());
         assert!(rx.try_recv().is_err(), "draft handoff must not auto-send");
+    }
+
+    #[test]
+    fn missions_display_as_cards_without_affecting_plain_chat() {
+        let brief = "VioletOS Mission #178: Focus Timer\nCategory: Apps | Tier: Medium\nIssue: https://github.com/Immortal-Protocols/VioletOS/issues/178\n\nGoal:\nBuild a timer.";
+        let card = MissionCard::from_brief(brief).unwrap();
+        assert_eq!(card.title, "Focus Timer");
+        assert!(card.app);
+        assert!(!MissionCard::from_brief(&brief.replace("Apps", "OS")).unwrap().app);
+        assert!(MissionCard::from_brief("VioletOS Mission #178: Focus Timer").is_none());
+
+        let mut a = crate::test_agent();
+        a.saved.peer = Some([9; 32]);
+        a.submit_handoff(brief.into());
+        assert!(has_talk(&a));
+        assert_eq!(queued_mission(&a), Some(brief));
+        assert_eq!(card.status(&a, true, true), "Connecting to Violet Agent…");
+
+        let (phone, _) = paired_sessions();
+        a.session = Some(phone);
+        a.flush_pending_send();
+        a.on_json(serde_json::json!({"t": "transcript", "who": "user", "text": brief}));
+        assert_eq!(a.lines, vec![(true, brief.into())]);
+        assert_eq!(card.status(&a, false, true), "App creation requested");
+        let mut cv = screen();
+        frame_at(&a, &mut cv, &Typography::load(), &Fonts::load(), Instant::now());
+        picture(&cv, "agent-mission-build-card");
+    }
+
+    #[test]
+    fn durable_mission_status_updates_a_single_card() {
+        let mut a = crate::test_agent();
+        for (stage, label) in [
+            ("queued", "App build queued"),
+            ("building", "Creating app…"),
+            ("ready", "App built · awaiting delivery"),
+            ("installing", "Installing app…"),
+            ("installed", "Installed on this phone"),
+        ] {
+            a.on_json(serde_json::json!({
+                "t": "mission_build", "number": 178, "title": "Focus Timer", "stage": stage
+            }));
+            assert_eq!(a.lines.len(), 1);
+            let card = MissionCard::from_brief(&a.lines[0].1).unwrap();
+            assert_eq!(card.status(&a, false, true), label);
+            assert!(!a.lines[0].1.contains("Instructions:"));
+        }
     }
 
     #[test]

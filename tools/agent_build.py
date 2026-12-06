@@ -52,7 +52,7 @@ CHECK_TAPS = ";".join(f"{x},{y}" for y in (300, 500, 700, 900, 1100, 1300, 1500)
 CHECK_SECONDS = 8
 
 
-def environment(work):
+def environment(work, *, target_flags=False):
     arch = build_initfs.arch_of()
     a = build_initfs.ARCHES[arch]
     rustc, lld = build_initfs.toolchain(a["target"])
@@ -62,20 +62,22 @@ def environment(work):
     if not bins:
         raise SystemExit("Install the Android NDK (its clang builds ring)")
     key = a["target"].replace("-", "_")
-    # Each target's link inputs must also be writable in the phone's own workspace.
-    seal = build_initfs.relro_seal(work / "target" / a["target"] / "relro-seal.o", arch=arch) if build_initfs.pie() else None
     env = dict(os.environ, **{
         f"CC_{key}": str(bins[0] / "clang"),
         f"AR_{key}": str(bins[0] / "llvm-ar"),
         f"CFLAGS_{key}": a["cflags"],
         f"CARGO_TARGET_{key.upper()}_LINKER": str(lld),
-        f"CARGO_TARGET_{key.upper()}_RUSTFLAGS": " ".join(["-C", "linker-flavor=ld.lld", *a["cpu"],
-                                                               *map(str, build_initfs.pie_flags(rustc, seal=seal, arch=arch))]),
         "CARGO_TARGET_DIR": str(work / "target"),
         "CARGO_HOME": str(work / ".cargo-home"),
         "RUSTC": str(rustc),
         "TMPDIR": str(work / "target/tmp"),
     })
+    if target_flags:
+        # The target's link inputs live in the phone's own workspace. Keep
+        # Application Support paths intact when Cargo passes them to rustc.
+        seal = build_initfs.relro_seal(work / "target" / a["target"] / "relro-seal.o", arch=arch) if build_initfs.pie() else None
+        flags = ["-C", "linker-flavor=ld.lld", *a["cpu"], *build_initfs.pie_flags(rustc, seal=seal, arch=arch)]
+        env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(map(str, flags))
     (work / "target/tmp").mkdir(parents=True, exist_ok=True)
     return cargo, env, arch
 
@@ -329,7 +331,7 @@ def build(work, name):
         return build_python(work, name)
     if not is_rust:
         raise SystemExit(f"no app at {app} (make python/{name}/main.py, or apps/{name}/Cargo.toml and src/main.rs)")
-    cargo, env, arch = environment(work)
+    cargo, env, arch = environment(work, target_flags=True)
     if (url := endpoint_url(work, app, name)) is not None:
         env["VIOLET_APP_BASE_URL"] = url
     target = build_initfs.ARCHES[arch]["target"]

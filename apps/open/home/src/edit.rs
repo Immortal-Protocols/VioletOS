@@ -25,6 +25,9 @@ pub struct Layout {
     pub order: Vec<String>,
     pub hidden: HashSet<String>,
     pub sizes: HashMap<String, TileSize>,
+    /// None on upgrade, so the first catalog read does not relabel existing apps.
+    known_installed: Option<HashSet<String>>,
+    pub new_apps: HashSet<String>,
     /// The games that have a tile on Home (`homeGames`, Round 25): set in the Arcade, so kept
     /// in the shared settings (games.rs), not in this file. Read when Home is shown.
     #[serde(skip)]
@@ -39,9 +42,57 @@ impl Layout {
         layout.games = crate::games::read();
         layout
     }
+    /// Persist a catalog change and tell Home whether an app moved to the top.
+    pub fn record_installations(&mut self, installed: &[App]) -> bool {
+        let (changed, added) = self.update_installations(installed, read_image_apps());
+        if changed {
+            if let Err(err) = self.save() {
+                println!("home: layout save: {err}");
+            }
+        }
+        added
+    }
+
+    fn update_installations(&mut self, installed: &[App], image: &HashSet<String>) -> (bool, bool) {
+        if installed.is_empty() {
+            return (false, false);
+        }
+        let external = |app: &&App| !image.contains(&app.name) && !protected(&app.name);
+        let current: HashSet<_> = installed.iter().filter(external).map(|app| app.name.clone()).collect();
+        if self.known_installed.as_ref() == Some(&current) {
+            return (false, false);
+        }
+        let Some(previous) = self.known_installed.replace(current.clone()) else {
+            return (true, false);
+        };
+        self.new_apps.retain(|id| current.contains(id));
+        let mut added = false;
+        for app in installed.iter().filter(external).rev() {
+            if !previous.contains(&app.name)
+                && (!crate::games::is_game(&app.name) || self.games.contains(&app.name))
+            {
+                self.hidden.remove(&app.name);
+                self.new_apps.insert(app.name.clone());
+                self.order.retain(|id| *id != app.name);
+                self.order.insert(0, app.name.clone());
+                added = true;
+            }
+        }
+        (true, added)
+    }
+
+    pub fn opened(&mut self, id: &str) {
+        if self.new_apps.remove(id) {
+            if let Err(err) = self.save() {
+                println!("home: layout save: {err}");
+            }
+        }
+    }
+
     /// The application `id` leaves Home (its tile went into the bin). A game goes back to being
     /// only in the Arcade (it is taken out of `homeGames`); anything else is hidden.
     pub fn take_off(&mut self, id: &str) {
+        self.new_apps.remove(id);
         if crate::games::is_game(id) {
             self.games = crate::games::with(&self.games, id, false);
             if !crate::games::write(&self.games) {
@@ -244,6 +295,24 @@ mod tests {
         assert!(!names(&layout).contains(&"kino".to_string()));
         layout.hidden.remove("kino");
         assert!(names(&layout).contains(&"kino".to_string()));
+    }
+
+    #[test]
+    fn new_installs_go_first_once_and_survive_a_layout_reload() {
+        let image = image_apps("@music\n@settings\n");
+        let before = listed(&["music", "existing"]);
+        let after = listed(&["music", "existing", "new-app", "orbit"]);
+        let mut layout = Layout::default();
+        assert_eq!(layout.update_installations(&before, &image), (true, false));
+        assert_eq!(layout.update_installations(&after, &image), (true, true));
+        assert_eq!(layout.visible_on(&after, 0, &image, true)[0].name, "new-app");
+        assert_eq!(layout.new_apps, HashSet::from(["new-app".to_string()]));
+        let mut reopened: Layout = serde_json::from_slice(&serde_json::to_vec(&layout).unwrap()).unwrap();
+        assert_eq!(reopened.update_installations(&after, &image), (false, false));
+        assert_eq!(reopened.new_apps, layout.new_apps);
+        assert!(reopened.new_apps.remove("new-app"));
+        assert!(reopened.new_apps.is_empty());
+        assert_eq!(reopened.visible_on(&after, 0, &image, true)[0].name, "new-app");
     }
 
     #[test]

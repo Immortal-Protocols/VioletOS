@@ -643,6 +643,7 @@ fn main() {
     };
     status(&mut s);
     let mut installed=s.apps.clone();
+    home.layout.record_installations(&installed);
     let mut visit=0usize;
     home.index=violet::faceplate::look().is("home","index");
     pull::read_spring();
@@ -700,6 +701,7 @@ fn main() {
     let mut coast = (0u32, Instant::now(), Instant::now(), Duration::ZERO);
     // an application that has just landed in its tile: the tile giving way and coming back
     let mut landing: Option<land::Landing> = None;
+    let mut install_arrival_pending = false;
     // a landing told ahead, made ready shortly before the app arrives
     let mut told: Option<land::Told> = None;
     // a tile pressed, going down and coming back on the press spring (press.rs)
@@ -824,6 +826,11 @@ fn main() {
                 installed = ui::apps(&std::fs::read_to_string("/apps/.home").unwrap_or_default());
                 // the games their owner put on Home in the Arcade (or took off) since
                 home.layout.games=games::read();
+                install_arrival_pending |= home.layout.record_installations(&installed);
+                if install_arrival_pending {
+                    home.scroll = 0.0;
+                    grid.set(0.0);
+                }
                 let restore=violet::sys("get home.restore");
                 let restore_id=restore.trim();
                 if !restore_id.is_empty() && home.layout.hidden.remove(restore_id){if let Err(err)=home.layout.save(){println!("home: layout save: {err}")}}
@@ -870,6 +877,9 @@ fn main() {
                     show(&mut c, &mut screen, all, &home, &s);
                 } else {
                     draw(&mut c, &mut s, &home, &glance, &mut screen);
+                    if std::mem::take(&mut install_arrival_pending) {
+                        landing = land::Landing::install_arrival(&home, &s);
+                    }
                 }
                 if last_fetch.elapsed() > Duration::from_secs(120) || glance.as_ref().is_some_and(|g| g.city != city()) {
                     last_fetch = Instant::now();
@@ -904,6 +914,11 @@ fn main() {
             Ok(e) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::APPS_CHANGED => {
                 installed = ui::apps(&std::fs::read_to_string("/apps/.home").unwrap_or_default());
                 let prev = s.apps.clone();
+                install_arrival_pending |= home.layout.record_installations(&installed);
+                if install_arrival_pending && !home.editing && !home.searching && drag.is_none() {
+                    home.scroll = 0.0;
+                    grid.set(0.0);
+                }
                 s.apps = home.layout.visible(&installed, visit);
                 if prev != s.apps {
                     art.prepare(&fonts, &s.apps);
@@ -916,6 +931,9 @@ fn main() {
                         drop_still(&mut was_flat, &mut stage);
                     } else if !home.searching && s.sheet.is_none() {
                         draw(&mut c, &mut s, &home, &glance, &mut screen);
+                        if drag.is_none() && std::mem::take(&mut install_arrival_pending) {
+                            landing = land::Landing::install_arrival(&home, &s);
+                        }
                     }
                 }
             }
@@ -1707,6 +1725,8 @@ fn main() {
                         let reason = answer.strip_prefix("error ").unwrap_or(&answer).trim();
                         s.launch_error = Some(format!("Couldn’t open app · {reason}"));
                         draw(&mut c, &mut s, &home, &glance, &mut screen);
+                    } else {
+                        home.layout.opened(&name);
                     }
                 }
             }
@@ -1727,6 +1747,8 @@ fn main() {
                 println!("home: open {} -> {}", path, answer);
                 let reason = answer.strip_prefix("error ").unwrap_or(&answer).trim();
                 s.launch_error = Some(format!("Couldn’t open app · {reason}"));
+            } else {
+                home.layout.opened(&name);
             }
         }
         if focused {

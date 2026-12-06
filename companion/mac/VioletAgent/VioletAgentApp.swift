@@ -438,12 +438,49 @@ private struct PhoneProfile: View {
     }
 }
 
+private struct MissionBuildsView: View {
+    @ObservedObject var model: AgentModel
+
+    var body: some View {
+        if model.missionBuilds.isEmpty, model.missionBuildError == nil {
+            ContentUnavailableView("No builds", systemImage: "hammer",
+                                   description: Text("Start a mission on your Violet phone."))
+        } else {
+            List {
+                if let error = model.missionBuildError {
+                    Label(error, systemImage: "exclamationmark.circle")
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(model.missionBuilds.reversed()) { job in
+                    HStack(alignment: .top, spacing: 12) {
+                        Image(systemName: job.stage == .installed ? "checkmark.circle.fill" : "square.stack.3d.up")
+                            .foregroundStyle(job.stage == .installed ? Color.green : Color.accentColor)
+                            .frame(width: 22)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(job.title).font(.headline)
+                            Text(job.stage.label).foregroundStyle(.secondary)
+                            if !job.detail.isEmpty { Text(job.detail).foregroundStyle(.secondary) }
+                        }
+                        Spacer()
+                        if job.stage == .building || job.stage == .installing {
+                            ProgressView().controlSize(.small).accessibilityLabel(job.stage.label)
+                        } else if job.stage == .failed {
+                            Button(job.artifact == nil ? "Retry Build" : "Retry Install") { model.retryMission(job) }
+                        }
+                    }
+                    .padding(.vertical, 6)
+                }
+            }
+        }
+    }
+}
+
 private struct PhoneTabs: View {
     @ObservedObject var model: AgentModel
     let discreet: Bool
     @Binding var draft: String
     @State private var tab = Tab.agent
-    private enum Tab { case agent, apps, shield, locomo, add, settings }
+    private enum Tab { case agent, apps, builds, shield, locomo, add, settings }
 
     var body: some View {
         TabView(selection: $tab) {
@@ -455,6 +492,9 @@ private struct PhoneTabs: View {
             }
                 .tabItem { Label("Apps", systemImage: "square.grid.2x2") }
                 .tag(Tab.apps)
+            MissionBuildsView(model: model)
+                .tabItem { Label("Builds", systemImage: "hammer") }
+                .tag(Tab.builds)
             List { ShieldSection(shield: model.shield) }
                 .tabItem { Label("Violet Shield", systemImage: "shield") }
                 .tag(Tab.shield)

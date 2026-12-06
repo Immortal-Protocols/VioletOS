@@ -508,6 +508,7 @@ impl Arcade {
                     pressed: self.pressed == Some(Hit::Game(i)),
                     lead: false,
                     running: false,
+                    new_install: false,
                     index: false,
                     bare: false,
                 },

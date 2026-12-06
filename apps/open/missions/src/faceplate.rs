@@ -1,13 +1,10 @@
-//! Apple App Store-inspired Faceplate Round 5 UI for VioletOS Missions:
-//! - Discover feed (`All`, `Apps`, `OS`, `Security`, `Done`, `Board`) with Featured Hero card,
-//!   category-grouped App Store-style rows, compact top-bar Search for 300+ missions, and
-//!   Top Charts GitHub-handle Leaderboard
-//! - Editorial Mission Detail screen (3-column metadata strip, Goal, Acceptance Criteria, Hints,
-//!   pinned orange Start Mission key, smooth right-slide & left-edge swipe back)
-//! - Step 2 "Add Instructions" Launch screen (native Faceplate Keyboard + optional notes +
-//!   pinned orange Send to Agent key)
-//! - Contributor Profile screen (5x5 dot-matrix avatar, 3-column metadata strip, Passport stamps,
-//!   and Recent Shipped list)
+//! Streamlined Faceplate Round 5 UI for VioletOS Missions:
+//! - Clean single-feed home: compact Top 3 Leaderboard card with "See all" link at the top,
+//!   followed by decluttered mission rows (title + one-line hook, no tab bar or badge clutter)
+//! - Full Leaderboard pane (slide-in with left-edge swipe back + tap any builder for Profile)
+//! - Clean Mission Detail screen (goal, criteria, hints, pinned orange Start Mission key)
+//! - Step 2 "Add Instructions" Launch screen (native keyboard + optional notes + Send to Agent)
+//! - Contributor Profile screen (5x5 dot-matrix avatar, stats, Passport stamps, recent shipped)
 use crate::icons;
 use crate::model::{self, Category, Contributor, Mission};
 use std::collections::BTreeSet;
@@ -17,74 +14,20 @@ use violet::{
     faceplate::{
         self as fp, interactions,
         parts::{self, Tone, FULL, H, W},
-        spring::{self as springs, Glide, Motion, Tracker},
-        tokens::{self, gesture, layout, size, space, spring},
+        spring::{self as springs, Glide, Tracker},
+        tokens::{self, gesture, layout, size, space},
         Style, Typography,
     },
     keyboard::{self, Key, Keyboard},
     Canvas, Color, Fonts,
 };
 
-/// Filter / section tabs pinned under the "Missions" header.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Filter {
-    All,
-    Apps,
-    Os,
-    Security,
-    Done,
-    Board,
-}
-
-impl Filter {
-    pub const ALL: [Filter; 6] = [
-        Filter::All,
-        Filter::Apps,
-        Filter::Os,
-        Filter::Security,
-        Filter::Done,
-        Filter::Board,
-    ];
-
-    pub const fn index(self) -> usize {
-        match self {
-            Filter::All => 0,
-            Filter::Apps => 1,
-            Filter::Os => 2,
-            Filter::Security => 3,
-            Filter::Done => 4,
-            Filter::Board => 5,
-        }
-    }
-
-    pub const fn from_index(i: usize) -> Self {
-        match i {
-            0 => Filter::All,
-            1 => Filter::Apps,
-            2 => Filter::Os,
-            3 => Filter::Security,
-            4 => Filter::Done,
-            _ => Filter::Board,
-        }
-    }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Filter::All => "All",
-            Filter::Apps => "Apps",
-            Filter::Os => "OS",
-            Filter::Security => "Security",
-            Filter::Done => "Done",
-            Filter::Board => "Board",
-        }
-    }
-}
-
 /// Which top-level view is currently interactive.
 #[cfg(test)]
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum ScreenKind {
     Feed,
+    Board,
     Detail(u64),
     Launch(u64),
     Profile(String),
@@ -113,14 +56,12 @@ pub enum Action {
 
 // ---------------------------------------------------------------- layout constants
 
-const FILTER_H: f32 = 40.0;
-/// Weighted pill widths inside the 328px trough (`FULL - 2 * S4 = 328.0`) so `"Security"`
-/// never crowds while `"All"` and `"OS"` stay compact and balanced.
-const FILTER_WEIGHTS: [f32; 6] = [44.0, 54.0, 42.0, 74.0, 54.0, 60.0];
-const HERO_H: f32 = 172.0;
-const ROW_H: f32 = 72.0;
+const TOP3_ROW_H: f32 = 52.0;
+const SEE_ALL_W: f32 = 120.0;
+const BOARD_ROW_H: f32 = 68.0;
 const ROW_GAP: f32 = 6.0;
-const SECTION_H: f32 = 22.0;
+const SECTION_H: f32 = 24.0;
+const MISSION_TITLE_LINES: usize = 2;
 const LIST_FOOT: f32 = 28.0;
 const DETAIL_DECK_H: f32 = size::CONTROL_LG;
 const MAX_NOTES_BYTES: usize = 600;
@@ -132,39 +73,15 @@ fn screen_profile() -> &'static tokens::Profile {
     &tokens::device::HANDSET
 }
 
-fn search_top() -> f32 {
-    parts::head_follows(false)
+fn search_top(category: Option<Category>) -> f32 {
+    parts::head_follows(category.is_some())
 }
 
-fn refresh_key_frame() -> (f32, f32, f32) {
+fn search_key_frame(category: Option<Category>) -> (f32, f32, f32) {
     let side = size::CONTROL_SM;
     let x = W - layout::MARGIN - side;
-    let y = parts::title_top(false) + (fp::t().readout_md.line - side) / 2.0;
+    let y = parts::title_top(category.is_some()) + (fp::t().readout_md.line - side) / 2.0;
     (x, y, side)
-}
-
-fn search_key_frame() -> (f32, f32, f32) {
-    let (rx, ry, side) = refresh_key_frame();
-    (rx - space::S8 - side, ry, side)
-}
-
-fn filter_segment_bounds(idx: usize) -> (f32, f32) {
-    let mut x = layout::MARGIN + space::S4;
-    for w in FILTER_WEIGHTS.iter().take(idx) {
-        x += *w;
-    }
-    (x, FILTER_WEIGHTS[idx])
-}
-
-fn filter_at(x: f32) -> usize {
-    let mut cur = layout::MARGIN + space::S4;
-    for (i, w) in FILTER_WEIGHTS.iter().enumerate() {
-        if x < cur + *w || i + 1 == FILTER_WEIGHTS.len() {
-            return i;
-        }
-        cur += *w;
-    }
-    FILTER_WEIGHTS.len() - 1
 }
 
 fn detail_deck_top() -> f32 {
@@ -173,6 +90,10 @@ fn detail_deck_top() -> f32 {
 
 fn detail_window() -> (f32, f32) {
     (parts::page_top(), detail_deck_top() - space::S8)
+}
+
+fn board_window() -> (f32, f32) {
+    (parts::page_top(), H - screen_profile().safe_bottom - space::S8)
 }
 
 fn profile_window() -> (f32, f32) {
@@ -230,17 +151,6 @@ fn mission_matches(m: &Mission, needle: &str) -> bool {
         || m.goal.to_ascii_lowercase().contains(needle)
         || m.category.label().to_ascii_lowercase().contains(needle)
         || m.tier.label().to_ascii_lowercase().contains(needle)
-}
-
-fn contributor_matches(c: &Contributor, needle: &str) -> bool {
-    if needle.is_empty() {
-        return true;
-    }
-    let clean = needle.trim_start_matches('@');
-    c.handle.to_ascii_lowercase().contains(clean)
-        || c.display_name.to_ascii_lowercase().contains(needle)
-        || c.areas.iter().any(|a| a.to_ascii_lowercase().contains(needle))
-        || c.made.iter().any(|m| m.to_ascii_lowercase().contains(needle))
 }
 
 /// Wrap text cleanly within `max_w`, breaking overly long tokens (e.g. file paths or URLs)
@@ -390,11 +300,10 @@ fn draw_pill(
 // ---------------------------------------------------------------- feed layout engine (O(1) indexed)
 
 enum FeedBlock {
-    Hero { index: usize, number: u64, rect: RectF },
-    Section { title: String, y: f32 },
+    BoardHeader { see_all: RectF },
+    TopBoardCard { count: usize, rect: RectF },
+    Section { title: String, category: Option<Category>, see_all: Option<RectF>, y: f32 },
     MissionRow { index: usize, number: u64, rect: RectF },
-    BoardRow { index: usize, handle: String, rect: RectF },
-    YouSlot { rect: RectF },
     LoadingCard { title: String, subtitle: String, rect: RectF },
     OfflineCard { title: String, message: String, card: RectF, retry: RectF },
     EmptyCard { title: String, subtitle: String, rect: RectF },
@@ -406,121 +315,96 @@ struct FeedLayout {
     total_h: f32,
 }
 
-fn featured_mission_index(missions: &[Mission]) -> Option<usize> {
-    missions
-        .iter()
-        .position(|m| !m.closed && m.featured)
-        .or_else(|| missions.iter().position(|m| !m.closed))
+fn draw_github_avatar(cv: &mut Canvas, handle: &str, x: f32, y: f32, side: f32) -> bool {
+    const SIDE: usize = 60;
+    let avatar: &[u8; SIDE * SIDE * 4] = match handle.to_ascii_lowercase().as_str() {
+        "nskpaun" => include_bytes!("../assets/nskpaun.rgba"),
+        "wonderdawg" => include_bytes!("../assets/wonderdawg.rgba"),
+        "leanderlorenzo" => include_bytes!("../assets/leanderlorenzo.rgba"),
+        _ => return false,
+    };
+    let tile = fp::bounds(x, y, side, side);
+    for py in 0..tile.height() {
+        let row = py as usize * SIDE / tile.height() as usize;
+        for px in 0..tile.width() {
+            let col = px as usize * SIDE / tile.width() as usize;
+            let offset = (row * SIDE + col) * 4;
+            let [r, g, b, alpha] = [avatar[offset], avatar[offset + 1], avatar[offset + 2], avatar[offset + 3]];
+            let rgb = 0xff00_0000 | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+            cv.blend8(tile.x0 + px, tile.y0 + py, rgb, alpha);
+        }
+    }
+    true
 }
 
-fn build_feed_layout(filter: Filter, query: &str, state: &AppState) -> FeedLayout {
+fn mission_row_text_width(started: bool) -> f32 {
+    let right_reserve = if started { 14.0 + 18.0 } else { 14.0 + 8.0 };
+    (FULL - 2.0 * space::S12 - right_reserve).max(80.0)
+}
+
+fn mission_topic(m: &Mission) -> &str {
+    match m.number {
+        178 | 179 => "Utilities",
+        180 => "Battery",
+        181 => "Keyboard",
+        182 => "File Access",
+        183 => "App Permissions",
+        188..=192 => "Creative",
+        193..=195 => "Audio",
+        196 | 197 => "Outdoors",
+        198..=202 => "Interface",
+        203 => "Diagnostics",
+        204 | 205 => "Input Safety",
+        206 | 207 => "Privacy",
+        _ => m.category.label(),
+    }
+}
+
+fn mission_row_height() -> f32 {
+    let t = fp::t();
+    space::S12 + MISSION_TITLE_LINES as f32 * t.heading.line + space::S4
+        + t.caption.line + space::S4 + space::S12 - 5.0 / fp::SCALE
+}
+
+fn build_feed_layout(query: &str, category: Option<Category>, state: &AppState) -> FeedLayout {
+    let row_height = mission_row_height();
     let mut blocks = Vec::new();
     let x = layout::MARGIN;
     let mut y = 0.0f32;
     let needle = query.trim().to_ascii_lowercase();
     let searching = !needle.is_empty();
 
-    if filter == Filter::Board {
-        if state.contributors.is_empty() {
-            if state.board_loading {
-                blocks.push(FeedBlock::LoadingCard {
-                    title: "Fetching leaderboard…".into(),
-                    subtitle: "Loading GitHub contributors for VioletOS".into(),
-                    rect: RectF { x, y: y + 12.0, w: FULL, h: 196.0 },
-                });
-                y += 220.0;
-            } else if let Some(err) = &state.board_error {
-                let card = RectF { x, y: y + 12.0, w: FULL, h: 256.0 };
-                let retry = RectF {
-                    x: x + layout::PAD_LG,
-                    y: card.y + card.h - layout::PAD_LG - 48.0,
-                    w: FULL - 2.0 * layout::PAD_LG,
-                    h: 48.0,
-                };
-                blocks.push(FeedBlock::OfflineCard {
-                    title: "Couldn’t load board".into(),
-                    message: err.clone(),
-                    card,
-                    retry,
-                });
-                y = card.y + card.h + 16.0;
-            } else {
-                blocks.push(FeedBlock::EmptyCard {
-                    title: "No contributors yet".into(),
-                    subtitle: "Ship a mission PR on GitHub to claim #1 on the board.".into(),
-                    rect: RectF { x, y: y + 12.0, w: FULL, h: 188.0 },
-                });
-                y += 212.0;
-            }
-            return FeedLayout { blocks, total_h: y + LIST_FOOT };
-        }
-
-        let matched: Vec<usize> = state
-            .contributors
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| contributor_matches(c, &needle))
-            .map(|(i, _)| i)
-            .collect();
-
-        if matched.is_empty() {
-            blocks.push(FeedBlock::EmptyCard {
-                title: "No matching contributors".into(),
-                subtitle: "Try a GitHub handle or area like OS, Apps, or Security.".into(),
-                rect: RectF { x, y: y + 12.0, w: FULL, h: 188.0 },
-            });
-            return FeedLayout { blocks, total_h: y + 212.0 + LIST_FOOT };
-        }
-
-        blocks.push(FeedBlock::Section {
-            title: if searching {
-                format!("MATCHING CONTRIBUTORS · {}", matched.len())
-            } else {
-                format!("TOP CONTRIBUTORS · {}", matched.len())
-            },
+    // Compact Top 3 Leaderboard at the top of the home feed (hidden while searching)
+    if !searching && category.is_none() && !state.contributors.is_empty() {
+        let see_all = RectF {
+            x: x + FULL - SEE_ALL_W,
             y,
+            w: SEE_ALL_W,
+            h: SECTION_H + space::S12,
+        };
+        blocks.push(FeedBlock::BoardHeader { see_all });
+        y += see_all.h;
+
+        let count = state.contributors.len().min(3);
+        let card_h = count as f32 * TOP3_ROW_H;
+        blocks.push(FeedBlock::TopBoardCard {
+            count,
+            rect: RectF { x, y, w: FULL, h: card_h },
         });
-        y += SECTION_H;
-
-        for idx in matched {
-            blocks.push(FeedBlock::BoardRow {
-                index: idx,
-                handle: state.contributors[idx].handle.clone(),
-                rect: RectF { x, y, w: FULL, h: ROW_H },
-            });
-            y += ROW_H + ROW_GAP;
-        }
-
-        if !searching {
-            y += 6.0;
-            blocks.push(FeedBlock::YouSlot {
-                rect: RectF { x, y, w: FULL, h: 74.0 },
-            });
-            y += 74.0;
-        }
-
-        if state.board_error.is_some() {
-            y += 12.0;
-            blocks.push(FeedBlock::FootNote {
-                text: "Offline · showing cached leaderboard".into(),
-                y,
-            });
-            y += 20.0;
-        }
-        return FeedLayout { blocks, total_h: y + LIST_FOOT };
+        y += card_h + layout::STACK_MD;
     }
 
-    // Mission tabs: Loading / Offline / Empty
+    // Missions: Loading / Offline / Empty
     if state.missions.is_empty() {
         if state.loading {
             blocks.push(FeedBlock::LoadingCard {
-                title: "Fetching live missions…".into(),
-                subtitle: "Connecting to Immortal-Protocols/VioletOS".into(),
-                rect: RectF { x, y: y + 12.0, w: FULL, h: 196.0 },
+                title: "Loading missions…".into(),
+                subtitle: "Connecting to GitHub".into(),
+                rect: RectF { x, y: y + 8.0, w: FULL, h: 180.0 },
             });
-            y += 220.0;
+            y += 196.0;
         } else if let Some(err) = &state.error {
-            let card = RectF { x, y: y + 12.0, w: FULL, h: 256.0 };
+            let card = RectF { x, y: y + 8.0, w: FULL, h: 244.0 };
             let retry = RectF {
                 x: x + layout::PAD_LG,
                 y: card.y + card.h - layout::PAD_LG - 48.0,
@@ -528,7 +412,7 @@ fn build_feed_layout(filter: Filter, query: &str, state: &AppState) -> FeedLayou
                 h: 48.0,
             };
             blocks.push(FeedBlock::OfflineCard {
-                title: "Couldn’t load missions".into(),
+                title: "Offline".into(),
                 message: err.clone(),
                 card,
                 retry,
@@ -537,180 +421,98 @@ fn build_feed_layout(filter: Filter, query: &str, state: &AppState) -> FeedLayou
         } else {
             blocks.push(FeedBlock::EmptyCard {
                 title: "No missions yet".into(),
-                subtitle: "Tap refresh above to check for live VioletOS missions.".into(),
-                rect: RectF { x, y: y + 12.0, w: FULL, h: 188.0 },
+                subtitle: "Check back soon for new VioletOS quests.".into(),
+                rect: RectF { x, y: y + 8.0, w: FULL, h: 172.0 },
             });
-            y += 212.0;
+            y += 188.0;
         }
         return FeedLayout { blocks, total_h: y + LIST_FOOT };
     }
 
-    // Active search across 300+ missions: flat fast results list respecting selected tab
-    if searching {
+    // Search results across all open missions
+    if searching || category.is_some() {
         let matched: Vec<usize> = state
             .missions
             .iter()
             .enumerate()
-            .filter(|(_, m)| {
-                let tab_ok = match filter {
-                    Filter::All => true,
-                    Filter::Apps => !m.closed && m.category == Category::App,
-                    Filter::Os => !m.closed && m.category == Category::Os,
-                    Filter::Security => !m.closed && m.category == Category::Security,
-                    Filter::Done => m.closed,
-                    Filter::Board => false,
-                };
-                tab_ok && mission_matches(m, &needle)
-            })
+            .filter(|(_, m)| category.is_none_or(|cat| !m.closed && m.category == cat) && mission_matches(m, &needle))
             .map(|(i, _)| i)
             .collect();
 
         if matched.is_empty() {
             blocks.push(FeedBlock::EmptyCard {
-                title: "No matching missions".into(),
-                subtitle: "Try a different keyword, category, or issue number.".into(),
-                rect: RectF { x, y: y + 12.0, w: FULL, h: 188.0 },
+                title: "No matches".into(),
+                subtitle: "Try another keyword or category.".into(),
+                rect: RectF { x, y: y + 8.0, w: FULL, h: 172.0 },
             });
-            return FeedLayout { blocks, total_h: y + 212.0 + LIST_FOOT };
+            return FeedLayout { blocks, total_h: y + 188.0 + LIST_FOOT };
         }
 
         blocks.push(FeedBlock::Section {
-            title: format!("RESULTS · {}", matched.len()),
+            title: if searching { format!("RESULTS · {}", matched.len()) } else { format!("{} MISSIONS", matched.len()) },
+            category: None,
+            see_all: None,
             y,
         });
         y += SECTION_H;
         for idx in matched {
+            let m = &state.missions[idx];
             blocks.push(FeedBlock::MissionRow {
                 index: idx,
-                number: state.missions[idx].number,
-                rect: RectF { x, y, w: FULL, h: ROW_H },
+                number: m.number,
+                rect: RectF { x, y, w: FULL, h: row_height },
             });
-            y += ROW_H + ROW_GAP;
+            y += row_height + ROW_GAP;
         }
         return FeedLayout { blocks, total_h: y + LIST_FOOT };
     }
 
-    match filter {
-        Filter::All => {
-            let feat_idx = featured_mission_index(&state.missions);
-            if let Some(idx) = feat_idx {
-                let m = &state.missions[idx];
-                blocks.push(FeedBlock::Hero {
-                    index: idx,
-                    number: m.number,
-                    rect: RectF { x, y, w: FULL, h: HERO_H },
-                });
-                y += HERO_H + layout::STACK_MD;
-            }
-            let mut any_open = feat_idx.is_some();
-            for cat in [Category::App, Category::Os, Category::Security] {
-                let items: Vec<usize> = state
-                    .missions
-                    .iter()
-                    .enumerate()
-                    .filter(|(i, m)| !m.closed && m.category == cat && Some(*i) != feat_idx)
-                    .map(|(i, _)| i)
-                    .collect();
-                if items.is_empty() {
-                    continue;
-                }
-                any_open = true;
-                blocks.push(FeedBlock::Section {
-                    title: format!("{} MISSIONS · {}", cat.label().to_uppercase(), items.len()),
-                    y,
-                });
-                y += SECTION_H;
-                for idx in items {
-                    blocks.push(FeedBlock::MissionRow {
-                        index: idx,
-                        number: state.missions[idx].number,
-                        rect: RectF { x, y, w: FULL, h: ROW_H },
-                    });
-                    y += ROW_H + ROW_GAP;
-                }
-                y += space::S8;
-            }
-            if !any_open {
-                blocks.push(FeedBlock::EmptyCard {
-                    title: "All missions completed".into(),
-                    subtitle: "Check the Done tab or refresh for new VioletOS missions.".into(),
-                    rect: RectF { x, y: y + 12.0, w: FULL, h: 188.0 },
-                });
-                y += 212.0;
-            }
+    // Clean grouped open missions (Apps, OS, Security) — zero featured banner or badge clutter
+    let mut any_open = false;
+    for cat in [Category::App, Category::Os, Category::Security] {
+        let items: Vec<usize> = state
+            .missions
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| !m.closed && m.category == cat)
+            .map(|(i, _)| i)
+            .collect();
+        if items.is_empty() {
+            continue;
         }
-        Filter::Apps | Filter::Os | Filter::Security => {
-            let cat = match filter {
-                Filter::Apps => Category::App,
-                Filter::Os => Category::Os,
-                _ => Category::Security,
-            };
-            let items: Vec<usize> = state
-                .missions
-                .iter()
-                .enumerate()
-                .filter(|(_, m)| !m.closed && m.category == cat)
-                .map(|(i, _)| i)
-                .collect();
-            if items.is_empty() {
-                blocks.push(FeedBlock::EmptyCard {
-                    title: format!("No open {} missions", cat.label()),
-                    subtitle: "Switch to All or Done to browse other VioletOS missions.".into(),
-                    rect: RectF { x, y: y + 12.0, w: FULL, h: 188.0 },
-                });
-                y += 212.0;
-            } else {
-                blocks.push(FeedBlock::Section {
-                    title: format!("{} · {}", cat.label().to_uppercase(), items.len()),
-                    y,
-                });
-                y += SECTION_H;
-                for idx in items {
-                    blocks.push(FeedBlock::MissionRow {
-                        index: idx,
-                        number: state.missions[idx].number,
-                        rect: RectF { x, y, w: FULL, h: ROW_H },
-                    });
-                    y += ROW_H + ROW_GAP;
-                }
-            }
+        any_open = true;
+        blocks.push(FeedBlock::Section {
+            title: cat.label().to_uppercase(),
+            category: Some(cat),
+            see_all: (items.len() > 2).then_some(RectF {
+                x: x + FULL - SEE_ALL_W, y, w: SEE_ALL_W, h: SECTION_H,
+            }),
+            y,
+        });
+        y += SECTION_H;
+        for idx in items.into_iter().take(2) {
+            let m = &state.missions[idx];
+            blocks.push(FeedBlock::MissionRow {
+                index: idx,
+                number: m.number,
+                rect: RectF { x, y, w: FULL, h: row_height },
+            });
+            y += row_height + ROW_GAP;
         }
-        Filter::Done => {
-            let items: Vec<usize> = state
-                .missions
-                .iter()
-                .enumerate()
-                .filter(|(_, m)| m.closed)
-                .map(|(i, _)| i)
-                .collect();
-            if items.is_empty() {
-                blocks.push(FeedBlock::EmptyCard {
-                    title: "No completed missions yet".into(),
-                    subtitle: "Pick an open mission and ship a PR to close it on GitHub.".into(),
-                    rect: RectF { x, y: y + 12.0, w: FULL, h: 188.0 },
-                });
-                y += 212.0;
-            } else {
-                blocks.push(FeedBlock::Section {
-                    title: format!("COMPLETED MISSIONS · {}", items.len()),
-                    y,
-                });
-                y += SECTION_H;
-                for idx in items {
-                    blocks.push(FeedBlock::MissionRow {
-                        index: idx,
-                        number: state.missions[idx].number,
-                        rect: RectF { x, y, w: FULL, h: ROW_H },
-                    });
-                    y += ROW_H + ROW_GAP;
-                }
-            }
-        }
-        Filter::Board => unreachable!(),
+        y += space::S12;
+    }
+
+    if !any_open {
+        blocks.push(FeedBlock::EmptyCard {
+            title: "All missions completed".into(),
+            subtitle: "New missions appear here automatically from GitHub.".into(),
+            rect: RectF { x, y: y + 8.0, w: FULL, h: 172.0 },
+        });
+        y += 188.0;
     }
 
     if state.error.is_some() {
-        y += 8.0;
+        y += 6.0;
         blocks.push(FeedBlock::FootNote {
             text: "Offline · showing cached missions".into(),
             y,
@@ -724,7 +526,115 @@ fn build_feed_layout(filter: Filter, query: &str, state: &AppState) -> FeedLayou
     }
 }
 
+enum BoardBlock {
+    Row { index: usize, handle: String, rect: RectF },
+    YouSlot { rect: RectF },
+    LoadingCard { title: String, subtitle: String, rect: RectF },
+    OfflineCard { title: String, message: String, card: RectF, retry: RectF },
+    EmptyCard { title: String, subtitle: String, rect: RectF },
+    FootNote { text: String, y: f32 },
+}
+
+struct BoardLayout {
+    blocks: Vec<BoardBlock>,
+    total_h: f32,
+}
+
+fn build_board_layout(state: &AppState) -> BoardLayout {
+    let mut blocks = Vec::new();
+    let x = layout::MARGIN;
+    let mut y = 0.0f32;
+
+    if state.contributors.is_empty() {
+        if state.board_loading {
+            blocks.push(BoardBlock::LoadingCard {
+                title: "Loading leaderboard…".into(),
+                subtitle: "Fetching GitHub contributors".into(),
+                rect: RectF { x, y: y + 12.0, w: FULL, h: 180.0 },
+            });
+            y += 200.0;
+        } else if let Some(err) = &state.board_error {
+            let card = RectF { x, y: y + 12.0, w: FULL, h: 244.0 };
+            let retry = RectF {
+                x: x + layout::PAD_LG,
+                y: card.y + card.h - layout::PAD_LG - 48.0,
+                w: FULL - 2.0 * layout::PAD_LG,
+                h: 48.0,
+            };
+            blocks.push(BoardBlock::OfflineCard {
+                title: "Offline".into(),
+                message: err.clone(),
+                card,
+                retry,
+            });
+            y = card.y + card.h + 16.0;
+        } else {
+            blocks.push(BoardBlock::EmptyCard {
+                title: "No contributors yet".into(),
+                subtitle: "Ship a mission PR on GitHub to claim #1.".into(),
+                rect: RectF { x, y: y + 12.0, w: FULL, h: 172.0 },
+            });
+            y += 192.0;
+        }
+        return BoardLayout { blocks, total_h: y + LIST_FOOT };
+    }
+
+    for (idx, c) in state.contributors.iter().enumerate() {
+        blocks.push(BoardBlock::Row {
+            index: idx,
+            handle: c.handle.clone(),
+            rect: RectF { x, y, w: FULL, h: BOARD_ROW_H },
+        });
+        y += BOARD_ROW_H + ROW_GAP;
+    }
+
+    y += 6.0;
+    blocks.push(BoardBlock::YouSlot {
+        rect: RectF { x, y, w: FULL, h: 72.0 },
+    });
+    y += 72.0;
+
+    if state.board_error.is_some() {
+        y += 10.0;
+        blocks.push(BoardBlock::FootNote {
+            text: "Offline · showing cached leaderboard".into(),
+            y,
+        });
+        y += 20.0;
+    }
+
+    BoardLayout { blocks, total_h: y + LIST_FOOT }
+}
+
 // ---------------------------------------------------------------- sliding panes
+
+struct BoardPane {
+    at: Glide,
+    leaving: bool,
+    scroll: f32,
+    scroller: fp::scroll::Scroller,
+    content_h: f32,
+}
+
+impl BoardPane {
+    fn open(from: f32) -> Self {
+        let mut at = Glide::at(from);
+        if from > 0.0 {
+            at.to(0.0, true, 0.0, Instant::now());
+        }
+        Self {
+            at,
+            leaving: false,
+            scroll: 0.0,
+            scroller: fp::scroll::Scroller::new(1.0, 0.0),
+            content_h: 0.0,
+        }
+    }
+
+    fn send(&mut self, to: f32, velocity: f32) {
+        self.at.to(to, to <= 0.0, velocity, Instant::now());
+    }
+}
 
 struct DetailPane {
     number: u64,
@@ -822,14 +732,18 @@ enum Target {
     SearchToggle,
     SearchField,
     SearchClear,
-    Refresh,
-    FilterTab(usize),
+    SeeAllBoard,
+    SeeAllCategory(Category),
+    CategoryBack,
     List,
-    Hero(u64),
     MissionRow(u64),
     BoardRow(String),
     YouSlot,
     Retry,
+    BoardBack,
+    BoardGrip,
+    BoardBody,
+    BoardRetry,
     DetailBack,
     DetailStart,
     DetailGrip,
@@ -849,8 +763,12 @@ fn target_feel(t: &Target) -> Option<&'static str> {
     match t {
         Target::SearchToggle
         | Target::SearchClear
-        | Target::Refresh
+        | Target::SeeAllBoard
+        | Target::SeeAllCategory(_)
+        | Target::CategoryBack
         | Target::Retry
+        | Target::BoardRetry
+        | Target::BoardBack
         | Target::DetailBack
         | Target::DetailStart
         | Target::LaunchBack
@@ -874,14 +792,15 @@ struct Down {
 // ---------------------------------------------------------------- Faceplate UI controller
 
 pub struct Face {
-    filter: Filter,
-    thumb: Motion,
+    category: Option<Category>,
+    overview_scroll: f32,
     search_open: bool,
     search_typing: bool,
     query: String,
     scroll: f32,
     scroller: fp::scroll::Scroller,
     feed_content_h: f32,
+    board: Option<BoardPane>,
     detail: Option<DetailPane>,
     launch: Option<LaunchPane>,
     profile: Option<ProfilePane>,
@@ -892,6 +811,7 @@ pub struct Face {
     pressed: Option<Target>,
     presses: parts::Presses,
     spin_epoch: Instant,
+    shot_board: Option<Canvas>,
     shot_detail: Option<Canvas>,
     shot_launch: Option<Canvas>,
     shot_profile: Option<Canvas>,
@@ -906,14 +826,15 @@ impl Default for Face {
 impl Face {
     pub fn new() -> Self {
         Self {
-            filter: Filter::All,
-            thumb: Motion::at(0.0),
+            category: None,
+            overview_scroll: 0.0,
             search_open: false,
             search_typing: false,
             query: String::new(),
             scroll: 0.0,
             scroller: fp::scroll::Scroller::new(1.0, 0.0),
             feed_content_h: 0.0,
+            board: None,
             detail: None,
             launch: None,
             profile: None,
@@ -924,15 +845,11 @@ impl Face {
             pressed: None,
             presses: parts::Presses::default(),
             spin_epoch: Instant::now(),
+            shot_board: None,
             shot_detail: None,
             shot_launch: None,
             shot_profile: None,
         }
-    }
-
-    #[cfg(test)]
-    pub fn filter(&self) -> Filter {
-        self.filter
     }
 
     #[cfg(test)]
@@ -956,6 +873,9 @@ impl Face {
         if let Some(d) = self.detail.as_ref().filter(|p| !p.leaving) {
             return ScreenKind::Detail(d.number);
         }
+        if self.board.as_ref().is_some_and(|p| !p.leaving) {
+            return ScreenKind::Board;
+        }
         ScreenKind::Feed
     }
 
@@ -971,27 +891,27 @@ impl Face {
         }
         if self.detail.as_ref().is_some_and(|p| !p.leaving)
             || self.profile.as_ref().is_some_and(|p| !p.leaving)
+            || self.board.as_ref().is_some_and(|p| !p.leaving)
         {
             return false;
         }
         self.search_open && self.search_typing
     }
 
-    /// Snap immediately to a filter tab (ideal for host scenes and tests).
+    /// Open Full Leaderboard pane immediately at rest (ideal for host scenes and tests).
     #[cfg(any(test, target_os = "macos"))]
-    pub fn set_filter(&mut self, filter: Filter) {
-        self.filter = filter;
-        self.thumb = Motion::at(filter.index() as f32);
-        self.scroll = 0.0;
-        self.scroller = fp::scroll::Scroller::new(1.0, 0.0);
+    pub fn open_board_immediate(&mut self) {
+        self.search_typing = false;
         self.detail = None;
         self.launch = None;
         self.profile = None;
+        self.board = Some(BoardPane::open(0.0));
     }
 
     /// Open Search immediately with an optional query (ideal for host scenes and tests).
     #[cfg(any(test, target_os = "macos"))]
     pub fn open_search_immediate(&mut self, query: &str, keyboard_up: bool) {
+        self.board = None;
         self.detail = None;
         self.launch = None;
         self.profile = None;
@@ -1013,6 +933,7 @@ impl Face {
     pub fn open_detail_immediate(&mut self, number: u64) {
         self.launch = None;
         self.profile = None;
+        self.board = None;
         self.search_typing = false;
         self.detail = Some(DetailPane::open(number, 0.0));
     }
@@ -1021,6 +942,7 @@ impl Face {
     #[cfg(any(test, target_os = "macos"))]
     pub fn open_launch_immediate(&mut self, number: u64, notes: &str, keyboard_up: bool) {
         self.profile = None;
+        self.board = None;
         self.search_typing = false;
         self.detail = Some(DetailPane::open(number, 0.0));
         self.launch = Some(LaunchPane::open(number, 0.0, notes.into(), keyboard_up));
@@ -1036,8 +958,6 @@ impl Face {
     /// Open Contributor Profile immediately at rest (ideal for host scenes and tests).
     #[cfg(any(test, target_os = "macos"))]
     pub fn open_profile_immediate(&mut self, handle: &str) {
-        self.filter = Filter::Board;
-        self.thumb = Motion::at(Filter::Board.index() as f32);
         self.search_typing = false;
         self.detail = None;
         self.launch = None;
@@ -1070,16 +990,12 @@ impl Face {
         }
     }
 
-    fn filter_top(&self) -> f32 {
-        if self.search_open {
-            search_top() + size::CONTROL_MD + space::S8
-        } else {
-            parts::head_follows(false)
-        }
-    }
-
     fn list_window(&self) -> (f32, f32) {
-        let top = self.filter_top() + FILTER_H + space::S12;
+        let top = if self.search_open {
+            search_top(self.category) + size::CONTROL_MD + space::S12
+        } else {
+            parts::head_follows(self.category.is_some())
+        };
         let up = if self.search_open && (self.search_typing || self.keyboard.moving()) {
             self.keyboard.up()
         } else {
@@ -1138,6 +1054,13 @@ impl Face {
             .map_or(0.0, |d| (d.content_h + layout::STACK_LG - (foot - top)).max(0.0))
     }
 
+    fn board_most_scroll(&self) -> f32 {
+        let (top, foot) = board_window();
+        self.board
+            .as_ref()
+            .map_or(0.0, |b| (b.content_h + layout::STACK_LG - (foot - top)).max(0.0))
+    }
+
     fn profile_most_scroll(&self) -> f32 {
         let (top, foot) = profile_window();
         self.profile
@@ -1182,12 +1105,13 @@ impl Face {
             return Target::ProfileBody;
         }
 
-        if self.detail.as_ref().is_some_and(|p| !p.leaving) {
+        if let Some(detail) = self.detail.as_ref().filter(|p| !p.leaving) {
             if parts::back_hit(x, y) {
                 return Target::DetailBack;
             }
+            let can_start = state.missions.iter().any(|m| m.number == detail.number && !m.url.is_empty());
             let deck = detail_deck_top();
-            if y >= deck && y < deck + DETAIL_DECK_H && x >= layout::MARGIN && x < layout::MARGIN + FULL {
+            if can_start && y >= deck && y < deck + DETAIL_DECK_H && x >= layout::MARGIN && x < layout::MARGIN + FULL {
                 return Target::DetailStart;
             }
             if x < space::S20 {
@@ -1196,19 +1120,48 @@ impl Face {
             return Target::DetailBody;
         }
 
-        // Top bar right keys: Search + Refresh
-        let (rx, ry, rs) = refresh_key_frame();
-        if x >= rx - 4.0 && x <= rx + rs + 8.0 && y >= ry - 8.0 && y <= ry + rs + 8.0 {
-            return Target::Refresh;
+        if let Some(board) = self.board.as_ref().filter(|p| !p.leaving) {
+            if parts::back_hit(x, y) {
+                return Target::BoardBack;
+            }
+            if x < space::S20 {
+                return Target::BoardGrip;
+            }
+            let (top, foot) = board_window();
+            if y >= top && y < foot && x >= layout::MARGIN && x < layout::MARGIN + FULL {
+                let local_y = y - top + fp::snap(board.scroll);
+                let layout = build_board_layout(state);
+                for block in layout.blocks {
+                    match block {
+                        BoardBlock::Row { handle, rect, .. } if rect.contains(x, local_y) => {
+                            return Target::BoardRow(handle);
+                        }
+                        BoardBlock::YouSlot { rect } if rect.contains(x, local_y) => {
+                            return Target::YouSlot;
+                        }
+                        BoardBlock::OfflineCard { retry, .. } if retry.contains(x, local_y) => {
+                            return Target::BoardRetry;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            return Target::BoardBody;
         }
-        let (sx, sy, ss) = search_key_frame();
-        if x >= sx - 8.0 && x <= sx + ss + 4.0 && y >= sy - 8.0 && y <= sy + ss + 8.0 {
+
+        if self.category.is_some() && parts::back_hit(x, y) {
+            return Target::CategoryBack;
+        }
+
+        // Top bar right: single quiet Search toggle
+        let (sx, sy, ss) = search_key_frame(self.category);
+        if x >= sx - 8.0 && x <= sx + ss + 8.0 && y >= sy - 8.0 && y <= sy + ss + 8.0 {
             return Target::SearchToggle;
         }
 
         // Search field when open
         if self.search_open {
-            let sy_field = search_top();
+            let sy_field = search_top(self.category);
             if y >= sy_field && y < sy_field + size::CONTROL_MD && x >= layout::MARGIN && x < layout::MARGIN + FULL {
                 if !self.query.is_empty() && parts::search_clear_hit(x, layout::MARGIN, FULL) {
                     return Target::SearchClear;
@@ -1217,32 +1170,31 @@ impl Face {
             }
         }
 
-        // Filter strip
-        let fy = self.filter_top();
-        if y >= fy - 4.0 && y <= fy + FILTER_H + 4.0 && x >= layout::MARGIN && x < layout::MARGIN + FULL {
-            return Target::FilterTab(filter_at(x));
-        }
-
         // Scrollable list area
         let (top, foot) = self.list_window();
         if y < top || y >= foot || x < layout::MARGIN || x >= layout::MARGIN + FULL {
             return Target::Nothing;
         }
         let local_y = y - top + fp::snap(self.scroll);
-        let layout = build_feed_layout(self.filter, &self.query, state);
+        let layout = build_feed_layout(&self.query, self.category, state);
         for block in layout.blocks {
             match block {
-                FeedBlock::Hero { number, rect, .. } if rect.contains(x, local_y) => {
-                    return Target::Hero(number);
+                FeedBlock::BoardHeader { see_all } if see_all.contains(x, local_y) => {
+                    return Target::SeeAllBoard;
+                }
+                FeedBlock::Section { category: Some(cat), see_all: Some(link), .. } if link.contains(x, local_y) => {
+                    return Target::SeeAllCategory(cat);
+                }
+                FeedBlock::TopBoardCard { count, rect } if rect.contains(x, local_y) => {
+                    let row_idx = ((local_y - rect.y) / TOP3_ROW_H).floor() as usize;
+                    if row_idx < count {
+                        if let Some(c) = state.contributors.get(row_idx) {
+                            return Target::BoardRow(c.handle.clone());
+                        }
+                    }
                 }
                 FeedBlock::MissionRow { number, rect, .. } if rect.contains(x, local_y) => {
                     return Target::MissionRow(number);
-                }
-                FeedBlock::BoardRow { handle, rect, .. } if rect.contains(x, local_y) => {
-                    return Target::BoardRow(handle);
-                }
-                FeedBlock::YouSlot { rect } if rect.contains(x, local_y) => {
-                    return Target::YouSlot;
                 }
                 FeedBlock::OfflineCard { retry, .. } if retry.contains(x, local_y) => {
                     return Target::Retry;
@@ -1322,25 +1274,40 @@ impl Face {
                 self.scroll = 0.0;
                 None
             }
-            Target::Refresh | Target::Retry => {
-                if self.filter == Filter::Board {
-                    Some(Action::RefreshBoard)
-                } else {
-                    Some(Action::Refresh)
-                }
-            }
-            Target::FilterTab(idx) => {
+            Target::Retry => Some(Action::Refresh),
+            Target::BoardRetry => Some(Action::RefreshBoard),
+            Target::SeeAllBoard => {
                 self.search_typing = false;
-                let next = Filter::from_index(idx);
-                if next != self.filter {
-                    fp::feel::haptic("tick");
-                    self.filter = next;
-                    self.thumb.to(idx as f32, 0.0);
-                    self.scroll = 0.0;
-                    self.scroller = fp::scroll::Scroller::new(1.0, 0.0);
-                    if next == Filter::Board && state.contributors.is_empty() && !state.board_loading {
-                        return Some(Action::RefreshBoard);
-                    }
+                fp::feel::haptic("tick");
+                self.board = Some(BoardPane::open(W));
+                if state.contributors.is_empty() && !state.board_loading {
+                    return Some(Action::RefreshBoard);
+                }
+                None
+            }
+            Target::SeeAllCategory(category) => {
+                self.overview_scroll = self.scroll;
+                self.category = Some(category);
+                self.search_open = false;
+                self.search_typing = false;
+                self.query.clear();
+                self.scroll = 0.0;
+                self.scroller = fp::scroll::Scroller::new(1.0, 0.0);
+                None
+            }
+            Target::CategoryBack => {
+                self.category = None;
+                self.search_open = false;
+                self.search_typing = false;
+                self.query.clear();
+                self.scroll = self.overview_scroll;
+                self.scroller = fp::scroll::Scroller::new(1.0, 0.0);
+                None
+            }
+            Target::BoardBack => {
+                if let Some(b) = self.board.as_mut() {
+                    b.leaving = true;
+                    b.send(W, 0.0);
                 }
                 None
             }
@@ -1348,7 +1315,7 @@ impl Face {
                 self.search_typing = false;
                 None
             }
-            Target::Hero(number) | Target::MissionRow(number) => {
+            Target::MissionRow(number) => {
                 self.search_typing = false;
                 fp::feel::haptic("tick");
                 self.detail = Some(DetailPane::open(number, W));
@@ -1363,10 +1330,10 @@ impl Face {
             Target::YouSlot => {
                 self.search_typing = false;
                 fp::feel::haptic("tick");
-                self.filter = Filter::All;
-                self.thumb.to(Filter::All.index() as f32, 0.0);
-                self.scroll = 0.0;
-                self.scroller = fp::scroll::Scroller::new(1.0, 0.0);
+                if let Some(b) = self.board.as_mut() {
+                    b.leaving = true;
+                    b.send(W, 0.0);
+                }
                 None
             }
             Target::DetailBack => {
@@ -1478,17 +1445,27 @@ impl Face {
                     Target::LaunchGrip => self.launch.as_ref().map_or(0.0, |p| p.at.value),
                     Target::ProfileGrip => self.profile.as_ref().map_or(0.0, |p| p.at.value),
                     Target::DetailGrip => self.detail.as_ref().map_or(0.0, |p| p.at.value),
+                    Target::BoardGrip => self.board.as_ref().map_or(0.0, |p| p.at.value),
                     _ => 0.0,
                 };
                 match target {
-                    Target::List
-                    | Target::Hero(_)
-                    | Target::MissionRow(_)
-                    | Target::BoardRow(_)
-                    | Target::YouSlot => {
+                    Target::List | Target::MissionRow(_) => {
                         let (top, foot) = self.list_window();
                         self.scroller.resize(foot - top, self.feed_most_scroll());
                         self.scroller.down(y, t_us, now);
+                    }
+                    Target::BoardRow(_) if self.board.as_ref().is_none_or(|b| b.leaving) => {
+                        let (top, foot) = self.list_window();
+                        self.scroller.resize(foot - top, self.feed_most_scroll());
+                        self.scroller.down(y, t_us, now);
+                    }
+                    Target::BoardBody | Target::BoardRow(_) | Target::YouSlot => {
+                        let (top, foot) = board_window();
+                        let most = self.board_most_scroll();
+                        if let Some(b) = self.board.as_mut() {
+                            b.scroller.resize(foot - top, most);
+                            b.scroller.down(y, t_us, now);
+                        }
                     }
                     Target::DetailBody => {
                         let (top, foot) = detail_window();
@@ -1528,15 +1505,15 @@ impl Face {
                 down.trail.add(t_us, x, y);
                 let is_grip = matches!(
                     down.target,
-                    Target::DetailGrip | Target::LaunchGrip | Target::ProfileGrip
+                    Target::DetailGrip | Target::LaunchGrip | Target::ProfileGrip | Target::BoardGrip
                 );
                 let is_scroll = matches!(
                     down.target,
                     Target::List
-                        | Target::Hero(_)
                         | Target::MissionRow(_)
                         | Target::BoardRow(_)
                         | Target::YouSlot
+                        | Target::BoardBody
                         | Target::DetailBody
                         | Target::ProfileBody
                 );
@@ -1555,13 +1532,16 @@ impl Face {
                 if (down.dragged || away) && self.pressed.take().is_some() {
                     redraw = true;
                 }
+                let board_up = self.board.as_ref().is_some_and(|b| !b.leaving);
                 if !down.dragged {
                     match down.target {
-                        Target::List
-                        | Target::Hero(_)
-                        | Target::MissionRow(_)
-                        | Target::BoardRow(_)
-                        | Target::YouSlot => self.scroller.sample(y, t_us),
+                        Target::List | Target::MissionRow(_) => self.scroller.sample(y, t_us),
+                        Target::BoardRow(_) if !board_up => self.scroller.sample(y, t_us),
+                        Target::BoardBody | Target::BoardRow(_) | Target::YouSlot => {
+                            if let Some(b) = self.board.as_mut() {
+                                b.scroller.sample(y, t_us);
+                            }
+                        }
                         Target::DetailBody => {
                             if let Some(d) = self.detail.as_mut() {
                                 d.scroller.sample(y, t_us);
@@ -1577,13 +1557,21 @@ impl Face {
                     return (redraw, None);
                 }
                 match down.target {
-                    Target::List
-                    | Target::Hero(_)
-                    | Target::MissionRow(_)
-                    | Target::BoardRow(_)
-                    | Target::YouSlot => {
+                    Target::List | Target::MissionRow(_) => {
                         self.scroller.moved(y, t_us);
                         self.scroll = self.scroller.offset();
+                        (true, None)
+                    }
+                    Target::BoardRow(_) if !board_up => {
+                        self.scroller.moved(y, t_us);
+                        self.scroll = self.scroller.offset();
+                        (true, None)
+                    }
+                    Target::BoardBody | Target::BoardRow(_) | Target::YouSlot => {
+                        if let Some(b) = self.board.as_mut() {
+                            b.scroller.moved(y, t_us);
+                            b.scroll = b.scroller.offset();
+                        }
                         (true, None)
                     }
                     Target::DetailBody => {
@@ -1597,6 +1585,13 @@ impl Face {
                         if let Some(p) = self.profile.as_mut() {
                             p.scroller.moved(y, t_us);
                             p.scroll = p.scroller.offset();
+                        }
+                        (true, None)
+                    }
+                    Target::BoardGrip => {
+                        let to = down.pane_from + x - down.x - down.ox;
+                        if let Some(b) = self.board.as_mut() {
+                            b.at.set(if to < 0.0 { springs::rubberband(to, W) } else { to });
                         }
                         (true, None)
                     }
@@ -1630,12 +1625,15 @@ impl Face {
                 };
                 down.trail.add(t_us, x, y);
                 self.pressed = None;
+                let board_up = self.board.as_ref().is_some_and(|b| !b.leaving);
                 match down.target {
-                    Target::List
-                    | Target::Hero(_)
-                    | Target::MissionRow(_)
-                    | Target::BoardRow(_)
-                    | Target::YouSlot => self.scroller.up(t_us, now),
+                    Target::List | Target::MissionRow(_) => self.scroller.up(t_us, now),
+                    Target::BoardRow(_) if !board_up => self.scroller.up(t_us, now),
+                    Target::BoardBody | Target::BoardRow(_) | Target::YouSlot => {
+                        if let Some(b) = self.board.as_mut() {
+                            b.scroller.up(t_us, now);
+                        }
+                    }
                     Target::DetailBody => {
                         if let Some(d) = self.detail.as_mut() {
                             d.scroller.up(t_us, now);
@@ -1657,6 +1655,21 @@ impl Face {
                 }
                 let vx = down.trail.velocity().0;
                 match down.target {
+                    Target::BoardGrip => {
+                        let gone = self.board.as_ref().is_some_and(|p| {
+                            p.at.value + springs::project(vx, gesture::DECELERATION_FAST)
+                                > W * interactions::push::DISMISS
+                        });
+                        if let Some(b) = self.board.as_mut() {
+                            if gone {
+                                fp::feel::haptic("tick");
+                                b.leaving = true;
+                                b.send(W, vx);
+                            } else {
+                                b.send(0.0, vx);
+                            }
+                        }
+                    }
                     Target::DetailGrip => {
                         let gone = self.detail.as_ref().is_some_and(|p| {
                             p.at.value + springs::project(vx, gesture::DECELERATION_FAST)
@@ -1725,11 +1738,10 @@ impl Face {
             self.kb_on = on;
         }
         self.keyboard.advance(now);
-        self.thumb.advance(now, &spring::SNAP, 0.002);
 
         let dragging = self.down.as_ref().is_some_and(|d| d.dragged);
         let (top, foot) = self.list_window();
-        let layout = build_feed_layout(self.filter, &self.query, state);
+        let layout = build_feed_layout(&self.query, self.category, state);
         self.feed_content_h = layout.total_h;
         self.scroller.resize(foot - top, self.feed_most_scroll());
         let mut moving = self.scroller.moving();
@@ -1738,6 +1750,23 @@ impl Face {
             self.scroll = self.scroller.offset();
         } else if !dragging {
             self.scroll = self.scroll.clamp(0.0, self.feed_most_scroll());
+        }
+
+        let (b_top, b_foot) = board_window();
+        let b_most = self.board_most_scroll();
+        if let Some(b) = self.board.as_mut() {
+            b.at.advance(now);
+            b.scroller.resize(b_foot - b_top, b_most);
+            if b.scroller.moving() {
+                b.scroller.step(now);
+                b.scroll = b.scroller.offset();
+            } else if !dragging {
+                b.scroll = b.scroll.clamp(0.0, b_most);
+            }
+            moving |= b.at.moving() || b.scroller.moving();
+        }
+        if self.board.as_ref().is_some_and(|b| b.leaving && !b.at.moving()) {
+            self.board = None;
         }
 
         let (d_top, d_foot) = detail_window();
@@ -1782,9 +1811,8 @@ impl Face {
             self.profile = None;
         }
 
-        let spinning = state.loading || (self.filter == Filter::Board && state.board_loading);
+        let spinning = state.loading || (self.board.is_some() && state.board_loading);
         moving
-            || self.thumb.moving()
             || self.keyboard.moving()
             || self.presses.moving()
             || spinning
@@ -1815,7 +1843,7 @@ impl Face {
             return;
         }
 
-        // Contributor Profile layer (slides over Feed/Board)
+        // Contributor Profile layer (slides over Board or Feed)
         if let Some((handle, at, scroll)) = self
             .profile
             .as_ref()
@@ -1830,7 +1858,7 @@ impl Face {
                     }
                     return;
                 }
-                self.draw_feed(cv, f, old, state);
+                self.draw_below_profile(cv, f, old, state);
                 let mut shot = self
                     .shot_profile
                     .take()
@@ -1873,18 +1901,47 @@ impl Face {
                 return;
             }
         }
+        self.draw_below_profile(cv, f, old, state);
+    }
+
+    fn draw_below_profile(&mut self, cv: &mut Canvas, f: &Typography, old: &Fonts, state: &AppState) {
+        if let Some((at, scroll)) = self.board.as_ref().map(|b| (b.at.value, b.scroll)) {
+            let off = (fp::px(at).max(0) as usize).min(cv.w);
+            if off == 0 {
+                let reach = self.draw_board_pane(cv, f, state, scroll);
+                if let Some(b) = self.board.as_mut() {
+                    b.content_h = reach;
+                }
+                return;
+            }
+            self.draw_feed(cv, f, old, state);
+            let mut shot = self
+                .shot_board
+                .take()
+                .unwrap_or_else(|| Canvas::new(violet::W, violet::H));
+            let reach = self.draw_board_pane(&mut shot, f, state, scroll);
+            if let Some(b) = self.board.as_mut() {
+                b.content_h = reach;
+            }
+            composite_slide(cv, &shot, off);
+            self.shot_board = Some(shot);
+            return;
+        }
         self.draw_feed(cv, f, old, state);
     }
 
-    // ---------------------------------------------------------------- Screen 1: Feed + Board
+    // ---------------------------------------------------------------- Screen 1: Clean Home Feed
 
     fn draw_feed(&mut self, cv: &mut Canvas, f: &Typography, old: &Fonts, state: &AppState) {
         let (g, bx, t) = (fp::g(), fp::b(), fp::t());
         parts::ground(cv);
 
-        // Header: "Missions" + compact Search key + live Refresh key / spinner
-        parts::title(cv, f, "Missions", false);
-        let (sx, sy, ss) = search_key_frame();
+        // Header: "Missions" + single quiet Search toggle key
+        if self.category.is_some() {
+            parts::back_moving(cv, self.pressed == Some(Target::CategoryBack), self.travel(&Target::CategoryBack));
+        }
+        parts::title(cv, f, self.category.map_or("Missions", Category::label), self.category.is_some());
+        let (sx, sy, ss) = search_key_frame(self.category);
         let search_pressed = self.pressed == Some(Target::SearchToggle);
         let search_icon = if self.search_open { "close" } else { "search" };
         if self.search_open && !search_pressed {
@@ -1908,85 +1965,23 @@ impl Face {
             );
         }
 
-        let (rx, ry, rs) = refresh_key_frame();
-        let spinning = state.loading || (self.filter == Filter::Board && state.board_loading);
-        let refresh_pressed = self.pressed == Some(Target::Refresh);
-        if spinning {
-            let fill = if refresh_pressed { bx.key_pressed } else { bx.key };
-            fp::plate(cv, fp::bounds(rx, ry, rs, rs), fill);
-            draw_spinner(
-                cv,
-                rx + rs / 2.0,
-                ry + rs / 2.0,
-                size::ICON_XS,
-                self.spin_turn(),
-                bx.ink_1,
-                fill,
-            );
-        } else {
-            parts::square_key_moving(
-                cv,
-                rx,
-                ry,
-                "refresh",
-                refresh_pressed,
-                self.travel(&Target::Refresh),
-            );
-        }
-
         // Optional expandable Faceplate search field
         if self.search_open {
-            let ph = if self.filter == Filter::Board {
-                "Search contributors"
-            } else {
-                "Search missions or #number"
-            };
             parts::search(
                 cv,
                 f,
                 layout::MARGIN,
-                search_top(),
+                search_top(self.category),
                 FULL,
-                ph,
+                "Search missions",
                 &self.query,
                 self.search_typing,
             );
         }
 
-        // Category & Board Filter Strip (weighted tactile segmented pills)
-        let fy = self.filter_top();
-        fp::plate(cv, fp::bounds(layout::MARGIN, fy, FULL, FILTER_H), parts::well(false));
-        let pos = self.thumb.value.clamp(0.0, (Filter::ALL.len() - 1) as f32);
-        let lo = pos.floor() as usize;
-        let hi = (lo + 1).min(Filter::ALL.len() - 1);
-        let frac = pos - lo as f32;
-        let (x0, w0) = filter_segment_bounds(lo);
-        let (x1, w1) = filter_segment_bounds(hi);
-        let thumb_x = x0 + (x1 - x0) * frac;
-        let thumb_w = w0 + (w1 - w0) * frac;
-        fp::inner(
-            cv,
-            fp::bounds(thumb_x, fy + space::S4, thumb_w, FILTER_H - 2.0 * space::S4),
-            bx.key,
-        );
-        let pill_style = t.caption;
-        for (i, flt) in Filter::ALL.iter().enumerate() {
-            let (sx_seg, sw_seg) = filter_segment_bounds(i);
-            let ink = if *flt == self.filter { bx.ink_1 } else { bx.ink_2 };
-            f.label_mid(
-                cv,
-                pill_style,
-                flt.label(),
-                sx_seg,
-                sx_seg + sw_seg,
-                fy + (FILTER_H - pill_style.line) / 2.0,
-                ink,
-            );
-        }
-
         // Scrollable content window (viewport-culled for 300-500+ missions at 60fps)
         let (top, foot) = self.list_window();
-        let layout = build_feed_layout(self.filter, &self.query, state);
+        let layout = build_feed_layout(&self.query, self.category, state);
         self.feed_content_h = layout.total_h;
         let scroll = fp::snap(self.scroll);
         let outer = cv.clip();
@@ -1995,21 +1990,55 @@ impl Face {
 
         for block in &layout.blocks {
             match block {
-                FeedBlock::Hero { index, rect, .. } => {
+                FeedBlock::BoardHeader { see_all } => {
+                    let y = top + see_all.y - scroll;
+                    let h = see_all.h;
+                    if y >= foot || y + h <= top {
+                        continue;
+                    }
+                    let stamp_y = y + (h - t.stamp.line) / 2.0;
+                    f.label(cv, t.stamp, "LEADERBOARD", layout::MARGIN + layout::PAD, stamp_y, g.ink_2);
+                    let link_label = "See all";
+                    let chev = 12.0;
+                    let lw = f.width(t.caption, link_label);
+                    let right = see_all.x + see_all.w - layout::PAD;
+                    let link_ink = if self.pressed == Some(Target::SeeAllBoard) {
+                        bx.ink_1
+                    } else {
+                        bx.accent
+                    };
+                    let ly = y + (h - t.caption.line) / 2.0;
+                    f.label(cv, t.caption, link_label, right - chev - 2.0 - lw, ly, link_ink);
+                    fp::icon(cv, "chevron-right", right - chev, y + (h - chev) / 2.0, chev, link_ink);
+                }
+                FeedBlock::TopBoardCard { count, rect } => {
                     let y = top + rect.y - scroll;
                     if y >= foot || y + rect.h <= top {
                         continue;
                     }
-                    if let Some(m) = state.missions.get(*index) {
-                        self.draw_hero_card(cv, f, rect.x, y, rect.w, rect.h, m, state);
-                    }
+                    self.draw_top3_card(cv, f, rect.x, y, rect.w, rect.h, *count, state);
                 }
-                FeedBlock::Section { title, y: by } => {
+                FeedBlock::Section { title, category, see_all, y: by } => {
                     let y = top + *by - scroll;
                     if y >= foot || y + SECTION_H <= top {
                         continue;
                     }
-                    f.label(cv, t.stamp, title, layout::MARGIN + layout::PAD, y + 4.0, g.ink_2);
+                    let x = layout::MARGIN + layout::PAD;
+                    let title_x = if let Some(category) = category {
+                        let side = 14.0;
+                        icons::draw_category(cv, *category, x, y + (SECTION_H - side) / 2.0, side, g.ink_2);
+                        x + side + space::S8
+                    } else {
+                        x
+                    };
+                    f.label(cv, t.stamp, title, title_x, y + (SECTION_H - t.stamp.line) / 2.0, g.ink_2);
+                    if let (Some(cat), Some(link)) = (category, see_all) {
+                        let link_ink = if self.pressed == Some(Target::SeeAllCategory(*cat)) { bx.ink_1 } else { bx.accent };
+                        let right = link.x + link.w - layout::PAD;
+                        let chev = 12.0;
+                        f.label_end(cv, t.caption, "See all", right - chev - 2.0, y + (SECTION_H - t.caption.line) / 2.0, link_ink);
+                        fp::icon(cv, "chevron-right", right - chev, y + (SECTION_H - chev) / 2.0, chev, link_ink);
+                    }
                 }
                 FeedBlock::MissionRow { index, rect, .. } => {
                     let y = top + rect.y - scroll;
@@ -2019,22 +2048,6 @@ impl Face {
                     if let Some(m) = state.missions.get(*index) {
                         self.draw_mission_row(cv, f, rect.x, y, rect.w, rect.h, m, state);
                     }
-                }
-                FeedBlock::BoardRow { index, rect, .. } => {
-                    let y = top + rect.y - scroll;
-                    if y >= foot || y + rect.h <= top {
-                        continue;
-                    }
-                    if let Some(c) = state.contributors.get(*index) {
-                        self.draw_board_row(cv, f, rect.x, y, rect.w, rect.h, c);
-                    }
-                }
-                FeedBlock::YouSlot { rect } => {
-                    let y = top + rect.y - scroll;
-                    if y >= foot || y + rect.h <= top {
-                        continue;
-                    }
-                    self.draw_you_slot(cv, f, rect.x, y, rect.w, rect.h);
                 }
                 FeedBlock::LoadingCard { title, subtitle, rect } => {
                     let y = top + rect.y - scroll;
@@ -2056,6 +2069,7 @@ impl Face {
                             title,
                             message,
                             RectF { x: retry.x, y: ry, w: retry.w, h: retry.h },
+                            Target::Retry,
                         );
                     }
                 }
@@ -2100,7 +2114,7 @@ impl Face {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_hero_card(
+    fn draw_top3_card(
         &self,
         cv: &mut Canvas,
         f: &Typography,
@@ -2108,141 +2122,74 @@ impl Face {
         y: f32,
         w: f32,
         h: f32,
-        m: &Mission,
+        count: usize,
         state: &AppState,
     ) {
         let (bx, t) = (fp::b(), fp::t());
-        let key = Target::Hero(m.number);
-        let pressed = self.pressed.as_ref() == Some(&key);
-        let travel = self.travel(&key);
-        let (x, y, w, h) = (x + travel, y + travel, w - 2.0 * travel, h - 2.0 * travel);
-        let fill = if pressed { bx.strong_pressed } else { bx.strong };
-        fp::tile(cv, fp::bounds(x, y, w, h), fill);
+        fp::tile(cv, fp::bounds(x, y, w, h), bx.key);
 
-        let pad = layout::PAD_LG;
-        let art_side = 64.0;
-        let art_x = x + w - pad - art_side;
-        let art_y = y + pad;
-        fp::inner(cv, fp::bounds(art_x, art_y, art_side, art_side), bx.strong_well);
-        icons::draw_featured_art(cv, m.category, art_x, art_y, art_side, bx.on_strong, bx.accent);
+        for i in 0..count {
+            let Some(c) = state.contributors.get(i) else {
+                continue;
+            };
+            let ry = y + i as f32 * TOP3_ROW_H;
+            if i > 0 {
+                parts::hairline(cv, x + 56.0, ry, w - 56.0 - layout::PAD, bx);
+            }
+            if self.pressed.as_ref() == Some(&Target::BoardRow(c.handle.clone())) {
+                fp::plate(cv, fp::bounds(x + 2.0, ry + 2.0, w - 4.0, TOP3_ROW_H - 4.0), bx.key_pressed);
+            }
 
-        // Eyebrow: orange accent lamp + "FEATURED · APP"
-        let text_x = x + pad;
-        let text_w = (art_x - space::S12 - text_x).max(120.0);
-        let dot_r = 2.8;
-        cv.circle(
-            (text_x + dot_r) * fp::SCALE,
-            (y + pad + t.stamp.line / 2.0) * fp::SCALE,
-            dot_r * fp::SCALE,
-            bx.accent,
-        );
-        let eyebrow = format!("FEATURED · {}", m.category.eyebrow());
-        f.label(cv, t.stamp, &eyebrow, text_x + 2.0 * dot_r + 6.0, y + pad, bx.on_strong_2);
-
-        // Bold title (up to 2 lines)
-        let title_lines = wrap_clamped(f, t.title, &m.title, text_w, 2);
-        let title_y = y + pad + t.stamp.line + 6.0;
-        for (i, line) in title_lines.iter().enumerate() {
-            f.label(
+            let is_first = c.rank == 1;
+            let rank_ink = if is_first { bx.accent } else { bx.ink_3 };
+            f.label_mid(
                 cv,
-                t.title,
-                line,
-                text_x,
-                title_y + i as f32 * t.title.line,
-                bx.on_strong,
+                t.data,
+                &c.rank.to_string(),
+                x + 6.0,
+                x + 26.0,
+                ry + (TOP3_ROW_H - t.data.line) / 2.0,
+                rank_ink,
             );
-        }
 
-        // 1-line summary hook across full inner width (sits cleanly below the 64px art bay)
-        let hook_y = y + 88.0;
-        parts::clip(
-            cv,
-            f,
-            t.caption,
-            mission_hook(m),
-            text_x,
-            hook_y,
-            w - 2.0 * pad,
-            bx.on_strong_2,
-        );
+            let well = 30.0;
+            let wx = x + 30.0;
+            let wy = ry + (TOP3_ROW_H - well) / 2.0;
+            let (wfill, aink) = if is_first {
+                (bx.strong, bx.on_strong)
+            } else {
+                (bx.key_well, bx.ink_1)
+            };
+            fp::inner(cv, fp::bounds(wx, wy, well, well), wfill);
+            if !draw_github_avatar(cv, &c.handle, wx, wy, well) {
+                icons::draw_avatar(
+                    cv, model::dot_avatar_bits(&c.handle), wx + 6.0, wy + 6.0, 18.0, aink,
+                );
+            }
 
-        // Subtle divider above footer bar
-        let div_y = y + 114.0;
-        let line_alpha = ((bx.strong_line >> 24) & 0xff) as f32 / 255.0;
-        cv.round_rect_alpha(
-            fp::bounds(text_x, div_y, w - 2.0 * pad, size::STROKE_HAIR),
-            0.0,
-            bx.strong_line,
-            line_alpha,
-        );
+            let right_edge = x + w - layout::PAD_LG;
+            let pts = format_points(c.points);
+            let pts_w = f.width(t.data, &pts);
+            f.label_end(
+                cv,
+                t.data,
+                &pts,
+                right_edge,
+                ry + (TOP3_ROW_H - t.data.line) / 2.0,
+                if is_first { bx.accent } else { bx.ink_2 },
+            );
 
-        // Bottom metadata + CTA pill bar
-        let bar_y = y + 125.0;
-        let bar_h = 30.0;
-        let tier_label = m.tier.label();
-        let tier_w = (f.width(t.micro, tier_label) + 18.0).max(52.0);
-        draw_pill(
-            cv,
-            f,
-            text_x,
-            bar_y + 3.0,
-            tier_w,
-            24.0,
-            bx.strong_well,
-            None,
-            tier_label,
-            t.micro,
-            bx.on_strong,
-        );
-        let issue_str = format!("#{}", m.number);
-        f.label(
-            cv,
-            t.data,
-            &issue_str,
-            text_x + tier_w + 8.0,
-            bar_y + (bar_h - t.data.line) / 2.0,
-            bx.on_strong_2,
-        );
-
-        let started = state.started.contains(&m.number);
-        if started {
-            let cta_w = (f.width(t.caption, "Started") + 28.0).max(78.0);
-            draw_pill(
+            let mid_x = wx + well + space::S12;
+            let mid_w = (right_edge - pts_w - 12.0 - mid_x).max(60.0);
+            parts::clip(
                 cv,
                 f,
-                x + w - pad - cta_w,
-                bar_y,
-                cta_w,
-                bar_h,
-                bx.strong_well,
-                Some(bx.accent),
-                "Started",
-                t.caption,
-                bx.on_strong,
-            );
-        } else {
-            let cta_w = 76.0;
-            let cx = x + w - pad - cta_w;
-            cv.round_rect(fp::bounds(cx, bar_y, cta_w, bar_h), (bar_h / 2.0) * fp::SCALE, bx.accent);
-            let word = "View";
-            let tw = f.width(t.caption, word);
-            let icon_s = 12.0;
-            let start = cx + (cta_w - (tw + 4.0 + icon_s)) / 2.0;
-            f.label(
-                cv,
-                t.caption,
-                word,
-                start,
-                bar_y + (bar_h - t.caption.line) / 2.0,
-                bx.on_accent,
-            );
-            fp::icon(
-                cv,
-                "chevron-right",
-                start + tw + 4.0,
-                bar_y + (bar_h - icon_s) / 2.0,
-                icon_s,
-                bx.on_accent,
+                t.heading,
+                &format!("@{}", c.handle),
+                mid_x,
+                ry + (TOP3_ROW_H - t.heading.line) / 2.0,
+                mid_w,
+                bx.ink_1,
             );
         }
     }
@@ -2264,67 +2211,142 @@ impl Face {
         let pressed = self.pressed.as_ref() == Some(&key);
         fp::plate(cv, fp::bounds(x, y, w, h), if pressed { bx.key_pressed } else { bx.key });
 
-        // Left: 44x44 square Faceplate icon well
-        let well = 44.0;
-        let well_x = x + space::S12;
-        let well_y = y + (h - well) / 2.0;
-        fp::inner(cv, fp::bounds(well_x, well_y, well, well), bx.key_well);
-        let icon_s = 26.0;
-        icons::draw_category(
-            cv,
-            m.category,
-            well_x + (well - icon_s) / 2.0,
-            well_y + (well - icon_s) / 2.0,
-            icon_s,
-            if m.closed { bx.ink_3 } else { bx.ink_1 },
-        );
-
-        // Right: App Store-style status pill + subtle tier readout
         let right_edge = x + w - space::S12;
+        let chev = 14.0;
+        let chev_x = right_edge - chev;
         let started = state.started.contains(&m.number);
-        let (pill_label, pill_fill, pill_dot, pill_ink) = if m.closed {
-            ("DONE", bx.active_soft, Some(bx.active), bx.ink_1)
-        } else if started {
-            ("STARTED", bx.accent_soft, Some(bx.accent), bx.ink_1)
-        } else {
-            ("OPEN", bx.key_well, None, bx.ink_1)
-        };
-        let pill_h = 22.0;
-        let pill_w = (f.width(t.fine, pill_label) + if pill_dot.is_some() { 24.0 } else { 18.0 }).max(48.0);
-        let pill_x = right_edge - pill_w;
-        draw_pill(
+        let mid_x = x + space::S12;
+        let mid_w = mission_row_text_width(started);
+        let reward = m.points.map(|points| format!("+{}", format_points(points)));
+        let reward_w = reward.as_ref().map_or(0.0, |text| f.width(t.caption, text) + 2.0 * space::S8);
+        let title_w = if reward.is_some() { mid_w - reward_w - space::S8 } else { mid_w };
+        let title_lines = wrap_clamped(f, t.heading, &m.title, title_w, MISSION_TITLE_LINES);
+        let title_height = title_lines.len() as f32 * t.heading.line;
+        let text_height = title_height + space::S4 + t.caption.line;
+        let title_y = y + (h - text_height) / 2.0;
+
+        let center_y = y + h / 2.0;
+        fp::icon(cv, "chevron-right", chev_x, center_y - chev / 2.0, chev, bx.ink_3);
+        if started {
+            cv.circle((chev_x - 8.0) * fp::SCALE, center_y * fp::SCALE, 3.0 * fp::SCALE, bx.accent);
+        }
+        if let Some(reward) = reward {
+            let badge_h = t.caption.line + 2.0 * space::S4;
+            draw_pill(
+                cv, f, mid_x + mid_w - reward_w, center_y - badge_h / 2.0,
+                reward_w, badge_h, bx.accent_soft, None, &reward, t.caption, bx.ink_1,
+            );
+        }
+        for (index, line) in title_lines.iter().enumerate() {
+            f.label(
+                cv,
+                t.heading,
+                line,
+                mid_x,
+                title_y + index as f32 * t.heading.line,
+                if m.closed { bx.ink_2 } else { bx.ink_1 },
+            );
+        }
+        let size = if m.tier == model::Tier::Boss { "Large" } else { m.tier.label() };
+        let metadata = format!("{size} · {}", mission_topic(m));
+        parts::clip(cv, f, t.caption, &metadata, mid_x, title_y + title_height + space::S4, title_w, bx.ink_2);
+    }
+
+    // ---------------------------------------------------------------- Screen 1B: Full Leaderboard Pane
+
+    fn draw_board_pane(
+        &self,
+        cv: &mut Canvas,
+        f: &Typography,
+        state: &AppState,
+        scroll: f32,
+    ) -> f32 {
+        let (g, bx, t) = (fp::g(), fp::b(), fp::t());
+        parts::ground(cv);
+
+        let (top, foot) = board_window();
+        let scroll = fp::snap(scroll);
+        let layout = build_board_layout(state);
+        let outer = cv.clip();
+        cv.set_clip(outer.intersect(fp::bounds(layout::MARGIN, top, FULL, foot - top)));
+        let shift = cv.shift_by(-fp::px(scroll));
+
+        for block in &layout.blocks {
+            match block {
+                BoardBlock::Row { index, rect, .. } => {
+                    let y = top + rect.y - scroll;
+                    if y >= foot || y + rect.h <= top {
+                        continue;
+                    }
+                    if let Some(c) = state.contributors.get(*index) {
+                        self.draw_board_row(cv, f, rect.x, y, rect.w, rect.h, c);
+                    }
+                }
+                BoardBlock::YouSlot { rect } => {
+                    let y = top + rect.y - scroll;
+                    if y < foot && y + rect.h > top {
+                        self.draw_you_slot(cv, f, rect.x, y, rect.w, rect.h);
+                    }
+                }
+                BoardBlock::LoadingCard { title, subtitle, rect } => {
+                    let y = top + rect.y - scroll;
+                    if y < foot && y + rect.h > top {
+                        self.draw_loading_card(cv, f, rect.x, y, rect.w, rect.h, title, subtitle);
+                    }
+                }
+                BoardBlock::OfflineCard { title, message, card, retry } => {
+                    let cy = top + card.y - scroll;
+                    let ry = top + retry.y - scroll;
+                    if cy < foot && cy + card.h > top {
+                        self.draw_offline_card(
+                            cv,
+                            f,
+                            card.x,
+                            cy,
+                            card.w,
+                            card.h,
+                            title,
+                            message,
+                            RectF { x: retry.x, y: ry, w: retry.w, h: retry.h },
+                            Target::BoardRetry,
+                        );
+                    }
+                }
+                BoardBlock::EmptyCard { title, subtitle, rect } => {
+                    let y = top + rect.y - scroll;
+                    if y < foot && y + rect.h > top {
+                        self.draw_empty_card(cv, f, rect.x, y, rect.w, rect.h, title, subtitle);
+                    }
+                }
+                BoardBlock::FootNote { text, y: by } => {
+                    let y = top + *by - scroll;
+                    if y < foot && y + 20.0 > top {
+                        f.label_mid(cv, t.caption, text, layout::MARGIN, layout::MARGIN + FULL, y, bx.ink_3);
+                    }
+                }
+            }
+        }
+
+        cv.set_shift_y(shift);
+        cv.set_clip(outer);
+        parts::round_window(cv, layout::MARGIN, top, FULL, foot - top);
+
+        parts::back_moving(
             cv,
-            f,
-            pill_x,
-            y + 15.0,
-            pill_w,
-            pill_h,
-            pill_fill,
-            pill_dot,
-            pill_label,
-            t.fine,
-            pill_ink,
+            self.pressed == Some(Target::BoardBack),
+            self.travel(&Target::BoardBack),
+        );
+        f.label(
+            cv,
+            t.title,
+            "Leaderboard",
+            parts::BACK.0 + parts::BACK.2 + space::S12,
+            parts::BACK.1 + (parts::BACK.2 - t.title.line) / 2.0,
+            g.ink_1,
         );
 
-        let tier_str = format!("{} · #{}", m.tier.short_label(), m.number);
-        let tier_w = f.width(t.fine, &tier_str);
-        f.label_end(cv, t.fine, &tier_str, right_edge, y + 43.0, bx.ink_3);
-
-        // Middle: Title + 1-line subtitle/hook
-        let mid_x = well_x + well + space::S12;
-        let right_col_left = pill_x.min(right_edge - tier_w);
-        let mid_w = (right_col_left - 10.0 - mid_x).max(60.0);
-        parts::clip(
-            cv,
-            f,
-            t.heading,
-            &m.title,
-            mid_x,
-            y + 15.0,
-            mid_w,
-            if m.closed { bx.ink_2 } else { bx.ink_1 },
-        );
-        parts::clip(cv, f, t.caption, mission_hook(m), mid_x, y + 40.0, mid_w, bx.ink_2);
+        fp::home_indicator(cv);
+        layout.total_h
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2503,6 +2525,7 @@ impl Face {
         title: &str,
         message: &str,
         retry: RectF,
+        retry_target: Target,
     ) {
         let (bx, t) = (fp::b(), fp::t());
         fp::tile(cv, fp::bounds(x, y, w, h), bx.key);
@@ -2534,7 +2557,7 @@ impl Face {
             );
         }
 
-        let pressed = self.pressed == Some(Target::Retry);
+        let pressed = self.pressed.as_ref() == Some(&retry_target);
         parts::key_moving(
             cv,
             f,
@@ -2546,7 +2569,7 @@ impl Face {
             Some("refresh"),
             Tone::Accent,
             pressed,
-            self.travel(&Target::Retry),
+            self.travel(&retry_target),
         );
     }
 
@@ -2607,108 +2630,44 @@ impl Face {
         let x = layout::MARGIN;
         let mut y = top + space::S4 - scroll;
 
-        // Hero Header: 68x68 square dot-matrix icon plate + Title (2-line wrapped) + summary hook
-        let icon_box = 68.0;
-        fp::tile(cv, fp::bounds(x, y, icon_box, icon_box), bx.key);
-        icons::draw_category(cv, m.category, x + 14.0, y + 14.0, 40.0, bx.ink_1);
-        if m.featured {
-            let r = 3.0;
-            cv.circle(
-                (x + icon_box - r - 6.0) * fp::SCALE,
-                (y + r + 6.0) * fp::SCALE,
-                r * fp::SCALE,
-                bx.accent,
-            );
+        let reward = m.points.map(|points| format!("+{}", format_points(points)));
+        let title_w = reward.as_ref().map_or(FULL, |text| {
+            FULL - f.width(t.caption, text) - space::S12
+        });
+        let title_lines = wrap_clamped(f, t.readout_sm, &m.title, title_w, 2);
+        if let Some(reward) = reward {
+            let reward_y = y + (t.readout_sm.line - t.caption.line) / 2.0;
+            f.label_end(cv, t.caption, &reward, x + FULL, reward_y, bx.accent);
         }
-
-        let hx = x + icon_box + 14.0;
-        let hw = FULL - icon_box - 14.0;
-        let eyebrow = if m.featured {
-            format!("FEATURED · {}", m.category.eyebrow())
-        } else {
-            format!("{} MISSION", m.category.eyebrow())
-        };
-        f.label(cv, t.stamp, &eyebrow, hx, y + 2.0, g.ink_2);
-
-        let title_lines = wrap_clamped(f, t.readout_sm, &m.title, hw, 2);
-        let mut ty = y + t.stamp.line + 4.0;
         for line in &title_lines {
-            f.label(cv, t.readout_sm, line, hx, ty, g.ink_1);
-            ty += t.readout_sm.line;
-        }
-        y = (y + icon_box).max(ty) + space::S12;
-
-        // Summary hook
-        let hook_lines = wrap_safe(f, t.body, mission_hook(m), FULL - 8.0);
-        for line in &hook_lines {
-            f.label(cv, t.body, line, x + 4.0, y, g.ink_2);
-            y += t.body.line;
+            f.label(cv, t.readout_sm, line, x, y, g.ink_1);
+            y += t.readout_sm.line;
         }
         y += layout::STACK_MD;
 
-        // Apple App Store 3-Column Metadata Strip inside a recessed plate with hairline dividers
-        let strip_h = 66.0;
-        fp::plate(cv, fp::bounds(x, y, FULL, strip_h), parts::well(false));
-        let col_w = FULL / 3.0;
-        let started = state.started.contains(&m.number);
-        let issue_top = if m.closed {
-            "ISSUE · DONE"
-        } else if started {
-            "ISSUE · STARTED"
-        } else {
-            "ISSUE · OPEN"
-        };
-        let issue_val = format!("#{}", m.number);
-        let cols = [
-            ("CATEGORY", m.category.label(), bx.ink_1),
-            ("TIER", m.tier.label(), bx.ink_1),
-            (
-                issue_top,
-                issue_val.as_str(),
-                if m.closed {
-                    bx.active
-                } else if started {
-                    bx.accent
-                } else {
-                    bx.ink_1
-                },
-            ),
+        let briefing = (!m.problem.trim().is_empty()).then_some((m.problem.trim(), mission_goal_text(m)));
+        let sections = [
+            ("THE PROBLEM", briefing.map(|(problem, _)| problem), bx.accent_soft),
+            ("THE MISSION", Some(mission_goal_text(m)),
+                if briefing.is_some() { bx.active_soft } else { bx.key }),
         ];
-        for (i, (label, val, val_ink)) in cols.iter().enumerate() {
-            let cx = x + i as f32 * col_w;
-            if i > 0 {
-                v_hairline(cv, cx, y + 14.0, strip_h - 28.0, bx.line);
-            }
-            f.label_mid(cv, t.fine, label, cx + 4.0, cx + col_w - 4.0, y + 13.0, bx.ink_2);
-            f.label_mid(
-                cv,
-                t.heading,
-                &f.fit(t.heading, val, col_w - 12.0),
-                cx + 4.0,
-                cx + col_w - 4.0,
-                y + 32.0,
-                *val_ink,
-            );
-        }
-        y += strip_h + layout::STACK_MD;
+        for (heading, text, fill) in sections {
+            let Some(text) = text else { continue };
+            f.label(cv, t.stamp, heading, x + layout::PAD, y, g.ink_2);
+            y += t.stamp.line + space::S8;
 
-        // Section 1: THE MISSION
-        f.label(cv, t.stamp, "THE MISSION", x + layout::PAD, y, g.ink_2);
-        y += t.stamp.line + space::S8;
-        let goal_lines = wrap_safe(f, t.body, mission_goal_text(m), FULL - 2.0 * layout::PAD_LG);
-        let goal_h = 2.0 * layout::PAD_LG + goal_lines.len() as f32 * t.body.line;
-        fp::tile(cv, fp::bounds(x, y, FULL, goal_h), bx.key);
-        for (i, line) in goal_lines.iter().enumerate() {
-            f.label(
-                cv,
-                t.body,
-                line,
-                x + layout::PAD_LG,
-                y + layout::PAD_LG + i as f32 * t.body.line,
-                bx.ink_1,
-            );
+            let vertical_pad = if briefing.is_some() { space::S12 } else { layout::PAD_LG };
+            let lines = wrap_safe(f, t.body, text, FULL - 2.0 * layout::PAD_LG);
+            let card_h = 2.0 * vertical_pad + lines.len() as f32 * t.body.line;
+            fp::tile(cv, fp::bounds(x, y, FULL, card_h), fill);
+            for (i, line) in lines.iter().enumerate() {
+                f.label(
+                    cv, t.body, line, x + layout::PAD_LG,
+                    y + vertical_pad + i as f32 * t.body.line, bx.ink_1,
+                );
+            }
+            y += card_h + layout::STACK_MD;
         }
-        y += goal_h + layout::STACK_MD;
 
         // Section 2: ACCEPTANCE CRITERIA
         if !m.criteria.is_empty() {
@@ -2810,26 +2769,26 @@ impl Face {
         cv.set_clip(outer);
         parts::round_window(cv, x, top, FULL, foot - top);
 
-        // Top bar: Back key + subtle #issue readout
+        // Top bar: Back key (clean, no #issue clutter)
         parts::back_moving(
             cv,
             self.pressed == Some(Target::DetailBack),
             self.travel(&Target::DetailBack),
         );
-        f.label_end(
-            cv,
-            t.data,
-            &format!("#{}", m.number),
-            W - layout::INSET,
-            parts::BACK.1 + (parts::BACK.2 - t.data.line) / 2.0,
-            g.ink_3,
-        );
+
+        // Unpublished cards are available to read without an active issue.
+        if m.url.is_empty() {
+            f.label_mid(cv, t.caption, "Draft mission", x, x + FULL,
+                detail_deck_top() + (DETAIL_DECK_H - t.caption.line) / 2.0, g.ink_2);
+            fp::home_indicator(cv);
+            return reach;
+        }
 
         // Pinned bottom action key
         let deck_y = detail_deck_top();
         let (word, glyph, tone) = if m.closed {
             ("Completed · Run Again", "check", Tone::Key)
-        } else if started {
+        } else if state.started.contains(&m.number) {
             ("Run Again", "refresh", Tone::Accent)
         } else {
             ("Start Mission", "arrow-right", Tone::Accent)
@@ -3273,12 +3232,14 @@ pub fn sample_state() -> AppState {
     let missions = vec![
         Mission {
             number: 184,
+            points: Some(220),
             title: "Build a Minimal Pomodoro Timer".into(),
             category: Category::App,
             tier: Tier::Medium,
             featured: true,
             closed: false,
             summary: "Tactile 25/5 focus timer with Faceplate dot-matrix dial and haptics.".into(),
+            problem: String::new(),
             goal: "Create a standalone VioletOS Faceplate Pomodoro timer app with crisp start/pause/reset controls, a dot-matrix progress ring, and gentle completion haptics.".into(),
             criteria: vec![
                 "Renders cleanly in both Elfenbein Light and Dark Faceplate looks".into(),
@@ -3294,12 +3255,14 @@ pub fn sample_state() -> AppState {
         },
         Mission {
             number: 183,
+            points: None,
             title: "Unit Converter Utility".into(),
             category: Category::App,
             tier: Tier::Small,
             featured: false,
             closed: false,
             summary: "Instant length, weight, and temperature converter with tactile keypad.".into(),
+            problem: String::new(),
             goal: "Build a crisp one-handed converter app for everyday travel units.".into(),
             criteria: vec![
                 "Supports Length, Weight, and Temperature modes".into(),
@@ -3311,12 +3274,14 @@ pub fn sample_state() -> AppState {
         },
         Mission {
             number: 182,
+            points: None,
             title: "Smooth Edge-Swipe Spring Tuning".into(),
             category: Category::Os,
             tier: Tier::Medium,
             featured: false,
             closed: false,
             summary: "Match velocity projection across all built-in Faceplate detail panes.".into(),
+            problem: String::new(),
             goal: "Unify left-edge back swipe projection and haptic thresholds in lib/violet so every OS pane feels identical.".into(),
             criteria: vec![
                 "Shared helper in apps/lib/violet/src/faceplate/swipe.rs".into(),
@@ -3328,12 +3293,14 @@ pub fn sample_state() -> AppState {
         },
         Mission {
             number: 181,
+            points: None,
             title: "Audit Open Runtime tmp: Manifest Boundaries".into(),
             category: Category::Security,
             tier: Tier::Boss,
             featured: false,
             closed: false,
             summary: "Verify untrusted third-party apps cannot read or spoof system /tmp sockets.".into(),
+            problem: String::new(),
             goal: "Write adversarial policy tests validating that installed community apps cannot access image-only dot-tmp channels like .faceplate-send or .faceplate-open.".into(),
             criteria: vec![
                 "Add regression tests in runtime/open/policy.rs".into(),
@@ -3345,12 +3312,14 @@ pub fn sample_state() -> AppState {
         },
         Mission {
             number: 170,
+            points: None,
             title: "Native Dark Mode for Weather".into(),
             category: Category::App,
             tier: Tier::Small,
             featured: false,
             closed: true,
             summary: "Adapted forecast cards and radar dots to Elfenbein dark tokens.".into(),
+            problem: String::new(),
             goal: "Ensure every surface uses fp::g() and fp::b() roles in dark mode.".into(),
             criteria: vec!["Zero hardcoded light colors remain".into()],
             hints: vec![],
@@ -3435,38 +3404,98 @@ mod tests {
     }
 
     #[test]
-    fn filter_pills_switch_tabs_and_hit_test_cleanly() {
+    fn top3_board_see_all_and_mission_row_navigation() {
         wear(settings_from(&[]));
-        let state = sample_state();
-        let mut face = Face::new();
-        let fy = face.filter_top() + FILTER_H / 2.0;
-
-        for (i, expected) in Filter::ALL.iter().enumerate() {
-            let (sx, sw) = filter_segment_bounds(i);
-            tap_logical(&mut face, sx + sw / 2.0, fy, &state);
-            assert_eq!(face.filter(), *expected, "tab {i} selects {expected:?}");
-        }
-    }
-
-    #[test]
-    fn featured_hero_and_mission_row_open_detail() {
-        wear(settings_from(&[]));
+        let f = Typography::load();
         let state = sample_state();
         let mut face = Face::new();
         let (top, _) = face.list_window();
+        let layout = build_feed_layout("", None, &state);
 
-        // Tap Featured Hero card -> opens issue #184
-        tap_logical(&mut face, 180.0, top + 60.0, &state);
-        assert_eq!(face.screen(), ScreenKind::Detail(184));
+        // Two-line wrapping shows full titles without ellipsis truncation
+        let wrapped_lines = wrap_clamped(
+            &f, fp::t().heading, "Keyboard Word-Delete & Smart Period Shortcuts",
+            mission_row_text_width(false), MISSION_TITLE_LINES,
+        );
+        let row_heights: Vec<_> = layout.blocks.iter().filter_map(|block| match block {
+            FeedBlock::MissionRow { rect, .. } => Some(rect.h),
+            _ => None,
+        }).collect();
+        assert!(row_heights.len() > 1);
+        assert!(row_heights.iter().all(|&height| height == mission_row_height()));
+        assert_eq!(wrapped_lines.len(), 2);
+        assert!(!wrapped_lines.last().unwrap().ends_with('…'));
 
-        // Tap Back key -> returns to Feed
+        // Tap #1 contributor in Top 3 card -> opens @nskpaun profile
+        let card = layout
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                FeedBlock::TopBoardCard { rect, .. } => Some(*rect),
+                _ => None,
+            })
+            .expect("top 3 board card");
+        tap_logical(&mut face, card.x + 80.0, top + card.y + TOP3_ROW_H / 2.0, &state);
+        assert_eq!(face.screen(), ScreenKind::Profile("nskpaun".into()));
+
+        // Back -> returns to Feed
         tap_logical(&mut face, parts::BACK.0 + 16.0, parts::BACK.1 + 16.0, &state);
         assert_eq!(face.screen(), ScreenKind::Feed);
 
-        // Tap an OS row under the OS filter
-        face.set_filter(Filter::Os);
-        tap_logical(&mut face, 180.0, top + SECTION_H + 30.0, &state);
-        assert_eq!(face.screen(), ScreenKind::Detail(182));
+        // Tap the lower-left padding of "See all" -> opens full Board pane
+        let see_all = layout
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                FeedBlock::BoardHeader { see_all } => Some(*see_all),
+                _ => None,
+            })
+            .expect("see all header");
+        tap_logical(
+            &mut face,
+            see_all.x + space::S4,
+            top + see_all.y + see_all.h - 2.0,
+            &state,
+        );
+        assert_eq!(face.screen(), ScreenKind::Board);
+
+        // Tap #2 contributor in full Board pane -> opens Profile over Board
+        let (b_top, _) = board_window();
+        tap_logical(&mut face, 180.0, b_top + BOARD_ROW_H + ROW_GAP + 30.0, &state);
+        assert_eq!(face.screen(), ScreenKind::Profile("wonderdawg".into()));
+
+        // Back from Profile -> returns to Board
+        tap_logical(&mut face, parts::BACK.0 + 16.0, parts::BACK.1 + 16.0, &state);
+        assert_eq!(face.screen(), ScreenKind::Board);
+
+        // Tap "you?" slot -> dismisses Board back to Feed
+        let b_layout = build_board_layout(&state);
+        let you = b_layout
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                BoardBlock::YouSlot { rect } => Some(*rect),
+                _ => None,
+            })
+            .expect("you slot");
+        tap_logical(&mut face, you.x + you.w / 2.0, b_top + you.y + you.h / 2.0, &state);
+        assert_eq!(face.screen(), ScreenKind::Feed);
+
+        // Tap first mission row -> opens Detail
+        let (m_num, m_rect) = layout
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                FeedBlock::MissionRow { number, rect, .. } => Some((*number, *rect)),
+                _ => None,
+            })
+            .expect("first mission row");
+        tap_logical(&mut face, m_rect.x + m_rect.w / 2.0, top + m_rect.y + m_rect.h / 2.0, &state);
+        assert_eq!(face.screen(), ScreenKind::Detail(m_num));
+
+        // Back -> returns to Feed
+        tap_logical(&mut face, parts::BACK.0 + 16.0, parts::BACK.1 + 16.0, &state);
+        assert_eq!(face.screen(), ScreenKind::Feed);
     }
 
     #[test]
@@ -3524,7 +3553,7 @@ mod tests {
         wear(settings_from(&[]));
         let state = sample_state();
         let mut face = Face::new();
-        let (sx, sy, ss) = search_key_frame();
+        let (sx, sy, ss) = search_key_frame(None);
 
         // Open search
         tap_logical(&mut face, sx + ss / 2.0, sy + ss / 2.0, &state);
@@ -3535,7 +3564,7 @@ mod tests {
             assert!(face.input(Key::Typed(ch)));
         }
         assert_eq!(face.query(), "#181");
-        let layout = build_feed_layout(face.filter(), face.query(), &state);
+        let layout = build_feed_layout(face.query(), None, &state);
         let matched: Vec<u64> = layout
             .blocks
             .iter()
@@ -3547,13 +3576,34 @@ mod tests {
         assert_eq!(matched, vec![181]);
 
         // Clear search text via inline clear button
-        tap_logical(&mut face, layout::MARGIN + FULL - 16.0, search_top() + 24.0, &state);
+        tap_logical(&mut face, layout::MARGIN + FULL - 16.0, search_top(None) + 24.0, &state);
         assert_eq!(face.query(), "");
 
         // Close search bar via top-bar toggle
         tap_logical(&mut face, sx + ss / 2.0, sy + ss / 2.0, &state);
         assert!(!face.search_open());
         assert!(!face.typing());
+    }
+
+    #[test]
+    fn category_overview_and_full_list_navigation() {
+        wear(settings_from(&[]));
+        let mut state = sample_state();
+        let mut extra = state.missions[0].clone();
+        extra.number = 99;
+        state.missions.push(extra);
+        let mut face = Face::new();
+        let overview = build_feed_layout("", None, &state);
+        for cat in [Category::App, Category::Os, Category::Security] {
+            let layout = build_feed_layout("", Some(cat), &state);
+            let count = |layout: &FeedLayout| layout.blocks.iter()
+                .filter(|b| matches!(b, FeedBlock::MissionRow { index, .. } if state.missions[*index].category == cat)).count();
+            assert_eq!(count(&overview), count(&layout).min(2));
+            face.tap(Target::SeeAllCategory(cat), &state);
+            assert_eq!(face.category, Some(cat));
+            face.tap(Target::CategoryBack, &state);
+            assert_eq!(face.category, None);
+        }
     }
 
     #[test]
@@ -3566,7 +3616,7 @@ mod tests {
             ..AppState::default()
         };
         let mut face = Face::new();
-        let layout = build_feed_layout(Filter::All, "", &state);
+        let layout = build_feed_layout("", None, &state);
         let retry = layout
             .blocks
             .iter()
@@ -3586,33 +3636,17 @@ mod tests {
     }
 
     #[test]
-    fn board_tab_opens_contributor_profile_and_you_slot_returns_to_all() {
+    fn board_pane_left_edge_swipe_back_dismisses() {
         wear(settings_from(&[]));
         let state = sample_state();
         let mut face = Face::new();
-        face.set_filter(Filter::Board);
-        let (top, _) = face.list_window();
+        face.open_board_immediate();
 
-        // Tap #1 contributor row -> opens @nskpaun profile
-        tap_logical(&mut face, 180.0, top + SECTION_H + 30.0, &state);
-        assert_eq!(face.screen(), ScreenKind::Profile("nskpaun".into()));
-
-        // Tap Back key -> leaves profile
-        tap_logical(&mut face, parts::BACK.0 + 16.0, parts::BACK.1 + 16.0, &state);
-        assert_eq!(face.screen(), ScreenKind::Feed);
-
-        // Tap "you?" slot -> jumps to All tab
-        let layout = build_feed_layout(Filter::Board, "", &state);
-        let you = layout
-            .blocks
-            .iter()
-            .find_map(|b| match b {
-                FeedBlock::YouSlot { rect } => Some(*rect),
-                _ => None,
-            })
-            .expect("you slot");
-        tap_logical(&mut face, you.x + you.w / 2.0, top + you.y + you.h / 2.0, &state);
-        assert_eq!(face.filter(), Filter::All);
+        face.touch(TOUCH_DOWN, fp::px(6.0), fp::px(400.0), 1_000, &state);
+        face.touch(TOUCH_MOVE, fp::px(140.0), fp::px(400.0), 15_000, &state);
+        face.touch(TOUCH_MOVE, fp::px(240.0), fp::px(400.0), 30_000, &state);
+        face.touch(TOUCH_UP, fp::px(240.0), fp::px(400.0), 40_000, &state);
+        assert!(face.board.as_ref().is_some_and(|b| b.leaving));
     }
 
     #[test]
@@ -3649,6 +3683,7 @@ mod tests {
         let missions: Vec<Mission> = (1..=500u64)
             .map(|n| Mission {
                 number: n,
+                points: None,
                 title: format!("Mission #{n} Build Feature"),
                 category: match n % 3 {
                     0 => Category::Security,
@@ -3659,7 +3694,8 @@ mod tests {
                 featured: n == 500,
                 closed: false,
                 summary: format!("Concise mission hook for issue #{n}."),
-                goal: "Ship clean Rust code.".into(),
+                problem: String::new(),
+            goal: "Ship clean Rust code.".into(),
                 criteria: vec!["Compiles cleanly".into()],
                 hints: vec![],
                 url: format!("https://github.com/Immortal-Protocols/VioletOS/issues/{n}"),
@@ -3672,6 +3708,8 @@ mod tests {
         };
         let mut face = Face::new();
         let mut cv = Canvas::new(violet::W, violet::H);
+        face.search_open = true;
+        face.query = "mission".into();
         face.scroll = 12_000.0;
         face.draw(&mut cv, &f, &old, &state);
         assert!(face.feed_most_scroll() > 30_000.0);
@@ -3705,7 +3743,7 @@ mod tests {
             wear(settings);
             let mut cv = Canvas::new(violet::W, violet::H);
 
-            // 1. Feed (All)
+            // 1. Streamlined Feed (Top 3 Leaderboard + grouped missions)
             let mut face = Face::new();
             face.draw(&mut cv, &f, &old, &state);
             assert!(cv.px.iter().any(|&p| p != fp::g().chassis), "{name} feed drew pixels");
@@ -3714,41 +3752,31 @@ mod tests {
             // 2. Search active
             face.open_search_immediate("timer", true);
             face.draw(&mut cv, &f, &old, &state);
-            if name == "light" {
-                maybe_dump_ppm(&cv, "missions_search_light");
-            }
             face.open_search_immediate("", false);
             face.search_open = false;
 
-            // 3. Done tab
-            face.set_filter(Filter::Done);
-            face.draw(&mut cv, &f, &old, &state);
-            if name == "light" {
-                maybe_dump_ppm(&cv, "missions_done_light");
-            }
-
-            // 4. Board tab
-            face.set_filter(Filter::Board);
+            // 3. Full Board pane
+            face.open_board_immediate();
             face.draw(&mut cv, &f, &old, &state);
             if name == "light" {
                 maybe_dump_ppm(&cv, "missions_board_light");
             }
 
-            // 5. Contributor Profile
+            // 4. Contributor Profile
             face.open_profile_immediate("nskpaun");
             face.draw(&mut cv, &f, &old, &state);
             if name == "light" {
                 maybe_dump_ppm(&cv, "missions_profile_light");
             }
 
-            // 6. Mission Detail
+            // 5. Mission Detail
             face.open_detail_immediate(184);
             face.draw(&mut cv, &f, &old, &state);
             if name == "light" {
                 maybe_dump_ppm(&cv, "missions_detail_light");
             }
 
-            // 7. Launch (Add Instructions, keyboard up & down)
+            // 6. Launch (Add Instructions, keyboard up & down)
             face.open_launch_immediate(184, "Use subtle haptic tick on minute change", true);
             face.draw(&mut cv, &f, &old, &state);
             if name == "light" {
@@ -3757,16 +3785,13 @@ mod tests {
             face.open_launch_immediate(184, "", false);
             face.draw(&mut cv, &f, &old, &state);
 
-            // 8. Offline + Retry
+            // 7. Offline + Retry
             let offline = AppState {
                 error: Some("No network connection. Connect to Wi-Fi and try again.".into()),
                 ..AppState::default()
             };
             let mut off_face = Face::new();
             off_face.draw(&mut cv, &f, &old, &offline);
-            if name == "light" {
-                maybe_dump_ppm(&cv, "missions_offline_light");
-            }
         }
     }
 }

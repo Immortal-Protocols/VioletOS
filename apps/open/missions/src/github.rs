@@ -16,7 +16,7 @@ use crate::store;
 
 pub const REPO: &str = "Immortal-Protocols/VioletOS";
 pub const MISSIONS_INDEX_URL: &str =
-    "https://raw.githubusercontent.com/Immortal-Protocols/VioletOS/main/docs/missions.json";
+    "https://raw.githubusercontent.com/Immortal-Protocols/VioletOS/refs/heads/main/docs/missions.json";
 pub const ISSUES_URL: &str =
     "https://api.github.com/repos/Immortal-Protocols/VioletOS/issues?labels=mission&state=all&per_page=100";
 pub const LEADERBOARD_URL: &str =
@@ -388,20 +388,24 @@ pub fn parse_issues_page(bytes: &[u8]) -> Result<(Vec<Mission>, usize), String> 
             parsed.goal
         };
 
-        missions.push(Mission {
+        let mut mission = Mission {
             number,
+            points: parsed.points,
             title,
             category,
             tier,
             featured,
             closed,
             summary,
+            problem: parsed.problem,
             goal,
             criteria: parsed.criteria,
             hints: parsed.hints,
             url,
             updated_at,
-        });
+        };
+        crate::model::fill_original_briefing(&mut mission);
+        missions.push(mission);
     }
 
     sort_missions(&mut missions);
@@ -1014,7 +1018,8 @@ mod tests {
     fn parses_repo_docs_missions_index_and_scales_to_350_missions() {
         let raw = include_bytes!("../../../../docs/missions.json");
         let missions = parse_issues_json(raw).expect("docs/missions.json must parse");
-        assert_eq!(missions.len(), 6);
+        let index = json::parse(raw).expect("index must be valid JSON");
+        assert_eq!(index.get("count").and_then(|count| count.as_u64()), Some(missions.len() as u64));
         assert_eq!(missions[0].number, 178, "featured #178 sorts first");
         assert!(missions[0].featured);
         assert_eq!(missions[0].category, Category::App);

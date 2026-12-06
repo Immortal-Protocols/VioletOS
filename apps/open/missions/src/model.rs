@@ -123,12 +123,14 @@ impl MissionState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mission {
     pub number: u64,
+    pub points: Option<u32>,
     pub title: String,
     pub category: Category,
     pub tier: Tier,
     pub featured: bool,
     pub closed: bool,
     pub summary: String,
+    pub problem: String,
     pub goal: String,
     pub criteria: Vec<String>,
     pub hints: Vec<String>,
@@ -223,10 +225,31 @@ pub fn sort_and_rank_contributors(contributors: &mut [Contributor]) {
     }
 }
 
+/// Approved briefings for the six original issues while their older descriptions
+/// are still live. A Problem section on the issue supersedes the bundled copy.
+pub fn fill_original_briefing(mission: &mut Mission) {
+    if !mission.problem.is_empty() { return; }
+    let text = match mission.number {
+            178 => Some(("One quick interruption can derail a whole stretch of work.", "You’ll build a timer app that guides people through a focus session and a timed break, then tracks their streak so they can make it a daily habit.")),
+            179 => Some(("The recipe’s in grams, the scale’s in ounces, and there’s no signal.", "You’ll build an app that converts measurements and currencies on one keypad and saves exchange rates for when there’s no signal.")),
+            180 => Some(("The battery says 40 percent. It’ll be at 20 in ten minutes, and nobody knows why.", "You’ll add a Battery page to Settings that shows how fast the battery is charging or draining, how hot it is, and what changed over time.")),
+            181 => Some(("A stray word takes a string of taps to erase. A period sends you to another keyboard.", "You’ll add two shortcuts to Violet’s shared keyboard so people can erase a whole word by holding Backspace and end a sentence by tapping Space twice.")),
+            182 => Some(("A private note should stay private, even with a dozen other apps installed.", "You’ll test VioletOS’s file and service permissions to make sure apps can use what they’ve been granted while each app’s private data stays protected.")),
+            183 => Some(("An app asks for one set of permissions. People count on those limits to hold after they tap Install.", "You’ll add tests that check a downloaded app’s permissions when it installs, loads, and runs, so people can trust the limits they agreed to.")),
+        _ => None,
+    };
+    if let Some((problem, goal)) = text {
+        mission.problem = problem.into();
+        mission.goal = goal.into();
+    }
+}
+
 /// Structured sections parsed from a GitHub Issue Markdown body.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ParsedBody {
+    pub points: Option<u32>,
     pub summary: String,
+    pub problem: String,
     pub goal: String,
     pub criteria: Vec<String>,
     pub hints: Vec<String>,
@@ -272,6 +295,8 @@ fn is_no_response(text: &str) -> bool {
 enum Section {
     Preamble,
     Summary,
+    Points,
+    Problem,
     Goal,
     Criteria,
     Hints,
@@ -296,6 +321,8 @@ fn classify_heading(line: &str) -> Option<Section> {
         .to_ascii_lowercase();
     let section = match normalized.as_str() {
         "summary" | "hook" | "tl;dr" | "tldr" => Section::Summary,
+        "points" => Section::Points,
+        "problem" | "the problem" => Section::Problem,
         "goal" | "the mission" | "mission" | "description" | "overview" => Section::Goal,
         "acceptance criteria" | "criteria" | "checklist" | "requirements" => Section::Criteria,
         "hints" | "starting hints" | "tips" | "references" => Section::Hints,
@@ -419,6 +446,8 @@ pub fn parse_mission_body(body: &str) -> ParsedBody {
     let mut section = Section::Preamble;
     let mut preamble = Vec::new();
     let mut summary_lines = Vec::new();
+    let mut points_lines = Vec::new();
+    let mut problem_lines = Vec::new();
     let mut goal_lines = Vec::new();
     let mut criteria_lines = Vec::new();
     let mut hints_lines = Vec::new();
@@ -431,6 +460,8 @@ pub fn parse_mission_body(body: &str) -> ParsedBody {
         match section {
             Section::Preamble => preamble.push(raw_line.to_string()),
             Section::Summary => summary_lines.push(raw_line.to_string()),
+            Section::Points => points_lines.push(raw_line.to_string()),
+            Section::Problem => problem_lines.push(raw_line.to_string()),
             Section::Goal => goal_lines.push(raw_line.to_string()),
             Section::Criteria => criteria_lines.push(raw_line.to_string()),
             Section::Hints => hints_lines.push(raw_line.to_string()),
@@ -457,7 +488,9 @@ pub fn parse_mission_body(body: &str) -> ParsedBody {
     }
 
     ParsedBody {
+        points: join_paragraphs(&points_lines).trim().parse().ok().filter(|&points| points > 0),
         summary,
+        problem: join_paragraphs(&problem_lines),
         goal,
         criteria,
         hints,
@@ -583,6 +616,11 @@ pub fn compose_agent_prompt(mission: &Mission, extra_notes: &str) -> String {
 
     // Build optional middle body sections: Goal, Acceptance Criteria, Hints.
     let mut middle = String::new();
+    if !mission.problem.trim().is_empty() {
+        middle.push_str("\nProblem:\n");
+        middle.push_str(mission.problem.trim());
+        middle.push('\n');
+    }
     let goal_text = if !mission.goal.trim().is_empty() {
         mission.goal.trim()
     } else {
@@ -648,12 +686,14 @@ mod tests {
     fn sample_mission(category: Category) -> Mission {
         Mission {
             number: 178,
+            points: Some(220),
             title: "Focus Timer & Pomodoro".into(),
             category,
             tier: Tier::Medium,
             featured: true,
             closed: false,
             summary: "Tactile Faceplate timer with dot-matrix ring".into(),
+            problem: String::new(),
             goal: "Build a crisp Faceplate Round 5 focus timer with haptics.".into(),
             criteria: vec![
                 "Supports light and dark themes".into(),
@@ -671,6 +711,9 @@ mod tests {
 ## Summary
 Tactile Faceplate timer with dot-matrix ring
 
+## Points
+220
+
 ## Goal
 Build a focus timer with session presets
 and local streak storage.
@@ -687,6 +730,7 @@ Second paragraph of goal.
 1. Reference `apps/open/notes/`
 ";
         let parsed = parse_mission_body(body);
+        assert_eq!(parsed.points, Some(220));
         assert_eq!(parsed.summary, "Tactile Faceplate timer with dot-matrix ring");
         assert_eq!(
             parsed.goal,
