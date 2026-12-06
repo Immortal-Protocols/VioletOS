@@ -23,6 +23,7 @@ pub mod window;
 pub mod swipe;
 pub mod tape;
 pub const OPEN_REQUEST: &str = "/tmp/.faceplate-open";
+pub const AGENT_SEND: &str = "/tmp/.faceplate-send";
 
 /// An application that makes or hears sound tells the system its level (0 to 1), about
 /// thirty times a second while there is sound, so that its tile on Home can move with it
@@ -69,6 +70,32 @@ pub fn write_agent_draft(request: &str) -> std::io::Result<()> {
 pub fn ask_agent(request: &str) -> std::io::Result<()> {
     write_agent_draft(request)?;
     request_open("agent")
+}
+
+fn write_agent_send_to(path: &str, request: &str) -> std::io::Result<()> {
+    let text = request.trim();
+    if text.is_empty() {
+        return Err(std::io::Error::other("Empty request"));
+    }
+    let tmp = format!("{path}.{}", std::process::id());
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(tmp, path)?;
+    Ok(())
+}
+
+/// Hand a request to the Agent for immediate submission through its declared shared file.
+pub fn write_agent_send(request: &str) -> std::io::Result<()> {
+    write_agent_send_to(AGENT_SEND, request)
+}
+
+/// Hand a request to the Agent, bring it to the foreground, and immediately submit it.
+pub fn send_to_agent(request: &str) -> std::io::Result<()> {
+    write_agent_send(request)?;
+    if let Err(err) = request_open("agent") {
+        let _ = std::fs::remove_file(AGENT_SEND);
+        return Err(err);
+    }
+    Ok(())
 }
 pub use self::look::{look, refresh, Look};
 pub use self::looks::{Style, Type};
@@ -1256,5 +1283,18 @@ mod tests {
         assert!(live.swell(0.0) > live.swell(1.0));
         live.stop();
         assert!(!live.active());
+    }
+
+    #[test]
+    fn write_agent_send_writes_trimmed_atomically_and_rejects_empty() {
+        let path = std::env::temp_dir().join(format!(".faceplate-send-test-{}", std::process::id()));
+        let path_s = path.to_string_lossy().into_owned();
+        let _ = std::fs::remove_file(&path);
+        assert!(write_agent_send_to(&path_s, "   \n\t ").is_err());
+        assert!(!path.exists());
+        write_agent_send_to(&path_s, "  Build a compass mission \n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "Build a compass mission");
+        assert!(!std::path::Path::new(&format!("{path_s}.{}", std::process::id())).exists());
+        let _ = std::fs::remove_file(&path);
     }
 }

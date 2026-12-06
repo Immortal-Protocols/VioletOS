@@ -1,0 +1,144 @@
+{
+  "schema_version": "1.0.0",
+  "rubric_version": "1.0.0",
+  "generated_at": "2026-12-06T00:15:24Z",
+  "season_days": 90,
+  "season_start": "2026-09-06",
+  "season_end": "2026-12-05",
+  "total_contributors": 3,
+  "total_entries": 174,
+  "total_points": 35492,
+  "contributors": [
+    {
+      "name": "nskpaun",
+      "handle": "nskpaun",
+      "display_name": "Nathan Spaun",
+      "url": "https://github.com/nskpaun",
+      "points": 26176,
+      "season_points": 26176,
+      "n": 126,
+      "pr_count": 124,
+      "direct_commit_count": 2,
+      "app_count": 0,
+      "areas": ["hardware", "kernel", "radio"],
+      "made": [
+        "Handset SMP, display layer with M4U, network stack",
+        "Close production security gaps & Sentinel hardening",
+        "Run the VioletOS component stack on QEMU and Moto",
+        "Cut VioletOS over to AArch64 on QEMU and handset"
+      ],
+      "first": "nov 2026",
+      "stamps": [
+        {"id": "first_pr", "name": "First PR", "category": "milestone"},
+        {"id": "merged", "name": "Merged", "category": "milestone"},
+        {"id": "shipped", "name": "Shipped", "category": "apps"},
+        {"id": "remixer", "name": "Remixer", "category": "craft"},
+        {"id": "bug_hunter", "name": "Bug Hunter", "category": "quality"},
+        {"id": "field_tester", "name": "Field Tester", "category": "quality"},
+        {"id": "below_the_surface", "name": "Below the Surface", "category": "systems"},
+        {"id": "red_team", "name": "Red Team", "category": "security"},
+        {"id": "record_holder", "name": "Record Holder", "category": "milestone"},
+        {"id": "hardware_hacker", "name": "Hardware Hacker", "category": "hardware"},
+        {"id": "community_builder", "name": "Community Builder", "category": "community"}
+      ],
+      "stamp_ids": [
+        "first_pr",
+        "merged",
+        "shipped",
+        "remixer",
+        "bug_hunter",
+        "field_tester",
+        "below_the_surface",
+        "red_team",
+        "record_holder",
+        "hardware_hacker",
+        "community_builder"
+      ],
+      "rank": 1
+    },
+    {
+      "name": "wonderdawg",
+      "handle": "wonderdawg",
+      "display_name": "Farb Nivi",
+      "url": "https://github.com/wonderdawg",
+      "points": 8686,
+      "season_points": 8686,
+      "n": 46,
+      "pr_count": 16,
+      "direct_commit_count": 19,
+      "app_count": 11,
+      "areas": ["hardware", "app", "kernel"],
+      "made": [
+        "Fogona 8-core big.LITTLE SMP & Erratum 858921",
+        "Isolated QSEE FPC1520 fingerprint service",
+        "Swiss Home/Settings UI & Fogona camera bring-up",
+        "Standalone VioletOS apps: Kino, Afterglow, Locomo"
+      ],
+      "first": "nov 2026",
+      "stamps": [
+        {"id": "first_pr", "name": "First PR", "category": "milestone"},
+        {"id": "merged", "name": "Merged", "category": "milestone"},
+        {"id": "shipped", "name": "Shipped", "category": "apps"},
+        {"id": "remixer", "name": "Remixer", "category": "craft"},
+        {"id": "bug_hunter", "name": "Bug Hunter", "category": "quality"},
+        {"id": "field_tester", "name": "Field Tester", "category": "quality"},
+        {"id": "below_the_surface", "name": "Below the Surface", "category": "systems"},
+        {"id": "record_holder", "name": "Record Holder", "category": "milestone"},
+        {"id": "hardware_hacker", "name": "Hardware Hacker", "category": "hardware"},
+        {"id": "community_builder", "name": "Community Builder", "category": "community"}
+      ],
+      "stamp_ids": [
+        "first_pr",
+        "merged",
+        "shipped",
+        "remixer",
+        "bug_hunter",
+        "field_tester",
+        "below_the_surface",
+        "record_holder",
+        "hardware_hacker",
+        "community_builder"
+      ],
+      "rank": 2
+    },
+    {
+      "name": "Leanderlorenzo",
+      "handle": "Leanderlorenzo",
+      "display_name": "Leanderlorenzo",
+      "url": "https://github.com/Leanderlorenzo",
+      "points": 630,
+      "season_points": 630,
+      "n": 2,
+      "pr_count": 2,
+      "direct_commit_count": 0,
+      "app_count": 0,
+      "areas": ["runtime", "app"],
+      "made": [
+        "Faceplate on Moto G: top-edge pull, springs & haptics",
+        "Faceplate Round 5: swipe home, layered blur & Meld"
+      ],
+      "first": "dec 2026",
+      "stamps": [
+        {"id": "first_pr", "name": "First PR", "category": "milestone"},
+        {"id": "shipped", "name": "Shipped", "category": "apps"},
+        {"id": "remixer", "name": "Remixer", "category": "craft"},
+        {"id": "field_tester", "name": "Field Tester", "category": "quality"},
+        {"id": "below_the_surface", "name": "Below the Surface", "category": "systems"},
+        {"id": "record_holder", "name": "Record Holder", "category": "milestone"},
+        {"id": "hardware_hacker", "name": "Hardware Hacker", "category": "hardware"},
+        {"id": "community_builder", "name": "Community Builder", "category": "community"}
+      ],
+      "stamp_ids": [
+        "first_pr",
+        "shipped",
+        "remixer",
+        "field_tester",
+        "below_the_surface",
+        "record_holder",
+        "hardware_hacker",
+        "community_builder"
+      ],
+      "rank": 3
+    }
+  ]
+}

@@ -1,0 +1,76 @@
+name: VioletOS Mission
+description: Propose a community mission (App, OS Improvement, or Security Testing) for the VioletOS Missions app.
+title: "[Mission] "
+labels: ["mission"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Create a structured **VioletOS Mission** that appears live inside the **Missions** app on VioletOS.
+        Apply one category label (`mission:app`, `mission:os`, or `mission:security`) and one tier label (`tier:small`, `tier:medium`, or `tier:boss`).
+        > **Security note:** Never post live exploits or zero-day vulnerabilities in a public issue. Use GitHub's private **Security Advisories** tab instead.
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: Category
+      description: Which track does this mission belong to? (Also add the matching `mission:*` label.)
+      options:
+        - App (mission:app)
+        - OS Improvement (mission:os)
+        - Security Testing (mission:security)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: tier
+    attributes:
+      label: Tier
+      description: Estimated scope and difficulty. (Also add the matching `tier:*` label.)
+      options:
+        - Small (tier:small)
+        - Medium (tier:medium)
+        - Boss (tier:boss)
+    validations:
+      required: true
+
+  - type: input
+    id: summary
+    attributes:
+      label: Summary
+      description: Crisp 1-line hook shown on the Missions feed card (aim for <= 80 characters).
+      placeholder: Tactile Faceplate focus timer with dot-matrix countdown ring and haptics
+    validations:
+      required: true
+
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: Clear description of what to build, improve, or test and why it matters on VioletOS.
+      placeholder: Describe the user experience, technical scope, or security target...
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance_criteria
+    attributes:
+      label: Acceptance Criteria
+      description: Bulleted checklist of concrete, verifiable completion criteria.
+      placeholder: |
+        - [ ] Builds cleanly for aarch64-unknown-linux-musl with zero warnings
+        - [ ] Uses VioletOS Faceplate Round 5 tokens in both light and dark themes
+        - [ ] Includes host unit tests covering core behavior
+    validations:
+      required: true
+
+  - type: textarea
+    id: hints
+    attributes:
+      label: Hints
+      description: Helpful starting files, VioletOS APIs, test commands, or security reporting notes (one bullet per hint).
+      placeholder: |
+        - Reference apps/open/notes/ or apps/open/music/src/faceplate.rs for Faceplate Round 5 layout
+        - Check runtime/open/policy.rs for manifest capability boundaries
+    validations:
+      required: false

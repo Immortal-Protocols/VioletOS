@@ -183,7 +183,7 @@ pub fn apps(listing: &str) -> Vec<App> {
     // remaining applications.
     let mut out = Vec::with_capacity(found.len());
     for name in ["music", "locomo", "recorder", "calculator", "compass", "notes", "maps", "arcade", "chess", "meld", "health", "pixels",
-        "violet-repos", "store", "settings", "community", "ladybird"] {
+        "violet-repos", "store", "settings", "community", "ladybird", "missions"] {
         if let Some(pos) = found.iter().position(|a| a.name == name) {
             out.push(found.remove(pos));
         }
@@ -205,6 +205,7 @@ pub fn display_label(a: &App) -> &str {
         "obskura" => "Camera",
         "buzz" => "Chat",
         "settings" => "Settings",
+        "missions" => "Missions",
         // the games' names, as the Arcade prints them (games.rs)
         game if crate::games::is_game(game) => crate::games::name(game).unwrap_or(if a.title.is_empty() { &a.name } else { &a.title }),
         _ => if a.title.is_empty() { &a.name } else { &a.title },
@@ -243,7 +244,7 @@ pub fn category_of(name: &str) -> Category {
         "hypernova" | "moonlander" | "orbit" | "stack" | "meld" | "bastion" | "skybreak"
         | "violetcity" | "dice" | "scorekeeper" => Category::Play,
         "agent" | "violet-repos" | "notes" | "calendar" | "mail" | "tasks" | "docs" | "terminal"
-        | "files" | "calculator" | "tips" | "wifispeed" | "example" => Category::Work,
+        | "files" | "calculator" | "tips" | "wifispeed" | "example" | "missions" => Category::Work,
         "buzz" | "phone" | "contacts" | "messages" | "signal" | "social" | "chat" => Category::People,
         _ => Category::Personal,
     }

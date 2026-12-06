@@ -205,6 +205,8 @@ struct Agent {
     home_session: bool,
     /// User tapped Talk before `session` finished connecting; send `mic` as soon as `on_hello` completes.
     pending_mic_wake: bool,
+    /// One-tap `/tmp/.faceplate-send` request queued while waiting for `session` to connect.
+    pending_send: Option<String>,
     focused: bool,
     speech: Sender<voice::Speech>,
     speaking: bool,
@@ -267,11 +269,13 @@ pub(crate) fn test_agent() -> Agent {
         install: None,
         python_requested: None,
         locomo: locomo::Locomo::default(),
+        llm: llm::Broker::default(),
         built: None,
         listening: Arc::new(AtomicBool::new(false)),
         muted: true,
         home_session: false,
         pending_mic_wake: false,
+        pending_send: None,
         focused: true,
         speech,
         speaking: false,
@@ -571,6 +575,7 @@ impl Agent {
             println!("agent: waking Mac voice session after handshake");
             self.send_json(json!({"t": "mic", "listening": true}));
         }
+        self.flush_pending_send();
         self.python_requested = None;
         self.ensure_python();
         self.update_mic();
@@ -940,6 +945,7 @@ impl Agent {
         self.saved.save();
         self.lines.clear();
         self.built = None;
+        self.pending_send = None;
         self.connect();
     }
 
@@ -1365,6 +1371,7 @@ fn main() {
         muted: true,
         home_session: false,
         pending_mic_wake: false,
+        pending_send: None,
         // Started behind Home at boot when paired, so not necessarily in front.
         focused: status.get("focused").map_or(true, |v| v == "1"),
         speech: speech_tx,
@@ -1380,7 +1387,7 @@ fn main() {
     };
     // one edge on a phone whose band Display prints over the app: Display's (display-agent-8)
     a.composer.edge_by_display = status.get("band").is_some_and(|v| v == "over");
-    a.composer.receive();
+    a.receive_handoff();
     let mut touch_start=None;
     a.connect();
     {
@@ -1433,7 +1440,7 @@ fn main() {
                         a.send_json(json!({"t":"mic","listening":false,"end":true}));
                     }
                     host_phase(&mut a);
-                    a.composer.receive();
+                    a.receive_handoff();
                     a.update_mic();
                     a.dirty = true;
                 }
@@ -1570,6 +1577,7 @@ fn main() {
         // Poll every 100 ms so top-ear & bottom-mic controls stay snappy without starving single-core audio.
         if last_home_ipc.elapsed() >= Duration::from_millis(100) {
             last_home_ipc = Instant::now();
+            a.receive_send();
             let cmd_raw = violet::sys("get agent.cmd");
             let cmd_s = cmd_raw.trim();
             if !cmd_s.is_empty() && cmd_s != last_cmd && !cmd_s.starts_with("error") {
