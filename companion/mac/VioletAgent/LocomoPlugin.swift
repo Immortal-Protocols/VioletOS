@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Combine
 import Darwin
 import Foundation
 import Network
@@ -785,5 +786,230 @@ final class LocomoServer {
             ptr = cur.pointee.ifa_next
         }
         return result
+    }
+}
+
+/// Drives `tools/locomo_usb_sync.py` over USB (`--list-devices` / `--progress-json`)
+/// so Violet Agent can offer one-click offline USB syncing without Wi-Fi or Relay.
+@MainActor
+final class LocomoUsbSync: ObservableObject {
+    struct Device: Identifiable, Decodable, Equatable {
+        let product: String
+        let port: String
+        let location: String
+
+        var id: String { "\(product):\(location != "0x00000000" && !location.isEmpty ? location : port)" }
+        var selector: String {
+            if product == "VioletOS Fogona", !location.isEmpty, location != "0x00000000" {
+                return location
+            }
+            return !port.isEmpty ? port : location
+        }
+        var label: String {
+            if product == "VioletOS Fogona", !location.isEmpty, location != "0x00000000" {
+                return "\(product) (\(location))"
+            }
+            return port.isEmpty ? "\(product) (\(location))" : "\(product) (\(port))"
+        }
+    }
+
+    @Published private(set) var devices: [Device] = []
+    @Published var selectedDeviceID: String = ""
+    @Published private(set) var scanning = false
+    @Published private(set) var syncing = false
+    @Published private(set) var progress: Double?
+    @Published private(set) var status = "Connect a VioletOS phone via USB to sync without Wi-Fi."
+    @Published private(set) var error: String?
+
+    private var activeProcess: Process?
+    private var syncTask: Task<Void, Never>?
+
+    static func scriptURL() -> URL? {
+        let fm = FileManager.default
+        let env = ProcessInfo.processInfo.environment
+        let infoRepo = Bundle.main.object(forInfoDictionaryKey: "VioletRepoPath") as? String
+        let candidates = [
+            env["VIOLET_REPO"],
+            infoRepo,
+            fm.homeDirectoryForCurrentUser.appendingPathComponent("VioletOS").path,
+        ].compactMap { $0 }.filter { !$0.isEmpty }
+        for base in candidates {
+            let script = URL(fileURLWithPath: base)
+                .standardizedFileURL
+                .appendingPathComponent("tools/locomo_usb_sync.py")
+            if fm.fileExists(atPath: script.path) {
+                return script
+            }
+        }
+        return nil
+    }
+
+    func refreshDevices() {
+        guard !scanning else { return }
+        guard let script = Self.scriptURL() else {
+            devices = []
+            selectedDeviceID = ""
+            if !syncing {
+                status = "USB sync tool not found in VioletOS checkout."
+            }
+            return
+        }
+        scanning = true
+        Task {
+            let found = await Task.detached(priority: .utility) { () -> [Device] in
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+                proc.arguments = [script.path, "--list-devices", "--json"]
+                let pipe = Pipe()
+                proc.standardOutput = pipe
+                proc.standardError = FileHandle.nullDevice
+                do {
+                    try proc.run()
+                    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+                    proc.waitUntilExit()
+                    return (try? JSONDecoder().decode([Device].self, from: data)) ?? []
+                } catch {
+                    return []
+                }
+            }.value
+            scanning = false
+            devices = found
+            if !found.contains(where: { $0.id == selectedDeviceID }) {
+                selectedDeviceID = found.first?.id ?? ""
+            }
+            if !syncing {
+                if found.isEmpty {
+                    status = "Connect a VioletOS phone via USB to sync without Wi-Fi."
+                } else if error == nil, status.hasPrefix("Connect a VioletOS") || status.hasPrefix("USB sync tool") {
+                    status = "Ready to sync Locomo tracks over USB."
+                }
+            }
+        }
+    }
+
+    func startSync(all: Bool) {
+        guard !syncing else { return }
+        guard let script = Self.scriptURL() else {
+            error = "USB sync tool not found in VioletOS checkout."
+            return
+        }
+        let target = devices.first(where: { $0.id == selectedDeviceID }) ?? devices.first
+        guard let target else {
+            error = "No VioletOS phone detected over USB."
+            return
+        }
+
+        syncing = true
+        error = nil
+        progress = nil
+        status = all ? "Preparing full library USB sync…" : "Preparing Favorites USB sync…"
+
+        var args = [script.path, all ? "--all" : "--favorites", "--progress-json"]
+        if !target.selector.isEmpty {
+            args.append(contentsOf: ["--device", target.selector])
+        }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
+        proc.arguments = args
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        activeProcess = proc
+
+        syncTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                try proc.run()
+            } catch {
+                self.finishSync(error: "Could not launch USB sync: \(error.localizedDescription)")
+                return
+            }
+
+            var sawDone = false
+            var sawError = false
+            do {
+                for try await line in outPipe.fileHandleForReading.bytes.lines {
+                    guard let data = line.data(using: .utf8),
+                          let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                          let kind = obj["event"] as? String else { continue }
+                    self.applyEvent(kind: kind, payload: obj, sawDone: &sawDone, sawError: &sawError)
+                }
+            } catch {
+                if !Task.isCancelled {
+                    sawError = true
+                    self.error = "USB sync stream interrupted: \(error.localizedDescription)"
+                }
+            }
+
+            let exitCode = await Task.detached(priority: .utility) { () -> Int32 in
+                proc.waitUntilExit()
+                return proc.terminationStatus
+            }.value
+            let errText = String(decoding: errPipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+
+            if Task.isCancelled {
+                self.finishSync(status: "USB sync stopped.")
+            } else if exitCode != 0 && !sawError {
+                self.finishSync(error: errText.isEmpty ? "USB sync failed (exit \(exitCode))." : errText)
+            } else if !sawDone && !sawError {
+                self.finishSync(status: "USB sync finished.")
+            } else {
+                self.finishSync()
+            }
+        }
+    }
+
+    func cancel() {
+        syncTask?.cancel()
+        if let proc = activeProcess, proc.isRunning {
+            proc.terminate()
+        }
+    }
+
+    private func applyEvent(kind: String, payload: [String: Any], sawDone: inout Bool, sawError: inout Bool) {
+        let index = payload["index"] as? Int ?? 0
+        let total = max(1, payload["total"] as? Int ?? 1)
+        let title = payload["title"] as? String ?? "track"
+        switch kind {
+        case "start":
+            let selected = payload["selected_total"] as? Int ?? 0
+            let mode = payload["mode"] as? String ?? "favorites"
+            status = "Syncing \(selected) \(mode == "all" ? "tracks" : "favorites") over USB…"
+            progress = selected > 0 ? 0 : nil
+        case "encode":
+            status = "Encoding \(title) (\(index)/\(total))…"
+        case "push":
+            progress = Double(max(0, index - 1)) / Double(total)
+            status = "Pushing \(title) (\(index)/\(total))…"
+        case "skip":
+            progress = Double(index) / Double(total)
+        case "index":
+            let count = payload["tracks"] as? Int ?? 0
+            progress = 1.0
+            status = "Updating library.json (\(count) tracks)…"
+        case "done":
+            sawDone = true
+            let pushed = payload["pushed_tracks"] as? Int ?? 0
+            let skipped = payload["skipped_tracks"] as? Int ?? 0
+            let indexTracks = payload["index_tracks"] as? Int ?? 0
+            status = "Synced \(pushed) tracks (\(skipped) already on phone) · \(indexTracks) in library."
+        case "error":
+            sawError = true
+            error = payload["error"] as? String ?? "USB sync failed."
+        default:
+            break
+        }
+    }
+
+    private func finishSync(status: String? = nil, error: String? = nil) {
+        if let status { self.status = status }
+        if let error { self.error = error }
+        syncing = false
+        progress = nil
+        activeProcess = nil
+        syncTask = nil
     }
 }

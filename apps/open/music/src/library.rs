@@ -62,6 +62,34 @@ pub fn track_path(id: &str) -> PathBuf {
 
 pub fn is_local(id: &str) -> bool {
     fs::metadata(track_path(id)).is_ok_and(|m| m.len() > 1024)
+        || {
+            let lower = id.to_lowercase();
+            lower != id && fs::metadata(track_path(&lower)).is_ok_and(|m| m.len() > 1024)
+        }
+}
+
+/// True if `id` is a built-in synthesized tape track (always playable offline, never synced to Mac).
+pub fn is_builtin(id: &str) -> bool {
+    crate::synth::song(id).is_some()
+}
+
+/// True if `track` is a real Mac-synced Locomo track (not a built-in placeholder synth track).
+pub fn is_mac_track(track: &Track) -> bool {
+    !is_builtin(&track.id)
+}
+
+/// True if a track can be played immediately offline (either built-in synth or cached in `local_ids`).
+pub fn is_cached(id: &str, local_ids: &HashSet<String>) -> bool {
+    is_builtin(id) || local_ids.contains(id) || local_ids.contains(&id.to_lowercase())
+}
+
+/// Toggle `favorite` on the track matching `id` in `tracks`, returning the new state if found.
+pub fn toggle_favorite(tracks: &mut [Track], id: &str) -> Option<bool> {
+    let tr = tracks
+        .iter_mut()
+        .find(|t| t.id == id || t.id.eq_ignore_ascii_case(id))?;
+    tr.favorite = !tr.favorite;
+    Some(tr.favorite)
 }
 
 pub fn scan_local_ids() -> HashSet<String> {
@@ -116,5 +144,85 @@ pub fn save_prefs(prefs: &Prefs) {
         if fs::write(&tmp, bytes).is_ok() {
             let _ = fs::rename(&tmp, PREFS_PATH);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_track(id: &str, favorite: bool) -> Track {
+        Track {
+            id: id.into(),
+            title: "Midnight Groove".into(),
+            station: "Cool Jazz".into(),
+            duration_ms: 142_500,
+            favorite,
+            played: false,
+            remake: false,
+            created_at: 1_796_202_000_000,
+        }
+    }
+
+    #[test]
+    fn builtin_vs_mac_and_cached() {
+        let mac = sample_track("a1b2c3d4-0000-0000-0000-000000000001", true);
+        let builtin = sample_track("faceplate-tape-0", false);
+        let standin = sample_track("locomo-house-2-december-1", false);
+
+        assert!(is_mac_track(&mac));
+        assert!(!is_builtin(&mac.id));
+        assert!(!is_mac_track(&builtin));
+        assert!(is_builtin(&builtin.id));
+        assert!(!is_mac_track(&standin));
+        assert!(is_builtin(&standin.id));
+
+        let mut local_ids = HashSet::new();
+        assert!(is_cached(&builtin.id, &local_ids));
+        assert!(is_cached(&standin.id, &local_ids));
+        assert!(!is_cached(&mac.id, &local_ids));
+
+        local_ids.insert(mac.id.clone());
+        assert!(is_cached(&mac.id, &local_ids));
+        assert!(is_cached("A1B2C3D4-0000-0000-0000-000000000001", &local_ids));
+    }
+
+    #[test]
+    fn toggle_favorite_updates_matching_track() {
+        let mut tracks = vec![
+            sample_track("uuid-1", false),
+            sample_track("faceplate-tape-0", true),
+        ];
+        assert_eq!(toggle_favorite(&mut tracks, "uuid-1"), Some(true));
+        assert!(tracks[0].favorite);
+        assert_eq!(toggle_favorite(&mut tracks, "UUID-1"), Some(false));
+        assert!(!tracks[0].favorite);
+        assert_eq!(toggle_favorite(&mut tracks, "faceplate-tape-0"), Some(false));
+        assert!(!tracks[1].favorite);
+        assert_eq!(toggle_favorite(&mut tracks, "missing"), None);
+    }
+
+    #[test]
+    fn track_json_roundtrip_preserves_locomo_fields() {
+        let orig = Track {
+            id: "01234567-89ab-cdef-0123-456789abcdef".into(),
+            title: "Solar Drift".into(),
+            station: "Future French House".into(),
+            duration_ms: 198_400,
+            favorite: true,
+            played: true,
+            remake: true,
+            created_at: 1_796_250_600_000,
+        };
+        let bytes = serde_json::to_vec(&orig).unwrap();
+        let decoded: Track = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(decoded.id, orig.id);
+        assert_eq!(decoded.title, orig.title);
+        assert_eq!(decoded.station, orig.station);
+        assert_eq!(decoded.duration_ms, orig.duration_ms);
+        assert_eq!(decoded.favorite, orig.favorite);
+        assert_eq!(decoded.played, orig.played);
+        assert_eq!(decoded.remake, orig.remake);
+        assert_eq!(decoded.created_at, orig.created_at);
     }
 }
