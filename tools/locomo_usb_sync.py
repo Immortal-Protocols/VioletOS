@@ -26,6 +26,8 @@ import hashlib
 import json
 import math
 import os
+import plistlib
+import re
 import shutil
 import sqlite3
 import struct
@@ -798,6 +800,103 @@ def format_usb_location(bus: int, ports: Sequence[int]) -> Tuple[str, int]:
     return "".join(parts), loc
 
 
+def decode_usb_location(loc: int) -> Tuple[int, str]:
+    """Decode a macOS IOKit locationID (`bus<<24 | p0<<20 | ...`) into `(bus, port_str)`."""
+    bus = (loc >> 24) & 0xFF
+    ports: List[int] = []
+    for shift in (20, 16, 12, 8, 4, 0):
+        nib = (loc >> shift) & 0xF
+        if nib == 0:
+            break
+        ports.append(nib)
+    port_str = str(bus) if not ports else f"{bus}-{'.'.join(str(p) for p in ports)}"
+    return bus, port_str
+
+
+def parse_selector_to_location_hex(selector: str) -> Optional[str]:
+    """Normalize a hex/int locationID or `BUS-PORT[.PORT]` selector into `0xXXXXXXXX`."""
+    s = selector.strip()
+    if not s:
+        return None
+    try:
+        return f"0x{int(s, 0):08x}"
+    except ValueError:
+        pass
+    m = re.fullmatch(r"(\d+)-(\d+(?:\.\d+)*)", s)
+    if m:
+        bus = int(m.group(1))
+        ports = [int(p) for p in m.group(2).split(".")]
+        _, loc = format_usb_location(bus, ports)
+        return f"0x{loc:08x}"
+    return None
+
+
+def parse_ioreg_usb_plist(data: bytes) -> List[UsbDeviceInfo]:
+    """Extract attached VioletOS handsets (VID 1209:0001) from `ioreg -p IOUSB -w0 -l -a`."""
+    if not data:
+        return []
+    tree = plistlib.loads(data)
+    found: List[UsbDeviceInfo] = []
+    seen: Set[Tuple[str, int]] = set()
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            vid = node.get("idVendor")
+            pid = node.get("idProduct")
+            if vid == VIOLET_USB_VID and pid == VIOLET_USB_PID:
+                product = (
+                    node.get("USB Product Name")
+                    or node.get("kUSBProductString")
+                    or ""
+                )
+                if not product:
+                    entry_name = str(node.get("IORegistryEntryName") or "")
+                    product = entry_name.split("@", 1)[0]
+                if product in VIOLET_USB_PRODUCTS:
+                    loc = int(node.get("locationID") or 0)
+                    key = (product, loc)
+                    if key not in seen:
+                        seen.add(key)
+                        bus, port = decode_usb_location(loc)
+                        found.append(
+                            UsbDeviceInfo(
+                                product=product,
+                                port=port,
+                                location_id=loc,
+                                bus=bus,
+                            )
+                        )
+            for child in node.get("IORegistryEntryChildren", ()):
+                walk(child)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    walk(tree)
+    found.sort(key=lambda d: (d.product, d.location_id, d.port))
+    return found
+
+
+def list_ioreg_usb_devices() -> List[UsbDeviceInfo]:
+    """Native macOS USB enumeration via `ioreg -p IOUSB -w0 -l -a` (no libusb needed)."""
+    if sys.platform != "darwin":
+        return []
+    ioreg = shutil.which("ioreg") or "/usr/sbin/ioreg"
+    if not os.path.isfile(ioreg):
+        return []
+    try:
+        proc = subprocess.run(
+            [ioreg, "-p", "IOUSB", "-w0", "-l", "-a"],
+            capture_output=True,
+            timeout=10,
+        )
+        if proc.returncode != 0 or not proc.stdout:
+            return []
+        return parse_ioreg_usb_plist(proc.stdout)
+    except (OSError, subprocess.SubprocessError, plistlib.InvalidFileException):
+        return []
+
+
 def matches_device_selector(dev: UsbDeviceInfo, selector: Optional[str]) -> bool:
     if not selector:
         return True
@@ -1046,29 +1145,121 @@ def find_moto_package(explicit: Optional[str] = None) -> Optional[Path]:
     return None
 
 
-def find_fogona_host(explicit: Optional[str] = None) -> Optional[Path]:
+def _fogona_host_supports_generic_data_push(binary: Path) -> bool:
+    try:
+        return b"data-push=RELPATH" in binary.read_bytes()
+    except OSError:
+        return False
+
+
+def _find_static_libusb_paths() -> Optional[Tuple[Path, Path]]:
+    """Locate `(include_dir, libusb_a)` for compiling `fogona_host.c` locally on macOS."""
+    root = _repo_root()
+    candidates: List[Path] = []
+    env_dir = os.environ.get("VIOLET_LIBUSB_DIR")
+    if env_dir:
+        candidates.append(Path(env_dir))
+    candidates.append(root.parent / "toolchain" / "bottles" / "libusb" / "1.0.30")
+    for ht_root in (root / "build" / "host-tools", root.parent / "VioletOS" / "build" / "host-tools"):
+        rustup_link = ht_root / "rustup"
+        resolved_ht = rustup_link.resolve().parent if rustup_link.exists() else ht_root
+        if resolved_ht.is_dir():
+            for child in sorted(resolved_ht.glob("libusb-1.0*"), reverse=True):
+                candidates.append(child)
+
+    for base in candidates:
+        for inc, archive in (
+            (base / "include" / "libusb-1.0", base / "lib" / "libusb-1.0.a"),
+            (base / "libusb", base / "libusb" / ".libs" / "libusb-1.0.a"),
+        ):
+            if (inc / "libusb.h").is_file() and archive.is_file():
+                return inc, archive
+    return None
+
+
+def find_fogona_host(
+    explicit: Optional[str] = None,
+    *,
+    require_generic_data_push: bool = False,
+) -> Optional[Path]:
     root = _repo_root()
     candidates: List[Optional[str]] = [
         explicit,
         os.environ.get("VIOLET_FOGONA_HOST"),
-        str(root / "build" / "fogona-tools" / "fogona-host"),
         str(root / "build" / "sel4" / "fogona" / "fogona-host"),
+        str(root / "build" / "fogona-tools" / "fogona-host"),
+        str(root.parent / "VioletOS" / "build" / "sel4" / "fogona" / "fogona-host"),
         str(root.parent / "VioletOS" / "build" / "fogona-tools" / "fogona-host"),
         shutil.which("fogona-host"),
     ]
+    fallback: Optional[Path] = None
     for cand in candidates:
-        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
-            return Path(cand)
-    return None
+        if not cand or not os.path.isfile(cand) or not os.access(cand, os.X_OK):
+            continue
+        p = Path(cand)
+        if not require_generic_data_push or _fogona_host_supports_generic_data_push(p):
+            return p
+        if fallback is None:
+            fallback = p
+    return None if require_generic_data_push else fallback
+
+
+def ensure_fogona_host(explicit: Optional[str] = None) -> Optional[Path]:
+    """Return a `fogona-host` binary with generic `data-push=` support, building it if needed."""
+    existing = find_fogona_host(explicit, require_generic_data_push=True)
+    if existing is not None:
+        return existing
+    if explicit:
+        return find_fogona_host(explicit, require_generic_data_push=False)
+
+    root = _repo_root()
+    src = root / "targets" / "moto-g-play-2024" / "fogona_host.c"
+    libusb_paths = _find_static_libusb_paths()
+    cc = shutil.which("cc")
+    if not src.is_file() or libusb_paths is None or not cc:
+        return find_fogona_host(None, require_generic_data_push=False)
+
+    inc_dir, archive = libusb_paths
+    out = root / "build" / "sel4" / "fogona" / "fogona-host"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        cc,
+        "-O2",
+        str(src),
+        f"-I{inc_dir}",
+        str(archive),
+        "-framework",
+        "IOKit",
+        "-framework",
+        "CoreFoundation",
+        "-framework",
+        "Security",
+        "-o",
+        str(out),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    if proc.returncode == 0 and out.is_file():
+        return out
+    return find_fogona_host(None, require_generic_data_push=False)
 
 
 class MotoPackageTransport:
     """Uses the existing statically linked `moto-package data-push=RELPATH` binary (Moto G Pure)."""
 
-    def __init__(self, binary: Path, device_selector: Optional[str] = None):
+    def __init__(
+        self,
+        binary: Path,
+        device_selector: Optional[str] = None,
+        device_info: Optional[UsbDeviceInfo] = None,
+    ):
         self.binary = binary
-        self.port = device_selector or os.environ.get("VIOLET_USB_PORT") or ""
-        self.device_info = UsbDeviceInfo(
+        self.port = (
+            (device_info.port if device_info is not None else "")
+            or device_selector
+            or os.environ.get("VIOLET_USB_PORT")
+            or ""
+        )
+        self.device_info = device_info or UsbDeviceInfo(
             product="VioletOS Diagnostics",
             port=self.port or "default",
             location_id=0,
@@ -1084,7 +1275,7 @@ class MotoPackageTransport:
             raise ValueError("Cannot push an empty file over USB data-push")
         validate_data_relpath(relpath)
         env = os.environ.copy()
-        if self.port:
+        if self.port and self.port != "default":
             env["VIOLET_USB_PORT"] = self.port
         proc = subprocess.run(
             [str(self.binary), f"data-push={relpath}"],
@@ -1111,20 +1302,37 @@ class MotoPackageTransport:
 class FogonaHostTransport:
     """Uses `fogona-host [--location HEX] data-push=RELPATH` (Moto G Play 2024)."""
 
-    def __init__(self, binary: Path, device_selector: Optional[str] = None):
+    def __init__(
+        self,
+        binary: Path,
+        device_selector: Optional[str] = None,
+        device_info: Optional[UsbDeviceInfo] = None,
+    ):
         self.binary = binary
-        self.location = device_selector or os.environ.get("FOGONA_LOCATION") or ""
+        raw_loc = (
+            (device_info.location_hex if device_info is not None and device_info.location_id else "")
+            or device_selector
+            or os.environ.get("FOGONA_LOCATION")
+            or ""
+        )
+        normalized = parse_selector_to_location_hex(raw_loc) if raw_loc else None
+        self.location = normalized or raw_loc
         loc_int = 0
         if self.location:
             try:
                 loc_int = int(self.location, 0)
             except ValueError:
                 loc_int = 0
-        self.device_info = UsbDeviceInfo(
-            product="VioletOS Fogona",
-            port=self.location or "default",
-            location_id=loc_int,
-        )
+        if device_info is not None:
+            self.device_info = device_info
+        else:
+            bus, port = decode_usb_location(loc_int) if loc_int else (0, self.location or "default")
+            self.device_info = UsbDeviceInfo(
+                product="VioletOS Fogona",
+                port=port,
+                location_id=loc_int,
+                bus=bus,
+            )
 
     def push_data(
         self,
@@ -1179,18 +1387,58 @@ def open_transport(
         return MotoPackageTransport(mp, selector)
 
     if transport_kind == "fogona-host":
-        fh = find_fogona_host(fogona_host_path)
+        fh = ensure_fogona_host(fogona_host_path)
         if not fh:
             raise SyncError("fogona-host binary not found; pass --fogona-host PATH.")
         return FogonaHostTransport(fh, selector)
 
     # Auto mode: prefer direct libusb-1.0 (works for both Moto G Pure and Fogona
-    # in one persistent session). Fall back to moto-package or fogona-host.
+    # in one persistent session). Otherwise inspect attached devices (native macOS
+    # ioreg or CLI fallback) and pick the matching Fogona / G Pure host binary.
     if find_libusb_library() is not None:
         return LibUsbTransport(selector)
 
+    attached = list_usb_devices(
+        moto_package_path=moto_package_path,
+        fogona_host_path=fogona_host_path,
+    )
+    if attached:
+        matched = [d for d in attached if matches_device_selector(d, selector)]
+        if not matched:
+            lines = [
+                f"  {d.product} port={d.port} location={d.location_hex}"
+                for d in attached
+            ]
+            raise SyncError(
+                f"No connected VioletOS phone matched --device {selector!r}. Attached:\n"
+                + "\n".join(lines)
+            )
+        if len(matched) > 1:
+            lines = [
+                f"  {d.product} port={d.port} location={d.location_hex}"
+                for d in matched
+            ]
+            raise SyncError(
+                "Multiple VioletOS phones connected; pass --device <location|port>:\n"
+                + "\n".join(lines)
+            )
+        target = matched[0]
+        if target.product == "VioletOS Fogona":
+            fh = ensure_fogona_host(fogona_host_path)
+            if not fh:
+                raise SyncError(
+                    "Detected VioletOS Fogona over USB, but no fogona-host binary or libusb-1.0 was found."
+                )
+            return FogonaHostTransport(fh, target.location_hex, device_info=target)
+        mp = find_moto_package(moto_package_path)
+        if not mp:
+            raise SyncError(
+                "Detected VioletOS Diagnostics over USB, but no moto-package binary or libusb-1.0 was found."
+            )
+        return MotoPackageTransport(mp, target.port, device_info=target)
+
     wants_fogona = bool(selector and (selector.lower().startswith("0x") or "fogona" in selector.lower()))
-    fh = find_fogona_host(fogona_host_path)
+    fh = ensure_fogona_host(fogona_host_path)
     mp = find_moto_package(moto_package_path)
 
     if wants_fogona and fh is not None:
@@ -1210,9 +1458,13 @@ def list_usb_devices(
     moto_package_path: Optional[str] = None,
     fogona_host_path: Optional[str] = None,
 ) -> List[UsbDeviceInfo]:
-    """Enumerate connected VioletOS handsets via libusb (or fogona-host list fallback)."""
+    """Enumerate connected VioletOS handsets via libusb, macOS ioreg, or CLI helpers."""
     if find_libusb_library() is not None:
         return LibUsbTransport.list_devices()
+
+    ioreg_found = list_ioreg_usb_devices()
+    if ioreg_found:
+        return ioreg_found
 
     found: List[UsbDeviceInfo] = []
     fh = find_fogona_host(fogona_host_path)
@@ -1231,7 +1483,8 @@ def list_usb_devices(
                                 pass
                         elif tok.startswith("port="):
                             port = tok.split("=", 1)[1]
-                    found.append(UsbDeviceInfo(product="VioletOS Fogona", port=port, location_id=loc))
+                    bus = (loc >> 24) & 0xFF if loc else 0
+                    found.append(UsbDeviceInfo(product="VioletOS Fogona", port=port, location_id=loc, bus=bus))
         except (OSError, subprocess.SubprocessError):
             pass
 

@@ -6,6 +6,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import plistlib
 import re
 import sqlite3
 import stat
@@ -16,6 +17,7 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -563,6 +565,9 @@ class TestSubprocessTransportsAndCli(unittest.TestCase):
             mp.push_data("music/library.json", b"[1,2]")
             fh = sync.FogonaHostTransport(mock_bin, device_selector="0x04100000")
             fh.push_data("music/tracks/test.mp3", b"MP3DATA")
+            # Port syntax ("5-1") normalizes to locationID ("0x05100000") for fogona-host.
+            fh_port = sync.FogonaHostTransport(mock_bin, device_selector="5-1")
+            fh_port.push_data("music/library.json", b"[]")
 
             records = [json.loads(line) for line in log_file.read_text().splitlines()]
             self.assertEqual(records[0], {"argv": ["data-push=music/library.json"], "port": "3-1.2", "data": "[1,2]"})
@@ -570,6 +575,84 @@ class TestSubprocessTransportsAndCli(unittest.TestCase):
                 records[1],
                 {"argv": ["--location", "0x04100000", "data-push=music/tracks/test.mp3"], "port": "", "data": "MP3DATA"},
             )
+            self.assertEqual(
+                records[2],
+                {"argv": ["--location", "0x05100000", "data-push=music/library.json"], "port": "", "data": "[]"},
+            )
+
+    def test_ioreg_plist_parsing_and_auto_transport_selection(self) -> None:
+        sample_tree = [
+            {
+                "IORegistryEntryName": "Root",
+                "IORegistryEntryChildren": [
+                    {
+                        "IORegistryEntryName": "AppleT8122USBXHCI@04000000",
+                        "locationID": 0x04000000,
+                        "IORegistryEntryChildren": [
+                            {
+                                "IORegistryEntryName": "VioletOS Fogona@04100000",
+                                "USB Product Name": "VioletOS Fogona",
+                                "idVendor": 0x1209,
+                                "idProduct": 0x0001,
+                                "locationID": 0x04100000,
+                            }
+                        ],
+                    },
+                    {
+                        "IORegistryEntryName": "AppleT8122USBXHCI@05000000",
+                        "locationID": 0x05000000,
+                        "IORegistryEntryChildren": [
+                            {
+                                "IORegistryEntryName": "VioletOS Fogona@05100000",
+                                "USB Product Name": "VioletOS Fogona",
+                                "idVendor": 0x1209,
+                                "idProduct": 0x0001,
+                                "locationID": 0x05100000,
+                            },
+                            {
+                                "IORegistryEntryName": "Studio Display@20140000",
+                                "USB Product Name": "Studio Display",
+                                "idVendor": 0x05AC,
+                                "idProduct": 0x1114,
+                                "locationID": 0x20140000,
+                            },
+                        ],
+                    },
+                ],
+            }
+        ]
+        devs = sync.parse_ioreg_usb_plist(plistlib.dumps(sample_tree))
+        self.assertEqual(len(devs), 2)
+        self.assertEqual(devs[0].to_dict(), {"product": "VioletOS Fogona", "port": "4-1", "location": "0x04100000", "bus": 4})
+        self.assertEqual(devs[1].to_dict(), {"product": "VioletOS Fogona", "port": "5-1", "location": "0x05100000", "bus": 5})
+
+        self.assertEqual(sync.decode_usb_location(0x20140000), (32, "32-1.4"))
+        self.assertEqual(sync.parse_selector_to_location_hex("4-1"), "0x04100000")
+        self.assertEqual(sync.parse_selector_to_location_hex("0x05100000"), "0x05100000")
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_fh = Path(td) / "fogona-host"
+            fake_fh.write_bytes(b"#!/bin/sh\n# data-push=RELPATH\n")
+            fake_fh.chmod(fake_fh.stat().st_mode | stat.S_IXUSR)
+
+            with mock.patch.object(sync, "find_libusb_library", return_value=None), mock.patch.object(
+                sync, "list_usb_devices", return_value=devs
+            ), mock.patch.object(sync, "ensure_fogona_host", return_value=fake_fh):
+                # Multiple attached Fogonas without --device must fail with clear ambiguity error.
+                with self.assertRaises(sync.SyncError) as ctx:
+                    sync.open_transport("auto")
+                self.assertIn("0x04100000", str(ctx.exception))
+                self.assertIn("0x05100000", str(ctx.exception))
+
+                # Selecting by locationID or port picks FogonaHostTransport with exact device_info.
+                tr = sync.open_transport("auto", device_selector="0x05100000")
+                self.assertIsInstance(tr, sync.FogonaHostTransport)
+                self.assertEqual(tr.location, "0x05100000")
+                self.assertEqual(tr.device_info.port, "5-1")
+
+                tr_by_port = sync.open_transport("auto", device_selector="4-1")
+                self.assertIsInstance(tr_by_port, sync.FogonaHostTransport)
+                self.assertEqual(tr_by_port.location, "0x04100000")
 
     def test_device_location_and_selector_matching(self) -> None:
         port, loc = sync.format_usb_location(4, [1, 2])

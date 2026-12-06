@@ -791,9 +791,19 @@ final class LocomoUsbSync: ObservableObject {
         let port: String
         let location: String
 
-        var id: String { "\(product):\(port.isEmpty ? location : port)" }
-        var selector: String { !port.isEmpty ? port : location }
-        var label: String { port.isEmpty ? "\(product) (\(location))" : "\(product) (\(port))" }
+        var id: String { "\(product):\(location != "0x00000000" && !location.isEmpty ? location : port)" }
+        var selector: String {
+            if product == "VioletOS Fogona", !location.isEmpty, location != "0x00000000" {
+                return location
+            }
+            return !port.isEmpty ? port : location
+        }
+        var label: String {
+            if product == "VioletOS Fogona", !location.isEmpty, location != "0x00000000" {
+                return "\(product) (\(location))"
+            }
+            return port.isEmpty ? "\(product) (\(location))" : "\(product) (\(port))"
+        }
     }
 
     @Published private(set) var devices: [Device] = []
