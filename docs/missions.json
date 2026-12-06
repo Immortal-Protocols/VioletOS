@@ -1,9 +1,74 @@
 {
   "schema_version": "1.0.0",
   "repo": "Immortal-Protocols/VioletOS",
-  "count": 6,
-  "generated_at": "2026-12-06T08:38:03Z",
+  "count": 11,
+  "generated_at": "2026-12-06T10:16:54Z",
   "missions": [
+    {
+      "number": 192,
+      "title": "Spirograph",
+      "state": "open",
+      "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/192",
+      "updated_at": "2026-12-06T10:16:47Z",
+      "labels": [
+        "mission",
+        "mission:app",
+        "tier:small"
+      ],
+      "body": "## Summary\nBuild a live pattern maker people can tune and save.\n\n## Points\n120\n\n## The Problem\nSmall changes in a drawing rule can produce wildly different shapes.\n\n## The Mission\nYou’ll build an app that redraws a pattern as people turn its controls, so they can see which changes make a tighter spiral or a wider loop.\n\n## Acceptance Criteria\n- Smooth real-time hypotrochoid/epitrochoid rendering with selectable line weight and monochrome/accent ink modes\n- Three tactile parameter dials with GCD-computed exact closure detection so curves stop cleanly once complete\n- Saves favorite gear presets and exported bitmaps under /data/spiro/ with haptic detents on gear clicks\n- Unit tests verify parametric curve periodicity (LCM/GCD closure) and canvas bounds safety\n"
+    },
+    {
+      "number": 191,
+      "title": "Color Swatches",
+      "state": "open",
+      "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/191",
+      "updated_at": "2026-12-06T10:16:46Z",
+      "labels": [
+        "mission",
+        "mission:app",
+        "tier:small"
+      ],
+      "body": "## Summary\nBuild a swatchbook that captures, organizes, and exports palettes.\n\n## Points\n140\n\n## The Problem\nFinding a great color is easy. Finding it again is harder.\n\n## The Mission\nYou’ll build an app that lets people capture colors, group them into palettes, and export them for another project.\n\n## Acceptance Criteria\n- Interactive OKLCH and RGB/Hex sliders with real-time perceptual color swatch strips and WCAG contrast badge\n- Generates harmonic palettes (complementary, split, triadic, monochrome) with one-tap lock per swatch\n- Optional camera eyedropper using violet::camera when available, degrading cleanly when absent\n- Unit tests validate OKLCH-to-sRGB gamut clamping and WCAG 2.1 relative luminance contrast ratios\n"
+    },
+    {
+      "number": 190,
+      "title": "Flipbook",
+      "state": "open",
+      "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/190",
+      "updated_at": "2026-12-06T10:16:46Z",
+      "labels": [
+        "mission",
+        "mission:app",
+        "tier:medium"
+      ],
+      "body": "## Summary\nBuild a frame-by-frame editor that lets people draw, preview, and loop a scene.\n\n## Points\n280\n\n## The Problem\nA single drawing can’t show how a motion should feel.\n\n## The Mission\nYou’ll build an app that lets people draw a few frames and play them back, so they can see how a movement feels before they finish the drawing.\n\n## Acceptance Criteria\n- Supports up to 64 frames per flipbook with copy, insert, delete, and adjustable opacity onion-skin overlay\n- Inertial rotary frame scrubber with violet::haptic(\"tick\") detents and live 4-24 fps loop playback\n- Clean Elfenbein light and dark theme rendering with edge-swipe back to the flipbook gallery\n- Host unit tests verify frame-timing step math, undo buffer integrity, and RLE compression under /data/flipbook/\n"
+    },
+    {
+      "number": 189,
+      "title": "Text Art",
+      "state": "open",
+      "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/189",
+      "updated_at": "2026-12-06T10:16:45Z",
+      "labels": [
+        "mission",
+        "mission:app",
+        "tier:small"
+      ],
+      "body": "## Summary\nBuild a fixed-width editor for drawing and exporting with characters and color.\n\n## Points\n140\n\n## The Problem\nPictures lose their shape when all you have is a terminal.\n\n## The Mission\nYou’ll build an app that lets people draw pictures with fixed-width characters and export them with their layout intact.\n\n## Acceptance Criteria\n- Auto-connecting box-drawing tool resolves corners, tees, and intersections when dragging across the grid\n- Includes a quick glyph palette (shading blocks, arrows, circuit symbols) and full text-cursor typing mode\n- Triggers subtle violet::haptic(\"tick\") feedback on cell advance and saves/loads UTF-8 .txt files in /data/ascii/\n- Unit tests verify box-junction bitmask resolution and UTF-8 grid serialization\n"
+    },
+    {
+      "number": 188,
+      "title": "Pixel Studio",
+      "state": "open",
+      "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/188",
+      "updated_at": "2026-12-06T10:16:44Z",
+      "labels": [
+        "mission",
+        "mission:app",
+        "tier:medium"
+      ],
+      "body": "## Summary\nBuild a dot-matrix editor with exact pixel control and export.\n\n## Points\n260\n\n## The Problem\nA tiny icon falls apart if even one pixel lands wrong.\n\n## The Mission\nYou’ll build an app that lets people draw icons at several sizes in monochrome or color, preview them, and export them for use in VioletOS apps.\n\n## Acceptance Criteria\n- Supports 9x9, 16x16, and 32x32 canvases with pixel-accurate zoom, pencil, eraser, fill, and X/Y mirror tools\n- Includes a live 1:1 Faceplate dot-matrix preview pill rendered in both Elfenbein light and dark themes\n- Exports sprites as clean Rust u32 bitmask arrays and portable PNG/PPM files under /data/pixelstudio/\n- Host unit tests verify flood-fill bounds, symmetry mirroring, and bitmask export round-trips\n"
+    },
     {
       "number": 183,
       "title": "App Sandbox",
