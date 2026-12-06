@@ -61,9 +61,17 @@ def until(what, check, timeout=15.0):
     fail(what)
 def count(line):
     return everything().count(line)
+def contact(x, y):
+    return bytes([9, x >> 4, y >> 4, ((x & 15) << 4) | (y & 15), 1, 1])
 def tap(x, y):
-    os.write(1, bytes([9, x >> 4, y >> 4, ((x & 15) << 4) | (y & 15), 1, 1]))
+    os.write(1, contact(x, y))
     time.sleep(.04); os.write(1, bytes(6)); time.sleep(.5)
+def swipe_home():
+    # The Touch fixture delivers one report per guest poll. Queue the whole
+    # stroke so a host pause cannot turn the initial edge contact into a hold.
+    # The rise clears the distance threshold even if the release is slow.
+    reports = [contact(360, y) for y in range(1588, 599, -80)]
+    os.write(1, b"".join(reports) + bytes(6))
 def back():
     tap(100, 113)
 def back_to_menu(what):
@@ -99,7 +107,7 @@ settings_open("Applications")
 until("Agent Apps opens", lambda: "settings: AgentApps" in everything())
 time.sleep(1.5)
 back_to_menu("back on the menu once more")
-leave_to_home(lambda: _drag(1588, 840))
+leave_to_home(swipe_home)
 time.sleep(1)
 if "music" in HOME_ICONS:
     open_icon("music")
