@@ -153,7 +153,7 @@ test-open-apps: qemu-image
 # while `make -j$(nproc) test-unit` (used in CI) runs them concurrently.
 HOST_CARGO ?= $(or $(shell command -v cargo),$(dir $(HOST_RUSTC))cargo)
 .PHONY: test-unit test-unit-integration test-unit-host-a test-unit-host-b test-unit-storage test-unit-apps
-test-unit: test-unit-integration test-unit-host-a test-unit-host-b test-unit-storage test-unit-apps
+test-unit: test-unit-integration test-unit-storage test-unit-apps test-unit-host-a test-unit-host-b
 
 test-unit-integration:
 	@mkdir -p build/tests

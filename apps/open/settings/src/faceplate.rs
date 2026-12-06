@@ -2819,7 +2819,17 @@ mod tests {
         touch_at(&mut menu, &st, TOUCH_DOWN, 30.0, 60.0);
         menu.draw(&mut cv, &st, &old);
         std::thread::sleep(Duration::from_millis(300));
-        assert!(!menu.animating(), "held all the way down");
+        assert!(
+            !menu.animating(),
+            "held all the way down (presses={}, moving={:?}, keys={}, list={}, dialog={}, closing={}, notice={})",
+            menu.presses.moving(),
+            menu.moving.borrow().iter().filter(|(_, m)| m.moving()).map(|(k, m)| (*k, m.value, m.target)).collect::<Vec<_>>(),
+            menu.keys.moving(),
+            menu.list.moving(),
+            menu.dialog.as_ref().is_some_and(|(d, _)| d.moving()),
+            menu.closing.is_some(),
+            menu.notice.as_ref().is_some_and(Notice::moving),
+        );
         touch_at(&mut menu, &st, TOUCH_UP, 30.0, 60.0);
         assert_eq!(menu.page(), Page::Root, "back to the first page");
         menu.draw(&mut cv, &st, &old);
