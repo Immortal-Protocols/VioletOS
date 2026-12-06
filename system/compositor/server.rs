@@ -359,6 +359,13 @@ struct BandPress {
     moved: bool,
 }
 
+/// Active user-authorized app-scoped screen share grant owned by Display.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ScreenShare {
+    pid: u32,
+    one_shot: bool,
+}
+
 /// A value on a spring (response s, damping ratio), stepped by the frame.
 #[derive(Clone, Copy, Default)]
 struct Sprung {
@@ -732,6 +739,8 @@ pub struct Display {
     bt_state: u32,
     /// Panel backlight brightness (0..=100 percent), restored on screen wake.
     brightness: u8,
+    /// Ephemeral user-authorized screen share grant bound to a foreground pid.
+    screen_share: Option<ScreenShare>,
 }
 
 impl Display {
@@ -805,7 +814,24 @@ impl Display {
             front_pid: 0,
             bt_state: 0,
             brightness: 100,
+            screen_share: None,
         }
+    }
+
+    fn revoke_screen_share(&mut self, notify: bool) {
+        if self.screen_share.take().is_some() {
+            if notify {
+                self.events |= EV_SCREEN_REVOKED;
+            }
+            self.band.indicators &= !4;
+            self.band_dirty = true;
+            self.dirty = true;
+        }
+    }
+
+    fn screen_share_prompt_allowed(&self, pid: u32) -> bool {
+        let p = &self.ui.pass;
+        !p.locked && p.step.is_none() && self.focused && !self.off && self.band.app && pid != 0 && pid == self.front_pid
     }
 
     /// One request, by who sent it (the endpoint's badge).
@@ -833,6 +859,7 @@ impl Display {
             hw.set_brightness(0);
             // The screen going off locks the phone, if there is a passcode.
             self.ui.pass.lock();
+            self.revoke_screen_share(true);
             self.settle(hw, now);
             hw.scanout_commit();
             return Message::result(0);
@@ -889,6 +916,8 @@ impl Display {
                     // The Bluetooth service asks for its own pairings: a
                     // pairing prompt from the Open Runtime is a forgery.
                     false
+                } else if trusted::is_screen_share_cap(m.value) && !self.screen_share_prompt_allowed(m.arg) {
+                    false
                 } else {
                     let name = m.text();
                     let ask = if m.value == trusted::CAP_PAIR {
@@ -900,9 +929,38 @@ impl Display {
                 };
                 if ok { Message::result(0) } else { Message::error(DENIED) }
             }
+            SCREEN_SHARE => match m.value {
+                SHARE_REVOKE => {
+                    self.revoke_screen_share(false);
+                    Message::result(0)
+                }
+                SHARE_CONSUME => {
+                    let p = &self.ui.pass;
+                    let ok = self.screen_share.is_some_and(|s| {
+                        s.pid == m.arg
+                            && self.front_pid == m.arg
+                            && m.arg != 0
+                            && !p.locked
+                            && p.step.is_none()
+                            && self.focused
+                            && !self.off
+                            && self.ui.mode() == Mode::App
+                    });
+                    if ok {
+                        if self.screen_share.is_some_and(|s| s.one_shot) {
+                            self.revoke_screen_share(false);
+                        }
+                        Message::result(0)
+                    } else {
+                        Message::error(DENIED)
+                    }
+                }
+                _ => Message::error(INVALID),
+            },
             SCREEN_LOCK => {
                 let mut r = Message::result(0);
                 r.arg = self.ui.pass.lock() as u32;
+                self.revoke_screen_share(true);
                 r
             }
             SCREEN_LIP => self.lip(&m, now),
@@ -974,6 +1032,7 @@ impl Display {
             | (self.started as u32) * ST_STARTED
             | (p.busy() as u32) * ST_CHECKING
             | (self.client_multi() as u32) * ST_MULTI
+            | (self.screen_share.is_some() as u32) * ST_SCREEN_SHARE
     }
 
     /// A finger is down, as the Open Runtime may know it: only while nothing
@@ -994,6 +1053,7 @@ impl Display {
         let locked = self.started && self.ui.pass.idle(now, self.touched_ns);
         if locked {
             self.events |= EV_IDLE;
+            self.revoke_screen_share(true);
         }
         locked
     }
@@ -1178,10 +1238,11 @@ impl Display {
         let asleep = m.value & SYNC_ASLEEP != 0;
         if asleep {
             self.ui.pass.lock();
+            self.revoke_screen_share(true);
         }
         let text = m.text();
         let mut band = Band { status: u32::from_le_bytes(m.data[24..28].try_into().unwrap()), title: [0; TITLE], len: 0, app: m.value & SYNC_APP != 0, installed: m.value & SYNC_INSTALLED != 0, indicators: 0 };
-        band.indicators = (m.value & SYNC_MIC != 0) as u32 | ((m.value & SYNC_CAM != 0) as u32) << 1;
+        band.indicators = (m.value & SYNC_MIC != 0) as u32 | ((m.value & SYNC_CAM != 0) as u32) << 1 | ((self.screen_share.is_some() as u32) << 2);
         for &b in text[..TITLE].iter().take_while(|&&b| b != 0) {
             band.title[band.len] = trusted::clean(b);
             band.len += 1;
@@ -1529,6 +1590,10 @@ impl Display {
             } else if dt <= VOICE_TAP_MAX_NS && !p.moved && (p.sy as u32) < BAND_H {
                 let dx = x - p.sx;
                 let dy = y - p.sy;
+                if self.screen_share.is_some() && dx * dx + dy * dy <= VOICE_TAP_SLOP_SQ && ui::screen_share_hit(p.sx, p.sy) {
+                    self.revoke_screen_share(true);
+                    return;
+                }
                 let debounced = self.last_voice_tap_ns == 0 || now.saturating_sub(self.last_voice_tap_ns) >= VOICE_TAP_DEBOUNCE_NS;
                 if dx * dx + dy * dy <= VOICE_TAP_SLOP_SQ && debounced {
                     match ui::voice_ear_target(p.sx) {
@@ -1605,10 +1670,20 @@ impl Display {
     /// or giving its rows back), an answered prompt, and the drawing.
     fn settle<B: Board>(&mut self, hw: &mut B, now: u64) {
         if let Some((pid, allow)) = self.ui.answer.take() {
+            let cap = self.ui.answer_cap;
             if self.ui.answer_by == BLUETOOTH {
                 // The Bluetooth service's: its next SYNC hears it, the Open Runtime never.
                 self.bt_state = if allow { PROMPT_ALLOWED } else { PROMPT_REFUSED };
             } else {
+                if trusted::is_screen_share_cap(cap) {
+                    if allow && self.screen_share_prompt_allowed(pid) {
+                        self.screen_share = Some(ScreenShare { pid, one_shot: cap == trusted::CAP_SCREEN_ONCE });
+                        self.band_dirty = true;
+                        self.dirty = true;
+                    } else {
+                        self.revoke_screen_share(false);
+                    }
+                }
                 self.events |= EV_ANSWER | if allow { EV_ALLOW } else { 0 };
                 self.answered = pid;
             }
@@ -1619,6 +1694,19 @@ impl Display {
             self.ui.withdraw_by(BLUETOOTH);
             self.bt_state = PROMPT_GONE;
         }
+        // Screen-share prompts stay bound to the foreground app while unlocked and awake.
+        if let Some(p) = self.ui.prompt.filter(|p| p.by == 0 && trusted::is_screen_share_cap(p.cap)) {
+            if !self.screen_share_prompt_allowed(p.pid) {
+                self.ui.withdraw(p.pid);
+            }
+        }
+        // Screen share never survives lock, passcode entry, screen off, or focus loss.
+        if self.ui.pass.locked || self.ui.pass.step.is_some() || self.off || !self.focused {
+            self.revoke_screen_share(true);
+        } else if self.screen_share.is_some_and(|s| s.one_shot && s.pid != self.front_pid) {
+            self.revoke_screen_share(true);
+        }
+        self.band.indicators = (self.band.indicators & 3) | ((self.screen_share.is_some() as u32) << 2);
         let mode = self.ui.mode();
         if mode != self.shown {
             let from = self.shown;
@@ -2320,6 +2408,8 @@ impl Display {
         let band_row = y < j.band_rows;
         if band_row && !self.edge_on {
             ui::paint_over(pen, self.band.status, self.band.indicators, &j.voice, j.ink);
+        } else if band_row {
+            ui::screen_share_lamp(pen, self.band.indicators);
         }
         if j.hold {
             if j.was {

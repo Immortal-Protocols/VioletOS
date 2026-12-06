@@ -93,6 +93,61 @@ class VioletPhoneTest(unittest.TestCase):
     def test_offline_phone_answers_plainly(self):
         self.phone.set_connected(False)
         self.assertIsNone(self.phone.look())
+        self.assertEqual(self.phone.look_status, "offline")
+        self.assertIn("not connected", self.phone.look_error)
+
+    def test_look_preserves_consent_and_isolation_errors(self):
+        cases = [
+            ({"status": "denied", "errorCode": "consent_denied", "reason": "Screen sharing was declined on the phone."}, "denied", "declined"),
+            ({"status": "consent_required", "errorCode": "consent_timeout", "reason": "Approve the screen-sharing prompt on your phone and try again."}, "consent_required", "Approve"),
+            ({"status": "restricted", "errorCode": "sensitive_ui", "reason": "Sensitive system screens cannot be shared."}, "restricted", "Sensitive"),
+            ({"status": "restricted", "errorCode": "wrong_app", "reason": "Screen sharing is limited to the authorized app."}, "restricted", "authorized app"),
+            ({"status": "locked", "errorCode": "locked", "reason": "Unlock the phone first."}, "locked", "Unlock"),
+        ]
+        for payload, want_status, want_sub in cases:
+            phone = VioletPhone(lambda _name, _args, p=payload: p)
+            phone.set_connected(True)
+            self.assertIsNone(phone.look())
+            self.assertEqual(phone.look_status, want_status)
+            self.assertIn(want_sub, phone.look_error)
+
+    def test_one_shot_and_stop_screen_share_calls(self):
+        seen = []
+
+        def fake(_name, args):
+            seen.append((args["action"], args["args"]))
+            if args["action"] == "screenshot":
+                return {
+                    "status": "ok",
+                    "imageBase64": png((10, 20, 30)),
+                    "width": 360,
+                    "height": 800,
+                    "displayWidth": 720,
+                    "displayHeight": 1600,
+                    "packageName": "coin-flip",
+                    "screenshotId": "violet-1",
+                }
+            if args["action"] == "screen_share_stop":
+                return {"status": "ok", "sharing": False}
+            if args["action"] == "screen_share_status":
+                return {"status": "ok", "sharing": False}
+            return {"status": "unsupported"}
+
+        phone = VioletPhone(fake)
+        phone.set_connected(True)
+        img = phone.look(mode="once")
+        self.assertIsNotNone(img)
+        self.assertEqual(phone.look_error, "")
+        self.assertEqual(phone.stop_screen_share(), {"status": "ok", "sharing": False})
+        self.assertEqual(phone.screen_share_status(), {"status": "ok", "sharing": False})
+        self.assertEqual(
+            seen,
+            [
+                ("screenshot", {"mode": "once"}),
+                ("screen_share_stop", {}),
+                ("screen_share_status", {}),
+            ],
+        )
 
 
 if __name__ == "__main__":

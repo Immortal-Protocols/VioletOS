@@ -407,6 +407,9 @@ impl World {
         if self.rt.foreground != Some(i) || !self.rt.focused {
             return crate::protocol::INVALID;
         }
+        if let Some(app) = self.rt.apps[i].as_mut() {
+            app.frame_color = Some(color);
+        }
         crate::display::with(|_, b| b.surface.fill(color));
         let mut m = crate::protocol::Message::new(crate::protocol::EXECUTE, crate::protocol::SCREEN_SHOW, 0);
         m.arg = kernel::WIDTH as u32 | (kernel::HEIGHT as u32) << 16;

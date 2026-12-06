@@ -191,6 +191,8 @@ pub struct App {
     pub random: [u8; 16],
     pub entry: u32,
     pub sp: u32,
+    /// Last color this app presented into its own Surface (World::present).
+    pub frame_color: Option<u32>,
 }
 
 /// The stand-in for runtime/open/mod.rs `Runtime`.

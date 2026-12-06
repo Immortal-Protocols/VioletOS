@@ -3133,3 +3133,68 @@ fn round4_timings_on_this_mac() {
     }
     eprintln!("the pour with the beam: {passes} passes in 0.5 s, {:.1} us a pass, the most {most:.1}", t.elapsed().as_secs_f64() * 1e6 / passes as f64);
 }
+
+#[test]
+fn display_enforces_screen_share_consent_indicator_and_revocation() {
+    fn sync_pid(d: &mut Display, p: &mut Phone, flags: u32, title: &str, pid: u32) -> Message {
+        let mut m = Message::new(EXECUTE, SCREEN_SYNC, flags);
+        m.put_text(title.as_bytes());
+        m.tail[..4].copy_from_slice(&pid.to_le_bytes());
+        d.call(p, OPEN, m)
+    }
+
+    let (mut d, mut p) = phone(None);
+    sync_pid(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "MYAPP", 42);
+
+    // Without a real user ALLOW tap, Display refuses SHARE_CONSUME.
+    assert_eq!(d.call(&mut p, OPEN, Message::new(EXECUTE, SCREEN_SHARE, SHARE_CONSUME).with_arg(42)).op, DENIED);
+    // Asking for a non-foreground pid is also refused by Display.
+    let mut bad = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_SCREEN_APP).with_arg(99);
+    bad.put_text(b"OTHER");
+    assert_eq!(d.call(&mut p, OPEN, bad).op, DENIED);
+
+    // Ask for the foreground app (pid 42) and approve on Display's trusted prompt.
+    let mut ask = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_SCREEN_APP).with_arg(42);
+    ask.put_text(b"MYAPP");
+    assert_eq!(d.call(&mut p, OPEN, ask).op, OK);
+    let [x, y, w, h] = trusted::prompt_rect(trusted::ALLOW);
+    p.now += 2_000_000_000;
+    tap(&mut d, &mut p, (x + w / 2) as i32, (y + h / 2) as i32);
+    let r = sync_pid(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "MYAPP", 42);
+    assert_ne!(r.value & ST_SCREEN_SHARE, 0);
+    assert_ne!(r.arg & EV_ALLOW, 0);
+
+    // Trusted SCR indicator is drawn by Display in the top band.
+    let has_scr = (ui::SCREEN_SHARE_X0..ui::SCREEN_SHARE_X1).any(|bx| (20..44).any(|by| p.pixel(bx, by) == ui::SCREEN_SHARE_PILL));
+    assert!(has_scr, "Display must draw the SCR pill while screen share is active");
+
+    // Authorized pid succeeds; a different foreground pid is refused by Display.
+    assert_eq!(d.call(&mut p, OPEN, Message::new(EXECUTE, SCREEN_SHARE, SHARE_CONSUME).with_arg(42)).op, OK);
+    assert_eq!(d.call(&mut p, OPEN, Message::new(EXECUTE, SCREEN_SHARE, SHARE_CONSUME).with_arg(77)).op, DENIED);
+    sync_pid(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "OTHER", 77);
+    assert_eq!(d.call(&mut p, OPEN, Message::new(EXECUTE, SCREEN_SHARE, SHARE_CONSUME).with_arg(42)).op, DENIED);
+    assert_eq!(d.call(&mut p, OPEN, Message::new(EXECUTE, SCREEN_SHARE, SHARE_CONSUME).with_arg(77)).op, DENIED);
+
+    // Tapping the SCR pill in Display's trusted band revokes immediately.
+    sync_pid(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "MYAPP", 42);
+    let tap_x = ((ui::SCREEN_SHARE_X0 + ui::SCREEN_SHARE_X1) / 2) as i32;
+    p.now += 500_000_000;
+    tap(&mut d, &mut p, tap_x, (BAND_H / 2) as i32);
+    let r = sync_pid(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "MYAPP", 42);
+    assert_eq!(r.value & ST_SCREEN_SHARE, 0);
+    assert_ne!(r.arg & EV_SCREEN_REVOKED, 0);
+    assert_eq!(d.call(&mut p, OPEN, Message::new(EXECUTE, SCREEN_SHARE, SHARE_CONSUME).with_arg(42)).op, DENIED);
+
+    // One-shot mode allows exactly one consume and then clears itself in Display.
+    let mut once = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_SCREEN_ONCE).with_arg(42);
+    once.put_text(b"MYAPP");
+    assert_eq!(d.call(&mut p, OPEN, once).op, OK);
+    p.now += 2_000_000_000;
+    tap(&mut d, &mut p, (x + w / 2) as i32, (y + h / 2) as i32);
+    let r = sync_pid(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "MYAPP", 42);
+    assert_ne!(r.value & ST_SCREEN_SHARE, 0);
+    assert_eq!(d.call(&mut p, OPEN, Message::new(EXECUTE, SCREEN_SHARE, SHARE_CONSUME).with_arg(42)).op, OK);
+    let r = sync_pid(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "MYAPP", 42);
+    assert_eq!(r.value & ST_SCREEN_SHARE, 0);
+    assert_eq!(d.call(&mut p, OPEN, Message::new(EXECUTE, SCREEN_SHARE, SHARE_CONSUME).with_arg(42)).op, DENIED);
+}

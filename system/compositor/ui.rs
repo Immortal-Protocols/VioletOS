@@ -20,7 +20,7 @@ mod status_band;
 pub use status_band::droplet::{self, Droplet};
 pub use status_band::edge::{self, Edge};
 pub use status_band::paint_droplet;
-pub use status_band::{band_ink, dots_box, droplet_row, paint_edge, paint_over, reach_columns, regrow, LIGHT_INK};
+pub use status_band::{band_ink, dots_box, droplet_row, paint_edge, paint_over, reach_columns, regrow, screen_share_lamp, LIGHT_INK, SCREEN_SHARE_PILL, SCREEN_SHARE_X0, SCREEN_SHARE_X1};
 pub use status_band::{IslandView, ISLE_WORD, PHASE_SPEAKING, PHASE_THINKING};
 pub const BAND_BG: u32 = status_band::colors::CHASSIS;
 pub const HOME_BAND_BG: u32 = BAND_BG;
@@ -54,6 +54,11 @@ pub struct VoiceRender {
 impl VoiceRender {
     /// No voice.
     pub const ZERO: VoiceRender = VoiceRender { out_history: [0; 12], in_history: [0; 12], active: false, muted: false, out_env: 0.0, in_env: 0.0, clock_s: 0.0, flash_ear: 0, flash_env: 0.0 };
+}
+
+/// Whether a touch in the trusted band hits the active screen-share indicator (tap to revoke).
+pub fn screen_share_hit(x: i32, y: i32) -> bool {
+    y >= 0 && (y as u32) < BAND_H && x >= (SCREEN_SHARE_X0 as i32 - 6) && x <= (SCREEN_SHARE_X1 as i32 + 6)
 }
 
 /// Which voice ear `x` falls in (1: left/agent, 2: right/mic, 0: center camera gap).
@@ -427,7 +432,7 @@ impl<'a, B: Hardware> Pen<'a, B> {
     }
 }
 
-/// MIC and CAM in the band while an app holds them.
+/// MIC, CAM, and SCR in the band while active.
 fn lamps<B: Hardware>(p: &mut Pen<B>, indicators: u32, mic_x: u32, cam_x: u32) {
     if indicators & 1 != 0 {
         p.text(mic_x, 44, b"MIC", 3, OK_GREEN);
@@ -435,10 +440,13 @@ fn lamps<B: Hardware>(p: &mut Pen<B>, indicators: u32, mic_x: u32, cam_x: u32) {
     if indicators & 2 != 0 {
         p.text(cam_x, 44, b"CAM", 3, ALERT);
     }
+    if indicators & 4 != 0 {
+        p.text(cam_x + 72, 44, b"SCR", 3, AMBER);
+    }
 }
 
 /// The band while system UI is up: the accent colour no app can put there
-/// (no app's pixels reach these rows at all), and still MIC and CAM.
+/// (no app's pixels reach these rows at all), and still MIC, CAM and SCR.
 pub fn band_system<B: Hardware>(p: &mut Pen<B>, mode: Mode, indicators: u32) {
     p.rect(0, 0, W, BAND_H, ACCENT);
     p.text(16, 44, b"VIOLET SYSTEM", 3, BG);
@@ -449,7 +457,8 @@ pub fn band_system<B: Hardware>(p: &mut Pen<B>, mode: Mode, indicators: u32) {
     };
     p.text(W - 16 - what.len() as u32 * 18, 44, what, 3, BG);
     if indicators != 0 {
-        p.rect(282, 40, 144, 28, BG);
+        let w = if indicators & 4 != 0 { 216 } else { 144 };
+        p.rect(282, 40, w, 28, BG);
     }
     lamps(p, indicators, 290, 362);
 }
@@ -459,7 +468,10 @@ pub fn band_system<B: Hardware>(p: &mut Pen<B>, mode: Mode, indicators: u32) {
 pub fn band_over_app<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32, voice: &VoiceRender, island: &IslandView, edge: Option<&Edge>, ink: u32) {
     match edge {
         // the agent's strip: its two sides as dots along the edge and the island between them
-        Some(e) => status_band::paint_edge(p, e, ink),
+        Some(e) => {
+            status_band::paint_edge(p, e, ink);
+            status_band::screen_share_lamp(p, indicators);
+        }
         None => status_band::paint_over(p, status, indicators, voice, ink),
     }
     status_band::island(p, island);
@@ -562,7 +574,8 @@ pub fn prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask, clear: bool) {
     if ask.installed || ask.len == 0 {
         p.centered(y + 170, b"INSTALLED BY VIOLET AGENT", 2, AMBER);
     }
-    p.centered(y + 220, b"WANTS TO", 3, INK);
+    let lead: &[u8] = if trusted::is_screen_share_cap(ask.cap) { b"AGENT REQUESTS TO" } else { b"WANTS TO" };
+    p.centered(y + 220, lead, 3, INK);
     p.centered(y + 260, trusted::cap_words(ask.cap).unwrap_or("").as_bytes(), 3, INK);
     for (b, label, bg, ink) in [(trusted::DENY, &b"DENY"[..], BG, INK), (trusted::ALLOW, &b"ALLOW"[..], ACCENT, BG)] {
         let [x, by, w, bh] = trusted::prompt_rect(b);

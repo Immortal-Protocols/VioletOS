@@ -158,6 +158,9 @@ impl Runtime {
         if crate::kernel::ipc::served(sys::SLOT_RUNTIME) {
             super::powerctl::app_gone(pid);
         }
+        if trusted_ui::screen_share_app_gone(pid) {
+            let _ = self.fs.unlink("/tmp/.agent-screen", false);
+        }
         for s in 0..super::slots::SLOTS {
             if self.slots.owner(s) == Some(pid) {
                 self.slots.free(s);
@@ -668,6 +671,80 @@ impl Runtime {
                 }
                 _ => String::from("error\n"),
             },
+            "front" => {
+                let image_agent = self.apps[i].as_ref().is_some_and(|a| {
+                    !a.new_hash && !self.fs.from_layer(&a.path) && a.path == super::INSTALLER
+                });
+                if !image_agent {
+                    return String::from("error only the agent may query the foreground app\n");
+                }
+                if !self.focused || trusted_ui::locked() || trusted_ui::covers() || trusted_ui::with(|s| s.asleep) {
+                    return String::from("error unavailable\n");
+                }
+                let front = self.foreground.and_then(|f| self.apps[f].as_ref()).map_or("apps", |a| a.name.as_str());
+                alloc::format!("ok {}\n", front)
+            }
+            "screen-share" => match words.next() {
+                Some("stop") => {
+                    trusted_ui::screen_share_revoke();
+                    let _ = self.fs.unlink("/tmp/.agent-screen", false);
+                    String::from("ok\n")
+                }
+                Some("status") => match trusted_ui::screen_share_active() {
+                    Some((_, owner, one_shot)) => alloc::format!("active {} {}\n", owner, if one_shot { "once" } else { "app" }),
+                    None => String::from("off\n"),
+                },
+                _ => String::from("error usage: screen-share stop|status\n"),
+            },
+            "screenshot" => {
+                let image_agent = self.apps[i].as_ref().is_some_and(|a| {
+                    !a.new_hash && !self.fs.from_layer(&a.path) && a.path == super::INSTALLER
+                });
+                if !image_agent {
+                    return String::from("error only the agent sees and touches the screen\n");
+                }
+                let _ = self.fs.unlink("/tmp/.agent-screen", false);
+                if !self.focused || trusted_ui::locked() || trusted_ui::covers() || trusted_ui::with(|s| s.asleep) {
+                    return String::from("error the open apps are not on screen\n");
+                }
+                let one_shot = match words.next() {
+                    None | Some("app") => false,
+                    Some("once") => true,
+                    _ => return String::from("error usage: screenshot [app|once]\n"),
+                };
+                let Some(fg) = self.foreground else {
+                    return String::from("error no_foreground_app\n");
+                };
+                let Some((fg_pid, fg_owner, fg_name, frame_color)) = self.apps[fg].as_ref().map(|a| (a.pid, a.owner.clone(), a.name.clone(), a.frame_color)) else {
+                    return String::from("error no_foreground_app\n");
+                };
+                let fg_image = self.profile(fg).origin == super::policy::Origin::Image;
+                let fg_priv = fg_image
+                    && (self.holds(fg, Cap::System)
+                        || self.holds(fg, Cap::WifiAdmin)
+                        || self.holds(fg, Cap::Hci)
+                        || self.holds(fg, Cap::Biometrics));
+                if !super::sysui::screen_share_target_allowed(&fg_owner, fg_image, fg_priv) {
+                    return String::from("error sensitive_ui\n");
+                }
+                match trusted_ui::screen_share_consume(fg_pid, &fg_owner) {
+                    Ok(_) => {}
+                    Err("wrong_app") => return String::from("error wrong_app\n"),
+                    Err("revoked") => return String::from("error revoked\n"),
+                    Err(_) => {
+                        let reason = self.request_screen_share(fg, one_shot);
+                        return alloc::format!("error {}\n", reason);
+                    }
+                }
+                let Some(p) = frame_color else {
+                    return String::from("error no_frame\n");
+                };
+                let rgb = [(p >> 16) as u8, (p >> 8) as u8, p as u8].repeat(360 * 800);
+                if let Some(f) = self.fs.writable("/tmp/.agent-screen", true, true, 0) {
+                    *f = rgb;
+                }
+                alloc::format!("ok 360 800 720 1600 {}\n", fg_name)
+            }
             "passcode" | "lock" | "consent" | "notify" | "notifications" => self.ui_sys(i, verb, line),
             // device.rs: "shield-agent" is off unless the Mac link is on;
             // guard.rs `shield_link_sys` (the Sentinel's link is not here).

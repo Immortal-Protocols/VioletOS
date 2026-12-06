@@ -1140,6 +1140,10 @@ impl Runtime {
         self.proc_ended(&app);
         // Its wake lock, if it held one, ends with it.
         powerctl::app_gone(app.pid);
+        // Any screen share or prompt bound to this process ends with it.
+        if trusted_ui::screen_share_app_gone(app.pid) {
+            let _ = self.fs.unlink("/tmp/.agent-screen", false);
+        }
         // The resolver forgets the names it resolved (names.rs).
         self.net.forget(app.pid);
         for t in &app.threads {

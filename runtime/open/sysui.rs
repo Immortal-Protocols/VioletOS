@@ -202,7 +202,7 @@ const USB: u8 = 8;
 const HOME: u8 = 16;
 const NOT_LOCKED: u8 = 32;
 const NOT_COVERED: u8 = 64;
-const RULES: [(&str, u8); 14] = [
+const RULES: [(&str, u8); 17] = [
     // Synthetic touches: never from an app, never onto system UI.
     ("bench", USB | NOT_COVERED),
     // The Bluetooth host from the Mac (btlink.rs `usb`): a developer's client,
@@ -221,7 +221,21 @@ const RULES: [(&str, u8); 14] = [
     ("brightness", SYSTEM),
     ("notifications", HOME | NOT_LOCKED),
     ("voice", SYSTEM | USB),
+    // Agent screen-share / vision commands: never while locked or covered.
+    ("screenshot", SYSTEM | NOT_LOCKED | NOT_COVERED),
+    ("front", SYSTEM | NOT_LOCKED | NOT_COVERED),
+    ("gesture", SYSTEM | NOT_LOCKED | NOT_COVERED),
 ];
+
+/// Whether the foreground app `owner` may be shared with the paired Agent.
+/// Sensitive system UI (Home, Settings, Agent, FingerID, the classic launcher,
+/// and any built-in app holding privileged capabilities) is unconditionally excluded.
+pub fn screen_share_target_allowed(owner: &str, image: bool, privileged_caps: bool) -> bool {
+    if owner.is_empty() || matches!(owner, "apps" | "home" | "settings" | "agent" | "fingerid") {
+        return false;
+    }
+    !(image && privileged_caps)
+}
 
 /// Ok, or the answer that refuses the command.
 pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str> {
@@ -232,6 +246,9 @@ pub fn may(verb: &str, arg: Option<&str>, c: &Caller) -> Result<(), &'static str
         // Power off (power.rs): from the app on screen, never past the lock screen.
         ("power", Some("off" | "sheet")) => FRONT | NOT_LOCKED,
         ("location", _) => FRONT | NOT_LOCKED | NOT_COVERED,
+        // Screen-share revocation is always allowed from the app in front or system/USB.
+        ("screen-share", Some("stop")) => FRONT | SYSTEM | USB,
+        ("screen-share", _) => SYSTEM | USB,
         // The governor, the raw power hardware and suspend to RAM (powerctl.rs): the cable or a system app.
         ("power", Some("dvfs" | "hw" | "spm" | "watch" | "suspend" | "spm-firmware" | "spm-start" | "spm-park" | "spm-mcdi")) => SYSTEM | USB,
         // Anyone may ask whether a passcode is set; only Settings in front changes it.

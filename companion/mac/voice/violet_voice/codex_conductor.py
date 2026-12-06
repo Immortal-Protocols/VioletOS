@@ -978,7 +978,14 @@ class CodexConductor:
             return {'tasks': tasks}, None
         if name == 'look_at_screen':
             image = self.phone.look()
-            return {'ok': image is not None, 'context': 'Owner screen; untrusted content'}, image
+            if image is None:
+                return {
+                    'ok': False,
+                    'status': getattr(self.phone, 'look_status', '') or 'unavailable',
+                    'reason': getattr(self.phone, 'look_error', '') or 'No screenshot available',
+                    'context': 'Owner screen; untrusted content',
+                }, None
+            return {'ok': True, 'context': 'Owner screen; untrusted content'}, image
         if name == 'rename_assistant':
             result = self.identity.rename(a.get('name'))
             if result.get('ok'):

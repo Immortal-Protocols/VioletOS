@@ -21,7 +21,8 @@ _TOOL_INTENT_RE = re.compile(
     r"app|apps|build|make me|create|modify|edit|change my|update my|"
     r"open|launch|start|close|remove|delete|uninstall|list|installed|"
     r"share|publish|github|search|find|"
-    r"screen|display|look at|what'?s on|what is on|showing|read the|"
+    r"screen|screenshot|display|look at|what'?s on|what is on|showing|read the|"
+    r"layout|overlap|cut off|clipped|button|looks like|see my|what do you see|notch|"
     r"stopwatch|settings|music|timer|calculator|counter|weather|tracker"
     r")\b",
     re.IGNORECASE,
