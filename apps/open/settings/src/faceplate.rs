@@ -2719,6 +2719,7 @@ mod tests {
     fn switches_commit_a_new_choice_ticks_and_a_dialog_warns() {
         use violet::device::TOUCH_DOWN;
         use violet::faceplate::feel;
+        let _held = look::hold_worn();
         look::wear(Settings::default());
         let st = Status::default();
         let mut menu = Menu::new();
@@ -2755,6 +2756,7 @@ mod tests {
         use std::time::Duration;
         use violet::device::{TOUCH_DOWN, TOUCH_MOVE};
         use violet::faceplate::tokens::press::TRAVEL;
+        let _held = look::hold_worn();
         look::wear(Settings::default());
         let st = Status::default();
         let old = Fonts::faceplate();
@@ -2806,6 +2808,7 @@ mod tests {
     fn a_back_key_let_go_as_its_page_goes_is_at_rest_when_the_page_comes_again() {
         use std::time::Duration;
         use violet::device::{TOUCH_DOWN, TOUCH_UP};
+        let _held = look::hold_worn();
         look::wear(Settings::default());
         let st = Status::default();
         let old = Fonts::faceplate();
