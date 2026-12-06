@@ -11,8 +11,11 @@ members = ["lib/violet", "lib/atlas", "open/compass", "open/maps", "open/agent",
 violet = { path = "lib/violet" }
 
 [profile.release]
-opt-level = 3
+opt-level = "z"
 strip = true
 lto = true
 codegen-units = 1
 panic = "abort"
+
+[profile.release.package.violet]
+opt-level = 3
