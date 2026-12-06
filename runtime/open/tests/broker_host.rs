@@ -38,7 +38,7 @@ mod lanes {
     use crate::harness::{record, Sent};
     use crate::protocol::{Message, EMPTY};
     pub fn cancel_auto_join() {}
-    pub fn publish_presenter(_app: u32) {}
+    pub fn publish_presenter(_token: u64) {}
     pub fn queue(lane: u32, _index: u32, owner: u32, m: Message) -> bool {
         record(Sent::Lane { lane, owner, op: m.op, key: m.key });
         true

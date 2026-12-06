@@ -36,6 +36,7 @@ impl kani::Arbitrary for Cell {
             op: kani::any(),
             key: kani::any(),
             value: kani::any(),
+            presentation: kani::any(),
             tag: kani::any(),
         }
     }
@@ -77,6 +78,7 @@ fn any_runtime_for(who: u32, include_presents: bool) -> Runtime {
         locked: kani::any(),
         slept: kani::any(),
         contact_fresh: kani::any(),
+        presentation: kani::any(),
         sampled_ticket: kani::any(),
         ready: kani::any(),
         startup: Startup {
@@ -92,7 +94,7 @@ fn any_runtime_for(who: u32, include_presents: bool) -> Runtime {
 /// Cells with arbitrary contents wherever `who` may reach; free elsewhere.
 fn any_world_for(who: u32, include_presents: bool) -> World {
     let mut w = World::empty();
-    w.presenter = kani::any();
+    w.presentation = kani::any();
     for lane in TOUCH_LANE..=PACKAGE_LANE {
         for index in reachable_cells(who) {
             if index < 32 {
@@ -205,7 +207,7 @@ fn non_apps_are_refused() {
     let mut rt = Runtime::start(0, &mut w);
     w.begin(who, &rt);
     rt.serve(who, m, &mut w);
-    assert!(w.replies == 1);
+    assert!(w.replies == 1 && w.reply_op == DENIED, "unadmitted request was not denied");
     assert!(invariant(&rt, &w));
     assert!(others_untouched(&rt, 15, false));
 }
@@ -244,7 +246,7 @@ requests! {
 fn worker_step_keeps_policy() {
     let rt = any_runtime_for(SYSTEM, false);
     let mut w = World::empty();
-    w.presenter = kani::any();
+    w.presentation = kani::any();
     let lane: u32 = kani::any();
     let index: u32 = kani::any();
     kani::assume((TOUCH_LANE..=PACKAGE_LANE).contains(&lane) && index < 32);
@@ -289,12 +291,13 @@ fn storage_regions_are_private() {
     }
 }
 
-/// The display worker copies only the presenting client's own surface.
+/// The worker accepts only the current presenter's surface and generation.
 #[kani::proof]
 fn display_shows_only_the_presenter() {
-    let (owner, presenter): (u32, u32) = (kani::any(), kani::any());
+    let (owner, presentation): (u32, u64) = (kani::any(), kani::any());
     let m: Message = kani::any();
-    if present_allowed(owner, &m, presenter) {
-        assert!(is_client(owner) && owner == presenter && m.value == owner);
+    if present_allowed(owner, &m, presentation) {
+        assert!(is_client(owner) && u64::from(owner) == presentation & 0xf && m.value == owner);
+        assert!(u64::from_le_bytes(m.tail) == presentation);
     }
 }

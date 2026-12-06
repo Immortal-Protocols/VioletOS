@@ -14,13 +14,14 @@ pub struct Cell {
     pub op: u32,
     pub key: u32,
     pub value: u32,
+    pub presentation: u64,
     pub tag: Origin,
 }
 
 pub struct World {
     pub cells: [[Cell; 32]; 6],
     /// Last value Runtime published to the display worker.
-    pub presenter: u32,
+    pub presentation: u64,
     /// The request being handled and the Runtime state it arrived in.
     pub who: u32,
     pub focus: u32,
@@ -28,6 +29,7 @@ pub struct World {
     pub locked: bool,
     pub inventory: u32,
     pub replies: u32,
+    pub reply_op: u32,
     /// Test builds: the contents of the next worker, Audio, or supervisor reply.
     pub next: Message,
     pub lifecycle_ok: bool,
@@ -39,13 +41,14 @@ impl World {
     pub fn empty() -> Self {
         Self {
             cells: [[Cell::default(); 32]; 6],
-            presenter: 0,
+            presentation: 0,
             who: 0,
             focus: LAUNCHER,
             asleep: false,
             locked: false,
             inventory: 0,
             replies: 0,
+            reply_op: 0,
             next: Message::default(),
             lifecycle_ok: true,
             auto_join_cancelled: 0,
@@ -63,6 +66,7 @@ impl World {
         self.locked = rt.locked;
         self.inventory = rt.inventory;
         self.replies = 0;
+        self.reply_op = 0;
     }
     fn result(&self) -> Message {
         #[cfg(kani)]
@@ -75,7 +79,7 @@ impl World {
     /// read at this moment, so it belongs to whichever built-in app is in front now.
     /// Returns true if the display worker would copy pixels.
     pub fn complete(&mut self, lane: u32, index: u32, rt: &Runtime) -> bool {
-        let presenter = self.presenter;
+        let presentation = self.presentation;
         let c = self.cell(lane, index);
         if c.state != 1 {
             return false;
@@ -88,11 +92,12 @@ impl World {
             return false;
         }
         let mut m = Message::new(c.op, c.key, c.value);
-        m.arg = 0;
-        let shown = present_allowed(c.owner, &m, presenter);
+        m.tail = c.presentation.to_le_bytes();
+        let shown = present_allowed(c.owner, &m, presentation);
         if shown {
             assert!(c.owner == rt.presenter(), "pixels from a client not in front");
             assert!(c.value == c.owner, "a client presented another client's surface");
+            assert!(c.presentation == rt.presentation, "a stale presentation reached Display");
             assert!(!rt.locked || c.owner == OPEN_APPS, "built-in app presented behind lock screen");
         }
         shown
@@ -144,7 +149,8 @@ impl World {
                     && (!self.locked || who == OPEN_APPS)
                     && m.op == EXECUTE
                     && m.key == PRESENT
-                    && m.value == who,
+                    && m.value == who
+                    && u64::from_le_bytes(m.tail) == self.presentation,
                 "present by a background, asleep, or locked-out client, or of another surface"
             ),
             STORAGE_LANE => {
@@ -274,7 +280,8 @@ impl Io for World {
         } else {
             Origin::System
         };
-        *c = Cell { state: 1, owner, op: m.op, key: m.key, value: m.value, tag };
+        let presentation = if lane == DISPLAY_LANE { u64::from_le_bytes(m.tail) } else { 0 };
+        *c = Cell { state: 1, owner, op: m.op, key: m.key, value: m.value, presentation, tag };
         true
     }
     fn take(&mut self, lane: u32, index: u32) -> Option<Out> {
@@ -324,12 +331,13 @@ impl Io for World {
     }
     fn heartbeat(&mut self, _: u32, _: u32) {}
     fn publish_status(&mut self, _: &Message) {}
-    fn publish_presenter(&mut self, app: u32) {
-        self.presenter = app;
+    fn publish_presenter(&mut self, token: u64) {
+        self.presentation = token;
     }
     fn reply(&mut self, out: Out) {
         assert!(self.replies == 0, "second reply to one request");
         self.replies += 1;
+        self.reply_op = out.m.op;
         match out.origin {
             Origin::Runtime => {}
             Origin::App(app) => assert!(app == self.who, "reply carries another client's service data"),
@@ -403,7 +411,8 @@ pub fn cell_ok(rt: &Runtime, lane: u32, index: u32, c: &Cell) -> bool {
 /// The parts of the invariant that are not about one cell or one client.
 pub fn state_ok(rt: &Runtime, w: &World) -> bool {
     is_client(rt.focus)
-        && w.presenter == rt.presenter()
+        && w.presentation == rt.presentation
+        && rt.presentation & PRESENTATION_STATE_MASK == rt.presentation_state()
         && !(rt.locked && !rt.asleep && rt.focus != OPEN_APPS)
         && !(rt.slept && !rt.locked)
         && !(rt.locked && rt.inventory & (1 << OPEN_COMPONENT) == 0)

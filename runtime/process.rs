@@ -108,8 +108,8 @@ impl Io for Kernel {
             boot_status.write_volatile(1);
         }
     }
-    fn publish_presenter(&mut self, app: u32) {
-        crate::lanes::publish_presenter(app);
+    fn publish_presenter(&mut self, token: u64) {
+        crate::lanes::publish_presenter(token);
     }
     fn reply(&mut self, out: Out) {
         out.m.reply();
@@ -167,6 +167,7 @@ mod tests {
             locked: false,
             slept: false,
             contact_fresh: false,
+            presentation: u64::from(focus),
             sampled_ticket: 0,
             ready: Message::result(0),
             startup: Startup::default(),

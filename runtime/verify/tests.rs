@@ -72,6 +72,25 @@ fn present_queued_before_a_focus_change_is_dropped() {
 }
 
 #[test]
+fn present_queued_in_a_previous_focus_interval_is_dropped() {
+    let (mut rt, mut w) = start();
+    send(&mut rt, &mut w, LAUNCHER, EXECUTE, PRESENT, 400);
+    let queued = w.cell(DISPLAY_LANE, LAUNCHER);
+    assert_eq!(queued.state, 1);
+    assert_eq!(queued.presentation, rt.presentation);
+
+    send(&mut rt, &mut w, LAUNCHER, EXECUTE, OPEN, WATCH);
+    send(&mut rt, &mut w, WATCH, EXECUTE, OPEN, LAUNCHER);
+    assert_eq!(rt.presenter(), LAUNCHER);
+    assert!(!w.complete(DISPLAY_LANE, LAUNCHER, &rt), "old focus interval presented");
+
+    let ticket = rt.clients[LAUNCHER as usize].jobs[job_slot(PRESENT)].ticket;
+    send(&mut rt, &mut w, LAUNCHER, POLL, 0, ticket);
+    send(&mut rt, &mut w, LAUNCHER, EXECUTE, PRESENT, 400);
+    assert!(w.complete(DISPLAY_LANE, LAUNCHER, &rt), "current focus interval did not present");
+}
+
+#[test]
 fn radio_reply_returns_only_to_its_requester() {
     let (mut rt, mut w) = start();
     send(&mut rt, &mut w, OPEN_APPS, GET, PROFILE, 0);
@@ -99,6 +118,7 @@ fn non_admitted_callers_are_denied() {
     let (mut rt, mut w) = start();
     for who in [0, 4, 8, 15, 31, u32::MAX] {
         send(&mut rt, &mut w, who, GET, FILE_READ, 0);
+        assert_eq!(w.reply_op, DENIED);
     }
     // File bridge is admitted only for APPSTORE / POLL / FORGET.
     send(&mut rt, &mut w, FILES_BRIDGE, GET, FILE_READ, 0);
@@ -120,7 +140,7 @@ fn lock_screen_drops_stale_builtin_present_and_keeps_open_apps_in_front() {
     let t1 = rt.clients[OPEN_APPS as usize].jobs[job_slot(FOCUS)].ticket;
     send(&mut rt, &mut w, OPEN_APPS, POLL, 0, t1);
     assert_eq!(rt.focus, OPEN_APPS);
-    assert_eq!(w.presenter, OPEN_APPS);
+    assert_eq!(rt.presenter(), OPEN_APPS);
     assert!(!w.complete(DISPLAY_LANE, WATCH, &rt), "locked-out app presented");
     // Open Runtime polls focus again and collects WATCH's finished cell safely.
     send(&mut rt, &mut w, OPEN_APPS, GET, FOCUS, gate::LOCKED);

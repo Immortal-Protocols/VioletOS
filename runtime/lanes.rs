@@ -5,7 +5,7 @@ use crate::router::{present_allowed, storage_route, StorageRoute};
 use core::{
     cell::UnsafeCell,
     sync::atomic::{
-        AtomicU32,
+        AtomicU32, AtomicU64,
         Ordering::{Acquire, Release, AcqRel},
     },
 };
@@ -65,13 +65,12 @@ extern "C" {
     fn touch_event(x: &mut u32, y: &mut u32, down: &mut bool) -> bool;
     fn app_checkpoint(region: u32, save: bool, value: &mut u32) -> bool;
 }
-/// Word in the display lane's page naming the client that may present (0: none).
-/// Runtime writes it on every focus or sleep change; the display worker reads it.
-fn presenter_word() -> &'static AtomicU32 {
-    unsafe { &*((BASE + 4096 + 1021 * 4) as *const AtomicU32) }
+/// The last eight bytes of the display lane, past the worker mark at 4080.
+fn presenter_word() -> &'static AtomicU64 {
+    unsafe { &*((BASE + 4096 + 4088) as *const AtomicU64) }
 }
-pub fn publish_presenter(app: u32) {
-    presenter_word().store(app, Release);
+pub fn publish_presenter(token: u64) {
+    presenter_word().store(token, Release);
 }
 pub fn queue(lane: u32, index: u32, owner: u32, m: Message) -> bool {
     let c = cell(lane, index);
@@ -154,7 +153,10 @@ fn execute(lane: u32, owner: u32, mut m: Message) -> Message {
             StorageRoute::Reject => Message::error(DENIED),
         },
         // A present queued just before a focus or sleep change is dropped here.
-        5 if present_allowed(owner, &m, presenter_word().load(Acquire)) => m.call(4),
+        5 if present_allowed(owner, &m, presenter_word().load(Acquire)) => {
+            m.tail = [0; 8]; // The token is private to this lane.
+            m.call(4)
+        }
         5 => Message::error(DENIED),
         7 => {
             if matches!(m.key, RADIO | PROFILE | RELAY) && m.op == EXECUTE { m.arg = 0; }

@@ -32,6 +32,11 @@ pub const RADIO_LANE: u32 = 7;
 pub const POWER_LANE: u32 = 8;
 pub const PACKAGE_LANE: u32 = 9;
 
+const PRESENTER_MASK: u64 = 0xf;
+pub const PRESENTATION_STATE_MASK: u64 = 0x1f;
+const PRESENTATION_EXHAUSTED: u64 = u64::MAX & !PRESENTATION_STATE_MASK;
+const _: () = assert!(APP_LAST as u64 <= PRESENTER_MASK);
+
 /// Request cell layout within each lane:
 /// - `1..=14`: client jobs (built-in apps, `OPEN_APPS = 9`, `FILES_BRIDGE = 3` on Storage)
 /// - `16`: `CONTACT_CELL` on Touch lane; `PROFILE_SAMPLE_CELL` on Radio lane (`OPEN_APPS`)
@@ -126,8 +131,8 @@ pub trait Io {
     fn supervisor_status(&mut self) -> Message;
     fn heartbeat(&mut self, who: u32, focus: u32);
     fn publish_status(&mut self, status: &Message);
-    /// Tell the display worker which client may currently present (0: none).
-    fn publish_presenter(&mut self, app: u32);
+    /// Publish the display worker's current presentation token.
+    fn publish_presenter(&mut self, token: u64);
     fn reply(&mut self, out: Out);
 }
 
@@ -270,6 +275,8 @@ pub struct Runtime {
     /// The outstanding touch sample, if any, was requested since the last
     /// focus change. A sample that is not fresh is discarded, never delivered.
     pub contact_fresh: bool,
+    /// Focus generation, lock state, and presenter, published together.
+    pub presentation: u64,
     /// Ticket ID that owns the in-flight Radio profile sample cell.
     pub sampled_ticket: u32,
     pub ready: Message,
@@ -282,7 +289,7 @@ impl Runtime {
         let mut ready = Message::result(0);
         ready.key = 1;
         ready.put_text(b"STARTING SERVICES");
-        let rt = Self {
+        let mut rt = Self {
             inventory,
             focus: LAUNCHER,
             held: false,
@@ -290,21 +297,35 @@ impl Runtime {
             locked: false,
             slept: false,
             contact_fresh: false,
+            presentation: 0,
             sampled_ticket: 0,
             ready,
             startup,
             clients: [Client::default(); 15],
         };
-        io.publish_presenter(rt.presenter());
+        rt.refresh_presenter(io);
         rt
     }
     pub fn presenter(&self) -> u32 {
         if self.asleep { 0 } else { self.focus }
     }
+    pub fn presentation_state(&self) -> u64 {
+        self.presenter() as u64 | ((self.locked as u64) << 4)
+    }
+    fn refresh_presenter(&mut self, io: &mut impl Io) {
+        let state = self.presentation_state();
+        if self.presentation & PRESENTATION_STATE_MASK != state {
+            // Never reuse a generation. If it is exhausted, the worker refuses presents.
+            let generation = self.presentation & !PRESENTATION_STATE_MASK;
+            let next = generation.saturating_add(PRESENTATION_STATE_MASK + 1);
+            self.presentation = (next & !PRESENTATION_STATE_MASK) | state;
+            io.publish_presenter(self.presentation);
+        }
+    }
     fn set_focus(&mut self, app: u32, io: &mut impl Io) {
         self.focus = app;
         self.contact_fresh = false;
-        io.publish_presenter(self.presenter());
+        self.refresh_presenter(io);
     }
     /// The screen goes off. A passcode locks then, so the phone counts as
     /// locked at once, not when the Open Runtime next polls.
@@ -315,7 +336,7 @@ impl Runtime {
             self.locked = true;
             self.slept = true;
         }
-        io.publish_presenter(self.presenter());
+        self.refresh_presenter(io);
     }
     /// The screen comes on. Locked, it shows the open apps (the lock screen)
     /// from this moment: the built-in screen in front before sleep gets no
@@ -327,7 +348,7 @@ impl Runtime {
             self.contact_fresh = false;
             self.mic_off(io);
         }
-        io.publish_presenter(self.presenter());
+        self.refresh_presenter(io);
     }
     /// A built-in client's present is still with Display (lane 5). Finished
     /// ones are collected here for the client's POLL, as `run` would.
@@ -434,7 +455,9 @@ impl Runtime {
                     return Message::result(0);
                 }
                 self.locked = m.value == gate::LOCKED;
-                if !self.asleep {
+                if self.asleep {
+                    self.refresh_presenter(io);
+                } else {
                     self.wake(io);
                 }
                 // It draws the lock screen once it is in front: not before a
@@ -507,6 +530,7 @@ impl Runtime {
             (EXECUTE, PRESENT) if who == self.focus && !self.asleep => {
                 let mut req = Message::new(EXECUTE, PRESENT, who);
                 req.arg = m.value;
+                req.tail = self.presentation.to_le_bytes();
                 self.forward(who, DISPLAY_LANE, req, io)
             }
             // The Open Runtime's Wi-Fi settings (the "wifi" commands in
@@ -708,10 +732,14 @@ impl Runtime {
     }
 }
 
-/// Display worker: present only for the client Runtime most recently published
-/// as foreground, and only that client's own surface.
-pub fn present_allowed(owner: u32, m: &Message, presenter: u32) -> bool {
-    is_client(owner) && owner == presenter && m.op == EXECUTE && m.key == PRESENT && m.value == owner
+/// Display worker: a request is valid only for the current focus generation
+/// and the foreground client's own surface.
+pub fn present_allowed(owner: u32, m: &Message, presentation: u64) -> bool {
+    is_client(owner)
+        && u64::from(owner) == presentation & PRESENTER_MASK
+        && m.op == EXECUTE && m.key == PRESENT && m.value == owner
+        && u64::from_le_bytes(m.tail) == presentation
+        && presentation < PRESENTATION_EXHAUSTED
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
