@@ -1,0 +1,109 @@
+name: Rebuild Missions Index
+
+on:
+  issues:
+    types: [opened, edited, closed, reopened, labeled, unlabeled, deleted]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: read
+
+concurrency:
+  group: missions-index
+  cancel-in-progress: false
+
+jobs:
+  update-index:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 1
+
+      - name: Fetch mission issues and build docs/missions.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import datetime
+          import json
+          import os
+          import subprocess
+
+          repo = os.environ["REPO"]
+          raw = subprocess.check_output(
+              [
+                  "gh",
+                  "api",
+                  "--paginate",
+                  "--slurp",
+                  f"repos/{repo}/issues?labels=mission&state=all&per_page=100",
+              ],
+              text=True,
+          )
+          pages = json.loads(raw)
+          missions = []
+          seen = set()
+          for page in pages:
+              if not isinstance(page, list):
+                  continue
+              for issue in page:
+                  if not isinstance(issue, dict):
+                      continue
+                  if issue.get("pull_request") is not None:
+                      continue
+                  num = issue.get("number")
+                  if not isinstance(num, int) or num in seen:
+                      continue
+                  seen.add(num)
+                  labels = []
+                  for lbl in issue.get("labels") or []:
+                      if isinstance(lbl, dict) and lbl.get("name"):
+                          labels.append(str(lbl["name"]))
+                      elif isinstance(lbl, str):
+                          labels.append(lbl)
+                  missions.append(
+                      {
+                          "number": num,
+                          "title": issue.get("title") or "",
+                          "state": issue.get("state") or "open",
+                          "html_url": issue.get("html_url")
+                          or f"https://github.com/{repo}/issues/{num}",
+                          "updated_at": issue.get("updated_at") or "",
+                          "labels": labels,
+                          "body": issue.get("body") or "",
+                      }
+                  )
+
+          missions.sort(key=lambda m: -m["number"])
+          payload = {
+              "schema_version": "1.0.0",
+              "repo": repo,
+              "count": len(missions),
+              "generated_at": datetime.datetime.now(datetime.timezone.utc).strftime(
+                  "%Y-%m-%dT%H:%M:%SZ"
+              ),
+              "missions": missions,
+          }
+          os.makedirs("docs", exist_ok=True)
+          with open("docs/missions.json", "w", encoding="utf-8") as fh:
+              json.dump(payload, fh, indent=2, ensure_ascii=False)
+              fh.write("\n")
+          print(f"Wrote docs/missions.json with {len(missions)} missions")
+          PY
+
+      - name: Commit updated docs/missions.json if changed
+        run: |
+          if git diff --quiet -- docs/missions.json; then
+            echo "No changes to docs/missions.json"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/missions.json
+          git commit -m "chore(missions): update docs/missions.json index"
+          git push origin HEAD:main

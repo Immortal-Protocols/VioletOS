@@ -137,7 +137,7 @@ pub fn on_home(name: &str) -> bool {
     matches!(
         name,
         "music" | "locomo" | "recorder" | "calculator" | "compass" | "notes" | "faceplate-notes" | "maps" | "arcade"
-            | "health" | "pixels" | "store" | "violet-repos" | "settings"
+            | "health" | "pixels" | "store" | "violet-repos" | "settings" | "missions"
     )
 }
 pub fn protected(id: &str) -> bool {
@@ -197,10 +197,10 @@ mod tests {
     #[test]
     fn on_the_phone_home_keeps_the_designs_apps_and_the_arcade_and_no_game() {
         let _look = violet::faceplate::look::hold_worn();
-        let installed = listed(&["music", "meld", "moonlander", "hypernova", "orbit", "ladybird", "bitchat", "fingerid", "chess", "arcade", "community"]);
+        let installed = listed(&["music", "meld", "moonlander", "hypernova", "orbit", "ladybird", "bitchat", "fingerid", "chess", "arcade", "community", "missions"]);
         let mut names: Vec<_> = installed.iter().filter(|a| on_home(&a.name)).map(|a| a.name.clone()).collect();
         names.sort();
-        assert_eq!(names, ["arcade", "music"]);
+        assert_eq!(names, ["arcade", "missions", "music"]);
     }
 
     /// Round 25: a game is on Home only once its owner put it there (the Arcade's key), even if

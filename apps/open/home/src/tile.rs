@@ -305,6 +305,13 @@ fn rule_picture(name: &str) -> Option<[u16; 16]> {
                     || (between(x, 9.0, 13.0)
                         && (x == 13.0 || y == 3.0 || y == 7.0 || y == 8.0 || y == 12.0 || (x == 9.0 && y >= 8.0))))
         },
+        "missions" => |x, y, _, _, _| {
+            (between(x, 2.0, 3.0) && between(y, 1.0, 14.0))
+                || (between(x, 2.0, 13.0) && (between(y, 2.0, 3.0) || between(y, 7.0, 8.0)))
+                || ((y == 4.0 || y == 6.0) && between(x, 11.0, 12.0))
+                || (y == 5.0 && (between(x, 6.0, 7.0) || between(x, 10.0, 11.0)))
+                || (between(y, 13.0, 14.0) && between(x, 1.0, 6.0))
+        },
         _ => return None,
     };
     let mut rows = [0u16; 16];
@@ -424,6 +431,7 @@ mod tests {
         let chassis = fp::look().ground.chassis;
         for (label, name) in [
             ("Kino", "kino"),
+            ("Missions", "missions"),
             ("TV", "afterglow"),
             ("WifiSpeed", "wifispeed"),
             ("Custom App", "customapp"),

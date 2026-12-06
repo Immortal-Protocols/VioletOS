@@ -277,7 +277,9 @@ impl Composer {
         fp::parts::grain_live() && fp::parts::grain_step() != self.grain_drawn.get()
     }
     pub fn receive(&mut self) {
-        let path = "/tmp/.faceplate-ask";
+        self.receive_from("/tmp/.faceplate-ask");
+    }
+    pub(crate) fn receive_from(&mut self, path: &str) {
         if let Ok(request) = std::fs::read_to_string(path) {
             if !request.is_empty() && request.len() <= 4096 {
                 self.draft = request;
@@ -285,6 +287,15 @@ impl Composer {
             }
             let _ = std::fs::remove_file(path);
         }
+    }
+    pub(crate) fn take_send_from(path: &str) -> Option<String> {
+        let raw = std::fs::read_to_string(path).ok()?;
+        let _ = std::fs::remove_file(path);
+        if raw.len() > 4096 {
+            return None;
+        }
+        let trimmed = raw.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
     }
 }
 /// Where the first screen stands: the ring, the heading, the four suggestions. All of it
@@ -1996,6 +2007,54 @@ impl Agent {
         self.composer.attachments.clear();
         self.composer.message.clear();
     }
+    /// Receive any foreground draft (`/tmp/.faceplate-ask`) or one-tap auto-send
+    /// (`/tmp/.faceplate-send`) handoff from built-in image apps.
+    pub fn receive_handoff(&mut self) {
+        self.composer.receive();
+        self.receive_send();
+    }
+    /// Pick up `/tmp/.faceplate-send` and immediately submit it (or queue until the Mac session is up).
+    pub fn receive_send(&mut self) {
+        self.receive_send_from(fp::AGENT_SEND);
+    }
+    pub(crate) fn receive_send_from(&mut self, path: &str) {
+        let Some(request) = Composer::take_send_from(path) else { return };
+        self.submit_handoff(request);
+    }
+    fn submit_handoff(&mut self, request: String) {
+        self.cancel_dictation();
+        self.composer.typing = false;
+        self.composer.draft.clear();
+        self.composer.attachments.clear();
+        if self.session.is_some() {
+            self.pending_send = None;
+            fp::feel::haptic("press");
+            self.send_json(serde_json::json!({"t": "typed", "text": request}));
+            self.composer.message.clear();
+        } else {
+            self.pending_send = Some(request);
+            self.composer.message = if self.paired() {
+                "Connecting to send…".into()
+            } else {
+                "Pair your Mac to send".into()
+            };
+            if self.paired() && !self.relay_up {
+                self.relay_send(Vec::new());
+            }
+        }
+        self.dirty = true;
+    }
+    /// Flush a queued one-tap handoff the moment the encrypted Mac session comes up.
+    pub fn flush_pending_send(&mut self) {
+        if self.session.is_none() {
+            return;
+        }
+        let Some(request) = self.pending_send.take() else { return };
+        fp::feel::haptic("press");
+        self.send_json(serde_json::json!({"t": "typed", "text": request}));
+        self.composer.message.clear();
+        self.dirty = true;
+    }
     /// A new conversation (the reference draws the log anew).
     fn new_conversation(&mut self) {
         let edit = &mut self.composer;
@@ -2004,6 +2063,7 @@ impl Agent {
         edit.attachments.clear();
         edit.message.clear();
         edit.typing = false;
+        self.pending_send = None;
         self.cancel_dictation();
         self.lines.clear();
         self.partial = None
@@ -2727,5 +2787,113 @@ mod tests {
         // (Display's edge carries the voice now; this screen's own sides are not drawn)
         a.composer.sides_off.set(true);
         assert_eq!(motion(&a), Motion::Still, "the first ring away while you talk: no frames");
+    }
+
+    fn paired_sessions() -> (crate::secure::Session, crate::secure::Session) {
+        use crate::secure::{self, Identity};
+        let phone = Identity::from_seed([11; 32]);
+        let mac = Identity::from_seed([22; 32]);
+        let (pk, mk) = (phone.public(), mac.public());
+        let room = secure::session_room(&pk, &mk);
+        let p = secure::offer(&phone, secure::PHONE, secure::SESSION, &room, None);
+        let hp = secure::parse_hello(&p.message, &room).unwrap();
+        let m = secure::answer(&mac, secure::MAC, secure::SESSION, &room, None, &hp.x);
+        let hm = secure::parse_hello(&m.message, &room).unwrap();
+        let phone_s = secure::complete(p, &hm, secure::PHONE, &room, &pk, &mk).unwrap();
+        let mac_s = secure::complete(m, &hp, secure::MAC, &room, &pk, &mk).unwrap();
+        (phone_s, mac_s)
+    }
+
+    #[test]
+    fn ask_handoff_populates_editable_draft_without_sending() {
+        let mut a = crate::test_agent();
+        let (phone_s, _mac_s) = paired_sessions();
+        let (tx, rx) = std::sync::mpsc::channel();
+        a.saved.peer = Some([9; 32]);
+        a.session = Some(phone_s);
+        a.link = Some(tx);
+        let path = std::env::temp_dir().join(format!(".faceplate-ask-unit-{}", std::process::id()));
+        let path_s = path.to_string_lossy().into_owned();
+        std::fs::write(&path, "Draft a note about missions").unwrap();
+        a.composer.receive_from(&path_s);
+        assert!(!path.exists(), "handoff file is removed after read");
+        assert_eq!(a.composer.draft, "Draft a note about missions");
+        assert!(a.composer.typing);
+        assert!(a.pending_send.is_none());
+        assert!(rx.try_recv().is_err(), "draft handoff must not auto-send");
+    }
+
+    #[test]
+    fn send_handoff_submits_immediately_when_session_is_ready() {
+        let mut a = crate::test_agent();
+        let (phone_s, mut mac_s) = paired_sessions();
+        let (tx, rx) = std::sync::mpsc::channel();
+        a.saved.peer = Some([9; 32]);
+        a.session = Some(phone_s);
+        a.link = Some(tx);
+        a.composer.draft = "old draft".into();
+        a.composer.typing = true;
+        let path = std::env::temp_dir().join(format!(".faceplate-send-now-{}", std::process::id()));
+        let path_s = path.to_string_lossy().into_owned();
+        std::fs::write(&path, "  Start Mission #178: Build Missions App \n").unwrap();
+        a.receive_send_from(&path_s);
+        assert!(!path.exists(), "send handoff file is removed after read");
+        assert!(a.pending_send.is_none());
+        assert!(a.composer.draft.is_empty());
+        assert!(!a.composer.typing);
+        assert!(a.composer.message.is_empty());
+        let sealed = rx.try_recv().expect("immediate typed turn sent to Mac");
+        let plain = mac_s.open(&sealed).expect("valid sealed record");
+        assert_eq!(plain[0], 0x10);
+        let json: serde_json::Value = serde_json::from_slice(&plain[1..]).unwrap();
+        assert_eq!(json, serde_json::json!({"t": "typed", "text": "Start Mission #178: Build Missions App"}));
+    }
+
+    #[test]
+    fn send_handoff_queues_while_connecting_and_flushes_when_session_comes_up() {
+        let mut a = crate::test_agent();
+        let (phone_s, mut mac_s) = paired_sessions();
+        let (tx, rx) = std::sync::mpsc::channel();
+        a.saved.peer = Some([9; 32]);
+        a.relay_up = true;
+        a.link = Some(tx);
+        let path = std::env::temp_dir().join(format!(".faceplate-send-queue-{}", std::process::id()));
+        let path_s = path.to_string_lossy().into_owned();
+        std::fs::write(&path, "Execute Mission #42").unwrap();
+        a.receive_send_from(&path_s);
+        assert!(!path.exists());
+        assert_eq!(a.pending_send.as_deref(), Some("Execute Mission #42"));
+        assert_eq!(a.composer.message, "Connecting to send…");
+        assert!(rx.try_recv().is_err(), "nothing sent before session handshake");
+        // Session comes up: queued mission submits automatically.
+        a.session = Some(phone_s);
+        a.flush_pending_send();
+        assert!(a.pending_send.is_none());
+        assert!(a.composer.message.is_empty());
+        let sealed = rx.try_recv().expect("queued typed turn flushed on session ready");
+        let plain = mac_s.open(&sealed).expect("valid sealed record");
+        assert_eq!(plain[0], 0x10);
+        let json: serde_json::Value = serde_json::from_slice(&plain[1..]).unwrap();
+        assert_eq!(json, serde_json::json!({"t": "typed", "text": "Execute Mission #42"}));
+    }
+
+    #[test]
+    fn send_handoff_ignores_empty_and_oversized_files() {
+        let mut a = crate::test_agent();
+        let (phone_s, _mac_s) = paired_sessions();
+        let (tx, rx) = std::sync::mpsc::channel();
+        a.saved.peer = Some([9; 32]);
+        a.session = Some(phone_s);
+        a.link = Some(tx);
+        let empty = std::env::temp_dir().join(format!(".faceplate-send-empty-{}", std::process::id()));
+        std::fs::write(&empty, "   \n").unwrap();
+        a.receive_send_from(&empty.to_string_lossy());
+        assert!(!empty.exists());
+        let big = std::env::temp_dir().join(format!(".faceplate-send-big-{}", std::process::id()));
+        std::fs::write(&big, "x".repeat(4097)).unwrap();
+        a.receive_send_from(&big.to_string_lossy());
+        assert!(!big.exists());
+        assert!(a.pending_send.is_none());
+        assert!(rx.try_recv().is_err());
     }
 }
