@@ -1548,6 +1548,42 @@ class SyncSummary:
         }
 
 
+def _is_writeback_full_error(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return "refused the block" in msg or "libusb_error_io" in msg
+
+
+def _push_with_writeback_retry(
+    transport: UsbTransport,
+    relpath: str,
+    payload: bytes,
+    *,
+    retry_delays: Sequence[float] = (5.0, 10.0, 15.0, 20.0),
+    notify: Optional[Callable[[Dict[str, Any]], None]] = None,
+) -> None:
+    attempt = 0
+    while True:
+        try:
+            transport.push_data(relpath, payload)
+            return
+        except SyncError as exc:
+            if attempt >= len(retry_delays) or not _is_writeback_full_error(exc):
+                raise
+            wait_s = retry_delays[attempt]
+            attempt += 1
+            if notify is not None:
+                notify(
+                    {
+                        "event": "flush_wait",
+                        "relpath": relpath,
+                        "attempt": attempt,
+                        "wait_s": wait_s,
+                    }
+                )
+            if wait_s > 0:
+                time.sleep(wait_s)
+
+
 def sync_library(
     *,
     library_dir: Path = DEFAULT_LOCOMO_LIBRARY,
@@ -1603,6 +1639,11 @@ def sync_library(
     missing_ids: List[str] = []
     encoded_tracks = 0
     bytes_pushed = 0
+    bytes_since_flush = 0
+    real_usb_transport = isinstance(
+        transport, (LibUsbTransport, MotoPackageTransport, FogonaHostTransport)
+    )
+    retry_delays: Sequence[float] = (5.0, 10.0, 15.0, 20.0) if real_usb_transport else ()
 
     for idx, track in enumerate(selected, start=1):
         source = find_source_audio(library_dir, track.id)
@@ -1704,10 +1745,23 @@ def sync_library(
                 "bytes": len(mp3_bytes),
             }
         )
-        transport.push_data(relpath, mp3_bytes)
+        _push_with_writeback_retry(
+            transport,
+            relpath,
+            mp3_bytes,
+            retry_delays=retry_delays,
+            notify=notify,
+        )
         state.record_track(device_key, track.id, source, bitrate, mp3_bytes)
         pushed_ids.append(track.id)
         bytes_pushed += len(mp3_bytes)
+        bytes_since_flush += len(mp3_bytes)
+        # Phone Open Runtime caches dirty /data writes in ~45 MiB RAM while
+        # background eMMC writeback drains; pause briefly every ~24 MiB so
+        # multi-track USB syncs never outrun flash write speed.
+        if real_usb_transport and bytes_since_flush >= 24 * 1024 * 1024:
+            bytes_since_flush = 0
+            time.sleep(3.5)
 
     if only_synced_index:
         synced_set = set(pushed_ids) | set(skipped_ids) | set(state.device_tracks(device_key).keys())
@@ -1728,7 +1782,13 @@ def sync_library(
     if not dry_run:
         if transport is None:
             raise SyncError("No USB transport connected")
-        transport.push_data("music/library.json", index_bytes)
+        _push_with_writeback_retry(
+            transport,
+            "music/library.json",
+            index_bytes,
+            retry_delays=retry_delays,
+            notify=notify,
+        )
         state.record_index(device_key, index_bytes, len(index_list))
 
     bytes_pushed += len(index_bytes)
