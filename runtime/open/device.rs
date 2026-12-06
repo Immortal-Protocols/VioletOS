@@ -2828,6 +2828,14 @@ impl Runtime {
                         if key == "fp.agentDrop" {
                             super::trusted_ui::drop_top_set(value == "top");
                         }
+                        if key == "time.city" {
+                            if let Ok(city) = value.parse::<usize>() {
+                                super::trusted_ui::time_city_set(city);
+                            }
+                        }
+                        if key == "time.24h" {
+                            super::trusted_ui::time_24h_set(matches!(value, "1" | "on" | "true"));
+                        }
                         let mut lines: Vec<String> = self.settings_text().lines()
                             .filter(|l| l.split_once('=').map_or(false, |(k, _)| k != key)).map(String::from).collect();
                         lines.push(alloc::format!("{}={}", key, value));

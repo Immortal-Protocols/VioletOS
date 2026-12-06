@@ -99,6 +99,7 @@ pub mod wifi;
 pub mod powerctl;
 pub mod sntp;
 pub mod timesync;
+pub mod tz;
 pub mod update;
 pub mod lock;
 pub mod power;

@@ -78,6 +78,9 @@ struct State {
     /// The agent's liquid at the top edge over the front camera (round 34's `agentDrop`: top),
     /// or beside the power key: read once, and again whenever it is set.
     pub(super) drop_top: Option<bool>,
+    /// Cached `time.city` index (`0..20`, default 0 = San Francisco) and `time.24h` (default false = 12-hour).
+    pub(super) time_city: Option<usize>,
+    pub(super) time_24h: Option<bool>,
     battery_checked: Option<u64>,
     battery_present: bool,
     /// Its charge, percent (the band's battery pill prints it: bars.js `.bat`).
@@ -109,6 +112,8 @@ fn st() -> &'static mut State {
             hush_at: 0,
             edge_rows: None,
             drop_top: None,
+            time_city: None,
+            time_24h: None,
             battery_checked: None,
             battery_present: false,
             battery_percent: 0,
@@ -198,6 +203,16 @@ pub fn edge_rows_set(three: bool) {
 /// `fp.agentDrop` was set: the agent's liquid at the top edge, or beside the power key.
 pub fn drop_top_set(top: bool) {
     st().drop_top = Some(top);
+}
+
+/// `time.city` was set: city index `0..20` for status-bar local time.
+pub fn time_city_set(city: usize) {
+    st().time_city = Some(city);
+}
+
+/// `time.24h` was set: true for 24-hour clock, false for 12-hour clock (default).
+pub fn time_24h_set(hour_24: bool) {
+    st().time_24h = Some(hour_24);
 }
 
 pub fn on_voice_cmd(cmd: &str, now: u64) {
@@ -422,7 +437,14 @@ impl Runtime {
             st().battery_present = battery.op == OK && battery.value <= 100;
             st().battery_percent = if st().battery_present { battery.value } else { 0 };
         }
-        let minute = (super::timesync::wall_ns(now) / 60_000_000_000 % 1440) as u32;
+        if st().time_city.is_none() {
+            st().time_city = Some(self.setting("time.city").and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+        }
+        if st().time_24h.is_none() {
+            st().time_24h = Some(self.setting("time.24h").is_some_and(|v| matches!(v.trim(), "1" | "on" | "true")));
+        }
+        let utc_secs = (super::timesync::wall_ns(now) / 1_000_000_000) as i64;
+        let minute = super::tz::band_minute(utc_secs, st().time_city.unwrap_or(0), st().time_24h.unwrap_or(false));
         let status = band_status(minute, self.wifi.linked(), st().battery_present, st().battery_percent);
         let island = self.island_word(now, v_flags & VOICE_ACTIVE != 0);
         if st().drop_top.is_none() {
