@@ -15,33 +15,26 @@ struct AgentWindow: View {
     }
 
     var body: some View {
-        ZStack(alignment: .top) {
-            Violet.ground.ignoresSafeArea()
+        Group {
             if let phone, let model = host.tenants[phone.key] {
                 LiveConversation(model: model, discreet: phone.discreet, draft: Binding(
                     get: { drafts[phone.key, default: ""] },
-                    set: { drafts[phone.key] = $0 }))
+                    set: { drafts[phone.key] = $0 }), pair: { pairing = true })
                     .id(phone.key)
                     .onAppear { model.start() }
-                TopBar(model: model, phone: phone, appearance: $appearance, pair: { pairing = true })
-                    .padding(.top, 9)
             } else {
-                AgentScreen(state: Self.unpaired, actions: ConversationActions(), draft: .constant(""))
-                HStack(spacing: 8) {
-                    Button("Pair your phone") { pairing = true }
-                        .buttonStyle(Pill(kind: .dark))
-                        .disabled(!host.pairingKeysAvailable)
-                    AppearanceKey(appearance: $appearance)
-                }
-                .padding(.top, 9)
+                AgentShell(state: Self.unpaired, actions: ConversationActions(), chats: Self.noChats, draft: .constant(""),
+                           phone: nil, pair: { if host.pairingKeysAvailable { pairing = true } }) { EmptyView() }
             }
         }
-        .frame(minWidth: 640, minHeight: 560)
+        .frame(minWidth: 760, minHeight: 560)
         .ignoresSafeArea()
         .preferredColorScheme(appearance.scheme)
         .sheet(isPresented: $pairing) { PairSheet(host: host, close: { pairing = false }) }
         .onChange(of: host.saved.phones.count) { old, now in if now > old { pairing = false } }
     }
+
+    private static let noChats = ChatStore(preview: [])
 
     static var unpaired: ConversationState {
         var s = ConversationState()
@@ -51,37 +44,6 @@ struct AgentWindow: View {
             ? "Pair your Violet phone, and your agent starts here."
             : "This Mac can’t open its pairing keys. Unlock the login Keychain, then open Violet again."
         return s
-    }
-}
-
-/// The top of the window: which model, which phone and how it is, and light or dark, as one piece of glass that
-/// gives under the pointer (Liquid Glass on macOS 26).
-struct TopBar: View {
-    @ObservedObject var model: AgentModel
-    let phone: PairedPhone
-    @Binding var appearance: Appearance
-    let pair: () -> Void
-
-    var body: some View {
-        GlassGroup {
-            HStack(spacing: 8) {
-                ModelMenu(model: model)
-                StatusPill(model: model, phone: phone, pair: pair)
-                AppearanceKey(appearance: $appearance)
-            }
-        }
-    }
-}
-
-/// Several glass pieces that flow into each other when they come close (GlassEffectContainer), where the system has it.
-struct GlassGroup<Content: View>: View {
-    @ViewBuilder var content: Content
-    var body: some View {
-        if #available(macOS 26.0, *) {
-            GlassEffectContainer(spacing: 14) { content }
-        } else {
-            content
-        }
     }
 }
 
@@ -108,75 +70,6 @@ struct GlassPill: ButtonStyle {
             } else {
                 label.background(Capsule().fill(Violet.raised))
             }
-        }
-    }
-}
-
-/// Which mind the agent uses, as ChatGPT's picker sets it out (read with REA): each a name and one plain line.
-struct ModelMenu: View {
-    @ObservedObject var model: AgentModel
-    @State private var open = false
-
-    private struct Choice: Identifiable {
-        let id: String, name: String, line: String, selected: Bool, pick: () -> Void
-    }
-
-    private var choices: [Choice] {
-        let signedIn = model.codexSignIn == .signedIn
-        return [
-            Choice(id: "local", name: "Violet", line: "Inkling 2 Mini on this Mac. Private and quick; no account.",
-                   selected: model.backendKind == .local && !signedIn) { model.setBackend(.local) },
-            Choice(id: "codex", name: "Violet with ChatGPT", line: "Harder turns and builds go to GPT 6.1 Terra Fast, on your ChatGPT plan.",
-                   selected: model.backendKind == .local && signedIn) {
-                model.setBackend(.local)
-                if !signedIn { model.signInToCodex() }
-            },
-            Choice(id: "bro", name: "Bro", line: "The Pixel Voice server on this Mac: audio straight through, no local model.",
-                   selected: model.backendKind == .bro) { model.setBackend(.bro) },
-        ]
-    }
-
-    private var current: String { choices.first { $0.selected }?.name ?? "Violet" }
-
-    var body: some View {
-        Button { open.toggle() } label: {
-            HStack(spacing: 5) {
-                Text(current)
-                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Violet.inkSoft)
-            }
-        }
-        .buttonStyle(GlassPill())
-        .popover(isPresented: $open, arrowEdge: .bottom) {
-            VStack(alignment: .leading, spacing: 2) {
-                Caps("Model").padding(.horizontal, 12).padding(.bottom, 6)
-                ForEach(choices) { c in
-                    Button {
-                        c.pick()
-                        open = false
-                    } label: {
-                        HStack(alignment: .top, spacing: 10) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(c.name).font(Violet.text(14)).foregroundStyle(Violet.ink)
-                                Text(c.line).font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            Spacer(minLength: 8)
-                            Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(Violet.ink).opacity(c.selected ? 1 : 0)
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 9)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(MenuRow())
-                }
-                if model.codexSignIn == .inTerminal {
-                    Text("Finish signing in to ChatGPT in Terminal.").font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
-                        .padding(.horizontal, 12).padding(.top, 6)
-                }
-            }
-            .padding(10)
-            .frame(width: 320)
         }
     }
 }
@@ -213,55 +106,34 @@ struct AppearanceKey: View {
     }
 }
 
-/// Which phone, whether it is there, and what the agent is doing; click for more.
-struct StatusPill: View {
+/// Your phone, opened from the foot of the sidebar: how it is connected, what runs for it, pairing.
+struct PhoneDetails: View {
     @ObservedObject var model: AgentModel
     let phone: PairedPhone
     let pair: () -> Void
-    @State private var open = false
 
     var body: some View {
-        Button { open.toggle() } label: {
-            HStack(spacing: 7) {
-                Circle().fill(dot).frame(width: 6, height: 6)
-                Text(phone.displayName).foregroundStyle(Violet.ink)
-                Text(state).foregroundStyle(Violet.inkSoft)
-            }
-            .contentTransition(.opacity)
-            .animation(Violet.spring, value: state)
-        }
-        .buttonStyle(GlassPill())
-        .popover(isPresented: $open, arrowEdge: .bottom) {
-            VStack(alignment: .leading, spacing: 12) {
-                Caps("Your phone")
-                Text(phone.displayName).font(Violet.text(16))
-                row("Connection", model.online ? (model.directPath == nil ? "Through the relay" : "Direct") : "Offline")
-                if let arch = model.phoneArch { row("System", arch) }
-                row("On this Mac", model.localModelsSummary.shortLabel)
-                row("ChatGPT", model.codexSignIn == .signedIn ? "Signed in" : "Not signed in")
-                HStack(spacing: 6) {
-                    if model.codexSignIn != .signedIn {
-                        Button("Sign in to ChatGPT", action: model.signInToCodex).buttonStyle(Pill())
-                    }
-                    Button("Pair another phone") { open = false; pair() }.buttonStyle(Pill())
+        VStack(alignment: .leading, spacing: 12) {
+            Caps("Your phone")
+            Text(phone.displayName).font(Violet.text(16))
+            row("Connection", model.online ? (model.directPath == nil ? "Through the relay" : "Direct") : "Offline")
+            if let arch = model.phoneArch { row("System", arch) }
+            row("On this Mac", model.localModelsSummary.shortLabel)
+            row("ChatGPT", model.codexSignIn == .signedIn ? "Signed in" : "Not signed in")
+            HStack(spacing: 6) {
+                if model.codexSignIn != .signedIn {
+                    Button("Sign in to ChatGPT", action: model.signInToCodex).buttonStyle(Pill())
                 }
-                .padding(.top, 4)
+                Button("Pair another phone", action: pair).buttonStyle(Pill())
             }
-            .padding(18)
-            .frame(width: 300, alignment: .leading)
+            .padding(.top, 4)
         }
+        .padding(18)
+        .frame(width: 300, alignment: .leading)
     }
 
     private func row(_ name: String, _ value: String) -> some View {
         HStack { Text(name).foregroundStyle(Violet.inkSoft); Spacer(); Text(value) }.font(Violet.text(13))
-    }
-
-    private var working: Bool { model.buildingApp || model.textTurnStatus != .idle && model.textTurnStatus != .interrupted }
-    private var dot: Color { working ? Violet.live : (model.online ? Violet.ink : Violet.inkFaint) }
-    private var state: String {
-        if model.buildingApp { return "building" }
-        if working { return "thinking" }
-        return model.online ? "here" : "away"
     }
 }
 

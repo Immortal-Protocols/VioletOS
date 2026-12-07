@@ -1,9 +1,10 @@
-// `--preview SCREEN`: the window with made-up data, to look at and photograph without a phone. Nothing here reaches a
-// phone or an agent. With `--snapshot DIR --snapshot-screens a,b,c` it visits each screen and writes it as a PNG.
+// `--preview SCREEN`: the window with made-up data, to try and photograph without a phone. Nothing here reaches a
+// phone or an agent; sending gets a made-up reply, voice chat speaks it. With `--snapshot DIR --snapshot-screens
+// a,b,c` it visits each screen and writes it as a PNG.
 import SwiftUI
 
 enum PreviewScreen: String, CaseIterable {
-    case unpaired, home, working, done, pair
+    case unpaired, home, working, done, pair, builder, chat
 
     static var requested: PreviewScreen? {
         let args = CommandLine.arguments
@@ -18,56 +19,82 @@ struct PreviewRoot: View {
     @State private var screen: PreviewScreen?
     @State private var draft = ""
     @State private var state = PreviewRoot.working
-    @AppStorage("appearance") private var appearance: Appearance = .system
+    @State private var model = "codex"
+    @StateObject private var chats = ChatStore(preview: PreviewRoot.oldChats)
 
     private var shown: PreviewScreen { screen ?? first }
 
     var body: some View {
-        ZStack(alignment: .top) {
-            Violet.ground.ignoresSafeArea()
+        ZStack {
             switch shown {
             case .unpaired:
-                AgentScreen(state: AgentWindow.unpaired, actions: ConversationActions(), draft: $draft)
-                HStack(spacing: 8) {
-                    Button("Pair your phone") { screen = .pair }.buttonStyle(Pill(kind: .dark))
-                    AppearanceKey(appearance: $appearance)
-                }
-                .padding(.top, 9)
-            case .home:
-                AgentScreen(state: Self.ready, actions: actions, draft: $draft)
-                pill(working: false)
-            case .working, .done:
-                AgentScreen(state: state, actions: actions, draft: $draft)
-                pill(working: shown == .working)
+                AgentShell(state: AgentWindow.unpaired, actions: ConversationActions(), chats: ChatStore(preview: []),
+                           draft: $draft, phone: nil, pair: { screen = .pair }) { EmptyView() }
             case .pair:
-                AgentScreen(state: AgentWindow.unpaired, actions: ConversationActions(), draft: $draft)
-                // a sheet, drawn in place so the snapshot can see it: centred, over a light dim
+                AgentShell(state: AgentWindow.unpaired, actions: ConversationActions(), chats: ChatStore(preview: []),
+                           draft: $draft, phone: nil, pair: {}) { EmptyView() }
                 Color.black.opacity(0.08).ignoresSafeArea()
                 PairSheet(host: host, close: { screen = .unpaired }, preview: true)
                     .clipShape(RoundedRectangle(cornerRadius: Violet.card, style: .continuous))
-                    .frame(maxHeight: .infinity)
+            default:
+                AgentShell(state: withModels(state), actions: actions, chats: chats, draft: $draft,
+                           phone: SidebarPhone(name: "Violet phone", online: true, state: shown == .working ? "building" : "here",
+                                               working: shown == .working),
+                           pair: {}, start: start) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Caps("Your phone")
+                        Text("Violet phone").font(Violet.text(16))
+                        Text("Direct, on this Wi-Fi").font(Violet.text(13)).foregroundStyle(Violet.inkSoft)
+                    }
+                    .padding(18).frame(width: 260, alignment: .leading)
+                }
             }
         }
-        .frame(minWidth: 640, minHeight: 560)
+        .id(shown)
+        .frame(minWidth: 760, minHeight: 560)
         .ignoresSafeArea()
-        .preferredColorScheme(appearance.scheme)
-        .onAppear { state = first == .done ? Self.done : Self.working }
+        .onAppear { state = Self.state(for: first) }
         .onReceive(NotificationCenter.default.publisher(for: Snapshot.show)) { note in
             guard let name = note.object as? String, let s = PreviewScreen(rawValue: name) else { return }
+            state = Self.state(for: s)
             screen = s
-            state = s == .done ? Self.done : Self.working
         }
+    }
+
+    private var start: AgentPlace {
+        switch shown {
+        case .builder: return .builder("4")
+        case .chat: return .chat(Self.oldChats[0].id)
+        default: return .current
+        }
+    }
+
+    private static func state(for s: PreviewScreen) -> ConversationState {
+        switch s {
+        case .home: return ready
+        case .done: return done
+        default: return working
+        }
+    }
+
+    private func withModels(_ s: ConversationState) -> ConversationState {
+        var s = s
+        s.models = [
+            ModelChoice(id: "local", name: "Violet", line: "Inkling 2 Mini on this Mac. Private and quick; no account.", selected: model == "local"),
+            ModelChoice(id: "codex", name: "Violet with ChatGPT", line: "Harder turns and builds go to GPT 6.1 Terra Fast, on your ChatGPT plan.", selected: model == "codex"),
+            ModelChoice(id: "bro", name: "Bro", line: "The Pixel Voice server on this Mac: audio straight through, no local model.", selected: model == "bro"),
+        ]
+        return s
     }
 
     /// In the preview, sending adds your message and a made-up reply, so the motion can be tried.
     private var actions: ConversationActions {
         var a = ConversationActions()
         a.send = { text in
-            if screen == .home || (screen == nil && first == .home) { state = Self.ready; screen = .working }
             state.items.append(ConversationItem(id: UUID().uuidString, at: Date(), kind: .message(user: true, text: text, linkURL: nil, linkLabel: nil)))
             state.live = LiveRun(detail: "Thinking", started: Date(), steps: [])
             Task { @MainActor in
-                try? await Task.sleep(for: .seconds(1.2))
+                try? await Task.sleep(for: .seconds(1.4))
                 state.live = nil
                 let reply = "Here is how I’d make it: one screen, two big numbers, a tap adds a point and a long press takes one away. Shall I build it?"
                 var shown = ""
@@ -84,31 +111,10 @@ struct PreviewRoot: View {
         }
         a.approve = { id, _ in state.items.removeAll { $0.id == id } }
         a.deny = { id in state.items.removeAll { $0.id == id } }
+        a.pickModel = { model = $0 }
+        a.sendNow = { id in state.queued.removeAll { $0.id == id } }
+        a.removeQueued = { id in state.queued.removeAll { $0.id == id } }
         return a
-    }
-
-    private func pill(working: Bool) -> some View {
-        GlassGroup {
-            HStack(spacing: 8) {
-                Button {} label: {
-                    HStack(spacing: 5) {
-                        Text("Violet with ChatGPT")
-                        Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Violet.inkSoft)
-                    }
-                }
-                .buttonStyle(GlassPill())
-                Button {} label: {
-                    HStack(spacing: 7) {
-                        Circle().fill(working ? Violet.live : Violet.ink).frame(width: 6, height: 6)
-                        Text("Violet phone")
-                        Text(working ? "building" : "here").foregroundStyle(Violet.inkSoft)
-                    }
-                }
-                .buttonStyle(GlassPill())
-                AppearanceKey(appearance: $appearance)
-            }
-        }
-        .padding(.top, 9)
     }
 
     static var ready: ConversationState {
@@ -120,6 +126,23 @@ struct PreviewRoot: View {
     }
 
     static func at(_ seconds: Double) -> Date { Date().addingTimeInterval(-400 + seconds) }
+
+    static let oldChats: [ChatRecord] = [
+        ChatRecord(id: UUID(), title: "A moon lander with real gravity", started: Date().addingTimeInterval(-86400), ended: Date().addingTimeInterval(-86000), lines: [
+            SavedLine(user: true, text: "Make me a moon lander with real gravity"),
+            SavedLine(user: false, text: "It’s on your phone: tilt to steer, hold to burn. The moon pulls at 1.62 m/s², as it does."),
+            SavedLine(user: true, text: "Make the fuel run out faster"),
+            SavedLine(user: false, text: "Done. You now have twelve seconds of burn; the gauge turns orange at three."),
+        ]),
+        ChatRecord(id: UUID(), title: "Habit tracker colours", started: Date().addingTimeInterval(-3 * 86400), ended: Date().addingTimeInterval(-3 * 86400 + 600), lines: [
+            SavedLine(user: true, text: "Can the habit tracker use softer colours?"),
+            SavedLine(user: false, text: "It uses three greys now, and one orange for today."),
+        ]),
+        ChatRecord(id: UUID(), title: "What can my phone run", started: Date().addingTimeInterval(-6 * 86400), ended: Date().addingTimeInterval(-6 * 86400 + 300), lines: [
+            SavedLine(user: true, text: "What can my phone run?"),
+            SavedLine(user: false, text: "Rust and Python apps, with the screen, touch, sound and the network. I build them on this Mac."),
+        ]),
+    ]
 
     /// Mid-way: a build running, a yes it needs, a reply being written, a follow-up waiting.
     static var working: ConversationState {
@@ -136,13 +159,19 @@ struct PreviewRoot: View {
                 title: "Share Scorekeeper to the store?",
                 detail: "It becomes a public repository on your GitHub, tagged for the Violet store. Anyone can install it.",
                 reason: ""))),
+            ConversationItem(id: "8", at: at(-3000), kind: .build(BuildCardState(
+                title: "Moon lander", status: .done, position: 4, detail: "",
+                steps: ["Wrote it: 340 lines of Rust", "Built it in 11s"], seconds: 52, started: nil))),
+            ConversationItem(id: "9", at: at(-9000), kind: .build(BuildCardState(
+                title: "Habit tracker", status: .failed, position: 3, detail: "The build stopped: a missing font. Try again and I’ll use the system one.",
+                steps: ["Wrote it: 180 lines of Python"], seconds: 31, started: nil, retryLabel: "try again"))),
         ]
         s.streaming = "While it builds: the scores are kept on the phone, so a game survives"
         s.queued = [QueuedMessage(text: "Make the numbers bigger too")]
         return s
     }
 
-    /// Done: built, on the phone, and a reply.
+    /// Done: built, on the phone, and the ring at rest beside the last reply.
     static var done: ConversationState {
         var s = ready
         s.items = [
@@ -153,9 +182,7 @@ struct PreviewRoot: View {
                 steps: ["Looked in the store", "Wrote it: 212 lines of Rust", "Built it in 9s"],
                 seconds: 48, started: nil))),
             ConversationItem(id: "6", at: at(60), kind: .message(user: false, text: "It’s on your phone. Tap a side to score; hold to take a point back. Want team names?", linkURL: nil, linkLabel: nil)),
-            ConversationItem(id: "7", at: at(90), kind: .message(user: true, text: "Yes, and let me pick their colours", linkURL: nil, linkLabel: nil)),
         ]
-        s.live = LiveRun(detail: "Looking at the app’s code", started: Date().addingTimeInterval(-4), steps: [])
         return s
     }
 }

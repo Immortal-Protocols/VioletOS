@@ -12,16 +12,21 @@ final class Dictation: ObservableObject {
     /// loudness now, 0 to 1
     @Published private(set) var level: Double = 0
     @Published private(set) var problem: String?
+    /// the last second or so of loudness, newest last, for a meter
+    @Published private(set) var history = [Double](repeating: 0, count: 44)
 
     private let engine = AVAudioEngine()
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
     private let recognizer = SFSpeechRecognizer()
     private var smoothed: Float = 0
+    /// which listening this is, so a late answer from an earlier one cannot stop it
+    private var session = UUID()
 
     func toggle() { listening ? stop() : start() }
 
     func start() {
+        guard !listening else { return }
         problem = nil
         SFSpeechRecognizer.requestAuthorization { status in
             DispatchQueue.main.async {
@@ -65,9 +70,11 @@ final class Dictation: ObservableObject {
             return
         }
         listening = true
+        let now = UUID()
+        session = now
         task = recognizer.recognitionTask(with: request) { [weak self] result, error in
             DispatchQueue.main.async {
-                guard let self else { return }
+                guard let self, self.session == now else { return }
                 if let result { self.text = result.bestTranscription.formattedString }
                 if error != nil || result?.isFinal == true { self.finish() }
             }
@@ -85,7 +92,11 @@ final class Dictation: ObservableObject {
         let raw = max(0, min(1, (db + 80) / 70))
         smoothed = 0.8 * smoothed + 0.2 * raw
         let value = Double(smoothed)
-        DispatchQueue.main.async { self.level = value }
+        DispatchQueue.main.async {
+            self.level = value
+            self.history.removeFirst()
+            self.history.append(value)
+        }
     }
 
     func stop() {
@@ -93,8 +104,15 @@ final class Dictation: ObservableObject {
         finish()
     }
 
+    /// Stops and forgets what was heard.
+    func cancel() {
+        finish()
+        text = ""
+    }
+
     private func finish() {
         guard listening else { return }
+        session = UUID()
         engine.stop()
         engine.inputNode.removeTap(onBus: 0)
         task?.finish()
@@ -102,5 +120,6 @@ final class Dictation: ObservableObject {
         request = nil
         listening = false
         level = 0
+        history = [Double](repeating: 0, count: history.count)
     }
 }

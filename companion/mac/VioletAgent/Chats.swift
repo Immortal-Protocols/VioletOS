@@ -1,0 +1,129 @@
+// Chats and builders: what the sidebar lists. A chat is a stretch of the conversation with your agent: "New chat"
+// puts the current one away under its first words and starts the window empty again. (The agent itself keeps one
+// memory per phone, so a new chat is a clean page, not a forgotten past.) Builders are the builds and tasks the
+// agent runs, running or done. Kept per phone in its folder as chats.json.
+import Foundation
+import SwiftUI
+
+struct SavedLine: Codable, Equatable {
+    let user: Bool
+    let text: String
+}
+
+struct ChatRecord: Codable, Identifiable, Equatable {
+    let id: UUID
+    var title: String
+    let started: Date
+    let ended: Date
+    let lines: [SavedLine]
+}
+
+/// What the main area shows.
+enum AgentPlace: Hashable {
+    case current
+    case chat(UUID)
+    case builder(String)
+}
+
+final class ChatStore: ObservableObject {
+    @Published private(set) var chats: [ChatRecord] = []
+    /// the current chat holds what was said since this moment
+    @Published private(set) var since: Date = .distantPast
+    private let file: URL?
+
+    private struct Saved: Codable { var chats: [ChatRecord]; var since: Date }
+
+    init(folder: URL?) {
+        file = folder?.appendingPathComponent("chats.json")
+        if let file, let data = try? Data(contentsOf: file), let saved = try? JSONDecoder().decode(Saved.self, from: data) {
+            chats = saved.chats
+            since = saved.since
+        }
+    }
+
+    private static var stores: [ObjectIdentifier: ChatStore] = [:]
+    /// One per phone, kept in its folder.
+    static func of(_ model: AgentModel) -> ChatStore {
+        if let s = stores[ObjectIdentifier(model)] { return s }
+        let s = ChatStore(folder: model.support)
+        stores[ObjectIdentifier(model)] = s
+        return s
+    }
+
+    /// For the preview: made-up chats, kept in memory.
+    init(preview chats: [ChatRecord]) {
+        file = nil
+        self.chats = chats
+    }
+
+    /// Puts what was said in the current chat away under its first words, and starts an empty one.
+    func newChat(from items: [ConversationItem]) {
+        let lines: [SavedLine] = items.compactMap {
+            if case .message(let user, let text, _, _) = $0.kind { return SavedLine(user: user, text: text) }
+            return nil
+        }
+        if let first = lines.first(where: \.user) ?? lines.first {
+            let title = Self.title(first.text)
+            let started = items.first.map { $0.at == .distantPast ? Date() : $0.at } ?? Date()
+            chats.insert(ChatRecord(id: UUID(), title: title, started: started, ended: Date(), lines: lines), at: 0)
+        }
+        since = Date()
+        save()
+    }
+
+    func delete(_ id: UUID) {
+        chats.removeAll { $0.id == id }
+        save()
+    }
+
+    static func title(_ text: String) -> String {
+        let words = text.split(separator: " ").prefix(7).joined(separator: " ")
+        let trimmed = words.trimmingCharacters(in: .punctuationCharacters.union(.whitespaces))
+        return trimmed.prefix(1).uppercased() + trimmed.dropFirst()
+    }
+
+    private func save() {
+        guard let file else { return }
+        try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? JSONEncoder().encode(Saved(chats: chats, since: since)).write(to: file, options: .atomic)
+    }
+}
+
+extension ChatRecord {
+    /// An old chat as the conversation view draws it.
+    var state: ConversationState {
+        var s = ConversationState()
+        s.readOnly = true
+        s.canCompose = false
+        s.online = true
+        s.items = lines.enumerated().map { i, line in
+            ConversationItem(id: "\(id)-\(i)", at: started.addingTimeInterval(Double(i)),
+                             kind: .message(user: line.user, text: line.text, linkURL: nil, linkLabel: nil))
+        }
+        return s
+    }
+}
+
+/// A builder in the sidebar: a build or task, its title and where it is.
+struct BuilderSummary: Identifiable, Equatable {
+    let id: String
+    let build: BuildCardState
+
+    var stage: String {
+        switch build.status {
+        case .queued: return "Waiting"
+        case .running: return build.detail.isEmpty ? "Building" : build.detail
+        case .done: return "On your phone"
+        case .failed: return "Needs you"
+        case .stopped: return "Stopped"
+        }
+    }
+
+    static func from(_ items: [ConversationItem]) -> [BuilderSummary] {
+        items.compactMap { item in
+            if case .build(let b) = item.kind { return BuilderSummary(id: item.id, build: b) }
+            return nil
+        }
+        .sorted { ($0.build.status == .running ? 0 : 1) < ($1.build.status == .running ? 0 : 1) }
+    }
+}

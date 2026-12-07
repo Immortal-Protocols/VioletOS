@@ -24,6 +24,18 @@ struct ConversationState {
     /// the reply that has just finished streaming: it takes the place of the streamed words without a transition,
     /// and the ring that spoke it settles over it and fades
     var settledID: String?
+    /// the minds the agent can use, for the model menu in the composer
+    var models: [ModelChoice] = []
+    /// an old chat, read but not written in
+    var readOnly = false
+}
+
+/// One mind the agent can use: a name and one plain line (as ChatGPT's picker sets them out, read with REA).
+struct ModelChoice: Identifiable, Equatable {
+    let id: String
+    let name: String
+    let line: String
+    var selected = false
 }
 
 struct LiveRun: Equatable {
@@ -78,6 +90,7 @@ struct ConversationActions {
     var retryBuild: (String) -> Void = { _ in }
     var approve: (String, Bool) -> Void = { _, _ in }
     var deny: (String) -> Void = { _ in }
+    var pickModel: (String) -> Void = { _ in }
 }
 
 // MARK: from the model
@@ -166,18 +179,43 @@ final class ConversationLedger: ObservableObject {
 struct LiveConversation: View {
     @ObservedObject var model: AgentModel
     @ObservedObject var ledger: ConversationLedger
+    @ObservedObject var chats: ChatStore
     let discreet: Bool
     @Binding var draft: String
+    let pair: () -> Void
 
-    init(model: AgentModel, discreet: Bool, draft: Binding<String>) {
+    init(model: AgentModel, discreet: Bool, draft: Binding<String>, pair: @escaping () -> Void) {
         self.model = model
         self.ledger = ConversationLedger.of(model)
+        self.chats = ChatStore.of(model)
         self.discreet = discreet
         self._draft = draft
+        self.pair = pair
     }
 
     var body: some View {
-        AgentScreen(state: state, actions: actions, draft: $draft)
+        AgentShell(state: state, actions: actions, chats: chats, draft: $draft, phone: sidebarPhone, pair: pair) {
+            if let phone = model.phone { PhoneDetails(model: model, phone: phone, pair: pair) }
+        }
+    }
+
+    private var sidebarPhone: SidebarPhone {
+        let working = model.buildingApp || (model.textTurnStatus != .idle && model.textTurnStatus != .interrupted)
+        return SidebarPhone(name: model.phone?.displayName ?? "Your phone", online: model.online,
+                            state: model.buildingApp ? "building" : working ? "thinking" : (model.online ? "here" : "away"),
+                            working: working)
+    }
+
+    private var models: [ModelChoice] {
+        let signedIn = model.codexSignIn == .signedIn
+        return [
+            ModelChoice(id: "local", name: "Violet", line: "Inkling 2 Mini on this Mac. Private and quick; no account.",
+                        selected: model.backendKind == .local && !signedIn),
+            ModelChoice(id: "codex", name: "Violet with ChatGPT", line: "Harder turns and builds go to GPT 6.1 Terra Fast, on your ChatGPT plan.",
+                        selected: model.backendKind == .local && signedIn),
+            ModelChoice(id: "bro", name: "Bro", line: "The Pixel Voice server on this Mac: audio straight through, no local model.",
+                        selected: model.backendKind == .bro),
+        ]
     }
 
     private var state: ConversationState {
@@ -193,6 +231,7 @@ struct LiveConversation: View {
         s.live = ledger.live
         s.queued = ledger.queued
         s.settledID = ledger.settledID
+        s.models = models
         if model.textTurnStatus == .interrupted { s.notice = "The chat disconnected before the reply arrived." }
 
         var items: [ConversationItem] = model.lines.map {
@@ -221,6 +260,15 @@ struct LiveConversation: View {
         a.sendNow = { ledger.sendNow($0) }
         a.removeQueued = { ledger.remove($0) }
         a.stopBuild = { _ in model.stopBuilder() }
+        a.pickModel = { id in
+            switch id {
+            case "bro": model.setBackend(.bro)
+            case "codex":
+                model.setBackend(.local)
+                if model.codexSignIn != .signedIn { model.signInToCodex() }
+            default: model.setBackend(.local)
+            }
+        }
         a.retryBuild = { id in
             if id.hasPrefix("mission-"), let n = UInt64(id.dropFirst("mission-".count)),
                let job = model.missionBuilds.first(where: { $0.id == n }) {
