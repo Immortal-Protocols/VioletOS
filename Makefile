@@ -254,6 +254,7 @@ test-unit:
 	build/tests/tcbsplit/tcb_host
 	"$(HOST_RUSTC)" --edition=2021 --test -O -A non_upper_case_globals runtime/open/tests/broker_host.rs -o build/tests/tcbsplit/broker_host
 	build/tests/tcbsplit/broker_host
+	RUSTC="$(abspath $(HOST_RUSTC))" "$(abspath $(HOST_CARGO))" test --locked --manifest-path runtime/verify/Cargo.toml --target-dir build/tests/runtime-verify
 	cc -std=gnu11 -O1 -Wall -Wextra system/supervisor/test_open_recover.c -o build/tests/tcbsplit/open_recover
 	build/tests/tcbsplit/open_recover
 	python3 tools/test_open_contain.py

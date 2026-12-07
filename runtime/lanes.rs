@@ -1,10 +1,11 @@
 //! Shared request cells between Runtime and its service-specific workers.
 //! Release/acquire publishes a complete message across address spaces.
 use crate::protocol::*;
+use crate::router::{present_allowed, storage_route, StorageRoute};
 use core::{
     cell::UnsafeCell,
     sync::atomic::{
-        AtomicU32,
+        AtomicU32, AtomicU64,
         Ordering::{Acquire, Release, AcqRel},
     },
 };
@@ -63,6 +64,13 @@ extern "C" {
     fn touch_status() -> *const u8;
     fn touch_event(x: &mut u32, y: &mut u32, down: &mut bool) -> bool;
     fn app_checkpoint(region: u32, save: bool, value: &mut u32) -> bool;
+}
+/// The last eight bytes of the display lane, past the worker mark at 4080.
+fn presenter_word() -> &'static AtomicU64 {
+    unsafe { &*((BASE + 4096 + 4088) as *const AtomicU64) }
+}
+pub fn publish_presenter(token: u64) {
+    presenter_word().store(token, Release);
 }
 pub fn queue(lane: u32, index: u32, owner: u32, m: Message) -> bool {
     let c = cell(lane, index);
@@ -124,24 +132,32 @@ fn execute(lane: u32, owner: u32, mut m: Message) -> Message {
             r.key = down as u32;
             r
         }
-        6 if m.key == STATUS => Message::new(STORAGE_DIAGNOSTIC, 0, 0).call(3),
-        6 if m.key == SAVE => {
-            let mut v = m.value;
-            if unsafe { app_checkpoint(region(owner), m.op == EXECUTE, &mut v) } {
-                Message::result(v)
-            } else {
-                Message::error(OFFLINE)
+        6 => match storage_route(owner, &m) {
+            StorageRoute::Diagnostic => Message::new(STORAGE_DIAGNOSTIC, 0, 0).call(3),
+            StorageRoute::Checkpoint(region) => {
+                let mut v = m.value;
+                if unsafe { app_checkpoint(region, m.op == EXECUTE, &mut v) } {
+                    Message::result(v)
+                } else {
+                    Message::error(OFFLINE)
+                }
             }
+            StorageRoute::AppStore(op) => {
+                m.op = op;
+                m.call(3)
+            }
+            StorageRoute::File(op) => {
+                m.op = op;
+                m.call(3)
+            }
+            StorageRoute::Reject => Message::error(DENIED),
+        },
+        // A present queued just before a focus or sleep change is dropped here.
+        5 if present_allowed(owner, &m, presenter_word().load(Acquire)) => {
+            m.tail = [0; 8]; // The token is private to this lane.
+            m.call(4)
         }
-        6 if m.key == APPSTORE => {
-            m.op = STORAGE_APPS + (m.op == EXECUTE) as u32;
-            m.call(3)
-        }
-        6 => {
-            m.op = STORAGE_FILE + region(owner);
-            m.call(3)
-        }
-        5 => m.call(4),
+        5 => Message::error(DENIED),
         7 => {
             if matches!(m.key, RADIO | PROFILE | RELAY) && m.op == EXECUTE { m.arg = 0; }
             let reply = m.call(5);

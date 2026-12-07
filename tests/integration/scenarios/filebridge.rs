@@ -256,7 +256,7 @@ fn the_open_runtime_holds_no_storage_capability() {
     ));
     assert!(supervisor.contains("grant(&procs[FILES].task, FILES_SLOT_RUNTIME, procs[RUNTIME].ep, FILES_RUNTIME_BADGE, false);"));
     assert!(supervisor.contains("if (VM_AARCH64 && found[OPEN_RT] && !found[FILES])"));
-    let broker = include_str!("../../../runtime/process.rs");
+    let broker = include_str!("../../../runtime/router.rs");
     assert!(broker.contains("if who == FILES_BRIDGE || (who == OPEN_APPS && self.inventory & (1 << FILES_COMPONENT) == 0) =>"));
     // Every path under /data is the bridge's (vfs.rs `bridged`), and the
     // AArch64 runtime's own file layer refuses to lend one out.

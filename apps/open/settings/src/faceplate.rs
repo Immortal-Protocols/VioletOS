@@ -2824,25 +2824,30 @@ mod tests {
     /// finger carries was drawn with it at rest.
     #[test]
     fn a_back_key_let_go_as_its_page_goes_is_at_rest_when_the_page_comes_again() {
-        use std::time::Duration;
+        use std::time::{Duration, Instant};
         use violet::device::{TOUCH_DOWN, TOUCH_UP};
         look::wear(Settings::default());
         let st = Status::default();
         let old = Fonts::faceplate();
         let mut cv = Canvas::new(violet::W, violet::H);
         let mut menu = Menu::new();
+        let wait_at_rest = |menu: &Menu, message: &str| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while menu.animating() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(!menu.animating(), "{message}");
+        };
         menu.open("Look");
         menu.draw(&mut cv, &st, &old);
         touch_at(&mut menu, &st, TOUCH_DOWN, 30.0, 60.0);
         menu.draw(&mut cv, &st, &old);
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(!menu.animating(), "held all the way down");
+        wait_at_rest(&menu, "held all the way down");
         touch_at(&mut menu, &st, TOUCH_UP, 30.0, 60.0);
         assert_eq!(menu.page(), Page::Root, "back to the first page");
         menu.draw(&mut cv, &st, &old);
         assert!(menu.animating(), "the back key of Look comes back, unseen");
-        std::thread::sleep(Duration::from_millis(400));
-        assert!(!menu.animating());
+        wait_at_rest(&menu, "released key returns to rest");
         menu.open("Look");
         assert_eq!(menu.travel(PressKey::Back(menu.page()), false), 0.0, "at rest, not down");
         // a drag from the edge takes the press away

@@ -1,0 +1,115 @@
+name: Runtime formally verified
+
+# Heavy Kani proofs run on pushes to `main` (touching Runtime/gate/build) and on
+# manual `workflow_dispatch`, NOT on every pull request — keeping normal PR CI
+# (`ci.yml`) within its 5-minute budget. Fast Runtime routing regression tests
+# (`runtime/verify` `cargo test` and `broker_host.rs`) and AArch64 guest builds
+# (`services/check_aarch64.py`) run in `make test-unit` on every PR.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "runtime/**"
+      - "system/compositor/gate.rs"
+      - "image/packages/build.py"
+      - ".github/workflows/runtime-proofs.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runtime-proofs-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  KANI_VERSION: "0.68.0"
+  RUST_VERSION: "1.91.1"
+  # Bounded solver parallelism prevents CBMC/CaDiCaL OOM and runner disconnects
+  # on 4-core / 16 GiB GitHub-hosted runners.
+  KANI_JOBS: "1"
+
+jobs:
+  tests:
+    name: Policy tests and Runtime guest builds
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal \
+            --target aarch64-unknown-none --target armv7a-none-eabi
+          rustup default "$RUST_VERSION"
+      - name: Regression scenarios
+        working-directory: runtime/verify
+        run: cargo test --locked
+      - name: Runtime package compiles for AArch64 and AArch32 guests
+        # Same crate layout as image/packages/build.py, without linking.
+        run: |
+          mkdir -p build/ci
+          cat > build/ci/runtime.rs <<RS
+          #![no_std]
+          #![allow(dead_code)]
+          #[path="$PWD/runtime/protocol.rs"] mod protocol;
+          #[path="$PWD/runtime/process.rs"] mod process;
+          #[path="$PWD/runtime/lanes.rs"] mod lanes;
+          #[path="$PWD/runtime/router.rs"] mod router;
+          #[panic_handler] fn panic(_: &core::panic::PanicInfo) -> ! { loop {} }
+          #[no_mangle] pub extern "C" fn component_main(identity: u32) {
+              if identity >= 15 { lanes::work(identity - 15 + 4) } else { process::run() }
+          }
+          RS
+          rustc --edition=2021 --crate-type=staticlib --target=aarch64-unknown-none \
+            -Cpanic=abort -Copt-level=s -Dwarnings build/ci/runtime.rs -o build/ci/runtime-aarch64.a
+          rustc --edition=2021 --crate-type=staticlib --target=armv7a-none-eabi \
+            -Cpanic=abort -Copt-level=s -Dwarnings build/ci/runtime.rs -o build/ci/runtime-armv7a.a
+
+  proofs:
+    name: Kani proofs (${{ matrix.group }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        # Request proofs are grouped by operation; each group has one proof per admitted caller.
+        group: [subscribe, poll, forget, get, execute, other, core]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/kani
+            ~/.cargo/bin/cargo-kani
+            ~/.kani
+          key: kani-${{ env.KANI_VERSION }}-${{ runner.os }}
+      - name: Install Kani
+        run: |
+          if ! command -v cargo-kani >/dev/null; then
+            cargo install --locked kani-verifier@"$KANI_VERSION"
+          fi
+          cargo kani setup
+      - name: Prove the Runtime policy
+        working-directory: runtime/verify
+        env:
+          GROUP: ${{ matrix.group }}
+        run: |
+          if [ "$GROUP" = core ]; then
+            harnesses="startup_establishes_invariant startup_step_keeps_policy non_apps_are_refused
+                       worker_step_keeps_policy storage_regions_are_private display_shows_only_the_presenter"
+          else
+            harnesses="$GROUP::"
+          fi
+          args=()
+          for h in $harnesses; do args+=(--harness "proofs::$h"); done
+          # The larger poll and invalid-operation formulas exceeded the
+          # standard runners' resources with the default SAT solver.
+          if [ "$GROUP" = poll ] || [ "$GROUP" = other ]; then
+            args+=(--solver kissat)
+          fi
+          cargo kani -Z stubbing -j "$KANI_JOBS" --output-format terse "${args[@]}"

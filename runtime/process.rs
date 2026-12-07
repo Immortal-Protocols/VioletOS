@@ -1,56 +1,8 @@
+//! The Runtime process: connects the routing policy in router.rs to seL4 IPC,
+//! the shared request cells, Audio's snapshot page, and the supervisor health page.
 use crate::protocol::*;
-const LIFECYCLE: u32 = 7;
-// What is refused while the phone is locked (host-tested with the compositor).
-#[path = "../system/compositor/gate.rs"]
-mod gate;
-const _: () = assert!(
-    gate::EXECUTE == EXECUTE && gate::OPEN == OPEN && gate::QUIT == QUIT
-        && gate::INSTALL == INSTALL && gate::REMOVE == REMOVE && gate::RELAY == RELAY
-        && gate::PRESENT == PRESENT && gate::VOLUME == VOLUME && gate::PLAYBACK == PLAYBACK
-        && gate::MICROPHONE == MICROPHONE
-);
-#[derive(Default, Clone, Copy)]
-struct Stream {
-    id: u32,
-    last: Option<(u32, u32)>,
-}
-#[derive(Default, Clone, Copy)]
-struct Client {
-    serial: u32,
-    jobs: [Job; 7],
-    streams: [Stream; STREAMS],
-}
-#[derive(Default, Clone, Copy)]
-struct Job {
-    ticket: u32,
-    lane: u32,
-    result: Message,
-}
-fn service(key: u32) -> u32 {
-    match key {
-        SAVE | FILE_LIST..=FILE_DELETE | APPSTORE => 6,
-        PRESENT => 5,
-        SCAN | NETWORK | PROFILE | RADIO | RADIO_TEST | RELAY | WIFI_SECRET | LOCATION_FIX => 7,
-        POWER | POWER_KEY => 8,
-        CATALOG | INBOX | INSTALL | REMOVE => 9,
-        _ => 0,
-    }
-}
-fn job_slot(key: u32) -> usize {
-    service(key).saturating_sub(3) as usize
-}
-const STREAMS: usize = 6;
-const STREAM_KEYS: [u32; STREAMS] = [CONTACT, RADIO, POWER, VOLUME, PLAYBACK, MICROPHONE];
-/// The component whose inventory bit gates a key.
-fn component(key: u32) -> u32 {
-    match key {
-        RADIO | NETWORK | PROFILE | RADIO_TEST | SCAN | RELAY | WIFI_SECRET | LOCATION_FIX => 7,
-        POWER | POWER_KEY => 8,
-        SAVE | FILE_LIST..=FILE_DELETE | APPSTORE => 6,
-        VOLUME | PLAYBACK | MICROPHONE => AUDIO_COMPONENT,
-        _ => 0,
-    }
-}
+use crate::router::{Io, Out, Runtime};
+
 /// Audio answers commands between polls of its hardware, so Runtime calls it
 /// directly. Its state (GET VOLUME, PLAYBACK, MICROPHONE) Runtime reads from
 /// the page Audio publishes it in, so a read never waits for Audio's loop.
@@ -100,468 +52,77 @@ fn audio_page() -> *const u32 {
     static EMPTY: [u32; 64] = [0; 64];
     EMPTY.as_ptr()
 }
-fn ticket(c: &mut Client) -> u32 {
-    c.serial = c.serial.wrapping_add(1).max(1);
-    c.serial
-}
-struct Runtime {
-    inventory: u32,
-    focus: u32,
-    held: bool,
-    asleep: bool,
-    /// The Open Runtime's lock screen is up (it says so with each GET FOCUS),
-    /// or the phone slept and the Open Runtime has not answered since.
-    locked: bool,
-    /// The phone slept since the Open Runtime last asked for the focus: its
-    /// next GET FOCUS is answered 0 (screen off, so it locks) even if awake.
-    slept: bool,
-    ready: Message,
-    clients: [Client; 15],
-}
-impl Runtime {
-    /// The screen goes off. A passcode locks then, so the phone counts as
-    /// locked at once, not when the Open Runtime next polls.
-    fn sleep(&mut self) {
-        self.asleep = true;
-        self.mic_off();
-        if self.inventory & (1 << OPEN_COMPONENT) != 0 {
-            self.locked = true;
-            self.slept = true;
-        }
-    }
-    /// The screen comes on. Locked, it shows the open apps (the lock screen)
-    /// from this moment: the built-in screen in front before sleep gets no
-    /// touch, present or sound.
-    fn wake(&mut self) {
-        self.asleep = false;
-        if self.locked && self.focus != OPEN_APPS {
-            self.focus = OPEN_APPS;
-            self.mic_off();
-        }
-    }
-    /// A built-in client's present is still with Display (lane 5). Finished
-    /// ones are collected here for the client's POLL, as `run` would.
-    fn presenting(&mut self) -> bool {
-        let mut busy = false;
-        for (who, c) in self.clients.iter_mut().enumerate() {
-            let job = &mut c.jobs[job_slot(PRESENT)];
-            if who as u32 == OPEN_APPS || job.lane != 5 {
-                continue;
-            }
-            match crate::lanes::take(5, who as u32) {
-                Some(r) => {
-                    job.result = r;
-                    job.lane = 0;
-                }
-                None => busy = true,
-            }
-        }
-        busy
-    }
-    /// The microphone belongs to the app on screen: it stops when focus moves or the phone sleeps.
-    fn mic_off(&self) {
-        if self.inventory & (1 << AUDIO_COMPONENT) != 0 {
-            audio(Message::new(EXECUTE, MICROPHONE, MIC_OFF));
-        }
-    }
-    fn contact(&mut self, who: u32) -> Message {
-        // The Open Runtime's touches come from Display, which reads the
-        // controller first and keeps those of the lock screen, the passcode
-        // pad and the prompts (system/compositor/server.rs): none from here.
-        if who != self.focus || who == OPEN_APPS {
-            return Message::error(EMPTY);
-        }
-        let event = crate::lanes::sample(4, 16, who, Message::new(GET, CONTACT, 0));
-        if event.op != OK {
-            return Message::error(EMPTY);
-        }
-        let down = event.key != 0;
-        let pressed = down && !self.held;
-        self.held = down;
-        if !pressed {
-            return Message::error(EMPTY);
-        }
-        if self.asleep {
-            crate::lanes::take(8, 0);
-            crate::lanes::queue(8, 0, who, Message::new(EXECUTE, POWER, 0));
-            self.wake();
-            return Message::error(EMPTY);
-        }
-        event
-    }
-    fn forward(&mut self, who: u32, lane: u32, m: Message) -> Message {
-        if !crate::lanes::queue(lane, who, who, m) {
-            return Message::error(OFFLINE);
-        }
-        self.clients[who as usize].jobs[(lane - 3) as usize].lane = lane;
-        Message::error(BUSY)
-    }
-    fn dispatch(&mut self, who: u32, m: Message) -> Message {
-        let component = component(m.key);
-        if component != 0 && self.inventory & (1 << component) == 0 {
-            return Message::error(OFFLINE);
-        }
-        // The file bridge asks for Storage's lane, and for nothing else.
-        if who == FILES_BRIDGE && m.key != APPSTORE {
-            return Message::error(DENIED);
-        }
-        // Locked: nothing else comes to the front (system/compositor/gate.rs).
-        if self.locked && gate::locked_refuses(m.op, m.key, who == OPEN_APPS) {
-            return Message::error(DENIED);
-        }
-        match (m.op, m.key) {
-            (GET, WHOAMI) => Message::result(who),
-            // Which optional components are installed, one bit per component ID.
-            (GET, INVENTORY) => Message::result(self.inventory),
-            (GET, STATUS) => self.ready,
-            (GET, 0x4057) if who == LAUNCHER => unsafe {
-                let cell=(0x07400000 as *const u32).add(980);
-                let mut r=Message::result(cell.read_volatile());
-                r.arg=cell.add(1).read_volatile();
-                r.key=cell.add(2).read_volatile(); r
-            },
-            // The lock screen is the Open Runtime's: while it says it is up
-            // (and the screen is on), the open apps are in front, so no
-            // built-in screen is shown or touched behind the lock.
-            (GET, FOCUS) if who == OPEN_APPS && self.inventory & (1 << OPEN_COMPONENT) != 0 => {
-                // A sleep it has not seen: it hears 0 (and locks, if there is
-                // a passcode) now, even if the phone is awake again. Its word
-                // was chosen before that answer, so the lock stays until the
-                // next poll says what it decided.
-                if self.slept {
-                    self.slept = false;
-                    return Message::result(0);
-                }
-                self.locked = m.value == gate::LOCKED;
-                if !self.asleep {
-                    self.wake();
-                }
-                // It draws the lock screen once it is in front: not before a
-                // built-in app's present still with Display has finished.
-                let hold = self.asleep || (self.locked && self.presenting());
-                Message::result(if hold { 0 } else { self.focus })
-            }
-            (GET, FOCUS) => Message::result(if self.asleep { 0 } else { self.focus }),
-            (GET, SURFACE) => Message::result(0x06000000),
-            (GET, CATALOG | INBOX) | (EXECUTE, INSTALL | REMOVE) if who == LAUNCHER => {
-                self.forward(who, 9, m)
-            }
-            // A full-system update's check or switch ("OTA1"/"OTA2"), for the
-            // Open Runtime's `update` commands; the supervisor decides.
-            (EXECUTE, INSTALL) if who == OPEN_APPS && (m.value == 0x3141_544f || m.value == 0x3241_544f) => {
-                self.forward(who, 9, m)
-            }
-            // The Open Runtime is always running, so focus moves without a launch.
-            (EXECUTE, OPEN)
-                if who == LAUNCHER && m.value == OPEN_APPS
-                    && self.inventory & (1 << OPEN_COMPONENT) != 0 =>
-            {
-                self.focus = OPEN_APPS;
-                Message::result(0)
-            }
-            (EXECUTE, OPEN)
-                if (who == LAUNCHER && is_app(m.value))
-                    || ((is_app(who) || who == OPEN_APPS) && m.value == LAUNCHER) =>
-            {
-                let r = m.call(LIFECYCLE);
-                if r.op == OK {
-                    self.focus = m.value;
-                    self.mic_off();
-                }
-                r
-            }
-            (EXECUTE, QUIT) if who != LAUNCHER => {
-                let r = Message::new(EXECUTE, QUIT, who).call(LIFECYCLE);
-                if r.op == OK {
-                    self.focus = LAUNCHER;
-                    self.mic_off();
-                    let client = &mut self.clients[who as usize];
-                    client.streams = [Stream::default(); STREAMS];
-                    for job in &mut client.jobs {
-                        job.ticket = 0;
-                    }
-                }
-                r
-            }
-            // Storage's private files and checkpoints: not the Open
-            // Runtime's while the file bridge runs (it uses none of them).
-            (GET, FILE_LIST | FILE_READ) | (EXECUTE, FILE_WRITE | FILE_TRUNCATE | FILE_DELETE) | (GET | EXECUTE, SAVE)
-                if who != OPEN_APPS || self.inventory & (1 << FILES_COMPONENT) == 0 =>
-            {
-                self.forward(who, 6, m)
-            }
-            // Storage's window and lane are the file bridge's when it runs
-            // (AArch64): the Open Runtime, which forwards /data's calls
-            // there, holds no Storage capability (services/files).
-            (GET | EXECUTE, APPSTORE)
-                if who == FILES_BRIDGE || (who == OPEN_APPS && self.inventory & (1 << FILES_COMPONENT) == 0) =>
-            {
-                self.forward(who, 6, m)
-            }
-            (EXECUTE, PRESENT) if who == self.focus && !self.asleep => {
-                let mut req = Message::new(EXECUTE, PRESENT, who);
-                req.arg = m.value;
-                self.forward(who, 5, req)
-            }
-            // The Open Runtime's Wi-Fi settings (the "wifi" commands in
-            // /dev/violet/sys, which only /apps/wifi may use to join or leave).
-            (GET, LOCATION_FIX) if who == OPEN_APPS && (m.value == 0 || (self.focus == who && !self.asleep && !self.locked)) => self.forward(who, 7, m),
-            (GET, SCAN | PROFILE) | (EXECUTE, PROFILE) if who == OPEN_APPS => self.forward(who, 7, m),
-            // A network's credential (WPA3 password, 802.1X sign-in) for its next join.
-            (EXECUTE, WIFI_SECRET) if who == OPEN_APPS => self.forward(who, 7, m),
-            (EXECUTE, RADIO) if who == OPEN_APPS && m.value == 1 => self.forward(who, 7, m),
-            (GET, RADIO) => self.forward(who, 7, m),
-            (EXECUTE, RADIO) if who == LAUNCHER => self.forward(who, 7, m),
-            // Phone Internet: the Open Runtime asks for Settings (runtime/open/wifi.rs).
-            (GET | EXECUTE, RELAY) if who == LAUNCHER || who == OPEN_APPS => self.forward(who, 7, m),
-            // The raw power hardware (`power hw`): the Open Runtime only, which
-            // allows the cable and system apps (sysui.rs). Its pages start
-            // ADC conversions and busy loops at Power's priority.
-            (GET, POWER) if m.value & !0xff == POWER_HW && who != OPEN_APPS => Message::error(DENIED),
-            // Suspend to RAM's monitor questions and its record (`power spm`): the same.
-            (GET, POWER) if m.value & !0xff == POWER_SUSPEND && who != OPEN_APPS => Message::error(DENIED),
-            (GET, POWER) => self.forward(who, 8, m),
-            (GET, VOLUME | PLAYBACK | MICROPHONE) => audio(m),
-            // Volume is shared. Only the app on screen may change it, make sound
-            // or listen.
-            (EXECUTE, VOLUME | PLAYBACK | MICROPHONE) if who == self.focus && !self.asleep => audio(m),
-            (GET, POWER_KEY) if who == OPEN_APPS => self.forward(who, 8, m),
-            // Sleep (1), wake (0) and power off (2): the launcher, or the Open
-            // Runtime when the power key is pressed or Home's power sheet is
-            // confirmed (runtime/open/power.rs).
-            (EXECUTE, POWER) if (who == LAUNCHER || who == OPEN_APPS) && m.value <= 2 => {
-                if m.value == 1 {
-                    self.sleep();
-                } else {
-                    self.wake();
-                }
-                self.forward(who, 8, m)
-            }
-            // Wake locks for open apps (the Open Runtime names the app in arg).
-            (EXECUTE, POWER) if who == OPEN_APPS && m.value & !0xff == POWER_LOCK => self.forward(who, 8, m),
-            // The governor's mode, from the Open Runtime (only for the cable or a system app, sysui.rs).
-            (EXECUTE, POWER) if who == OPEN_APPS && m.value & !0xff == POWER_DVFS => self.forward(who, 8, m),
-            // A haptic pattern on the motor, from the Open Runtime (it plays the apps' signals,
-            // rate-limited there; runtime/open/haptic.rs, services/power/motor.rs).
-            (EXECUTE, POWER) if who == OPEN_APPS && m.value & !0xff == POWER_HAPTIC => self.forward(who, 8, m),
-            // Sleeps to RAM, automatic ones and the SPM's firmware choice (`power suspend`, `power spm-firmware`): the same.
-            (EXECUTE, POWER) if who == OPEN_APPS && matches!(m.value & !0xff, POWER_SUSPEND | POWER_SUSPEND_FIRMWARE | POWER_SUSPEND_AUTO) =>
-                self.forward(who, 8, m),
-            _ => Message::error(DENIED),
-        }
-    }
-}
-const BOOT_SLOT: u32 = 31; // App stream slots end at 30.
-struct Startup {
-    touch_pending: bool,
-    disk_pending: bool,
-    disk_reason_pending: bool,
-    disk_reason: Option<Message>,
-}
-impl Startup {
-    fn begin(inventory: u32) -> Self {
-        let touch_pending = crate::lanes::queue(4, BOOT_SLOT, LAUNCHER, Message::new(GET, STATUS, 0));
-        let disk_pending = inventory & (1 << 6) != 0
-            && crate::lanes::queue(6, BOOT_SLOT, WATCH, Message::new(GET, SAVE, 0));
-        Self { touch_pending, disk_pending, disk_reason_pending: false, disk_reason: None }
-    }
-    fn update(&mut self, status: &mut Message) {
-        if status.key == 0 { return; }
-        if self.touch_pending {
-            if let Some(r) = crate::lanes::take(4, BOOT_SLOT) {
-                status.put_text(&r.text());
-                self.touch_pending = false;
-            }
-        }
-        if self.disk_pending {
-            if let Some(r) = crate::lanes::take(6, BOOT_SLOT) {
-                status.arg = (r.op == OK) as u32;
-                self.disk_pending = false;
-                if r.op != OK {
-                    self.disk_reason_pending = crate::lanes::queue(6, BOOT_SLOT, WATCH, Message::new(GET, STATUS, 0));
-                }
-            }
-        }
-        if self.disk_reason_pending {
-            if let Some(r) = crate::lanes::take(6, BOOT_SLOT) {
-                self.disk_reason = Some(r);
-                self.disk_reason_pending = false;
-            }
-        }
-        if self.touch_pending || self.disk_pending || self.disk_reason_pending { return; }
-        if let Some(r) = self.disk_reason {
-            if status.text().starts_with(b"TOUCH READY") && r.op == OK && r.text()[0] != 0 {
-                status.put_text(&r.text());
-            }
-        }
-        status.key = 0;
-        publish_status(status);
-    }
-}
-fn publish_status(status: &Message) {
-    // Publish boot diagnostics in the unused tail of the supervisor health page.
-    // Only the supervisor copies this narrow record to the USB process.
-    unsafe {
-        let boot_status = 0x07400f80 as *mut u32;
-        for (i, chunk) in status.text().chunks_exact(4).enumerate() {
-            boot_status.add(i + 2).write_volatile(u32::from_le_bytes(chunk.try_into().unwrap()));
-        }
-        boot_status.add(1).write_volatile(status.arg);
-        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
-        boot_status.write_volatile(1);
-    }
-}
-/// Who may send `op` at all: apps, the Open Runtime and the file bridge.
-/// The file bridge asks for Storage's lane (GET or EXECUTE, checked again
-/// in `dispatch`) and polls or forgets that job's ticket; it subscribes to
-/// no stream.
-fn admits(who: u32, op: u32, key: u32) -> bool {
-    match who {
-        FILES_BRIDGE => matches!(op, POLL | FORGET) || (matches!(op, GET | EXECUTE) && key == APPSTORE),
-        _ => is_app(who) || who == OPEN_APPS,
-    }
-}
 
-/// POLL PROFILE can return a numeric snapshot while the Open Runtime's Radio
-/// ticket is BUSY. The worker uses its own cell (clients 1..14, streams 17..30).
-/// A sample left by a completed ticket cannot describe a later operation.
-fn busy_poll(who: u32, key: u32, job: &Job, sampled_ticket: &mut u32) -> Message {
-    if who == OPEN_APPS && key == PROFILE && job.lane == 7 {
-        const SAMPLE_CELL: u32 = 16;
-        if let Some(mut profile) = crate::lanes::take(7, SAMPLE_CELL) {
-            if *sampled_ticket == job.ticket && profile.op == OK && profile.arg & PROFILE_SWITCH != 0 {
-                profile.op = BUSY;
-                return profile;
-            }
-        }
-        if crate::lanes::queue(7, SAMPLE_CELL, OPEN_APPS, Message::new(GET, PROFILE, 0)) {
-            *sampled_ticket = job.ticket;
+struct Kernel;
+impl Io for Kernel {
+    fn queue(&mut self, lane: u32, index: u32, owner: u32, m: Message) -> bool {
+        crate::lanes::queue(lane, index, owner, m)
+    }
+    fn take(&mut self, lane: u32, index: u32) -> Option<Out> {
+        #[cfg(not(test))]
+        return crate::lanes::take(lane, index).map(Out::unlabelled);
+        #[cfg(test)]
+        return crate::lanes::take(lane, index).map(Out::local);
+    }
+    fn cancel_auto_join(&mut self) {
+        crate::lanes::cancel_auto_join();
+    }
+    fn audio(&mut self, m: Message) -> Message {
+        audio(m)
+    }
+    fn lifecycle(&mut self, m: Message) -> Message {
+        m.call(crate::router::LIFECYCLE)
+    }
+    fn supervisor_status(&mut self) -> Message {
+        unsafe {
+            let cell = (0x07400000 as *const u32).add(980);
+            let mut r = Message::result(cell.read_volatile());
+            r.arg = cell.add(1).read_volatile();
+            r.key = cell.add(2).read_volatile();
+            r
         }
     }
-    Message::error(BUSY)
-}
-
-pub fn run() -> ! {
-    let mut sampled_ticket = 0;
-    let inventory = crate::lanes::initialize(9, LAUNCHER, Message::new(GET, INVENTORY, 0)).value;
-    let mut startup = Startup::begin(inventory);
-    let mut status = Message::result(0);
-    status.key = 1;
-    status.put_text(b"STARTING SERVICES");
-    let mut rt = Runtime {
-        inventory,
-        focus: LAUNCHER,
-        held: false,
-        asleep: false,
-        locked: false,
-        slept: false,
-        ready: status,
-        clients: [Client::default(); 15],
-    };
-    loop {
-        let (who, m) = Message::receive(SERVER);
-        startup.update(&mut rt.ready);
-        if !admits(who, m.op, m.key) {
-            Message::error(DENIED).reply();
-            continue;
-        }
+    fn heartbeat(&mut self, who: u32, focus: u32) {
         unsafe {
             let health = 0x07400ff4 as *mut u32;
             let now = ticks();
             health.write_volatile(now);
-            if health.add(1).read_volatile() != rt.focus || who == rt.focus {
-                health.add(1).write_volatile(rt.focus);
+            if health.add(1).read_volatile() != focus || who == focus {
+                health.add(1).write_volatile(focus);
                 health.add(2).write_volatile(now);
             }
         }
-        let i = who as usize;
-        let c = &mut rt.clients[i];
-        match m.op {
-            SUBSCRIBE if STREAM_KEYS.contains(&m.key) => {
-                let index = STREAM_KEYS.iter().position(|&key| key == m.key).unwrap();
-                if m.key != CONTACT && rt.inventory & (1 << component(m.key)) == 0 {
-                    Message::error(OFFLINE).reply();
-                } else {
-                    if c.streams[index].id == 0 {
-                        let id = ticket(c);
-                        c.streams[index] = Stream { id, last: None };
-                    }
-                    Message::result(c.streams[index].id).reply();
-                }
+    }
+    fn publish_status(&mut self, status: &Message) {
+        // Publish boot diagnostics in the unused tail of the supervisor health page.
+        // Only the supervisor copies this narrow record to the USB process.
+        unsafe {
+            let boot_status = 0x07400f80 as *mut u32;
+            for (i, chunk) in status.text().chunks_exact(4).enumerate() {
+                boot_status
+                    .add(i + 2)
+                    .write_volatile(u32::from_le_bytes(chunk.try_into().unwrap()));
             }
-            POLL | FORGET if m.value != 0 && c.streams.iter().any(|s| s.id == m.value) => {
-                let index = c.streams.iter().position(|s| s.id == m.value).unwrap();
-                if m.op == FORGET {
-                    c.streams[index] = Stream::default();
-                    Message::result(0).reply();
-                    continue;
-                }
-                let key = STREAM_KEYS[index];
-                if key == CONTACT {
-                    rt.contact(who).reply();
-                    continue;
-                }
-                let state = if matches!(key, VOLUME | PLAYBACK | MICROPHONE) {
-                    audio(Message::new(GET, key, 0))
-                } else {
-                    crate::lanes::sample(
-                        if key == RADIO { 7 } else { 8 },
-                        16 + who,
-                        who,
-                        Message::new(GET, key, 0),
-                    )
-                };
-                let stream = &mut rt.clients[i].streams[index];
-                if state.op != OK {
-                    state.reply();
-                } else if stream.last == Some((state.value, state.arg)) {
-                    Message::error(EMPTY).reply();
-                } else {
-                    stream.last = Some((state.value, state.arg));
-                    state.reply();
-                }
-            }
-            POLL | FORGET if m.value != 0 => {
-                let Some(job) = c.jobs.iter_mut().find(|j| j.ticket == m.value) else {
-                    Message::error(INVALID).reply();
-                    continue;
-                };
-                if who == OPEN_APPS && job.lane == 7 && m.op == POLL && m.key == RADIO_CANCEL {
-                    crate::lanes::cancel_auto_join();
-                }
-                if job.lane != 0 {
-                    if let Some(r) = crate::lanes::take(job.lane, who) {
-                        job.result = r;
-                        job.lane = 0;
-                    } else if m.op == POLL {
-                        busy_poll(who, m.key, job, &mut sampled_ticket).reply();
-                        continue;
-                    }
-                }
-                job.ticket = 0;
-                if m.op == POLL {
-                    job.result.reply();
-                } else {
-                    Message::result(0).reply();
-                }
-            }
-            GET | EXECUTE => {
-                let slot = job_slot(m.key);
-                let job = &mut c.jobs[slot];
-                if job.ticket != 0 || (job.lane != 0 && crate::lanes::take(job.lane, who).is_none())
-                {
-                    Message::error(BUSY).reply();
-                    continue;
-                }
-                job.lane = 0;
-                let id = ticket(c);
-                c.jobs[slot].ticket = id;
-                Message::result(id).reply();
-                let r = rt.dispatch(who, m);
-                rt.clients[i].jobs[slot].result = r;
-            }
-            _ => Message::error(INVALID).reply(),
+            boot_status.add(1).write_volatile(status.arg);
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
+            boot_status.write_volatile(1);
         }
+    }
+    fn publish_presenter(&mut self, token: u64) {
+        crate::lanes::publish_presenter(token);
+    }
+    fn reply(&mut self, out: Out) {
+        out.m.reply();
+    }
+}
+
+pub fn run() -> ! {
+    let inventory = crate::lanes::initialize(9, LAUNCHER, Message::new(GET, INVENTORY, 0)).value;
+    let mut io = Kernel;
+    let mut rt = Runtime::start(inventory, &mut io);
+    loop {
+        let (who, m) = Message::receive(SERVER);
+        rt.handle(who, m, &mut io);
     }
 }
 
@@ -572,6 +133,7 @@ pub fn run() -> ! {
 mod tests {
     use super::*;
     use crate::harness::{sent, Sent};
+    use crate::router::{admits, busy_poll, gate, job_slot, Client, Job, Startup, Stream, LIFECYCLE};
 
     const APPS: [u32; 7] = [LAUNCHER, WATCH, 10, 11, 12, 13, APP_LAST];
     const EVERYONE: [u32; 8] = [LAUNCHER, WATCH, 10, 11, 12, 13, APP_LAST, OPEN_APPS];
@@ -584,25 +146,38 @@ mod tests {
         let p = Message::result(5).with_arg(PROFILE_SWITCH | 1);
         crate::lanes::PROFILE_SAMPLE.with(|s| s.set(Some(p)));
         for (owner, key, lane) in [(LAUNCHER, PROFILE, 7), (OPEN_APPS, RADIO, 7), (OPEN_APPS, PROFILE, 8)] {
-            assert_eq!(busy_poll(owner, key, &Job { lane, ..job }, &mut sampled).op, BUSY);
+            assert_eq!(busy_poll(owner, key, &Job { lane, ..job }, &mut sampled, &mut Kernel).m.op, BUSY);
             assert!(sent().is_empty());
         }
-        let stale = busy_poll(OPEN_APPS, PROFILE, &job, &mut sampled);
+        let stale = busy_poll(OPEN_APPS, PROFILE, &job, &mut sampled, &mut Kernel).m;
         assert_eq!((stale.op, stale.arg, sampled), (BUSY, 0, 8));
         assert_eq!(sent(), [Sent::Lane { lane: 7, owner: OPEN_APPS, op: GET, key: PROFILE }]);
         crate::lanes::PROFILE_SAMPLE.with(|s| s.set(Some(p)));
-        let fresh = busy_poll(OPEN_APPS, PROFILE, &job, &mut sampled);
+        let fresh = busy_poll(OPEN_APPS, PROFILE, &job, &mut sampled, &mut Kernel).m;
         assert_eq!((fresh.op, fresh.arg, fresh.value), (BUSY, PROFILE_SWITCH | 1, 5));
         assert!(sent().is_empty());
     }
 
     fn runtime(inventory: u32, focus: u32) -> Runtime {
-        Runtime { inventory, focus, held: false, asleep: false, locked: false, slept: false, ready: Message::result(0), clients: [Client::default(); 15] }
+        Runtime {
+            inventory,
+            focus,
+            held: false,
+            asleep: false,
+            locked: false,
+            slept: false,
+            contact_fresh: false,
+            presentation: u64::from(focus),
+            sampled_ticket: 0,
+            ready: Message::result(0),
+            startup: Startup::default(),
+            clients: [Client::default(); 15],
+        }
     }
     /// What one request did: the reply's code, and where it went.
     fn ask(rt: &mut Runtime, who: u32, op: u32, key: u32, value: u32) -> (u32, Vec<Sent>) {
         sent(); // forget earlier requests
-        let r = rt.dispatch(who, Message::new(op, key, value));
+        let r = rt.dispatch(who, Message::new(op, key, value), &mut Kernel);
         (r.op, sent())
     }
     fn denied(rt: &mut Runtime, who: u32, op: u32, key: u32, value: u32) -> bool {
@@ -720,7 +295,7 @@ mod tests {
         assert!(mic_off(&ask(&mut rt, LAUNCHER, EXECUTE, POWER, 1).1), "the phone sleeps");
         assert!(rt.asleep);
         // Asleep, nobody is in front.
-        assert_eq!(rt.dispatch(11, Message::new(GET, FOCUS, 0)).value, 0);
+        assert_eq!(rt.dispatch(11, Message::new(GET, FOCUS, 0), &mut Kernel).value, 0);
     }
 
     #[test]
@@ -881,7 +456,7 @@ mod tests {
         // Only the Open Runtime's own word locks: an app's GET FOCUS value is ignored.
         for who in APPS {
             let mut rt = runtime(ALL, LAUNCHER);
-            assert_eq!(rt.dispatch(who, Message::new(GET, FOCUS, gate::LOCKED)).value, LAUNCHER);
+            assert_eq!(rt.dispatch(who, Message::new(GET, FOCUS, gate::LOCKED), &mut Kernel).value, LAUNCHER);
             assert!(!rt.locked);
         }
         // A built-in screen is in front when the Open Runtime reports its lock
@@ -891,7 +466,7 @@ mod tests {
         let (code, went) = ask(&mut rt, OPEN_APPS, GET, FOCUS, gate::LOCKED);
         assert_eq!((code, rt.focus, rt.locked), (OK, OPEN_APPS, true));
         assert!(mic_off(&went));
-        assert_eq!(rt.dispatch(OPEN_APPS, Message::new(GET, FOCUS, gate::LOCKED)).value, OPEN_APPS);
+        assert_eq!(rt.dispatch(OPEN_APPS, Message::new(GET, FOCUS, gate::LOCKED), &mut Kernel).value, OPEN_APPS);
         // Behind the lock no built-in screen presents, is opened, or quits to the launcher.
         for who in APPS {
             assert_eq!(lane_of(&mut rt, who, EXECUTE, PRESENT, 0), None, "PRESENT by {who} while locked");
@@ -921,7 +496,7 @@ mod tests {
         assert_eq!(lane_of(&mut rt, OPEN_APPS, EXECUTE, INSTALL, 0x3141_544f), Some(9));
         assert_eq!(lane_of(&mut rt, OPEN_APPS, EXECUTE, POWER, POWER_LOCK), Some(8));
         // Unlocked: the open apps are still in front, and the screen can be handed back.
-        assert_eq!(rt.dispatch(OPEN_APPS, Message::new(GET, FOCUS, 0)).value, OPEN_APPS);
+        assert_eq!(rt.dispatch(OPEN_APPS, Message::new(GET, FOCUS, 0), &mut Kernel).value, OPEN_APPS);
         assert!(!rt.locked);
         assert_eq!(ask(&mut rt, OPEN_APPS, EXECUTE, OPEN, LAUNCHER).0, OK);
         assert_eq!(rt.focus, LAUNCHER);
@@ -929,28 +504,29 @@ mod tests {
         // wakes the phone); the lock is still remembered and still refuses.
         let mut rt = runtime(ALL, LAUNCHER);
         rt.asleep = true;
-        assert_eq!(rt.dispatch(OPEN_APPS, Message::new(GET, FOCUS, gate::LOCKED)).value, 0);
+        assert_eq!(rt.dispatch(OPEN_APPS, Message::new(GET, FOCUS, gate::LOCKED), &mut Kernel).value, 0);
         assert_eq!((rt.focus, rt.locked), (LAUNCHER, true));
         assert!(denied(&mut rt, LAUNCHER, EXECUTE, OPEN, 11));
         rt.asleep = false;
-        assert_eq!(rt.dispatch(OPEN_APPS, Message::new(GET, FOCUS, gate::LOCKED)).value, OPEN_APPS);
+        assert_eq!(rt.dispatch(OPEN_APPS, Message::new(GET, FOCUS, gate::LOCKED), &mut Kernel).value, OPEN_APPS);
         // Without the Open Runtime installed nobody can claim its identity's word.
         let mut rt = runtime(ALL & !(1 << OPEN_COMPONENT), LAUNCHER);
-        rt.dispatch(OPEN_APPS, Message::new(GET, FOCUS, gate::LOCKED));
+        rt.dispatch(OPEN_APPS, Message::new(GET, FOCUS, gate::LOCKED), &mut Kernel);
         assert_eq!((rt.focus, rt.locked), (LAUNCHER, false));
     }
 
     // ---- the lock at sleep and wake (system/compositor/gate.rs) ----
 
     fn poll(rt: &mut Runtime, locked: bool) -> u32 {
-        rt.dispatch(OPEN_APPS, Message::new(GET, FOCUS, locked as u32)).value
+        rt.dispatch(OPEN_APPS, Message::new(GET, FOCUS, locked as u32), &mut Kernel).value
     }
     fn press(rt: &mut Runtime, who: u32) -> Message {
         let mut down = Message::result(0);
         down.key = 1;
         crate::lanes::TOUCH.with(|t| t.set(Some(down)));
         rt.held = false;
-        let r = rt.contact(who);
+        rt.contact_fresh = true;
+        let r = rt.contact(who, &mut Kernel).m;
         crate::lanes::TOUCH.with(|t| t.set(None));
         r
     }
@@ -974,11 +550,13 @@ mod tests {
             let mut down = Message::result(0);
             down.key = 1;
             crate::lanes::TOUCH.with(|t| t.set(Some(down)));
-            assert_eq!(rt.contact(OPEN_APPS).op, EMPTY);
+            rt.contact_fresh = true;
+            assert_eq!(rt.contact(OPEN_APPS, &mut Kernel).m.op, EMPTY);
             // A built-in app in front still gets its own.
             rt.focus = 11;
             rt.locked = false;
-            assert_eq!(rt.contact(11).op, OK);
+            rt.contact_fresh = true;
+            assert_eq!(rt.contact(11, &mut Kernel).m.op, OK);
             crate::lanes::TOUCH.with(|t| t.set(None));
         }
     }
@@ -1076,7 +654,7 @@ mod tests {
         assert_eq!(poll(&mut rt, true), OPEN_APPS, "Display finished it");
         crate::lanes::DONE.with(|d| d.set(false));
         // The result was kept for 11's POLL.
-        assert_eq!((rt.clients[11].jobs[job_slot(PRESENT)].lane, rt.clients[11].jobs[job_slot(PRESENT)].result.op), (0, OK));
+        assert_eq!((rt.clients[11].jobs[job_slot(PRESENT)].lane, rt.clients[11].jobs[job_slot(PRESENT)].result.m.op), (0, OK));
         // Unlocked, nothing waits for anyone's present.
         let mut rt = runtime(ALL, OPEN_APPS);
         rt.clients[11].jobs[job_slot(PRESENT)].lane = 5;
@@ -1102,12 +680,12 @@ mod tests {
                 done.push(step);
                 rt.clients = [Client::default(); 15];
                 match step {
-                    Step::Sleep => { rt.dispatch(LAUNCHER, Message::new(EXECUTE, POWER, 1)); }
-                    Step::Wake => { rt.dispatch(LAUNCHER, Message::new(EXECUTE, POWER, 0)); }
+                    Step::Sleep => { rt.dispatch(LAUNCHER, Message::new(EXECUTE, POWER, 1), &mut Kernel); }
+                    Step::Wake => { rt.dispatch(LAUNCHER, Message::new(EXECUTE, POWER, 0), &mut Kernel); }
                     Step::Poll(l) => { poll(&mut rt, l); }
-                    Step::Open(t) => { rt.dispatch(LAUNCHER, Message::new(EXECUTE, OPEN, t)); }
+                    Step::Open(t) => { rt.dispatch(LAUNCHER, Message::new(EXECUTE, OPEN, t), &mut Kernel); }
                     Step::Touch => { let f = rt.focus; press(&mut rt, f); }
-                    Step::Quit => { let f = rt.focus; rt.dispatch(f, Message::new(EXECUTE, QUIT, 0)); }
+                    Step::Quit => { let f = rt.focus; rt.dispatch(f, Message::new(EXECUTE, QUIT, 0), &mut Kernel); }
                 }
                 if rt.locked && !rt.asleep {
                     assert_eq!(rt.focus, OPEN_APPS, "after {done:?}");
