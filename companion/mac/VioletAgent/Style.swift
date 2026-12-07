@@ -13,18 +13,22 @@ enum Violet {
     }
     private static func white(_ w: CGFloat, _ a: CGFloat = 1) -> NSColor { NSColor(white: w, alpha: a) }
 
-    // ground: aluminium, never pure white (gentle #f6f6f6, neo #f7f7f7); in the dark, ChatGPT's #131313
-    static let ground = pair(white(0.969), white(0.075))
-    /// a raised surface: the composer, cards (truffle, gentle #ffffff; dark #262626)
-    static let raised = pair(white(1), white(0.15))
+    private static func rgb(_ hex: UInt32) -> NSColor {
+        NSColor(srgbRed: CGFloat((hex >> 16) & 0xff) / 255, green: CGFloat((hex >> 8) & 0xff) / 255, blue: CGFloat(hex & 0xff) / 255, alpha: 1)
+    }
+
+    // ground: aluminium, never pure white (gentle #f6f6f6, neo #f7f7f7); in the dark the owner's slate (#101317 to #161d20)
+    static let ground = pair(white(0.969), rgb(0x161d20))
+    /// a raised surface: the composer, cards (truffle, gentle #ffffff; in the dark a step up the slate)
+    static let raised = pair(white(1), rgb(0x20282c))
     /// pills, keys at rest and your messages: ink at 5.5% over the ground (gentle #eeeeee)
     static let fill = pair(white(0, 0.055), white(1, 0.08))
     /// under the pointer: clearly more than at rest
     static let fillHover = pair(white(0, 0.095), white(1, 0.13))
     /// the one that is chosen: more again, so chosen, hovered and resting read apart
     static let fillSelected = pair(white(0, 0.11), white(1, 0.15))
-    /// the sidebar, a step off the ground
-    static let side = pair(white(0.935), white(0.105))
+    /// the sidebar, a step off the ground (in the dark, the slate's deep end)
+    static let side = pair(white(0.935), rgb(0x101317))
     // ink: by alpha, never a grey hex (neo 72% / 44%, truffle 80% / 60%)
     static let ink = pair(white(0, 0.84), white(1, 0.92))
     static let inkSoft = pair(white(0, 0.52), white(1, 0.6))
@@ -34,14 +38,25 @@ enum Violet {
     static let key = pair(white(0, 0.84), white(1, 0.92))
     /// what stands on the key
     static let onKey = pair(white(1), white(0.08))
-    /// one colour, only where something is live or is the voice key: a violet, the app's own name, softer than
-    /// the orange it replaces (#6c5ce7 in light, lifted to #8b7dff in the dark)
-    static let live = pair(NSColor(srgbRed: 0.424, green: 0.361, blue: 0.906, alpha: 1), NSColor(srgbRed: 0.545, green: 0.49, blue: 1, alpha: 1))
+    /// one colour, only for the talk key and where something is live: black (the default), the brand's red, or orange
+    static var live: Color {
+        switch KeyTone.current {
+        case .black: return key
+        case .red: return Color(red: 0.722, green: 0.161, blue: 0.122)      // #b8291f
+        case .orange: return Color(red: 0.925, green: 0.357, blue: 0.141)   // #ec5b24
+        }
+    }
+    /// what stands on the talk key
+    static var onLive: Color { KeyTone.current == .black ? onKey : .white }
 
-    // shapes
-    static let card: CGFloat = 24        // neo cards
-    static let bubble: CGFloat = 20      // your message (ChatGPT 16, gentle 15, a little rounder for the larger type)
-    static let composer: CGFloat = 26    // ChatGPT 28, 22 when one line
+    // shapes: the liquid look rounds them (neo cards 24, ChatGPT's composer 28); the Violet look keeps them tight
+    static var card: CGFloat { Look.current == .violet ? 8 : 24 }
+    static var bubble: CGFloat { Look.current == .violet ? 8 : 20 }
+    static var composer: CGFloat { Look.current == .violet ? 10 : 26 }
+    /// the shape of a small control: a capsule, or a tight rounded rectangle in the Violet look
+    static var pill: AnyShape { Look.current == .violet ? AnyShape(RoundedRectangle(cornerRadius: 6, style: .continuous)) : AnyShape(Capsule(style: .continuous)) }
+    /// the shape of a round key
+    static var round: AnyShape { Look.current == .violet ? AnyShape(RoundedRectangle(cornerRadius: 7, style: .continuous)) : AnyShape(Circle()) }
     static let column: CGFloat = 700     // ChatGPT 42–48 rem
 
     // motion: springs that start from where things are, so everything can be caught mid-way (Apple, ChatGPT)
@@ -61,7 +76,8 @@ enum Violet {
     // type: SF Pro at one weight for what is read; Space Grotesk Light, the agent's own face on the phone and the
     // site, for the few large words; small caps for labels (TE)
     static func text(_ size: CGFloat = 15) -> Font { .system(size: size, weight: .regular) }
-    static func display(_ size: CGFloat) -> Font { .custom("SpaceGrotesk-Light", size: size) }
+    /// the large words: Space Mono, set at its own spacing (nothing squeezed)
+    static func display(_ size: CGFloat) -> Font { .custom("SpaceMono-Regular", size: size) }
 
     /// Registers the bundled Space Grotesk (SIL Open Font License, Fonts/) for this process.
     static func registerFonts() {
@@ -108,8 +124,8 @@ struct Pill: ButtonStyle {
                 .padding(.horizontal, 13)
                 .frame(height: height)
                 .foregroundStyle(kind == .dark ? Violet.onKey : Violet.ink)
-                .background(Capsule(style: .continuous).fill(fill))
-                .contentShape(Capsule(style: .continuous))
+                .background(Violet.pill.fill(fill))
+                .contentShape(Violet.pill)
                 .scaleEffect(configuration.isPressed ? 0.98 : 1)
                 .opacity(enabled ? 1 : 0.4)
                 .animation(Violet.press, value: configuration.isPressed)
@@ -137,8 +153,8 @@ struct RoundKey: ButtonStyle {
             .font(.system(size: size * 0.44, weight: .semibold))
             .foregroundStyle(dark ? Violet.onKey : Violet.inkSoft)
             .frame(width: size, height: size)
-            .background(Circle().fill(dark ? Violet.key : Violet.fill))
-            .contentShape(Circle())
+            .background(Violet.round.fill(dark ? Violet.key : Violet.fill))
+            .contentShape(Violet.round)
             .scaleEffect(configuration.isPressed ? 0.94 : 1)
             .animation(Violet.press, value: configuration.isPressed)
     }
@@ -147,7 +163,10 @@ struct RoundKey: ButtonStyle {
 extension View {
     /// Apple's material where the system has it (Liquid Glass, macOS 26), a frosted raised surface where it does not.
     @ViewBuilder func glass(radius: CGFloat) -> some View {
-        if #available(macOS 26.0, *) {
+        if Look.current == .violet {
+            // the Violet look: a solid surface and one hairline, no glass
+            self.overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(Violet.line, lineWidth: 1))
+        } else if #available(macOS 26.0, *) {
             self.glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: radius, style: .continuous))
         } else {
             self.background(.regularMaterial, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
@@ -191,4 +210,20 @@ enum Appearance: String, CaseIterable, Identifiable {
     var symbol: String { self == .light ? "sun.max" : self == .dark ? "moon" : "circle.lefthalf.filled" }
     var next: Appearance { self == .system ? .light : self == .light ? .dark : .system }
     var name: String { self == .system ? "As the Mac is" : self == .light ? "Light" : "Dark" }
+}
+
+/// The look: Liquid (rounded, Liquid Glass) or Violet (the brand's: tight corners, solid surfaces, hairlines).
+enum Look: String, CaseIterable, Identifiable {
+    case liquid, violet
+    var id: String { rawValue }
+    var name: String { self == .liquid ? "Liquid glass" : "Violet" }
+    static var current: Look { Look(rawValue: UserDefaults.standard.string(forKey: "look") ?? "") ?? .liquid }
+}
+
+/// The talk key's colour.
+enum KeyTone: String, CaseIterable, Identifiable {
+    case black, red, orange
+    var id: String { rawValue }
+    var name: String { rawValue.capitalized }
+    static var current: KeyTone { KeyTone(rawValue: UserDefaults.standard.string(forKey: "keyTone") ?? "") ?? .black }
 }

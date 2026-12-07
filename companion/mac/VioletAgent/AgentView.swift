@@ -70,32 +70,47 @@ struct AgentScreen: View {
                           engine: presence)
                     .frame(width: 176, height: 176)
                     .matchedGeometryEffect(id: "ring", in: space)
-                Text("What should we make?")
-                    .font(Violet.display(42))
-                    .tracking(-1.3)
-                    .foregroundStyle(Violet.ink)
+                // the greeting at the largest size that fits on one line
+                ViewThatFits(in: .horizontal) {
+                    ForEach([34.0, 28, 23, 19], id: \.self) { size in
+                        Text("What should we make?").font(Violet.display(size)).foregroundStyle(Violet.ink).fixedSize()
+                    }
+                }
             }
             .padding(.bottom, 26)
             composer
-            HStack(spacing: 6) {
-                ForEach(["A scorekeeper", "Dice I can shake", "A habit tracker", "A moon lander"], id: \.self) { idea in
-                    Button(idea) {
-                        draft = "Make me " + idea.prefix(1).lowercased() + idea.dropFirst()
-                        focused = true
-                    }
-                    .buttonStyle(Pill())
-                    .disabled(!state.canCompose)
-                }
+            // the ideas: all four where they fit, fewer where they do not, never cut short
+            ViewThatFits(in: .horizontal) {
+                ideas(4)
+                ideas(3)
+                ideas(2)
             }
             .padding(.top, 16)
             if !state.canCompose {
                 Text(state.composeHint).font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft).padding(.top, 18)
+            }
+            if let trouble = voice.problem ?? dictation.problem {
+                Text(trouble).font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft).padding(.top, 12).transition(.resolve)
             }
             Spacer()
         }
         .padding(.horizontal, 32)
         .frame(maxWidth: Violet.column + 64)
         .frame(maxWidth: .infinity)
+    }
+
+    private func ideas(_ n: Int) -> some View {
+        HStack(spacing: 6) {
+            ForEach(Array(["A scorekeeper", "Dice I can shake", "A habit tracker", "A moon lander"].prefix(n)), id: \.self) { idea in
+                Button(idea) {
+                    draft = "Make me " + idea.prefix(1).lowercased() + idea.dropFirst()
+                    focused = true
+                }
+                .buttonStyle(Pill())
+                .fixedSize()
+                .disabled(!state.canCompose)
+            }
+        }
     }
 
     // MARK: thread
@@ -174,7 +189,7 @@ struct AgentScreen: View {
                 } else {
                     composer
                 }
-                if let notice = state.notice ?? dictation.problem ?? voice.ears.problem {
+                if let notice = state.notice ?? voice.problem ?? dictation.problem {
                     Text(notice).font(Violet.text(12)).foregroundStyle(Violet.inkSoft).transition(.resolve)
                 }
             }
@@ -269,7 +284,7 @@ struct AgentScreen: View {
 
     private var composer: some View {
         Composer(state: state, draft: $draft, focused: $focused, dictation: dictation, voice: voice, files: $files,
-                 send: send, pickModel: actions.pickModel, addModel: actions.addModel, toggleDictation: {
+                 send: send, queue: queueIt, pickModel: actions.pickModel, addModel: actions.addModel, toggleDictation: {
                      withAnimation(Violet.spring) {
                          if dictation.listening {
                              dictation.stop()
@@ -282,7 +297,10 @@ struct AgentScreen: View {
             .matchedGeometryEffect(id: "composer", in: space)
     }
 
-    private func send() {
+    private func send() { deliver(actions.send) }
+    private func queueIt() { deliver(actions.queue) }
+
+    private func deliver(_ go: (String) -> Void) {
         var text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         if !files.isEmpty {
             text += (text.isEmpty ? "" : "\n\n") + "Files on this Mac:\n" + files.map { "- " + $0.path }.joined(separator: "\n")
@@ -291,7 +309,7 @@ struct AgentScreen: View {
         if dictation.listening { dictation.stop() }
         withAnimation(Violet.lift) { draft = ""; files = [] }
         dictationBase = ""
-        actions.send(text)
+        go(text)
     }
 }
 
@@ -553,7 +571,7 @@ struct StepPill: View {
         .font(Violet.text(13))
         .padding(.horizontal, 13)
         .frame(height: 28)
-        .background(Capsule(style: .continuous).fill(done ? Violet.fill : Violet.raised))
+        .background(Violet.pill.fill(done ? Violet.fill : Violet.raised))
         .frame(maxWidth: 440, alignment: .leading)
     }
 }
@@ -676,7 +694,7 @@ private struct QueuedPill: View {
         .padding(.leading, 14)
         .padding(.trailing, 4)
         .frame(height: 32)
-        .background(Capsule(style: .continuous).fill(Violet.fill))
+        .background(Violet.pill.fill(Violet.fill))
     }
 }
 

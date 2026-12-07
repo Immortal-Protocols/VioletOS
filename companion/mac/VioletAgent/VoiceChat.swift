@@ -13,12 +13,15 @@ final class VoiceChat: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     @Published private(set) var muted = false
     /// one more for each word spoken, for the ring
     @Published private(set) var spoken = 0
+    /// why voice chat stopped, said plainly
+    @Published private(set) var problem: String?
     let ears = Dictation()
     var send: (String) -> Void = { _ in }
 
     private let mouth = AVSpeechSynthesizer()
     private var watch: AnyCancellable?
     private var relay: AnyCancellable?
+    private var trouble: AnyCancellable?
     private var pause: DispatchWorkItem?
 
     override init() {
@@ -27,6 +30,12 @@ final class VoiceChat: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         watch = ears.$text.dropFirst().sink { [weak self] text in self?.heard(text) }
         // what the ears hear redraws whatever shows the voice chat
         relay = ears.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+        // if the microphone or speech recognition is refused, voice chat ends and says why
+        trouble = ears.$problem.compactMap { $0 }.sink { [weak self] p in
+            guard let self, self.on else { return }
+            self.problem = p
+            self.end()
+        }
     }
 
     var on: Bool { phase != .off }
@@ -34,6 +43,7 @@ final class VoiceChat: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     func start() {
         guard phase == .off else { return }
         muted = false
+        problem = nil
         listen()
     }
 

@@ -150,7 +150,7 @@ struct PairSheet: View {
 
     var body: some View {
         VStack(spacing: 18) {
-            Text("Scan this with your phone").font(Violet.display(26)).tracking(-0.6).foregroundStyle(Violet.ink)
+            Text("Scan this with your phone").font(Violet.display(26)).foregroundStyle(Violet.ink)
             ZStack {
                 RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Color.white)
                 if let code = host.showingCode ?? (preview ? "violet-agent:preview" : nil),

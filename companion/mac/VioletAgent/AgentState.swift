@@ -84,6 +84,8 @@ struct ApprovalState: Equatable {
 
 struct ConversationActions {
     var send: (String) -> Void = { _ in }
+    /// Cmd-Return: wait for the agent to finish, then send
+    var queue: (String) -> Void = { _ in }
     var sendNow: (UUID) -> Void = { _ in }
     var removeQueued: (UUID) -> Void = { _ in }
     var stopBuild: (String) -> Void = { _ in }
@@ -158,7 +160,11 @@ final class ConversationLedger: ObservableObject {
 
     var busy: Bool { live != nil }
 
-    func send(_ text: String) {
+    /// Return: send now, even while it works.
+    func send(_ text: String) { model?.userTurn(text) }
+
+    /// Cmd-Return: wait in line while it works; sent when it is done.
+    func queue(_ text: String) {
         if busy { queued.append(QueuedMessage(text: text)) } else { model?.userTurn(text) }
     }
 
@@ -260,6 +266,7 @@ struct LiveConversation: View {
     private var actions: ConversationActions {
         var a = ConversationActions()
         a.send = { ledger.send($0) }
+        a.queue = { ledger.queue($0) }
         a.sendNow = { ledger.sendNow($0) }
         a.removeQueued = { ledger.remove($0) }
         a.stopBuild = { _ in model.stopBuilder() }
@@ -360,7 +367,7 @@ struct AddModelSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Add a model").font(Violet.display(28)).tracking(-0.6).foregroundStyle(Violet.ink)
+            Text("Add a model").font(Violet.display(28)).foregroundStyle(Violet.ink)
             Text("Models on this Mac stay private and work without an account. ChatGPT adds GPT 6.1 Terra Fast for the harder turns and builds.")
                 .font(Violet.text(13.5)).foregroundStyle(Violet.inkSoft).fixedSize(horizontal: false, vertical: true)
             HostLocalModelsView(host: AppDelegate.shared)

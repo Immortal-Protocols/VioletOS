@@ -54,7 +54,7 @@ struct PreviewRoot: View {
                 }
                 .sheet(isPresented: $addingModel) {
                     VStack(alignment: .leading, spacing: 14) {
-                        Text("Add a model").font(Violet.display(28)).tracking(-0.6)
+                        Text("Add a model").font(Violet.display(28))
                         Text("In the app this lists the models to download or import on this Mac, and ChatGPT sign-in.")
                             .font(Violet.text(13.5)).foregroundStyle(Violet.inkSoft)
                         HStack { Spacer(); Button("Done") { addingModel = false }.buttonStyle(Pill(kind: .dark)) }
@@ -120,7 +120,16 @@ struct PreviewRoot: View {
                 state.settledID = id
                 state.streaming = nil
                 state.items.append(ConversationItem(id: id, at: Date(), kind: .message(user: false, text: reply, linkURL: nil, linkLabel: nil)))
+                // what waited in line goes now
+                if !state.queued.isEmpty {
+                    let next = state.queued.removeFirst()
+                    actions.send(next.text)
+                }
             }
+        }
+        let send = a.send
+        a.queue = { text in
+            if state.live != nil || state.streaming != nil { state.queued.append(QueuedMessage(text: text)) } else { send(text) }
         }
         a.approve = { id, _ in state.items.removeAll { $0.id == id } }
         a.deny = { id in state.items.removeAll { $0.id == id } }

@@ -28,6 +28,7 @@ enum RingPlace: String, CaseIterable, Identifiable {
         case .named: return "Above, with the agent’s name"
         }
     }
+    var short: String { self == .beside ? "Beside" : self == .above ? "Above" : "With name" }
 }
 
 struct AgentShell<PhonePage: View>: View {
@@ -46,6 +47,9 @@ struct AgentShell<PhonePage: View>: View {
     @AppStorage("sidebar") private var sidebar = true
     @AppStorage("appearance") private var appearance: Appearance = .system
     @AppStorage("ringPlace") private var ringPlace: RingPlace = .beside
+    @AppStorage("look") private var look: Look = .liquid
+    @AppStorage("keyTone") private var keyTone: KeyTone = .black
+    @State private var settings = false
 
     /// the current chat: what was said since the last New chat
     private var current: ConversationState {
@@ -58,6 +62,24 @@ struct AgentShell<PhonePage: View>: View {
 
     var body: some View {
         HStack(spacing: 0) {
+            shell
+        }
+        // the look and the key colour are read as the views draw: a change redraws everything
+        .id("\(look.rawValue)-\(keyTone.rawValue)")
+        .background(Violet.ground)
+        .preferredColorScheme(appearance.scheme)
+        .environment(\.ringPlace, ringPlace)
+        .onAppear { place = start; tab = startTab }
+        .onChange(of: builders.map(\.id)) { _, ids in
+            if case .builder(let id) = place, !ids.contains(id) { place = .current }
+        }
+        .sheet(isPresented: $settings) {
+            SettingsSheet(look: $look, keyTone: $keyTone, appearance: $appearance, ringPlace: $ringPlace) { settings = false }
+                .preferredColorScheme(appearance.scheme)
+        }
+    }
+
+    @ViewBuilder private var shell: some View {
             if sidebar {
                 Sidebar(chats: chats.chats, hasCurrent: !current.items.isEmpty, builders: builders, place: $place,
                         newChat: newChat, hide: toggle,
@@ -78,14 +100,6 @@ struct AgentShell<PhonePage: View>: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .animation(.easeOut(duration: 0.18), value: place)
             .animation(.easeOut(duration: 0.18), value: tab)
-        }
-        .background(Violet.ground)
-        .preferredColorScheme(appearance.scheme)
-        .environment(\.ringPlace, ringPlace)
-        .onAppear { place = start; tab = startTab }
-        .onChange(of: builders.map(\.id)) { _, ids in
-            if case .builder(let id) = place, !ids.contains(id) { place = .current }
-        }
     }
 
     // MARK: the bar on top
@@ -104,19 +118,9 @@ struct AgentShell<PhonePage: View>: View {
             Spacer(minLength: 8)
             Tabs(selection: $tab)
             Spacer(minLength: 8)
-            Menu {
-                Picker("The ring", selection: $ringPlace) {
-                    ForEach(RingPlace.allCases) { Text($0.name).tag($0) }
-                }
-                .pickerStyle(.inline)
-            } label: {
-                Image(systemName: "circle.dotted").font(.system(size: 13)).frame(width: 30, height: 30)
-            }
-            .menuStyle(.button)
-            .buttonStyle(RoundKey(dark: false, size: 30))
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .help("Where the ring stands")
+            Button { settings = true } label: { Image(systemName: "gearshape") }
+                .buttonStyle(RoundKey(dark: false, size: 30))
+                .help("Settings")
             AppearanceKey(appearance: $appearance)
         }
         .padding(.horizontal, 12)
@@ -157,7 +161,7 @@ struct AgentShell<PhonePage: View>: View {
     private var phoneTab: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
-                Text(phone?.name ?? "No phone yet").font(Violet.display(40)).tracking(-1).foregroundStyle(Violet.ink)
+                Text(phone?.name ?? "No phone yet").font(Violet.display(32)).foregroundStyle(Violet.ink)
                 if let phone {
                     HStack(spacing: 8) {
                         Circle().fill(phone.working ? Violet.live : (phone.online ? Violet.ink : Violet.inkFaint)).frame(width: 7, height: 7)
@@ -212,18 +216,18 @@ struct Tabs: View {
                         .frame(height: 28)
                         .background {
                             if selection == t {
-                                Capsule(style: .continuous).fill(Violet.raised)
+                                Violet.pill.fill(Violet.raised)
                                     .shadow(color: .black.opacity(0.06), radius: 2, y: 1)
                                     .matchedGeometryEffect(id: "tab", in: lift)
                             }
                         }
-                        .contentShape(Capsule())
+                        .contentShape(Violet.pill)
                 }
                 .buttonStyle(.plain)
             }
         }
         .padding(3)
-        .background(Capsule(style: .continuous).fill(Violet.fill))
+        .background(Violet.pill.fill(Violet.fill))
     }
 }
 
@@ -393,5 +397,44 @@ extension EnvironmentValues {
     var ringPlace: RingPlace {
         get { self[RingPlaceKey.self] }
         set { self[RingPlaceKey.self] = newValue }
+    }
+}
+
+/// Violet's settings: the look, the talk key's colour, light or dark, and where the ring stands.
+struct SettingsSheet: View {
+    @Binding var look: Look
+    @Binding var keyTone: KeyTone
+    @Binding var appearance: Appearance
+    @Binding var ringPlace: RingPlace
+    let close: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 22) {
+            Text("Settings").font(Violet.display(26)).foregroundStyle(Violet.ink)
+            choice("Look", "Liquid glass is rounded and lets the window show through; Violet is the brand’s: tight corners, solid surfaces, hairlines.") {
+                Picker("", selection: $look) { ForEach(Look.allCases) { Text($0.name).tag($0) } }.pickerStyle(.segmented).labelsHidden()
+            }
+            choice("Talk key", "The colour of the voice chat key, and of what is live.") {
+                Picker("", selection: $keyTone) { ForEach(KeyTone.allCases) { Text($0.name).tag($0) } }.pickerStyle(.segmented).labelsHidden()
+            }
+            choice("Appearance", nil) {
+                Picker("", selection: $appearance) { ForEach(Appearance.allCases) { Text($0.name).tag($0) } }.pickerStyle(.segmented).labelsHidden()
+            }
+            choice("The ring", "Where the agent’s ring stands beside its latest reply.") {
+                Picker("", selection: $ringPlace) { ForEach(RingPlace.allCases) { Text($0.short).tag($0) } }.pickerStyle(.segmented).labelsHidden()
+            }
+            HStack { Spacer(); Button("Done", action: close).buttonStyle(Pill(kind: .dark)).keyboardShortcut(.defaultAction) }
+        }
+        .padding(26)
+        .frame(width: 500)
+        .background(Violet.ground)
+    }
+
+    private func choice<C: View>(_ title: String, _ line: String?, @ViewBuilder _ control: () -> C) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(Violet.text(14).weight(.medium)).foregroundStyle(Violet.ink)
+            if let line { Text(line).font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft).fixedSize(horizontal: false, vertical: true) }
+            control()
+        }
     }
 }

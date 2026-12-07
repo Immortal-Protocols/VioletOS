@@ -20,7 +20,7 @@ struct BuilderView: View {
                         .opacity(running ? 1 : 0.55)
                     VStack(alignment: .leading, spacing: 6) {
                         Caps(builder.stage, color: running ? Violet.live : Violet.inkSoft)
-                        Text(build.title).font(Violet.display(36)).tracking(-1).foregroundStyle(Violet.ink)
+                        Text(build.title).font(Violet.display(36)).foregroundStyle(Violet.ink)
                         time
                     }
                 }

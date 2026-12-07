@@ -22,6 +22,8 @@ final class Dictation: ObservableObject {
     private var smoothed: Float = 0
     /// which listening this is, so a late answer from an earlier one cannot stop it
     private var session = UUID()
+    /// on-device recognition failed before it heard anything: use Apple's server recognition from now on
+    private var serverOnly = false
 
     func toggle() { listening ? stop() : start() }
 
@@ -51,7 +53,8 @@ final class Dictation: ObservableObject {
         guard let recognizer, recognizer.isAvailable else { problem = "Dictation isn’t available on this Mac right now."; return }
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
-        if recognizer.supportsOnDeviceRecognition { request.requiresOnDeviceRecognition = true }
+        let onDevice = recognizer.supportsOnDeviceRecognition && !serverOnly
+        request.requiresOnDeviceRecognition = onDevice
         self.request = request
         text = ""
         let input = engine.inputNode
@@ -76,6 +79,15 @@ final class Dictation: ObservableObject {
             DispatchQueue.main.async {
                 guard let self, self.session == now else { return }
                 if let result { self.text = result.bestTranscription.formattedString }
+                if let error, onDevice, self.text.isEmpty {
+                    // the Mac could not recognise on the device (its speech model may not be there yet): once more, through Apple
+                    NSLog("Violet dictation: on-device recognition failed (%@); trying server recognition", error.localizedDescription)
+                    self.serverOnly = true
+                    self.finish()
+                    self.start()
+                    return
+                }
+                if let error { NSLog("Violet dictation: %@", error.localizedDescription) }
                 if error != nil || result?.isFinal == true { self.finish() }
             }
         }

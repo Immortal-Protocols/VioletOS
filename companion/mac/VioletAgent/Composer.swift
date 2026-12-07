@@ -17,6 +17,7 @@ struct Composer: View {
     @ObservedObject var voice: VoiceChat
     @Binding var files: [URL]
     let send: () -> Void
+    let queue: () -> Void
     let pickModel: (String) -> Void
     let addModel: () -> Void
     let toggleDictation: () -> Void
@@ -55,10 +56,12 @@ struct Composer: View {
                     .focused(focused)
                     .disabled(!state.canCompose || voice.on)
                     .opacity(voice.on ? 0 : 1)
-                    // Return sends; Shift-Return (or Option-Return) starts a new line
+                    // Return sends; Cmd-Return queues it for when the agent is done; Shift-Return starts a new line
                     .onKeyPress(.return, phases: .down) { press in
                         if press.modifiers.contains(.shift) || press.modifiers.contains(.option) {
                             draft.append("\n")
+                        } else if press.modifiers.contains(.command) {
+                            queue()
                         } else {
                             send()
                         }
@@ -121,7 +124,7 @@ struct Composer: View {
             }
             .buttonStyle(ActionKey(tone: empty ? .live : .ink))
             .disabled(!state.canCompose || dictation.listening && empty)
-            .help(empty ? "Voice chat" : "Send")
+            .help(empty ? "Voice chat" : "Send (Return) · queue it for after (⌘Return)")
             .accessibilityLabel(empty ? "Voice chat" : "Send")
             .animation(Violet.spring, value: empty)
         }
@@ -184,10 +187,10 @@ struct ActionKey: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: 14, weight: .semibold))
-            .foregroundStyle(tone == .live ? Color.white : Violet.onKey)
+            .foregroundStyle(tone == .live ? Violet.onLive : Violet.onKey)
             .frame(width: 32, height: 32)
-            .background(Circle().fill(tone == .live ? Violet.live : Violet.key))
-            .contentShape(Circle())
+            .background(Violet.round.fill(tone == .live ? Violet.live : Violet.key))
+            .contentShape(Violet.round)
             .scaleEffect(configuration.isPressed ? 0.92 : 1)
             .animation(Violet.press, value: configuration.isPressed)
             .animation(Violet.spring, value: tone == .live)
@@ -200,10 +203,10 @@ struct MicKey: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: 14, weight: .medium))
-            .foregroundStyle(on ? Color.white : Violet.inkSoft)
+            .foregroundStyle(on ? Violet.onLive : Violet.inkSoft)
             .frame(width: 32, height: 32)
-            .background(Circle().fill(on ? Violet.live : Violet.fill))
-            .contentShape(Circle())
+            .background(Violet.round.fill(on ? Violet.live : Violet.fill))
+            .contentShape(Violet.round)
             .scaleEffect(configuration.isPressed ? 0.92 : 1)
             .animation(Violet.press, value: configuration.isPressed)
             .animation(Violet.spring, value: on)
@@ -220,7 +223,7 @@ struct ModelPill: View {
     var body: some View {
         Button { open.toggle() } label: {
             HStack(spacing: 4) {
-                Text(models.first(where: \.selected)?.name ?? "Violet")
+                Text(models.first(where: \.selected)?.name ?? "Violet").lineLimit(1).truncationMode(.tail)
                 Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Violet.inkSoft)
             }
         }
@@ -288,6 +291,6 @@ private struct FileChip: View {
         .font(Violet.text(12.5))
         .padding(.horizontal, 10)
         .frame(height: 28)
-        .background(Capsule(style: .continuous).fill(Violet.fill))
+        .background(Violet.pill.fill(Violet.fill))
     }
 }
