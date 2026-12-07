@@ -1,13 +1,13 @@
 """Home, Settings and Music in QEMU, driven by touch.
 
 First boot, with the fixture's watchdog armed: Home comes up by itself; its
-Settings icon opens Settings, where Date & Time picks Tokyo (a shared setting
+Settings icon opens Settings, where Date & Time picks New York (a shared setting
 kept in /data), the Wi-Fi page scans the virtual networks, and Agent Apps
 opens. Back on Home, Music opens and starts (when the image has it). Then the
 watchdog was kept fed and Touch met no controller faults (what
 test_guest.py --spi normal --watchdog-enabled checks; make test-ci runs only
 this test, so CI boots once fewer). Second boot on the same disk: Settings
-starts with Tokyo still chosen.
+starts with New York still chosen.
 
 `--arch aarch64` runs the same two boots on the AArch64 build of the system
 (targets/qemu64/stack.py, `make qemu-image`).
@@ -87,19 +87,17 @@ time.sleep(2)
 open_icon("settings")
 until("Settings root shown", lambda: "settings: root shown, city=" in everything(), 60)
 if STAGE == "second":
-    if "settings: root shown, city=Tokyo" not in everything():
+    if "settings: root shown, city=New York" not in everything():
         fail("the city chosen before the restart was lost")
-    print("settings: Tokyo kept across the restart", file=sys.stderr)
+    print("settings: New York kept across the restart", file=sys.stderr)
     sys.exit(0)
 time.sleep(2)
 settings_open("Date & Time")
 until("Date & Time opens", lambda: "settings: Time" in everything())
 time.sleep(1.5)
-_drag(1250, 400)
-_drag(1250, 400)
-time.sleep(2.0)
-tap(360, 1122)  # Tokyo (row 16 in Faceplate Date & Time scrolled to max_scroll=924)
-until("Tokyo chosen", lambda: "settings: time city Tokyo" in everything())
+# Pick a different time zone from the visible city rows without depending on scroll inertia.
+tap(360, 994)  # New York (row 5 at the top of Date & Time)
+until("New York chosen", lambda: "settings: time city New York" in everything())
 back_to_menu("back on the menu")
 settings_open("Wi-Fi")
 until("Wi-Fi scans", lambda: "wifi: found" in everything(), 30)
