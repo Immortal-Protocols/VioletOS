@@ -21,6 +21,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let screen = PreviewScreen.requested { AnyView(PreviewRoot(host: AppDelegate.shared, first: screen)) }
             else { AnyView(HostWindow(host: AppDelegate.shared)) }
         }
+        Snapshot.openPreviewIfNeeded {
+            PreviewRoot(host: AppDelegate.shared, first: PreviewScreen.requested ?? .agent)
+        }
     }
 }
 

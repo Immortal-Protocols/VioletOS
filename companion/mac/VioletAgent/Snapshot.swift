@@ -51,6 +51,30 @@ enum Snapshot {
         }
     }
 
+    /// `--preview` without `--snapshot`: when no window has appeared (macOS gives a second copy of the app none
+    /// while another is running), opens one of its own so the preview can be seen anyway.
+    static func openPreviewIfNeeded<Root: View>(_ root: @escaping () -> Root) {
+        guard directory == nil, PreviewScreen.requested != nil else { return }
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.5))
+            guard !NSApp.windows.contains(where: { $0.isVisible && $0.frame.width > 300 }) else { return }
+            let w = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+                             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+                             backing: .buffered, defer: false)
+            w.titlebarAppearsTransparent = true
+            w.titleVisibility = .hidden
+            w.title = "Violet Agent · preview"
+            w.appearance = NSAppearance(named: .darkAqua)
+            w.contentView = NSHostingView(rootView: root().preferredColorScheme(.dark))
+            w.isReleasedWhenClosed = false
+            w.center()
+            w.makeKeyAndOrderFront(nil)
+            NSApp.setActivationPolicy(.regular)
+            NSApp.activate(ignoringOtherApps: true)
+            window = w
+        }
+    }
+
     @MainActor private static func write(_ window: NSWindow, to url: URL) {
         guard let frameView = window.contentView else { return }
         // Sheets draw in their own windows: put them over the parent at their place.
