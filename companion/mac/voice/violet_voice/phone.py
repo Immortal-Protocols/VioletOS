@@ -154,7 +154,7 @@ def decode_screenshot(r: dict) -> tuple[Image.Image | None, dict]:
 
     info = {
         k: r.get(k)
-        for k in ("status", "errorCode", "width", "height", "displayWidth", "displayHeight", "packageName")
+        for k in ("status", "errorCode", "reason", "width", "height", "displayWidth", "displayHeight", "packageName")
         if k in r
     }
     if r.get("status") != "ok":
@@ -402,6 +402,8 @@ class VioletPhone:
         self._apps = []
         self._apps_at = 0.0
         self.look_status = ""
+        self.look_error = ""
+        self.look_info = {}
         self.workspace = Workspace(self)
 
     @property
@@ -463,17 +465,33 @@ class VioletPhone:
         with self._lock:
             self._sessions.pop(name, None)
 
-    def capture(self):
-        shot = self.call("screenshot")
+    def capture(self, mode=None):
+        shot = self.call("screenshot", mode=mode) if mode else self.call("screenshot")
         return self._decode(shot)
 
-    def look(self, view=None):
-        image, info = self.capture()
-        self.look_status = info.get("status", "")
+    def look(self, view=None, mode=None):
+        image, info = self.capture(mode=mode)
+        self.look_info = dict(info) if isinstance(info, dict) else {}
+        self.look_status = self.look_info.get("status", "")
+        if image is None:
+            self.look_error = (
+                self.look_info.get("reason")
+                or self.look_info.get("errorCode")
+                or self.look_status
+                or "No screenshot available"
+            )
+        else:
+            self.look_error = ""
         return image
 
-    def screenshot_png(self, marks=False, view=None) -> bytes:
-        image = self.look()
+    def stop_screen_share(self):
+        return self.call("screen_share_stop")
+
+    def screen_share_status(self):
+        return self.call("screen_share_status")
+
+    def screenshot_png(self, marks=False, view=None, mode=None) -> bytes:
+        image = self.look(mode=mode)
         if image is None:
             return b""
         out = io.BytesIO()

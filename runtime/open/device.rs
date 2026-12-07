@@ -2646,22 +2646,111 @@ impl Runtime {
             Some("frames") => alloc::format!("{} {}", super::touch::describe(&self.ring), self.frames.report(sys::now_ns())),
             // `bench tap X Y N`: N synthetic presses on the app in front;
             // `bench drag X Y DY N`: N drags of DY pixels over 250 ms each.
-            // The agent's eyes and finger, for the owner's requests ("open my timer and start it"):
-            // "screenshot" writes what the panel shows, at half size (360 x 800 RGB), to
-            // /tmp/.agent-screen; "gesture X1 Y1 X2 Y2 MS" touches the screen (a tap when the
-            // points are the same). Only the agent (/apps/agent) may use them.
+            // The foreground app's name, without capturing any pixels (agent only).
+            Some("front") => {
+                let image_agent = self.apps[i].as_ref().is_some_and(|a| {
+                    !a.new_hash && !self.fs.from_layer(&a.path) && a.path == super::appstore::INSTALLER
+                });
+                if !image_agent {
+                    return String::from("error only the agent may query the foreground app\n");
+                }
+                if !self.focused || super::trusted_ui::locked() || super::trusted_ui::covers() || self.power.asleep {
+                    return String::from("error unavailable\n");
+                }
+                let front = self.foreground.and_then(|f| self.apps[f].as_ref()).map_or("apps", |a| a.name.as_str());
+                return alloc::format!("ok {}\n", front);
+            }
+            // Explicit screen-share control: revoke immediately or query active share.
+            Some("screen-access") => {
+                let app = self.apps[i].as_ref().unwrap();
+                let image = !app.new_hash && !self.fs.from_layer(&app.path);
+                return self.screen_access_command(app.pid, image && app.path == super::wifi::SETTINGS_APP, image && app.path == super::appstore::INSTALLER, words)
+            }
+            Some("screen-share") => match words.next() {
+                Some("stop") => {
+                    super::trusted_ui::screen_share_revoke();
+                    self.cancel_display_capture();
+                    let _ = self.fs.unlink("/tmp/.agent-screen", false);
+                    return String::from("ok\n");
+                }
+                Some("status") => {
+                    return match super::trusted_ui::screen_share_active() {
+                        Some((_, owner, one_shot)) => alloc::format!("active {} {}\n", owner, if one_shot { "once" } else { "app" }),
+                        None => String::from("off\n"),
+                    };
+                }
+                _ => return String::from("error usage: screen-share stop|status\n"),
+            },
+            // The agent's eyes and finger, for the owner's requests:
+            // "screenshot [once|app]" captures ONLY the explicitly user-authorized foreground
+            // app's own private Surface (never Display scanout, never sensitive system UI,
+            // never unrelated apps, never without Display-verified consent) into
+            // /tmp/.agent-screen; "gesture X1 Y1 X2 Y2 MS" touches the screen.
+            // Only the boot-image agent (/apps/agent) may use them.
             Some(verb @ ("screenshot" | "gesture")) => {
-                let path = self.apps[i].as_ref().map_or(String::new(), |a| a.path.clone());
-                if path != super::appstore::INSTALLER {
+                let image_agent = self.apps[i].as_ref().is_some_and(|a| {
+                    !a.new_hash && !self.fs.from_layer(&a.path) && a.path == super::appstore::INSTALLER
+                });
+                if !image_agent {
                     return String::from("error only the agent sees and touches the screen\n");
                 }
-                if !self.focused {
+                if verb == "screenshot" && words.clone().next() == Some("display") {
+                    words.next();
+                    let requester = self.apps[i].as_ref().unwrap().pid;
+                    return self.screenshot_display(requester, words);
+                }
+                if verb == "screenshot" {
+                    // Always clear any previously staged frame before checking authorization.
+                    let _ = self.fs.unlink("/tmp/.agent-screen", false);
+                }
+                if !self.focused || super::trusted_ui::locked() || super::trusted_ui::covers() || self.power.asleep {
                     return String::from("error the open apps are not on screen\n");
                 }
                 if verb == "screenshot" {
-                    let mut rgb = Vec::with_capacity(360 * 800 * 3);
+                    let one_shot = match words.next() {
+                        None | Some("app") => false,
+                        Some("once") => true,
+                        _ => return String::from("error usage: screenshot [app|once]\n"),
+                    };
+                    let Some(fg) = self.foreground else {
+                        return String::from("error no_foreground_app\n");
+                    };
+                    let Some((fg_pid, fg_owner, fg_name)) = self.apps[fg].as_ref().map(|a| (a.pid, a.owner.clone(), a.name.clone())) else {
+                        return String::from("error no_foreground_app\n");
+                    };
+                    let fg_image = self.profile(fg).origin == super::policy::Origin::Image;
+                    let fg_priv = fg_image
+                        && (self.holds(fg, Cap::System)
+                            || self.holds(fg, Cap::WifiAdmin)
+                            || self.holds(fg, Cap::Hci)
+                            || self.holds(fg, Cap::Biometrics));
+                    if !super::sysui::screen_share_target_allowed(&fg_owner, fg_image, fg_priv) {
+                        return String::from("error sensitive_ui\n");
+                    }
+                    match super::trusted_ui::screen_share_consume(fg_pid, &fg_owner) {
+                        Ok(_) => {}
+                        Err("wrong_app") => return String::from("error wrong_app\n"),
+                        Err("revoked") => return String::from("error revoked\n"),
+                        Err(_) => {
+                            let reason = self.request_screen_share(fg, one_shot);
+                            return alloc::format!("error {}\n", reason);
+                        }
+                    }
+                    let Some(s) = self.apps[fg].as_ref().and_then(|a| a.surface.as_ref()) else {
+                        return String::from("error no_frame\n");
+                    };
+                    if !s.has_frame {
+                        return String::from("error no_frame\n");
+                    }
+                    let cap_bytes = (WIDTH / 2) * (HEIGHT / 2) * 3;
+                    let mut rgb = Vec::new();
+                    if rgb.try_reserve_exact(cap_bytes).is_err() {
+                        return String::from("error no_memory\n");
+                    }
+                    let mut row = [0u32; WIDTH];
+                    let base = s.shown as usize * BUFFER_BYTES;
                     for y in (0..HEIGHT).step_by(2) {
-                        let row = unsafe { core::slice::from_raw_parts((super::scanout::latest() as *const u32).add(y * WIDTH), WIDTH) };
+                        s.copy_span(base + y * STRIDE, row.as_mut_ptr() as usize, STRIDE);
                         for &p in row.iter().step_by(2) {
                             rgb.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
                         }
@@ -2669,8 +2758,7 @@ impl Runtime {
                     if let Some(f) = self.fs.writable("/tmp/.agent-screen", true, true, 0) {
                         *f = rgb;
                     }
-                    let front = self.foreground.and_then(|f| self.apps[f].as_ref()).map_or("apps", |a| a.name.as_str());
-                    return alloc::format!("ok 360 800 {} {} {}\n", WIDTH, HEIGHT, front);
+                    return alloc::format!("ok {} {} {} {} {}\n", WIDTH / 2, HEIGHT / 2, WIDTH, HEIGHT, fg_name);
                 }
                 let v: Vec<i32> = words.map(|w| w.parse::<i32>().unwrap_or(-1)).collect();
                 let inside = |x: i32, y: i32| (0..WIDTH as i32).contains(&x) && (0..HEIGHT as i32).contains(&y);

@@ -19,7 +19,7 @@ use std::cell::RefCell;
 
 pub const LOCK_FILE: &str = "/data/.lock";
 /// The colours Display draws in (system/compositor/ui.rs).
-pub use crate::display::ui::{ACCENT, BAND_BG, BG, HOME_BAND_BG, INK, PANEL};
+pub use crate::display::ui::{ACCENT, BAND_BG, BG, HOME_BAND_BG, INK, PANEL, SCREEN_SHARE_PILL, SCREEN_SHARE_X0, SCREEN_SHARE_X1};
 
 pub struct State {
     pub consent: sysui::Consent,
@@ -31,6 +31,9 @@ pub struct State {
     /// The pid of the app on screen (0: none).
     pub front: u32,
     pub asked: Option<(u32, u32)>,
+    pub screen_share: Option<(u32, String, bool)>,
+    pub screen_prompt: Option<(u32, String, bool)>,
+    pub screen_denied: Option<u32>,
     pub usb: bool,
     pub asleep: bool,
     /// What the disk keeps for /data (World::shutdown), held back while the
@@ -48,7 +51,7 @@ pub struct State {
 }
 thread_local!(static STATE: RefCell<State> = RefCell::new(fresh()));
 fn fresh() -> State {
-    State { consent: sysui::Consent::default(), notes: sysui::Notes::default(), word: 0, shown: Mode::App, front: 0, asked: None, usb: false, asleep: false, pending: None, other_answer: None, bt_up: None, answers: 0 }
+    State { consent: sysui::Consent::default(), notes: sysui::Notes::default(), word: 0, shown: Mode::App, front: 0, asked: None, screen_share: None, screen_prompt: None, screen_denied: None, usb: false, asleep: false, pending: None, other_answer: None, bt_up: None, answers: 0 }
 }
 pub fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     STATE.with(|s| f(&mut s.borrow_mut()))
@@ -84,9 +87,84 @@ pub fn mode() -> Mode {
 /// trusted_ui.rs `screen_off`, then Runtime's worker blanking the screen
 /// (power.rs asks Runtime for POWER 1; lanes.rs sends Display POWER 1).
 pub fn screen_off() {
-    with(|s| s.asleep = true);
+    with(|s| {
+        s.asleep = true;
+        s.screen_share = None;
+        s.screen_prompt = None;
+        s.screen_denied = None;
+    });
     call(Message::new(EXECUTE, SCREEN_SYNC, SYNC_ASLEEP));
     crate::display::blank();
+}
+pub fn screen_share_active() -> Option<(u32, String, bool)> {
+    with(|s| {
+        if s.word & ST_SCREEN_SHARE == 0 {
+            s.screen_share = None;
+            return None;
+        }
+        s.screen_share.clone()
+    })
+}
+pub fn screen_share_revoke() {
+    let prompt_pid = with(|s| {
+        s.screen_share = None;
+        s.screen_prompt.take().map(|(pid, _, _)| pid)
+    });
+    if let Some(pid) = prompt_pid {
+        call(Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(pid));
+    }
+    call(Message::new(EXECUTE, SCREEN_SHARE, SHARE_REVOKE));
+}
+pub fn screen_share_app_gone(pid: u32) -> bool {
+    let (withdraw, revoke) = with(|s| {
+        if s.screen_denied == Some(pid) {
+            s.screen_denied = None;
+        }
+        let w = if s.screen_prompt.as_ref().is_some_and(|(p, _, _)| *p == pid) {
+            s.screen_prompt = None;
+            true
+        } else {
+            false
+        };
+        let r = if s.screen_share.as_ref().is_some_and(|(p, _, _)| *p == pid) {
+            s.screen_share = None;
+            true
+        } else {
+            false
+        };
+        (w, r)
+    });
+    if withdraw {
+        call(Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(pid));
+    }
+    if revoke {
+        call(Message::new(EXECUTE, SCREEN_SHARE, SHARE_REVOKE));
+    }
+    withdraw || revoke
+}
+pub fn screen_share_consume(pid: u32, owner: &str) -> Result<bool, &'static str> {
+    let grant = with(|s| {
+        if s.word & ST_SCREEN_SHARE == 0 {
+            s.screen_share = None;
+        }
+        s.screen_share.clone()
+    });
+    match grant {
+        Some((gp, gowner, one_shot)) if gp == pid && gowner == owner => {
+            let r = call(Message::new(EXECUTE, SCREEN_SHARE, SHARE_CONSUME).with_arg(pid));
+            if r.op == OK {
+                if one_shot {
+                    with(|s| s.screen_share = None);
+                }
+                Ok(one_shot)
+            } else {
+                with(|s| s.screen_share = None);
+                Err("revoked")
+            }
+        }
+        Some(_) => Err("wrong_app"),
+        None => Err("none"),
+    }
 }
 pub fn screen_on() {
     with(|s| s.asleep = false);
@@ -205,6 +283,31 @@ impl Runtime {
             covered,
         }
     }
+    pub fn request_screen_share(&mut self, fg: usize, one_shot: bool) -> &'static str {
+        let Some((pid, owner)) = self.apps[fg].as_ref().map(|a| (a.pid, a.owner.clone())) else {
+            return "no_foreground_app";
+        };
+        if with(|s| if s.screen_denied == Some(pid) { s.screen_denied = None; true } else { false }) {
+            return "denied";
+        }
+        if let Some(ppid) = with(|s| s.screen_prompt.as_ref().map(|(p, _, _)| *p)) {
+            return if ppid == pid { "pending" } else { "busy" };
+        }
+        if with(|s| s.consent.prompt.is_some() || s.asked.is_some()) {
+            return "busy";
+        }
+        let (title, installed) = self.app_title(fg);
+        let cap = if one_shot { sysui::CAP_SCREEN_ONCE } else { sysui::CAP_SCREEN_APP };
+        let mut m = Message::new(EXECUTE, SCREEN_PROMPT, cap).with_arg(pid);
+        put_title(&mut m, &title);
+        m.tail[0] = installed as u8;
+        if call(m).op == OK {
+            with(|s| s.screen_prompt = Some((pid, owner, one_shot)));
+            "consent_required"
+        } else {
+            "busy"
+        }
+    }
     /// trusted_ui.rs `ui_may`.
     pub fn ui_may(&self, i: usize, line: &str) -> Result<(), &'static str> {
         let mut w = line.split_whitespace();
@@ -298,6 +401,14 @@ impl Runtime {
                 s.consent.cancel(pid);
             }
         });
+        if let Some(pid) = with(|s| s.screen_prompt.as_ref().map(|(p, _, _)| *p).filter(|&p| p != s.front)) {
+            with(|s| s.screen_prompt = None);
+            call(Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(pid));
+        }
+        if with(|s| s.word & ST_SCREEN_SHARE == 0 && s.screen_share.is_some()) {
+            with(|s| s.screen_share = None);
+            let _ = self.fs.unlink("/tmp/.agent-screen", false);
+        }
         // ui_prompt
         let (want, asked) = with(|s| (s.consent.prompt.as_ref().map(|p| (p.pid, p.cap.0)), s.asked));
         if want != asked {
@@ -335,6 +446,16 @@ impl Runtime {
         let (to, from) = (mode(), with(|s| s.shown));
         if to != from {
             with(|s| s.shown = to);
+            if from == Mode::App {
+                let _ = self.fs.unlink("/tmp/.agent-screen", false);
+                if matches!(to, Mode::Lock | Mode::Entry) {
+                    with(|s| {
+                        s.screen_share = None;
+                        s.screen_prompt = None;
+                        s.screen_denied = None;
+                    });
+                }
+            }
             crate::log!("trusted ui: {}", match to {
                 Mode::Lock => "locked",
                 Mode::Entry => "passcode pad",
@@ -359,6 +480,11 @@ impl Runtime {
             let set = with(|s| s.word & ST_PIN_SET != 0);
             crate::log!("trusted ui: {}", if set { "passcode set" } else { "passcode off" });
         }
+        if events & EV_SCREEN_REVOKED != 0 {
+            with(|s| s.screen_share = None);
+            let _ = self.fs.unlink("/tmp/.agent-screen", false);
+            crate::log!("trusted ui: screen share revoked");
+        }
         if events & EV_ANSWER != 0 {
             with(|s| s.answers += 1);
         }
@@ -370,6 +496,23 @@ impl Runtime {
                 s.other_answer = Some((answered, allow));
             });
             crate::log!("trusted ui: {}", if allow { "pairing confirmed" } else { "pairing refused" });
+        } else if events & EV_ANSWER != 0 && with(|s| s.screen_prompt.as_ref().is_some_and(|(p, _, _)| *p == answered)) {
+            let (pid, owner, one_shot) = with(|s| s.screen_prompt.take().unwrap());
+            let allow = events & EV_ALLOW != 0;
+            let granted = with(|s| allow && s.word & ST_SCREEN_SHARE != 0 && s.front == pid);
+            if granted {
+                with(|s| {
+                    s.screen_share = Some((pid, owner, one_shot));
+                    s.screen_denied = None;
+                });
+                crate::log!("trusted ui: screen share allowed");
+            } else {
+                with(|s| {
+                    s.screen_share = None;
+                    s.screen_denied = Some(pid);
+                });
+                crate::log!("trusted ui: screen share denied");
+            }
         } else if events & EV_ANSWER != 0 {
             let asked = with(|s| {
                 s.asked = None;
