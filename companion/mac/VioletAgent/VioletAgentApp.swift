@@ -10,6 +10,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     static let shared = HostModel()
     func applicationWillTerminate(_ notification: Notification) { AppDelegate.shared.stop() }
 
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        Violet.registerFonts()
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppDelegate.shared.start()
         Snapshot.runIfAsked {

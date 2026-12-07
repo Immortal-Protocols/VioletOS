@@ -2,6 +2,7 @@
 // 1x.tech/neo for the ground, the ink and the pills, truffle.net for the one dark key and its hover, apple.com for
 // the type and the material; and from ChatGPT's own app (taste/chatgpt-study.md, read with REA) for the chat's
 // proportions and springs. Apple's calm, Teenage Engineering's small caps and one orange.
+import CoreText
 import SwiftUI
 
 enum Violet {
@@ -42,9 +43,17 @@ enum Violet {
     /// a key pressed: to 0.98 in 160 ms (truffle)
     static let press = Animation.timingCurve(0.22, 1, 0.36, 1, duration: 0.16)
 
-    // type: SF Pro at one weight; the wide face for the few words that greet you; small caps for labels (TE)
+    // type: SF Pro at one weight for what is read; Space Grotesk Light, the agent's own face on the phone and the
+    // site, for the few large words; small caps for labels (TE)
     static func text(_ size: CGFloat = 15) -> Font { .system(size: size, weight: .regular) }
-    static func wide(_ size: CGFloat) -> Font { .system(size: size, weight: .light).width(.expanded) }
+    static func display(_ size: CGFloat) -> Font { .custom("SpaceGrotesk-Light", size: size) }
+
+    /// Registers the bundled Space Grotesk (SIL Open Font License, Fonts/) for this process.
+    static func registerFonts() {
+        for url in Bundle.main.urls(forResourcesWithExtension: "ttf", subdirectory: nil) ?? [] {
+            CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
+        }
+    }
 }
 
 /// A label in small capitals, tracked out, as on a Teenage Engineering panel.

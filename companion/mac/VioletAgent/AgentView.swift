@@ -38,15 +38,17 @@ struct AgentScreen: View {
 
     private func homeView(height: CGFloat) -> some View {
         VStack(spacing: 0) {
-            Spacer().frame(height: max(110, height * 0.30))
-            VStack(spacing: 10) {
-                Caps(state.phoneName.isEmpty ? "Violet" : "Violet · \(state.phoneName)", color: Violet.live)
+            Spacer().frame(height: max(60, height * 0.16))
+            VStack(spacing: 6) {
+                AgentRing(mode: state.heard.isEmpty ? (draft.isEmpty ? .idle : .listen) : .listen,
+                          pulse: draft.count + state.heard.count)
+                    .frame(width: 168, height: 168)
                 Text("What should we make?")
-                    .font(Violet.wide(30))
-                    .tracking(-0.4)
+                    .font(Violet.display(42))
+                    .tracking(-1.3)
                     .foregroundStyle(Violet.ink)
             }
-            .padding(.bottom, 28)
+            .padding(.bottom, 26)
             composer
                 .frame(maxWidth: Violet.column - 80)
             HStack(spacing: 6) {
@@ -84,9 +86,11 @@ struct AgentScreen: View {
                                 .id(item.id)
                         }
                         if let text = state.streaming {
-                            StreamingWords(text: text)
-                                .padding(.trailing, 48)
-                                .transition(.resolve)
+                            VStack(alignment: .leading, spacing: 4) {
+                                AgentRing(mode: .speak, pulse: text.count).frame(width: 34, height: 34).padding(.leading, -6)
+                                StreamingWords(text: text).padding(.trailing, 48)
+                            }
+                            .transition(.resolve)
                         }
                         if let live = state.live {
                             ThinkingRow(run: live)
@@ -336,8 +340,7 @@ private struct HeardRow: View {
     var body: some View {
         HStack(spacing: 8) {
             Spacer(minLength: 120)
-            Image(systemName: "waveform").font(.system(size: 11)).foregroundStyle(Violet.inkFaint)
-                .symbolEffect(.variableColor.iterative)
+            AgentRing(mode: .listen, pulse: text.count).frame(width: 26, height: 26)
             Text(text).font(Violet.text(15)).foregroundStyle(Violet.inkSoft)
         }
         .accessibilityLabel("Heard on the phone: \(text)")
@@ -350,8 +353,8 @@ private struct HeardRow: View {
 private struct ThinkingRow: View {
     let run: LiveRun
     var body: some View {
-        HStack(spacing: 10) {
-            LiveDot()
+        HStack(spacing: 8) {
+            AgentRing(mode: .think).frame(width: 34, height: 34).padding(.leading, -6)
             Shimmer(text: run.detail.isEmpty || run.detail == "working" ? "Thinking" : run.detail.prefix(1).uppercased() + run.detail.dropFirst())
             TimelineView(.periodic(from: .now, by: 1)) { t in
                 Text(Self.time(t.date.timeIntervalSince(run.started)))
