@@ -150,6 +150,7 @@ test-open-apps: qemu-image
 
 # Host unit tests (CI): each test finishes in well under a second.
 HOST_CARGO ?= $(or $(shell command -v cargo),$(dir $(HOST_RUSTC))cargo)
+
 .PHONY: test-unit
 test-unit:
 	@mkdir -p build/tests
@@ -340,6 +341,12 @@ endif
 	"$(HOST_RUSTC)" --edition=2021 --test -O -A dead_code system/sentinel/tests/sentinel_host.rs -o build/tests/sentinel/sentinel_host
 	build/tests/sentinel/sentinel_host
 	python3 tools/test_manifests.py
+	@# Formal verification suite (<5s, zero external dependencies):
+	@# seL4 Fogona capability-confinement proofs + live C-source mutation tests
+	@# (tools/cap_verify/) and pure-Rust exhaustive/BFS boundary proofs (tests/formal/).
+	$(PYTHON) -m tools.cap_verify --profile full
+	$(PYTHON) -m unittest discover -s tools/cap_verify -p 'test_*.py'
+	RUSTC="$(abspath $(HOST_RUSTC))" "$(abspath $(HOST_CARGO))" test --release --tests --manifest-path tests/formal/Cargo.toml
 	cd apps && RUSTC="$(abspath $(HOST_RUSTC))" "$(abspath $(HOST_CARGO))" test --release --locked --lib --bins -p violet -p home -p settings -p bitchat --target-dir ../build/host-tests
 	cd apps && RUSTC="$(abspath $(HOST_RUSTC))" "$(abspath $(HOST_CARGO))" test --release --locked --no-default-features --lib -p violet --target-dir ../build/host-tests -- wifi::tests::pmk_matches_ieee_test_vector
 
