@@ -64,8 +64,10 @@ def count(line):
 def contact(x, y):
     return bytes([9, x >> 4, y >> 4, ((x & 15) << 4) | (y & 15), 1, 1])
 def tap(x, y):
-    os.write(1, contact(x, y))
-    time.sleep(.04); os.write(1, bytes(6)); time.sleep(.5)
+    # Queue the release with the press. The fixture presents reports across
+    # guest polls, so a runner pause cannot turn the tap into a long press.
+    os.write(1, contact(x, y) + bytes(6))
+    time.sleep(.5)
 def swipe_home():
     # The Touch fixture delivers one report per guest poll. Queue the whole
     # stroke so a host pause cannot turn the initial edge contact into a hold.
