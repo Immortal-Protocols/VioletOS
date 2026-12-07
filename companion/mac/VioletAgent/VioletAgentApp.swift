@@ -626,6 +626,31 @@ struct NameField: View {
     }
 }
 
+private struct ChatTypingBubble: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 24, paused: reduceMotion)) { timeline in
+            HStack(spacing: 5) {
+                ForEach(0..<3) { index in
+                    let phase = timeline.date.timeIntervalSinceReferenceDate * 6 - Double(index) * 1.15
+                    let lift = reduceMotion ? 0 : max(0, sin(phase))
+                    Circle()
+                        .fill(TileWall.muted.opacity(0.55 + lift * 0.35))
+                        .frame(width: 6, height: 6)
+                        .offset(y: -lift)
+                }
+            }
+            .frame(height: 12)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 11)
+            .background(TileWall.tile, in: TileWall.shape)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Waiting for Bro’s reply")
+    }
+}
+
 struct ContentView: View {
     @EnvironmentObject var model: AgentModel
     @ObservedObject private var accounts = CompanionAccounts.shared
@@ -734,11 +759,15 @@ struct ContentView: View {
                             }
                             .id(line.id)
                         }
+                        if isWaitingForReply {
+                            ChatTypingBubble()
+                        }
                         if !discreet && !model.heard.isEmpty {
                             Text(model.heard).italic().foregroundStyle(TileWall.muted)
                                 .frame(maxWidth: .infinity, alignment: .trailing)
                         }
                     }
+                    .id("chat-bottom")
                 }
                 .onScrollGeometryChange(for: Bool.self) { geometry in
                     geometry.contentOffset.y + geometry.contentInsets.top > 1
@@ -746,8 +775,25 @@ struct ContentView: View {
                     scrolledDown = isScrolledDown
                 }
                 .onChange(of: model.lines.count) { _, _ in
-                    if let last = model.lines.last { proxy.scrollTo(last.id, anchor: .bottom) }
+                    proxy.scrollTo("chat-bottom", anchor: .bottom)
                 }
+                .onChange(of: isWaitingForReply) { _, waiting in
+                    if waiting { proxy.scrollTo("chat-bottom", anchor: .bottom) }
+                }
+            }
+            if let feedback = textTurnFeedback {
+                HStack(spacing: 8) {
+                    if !feedback.waiting {
+                        Image(systemName: "exclamationmark.circle").accessibilityHidden(true)
+                    }
+                    Text(feedback.text)
+                        .font(.callout)
+                        .lineLimit(2)
+                    Spacer(minLength: 0)
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 13)
+                .padding(.vertical, 3)
             }
             HStack(spacing: 9) {
                 TileWallGlyph.waveform
@@ -842,6 +888,21 @@ struct ContentView: View {
             if showGitHubSuggestion {
                 GitHubSharingCard(dismiss: model.dismissGitHubSharing)
             }
+        }
+    }
+
+    private var isWaitingForReply: Bool { textTurnFeedback?.waiting == true }
+
+    private var textTurnFeedback: (text: String, waiting: Bool)? {
+        switch model.textTurnStatus {
+        case .idle: return nil
+        case .connecting: return ("Connecting to Bro…", true)
+        case .sending: return ("Sending message…", true)
+        case .working(let detail):
+            if model.buildingApp { return ("Building an app…", true) }
+            let progress = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (discreet || progress.isEmpty ? "Working on your message…" : progress, true)
+        case .interrupted: return ("Chat disconnected before the reply arrived.", false)
         }
     }
 

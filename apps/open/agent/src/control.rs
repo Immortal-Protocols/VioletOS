@@ -85,7 +85,9 @@ fn screenshot_error(raw: &str) -> Value {
         "sensitive_ui" => json!({"status": "restricted", "errorCode": "sensitive_ui", "reason": "Sensitive system screens cannot be shared."}),
         "wrong_app" => json!({"status": "restricted", "errorCode": "wrong_app", "reason": "Screen sharing is limited to the authorized app. Switch back to that app or stop sharing first."}),
         "revoked" => json!({"status": "revoked", "errorCode": "revoked", "reason": "Screen sharing was revoked."}),
-        "locked" | "busy" | "the open apps are not on screen" => json!({"status": "locked", "errorCode": "locked", "reason": "Unlock the phone and close system overlays first."}),
+        "locked" => json!({"status": "locked", "errorCode": "locked", "reason": "Unlock the phone before sharing."}),
+        "busy" => json!({"status": "unavailable", "errorCode": "overlay_active", "reason": "A system overlay is covering the display. Finish or dismiss it before sharing."}),
+        "the open apps are not on screen" => json!({"status": "unavailable", "errorCode": "app_not_visible", "reason": "The app is not on screen. Bring it to the front before sharing."}),
         _ => json!({"status": "unavailable", "errorCode": code, "reason": code}),
     }
 }
@@ -305,6 +307,9 @@ mod tests {
         assert_eq!(super::screenshot_error("error wrong_app")["errorCode"], "wrong_app");
         assert_eq!(super::screenshot_error("error revoked")["errorCode"], "revoked");
         assert_eq!(super::screenshot_error("error locked")["status"], "locked");
+        assert_eq!(super::screenshot_error("error busy")["status"], "unavailable");
+        assert_eq!(super::screenshot_error("error busy")["errorCode"], "overlay_active");
+        assert_eq!(super::screenshot_error("error the open apps are not on screen")["errorCode"], "app_not_visible");
     }
     #[test]
     fn downsample2_halves_dimensions() {
