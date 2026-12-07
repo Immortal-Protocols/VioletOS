@@ -1,14 +1,15 @@
 import SwiftUI
 
+/// The older tile look, now drawn in Violet's values (VioletTheme.swift): parts on the dark ground, square corners.
 enum TileWall {
-    static let ground = Color(red: 0.87, green: 0.87, blue: 0.83)
-    static let tile = Color(red: 0.95, green: 0.94, blue: 0.91)
-    static let stone = Color(red: 0.82, green: 0.81, blue: 0.77)
-    static let ink = Color(red: 0.22, green: 0.23, blue: 0.19)
-    static let muted = Color(red: 0.34, green: 0.35, blue: 0.31)
-    static let signal = Color(red: 1.0, green: 0.33, blue: 0.08)
+    static let ground = Violet.ground
+    static let tile = Violet.fill
+    static let stone = Violet.fill2
+    static let ink = Violet.ink
+    static let muted = Violet.inkSoft
+    static let signal = Violet.accent
     static let gap: CGFloat = 8
-    static let shape = RoundedRectangle(cornerRadius: 11)
+    static let shape = RoundedRectangle(cornerRadius: 0)
 }
 
 /// Gives the tiles a common height while reserving a predictable width for each.
@@ -41,19 +42,12 @@ struct TileWallRow: Layout {
     }
 }
 
+/// Kept for the older screens: a Violet key, the plain action in ink reversed.
 struct TileWallButton: ButtonStyle {
-    @Environment(\.isEnabled) private var enabled
     var primary = false
 
     func makeBody(configuration: Configuration) -> some View {
-        let fill = primary && enabled ? TileWall.ink : TileWall.stone
-        configuration.label
-            .font(.callout.weight(.medium))
-            .padding(.horizontal, 11)
-            .frame(minHeight: 29)
-            .foregroundStyle(primary && enabled ? TileWall.tile : TileWall.ink)
-            .background(fill, in: RoundedRectangle(cornerRadius: 7))
-            .opacity(enabled ? (configuration.isPressed ? 0.76 : 1) : 0.47)
+        VioletKey(kind: primary ? .ink : .quiet).makeBody(configuration: configuration)
     }
 }
 

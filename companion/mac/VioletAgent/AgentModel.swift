@@ -15,6 +15,8 @@ struct Line: Identifiable {
     let text: String
     var linkURL: String? = nil
     var linkLabel: String? = nil
+    /// When it was said (or restored), so the Mac can place builds and runs between the words.
+    var at = Date()
 }
 
 final class AgentModel: ObservableObject {
@@ -228,7 +230,10 @@ final class AgentModel: ObservableObject {
     /// Each reply's full text as the voice server streams it (assistant_partial), by reply id.
     /// assistant_turn carries only what the phone reported playing, which a late or
     /// lost play report over the relay cuts short or empties.
-    private var replyText: [String: String] = [:]
+    /// Replies being spoken, by turn id, as the voice server streams them (`assistant_partial`).
+    @Published private(set) var replyText: [String: String] = [:]
+    /// The reply being written now, for the Mac to show as it arrives.
+    var streamingReply: String? { replyText.values.first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } }
     /// The phone takes Violet's speech as µ-law (record 0x24, half the bytes of
     /// 0x21's s16le), which matters through a relay: "speech_mulaw" in its hello.
     private var phoneMulaw = false
@@ -812,7 +817,7 @@ final class AgentModel: ObservableObject {
             didRestoreConversation = true
             let history = rows.compactMap { row -> Line? in
                 guard let user = row["user"] as? Bool, let text = row["text"] as? String else { return nil }
-                return Line(user: user, text: text)
+                return Line(user: user, text: text, at: .distantPast)
             }
             lines.insert(contentsOf: history, at: 0)
         case "instruction_settings":

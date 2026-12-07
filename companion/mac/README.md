@@ -10,6 +10,20 @@ xcodebuild -scheme VioletAgent -configuration Release -derivedDataPath ../../bui
 cp -R "../../build/mac-agent/Build/Products/Release/Violet Agent.app" ~/Applications/   # launch it from Finder
 ```
 
+## The window
+
+The window has the website's look ([VioletTheme.swift](VioletAgent/VioletTheme.swift), from `violet-site/taste/violet-own`): a dark ground, Space Grotesk and Geist Mono (both under the SIL Open Font License, in [Fonts](VioletAgent/Fonts)), fine lines, and one red mark for where you are. [AUDIT.md](AUDIT.md) says why and what comes next; [screenshots](screenshots) shows every screen.
+
+- **First run** ([Onboarding.swift](VioletAgent/Onboarding.swift)): welcome, wake the phone (or the emulator), pair in either direction, name the agent, choose who does the work. A Keychain that refuses the pairing keys, an unreachable relay and a refused camera each say what to do.
+- **The hub** ([Hub.swift](VioletAgent/Hub.swift)): the phone at the top of a rail, then agent, apps, missions, shield and settings, and the connected agents at its foot. **…** next to the phone renames, makes it discreet, allows publishing or unpairs it.
+- **The agent** ([AgentConversation.swift](VioletAgent/AgentConversation.swift)): the reply as it streams, a run that shows its steps and time and folds into "worked for …", each build as a card with the website's stages and the red mark at the one it is on, follow-ups typed during a run queued with **send now**, and what the phone hears as it hears it. Approval cards are drawn but no backend asks for one yet.
+- **Missions** ([Missions.swift](VioletAgent/Missions.swift)): the website's list (kind, status, points, search, sort), **copy prompt** for Claude, Codex or any agent, **build it** for an app mission, and the leaderboard from GitHub's contributors (points are commits × 25, as on the site).
+- **Agents** ([AgentsView.swift](VioletAgent/AgentsView.swift)): the model on this Mac, ChatGPT through Codex, Claude Code and any other agent, each with its state and one action.
+
+`--preview SCREEN` opens the window with made-up data (screens: `welcome`, `phone`, `code`, `relay-down`, `keys-missing`, `camera`, `paired`, `onboarding-agents`, `agent-empty`, `agent`, `missions`, `leaderboard`, `agents`). `--snapshot DIR --snapshot-screens a,b,c` draws each screen into `DIR/a.png` … in a window of its own, off screen, without Screen Recording access, then quits ([Snapshot.swift](VioletAgent/Snapshot.swift)). Without `--preview` it draws the real window.
+
+Building from a checkout on an iCloud-synced Desktop: codesign refuses the Finder information iCloud adds to new bundle folders, so give `xcodebuild` a `-derivedDataPath` outside it. Without `build/shield`, xcodegen still lists the Core ML packages and the build fails; run `make shield-train` first, or generate from a copy of `project.yml` without those three entries.
+
 ## Several phones on one Mac
 
 Choose **Pair Phone…** for each handset. Pairing uses a temporary link. Each paired device keeps its own encrypted session and direct path while another phone joins. QEMU can connect to the same Mac alongside either Moto model.
