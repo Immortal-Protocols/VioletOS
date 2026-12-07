@@ -215,14 +215,15 @@ fn non_apps_are_refused() {
 /// Only GET and EXECUTE may enter dispatch. The stub also asserts that a
 /// different operation never reaches it, without expanding all of its
 /// service paths in those harnesses.
+#[allow(dead_code)]
 fn dispatch_outside_request<I: Io>(_: &mut Runtime, _: u32, _: Message, _: &mut I) -> Message {
     panic!("a non-GET/EXECUTE request reached dispatch");
 }
 
 macro_rules! request {
-    ($name:ident, $who:expr, $op:expr $(, $stub:ident)?) => {
+    ($name:ident, $who:expr, $op:expr, $unwind:literal $(, $stub:ident)?) => {
         #[kani::proof]
-        #[kani::unwind(42)]
+        #[kani::unwind($unwind)]
         $(#[kani::stub(Runtime::dispatch, $stub)])?
         fn $name() { serve($who, $op) }
     };
@@ -230,28 +231,28 @@ macro_rules! request {
 
 /// One harness per admitted caller and operation keeps each solver run small.
 macro_rules! requests {
-    ($($name:ident: $op:expr $(, $stub:ident)?;)*) => {
+    ($($name:ident: $op:expr, $unwind:literal $(, $stub:ident)?;)*) => {
         $(mod $name {
             use super::*;
-            request!(launcher, LAUNCHER, $op $(, $stub)?);
-            request!(stopwatch, WATCH, $op $(, $stub)?);
-            request!(wifi, WIFI, $op $(, $stub)?);
-            request!(app11, 11, $op $(, $stub)?);
-            request!(app12, 12, $op $(, $stub)?);
-            request!(app13, 13, $op $(, $stub)?);
-            request!(app14, APP_LAST, $op $(, $stub)?);
-            request!(open_apps, OPEN_APPS, $op $(, $stub)?);
-            request!(files_bridge, FILES_BRIDGE, $op $(, $stub)?);
+            request!(launcher, LAUNCHER, $op, $unwind $(, $stub)?);
+            request!(stopwatch, WATCH, $op, $unwind $(, $stub)?);
+            request!(wifi, WIFI, $op, $unwind $(, $stub)?);
+            request!(app11, 11, $op, $unwind $(, $stub)?);
+            request!(app12, 12, $op, $unwind $(, $stub)?);
+            request!(app13, 13, $op, $unwind $(, $stub)?);
+            request!(app14, APP_LAST, $op, $unwind $(, $stub)?);
+            request!(open_apps, OPEN_APPS, $op, $unwind $(, $stub)?);
+            request!(files_bridge, FILES_BRIDGE, $op, $unwind $(, $stub)?);
         })*
     };
 }
 requests! {
-    subscribe: Some(SUBSCRIBE);
-    poll: Some(POLL), dispatch_outside_request;
-    forget: Some(FORGET);
-    get: Some(GET);
-    execute: Some(EXECUTE);
-    other: None, dispatch_outside_request;
+    subscribe: Some(SUBSCRIBE), 42;
+    poll: Some(POLL), 20, dispatch_outside_request;
+    forget: Some(FORGET), 42;
+    get: Some(GET), 42;
+    execute: Some(EXECUTE), 42;
+    other: None, 20, dispatch_outside_request;
 }
 
 /// A service worker finishing any one request, at any moment, keeps the

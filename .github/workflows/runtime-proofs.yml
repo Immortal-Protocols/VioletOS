@@ -107,4 +107,9 @@ jobs:
           fi
           args=()
           for h in $harnesses; do args+=(--harness "proofs::$h"); done
+          # The larger poll and invalid-operation formulas exceeded the
+          # standard runners' resources with the default SAT solver.
+          if [ "$GROUP" = poll ] || [ "$GROUP" = other ]; then
+            args+=(--solver kissat)
+          fi
           cargo kani -Z stubbing -j "$KANI_JOBS" --output-format terse "${args[@]}"
