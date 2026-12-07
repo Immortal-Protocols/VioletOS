@@ -21,6 +21,9 @@ struct ConversationState {
     var heard = ""
     var queued: [QueuedMessage] = []
     var notice: String?
+    /// the reply that has just finished streaming: it takes the place of the streamed words without a transition,
+    /// and the ring that spoke it settles over it and fades
+    var settledID: String?
 }
 
 struct LiveRun: Equatable {
@@ -87,6 +90,11 @@ final class ConversationLedger: ObservableObject {
     @Published private(set) var runs: [Run] = []
     @Published private(set) var live: LiveRun?
     @Published var queued: [QueuedMessage] = []
+    /// the agent line that ended a stream
+    @Published private(set) var settledID: String?
+    private var streamedAt: Date?
+    private var watchLines: AnyCancellable?
+    private var watchStream: AnyCancellable?
     private weak var model: AgentModel?
     private var watch: AnyCancellable?
     private static var ledgers: [ObjectIdentifier: ConversationLedger] = [:]
@@ -101,6 +109,15 @@ final class ConversationLedger: ObservableObject {
     private init(_ model: AgentModel) {
         self.model = model
         watch = model.$textTurnStatus.removeDuplicates().sink { [weak self] status in self?.update(status) }
+        watchStream = model.$replyText.sink { [weak self] replies in
+            if replies.values.contains(where: { !$0.isEmpty }) { self?.streamedAt = Date() }
+        }
+        watchLines = model.$lines.sink { [weak self] lines in
+            guard let self, let last = lines.last, !last.user, let at = self.streamedAt,
+                  Date().timeIntervalSince(at) < 2 else { return }
+            self.settledID = last.id.uuidString
+            self.streamedAt = nil
+        }
     }
 
     private func update(_ status: AgentModel.TextTurnStatus) {
@@ -175,6 +192,7 @@ struct LiveConversation: View {
         s.streaming = model.streamingReply
         s.live = ledger.live
         s.queued = ledger.queued
+        s.settledID = ledger.settledID
         if model.textTurnStatus == .interrupted { s.notice = "The chat disconnected before the reply arrived." }
 
         var items: [ConversationItem] = model.lines.map {

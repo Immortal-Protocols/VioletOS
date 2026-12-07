@@ -37,8 +37,8 @@ enum Snapshot {
         Task { @MainActor in
             let w = NSWindow(contentRect: NSRect(origin: NSPoint(x: -12000, y: -12000), size: size),
                              styleMask: [.borderless], backing: .buffered, defer: false)
-            w.appearance = NSAppearance(named: .aqua)
-            w.contentView = NSHostingView(rootView: root().preferredColorScheme(.light))
+            w.appearance = NSAppearance(named: UserDefaults.standard.string(forKey: "appearance") == "dark" ? .darkAqua : .aqua)
+            w.contentView = NSHostingView(rootView: root())
             w.orderFrontRegardless()
             window = w
             try? await Task.sleep(for: .seconds(2.5))
@@ -64,8 +64,8 @@ enum Snapshot {
             w.titlebarAppearsTransparent = true
             w.titleVisibility = .hidden
             w.title = "Violet Agent · preview"
-            w.appearance = NSAppearance(named: .aqua)
-            w.contentView = NSHostingView(rootView: root().preferredColorScheme(.light))
+            w.appearance = NSAppearance(named: UserDefaults.standard.string(forKey: "appearance") == "dark" ? .darkAqua : .aqua)
+            w.contentView = NSHostingView(rootView: root())
             w.isReleasedWhenClosed = false
             w.center()
             w.makeKeyAndOrderFront(nil)

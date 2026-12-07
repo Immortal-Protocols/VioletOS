@@ -56,8 +56,8 @@ targets:
         LSApplicationCategoryType: public.app-category.developer-tools
         NSCameraUsageDescription: Violet Agent reads your VioletOS phone's pairing code with the camera.
         NSLocalNetworkUsageDescription: Violet Agent talks to your VioletOS phone directly over your Wi-Fi network, which is much faster than going through the internet relay.
-        NSSpeechRecognitionUsageDescription: Violet Agent turns what you say to your phone into text on this Mac.
-        NSMicrophoneUsageDescription: Violet Agent listens through your phone's microphone, not this Mac's.
+        NSSpeechRecognitionUsageDescription: Violet Agent turns what you dictate into text on this Mac.
+        NSMicrophoneUsageDescription: Violet Agent listens through this Mac's microphone only while you dictate a message to your agent.
         # The VioletOS checkout this app was built from: its tools and app workspace.
         VioletRepoPath: $(SRCROOT)/../..
 schemes:

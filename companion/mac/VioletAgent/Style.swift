@@ -2,24 +2,33 @@
 // 1x.tech/neo for the ground, the ink and the pills, truffle.net for the one dark key and its hover, apple.com for
 // the type and the material; and from ChatGPT's own app (taste/chatgpt-study.md, read with REA) for the chat's
 // proportions and springs. Apple's calm, Teenage Engineering's small caps and one orange.
+import AppKit
 import CoreText
 import SwiftUI
 
 enum Violet {
-    // ground: aluminium, never pure white (gentle #f6f6f6, neo #f7f7f7)
-    static let ground = Color(white: 0.969)
-    /// a raised surface: the composer, cards (truffle, gentle #ffffff)
-    static let raised = Color.white
-    /// pills and your messages: black at 4% over the ground (gentle #eeeeee)
-    static let fill = Color.black.opacity(0.045)
-    static let fillHover = Color.black.opacity(0.075)
-    // ink: black by alpha, never a grey hex (neo 72% / 44%, truffle 80% / 60%)
-    static let ink = Color.black.opacity(0.84)
-    static let inkSoft = Color.black.opacity(0.52)
-    static let inkFaint = Color.black.opacity(0.34)
-    static let line = Color.black.opacity(0.07)
-    /// the one dark object: the send key (truffle rgba(0,0,0,.8))
-    static let key = Color.black.opacity(0.84)
+    // Each colour has a light and a dark value (dark after ChatGPT's own greys, read with REA: #131313 to #303030).
+    private static func pair(_ light: NSColor, _ dark: NSColor) -> Color {
+        Color(nsColor: NSColor(name: nil) { $0.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light })
+    }
+    private static func white(_ w: CGFloat, _ a: CGFloat = 1) -> NSColor { NSColor(white: w, alpha: a) }
+
+    // ground: aluminium, never pure white (gentle #f6f6f6, neo #f7f7f7); in the dark, ChatGPT's #131313
+    static let ground = pair(white(0.969), white(0.075))
+    /// a raised surface: the composer, cards (truffle, gentle #ffffff; dark #262626)
+    static let raised = pair(white(1), white(0.15))
+    /// pills and your messages: ink at 4.5% over the ground (gentle #eeeeee)
+    static let fill = pair(white(0, 0.045), white(1, 0.075))
+    static let fillHover = pair(white(0, 0.075), white(1, 0.11))
+    // ink: by alpha, never a grey hex (neo 72% / 44%, truffle 80% / 60%)
+    static let ink = pair(white(0, 0.84), white(1, 0.92))
+    static let inkSoft = pair(white(0, 0.52), white(1, 0.6))
+    static let inkFaint = pair(white(0, 0.34), white(1, 0.38))
+    static let line = pair(white(0, 0.07), white(1, 0.08))
+    /// the one dark object: the send key (truffle rgba(0,0,0,.8)); in the dark it turns light
+    static let key = pair(white(0, 0.84), white(1, 0.92))
+    /// what stands on the key
+    static let onKey = pair(white(1), white(0.08))
     /// one orange, Teenage Engineering's, only where something is live (neo #ff5c00)
     static let live = Color(red: 1, green: 0.36, blue: 0)
 
@@ -93,7 +102,7 @@ struct Pill: ButtonStyle {
                 .lineLimit(1)
                 .padding(.horizontal, 13)
                 .frame(height: height)
-                .foregroundStyle(kind == .dark ? Color.white : Violet.ink)
+                .foregroundStyle(kind == .dark ? Violet.onKey : Violet.ink)
                 .background(Capsule(style: .continuous).fill(fill))
                 .contentShape(Capsule(style: .continuous))
                 .scaleEffect(configuration.isPressed ? 0.98 : 1)
@@ -105,9 +114,9 @@ struct Pill: ButtonStyle {
 
         private var fill: Color {
             switch kind {
-            case .plain: return hover ? Color.white : Violet.fill
-            case .raised: return hover ? Violet.fill : Color.white
-            case .dark: return hover ? Color.black : Violet.key
+            case .plain: return hover ? Violet.raised : Violet.fill
+            case .raised: return hover ? Violet.fillHover : Violet.raised
+            case .dark: return Violet.key
             }
         }
     }
@@ -121,7 +130,7 @@ struct RoundKey: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: size * 0.44, weight: .semibold))
-            .foregroundStyle(dark ? Color.white : Violet.inkSoft)
+            .foregroundStyle(dark ? Violet.onKey : Violet.inkSoft)
             .frame(width: size, height: size)
             .background(Circle().fill(dark ? Violet.key : Violet.fill))
             .contentShape(Circle())
@@ -167,4 +176,14 @@ struct LiftModifier: ViewModifier {
     func body(content: Content) -> some View {
         content.offset(y: on ? 0 : 26).scaleEffect(on ? 1 : 0.94, anchor: .bottomTrailing).opacity(on ? 1 : 0)
     }
+}
+
+/// Light, dark, or as the Mac is: kept in UserDefaults as `appearance` (so `-appearance dark` sets it for one run).
+enum Appearance: String, CaseIterable, Identifiable {
+    case system, light, dark
+    var id: String { rawValue }
+    var scheme: ColorScheme? { self == .light ? .light : self == .dark ? .dark : nil }
+    var symbol: String { self == .light ? "sun.max" : self == .dark ? "moon" : "circle.lefthalf.filled" }
+    var next: Appearance { self == .system ? .light : self == .light ? .dark : .system }
+    var name: String { self == .system ? "As the Mac is" : self == .light ? "Light" : "Dark" }
 }

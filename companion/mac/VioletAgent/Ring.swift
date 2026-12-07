@@ -1,16 +1,19 @@
-// The agent's ring: the agent as dust on a circle, many small squares, dense on the line and thinning away from it,
-// each on its own slow orbit. A voice enters at the top and runs round both sides; thinking, a comet goes round.
-// A faithful port of ring() in violet-site/src/osagent.js (the same seed, the same grains, the same motion), so the
-// Mac shows what the phone and the site show.
+// The agent's ring: the agent as dust on a circle, dense on the line and thinning away from it, each grain on its
+// own slow orbit. A voice enters at the top and runs round both sides; thinking, a comet goes round.
+// Ported from ring() in violet-site/src/osagent.js (the same seed and grains). On the Mac the grains are round, the
+// ring breathes on two slow rhythms, and modes blend into each other over a few tenths of a second instead of
+// switching, so nothing in it ever jumps.
 import SwiftUI
 
 final class RingEngine {
     enum Mode { case idle, listen, think, speak }
 
-    private struct Grain { let a, o, s, v, ph, k, faint: Double }
+    private struct Grain { let a, o, s, v, ph, k, faint, rate: Double }
 
     var mode: Mode = .idle
     private var level = 0.0, eased = 0.0, spin = 0.0, acc = 0.0, t = 0.0
+    /// how much of each mode is showing, each eased towards 0 or 1
+    private var thinkMix = 0.0, idleMix = 1.0, spinRate = 0.2
     private var history = [Double](repeating: 0, count: 40)
     private var head = 0
     private var grains: [Grain] = []
@@ -34,23 +37,29 @@ final class RingEngine {
             let v = (0.35 + rnd() * 0.9) * (rnd() < 0.85 ? 1 : -0.5)
             let ph = rnd() * tau
             let k = 0.35 + rnd() * 0.9
-            grains.append(Grain(a: a, o: o, s: s, v: v, ph: ph, k: k, faint: stray ? 0.55 : 1))
+            grains.append(Grain(a: a, o: o, s: s, v: v, ph: ph, k: k, faint: stray ? 0.55 : 1, rate: 0.7 + 0.9 * Double(abs(ph.truncatingRemainder(dividingBy: 1)))))
         }
     }
 
-    /// How loud the voice is now, 0 to 1.
-    func push(_ l: Double) { level = max(0, min(1, l)) }
+    /// How loud the voice is now, 0 to 1 (a real level, or a pulse that decays).
+    func push(_ l: Double) { level = max(level, max(0, min(1, l))) }
 
     /// Steps by the time that has passed since the last frame.
     func step(to now: Date) {
-        let dt = min(0.05, last.map { now.timeIntervalSince($0) } ?? 1.0 / 60)
+        let dt = min(0.05, last.map { max(0, now.timeIntervalSince($0)) } ?? 1.0 / 60)
+        guard dt > 0 || last == nil else { return }
         last = now
         t += dt
-        eased += (level - eased) * (1 - exp(-dt * (level > eased ? 20 : 6)))
+        eased += (level - eased) * (1 - exp(-dt * (level > eased ? 14 : 4.5)))
+        level *= exp(-dt * 2.6)
         acc += dt
         while acc > 1.0 / 60 { history[head] = eased; head = (head + 1) % history.count; acc -= 1.0 / 60 }
-        spin += dt * (mode == .think ? 2.2 : mode == .idle ? 0.2 : 0.45 + eased * 1.2)
-        level *= exp(-dt * 3)
+        let blend = 1 - exp(-dt * 5)   // ≈ 0.4 s to change mode
+        thinkMix += ((mode == .think ? 1 : 0) - thinkMix) * blend
+        idleMix += ((mode == .idle ? 1 : 0) - idleMix) * blend
+        let wantSpin = mode == .think ? 2.2 : mode == .idle ? 0.2 : 0.45 + eased * 1.2
+        spinRate += (wantSpin - spinRate) * blend
+        spin += dt * spinRate
     }
 
     private func past(_ u: Double) -> Double {
@@ -59,52 +68,60 @@ final class RingEngine {
         return history[(head - 1 - back + 2 * n) % n]
     }
 
-    /// Draws in a square of `size` about `centre`.
-    /// `grain` scales the squares: the site draws on a canvas at twice its size, so on the Mac they are drawn
-    /// larger to weigh the same.
-    func draw(_ g: inout GraphicsContext, centre: CGPoint, size: Double, colour: Color, alpha: Double = 1, grain: Double = 1.7) {
-        let think = mode == .think, tau = Double.pi * 2
-        let R = size * 0.33 * (1 + 0.08 * eased), px = max(0.9, size / 170 * grain), comet = t * 4.2
+    /// Draws in a square of `size` about `centre`. `grain` scales the dots: the site draws on a canvas at twice its
+    /// size, so on the Mac they are drawn larger to weigh the same.
+    func draw(_ g: inout GraphicsContext, centre: CGPoint, size: Double, colour: Color, alpha: Double = 1, grain: Double = 1.8) {
+        let tau = Double.pi * 2
+        // breathing: a slow rhythm and a quicker, smaller one, so it never reads as a metronome
+        let breathe = 1 + 0.028 * sin(t * 0.82) + 0.011 * sin(t * 1.93 + 1.3)
+        let R = size * 0.33 * (1 + 0.08 * eased) * breathe, px = max(1, size / 170 * grain), comet = t * 4.2
         for d in grains {
             let a = d.a + spin * d.v * 0.5, c = cos(a), s = sin(a)
             let from = abs(atan2(c, -s)) / Double.pi
-            let L = think ? 0 : past(from)
+            let L = past(from) * (1 - thinkMix)
             var near = 0.0
-            if think {
+            if thinkMix > 0.001 {
                 var dd = ((a - comet).truncatingRemainder(dividingBy: tau) + tau).truncatingRemainder(dividingBy: tau)
                 if dd > Double.pi { dd = tau - dd }
-                near = exp(-dd * dd * 1.6)
+                near = exp(-dd * dd * 1.6) * thinkMix
             }
-            let breath = 0.014 * sin(t * 1.3 + d.ph)
+            let breath = 0.02 * sin(t * 1.3 * d.rate + d.ph) + 0.008 * sin(t * 0.6 + d.ph * 2)
             let r = R * (1 + d.o * (1 + 2.4 * L * d.k + 0.5 * eased + 0.8 * near) + 0.18 * L + breath)
-            let sz = px * d.s * (0.8 + 0.9 * L + 0.7 * near)
-            let base = think ? 0.3 + 0.7 * near : 0.55 + 0.45 * L + (mode == .idle ? -0.1 : 0)
-            let op = alpha * min(1, base * d.faint * (1 - min(0.6, abs(d.o) * 1.6)))
-            g.fill(Path(CGRect(x: centre.x + c * r - sz / 2, y: centre.y + s * r - sz / 2, width: sz, height: sz)),
+            let sz = px * d.s * (0.8 + 0.9 * L + 0.7 * near) * (1 + 0.12 * sin(t * 1.1 * d.rate + d.ph))
+            let quiet = 0.55 + 0.45 * L - 0.1 * idleMix
+            let base = quiet * (1 - thinkMix) + (0.3 + 0.7 * near / max(thinkMix, 0.001)) * thinkMix
+            let shimmer = 0.88 + 0.12 * sin(t * 0.9 * d.rate + d.ph * 3)
+            let op = alpha * min(1, base * shimmer * d.faint * (1 - min(0.6, abs(d.o) * 1.6)))
+            g.fill(Path(ellipseIn: CGRect(x: centre.x + c * r - sz / 2, y: centre.y + s * r - sz / 2, width: sz, height: sz)),
                    with: .color(colour.opacity(op)))
         }
     }
 }
 
-/// The ring as a view. `mode` and `level` drive it; it keeps its own grains and time.
+/// The ring as a view. Give it an engine to share one ring between places (it then keeps its motion as it moves).
 struct AgentRing: View {
     var mode: RingEngine.Mode = .idle
-    /// a voice level, 0 to 1; each new value is a pulse that decays
+    /// each change is a pulse of voice that decays
     var pulse: Int = 0
+    /// a real level, 0 to 1, when there is one
+    var level: Double? = nil
     var colour: Color = Violet.ink
-    @State private var engine = RingEngine()
+    var engine: RingEngine? = nil
+    @State private var own = RingEngine()
     @Environment(\.accessibilityReduceMotion) private var still
 
     var body: some View {
+        let e = engine ?? own
         TimelineView(.animation(paused: still && mode == .idle)) { timeline in
             Canvas { g, size in
-                engine.mode = mode
-                engine.step(to: timeline.date)
-                engine.draw(&g, centre: CGPoint(x: size.width / 2, y: size.height / 2),
-                            size: min(size.width, size.height), colour: colour)
+                e.mode = mode
+                if let level { e.push(level) }
+                e.step(to: timeline.date)
+                e.draw(&g, centre: CGPoint(x: size.width / 2, y: size.height / 2),
+                       size: min(size.width, size.height), colour: colour)
             }
         }
-        .onChange(of: pulse) { _, _ in engine.push(0.45 + Double.random(in: 0...0.35)) }
+        .onChange(of: pulse) { _, _ in e.push(0.45 + Double.random(in: 0...0.35)) }
         .accessibilityHidden(true)
     }
 }

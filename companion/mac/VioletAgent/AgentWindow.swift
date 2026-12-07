@@ -7,6 +7,7 @@ struct AgentWindow: View {
     @ObservedObject var host: HostModel
     @State private var drafts: [String: String] = [:]
     @State private var pairing = false
+    @AppStorage("appearance") private var appearance: Appearance = .system
 
     /// your phone: the primary one, else the first paired
     private var phone: PairedPhone? {
@@ -22,19 +23,22 @@ struct AgentWindow: View {
                     set: { drafts[phone.key] = $0 }))
                     .id(phone.key)
                     .onAppear { model.start() }
-                StatusPill(model: model, phone: phone, pair: { pairing = true })
-                    .padding(.top, 10)
+                TopBar(model: model, phone: phone, appearance: $appearance, pair: { pairing = true })
+                    .padding(.top, 9)
             } else {
                 AgentScreen(state: Self.unpaired, actions: ConversationActions(), draft: .constant(""))
-                Button("Pair your phone") { pairing = true }
-                    .buttonStyle(Pill(kind: .dark))
-                    .padding(.top, 10)
-                    .disabled(!host.pairingKeysAvailable)
+                HStack(spacing: 8) {
+                    Button("Pair your phone") { pairing = true }
+                        .buttonStyle(Pill(kind: .dark))
+                        .disabled(!host.pairingKeysAvailable)
+                    AppearanceKey(appearance: $appearance)
+                }
+                .padding(.top, 9)
             }
         }
         .frame(minWidth: 640, minHeight: 560)
         .ignoresSafeArea()
-        .preferredColorScheme(.light)
+        .preferredColorScheme(appearance.scheme)
         .sheet(isPresented: $pairing) { PairSheet(host: host, close: { pairing = false }) }
         .onChange(of: host.saved.phones.count) { old, now in if now > old { pairing = false } }
     }
@@ -47,6 +51,165 @@ struct AgentWindow: View {
             ? "Pair your Violet phone, and your agent starts here."
             : "This Mac can’t open its pairing keys. Unlock the login Keychain, then open Violet again."
         return s
+    }
+}
+
+/// The top of the window: which model, which phone and how it is, and light or dark, as one piece of glass that
+/// gives under the pointer (Liquid Glass on macOS 26).
+struct TopBar: View {
+    @ObservedObject var model: AgentModel
+    let phone: PairedPhone
+    @Binding var appearance: Appearance
+    let pair: () -> Void
+
+    var body: some View {
+        GlassGroup {
+            HStack(spacing: 8) {
+                ModelMenu(model: model)
+                StatusPill(model: model, phone: phone, pair: pair)
+                AppearanceKey(appearance: $appearance)
+            }
+        }
+    }
+}
+
+/// Several glass pieces that flow into each other when they come close (GlassEffectContainer), where the system has it.
+struct GlassGroup<Content: View>: View {
+    @ViewBuilder var content: Content
+    var body: some View {
+        if #available(macOS 26.0, *) {
+            GlassEffectContainer(spacing: 14) { content }
+        } else {
+            content
+        }
+    }
+}
+
+/// A pill of glass: Liquid Glass where the system has it, a raised pill before it.
+struct GlassPill: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        GlassPillBody(configuration: configuration)
+    }
+    private struct GlassPillBody: View {
+        let configuration: Configuration
+        var body: some View {
+            let label = configuration.label
+                .font(Violet.text(13))
+                .foregroundStyle(Violet.ink)
+                .lineLimit(1)
+                .padding(.horizontal, 14)
+                .frame(height: 30)
+                .contentShape(Capsule())
+                .scaleEffect(configuration.isPressed ? 0.97 : 1)
+                .animation(Violet.press, value: configuration.isPressed)
+            if #available(macOS 26.0, *) {
+                label.background(Capsule().fill(Violet.raised.opacity(0.55)))
+                    .glassEffect(.regular.interactive(), in: Capsule())
+            } else {
+                label.background(Capsule().fill(Violet.raised))
+            }
+        }
+    }
+}
+
+/// Which mind the agent uses, as ChatGPT's picker sets it out (read with REA): each a name and one plain line.
+struct ModelMenu: View {
+    @ObservedObject var model: AgentModel
+    @State private var open = false
+
+    private struct Choice: Identifiable {
+        let id: String, name: String, line: String, selected: Bool, pick: () -> Void
+    }
+
+    private var choices: [Choice] {
+        let signedIn = model.codexSignIn == .signedIn
+        return [
+            Choice(id: "local", name: "Violet", line: "Inkling 2 Mini on this Mac. Private and quick; no account.",
+                   selected: model.backendKind == .local && !signedIn) { model.setBackend(.local) },
+            Choice(id: "codex", name: "Violet with ChatGPT", line: "Harder turns and builds go to GPT 6.1 Terra Fast, on your ChatGPT plan.",
+                   selected: model.backendKind == .local && signedIn) {
+                model.setBackend(.local)
+                if !signedIn { model.signInToCodex() }
+            },
+            Choice(id: "bro", name: "Bro", line: "The Pixel Voice server on this Mac: audio straight through, no local model.",
+                   selected: model.backendKind == .bro) { model.setBackend(.bro) },
+        ]
+    }
+
+    private var current: String { choices.first { $0.selected }?.name ?? "Violet" }
+
+    var body: some View {
+        Button { open.toggle() } label: {
+            HStack(spacing: 5) {
+                Text(current)
+                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Violet.inkSoft)
+            }
+        }
+        .buttonStyle(GlassPill())
+        .popover(isPresented: $open, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 2) {
+                Caps("Model").padding(.horizontal, 12).padding(.bottom, 6)
+                ForEach(choices) { c in
+                    Button {
+                        c.pick()
+                        open = false
+                    } label: {
+                        HStack(alignment: .top, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(c.name).font(Violet.text(14)).foregroundStyle(Violet.ink)
+                                Text(c.line).font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 8)
+                            Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(Violet.ink).opacity(c.selected ? 1 : 0)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(MenuRow())
+                }
+                if model.codexSignIn == .inTerminal {
+                    Text("Finish signing in to ChatGPT in Terminal.").font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
+                        .padding(.horizontal, 12).padding(.top, 6)
+                }
+            }
+            .padding(10)
+            .frame(width: 320)
+        }
+    }
+}
+
+/// A row in a menu: a fill fades in under the pointer.
+struct MenuRow: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { MenuRowBody(configuration: configuration) }
+    private struct MenuRowBody: View {
+        let configuration: Configuration
+        @State private var hover = false
+        var body: some View {
+            configuration.label
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(hover || configuration.isPressed ? Violet.fill : .clear))
+                .animation(Violet.hover, value: hover)
+                .onHover { hover = $0 }
+        }
+    }
+}
+
+/// Light, dark, or as the Mac is.
+struct AppearanceKey: View {
+    @Binding var appearance: Appearance
+    var body: some View {
+        Button {
+            withAnimation(Violet.spring) { appearance = appearance.next }
+        } label: {
+            Image(systemName: appearance.symbol)
+                .contentTransition(.symbolEffect(.replace))
+                .frame(width: 16)
+        }
+        .buttonStyle(GlassPill())
+        .help("Appearance: \(appearance.name)")
+        .accessibilityLabel("Appearance: \(appearance.name)")
     }
 }
 
@@ -67,7 +230,7 @@ struct StatusPill: View {
             .contentTransition(.opacity)
             .animation(Violet.spring, value: state)
         }
-        .buttonStyle(Pill(kind: .raised))
+        .buttonStyle(GlassPill())
         .popover(isPresented: $open, arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 12) {
                 Caps("Your phone")

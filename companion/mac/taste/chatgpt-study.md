@@ -30,3 +30,15 @@ So: critically damped springs almost everywhere, fast (≈ 300 ms), a little bou
 | Composer | radius 28 px (22 px when one line); fill the elevated surface; shadow `0 3px 7.5px #0000000a, 0 0 20px #0000000d` with a 1 px stroke; round buttons 32–36 px, gap 4 px |
 | Primary key | solid ink circle (send), the same place turns into stop |
 | Form text | 14 px, tracking −0.15 px |
+
+## Model picker, voice and dark (second pass)
+
+From `webview/assets/async/564125.bd853473f6.js` (the model menu) and `117056.68b05a942b.js` (voice and settings), both
+extracted with REA `extract_artifact` (`ev_e7d2a857…`, `ev_3d022551…`), and the stylesheet above.
+
+| What | Value |
+| --- | --- |
+| Model picker | titled "Select model"; each model a name with one plain line under it ("Frontier intelligence for your most demanding tasks", "Fast, affordable model for simpler tasks"); groups "Recommended set of models" and "Older models"; a speed choice (Standard / Fast, "Consumes usage faster"); "Reset to default"; springs 420/38 and 220/26 |
+| Voice level | the microphone through an analyser: `fftSize 2048`, `minDecibels −100`, `maxDecibels −80`, `smoothingTimeConstant .8`, sampled every 32 ms; the reply's own audio smoothed at `.86` for the scale of the visual |
+| Voice controls | Mute microphone, Mute speakers, End Voice, Always show live transcription, Choose a voice, a model for voice chat; dictation says "Transcribing…" |
+| Dark | grays as `light-dark()` pairs: `#fff / #0d0d0d`, `#f9f9f9 / #131313`, `#ededed / #181818`, `#cdcdcd / #212121`, `#afafaf / #303030`; borders black 5 % in light, white 6 % in dark |

@@ -18,6 +18,7 @@ struct PreviewRoot: View {
     @State private var screen: PreviewScreen?
     @State private var draft = ""
     @State private var state = PreviewRoot.working
+    @AppStorage("appearance") private var appearance: Appearance = .system
 
     private var shown: PreviewScreen { screen ?? first }
 
@@ -27,7 +28,11 @@ struct PreviewRoot: View {
             switch shown {
             case .unpaired:
                 AgentScreen(state: AgentWindow.unpaired, actions: ConversationActions(), draft: $draft)
-                Button("Pair your phone") { screen = .pair }.buttonStyle(Pill(kind: .dark)).padding(.top, 10)
+                HStack(spacing: 8) {
+                    Button("Pair your phone") { screen = .pair }.buttonStyle(Pill(kind: .dark))
+                    AppearanceKey(appearance: $appearance)
+                }
+                .padding(.top, 9)
             case .home:
                 AgentScreen(state: Self.ready, actions: actions, draft: $draft)
                 pill(working: false)
@@ -45,7 +50,7 @@ struct PreviewRoot: View {
         }
         .frame(minWidth: 640, minHeight: 560)
         .ignoresSafeArea()
-        .preferredColorScheme(.light)
+        .preferredColorScheme(appearance.scheme)
         .onAppear { state = first == .done ? Self.done : Self.working }
         .onReceive(NotificationCenter.default.publisher(for: Snapshot.show)) { note in
             guard let name = note.object as? String, let s = PreviewScreen(rawValue: name) else { return }
@@ -69,10 +74,12 @@ struct PreviewRoot: View {
                 for word in reply.split(separator: " ") {
                     shown += (shown.isEmpty ? "" : " ") + word
                     state.streaming = shown
-                    try? await Task.sleep(for: .milliseconds(55))
+                    try? await Task.sleep(for: .milliseconds(70))
                 }
+                let id = UUID().uuidString
+                state.settledID = id
                 state.streaming = nil
-                state.items.append(ConversationItem(id: UUID().uuidString, at: Date(), kind: .message(user: false, text: reply, linkURL: nil, linkLabel: nil)))
+                state.items.append(ConversationItem(id: id, at: Date(), kind: .message(user: false, text: reply, linkURL: nil, linkLabel: nil)))
             }
         }
         a.approve = { id, _ in state.items.removeAll { $0.id == id } }
@@ -81,16 +88,27 @@ struct PreviewRoot: View {
     }
 
     private func pill(working: Bool) -> some View {
-        HStack(spacing: 7) {
-            Circle().fill(working ? Violet.live : Violet.ink).frame(width: 6, height: 6)
-            Text("Violet phone").foregroundStyle(Violet.ink)
-            Text(working ? "building" : "here").foregroundStyle(Violet.inkSoft)
+        GlassGroup {
+            HStack(spacing: 8) {
+                Button {} label: {
+                    HStack(spacing: 5) {
+                        Text("Violet with ChatGPT")
+                        Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Violet.inkSoft)
+                    }
+                }
+                .buttonStyle(GlassPill())
+                Button {} label: {
+                    HStack(spacing: 7) {
+                        Circle().fill(working ? Violet.live : Violet.ink).frame(width: 6, height: 6)
+                        Text("Violet phone")
+                        Text(working ? "building" : "here").foregroundStyle(Violet.inkSoft)
+                    }
+                }
+                .buttonStyle(GlassPill())
+                AppearanceKey(appearance: $appearance)
+            }
         }
-        .font(Violet.text(13))
-        .padding(.horizontal, 13)
-        .frame(height: 28)
-        .background(Capsule(style: .continuous).fill(Color.white))
-        .padding(.top, 10)
+        .padding(.top, 9)
     }
 
     static var ready: ConversationState {

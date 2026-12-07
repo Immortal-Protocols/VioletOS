@@ -1,8 +1,7 @@
-// The agent, and nothing else. Home is a greeting with the composer in the middle of the window; the first message
-// sends it gliding to the bottom as the conversation opens above it. Your words lift out of the composer, the
-// agent's resolve out of a blur word by word, its work shows as a row of pills that fills in, and the send key
-// turns into stop while there is something to stop. Every move is a spring from where things are, so it can be
-// caught half-way.
+// The agent, and nothing else. Home is the ring and a greeting with the composer in the middle of the window; the
+// first message sends it gliding to the bottom as the conversation opens above it. Your words lift out of the
+// composer; while the agent thinks and speaks its ring stands in the margin beside it, and when the reply is done
+// the ring settles over it and fades instead of being taken away. Every move is a spring from where things are.
 import AppKit
 import SwiftUI
 
@@ -14,6 +13,11 @@ struct AgentScreen: View {
     @Namespace private var space
     @FocusState private var focused: Bool
     @State private var revealed: String?
+    @StateObject private var dictation = Dictation()
+    /// the agent's one ring in the conversation: thinking, speaking and settling are the same ring
+    @State private var presence = RingEngine()
+    /// the draft as it was when dictation began, so what is said is added to it
+    @State private var dictationBase = ""
 
     private var home: Bool { state.items.isEmpty && state.streaming == nil && state.live == nil }
 
@@ -21,36 +25,38 @@ struct AgentScreen: View {
         GeometryReader { geo in
             ZStack {
                 if home {
-                    homeView(height: geo.size.height)
-                        .transition(.opacity)
+                    homeView(height: geo.size.height).transition(.opacity)
                 } else {
-                    threadView
-                        .transition(.opacity)
+                    threadView.transition(.opacity)
                 }
             }
             .animation(Violet.glide, value: home)
         }
         .background(Violet.ground)
         .onAppear { focused = true }
+        .onChange(of: dictation.text) { _, said in
+            guard dictation.listening || !said.isEmpty else { return }
+            draft = dictationBase.isEmpty ? said : dictationBase + " " + said
+        }
     }
 
     // MARK: home
 
     private func homeView(height: CGFloat) -> some View {
         VStack(spacing: 0) {
-            Spacer().frame(height: max(60, height * 0.16))
+            Spacer().frame(height: max(60, height * 0.15))
             VStack(spacing: 6) {
-                AgentRing(mode: state.heard.isEmpty ? (draft.isEmpty ? .idle : .listen) : .listen,
-                          pulse: draft.count + state.heard.count)
-                    .frame(width: 168, height: 168)
+                AgentRing(mode: dictation.listening || !state.heard.isEmpty || !draft.isEmpty ? .listen : .idle,
+                          pulse: draft.count + state.heard.count,
+                          level: dictation.listening ? dictation.level : nil)
+                    .frame(width: 176, height: 176)
                 Text("What should we make?")
                     .font(Violet.display(42))
                     .tracking(-1.3)
                     .foregroundStyle(Violet.ink)
             }
             .padding(.bottom, 26)
-            composer
-                .frame(maxWidth: Violet.column - 80)
+            composer.frame(maxWidth: Violet.column - 80)
             HStack(spacing: 6) {
                 ForEach(["A scorekeeper", "Dice I can shake", "A habit tracker", "A moon lander"], id: \.self) { idea in
                     Button(idea) {
@@ -63,10 +69,7 @@ struct AgentScreen: View {
             }
             .padding(.top, 16)
             if !state.canCompose {
-                Text(state.composeHint)
-                    .font(Violet.text(12.5))
-                    .foregroundStyle(Violet.inkSoft)
-                    .padding(.top, 18)
+                Text(state.composeHint).font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft).padding(.top, 18)
             }
             Spacer()
         }
@@ -76,25 +79,19 @@ struct AgentScreen: View {
 
     // MARK: thread
 
+    private var speaking: Bool { state.live != nil || state.streaming != nil }
+
     private var threadView: some View {
         VStack(spacing: 0) {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 22) {
-                        ForEach(Array(state.items.enumerated()), id: \.element.id) { i, item in
-                            row(item, previous: i > 0 ? state.items[i - 1] : nil)
-                                .id(item.id)
+                        ForEach(Array(state.items.enumerated()), id: \.element.id) { _, item in
+                            row(item).id(item.id)
                         }
-                        if let text = state.streaming {
-                            VStack(alignment: .leading, spacing: 4) {
-                                AgentRing(mode: .speak, pulse: text.count).frame(width: 34, height: 34).padding(.leading, -6)
-                                StreamingWords(text: text).padding(.trailing, 48)
-                            }
-                            .transition(.resolve)
-                        }
-                        if let live = state.live {
-                            ThinkingRow(run: live)
-                                .transition(.resolve)
+                        if speaking {
+                            PresenceRow(live: state.live, streaming: state.streaming, engine: presence)
+                                .transition(.asymmetric(insertion: .resolve, removal: .identity))
                         }
                         if !state.heard.isEmpty && !state.discreet {
                             HeardRow(text: state.heard).transition(.resolve)
@@ -103,17 +100,16 @@ struct AgentScreen: View {
                     }
                     .animation(Violet.lift, value: state.items.count)
                     .animation(Violet.spring, value: state.live)
-                    .animation(Violet.resolve, value: state.streaming == nil)
-                    .padding(.horizontal, 32)
-                    .padding(.top, 56)
+                    .padding(.horizontal, 48)
+                    .padding(.top, 60)
                     .padding(.bottom, 24)
-                    .frame(maxWidth: Violet.column)
+                    .frame(maxWidth: Violet.column + 32)
                     .frame(maxWidth: .infinity)
                 }
                 .scrollIndicators(.never)
                 .modifier(SoftEdges())
                 .onChange(of: state.items.count) { _, _ in withAnimation(Violet.spring) { proxy.scrollTo("end", anchor: .bottom) } }
-                .onChange(of: state.streaming) { _, _ in withAnimation(Violet.spring) { proxy.scrollTo("end", anchor: .bottom) } }
+                .onChange(of: state.streaming) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
                 .onChange(of: state.live) { _, _ in withAnimation(Violet.spring) { proxy.scrollTo("end", anchor: .bottom) } }
                 .onAppear { proxy.scrollTo("end", anchor: .bottom) }
             }
@@ -123,7 +119,7 @@ struct AgentScreen: View {
                         .transition(.lift)
                 }
                 composer
-                if let notice = state.notice {
+                if let notice = state.notice ?? dictation.problem {
                     Text(notice).font(Violet.text(12)).foregroundStyle(Violet.inkSoft).transition(.resolve)
                 }
             }
@@ -136,13 +132,16 @@ struct AgentScreen: View {
     }
 
     @ViewBuilder
-    private func row(_ item: ConversationItem, previous: ConversationItem?) -> some View {
+    private func row(_ item: ConversationItem) -> some View {
         switch item.kind {
         case .message(let user, let text, let url, let label):
             if state.discreet && revealed != item.id {
                 HiddenRow(user: user) { withAnimation(Violet.spring) { revealed = item.id } }
             } else if user {
                 YourMessage(text: text).transition(.lift)
+            } else if item.id == state.settledID {
+                // the streamed words become this message in place; the ring that spoke it settles and fades
+                AgentMessage(text: text, linkURL: url, linkLabel: label, settling: presence).transition(.identity)
             } else {
                 AgentMessage(text: text, linkURL: url, linkLabel: label).transition(.resolve)
             }
@@ -165,21 +164,55 @@ struct AgentScreen: View {
 
     // MARK: composer
 
-    private var working: Bool { state.live != nil || state.streaming != nil }
     private var empty: Bool { draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-    private var stoppable: Bool { empty && state.items.contains { if case .build(let b) = $0.kind { return b.canStop && b.status == .running }; return false } }
+    private var stoppable: Bool {
+        empty && state.items.contains { if case .build(let b) = $0.kind { return b.canStop && b.status == .running }; return false }
+    }
 
     private var composer: some View {
-        HStack(alignment: .bottom, spacing: 10) {
-            TextField(state.canCompose ? "Ask \(state.agentName)" : "", text: $draft, axis: .vertical)
-                .textFieldStyle(.plain)
-                .font(Violet.text(15.5))
-                .foregroundStyle(Violet.ink)
-                .lineLimit(1...8)
-                .focused($focused)
-                .disabled(!state.canCompose)
-                .onSubmit(send)
-                .padding(.vertical, 7)
+        HStack(alignment: .bottom, spacing: 6) {
+            ZStack(alignment: .topLeading) {
+                if dictation.listening && draft.isEmpty {
+                    Text("Listening…").font(Violet.text(15.5)).foregroundStyle(Violet.inkFaint).padding(.vertical, 7)
+                }
+                TextField(state.canCompose ? "Ask \(state.agentName)" : "", text: $draft, axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .font(Violet.text(15.5))
+                    .foregroundStyle(Violet.ink)
+                    .lineLimit(1...10)
+                    .focused($focused)
+                    .disabled(!state.canCompose)
+                    .padding(.vertical, 7)
+                    // Return sends; Shift-Return (or Option-Return) starts a new line
+                    .onKeyPress(.return, phases: .down) { press in
+                        if press.modifiers.contains(.shift) || press.modifiers.contains(.option) {
+                            draft.append("\n")
+                        } else {
+                            send()
+                        }
+                        return .handled
+                    }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            Button {
+                withAnimation(Violet.spring) {
+                    if !dictation.listening { dictationBase = draft.trimmingCharacters(in: .whitespaces) }
+                    dictation.toggle()
+                }
+            } label: {
+                ZStack {
+                    if dictation.listening {
+                        AgentRing(mode: .listen, level: dictation.level).frame(width: 30, height: 30)
+                            .transition(.scale(scale: 0.6).combined(with: .opacity))
+                    } else {
+                        Image(systemName: "mic").transition(.scale(scale: 0.6).combined(with: .opacity))
+                    }
+                }
+            }
+            .buttonStyle(RoundKey(dark: false))
+            .disabled(!state.canCompose)
+            .help(dictation.listening ? "Stop dictating" : "Dictate")
+            .accessibilityLabel(dictation.listening ? "Stop dictating" : "Dictate")
             Button(action: stoppable ? stopRunning : send) {
                 Image(systemName: stoppable ? "stop.fill" : "arrow.up")
                     .contentTransition(.symbolEffect(.replace))
@@ -188,7 +221,7 @@ struct AgentScreen: View {
             .disabled(!stoppable && (empty || !state.canCompose))
             .animation(Violet.spring, value: stoppable)
             .animation(Violet.spring, value: empty)
-            .accessibilityLabel(stoppable ? "Stop" : (working ? "Queue message" : "Send"))
+            .accessibilityLabel(stoppable ? "Stop" : (speaking ? "Queue message" : "Send"))
         }
         .padding(.leading, 20)
         .padding(.trailing, 9)
@@ -206,7 +239,9 @@ struct AgentScreen: View {
     private func send() {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, state.canCompose else { return }
+        if dictation.listening { dictation.stop() }
         withAnimation(Violet.lift) { draft = "" }
+        dictationBase = ""
         actions.send(text)
     }
 
@@ -214,6 +249,31 @@ struct AgentScreen: View {
         if let item = state.items.last(where: { if case .build(let b) = $0.kind { return b.canStop && b.status == .running }; return false }) {
             actions.stopBuild(item.id)
         }
+    }
+}
+
+/// The agent at work: the ring in the margin (thinking: a comet; speaking: it pulses with the words), and beside it
+/// what it is doing, or the reply as it is written. The ring is one engine from first thought to last word.
+private struct PresenceRow: View {
+    let live: LiveRun?
+    let streaming: String?
+    let engine: RingEngine
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            if let streaming {
+                StreamingWords(text: streaming).padding(.trailing, 48).transition(.resolve)
+            } else if let live {
+                ThinkingLine(run: live).transition(.resolve)
+            }
+        }
+        .frame(minHeight: 22, alignment: .topLeading)
+        .overlay(alignment: .topLeading) {
+            AgentRing(mode: streaming != nil ? .speak : .think, pulse: streaming?.count ?? 0, engine: engine)
+                .frame(width: 34, height: 34)
+                .offset(x: -42, y: -6)
+        }
+        .animation(Violet.resolve, value: streaming == nil)
     }
 }
 
@@ -241,6 +301,9 @@ private struct AgentMessage: View {
     let text: String
     var linkURL: String?
     var linkLabel: String?
+    /// the ring that spoke this reply, settling over it and fading
+    var settling: RingEngine? = nil
+    @State private var settled = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -261,6 +324,17 @@ private struct AgentMessage: View {
             }
         }
         .padding(.trailing, 48)
+        .overlay(alignment: .topLeading) {
+            if let settling {
+                AgentRing(mode: .idle, engine: settling)
+                    .frame(width: 34, height: 34)
+                    .offset(x: -42, y: -6)
+                    .scaleEffect(settled ? 0.55 : 1, anchor: UnitPoint(x: -0.75, y: 0.3))
+                    .blur(radius: settled ? 3 : 0)
+                    .opacity(settled ? 0 : 1)
+                    .onAppear { withAnimation(.easeOut(duration: 1.4).delay(0.25)) { settled = true } }
+            }
+        }
     }
 }
 
@@ -350,11 +424,10 @@ private struct HeardRow: View {
 // MARK: work
 
 /// While it thinks: what it is doing, with a light band passing across the words (ChatGPT's 2 s shimmer), and the time.
-private struct ThinkingRow: View {
+private struct ThinkingLine: View {
     let run: LiveRun
     var body: some View {
-        HStack(spacing: 8) {
-            AgentRing(mode: .think).frame(width: 34, height: 34).padding(.leading, -6)
+        HStack(spacing: 10) {
             Shimmer(text: run.detail.isEmpty || run.detail == "working" ? "Thinking" : run.detail.prefix(1).uppercased() + run.detail.dropFirst())
             TimelineView(.periodic(from: .now, by: 1)) { t in
                 Text(Self.time(t.date.timeIntervalSince(run.started)))
@@ -362,6 +435,7 @@ private struct ThinkingRow: View {
                     .foregroundStyle(Violet.inkFaint)
             }
         }
+        .padding(.top, 2)
     }
 
     static func time(_ s: Double) -> String {
@@ -416,7 +490,7 @@ private struct WorkedRow: View {
                 withAnimation(Violet.spring) { open.toggle() }
             } label: {
                 HStack(spacing: 6) {
-                    Text((stopped ? "Stopped after " : "Worked for ") + ThinkingRow.time(seconds))
+                    Text((stopped ? "Stopped after " : "Worked for ") + ThinkingLine.time(seconds))
                     if !steps.isEmpty {
                         Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .semibold))
                             .rotationEffect(.degrees(open ? 90 : 0))
@@ -523,10 +597,10 @@ private struct BuildRow: View {
     @ViewBuilder private var time: some View {
         if build.status == .running, let started = build.started {
             TimelineView(.periodic(from: .now, by: 1)) { t in
-                Text(ThinkingRow.time(t.date.timeIntervalSince(started))).font(Violet.text(12.5).monospacedDigit()).foregroundStyle(Violet.inkFaint)
+                Text(ThinkingLine.time(t.date.timeIntervalSince(started))).font(Violet.text(12.5).monospacedDigit()).foregroundStyle(Violet.inkFaint)
             }
         } else if let s = build.seconds {
-            Text(ThinkingRow.time(s)).font(Violet.text(12.5).monospacedDigit()).foregroundStyle(Violet.inkFaint)
+            Text(ThinkingLine.time(s)).font(Violet.text(12.5).monospacedDigit()).foregroundStyle(Violet.inkFaint)
         }
     }
 }
