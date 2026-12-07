@@ -70,7 +70,7 @@ final class RingEngine {
 
     /// Draws in a square of `size` about `centre`. `grain` scales the dots: the site draws on a canvas at twice its
     /// size, so on the Mac they are drawn larger to weigh the same.
-    func draw(_ g: inout GraphicsContext, centre: CGPoint, size: Double, colour: Color, alpha: Double = 1, grain: Double = 1.8) {
+    func draw(_ g: inout GraphicsContext, centre: CGPoint, size: Double, colour: Color, alpha: Double = 1, grain: Double = 1.45) {
         let tau = Double.pi * 2
         // breathing: a slow rhythm and a quicker, smaller one, so it never reads as a metronome
         let breathe = 1 + 0.028 * sin(t * 0.82) + 0.011 * sin(t * 1.93 + 1.3)
@@ -87,11 +87,12 @@ final class RingEngine {
             }
             let breath = 0.02 * sin(t * 1.3 * d.rate + d.ph) + 0.008 * sin(t * 0.6 + d.ph * 2)
             let r = R * (1 + d.o * (1 + 2.4 * L * d.k + 0.5 * eased + 0.8 * near) + 0.18 * L + breath)
-            let sz = px * d.s * (0.8 + 0.9 * L + 0.7 * near) * (1 + 0.12 * sin(t * 1.1 * d.rate + d.ph))
-            let quiet = 0.55 + 0.45 * L - 0.1 * idleMix
-            let base = quiet * (1 - thinkMix) + (0.3 + 0.7 * near / max(thinkMix, 0.001)) * thinkMix
-            let shimmer = 0.88 + 0.12 * sin(t * 0.9 * d.rate + d.ph * 3)
-            let op = alpha * min(1, base * shimmer * d.faint * (1 - min(0.6, abs(d.o) * 1.6)))
+            // a voice moves the grains outward and brightens them; it barely grows them, so the ring stays fine
+            let sz = min(px * 2.6, px * d.s * (0.85 + 0.28 * L + 0.45 * near) * (1 + 0.06 * sin(t * 1.1 * d.rate + d.ph)))
+            let quiet = 0.8 + 0.2 * L - 0.08 * idleMix
+            let base = quiet * (1 - thinkMix) + (0.45 + 0.55 * near / max(thinkMix, 0.001)) * thinkMix
+            let shimmer = 0.94 + 0.06 * sin(t * 0.9 * d.rate + d.ph * 3)
+            let op = alpha * min(1, base * shimmer * (d.faint < 1 ? 0.7 : 1) * (1 - min(0.45, abs(d.o) * 1.2)))
             g.fill(Path(ellipseIn: CGRect(x: centre.x + c * r - sz / 2, y: centre.y + s * r - sz / 2, width: sz, height: sz)),
                    with: .color(colour.opacity(op)))
         }
@@ -121,7 +122,8 @@ struct AgentRing: View {
                        size: min(size.width, size.height), colour: colour)
             }
         }
-        .onChange(of: pulse) { _, _ in e.push(0.45 + Double.random(in: 0...0.35)) }
+        // a typed or spoken word is a small pulse; a real voice level comes in through `level`
+        .onChange(of: pulse) { _, _ in e.push(0.18 + Double.random(in: 0...0.12)) }
         .accessibilityHidden(true)
     }
 }
