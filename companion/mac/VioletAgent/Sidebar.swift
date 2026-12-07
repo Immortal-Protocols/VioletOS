@@ -300,13 +300,14 @@ struct Sidebar: View {
                     }
                     .padding(.horizontal, 12).padding(.top, 20).padding(.bottom, 6)
                     ForEach(builders) { b in
+                        // the name, its state in a line, and its mark at the row's end (as ChatGPT and Claude set theirs)
                         row(selected: place == .builder(b.id), action: { place = .builder(b.id) }) {
-                            BuilderGlyph(status: b.build.status).frame(width: 18, height: 18)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(b.build.title).lineLimit(1)
-                                Text(b.line).font(Violet.text(11.5)).lineLimit(1)
-                                    .foregroundStyle(b.build.status == .running ? Violet.live : Violet.inkFaint)
+                                Text(b.line).font(Violet.text(11.5)).lineLimit(1).foregroundStyle(Violet.inkFaint)
                             }
+                            Spacer(minLength: 6)
+                            BuilderGlyph(status: b.build.status)
                         }
                     }
                 }
@@ -384,10 +385,12 @@ struct BuilderGlyph: View {
     let status: BuildCardState.Status
     var body: some View {
         switch status {
-        case .running, .queued: AgentRing(mode: .think)
-        case .done: Image(systemName: "checkmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(Violet.inkSoft)
-        case .failed: Circle().fill(Violet.live).frame(width: 7, height: 7)
-        case .stopped: Image(systemName: "pause").font(.system(size: 9, weight: .semibold)).foregroundStyle(Violet.inkFaint)
+        case .running, .queued: AgentRing(mode: .think).frame(width: 20, height: 20)
+        case .done: Image(systemName: "checkmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(Violet.inkSoft).frame(width: 20)
+        case .failed:
+            Text("Needs you").font(Violet.text(11)).foregroundStyle(Violet.onLive)
+                .padding(.horizontal, 7).frame(height: 18).background(Violet.pill.fill(Violet.live))
+        case .stopped: Image(systemName: "pause").font(.system(size: 9, weight: .semibold)).foregroundStyle(Violet.inkFaint).frame(width: 20)
         }
     }
 }

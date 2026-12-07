@@ -125,7 +125,7 @@ struct BuilderSummary: Identifiable, Equatable {
         case .queued: return "Waiting to start"
         case .running: return "Making it now"
         case .done: return "Done · on your phone"
-        case .failed: return "Stopped · needs you"
+        case .failed: return "Stopped on an error"
         case .stopped: return "Stopped"
         }
     }

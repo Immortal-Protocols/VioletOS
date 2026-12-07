@@ -82,6 +82,11 @@ struct Composer: View {
             .animation(Violet.spring, value: voice.on)
         }
         .padding(8)
+        // Esc stops dictation or voice chat
+        .onExitCommand {
+            if dictation.listening { withAnimation(Violet.spring) { dictation.stop() } }
+            else if voice.on { voice.end() }
+        }
         .background(RoundedRectangle(cornerRadius: Violet.composer, style: .continuous).fill(Violet.raised))
         .glass(radius: Violet.composer)
         .shadow(color: .black.opacity(0.04), radius: 4, y: 3)
@@ -136,7 +141,8 @@ struct Composer: View {
             Button { voice.toggleMute() } label: {
                 Image(systemName: voice.muted ? "mic.slash" : "mic").contentTransition(.symbolEffect(.replace))
             }
-            .buttonStyle(RoundKey(dark: false))
+            // muted reads at a glance: the key turns red (as ChatGPT marks it)
+            .buttonStyle(MuteKey(muted: voice.muted))
             .help(voice.muted ? "Unmute" : "Mute")
             Text(voiceState).font(Violet.text(13)).foregroundStyle(Violet.inkSoft)
                 .contentTransition(.opacity)
@@ -194,6 +200,22 @@ struct ActionKey: ButtonStyle {
             .scaleEffect(configuration.isPressed ? 0.92 : 1)
             .animation(Violet.press, value: configuration.isPressed)
             .animation(Violet.spring, value: tone == .live)
+    }
+}
+
+/// The mute key in voice chat: quiet while it listens, red while muted.
+struct MuteKey: ButtonStyle {
+    let muted: Bool
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 14, weight: .medium))
+            .foregroundStyle(muted ? Color.white : Violet.inkSoft)
+            .frame(width: 32, height: 32)
+            .background(Violet.round.fill(muted ? Color(red: 0.878, green: 0.18, blue: 0.165) : Violet.fill))
+            .contentShape(Violet.round)
+            .scaleEffect(configuration.isPressed ? 0.92 : 1)
+            .animation(Violet.press, value: configuration.isPressed)
+            .animation(Violet.spring, value: muted)
     }
 }
 
