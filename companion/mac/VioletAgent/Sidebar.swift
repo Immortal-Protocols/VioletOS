@@ -1,10 +1,10 @@
-// The shell: a sidebar of glass at the left and the place it opens at the right. The sidebar holds New chat (the
-// way home), the chats, the builders (the builds and tasks your agent runs: running ones first, each with its ring),
-// and your phone at the foot. The selection slides from row to row; the sidebar slides away and back.
+// The shell: a sidebar flush against the window's left edge, and at the right a bar on top (Agent and Violet phone,
+// the ring's place, light or dark) over the place that is open. The sidebar holds New chat (the way home), the
+// chats, and the builders: the apps your agent is making or has made, each with a page of its own.
 import AppKit
 import SwiftUI
 
-/// What the sidebar shows of the phone.
+/// What the window shows of the phone, for the Violet phone tab.
 struct SidebarPhone {
     var name: String
     var online: Bool
@@ -12,7 +12,25 @@ struct SidebarPhone {
     var working: Bool
 }
 
-struct AgentShell<PhoneDetails: View>: View {
+enum ShellTab: String, CaseIterable, Identifiable {
+    case agent = "Agent", phone = "Violet phone"
+    var id: String { rawValue }
+}
+
+/// Where the agent's ring stands in a conversation; three ways to compare.
+enum RingPlace: String, CaseIterable, Identifiable {
+    case beside, above, named
+    var id: String { rawValue }
+    var name: String {
+        switch self {
+        case .beside: return "Beside the reply, on the left"
+        case .above: return "Above the reply"
+        case .named: return "Above, with the agent’s name"
+        }
+    }
+}
+
+struct AgentShell<PhonePage: View>: View {
     let state: ConversationState
     let actions: ConversationActions
     @ObservedObject var chats: ChatStore
@@ -20,11 +38,14 @@ struct AgentShell<PhoneDetails: View>: View {
     let phone: SidebarPhone?
     let pair: () -> Void
     var start: AgentPlace = .current
-    @ViewBuilder var phoneDetails: PhoneDetails
+    var startTab: ShellTab = .agent
+    @ViewBuilder var phonePage: PhonePage
 
     @State private var place = AgentPlace.current
+    @State private var tab = ShellTab.agent
     @AppStorage("sidebar") private var sidebar = true
     @AppStorage("appearance") private var appearance: Appearance = .system
+    @AppStorage("ringPlace") private var ringPlace: RingPlace = .beside
 
     /// the current chat: what was said since the last New chat
     private var current: ConversationState {
@@ -39,41 +60,86 @@ struct AgentShell<PhoneDetails: View>: View {
         HStack(spacing: 0) {
             if sidebar {
                 Sidebar(chats: chats.chats, hasCurrent: !current.items.isEmpty, builders: builders, place: $place,
-                        phone: phone, appearance: $appearance, newChat: newChat, hide: toggle, pair: pair,
+                        newChat: newChat, hide: toggle,
                         delete: { id in withAnimation(Violet.spring) { chats.delete(id); if place == .chat(id) { place = .current } } },
-                        phoneDetails: { phoneDetails })
-                    .transition(.move(edge: .leading).combined(with: .opacity))
+                        open: { tab = .agent })
+                    .transition(.move(edge: .leading))
             }
-            ZStack(alignment: .topLeading) {
-                content
-                    .id(place)
-                    .transition(.resolve)
-                if !sidebar {
-                    HStack(spacing: 6) {
-                        Button(action: toggle) { Image(systemName: "sidebar.left") }.help("Show the sidebar")
-                        Button(action: newChat) { Image(systemName: "square.and.pencil") }.help("New chat")
+            ZStack(alignment: .top) {
+                Group {
+                    switch tab {
+                    case .agent: content.id(place)
+                    case .phone: phoneTab
                     }
-                    .buttonStyle(RoundKey(dark: false, size: 30))
-                    .padding(.leading, 82)
-                    .padding(.top, 9)
-                    .transition(.opacity)
                 }
+                .transition(.opacity)
+                topBar
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .animation(Violet.spring, value: place)
+            .animation(.easeOut(duration: 0.18), value: place)
+            .animation(.easeOut(duration: 0.18), value: tab)
         }
         .background(Violet.ground)
         .preferredColorScheme(appearance.scheme)
-        .onAppear { place = start }
+        .environment(\.ringPlace, ringPlace)
+        .onAppear { place = start; tab = startTab }
         .onChange(of: builders.map(\.id)) { _, ids in
             if case .builder(let id) = place, !ids.contains(id) { place = .current }
         }
     }
 
+    // MARK: the bar on top
+
+    private var topBar: some View {
+        HStack(spacing: 8) {
+            if !sidebar {
+                HStack(spacing: 6) {
+                    Button(action: toggle) { Image(systemName: "sidebar.left") }.help("Show the sidebar")
+                    Button(action: newChat) { Image(systemName: "square.and.pencil") }.help("New chat")
+                }
+                .buttonStyle(RoundKey(dark: false, size: 30))
+                .padding(.leading, 74)
+                .transition(.opacity)
+            }
+            Spacer(minLength: 8)
+            Tabs(selection: $tab)
+            Spacer(minLength: 8)
+            Menu {
+                Picker("The ring", selection: $ringPlace) {
+                    ForEach(RingPlace.allCases) { Text($0.name).tag($0) }
+                }
+                .pickerStyle(.inline)
+            } label: {
+                Image(systemName: "circle.dotted").font(.system(size: 13)).frame(width: 30, height: 30)
+            }
+            .menuStyle(.button)
+            .buttonStyle(RoundKey(dark: false, size: 30))
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("Where the ring stands")
+            AppearanceKey(appearance: $appearance)
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 52)
+        // what scrolls up goes softly under the bar instead of running into it
+        .background(alignment: .top) {
+            LinearGradient(stops: [.init(color: Violet.ground, location: 0), .init(color: Violet.ground, location: 0.55),
+                                   .init(color: Violet.ground.opacity(0), location: 1)], startPoint: .top, endPoint: .bottom)
+                .frame(height: 70)
+                .allowsHitTesting(false)
+        }
+        .animation(Violet.spring, value: sidebar)
+    }
+
+    // MARK: places
+
     @ViewBuilder private var content: some View {
         switch place {
         case .current:
             AgentScreen(state: current, actions: actions, draft: $draft, newChat: newChat)
+                // a new chat is a new page: it appears, nothing slides across
+                .id(chats.since)
+                .transition(.opacity)
         case .chat(let id):
             if let record = chats.chats.first(where: { $0.id == id }) {
                 AgentScreen(state: record.state, actions: ConversationActions(), draft: .constant(""), newChat: newChat)
@@ -88,55 +154,124 @@ struct AgentShell<PhoneDetails: View>: View {
         }
     }
 
+    private var phoneTab: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Text(phone?.name ?? "No phone yet").font(Violet.display(40)).tracking(-1).foregroundStyle(Violet.ink)
+                if let phone {
+                    HStack(spacing: 8) {
+                        Circle().fill(phone.working ? Violet.live : (phone.online ? Violet.ink : Violet.inkFaint)).frame(width: 7, height: 7)
+                        Text(phone.online ? "Connected · \(phone.state)" : "Not connected").font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
+                    }
+                } else {
+                    Text("Pair your Violet phone and it lives here: its apps, its screen, its Shield.")
+                        .font(Violet.text(15)).foregroundStyle(Violet.inkSoft)
+                    Button("Pair your phone", action: pair).buttonStyle(Pill(kind: .dark))
+                }
+                phonePage
+                Text("Its apps, its screen and its Shield come to this tab next.")
+                    .font(Violet.text(13)).foregroundStyle(Violet.inkFaint).padding(.top, 8)
+            }
+            .padding(.top, 84)
+            .padding(.horizontal, textInset)
+            .frame(maxWidth: Violet.column, alignment: .leading)
+            .padding(.horizontal, 32)
+            .frame(maxWidth: .infinity)
+        }
+        .scrollIndicators(.never)
+        .background(Violet.ground)
+    }
+
     private func toggle() { withAnimation(Violet.glide) { sidebar.toggle() } }
 
     private func newChat() {
-        withAnimation(Violet.glide) {
+        withAnimation(.easeOut(duration: 0.18)) {
             if !current.items.isEmpty { chats.newChat(from: current.items) }
             draft = ""
             place = .current
+            tab = .agent
         }
     }
 }
 
-struct Sidebar<PhoneDetails: View>: View {
+/// Agent | Violet phone: a capsule with the chosen one lifted out of it; the lift slides across.
+struct Tabs: View {
+    @Binding var selection: ShellTab
+    @Namespace private var lift
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(ShellTab.allCases) { t in
+                Button {
+                    withAnimation(Violet.spring) { selection = t }
+                } label: {
+                    Text(t.rawValue)
+                        .font(Violet.text(13))
+                        .foregroundStyle(selection == t ? Violet.ink : Violet.inkSoft)
+                        .padding(.horizontal, 14)
+                        .frame(height: 28)
+                        .background {
+                            if selection == t {
+                                Capsule(style: .continuous).fill(Violet.raised)
+                                    .shadow(color: .black.opacity(0.06), radius: 2, y: 1)
+                                    .matchedGeometryEffect(id: "tab", in: lift)
+                            }
+                        }
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(3)
+        .background(Capsule(style: .continuous).fill(Violet.fill))
+    }
+}
+
+struct Sidebar: View {
     let chats: [ChatRecord]
     let hasCurrent: Bool
     let builders: [BuilderSummary]
     @Binding var place: AgentPlace
-    let phone: SidebarPhone?
-    @Binding var appearance: Appearance
     let newChat: () -> Void
     let hide: () -> Void
-    let pair: () -> Void
     let delete: (UUID) -> Void
-    @ViewBuilder var phoneDetails: () -> PhoneDetails
+    let open: () -> Void
 
     @Namespace private var selection
-    @State private var phoneOpen = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
+            // the window's own buttons sit at the left of this row
             HStack {
                 Spacer()
                 Button(action: hide) { Image(systemName: "sidebar.left") }
                     .buttonStyle(RoundKey(dark: false, size: 28))
                     .help("Hide the sidebar")
             }
-            .frame(height: 34)
-            .padding(.top, 6)
-            .padding(.bottom, 10)
-            row(selected: false, action: newChat) {
-                Image(systemName: "square.and.pencil").font(.system(size: 13)).frame(width: 18)
-                Text("New chat")
+            .frame(height: 52)
+            Button {
+                newChat()
+            } label: {
+                HStack(spacing: 9) {
+                    Image(systemName: "square.and.pencil").font(.system(size: 13))
+                    Text("New chat")
+                    Spacer()
+                }
+                .font(Violet.text(13.5))
+                .foregroundStyle(Violet.ink)
+                .padding(.horizontal, 12)
+                .frame(height: 34)
+                .contentShape(Rectangle())
             }
-            .padding(.bottom, 14)
+            .buttonStyle(FilledRow())
+            .padding(.bottom, 18)
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
-                    section("Chats")
-                    if hasCurrent || chats.isEmpty {
+                    Text("Chats").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
+                        .padding(.horizontal, 12).padding(.bottom, 4)
+                    if hasCurrent {
                         row(selected: place == .current, action: { place = .current }) {
-                            Text(hasCurrent ? "This chat" : "No chats yet").foregroundStyle(hasCurrent ? Violet.ink : Violet.inkFaint)
+                            Text("This chat")
                         }
                     }
                     ForEach(chats) { chat in
@@ -149,19 +284,24 @@ struct Sidebar<PhoneDetails: View>: View {
                         }
                         .contextMenu { Button("Delete chat", role: .destructive) { delete(chat.id) } }
                     }
-                    section("Builders").padding(.top, 18)
-                    if builders.isEmpty {
-                        Text("Builds and tasks your agent runs stand here.")
-                            .font(Violet.text(12)).foregroundStyle(Violet.inkFaint)
-                            .padding(.horizontal, 12).padding(.vertical, 6)
+                    if !hasCurrent && chats.isEmpty {
+                        Text("Your chats with the agent stand here.").font(Violet.text(12)).foregroundStyle(Violet.inkFaint)
+                            .padding(.horizontal, 12).padding(.vertical, 4)
                     }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Builders").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
+                        Text("Apps your agent is making or has made. Open one to follow it.")
+                            .font(Violet.text(11.5)).foregroundStyle(Violet.inkFaint)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.horizontal, 12).padding(.top, 20).padding(.bottom, 6)
                     ForEach(builders) { b in
                         row(selected: place == .builder(b.id), action: { place = .builder(b.id) }) {
                             BuilderGlyph(status: b.build.status).frame(width: 18, height: 18)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(b.build.title).lineLimit(1)
-                                Text(b.stage).font(Violet.text(11.5)).lineLimit(1)
-                                    .foregroundStyle(b.build.status == .running ? Violet.inkSoft : Violet.inkFaint)
+                                Text(b.line).font(Violet.text(11.5)).lineLimit(1)
+                                    .foregroundStyle(b.build.status == .running ? Violet.live : Violet.inkFaint)
                             }
                         }
                     }
@@ -169,54 +309,18 @@ struct Sidebar<PhoneDetails: View>: View {
                 .animation(Violet.spring, value: place)
             }
             .scrollIndicators(.never)
-            Spacer(minLength: 8)
-            HStack(spacing: 6) {
-                if let phone {
-                    Button { phoneOpen.toggle() } label: {
-                        HStack(spacing: 8) {
-                            Circle().fill(phone.working ? Violet.live : (phone.online ? Violet.ink : Violet.inkFaint)).frame(width: 6, height: 6)
-                            Text(phone.name).foregroundStyle(Violet.ink).lineLimit(1)
-                            Text(phone.state).foregroundStyle(Violet.inkSoft).lineLimit(1)
-                        }
-                        .font(Violet.text(13))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 12)
-                        .frame(height: 34)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(MenuRow())
-                    .popover(isPresented: $phoneOpen, arrowEdge: .top) { phoneDetails() }
-                } else {
-                    Button("Pair your phone", action: pair).buttonStyle(Pill(kind: .dark))
-                    Spacer()
-                }
-                AppearanceKey(appearance: $appearance)
-            }
         }
         .padding(.horizontal, 10)
-        .padding(.bottom, 10)
-        .frame(width: 256)
-        .background(panel)
-        .padding(8)
+        .frame(width: 248)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .background(Violet.side)
+        .overlay(alignment: .trailing) { Rectangle().fill(Violet.line).frame(width: 1) }
     }
 
-    @ViewBuilder private var panel: some View {
-        let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
-        if #available(macOS 26.0, *) {
-            shape.fill(Violet.raised.opacity(0.35)).glassEffect(.regular, in: shape)
-        } else {
-            shape.fill(.regularMaterial)
-        }
-    }
-
-    private func section(_ title: String) -> some View {
-        Caps(title).padding(.horizontal, 12).padding(.bottom, 4)
-    }
-
-    /// A row; the selected one carries the highlight, which slides from row to row.
+    /// A row; the chosen one carries a fill that slides from row to row.
     private func row<Label: View>(selected: Bool, action: @escaping () -> Void, @ViewBuilder label: () -> Label) -> some View {
         Button {
-            withAnimation(Violet.spring) { action() }
+            withAnimation(Violet.spring) { action(); open() }
         } label: {
             HStack(spacing: 10) { label() }
                 .font(Violet.text(13.5))
@@ -226,8 +330,8 @@ struct Sidebar<PhoneDetails: View>: View {
                 .padding(.vertical, 8)
                 .background {
                     if selected {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(Violet.fill)
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .fill(Violet.fillSelected)
                             .matchedGeometryEffect(id: "selection", in: selection)
                     }
                 }
@@ -237,7 +341,7 @@ struct Sidebar<PhoneDetails: View>: View {
     }
 }
 
-/// Hover: a faint fill fades in; press: to 0.98.
+/// A list row: nothing at rest, a fill under the pointer, 0.98 when pressed.
 private struct SidebarRow: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View { RowBody(configuration: configuration) }
     private struct RowBody: View {
@@ -245,7 +349,7 @@ private struct SidebarRow: ButtonStyle {
         @State private var hover = false
         var body: some View {
             configuration.label
-                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(hover ? Violet.fill.opacity(0.6) : .clear))
+                .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(hover ? Violet.fill : .clear))
                 .scaleEffect(configuration.isPressed ? 0.98 : 1)
                 .animation(Violet.press, value: configuration.isPressed)
                 .animation(Violet.hover, value: hover)
@@ -254,7 +358,24 @@ private struct SidebarRow: ButtonStyle {
     }
 }
 
-/// A builder's state: its ring with the comet while it runs, a check when done, a mark when it needs you.
+/// A row that is a key: a fill at rest, a stronger one under the pointer.
+struct FilledRow: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { RowBody(configuration: configuration) }
+    private struct RowBody: View {
+        let configuration: Configuration
+        @State private var hover = false
+        var body: some View {
+            configuration.label
+                .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(hover ? Violet.fillHover : Violet.fill))
+                .scaleEffect(configuration.isPressed ? 0.98 : 1)
+                .animation(Violet.press, value: configuration.isPressed)
+                .animation(Violet.hover, value: hover)
+                .onHover { hover = $0 }
+        }
+    }
+}
+
+/// A builder's state: the ring's comet while it runs, a check when done, a dot when it needs you.
 struct BuilderGlyph: View {
     let status: BuildCardState.Status
     var body: some View {
@@ -264,5 +385,13 @@ struct BuilderGlyph: View {
         case .failed: Circle().fill(Violet.live).frame(width: 7, height: 7)
         case .stopped: Image(systemName: "pause").font(.system(size: 9, weight: .semibold)).foregroundStyle(Violet.inkFaint)
         }
+    }
+}
+
+private struct RingPlaceKey: EnvironmentKey { static let defaultValue = RingPlace.beside }
+extension EnvironmentValues {
+    var ringPlace: RingPlace {
+        get { self[RingPlaceKey.self] }
+        set { self[RingPlaceKey.self] = newValue }
     }
 }

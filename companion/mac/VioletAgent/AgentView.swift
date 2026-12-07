@@ -21,8 +21,9 @@ struct AgentScreen: View {
     @State private var presence = RingEngine()
     @State private var dictationBase = ""
     @State private var files: [URL] = []
+    @Environment(\.ringPlace) private var ringPlace
 
-    private var home: Bool { state.items.isEmpty && state.streaming == nil && state.live == nil && !voice.on }
+    private var home: Bool { state.items.isEmpty && state.streaming == nil && state.live == nil }
 
     var body: some View {
         GeometryReader { geo in
@@ -63,9 +64,9 @@ struct AgentScreen: View {
         VStack(spacing: 0) {
             Spacer().frame(height: max(60, height * 0.15))
             VStack(spacing: 6) {
-                AgentRing(mode: dictation.listening || !state.heard.isEmpty || !draft.isEmpty ? .listen : .idle,
-                          pulse: draft.count + state.heard.count,
-                          level: dictation.listening ? dictation.level : nil,
+                AgentRing(mode: voice.on ? ringMode : (dictation.listening || !state.heard.isEmpty || !draft.isEmpty ? .listen : .idle),
+                          pulse: draft.count + state.heard.count + voice.spoken,
+                          level: voice.on && voice.phase == .listening ? voice.ears.level : (dictation.listening ? dictation.level : nil),
                           engine: presence)
                     .frame(width: 176, height: 176)
                     .matchedGeometryEffect(id: "ring", in: space)
@@ -101,9 +102,8 @@ struct AgentScreen: View {
 
     private var speaking: Bool { state.live != nil || state.streaming != nil }
 
-    /// where the ring stands: beside the agent at work, else beside its latest reply; above the composer in voice chat
+    /// where the ring stands: with the agent at work, else with its latest reply
     private var ringAt: String? {
-        if voice.on { return nil }
         if speaking { return "presence" }
         for item in state.items.reversed() {
             if case .message(let user, _, _, _) = item.kind, !user { return item.id }
@@ -114,7 +114,12 @@ struct AgentScreen: View {
     private var ringMode: RingEngine.Mode {
         if state.streaming != nil { return .speak }
         if state.live != nil { return .think }
-        return .idle
+        switch voice.phase {
+        case .listening: return .listen
+        case .thinking: return .think
+        case .speaking: return .speak
+        case .off: return .idle
+        }
     }
 
     private var threadView: some View {
@@ -122,15 +127,15 @@ struct AgentScreen: View {
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 22) {
-                        ForEach(state.items) { item in
-                            row(item)
-                                .overlay(alignment: .topTrailing) { if ringAt == item.id { ring } }
+                        ForEach(Array(state.items.enumerated()), id: \.element.id) { i, item in
+                            row(item, firstOfTurn: i == 0 || !Self.isAgentMessage(state.items[i - 1]))
                                 .id(item.id)
                         }
                         if speaking {
-                            PresenceRow(live: state.live, streaming: state.streaming)
-                                .overlay(alignment: .topTrailing) { if ringAt == "presence" { ring } }
-                                .transition(.asymmetric(insertion: .resolve, removal: .identity))
+                            turn(anchor: ringAt == "presence", named: !Self.isAgentMessage(state.items.last)) {
+                                PresenceRow(live: state.live, streaming: state.streaming)
+                            }
+                            .transition(.asymmetric(insertion: .resolve, removal: .identity))
                         }
                         if !state.heard.isEmpty && !state.discreet {
                             HeardRow(text: state.heard).transition(.resolve)
@@ -154,11 +159,6 @@ struct AgentScreen: View {
                 .onAppear { proxy.scrollTo("end", anchor: .bottom) }
             }
             VStack(spacing: 10) {
-                if voice.on {
-                    VoiceFace(voice: voice, engine: presence)
-                        .matchedGeometryEffect(id: "ring", in: space)
-                        .transition(.resolve)
-                }
                 ForEach(state.queued) { q in
                     QueuedPill(message: q, sendNow: { actions.sendNow(q.id) }, remove: { actions.removeQueued(q.id) })
                         .transition(.lift)
@@ -187,27 +187,65 @@ struct AgentScreen: View {
         }
     }
 
-    private var ring: some View {
-        AgentRing(mode: ringMode, pulse: state.streaming?.count ?? 0, engine: presence)
-            .frame(width: 38, height: 38)
-            .offset(x: 2, y: -10)
+    private func ring(_ size: CGFloat) -> some View {
+        AgentRing(mode: ringMode, pulse: (state.streaming?.count ?? 0) + voice.spoken,
+                  level: voice.phase == .listening ? voice.ears.level : nil, engine: presence)
+            .frame(width: size, height: size)
             .matchedGeometryEffect(id: "ring", in: space)
             .transition(.opacity)
     }
 
+    static func isAgentMessage(_ item: ConversationItem?) -> Bool {
+        if case .message(let user, _, _, _)? = item?.kind { return !user }
+        return false
+    }
+
+    /// One of the agent's turns, with the ring where the chosen placement puts it (when it stands here).
     @ViewBuilder
-    private func row(_ item: ConversationItem) -> some View {
+    private func turn<C: View>(anchor: Bool, named: Bool, @ViewBuilder _ content: () -> C) -> some View {
+        switch ringPlace {
+        case .beside:
+            content().overlay(alignment: .topLeading) {
+                if anchor { ring(34).offset(x: textInset - 34 - 8, y: -6) }
+            }
+        case .above:
+            VStack(alignment: .leading, spacing: 4) {
+                if anchor { ring(32).padding(.leading, textInset - 7) }
+                content()
+            }
+        case .named:
+            VStack(alignment: .leading, spacing: 6) {
+                if named || anchor {
+                    HStack(spacing: 7) {
+                        ZStack {
+                            if anchor { ring(24) } else {
+                                Image(systemName: "circle.dotted").font(.system(size: 15, weight: .light)).foregroundStyle(Violet.inkFaint)
+                            }
+                        }
+                        .frame(width: 24, height: 24)
+                        Text(state.agentName).font(Violet.text(13).weight(.medium)).foregroundStyle(Violet.inkSoft)
+                    }
+                    .padding(.leading, textInset - 5)
+                }
+                content()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func row(_ item: ConversationItem, firstOfTurn: Bool) -> some View {
         switch item.kind {
         case .message(let user, let text, let url, let label):
             if state.discreet && revealed != item.id {
                 HiddenRow(user: user) { withAnimation(Violet.spring) { revealed = item.id } }
             } else if user {
                 YourMessage(text: text).transition(.lift)
-            } else if item.id == state.settledID {
-                // the streamed words become this message in place
-                AgentMessage(text: text, linkURL: url, linkLabel: label).transition(.identity)
             } else {
-                AgentMessage(text: text, linkURL: url, linkLabel: label).transition(.resolve)
+                turn(anchor: ringAt == item.id, named: firstOfTurn) {
+                    AgentMessage(text: text, linkURL: url, linkLabel: label)
+                }
+                // the streamed words become this message in place
+                .transition(item.id == state.settledID ? .identity : .resolve)
             }
         case .run(let seconds, let steps, let stopped):
             WorkedRow(seconds: seconds, steps: steps, stopped: stopped).padding(.leading, textInset).transition(.resolve)
@@ -231,10 +269,14 @@ struct AgentScreen: View {
 
     private var composer: some View {
         Composer(state: state, draft: $draft, focused: $focused, dictation: dictation, voice: voice, files: $files,
-                 send: send, pickModel: actions.pickModel, startDictation: {
+                 send: send, pickModel: actions.pickModel, addModel: actions.addModel, toggleDictation: {
                      withAnimation(Violet.spring) {
-                         dictationBase = draft.trimmingCharacters(in: .whitespaces)
-                         dictation.start()
+                         if dictation.listening {
+                             dictation.stop()
+                         } else {
+                             dictationBase = draft.trimmingCharacters(in: .whitespaces)
+                             dictation.start()
+                         }
                      }
                  })
             .matchedGeometryEffect(id: "composer", in: space)
@@ -267,59 +309,9 @@ private struct PresenceRow: View {
             }
         }
         .padding(.leading, textInset)
-        .padding(.trailing, 56)
+        .padding(.trailing, 24)
         .frame(maxWidth: .infinity, minHeight: 22, alignment: .topLeading)
         .animation(Violet.resolve, value: streaming == nil)
-    }
-}
-
-/// Voice chat's face: the ring large above the composer, saying whether it listens, thinks or speaks; and mute.
-private struct VoiceFace: View {
-    @ObservedObject var voice: VoiceChat
-    @ObservedObject var ears: Dictation
-    let engine: RingEngine
-
-    init(voice: VoiceChat, engine: RingEngine) {
-        self.voice = voice
-        self.ears = voice.ears
-        self.engine = engine
-    }
-
-    var body: some View {
-        VStack(spacing: 4) {
-            AgentRing(mode: mode, pulse: voice.spoken, level: voice.phase == .listening ? ears.level : nil, engine: engine)
-                .frame(width: 132, height: 132)
-            HStack(spacing: 10) {
-                Text(label).font(Violet.text(13)).foregroundStyle(Violet.inkSoft).contentTransition(.opacity)
-                Button { voice.toggleMute() } label: {
-                    Image(systemName: voice.muted ? "mic.slash" : "mic").contentTransition(.symbolEffect(.replace))
-                }
-                .buttonStyle(RoundKey(dark: false, size: 28))
-                .help(voice.muted ? "Unmute" : "Mute")
-            }
-            .animation(Violet.spring, value: label)
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.bottom, 4)
-    }
-
-    private var mode: RingEngine.Mode {
-        switch voice.phase {
-        case .listening: return .listen
-        case .thinking: return .think
-        case .speaking: return .speak
-        case .off: return .idle
-        }
-    }
-
-    private var label: String {
-        if voice.muted { return "Muted" }
-        switch voice.phase {
-        case .listening: return "Listening"
-        case .thinking: return "Thinking"
-        case .speaking: return "Speaking"
-        case .off: return ""
-        }
     }
 }
 
@@ -367,7 +359,7 @@ private struct AgentMessage: View {
             }
         }
         .padding(.leading, textInset)
-        .padding(.trailing, 56)
+        .padding(.trailing, 24)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 }

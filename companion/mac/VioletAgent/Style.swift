@@ -17,9 +17,14 @@ enum Violet {
     static let ground = pair(white(0.969), white(0.075))
     /// a raised surface: the composer, cards (truffle, gentle #ffffff; dark #262626)
     static let raised = pair(white(1), white(0.15))
-    /// pills and your messages: ink at 4.5% over the ground (gentle #eeeeee)
-    static let fill = pair(white(0, 0.045), white(1, 0.075))
-    static let fillHover = pair(white(0, 0.075), white(1, 0.11))
+    /// pills, keys at rest and your messages: ink at 5.5% over the ground (gentle #eeeeee)
+    static let fill = pair(white(0, 0.055), white(1, 0.08))
+    /// under the pointer: clearly more than at rest
+    static let fillHover = pair(white(0, 0.095), white(1, 0.13))
+    /// the one that is chosen: more again, so chosen, hovered and resting read apart
+    static let fillSelected = pair(white(0, 0.11), white(1, 0.15))
+    /// the sidebar, a step off the ground
+    static let side = pair(white(0.935), white(0.105))
     // ink: by alpha, never a grey hex (neo 72% / 44%, truffle 80% / 60%)
     static let ink = pair(white(0, 0.84), white(1, 0.92))
     static let inkSoft = pair(white(0, 0.52), white(1, 0.6))
@@ -29,8 +34,9 @@ enum Violet {
     static let key = pair(white(0, 0.84), white(1, 0.92))
     /// what stands on the key
     static let onKey = pair(white(1), white(0.08))
-    /// one orange, Teenage Engineering's, only where something is live (neo #ff5c00)
-    static let live = Color(red: 1, green: 0.36, blue: 0)
+    /// one colour, only where something is live or is the voice key: a violet, the app's own name, softer than
+    /// the orange it replaces (#6c5ce7 in light, lifted to #8b7dff in the dark)
+    static let live = pair(NSColor(srgbRed: 0.424, green: 0.361, blue: 0.906, alpha: 1), NSColor(srgbRed: 0.545, green: 0.49, blue: 1, alpha: 1))
 
     // shapes
     static let card: CGFloat = 24        // neo cards
@@ -65,15 +71,14 @@ enum Violet {
     }
 }
 
-/// A label in small capitals, tracked out, as on a Teenage Engineering panel.
+/// A small label, as written (no capitals): a section's name, a state.
 struct Caps: View {
     let text: String
     var color: Color = Violet.inkSoft
     init(_ text: String, color: Color = Violet.inkSoft) { self.text = text; self.color = color }
     var body: some View {
-        Text(text.uppercased())
-            .font(.system(size: 10.5, weight: .medium))
-            .tracking(0.9)
+        Text(text)
+            .font(.system(size: 12, weight: .medium))
             .foregroundStyle(color)
     }
 }

@@ -91,6 +91,7 @@ struct ConversationActions {
     var approve: (String, Bool) -> Void = { _, _ in }
     var deny: (String) -> Void = { _ in }
     var pickModel: (String) -> Void = { _ in }
+    var addModel: () -> Void = {}
 }
 
 // MARK: from the model
@@ -183,6 +184,7 @@ struct LiveConversation: View {
     let discreet: Bool
     @Binding var draft: String
     let pair: () -> Void
+    @State private var addingModel = false
 
     init(model: AgentModel, discreet: Bool, draft: Binding<String>, pair: @escaping () -> Void) {
         self.model = model
@@ -197,6 +199,7 @@ struct LiveConversation: View {
         AgentShell(state: state, actions: actions, chats: chats, draft: $draft, phone: sidebarPhone, pair: pair) {
             if let phone = model.phone { PhoneDetails(model: model, phone: phone, pair: pair) }
         }
+        .sheet(isPresented: $addingModel) { AddModelSheet(model: model, close: { addingModel = false }) }
     }
 
     private var sidebarPhone: SidebarPhone {
@@ -260,6 +263,7 @@ struct LiveConversation: View {
         a.sendNow = { ledger.sendNow($0) }
         a.removeQueued = { ledger.remove($0) }
         a.stopBuild = { _ in model.stopBuilder() }
+        a.addModel = { addingModel = true }
         a.pickModel = { id in
             switch id {
             case "bro": model.setBackend(.bro)
@@ -346,5 +350,31 @@ struct LiveConversation: View {
         if t.contains("writ") || t.contains("edit") || t.contains("code") || t.contains("creat") { return 2 }
         if t.contains("github") || t.contains("store") || t.contains("search") || t.contains("look") { return 1 }
         return 1.5
+    }
+}
+
+/// Add a model: download or import one to run on this Mac, or sign in to ChatGPT for the bigger ones.
+struct AddModelSheet: View {
+    @ObservedObject var model: AgentModel
+    let close: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Add a model").font(Violet.display(28)).tracking(-0.6).foregroundStyle(Violet.ink)
+            Text("Models on this Mac stay private and work without an account. ChatGPT adds GPT 6.1 Terra Fast for the harder turns and builds.")
+                .font(Violet.text(13.5)).foregroundStyle(Violet.inkSoft).fixedSize(horizontal: false, vertical: true)
+            HostLocalModelsView(host: AppDelegate.shared)
+                .frame(minHeight: 260)
+            HStack(spacing: 8) {
+                if model.codexSignIn != .signedIn {
+                    Button("Sign in to ChatGPT", action: model.signInToCodex).buttonStyle(Pill())
+                }
+                Spacer()
+                Button("Done", action: close).buttonStyle(Pill(kind: .dark)).keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(24)
+        .frame(width: 600)
+        .background(Violet.ground)
     }
 }

@@ -119,6 +119,17 @@ struct BuilderSummary: Identifiable, Equatable {
         }
     }
 
+    /// one plain line for the sidebar
+    var line: String {
+        switch build.status {
+        case .queued: return "Waiting to start"
+        case .running: return "Making it now"
+        case .done: return "Done · on your phone"
+        case .failed: return "Stopped · needs you"
+        case .stopped: return "Stopped"
+        }
+    }
+
     static func from(_ items: [ConversationItem]) -> [BuilderSummary] {
         items.compactMap { item in
             if case .build(let b) = item.kind { return BuilderSummary(id: item.id, build: b) }

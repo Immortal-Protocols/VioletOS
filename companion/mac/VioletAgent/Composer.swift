@@ -1,7 +1,8 @@
 // The composer: what you write on top, on the same left edge as the conversation; under it one row of keys. On the
 // left, + for files. On the right the model, dictation, and voice chat, which turns into send as soon as there is
-// something to send (voice chat is only for an empty composer). While you dictate the row becomes a meter of your
-// voice, dots that rise and fall, with ✕ to drop what was heard and ✓ to keep it.
+// something to send (voice chat is only for an empty composer). Dictated words come in grey and italic until you
+// stop; the microphone key is the only control. In voice chat the composer is the voice: what you say appears in it
+// as you say it, and its row holds mute, what the agent is doing, and end.
 import AppKit
 import SwiftUI
 
@@ -17,7 +18,8 @@ struct Composer: View {
     @Binding var files: [URL]
     let send: () -> Void
     let pickModel: (String) -> Void
-    let startDictation: () -> Void
+    let addModel: () -> Void
+    let toggleDictation: () -> Void
 
     private var empty: Bool { draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && files.isEmpty }
 
@@ -34,16 +36,25 @@ struct Composer: View {
                 .transition(.resolve)
             }
             ZStack(alignment: .topLeading) {
-                if dictation.listening && draft.isEmpty {
-                    Text("Listening…").font(Violet.text(15.5)).foregroundStyle(Violet.inkFaint)
+                if voice.on {
+                    // what you say, as you say it
+                    Text(voiceLine).font(Violet.text(15.5)).italic().foregroundStyle(Violet.inkSoft)
+                        .lineLimit(1...4)
+                        .frame(maxWidth: .infinity, minHeight: 20, alignment: .leading)
+                        .contentTransition(.opacity)
+                        .animation(Violet.spring, value: voiceLine)
                 }
-                TextField(voice.on ? "Voice chat is on" : (state.canCompose ? "Ask \(state.agentName)" : ""), text: $draft, axis: .vertical)
+                TextField("", text: $draft,
+                          prompt: Text(dictation.listening ? "Listening" : (state.canCompose ? "Ask \(state.agentName)" : "")).italic(dictation.listening),
+                          axis: .vertical)
                     .textFieldStyle(.plain)
                     .font(Violet.text(15.5))
-                    .foregroundStyle(Violet.ink)
+                    .italic(dictation.listening)
+                    .foregroundStyle(dictation.listening ? Violet.inkSoft : Violet.ink)
                     .lineLimit(1...10)
                     .focused(focused)
                     .disabled(!state.canCompose || voice.on)
+                    .opacity(voice.on ? 0 : 1)
                     // Return sends; Shift-Return (or Option-Return) starts a new line
                     .onKeyPress(.return, phases: .down) { press in
                         if press.modifiers.contains(.shift) || press.modifiers.contains(.option) {
@@ -59,13 +70,13 @@ struct Composer: View {
             .padding(.bottom, 2)
             .frame(maxWidth: .infinity, alignment: .leading)
             ZStack {
-                if dictation.listening {
-                    dictating.transition(.resolve)
+                if voice.on {
+                    voiceKeys.transition(.resolve)
                 } else {
                     keys.transition(.resolve)
                 }
             }
-            .animation(Violet.spring, value: dictation.listening)
+            .animation(Violet.spring, value: voice.on)
         }
         .padding(8)
         .background(RoundedRectangle(cornerRadius: Violet.composer, style: .continuous).fill(Violet.raised))
@@ -93,42 +104,66 @@ struct Composer: View {
             .disabled(!state.canCompose || voice.on)
             .help("Add photos and files")
             Spacer(minLength: 8)
-            ModelPill(models: state.models, pick: pickModel)
-            Button(action: startDictation) { Image(systemName: "mic") }
-                .buttonStyle(RoundKey(dark: false))
-                .disabled(!state.canCompose || voice.on)
-                .help("Dictate")
-                .accessibilityLabel("Dictate")
+            ModelPill(models: state.models, pick: pickModel, add: addModel)
+            Button(action: toggleDictation) {
+                Image(systemName: dictation.listening ? "mic.fill" : "mic").contentTransition(.symbolEffect(.replace))
+            }
+            .buttonStyle(MicKey(on: dictation.listening))
+            .disabled(!state.canCompose)
+            .help(dictation.listening ? "Stop dictating" : "Dictate")
+            .accessibilityLabel(dictation.listening ? "Stop dictating" : "Dictate")
             // voice chat while the composer is empty; send as soon as there is something to send
             Button {
-                if empty { voice.on ? voice.end() : voice.start() } else { send() }
+                if empty { voice.start() } else { send() }
             } label: {
-                Image(systemName: empty ? (voice.on ? "xmark" : "waveform") : "arrow.up")
+                Image(systemName: empty ? "waveform" : "arrow.up")
                     .contentTransition(.symbolEffect(.replace))
             }
-            .buttonStyle(ActionKey(tone: empty ? (voice.on ? .ink : .live) : .ink))
-            .disabled(!state.canCompose)
-            .help(empty ? (voice.on ? "End voice chat" : "Voice chat") : "Send")
-            .accessibilityLabel(empty ? (voice.on ? "End voice chat" : "Voice chat") : "Send")
+            .buttonStyle(ActionKey(tone: empty ? .live : .ink))
+            .disabled(!state.canCompose || dictation.listening && empty)
+            .help(empty ? "Voice chat" : "Send")
+            .accessibilityLabel(empty ? "Voice chat" : "Send")
             .animation(Violet.spring, value: empty)
         }
     }
 
-    private var dictating: some View {
+    /// voice chat's row: mute on the left, what the agent is doing, and end on the right
+    private var voiceKeys: some View {
         HStack(spacing: 8) {
-            DictationMeter(history: dictation.history)
-                .frame(height: 30)
-                .padding(.leading, textInset - 8)
-            Button {
-                withAnimation(Violet.spring) { dictation.cancel(); draft = "" }
-            } label: { Image(systemName: "xmark") }
-                .buttonStyle(RoundKey(dark: false))
-                .help("Drop what was heard")
-            Button {
-                withAnimation(Violet.spring) { dictation.stop() }
-            } label: { Image(systemName: "checkmark") }
-                .buttonStyle(ActionKey(tone: .ink))
-                .help("Keep it")
+            Button { voice.toggleMute() } label: {
+                Image(systemName: voice.muted ? "mic.slash" : "mic").contentTransition(.symbolEffect(.replace))
+            }
+            .buttonStyle(RoundKey(dark: false))
+            .help(voice.muted ? "Unmute" : "Mute")
+            Text(voiceState).font(Violet.text(13)).foregroundStyle(Violet.inkSoft)
+                .contentTransition(.opacity)
+                .animation(Violet.spring, value: voiceState)
+            Spacer()
+            Button { voice.end() } label: {
+                HStack(spacing: 6) { Image(systemName: "xmark").font(.system(size: 10, weight: .bold)); Text("End") }
+            }
+            .buttonStyle(Pill(kind: .dark, height: 32))
+            .help("End voice chat")
+        }
+    }
+
+    private var voiceState: String {
+        if voice.muted { return "Muted" }
+        switch voice.phase {
+        case .listening: return "Listening"
+        case .thinking: return "Thinking"
+        case .speaking: return "Speaking"
+        case .off: return ""
+        }
+    }
+
+    private var voiceLine: String {
+        let said = voice.ears.text
+        if !said.isEmpty { return said }
+        switch voice.phase {
+        case .listening: return voice.muted ? "Muted" : "Talk to \(state.agentName)"
+        case .thinking: return "…"
+        default: return ""
         }
     }
 
@@ -159,28 +194,19 @@ struct ActionKey: ButtonStyle {
     }
 }
 
-/// Your voice while you dictate: columns of dots that rise and fall with it, newest on the right.
-struct DictationMeter: View {
-    let history: [Double]
-    var body: some View {
-        Canvas { g, size in
-            let n = history.count
-            let step = size.width / CGFloat(n)
-            let dot = min(step * 0.42, 3.2)
-            let rows = Int(size.height / (dot * 2.1))
-            for (i, v) in history.enumerated() {
-                let x = (CGFloat(i) + 0.5) * step
-                let lit = max(1, Int((Double(rows) * min(1, v * 1.6)).rounded()))
-                for r in 0..<lit {
-                    let off = (CGFloat(r) - CGFloat(lit - 1) / 2) * dot * 2.1
-                    let age = Double(i) / Double(n)
-                    g.fill(Path(ellipseIn: CGRect(x: x - dot / 2, y: size.height / 2 + off - dot / 2, width: dot, height: dot)),
-                           with: .color(Violet.ink.opacity(0.25 + 0.75 * age)))
-                }
-            }
-        }
-        .animation(.linear(duration: 0.05), value: history)
-        .accessibilityLabel("Listening")
+/// The dictate key: quiet at rest; lit in the app's colour while it listens.
+struct MicKey: ButtonStyle {
+    let on: Bool
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 14, weight: .medium))
+            .foregroundStyle(on ? Color.white : Violet.inkSoft)
+            .frame(width: 32, height: 32)
+            .background(Circle().fill(on ? Violet.live : Violet.fill))
+            .contentShape(Circle())
+            .scaleEffect(configuration.isPressed ? 0.92 : 1)
+            .animation(Violet.press, value: configuration.isPressed)
+            .animation(Violet.spring, value: on)
     }
 }
 
@@ -188,6 +214,7 @@ struct DictationMeter: View {
 struct ModelPill: View {
     let models: [ModelChoice]
     let pick: (String) -> Void
+    var add: () -> Void = {}
     @State private var open = false
 
     var body: some View {
@@ -201,7 +228,7 @@ struct ModelPill: View {
         .disabled(models.isEmpty)
         .popover(isPresented: $open, arrowEdge: .top) {
             VStack(alignment: .leading, spacing: 2) {
-                Caps("Model").padding(.horizontal, 12).padding(.bottom, 6)
+                Text("Model").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft).padding(.horizontal, 12).padding(.bottom, 6)
                 ForEach(models) { m in
                     Button {
                         pick(m.id)
@@ -223,6 +250,23 @@ struct ModelPill: View {
                     }
                     .buttonStyle(MenuRow())
                 }
+                Rectangle().fill(Violet.line).frame(height: 1).padding(.vertical, 6).padding(.horizontal, 8)
+                Button {
+                    open = false
+                    add()
+                } label: {
+                    HStack(spacing: 8) {
+                        Image(systemName: "plus").font(.system(size: 11, weight: .semibold))
+                        Text("Add a model…")
+                        Spacer()
+                    }
+                    .font(Violet.text(14))
+                    .foregroundStyle(Violet.ink)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 9)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(MenuRow())
             }
             .padding(10)
             .frame(width: 320)

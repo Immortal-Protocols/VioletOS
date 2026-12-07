@@ -106,7 +106,7 @@ struct AppearanceKey: View {
     }
 }
 
-/// Your phone, opened from the foot of the sidebar: how it is connected, what runs for it, pairing.
+/// Your phone, on the Violet phone tab: how it is connected, what runs for it, pairing.
 struct PhoneDetails: View {
     @ObservedObject var model: AgentModel
     let phone: PairedPhone
@@ -114,8 +114,6 @@ struct PhoneDetails: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Caps("Your phone")
-            Text(phone.displayName).font(Violet.text(16))
             row("Connection", model.online ? (model.directPath == nil ? "Through the relay" : "Direct") : "Offline")
             if let arch = model.phoneArch { row("System", arch) }
             row("On this Mac", model.localModelsSummary.shortLabel)
@@ -129,11 +127,13 @@ struct PhoneDetails: View {
             .padding(.top, 4)
         }
         .padding(18)
-        .frame(width: 300, alignment: .leading)
+        .frame(maxWidth: 440, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Violet.raised))
+        .padding(.top, 10)
     }
 
     private func row(_ name: String, _ value: String) -> some View {
-        HStack { Text(name).foregroundStyle(Violet.inkSoft); Spacer(); Text(value) }.font(Violet.text(13))
+        HStack { Text(name).foregroundStyle(Violet.inkSoft); Spacer(); Text(value) }.font(Violet.text(13.5))
     }
 }
 
@@ -150,7 +150,6 @@ struct PairSheet: View {
 
     var body: some View {
         VStack(spacing: 18) {
-            Caps("Pair your phone", color: Violet.live)
             Text("Scan this with your phone").font(Violet.display(26)).tracking(-0.6).foregroundStyle(Violet.ink)
             ZStack {
                 RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Color.white)

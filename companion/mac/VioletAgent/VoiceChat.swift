@@ -18,12 +18,15 @@ final class VoiceChat: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
     private let mouth = AVSpeechSynthesizer()
     private var watch: AnyCancellable?
+    private var relay: AnyCancellable?
     private var pause: DispatchWorkItem?
 
     override init() {
         super.init()
         mouth.delegate = self
         watch = ears.$text.dropFirst().sink { [weak self] text in self?.heard(text) }
+        // what the ears hear redraws whatever shows the voice chat
+        relay = ears.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
     }
 
     var on: Bool { phase != .off }

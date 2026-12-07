@@ -4,7 +4,7 @@
 import SwiftUI
 
 enum PreviewScreen: String, CaseIterable {
-    case unpaired, home, working, done, pair, builder, chat
+    case unpaired, home, working, done, pair, builder, chat, phone
 
     static var requested: PreviewScreen? {
         let args = CommandLine.arguments
@@ -21,6 +21,7 @@ struct PreviewRoot: View {
     @State private var state = PreviewRoot.working
     @State private var model = "codex"
     @StateObject private var chats = ChatStore(preview: PreviewRoot.oldChats)
+    @State private var addingModel = false
 
     private var shown: PreviewScreen { screen ?? first }
 
@@ -40,13 +41,25 @@ struct PreviewRoot: View {
                 AgentShell(state: withModels(state), actions: actions, chats: chats, draft: $draft,
                            phone: SidebarPhone(name: "Violet phone", online: true, state: shown == .working ? "building" : "here",
                                                working: shown == .working),
-                           pair: {}, start: start) {
-                    VStack(alignment: .leading, spacing: 10) {
-                        Caps("Your phone")
-                        Text("Violet phone").font(Violet.text(16))
-                        Text("Direct, on this Wi-Fi").font(Violet.text(13)).foregroundStyle(Violet.inkSoft)
+                           pair: {}, start: start, startTab: shown == .phone ? .phone : .agent) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        ForEach([("Connection", "Direct, on this Wi-Fi"), ("System", "AArch64"), ("On this Mac", "2 models running"), ("ChatGPT", "Signed in")], id: \.0) { row in
+                            HStack { Text(row.0).foregroundStyle(Violet.inkSoft); Spacer(); Text(row.1) }.font(Violet.text(13.5))
+                        }
                     }
-                    .padding(18).frame(width: 260, alignment: .leading)
+                    .padding(18)
+                    .frame(maxWidth: 440, alignment: .leading)
+                    .background(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Violet.raised))
+                    .padding(.top, 10)
+                }
+                .sheet(isPresented: $addingModel) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text("Add a model").font(Violet.display(28)).tracking(-0.6)
+                        Text("In the app this lists the models to download or import on this Mac, and ChatGPT sign-in.")
+                            .font(Violet.text(13.5)).foregroundStyle(Violet.inkSoft)
+                        HStack { Spacer(); Button("Done") { addingModel = false }.buttonStyle(Pill(kind: .dark)) }
+                    }
+                    .padding(24).frame(width: 520).background(Violet.ground)
                 }
             }
         }
@@ -112,6 +125,7 @@ struct PreviewRoot: View {
         a.approve = { id, _ in state.items.removeAll { $0.id == id } }
         a.deny = { id in state.items.removeAll { $0.id == id } }
         a.pickModel = { model = $0 }
+        a.addModel = { addingModel = true }
         a.sendNow = { id in state.queued.removeAll { $0.id == id } }
         a.removeQueued = { id in state.queued.removeAll { $0.id == id } }
         return a
