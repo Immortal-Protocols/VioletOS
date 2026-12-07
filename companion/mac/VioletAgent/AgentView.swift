@@ -1,0 +1,590 @@
+// The agent, and nothing else. Home is a greeting with the composer in the middle of the window; the first message
+// sends it gliding to the bottom as the conversation opens above it. Your words lift out of the composer, the
+// agent's resolve out of a blur word by word, its work shows as a row of pills that fills in, and the send key
+// turns into stop while there is something to stop. Every move is a spring from where things are, so it can be
+// caught half-way.
+import AppKit
+import SwiftUI
+
+struct AgentScreen: View {
+    let state: ConversationState
+    let actions: ConversationActions
+    @Binding var draft: String
+
+    @Namespace private var space
+    @FocusState private var focused: Bool
+    @State private var revealed: String?
+
+    private var home: Bool { state.items.isEmpty && state.streaming == nil && state.live == nil }
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                if home {
+                    homeView(height: geo.size.height)
+                        .transition(.opacity)
+                } else {
+                    threadView
+                        .transition(.opacity)
+                }
+            }
+            .animation(Violet.glide, value: home)
+        }
+        .background(Violet.ground)
+        .onAppear { focused = true }
+    }
+
+    // MARK: home
+
+    private func homeView(height: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            Spacer().frame(height: max(110, height * 0.30))
+            VStack(spacing: 10) {
+                Caps(state.phoneName.isEmpty ? "Violet" : "Violet · \(state.phoneName)", color: Violet.live)
+                Text("What should we make?")
+                    .font(Violet.wide(30))
+                    .tracking(-0.4)
+                    .foregroundStyle(Violet.ink)
+            }
+            .padding(.bottom, 28)
+            composer
+                .frame(maxWidth: Violet.column - 80)
+            HStack(spacing: 6) {
+                ForEach(["A scorekeeper", "Dice I can shake", "A habit tracker", "A moon lander"], id: \.self) { idea in
+                    Button(idea) {
+                        draft = "Make me " + idea.prefix(1).lowercased() + idea.dropFirst()
+                        focused = true
+                    }
+                    .buttonStyle(Pill())
+                    .disabled(!state.canCompose)
+                }
+            }
+            .padding(.top, 16)
+            if !state.canCompose {
+                Text(state.composeHint)
+                    .font(Violet.text(12.5))
+                    .foregroundStyle(Violet.inkSoft)
+                    .padding(.top, 18)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 40)
+        .frame(maxWidth: .infinity)
+    }
+
+    // MARK: thread
+
+    private var threadView: some View {
+        VStack(spacing: 0) {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 22) {
+                        ForEach(Array(state.items.enumerated()), id: \.element.id) { i, item in
+                            row(item, previous: i > 0 ? state.items[i - 1] : nil)
+                                .id(item.id)
+                        }
+                        if let text = state.streaming {
+                            StreamingWords(text: text)
+                                .padding(.trailing, 48)
+                                .transition(.resolve)
+                        }
+                        if let live = state.live {
+                            ThinkingRow(run: live)
+                                .transition(.resolve)
+                        }
+                        if !state.heard.isEmpty && !state.discreet {
+                            HeardRow(text: state.heard).transition(.resolve)
+                        }
+                        Color.clear.frame(height: 4).id("end")
+                    }
+                    .animation(Violet.lift, value: state.items.count)
+                    .animation(Violet.spring, value: state.live)
+                    .animation(Violet.resolve, value: state.streaming == nil)
+                    .padding(.horizontal, 32)
+                    .padding(.top, 56)
+                    .padding(.bottom, 24)
+                    .frame(maxWidth: Violet.column)
+                    .frame(maxWidth: .infinity)
+                }
+                .scrollIndicators(.never)
+                .modifier(SoftEdges())
+                .onChange(of: state.items.count) { _, _ in withAnimation(Violet.spring) { proxy.scrollTo("end", anchor: .bottom) } }
+                .onChange(of: state.streaming) { _, _ in withAnimation(Violet.spring) { proxy.scrollTo("end", anchor: .bottom) } }
+                .onChange(of: state.live) { _, _ in withAnimation(Violet.spring) { proxy.scrollTo("end", anchor: .bottom) } }
+                .onAppear { proxy.scrollTo("end", anchor: .bottom) }
+            }
+            VStack(spacing: 8) {
+                ForEach(state.queued) { q in
+                    QueuedPill(message: q, sendNow: { actions.sendNow(q.id) }, remove: { actions.removeQueued(q.id) })
+                        .transition(.lift)
+                }
+                composer
+                if let notice = state.notice {
+                    Text(notice).font(Violet.text(12)).foregroundStyle(Violet.inkSoft).transition(.resolve)
+                }
+            }
+            .animation(Violet.lift, value: state.queued)
+            .padding(.horizontal, 32)
+            .padding(.bottom, 18)
+            .frame(maxWidth: Violet.column)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    @ViewBuilder
+    private func row(_ item: ConversationItem, previous: ConversationItem?) -> some View {
+        switch item.kind {
+        case .message(let user, let text, let url, let label):
+            if state.discreet && revealed != item.id {
+                HiddenRow(user: user) { withAnimation(Violet.spring) { revealed = item.id } }
+            } else if user {
+                YourMessage(text: text).transition(.lift)
+            } else {
+                AgentMessage(text: text, linkURL: url, linkLabel: label).transition(.resolve)
+            }
+        case .run(let seconds, let steps, let stopped):
+            WorkedRow(seconds: seconds, steps: steps, stopped: stopped).transition(.resolve)
+        case .build(let build):
+            BuildRow(build: build,
+                     stop: { actions.stopBuild(item.id) },
+                     retry: { actions.retryBuild(item.id) },
+                     share: { draft = "Share \(build.title) to the store"; focused = true })
+                .transition(.resolve)
+        case .approval(let approval):
+            ApprovalCard(approval: approval,
+                         once: { actions.approve(item.id, false) },
+                         always: { actions.approve(item.id, true) },
+                         deny: { actions.deny(item.id) })
+                .transition(.lift)
+        }
+    }
+
+    // MARK: composer
+
+    private var working: Bool { state.live != nil || state.streaming != nil }
+    private var empty: Bool { draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private var stoppable: Bool { empty && state.items.contains { if case .build(let b) = $0.kind { return b.canStop && b.status == .running }; return false } }
+
+    private var composer: some View {
+        HStack(alignment: .bottom, spacing: 10) {
+            TextField(state.canCompose ? "Ask \(state.agentName)" : "", text: $draft, axis: .vertical)
+                .textFieldStyle(.plain)
+                .font(Violet.text(15.5))
+                .foregroundStyle(Violet.ink)
+                .lineLimit(1...8)
+                .focused($focused)
+                .disabled(!state.canCompose)
+                .onSubmit(send)
+                .padding(.vertical, 7)
+            Button(action: stoppable ? stopRunning : send) {
+                Image(systemName: stoppable ? "stop.fill" : "arrow.up")
+                    .contentTransition(.symbolEffect(.replace))
+            }
+            .buttonStyle(RoundKey(dark: stoppable || (!empty && state.canCompose)))
+            .disabled(!stoppable && (empty || !state.canCompose))
+            .animation(Violet.spring, value: stoppable)
+            .animation(Violet.spring, value: empty)
+            .accessibilityLabel(stoppable ? "Stop" : (working ? "Queue message" : "Send"))
+        }
+        .padding(.leading, 20)
+        .padding(.trailing, 9)
+        .padding(.vertical, 9)
+        .frame(minHeight: 52)
+        .background(RoundedRectangle(cornerRadius: Violet.composer, style: .continuous).fill(Violet.raised))
+        .glass(radius: Violet.composer)
+        .shadow(color: .black.opacity(0.04), radius: 4, y: 3)
+        .shadow(color: .black.opacity(0.05), radius: 10)
+        .matchedGeometryEffect(id: "composer", in: space)
+        .contentShape(Rectangle())
+        .onTapGesture { focused = true }
+    }
+
+    private func send() {
+        let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty, state.canCompose else { return }
+        withAnimation(Violet.lift) { draft = "" }
+        actions.send(text)
+    }
+
+    private func stopRunning() {
+        if let item = state.items.last(where: { if case .build(let b) = $0.kind { return b.canStop && b.status == .running }; return false }) {
+            actions.stopBuild(item.id)
+        }
+    }
+}
+
+// MARK: words
+
+private struct YourMessage: View {
+    let text: String
+    var body: some View {
+        HStack {
+            Spacer(minLength: 120)
+            Text(text)
+                .font(Violet.text(15))
+                .foregroundStyle(Violet.ink)
+                .lineSpacing(3)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 15)
+                .padding(.vertical, 10)
+                .background(RoundedRectangle(cornerRadius: Violet.bubble, style: .continuous).fill(Violet.fill))
+        }
+    }
+}
+
+private struct AgentMessage: View {
+    let text: String
+    var linkURL: String?
+    var linkLabel: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(text)
+                .font(Violet.text(15.5))
+                .foregroundStyle(Violet.ink)
+                .lineSpacing(5)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            if let linkURL, let url = URL(string: linkURL) {
+                Link(destination: url) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.up.right").font(.system(size: 10, weight: .semibold))
+                        Text(linkLabel ?? url.host ?? linkURL)
+                    }
+                }
+                .buttonStyle(Pill())
+            }
+        }
+        .padding(.trailing, 48)
+    }
+}
+
+/// A reply as it is written: each new word resolves out of a blur (neo's text swap), nothing moves.
+private struct StreamingWords: View {
+    let text: String
+    var body: some View {
+        let words = text.split(separator: " ", omittingEmptySubsequences: false).map(String.init)
+        WordFlow(spacing: 4.2, lineSpacing: 5) {
+            ForEach(Array(words.enumerated()), id: \.offset) { _, word in
+                ResolvingWord(word: word)
+            }
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(text)
+    }
+}
+
+private struct ResolvingWord: View {
+    let word: String
+    @State private var shown = false
+    @Environment(\.accessibilityReduceMotion) private var still
+
+    var body: some View {
+        Text(word)
+            .font(Violet.text(15.5))
+            .foregroundStyle(Violet.ink)
+            .resolving(shown || still)
+            .onAppear { withAnimation(Violet.resolve) { shown = true } }
+    }
+}
+
+/// Lays words out in lines, as text does.
+private struct WordFlow: Layout {
+    var spacing: CGFloat
+    var lineSpacing: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? 600
+        var x: CGFloat = 0, y: CGFloat = 0, line: CGFloat = 0, widest: CGFloat = 0
+        for s in subviews {
+            let size = s.sizeThatFits(.unspecified)
+            if x > 0 && x + size.width > width { y += line + lineSpacing; x = 0; line = 0 }
+            x += size.width + spacing
+            line = max(line, size.height)
+            widest = max(widest, x)
+        }
+        return CGSize(width: min(width, widest), height: y + line)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX, y = bounds.minY, line: CGFloat = 0
+        for s in subviews {
+            let size = s.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + size.width > bounds.maxX { y += line + lineSpacing; x = bounds.minX; line = 0 }
+            s.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            x += size.width + spacing
+            line = max(line, size.height)
+        }
+    }
+}
+
+private struct HiddenRow: View {
+    let user: Bool
+    let reveal: () -> Void
+    var body: some View {
+        HStack {
+            if user { Spacer() }
+            Button("Hidden on this Mac · Reveal", action: reveal).buttonStyle(Pill())
+            if !user { Spacer() }
+        }
+    }
+}
+
+private struct HeardRow: View {
+    let text: String
+    var body: some View {
+        HStack(spacing: 8) {
+            Spacer(minLength: 120)
+            Image(systemName: "waveform").font(.system(size: 11)).foregroundStyle(Violet.inkFaint)
+                .symbolEffect(.variableColor.iterative)
+            Text(text).font(Violet.text(15)).foregroundStyle(Violet.inkSoft)
+        }
+        .accessibilityLabel("Heard on the phone: \(text)")
+    }
+}
+
+// MARK: work
+
+/// While it thinks: what it is doing, with a light band passing across the words (ChatGPT's 2 s shimmer), and the time.
+private struct ThinkingRow: View {
+    let run: LiveRun
+    var body: some View {
+        HStack(spacing: 10) {
+            LiveDot()
+            Shimmer(text: run.detail.isEmpty || run.detail == "working" ? "Thinking" : run.detail.prefix(1).uppercased() + run.detail.dropFirst())
+            TimelineView(.periodic(from: .now, by: 1)) { t in
+                Text(Self.time(t.date.timeIntervalSince(run.started)))
+                    .font(Violet.text(12.5).monospacedDigit())
+                    .foregroundStyle(Violet.inkFaint)
+            }
+        }
+    }
+
+    static func time(_ s: Double) -> String {
+        let n = max(0, Int(s.rounded()))
+        return n < 60 ? "\(n)s" : "\(n / 60)m \(n % 60)s"
+    }
+}
+
+/// The orange dot of something live, breathing 1 → 1.25 over 1.25 s (ChatGPT's pulsing dot).
+private struct LiveDot: View {
+    @State private var big = false
+    @Environment(\.accessibilityReduceMotion) private var still
+    var body: some View {
+        Circle().fill(Violet.live).frame(width: 7, height: 7)
+            .scaleEffect(big ? 1.25 : 1)
+            .onAppear {
+                guard !still else { return }
+                withAnimation(.easeInOut(duration: 0.625).repeatForever(autoreverses: true)) { big = true }
+            }
+    }
+}
+
+private struct Shimmer: View {
+    let text: String
+    @Environment(\.accessibilityReduceMotion) private var still
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: still)) { t in
+            let phase = still ? 0.5 : (t.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 2.0)) / 2.0
+            let x = phase * 2.2 - 0.6
+            Text(text)
+                .font(Violet.text(14))
+                .foregroundStyle(LinearGradient(stops: [
+                    .init(color: Violet.inkFaint, location: 0),
+                    .init(color: Violet.ink, location: 0.5),
+                    .init(color: Violet.inkFaint, location: 1)],
+                    startPoint: UnitPoint(x: x - 0.35, y: 0.5), endPoint: UnitPoint(x: x + 0.35, y: 0.5)))
+                .lineLimit(1)
+        }
+    }
+}
+
+/// When it is done: one pill, "Worked for 6s", that opens to the steps.
+private struct WorkedRow: View {
+    let seconds: Double
+    let steps: [String]
+    let stopped: Bool
+    @State private var open = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(Violet.spring) { open.toggle() }
+            } label: {
+                HStack(spacing: 6) {
+                    Text((stopped ? "Stopped after " : "Worked for ") + ThinkingRow.time(seconds))
+                    if !steps.isEmpty {
+                        Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .semibold))
+                            .rotationEffect(.degrees(open ? 90 : 0))
+                    }
+                }
+                .foregroundStyle(Violet.inkSoft)
+            }
+            .buttonStyle(Pill())
+            .disabled(steps.isEmpty)
+            if open {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(steps.enumerated()), id: \.offset) { _, step in StepPill(text: step, done: true) }
+                }
+                .transition(.resolve)
+            }
+        }
+    }
+}
+
+/// One step as a pill: done steps quiet with a check, the live one raised with the orange dot (gentle.systems).
+private struct StepPill: View {
+    let text: String
+    var done = true
+    var body: some View {
+        HStack(spacing: 10) {
+            Text(text).lineLimit(1).foregroundStyle(done ? Violet.inkSoft : Violet.ink)
+            Spacer(minLength: 8)
+            if done {
+                Image(systemName: "checkmark").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Violet.inkFaint)
+            } else {
+                LiveDot()
+            }
+        }
+        .font(Violet.text(13))
+        .padding(.horizontal, 13)
+        .frame(height: 28)
+        .background(Capsule(style: .continuous).fill(done ? Violet.fill : Violet.raised))
+        .frame(maxWidth: 440, alignment: .leading)
+    }
+}
+
+/// A build: its name, the steps it has taken as pills, the one it is on live, and the one thing to do next.
+private struct BuildRow: View {
+    let build: BuildCardState
+    let stop: () -> Void
+    let retry: () -> Void
+    let share: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Caps(label, color: build.status == .running ? Violet.live : Violet.inkSoft)
+                Text(build.title).font(Violet.text(15)).foregroundStyle(Violet.ink)
+                Spacer()
+                time
+            }
+            .padding(.bottom, 4)
+            ForEach(Array(shownSteps.enumerated()), id: \.offset) { _, step in
+                StepPill(text: step, done: true).transition(.resolve)
+            }
+            if build.status == .running || build.status == .queued {
+                StepPill(text: liveStep, done: false).transition(.resolve)
+            }
+            if build.status == .done {
+                StepPill(text: "On your phone, with its own tile on Home", done: true).transition(.resolve)
+            }
+            if build.status == .failed || build.status == .stopped, !build.detail.isEmpty {
+                Text(build.detail).font(Violet.text(13)).foregroundStyle(Violet.inkSoft).padding(.top, 2)
+            }
+            HStack(spacing: 6) {
+                switch build.status {
+                case .done: Button("Share to the store", action: share).buttonStyle(Pill())
+                case .failed, .stopped:
+                    if let label = build.retryLabel { Button(label.prefix(1).uppercased() + label.dropFirst(), action: retry).buttonStyle(Pill(kind: .dark)) }
+                case .running, .queued:
+                    if build.canStop { Button("Stop", action: stop).buttonStyle(Pill()) }
+                }
+            }
+            .padding(.top, 2)
+        }
+        .animation(Violet.spring, value: build)
+    }
+
+    private var label: String {
+        switch build.status {
+        case .queued: return "Waiting"
+        case .running: return "Building"
+        case .done: return "Built"
+        case .failed: return "Needs you"
+        case .stopped: return "Stopped"
+        }
+    }
+
+    private var shownSteps: [String] { Array(build.steps.suffix(3)) }
+
+    private var liveStep: String {
+        if build.status == .queued { return "Waiting for the builder" }
+        let stage = Int(build.position.rounded())
+        let words = ["Listening", "Looking in the store", "Writing it", "Building it", "Putting it on your phone", "Sharing it"]
+        let said = build.detail.trimmingCharacters(in: .whitespacesAndNewlines)
+        return said.isEmpty ? words[min(max(stage, 0), words.count - 1)] : said
+    }
+
+    @ViewBuilder private var time: some View {
+        if build.status == .running, let started = build.started {
+            TimelineView(.periodic(from: .now, by: 1)) { t in
+                Text(ThinkingRow.time(t.date.timeIntervalSince(started))).font(Violet.text(12.5).monospacedDigit()).foregroundStyle(Violet.inkFaint)
+            }
+        } else if let s = build.seconds {
+            Text(ThinkingRow.time(s)).font(Violet.text(12.5).monospacedDigit()).foregroundStyle(Violet.inkFaint)
+        }
+    }
+}
+
+/// A yes the agent needs before it acts: the exact action and three answers.
+private struct ApprovalCard: View {
+    let approval: ApprovalState
+    let once: () -> Void
+    let always: () -> Void
+    let deny: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Caps("Needs your yes", color: Violet.live)
+            Text(approval.title).font(Violet.text(16)).foregroundStyle(Violet.ink)
+            Text(approval.detail).font(Violet.text(13.5)).foregroundStyle(Violet.inkSoft)
+                .lineSpacing(2).fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 6) {
+                Spacer()
+                Button("Not now", action: deny).buttonStyle(Pill())
+                Button("Always on this phone", action: always).buttonStyle(Pill())
+                Button("Allow", action: once).buttonStyle(Pill(kind: .dark)).keyboardShortcut(.defaultAction)
+            }
+            .padding(.top, 6)
+        }
+        .padding(18)
+        .background(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Violet.raised))
+    }
+}
+
+private struct QueuedPill: View {
+    let message: QueuedMessage
+    let sendNow: () -> Void
+    let remove: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text("Next").foregroundStyle(Violet.inkFaint)
+            Text(message.text).foregroundStyle(Violet.inkSoft).lineLimit(1)
+            Spacer(minLength: 6)
+            Button("Send now", action: sendNow).buttonStyle(Pill(kind: .raised, height: 24))
+            Button(action: remove) { Image(systemName: "xmark") }
+                .buttonStyle(RoundKey(dark: false, size: 24))
+                .accessibilityLabel("Remove")
+        }
+        .font(Violet.text(13))
+        .padding(.leading, 14)
+        .padding(.trailing, 4)
+        .frame(height: 32)
+        .background(Capsule(style: .continuous).fill(Violet.fill))
+    }
+}
+
+/// Content fades under the top of the window instead of a line (Apple's scroll edge, where the system has it).
+private struct SoftEdges: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(macOS 26.0, *) {
+            content.scrollEdgeEffectStyle(.soft, for: .top)
+        } else {
+            content.mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.06),
+                                                .init(color: .black, location: 1)], startPoint: .top, endPoint: .bottom))
+        }
+    }
+}

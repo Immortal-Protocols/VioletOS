@@ -1,16 +1,14 @@
-// `--preview SCREEN`: the window with made-up data, to look at and photograph each screen without a phone. Nothing
-// here reaches a phone, an agent or the network (except the leaderboard's public GitHub question). With
-// `--snapshot DIR --snapshot-screens a,b,c` it visits each screen and writes it as a PNG (Snapshot.swift).
+// `--preview SCREEN`: the window with made-up data, to look at and photograph without a phone. Nothing here reaches a
+// phone or an agent. With `--snapshot DIR --snapshot-screens a,b,c` it visits each screen and writes it as a PNG.
 import SwiftUI
 
 enum PreviewScreen: String, CaseIterable {
-    case welcome, phone, code, relayDown = "relay-down", keysMissing = "keys-missing", camera, paired, onboardingAgents = "onboarding-agents"
-    case agentEmpty = "agent-empty", agent, missions, leaderboard, agents
+    case unpaired, home, working, done, pair
 
     static var requested: PreviewScreen? {
         let args = CommandLine.arguments
         guard let i = args.firstIndex(of: "--preview") else { return nil }
-        return i + 1 < args.count ? PreviewScreen(rawValue: args[i + 1]) ?? .agent : .agent
+        return i + 1 < args.count ? PreviewScreen(rawValue: args[i + 1]) ?? .working : .working
     }
 }
 
@@ -19,72 +17,83 @@ struct PreviewRoot: View {
     let first: PreviewScreen
     @State private var screen: PreviewScreen?
     @State private var draft = ""
+    @State private var state = PreviewRoot.working
 
     private var shown: PreviewScreen { screen ?? first }
 
     var body: some View {
-        Group {
+        ZStack(alignment: .top) {
+            Violet.ground.ignoresSafeArea()
             switch shown {
-            case .welcome: OnboardingView(host: host, done: {}, preview: (.welcome, nil))
-            case .phone: OnboardingView(host: host, done: {}, preview: (.phone, nil))
-            case .code: OnboardingView(host: host, done: {}, preview: (.code, .waiting))
-            case .relayDown: OnboardingView(host: host, done: {}, preview: (.code, .relayDown))
-            case .keysMissing: OnboardingView(host: host, done: {}, preview: (.welcome, .keysMissing))
-            case .camera: OnboardingView(host: host, done: {}, preview: (.code, .cameraProblem("Allow the camera for Violet Agent in System Settings › Privacy & Security › Camera.")))
-            case .paired: OnboardingView(host: host, done: {}, preview: (.paired, nil))
-            case .onboardingAgents: OnboardingView(host: host, done: {}, preview: (.agents, nil))
-            case .agentEmpty, .agent, .missions, .leaderboard, .agents: hub
+            case .unpaired:
+                AgentScreen(state: AgentWindow.unpaired, actions: ConversationActions(), draft: $draft)
+                Button("Pair your phone") { screen = .pair }.buttonStyle(Pill(kind: .dark)).padding(.top, 10)
+            case .home:
+                AgentScreen(state: Self.ready, actions: actions, draft: $draft)
+                pill(working: false)
+            case .working, .done:
+                AgentScreen(state: state, actions: actions, draft: $draft)
+                pill(working: shown == .working)
+            case .pair:
+                AgentScreen(state: AgentWindow.unpaired, actions: ConversationActions(), draft: $draft)
+                // a sheet, drawn in place so the snapshot can see it: centred, over a light dim
+                Color.black.opacity(0.08).ignoresSafeArea()
+                PairSheet(host: host, close: { screen = .unpaired }, preview: true)
+                    .clipShape(RoundedRectangle(cornerRadius: Violet.card, style: .continuous))
+                    .frame(maxHeight: .infinity)
             }
         }
-        .id(shown)
-        .frame(minWidth: 980, minHeight: 680)
-        .background(Violet.ground)
+        .frame(minWidth: 640, minHeight: 560)
         .ignoresSafeArea()
+        .preferredColorScheme(.light)
+        .onAppear { state = first == .done ? Self.done : Self.working }
         .onReceive(NotificationCenter.default.publisher(for: Snapshot.show)) { note in
-            if let name = note.object as? String, let s = PreviewScreen(rawValue: name) { screen = s }
+            guard let name = note.object as? String, let s = PreviewScreen(rawValue: name) else { return }
+            screen = s
+            state = s == .done ? Self.done : Self.working
         }
     }
 
-    private var section: HubSection {
-        switch shown {
-        case .missions, .leaderboard: return .missions
-        case .agents: return .agents
-        default: return .agent
-        }
-    }
-
-    private var hub: some View {
-        HStack(spacing: 0) {
-            HubRail(phones: [RailPhone(key: "p", name: "Violet phone", online: true, direct: true, busy: shown == .agent ? "building an app" : nil),
-                             RailPhone(key: "e", name: "Emulator", online: false, direct: false, busy: nil)],
-                    selectedPhone: "p",
-                    sections: [.agent, .apps, .missions, .shield, .settings],
-                    section: section,
-                    agents: [RailAgent(name: "on this mac", state: "running", ready: true),
-                             RailAgent(name: "codex", state: "signed in", ready: true),
-                             RailAgent(name: "claude code", state: "found", ready: true)],
-                    selectPhone: { _ in }, select: { s in
-                        switch s {
-                        case .missions: screen = .missions
-                        case .agents: screen = .agents
-                        default: screen = .agent
-                        }
-                    }, pairAnother: {})
-            Hairline(vertical: true)
-            Group {
-                switch shown {
-                case .missions: MissionsView(build: { m in draft = "Make me \(m.name.lowercased())"; screen = .agent })
-                case .leaderboard: LeaderboardPreview()
-                case .agents: AgentsView(host: host, model: nil, openMissions: { screen = .missions })
-                case .agentEmpty: AgentConversationView(state: Self.empty, actions: ConversationActions(), draft: $draft)
-                default: AgentConversationView(state: Self.working, actions: ConversationActions(), draft: $draft)
+    /// In the preview, sending adds your message and a made-up reply, so the motion can be tried.
+    private var actions: ConversationActions {
+        var a = ConversationActions()
+        a.send = { text in
+            if screen == .home || (screen == nil && first == .home) { state = Self.ready; screen = .working }
+            state.items.append(ConversationItem(id: UUID().uuidString, at: Date(), kind: .message(user: true, text: text, linkURL: nil, linkLabel: nil)))
+            state.live = LiveRun(detail: "Thinking", started: Date(), steps: [])
+            Task { @MainActor in
+                try? await Task.sleep(for: .seconds(1.2))
+                state.live = nil
+                let reply = "Here is how I’d make it: one screen, two big numbers, a tap adds a point and a long press takes one away. Shall I build it?"
+                var shown = ""
+                for word in reply.split(separator: " ") {
+                    shown += (shown.isEmpty ? "" : " ") + word
+                    state.streaming = shown
+                    try? await Task.sleep(for: .milliseconds(55))
                 }
+                state.streaming = nil
+                state.items.append(ConversationItem(id: UUID().uuidString, at: Date(), kind: .message(user: false, text: reply, linkURL: nil, linkLabel: nil)))
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        a.approve = { id, _ in state.items.removeAll { $0.id == id } }
+        a.deny = { id in state.items.removeAll { $0.id == id } }
+        return a
     }
 
-    static var empty: ConversationState {
+    private func pill(working: Bool) -> some View {
+        HStack(spacing: 7) {
+            Circle().fill(working ? Violet.live : Violet.ink).frame(width: 6, height: 6)
+            Text("Violet phone").foregroundStyle(Violet.ink)
+            Text(working ? "building" : "here").foregroundStyle(Violet.inkSoft)
+        }
+        .font(Violet.text(13))
+        .padding(.horizontal, 13)
+        .frame(height: 28)
+        .background(Capsule(style: .continuous).fill(Color.white))
+        .padding(.top, 10)
+    }
+
+    static var ready: ConversationState {
         var s = ConversationState()
         s.phoneName = "Violet phone"
         s.online = true
@@ -92,42 +101,43 @@ struct PreviewRoot: View {
         return s
     }
 
-    /// A conversation in the middle of things: a build done, one running, a yes it needs, a reply being written.
+    static func at(_ seconds: Double) -> Date { Date().addingTimeInterval(-400 + seconds) }
+
+    /// Mid-way: a build running, a yes it needs, a reply being written, a follow-up waiting.
     static var working: ConversationState {
-        var s = empty
-        let t0 = Date().addingTimeInterval(-420)
-        func at(_ s: Double) -> Date { t0.addingTimeInterval(s) }
+        var s = ready
         s.items = [
-            ConversationItem(id: "1", at: at(0), kind: .message(user: true, text: "Make me a simple scorekeeper for two teams", linkURL: nil, linkLabel: nil)),
-            ConversationItem(id: "2", at: at(2), kind: .message(user: false, text: "Nothing in the store fits, so I’m starting one: two big numbers, a tap adds a point, a long press takes one away.", linkURL: nil, linkLabel: nil)),
-            ConversationItem(id: "3", at: at(3), kind: .build(BuildCardState(
-                title: "Scorekeeper", status: .done, position: 4,
-                detail: "Installed with its own tile on Home.",
-                steps: ["Looked in the store: no scorekeeper with two teams", "Wrote apps/scorekeeper/main.rs (212 lines)", "Built for AArch64 in 9 s", "Installed and opened once on the phone"],
-                seconds: 48, started: nil))),
-            ConversationItem(id: "4", at: at(60), kind: .message(user: false, text: "It’s on your phone. Want the team names to be editable?", linkURL: nil, linkLabel: nil)),
-            ConversationItem(id: "5", at: at(200), kind: .message(user: true, text: "Yes, and share it to the store when it’s done", linkURL: nil, linkLabel: nil)),
-            ConversationItem(id: "6", at: at(203), kind: .run(seconds: 6, steps: ["Read apps/scorekeeper/main.rs", "Planned an edit: a name field over each score"], stopped: false)),
-            ConversationItem(id: "7", at: at(210), kind: .build(BuildCardState(
-                title: "Scorekeeper, with team names", status: .running, position: 3,
-                detail: "cargo build --release · compiling scorekeeper",
-                steps: ["Edited apps/scorekeeper/main.rs", "Building for AArch64"],
+            ConversationItem(id: "1", at: at(0), kind: .message(user: true, text: "Make me a scorekeeper for two teams", linkURL: nil, linkLabel: nil)),
+            ConversationItem(id: "2", at: at(2), kind: .message(user: false, text: "Nothing in the store fits, so I’m making one: two big numbers, a tap adds a point, a long press takes one away.", linkURL: nil, linkLabel: nil)),
+            ConversationItem(id: "3", at: at(3), kind: .run(seconds: 6, steps: ["Looked in the store", "Planned one screen with two scores"], stopped: false)),
+            ConversationItem(id: "4", at: at(10), kind: .build(BuildCardState(
+                title: "Scorekeeper", status: .running, position: 3, detail: "Building it for your phone",
+                steps: ["Looked in the store", "Wrote it: 212 lines of Rust"],
                 seconds: nil, started: Date().addingTimeInterval(-19), canStop: true))),
-            ConversationItem(id: "8", at: at(215), kind: .approval(ApprovalState(
-                title: "Publish Scorekeeper to the store",
-                detail: "A public GitHub repository, violet-scorekeeper, tagged violetos, from your account. Anyone can install it.",
-                reason: "you asked: “share it to the store when it’s done”"))),
+            ConversationItem(id: "5", at: at(20), kind: .approval(ApprovalState(
+                title: "Share Scorekeeper to the store?",
+                detail: "It becomes a public repository on your GitHub, tagged for the Violet store. Anyone can install it.",
+                reason: ""))),
         ]
-        s.streaming = "While it builds: the names are kept on the phone, so they’re still there tomorrow"
+        s.streaming = "While it builds: the scores are kept on the phone, so a game survives"
         s.queued = [QueuedMessage(text: "Make the numbers bigger too")]
-        s.heard = ""
         return s
     }
-}
 
-/// The leaderboard alone, as the Missions section shows it.
-private struct LeaderboardPreview: View {
-    var body: some View {
-        MissionsView(build: { _ in }, leaderboardFirst: true)
+    /// Done: built, on the phone, and a reply.
+    static var done: ConversationState {
+        var s = ready
+        s.items = [
+            ConversationItem(id: "1", at: at(0), kind: .message(user: true, text: "Make me a scorekeeper for two teams", linkURL: nil, linkLabel: nil)),
+            ConversationItem(id: "2", at: at(2), kind: .message(user: false, text: "Nothing in the store fits, so I’m making one: two big numbers, a tap adds a point, a long press takes one away.", linkURL: nil, linkLabel: nil)),
+            ConversationItem(id: "4", at: at(10), kind: .build(BuildCardState(
+                title: "Scorekeeper", status: .done, position: 4, detail: "",
+                steps: ["Looked in the store", "Wrote it: 212 lines of Rust", "Built it in 9s"],
+                seconds: 48, started: nil))),
+            ConversationItem(id: "6", at: at(60), kind: .message(user: false, text: "It’s on your phone. Tap a side to score; hold to take a point back. Want team names?", linkURL: nil, linkLabel: nil)),
+            ConversationItem(id: "7", at: at(90), kind: .message(user: true, text: "Yes, and let me pick their colours", linkURL: nil, linkLabel: nil)),
+        ]
+        s.live = LiveRun(detail: "Looking at the app’s code", started: Date().addingTimeInterval(-4), steps: [])
+        return s
     }
 }

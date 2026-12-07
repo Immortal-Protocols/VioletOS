@@ -108,7 +108,7 @@ struct AgentModalPanel<Content: View>: View {
         .frame(width: width)
         .foregroundStyle(TileWall.ink)
         .tint(TileWall.ink)
-        .environment(\.colorScheme, .dark)
+        .environment(\.colorScheme, .light)
         .presentationBackground(TileWall.tile)
     }
 }

@@ -1,0 +1,627 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Taste · 1x.tech/neo</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;700&family=Geist+Mono:wght@400&display=swap">
+<style>
+  /* The canvas around the pieces, never the pieces themselves. */
+  :root { --canvas: #e9e9ec; --canvas-ink: #6e6e73; }
+  /* The taste's values, named by role. Pieces use these, so they can be lifted in one go. */
+  :root {
+    --taste-ground: #f7f7f7;
+    --taste-ink: rgba(0, 0, 0, 0.72);
+    --taste-ink-soft: rgba(0, 0, 0, 0.44);
+    --taste-tint: rgba(0, 0, 0, 0.03);
+    --taste-line: rgba(0, 0, 0, 0.06);
+    --taste-accent: #ff5c00;
+    --taste-glass: rgba(0, 0, 0, 0.44);
+    --taste-sans: "Geist", "Helvetica Neue", Arial, sans-serif;
+    --taste-radius-card: 24px;
+    --taste-ease: cubic-bezier(0.4, 0, 0.2, 1);
+    /* text in: 750ms, critically damped spring (fits stiffness ≈346, damping ≈54, mass 1) */
+    --taste-spring: linear(0, 0.015, 0.0507, 0.0972, 0.1486, 0.2015, 0.2537, 0.3041, 0.3521, 0.3974, 0.4399, 0.4796, 0.5166, 0.5511, 0.5832, 0.6131, 0.6408, 0.6665, 0.6904, 0.7126, 0.7332, 0.7524, 0.7701, 0.7866, 0.8019, 0.8161, 0.8293, 0.8416, 0.8529, 0.8635, 0.8733, 0.8824, 0.8908, 0.8986, 0.9059, 0.9127, 0.9189, 0.9247, 0.9301, 0.9351, 0.9398, 0.9441, 0.9481, 0.9518, 0.9553, 0.9585, 0.9615, 0.9642, 0.9668, 0.9692, 0.9714, 0.9735, 0.9754, 0.9771, 0.9788, 0.9803, 0.9817, 0.983, 0.9842, 0.9854, 0.9864, 0.9874, 0.9883, 0.9891, 0.9899, 0.9906, 0.9913, 0.9919, 0.9925, 0.993, 0.9935, 0.994, 0.9944, 0.9948, 1);
+    /* text out: 500ms, same family, stiffer (fits stiffness ≈493, damping ≈54) */
+    --taste-spring-out: linear(0, 0.0217, 0.0729, 0.1388, 0.2106, 0.2829, 0.3526, 0.418, 0.4785, 0.5336, 0.5836, 0.6286, 0.669, 0.7052, 0.7376, 0.7664, 0.7922, 0.8151, 0.8355, 0.8537, 0.8698, 0.8842, 0.897, 0.9084, 0.9186, 0.9276, 0.9356, 0.9427, 0.949, 0.9547, 0.9597, 0.9642, 0.9681, 0.9716, 0.9748, 0.9776, 0.9801, 0.9823, 0.9842, 0.986, 0.9875, 0.9889, 0.9901, 0.9912, 0.9922, 0.9931, 0.9938, 0.9945, 1, 1);
+  }
+</style>
+<script src="canvas.js"></script>
+<script>
+  // The source's text change, rebuilt: every glyph is its own span; the old line leaves in place
+  // (opacity 1→0, blur 0→2px, 500ms spring, all at once) while the new one arrives
+  // (opacity 0→1, blur 2px→0, 750ms spring, 15ms per glyph). Nothing moves; the box width follows on the same spring.
+  window.neo = {
+    reduce: () => matchMedia('(prefers-reduced-motion: reduce)').matches,
+    swap(slot, text, stagger = 15) {
+      const reduce = neo.reduce()
+      const old = slot.querySelector('.glyphs:not(.out)')
+      const line = document.createElement('span')
+      line.className = 'glyphs'
+      for (const ch of text) { const s = document.createElement('span'); s.textContent = ch === ' ' ? ' ' : ch; line.append(s) }
+      if (old) {
+        old.style.left = old.offsetLeft + 'px'; old.style.top = old.offsetTop + 'px'
+        old.classList.add('out')
+        if (reduce) old.remove()
+        else {
+          for (const s of old.children) s.animate([{ opacity: 1, filter: 'blur(0px)' }, { opacity: 0, filter: 'blur(2px)' }], { duration: 500, easing: getComputedStyle(slot).getPropertyValue('--taste-spring-out').trim() || 'ease-out', fill: 'forwards' })
+          setTimeout(() => old.remove(), 520)
+        }
+      }
+      slot.append(line)
+      if (!reduce) [...line.children].forEach((s, i) => s.animate([{ opacity: 0, filter: 'blur(2px)' }, { opacity: 1, filter: 'blur(0px)' }], { duration: 750, delay: i * stagger, easing: getComputedStyle(slot).getPropertyValue('--taste-spring').trim() || 'ease-out', fill: 'backwards' }))
+      slot.style.width = line.getBoundingClientRect().width + 'px'
+    },
+  }
+</script>
+</head>
+<body>
+<!--
+TASTE · 1x.tech/neo
+Source:   https://www.1x.tech/neo · captured 7 Dec 2026, desktop 1440×900 and phone 390×844
+Feels:    soft, quiet, domestic; warm off-white, black at 72%, every control a pill, text that resolves out of a 2px blur
+Rules:    - Ink is black at 72% and 44% on #f7f7f7, never grey hexes; orange #ff5c00 only on 11px caps eyebrows and labels
+          - One face at 400 for nearly all text; heads 500 at 56/67, lead 24/31, labels 700 at 14/18; caps tracked 0.08-0.2em
+          - Fills, not lines: cards black 3% at radius 24, sheets radius 40, media radius 80 (48 on phone), controls full pills
+          - Glass only over pictures: black 44% or white 16% with blur 24px; hover changes colour only, 150-250ms ease (.4,0,.2,1)
+          - Text changes glyph by glyph: 2px blur + opacity, 15ms stagger, in 750ms, out 500ms, overdamped spring; no movement
+          - Sheets: scrim black 50% 300ms quad-out, then panel 200ms quad-out from 10px lower, 2px blur, opacity 0; close reverses
+Swaps:    ABC Diatype (Dinamo, licensed) → Geist 400/500/700; ABC Diatype Mono (declared, not seen in use) → Geist Mono.
+          Native macOS near-equivalent: SF Pro Text at the same sizes and weights.
+Scale:    every piece 1:1 except Signature (picture at 2/3 of the 1440 hero, its type 1:1) and the sheet demo (panel smaller, values 1:1).
+Avoid:    pure black or white text on the ground, borders on cards, drop shadows, sharp corners, text that slides or scales,
+          weights above 500 in headings, any colour beyond the one orange outside pictures.
+Note:     source.png is the reference: not committed, remove it before sharing.
+-->
+
+<!-- ============ SOURCE ============ -->
+<template id="source" data-name="Source · 1x.tech/neo, first desktop screen" data-w="720">
+  <style>
+    :host { display: block; background: #f7f7f7; font: 12px/16px var(--taste-sans); color: var(--taste-ink-soft); }
+    figure { margin: 0; padding: 20px; }
+    img { display: block; width: 100%; height: auto; border-radius: 6px; }
+    figcaption { margin-top: 10px; }
+  </style>
+  <figure>
+    <img src="source.png" alt="The source's first desktop screen, kept for comparison">
+    <figcaption>https://www.1x.tech/neo · first desktop screen, 1440×900 at 1× · captured 7 Dec 2026 · reference only</figcaption>
+  </figure>
+</template>
+
+<!-- ============ PALETTE ============ -->
+<template id="palette" data-name="Palette · warm frost, black at 72%, one orange" data-w="680">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font: 12px/16px var(--taste-sans); }
+    .wrap { padding: 28px; }
+    .strip { display: flex; height: 120px; border-radius: 24px; overflow: hidden; }
+    .strip div { min-width: 6px; }
+    .keys { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px 18px; margin-top: 22px; }
+    .keys i { display: block; height: 28px; border-radius: 9999px; margin-bottom: 8px; }
+    .hex { font-family: "Geist Mono", ui-monospace, monospace; font-size: 11px; color: var(--taste-ink); }
+    .role { color: var(--taste-ink-soft); }
+    .on-ground { box-shadow: inset 0 0 0 1px rgba(0,0,0,.06); }
+  </style>
+  <div class="wrap">
+    <div class="strip">
+      <div style="flex:52;background:#f7f7f7;box-shadow: inset 0 0 0 1px rgba(0,0,0,.04)"></div>
+      <div style="flex:16;background:#9d8e79"></div>
+      <div style="flex:9;background:#8d9cb1"></div>
+      <div style="flex:8;background:#c8c4c1"></div>
+      <div style="flex:6;background:#454545"></div>
+      <div style="flex:3;background:#8f8f8f"></div>
+      <div style="flex:2;background:#f0f0f0"></div>
+      <div style="flex:2;background:#ffffff"></div>
+      <div style="flex:1;background:#222222"></div>
+      <div style="flex:1;background:#ff5c00"></div>
+    </div>
+    <div class="keys">
+      <div><i class="on-ground" style="background:#f7f7f7"></i><div class="hex">#f7f7f7</div><div class="role">ground · page, sheets, section bar · 52%</div></div>
+      <div><i style="background:#9d8e79"></i><div class="hex">#9d8e79 → #3b2a1d</div><div class="role">warm interiors in film and photos · 16%</div></div>
+      <div><i style="background:linear-gradient(90deg,#6b7486,#8d9cb1)"></i><div class="hex">#6b7486 → #8d9cb1</div><div class="role">dusty blue backdrop of the hero · 9%</div></div>
+      <div><i style="background:linear-gradient(90deg,#aeaaa3,#c8c4c1)"></i><div class="hex">#aeaaa3 → #c8c4c1</div><div class="role">knit of the product body · 8%</div></div>
+      <div><i style="background:rgba(0,0,0,.72)"></i><div class="hex">rgba(0,0,0,.72)</div><div class="role">ink · heads, body, quotes (≈#454545)</div></div>
+      <div><i style="background:rgba(0,0,0,.44)"></i><div class="hex">rgba(0,0,0,.44)</div><div class="role">ink soft · card copy, answers; links .50</div></div>
+      <div><i class="on-ground" style="background:rgba(0,0,0,.03)"></i><div class="hex">rgba(0,0,0,.03)</div><div class="role">tint · cards and question rows</div></div>
+      <div><i class="on-ground" style="background:#f7f7f7;box-shadow: inset 0 0 0 1px rgba(0,0,0,.06)"></i><div class="hex">rgba(0,0,0,.06)</div><div class="role">hairline · small pills; bar edge #4f4749 at 5%</div></div>
+      <div><i class="on-ground" style="background:#fff"></i><div class="hex">#ffffff</div><div class="role">text and the main pill over pictures</div></div>
+      <div><i style="background:linear-gradient(90deg,rgba(0,0,0,.44),rgba(255,255,255,.16)),#8b7a66"></i><div class="hex">black .44 · white .16</div><div class="role">glass on pictures, blur 24px; scrim black .50</div></div>
+      <div><i style="background:#222"></i><div class="hex">#222222</div><div class="role">under the hero while it loads</div></div>
+      <div><i style="background:#ff5c00"></i><div class="hex">#ff5c00</div><div class="role">accent · eyebrows and one label, under 1%</div></div>
+    </div>
+  </div>
+</template>
+
+<!-- ============ FONTS ============ -->
+<template id="fonts" data-name="Fonts · Diatype set in Geist, three weights" data-w="600">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font-family: var(--taste-sans); }
+    .card { padding: 28px; display: grid; grid-template-columns: auto 1fr; gap: 6px 28px; align-items: end; }
+    .aa { font-size: 120px; line-height: .8; font-weight: 500; }
+    .set { font-size: 15px; line-height: 22px; color: var(--taste-ink-soft); word-break: break-all; }
+    .weights { grid-column: 1 / -1; margin-top: 22px; }
+    .weights div { display: flex; justify-content: space-between; align-items: baseline; padding: 12px 18px; margin-top: 8px; font-size: 22px; line-height: 28px; background: var(--taste-tint); border-radius: 9999px; }
+    .weights span { font-size: 12px; font-weight: 400; color: var(--taste-ink-soft); font-family: var(--taste-sans); }
+    .mono { font-family: "Geist Mono", ui-monospace, monospace; }
+    .name { grid-column: 1 / -1; margin-top: 16px; font-size: 13px; line-height: 18px; color: var(--taste-ink-soft); }
+  </style>
+  <div class="card">
+    <div class="aa">Aa</div>
+    <div class="set">ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 0123456789</div>
+    <div class="weights">
+      <div style="font-weight:400">Water the ferns <span>400 · body, lead, buttons, nav: most text</span></div>
+      <div style="font-weight:500">Water the ferns <span>500 · section heads only</span></div>
+      <div style="font-weight:700">Water the ferns <span>700 · labels, titles, eyebrows</span></div>
+      <div class="mono" style="font-weight:400">Water the ferns <span>mono · declared, unused</span></div>
+    </div>
+    <div class="name">ABC Diatype (Dinamo) → Geist, Geist Mono. On macOS: SF Pro Text at the same weights.</div>
+  </div>
+</template>
+
+<!-- ============ TYPE SCALE ============ -->
+<template id="type-scale" data-name="Type scale · section head to 10px caps" data-w="720">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font-family: var(--taste-sans); }
+    .row { display: grid; grid-template-columns: 1fr 210px; align-items: baseline; gap: 20px; padding: 12px 28px; }
+    .row:first-child { padding-top: 28px; }
+    .row:last-child { padding-bottom: 28px; }
+    .row + .row { box-shadow: inset 0 1px 0 rgba(0,0,0,.06); }
+    .label { font-size: 12px; line-height: 16px; color: var(--taste-ink-soft); font-variant-numeric: tabular-nums; }
+    .caps { text-transform: uppercase; }
+  </style>
+  <div class="row"><span style="font: 500 56px/67.2px var(--taste-sans)">Lighter days</span><span class="label">section head · 500 · 56/67.2 · 0</span></div>
+  <div class="row"><span style="font: 400 24px/31.2px var(--taste-sans)">It folds, waters and tidies so the evening stays yours.</span><span class="label">lead, card quote · 400 · 24/31.2 · 0</span></div>
+  <div class="row"><span style="font: 700 24px/31.2px var(--taste-sans)">ORA</span><span class="label">product name · 700 · 24/31.2 · 0</span></div>
+  <div class="row"><span style="font: 700 20px/26px var(--taste-sans)">Gentle hands <span style="font-weight:400">move slowly near people</span></span><span class="label">feature title / body · 700 / 400 · 20/26</span></div>
+  <div class="row"><span style="font: 400 16px/20.8px var(--taste-sans)">Reserve one</span><span class="label">button, bar name · 400 · 16/20.8 · 0</span></div>
+  <div class="row"><span style="font: 700 14px/19.6px var(--taste-sans)">Can it climb the stairs?</span><span class="label">question, card label · 700 · 14/19.6</span></div>
+  <div class="row"><span style="font: 400 14px/18.2px var(--taste-sans); color: var(--taste-ink-soft)">Learns each room once, then remembers where things live.</span><span class="label">card copy · 400 · 14/18.2 · ink .44</span></div>
+  <div class="row"><span style="font: 400 12px/15.6px var(--taste-sans)">Questions</span><span class="label">small pill · 400 · 12/15.6 · 0</span></div>
+  <div class="row"><span class="caps" style="font: 700 11px/15.4px var(--taste-sans); letter-spacing: .2em; color: var(--taste-accent)">Companion</span><span class="label">eyebrow · 700 · 11/15.4 · 0.2em caps</span></div>
+  <div class="row"><span class="caps" style="font: 400 10px/16px var(--taste-sans); letter-spacing: .08em; color: rgba(0,0,0,.5)">Rooms &nbsp; Hands &nbsp; Voice</span><span class="label">bar links · 400 · 10/16 · 0.08em caps</span></div>
+  <div class="row"><span class="caps" style="font: 400 10px/10px var(--taste-sans); letter-spacing: .128em; color: rgba(0,0,0,.5)">Studio &nbsp; Field notes &nbsp; About</span><span class="label">top nav · 400 · 10/10 · 0.128em caps</span></div>
+</template>
+
+<!-- ============ SIGNATURE ============ -->
+<template id="signature" data-name="Signature · knit companion on dusty blue, name and white pill" data-w="960" data-h="600">
+  <style>
+    :host { display: block; position: relative; height: 100%; overflow: hidden; background: #7d8aa2; font-family: var(--taste-sans); color: #fff; }
+    svg { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+    nav { position: absolute; top: 0; left: 0; right: 0; height: 60px; display: flex; align-items: center; justify-content: space-between; padding: 0 32px; }
+    .mark { font: 700 14px/1 var(--taste-sans); letter-spacing: .02em; }
+    .links { display: flex; gap: 40px; font: 400 10px/10px var(--taste-sans); letter-spacing: .128em; text-transform: uppercase; }
+    .links a, .order { color: rgba(255,255,255,.6); text-decoration: none; transition: color .15s var(--taste-ease); }
+    .links a.on, .links a:hover, .order:hover { color: #fff; }
+    .order { font: 500 11px/20px var(--taste-sans); letter-spacing: .08em; text-transform: uppercase; color: #fff; }
+    a:focus-visible, .cta:focus-visible { outline: 2px solid #fff; outline-offset: 3px; border-radius: 4px; }
+    .hero { position: absolute; left: 0; right: 0; bottom: 56px; display: grid; justify-items: center; text-align: center; }
+    .name { font: 700 24px/31.2px var(--taste-sans); }
+    .sub { font: 400 24px/31.2px var(--taste-sans); }
+    .cta { margin-top: 24px; display: inline-block; padding: 16px 24px; border-radius: 9999px; background: #fff; color: rgba(0,0,0,.72); font: 400 16px/20.8px var(--taste-sans); text-decoration: none; transition: background-color .15s var(--taste-ease); }
+    .cta:hover { background: rgba(255,255,255,.9); }
+    .note { margin-top: 16px; font: 400 14px/19.6px var(--taste-sans); }
+    @media (prefers-reduced-motion: reduce) { .links a, .order, .cta { transition: none; } }
+  </style>
+  <svg viewBox="0 0 960 600" preserveAspectRatio="xMidYMid slice" role="img" aria-label="A humanoid companion with a soft taupe knit face, two dark camera eyes and a ribbed turtleneck, against a mottled dusty-blue paper backdrop">
+    <defs>
+      <linearGradient id="sg-back" x1="0" y1="1" x2="1" y2="0">
+        <stop offset="0" stop-color="#6c7588"/><stop offset=".55" stop-color="#7f8ca4"/><stop offset="1" stop-color="#93a2b6"/>
+      </linearGradient>
+      <filter id="sg-mottle" x="0" y="0" width="100%" height="100%">
+        <feTurbulence type="fractalNoise" baseFrequency="0.0045" numOctaves="3" seed="7"/>
+        <feColorMatrix values="0 0 0 0 0.92  0 0 0 0 0.95  0 0 0 0 1  0 0 0 .9 -.28"/>
+      </filter>
+      <filter id="sg-grain" x="0" y="0" width="100%" height="100%">
+        <feTurbulence type="fractalNoise" baseFrequency="0.9" numOctaves="2" seed="3"/>
+        <feColorMatrix values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 .55 -.18"/>
+      </filter>
+      <filter id="sg-soft"><feGaussianBlur stdDeviation="14"/></filter>
+      <filter id="sg-knit" x="0" y="0" width="100%" height="100%">
+        <feTurbulence type="fractalNoise" baseFrequency="1.4 .55" numOctaves="1" seed="11"/>
+        <feColorMatrix values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0 0 .5 -.2"/>
+      </filter>
+      <radialGradient id="sg-face" cx=".36" cy=".3" r=".85">
+        <stop offset="0" stop-color="#a39a8f"/><stop offset=".5" stop-color="#877e73"/><stop offset="1" stop-color="#5c554e"/>
+      </radialGradient>
+      <radialGradient id="sg-shell" cx=".3" cy=".35" r=".9">
+        <stop offset="0" stop-color="#ebe6dd"/><stop offset=".6" stop-color="#cfc8bd"/><stop offset="1" stop-color="#a49d93"/>
+      </radialGradient>
+      <radialGradient id="sg-lens" cx=".38" cy=".34" r=".7">
+        <stop offset="0" stop-color="#6a6d86"/><stop offset=".35" stop-color="#262434"/><stop offset="1" stop-color="#08070c"/>
+      </radialGradient>
+      <linearGradient id="sg-sweater" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" stop-color="#d9d5cf"/><stop offset="1" stop-color="#b3aea7"/>
+      </linearGradient>
+      <radialGradient id="sg-sweater-light" cx=".3" cy=".1" r=".8">
+        <stop offset="0" stop-color="#fff" stop-opacity=".22"/><stop offset="1" stop-color="#fff" stop-opacity="0"/>
+      </radialGradient>
+      <pattern id="sg-ribs" width="8" height="5" patternUnits="userSpaceOnUse"><rect width="8" height="2" fill="#000" opacity=".07"/><rect y="2" width="8" height="1" fill="#fff" opacity=".08"/></pattern>
+      <pattern id="sg-ribs-v" width="5" height="8" patternUnits="userSpaceOnUse"><rect width="2" height="8" fill="#000" opacity=".08"/><rect x="2" width="1" height="8" fill="#fff" opacity=".1"/></pattern>
+      <pattern id="sg-stitch" width="5" height="6" patternUnits="userSpaceOnUse"><path d="M0 0 L2.5 3 L5 0 M0 3 L2.5 6 L5 3" fill="none" stroke="#000" stroke-opacity=".07" stroke-width=".8"/></pattern>
+      <clipPath id="sg-face-clip"><path d="M394 236 C394 150 440 96 490 96 C548 96 590 150 590 240 C590 330 548 392 492 392 C436 392 394 330 394 236 Z"/></clipPath>
+    </defs>
+    <rect width="960" height="600" fill="url(#sg-back)"/>
+    <rect width="960" height="600" filter="url(#sg-mottle)" opacity=".55"/>
+    <ellipse cx="560" cy="300" rx="150" ry="190" fill="#1f2532" opacity=".22" filter="url(#sg-soft)"/>
+    <!-- shoulders -->
+    <path d="M0 600 L0 548 C70 494 210 462 340 450 C384 446 408 438 418 420 L548 420 C558 438 584 446 628 450 C758 462 890 494 960 548 L960 600 Z" fill="url(#sg-sweater)"/>
+    <path d="M0 600 L0 548 C70 494 210 462 340 450 C384 446 408 438 418 420 L548 420 C558 438 584 446 628 450 C758 462 890 494 960 548 L960 600 Z" fill="url(#sg-ribs)"/>
+    <path d="M0 600 L0 548 C70 494 210 462 340 450 C384 446 408 438 418 420 L548 420 C558 438 584 446 628 450 C758 462 890 494 960 548 L960 600 Z" fill="url(#sg-sweater-light)"/>
+    <!-- turtleneck -->
+    <path d="M420 350 L550 350 L558 432 C520 452 448 452 410 432 Z" fill="#cbc6c0"/>
+    <path d="M420 350 L550 350 L558 432 C520 452 448 452 410 432 Z" fill="url(#sg-ribs-v)"/>
+    <ellipse cx="486" cy="372" rx="70" ry="16" fill="#3a332e" opacity=".35" filter="url(#sg-soft)"/>
+    <!-- head: pale shell behind, knit face in front -->
+    <path d="M382 238 C382 146 430 90 484 90 C540 90 580 140 584 230 C588 330 546 396 486 396 C428 396 382 332 382 238 Z" fill="url(#sg-shell)"/>
+    <path d="M394 236 C394 150 440 96 490 96 C548 96 590 150 590 240 C590 330 548 392 492 392 C436 392 394 330 394 236 Z" fill="url(#sg-face)"/>
+    <g clip-path="url(#sg-face-clip)">
+      <rect x="380" y="90" width="220" height="310" fill="url(#sg-stitch)"/>
+      <rect x="380" y="90" width="220" height="310" filter="url(#sg-knit)" opacity=".35"/>
+      <ellipse cx="560" cy="300" rx="80" ry="140" fill="#2e2924" opacity=".25" filter="url(#sg-soft)"/>
+    </g>
+    <!-- eyes -->
+    <g>
+      <circle cx="446" cy="246" r="17" fill="#3d3833" opacity=".5"/>
+      <circle cx="446" cy="246" r="15" fill="url(#sg-lens)" stroke="#2c2a33" stroke-width="2"/>
+      <ellipse cx="441" cy="240" rx="5" ry="3.5" fill="#fff" opacity=".55"/>
+      <circle cx="540" cy="246" r="17" fill="#3d3833" opacity=".5"/>
+      <circle cx="540" cy="246" r="15" fill="url(#sg-lens)" stroke="#2c2a33" stroke-width="2"/>
+      <ellipse cx="535" cy="240" rx="5" ry="3.5" fill="#fff" opacity=".55"/>
+    </g>
+    <rect width="960" height="600" filter="url(#sg-grain)" opacity=".35"/>
+  </svg>
+  <nav>
+    <span class="mark">ora</span>
+    <span class="links"><a href="#" class="on">Ora</a><a href="#">Studio</a><a href="#">Field notes</a><a href="#">About</a></span>
+    <a class="order" href="#">Reserve</a>
+  </nav>
+  <div class="hero">
+    <span class="name">ORA</span>
+    <span class="sub">Home Companion</span>
+    <a class="cta" href="#">Reserve one</a>
+    <span class="note">Refundable hold, $150</span>
+  </div>
+</template>
+
+<!-- ============ BUTTONS ============ -->
+<template id="buttons" data-name="Button · pills, rest, hover and focus" data-w="600">
+  <style>
+    :host { display: block; background: var(--taste-ground); font-family: var(--taste-sans); }
+    .grid { display: grid; grid-template-columns: 96px repeat(3, 1fr); gap: 14px 12px; padding: 28px 32px; align-items: center; justify-items: center; }
+    .label { justify-self: start; font-size: 12px; line-height: 16px; color: var(--taste-ink-soft); }
+    .head { justify-self: center; }
+    .pic { width: 100%; display: grid; place-items: center; padding: 14px 0; border-radius: 9999px; background: radial-gradient(70% 140% at 30% 20%, #93a2b6, #6c7588); }
+    button { font-family: var(--taste-sans); border: 0; cursor: pointer; border-radius: 9999px; transition: color .25s var(--taste-ease), background-color .25s var(--taste-ease), border-color .25s var(--taste-ease); }
+    .white { padding: 16px 24px; font-size: 16px; line-height: 20.8px; background: #fff; color: var(--taste-ink); transition-duration: .15s; }
+    .white:hover, .white.is-hover { background: rgba(255,255,255,.9); }
+    .dark { padding: 16px 24px; font-size: 20px; line-height: 26px; background: var(--taste-ink); color: #fff; width: 100px; }
+    .dark:hover, .dark.is-hover { background: #000; }
+    .outline { padding: 14px 22px; font-size: 20px; line-height: 26px; background: none; color: var(--taste-ink); border: 2px solid var(--taste-ink); width: 100px; }
+    .outline:hover, .outline.is-hover { border-color: rgba(0,0,0,.12); }
+    .small { padding: 5px 11px; font-size: 12px; line-height: 16.8px; background: none; color: var(--taste-ink); border: 1px solid var(--taste-line); }
+    .small:hover, .small.is-hover { border-color: rgba(0,0,0,.12); }
+    .smalldark { padding: 6px 12px; font-size: 12px; line-height: 15.6px; background: var(--taste-ink); color: #fff; }
+    .smalldark:hover, .smalldark.is-hover { background: #000; }
+    .pair { display: flex; gap: 8px; }
+    button:focus-visible, button.is-focus { outline: 2px solid var(--taste-ink); outline-offset: 2px; }
+    .pic button:focus-visible, .pic button.is-focus { outline-color: #fff; }
+    @media (prefers-reduced-motion: reduce) { button { transition: none; } }
+  </style>
+  <div class="grid">
+    <span></span><span class="label head">rest</span><span class="label head">hover</span><span class="label head">focus</span>
+    <span class="label">on a picture</span>
+    <div class="pic"><button class="white" type="button">Reserve</button></div><div class="pic"><button class="white is-hover" type="button">Reserve</button></div><div class="pic"><button class="white is-focus" type="button">Reserve</button></div>
+    <span class="label">outline</span>
+    <button class="outline" type="button">Ask</button><button class="outline is-hover" type="button">Ask</button><button class="outline is-focus" type="button">Ask</button>
+    <span class="label">solid</span>
+    <button class="dark" type="button">Join</button><button class="dark is-hover" type="button">Join</button><button class="dark is-focus" type="button">Join</button>
+    <span class="label">in the bar</span>
+    <div class="pair"><button class="small" type="button">Specs</button><button class="smalldark" type="button">Join</button></div>
+    <div class="pair"><button class="small is-hover" type="button">Specs</button><button class="smalldark is-hover" type="button">Join</button></div>
+    <div class="pair"><button class="small is-focus" type="button">Specs</button><button class="smalldark is-focus" type="button">Join</button></div>
+  </div>
+</template>
+
+<!-- ============ GLASS PILL ============ -->
+<template id="glass-pill" data-name="Pill · glass stepper and play pill on a picture" data-w="640" data-h="380">
+  <style>
+    :host { display: block; height: 100%; background: var(--taste-ground); font-family: var(--taste-sans); }
+    .media { position: absolute; inset: 20px; border-radius: 48px; overflow: hidden;
+      background:
+        repeating-linear-gradient(90deg, rgba(40,26,16,0) 0 86px, rgba(40,26,16,.14) 86px 89px, rgba(40,26,16,0) 89px 151px, rgba(40,26,16,.1) 151px 153px),
+        radial-gradient(38% 55% at 78% 28%, rgba(255,238,206,.95), rgba(255,238,206,0) 70%),
+        radial-gradient(30% 40% at 18% 74%, rgba(70,46,28,.9), rgba(70,46,28,0) 70%),
+        radial-gradient(50% 30% at 50% 96%, rgba(122,88,52,.9), rgba(122,88,52,0) 80%),
+        linear-gradient(180deg, #6b4a2e 0%, #a7835a 46%, #4a3423 100%); }
+    .media::after { content: ""; position: absolute; inset: 0; background: radial-gradient(18% 30% at 62% 46%, rgba(240,226,206,.55), transparent 70%), radial-gradient(10% 22% at 32% 40%, rgba(205,190,170,.5), transparent 70%); filter: blur(6px); }
+    .stack { position: absolute; inset: 20px; display: grid; place-content: center; justify-items: center; gap: 28px; z-index: 1; }
+    .stepper { display: flex; align-items: center; gap: 24px; padding: 22px 28px; border-radius: 9999px; background: var(--taste-glass); backdrop-filter: blur(24px); -webkit-backdrop-filter: blur(24px); color: #fff; }
+    .arrow { width: 8px; height: 15px; padding: 0; border: 0; background: none; cursor: pointer; color: #fff; position: relative; transition: opacity .25s; }
+    .arrow::after { content: ""; position: absolute; inset: -18px; }
+    .arrow:hover { opacity: .7; }
+    .arrow:focus-visible, .play:focus-visible { outline: 2px solid #fff; outline-offset: 4px; border-radius: 4px; }
+    .arrow svg { display: block; width: 8px; height: 15px; }
+    .slot { position: relative; display: inline-flex; justify-content: center; min-width: 120px; font: 400 16px/20.8px var(--taste-sans); white-space: nowrap; transition: width 750ms var(--taste-spring); }
+    .glyphs { display: inline-flex; } .glyphs span { display: inline-block; } .glyphs.out { position: absolute; }
+    .play { display: flex; align-items: center; gap: 8px; padding: 16px 28px; border: 0; border-radius: 9999px; background: rgba(255,255,255,.16); backdrop-filter: blur(24px); -webkit-backdrop-filter: blur(24px); color: #fff; font: 400 16px/20.8px var(--taste-sans); cursor: pointer; transition: background-color .15s var(--taste-ease); }
+    .play:hover { background: rgba(255,255,255,.1); }
+    .play svg { width: 11px; height: 13px; }
+    @media (prefers-reduced-motion: reduce) { .slot, .arrow, .play { transition: none; } }
+  </style>
+  <div class="media" role="img" aria-label="A warm, softly lit living room seen through a lens, shelves and a bright window"></div>
+  <div class="stack">
+    <div class="stepper">
+      <button class="arrow prev" type="button" aria-label="Previous chore"><svg viewBox="0 0 8 15"><path d="M7 1 L1 7.5 L7 14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+      <span class="slot" aria-live="polite"></span>
+      <button class="arrow next" type="button" aria-label="Next chore"><svg viewBox="0 0 8 15"><path d="M1 1 L7 7.5 L1 14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+    </div>
+    <button class="play" type="button"><svg viewBox="0 0 11 13"><path d="M0 0 L11 6.5 L0 13 Z" fill="currentColor"/></svg>&nbsp;Watch the film</button>
+  </div>
+</template>
+<script>
+  taste.setup('glass-pill', (root) => {
+    const chores = ['Fold the towels', 'Water the ferns', 'Clear the table', 'Feed the cat', 'Close the blinds']
+    const slot = root.querySelector('.slot')
+    let i = 0
+    neo.swap(slot, chores[i])
+    const go = (d) => { i = (i + d + chores.length) % chores.length; neo.swap(slot, chores[i]) }
+    root.querySelector('.prev').addEventListener('click', () => go(-1))
+    root.querySelector('.next').addEventListener('click', () => go(1))
+  })
+</script>
+
+<!-- ============ SECTION BAR ============ -->
+<template id="section-bar" data-name="Nav · section bar with caps links and pills" data-w="720" data-h="120">
+  <style>
+    :host { display: block; height: 100%; background: var(--taste-ground); font-family: var(--taste-sans); }
+    .bar { position: absolute; left: 0; right: 0; top: 32px; height: 55px; display: flex; align-items: center; justify-content: space-between; padding: 0 28px; background: #f7f7f7; box-shadow: 0 1px 0 rgba(79,71,73,.05); }
+    .brand { font: 700 16px/20.8px var(--taste-sans); color: var(--taste-ink); white-space: nowrap; }
+    .brand span { color: var(--taste-ink-soft); }
+    .links { display: flex; gap: 32px; }
+    .links a { font: 400 10px/16px var(--taste-sans); letter-spacing: .08em; text-transform: uppercase; color: rgba(0,0,0,.5); text-decoration: none; transition: color .15s var(--taste-ease); }
+    .links a:hover, .links a.on { color: #000; }
+    .pills { display: flex; gap: 8px; }
+    .pills button { font: 400 12px/16.8px var(--taste-sans); border-radius: 9999px; cursor: pointer; transition: border-color .25s var(--taste-ease), background-color .25s var(--taste-ease); }
+    .ghost { padding: 6px 12px; background: none; border: 1px solid var(--taste-line); color: var(--taste-ink); }
+    .ghost:hover { border-color: rgba(0,0,0,.12); }
+    .solid { padding: 7px 12px; border: 0; background: var(--taste-ink); color: #fff; }
+    .solid:hover { background: #000; }
+    a:focus-visible, button:focus-visible { outline: 2px solid var(--taste-ink); outline-offset: 2px; border-radius: 9999px; }
+    @media (prefers-reduced-motion: reduce) { .links a, .pills button { transition: none; } }
+  </style>
+  <div class="bar">
+    <span class="brand">ORA <span>Companion</span></span>
+    <nav class="links"><a href="#">Rooms</a><a href="#" class="on">Hands</a><a href="#">Voice</a></nav>
+    <div class="pills"><button class="ghost" type="button">Questions</button><button class="ghost" type="button">Specs</button><button class="solid" type="button">Reserve</button></div>
+  </div>
+</template>
+
+<!-- ============ FAQ LIST ============ -->
+<template id="faq" data-name="List · question rows that open in place" data-w="480" data-h="520">
+  <style>
+    :host { display: block; height: 100%; background: #ececec; font-family: var(--taste-sans); color: var(--taste-ink); }
+    .sheet { position: absolute; inset: 20px 0 0 0; margin: 0 20px; background: var(--taste-ground); border-radius: 40px 40px 0 0; padding: 40px 20px 0; overflow: hidden; }
+    h4 { margin: 0 0 40px; text-align: center; font: 400 24px/31.2px var(--taste-sans); }
+    .rows { display: grid; gap: 16px; }
+    .row { background: var(--taste-tint); border-radius: var(--taste-radius-card); padding: 24px; }
+    .q { display: block; width: 100%; text-align: left; padding: 0; border: 0; background: none; cursor: pointer; font: 700 14px/19.6px var(--taste-sans); color: var(--taste-ink); transition: color .25s; }
+    .q:hover, .row.open .q { color: #000; }
+    .q:focus-visible { outline: 2px solid var(--taste-ink); outline-offset: 6px; border-radius: 8px; }
+    .a { overflow: hidden; height: 0; transition: height .5s cubic-bezier(0.62, 0.05, 0.01, 0.99); }
+    .a p { margin: 0; padding-top: 8px; font: 400 14px/19.6px var(--taste-sans); color: var(--taste-ink-soft); }
+    @media (prefers-reduced-motion: reduce) { .a, .q { transition: none; } }
+  </style>
+  <div class="sheet">
+    <h4>Questions</h4>
+    <div class="rows">
+      <div class="row"><button class="q" type="button">When does the first batch arrive?</button><div class="a"><p>Homes on the waiting list get a date by spring, in the order they joined. You can move your slot once.</p></div></div>
+      <div class="row"><button class="q" type="button">Does it need a plan to work?</button><div class="a"><p>No. Everyday chores run on the device. A plan only adds a human guide for jobs it has not learned yet.</p></div></div>
+      <div class="row"><button class="q" type="button">Is it safe around children and pets?</button><div class="a"><p>Its body is soft all the way round and it slows down near anything that moves.</p></div></div>
+      <div class="row"><button class="q" type="button">How does it charge?</button><div class="a"><p>It walks to its dock when it is low, and naps there overnight.</p></div></div>
+    </div>
+  </div>
+</template>
+<script>
+  taste.setup('faq', (root) => {
+    const rows = [...root.querySelectorAll('.row')]
+    const set = (row, open) => { const a = row.querySelector('.a'); row.classList.toggle('open', open); a.style.height = open ? a.scrollHeight + 'px' : '0px' }
+    rows.forEach((row) => row.querySelector('.q').addEventListener('click', () => { const open = !row.classList.contains('open'); rows.forEach((r) => set(r, false)); set(row, open) }))
+    set(rows[1], true)
+  })
+</script>
+
+<!-- ============ MOTION: GLYPH SWAP ============ -->
+<template id="glyph-swap" data-name="Motion · text that resolves glyph by glyph" data-w="640" data-h="240">
+  <style>
+    :host { display: block; position: relative; height: 100%; background: var(--taste-ground); font-family: var(--taste-sans); color: var(--taste-ink); }
+    .card { position: absolute; inset: 20px 20px auto; background: var(--taste-tint); border-radius: var(--taste-radius-card); padding: 24px; }
+    .label { font: 700 14px/18.2px var(--taste-sans); }
+    .label.accent { color: var(--taste-accent); }
+    .quote { margin-top: 4px; font: 400 24px/31.2px var(--taste-sans); white-space: nowrap; overflow: hidden; }
+    .slot { position: relative; display: inline-flex; transition: width 750ms var(--taste-spring); }
+    .glyphs { display: inline-flex; } .glyphs span { display: inline-block; } .glyphs.out { position: absolute; }
+    p { margin: 16px 0 0; max-width: 370px; font: 400 14px/18.2px var(--taste-sans); color: var(--taste-ink-soft); }
+    .pause { position: absolute; right: 22px; bottom: 10px; font: 12px/16px var(--taste-sans); background: none; border: 0; color: var(--taste-ink-soft); cursor: pointer; }
+    .pause:focus-visible { outline: 2px solid var(--taste-ink); outline-offset: 2px; border-radius: 4px; }
+    @media (prefers-reduced-motion: reduce) { .slot { transition: none; } }
+  </style>
+  <div class="card">
+    <div class="label">On its own</div>
+    <div class="quote"><span class="slot" aria-live="polite"></span></div>
+    <p>Learns a chore once, by watching or being shown, and repeats it on the days you pick. New skills arrive while it sleeps.</p>
+  </div>
+  <button class="pause" type="button">Pause</button>
+</template>
+<script>
+  taste.setup('glyph-swap', (root) => {
+    const lines = ['“Fold the towels”', '“Water the ferns”', '“Let the plumber in”', '“Clear the table”', '“Turn the lamps off”']
+    const slot = root.querySelector('.slot'), btn = root.querySelector('.pause')
+    let i = 0, paused = false
+    neo.swap(slot, lines[0])
+    if (neo.reduce()) { btn.hidden = true; return }
+    const id = setInterval(() => { if (paused) return; i = (i + 1) % lines.length; neo.swap(slot, lines[i]) }, 2000) // the source swaps every 2000ms
+    btn.addEventListener('click', () => { paused = !paused; btn.textContent = paused ? 'Play' : 'Pause' })
+    return () => clearInterval(id)
+  })
+</script>
+
+<!-- ============ MOTION: SHEET ============ -->
+<template id="sheet" data-name="Motion · scrim, then a sheet rises out of blur" data-w="640" data-h="440">
+  <style>
+    :host { display: block; position: relative; height: 100%; overflow: hidden; background: var(--taste-ground); font-family: var(--taste-sans); color: var(--taste-ink); }
+    .page { position: absolute; inset: 0; padding: 36px 28px; text-align: center; }
+    .eyebrow { font: 700 11px/15.4px var(--taste-sans); letter-spacing: .2em; text-transform: uppercase; color: var(--taste-accent); }
+    .head { margin-top: 12px; font: 500 40px/48px var(--taste-sans); }
+    .media { margin: 28px auto 0; height: 250px; border-radius: 48px;
+      background: radial-gradient(35% 50% at 70% 30%, rgba(255,236,204,.9), transparent 70%), radial-gradient(40% 50% at 20% 80%, rgba(60,40,26,.8), transparent 70%), linear-gradient(180deg, #7b5a3b, #b89670 50%, #4d3726); }
+    .scrim { position: absolute; inset: 0; background: rgba(0,0,0,.5); opacity: 0; }
+    .panel { box-sizing: border-box; position: absolute; left: 50%; top: 40px; width: 300px; height: 360px; margin-left: -150px; background: var(--taste-ground); border-radius: 40px; padding: 32px 20px; opacity: 0; transform: translateY(10px); filter: blur(2px); }
+    .panel h4 { margin: 0 0 24px; text-align: center; font: 400 24px/31.2px var(--taste-sans); }
+    .row { background: var(--taste-tint); border-radius: 24px; padding: 24px; font: 700 14px/19.6px var(--taste-sans); }
+    .row + .row { margin-top: 16px; }
+    .x { position: absolute; right: 24px; top: 30px; width: 13px; height: 13px; }
+    /* open: scrim 300ms quad-out; panel starts 200ms later, 200ms quad-out. close: the same timeline reversed */
+    .on .scrim { opacity: 1; transition: opacity 300ms cubic-bezier(0.25, 0.46, 0.45, 0.94); }
+    .on .panel { opacity: 1; transform: none; filter: blur(0); transition: opacity 200ms cubic-bezier(0.25, 0.46, 0.45, 0.94) 200ms, transform 200ms cubic-bezier(0.25, 0.46, 0.45, 0.94) 200ms, filter 200ms cubic-bezier(0.25, 0.46, 0.45, 0.94) 200ms; }
+    .off .panel { transition: opacity 200ms cubic-bezier(0.55, 0.085, 0.68, 0.53), transform 200ms cubic-bezier(0.55, 0.085, 0.68, 0.53), filter 200ms cubic-bezier(0.55, 0.085, 0.68, 0.53); }
+    .off .scrim { transition: opacity 300ms cubic-bezier(0.55, 0.085, 0.68, 0.53) 200ms; }
+    .pause { position: absolute; right: 12px; bottom: 10px; z-index: 2; font: 12px/16px var(--taste-sans); background: none; border: 0; color: #fff; mix-blend-mode: difference; cursor: pointer; }
+    .pause:focus-visible { outline: 2px solid #fff; outline-offset: 2px; border-radius: 4px; }
+    @media (prefers-reduced-motion: reduce) { .scrim, .panel { transition: none !important; } .stage .scrim { opacity: 1; } .stage .panel { opacity: 1; transform: none; filter: none; } }
+  </style>
+  <div class="stage off">
+    <div class="page">
+      <div class="eyebrow">Design</div>
+      <div class="head">Soft to the touch</div>
+      <div class="media" role="img" aria-label="A warm interior scene, softly lit"></div>
+    </div>
+    <div class="scrim"></div>
+    <div class="panel">
+      <svg class="x" viewBox="0 0 13 13" aria-hidden="true"><path d="M1 1 L12 12 M12 1 L1 12" stroke="rgba(0,0,0,.72)" stroke-width="1.5" fill="none"/></svg>
+      <h4>Questions</h4>
+      <div class="row">How heavy is it?</div>
+      <div class="row">Can it carry a full basket?</div>
+      <div class="row">Does it hear me from upstairs?</div>
+    </div>
+  </div>
+  <button class="pause" type="button">Pause</button>
+</template>
+<script>
+  taste.setup('sheet', (root) => {
+    const stage = root.querySelector('.stage'), btn = root.querySelector('.pause')
+    if (neo.reduce()) { btn.hidden = true; stage.classList.replace('off', 'on'); return }
+    let open = false, paused = false
+    const tick = () => { if (paused) return; open = !open; stage.classList.toggle('on', open); stage.classList.toggle('off', !open) }
+    const t0 = setTimeout(tick, 700)
+    const id = setInterval(tick, 2400) // open, hold, close, hold
+    btn.addEventListener('click', () => { paused = !paused; btn.textContent = paused ? 'Play' : 'Pause' })
+    return () => { clearTimeout(t0); clearInterval(id) }
+  })
+</script>
+
+<!-- ============ MOTION: CAPTION ============ -->
+<template id="caption" data-name="Motion · caption resolves on a media card" data-w="640" data-h="380">
+  <style>
+    :host { display: block; position: relative; height: 100%; background: var(--taste-ground); font-family: var(--taste-sans); }
+    .media { position: absolute; inset: 20px; border-radius: 48px; overflow: hidden;
+      background:
+        radial-gradient(45% 35% at 50% 100%, rgba(122,140,46,.95), rgba(122,140,46,0) 75%),
+        radial-gradient(30% 45% at 82% 30%, rgba(255,244,222,.9), rgba(255,244,222,0) 70%),
+        radial-gradient(22% 40% at 24% 52%, rgba(214,206,194,.85), rgba(214,206,194,0) 70%),
+        linear-gradient(180deg, #8c7458 0%, #c9b392 50%, #6e7a2a 100%); }
+    .media::after { content: ""; position: absolute; inset: 0; background: linear-gradient(to top, rgba(0,0,0,.35), rgba(0,0,0,0) 45%); }
+    .cap { position: absolute; left: 0; right: 0; bottom: 60px; z-index: 1; text-align: center; color: #fff; }
+    .kick { font: 500 11px/15.4px var(--taste-sans); color: rgba(255,255,255,.6); }
+    .line { font: 400 16px/20.8px var(--taste-sans); }
+    .kick, .line { opacity: 0; filter: blur(3px); }
+    .in .kick, .in .line { opacity: 1; filter: blur(0); transition: opacity 400ms cubic-bezier(0.19, 1, 0.22, 1), filter 400ms cubic-bezier(0.19, 1, 0.22, 1); }
+    .in .line { transition-delay: 200ms; }
+    .pause { position: absolute; right: 36px; top: 34px; z-index: 2; font: 12px/16px var(--taste-sans); background: none; border: 0; color: rgba(255,255,255,.8); cursor: pointer; }
+    .pause:focus-visible { outline: 2px solid #fff; outline-offset: 2px; border-radius: 4px; }
+    @media (prefers-reduced-motion: reduce) { .kick, .line { opacity: 1 !important; filter: none !important; transition: none !important; } }
+  </style>
+  <div class="media" role="img" aria-label="A sunlit room with a green rug and a pale chair, warm afternoon light"></div>
+  <div class="cap"><div class="kick">On its own</div><div class="line">Walk to the sofa</div></div>
+  <button class="pause" type="button">Pause</button>
+</template>
+<script>
+  taste.setup('caption', (root) => {
+    const cap = root.querySelector('.cap'), line = root.querySelector('.line'), kick = root.querySelector('.kick'), btn = root.querySelector('.pause')
+    const clips = [['On its own', 'Walk to the sofa'], ['Guided', 'Sort the laundry'], ['On its own', 'Fetch the post'], ['On its own', 'Wipe the counter']]
+    if (neo.reduce()) { btn.hidden = true; cap.classList.add('in'); return }
+    let i = 0, paused = false
+    const show = () => { cap.classList.remove('in'); [kick.textContent, line.textContent] = clips[i]; void cap.offsetWidth; requestAnimationFrame(() => cap.classList.add('in')) } // the source snaps out (0ms) and resolves in
+    show()
+    const id = setInterval(() => { if (paused) return; i = (i + 1) % clips.length; show() }, 2600)
+    btn.addEventListener('click', () => { paused = !paused; btn.textContent = paused ? 'Play' : 'Pause' })
+    return () => clearInterval(id)
+  })
+</script>
+
+<!-- ============ APPLICATION ============ -->
+<template id="application" data-name="Application · companion chat thread" data-w="560" data-h="640">
+  <style>
+    :host { display: block; height: 100%; background: var(--taste-ground); font-family: var(--taste-sans); color: var(--taste-ink); }
+    .win { position: absolute; inset: 0; display: grid; grid-template-rows: 55px 1fr auto; }
+    header { display: flex; align-items: center; justify-content: space-between; padding: 0 24px; box-shadow: 0 1px 0 rgba(79,71,73,.05); }
+    .brand { font: 700 16px/20.8px var(--taste-sans); } .brand span { color: var(--taste-ink-soft); }
+    .state { display: flex; align-items: center; gap: 8px; padding: 6px 12px; border: 1px solid var(--taste-line); border-radius: 9999px; font: 400 12px/16.8px var(--taste-sans); }
+    .state i { width: 6px; height: 6px; border-radius: 50%; background: var(--taste-ink); }
+    .thread { padding: 28px 24px 8px; display: flex; flex-direction: column; gap: 16px; overflow: hidden; }
+    .day { align-self: center; font: 700 11px/15.4px var(--taste-sans); letter-spacing: .2em; text-transform: uppercase; color: var(--taste-accent); }
+    .me { align-self: flex-end; max-width: 72%; padding: 14px 20px; border-radius: 24px; background: var(--taste-ink); color: #fff; font: 400 16px/22px var(--taste-sans); }
+    .it { align-self: flex-start; max-width: 86%; padding: 20px 24px; border-radius: 24px; background: var(--taste-tint); }
+    .it b { display: block; font: 700 14px/18.2px var(--taste-sans); margin-bottom: 4px; }
+    .it .t { font: 400 16px/24px var(--taste-sans); }
+    .it .meta { margin-top: 8px; font: 400 14px/18.2px var(--taste-sans); color: var(--taste-ink-soft); }
+    .t span { display: inline; }
+    .composer { display: flex; gap: 8px; padding: 16px 24px 24px; }
+    .field { flex: 1; padding: 15px 23px; border: 1px solid var(--taste-line); border-radius: 9999px; background: none; font: 400 16px/20.8px var(--taste-sans); color: var(--taste-ink); transition: border-color .25s var(--taste-ease); }
+    .field::placeholder { color: var(--taste-ink-soft); }
+    .field:hover { border-color: rgba(0,0,0,.12); }
+    .field:focus-visible { outline: none; border-color: var(--taste-ink); }
+    .send { padding: 16px 24px; border: 0; border-radius: 9999px; background: var(--taste-ink); color: #fff; font: 400 16px/20.8px var(--taste-sans); cursor: pointer; transition: background-color .25s var(--taste-ease); }
+    .send:hover { background: #000; }
+    .send:focus-visible { outline: 2px solid var(--taste-ink); outline-offset: 2px; }
+    @media (prefers-reduced-motion: reduce) { .field, .send { transition: none; } }
+  </style>
+  <div class="win">
+    <header><span class="brand">ORA <span>Kitchen</span></span><span class="state"><i></i>Listening</span></header>
+    <div class="thread">
+      <span class="day">This morning</span>
+      <div class="me">Can you start the dishwasher after lunch?</div>
+      <div class="it"><b>Ora</b><div class="t">Done. It is set for 13:30, on the eco cycle. I will open the door when it finishes so the glasses dry.</div></div>
+      <div class="me">And remind me about the plants.</div>
+      <div class="it"><b>Ora</b><div class="t live" aria-live="polite"></div><div class="meta">Tomorrow, 9:00 · repeats weekly</div></div>
+    </div>
+    <form class="composer" onsubmit="return false"><input class="field" placeholder="Ask Ora" aria-label="Message"><button class="send" type="submit">Send</button></form>
+  </div>
+</template>
+<script>
+  taste.setup('application', (root) => {
+    // the reply resolves glyph by glyph, the source's text change applied to a chat: 15ms per glyph, 750ms spring, 2px blur
+    const el = root.querySelector('.live')
+    const text = 'I will remind you at nine tomorrow. The ferns by the window are the thirsty ones.'
+    const ease = getComputedStyle(el).getPropertyValue('--taste-spring').trim()
+    const run = () => {
+      el.textContent = ''
+      let n = 0
+      text.split(' ').forEach((w, wi) => {
+        if (wi) el.append(' ')
+        const word = document.createElement('span'); word.style.display = 'inline-block'
+        for (const ch of w) {
+          const s = document.createElement('span'); s.textContent = ch; s.style.display = 'inline-block'; word.append(s)
+          s.animate([{ opacity: 0, filter: 'blur(2px)' }, { opacity: 1, filter: 'blur(0px)' }], { duration: 750, delay: n++ * 15, easing: ease, fill: 'backwards' })
+        }
+        el.append(word)
+      })
+    }
+    if (neo.reduce()) { el.textContent = text; return }
+    run()
+    const id = setInterval(run, 5000)
+    return () => clearInterval(id)
+  })
+</script>
+</body>
+</html>

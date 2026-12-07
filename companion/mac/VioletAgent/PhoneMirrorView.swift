@@ -148,7 +148,7 @@ struct PhoneMirrorView: View {
                     .foregroundStyle(VioletPalette.muted)
             }
         }
-        .environment(\.colorScheme, .dark)
+        .environment(\.colorScheme, .light)
         .task(id: "\(targetApp?.name ?? "_screen_")-\(model.online)") {
             await runLoop()
         }

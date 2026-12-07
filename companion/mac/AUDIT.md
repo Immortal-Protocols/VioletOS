@@ -90,3 +90,13 @@ Screens are in [screenshots](screenshots), drawn with `--preview` and `--snapsho
 Not yet verified with a phone: the hub, the agent view and pairing were drawn with the preview data and the real first run (on an unsigned build, so the Keychain failure). A signed build paired to a handset or the emulator should be walked through before this merges.
 
 Next, in order: an `approval` event from the voice server (publish, remove an app, deploy a backend) answered from the card; a stop for typed turns; missions and points from the repository's issues rather than the website's list; Claude Code as a builder next to Codex (the same `install_app` tool, through its MCP); the apps shelf redrawn as a list of what you built, with where each came from.
+
+## Second round: the agent alone
+
+The owner's verdict on the first round: cluttered, confusing, and the look should not be the website's. The brief now: Apple and Teenage Engineering's child, liquid interaction, content kept very simple, and the agent first, feeling like ChatGPT's latest app on Apple's platforms.
+
+- **Taste, measured properly.** extract-taste ran on each reference and left a canvas with its values, rules and pieces in `taste/`: apple (`#1d1d1f` on white and `#f5f5f7`, 28 px cards, springs with 0.78–1 damping), neo (black at 72 % on `#f7f7f7`, pills everywhere, one orange `#ff5c00`, text resolving out of a 2 px blur on an overdamped spring), truffle (one weight, one dark key at 80 % black, hover fills fading in over 250 ms, press to 0.98), gentle.systems (aluminium `#f6f6f6`, 26 px pills, steps as pills, motion of a few pixels).
+- **ChatGPT, read with REA** (`taste/chatgpt-study.md`): critically damped springs at about 300 ms almost everywhere, enter on `cubic-bezier(.19,1,.22,1)`, a composer of radius 28 with round 32–36 px keys, your message a 16 px-radius bubble at 5 % ink, theirs plain text in a 42–48 rem column, a dot pulsing to 1.25 over 1.25 s and a 2 s shimmer while waiting, the composer at 42 % of the height on the empty screen.
+- **Built:** the agent alone (AgentWindow, AgentView, Style), home with the composer gliding down on the first message, words lifting and resolving, step pills, approvals, queued follow-ups, the send key turning into stop, Liquid Glass, a status pill and a pairing sheet. The hub, missions, onboarding and agents pages of the first round are removed from the window (in git history at 055f7f1e); apps, Shield, settings and Locomo keep their code but are not shown.
+
+Still mocked: approvals, a stop for typed turns. Not yet seen on a phone: everything above was drawn with preview data or on an unsigned build.

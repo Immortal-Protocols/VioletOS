@@ -51,7 +51,7 @@ struct PhoneAppsView: View {
                 }
             }
         }
-        .environment(\.colorScheme, .dark)
+        .environment(\.colorScheme, .light)
         .onAppear {
             if model.online && model.phoneApps.isEmpty {
                 model.refreshPhoneApps()

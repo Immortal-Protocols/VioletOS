@@ -1,25 +1,25 @@
 import SwiftUI
 
 /// Swiss Editorial Light color palette matching `apps/open/home/src/ui.rs`.
-/// The apps shelf's palette, mapped onto Violet's values (VioletTheme.swift): dark ground, three inks, one red.
+/// The apps shelf's palette, in the app's values (Style.swift).
 enum VioletPalette {
     static let bgAlabaster = Violet.ground
-    static let cardWhite = Violet.fill
-    static let cardBorder = Violet.line
-    static let divider = Violet.line
-    static let heroDark = Violet.fill2
-    static let ink = Violet.ink
-    static let inkBody = Violet.inkSoft
-    static let muted = Violet.inkSoft
-    static let dim = Violet.inkFaint
-    static let openBg = Violet.fill2
-    static let cobalt = Violet.ink
-    static let good = Violet.inkSoft
-    static let emeraldDot = Violet.ink
-    static let amber = Color(hex: 0xc9a25a)
-    static let danger = Violet.accent
-    static let vermilion = Violet.accent
-    static let voiceBlue = Violet.ink
+    static let cardWhite = Color.white
+    static let cardBorder = Color(white: 0.9)
+    static let divider = Color(white: 0.9)
+    static let heroDark = Color(white: 0.15)
+    static let ink = Color(white: 0.12)
+    static let inkBody = Color(white: 0.3)
+    static let muted = Color(white: 0.45)
+    static let dim = Color(white: 0.66)
+    static let openBg = Color(white: 0.93)
+    static let cobalt = Color(white: 0.12)
+    static let good = Color(white: 0.3)
+    static let emeraldDot = Violet.live
+    static let amber = Violet.live
+    static let danger = Color(red: 0.78, green: 0.22, blue: 0.2)
+    static let vermilion = Violet.live
+    static let voiceBlue = Color(white: 0.12)
 }
 
 /// Squircle icon view matching VioletOS Home's Swiss vector artwork and Person-App portraits.
@@ -275,13 +275,13 @@ struct VioletAppIconView: View {
     }
 }
 
-/// The shelf's keys, drawn as Violet keys: ink reversed for the plain action, a quiet pill for the rest.
+/// The shelf's keys, as pills: dark for the plain action.
 struct VioletEditorialButtonStyle: ButtonStyle {
     enum Variant { case secondary, primary }
     var variant: Variant = .secondary
     var compact: Bool = false
 
     func makeBody(configuration: Configuration) -> some View {
-        VioletKey(kind: variant == .primary ? .ink : .quiet, small: compact).makeBody(configuration: configuration)
+        Pill(kind: variant == .primary ? .dark : .plain, height: compact ? 24 : 28).makeBody(configuration: configuration)
     }
 }

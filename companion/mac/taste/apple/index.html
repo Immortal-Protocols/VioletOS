@@ -1,0 +1,688 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Taste · apple.com/iphone</title>
+<!-- SF Pro is licensed for Apple platforms only: the canvas uses Inter (optical sizes 14–32) in its place. -->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:opsz,wght@14..32,400;14..32,600&display=swap">
+<style>
+  :root { --canvas: #e9e9ec; --canvas-ink: #6e6e73; }
+  :root {
+    --taste-ground: #ffffff;
+    --taste-panel: #f5f5f7;
+    --taste-dark: #000000;
+    --taste-ink: #1d1d1f;
+    --taste-ink-soft: #6e6e73;
+    --taste-fill: #e8e8ed;
+    --taste-accent: #0071e3;
+    --taste-link: #0066cc;
+    --taste-sans: "Inter", -apple-system, system-ui, sans-serif;
+    --taste-radius: 28px;
+    --taste-ease: cubic-bezier(0, 0, 0.5, 1);
+    --taste-ease-glide: cubic-bezier(0.42, 0, 0.58, 1);
+  }
+</style>
+<script src="canvas.js"></script>
+</head>
+<body>
+<!--
+TASTE · apple.com/iphone
+Source:   https://www.apple.com/iphone/ · captured 7 Dec 2026, 1440×900 desktop and 390×844 phone, headless Chrome
+Feels:    quiet white and pale-grey bands, big tight semibold type, one blue for actions; motion slow, eased and physical
+Rules:    - Ink #1d1d1f, soft #6e6e73, footnotes black at 56%, on #fff; bands and cards #f5f5f7; one dark card #000 with ink #f5f5f7
+          - Display 600 set tight: 80/84 −0.015em, 56/60 −0.005em, 48/52 −0.003em; 28/32 opens to +0.007em; body 17/25 400 −0.022em
+          - Cards radius 28, no border, no shadow; pills 44 high, radius 980, #0071e3 (hover #0076df); round keys 36 on #e8e8ed
+          - Content 87.5% of the width, set left; sections 144 apart, card gap 20; card rows bleed off the right edge
+          - Hover: colour only, or scale 1.016 in 0.3s cubic-bezier(0,0,.5,1); buttons change instantly; keys 0.1s linear
+          - Slides glide 1s ease-in-out every 6.15s; reveals rise 30px in 0.64s, 0.13s apart; controls spring, damping 0.8–1
+Swaps:    SF Pro Display (20px and up) and SF Pro Text → Inter, opsz 14–32: SF Pro is licensed for Apple platforms only.
+          The native Mac app uses the system font (which is SF Pro) with these sizes, weights and tracking.
+Avoid:    borders or shadows on cards, a third weight, colour outside blue actions and product finishes, overshoot above 2%,
+          snappy ease-out on slides, motion faster than 0.1s
+Motion (measured on the page, Chrome DevTools protocol, sampled per frame):
+          - Gallery: auto-advances every 6.15s (progress fill, linear); slide = 1280px in ≈1.0s, cubic-bezier(.42,0,.58,1)
+          - Dot nav: current dot 8→48px wide; on slide change the next dot widens over ≈1.0s ease-in-out
+          - Controls intro: one pill splits into dot pill + 56px pause key; split is a critically damped spring (ω≈10/s, ≈0.5s);
+            dot 8→48px is a spring with ≈2% overshoot (response ≈0.41s, damping ≈0.78)
+          - Paddle press: card row scrolls one card (392px) in ≈0.5s ease-in-out; scroll-snap x mandatory
+          - Scroll reveal: opacity 0→1 in ≈0.84s and translateY 30→0 in ≈0.64s, ease-in-out; ≈0.13s between items
+          - Hover: nav links rgba(0,0,0,.8)→#000 in 0.32s cubic-bezier(.4,0,.6,1); cards and tile pictures scale 1.0161 in
+            0.3s cubic-bezier(0,0,.5,1); paddles and keys 0.1s linear; pill buttons no transition
+          - Accordion: rows swap height in 0.4s ease-in-out; picture crossfade 0.4s ease-in-out
+          - Nav flyout: items fade in and drop 4px in 0.32s, delays 80ms + 20ms per item; curtain rgba(232,232,237,.4) blur(20px)
+            fades in 0.32s cubic-bezier(.4,0,.6,1) after 80ms
+Glass:    nav bar (scrim mode) rgba(250,250,252,.8) + saturate(180%) blur(20px); dot nav scrim saturate(180%) blur(20px);
+          frosted control pill #e8e8ed with blur(14px); flyout curtain rgba(232,232,237,.4) blur(20px)
+Scale:    every piece 1:1 with the source; the Signature card is 860 wide instead of 1260, all its type and radii at real size
+source.png is the reference: not committed, remove it before sharing
+-->
+
+<template id="source" data-name="Source · apple.com/iphone, first desktop screen" data-w="720">
+  <style>
+    :host { display: block; background: var(--taste-panel); font: 400 12px/16px var(--taste-sans); color: var(--taste-ink-soft); }
+    figure { margin: 0; padding: 20px; }
+    img { display: block; width: 100%; height: auto; border-radius: 6px; outline: 1px solid rgba(0,0,0,.08); }
+    figcaption { margin-top: 10px; letter-spacing: -0.01em; }
+  </style>
+  <figure>
+    <img src="source.png" alt="The first desktop screen of apple.com/iphone as captured">
+    <figcaption>apple.com/iphone · first desktop screen, 1440×900, captured 7 Dec 2026 · reference only, not committed</figcaption>
+  </figure>
+</template>
+
+<template id="palette" data-name="Palette · white, pale-grey bands, one black card" data-w="680">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font: 400 12px/16px var(--taste-sans); letter-spacing: -0.01em; }
+    .wrap { padding: 28px; }
+    .strip { position: relative; display: flex; height: 120px; border-radius: 18px; overflow: hidden; }
+    .strip::after { content: ""; position: absolute; inset: 0; border-radius: 18px; box-shadow: inset 0 0 0 1px rgba(0,0,0,.1); pointer-events: none; }
+    .strip div { height: 100%; }
+    h3 { font: 600 14px/18px var(--taste-sans); letter-spacing: -0.016em; margin: 22px 0 10px; color: var(--taste-ink); }
+    .keys { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px 14px; }
+    .keys i { display: block; width: 100%; height: 34px; border-radius: 10px; margin-bottom: 8px; box-shadow: inset 0 0 0 1px rgba(0,0,0,.08); }
+    .hex { font-weight: 600; color: var(--taste-ink); font-variant-numeric: tabular-nums; }
+    .role { color: var(--taste-ink-soft); }
+    .ink i { display: grid; place-items: center; background: #fff; font: 600 17px/1 var(--taste-sans); letter-spacing: -0.022em; }
+  </style>
+  <div class="wrap">
+    <div class="strip" aria-label="Colour shares of the page">
+      <div style="flex:46;background:#ffffff"></div><div style="flex:34;background:#f5f5f7"></div><div style="flex:4;background:#fafafc"></div><div style="flex:5;background:#000000"></div><div style="flex:4;background:#1d1d1f"></div><div style="flex:1.6;background:#e8e8ed"></div><div style="flex:1;background:#6e6e73"></div><div style="flex:1.6;background:#0071e3"></div><div style="flex:.8;background:#0066cc"></div><div style="flex:.4;background:#2997ff"></div><div style="flex:.4;background:#b64400"></div><div style="flex:.3;background:#af1e2d"></div>
+    </div>
+    <h3>Grounds and fills</h3>
+    <div class="keys">
+      <div><i style="background:#ffffff"></i><span class="hex">#ffffff</span><div class="role">ground · page, ≈46%</div></div>
+      <div><i style="background:#f5f5f7"></i><span class="hex">#f5f5f7</span><div class="role">panel · alt bands, cards, footer, ≈34%</div></div>
+      <div><i style="background:#fafafc"></i><span class="hex">#fafafc</span><div class="role">panel 2 · index band, opened nav</div></div>
+      <div><i style="background:#000000"></i><span class="hex">#000000</span><div class="role">dark card · second gallery card</div></div>
+      <div><i style="background:#e8e8ed"></i><span class="hex">#e8e8ed</span><div class="role">fill · control pill, round keys (hover #ececf0, press #dfdfe4)</div></div>
+      <div><i style="background:rgba(210,210,215,.64)"></i><span class="hex">#d2d2d7 · 64%</span><div class="role">paddles (hover #dfdfe3 · 70%), hairlines #d2d2d7</div></div>
+      <div><i style="background:#0071e3"></i><span class="hex">#0071e3</span><div class="role">accent · filled pill (hover #0076df, press #006edb)</div></div>
+      <div><i style="background:#0066cc"></i><span class="hex">#0066cc</span><div class="role">links, outline pills · on dark #2997ff</div></div>
+    </div>
+    <h3>Ink levels</h3>
+    <div class="keys ink">
+      <div><i style="color:#1d1d1f">Aa</i><span class="hex">#1d1d1f</span><div class="role">ink · headlines, body</div></div>
+      <div><i style="color:rgba(0,0,0,.8)">Aa</i><span class="hex">#000 · 80%</span><div class="role">nav links, product strip labels</div></div>
+      <div><i style="color:rgba(0,0,0,.56)">Aa</i><span class="hex">#000 · 56%</span><div class="role">footnotes, most characters on the page</div></div>
+      <div><i style="color:#6e6e73">Aa</i><span class="hex">#6e6e73</span><div class="role">soft · list titles, menu headers</div></div>
+      <div><i style="color:#86868b">Aa</i><span class="hex">#86868b</span><div class="role">tertiary · accordion chevrons</div></div>
+      <div><i style="background:#000;color:#f5f5f7">Aa</i><span class="hex">#f5f5f7 on #000</span><div class="role">ink on the dark card</div></div>
+      <div><i style="color:#b64400">Aa</i><span class="hex">#b64400</span><div class="role">“New” badges only</div></div>
+      <div><i style="color:#af1e2d">Aa</i><span class="hex">#af1e2d</span><div class="role">one emphasised word in a red band</div></div>
+    </div>
+  </div>
+</template>
+
+<template id="fonts" data-name="Fonts · SF Pro Display and Text, swapped for Inter" data-w="600">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font-family: var(--taste-sans); font-optical-sizing: auto; }
+    .card { padding: 28px; display: grid; grid-template-columns: auto 1fr; gap: 6px 28px; align-items: end; }
+    .aa { font-size: 132px; line-height: .8; letter-spacing: -0.015em; font-weight: 600; }
+    .set { font-size: 17px; line-height: 25px; letter-spacing: -0.022em; color: var(--taste-ink-soft); word-break: break-all; }
+    .weights { grid-column: 1 / -1; margin-top: 24px; border-top: 1px solid #d2d2d7; }
+    .weights div { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; padding: 12px 0; border-bottom: 1px solid #d2d2d7; }
+    .weights span { font: 400 12px/16px var(--taste-sans); letter-spacing: -0.01em; color: var(--taste-ink-soft); text-align: right; }
+    .name { grid-column: 1 / -1; margin-top: 14px; font-size: 12px; line-height: 16px; letter-spacing: -0.01em; color: var(--taste-ink-soft); }
+    .name b { color: var(--taste-ink); font-weight: 600; }
+  </style>
+  <div class="card">
+    <div class="aa">Aa</div>
+    <div class="set">ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 0123456789 $ / ›</div>
+    <div class="weights">
+      <div style="font-weight:600;font-size:28px;line-height:32px;letter-spacing:0.007em">Ready when you are. <span>600 · every headline, labels, badges</span></div>
+      <div style="font-weight:400;font-size:28px;line-height:32px;letter-spacing:0.007em">Ready when you are. <span>400 · body, links, buttons, subtitles</span></div>
+      <div style="font-weight:400;font-style:italic;font-size:17px;line-height:25px;letter-spacing:-0.022em">Footnote lead-ins only. <span>400 italic · footnotes</span></div>
+    </div>
+    <div class="name"><b>SF Pro Display</b> from 20px up, <b>SF Pro Text</b> below (Apple’s licence) → <b>Inter</b> with optical sizes 14–32 on this canvas. The native Mac app keeps the system font.</div>
+  </div>
+</template>
+
+<template id="type-scale" data-name="Type scale · page title to badge" data-w="720">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font-family: var(--taste-sans); font-optical-sizing: auto; }
+    .row { display: grid; grid-template-columns: 1fr 210px; align-items: baseline; gap: 20px; padding: 12px 28px; border-top: 1px solid #e8e8ed; }
+    .row:first-child { border-top: 0; padding-top: 28px; }
+    .row:last-child { padding-bottom: 28px; }
+    .label { font: 400 12px/16px var(--taste-sans); letter-spacing: -0.01em; color: var(--taste-ink-soft); font-variant-numeric: tabular-nums; }
+    .t { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  </style>
+  <div class="row"><span class="t" style="font: 600 80px/84px var(--taste-sans); letter-spacing: -0.015em">Phones</span><span class="label">page title · 600 · 80/84 · −0.015em</span></div>
+  <div class="row"><span class="t" style="font: 600 56px/60px var(--taste-sans); letter-spacing: -0.005em">Fold it away.</span><span class="label">card title · 600 · 56/60 · −0.005em</span></div>
+  <div class="row"><span class="t" style="font: 600 48px/52px var(--taste-sans); letter-spacing: -0.003em">Meet the family.</span><span class="label">section title · 600 · 48/52 · −0.003em</span></div>
+  <div class="row"><span class="t" style="font: 400 28px/32px var(--taste-sans); letter-spacing: 0.007em">Light on its feet.</span><span class="label">card subtitle · 400 · 28/32 · +0.007em</span></div>
+  <div class="row"><span class="t" style="font: 600 28px/32px var(--taste-sans); letter-spacing: 0.007em">Lumen Mini</span><span class="label">tile and row title · 600 · 28/32 · +0.007em</span></div>
+  <div class="row"><span class="t" style="font: 600 24px/28px var(--taste-sans); letter-spacing: 0.009em">Browse every model</span><span class="label">menu item · 600 · 24/28 · +0.009em</span></div>
+  <div class="row"><span style="font: 400 17px/25px var(--taste-sans); letter-spacing: -0.022em">Start a call on one screen and finish it on the other, without missing a word.</span><span class="label">body · 400 · 17/25 · −0.022em</span></div>
+  <div class="row"><span style="font: 600 17px/21px var(--taste-sans); letter-spacing: -0.022em">The thinnest one we have made.</span><span class="label">positioning, eyebrow · 600 · 17/21 · −0.022em</span></div>
+  <div class="row"><span style="font: 600 14px/18px var(--taste-sans); letter-spacing: -0.016em; color: rgba(0,0,0,.8)">Lumen Fold</span><span class="label">strip label · 600 · 14/18 · −0.016em</span></div>
+  <div class="row"><span style="font: 400 14px/18px var(--taste-sans); letter-spacing: -0.016em">From $899 or $37.45/mo. for 24 mo.</span><span class="label">price, ribbon · 400 · 14/18 · −0.016em</span></div>
+  <div class="row"><span style="font: 400 12px/16px var(--taste-sans); letter-spacing: -0.01em; color: rgba(0,0,0,.56)">Monthly amounts shown assume a 24‑month plan and approved credit.</span><span class="label">footnote, nav · 400 · 12/16 · −0.01em</span></div>
+  <div class="row"><span style="font: 600 10px/12px var(--taste-sans); letter-spacing: -0.008em; color: #b64400">New</span><span class="label">badge · 600 · 10/12 · −0.008em</span></div>
+</template>
+
+<template id="signature" data-name="Signature · hero gallery, light card glides to the dark one" data-w="960">
+  <style>
+    :host { display: block; background: var(--taste-ground); font-family: var(--taste-sans); font-optical-sizing: auto; overflow: hidden; }
+    .viewport { overflow: hidden; padding: 40px 0 0; }
+    .track { display: flex; gap: 20px; padding-left: 50px; will-change: transform; }
+    .card { position: relative; flex: 0 0 820px; height: 520px; border-radius: var(--taste-radius); overflow: hidden; }
+    .light { background: var(--taste-panel); color: var(--taste-ink); }
+    .dark { background: var(--taste-dark); color: #f5f5f7; }
+    .head { position: relative; z-index: 2; display: flex; justify-content: space-between; align-items: flex-start; padding: 48px 48px 0; }
+    h2 { margin: 0; font: 600 56px/60px var(--taste-sans); letter-spacing: -0.005em; }
+    .sub { margin: 6px 0 0; font: 400 28px/32px var(--taste-sans); letter-spacing: 0.007em; }
+    .ctas { display: flex; gap: 16px; margin-top: 8px; }
+    .btn { display: inline-flex; align-items: center; height: 44px; box-sizing: border-box; padding: 0 21px; border-radius: 980px; border: 1px solid transparent;
+           font: 400 17px/20px var(--taste-sans); letter-spacing: -0.022em; text-decoration: none; cursor: pointer; }
+    .fill { background: var(--taste-accent); color: #fff; }
+    .fill:hover { background: #0076df; } .fill:active { background: #006edb; }
+    .line { color: var(--taste-link); border-color: var(--taste-link); }
+    .line:hover { background: #0076df; border-color: #0076df; color: #fff; } .line:active { background: #006edb; color: #fff; }
+    .dark .line { color: #2997ff; border-color: #2997ff; }
+    .dark .line:hover { background: #0076df; border-color: #0076df; color: #fff; }
+    .btn:focus-visible, .key:focus-visible { outline: 2px solid var(--taste-accent); outline-offset: 3px; }
+
+    /* drawn foldable, open, rising from the bottom edge */
+    .fold { position: absolute; left: 50%; bottom: -78px; width: 560px; height: 350px; transform: translateX(-50%); box-sizing: border-box; padding: 9px; border-radius: 40px;
+            background: linear-gradient(180deg, #fbfbfc 0%, #d4d4d9 18%, #f3f3f5 50%, #c3c3c9 82%, #ececef 100%);
+            box-shadow: 0 40px 70px -30px rgba(0,0,0,.45), inset 0 0 0 1px rgba(0,0,0,.16), inset 0 2px 1px rgba(255,255,255,.9); }
+    .fold::before { content: ""; position: absolute; left: 50%; top: -3px; width: 70px; height: 4px; border-radius: 3px; transform: translateX(-50%); background: linear-gradient(#cfcfd4, #a9a9b0); }
+    .screen { position: relative; height: 100%; border-radius: 32px; overflow: hidden;
+              background: radial-gradient(120% 60% at 30% 110%, #7a5b43 0%, rgba(122,91,67,0) 60%), radial-gradient(90% 50% at 85% 100%, #9b7a5c 0%, rgba(155,122,92,0) 70%),
+                          linear-gradient(180deg, #8fb0cf 0%, #b9c6cf 40%, #d1c2ad 62%, #b08c6b 100%); }
+    .screen::after { content: ""; position: absolute; top: 0; bottom: 0; left: 50%; width: 18px; transform: translateX(-50%);
+                     background: linear-gradient(90deg, rgba(0,0,0,0), rgba(0,0,0,.12) 40%, rgba(255,255,255,.22) 52%, rgba(0,0,0,.10) 64%, rgba(0,0,0,0)); }
+    .glare { position: absolute; inset: 0; background: linear-gradient(115deg, rgba(255,255,255,.32) 0%, rgba(255,255,255,0) 34%); pointer-events: none; z-index: 3; }
+    .time { position: absolute; top: 10px; right: 22px; font: 600 10px/12px var(--taste-sans); color: #fff; }
+    .photo { position: absolute; left: 26px; top: 30px; width: 170px; height: 220px; border-radius: 18px;
+             background: radial-gradient(40% 32% at 52% 40%, #f3c9b2 0%, #d99a86 60%, rgba(217,154,134,0) 100%), linear-gradient(160deg, #3d4b63 0%, #6c5a78 45%, #d98ca0 100%);
+             box-shadow: 0 8px 20px rgba(0,0,0,.18); }
+    .photo::after { content: "This day"; position: absolute; left: 12px; bottom: 12px; font: 600 11px/13px var(--taste-sans); color: #fff; }
+    .w { position: absolute; top: 30px; width: 96px; height: 96px; border-radius: 20px; box-shadow: 0 6px 16px rgba(0,0,0,.16); }
+    .weather { left: 292px; background: linear-gradient(180deg, #2f6fd1, #6aa6ea); color: #fff; font: 400 26px/28px var(--taste-sans); padding: 10px 12px; box-sizing: border-box; }
+    .weather small { display: block; font: 600 10px/12px var(--taste-sans); }
+    .map { left: 398px; background: radial-gradient(circle at 60% 45%, #fff 0 9px, #34c759 10px 14px, rgba(0,0,0,0) 15px), linear-gradient(135deg, #e6ecd5 0%, #cfe0c0 45%, #f2e9d2 46%, #e3e8dc 100%); }
+    .apps { position: absolute; left: 292px; top: 142px; display: grid; grid-template-columns: repeat(5, 34px); gap: 14px 14px; }
+    .apps i { width: 34px; height: 34px; border-radius: 9px; box-shadow: 0 3px 8px rgba(0,0,0,.14); }
+
+    /* drawn pro phone, lying on its face, lit from above */
+    .halo { position: absolute; left: 50%; top: 250px; width: 700px; height: 320px; transform: translateX(-50%); background: radial-gradient(50% 50% at 50% 50%, rgba(255,226,236,.16), rgba(0,0,0,0) 70%); }
+    .pro { position: absolute; left: 50%; top: 286px; width: 520px; height: 150px; transform: translateX(-50%); border-radius: 36px;
+           background: linear-gradient(180deg, #6a2533 0%, #4a1622 38%, #2e0b14 100%);
+           box-shadow: 0 0 0 2px #7a3442, 0 0 0 3px #2a0a11, inset 0 2px 0 rgba(255,214,224,.35), inset 0 -4px 8px rgba(0,0,0,.6), 0 50px 80px -20px rgba(150,40,70,.4); }
+    .pro::after { content: ""; position: absolute; left: 230px; top: -5px; width: 60px; height: 4px; border-radius: 2px; background: #5b1e2a; }
+    .plate { position: absolute; left: 18px; top: 14px; width: 154px; height: 122px; border-radius: 30px; background: linear-gradient(160deg, #7a2b3a, #4a1520); box-shadow: inset 0 1px 0 rgba(255,214,224,.4), 0 2px 6px rgba(0,0,0,.5); }
+    .lens { position: absolute; width: 50px; height: 50px; border-radius: 50%;
+            background: radial-gradient(circle at 42% 38%, #6d86b8 0 6%, #101420 22%, #1b2030 46%, #75767f 50%, #2b2c33 60%, #0c0c0f 100%);
+            box-shadow: 0 0 0 3px #5e2330, 0 2px 4px rgba(0,0,0,.6); }
+    .flash { position: absolute; width: 12px; height: 12px; border-radius: 50%; left: 120px; top: 22px; background: radial-gradient(#fff6e5, #c9b79e); }
+
+    /* timed dot nav and pause key, below the gallery */
+    .controls { display: flex; justify-content: center; gap: 16px; padding: 24px 0 32px; }
+    .dots { display: flex; align-items: center; height: 56px; padding: 0 16px; border-radius: 28px; background: var(--taste-fill); }
+    .dot { position: relative; width: 8px; height: 8px; margin: 0 8px; border-radius: 10px; background: rgba(0,0,0,.42); overflow: hidden; transition: background-color .25s linear; }
+    .dot.on { width: 48px; }
+    .dot .p { position: absolute; left: -15%; top: 0; height: 8px; width: 0; border-radius: 10px; background: #29292a; }
+    .key { width: 56px; height: 56px; border: 0; border-radius: 28px; background: var(--taste-fill); display: grid; place-items: center; cursor: pointer; transition: background-color .1s linear; }
+    .key:hover { background: rgba(223,223,227,.98); } .key:active { background: #dfdfe4; }
+    .key svg { width: 28px; height: 28px; }
+    @media (prefers-reduced-motion: reduce) { .track, .dot, .key { transition: none; } }
+  </style>
+  <div class="viewport">
+    <div class="track">
+      <div class="card light">
+        <div class="head">
+          <div><h2>Lumen Fold</h2><p class="sub">Opens wide. Folds small.</p></div>
+          <div class="ctas"><a class="btn line" href="#" onclick="return false">Buy</a><a class="btn fill" href="#" onclick="return false">Learn more</a></div>
+        </div>
+        <div class="fold" role="img" aria-label="An open foldable phone in silver, its screen showing a photo, a weather tile, a map and app icons">
+          <div class="screen">
+            <span class="time">9:41</span>
+            <div class="photo"></div>
+            <div class="w weather">64°<small>Mesa · Clear</small></div>
+            <div class="w map"></div>
+            <div class="apps">
+              <i style="background:linear-gradient(#5ee07a,#1fb84a)"></i><i style="background:linear-gradient(#fff,#e9e9ee)"></i><i style="background:conic-gradient(#ff9f0a,#ffd60a,#34c759,#0a84ff,#bf5af2,#ff375f,#ff9f0a)"></i><i style="background:linear-gradient(#3a3a3c,#1c1c1e)"></i><i style="background:linear-gradient(#5ac8fa,#0a84ff)"></i>
+              <i style="background:linear-gradient(#ffd60a,#ff9f0a)"></i><i style="background:linear-gradient(#fff,#f2f2f7)"></i><i style="background:linear-gradient(#ff6482,#ff2d55)"></i><i style="background:linear-gradient(#64d2ff,#30b0c7)"></i><i style="background:linear-gradient(#8e8e93,#636366)"></i>
+            </div>
+            <div class="glare"></div>
+          </div>
+        </div>
+      </div>
+      <div class="card dark">
+        <div class="head">
+          <div><h2>Lumen Pro</h2><p class="sub">Further, in titanium.</p></div>
+          <div class="ctas"><a class="btn line" href="#" onclick="return false">Buy</a><a class="btn fill" href="#" onclick="return false">Learn more</a></div>
+        </div>
+        <div class="halo"></div>
+        <div class="pro" role="img" aria-label="A burgundy titanium phone lying face down, three lenses on a raised plate">
+          <div class="plate"><span class="lens" style="left:14px;top:10px"></span><span class="lens" style="left:14px;top:64px"></span><span class="lens" style="left:70px;top:38px"></span><span class="flash"></span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="controls">
+    <div class="dots" role="tablist" aria-label="Gallery"><span class="dot on"><span class="p"></span></span><span class="dot"><span class="p"></span></span></div>
+    <button class="key" type="button" aria-label="Pause gallery">
+      <svg viewBox="0 0 28 28" aria-hidden="true"><rect class="b1" x="8.5" y="7" width="4" height="14" rx="1.5" fill="#1d1d1f"/><rect class="b2" x="15.5" y="7" width="4" height="14" rx="1.5" fill="#1d1d1f"/><path class="play" d="M10 7.5v13a1 1 0 0 0 1.5.86l10.4-6.5a1 1 0 0 0 0-1.72L11.5 6.64A1 1 0 0 0 10 7.5z" fill="#1d1d1f" style="display:none"/></svg>
+    </button>
+  </div>
+</template>
+<script>
+  taste.setup('signature', (root) => {
+    const track = root.querySelector('.track'), dots = [...root.querySelectorAll('.dot')], key = root.querySelector('.key')
+    const fills = dots.map((d) => d.querySelector('.p'))
+    const glide = 'cubic-bezier(0.42, 0, 0.58, 1)', step = 840
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) { fills[0].style.width = '115%'; key.hidden = true; return }
+    let i = 0, paused = false, prog = null, timers = []
+    const run = () => {
+      fills.forEach((f, n) => { if (n !== i) f.style.width = '0' })
+      prog = fills[i].animate([{ width: '15%' }, { width: '115%' }], { duration: 6150, easing: 'linear', fill: 'forwards' })
+      prog.onfinish = () => {
+        const next = (i + 1) % 2
+        track.animate([{ transform: `translateX(${-step * i}px)` }, { transform: `translateX(${-step * next}px)` }], { duration: 1000, easing: glide, fill: 'forwards' })
+        dots[i].animate([{ width: '48px' }, { width: '8px' }], { duration: 1000, easing: 'ease-in-out', fill: 'forwards' })
+        dots[next].animate([{ width: '8px' }, { width: '48px' }], { duration: 1000, easing: 'ease-in-out', fill: 'forwards' })
+        prog.cancel(); fills[i].style.width = '0'
+        i = next
+        timers.push(setTimeout(() => { if (!paused) run(); else prog = null }, 1000))
+      }
+    }
+    run()
+    key.addEventListener('click', () => {
+      paused = !paused
+      key.setAttribute('aria-label', paused ? 'Play gallery' : 'Pause gallery')
+      key.querySelector('.play').style.display = paused ? '' : 'none'
+      key.querySelectorAll('rect').forEach((r) => (r.style.display = paused ? 'none' : ''))
+      if (paused) prog && prog.pause()
+      else if (prog && prog.playState === 'paused') prog.play()
+      else run()
+    })
+    return () => { timers.forEach(clearTimeout); prog && prog.cancel() }
+  })
+</script>
+
+<template id="buttons" data-name="Button · pills on light and dark, every state" data-w="600">
+  <style>
+    :host { display: block; background: var(--taste-ground); font-family: var(--taste-sans); }
+    .band { display: grid; grid-template-columns: 84px repeat(4, auto); justify-content: start; align-items: center; gap: 14px 16px; padding: 24px 28px; }
+    .band.dark { background: var(--taste-dark); }
+    .label { font: 400 12px/16px var(--taste-sans); letter-spacing: -0.01em; color: var(--taste-ink-soft); }
+    .dark .label { color: #86868b; }
+    .btn { display: inline-flex; align-items: center; justify-content: center; height: 44px; min-width: 70px; box-sizing: border-box; padding: 0 21px; border-radius: 980px;
+           border: 1px solid transparent; font: 400 17px/20px var(--taste-sans); letter-spacing: -0.022em; cursor: pointer; white-space: nowrap; }
+    .fill { background: #0071e3; color: #fff; }
+    .fill:hover, .fill.is-hover { background: #0076df; }
+    .fill:active, .fill.is-press { background: #006edb; }
+    .line { background: transparent; color: #0066cc; border-color: #0066cc; }
+    .line:hover, .line.is-hover { background: #0076df; border-color: #0076df; color: #fff; }
+    .line:active, .line.is-press { background: #006edb; border-color: #006edb; color: #fff; }
+    .dark .line { color: #2997ff; border-color: #2997ff; }
+    .dark .line:hover, .dark .line.is-hover { background: #0076df; border-color: #0076df; color: #fff; }
+    .dark .line:active, .dark .line.is-press { background: #006edb; border-color: #006edb; color: #fff; }
+    .neutral { background: transparent; color: #1d1d1f; border-color: #1d1d1f; }
+    .neutral:hover, .neutral.is-hover { background: #272729; border-color: #272729; color: #fff; }
+    .neutral:active, .neutral.is-press { background: #18181a; color: #fff; }
+    .dark .neutral { color: #f5f5f7; border-color: #f5f5f7; }
+    .dark .neutral:hover, .dark .neutral.is-hover { background: #fff; border-color: #fff; color: #000; }
+    .dark .neutral:active, .dark .neutral.is-press { background: #ededf2; color: #000; }
+    .btn:focus-visible, .btn.is-focus { outline: 2px solid #0071e3; outline-offset: 1px; }
+    .link { font: 400 17px/21px var(--taste-sans); letter-spacing: -0.022em; color: #0066cc; text-decoration: none; }
+    .link:hover { text-decoration: underline; } .link:focus-visible { outline: 2px solid #0071e3; outline-offset: 1px; border-radius: 4px; }
+    .dark .link { color: #2997ff; }
+    .link svg { width: 8px; height: 11px; margin-left: 3px; vertical-align: -1px; }
+  </style>
+  <div class="band">
+    <span></span><span class="label">rest</span><span class="label">hover</span><span class="label">press</span><span class="label">focus</span>
+    <span class="label">filled</span><button class="btn fill" type="button">Learn more</button><button class="btn fill is-hover" type="button">Learn more</button><button class="btn fill is-press" type="button">Learn more</button><button class="btn fill is-focus" type="button">Learn more</button>
+    <span class="label">outline</span><button class="btn line" type="button">Buy</button><button class="btn line is-hover" type="button">Buy</button><button class="btn line is-press" type="button">Buy</button><button class="btn line is-focus" type="button">Buy</button>
+    <span class="label">neutral</span><button class="btn neutral" type="button">Details</button><button class="btn neutral is-hover" type="button">Details</button><button class="btn neutral is-press" type="button">Details</button><a class="link" href="#" onclick="return false">Shop<svg viewBox="0 0 8 11" aria-hidden="true"><path d="M1.5 1l4.5 4.5L1.5 10" fill="none" stroke="currentColor" stroke-width="1.4"/></svg></a>
+  </div>
+  <div class="band dark">
+    <span class="label">on #000</span><button class="btn line" type="button">Buy</button><button class="btn line is-hover" type="button">Buy</button><button class="btn fill" type="button">Learn more</button><a class="link" href="#" onclick="return false">Compare<svg viewBox="0 0 8 11" aria-hidden="true"><path d="M1.5 1l4.5 4.5L1.5 10" fill="none" stroke="currentColor" stroke-width="1.4"/></svg></a>
+    <span class="label">neutral</span><button class="btn neutral" type="button">Details</button><button class="btn neutral is-hover" type="button">Details</button><button class="btn neutral is-press" type="button">Details</button><span></span>
+  </div>
+</template>
+
+<template id="keys" data-name="Keys · paddles and round card keys, every state" data-w="520">
+  <style>
+    :host { display: block; background: var(--taste-panel); font-family: var(--taste-sans); }
+    .grid { display: grid; grid-template-columns: 104px repeat(4, 72px); align-items: center; justify-items: center; gap: 16px 18px; padding: 26px 28px; }
+    .grid > .label:first-child, .row-label { justify-self: start; }
+    .label { font: 400 12px/16px var(--taste-sans); letter-spacing: -0.01em; color: var(--taste-ink-soft); }
+    .paddle { width: 36px; height: 36px; border: 0; border-radius: 36px; display: grid; place-items: center; cursor: pointer;
+              background: rgba(210,210,215,.64); color: rgba(0,0,0,.56); transition: background .1s linear, color .1s linear, opacity .1s linear; }
+    .paddle:hover, .paddle.is-hover { background: rgba(223,223,227,.6976); color: rgba(0,0,0,.64); }
+    .paddle:active, .paddle.is-press { background: rgba(193,193,198,.6544); color: rgba(0,0,0,.64); }
+    .paddle:disabled { opacity: .42; cursor: default; }
+    .tile { width: 36px; height: 36px; border: 0; border-radius: 50%; display: grid; place-items: center; cursor: pointer;
+            background: #e8e8ed; color: rgba(0,0,0,.56); transition: background-color .1s linear; }
+    .tile:hover, .tile.is-hover { background: #ececf0; color: rgba(0,0,0,.64); }
+    .tile:active, .tile.is-press { background: #dfdfe4; }
+    .tile.hc { background: #1d1d1f; color: #fff; } .tile.hc:hover, .tile.hc.is-hover { background: #272729; } .tile.hc:active, .tile.hc.is-press { background: #18181a; }
+    .on-white { display: grid; place-items: center; width: 56px; height: 56px; border-radius: 16px; background: #fff; }
+    button:focus-visible, button.is-focus { outline: 2px solid #0071e3; outline-offset: 3px; }
+    svg { width: 17px; height: 17px; }
+    @media (prefers-reduced-motion: reduce) { .paddle, .tile { transition: none; } }
+  </style>
+  <div class="grid">
+    <span class="label">&nbsp;</span><span class="label">rest</span><span class="label">hover</span><span class="label">press</span><span class="label">off / focus</span>
+    <span class="label row-label">paddle</span>
+    <button class="paddle" type="button" aria-label="Next"><svg viewBox="0 0 17 17"><path d="M6.5 3.5l5 5-5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+    <button class="paddle is-hover" type="button" aria-label="Next"><svg viewBox="0 0 17 17"><path d="M6.5 3.5l5 5-5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+    <button class="paddle is-press" type="button" aria-label="Next"><svg viewBox="0 0 17 17"><path d="M6.5 3.5l5 5-5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+    <button class="paddle" type="button" disabled aria-label="Previous"><svg viewBox="0 0 17 17"><path d="M10.5 3.5l-5 5 5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+    <span class="label row-label">card key</span>
+    <span class="on-white"><button class="tile" type="button" aria-label="More"><svg viewBox="0 0 17 17"><path d="M8.5 3v11M3 8.5h11" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button></span>
+    <span class="on-white"><button class="tile is-hover" type="button" aria-label="More"><svg viewBox="0 0 17 17"><path d="M8.5 3v11M3 8.5h11" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button></span>
+    <span class="on-white"><button class="tile is-press" type="button" aria-label="More"><svg viewBox="0 0 17 17"><path d="M8.5 3v11M3 8.5h11" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button></span>
+    <span class="on-white"><button class="tile is-focus" type="button" aria-label="More"><svg viewBox="0 0 17 17"><path d="M8.5 3v11M3 8.5h11" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button></span>
+    <span class="label row-label">high contrast</span>
+    <button class="tile hc" type="button" aria-label="Open"><svg viewBox="0 0 17 17"><path d="M6.5 3.5l5 5-5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+    <button class="tile hc is-hover" type="button" aria-label="Open"><svg viewBox="0 0 17 17"><path d="M6.5 3.5l5 5-5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+    <button class="tile hc is-press" type="button" aria-label="Open"><svg viewBox="0 0 17 17"><path d="M6.5 3.5l5 5-5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+    <span></span>
+  </div>
+</template>
+
+<template id="product-tile" data-name="Card · product tile with finishes, picture lifts on hover" data-w="440">
+  <style>
+    :host { display: block; background: var(--taste-panel); color: var(--taste-ink); font-family: var(--taste-sans); font-optical-sizing: auto; text-align: center; }
+    .tile { width: 372px; margin: 0 auto; padding: 34px 0 36px; }
+    .pic { position: relative; height: 395px; border-radius: var(--taste-radius); overflow: hidden; display: block; transition: transform .3s var(--taste-ease);
+           background: linear-gradient(180deg, #7d9ab2 0%, #a9c0d2 42%, #d9e4ec 78%, #e9eff3 100%); }
+    .tile:hover .pic { transform: scale(1.0161); }
+    .phone { position: absolute; left: 50%; top: 52px; width: 176px; height: 372px; transform: translateX(-50%) rotate(-4deg); border-radius: 38px;
+             background: linear-gradient(100deg, #c7dced 0%, #e9f3fb 30%, #d4e5f3 62%, #a9c3da 100%);
+             box-shadow: inset 0 0 0 2px #b6ccdf, inset 3px 0 2px rgba(255,255,255,.9), inset -3px 0 4px rgba(70,100,130,.25), 0 30px 50px -10px rgba(40,70,100,.45); }
+    .phone::before { content: ""; position: absolute; left: 10px; right: 10px; top: 14px; height: 58px; border-radius: 30px; background: linear-gradient(180deg, #e8f2fa, #c8dbeb); box-shadow: inset 0 1px 0 #fff, 0 2px 4px rgba(60,90,120,.25); }
+    .lens { position: absolute; left: 22px; top: 21px; width: 44px; height: 44px; border-radius: 50%; z-index: 1;
+            background: radial-gradient(circle at 42% 38%, #8fb3e0 0 7%, #121722 24%, #1e2433 48%, #9aa6b4 52%, #3b4250 62%, #0f1116 100%); box-shadow: 0 0 0 3px #d7e6f2; }
+    .mark { position: absolute; left: 50%; top: 170px; width: 34px; height: 34px; transform: translateX(-50%); border-radius: 50%; background: radial-gradient(circle, rgba(255,255,255,.9), rgba(255,255,255,0) 70%); opacity: .7; }
+    .swatches { display: flex; justify-content: center; gap: 6px; margin-top: 30px; }
+    .swatches i { width: 12px; height: 12px; border-radius: 50%; box-shadow: inset 0 0 0 1px rgba(0,0,0,.16); }
+    .badge { display: block; margin-top: 30px; font: 600 12px/16px var(--taste-sans); letter-spacing: -0.01em; color: #b64400; }
+    h3 { margin: 8px 0 0; font: 600 28px/32px var(--taste-sans); letter-spacing: 0.007em; }
+    .pos { margin: 8px 28px 0; font: 600 17px/21px var(--taste-sans); letter-spacing: -0.022em; }
+    .price { margin: 28px 0 0; font: 400 14px/18px var(--taste-sans); letter-spacing: -0.016em; }
+    .ctas { display: flex; justify-content: center; align-items: center; gap: 34px; margin-top: 32px; }
+    .btn { display: inline-flex; align-items: center; height: 44px; padding: 0 21px; border-radius: 980px; background: #0071e3; color: #fff; text-decoration: none;
+           font: 400 17px/20px var(--taste-sans); letter-spacing: -0.022em; }
+    .btn:hover { background: #0076df; } .btn:active { background: #006edb; }
+    .link { color: #0066cc; text-decoration: none; font: 400 17px/21px var(--taste-sans); letter-spacing: -0.022em; }
+    .link svg { width: 8px; height: 11px; margin-left: 3px; vertical-align: -1px; }
+    a:focus-visible { outline: 2px solid #0071e3; outline-offset: 1px; }
+    .pic:focus-visible { outline-offset: 3px; }
+    @media (prefers-reduced-motion: reduce) { .pic { transition: none; } .tile:hover .pic { transform: none; } }
+  </style>
+  <div class="tile">
+    <a class="pic" href="#" onclick="return false" aria-label="Lumen Air in Sky">
+      <span class="phone" role="img" aria-label="A thin pale-blue phone seen from the back, one lens on a long camera bar"><span class="lens"></span><span class="mark"></span></span>
+    </a>
+    <div class="swatches" aria-label="Finishes"><i style="background:#edf8ff"></i><i style="background:#fffcf2"></i><i style="background:#f7f7f7"></i><i style="background:#3c3c3c"></i></div>
+    <span class="badge">New</span>
+    <h3>Lumen Air</h3>
+    <p class="pos">Light enough to forget. Strong enough to keep.</p>
+    <p class="price">From $999 or $41.62/mo. for 24 mo.</p>
+    <div class="ctas"><a class="btn" href="#" onclick="return false">Learn more</a><a class="link" href="#" onclick="return false">Buy<svg viewBox="0 0 8 11" aria-hidden="true"><path d="M1.5 1l4.5 4.5L1.5 10" fill="none" stroke="currentColor" stroke-width="1.4"/></svg></a></div>
+  </div>
+</template>
+
+<template id="accordion" data-name="List · accordion rows, one open at a time" data-w="560">
+  <style>
+    :host { display: block; background: var(--taste-panel); color: var(--taste-ink); font-family: var(--taste-sans); font-optical-sizing: auto; }
+    ul { list-style: none; margin: 0; padding: 20px 90px 44px; }
+    li { border-top: 1px solid #d2d2d7; }
+    li:first-child { border-top: 0; }
+    button { all: unset; box-sizing: border-box; display: flex; justify-content: space-between; align-items: center; gap: 24px; width: 100%; padding: 28px 0 0; cursor: pointer;
+             font: 600 28px/32px var(--taste-sans); letter-spacing: 0.008em; transition: padding .4s ease-in-out; }
+    li:not(.open) button { padding-bottom: 28px; }
+    button:focus-visible { outline: 2px solid #0071e3; outline-offset: 3px; border-radius: 6px; }
+    .chev { flex: none; width: 28px; height: 15px; color: #86868b; transition: color .1s linear; }
+    button:hover .chev { color: #6e6e73; }
+    .body { display: grid; grid-template-rows: 0fr; transition: grid-template-rows .4s ease-in-out; }
+    .open .body { grid-template-rows: 1fr; }
+    .body > div { overflow: hidden; }
+    p { margin: 0; padding: 20px 0 32px; max-width: 292px; font: 400 17px/25px var(--taste-sans); letter-spacing: -0.022em; }
+    @media (prefers-reduced-motion: reduce) { button, .body, .chev { transition: none; } }
+  </style>
+  <ul>
+    <li class="open"><button type="button" aria-expanded="true">With your laptop<svg class="chev" viewBox="0 0 28 15" aria-hidden="true"><path d="M3 12.5L14 2.5l11 10" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+      <div class="body"><div><p>Pick up a draft where you left it, answer a call from your desk, and drag a photo straight across. Your files follow you between both.</p></div></div></li>
+    <li><button type="button" aria-expanded="false">With your watch<svg class="chev" viewBox="0 0 28 15" aria-hidden="true"><path d="M3 2.5l11 10 11-10" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+      <div class="body"><div><p>Unlock with a glance at your wrist, find the phone with a tap, and keep every ring and reminder in step.</p></div></div></li>
+    <li><button type="button" aria-expanded="false">With your earbuds<svg class="chev" viewBox="0 0 28 15" aria-hidden="true"><path d="M3 2.5l11 10 11-10" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+      <div class="body"><div><p>They pair the moment the lid opens and hand the sound over when you change devices.</p></div></div></li>
+  </ul>
+</template>
+<script>
+  taste.setup('accordion', (root) => {
+    const up = 'M3 12.5L14 2.5l11 10', down = 'M3 2.5l11 10 11-10'
+    const items = [...root.querySelectorAll('li')]
+    items.forEach((li) => li.querySelector('button').addEventListener('click', () => {
+      items.forEach((o) => {
+        const on = o === li
+        o.classList.toggle('open', on)
+        o.querySelector('button').setAttribute('aria-expanded', on)
+        o.querySelector('.chev path').setAttribute('d', on ? up : down)
+      })
+    }))
+  })
+</script>
+
+<template id="motion-controls" data-name="Motion · gallery controls arrive, one pill splits in two" data-w="480" data-h="220">
+  <style>
+    :host { display: block; position: relative; height: 100%; background: var(--taste-ground); font-family: var(--taste-sans); }
+    .stage { position: absolute; left: 50%; top: 58px; width: 192px; height: 56px; transform: translateX(-50%); }
+    .dots, .key { position: absolute; top: 0; height: 56px; border-radius: 28px; background: var(--taste-fill); opacity: 0; }
+    .dots { left: 0; width: 120px; display: flex; align-items: center; padding: 0 16px; box-sizing: border-box; }
+    .key { left: 136px; width: 56px; display: grid; place-items: center; }
+    .dot { flex: none; width: 8px; height: 8px; margin: 0 8px; border-radius: 10px; background: rgba(0,0,0,.42); overflow: hidden; position: relative; }
+    .dot .p { position: absolute; left: -15%; top: 0; height: 8px; width: 15%; border-radius: 10px; background: #29292a; }
+    .key svg { width: 28px; height: 28px; }
+    .pause { position: absolute; right: 12px; bottom: 12px; font: 400 12px/16px var(--taste-sans); letter-spacing: -0.01em; background: none; border: 0; color: var(--taste-ink-soft); cursor: pointer; }
+    .pause:focus-visible { outline: 2px solid #0071e3; outline-offset: 2px; border-radius: 4px; }
+    @media (prefers-reduced-motion: reduce) { .dots, .key { opacity: 1; transition: none; } }
+  </style>
+  <div class="stage" aria-hidden="true">
+    <div class="dots"><span class="dot first"><span class="p"></span></span><span class="dot"></span></div>
+    <div class="key"><svg viewBox="0 0 28 28"><rect x="8.5" y="7" width="4" height="14" rx="1.5" fill="#1d1d1f"/><rect x="15.5" y="7" width="4" height="14" rx="1.5" fill="#1d1d1f"/></svg></div>
+  </div>
+  <button class="pause" type="button">Pause</button>
+</template>
+<script>
+  taste.setup('motion-controls', (root) => {
+    const dots = root.querySelector('.dots'), key = root.querySelector('.key'), first = root.querySelector('.dot.first'), btn = root.querySelector('.pause')
+    const set = (sep, w, op) => {
+      // sep 1 → overlapped (pause key 68px left, dot pill 36px right and 40px narrower), 0 → apart
+      key.style.transform = `translateX(${-68 * sep}px)`
+      dots.style.transform = `translateX(${36 * sep}px)`
+      dots.style.width = 80 + (w - 8) + 'px'
+      first.style.width = w + 'px'
+      dots.style.opacity = key.style.opacity = op
+    }
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) { set(0, 48, 1); btn.hidden = true; return }
+    let raf = 0, paused = false, t = 0, last = performance.now()
+    // measured: split = critically damped spring, ω ≈ 10/s; dot = spring, ζ ≈ 0.78, ω ≈ 15.2/s, starts ≈ 0.2s after the split
+    const crit = (s) => (s <= 0 ? 1 : (1 + 10 * s) * Math.exp(-10 * s))
+    const under = (s) => { if (s <= 0) return 0; const z = 0.78, w = 15.2, wd = w * Math.sqrt(1 - z * z); return 1 - Math.exp(-z * w * s) * (Math.cos(wd * s) + (z / Math.sqrt(1 - z * z)) * Math.sin(wd * s)) }
+    const frame = (now) => {
+      if (!paused) t += (now - last) / 1000
+      last = now
+      const c = t % 5.2 // hold overlapped 0.5s, split, hold, fade, wait
+      let op = c < 0.12 ? c / 0.12 : c > 4.4 ? Math.max(0, 1 - (c - 4.4) / 0.32) : 1
+      set(crit(c - 0.5), 8 + 40 * under(c - 0.7), op)
+      raf = requestAnimationFrame(frame)
+    }
+    raf = requestAnimationFrame(frame)
+    btn.addEventListener('click', () => { paused = !paused; btn.textContent = paused ? 'Play' : 'Pause' })
+    return () => cancelAnimationFrame(raf)
+  })
+</script>
+
+<template id="motion-row" data-name="Motion · card row rises in, then glides on paddle press" data-w="680" data-h="420">
+  <style>
+    :host { display: block; position: relative; height: 100%; background: var(--taste-panel); color: var(--taste-ink); font-family: var(--taste-sans); font-optical-sizing: auto; overflow: hidden; }
+    .clip { position: absolute; inset: 0; overflow: hidden; }
+    h2 { margin: 0; padding: 36px 40px 0; font: 600 48px/52px var(--taste-sans); letter-spacing: -0.003em; }
+    .rise { opacity: 0; transform: translateY(30px); }
+    .scroller { margin-top: 28px; overflow: hidden; }
+    .row { display: flex; gap: 20px; padding-left: 40px; }
+    .card { flex: 0 0 230px; height: 196px; box-sizing: border-box; padding: 22px 24px; border-radius: var(--taste-radius); background: #fff; transition: transform .3s var(--taste-ease); }
+    .card:hover { transform: scale(1.0161); }
+    .eyebrow { font: 600 12px/16px var(--taste-sans); letter-spacing: -0.01em; }
+    .card h3 { margin: 6px 0 0; font: 600 24px/28px var(--taste-sans); letter-spacing: 0.009em; }
+    .card p { margin: 10px 0 0; font: 400 14px/18px var(--taste-sans); letter-spacing: -0.016em; }
+    .paddles { position: absolute; right: 40px; bottom: 26px; display: flex; gap: 18px; }
+    .paddle { width: 36px; height: 36px; border: 0; border-radius: 36px; display: grid; place-items: center; cursor: pointer; background: rgba(210,210,215,.64); color: rgba(0,0,0,.56);
+              transition: background .1s linear, color .1s linear, opacity .1s linear; }
+    .paddle:hover, .paddle.is-press { background: rgba(193,193,198,.6544); color: rgba(0,0,0,.64); }
+    .paddle:disabled { opacity: .42; cursor: default; }
+    .paddle:focus-visible, .pause:focus-visible { outline: 2px solid #0071e3; outline-offset: 3px; }
+    .paddle svg { width: 17px; height: 17px; }
+    .pause { position: absolute; left: 40px; bottom: 34px; font: 400 12px/16px var(--taste-sans); letter-spacing: -0.01em; background: none; border: 0; color: var(--taste-ink-soft); cursor: pointer; border-radius: 4px; }
+    @media (prefers-reduced-motion: reduce) { .rise { opacity: 1; transform: none; } .card, .paddle { transition: none; } }
+  </style>
+  <div class="clip">
+  <h2 class="rise">Ways to make it yours.</h2>
+  <div class="scroller">
+    <div class="row">
+      <div class="card rise"><div class="eyebrow">Trade in</div><h3>Old phone, new credit.</h3><p>Get $120–$640 toward your next one.</p></div>
+      <div class="card rise"><div class="eyebrow">Monthly</div><h3>Pay over time.</h3><p>No interest across 24 months.</p></div>
+      <div class="card rise"><div class="eyebrow">Setup</div><h3>We move it all.</h3><p>Photos, chats and apps, done in one sitting.</p></div>
+      <div class="card rise"><div class="eyebrow">Delivery</div><h3>Here by Friday.</h3><p>Free, with engraving if you like.</p></div>
+    </div>
+  </div>
+  </div>
+  <button class="pause" type="button">Pause</button>
+  <div class="paddles">
+    <button class="paddle prev" type="button" aria-label="Previous" disabled><svg viewBox="0 0 17 17"><path d="M10.5 3.5l-5 5 5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+    <button class="paddle next" type="button" aria-label="Next"><svg viewBox="0 0 17 17"><path d="M6.5 3.5l5 5-5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+  </div>
+</template>
+<script>
+  taste.setup('motion-row', (root) => {
+    const rises = [...root.querySelectorAll('.rise')], row = root.querySelector('.row'), prev = root.querySelector('.prev'), next = root.querySelector('.next'), btn = root.querySelector('.pause')
+    const glide = 'cubic-bezier(0.42, 0, 0.58, 1)', step = 250
+    let pos = 0, anims = [], timers = [], paused = false
+    const go = (to) => {
+      const from = pos; pos = Math.max(0, Math.min(2, to))
+      anims.push(row.animate([{ transform: `translateX(${-step * from}px)` }, { transform: `translateX(${-step * pos}px)` }], { duration: 500, easing: glide, fill: 'forwards' }))
+      prev.disabled = pos === 0; next.disabled = pos === 2
+    }
+    prev.addEventListener('click', () => go(pos - 1)); next.addEventListener('click', () => go(pos + 1))
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) { btn.hidden = true; return }
+    const press = (b) => { b.classList.add('is-press'); timers.push(setTimeout(() => b.classList.remove('is-press'), 140)); b.click() }
+    const reveal = () => rises.forEach((el, n) => {
+      const delay = n === 0 ? 0 : 270 + (n - 1) * 130 // header first, then a card every 0.13s
+      anims.push(el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 840, delay, easing: glide, fill: 'forwards' }))
+      anims.push(el.animate([{ transform: 'translateY(30px)' }, { transform: 'translateY(0)' }], { duration: 640, delay, easing: glide, fill: 'forwards' }))
+    })
+    const cycle = () => {
+      if (paused) { timers.push(setTimeout(cycle, 400)); return }
+      anims.forEach((a) => a.cancel()); anims = []; pos = 0; prev.disabled = true; next.disabled = false
+      reveal()
+      timers.push(setTimeout(() => press(next), 2600), setTimeout(() => press(next), 3800), setTimeout(() => press(prev), 5000), setTimeout(() => press(prev), 6200))
+      timers.push(setTimeout(() => rises.forEach((el) => anims.push(el.animate([{ opacity: 1 }, { opacity: 0 }], { duration: 400, fill: 'forwards' }))), 7800))
+      timers.push(setTimeout(cycle, 8600))
+    }
+    cycle()
+    btn.addEventListener('click', () => { paused = !paused; btn.textContent = paused ? 'Play' : 'Pause'; anims.forEach((a) => (paused ? a.pause() : a.play())) })
+    return () => { timers.forEach(clearTimeout); anims.forEach((a) => a.cancel()) }
+  })
+</script>
+
+<template id="material" data-name="Material · translucent bar over moving content" data-w="640" data-h="300">
+  <style>
+    :host { display: block; position: relative; height: 100%; background: var(--taste-ground); font-family: var(--taste-sans); overflow: hidden; }
+    .clip { position: absolute; inset: 0; overflow: hidden; }
+    .page { position: absolute; left: 0; right: 0; top: 0; padding: 70px 40px 0; transform: translateY(-40px); will-change: transform; }
+    .page h2 { margin: 0; font: 600 40px/44px var(--taste-sans); letter-spacing: -0.003em; color: var(--taste-ink); }
+    .blocks { display: grid; grid-template-columns: repeat(3, 1fr); gap: 20px; margin-top: 24px; }
+    .blocks i { height: 150px; border-radius: var(--taste-radius); }
+    .bar { position: absolute; left: 0; right: 0; top: 0; height: 44px; display: flex; align-items: center; justify-content: center; gap: 30px;
+           background: rgba(250,250,252,.8); -webkit-backdrop-filter: saturate(180%) blur(20px); backdrop-filter: saturate(180%) blur(20px); z-index: 2; }
+    .bar a { font: 400 12px/12px var(--taste-sans); letter-spacing: -0.01em; color: rgba(0,0,0,.8); text-decoration: none; transition: color .32s cubic-bezier(.4,0,.6,1); padding: 8px 0; }
+    .bar a:hover { color: #000; }
+    .bar .mark { font: 600 17px/21px var(--taste-sans); letter-spacing: -0.022em; color: rgba(0,0,0,.8); }
+    .bar a:focus-visible, .pause:focus-visible { outline: 2px solid #0071e3; outline-offset: 2px; border-radius: 4px; }
+    .pause { position: absolute; right: 12px; bottom: 12px; z-index: 3; font: 400 12px/16px var(--taste-sans); letter-spacing: -0.01em; background: rgba(255,255,255,.8); border: 0; border-radius: 980px; padding: 4px 10px; color: var(--taste-ink-soft); cursor: pointer; }
+    @media (prefers-reduced-motion: reduce) { .page { transform: translateY(-120px); } .bar a { transition: none; } }
+  </style>
+  <nav class="bar"><span class="mark">Lumen</span><a href="#" onclick="return false">Phones</a><a href="#" onclick="return false">Tablets</a><a href="#" onclick="return false">Watches</a><a href="#" onclick="return false">Audio</a><a href="#" onclick="return false">Home</a><a href="#" onclick="return false">Support</a></nav>
+  <div class="clip"><div class="page">
+    <h2>Finishes that catch the light.</h2>
+    <div class="blocks">
+      <i style="background:linear-gradient(160deg,#6a2533,#2e0b14)"></i><i style="background:linear-gradient(160deg,#a9c3da,#e6eef4)"></i><i style="background:linear-gradient(160deg,#c9b6e4,#f1ecf8)"></i>
+      <i style="background:linear-gradient(160deg,#d8cbb4,#8f7a5d)"></i><i style="background:linear-gradient(160deg,#ff9f0a,#ff375f)"></i><i style="background:linear-gradient(160deg,#30b0c7,#1d1d1f)"></i>
+    </div>
+  </div></div>
+  <button class="pause" type="button">Pause</button>
+</template>
+<script>
+  taste.setup('material', (root) => {
+    const page = root.querySelector('.page'), btn = root.querySelector('.pause')
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) { btn.hidden = true; return }
+    const ease = 'cubic-bezier(0.42, 0, 0.58, 1)'
+    const a = page.animate([
+      { transform: 'translateY(-40px)', offset: 0, easing: ease }, { transform: 'translateY(-190px)', offset: 0.35 },
+      { transform: 'translateY(-190px)', offset: 0.55, easing: ease }, { transform: 'translateY(-40px)', offset: 0.9 }, { transform: 'translateY(-40px)', offset: 1 },
+    ], { duration: 9000, iterations: Infinity })
+    btn.addEventListener('click', () => { if (a.playState === 'paused') { a.play(); btn.textContent = 'Pause' } else { a.pause(); btn.textContent = 'Play' } })
+    return () => a.cancel()
+  })
+</script>
+
+<template id="application" data-name="Application · assistant chat panel for a Mac" data-w="620">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font-family: var(--taste-sans); font-optical-sizing: auto; }
+    .panel { margin: 28px; border-radius: var(--taste-radius); background: var(--taste-ground); box-shadow: inset 0 0 0 1px #e8e8ed; overflow: hidden; }
+    header { display: flex; justify-content: space-between; align-items: center; height: 52px; padding: 0 24px; background: rgba(250,250,252,.8); -webkit-backdrop-filter: saturate(180%) blur(20px); backdrop-filter: saturate(180%) blur(20px); border-bottom: 1px solid #e8e8ed; }
+    header b { font: 600 17px/21px var(--taste-sans); letter-spacing: -0.022em; }
+    header span { font: 400 12px/16px var(--taste-sans); letter-spacing: -0.01em; color: var(--taste-ink-soft); }
+    .feed { padding: 24px 24px 8px; display: grid; gap: 14px; }
+    .me { justify-self: end; max-width: 70%; padding: 12px 18px; border-radius: 22px; background: var(--taste-accent); color: #fff; font: 400 17px/25px var(--taste-sans); letter-spacing: -0.022em; }
+    .bot { max-width: 82%; padding: 20px 24px; border-radius: var(--taste-radius); background: var(--taste-panel); font: 400 17px/25px var(--taste-sans); letter-spacing: -0.022em; }
+    .bot .eyebrow { font: 600 12px/16px var(--taste-sans); letter-spacing: -0.01em; color: var(--taste-ink-soft); margin-bottom: 4px; }
+    .task { display: flex; align-items: center; gap: 14px; margin-top: 14px; }
+    .bar8 { position: relative; width: 48px; height: 8px; border-radius: 10px; background: rgba(0,0,0,.42); overflow: hidden; flex: none; }
+    .bar8 i { position: absolute; left: -15%; top: 0; height: 8px; width: 15%; border-radius: 10px; background: #29292a; }
+    .task span { font: 400 14px/18px var(--taste-sans); letter-spacing: -0.016em; color: rgba(0,0,0,.56); }
+    .chips { display: flex; gap: 10px; padding: 8px 24px 0; flex-wrap: wrap; }
+    .chip { height: 36px; padding: 0 16px; border-radius: 980px; border: 1px solid #1d1d1f; background: transparent; color: #1d1d1f; font: 400 14px/18px var(--taste-sans); letter-spacing: -0.016em; cursor: pointer; }
+    .chip:hover { background: #272729; border-color: #272729; color: #fff; } .chip:active { background: #18181a; color: #fff; }
+    form { display: flex; align-items: center; gap: 10px; padding: 16px 24px 24px; }
+    input { flex: 1; height: 44px; box-sizing: border-box; padding: 0 20px; border: 0; border-radius: 980px; background: var(--taste-panel); color: var(--taste-ink);
+            font: 400 17px/20px var(--taste-sans); letter-spacing: -0.022em; outline: none; }
+    input::placeholder { color: rgba(0,0,0,.56); }
+    .send { width: 36px; height: 36px; flex: none; border: 0; border-radius: 50%; display: grid; place-items: center; background: var(--taste-accent); color: #fff; cursor: pointer; }
+    .send:hover { background: #0076df; } .send:active { background: #006edb; }
+    .send svg { width: 17px; height: 17px; }
+    input:focus-visible, .chip:focus-visible, .send:focus-visible { outline: 2px solid #0071e3; outline-offset: 3px; }
+    @media (prefers-reduced-motion: reduce) { .bar8 i { width: 115%; } }
+  </style>
+  <div class="panel">
+    <header><b>Assistant</b><span>On this Mac · ready</span></header>
+    <div class="feed">
+      <div class="me">Tidy my downloads and keep only this week’s files.</div>
+      <div class="bot"><div class="eyebrow">Working</div>Sorting 214 files into folders by type. Nothing gets deleted until you say so.
+        <div class="task"><span class="bar8" aria-hidden="true"><i></i></span><span>Step 2 of 3 · moving images</span></div>
+      </div>
+    </div>
+    <div class="chips"><button class="chip" type="button">Show what moved</button><button class="chip" type="button">Undo</button><button class="chip" type="button">Do it nightly</button></div>
+    <form onsubmit="return false"><input type="text" placeholder="Ask anything" aria-label="Message"><button class="send" type="submit" aria-label="Send"><svg viewBox="0 0 17 17"><path d="M8.5 14V3M3.5 8l5-5 5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button></form>
+  </div>
+</template>
+<script>
+  taste.setup('application', (root) => {
+    const fill = root.querySelector('.bar8 i')
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) return
+    const a = fill.animate([{ width: '15%' }, { width: '115%' }], { duration: 6150, easing: 'linear', iterations: Infinity })
+    return () => a.cancel()
+  })
+</script>
+</body>
+</html>
