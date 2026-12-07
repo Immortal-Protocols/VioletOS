@@ -34,7 +34,8 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
     private var silenceTimer: Timer?
     private var lastAudioSentAt = Date.distantPast
     private var lastFeedAt = Date.distantPast
-    private var pendingText: String?
+    private var pendingTexts: [String] = []
+    private var textRepliesPending = 0
     private var lastUplinkSendUptime: TimeInterval = 0
     private var uplinkBackoffUntilUptime: TimeInterval = 0
     private var inFlightUplinkSends = 0
@@ -110,6 +111,13 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
 
     private let tokenPath: URL = BroAgent.defaultTokenPath()
 
+    private let buildReceipt: URL
+    var hasActiveCall: Bool { task != nil }
+
+    init(buildReceipt: URL) {
+        self.buildReceipt = buildReceipt
+    }
+
     func telemetrySnapshot(selected: Bool, activity: String, error: String? = nil) -> BroRuntimeSnapshot {
         BroRuntimeSnapshot(
             selected: selected,
@@ -152,6 +160,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
     private func connect() {
         guard !stopped, !connecting, task == nil else { return }
         guard let token = readPairToken() else {
+            finishInterruptedTextTurns()
             onFailed("Missing pixel-voice pair token at \(tokenPath.path)")
             return
         }
@@ -175,6 +184,9 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
 
         var req = URLRequest(url: endpointURL)
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        if let receipt = try? Data(contentsOf: buildReceipt), receipt.count <= 2048 {
+            req.setValue(receipt.base64EncodedString(), forHTTPHeaderField: "X-Violet-Build-Receipt")
+        }
         let ws = s.webSocketTask(with: req)
         task = ws
         ws.resume()
@@ -281,6 +293,17 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         silenceTimer = pacer
     }
 
+    private func textStatus(_ state: String, detail: String = "") {
+        onBus(["kind": "text_status", "state": state, "detail": detail])
+    }
+
+    private func finishInterruptedTextTurns() {
+        guard textRepliesPending > 0 else { return }
+        pendingTexts.removeAll()
+        textRepliesPending = 0
+        textStatus("interrupted")
+    }
+
     /// Cleanly ends the active Bro session and returns to Standby (never auto-restarts).
     private func handleEnd(_ why: String, cooldown: TimeInterval) {
         guard !stopped else { return }
@@ -291,6 +314,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
             segment &+= 1
             onControl(["type": "stop"])
         }
+        finishInterruptedTextTurns()
         enterStandby(cooldown: cooldown, note: "Standby (\(why))")
     }
 
@@ -640,9 +664,13 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
                 onBus(["kind": "ready", "seconds": elapsed, "backend": "bro", "model": "Muted",
                        "stateLabel": "Bro is muted — tap Moto orb to unmute"])
             }
-            if let queued = pendingText {
-                pendingText = nil
-                sendJSON(["type": "violet.text", "text": queued])
+            if !pendingTexts.isEmpty {
+                textStatus("sending")
+                let queued = pendingTexts
+                pendingTexts.removeAll()
+                for text in queued {
+                    sendJSON(["type": "violet.text", "text": text])
+                }
             }
 
         case "session.output_audio.delta":
@@ -700,11 +728,25 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         case "watch.progress":
             flushUserTurnIfNeeded()
             onBus(["kind": "status", "state": "thinking"])
+            if e["delivery"] as? String == "text", textRepliesPending > 0 {
+                textStatus("working", detail: e["text"] as? String ?? "")
+            }
 
         case "watch.result":
             let state = e["state"] as? String ?? "completed"
-            if state == "failed", let txt = e["text"] as? String, !txt.isEmpty {
-                onBus(["kind": "warning", "text": txt])
+            if let text = e["text"] as? String, !text.isEmpty {
+                if e["delivery"] as? String == "text", let id = e["requestId"] as? String {
+                    onBus(["kind": "assistant_turn", "id": id, "text": text])
+                    textRepliesPending = max(0, textRepliesPending - 1)
+                    if textRepliesPending == 0 {
+                        textStatus("idle")
+                        onBus(["kind": "status", "state": "listening"])
+                    } else {
+                        textStatus("working")
+                    }
+                } else if state == "failed" {
+                    onBus(["kind": "warning", "text": text])
+                }
             }
 
         case "violet.call":
@@ -860,10 +902,13 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         onBus(["kind": "user_turn", "text": trimmed])
         onBus(["kind": "status", "state": "thinking"])
         onStateChange()
+        textRepliesPending += 1
         if wsReady {
+            textStatus("sending")
             sendJSON(["type": "violet.text", "text": trimmed])
         } else {
-            pendingText = trimmed
+            textStatus("connecting")
+            pendingTexts.append(trimmed)
             connect()
         }
     }
@@ -906,6 +951,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
     }
 
     func terminate() {
+        finishInterruptedTextTurns()
         stopped = true
         if wsReady {
             sendJSON(["type": "session.close"])

@@ -2412,6 +2412,7 @@ mod tests {
     #[test]
     #[ignore]
     fn frame_time() {
+        let _held = look::hold_worn();
         look::wear(Settings::default());
         let st = Status::default();
         let fonts = Fonts::faceplate();
@@ -2478,6 +2479,7 @@ mod tests {
     #[test]
     fn a_bar_follows_the_finger_from_where_it_stood_and_lets_the_list_scroll() {
         use violet::device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
+        let _held = look::hold_worn();
         look::wear(Settings::default());
         let st = Status { brightness: 50, ..Status::default() };
         let mut menu = Menu::new();
@@ -2521,6 +2523,7 @@ mod tests {
     #[test]
     fn deleting_an_application_asks_first() {
         use violet::device::{TOUCH_DOWN, TOUCH_UP};
+        let _held = look::hold_worn();
         look::wear(Settings::default());
         let mut st = Status { installed: super::pages::parse_installed("tide\t421888\tTide table\n"), ..Status::default() };
         let mut menu = Menu::new();
@@ -2576,6 +2579,7 @@ mod tests {
         use std::time::Duration;
         use violet::device::{TOUCH_DOWN, TOUCH_UP};
         use violet::faceplate::spring::GLIDE_CLOSE;
+        let _held = look::hold_worn();
         look::wear(Settings::default());
         let st = Status::default();
         let mut menu = Menu::new();
@@ -2633,6 +2637,7 @@ mod tests {
     /// (handoff/screens/agent-unpair.json: the plate at 540, the keys at 658 and 724).
     #[test]
     fn the_dialog_measures_as_the_reference() {
+        let _held = look::hold_worn();
         look::wear(Settings::default());
         let f = Typography::load();
         let d = Dialog::new("Unpair Studio Mac?", "The agent forgets this Mac and shows a new code.", "Unpair", Tone::Fault);
@@ -2644,6 +2649,7 @@ mod tests {
     /// Phone Link: on and off at once is a switch, its state a lamp and a word.
     #[test]
     fn phone_link_has_switches_and_lamps() {
+        let _held = look::hold_worn();
         look::wear(Settings::default());
         let st = Status { shield_known: true, shield_on: true, shield_linked: true, shield_rules: 3, relay: "online".into(), relay_on: true, code: "3FA94C0B17DE".into(), ..Status::default() };
         let parts = page(Page::Link, &st);
@@ -2659,6 +2665,7 @@ mod tests {
 
     #[test]
     fn a_search_finds_a_setting_by_its_name_and_says_where_it_is() {
+        let _held = look::hold_worn();
         look::wear(Settings::default());
         let all = names(&Status::default());
         assert!(all.contains(&("Corners".into(), Page::Look)));
@@ -2670,6 +2677,7 @@ mod tests {
 
     #[test]
     fn a_search_that_finds_nothing_offers_the_agent_and_a_key_at_the_foot() {
+        let _held = look::hold_worn();
         look::wear(Settings::default());
         let mut menu = Menu::new();
         let st = Status::default();
@@ -2739,6 +2747,7 @@ mod tests {
     fn switches_commit_a_new_choice_ticks_and_a_dialog_warns() {
         use violet::device::TOUCH_DOWN;
         use violet::faceplate::feel;
+        let _held = look::hold_worn();
         look::wear(Settings::default());
         let st = Status::default();
         let mut menu = Menu::new();
@@ -2775,6 +2784,7 @@ mod tests {
         use std::time::Duration;
         use violet::device::{TOUCH_DOWN, TOUCH_MOVE};
         use violet::faceplate::tokens::press::TRAVEL;
+        let _held = look::hold_worn();
         look::wear(Settings::default());
         let st = Status::default();
         let old = Fonts::faceplate();
@@ -2826,6 +2836,8 @@ mod tests {
     fn a_back_key_let_go_as_its_page_goes_is_at_rest_when_the_page_comes_again() {
         use std::time::{Duration, Instant};
         use violet::device::{TOUCH_DOWN, TOUCH_UP};
+        use violet::faceplate::tokens::press::TRAVEL;
+        let _held = look::hold_worn();
         look::wear(Settings::default());
         let st = Status::default();
         let old = Fonts::faceplate();
@@ -2833,20 +2845,21 @@ mod tests {
         let mut menu = Menu::new();
         let wait_at_rest = |menu: &Menu, message: &str| {
             let deadline = Instant::now() + Duration::from_secs(2);
-            while menu.animating() && Instant::now() < deadline {
+            while menu.presses.moving() && Instant::now() < deadline {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            assert!(!menu.animating(), "{message}");
+            assert!(!menu.presses.moving(), "{message}");
         };
         menu.open("Look");
         menu.draw(&mut cv, &st, &old);
         touch_at(&mut menu, &st, TOUCH_DOWN, 30.0, 60.0);
         menu.draw(&mut cv, &st, &old);
         wait_at_rest(&menu, "held all the way down");
+        assert!((menu.travel(PressKey::Back(Page::Look), true) - TRAVEL).abs() < 0.05);
         touch_at(&mut menu, &st, TOUCH_UP, 30.0, 60.0);
         assert_eq!(menu.page(), Page::Root, "back to the first page");
         menu.draw(&mut cv, &st, &old);
-        assert!(menu.animating(), "the back key of Look comes back, unseen");
+        assert!(menu.presses.moving(), "the back key of Look comes back, unseen");
         wait_at_rest(&menu, "released key returns to rest");
         menu.open("Look");
         assert_eq!(menu.travel(PressKey::Back(menu.page()), false), 0.0, "at rest, not down");
@@ -2855,7 +2868,7 @@ mod tests {
         menu.draw(&mut cv, &st, &old);
         std::thread::sleep(Duration::from_millis(60));
         menu.cancel_touch();
-        assert!(!menu.animating() && menu.travel(PressKey::Back(menu.page()), false) == 0.0);
+        assert!(!menu.presses.moving() && menu.travel(PressKey::Back(menu.page()), false) == 0.0);
     }
 
     /// Round 27: the search keyboard rises and falls on the glide; a page found by search
@@ -2863,6 +2876,7 @@ mod tests {
     #[test]
     fn a_page_found_by_search_takes_the_keyboard_with_the_first_page() {
         use violet::device::{TOUCH_DOWN, TOUCH_UP};
+        let _held = look::hold_worn();
         look::wear(Settings::default());
         let st = Status::default();
         let mut menu = Menu::new();
@@ -2882,6 +2896,7 @@ mod tests {
 
     #[test]
     fn a_touch_on_a_field_of_the_ramp_names_its_step() {
+        let _held = look::hold_worn();
         look::wear(Settings::default());
         let mut menu = Menu::new();
         menu.open("colours");
@@ -2909,6 +2924,7 @@ mod tests {
     #[test]
     fn an_application_says_what_it_may_use() {
         use violet::device::{TOUCH_DOWN, TOUCH_UP};
+        let _held = look::hold_worn();
         look::wear(Settings::default());
         let installed = super::pages::parse_installed("tide\t421888\tTide table\nweather\t704512\tWeather\n");
         let may = super::pages::parse_uses("net=allow location=allow mic=deny camera=ask");
@@ -2958,6 +2974,7 @@ mod tests {
     #[test]
     fn the_shield_says_what_it_does_and_releases_what_it_froze() {
         use violet::device::{TOUCH_DOWN, TOUCH_UP};
+        let _held = look::hold_worn();
         look::wear(Settings::default());
         let st = Status { shield_known: true, shield_on: true, shield_linked: true, shield_rules: 3, shield_mode: Some(1), frozen: vec!["Maps".into(), "Chess".into()], relay: "off".into(), ..Status::default() };
         let parts = page(Page::Link, &st);
@@ -2987,6 +3004,7 @@ mod tests {
     /// Round 26: the first row of the passcode's keys is Lock now.
     #[test]
     fn a_passcode_can_lock_now() {
+        let _held = look::hold_worn();
         look::wear(Settings::default());
         let on = page(Page::Passcode, &Status { passcode: true, ..Status::default() });
         assert_eq!(row_labels(&on[1]), ["Lock now", "Change passcode", "Turn off"]);
@@ -3032,6 +3050,7 @@ mod tests {
     /// between (it was a frame every frame while one was shown).
     #[test]
     fn a_busy_lamp_asks_for_a_frame_only_when_it_steps() {
+        let _held = look::hold_worn();
         look::wear(Settings::default());
         let st = Status { shield_known: true, shield_on: true, ..Status::default() };
         let mut menu = Menu::new();
@@ -3046,6 +3065,7 @@ mod tests {
 
     #[test]
     fn qemu_test_targets_hit_expected_rows() {
+        let _held = look::hold_worn();
         look::wear(Settings::default());
         let st = Status::default();
         let mut menu = Menu::new();

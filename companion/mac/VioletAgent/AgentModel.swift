@@ -78,6 +78,10 @@ final class AgentModel: ObservableObject {
     @Published var tasks: [Int: [String: Any]] = [:]
     @Published var workspaceState = "Preparing the app workspace…"
     @Published var activity = "idle"
+    enum TextTurnStatus: Equatable {
+        case idle, connecting, sending, working(String), interrupted
+    }
+    @Published private(set) var textTurnStatus: TextTurnStatus = .idle
     @Published var directPath: String?
     @Published var lastTiming: String?
     @Published var agentName = "Violet"
@@ -426,6 +430,7 @@ final class AgentModel: ObservableObject {
         if let i = args.firstIndex(of: "--name"), i + 1 < args.count { agentName = args[i + 1]; updateProfile { $0.agentName = agentName } }
         if let i = args.firstIndex(of: "--backend"), i + 1 < args.count, let kind = AgentBackendKind.parse(args[i + 1]) {
             backendKind = kind
+        textTurnStatus = .idle
             updateProfile { $0.backend = kind.rawValue }
         }
         for (i, a) in args.enumerated() where a == "--install" && i + 1 < args.count {
@@ -755,8 +760,10 @@ final class AgentModel: ObservableObject {
         }
     }
 
+    private var broBuildReceipt: URL { support.appendingPathComponent("bro-build-receipt.json") }
+
     private func startBro() {
-        let bro = BroAgent()
+        let bro = BroAgent(buildReceipt: broBuildReceipt)
         agent = bro
         wireBackend(bro, label: "Bro")
         speechState = "Connecting to Bro (pixel-voice)…"
@@ -842,6 +849,14 @@ final class AgentModel: ObservableObject {
             }
             setActivity(m["state"] as? String ?? "listening")
             refreshLocalModels()
+        case "text_status":
+            switch m["state"] as? String {
+            case "connecting": textTurnStatus = .connecting
+            case "sending": textTurnStatus = .sending
+            case "working": textTurnStatus = .working(m["detail"] as? String ?? "")
+            case "interrupted": textTurnStatus = .interrupted
+            default: textTurnStatus = .idle
+            }
         case "assistant_audio_start":
             setActivity("speaking")
         case "partial":
@@ -1664,6 +1679,18 @@ final class AgentModel: ObservableObject {
 
         refreshAppBackends()
         log("build \(b.task) \(status) in \(Int(Date().timeIntervalSince(b.started))) s: \(logSummary)")
+        if backendKind == .bro {
+            let receipt = BroBuildReceipt(installed: installed, cancelled: b.cancelled, app: title)
+            do {
+                try receipt.save(to: broBuildReceipt)
+            } catch {
+                log("Could not save Bro’s build result: \(error.localizedDescription)")
+            }
+            if (agent as? BroAgent)?.hasActiveCall == false {
+                lines.append(Line(user: false, text: receipt.text))
+                sendPhoneVoiceNotice(receipt.text)
+            }
+        }
         agent.buildDone(b.task, status: status, result: spoken)
         if refreshBuilderAfterBuild {
             refreshBuilderAfterBuild = false
