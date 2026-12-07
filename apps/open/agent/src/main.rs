@@ -62,7 +62,7 @@ enum Msg {
     Scan(scan::Scan),
     Local(Result<secure::Invitation, String>),
     /// The answer to one of the Mac's phone commands (control.rs), for its id.
-    Phone(u64, Value),
+    Phone(u32, u64, Value),
     /// An app's request for the Mac's model (llm.rs), and an app that gave up on one.
     Llm(llm::Request),
     LlmCancel(u32),
@@ -72,6 +72,8 @@ enum Msg {
 struct Saved {
     seed: [u8; 32],
     peer: Option<[u8; 32]>,
+    /// A new identity for every pairing, including a new pairing with the same Mac.
+    pairing: Option<[u8; 16]>,
     peer_name: String,
     /// What the user calls the agent (the Mac's setting; "Violet" until it says).
     name: String,
@@ -87,6 +89,7 @@ impl Saved {
         let mut s = Saved {
             seed: key("seed ").unwrap_or([0; 32]),
             peer: key("peer "),
+            pairing: get("pairing ").and_then(|h| secure::unhex(&h)).and_then(|v| v.try_into().ok()),
             peer_name: get("peer_name ").unwrap_or_default(),
             name: get("name ").filter(|n| !n.is_empty()).unwrap_or_else(|| "Violet".into()),
             relay: get("relay ").filter(|r| r.contains("://")),
@@ -95,18 +98,30 @@ impl Saved {
         if legacy_relay {
             s.relay = None; // Follow the configured relay with the existing pairing keys.
         }
-        if s.seed == [0; 32] {
+        let new_seed = s.seed == [0; 32];
+        let old_pairing = s.peer.is_some() && s.pairing.is_none();
+        if new_seed {
             s.seed = secure::random();
-            s.save();
-        } else if legacy_relay {
+        }
+        if old_pairing {
+            s.pairing = Some(secure::random());
+        }
+        if new_seed || old_pairing || legacy_relay {
             s.save();
         }
         s
     }
+    fn screenshot_pairing(&self) -> Option<String> {
+        Some(format!("{}{}", secure::hex(&self.peer?), secure::hex(&self.pairing?)))
+    }
+
     fn save(&self) {
         let mut t = format!("seed {}\nname {}\n", secure::hex(&self.seed), self.name.replace('\n', " "));
         if let Some(p) = self.peer {
             t += &format!("peer {}\npeer_name {}\n", secure::hex(&p), self.peer_name.replace('\n', " "));
+            if let Some(id) = self.pairing {
+                t += &format!("pairing {}\n", secure::hex(&id));
+            }
             if let Some(r) = &self.relay {
                 t += &format!("relay {}\n", r.replace('\n', ""));
             }
@@ -214,6 +229,7 @@ struct Agent {
     tx: Sender<Msg>,
     /// Screenshots taken for the Mac: each has its own frame id.
     shots: std::sync::Arc<std::sync::Mutex<u64>>,
+    phone_epoch: Arc<std::sync::atomic::AtomicU32>,
     dirty: bool,
     mic_bytes: u64,
     gate: voice::Gate,
@@ -238,7 +254,7 @@ pub(crate) fn test_agent() -> Agent {
         shield_on: false,
         shield_checked: None,
         me: Identity::from_seed(seed),
-        saved: Saved { seed, peer: None, peer_name: String::new(), name: "Violet".into(), relay: None },
+        saved: Saved { seed, peer: None, pairing: None, peer_name: String::new(), name: "Violet".into(), relay: None },
         relay: RELAY.into(),
         relay_set: false,
         using: RELAY.into(),
@@ -283,6 +299,7 @@ pub(crate) fn test_agent() -> Agent {
         speaking: false,
         tx,
         shots: Default::default(),
+        phone_epoch: Default::default(),
         dirty: true,
         mic_bytes: 0,
         gate: voice::Gate::default(),
@@ -306,6 +323,7 @@ impl Agent {
         self.composer.dictation=None;
         self.locomo.set_available(false);
         self.generation += 1;
+        self.phone_epoch.fetch_add(1, Ordering::Relaxed);
         self.session = None;
         self.shield_requested = false;
         self.shield_polled = None;
@@ -489,6 +507,7 @@ impl Agent {
             }
             link::Net::PeerUp => self.offer_hello(),
             link::Net::PeerDown => {
+                self.phone_epoch.fetch_add(1, Ordering::Relaxed);
                 self.session = None;
                 self.offer = None;
                 self.stop_direct();
@@ -500,6 +519,7 @@ impl Agent {
             link::Net::Lost(why) => {
                 println!("agent: relay: {why}");
                 self.relay_up = false;
+                self.phone_epoch.fetch_add(1, Ordering::Relaxed);
                 self.session = None;
                 self.offer = None;
                 self.stop_direct();
@@ -553,6 +573,7 @@ impl Agent {
             let local = scanned.as_ref().is_some_and(|i| i.relay == LOCAL_RELAY);
             println!("agent: paired with a new Mac{}", if local { " (local companion)" } else if scanned.is_some() { " (its code, read by the camera)" } else { "" });
             self.saved.peer = Some(h.ed);
+            self.saved.pairing = Some(secure::random());
             self.saved.peer_name = scanned.as_ref().map(|i| i.name.clone()).unwrap_or_default();
             self.saved.relay = scanned.map(|i| i.relay).filter(|r| *r != self.relay);
             self.saved.save();
@@ -564,6 +585,7 @@ impl Agent {
             self.connect();
             return;
         }
+        self.phone_epoch.fetch_add(1, Ordering::Relaxed);
         self.session = Some(session);
         self.shield_requested = false;
         self.shield_polled = None;
@@ -815,13 +837,16 @@ impl Agent {
                 let args = v["args"].clone();
                 let tx = self.tx.clone();
                 let shots = self.shots.clone();
+                let epoch = self.phone_epoch.clone();
+                let requested = epoch.load(Ordering::Relaxed);
+                let pairing = self.saved.screenshot_pairing();
                 std::thread::spawn(move || {
                     let mut n = shots.lock().map(|g| *g).unwrap_or(0);
-                    let result = control::run(&action, &args, &mut n);
+                    let result = control::run(&action, &args, &mut n, pairing.as_deref(), || epoch.load(Ordering::Relaxed) == requested);
                     if let Ok(mut g) = shots.lock() {
                         *g = n;
                     }
-                    let _ = tx.send(Msg::Phone(id, result));
+                    let _ = tx.send(Msg::Phone(requested, id, result));
                 });
             }
             _ => {}
@@ -943,7 +968,10 @@ impl Agent {
             std::thread::sleep(Duration::from_millis(300));
         }
         println!("agent: unpaired");
+        self.phone_epoch.fetch_add(1, Ordering::Relaxed);
+        violet::sys("screen-access forget");
         self.saved.peer = None;
+        self.saved.pairing = None;
         self.saved.relay = None;
         self.saved.peer_name.clear();
         self.saved.save();
@@ -1383,6 +1411,7 @@ fn main() {
         speaking: false,
         tx,
         shots: Default::default(),
+        phone_epoch: Default::default(),
         dirty: true,
         mic_bytes: 0,
         gate: voice::Gate::default(),
@@ -1483,7 +1512,11 @@ fn main() {
                 }
                 Msg::Direct(..) => {}
                 Msg::Scan(s) => a.on_scan(s),
-                Msg::Phone(id, result) => a.send_json(json!({"t": "phone_result", "id": id, "result": result})),
+                Msg::Phone(epoch, id, mut result) if a.phone_epoch.load(Ordering::Relaxed) == epoch => {
+                    control::release_display(&mut result);
+                    a.send_json(json!({"t": "phone_result", "id": id, "result": result}));
+                }
+                Msg::Phone(..) => {}
                 Msg::Llm(r) => a.llm_request(r),
                 Msg::LlmCancel(id) => {
                     if a.llm.cancel(id) {

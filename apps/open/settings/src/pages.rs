@@ -133,6 +133,9 @@ pub struct Status {
     pub update_ready: bool,
     /// The agent is paired with a Mac (it says so in "agent.ui": "1|…").
     pub agent_paired: bool,
+    pub screen_access: bool,
+    pub screen_pair_ready: bool,
+    pub screen_save_failed: bool,
     /// The relay the agent reaches its Mac through, as a host name (Settings › Agent › Relay).
     pub relay_at: String,
 }

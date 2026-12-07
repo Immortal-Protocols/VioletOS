@@ -1,8 +1,8 @@
 """Tap locations for the vertical Faceplate bento Home, in output pixels."""
 
-ORDER = ["locomo", "music", "recorder", "calculator", "compass", "notes", "maps",
+ORDER = ["music", "locomo", "music", "recorder", "calculator", "compass", "notes", "maps",
          "arcade", "chess", "meld", "health", "pixels",
-         "violet-repos", "store", "settings", "community", "ladybird"]
+         "violet-repos", "store", "settings", "community", "ladybird", "missions"]
 STEP, LEFT, TOP, SEAM = 170, 24, 80, 8
 
 
@@ -23,7 +23,7 @@ def titled(cpio):
 
 def apps(cpio):
     """Home's apps in its order (ui.rs `apps`): built-in order then installed;
-    hides the system Agent and internal apps, and prefers `locomo` over `music`."""
+    hides the system Agent and internal apps, and prefers `music` over `locomo`."""
     listed = []
     seen = set()
     for n in titled(cpio):
@@ -32,11 +32,19 @@ def apps(cpio):
             continue
         seen.add(n)
         listed.append(n)
-    if "locomo" in listed:
-        listed = [n for n in listed if n != "music"]
+    if "music" in listed:
+        listed = [n for n in listed if n != "locomo"]
     if "store" in listed:
         listed = [n for n in listed if n != "violet-repos"]
     return [n for n in ORDER if n in listed] + [n for n in listed if n not in ORDER]
+
+
+def fresh_phone_apps(cpio):
+    """Tiles on Home before any installs or edits (home/src/edit.rs)."""
+    core = {"music", "locomo", "recorder", "calculator", "compass", "notes",
+            "faceplate-notes", "maps", "arcade", "health", "pixels", "store",
+            "violet-repos", "settings", "missions"}
+    return [n for n in apps(cpio) if n in core] + ["suggest-community"]
 
 
 def _phone_size(i, n):
@@ -172,11 +180,11 @@ def open_icon(name):
 '''
 
 
-def viewer(script, cpio):
+def viewer(script, cpio, names=None):
     """`script` with VIEWER after its imports, and the icons in its environment."""
     import json
     import os
-    names = apps(cpio)
+    names = apps(cpio) if names is None else names
     os.environ["HOME_ICONS"] = json.dumps({n: icon(i, names) for i, n in enumerate(names)})
     os.environ["HOME_SCROLL_LIMIT"] = str(max_scroll(names))
     lines = script.splitlines(keepends=True)

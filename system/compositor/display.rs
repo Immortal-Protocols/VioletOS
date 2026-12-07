@@ -48,6 +48,10 @@ pub trait Hardware {
     fn classic_row(&mut self, client: u32, y: usize, out: &mut [u32; CLASSIC_W]);
     /// Scanout: PIXELS pixels, then TAIL_WORDS words.
     fn scanout(&mut self) -> &mut [u32];
+    /// Read the committed scanout row (the front buffer on page-flipped boards).
+    fn scanout_row(&mut self, y: usize) -> &[u32] {
+        &self.scanout()[y * W as usize..(y + 1) * W as usize]
+    }
     /// A wrapping counter and its rate.
     fn ticks(&mut self) -> u32;
     fn ticks_per_ms(&mut self) -> u32;
@@ -445,7 +449,7 @@ impl Compositor {
     /// Built-in app `client` (in front: Runtime forwards a present from no
     /// other, runtime/process.rs) changed rows first..end of its surface.
     // (never inlined: its two rows, 3.8 KB, would be in the frame of whatever took it in, Display's
-    // serve loop, and so under every other path on Display's two pages of stack)
+    // serve loop, and so under every other path on Display's stack)
     #[inline(never)]
     pub fn present_classic(&mut self, hw: &mut impl Hardware, client: u32, first: u32, end: u32) -> Result<Rect, Refusal> {
         // A built-in app repaints itself when it comes to the front, so the

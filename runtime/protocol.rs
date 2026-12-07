@@ -515,6 +515,35 @@ pub const LIP_CLOSE: u32 = 3;
 /// each: x (u16 LE), y (u16 LE), slot_id (u8), flags (bit 0: down, bit 1: primary,
 /// bits 2..4: controller event 0..=4). Only Open Runtime contacts are included.
 pub const SCREEN_TOUCH_SLOTS: u32 = 0x5c09;
+/// Explicit app-scoped screen share control at the trusted Display boundary.
+/// value SHARE_REVOKE (0): clear any active grant.
+/// value SHARE_CONSUME (1) with arg == foreground pid: authorize one frame capture
+/// (OK only if Display holds an active user-approved grant for that foreground pid
+/// while unlocked, awake, focused and uncovered; consumes a one-shot grant).
+pub const SCREEN_SHARE: u32 = 0x5c0b;
+pub const SHARE_REVOKE: u32 = 0;
+pub const SHARE_CONSUME: u32 = 1;
+/// One frozen composed frame. BEGIN returns a request ID in arg. STATUS and
+/// READ require that ID. READ returns the next 40 bytes (arg is the byte
+/// count), and the last chunk consumes the authorization. The signed Agent's
+/// process ID is in request data[0..4] on all operations.
+pub const SCREEN_SNAPSHOT: u32 = 0x5c0c;
+pub const SNAPSHOT_BEGIN: u32 = 0;
+pub const SNAPSHOT_STATUS: u32 = 1;
+pub const SNAPSHOT_READ: u32 = 2;
+pub const SNAPSHOT_CANCEL: u32 = 3;
+/// Open Runtime checked a persistent user grant for the authenticated pairing.
+pub const SNAPSHOT_BEGIN_GRANTED: u32 = 4;
+/// Settings asks for trusted confirmation of a persistent grant, with no capture.
+pub const SNAPSHOT_ASK_GRANT: u32 = 5;
+pub const SNAPSHOT_TAKE_GRANT: u32 = 6;
+/// STATUS response op when the user explicitly pressed Cancel.
+pub const SNAPSHOT_DECLINED: u32 = 0x100;
+/// BEGIN response op for a screen with credential entry or a pairing code.
+pub const SNAPSHOT_PROTECTED: u32 = 0x101;
+pub const SNAPSHOT_W: usize = 360;
+pub const SNAPSHOT_H: usize = 800;
+pub const SNAPSHOT_BYTES: usize = SNAPSHOT_W * SNAPSHOT_H * 3;
 pub const TOUCH_SLOTS: usize = 6;
 pub const SYNC_FOCUSED: u32 = 1;
 pub const SYNC_APP: u32 = 2;
@@ -539,6 +568,8 @@ pub const ST_STARTED: u32 = 1 << 15;
 pub const ST_CHECKING: u32 = 1 << 16;
 /// Multi-touch contacts active or transitioning (call SCREEN_TOUCH_SLOTS).
 pub const ST_MULTI: u32 = 1 << 17;
+/// Display holds an active user-authorized app-scoped screen share grant.
+pub const ST_SCREEN_SHARE: u32 = 1 << 18;
 /// The passcode was set, changed or removed (ST_PIN_SET says which).
 pub const EV_CHANGED: u32 = 1;
 /// The passcode opened the volume just now: load /data.
@@ -560,6 +591,8 @@ pub const EV_VOICE_RIGHT: u32 = 512;
 pub const EV_AGENT_OPEN: u32 = 1024;
 /// The top strip pushed up while the agent is there: the agent goes away.
 pub const EV_AGENT_AWAY: u32 = 2048;
+/// Display revoked an active screen-share grant (band indicator tap, lock, sleep, etc.).
+pub const EV_SCREEN_REVOKED: u32 = 4096;
 /// Voice glow state flags in SCREEN_SYNC request tail[4].
 pub const VOICE_ACTIVE: u8 = 1;
 pub const VOICE_MUTED: u8 = 2;

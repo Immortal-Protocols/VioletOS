@@ -122,6 +122,9 @@ impl Frames {
     /// One of `owner`'s mappings of page `index` is gone. False (and nothing
     /// changes) if `owner` does not hold the page.
     pub fn release(&mut self, owner: u32, index: u32) -> bool {
+        if owner == 0 || owner >= SEALED_ORPHAN {
+            return false;
+        }
         match self.held.get_mut(index as usize) {
             Some(e) if *e != 0 && *e >> COUNT_BITS == owner => {
                 *e = if *e & COUNT == 1 { 0 } else { *e - 1 };

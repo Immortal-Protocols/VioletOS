@@ -78,6 +78,9 @@ impl Hardware for Board {
             self.screen[a..b].copy_from_slice(&src[a..b]);
         }
     }
+    fn open_surface(&mut self, buf: usize) -> Option<&[u32]> {
+        self.layer_capable.then_some(if buf == 1 { &self.surface1 } else { &self.surface })
+    }
     fn has_open_layer(&mut self) -> bool {
         self.layer_capable
     }

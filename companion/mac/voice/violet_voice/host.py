@@ -241,7 +241,11 @@ class VoiceServer:
                         png = self.phone.screenshot_png()
                         if png:
                             return {"ok": True, "png_b64": base64.b64encode(png).decode("ascii")}
-                        return {"ok": False, "error": "No screenshot available"}
+                        return {
+                            "ok": False,
+                            "status": getattr(self.phone, "look_status", "") or "unavailable",
+                            "error": getattr(self.phone, "look_error", "") or "No screenshot available",
+                        }
                     except Exception as exc:
                         return {"ok": False, "error": str(exc)}
                 res, _ = conductor._conversation_tool(name, args)

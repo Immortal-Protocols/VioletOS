@@ -9,10 +9,39 @@
 use serde_json::{json, Value};
 use std::time::Duration;
 
+/// Maximum raw PNG bytes before base64 so the JSON record stays safely under
+/// the Chariot relay's 1 MiB message limit (680 KiB * 4/3 ≈ 907 KiB).
+const MAX_PNG_BYTES: usize = 680 * 1024;
+/// How long to wait for the user to answer Display's trusted consent prompt.
+const CONSENT_WAIT_POLLS: usize = 60;
+const CONSENT_POLL_MS: u64 = 200;
+
 /// The answer to one phone command.
-pub fn run(action: &str, args: &Value, shot: &mut u64) -> Value {
+pub fn run(action: &str, args: &Value, shot: &mut u64, pairing: Option<&str>, connected: impl Fn() -> bool) -> Value {
     match action {
-        "screenshot" => screenshot(shot),
+        "screenshot_display" => screenshot_display(shot, pairing, connected),
+        "screenshot" if args["mode"].as_str() == Some("display") => screenshot_display(shot, pairing, connected),
+        "screenshot" => {
+            let mode = args["mode"].as_str().unwrap_or("app");
+            screenshot(shot, mode)
+        }
+        "screen_share_stop" => {
+            let r = violet::sys("screen-share stop");
+            if r.starts_with("ok") {
+                json!({"status": "ok", "sharing": false})
+            } else {
+                json!({"status": "failed", "reason": r.trim_start_matches("error ").trim()})
+            }
+        }
+        "screen_share_status" => {
+            let r = violet::sys("screen-share status");
+            let f: Vec<&str> = r.split_whitespace().collect();
+            match f.as_slice() {
+                ["active", app, mode, ..] => json!({"status": "ok", "sharing": true, "app": app, "mode": mode}),
+                ["off", ..] => json!({"status": "ok", "sharing": false}),
+                _ => json!({"status": "unavailable", "errorCode": r.trim()}),
+            }
+        }
         "gesture" => gesture(args),
         "open_app" => {
             let name = args["app"].as_str().unwrap_or("");
@@ -24,7 +53,7 @@ pub fn run(action: &str, args: &Value, shot: &mut u64) -> Value {
                 return json!({"status": "failed", "reason": r.trim_start_matches("error ").trim()});
             }
             std::thread::sleep(Duration::from_millis(900));
-            json!({"status": "opened", "observation": screenshot(shot)})
+            json!({"status": "opened", "observation": screenshot(shot, "app")})
         }
         "home" => {
             violet::sys("home");
@@ -32,12 +61,12 @@ pub fn run(action: &str, args: &Value, shot: &mut u64) -> Value {
             json!({"status": "action_accepted"})
         }
         "list_apps" => json!({"status": "ok", "apps": apps()}),
-        // The app in front, without an image: Rose's life works in apps only while the phone sits on Home.
+        // The app in front, without capturing pixels: Rose's life works in apps only while the phone sits on Home.
         "front" => {
-            let r = violet::sys("screenshot");
+            let r = violet::sys("front");
             let f: Vec<&str> = r.split_whitespace().collect();
             match f.as_slice() {
-                ["ok", _, _, _, _, front, ..] => json!({"status": "ok", "packageName": front}),
+                ["ok", front, ..] => json!({"status": "ok", "packageName": front}),
                 _ => json!({"status": "unavailable", "errorCode": r.trim()}),
             }
         }
@@ -45,24 +74,135 @@ pub fn run(action: &str, args: &Value, shot: &mut u64) -> Value {
     }
 }
 
-/// What the panel shows, as a PNG at half size.
-fn screenshot(shot: &mut u64) -> Value {
-    let r = violet::sys("screenshot");
+/// Map a `/dev/violet/sys` screenshot refusal to a structured protocol response.
+fn screenshot_error(raw: &str) -> Value {
+    let code = raw.trim().strip_prefix("error ").unwrap_or(raw.trim());
+    match code {
+        "credential_active" => json!({"status": "restricted", "errorCode": code, "reason": "Finish or cancel credential entry or Bluetooth pairing before sharing."}),
+        "display_busy" => json!({"status": "unavailable", "errorCode": code, "reason": "The display is off or changing. Try again with the screen awake and steady."}),
+        "denied" => json!({"status": "denied", "errorCode": "consent_denied", "reason": "Screen sharing was declined on the phone."}),
+        "consent_required" | "pending" => json!({"status": "consent_required", "errorCode": "consent_timeout", "reason": "Approve the screen-sharing prompt on your phone and try again."}),
+        "sensitive_ui" => json!({"status": "restricted", "errorCode": "sensitive_ui", "reason": "Sensitive system screens cannot be shared."}),
+        "wrong_app" => json!({"status": "restricted", "errorCode": "wrong_app", "reason": "Screen sharing is limited to the authorized app. Switch back to that app or stop sharing first."}),
+        "revoked" => json!({"status": "revoked", "errorCode": "revoked", "reason": "Screen sharing was revoked."}),
+        "locked" | "busy" | "the open apps are not on screen" => json!({"status": "locked", "errorCode": "locked", "reason": "Unlock the phone and close system overlays first."}),
+        _ => json!({"status": "unavailable", "errorCode": code, "reason": code}),
+    }
+}
+
+/// Downsample an RGB image by 2x in each dimension.
+fn downsample2(w: u32, h: u32, rgb: &[u8]) -> (u32, u32, Vec<u8>) {
+    let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
+    let mut out = Vec::with_capacity((nw * nh * 3) as usize);
+    for y in 0..nh {
+        let sy = (y * 2) as usize;
+        for x in 0..nw {
+            let sx = (x * 2) as usize;
+            let at = (sy * w as usize + sx) * 3;
+            out.extend_from_slice(&rgb[at..at + 3]);
+        }
+    }
+    (nw, nh, out)
+}
+
+/// Encode an RGB frame as PNG, stepping down once if needed to fit the relay message cap.
+fn encode_png_bounded(w: u32, h: u32, rgb: &[u8]) -> (u32, u32, Vec<u8>) {
+    let data = png(w, h, rgb);
+    if data.len() <= MAX_PNG_BYTES || w < 2 || h < 2 {
+        return (w, h, data);
+    }
+    let (nw, nh, small) = downsample2(w, h, rgb);
+    (nw, nh, png(nw, nh, &small))
+}
+
+/// What the explicitly authorized foreground app shows, as a PNG at half size.
+fn screenshot(shot: &mut u64, mode: &str) -> Value {
+    let cmd = if mode == "once" { "screenshot once" } else { "screenshot" };
+    let mut r = violet::sys(cmd);
+    let mut polls = 0;
+    while matches!(r.trim(), "error consent_required" | "error pending") && polls < CONSENT_WAIT_POLLS {
+        std::thread::sleep(Duration::from_millis(CONSENT_POLL_MS));
+        r = violet::sys(cmd);
+        polls += 1;
+    }
+    read_screenshot(shot, &r, "/tmp/.agent-screen")
+}
+
+fn screenshot_display(shot: &mut u64, pairing: Option<&str>, connected: impl Fn() -> bool) -> Value {
+    const PATH: &str = "/tmp/.agent-display";
+    static CAPTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Ok(_capture) = CAPTURE.try_lock() else { return screenshot_error("error display_busy") };
+    let _ = std::fs::remove_file(PATH);
+    let Some(pairing) = pairing else { return screenshot_error("error revoked") };
+    let begin_command = format!("screenshot display paired {pairing}");
+    let mut begin = String::new();
+    for _ in 0..10 {
+        if !connected() {
+            return screenshot_error("error revoked");
+        }
+        begin = violet::sys(&begin_command);
+        if begin.trim() != "error display_busy" {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(37));
+    }
+    let Some(id) = begin.trim().strip_prefix("pending ").and_then(|s| s.parse::<u32>().ok()) else {
+        return screenshot_error(&begin);
+    };
+    let cmd = format!("screenshot display {id}");
+    for _ in 0..CONSENT_WAIT_POLLS {
+        std::thread::sleep(Duration::from_millis(CONSENT_POLL_MS));
+        if !connected() {
+            break;
+        }
+        let r = violet::sys(&cmd);
+        if r.starts_with("pending ") {
+            continue;
+        }
+        if connected() {
+            let mut result = read_screenshot(shot, &r, PATH);
+            if result["status"] == "ok" {
+                result["releaseTicket"] = json!(id);
+            }
+            return result;
+        }
+        break;
+    }
+    violet::sys(&format!("{cmd} cancel"));
+    let _ = std::fs::remove_file(PATH);
+    screenshot_error(if connected() { "error pending" } else { "error revoked" })
+}
+
+/// Recheck the grant at the point the main loop hands the result to the paired link.
+pub fn release_display(result: &mut Value) {
+    if let Some(id) = result.as_object_mut().and_then(|fields| fields.remove("releaseTicket")).and_then(|v| v.as_u64()) {
+        if violet::sys(&format!("screen-access release {id}")) != "ok" {
+            *result = screenshot_error("error revoked");
+        }
+    }
+}
+
+fn read_screenshot(shot: &mut u64, r: &str, path: &str) -> Value {
     let f: Vec<&str> = r.split_whitespace().collect();
     if f.first() != Some(&"ok") || f.len() < 6 {
-        return json!({"status": "unavailable", "errorCode": r.trim()});
+        let _ = std::fs::remove_file(path);
+        return screenshot_error(r);
     }
     let num = |i: usize| f[i].parse::<u32>().unwrap_or(0);
     let (w, h, dw, dh) = (num(1), num(2), num(3), num(4));
-    let Ok(rgb) = std::fs::read("/tmp/.agent-screen") else {
+    let rgb = std::fs::read(path);
+    let _ = std::fs::remove_file(path);
+    let Ok(rgb) = rgb else {
         return json!({"status": "unavailable", "errorCode": "no screen image"});
     };
     if rgb.len() != (w * h * 3) as usize {
         return json!({"status": "unavailable", "errorCode": "short screen image"});
     }
+    let (ew, eh, encoded) = encode_png_bounded(w, h, &rgb);
     *shot += 1;
-    json!({"status": "ok", "imageBase64": base64(&png(w, h, &rgb)), "width": w, "height": h,
-           "displayWidth": dw, "displayHeight": dh, "packageName": f[5], "screenshotId": format!("violet-{shot}")})
+    json!({"status": "ok", "imageBase64": base64(&encoded), "width": ew, "height": eh,
+           "displayWidth": dw, "displayHeight": dh, "packageName": f[5], "screenshotId": format!("violet-{shot}"),
+           "scope": if path == "/tmp/.agent-display" { "phone_display" } else { "app" }, "mimeType": "image/png"})
 }
 
 /// A tap ([x, y]) or a swipe ([x1, y1, x2, y2]) in display pixels.
@@ -156,5 +296,20 @@ mod tests {
         assert!(p.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert_eq!(&p[12..16], b"IHDR");
         assert!(p.ends_with(&[0xae, 0x42, 0x60, 0x82])); // IEND's CRC
+    }
+    #[test]
+    fn screenshot_error_maps_consent_and_isolation_codes() {
+        assert_eq!(super::screenshot_error("error denied")["errorCode"], "consent_denied");
+        assert_eq!(super::screenshot_error("error consent_required")["status"], "consent_required");
+        assert_eq!(super::screenshot_error("error sensitive_ui")["errorCode"], "sensitive_ui");
+        assert_eq!(super::screenshot_error("error wrong_app")["errorCode"], "wrong_app");
+        assert_eq!(super::screenshot_error("error revoked")["errorCode"], "revoked");
+        assert_eq!(super::screenshot_error("error locked")["status"], "locked");
+    }
+    #[test]
+    fn downsample2_halves_dimensions() {
+        let rgb = vec![10u8; 4 * 6 * 3];
+        let (w, h, out) = super::downsample2(4, 6, &rgb);
+        assert_eq!((w, h, out.len()), (2, 3, 2 * 3 * 3));
     }
 }
