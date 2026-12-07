@@ -85,6 +85,21 @@ def back_to_menu(what):
 until("Home starts", lambda: "home: ready" in everything(), 90)
 time.sleep(2)
 open_icon("settings")
+
+def settings_opened():
+    log = everything()
+    return "home: opening settings" in log or "settings: root shown, city=" in log
+
+# On a slow boot Home may report ready before its first tap is handled.
+# Retry the Home tile once if no launch was recorded. Once Home opens
+# Settings, wait for the focused root and verify it as usual.
+deadline = time.monotonic() + 8
+while not settings_opened() and time.monotonic() < deadline:
+    time.sleep(0.05)
+if not settings_opened():
+    print("Home did not report opening Settings; retrying the tile tap", file=sys.stderr)
+    open_icon("settings")
+until("Home opens Settings", settings_opened, 12)
 until("Settings root shown", lambda: "settings: root shown, city=" in everything(), 60)
 if STAGE == "second":
     if "settings: root shown, city=New York" not in everything():
