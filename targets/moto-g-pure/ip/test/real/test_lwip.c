@@ -70,7 +70,7 @@ static struct conn {
   // The window this phone advertised last, and the segments it sent.
   unsigned wnd, seen;
 } conns[512];
-static unsigned conn_count, syns, queries, answer_names, resets;
+static unsigned conn_count, syns, queries, answer_names, resets, peer_wscale;
 static char asked_names[512][64];
 static struct conn *conn_at(unsigned port, unsigned host, unsigned from) {
   for (unsigned k = 0; k < conn_count; k++)
@@ -80,16 +80,23 @@ static struct conn *conn_at(unsigned port, unsigned host, unsigned from) {
 static struct conn *conn_of(unsigned port, unsigned host) { return conn_at(port, host, 80); }
 static void segment(struct conn *c, unsigned flags, const void *data, unsigned n) {
   unsigned char t[1500] = {0};
+  unsigned opt_len = (flags & 2) && peer_wscale ? 4 : 0;
   put16(t, c->from);
   put16(t + 2, c->port);
   put32(t + 4, c->mine);
   put32(t + 8, c->theirs);
-  t[12] = 5 << 4;
+  t[12] = (unsigned char)((5 + opt_len / 4) << 4);
   t[13] = flags;
   put16(t + 14, 65535);
-  memcpy(t + 20, data, n);
+  if (opt_len) {
+    t[20] = 1;
+    t[21] = 3;
+    t[22] = 3;
+    t[23] = 7;
+  }
+  memcpy(t + 20 + opt_len, data, n);
   c->mine += n + !!(flags & 2) + !!(flags & 1);
-  inject(c->host, 6, t, 20 + n);
+  inject(c->host, 6, t, 20 + opt_len + n);
 }
 static int was_asked(const char *name) {
   for (unsigned k = 0; k < queries; k++)
@@ -257,7 +264,7 @@ static void a_listener_takes_connections_from_the_network(void) {
   assert(state(6) == OPEN && slot(6)->local_ip == ip4(192, 168, 1, 50) && slot(6)->local_port == 50000);
   assert(slot(5)->waiting == 1);
   // The accept opens the window, and the peer sends again.
-  assert(a->wnd == TCP_WND);
+  assert(a->wnd == (TCP_WND > 0xffff ? 0xffff : TCP_WND));
   a->mine -= 5;
   segment(a, 0x18, "hello", 5);
   for (int k = 0; k < 8 && ready(6) < 5; k++) step(250);
@@ -467,6 +474,36 @@ int main(void) {
   RUN(a_listener_takes_connections_from_the_network);
   RUN(parked_connections_hold_no_pool_buffers);
   RUN(a_peer_fin_leaves_the_send_half_open);
+#if LWIP_WND_SCALE && TCP_RCV_SCALE > 0
+  // Peer negotiates RFC 1323 window scaling: verify > 64 KiB arrives before
+  // any app read and credit() reopens the scaled window across drains.
+  peer_wscale = 1;
+  start(0, CMD_CONNECT, ip4(203, 0, 113, 9), 80, NULL);
+  assert(opens(0));
+  struct conn *ws = conn_of(s[0].pcb->local_port, ip4(203, 0, 113, 9));
+  assert(ws && (s[0].pcb->flags & TF_WND_SCALE));
+  assert(ws->wnd == (TCP_WND >> TCP_RCV_SCALE));
+  static unsigned char bulk[196608];
+  for (unsigned k = 0; k < sizeof bulk; k++) bulk[k] = (unsigned char)(k * 13 + 5);
+  for (unsigned off = 0; off < sizeof bulk; off += 1460) {
+    unsigned n = sizeof bulk - off;
+    if (n > 1460) n = 1460;
+    segment(ws, 0x18, bulk + off, n);
+  }
+  step(5);
+  assert(ready(0) == sizeof bulk);
+  static unsigned char got[196608];
+  for (unsigned k = 0; k < sizeof got; k++) got[k] = rx_ring(0)[(slot(0)->rx_tail + k) % RX];
+  assert(!memcmp(got, bulk, sizeof bulk));
+  slot(0)->rx_tail += sizeof bulk;
+  step(5);
+  assert(s[0].owed == 0 && ws->wnd >= ((TCP_WND - s[0].pcb->mss) >> TCP_RCV_SCALE));
+  assert(ws->wnd <= (TCP_WND >> TCP_RCV_SCALE));
+  start(0, CMD_CLOSE, 0, 0, NULL);
+  step(5);
+  peer_wscale = 0;
+  printf("ok   scaled_window_accepts_more_than_64k\n");
+#endif
   puts("sockets.c with lwIP: all tests passed");
   return 0;
 }

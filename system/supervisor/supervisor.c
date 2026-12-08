@@ -138,7 +138,9 @@ _Static_assert(PM_SLOT_TABLES != FAULT_SLOT && PM_SLOT_KERNEL2 != FAULT_SLOT &&
 // the 32-bit Open Runtime keeps its sockets itself and its catalog has no bridge.
 // The open apps' socket region (runtime/open/net.rs): wider rings on the
 // AArch64 handsets (see where they are mapped; fogona_supervisor.h's rows).
-#if (defined(VIOLET_MOTO) && VM_AARCH64) || defined(VIOLET_FOGONA)
+#ifdef VIOLET_FOGONA
+#define NET_EXTENT 0x883000u
+#elif defined(VIOLET_MOTO) && VM_AARCH64
 #define NET_EXTENT 0x24d000u
 #else
 #define NET_EXTENT 0xd0000u

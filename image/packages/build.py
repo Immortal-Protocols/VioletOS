@@ -427,8 +427,9 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 # 0x09500000 is a socket page on the Moto G Play 2024.
                 *(["--cfg", "qemu_board"] if target=="qemu" and name == "open" else []),
                 # The AArch64 handsets' wider socket rings (runtime/open/net.rs,
-                # Radio's VIOLET_WIDE_SOCKETS, the supervisor's mapping).
-                *(["--cfg", "wide_sockets"] if target in ("moto", "fogona") and name == "net" and arch == "aarch64" else []),
+                # Radio's VIOLET_WIDE_SOCKETS / VIOLET_FOGONA_WIDE_SOCKETS, the supervisor's mapping).
+                *(["--cfg", "wide_sockets"] if target == "moto" and name == "net" and arch == "aarch64" else []),
+                *(["--cfg", "fogona_wide_sockets"] if target == "fogona" and name == "net" and arch == "aarch64" else []),
                 # The AArch64 handset: Display shows the Open Runtime's surfaces
                 # as a DISP_OVL0 layer instead of copying them (system/compositor/
                 # planes.rs), with the supervisor confining the display engine's

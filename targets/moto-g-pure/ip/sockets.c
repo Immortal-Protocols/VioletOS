@@ -72,9 +72,15 @@
 #ifndef IP_ADDR4
 #define IP_ADDR4(ipaddr, a, b, c, d) IP4_ADDR(ip_2_ip4(ipaddr), (a), (b), (c), (d))
 #endif
+#ifndef TCP_WND_MAX
+#define TCP_WND_MAX(pcb) TCP_WND
+#endif
 #include <string.h>
 
-#ifdef VIOLET_WIDE_SOCKETS
+#ifdef VIOLET_FOGONA_WIDE_SOCKETS
+enum { SLOTS = 32, TX = 8192, RX = 262144, STRIDE = TX + RX };
+enum { HEADERS = 0x1000, HEADER = 512, NAME = 256, RINGS_A = 0x5000, FIRST = 0, RINGS_B = 0x43000 };
+#elif defined(VIOLET_WIDE_SOCKETS)
 enum { SLOTS = 32, TX = 8192, RX = 65536, STRIDE = TX + RX };
 enum { HEADERS = 0x1000, HEADER = 512, NAME = 256, RINGS_A = 0x5000, FIRST = 3, RINGS_B = 0x43000 };
 #else
@@ -103,7 +109,9 @@ enum { RESOLVE_MS = 5000, CONNECT_MS = 8000, RELAY_MS = 5000 };
 // The least a sending slot may have queued in lwIP, whatever its share.
 enum { MIN_SHARE = 256 };
 // The region of a supervisor that does not say how much it mapped (49 pages).
-#ifdef VIOLET_WIDE_SOCKETS
+#ifdef VIOLET_FOGONA_WIDE_SOCKETS
+enum { LEGACY_EXTENT = 0x31000, MAX_EXTENT = 0x900000 };
+#elif defined(VIOLET_WIDE_SOCKETS)
 enum { LEGACY_EXTENT = 0x31000, MAX_EXTENT = 0x300000 };
 #else
 enum { LEGACY_EXTENT = 0x31000, MAX_EXTENT = 0x100000 };
@@ -293,10 +301,13 @@ static void fail(int i, unsigned error) {
 // Reopen the TCP window for what the app has read: the window never offers
 // more than the ring has room for.
 static void credit(int i) {
+  if (!s[i].pcb) return;
   volatile struct slot *q = slot(i);
   unsigned used = q->rx_head - q->rx_tail + s[i].staged;
-  unsigned room = used < RX ? RX - used : 0, keep = room >= TCP_WND ? 0 : TCP_WND - room;
-  if (s[i].pcb && s[i].owed > keep) {
+  unsigned room = used < RX ? RX - used : 0;
+  unsigned wnd = TCP_WND_MAX(s[i].pcb);
+  unsigned keep = room >= wnd ? 0 : wnd - room;
+  while (s[i].owed > keep) {
     unsigned n = s[i].owed - keep;
     if (n > 0xffff) n = 0xffff;
     tcp_recved(s[i].pcb, n);
@@ -763,7 +774,12 @@ static void accept_start(int i) {
   tcp_backlog_accepted(pcb);
   tcp_setprio(pcb, TCP_PRIO_NORMAL);
   // Open the window it was parked with: the peer sends (again) now.
-  if (pcb->rcv_wnd < TCP_WND) tcp_recved(pcb, TCP_WND - pcb->rcv_wnd);
+  unsigned wnd = TCP_WND_MAX(pcb);
+  while (pcb->rcv_wnd < wnd) {
+    unsigned n = wnd - pcb->rcv_wnd;
+    if (n > 0xffff) n = 0xffff;
+    tcp_recved(pcb, n);
+  }
   s[i].pcb = pcb;
   tcp_nagle_disable(pcb);
   s[i].connected = 1;
