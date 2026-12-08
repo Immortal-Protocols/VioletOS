@@ -27,8 +27,38 @@ const ROWS: f32 = 5.0;
 /// The module of this deck: the width between the margins in four columns.
 const CELL: f32 = (HANDSET.width - 2.0 * layout::MARGIN - (COLS - 1.0) * GAP) / COLS;
 const TOP: f32 = HANDSET.height - HANDSET.safe_bottom - ROWS * CELL - (ROWS - 1.0) * GAP;
+
+/// (8 Dec) In Studio the keys are the studio's round keys (os/looks.css: `--fp-shape-key: 999px`),
+/// each a whole cell, the cells the page's gap apart (owner-calculator: 81 across, 4 apart,
+/// the deck 12 in and 12 over the foot).
+fn studio() -> bool {
+    fp::studio::on()
+}
+
+/// The gap between keys and the side of a cell: the tight seam, or Studio's gap.
+fn grid() -> (f32, f32) {
+    if studio() {
+        let gap = fp::studio::gap();
+        (gap, (HANDSET.width - 2.0 * layout::MARGIN - (COLS - 1.0) * gap) / COLS)
+    } else {
+        (GAP, CELL)
+    }
+}
+
+/// The top of the deck.
+fn top() -> f32 {
+    if studio() {
+        let (gap, cell) = grid();
+        HANDSET.height - HANDSET.safe_bottom - ROWS * cell - (ROWS - 1.0) * gap
+    } else {
+        TOP
+    }
+}
+
 /// The display zone rests on the deck: a seam over it, then the zone's own foot.
-const FOOT: f32 = TOP - layout::SEAM - layout::STACK_LG;
+fn foot() -> f32 {
+    top() - layout::SEAM - layout::STACK_LG
+}
 const RIGHT: f32 = HANDSET.width - layout::INSET;
 const ROOM: f32 = HANDSET.width - 2.0 * layout::INSET;
 /// A sideways swipe across the display this long removes the last digit.
@@ -38,11 +68,12 @@ const SWIPE: f32 = space::S24;
 fn cell(i: usize) -> (f32, f32, f32, f32) {
     let row = i / 4;
     let col = if i > 16 { i % 4 + 1 } else { i % 4 };
+    let ((gap, side), top) = (grid(), top());
     (
-        layout::MARGIN + col as f32 * (CELL + GAP),
-        TOP + row as f32 * (CELL + GAP),
-        if i == 16 { CELL * 2.0 + GAP } else { CELL },
-        CELL,
+        layout::MARGIN + col as f32 * (side + gap),
+        top + row as f32 * (side + gap),
+        if i == 16 { side * 2.0 + gap } else { side },
+        side,
     )
 }
 
@@ -55,6 +86,9 @@ const KEY: f32 = (HANDSET.width - 2.0 * layout::MARGIN - (COLS - 1.0) * layout::
 /// The key `i` itself in its cell: x, y, width, height, centred.
 fn key(i: usize) -> (f32, f32, f32, f32) {
     let (x, y, w, h) = cell(i);
+    if studio() {
+        return (x, y, w, h);
+    }
     let (kx, kw) = if i == 16 { (x, w) } else { (x + (w - KEY) / 2.0, KEY) };
     let even = |v: f32| (v * fp::SCALE).round_ties_even() / fp::SCALE;
     (even(kx), even(y + (h - KEY) / 2.0), kw, KEY)
@@ -66,7 +100,7 @@ fn cell_rect(i: usize) -> Rect {
 }
 
 fn display_rect() -> Rect {
-    fp::bounds(0.0, 0.0, HANDSET.width, TOP - layout::SEAM)
+    fp::bounds(0.0, 0.0, HANDSET.width, top() - layout::SEAM)
 }
 
 fn group(raw: &str) -> String {
@@ -280,7 +314,7 @@ const SUM_FOLLOWS: f32 = 0.74;
 /// figure's line, and lower by what the figure lost, times `SUM_FOLLOWS`.
 fn sum_top(scale: f32) -> f32 {
     let (display, sum) = (fp::t().display, sum_style());
-    FOOT - display.line - layout::STACK_SM - sum.line + (1.0 - scale) * display.line * SUM_FOLLOWS
+    foot() - display.line - layout::STACK_SM - sum.line + (1.0 - scale) * display.line * SUM_FOLLOWS
 }
 
 /// A figure space is as wide as a tabular figure.
@@ -319,8 +353,9 @@ fn figure(fonts: &Typography, value: &str, scale: f32) -> (Style, f32, f32) {
     let full = fp::t().display;
     let style = Style { size: full.size * scale, line: full.line * scale, ..full };
     // at full size the baseline stands on a whole pixel, half a pixel going down, as `label` sets it
-    let rest = (FOOT - full.line + baseline(fonts, full) + 0.5).floor();
-    let base = FOOT - scale * (FOOT - rest);
+    let foot = foot();
+    let rest = (foot - full.line + baseline(fonts, full) + 0.5).floor();
+    let base = foot - scale * (foot - rest);
     (style, RIGHT - tabular(fonts, style, value).1, base - baseline(fonts, style))
 }
 
@@ -389,6 +424,18 @@ impl Face {
                 continue;
             }
             let (word, tone) = self.calc.key(i);
+            if studio() {
+                let (x, y, w, h) = cell(i);
+                let pressed = self.held == Some(i);
+                // the key goes down on its spring as before: a disc smaller by its travel
+                let t = self.presses.travel(i as u64, pressed);
+                let (fill, ink) = studio_tones(tone, pressed);
+                canvas.fill(cell_rect(i), fp::studio::GROUND);
+                canvas.round_rect(fp::bounds(x + t, y + t, w - 2.0 * t, h - 2.0 * t), (h / 2.0 - t) * fp::SCALE, fill);
+                let style = fp::t().title;
+                fonts.label_mid(canvas, style, word, x, x + w, y + (h - style.line) / 2.0, ink);
+                continue;
+            }
             // The Calculator is never compact: its keys are the screen, a module each, and
             // their words stay in `title`. The shared key gives the plate, its tone and its
             // travel; it would set the word smaller when keys are compact, so the word is
@@ -402,6 +449,26 @@ impl Face {
         }
         fp::home_indicator(canvas);
         canvas.reset_clip();
+    }
+}
+
+/// Studio's round keys (owner-calculator): the digits the grey tile, the functions a darker
+/// grey, the operations near-black and equals black (the theme's accent); a key under a
+/// finger the pressed tile, a dark one #262626.
+fn studio_tones(tone: Tone, pressed: bool) -> (violet::Color, violet::Color) {
+    use fp::studio::{KEY_PRESSED, ON_KEY, PRESSED, TILE};
+    const WELL: violet::Color = 0xFFC8C8C8;
+    const WELL_PRESSED: violet::Color = 0xFFB8B8B8;
+    const STRONG: violet::Color = 0xFF1C1C1C;
+    let ink = fp::g().ink_1;
+    match (tone, pressed) {
+        (Tone::Well, false) => (WELL, ink),
+        (Tone::Well, true) => (WELL_PRESSED, ink),
+        (Tone::Strong, false) => (STRONG, ON_KEY),
+        (Tone::Accent, false) => (fp::studio::KEY, ON_KEY),
+        (Tone::Strong | Tone::Accent, true) => (KEY_PRESSED, ON_KEY),
+        (_, false) => (TILE, ink),
+        (_, true) => (PRESSED, ink),
     }
 }
 
@@ -510,7 +577,7 @@ fn main() {
                     face.calc.press(KEYS[i]);
                     full
                 } else if began.is_some_and(|(x, y, i)| {
-                    i.is_none() && y < fp::px(TOP) && ((e.x - x).abs() as f32) > SWIPE * fp::SCALE && (e.x - x).abs() > (e.y - y).abs()
+                    i.is_none() && y < fp::px(top()) && ((e.x - x).abs() as f32) > SWIPE * fp::SCALE && (e.x - x).abs() > (e.y - y).abs()
                 }) {
                     face.calc.backspace();
                     full
@@ -646,6 +713,20 @@ mod tests {
         assert_eq!(cell(18).1 + cell(18).3, HANDSET.height - HANDSET.safe_bottom);
     }
 
+    /// Studio (owner-calculator): round keys a whole cell each, 81 across and the page's gap
+    /// (4) apart, the zero a capsule over two cells.
+    #[test]
+    fn in_studio_the_keys_are_discs_81_across_4_apart() {
+        let _look = dressed(&[("form", "studio"), ("theme", "studio"), ("seam", "4")]);
+        assert_eq!(cell(0), (12.0, 367.0, 81.0, 81.0));
+        assert_eq!(cell(3), (267.0, 367.0, 81.0, 81.0));
+        assert_eq!(cell(16), (12.0, 707.0, 166.0, 81.0));
+        assert_eq!(key(18), cell(18));
+        assert_eq!(foot(), 339.0);
+        assert_eq!(studio_tones(Tone::Key, true).0, fp::studio::PRESSED);
+        assert_eq!(studio_tones(Tone::Strong, true).0, fp::studio::KEY_PRESSED);
+    }
+
     /// The keys are 81 squares centred in the 82.5 cells (calculator.json), on the device pixels
     /// the reference's picture has them: columns 26-188, 194-356, 364-526, 532-694 and rows
     /// 736-898, 906-1068, 1074-1236, 1244-1406, 1412-1574; the zero 24-358.
@@ -687,9 +768,9 @@ mod tests {
         assert!((x - layout::INSET).abs() < 0.01 && (x + tabular(&fonts, style, long).1 - RIGHT).abs() < 0.01);
         // at full size the line box rests on the foot of the display zone, on a whole pixel
         let (full, _, rest) = figure(&fonts, "945", 1.0);
-        assert_eq!((full.size, rest), (fp::t().display.size, (FOOT - fp::t().display.line).round()));
+        assert_eq!((full.size, rest), (fp::t().display.size, (foot() - fp::t().display.line).round()));
         // scaled, the baseline has come down towards that foot by the same share
-        let drop = |s: Style, t: f32| FOOT - (t + baseline(&fonts, s));
+        let drop = |s: Style, t: f32| foot() - (t + baseline(&fonts, s));
         assert!((drop(style, top) - scale * drop(full, rest)).abs() < 0.01);
         // on its way the type takes whole device pixels only
         assert_eq!(stepped(scale + 0.001) * fp::t().display.size * fp::SCALE, 117.0);
@@ -728,7 +809,7 @@ mod tests {
         assert!((sum_top(0.6) - (sum_top(1.0) + 0.4 * 88.0 * 0.74)).abs() < 1e-3);
         // and so it stays near the figure: the room between the sum and the figure's line grows
         // by only the rest (0.26) of what the figure lost
-        let gap = |s: f32| (FOOT - s * fp::t().display.line) - (sum_top(s) + sum.line);
+        let gap = |s: f32| (foot() - s * fp::t().display.line) - (sum_top(s) + sum.line);
         assert_eq!(gap(1.0), layout::STACK_SM);
         assert!((gap(0.6) - gap(1.0) - 0.4 * 88.0 * (1.0 - SUM_FOLLOWS)).abs() < 1e-3);
         // the sum's figures take the same room each
@@ -750,7 +831,7 @@ mod tests {
             let mut canvas = Canvas::new(violet::W, violet::H);
             let all = canvas.bounds();
             face.draw(&mut canvas, &fonts, all);
-            (0..fp::px(FOOT)).find(|&y| (fp::px(layout::INSET)..fp::px(RIGHT)).any(|x| canvas.get(x, y) | 0xff00_0000 == ink))
+            (0..fp::px(foot())).find(|&y| (fp::px(layout::INSET)..fp::px(RIGHT)).any(|x| canvas.get(x, y) | 0xff00_0000 == ink))
         };
         let short = first_row(&["1", "2", "+"]).unwrap();
         let long = first_row(&["1", "2", "3", "4", "5", "6", "7", "8", "9", "+"]).unwrap();
