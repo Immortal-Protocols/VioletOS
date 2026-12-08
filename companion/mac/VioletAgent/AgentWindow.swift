@@ -204,7 +204,11 @@ struct PairingGuide: View {
     private let tick = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     private var code: String? { host.showingCode ?? (preview ? "violet-agent:preview" : nil) }
-    private var relayDown: Bool { !preview && !host.relayUp && now.timeIntervalSince(shownAt) > 12 }
+    private var relayDown: Bool { !testing && !preview && !host.relayUp && now.timeIntervalSince(shownAt) > 12 }
+    /// a test build that can't read the pairing keys shows a test code; `--test-code` shows it anywhere
+    private var testing: Bool {
+        (!host.pairingKeysAvailable && !preview) || CommandLine.arguments.contains("--test-code")
+    }
 
     enum Path: String, CaseIterable { case phone = "Your phone", emulator = "The emulator" }
     @State private var path: Path = .phone
@@ -241,9 +245,14 @@ struct PairingGuide: View {
         VStack(spacing: 0) {
             ZStack {
                 RoundedRectangle(cornerRadius: 28, style: .continuous).fill(Color.white)
-                if !host.pairingKeysAvailable && !preview {
-                    Text("This copy of Violet can’t read the pairing keys in your Keychain (it is a test build, signed differently). Open the Violet you installed to pair.")
-                        .font(Violet.text(13)).foregroundStyle(Color.black.opacity(0.6)).multilineTextAlignment(.center).padding(26)
+                if testing, let png = qrPNG("violet-agent:test"), let image = NSImage(data: png) {
+                    // a test build can't read the pairing keys: a test code, so the page and the phone's scanner can be tried
+                    Image(nsImage: image).interpolation(.none).resizable().padding(22)
+                    Text("Test").font(Violet.text(11).weight(.medium)).foregroundStyle(Color.white)
+                        .padding(.horizontal, 9).frame(height: 22)
+                        .background(Capsule().fill(Color.black))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                        .padding(10)
                 } else if let code, let png = qrPNG(code), let image = NSImage(data: png) {
                     Image(nsImage: image).interpolation(.none).resizable().padding(22)
                         .opacity(relayDown ? 0.12 : 1)
@@ -259,6 +268,12 @@ struct PairingGuide: View {
             .padding(.top, 30)
             .animation(.easeOut(duration: 0.25), value: code)
             keys("On your phone", ["Ask the agent", "Scan the Mac’s code"]).padding(.top, 24)
+            if testing {
+                Text("A test code. This build is signed differently, so it can’t read the pairing keys in your Keychain and the code won’t pair. To pair for real, open the Violet you installed, or use the emulator.")
+                    .font(Violet.text(12.5)).foregroundStyle(Violet.inkFaint).multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 360).padding(.top, 14)
+            }
             if relayDown {
                 VStack(spacing: 10) {
                     Text("This Mac can’t reach the relay. Check the internet, then try again.")

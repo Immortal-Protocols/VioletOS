@@ -127,3 +127,31 @@ struct AgentRing: View {
         .accessibilityHidden(true)
     }
 }
+
+/// The app's icon: the ring, black dust on a white tile, as the studio look draws it.
+/// `--app-icon DIR` writes it at 1024 px (icon_1024.png); the asset catalog's sizes are scaled from it.
+enum RingIcon {
+    /// writes agent-<size>.png for every size the asset catalog uses; small sizes get heavier grains to stay legible
+    @MainActor static func write(to folder: URL) {
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for side in [16, 32, 64, 128, 256, 512, 1024] {
+            let s = Double(side)
+            let view = Canvas { g, size in
+                // the macOS icon grid: an 824 tile in 1024, with its continuous corners
+                let inset = s * 100 / 1024, tile = s - inset * 2
+                let rect = CGRect(x: inset, y: inset, width: tile, height: tile)
+                g.fill(Path(roundedRect: rect, cornerRadius: tile * 0.225, style: .continuous), with: .color(.white))
+                let e = RingEngine(points: side <= 64 ? 70 : 150)
+                e.step(to: Date(timeIntervalSinceReferenceDate: 0))
+                e.draw(&g, centre: CGPoint(x: s / 2, y: s / 2), size: tile * 1.02, colour: .black,
+                       grain: side <= 32 ? 4.2 : side <= 64 ? 3.2 : 2.3)
+            }
+            .frame(width: s, height: s)
+            let r = ImageRenderer(content: view)
+            r.scale = 1
+            guard let image = r.cgImage else { continue }
+            let rep = NSBitmapImageRep(cgImage: image)
+            try? rep.representation(using: .png, properties: [:])?.write(to: folder.appendingPathComponent("agent-\(side).png"))
+        }
+    }
+}

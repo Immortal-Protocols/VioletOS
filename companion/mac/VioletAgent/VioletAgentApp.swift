@@ -18,6 +18,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // `--app-icon DIR`: writes the ring icon and quits
+        if let i = CommandLine.arguments.firstIndex(of: "--app-icon"), i + 1 < CommandLine.arguments.count {
+            RingIcon.write(to: URL(fileURLWithPath: CommandLine.arguments[i + 1]))
+            exit(0)
+        }
         AppDelegate.shared.start()
         // `--emulator`: the VioletOS emulator starts with the app
         if CommandLine.arguments.contains("--emulator") { Emulator.shared.start() }

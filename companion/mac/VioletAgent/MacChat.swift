@@ -225,39 +225,57 @@ final class MacChat: ObservableObject {
         var position: Double = 1
         /// the source as it streams in
         var code = ""
+        /// the app's folder name (python/NAME)
+        var name = "app"
+        /// how often the writer was asked to fix a failed check
+        var fixes = 0
+        /// the screen the check drew
+        var preview: NSImage?
+        /// on a phone at the end
+        var installed = false
     }
 
     @Published private(set) var builds: [MacBuild] = []
     private var writers: [String: Codex] = [:]
 
-    func build(title: String, brief: String) {
+    /// installs a checked app on a paired phone: name, title, the folder it was written in, and the answer
+    typealias Installer = (_ name: String, _ title: String, _ folder: URL, _ done: @escaping (Bool, String) -> Void) -> Void
+
+    func build(title: String, brief: String, install: Installer? = nil) {
         guard !builds.contains(where: { $0.title == title && $0.status == .running }) else { return }
         guard let binary = Codex.cloudBinary() else { status = .failed("Codex isn’t on this Mac, so nothing can be written here."); return }
         let id = UUID().uuidString
-        let slug = title.lowercased().filter { $0.isLetter || $0.isNumber }
-        let folder = workspace.deletingLastPathComponent().appendingPathComponent("mac-builds/\(slug)-\(id.prefix(6))")
+        let slug = String(title.lowercased().filter { $0.isLetter || $0.isNumber }.prefix(12))
+        let name = slug.isEmpty ? "app" : slug
+        let folder = workspace.deletingLastPathComponent().appendingPathComponent("mac-builds/\(name)-\(id.prefix(6))")
         try? FileManager.default.createDirectory(at: folder.deletingLastPathComponent(), withIntermediateDirectories: true)
-        // the phone builder's workspace, as it starts (its AGENTS.md, build tools and examples): a clone, so it costs nothing
+        // the phone builder's workspace, as it starts (its guide, build script and examples): a clone, so it costs nothing
         let template = AppDelegate.shared.repo.appendingPathComponent("build/agent-workspace-template")
         if (try? FileManager.default.copyItem(at: template, to: folder)) == nil {
             try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         }
-        builds.append(MacBuild(id: id, title: title, brief: brief, started: Date(), folder: folder))
+        var b = MacBuild(id: id, title: title, brief: brief, started: Date(), folder: folder)
+        b.name = name
+        builds.append(b)
+        installers[id] = install
         let login = CodexLogin(home: codexHome, binary: binary)
         try? login.prepare()
-        // The writer answers in text, the source itself, so it needs none of Codex's tools: Violet's app guide and its
-        // example app go in with the request, and the code streams into the build as it is written.
-        let guide = (try? String(contentsOf: folder.appendingPathComponent("AGENTS.md"), encoding: .utf8))
-            .flatMap { g in g.range(of: "### The phone, from Rust").map { String(g[$0.lowerBound...].prefix(6000)) } } ?? ""
-        let example = (try? String(contentsOf: folder.appendingPathComponent("apps/example/src/main.rs"), encoding: .utf8)) ?? ""
+        // A Python app: it needs no compiler, ./build checks it on this Mac, and the writer answers in text, so none of
+        // Codex's tools are needed. The guide's Python part and its working example go in with the request.
+        let agents = (try? String(contentsOf: folder.appendingPathComponent("AGENTS.md"), encoding: .utf8)) ?? ""
+        let recipe = agents.range(of: "## Python recipe").map { String(agents[$0.lowerBound...].prefix(2500)) } ?? ""
+        let guide = agents.range(of: "### The phone, from Python").map { String(agents[$0.lowerBound...].prefix(3500)) } ?? ""
+        let example = (try? String(contentsOf: folder.appendingPathComponent("python/tally/main.py"), encoding: .utf8)) ?? ""
         let c = Codex("writer", workspace: folder, instructions: """
-        You write one small app for VioletOS, an open phone system, in Rust with only std and the violet crate. \
-        Answer with the complete contents of src/main.rs and nothing else: no prose, no markdown fences, no tools. \
-        One screen, readable, with short comments. Follow the guide and the example app below exactly.
+        You write one small app for VioletOS, an open phone system, as one Python file (main.py) for its phone. \
+        Answer with the complete contents of main.py and nothing else: no prose, no markdown fences, no tools. \
+        One screen, readable, with short comments. Use only what the guide and the working example below use.
+
+        \(recipe)
 
         \(guide)
 
-        The example app, src/main.rs:
+        The working example, python/tally/main.py:
         \(example)
         """, tools: [], sandbox: "read-only", effort: "medium")
         c.onActivity = { [weak self] a in
@@ -266,8 +284,8 @@ final class MacChat: ObservableObject {
         c.onDelta = { [weak self] _, delta in
             self?.updateBuild(id) { b in
                 if b.code.isEmpty {
-                    b.steps.append("Read how Violet apps are made")
-                    b.detail = "Writing src/main.rs"
+                    if !b.steps.contains("Read how Violet apps are made") { b.steps.append("Read how Violet apps are made") }
+                    b.detail = "Writing main.py"
                     b.position = 2
                 }
                 b.code += delta
@@ -275,23 +293,8 @@ final class MacChat: ObservableObject {
         }
         c.onMessage = { [weak self] _, text in self?.updateBuild(id) { $0.code = text } }
         c.onTurnEnd = { [weak self] ok in
-            guard let self, let b = self.builds.first(where: { $0.id == id }) else { return }
-            let source = Self.unfenced(b.code)
-            let lines = source.split(separator: "\n", omittingEmptySubsequences: false).count
-            let saved = ok && source.contains("fn main") ? self.save(source, title: title, slug: slug, in: folder) : false
-            self.updateBuild(id) { b in
-                b.code = source
-                b.status = saved ? .done : .failed
-                b.position = saved ? 3 : 2
-                if saved {
-                    b.steps.append("Wrote it: \(lines) lines of Rust")
-                    b.detail = ""
-                } else {
-                    b.detail = ok ? "The answer wasn’t a whole app. Try again." : "ChatGPT didn’t finish writing it. Try again."
-                }
-            }
-            self.writers[id]?.stop()
-            self.writers[id] = nil
+            guard let self else { return }
+            Task { @MainActor in await self.check(id, ok: ok) }
         }
         writers[id] = c
         c.start(login: login, account: { _ in }, ready: { [weak self, weak c] error in
@@ -305,6 +308,67 @@ final class MacChat: ObservableObject {
         })
     }
 
+    private var installers: [String: Installer] = [:]
+
+    /// Saves what was written, builds and checks it here; a failed check goes back to the writer (twice at most);
+    /// a good one is installed on the phone when there is one.
+    @MainActor private func check(_ id: String, ok: Bool) async {
+        guard let b = builds.first(where: { $0.id == id }) else { return }
+        let source = Self.unfenced(b.code)
+        guard ok, source.contains("violet") else {
+            finishWriter(id)
+            return updateBuild(id) { $0.status = .failed; $0.detail = ok ? "The answer wasn’t a whole app. Try again." : "ChatGPT didn’t finish writing it. Try again." }
+        }
+        let lines = source.split(separator: "\n", omittingEmptySubsequences: false).count
+        let app = b.folder.appendingPathComponent("python/\(b.name)")
+        try? FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
+        try? source.write(to: app.appendingPathComponent("main.py"), atomically: true, encoding: .utf8)
+        try? b.title.write(to: app.appendingPathComponent("app.txt"), atomically: true, encoding: .utf8)
+        updateBuild(id) { b in
+            b.code = source
+            if !b.steps.contains(where: { $0.hasPrefix("Wrote it") }) { b.steps.append("Wrote it: \(lines) lines of Python") }
+            b.detail = "Building it and trying it on a test screen"
+            b.position = 3
+        }
+        let built = await MacAppBuild.run(b.name, in: b.folder)
+        guard built.ok else {
+            if b.fixes < 2, let writer = writers[id] {
+                // the error goes back to the writer once or twice: it answers with the whole file again
+                updateBuild(id) { b in b.fixes += 1; b.code = ""; b.steps.append("Fixing what the check found"); b.detail = "Fixing it" }
+                writer.say("The build failed with this. Answer with the corrected main.py only.\n\n\(built.error)")
+                return
+            }
+            finishWriter(id)
+            return updateBuild(id) { $0.status = .failed; $0.detail = "It didn’t pass its check: " + String(built.error.suffix(300)) }
+        }
+        finishWriter(id)
+        let picture = MacAppBuild.preview(b.name, in: b.folder)
+        updateBuild(id) { b in
+            b.steps.append("Built it and tried it: \(built.check.isEmpty ? "it ran" : built.check)")
+            b.preview = picture
+            b.detail = ""
+        }
+        guard let install = installers[id] else {
+            return updateBuild(id) { $0.status = .done; $0.position = 3 }
+        }
+        updateBuild(id) { $0.detail = "Putting it on your phone"; $0.position = 3.6 }
+        install(b.name, b.title, b.folder) { [weak self] ok, text in
+            DispatchQueue.main.async {
+                self?.updateBuild(id) { b in
+                    b.status = ok ? .done : .failed
+                    b.position = ok ? 4 : 3.6
+                    b.installed = ok
+                    if ok { b.steps.append("On your phone"); b.detail = "" } else { b.detail = text }
+                }
+            }
+        }
+    }
+
+    private func finishWriter(_ id: String) {
+        writers[id]?.stop()
+        writers[id] = nil
+    }
+
     /// The source without the fences a model sometimes adds anyway.
     static func unfenced(_ text: String) -> String {
         var lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
@@ -313,30 +377,24 @@ final class MacChat: ObservableObject {
         return lines.joined(separator: "\n")
     }
 
-    /// The app as the builder makes one: apps/NAME with the example's Cargo.toml (renamed), app.txt and src/main.rs.
-    private func save(_ source: String, title: String, slug: String, in folder: URL) -> Bool {
-        let fm = FileManager.default
-        let name = String(slug.prefix(12)).isEmpty ? "app" : String(slug.prefix(12))
-        let app = folder.appendingPathComponent("apps/\(name)")
-        do {
-            try fm.createDirectory(at: app.appendingPathComponent("src"), withIntermediateDirectories: true)
-            if let cargo = try? String(contentsOf: folder.appendingPathComponent("apps/example/Cargo.toml"), encoding: .utf8) {
-                let renamed = cargo.replacingOccurrences(of: #"name\s*=\s*"[^"]*""#, with: "name = \"\(name)\"", options: .regularExpression)
-                try renamed.write(to: app.appendingPathComponent("Cargo.toml"), atomically: true, encoding: .utf8)
-            }
-            try title.write(to: app.appendingPathComponent("app.txt"), atomically: true, encoding: .utf8)
-            try source.write(to: app.appendingPathComponent("src/main.rs"), atomically: true, encoding: .utf8)
-            return true
-        } catch { return false }
-    }
-
     private var handed: Set<String> = []
 
-    /// Gives the apps written here to a phone that can build them, once each.
-    func handOff(_ build: (String, String) -> Void) {
-        for b in builds where b.status == .done && !handed.contains(b.id) {
+    /// Installs the apps checked here before a phone was paired, once each.
+    func handOff(_ install: @escaping Installer) {
+        for b in builds where b.status == .done && !b.installed && !handed.contains(b.id) {
             handed.insert(b.id)
-            build(b.title, b.brief)
+            let id = b.id
+            updateBuild(id) { $0.detail = "Putting it on your phone"; $0.status = .running; $0.position = 3.6 }
+            install(b.name, b.title, b.folder) { [weak self] ok, text in
+                DispatchQueue.main.async {
+                    self?.updateBuild(id) { b in
+                        b.status = ok ? .done : .failed
+                        b.installed = ok
+                        b.position = ok ? 4 : 3.6
+                        if ok { b.steps.append("On your phone"); b.detail = "" } else { b.detail = text }
+                    }
+                }
+            }
         }
     }
 
@@ -378,8 +436,9 @@ final class MacChat: ObservableObject {
                                       seconds: b.status == .running ? nil : Date().timeIntervalSince(b.started),
                                       started: b.status == .running ? b.started : nil, canStop: b.status == .running,
                                       retryLabel: b.status == .failed || b.status == .stopped ? "try again" : nil)
-            card.code = b.code.isEmpty ? nil : "// src/main.rs\n" + Self.unfenced(b.code)
-            card.installed = false
+            card.code = b.code.isEmpty ? nil : "# main.py\n" + Self.unfenced(b.code)
+            card.installed = b.installed
+            card.preview = b.preview
             out.append(ConversationItem(id: b.id, at: b.started, kind: .build(card)))
         }
         return out.sorted { $0.at < $1.at }

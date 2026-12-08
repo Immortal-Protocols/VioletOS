@@ -1427,6 +1427,27 @@ final class AgentModel: ObservableObject {
         return true
     }
 
+    /// An app written and checked on this Mac (MacChat), installed on this phone: copied into the phone's app
+    /// workspace, built there with `./build` (no Codex tools needed for a Python app), and handed to the same install
+    /// the builder's install_app uses.
+    func installMacApp(name: String, title: String, from folder: URL, _ done: @escaping (Bool, String) -> Void) {
+        Task { @MainActor in
+            guard await self.ensureWorkspace() else { return done(false, "The phone’s app workspace couldn’t be prepared.") }
+            let fm = FileManager.default
+            let source = folder.appendingPathComponent("python/\(name)")
+            let target = self.workspace.appendingPathComponent("python/\(name)")
+            try? fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? fm.removeItem(at: target)
+            do { try fm.copyItem(at: source, to: target) } catch { return done(false, "The app couldn’t be copied to the phone’s workspace.") }
+            let built = await MacAppBuild.run(name, in: self.workspace)
+            guard built.ok, let path = built.path else { return done(false, built.error) }
+            self.install(["name": name, "title": title, "path": path], fromBuilder: true) { ok, text in
+                if ok { self.refreshAppBackends() }
+                done(ok, text)
+            }
+        }
+    }
+
     /// whether a build asked for here can run now: the phone paired and the builder signed in
     var canBuildApps: Bool { phone != nil && codexSignIn == .signedIn }
 

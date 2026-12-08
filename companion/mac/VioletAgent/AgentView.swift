@@ -862,6 +862,22 @@ private struct BuildRow: View {
                     .popover(isPresented: $showAllCode, arrowEdge: .trailing) { CodeView(code: code) }
                     .transition(.opacity)
             }
+            if let picture = build.preview {
+                // the screen its check drew on this Mac: what it will look like on the phone
+                HStack(alignment: .bottom, spacing: 14) {
+                    Image(nsImage: picture).resizable().interpolation(.high).aspectRatio(720.0 / 1600.0, contentMode: .fit)
+                        .frame(height: 230)
+                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                        .padding(5)
+                        .background(RoundedRectangle(cornerRadius: 21, style: .continuous).fill(Violet.key))
+                    Text("Its layout, as the check on this Mac drew it. The lettering shows on the phone.")
+                        .font(Violet.text(12.5)).foregroundStyle(Violet.inkFaint)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: 150, alignment: .leading)
+                }
+                .padding(.vertical, 4)
+                .transition(.opacity)
+            }
             if build.status == .done {
                 StepPill(text: build.installed ? "On your phone, with its own tile on Home" : "It goes on your phone once one is connected",
                          done: build.installed).transition(.resolve)

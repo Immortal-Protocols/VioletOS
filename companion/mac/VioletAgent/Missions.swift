@@ -213,8 +213,6 @@ struct MissionsPage: View {
                         if i > 0 && !Self.stacked { Rectangle().fill(Violet.line).frame(height: 1).padding(.leading, 96) }
                         LeaderRow(rank: i + 1, person: p, you: i == mine)
                     }
-                    .padding(.vertical, Self.stacked ? 4 : 0)
-                    .background { if Self.stacked { RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(Violet.raised) } }
                     .transition(.opacity)
                 }
                 // you: your place, wherever it is
@@ -478,7 +476,20 @@ private struct LeaderRow: View {
             .foregroundStyle(Violet.ink)
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .background(you ? Violet.fill : Color.clear)
+        .padding(.vertical, MissionsPage.stacked ? 16 : 12)
+        .background { shape }
+    }
+
+    /// Studio: each row is its own tile, yours a shade darker, the same corners as the rest. Elsewhere the rows share
+    /// one card and yours is a rounded fill inside it.
+    @ViewBuilder private var shape: some View {
+        if MissionsPage.stacked {
+            ZStack {
+                RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(Violet.raised)
+                if you { RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(Violet.fill) }
+            }
+        } else if you {
+            RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Violet.fill).padding(4)
+        }
     }
 }

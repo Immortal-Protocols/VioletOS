@@ -86,6 +86,14 @@ struct BuildCardState: Equatable {
     var code: String?
     /// on the phone at the end (false: written on the Mac, waiting for a phone to install it on)
     var installed = true
+    /// the app's screen as its check on the Mac drew it
+    var preview: NSImage?
+
+    static func == (a: Self, b: Self) -> Bool {
+        a.title == b.title && a.status == b.status && a.position == b.position && a.detail == b.detail && a.steps == b.steps
+            && a.seconds == b.seconds && a.started == b.started && a.canStop == b.canStop && a.retryLabel == b.retryLabel
+            && a.code == b.code && a.installed == b.installed && (a.preview == nil) == (b.preview == nil)
+    }
 }
 
 struct ApprovalState: Equatable {
@@ -231,7 +239,7 @@ struct LiveConversation: View {
         // apps written on this Mac before the phone was paired are built on it now, by its own builder
         .task {
             try? await Task.sleep(for: .seconds(4))
-            if model.canBuildApps { mac.handOff { model.buildApp(title: $0, brief: $1) } }
+            if model.phone != nil { mac.handOff(installer) }
         }
     }
 
@@ -299,13 +307,18 @@ struct LiveConversation: View {
             if job.stage != .queued { card.code = SourcePeek.newest(in: model.workspace, since: job.created) }
             items.append(ConversationItem(id: "mission-\(job.id)", at: job.created, kind: .build(card)))
         }
-        if useMac { items += mac.items }
+        // apps written on this Mac stand in the conversation either way; ChatGPT's words only when it is the one talking
+        items += useMac ? mac.items : mac.items.filter { if case .build = $0.kind { return true } else { return false } }
         s.items = items.sorted { $0.at < $1.at }
         return s
     }
 
     /// the phone's own agent is not running on this Mac (no voice server or local models): ChatGPT talks instead
     private var useMac: Bool { !model.canCompose && MacChat.available }
+
+    private var installer: MacChat.Installer {
+        { [model] name, title, folder, done in model.installMacApp(name: name, title: title, from: folder, done) }
+    }
 
     private var actions: ConversationActions {
         var a = ConversationActions()
@@ -321,9 +334,15 @@ struct LiveConversation: View {
             a.sendNow = { ledger.sendNow($0) }
             a.removeQueued = { ledger.remove($0) }
         }
-        a.build = { title, brief in model.buildApp(title: title, brief: brief) }
+        // ChatGPT writes the app on this Mac and the Mac checks it; then it goes onto the paired phone (or the
+        // emulator, which pairs as one). The phone's own builder needs Codex's tools, which this build can't run.
+        let install: MacChat.Installer? = model.phone == nil ? nil : installer
+        a.build = { title, brief in
+            mac.build(title: title, brief: brief, install: install)
+            if model.phone == nil, !Emulator.shared.on { Emulator.shared.start() }
+        }
         a.pair = pair
-        a.stopBuild = { _ in model.stopBuilder() }
+        a.stopBuild = { id in if mac.builds.contains(where: { $0.id == id }) { mac.stopBuild(id) } else { model.stopBuilder() } }
         a.addModel = { addingModel = true }
         a.pickModel = { id in
             switch id {
@@ -335,7 +354,9 @@ struct LiveConversation: View {
             }
         }
         a.retryBuild = { id in
-            if id.hasPrefix("mission-"), let n = UInt64(id.dropFirst("mission-".count)),
+            if let b = mac.builds.first(where: { $0.id == id }) {
+                mac.build(title: b.title, brief: b.brief, install: install)
+            } else if id.hasPrefix("mission-"), let n = UInt64(id.dropFirst("mission-".count)),
                let job = model.missionBuilds.first(where: { $0.id == n }) {
                 model.retryMission(job)
             } else if let title = cardTitle(id) {
