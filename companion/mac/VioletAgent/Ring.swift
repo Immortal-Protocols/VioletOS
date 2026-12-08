@@ -20,6 +20,9 @@ final class RingEngine {
     private var joinMix = 0.0
     /// how much of building and of loading is showing
     private var buildMix = 0.0, loadMix = 0.0
+    /// building runs as a written word: when the current one began, and how long one takes to write and let go
+    private var buildT0 = 0.0, wasBuild = false
+    static let writePeriod = 5.6
     private var history = [Double](repeating: 0, count: 40)
     private var head = 0
     private var grains: [Grain] = []
@@ -72,6 +75,9 @@ final class RingEngine {
         idleMix += ((mode == .idle ? 1 : 0) - idleMix) * blend
         buildMix += ((mode == .build ? 1 : 0) - buildMix) * blend
         loadMix += ((mode == .load ? 1 : 0) - loadMix) * blend
+        // a new build starts its first word as the clouds gather, not halfway through one
+        if mode == .build && !wasBuild && buildMix < 0.3 { buildT0 = t - 0.1 * Self.writePeriod }
+        wasBuild = mode == .build
         // the extra grains drift in over about half a second and out a little slower
         let wantJoin = (mode == .think || mode == .listen || mode == .build || mode == .load) ? 1.0 : 0.0
         joinMix += (wantJoin - joinMix) * (1 - exp(-dt * (wantJoin > joinMix ? 3.0 : 2.0)))
@@ -97,6 +103,7 @@ final class RingEngine {
         // long tail fading behind it (the head's front edge is sharp, its tail long, as a thing in motion leaves it)
         let heads = (0..<3).map { k in t * 2.6 + Double(k) * tau / 3 }
         let every = size < 48 ? 2 : 1
+        let word = buildMix > 0.001 ? Word(t: t, since: buildT0, spin: spin) : Word.none
         for (i, d) in grains.enumerated() {
             if d.extra && (joinMix < 0.01 || i % every != 0) { continue }
             let a = d.a + spin * d.v * 0.5, c = cos(a), s = sin(a)
@@ -126,46 +133,107 @@ final class RingEngine {
                 let behind = ((head - a).truncatingRemainder(dividingBy: tau) + tau).truncatingRemainder(dividingBy: tau)
                 if behind <= len { lit += min(1, behind / 0.1) * min(1, (len - behind) / 0.4) * loadMix }
             }
-            // building: the ring forming out of a cloud. A front goes round; behind it the grains drift in from the
-            // cloud and settle on the line, each a little after its neighbour (its own delay, eased), so it forms as a
-            // wave, not in pieces; two thirds of the way round, what formed first loosens back into the cloud ahead of
-            // the front, so it loops for as long as the work goes on.
-            var formed = 0.0, cloud = 0.0, drift = 0.0
-            if buildMix > 0.001 {
-                func ease(_ x: Double) -> Double { let c = max(0, min(1, x)); return c * c * (3 - 2 * c) }
-                let front = t * 1.9 + 0.25 * sin(t * 0.8)
-                let behind = ((front - a).truncatingRemainder(dividingBy: tau) + tau).truncatingRemainder(dividingBy: tau)
-                let delay = 0.5 * pow(abs(sin(d.ph * 1.7)), 1.6)          // uneven: most grains early, a few late
-                let form = ease((behind - delay) / 1.2)
-                let loosen = ease((behind - tau * 0.64 + delay * 0.6) / 1.4)
-                formed = form * (1 - loosen) * buildMix
-                // where a grain waits in the cloud: off the line, in or out, drifting slowly
-                cloud = (d.k - 0.8) * 0.5 + 0.06 * sin(t * 0.7 + d.ph) + (d.o > 0 ? 0.08 : -0.06)
-                drift = (1 - formed) * 0.12 * sin(t * 0.5 + d.ph * 2)
-            }
             let other = loadMix
             let on = lit / max(other, 0.001)
             gather = gather * (1 - other) + (1.3 - 1.05 * on) * other
-            var r = R * (1 + d.o * gather * (1 + 2.4 * L * d.k + 0.5 * eased) + 0.18 * L + breath + wave + snap)
-            if buildMix > 0.001 {
-                // between the cloud and the line, eased by how formed the grain is
-                let f = formed / buildMix
-                let rBuild = R * (1 + cloud * (1 - f) + d.o * 0.45 * f + breath * 0.6)
-                r = r * (1 - buildMix) + rBuild * buildMix
-            }
+            let r = R * (1 + d.o * gather * (1 + 2.4 * L * d.k + 0.5 * eased) + 0.18 * L + breath + wave + snap)
             // a voice moves the grains outward and brightens them; it barely grows them, so the ring stays fine
-            let sz = min(px * 2.6, px * d.s * (0.85 + 0.28 * L + 0.45 * near + 0.35 * on * other + 0.3 * formed - 0.15 * (buildMix - formed)) * (1 + 0.06 * sin(t * 1.1 * d.rate + d.ph)))
+            let sz = min(px * 2.6, px * d.s * (0.85 + 0.28 * L + 0.45 * near + 0.35 * on * other ) * (1 + 0.06 * sin(t * 1.1 * d.rate + d.ph)))
             let quiet = 0.8 + 0.2 * L - 0.08 * idleMix
             var base = quiet * (1 - thinkMix) + (0.28 + 0.72 * near / max(thinkMix, 0.001)) * thinkMix
             base = base * (1 - other) + (0.12 + 0.88 * on) * other
-            // building: a faint cloud, the formed ring in full ink
-            base = base * (1 - buildMix) + (0.24 + 0.76 * formed / max(buildMix, 0.001)) * buildMix
             let shimmer = 0.94 + 0.06 * sin(t * 0.9 * d.rate + d.ph * 3)
-            let op = alpha * min(1, base * shimmer * (d.faint < 1 ? 0.7 : 1) * (1 - min(0.45, abs(d.o) * 1.2))) * (d.extra ? joinMix * 0.85 : 1)
-            let da = a + drift
-            g.fill(Path(ellipseIn: CGRect(x: centre.x + cos(da) * r - sz / 2, y: centre.y + sin(da) * r - sz / 2, width: sz, height: sz)),
-                   with: .color(colour.opacity(op)))
+            let join = d.extra ? joinMix * 0.85 : 1
+            var op = alpha * min(1, base * shimmer * (d.faint < 1 ? 0.7 : 1) * (1 - min(0.45, abs(d.o) * 1.2))) * join
+            var x = centre.x + cos(a) * r, y = centre.y + sin(a) * r, dot = sz
+            if buildMix > 0.001 {
+                let b = written(d, a: a, R: R, breath: breath, w: word)
+                x += (centre.x + b.x - x) * buildMix
+                y += (centre.y + b.y - y) * buildMix
+                dot += (min(px * 2.6, px * d.s * b.size) - dot) * buildMix
+                op += (alpha * min(1, b.ink * shimmer) * join - op) * buildMix
+            }
+            g.fill(Path(ellipseIn: CGRect(x: x - dot / 2, y: y - dot / 2, width: dot, height: dot)), with: .color(colour.opacity(op)))
         }
+    }
+
+    // Building: the ring written like a word in ink, taken from how the ink rings in Arrival are made (only the
+    // motion; it stays our dust). Soft clouds billow at three places round the circle; then, from one knot, the
+    // dust snaps into a thin dark line, the snap running round the circle; it holds, with a few dense knots; then
+    // the whole line goes wavy, frays into lace and drifts out and up, and that lace is the cloud the next word
+    // gathers from. One word takes `writePeriod` seconds and they follow each other for as long as the work goes on.
+    private struct Word {
+        static let none = Word(u: 0, knot: 0, puffs: [], gather: 0, lace: 0, wave: 0, t: 0)
+        let u, knot: Double, puffs: [(a: Double, r: Double)], gather, lace, wave, t: Double
+        init(u: Double, knot: Double, puffs: [(a: Double, r: Double)], gather: Double, lace: Double, wave: Double, t: Double) {
+            self.u = u; self.knot = knot; self.puffs = puffs; self.gather = gather; self.lace = lace; self.wave = wave; self.t = t
+        }
+        init(t: Double, since: Double, spin: Double) {
+            let tau = Double.pi * 2
+            let cyc = (t - since) / RingEngine.writePeriod, n = cyc.rounded(.down), u = cyc - n
+            // each word starts from a different knot, turning slowly with the ring
+            let h = sin(n * 127.1 + 311.7) * 43758.5453
+            knot = (h - h.rounded(.down)) * tau + spin * 0.25
+            // the clouds drift on their own slow paths, so the gathering never repeats exactly
+            puffs = (0..<3).map { j in
+                let jd = Double(j)
+                return (a: jd * tau / 3 + 0.55 * sin(t * 0.11 + jd * 2.1) + t * 0.07, r: 0.13 * sin(t * 0.31 + jd * 1.7))
+            }
+            // how far the dust has gathered into clouds; how much lace is left of the last word; how wavy the line is
+            gather = RingEngine.ease(u / 0.18) * (1 - RingEngine.ease((u - 0.55) / 0.3))
+            lace = u >= 0.5 ? RingEngine.ease((u - 0.76) / 0.2) : 1 - RingEngine.ease(u / 0.24)
+            wave = RingEngine.ease((u - 0.68) / 0.08) * (1 - RingEngine.ease((u - 0.86) / 0.1))
+            self.u = u
+            self.t = t
+        }
+    }
+
+    static func ease(_ x: Double) -> Double { let c = max(0, min(1, x)); return c * c * (3 - 2 * c) }
+
+    /// the shortest turn from `from` to `to`, -pi to pi
+    private static func turn(_ from: Double, _ to: Double) -> Double {
+        let tau = Double.pi * 2
+        var d = (to - from).truncatingRemainder(dividingBy: tau)
+        if d > .pi { d -= tau } else if d < -.pi { d += tau }
+        return d
+    }
+
+    /// Where a grain is in the word being written (about the centre), how large and how dark.
+    private func written(_ d: Grain, a: Double, R: Double, breath: Double, w: Word) -> (x: Double, y: Double, size: Double, ink: Double) {
+        let tau = Double.pi * 2, ease = Self.ease
+        let jit = 0.5 + 0.5 * sin(d.ph * 3.7)
+        // the snap runs once round from the knot; each grain a little before or after its neighbours
+        let along = ((a - w.knot).truncatingRemainder(dividingBy: tau) + tau).truncatingRemainder(dividingBy: tau) / tau
+        let form = ease((w.u - 0.2 - 0.3 * along - 0.05 * jit) / 0.15)
+        let loosen = ease((w.u - 0.76 - 0.06 * jit) / 0.16)
+        let on = form * (1 - loosen)
+        // the line: thin, thicker at the knot and two smaller ones, going wavy just before it lets go
+        var knots = 0.0
+        for (j, off) in [0.0, 2.2, 4.1].enumerated() {
+            let dd = Self.turn(w.knot + off, a)
+            knots = max(knots, exp(-dd * dd * (j == 0 ? 16 : 40)) * (j == 0 ? 1 : 0.7))
+        }
+        let wavy = 0.045 * w.wave * sin(a * 7 + w.t * 1.6 + 0.8 * sin(a * 3 - w.t))
+        let rLine = R * (1 + d.o * (0.38 + 1.5 * knots) + wavy + breath * 0.4)
+        // the cloud: pulled towards the nearest of the soft clouds, billowing in and out of the circle
+        var near = w.puffs.first ?? (a: a, r: 0)
+        for p in w.puffs where abs(Self.turn(a, p.a)) < abs(Self.turn(a, near.a)) { near = p }
+        let pull = 0.5 * w.gather
+        let billow = (d.k - 0.8) * 0.62 * (0.35 + 0.65 * w.gather) + 0.1 * sin(w.t * 0.8 * d.rate + d.ph) * sin(w.t * 0.37 + d.ph * 1.3)
+            + near.r * w.gather
+        // the lace a word leaves: frayed outward and lifted a little, as smoke rises
+        let fray = w.lace * (0.06 + 0.26 * d.k * jit + 0.07 * sin(a * 9 + w.t * 0.9 + d.k * 2))
+        let wisp = 0.15 * sin(w.t * 0.6 * d.rate + d.ph * 2) * (0.4 + 0.8 * w.lace)
+        let aC = a + Self.turn(a, near.a) * pull + wisp
+        let rC = R * (1 + billow * (1 - w.lace) + fray)
+        let cx = cos(aC) * rC, cy = sin(aC) * rC - R * 0.07 * w.lace * jit
+        let lx = cos(a) * rLine, ly = sin(a) * rLine
+        // ink darkens a little ahead of the grain landing: it reads as a snap, not a fade
+        let dark = pow(on, 0.6)
+        let cloudInk = 0.18 + 0.12 * w.gather + 0.08 * w.lace * (1 - jit)
+        return (x: cx + (lx - cx) * on, y: cy + (ly - cy) * on,
+                size: 1.18 - 0.3 * on + 0.25 * knots * on,
+                ink: cloudInk + (1 - cloudInk) * dark)
     }
 }
 
@@ -242,7 +310,7 @@ enum RingFrames {
         var n = 0
         // (seconds into the run, mode, voice level pushed each frame) and when to save a frame
         let script: [(Double, RingEngine.Mode, Double)] = [(1.5, .idle, 0), (4.5, .think, 0), (2.0, .idle, 0), (4.0, .listen, 0.0),
-                                                            (1.5, .idle, 0), (4.5, .build, 0), (1.5, .idle, 0), (4.5, .load, 0), (1.0, .idle, 0)]
+                                                            (1.5, .idle, 0), (12.0, .build, 0), (1.5, .idle, 0), (4.5, .load, 0), (1.0, .idle, 0)]
         let saves: Set<Int> = [60, 110, 150, 200, 290, 330, 400, 470, 540, 600, 680, 720]
         var frame = 0
         for (seconds, mode, _) in script {
