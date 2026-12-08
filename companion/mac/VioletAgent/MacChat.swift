@@ -340,10 +340,18 @@ final class MacChat: ObservableObject {
         let recipe = agents.range(of: "## Python recipe").map { String(agents[$0.lowerBound...].prefix(2500)) } ?? ""
         let guide = agents.range(of: "### The phone, from Python").map { String(agents[$0.lowerBound...].prefix(3500)) } ?? ""
         let example = (try? String(contentsOf: folder.appendingPathComponent("python/tally/main.py"), encoding: .utf8)) ?? ""
+        // Violet's look and the rules every app keeps (tools/agent-workspace/DESIGN.md), so no app comes out in the
+        // old dark default
+        let design = (try? String(contentsOf: folder.appendingPathComponent("DESIGN.md"), encoding: .utf8))
+            ?? (try? String(contentsOf: AppDelegate.shared.repo.appendingPathComponent("tools/agent-workspace/DESIGN.md"), encoding: .utf8)) ?? ""
         let c = Codex("writer", workspace: folder, instructions: """
         You write one small app for VioletOS, an open phone system, as one Python file (main.py) for its phone. \
         Answer with the complete contents of main.py and nothing else: no prose, no markdown fences, no tools. \
-        One screen, readable, with short comments. Use only what the guide and the working example below use.
+        One screen, readable, with short comments. Use only what the guide and the working example below use. \
+        It must look and behave as DESIGN.md says (its values, tiles, the one round key, pressed tiles, kept data, \
+        empty states, undo): never the violet module's old dark colours (BACKGROUND, PANEL, ACCENT).
+
+        \(design)
 
         \(recipe)
 

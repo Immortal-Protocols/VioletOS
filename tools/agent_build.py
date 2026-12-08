@@ -165,8 +165,8 @@ def refresh_sdk(template, work):
     original = os.path.relpath(ROOT / "apps/lib/violet", template)
     manifest = (template / "Cargo.toml").read_text().replace(
         f'path = "{original}"', "path = " + json.dumps(str(ROOT / "apps/lib/violet")))
-    for path in ("Cargo.toml", "build", "build-server", "release", "AGENTS.md", "violet.py",
-                 "pylib/violet.py", "pylib/violet_font.bin"):
+    for path in ("Cargo.toml", "build", "build-server", "release", "AGENTS.md", "DESIGN.md", "violet.py",
+                 "pylib/violet.py", "pylib/violet_font.bin", "python/tally/main.py"):
         src, dest = template / path, work / path
         if not src.is_file():
             continue

@@ -84,7 +84,9 @@ When the owner asks you to **create** an app that needs data shared between phon
 
 ## Python recipe
 
-1. Make `python/NAME/` with `main.py` and `app.txt` (the title). Start from `python/tally` (a working counter that keeps its count).
+1. Read `DESIGN.md`: every app follows its look (a white page, grey tiles, one black ink, one round black key) and
+   its rules for keeping data, empty states, undo and pressed tiles. Then make `python/NAME/` with `main.py` and
+   `app.txt` (the title). Start from `python/tally` (a working counter that keeps its count, in that look).
 2. Write `main.py`: Python 3.12's standard library (without asyncio or subprocess) plus the `violet` module (`violet.py` in this folder; read it for the details). No other packages, no threads needed for drawing.
 3. Run `./build NAME`. It checks the script, runs it once on this Mac against a fake screen with taps across it, and prints one JSON line with `path`, or the error and traceback. Fix and rebuild.
 4. Call `install_app` with `name`, `title` and `path`. The first Python app also installs Python on the phone (once, about 5 MB), which takes longer.
@@ -124,6 +126,9 @@ violet.beep(880, 120)                   # a tone; violet.play(pcm) for 48 kHz st
 
 ## For both
 
-- Keep big touch targets (at least 120 px tall) and large text (36 px or more), with the header at the top.
+- Follow `DESIGN.md` for how the app looks and behaves (Rust apps too: its colours, tiles, the round key and
+  the rules for state). The `violet` module's own colour names (BACKGROUND, PANEL, ACCENT) are an older dark
+  look: use the values in `DESIGN.md` instead.
+- Keep big touch targets (at least 120 px tall) and large text (24 px or more), with the header at the top.
 - Be quick: the whole request should take well under a minute. Write the app in one pass, keep it to one file, and don't run anything else (no tests, no `cargo` directly, no searching the web; `get_github_app` is the one way to fetch).
 - Choose sensible defaults instead of asking.
