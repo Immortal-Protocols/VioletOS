@@ -180,7 +180,9 @@ impl Rename {
         c.fill(Rect::new(0, dy, W as i32, H as i32), st::GROUND);
         c.shifted(dy, |c| self.page(c, f));
         if self.keyboard.in_view() {
-            self.keyboard.draw(c, fonts);
+            // (the light dress, #E8E8E8 with white keys, as the reference has it under this sheet:
+            // the keyboard's `draw_dark` is that dress in Studio)
+            self.keyboard.draw_dark(c, fonts);
         }
         c.reset_clip();
     }

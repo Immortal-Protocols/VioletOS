@@ -15,8 +15,9 @@ RECORDER = (222, 250)
 SQUARE, RENAME, EDIT_HOME = (214, 423), (214, 489), (214, 541)
 
 
-# (Missions, first on the owner's Home, is not in faceplate_scenes' catalogue)
-OWNED = CATALOG + [("missions", "Missions")]
+# (Missions, first on the owner's Home, is not in faceplate_scenes' catalogue; My Violet is, but
+# these pictures were taken before it was on Home)
+OWNED = [(n, t) for n, t in CATALOG if n != "myviolet"] + [("missions", "Missions")]
 
 
 def owner_home(then=None, catalog=OWNED, order=ORDER):
@@ -62,6 +63,9 @@ ROUNDS = [(n, "Rounds" if n == "recorder" else t) for n, t in OWNED]
 SCENES = {
     "owner-hold-menu": owner_home(hold_menu),
     "owner-edit": owner_home(edit_home),
-    "owner-rename": owner_home(rename, catalog=ROUNDS),
+    # (owner-rename is My Violet's scene, faceplate_scenes_mine_owner.py: Home's Rename is measured
+# against the same picture as owner-rename-home, with FACEPLATE pointing at a folder that has it
+# under that name)
+    "owner-rename-home": owner_home(rename, catalog=ROUNDS),
     "owner-power": owner_home(power),
 }

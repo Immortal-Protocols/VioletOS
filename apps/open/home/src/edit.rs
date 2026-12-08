@@ -29,9 +29,23 @@ pub struct Layout {
     /// in the shared settings (games.rs), not in this file. Read when Home is shown.
     #[serde(skip)]
     pub games: Vec<String>,
-    /// (9 Dec) the names their owner gave applications on Home (the hold menu's Rename,
-    /// os/appsheets.js `renameSheet`; the design keeps them in the setting `names`), by id
+    /// (9 Dec) the names their owner gave applications (the hold menu's Rename, os/appsheets.js
+    /// `renameSheet`), by id: kept in the shared settings `fp.names.<id>` as My Violet keeps them
+    /// (apps/open/myviolet/src/mine.rs: spaces as `+`, `-` no new name), read when Home is shown
+    #[serde(skip)]
     pub names: HashMap<String, String>,
+    /// (9 Dec) the applications opened from Home last, the newest first (os/shell.js
+    /// `state.recent`, four): what search offers before anything is typed, in Studio
+    pub recent: Vec<String>,
+}
+
+/// A name as one word for a setting, and back (as My Violet writes it).
+fn encode(name: &str) -> String {
+    name.replace('%', "%25").replace('+', "%2B").replace(' ', "+")
+}
+
+fn decode(word: &str) -> String {
+    word.replace('+', " ").replace("%2B", "+").replace("%25", "%")
 }
 
 /// The names given, as Home last read or wrote them (the tiles print them).
@@ -48,7 +62,6 @@ impl Layout {
             .and_then(|s| serde_json::from_slice(&s).ok())
             .unwrap_or_default();
         layout.games = crate::games::read();
-        layout.publish_names();
         layout
     }
     /// The names given are what the tiles print from here on.
@@ -63,10 +76,38 @@ impl Layout {
         if name.is_empty() {
             return;
         }
+        let key = format!("fp.names.{id}");
         if name == title {
             self.names.remove(id);
+            violet::sys(&format!("set {key} -"));
         } else {
-            self.names.insert(id.to_string(), name.chars().take(24).collect());
+            let name: String = name.chars().take(24).collect();
+            violet::sys(&format!("set {key} {}", encode(&name)));
+            self.names.insert(id.to_string(), name);
+        }
+        self.publish_names();
+    }
+    /// The application `id` was opened from Home: it is the first of the ones used last.
+    pub fn used(&mut self, id: &str) {
+        if self.recent.first().is_some_and(|r| r == id) || id.starts_with(SUGGEST) {
+            return;
+        }
+        self.recent.retain(|r| r != id);
+        self.recent.insert(0, id.to_string());
+        self.recent.truncate(4);
+        if let Err(err) = self.save() {
+            println!("home: layout save: {err}");
+        }
+    }
+    /// The names given to `ids`, read from the shared settings.
+    pub fn read_names<'a>(&mut self, ids: impl Iterator<Item = &'a str>) {
+        self.names.clear();
+        for id in ids {
+            let v = violet::sys(&format!("get fp.names.{id}"));
+            let v = v.trim();
+            if !v.is_empty() && v != "-" && !v.starts_with("error") {
+                self.names.insert(id.to_string(), decode(v));
+            }
         }
         self.publish_names();
     }

@@ -209,6 +209,11 @@ pub fn pack(apps: &[App], sizes: &HashMap<String, TileSize>, index: bool) -> Vec
 }
 
 pub fn field() -> Rect {
+    if fp::studio::on() {
+        // (9 Dec, Studio: os/looks.css `.os-searchbar`, owner-keyboard) one field 336 × 52, radius
+        // 23, the round black microphone key inside its right end
+        return fp::bounds(layout::MARGIN, FIELD_Y, DECK, STUDIO_FIELD_H);
+    }
     fp::bounds(
         layout::MARGIN,
         FIELD_Y,
@@ -218,6 +223,9 @@ pub fn field() -> Rect {
 }
 
 pub fn mic() -> Rect {
+    if fp::studio::on() {
+        return fp::bounds(WIDTH - layout::MARGIN - 4.0 - STUDIO_MIC, FIELD_Y + 4.0, STUDIO_MIC, STUDIO_MIC);
+    }
     fp::bounds(
         WIDTH - layout::MARGIN - size::CONTROL_MD,
         FIELD_Y,
@@ -225,6 +233,17 @@ pub fn mic() -> Rect {
         size::CONTROL_MD,
     )
 }
+
+/// Studio's search field: its height, its corner, the microphone key's side, where its words
+/// begin, and its clear key (a grey disc 22 across at the right end of the words).
+const STUDIO_FIELD_H: f32 = 52.0;
+const STUDIO_FIELD_R: f32 = 23.0;
+const STUDIO_MIC: f32 = 44.0;
+const STUDIO_WORDS_X: f32 = 62.0;
+const STUDIO_CLEAR: (f32, f32) = (281.0, 11.0);
+/// The applications search offers before anything is typed, after the ones used last
+/// (os/shell.js `CORE`).
+const CORE: [&str; 15] = ["music", "recorder", "calculator", "compass", "notes", "maps", "arcade", "chess", "meld", "health", "pixels", "missions", "myviolet", "store", "settings"];
 
 pub struct Home {
     pub fonts: Typography,
@@ -465,6 +484,21 @@ impl Home {
 
     fn results(&self, apps: &[App]) -> Vec<usize> {
         let query = self.query.trim().to_lowercase();
+        if query.is_empty() && fp::studio::on() {
+            // (os/shell.js: the four used last, then the system's own in its order)
+            let alias = |n: &str| match n { "locomo" => "music", "faceplate-notes" => "notes", "violet-repos" => "store", o => o }.to_string();
+            let rank = |a: &App| {
+                let n = alias(&a.name);
+                match self.layout.recent.iter().position(|r| alias(r) == n) {
+                    Some(k) => k,
+                    None => 100 + CORE.iter().position(|c| *c == n).unwrap_or(100),
+                }
+            };
+            let mut all: Vec<usize> = (0..apps.len()).filter(|&i| !apps[i].name.starts_with(crate::edit::SUGGEST)).collect();
+            all.sort_by_key(|&i| (rank(&apps[i]), i));
+            all.truncate(4);
+            return all;
+        }
         let mut hits: Vec<_> = apps
             .iter()
             .enumerate()
@@ -495,7 +529,15 @@ impl Home {
         if let Some(dy) = bar {
             let f = field().offset(0, dy);
             // the clear key: a square the field's height at its right end, shown with text
-            if !self.query.is_empty() && f.contains(x, y) && x >= f.x1 - fp::px(size::CONTROL_MD) {
+            if fp::studio::on() {
+                if mic().offset(0, dy).contains(x, y) {
+                    return Some(crate::ui::MIC);
+                }
+                let c = fp::px(STUDIO_CLEAR.0);
+                if !self.query.is_empty() && f.contains(x, y) && (c - fp::px(22.0)..mic().x0).contains(&x) {
+                    return Some(CLEAR);
+                }
+            } else if !self.query.is_empty() && f.contains(x, y) && x >= f.x1 - fp::px(size::CONTROL_MD) {
                 return Some(CLEAR);
             }
             if f.contains(x, y) {
@@ -658,6 +700,18 @@ impl Home {
             let field = field().offset(0, dy);
             let top = field.y0 as f32 / fp::SCALE;
             canvas.set_clip(previous.intersect(clip).intersect(Rect::new(0, if self.searching { fp::px(device::HANDSET.safe_top) } else { 0 }, violet::W as i32, violet::H as i32)));
+            if fp::studio::on() {
+                self.draw_studio_field(canvas, state, field, dy);
+                canvas.set_clip(previous.intersect(clip));
+                if !self.still && (self.editing || self.foot.shown()) {
+                    self.draw_done(canvas);
+                }
+                if let Some(sheet) = &state.sheet {
+                    crate::sheet::draw_sheet(canvas, &self.fonts, sheet, sheet.bar(std::time::Instant::now()));
+                }
+                canvas.set_clip(previous);
+                return;
+            }
             // Home's field in the tiles' own tone (the owner, 3 December: "search bar should
             // have same colour as the widgets"; round 23's key-field stays for the fields set
             // among other boxes in the applications)
@@ -935,7 +989,51 @@ impl Home {
     }
 
     /// Search's caret, after what was typed in the field at rest (device px).
+    /// Studio's field (owner-keyboard): the grey field, a magnifier, the words (the name grey
+    /// before anything is typed), the clear disc with something typed, the round black key.
+    fn draw_studio_field(&self, canvas: &mut Canvas, state: &State, field: Rect, dy: i32) {
+        use fp::studio as st;
+        let top = field.y0 as f32 / fp::SCALE;
+        canvas.round_rect(field, STUDIO_FIELD_R * fp::SCALE, st::TILE);
+        // the magnifier: a ring 5 across its line, 1.5 wide, and its handle down to the right
+        let (cx, cy) = (41.75 * fp::SCALE, (top + 24.75) * fp::SCALE);
+        let ink = 0xFF3C3C3C;
+        canvas.ring(cx, cy, 5.0 * fp::SCALE, 1.5 * fp::SCALE, ink);
+        let k = 5.0 * std::f32::consts::FRAC_1_SQRT_2 * fp::SCALE;
+        canvas.line(cx + k, cy + k, cx + k + 4.2 * fp::SCALE, cy + k + 4.2 * fp::SCALE, 1.5 * fp::SCALE, ink);
+        let placeholder = self.query.is_empty();
+        let style = st::text_style();
+        let words_top = top + (STUDIO_FIELD_H - style.line) / 2.0;
+        let was = canvas.clip();
+        canvas.set_clip(was.intersect(fp::bounds(STUDIO_WORDS_X, top, STUDIO_CLEAR.0 - 14.0 - STUDIO_WORDS_X, STUDIO_FIELD_H).offset(0, 0)));
+        self.fonts.label(canvas, style, if placeholder { "Search or ask" } else { &self.query }, STUDIO_WORDS_X, words_top, if placeholder { st::TILE_INK } else { st::INK });
+        canvas.set_clip(was);
+        if !placeholder {
+            let (x, r) = STUDIO_CLEAR;
+            let pressed = state.pressed == Some(CLEAR);
+            let (ccx, ccy) = (x * fp::SCALE, (top + STUDIO_FIELD_H / 2.0) * fp::SCALE);
+            canvas.circle(ccx, ccy, r * fp::SCALE, if pressed { 0xFF8C8C8C } else { 0xFFA8A8A8 });
+            let a = 3.5 * fp::SCALE;
+            canvas.line(ccx - a, ccy - a, ccx + a, ccy + a, 1.5 * fp::SCALE, 0xFFFFFFFF);
+            canvas.line(ccx + a, ccy - a, ccx - a, ccy + a, 1.5 * fp::SCALE, 0xFFFFFFFF);
+            if self.searching && !self.no_caret {
+                canvas.fill(self.caret().offset(0, dy), st::INK);
+            }
+        }
+        let mic = mic().offset(0, dy);
+        let pressed = state.pressed == Some(crate::ui::MIC);
+        let (mx, my) = ((mic.x0 + mic.x1) as f32 / 2.0, (mic.y0 + mic.y1) as f32 / 2.0);
+        canvas.round_rect(mic, STUDIO_MIC / 2.0 * fp::SCALE, if pressed { st::KEY_PRESSED } else { st::KEY });
+        fp::icon(canvas, "mic", mx / fp::SCALE - 10.0, my / fp::SCALE - 10.0, 20.0, st::ON_KEY);
+    }
+
     pub fn caret(&self) -> Rect {
+        if fp::studio::on() {
+            let top = field().y0 as f32 / fp::SCALE;
+            let style = fp::studio::text_style();
+            let x = STUDIO_WORDS_X + if self.query.is_empty() { 0.0 } else { self.fonts.width(style, &self.query) + 1.0 };
+            return fp::bounds(x, top + (STUDIO_FIELD_H - style.line) / 2.0, 1.5, style.line);
+        }
         let top = field().y0 as f32 / fp::SCALE;
         let x = layout::MARGIN + space::S16 + if self.query.is_empty() { 0.0 } else { self.fonts.width(fp::t().label, &self.query) };
         fp::bounds(x, top + (size::CONTROL_MD - fp::t().label.line) / 2.0 - 1.0, 1.5, fp::t().label.line + 2.0)
@@ -945,6 +1043,13 @@ impl Home {
     /// open: its last frame is search without the caret). Returns where it was drawn.
     pub fn draw_caret(&self, canvas: &mut Canvas) -> Rect {
         let r = self.caret();
+        // (Studio: black, and only once something is typed, as the reference shows the field)
+        if fp::studio::on() {
+            if !self.query.is_empty() {
+                canvas.fill(r, fp::studio::INK);
+            }
+            return r;
+        }
         canvas.fill(r, fp::look().boxes.accent);
         r
     }

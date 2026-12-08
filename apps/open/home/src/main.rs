@@ -439,6 +439,7 @@ fn typed(home: &mut bento::Home, s: &ui::State, keys: Vec<violet::keyboard::Key>
         if key == violet::keyboard::Key::Go {
             if let Some(i) = home.first_result(&s.apps) {
                 if !edit::open_suggestion(&s.apps[i]) {
+                    home.layout.used(&s.apps[i].name);
                     let _ = violet::sys(&format!("open {}", s.apps[i].path()));
                 }
             } else if !home.query.trim().is_empty() {
@@ -647,6 +648,7 @@ fn main() {
     home.index=violet::faceplate::look().is("home","index");
     pull::read_spring();
     s.apps=home.layout.visible(&installed,visit);
+    home.layout.read_names(s.apps.iter().map(|a| a.name.as_str()));
     art.prepare(&fonts, &s.apps);
     let (requests, pending) = mpsc::channel::<(bool, ui::State)>();
     let (updates, snapshots) = mpsc::channel();
@@ -845,6 +847,8 @@ fn main() {
                 if home.layout.hidden.remove(&restore){if let Err(err)=home.layout.save(){println!("home: layout save: {err}")}}
                 if !matches!(restore.trim(),""|"empty"|"-") && !restore.starts_with("error"){let _=violet::sys("set home.restore -");}
                 s.apps=home.layout.visible(&installed,visit);
+                // (the names given in the hold menu's Rename or in My Violet)
+                home.layout.read_names(s.apps.iter().map(|a| a.name.as_str()));
                 home.lifted=None;home.over_remove=false;
                 gliding = None;
                 carry = None;
@@ -1894,6 +1898,7 @@ fn main() {
                         continue;
                     }
                     println!("home: opening {}", name);
+                    home.layout.used(&name);
                     let origin = home.tile_rect(i).filter(|_| !home.searching);
                     let command = origin.map_or_else(|| format!("open {path}"), |r|
                         format!("open {path} {} {} {} {}", r.x0, r.y0, r.width(), r.height()));
@@ -1916,6 +1921,7 @@ fn main() {
         if pending_open.as_ref().is_some_and(|o| Instant::now() >= o.3) {
             let (name, path, i, _) = pending_open.take().unwrap();
             println!("home: opening {} (from search)", name);
+            home.layout.used(&name);
             let command = home.tile_rect(i).map_or_else(|| format!("open {path}"), |r|
                 format!("open {path} {} {} {} {}", r.x0, r.y0, r.width(), r.height()));
             let answer = violet::sys(&command);
