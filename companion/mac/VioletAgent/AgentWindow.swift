@@ -199,6 +199,8 @@ struct PairingGuide: View {
     @ObservedObject var emulator: Emulator
     var preview = false
     let showPhone: () -> Void
+    /// opens a new chat with this prompt sent, so the agent walks you through pairing
+    var askAgent: ((String) -> Void)? = nil
     @State private var shownAt = Date()
     @State private var now = Date()
     private let tick = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
@@ -234,12 +236,26 @@ struct PairingGuide: View {
             .background(Violet.pill.fill(Violet.fill))
             .padding(.top, 26)
             if path == .phone { phone } else { emulatorPath }
+            if let askAgent {
+                Button { askAgent(path == .phone ? Self.phonePrompt : Self.emulatorPrompt) } label: {
+                    HStack(spacing: 8) {
+                        AgentRing(mode: .idle).frame(width: 18, height: 18)
+                        Text("Let your agent help you")
+                    }
+                }
+                .buttonStyle(Pill(kind: .raised, height: 36))
+                .help("Opens a new chat in which your agent walks you through it")
+                .padding(.top, 22)
+            }
         }
         .frame(maxWidth: .infinity)
         .onAppear { if !preview { shownAt = Date(); if host.showingCode == nil { host.showCode() } } }
         .onDisappear { if !preview { host.cancelCode() } }
         .onReceive(tick) { now = $0 }
     }
+
+    static let phonePrompt = "Help me pair my Violet phone with this Mac. Walk me through it one step at a time: what to open on the phone, how to scan the code on the Violet phone page, and what to check if it doesn’t connect."
+    static let emulatorPrompt = "Help me set up the Violet emulator on this Mac and connect it as my phone. Walk me through it one step at a time: starting it, what to press on it to connect, and what to check if it doesn’t connect."
 
     private var phone: some View {
         VStack(spacing: 0) {

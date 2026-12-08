@@ -223,7 +223,8 @@ struct AgentShell<PhonePage: View>: View {
         ScrollView {
             if phone == nil {
                 // no phone yet: the code and the two keys to press, or the emulator
-                PairingGuide(host: AppDelegate.shared, emulator: emulator, preview: PreviewScreen.requested != nil, showPhone: showPhone)
+                PairingGuide(host: AppDelegate.shared, emulator: emulator, preview: PreviewScreen.requested != nil, showPhone: showPhone,
+                             askAgent: { prompt in newChat(); actions.send(prompt) })
                     .padding(.top, 110)
                     .padding(.bottom, 60)
                     .padding(.horizontal, 40)
