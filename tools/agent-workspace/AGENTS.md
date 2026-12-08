@@ -86,7 +86,9 @@ When the owner asks you to **create** an app that needs data shared between phon
 
 1. Read `DESIGN.md`: every app follows its look (a white page, grey tiles, one black ink, one round black key) and
    its rules for keeping data, empty states, undo and pressed tiles. Work through the `violet-app-design` skill
-   (`.agents/skills/violet-app-design/SKILL.md`): the screen first, the grid, every touch, the worst cases. Then make `python/NAME/` with `main.py` and
+   (`.agents/skills/violet-app-design/SKILL.md`): the screen first, the grid, every touch, the worst cases. The other
+   design skills in `.agents/skills` (README.md there: extract-taste, interface-design, break-ui, emil-design-eng and
+   more) are there to use too; they write for the web, so take their principles, and DESIGN.md wins. Then make `python/NAME/` with `main.py` and
    `app.txt` (the title). Start from `python/tally` (a working counter that keeps its count, in that look).
 2. Write `main.py`: Python 3.12's standard library (without asyncio or subprocess) plus the `violet` module (`violet.py` in this folder; read it for the details). No other packages, no threads needed for drawing.
 3. Run `./build NAME`. It checks the script, runs it once on this Mac against a fake screen with taps across it, and prints one JSON line with `path`, or the error and traceback. Fix and rebuild.

@@ -171,7 +171,7 @@ def refresh_sdk(template, work):
         f'path = "{original}"', "path = " + json.dumps(str(ROOT / "apps/lib/violet")))
     for path in ("Cargo.toml", "build", "build-server", "release", "AGENTS.md", "DESIGN.md", "violet.py",
                  "pylib/violet.py", "pylib/violet_font.bin", "python/tally/main.py",
-                 ".agents/skills/violet-app-design/SKILL.md"):
+                 *sorted(str(f.relative_to(template)) for f in (template / ".agents/skills").rglob("*") if f.is_file())):
         src, dest = template / path, work / path
         if not src.is_file():
             continue
