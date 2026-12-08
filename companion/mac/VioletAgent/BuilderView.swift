@@ -41,16 +41,18 @@ struct BuilderView: View {
                 if (build.status == .failed || build.status == .stopped), !build.detail.isEmpty {
                     Text(build.detail).font(Violet.text(14)).foregroundStyle(Violet.inkSoft).padding(.top, 14)
                 }
-                HStack(spacing: 6) {
+                // the keys at the full 40 of the chat's keys: test it, share it to the store, send it to a friend
+                HStack(spacing: 8) {
                     switch build.status {
                     case .done:
-                        Button(action: showPhone) { Label("Test it", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark))
-                        Button("Share to the store", action: share).buttonStyle(Pill())
+                        Button(action: showPhone) { Label("Test it", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark, height: 40))
+                        Button(action: share) { Label("Share to the store", systemImage: "bag") }.buttonStyle(Pill(kind: .raised, height: 40))
+                        ShareWithFriend(build: build)
                     case .failed, .stopped:
-                        if let label = build.retryLabel { Button(label.prefix(1).uppercased() + label.dropFirst(), action: retry).buttonStyle(Pill(kind: .dark)) }
+                        if let label = build.retryLabel { Button(label.prefix(1).uppercased() + label.dropFirst(), action: retry).buttonStyle(Pill(kind: .dark, height: 40)) }
                     case .running, .queued:
-                        Button(action: showPhone) { Label("Watch it on the phone", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark))
-                        if build.canStop { Button("Stop", action: stop).buttonStyle(Pill()) }
+                        Button(action: showPhone) { Label("Watch it on the phone", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark, height: 40))
+                        if build.canStop { Button("Stop", action: stop).buttonStyle(Pill(height: 40)) }
                     }
                 }
                 .padding(.top, 18)
@@ -154,11 +156,13 @@ private struct AppCard: View {
                 Text(running ? builder.stage : builder.line).font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft).lineLimit(1)
             }
         }
-        // the same space on every side; a build's progress runs along the bottom edge, inside it
-        .padding(18)
+        // the same space at the top and the sides; at the foot a lane for a build's progress, the same on every card
+        // so the grid's rows line up, with the bar in its middle and clear of the words above
+        .padding([.top, .horizontal], 18)
+        .padding(.bottom, 36)
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .overlay(alignment: .bottom) {
-            if running { BuildProgress(position: build.position).padding(.horizontal, 18).padding(.bottom, 8) }
+            if running { BuildProgress(position: build.position).padding(.horizontal, 18).padding(.bottom, 16) }
         }
         .background(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Violet.raised))
         .contentShape(RoundedRectangle(cornerRadius: Violet.card, style: .continuous))

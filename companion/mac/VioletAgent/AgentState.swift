@@ -109,11 +109,13 @@ struct BuildCardState: Equatable {
     var installed = true
     /// the app's name on the phone (python/NAME), to open it there
     var appName: String?
+    /// the app as one installable file, when the Mac built it: what "Share with a friend" sends
+    var file: URL?
 
     static func == (a: Self, b: Self) -> Bool {
         a.title == b.title && a.status == b.status && a.position == b.position && a.detail == b.detail && a.steps == b.steps
             && a.seconds == b.seconds && a.started == b.started && a.canStop == b.canStop && a.retryLabel == b.retryLabel
-            && a.code == b.code && a.installed == b.installed && a.appName == b.appName
+            && a.code == b.code && a.installed == b.installed && a.appName == b.appName && a.file == b.file
     }
 }
 

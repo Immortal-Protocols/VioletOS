@@ -947,6 +947,22 @@ extension PlanCard where Detail == EmptyView {
 }
 
 /// A build: its name, the steps it has taken as pills, the one it is on live, and the one thing to do next.
+/// "Share with a friend": the app itself (the file the Mac built) through the Mac's share sheet, with a line saying
+/// what it is. Shown only when there is a file to send.
+struct ShareWithFriend: View {
+    let build: BuildCardState
+    var height: CGFloat = 40
+    var body: some View {
+        if let file = build.file {
+            ShareLink(item: file, subject: Text(build.title),
+                      message: Text("I made \(build.title) for my Violet phone with my agent. Open it with Violet to try it.")) {
+                Label("Share with a friend", systemImage: "square.and.arrow.up")
+            }
+            .buttonStyle(Pill(kind: .raised, height: height))
+        }
+    }
+}
+
 private struct BuildRow: View {
     let build: BuildCardState
     var screen: NSImage? = nil
@@ -984,6 +1000,7 @@ private struct BuildRow: View {
                     if build.installed {
                         Button { showPhone(); open?() } label: { Label("Open it on the phone", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark, height: 40))
                         Button("Share to the store", action: share).buttonStyle(Pill(kind: .raised, height: 40))
+                        ShareWithFriend(build: build)
                     } else {
                         Button(action: showPhone) { Label("Connect the emulator", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark, height: 40))
                     }

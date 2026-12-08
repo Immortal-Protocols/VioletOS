@@ -646,6 +646,9 @@ final class MacChat: ObservableObject {
             card.code = b.code.isEmpty ? nil : Self.unfenced(b.code)
             card.installed = b.installed
             card.appName = b.name
+            // the checked app, as ./build wrote it (the program with its manifest): one file a friend can install
+            let built = b.folder.appendingPathComponent("target/python/\(b.name)")
+            if b.status == .done, FileManager.default.fileExists(atPath: built.path) { card.file = built }
             out.append(ConversationItem(id: b.id, at: b.started, kind: .build(card)))
         }
         return out.sorted { $0.at < $1.at }
