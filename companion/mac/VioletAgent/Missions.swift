@@ -207,16 +207,18 @@ struct MissionsPage: View {
                 }
             }
             .padding(.bottom, 10)
-            VStack(spacing: 0) {
+            VStack(spacing: Self.stacked ? 3 : 0) {
                 ForEach(Array(people.prefix(everyone ? 50 : 3).enumerated()), id: \.element.id) { i, p in
                     VStack(spacing: 0) {
-                        if i > 0 { Rectangle().fill(Violet.line).frame(height: 1).padding(.leading, 96) }
+                        if i > 0 && !Self.stacked { Rectangle().fill(Violet.line).frame(height: 1).padding(.leading, 96) }
                         LeaderRow(rank: i + 1, person: p, you: i == mine)
                     }
+                    .padding(.vertical, Self.stacked ? 4 : 0)
+                    .background { if Self.stacked { RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(Violet.raised) } }
                     .transition(.opacity)
                 }
                 // you: your place, wherever it is
-                Rectangle().fill(Violet.line).frame(height: 1)
+                if !Self.stacked { Rectangle().fill(Violet.line).frame(height: 1) }
                 if let mine, !(everyone || mine < 3) {
                     LeaderRow(rank: mine + 1, person: people[mine], you: true)
                 } else if mine == nil {
@@ -232,16 +234,20 @@ struct MissionsPage: View {
                             }
                             Spacer()
                         }
-                        .padding(.horizontal, 14).padding(.vertical, 12)
+                        .padding(.horizontal, 14).padding(.vertical, Self.stacked ? 16 : 12)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .background { if Self.stacked { RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(Violet.raised) } }
                 }
             }
-            .background(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Violet.raised))
-            .clipShape(RoundedRectangle(cornerRadius: Violet.card, style: .continuous))
+            .background { if !Self.stacked { RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Violet.raised) } }
+            .clipShape(RoundedRectangle(cornerRadius: Self.stacked ? Violet.tile : Violet.card, style: .continuous))
         }
     }
+
+    /// Studio stacks rows as separate tiles
+    static var stacked: Bool { Look.current == .studio }
 
     // MARK: missions
 
@@ -256,17 +262,20 @@ struct MissionsPage: View {
                     .contentTransition(.numericText())
             }
             .padding(.top, 30).padding(.bottom, 10)
-            VStack(spacing: 0) {
+            // Studio stacks the missions as tiles a hair apart; the other looks keep one card with hairlines
+            VStack(spacing: Self.stacked ? 3 : 0) {
                 ForEach(Array(shown.enumerated()), id: \.element.id) { i, m in
                     VStack(spacing: 0) {
-                        if i > 0 { Rectangle().fill(Violet.line).frame(height: 1).padding(.leading, 58) }
+                        if i > 0 && !Self.stacked { Rectangle().fill(Violet.line).frame(height: 1).padding(.leading, 58) }
                         MissionRow(mission: m, open: open == m.id, copied: copied == m.id,
                                    toggle: { withAnimation(.spring(response: 0.34, dampingFraction: 1)) { open = open == m.id ? nil : m.id } },
                                    copy: { copy(m) }, takeOn: { takeOn(m) })
                     }
+                    .padding(.vertical, Self.stacked ? 6 : 0)
+                    .background { if Self.stacked { RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(Violet.raised) } }
                 }
             }
-            .background(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Violet.raised))
+            .background { if !Self.stacked { RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Violet.raised) } }
 
         }
     }

@@ -21,25 +21,27 @@ enum Violet {
     // #f7f7f7; in the dark a neutral charcoal) or one of the four grounds taken from photographs (taste/grounds):
     // each keeps its photo's hue, lifted to a window's lightness, with ink tinted toward the same hue.
     private static var p: Theme.Palette? { Theme.current.palette }
+    /// the Studio look on the aluminium ground (taste/studio): pure white, flat grey tiles, black keys, no lines
+    private static var studio: Bool { Look.current == .studio && p == nil }
 
-    static var ground: Color { p.map { pair(rgb($0.ground.0), rgb($0.ground.1)) } ?? pair(white(0.969), rgb(0x1c1c1d)) }
+    static var ground: Color { p.map { pair(rgb($0.ground.0), rgb($0.ground.1)) } ?? (studio ? pair(white(1), rgb(0x000000)) : pair(white(0.969), rgb(0x1c1c1d))) }
     /// a raised surface: the composer, cards
-    static var raised: Color { p.map { pair(rgb($0.raised.0), rgb($0.raised.1)) } ?? pair(white(1), rgb(0x2a2a2b)) }
+    static var raised: Color { p.map { pair(rgb($0.raised.0), rgb($0.raised.1)) } ?? (studio ? pair(rgb(0xf0f0f0), rgb(0x1a1a1a)) : pair(white(1), rgb(0x2a2a2b))) }
     /// pills, keys at rest and your messages: ink at a few percent over the ground
-    static var fill: Color { p.map { inkPair($0, 0.06, 0.08) } ?? pair(white(0, 0.055), white(1, 0.08)) }
+    static var fill: Color { p.map { inkPair($0, 0.06, 0.08) } ?? (studio ? pair(white(0, 0.059), white(1, 0.1)) : pair(white(0, 0.055), white(1, 0.08))) }
     /// under the pointer: clearly more than at rest
-    static var fillHover: Color { p.map { inkPair($0, 0.10, 0.13) } ?? pair(white(0, 0.095), white(1, 0.13)) }
+    static var fillHover: Color { p.map { inkPair($0, 0.10, 0.13) } ?? (studio ? pair(white(0, 0.09), white(1, 0.14)) : pair(white(0, 0.095), white(1, 0.13))) }
     /// the one that is chosen: more again, so chosen, hovered and resting read apart
-    static var fillSelected: Color { p.map { inkPair($0, 0.12, 0.15) } ?? pair(white(0, 0.11), white(1, 0.15)) }
+    static var fillSelected: Color { p.map { inkPair($0, 0.12, 0.15) } ?? (studio ? pair(white(0, 0.059), white(1, 0.1)) : pair(white(0, 0.11), white(1, 0.15))) }
     /// the sidebar, a step off the ground
-    static var side: Color { p.map { pair(rgb($0.side.0), rgb($0.side.1)) } ?? pair(white(0.935), rgb(0x151516)) }
+    static var side: Color { p.map { pair(rgb($0.side.0), rgb($0.side.1)) } ?? (studio ? pair(white(1), rgb(0x000000)) : pair(white(0.935), rgb(0x151516))) }
     // ink: by alpha, never a grey hex (neo 72% / 44%, truffle 80% / 60%); tinted grounds take a tinted ink
-    static var ink: Color { p.map { inkPair($0, 1, 1) } ?? pair(white(0, 0.84), white(1, 0.92)) }
-    static var inkSoft: Color { p.map { inkPair($0, 0.66, 0.60) } ?? pair(white(0, 0.52), white(1, 0.6)) }
-    static var inkFaint: Color { p.map { inkPair($0, 0.51, 0.42) } ?? pair(white(0, 0.34), white(1, 0.38)) }
-    static var line: Color { p.map { inkPair($0, 0.08, 0.08) } ?? pair(white(0, 0.07), white(1, 0.08)) }
+    static var ink: Color { p.map { inkPair($0, 1, 1) } ?? (studio ? pair(white(0, 0.92), white(1, 0.94)) : pair(white(0, 0.84), white(1, 0.92))) }
+    static var inkSoft: Color { p.map { inkPair($0, 0.66, 0.60) } ?? (studio ? pair(white(0, 0.56), white(1, 0.6)) : pair(white(0, 0.52), white(1, 0.6))) }
+    static var inkFaint: Color { p.map { inkPair($0, 0.51, 0.42) } ?? (studio ? pair(white(0, 0.42), white(1, 0.42)) : pair(white(0, 0.34), white(1, 0.38))) }
+    static var line: Color { p.map { inkPair($0, 0.08, 0.08) } ?? (studio ? pair(white(0, 0.06), white(1, 0.1)) : pair(white(0, 0.07), white(1, 0.08))) }
     /// the one dark object: the send key (truffle rgba(0,0,0,.8)); in the dark it turns light
-    static var key: Color { p.map { pair(rgb($0.key), rgb($0.ink.1)) } ?? pair(white(0, 0.84), white(1, 0.92)) }
+    static var key: Color { p.map { pair(rgb($0.key), rgb($0.ink.1)) } ?? (studio ? pair(rgb(0x0a0a0a), rgb(0xf0f0f0)) : pair(white(0, 0.84), white(1, 0.92))) }
     /// what stands on the key
     static var onKey: Color { p.map { pair(rgb($0.raised.0), rgb($0.ground.1)) } ?? pair(white(1), white(0.08)) }
 
@@ -59,8 +61,10 @@ enum Violet {
 
     // shapes: the liquid look rounds them (neo cards 24, ChatGPT's composer 28); the Violet look keeps them tight
     static var card: CGFloat { Look.current == .violet ? 8 : 24 }
-    static var bubble: CGFloat { Look.current == .violet ? 8 : 20 }
-    static var composer: CGFloat { Look.current == .violet ? 10 : 26 }
+    static var bubble: CGFloat { Look.current == .violet ? 8 : 22 }
+    static var composer: CGFloat { Look.current == .violet ? 10 : (Look.current == .studio ? 28 : 26) }
+    /// a tile in a stack (Studio): rows that stand apart by a hair of white instead of hairlines
+    static var tile: CGFloat { Look.current == .violet ? 8 : 22 }
     /// the shape of a small control: a capsule, or a tight rounded rectangle in the Violet look
     static var pill: AnyShape { Look.current == .violet ? AnyShape(RoundedRectangle(cornerRadius: 6, style: .continuous)) : AnyShape(Capsule(style: .continuous)) }
     /// the shape of a round key
@@ -173,7 +177,10 @@ struct RoundKey: ButtonStyle {
 extension View {
     /// Apple's material where the system has it (Liquid Glass, macOS 26), a frosted raised surface where it does not.
     @ViewBuilder func glass(radius: CGFloat) -> some View {
-        if Look.current == .violet || Theme.current != .aluminium {
+        if Look.current == .studio {
+            // Studio: a flat tile, no glass and no line
+            self
+        } else if Look.current == .violet || Theme.current != .aluminium {
             // the Violet look, and every coloured ground: a solid surface and one hairline, no glass (glass over a
             // tinted ground reads as a second, muddier colour)
             self.overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(Violet.line, lineWidth: 1))
@@ -225,10 +232,11 @@ enum Appearance: String, CaseIterable, Identifiable {
 
 /// The look: Liquid (rounded, Liquid Glass) or Violet (the brand's: tight corners, solid surfaces, hairlines).
 enum Look: String, CaseIterable, Identifiable {
-    case liquid, violet
+    case studio, liquid, violet
     var id: String { rawValue }
-    var name: String { self == .liquid ? "Liquid glass" : "Violet" }
-    static var current: Look { Look(rawValue: UserDefaults.standard.string(forKey: "look") ?? "") ?? .liquid }
+    var name: String { self == .studio ? "Studio" : self == .liquid ? "Liquid glass" : "Violet" }
+    /// Studio is the default: white, flat grey tiles, black keys (taste/studio)
+    static var current: Look { Look(rawValue: UserDefaults.standard.string(forKey: "look") ?? "") ?? .studio }
 }
 
 /// The talk key's colour.

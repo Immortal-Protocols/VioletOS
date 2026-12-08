@@ -102,8 +102,8 @@ struct Composer: View {
         }
         .background(RoundedRectangle(cornerRadius: Violet.composer, style: .continuous).fill(Violet.raised))
         .glass(radius: Violet.composer)
-        .shadow(color: .black.opacity(0.04), radius: 4, y: 3)
-        .shadow(color: .black.opacity(0.05), radius: 12)
+        .shadow(color: .black.opacity(Look.current == .liquid ? 0.04 : 0), radius: 4, y: 3)
+        .shadow(color: .black.opacity(Look.current == .liquid ? 0.05 : 0), radius: 12)
         .contentShape(Rectangle())
         .onTapGesture { focused.wrappedValue = true }
         .animation(Violet.spring, value: files)

@@ -47,7 +47,7 @@ struct AgentShell<PhonePage: View>: View {
     @AppStorage("sidebar") private var sidebar = true
     @AppStorage("appearance") private var appearance: Appearance = .system
     @AppStorage("ringPlace") private var ringPlace: RingPlace = .beside
-    @AppStorage("look") private var look: Look = .liquid
+    @AppStorage("look") private var look: Look = .studio
     @AppStorage("keyTone") private var keyTone: KeyTone = .black
     @AppStorage("theme") private var theme: Theme = .aluminium
     @AppStorage("texture") private var texture: Texture = .none

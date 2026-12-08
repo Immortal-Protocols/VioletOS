@@ -229,7 +229,7 @@ struct AgentScreen: View {
                         } label: { Image(systemName: "arrow.down") }
                             .buttonStyle(RoundKey(dark: false, size: 32))
                             .background(Violet.round.fill(Violet.raised))
-                            .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
+                            .shadow(color: .black.opacity(Look.current == .liquid ? 0.08 : 0), radius: 6, y: 2)
                             .padding(.bottom, 10)
                             .help("Jump to the latest")
                             .transition(.scale(scale: 0.7).combined(with: .opacity))
@@ -798,9 +798,11 @@ struct StepPill: View {
             }
         }
         .font(Violet.text(14))
-        .padding(.horizontal, 16)
-        .frame(height: 44)
-        .background(RoundedRectangle(cornerRadius: Look.current == .violet ? 6 : 14, style: .continuous).fill(done ? Violet.fill : Violet.raised))
+        .padding(.horizontal, Look.current == .studio ? 20 : 16)
+        .frame(height: Look.current == .studio ? 52 : 44)
+        .background(RoundedRectangle(cornerRadius: Look.current == .violet ? 6 : (Look.current == .studio ? 18 : 14), style: .continuous)
+            .fill(done ? Violet.fill : (Look.current == .studio ? Violet.ground : Violet.raised)))
+        .overlay { if !done && Look.current == .studio { RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Violet.ink.opacity(0.85), lineWidth: 1.2) } }
         .frame(maxWidth: 440, alignment: .leading)
     }
 }
