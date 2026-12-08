@@ -201,6 +201,8 @@ struct PairingGuide: View {
     let showPhone: () -> Void
     /// opens a new chat with this prompt sent, so the agent walks you through pairing
     var askAgent: ((String) -> Void)? = nil
+    /// the emulator is already paired as your phone
+    var emulatorPaired = false
     @State private var shownAt = Date()
     @State private var now = Date()
     private let tick = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
@@ -304,7 +306,14 @@ struct PairingGuide: View {
     private var emulatorPath: some View {
         VStack(spacing: 0) {
             EmulatorScreen(emulator: emulator, still: !emulator.on).frame(width: 214, height: 462).padding(.top, 30)
-            if emulator.on {
+            if emulatorPaired && emulator.on {
+                HStack(spacing: 8) {
+                    Circle().fill(Violet.ink).frame(width: 7, height: 7)
+                    Text("Connected · your agent builds on it").font(Violet.text(13.5)).foregroundStyle(Violet.inkSoft)
+                }
+                .padding(.top, 22)
+                Button("Turn the emulator off") { emulator.stop() }.buttonStyle(Pill(height: 36)).padding(.top, 14)
+            } else if emulator.on {
                 keys("On it", ["Ask the agent", "Connect to this Mac"]).padding(.top, 22)
             } else {
                 Button { emulator.start() } label: { Label("Start the emulator", systemImage: "power") }

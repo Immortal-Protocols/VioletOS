@@ -235,10 +235,11 @@ struct AgentShell<PhonePage: View>: View {
     /// what your agent put on it, and what keeps it safe.
     private var phoneTab: some View {
         ScrollView {
-            if phone == nil {
-                // no phone yet: the code and the two keys to press, or the emulator
+            if phone == nil || emulatorOnly {
+                // no phone in your hand yet: the code and the two keys to press first; the emulator is the other way
+                // (connected, when it is the one paired)
                 PairingGuide(host: AppDelegate.shared, emulator: emulator, preview: PreviewScreen.requested != nil, showPhone: showPhone,
-                             askAgent: { prompt in newChat(); actions.send(prompt) })
+                             askAgent: { prompt in newChat(); actions.send(prompt) }, emulatorPaired: emulatorOnly)
                     .padding(.top, 110)
                     .padding(.bottom, 60)
                     .padding(.horizontal, 40)
@@ -249,6 +250,9 @@ struct AgentShell<PhonePage: View>: View {
         .scrollIndicators(.never)
         .background(Violet.ground)
     }
+
+    /// the phone paired is the emulator on this Mac, not a phone in your hand
+    private var emulatorOnly: Bool { phone?.name.localizedCaseInsensitiveContains("emulator") == true }
 
     private var pairedPhone: some View {
             HStack(alignment: .top, spacing: 48) {

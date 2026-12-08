@@ -859,6 +859,8 @@ struct PlanCard<Detail: View>: View {
     let steps: [Step]
     var title: String? = nil
     var open: Binding<Bool>? = nil
+    /// the height of what a step opens (the code: 240, with its margin)
+    var detailHeight: CGFloat = 246
     @ViewBuilder var detail: () -> Detail
 
     var body: some View {
@@ -870,8 +872,21 @@ struct PlanCard<Detail: View>: View {
             ForEach(steps) { step in
                 // each step, and the code it opens, moves as one when the code opens above it (as the missions do)
                 row(step).geometryGroup()
-                if step.opens, let open, open.wrappedValue {
-                    detail().padding(.horizontal, 6).padding(.bottom, 6).geometryGroup().transition(.opacity)
+                if step.opens, let open {
+                    // The code's own space opens and the code is clipped to it: as it fades in it never lies over
+                    // the steps or the keys below, it is uncovered from the top as the space grows.
+                    Color.clear
+                        .frame(height: open.wrappedValue ? detailHeight : 0)
+                        .frame(maxWidth: .infinity)
+                        .overlay(alignment: .top) {
+                            if open.wrappedValue {
+                                detail().padding(.horizontal, 6).padding(.bottom, 6)
+                                    .frame(height: detailHeight, alignment: .top)
+                                    .transition(.opacity)
+                            }
+                        }
+                        .clipped()
+                        .geometryGroup()
                 }
             }
         }
@@ -950,10 +965,8 @@ private struct BuildRow: View {
 
     private var steps: some View {
         VStack(alignment: .leading, spacing: 8) {
+            // no ring here: the plan's step shows the ring at work, once
             HStack(alignment: .firstTextBaseline, spacing: 10) {
-                if build.status == .running || build.status == .queued {
-                    AgentRing(mode: .think).frame(width: 18, height: 18).alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 4 }
-                }
                 Caps(label, color: build.status == .running ? Violet.live : Violet.inkSoft)
                 Text(build.title).font(Violet.text(15)).foregroundStyle(Violet.ink)
                 Spacer()
