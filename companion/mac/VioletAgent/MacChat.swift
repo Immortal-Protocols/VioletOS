@@ -252,6 +252,13 @@ final class MacChat: ObservableObject {
         if (try? FileManager.default.copyItem(at: template, to: folder)) == nil {
             try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         }
+        // the text atlas, so the check here draws the app's words as the phone will
+        let atlas = AppDelegate.shared.repo.appendingPathComponent("build/violet-font.bin")
+        let pylib = folder.appendingPathComponent("pylib/violet_font.bin")
+        if FileManager.default.fileExists(atPath: atlas.path) {
+            try? FileManager.default.removeItem(at: pylib)
+            try? FileManager.default.copyItem(at: atlas, to: pylib)
+        }
         var b = MacBuild(id: id, title: title, brief: brief, started: Date(), folder: folder)
         b.name = name
         builds.append(b)

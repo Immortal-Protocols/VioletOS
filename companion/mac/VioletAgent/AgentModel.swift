@@ -1450,6 +1450,7 @@ final class AgentModel: ObservableObject {
             } catch {
                 return done(false, "The app couldn’t be put in the phone’s workspace: \(error.localizedDescription)")
             }
+            await self.ensureFont()
             self.install(["name": name, "title": title, "path": target.path], fromBuilder: true) { ok, text in
                 if ok {
                     self.refreshAppBackends()
@@ -1458,6 +1459,31 @@ final class AgentModel: ObservableObject {
                 }
                 done(ok, text)
             }
+        }
+    }
+
+    /// The text atlas Python apps draw with, on this phone once (FontPackage): an image built without it draws
+    /// every app's shapes and none of its words. Sent again only when the Mac's atlas changes.
+    @MainActor private func ensureFont() async {
+        guard let peer = phone?.key, online else { return }
+        let file = support.appendingPathComponent("font-sent.json")
+        var sent = (try? Data(contentsOf: file)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: String] } ?? [:]
+        let repo = self.repo
+        guard let data = await Task.detached(operation: { FontPackage.make(in: repo) }).value else {
+            return log("text atlas: none on this Mac (build/violet-font.bin); Python apps draw no text where the phone lacks one")
+        }
+        let digest = sha256(data).hex
+        guard sent[peer] != digest else { return }
+        log("text atlas: installing it on the phone (\(data.count) bytes)")
+        let ok: Bool = await withCheckedContinuation { done in
+            send(name: "violetfont", title: "Violet text", data: data, timeout: 120) { ok, error in
+                self.log("text atlas: \(ok ? "installed\(error == "after-restart" ? " (after a restart)" : "")" : "failed \(error)")")
+                done.resume(returning: ok)
+            }
+        }
+        if ok {
+            sent[peer] = digest
+            if let json = try? JSONSerialization.data(withJSONObject: sent) { try? json.write(to: file) }
         }
     }
 

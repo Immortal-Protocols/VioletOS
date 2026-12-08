@@ -113,7 +113,8 @@ struct AgentRing: View {
 
     var body: some View {
         let e = engine ?? own
-        TimelineView(.animation(paused: still && mode == .idle)) { timeline in
+        // at rest the ring only breathes: 30 frames a second is smooth for that and halves what it costs
+        TimelineView(.animation(minimumInterval: mode == .idle ? 1.0 / 30 : nil, paused: still && mode == .idle)) { timeline in
             Canvas { g, size in
                 e.mode = mode
                 if let level { e.push(level) }
