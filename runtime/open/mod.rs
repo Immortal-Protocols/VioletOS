@@ -706,7 +706,7 @@ impl Runtime {
     fn warm_tick(&mut self, now: u64) {
         /// Home's own applications (the Faceplate ones); a browser or a test is not warmed.
         /// In the order they are warmed: the most used first (there are not slots for all).
-        const WARM: [&str; 13] = ["settings", "notes", "music", "locomo", "recorder", "store", "calculator", "compass", "maps", "health", "chess", "pixels", "fingerid"];
+        const WARM: [&str; 14] = ["settings", "notes", "music", "locomo", "recorder", "store", "calculator", "compass", "maps", "health", "chess", "pixels", "fingerid", "missions"];
         if now < self.warm_next {
             return;
         }

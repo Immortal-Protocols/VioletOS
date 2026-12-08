@@ -35,7 +35,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DESIGN = Path(os.environ.get("FACEPLATE_REPO", Path.home() / "Desktop/CLAUDE CODE/faceplate"))
 SYNCED = ROOT / "tools/faceplate_synced.txt"
 OUT = ROOT / "build/faceplate-host"
-APPS = ["home", "settings", "agent", "faceplate-notes", "calculator", "health", "store", "chess", "arcade", "meld", "community", "recorder", "music", "maps", "compass", "pixels"]
+APPS = ["home", "missions", "settings", "agent", "faceplate-notes", "calculator", "health", "store", "chess", "arcade", "meld", "community", "recorder", "music", "maps", "compass", "pixels"]
 
 
 def git(*args):
