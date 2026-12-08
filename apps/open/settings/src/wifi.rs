@@ -491,7 +491,7 @@ impl App {
     }
 
     fn hit(&self, x: i32, y: i32) -> Option<Hit> {
-        if violet::HOME_BOX.contains(x, y) {
+        if violet::HOME_BOX.contains(x, y) || (super::studio::on() && super::studio::back_hit(x as f32 / 2.0, y as f32 / 2.0)) {
             return Some(Hit::Home);
         }
         match &self.page {
@@ -499,7 +499,7 @@ impl App {
                 if ui::scan_rect(self.nets.len()).contains(x, y) {
                     return Some(Hit::Scan);
                 }
-                if (ui::LIST_TOP..ui::LIST_BOTTOM).contains(&y) {
+                if (ui::list_top()..ui::LIST_BOTTOM).contains(&y) {
                     return (0..self.nets.len()).find(|&i| ui::row_rect(i, self.scroll).contains(x, y)).map(Hit::Row);
                 }
                 None

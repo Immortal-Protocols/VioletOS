@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use super::pages::{self, Section, Status};
+use super::studio;
 use violet::{
     faceplate::{
         self as fp,
@@ -80,11 +81,20 @@ pub enum Page {
     Apps,
     /// One application (Settings › Applications › one): which is `Menu::app`.
     App,
+    /// (8 Dec, Studio) Settings › Design › Type: the faces of the design system.
+    Type,
+    /// (8 Dec, Studio) Settings › Design › Spacing: the gaps of the design system.
+    Spacing,
+    /// (8 Dec, Studio) Hotspot: the phone cannot share its connection yet.
+    Hotspot,
 }
 
 /// The pages a search looks through, in the reference's order (settings.js `PAGES`, then the
 /// pages handset.js adds: its own pages keep the place of the ones they replace).
-const PAGES: [Page; 13] = [
+const PAGES: [Page; 16] = [
+    Page::Type,
+    Page::Spacing,
+    Page::Hotspot,
     Page::Agent,
     Page::Apps,
     Page::Display,
@@ -138,6 +148,10 @@ enum Act {
     /// Release an application the shield froze.
     Release(String),
     Lock,
+    /// (Studio) Spacing › As the design has it: the three spacings back to 4, 4 and 12.
+    Respace,
+    /// (Studio) Flight mode's switch: the phone has no flight mode yet, and says so.
+    Flight,
 }
 
 /// A state at the right of its row (fp-lamp): on green, link blue, fault red, busy blinking.
@@ -182,6 +196,9 @@ enum Part {
     Empty(&'static str),
     /// The key a page is for, at the end of its body.
     Key { word: &'static str, glyph: &'static str, tone: Tone, act: Act },
+    /// (Studio) A spacing of the design system as a bar in points, 0 to `max`, its name over it
+    /// (settings.js `spacing`); it takes the nearest value the system keeps.
+    Spacing { key: &'static str, label: &'static str, max: f32 },
 }
 
 /// A list without lamps.
@@ -265,6 +282,9 @@ fn title(page: Page) -> &'static str {
         Page::About => "About",
         Page::Apps => "Applications",
         Page::App => "Application",
+        Page::Type => "Type",
+        Page::Spacing => "Spacing",
+        Page::Hotspot => "Hotspot",
     }
 }
 
@@ -295,7 +315,34 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
     let nav = |label: &str, icon: &'static str, value: String, to: Act| (Row::new(label).icon(icon).value(value).trail(Trail::Chevron), to);
     let info = |label: &str, value: &str| (Row::new(label).value(value), Act::None);
     match page {
-        Page::Root => vec![
+        Page::Root if super::studio::on() => {
+            let mut out = vec![
+                // (round 38 y, settings.js `root`) the design system first, on top of everything
+                Part::Rows {
+                    lamps: Vec::new(),
+                    label: Some("Design"),
+                    rows: vec![
+                        (Row::new("Type").value(type_value()).trail(Trail::Chevron), Act::Open(Page::Type)),
+                        (Row::new("Spacing").value(spacing_value(s)).trail(Trail::Chevron), Act::Open(Page::Spacing)),
+                    ],
+                },
+                Part::Rows {
+                    lamps: Vec::new(),
+                    label: None,
+                    rows: vec![
+                        nav("Wi-Fi", "wifi", st.wifi.clone(), Act::System(Section::Wifi)),
+                        nav("Bluetooth", "bluetooth", if st.bt_on { "On" } else { "Off" }.into(), Act::System(Section::Bluetooth)),
+                        // VioletOS has no hotspot and no flight mode yet: Hotspot is off (its page
+                        // says why), and Flight mode's switch stays off and says so when touched
+                        nav("Hotspot", "link", "Off".into(), Act::Open(Page::Hotspot)),
+                        (Row::new("Flight mode").icon("plane").trail(Trail::Switch(0.0)), Act::Flight),
+                    ],
+                },
+            ];
+            out.extend(root_rest(st));
+            out
+        }
+        Page::Root => [
             Part::Rows {
                 lamps: Vec::new(),
                 label: None,
@@ -307,55 +354,10 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                     (Row::new("Flight mode").icon("plane").value("Unavailable"), Act::None),
                 ],
             },
-            Part::Rows {
-                lamps: Vec::new(),
-                label: None,
-                rows: vec![
-                    // (settings.js: the agent On or Off; on the phone it always answers the power key)
-                    nav("Agent", "mic", "On".into(), Act::Open(Page::Agent)),
-                    nav("Applications", "grid", st.installed.len().to_string(), Act::Open(Page::Apps)),
-                ],
-            },
-            // (settings.js `root`: Look, Colours, Display, Home screen, Sound and touch)
-            Part::Rows {
-                lamps: Vec::new(),
-                label: None,
-                rows: vec![
-                    nav("Look", "sliders", look_name(s), Act::Open(Page::Look)),
-                    nav("Colours", "contrast", preset_name(s), Act::Open(Page::Colours)),
-                    nav("Display", "sun", String::new(), Act::Open(Page::Display)),
-                    nav("Home screen", "home", s.get("home").into(), Act::Open(Page::Home)),
-                    nav("Sound and touch", "volume", String::new(), Act::Open(Page::Sound)),
-                ],
-            },
-            // (handset.js: Phone Link after Battery, with what it shares; Passcode On or Off;
-            // Date and time with the city; Updates and Power beside About)
-            Part::Rows {
-                lamps: Vec::new(),
-                label: None,
-                rows: vec![
-                    nav("Battery", "battery", if st.battery >= 0 { format!("{}%", st.battery) } else { String::new() }, Act::Open(Page::Battery)),
-                    nav("Phone Link", "link", pages::link_value(st), Act::Open(Page::Link)),
-                ],
-            },
-            Part::Rows {
-                lamps: Vec::new(),
-                label: None,
-                rows: vec![
-                    nav("Passcode", "lock", if st.passcode { "On" } else { "Off" }.into(), Act::Open(Page::Passcode)),
-                    nav("Date and time", "clock", CITIES[st.city.min(CITIES.len() - 1)].into(), Act::Open(Page::Time)),
-                ],
-            },
-            Part::Rows {
-                lamps: Vec::new(),
-                label: None,
-                rows: vec![
-                    nav("Updates", "download", if st.update_ready { "Ready" } else { "" }.into(), Act::System(Section::Updates)),
-                    nav("About", "info", String::new(), Act::Open(Page::About)),
-                    nav("Power", "power", String::new(), Act::Open(Page::Power)),
-                ],
-            },
-        ],
+        ]
+        .into_iter()
+        .chain(root_rest(st))
+        .collect(),
         // settings.js `look` (round 35, with handset.js): the looks, the parts of a look, the
         // icons, the switch and the agent at the top. Then the two choices of the review panel
         // that no page of the reference has: the tone of the agent's screen, Recorder's keys.
@@ -529,7 +531,110 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
             rows(None, vec![(Row::new(format!("Delete all {}", st.installed.len())).icon("trash"), Act::AskDeleteAll)]),
         ],
         Page::App => app_page(st),
+        // (round 40, settings.js `studioType`) the faces of the design system: the phone carries
+        // one, Inter, and its big figures are thin and round
+        Page::Type => vec![
+            rows(Some("Figures"), vec![(Row::new("Rounded").caption("The big numbers: thin and round.").small().trail(Trail::Check(true)), Act::None)]),
+            rows(Some("Sans"), vec![(Row::new("Inter").caption(INTER).small().trail(Trail::Check(true)), Act::None)]),
+            Part::Note("The phone carries one face. Others come with a system update."),
+        ],
+        // (round 38 z, settings.js `spacing`) the gaps of the design system: every application's
+        // and Home's take them at once
+        Page::Spacing => vec![
+            Part::Spacing { key: "seam", label: "Gap between tiles, everywhere", max: 16.0 },
+            Part::Spacing { key: "homeGap", label: "Gap between tiles on Home", max: 24.0 },
+            Part::Spacing { key: "homePad", label: "Padding round Home", max: 32.0 },
+            rows(None, vec![(Row::new("As the design has it"), Act::Respace)]),
+        ],
+        // (settings.js `hotspot`) the switch, and why it cannot be turned
+        Page::Hotspot => vec![
+            rows(None, vec![(disabled(Row::new("Hotspot").caption("Other devices join through this phone").trail(Trail::Switch(0.0)), true), Act::None)]),
+            Part::Note("This phone cannot share its connection yet."),
+        ],
     }
+}
+
+/// Inter's line on the page Type (faceplate src/core/typefaces.js).
+const INTER: &str = "Default. The closest open face to Helvetica and Akzidenz; optical sizes for large figures.";
+
+/// What the row Type says: the face and its figures.
+fn type_value() -> String {
+    format!("{} \u{b7} rounded", fp::TYPEFACE)
+}
+
+/// What the row Spacing says: the gap everywhere, the gap on Home, Home's padding.
+fn spacing_value(s: &Settings) -> String {
+    ["seam", "homeGap", "homePad"].map(|k| s.get(k)).join(" \u{b7} ")
+}
+
+/// The value a spacing takes for a share of its bar: the nearest the system keeps.
+fn spacing_pick(key: &str, share: f32, max: f32) -> &'static str {
+    let want = share.clamp(0.0, 1.0) * max;
+    options(key)
+        .iter()
+        .min_by(|a, b| {
+            let (a, b) = (a.parse::<f32>().unwrap_or(0.0), b.parse::<f32>().unwrap_or(0.0));
+            (a - want).abs().total_cmp(&(b - want).abs())
+        })
+        .copied()
+        .unwrap_or("4")
+}
+
+/// The first page's groups after Wi-Fi, Bluetooth, Hotspot and Flight mode.
+fn root_rest(st: &Status) -> Vec<Part> {
+    let s = &fp::look().settings;
+    let nav = |label: &str, icon: &'static str, value: String, to: Act| (Row::new(label).icon(icon).value(value).trail(Trail::Chevron), to);
+    vec![
+        Part::Rows {
+            lamps: Vec::new(),
+            label: None,
+            rows: vec![
+                // (settings.js: the agent On or Off; on the phone it always answers the power key)
+                nav("Agent", "mic", "On".into(), Act::Open(Page::Agent)),
+                nav("Applications", "grid", st.installed.len().to_string(), Act::Open(Page::Apps)),
+            ],
+        },
+        // (settings.js `root`: Look, Colours, Display, Home screen, Sound and touch)
+        Part::Rows {
+            lamps: Vec::new(),
+            label: None,
+            rows: vec![
+                nav("Look", "sliders", look_name(s), Act::Open(Page::Look)),
+                nav("Colours", "contrast", preset_name(s), Act::Open(Page::Colours)),
+                nav("Display", "sun", String::new(), Act::Open(Page::Display)),
+                nav("Home screen", "home", s.get("home").into(), Act::Open(Page::Home)),
+                nav("Sound and touch", "volume", String::new(), Act::Open(Page::Sound)),
+            ],
+        },
+        // (handset.js: Phone Link after Battery, with what it shares; Passcode On or Off;
+        // Date and time with the city; Updates and Power beside About)
+        Part::Rows {
+            lamps: Vec::new(),
+            label: None,
+            rows: vec![
+                nav("Battery", "battery", if st.battery >= 0 { format!("{}%", st.battery) } else { String::new() }, Act::Open(Page::Battery)),
+                nav("Phone Link", "link", pages::link_value(st), Act::Open(Page::Link)),
+            ],
+        },
+        Part::Rows {
+            lamps: Vec::new(),
+            label: None,
+            rows: vec![
+                nav("Passcode", "lock", if st.passcode { "On" } else { "Off" }.into(), Act::Open(Page::Passcode)),
+                nav("Date and time", "clock", CITIES[st.city.min(CITIES.len() - 1)].into(), Act::Open(Page::Time)),
+            ],
+        },
+        Part::Rows {
+            lamps: Vec::new(),
+            label: None,
+            rows: vec![
+                nav("Updates", "download", if st.update_ready { "Ready" } else { "" }.into(), Act::System(Section::Updates)),
+                nav("About", "info", String::new(), Act::Open(Page::About)),
+                nav("Power", "power", String::new(), Act::Open(Page::Power)),
+            ],
+        },
+    
+    ]
 }
 
 /// One application (handset.js `app`, round 26): its size; what it may use, each a switch;
@@ -666,7 +771,11 @@ fn link(st: &Status) -> Vec<Part> {
 /// Every name a search can find, with the page it is on (`found()` in the reference).
 fn names(st: &Status) -> Vec<(String, Page)> {
     let mut out = Vec::new();
+    let studio = studio::on();
     for at in PAGES {
+        if !studio && matches!(at, Page::Type | Page::Spacing | Page::Hotspot) {
+            continue;
+        }
         out.push((title(at).to_string(), at));
         for part in page(at, st) {
             match part {
@@ -686,6 +795,7 @@ fn names(st: &Status) -> Vec<(String, Page)> {
                 Part::Slider { key, .. } => out.push((capital(key), at)),
                 Part::Code { label, .. } => out.push((label.to_string(), at)),
                 Part::Key { word, .. } => out.push((word.to_string(), at)),
+                Part::Spacing { label, .. } => out.push((label.to_string(), at)),
                 Part::Note(_) | Part::Offer | Part::Readout { .. } | Part::Empty(_) => {}
             }
         }
@@ -775,7 +885,9 @@ fn blink_due() -> std::time::Duration {
 /// A lamp at the right of a row `h` high whose top is `top`, in a list `x`..`x + w`.
 pub fn row_lamp(cv: &mut Canvas, x: f32, w: f32, top: f32, h: f32, lamp: Lamp) {
     if let Some(tone) = lamp_tone(lamp) {
-        parts::lamp(cv, x + w - layout::PAD_LG - size::LAMP_MD / 2.0, top + h / 2.0, size::LAMP_MD, tone);
+        // (in Studio a row's words and what ends it stand 26 in)
+        let right = if studio::on() { studio::X + studio::W - 26.0 } else { x + w - layout::PAD_LG };
+        parts::lamp(cv, right - size::LAMP_MD / 2.0, top + h / 2.0, size::LAMP_MD, tone);
     }
 }
 
@@ -799,7 +911,8 @@ pub fn spinner(cv: &mut Canvas, cx: f32, cy: f32, side: f32, ink: u32, under: u3
 /// The row's spinner at its right (sm, 20), where a chevron or a lamp would be.
 pub fn row_spinner(cv: &mut Canvas, x: f32, w: f32, top: f32, h: f32) {
     let side = size::ICON_SM;
-    spinner(cv, x + w - layout::PAD_LG - side / 2.0, top + h / 2.0, side, fp::b().ink_1, fp::b().key);
+    let right = if studio::on() { studio::X + studio::W - 26.0 } else { x + w - layout::PAD_LG };
+    spinner(cv, right - side / 2.0, top + h / 2.0, side, fp::b().ink_1, fp::b().key);
 }
 
 /// A notice from the top edge (os.notify). Round 27: it comes out of the island and goes back
@@ -1194,11 +1307,22 @@ impl Menu {
         self.page() == Page::Root && matches!(self.parts(st).as_slice(), [Part::Offer])
     }
 
+    /// The key at the foot stands on this page: in Studio always on the first page (settings.js:
+    /// "always there: the agent writes the setting you ask for"), else when a search found
+    /// nothing.
+    fn has_foot(&self, st: &Status) -> bool {
+        if studio::on() {
+            self.page() == Page::Root
+        } else {
+            self.adding(st)
+        }
+    }
+
     /// The key at the foot, "Add a setting": the rule of every key at the foot, a module high
     /// at rest, a control high and 8 above the keyboard while it is up. Its top and height.
     fn add_key(&self) -> (f32, f32) {
         let up = self.kb_up();
-        let h = violet::keyboard::key_height(fp::look().key, up);
+        let h = if studio::on() { studio::KEY_H } else { violet::keyboard::key_height(fp::look().key, up) };
         (H - violet::keyboard::HEIGHT * up - violet::keyboard::foot(up) - h, h)
     }
 
@@ -1348,17 +1472,37 @@ impl Menu {
     /// Where the window of rows begins and ends.
     fn window(&self, st: &Status) -> (f32, f32) {
         let (top, foot) = self.bare_window();
-        if self.adding(st) {
-            return (top, self.add_key().0 - layout::SEAM);
+        if self.has_foot(st) {
+            return (top, self.add_key().0 - if studio::on() { studio::FADE_GAP } else { layout::SEAM });
         }
         (top, foot)
+    }
+
+    /// Where what scrolls can be seen and touched from: the window's top, or in Studio on the
+    /// first page the band's foot (os/studio.js `head`: the name and the search field are the
+    /// top of the page and scroll with it, "so the page reads top to bottom as one thing").
+    fn reach(&self, st: &Status) -> f32 {
+        if studio::on() && self.page() == Page::Root {
+            studio::BAND_FOOT
+        } else {
+            self.window(st).0
+        }
     }
 
     fn bare_window(&self) -> (f32, f32) {
         let root = self.page() == Page::Root;
         // the head (Round 23): the title, 8, the search field, 16; on a page the title, 16
-        let top = parts::head_foot(!root, if root { size::CONTROL_MD } else { 0.0 });
-        let rest = H - fp::tokens::device::HANDSET.safe_bottom;
+        // (Studio: the name, the field, 24; on a page the name, 32)
+        let top = if !studio::on() {
+            parts::head_foot(!root, if root { size::CONTROL_MD } else { 0.0 })
+        } else if root {
+            studio::ROOT_TOP
+        } else {
+            studio::PAGE_TOP
+        };
+        // (Studio: a page's window ends 16 above the bottom edge, what scrolls fading out over
+        // its last 40)
+        let rest = if studio::on() { H - studio::PAGE_FOOT } else { H - fp::tokens::device::HANDSET.safe_bottom };
         let foot = rest + (violet::keyboard::TOP as f32 / fp::SCALE - rest) * self.kb_up();
         (top, foot)
     }
@@ -1383,7 +1527,23 @@ impl Menu {
     fn height(&self, part: &Part) -> f32 {
         let f = &self.fonts;
         let labelled = |inner: f32| parts::caption_style().line + LABEL_GAP + inner;
+        if studio::on() {
+            match part {
+                Part::Rows { label, rows, .. } => {
+                    let rows: Vec<Row> = rows.iter().map(|(r, _)| r.clone()).collect();
+                    return studio::list_height(f, label.is_some(), &rows);
+                }
+                Part::Seg { caption, .. } => return labelled(studio::SEG_H) + caption.map_or(0.0, |c| LABEL_GAP + parts::note_height(f, c, FULL)),
+                Part::Choice { caption, .. } => return labelled(studio::SEG_H) + LABEL_GAP + parts::note_height(f, caption, FULL),
+                Part::Slider { .. } => return studio::BAR_H,
+                Part::Themes { .. } => return labelled(THEMES.len() as f32 * (fp::look().row + studio::seam()) - studio::seam()),
+                Part::Key { .. } => return studio::KEY_H,
+                Part::Offer => return studio::OFFER_H,
+                _ => {}
+            }
+        }
         match part {
+            Part::Spacing { .. } => labelled(studio::BAR_H),
             Part::Rows { label, rows, .. } => {
                 let rows: Vec<Row> = rows.iter().map(|(r, _)| r.clone()).collect();
                 label.map_or(0.0, |_| fp::t().caption.line + LABEL_GAP) + parts::list_height(f, &rows, FULL)
@@ -1424,6 +1584,18 @@ impl Menu {
         (tops, y + space::S32)
     }
 
+    /// A row as it is drawn now: its switch glides to where its setting stands.
+    fn gliding(&self, r: &Row, act: &Act) -> Row {
+        let s = &fp::look().settings;
+        match act {
+            Act::Shield(to) => r.clone().trail(Trail::Switch(self.seg_at("shield", !*to as usize))),
+            Act::Switch { key, on, .. } => r.clone().trail(Trail::Switch(self.seg_at(key, s.is(key, on) as usize))),
+            Act::Relay(to) => r.clone().trail(Trail::Switch(self.seg_at("relay", !*to as usize))),
+            Act::May(k, to) => r.clone().trail(Trail::Switch(self.seg_at(MAY_KEYS[*k], !*to as usize))),
+            _ => r.clone(),
+        }
+    }
+
     fn seg_at(&self, key: &'static str, chosen: usize) -> f32 {
         let mut moving = self.moving.borrow_mut();
         let m = moving.entry(key).or_insert_with(|| Motion::at(chosen as f32));
@@ -1443,27 +1615,43 @@ impl Menu {
         }
         parts::ground(cv);
         let root = self.page() == Page::Root;
-        if !root {
-            parts::back_moving(cv, self.back_pressed, self.travel(PressKey::Back(self.page()), self.back_pressed));
+        let studio = studio::on();
+        if studio {
+            // (8 Dec) Studio: the name small and centred, the grey back key, the search field
+            // with its magnifier
+            if !root {
+                studio::back(cv, self.back_pressed, self.travel(PressKey::Back(self.page()), self.back_pressed));
+            }
+            if !root {
+                studio::name(cv, f, &heading(self.page(), st), false);
+            }
+        } else {
+            if !root {
+                parts::back_moving(cv, self.back_pressed, self.travel(PressKey::Back(self.page()), self.back_pressed));
+            }
+            parts::title(cv, f, &heading(self.page(), st), !root);
+            if root {
+                parts::search(cv, f, layout::MARGIN, parts::head_follows(false), FULL, "Search settings", &self.search, self.typing);
+            }
         }
         let mut blinking = false;
-        parts::title(cv, f, &heading(self.page(), st), !root);
-        if root {
-            parts::search(cv, f, layout::MARGIN, parts::head_follows(false), FULL, "Search settings", &self.search, self.typing);
-        }
         let (top, bottom) = self.window(st);
         let x = layout::MARGIN;
         let list = self.parts(st);
         let (tops, _) = self.place(&list);
         let clip = cv.clip();
-        cv.set_clip(clip.intersect(fp::bounds(x, top, FULL, bottom - top)));
+        let reach = self.reach(st);
+        cv.set_clip(clip.intersect(fp::bounds(x, reach, FULL, bottom - reach)));
         // the list stands at its offset on whole device pixels, its words moved with it
         // (diag-look: they stepped a logical pixel at a time against their boxes)
         let off = fp::snap(self.scroll());
         cv.shifted(-fp::px(off), |cv| {
+        if studio && root {
+            studio::root_head(cv, f, &self.search, self.typing, -off);
+        }
         for (n, (part, at)) in list.iter().zip(&tops).enumerate() {
             let y = top + at - off;
-            if y > bottom || y + self.height(part) < top {
+            if y > bottom || y + self.height(part) < reach {
                 if matches!(part, Part::Offer) {
                     // (out of sight its film's frame counts as drawn: it asks for no frames)
                     let mut clock = self.offer.borrow_mut();
@@ -1473,6 +1661,14 @@ impl Menu {
                 continue;
             }
             match part {
+                Part::Rows { label, rows, lamps } if studio => {
+                    let rows: Vec<Row> = rows.iter().map(|(r, act)| self.gliding(r, act)).collect();
+                    let tops = studio::list(cv, f, y, *label, &rows, self.pressed.filter(|(p, _)| *p == n).map(|(_, r)| r));
+                    for (i, lamp) in lamps.iter().enumerate() {
+                        row_lamp(cv, x, FULL, tops[i], studio::row_height(f, &rows[i]), *lamp);
+                        blinking |= *lamp == Lamp::Busy;
+                    }
+                }
                 Part::Rows { label, rows, lamps } => {
                     let mut y = y;
                     if let Some(label) = label {
@@ -1480,17 +1676,7 @@ impl Menu {
                         y += fp::t().caption.line + LABEL_GAP;
                     }
                     // a switch glides to where its setting now stands
-                    let rows: Vec<Row> = rows
-                        .iter()
-                        .map(|(r, act)| match act {
-                            Act::Shield(to) => r.clone().trail(Trail::Switch(self.seg_at("shield", !*to as usize))),
-                            Act::Switch { key, on, .. } => r.clone().trail(Trail::Switch(self.seg_at(key, s.is(key, on) as usize))),
-                            Act::Relay(to) => r.clone().trail(Trail::Switch(self.seg_at("relay", !*to as usize))),
-                            Act::May(k, to) => r.clone().trail(Trail::Switch(self.seg_at(MAY_KEYS[*k], !*to as usize))),
-                            _ => r.clone(),
-                        })
-                        .map(|r| fit_value(f, r))
-                        .collect();
+                    let rows: Vec<Row> = rows.iter().map(|(r, act)| fit_value(f, self.gliding(r, act))).collect();
                     let row_tops = parts::list(cv, f, x, y, FULL, &rows, self.pressed.filter(|(p, _)| *p == n).map(|(_, r)| r));
                     for (i, lamp) in lamps.iter().enumerate() {
                         row_lamp(cv, x, FULL, row_tops[i], row_tops[i + 1] - row_tops[i], *lamp);
@@ -1551,6 +1737,27 @@ impl Menu {
                 Part::Key { word, glyph, tone, .. } => {
                     let held = self.pressed == Some((n, 0));
                     parts::large_key_moving(cv, f, (x, y, FULL, fp::look().key), word, glyph, *tone, held, self.travel(PressKey::Part(self.page(), n), held));
+                }
+                Part::Seg { key, label, options, caption } if studio => {
+                    let chosen = options.iter().position(|o| *o == s.get(key)).unwrap_or(0);
+                    let mut y = y + parts::note(cv, f, label, x, y, FULL) + LABEL_GAP;
+                    studio::seg(cv, f, x, y, FULL, options, self.seg_at(key, chosen), chosen);
+                    y += studio::SEG_H + LABEL_GAP;
+                    if let Some(caption) = caption {
+                        parts::note(cv, f, caption, x, y, FULL);
+                    }
+                }
+                Part::Choice { id, label, options, chosen, caption } if studio => {
+                    let mut y = y + parts::note(cv, f, label, x, y, FULL) + LABEL_GAP;
+                    studio::seg(cv, f, x, y, FULL, options, self.seg_at(id, *chosen), *chosen);
+                    y += studio::SEG_H + LABEL_GAP;
+                    parts::note(cv, f, caption, x, y, FULL);
+                }
+                Part::Spacing { key, label, max } => {
+                    let y = y + parts::note(cv, f, label, x, y, FULL) + LABEL_GAP;
+                    let value = s.get(key);
+                    let (shown, shift) = self.bar_at(key, value.parse::<f32>().unwrap_or(0.0) / max);
+                    studio::bar(cv, f, x + shift, y, FULL, shown, value, "pt", None);
                 }
                 Part::Seg { key, label, options, caption } => {
                     let chosen = options.iter().position(|o| *o == s.get(key)).unwrap_or(0);
@@ -1619,6 +1826,25 @@ impl Menu {
                         f.label(cv, parts::caption_style(), &f.fit(parts::caption_style(), &p.name, w - (tx - cx)), tx, ty, ink);
                     }
                 }
+                Part::Themes { label } if studio => {
+                    let y = y + parts::note(cv, f, label, x, y, FULL) + LABEL_GAP;
+                    let rows: Vec<Row> = THEMES.iter().map(|t| Row::new(capital(t.name)).trail(Trail::Check(false))).collect();
+                    let tops = studio::list(cv, f, y, None, &rows, self.pressed.filter(|(p, _)| *p == n).map(|(_, r)| r));
+                    for (i, theme) in THEMES.iter().enumerate() {
+                        let roles = if look.dark { &theme.dark } else { &theme.light };
+                        let row = studio::row_height(f, &rows[i]);
+                        let right = studio::X + studio::W - 26.0;
+                        if i == s.theme {
+                            fp::icon(cv, "check", right - 20.0, tops[i] + (row - 20.0) / 2.0, 20.0, look.boxes.ink_1);
+                        }
+                        // (settings.js `themes` in Studio: five discs of 12, 2 apart, 12 before the check)
+                        let swatches = [roles.chassis, roles.strong, roles.accent, roles.active, roles.fault];
+                        let left = right - 20.0 - 12.0 - (swatches.len() as f32 * 14.0 - 2.0);
+                        for (k, tone) in swatches.into_iter().enumerate() {
+                            cv.circle((left + k as f32 * 14.0 + 6.0) * fp::SCALE, (tops[i] + row / 2.0) * fp::SCALE, 6.0 * fp::SCALE, tone);
+                        }
+                    }
+                }
                 Part::Themes { label } => {
                     let y = y + parts::note(cv, f, label, x, y, FULL) + LABEL_GAP;
                     let rows: Vec<Row> = THEMES.iter().map(|t| Row::new(capital(t.name)).trail(Trail::Check(false))).collect();
@@ -1641,10 +1867,19 @@ impl Menu {
                     let share = slider_share(key, st);
                     let value = ((share * 100.0).round() as u32).to_string();
                     let (shown, shift) = self.bar_at(key, share);
-                    parts::slider(cv, f, x + shift, y, FULL, shown, &value, "%", glyph);
+                    if studio {
+                        studio::bar(cv, f, x + shift, y, FULL, shown, &value, "%", Some(parts::following(glyph, shown)));
+                    } else {
+                        parts::slider(cv, f, x + shift, y, FULL, shown, &value, "%", glyph);
+                    }
                 }
                 Part::Note(text) => {
                     parts::note(cv, f, text, x, y, FULL);
+                }
+                Part::Offer if studio => {
+                    // (Studio: a tile with the agent's ring, still; no film asks for frames)
+                    self.offer.borrow_mut().track(None);
+                    studio::offer(cv, f, y, self.search.trim(), self.pressed == Some((n, 0)));
                 }
                 Part::Offer => {
                     let mut clock = self.offer.borrow_mut();
@@ -1654,16 +1889,29 @@ impl Menu {
             }
         }
         });
-        if !list.iter().any(|p| matches!(p, Part::Offer)) {
+        if studio || !list.iter().any(|p| matches!(p, Part::Offer)) {
             self.offer.borrow_mut().track(None);
         }
         cv.set_clip(clip);
         self.blinking.set(blinking);
         self.blink_drawn.set(blink_lit());
-        // round 27: what scrolls is cut by the window's round corners and nothing else (no
-        // blurred edge inside an application)
-        parts::round_window(cv, x, top, FULL, bottom - top);
-        if self.adding(st) {
+        if studio {
+            // what scrolls is cut round (round 27) where it meets the window's top
+            parts::round_window(cv, x, reach, FULL, bottom - reach);
+            // (round 42) what scrolls fades out over its last 40 above the key at the foot; the
+            // key is always there on the first page: the agent writes the setting you ask for
+            studio::fade(cv, bottom);
+            if self.has_foot(st) {
+                let (ky, _) = self.add_key();
+                let word = if self.adding(st) { format!("Add \u{201c}{}\u{201d}", self.search.trim()) } else { "Add a setting".into() };
+                studio::foot_key(cv, f, ky, &word, self.adding_pressed, 0.0);
+            }
+        } else {
+            // round 27: what scrolls is cut by the window's round corners and nothing else (no
+            // blurred edge inside an application)
+            parts::round_window(cv, x, top, FULL, bottom - top);
+        }
+        if !studio && self.adding(st) {
             // the key at the foot says it too, over the keyboard while it is up
             let (ky, kh) = self.add_key();
             parts::large_key_moving(cv, f, (layout::MARGIN, ky, FULL, kh), "Add a setting", "plus", Tone::Accent, self.adding_pressed, self.travel(PressKey::Add, self.adding_pressed));
@@ -1695,7 +1943,7 @@ impl Menu {
     /// What is under a point of the window: the part, a row or field of it, and what it does.
     fn hit(&self, st: &Status, x: f32, y: f32) -> Option<(usize, usize, Act)> {
         let (top, bottom) = self.window(st);
-        if y < top || y >= bottom || !(layout::MARGIN..layout::MARGIN + FULL).contains(&x) {
+        if y < self.reach(st) || y >= bottom || !(layout::MARGIN..layout::MARGIN + FULL).contains(&x) {
             return None;
         }
         let s = &fp::look().settings;
@@ -1709,7 +1957,22 @@ impl Menu {
             }
             let inner = cy - at;
             let under_label = inner - parts::caption_style().line - LABEL_GAP;
+            let studio = studio::on();
+            let seg_h = if studio { studio::SEG_H } else { size::CONTROL_MD };
+            let segment = |count| if studio { studio::seg_at(x, layout::MARGIN, FULL, count) } else { parts::segment_at(x, layout::MARGIN, FULL, count) };
             return match part {
+                Part::Rows { label, rows, .. } if studio => {
+                    let plain: Vec<Row> = rows.iter().map(|(r, _)| r.clone()).collect();
+                    let tops = studio::row_tops(f, 0.0, label.is_some(), &plain);
+                    // (a touch in the seam under a row is that row's)
+                    let i = tops[..rows.len()].iter().rposition(|t| inner >= *t)?;
+                    let (_, act) = &rows[i];
+                    (*act != Act::None).then(|| (n, i, act.clone()))
+                }
+                Part::Themes { .. } if studio => {
+                    let i = (under_label / (fp::look().row + studio::seam())).max(0.0) as usize;
+                    (under_label >= 0.0 && i < THEMES.len()).then(|| (n, i, Act::Set("theme", THEMES[i].name.into())))
+                }
                 Part::Rows { label, rows, .. } => {
                     let mut edge = label.map_or(0.0, |_| fp::t().caption.line + LABEL_GAP);
                     for (i, (row, act)) in rows.iter().enumerate() {
@@ -1721,12 +1984,12 @@ impl Menu {
                     }
                     None
                 }
-                Part::Seg { key, options, .. } => (0.0..size::CONTROL_MD).contains(&under_label).then(|| {
-                    let i = parts::segment_at(x, layout::MARGIN, FULL, options.len());
+                Part::Seg { key, options, .. } => (0.0..seg_h).contains(&under_label).then(|| {
+                    let i = segment(options.len());
                     (n, i, Act::Set(key, options[i].to_string()))
                 }),
-                Part::Choice { id, options, .. } => (0.0..size::CONTROL_MD).contains(&under_label).then(|| {
-                    let i = parts::segment_at(x, layout::MARGIN, FULL, options.len());
+                Part::Choice { id, options, .. } => (0.0..seg_h).contains(&under_label).then(|| {
+                    let i = segment(options.len());
                     (n, i, Act::Choose(id, i))
                 }),
                 Part::Ramp { key, .. } => {
@@ -1748,7 +2011,7 @@ impl Menu {
                 }
                 Part::Offer => Some((n, 0, Act::Ask)),
                 Part::Key { act, .. } => Some((n, 0, act.clone())),
-                Part::Slider { .. } | Part::Note(_) | Part::Code { .. } | Part::Readout { .. } | Part::Empty(_) => None,
+                Part::Slider { .. } | Part::Spacing { .. } | Part::Note(_) | Part::Code { .. } | Part::Readout { .. } | Part::Empty(_) => None,
             };
         }
         None
@@ -1759,8 +2022,10 @@ impl Menu {
         let list = self.parts(st);
         let (tops, _) = self.place(&list);
         let cy = y - top + self.scroll();
+        let label = parts::caption_style().line + LABEL_GAP;
         list.iter().zip(&tops).find_map(|(part, at)| match part {
             Part::Slider { key, .. } if cy >= *at && cy < at + size::CONTROL_LG => Some(*key),
+            Part::Spacing { key, .. } if cy >= at + label && cy < at + label + studio::BAR_H => Some(*key),
             _ => None,
         })
     }
@@ -1804,18 +2069,20 @@ impl Menu {
             self.back_pressed = match kind {
                 TOUCH_DOWN => {
                     // the back key is square: felt as it goes down
-                    let on = parts::back_hit(x, y);
+                    let on = back_hit(x, y);
                     if on {
                         fp::feel::haptic("press");
                     }
                     on
                 }
-                TOUCH_MOVE => self.back_pressed && parts::back_hit(x, y),
+                TOUCH_MOVE => self.back_pressed && back_hit(x, y),
                 _ => false,
             };
         }
         let (top, bottom) = self.window(st);
-        if kind == TOUCH_DOWN && self.adding(st) {
+        // (in Studio the first page's name and search field scroll with its rows)
+        let reach = self.reach(st);
+        if kind == TOUCH_DOWN && self.has_foot(st) {
             // the key at the foot, "Add a setting": a key, never the list's
             let (ky, kh) = self.add_key();
             if (layout::MARGIN..layout::MARGIN + FULL).contains(&x) && y >= ky && y < ky + kh {
@@ -1827,14 +2094,14 @@ impl Menu {
             }
         }
         if kind == TOUCH_DOWN {
-            let slider = if y >= top { self.slider_under(st, y).map(|key| (key, slider_share(key, st))) } else { None };
+            let slider = if y >= reach { self.slider_under(st, y).map(|key| (key, slider_share(key, st))) } else { None };
             let (view, most) = self.range(st);
             self.list.resize(view, most);
             if !self.list.moving() {
                 self.list.set(self.scroll());
             }
             // (on a bar too: a vertical move that starts there is the list's)
-            let caught = y >= top && self.list.down(y, fp::scroll::stamp(self.stamp, Instant::now()), Instant::now());
+            let caught = y >= reach && self.list.down(y, fp::scroll::stamp(self.stamp, Instant::now()), Instant::now());
             self.down = Some(Down { x, y, dragged: false, slider: slider.filter(|_| !caught), ox: None, caught, foot: false });
             if caught {
                 self.pressed = None;
@@ -1871,7 +2138,12 @@ impl Menu {
                 let inside = (layout::MARGIN..layout::MARGIN + FULL).contains(&x) && y >= ky && y < ky + kh;
                 if std::mem::take(&mut self.adding_pressed) && inside {
                     self.stop_typing();
-                    let _ = fp::ask_agent(&format!("Add a setting: {}", self.search.trim()));
+                    if self.search.trim().is_empty() {
+                        // (settings.js: nothing asked yet, the agent opens to be told)
+                        let _ = fp::request_open("agent");
+                    } else {
+                        let _ = fp::ask_agent(&format!("Add a setting: {}", self.search.trim()));
+                    }
                 }
             }
             return None;
@@ -1887,7 +2159,7 @@ impl Menu {
                     // up or down: the list scrolls, the bar is let be
                     down.slider = None;
                     down.dragged = true;
-                    if down.y >= top {
+                    if down.y >= reach {
                         self.list.moved(y, fp::scroll::stamp(self.stamp, Instant::now()));
                         let at = self.list.offset();
                         if let Some(page) = self.stack.last_mut() {
@@ -1932,7 +2204,7 @@ impl Menu {
             }
             let (dragged, began) = (down.dragged, down.y);
             let _ = bottom;
-            if dragged && began >= top {
+            if dragged && began >= reach {
                 self.list.moved(y, fp::scroll::stamp(self.stamp, Instant::now()));
                 let at = self.list.offset();
                 if let Some(page) = self.stack.last_mut() {
@@ -1946,7 +2218,7 @@ impl Menu {
         }
         let down = self.down.take()?;
         self.pressed = None;
-        if down.dragged && down.y >= top {
+        if down.dragged && down.y >= reach {
             // let go: the list goes on, or springs back from past an end
             self.list.up(fp::scroll::stamp(self.stamp, Instant::now()), Instant::now());
             return None;
@@ -1954,12 +2226,14 @@ impl Menu {
         if down.caught || down.dragged || (x - down.x).abs() > fp::tokens::gesture::SLOP {
             return None;
         }
-        if self.page() != Page::Root && parts::back_hit(x, y) {
+        if self.page() != Page::Root && back_hit(x, y) {
             self.back();
             return None;
         }
-        if self.page() == Page::Root && y >= top - layout::STACK_MD - size::CONTROL_MD && y < top - layout::STACK_MD {
-            if !self.search.is_empty() && parts::search_clear_hit(x, layout::MARGIN, FULL) {
+        let on_search = if studio::on() { studio::search_hit(y + self.scroll()) } else { y >= top - layout::STACK_MD - size::CONTROL_MD && y < top - layout::STACK_MD };
+        if self.page() == Page::Root && on_search {
+            let clear = if studio::on() { studio::clear_hit(x) } else { parts::search_clear_hit(x, layout::MARGIN, FULL) };
+            if !self.search.is_empty() && clear {
                 self.search.clear();
             }
             if !self.typing {
@@ -2065,6 +2339,16 @@ impl Menu {
             Act::Choose(..) => None,
             Act::Release(name) => Some(Action::Release(name)),
             Act::Lock => Some(Action::Lock),
+            Act::Flight => {
+                self.tell("Flight mode", "Not on this phone yet");
+                None
+            }
+            Act::Respace => {
+                for (key, value) in [("seam", "4"), ("homeGap", "4"), ("homePad", "12")] {
+                    look::set(key, value);
+                }
+                None
+            }
             Act::TryAgent => {
                 if violet::sys("get agent.ui").starts_with("1|") {
                     let seq = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis();
@@ -2084,6 +2368,7 @@ impl Menu {
     fn tap_feel(&self, st: &Status, n: usize, i: usize, act: &Act) -> Option<&'static str> {
         match act {
             Act::Shield(_) | Act::Relay(_) | Act::May(..) | Act::Release(_) | Act::Switch { .. } => Some("commit"),
+            Act::Respace => Some("tick"),
             Act::NewCode => Some("tick"),
             Act::Ask => Some("press"),
             Act::Set(..) | Act::Choose(..) => {
@@ -2102,7 +2387,13 @@ impl Menu {
     /// A bar's fill as it is drawn and how far it gives past an end (logical px), each on
     /// `snap` (slider.js `_shown`, `_shift`).
     fn shift(&self, key: &'static str) -> std::cell::RefMut<'_, Motion> {
-        let name = if key == "brightness" { "shift:brightness" } else { "shift:volume" };
+        let name = match key {
+            "brightness" => "shift:brightness",
+            "seam" => "shift:seam",
+            "homeGap" => "shift:homeGap",
+            "homePad" => "shift:homePad",
+            _ => "shift:volume",
+        };
         std::cell::RefMut::map(self.moving.borrow_mut(), |m| m.entry(name).or_insert_with(|| Motion::at(0.0)))
     }
 
@@ -2110,7 +2401,13 @@ impl Menu {
     /// `snap` toward its value (a tap, or a change made elsewhere); and how far it gives.
     fn bar_at(&self, key: &'static str, share: f32) -> (f32, f32) {
         let dragging = self.down.as_ref().is_some_and(|d| d.slider.is_some_and(|(k, _)| k == key) && d.ox.is_some());
-        let (fill, shift) = if key == "brightness" { ("fill:brightness", "shift:brightness") } else { ("fill:volume", "shift:volume") };
+        let (fill, shift) = match key {
+            "brightness" => ("fill:brightness", "shift:brightness"),
+            "seam" => ("fill:seam", "shift:seam"),
+            "homeGap" => ("fill:homeGap", "shift:homeGap"),
+            "homePad" => ("fill:homePad", "shift:homePad"),
+            _ => ("fill:volume", "shift:volume"),
+        };
         let mut moving = self.moving.borrow_mut();
         let now = Instant::now();
         let f = moving.entry(fill).or_insert_with(|| Motion::at(share));
@@ -2128,6 +2425,14 @@ impl Menu {
 
     /// The bar `key` set to `share` (0 to 1).
     fn set_share(&mut self, key: &'static str, share: f32) -> Option<Action> {
+        if let Some(max) = spacing_max(key) {
+            // a spacing takes the nearest value the system keeps (Home and every application
+            // read it at once), each new one felt as a step
+            let value = spacing_pick(key, share, max);
+            self.notches.moved(value.parse::<f32>().unwrap_or(0.0) / max);
+            look::set(key, value);
+            return None;
+        }
         // a step of the bar is felt, a firmer one at either end (slider.js)
         let steps = if key == "brightness" { 100.0 } else { 15.0 };
         self.notches.moved((share * steps).round() / steps);
@@ -2139,6 +2444,15 @@ impl Menu {
             }
             _ => None,
         }
+    }
+}
+
+/// The back key of a page: Studio's grey key of 44, or the square key.
+fn back_hit(x: f32, y: f32) -> bool {
+    if studio::on() {
+        studio::back_hit(x, y)
+    } else {
+        parts::back_hit(x, y)
     }
 }
 
@@ -2163,7 +2477,20 @@ fn power_sheet() -> bool {
     violet::sys("power sheet") == "ok"
 }
 
+/// How far a spacing's bar runs (settings.js `spacing`: 0 to 16, 24 and 32 points).
+fn spacing_max(key: &str) -> Option<f32> {
+    match key {
+        "seam" => Some(16.0),
+        "homeGap" => Some(24.0),
+        "homePad" => Some(32.0),
+        _ => None,
+    }
+}
+
 fn slider_share(key: &str, st: &Status) -> f32 {
+    if let Some(max) = spacing_max(key) {
+        return fp::look().settings.spacing(key) / max;
+    }
     match key {
         "brightness" => st.brightness as f32 / 100.0,
         _ => st.volume.clamp(0, 15) as f32 / 15.0,

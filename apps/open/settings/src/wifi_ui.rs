@@ -10,6 +10,7 @@ use violet::wifi::{Network, Security};
 use violet::{Canvas, Fonts, Rect};
 
 use super::faceplate::{self as fpage, Lamp};
+use super::studio;
 use violet::keyboard::{self, Keyboard};
 
 /// Logical pixels to the panel's.
@@ -19,19 +20,39 @@ fn px(v: f32) -> i32 {
 
 /// Where a page's parts begin: under the name of the page, as on every Settings page.
 fn window_top() -> f32 {
+    if super::studio::on() {
+        return super::studio::PAGE_TOP;
+    }
     parts::title_top(true) + fp::t().readout_md.line + layout::STACK_MD
 }
 
 /// The list page: the Wi-Fi row (its state), "Networks" over the list, which scrolls in a
 /// window cut round, and Scan again under it.
-pub const LIST_TOP: i32 = 516;
+const LIST_TOP: i32 = 516;
 pub const LIST_BOTTOM: i32 = 1410;
+/// Where the list of networks begins: in Studio under the Wi-Fi row (its state on a second
+/// line), 24, and the name "Networks" 12 down, 20 high, 8 over the rows.
+pub fn list_top() -> i32 {
+    if !studio::on() {
+        return LIST_TOP;
+    }
+    let state = TYPE.with(|f| studio::row_height_any(f, &Row::new("Wi-Fi").caption("Connected")));
+    px(window_top() + state + layout::STACK_LG + studio::label_top() + parts::caption_style().line + layout::STACK_SM)
+}
 /// A row of the list, in the panel's pixels: a row of the look.
 pub fn row_h() -> i32 {
     px(fp::look().row)
 }
+/// From one network's row to the next (in Studio a seam stands between them).
+fn pitch() -> i32 {
+    px(studio::pitch(fp::look().row))
+}
+/// The height of `rows` rows of the list.
+fn rows_h(rows: usize) -> i32 {
+    (rows as i32 * pitch() - (pitch() - row_h())).max(0)
+}
 pub fn scan_rect(count: usize) -> Rect {
-    let y = (LIST_TOP + count.max(1) as i32 * row_h()).min(LIST_BOTTOM) + px(layout::STACK_LG);
+    let y = (list_top() + rows_h(count.max(1))).min(LIST_BOTTOM) + px(layout::STACK_LG);
     Rect::new(px(layout::MARGIN), y, px(layout::MARGIN + FULL), y + row_h())
 }
 // The password page: the field, the line under it (its own part), Show, and Connect, 2 apart
@@ -158,12 +179,12 @@ impl View<'_> {
 }
 
 pub fn row_rect(i: usize, scroll: i32) -> Rect {
-    let y = LIST_TOP + i as i32 * row_h() - scroll;
+    let y = list_top() + i as i32 * pitch() - scroll;
     Rect::new(px(layout::MARGIN), y, px(layout::MARGIN + FULL), y + row_h())
 }
 
 pub fn max_scroll(rows: usize) -> i32 {
-    (rows as i32 * row_h() - (LIST_BOTTOM - LIST_TOP)).max(0)
+    (rows_h(rows) - (LIST_BOTTOM - list_top())).max(0)
 }
 
 /// The details page: the rows Disconnect and Forget network, in a list under the facts.
@@ -183,15 +204,16 @@ fn facts_top() -> f32 {
 }
 
 fn actions_top(f: &Typography) -> f32 {
-    facts_top() + 4.0 * Row::new("Status").height(f, FULL) + layout::STACK_LG
+    let facts = [Row::new("Status"), Row::new("Security"), Row::new("Channel"), Row::new("Password")];
+    facts_top() + studio::list_height_any(f, &facts) + layout::STACK_LG
 }
 
 /// Where Disconnect and Forget network stand, in the panel's pixels.
 pub fn detail_rects(here: bool, saved: bool) -> (Option<Rect>, Option<Rect>) {
     let rows = detail_rows(here, saved);
     let top = TYPE.with(|f| actions_top(f));
-    let h = fp::look().row;
-    let at = |hit: Hit| rows.iter().position(|(_, h2)| *h2 == hit).map(|i| Rect::new(px(layout::MARGIN), px(top + i as f32 * h), px(layout::MARGIN + FULL), px(top + (i + 1) as f32 * h)));
+    let (h, step) = (fp::look().row, studio::pitch(fp::look().row));
+    let at = |hit: Hit| rows.iter().position(|(_, h2)| *h2 == hit).map(|i| Rect::new(px(layout::MARGIN), px(top + i as f32 * step), px(layout::MARGIN + FULL), px(top + i as f32 * step + h)));
     (at(Hit::Disconnect), at(Hit::Forget))
 }
 
@@ -208,13 +230,12 @@ pub fn draw(c: &mut Canvas, f: &Fonts, v: &View) {
 }
 
 fn head(c: &mut Canvas, f: &Typography, v: &View, title: &str) {
-    parts::back_moving(c, v.pressed == Some(Hit::Home), v.travel(Hit::Home));
-    parts::title(c, f, &f.fit(fp::t().readout_md, title, FULL - layout::INSET), true);
+    studio::head(c, f, title, v.pressed == Some(Hit::Home), v.travel(Hit::Home));
 }
 
 /// A row's value at the left of its lamp (the row has no value of its own then).
 fn value_by_lamp(c: &mut Canvas, f: &Typography, top: f32, h: f32, value: &str) {
-    let right = layout::MARGIN + FULL - layout::PAD_LG - size::LAMP_MD - space::S12;
+    let right = if studio::on() { studio::X + studio::W - 26.0 } else { layout::MARGIN + FULL - layout::PAD_LG } - size::LAMP_MD - space::S12;
     f.label_end(c, fp::t().label, value, right, top + (h - fp::t().label.line) / 2.0, fp::b().ink_2);
 }
 
@@ -243,10 +264,10 @@ fn list(c: &mut Canvas, f: &Typography, v: &View) {
         Lamp::None
     };
     let top = window_top();
-    let tops = parts::list(c, f, x, top, FULL, &[Row::new("Wi-Fi").caption(status)], None);
+    let tops = studio::list_any(c, f, x, top, &[Row::new("Wi-Fi").caption(status)], None);
     fpage::row_lamp(c, x, FULL, tops[0], tops[1] - tops[0], lamp);
-    parts::note(c, f, "Networks", x, LIST_TOP as f32 / fp::SCALE - parts::caption_style().line - layout::STACK_SM, FULL);
-    let (list_top, list_bottom) = (LIST_TOP as f32 / fp::SCALE, LIST_BOTTOM as f32 / fp::SCALE);
+    let (list_top, list_bottom) = (list_top() as f32 / fp::SCALE, LIST_BOTTOM as f32 / fp::SCALE);
+    studio::label_any(c, f, "Networks", x, list_top - parts::caption_style().line - layout::STACK_SM);
     if v.nets.is_empty() {
         f.label(c, fp::t().readout_sm, if v.busy == Some("scanning") { "Looking for networks" } else { "No networks found" }, x + layout::PAD, list_top, fp::g().ink_1);
     } else {
@@ -275,7 +296,7 @@ fn list(c: &mut Canvas, f: &Typography, v: &View) {
                 Row { disabled: no, ..row }
             })
             .collect();
-        let bottom = (list_top + rows.len() as f32 * fp::look().row).min(list_bottom);
+        let bottom = (list_top + rows_h(rows.len()) as f32 / fp::SCALE).min(list_bottom);
         let clip = c.clip();
         c.set_clip(clip.intersect(fp::bounds(x, list_top, FULL, bottom - list_top)));
         let y = list_top - v.scroll as f32 / fp::SCALE;
@@ -283,21 +304,23 @@ fn list(c: &mut Canvas, f: &Typography, v: &View) {
             Some(Hit::Row(i)) => Some(i),
             _ => None,
         };
-        let tops = parts::list(c, f, x, y, FULL, &rows, pressed);
+        let tops = studio::list_any(c, f, x, y, &rows, pressed);
         for (i, net) in v.nets.iter().enumerate() {
             if v.joining == Some(net.id) {
-                fpage::row_spinner(c, x, FULL, tops[i], tops[i + 1] - tops[i]);
+                fpage::row_spinner(c, x, FULL, tops[i], studio::row_span(&tops, i));
             }
         }
         c.set_clip(clip);
         // what scrolls is cut by the window's round corners and nothing else (round 27: no
-        // blurred edge inside an application)
-        parts::round_window(c, x, list_top, FULL, bottom - list_top);
+        // blurred edge inside an application; in Studio each row is its own tile, cut straight)
+        if !studio::on() {
+            parts::round_window(c, x, list_top, FULL, bottom - list_top);
+        }
     }
     let scan = scan_rect(v.nets.len());
     let scanning = v.busy == Some("scanning");
     let sy = scan.y0 as f32 / fp::SCALE;
-    let tops = parts::list(c, f, x, sy, FULL, &[Row::new(if scanning { "Scanning\u{2026}" } else { "Scan again" }).icon("refresh")], (v.pressed == Some(Hit::Scan)).then_some(0));
+    let tops = studio::list_any(c, f, x, sy, &[Row::new(if scanning { "Scanning\u{2026}" } else { "Scan again" }).icon("refresh")], (v.pressed == Some(Hit::Scan)).then_some(0));
     if scanning {
         fpage::row_spinner(c, x, FULL, tops[0], tops[1] - tops[0]);
     }
@@ -414,8 +437,8 @@ fn details(c: &mut Canvas, f: &Typography, v: &View, net: &Network) {
     let secret = if net.security == Security::Enterprise { "Sign-in" } else { "Password" };
     let kept = if net.security == Security::Open { "none" } else if v.is_saved(&net.ssid) { "saved on this phone" } else { "not saved" };
     let rows = [Row::new("Status"), Row::new("Security").value(net.security.name()), Row::new("Channel").value(channel), Row::new(secret).value(kept)];
-    let tops = parts::list(c, f, x, facts_top(), FULL, &rows, None);
-    let h = tops[1] - tops[0];
+    let tops = studio::list_any(c, f, x, facts_top(), &rows, None);
+    let h = studio::row_span(&tops, 0);
     value_by_lamp(c, f, tops[0], h, if here { "Connected" } else { "Not connected" });
     fpage::row_lamp(c, x, FULL, tops[0], h, if here { Lamp::On } else { Lamp::Off });
     let actions = detail_rows(here, v.is_saved(&net.ssid));
@@ -429,7 +452,7 @@ fn details(c: &mut Canvas, f: &Typography, v: &View, net: &Network) {
             })
             .collect();
         let pressed = actions.iter().position(|(_, hit)| v.pressed == Some(*hit));
-        parts::list(c, f, x, actions_top(f), FULL, &rows, pressed);
+        studio::list_any(c, f, x, actions_top(f), &rows, pressed);
     }
     fp::home_indicator(c);
 }

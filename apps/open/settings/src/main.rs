@@ -9,6 +9,7 @@ mod wifi;
 mod wifi_ui;
 mod fetch;
 mod updates;
+mod studio;
 
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
