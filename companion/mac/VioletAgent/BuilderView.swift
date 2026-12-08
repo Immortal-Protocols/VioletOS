@@ -107,25 +107,14 @@ struct AppsPage: View {
                 }
                 Text("On your phone").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
                     .padding(.top, 30).padding(.bottom, 12)
-                // the phone's apps as its Home has them: one panel, soft tiles, no outlines
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 80, maximum: 104), spacing: 4, alignment: .top)], spacing: 20) {
+                // the phone's apps as its Home draws them: a tile each, the name at top left, the mark at bottom left
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4), spacing: 6) {
                     ForEach(BuiltInApp.all) { app in
-                        Button(action: showPhone) {
-                            VStack(spacing: 8) {
-                                Image(systemName: app.symbol).font(.system(size: 20, weight: .light)).foregroundStyle(Violet.ink)
-                                    .frame(width: 54, height: 54)
-                                    .background(RoundedRectangle(cornerRadius: 15, style: .continuous).fill(Violet.fill))
-                                Text(app.name).font(Violet.text(12)).foregroundStyle(Violet.inkSoft).lineLimit(1)
-                            }
-                            .frame(maxWidth: .infinity)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(PressScale())
-                        .help("Open the phone to try \(app.name)")
+                        Button(action: showPhone) { HomeTile(app: app) }
+                            .buttonStyle(PressScale())
+                            .help("Open the phone to try \(app.name)")
                     }
                 }
-                .padding(.vertical, 22).padding(.horizontal, 14)
-                .background(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Violet.raised))
             }
             .padding(.top, 72)
             .padding(.horizontal, textInset)
@@ -210,4 +199,26 @@ struct BuiltInApp: Identifiable {
         BuiltInApp(name: "Store", symbol: "bag"), BuiltInApp(name: "Missions", symbol: "flag"),
         BuiltInApp(name: "Settings", symbol: "gearshape"),
     ]
+}
+
+
+/// One app as the phone's Home tile: its name at the top, its mark at the bottom, on a flat tile that darkens a
+/// little under the pointer.
+private struct HomeTile: View {
+    let app: BuiltInApp
+    @State private var hover = false
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(app.name).font(Violet.text(14)).foregroundStyle(Violet.ink).lineLimit(1)
+            Spacer(minLength: 18)
+            Image(systemName: app.symbol).font(.system(size: 20, weight: .light)).foregroundStyle(Violet.inkSoft)
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, minHeight: 104, alignment: .topLeading)
+        .background(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(Violet.raised))
+        .overlay(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(hover ? Violet.hoverTint : .clear))
+        .contentShape(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous))
+        .animation(Violet.hover, value: hover)
+        .onHover { hover = $0 }
+    }
 }

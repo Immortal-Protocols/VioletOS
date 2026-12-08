@@ -223,6 +223,8 @@ final class MacChat: ObservableObject {
         var detail = "Starting the writer"
         var status: BuildCardState.Status = .running
         var position: Double = 1
+        /// the source as it streams in
+        var code = ""
     }
 
     @Published private(set) var builds: [MacBuild] = []
@@ -243,34 +245,50 @@ final class MacChat: ObservableObject {
         builds.append(MacBuild(id: id, title: title, brief: brief, started: Date(), folder: folder))
         let login = CodexLogin(home: codexHome, binary: binary)
         try? login.prepare()
-        let repo = AppDelegate.shared.repo.path
-        // the phone builder's own permissions: write only in this folder, no network, the rest read-only
-        let c = Codex("builder", workspace: folder, instructions: """
-        You write one small app for VioletOS, an open phone system, in this workspace: follow its AGENTS.md and its \
-        examples (the VioletOS repository, read-only, is at \(repo)). Write the app's source in apps/, readable and \
-        complete, one screen. Do not install it: Violet Agent builds and installs it on the phone once one is paired. \
-        End with one short sentence saying what you made.
-        """, tools: [], effort: "medium")
-        c.architecture = "aarch64"
-        c.onLog = { NSLog("Violet writer: %@", $0) }
-        c.onProgress = { [weak self] p in NSLog("Violet writer step: %@", p); self?.updateBuild(id) { b in
-            if b.steps.last != p { b.steps.append(p) }
-            b.steps = Array(b.steps.suffix(12))
-            b.detail = "Writing it"
-            b.position = 2
-        } }
-        c.onActivity = { [weak self] a in if a == "thinking" { self?.updateBuild(id) { if $0.steps.isEmpty { $0.detail = "Reading how Violet apps are made" } } } }
-        c.onMessage = { [weak self] _, text in NSLog("Violet writer says: %@", text); self?.updateBuild(id) { $0.detail = text } }
+        // The writer answers in text, the source itself, so it needs none of Codex's tools: Violet's app guide and its
+        // example app go in with the request, and the code streams into the build as it is written.
+        let guide = (try? String(contentsOf: folder.appendingPathComponent("AGENTS.md"), encoding: .utf8))
+            .flatMap { g in g.range(of: "### The phone, from Rust").map { String(g[$0.lowerBound...].prefix(6000)) } } ?? ""
+        let example = (try? String(contentsOf: folder.appendingPathComponent("apps/example/src/main.rs"), encoding: .utf8)) ?? ""
+        let c = Codex("writer", workspace: folder, instructions: """
+        You write one small app for VioletOS, an open phone system, in Rust with only std and the violet crate. \
+        Answer with the complete contents of src/main.rs and nothing else: no prose, no markdown fences, no tools. \
+        One screen, readable, with short comments. Follow the guide and the example app below exactly.
+
+        \(guide)
+
+        The example app, src/main.rs:
+        \(example)
+        """, tools: [], sandbox: "read-only", effort: "medium")
+        c.onActivity = { [weak self] a in
+            if a == "thinking" { self?.updateBuild(id) { if $0.code.isEmpty { $0.detail = "Reading how Violet apps are made" } } }
+        }
+        c.onDelta = { [weak self] _, delta in
+            self?.updateBuild(id) { b in
+                if b.code.isEmpty {
+                    b.steps.append("Read how Violet apps are made")
+                    b.detail = "Writing src/main.rs"
+                    b.position = 2
+                }
+                b.code += delta
+            }
+        }
+        c.onMessage = { [weak self] _, text in self?.updateBuild(id) { $0.code = text } }
         c.onTurnEnd = { [weak self] ok in
-            guard let self else { return }
-            NSLog("Violet writer: turn ended (%@)", ok ? "done" : "failed")
-            // the turn can end "completed" with nothing written (its tools could not start): that is a failure
-            let wrote = SourcePeek.newest(in: folder, since: self.builds.first { $0.id == id }?.started.addingTimeInterval(-1) ?? Date()) != nil
+            guard let self, let b = self.builds.first(where: { $0.id == id }) else { return }
+            let source = Self.unfenced(b.code)
+            let lines = source.split(separator: "\n", omittingEmptySubsequences: false).count
+            let saved = ok && source.contains("fn main") ? self.save(source, title: title, slug: slug, in: folder) : false
             self.updateBuild(id) { b in
-                b.status = ok && wrote ? .done : .failed
-                b.position = ok && wrote ? 3 : 2
-                if ok && wrote { b.steps.append("Wrote it on this Mac") }
-                else if ok { b.detail = "Codex on this Mac couldn’t run its tools, so nothing was written. It needs its code-mode helper (codex-code-mode-host), which this copy of Violet doesn’t bundle." }
+                b.code = source
+                b.status = saved ? .done : .failed
+                b.position = saved ? 3 : 2
+                if saved {
+                    b.steps.append("Wrote it: \(lines) lines of Rust")
+                    b.detail = ""
+                } else {
+                    b.detail = ok ? "The answer wasn’t a whole app. Try again." : "ChatGPT didn’t finish writing it. Try again."
+                }
             }
             self.writers[id]?.stop()
             self.writers[id] = nil
@@ -279,14 +297,37 @@ final class MacChat: ObservableObject {
         c.start(login: login, account: { _ in }, ready: { [weak self, weak c] error in
             guard let self else { return }
             if let error {
-                NSLog("Violet writer: could not start: %@", error)
                 self.updateBuild(id) { $0.status = .failed; $0.detail = error }
                 return
             }
-            NSLog("Violet writer: started for %@", title)
             self.updateBuild(id) { $0.detail = "Reading how Violet apps are made" }
             c?.say("Write this app: \(title). \(brief)")
         })
+    }
+
+    /// The source without the fences a model sometimes adds anyway.
+    static func unfenced(_ text: String) -> String {
+        var lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        if lines.first?.hasPrefix("```") == true { lines.removeFirst() }
+        if lines.last?.trimmingCharacters(in: .whitespaces).hasPrefix("```") == true { lines.removeLast() }
+        return lines.joined(separator: "\n")
+    }
+
+    /// The app as the builder makes one: apps/NAME with the example's Cargo.toml (renamed), app.txt and src/main.rs.
+    private func save(_ source: String, title: String, slug: String, in folder: URL) -> Bool {
+        let fm = FileManager.default
+        let name = String(slug.prefix(12)).isEmpty ? "app" : String(slug.prefix(12))
+        let app = folder.appendingPathComponent("apps/\(name)")
+        do {
+            try fm.createDirectory(at: app.appendingPathComponent("src"), withIntermediateDirectories: true)
+            if let cargo = try? String(contentsOf: folder.appendingPathComponent("apps/example/Cargo.toml"), encoding: .utf8) {
+                let renamed = cargo.replacingOccurrences(of: #"name\s*=\s*"[^"]*""#, with: "name = \"\(name)\"", options: .regularExpression)
+                try renamed.write(to: app.appendingPathComponent("Cargo.toml"), atomically: true, encoding: .utf8)
+            }
+            try title.write(to: app.appendingPathComponent("app.txt"), atomically: true, encoding: .utf8)
+            try source.write(to: app.appendingPathComponent("src/main.rs"), atomically: true, encoding: .utf8)
+            return true
+        } catch { return false }
     }
 
     private var handed: Set<String> = []
@@ -337,7 +378,7 @@ final class MacChat: ObservableObject {
                                       seconds: b.status == .running ? nil : Date().timeIntervalSince(b.started),
                                       started: b.status == .running ? b.started : nil, canStop: b.status == .running,
                                       retryLabel: b.status == .failed || b.status == .stopped ? "try again" : nil)
-            card.code = SourcePeek.newest(in: b.folder, since: b.started.addingTimeInterval(-1))
+            card.code = b.code.isEmpty ? nil : "// src/main.rs\n" + Self.unfenced(b.code)
             card.installed = false
             out.append(ConversationItem(id: b.id, at: b.started, kind: .build(card)))
         }

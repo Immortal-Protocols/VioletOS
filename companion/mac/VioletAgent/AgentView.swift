@@ -173,6 +173,17 @@ struct AgentScreen: View {
                 .padding(.horizontal, 32)
                 .frame(maxWidth: .infinity)
                 .zIndex(1)
+                // under the card the conversation dissolves: a progressive blur that fades out downwards
+                .overlay(alignment: .bottom) {
+                    ZStack {
+                        Rectangle().fill(.ultraThinMaterial)
+                        LinearGradient(colors: [Violet.ground, Violet.ground.opacity(0.2)], startPoint: .top, endPoint: .bottom)
+                    }
+                    .mask(LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .clear, location: 1)], startPoint: .top, endPoint: .bottom))
+                    .frame(height: 30)
+                    .offset(y: 30)
+                    .allowsHitTesting(false)
+                }
             }
             ScrollViewReader { proxy in
                 ScrollView {
@@ -788,21 +799,23 @@ struct StepPill: View {
     let text: String
     var done = true
     var body: some View {
-        HStack(spacing: 10) {
-            Text(text).lineLimit(1).foregroundStyle(done ? Violet.inkSoft : Violet.ink)
+        HStack(alignment: .center, spacing: 12) {
+            Text(text).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                .foregroundStyle(done ? Violet.inkSoft : Violet.ink)
             Spacer(minLength: 8)
             if done {
                 Image(systemName: "checkmark").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Violet.inkFaint)
             } else {
-                LiveDot()
+                // the step being worked on: the ring at work, where the check will be
+                AgentRing(mode: .think).frame(width: 18, height: 18)
             }
         }
         .font(Violet.text(14))
         .padding(.horizontal, Look.current == .studio ? 20 : 16)
-        .frame(height: Look.current == .studio ? 52 : 44)
+        .padding(.vertical, 12)
+        .frame(minHeight: Look.current == .studio ? 52 : 44)
         .background(RoundedRectangle(cornerRadius: Look.current == .violet ? 6 : (Look.current == .studio ? 18 : 14), style: .continuous)
-            .fill(done ? Violet.fill : (Look.current == .studio ? Violet.ground : Violet.raised)))
-        .overlay { if !done && Look.current == .studio { RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Violet.ink.opacity(0.85), lineWidth: 1.2) } }
+            .fill(done ? Violet.fill : Violet.raised))
         .frame(maxWidth: 440, alignment: .leading)
     }
 }
@@ -816,6 +829,7 @@ private struct BuildRow: View {
     let share: () -> Void
     @Environment(\.showPhone) private var showPhone
     @State private var showCode = false
+    @State private var showAllCode = false
 
     var body: some View {
         steps.frame(maxWidth: 440, alignment: .leading)
@@ -839,6 +853,14 @@ private struct BuildRow: View {
             }
             if build.status == .running || build.status == .queued {
                 codeOr(StepPill(text: liveStep, done: false), writes: build.code != nil).transition(.resolve)
+            }
+            if let code = build.code, build.status == .running || build.status == .queued {
+                // the code as it is written, the newest lines in view; click for all of it
+                Button { showAllCode = true } label: { LiveCode(code: code) }
+                    .buttonStyle(PressScale())
+                    .help("See all of the code")
+                    .popover(isPresented: $showAllCode, arrowEdge: .trailing) { CodeView(code: code) }
+                    .transition(.opacity)
             }
             if build.status == .done {
                 StepPill(text: build.installed ? "On your phone, with its own tile on Home" : "It goes on your phone once one is connected",
@@ -1185,5 +1207,24 @@ private struct CodeView: View {
         }
         .frame(width: 520, height: 420)
         .background(Violet.raised)
+    }
+}
+
+
+/// The last lines of the code being written, in a tile, fading out at the top; the newest line at the bottom.
+private struct LiveCode: View {
+    let code: String
+    var body: some View {
+        let lines = code.split(separator: "\n", omittingEmptySubsequences: false).suffix(11).joined(separator: "\n")
+        Text(lines)
+            .font(.system(size: 11.5, design: .monospaced))
+            .foregroundStyle(Violet.ink)
+            .lineSpacing(2)
+            .frame(maxWidth: .infinity, minHeight: 170, alignment: .bottomLeading)
+            .padding(16)
+            .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.35)], startPoint: .top, endPoint: .bottom))
+            .background(RoundedRectangle(cornerRadius: Look.current == .violet ? 6 : 18, style: .continuous).fill(Violet.fill))
+            .frame(maxWidth: 440, alignment: .leading)
+            .animation(.easeOut(duration: 0.15), value: code.count / 40)
     }
 }

@@ -142,6 +142,28 @@ struct AgentShell<PhonePage: View>: View {
     // MARK: the bar on top
 
     private var topBar: some View {
+        // the tabs in the true middle, the keys laid over the sides (so unequal sides never push them off centre)
+        ZStack {
+            Tabs(selection: $tab)
+            topKeys
+        }
+        .padding(.horizontal, 12)
+        .frame(height: 52)
+        // what scrolls up goes softly under the bar instead of running into it
+        .background(alignment: .top) {
+            ZStack {
+                if Look.current != .studio { Rectangle().fill(.ultraThinMaterial) }
+                LinearGradient(colors: [Violet.ground, Violet.ground.opacity(0.4)], startPoint: .top, endPoint: .bottom)
+            }
+            .mask(LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.45),
+                                         .init(color: .clear, location: 1)], startPoint: .top, endPoint: .bottom))
+            .frame(height: 62)
+            .allowsHitTesting(false)
+        }
+        .animation(Violet.spring, value: sidebar)
+    }
+
+    private var topKeys: some View {
         HStack(spacing: 8) {
             if !sidebar {
                 HStack(spacing: 6) {
@@ -153,8 +175,6 @@ struct AgentShell<PhonePage: View>: View {
                 .padding(.leading, 88)
                 .transition(.opacity)
             }
-            Spacer(minLength: 8)
-            Tabs(selection: $tab)
             Spacer(minLength: 8)
             Button { if phonePanel { withAnimation(Violet.glide) { phonePanel = false } } else { showPhone() } } label: {
                 Image(systemName: "iphone")
@@ -168,22 +188,6 @@ struct AgentShell<PhonePage: View>: View {
                 .help("Settings  ⌘,")
                 .keyboardShortcut(",", modifiers: .command)
         }
-        .padding(.horizontal, 12)
-        .frame(height: 52)
-        // what scrolls up goes softly under the bar instead of running into it
-        .background(alignment: .top) {
-            // a progressive blur: what passes under is blurred and tinted to the ground at the top, and the blur
-            // fades out toward the bottom of the bar, so text dissolves instead of being cut
-            ZStack {
-                if Look.current != .studio { Rectangle().fill(.ultraThinMaterial) }
-                LinearGradient(colors: [Violet.ground, Violet.ground.opacity(0.4)], startPoint: .top, endPoint: .bottom)
-            }
-            .mask(LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.45),
-                                         .init(color: .clear, location: 1)], startPoint: .top, endPoint: .bottom))
-            .frame(height: 62)
-            .allowsHitTesting(false)
-        }
-        .animation(Violet.spring, value: sidebar)
     }
 
     // MARK: places
