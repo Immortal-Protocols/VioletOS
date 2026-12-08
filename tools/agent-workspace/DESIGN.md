@@ -28,9 +28,11 @@ KEY = rgb(0, 0, 0)               # the one round key; its label is GROUND
 - **Type.** Words in the regular face (`bold=False`); bold only for a title and a number that is the point of
   the screen. Body 32, secondary 24 (SOFT), row titles 40, the one big figure 120 (regular, INK). Text on a
   tile passes `bg=TILE` (or `bg=TILE_DOWN` while pressed).
-- **The header.** `s.header(title)` first (it makes Home taps go home), then redraw the top in this look:
-  the Home key a TILE at `violet.HOME_BOX` with radius 29 and "‹ Home" at 24 INK, the title at 64 regular INK.
-  Use `studio_header` below.
+- **No Home button.** On Violet a swipe up from the bottom edge goes home from every app, so an app never draws
+  "‹ Home" (do not call `s.header`). The top is the title alone: 64 regular INK, 40 from the left, at y 176.
+- **The home bar.** Every full draw ends with the small bar at the foot that says where the swipe starts: 96 x 4,
+  centred, 12 from the bottom, rgb(179, 179, 179), radius 2 (`home_bar` below). Keep the bottom 112 px free of
+  anything to tap or drag: a swipe up from there goes home.
 - **One main action** is the round black key: a KEY circle, diameter 200, centred near the bottom (centre y
   about 1340), its label or symbol in GROUND at 64. Everything else is a grey tile button, 126 tall.
 - **Rows** (lists, settings, results) are tiles 140 to 172 tall, text inset 40 from the tile's edge, the
@@ -61,14 +63,14 @@ INK, SOFT, FAINT, KEY = rgb(0, 0, 0), rgb(112, 112, 112), rgb(143, 143, 143), rg
 
 
 def studio_header(s, title):
-    """The header in Violet's look: Home taps still go home."""
+    """The top in Violet's look: the page and the title. No Home button: a swipe up from the bottom goes home."""
     s.fill(GROUND)
-    s.header(title)
-    s.rect(0, 0, 720, 300, GROUND)
-    x, y, w, h = violet.HOME_BOX
-    s.rect(x, y, w, h, TILE, radius=h // 2)
-    s.text_center(x, y + (h - s.line_height(24)) // 2, w, "‹ Home", size=24, color=INK, bg=TILE)
     s.text(40, 176, title, size=64, color=INK, bg=GROUND)
+
+
+def home_bar(s):
+    """The small bar at the foot where the swipe home starts; draw it last in every full draw."""
+    s.rect(312, 1588, 96, 4, rgb(179, 179, 179), radius=2)
 
 
 def tile_button(s, box, label, down=False, size=40):

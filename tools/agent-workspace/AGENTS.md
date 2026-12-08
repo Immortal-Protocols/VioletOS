@@ -25,7 +25,7 @@ An app is either **Rust** (native, fastest) or **Python** (a single script, no c
 
 - Screen 720 × 1600 pixels, touch only. Draw into `Screen::canvas()`, then `screen.show_all(&c)` (or `screen.show(&c, rect)` for a part).
 - `violet::events()` gives touch and lifecycle events: `e.kind == violet::device::TOUCH_DOWN` with `e.x`, `e.y`; `e.focus_gained()` means redraw everything; `e.low_memory()` means free caches (sent once to apps behind the front one).
-- Every app draws the shared header: `violet::header(c, &fonts, "Title")`, and goes home when `violet::HOME_BOX.contains(x, y)` is tapped: `violet::home()`.
+- No Home button: a swipe up from the bottom edge goes home from every app, so don't draw `violet::header`. Draw the title yourself (64 px regular, 40 from the left, top at y 176) and, last in every full draw, the home bar: a 96 × 4 rounded rect centred 12 px from the bottom in `rgb(179, 179, 179)`. Keep the bottom 112 px free of anything to tap or drag. DESIGN.md has the rest of the look.
 - Colours in `violet::colors` (`BACKGROUND`, `PANEL`, `INK`, `MUTED`, `ACCENT`); `violet::rgb(r, g, b)` for others.
 - Text: `let fonts = Fonts::load(); let face = fonts.bold(40.0);` then `face.draw(c, text, x, baseline_y, color)`, `face.centered(c, text, x0, x1, baseline_y, color)`, `face.width(text)`.
 - Shapes: `c.fill(Rect::new(x0, y0, x1, y1), color)`, `c.round_rect(rect, radius, color)`, `c.circle(cx, cy, r, color)`, `c.line(x0, y0, x1, y1, width, color)`. Buttons: `violet::button(c, &face, rect, label, bg, ink)`.
@@ -99,7 +99,7 @@ from violet import BACKGROUND, PANEL, INK, MUTED, ACCENT, GREEN, RED, BLACK, WHI
 
 s = violet.Screen()                     # 720 x 1600
 s.fill(BACKGROUND)                      # whole screen; text blends against it
-s.header("Title")                       # "< Home" and the title; Home taps are handled for you
+# no s.header(): it draws the old "< Home" button; a swipe up from the bottom goes home (DESIGN.md)
 s.rect(x, y, w, h, color, radius=24)    # rounded when radius > 0
 s.circle(cx, cy, r, color)
 s.line(x0, y0, x1, y1, color, width=6)
@@ -129,6 +129,6 @@ violet.beep(880, 120)                   # a tone; violet.play(pcm) for 48 kHz st
 - Follow `DESIGN.md` for how the app looks and behaves (Rust apps too: its colours, tiles, the round key and
   the rules for state). The `violet` module's own colour names (BACKGROUND, PANEL, ACCENT) are an older dark
   look: use the values in `DESIGN.md` instead.
-- Keep big touch targets (at least 120 px tall) and large text (24 px or more), with the header at the top.
+- Keep big touch targets (at least 120 px tall) and large text (24 px or more), with the title at the top and the home bar at the foot (DESIGN.md).
 - Be quick: the whole request should take well under a minute. Write the app in one pass, keep it to one file, and don't run anything else (no tests, no `cargo` directly, no searching the web; `get_github_app` is the one way to fetch).
 - Choose sensible defaults instead of asking.

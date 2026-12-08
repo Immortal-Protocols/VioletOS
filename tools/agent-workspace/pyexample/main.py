@@ -19,14 +19,14 @@ confirm = False                     # Reset asks once before it clears
 
 
 def studio_header(title):
-    """The header in Violet's look: Home taps still go home."""
+    """The top in Violet's look: the page and the title. No Home button: a swipe up from the bottom goes home."""
     s.fill(GROUND)
-    s.header(title)
-    s.rect(0, 0, 720, 300, GROUND)
-    x, y, w, h = violet.HOME_BOX
-    s.rect(x, y, w, h, TILE, radius=h // 2)
-    s.text_center(x, y + (h - s.line_height(24)) // 2, w, "‹ Home", size=24, color=INK, bg=TILE)
     s.text(40, 176, title, size=64, color=INK, bg=GROUND)
+
+
+def home_bar():
+    """The small bar at the foot where the swipe home starts."""
+    s.rect(312, 1588, 96, 4, rgb(179, 179, 179), radius=2)
 
 
 def tile_button(box, label, down=False, size=40, color=INK):
@@ -63,6 +63,7 @@ def draw():
     studio_header("Tally")
     draw_card()
     draw_keys()
+    home_bar()
     s.show()
 
 
