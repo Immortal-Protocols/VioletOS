@@ -47,8 +47,8 @@ targets:
       PRODUCT_BUNDLE_IDENTIFIER: com.immortal.violet.agent
       CODE_SIGN_ENTITLEMENTS: VioletAgent/VioletAgent.entitlements
       ENABLE_HARDENED_RUNTIME: YES
-      MARKETING_VERSION: "1.0"
-      CURRENT_PROJECT_VERSION: "1"
+      MARKETING_VERSION: "1.1"
+      CURRENT_PROJECT_VERSION: "2"
     info:
       path: VioletAgent/Info.plist
       properties:
