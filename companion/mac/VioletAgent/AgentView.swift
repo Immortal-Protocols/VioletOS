@@ -675,7 +675,7 @@ private struct SayingRow: View {
             Text(text).font(Violet.text(15.5)).italic().foregroundStyle(Violet.inkSoft)
                 .lineSpacing(3)
                 .padding(.horizontal, 16).padding(.vertical, 10)
-                .background(RoundedRectangle(cornerRadius: Violet.bubble, style: .continuous).strokeBorder(Violet.line, lineWidth: 1))
+                .background(RoundedRectangle(cornerRadius: Violet.bubble, style: .continuous).strokeBorder(Violet.edge, lineWidth: 1))
                 .animation(Violet.spring, value: text)
         }
         .accessibilityLabel("You are saying: \(text)")
@@ -1032,7 +1032,7 @@ private struct MissionBanner: View {
         .padding(.trailing, 12)
         .padding(.vertical, 10)
         .background(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Violet.raised))
-        .overlay(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).strokeBorder(Violet.line, lineWidth: 1))
+        .overlay(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).strokeBorder(Violet.edge, lineWidth: 1))
     }
 
     private var stage: String {
@@ -1116,7 +1116,7 @@ private struct ChapterRail: View {
         .padding(.horizontal, 14).padding(.vertical, 11)
         .frame(width: 290, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Violet.raised))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Violet.line, lineWidth: 1))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Violet.edge, lineWidth: 1))
     }
 }
 
@@ -1160,7 +1160,7 @@ private struct ProposalCard: View {
         .padding(20)
         .frame(maxWidth: 520, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Violet.raised))
-        .overlay(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).strokeBorder(Violet.line, lineWidth: 1))
+        .overlay(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).strokeBorder(Violet.edge, lineWidth: 1))
     }
 }
 

@@ -220,7 +220,7 @@ struct PairingGuide: View {
                     Button { path = p } label: {
                         Text(p.rawValue).font(Violet.text(13)).foregroundStyle(path == p ? Violet.ink : Violet.inkSoft)
                             .padding(.horizontal, 14).frame(height: 28)
-                            .background { if path == p { Violet.pill.fill(Violet.raised) } }
+                            .background { if path == p { Violet.pill.fill(Violet.chosen) } }
                             .contentShape(Violet.pill)
                     }
                     .buttonStyle(.plain)

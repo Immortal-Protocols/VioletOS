@@ -271,8 +271,6 @@ struct MissionsPage: View {
                                    toggle: { withAnimation(.spring(response: 0.34, dampingFraction: 1)) { open = open == m.id ? nil : m.id } },
                                    copy: { copy(m) }, takeOn: { takeOn(m) })
                     }
-                    .padding(.vertical, Self.stacked ? 6 : 0)
-                    .background { if Self.stacked { RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(Violet.raised) } }
                 }
             }
             .background { if !Self.stacked { RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Violet.raised) } }
@@ -374,7 +372,16 @@ private struct MissionRow: View {
                 .opacity(open ? 1 : 0)
                 .allowsHitTesting(open)
         }
-        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(hover && !open ? Violet.fill.opacity(0.6) : .clear).padding(4))
+        .padding(.vertical, MissionsPage.stacked ? 6 : 0)
+        // Studio: the row is its own tile and the whole tile darkens under the pointer; elsewhere a soft inset fill
+        .background {
+            if MissionsPage.stacked {
+                RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(Violet.raised)
+                    .overlay(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(hover && !open ? Violet.hoverTint : .clear))
+            } else {
+                RoundedRectangle(cornerRadius: 14, style: .continuous).fill(hover && !open ? Violet.fill.opacity(0.6) : .clear).padding(4)
+            }
+        }
         .animation(Violet.hover, value: hover)
         .onHover { hover = $0 }
     }

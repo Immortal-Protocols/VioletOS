@@ -180,7 +180,10 @@ struct CardPress: ButtonStyle {
         @State private var hover = false
         var body: some View {
             configuration.label
-                .overlay(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).strokeBorder(Violet.line.opacity(hover ? 2 : 0), lineWidth: 1))
+                .overlay(RoundedRectangle(cornerRadius: Violet.card, style: .continuous)
+                    .fill(Look.current == .studio && hover ? Violet.hoverTint : .clear))
+                .overlay(RoundedRectangle(cornerRadius: Violet.card, style: .continuous)
+                    .strokeBorder(Look.current == .studio ? .clear : Violet.line.opacity(hover ? 2 : 0), lineWidth: 1))
                 .scaleEffect(configuration.isPressed ? 0.98 : 1)
                 .animation(Violet.press, value: configuration.isPressed)
                 .animation(Violet.hover, value: hover)

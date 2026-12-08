@@ -175,7 +175,7 @@ struct AgentShell<PhonePage: View>: View {
             // a progressive blur: what passes under is blurred and tinted to the ground at the top, and the blur
             // fades out toward the bottom of the bar, so text dissolves instead of being cut
             ZStack {
-                Rectangle().fill(.ultraThinMaterial)
+                if Look.current != .studio { Rectangle().fill(.ultraThinMaterial) }
                 LinearGradient(colors: [Violet.ground, Violet.ground.opacity(0.4)], startPoint: .top, endPoint: .bottom)
             }
             .mask(LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.45),
@@ -356,8 +356,8 @@ struct Tabs: View {
                         .frame(height: 28)
                         .background {
                             if selection == t {
-                                Violet.pill.fill(Violet.raised)
-                                    .shadow(color: .black.opacity(0.06), radius: 2, y: 1)
+                                Violet.pill.fill(Violet.chosen)
+                                    .shadow(color: .black.opacity(Look.current == .liquid ? 0.06 : 0), radius: 2, y: 1)
                             }
                         }
                         .contentShape(Violet.pill)
@@ -523,7 +523,7 @@ private struct SidebarRow: ButtonStyle {
         @State private var hover = false
         var body: some View {
             configuration.label
-                .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(hover ? Violet.fill : .clear))
+                .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(hover ? (Look.current == .studio ? Violet.hoverTint : Violet.fill) : .clear))
                 .scaleEffect(configuration.isPressed ? 0.98 : 1)
                 .animation(Violet.press, value: configuration.isPressed)
                 .animation(Violet.hover, value: hover)

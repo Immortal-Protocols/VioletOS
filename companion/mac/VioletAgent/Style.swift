@@ -45,6 +45,13 @@ enum Violet {
     /// what stands on the key
     static var onKey: Color { p.map { pair(rgb($0.raised.0), rgb($0.ground.1)) } ?? pair(white(1), white(0.08)) }
 
+    /// Studio's one hover: the tile under the pointer darkens (lightens in the dark) by a few percent
+    static var hoverTint: Color { pair(white(0, 0.035), white(1, 0.055)) }
+    /// an outline where a look has them; Studio has none (tiles stand on their own fill)
+    static var edge: Color { Look.current == .studio ? .clear : line }
+    /// the chosen segment of a set (a tab, a filter): lifted to the ground in Studio, so it reads on its grey track
+    static var chosen: Color { Look.current == .studio ? ground : raised }
+
     private static func inkPair(_ p: Theme.Palette, _ light: CGFloat, _ dark: CGFloat) -> Color {
         pair(rgb(p.ink.0).withAlphaComponent(light), rgb(p.ink.1).withAlphaComponent(dark))
     }
@@ -137,8 +144,10 @@ struct Pill: ButtonStyle {
                 .frame(height: height)
                 .foregroundStyle(kind == .dark ? Violet.onKey : Violet.ink)
                 .background(Violet.pill.fill(fill))
-                // a raised key keeps a hairline, so it reads against the ground as well as on a card
-                .overlay { if kind == .raised { Violet.pill.stroke(Violet.line, lineWidth: 1).padding(0.5) } }
+                // Studio: the key darkens a little under the pointer; elsewhere a raised key keeps a hairline
+                .overlay { if Look.current == .studio && hover && kind != .dark { Violet.pill.fill(Violet.hoverTint) } }
+                .overlay { if kind == .raised && Look.current != .studio { Violet.pill.stroke(Violet.line, lineWidth: 1).padding(0.5) } }
+                .opacity(Look.current == .studio && hover && kind == .dark ? 0.86 : 1)
                 .contentShape(Violet.pill)
                 .scaleEffect(configuration.isPressed ? 0.98 : 1)
                 .opacity(enabled ? 1 : 0.4)
@@ -149,8 +158,8 @@ struct Pill: ButtonStyle {
 
         private var fill: Color {
             switch kind {
-            case .plain: return hover ? Violet.raised : Violet.fill
-            case .raised: return hover ? Violet.fillHover : Violet.raised
+            case .plain: return Look.current == .studio ? Violet.fill : (hover ? Violet.raised : Violet.fill)
+            case .raised: return Look.current == .studio ? Violet.raised : (hover ? Violet.fillHover : Violet.raised)
             case .dark: return Violet.key
             }
         }
