@@ -56,6 +56,11 @@ this file in Contents/Resources/ of the application bundle.
     - Individual skill licenses are bundled under:
       Contents/Resources/violet-runtime/tools/agent-workspace/.agents/skills/*/LICENSE
 
+13. Sparkle (v2.10.1)
+    - Source: https://github.com/sparkle-project/Sparkle
+    - License: MIT License
+    - Full text bundled as: Contents/Resources/LICENSE-Sparkle.txt
+
 --------------------------------------------------------------------------------
 Apache License 2.0 (summary notice)
 Licensed under the Apache License, Version 2.0 (the "License"); you may not use

@@ -10,6 +10,11 @@ REPO_ROOT="$(cd "$MAC_DIR/../.." && pwd)"
 DERIVED_DATA="${VIOLET_DERIVED_DATA:-$REPO_ROOT/build/release-mac-derived}"
 OUT_DIR="${VIOLET_RELEASE_DIR:-$REPO_ROOT/build/release-mac}"
 OUT_APP="$OUT_DIR/Violet Agent.app"
+SPARKLE_STAGE="${VIOLET_SPARKLE_STAGE:-$REPO_ROOT/build/sparkle}"
+SPARKLE_PUBLIC_ED_KEY="${VIOLET_SPARKLE_PUBLIC_ED_KEY:-V7WLxh8CtcT3P/8WCpCcBxxtrWmK/6rLcwagxslgPcg=}"
+
+echo "Staging pinned Sparkle 2 framework and tools..."
+/usr/bin/python3 "$SCRIPT_DIR/sparkle_framework.py" stage "$SPARKLE_STAGE" --fetch --tools
 
 XCODEGEN="${XCODEGEN:-}"
 if [[ -z "$XCODEGEN" ]]; then
@@ -73,5 +78,13 @@ mkdir -p "$OUT_DIR"
 rm -rf "$OUT_APP"
 ditto --norsrc --noextattr "$BUILT_APP" "$OUT_APP"
 xattr -cr "$OUT_APP" 2>/dev/null || true
+
+echo "Embedding Sparkle 2 release configuration..."
+/usr/bin/python3 "$SCRIPT_DIR/sparkle_framework.py" embed \
+  "$OUT_APP" \
+  --cache-dir "$SPARKLE_STAGE" \
+  --public-ed-key "$SPARKLE_PUBLIC_ED_KEY" \
+  --sign-identity -
+/usr/bin/python3 "$SCRIPT_DIR/sparkle_framework.py" verify "$OUT_APP" --skip-codesign
 
 echo "Staged clean Release app at: $OUT_APP"
