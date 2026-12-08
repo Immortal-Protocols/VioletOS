@@ -81,8 +81,9 @@ struct AgentShell<PhonePage: View>: View {
 
     @ViewBuilder private var shell: some View {
             if sidebar {
-                Sidebar(chats: chats.chats, hasCurrent: !current.items.isEmpty, builders: builders, place: $place,
-                        newChat: newChat, hide: toggle,
+                Sidebar(chats: chats.chats, hasCurrent: !current.items.isEmpty,
+                        currentTitle: ChatStore.title(of: current.items) ?? "This chat", builders: builders, place: $place,
+                        newChat: newChat, hide: toggle, rename: { chats.rename($0, to: $1) },
                         delete: { id in withAnimation(Violet.spring) { chats.delete(id); if place == .chat(id) { place = .current } } },
                         open: { tab = .agent })
                     .transition(.move(edge: .leading))
@@ -241,14 +242,18 @@ struct Tabs: View {
 struct Sidebar: View {
     let chats: [ChatRecord]
     let hasCurrent: Bool
+    let currentTitle: String
     let builders: [BuilderSummary]
     @Binding var place: AgentPlace
     let newChat: () -> Void
     let hide: () -> Void
+    let rename: (UUID, String) -> Void
     let delete: (UUID) -> Void
     let open: () -> Void
 
     @Namespace private var selection
+    @State private var renaming: ChatRecord?
+    @State private var newTitle = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -285,7 +290,10 @@ struct Sidebar: View {
                         .padding(.horizontal, 12).padding(.bottom, 4)
                     if hasCurrent {
                         row(selected: place == .current, action: { place = .current }) {
-                            Text("This chat")
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(currentTitle).lineLimit(1)
+                                Text("Now").font(Violet.text(11.5)).foregroundStyle(Violet.inkFaint)
+                            }
                         }
                     }
                     ForEach(chats) { chat in
@@ -296,7 +304,10 @@ struct Sidebar: View {
                                     .font(Violet.text(11.5)).foregroundStyle(Violet.inkFaint)
                             }
                         }
-                        .contextMenu { Button("Delete chat", role: .destructive) { delete(chat.id) } }
+                        .contextMenu {
+                            Button("Rename…") { newTitle = chat.title; renaming = chat }
+                            Button("Delete chat", role: .destructive) { delete(chat.id) }
+                        }
                     }
                     if !hasCurrent && chats.isEmpty {
                         Text("Your chats with the agent stand here.").font(Violet.text(12)).foregroundStyle(Violet.inkFaint)
@@ -330,6 +341,11 @@ struct Sidebar: View {
         .frame(maxHeight: .infinity, alignment: .top)
         .background(Violet.side)
         .overlay(alignment: .trailing) { Rectangle().fill(Violet.line).frame(width: 1) }
+        .alert("Rename chat", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
+            TextField("Name", text: $newTitle)
+            Button("Rename") { if let c = renaming { rename(c.id, newTitle) }; renaming = nil }
+            Button("Cancel", role: .cancel) { renaming = nil }
+        }
     }
 
     /// A row; the chosen one carries a fill that slides from row to row.

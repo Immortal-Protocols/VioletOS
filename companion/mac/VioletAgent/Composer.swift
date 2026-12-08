@@ -16,6 +16,7 @@ struct Composer: View {
     @ObservedObject var dictation: Dictation
     @ObservedObject var voice: VoiceChat
     @Binding var files: [URL]
+    @State private var dropping = false
     let send: () -> Void
     let queue: () -> Void
     let pickModel: (String) -> Void
@@ -82,6 +83,15 @@ struct Composer: View {
             .animation(Violet.spring, value: voice.on)
         }
         .padding(8)
+        // files dropped on the composer are added, as + does
+        .dropDestination(for: URL.self) { urls, _ in
+            let new = urls.filter { $0.isFileURL && !files.contains($0) }
+            guard !new.isEmpty, state.canCompose else { return false }
+            withAnimation(Violet.spring) { files.append(contentsOf: new) }
+            return true
+        } isTargeted: { over in withAnimation(Violet.hover) { dropping = over } }
+        .overlay(RoundedRectangle(cornerRadius: Violet.composer, style: .continuous)
+            .strokeBorder(Violet.ink.opacity(dropping ? 0.5 : 0), style: StrokeStyle(lineWidth: 1.5, dash: [5, 4])))
         // Esc stops dictation or voice chat
         .onExitCommand {
             if dictation.listening { withAnimation(Violet.spring) { dictation.stop() } }

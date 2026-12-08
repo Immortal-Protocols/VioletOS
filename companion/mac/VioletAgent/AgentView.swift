@@ -4,6 +4,7 @@
 // its latest reply, thinks and speaks there, and glides down to the next one. In voice chat it rises above the
 // composer as the face of the conversation. Every move is a spring from where things are.
 import AppKit
+import AVFoundation
 import SwiftUI
 
 struct AgentScreen: View {
@@ -22,6 +23,8 @@ struct AgentScreen: View {
     @State private var dictationBase = ""
     @State private var files: [URL] = []
     @Environment(\.ringPlace) private var ringPlace
+    /// whether the end of the conversation is in view; when it is not, a key brings it back
+    @State private var atEnd = true
 
     private var home: Bool { state.items.isEmpty && state.streaming == nil && state.live == nil }
 
@@ -169,6 +172,24 @@ struct AgentScreen: View {
                 }
                 .scrollIndicators(.never)
                 .modifier(SoftEdges())
+                .onScrollGeometryChange(for: Bool.self) { g in
+                    g.contentOffset.y + g.containerSize.height >= g.contentSize.height - 60
+                } action: { _, end in
+                    withAnimation(Violet.spring) { atEnd = end }
+                }
+                .overlay(alignment: .bottom) {
+                    if !atEnd {
+                        Button {
+                            withAnimation(Violet.glide) { proxy.scrollTo("end", anchor: .bottom) }
+                        } label: { Image(systemName: "arrow.down") }
+                            .buttonStyle(RoundKey(dark: false, size: 32))
+                            .background(Violet.round.fill(Violet.raised))
+                            .shadow(color: .black.opacity(0.08), radius: 6, y: 2)
+                            .padding(.bottom, 10)
+                            .help("Jump to the latest")
+                            .transition(.scale(scale: 0.7).combined(with: .opacity))
+                    }
+                }
                 .onChange(of: state.items.count) { _, _ in withAnimation(Violet.spring) { proxy.scrollTo("end", anchor: .bottom) } }
                 .onChange(of: state.streaming) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
                 .onChange(of: state.live) { _, _ in withAnimation(Violet.spring) { proxy.scrollTo("end", anchor: .bottom) } }
@@ -258,7 +279,8 @@ struct AgentScreen: View {
                 YourMessage(text: text).transition(.lift)
             } else {
                 turn(anchor: ringAt == item.id, named: firstOfTurn) {
-                    AgentMessage(text: text, linkURL: url, linkLabel: label)
+                    AgentMessage(text: text, linkURL: url, linkLabel: label, id: item.id,
+                                 retry: state.readOnly || item.id != lastReplyID ? nil : { tryAgain() })
                 }
                 // the streamed words become this message in place
                 .transition(item.id == state.settledID ? .identity : .resolve)
@@ -296,6 +318,18 @@ struct AgentScreen: View {
                      }
                  })
             .matchedGeometryEffect(id: "composer", in: space)
+    }
+
+    /// the latest reply, which can be tried again
+    private var lastReplyID: String? {
+        state.items.last { Self.isAgentMessage($0) }?.id
+    }
+
+    /// Asks again what you last asked.
+    private func tryAgain() {
+        for item in state.items.reversed() {
+            if case .message(let user, let text, _, _) = item.kind, user { actions.send(text); return }
+        }
     }
 
     private func send() { deliver(actions.send) }
@@ -358,6 +392,10 @@ private struct AgentMessage: View {
     let text: String
     var linkURL: String?
     var linkLabel: String?
+    var id: String = ""
+    /// for the latest reply: ask again
+    var retry: (() -> Void)? = nil
+    @State private var hover = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -376,11 +414,96 @@ private struct AgentMessage: View {
                 }
                 .buttonStyle(Pill())
             }
+            // under the latest reply: copy, read aloud, try again
+            if retry != nil { ReplyActions(text: text, id: id, retry: retry) }
         }
         .padding(.leading, textInset)
         .padding(.trailing, 24)
         .frame(maxWidth: .infinity, alignment: .leading)
+        // under an earlier one they come on hover, in the space between messages, so they take no room
+        .overlay(alignment: .bottomLeading) {
+            if retry == nil {
+                ReplyActions(text: text, id: id, retry: nil)
+                    .padding(.leading, textInset)
+                    .offset(y: 24)
+                    .opacity(hover ? 1 : 0)
+                    .animation(Violet.hover, value: hover)
+            }
+        }
+        .contentShape(Rectangle())
+        .onHover { hover = $0 }
     }
+}
+
+/// Copy, read aloud, try again: small quiet keys under a reply (as ChatGPT and Claude keep theirs).
+private struct ReplyActions: View {
+    let text: String
+    let id: String
+    let retry: (() -> Void)?
+    @ObservedObject private var speaker = Speaker.shared
+    @State private var copied = false
+
+    var body: some View {
+        HStack(spacing: 2) {
+            key(copied ? "checkmark" : "doc.on.doc", copied ? "Copied" : "Copy") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+                withAnimation(Violet.spring) { copied = true }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { withAnimation(Violet.spring) { copied = false } }
+            }
+            key(speaker.speaking == id ? "stop.fill" : "speaker.wave.2", speaker.speaking == id ? "Stop reading" : "Read aloud") {
+                speaker.toggle(text, id: id)
+            }
+            if let retry { key("arrow.counterclockwise", "Try again", retry) }
+        }
+        .padding(.leading, -7)
+    }
+
+    private func key(_ symbol: String, _ help: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol).font(.system(size: 11.5)).contentTransition(.symbolEffect(.replace))
+                .frame(width: 26, height: 26)
+        }
+        .buttonStyle(QuietKey())
+        .help(help)
+        .accessibilityLabel(help)
+    }
+}
+
+/// A key with nothing around it at rest: its glyph in faint ink, a fill under the pointer.
+private struct QuietKey: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { KeyBody(configuration: configuration) }
+    private struct KeyBody: View {
+        let configuration: Configuration
+        @State private var hover = false
+        var body: some View {
+            configuration.label
+                .foregroundStyle(hover ? Violet.ink : Violet.inkSoft)
+                .background(Violet.round.fill(hover ? Violet.fill : .clear))
+                .scaleEffect(configuration.isPressed ? 0.92 : 1)
+                .animation(Violet.press, value: configuration.isPressed)
+                .animation(Violet.hover, value: hover)
+                .onHover { hover = $0 }
+        }
+    }
+}
+
+/// Reads a reply aloud with the Mac's voice; one at a time.
+final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
+    static let shared = Speaker()
+    @Published private(set) var speaking: String?
+    private let synth = AVSpeechSynthesizer()
+    override init() { super.init(); synth.delegate = self }
+
+    func toggle(_ text: String, id: String) {
+        if speaking == id { synth.stopSpeaking(at: .immediate); speaking = nil; return }
+        synth.stopSpeaking(at: .immediate)
+        speaking = id
+        synth.speak(AVSpeechUtterance(string: text))
+    }
+
+    func speechSynthesizer(_ s: AVSpeechSynthesizer, didFinish u: AVSpeechUtterance) { DispatchQueue.main.async { self.speaking = nil } }
+    func speechSynthesizer(_ s: AVSpeechSynthesizer, didCancel u: AVSpeechUtterance) { DispatchQueue.main.async { self.speaking = nil } }
 }
 
 /// A reply as it is written: each new word resolves out of a blur (neo's text swap), nothing moves.

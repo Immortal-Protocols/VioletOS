@@ -71,6 +71,21 @@ final class ChatStore: ObservableObject {
         save()
     }
 
+    func rename(_ id: UUID, to title: String) {
+        let t = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, let i = chats.firstIndex(where: { $0.id == id }) else { return }
+        chats[i].title = t
+        save()
+    }
+
+    /// What the current chat is called: its first words.
+    static func title(of items: [ConversationItem]) -> String? {
+        for item in items {
+            if case .message(let user, let text, _, _) = item.kind, user { return title(text) }
+        }
+        return nil
+    }
+
     func delete(_ id: UUID) {
         chats.removeAll { $0.id == id }
         save()
