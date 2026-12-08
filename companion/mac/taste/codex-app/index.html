@@ -1,0 +1,489 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Taste · ChatGPT for Mac (agent shell)</title>
+<!-- No web fonts: the app sets everything in the system sans. -->
+<style>
+  /* The canvas around the pieces, never the pieces themselves. */
+  :root { --canvas: #e9e9ec; --canvas-ink: #6e6e73; }
+  /* The taste's values, named by role. Pieces use these, so they can be lifted in one go. */
+  :root {
+    --taste-ground: #ffffff;
+    --taste-under: #f9f9f9;
+    --taste-ground-dark: #181818;
+    --taste-ink: #1a1c1f;
+    --taste-ink-dark: #dfdfdf;
+    --taste-ink-soft: rgba(26, 28, 31, .65);
+    --taste-ink-faint: rgba(26, 28, 31, .5);
+    --taste-fill: rgba(26, 28, 31, .05);
+    --taste-fill-dark: rgba(255, 255, 255, .08);
+    --taste-line: rgba(26, 28, 31, .08);
+    --taste-live: #0169cc;
+    --taste-accent: #3a83f7;
+    --taste-danger: #e02e2a;
+    --taste-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+    --taste-radius: 10px;
+    --taste-ease: cubic-bezier(.23, 1, .32, 1);
+  }
+</style>
+<script src="canvas.js"></script>
+</head>
+<body>
+<!--
+TASTE · ChatGPT for Mac, agent shell (bundle com.openai.codex)
+Source:   /Applications/ChatGPT.app/Contents/Resources/webview.asar, read statically with REA (no screenshots) · captured 8 December 2026
+Feels:    a quiet grey desk; one ink, tinted only by alpha; blue only for live words and the unread dot; motion that settles in 300ms
+Rules:    - Ink #1a1c1f on #fff (dark #dfdfdf on #181818); soft ink is the same ink at 65%, faint 50%, hairlines 8%; no grey hexes
+          - Hover and selected share one fill: ink at 5% (dark: white at 8%); selected only adds full-ink text, no accent, no bar
+          - Sidebar rows 30px, radius 10, 8px in, 13/18.6 at 400; status sits at the row's end in a 20px slot, never a badge
+          - Words you dictate arrive in #0169cc at 20% and settle to ink in 500ms ease-in-out; the waveform is 2px bars, 3px apart
+          - Voice is a 112px orb above the composer; the composer keeps its place and swaps send for 36px mic and End circles
+          - Layout moves are 0.3s tween cubic-bezier(.23,1,.32,1); the orb arrives on a spring 173/17 from scale .12
+Swaps:    OpenAI Sans (18px headings) → the system sans here and in SwiftUI: proprietary. The app's own UI face is already the system sans.
+Avoid:    accent fills on selected rows, spinners bigger than 16px, colour in the waveform, bouncy layout moves, dark text at 100% for meta
+Notes:    No image was available, so there is no Source piece; every value comes from the shipped CSS and JS (main sheet
+          webview/assets/async/1fb245946cf5.css). The orb is a WebGL watercolour tinted by the user's accent; its colours here are by eye.
+-->
+
+<!-- Palette -->
+<template id="palette" data-name="Palette · one ink in alphas, light and dark, blue for live" data-w="640">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font: 13px/18px var(--taste-sans); }
+    .wrap { padding: 28px; }
+    .strip { display: flex; height: 112px; border-radius: 10px; overflow: hidden; outline: 1px solid var(--taste-line); }
+    .keys { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px 16px; margin-top: 20px; }
+    .keys i { display: block; width: 14px; height: 14px; border-radius: 4px; margin-bottom: 8px; outline: 1px solid var(--taste-line); }
+    .role { color: var(--taste-ink-soft); font-size: 12px; line-height: 16px; }
+  </style>
+  <div class="wrap">
+    <div class="strip">
+      <div style="flex:38;background:#ffffff"></div>
+      <div style="flex:12;background:#f9f9f9"></div>
+      <div style="flex:6;background:#f3f3f3"></div>
+      <div style="flex:22;background:#181818"></div>
+      <div style="flex:6;background:#262626"></div>
+      <div style="flex:7;background:#1a1c1f"></div>
+      <div style="flex:4;background:#dfdfdf"></div>
+      <div style="flex:2;background:#0169cc"></div>
+      <div style="flex:2;background:#3a83f7"></div>
+      <div style="flex:1;background:#e02e2a"></div>
+    </div>
+    <div class="keys">
+      <div><i style="background:#fff"></i>#ffffff<div class="role">ground · thread, composer</div></div>
+      <div><i style="background:#f9f9f9"></i>#f9f9f9<div class="role">under · window fill, toggle track</div></div>
+      <div><i style="background:rgba(26,28,31,.05)"></i>ink 5%<div class="role">hover = selected row, secondary button</div></div>
+      <div><i style="background:#181818"></i>#181818<div class="role">dark ground</div></div>
+      <div><i style="background:rgba(255,255,255,.08);outline-color:#181818"></i>white 8%<div class="role">dark hover = selected</div></div>
+      <div><i style="background:#1a1c1f"></i>#1a1c1f<div class="role">ink · 65% soft, 50% faint, 8% line</div></div>
+      <div><i style="background:#dfdfdf"></i>#dfdfdf<div class="role">dark ink</div></div>
+      <div><i style="background:#0169cc"></i>#0169cc<div class="role">live words (dark #66b5ff)</div></div>
+      <div><i style="background:#3a83f7"></i>#3a83f7<div class="role">accent · unread dot only</div></div>
+      <div><i style="background:#e02e2a"></i>#e02e2a<div class="role">danger · muted mic, failed task</div></div>
+    </div>
+  </div>
+</template>
+
+<!-- Fonts -->
+<template id="fonts" data-name="Fonts · the system sans, three weights" data-w="560">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font-family: var(--taste-sans); }
+    .card { padding: 28px; display: grid; grid-template-columns: auto 1fr; gap: 6px 28px; align-items: end; }
+    .aa { font-size: 112px; line-height: .8; letter-spacing: -0.03em; font-weight: 500; }
+    .set { font-size: 14px; line-height: 21px; color: var(--taste-ink-soft); word-break: break-all; }
+    .weights { grid-column: 1 / -1; margin-top: 22px; border-top: 1px solid var(--taste-line); }
+    .weights div { display: flex; justify-content: space-between; align-items: baseline; padding: 10px 0; border-bottom: 1px solid var(--taste-line); font-size: 20px; }
+    .weights span { font-size: 12px; font-weight: 400; color: var(--taste-ink-soft); }
+    .name { grid-column: 1 / -1; margin-top: 14px; font-size: 12px; color: var(--taste-ink-soft); }
+  </style>
+  <div class="card">
+    <div class="aa">Aa</div>
+    <div class="set">ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 0123456789</div>
+    <div class="weights">
+      <div style="font-weight:600">Tidy the release notes <span>600 · page headings, working status</span></div>
+      <div style="font-weight:500">Tidy the release notes <span>500 · toggles, buttons</span></div>
+      <div style="font-weight:400">Tidy the release notes <span>400 · rows, messages, composer</span></div>
+    </div>
+    <div class="name">-apple-system (SF Pro) · headings use a proprietary face, swapped for the same system sans</div>
+  </div>
+</template>
+
+<!-- Type scale -->
+<template id="type-scale" data-name="Type scale · heading to meta, Mac window sizes" data-w="680">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font-family: var(--taste-sans); }
+    .row { display: grid; grid-template-columns: 1fr 220px; align-items: baseline; gap: 24px; padding: 12px 28px; border-top: 1px solid var(--taste-line); }
+    .row:first-child { border-top: 0; padding-top: 26px; }
+    .row:last-child { padding-bottom: 26px; }
+    .label { font-size: 12px; line-height: 16px; color: var(--taste-ink-soft); font-variant-numeric: tabular-nums; }
+  </style>
+  <div class="row"><span style="font: 600 18px/24px var(--taste-sans)">Morning sweep</span><span class="label">heading · 600 · 18/24</span></div>
+  <div class="row"><span style="font: 400 16px/24px var(--taste-sans)">Where should we start?</span><span class="label">voice hint · 400 · 16/24 · faint</span></div>
+  <div class="row"><span style="font: 400 14px/21px var(--taste-sans); letter-spacing: -0.15px">Collect the three failing builds and say which one blocks.</span><span class="label">message, composer · 400 · 14/21 · −0.15px</span></div>
+  <div class="row"><span style="font: 600 13px/18.6px var(--taste-sans)">Working for 42s</span><span class="label">working status · 600 · 13/18.6</span></div>
+  <div class="row"><span style="font: 400 13px/18.6px var(--taste-sans)">Sort the inbox by sender</span><span class="label">sidebar row · 400 · 13/18.6</span></div>
+  <div class="row"><span style="font: 400 12px/16px var(--taste-sans); color: var(--taste-ink-soft)">Reading the build log · 3 files</span><span class="label">meta · 400 · 12/16 · 65% ink</span></div>
+</template>
+
+<!-- Signature -->
+<template id="signature" data-name="Signature · voice orb above the composer, connecting to speaking" data-w="760" data-h="460">
+  <style>
+    :host { display: block; position: relative; height: 100%; background: var(--taste-ground); color: var(--taste-ink); font-family: var(--taste-sans); overflow: hidden; }
+    .thread { position: absolute; inset: 0 0 auto; padding: 28px 0 0; display: grid; justify-items: center; }
+    .col { width: 560px; display: grid; gap: 14px; opacity: .55; }
+    .mine { justify-self: end; max-width: 70%; padding: 8px 12px; border-radius: 16px; background: var(--taste-fill); font: 400 14px/20px var(--taste-sans); letter-spacing: -0.15px; }
+    .theirs { font: 400 14px/21px var(--taste-sans); letter-spacing: -0.15px; }
+    .stage { position: absolute; left: 0; right: 0; bottom: 104px; display: grid; justify-items: center; gap: 10px; }
+    canvas { width: 112px; height: 112px; display: block; }
+    .hint { font: 400 13px/18px var(--taste-sans); color: var(--taste-ink-faint); height: 18px; transition: opacity 150ms ease-out; }
+    .composer { position: absolute; left: 50%; bottom: 28px; transform: translateX(-50%); width: 560px; height: 52px; box-sizing: border-box;
+                display: flex; align-items: center; gap: 8px; padding: 0 8px 0 18px; border-radius: 26px; background: var(--taste-ground);
+                box-shadow: 0 0 0 .5px rgba(26,28,31,.12), 0 3px 7.5px #0000000a, 0 0 20px #0000000d; }
+    .composer .ph { flex: 1; font: 400 14px/20px var(--taste-sans); letter-spacing: -0.15px; color: var(--taste-ink-faint); }
+    .round { width: 36px; height: 36px; border: 0; border-radius: 50%; display: grid; place-items: center; cursor: pointer; padding: 0;
+             background: var(--taste-fill); color: var(--taste-ink); transition: background-color 150ms ease-out; }
+    .round:hover { background: rgba(26,28,31,.08); }
+    .round:focus-visible { outline: 2px solid var(--taste-live); outline-offset: 2px; }
+    .round.end { background: var(--taste-ink); color: #fff; }
+    .round.end:hover { background: #2c2f33; }
+    .pause { position: absolute; right: 12px; top: 10px; font: 12px var(--taste-sans); background: none; border: 0; color: var(--taste-ink-faint); cursor: pointer; }
+    .pause:focus-visible { outline: 2px solid var(--taste-live); outline-offset: 2px; border-radius: 2px; }
+    @media (prefers-reduced-motion: reduce) { .hint, .round { transition: none; } }
+  </style>
+  <div class="thread"><div class="col">
+    <div class="mine">Read me what changed in the night build.</div>
+    <div class="theirs">Two fixes landed and one test is flaky. Want the details?</div>
+  </div></div>
+  <div class="stage"><canvas aria-label="A watercolour orb that breathes with the voice" role="img"></canvas><div class="hint">Connecting…</div></div>
+  <div class="composer">
+    <span class="ph">Ask by voice or type</span>
+    <button class="round" type="button" aria-label="Turn off microphone">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="8" y="2.5" width="8" height="13" rx="4"/><path d="M5 11.5a7 7 0 0 0 14 0M12 18.5v3"/></svg>
+    </button>
+    <button class="round end" type="button" aria-label="End voice">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+    </button>
+  </div>
+  <button class="pause" type="button">Pause</button>
+</template>
+<script>
+  taste.setup('signature', (root) => {
+    const cv = root.querySelector('canvas'), hint = root.querySelector('.hint'), btn = root.querySelector('.pause')
+    const ctx = cv.getContext('2d')
+    const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches
+    const size = () => { const d = devicePixelRatio || 1; cv.width = cv.clientWidth * d; cv.height = cv.clientHeight * d }
+    const ro = new ResizeObserver(size); ro.observe(cv); size()
+    // Spring 173/17 for the reveal, as shipped; phases loop: connecting dot, reveal, listening, speaking, rest.
+    let t0 = performance.now(), paused = false, raf = 0, scale = .12, vel = 0
+    const blob = (x, y, r, c) => { const g = ctx.createRadialGradient(x, y, 0, x, y, r); g.addColorStop(0, c); g.addColorStop(1, 'rgba(255,255,255,0)'); ctx.fillStyle = g; ctx.fillRect(0, 0, cv.width, cv.height) }
+    const draw = (now) => {
+      const W = cv.width, H = cv.height, R = Math.min(W, H) / 2, cx = W / 2, cy = H / 2
+      const t = reduce ? 7 : ((now - t0) / 1000) % 12
+      ctx.clearRect(0, 0, W, H)
+      if (t < 1.6) { // pre-connection dot: radius .1 of the orb, ±.04 over .7s
+        hint.textContent = 'Connecting…'; scale = .12; vel = 0
+        const r = R * (.1 + .04 * Math.sin(t / .7 * Math.PI * 2))
+        ctx.fillStyle = '#1a1c1f'; ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fill()
+      } else {
+        const speaking = t > 6.5 && t < 10.5, listening = t > 2.6 && t <= 6.5
+        hint.textContent = listening ? 'Listening' : speaking ? '' : ''
+        const mic = listening ? (.5 + .5 * Math.sin(t * 9) * Math.sin(t * 2.3)) : 0
+        const target = Math.max(.75, 1 - (listening ? .14 : 0) + mic * .08) * (speaking ? 1 + .03 * Math.sin(t * 6) : 1)
+        const dt = 1 / 60; const f = -173 * (scale - target) - 17 * vel; vel += f * dt; scale += vel * dt
+        if (reduce) scale = 1
+        const r = R * scale
+        ctx.save(); ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.clip()
+        ctx.fillStyle = '#e9f1fe'; ctx.fillRect(0, 0, W, H)
+        const k = speaking ? 1.6 : 1, s = t * .6 * k
+        blob(cx + Math.cos(s) * r * .35, cy + Math.sin(s * 1.3) * r * .3, r * 1.0, 'rgba(58,131,247,.85)')
+        blob(cx - Math.cos(s * .8) * r * .4, cy + Math.cos(s) * r * .35, r * .8, 'rgba(120,190,255,.8)')
+        blob(cx + Math.sin(s * 1.1) * r * .3, cy - r * .35, r * .7, 'rgba(255,255,255,.9)')
+        blob(cx - r * .2, cy + r * .45 + Math.sin(s) * r * .1, r * .6, 'rgba(24,84,200,.55)')
+        ctx.restore()
+      }
+      if (!paused && !reduce) raf = requestAnimationFrame(draw)
+    }
+    if (reduce) { btn.hidden = true; draw(performance.now()) } else raf = requestAnimationFrame(draw)
+    btn.addEventListener('click', () => { paused = !paused; btn.textContent = paused ? 'Play' : 'Pause'; if (!paused) { raf = requestAnimationFrame(draw) } })
+    return () => { cancelAnimationFrame(raf); ro.disconnect() }
+  })
+</script>
+
+<!-- Sidebar rows -->
+<template id="rows" data-name="List row · sidebar chats, rest, hover, selected, light and dark" data-w="640">
+  <style>
+    :host { display: grid; grid-template-columns: 1fr 1fr; font-family: var(--taste-sans); background: var(--taste-ground); }
+    .side { padding: 18px 12px 20px; }
+    .light { background: color-mix(in oklab, #fff 65%, #f3f3f3); color: var(--taste-ink); --fill: var(--taste-fill); --soft: rgba(26,28,31,.65); --faint: rgba(26,28,31,.5); }
+    .dark { background: color-mix(in oklab, #181818 65%, #0e0e0e); color: var(--taste-ink-dark); --fill: var(--taste-fill-dark); --soft: rgba(223,223,223,.65); --faint: rgba(255,255,255,.5); }
+    h4 { margin: 0 8px 6px; font: 400 12px/16px var(--taste-sans); color: var(--faint); }
+    a { display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 8px; border-radius: 10px; color: inherit; text-decoration: none;
+        font: 400 13px/18.6px var(--taste-sans); margin-bottom: 1px; outline: none; }
+    a .t { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; opacity: .9; }
+    a:hover, a.is-hover, a[aria-current] { background: var(--fill); }
+    a[aria-current] .t { opacity: 1; }
+    a:focus-visible { outline: 2px solid var(--taste-live); outline-offset: -2px; }
+    .slot { width: 20px; height: 20px; display: grid; place-items: center; flex: none; color: var(--soft); }
+    .time { font-size: 12px; color: var(--faint); }
+    .spin { width: 14px; height: 14px; border-radius: 50%; border: 1.6px solid currentColor; border-right-color: transparent; opacity: .7; animation: spin 1s linear infinite; }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--taste-accent); }
+    .pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--taste-live); animation: pulse 2s cubic-bezier(.4,0,.6,1) infinite; }
+    .pill { font: 500 11px/16px var(--taste-sans); padding: 0 6px; border-radius: 999px; background: var(--fill); color: inherit; white-space: nowrap; }
+    .fail { color: var(--taste-danger); }
+    .dark .live { --taste-live: #66b5ff; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    @keyframes pulse { 50% { opacity: .5; } }
+    @media (prefers-reduced-motion: reduce) { .spin, .pulse { animation: none; } }
+  </style>
+  <div class="side light">
+    <h4>Chats</h4>
+    <a href="#" aria-current="page"><span class="t">Fix the flaky upload test</span><span class="slot" role="status" aria-label="Working"><i class="spin"></i></span></a>
+    <a href="#" class="is-hover"><span class="t">Draft the launch notes</span><span class="slot"><i class="dot" aria-label="Unread"></i></span></a>
+    <a href="#"><span class="t">Rename the photo exports</span><span class="pill">Needs input</span></a>
+    <a href="#"><span class="t">Migrate the settings store</span><span class="slot fail" aria-label="Task failed"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="6.3"/><path d="M5.8 5.8l4.4 4.4M10.2 5.8l-4.4 4.4" stroke-linecap="round"/></svg></span></a>
+    <a href="#"><span class="t">Plan Sunday's walk</span><span class="slot live"><i class="pulse" aria-label="Voice chat active"></i></span></a>
+    <a href="#"><span class="t">Summarise the board meeting</span><span class="time">2d</span></a>
+  </div>
+  <div class="side dark">
+    <h4>Chats</h4>
+    <a href="#" aria-current="page"><span class="t">Fix the flaky upload test</span><span class="slot" role="status" aria-label="Working"><i class="spin"></i></span></a>
+    <a href="#" class="is-hover"><span class="t">Draft the launch notes</span><span class="slot"><i class="dot" aria-label="Unread"></i></span></a>
+    <a href="#"><span class="t">Rename the photo exports</span><span class="pill">Needs input</span></a>
+    <a href="#"><span class="t">Migrate the settings store</span><span class="slot fail" aria-label="Task failed"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="8" cy="8" r="6.3"/><path d="M5.8 5.8l4.4 4.4M10.2 5.8l-4.4 4.4" stroke-linecap="round"/></svg></span></a>
+    <a href="#"><span class="t">Plan Sunday's walk</span><span class="slot live"><i class="pulse" aria-label="Voice chat active"></i></span></a>
+    <a href="#"><span class="t">Summarise the board meeting</span><span class="time">2d</span></a>
+  </div>
+</template>
+
+<!-- Voice controls -->
+<template id="voice-buttons" data-name="Button · composer voice controls, every state" data-w="560">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font-family: var(--taste-sans); }
+    .grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 12px 8px; padding: 28px; justify-items: center; align-items: center; }
+    .label { font-size: 12px; line-height: 16px; color: var(--taste-ink-soft); text-align: center; }
+    button { width: 36px; height: 36px; border: 0; border-radius: 50%; display: grid; place-items: center; padding: 0; cursor: pointer; color: var(--taste-ink);
+             background: transparent; transition: background-color 150ms ease-out, transform 150ms var(--taste-ease); }
+    button:active { transform: scale(.96); }
+    button:focus-visible { outline: 2px solid var(--taste-live); outline-offset: 2px; }
+    .secondary { background: var(--taste-fill); } .secondary:hover { background: rgba(26,28,31,.08); }
+    .danger { background: var(--taste-danger); color: #fff; }
+    .ghost:hover { background: var(--taste-fill); }
+    .outline { box-shadow: inset 0 0 0 1px rgba(26,28,31,.15); }
+    .end { background: var(--taste-ink); color: #fff; } .end:hover { background: #2c2f33; }
+    .end[disabled] { cursor: default; }
+    .spin { width: 16px; height: 16px; border-radius: 50%; border: 2px solid #fff; border-right-color: transparent; animation: spin 1s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    @media (prefers-reduced-motion: reduce) { button { transition: none; } .spin { animation: none; } }
+  </style>
+  <div class="grid">
+    <button class="secondary" type="button" aria-label="Turn off microphone"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="8" y="2.5" width="8" height="13" rx="4"/><path d="M5 11.5a7 7 0 0 0 14 0M12 18.5v3"/></svg></button>
+    <button class="danger" type="button" aria-label="Turn on microphone"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><rect x="8" y="2.5" width="8" height="13" rx="4"/><path d="M5 11.5a7 7 0 0 0 14 0M12 18.5v3M3 3l18 18"/></svg></button>
+    <button class="ghost" type="button" aria-label="Mute speakers"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="M4 9.5h3.5L12 5v14l-4.5-4.5H4z"/><path d="M15.5 9a4 4 0 0 1 0 6M18 6.5a7.5 7.5 0 0 1 0 11"/></svg></button>
+    <button class="outline" type="button" aria-label="Unmute speakers"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"><path d="M4 9.5h3.5L12 5v14l-4.5-4.5H4z"/><path d="M16 10l5 5M21 10l-5 5"/></svg></button>
+    <button class="end" type="button" aria-label="End voice"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+    <button class="end" type="button" aria-label="Ending" disabled><i class="spin"></i></button>
+    <span class="label">mic on</span><span class="label">mic off</span><span class="label">speaker</span><span class="label">speaker off</span><span class="label">end</span><span class="label">ending</span>
+  </div>
+</template>
+
+<!-- Dictation bar -->
+<template id="dictation" data-name="Composer · dictation, listening then transcribing" data-w="600">
+  <style>
+    :host { display: block; background: var(--taste-under); font-family: var(--taste-sans); color: var(--taste-ink); }
+    .wrap { display: grid; gap: 14px; padding: 24px; }
+    .bar { display: flex; align-items: center; gap: 8px; padding: 8px; border-radius: 26px; background: var(--taste-ground);
+           box-shadow: 0 0 0 .5px rgba(26,28,31,.12), 0 3px 7.5px #0000000a, 0 0 20px #0000000d; }
+    canvas { flex: 1; min-width: 0; height: 36px; color: var(--taste-ink); }
+    .status { flex: 1; height: 36px; display: grid; place-items: center; font: 400 14px/20px var(--taste-sans); color: var(--taste-ink-faint); }
+    button { width: 36px; height: 36px; border: 0; border-radius: 50%; display: grid; place-items: center; padding: 0; cursor: pointer; color: var(--taste-ink); background: var(--taste-fill);
+             transition: background-color 150ms ease-out; }
+    button:hover { background: rgba(26,28,31,.08); }
+    button.outline { background: transparent; box-shadow: inset 0 0 0 1px rgba(26,28,31,.15); }
+    button:focus-visible { outline: 2px solid var(--taste-live); outline-offset: 2px; }
+    .spin { width: 14px; height: 14px; border-radius: 50%; border: 1.8px solid currentColor; border-right-color: transparent; animation: spin 1s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    @media (prefers-reduced-motion: reduce) { button { transition: none; } .spin { animation: none; } }
+  </style>
+  <div class="wrap">
+    <div class="bar">
+      <button type="button" aria-label="Cancel dictation"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+      <canvas aria-hidden="true"></canvas>
+      <button type="button" aria-label="Stop dictation"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></button>
+    </div>
+    <div class="bar">
+      <button class="outline" type="button" aria-label="Cancel transcription"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+      <div class="status" role="status">Transcribing</div>
+      <button class="outline" type="button" aria-label="Finishing dictation" aria-busy="true"><i class="spin"></i></button>
+    </div>
+  </div>
+</template>
+<script>
+  taste.setup('dictation', (root) => {
+    const cv = root.querySelector('canvas'), ctx = cv.getContext('2d')
+    const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches
+    let raf = 0, levels = []
+    const size = () => { const d = devicePixelRatio || 1; cv.width = cv.clientWidth * d; cv.height = cv.clientHeight * d }
+    const ro = new ResizeObserver(size); ro.observe(cv); size()
+    // As shipped: bar 2px, gap 3px, height 3 + level × (min(h,20) − 3), centred, pill-rounded, full ink.
+    const draw = (now) => {
+      const d = devicePixelRatio || 1, W = cv.width, H = cv.height, n = Math.floor((W / d + 3) / 5)
+      const t = now / 1000
+      while (levels.length < n) levels.push(0)
+      levels.shift(); const speech = Math.max(0, Math.sin(t * 1.3)) * (.35 + .65 * Math.abs(Math.sin(t * 7.1) * Math.sin(t * 3.7)))
+      levels.push(reduce ? .3 : speech)
+      ctx.clearRect(0, 0, W, H); ctx.fillStyle = getComputedStyle(cv).color
+      const bw = 2 * d, gap = 3 * d, total = bw * n + gap * (n - 1), x0 = (W - total) / 2
+      for (let i = 0; i < n; i++) {
+        const lv = levels[i] || 0, h = (3 + lv * (Math.min(H / d, 20) - 3)) * d
+        ctx.beginPath(); ctx.roundRect(x0 + i * (bw + gap), H / 2 - h / 2, bw, h, bw / 2); ctx.fill()
+      }
+      if (!reduce) raf = requestAnimationFrame(draw)
+    }
+    raf = requestAnimationFrame(draw)
+    return () => { cancelAnimationFrame(raf); ro.disconnect() }
+  })
+</script>
+
+<!-- Live words -->
+<template id="words" data-name="Motion · dictated words arrive blue, settle to ink" data-w="560" data-h="180">
+  <style>
+    :host { display: block; position: relative; height: 100%; background: var(--taste-under); font-family: var(--taste-sans); }
+    .field { margin: 28px 24px; padding: 16px 18px; min-height: 60px; border-radius: 22px; background: var(--taste-ground); color: var(--taste-ink);
+             box-shadow: 0 0 0 .5px rgba(26,28,31,.12), 0 3px 7.5px #0000000a, 0 0 20px #0000000d; font: 400 14px/21px var(--taste-sans); letter-spacing: -0.15px; }
+    .w { animation: reveal 500ms ease-in-out both; }
+    @keyframes reveal { 0% { color: var(--taste-live); opacity: .2 } 18% { color: var(--taste-live) } 48% { opacity: 1 } to { color: inherit; opacity: 1 } }
+    @media (prefers-reduced-motion: reduce) { .w { animation: none; } }
+    .pause { position: absolute; right: 12px; bottom: 8px; font: 12px var(--taste-sans); background: none; border: 0; color: var(--taste-ink-faint); cursor: pointer; }
+    .pause:focus-visible { outline: 2px solid var(--taste-live); outline-offset: 2px; border-radius: 2px; }
+  </style>
+  <div class="field" aria-live="polite"></div>
+  <button class="pause" type="button">Pause</button>
+</template>
+<script>
+  taste.setup('words', (root) => {
+    const field = root.querySelector('.field'), btn = root.querySelector('.pause')
+    const text = 'Move the standup to ten and tell the team the build is green again'.split(' ')
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) { field.textContent = text.join(' '); btn.hidden = true; return }
+    let i = 0, paused = false
+    const tick = () => {
+      if (paused) return
+      if (i >= text.length + 8) { field.textContent = ''; i = 0; return }
+      if (i < text.length) { const s = document.createElement('span'); s.className = 'w'; s.textContent = (i ? ' ' : '') + text[i]; field.append(s) }
+      i++
+    }
+    const id = setInterval(tick, 230)
+    btn.addEventListener('click', () => { paused = !paused; btn.textContent = paused ? 'Play' : 'Pause' })
+    return () => clearInterval(id)
+  })
+</script>
+
+<!-- Mode toggle -->
+<template id="mode-toggle" data-name="Toggle · Chat and Work, sliding indicator" data-w="420" data-h="150">
+  <style>
+    :host { display: grid; place-items: center; height: 100%; background: var(--taste-ground); font-family: var(--taste-sans); }
+    .root { position: relative; isolation: isolate; display: inline-grid; grid-template-columns: 1fr 1fr; height: 36px; border-radius: 999px; user-select: none; }
+    .track { position: absolute; inset: 1px 1px; top: 50%; height: 34px; transform: translateY(-50%); border-radius: 999px; background: var(--taste-under); box-shadow: inset 0 0 0 .5px var(--taste-line); z-index: 0; }
+    .ind { grid-column: 1; grid-row: 1; z-index: 1; border-radius: 999px; width: calc(100% + 9px); margin: -.5px 0 -.5px -.5px;
+           background: #fff; border: .5px solid var(--taste-line); box-shadow: 0px 2px 4px -1px #00000014; transition: transform 300ms var(--taste-ease); }
+    .root[data-v=work] .ind { transform: translateX(calc(100% - 17px)); }
+    button { grid-row: 1; z-index: 2; height: 100%; border: 0; background: none; border-radius: 999px; cursor: pointer; white-space: nowrap;
+             font: 500 13px/1 var(--taste-sans); color: rgba(26,28,31,.8); transition: color 150ms ease-out; }
+    button:hover, button[aria-pressed=true] { color: var(--taste-ink); }
+    button:focus-visible { outline: 2px solid var(--taste-live); outline-offset: 2px; }
+    .chat { grid-column: 1; padding: 0 36px 0 44px; } .work { grid-column: 2; padding: 0 44px 0 36px; }
+    @media (prefers-reduced-motion: reduce) { .ind, button { transition: none; } }
+  </style>
+  <div class="root" data-v="chat" role="group" aria-label="Composer mode">
+    <span class="track" aria-hidden="true"></span>
+    <span class="ind" aria-hidden="true"></span>
+    <button class="chat" type="button" aria-pressed="true">Chat</button>
+    <button class="work" type="button" aria-pressed="false">Work</button>
+  </div>
+</template>
+<script>
+  taste.setup('mode-toggle', (root) => {
+    const r = root.querySelector('.root'), b = root.querySelectorAll('button')
+    const set = (v) => { r.dataset.v = v; b[0].setAttribute('aria-pressed', v === 'chat'); b[1].setAttribute('aria-pressed', v === 'work') }
+    let touched = false
+    b[0].addEventListener('click', () => { touched = true; set('chat') })
+    b[1].addEventListener('click', () => { touched = true; set('work') })
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) return
+    const id = setInterval(() => { if (!touched) set(r.dataset.v === 'chat' ? 'work' : 'chat') }, 2400)
+    return () => clearInterval(id)
+  })
+</script>
+
+<!-- New chat: the composer docks -->
+<template id="dock" data-name="Motion · first message docks the composer, answer fades up" data-w="560" data-h="340">
+  <style>
+    :host { display: block; position: relative; height: 100%; background: var(--taste-ground); font-family: var(--taste-sans); color: var(--taste-ink); overflow: hidden; }
+    .greet { position: absolute; left: 0; right: 0; top: 96px; text-align: center; font: 400 22px/28px var(--taste-sans); letter-spacing: -0.01em; transition: opacity 150ms ease-out; }
+    .composer { position: absolute; left: 50%; width: 440px; height: 48px; box-sizing: border-box; margin-left: -220px; top: 146px; border-radius: 24px; background: var(--taste-ground);
+                box-shadow: 0 0 0 .5px rgba(26,28,31,.12), 0 3px 7.5px #0000000a, 0 0 20px #0000000d; display: flex; align-items: center; padding: 0 8px 0 18px;
+                transition: transform 300ms var(--taste-ease); font: 400 14px/20px var(--taste-sans); letter-spacing: -0.15px; color: var(--taste-ink-faint); }
+    .composer span { flex: 1; }
+    .composer i { width: 32px; height: 32px; border-radius: 50%; background: var(--taste-ink); }
+    .msg { position: absolute; right: 60px; top: 28px; padding: 8px 12px; border-radius: 16px; background: var(--taste-fill); font: 400 14px/20px var(--taste-sans); letter-spacing: -0.15px; opacity: 0; }
+    .ans { position: absolute; left: 60px; right: 60px; top: 80px; font: 400 14px/21px var(--taste-sans); letter-spacing: -0.15px; opacity: 0; }
+    .on .greet { opacity: 0; }
+    .on .composer { transform: translateY(124px); }
+    .on .msg { opacity: 1; transition: opacity 150ms ease-out 120ms; }
+    .on .ans { animation: answer 150ms ease-out 700ms both; }
+    @keyframes answer { from { opacity: .25 } to { opacity: 1 } }
+    @media (prefers-reduced-motion: reduce) { .greet, .composer, .msg { transition: none; } .on .ans { animation: none; opacity: 1; } }
+    .pause { position: absolute; right: 12px; bottom: 8px; font: 12px var(--taste-sans); background: none; border: 0; color: var(--taste-ink-faint); cursor: pointer; }
+    .pause:focus-visible { outline: 2px solid var(--taste-live); outline-offset: 2px; border-radius: 2px; }
+  </style>
+  <div class="stage">
+    <div class="greet">What are we doing today?</div>
+    <div class="msg">Water the plants on Thursday.</div>
+    <div class="ans">Done. I'll remind you Thursday at 8:00, and again at 18:00 if it's still open.</div>
+    <div class="composer"><span>Ask anything</span><i aria-hidden="true"></i></div>
+  </div>
+  <button class="pause" type="button">Pause</button>
+</template>
+<script>
+  taste.setup('dock', (root) => {
+    const s = root.querySelector('.stage'), btn = root.querySelector('.pause')
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) { s.classList.add('on'); btn.hidden = true; return }
+    let on = false, paused = false
+    const tick = () => { if (paused) return; on = !on; s.classList.toggle('on', on) }
+    const first = setTimeout(tick, 900)
+    const id = setInterval(tick, 2600)
+    btn.addEventListener('click', () => { paused = !paused; btn.textContent = paused ? 'Play' : 'Pause' })
+    return () => { clearTimeout(first); clearInterval(id) }
+  })
+</script>
+
+<!-- Application -->
+<template id="application" data-name="Application · an approval asked inside the thread" data-w="560">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font-family: var(--taste-sans); }
+    .wrap { padding: 28px; }
+    .status { font: 600 13px/18.6px var(--taste-sans); margin-bottom: 2px; }
+    .meta { font: 400 12px/16px var(--taste-sans); color: var(--taste-ink-soft); margin-bottom: 14px; }
+    .card { border-radius: 16px; box-shadow: 0 0 0 1px var(--taste-line); overflow: hidden; }
+    .q { padding: 14px 16px; font: 400 14px/21px var(--taste-sans); letter-spacing: -0.15px; }
+    .cmd { margin: 0 16px 14px; padding: 8px 10px; border-radius: 10px; background: var(--taste-fill); font: 400 12px/16px ui-monospace, "SF Mono", monospace; white-space: pre; color: var(--taste-ink-soft); }
+    .actions { display: flex; justify-content: flex-end; gap: 8px; padding: 10px 12px; border-top: 1px solid var(--taste-line); }
+    button { height: 30px; padding: 0 14px; border-radius: 999px; border: 0; cursor: pointer; font: 500 13px/1 var(--taste-sans); color: var(--taste-ink); background: var(--taste-fill);
+             transition: background-color 150ms ease-out, transform 150ms var(--taste-ease); }
+    button:hover { background: rgba(26,28,31,.08); }
+    button:active { transform: scale(.97); }
+    button.primary { background: var(--taste-ink); color: #fff; } button.primary:hover { background: #2c2f33; }
+    button:focus-visible { outline: 2px solid var(--taste-live); outline-offset: 2px; }
+    @media (prefers-reduced-motion: reduce) { button { transition: none; } }
+  </style>
+  <div class="wrap">
+    <div class="status">Waiting for you</div>
+    <div class="meta">Clean the downloads folder · 1 step left</div>
+    <div class="card">
+      <div class="q">May I move 214 files older than a year into Archive? Nothing is deleted.</div>
+      <div class="cmd">mv ~/Downloads/2025-* ~/Archive/</div>
+      <div class="actions"><button type="button">Not now</button><button class="primary" type="button">Allow once</button></div>
+    </div>
+  </div>
+</template>
+</body>
+</html>

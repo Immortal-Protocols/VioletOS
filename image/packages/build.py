@@ -318,6 +318,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
         body = "process::run()"
         if name == "runtime":
             modules["lanes"] = repo / "runtime/lanes.rs"
+            modules["router"] = repo / "runtime/router.rs"
             body = "if identity>=15 {lanes::work(identity-15+4)} else {process::run()}"
         if name == "touch":
             if touch_backend is not None:
@@ -371,17 +372,12 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 # catalog passed its window (December 3, 2026). Display and audio stay at s.
                 "-Copt-level=z" if name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files")
                 or (arch == "aarch64" and target == "moto")
-                or (target == "fogona" and name in ("fingerprint", "power", "touch")) else "-Copt-level=s",
-                # The Open Runtime is also optimised together with core and
-                # alloc (fat LTO): their unused generic code goes, which keeps
-                # the handset catalog inside its 1 MiB banks.
-                # On AArch64 every package is: the handset's catalog holds the
-                # Bluetooth service and the file bridge beside everything else
-                # within its fixed 1.4375 MiB (package_format.HANDSET_LIMIT),
-                # and LTO takes 4 to 12 KiB from nine of its drivers (56 KiB in all).
-                # AArch32's packages stay as they were.
-                *(["-Clto=fat"] if name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files")
-                  or arch == "aarch64" else []),
+                or (arch == "aarch32" and name in ("display", "storage", "radio", "audio", "touch", "power", "camera", "launcher"))
+                or (target == "fogona" and name in ("fingerprint", "power", "touch", "storage", "radio", "display", "camera", "audio")) else "-Copt-level=s",
+                # Every package uses fat LTO so unused generic code from core/alloc
+                # drops out and both the 32-bit (1 MiB) and 64-bit (1.4375 MiB)
+                # catalogs stay inside their fixed boot windows.
+                "-Clto=fat",
                 *(["--cfg", "preserve_plain_volume"] if name == "storage" and target == "fogona" else []),
                 # The file bridge runs data.rs as /data's holder (services/files).
                 *(["--cfg", "files_bridge"] if name == "files" else []),
@@ -393,11 +389,9 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 # The process manager counts its heap's free bytes (heap.rs
                 # FREE, sys.rs `heap_low`); no other component pays for it.
                 *(["--cfg", "heap_free"] if name == "procmgr" else []),
-                # On AArch32 the Open Runtime, the process manager, the
-                # Sentinel and Runtime are Thumb-2 (a quarter smaller): the
-                # 32-bit handset's catalog has to hold the process manager
-                # within its 1.25 MiB beside everything it held before.
-                *(["-Ctarget-feature=+thumb-mode"] if name in ("open", "procmgr", "sentinel", "runtime") and arch == "aarch32" else []),
+                # On AArch32 build packages as Thumb-2 (roughly a quarter smaller) so the
+                # 32-bit catalog stays well inside its 1 MiB / 1.25 MiB boot windows.
+                *(["-Ctarget-feature=+thumb-mode"] if arch == "aarch32" else []),
                 # One codegen unit: smaller code.
                 "-Ccodegen-units=1",
                 *(["--cfg", "daily_audio", "--cfg", "fogona_speaker"] if audio_backend and name == "power" else []),
@@ -433,8 +427,9 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 # 0x09500000 is a socket page on the Moto G Play 2024.
                 *(["--cfg", "qemu_board"] if target=="qemu" and name == "open" else []),
                 # The AArch64 handsets' wider socket rings (runtime/open/net.rs,
-                # Radio's VIOLET_WIDE_SOCKETS, the supervisor's mapping).
-                *(["--cfg", "wide_sockets"] if target in ("moto", "fogona") and name == "net" and arch == "aarch64" else []),
+                # Radio's VIOLET_WIDE_SOCKETS / VIOLET_FOGONA_WIDE_SOCKETS, the supervisor's mapping).
+                *(["--cfg", "wide_sockets"] if target == "moto" and name == "net" and arch == "aarch64" else []),
+                *(["--cfg", "fogona_wide_sockets"] if target == "fogona" and name == "net" and arch == "aarch64" else []),
                 # The AArch64 handset: Display shows the Open Runtime's surfaces
                 # as a DISP_OVL0 layer instead of copying them (system/compositor/
                 # planes.rs), with the supervisor confining the display engine's
@@ -566,10 +561,10 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             tls_objects.extend(fingerprint_objects)
         link_script = script
         if moto_radio:
-            # ABI 4 reserves 192 KiB for Ellis. Fogona's ABI 5 also holds its
-            # firmware transport and station queues in 256 KiB of private RAM.
+            # ABI 4 reserves 192 KiB for Ellis. Fogona's ABI 5 expands private
+            # RAM to 1 MiB for larger lwIP upload/OOO buffers and IPA datapath state.
             link_script = dest / "radio.ld"
-            private_bytes = 0x40000 if fogona_radio else 0x30000
+            private_bytes = 0x100000 if fogona_radio else 0x30000
             link_script.write_text(script.read_text().replace(".bss (NOLOAD)", ". = 0x02800000; .bss (NOLOAD)")
                                    + f'\nASSERT(SIZEOF(.bss) <= {private_bytes:#x}, "Radio private RAM exceeded")\n')
         elf = dest / (name + ".elf")
@@ -625,7 +620,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
 
     # Fogona embeds the factory catalog in its 2 MiB root image. Its RAM
     # update windows still enforce their independent 1 MiB bounds.
-    factory_limit = HANDSET_LIMIT if target == "fogona" else catalog_limit(target, arch)
+    factory_limit = 0x1b0000 if target == "fogona" else catalog_limit(target, arch)
     (out / "catalog.bin").write_bytes(
         pack([(dest / (n + ".vpk")).read_bytes() for n in names], limit=factory_limit, arch=arch)
     )

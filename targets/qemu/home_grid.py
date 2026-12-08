@@ -1,7 +1,8 @@
 """Tap locations for the vertical Faceplate bento Home, in output pixels."""
 
-ORDER = ["locomo", "music", "recorder", "calculator", "compass", "notes", "maps",
-         "chess", "health", "violet-repos", "store", "settings", "ladybird"]
+ORDER = ["music", "locomo", "music", "recorder", "calculator", "compass", "notes", "maps",
+         "arcade", "chess", "meld", "health", "pixels",
+         "violet-repos", "store", "settings", "community", "ladybird", "missions"]
 STEP, LEFT, TOP, SEAM = 170, 24, 80, 8
 
 
@@ -22,7 +23,7 @@ def titled(cpio):
 
 def apps(cpio):
     """Home's apps in its order (ui.rs `apps`): built-in order then installed;
-    hides the system Agent and internal apps, and prefers `locomo` over `music`."""
+    hides the system Agent and internal apps, and prefers `music` over `locomo`."""
     listed = []
     seen = set()
     for n in titled(cpio):
@@ -31,9 +32,33 @@ def apps(cpio):
             continue
         seen.add(n)
         listed.append(n)
-    if "locomo" in listed:
-        listed = [n for n in listed if n != "music"]
+    if "music" in listed:
+        listed = [n for n in listed if n != "locomo"]
+    if "store" in listed:
+        listed = [n for n in listed if n != "violet-repos"]
     return [n for n in ORDER if n in listed] + [n for n in listed if n not in ORDER]
+
+
+def fresh_phone_apps(cpio):
+    """Tiles on Home before any installs or edits (home/src/edit.rs)."""
+    core = {"music", "locomo", "recorder", "calculator", "compass", "notes",
+            "faceplate-notes", "maps", "arcade", "health", "pixels", "store",
+            "violet-repos", "settings", "missions"}
+    return [n for n in apps(cpio) if n in core] + ["suggest-community"]
+
+
+def _phone_size(i, n):
+    """bento.rs `phone_size`: up to 5 full tiles spread down the page, 70% halves, rest quarters."""
+    full = min(n, 5)
+    at_full = lambda k: k * n // max(full, 1)
+    if any(at_full(k) == i for k in range(full)):
+        return 4, 2
+    rest = n - full
+    half = min(int(round(rest * 0.7)), rest)
+    if half % 2 == 1 and half < rest:
+        half += 1
+    before = i - sum(1 for k in range(full) if at_full(k) < i)
+    return (2, 2) if before < half else (2, 1)
 
 
 def cells(names):
@@ -47,12 +72,9 @@ def cells(names):
     def place(i):
         occupied.update((cell, i) for cell in area(*tiles[i]))
 
-    catalog = [("weather",), ("browser", "ladybird"), ("camera", "obskura"), ("messages", "buzz"), ("calendar",)]
-    suggested = any(not any(alias in names for alias in ids) for ids in catalog)
-    count = len(names) + int(suggested)
-    halves = 2 if count > 9 else 4
+    count = len(names)
     for i in range(count):
-        width, height = (4, 2) if i == 0 else (2, 2 if i <= halves else 1)
+        width, height = _phone_size(i, count)
         row, column = 0, 0
         while any(cell in occupied for cell in area(column, row, width, height)):
             column += 2
@@ -115,14 +137,26 @@ def _drag(y0, y1):
         _t.sleep(.05)
     _os.write(1, bytes(6))
     _t.sleep(.3)
+_settings_at_bottom = False
 def settings_open(label):
-    # Geometry of the native grouped Settings menu, in scanout pixels.
-    centers = {"Wi-Fi": 432, "Bluetooth": 544, "Applications": 1040,
-               "Phone Link": 1696, "Date & Time": 1968, "Updates": 2128, "Passcode": 1856}
+    global _settings_at_bottom
+    import time as _t
+    # Geometry of the Faceplate Settings root page, in scanout pixels (max_scroll = 1068).
+    centers = {"Wi-Fi": 388, "Bluetooth": 518, "Applications": 1014,
+               "Phone Link": 1894, "Passcode": 2036, "Date & Time": 2166, "Updates": 2308}
     y = centers[label]
-    if y >= 1500:
-        _drag(1250, 450)
-        y -= 800
+    if y >= 1450:
+        if not _settings_at_bottom:
+            _drag(1250, 400)
+            _drag(1250, 400)
+            _t.sleep(1.5)
+            _settings_at_bottom = True
+        y -= 1068
+    elif _settings_at_bottom:
+        _drag(450, 1300)
+        _drag(450, 1300)
+        _t.sleep(1.5)
+        _settings_at_bottom = False
     tap(360, y)
 def open_icon(name):
     global _home_scroll
@@ -146,11 +180,11 @@ def open_icon(name):
 '''
 
 
-def viewer(script, cpio):
+def viewer(script, cpio, names=None):
     """`script` with VIEWER after its imports, and the icons in its environment."""
     import json
     import os
-    names = apps(cpio)
+    names = apps(cpio) if names is None else names
     os.environ["HOME_ICONS"] = json.dumps({n: icon(i, names) for i, n in enumerate(names)})
     os.environ["HOME_SCROLL_LIMIT"] = str(max_scroll(names))
     lines = script.splitlines(keepends=True)

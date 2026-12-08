@@ -639,6 +639,197 @@ fn hexs(b: &[u8]) -> String {
 }
 
 #[test]
+fn settings_leave_supersedes_a_busy_auto_check_without_starting_its_scan() {
+    let blocked = Rc::new(std::cell::Cell::new(true));
+    let busy = blocked.clone();
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let trace = calls.clone();
+    let mut reply = Message::result(0);
+    kernel::ipc::serve(kernel::sys::SLOT_RUNTIME, move |m| {
+        if m.op == POLL {
+            return if busy.get() { Message::error(BUSY) } else { reply };
+        }
+        trace.borrow_mut().push((m.op, m.key, m.value));
+        reply = Message::result(0);
+        Message::result(1)
+    });
+    let mut fs = Fs::new(&[]);
+    *fs.writable(crate::open::wifi::SAVED, true, true, 0).unwrap() = b"41 open\n".to_vec();
+    let mut wifi = Wifi::default();
+    run_for(&mut wifi, &fs, 9);
+    assert_eq!(&*calls.borrow(), &[(GET, PROFILE, 0)]);
+    assert_eq!(wifi.command(true, &mut "leave".split_whitespace()), "ok\n");
+    assert!(wifi.command(true, &mut "state".split_whitespace()).contains("state=leaving"));
+    blocked.set(false);
+    run_for(&mut wifi, &fs, 35);
+    assert_eq!(&*calls.borrow(), &[(GET, PROFILE, 0), (EXECUTE, WIFI_SECRET, 0), (EXECUTE, PROFILE, 0)]);
+}
+
+#[test]
+fn status_distinguishes_fogona_radio_off_from_loss_of_transport_and_legacy_idle() {
+    for (arg, available, expected) in [
+        (PROFILE_SWITCH, 1, "off"), (PROFILE_SWITCH | 1, 1, "down"),
+        (PROFILE_SWITCH, 0, "unavailable"), (0, 0, "down")
+    ] {
+        serve_through_runtime(move |_| {
+            let mut r = Message::result(0).with_arg(arg);
+            r.data[3] = available;
+            r
+        });
+        let status = Wifi::default().command(false, &mut "state".split_whitespace());
+        assert!(status.split_whitespace().any(|s| s.strip_prefix("link=") == Some(expected)));
+    }
+}
+
+#[test]
+fn only_settings_sees_the_saved_target_while_an_auto_join_is_pending() {
+    let mut reply = Message::result(0);
+    kernel::ipc::serve(kernel::sys::SLOT_RUNTIME, move |m| {
+        if m.op == POLL { return reply; }
+        reply = match (m.op, m.key, m.value) {
+            (GET, SCAN, 0) => {
+                let mut row = Message::result(7).with_arg(SCAN_OPEN | 6);
+                row.put_text(b"A");
+                row
+            }
+            (EXECUTE, PROFILE, 7) => Message::error(BUSY),
+            _ => Message::result(0),
+        };
+        Message::result(1)
+    });
+    let mut wifi = Wifi::default();
+    let mut fs = Fs::new(&[]);
+    *fs.writable(crate::open::wifi::SAVED, true, true, 0).unwrap() = b"41 open\n".to_vec();
+    run_for(&mut wifi, &fs, 12);
+    for (admin, expected) in [(true, "target=7"), (false, "target=0")] {
+        let status = wifi.command(admin, &mut "state".split_whitespace());
+        assert!(status.contains("state=joining"));
+        assert!(status.split_whitespace().any(|field| field == expected));
+    }
+}
+
+#[test]
+fn settings_leave_cancels_a_held_auto_join_before_its_deadline() {
+    let trace = Rc::new(RefCell::new(Vec::new()));
+    let observed = trace.clone();
+    let mut id = 0;
+    let mut held = None;
+    let mut reply = Message::result(0);
+    kernel::ipc::serve(kernel::sys::SLOT_RUNTIME, move |m| {
+        if m.op == POLL {
+            assert_eq!(m.value, id);
+            if held == Some(id) {
+                if m.key != RADIO_CANCEL { return Message::error(BUSY); }
+                observed.borrow_mut().push((m.op, m.key));
+                held = None;
+                return Message::error(OFFLINE);
+            }
+            return reply;
+        }
+        assert!(held.is_none(), "a new request cannot occupy the held join cell");
+        id += 1;
+        reply = Message::result(0);
+        if (m.op, m.key, m.value) == (GET, SCAN, 0) {
+            reply = Message::result(7).with_arg(SCAN_OPEN);
+            reply.put_text(b"A");
+        }
+        if (m.op, m.key, m.value) == (EXECUTE, PROFILE, 7) {
+            assert_eq!(m.arg, RADIO_AUTO_JOIN);
+            held = Some(id);
+        }
+        observed.borrow_mut().push((m.op, m.key));
+        Message::result(id)
+    });
+    let mut fs = Fs::new(&[]);
+    *fs.writable(crate::open::wifi::SAVED, true, true, 0).unwrap() = b"41 open\n".to_vec();
+    let mut wifi = Wifi::default();
+    run_for(&mut wifi, &fs, 10);
+    assert_eq!(trace.borrow().last(), Some(&(EXECUTE, PROFILE)));
+    assert_eq!(wifi.command(true, &mut "leave".split_whitespace()), "ok\n");
+    assert!(trace.borrow().ends_with(&[(POLL, RADIO_CANCEL), (EXECUTE, WIFI_SECRET), (EXECUTE, PROFILE)]));
+}
+
+#[test]
+fn busy_fogona_switch_publishes_rollback_without_consuming_the_join_result() {
+    let finish = Rc::new(std::cell::Cell::new(false));
+    let restored = finish.clone();
+    let mut held = false;
+    let mut ticket = 0;
+    let mut reply = Message::result(0);
+    kernel::ipc::serve(kernel::sys::SLOT_RUNTIME, move |m| {
+        if m.op == POLL {
+            assert_eq!(m.value, ticket);
+            if !held { return reply; }
+            if restored.get() {
+                held = false;
+                let mut failed = Message::error(OFFLINE);
+                failed.value = JOIN_NO_ANSWER;
+                return failed;
+            }
+            let mut busy = Message::error(BUSY);
+            if m.key == PROFILE {
+                busy.arg = PROFILE_SWITCH | 1;
+                busy.data[2] = 1;
+                busy.data[3] = 1;
+                busy.data[12] = 1;
+            }
+            return busy;
+        }
+        assert!(!held, "every status read must use the existing join ticket");
+        ticket += 1;
+        reply = Message::result(0);
+        if (m.op, m.key) == (GET, PROFILE) {
+            reply = Message::result(5).with_arg(PROFILE_SWITCH | 1);
+            reply.data[0] = 6;
+            reply.data[3] = 1;
+            reply.data[12] = 1;
+        }
+        held = (m.op, m.key, m.value) == (EXECUTE, PROFILE, 8);
+        Message::result(ticket)
+    });
+    let mut wifi = Wifi::default();
+    assert_eq!(wifi.command(true, &mut "join 8".split_whitespace()), "ok\n");
+    assert!(wifi.command(false, &mut "state".split_whitespace()).contains("link=connecting"));
+    kernel::clock::advance_ns(1_000_000_000);
+    let rollback = wifi.command(false, &mut "state".split_whitespace());
+    for field in ["state=joining", "connected=0", "link=reconnecting", "last=-", "gtk_install_seen=1"] {
+        assert!(rollback.split_whitespace().any(|s| s == field), "{rollback}");
+    }
+    let info = wifi.command(false, &mut "info".split_whitespace());
+    assert!(info.starts_with("channel=0 "));
+    assert!(info.split_whitespace().any(|s| s == "gtk_install_seen=1"));
+    finish.set(true);
+    let restored = wifi.command(false, &mut "state".split_whitespace());
+    for field in ["state=idle", "connected=5", "link=up", "last=join", "result=failed"] {
+        assert!(restored.split_whitespace().any(|s| s == field), "{restored}");
+    }
+    assert!(restored.contains(&format!("reason={JOIN_NO_ANSWER} ")));
+}
+
+#[test]
+fn failed_direct_switch_reports_the_error_while_the_old_link_is_active() {
+    let mut wifi = Wifi::default();
+    let commands = Rc::new(RefCell::new(Vec::new()));
+    let trace = commands.clone();
+    serve_through_runtime(move |m| {
+        if m.op == EXECUTE { trace.borrow_mut().push((m.key, m.value)); }
+        match (m.op, m.key) {
+            (GET, PROFILE) => Message::result(1).with_arg(PROFILE_SWITCH | 1),
+            (EXECUTE, PROFILE) => {
+                let mut r = Message::error(OFFLINE);
+                r.value = JOIN_AUTH;
+                r
+            }
+            _ => Message::result(0),
+        }
+    });
+    assert_eq!(wifi.command(true, &mut "join 2".split_whitespace()), "ok\n");
+    let state = wifi.command(true, &mut "state".split_whitespace());
+    assert!(state.contains("connected=1 ") && state.contains("last=join result=failed reason=52"));
+    assert_eq!(&*commands.borrow(), &[(WIFI_SECRET, 0), (PROFILE, 2)]);
+}
+
+#[test]
 fn settings_hands_radio_the_credential_in_pieces_before_the_join() {
     let radio = fake_radio(vec![(7, b"Office", SCAN_EAP)]);
     let mut wifi = Wifi::default();

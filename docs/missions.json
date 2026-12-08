@@ -1,0 +1,347 @@
+{
+  "schema_version": "1.0.0",
+  "repo": "Immortal-Protocols/VioletOS",
+  "count": 26,
+  "generated_at": "2026-12-08T23:13:32Z",
+  "missions": [
+    {
+      "number": 207,
+      "title": "Screen Privacy",
+      "state": "open",
+      "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/207",
+      "updated_at": "2026-12-06T10:16:58Z",
+      "labels": [
+        "mission",
+        "mission:security",
+        "tier:medium"
+      ],
+      "body": "## Summary\nVerify that the compositor protects other apps and trusted surfaces.\n\n## Points\n310\n\n## The Problem\nAn app should only be able to see the surfaces it was given.\n\n## The Mission\nYou’ll verify that the compositor shares only the surfaces an app is authorized to read.\n"
+    },
+    {
+      "number": 206,
+      "title": "Trusted Prompts",
+      "state": "open",
+      "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/206",
+      "updated_at": "2026-12-06T10:16:57Z",
+      "labels": [
+        "mission",
+        "mission:security",
+        "tier:boss"
+      ],
+      "body": "## Summary\nVerify that app surfaces cannot obscure or imitate trusted controls.\n\n## Points\n470\n\n## The Problem\nA trusted approval prompt needs to stay recognizable when apps draw nearby.\n\n## The Mission\nYou’ll verify that the compositor keeps consent prompts recognizable and visible when app content is drawn around them.\n"
+    },
+    {
+      "number": 205,
+      "title": "Sensor Frames",
+      "state": "open",
+      "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/205",
+      "updated_at": "2026-12-06T10:16:56Z",
+      "labels": [
+        "mission",
+        "mission:security",
+        "tier:small"
+      ],
+      "body": "## Summary\nVerify that the sensor parser handles invalid frames safely.\n\n## Points\n170\n\n## The Problem\nA sensor service depends on messages it didn’t create.\n\n## The Mission\nYou’ll verify that the Fogona sensor service safely handles invalid wire data without dropping ordinary sensor readings.\n"
+    },
+    {
+      "number": 204,
+      "title": "Store Metadata",
+      "state": "open",
+      "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/204",
+      "updated_at": "2026-12-06T10:16:56Z",
+      "labels": [
+        "mission",
+        "mission:security",
+        "tier:small"
+      ],
+      "body": "## Summary\nVerify that invalid repository metadata can’t disrupt Store browsing or installation.\n\n## Points\n150\n\n## The Problem\nA store listing depends on information supplied by a repository.\n\n## The Mission\nYou’ll verify that the Store can reject invalid listing and release data without disrupting browsing or installation.\n"
+    },
+    {
+      "number": 203,
+      "title": "Crash History",
+      "state": "open",
+      "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/203",
+      "updated_at": "2026-12-06T10:16:55Z",
+      "labels": [
+        "mission",
+        "mission:os",
+        "tier:small"
+      ],
+      "body": "## Summary\nMake retained crash records accessible in Settings.\n\n## Points\n160\n\n## The Problem\nAfter a reboot, the crash that caused it can be hard to find.\n\n## The Mission\nYou’ll add retained crash records to Settings so people can inspect what went wrong after a reboot.\n\n## Acceptance Criteria\n- Parses magic header, ring wrap pointer, and UTF-8 sanitization from the preserved pstore buffer safely\n- Adds a Crash Logs viewer card in apps/open/settings/ showing last boot reason, PC/LR trace, and clear action\n- Adds a `moto.py pstore` subcommand to dump and archive the crash ring from an attached handset\n- Host unit tests verify ring-buffer wraparound parsing, corrupt-magic rejection, and empty-ring handling\n"
+    },
+    {
+      "number": 202,
+      "title": "Spacebar Cursor",
+      "state": "open",
+      "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/202",
+      "updated_at": "2026-12-06T10:16:54Z",
+      "labels": [
+        "mission",
+        "mission:os",
+        "tier:medium"
+      ],
+      "body": "## Summary\nTurn a hold and drag on Space into precise cursor movement.\n\n## Points\n220\n\n## The Problem\nA fingertip can hide the exact spot where you want to put the cursor.\n\n## The Mission\nYou’ll turn the shared keyboard’s Space key into a trackpad when people hold and drag, so they can move the cursor precisely without covering the text.\n\n## Acceptance Criteria\n- Holding Space >180 ms and dragging horizontally enters cursor-scrub mode without inserting a space character\n- Translates horizontal pixel delta into UTF-8 character-aligned caret steps with acceleration for fast drags\n- Triggers subtle violet::haptic tick on each character step and dims non-space keys while scrubbing\n- Unit tests in apps/lib/violet/src/keyboard.rs verify deadzone thresholds, multi-byte UTF-8 carets, and boundary clamping\n"
+    },
+    {
+      "number": 201,
+      "title": "Home Search",
+      "state": "open",
+      "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/201",
+      "updated_at": "2026-12-06T10:16:54Z",
+      "labels": [
+        "mission",
+        "mission:os",
+        "tier:medium"
+      ],
+      "body": "## Summary\nAdd a search drawer that makes things findable from Home.\n\n## Points\n290\n\n## The Problem\nFinding one app shouldn’t mean scanning every tile.\n\n## The Mission\nYou’ll add a search drawer to Home so people can find apps, settings, and notes from one place.\n\n## Acceptance Criteria\n- Mid-screen pull opens the Faceplate search drawer and auto-raises apps/lib/violet/src/keyboard.rs\n- Live-filters installed apps, Settings routes, and Notes filenames under /data/notes/ within <5 ms per keystroke\n- Pressing Return launches the top-ranked result directly via runtime app-launch IPC\n- Host unit tests in apps/open/home validate fuzzy/prefix ranking, empty queries, and special character safety\n"
+    },
+    {
+      "number": 200,
+      "title": "Haptic Tuning",
+      "state": "open",
+      "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/200",
+      "updated_at": "2026-12-06T10:16:53Z",
+      "labels": [
+        "mission",
+        "mission:os",
+        "tier:small"
+      ],
+      "body": "## Summary\nTune and verify consistent haptic detents across the controls.\n\n## Points\n150\n\n## The Problem\nThe same press can feel different from one Faceplate control to the next.\n\n## The Mission\nYou’ll tune the vibration feedback in Faceplate so the same kind of press feels consistent across controls.\n\n## Acceptance Criteria\n- Defines distinct light tick, medium snap, heavy confirm, and error double-pulse waveforms in apps/lib/violet/src/haptic.rs\n- Binds detents to Faceplate switch toggles, edge-back threshold crossings, and list overscroll rebounds\n- Rate-limits/coalesces bursts in runtime/open/haptic.rs to at most one waveform per 16 ms window\n- Host unit tests in apps/lib/violet and runtime/open verify waveform serialization and burst coalescing\n"
+    },
+    {
+      "number": 199,
+      "title": "Live Appearance",
+      "state": "open",
+      "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/199",
+      "updated_at": "2026-12-06T10:16:52Z",
+      "labels": [
+        "mission",
+        "mission:os",
+        "tier:medium"
+      ],
+      "body": "## Summary\nMake Faceplate reload accent and font scale live.\n\n## Points\n260\n\n## The Problem\nA color or text-size change should be visible as soon as you pick it.\n\n## The Mission\nYou’ll make Faceplate update its accent color and text size as soon as people change them in Settings.\n\n## Acceptance Criteria\n- Changing theme, accent colour, or font scale in Settings emits a live config-change event via system/compositor/server.rs\n- apps/lib/violet/src/frame.rs reloads Theme and Profile tokens on the next frame without leaking font atlas caches\n- Verified across Home, Settings, Notes, and Music with zero layout clipping at 0.9x, 1.0x, and 1.25x text scales\n- cargo test -p violet and tools/compare_faceplate.py confirm deterministic rendering before and after live switches\n"
+    },
+    {
+      "number": 198,
+      "title": "Quick Controls",
+      "state": "open",
+      "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/198",
+      "updated_at": "2026-12-06T10:16:52Z",
+      "labels": [
+        "mission",
+        "mission:os",
+        "tier:medium"
+      ],
+      "body": "## Summary\nBuild a control shade for the toggles people reach for most.\n\n## Points\n280\n\n## The Problem\nA common setting is buried just when you need it quickly.\n\n## The Mission\nYou’ll add a quick-controls panel to VioletOS so people can reach common toggles without digging through Settings.\n\n## Acceptance Criteria\n- Top-edge downward pull opens the shade with velocity-matched spring damping from apps/lib/violet/src/faceplate/spring.rs\n- Wi-Fi, Bluetooth, and mute tiles reflect live state from runtime/open/sysui.rs and update hardware within one frame\n- Brightness scrub bar maps touch deltas smoothly to display backlight levels with haptic tick detents at 25% steps\n- Host tests in apps/open/home and runtime/open/tests/sysui_host.rs verify shade open/dismiss thresholds and toggle IPC\n"
+    },
+    {
+      "number": 197,
+      "title": "Sun Compass",
+      "state": "open",
+      "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/197",
+      "updated_at": "2026-12-06T10:16:51Z",
+      "labels": [
+        "mission",
+        "mission:app",
+        "tier:medium"
+      ],
+      "body": "## Summary\nBuild a compass that shows the sun’s path and golden-hour windows.\n\n## Points\n240\n\n## The Problem\nThe light you planned for can disappear behind the wrong ridge.\n\n## The Mission\nYou’ll build an app that shows where the sun will move and when the light will be right, so people can plan where to stand.\n\n## Acceptance Criteria\n- Draws a 360-degree azimuth dial overlaid with sunrise/sunset vectors and live hourly sun-path arc\n- Interactive 24-hour time scrubber displaying solar altitude, azimuth degrees, shadow ratio (1/tan(alt)), and golden/blue hour bands\n- Supports both violet::location fixes and manual city selection from violet::CITIES for trip planning\n- Unit tests validate solar azimuth/altitude accuracy and shadow-ratio edge cases near horizon\n"
+    },
+    {
+      "number": 196,
+      "title": "Weather Log",
+      "state": "open",
+      "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/196",
+      "updated_at": "2026-12-06T10:16:50Z",
+      "labels": [
+        "mission",
+        "mission:app",
+        "tier:medium"
+      ],
+      "body": "## Summary\nBuild a log that records barometer trends and marks changing conditions.\n\n## Points\n240\n\n## The Problem\nA storm can build before you notice the pressure falling.\n\n## The Mission\nYou’ll build an app that records air pressure over time so people can see when conditions start to change.\n\n## Acceptance Criteria\n- Plots a 48-hour dot-matrix pressure history curve with 3-hour tendency arrows (falling fast, steady, rising)\n- Implements the classic Zambretti pressure-and-wind-direction forecaster completely offline\n- Supports quick manual barometric/sky-condition field entries and optional violet::http station sync cached in /data/baro/\n- Unit tests verify Zambretti forecast outputs across pressure-drop storm scenarios and CSV/KV log persistence\n"
+    },
+    {
+      "number": 195,
+      "title": "Sample Chopper",
+      "state": "open",
+      "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/195",
+      "updated_at": "2026-12-06T10:16:50Z",
+      "labels": [
+        "mission",
+        "mission:app",
+        "tier:boss"
+      ],
+      "body": "## Summary\nBuild a tool for slicing audio, changing pitch, and playing the pieces.\n\n## Points\n440\n\n## The Problem\nThe best half-second of a recording is buried in the rest of it.\n\n## The Mission\nYou’ll build an app that lets people trim a recording into samples, change their pitch, and play the pieces.\n\n## Acceptance Criteria\n- Captures mono audio from /dev/violet/mic and auto-slices peaks into 12 adjustable pads with waveform zoom\n- Per-pad pitch shift (-12 to +12 semitones), reverse toggle, choke-group setting, and multi-touch pad triggering\n- Real-time polyphonic sample playback to /dev/violet/audio with zero-crossing fade ramps to prevent clicks\n- Host unit tests verify energy-based transient detection, pitch resampling interpolation, and kit persistence\n"
+    },
+    {
+      "number": 194,
+      "title": "Tone Telegraph",
+      "state": "open",
+      "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/194",
+      "updated_at": "2026-12-06T10:16:49Z",
+      "labels": [
+        "mission",
+        "mission:app",
+        "tier:small"
+      ],
+      "body": "## Summary\nBuild a telegraph that turns messages into tones and helps people practice.\n\n## Points\n140\n\n## The Problem\nA string of dots and dashes is hard to learn from a chart alone.\n\n## The Mission\nYou’ll build an app that turns a message into Morse tones and lets people practice recognizing them by ear.\n\n## Acceptance Criteria\n- Supports both Straight Key and Iambic Paddle modes with configurable WPM (5-30) and clickless raised-cosine tone shaping\n- Decodes live keyed dit/dah timings into ASCII text in real time and plays back typed text from violet::keyboard\n- Includes a compact Koch-method practice drill tracking accuracy per character under /data/morse/\n- Unit tests verify International Morse encode/decode round-trips and timing threshold classification\n"
+    },
+    {
+      "number": 193,
+      "title": "Metronome",
+      "state": "open",
+      "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/193",
+      "updated_at": "2026-12-06T10:16:48Z",
+      "labels": [
+        "mission",
+        "mission:app",
+        "tier:small"
+      ],
+      "body": "## Summary\nBuild a metronome that can play and clearly distinguish both patterns.\n\n## Points\n140\n\n## The Problem\nA steady click can be hard to follow when two rhythms overlap.\n\n## The Mission\nYou’ll build an app that plays two rhythms with distinct clicks, so people can hear where the beats line up.\n\n## Acceptance Criteria\n- Sample-accurate PCM click scheduler (zero drift over 10-minute runs) spanning 20-300 BPM with tap-tempo averaging\n- Supports accent patterns, subdivisions (8th, triplet, 16th), and dual polyrhythm ratios with distinct click pitches\n- Includes silent haptic-only mode via violet::haptic(\"press\" / \"tick\") and persists saved tempo setlists in /data/metro/\n- Unit tests verify sample-offset scheduling precision and tap-tempo outlier rejection\n"
+    },
+    {
+      "number": 192,
+      "title": "Spirograph",
+      "state": "open",
+      "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/192",
+      "updated_at": "2026-12-06T10:16:47Z",
+      "labels": [
+        "mission",
+        "mission:app",
+        "tier:small"
+      ],
+      "body": "## Summary\nBuild a live pattern maker people can tune and save.\n\n## Points\n120\n\n## The Problem\nSmall changes in a drawing rule can produce wildly different shapes.\n\n## The Mission\nYou’ll build an app that redraws a pattern as people turn its controls, so they can see which changes make a tighter spiral or a wider loop.\n\n## Acceptance Criteria\n- Smooth real-time hypotrochoid/epitrochoid rendering with selectable line weight and monochrome/accent ink modes\n- Three tactile parameter dials with GCD-computed exact closure detection so curves stop cleanly once complete\n- Saves favorite gear presets and exported bitmaps under /data/spiro/ with haptic detents on gear clicks\n- Unit tests verify parametric curve periodicity (LCM/GCD closure) and canvas bounds safety\n"
+    },
+    {
+      "number": 191,
+      "title": "Color Swatches",
+      "state": "open",
+      "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/191",
+      "updated_at": "2026-12-06T10:16:46Z",
+      "labels": [
+        "mission",
+        "mission:app",
+        "tier:small"
+      ],
+      "body": "## Summary\nBuild a swatchbook that captures, organizes, and exports palettes.\n\n## Points\n140\n\n## The Problem\nFinding a great color is easy. Finding it again is harder.\n\n## The Mission\nYou’ll build an app that lets people capture colors, group them into palettes, and export them for another project.\n\n## Acceptance Criteria\n- Interactive OKLCH and RGB/Hex sliders with real-time perceptual color swatch strips and WCAG contrast badge\n- Generates harmonic palettes (complementary, split, triadic, monochrome) with one-tap lock per swatch\n- Optional camera eyedropper using violet::camera when available, degrading cleanly when absent\n- Unit tests validate OKLCH-to-sRGB gamut clamping and WCAG 2.1 relative luminance contrast ratios\n"
+    },
+    {
+      "number": 190,
+      "title": "Flipbook",
+      "state": "open",
+      "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/190",
+      "updated_at": "2026-12-06T10:16:46Z",
+      "labels": [
+        "mission",
+        "mission:app",
+        "tier:medium"
+      ],
+      "body": "## Summary\nBuild a frame-by-frame editor that lets people draw, preview, and loop a scene.\n\n## Points\n280\n\n## The Problem\nA single drawing can’t show how a motion should feel.\n\n## The Mission\nYou’ll build an app that lets people draw a few frames and play them back, so they can see how a movement feels before they finish the drawing.\n\n## Acceptance Criteria\n- Supports up to 64 frames per flipbook with copy, insert, delete, and adjustable opacity onion-skin overlay\n- Inertial rotary frame scrubber with violet::haptic(\"tick\") detents and live 4-24 fps loop playback\n- Clean Elfenbein light and dark theme rendering with edge-swipe back to the flipbook gallery\n- Host unit tests verify frame-timing step math, undo buffer integrity, and RLE compression under /data/flipbook/\n"
+    },
+    {
+      "number": 189,
+      "title": "Text Art",
+      "state": "open",
+      "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/189",
+      "updated_at": "2026-12-06T10:16:45Z",
+      "labels": [
+        "mission",
+        "mission:app",
+        "tier:small"
+      ],
+      "body": "## Summary\nBuild a fixed-width editor for drawing and exporting with characters and color.\n\n## Points\n140\n\n## The Problem\nPictures lose their shape when all you have is a terminal.\n\n## The Mission\nYou’ll build an app that lets people draw pictures with fixed-width characters and export them with their layout intact.\n\n## Acceptance Criteria\n- Auto-connecting box-drawing tool resolves corners, tees, and intersections when dragging across the grid\n- Includes a quick glyph palette (shading blocks, arrows, circuit symbols) and full text-cursor typing mode\n- Triggers subtle violet::haptic(\"tick\") feedback on cell advance and saves/loads UTF-8 .txt files in /data/ascii/\n- Unit tests verify box-junction bitmask resolution and UTF-8 grid serialization\n"
+    },
+    {
+      "number": 188,
+      "title": "Pixel Studio",
+      "state": "open",
+      "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/188",
+      "updated_at": "2026-12-06T10:16:44Z",
+      "labels": [
+        "mission",
+        "mission:app",
+        "tier:medium"
+      ],
+      "body": "## Summary\nBuild a dot-matrix editor with exact pixel control and export.\n\n## Points\n260\n\n## The Problem\nA tiny icon falls apart if even one pixel lands wrong.\n\n## The Mission\nYou’ll build an app that lets people draw icons at several sizes in monochrome or color, preview them, and export them for use in VioletOS apps.\n\n## Acceptance Criteria\n- Supports 9x9, 16x16, and 32x32 canvases with pixel-accurate zoom, pencil, eraser, fill, and X/Y mirror tools\n- Includes a live 1:1 Faceplate dot-matrix preview pill rendered in both Elfenbein light and dark themes\n- Exports sprites as clean Rust u32 bitmask arrays and portable PNG/PPM files under /data/pixelstudio/\n- Host unit tests verify flood-fill bounds, symmetry mirroring, and bitmask export round-trips\n"
+    },
+    {
+      "number": 183,
+      "title": "App Sandbox",
+      "state": "open",
+      "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/183",
+      "updated_at": "2026-12-06T08:37:49Z",
+      "labels": [
+        "mission",
+        "mission:security",
+        "tier:medium"
+      ],
+      "body": "## Summary\nMake sure downloaded apps can’t get extra permissions.\n\n## Points\n300\n\n## Goal\nVerify that VioletOS enforces an app’s permissions when it installs, loads, and runs.\n\n## Acceptance Criteria\n- [ ] Test boundary conditions in `VMF1` trailer parsing (truncated length, overlapping ELF segments, `u16::MAX` payload, trailing garbage, non-UTF8)\n- [ ] Verify `Origin::Installed` profiles strip or reject image-only directives (such as dot-prefixed `tmp:` entries and privileged capabilities)\n- [ ] Verify `VBDL1` bundle lookup cannot be shadowed by writable paths or path-traversal filenames\n- [ ] Add automated host unit tests locking down all audited edge cases\n- [ ] Report any live privilege escalation privately via GitHub Security Advisories before opening public PRs\n\n## Hints\n- Inspect `runtime/open/appstore.rs`, `runtime/open/bundle.rs`, `runtime/open/manifest.rs` (`Runtime::profile`), and `system/sentinel/`\n- Check `apps/open/store/src/github.rs::wrap_vmf1` and `derive_pkg_id` for store-side validation alignment\n- For live security findings, use `https://github.com/Immortal-Protocols/VioletOS/security/advisories/new`"
+    },
+    {
+      "number": 182,
+      "title": "File Safety",
+      "state": "open",
+      "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/182",
+      "updated_at": "2026-12-06T08:37:48Z",
+      "labels": [
+        "mission",
+        "mission:security",
+        "tier:boss"
+      ],
+      "body": "## Summary\nCheck that apps can only reach approved files and services.\n\n## Points\n480\n\n## Goal\nReview and test the boundaries that keep each app within its own file and service permissions.\n\n## Acceptance Criteria\n- [ ] Audit path canonicalization for `..`, duplicate slashes, trailing slashes, null bytes, symlinks, and rename/openat edge cases\n- [ ] Verify installed apps (`Origin::Installed`) are strictly denied `/tmp/.*` dot-files and other apps' `/data/<other>` directories\n- [ ] Add regression and property/fuzz unit tests to the host policy/syscall test suite covering every tested vector\n- [ ] All existing `runtime/open` and `system/sentinel` host tests pass with zero regressions\n- [ ] If a live exploitable vulnerability is discovered, do NOT disclose details publicly — file a private GitHub Security Advisory instead\n\n## Hints\n- Start with `runtime/open/policy.rs`, `runtime/open/manifest.rs`, `runtime/open/syscall.rs`, and `system/sentinel/common.rs`\n- Check how `path_rule` classifies `/data/.grants`, `/data/.settings`, `/tmp/.faceplate-ask`, and `/tmp/.faceplate-send`\n- For live security bugs, draft a private advisory at `https://github.com/Immortal-Protocols/VioletOS/security/advisories/new`"
+    },
+    {
+      "number": 181,
+      "title": "Keyboard",
+      "state": "open",
+      "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/181",
+      "updated_at": "2026-12-06T08:37:47Z",
+      "labels": [
+        "mission",
+        "mission:os",
+        "tier:small"
+      ],
+      "body": "## Summary\nHold Backspace to erase words, or double-tap Space for a period.\n\n## Points\n140\n\n## Goal\nBuild both shortcuts into the shared Violet keyboard so they work consistently across Faceplate apps.\n\n## Acceptance Criteria\n- [ ] Double-tapping Space quickly after a word replaces the double space with `\". \"` and auto-capitalizes the next letter\n- [ ] Holding Backspace deletes characters initially, then smoothly steps to whole-word deletion without jumping past empty text\n- [ ] Never triggers smart period inside URLs, code paths, or after existing punctuation\n- [ ] Comprehensive host unit tests in `apps/lib/violet/src/keyboard.rs` covering both features and UTF-8 safety\n- [ ] `cargo test -p violet` passes with zero warnings\n\n## Hints\n- Inspect `apps/lib/violet/src/keyboard.rs` for key repeat timing, shift/auto-cap state, and text buffer mutation helpers\n- Ensure all buffer slicing respects UTF-8 character boundaries\n- Test edge cases like empty buffer, multiple spaces, trailing punctuation, and single-character words"
+    },
+    {
+      "number": 180,
+      "title": "Battery Monitor",
+      "state": "open",
+      "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/180",
+      "updated_at": "2026-12-06T08:37:47Z",
+      "labels": [
+        "mission",
+        "mission:os",
+        "tier:medium"
+      ],
+      "body": "## Summary\nSee battery temperature and how fast it charges or drains.\n\n## Points\n250\n\n## Goal\nAdd a Battery page in Settings with live charge, voltage, current, and temperature, plus a discharge history.\n\n## Acceptance Criteria\n- [ ] New `Battery` row in Settings linking to a Faceplate Round 5 diagnostics subpage with edge-swipe back\n- [ ] Displays live charge %, charging state, and available power/thermal readings from `violet::sys`\n- [ ] Renders a clean sparkline or sample history card with graceful placeholders when sensors are unavailable in QEMU/host mode\n- [ ] Works cleanly in both light and dark themes with zero clipped or overlapping labels\n- [ ] `cargo test -p settings` and `aarch64-unknown-linux-musl` release build pass with zero warnings\n\n## Hints\n- Inspect `apps/open/settings/src/faceplate.rs`, `apps/open/settings/src/pages.rs`, and `apps/open/settings/src/main.rs`\n- Check `runtime/open/power.rs` and `runtime/open/sys.rs` for available power telemetry queries\n- Keep host/QEMU fallback values deterministic so Settings unit tests remain reliable"
+    },
+    {
+      "number": 179,
+      "title": "Converter",
+      "state": "open",
+      "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/179",
+      "updated_at": "2026-12-06T08:37:46Z",
+      "labels": [
+        "mission",
+        "mission:app",
+        "tier:small"
+      ],
+      "body": "## Summary\nConvert units and currencies, even when you’re offline.\n\n## Points\n120\n\n## Goal\nUse one keypad to convert length, mass, temperature, volume, and currency, with saved exchange rates for offline use.\n\n## Acceptance Criteria\n- [ ] Supports Length, Mass, Temperature, and Currency tabs in Faceplate Round 5 style\n- [ ] Responsive numeric keypad with decimal, clear, and one-tap swap button\n- [ ] Live currency refresh via `violet::http` with cached offline fallback under `/data/`\n- [ ] Unit tests verify conversion accuracy (including negative temperatures and edge cases)\n- [ ] Builds cleanly for `aarch64-unknown-linux-musl` and installs smoothly on VioletOS\n\n## Hints\n- Inspect `apps/open/calculator/` for tactile keypad ergonomics and layout spacing\n- Inspect `apps/open/store/src/github.rs` for zero-dependency `violet::http` + lightweight JSON parsing\n- Declare `caps: net` in `manifest.txt` if fetching live exchange rates"
+    },
+    {
+      "number": 178,
+      "title": "Focus Timer",
+      "state": "open",
+      "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/178",
+      "updated_at": "2026-12-06T08:37:45Z",
+      "labels": [
+        "mission",
+        "mission:app",
+        "featured",
+        "tier:medium"
+      ],
+      "body": "## Summary\nSet a focus timer and take breaks between sessions.\n\n## Points\n220\n\n## Goal\nBuild a timer with preset and custom focus sessions, a countdown, and a daily streak.\n\n## Acceptance Criteria\n- [ ] Clean Faceplate Round 5 UI supporting both Elfenbein light and dark themes\n- [ ] Dot-matrix countdown dial with preset selector (25/5, 50/10, 15m) and start/pause/reset controls\n- [ ] Subtle haptic feedback via `violet::haptic` on start, pause, and session completion\n- [ ] Persists completed session count and daily streak under `/data/`\n- [ ] Compiles cleanly for `aarch64-unknown-linux-musl` with host unit tests passing\n\n## Hints\n- Reference `apps/open/notes/` and `apps/open/music/src/faceplate.rs` for Faceplate Round 5 tokens, plates, and keys\n- Check `apps/lib/violet/src/haptic.rs` for tactile vibration patterns\n- Include a minimal `manifest.txt` (no `caps: net` required for a purely offline timer)\n- Publish as a GitHub repo tagged with topic `violetos` and attach an `aarch64` `.elf` release asset"
+    }
+  ]
+}

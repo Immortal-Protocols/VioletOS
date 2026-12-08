@@ -1,10 +1,10 @@
 # Shared Chariot trial
 
-One dedicated Chariot serves the account’s apps under `/<agent-uuid>/<app-id>`. The UUID identifies this account’s trial host across paired phones. Chariot terminates HTTPS. The router listens on loopback. A private Unix socket accepts releases through the companion’s authenticated SSH connection.
+One dedicated Chariot serves the account’s apps under `/<agent-uuid>/<app-id>`. The UUID identifies this account’s trial host across paired phones. Chariot terminates HTTPS. The router listens on loopback. The historical shared-host trial accepted releases through an authenticated SSH connection. The current companion uses [phone-authorized worker publishing](../../docs/agent-protocol.md#chariot-publishing-over-the-paired-link).
 
 ## Provision a test host
 
-Use a new, empty test agent. Run `python3 tools/chariot-host/deploy.py init AGENT_UUID` from the trusted Mac. This installs the startup manifest, restarts that agent and waits for its public health route. Existing app manifests are protected. Configure the companion trial as described in [the companion guide](../../companion/mac/README.md).
+Use a new, empty test agent. Run `python3 tools/chariot-host/deploy.py init AGENT_UUID` from the trusted Mac. This installs the startup manifest, restarts that agent and waits for its public health route. Existing app manifests are protected.
 
 The normal launcher needs Linux bubblewrap with permission to create namespaces. It mounts one static server binary and the shared data directory and passes a listening socket on fd 0. The Debian zeroclaw trial pod ran as UID 65534 and refused user namespaces. For this pod, provision with repeated `--reviewed APP=PATH_TO_BINARY` arguments. This alternate launcher executes only exact operator-reviewed SHA-256 digests bound to the named app. It is suitable for the two known trial apps. Open-ended builder releases need a host that supports the isolated launcher.
 
@@ -12,7 +12,7 @@ The normal launcher needs Linux bubblewrap with permission to create namespaces.
 
 Generate the two local example repositories with `python3 tools/chariot-host/examples/create.py DIRECTORY`. Each has a Python client, capability manifest, Rust server and build instructions. The template embeds SQLite in the Rust executable. Both apps use the shared `DATABASE_PATH` and `DATA_DIR`.
 
-Build for the CPU reported by the agent. The test Chariot reported x86-64. Install the matching Rust musl target. A fresh companion trial workspace fetches the locked dependencies and installs the matching musl headers for SQLite during setup. The builder runs `./build-server NAME ARCH` offline, then `./release BINARY --channel CHANNEL`. Its release channel accepts only the bytes of a binary. The companion chooses the account, repository and app when it starts the session. Changing accounts or ending the session revokes its grant.
+Build for the CPU reported by the agent. The test Chariot reported x86-64. Install the matching Rust musl target. The historical companion trial fetched locked dependencies and matching musl headers during setup. Its builder ran `./build-server NAME ARCH` offline, followed by `./release BINARY --channel CHANNEL`. The operator tooling here uses the shared-host protocol.
 
 The router starts each candidate on a separate socket and requires a successful health check. It atomically saves the active and previous digests. In-flight requests finish on the release they started with. Repeating a deploy of the same bytes returns the same digest and route. A trusted operator can switch back with the following command, substituting the test agent, app ID and repository.
 

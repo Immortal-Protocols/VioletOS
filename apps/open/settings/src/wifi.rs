@@ -741,7 +741,7 @@ mod tests {
     use super::*;
 
     fn net(security: Security) -> Network {
-        Network { id: 7, channel: 6, security, ssid: b"Home".to_vec() }
+        Network { id: 7, channel: 6, rssi: None, security, ssid: b"Home".to_vec() }
     }
 
     #[test]
@@ -819,7 +819,7 @@ mod preview {
     use crate::wifi_ui as ui;
 
     fn net(id: u32, name: &str, channel: u32, security: Security) -> Network {
-        Network { id, channel, security, ssid: name.as_bytes().to_vec() }
+        Network { id, channel, rssi: None, security, ssid: name.as_bytes().to_vec() }
     }
 
     #[test]

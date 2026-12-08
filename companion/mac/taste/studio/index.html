@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Taste · studio (white tiles, black keys)</title>
+<!-- Open-licence swaps, used only where SF Pro / SF Pro Rounded are missing. -->
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400&family=Nunito:wght@300&display=swap">
+<style>
+  :root { --canvas: #e9e9ec; --canvas-ink: #6e6e73; }
+  /* Measured from 2× phone captures (1 pt = 2 px: the home indicator is 266 px = 134 pt). */
+  :root {
+    --taste-ground: #ffffff;
+    --taste-tile: #f0f0f0;            /* black 5.9% on white */
+    --taste-tile-hover: #e8e8e8;      /* black 9% */
+    --taste-tile-selected: #e0e0e0;   /* black 12% */
+    --taste-ink: #000000;
+    --taste-ink-soft: rgb(0 0 0 / .56);
+    --taste-ink-faint: rgb(0 0 0 / .44);
+    --taste-key: #000000; --taste-on-key: #ffffff;
+    --taste-d-ground: #0b0b0b; --taste-d-tile: #1c1c1c; --taste-d-tile-hover: #262626; --taste-d-tile-selected: #2d2d2d;
+    --taste-d-ink: #ebebeb; --taste-d-ink-soft: rgb(235 235 235 / .60); --taste-d-ink-faint: rgb(235 235 235 / .42);
+    --taste-d-key: #ffffff; --taste-d-on-key: #000000;
+    --taste-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif;
+    --taste-round: "SF Pro Rounded", "Nunito", ui-rounded, system-ui, sans-serif;
+    --taste-row-radius: 23px; --taste-button-radius: 19px; --taste-gap: 1px;
+    --taste-ease: cubic-bezier(.16, 1, .3, 1);
+  }
+</style>
+<script src="canvas.js"></script>
+</head>
+<body>
+<!--
+TASTE · studio
+Source:   five captures: a round-key keyboard render (source-keyboard.webp) and four 2× phone screens (source-home, -rows,
+          -buttons, -invite .png) · 8 December 2026. Assumed 2×: the home indicator is 266 px = 134 pt.
+Feels:    a white page of soft grey tiles and one black; one size of plain type, thin rounded letters for the few big words
+Rules:    - Ground #ffffff; every surface is a #f0f0f0 tile (black 5.9%); tiles sit 1pt apart; no lines, no shadows anywhere
+          - One ink, black 100%; SF Pro 400 at 14/20 for everything read, buttons too; soft 56%, faint 44% only for secondary text
+          - Rows 86pt tall, radius 23, text inset 32pt; buttons full width, 63pt tall, radius 19, 14pt label centred
+          - The only dark object is the round key: black disc, white label at 0.38 of its diameter, keys 9% of D apart
+          - Big words in SF Pro Rounded Light 50–64pt, centred; people are 136pt circles overlapping 21%, 1pt white ring
+          - Depth is a tone step (tile → #e8e8e8) or a 1pt ground-colour gap, never a shadow; hover 250ms cubic-bezier(.16,1,.3,1)
+Swaps:    SF Pro Text → Inter 400; SF Pro Rounded Light → Nunito 300; the keyboard's labels (Roboto-like) → SF Pro 400.
+          Pieces are at 1 pt = 1 CSS px except the Signature keyboard, drawn at a 56 px key pitch (source 107 px).
+Avoid:    hairlines, drop shadows, grey ink hexes, bold weights, more than one text size in a list, colour of any kind
+Note:     source-* files are the reference: not committed (.gitignore), remove them before sharing.
+-->
+
+<template id="source" data-name="Source · five captures" data-w="720">
+  <style>
+    :host { display: block; background: #f4f4f2; color: #1d1d1f; font: 12px/16px var(--taste-sans); }
+    .grid { display: grid; grid-template-columns: 1.6fr 1fr 1fr; gap: 16px 12px; padding: 24px; }
+    figure { margin: 0; }
+    img { display: block; width: 100%; height: 170px; object-fit: contain; background: #fff; border-radius: 4px; }
+    .wide { grid-column: 1 / -1; } .wide img { height: 200px; }
+    figcaption { margin-top: 8px; color: rgb(0 0 0 / .55); }
+    b { font-weight: 500; color: #1d1d1f; }
+  </style>
+  <div class="grid">
+    <figure class="wide"><img src="source-keyboard.webp" alt="A keyboard of black round keys with white labels on white"><figcaption><b>50 · keyboard</b> · 1940×1020 · key pitch 107 px, disc 98 px</figcaption></figure>
+    <figure><img src="source-home.png" alt="A white phone home screen with grey stacked rows"><figcaption><b>51 · home</b> · 1234×1642 · 2×</figcaption></figure>
+    <figure><img src="source-rows.png" alt="Close-up of grey rows with two lines of text and an outline icon"><figcaption><b>52 · rows</b> · 898×786 · 2×</figcaption></figure>
+    <figure><img src="source-buttons.png" alt="Two full-width grey buttons"><figcaption><b>53 · buttons</b> · 780×300 · 2×</figcaption></figure>
+    <figure><img src="source-invite.png" alt="An invite screen with overlapping circles, a checklist and two buttons"><figcaption><b>54 · invite</b> · 808×1544 · 2×</figcaption></figure>
+  </div>
+</template>
+
+<template id="palette" data-name="Palette · white, one grey, black; and the dark turn" data-w="640">
+  <style>
+    :host { display: block; background: #f4f4f2; color: #1d1d1f; font: 12px/16px var(--taste-sans); }
+    .wrap { padding: 24px; display: grid; gap: 18px; }
+    .strip { display: flex; height: 96px; border-radius: 8px; overflow: hidden; outline: 1px solid rgb(0 0 0 / .06); }
+    .keys { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px 14px; }
+    .keys i { display: block; width: 14px; height: 14px; border-radius: 4px; margin-bottom: 8px; outline: 1px solid rgb(0 0 0 / .1); }
+    .keys b { display: block; font-weight: 500; }
+    .role { color: rgb(0 0 0 / .55); }
+    h4 { margin: 4px 0 0; font: 500 12px/16px var(--taste-sans); color: rgb(0 0 0 / .55); }
+  </style>
+  <div class="wrap">
+    <div class="strip"><div style="flex:64.7;background:#fff"></div><div style="flex:25.1;background:#f0f0f0"></div><div style="flex:3;background:#e8e8e8"></div><div style="flex:7.2;background:#000"></div></div>
+    <div class="keys">
+      <div><i style="background:#fff"></i><b>#ffffff</b><span class="role">ground · 65% of a screen</span></div>
+      <div><i style="background:#f0f0f0"></i><b>#f0f0f0</b><span class="role">tile: rows, buttons, circles · 25%</span></div>
+      <div><i style="background:#e8e8e8"></i><b>#e8e8e8 · #e0e0e0</b><span class="role">tile hover · selected (derived)</span></div>
+      <div><i style="background:#000"></i><b>#000000</b><span class="role">ink and key · 7%; soft 56%, faint 44%</span></div>
+    </div>
+    <h4>Dark: the keyboard turned over. Ground is the key black, tiles one white step up, the key turns white.</h4>
+    <div class="strip" style="height:64px"><div style="flex:64.7;background:#0b0b0b"></div><div style="flex:25.1;background:#1c1c1c"></div><div style="flex:3;background:#262626"></div><div style="flex:7.2;background:#ebebeb"></div></div>
+    <div class="keys">
+      <div><i style="background:#0b0b0b"></i><b>#0b0b0b</b><span class="role">dark ground · the key fill</span></div>
+      <div><i style="background:#1c1c1c"></i><b>#1c1c1c</b><span class="role">dark tile · white 7%</span></div>
+      <div><i style="background:#262626"></i><b>#262626 · #2d2d2d</b><span class="role">dark hover · selected</span></div>
+      <div><i style="background:#ebebeb"></i><b>#ebebeb · #ffffff</b><span class="role">dark ink (white 92%) · dark key</span></div>
+    </div>
+    <div class="role">Light: ink 21.0 / soft 4.95 / faint 3.23 on ground; 18.4 / 4.75 / 3.19 on tile; 15.9 / 4.55 / 3.12 on selected.
+      Dark: ink 16.5 / soft 6.24 / faint 3.59 on ground; 14.3 / 5.91 / 3.59 on tile; 11.6 / 5.20 / 3.35 on selected.</div>
+  </div>
+</template>
+
+<template id="fonts" data-name="Fonts · SF Pro Text for reading, SF Pro Rounded Light for the big words" data-w="600">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font-family: var(--taste-sans); }
+    .card { padding: 28px; display: grid; grid-template-columns: auto 1fr; gap: 8px 28px; align-items: end; }
+    .aa { font: 300 108px/.8 var(--taste-round); }
+    .aa.sf { font: 400 108px/.8 var(--taste-sans); letter-spacing: -0.02em; }
+    .set { font-size: 14px; line-height: 20px; color: var(--taste-ink-soft); word-break: break-all; }
+    .set.r { font-family: var(--taste-round); font-weight: 300; }
+    .w { grid-column: 1 / -1; margin: 12px 0 18px; }
+    .w div { display: flex; justify-content: space-between; align-items: baseline; padding: 10px 14px; margin-bottom: 1px; background: var(--taste-tile); border-radius: 12px; }
+    .w span { font: 400 12px var(--taste-sans); color: var(--taste-ink-soft); }
+  </style>
+  <div class="card">
+    <div class="aa">Aa</div>
+    <div class="set r">ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 0123456789</div>
+    <div class="w"><div style="font: 300 26px var(--taste-round)">V P <span>SF Pro Rounded Light 300 · initials, the one big word · swap Nunito 300</span></div></div>
+    <div class="aa sf">Aa</div>
+    <div class="set">ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 0123456789</div>
+    <div class="w"><div style="font-size:14px">Pixel trial on slot B <span>SF Pro Text 400 · everything read · swap Inter 400</span></div></div>
+  </div>
+</template>
+
+<template id="type-scale" data-name="Type scale · one size for reading, thin rounded for display" data-w="720">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font-family: var(--taste-sans); }
+    .row { display: grid; grid-template-columns: 1fr 250px; align-items: baseline; gap: 24px; padding: 14px 28px; }
+    .row:first-child { padding-top: 28px; } .row:last-child { padding-bottom: 28px; }
+    .label { font-size: 12px; line-height: 16px; color: var(--taste-ink-soft); font-variant-numeric: tabular-nums; }
+  </style>
+  <div class="row"><span style="font: 300 64px/72px var(--taste-round)">V</span><span class="label">monogram · Rounded 300 · 64/72 · 0 (cap 46pt)</span></div>
+  <div class="row"><span style="font: 300 50px/56px var(--taste-round)">P</span><span class="label">initial in a circle · Rounded 300 · 50/56 · 0</span></div>
+  <div class="row"><span style="font: 400 14px/20px var(--taste-sans)">Pair</span><span class="label">button · SF Pro 400 · 14/20 · 0, centred</span></div>
+  <div class="row"><span style="font: 400 14px/20px var(--taste-sans)">Pair Violet with this phone.</span><span class="label">title · SF Pro 400 · 14/20 · 0, centred</span></div>
+  <div class="row"><span style="font: 400 14px/20px var(--taste-sans)">Moto G Play<br>Trial · Slot B</span><span class="label">row, two lines · 400 · 14/20 · 0</span></div>
+  <div class="row"><span style="font: 400 14px/32px var(--taste-sans)">Can read the boot log</span><span class="label">checklist · 400 · 14 on a 32pt pitch</span></div>
+  <div class="row"><span style="font: 400 12px/16px var(--taste-sans); color: var(--taste-ink-soft)">Paired 4 minutes ago</span><span class="label">caption (derived) · soft 56% · 400 · 12/16</span></div>
+</template>
+
+<template id="signature" data-name="Signature · black round keys on white" data-w="960">
+  <style>
+    :host { display: block; background: #fbfbfb; font-family: var(--taste-sans); --p: 56px; --d: calc(var(--p) * .915); }
+    .stage { position: relative; height: calc(var(--p) * 6 + 80px); }
+    .kb { position: absolute; left: 44px; top: 40px; width: calc(var(--p) * 15.5); height: calc(var(--p) * 6); filter: drop-shadow(0 0 20px rgb(0 0 0 / .26)); }
+    .k { position: absolute; width: var(--d); height: var(--d); border-radius: 999px; background: #0e0e0e; color: #ececec; display: grid; place-items: center;
+         font: 400 calc(var(--d) * .38)/1 var(--taste-sans); transition: background-color 250ms var(--taste-ease), transform 160ms cubic-bezier(.22,1,.36,1); }
+    .k.w { font-size: calc(var(--d) * .29); }
+    .k:hover { background: #262626; } .k:active { transform: scale(.96); }
+    .bar { position: absolute; left: 0; top: 0; width: calc(var(--p) * 14.85); height: var(--d); border-radius: 999px; background: #0e0e0e; display: flex; align-items: center; gap: 6px; padding: 0 14px; box-sizing: border-box; }
+    .bar i { height: 60%; border-radius: 999px; background: #262626; flex: 1; }
+    .bar i.s { flex: 0 0 52px; } .bar i.l { flex: 4; }
+    @media (prefers-reduced-motion: reduce) { .k { transition: none; } }
+  </style>
+  <div class="stage"><div class="kb" role="img" aria-label="A keyboard of black round keys with white labels">
+    <div class="bar"><i class="s"></i><i></i><i></i><i class="l"></i><i></i><i></i><i></i></div>
+  </div></div>
+</template>
+<script>
+  taste.setup('signature', (root) => {
+    const kb = root.querySelector('.kb'), P = 56
+    const key = (col, row, label, size = 1, word = false, extra = '') => {
+      const el = document.createElement('div'); el.className = 'k' + (word ? ' w' : ''); el.textContent = label
+      el.style.left = `${col * P}px`; el.style.top = `${row * P}px`
+      if (size !== 1) { el.style.width = el.style.height = `calc(var(--d) * ${size})` }
+      if (extra) el.style.cssText += extra
+      kb.appendChild(el)
+    }
+    ;['~','1','2','3','4','5','6','7','8','9','0','+','"'].forEach((l, i) => key(i, 1, l))
+    key(13.75, 0.97, 'delete', 1.2, true)
+    key(1, 2, 'tab', 1, true); ['Q','W','E','R','T','Y','U','I','O','P','{','}'].forEach((l, i) => key(i + 2, 2, l))
+    key(0, 3, 'caps', 1.12, true); ['A','S','D','F','G','H','J','K','L',':',';'].forEach((l, i) => key(i + 2, 3, l))
+    key(13.15, 2.95, 'return', 2.1, true)
+    key(0.9, 3.75, 'shift', 1.3, true); ['Z','X','C','V','B','N','M','<','>'].forEach((l, i) => key(i + 3, 4, l)); key(12, 4, 'shift', 1, true)
+    key(0, 5, 'fn', 1, true); key(1, 5, 'ctrl', 1, true); key(2, 5, 'cmd', 1, true)
+    key(3, 5, '', 1, false, `width: calc(${P * 9}px - ${P * .085}px); border-radius: 999px;`)
+    key(12, 5, '◀', 1, true); key(13, 5, '▲▼', 1, true); key(14, 5, '▶', 1, true)
+  })
+</script>
+
+<template id="rows" data-name="Row · rest, hover and selected" data-w="420">
+  <style>
+    :host { display: block; background: var(--taste-ground); padding: 20px 16px; font-family: var(--taste-sans); }
+    .list { display: grid; gap: var(--taste-gap); }
+    button { all: unset; box-sizing: border-box; display: flex; align-items: center; justify-content: space-between; height: 86px; padding: 0 30px 0 32px; border-radius: var(--taste-row-radius);
+             background: var(--taste-tile); color: var(--taste-ink); font: 400 14px/20px var(--taste-sans); cursor: default; transition: background-color 250ms var(--taste-ease); }
+    button:hover, button.hover { background: var(--taste-tile-hover); }
+    button.sel { background: var(--taste-tile-selected); }
+    button:focus-visible { outline: 2px solid var(--taste-ink); outline-offset: 2px; }
+    svg { width: 34px; height: 34px; fill: none; stroke: var(--taste-ink); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+    @media (prefers-reduced-motion: reduce) { button { transition: none; } }
+  </style>
+  <div class="list">
+    <button type="button"><span>Moto G Play<br>Trial · Slot B</span><svg viewBox="0 0 34 34"><rect x="11" y="3" width="12" height="28" rx="2.5"/><path d="M15.5 6h3"/></svg></button>
+    <button type="button" class="hover"><span>This Mac<br>Builder · Signing</span><svg viewBox="0 0 34 34"><rect x="5" y="8" width="24" height="15" rx="1.5"/><path d="M2 26.5h30"/></svg></button>
+    <button type="button" class="sel"><span>Moto G Pure<br>Recovery</span><svg viewBox="0 0 34 34"><rect x="9" y="4" width="16" height="26" rx="2.5"/><path d="M15 27h4"/></svg></button>
+  </div>
+</template>
+
+<template id="buttons" data-name="Button · full-width tiles, every state" data-w="420">
+  <style>
+    :host { display: block; background: var(--taste-ground); padding: 20px 16px; font-family: var(--taste-sans); }
+    .stack { display: grid; gap: var(--taste-gap); }
+    .states { display: grid; grid-template-columns: repeat(2, 1fr); gap: var(--taste-gap); margin-top: 16px; }
+    button { all: unset; box-sizing: border-box; height: 63px; border-radius: var(--taste-button-radius); background: var(--taste-tile); color: var(--taste-ink);
+             font: 400 14px/20px var(--taste-sans); text-align: center; cursor: pointer; transition: background-color 250ms var(--taste-ease), transform 160ms cubic-bezier(.22,1,.36,1); }
+    button:hover, button.hover { background: var(--taste-tile-hover); }
+    button:active, button.press { background: var(--taste-tile-selected); transform: scale(.985); }
+    button:focus-visible, button.focus { outline: 2px solid var(--taste-ink); outline-offset: 2px; }
+    button:disabled { color: var(--taste-ink-faint); cursor: default; }
+    @media (prefers-reduced-motion: reduce) { button { transition: none; } }
+  </style>
+  <div class="stack"><button type="button">Pair</button><button type="button">Not now</button></div>
+  <div class="states"><button type="button" class="hover">Hover</button><button type="button" class="press">Press</button><button type="button" class="focus">Focus</button><button type="button" disabled>Disabled</button></div>
+</template>
+
+<template id="key" data-name="Key · the one dark thing, light and dark" data-w="540">
+  <style>
+    :host { display: grid; grid-template-columns: 1fr 1fr; font-family: var(--taste-sans); background: var(--taste-ground); }
+    .side { display: flex; gap: 10px; align-items: center; justify-content: center; padding: 28px 16px; }
+    .light { background: var(--taste-ground); } .dark { background: var(--taste-d-ground); }
+    button { all: unset; width: 44px; height: 44px; border-radius: 999px; display: grid; place-items: center; font: 400 17px/1 var(--taste-sans); cursor: pointer;
+             transition: opacity 250ms var(--taste-ease), transform 160ms cubic-bezier(.22,1,.36,1); }
+    .light button { background: var(--taste-key); color: var(--taste-on-key); } .dark button { background: var(--taste-d-key); color: var(--taste-d-on-key); }
+    button:hover, button.hover { opacity: .82; } button:active, button.press { transform: scale(.94); }
+    button:focus-visible, button.focus { outline: 2px solid currentColor; outline-offset: 3px; }
+    .light button:focus-visible, .light button.focus { outline-color: var(--taste-key); } .dark button:focus-visible, .dark button.focus { outline-color: var(--taste-d-key); }
+    svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+    @media (prefers-reduced-motion: reduce) { button { transition: none; } }
+  </style>
+  <div class="side light">
+    <button type="button" aria-label="Send"><svg viewBox="0 0 16 16"><path d="M8 13V3M4 7l4-4 4 4"/></svg></button>
+    <button type="button" class="hover">A</button><button type="button" class="press">A</button><button type="button" class="focus">A</button>
+  </div>
+  <div class="side dark">
+    <button type="button" aria-label="Send"><svg viewBox="0 0 16 16"><path d="M8 13V3M4 7l4-4 4 4"/></svg></button>
+    <button type="button" class="hover">A</button><button type="button" class="press">A</button><button type="button" class="focus">A</button>
+  </div>
+</template>
+
+<template id="depth" data-name="Corners and depth · tone and gaps instead of shadow" data-w="560">
+  <style>
+    :host { display: block; background: var(--taste-ground); padding: 24px; font-family: var(--taste-sans); color: var(--taste-ink); }
+    .grid { display: grid; grid-template-columns: 1.3fr 1fr 1fr; gap: 20px; align-items: center; }
+    .row { height: 86px; border-radius: 23px; background: var(--taste-tile); }
+    .stack { display: grid; gap: 1px; } .stack div { height: 40px; border-radius: 19px; background: var(--taste-tile); } .stack div:last-child { background: var(--taste-tile-hover); }
+    .pair { position: relative; height: 96px; }
+    .pair i { position: absolute; top: 8px; width: 80px; height: 80px; border-radius: 50%; background: var(--taste-tile); display: grid; place-items: center; font: 300 30px/1 var(--taste-round); font-style: normal; }
+    .pair i + i { left: 63px; box-shadow: 0 0 0 1px var(--taste-ground); }
+    .cap { grid-column: 1 / -1; display: flex; gap: 20px; }
+    .cap div { height: 40px; flex: 1; border-radius: 999px; background: var(--taste-tile); }
+    .cap div:last-child { flex: 0 0 40px; background: var(--taste-key); }
+  </style>
+  <div class="grid">
+    <div class="row"></div>
+    <div class="stack"><div></div><div></div></div>
+    <div class="pair"><i>V</i><i>P</i></div>
+    <div class="cap"><div></div><div></div></div>
+  </div>
+</template>
+
+<template id="layout" data-name="Layout · a pairing screen, tiles and air" data-w="400">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font-family: var(--taste-sans); }
+    .screen { padding: 44px 8px 20px; display: flex; flex-direction: column; min-height: 720px; box-sizing: border-box; }
+    h2 { margin: 0; text-align: center; font: 400 14px/20px var(--taste-sans); }
+    .pair { position: relative; height: 136px; width: 245px; margin: 112px auto 0; }
+    .pair i { position: absolute; top: 0; width: 136px; height: 136px; border-radius: 50%; background: var(--taste-tile); display: grid; place-items: center; font: 300 50px/1 var(--taste-round); font-style: normal; }
+    .pair i + i { left: 109px; box-shadow: 0 0 0 1px var(--taste-ground); }
+    ul { list-style: none; margin: auto 0 0; padding: 0 17px; }
+    li { display: flex; justify-content: space-between; align-items: center; font: 400 14px/32px var(--taste-sans); }
+    li svg { width: 14px; height: 14px; fill: none; stroke: var(--taste-ink); stroke-width: 1.3; stroke-linecap: round; stroke-linejoin: round; }
+    .buttons { display: grid; gap: 1px; margin-top: 28px; }
+    button { all: unset; height: 63px; border-radius: 19px; background: var(--taste-tile); text-align: center; font: 400 14px/20px var(--taste-sans); cursor: pointer; transition: background-color 250ms var(--taste-ease); }
+    button:hover { background: var(--taste-tile-hover); }
+    button:focus-visible { outline: 2px solid var(--taste-ink); outline-offset: 2px; }
+    @media (prefers-reduced-motion: reduce) { button { transition: none; } }
+  </style>
+  <div class="screen">
+    <h2>Pair Violet with this phone.</h2>
+    <div class="pair"><i>V</i><i>P</i></div>
+    <ul>
+      <li>Can read the boot log<svg viewBox="0 0 14 14"><path d="M2 7.5 5.5 11 12 2.5"/></svg></li>
+      <li>Can flash a trial image<svg viewBox="0 0 14 14"><path d="M2 7.5 5.5 11 12 2.5"/></svg></li>
+      <li>Can take a screenshot<svg viewBox="0 0 14 14"><path d="M2 7.5 5.5 11 12 2.5"/></svg></li>
+      <li>Can run the missions<svg viewBox="0 0 14 14"><path d="M2 7.5 5.5 11 12 2.5"/></svg></li>
+    </ul>
+    <div class="buttons"><button type="button">Pair</button><button type="button">Not now</button></div>
+  </div>
+</template>
+
+<template id="application" data-name="Application · the Mac chat window, light and dark" data-w="640">
+  <style>
+    :host { display: block; background: #f4f4f2; font-family: var(--taste-sans); padding: 20px; box-sizing: border-box; }
+    .win { --g: var(--taste-ground); --t: var(--taste-tile); --th: var(--taste-tile-hover); --ts: var(--taste-tile-selected); --i: var(--taste-ink); --so: var(--taste-ink-soft); --fa: var(--taste-ink-faint); --k: var(--taste-key); --ok: var(--taste-on-key);
+           height: 250px; border-radius: 12px; overflow: hidden; background: var(--g); color: var(--i); display: grid; grid-template-columns: 160px 1fr; outline: 1px solid rgb(0 0 0 / .06); }
+    .win + .win { margin-top: 16px; }
+    .win.dark { --g: var(--taste-d-ground); --t: var(--taste-d-tile); --th: var(--taste-d-tile-hover); --ts: var(--taste-d-tile-selected); --i: var(--taste-d-ink); --so: var(--taste-d-ink-soft); --fa: var(--taste-d-ink-faint); --k: var(--taste-d-key); --ok: var(--taste-d-on-key); outline: 0; }
+    .side { padding: 12px 8px; display: flex; flex-direction: column; gap: 1px; }
+    .lights { display: flex; gap: 6px; padding: 2px 6px 14px; } .lights i { width: 9px; height: 9px; border-radius: 50%; background: var(--t); }
+    .row { padding: 7px 12px; border-radius: 12px; background: var(--t); font-size: 12px; line-height: 16px; }
+    .row small { display: block; font-size: 12px; color: var(--so); }
+    .row.sel { background: var(--ts); }
+    .main { display: flex; flex-direction: column; padding: 18px 18px 14px 10px; min-width: 0; }
+    .me { align-self: flex-end; background: var(--t); border-radius: 16px; padding: 8px 14px; font-size: 13px; line-height: 18px; }
+    .reply { margin-top: 14px; font-size: 13px; line-height: 19px; max-width: 360px; }
+    .meta { margin-top: 4px; font-size: 11.5px; color: var(--fa); }
+    .composer { margin-top: auto; display: flex; align-items: center; gap: 10px; background: var(--t); border-radius: 999px; padding: 6px 6px 6px 16px; }
+    .composer span { flex: 1; font-size: 13px; color: var(--fa); }
+    .send { width: 30px; height: 30px; border-radius: 50%; background: var(--k); display: grid; place-items: center; }
+    .send svg { width: 13px; height: 13px; fill: none; stroke: var(--ok); stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+  </style>
+  <div class="win" role="img" aria-label="Chat window, light">
+    <div class="side"><div class="lights"><i></i><i></i><i></i></div>
+      <div class="row sel">Moto G Play<small>Trial · Slot B</small></div><div class="row">Boot log<small>4 min ago</small></div><div class="row">Missions<small>3 open</small></div></div>
+    <div class="main"><div class="me">Is the trial image on B?</div><div class="reply">Yes. It boots once from slot B; if the phone comes up, mark it good and it stays.</div><div class="meta">2 files · 14 s</div>
+      <div class="composer"><span>Ask anything</span><div class="send"><svg viewBox="0 0 13 13"><path d="M6.5 11V2M3 5.5 6.5 2 10 5.5"/></svg></div></div></div>
+  </div>
+  <div class="win dark" role="img" aria-label="Chat window, dark">
+    <div class="side"><div class="lights"><i></i><i></i><i></i></div>
+      <div class="row sel">Moto G Play<small>Trial · Slot B</small></div><div class="row">Boot log<small>4 min ago</small></div><div class="row">Missions<small>3 open</small></div></div>
+    <div class="main"><div class="me">And the touch driver?</div><div class="reply">In this build. Latency is down to 38 ms on the Pure; two tests still to write.</div><div class="meta">1 file · 9 s</div>
+      <div class="composer"><span>Ask anything</span><div class="send"><svg viewBox="0 0 13 13"><path d="M6.5 11V2M3 5.5 6.5 2 10 5.5"/></svg></div></div></div>
+  </div>
+</template>
+</body>
+</html>

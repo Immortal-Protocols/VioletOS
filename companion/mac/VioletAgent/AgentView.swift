@@ -1,0 +1,1424 @@
+// The conversation with your agent. Home is the ring and a greeting with the composer in the middle; the first
+// message sends the composer gliding to the bottom as the conversation opens. Everything the agent says sits on the
+// composer's text edge, and your messages end on its right edge. The agent's ring stays: it stands at the right of
+// its latest reply, thinks and speaks there, and glides down to the next one. In voice chat it rises above the
+// composer as the face of the conversation. Every move is a spring from where things are.
+import AppKit
+import AVFoundation
+import SwiftUI
+
+struct AgentScreen: View {
+    let state: ConversationState
+    let actions: ConversationActions
+    @Binding var draft: String
+    var newChat: (() -> Void)? = nil
+    /// take a mission on: a chat starts with it
+    var takeOn: (Mission) -> Void = { _ in }
+
+    @Namespace private var space
+    @FocusState private var focused: Bool
+    @State private var revealed: String?
+    @StateObject private var dictation = Dictation()
+    @StateObject private var voice = VoiceChat()
+    /// the agent's one ring: thinking, speaking and resting are the same ring
+    @State private var presence = RingEngine()
+    @State private var dictationBase = ""
+    @State private var files: [URL] = []
+    @Environment(\.ringPlace) private var ringPlace
+    /// whether the end of the conversation is in view; when it is not, a key brings it back
+    @State private var atEnd = true
+
+    private var home: Bool { state.items.isEmpty && state.streaming == nil && state.live == nil }
+
+    var body: some View {
+        GeometryReader { geo in
+            ZStack {
+                if home {
+                    homeView(height: geo.size.height).transition(.opacity)
+                } else {
+                    threadView.transition(.opacity)
+                }
+            }
+            .animation(Violet.glide, value: home)
+        }
+        .background(Violet.ground)
+        .onAppear {
+            focused = true
+            voice.send = { actions.send($0) }
+            if PreviewScreen.requested != nil {
+                let args = CommandLine.arguments
+                if args.contains("--voice") { voice.pretend() }
+                if let i = args.firstIndex(of: "--voice-say"), i + 1 < args.count { voice.rehearse(args[i + 1]) }
+            }
+        }
+        .onChange(of: dictation.text) { _, said in
+            guard dictation.listening || !said.isEmpty else { return }
+            draft = dictationBase.isEmpty ? said : dictationBase + " " + said
+        }
+        // in voice chat, the agent's reply is spoken (its words, not its id)
+        .onChange(of: lastReply?.id) { _, _ in
+            if let reply = lastReply, voice.phase == .thinking { voice.reply(reply.text) }
+        }
+    }
+
+    private var lastReply: (id: String, text: String)? {
+        for item in state.items.reversed() {
+            if case .message(let user, let text, _, _) = item.kind, !user { return (item.id, text) }
+        }
+        return nil
+    }
+
+    // MARK: home
+
+    private func homeView(height: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            Spacer().frame(height: max(60, height * 0.15))
+            VStack(spacing: 6) {
+                AgentRing(mode: voice.on ? ringMode : (dictation.listening || !state.heard.isEmpty || !draft.isEmpty ? .listen : .idle),
+                          pulse: draft.count + state.heard.count + voice.spoken,
+                          level: voice.on && voice.phase == .listening ? voice.ears.level : (dictation.listening ? dictation.level : nil),
+                          engine: presence)
+                    .frame(width: 176, height: 176)
+                // the greeting at the largest size that fits on one line
+                ViewThatFits(in: .horizontal) {
+                    ForEach([42.0, 34, 28, 23], id: \.self) { size in
+                        Text("What should we make?").font(Violet.display(size)).tracking(-size * 0.01)
+                            .foregroundStyle(Violet.ink).fixedSize()
+                    }
+                }
+            }
+            .padding(.bottom, 26)
+            composer
+            // missions to take on: all three where they fit, fewer where they do not, never cut short
+            ViewThatFits(in: .horizontal) {
+                missions(3)
+                missions(2)
+                missions(1)
+            }
+            .padding(.top, 16)
+            if !state.canCompose {
+                Text(state.composeHint).font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft).padding(.top, 18)
+            }
+            if let fix = actions.fix {
+                Button(fix.label, action: fix.run).buttonStyle(Pill(kind: .dark, height: 34)).padding(.top, 10)
+            }
+            if let trouble = voice.problem ?? dictation.problem {
+                Text(trouble).font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft).padding(.top, 12).transition(.resolve)
+            }
+            Spacer()
+        }
+        .padding(.horizontal, 60)
+        .frame(maxWidth: Violet.column + 120)
+        .frame(maxWidth: .infinity)
+    }
+
+    /// the open app missions, the richest first: one click and a chat starts with it
+    private func missions(_ n: Int) -> some View {
+        HStack(spacing: 6) {
+            ForEach(Array(Mission.all.filter { $0.kind == .apps && !$0.done }.sorted { $0.points > $1.points }.prefix(n))) { m in
+                Button { takeOn(m) } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "flag").font(.system(size: 12))
+                        Text(m.name)
+                        Text("\(m.points) pt").foregroundStyle(Violet.inkFaint).monospacedDigit()
+                    }
+                    .font(Violet.text(14))
+                    .padding(.horizontal, 3)
+                }
+                .buttonStyle(Pill(height: 36))
+                .fixedSize()
+                .help("Take on this mission: \(m.text)")
+                .disabled(!state.canCompose)
+            }
+        }
+    }
+
+    // MARK: thread
+
+    private var speaking: Bool { state.live != nil || state.streaming != nil }
+
+    /// where the ring stands: over the composer in voice chat, with the agent at work, else with its latest reply
+    private var ringAt: String? {
+        if voice.on { return "voice" }
+        if speaking { return "presence" }
+        for item in state.items.reversed() {
+            if case .message(let user, _, _, _) = item.kind, !user { return item.id }
+        }
+        return nil
+    }
+
+    private var ringMode: RingEngine.Mode {
+        if state.streaming != nil { return .speak }
+        if state.live != nil { return .think }
+        // while an app is being built the ring keeps working, its comet going round
+        if building { return .think }
+        switch voice.phase {
+        case .listening: return .listen
+        case .thinking: return .think
+        case .speaking: return .speak
+        case .off: return .idle
+        }
+    }
+
+    private var threadView: some View {
+        VStack(spacing: 0) {
+            // a mission's card stays at the top, under the bar, while the conversation scrolls under it
+            if let mission = state.mission {
+                MissionBanner(mission: mission, builds: state.items.compactMap {
+                    if case .build(let b) = $0.kind { return b } else { return nil }
+                })
+                .padding(.top, 58)
+                .padding(.bottom, 4)
+                .frame(maxWidth: Violet.column)
+                .padding(.horizontal, 60)
+                .frame(maxWidth: .infinity)
+                .zIndex(1)
+                // under the card the conversation dissolves: a progressive blur that fades out downwards
+                .overlay(alignment: .bottom) {
+                    // the ground itself, fading out: no material, so nothing lighter than the page shows (studio: no glass)
+                    LinearGradient(stops: [.init(color: Violet.ground, location: 0), .init(color: Violet.ground.opacity(0), location: 1)],
+                                   startPoint: .top, endPoint: .bottom)
+                    .frame(height: 28)
+                    .offset(y: 28)
+                    .allowsHitTesting(false)
+                }
+            }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 22) {
+                        ForEach(Array(state.items.enumerated()), id: \.element.id) { i, item in
+                            row(item, firstOfTurn: i == 0 || !Self.isAgentMessage(state.items[i - 1]))
+                                // each item moves as one when the ones above it grow (its words never travel apart)
+                                .geometryGroup()
+                                .id(item.id)
+                        }
+                        if speaking {
+                            turn(anchor: ringAt == "presence", named: !Self.isAgentMessage(state.items.last)) {
+                                PresenceRow(live: state.live, streaming: state.streaming, thinkingAbove: ringPlace == .named)
+                            }
+                            .transition(.asymmetric(insertion: .resolve, removal: .identity))
+                        }
+                        if !state.heard.isEmpty && !state.discreet {
+                            HeardRow(text: state.heard).transition(.resolve)
+                        }
+                        // in voice chat, what you are saying stands in the chat as you say it, and lifts into your
+                        // message when you pause
+                        if voice.phase == .listening && !saying.isEmpty {
+                            SayingRow(text: saying).transition(.resolve)
+                        }
+                        Color.clear.frame(height: 4).id("end")
+                    }
+                    .animation(Violet.lift, value: state.items.count)
+                    .animation(Violet.spring, value: state.live)
+                    .padding(.top, state.mission == nil ? 60 : 22)
+                    .padding(.bottom, 24)
+                    .frame(maxWidth: Violet.column)
+                    // room for the ring, which stands out to the left of the words, so it never meets the edge
+                    .padding(.horizontal, 60)
+                    .frame(maxWidth: .infinity)
+                }
+                .scrollIndicators(.never)
+                // new words keep the end in view without a jump
+                .defaultScrollAnchor(.bottom, for: .sizeChanges)
+                .modifier(SoftEdges())
+                .onScrollGeometryChange(for: Bool.self) { g in
+                    g.contentOffset.y + g.containerSize.height >= g.contentSize.height - 60
+                } action: { _, end in
+                    withAnimation(Violet.spring) { atEnd = end }
+                }
+                // the chapters of the chat: a line for each thing you asked; hover to read them, click to go there
+                .overlay(alignment: .trailing) {
+                    ChapterRail(chapters: chapters) { id in
+                        withAnimation(Violet.glide) { proxy.scrollTo(id, anchor: .top) }
+                    }
+                    .padding(.trailing, 14)
+                }
+                .overlay(alignment: .bottom) {
+                    if !atEnd {
+                        Button {
+                            withAnimation(Violet.glide) { proxy.scrollTo("end", anchor: .bottom) }
+                        } label: { Image(systemName: "arrow.down") }
+                            .buttonStyle(RoundKey(dark: false, size: 32))
+                            .background(Violet.round.fill(Violet.raised))
+                            .shadow(color: .black.opacity(Look.current == .liquid ? 0.08 : 0), radius: 6, y: 2)
+                            .padding(.bottom, 10)
+                            .help("Jump to the latest")
+                            .transition(.scale(scale: 0.7).combined(with: .opacity))
+                    }
+                }
+                .onChange(of: state.items.count) { _, _ in withAnimation(Violet.spring) { proxy.scrollTo("end", anchor: .bottom) } }
+                .onChange(of: state.streaming) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
+                .onChange(of: saying) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
+                .onChange(of: state.live) { _, _ in withAnimation(Violet.spring) { proxy.scrollTo("end", anchor: .bottom) } }
+                .onAppear { proxy.scrollTo("end", anchor: .bottom) }
+            }
+            VStack(spacing: 10) {
+                // in voice chat the ring comes down from the reply and sits over the composer, the face of the talk
+                if voice.on {
+                    // it grows where it stands (Codex's orb: from 12% on a spring), it does not fly in
+                    AgentRing(mode: ringMode, pulse: (state.streaming?.count ?? 0) + voice.spoken,
+                              level: voice.phase == .listening ? voice.ears.level : nil, engine: presence)
+                        .frame(width: 112, height: 112)
+                        .frame(maxWidth: .infinity)
+                        .transition(.scale(scale: 0.12).combined(with: .opacity)
+                            .animation(.spring(response: 0.48, dampingFraction: 0.65)))
+                }
+                if state.readOnly {
+                    HStack(spacing: 10) {
+                        Text("An earlier chat. Your agent still remembers it.").font(Violet.text(13)).foregroundStyle(Violet.inkSoft)
+                        Spacer()
+                        if let newChat { Button("New chat", action: newChat).buttonStyle(Pill(kind: .dark)) }
+                    }
+                    .padding(.horizontal, textInset)
+                    .frame(height: 52)
+                } else {
+                    // what waits in line sits on top of the composer, joined to it
+                    VStack(spacing: 0) {
+                        if !state.queued.isEmpty {
+                            QueueTray(queued: state.queued, sendNow: actions.sendNow, remove: actions.removeQueued)
+                                .padding(.horizontal, 14)
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
+                        composer.zIndex(1)
+                    }
+                }
+                if let notice = state.notice ?? voice.problem ?? dictation.problem {
+                    Text(notice).font(Violet.text(12)).foregroundStyle(Violet.inkSoft).transition(.resolve)
+                }
+            }
+            .animation(Violet.lift, value: state.queued)
+            .animation(Violet.glide, value: voice.on)
+            .padding(.bottom, 18)
+            .frame(maxWidth: Violet.column)
+            .padding(.horizontal, 60)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    /// an app being built now
+    private var building: Bool {
+        state.items.contains { item in
+            if case .build(let b) = item.kind { return b.status == .running || b.status == .queued }
+            return false
+        }
+    }
+
+    /// your messages, the chapters of the chat, each with how its answer began
+    private var chapters: [ChapterRail.Chapter] {
+        var out: [ChapterRail.Chapter] = []
+        for (i, item) in state.items.enumerated() {
+            guard case .message(let user, let text, _, _) = item.kind, user else { continue }
+            let reply = state.items[(i + 1)...].lazy.compactMap { next -> String? in
+                if case .message(let u, let t, _, _) = next.kind, !u { return t }
+                return nil
+            }.first ?? ""
+            out.append(.init(id: item.id, ask: text, reply: reply))
+        }
+        return out
+    }
+
+    /// what you are saying in voice chat, before it is sent
+    private var saying: String { voice.on ? voice.ears.text.trimmingCharacters(in: .whitespaces) : "" }
+
+    private func ring(_ size: CGFloat) -> some View {
+        AgentRing(mode: ringMode, pulse: (state.streaming?.count ?? 0) + voice.spoken,
+                  level: voice.phase == .listening ? voice.ears.level : nil, engine: presence)
+            .frame(width: size, height: size)
+            // it appears where the newest reply is (one engine, so its motion carries on), never travelling there
+            .transition(.opacity.animation(.easeOut(duration: 0.2)))
+    }
+
+    static func isAgentMessage(_ item: ConversationItem?) -> Bool {
+        if case .message(let user, _, _, _)? = item?.kind { return !user }
+        return false
+    }
+
+    /// One of the agent's turns, with the ring where the chosen placement puts it (when it stands here).
+    @ViewBuilder
+    private func turn<C: View>(anchor: Bool, named: Bool, @ViewBuilder _ content: () -> C) -> some View {
+        switch ringPlace {
+        case .beside:
+            content().overlay(alignment: .topLeading) {
+                if anchor { ring(34).offset(x: textInset - 34 - 8, y: -6) }
+            }
+        case .above:
+            VStack(alignment: .leading, spacing: 4) {
+                if anchor { ring(32).padding(.leading, textInset - 7) }
+                content()
+            }
+        case .named:
+            VStack(alignment: .leading, spacing: 6) {
+                if named || anchor {
+                    HStack(spacing: 7) {
+                        ZStack {
+                            if anchor { ring(24) } else {
+                                Image(systemName: "circle.dotted").font(.system(size: 15, weight: .light)).foregroundStyle(Violet.inkFaint)
+                            }
+                        }
+                        .frame(width: 24, height: 24)
+                        // beside the ring, what it is doing while it thinks ("Thinking 4s"); no name: the ring is Violet
+                        if anchor, let live = state.live, state.streaming == nil {
+                            ThinkingLine(run: live).padding(.top, -2).transition(.opacity)
+                        }
+                    }
+                    .frame(height: 24)
+                    .padding(.leading, textInset - 5)
+                }
+                content()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func row(_ item: ConversationItem, firstOfTurn: Bool) -> some View {
+        switch item.kind {
+        case .message(let user, let text, let url, let label):
+            if state.discreet && revealed != item.id {
+                HiddenRow(user: user) { withAnimation(Violet.spring) { revealed = item.id } }
+            } else if user {
+                YourMessage(text: text).transition(.lift)
+            } else {
+                turn(anchor: ringAt == item.id, named: firstOfTurn) {
+                    AgentMessage(text: text, linkURL: url, linkLabel: label, id: item.id,
+                                 retry: state.readOnly || item.id != state.items.last?.id ? nil : { tryAgain() })
+                }
+                // the streamed words become this message in place
+                .transition(item.id == state.settledID ? .identity : .resolve)
+            }
+        case .run(let seconds, let steps, let stopped):
+            WorkedRow(seconds: seconds, steps: steps, stopped: stopped).padding(.leading, textInset).transition(.resolve)
+        case .build(let build):
+            BuildRow(build: build, screen: state.screen,
+                     stop: { actions.stopBuild(item.id) },
+                     retry: { actions.retryBuild(item.id) },
+                     share: { draft = "Share \(build.title) to the store"; focused = true },
+                     open: build.appName.map { name in { actions.openApp(name) } })
+                .padding(.leading, textInset)
+                .transition(.resolve)
+        case .plan(let steps):
+            PlanCard(steps: steps.enumerated().map { PlanStep(id: $0.offset, text: $0.element, state: .next) }, title: "Plan")
+                .padding(.leading, textInset)
+                .transition(.resolve)
+        case .proposal(let title, let brief):
+            ProposalCard(title: title, brief: brief, build: actions.build, pair: actions.pair, ask: { actions.send($0) })
+                .padding(.leading, textInset)
+                .transition(.resolve)
+        case .approval(let approval):
+            ApprovalCard(approval: approval,
+                         once: { actions.approve(item.id, false) },
+                         always: { actions.approve(item.id, true) },
+                         deny: { actions.deny(item.id) })
+                .transition(.lift)
+        }
+    }
+
+    // MARK: composer
+
+    private var composer: some View {
+        Composer(state: state, draft: $draft, focused: $focused, dictation: dictation, voice: voice, files: $files,
+                 send: send, queue: queueIt, pickModel: actions.pickModel, addModel: actions.addModel, toggleDictation: {
+                     withAnimation(Violet.spring) {
+                         if dictation.listening {
+                             dictation.stop()
+                         } else {
+                             dictationBase = draft.trimmingCharacters(in: .whitespaces)
+                             dictation.start()
+                         }
+                     }
+                 })
+            .matchedGeometryEffect(id: "composer", in: space)
+    }
+
+    /// the latest reply, which can be tried again
+    private var lastReplyID: String? {
+        state.items.last { Self.isAgentMessage($0) }?.id
+    }
+
+    /// Asks again what you last asked.
+    private func tryAgain() {
+        for item in state.items.reversed() {
+            if case .message(let user, let text, _, _) = item.kind, user { actions.send(text); return }
+        }
+    }
+
+    private func send() { deliver(actions.send) }
+    private func queueIt() { deliver(actions.queue) }
+
+    private func deliver(_ go: (String) -> Void) {
+        var text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !files.isEmpty {
+            text += (text.isEmpty ? "" : "\n\n") + "Files on this Mac:\n" + files.map { "- " + $0.path }.joined(separator: "\n")
+        }
+        guard !text.isEmpty, state.canCompose else { return }
+        if dictation.listening { dictation.stop() }
+        withAnimation(Violet.lift) { draft = ""; files = [] }
+        dictationBase = ""
+        go(text)
+    }
+}
+
+/// The agent at work: what it is doing, or the reply as it is written, on the text edge.
+private struct PresenceRow: View {
+    let live: LiveRun?
+    let streaming: String?
+    /// the thinking line stands beside the ring above, so not here as well
+    var thinkingAbove = false
+
+    var body: some View {
+        ZStack(alignment: .topLeading) {
+            if let streaming {
+                VStack(alignment: .leading, spacing: 10) {
+                    StreamingWords(text: streaming)
+                    // where copy, read aloud and try again come when it is done
+                    Color.clear.frame(height: 26)
+                }
+                .transition(.opacity)
+            } else if let live, !thinkingAbove {
+                ThinkingLine(run: live).transition(.resolve)
+            }
+        }
+        .padding(.leading, textInset)
+        .padding(.trailing, 24)
+        .frame(maxWidth: .infinity, minHeight: thinkingAbove && streaming == nil ? 0 : 22, alignment: .topLeading)
+        .animation(Violet.resolve, value: streaming == nil)
+    }
+}
+
+// MARK: words
+
+private struct YourMessage: View {
+    let text: String
+    var body: some View {
+        HStack(spacing: 0) {
+            Spacer(minLength: 120)
+            Text(text)
+                .font(Violet.text(15))
+                .foregroundStyle(Violet.ink)
+                .lineSpacing(3)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 15)
+                .padding(.vertical, 10)
+                .background(RoundedRectangle(cornerRadius: Violet.bubble, style: .continuous).fill(Violet.fill))
+        }
+    }
+}
+
+private struct AgentMessage: View {
+    let text: String
+    var linkURL: String?
+    var linkLabel: String?
+    var id: String = ""
+    /// for the latest reply: ask again
+    var retry: (() -> Void)? = nil
+    @State private var hover = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(text)
+                .font(Violet.text(15.5))
+                .foregroundStyle(Violet.ink)
+                .lineSpacing(5)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+            if let linkURL, let url = URL(string: linkURL) {
+                Link(destination: url) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.up.right").font(.system(size: 10, weight: .semibold))
+                        Text(linkLabel ?? url.host ?? linkURL)
+                    }
+                }
+                .buttonStyle(Pill())
+            }
+            // under the latest reply: copy, read aloud, try again
+            if retry != nil { ReplyActions(text: text, id: id, retry: retry).transition(.opacity) }
+        }
+        .padding(.leading, textInset)
+        .padding(.trailing, 24)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        // under an earlier one they come on hover, in the space between messages, so they take no room
+        .overlay(alignment: .bottomLeading) {
+            if retry == nil {
+                ReplyActions(text: text, id: id, retry: nil)
+                    .padding(.leading, textInset)
+                    .offset(y: 24)
+                    .opacity(hover ? 1 : 0)
+                    .animation(Violet.hover, value: hover)
+            }
+        }
+        .contentShape(Rectangle())
+        .onHover { hover = $0 }
+    }
+}
+
+/// Copy, read aloud, try again: small quiet keys under a reply (as ChatGPT and Claude keep theirs).
+private struct ReplyActions: View {
+    let text: String
+    let id: String
+    let retry: (() -> Void)?
+    @ObservedObject private var speaker = Speaker.shared
+    @State private var copied = false
+
+    var body: some View {
+        HStack(spacing: 2) {
+            key(copied ? "checkmark" : "doc.on.doc", copied ? "Copied" : "Copy") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+                withAnimation(Violet.spring) { copied = true }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { withAnimation(Violet.spring) { copied = false } }
+            }
+            key(speaker.speaking == id ? "stop.fill" : "speaker.wave.2", speaker.speaking == id ? "Stop reading" : "Read aloud") {
+                speaker.toggle(text, id: id)
+            }
+            if let retry { key("arrow.counterclockwise", "Try again", retry) }
+        }
+        .padding(.leading, -7)
+    }
+
+    private func key(_ symbol: String, _ help: String, _ action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol).font(.system(size: 11.5)).contentTransition(.symbolEffect(.replace))
+                .frame(width: 26, height: 26)
+        }
+        .buttonStyle(QuietKey())
+        .help(help)
+        .accessibilityLabel(help)
+    }
+}
+
+/// A key with nothing around it at rest: its glyph in faint ink, a fill under the pointer.
+private struct QuietKey: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { KeyBody(configuration: configuration) }
+    private struct KeyBody: View {
+        let configuration: Configuration
+        @State private var hover = false
+        var body: some View {
+            configuration.label
+                .foregroundStyle(hover ? Violet.ink : Violet.inkSoft)
+                .background(Violet.round.fill(hover ? Violet.fill : .clear))
+                .scaleEffect(configuration.isPressed ? 0.92 : 1)
+                .animation(Violet.press, value: configuration.isPressed)
+                .animation(Violet.hover, value: hover)
+                .onHover { hover = $0 }
+        }
+    }
+}
+
+/// Reads a reply aloud with the Mac's voice; one at a time.
+final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
+    static let shared = Speaker()
+    @Published private(set) var speaking: String?
+    private let synth = AVSpeechSynthesizer()
+    override init() { super.init(); synth.delegate = self }
+
+    func toggle(_ text: String, id: String) {
+        if speaking == id { synth.stopSpeaking(at: .immediate); speaking = nil; return }
+        synth.stopSpeaking(at: .immediate)
+        speaking = id
+        synth.speak(AVSpeechUtterance(string: text))
+    }
+
+    func speechSynthesizer(_ s: AVSpeechSynthesizer, didFinish u: AVSpeechUtterance) { DispatchQueue.main.async { self.speaking = nil } }
+    func speechSynthesizer(_ s: AVSpeechSynthesizer, didCancel u: AVSpeechUtterance) { DispatchQueue.main.async { self.speaking = nil } }
+}
+
+/// A reply as it is written: each new word resolves out of a blur (neo's text swap), nothing moves.
+/// The reply being written: one text, set exactly as the finished reply is (same face, size, spacing and width), so
+/// it lines up word for word and nothing re-flows when it is done. The newest words fade in out of a light blur,
+/// drawn by a text renderer, so the text never moves while it appears.
+private struct StreamingWords: View {
+    let text: String
+    @State private var settled = ""
+    @State private var fade: Double = 1
+
+    var body: some View {
+        let fresh = text.hasPrefix(settled) ? String(text.dropFirst(settled.count)) : text
+        let old = text.hasPrefix(settled) ? settled : ""
+        (Text(old) + Text(fresh).customAttribute(FreshWords()))
+            .font(Violet.text(15.5))
+            .foregroundStyle(Violet.ink)
+            .lineSpacing(5)
+            .fixedSize(horizontal: false, vertical: true)
+            .textRenderer(FreshWordsRenderer(progress: fade))
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .onChange(of: text) { previous, _ in
+                // what was there before is settled; what came now fades in
+                settled = previous.count <= text.count && text.hasPrefix(previous) ? previous : ""
+                fade = 0
+                withAnimation(.easeOut(duration: 0.32)) { fade = 1 }
+            }
+            .accessibilityLabel(text)
+    }
+}
+
+private struct FreshWords: TextAttribute {}
+
+private struct FreshWordsRenderer: TextRenderer {
+    var progress: Double
+    var animatableData: Double {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func draw(layout: Text.Layout, in ctx: inout GraphicsContext) {
+        for line in layout {
+            for run in line {
+                if run[FreshWords.self] != nil && progress < 1 {
+                    var c = ctx
+                    c.opacity = progress
+                    c.addFilter(.blur(radius: (1 - progress) * 2.5))
+                    c.draw(run)
+                } else {
+                    ctx.draw(run)
+                }
+            }
+        }
+    }
+}
+
+private struct HiddenRow: View {
+    let user: Bool
+    let reveal: () -> Void
+    var body: some View {
+        HStack {
+            if user { Spacer() }
+            Button("Hidden on this Mac · Reveal", action: reveal).buttonStyle(Pill())
+            if !user { Spacer() }
+        }
+    }
+}
+
+/// Your words in voice chat while you are still saying them: your message forming, soft and in italics.
+private struct SayingRow: View {
+    let text: String
+    var body: some View {
+        HStack {
+            Spacer(minLength: 120)
+            Text(text).font(Violet.text(15.5)).italic().foregroundStyle(Violet.inkSoft)
+                .lineSpacing(3)
+                .padding(.horizontal, 16).padding(.vertical, 10)
+                .background(RoundedRectangle(cornerRadius: Violet.bubble, style: .continuous).strokeBorder(Violet.edge, lineWidth: 1))
+                .animation(Violet.spring, value: text)
+        }
+        .accessibilityLabel("You are saying: \(text)")
+    }
+}
+
+private struct HeardRow: View {
+    let text: String
+    var body: some View {
+        HStack(spacing: 8) {
+            Spacer(minLength: 120)
+            Image(systemName: "waveform").font(.system(size: 11)).foregroundStyle(Violet.inkFaint)
+            Text(text).font(Violet.text(15)).foregroundStyle(Violet.inkSoft)
+        }
+        .accessibilityLabel("Heard on the phone: \(text)")
+    }
+}
+
+// MARK: work
+
+/// While it thinks: what it is doing, with a light band passing across the words (ChatGPT's 2 s shimmer), and the time.
+struct ThinkingLine: View {
+    let run: LiveRun
+    var body: some View {
+        HStack(spacing: 10) {
+            Shimmer(text: run.detail.isEmpty || run.detail == "working" ? "Thinking" : run.detail.prefix(1).uppercased() + run.detail.dropFirst())
+            TimelineView(.periodic(from: .now, by: 1)) { t in
+                Text(Self.time(t.date.timeIntervalSince(run.started)))
+                    .font(Violet.text(12.5).monospacedDigit())
+                    .foregroundStyle(Violet.inkFaint)
+            }
+        }
+        .padding(.top, 2)
+    }
+
+    static func time(_ s: Double) -> String {
+        let n = max(0, Int(s.rounded()))
+        return n < 60 ? "\(n)s" : "\(n / 60)m \(n % 60)s"
+    }
+}
+
+/// The orange dot of something live, breathing 1 → 1.25 over 1.25 s (ChatGPT's pulsing dot).
+struct LiveDot: View {
+    @State private var big = false
+    @Environment(\.accessibilityReduceMotion) private var still
+    var body: some View {
+        Circle().fill(Violet.live).frame(width: 7, height: 7)
+            .scaleEffect(big ? 1.25 : 1)
+            .onAppear {
+                guard !still else { return }
+                withAnimation(.easeInOut(duration: 0.625).repeatForever(autoreverses: true)) { big = true }
+            }
+    }
+}
+
+private struct Shimmer: View {
+    let text: String
+    @Environment(\.accessibilityReduceMotion) private var still
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: still)) { t in
+            let phase = still ? 0.5 : (t.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 2.0)) / 2.0
+            let x = phase * 2.2 - 0.6
+            Text(text)
+                .font(Violet.text(14))
+                .foregroundStyle(LinearGradient(stops: [
+                    .init(color: Violet.inkFaint, location: 0),
+                    .init(color: Violet.ink, location: 0.5),
+                    .init(color: Violet.inkFaint, location: 1)],
+                    startPoint: UnitPoint(x: x - 0.35, y: 0.5), endPoint: UnitPoint(x: x + 0.35, y: 0.5)))
+                .lineLimit(1)
+        }
+    }
+}
+
+/// When it is done: one pill, "Worked for 6s", that opens to the steps.
+private struct WorkedRow: View {
+    let seconds: Double
+    let steps: [String]
+    let stopped: Bool
+    @State private var open = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                withAnimation(Violet.spring) { open.toggle() }
+            } label: {
+                HStack(spacing: 6) {
+                    Text((stopped ? "Stopped after " : "Worked for ") + ThinkingLine.time(seconds))
+                    if !steps.isEmpty {
+                        Image(systemName: "chevron.right").font(.system(size: 8.5, weight: .semibold))
+                            .rotationEffect(.degrees(open ? 90 : 0))
+                    }
+                }
+                .foregroundStyle(Violet.inkSoft)
+            }
+            .buttonStyle(Pill())
+            .disabled(steps.isEmpty)
+            if open {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(steps.enumerated()), id: \.offset) { _, step in StepPill(text: step, done: true) }
+                }
+                .transition(.resolve)
+            }
+        }
+    }
+}
+
+/// One step as a pill: done steps quiet with a check, the live one raised with the orange dot (gentle.systems).
+struct StepPill: View {
+    let text: String
+    var done = true
+    /// a step that wrote code: a small code mark before the check, to say it opens the code
+    var opensCode = false
+    var codeOpen = false
+    /// drawn inside a tile that is already there (the code step)
+    var bare = false
+    /// false: a step that waits for you (no check, no ring)
+    var working = true
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            Text(text).lineLimit(2).fixedSize(horizontal: false, vertical: true)
+                .foregroundStyle(done ? Violet.inkSoft : Violet.ink)
+            Spacer(minLength: 8)
+            if opensCode {
+                HStack(spacing: 5) {
+                    Image(systemName: "chevron.left.forwardslash.chevron.right")
+                    Image(systemName: "chevron.down").rotationEffect(.degrees(codeOpen ? 180 : 0))
+                }
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(Violet.inkSoft)
+            }
+            if done {
+                Image(systemName: "checkmark").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Violet.inkFaint)
+            } else if working {
+                // the step being worked on: the ring building, where the check will be
+                AgentRing(mode: .build).frame(width: 18, height: 18)
+            }
+        }
+        .font(Violet.text(14))
+        .padding(.horizontal, Look.current == .studio ? 20 : 16)
+        .padding(.vertical, 12)
+        .frame(minHeight: Look.current == .studio ? 52 : 44)
+        .background(RoundedRectangle(cornerRadius: Look.current == .violet ? 6 : (Look.current == .studio ? 18 : 14), style: .continuous)
+            .fill(bare ? .clear : (done ? Violet.fill : Violet.raised)))
+        .frame(maxWidth: 440, alignment: .leading)
+        .contentShape(Rectangle())
+    }
+}
+
+/// A plan: the agent's steps in one tile, as it works through them. Done ones carry a check, the one it is on the
+/// ring at work, the ones to come a dashed circle; the words go from soft to full ink as they become current. A step
+/// that opens (the one that writes the code) holds what it made inside the same tile.
+enum PlanState: Equatable { case done, now, next, failed }
+struct PlanStep: Identifiable, Equatable { let id: Int; var text: String; var state: PlanState; var opens = false }
+
+struct PlanCard<Detail: View>: View {
+    typealias State = PlanState
+    typealias Step = PlanStep
+    let steps: [Step]
+    var title: String? = nil
+    var open: Binding<Bool>? = nil
+    /// the height of what a step opens (the code: 240, with its margin)
+    var detailHeight: CGFloat = 246
+    @ViewBuilder var detail: () -> Detail
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let title {
+                Text(title).font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
+                    .padding(.horizontal, 18).padding(.top, 14).padding(.bottom, 2)
+            }
+            ForEach(steps) { step in
+                // each step, and the code it opens, moves as one when the code opens above it (as the missions do)
+                row(step).geometryGroup()
+                if step.opens, let open {
+                    // The code's own space opens and the code is clipped to it: as it fades in it never lies over
+                    // the steps or the keys below, it is uncovered from the top as the space grows.
+                    Color.clear
+                        .frame(height: open.wrappedValue ? detailHeight : 0)
+                        .frame(maxWidth: .infinity)
+                        .overlay(alignment: .top) {
+                            if open.wrappedValue {
+                                detail().padding(.horizontal, 6).padding(.bottom, 6)
+                                    .frame(height: detailHeight, alignment: .top)
+                                    .transition(.opacity)
+                            }
+                        }
+                        .clipped()
+                        .geometryGroup()
+                }
+            }
+        }
+        .padding(.vertical, 6)
+        .frame(maxWidth: 440, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: Look.current == .violet ? 6 : 18, style: .continuous).fill(Violet.raised))
+    }
+
+    @ViewBuilder private func row(_ step: Step) -> some View {
+        let line = HStack(alignment: .center, spacing: 12) {
+            mark(step.state).frame(width: 18, height: 18)
+            Text(step.text)
+                .font(Violet.text(14))
+                // the step it is on in full ink; what is done and what comes, softer
+                .foregroundStyle(step.state == .now || step.state == .failed ? Violet.ink : Violet.inkSoft)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            if step.opens, let open {
+                HStack(spacing: 5) {
+                    Image(systemName: "chevron.left.forwardslash.chevron.right")
+                    Image(systemName: "chevron.down").rotationEffect(.degrees(open.wrappedValue ? 180 : 0))
+                }
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(Violet.inkSoft)
+            }
+        }
+        .padding(.horizontal, 18)
+        .frame(minHeight: 40)
+        .contentShape(Rectangle())
+        if step.opens, let open {
+            Button { withAnimation(.spring(response: 0.36 * Violet.slow, dampingFraction: 1)) { open.wrappedValue.toggle() } } label: { line }
+                .buttonStyle(.plain)
+                .help(open.wrappedValue ? "Hide the code" : "Show the code")
+        } else {
+            line
+        }
+    }
+
+    @ViewBuilder private func mark(_ state: State) -> some View {
+        switch state {
+        case .done:
+            Image(systemName: "checkmark").font(.system(size: 10, weight: .bold)).foregroundStyle(Violet.inkSoft)
+        case .now:
+            AgentRing(mode: .build)
+        case .next:
+            Circle().strokeBorder(Violet.inkFaint, style: StrokeStyle(lineWidth: 1.3, dash: [2.2, 2.2])).padding(2)
+        case .failed:
+            Image(systemName: "exclamationmark").font(.system(size: 11, weight: .bold)).foregroundStyle(Violet.ink)
+        }
+    }
+}
+
+extension PlanCard where Detail == EmptyView {
+    init(steps: [Step], title: String? = nil) {
+        self.init(steps: steps, title: title, open: nil, detail: { EmptyView() })
+    }
+}
+
+/// A build: its name, the steps it has taken as pills, the one it is on live, and the one thing to do next.
+/// "Share with a friend": the app itself (the file the Mac built) through the Mac's share sheet, with a line saying
+/// what it is. Shown only when there is a file to send.
+struct ShareWithFriend: View {
+    let build: BuildCardState
+    var height: CGFloat = 40
+    var body: some View {
+        if let file = build.file {
+            ShareLink(item: file, subject: Text(build.title),
+                      message: Text("I made \(build.title) for my Violet phone with my agent. Open it with Violet to try it.")) {
+                Label("Share with a friend", systemImage: "square.and.arrow.up")
+            }
+            .buttonStyle(Pill(kind: .raised, height: height))
+        }
+    }
+}
+
+private struct BuildRow: View {
+    let build: BuildCardState
+    var screen: NSImage? = nil
+    let stop: () -> Void
+    let retry: () -> Void
+    let share: () -> Void
+    /// opens the app on the phone, when the Mac knows its name there
+    var open: (() -> Void)? = nil
+    @Environment(\.showPhone) private var showPhone
+    /// the code inside the step that wrote it: closed until you open it
+    @State private var codeOpen = false
+
+    var body: some View {
+        steps.frame(maxWidth: 440, alignment: .leading)
+    }
+
+    private var steps: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            // no ring here: the plan's step shows the ring at work, once
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Caps(label, color: build.status == .running ? Violet.live : Violet.inkSoft)
+                Text(build.title).font(Violet.text(15)).foregroundStyle(Violet.ink)
+                Spacer()
+                time
+            }
+            .padding(.bottom, 4)
+            // the work as one plan: what is done, what it is on, what comes; the code opens inside its step
+            PlanCard(steps: plan, open: $codeOpen) { CodeBlock(code: build.code ?? "", live: running) }
+            if build.status == .failed || build.status == .stopped, !build.detail.isEmpty {
+                Text(build.detail).font(Violet.text(13)).foregroundStyle(Violet.inkSoft).padding(.top, 2)
+            }
+            HStack(spacing: 6) {
+                switch build.status {
+                case .done:
+                    if build.installed {
+                        Button { showPhone(); open?() } label: { Label("Open it on the phone", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark, height: 40))
+                        Button("Share to the store", action: share).buttonStyle(Pill(kind: .raised, height: 40))
+                        ShareWithFriend(build: build)
+                    } else {
+                        Button(action: showPhone) { Label("Connect the emulator", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark, height: 40))
+                    }
+                case .failed, .stopped:
+                    if let label = build.retryLabel { Button(label.prefix(1).uppercased() + label.dropFirst(), action: retry).buttonStyle(Pill(kind: .dark, height: 40)) }
+                case .running, .queued:
+                    Button(action: showPhone) { Label("Watch it on the phone", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark, height: 40))
+                    if build.canStop { Button("Stop", action: stop).buttonStyle(Pill(kind: .raised, height: 40)) }
+                }
+
+            }
+            .padding(.top, 2)
+            .geometryGroup()
+        }
+        // the card moves when a step comes or goes, never for each letter of code that arrives
+        .animation(Violet.spring, value: motion)
+    }
+
+    private var running: Bool { build.status == .running || build.status == .queued }
+
+    /// The build as a plan. A build written on this Mac has four steps that are always the same; a build on the
+    /// phone shows the steps it reported, then the one it is on.
+    private var plan: [PlanStep] {
+        let failed = build.status == .failed || build.status == .stopped
+        func state(done: Bool, now: Bool) -> PlanState { done ? .done : now ? (failed ? .failed : .now) : .next }
+        guard build.appName != nil else {
+            var out = build.steps.enumerated().map { PlanStep(id: $0.offset, text: $0.element, state: .done, opens: Self.writes($0.element) && build.code != nil) }
+            if running || failed { out.append(PlanStep(id: out.count, text: liveStep, state: failed ? .failed : .now, opens: Self.writes(liveStep) && build.code != nil)) }
+            if build.status == .done { out.append(PlanStep(id: out.count, text: build.installed ? "On your phone, with its own tile on Home" : "It goes on your phone once one is connected", state: build.installed ? .done : .next)) }
+            return out
+        }
+        let wrote = build.steps.first { $0.hasPrefix("Wrote it") }
+        let checked = build.steps.contains("Checked it on this Mac")
+        let fixing = build.steps.contains { $0.hasPrefix("Fixing") } && !checked
+        let onPhone = build.installed && build.status == .done
+        return [
+            PlanStep(id: 0, text: wrote ?? (build.code == nil ? (running ? liveStep : "Write it") : liveStep),
+                          state: state(done: wrote != nil && !fixing, now: wrote == nil || fixing), opens: build.code != nil),
+            PlanStep(id: 1, text: checked ? "Checked it on this Mac" : fixing ? "Fixing what the check found" : "Check it on this Mac",
+                          state: state(done: checked, now: wrote != nil && !checked && !fixing)),
+            PlanStep(id: 2, text: onPhone ? "On your phone, with its own tile on Home" : build.status == .done ? "It goes on your phone once one is connected" : "Put it on your phone",
+                          state: state(done: onPhone, now: checked && !onPhone && running)),
+        ]
+    }
+    private var motion: String { "\(build.status)|\(build.steps.count)|\(build.installed)|\(codeOpen)|\(build.code == nil)" }
+    private static func writes(_ step: String) -> Bool { step.lowercased().hasPrefix("wrote") || step.lowercased().hasPrefix("writ") }
+
+    /// A step that writes code is one tile that opens: closed it says what it is doing, open it holds the code,
+    /// live while it is written. Not a box of its own.
+    @ViewBuilder private func codeOr(_ text: String, done: Bool, writes: Bool) -> some View {
+        if writes, let code = build.code {
+            let shape = RoundedRectangle(cornerRadius: Look.current == .violet ? 6 : (Look.current == .studio ? 18 : 14), style: .continuous)
+            VStack(alignment: .leading, spacing: 0) {
+                Button { withAnimation(Violet.spring) { codeOpen.toggle() } } label: {
+                    StepPill(text: text, done: done, opensCode: true, codeOpen: codeOpen, bare: true)
+                }
+                .buttonStyle(.plain)
+                .help(codeOpen ? "Hide the code" : "Show the code")
+                if codeOpen {
+                    CodeBlock(code: code, live: !done).padding(.bottom, 10)
+                }
+            }
+            .frame(maxWidth: 440, alignment: .leading)
+            .background(shape.fill(done ? Violet.fill : Violet.raised))
+            .clipShape(shape)
+        } else {
+            StepPill(text: text, done: done)
+        }
+    }
+
+    private var label: String {
+        switch build.status {
+        case .queued: return "Waiting"
+        case .running: return build.installed ? "Building" : "Writing"
+        case .done: return build.installed ? "Built" : "Written"
+        case .failed: return "Needs you"
+        case .stopped: return "Stopped"
+        }
+    }
+
+    private var shownSteps: [String] { Array(build.steps.suffix(3)) }
+
+    private var liveStep: String {
+        if let code = build.code, build.detail.hasPrefix("Writing") {
+            let n = code.split(separator: "\n", omittingEmptySubsequences: false).count
+            return "Writing main.py · \(n) line\(n == 1 ? "" : "s")"
+        }
+        return liveWords
+    }
+
+    private var liveWords: String {
+        if build.status == .queued { return "Waiting for the builder" }
+        let stage = Int(build.position.rounded())
+        let words = ["Listening", "Looking in the store", "Writing it", "Building it", "Putting it on your phone", "Sharing it"]
+        let said = build.detail.trimmingCharacters(in: .whitespacesAndNewlines)
+        return said.isEmpty ? words[min(max(stage, 0), words.count - 1)] : said
+    }
+
+    @ViewBuilder private var time: some View {
+        if build.status == .running, let started = build.started {
+            TimelineView(.periodic(from: .now, by: 1)) { t in
+                Text(ThinkingLine.time(t.date.timeIntervalSince(started))).font(Violet.text(12.5).monospacedDigit()).foregroundStyle(Violet.inkFaint)
+            }
+        } else if let s = build.seconds {
+            Text(ThinkingLine.time(s)).font(Violet.text(12.5).monospacedDigit()).foregroundStyle(Violet.inkFaint)
+        }
+    }
+}
+
+/// A yes the agent needs before it acts: the exact action and three answers.
+private struct ApprovalCard: View {
+    let approval: ApprovalState
+    let once: () -> Void
+    let always: () -> Void
+    let deny: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Caps("Needs your yes", color: Violet.live)
+            Text(approval.title).font(Violet.text(16)).foregroundStyle(Violet.ink)
+            Text(approval.detail).font(Violet.text(13.5)).foregroundStyle(Violet.inkSoft)
+                .lineSpacing(2).fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 6) {
+                Spacer()
+                Button("Not now", action: deny).buttonStyle(Pill())
+                Button("Always on this phone", action: always).buttonStyle(Pill())
+                Button("Allow", action: once).buttonStyle(Pill(kind: .dark)).keyboardShortcut(.defaultAction)
+            }
+            .padding(.top, 6)
+        }
+        .padding(18)
+        .background(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Violet.raised))
+    }
+}
+
+/// The queue: messages waiting for the agent to finish (Cmd-Return), on a tray joined to the composer's top. Each
+/// can go now or be taken out.
+private struct QueueTray: View {
+    let queued: [QueuedMessage]
+    let sendNow: (UUID) -> Void
+    let remove: (UUID) -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ForEach(Array(queued.enumerated()), id: \.element.id) { i, q in
+                if i > 0 { Rectangle().fill(Violet.line).frame(height: 1).padding(.horizontal, 12) }
+                HStack(spacing: 10) {
+                    Image(systemName: "arrow.turn.down.right").font(.system(size: 10, weight: .medium)).foregroundStyle(Violet.inkFaint)
+                    Text(q.text).foregroundStyle(Violet.inkSoft).lineLimit(1)
+                    Spacer(minLength: 8)
+                    Button("Send now") { sendNow(q.id) }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Violet.ink)
+                    Button { remove(q.id) } label: {
+                        Image(systemName: "xmark").font(.system(size: 9, weight: .semibold)).frame(width: 18, height: 18)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Violet.inkFaint)
+                    .accessibilityLabel("Take it out of the queue")
+                }
+                .font(Violet.text(13))
+                .padding(.horizontal, 14)
+                .frame(height: 34)
+                .transition(.opacity)
+            }
+        }
+        .padding(.bottom, 6)
+        .background(
+            UnevenRoundedRectangle(topLeadingRadius: Look.current == .violet ? 6 : 14, bottomLeadingRadius: 0,
+                                   bottomTrailingRadius: 0, topTrailingRadius: Look.current == .violet ? 6 : 14, style: .continuous)
+                .fill(Violet.fill)
+        )
+        .padding(.bottom, -6)
+        .animation(Violet.spring, value: queued)
+    }
+}
+
+/// Content fades under the top of the window instead of a line (Apple's scroll edge, where the system has it).
+private struct SoftEdges: ViewModifier {
+    func body(content: Content) -> some View {
+        // a plain fade into the ground at the top edge; the system's soft edge is a blur, and studio has no glass
+        content.mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.05),
+                                            .init(color: .black, location: 1)], startPoint: .top, endPoint: .bottom))
+    }
+}
+
+/// The mission a chat took on, at the top of it: a flag, what it is and what it is worth, and where it stands.
+private struct MissionBanner: View {
+    let mission: Mission
+    let builds: [BuildCardState]
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Image(systemName: "flag").font(.system(size: 16, weight: .regular)).foregroundStyle(Violet.ink)
+                .frame(width: 22)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Mission taken on · \(mission.kind.rawValue)").font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
+                Text(mission.name).font(Violet.text(17)).foregroundStyle(Violet.ink).lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            HStack(alignment: .firstTextBaseline, spacing: 3) {
+                Text("\(mission.points)").font(Violet.display(26)).monospacedDigit()
+                Text("pt").font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
+            }
+            .foregroundStyle(Violet.ink)
+            HStack(spacing: 7) {
+                if stage == "Building" { LiveDot() }
+                Text(stage).contentTransition(.opacity)
+            }
+            .font(Violet.text(13))
+            .foregroundStyle(Violet.ink)
+            .padding(.horizontal, 12)
+            .frame(height: 30)
+            .background(Violet.pill.fill(Violet.fill))
+            .animation(Violet.spring, value: stage)
+        }
+        .padding(.leading, 18)
+        .padding(.trailing, 12)
+        .padding(.vertical, 10)
+        .background(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Violet.raised))
+        .overlay(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).strokeBorder(Violet.edge, lineWidth: 1))
+    }
+
+    private var stage: String {
+        if builds.contains(where: { $0.status == .running || $0.status == .queued }) { return "Building" }
+        if builds.contains(where: { $0.status == .done }) { return "Built · share it to earn" }
+        if builds.contains(where: { $0.status == .failed }) { return "Needs you" }
+        if mission.openEnded { return "Choosing the idea" }
+        return mission.kind == .apps ? "Starting" : "Planning"
+    }
+}
+
+
+
+/// The chat's chapters on its right edge, as ChatGPT marks a long conversation: a short line for each thing you
+/// asked. The lines swell under the pointer like a magnifier; the one you are on is ink, and one card beside it says
+/// what you asked and how the answer began. The card glides from line to line. Click to go there.
+private struct ChapterRail: View {
+    struct Chapter: Identifiable { let id: String; let ask: String; let reply: String }
+    let chapters: [Chapter]
+    let jump: (String) -> Void
+    @State private var open = false
+    @State private var over: String?
+    /// the pointer on the lines or the list, and in the margin around them while the list is open
+    @State private var inRail = false
+    @State private var inMargin = false
+    @State private var closing: DispatchWorkItem?
+
+    /// Open while the pointer is on the rail, the list or a small margin round them; closed a fifth of a second after
+    /// it leaves (coming back cancels that), so an overshoot is forgiven but leaving on purpose closes it at once.
+    private func follow() {
+        if inRail || inMargin {
+            closing?.cancel()
+            closing = nil
+            if !open { withAnimation(.easeOut(duration: 0.14)) { open = true } }
+        } else if closing == nil {
+            let close = DispatchWorkItem {
+                withAnimation(.easeOut(duration: 0.14)) { open = false }
+                over = nil
+                closing = nil
+            }
+            closing = close
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: close)
+        }
+    }
+
+    // Hovering the lines opens every question asked, as a list beside them; the one under the pointer is tinted and
+    // its line darkens. Nothing moves but the list fading in, and the hovered row's tint.
+    var body: some View {
+        if chapters.count >= 2 {
+            HStack(alignment: .center, spacing: 10) {
+                if open {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(chapters) { c in
+                            Button { jump(c.id) } label: {
+                                Text(c.ask.replacingOccurrences(of: "\n", with: " "))
+                                    .font(Violet.text(13)).lineLimit(1)
+                                    .foregroundStyle(over == c.id ? Violet.ink : Violet.inkSoft)
+                                    .frame(width: 240, alignment: .leading)
+                                    .padding(.horizontal, 12).frame(height: 32)
+                                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(over == c.id ? Violet.hoverTint : .clear))
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .onHover { if $0 { over = c.id } }
+                        }
+                    }
+                    .padding(6)
+                    .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Violet.raised))
+                    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Violet.edge, lineWidth: 1))
+                    .transition(.opacity)
+                }
+                VStack(alignment: .trailing, spacing: 7) {
+                    ForEach(chapters) { c in
+                        Capsule().fill(over == c.id ? Violet.ink : Violet.inkFaint)
+                            .frame(width: 14, height: 2)
+                    }
+                }
+                .padding(.vertical, 8).padding(.horizontal, 4)
+                .contentShape(Rectangle())
+            }
+            // the gap between the lines and the list belongs to them, so crossing it never counts as leaving
+            .contentShape(Rectangle())
+            .onHover { inside in inRail = inside; follow() }
+            // While open, a small margin forgives an overshoot (hover intent, not a trap): 10 above, below and on the
+            // list's side, 18 towards the window's edge, where the pointer tends to run past the lines.
+            .background {
+                if open {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .padding(EdgeInsets(top: -10, leading: -10, bottom: -10, trailing: -18))
+                        .onHover { inside in inMargin = inside; follow() }
+                }
+            }
+            .animation(.easeOut(duration: 0.1), value: over)
+        }
+    }
+}
+
+
+/// An app the agent proposes: its name, what it is, and the one next step. With a phone (or the emulator) paired
+/// it builds there; without one it offers the emulator or your phone. Nothing else.
+private struct ProposalCard: View {
+    let title: String
+    let brief: String
+    let build: ((String, String) -> Void)?
+    let pair: () -> Void
+    let ask: (String) -> Void
+    @Environment(\.showPhone) private var showPhone
+    @State private var started = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(title).font(Violet.text(18)).foregroundStyle(Violet.ink)
+                Text(brief).font(Violet.text(14)).foregroundStyle(Violet.inkSoft).lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            HStack(spacing: 8) {
+                if started {
+                    AgentRing(mode: .load).frame(width: 18, height: 18)
+                    Text("Building it").font(Violet.text(13.5)).foregroundStyle(Violet.ink)
+                } else if let build {
+                    Button { withAnimation(Violet.spring) { started = true }; build(title, brief); showPhone() } label: {
+                        Label("Build it", systemImage: "hammer")
+                    }
+                    .buttonStyle(Pill(kind: .dark, height: 34))
+                } else {
+                    Button(action: showPhone) { Label("Build it on the emulator", systemImage: "iphone") }
+                        .buttonStyle(Pill(kind: .dark, height: 34))
+                        .help("The emulator is a Violet phone on this Mac. Start it, connect it once, and it builds there.")
+                    Button("Pair your phone", action: pair).buttonStyle(Pill(kind: .raised, height: 34))
+                }
+            }
+            .animation(Violet.spring, value: started)
+        }
+        .padding(20)
+        .frame(maxWidth: 520, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Violet.raised))
+        .overlay(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).strokeBorder(Violet.edge, lineWidth: 1))
+    }
+}
+
+
+/// The source a build is writing, as it is written: monospaced, the newest lines in view.
+private struct CodeView: View {
+    let code: String
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                Text(code)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(Violet.ink)
+                    .lineSpacing(2)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
+                Color.clear.frame(height: 1).id("end")
+            }
+            .onAppear { proxy.scrollTo("end", anchor: .bottom) }
+            .onChange(of: code) { _, _ in withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("end", anchor: .bottom) } }
+        }
+        .frame(width: 520, height: 420)
+        .background(Violet.raised)
+    }
+}
+
+
+/// The code, as an editor shows it: numbered lines in a box of one height. While it is written the newest line stays
+/// in view and each line simply arrives below the last; nothing fades or slides, so what you see is what came in.
+/// Written, it can be scrolled and selected.
+private struct CodeBlock: View {
+    let code: String
+    let live: Bool
+    var body: some View {
+        let lines = code.split(separator: "\n", omittingEmptySubsequences: false)
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 3) {
+                ForEach(lines.indices, id: \.self) { i in
+                    HStack(alignment: .firstTextBaseline, spacing: 14) {
+                        Text("\(i + 1)").foregroundStyle(Violet.inkFaint).frame(width: 24, alignment: .trailing)
+                        Text(lines[i].isEmpty ? " " : String(lines[i])).foregroundStyle(Violet.ink)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+            .font(.system(size: 11.5, design: .monospaced))
+            .padding(.vertical, 8).padding(.trailing, 18).padding(.leading, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .defaultScrollAnchor(live ? .bottom : .top)
+        .defaultScrollAnchor(live ? .bottom : .top, for: .sizeChanges)
+        .frame(height: 240)
+        .frame(maxWidth: .infinity)
+        // the lines that scroll under the step's own words fade there, inside the one tile
+        .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.06),
+                                     .init(color: .black, location: 1)], startPoint: .top, endPoint: .bottom))
+        .transaction { $0.animation = nil }
+    }
+}

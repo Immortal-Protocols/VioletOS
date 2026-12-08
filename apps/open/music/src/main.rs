@@ -46,6 +46,18 @@ fn set_volume(cmd: &str) -> Option<u32> {
 
 fn compute_filtered(tracks: &[Track], view: &View, query: &str) -> Vec<usize> {
     let q = query.trim().to_lowercase();
+    if matches!(view, View::Playlist(PlaylistKind::Favorites)) {
+        return tapes::favorite_indices(tracks)
+            .into_iter()
+            .filter(|&i| {
+                if q.is_empty() {
+                    return true;
+                }
+                let tr = &tracks[i];
+                tr.title.to_lowercase().contains(&q) || tr.station.to_lowercase().contains(&q)
+            })
+            .collect();
+    }
     tracks
         .iter()
         .enumerate()
@@ -168,6 +180,7 @@ fn main() {
     let mut downloading_id: Option<String> = None;
     let mut link = LinkMode::Offline;
     let mut sync_msg = String::new();
+    let mut sync_msg_until: Option<Instant> = None;
     let mut mac_status = String::new();
     let mut auto_synced_favs = false;
 
@@ -206,12 +219,14 @@ fn main() {
                       current_id: &mut Option<String>,
                       downloading_id: &mut Option<String>,
                       sync_tx: &mpsc::Sender<SyncCmd>,
-                      sync_msg: &mut String| {
+                      sync_msg: &mut String,
+                      sync_msg_until: &mut Option<Instant>| {
         *current_id = Some(id.clone());
         if let Some(tr) = tracks.iter_mut().find(|t| t.id == id) {
             tr.played = true;
         }
         if synth::song(&id).is_none(){let _ = sync_tx.send(SyncCmd::MarkPlayed(id.clone()));}
+        *sync_msg_until = None;
         if local_ids.contains(&id) {
             *downloading_id = None;
             sync_msg.clear();
@@ -290,12 +305,22 @@ fn main() {
                 view: &view,
                 tracks: &tracks,
                 filtered: &filtered,
+                local_ids: &local_ids,
                 current: current_id.as_ref().and_then(|cid| tracks.iter().find(|t| &t.id == cid)),
+                downloading_id: downloading_id.as_deref(),
                 playing,
                 pos_ms,
                 bands,
                 level,
                 volume,
+                link: &link,
+                sync_msg: &sync_msg,
+                mac_status: &mac_status,
+                gen_mode,
+                gen_station,
+                gen_length,
+                gen_count,
+                gen_picker,
             }
         }};
     }
@@ -317,7 +342,26 @@ fn main() {
                     filtered = compute_filtered(&tracks, &view, &query);
                     face.deeper();
                 }
+                Action::OpenFavorites => {
+                    trail.push(view.clone());
+                    view = View::Playlist(PlaylistKind::Favorites);
+                    query.clear();
+                    filtered = compute_filtered(&tracks, &view, &query);
+                    face.deeper();
+                }
+                Action::OpenGenerate(station_opt) => {
+                    if let Some(st) = station_opt {
+                        if let Some(idx) = STATIONS.iter().position(|&s| s == st) {
+                            gen_station = idx;
+                        }
+                    }
+                    trail.push(view.clone());
+                    gen_picker = None;
+                    view = View::Generate;
+                    face.deeper();
+                }
                 Action::Back => {
+                    gen_picker = None;
                     view = trail.pop().unwrap_or(View::Stations);
                     filtered = compute_filtered(&tracks, &view, &query);
                     face.back();
@@ -331,7 +375,7 @@ fn main() {
                         };
                         let id = tracks[i].id.clone();
                         held = None;
-                        play_track(id, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg);
+                        play_track(id, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
                         if let (Some(at), Some(p)) = (hold_ms, player.as_ref()) {
                             p.seek(at + 200);
                         }
@@ -340,6 +384,82 @@ fn main() {
                         face.rest();
                     }
                 }
+                Action::ToggleFavorite(id) => {
+                    if library::toggle_favorite(&mut tracks, &id).is_some() {
+                        library::save_index(&tracks);
+                        let list_view = if view == View::NowPlaying { &prev_view } else { &view };
+                        filtered = compute_filtered(&tracks, list_view, &query);
+                    }
+                    let _ = sync_tx.send(SyncCmd::ToggleFavorite(id));
+                }
+                Action::ToggleCurrentFavorite => {
+                    if let Some(cid) = current_id.clone() {
+                        if library::toggle_favorite(&mut tracks, &cid).is_some() {
+                            library::save_index(&tracks);
+                            let list_view = if view == View::NowPlaying { &prev_view } else { &view };
+                            filtered = compute_filtered(&tracks, list_view, &query);
+                        }
+                        let _ = sync_tx.send(SyncCmd::ToggleFavorite(cid));
+                    }
+                }
+                Action::SyncFavorites => {
+                    let fav_ids = tapes::uncached_favorite_ids(&tracks, &local_ids);
+                    if !fav_ids.is_empty() {
+                        sync_msg = format!("Saving {} favorites…", fav_ids.len());
+                        sync_msg_until = None;
+                        let _ = sync_tx.send(SyncCmd::SyncFavorites(fav_ids));
+                    }
+                }
+                Action::RefreshLibrary => {
+                    sync_msg = "Refreshing…".into();
+                    sync_msg_until = None;
+                    let _ = sync_tx.send(SyncCmd::RefreshLibrary);
+                }
+                Action::GenMode(m) => {
+                    gen_mode = m.min(2);
+                }
+                Action::GenOpenStationPicker => {
+                    gen_picker = Some(Picker::Station);
+                    face.enter();
+                }
+                Action::GenOpenLengthPicker => {
+                    gen_picker = Some(Picker::Length);
+                    face.enter();
+                }
+                Action::GenClosePicker => {
+                    gen_picker = None;
+                    face.enter();
+                }
+                Action::GenSelectStation(i) => {
+                    if i < STATIONS.len() {
+                        gen_station = i;
+                    }
+                    gen_picker = None;
+                    face.enter();
+                }
+                Action::GenSelectLength(i) => {
+                    if i < ui::LENGTHS.len() {
+                        gen_length = i;
+                    }
+                    gen_picker = None;
+                    face.enter();
+                }
+                Action::GenCount(c) => {
+                    gen_count = c.clamp(1, 100);
+                }
+                Action::GenStart => {
+                    let count = if gen_mode == 1 { gen_count } else { 1 };
+                    let _ = sync_tx.send(SyncCmd::Generate {
+                        station: STATIONS[gen_station].into(),
+                        length: ui::LENGTHS[gen_length],
+                        count,
+                        overnight: gen_mode == 2,
+                    });
+                }
+                Action::GenStop => {
+                    let action = if gen_mode == 2 { "disarm" } else { "stop" };
+                    let _ = sync_tx.send(SyncCmd::Control(action.into()));
+                }
                 Action::OpenPlayer => {
                     prev_view = view.clone();
                     view = View::NowPlaying;
@@ -347,6 +467,7 @@ fn main() {
                 }
                 Action::ClosePlayer => {
                     view = prev_view.clone();
+                    filtered = compute_filtered(&tracks, &view, &query);
                     face.rest();
                 }
                 Action::Toggle => {
@@ -355,7 +476,7 @@ fn main() {
                             if p.playing_id.is_some() {
                                 p.paused.fetch_xor(true, Relaxed);
                             } else if let Some(cid) = current_id.clone() {
-                                play_track(cid, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg);
+                                play_track(cid, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
                             }
                         }
                     }
@@ -368,7 +489,7 @@ fn main() {
                             p.seek(0);
                         }
                     } else if let Some(id) = pick_next(&queue, &current_id, false, 0, d) {
-                        play_track(id, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg);
+                        play_track(id, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
                     }
                 }
                 Action::Seek(ms) => {
@@ -427,21 +548,26 @@ fn main() {
                     dirty = true;
                 }
                 SyncEvent::LibraryUpdated(new_tracks) => {
-                    println!("music: synced {} tracks from Mac", new_tracks.len());
+                    let synced_n = new_tracks.len();
+                    println!("music: synced {} tracks from Mac", synced_n);
                     // the Mac's library replaces Locomo's tracks; Music's own mixtapes stay, with
                     // their favourites and plays, and are kept in library.json with the rest (the
                     // one place the Mac's library is written: sync.rs leaves it to this)
                     local_ids = library::scan_local_ids();
                     synth::take_in(&mut tracks, new_tracks, &mut local_ids);
                     library::save_index(&tracks);
-                    filtered = compute_filtered(&tracks, &view, &query);
+                    let list_view = if view == View::NowPlaying { &prev_view } else { &view };
+                    filtered = compute_filtered(&tracks, list_view, &query);
+                    if synced_n > 0 {
+                        sync_msg = format!("Synced {synced_n} tracks");
+                        sync_msg_until = Some(Instant::now() + Duration::from_secs(4));
+                    } else if sync_msg == "Refreshing…" {
+                        sync_msg.clear();
+                        sync_msg_until = None;
+                    }
                     // Automatically sync Favorites over fast LAN on first connect!
                     if !auto_synced_favs && link == LinkMode::Lan {
-                        let fav_ids: Vec<String> = tracks
-                            .iter()
-                            .filter(|t| t.favorite && !local_ids.contains(&t.id))
-                            .map(|t| t.id.clone())
-                            .collect();
+                        let fav_ids = tapes::uncached_favorite_ids(&tracks, &local_ids);
                         if !fav_ids.is_empty() {
                             auto_synced_favs = true;
                             let _ = sync_tx.send(SyncCmd::SyncFavorites(fav_ids));
@@ -454,6 +580,7 @@ fn main() {
                     if play_now && downloading_id.as_deref() == Some(id.as_str()) {
                         downloading_id = None;
                         sync_msg.clear();
+                        sync_msg_until = None;
                         if let Some(p) = player.as_mut() {
                             p.play_file(id.clone(), library::track_path(&id));
                         }
@@ -465,10 +592,17 @@ fn main() {
                     if downloading_id.as_deref() == Some(id.as_str()) {
                         downloading_id = None;
                         sync_msg = error;
+                        sync_msg_until = Some(Instant::now() + Duration::from_secs(4));
                     }
                     dirty = true;
                 }
                 SyncEvent::SyncProgress(msg) => {
+                    let ongoing = msg.is_empty() || msg.ends_with('…') || msg.ends_with("...");
+                    sync_msg_until = if ongoing {
+                        None
+                    } else {
+                        Some(Instant::now() + Duration::from_secs(4))
+                    };
                     sync_msg = msg;
                     dirty = true;
                 }
@@ -480,7 +614,8 @@ fn main() {
                     if let Some(tr) = tracks.iter_mut().find(|t| t.id == id) {
                         tr.favorite = favorite;
                         library::save_index(&tracks);
-                        filtered = compute_filtered(&tracks, &view, &query);
+                        let list_view = if view == View::NowPlaying { &prev_view } else { &view };
+                        filtered = compute_filtered(&tracks, list_view, &query);
                     }
                     dirty = true;
                 }
@@ -489,7 +624,8 @@ fn main() {
                     if !tracks.iter().any(|t| t.id == tr.id) {
                         tracks.insert(0, tr.clone());
                         library::save_index(&tracks);
-                        filtered = compute_filtered(&tracks, &view, &query);
+                        let list_view = if view == View::NowPlaying { &prev_view } else { &view };
+                        filtered = compute_filtered(&tracks, list_view, &query);
                     }
                     queue = vec![tr.id.clone()];
                     play_track(
@@ -501,6 +637,7 @@ fn main() {
                         &mut downloading_id,
                         &sync_tx,
                         &mut sync_msg,
+                        &mut sync_msg_until,
                     );
                     dirty = true;
                 }
@@ -524,6 +661,7 @@ fn main() {
                             &mut downloading_id,
                             &sync_tx,
                             &mut sync_msg,
+                            &mut sync_msg_until,
                         );
                     } else if let Some(p2) = player.as_mut() {
                         p2.stop();
@@ -579,10 +717,18 @@ fn main() {
             Duration::from_millis(200)
         };
 
+        // Clear transient completed sync messages after a short stay
+        if sync_msg_until.is_some_and(|until| Instant::now() >= until) {
+            sync_msg.clear();
+            sync_msg_until = None;
+            dirty = true;
+        }
+
         // the keyboard of the search field wants its own time (delete repeats while held)
         let wait = if face.native { face.wait().map_or(wait, |w| w.min(wait)) } else { wait };
         // while in front, the live grain of the accent key steps on the clock, eight times a second
         let wait = if face.native && focused { violet::faceplate::parts::grain_wait().map_or(wait, |g| g.min(wait)) } else { wait };
+        let wait = sync_msg_until.map_or(wait, |until| wait.min(until.saturating_duration_since(Instant::now())));
 
         // Process all pending events so touch moves stay silky smooth
         let mut first_ev = match events.recv_timeout(wait) {
@@ -614,7 +760,7 @@ fn main() {
             }
 
             // The Faceplate screens answer their own touches and say what was asked for.
-            if face.native && view != View::Generate && matches!(e.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP) {
+            if face.native && matches!(e.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP) {
                 let asked = {
                     let scene = scene!();
                     face.stamp = e.t_us;
@@ -750,12 +896,12 @@ fn main() {
                             if p.playing_id.is_some() {
                                 p.paused.store(!p.paused.load(Relaxed), Relaxed);
                             } else if let Some(cid) = current_id.clone() {
-                                play_track(cid, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg);
+                                play_track(cid, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
                             }
                         }
                     } else if ui::MINI_NEXT.contains(x, y) {
                         if let Some(nid) = pick_next(&queue, &current_id, prefs.shuffle, prefs.repeat, 1) {
-                            play_track(nid, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg);
+                            play_track(nid, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
                         }
                     } else {
                         prev_view = view.clone();
@@ -790,7 +936,7 @@ fn main() {
                             let favs: Vec<String> = tracks.iter().filter(|t| t.favorite).map(|t| t.id.clone()).collect();
                             if let Some(first) = favs.first().cloned() {
                                 queue = favs;
-                                play_track(first, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg);
+                                play_track(first, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
                             }
                         } else if ui::fav_hero_sync_rect(sc).contains(x, y) {
                             let favs: Vec<String> = tracks.iter().filter(|t| t.favorite).map(|t| t.id.clone()).collect();
@@ -843,7 +989,7 @@ fn main() {
                             let ids: Vec<String> = filtered.iter().map(|&i| tracks[i].id.clone()).collect();
                             if let Some(first) = ids.first().cloned() {
                                 queue = ids;
-                                play_track(first, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg);
+                                play_track(first, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
                             }
                         } else if !search_active && ui::PL_SHUFFLE_BTN.contains(x, y) {
                             prefs.shuffle = !prefs.shuffle;
@@ -852,7 +998,7 @@ fn main() {
                                 let ids: Vec<String> = filtered.iter().map(|&i| tracks[i].id.clone()).collect();
                                 queue = ids;
                                 if let Some(nid) = pick_next(&queue, &current_id, true, prefs.repeat, 1) {
-                                    play_track(nid, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg);
+                                    play_track(nid, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
                                 }
                             }
                         } else if !search_active && ui::PL_ACTION_BTN.contains(x, y) {
@@ -884,7 +1030,7 @@ fn main() {
                                     let _ = sync_tx.send(SyncCmd::ToggleFavorite(tid));
                                 } else {
                                     queue = filtered.iter().map(|&i| tracks[i].id.clone()).collect();
-                                    play_track(tid, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg);
+                                    play_track(tid, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
                                 }
                             }
                         }
@@ -947,21 +1093,21 @@ fn main() {
                                 if p.playing_id.is_some() {
                                     p.paused.store(!p.paused.load(Relaxed), Relaxed);
                                 } else if let Some(cid) = current_id.clone() {
-                                    play_track(cid, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg);
+                                    play_track(cid, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
                                 }
                             }
                         } else if ui::NP_PREV.contains(x, y) {
                             let pos = player.as_ref().map(|p| p.position_ms()).unwrap_or(0);
                             if pos > 3000 {
                                 if let Some(cid) = current_id.clone() {
-                                    play_track(cid, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg);
+                                    play_track(cid, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
                                 }
                             } else if let Some(pid) = pick_next(&queue, &current_id, prefs.shuffle, prefs.repeat, -1) {
-                                play_track(pid, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg);
+                                play_track(pid, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
                             }
                         } else if ui::NP_NEXT.contains(x, y) {
                             if let Some(nid) = pick_next(&queue, &current_id, prefs.shuffle, prefs.repeat, 1) {
-                                play_track(nid, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg);
+                                play_track(nid, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
                             }
                         } else if ui::NP_SHUFFLE.contains(x, y) {
                             prefs.shuffle = !prefs.shuffle;
@@ -999,7 +1145,7 @@ fn main() {
         }
 
         let is_playing = player.as_ref().is_some_and(|p| p.is_playing());
-        let faceplate_drawn = face.native && view != View::Generate;
+        let faceplate_drawn = face.native;
         // the accent key is drawn again when the live grain has stepped on
         if faceplate_drawn && focused && violet::faceplate::parts::grain_step() != grain {
             grain = violet::faceplate::parts::grain_step();
@@ -1041,11 +1187,12 @@ fn main() {
                 let depth = |v: &View| match v {
                     View::Stations => 0,
                     View::Playlist(PlaylistKind::Genre(_)) => 1,
-                    View::NowPlaying => 3,
-                    _ => 2,
+                    View::Playlist(_) => 2,
+                    View::Generate => 3,
+                    View::NowPlaying => 4,
                 };
                 let mut fresh = false;
-                if let Some(before) = shown_view.as_ref().filter(|before| **before != view && **before != View::Generate) {
+                if let Some(before) = shown_view.as_ref().filter(|before| **before != view) {
                     let from_right = !(view == View::NowPlaying || *before == View::NowPlaying);
                     let opening = depth(&view) > depth(before);
                     let far = if from_right { frame.w } else { frame.h } as f32;

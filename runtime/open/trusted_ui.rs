@@ -66,6 +66,13 @@ struct State {
     front_owner: String,
     /// The prompt Display was asked to show (pid, capability bit).
     asked: Option<(u32, u32)>,
+    /// Active ephemeral app-scoped screen share: (pid, owner, one_shot).
+    /// Display holds the authoritative grant; this mirrors owner/mode for local checks.
+    screen_share: Option<(u32, String, bool)>,
+    /// Pending Display prompt for screen sharing: (pid, owner, one_shot).
+    screen_prompt: Option<(u32, String, bool)>,
+    /// Recent user denial on a screen-share prompt for `pid` (consumed once by caller).
+    screen_denied: Option<u32>,
     /// What the last SYNC said, to send another when it changes.
     told: [u32; 10],
     /// The island's answer (os/agent.js `e`): set when the agent begins to speak, gone 2.6 s
@@ -79,6 +86,9 @@ struct State {
     /// edge over the front camera (round 34's `agentDrop`: top) or beside the power key; bit 1,
     /// the prompts in Studio (`fp.form` studio). Read once, and again whenever either is set.
     pub(super) drop_top: Option<u8>,
+    /// Cached `time.city` index (`0..20`, default 0 = San Francisco) and `time.24h` (default false = 12-hour).
+    pub(super) time_city: Option<usize>,
+    pub(super) time_24h: Option<bool>,
     battery_checked: Option<u64>,
     battery_present: bool,
     /// Its charge, percent (the band's battery pill prints it: bars.js `.bat`).
@@ -104,12 +114,17 @@ fn st() -> &'static mut State {
             front: 0,
             front_owner: String::new(),
             asked: None,
+            screen_share: None,
+            screen_prompt: None,
+            screen_denied: None,
             told: [u32::MAX; 10],
             answered: false,
             spoke: false,
             hush_at: 0,
             edge_rows: None,
             drop_top: None,
+            time_city: None,
+            time_24h: None,
             battery_checked: None,
             battery_present: false,
             battery_percent: 0,
@@ -122,7 +137,7 @@ fn st() -> &'static mut State {
 }
 
 /// A call to Display; its state word is kept.
-fn call(m: Message) -> Message {
+pub(super) fn call(m: Message) -> Message {
     let r = m.call(sys::SLOT_DISPLAY);
     st().word = r.value;
     r
@@ -162,8 +177,83 @@ pub fn note_word(w: u32) {
 }
 /// The screen went off: Display locks, if there is a passcode.
 pub fn screen_off() {
-    st().asleep = true;
+    let s = st();
+    s.asleep = true;
+    s.screen_share = None;
+    s.screen_prompt = None;
+    s.screen_denied = None;
     call(Message::new(EXECUTE, SCREEN_SYNC, SYNC_ASLEEP));
+}
+/// Active ephemeral screen share, if Display still holds it.
+pub fn screen_share_active() -> Option<(u32, String, bool)> {
+    let s = st();
+    if s.word & ST_SCREEN_SHARE == 0 {
+        s.screen_share = None;
+        return None;
+    }
+    s.screen_share.clone()
+}
+/// Explicitly revoke any active screen share at the trusted Display boundary.
+pub fn screen_share_revoke() {
+    let s = st();
+    s.screen_share = None;
+    if let Some((pid, _, _)) = s.screen_prompt.take() {
+        call(Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(pid));
+    }
+    call(Message::new(EXECUTE, SCREEN_SHARE, SHARE_REVOKE));
+}
+/// The app `pid` exited or was replaced: revoke any screen share or prompt bound to it.
+pub fn screen_share_app_gone(pid: u32) -> bool {
+    let mut cleared = false;
+    let revoke_display = {
+        let s = st();
+        if s.screen_denied == Some(pid) {
+            s.screen_denied = None;
+        }
+        if s.screen_prompt.as_ref().is_some_and(|(p, _, _)| *p == pid) {
+            s.screen_prompt = None;
+            cleared = true;
+            true
+        } else {
+            false
+        }
+    };
+    if revoke_display {
+        call(Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(pid));
+    }
+    if st().screen_share.as_ref().is_some_and(|(p, _, _)| *p == pid) {
+        st().screen_share = None;
+        call(Message::new(EXECUTE, SCREEN_SHARE, SHARE_REVOKE));
+        cleared = true;
+    }
+    cleared
+}
+/// Ask Display to authorize one capture for foreground `(pid, owner)`.
+/// Returns Ok(one_shot) only if Display's authoritative grant allows it right now.
+pub fn screen_share_consume(pid: u32, owner: &str) -> Result<bool, &'static str> {
+    let grant = {
+        let s = st();
+        if s.word & ST_SCREEN_SHARE == 0 {
+            s.screen_share = None;
+        }
+        s.screen_share.clone()
+    };
+    match grant {
+        Some((gp, gowner, one_shot)) if gp == pid && gowner == owner => {
+            let r = call(Message::new(EXECUTE, SCREEN_SHARE, SHARE_CONSUME).with_arg(pid));
+            if r.op == OK {
+                if one_shot {
+                    st().screen_share = None;
+                }
+                Ok(one_shot)
+            } else {
+                st().screen_share = None;
+                Err("revoked")
+            }
+        }
+        Some(_) => Err("wrong_app"),
+        None => Err("none"),
+    }
 }
 /// The screen is on again (power.rs).
 pub fn screen_on() {
@@ -199,6 +289,16 @@ pub fn edge_rows_set(three: bool) {
 /// `fp.agentDrop` or `fp.form` was set: read them again.
 pub fn drop_top_set() {
     st().drop_top = None;
+}
+
+/// `time.city` was set: city index `0..20` for status-bar local time.
+pub fn time_city_set(city: usize) {
+    st().time_city = Some(city);
+}
+
+/// `time.24h` was set: true for 24-hour clock, false for 12-hour clock (default).
+pub fn time_24h_set(hour_24: bool) {
+    st().time_24h = Some(hour_24);
 }
 
 pub fn on_voice_cmd(cmd: &str, now: u64) {
@@ -242,11 +342,11 @@ fn demo_wave(ms: u64, period: u64) -> f32 {
 }
 
 /// The band's status word (system/compositor/status_band.rs `paint_over`): bit 31 valid, bits
-/// 0..16 the minute of the day, 16 Wi-Fi linked, 17 a battery, 18..25 its charge in percent (the
-/// battery pill prints it: bars.js `.bat`; Display draws it again whenever the word changes).
-fn band_status(minute: u32, wifi: bool, battery: bool, percent: u32) -> u32 {
+/// 0..16 the minute of the day, 16 Wi-Fi linked, 17 a battery, 18..25 its charge in percent,
+/// 25..28 cellular signal state/bars (`0` hidden, `1..=5` = 0..4 bars lit).
+fn band_status(minute: u32, wifi: bool, cell: u32, battery: bool, percent: u32) -> u32 {
     let charge = if battery { percent.min(100) << 18 } else { 0 };
-    (1 << 31) | (minute & 0xffff) | (wifi as u32) << 16 | (battery as u32) << 17 | charge
+    (1 << 31) | (minute & 0xffff) | (wifi as u32) << 16 | (battery as u32) << 17 | charge | ((cell & 7) << 25)
 }
 
 /// Pack `(VOICE_* flags, out_u8, in_u8)` for `SCREEN_SYNC` request `tail[4..7]`.
@@ -403,6 +503,14 @@ impl Runtime {
         if let Some(pid) = s.consent.prompt.as_ref().filter(|p| p.pid != s.front && !on_screen(&s.front_owner, &p.owner)).map(|p| p.pid) {
             s.consent.cancel(pid);
         }
+        if let Some((pid, _, _)) = s.screen_prompt.as_ref().filter(|(p, _, _)| *p != s.front).cloned() {
+            s.screen_prompt = None;
+            call(Message::new(EXECUTE, SCREEN_PROMPT, 0).with_arg(pid));
+        }
+        if st().word & ST_SCREEN_SHARE == 0 && st().screen_share.is_some() {
+            st().screen_share = None;
+            let _ = self.fs.unlink("/tmp/.agent-screen", false);
+        }
         self.ui_prompt();
         #[cfg(not(target_arch = "aarch64"))]
         bt_prompt();
@@ -423,8 +531,15 @@ impl Runtime {
             st().battery_present = battery.op == OK && battery.value <= 100;
             st().battery_percent = if st().battery_present { battery.value } else { 0 };
         }
-        let minute = (super::timesync::wall_ns(now) / 60_000_000_000 % 1440) as u32;
-        let status = band_status(minute, self.wifi.linked(), st().battery_present, st().battery_percent);
+        if st().time_city.is_none() {
+            st().time_city = Some(self.setting("time.city").and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+        }
+        if st().time_24h.is_none() {
+            st().time_24h = Some(self.setting("time.24h").is_some_and(|v| matches!(v.trim(), "1" | "on" | "true")));
+        }
+        let utc_secs = (super::timesync::wall_ns(now) / 1_000_000_000) as i64;
+        let minute = super::tz::band_minute(utc_secs, st().time_city.unwrap_or(0), st().time_24h.unwrap_or(false));
+        let status = band_status(minute, self.wifi.linked(), self.wifi.cell_band_bits(), st().battery_present, st().battery_percent);
         let island = self.island_word(now, v_flags & VOICE_ACTIVE != 0);
         if st().drop_top.is_none() {
             let is = |key, value| self.setting(key).is_some_and(|v| v.trim() == value) as u8;
@@ -526,7 +641,24 @@ impl Runtime {
         };
         #[cfg(target_arch = "aarch64")]
         let bt_answered = false;
+        if events & EV_SCREEN_REVOKED != 0 {
+            st().screen_share = None;
+            let _ = self.fs.unlink("/tmp/.agent-screen", false);
+            note("screen share revoked");
+        }
         if bt_answered {
+        } else if events & EV_ANSWER != 0 && st().screen_prompt.as_ref().is_some_and(|(p, _, _)| *p == answered) {
+            let (pid, owner, one_shot) = st().screen_prompt.take().unwrap();
+            let allow = events & EV_ALLOW != 0;
+            if allow && st().word & ST_SCREEN_SHARE != 0 && st().front == pid {
+                st().screen_share = Some((pid, owner, one_shot));
+                st().screen_denied = None;
+                note("screen share allowed");
+            } else {
+                st().screen_share = None;
+                st().screen_denied = Some(pid);
+                note("screen share denied");
+            }
         } else if events & EV_ANSWER != 0 {
             let s = st();
             let asked = s.consent.prompt.as_ref().filter(|p| p.pid == answered).map(|p| (String::from(p.owner.as_str()), p.cap));
@@ -714,6 +846,13 @@ impl Runtime {
             Mode::App => if from == Mode::Lock { "unlocked" } else { "closed" },
         });
         if from == Mode::App {
+            // Clear any staged screen capture image whenever system UI covers the screen.
+            let _ = self.fs.unlink("/tmp/.agent-screen", false);
+            if matches!(to, Mode::Lock | Mode::Entry) {
+                st().screen_share = None;
+                st().screen_prompt = None;
+                st().screen_denied = None;
+            }
             // Under any system UI nothing records: not the app in front (its
             // FOCUS_LOST did that), not the agent listening from behind, so
             // no one hears the keypad or the room while a prompt is read.
@@ -779,6 +918,34 @@ impl Runtime {
             usb: st().usb,
             locked: locked(),
             covered,
+        }
+    }
+
+    /// Raise Display's trusted prompt to share the foreground app `fg` with the Agent.
+    pub fn request_screen_share(&mut self, fg: usize, one_shot: bool) -> &'static str {
+        let Some((pid, owner)) = self.apps[fg].as_ref().map(|a| (a.pid, a.owner.clone())) else {
+            return "no_foreground_app";
+        };
+        if st().screen_denied == Some(pid) {
+            st().screen_denied = None;
+            return "denied";
+        }
+        if let Some((ppid, _, _)) = st().screen_prompt {
+            return if ppid == pid { "pending" } else { "busy" };
+        }
+        if st().consent.prompt.is_some() || st().asked.is_some() {
+            return "busy";
+        }
+        let (title, installed) = self.app_title(fg);
+        let cap = if one_shot { sysui::CAP_SCREEN_ONCE } else { sysui::CAP_SCREEN_APP };
+        let mut m = Message::new(EXECUTE, SCREEN_PROMPT, cap).with_arg(pid);
+        put_title(&mut m, &title);
+        m.tail[0] = installed as u8;
+        if call(m).op == OK {
+            st().screen_prompt = Some((pid, owner, one_shot));
+            "consent_required"
+        } else {
+            "busy"
         }
     }
 

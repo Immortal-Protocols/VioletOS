@@ -50,6 +50,12 @@ pub const CAP_JIT: u32 = 1 << 10;
 pub const CAP_LLM: u32 = 1 << 12;
 /// The phone's position, from the app in front only: policy.rs `Cap::Location`.
 pub const CAP_LOCATION: u32 = 1 << 13;
+/// Ephemeral one-shot screen capture of the foreground app for the paired Agent.
+/// Not a manifest capability and never persisted in /data/.grants.
+pub const CAP_SCREEN_ONCE: u32 = 1 << 14;
+/// Ephemeral app-only screen share of the foreground app for the paired Agent.
+/// Not a manifest capability and never persisted in /data/.grants.
+pub const CAP_SCREEN_APP: u32 = 1 << 15;
 pub const PAIR_NUMERIC: u8 = 1;
 pub const PAIR_JUST_WORKS: u8 = 2;
 pub const PAIR_PASSKEY: u8 = 3;
@@ -63,8 +69,13 @@ pub fn cap_words(cap: u32) -> Option<&'static str> {
         CAP_JIT => "RUN CODE IT WRITES",
         CAP_LLM => "USE THE PAIRED AGENT",
         CAP_LOCATION => "Use your location",
+        CAP_SCREEN_ONCE => "SHARE THIS SCREEN ONCE",
+        CAP_SCREEN_APP => "SHARE THIS APP SCREEN",
         _ => return None,
     })
+}
+pub fn is_screen_share_cap(cap: u32) -> bool {
+    cap == CAP_SCREEN_ONCE || cap == CAP_SCREEN_APP
 }
 
 /// A button on an overlay counts only for a press that began this long
@@ -233,6 +244,16 @@ pub fn prompt_hit(x: i32, y: i32) -> Option<u8> {
 pub fn studio_rect(button: u8, pair: bool) -> [u32; 4] {
     let (x, y, h) = if pair { (24, 1312, 128) } else { (40, 1300, 126) };
     [x, if button == ALLOW { y } else { y + h + 8 }, WIDTH - 2 * x, h]
+}
+
+// The screenshot confirmation is above the outlying keypad keys and uses
+// different targets from ordinary permission and pairing prompts.
+pub fn snapshot_rect(button: u8) -> [u32; 4] {
+    [if button == ALLOW { 80 } else { 380 }, PROMPT_Y + 160, 260, 75]
+}
+
+pub fn snapshot_hit(x: i32, y: i32) -> Option<u8> {
+    [DENY, ALLOW].into_iter().find(|&b| inside(snapshot_rect(b), x, y))
 }
 
 // ---- the passcode ----
@@ -767,10 +788,13 @@ pub struct Ui {
     pub pass: Pass,
     /// The prompt up, if any.
     pub prompt: Option<Ask>,
+    /// A separate consent sheet that temporarily covers even the lock UI.
+    pub snapshot_prompt: bool,
     /// The user's last answer (pid, allowed), until the Open Runtime takes it,
     /// and who asked for that prompt (Ask `by`).
     pub answer: Option<(u32, bool)>,
     pub answer_by: u32,
+    pub answer_cap: u32,
     pub taps: Taps,
     /// The overlay `taps` was armed for (`arm`, when it is drawn).
     armed: Mode,
@@ -788,7 +812,7 @@ pub fn band_key(mode: Mode, pid: u32, path: &[u8], indicators: u32) -> [u32; 4] 
 
 impl Ui {
     pub fn new() -> Ui {
-        Ui { pass: Pass::new(), prompt: None, answer: None, answer_by: 0, taps: Taps::default(), armed: Mode::App, studio: false }
+        Ui { pass: Pass::new(), prompt: None, snapshot_prompt: false, answer: None, answer_by: 0, answer_cap: 0, taps: Taps::default(), armed: Mode::App, studio: false }
     }
     /// The overlay now up has just been drawn: its buttons arm from `now`.
     /// `held`: a finger is on the glass.
@@ -797,6 +821,13 @@ impl Ui {
         self.taps = if self.armed == Mode::Prompt { Taps::prompt(now, held) } else { Taps::new(now, held) };
     }
     pub fn mode(&self) -> Mode {
+        if self.snapshot_prompt {
+            Mode::Prompt
+        } else {
+            self.underlying_mode()
+        }
+    }
+    pub fn underlying_mode(&self) -> Mode {
         if self.pass.locked {
             Mode::Lock
         } else if self.pass.step.is_some() {
@@ -866,6 +897,7 @@ impl Ui {
             if let Some(p) = self.prompt.take() {
                 self.answer = Some((p.pid, hit == ALLOW));
                 self.answer_by = p.by;
+                self.answer_cap = p.cap;
             }
             REDRAW | DONE
         } else {

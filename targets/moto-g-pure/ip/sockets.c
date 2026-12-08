@@ -66,9 +66,21 @@
 #ifndef tcp_ack_now
 #include "lwip/priv/tcp_priv.h"
 #endif
+#ifdef FOGONA_CELL_IPV6
+#include "cell_netif.h"
+#endif
+#ifndef IP_ADDR4
+#define IP_ADDR4(ipaddr, a, b, c, d) IP4_ADDR(ip_2_ip4(ipaddr), (a), (b), (c), (d))
+#endif
+#ifndef TCP_WND_MAX
+#define TCP_WND_MAX(pcb) TCP_WND
+#endif
 #include <string.h>
 
-#ifdef VIOLET_WIDE_SOCKETS
+#ifdef VIOLET_FOGONA_WIDE_SOCKETS
+enum { SLOTS = 32, TX = 65536, RX = 262144, STRIDE = TX + RX };
+enum { HEADERS = 0x1000, HEADER = 512, NAME = 256, RINGS_A = 0x5000, FIRST = 0, RINGS_B = 0x43000 };
+#elif defined(VIOLET_WIDE_SOCKETS)
 enum { SLOTS = 32, TX = 8192, RX = 65536, STRIDE = TX + RX };
 enum { HEADERS = 0x1000, HEADER = 512, NAME = 256, RINGS_A = 0x5000, FIRST = 3, RINGS_B = 0x43000 };
 #else
@@ -97,7 +109,9 @@ enum { RESOLVE_MS = 5000, CONNECT_MS = 8000, RELAY_MS = 5000 };
 // The least a sending slot may have queued in lwIP, whatever its share.
 enum { MIN_SHARE = 256 };
 // The region of a supervisor that does not say how much it mapped (49 pages).
-#ifdef VIOLET_WIDE_SOCKETS
+#ifdef VIOLET_FOGONA_WIDE_SOCKETS
+enum { LEGACY_EXTENT = 0x31000, MAX_EXTENT = 0x1000000 };
+#elif defined(VIOLET_WIDE_SOCKETS)
 enum { LEGACY_EXTENT = 0x31000, MAX_EXTENT = 0x300000 };
 #else
 enum { LEGACY_EXTENT = 0x31000, MAX_EXTENT = 0x100000 };
@@ -115,7 +129,8 @@ struct slot {
   unsigned cmd_seq, cmd, done_seq, state, error, ip, port, tx_head, tx_tail, rx_head, rx_tail, shut;
   unsigned local_port, local_ip, owner, waiting;
   char name[NAME];
-  unsigned char spare[HEADER - 64 - NAME];
+  unsigned tx_pending;  // lwIP has payload awaiting transmission or acknowledgment
+  unsigned char spare[HEADER - 68 - NAME];
 };
 _Static_assert(sizeof(struct slot) == HEADER, "slot header size");
 // A whole window of received bytes always fits an empty receive ring.
@@ -167,12 +182,22 @@ static struct ask {
 static unsigned count;
 // What one slot may have queued in lwIP for sending, this poll.
 static unsigned share;
+// Progress seen by callbacks or poll steps (read/cleared by open_sockets_active).
+static unsigned sockets_activity;
 extern unsigned radio_monotonic_ms(void);
 extern int station_relay_info(unsigned char *password, unsigned *len);
 
 static volatile struct slot *slot(int i) { return (volatile struct slot *)((unsigned char *)page + HEADERS) + i; }
 static unsigned ring_offset(int i) { return i < FIRST ? RINGS_A + i * STRIDE : RINGS_B + (i - FIRST) * STRIDE; }
 static unsigned char *tx_ring(int i) { return (unsigned char *)page + ring_offset(i); }
+static void ring_write(unsigned char *r, unsigned head, const void *src, unsigned len) {
+  if (!len) return;
+  unsigned pos = head & (RX - 1u);
+  unsigned first = RX - pos;
+  if (first > len) first = len;
+  memcpy(r + pos, src, first);
+  if (len > first) memcpy(r, (const unsigned char *)src + first, len - first);
+}
 // The slots that lie wholly inside `extent` bytes of the region.
 static unsigned fitting(unsigned extent) {
   if (extent % 0x1000 || extent < LEGACY_EXTENT || extent > MAX_EXTENT) extent = LEGACY_EXTENT;
@@ -276,14 +301,18 @@ static void fail(int i, unsigned error) {
 // Reopen the TCP window for what the app has read: the window never offers
 // more than the ring has room for.
 static void credit(int i) {
+  if (!s[i].pcb) return;
   volatile struct slot *q = slot(i);
   unsigned used = q->rx_head - q->rx_tail + s[i].staged;
-  unsigned room = used < RX ? RX - used : 0, keep = room >= TCP_WND ? 0 : TCP_WND - room;
-  if (s[i].pcb && s[i].owed > keep) {
+  unsigned room = used < RX ? RX - used : 0;
+  unsigned wnd = TCP_WND_MAX(s[i].pcb);
+  unsigned keep = room >= wnd ? 0 : wnd - room;
+  while (s[i].owed > keep) {
     unsigned n = s[i].owed - keep;
     if (n > 0xffff) n = 0xffff;
     tcp_recved(s[i].pcb, n);
     s[i].owed -= n;
+    sockets_activity++;
   }
 }
 
@@ -292,13 +321,17 @@ static err_t on_connected(void *arg, struct tcp_pcb *pcb, err_t err) {
   if (i < 0) return ERR_OK;
   s[i].connected = err == ERR_OK;
   s[i].failed = err != ERR_OK;
+  sockets_activity++;
   return ERR_OK;
 }
 static void on_error(void *arg, err_t err) {
   int i = tagged(arg);
   if (i < 0) return;
   s[i].pcb = NULL;
-  s[i].failed = 1;
+  // lwIP frees a LAST_ACK pcb when the peer acknowledges our FIN.
+  s[i].failed = !(err == ERR_CLSD && s[i].shut && s[i].eof);
+  slot(i)->tx_pending = 0;
+  sockets_activity++;
 }
 // Received bytes go straight into the slot's ring: the app's once the
 // connection is up, held back (staged) during the relay's handshake.
@@ -310,6 +343,7 @@ static err_t on_received(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t e
   }
   if (!p) {
     s[i].eof = 1;
+    sockets_activity++;
     return ERR_OK;
   }
   volatile struct slot *q = slot(i);
@@ -317,8 +351,10 @@ static err_t on_received(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t e
   // Not while the peer keeps to the window. lwIP offers the bytes again.
   if (used > RX || p->tot_len > RX - used) return ERR_MEM;
   unsigned char *r = rx_ring(i);
-  for (struct pbuf *b = p; b; b = b->next)
-    for (unsigned k = 0; k < b->len; k++) r[(in++) % RX] = ((unsigned char *)b->payload)[k];
+  for (struct pbuf *b = p; b; b = b->next) {
+    ring_write(r, in, b->payload, b->len);
+    in += b->len;
+  }
   s[i].owed += p->tot_len;
   if (s[i].phase == P_UP) {
     barrier();
@@ -326,6 +362,7 @@ static err_t on_received(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t e
   } else {
     s[i].staged += p->tot_len;
   }
+  sockets_activity++;
   pbuf_free(p);
   return ERR_OK;
 }
@@ -342,6 +379,7 @@ static void on_resolved(const char *name, const ip_addr_t *addr, void *arg) {
   if (s[i].dns != D_WAIT) return;
   if (addr) s[i].addr = *addr;
   s[i].dns = addr ? D_OK : D_FAILED;
+  sockets_activity++;
 }
 // A free place for one more question of `owner`'s, or -1: the owner, or the
 // apps together, have as many out as they may.
@@ -375,7 +413,13 @@ static int resolve(int i, const char *name) {
   if (numeric(name)) return 0;
   int k = ask_place(s[i].owner);
   if (k < 0) return 1;
+#if LWIP_IPV6 && defined(FOGONA_CELL_IPV6)
+  err_t rc = dns_gethostbyname_addrtype(name, &s[i].addr, on_resolved,
+                                        (void *)(uintptr_t)((unsigned)k | asks[k].gen << 8),
+                                        cell_netif_dns_addrtype());
+#else
   err_t rc = dns_gethostbyname(name, &s[i].addr, on_resolved, (void *)(uintptr_t)((unsigned)k | asks[k].gen << 8));
+#endif
   if (rc == ERR_OK) s[i].dns = D_OK;
   else if (rc == ERR_INPROGRESS) {
     asks[k].used = 1;
@@ -394,9 +438,18 @@ static void slot_name(int i, char *name) {
   name[NAME - 1] = 0;
 }
 
+static void set_ip4_host(ip_addr_t *dst, unsigned ip) {
+  IP_ADDR4(dst, ip >> 24, ip >> 16 & 255, ip >> 8 & 255, ip & 255);
+}
+
 static void start_tcp(int i, const ip_addr_t *addr, unsigned port, unsigned now) {
+#if LWIP_IPV6
+  s[i].pcb = tcp_new_ip_type(IP_GET_TYPE(addr));
+#else
   s[i].pcb = tcp_new();
+#endif
   if (!s[i].pcb) return fail(i, E_NOBUFS);
+  tcp_nagle_disable(s[i].pcb);
   tcp_arg(s[i].pcb, tag(i));
   tcp_err(s[i].pcb, on_error);
   tcp_recv(s[i].pcb, on_received);
@@ -466,7 +519,8 @@ static void relay_step(int i, unsigned now) {
       unsigned char b[8 + NAME];
       unsigned n = relay_message(i, b);
       if (!n) return fail(i, E_NETUNREACH);
-      if (tcp_sndbuf(s[i].pcb) < n || tcp_write(s[i].pcb, b, n, TCP_WRITE_FLAG_COPY) != ERR_OK) break;
+      /* Use pcb->snd_buf directly: lwIP's tcp_sndbuf() caps at 65535 via TCPWND16. */
+      if ((unsigned)s[i].pcb->snd_buf < n || tcp_write(s[i].pcb, b, n, TCP_WRITE_FLAG_COPY) != ERR_OK) break;
       tcp_output(s[i].pcb);
       s[i].sent = 1;
     }
@@ -506,6 +560,17 @@ static void relay_step(int i, unsigned now) {
 static void advance(int i, unsigned now) {
   volatile struct slot *q = slot(i);
   if (s[i].phase == P_RESOLVE) {
+#if LWIP_IPV6 && defined(FOGONA_CELL_IPV6)
+    if (!q->name[0]) {
+      if (!cell_netif_clat_pending()) {
+        ip_addr_t addr;
+        set_ip4_host(&addr, q->ip);
+        return start_tcp(i, &addr, q->port, now);
+      }
+      if (expired(i, now)) fail(i, E_UNREACH);
+      return;
+    }
+#endif
     if (s[i].dns == D_NONE) {
       char name[NAME];
       slot_name(i, name);
@@ -542,7 +607,23 @@ static void advance(int i, unsigned now) {
   relay_step(i, now);
 }
 
-static unsigned host_order(const ip_addr_t *a) { return __builtin_bswap32(ip4_addr_get_u32(ip_2_ip4(a))); }
+static unsigned host_order(const ip_addr_t *a) {
+#if LWIP_IPV6 && defined(FOGONA_CELL_IPV6)
+  if (IP_IS_V6(a)) {
+    if (cell_netif_clat_active()) {
+      struct clat464_cfg cfg;
+      uint8_t v4[4];
+      cell_netif_get_clat_cfg(&cfg);
+      if (clat464_v6_to_v4(&cfg, (const uint8_t *)ip_2_ip6(a)->addr, v4)) {
+        return ((unsigned)v4[0] << 24) | ((unsigned)v4[1] << 16) |
+               ((unsigned)v4[2] << 8) | v4[3];
+      }
+    }
+    return 0;
+  }
+#endif
+  return __builtin_bswap32(ip4_addr_get_u32(ip_2_ip4(a)));
+}
 
 // A datagram for a UDP slot: straight into its receive ring, or dropped when
 // the ring is full (the app is not reading).
@@ -561,21 +642,30 @@ static void on_datagram(void *arg, struct udp_pcb *pcb, struct pbuf *p, const ip
     h[2] = ip; h[3] = ip >> 8; h[4] = ip >> 16; h[5] = ip >> 24;
     h[6] = port; h[7] = port >> 8; h[8] = 0;
     unsigned char *r = rx_ring(i);
-    for (unsigned k = 0; k < 9; k++) r[(in + k) % RX] = h[k];
+    ring_write(r, in, h, 9);
     in += 9;
-    for (struct pbuf *b = p; b; b = b->next)
-      for (unsigned k = 0; k < b->len; k++) r[(in++) % RX] = ((unsigned char *)b->payload)[k];
+    for (struct pbuf *b = p; b; b = b->next) {
+      ring_write(r, in, b->payload, b->len);
+      in += b->len;
+    }
     barrier();
     q->rx_head = in;
+    sockets_activity++;
   }
   pbuf_free(p);
 }
 
 // 0, or the error a UDP slot fails with.
 static unsigned udp_start(int i) {
+#if LWIP_IPV6
+  s[i].udp = udp_new_ip_type(IPADDR_TYPE_ANY);
+  if (!s[i].udp) return E_NOBUFS;
+  if (udp_bind(s[i].udp, IP_ANY_TYPE, slot(i)->port & 0xffff) != ERR_OK) return E_ADDRINUSE;
+#else
   s[i].udp = udp_new();
   if (!s[i].udp) return E_NOBUFS;
   if (udp_bind(s[i].udp, IP4_ADDR_ANY, slot(i)->port & 0xffff) != ERR_OK) return E_ADDRINUSE;
+#endif
   udp_recv(s[i].udp, on_datagram, tag(i));
   slot(i)->local_port = s[i].udp->local_port;
   return 0;
@@ -638,12 +728,20 @@ static void listen_start(int i, unsigned online) {
   if (!port) return fail(i, E_INVALID);
   if (backlog < 1) backlog = 1;
   if (backlog > LISTEN_BACKLOG) backlog = LISTEN_BACKLOG;
+#if LWIP_IPV6
+  struct tcp_pcb *pcb = tcp_new_ip_type(IPADDR_TYPE_ANY);
+#else
   struct tcp_pcb *pcb = tcp_new();
+#endif
   if (!pcb) return fail(i, E_NOBUFS);
   // A port the last listener's connections still hold in TIME_WAIT is free again.
   ip_set_option(pcb, SOF_REUSEADDR);
   tcp_setprio(pcb, PARKED_PRIO);
+#if LWIP_IPV6
+  if (tcp_bind(pcb, IP_ANY_TYPE, port) != ERR_OK) {
+#else
   if (tcp_bind(pcb, IP4_ADDR_ANY, port) != ERR_OK) {
+#endif
     tcp_close(pcb);
     return fail(i, E_ADDRINUSE);
   }
@@ -677,8 +775,14 @@ static void accept_start(int i) {
   tcp_backlog_accepted(pcb);
   tcp_setprio(pcb, TCP_PRIO_NORMAL);
   // Open the window it was parked with: the peer sends (again) now.
-  if (pcb->rcv_wnd < TCP_WND) tcp_recved(pcb, TCP_WND - pcb->rcv_wnd);
+  unsigned wnd = TCP_WND_MAX(pcb);
+  while (pcb->rcv_wnd < wnd) {
+    unsigned n = wnd - pcb->rcv_wnd;
+    if (n > 0xffff) n = 0xffff;
+    tcp_recved(pcb, n);
+  }
   s[i].pcb = pcb;
+  tcp_nagle_disable(pcb);
   s[i].connected = 1;
   s[i].phase = P_UP;
   tcp_arg(pcb, tag(i));
@@ -750,7 +854,19 @@ static void pump_udp(int i, unsigned now) {
       }
       to = s[i].addr;
     } else {
-      IP4_ADDR(ip_2_ip4(&to), ip >> 24, ip >> 16 & 255, ip >> 8 & 255, ip & 255);
+#if LWIP_IPV6 && defined(FOGONA_CELL_IPV6)
+      if (cell_netif_clat_pending()) {
+        if (!s[i].waiting) {
+          s[i].waiting = 1;
+          s[i].deadline = now + RESOLVE_MS;
+        }
+        if (!expired(i, now)) break;
+        s[i].waiting = 0;
+        tail += body + 2;
+        continue;
+      }
+#endif
+      set_ip4_host(&to, ip);
     }
     tail += body + 2;
     unsigned n = body - 7 - nl;
@@ -759,6 +875,7 @@ static void pump_udp(int i, unsigned now) {
     memcpy(p->payload, f + 7 + nl, n);
     udp_sendto(s[i].udp, p, &to, port);
     pbuf_free(p);
+    sockets_activity++;
   }
   q->tx_tail = tail;
 }
@@ -771,6 +888,7 @@ static void pump_udp(int i, unsigned now) {
 static void renew(int i) {
   volatile struct slot *q = slot(i);
   drop(i);
+  q->tx_pending = 0;
   q->tx_tail = 0;
   q->rx_head = 0;
   q->local_port = 0;
@@ -810,7 +928,7 @@ static void command(int i, unsigned online, unsigned now) {
     unsigned char password[64];
     unsigned plen = 0;
     ip_addr_t phone;
-    IP4_ADDR(ip_2_ip4(&phone), 192, 168, 77, 2);
+    set_ip4_host(&phone, 0xc0a84d02u);
     if (!station_relay_info(password, &plen)) return fail(i, E_NETUNREACH);
     s[i].relay = 1;
     return start_tcp(i, &phone, 1081, now);
@@ -820,49 +938,77 @@ static void command(int i, unsigned online, unsigned now) {
     s[i].deadline = now + RESOLVE_MS;
     return advance(i, now);
   }
+#if LWIP_IPV6 && defined(FOGONA_CELL_IPV6)
+  if (cell_netif_clat_pending()) {
+    s[i].phase = P_RESOLVE;
+    s[i].deadline = now + RESOLVE_MS;
+    return advance(i, now);
+  }
+#endif
   unsigned ip = q->ip;
   ip_addr_t addr;
-  IP4_ADDR(ip_2_ip4(&addr), ip >> 24, ip >> 16 & 255, ip >> 8 & 255, ip & 255);
+  set_ip4_host(&addr, ip);
   start_tcp(i, &addr, q->port, now);
 }
 
 // A TCP slot that is sending: bytes wait in its ring or in lwIP.
 static int sending(int i) {
   return s[i].phase == P_UP && s[i].pcb &&
-         (slot(i)->tx_head != slot(i)->tx_tail || tcp_sndbuf(s[i].pcb) < TCP_SND_BUF);
+         (slot(i)->tx_head != slot(i)->tx_tail || (unsigned)s[i].pcb->snd_buf < TCP_SND_BUF);
 }
 
 static void pump(int i, unsigned now) {
   volatile struct slot *q = slot(i);
   if (s[i].phase != P_UP) return;
   if (s[i].udp) return pump_udp(i, now);
-  if (!s[i].pcb) return fail(i, E_RESET);
+  if (!s[i].pcb) {
+    if (s[i].shut && s[i].eof && !s[i].failed) return;
+    return fail(i, E_RESET);
+  }
   // Bytes from the app to the network, up to this slot's share of lwIP's heap.
   unsigned head = q->tx_head, tail = q->tx_tail;
   if (superseded(i)) return;
   if (head - tail > TX) return fail(i, E_RESET);
   while (head != tail) {
-    unsigned n = head - tail, at = tail % TX, room = tcp_sndbuf(s[i].pcb);
+    /* Read pcb->snd_buf directly: lwIP's tcp_sndbuf() caps at 65535 via TCPWND16. */
+    unsigned n = head - tail, at = tail % TX, room = (unsigned)s[i].pcb->snd_buf;
     unsigned queued = room < TCP_SND_BUF ? TCP_SND_BUF - room : 0;
     if (queued >= share) break;
     if (n > TX - at) n = TX - at;
     if (n > room) n = room;
     if (n > share - queued) n = share - queued;
+    if (n > 0x8000u) n = 0x8000u;
     if (!n || tcp_write(s[i].pcb, tx_ring(i) + at, n, TCP_WRITE_FLAG_COPY) != ERR_OK) break;
     tail += n;
   }
+  // Publish the lwIP queue before exposing a drained app ring to close().
+  q->tx_pending = (unsigned)s[i].pcb->snd_buf < TCP_SND_BUF ||
+                  (s[i].shut && s[i].eof && (s[i].pcb->unsent || s[i].pcb->unacked));
   if (tail != q->tx_tail) {
+    barrier();
     q->tx_tail = tail;
     tcp_output(s[i].pcb);
+    sockets_activity++;
   }
   // Word 11 is the Open Runtime's: that it was done is kept here.
   if (q->shut == 1 && tail == head && !s[i].shut) {
-    tcp_shutdown(s[i].pcb, 0, 1);
-    s[i].shut = 1;
+    if (tcp_shutdown(s[i].pcb, 0, 1) == ERR_OK) {
+      s[i].shut = 1;
+      sockets_activity++;
+    }
   }
   // Bytes from the network are in the ring already (on_received).
   credit(i);
-  if (s[i].eof && q->state == OPEN) q->state = PEER_CLOSED;
+  if (s[i].eof && q->state == OPEN) {
+    q->state = PEER_CLOSED;
+    sockets_activity++;
+  }
+}
+
+unsigned open_sockets_active(void) {
+  unsigned n = sockets_activity;
+  sockets_activity = 0;
+  return n;
 }
 
 // Called from Radio's event loop. `online` is 0, 1 (joined network) or 2 (relay).
@@ -880,6 +1026,19 @@ void open_sockets_poll(void *base, unsigned online) {
     page[4] = RX;
     page[0] = MAGIC;
   }
+#ifdef FOGONA_CELL_IPV6
+  static unsigned last_route_gen;
+  unsigned rg = cell_netif_route_generation();
+  if (last_route_gen && last_route_gen != rg) {
+    for (int i = 0; i < (int)count; i++) {
+      if (s[i].phase != P_IDLE)
+        fail(i, E_UNREACH);
+      else
+        drop(i);
+    }
+  }
+  last_route_gen = rg;
+#endif
   if (page[1] != online) {
     page[1] = online;
     if (!online)
@@ -901,6 +1060,7 @@ void open_sockets_poll(void *base, unsigned online) {
     volatile struct slot *q = slot(i);
     unsigned seq = q->cmd_seq;
     if (seq != q->done_seq) {
+      sockets_activity++;
       if (online) command(i, online, now);
       else {
         renew(i);

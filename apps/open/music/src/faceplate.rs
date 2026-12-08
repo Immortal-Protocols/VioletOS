@@ -5,12 +5,14 @@
 //! the volume.
 use crate::{
     kit::{self, Kit, Size, H, W},
-    library::Track,
+    library::{self, Track, STATIONS},
     player::BANDS,
+    sync::LinkMode,
     tapes::{self, Tape},
-    ui::{PlaylistKind, View},
+    ui::{self, Picker, PlaylistKind, View},
 };
 use std::{
+    collections::HashSet,
     f32::consts::PI,
     time::{Duration, Instant},
 };
@@ -44,10 +46,11 @@ fn genre_page(view: &View) -> Option<&str> {
     }
 }
 
-/// What the first screen and a genre's screen hold: a genre (its place in the feed) or a tape
-/// (its place among all tapes).
+/// What the first screen and a genre's screen hold: the Favorites entry, a genre (its place
+/// in the feed), or a tape (its place among all tapes).
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Item {
+    Favorites,
     Genre(usize),
     Tape(usize),
 }
@@ -83,19 +86,34 @@ fn time(ms: u64) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
-/// What the screens show: the library, what plays, and how it sounds now.
+/// What the screens show: the library, what plays, how it sounds now, and Mac Locomo sync/generation state.
 pub struct Scene<'a> {
     pub view: &'a View,
     pub tracks: &'a [Track],
     /// The tracks of the list in view, as places in `tracks`.
     pub filtered: &'a [usize],
+    /// IDs of tracks cached locally on the device (built-in + downloaded MP3s).
+    pub local_ids: &'a HashSet<String>,
     pub current: Option<&'a Track>,
+    pub downloading_id: Option<&'a str>,
     pub playing: bool,
     pub pos_ms: u64,
     pub bands: [f32; BANDS],
     pub level: f32,
     /// The system's volume, 0 to 15.
     pub volume: u32,
+    /// Mac Locomo connection mode (LAN, Relay, Offline).
+    pub link: &'a LinkMode,
+    /// Active sync progress text (e.g. "Saving favorites 2/5…", "Downloading over Wi-Fi…").
+    pub sync_msg: &'a str,
+    /// Active Mac Locomo status (e.g. "Generating Cool Jazz…").
+    pub mac_status: &'a str,
+    /// Native Faceplate Generate view state.
+    pub gen_mode: usize,
+    pub gen_station: usize,
+    pub gen_length: usize,
+    pub gen_count: u32,
+    pub gen_picker: Option<Picker>,
 }
 
 /// What a touch asks for; the application carries it out.
@@ -105,9 +123,31 @@ pub enum Action {
     OpenGenre(String),
     /// A mixtape: its genre and its name.
     OpenTape(String, String),
+    /// Open the Favorites track list.
+    OpenFavorites,
+    /// Open the native Faceplate Generate view, optionally pre-selecting a station.
+    OpenGenerate(Option<String>),
     Back,
     /// Play a track of the list in view (its place in the list) and open the player.
     PlayRow(usize),
+    /// Toggle favorite on a specific track ID (persisted + synced to Mac Locomo).
+    ToggleFavorite(String),
+    /// Toggle favorite on the currently playing track.
+    ToggleCurrentFavorite,
+    /// Download all uncached favorite tracks from Mac for offline playback.
+    SyncFavorites,
+    /// Trigger a Mac Locomo library refresh & link probe.
+    RefreshLibrary,
+    /// Native Generate view controls.
+    GenMode(usize),
+    GenOpenStationPicker,
+    GenOpenLengthPicker,
+    GenSelectStation(usize),
+    GenSelectLength(usize),
+    GenClosePicker,
+    GenCount(u32),
+    GenStart,
+    GenStop,
     OpenPlayer,
     ClosePlayer,
     Toggle,
@@ -124,14 +164,24 @@ enum Hit {
     /// The search field, and the quiet key in it that clears it.
     Search,
     Clear,
-    /// A genre or a tape of the list in view (its place in `Shelf::items`).
+    /// The Mac Locomo status pill at top right (tap to refresh library).
+    MacStatus,
+    /// Compact Save All action inside the Favorites card.
+    SaveAll,
+    /// Favorites, a genre, or a tape of the list in view (its place in `Shelf::items`).
     Item(usize),
     Row(usize),
+    /// Heart toggle on a track row.
+    RowHeart(usize),
+    /// Heart toggle at the top right of the pocket-radio player.
+    PlayerHeart,
     Back,
     Close,
     Mini,
     MiniKey,
     Generate,
+    /// Footer Save All key on the Favorites page when uncached favorites exist.
+    FavSaveAll,
     /// The bar a search that found nothing offers: it hands the words to the agent.
     Offer,
     Prev,
@@ -140,6 +190,16 @@ enum Hit {
     /// Studio: a place at the foot, and the black Play of a tape.
     Place(usize),
     PlayAll,
+    /// Native Generate view controls.
+    GenMode(usize),
+    GenStation,
+    GenLength,
+    GenCountDec,
+    GenCountInc,
+    GenPreset(usize),
+    GenSubmit,
+    GenStop,
+    GenPickerRow(usize),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -176,14 +236,35 @@ struct Down {
 
 /// What a key gives as it goes down (fp-button's `pressable`): every strong, accent and square
 /// key "press" (the Generate keys, the play key, the square keys: back, close, the mini
-/// player's, the one that clears the search); a tile, a row, the previous and next keys nothing.
+/// player's, the one that clears the search, hearts, status/save/stepper keys); a tile, a row,
+/// the previous and next keys nothing.
 fn press_feel(hit: Hit) -> Option<&'static str> {
     match hit {
         // the accent key and the strong one
-        Hit::Generate | Hit::Play | Hit::PlayAll => fp::feel::key_press(true, false),
-        Hit::Back | Hit::Close | Hit::MiniKey | Hit::Clear => fp::feel::key_press(false, true),
+        Hit::Generate | Hit::FavSaveAll | Hit::GenSubmit | Hit::Play | Hit::PlayAll => fp::feel::key_press(true, false),
+        Hit::Back
+        | Hit::Close
+        | Hit::MiniKey
+        | Hit::Clear
+        | Hit::MacStatus
+        | Hit::SaveAll
+        | Hit::RowHeart(_)
+        | Hit::PlayerHeart
+        | Hit::GenCountDec
+        | Hit::GenCountInc
+        | Hit::GenPreset(_)
+        | Hit::GenStop => fp::feel::key_press(false, true),
+        Hit::GenMode(_) => Some("tick"),
         Hit::Prev | Hit::Next => fp::feel::key_press(false, false),
-        Hit::Search | Hit::Item(_) | Hit::Row(_) | Hit::Mini | Hit::Offer | Hit::Place(_) => None,
+        Hit::Search
+        | Hit::Item(_)
+        | Hit::Row(_)
+        | Hit::Mini
+        | Hit::Offer
+        | Hit::GenStation
+        | Hit::GenLength
+        | Hit::GenPickerRow(_)
+        | Hit::Place(_) => None,
     }
 }
 
@@ -307,6 +388,134 @@ fn tile_height() -> f32 {
 
 fn row_height() -> f32 {
     fp::look().control_lg
+}
+
+/// Height of the full-width featured Favorites category tile at the top of the Genres shelf.
+fn fav_height() -> f32 {
+    tile_height()
+}
+
+/// Preset track counts in Batch generation mode.
+const GEN_PRESETS: [u32; 4] = [3, 5, 10, 20];
+
+/// Shared vertical layout for the native Faceplate Generate view (`View::Generate`),
+/// used by both hit-testing and drawing so targets always match rendered geometry.
+struct GenLayout {
+    seg_y: f32,
+    list_y: f32,
+    row_h: f32,
+    tracks_label_y: f32,
+    stepper_y: f32,
+    presets_y: f32,
+    presets_h: f32,
+    status_y: f32,
+    status_h: f32,
+    stop_y: f32,
+    stop_h: f32,
+    submit_y: f32,
+    submit_h: f32,
+}
+
+impl GenLayout {
+    fn compute(f: &fp::Typography, mode: usize) -> Self {
+        let top = parts::head_foot(true, 0.0);
+        let seg_y = top;
+        let list_y = seg_y + size::CONTROL_MD + layout::STACK_MD;
+        let row_h = fp::look().row;
+        let list_end = list_y + 2.0 * row_h;
+        let tracks_label_y = list_end + layout::STACK_MD;
+        let stepper_y = tracks_label_y + parts::group_label_height(f, "Tracks", FULL);
+        let presets_y = stepper_y + size::CONTROL_MD + layout::SEAM;
+        let presets_h = space::S40;
+        let config_end = match mode {
+            0 => list_end,
+            1 => presets_y + presets_h,
+            _ => list_y + 116.0,
+        };
+        let status_y = config_end + layout::STACK_MD;
+        let status_h = row_h;
+        let submit_h = Size::Key.height();
+        let submit_y = kit::foot() - submit_h;
+        let stop_h = size::CONTROL_MD;
+        let stop_y = submit_y - layout::SEAM - stop_h;
+        Self {
+            seg_y,
+            list_y,
+            row_h,
+            tracks_label_y,
+            stepper_y,
+            presets_y,
+            presets_h,
+            status_y,
+            status_h,
+            stop_y,
+            stop_h,
+            submit_y,
+            submit_h,
+        }
+    }
+}
+
+/// Whether the Mac status indicates an active generation / overnight job.
+fn is_mac_generating(mac_status: &str) -> bool {
+    !mac_status.is_empty()
+        && (mac_status.contains("Generating")
+            || mac_status.contains("Requested")
+            || mac_status.contains("Overnight"))
+}
+
+/// Whether the secondary Stop / Disarm key should be shown on the Generate screen.
+fn gen_show_stop(s: &Scene) -> bool {
+    s.gen_mode != 0 || is_mac_generating(s.mac_status)
+}
+
+/// Text and lamp colour for the understated Mac Locomo status pill.
+fn mac_pill_info(s: &Scene) -> (String, u32) {
+    let bx = fp::b();
+    let lamp = match s.link {
+        LinkMode::Lan => bx.active,
+        LinkMode::Relay => bx.link,
+        LinkMode::Offline => bx.ink_4,
+    };
+    let text = if !s.sync_msg.is_empty() {
+        s.sync_msg.to_string()
+    } else if is_mac_generating(s.mac_status) {
+        s.mac_status.to_string()
+    } else {
+        s.link.label().to_string()
+    };
+    (text, lamp)
+}
+
+/// Frame `(x, y, w, h)` and fitted label for the Mac status pill in a screen's header.
+fn mac_pill_frame(f: &fp::Typography, s: &Scene, y: f32, max_w: f32) -> ((f32, f32, f32, f32), String, u32) {
+    let (label, lamp) = mac_pill_info(s);
+    let style = fp::t().caption;
+    let icon_side = 13.0;
+    let lamp_part = space::S12 + size::LAMP_MD + space::S8;
+    let trail_part = space::S8 + icon_side + space::S12;
+    let text_room = (max_w - lamp_part - trail_part).max(24.0);
+    let shown = f.fit(style, &label, text_room);
+    let w = (lamp_part + f.width(style, &shown) + trail_part).ceil().min(max_w);
+    let x = layout::MARGIN + FULL - w;
+    ((x, y, w, size::CONTROL_SM), shown, lamp)
+}
+
+/// Compact "Save All" button width inside the Favorites card.
+fn fav_save_all_width(f: &fp::Typography) -> f32 {
+    (f.width(fp::t().caption, "Save All") + size::ICON_XS + space::S4 + 2.0 * space::S12).ceil().max(88.0)
+}
+
+/// Left edge of the heart toggle touch target on a track row.
+fn row_heart_hit_left() -> f32 {
+    layout::MARGIN + FULL - size::TARGET - space::S4
+}
+
+/// Whether the Favorites page footer key should offer "Save all offline" instead of "Generate a track".
+fn fav_footer_save_all(s: &Scene) -> bool {
+    matches!(s.view, View::Playlist(PlaylistKind::Favorites))
+        && s.link.is_connected()
+        && !tapes::uncached_favorite_ids(s.tracks, s.local_ids).is_empty()
 }
 
 /// A line whose height is a share of its size (`line-height: 1.2`), as the mini player and
@@ -503,13 +712,15 @@ impl Music {
     }
 
     /// What the first screen or a genre's screen shows, and where. The first screen: the
-    /// genres, two to a row, in their fixed order; with words in the field, the genres that
-    /// have them in their name, then every tape that has them in its name or in a track's
-    /// title. A genre's screen: its mixtapes, one under the other.
+    /// featured Favorites card at the top, followed by the genres, two to a row, in their
+    /// fixed order; with words in the field, Favorites if it matches, the genres that have
+    /// them in their name, then every tape that has them in its name or in a track's title.
+    /// A genre's screen: its mixtapes, one under the other.
     fn shelf<'a>(&self, s: &Scene<'a>) -> Shelf<'a> {
         let (genres, tapes) = (tapes::genres(s.tracks), tapes::tapes(s.tracks));
         let q = self.search.trim().to_lowercase();
         let has = |v: &str| v.to_lowercase().contains(&q);
+        let show_fav = genre_page(s.view).is_none() && (q.is_empty() || "favorites".contains(&q));
         let (grid, list): (Vec<usize>, Vec<usize>) = match genre_page(s.view) {
             Some(g) => (Vec::new(), (0..tapes.len()).filter(|&i| tapes[i].genre == g).collect()),
             None if q.is_empty() => ((0..genres.len()).collect(), Vec::new()),
@@ -522,10 +733,16 @@ impl Music {
         let half = kit::columns(0, 2).1;
         let mut items = Vec::new();
         let mut y = 0.;
+        if show_fav {
+            let fh = fav_height();
+            items.push((Item::Favorites, layout::MARGIN, y, FULL, fh));
+            y += fh + layout::SEAM;
+        }
+        let grid_top = y;
         for (n, &g) in grid.iter().enumerate() {
             let x = kit::columns(2 * (n % 2), 2).0;
-            items.push((Item::Genre(g), x, (n / 2) as f32 * (half + layout::SEAM), half, half));
-            y = (n / 2 + 1) as f32 * (half + layout::SEAM);
+            items.push((Item::Genre(g), x, grid_top + (n / 2) as f32 * (half + layout::SEAM), half, half));
+            y = grid_top + (n / 2 + 1) as f32 * (half + layout::SEAM);
         }
         for &t in &list {
             items.push((Item::Tape(t), layout::MARGIN, y, FULL, tile_height()));
@@ -586,6 +803,11 @@ impl Music {
     /// The top of the deck's key, the top of the mini player if there is one, and the window
     /// the list scrolls in.
     fn list_frame(&self, s: &Scene) -> (f32, Option<f32>, (f32, f32)) {
+        if *s.view == View::Generate {
+            let top = parts::head_foot(true, 0.0);
+            let key = kit::foot() - Size::Key.height();
+            return (key, None, (top, kit::foot() - layout::SEAM));
+        }
         if Self::studio() {
             let (top, bottom) = self.s_window(s);
             return (bottom, None, (top, bottom));
@@ -625,11 +847,24 @@ impl Music {
     }
 
     fn most_scroll(&self, s: &Scene) -> f32 {
-        if Self::studio() {
+        if Self::studio() && *s.view != View::Generate {
             return self.s_most_scroll(s);
         }
         let (_, _, (top, bottom)) = self.list_frame(s);
-        let height = if rows_page(s.view) { s.filtered.len() as f32 * (row_height() + layout::SEAM) - layout::SEAM } else { self.shelf(s).height };
+        if *s.view == View::Generate {
+            let Some(picker) = s.gen_picker else { return 0. };
+            let count = match picker {
+                Picker::Station => STATIONS.len(),
+                Picker::Length => ui::LENGTHS.len(),
+            };
+            let height = count as f32 * fp::look().row;
+            return (height + space::S24 + layout::STACK_LG - (bottom - top)).max(0.);
+        }
+        let height = if rows_page(s.view) {
+            (s.filtered.len() as f32 * (row_height() + layout::SEAM) - layout::SEAM).max(0.)
+        } else {
+            self.shelf(s).height
+        };
         // under the last tile or row: the list's own 24 (`.mu-genres`, `.mu-shelf`, `.mu-tracks`)
         // and the display zone's 24 (`fp-display`: bottom padding stack-lg); music-genres-end
         // measures the last row's foot 48 over the window's
@@ -637,7 +872,7 @@ impl Music {
     }
 
     fn hit(&self, s: &Scene, x: f32, y: f32) -> Option<Hit> {
-        if Self::studio() {
+        if Self::studio() && *s.view != View::Generate {
             return self.s_hit(s, x, y);
         }
         let across = (layout::MARGIN..layout::MARGIN + FULL).contains(&x);
@@ -647,8 +882,82 @@ impl Music {
             if x < layout::MARGIN + size::CONTROL_SM + grow + space::S16 && y >= parts::TOP && y < parts::TOP + size::CONTROL_MD {
                 return Some(Hit::Close);
             }
+            if s.current.is_some()
+                && x >= layout::MARGIN + FULL - size::CONTROL_SM - grow - space::S16
+                && y >= parts::TOP
+                && y < parts::TOP + size::CONTROL_MD
+            {
+                return Some(Hit::PlayerHeart);
+            }
             if across && y >= p.keys && y < p.keys + fp::look().key {
                 return Some(if x < kit::columns(1, 2).0 { Hit::Prev } else if x >= kit::columns(3, 1).0 { Hit::Next } else { Hit::Play });
+            }
+            return None;
+        }
+        if *s.view == View::Generate {
+            if parts::back_hit(x, y) {
+                return Some(Hit::Back);
+            }
+            if let Some(picker) = s.gen_picker {
+                if !across {
+                    return None;
+                }
+                let (_, _, (top, bottom)) = self.list_frame(s);
+                if y < top || y >= bottom {
+                    return None;
+                }
+                let row_h = fp::look().row;
+                let count = match picker {
+                    Picker::Station => STATIONS.len(),
+                    Picker::Length => ui::LENGTHS.len(),
+                };
+                let n = ((y - top + self.scroll.offset()) / row_h) as usize;
+                return (n < count).then_some(Hit::GenPickerRow(n));
+            }
+            let ((px, py, _pw, ph), _, _) = mac_pill_frame(&self.k.f, s, parts::BACK.1, 260.0);
+            if x >= px - space::S8 && x <= layout::MARGIN + FULL + space::S4 && y >= parts::TOP && y < py + ph + space::S8 {
+                return Some(Hit::MacStatus);
+            }
+            if !across {
+                return None;
+            }
+            let g = GenLayout::compute(&self.k.f, s.gen_mode);
+            if y >= g.seg_y && y < g.seg_y + size::CONTROL_MD {
+                return Some(Hit::GenMode(parts::segment_at(x, layout::MARGIN, FULL, 3)));
+            }
+            if s.gen_mode != 2 {
+                if y >= g.list_y && y < g.list_y + g.row_h {
+                    return Some(Hit::GenStation);
+                }
+                if y >= g.list_y + g.row_h && y < g.list_y + 2.0 * g.row_h {
+                    return Some(Hit::GenLength);
+                }
+            }
+            if s.gen_mode == 1 {
+                if y >= g.stepper_y && y < g.stepper_y + size::CONTROL_MD {
+                    let (x0, w0) = kit::columns(0, 1);
+                    let (x3, w3) = kit::columns(3, 1);
+                    if x >= x0 && x < x0 + w0 {
+                        return Some(Hit::GenCountDec);
+                    }
+                    if x >= x3 && x < x3 + w3 {
+                        return Some(Hit::GenCountInc);
+                    }
+                }
+                if y >= g.presets_y && y < g.presets_y + g.presets_h {
+                    for i in 0..GEN_PRESETS.len() {
+                        let (cx, cw) = kit::columns(i, 1);
+                        if x >= cx && x < cx + cw {
+                            return Some(Hit::GenPreset(i));
+                        }
+                    }
+                }
+            }
+            if gen_show_stop(s) && y >= g.stop_y && y < g.stop_y + g.stop_h {
+                return Some(Hit::GenStop);
+            }
+            if y >= g.submit_y && y < g.submit_y + g.submit_h {
+                return Some(Hit::GenSubmit);
             }
             return None;
         }
@@ -656,13 +965,20 @@ impl Music {
         if page && parts::back_hit(x, y) {
             return Some(Hit::Back);
         }
+        if !page {
+            let pill_y = parts::title_top(false) + (fp::t().readout_md.line - size::CONTROL_SM) / 2.0;
+            let ((px, _, _, _), _, _) = mac_pill_frame(&self.k.f, s, pill_y, 204.0);
+            if x >= px - space::S8 && x <= layout::MARGIN + FULL + space::S4 && y >= parts::TOP && y < Self::search_top() {
+                return Some(Hit::MacStatus);
+            }
+        }
         let (_, mini, (top, bottom)) = self.list_frame(s);
         if !across {
             return None;
         }
         let (key_top, key_h, _) = self.key_box(s);
         if y >= key_top && y < key_top + key_h {
-            return Some(Hit::Generate);
+            return Some(if fav_footer_save_all(s) { Hit::FavSaveAll } else { Hit::Generate });
         }
         if !page && y >= Self::search_top() && y < Self::search_top() + size::CONTROL_MD {
             return Some(if !self.search.is_empty() && parts::search_clear_hit(x, layout::MARGIN, FULL) { Hit::Clear } else { Hit::Search });
@@ -677,17 +993,39 @@ impl Music {
         if rows_page(s.view) {
             let step = row_height() + layout::SEAM;
             let n = (at / step) as usize;
-            return (n < s.filtered.len() && at - n as f32 * step < row_height()).then_some(Hit::Row(n));
+            if n < s.filtered.len() && at - n as f32 * step < row_height() {
+                return Some(if x >= row_heart_hit_left() { Hit::RowHeart(n) } else { Hit::Row(n) });
+            }
+            return None;
         }
         let shelf = self.shelf(s);
         if !page && shelf.items.is_empty() && parts::offer_hit(x, y, layout::MARGIN, top - self.scroll.offset(), FULL) {
             return Some(Hit::Offer);
         }
-        shelf.items.iter().position(|&(_, ix, iy, w, h)| x >= ix && x < ix + w && at >= iy && at < iy + h).map(Hit::Item)
+        let found = shelf.items.iter().position(|&(_, ix, iy, w, h)| x >= ix && x < ix + w && at >= iy && at < iy + h);
+        if let Some(idx) = found {
+            if let (Item::Favorites, ix, iy, _, ih) = shelf.items[idx] {
+                if s.link.is_connected() && !tapes::uncached_favorite_ids(s.tracks, s.local_ids).is_empty() {
+                    let btn_w = fav_save_all_width(&self.k.f);
+                    let btn_h = size::CONTROL_SM;
+                    let btn_left = ix + layout::PAD_LG;
+                    let btn_top = iy + ih - layout::PAD_LG - btn_h;
+                    if x >= btn_left - space::S4
+                        && x <= btn_left + btn_w + space::S4
+                        && at >= btn_top - space::S4
+                        && at <= btn_top + btn_h + space::S4
+                    {
+                        return Some(Hit::SaveAll);
+                    }
+                }
+            }
+            return Some(Hit::Item(idx));
+        }
+        None
     }
 
     fn drag_at(&self, s: &Scene, x: f32, y: f32) -> Drag {
-        if Self::studio() {
+        if Self::studio() && *s.view != View::Generate {
             return self.s_drag_at(s, x, y);
         }
         if *s.view == View::NowPlaying {
@@ -703,6 +1041,9 @@ impl Music {
             } else {
                 Drag::None
             };
+        }
+        if *s.view == View::Generate && s.gen_picker.is_none() {
+            return Drag::None;
         }
         let (_, _, (top, bottom)) = self.list_frame(s);
         if y >= top && y < bottom { Drag::Scroll } else { Drag::None }
@@ -743,7 +1084,11 @@ impl Music {
                 self.pressed = self.hit(s, x, y);
                 let mut drag = self.drag_at(s, x, y);
                 // a page from the right is drawn back by the strip at its left edge
-                if matches!(s.view, View::Playlist(_)) && x < gesture::EDGE_WIDTH && y >= parts::TOP && matches!(drag, Drag::Scroll | Drag::None) {
+                if (matches!(s.view, View::Playlist(_)) || (*s.view == View::Generate && s.gen_picker.is_none()))
+                    && x < gesture::EDGE_WIDTH
+                    && y >= parts::TOP
+                    && matches!(drag, Drag::Scroll | Drag::None)
+                {
                     drag = Drag::Edge(drag == Drag::Scroll);
                 }
                 let t_us = fp::scroll::stamp(self.stamp, now);
@@ -982,23 +1327,37 @@ impl Music {
                     }
                     _ => self.set_typing(false),
                 }
-                if Self::studio() && !matches!(hit, Hit::Row(_) | Hit::Back | Hit::Close | Hit::Mini | Hit::MiniKey | Hit::Play | Hit::Prev | Hit::Next) {
+                if Self::studio() && *s.view != View::Generate && !matches!(hit, Hit::Row(_) | Hit::Back | Hit::Close | Hit::Mini | Hit::MiniKey | Hit::Play | Hit::Prev | Hit::Next) {
                     asked.extend(self.s_action(hit, s));
                     return asked;
                 }
                 asked.push(match hit {
                     Hit::Search | Hit::Clear | Hit::Place(_) => return asked,
                     Hit::PlayAll => Action::PlayRow(0),
+                    Hit::MacStatus => Action::RefreshLibrary,
+                    Hit::SaveAll | Hit::FavSaveAll => Action::SyncFavorites,
                     Hit::Item(n) => {
                         let shelf = self.shelf(s);
                         match shelf.items.get(n) {
+                            Some((Item::Favorites, ..)) => Action::OpenFavorites,
                             Some((Item::Genre(g), ..)) => Action::OpenGenre(shelf.genres[*g].to_owned()),
                             Some((Item::Tape(t), ..)) => Action::OpenTape(shelf.tapes[*t].genre.to_owned(), shelf.tapes[*t].name.clone()),
                             None => return asked,
                         }
                     }
                     Hit::Row(n) => Action::PlayRow(n),
-                    Hit::Back => Action::Back,
+                    Hit::RowHeart(n) => match s.filtered.get(n).and_then(|&i| s.tracks.get(i)) {
+                        Some(t) => Action::ToggleFavorite(t.id.clone()),
+                        None => return asked,
+                    },
+                    Hit::PlayerHeart => Action::ToggleCurrentFavorite,
+                    Hit::Back => {
+                        if *s.view == View::Generate && s.gen_picker.is_some() {
+                            Action::GenClosePicker
+                        } else {
+                            Action::Back
+                        }
+                    }
                     Hit::Close => Action::ClosePlayer,
                     Hit::Mini => Action::OpenPlayer,
                     Hit::MiniKey | Hit::Play => Action::Toggle,
@@ -1010,11 +1369,24 @@ impl Music {
                         fp::feel::haptic("press");
                         Action::Ask(format!("Make me a mixtape: {}", self.search.trim()))
                     }
-                    Hit::Generate => Action::Ask(match s.view {
-                        View::Playlist(PlaylistKind::Genre(g)) => format!("Make me a mixtape of {g}"),
-                        View::Playlist(kind) => format!("Make a new track for the mixtape “{}”", kind.title()),
-                        _ => "Make me a new mixtape".into(),
+                    Hit::Generate => Action::OpenGenerate(match s.view {
+                        View::Playlist(PlaylistKind::Genre(g)) => Some(g.clone()),
+                        View::Playlist(PlaylistKind::Tape(g, _)) => Some(g.clone()),
+                        _ => None,
                     }),
+                    Hit::GenMode(m) => Action::GenMode(m),
+                    Hit::GenStation => Action::GenOpenStationPicker,
+                    Hit::GenLength => Action::GenOpenLengthPicker,
+                    Hit::GenCountDec => Action::GenCount(s.gen_count.saturating_sub(1).max(1)),
+                    Hit::GenCountInc => Action::GenCount((s.gen_count + 1).min(100)),
+                    Hit::GenPreset(i) => Action::GenCount(GEN_PRESETS[i.min(GEN_PRESETS.len() - 1)]),
+                    Hit::GenSubmit => Action::GenStart,
+                    Hit::GenStop => Action::GenStop,
+                    Hit::GenPickerRow(i) => match s.gen_picker {
+                        Some(Picker::Station) => Action::GenSelectStation(i),
+                        Some(Picker::Length) => Action::GenSelectLength(i),
+                        None => return asked,
+                    },
                 });
             }
             _ => {}
@@ -1102,7 +1474,7 @@ impl Music {
             View::Stations | View::Playlist(PlaylistKind::Genre(_)) => self.draw_shelf(cv, s),
             View::Playlist(_) => self.draw_tape(cv, s),
             View::NowPlaying => self.draw_player(cv, s),
-            View::Generate => {}
+            View::Generate => self.draw_generate(cv, s),
         }
         if (self.typing || self.keys.moving()) && *s.view == View::Stations {
             self.keys.draw(cv, self.k.fonts())
@@ -1111,7 +1483,34 @@ impl Music {
         }
     }
 
-    /// The first screen (the genres, or what a search finds) and a genre's screen (its mixtapes).
+    /// Understated Faceplate Mac Locomo status pill (lamp, link/progress text, refresh icon).
+    fn draw_mac_pill(&self, cv: &mut Canvas, s: &Scene, y: f32, max_w: f32) {
+        let (f, bx) = (&self.k.f, fp::b());
+        let ((x, y, w, h), shown, lamp) = mac_pill_frame(f, s, y, max_w);
+        let held = self.pressed == Some(Hit::MacStatus);
+        let travel = self.travel(Hit::MacStatus);
+        fp::plate(
+            cv,
+            fp::bounds(x + travel, y + travel, w - 2.0 * travel, h - 2.0 * travel),
+            if held { bx.key_pressed } else { bx.key },
+        );
+        let lx = x + space::S12 + size::LAMP_MD / 2.0;
+        parts::lamp(cv, lx, y + h / 2.0, size::LAMP_MD, lamp);
+        let style = fp::t().caption;
+        let tx = x + space::S12 + size::LAMP_MD + space::S8;
+        f.label(cv, style, &shown, tx, y + (h - style.line) / 2.0, bx.ink_1);
+        let icon_side = 13.0;
+        fp::icon(
+            cv,
+            "refresh",
+            x + w - space::S12 - icon_side,
+            y + (h - icon_side) / 2.0,
+            icon_side,
+            bx.ink_2,
+        );
+    }
+
+    /// The first screen (Favorites + genres, or what a search finds) and a genre's screen (its mixtapes).
     fn draw_shelf(&mut self, cv: &mut Canvas, s: &Scene) {
         let genre = genre_page(s.view);
         match genre {
@@ -1121,6 +1520,8 @@ impl Music {
             }
             None => {
                 parts::title(cv, &self.k.f, "Music", false);
+                let pill_y = parts::title_top(false) + (fp::t().readout_md.line - size::CONTROL_SM) / 2.0;
+                self.draw_mac_pill(cv, s, pill_y, 204.0);
                 parts::search(cv, &self.k.f, layout::MARGIN, Self::search_top(), FULL, "Search music", &self.search, self.typing);
             }
         }
@@ -1149,6 +1550,7 @@ impl Music {
             }
             let held = self.pressed == Some(Hit::Item(n));
             match item {
+                Item::Favorites => self.favorites_tile(cv, s, x, y, w, h, held),
                 Item::Genre(g) => self.genre_tile(cv, s, shelf.genres[g], g, x, y, w, h, held),
                 // searching, a tape's fine line begins with its genre
                 Item::Tape(t) => self.tape_tile(cv, s, &shelf.tapes[t], x, y, w, h, held, genre.is_none()),
@@ -1165,6 +1567,82 @@ impl Music {
         let word = if genre.is_some() { "Generate a tape" } else { "Generate" };
         // the accent key: lit from its corner and grained (round 25, `parts::key_plate`)
         kit::key_toned_moving(cv, &self.k.f, layout::MARGIN, key_top, FULL, key_h, size, word, Some("plus"), Tone::Accent, held, self.travel(Hit::Generate));
+    }
+
+    /// Full-width featured Favorites category tile at the top of the Genres screen,
+    /// matching the Faceplate genre bento tiles with wonderdawg's dot-matrix heart-headphones
+    /// illustration on the right, title + offline count on the left, and Save All when uncached.
+    #[allow(clippy::too_many_arguments)]
+    fn favorites_tile(&self, cv: &mut Canvas, s: &Scene, x: f32, y: f32, w: f32, h: f32, held: bool) {
+        let (f, bx) = (&self.k.f, fp::b());
+        let favs = tapes::favorites(s.tracks, s.local_ids);
+        let travel = if held { press::TRAVEL } else { 0.0 };
+        fp::plate(
+            cv,
+            fp::bounds(x + travel, y + travel, w - 2.0 * travel, h - 2.0 * travel),
+            if held { bx.key_pressed } else { bx.key },
+        );
+        let ink = if held { bx.ink_1 } else { bx.ink_2 };
+
+        // Right-side wonderdawg heart-headphones dot-matrix widget (matches genre marks style)
+        let art_side = (h - 2.0 * layout::PAD).clamp(84.0, 112.0);
+        let art_x = x + w - layout::PAD_LG - art_side;
+        let art_y = y + (h - art_side) / 2.0;
+        crate::marks::draw_favorites(cv, art_x, art_y, art_side, ink);
+
+        // Live playing lamp at top right when a favorite track is active
+        let here = s.current.is_some_and(|c| c.favorite);
+        if here {
+            let lamp = if s.playing { bx.accent } else { bx.active };
+            parts::lamp(
+                cv,
+                x + w - layout::PAD_LG - size::LAMP_MD / 2.0,
+                y + layout::PAD_LG + layout::SEAM + size::LAMP_MD / 2.0,
+                size::LAMP_MD,
+                lamp,
+            );
+        }
+
+        // Top-left category heading ("Favorites") + offline track count
+        let text_left = x + layout::PAD_LG;
+        let room = (art_x - space::S12 - text_left).max(40.0);
+        let heading = fp::t().heading;
+        let fine = fp::t().fine;
+        f.label(cv, heading, &f.fit(heading, "Favorites", room), text_left, y + layout::PAD_LG, ink);
+        let summary = if favs.is_empty() {
+            "No favorites yet".to_string()
+        } else {
+            let noun = if favs.total() == 1 { "track" } else { "tracks" };
+            if favs.all_cached() {
+                format!("{} {noun} · all offline", favs.total())
+            } else {
+                format!("{} {noun} · {} offline", favs.total(), favs.cached_count)
+            }
+        };
+        f.label(cv, fine, &f.fit(fine, &summary, room), text_left, y + layout::PAD_LG + heading.line + space::S4, bx.ink_3);
+
+        // Bottom-left Save All key when uncached favorites exist and Mac is connected
+        let show_save = s.link.is_connected() && favs.uncached_count() > 0;
+        if show_save {
+            let btn_w = fav_save_all_width(f).min(room);
+            let btn_h = size::CONTROL_SM;
+            let by_btn = y + h - layout::PAD_LG - btn_h;
+            let save_held = self.pressed == Some(Hit::SaveAll);
+            kit::key_toned_moving(
+                cv,
+                f,
+                text_left,
+                by_btn,
+                btn_w,
+                btn_h,
+                Size::Sm,
+                "Save All",
+                Some("download"),
+                Tone::Strong,
+                save_held,
+                self.travel(Hit::SaveAll),
+            );
+        }
     }
 
     /// A genre: Home's own square half tile (`fp-app span="2" rows="2" wrap`). Its name at
@@ -1225,16 +1703,90 @@ impl Music {
 
     fn draw_tape(&mut self, cv: &mut Canvas, s: &Scene) {
         let View::Playlist(kind) = s.view else { return };
+        let is_favorites = matches!(kind, PlaylistKind::Favorites);
         parts::back_moving(cv, self.pressed == Some(Hit::Back), self.travel(Hit::Back));
         parts::title(cv, &self.k.f, kind.title(), true);
+        if is_favorites {
+            let favs = tapes::favorites(s.tracks, s.local_ids);
+            if !favs.is_empty() {
+                let cap = fp::t().caption;
+                let summary = if favs.all_cached() {
+                    format!("{} · all offline", favs.total())
+                } else {
+                    format!("{}/{} offline", favs.cached_count, favs.total())
+                };
+                self.k.f.label_end(
+                    cv,
+                    cap,
+                    &summary,
+                    layout::MARGIN + FULL,
+                    parts::BACK.1 + (size::CONTROL_SM - cap.line) / 2.0,
+                    fp::g().ink_2,
+                );
+            }
+        }
         let (key, mini, (top, bottom)) = self.list_frame(s);
         let clip = cv.clip();
         let window = clip.intersect(fp::bounds(layout::MARGIN, top, FULL, bottom - top));
         cv.set_clip(window);
         let (bx, h) = (fp::b(), row_height());
+        let max_off = self.most_scroll(s);
+        if self.down.is_none() && !self.scroll.moving() && self.scroll.offset() > max_off {
+            self.scroll.set(max_off);
+        }
         // the list stands at its offset on whole device pixels, its words moved with it
         let off = fp::snap(self.scroll.offset());
         let shift = cv.shift_by(-fp::px(off));
+        if s.filtered.is_empty() {
+            cv.set_shift_y(shift);
+            let style = fp::t().readout_sm;
+            let cap = fp::t().caption;
+            let empty_title = if is_favorites { "No favorites yet" } else { "No tracks" };
+            let empty_sub = if is_favorites { "Tap the heart on any track to keep it here." } else { "" };
+            self.k.f.label(cv, style, empty_title, layout::MARGIN + layout::PAD, top, fp::g().ink_1);
+            if !empty_sub.is_empty() {
+                self.k.f.label(cv, cap, empty_sub, layout::MARGIN + layout::PAD, top + style.line + space::S8, fp::g().ink_2);
+            }
+            cv.set_clip(clip);
+            parts::round_window(cv, layout::MARGIN, top, FULL, bottom - top);
+            if let Some(y) = mini {
+                self.mini(cv, s, y)
+            }
+            if fav_footer_save_all(s) {
+                kit::key_toned_moving(
+                    cv,
+                    &self.k.f,
+                    layout::MARGIN,
+                    key,
+                    FULL,
+                    Size::Lg.height(),
+                    Size::Lg,
+                    "Save all offline",
+                    Some("download"),
+                    Tone::Strong,
+                    self.pressed == Some(Hit::FavSaveAll),
+                    self.travel(Hit::FavSaveAll),
+                );
+            } else {
+                kit::key_toned_moving(
+                    cv,
+                    &self.k.f,
+                    layout::MARGIN,
+                    key,
+                    FULL,
+                    Size::Lg.height(),
+                    Size::Lg,
+                    "Generate a track",
+                    Some("plus"),
+                    Tone::Accent,
+                    self.pressed == Some(Hit::Generate),
+                    self.travel(Hit::Generate),
+                );
+            }
+            return;
+        }
+        let heart_side = size::CONTROL_SM;
+        let heart_x = layout::MARGIN + FULL - space::S8 - heart_side;
         for (row, &i) in s.filtered.iter().enumerate() {
             let y = top + row as f32 * (h + layout::SEAM) - off;
             if y + h < top || y > bottom {
@@ -1244,15 +1796,82 @@ impl Music {
             fp::plate(cv, fp::bounds(layout::MARGIN, y, FULL, h), if self.pressed == Some(Hit::Row(row)) { bx.key_pressed } else { bx.key });
             // the track's own picture; the one that plays is drawn in the first ink, and lives
             let now = s.current.is_some_and(|c| c.id == t.id);
+            let cached = library::is_cached(&t.id, s.local_ids);
+            let downloading = s.downloading_id == Some(t.id.as_str());
             let picture = space::S40;
             let left = layout::MARGIN + layout::PAD;
             self.grille(cv, t, s, left, y + (h - picture) / 2., picture, HOLES_ROW, if now { bx.ink_1 } else { bx.ink_2 });
-            let (name, data) = (tight(fp::t().label, 1.2), fp::t().data);
-            let (right, length) = (layout::MARGIN + FULL - layout::PAD_LG, time(t.duration_ms));
+            let (name, sub_style, data) = (tight(fp::t().label, 1.2), micro(), fp::t().data);
+            let length = time(t.duration_ms);
+            let dur_right = heart_x - space::S8;
             let text_left = left + picture + space::S12;
-            let room = right - self.k.f.width(data, &length) - space::S12 - text_left;
-            self.k.f.label(cv, name, &self.k.f.fit(name, &t.title, room), text_left, y + (h - name.line) / 2., bx.ink_1);
-            self.k.f.label_end(cv, data, &length, right, y + (h - data.line) / 2., bx.ink_2);
+            let room = (dur_right - self.k.f.width(data, &length) - space::S12 - text_left).max(24.0);
+            let sub_info: Option<(String, u32, bool)> = if downloading {
+                Some(("Downloading…".into(), bx.accent, false))
+            } else if is_favorites {
+                let status = if cached { "Offline" } else { "On Mac" };
+                let station = tapes::genre_of(t);
+                let txt = if station.is_empty() { status.into() } else { format!("{station} · {status}") };
+                Some((txt, if cached { bx.ink_2 } else { bx.ink_3 }, cached))
+            } else if !cached {
+                Some(("On Mac".into(), bx.ink_3, false))
+            } else {
+                None
+            };
+            if let Some((sub, sub_ink, dot_offline)) = sub_info {
+                let top_line = y + (h - name.line - sub_style.line) / 2.0;
+                self.k.f.label(cv, name, &self.k.f.fit(name, &t.title, room), text_left, top_line, bx.ink_1);
+                let mut sub_x = text_left;
+                let mut sub_room = room;
+                if dot_offline {
+                    let dot = size::LAMP_SM;
+                    parts::lamp(cv, sub_x + dot / 2.0, top_line + name.line + sub_style.line / 2.0, dot, bx.active);
+                    sub_x += dot + space::S4;
+                    sub_room = (sub_room - dot - space::S4).max(16.0);
+                }
+                self.k.f.label(cv, sub_style, &self.k.f.fit(sub_style, &sub, sub_room), sub_x, top_line + name.line, sub_ink);
+            } else {
+                self.k.f.label(cv, name, &self.k.f.fit(name, &t.title, room), text_left, y + (h - name.line) / 2.0, bx.ink_1);
+            }
+            self.k.f.label_end(cv, data, &length, dur_right, y + (h - data.line) / 2.0, bx.ink_2);
+            // Tactile heart toggle key at the right end of each row
+            let heart_y = y + (h - heart_side) / 2.0;
+            let heart_hit = Hit::RowHeart(row);
+            let heart_held = self.pressed == Some(heart_hit);
+            let travel = self.travel(heart_hit);
+            if t.favorite {
+                fp::plate(
+                    cv,
+                    fp::bounds(heart_x + travel, heart_y + travel, heart_side - 2.0 * travel, heart_side - 2.0 * travel),
+                    if heart_held { bx.accent_pressed } else { bx.accent_soft },
+                );
+                let icon_side = size::ICON_XS * (heart_side - 2.0 * travel) / heart_side;
+                fp::icon(
+                    cv,
+                    "heart",
+                    heart_x + (heart_side - icon_side) / 2.0,
+                    heart_y + (heart_side - icon_side) / 2.0,
+                    icon_side,
+                    if heart_held { bx.on_accent } else { bx.accent },
+                );
+            } else {
+                if heart_held || travel > 0.01 {
+                    fp::plate(
+                        cv,
+                        fp::bounds(heart_x + travel, heart_y + travel, heart_side - 2.0 * travel, heart_side - 2.0 * travel),
+                        bx.key_well,
+                    );
+                }
+                let icon_side = size::ICON_XS * (heart_side - 2.0 * travel) / heart_side;
+                fp::icon(
+                    cv,
+                    "heart",
+                    heart_x + (heart_side - icon_side) / 2.0,
+                    heart_y + (heart_side - icon_side) / 2.0,
+                    icon_side,
+                    if heart_held { bx.ink_1 } else { bx.ink_3 },
+                );
+            }
         }
         cv.set_shift_y(shift);
         cv.set_clip(clip);
@@ -1260,7 +1879,37 @@ impl Music {
         if let Some(y) = mini {
             self.mini(cv, s, y)
         }
-        kit::key(cv, &self.k.f, layout::MARGIN, key, FULL, Size::Lg, "Generate a track", Some("plus"), Tone::Accent, self.pressed == Some(Hit::Generate));
+        if fav_footer_save_all(s) {
+            kit::key_toned_moving(
+                cv,
+                &self.k.f,
+                layout::MARGIN,
+                key,
+                FULL,
+                Size::Lg.height(),
+                Size::Lg,
+                "Save all offline",
+                Some("download"),
+                Tone::Strong,
+                self.pressed == Some(Hit::FavSaveAll),
+                self.travel(Hit::FavSaveAll),
+            );
+        } else {
+            kit::key_toned_moving(
+                cv,
+                &self.k.f,
+                layout::MARGIN,
+                key,
+                FULL,
+                Size::Lg.height(),
+                Size::Lg,
+                "Generate a track",
+                Some("plus"),
+                Tone::Accent,
+                self.pressed == Some(Hit::Generate),
+                self.travel(Hit::Generate),
+            );
+        }
     }
 
     /// The mini player: what is playing, and one key.
@@ -1344,8 +1993,44 @@ impl Music {
 
     fn draw_player(&mut self, cv: &mut Canvas, s: &Scene) {
         let p = player();
-        parts::square_key_moving(cv, layout::MARGIN, parts::TOP + (size::CONTROL_MD - size::CONTROL_SM) / 2., "chevron-down", self.pressed == Some(Hit::Close), self.travel(Hit::Close));
+        let top_y = parts::TOP + (size::CONTROL_MD - size::CONTROL_SM) / 2.;
+        parts::square_key_moving(cv, layout::MARGIN, top_y, "chevron-down", self.pressed == Some(Hit::Close), self.travel(Hit::Close));
         if let Some(t) = s.current {
+            if s.downloading_id == Some(t.id.as_str()) {
+                let cap = fp::t().caption;
+                self.k.f.label_mid(
+                    cv,
+                    cap,
+                    "Downloading…",
+                    layout::MARGIN + size::CONTROL_SM + space::S8,
+                    layout::MARGIN + FULL - size::CONTROL_SM - space::S8,
+                    top_y + (size::CONTROL_SM - cap.line) / 2.0,
+                    fp::b().accent,
+                );
+            }
+            let hx = layout::MARGIN + FULL - size::CONTROL_SM;
+            let held = self.pressed == Some(Hit::PlayerHeart);
+            let travel = self.travel(Hit::PlayerHeart);
+            if t.favorite {
+                let bx = fp::b();
+                let side = size::CONTROL_SM;
+                fp::plate(
+                    cv,
+                    fp::bounds(hx + travel, top_y + travel, side - 2.0 * travel, side - 2.0 * travel),
+                    if held { bx.accent_pressed } else { bx.accent },
+                );
+                let icon_side = size::ICON_XS * (side - 2.0 * travel) / side;
+                fp::icon(
+                    cv,
+                    "heart",
+                    hx + (side - icon_side) / 2.0,
+                    top_y + (side - icon_side) / 2.0,
+                    icon_side,
+                    bx.on_accent,
+                );
+            } else {
+                parts::square_key_moving(cv, hx, top_y, "heart", held, travel);
+            }
             self.face(cv, s, t);
             self.plate(cv, s, t);
             self.scale(cv, s, t);
@@ -1361,6 +2046,204 @@ impl Music {
         key(cv, x3, w3, "next", Tone::Key, Hit::Next);
         let share = s.volume.min(15) as f32 / 15.;
         kit::bar(cv, f, layout::MARGIN, p.bar, FULL, share, &format!("{}", (share * 100.).round()), "%", "volume", &self.k);
+    }
+
+    /// Native Faceplate Round 5 Generate view: pick Single / Batch / Overnight, choose Station
+    /// and Length via native Faceplate pickers, adjust count with tactile keys, see live Mac
+    /// status, and start or stop generation directly on the Mac.
+    fn draw_generate(&mut self, cv: &mut Canvas, s: &Scene) {
+        parts::back_moving(cv, self.pressed == Some(Hit::Back), self.travel(Hit::Back));
+        if let Some(picker) = s.gen_picker {
+            let heading = match picker {
+                Picker::Station => "Station",
+                Picker::Length => "Length",
+            };
+            parts::title(cv, &self.k.f, heading, true);
+            let (_, _, (top, bottom)) = self.list_frame(s);
+            let rows: Vec<parts::Row> = match picker {
+                Picker::Station => STATIONS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &name)| parts::Row::new(name).trail(parts::Trail::Check(i == s.gen_station)))
+                    .collect(),
+                Picker::Length => ui::LENGTHS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &len)| parts::Row::new(ui::length_label(len)).trail(parts::Trail::Check(i == s.gen_length)))
+                    .collect(),
+            };
+            let pressed_row = match self.pressed {
+                Some(Hit::GenPickerRow(i)) => Some(i),
+                _ => None,
+            };
+            let clip = cv.clip();
+            cv.set_clip(clip.intersect(fp::bounds(layout::MARGIN, top, FULL, bottom - top)));
+            let off = fp::snap(self.scroll.offset());
+            let shift = cv.shift_by(-fp::px(off));
+            parts::list(cv, &self.k.f, layout::MARGIN, top - off, FULL, &rows, pressed_row);
+            cv.set_shift_y(shift);
+            cv.set_clip(clip);
+            parts::round_window(cv, layout::MARGIN, top, FULL, bottom - top);
+            return;
+        }
+        self.draw_mac_pill(cv, s, parts::BACK.1, 260.0);
+        parts::title(cv, &self.k.f, "Generate", true);
+        let (f, bx) = (&self.k.f, fp::b());
+        let g = GenLayout::compute(f, s.gen_mode);
+        let mode = s.gen_mode.min(2);
+        parts::segmented(cv, f, layout::MARGIN, g.seg_y, FULL, &["Single", "Batch", "Overnight"], mode as f32, mode, false);
+
+        if mode != 2 {
+            let station_name = STATIONS.get(s.gen_station).copied().unwrap_or(STATIONS[0]);
+            let length_name = ui::length_label(ui::LENGTHS.get(s.gen_length).copied().flatten());
+            let rows = [
+                parts::Row::new("Station").value(station_name).trail(parts::Trail::Chevron),
+                parts::Row::new("Length").value(length_name).trail(parts::Trail::Chevron),
+            ];
+            let pressed_row = match self.pressed {
+                Some(Hit::GenStation) => Some(0),
+                Some(Hit::GenLength) => Some(1),
+                _ => None,
+            };
+            parts::list(cv, f, layout::MARGIN, g.list_y, FULL, &rows, pressed_row);
+
+            if mode == 1 {
+                parts::group_label(cv, f, "Tracks", layout::MARGIN, g.tracks_label_y, FULL);
+                let (x0, w0) = kit::columns(0, 1);
+                let (x1, w1) = kit::columns(1, 2);
+                let (x3, w3) = kit::columns(3, 1);
+                kit::key_toned_moving(
+                    cv,
+                    f,
+                    x0,
+                    g.stepper_y,
+                    w0,
+                    size::CONTROL_MD,
+                    Size::Md,
+                    "",
+                    Some("minus"),
+                    Tone::Key,
+                    self.pressed == Some(Hit::GenCountDec),
+                    self.travel(Hit::GenCountDec),
+                );
+                fp::plate(cv, fp::bounds(x1, g.stepper_y, w1, size::CONTROL_MD), bx.key);
+                let count_str = format!("{}", s.gen_count);
+                let noun = if s.gen_count == 1 { " track" } else { " tracks" };
+                let (num_style, cap_style) = (fp::t().heading, fp::t().caption);
+                let total_w = f.width(num_style, &count_str) + f.width(cap_style, noun);
+                let left = x1 + (w1 - total_w) / 2.0;
+                let num_top = g.stepper_y + (size::CONTROL_MD - num_style.line) / 2.0;
+                f.label(cv, num_style, &count_str, left, num_top, bx.ink_1);
+                f.label(cv, cap_style, noun, left + f.width(num_style, &count_str), self.k.top_beside(cap_style, num_style, num_top), bx.ink_2);
+                kit::key_toned_moving(
+                    cv,
+                    f,
+                    x3,
+                    g.stepper_y,
+                    w3,
+                    size::CONTROL_MD,
+                    Size::Md,
+                    "",
+                    Some("plus"),
+                    Tone::Key,
+                    self.pressed == Some(Hit::GenCountInc),
+                    self.travel(Hit::GenCountInc),
+                );
+                for (i, &preset) in GEN_PRESETS.iter().enumerate() {
+                    let (cx, cw) = kit::columns(i, 1);
+                    let hit = Hit::GenPreset(i);
+                    let tone = if s.gen_count == preset { Tone::Strong } else { Tone::Key };
+                    kit::key_toned_moving(
+                        cv,
+                        f,
+                        cx,
+                        g.presets_y,
+                        cw,
+                        g.presets_h,
+                        Size::Sm,
+                        &format!("{preset}"),
+                        None,
+                        tone,
+                        self.pressed == Some(hit),
+                        self.travel(hit),
+                    );
+                }
+            }
+        } else {
+            // Overnight info card
+            fp::tile(cv, fp::bounds(layout::MARGIN, g.list_y, FULL, 116.0), bx.key);
+            let left = layout::MARGIN + layout::PAD_LG;
+            let top = g.list_y + layout::PAD_LG;
+            fp::icon(cv, "moon", left, top, size::ICON_MD, bx.accent);
+            let head_style = fp::t().heading;
+            f.label(cv, head_style, "Overnight Radio", left + size::ICON_MD + space::S12, top + (size::ICON_MD - head_style.line) / 2.0, bx.ink_1);
+            let cap = fp::t().caption;
+            let body = "Mac generates fresh Locomo tracks across stations while you sleep and caches them for morning.";
+            let lines = parts::wrap(f, cap, body, FULL - 2.0 * layout::PAD_LG);
+            for (i, line) in lines.iter().take(3).enumerate() {
+                f.label(cv, cap, line, left, top + size::ICON_MD + space::S12 + i as f32 * cap.line, bx.ink_2);
+            }
+        }
+
+        // Live Mac status readout card
+        let max_status_y = if gen_show_stop(s) { g.stop_y } else { g.submit_y } - layout::SEAM - g.status_h;
+        let status_y = g.status_y.min(max_status_y);
+        fp::plate(cv, fp::bounds(layout::MARGIN, status_y, FULL, g.status_h), bx.key);
+        let (_, lamp) = mac_pill_info(s);
+        let lx = layout::MARGIN + layout::PAD_LG + size::LAMP_MD / 2.0;
+        parts::lamp(cv, lx, status_y + g.status_h / 2.0, size::LAMP_MD, lamp);
+        let status_text = if !s.mac_status.is_empty() {
+            s.mac_status.to_string()
+        } else if !s.sync_msg.is_empty() {
+            s.sync_msg.to_string()
+        } else {
+            match s.link {
+                LinkMode::Lan => "Ready · connected over Wi-Fi LAN".into(),
+                LinkMode::Relay => "Ready · connected via Chariot Relay".into(),
+                LinkMode::Offline => "Mac offline · connect to generate".into(),
+            }
+        };
+        let tx = layout::MARGIN + layout::PAD_LG + size::LAMP_MD + space::S12;
+        let room = layout::MARGIN + FULL - layout::PAD_LG - tx;
+        let st_style = fp::t().label;
+        f.label(cv, st_style, &f.fit(st_style, &status_text, room), tx, status_y + (g.status_h - st_style.line) / 2.0, bx.ink_2);
+
+        if gen_show_stop(s) {
+            let stop_word = if mode == 2 { "Disarm overnight" } else { "Stop generation" };
+            kit::key_toned_moving(
+                cv,
+                f,
+                layout::MARGIN,
+                g.stop_y,
+                FULL,
+                g.stop_h,
+                Size::Md,
+                stop_word,
+                Some("stop"),
+                Tone::Key,
+                self.pressed == Some(Hit::GenStop),
+                self.travel(Hit::GenStop),
+            );
+        }
+        let (submit_word, submit_icon) = match mode {
+            0 => ("Generate track".to_string(), "plus"),
+            1 => (format!("Generate {} {}", s.gen_count, if s.gen_count == 1 { "track" } else { "tracks" }), "plus"),
+            _ => ("Arm overnight".to_string(), "moon"),
+        };
+        kit::key_toned_moving(
+            cv,
+            f,
+            layout::MARGIN,
+            g.submit_y,
+            FULL,
+            g.submit_h,
+            Size::Key,
+            &submit_word,
+            Some(submit_icon),
+            Tone::Accent,
+            self.pressed == Some(Hit::GenSubmit),
+            self.travel(Hit::GenSubmit),
+        );
     }
 
     /// While a track plays, only what moves is drawn again: the grille, the time, the scale.
@@ -1443,8 +2326,34 @@ mod tests {
         tracks
     }
 
+    fn empty_local() -> &'static HashSet<String> {
+        static EMPTY: std::sync::OnceLock<HashSet<String>> = std::sync::OnceLock::new();
+        EMPTY.get_or_init(HashSet::new)
+    }
+
     fn scene<'a>(view: &'a View, tracks: &'a [Track], filtered: &'a [usize], current: Option<&'a Track>) -> Scene<'a> {
-        Scene { view, tracks, filtered, current, playing: current.is_some(), pos_ms: 0, bands: [0.; BANDS], level: 0., volume: 12 }
+        static OFFLINE: LinkMode = LinkMode::Offline;
+        Scene {
+            view,
+            tracks,
+            filtered,
+            local_ids: empty_local(),
+            current,
+            downloading_id: None,
+            playing: current.is_some(),
+            pos_ms: 0,
+            bands: [0.; BANDS],
+            level: 0.,
+            volume: 12,
+            link: &OFFLINE,
+            sync_msg: "",
+            mac_status: "",
+            gen_mode: 0,
+            gen_station: 10,
+            gen_length: 0,
+            gen_count: 5,
+            gen_picker: None,
+        }
     }
 
     /// The reference's library (os/synth.js `library`): every genre's tapes, the built-in one
@@ -1481,14 +2390,23 @@ mod tests {
         let mut face = Music::new();
         // the head: the title, 8, the search field (98), 16, the genres (162)
         assert_eq!((Music::search_top(), face.list_frame(&scene(&first, &tracks, &[], None))), (98., (707., None, (162., 703.))));
-        // the genres: Home's square half tiles, 166 by 166, two to a row with 4 between
+        // the genres screen starts with the full-width Favorites category tile (144 high + 4 seam = 148),
+        // followed by the 18 genres as Home's square half tiles (166 by 166, two to a row with 4 between)
         let shelf = face.shelf(&scene(&first, &tracks, &[], None));
-        assert_eq!(shelf.items.len(), 18);
-        assert_eq!(&shelf.items[..3], &[(Item::Genre(0), 12., 0., 166., 166.), (Item::Genre(1), 182., 0., 166., 166.), (Item::Genre(2), 12., 170., 166., 166.)]);
-        assert_eq!((shelf.genres[8], shelf.genres[17], shelf.height), ("Lo-Fi Hip-Hop", "Cinematic Hip-Hop", 9. * 170. - 4.));
+        assert_eq!(shelf.items.len(), 19);
+        assert_eq!(
+            &shelf.items[..4],
+            &[
+                (Item::Favorites, 12., 0., 336., 144.),
+                (Item::Genre(0), 12., 148., 166., 166.),
+                (Item::Genre(1), 182., 148., 166., 166.),
+                (Item::Genre(2), 12., 318., 166., 166.),
+            ]
+        );
+        assert_eq!((shelf.genres[8], shelf.genres[17], shelf.height), ("Lo-Fi Hip-Hop", "Cinematic Hip-Hop", 148. + 9. * 170. - 4.));
         // scrolled to its end the last row's foot stands 48 over the window's (24 of the list,
-        // 24 of the display zone): music-genres-end measures it at 655 with the window to 703
-        assert_eq!(face.most_scroll(&scene(&first, &tracks, &[], None)), 9. * 170. - 4. + 48. - (703. - 162.));
+        // 24 of the display zone), shifted by the 148 px Favorites category tile + seam at the top
+        assert_eq!(face.most_scroll(&scene(&first, &tracks, &[], None)), 148. + 9. * 170. - 4. + 48. - (703. - 162.));
         // a genre's screen: its title on the page, its mixtapes, the key one module high (the
         // title's line at 92 under the back key since round 25: music-tape measures the list at 146)
         assert_eq!(face.list_frame(&scene(&genre, &tracks, &[], None)), (707., None, (146., 703.)));
@@ -1524,11 +2442,13 @@ mod tests {
         };
         let first = View::Stations;
         let s = scene(&first, &tracks, &[], None);
-        assert_eq!(tap(&mut face, &s, 100, 250), [Action::OpenGenre("Future French House".into())]);
-        assert_eq!(tap(&mut face, &s, 260, 250), [Action::OpenGenre("Latin House".into())]);
-        assert_eq!(tap(&mut face, &s, 260, 400), [Action::OpenGenre("Synth-Pop".into())]);
-        assert_eq!(tap(&mut face, &s, 180, 250), [], "the seam between two tiles is no tile");
-        assert_eq!(tap(&mut face, &s, 100, 330), [], "nor the seam between two rows");
+        // Favorites category tile occupies y = 162..306 (0..144 inside shelf); genres begin at y = 310 (148 inside shelf)
+        assert_eq!(tap(&mut face, &s, 100, 220), [Action::OpenFavorites]);
+        assert_eq!(tap(&mut face, &s, 100, 390), [Action::OpenGenre("Future French House".into())]);
+        assert_eq!(tap(&mut face, &s, 260, 390), [Action::OpenGenre("Latin House".into())]);
+        assert_eq!(tap(&mut face, &s, 260, 540), [Action::OpenGenre("Synth-Pop".into())]);
+        assert_eq!(tap(&mut face, &s, 180, 390), [], "the seam between two tiles is no tile");
+        assert_eq!(tap(&mut face, &s, 100, 478), [], "nor the seam between two rows");
         // searching: the genres with the words in their name, then the tapes that have them
         assert_eq!(tap(&mut face, &s, 100, 120), []);
         assert!(face.typing);
@@ -1537,7 +2457,15 @@ mod tests {
         }
         let found = |face: &Music| {
             let shelf = face.shelf(&s);
-            shelf.items.iter().map(|(item, ..)| match *item { Item::Genre(g) => shelf.genres[g].to_owned(), Item::Tape(t) => shelf.tapes[t].name.clone() }).collect::<Vec<_>>()
+            shelf
+                .items
+                .iter()
+                .map(|(item, ..)| match *item {
+                    Item::Favorites => "Favorites".into(),
+                    Item::Genre(g) => shelf.genres[g].to_owned(),
+                    Item::Tape(t) => shelf.tapes[t].name.clone(),
+                })
+                .collect::<Vec<_>>()
         };
         assert_eq!(found(&face), ["Workshop"]);
         face.type_key(Key::Go);
@@ -1554,15 +2482,16 @@ mod tests {
         // the search found nothing: the bar under it hands the words to the agent
         assert_eq!(tap(&mut face, &s, 180, 200), [Action::Ask("Make me a mixtape: zzz".into())]);
         face.search.clear();
-        assert_eq!(tap(&mut face, &s, 180, 750), [Action::Ask("Make me a new mixtape".into())]);
-        // nothing stands at the top right: the key that led to the older look is gone
-        assert_eq!(tap(&mut face, &s, 332, 60), []);
-        // a genre's screen: its mixtapes, back, and the key that asks for a tape of it
+        // bottom Generate key now opens the native Faceplate Generate view
+        assert_eq!(tap(&mut face, &s, 180, 750), [Action::OpenGenerate(None)]);
+        // top right now holds the understated Mac Locomo status pill (tap to refresh)
+        assert_eq!(tap(&mut face, &s, 332, 60), [Action::RefreshLibrary]);
+        // a genre's screen: its mixtapes, back, and the key that opens Generate pre-selected to that genre
         let genre = View::Playlist(PlaylistKind::Genre("Cool Jazz".into()));
         let s = scene(&genre, &tracks, &[], None);
         assert_eq!(tap(&mut face, &s, 180, 200), [Action::OpenTape("Cool Jazz".into(), "Workshop".into())]);
         assert_eq!(tap(&mut face, &s, 28, 60), [Action::Back]);
-        assert_eq!(tap(&mut face, &s, 180, 750), [Action::Ask("Make me a mixtape of Cool Jazz".into())]);
+        assert_eq!(tap(&mut face, &s, 180, 750), [Action::OpenGenerate(Some("Cool Jazz".into()))]);
         // a genre with no tape (one of Locomo's that is not one of the eighteen): one line, nothing to touch
         let empty = View::Playlist(PlaylistKind::Genre("Polka".into()));
         assert_eq!(tap(&mut face, &scene(&empty, &tracks, &[], None), 180, 200), []);
@@ -1573,7 +2502,7 @@ mod tests {
         assert_eq!(tap(&mut face, &s, 28, 60), [Action::Back]);
         assert_eq!(tap(&mut face, &s, 100, 690), [Action::OpenPlayer]);
         assert_eq!(tap(&mut face, &s, 316, 690), [Action::Toggle]);
-        assert_eq!(tap(&mut face, &s, 180, 750), [Action::Ask("Make a new track for the mixtape “Field tape”".into())]);
+        assert_eq!(tap(&mut face, &s, 180, 750), [Action::OpenGenerate(Some("Lo-Fi Hip-Hop".into()))]);
         let player = View::NowPlaying;
         let s = scene(&player, &tracks, &list, Some(&tracks[1]));
         assert_eq!(tap(&mut face, &s, 50, 700), [Action::Step(-1)]);
@@ -1613,7 +2542,9 @@ mod tests {
         let none = Vec::<&str>::new;
         let first = View::Stations;
         let s = scene(&first, &tracks, &[], None);
-        assert_eq!(tap(&mut face, &s, 100, 250), (none(), none()), "a genre tile");
+        assert_eq!(tap(&mut face, &s, 100, 310), (none(), none()), "a genre tile");
+        assert_eq!(tap(&mut face, &s, 100, 190), (none(), none()), "the Favorites card");
+        assert_eq!(tap(&mut face, &s, 332, 60), (vec!["press"], none()), "the Mac status pill");
         assert_eq!(tap(&mut face, &s, 180, 750), (vec!["press"], none()), "the accent key, as it goes down");
         face.search = "zzz".into();
         assert_eq!(tap(&mut face, &s, 180, 200), (none(), vec!["press"]), "words handed to the agent");
@@ -1858,5 +2789,178 @@ mod tests {
         // a hole takes every size in between: with full sound it is wide open, never more
         let loud = |_: f32| 1.;
         assert!(hole(1054, 21, 10, 10, 0., 1., &loud).unwrap().0 <= 1.);
+    }
+
+    #[test]
+    fn favorites_card_and_save_all_hit_testing() {
+        let _look = crate::kit::tests::wearing();
+        wear(settings_from(&[]));
+        let mut tracks = vec![
+            Track {
+                id: "mac-fav-1".into(),
+                title: "Midnight Groove".into(),
+                station: "Cool Jazz".into(),
+                duration_ms: 185_000,
+                favorite: true,
+                played: false,
+                remake: false,
+                created_at: 1_796_202_000,
+            },
+            Track {
+                id: "mac-fav-2".into(),
+                title: "Velvet Echo".into(),
+                station: "House".into(),
+                duration_ms: 210_000,
+                favorite: true,
+                played: false,
+                remake: false,
+                created_at: 1_796_202_100,
+            },
+        ];
+        let mut local = HashSet::new();
+        local.insert("mac-fav-1".into());
+        crate::synth::include(&mut tracks, &mut local);
+        let mut face = Music::new();
+        let tap = |face: &mut Music, s: &Scene, x: i32, y: i32| {
+            face.touch(TOUCH_DOWN, 2 * x, 2 * y, s);
+            face.touch(TOUCH_UP, 2 * x, 2 * y, s)
+        };
+        let stations = View::Stations;
+        let lan = LinkMode::Lan;
+        let offline = LinkMode::Offline;
+
+        // Connected + 1 uncached favorite: Save All button appears at bottom-left of Favorites category tile
+        // (y = 162..306; Save All at x = 28..126, y = 250..290); tapping top/right opens Favorites.
+        let mut s = scene(&stations, &tracks, &[], None);
+        s.local_ids = &local;
+        s.link = &lan;
+        assert_eq!(tap(&mut face, &s, 260, 220), [Action::OpenFavorites]);
+        assert_eq!(tap(&mut face, &s, 72, 270), [Action::SyncFavorites]);
+
+        // Offline: Save All is hidden, so tapping bottom-left of Favorites tile opens Favorites
+        s.link = &offline;
+        assert_eq!(tap(&mut face, &s, 72, 270), [Action::OpenFavorites]);
+
+        // Favorites page: footer offers "Save all offline" when connected + uncached, else Generate
+        let fav_view = View::Playlist(PlaylistKind::Favorites);
+        let list = [0, 1];
+        let mut sf = scene(&fav_view, &tracks, &list, Some(&tracks[0]));
+        sf.local_ids = &local;
+        sf.link = &lan;
+        assert_eq!(tap(&mut face, &sf, 180, 750), [Action::SyncFavorites]);
+        sf.link = &offline;
+        assert_eq!(tap(&mut face, &sf, 180, 750), [Action::OpenGenerate(None)]);
+
+        // Smoke-render Favorites screen (populated & empty) without panic, and verify
+        // scroll offset clamps cleanly when unfavoriting shrinks the list (including to 0).
+        let mut cv = Canvas::new(violet::W, violet::H);
+        sf.link = &lan;
+        face.scroll.set(240.0);
+        face.draw(&mut cv, &sf);
+        assert_eq!(face.scroll.offset(), face.most_scroll(&sf));
+        face.scroll.set(180.0);
+        let empty_fav = scene(&fav_view, &tracks, &[], None);
+        face.draw(&mut cv, &empty_fav);
+        assert_eq!(face.scroll.offset(), 0.0);
+    }
+
+    #[test]
+    fn heart_toggle_on_rows_and_player() {
+        use violet::faceplate::feel;
+        let _look = crate::kit::tests::wearing();
+        wear(settings_from(&[]));
+        let mut tracks = library();
+        tracks[1].favorite = true;
+        let mut face = Music::new();
+        let tap = |face: &mut Music, s: &Scene, x: i32, y: i32| {
+            face.touch(TOUCH_DOWN, 2 * x, 2 * y, s);
+            face.touch(TOUCH_UP, 2 * x, 2 * y, s)
+        };
+        let tape = View::Playlist(PlaylistKind::Tape("Lo-Fi Hip-Hop".into(), "Field tape".into()));
+        let list = [0, 1, 2, 3];
+        let s = scene(&tape, &tracks, &list, Some(&tracks[1]));
+
+        feel::record(true);
+        // Row body still plays the track (no haptic)
+        assert_eq!(tap(&mut face, &s, 180, 250), [Action::PlayRow(1)]);
+        assert!(feel::take().is_empty());
+        // Row heart key toggles favorite on that specific track ID (with press haptic)
+        assert_eq!(tap(&mut face, &s, 324, 250), [Action::ToggleFavorite(tracks[1].id.clone())]);
+        assert_eq!(feel::take(), ["press"]);
+
+        // Pocket-radio player top-right heart toggles current track favorite (top-left still closes)
+        let np = View::NowPlaying;
+        let sp = scene(&np, &tracks, &list, Some(&tracks[1]));
+        assert_eq!(tap(&mut face, &sp, 332, 60), [Action::ToggleCurrentFavorite]);
+        assert_eq!(feel::take(), ["press"]);
+        assert_eq!(tap(&mut face, &sp, 28, 60), [Action::ClosePlayer]);
+        assert_eq!(feel::take(), ["press"]);
+        feel::record(false);
+
+        // Smoke-render rows and player with both favorited and unfavorited current track
+        let mut cv = Canvas::new(violet::W, violet::H);
+        face.draw(&mut cv, &s);
+        face.draw(&mut cv, &sp);
+        let sp_unfav = scene(&np, &tracks, &list, Some(&tracks[0]));
+        face.draw(&mut cv, &sp_unfav);
+    }
+
+    #[test]
+    fn mac_status_pill_and_native_generate_view() {
+        let _look = crate::kit::tests::wearing();
+        wear(settings_from(&[]));
+        let tracks = library();
+        let mut face = Music::new();
+        let tap = |face: &mut Music, s: &Scene, x: i32, y: i32| {
+            face.touch(TOUCH_DOWN, 2 * x, 2 * y, s);
+            face.touch(TOUCH_UP, 2 * x, 2 * y, s)
+        };
+        let gen_view = View::Generate;
+        let lan = LinkMode::Lan;
+        let mut s = scene(&gen_view, &tracks, &[], None);
+        s.link = &lan;
+        s.gen_mode = 1; // Batch
+        s.gen_count = 5;
+
+        let g = GenLayout::compute(&face.k.f, s.gen_mode);
+        // Header: Back & Mac status pill
+        assert_eq!(tap(&mut face, &s, 28, 60), [Action::Back]);
+        assert_eq!(tap(&mut face, &s, 320, 60), [Action::RefreshLibrary]);
+        // Segmented mode selector
+        assert_eq!(tap(&mut face, &s, 60, (g.seg_y + 24.) as i32), [Action::GenMode(0)]);
+        assert_eq!(tap(&mut face, &s, 180, (g.seg_y + 24.) as i32), [Action::GenMode(1)]);
+        assert_eq!(tap(&mut face, &s, 300, (g.seg_y + 24.) as i32), [Action::GenMode(2)]);
+        // Station & Length pickers
+        assert_eq!(tap(&mut face, &s, 180, (g.list_y + 20.) as i32), [Action::GenOpenStationPicker]);
+        assert_eq!(tap(&mut face, &s, 180, (g.list_y + g.row_h + 20.) as i32), [Action::GenOpenLengthPicker]);
+        // Count stepper & presets
+        assert_eq!(tap(&mut face, &s, 50, (g.stepper_y + 24.) as i32), [Action::GenCount(4)]);
+        assert_eq!(tap(&mut face, &s, 300, (g.stepper_y + 24.) as i32), [Action::GenCount(6)]);
+        assert_eq!(tap(&mut face, &s, 220, (g.presets_y + 20.) as i32), [Action::GenCount(10)]);
+        // Stop & Submit
+        assert_eq!(tap(&mut face, &s, 180, (g.stop_y + 24.) as i32), [Action::GenStop]);
+        assert_eq!(tap(&mut face, &s, 180, (g.submit_y + 30.) as i32), [Action::GenStart]);
+
+        // Station picker: row selects station, Back closes picker
+        s.gen_picker = Some(Picker::Station);
+        assert_eq!(tap(&mut face, &s, 180, 170), [Action::GenSelectStation(0)]);
+        assert_eq!(tap(&mut face, &s, 28, 60), [Action::GenClosePicker]);
+
+        // Smoke-render Single, Batch, Overnight, and Pickers in light and dark looks
+        let mut cv = Canvas::new(violet::W, violet::H);
+        for mode in [0, 1, 2] {
+            s.gen_picker = None;
+            s.gen_mode = mode;
+            face.draw(&mut cv, &s);
+        }
+        s.gen_picker = Some(Picker::Station);
+        face.draw(&mut cv, &s);
+        s.gen_picker = Some(Picker::Length);
+        face.draw(&mut cv, &s);
+        wear(settings_from(&[("appearance", "dark")]));
+        s.gen_picker = None;
+        s.gen_mode = 1;
+        face.draw(&mut cv, &s);
+        wear(settings_from(&[]));
     }
 }

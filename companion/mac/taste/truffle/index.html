@@ -1,0 +1,563 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Taste · truffle.net</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Lexend+Exa:wght@300;400&family=M+PLUS+Rounded+1c:wght@400;500&display=swap">
+<style>
+  /* The canvas around the pieces, never the pieces themselves. */
+  :root { --canvas: #e9e9ec; --canvas-ink: #6e6e73; }
+  /* The taste's values, named by role. Pieces use these, so they can be lifted in one go. */
+  :root {
+    --taste-ground: #ffffff;
+    --taste-surface: #f2f2f2;
+    --taste-panel: rgba(242, 242, 242, .9);
+    --taste-ink: #000000;
+    --taste-ink-80: rgba(0, 0, 0, .8);
+    --taste-ink-soft: rgba(0, 0, 0, .6);
+    --taste-line: rgba(0, 0, 0, .1);
+    --taste-sans: "M PLUS Rounded 1c", "SF Pro Rounded", ui-rounded, system-ui, sans-serif;
+    --taste-display: "Lexend Exa", "SF Pro Expanded", system-ui, sans-serif;
+    --taste-radius: 4px;
+    --taste-ease: cubic-bezier(.22, 1, .36, 1);
+    --taste-ease-hover: cubic-bezier(.16, 1, .3, 1);
+  }
+</style>
+<script src="canvas.js"></script>
+</head>
+<body>
+<!--
+TASTE · truffle.net
+Source:   https://truffle.net (home page, 1440 desktop + 390 phone) · captured 7 December 2026
+Feels:    soft, white and hushed; one dark key on a blank page; small rounded type; motion that develops like a print
+Rules:    - Ink #000, 80% for body, 60% for secondary on #fff; bands #f2f2f2; the one dark object is a key at rgba(0,0,0,.8)
+          - One weight, 400, everywhere: body 18/27 at 80% ink, UI 13–14/1.4 +0.01em, labels 12/12 caps +0.07em
+          - Display is a wide light face kept small, 24/29 at 400; hierarchy comes from ink level and case, never size or weight
+          - Radii by size: 4 keys, 6 buttons, 8 bars and tiles, 20–22 pills, 999 docks; hairlines 1px black at 10%
+          - Hover is a fill fading in, 250ms (.16,1,.3,1), out 300ms (.22,1,.36,1); press scales to .98 in 160ms
+          - Media and captions sit in one centred column ≈ 59% wide; specs and FAQ put the title in the left half, rows in the right
+Swaps:    ABC Diatype Rounded → M PLUS Rounded 1c here, SF Pro Rounded (.rounded) in SwiftUI: licensed.
+          Truffle Round Light → Lexend Exa 300 here, SF Pro Expanded light in SwiftUI: proprietary.
+Avoid:    weights above 400, big headlines, any hue in UI chrome, grey hex text instead of black alpha, shadows deeper than 0 1px 2px at 15%
+Notes:    All pieces at 1:1 with the 1440 desktop. source.png is the reference: not committed, remove it before sharing.
+          The hero object is a video; the Signature redraws it by eye. The dock and chapter weights are scroll/JS driven, so their loop timings stand in.
+-->
+
+<!-- Source: the first desktop screen, whole. The only place the source's pictures appear. -->
+<template id="source" data-name="Source · truffle.net, first desktop screen" data-w="640">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink-soft); font: 400 13px/1.4 var(--taste-sans); letter-spacing: .01em; }
+    figure { margin: 0; padding: 20px; }
+    img { display: block; width: 100%; height: auto; border-radius: 8px; outline: 1px solid var(--taste-line); }
+    figcaption { margin-top: 10px; }
+  </style>
+  <figure>
+    <img src="source.png" alt="The source's first desktop screen: a soft grey object on white under a small wide wordmark, a dark Buy key and price below" width="1440" height="900">
+    <figcaption>truffle.net · first screen at 1440 × 900, captured 7 December 2026 · reference only</figcaption>
+  </figure>
+</template>
+
+<!-- Palette -->
+<template id="palette" data-name="Palette · white, one grey band, black in three strengths" data-w="680">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font: 400 13px/1.4 var(--taste-sans); letter-spacing: .01em; }
+    .wrap { padding: 28px; }
+    .strip { display: flex; height: 120px; border-radius: 8px; overflow: hidden; outline: 1px solid var(--taste-line); }
+    .keys { display: grid; grid-template-columns: repeat(4, 1fr); gap: 18px 16px; margin-top: 22px; }
+    .keys i { display: block; height: 28px; border-radius: 4px; margin-bottom: 8px; outline: 1px solid var(--taste-line); }
+    .role { color: var(--taste-ink-soft); }
+  </style>
+  <div class="wrap">
+    <div class="strip">
+      <div style="flex:48;background:#fff"></div>
+      <div style="flex:18;background:#f2f2f2"></div>
+      <div style="flex:12;background:radial-gradient(70% 90% at 50% 50%, #dfe8e9 0%, #bbced6 55%, #87afc1 100%)"></div>
+      <div style="flex:8;background:#d3d9db"></div>
+      <div style="flex:4;background:#f3f3f3"></div>
+      <div style="flex:3;background:#333"></div>
+      <div style="flex:3;background:#000"></div>
+      <div style="flex:2;background:#666"></div>
+      <div style="flex:2;background:#edc5c3"></div>
+    </div>
+    <div class="keys">
+      <div><i style="background:#fff"></i>#ffffff<div class="role">ground · page, 48%</div></div>
+      <div><i style="background:#f2f2f2"></i>#f2f2f2 · black 5%<div class="role">surface · spec band, 18%</div></div>
+      <div><i style="background:radial-gradient(70% 90% at 50% 50%, #dfe8e9, #87afc1)"></i>#dfe8e9 → #87afc1<div class="role">fog to sky · radial behind hardware, 12%</div></div>
+      <div><i style="background:#d3d9db"></i>#d3d9db<div class="role">cloud · on-screen UI frames, 8%</div></div>
+      <div><i style="background:#f3f3f3"></i>#f2f2f2 at 90%<div class="role">panel · docks and pills, blur 20</div></div>
+      <div><i style="background:#333"></i>black 80% · #333333<div class="role">key · Buy, header bar; body ink</div></div>
+      <div><i style="background:#000"></i>#000000<div class="role">ink · headings, labels, rules</div></div>
+      <div><i style="background:#666"></i>black 60% · #666666<div class="role">ink soft · footer, notes</div></div>
+      <div><i style="background:#595959"></i>white 20% on key · #595959<div class="role">hover face inside the key</div></div>
+      <div><i style="background:rgba(0,0,0,.07)"></i>black 7%<div class="role">button fill, active chapter</div></div>
+      <div><i style="background:rgba(0,0,0,.1)"></i>black 10%<div class="role">hairlines, rows</div></div>
+      <div><i style="background:#edc5c3"></i>#edc5c3<div class="role">blush · inside pictures only</div></div>
+    </div>
+  </div>
+</template>
+
+<!-- Fonts -->
+<template id="fonts" data-name="Fonts · a rounded grotesk and a wide light display" data-w="640">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); }
+    .card { padding: 28px; display: grid; grid-template-columns: auto 1fr; gap: 6px 28px; align-items: end; border-bottom: 1px solid var(--taste-line); }
+    .card:last-child { border-bottom: 0; }
+    .aa { font-size: 112px; line-height: .8; font-weight: 400; }
+    .set { font-size: 14px; line-height: 1.5; letter-spacing: .01em; color: var(--taste-ink-soft); word-break: break-all; }
+    .weights { grid-column: 1 / -1; margin-top: 20px; border-top: 1px solid var(--taste-line); }
+    .weights div { display: flex; justify-content: space-between; align-items: baseline; gap: 16px; padding: 10px 0; border-bottom: 1px solid var(--taste-line); font-size: 22px; }
+    .weights span { font: 400 12px/1.3 var(--taste-sans); letter-spacing: .01em; color: var(--taste-ink-soft); white-space: nowrap; }
+    .name { grid-column: 1 / -1; margin-top: 12px; font: 400 13px/1.4 var(--taste-sans); letter-spacing: .01em; color: var(--taste-ink-soft); }
+    .sans { font-family: var(--taste-sans); }
+    .disp { font-family: var(--taste-display); font-weight: 300; }
+  </style>
+  <div class="card sans">
+    <div class="aa">Aa</div>
+    <div class="set">ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 0123456789</div>
+    <div class="weights">
+      <div style="font-weight:400">Ask it anything, any time <span>400 · every word on the page</span></div>
+      <div style="font-weight:400; font-size:12px; letter-spacing:.07em; text-transform:uppercase">Order now <span>400 caps +0.07em · keys, links</span></div>
+    </div>
+    <div class="name">ABC Diatype Rounded → M PLUS Rounded 1c (SF Pro Rounded in SwiftUI). 500 and 700 are loaded by the source but never set.</div>
+  </div>
+  <div class="card disp">
+    <div class="aa">Aa</div>
+    <div class="set">ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 0123456789</div>
+    <div class="weights">
+      <div>grown around you <span>light · hero line only</span></div>
+    </div>
+    <div class="name">Truffle Round Light (custom) → Lexend Exa 300 (SF Pro Expanded light in SwiftUI)</div>
+  </div>
+</template>
+
+<!-- Type scale -->
+<template id="type-scale" data-name="Type scale · nine styles, all at 400" data-w="720">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font-family: var(--taste-sans); }
+    .row { display: grid; grid-template-columns: 1fr 230px; align-items: baseline; gap: 24px; padding: 13px 28px; border-top: 1px solid var(--taste-line); }
+    .row:first-child { border-top: 0; padding-top: 28px; }
+    .row:last-child { padding-bottom: 28px; }
+    .label { font: 400 12px/1.3 var(--taste-sans); letter-spacing: .01em; color: var(--taste-ink-soft); font-variant-numeric: tabular-nums; }
+  </style>
+  <div class="row"><span style="font: 300 24px/1.2 var(--taste-display); letter-spacing: 0">made to stay home</span><span class="label">display · wide light · 24/28.8 · 0</span></div>
+  <div class="row"><span style="font: 400 18px/1.4 var(--taste-sans)">A quieter kind of computer</span><span class="label">section title · 400 · 18/25.2 · 0</span></div>
+  <div class="row"><span style="font: 400 18px/1.5 var(--taste-sans); color: var(--taste-ink-80)">It listens all day and speaks up only when it matters.</span><span class="label">caption · 400 · 18/27 · 0 · ink 80%</span></div>
+  <div class="row"><span style="font: 400 18px/1.4 var(--taste-sans); letter-spacing: .01em">From $1,499 or $135.10/mo.</span><span class="label">price · 400 · 18/25.2 · +0.01em</span></div>
+  <div class="row"><span style="font: 400 14px/1.3 var(--taste-sans); letter-spacing: .01em">Today</span><span class="label">chapter · 400 · 14/18.2 · +0.01em</span></div>
+  <div class="row"><span style="font: 400 14px/1.4 var(--taste-sans); letter-spacing: .01em">Can it run while I am away?</span><span class="label">question · 400 · 14/19.6 · +0.01em</span></div>
+  <div class="row"><span style="font: 400 13px/1.4 var(--taste-sans); letter-spacing: .01em">96 GB unified memory, 24 GB reserved for the system</span><span class="label">spec · 400 · 13/18.2 · +0.01em</span></div>
+  <div class="row"><span style="font: 400 12px/1 var(--taste-sans); letter-spacing: .07em; text-transform: uppercase">Watch the story</span><span class="label">key label · 400 caps · 12/12 · +0.07em</span></div>
+  <div class="row"><span style="font: 400 12px/1 var(--taste-sans); letter-spacing: .07em; text-transform: uppercase; color: var(--taste-ink-soft)">Privacy · Warranty</span><span class="label">footer · 400 caps · 12/12 · +0.07em · ink 60%</span></div>
+</template>
+
+<!-- Signature: the soft object, small wide headline above, one dark key below; it develops in. -->
+<template id="signature" data-name="Signature · a soft object develops under a small wide line" data-w="960" data-h="640">
+  <style>
+    :host { display: block; position: relative; height: 100%; background: var(--taste-ground); color: var(--taste-ink); text-align: center; overflow: hidden; }
+    .mark { padding-top: 44px; font: 400 18px/1 var(--taste-display); letter-spacing: -.01em; }
+    .mark sup { font-size: .5em; vertical-align: .9em; }
+    h2 { margin: 12px 0 0; font: 300 24px/1.2 var(--taste-display); letter-spacing: 0; }
+    .stage { height: 380px; }
+    .art { position: absolute; inset: 0; opacity: 0; }
+    .on .art { opacity: 1; transition: opacity 520ms var(--taste-ease); }
+    svg.cable { position: absolute; left: 0; top: 0; width: 960px; height: 640px; overflow: hidden; }
+    .obj { position: absolute; left: 50%; top: 206px; width: 440px; height: 248px; margin-left: -220px; }
+    .halo { position: absolute; inset: -8px -10px -14px; border-radius: 50% 50% 46% 46% / 60% 60% 44% 44%; background: #fff; box-shadow: 0 10px 28px rgba(0,0,0,.06); filter: blur(4px); }
+    .body { position: absolute; inset: 0; border-radius: 50% 50% 46% 46% / 62% 62% 42% 42%;
+            background:
+              radial-gradient(36% 46% at 74% 52%, rgba(40,40,40,.35), rgba(40,40,40,0) 70%),
+              radial-gradient(66% 64% at 50% 54%, #606060 0%, #727272 34%, #a4a4a4 56%, #e2e2e2 74%, #fbfbfb 88%, #fff 100%);
+            filter: blur(5px); box-shadow: 0 6px 18px rgba(0,0,0,.05); }
+    .grille { position: absolute; left: 50%; bottom: 22px; width: 176px; height: 22px; margin-left: -88px; border-radius: 40% 40% 14px 14px / 90% 90% 14px 14px;
+              background: linear-gradient(#bdbdbd, #e6e6e6 60%, #f4f4f4); box-shadow: inset 0 1px 2px rgba(0,0,0,.25); }
+    .grille::after { content: ""; position: absolute; inset: 7px 12px 5px; border-radius: 4px; background: repeating-linear-gradient(90deg, rgba(0,0,0,.28) 0 1px, transparent 1px 5px); opacity: .7; }
+    .buy { position: absolute; left: 50%; top: 520px; transform: translateX(-50%); }
+    .price { position: absolute; left: 0; right: 0; top: 572px; font: 400 18px/1.4 var(--taste-sans); letter-spacing: .01em; }
+    .price sup { font-size: 11px; color: var(--taste-ink-soft); }
+    .buy, .price { opacity: 0; }
+    .on .buy, .on .price { opacity: 1; transition: opacity 420ms ease-out; }
+    .key { display: grid; place-items: center; width: 64px; height: 38px; border: 0; border-radius: var(--taste-radius); background: var(--taste-ink-80); color: #fff;
+           font: 400 12px/1 var(--taste-sans); letter-spacing: .07em; text-transform: uppercase; cursor: pointer; transition: scale 160ms var(--taste-ease); }
+    .key:active { scale: .98; }
+    .key:focus-visible { outline: 2px solid var(--taste-ink); outline-offset: 2px; }
+    .pause { position: absolute; left: 16px; bottom: 14px; font: 400 12px/1 var(--taste-sans); letter-spacing: .07em; text-transform: uppercase; background: none; border: 0; color: var(--taste-ink-soft); cursor: pointer; }
+    .pause:focus-visible { outline: 2px solid var(--taste-ink); outline-offset: 2px; border-radius: 2px; }
+    @media (prefers-reduced-motion: reduce) { .art, .buy, .price { opacity: 1; transition: none; } .pause { display: none; } }
+  </style>
+  <div class="scene on">
+    <div class="mark">morel<sup>1</sup></div>
+    <h2>grown around you</h2>
+    <div class="stage">
+      <div class="art" role="img" aria-label="A soft frosted object, dark at its core and white at the rim, with a slotted grille along its lower lip and a grey cable curving away to the lower right">
+        <svg class="cable" viewBox="0 0 960 640" aria-hidden="true">
+          <path d="M682 330 C 730 332, 758 336, 790 360 S 852 450, 884 540 S 904 610, 912 642" fill="none" stroke="#8e8e8e" stroke-width="6" stroke-linecap="round"/>
+          <path d="M682 329 C 730 331, 758 335, 790 359 S 852 449, 884 539 S 904 609, 912 641" fill="none" stroke="#d6d6d6" stroke-width="1.6" stroke-linecap="round" opacity=".8"/>
+          <rect x="674" y="323" width="30" height="13" rx="3" fill="#b9b9b9"/>
+          <rect x="674" y="323" width="30" height="5" rx="2" fill="#e4e4e4"/>
+        </svg>
+        <div class="obj"><div class="halo"></div><div class="body"></div><div class="grille"></div></div>
+      </div>
+    </div>
+    <div class="buy"><button class="key" type="button">Buy</button></div>
+    <div class="price">From $1,499 or $135.10/mo. for 12 mo.<sup>*</sup></div>
+  </div>
+  <button class="pause" type="button">Pause</button>
+</template>
+<script>
+  taste.setup('signature', (root) => {
+    const scene = root.querySelector('.scene'), btn = root.querySelector('.pause')
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) return
+    let paused = false, t1, t2
+    const cycle = () => {
+      if (paused) return
+      scene.classList.remove('on')
+      t1 = setTimeout(() => { scene.classList.add('on'); t2 = setTimeout(cycle, 4600) }, 500)
+    }
+    t2 = setTimeout(cycle, 3000)
+    btn.addEventListener('click', () => { paused = !paused; btn.textContent = paused ? 'Play' : 'Pause'; if (!paused) cycle(); else scene.classList.add('on') })
+    return () => { clearTimeout(t1); clearTimeout(t2) }
+  })
+</script>
+
+<!-- Key: the dark Buy key, with its states. -->
+<template id="buy-key" data-name="Key · dark Buy key, rest, hover, press, focus" data-w="520">
+  <style>
+    :host { display: block; background: var(--taste-ground); font-family: var(--taste-sans); }
+    .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 18px 16px; padding: 32px 28px; align-items: center; justify-items: center; }
+    .label { font: 400 12px/1 var(--taste-sans); letter-spacing: .07em; text-transform: uppercase; color: var(--taste-ink-soft); }
+    .shadow { filter: drop-shadow(0 0 2px rgba(0,0,0,.07)); transition: transform 160ms var(--taste-ease); }
+    .key { position: relative; display: grid; place-items: center; width: 92px; height: 48px; border: 0; padding: 0; background: none; cursor: pointer; color: #fff;
+           font: 400 12px/1 var(--taste-sans); letter-spacing: .07em; text-transform: uppercase; }
+    .face { position: absolute; inset: 5px 14px; border-radius: var(--taste-radius); background: var(--taste-ink-80); transition: inset 300ms var(--taste-ease); }
+    .face::before { content: ""; position: absolute; inset: 0 0 0 26px; border-radius: var(--taste-radius); background: rgba(255,255,255,.2); opacity: 0; transition: opacity 300ms var(--taste-ease); }
+    .key span { position: relative; transition: translate 300ms var(--taste-ease); }
+    .key:hover .face, .key.is-hover .face { inset: 5px 0; transition-duration: 250ms; transition-timing-function: var(--taste-ease-hover); }
+    .key:hover .face::before, .key.is-hover .face::before { opacity: 1; inset: 3px 3px 3px 34px; transition-duration: 250ms; transition-timing-function: var(--taste-ease-hover); }
+    .key:hover span, .key.is-hover span { translate: 15px 0; transition-duration: 250ms; transition-timing-function: var(--taste-ease-hover); }
+    .shadow:has(.key:active), .shadow.is-press { transform: scale(.98); }
+    .key:focus-visible, .key.is-focus { outline: none; }
+    .key:focus-visible .face, .key.is-focus .face { outline: 2px solid var(--taste-ink); outline-offset: 2px; }
+    @media (prefers-reduced-motion: reduce) { .shadow, .face, .face::before, .key span { transition: none; } }
+  </style>
+  <div class="grid">
+    <span class="label">rest</span><span class="label">hover</span><span class="label">press</span><span class="label">focus</span>
+    <div class="shadow"><button class="key" type="button"><i class="face"></i><span>Buy</span></button></div>
+    <div class="shadow"><button class="key is-hover" type="button"><i class="face"></i><span>Buy</span></button></div>
+    <div class="shadow is-press"><button class="key" type="button"><i class="face"></i><span>Buy</span></button></div>
+    <div class="shadow"><button class="key is-focus" type="button"><i class="face"></i><span>Buy</span></button></div>
+  </div>
+</template>
+
+<!-- Button: the translucent secondary button with a play glyph, and a ghost link. -->
+<template id="glass-button" data-name="Button · glass secondary and caps link, every state" data-w="600">
+  <style>
+    :host { display: block; background: radial-gradient(80% 120% at 50% 50%, #dfe8e9 0%, #bbced6 70%, #96b5c6 100%); font-family: var(--taste-sans); }
+    .grid { display: grid; grid-template-columns: repeat(4, auto); justify-content: space-between; gap: 18px 12px; padding: 30px 28px; align-items: center; }
+    .label { font: 400 12px/1 var(--taste-sans); letter-spacing: .07em; text-transform: uppercase; color: var(--taste-ink-soft); }
+    .btn { position: relative; isolation: isolate; display: inline-flex; align-items: center; gap: 8px; height: 44px; padding: 0 18px 0 14px; border: 0; border-radius: 6px;
+           background: none; color: var(--taste-ink); cursor: pointer; font: 400 12px/1 var(--taste-sans); letter-spacing: .07em; text-transform: uppercase;
+           backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); transition: scale 150ms var(--taste-ease); }
+    .btn::before, .btn::after { content: ""; position: absolute; inset: 0; border-radius: inherit; }
+    .btn::after { z-index: -2; background: rgba(0,0,0,.07); }
+    .btn::before { z-index: -1; background: rgba(0,0,0,.15); opacity: 0; transition: opacity 300ms var(--taste-ease); }
+    .btn:hover::before, .btn.is-hover::before { opacity: 1; transition-duration: 250ms; transition-timing-function: var(--taste-ease-hover); }
+    .btn:active, .btn.is-press { scale: .98; }
+    .btn:focus-visible, .btn.is-focus { outline: 2px solid var(--taste-ink); outline-offset: 2px; }
+    .btn svg { width: 16px; height: 16px; }
+    .link { border: 0; background: none; padding: 6px 2px; cursor: pointer; font: 400 12px/1 var(--taste-sans); letter-spacing: .07em; text-transform: uppercase;
+            color: var(--taste-ink-soft); transition: color 200ms cubic-bezier(.4,0,.2,1); }
+    .link:hover, .link.is-hover, .link:active, .link.is-press { color: var(--taste-ink); }
+    .link:focus-visible, .link.is-focus { outline: 2px solid var(--taste-ink); outline-offset: 2px; border-radius: 2px; }
+    @media (prefers-reduced-motion: reduce) { .btn, .btn::before, .link { transition: none; } }
+  </style>
+  <div class="grid">
+    <span class="label">rest</span><span class="label">hover</span><span class="label">press</span><span class="label">focus</span>
+    <button class="btn" type="button"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4.5 3.6c0-.6.6-.9 1.1-.6l6.6 3.9c.5.3.5 1 0 1.3l-6.6 3.9c-.5.3-1.1 0-1.1-.6z"/></svg>Look inside</button>
+    <button class="btn is-hover" type="button"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4.5 3.6c0-.6.6-.9 1.1-.6l6.6 3.9c.5.3.5 1 0 1.3l-6.6 3.9c-.5.3-1.1 0-1.1-.6z"/></svg>Look inside</button>
+    <button class="btn is-press" type="button"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4.5 3.6c0-.6.6-.9 1.1-.6l6.6 3.9c.5.3.5 1 0 1.3l-6.6 3.9c-.5.3-1.1 0-1.1-.6z"/></svg>Look inside</button>
+    <button class="btn is-focus" type="button"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4.5 3.6c0-.6.6-.9 1.1-.6l6.6 3.9c.5.3.5 1 0 1.3l-6.6 3.9c-.5.3-1.1 0-1.1-.6z"/></svg>Look inside</button>
+    <button class="link" type="button">Field notes</button>
+    <button class="link is-hover" type="button">Field notes</button>
+    <button class="link is-press" type="button">Field notes</button>
+    <button class="link is-focus" type="button">Field notes</button>
+  </div>
+</template>
+
+<!-- Card: the small film tile, the picture zooms inside its frame on hover. -->
+<template id="film-tile" data-name="Card · film tile, picture zooms 1.05 on hover" data-w="300">
+  <style>
+    :host { display: grid; place-items: center; padding: 28px 0; background: var(--taste-ground); font-family: var(--taste-sans); }
+    .tile { position: relative; display: block; width: 240px; height: 134px; padding: 0; border: 0; border-radius: 8px; overflow: hidden; cursor: pointer; background: #7d6d5f; }
+    .tile:focus-visible { outline: 2px solid var(--taste-ink); outline-offset: 2px; }
+    .room { position: absolute; inset: 0; transition: transform 500ms var(--taste-ease);
+            background:
+              linear-gradient(100deg, transparent 0 18%, rgba(255,236,206,.42) 22% 30%, transparent 36% 52%, rgba(255,236,206,.3) 56% 61%, transparent 66%),
+              linear-gradient(180deg, transparent 62%, #8b6f5c 63%, #b39274 74%, #6e5a4d 100%),
+              linear-gradient(90deg, #a88769 0%, #b8977a 40%, #8d7480 70%, #5a4a5c 100%); }
+    .room::before { content: ""; position: absolute; left: 70%; top: 62%; width: 18px; height: 9px; border-radius: 50% 50% 40% 40%; background: radial-gradient(circle at 50% 30%, #bfe0ff, #3d7fd6); box-shadow: 0 0 12px rgba(120,180,255,.7); }
+    .room::after { content: ""; position: absolute; left: 6%; top: 18%; width: 22px; height: 28px; border: 2px solid #3b302b; background: linear-gradient(135deg, #b9634a, #47607a); }
+    .tile:hover .room, .tile.is-hover .room { transform: scale(1.05); }
+    .play { position: absolute; left: 8px; bottom: 8px; display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 9px 0 7px; border-radius: 4px;
+            background: rgba(90,90,90,.55); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px); color: #fff; font: 400 11px/1 var(--taste-sans); letter-spacing: .07em; text-transform: uppercase; }
+    .play svg { width: 11px; height: 11px; }
+    .name { position: absolute; left: 0; right: 0; top: 50%; translate: 0 -60%; color: rgba(255,255,255,.92); font: 300 15px/1 var(--taste-display); }
+    .name sup { font-size: .5em; }
+    @media (prefers-reduced-motion: reduce) { .room { transition: none; } }
+  </style>
+  <button class="tile" type="button" aria-label="Play the film">
+    <span class="room" aria-hidden="true"></span>
+    <span class="name" aria-hidden="true">morel<sup>1</sup></span>
+    <span class="play"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4.5 3.6c0-.6.6-.9 1.1-.6l6.6 3.9c.5.3.5 1 0 1.3l-6.6 3.9c-.5.3-1.1 0-1.1-.6z"/></svg>Play film</span>
+  </button>
+</template>
+
+<!-- Motion: the chapter dock, a dot swells into a labelled pill as the reel advances. -->
+<template id="chapter-dock" data-name="Motion · chapter dock, a dot swells into a labelled pill" data-w="460" data-h="180">
+  <style>
+    :host { display: grid; place-items: center; height: 100%; position: relative; background: var(--taste-ground); font-family: var(--taste-sans); }
+    .controls { display: flex; align-items: center; gap: 8px; }
+    .chapters { display: flex; align-items: center; padding: 2px 4px; border-radius: 999px; background: var(--taste-panel); }
+    .marker { --weight: 0; position: relative; display: grid; place-items: center; width: calc(44px + 36px * var(--weight)); height: 44px; padding: 0; border: 0; border-radius: 22px; background: none; cursor: pointer; }
+    .track { display: grid; place-items: center; overflow: hidden; width: calc(7px + 69px * var(--weight)); height: calc(7px + 29px * var(--weight)); border-radius: 20px;
+             background: color-mix(in srgb, rgba(0,0,0,.5), rgba(0,0,0,.07) calc(var(--weight) * 100%)); }
+    .name { opacity: clamp(0, calc((var(--weight) - .6) * 2.5), 1); color: var(--taste-ink); font: 400 14px/1.3 var(--taste-sans); letter-spacing: .01em; line-height: 1; }
+    .marker:focus-visible, .playback:focus-visible { outline: 2px solid var(--taste-ink); outline-offset: 2px; }
+    .playback { display: grid; place-items: center; width: 48px; height: 48px; padding: 0; border: 0; border-radius: 50%; background: var(--taste-panel); color: var(--taste-ink); cursor: pointer; }
+    .playback svg { width: 24px; height: 24px; }
+    @media (prefers-reduced-motion: reduce) { .marker { transition: none; } }
+  </style>
+  <div class="controls">
+    <div class="chapters">
+      <button class="marker" type="button" style="--weight:1"><span class="track"><span class="name">Today</span></span></button>
+      <button class="marker" type="button"><span class="track"><span class="name">Chats</span></span></button>
+      <button class="marker" type="button"><span class="track"><span class="name">Places</span></span></button>
+      <button class="marker" type="button"><span class="track"><span class="name">Sleep</span></span></button>
+    </div>
+    <button class="playback" type="button" aria-label="Pause chapters"><svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg></button>
+  </div>
+</template>
+<script>
+  taste.setup('chapter-dock', (root) => {
+    const ms = [...root.querySelectorAll('.marker')], btn = root.querySelector('.playback')
+    const ease = (t) => 1 - Math.pow(1 - t, 4) // close to (.22,1,.36,1)
+    let cur = 0, paused = false, raf, timer
+    const go = (next) => {
+      const from = cur, start = performance.now(), dur = 320
+      cur = next
+      cancelAnimationFrame(raf)
+      const step = (now) => {
+        const k = ease(Math.min(1, (now - start) / dur))
+        ms.forEach((m, i) => m.style.setProperty('--weight', (i === next ? k : i === from ? 1 - k : 0).toFixed(3)))
+        if (k < 1) raf = requestAnimationFrame(step)
+      }
+      raf = requestAnimationFrame(step)
+    }
+    ms.forEach((m, i) => m.addEventListener('click', () => go(i)))
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) { btn.hidden = true; return }
+    const tick = () => { if (!paused) go((cur + 1) % ms.length) }
+    timer = setInterval(tick, 3200)
+    btn.addEventListener('click', () => { paused = !paused; btn.setAttribute('aria-label', paused ? 'Play chapters' : 'Pause chapters'); btn.innerHTML = paused ? '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M7 5.2c0-.8.9-1.3 1.6-.9l10 6.2c.6.4.6 1.3 0 1.7l-10 6.2c-.7.4-1.6-.1-1.6-.9z"/></svg>' : '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>' })
+    return () => { clearInterval(timer); cancelAnimationFrame(raf) }
+  })
+</script>
+
+<!-- Motion: the Buy key opens into the header bar as the page scrolls past the hero. -->
+<template id="dock-open" data-name="Motion · the Buy key opens into the header bar" data-w="560" data-h="220">
+  <style>
+    :host { display: block; position: relative; height: 100%; background: var(--taste-ground); font-family: var(--taste-sans); }
+    .landing { position: absolute; left: 50%; top: 86px; width: 378px; margin-left: -189px; height: 48px; container-type: inline-size; }
+    .face { position: absolute; inset: 0; background: var(--taste-ink-80); backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px); }
+    .brand { position: absolute; inset: 0; display: flex; align-items: center; padding-left: 14px; color: #fff; font: 300 15px/1 var(--taste-display); opacity: 0; }
+    .brand sup { font-size: .5em; vertical-align: .8em; }
+    .travel { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; }
+    .chip { position: relative; display: grid; place-items: center; height: 32px; padding: 0 14px; border: 0; border-radius: var(--taste-radius); background: none; color: #fff; cursor: pointer;
+            font: 400 12px/1 var(--taste-sans); letter-spacing: .07em; text-transform: uppercase; transition: scale 160ms var(--taste-ease); }
+    .chip:active { scale: .98; }
+    .chip:focus-visible, .menu:focus-visible, .pause:focus-visible { outline: 2px solid var(--taste-ink); outline-offset: 2px; }
+    .ink { position: absolute; inset: 0; border-radius: inherit; background: rgba(255,255,255,.11); opacity: 0; }
+    .chip span { position: relative; }
+    .menu { position: absolute; right: 6px; top: 6px; width: 32px; height: 32px; padding: 0; border: 0; border-radius: var(--taste-radius); background: none; color: #fff; cursor: pointer; opacity: 0; visibility: hidden; }
+    .menu svg { width: 16px; height: 16px; }
+    .scroll { position: absolute; left: 28px; bottom: 22px; width: 120px; height: 2px; border-radius: 2px; background: var(--taste-line); }
+    .scroll i { display: block; height: 100%; width: 0; border-radius: 2px; background: var(--taste-ink-soft); }
+    .pause { position: absolute; right: 16px; bottom: 14px; font: 400 12px/1 var(--taste-sans); letter-spacing: .07em; text-transform: uppercase; background: none; border: 0; color: var(--taste-ink-soft); cursor: pointer; }
+    @media (prefers-reduced-motion: reduce) { .chip { transition: none; } }
+  </style>
+  <div class="landing">
+    <div class="face"></div>
+    <div class="brand">morel<sup>1</sup></div>
+    <div class="travel"><button class="chip" type="button"><i class="ink"></i><span>Buy</span></button></div>
+    <button class="menu" type="button" aria-label="Menu"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><circle cx="8" cy="3.5" r="1.3"/><circle cx="8" cy="8" r="1.3"/><circle cx="8" cy="12.5" r="1.3"/></svg></button>
+  </div>
+  <div class="scroll" aria-hidden="true"><i></i></div>
+  <button class="pause" type="button">Pause</button>
+</template>
+<script>
+  taste.setup('dock-open', (root) => {
+    // A cubic-bezier solver, so each part keeps the source's own timing function.
+    const bez = (x1, y1, x2, y2) => (x) => {
+      let t = x
+      for (let i = 0; i < 8; i++) {
+        const cx = 3 * x1 * t * (1 - t) ** 2 + 3 * x2 * t * t * (1 - t) + t ** 3 - x
+        const dx = 3 * x1 * (1 - t) ** 2 + 6 * (x2 - x1) * t * (1 - t) + 3 * (1 - x2) * t * t
+        if (Math.abs(cx) < 1e-5 || !dx) break
+        t -= cx / dx
+      }
+      t = Math.min(1, Math.max(0, t))
+      return 3 * y1 * t * (1 - t) ** 2 + 3 * y2 * t * t * (1 - t) + t ** 3
+    }
+    const inOut = bez(.42, 0, .58, 1), brake = bez(.333333, .666667, .666667, 1)
+    const seg = (p, a, b) => Math.min(1, Math.max(0, (p - a) / (b - a)))
+    const W = 378, H = 48, chipW = 53, menu = 36
+    const L = root.querySelector('.landing'), face = root.querySelector('.face'), brand = root.querySelector('.brand')
+    const chip = root.querySelector('.chip'), ink = root.querySelector('.ink'), mn = root.querySelector('.menu'), bar = root.querySelector('.scroll i'), btn = root.querySelector('.pause')
+    const paint = (p) => {
+      const e = inOut(p)
+      const side = (W / 2 - 32) * (1 - e), top = 5 * (1 - e), bottom = 5 - e, r = 4 + 4 * e
+      face.style.clipPath = `inset(${top}px ${side}px ${bottom}px round ${r}px)`
+      const m = seg(p, .44, .94)
+      brand.style.opacity = m
+      brand.style.transform = `translate(${(1 - m) * W * .24}px, ${-2 * m}px)`
+      const c = inOut(seg(p, 0, .84))
+      chip.style.transform = `translate(${c * (W / 2 - 6 - chipW / 2 - menu)}px, ${-2 * c}px)`
+      ink.style.opacity = inOut(seg(p, .35, 1))
+      const v = seg(p, .56, 1)
+      mn.style.visibility = p >= .56 ? 'visible' : 'hidden'
+      mn.style.opacity = inOut(v)
+      L.style.transform = `translateY(${-4 * brake(seg(p, 120 / 128, 1))}px)`
+      bar.style.width = (p * 100) + '%'
+    }
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) { paint(1); btn.hidden = true; return }
+    // The source runs this on scroll over 128px; here 1100ms of time stands in for that distance.
+    const RUN = 1100, HOLD = 1800, cycle = 2 * RUN + 2 * HOLD
+    let raf, paused = false, t0 = performance.now(), held = 0
+    const step = (now) => {
+      if (!paused) {
+        const t = (now - t0) % cycle
+        paint(t < HOLD ? 0 : t < HOLD + RUN ? (t - HOLD) / RUN : t < 2 * HOLD + RUN ? 1 : 1 - (t - 2 * HOLD - RUN) / RUN)
+      }
+      raf = requestAnimationFrame(step)
+    }
+    raf = requestAnimationFrame(step)
+    btn.addEventListener('click', () => { paused = !paused; if (paused) held = performance.now(); else t0 += performance.now() - held; btn.textContent = paused ? 'Play' : 'Pause' })
+    return () => cancelAnimationFrame(raf)
+  })
+</script>
+
+<!-- List: spec rows on the grey band, and the FAQ accordion on white. -->
+<template id="spec-list" data-name="List · spec rows and an accordion that opens by rows" data-w="640">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font-family: var(--taste-sans); }
+    .band { background: var(--taste-surface); padding: 28px; }
+    .row { display: grid; grid-template-columns: 1fr 1fr 2fr; gap: 0 24px; padding: 8px 0; border-top: 1px solid var(--taste-line); font: 400 13px/1.4 var(--taste-sans); letter-spacing: .01em; }
+    .row:not(.first) { grid-template-columns: 1fr 2fr; margin-left: calc((100% - 48px) / 4 + 24px); }
+    .faq { padding: 28px; }
+    .item { border-top: 1px solid var(--taste-line); transition: border-color 200ms cubic-bezier(.4,0,.2,1); }
+    .item:hover { border-color: var(--taste-ink); }
+    .item.open { border-color: rgba(0,0,0,.33); }
+    .q { display: flex; width: 100%; justify-content: space-between; align-items: flex-start; gap: 16px; padding: 12px 0; border: 0; background: none; text-align: left; cursor: pointer;
+         color: var(--taste-ink); font: 400 14px/1.4 var(--taste-sans); letter-spacing: .01em; }
+    .q:focus-visible { outline: 2px solid var(--taste-ink); outline-offset: 2px; border-radius: 2px; }
+    .q svg { width: 16px; height: 16px; flex: none; margin-top: 2px; color: var(--taste-ink-soft); transition: rotate 300ms cubic-bezier(.4,0,.2,1); }
+    .open .q svg { rotate: 180deg; }
+    .a { display: grid; grid-template-rows: 0fr; visibility: hidden; transition: grid-template-rows 300ms cubic-bezier(.4,0,.2,1), visibility 300ms cubic-bezier(.4,0,.2,1); }
+    .open .a { grid-template-rows: 1fr; visibility: visible; }
+    .a > div { overflow: hidden; }
+    .a p { margin: 4px 0 24px; font: 400 14px/1.4 var(--taste-sans); letter-spacing: .01em; color: var(--taste-ink); }
+    @media (prefers-reduced-motion: reduce) { .item, .q svg, .a { transition: none; } }
+  </style>
+  <div class="band">
+    <div class="row first"><span class="g">Thinking</span><span>Accelerators</span><span>Two inference cores, paired for split tensors. 280 INT8 TOPS in all.</span></div>
+    <div class="row"><span>Host chip</span><span>10-core Arm CPU with graphics and neural units</span></div>
+    <div class="row first"><span class="g">Memory</span><span>Unified</span><span>96 GB, 72 GB of it held for models</span></div>
+    <div class="row"><span>Storage</span><span>1 TB NVMe</span></div>
+  </div>
+  <div class="faq">
+    <div class="item open"><button class="q" type="button" aria-expanded="true">Can it keep working while I sleep?<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg></button>
+      <div class="a"><div><p>Yes. It finishes what you asked for overnight and leaves a short note by morning.</p></div></div></div>
+    <div class="item"><button class="q" type="button" aria-expanded="false">Does anything leave the house?<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg></button>
+      <div class="a"><div><p>Only what you send on purpose. The models and your history stay on the device.</p></div></div></div>
+    <div class="item"><button class="q" type="button" aria-expanded="false">What happens when a better model arrives?<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><path d="M4 6l4 4 4-4"/></svg></button>
+      <div class="a"><div><p>It downloads in the background and carries over what it learned about you.</p></div></div></div>
+  </div>
+</template>
+<script>
+  taste.setup('spec-list', (root) => {
+    root.querySelectorAll('.q').forEach((q) => q.addEventListener('click', () => {
+      const item = q.parentElement, open = !item.classList.contains('open')
+      item.classList.toggle('open', open); q.setAttribute('aria-expanded', String(open))
+    }))
+  })
+</script>
+
+<!-- Corners and depth -->
+<template id="corners" data-name="Corners and depth · key, button, tile, pill, dock, glass" data-w="620">
+  <style>
+    :host { display: block; background: var(--taste-ground); font-family: var(--taste-sans); }
+    .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 22px 20px; padding: 28px; }
+    .cell { display: grid; gap: 10px; justify-items: start; font: 400 12px/1 var(--taste-sans); letter-spacing: .07em; text-transform: uppercase; color: var(--taste-ink-soft); }
+    .k { width: 64px; height: 38px; border-radius: 4px; background: var(--taste-ink-80); filter: drop-shadow(0 0 2px rgba(0,0,0,.07)); }
+    .b { width: 128px; height: 44px; border-radius: 6px; background: rgba(0,0,0,.07); }
+    .t { width: 160px; height: 90px; border-radius: 8px; background: linear-gradient(160deg, #d6dddf, #e8eded 60%, #f2f5f5); box-shadow: 0 1px 2px rgba(0,0,0,.15); }
+    .p { width: 76px; height: 36px; border-radius: 20px; background: #e2e2e2; }
+    .d { display: flex; align-items: center; gap: 8px; }
+    .d i { display: block; width: 150px; height: 48px; border-radius: 999px; background: var(--taste-panel); }
+    .d b { display: block; width: 48px; height: 48px; border-radius: 50%; background: var(--taste-panel); }
+    .g { position: relative; width: 160px; height: 90px; border-radius: 8px; overflow: hidden; background: radial-gradient(60% 80% at 30% 40%, #edc5c3, #f6e7e1 60%, #dfe8e9); }
+    .g::after { content: ""; position: absolute; left: 12px; right: 12px; bottom: 12px; height: 32px; border-radius: 8px; background: rgba(242,242,242,.6); backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px); }
+  </style>
+  <div class="grid">
+    <div class="cell"><div class="k"></div>key</div>
+    <div class="cell"><div class="b"></div>button</div>
+    <div class="cell"><div class="p"></div>active pill</div>
+    <div class="cell"><div class="t"></div>screen frame</div>
+    <div class="cell"><div class="g"></div>glass bar</div>
+    <div class="cell"><div class="d"><i></i><b></b></div>dock and round key</div>
+  </div>
+</template>
+
+<!-- Application: a Mac chat window in this taste, built only from the values and rules. -->
+<template id="application" data-name="Application · a Mac chat window" data-w="600">
+  <style>
+    :host { display: block; background: var(--taste-surface); padding: 28px; font-family: var(--taste-sans); color: var(--taste-ink); }
+    .win { position: relative; overflow: hidden; border-radius: 8px; background: var(--taste-ground); box-shadow: 0 1px 2px rgba(0,0,0,.15); }
+    .bar { display: flex; align-items: center; gap: 14px; height: 44px; padding: 0 12px; background: var(--taste-panel); backdrop-filter: blur(20px); -webkit-backdrop-filter: blur(20px); border-bottom: 1px solid var(--taste-line); }
+    .lights { display: flex; gap: 8px; }
+    .lights i { width: 12px; height: 12px; border-radius: 50%; }
+    .title { flex: 1; text-align: center; font: 300 13px/1 var(--taste-display); margin-right: 52px; }
+    .feed { padding: 20px 24px 8px; display: grid; gap: 16px; }
+    .day { justify-self: center; font: 400 12px/1 var(--taste-sans); letter-spacing: .07em; text-transform: uppercase; color: var(--taste-ink-soft); }
+    .me { justify-self: end; max-width: 70%; padding: 10px 14px; border-radius: 8px; background: var(--taste-surface); font: 400 14px/1.4 var(--taste-sans); letter-spacing: .01em; }
+    .it { max-width: 82%; font: 400 14px/1.4 var(--taste-sans); letter-spacing: .01em; color: var(--taste-ink-80); }
+    .it .note { display: block; margin-top: 8px; font: 400 13px/1.4 var(--taste-sans); color: var(--taste-ink-soft); }
+    .step { display: flex; align-items: center; gap: 8px; font: 400 13px/1.4 var(--taste-sans); letter-spacing: .01em; color: var(--taste-ink-soft); }
+    .step i { width: 7px; height: 7px; border-radius: 20px; background: rgba(0,0,0,.5); }
+    .compose { display: flex; align-items: center; gap: 8px; margin: 12px 16px 16px; padding: 5px 5px 5px 14px; border-radius: 8px; border: 1px solid var(--taste-line); }
+    .compose input { flex: 1; border: 0; outline: 0; background: none; font: 400 14px/1.4 var(--taste-sans); letter-spacing: .01em; color: var(--taste-ink); }
+    .compose input::placeholder { color: var(--taste-ink-soft); }
+    .compose:focus-within { border-color: rgba(0,0,0,.33); }
+    .send { position: relative; isolation: isolate; height: 34px; padding: 0 14px; border: 0; border-radius: var(--taste-radius); background: var(--taste-ink-80); color: #fff; cursor: pointer;
+            font: 400 12px/1 var(--taste-sans); letter-spacing: .07em; text-transform: uppercase; transition: scale 160ms var(--taste-ease); }
+    .send::before { content: ""; position: absolute; inset: 3px; z-index: -1; border-radius: 3px; background: rgba(255,255,255,.2); opacity: 0; transition: opacity 300ms var(--taste-ease); }
+    .send:hover::before { opacity: 1; transition-duration: 250ms; transition-timing-function: var(--taste-ease-hover); }
+    .send:active { scale: .98; }
+    .send:focus-visible { outline: 2px solid var(--taste-ink); outline-offset: 2px; }
+    @media (prefers-reduced-motion: reduce) { .send, .send::before { transition: none; } }
+  </style>
+  <div class="win">
+    <div class="bar"><span class="lights"><i style="background:#ff5c60"></i><i style="background:#fac800"></i><i style="background:#35c759"></i></span><span class="title">morel</span></div>
+    <div class="feed">
+      <span class="day">Tonight</span>
+      <div class="me">Can you sort tomorrow before I wake up?</div>
+      <div class="step"><i></i>Read 14 messages and your calendar</div>
+      <div class="it">Done. Two meetings moved to the afternoon so the morning stays clear, and the invoice reply is drafted for you to look over.<span class="note">Nothing was sent. 3 items wait for you.</span></div>
+    </div>
+    <label class="compose"><input type="text" placeholder="Ask anything" aria-label="Message"><button class="send" type="button">Send</button></label>
+  </div>
+</template>
+
+</body>
+</html>

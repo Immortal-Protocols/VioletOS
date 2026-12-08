@@ -111,6 +111,8 @@ test-net-lwip:
 	build/tests/netcaps/sockets_lwip
 	cc -DVIOLET_WIDE_SOCKETS -std=gnu11 -O1 -w -I targets/moto-g-pure/ip/test/real -I targets/moto-g-pure/ip -I $(LWIP_SRC)/include targets/moto-g-pure/ip/test/real/test_lwip.c $(addprefix $(LWIP_SRC)/core/,def.c dns.c inet_chksum.c init.c ip.c mem.c memp.c netif.c pbuf.c tcp.c tcp_in.c tcp_out.c timeouts.c udp.c ipv4/acd.c ipv4/dhcp.c ipv4/etharp.c ipv4/icmp.c ipv4/ip4.c ipv4/ip4_addr.c) $(LWIP_SRC)/netif/ethernet.c -o build/tests/netcaps/sockets_lwip_wide
 	build/tests/netcaps/sockets_lwip_wide
+	cc -DVIOLET_WIDE_SOCKETS -DVIOLET_FOGONA_WIDE_SOCKETS -std=gnu11 -O1 -w -I targets/moto-g-pure/ip/test/real -I targets/moto-g-pure/ip -I $(LWIP_SRC)/include targets/moto-g-pure/ip/test/real/test_lwip.c $(addprefix $(LWIP_SRC)/core/,def.c dns.c inet_chksum.c init.c ip.c mem.c memp.c netif.c pbuf.c tcp.c tcp_in.c tcp_out.c timeouts.c udp.c ipv4/acd.c ipv4/dhcp.c ipv4/etharp.c ipv4/icmp.c ipv4/ip4.c ipv4/ip4_addr.c) $(LWIP_SRC)/netif/ethernet.c -o build/tests/netcaps/sockets_lwip_fogona
+	build/tests/netcaps/sockets_lwip_fogona
 
 # Radio's TLS client against a TLS server on this Mac's loopback (local, not in
 # CI: it needs BearSSL's source, which an image build downloads). Seconds.
@@ -132,10 +134,10 @@ test-agent:
 	VIOLET_AGENT_RELAY=http://violet-relay.test VIOLET_AGENT_STUN=violet-relay.test:3478 VIOLET_OPEN_NO_PYTHON=1 $(MAKE) qemu32-image
 	$(PYTHON) targets/qemu/test_agent.py
 
-# Rose as the agent, end to end (needs Codex signed in and companion/mac/violet_rose/setup.sh).
-test-rose:
+# Violet voice server end to end (needs Codex signed in and companion/mac/voice/setup.sh).
+test-voice:
 	VIOLET_AGENT_RELAY=http://violet-relay.test VIOLET_AGENT_STUN=violet-relay.test:3478 VIOLET_OPEN_NO_PYTHON=1 $(MAKE) qemu32-image
-	$(PYTHON) targets/qemu/test_rose.py
+	$(PYTHON) targets/qemu/test_voice.py
 
 # Uses the downloaded Mac app and its installed models. Runs locally only.
 LOCOMO_APP ?= /Applications/Locomo Music.app
@@ -150,6 +152,7 @@ test-open-apps: qemu-image
 
 # Host unit tests (CI): each test finishes in well under a second.
 HOST_CARGO ?= $(or $(shell command -v cargo),$(dir $(HOST_RUSTC))cargo)
+
 .PHONY: test-unit
 test-unit:
 	@mkdir -p build/tests
@@ -157,6 +160,21 @@ test-unit:
 	@# tests inside inflate.rs, slots.rs, names.rs, loopback.rs, sockaddr.rs,
 	@# sntp.rs, lifecycle.rs and the other modules open/mod.rs there builds.
 	HOST_RUSTC="$(HOST_RUSTC)" tests/integration/run.sh
+	"$(HOST_RUSTC)" --edition=2021 --test -O targets/moto-g-play-2024/wlan/service_host.rs -o build/tests/fogona-radio
+	build/tests/fogona-radio
+	cc -std=c11 -Wall -Wextra -O2 targets/moto-g-play-2024/wlan/test_scan_timing.c -o build/tests/fogona-scan-timing
+	build/tests/fogona-scan-timing
+	cc -std=c11 -Wall -Wextra -O2 targets/moto-g-play-2024/wlan/test_scan_request.c -o build/tests/fogona-scan-request
+	build/tests/fogona-scan-request
+	$(PYTHON) targets/moto-g-play-2024/test_wifi_soak.py
+	cc -std=c11 -Wall -Wextra -O2 targets/moto-g-play-2024/wlan/test_htt_tx.c -o build/tests/fogona-htt-tx
+	build/tests/fogona-htt-tx
+	cc -std=c11 -Wall -Wextra -O2 targets/moto-g-play-2024/wlan/test_htt_rx.c -o build/tests/fogona-htt-rx
+	build/tests/fogona-htt-rx
+	cc -std=c11 -Wall -Wextra -O2 targets/moto-g-play-2024/wlan/test_gtk_witness.c -o build/tests/fogona-gtk-witness
+	build/tests/fogona-gtk-witness
+	cc -std=c11 -Wall -Wextra -O2 targets/moto-g-play-2024/wlan/test_ce_rx.c -o build/tests/fogona-ce-rx
+	build/tests/fogona-ce-rx
 	"$(HOST_RUSTC)" --edition=2021 --test -O services/audio/mic.rs -o build/tests/mic
 	build/tests/mic
 	"$(HOST_RUSTC)" --edition=2021 --test -O services/audio/protect.rs -o build/tests/protect
@@ -165,9 +183,11 @@ test-unit:
 	@mkdir -p build/tests/netcaps
 	cc -std=gnu11 -O1 -Wall -Wextra -Wno-unused-parameter -I targets/moto-g-pure/ip/test targets/moto-g-pure/ip/test/test_sockets.c -o build/tests/netcaps/sockets_c
 	build/tests/netcaps/sockets_c
-	@# The AArch64 Moto G Pure's wide rings (VIOLET_WIDE_SOCKETS), the same tests.
+	@# The AArch64 Moto G Pure's wide rings (VIOLET_WIDE_SOCKETS), and Fogona's (VIOLET_FOGONA_WIDE_SOCKETS).
 	cc -DVIOLET_WIDE_SOCKETS -std=gnu11 -O1 -Wall -Wextra -Wno-unused-parameter -I targets/moto-g-pure/ip/test targets/moto-g-pure/ip/test/test_sockets.c -o build/tests/netcaps/sockets_c_wide
 	build/tests/netcaps/sockets_c_wide
+	cc -DVIOLET_WIDE_SOCKETS -DVIOLET_FOGONA_WIDE_SOCKETS -std=gnu11 -O1 -Wall -Wextra -Wno-unused-parameter -I targets/moto-g-pure/ip/test targets/moto-g-pure/ip/test/test_sockets.c -o build/tests/netcaps/sockets_c_fogona
+	build/tests/netcaps/sockets_c_fogona
 	python3 tools/test_net_layout.py
 	python3 tools/test_net_relay.py
 	"$(HOST_RUSTC)" --edition=2021 --test -O services/power/policy.rs -o build/tests/power_policy
@@ -238,9 +258,11 @@ test-unit:
 	build/tests/tcbsplit/tcb_host
 	"$(HOST_RUSTC)" --edition=2021 --test -O -A non_upper_case_globals runtime/open/tests/broker_host.rs -o build/tests/tcbsplit/broker_host
 	build/tests/tcbsplit/broker_host
+	RUSTC="$(abspath $(HOST_RUSTC))" "$(abspath $(HOST_CARGO))" test --locked --manifest-path runtime/verify/Cargo.toml --target-dir build/tests/runtime-verify
 	cc -std=gnu11 -O1 -Wall -Wextra system/supervisor/test_open_recover.c -o build/tests/tcbsplit/open_recover
 	build/tests/tcbsplit/open_recover
 	python3 tools/test_open_contain.py
+	python3 tools/test_plain_path.py
 	@mkdir -p build/tests/abi
 	"$(HOST_RUSTC)" --edition=2021 --test -O runtime/open/tests/abi_host.rs -o build/tests/abi/host
 	build/tests/abi/host
@@ -269,15 +291,25 @@ test-unit:
 	HOST_RUSTC="$(HOST_RUSTC)" tools/shield-trainer/test_shield_data.sh
 	companion/mac/Tests/shield_host.sh
 ifeq ($(shell uname -s),Darwin)
+	@mkdir -p build/tests/companion-store
+	swiftc $(addprefix companion/mac/VioletAgent/,Secure.swift Store.swift PhoneApps.swift) companion/mac/Tests/MultiPhoneStoreHost.swift -o build/tests/companion-store/host
+	build/tests/companion-store/host
+	swiftc $(addprefix companion/mac/VioletAgent/,Secure.swift Store.swift PhoneLink.swift Direct.swift Relay.swift) companion/mac/Tests/MultiPhoneRoutingHost.swift -o build/tests/companion-store/routing
+	build/tests/companion-store/routing
 	@mkdir -p build/tests/companion-publisher
-	swiftc companion/mac/VioletAgent/Publisher.swift companion/mac/Tests/PublisherHost.swift -o build/tests/companion-publisher/host
+	swiftc companion/mac/VioletAgent/HostJobQueue.swift companion/mac/VioletAgent/Publisher.swift companion/mac/Tests/PublisherHost.swift -o build/tests/companion-publisher/host
 	build/tests/companion-publisher/host
 	@mkdir -p build/tests/companion-app-model
-	swiftc companion/mac/VioletAgent/AppModel.swift companion/mac/Tests/AppModelHost.swift -o build/tests/companion-app-model/host
+	swiftc $(addprefix companion/mac/VioletAgent/,AppModel.swift AppModelCodex.swift Codex.swift CodexLogin.swift) $(addprefix companion/mac/Tests/,AppModelHost.swift AppModelCodexHost.swift) -o build/tests/companion-app-model/host
 	build/tests/companion-app-model/host
+	@mkdir -p build/tests/companion-local-models
+	swiftc companion/mac/VioletAgent/LocalModelsStatus.swift companion/mac/Tests/LocalModelsStatusHost.swift -o build/tests/companion-local-models/host
+	build/tests/companion-local-models/host
 endif
-	python3 companion/mac/violet_rose/test_share.py
-	python3 companion/mac/violet_rose/test_companion_accounts.py
+	python3 companion/mac/scripts/test_share.py
+	python3 companion/mac/scripts/test_companion_accounts.py
+	python3 companion/mac/voice/violet_voice/tests/test_local_inkling.py
+	python3 companion/mac/voice/violet_voice/tests/test_model_daemon.py
 	python3 tools/test_chariot_app.py
 	python3 tools/chariot-host/test_host.py
 	HOST_RUSTC="$(HOST_RUSTC)" tools/shield-trainer/test_pairing.sh
@@ -315,7 +347,14 @@ endif
 	"$(HOST_RUSTC)" --edition=2021 --test -O -A dead_code system/sentinel/tests/sentinel_host.rs -o build/tests/sentinel/sentinel_host
 	build/tests/sentinel/sentinel_host
 	python3 tools/test_manifests.py
+	@# Formal verification suite (<5s, zero external dependencies):
+	@# seL4 Fogona capability-confinement proofs + live C-source mutation tests
+	@# (tools/cap_verify/) and pure-Rust exhaustive/BFS boundary proofs (tests/formal/).
+	$(PYTHON) -m tools.cap_verify --profile full
+	$(PYTHON) -m unittest discover -s tools/cap_verify -p 'test_*.py'
+	RUSTC="$(abspath $(HOST_RUSTC))" "$(abspath $(HOST_CARGO))" test --release --tests --manifest-path tests/formal/Cargo.toml
 	cd apps && RUSTC="$(abspath $(HOST_RUSTC))" "$(abspath $(HOST_CARGO))" test --release --locked --lib --bins -p violet -p home -p settings -p bitchat --target-dir ../build/host-tests
+	cd apps && RUSTC="$(abspath $(HOST_RUSTC))" "$(abspath $(HOST_CARGO))" test --release --locked --no-default-features --lib -p violet --target-dir ../build/host-tests -- wifi::tests::pmk_matches_ieee_test_vector
 
 # Storage on the host, longer than CI's run (local, about a minute): more
 # power-cut images per cut point and more random operations against the model.

@@ -122,14 +122,14 @@ impl Size {
 
 /// A key: a word, an icon, or both in the middle; with `keys: split` the word at the left and
 /// the icon, a little smaller, at the right. Pressed, it takes the pressed tone and travels.
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn key(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, size: Size, word: &str, glyph: Option<&str>, tone: Tone, pressed: bool) {
     key_toned(cv, f, x, y, w, size.height(), size, word, glyph, tone, pressed)
 }
 
 /// A key in a tone, `h` high: its plate is the system's own (`parts::key_plate`), so the
 /// accent key is lit from its corner and grained as the look has it (round 25, `accentKey`).
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn key_toned(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, size: Size, word: &str, glyph: Option<&str>, tone: Tone, pressed: bool) {
     key_toned_moving(cv, f, x, y, w, h, size, word, glyph, tone, pressed, if pressed { press::TRAVEL } else { 0.0 })
 }

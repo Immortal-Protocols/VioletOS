@@ -1,4 +1,5 @@
 #include "memory.h"
+#include "smem_mmi_info.h"
 
 typedef void (*Logger)(const char *, unsigned long);
 extern unsigned long read_counter(void), read_cntfrq(void);
@@ -50,10 +51,182 @@ void live_usb_poll(void) {}
 #define fsc (fs2 + FG_WLAN_FS_BYTES)
 static unsigned rfs_sizes[3];
 #include "efs-stock-ufs.inc"
+#include "rfs_preseed_ufs.inc"
 
 static unsigned be32(const uint8_t *p)
 {
     return (unsigned)p[0] << 24 | (unsigned)p[1] << 16 | (unsigned)p[2] << 8 | p[3];
+}
+
+static unsigned le32_u8(const uint8_t *p)
+{
+    return (unsigned)p[0] | (unsigned)p[1] << 8 | (unsigned)p[2] << 16 | (unsigned)p[3] << 24;
+}
+
+static unsigned long be64_u8(const uint8_t *p)
+{
+    return ((unsigned long)be32(p) << 32) | (unsigned long)be32(p + 4);
+}
+
+static int chosen_str_eq(const uint8_t *p, unsigned max, const char *lit)
+{
+    unsigned i = 0;
+    while (i < max && lit[i] && p[i] == (uint8_t)lit[i]) ++i;
+    return !lit[i] && i < max && p[i] == 0;
+}
+
+static unsigned chosen_append_cstr(char *dst, unsigned pos, unsigned cap, const char *s)
+{
+    while (*s && pos + 1u < cap) dst[pos++] = *s++;
+    dst[pos] = 0;
+    return pos;
+}
+
+static void chosen_log_u64(const char *tag, const uint8_t *name, unsigned nmax,
+                           unsigned long val, Logger log_value)
+{
+    char line[96];
+    unsigned pos = chosen_append_cstr(line, 0u, sizeof(line), tag);
+    for (unsigned i = 0; i < nmax && name[i] && pos + 2u < sizeof(line); ++i)
+        line[pos++] = (name[i] >= 0x20u && name[i] < 0x7fu) ? (char)name[i] : '.';
+    pos = chosen_append_cstr(line, pos, sizeof(line), " ");
+    log_value(line, val);
+}
+
+static void chosen_log_slices(const char *tag, const uint8_t *name, unsigned nmax,
+                              const uint8_t *data, unsigned len, unsigned max_slices,
+                              Logger log_value)
+{
+    if (!log_value || !len) return;
+    unsigned off = 0u;
+    for (unsigned s = 0u; s < max_slices && off < len; ++s) {
+        char line[128];
+        unsigned pos = chosen_append_cstr(line, 0u, sizeof(line), tag);
+        for (unsigned i = 0; i < nmax && name[i] && i < 24u && pos + 8u < sizeof(line); ++i)
+            line[pos++] = (name[i] >= 0x20u && name[i] < 0x7fu) ? (char)name[i] : '.';
+        pos = chosen_append_cstr(line, pos, sizeof(line), "=");
+        unsigned take = 0u;
+        while (off + take < len && take < 64u && pos + 8u < sizeof(line)) {
+            uint8_t c = data[off + take++];
+            if (c == 0u) c = '|';
+            else if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+            else if (c < 0x20u || c >= 0x7fu) c = '.';
+            line[pos++] = (char)c;
+        }
+        pos = chosen_append_cstr(line, pos, sizeof(line), " @");
+        log_value(line, off);
+        off += take;
+    }
+}
+
+static int chosen_is_ascii_text(const uint8_t *p, unsigned len)
+{
+    if (!len) return 0;
+    unsigned n = len;
+    while (n > 0u && p[n - 1u] == 0u) --n;
+    if (!n) return 0;
+    for (unsigned i = 0u; i < n; ++i) {
+        uint8_t c = p[i];
+        if (!(c == 0u || c == '\n' || c == '\r' || c == '\t' || (c >= 0x20u && c < 0x7fu)))
+            return 0;
+    }
+    return 1;
+}
+
+static void chosen_probe_fdt(const uint8_t *fdt, Logger log_value)
+{
+    if (!log_value || !fdt || (uintptr_t)fdt < 0x40000000ul ||
+        (uintptr_t)fdt >= 0xc0000000ul || be32(fdt) != 0xd00dfeedu)
+        return;
+    unsigned size = be32(fdt + 4), structure = be32(fdt + 8), strings = be32(fdt + 12);
+    unsigned string_size = be32(fdt + 32), struct_size = be32(fdt + 36);
+    if (size < 40u || size > 4u * 1024u * 1024u || structure < 40u || structure > size ||
+        struct_size > size - structure || strings < 40u || strings > size ||
+        string_size > size - strings)
+        return;
+    const uint8_t *p = fdt + structure, *end = p + struct_size;
+    const uint8_t *strtab = fdt + strings;
+    unsigned depth = 0u, chosen = 0u, props_logged = 0u;
+    unsigned long initrd0 = 0ul, initrd1 = 0ul;
+    int has_rd0 = 0, has_rd1 = 0;
+
+    while ((unsigned long)(end - p) >= 4u) {
+        unsigned tag = be32(p);
+        p += 4;
+        if (tag == 1u) {
+            unsigned len = 0u;
+            while (p + len < end && p[len]) ++len;
+            unsigned aligned = (len + 4u) & ~3u;
+            if (p + len >= end || aligned > (unsigned long)(end - p)) return;
+            ++depth;
+            if (depth == 2u && len == 6u && chosen_str_eq(p, len + 1u, "chosen")) chosen = 1u;
+            else if (chosen && depth == 3u && props_logged++ < 40u)
+                chosen_log_u64("chosen: node ", p, len + 1u, depth, log_value);
+            p += aligned;
+        } else if (tag == 2u) {
+            if (!depth) return;
+            if (depth == 2u) chosen = 0u;
+            --depth;
+        } else if (tag == 3u) {
+            if ((unsigned long)(end - p) < 8u) return;
+            unsigned len = be32(p), name = be32(p + 4);
+            p += 8;
+            unsigned long aligned = ((unsigned long)len + 3ul) & ~3ul;
+            if (aligned > (unsigned long)(end - p)) return;
+            if (chosen && depth == 2u && name < string_size && props_logged++ < 40u) {
+                const uint8_t *pname = strtab + name;
+                unsigned pmax = string_size - name;
+                if (chosen_str_eq(pname, pmax, "rng-seed")) {
+                    chosen_log_u64("chosen: prop ", pname, pmax, len, log_value);
+                } else {
+                    if (chosen_str_eq(pname, pmax, "linux,initrd-start") && (len == 4u || len == 8u)) {
+                        initrd0 = (len == 8u) ? be64_u8(p) : (unsigned long)be32(p);
+                        has_rd0 = 1;
+                    } else if (chosen_str_eq(pname, pmax, "linux,initrd-end") && (len == 4u || len == 8u)) {
+                        initrd1 = (len == 8u) ? be64_u8(p) : (unsigned long)be32(p);
+                        has_rd1 = 1;
+                    }
+                    if (len == 4u || len == 8u) {
+                        unsigned long val = (len == 8u) ? be64_u8(p) : (unsigned long)be32(p);
+                        chosen_log_u64("chosen: int ", pname, pmax, val, log_value);
+                    }
+                    if (chosen_is_ascii_text(p, len)) {
+                        unsigned nlen = len;
+                        while (nlen > 0u && p[nlen - 1u] == 0u) --nlen;
+                        chosen_log_slices("str ", pname, pmax, p, nlen, 4u, log_value);
+                    } else if (len != 4u && len != 8u) {
+                        chosen_log_u64("chosen: bin ", pname, pmax, len, log_value);
+                    }
+                }
+            }
+            p += aligned;
+        } else if (tag == 9u) {
+            break;
+        } else if (tag != 4u) {
+            return;
+        }
+    }
+    if (has_rd0 && has_rd1 && initrd0 >= 0x40000000ul && initrd0 < initrd1 &&
+        initrd1 <= 0xc0000000ul && (initrd1 - initrd0) <= 0x04000000ul) {
+        unsigned long rd_sz = initrd1 - initrd0;
+        log_value("chosen: initrd_sz ", rd_sz);
+        if (rd_sz >= 20ul) {
+            const uint8_t *rd_end = (const uint8_t *)(uintptr_t)initrd1;
+            static const char bc_magic[13] = "#BOOTCONFIG\n";
+            int is_bc = 1;
+            for (unsigned i = 0u; i < 12u; ++i)
+                if (rd_end[-12 + (int)i] != (uint8_t)bc_magic[i]) is_bc = 0;
+            if (is_bc) {
+                unsigned bc_sz = le32_u8(rd_end - 20);
+                log_value("chosen: bootcfg   ", bc_sz);
+                if (bc_sz > 0u && (unsigned long)bc_sz <= rd_sz - 20ul)
+                    chosen_log_slices("bc ", (const uint8_t *)"cfg", 4u,
+                                      rd_end - 20 - bc_sz, bc_sz, 8u, log_value);
+            } else {
+                log_value("chosen: rdtail    ", be64_u8(rd_end - 8));
+            }
+        }
+    }
 }
 
 /* Fogona ABL supplies /chosen/rng-seed. Consume it before entering seL4 and
@@ -124,6 +297,7 @@ int fg_wlan_prepare(uint8_t *fdt, Logger log_value)
     int dma = wlan_dma_context(log_value);
     disarm_ap_watchdog();
     if (!dma || !snapshot_modem_efs(log_value)) return 0;
+    rfs_preseed_probe_ufs(log_value);
     const uint8_t *const starts[] = {rfs_fsg_blob, wlan_dsp_blob, wlan_board_blob, wlan_regdb_blob};
     const uint8_t *const ends[] = {rfs_fsg_blob_end, wlan_dsp_blob_end, wlan_board_blob_end, wlan_regdb_blob_end};
     unsigned used = 0;
@@ -139,6 +313,33 @@ int fg_wlan_prepare(uint8_t *fdt, Logger log_value)
     for (unsigned i = 0; i < 3; ++i) state->efs_bytes[i] = rfs_sizes[i];
     volatile uint64_t *dma_buffer = (void *)(uintptr_t)FG_WLAN_DMA;
     for (unsigned i = 0; i < WLAN_DMA_BYTES / 8; ++i) dma_buffer[i] = 0;
+    {
+        struct FgMmiSmemDiag mmi_diag;
+        struct FgCellDiagHandoff cd;
+        uint8_t *cdp = (uint8_t *)&cd;
+        chosen_probe_fdt(fdt, log_value);
+        (void)fg_smem_publish_mmi_info(fdt, (uintptr_t)FG_WLAN_SMEM,
+                                       (uintptr_t)FG_WLAN_LOCK, &mmi_diag, log_value);
+        {
+            const uint8_t *vals[3] = {mmi_diag.device, mmi_diag.radio_str, mmi_diag.carrier};
+            const char *tags[3] = {"dev", "rad", "car"};
+            for (unsigned k = 0u; k < 3u; ++k) {
+                unsigned n = 0u;
+                while (n < 16u && vals[k][n]) ++n;
+                if (n) chosen_log_slices("mmi ", (const uint8_t *)tags[k], 4u, vals[k], n, 1u, log_value);
+            }
+        }
+        for (unsigned i = 0; i < sizeof(cd); ++i) cdp[i] = 0u;
+        cd.magic = FG_CELL_DIAG_HANDOFF_MAGIC;
+        cd.mmi_smem_status = mmi_diag.status;
+        cd.mmi_smem_rev = mmi_diag.system_rev;
+        cd.mmi_smem_radio = mmi_diag.radio;
+        for (unsigned i = 0; i < sizeof(cd.mmi_smem_dev) && i < sizeof(mmi_diag.device); ++i)
+            cd.mmi_smem_dev[i] = mmi_diag.device[i];
+        volatile uint8_t *dst_cd =
+            (volatile uint8_t *)(uintptr_t)(FG_WLAN_HANDOFF + FG_CELL_DIAG_HANDOFF_OFFSET);
+        for (unsigned i = 0; i < sizeof(cd); ++i) dst_cd[i] = cdp[i];
+    }
     int seeded = boot_seed(fdt, state->seed);
     log_value("wlan: boot entropy available ", seeded);
     return seeded;

@@ -222,42 +222,56 @@ final class AppModelService {
         var question: AppQuestion
         var images: [(type: String, width: Int, height: Int, bytes: Int)]
         var parts: [Data]
+        var missing: [IndexSet]
         var started: Date?
         var tries = 0
     }
 
-    static let maxQueue = 8
+    static let maxPerPhone = 4
+    static let maxQueue = 12
     static let timeout: TimeInterval = 150
 
     var log: (String) -> Void = { _ in }
-    var send: ([String: Any]) -> Void = { _ in }
+    var phoneLog: (String, String) -> Void = { _, _ in }
+    var send: (String, [String: Any]) -> Void = { _, _ in }
     /// A model for the backend now set, made when first needed.
     var make: (Backend) -> AppAnswerer? = { _ in nil }
+    var onStateChange: (() -> Void)?
     var enabled = true
     private(set) var backend: Backend?
     private var model: AppAnswerer?
     private var queue: [Pending] = []
     private var cancelRunning: (() -> Void)?
+    private var attempt: UUID?
     private var timer: Timer?
 
     var available: Bool { enabled && backend != nil }
+    var activeApp: String? { queue.first(where: { $0.started != nil })?.question.app }
+    var queuedCount: Int { queue.count }
+    var activeModelLabel: String? { model?.label }
 
     func setBackend(_ b: Backend?) {
         guard b != backend else { return }
         backend = b
+        if let p = queue.first, p.started != nil {
+            stopAttempt()
+            finish(p, .failure(AppModelError(code: "unavailable", message: "The Mac changed models during this request.")))
+        }
         model?.stop()
         model = nil
         log("app model: \(b.map { "\($0)" } ?? "none")")
+        onStateChange?()
     }
 
     /// `llm` from the phone.
     func receive(_ o: [String: Any], phone: String) {
         guard let id = o["id"] as? Int else { return }
         let reply = { (code: String, message: String) in
-            self.send(["t": "llm_result", "id": id, "ok": false, "code": code, "error": message])
+            self.send(phone, ["t": "llm_result", "id": id, "ok": false, "code": code, "error": message])
         }
         guard available else { return reply("unavailable", "Violet Agent on the Mac has no model for apps.") }
-        guard queue.count < Self.maxQueue else { return reply("busy", "The Mac is answering other apps; try again soon.") }
+        guard !queue.contains(where: { $0.phone == phone && $0.id == id }) else { return }
+        guard queue.count < Self.maxQueue, queue.filter({ $0.phone == phone }).count < Self.maxPerPhone else { return reply("busy", "The Mac is answering other apps; try again soon.") }
         let images = (o["images"] as? [[String: Any]] ?? []).map {
             (type: $0["type"] as? String ?? "", width: $0["width"] as? Int ?? 0, height: $0["height"] as? Int ?? 0, bytes: $0["bytes"] as? Int ?? 0)
         }
@@ -265,43 +279,48 @@ final class AppModelService {
         let q = AppQuestion(app: String((o["app"] as? String ?? "app").prefix(64)), system: String((o["system"] as? String ?? "").prefix(8000)),
                             prompt: String((o["prompt"] as? String ?? "").prefix(32000)), images: [],
                             schema: o["schema"] as? [String: Any], maxTokens: o["max_tokens"] as? Int)
-        queue.append(Pending(phone: phone, id: id, question: q, images: images, parts: images.map { Data(count: $0.bytes) }))
-        log("app model: \(q.app) asks (\(q.prompt.count) characters, \(images.count) images\(q.schema != nil ? ", JSON" : ""))")
+        queue.append(Pending(phone: phone, id: id, question: q, images: images, parts: images.map { Data(count: $0.bytes) },
+                             missing: images.map { IndexSet(integersIn: 0..<$0.bytes) }))
+        phoneLog(phone, "app model: \(q.app) asks (\(q.prompt.count) characters, \(images.count) images\(q.schema != nil ? ", JSON" : ""))")
         pump()
     }
 
     /// A 0x40 record: id (u32 LE), image index (u8), offset (u32 LE), bytes.
-    func part(_ body: Data) {
+    func part(_ body: Data, phone: String) {
         guard body.count > 9 else { return }
         let b = [UInt8](body.prefix(9))
         let id = Int(UInt32(b[0]) | UInt32(b[1]) << 8 | UInt32(b[2]) << 16 | UInt32(b[3]) << 24)
         let index = Int(b[4])
         let offset = Int(UInt32(b[5]) | UInt32(b[6]) << 8 | UInt32(b[7]) << 16 | UInt32(b[8]) << 24)
-        guard let k = queue.firstIndex(where: { $0.id == id }), index < queue[k].parts.count else { return }
+        guard let k = queue.firstIndex(where: { $0.phone == phone && $0.id == id }), queue[k].started == nil, index < queue[k].parts.count else { return }
         let piece = body.dropFirst(9)
         guard offset + piece.count <= queue[k].parts[index].count else { return }
         queue[k].parts[index].replaceSubrange(offset..<offset + piece.count, with: piece)
-        queue[k].images[index].bytes -= piece.count
+        queue[k].missing[index].remove(integersIn: offset..<offset + piece.count)
         pump()
     }
 
     func cancel(id: Int, phone: String) {
         guard let k = queue.firstIndex(where: { $0.id == id && $0.phone == phone }) else { return }
-        if k == 0, queue[0].started != nil { cancelRunning?(); cancelRunning = nil }
+        if k == 0, queue[0].started != nil { stopAttempt() }
         queue.remove(at: k)
-        log("app model: request \(id) cancelled")
+        phoneLog(phone, "app model: request \(id) cancelled")
+        onStateChange?()
         pump()
     }
 
     /// The phone went away: its requests go too.
     func drop(phone: String) {
-        if queue.first?.phone == phone, queue.first?.started != nil { cancelRunning?(); cancelRunning = nil }
+        if queue.first?.phone == phone, queue.first?.started != nil { stopAttempt() }
         queue.removeAll { $0.phone == phone }
+        onStateChange?()
+        pump()
     }
 
     private func pump() {
-        guard let head = queue.first, head.started == nil else { return }
-        guard head.images.allSatisfy({ $0.bytes == 0 }) else { return }
+        guard attempt == nil, let ready = queue.firstIndex(where: { $0.missing.allSatisfy(\.isEmpty) }) else { return }
+        let head = queue.remove(at: ready)
+        queue.insert(head, at: 0)
         guard let backend, enabled else { return finish(head, .failure(AppModelError(code: "unavailable", message: "The Mac's model for apps is off."))) }
         if model == nil { model = make(backend) }
         guard let model else { return finish(head, .failure(AppModelError(code: "unavailable", message: "The Mac's model is not ready."))) }
@@ -313,18 +332,30 @@ final class AppModelService {
         } catch { return }
         queue[0].started = Date()
         queue[0].tries += 1
-        send(["t": "llm_status", "id": head.id, "message": "Asking \(model.label)…"])
-        let id = head.id
-        cancelRunning = model.answer(q) { [weak self] result in
-            guard let self, let current = self.queue.first, current.id == id, current.started != nil else { return }
+        let token = UUID()
+        attempt = token
+        onStateChange?()
+        send(head.phone, ["t": "llm_status", "id": head.id, "message": "Asking \(model.label)…"])
+        let cancel = model.answer(q) { [weak self] result in
+            guard let self, self.attempt == token, let current = self.queue.first else { return }
             self.answered(current, q, result)
         }
-        timer?.invalidate()
+        // A backend may complete synchronously (including a schema retry).
+        guard attempt == token else { return }
+        cancelRunning = cancel
         timer = Timer.scheduledTimer(withTimeInterval: Self.timeout, repeats: false) { [weak self] _ in
-            guard let self, let current = self.queue.first, current.id == id, current.started != nil else { return }
-            self.cancelRunning?()
+            guard let self, self.attempt == token, let current = self.queue.first else { return }
+            self.stopAttempt()
             self.finish(current, .failure(AppModelError(code: "timeout", message: "The model took too long.")))
         }
+    }
+
+    private func stopAttempt() {
+        attempt = nil
+        timer?.invalidate()
+        let cancel = cancelRunning
+        cancelRunning = nil
+        cancel?()
     }
 
     private func answered(_ p: Pending, _ q: AppQuestion, _ result: Result<String, AppModelError>) {
@@ -336,26 +367,31 @@ final class AppModelService {
             return finish(p, .failure(AppModelError(code: "invalid", message: "The model's answer did not match the schema: \(why).")))
         }
         // Once more, saying what was wrong.
-        log("app model: \(q.app)'s answer did not match its schema (\(why)); asking again")
+        phoneLog(p.phone, "app model: \(q.app)'s answer did not match its schema (\(why)); asking again")
+        attempt = nil
+        timer?.invalidate()
+        cancelRunning = nil
         queue[0].started = nil
         queue[0].question.prompt += "\n\n(Your previous reply was rejected: \(why). Reply with only the JSON.)"
         pump()
     }
 
     private func finish(_ p: Pending, _ result: Result<String, AppModelError>) {
+        attempt = nil
         timer?.invalidate()
         cancelRunning = nil
         queue.removeAll { $0.id == p.id && $0.phone == p.phone }
+        onStateChange?()
         let seconds = p.started.map { String(format: "%.1f s", Date().timeIntervalSince($0)) } ?? "-"
         switch result {
         case .success(let text):
             var m: [String: Any] = ["t": "llm_result", "id": p.id, "ok": true, "text": text, "model": model?.label ?? ""]
             if p.question.schema != nil, let v = AppModelText.json(in: text) { m["json"] = v }
-            send(m)
-            log("app model: answered \(p.question.app) in \(seconds)")
+            send(p.phone, m)
+            phoneLog(p.phone, "app model: answered \(p.question.app) in \(seconds)")
         case .failure(let e):
-            send(["t": "llm_result", "id": p.id, "ok": false, "code": e.code, "error": e.message])
-            log("app model: \(p.question.app): \(e.code): \(e.message)")
+            send(p.phone, ["t": "llm_result", "id": p.id, "ok": false, "code": e.code, "error": e.message])
+            phoneLog(p.phone, "app model: \(p.question.app): \(e.code): \(e.message)")
         }
         DispatchQueue.main.async { [weak self] in self?.pump() }
     }
@@ -369,7 +405,7 @@ final class AppModelService {
             guard NSBitmapImageRep(data: data) != nil else { throw bad }
             return (type == "png" ? "image/png" : "image/jpeg", data)
         case "rgb":
-            guard width > 0, height > 0, data.count == width * height * 3,
+            guard width > 0, height > 0, width <= data.count / 3 / height, data.count == width * height * 3,
                   let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: width, pixelsHigh: height, bitsPerSample: 8,
                                              samplesPerPixel: 3, hasAlpha: false, isPlanar: false, colorSpaceName: .deviceRGB,
                                              bytesPerRow: width * 3, bitsPerPixel: 24),

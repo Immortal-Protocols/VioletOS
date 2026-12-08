@@ -270,7 +270,7 @@ pub struct Faces {
 }
 
 impl Faces {
-    pub fn new(names: impl Iterator<Item = &'static str>) -> Self {
+    pub fn new<'a>(names: impl Iterator<Item = &'a str>) -> Self {
         let pics = names
             .map(|n| {
                 let lower = n.to_ascii_lowercase();

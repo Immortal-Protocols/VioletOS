@@ -930,6 +930,7 @@ def aarch64_layers():
         echo = socket.socket()
         echo.bind(("127.0.0.1", 0))
         echo.listen(4)
+        final_reply = threading.Event()
         def serve_echo():
             while True:
                 try:
@@ -939,8 +940,20 @@ def aarch64_layers():
                 with c:
                     c.settimeout(10)
                     try:
-                        while data := c.recv(4096):
-                            c.sendall(data)
+                        expected = b"through the bridge"
+                        data = bytearray()
+                        while len(data) < len(expected):
+                            chunk = c.recv(len(expected) - len(data))
+                            if not chunk:
+                                break
+                            data.extend(chunk)
+                        c.sendall(data)
+                        c.shutdown(socket.SHUT_WR)
+                        reply = bytearray()
+                        while chunk := c.recv(64):
+                            reply.extend(chunk)
+                        if data == expected and reply == b"echo received":
+                            final_reply.set()
                     except OSError:
                         pass
         threading.Thread(target=serve_echo, daemon=True).start()
@@ -948,6 +961,8 @@ def aarch64_layers():
         try:
             if run.main(str(viewer)) != 0:
                 fail("the AArch64 system test failed (above)")
+            if not final_reply.wait(10):
+                fail("the host did not receive the final reply after its TCP FIN")
         finally:
             echo.close()
             os.environ.pop("VIOLET_NET_HOSTS", None)

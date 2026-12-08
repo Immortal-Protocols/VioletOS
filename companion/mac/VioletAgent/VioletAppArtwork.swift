@@ -1,29 +1,31 @@
 import SwiftUI
 
 /// Swiss Editorial Light color palette matching `apps/open/home/src/ui.rs`.
+/// The apps shelf's palette, in the app's values (Style.swift).
 enum VioletPalette {
-    static let bgAlabaster = Color(red: 246 / 255, green: 245 / 255, blue: 241 / 255)
+    static let bgAlabaster = Violet.ground
     static let cardWhite = Color.white
-    static let cardBorder = Color(red: 231 / 255, green: 229 / 255, blue: 222 / 255)
-    static let divider = Color(red: 228 / 255, green: 226 / 255, blue: 218 / 255)
-    static let heroDark = Color(red: 28 / 255, green: 29 / 255, blue: 34 / 255)
-    static let ink = Color(red: 21 / 255, green: 21 / 255, blue: 20 / 255)
-    static let inkBody = Color(red: 71 / 255, green: 70 / 255, blue: 66 / 255)
-    static let muted = Color(red: 109 / 255, green: 107 / 255, blue: 100 / 255)
-    static let dim = Color(red: 172 / 255, green: 170 / 255, blue: 162 / 255)
-    static let openBg = Color(red: 234 / 255, green: 232 / 255, blue: 225 / 255)
-    static let cobalt = Color(red: 43 / 255, green: 80 / 255, blue: 216 / 255)
-    static let good = Color(red: 31 / 255, green: 122 / 255, blue: 76 / 255)
-    static let emeraldDot = Color(red: 34 / 255, green: 197 / 255, blue: 94 / 255)
-    static let amber = Color(red: 224 / 255, green: 122 / 255, blue: 22 / 255)
-    static let danger = Color(red: 200 / 255, green: 56 / 255, blue: 56 / 255)
-    static let vermilion = Color(red: 217 / 255, green: 83 / 255, blue: 47 / 255)
-    static let voiceBlue = Color(red: 18 / 255, green: 134 / 255, blue: 245 / 255)
+    static let cardBorder = Color(white: 0.9)
+    static let divider = Color(white: 0.9)
+    static let heroDark = Color(white: 0.15)
+    static let ink = Color(white: 0.12)
+    static let inkBody = Color(white: 0.3)
+    static let muted = Color(white: 0.45)
+    static let dim = Color(white: 0.66)
+    static let openBg = Color(white: 0.93)
+    static let cobalt = Color(white: 0.12)
+    static let good = Color(white: 0.3)
+    static let emeraldDot = Violet.live
+    static let amber = Violet.live
+    static let danger = Color(red: 0.78, green: 0.22, blue: 0.2)
+    static let vermilion = Violet.live
+    static let voiceBlue = Color(white: 0.12)
 }
 
 /// Squircle icon view matching VioletOS Home's Swiss vector artwork and Person-App portraits.
 struct VioletAppIconView: View {
     let app: PhoneApp
+    let iconDirectory: URL
     var size: CGFloat = 78
     var pressed: Bool = false
 
@@ -31,7 +33,7 @@ struct VioletAppIconView: View {
 
     var body: some View {
         ZStack {
-            if let url = PhoneAppCatalog.customIconURL(for: app.name),
+            if let url = PhoneAppCatalog.customIconURL(for: app.name, in: iconDirectory),
                let img = NSImage(contentsOf: url) {
                 photoTile(img)
             } else {
@@ -273,36 +275,13 @@ struct VioletAppIconView: View {
     }
 }
 
-/// High-contrast Swiss Editorial button style that stays crisp in both macOS Light Mode and Dark Mode.
+/// The shelf's keys, as pills: dark for the plain action.
 struct VioletEditorialButtonStyle: ButtonStyle {
     enum Variant { case secondary, primary }
     var variant: Variant = .secondary
     var compact: Bool = false
-    @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(compact ? .caption.weight(.semibold) : .callout.weight(.medium))
-            .foregroundStyle(variant == .primary ? Color.white : VioletPalette.ink)
-            .padding(.horizontal, compact ? 10 : 12)
-            .padding(.vertical, compact ? 5 : 6)
-            .background(
-                RoundedRectangle(cornerRadius: compact ? 8 : 10, style: .continuous)
-                    .fill(backgroundColor(pressed: configuration.isPressed))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: compact ? 8 : 10, style: .continuous)
-                    .stroke(variant == .primary ? Color.clear : VioletPalette.cardBorder, lineWidth: 1)
-            )
-            .opacity(isEnabled ? 1.0 : 0.45)
-    }
-
-    private func backgroundColor(pressed: Bool) -> Color {
-        switch variant {
-        case .primary:
-            return pressed ? VioletPalette.cobalt.opacity(0.84) : VioletPalette.cobalt
-        case .secondary:
-            return pressed ? VioletPalette.openBg : VioletPalette.cardWhite
-        }
+        Pill(kind: variant == .primary ? .dark : .plain, height: compact ? 24 : 28).makeBody(configuration: configuration)
     }
 }

@@ -34,6 +34,7 @@ const OMEGA: f32 = 22.0;
 /// When it is over, in 1/ω: a quarter of a pixel from its size on a tile 330 high, a few
 /// percent deep (then it is drawn whole). 0.30 s at OMEGA.
 const SETTLE: f32 = 6.6;
+const INSTALL_ARRIVAL: f32 = 0.20;
 /// The most it may give way, whatever the runtime says.
 const MOST: f32 = 0.05;
 /// One frame of the panel (s): a frame drawn now is on the glass this much later, so it is
@@ -165,6 +166,7 @@ pub struct Landing {
     began: Instant,
     depth: f32,
     omega: f32,
+    new_install: bool,
     /// the last frame drawn
     pub drawn: Instant,
     /// frames, the time drawing them and the longest, for the log ("home: landing")
@@ -193,7 +195,22 @@ impl Landing {
         let sprite = crate::glide::draw_alone(home, s, i, rect.width(), rect.height())?;
         let now = Instant::now();
         let (depth, omega) = unpack(code);
-        Some(Landing { name: s.apps[i].name.clone(), rect, sprite, began, depth: depth.clamp(0.0, MOST), omega, drawn: now, frames: 0, drawing: Default::default(), longest: Default::default() })
+        Some(Landing { name: s.apps[i].name.clone(), rect, sprite, began, depth: depth.clamp(0.0, MOST), omega, new_install: false, drawn: now, frames: 0, drawing: Default::default(), longest: Default::default() })
+    }
+
+    /// Give the newly installed top tile a brief entrance. It uses the same
+    /// cached tile and partial-frame renderer as an app returning to Home.
+    pub fn install_arrival(home: &Home, s: &State) -> Option<Self> {
+        let app = s.apps.first()?;
+        if !home.layout.new_apps.contains(&app.name) {
+            return None;
+        }
+        let rect = home.tile_rect(0)?;
+        let mut landing = Self::start_at(
+            home, s, (rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2, 0, Instant::now(),
+        )?;
+        landing.new_install = true;
+        Some(landing)
     }
 
     /// Seconds into the landing for a frame drawn at `now`: the time it will be on the glass.
@@ -204,12 +221,18 @@ impl Landing {
     }
 
     pub fn over(&self, now: Instant) -> bool {
-        self.t(now) >= SETTLE / self.omega
+        let end = if self.new_install { INSTALL_ARRIVAL } else { SETTLE / self.omega };
+        self.t(now) >= end
     }
 
     /// Its size at `now`, a part of its own.
     pub fn scale(&self, now: Instant) -> f32 {
-        1.0 - give(self.depth, self.omega, self.t(now))
+        if self.new_install {
+            let remaining = 1.0 - (self.t(now) / INSTALL_ARRIVAL).clamp(0.0, 1.0);
+            1.0 - 0.06 * remaining.powi(3)
+        } else {
+            1.0 - give(self.depth, self.omega, self.t(now))
+        }
     }
 
     /// How fast its size changes at `now` (a part of its own a second; below 0 while it gives
@@ -343,7 +366,7 @@ mod tests {
         assert_eq!(landed_at(now, None, 10_000_000), now);
         assert_eq!(landed_at(now, Some(10_000_000), 0), now);
         // the first frame drawn the moment Home has it is drawn for the glass: given way
-        let l = Landing { name: "a".into(), rect: Rect::new(0, 0, 10, 10), sprite: Canvas::new(10, 10), began: now, depth: 0.03, omega: OMEGA, drawn: now, frames: 0, drawing: Default::default(), longest: Default::default() };
+        let l = Landing { name: "a".into(), rect: Rect::new(0, 0, 10, 10), sprite: Canvas::new(10, 10), began: now, depth: 0.03, omega: OMEGA, new_install: false, drawn: now, frames: 0, drawing: Default::default(), longest: Default::default() };
         assert!(1.0 - l.scale(now) > 0.5 * 0.03, "{}", 1.0 - l.scale(now));
         assert!(l.rate(now) < 0.0, "still giving way (its size going down)");
     }
@@ -391,6 +414,7 @@ mod tests {
             charging: false,
             listening: false,
             agent: Default::default(),
+            setup: crate::ui::Setup::Ready,
             anim_tick: 0,
             row_scroll: [0; crate::ui::CATEGORY_COUNT],
             sheet: None,

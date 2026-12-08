@@ -56,6 +56,30 @@ class Manifests(unittest.TestCase):
         self.assertIn("@settings\ncaps: net wifi-admin system audio-out bluetooth\ndata: networks relay certificates\n", text)
         self.assertIn("@home\ncaps: net system\n", text)
 
+    def test_phone_workspaces_clone_the_warm_template_without_copying_another_phone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            template = root / "build/template"
+            (template / "target").mkdir(parents=True)
+            (template / "target/warm").write_bytes(b"cached")
+            relative_sdk = os.path.relpath(ROOT / "apps/lib/violet", template)
+            (template / "Cargo.toml").write_text(f'violet = {{ path = "{relative_sdk}" }}')
+            legacy = root / "legacy"
+            (legacy / "apps/private").mkdir(parents=True)
+            (legacy / "apps/private/app.txt").write_text("Owner only")
+            one = root / "phones/a/workspace"
+            two = root / "phones/b/workspace"
+            agent_build.clone_workspace(template, one, legacy=legacy)
+            agent_build.clone_workspace(template, two)
+            self.assertEqual((one / "apps/private/app.txt").read_text(), "Owner only")
+            self.assertFalse((two / "apps/private").exists())
+            self.assertIn(str(ROOT / "apps/lib/violet"), (two / "Cargo.toml").read_text())
+            (one / "target/warm").write_bytes(b"modified")
+            self.assertEqual((two / "target/warm").read_bytes(), b"cached")
+            self.assertEqual((template / "target/warm").read_bytes(), b"cached")
+            agent_build.clone_workspace(template, one)
+            self.assertEqual((one / "target/warm").read_bytes(), b"modified")
+
     def test_agent_build_rejects_misnamed_capabilities_before_compiling(self):
         for language, entry, manifest in [("apps", "Cargo.toml", "manifest.yaml"), ("python", "main.py", "manifest.yml")]:
             with self.subTest(language=language), tempfile.TemporaryDirectory() as tmp:
@@ -85,6 +109,40 @@ class Manifests(unittest.TestCase):
             with patch.dict(os.environ, VIOLET_APP_BASE_URL="http://example.test"):
                 with self.assertRaisesRegex(SystemExit, "HTTPS"):
                     agent_build.build(work, "feed")
+
+    def test_python_app_auto_resolves_backend_url_and_guards_mistakes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            app = work / "python" / "feed"
+            app.mkdir(parents=True)
+            source = 'base = "@VIOLET_APP_BASE_URL@"\nassert base.startswith("https://")\n'
+            (app / "main.py").write_text(source)
+            (app / "manifest.txt").write_text("caps: net\n")
+            deployed = "https://a" + "f" * 40 + ".apps.chariots.sh"
+            server = work / "servers" / "feed"
+            server.mkdir(parents=True)
+            (server / "deployment.json").write_text('{"url": "' + deployed + '", "revision": 2}\n')
+            with patch.dict(os.environ, {}, clear=False), patch.object(agent_build, "HOST_PYTHON", sys.executable):
+                os.environ.pop("VIOLET_APP_BASE_URL", None)
+                self.assertEqual(agent_build.build(work, "feed"), 0)
+            self.assertIn(deployed.encode(), (work / "target/python/feed").read_bytes())
+
+            shared = "https://a" + "e" * 40 + ".apps.chariots.sh"
+            (app / "backend_url.txt").write_text(shared + "\n")
+            with patch.object(agent_build, "HOST_PYTHON", sys.executable):
+                self.assertEqual(agent_build.build(work, "feed"), 0)
+            self.assertIn(shared.encode(), (work / "target/python/feed").read_bytes())
+
+            (app / "main.py").write_text('import os\nbase = os.environ.get("VIOLET_APP_BASE_URL", "")\n')
+            with self.assertRaisesRegex(SystemExit, "os.environ"):
+                agent_build.build(work, "feed")
+
+            (app / "main.py").write_text(source)
+            rust = work / "apps" / "feed"
+            rust.mkdir(parents=True)
+            (rust / "Cargo.toml").write_text('[package]\nname = "feed"\n')
+            with self.assertRaisesRegex(SystemExit, "keep only one language"):
+                agent_build.build(work, "feed")
 
     def test_pack_format(self):
         with tempfile.TemporaryDirectory() as t:

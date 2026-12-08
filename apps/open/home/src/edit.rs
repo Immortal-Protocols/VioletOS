@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     fs, io,
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
 };
 
 const FILE: &str = "/data/home.layout";
@@ -25,6 +25,9 @@ pub struct Layout {
     pub order: Vec<String>,
     pub hidden: HashSet<String>,
     pub sizes: HashMap<String, TileSize>,
+    /// None on upgrade, so the first catalog read does not relabel existing apps.
+    known_installed: Option<HashSet<String>>,
+    pub new_apps: HashSet<String>,
     /// The games that have a tile on Home (`homeGames`, Round 25): set in the Arcade, so kept
     /// in the shared settings (games.rs), not in this file. Read when Home is shown.
     #[serde(skip)]
@@ -111,9 +114,58 @@ impl Layout {
         }
         self.publish_names();
     }
+
+    /// Persist a catalog change and tell Home whether an app moved to the top.
+    pub fn record_installations(&mut self, installed: &[App]) -> bool {
+        let (changed, added) = self.update_installations(installed, read_image_apps());
+        if changed {
+            if let Err(err) = self.save() {
+                println!("home: layout save: {err}");
+            }
+        }
+        added
+    }
+
+    fn update_installations(&mut self, installed: &[App], image: &HashSet<String>) -> (bool, bool) {
+        if installed.is_empty() {
+            return (false, false);
+        }
+        let external = |app: &&App| !image.contains(&app.name) && !protected(&app.name);
+        let current: HashSet<_> = installed.iter().filter(external).map(|app| app.name.clone()).collect();
+        if self.known_installed.as_ref() == Some(&current) {
+            return (false, false);
+        }
+        let Some(previous) = self.known_installed.replace(current.clone()) else {
+            return (true, false);
+        };
+        self.new_apps.retain(|id| current.contains(id));
+        let mut added = false;
+        for app in installed.iter().filter(external).rev() {
+            if !previous.contains(&app.name)
+                && (!crate::games::is_game(&app.name) || self.games.contains(&app.name))
+            {
+                self.hidden.remove(&app.name);
+                self.new_apps.insert(app.name.clone());
+                self.order.retain(|id| *id != app.name);
+                self.order.insert(0, app.name.clone());
+                added = true;
+            }
+        }
+        (true, added)
+    }
+
+    pub fn opened(&mut self, id: &str) {
+        if self.new_apps.remove(id) {
+            if let Err(err) = self.save() {
+                println!("home: layout save: {err}");
+            }
+        }
+    }
+
     /// The application `id` leaves Home (its tile went into the bin). A game goes back to being
     /// only in the Arcade (it is taken out of `homeGames`); anything else is hidden.
     pub fn take_off(&mut self, id: &str) {
+        self.new_apps.remove(id);
         if crate::games::is_game(id) {
             self.games = crate::games::with(&self.games, id, false);
             if !crate::games::write(&self.games) {
@@ -128,16 +180,25 @@ impl Layout {
         fs::rename(TEMP, FILE)
     }
     pub fn visible(&self, installed: &[App], visit: usize) -> Vec<App> {
+        self.visible_on(installed, visit, read_image_apps(), phone())
+    }
+
+    pub fn visible_on(&self, installed: &[App], visit: usize, image: &HashSet<String>, phone: bool) -> Vec<App> {
+        let has_store = installed.iter().any(|a| a.name == "store");
         let mut apps: Vec<_> = installed
             .iter()
             // Faceplate opens the system Agent from the power key or Settings.
             .filter(|a| a.name != "agent")
+            // Legacy violet-repos is suppressed when the built-in Store is present.
+            .filter(|a| !(has_store && a.name == "violet-repos"))
             // a game lives in the Arcade; it has a tile on Home only if its owner put one there
             // (Round 25), and then whether it was hidden before does not matter
             .filter(|a| if crate::games::is_game(&a.name) { self.games.contains(&a.name) } else {
-                // only what is built for this design (3 December: "remove all the apps from the
-                // home screen we haven't built"); the rest stays installed, off Home
-                (!phone() || on_home(&a.name)) && (!self.hidden.contains(&a.name) || protected(&a.name))
+                // Image apps follow `on_home` (keeping unbuilt/internal image apps like fingerid,
+                // bitchat, community off Home); user-installed apps (present in `/apps/.home` and
+                // not in `/apps/.manifests`) appear on Home unless hidden by the user.
+                let is_image = image.contains(&a.name) || a.name == "community";
+                (!phone || !is_image || on_home(&a.name)) && (!self.hidden.contains(&a.name) || protected(&a.name))
             })
             .cloned()
             .collect();
@@ -153,9 +214,12 @@ impl Layout {
         // (8 Dec, the owner: "just to test it, the browser, camera and messages; when you tap on that it
         // should have the Build with Violet screen where it's just the icon") three tiles not built yet,
         // each opening its page: its picture, Build with Violet, Take it off Home
-        if phone() {
+        if phone {
             for (id, title) in [("browser", "Browser"), ("camera", "Camera"), ("messages", "Messages")] {
-                if !self.hidden.contains(&format!("{SUGGEST}{id}")) {
+                // (not once the real one has come from the Store: Camera as obskura, and so on)
+                let alias = CATALOG.iter().find(|(c, ..)| *c == id).map_or(id, |(_, _, a)| *a);
+                let here = installed.iter().any(|a| a.name == id || a.name == alias || a.title.eq_ignore_ascii_case(title));
+                if !here && !self.hidden.contains(&format!("{SUGGEST}{id}")) {
                     apps.push(App { name: format!("{SUGGEST}{id}"), title: title.to_string() });
                 }
             }
@@ -171,7 +235,7 @@ impl Layout {
         let options: Vec<_> = CATALOG
             .iter()
             .filter(|(id, label, alias)| {
-                !phone()
+                !phone
                     && !self.hidden.contains(&format!("{SUGGEST}{id}"))
                     && !installed.iter().any(|a| a.name == *alias || a.name == *id || a.title.eq_ignore_ascii_case(label))
             })
@@ -182,6 +246,24 @@ impl Layout {
         }
         apps
     }
+}
+
+/// Parse built-in image app names (`@<name>` headers) from `/apps/.manifests`.
+pub fn image_apps(manifests: &str) -> HashSet<String> {
+    manifests
+        .lines()
+        .filter_map(|line| line.strip_prefix('@'))
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+fn read_image_apps() -> &'static HashSet<String> {
+    static IMAGE_APPS: OnceLock<HashSet<String>> = OnceLock::new();
+    IMAGE_APPS.get_or_init(|| {
+        let manifests = fs::read_to_string("/apps/.manifests").unwrap_or_default();
+        image_apps(&manifests)
+    })
 }
 
 /// The phone (and its emulator), not the Mac that draws the design's scenes.
@@ -239,20 +321,21 @@ mod tests {
         layout.order = vec!["music".into(), "notes".into()];
         layout.hidden.insert("notes".into());
         layout.hidden.insert("settings".into());
+        let image = image_apps("@notes\n@settings\n@weather\n@music\n");
         let names: Vec<_> = layout
-            .visible(&installed, 0)
+            .visible_on(&installed, 0, &image, PHONE)
             .into_iter()
             .map(|a| a.name)
             .collect();
         // on the phone weather, not built for the design, stays installed, off Home, and no
         // tile offers what is not there; the Mac draws the reference's Home
         if PHONE {
-            assert_eq!(names, ["music", "settings"]);
+            assert_eq!(names, ["music", "settings", "suggest-community"]);
         } else {
             assert_eq!(names, ["music", "settings", "weather", "suggest-browser"]);
         }
         layout.hidden.remove("notes");
-        assert_eq!(layout.visible(&installed, 1)[1].name, "notes");
+        assert_eq!(layout.visible_on(&installed, 1, &image, PHONE)[1].name, "notes");
     }
 
     fn listed(names: &[&str]) -> Vec<App> {
@@ -262,10 +345,10 @@ mod tests {
     #[test]
     fn on_the_phone_home_keeps_the_designs_apps_and_the_arcade_and_no_game() {
         let _look = violet::faceplate::look::hold_worn();
-        let installed = listed(&["music", "meld", "moonlander", "hypernova", "orbit", "ladybird", "bitchat", "fingerid", "chess", "arcade", "community"]);
+        let installed = listed(&["music", "meld", "moonlander", "hypernova", "orbit", "ladybird", "bitchat", "fingerid", "chess", "arcade", "community", "missions"]);
         let mut names: Vec<_> = installed.iter().filter(|a| on_home(&a.name)).map(|a| a.name.clone()).collect();
         names.sort();
-        assert_eq!(names, ["arcade", "music"]);
+        assert_eq!(names, ["arcade", "missions", "music"]);
     }
 
     /// Round 25: a game is on Home only once its owner put it there (the Arcade's key), even if
@@ -284,5 +367,68 @@ mod tests {
         layout.games = crate::games::with(&layout.games, "chess", false);
         assert_eq!(names(&layout), ["music", "arcade", "meld", "settings"]);
         assert!(!layout.hidden.contains("chess"), "a game taken off Home is not hidden: it stays in the Arcade");
+    }
+
+    #[test]
+    fn store_installed_non_game_apps_appear_on_phone_home_while_builtin_non_home_image_apps_stay_hidden() {
+        let _look = violet::faceplate::look::hold_worn();
+        let manifests = "@music\ncaps: audio-out\n@settings\ncaps: system\n@store\ncaps: net install-apps\n@fingerid\ncaps: system\n@bitchat\ncaps: net\n@community\ncaps: net\n@agent\ncaps: system\n";
+        let image = image_apps(manifests);
+        let installed = crate::ui::apps(
+            "music\tMusic\nsettings\tSettings\nstore\tStore\nfingerid\tFingerID\nbitchat\tBitchat\ncommunity\tCommunity\nagent\tAgent\nviolet-repos\tApp Store\nkino\tKino\nafterglow\tAfterglow\nobskura\tCamera\nwifispeed\tWifiSpeed\ncustomapp\tCustom App\nhypernova\tHypernova\nbastion\tBastion\n",
+        );
+        let mut layout = Layout::default();
+        let names = |layout: &Layout| -> Vec<String> {
+            layout.visible_on(&installed, 0, &image, true).into_iter().map(|a| a.name).collect()
+        };
+        assert_eq!(
+            names(&layout),
+            // (8 Dec) the tiles not built yet are Browser, Camera and Messages, not Community; Camera
+            // is here already (obskura)
+            ["music", "store", "settings", "kino", "afterglow", "obskura", "wifispeed", "customapp", "suggest-browser", "suggest-messages"]
+        );
+
+        // User-hidden installed app stays hidden until restored via home.restore.
+        layout.take_off("kino");
+        assert!(layout.hidden.contains("kino"));
+        assert!(!names(&layout).contains(&"kino".to_string()));
+        layout.hidden.remove("kino");
+        assert!(names(&layout).contains(&"kino".to_string()));
+    }
+
+    #[test]
+    fn new_installs_go_first_once_and_survive_a_layout_reload() {
+        let image = image_apps("@music\n@settings\n");
+        let before = listed(&["music", "existing"]);
+        let after = listed(&["music", "existing", "new-app", "orbit"]);
+        let mut layout = Layout::default();
+        assert_eq!(layout.update_installations(&before, &image), (true, false));
+        assert_eq!(layout.update_installations(&after, &image), (true, true));
+        assert_eq!(layout.visible_on(&after, 0, &image, true)[0].name, "new-app");
+        assert_eq!(layout.new_apps, HashSet::from(["new-app".to_string()]));
+        let mut reopened: Layout = serde_json::from_slice(&serde_json::to_vec(&layout).unwrap()).unwrap();
+        assert_eq!(reopened.update_installations(&after, &image), (false, false));
+        assert_eq!(reopened.new_apps, layout.new_apps);
+        assert!(reopened.new_apps.remove("new-app"));
+        assert!(reopened.new_apps.is_empty());
+        assert_eq!(reopened.visible_on(&after, 0, &image, true)[0].name, "new-app");
+    }
+
+    #[test]
+    fn duplicate_violet_repos_stays_suppressed_when_store_is_present() {
+        let _look = violet::faceplate::look::hold_worn();
+        let image = image_apps("@store\n@settings\n");
+        let installed = listed(&["store", "violet-repos", "settings", "customapp"]);
+        let layout = Layout::default();
+        let names: Vec<String> = layout
+            .visible_on(&installed, 0, &image, true)
+            .into_iter()
+            .map(|a| a.name)
+            .collect();
+        assert_eq!(names, ["store", "settings", "customapp", "suggest-browser", "suggest-camera", "suggest-messages"]);
+        // Also via ui::apps parsing /apps/.home directly.
+        let parsed = crate::ui::apps("violet-repos\tApp Store\nstore\tStore\nsettings\tSettings\n");
+        let parsed_names: Vec<&str> = parsed.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(parsed_names, ["store", "settings"]);
     }
 }

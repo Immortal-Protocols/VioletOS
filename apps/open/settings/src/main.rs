@@ -31,6 +31,18 @@ fn new_code() -> String {
     bytes.iter().map(|b| format!("{b:02X}")).collect()
 }
 
+/// The page another app asked Settings to open at ("ui.settings", an in-RAM
+/// setting; Home sets "wifi" for its Connect to Wi-Fi button), taken once.
+fn requested_section() -> Option<Section> {
+    let asked = violet::sys("get ui.settings");
+    let section = match asked.trim() {
+        "wifi" => Section::Wifi,
+        _ => return None,
+    };
+    let _ = violet::sys("set ui.settings -");
+    Some(section)
+}
+
 fn status() -> Status {
     let sh = violet::fields(&violet::sys("shield"));
     let bt = violet::fields(&violet::sys("bluetooth"));
@@ -39,7 +51,8 @@ fn status() -> Status {
     let percent = |v: Option<&String>| v.and_then(|v| v.parse().ok()).filter(|b| (0..=100).contains(b));
     // what the shield does is asked only while it is on: the page shows it then alone
     let on = sh.get("on").is_some_and(|v| v == "1");
-    Status {
+    let screen = violet::fields(&violet::sys("screen-access status"));
+    let mut out = Status {
         shield_mode: if on { pages::parse_shield_mode(&violet::sys("shield-mode")) } else { None },
         uses: None,
         usb_phase: st.get("usb_phase").and_then(|s| s.parse().ok()),
@@ -67,8 +80,14 @@ fn status() -> Status {
         passcode: violet::fields(&violet::sys("passcode")).get("set").is_some_and(|v| v == "1"),
         update_ready: false,
         agent_paired: violet::sys("get agent.ui").starts_with("1|"),
+        screen_access: screen.get("on").is_some_and(|v| v == "1"),
+        screen_pair_ready: screen.get("paired").is_some_and(|v| v == "1"),
+        screen_save_failed: screen.get("save_failed").is_some_and(|v| v == "1"),
         relay_at: faceplate::relay_host(&violet::sys("get relay")),
-    }
+        ..Status::default()
+    };
+    pages::cellular_status_parse(&mut out, &violet::sys("cellular"));
+    out
 }
 
 fn relay_state(s: &mut Status) {
@@ -88,6 +107,7 @@ struct App {
     relay_on: bool,
     /// The system's keypad was asked to set or remove the passcode: what it was before.
     passcode_asked: Option<(&'static str, bool)>,
+    screen_access_asked: bool,
 }
 
 impl App {
@@ -125,6 +145,9 @@ impl App {
 
     fn refresh(&mut self) {
         self.status = status();
+        if self.status.screen_save_failed {
+            self.menu.tell("Screen access stayed off", "The permission could not be saved");
+        }
         if self.section == Section::Menu {
             relay_state(&mut self.status);
         }
@@ -155,6 +178,17 @@ impl App {
                 }
                 self.refresh();
             }
+            Action::ScreenAccess(on) => {
+                let answer = violet::sys(if on { "screen-access on" } else { "screen-access off" });
+                match answer.as_str() {
+                    "pending" => self.screen_access_asked = true,
+                    "ok" => {}
+                    "error revocation not saved" => self.menu.tell("Screen access is off for now", "Could not save Off for the next restart"),
+                    "error pair first" => self.menu.tell("Pair Violet Agent with your Mac first", ""),
+                    _ => self.menu.tell("Could not change screen access", "Try again in a moment"),
+                }
+                self.refresh();
+            }
             Action::Relay(on) => {
                 let answer = if on { violet::sys(&format!("relay on {}", self.code)) } else { violet::sys("relay off") };
                 if answer == "ok" {
@@ -163,6 +197,37 @@ impl App {
                     println!("settings: phone internet {}", if on { "on" } else { "off" });
                 } else {
                     self.menu.tell("The radio is busy", "try again in a moment");
+                }
+                self.refresh();
+            }
+            Action::Cellular(on) => {
+                let answer = violet::sys(if on { "cellular on" } else { "cellular off" });
+                println!("settings: cellular {} -> {answer}", if on { "on" } else { "off" });
+                if answer != "ok" {
+                    self.menu.tell("Could not change Mobile data", "");
+                }
+                self.refresh();
+            }
+            Action::CellularApnPreset(i) => {
+                let cmd = match i {
+                    1 => "cellular apn fast.t-mobile.com v6",
+                    2 => "cellular apn wholesale v4",
+                    _ => "cellular apn auto",
+                };
+                if violet::sys(cmd) != "ok" {
+                    self.menu.tell("Could not update APN", "");
+                }
+                self.refresh();
+            }
+            Action::CellularIpFamily(i) => {
+                let fam = match i {
+                    1 => "v4v6",
+                    2 => "v4",
+                    _ => "v6",
+                };
+                let apn = if self.status.cell_apn.is_empty() { "fast.t-mobile.com" } else { &self.status.cell_apn };
+                if violet::sys(&format!("cellular apn {apn} {fam}")) != "ok" {
+                    self.menu.tell("Could not update IP version", "");
                 }
                 self.refresh();
             }
@@ -422,11 +487,15 @@ fn main() {
         code,
         relay_on,
         passcode_asked: None,
+        screen_access_asked: false,
     };
     if saved.is_empty() {
         app.keep_relay();
     }
     app.refresh();
+    if let Some(section) = requested_section() {
+        app.go(section);
+    }
     println!("settings: ready, city={}", CITIES[app.status.city]);
     let draw = |c: &mut Canvas, app: &App| {
         match app.section {
@@ -455,6 +524,7 @@ fn main() {
     let mut others = true;
     // another application is in front
     let mut behind = false;
+    let mut root_shown = false;
     loop {
         if dirty || slide.is_some() {
             // the instant of the frame being drawn, on the panel's grid (diag-perf M1)
@@ -529,6 +599,13 @@ fn main() {
                             }
                             draw(&mut c, &app);
                             screen.show_all(&c);
+                            // Settings can start and draw while Home warms it in the background.
+                            if !root_shown && app.section == Section::Menu
+                                && violet::fields(&violet::sys("status")).get("focused").is_some_and(|v| *v == "1")
+                            {
+                                root_shown = true;
+                                println!("settings: root shown, city={}", CITIES[app.status.city]);
+                            }
                         }
                     }
                     dirty = false;
@@ -579,8 +656,12 @@ fn main() {
             } else if e.focus_gained() {
                 behind = false;
                 violet::faceplate::refresh();
-                let section = app.section;
-                app.go(section);
+                let requested = requested_section();
+                if std::mem::take(&mut app.screen_access_asked) && requested.is_none() {
+                    app.refresh();
+                } else {
+                    app.go(requested.unwrap_or(app.section));
+                }
                 if let Some((kind, was)) = app.passcode_asked.take() {
                     // the design's notices at the end of a passcode flow (os/system.js)
                     match (kind, was, app.status.passcode) {
@@ -699,8 +780,9 @@ mod preview {
             installed: pages::parse_installed("scorekeeper\t412345\tScorekeeper\ntips\t300000\tTip Calculator\n"),
             passcode: true,
             update_ready: false,
-            agent_paired: false,
+            agent_paired: false, screen_access: false, screen_pair_ready: false, screen_save_failed: false,
             relay_at: "relay.chariots.sh".into(),
+            ..Status::default()
         }
     }
 

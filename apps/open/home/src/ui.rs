@@ -17,6 +17,7 @@ pub const MIC: usize = usize::MAX - 2;
 pub const MIC_END: usize = usize::MAX - 3;
 pub const MIC_OPEN: usize = usize::MAX - 4;
 pub const WIFI: usize = usize::MAX - 5;
+pub const SETUP: usize = usize::MAX - 9;
 
 /// Apps that ship in /apps (kept for test compatibility).
 pub const BUILT_IN: [(&str, &str); 5] = [
@@ -101,6 +102,31 @@ impl AgentUi {
     }
 }
 
+/// First-run step shown at the foot of Home until the phone is online and paired.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Setup {
+    Wifi,
+    Pair,
+    #[default]
+    Ready,
+}
+
+impl Setup {
+    /// Decide what Home should ask for next. Wi-Fi comes first unless there is no
+    /// usable Wi-Fi radio or the phone is already online via Phone Internet; once
+    /// online, ask to pair until the runtime reports `paired=1`.
+    pub fn needed(w: &violet::wifi::State, paired: Option<bool>) -> Self {
+        let can_wifi = !w.link.is_empty() && w.link != "unavailable";
+        if can_wifi && w.connected == 0 && !w.hosting {
+            return Self::Wifi;
+        }
+        if paired == Some(false) {
+            return Self::Pair;
+        }
+        Self::Ready
+    }
+}
+
 #[derive(Clone)]
 pub struct State {
     pub now: Option<Local>,
@@ -116,9 +142,18 @@ pub struct State {
     pub charging: bool,
     pub listening: bool,
     pub agent: AgentUi,
+    pub setup: Setup,
     pub anim_tick: u32,
     pub row_scroll: [i32; CATEGORY_COUNT],
     pub sheet: Option<crate::sheet::Sheet>,
+}
+
+impl State {
+    /// True while Home should show the onboarding card (hidden during an active
+    /// voice conversation so Wi-Fi blips mid-call do not interrupt the user).
+    pub fn setup_shown(&self) -> bool {
+        self.setup != Setup::Ready && !self.agent.active()
+    }
 }
 
 /// Parse `/apps/.home` lines ("name<TAB>title"), hiding internal/dock-removed apps.
@@ -134,9 +169,13 @@ pub fn apps(listing: &str) -> Vec<App> {
         }
         found.push(App { name: name.to_string(), title: title.to_string() });
     }
-    // Prefer `locomo` over built-in `music` when both are present.
-    if found.iter().any(|a| a.name == "locomo") {
-        found.retain(|a| a.name != "music");
+    // Prefer built-in `music` (Faceplate Music + Locomo) over legacy `/data` `locomo` when both are present.
+    if found.iter().any(|a| a.name == "music") {
+        found.retain(|a| a.name != "locomo");
+    }
+    // Prefer built-in `store` over legacy `/data` `violet-repos` when both are present.
+    if found.iter().any(|a| a.name == "store") {
+        found.retain(|a| a.name != "violet-repos");
     }
     // Home's order (round 25: the Arcade after Maps, its games after it when their owner puts
     // them on Home; round 29: Community is installed, not the system's own, so it comes after
@@ -168,9 +207,10 @@ pub fn display_label(a: &App) -> &str {
         "obskura" => "Camera",
         "buzz" => "Chat",
         "settings" => "Settings",
+        "missions" => "Missions",
         // the games' names, as the Arcade prints them (games.rs)
-        game if crate::games::is_game(game) => crate::games::name(game).unwrap_or(&a.title),
-        _ => &a.title,
+        game if crate::games::is_game(game) => crate::games::name(game).unwrap_or(if a.title.is_empty() { &a.name } else { &a.title }),
+        _ => if a.title.is_empty() { &a.name } else { &a.title },
     }
 }
 
@@ -206,7 +246,7 @@ pub fn category_of(name: &str) -> Category {
         "hypernova" | "moonlander" | "orbit" | "stack" | "meld" | "bastion" | "skybreak"
         | "violetcity" | "dice" | "scorekeeper" => Category::Play,
         "agent" | "violet-repos" | "notes" | "calendar" | "mail" | "tasks" | "docs" | "terminal"
-        | "files" | "calculator" | "tips" | "wifispeed" | "example" => Category::Work,
+        | "files" | "calculator" | "tips" | "wifispeed" | "example" | "missions" => Category::Work,
         "buzz" | "phone" | "contacts" | "messages" | "signal" | "social" | "chat" => Category::People,
         _ => Category::Personal,
     }

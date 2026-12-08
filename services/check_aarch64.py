@@ -176,6 +176,7 @@ def crates(target, out, with_open):
         body = "process::run()"
         if name == "runtime":
             modules["lanes"] = REPO / "runtime/lanes.rs"
+            modules["router"] = REPO / "runtime/router.rs"
             body = "if identity>=15 {lanes::work(identity-15+4)} else {process::run()}"
         if name == "touch":
             modules.update(touch=REPO / "services/touch/touch.rs", spi=REPO / "services/touch/spi.rs")

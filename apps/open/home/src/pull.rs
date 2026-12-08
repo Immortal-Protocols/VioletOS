@@ -2199,6 +2199,7 @@ pub(crate) mod tests {
             charging: false,
             listening: false,
             agent: Default::default(),
+            setup: crate::ui::Setup::Ready,
             anim_tick: 0,
             row_scroll: [0; crate::ui::CATEGORY_COUNT],
             sheet: None,

@@ -1,11 +1,13 @@
-// Common interface implemented by both RoseAgent (local MLX + RoseOS)
-// and BroAgent (pixel-voice / OpenAI Live + Codex over loopback WebSocket).
+// Common interface implemented by VoiceAgent (local speech + Inkling / optional Codex CLI)
+// and BroAgent (pixel-voice / OpenAI Live over loopback WebSocket).
 import Foundation
 import AVFoundation
 import Speech
 
 /// Receives only PCM explicitly tagged for the phone's editable dictation field.
 final class HandsetDictation {
+    var onStateChange: (() -> Void)?
+    var isActive: Bool { id != nil }
     private var id: UInt32?
     private var task: SFSpeechRecognitionTask?
     private var request: SFSpeechAudioBufferRecognitionRequest?
@@ -13,13 +15,29 @@ final class HandsetDictation {
     private var ending = false
     private let format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: false)!
 
+    func statusSnapshot() -> DictationRuntimeSnapshot {
+        let auth = SFSpeechRecognizer.authorizationStatus()
+        guard auth == .authorized else {
+            return DictationRuntimeSnapshot(active: isActive, authorized: false, available: false, supportsOnDevice: false)
+        }
+        let recognizer = SFSpeechRecognizer()
+        return DictationRuntimeSnapshot(
+            active: isActive,
+            authorized: true,
+            available: recognizer?.isAvailable == true,
+            supportsOnDevice: recognizer?.supportsOnDeviceRecognition == true
+        )
+    }
+
     func cancel() {
+        let wasActive = id != nil
         id = nil
         task?.cancel()
         task = nil
         request = nil
         heard = ""
         ending = false
+        if wasActive { onStateChange?() }
     }
 
     func cancel(_ token: UInt32) {
@@ -29,6 +47,7 @@ final class HandsetDictation {
     func begin(_ token: UInt32, reply: @escaping ([String: Any]) -> Void) {
         cancel()
         id = token
+        onStateChange?()
         func finish(_ error: String? = nil) {
             guard self.id == token else { return }
             var packet: [String: Any] = ["t": "dictation", "id": token, "final": true, "text": self.heard]
@@ -89,14 +108,22 @@ final class HandsetDictation {
 }
 
 enum AgentBackendKind: String, Codable, CaseIterable, Identifiable {
-    case rose
+    case local
     case bro
 
     var id: String { rawValue }
     var label: String {
         switch self {
-        case .rose: return "Rose (Local MLX)"
+        case .local: return "Violet (Local Inkling)"
         case .bro: return "Bro (Pixel Voice)"
+        }
+    }
+
+    static func parse(_ raw: String?) -> AgentBackendKind? {
+        switch raw {
+        case "local", "rose": return .local
+        case "bro": return .bro
+        default: return nil
         }
     }
 }
@@ -109,7 +136,6 @@ protocol VoiceBackend: AnyObject {
     var onBuild: (Int, String) -> Void { get set }
     var onBuildUpdate: (Int, String) -> Void { get set }
     var onBuildCancel: (Int) -> Void { get set }
-    var onDashboard: (String) -> Void { get set }
     var onFailed: (String) -> Void { get set }
     var ready: Bool { get }
 

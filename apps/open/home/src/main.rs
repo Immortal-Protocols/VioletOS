@@ -559,6 +559,7 @@ fn main() {
         charging: false,
         listening: false,
         agent: Default::default(),
+        setup: ui::Setup::Ready,
         anim_tick: 0,
         row_scroll: [0; ui::CATEGORY_COUNT],
         sheet: None,
@@ -632,6 +633,7 @@ fn main() {
         } else {
             ui::WifiStatus::Off
         };
+        s.setup = ui::Setup::needed(&w, st.get("paired").map(|v| v == "1"));
         poll_agent(s, true);
     };
     let draw = |c: &mut Canvas, s: &mut ui::State, home: &bento::Home, glance: &Option<Glance>, screen: &mut Screen| {
@@ -644,6 +646,7 @@ fn main() {
     };
     status(&mut s);
     let mut installed=s.apps.clone();
+    home.layout.record_installations(&installed);
     let mut visit=0usize;
     home.index=violet::faceplate::look().is("home","index");
     pull::read_spring();
@@ -702,6 +705,7 @@ fn main() {
     let mut coast = (0u32, Instant::now(), Instant::now(), Duration::ZERO);
     // an application that has just landed in its tile: the tile giving way and coming back
     let mut landing: Option<land::Landing> = None;
+    let mut install_arrival_pending = false;
     // a landing told ahead, made ready shortly before the app arrives
     let mut told: Option<land::Told> = None;
     // a tile pressed, going down and coming back on the press spring (press.rs)
@@ -841,14 +845,22 @@ fn main() {
                         if let Err(err)=home.layout.save(){println!("home: layout save: {err}")}
                     }
                 }
+                installed = ui::apps(&std::fs::read_to_string("/apps/.home").unwrap_or_default());
                 // the games their owner put on Home in the Arcade (or took off) since
                 home.layout.games=games::read();
+                install_arrival_pending |= home.layout.record_installations(&installed);
+                if install_arrival_pending {
+                    home.scroll = 0.0;
+                    grid.set(0.0);
+                }
                 let restore=violet::sys("get home.restore");
-                if home.layout.hidden.remove(&restore){if let Err(err)=home.layout.save(){println!("home: layout save: {err}")}}
-                if !matches!(restore.trim(),""|"empty"|"-") && !restore.starts_with("error"){let _=violet::sys("set home.restore -");}
+                let restore_id=restore.trim();
+                if !restore_id.is_empty() && home.layout.hidden.remove(restore_id){if let Err(err)=home.layout.save(){println!("home: layout save: {err}")}}
+                if !matches!(restore_id,""|"empty"|"-") && !restore_id.starts_with("error"){let _=violet::sys("set home.restore -");}
                 s.apps=home.layout.visible(&installed,visit);
                 // (the names given in the hold menu's Rename or in My Violet)
                 home.layout.read_names(s.apps.iter().map(|a| a.name.as_str()));
+                art.prepare(&fonts, &s.apps);
                 home.lifted=None;home.over_remove=false;
                 gliding = None;
                 carry = None;
@@ -889,6 +901,9 @@ fn main() {
                     show(&mut c, &mut screen, all, &home, &s);
                 } else {
                     draw(&mut c, &mut s, &home, &glance, &mut screen);
+                    if std::mem::take(&mut install_arrival_pending) {
+                        landing = land::Landing::install_arrival(&home, &s);
+                    }
                 }
                 if last_fetch.elapsed() > Duration::from_secs(120) || glance.as_ref().is_some_and(|g| g.city != city()) {
                     last_fetch = Instant::now();
@@ -924,6 +939,32 @@ fn main() {
             // an application closing has landed in its tile (the runtime's frame): the tile
             // gives way under it and comes back (land.rs)
             // (taken back: the app was caught again before it arrived)
+            Ok(e) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::APPS_CHANGED => {
+                installed = ui::apps(&std::fs::read_to_string("/apps/.home").unwrap_or_default());
+                let prev = s.apps.clone();
+                install_arrival_pending |= home.layout.record_installations(&installed);
+                if install_arrival_pending && !home.editing && !home.searching && drag.is_none() {
+                    home.scroll = 0.0;
+                    grid.set(0.0);
+                }
+                s.apps = home.layout.visible(&installed, visit);
+                if prev != s.apps {
+                    art.prepare(&fonts, &s.apps);
+                    home.arrange(&s.apps);
+                    landing = None;
+                    if !focused {
+                        land::publish(&home, &s);
+                    } else if home.editing {
+                        drop_still(&mut flat, &mut stage);
+                        drop_still(&mut was_flat, &mut stage);
+                    } else if !home.searching && s.sheet.is_none() {
+                        draw(&mut c, &mut s, &home, &glance, &mut screen);
+                        if drag.is_none() && std::mem::take(&mut install_arrival_pending) {
+                            landing = land::Landing::install_arrival(&home, &s);
+                        }
+                    }
+                }
+            }
             Ok(e) if e.kind == violet::device::LIFECYCLE && e.value == land::LANDED && e.code == 0 => {
                 told = None;
                 if let Some(l) = landing.take() {
@@ -1297,7 +1338,7 @@ fn main() {
                 }
                 // tiles still moving are caught where they are: that touch presses nothing
                 let now = Instant::now();
-                grid.resize(grid_view(), home.max_scroll());
+                grid.resize(grid_view(), home.max_scroll_for(&s));
                 if !grid.moving() {
                     grid.set(home.scroll);
                 }
@@ -1324,7 +1365,7 @@ fn main() {
                         held = Some(false);
                     }
                 }
-                let mut tile = home.hit(&s.apps, e.x, e.y).filter(|&i| i < s.apps.len());
+                let mut tile = home.hit_with(&s, e.x, e.y).filter(|&i| i < s.apps.len());
                 // (a tile coming down where it belongs is taken where it is drawn)
                 // (the last one let go lies over the others, so it is the one found first)
                 let on = |cr: &carry::Carry| home.editing && cr.landing() && cr.drawn.is_some_and(|r| r.contains(e.x, e.y));
@@ -1344,7 +1385,7 @@ fn main() {
                 // catches a coasting list; drawing the tile pressed at rest over the moving frame
                 // was a flash)
                 if home.editing || caught || pull.is_some() {s.pressed=None;continue;}
-                s.pressed = home.hit(&s.apps, e.x, e.y);
+                s.pressed = home.hit_with(&s, e.x, e.y);
                 if let Some(i) = s.pressed.filter(|&i| i < s.apps.len() && !home.searching) {
                     // pressed: the tile goes down on the press spring (press.rs); a tile still
                     // taking its landing hands over its size and the way it is going
@@ -1773,12 +1814,12 @@ fn main() {
                             continue;
                         }
                         pull = None;
-                        s.pressed = home.hit(&s.apps, d.start_x, d.start_y);
+                        s.pressed = home.hit_with(&s, d.start_x, d.start_y);
                         draw(&mut c,&mut s,&home,&glance,&mut screen);
                     }
                     if d.moved { s.pressed = None; continue; }
                 }
-                let up = home.hit(&s.apps, e.x, e.y);
+                let up = home.hit_with(&s, e.x, e.y);
                 let pressed = s.pressed.take();
                 // a pressed tile let go comes back up on the press spring, from where it is,
                 // in its own tones at once (press.rs)
@@ -1822,6 +1863,24 @@ fn main() {
                     }
                     if i == bento::ASK {
                         if open_agent_draft(&home.query).is_err(){ s.launch_error=Some("Couldn’t open Agent".into()); }
+                        continue;
+                    }
+                    if i == ui::SETUP {
+                        violet::haptic("tick");
+                        let path = match s.setup {
+                            ui::Setup::Wifi => {
+                                let _ = violet::sys("set ui.settings wifi");
+                                "/apps/settings"
+                            }
+                            _ => "/apps/agent",
+                        };
+                        println!("home: setup {:?} -> {path}", s.setup);
+                        let answer = violet::sys(&format!("open {path}"));
+                        if answer != "ok" {
+                            let reason = answer.strip_prefix("error ").unwrap_or(&answer).trim();
+                            s.launch_error = Some(format!("Couldn’t open app · {reason}"));
+                            draw(&mut c, &mut s, &home, &glance, &mut screen);
+                        }
                         continue;
                     }
                     if i == ui::LOCK {
@@ -1908,6 +1967,8 @@ fn main() {
                         let reason = answer.strip_prefix("error ").unwrap_or(&answer).trim();
                         s.launch_error = Some(format!("Couldn’t open app · {reason}"));
                         draw(&mut c, &mut s, &home, &glance, &mut screen);
+                    } else {
+                        home.layout.opened(&name);
                     }
                 }
             }
@@ -1929,6 +1990,8 @@ fn main() {
                 println!("home: open {} -> {}", path, answer);
                 let reason = answer.strip_prefix("error ").unwrap_or(&answer).trim();
                 s.launch_error = Some(format!("Couldn’t open app · {reason}"));
+            } else {
+                home.layout.opened(&name);
             }
         }
         if focused {
@@ -2564,6 +2627,7 @@ fn main() {
         }
         if let Ok((full, update)) = snapshots.try_recv() {
             polling = false;
+            let setup = s.setup;
             let (apps, running, shield, wifi, battery, charging, listening, notice, can_lock) = (
                 s.apps.clone(),
                 s.running.clone(),
@@ -2587,6 +2651,7 @@ fn main() {
                 s.listening = update.listening;
                 s.notice = update.notice;
                 s.can_lock = update.can_lock;
+                s.setup = update.setup;
                 if apps != s.apps { art.prepare(&fonts, &s.apps); }
             }
             if apps != s.apps {
@@ -2611,6 +2676,7 @@ fn main() {
                 || listening != s.listening
                 || notice != s.notice
                 || can_lock != s.can_lock
+                || setup != s.setup
             {
                 // (not the agent's state: Home shows nothing of it, and while the agent spoke its
                 // level changed at every poll, eight times a second, and Home was drawn whole
@@ -3020,10 +3086,53 @@ mod preview {
             charging: true,
             listening: true,
             agent: Default::default(),
+            setup: ui::Setup::Ready,
             anim_tick: 0,
             row_scroll: [0; ui::CATEGORY_COUNT],
             sheet: None,
         }
+    }
+
+    #[test]
+    fn setup_asks_for_wifi_then_pairing_and_hits_card() {
+        use ui::Setup;
+        let off = violet::wifi::State { link: "down".into(), ..Default::default() };
+        let joining = violet::wifi::State { link: "connecting".into(), busy: Some("joining".into()), ..Default::default() };
+        let up = violet::wifi::State { link: "up".into(), connected: 3, rssi: Some(-55), ..Default::default() };
+        let hosting = violet::wifi::State { link: "down".into(), hosting: true, ..Default::default() };
+        let no_radio = violet::wifi::State::default();
+        let unavailable = violet::wifi::State { link: "unavailable".into(), ..Default::default() };
+
+        assert_eq!(Setup::needed(&off, Some(false)), Setup::Wifi);
+        assert_eq!(Setup::needed(&off, Some(true)), Setup::Wifi);
+        assert_eq!(Setup::needed(&joining, None), Setup::Wifi);
+        assert_eq!(Setup::needed(&up, Some(false)), Setup::Pair);
+        assert_eq!(Setup::needed(&up, Some(true)), Setup::Ready);
+        assert_eq!(Setup::needed(&up, None), Setup::Ready);
+        assert_eq!(Setup::needed(&no_radio, Some(true)), Setup::Ready);
+        assert_eq!(Setup::needed(&unavailable, Some(false)), Setup::Pair);
+        assert_eq!(Setup::needed(&hosting, Some(true)), Setup::Ready);
+
+        let _look = violet::faceplate::look::hold_worn();
+        let mut s = state(0);
+        let mut home = super::bento::Home::new();
+        home.arrange(&s.apps);
+        let card = super::bento::Home::setup_card_rect();
+        let btn = super::bento::Home::setup_button_rect();
+        assert!(btn.width() >= 600 && btn.height() >= 90);
+        assert!(card.contains(btn.x0, btn.y0) && card.contains(btn.x1 - 1, btn.y1 - 1));
+        assert_ne!(home.hit_with(&s, (btn.x0 + btn.x1) / 2, (btn.y0 + btn.y1) / 2), Some(ui::SETUP));
+
+        for setup in [Setup::Wifi, Setup::Pair] {
+            s.setup = setup;
+            assert_eq!(home.hit_with(&s, (btn.x0 + btn.x1) / 2, (btn.y0 + btn.y1) / 2), Some(ui::SETUP));
+            assert_eq!(home.tile_rect(ui::SETUP), Some(card));
+        }
+        // Hidden while an agent voice turn is active
+        s.setup = Setup::Wifi;
+        s.agent.phase = ui::AgentPhase::Listening;
+        assert!(!s.setup_shown());
+        assert_ne!(home.hit_with(&s, (btn.x0 + btn.x1) / 2, (btn.y0 + btn.y1) / 2), Some(ui::SETUP));
     }
 
     #[test]

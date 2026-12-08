@@ -1936,12 +1936,12 @@ fn it_swells_when_the_agent_has_answered_and_a_tap_kicks_it() {
 }
 
 #[test]
-fn display_fits_its_two_pages_of_stack() {
-    // services/display runs on two pages of stack (system/supervisor SERVICE_STACK_TOP); the
-    // Display lives on it, with room left for a frame's work
+fn display_leaves_room_for_its_rendering_stack_frames() {
+    // Display lives on the service's guarded stack (supervisor.c).
+    // Keep the object small so nested rendering calls have room.
     let size = core::mem::size_of::<Display>();
     eprintln!("Display: {size} bytes");
-    assert!(size < 3 * 1024, "Display takes {size} bytes of an 8 KiB stack");
+    assert!(size < 3 * 1024, "Display takes {size} bytes of its service stack");
 }
 
 /// Pictures of the droplet and the agent's edge as Display draws them, for people to look at
@@ -3132,4 +3132,116 @@ fn round4_timings_on_this_mac() {
         passes += 1;
     }
     eprintln!("the pour with the beam: {passes} passes in 0.5 s, {:.1} us a pass, the most {most:.1}", t.elapsed().as_secs_f64() * 1e6 / passes as f64);
+}
+
+#[test]
+fn display_enforces_screen_share_consent_indicator_and_revocation() {
+    fn sync_pid(d: &mut Display, p: &mut Phone, flags: u32, title: &str, pid: u32) -> Message {
+        let mut m = Message::new(EXECUTE, SCREEN_SYNC, flags);
+        m.put_text(title.as_bytes());
+        m.tail[..4].copy_from_slice(&pid.to_le_bytes());
+        d.call(p, OPEN, m)
+    }
+
+    let (mut d, mut p) = phone(None);
+    sync_pid(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "MYAPP", 42);
+
+    // Without a real user ALLOW tap, Display refuses SHARE_CONSUME.
+    assert_eq!(d.call(&mut p, OPEN, Message::new(EXECUTE, SCREEN_SHARE, SHARE_CONSUME).with_arg(42)).op, DENIED);
+    // Asking for a non-foreground pid is also refused by Display.
+    let mut bad = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_SCREEN_APP).with_arg(99);
+    bad.put_text(b"OTHER");
+    assert_eq!(d.call(&mut p, OPEN, bad).op, DENIED);
+
+    // Ask for the foreground app (pid 42) and approve on Display's trusted prompt.
+    let mut ask = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_SCREEN_APP).with_arg(42);
+    ask.put_text(b"MYAPP");
+    assert_eq!(d.call(&mut p, OPEN, ask).op, OK);
+    let [x, y, w, h] = trusted::prompt_rect(trusted::ALLOW);
+    p.now += 2_000_000_000;
+    tap(&mut d, &mut p, (x + w / 2) as i32, (y + h / 2) as i32);
+    let r = sync_pid(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "MYAPP", 42);
+    assert_ne!(r.value & ST_SCREEN_SHARE, 0);
+    assert_ne!(r.arg & EV_ALLOW, 0);
+
+    // Trusted SCR indicator is drawn by Display in the top band.
+    let has_scr = (ui::SCREEN_SHARE_X0..ui::SCREEN_SHARE_X1).any(|bx| (20..44).any(|by| p.pixel(bx, by) == ui::SCREEN_SHARE_PILL));
+    assert!(has_scr, "Display must draw the SCR pill while screen share is active");
+
+    // Authorized pid succeeds; a different foreground pid is refused by Display.
+    assert_eq!(d.call(&mut p, OPEN, Message::new(EXECUTE, SCREEN_SHARE, SHARE_CONSUME).with_arg(42)).op, OK);
+    assert_eq!(d.call(&mut p, OPEN, Message::new(EXECUTE, SCREEN_SHARE, SHARE_CONSUME).with_arg(77)).op, DENIED);
+    sync_pid(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "OTHER", 77);
+    assert_eq!(d.call(&mut p, OPEN, Message::new(EXECUTE, SCREEN_SHARE, SHARE_CONSUME).with_arg(42)).op, DENIED);
+    assert_eq!(d.call(&mut p, OPEN, Message::new(EXECUTE, SCREEN_SHARE, SHARE_CONSUME).with_arg(77)).op, DENIED);
+
+    // Tapping the SCR pill in Display's trusted band revokes immediately.
+    sync_pid(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "MYAPP", 42);
+    let tap_x = ((ui::SCREEN_SHARE_X0 + ui::SCREEN_SHARE_X1) / 2) as i32;
+    p.now += 500_000_000;
+    tap(&mut d, &mut p, tap_x, (BAND_H / 2) as i32);
+    let r = sync_pid(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "MYAPP", 42);
+    assert_eq!(r.value & ST_SCREEN_SHARE, 0);
+    assert_ne!(r.arg & EV_SCREEN_REVOKED, 0);
+    assert_eq!(d.call(&mut p, OPEN, Message::new(EXECUTE, SCREEN_SHARE, SHARE_CONSUME).with_arg(42)).op, DENIED);
+
+    // One-shot mode allows exactly one consume and then clears itself in Display.
+    let mut once = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_SCREEN_ONCE).with_arg(42);
+    once.put_text(b"MYAPP");
+    assert_eq!(d.call(&mut p, OPEN, once).op, OK);
+    p.now += 2_000_000_000;
+    tap(&mut d, &mut p, (x + w / 2) as i32, (y + h / 2) as i32);
+    let r = sync_pid(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "MYAPP", 42);
+    assert_ne!(r.value & ST_SCREEN_SHARE, 0);
+    assert_eq!(d.call(&mut p, OPEN, Message::new(EXECUTE, SCREEN_SHARE, SHARE_CONSUME).with_arg(42)).op, OK);
+    let r = sync_pid(&mut d, &mut p, SYNC_FOCUSED | SYNC_APP, "MYAPP", 42);
+    assert_eq!(r.value & ST_SCREEN_SHARE, 0);
+    assert_eq!(d.call(&mut p, OPEN, Message::new(EXECUTE, SCREEN_SHARE, SHARE_CONSUME).with_arg(42)).op, DENIED);
+}
+
+#[test]
+fn round4_the_band_draws_cellular_signal_bars_with_and_without_wifi() {
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let ground = 0xffe0_dfd8;
+    let ink = 0xff1f_1d1c;
+    let paint_status = |extra: u32| -> Phone {
+        let (mut d, mut p) = phone(None);
+        p.surface.fill(ground);
+        show(&mut d, &mut p, Rect::new(0, 0, W, H));
+        let status = (1u32 << 31) | (8 * 60 + 14) | (1 << 17) | (91 << 18) | extra;
+        let mut m = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP);
+        m.put_text(b"Home");
+        m.data[24..28].copy_from_slice(&status.to_le_bytes());
+        p.now += 16_700_000;
+        call(&mut d, &mut p, m);
+        p
+    };
+
+    // Bit 25..27 == 0 and no Wi-Fi leaves 520..615 empty.
+    let empty = paint_status(0);
+    assert_eq!(ink_box(&empty, 520, 615, ground), (W, H, 0, 0));
+
+    // Cellular only: occupies the Wi-Fi slot (~572..604), leaving x < 565 untouched.
+    let cell_0 = paint_status(1 << 25);
+    let cell_4 = paint_status(5 << 25);
+    assert_eq!(ink_box(&cell_4, 520, 565, ground), (W, H, 0, 0));
+    let box_only = ink_box(&cell_4, 565, 612, ground);
+    assert!(box_only.0 >= 570 && box_only.2 <= 606 && box_only.1 >= 20 && box_only.3 <= 46,
+        "cellular icon box: {box_only:?}");
+    let count_ink = |p: &Phone, x0: u32, x1: u32| -> usize {
+        (20..46)
+            .flat_map(|y| (x0..x1).filter(move |&x| near(p.pixel(x, y), ink, 8)))
+            .count()
+    };
+    assert!(count_ink(&cell_4, 570, 606) > count_ink(&cell_0, 570, 606),
+        "4 active bars should paint more full-ink pixels than 0 bars");
+
+    // Wi-Fi + Cellular: Wi-Fi stays in 572..604 and cellular shifts left into 520..568.
+    let both = paint_status((1 << 16) | (5 << 25));
+    assert_eq!(ink_box(&both, 570, 612, ground), (572, 20, 604, 44));
+    let left = ink_box(&both, 520, 568, ground);
+    assert!(left.0 < left.2 && left.2 <= 568 && left.1 >= 20 && left.3 <= 46,
+        "cellular icon left of Wi-Fi: {left:?}");
 }

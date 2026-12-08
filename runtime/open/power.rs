@@ -119,10 +119,7 @@ impl Runtime {
         if trusted_ui::locked() {
             return;
         }
-        let paired = self
-            .fs
-            .with("/data/agent", |d| d.split(|&b| b == b'\n').any(|l| l.starts_with(b"peer ")))
-            == Some(true);
+        let paired = self.agent_paired();
         // On the phone (the band over the app) the agent comes whether or not a Mac is paired:
         // its edge and the power key's droplet are the system's, to be seen and tried without
         // one (the owner, 3 December: the pairing screen there meant the agent could not be

@@ -68,6 +68,7 @@ pub mod sort;
 pub mod touch;
 pub mod sysui;
 pub mod trusted_ui;
+mod snapshot;
 pub mod policy;
 pub mod manifest;
 pub mod shield;
@@ -99,6 +100,7 @@ pub mod wifi;
 pub mod powerctl;
 pub mod sntp;
 pub mod timesync;
+pub mod tz;
 pub mod update;
 pub mod lock;
 pub mod power;
@@ -394,6 +396,7 @@ pub struct Runtime {
     pub power: power::Power,
     /// Ephemeral RAM-only shared keys (e.g. `agent.*` live UI IPC) so high-frequency
     /// updates never thrash UFS flash storage.
+    screen_access: snapshot::ScreenAccess,
     pub ephemeral_settings: alloc::collections::BTreeMap<String, String>,
     /// Last time `poll_runtime` kicked idle `/data` write-back (`last_flush_ns`)
     /// and polled `GET FOCUS` (`last_focus_ns`), plus the lock state sent.
@@ -643,6 +646,7 @@ impl Runtime {
             usb_install_ns: 0,
             tx_stats: (0..net::SLOTS).map(|_| None).collect(),
             last_sentinel: 0,
+            screen_access: snapshot::ScreenAccess::default(),
             ephemeral_settings: alloc::collections::BTreeMap::new(),
             wifi: wifi::Wifi::default(),
             location: location::Location::default(),
@@ -1139,6 +1143,14 @@ impl Runtime {
         self.proc_ended(&app);
         // Its wake lock, if it held one, ends with it.
         powerctl::app_gone(app.pid);
+        // Any screen share or prompt bound to this process ends with it.
+        if trusted_ui::screen_share_app_gone(app.pid) {
+            let _ = self.fs.unlink("/tmp/.agent-screen", false);
+        }
+        if !app.new_hash && app.path == appstore::INSTALLER {
+            trusted_ui::call(snapshot::process_ended(app.pid));
+            let _ = self.fs.unlink(snapshot::PATH, false);
+        }
         // The resolver forgets the names it resolved (names.rs).
         self.net.forget(app.pid);
         for t in &app.threads {
@@ -1702,17 +1714,17 @@ impl Runtime {
         }
         // Station-only provisioning. Acknowledge only a committed, verified code.
         // Old firmware rejects this hidden path instead of claiming success.
-        if name == "data/.publish-code" {
-            const PATH: &str = "/data/.publish-code";
+        if matches!(name.as_str(), "data/.publish-code" | "data/.publish-key") {
+            let path = if name == "data/.publish-key" { "/data/.publish-key" } else { "/data/.publish-code" };
             let valid = data.len() == 65 && data[32] == b'.' && data.iter().enumerate().all(|(i,b)|
                 i == 32 || b.is_ascii_digit() || (b'a'..=b'f').contains(b));
             let ok = if len == 0 {
                 offset == 65
             } else {
                 let now = (timesync::wall_ns(sys::now_ns()) / 1_000_000_000) as u32;
-                offset == 0 && valid && self.fs.replace(PATH, data, now)
+                offset == 0 && valid && self.fs.replace(path, data, now)
                     && data::sync(&mut self.fs)
-                    && self.fs.saved(PATH, data)
+                    && self.fs.saved(path, data)
             };
             unsafe {
                 control.add(2).write_volatile(if ok { 0 } else { 1 });

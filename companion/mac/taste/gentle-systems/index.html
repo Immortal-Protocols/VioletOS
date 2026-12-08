@@ -1,0 +1,455 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Taste · gentle.systems</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist:wght@400&display=swap">
+<style>
+  :root { --canvas: #e9e9ec; --canvas-ink: #6e6e73; }
+  /* Measured at a 1440 px viewport. Pieces use these. */
+  :root {
+    --taste-ground: #f6f6f6;
+    --taste-ink: #2b1703;
+    --taste-ink-soft: #66615a;
+    --taste-ink-faint: #85827e;
+    --taste-fill: #eeeeee;
+    --taste-raised: #ffffff;
+    --taste-dark-fill: #36220e;
+    --taste-accent: #28a0f7;
+    --taste-sans: "Geist", "SF Pro Text", -apple-system, "Helvetica Neue", sans-serif;
+    --taste-radius: 15px;
+    --taste-ease: cubic-bezier(0.33, 0, 0, 1);
+    --taste-ease-colour: cubic-bezier(0.33, 0, 0.66, 1);
+  }
+</style>
+<script src="canvas.js"></script>
+</head>
+<body>
+<!--
+TASTE · gentle.systems
+Source:   https://www.gentle.systems/ (home), 1440 px desktop and 390 px phone · captured 7 December 2026
+Feels:    a quiet lab notebook; warm brown ink on aluminium grey, everything a soft pill, one weight, motion of 1.5–5 px
+Rules:    - Ink #2b1703 (warm brown, never black) on #f6f6f6; second voice #66615a; pills #eeeeee; dark band #2b1703 with #36220e pills
+          - One weight, 400: 41.4/45.5 at -0.015em; 21.6/27 and 12.6/15.1 at -0.005em; hierarchy by size and colour only
+          - Every label is a 26px pill: padding 8/12, radius 40; cards radius 15, padding 18; media square-cornered; no lines, no shadows
+          - 12 columns, 6px gutters, 6% side margins; a label sits 6px above its media; rows 30 apart, entries ≈ 3× that
+          - Hover: fill to #ffffff in 250ms cubic-bezier(.33,0,.66,1); arrows fade in from -5px, 350/500ms cubic-bezier(.33,0,0,1)
+          - Header on scroll: pills fade and rise 3px, 500ms cubic-bezier(.25,0,0,.75), 100ms stagger; blur 0.5→8px slides in under it
+Swaps:    Unica77 (Lineto, licensed) → Geist 400, same width within 1px at 41.4px; in a native Mac build use SF Pro Text 400.
+          Pieces are 1:1 in type, colour, radius and timing; the Signature compresses the 1440 grid to 960 by shares.
+          source.png is the reference: not committed, remove it before sharing.
+Avoid:    weights above 400, hairlines or borders, drop shadows, pure black or white text, square buttons, anything moving more than 5px
+-->
+
+<template id="source" data-name="Source · gentle.systems, first desktop screen" data-w="720">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink-soft); font: 400 12.6px/15.12px var(--taste-sans); letter-spacing: -0.005em; }
+    img { display: block; width: 100%; height: auto; }
+    p { margin: 0; padding: 10px 14px 12px; }
+  </style>
+  <img src="source.png" alt="The first desktop screen of the source: a row of grey pills, a two-tone headline and the first dated entry">
+  <p>gentle.systems home, 1440 × 900 at 1×, shown at half size · reference only</p>
+</template>
+
+<template id="palette" data-name="Palette · aluminium ground, brown ink, one blue" data-w="640">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font: 400 12.6px/15.12px var(--taste-sans); letter-spacing: -0.005em; }
+    .wrap { padding: 28px; }
+    .strip { display: flex; height: 120px; border-radius: 15px; overflow: hidden; }
+    .keys { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px 18px; margin-top: 22px; }
+    .keys i { display: block; width: 100%; height: 26px; border-radius: 40px; margin-bottom: 8px; }
+    .role { color: var(--taste-ink-soft); }
+  </style>
+  <div class="wrap">
+    <div class="strip">
+      <div style="flex:52;background:#f6f6f6;box-shadow:inset 0 0 0 1px #eeeeee"></div><div style="flex:30;background:#2b1703"></div><div style="flex:6;background:#eeeeee"></div><div style="flex:3;background:#36220e"></div><div style="flex:3;background:#66615a"></div><div style="flex:2;background:#28a0f7"></div><div style="flex:2;background:#ffffff"></div><div style="flex:1.5;background:#85827e"></div><div style="flex:.5;background:#dcdcdc"></div>
+    </div>
+    <div class="keys">
+      <div><i style="background:#f6f6f6;box-shadow:inset 0 0 0 1px #dcdcdc"></i>#f6f6f6<div class="role">ground; text on dark · ≈ 52%</div></div>
+      <div><i style="background:#2b1703"></i>#2b1703<div class="role">ink, and the closing band · ≈ 30%</div></div>
+      <div><i style="background:#eeeeee"></i>#eeeeee<div class="role">every pill at rest · ≈ 6%</div></div>
+      <div><i style="background:#36220e"></i>#36220e<div class="role">pills on the brown band</div></div>
+      <div><i style="background:#66615a"></i>#66615a<div class="role">second voice: tail of headline, captions, address</div></div>
+      <div><i style="background:#28a0f7"></i>#28a0f7<div class="role">one note card; the only hue</div></div>
+      <div><i style="background:#ffffff;box-shadow:inset 0 0 0 1px #dcdcdc"></i>#ffffff<div class="role">hover fill; raised card</div></div>
+      <div><i style="background:#85827e"></i>#85827e<div class="role">drawn line art on the brown band</div></div>
+      <div><i style="background:#dcdcdc"></i>#dcdcdc<div class="role">hover on a white surface; scrollbar</div></div>
+    </div>
+  </div>
+</template>
+
+<template id="fonts" data-name="Fonts · one grotesk, one weight" data-w="560">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font-family: var(--taste-sans); }
+    .card { padding: 28px; display: grid; grid-template-columns: auto 1fr; gap: 6px 28px; align-items: end; }
+    .aa { font-size: 120px; line-height: .8; letter-spacing: -0.015em; font-weight: 400; }
+    .set { font-size: 21.6px; line-height: 27px; letter-spacing: -0.005em; color: var(--taste-ink-soft); word-break: break-all; }
+    .weights { grid-column: 1 / -1; margin-top: 22px; display: grid; gap: 6px; }
+    .weights div { display: flex; justify-content: space-between; align-items: center; height: 26px; padding: 8px 12px; box-sizing: border-box; border-radius: 40px; background: var(--taste-fill); font-size: 12.6px; letter-spacing: -0.005em; }
+    .weights span { color: var(--taste-ink-soft); }
+    .name { grid-column: 1 / -1; margin-top: 14px; font-size: 12.6px; line-height: 15.12px; color: var(--taste-ink-soft); }
+  </style>
+  <div class="card">
+    <div class="aa">Aa</div>
+    <div class="set">ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 0123456789 &amp;</div>
+    <div class="weights">
+      <div style="font-weight:400">Field test, week four <span>400 · everything: headline, pills, captions</span></div>
+    </div>
+    <div class="name">Unica77 Regular (Lineto) → Geist 400 here, SF Pro Text 400 in a native Mac build. Its mono and italic cuts are declared but not set on the home page.</div>
+  </div>
+</template>
+
+<template id="type-scale" data-name="Type scale · three sizes, one weight" data-w="720">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font-family: var(--taste-sans); font-weight: 400; }
+    .row { display: grid; grid-template-columns: 1fr 250px; align-items: baseline; gap: 24px; padding: 16px 28px; }
+    .row:first-child { padding-top: 30px; }
+    .row:last-child { padding-bottom: 30px; }
+    .label { font-size: 12.6px; line-height: 15.12px; letter-spacing: -0.005em; color: var(--taste-ink-faint); font-variant-numeric: tabular-nums; }
+    .pill { display: inline-flex; align-items: center; height: 26px; padding: 8px 12px; box-sizing: border-box; border-radius: 40px; background: var(--taste-fill); }
+  </style>
+  <div class="row"><span style="font-size:41.4px;line-height:45.54px;letter-spacing:-0.015em">Small machines. <span style="color:var(--taste-ink-soft)">Slow R&amp;D.</span></span><span class="label">display · 400 · 41.4/45.5 · −0.015em · two inks · 46 at ≥1600</span></div>
+  <div class="row"><span style="font-size:21.6px;line-height:27px;letter-spacing:-0.005em">We build odd tools with patient people, and keep the notes.</span><span class="label">statement · 400 · 21.6/27 · −0.005em · cards, about text · 24 at ≥1600</span></div>
+  <div class="row"><span style="font-size:12.6px;line-height:15.12px;letter-spacing:-0.005em"><span class="pill">Kiln timer, second prototype</span></span><span class="label">label · 400 · 12.6/15.1 · −0.005em · in pills · 14 at ≥1600</span></div>
+  <div class="row"><span style="font-size:12.6px;line-height:15.12px;letter-spacing:-0.005em;color:var(--taste-ink-soft)">Glazed on the third try.</span><span class="label">caption · 400 · 12.6/15.1 · −0.005em · #66615a</span></div>
+</template>
+
+<template id="signature" data-name="Signature · pill header, two-tone line, a dated entry" data-w="960">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font: 400 12.6px/15.12px var(--taste-sans); letter-spacing: -0.005em; }
+    .page { padding: 30px 6% 48px; }
+    .pill { display: flex; align-items: center; justify-content: space-between; height: 26px; padding: 8px 12px; box-sizing: border-box; border-radius: 40px; background: var(--taste-fill); color: var(--taste-ink); text-decoration: none; white-space: nowrap; overflow: hidden; transition: background-color .25s var(--taste-ease-colour); }
+    .pill svg { width: 10px; height: 11px; opacity: 0; transform: translateX(-5px); transition: opacity .35s var(--taste-ease), transform .5s var(--taste-ease); }
+    a.pill:hover { background: var(--taste-raised); }
+    a.pill:hover svg { opacity: 1; transform: none; }
+    a.pill:focus-visible { outline: 2px solid #07b968; outline-offset: 2px; }
+    header { display: grid; grid-template-columns: repeat(16, 1fr); gap: 6px; }
+    header a:nth-child(1) { grid-column: span 8; } header a:nth-child(2) { grid-column: span 4; } header a:nth-child(3), header a:nth-child(4) { grid-column: span 2; }
+    .hero { display: grid; grid-template-columns: repeat(12, 1fr); gap: 6px; padding-top: 130px; height: 150px; }
+    .hero h1 { margin: 0; font-weight: 400; font-size: 41.4px; line-height: 45.54px; letter-spacing: -0.015em; white-space: nowrap; }
+    .hero h1:first-child { grid-column: 1 / 7; padding-right: 50px; }
+    .hero h1:last-child { grid-column: 7 / 13; color: var(--taste-ink-soft); }
+    .entry { display: grid; grid-template-columns: minmax(84px, 1fr) repeat(11, 1fr); gap: 30px 6px; align-items: start; }
+    .date { grid-column: 1; }
+    .item { display: grid; gap: 6px; }
+    .a { grid-column: 2 / 7; } .b { grid-column: 7 / 10; }
+    .media { display: block; width: 100%; aspect-ratio: 4 / 3; }
+    .cap { color: var(--taste-ink-soft); margin-top: 1px; }
+    .note { border-radius: var(--taste-radius); padding: 18px; background: var(--taste-accent); color: var(--taste-ground); font-size: 21.6px; line-height: 27px; }
+    @media (prefers-reduced-motion: reduce) { .pill, .pill svg { transition: none; } }
+  </style>
+  <div class="page">
+    <header>
+      <a class="pill" href="#">Fieldhouse Lab<svg viewBox="0 0 10 11" aria-hidden="true"><path d="M0 5.5h8.6M5 1.8l3.7 3.7L5 9.2" fill="none" stroke="currentColor" stroke-width="1.2"/></svg></a>
+      <a class="pill" href="#">Projects<svg viewBox="0 0 10 11" aria-hidden="true"><path d="M0 5.5h8.6M5 1.8l3.7 3.7L5 9.2" fill="none" stroke="currentColor" stroke-width="1.2"/></svg></a>
+      <a class="pill" href="#">Methods<svg viewBox="0 0 10 11" aria-hidden="true"><path d="M0 5.5h8.6M5 1.8l3.7 3.7L5 9.2" fill="none" stroke="currentColor" stroke-width="1.2"/></svg></a>
+      <a class="pill" href="#">People<svg viewBox="0 0 10 11" aria-hidden="true"><path d="M0 5.5h8.6M5 1.8l3.7 3.7L5 9.2" fill="none" stroke="currentColor" stroke-width="1.2"/></svg></a>
+    </header>
+    <div class="hero"><h1>Tinker, test, repeat.</h1><h1>Applied play.</h1></div>
+    <div class="entry">
+      <div class="pill date">03.11.2026</div>
+      <div class="item a">
+        <div class="pill">Pocket beacon, housing study</div>
+        <svg class="media" viewBox="0 0 400 300" role="img" aria-label="A white pebble-shaped device with one recessed button resting against a cool grey wall in soft daylight">
+          <defs>
+            <linearGradient id="wall" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#e6e6e5"/><stop offset=".55" stop-color="#d6d7d8"/><stop offset="1" stop-color="#b9bcc0"/></linearGradient>
+            <radialGradient id="glow" cx=".22" cy=".18" r=".7"><stop offset="0" stop-color="#f7f5f1" stop-opacity=".9"/><stop offset="1" stop-color="#f7f5f1" stop-opacity="0"/></radialGradient>
+            <radialGradient id="peb" cx=".36" cy=".28" r=".85"><stop offset="0" stop-color="#ffffff"/><stop offset=".45" stop-color="#f1f1ef"/><stop offset=".8" stop-color="#d8d8d6"/><stop offset="1" stop-color="#bfc0bf"/></radialGradient>
+            <radialGradient id="btn" cx=".6" cy=".65" r=".7"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#dcdcda"/></radialGradient>
+            <filter id="soft" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="9"/></filter>
+          </defs>
+          <rect width="400" height="300" fill="url(#wall)"/>
+          <rect width="400" height="300" fill="url(#glow)"/>
+          <ellipse cx="226" cy="196" rx="52" ry="20" fill="#7e8186" opacity=".38" filter="url(#soft)"/>
+          <path d="M200 70c28 0 46 26 46 62s-17 66-46 66-46-28-46-64 18-64 46-64z" fill="url(#peb)"/>
+          <circle cx="203" cy="142" r="16" fill="url(#btn)"/>
+          <circle cx="203" cy="142" r="16" fill="none" stroke="#c9c9c7" stroke-width="1"/>
+          <ellipse cx="318" cy="292" rx="40" ry="16" fill="#7e8186" opacity=".3" filter="url(#soft)"/>
+          <path d="M290 300c0-22 14-36 34-36s36 14 36 36z" fill="url(#peb)"/>
+        </svg>
+        <div class="cap">Three shells, one that fits the palm.</div>
+      </div>
+      <div class="item b">
+        <div class="pill">Notes from the bench</div>
+        <div class="note">Glue less, measure twice, ship the odd one.</div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<template id="nav-pill" data-name="Pill · nav and entry links, rest, hover and focus" data-w="600">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font: 400 12.6px/15.12px var(--taste-sans); letter-spacing: -0.005em; }
+    .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px 6px; padding: 28px; }
+    .label { color: var(--taste-ink-faint); }
+    a { display: flex; align-items: center; justify-content: space-between; gap: 12px; height: 26px; padding: 8px 12px; box-sizing: border-box; border-radius: 40px; background: var(--taste-fill); color: var(--taste-ink); text-decoration: none; white-space: nowrap; overflow: hidden; transition: background-color .25s var(--taste-ease-colour); }
+    a svg { flex: none; width: 10px; height: 11px; transition: opacity .35s var(--taste-ease), transform .5s var(--taste-ease); }
+    a span { overflow: hidden; text-overflow: ellipsis; }
+    .nav svg { opacity: 0; transform: translateX(-5px); }
+    a:hover, a.is-hover { background: var(--taste-raised); }
+    .nav:hover svg, .nav.is-hover svg { opacity: 1; transform: none; }
+    .next:hover svg, .next.is-hover svg { transform: translateX(2.5px); }
+    .out:hover svg, .out.is-hover svg { transform: translate(1.5px, -1.5px); }
+    a:focus-visible, a.is-focus { outline: 2px solid #07b968; outline-offset: 2px; }
+    @media (prefers-reduced-motion: reduce) { a, a svg { transition: none; } }
+  </style>
+  <div class="grid">
+    <span class="label">rest</span><span class="label">hover</span><span class="label">focus</span>
+    <a class="nav" href="#"><span>Projects</span><svg viewBox="0 0 10 11" aria-hidden="true"><path d="M0 5.5h8.6M5 1.8l3.7 3.7L5 9.2" fill="none" stroke="currentColor" stroke-width="1.2"/></svg></a>
+    <a class="nav is-hover" href="#"><span>Projects</span><svg viewBox="0 0 10 11" aria-hidden="true"><path d="M0 5.5h8.6M5 1.8l3.7 3.7L5 9.2" fill="none" stroke="currentColor" stroke-width="1.2"/></svg></a>
+    <a class="nav is-focus" href="#"><span>Projects</span><svg viewBox="0 0 10 11" aria-hidden="true"><path d="M0 5.5h8.6M5 1.8l3.7 3.7L5 9.2" fill="none" stroke="currentColor" stroke-width="1.2"/></svg></a>
+    <a class="next" href="#"><span>A lamp that dims itself.</span><svg viewBox="0 0 10 11" aria-hidden="true"><path d="M0 5.5h8.6M5 1.8l3.7 3.7L5 9.2" fill="none" stroke="currentColor" stroke-width="1.2"/></svg></a>
+    <a class="next is-hover" href="#"><span>A lamp that dims itself.</span><svg viewBox="0 0 10 11" aria-hidden="true"><path d="M0 5.5h8.6M5 1.8l3.7 3.7L5 9.2" fill="none" stroke="currentColor" stroke-width="1.2"/></svg></a>
+    <a class="next is-focus" href="#"><span>A lamp that dims itself.</span><svg viewBox="0 0 10 11" aria-hidden="true"><path d="M0 5.5h8.6M5 1.8l3.7 3.7L5 9.2" fill="none" stroke="currentColor" stroke-width="1.2"/></svg></a>
+    <a class="out" href="#"><span>Read the write-up</span><svg viewBox="0 0 10 11" aria-hidden="true"><path d="M1.2 9.6L8.4 2.4M2.8 2.4h5.6V8" fill="none" stroke="currentColor" stroke-width="1.2"/></svg></a>
+    <a class="out is-hover" href="#"><span>Read the write-up</span><svg viewBox="0 0 10 11" aria-hidden="true"><path d="M1.2 9.6L8.4 2.4M2.8 2.4h5.6V8" fill="none" stroke="currentColor" stroke-width="1.2"/></svg></a>
+    <a class="out is-focus" href="#"><span>Read the write-up</span><svg viewBox="0 0 10 11" aria-hidden="true"><path d="M1.2 9.6L8.4 2.4M2.8 2.4h5.6V8" fill="none" stroke="currentColor" stroke-width="1.2"/></svg></a>
+  </div>
+</template>
+
+<template id="band-pills" data-name="Pill · on the brown band, copy and links" data-w="600">
+  <style>
+    :host { display: block; background: var(--taste-ink); color: var(--taste-ground); font: 400 12.6px/15.12px var(--taste-sans); letter-spacing: -0.005em; }
+    .wrap { display: grid; grid-template-columns: 1fr 1fr; gap: 0 6px; padding: 28px; }
+    .col { display: grid; gap: 6px; align-content: start; }
+    .head { height: 26px; padding: 8px 12px; box-sizing: border-box; display: flex; align-items: center; margin-bottom: -6px; }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; height: 26px; padding: 8px 12px; box-sizing: border-box; border: 0; border-radius: 40px; background: var(--taste-dark-fill); color: var(--taste-ground); font: inherit; letter-spacing: inherit; text-align: left; text-decoration: none; cursor: pointer; transition: background-color .25s var(--taste-ease-colour); }
+    .row > span, .row p { margin: 0; color: var(--taste-ground); transition: color .25s var(--taste-ease-colour); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .row svg { flex: none; width: 10px; height: 11px; transition: transform .5s var(--taste-ease); }
+    .row svg path { stroke: var(--taste-ground); transition: stroke .25s var(--taste-ease-colour); }
+    .row:hover, .row.is-hover { background: var(--taste-ground); }
+    .row:hover > span, .row.is-hover > span, .row:hover p, .row.is-hover p, .row:hover .swap span, .row.is-hover .swap span { color: var(--taste-ink); }
+    .row:hover svg path, .row.is-hover svg path { stroke: var(--taste-ink); }
+    .row.out:hover svg, .row.out.is-hover svg { transform: translate(1.5px, -1.5px); }
+    .row:focus-visible { outline: 2px solid #07b968; outline-offset: 2px; }
+    .swap { position: relative; display: flex; justify-content: flex-end; }
+    .swap span { color: var(--taste-ground); white-space: nowrap; transition: opacity .35s var(--taste-ease), color .25s var(--taste-ease-colour); }
+    .swap span:first-child { position: absolute; right: 0; top: 0; opacity: 1; }
+    .swap span:last-child { opacity: 0; }
+    .copied .swap span:first-child { opacity: 0; } .copied .swap span:last-child { opacity: 1; }
+    @media (prefers-reduced-motion: reduce) { .row, .row *, .swap span { transition: none !important; } }
+  </style>
+  <div class="wrap">
+    <div class="col">
+      <div class="head">Write to us</div>
+      <button class="row copy" type="button"><p>hello@fieldhouse.example</p><span class="swap"><span>Copy</span><span>Address copied</span></span></button>
+      <button class="row copy is-hover" type="button"><p>hello@fieldhouse.example</p><span class="swap"><span>Copy</span><span>Address copied</span></span></button>
+      <button class="row copy is-hover copied" type="button"><p>hello@fieldhouse.example</p><span class="swap"><span>Copy</span><span>Address copied</span></span></button>
+    </div>
+    <div class="col">
+      <div class="head">Elsewhere</div>
+      <a class="row out" href="#"><span>Notebook</span><svg viewBox="0 0 10 11" aria-hidden="true"><path d="M1.2 9.6L8.4 2.4M2.8 2.4h5.6V8" fill="none" stroke-width="1.2"/></svg></a>
+      <a class="row out is-hover" href="#"><span>Notebook</span><svg viewBox="0 0 10 11" aria-hidden="true"><path d="M1.2 9.6L8.4 2.4M2.8 2.4h5.6V8" fill="none" stroke-width="1.2"/></svg></a>
+      <a class="row out" href="#"><span>Source code</span><svg viewBox="0 0 10 11" aria-hidden="true"><path d="M1.2 9.6L8.4 2.4M2.8 2.4h5.6V8" fill="none" stroke-width="1.2"/></svg></a>
+    </div>
+  </div>
+</template>
+<script>
+  taste.setup('band-pills', (root) => {
+    const timers = []
+    root.querySelectorAll('.copy:not(.copied)').forEach((b) => b.addEventListener('click', () => {
+      b.classList.add('copied')
+      timers.push(setTimeout(() => b.classList.remove('copied'), 1600))
+    }))
+    return () => timers.forEach(clearTimeout)
+  })
+</script>
+
+<template id="note-cards" data-name="Card · note, blue and brown" data-w="560">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font: 400 12.6px/15.12px var(--taste-sans); letter-spacing: -0.005em; }
+    .wrap { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; padding: 28px; align-items: start; }
+    .item { display: grid; gap: 6px; }
+    .pill { display: flex; align-items: center; height: 26px; padding: 8px 12px; box-sizing: border-box; border-radius: 40px; background: var(--taste-fill); }
+    .note { border-radius: var(--taste-radius); padding: 18px; color: var(--taste-ground); font-size: 21.6px; line-height: 27px; }
+    .blue { background: var(--taste-accent); padding-right: 50px; }
+    .brown { background: var(--taste-ink); }
+  </style>
+  <div class="wrap">
+    <div class="item"><div class="pill">Open day</div><div class="note blue">Bring a broken thing. Leave with two.</div></div>
+    <div class="item"><div class="pill">Back from the coast</div><div class="note brown">The sensor came home quieter than it left.</div></div>
+  </div>
+</template>
+
+<template id="header-scroll" data-name="Motion · header steps away on scroll, returns with blur" data-w="560" data-h="340">
+  <style>
+    :host { display: block; position: relative; height: 100%; background: var(--taste-ground); color: var(--taste-ink); font: 400 12.6px/15.12px var(--taste-sans); letter-spacing: -0.005em; overflow: hidden; }
+    .view { position: absolute; inset: 0; overflow: hidden; contain: paint; }
+    .feed { position: absolute; top: 0; left: 0; right: 0; padding: 70px 30px 0; display: grid; grid-template-columns: 70px 1fr 1fr; gap: 30px 6px; align-content: start; align-items: start; transition: transform .9s cubic-bezier(0.33, 0, 0.66, 1); }
+    .feed .pill { grid-column: 1; }
+    .item { display: grid; gap: 6px; align-content: start; }
+    .pill { display: flex; align-items: center; height: 26px; padding: 8px 12px; box-sizing: border-box; border-radius: 40px; background: var(--taste-fill); white-space: nowrap; overflow: hidden; }
+    .shot { height: 150px; }
+    .s1 { background: radial-gradient(60% 70% at 30% 35%, #f4f1ea, transparent 70%), linear-gradient(160deg, #d8cfc0, #a8977f 60%, #6f604c); }
+    .s2 { background: radial-gradient(40% 40% at 60% 55%, #ff8a5c, transparent 70%), radial-gradient(70% 60% at 40% 30%, #e9eef2, transparent 70%), linear-gradient(200deg, #c7d0d8, #8c99a6); }
+    .s3 { background: linear-gradient(90deg, transparent 47%, #9aa0a6 47% 53%, transparent 53%), radial-gradient(80% 60% at 50% 40%, #fbfbfa, #dedfe0 70%, #c3c5c8); }
+    .s4 { background: radial-gradient(45% 40% at 50% 60%, #5b7f3a, transparent 75%), radial-gradient(70% 70% at 50% 40%, #e7efd8, #b8cf9a 70%, #7f9c5e); }
+    .cap { color: var(--taste-ink-soft); }
+    .note { border-radius: var(--taste-radius); padding: 18px; background: var(--taste-ink); color: var(--taste-ground); font-size: 21.6px; line-height: 27px; }
+    header { position: absolute; top: 0; left: 0; right: 0; z-index: 10; display: grid; grid-template-columns: 2fr 1fr 1fr; gap: 6px; padding: 15px 30px; }
+    header .pill { position: relative; z-index: 10; justify-content: space-between; transition-property: background-color, opacity, transform; transition-duration: .25s, .5s, .5s; transition-timing-function: var(--taste-ease-colour), cubic-bezier(0.25, 0, 0, 0.75), cubic-bezier(0.25, 0, 0, 0.75); }
+    header .pill p { margin: 0; transition: opacity .5s cubic-bezier(0.25, 0, 0, 0.75), transform .5s cubic-bezier(0.25, 0, 0, 0.75); }
+    header .pill:nth-child(1) { transition-delay: 0s; } header .pill:nth-child(1) p { transition-delay: 50ms; }
+    header .pill:nth-child(2) { transition-delay: .1s; } header .pill:nth-child(2) p { transition-delay: .15s; }
+    header .pill:nth-child(3) { transition-delay: .2s; } header .pill:nth-child(3) p { transition-delay: .25s; }
+    header.down .pill { opacity: 0; transform: translateY(-3px); }
+    header.down .pill p { opacity: 0; transform: translateY(-1.5px); }
+    .shade, .blur { position: absolute; left: 0; right: 0; top: 0; pointer-events: none; transform: translateY(-100%); transition: all .5s var(--taste-ease); }
+    .shade { height: 100%; z-index: 4; background: linear-gradient(180deg, rgba(0,0,0,.16), transparent); }
+    .blur { height: 200%; z-index: 5; }
+    header.veil .shade, header.veil .blur { transform: none; }
+    .blur::before, .blur::after, .blur > div { content: ""; position: absolute; inset: 0; }
+    .blur::before { z-index: 1; backdrop-filter: blur(.125px); -webkit-mask: linear-gradient(0deg, transparent 0, #000 12.5%, #000 25%, transparent 37.5%); mask: linear-gradient(0deg, transparent 0, #000 12.5%, #000 25%, transparent 37.5%); }
+    .blur > div:nth-of-type(1) { z-index: 2; backdrop-filter: blur(.5px); -webkit-mask: linear-gradient(0deg, transparent 12.5%, #000 25%, #000 37.5%, transparent 50%); mask: linear-gradient(0deg, transparent 12.5%, #000 25%, #000 37.5%, transparent 50%); }
+    .blur > div:nth-of-type(2) { z-index: 3; backdrop-filter: blur(1px); -webkit-mask: linear-gradient(0deg, transparent 25%, #000 37.5%, #000 50%, transparent 62.5%); mask: linear-gradient(0deg, transparent 25%, #000 37.5%, #000 50%, transparent 62.5%); }
+    .blur > div:nth-of-type(3) { z-index: 4; backdrop-filter: blur(1.5px); -webkit-mask: linear-gradient(0deg, transparent 37.5%, #000 50%, #000 62.5%, transparent 75%); mask: linear-gradient(0deg, transparent 37.5%, #000 50%, #000 62.5%, transparent 75%); }
+    .blur > div:nth-of-type(4) { z-index: 5; backdrop-filter: blur(2px); -webkit-mask: linear-gradient(0deg, transparent 50%, #000 62.5%, #000 75%, transparent 87.5%); mask: linear-gradient(0deg, transparent 50%, #000 62.5%, #000 75%, transparent 87.5%); }
+    .blur > div:nth-of-type(5) { z-index: 6; backdrop-filter: blur(2.5px); -webkit-mask: linear-gradient(0deg, transparent 62.5%, #000 75%, #000 87.5%, transparent); mask: linear-gradient(0deg, transparent 62.5%, #000 75%, #000 87.5%, transparent); }
+    .blur > div:nth-of-type(6) { z-index: 7; backdrop-filter: blur(3px); -webkit-mask: linear-gradient(0deg, transparent 75%, #000 87.5%, #000); mask: linear-gradient(0deg, transparent 75%, #000 87.5%, #000); }
+    .blur::after { z-index: 8; backdrop-filter: blur(8px); -webkit-mask: linear-gradient(0deg, transparent 87.5%, #000); mask: linear-gradient(0deg, transparent 87.5%, #000); }
+    .pause { position: absolute; right: 12px; bottom: 12px; z-index: 20; height: 26px; padding: 0 12px; border: 0; border-radius: 40px; background: var(--taste-fill); color: var(--taste-ink); font: inherit; cursor: pointer; }
+    .pause:focus-visible { outline: 2px solid #07b968; outline-offset: 2px; }
+    @media (prefers-reduced-motion: reduce) { .feed, header .pill, header .pill p, .shade, .blur { transition: none; } }
+  </style>
+  <header>
+    <div class="shade"></div>
+    <div class="blur"><div></div><div></div><div></div><div></div><div></div><div></div></div>
+    <div class="pill"><p>Fieldhouse Lab</p></div><div class="pill"><p>Projects</p></div><div class="pill"><p>People</p></div>
+  </header>
+  <div class="view"><div class="feed">
+    <div class="pill">14.10</div><div class="item"><div class="pill">Clay, fired twice</div><div class="shot s1" role="img" aria-label="A warm sandy ceramic surface in side light"></div></div><div class="item"><div class="pill">Heat map</div><div class="shot s2" role="img" aria-label="A cool grey part with a warm orange hot spot"></div><div class="cap">Where it gets warm.</div></div>
+    <div class="pill">02.10</div><div class="item"><div class="pill">Rail test</div><div class="shot s3" role="img" aria-label="A brushed metal rail against a white sweep"></div></div><div class="item"><div class="pill">After hours</div><div class="note">We stayed for the second firing.</div></div>
+    <div class="pill">21.09</div><div class="item"><div class="pill">Moss garden</div><div class="shot s4" role="img" aria-label="A green moss bed seen from above"></div></div><div class="item"></div>
+  </div></div>
+  <button class="pause" type="button">Pause</button>
+</template>
+<script>
+  taste.setup('header-scroll', (root) => {
+    const feed = root.querySelector('.feed'), hdr = root.querySelector('header'), btn = root.querySelector('.pause')
+    const states = [
+      { y: 0, cls: [] },
+      { y: -300, cls: ['down'] },
+      { y: -190, cls: ['veil'] },
+      { y: 0, cls: [] },
+    ]
+    const show = (s) => { feed.style.transform = `translateY(${s.y}px)`; hdr.className = s.cls.join(' ') }
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) { show(states[2]); btn.hidden = true; return }
+    let i = 0, paused = false
+    show(states[0])
+    const id = setInterval(() => { if (paused) return; i = (i + 1) % states.length; show(states[i]) }, 2000)
+    btn.addEventListener('click', () => { paused = !paused; btn.textContent = paused ? 'Play' : 'Pause' })
+    return () => clearInterval(id)
+  })
+</script>
+
+<template id="media-fade" data-name="Motion · media fades in as it lands" data-w="420" data-h="330">
+  <style>
+    :host { display: block; position: relative; height: 100%; background: var(--taste-ground); color: var(--taste-ink); font: 400 12.6px/15.12px var(--taste-sans); letter-spacing: -0.005em; }
+    .item { display: grid; gap: 6px; padding: 28px; }
+    .pill { display: flex; align-items: center; height: 26px; padding: 8px 12px; box-sizing: border-box; border-radius: 40px; background: var(--taste-fill); }
+    .frame { background: var(--taste-fill); }
+    svg { display: block; width: 100%; height: auto; opacity: 0; transition: opacity .35s var(--taste-ease); }
+    .on svg { opacity: 1; }
+    .cap { color: var(--taste-ink-soft); }
+    .pause { position: absolute; right: 12px; bottom: 12px; height: 26px; padding: 0 12px; border: 0; border-radius: 40px; background: var(--taste-fill); color: var(--taste-ink); font: inherit; cursor: pointer; }
+    .pause:focus-visible { outline: 2px solid #07b968; outline-offset: 2px; }
+    @media (prefers-reduced-motion: reduce) { svg { transition: none; opacity: 1; } }
+  </style>
+  <div class="item">
+    <div class="pill">Extrusion, cut to length</div>
+    <div class="frame">
+      <svg viewBox="0 0 364 220" role="img" aria-label="The end of an aluminium profile, cut clean, standing in soft studio light">
+        <defs>
+          <linearGradient id="sweep" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f4f4f3"/><stop offset="1" stop-color="#dfe0e1"/></linearGradient>
+          <linearGradient id="alu" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f2f3f4"/><stop offset=".4" stop-color="#c4c8cc"/><stop offset=".7" stop-color="#e3e6e8"/><stop offset="1" stop-color="#9ea4aa"/></linearGradient>
+          <linearGradient id="side" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#aeb3b8"/><stop offset=".5" stop-color="#d9dcdf"/><stop offset="1" stop-color="#8e949a"/></linearGradient>
+          <filter id="sh" x="-40%" y="-40%" width="180%" height="180%"><feGaussianBlur stdDeviation="8"/></filter>
+        </defs>
+        <rect width="364" height="220" fill="url(#sweep)"/>
+        <ellipse cx="196" cy="196" rx="70" ry="10" fill="#8a8f95" opacity=".35" filter="url(#sh)"/>
+        <rect x="150" y="96" width="84" height="100" fill="url(#side)"/>
+        <path d="M150 96l20-22h84l-20 22z" fill="#eceef0"/>
+        <path d="M234 96l20-22v100l-20 22z" fill="#9aa0a6"/>
+        <g transform="matrix(1.105 0 .263 -.289 150 96)">
+          <rect x="0" y="0" width="76" height="76" fill="url(#alu)"/>
+          <rect x="31" y="31" width="14" height="14" fill="#7d838a"/>
+          <path d="M0 30h10v-8h8v32h-8v-8H0zM76 30h-10v-8h-8v32h8v-8h10zM30 0v10h-8v8h32v-8h-8V0zM30 76v-10h-8v-8h32v8h-8v10z" fill="#8c9298"/>
+        </g>
+      </svg>
+    </div>
+    <div class="cap">Square, almost.</div>
+  </div>
+  <button class="pause" type="button">Pause</button>
+</template>
+<script>
+  taste.setup('media-fade', (root) => {
+    const item = root.querySelector('.item'), btn = root.querySelector('.pause')
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) { item.classList.add('on'); btn.hidden = true; return }
+    let on = false, paused = false
+    const tick = () => { if (paused) return; on = !on; item.classList.toggle('on', on) }
+    tick()
+    const id = setInterval(tick, 1600)
+    btn.addEventListener('click', () => { paused = !paused; btn.textContent = paused ? 'Play' : 'Pause' })
+    return () => clearInterval(id)
+  })
+</script>
+
+<template id="application" data-name="Application · a companion chat panel" data-w="600">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font: 400 12.6px/15.12px var(--taste-sans); letter-spacing: -0.005em; }
+    .panel { padding: 18px 18px 18px; display: grid; gap: 30px; }
+    .pill { display: flex; align-items: center; justify-content: space-between; gap: 12px; height: 26px; padding: 8px 12px; box-sizing: border-box; border: 0; border-radius: 40px; background: var(--taste-fill); color: var(--taste-ink); font: inherit; letter-spacing: inherit; text-decoration: none; white-space: nowrap; transition: background-color .25s var(--taste-ease-colour); }
+    .pill svg { flex: none; width: 10px; height: 11px; transition: opacity .35s var(--taste-ease), transform .5s var(--taste-ease); }
+    .bar { display: grid; grid-template-columns: 2fr 1fr 1fr; gap: 6px; }
+    .bar .pill svg { opacity: 0; transform: translateX(-5px); }
+    a.pill:hover { background: var(--taste-raised); }
+    a.pill:hover svg { opacity: 1; transform: none; }
+    .pill:focus-visible, textarea:focus-visible { outline: 2px solid #07b968; outline-offset: 2px; }
+    .turn { display: grid; grid-template-columns: 72px 1fr; gap: 6px; align-items: start; }
+    .body { display: grid; gap: 6px; }
+    .you { border-radius: var(--taste-radius); padding: 12px 18px; background: var(--taste-fill); }
+    .say { font-size: 21.6px; line-height: 27px; padding: 4px 0 0; }
+    .steps { display: grid; gap: 6px; }
+    .steps .pill.done { color: var(--taste-ink-soft); }
+    .steps .pill.live { background: var(--taste-raised); }
+    .dotl { width: 6px; height: 6px; border-radius: 40px; background: var(--taste-accent); }
+    .cap { color: var(--taste-ink-soft); }
+    .compose { border-radius: var(--taste-radius); padding: 18px; background: var(--taste-raised); display: grid; gap: 30px; }
+    textarea { all: unset; display: block; min-height: 30px; font: inherit; color: var(--taste-ink); }
+    textarea::placeholder { color: var(--taste-ink-faint); }
+    .send { justify-self: end; width: 25%; }
+    .send:hover { background: #dcdcdc; }
+    .send:hover svg { transform: translateX(2.5px); }
+    @media (prefers-reduced-motion: reduce) { .pill, .pill svg { transition: none; } }
+  </style>
+  <div class="panel">
+    <div class="bar">
+      <a class="pill" href="#">Companion<svg viewBox="0 0 10 11" aria-hidden="true"><path d="M0 5.5h8.6M5 1.8l3.7 3.7L5 9.2" fill="none" stroke="currentColor" stroke-width="1.2"/></svg></a>
+      <a class="pill" href="#">Missions<svg viewBox="0 0 10 11" aria-hidden="true"><path d="M0 5.5h8.6M5 1.8l3.7 3.7L5 9.2" fill="none" stroke="currentColor" stroke-width="1.2"/></svg></a>
+      <a class="pill" href="#">Settings<svg viewBox="0 0 10 11" aria-hidden="true"><path d="M0 5.5h8.6M5 1.8l3.7 3.7L5 9.2" fill="none" stroke="currentColor" stroke-width="1.2"/></svg></a>
+    </div>
+    <div class="turn">
+      <div class="pill">You</div>
+      <div class="body"><div class="you">Can you tidy the photos from Tuesday and keep only the sharp ones?</div></div>
+    </div>
+    <div class="turn">
+      <div class="pill">Helper</div>
+      <div class="body">
+        <div class="steps">
+          <div class="pill done">Found 84 photos from Tuesday<span>✓</span></div>
+          <div class="pill done">Checked each one for blur<span>✓</span></div>
+          <div class="pill live">Moving 61 keepers to “Tuesday, sharp”<span class="dotl" aria-hidden="true"></span></div>
+        </div>
+        <div class="say">Twenty-three were soft. They are in the bin, not gone.</div>
+        <div class="cap">Undo within 30 days.</div>
+      </div>
+    </div>
+    <div class="compose">
+      <textarea aria-label="Message" placeholder="Ask for something small."></textarea>
+      <button class="pill send" type="button">Send<svg viewBox="0 0 10 11" aria-hidden="true"><path d="M0 5.5h8.6M5 1.8l3.7 3.7L5 9.2" fill="none" stroke="currentColor" stroke-width="1.2"/></svg></button>
+    </div>
+  </div>
+</template>
+</body>
+</html>

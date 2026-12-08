@@ -267,7 +267,10 @@ static unsigned dns_answer(const char *name, int a, int b, int c, int d) {
 // ---- The Open Runtime's side of the pages (as runtime/open/net.rs) ----------
 static unsigned char *region;
 static unsigned online = 1;
-#ifdef VIOLET_WIDE_SOCKETS
+#ifdef VIOLET_FOGONA_WIDE_SOCKETS
+// Moto G Play 2024's layout: 64 KiB transmit / 256 KiB receive rings, all 32 slots after the hole.
+enum { REGION = 0x1000000, HOLE = 0x40000, HOLE_END = 0x43000, END = 0xa43000, MAPPED = 0xa43000 };
+#elif defined(VIOLET_WIDE_SOCKETS)
 // The AArch64 Moto G Pure's layout: 64 KiB receive rings, slots 0-2 before the hole.
 enum { REGION = 0x300000, HOLE = 0x40000, HOLE_END = 0x43000, END = 0x24d000, MAPPED = 0x24d000 };
 #else
@@ -548,14 +551,14 @@ static void udp_binds_the_port_it_was_given(void) {
 static void layout_is_net2_and_keeps_out_of_the_hole(void) {
   fresh();
   unsigned *page0 = (unsigned *)region;
-  assert(page0[0] == 0x3254454e && page0[2] == 32 && page0[3] == 8192 && page0[4] == RX);
-  assert(RX == (MAPPED == 0xd0000 ? 16384 : 65536));
+  assert(page0[0] == 0x3254454e && page0[2] == 32 && page0[3] == TX && page0[4] == RX);
+  assert(RX == (MAPPED == 0xd0000 ? 16384 : MAPPED == 0x24d000 ? 65536 : 262144));
   assert((unsigned char *)slot(0) == region + 0x1000 && (unsigned char *)slot(31) + 512 == region + 0x5000);
-  assert(tx_ring(0) == region + 0x5000 && rx_ring(FIRST - 1) + RX <= region + HOLE);
+  if (FIRST) assert(tx_ring(0) == region + 0x5000 && rx_ring(FIRST - 1) + RX <= region + HOLE);
   assert(tx_ring(FIRST) == region + HOLE_END && rx_ring(31) + RX == region + END);
   for (int i = 1; i < SLOTS; i++) assert(tx_ring(i) >= rx_ring(i - 1) + RX);
   // Every slot connects at once and moves a ring's worth each way, twice.
-  unsigned char data[RX], back[RX];
+  static unsigned char data[RX], back[RX];
   for (int i = 0; i < SLOTS; i++) open_tcp(i);
   assert(live_tcp == SLOTS);
   for (int round = 0; round < 2; round++)
@@ -846,7 +849,7 @@ static void received_bytes_hold_no_lwip_buffers(void) {
   fresh();
   open_tcp(0);
   struct tcp_pcb *pcb = pcb_of(0);
-  unsigned char data[RX * 3], back[RX * 3];
+  static unsigned char data[RX * 3], back[RX * 3];
   for (unsigned k = 0; k < sizeof data; k++) data[k] = k * 31 >> 3;
   // The app reads nothing: the peer may send exactly one ring's worth.
   unsigned sent = 0;
@@ -892,6 +895,45 @@ static void received_bytes_hold_no_lwip_buffers(void) {
   assert(state(1) == OPEN && app_read(1, back, 10) == 7 && !memcmp(back, "SSH-2.0", 7));
 }
 
+// Retry the same pbuf chain at the end of the ring and of the 32-bit cursor.
+static void retry_wrapped_pbuf_chain(void) {
+  const unsigned ends[] = {3, 4, 6};  // split first segment, exact boundary, split last
+  const unsigned char data[] = {1, 2, 3, 4, 5, 6, 7, 8};
+  for (unsigned i = 0; i < sizeof ends / sizeof ends[0]; ++i) {
+    fresh();
+    open_tcp(0);
+    struct tcp_pcb *pcb = pcb_of(0);
+    volatile struct slot *q = slot(0);
+    unsigned head = 0u - ends[i];
+    q->rx_head = head;
+    q->rx_tail = head - (RX - 5);
+    memset(rx_ring(0), 0xa5, RX);
+
+    struct pbuf *p = pbuf_alloc(PBUF_TRANSPORT, 4, PBUF_RAM);
+    struct pbuf *empty = pbuf_alloc(PBUF_TRANSPORT, 0, PBUF_RAM);
+    struct pbuf *last = pbuf_alloc(PBUF_TRANSPORT, 4, PBUF_RAM);
+    p->next = empty;
+    p->tot_len = 8;
+    empty->next = last;
+    empty->tot_len = 4;
+    empty->payload = NULL;
+    memcpy(p->payload, data, 4);
+    memcpy(last->payload, data + 4, 4);
+
+    assert(pcb->recv(pcb->arg, pcb, p, ERR_OK) == ERR_MEM);
+    assert(live_pbufs == 3 && q->rx_head == head && s[0].owed == 0);
+    for (unsigned k = 0; k < RX; ++k) assert(rx_ring(0)[k] == 0xa5);
+    q->rx_tail += 3;  // now exactly eight bytes free
+    assert(pcb->recv(pcb->arg, pcb, p, ERR_OK) == ERR_OK);
+    assert(live_pbufs == 0 && q->rx_head == head + 8 && s[0].owed == 8);
+    assert(rx_ring(0)[(head - 1) % RX] == 0xa5 && rx_ring(0)[(head + 8) % RX] == 0xa5);
+    q->rx_tail = head;  // the app has consumed the pre-existing bytes
+    unsigned char back[8];
+    assert(app_read(0, back, 3) == 3);
+    assert(app_read(0, back + 3, 5) == 5 && !memcmp(back, data, sizeof data));
+  }
+}
+
 static void stalled_senders_share_the_heap(void) {
   fresh();
   unsigned char data[TX];
@@ -902,8 +944,12 @@ static void stalled_senders_share_the_heap(void) {
   app_send(0, data, TX);
   poll();
   assert(pcb_of(0)->out_len == (TX < TCP_SND_BUF ? TX : TCP_SND_BUF));
-  app_send(0, data, TX);
-  poll();
+  for (unsigned sent = pcb_of(0)->out_len; sent < TCP_SND_BUF;) {
+    app_send(0, data, TX);
+    poll();
+    assert(pcb_of(0)->out_len > sent);
+    sent = pcb_of(0)->out_len;
+  }
   assert(pcb_of(0)->out_len == TCP_SND_BUF && TCP_SND_BUF > TX);
   // Twenty whose peers never acknowledge: together at most half the heap,
   // so the connection that is being acknowledged keeps moving.
@@ -1285,7 +1331,10 @@ static void an_old_supervisor_gets_the_slots_it_mapped(void) {
   static const struct {
     unsigned extent, slots;
   } cases[] = {
-#ifdef VIOLET_WIDE_SOCKETS
+#ifdef VIOLET_FOGONA_WIDE_SOCKETS
+      {0, 0}, {0x31000, 0}, {0x93000, 1}, {0xe3000, 2}, {0xa43000, 32}, {0x1000000, 32},
+      {0x31001, 0}, {0x30000, 0}, {0xfffff000, 0}, {0x1001000, 0}};
+#elif defined(VIOLET_WIDE_SOCKETS)
       {0, 2}, {0x31000, 2}, {0x3b000, 3}, {0x40000, 3}, {0x55000, 4}, {0x24d000, 32}, {0x300000, 32},
       {0x31001, 2}, {0x30000, 2}, {0xfffff000, 2}, {0x301000, 2}};
 #else
@@ -1302,7 +1351,7 @@ static void an_old_supervisor_gets_the_slots_it_mapped(void) {
     // Everything past what is mapped (and the Bluetooth pages) must stay untouched.
     memset(region + mapped, 0x77, REGION - mapped);
     if (mapped > HOLE) memset(region + HOLE, 0x77, HOLE_END - HOLE);
-    unsigned char data[RX];
+    static unsigned char data[RX];
     memset(data, 'd', sizeof data);
     for (unsigned i = 0; i < n; i++) {
       open_tcp(i);
@@ -1338,6 +1387,46 @@ static void an_old_supervisor_gets_the_slots_it_mapped(void) {
   assert(((unsigned *)region)[2] == SLOTS && ((unsigned *)region)[5] == MAPPED);
 }
 
+static void rx_ring_wrap_and_open_sockets_active(void) {
+  fresh();
+  open_tcp(0);
+  assert(pcb_of(0) && pcb_of(0)->nagle_off == 1);
+  assert(open_sockets_active() > 0);
+  poll();
+  assert(open_sockets_active() == 0);
+
+  /* Accepted inbound TCP socket must also disable Nagle. */
+  listen_on(1, 9090, 2);
+  struct tcp_pcb *inc = net_incoming(s[1].listener, ip4(192, 168, 1, 42), 54321);
+  assert(inc != NULL);
+  accept_on(2, 1);
+  assert(state(2) == OPEN && pcb_of(2) == inc && inc->nagle_off == 1);
+
+  /* Advance rx_head/rx_tail close to RX boundary, then deliver a split pbuf across wrap. */
+  unsigned char bulk[1024];
+  memset(bulk, 'a', sizeof bulk);
+  for (unsigned done = 0; done < RX - 512; done += sizeof bulk) {
+    unsigned chunk = RX - 512 - done;
+    if (chunk > sizeof bulk) chunk = sizeof bulk;
+    assert(net_deliver(pcb_of(0), bulk, chunk) == ERR_OK);
+    poll();
+    unsigned char drain[1024];
+    assert(app_read(0, drain, chunk) == chunk);
+  }
+  assert(open_sockets_active() > 0);
+  unsigned char wrap_in[1024], wrap_out[1024];
+  for (unsigned k = 0; k < sizeof wrap_in; k++) wrap_in[k] = (unsigned char)(k ^ 0x5au);
+  assert(net_deliver(pcb_of(0), wrap_in, sizeof wrap_in) == ERR_OK);
+  assert(open_sockets_active() > 0);
+  poll();
+  assert(app_read(0, wrap_out, sizeof wrap_out) == sizeof wrap_out);
+  assert(memcmp(wrap_in, wrap_out, sizeof wrap_in) == 0);
+  poll();
+  assert(open_sockets_active() > 0); /* credit() reopened TCP window */
+  poll();
+  assert(open_sockets_active() == 0);
+}
+
 int main(void) {
   RUN(layout_is_net2_and_keeps_out_of_the_hole);
   RUN(a_connect_that_never_answers_delays_nobody);
@@ -1346,6 +1435,7 @@ int main(void) {
   RUN(relay_handshake_in_pieces);
   RUN(relay_refusals_and_stalls);
   RUN(received_bytes_hold_no_lwip_buffers);
+  RUN(retry_wrapped_pbuf_chain);
   RUN(stalled_senders_share_the_heap);
   RUN(udp_names_resolve_without_waiting);
   RUN(offline_and_restart);
@@ -1360,6 +1450,7 @@ int main(void) {
   RUN(listening_is_bounded);
   RUN(parked_connections_are_bounded_per_app_and_in_time);
   RUN(udp_binds_the_port_it_was_given);
+  RUN(rx_ring_wrap_and_open_sockets_active);
   puts("sockets.c: all tests passed");
   return 0;
 }

@@ -18,6 +18,7 @@ FLAGS = "--target=aarch64-linux-musl -march=armv8-a -mno-outline-atomics"
 def build(out):
     """Returns (cc command list for compiling, function linking objects into a static program)."""
     from build_python import MUSL, ndk_bin
+    from plain_path import plain
     name, url, digest = MUSL
     archive = REPO / "build/downloads" / Path(url).name
     if not archive.exists():
@@ -31,13 +32,14 @@ def build(out):
     if not (sysroot / "lib/libc.a").exists():
         work.mkdir(parents=True, exist_ok=True)
         subprocess.run(["tar", "xf", archive, "-C", work], check=True)
-        source = work / name
-        env = dict(os.environ, CC=f"{b / 'clang'} {FLAGS}", AR=str(b / "llvm-ar"), RANLIB=str(b / "llvm-ranlib"))
+        # musl's Makefile splits paths with spaces (DESTDIR, CC): give it ones without (tools/plain_path.py).
+        source, sysroot_plain, pb = plain(work) / name, plain(work) / "sysroot", plain(b)
+        env = dict(os.environ, CC=f"{pb / 'clang'} {FLAGS}", AR=str(pb / "llvm-ar"), RANLIB=str(pb / "llvm-ranlib"))
         subprocess.run(["./configure", "--prefix=/", "--target=aarch64-linux-musl", "--disable-shared"],
                        cwd=source, env=env, check=True, stdout=subprocess.DEVNULL)
         subprocess.run(["make", f"-j{os.cpu_count()}", f"AR={env['AR']}", f"RANLIB={env['RANLIB']}"],
                        cwd=source, check=True, stdout=subprocess.DEVNULL)
-        subprocess.run(["make", f"DESTDIR={sysroot}", "install"], cwd=source, check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["make", f"DESTDIR={sysroot_plain}", "install"], cwd=source, check=True, stdout=subprocess.DEVNULL)
     builtins = next(b.parent.glob("lib/clang/*/lib/linux/libclang_rt.builtins-aarch64-android.a"))
     cc = [str(b / "clang"), *FLAGS.split(), f"--sysroot={sysroot}", "-isystem", str(sysroot / "include"), "-O2", "-fno-pic"]
     lib = sysroot / "lib"

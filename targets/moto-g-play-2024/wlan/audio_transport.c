@@ -229,7 +229,7 @@ void fg_audio_poll(void)
 {
     struct FgAudioLink *link = FG_AUDIO_LINK;
     if (link->ready != FG_AUDIO_READY) return;
-    volatile uint32_t *q = word(0x0b100000);
+    volatile uint32_t *q = word(FG_RADIO_AUDIO_CONTROL_VA);
     volatile struct FgWlanHandoff *stats = (void *)(uintptr_t)FG_WLAN_HANDOFF;
     volatile struct FgAccelSample *accel = FG_ACCEL_SAMPLE;
     enum {

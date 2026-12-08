@@ -1,59 +1,186 @@
 // Supervises the local nanoattention Inkling 2 Mini + DFlash2 loopback server
-// so one resident model instance powers both Rose conversation and app builds.
+// so one resident model instance powers both Violet conversation and app builds.
 import AppKit
 import Foundation
 
+/// Per-phone subscription to a single local inference process on this port.
 final class NanoServer {
+    private static var hosts: [Int: NanoProcess] = [:]
     let port: Int
     var onLog: (String) -> Void = { _ in }
     var onReady: (Bool) -> Void = { _ in }
-
-    private var process: Process?
-    private var observer: NSObjectProtocol?
-    private(set) var ready = false
+    var onStateChange: () -> Void = {}
+    var ready: Bool { host?.ready == true }
+    var starting: Bool { host?.starting == true }
+    private var host: NanoProcess?
 
     init(port: Int = Int(ProcessInfo.processInfo.environment["VIOLET_NANO_PORT"] ?? "8080") ?? 8080) {
         self.port = port
     }
 
+    static func liveSnapshot(
+        port: Int = Int(ProcessInfo.processInfo.environment["VIOLET_NANO_PORT"] ?? "8080") ?? 8080,
+        probe: InklingAssetProbe.Inspection
+    ) -> InklingRuntimeSnapshot {
+        if let host = hosts[port] {
+            return host.snapshot(probe: probe)
+        }
+        return InklingRuntimeSnapshot(
+            port: port,
+            starting: false,
+            ready: false,
+            attachedExternal: false,
+            servedModels: [],
+            configuredModelID: probe.configuredModelID,
+            checkpointLabel: probe.checkpointLabel,
+            checkpointInstalled: probe.checkpointInstalled,
+            runtimeInstalled: probe.runtimeInstalled,
+            hasDraft: probe.hasDraft,
+            contextLength: probe.contextLength,
+            loopPasses: probe.loopPasses,
+            lastError: nil
+        )
+    }
+
+    func snapshot(probe: InklingAssetProbe.Inspection) -> InklingRuntimeSnapshot {
+        host?.snapshot(probe: probe) ?? Self.liveSnapshot(port: port, probe: probe)
+    }
+
+    func start(repo: URL, support: URL? = nil) {
+        let host = Self.hosts[port] ?? NanoProcess(port: port)
+        Self.hosts[port] = host
+        self.host = host
+        host.clients.add(self)
+        if host.ready { complete(true) }
+        else if !host.starting { host.start(repo: repo, support: support) }
+    }
+
+    fileprivate func complete(_ ready: Bool) {
+        let callback = onReady
+        onReady = { _ in }
+        callback(ready)
+    }
+
+    func stop() {
+        guard let host else { return }
+        self.host = nil
+        host.clients.remove(self)
+        onLog = { _ in }
+        onReady = { _ in }
+        onStateChange = {}
+        if host.clients.allObjects.isEmpty {
+            host.stop()
+            Self.hosts.removeValue(forKey: port)
+        }
+    }
+
+    deinit { stop() }
+}
+
+private final class NanoProcess {
+    let port: Int
+    let clients = NSHashTable<NanoServer>.weakObjects()
+    private(set) var starting = false
+    private var stopped = false
+    private func onLog(_ message: String) {
+        for client in clients.allObjects { client.onLog(message) }
+    }
+    private func notifyStateChange() {
+        for client in clients.allObjects { client.onStateChange() }
+    }
+    private func onReady(_ ready: Bool) {
+        starting = false
+        for client in clients.allObjects { client.complete(ready) }
+        notifyStateChange()
+    }
+
+    private var process: Process?
+    private var observer: NSObjectProtocol?
+    private(set) var ready = false
+    private(set) var attachedExternal = false
+    private(set) var servedModels: [String] = []
+    private(set) var lastError: String?
+
+    init(port: Int) {
+        self.port = port
+    }
+
+    func snapshot(probe: InklingAssetProbe.Inspection) -> InklingRuntimeSnapshot {
+        InklingRuntimeSnapshot(
+            port: port,
+            starting: starting,
+            ready: ready,
+            attachedExternal: attachedExternal,
+            servedModels: servedModels,
+            configuredModelID: probe.configuredModelID,
+            checkpointLabel: probe.checkpointLabel,
+            checkpointInstalled: probe.checkpointInstalled,
+            runtimeInstalled: probe.runtimeInstalled,
+            hasDraft: probe.hasDraft,
+            contextLength: probe.contextLength,
+            loopPasses: probe.loopPasses,
+            lastError: lastError
+        )
+    }
+
     /// Start nanoattention if not already reachable on `port`.
-    func start(repo: URL) {
-        checkHealth { [weak self] alive in
-            guard let self else { return }
+    func start(repo: URL, support: URL? = nil) {
+        starting = true
+        stopped = false
+        lastError = nil
+        notifyStateChange()
+        checkHealth { [weak self] alive, models in
+            guard let self, !self.stopped else { return }
             if alive {
                 self.ready = true
+                self.attachedExternal = true
+                self.servedModels = models
+                self.lastError = nil
                 self.onLog("NanoServer: attached to existing Inkling server on 127.0.0.1:\(self.port)")
                 self.onReady(true)
                 return
             }
-            self.launch(repo: repo)
+            self.launch(repo: repo, support: support)
         }
     }
 
-    private func launch(repo: URL) {
+    private func launch(repo: URL, support: URL? = nil) {
         let env = ProcessInfo.processInfo.environment
-        guard let adapter = env["VIOLET_NANO_ADAPTER"],
-              let binary = env["VIOLET_NANO_BINARY"],
-              let checkpoint = env["VIOLET_INKLING_SNAPSHOT"] else {
-            onLog("NanoServer: set VIOLET_NANO_ADAPTER, VIOLET_NANO_BINARY, and VIOLET_INKLING_SNAPSHOT (or start nanoattention on port \(port))")
+        let fm = FileManager.default
+        let assets = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Violet Agent/Inkling", isDirectory: true)
+        let runtime = assets.appendingPathComponent("nanoattention-0.3.4", isDirectory: true)
+        let adapter = env["VIOLET_NANO_ADAPTER"] ?? runtime.appendingPathComponent("tools/inkling_adapter.py").path
+        let binary = env["VIOLET_NANO_BINARY"] ?? runtime.appendingPathComponent("nano").path
+        let checkpoint = env["VIOLET_INKLING_SNAPSHOT"] ?? assets.appendingPathComponent("checkpoint").path
+        guard fm.isReadableFile(atPath: adapter), fm.isExecutableFile(atPath: binary),
+              fm.isReadableFile(atPath: URL(fileURLWithPath: checkpoint).appendingPathComponent("config.json").path) else {
+            lastError = "Inkling runtime or checkpoint missing"
+            onLog("NanoServer: Inkling runtime or checkpoint is missing from \(assets.path)")
             onReady(false)
             return
         }
         let python = env["VIOLET_NANO_PYTHON"]
-            ?? repo.appendingPathComponent("build/rose-env/bin/python").path
-        var args = [
-            adapter, checkpoint,
+            ?? VoiceAgent.environment(repo: repo, support: support)?.appendingPathComponent("bin/python").path
+            ?? (support ?? repo.appendingPathComponent("build")).appendingPathComponent("voice-env/bin/python").path
+        var args = [adapter]
+        if env["VIOLET_NANO_ADAPTER"] == nil {
+            args.insert(repo.appendingPathComponent("companion/mac/voice/inkling_server.py").path, at: 0)
+        }
+        args += [
+            checkpoint,
             "--engine", "native",
             "--binary", binary,
-            "--loop-passes", env["VIOLET_INKLING_LOOP_PASSES"] ?? "2",
+            "--loop-passes", env["VIOLET_INKLING_LOOP_PASSES"] ?? "3",
             "--loopcd", "off",
             "--context", env["VIOLET_INKLING_CONTEXT"] ?? "32768",
             "--max-tokens", "4096",
             "--port", String(port),
         ]
-        if let draft = env["VIOLET_DFLASH_SNAPSHOT"], !draft.isEmpty {
-            args += ["--draft", draft]
-        }
+        let installedDraft = assets.appendingPathComponent("draft", isDirectory: true)
+        let draft = env["VIOLET_DFLASH_SNAPSHOT"] ??
+            (fm.isReadableFile(atPath: installedDraft.appendingPathComponent("model.safetensors").path) ? installedDraft.path : "")
+        if !draft.isEmpty { args += ["--draft", draft] }
         if let knobs = env["VIOLET_NANO_KNOBS"], !knobs.isEmpty {
             args += ["--knobs", knobs]
         }
@@ -66,62 +193,92 @@ final class NanoServer {
         childEnv["TRANSFORMERS_OFFLINE"] = "1"
         childEnv["PYTHONUNBUFFERED"] = "1"
         p.environment = childEnv
-        p.standardOutput = FileHandle.nullDevice
-        p.standardError = FileHandle.nullDevice
+        let log = assets.appendingPathComponent("server.log")
+        let output = fm.createFile(atPath: log.path, contents: nil) ? try? FileHandle(forWritingTo: log) : nil
+        defer { try? output?.close() }
+        p.standardOutput = output ?? FileHandle.nullDevice
+        p.standardError = output ?? FileHandle.nullDevice
         p.terminationHandler = { [weak self] proc in
             DispatchQueue.main.async {
-                self?.ready = false
-                self?.onLog("NanoServer stopped (status \(proc.terminationStatus))")
+                guard let self, self.process === proc else { return }
+                let starting = !self.ready
+                self.stop()
+                self.lastError = "Inkling server stopped (status \(proc.terminationStatus))"
+                self.onLog("NanoServer stopped (status \(proc.terminationStatus)). See \(log.path)")
+                self.notifyStateChange()
+                if starting { self.onReady(false) }
             }
         }
         do {
             try p.run()
             process = p
+            attachedExternal = false
             onLog("NanoServer: starting Inkling 2 Mini on 127.0.0.1:\(port)…")
+            notifyStateChange()
             observer = NotificationCenter.default.addObserver(
                 forName: NSApplication.willTerminateNotification, object: nil, queue: .main
             ) { [weak self] _ in self?.stop() }
             pollUntilReady(attempts: 90)
         } catch {
+            lastError = "Failed to launch Inkling: \(error.localizedDescription)"
             onLog("NanoServer: failed to launch: \(error.localizedDescription)")
             onReady(false)
         }
     }
 
     private func pollUntilReady(attempts: Int) {
+        guard let process else { return }
         guard attempts > 0 else {
+            lastError = "Timed out waiting for 127.0.0.1:\(port)"
             onLog("NanoServer: timed out waiting for 127.0.0.1:\(port)")
+            stop()
             onReady(false)
             return
         }
-        checkHealth { [weak self] alive in
-            guard let self else { return }
+        checkHealth { [weak self] alive, models in
+            guard let self, !self.stopped, self.process === process else { return }
             if alive {
                 self.ready = true
+                self.servedModels = models
+                self.lastError = nil
                 self.onLog("NanoServer: Inkling 2 Mini ready on 127.0.0.1:\(self.port)")
                 self.onReady(true)
             } else {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                    guard !self.stopped, self.process === process else { return }
                     self.pollUntilReady(attempts: attempts - 1)
                 }
             }
         }
     }
 
-    private func checkHealth(_ done: @escaping (Bool) -> Void) {
-        guard let url = URL(string: "http://127.0.0.1:\(port)/v1/models") else { return done(false) }
+    private func checkHealth(_ done: @escaping (Bool, [String]) -> Void) {
+        guard let url = URL(string: "http://127.0.0.1:\(port)/v1/models") else { return done(false, []) }
         var req = URLRequest(url: url)
         req.timeoutInterval = 1.5
-        URLSession.shared.dataTask(with: req) { _, resp, _ in
-            let ok = (resp as? HTTPURLResponse)?.statusCode == 200
-            DispatchQueue.main.async { done(ok) }
+        req.setValue("Bearer local", forHTTPHeaderField: "Authorization")
+        let model = ProcessInfo.processInfo.environment["VIOLET_NANO_MODEL"] ?? "flint"
+        URLSession.shared.dataTask(with: req) { data, resp, _ in
+            let ids = data.flatMap { try? JSONDecoder().decode(Models.self, from: $0) }?.data.map(\.id) ?? []
+            let ok = (resp as? HTTPURLResponse)?.statusCode == 200 && ids.contains(model)
+            DispatchQueue.main.async { done(ok, ids) }
         }.resume()
     }
 
+    private struct Models: Decodable {
+        struct Model: Decodable { let id: String }
+        let data: [Model]
+    }
+
     func stop() {
+        stopped = true
+        starting = false
         if let observer { NotificationCenter.default.removeObserver(observer); self.observer = nil }
         if process?.isRunning == true { process?.terminate() }
         process = nil
         ready = false
+        attachedExternal = false
+        servedModels = []
+        notifyStateChange()
     }
 }

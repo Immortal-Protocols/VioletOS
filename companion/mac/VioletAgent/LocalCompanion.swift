@@ -5,7 +5,7 @@ import Darwin
 import Foundation
 
 final class LocalCompanion {
-    static let relay = "http://agent-relay.violet"
+    static let relay = PhoneLink.emulatorRelay
 
     private struct Connection: Encodable {
         let pid = ProcessInfo.processInfo.processIdentifier
@@ -28,9 +28,9 @@ final class LocalCompanion {
 
     private var manifest: URL { directory.appendingPathComponent("connection.json") }
 
-    init(repo: URL, invitation: @escaping () -> String?, status: @escaping (UInt16?) -> Void) {
+    init(repo: URL, directory: URL, invitation: @escaping () -> String?, status: @escaping (UInt16?) -> Void) {
         self.repo = repo
-        directory = repo.appendingPathComponent("build/local-companion")
+        self.directory = directory
         self.invitation = invitation
         self.status = status
     }
@@ -112,7 +112,7 @@ final class LocalCompanion {
         }
     }
 
-    private func stop() {
+    func stop() {
         if let observer { NotificationCenter.default.removeObserver(observer); self.observer = nil }
         pipe?.fileHandleForReading.readabilityHandler = nil
         pipe = nil

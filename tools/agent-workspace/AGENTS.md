@@ -9,9 +9,10 @@ An app is either **Rust** (native, fastest) or **Python** (a single script, no c
 ## Apps from GitHub
 
 1. Call `get_github_app` with `repo` (`OWNER/REPO`). It checks the repository carries the `violetos` topic, returns the downloaded folder under `github/` and lists its files. You have no network yourself; this is the only way to fetch one.
-2. A **Rust** app has `Cargo.toml`, `app.txt` and `src/` at its root (and maybe `manifest.txt`, `build.rs`): copy those into `apps/NAME/`, where NAME is the package name in its `Cargo.toml` (shortened to the rules below if needed, renaming the package to match). A **Python** app has `main.py` at its root or in one `python/NAME/` folder: copy `main.py`, `app.txt` and `manifest.txt` into `python/NAME/`.
-3. If the repository includes `server/`, copy the complete server source into `servers/NAME/`. Deploy it to the owner's Chariot. Pass its returned HTTPS route as `VIOLET_APP_BASE_URL` to `./build NAME`. For a failed deployment, keep the source available for retry and report the failure. A repository's previously deployed URL belongs to its publisher.
-4. Run `./build NAME` (with the URL above for full-stack apps) and `install_app` as in the recipes. Change the app's code only to fix a build error, and say so in your reply. If it needs crates the workspace lacks, it cannot build here offline: say which.
+2. A **Rust** app has `Cargo.toml`, `app.txt` and `src/` at its root (and maybe `manifest.txt`, `backend_url.txt`, `build.rs`): copy those into `apps/NAME/`, where NAME is the package name in its `Cargo.toml` (shortened to the rules below if needed, renaming the package to match). A **Python** app has `main.py` at its root or in one `python/NAME/` folder: copy `main.py`, `app.txt`, `manifest.txt`, and `backend_url.txt` (if present) into `python/NAME/`.
+3. Record the upstream repository in `apps/NAME/.violet-source.json` (or `python/NAME/.violet-source.json`) as `{"repo": "OWNER/REPO"}` so future updates know which repository to re-fetch.
+4. **Never deploy a server when installing or updating an app from GitHub.** Do not copy `server/` into `servers/` and do not call `deploy_backend`. The shared app connects directly to its published backend URL (already in client source or in `backend_url.txt`, which `./build NAME` picks up automatically).
+5. Run `./build NAME` and `install_app` as in the recipes. Change the app's code only to fix a build error, and say so in your reply. If it needs crates the workspace lacks, it cannot build here offline: say which.
 
 ## Rust recipe
 
@@ -24,7 +25,7 @@ An app is either **Rust** (native, fastest) or **Python** (a single script, no c
 
 - Screen 720 × 1600 pixels, touch only. Draw into `Screen::canvas()`, then `screen.show_all(&c)` (or `screen.show(&c, rect)` for a part).
 - `violet::events()` gives touch and lifecycle events: `e.kind == violet::device::TOUCH_DOWN` with `e.x`, `e.y`; `e.focus_gained()` means redraw everything; `e.low_memory()` means free caches (sent once to apps behind the front one).
-- Every app draws the shared header: `violet::header(c, &fonts, "Title")`, and goes home when `violet::HOME_BOX.contains(x, y)` is tapped: `violet::home()`.
+- No Home button: a swipe up from the bottom edge goes home from every app, so don't draw `violet::header`. Draw the title yourself (64 px regular, 40 from the left, top at y 176) and, last in every full draw, the home bar: a 96 × 4 rounded rect centred 12 px from the bottom in `rgb(179, 179, 179)`. Keep the bottom 112 px free of anything to tap or drag. DESIGN.md has the rest of the look.
 - Colours in `violet::colors` (`BACKGROUND`, `PANEL`, `INK`, `MUTED`, `ACCENT`); `violet::rgb(r, g, b)` for others.
 - Text: `let fonts = Fonts::load(); let face = fonts.bold(40.0);` then `face.draw(c, text, x, baseline_y, color)`, `face.centered(c, text, x0, x1, baseline_y, color)`, `face.width(text)`.
 - Shapes: `c.fill(Rect::new(x0, y0, x1, y1), color)`, `c.round_rect(rect, radius, color)`, `c.circle(cx, cy, r, color)`, `c.line(x0, y0, x1, y1, width, color)`. Buttons: `violet::button(c, &face, rect, label, bg, ink)`.
@@ -73,17 +74,24 @@ Keyboards, mice and the phone's bonds are the system's: an app cannot connect to
 
 ## Full-stack apps (a backend on Chariot)
 
-When the request needs data shared between phones or people (a feed, a chat, a leaderboard, "post it so my other phone sees it"), the app needs a server. Don't keep such data on the phone and call it shared.
+When the owner asks you to **create** an app that needs data shared between phones or people (a feed, a chat, a leaderboard, "post it so my other phone sees it"), the app needs a server. Don't keep such data on the phone and call it shared. (Start from `servers/example/worker.mjs`.)
 
-1. Copy `servers/example` to `servers/NAME/` (NAME as for the app). `server.py` is the backend: Python 3, standard library only, an `http.server` on `HOST`:`PORT` from the environment, `GET /health` answering 200, data kept as files under `DATA_DIR` (kept across redeploys; nothing else on its disk is). Change the routes and the stored fields to fit the app; keep it one file. Check it with `python3 -c "import ast; ast.parse(open('servers/NAME/server.py').read())"` (you cannot open sockets here).
-2. Call `deploy_backend` with `name`. It runs on the Mac: it puts the folder on the app's own Chariot agent and returns the public URL, `https://agent-….apps.chariots.sh`, once `/health` answers (a minute or two the first time). If it fails, say so in your reply; don't claim the data is shared.
-3. Give the phone client `caps: net` in `manifest.txt`. Keep the source reusable across owners. In Rust use `const BASE: &str = env!("VIOLET_APP_BASE_URL");`. In Python use `BASE = "@VIOLET_APP_BASE_URL@"`. Request network consent and handle denial on screen.
+1. Write `servers/NAME/worker.mjs` as an ES module exporting a default object with `async fetch(request, env)`. Persist records with `await env.records.call({op: "get", collection, id})` (read its `value`) and `await env.records.call({op: "put", collection, id, value, request_id: crypto.randomUUID()})`. Preserve the app key, collection, IDs and stored data format when revising it. The handler receives public requests and controls visitor access. Check the module with `node --check servers/NAME/worker.mjs`.
+2. Call `deploy_backend` with `name` while the provisioned phone is connected. `deploy_backend` saves the returned HTTPS URL and revision to `servers/NAME/deployment.json` (and `backend_url.txt` if the client folder exists). Keep the module for retry if the phone or gateway is unavailable. **On client-only edits to an existing app, do not call `deploy_backend` again**—`./build NAME` automatically reuses the saved URL.
+3. Give the phone client `caps: net` in `manifest.txt` and put the backend URL in the app: either embed the deployed HTTPS URL directly in the client source (and save it in `backend_url.txt`), or use `const BASE: &str = env!("VIOLET_APP_BASE_URL");` (Rust) / `BASE = "@VIOLET_APP_BASE_URL@"` (Python) with `backend_url.txt` / `servers/NAME/deployment.json` (never read `os.environ` at runtime on the phone). Request network consent and handle denial on screen.
 4. For a Rust client use `violet::http::get` or `violet::http::post` and inspect the returned status and body. For a Python client use `violet.https_request("GET", BASE + "/items.txt")` or supply method, URL, body bytes and content type for a POST. It returns (status, body bytes). Catch `OSError` for transport and TLS failures. Update the display when a request fails so the owner can retry.
-5. Run `VIOLET_APP_BASE_URL='<deployed HTTPS route>' ./build NAME` and install the resulting client. Report the backend URL and the phone installation outcome separately. If installing fails after deployment, retry the install using the same backend. Rose can publish the client and server sources together when the owner asks.
+5. Run `./build NAME` (it automatically injects the saved backend URL from `backend_url.txt` or `servers/NAME/deployment.json`) and install the resulting client. In your reply, state plainly whether the backend deployed and whether the app installed—never include raw URLs (they are shown in the companion app, not spoken aloud). If installing fails after deployment, retry the install without redeploying. Violet can publish the client, `backend_url.txt`, and server sources together when the owner asks.
 
 ## Python recipe
 
-1. Make `python/NAME/` with `main.py` and `app.txt` (the title). Start from `python/tally` (a working counter that keeps its count).
+1. Start with the `violet-app-brief` skill (`.agents/skills/violet-app-brief/SKILL.md`): what the app is for, how
+   the best apps of its kind show the same things, and how that becomes a Violet screen; the brief is `main.py`'s
+   docstring. Read `DESIGN.md`: every app follows its look (a white page, grey tiles, one black ink, one round black key) and
+   its rules for keeping data, empty states, undo and pressed tiles. Work through the `violet-app-design` skill
+   (`.agents/skills/violet-app-design/SKILL.md`): the screen first, the grid, every touch, the worst cases. The other
+   design skills in `.agents/skills` (README.md there: extract-taste, interface-design, break-ui, emil-design-eng and
+   more) are there to use too; they write for the web, so take their principles, and DESIGN.md wins. Then make `python/NAME/` with `main.py` and
+   `app.txt` (the title). Start from `python/tally` (a working counter that keeps its count, in that look) for its helpers and event loop, not its layout: the brief decides the layout.
 2. Write `main.py`: Python 3.12's standard library (without asyncio or subprocess) plus the `violet` module (`violet.py` in this folder; read it for the details). No other packages, no threads needed for drawing.
 3. Run `./build NAME`. It checks the script, runs it once on this Mac against a fake screen with taps across it, and prints one JSON line with `path`, or the error and traceback. Fix and rebuild.
 4. Call `install_app` with `name`, `title` and `path`. The first Python app also installs Python on the phone (once, about 5 MB), which takes longer.
@@ -96,7 +104,7 @@ from violet import BACKGROUND, PANEL, INK, MUTED, ACCENT, GREEN, RED, BLACK, WHI
 
 s = violet.Screen()                     # 720 x 1600
 s.fill(BACKGROUND)                      # whole screen; text blends against it
-s.header("Title")                       # "< Home" and the title; Home taps are handled for you
+# no s.header(): it draws the old "< Home" button; a swipe up from the bottom goes home (DESIGN.md)
 s.rect(x, y, w, h, color, radius=24)    # rounded when radius > 0
 s.circle(cx, cy, r, color)
 s.line(x0, y0, x1, y1, color, width=6)
@@ -123,12 +131,9 @@ violet.beep(880, 120)                   # a tone; violet.play(pcm) for 48 kHz st
 
 ## For both
 
-- Keep big touch targets (at least 120 px tall) and large text (36 px or more), with the header at the top.
+- Start every app with the `violet-app-brief` skill, then follow `DESIGN.md` and the `violet-app-design` skill for how the app looks and behaves (Rust apps too: its colours, tiles, the round key and
+  the rules for state). The `violet` module's own colour names (BACKGROUND, PANEL, ACCENT) are an older dark
+  look: use the values in `DESIGN.md` instead.
+- Keep big touch targets (at least 120 px tall) and large text (24 px or more), with the title at the top and the home bar at the foot (DESIGN.md).
 - Be quick: the whole request should take well under a minute. Write the app in one pass, keep it to one file, and don't run anything else (no tests, no `cargo` directly, no searching the web; `get_github_app` is the one way to fetch).
 - Choose sensible defaults instead of asking.
-
-### Shared Chariot trial
-
-When the companion supplies an app ID, server CPU and private release channel, use the assigned workspace and app ID for each edit. Start the backend by copying `servers/rust-example` to `servers/NAME`. Its Rust server receives a listening socket on fd 0 and uses `DATA_DIR` and `DATABASE_PATH`. The other apps in this account can read and write both. Keep schema changes compatible with the previous release.
-
-For a new or changed server, run `./build-server NAME ARCH`, then `./release BINARY --channel CHANNEL` with the binary path printed by the build. Use the acknowledged URL for `VIOLET_APP_BASE_URL=URL ./build NAME`. For client-only changes to an existing app, reuse the working route, build and install the client, and skip the server release. A failed release leaves the current route serving. If the client install fails after a successful release, keep the URL and retry the install. Choose Python for a new trial client unless the user requests Rust. Preserve an existing client’s language.

@@ -22,11 +22,14 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+from plain_path import plain
 BOARD = ROOT / "platform/sel4/board"
 MANIFEST = HERE / "delta.json"
 SHARED = HERE.parent / "delta.json"
@@ -241,7 +244,15 @@ def build(out, target="qemu", stock=None):
         prepare(src, base)
         enforce_tree(src, parent.BUILD / "downloads" / (parent.KERNEL[0] + ".tar.gz"),
                      handset_base(stock, base) if target == "moto" else None)
-        kernel = out / "kernel"
+        # seL4's CMake writes the linker script's path into a flags string
+        # unquoted: a build folder with a space in its path cannot link, so CMake
+        # gets the folders through links without one (tools/plain_path.py).
+        # (The venv's folder, not its python: a python run through a link of its own is not in the venv.)
+        src, kernel, py = plain(src), plain(out / "kernel"), plain(py.parents[1]) / "bin" / py.name
+        cache = kernel / "CMakeCache.txt"
+        if cache.exists() and f"CMAKE_CACHEFILE_DIR:INTERNAL={kernel}\n" not in cache.read_text():
+            shutil.rmtree(out / "kernel")   # configured through the other path: CMake refuses to reuse it
+        (out / "kernel").mkdir(exist_ok=True)
         subprocess.run([
             "cmake", "-GNinja", "-S", src, "-B", kernel, "-DCMAKE_TOOLCHAIN_FILE=" + str(src / "llvm.cmake"),
             "-DTRIPLE=aarch64-none-elf", "-DPYTHON3=" + str(py), "-DKernelPlatform=ellis",

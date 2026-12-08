@@ -3,8 +3,14 @@ import SwiftUI
 enum AgentSetupTool {
     private static let paths = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
 
+    static func withoutChariot(_ env: [String: String]) -> [String: String] {
+        env.filter { key, _ in
+            !key.hasPrefix("CHARIOT_") && !key.hasPrefix("VIOLET_CHARIOT") && !key.hasPrefix("VIOLET_TRIAL_")
+        }
+    }
+
     private static var environment: [String: String] {
-        var env = ProcessInfo.processInfo.environment
+        var env = withoutChariot(ProcessInfo.processInfo.environment)
         env["PATH"] = (paths + [env["PATH"] ?? ""]).joined(separator: ":")
         return env
     }
@@ -47,6 +53,8 @@ enum AgentSetupTool {
         #else
         let suffix = "amd64"
         #endif
+        let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/gh-" + suffix)
+        if FileManager.default.isExecutableFile(atPath: helper.path) { return helper.path }
         if let binary = Bundle.main.url(forResource: "gh-" + suffix, withExtension: nil),
            FileManager.default.isExecutableFile(atPath: binary.path) { return binary.path }
         return executable("gh")
@@ -100,10 +108,10 @@ struct AgentModalPanel<Content: View>: View {
         }
         .padding(24)
         .frame(width: width)
-        .foregroundStyle(AgentGraphite.ink)
-        .tint(AgentGraphite.accent)
-        .environment(\.colorScheme, .dark)
-        .presentationBackground(AgentGraphite.background)
+        .foregroundStyle(TileWall.ink)
+        .tint(TileWall.ink)
+        .environment(\.colorScheme, .light)
+        .presentationBackground(TileWall.tile)
     }
 }
 
@@ -131,10 +139,12 @@ struct AdvancedAgentOptions: View {
                 GitHubSetupButton()
             }
 
+            ChariotStatusRow(model: model)
+
             Divider()
 
             Text("Codex").fontWeight(.semibold)
-            Text(signedIn ? model.codexState : "Rose uses the local model by default. Sign in to use a ChatGPT model.")
+            Text(signedIn ? model.codexState : "Violet uses Local Inkling by default. Sign in to add Codex CLI for complex turns and app builds.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
             if !model.codexInstalled {
@@ -152,7 +162,7 @@ struct AdvancedAgentOptions: View {
 
             Divider()
 
-            Toggle("Phone apps may ask this model", isOn: $model.appModelEnabled)
+            Toggle("Apps on this phone may ask this model", isOn: $model.appModelEnabled)
             Text("Apps with the llm permission send questions and photos here, such as a meal to fill in. " + model.appModelState + ".")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -178,27 +188,17 @@ struct AdvancedAgentOptions: View {
     }
 }
 
-enum AgentGraphite {
-    static let background = Color(red: 0.096, green: 0.10, blue: 0.112)
-    static let panel = Color(red: 0.14, green: 0.145, blue: 0.161)
-    static let rule = Color.white.opacity(0.13)
-    static let gold = Color(red: 0.83, green: 0.67, blue: 0.34)
-    static let accent = Color(red: 0.58, green: 0.76, blue: 0.99)
-    static let flower = Color(red: 0.67, green: 0.55, blue: 0.96)
-    static let ink = Color(red: 0.92, green: 0.89, blue: 0.86)
-}
-
 struct VioletTitleMark: View {
     var body: some View {
         ZStack {
             ForEach(0..<5) { index in
-                Ellipse().fill(AgentGraphite.flower)
+                Ellipse().fill(TileWall.ink)
                     .frame(width: 6.5, height: 8)
                     .offset(y: -5)
                     .rotationEffect(.degrees(Double(index) * 72))
             }
             Circle()
-                .fill(AgentGraphite.background)
+                .fill(TileWall.ground)
                 .frame(width: 2.6, height: 2.6)
         }
         .frame(width: 21, height: 21)
@@ -212,78 +212,70 @@ struct AgentSetupView: View {
     let useIdea: (String) -> Void
 
     var body: some View {
-        VStack(spacing: 12) {
-            HStack(spacing: 18) {
-                VStack(alignment: .leading, spacing: 15) {
-                    Text("Make your first phone app")
-                        .font(.system(size: 33, weight: .bold))
-                        .tracking(-0.8)
+        TileWallRow(firstFraction: 0.61) {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("Make your first phone app")
+                    .font(.system(size: 37, weight: .medium))
+                    .tracking(-1.2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
+                if let phone = model.phone {
+                    Label(model.online ? "\(phone.displayName) connected" : "Paired with \(phone.displayName)",
+                          systemImage: model.online ? "checkmark.circle.fill" : "iphone")
+                        .font(.callout)
+                        .foregroundStyle(TileWall.muted)
+                }
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Try saying").font(.caption).foregroundStyle(TileWall.muted)
+                    Text("“\(sample.prompt)”")
+                        .font(.title3)
                         .fixedSize(horizontal: false, vertical: true)
-                        .accessibilityAddTraits(.isHeader)
-                    if let phone = model.phone {
-                        Label(model.online ? "\(phone.name) connected" : "Paired with \(phone.name)",
-                              systemImage: model.online ? "checkmark.circle.fill" : "iphone")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Button("Pair my phone") { model.scanning = true }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.large)
-                            .tint(AgentGraphite.accent)
-                            .disabled(!model.pairingKeysAvailable)
-                        if !model.pairingKeysAvailable {
-                            Text("Violet couldn’t access its pairing keys.")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
+                        .accessibilityLabel("Example prompt: \(sample.prompt)")
+                    if model.phone != nil && model.canCompose {
+                        Button("Use this idea") { useIdea(sample.prompt) }
+                            .buttonStyle(TileWallButton())
                     }
-                    VStack(alignment: .leading, spacing: 7) {
-                        Text("Try saying").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                        Text("“\(sample.prompt)”")
-                            .font(.title3)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .accessibilityLabel("Example prompt: \(sample.prompt)")
-                        if model.phone != nil && model.canCompose {
-                            Button("Use this idea") { useIdea(sample.prompt) }.buttonStyle(.borderless)
-                        }
-                    }
-                    .padding(.top, 8)
                 }
-                .frame(maxWidth: 445, alignment: .leading)
-
-                Image(systemName: "arrow.right")
-                    .font(.title3)
-                    .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
                 Spacer(minLength: 0)
-                examplePhone
-            }
-            .padding(.horizontal, 12)
-
-            HStack(spacing: 13) {
-                Button("Previous example", systemImage: "chevron.left") { move(-1) }
-                    .labelStyle(.iconOnly)
-                ForEach(FirstAppExample.allCases, id: \.self) { item in
-                    Button {
-                        sample = item
-                    } label: {
-                        Circle()
-                            .fill(sample == item ? AgentGraphite.accent : AgentGraphite.rule)
-                            .frame(width: 6, height: 6)
-                            .frame(width: 15, height: 22)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel(item.title)
-                    .accessibilityAddTraits(sample == item ? .isSelected : [])
+                HStack(alignment: .bottom) {
+                    sample.glyph.frame(width: 55, height: 55)
+                    Spacer(minLength: 0)
+                    examplePicker
                 }
-                Button("Next example", systemImage: "chevron.right") { move(1) }
-                    .labelStyle(.iconOnly)
             }
-            .buttonStyle(.borderless)
-            .foregroundStyle(AgentGraphite.ink)
+            .padding(21)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(TileWall.tile, in: TileWall.shape)
+
+            examplePhone
+                .padding(18)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(TileWall.tile, in: TileWall.shape)
         }
-        .padding(.vertical, 10)
-        .frame(maxWidth: 750)
-        .frame(maxWidth: .infinity)
+    }
+
+    private var examplePicker: some View {
+        HStack(spacing: 5) {
+            Button("Previous example", systemImage: "chevron.left") { move(-1) }
+                .labelStyle(.iconOnly)
+            ForEach(FirstAppExample.allCases, id: \.self) { item in
+                Button {
+                    sample = item
+                } label: {
+                    Circle()
+                        .fill(sample == item ? TileWall.signal : TileWall.muted.opacity(0.56))
+                        .frame(width: 7, height: 7)
+                        .frame(width: 19, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel(item.title)
+                .accessibilityAddTraits(sample == item ? .isSelected : [])
+            }
+            Button("Next example", systemImage: "chevron.right") { move(1) }
+                .labelStyle(.iconOnly)
+        }
+        .buttonStyle(.borderless)
+        .foregroundStyle(TileWall.ink)
     }
 
     private var examplePhone: some View {
@@ -293,11 +285,10 @@ struct AgentSetupView: View {
                 Spacer()
                 Image(systemName: "battery.100percent").font(.system(size: 8))
             }
-            .foregroundStyle(.secondary)
+            .foregroundStyle(TileWall.muted)
 
             Text(sample.title)
-                .font(.system(size: 16, weight: .bold))
-                .foregroundStyle(AgentGraphite.ink)
+                .font(.system(size: 17, weight: .medium))
                 .padding(.top, 8)
             switch sample {
             case .plants:
@@ -314,29 +305,27 @@ struct AgentSetupView: View {
                 phoneRow("Toothbrush", icon: "square")
             }
             Spacer(minLength: 0)
-            Capsule().fill(AgentGraphite.ink.opacity(0.6))
+            Capsule().fill(TileWall.muted)
                 .frame(width: 40, height: 3)
                 .frame(maxWidth: .infinity)
         }
         .padding(11)
-        .frame(width: 152, height: 251)
-        .background(Color(red: 0.083, green: 0.091, blue: 0.11), in: RoundedRectangle(cornerRadius: 20))
-        .overlay(RoundedRectangle(cornerRadius: 20).strokeBorder(.black, lineWidth: 3))
-        .padding(3)
-        .overlay(RoundedRectangle(cornerRadius: 23).strokeBorder(Color.white.opacity(0.4), lineWidth: 1))
+        .frame(width: 146, height: 236)
+        .background(TileWall.ground, in: RoundedRectangle(cornerRadius: 19))
+        .overlay(RoundedRectangle(cornerRadius: 19).strokeBorder(TileWall.ink, lineWidth: 2))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Example on a VioletOS phone: \(sample.title)")
     }
 
     private func phoneRow(_ title: String, icon: String) -> some View {
         HStack(spacing: 6) {
-            Image(systemName: icon).foregroundStyle(AgentGraphite.accent)
+            Image(systemName: icon).foregroundStyle(TileWall.muted)
             Text(title)
             Spacer(minLength: 0)
         }
         .font(.system(size: 10, weight: .medium))
         .padding(7)
-        .background(AgentGraphite.panel, in: RoundedRectangle(cornerRadius: 6))
+        .background(TileWall.tile, in: RoundedRectangle(cornerRadius: 6))
     }
 
     private func scoreTile(_ title: String, score: Int) -> some View {
@@ -345,10 +334,9 @@ struct AgentSetupView: View {
             Text(score.formatted()).font(.title3.bold()).monospacedDigit()
             Image(systemName: "plus").font(.system(size: 8))
         }
-        .foregroundStyle(AgentGraphite.ink)
         .padding(5)
         .frame(maxWidth: .infinity)
-        .background(AgentGraphite.accent.opacity(0.16), in: RoundedRectangle(cornerRadius: 6))
+        .background(TileWall.tile, in: RoundedRectangle(cornerRadius: 6))
     }
 
     private func move(_ offset: Int) {
@@ -360,6 +348,14 @@ struct AgentSetupView: View {
 
 private enum FirstAppExample: CaseIterable {
     case plants, score, packing
+
+    var glyph: TileWallGlyph {
+        switch self {
+        case .plants: .leaf
+        case .score: .score
+        case .packing: .checklist
+        }
+    }
 
     var title: String {
         switch self {
@@ -379,27 +375,59 @@ private enum FirstAppExample: CaseIterable {
 }
 
 struct GitHubSharingCard: View {
-    var pinned = false
+    var dismiss: (() -> Void)?
 
     var body: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text("Share your app").font(.callout.weight(.semibold))
-                Text("Publish your app’s code so others can find it and build on it.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+        AgentSetupCard(title: "Share your app",
+                       detail: "Publish your app’s code so others can find it and build on it.",
+                       glyph: .share,
+                       dismissLabel: "Dismiss GitHub suggestion",
+                       dismiss: dismiss) {
+            GitHubSetupButton(tileWall: true)
+        }
+    }
+}
+
+struct AgentSetupCard<Actions: View>: View {
+    let title: String
+    let detail: String
+    let glyph: TileWallGlyph
+    let dismissLabel: LocalizedStringKey
+    let dismiss: (() -> Void)?
+    @ViewBuilder let actions: Actions
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .top, spacing: 8) {
+                Text(title)
+                    .font(.title3.weight(.medium))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 0)
+                if let dismiss {
+                    Circle().fill(TileWall.signal)
+                        .frame(width: 8, height: 8)
+                        .padding(.top, 6)
+                        .accessibilityHidden(true)
+                    Button(dismissLabel, systemImage: "xmark", action: dismiss)
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.borderless)
+                }
             }
-            Spacer(minLength: 8)
-            GitHubSetupButton()
+            Text(detail)
+                .font(.callout)
+                .foregroundStyle(TileWall.muted)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            HStack(alignment: .bottom, spacing: 8) {
+                glyph.frame(width: 43, height: 43)
+                Spacer(minLength: 0)
+                actions
+            }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 9)
-        .background(AgentGraphite.panel, in: RoundedRectangle(cornerRadius: 11))
-        .overlay {
-            RoundedRectangle(cornerRadius: 11)
-                .strokeBorder(pinned ? AgentGraphite.gold : AgentGraphite.rule, lineWidth: pinned ? 1.5 : 1)
-                .allowsHitTesting(false)
-        }
+        .padding(14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(TileWall.tile, in: TileWall.shape)
     }
 }
 
@@ -407,18 +435,16 @@ struct GitHubSetupButton: View {
     @ObservedObject private var accounts = CompanionAccounts.shared
     @State private var showingSetup = false
     @State private var signInMessage: String?
+    var tileWall = false
 
     var body: some View {
-        Button {
-            showingSetup = true
-        } label: {
-            if accounts.github.username != nil {
-                Label("GitHub connected", systemImage: "checkmark.circle")
+        Group {
+            if tileWall {
+                setupButton.buttonStyle(TileWallButton())
             } else {
-                Text("Set up GitHub")
+                setupButton.buttonStyle(.bordered)
             }
         }
-        .buttonStyle(.bordered)
         .sheet(isPresented: $showingSetup) {
             AgentModalPanel(title: accounts.github.username == nil ? "Set up GitHub" : "Share with GitHub") {
                 VStack(alignment: .leading, spacing: 10) {
@@ -446,6 +472,18 @@ struct GitHubSetupButton: View {
         }
     }
 
+    private var setupButton: some View {
+        Button {
+            showingSetup = true
+        } label: {
+            if accounts.github.username != nil {
+                Label("GitHub connected", systemImage: "checkmark.circle")
+            } else {
+                Text("Set up GitHub")
+            }
+        }
+    }
+
     private func signInToGitHub() {
         Task {
             do {
@@ -462,29 +500,109 @@ struct AgentModelStatusView: View {
     @EnvironmentObject private var model: AgentModel
     @State private var details = false
 
+    private var summary: LocalModelsSummary { model.localModelsSummary }
+
+    private var isBusy: Bool {
+        model.downloadingVoiceModels || model.voiceStarting || model.importingInkling || model.locomoInstalling
+    }
+
+    private var statusDotColor: Color {
+        if model.inklingStartupError != nil && !model.downloadingVoiceModels {
+            return .red
+        }
+        if model.modelSetupMessage != nil || model.voiceStartupError != nil {
+            return TileWall.signal
+        }
+        if model.voiceReady || summary.runningCount > 0 {
+            return .green
+        }
+        if summary.loadedCount > 0 {
+            return LocalModelState.ready.dotColor
+        }
+        return TileWall.muted.opacity(0.55)
+    }
+
+    private var modelsTooltip: String {
+        var lines = [summary.shortLabel]
+        if let names = summary.runningNamesSummary {
+            lines.append(names)
+        }
+        return lines.joined(separator: "\n")
+    }
+
     var body: some View {
-        HStack(spacing: 8) {
-            if model.downloadingVoiceModels || model.voiceStarting {
-                ProgressView().controlSize(.mini)
-            }
-            Text(status)
-            if model.backendKind == .rose || !model.roseReady {
-                Button("Details") { details.toggle() }
-                    .buttonStyle(.borderless)
-                    .foregroundStyle(AgentGraphite.accent)
-                    .sheet(isPresented: $details) {
-                        AgentModalPanel(title: "Local models") {
-                            AgentModelDetailsView(model: model)
-                        }
-                    }
+        HStack(spacing: 7) {
+            if let error = model.inklingStartupError, !model.downloadingVoiceModels {
+                Label(error, systemImage: "exclamationmark.circle.fill")
+                    .foregroundStyle(.red)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                if model.voiceCanStart {
+                    Button("Retry startup", action: model.startVoiceModels)
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(TileWall.ink)
+                        .fixedSize()
+                }
+                Text("·")
+                    .foregroundStyle(TileWall.muted.opacity(0.55))
+                Text(summary.shortLabel)
+                    .monospacedDigit()
+                    .lineLimit(1)
+                    .fixedSize()
+                detailsButton
+            } else {
+                modelStatus
             }
         }
         .font(.caption)
         .foregroundStyle(.secondary)
+        .help(modelsTooltip)
+        .sheet(isPresented: $details) {
+            AgentModalPanel(title: "Local models", width: 560) {
+                AgentModelDetailsView(model: model)
+            }
+        }
+    }
+
+    @ViewBuilder private var modelStatus: some View {
+        if isBusy {
+            ProgressView().controlSize(.mini)
+        } else {
+            Circle()
+                .fill(statusDotColor)
+                .frame(width: 7, height: 7)
+                .accessibilityHidden(true)
+        }
+        Text(status)
+            .fixedSize()
+        Text("·")
+            .foregroundStyle(TileWall.muted.opacity(0.55))
+        HStack(spacing: 4) {
+            Text(summary.shortLabel)
+                .monospacedDigit()
+                .fixedSize()
+            if let names = summary.runningNamesSummary, summary.runningCount > 0 {
+                Text("(\(names))")
+                    .foregroundStyle(TileWall.muted.opacity(0.85))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+        }
+        .layoutPriority(-1)
+        detailsButton
+    }
+
+    private var detailsButton: some View {
+        Button("Details") { details = true }
+            .buttonStyle(.borderless)
+            .font(.caption.weight(.medium))
+            .foregroundStyle(TileWall.ink)
+            .fixedSize()
     }
 
     private var status: String {
-        if model.roseReady {
+        if model.importingInkling { return "Importing Inkling…" }
+        if model.voiceReady {
             return model.activity == "idle" || model.activity == "listening" ? "Violet is ready" : model.activity.capitalized
         }
         if model.downloadingVoiceModels { return "Downloading models…" }
@@ -496,13 +614,399 @@ struct AgentModelStatusView: View {
     }
 }
 
-private struct AgentModelDetailsView: View {
-    @ObservedObject var model: AgentModel
+private extension LocalModelState {
+    var dotColor: Color {
+        switch self {
+        case .running: return .green
+        case .ready: return Color(red: 0.25, green: 0.56, blue: 0.34)
+        case .starting, .downloading: return TileWall.signal
+        case .unavailable: return .red
+        case .paused, .off: return TileWall.muted.opacity(0.45)
+        }
+    }
+
+    var pillBackground: Color {
+        switch self {
+        case .running: return Color.green.opacity(0.14)
+        case .ready: return Color(red: 0.25, green: 0.56, blue: 0.34).opacity(0.12)
+        case .starting, .downloading: return TileWall.signal.opacity(0.13)
+        case .unavailable: return Color.red.opacity(0.11)
+        case .paused, .off: return TileWall.stone.opacity(0.55)
+        }
+    }
+
+    var pillForeground: Color {
+        switch self {
+        case .running: return Color(red: 0.11, green: 0.46, blue: 0.20)
+        case .ready: return Color(red: 0.20, green: 0.44, blue: 0.27)
+        case .starting, .downloading: return Color(red: 0.76, green: 0.24, blue: 0.04)
+        case .unavailable: return Color(red: 0.72, green: 0.14, blue: 0.14)
+        case .paused, .off: return TileWall.muted
+        }
+    }
+
+    var isBusy: Bool {
+        self == .starting || self == .downloading
+    }
+}
+
+private struct LocalModelStatusPill: View {
+    let state: LocalModelState
+    let isLoaded: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        HStack(spacing: 5) {
+            if state.isBusy {
+                ProgressView()
+                    .controlSize(.mini)
+                    .scaleEffect(0.75)
+                    .frame(width: 9, height: 9)
+            } else {
+                Circle()
+                    .fill(state.dotColor)
+                    .frame(width: 6.5, height: 6.5)
+            }
+            Text(state == .ready && isLoaded ? "Ready · Loaded" : state.label)
+                .font(.caption2.weight(.medium))
+        }
+        .foregroundStyle(state.pillForeground)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3)
+        .background(state.pillBackground, in: Capsule())
+        .fixedSize()
+    }
+}
+
+private struct LocalModelActionButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var enabled
+    var prominent: Bool = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        let fill = prominent && enabled ? TileWall.ink : TileWall.stone
+        configuration.label
+            .font(.caption.weight(.medium))
+            .padding(.horizontal, 9)
+            .padding(.vertical, 4)
+            .foregroundStyle(prominent && enabled ? TileWall.tile : TileWall.ink)
+            .background(fill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .opacity(enabled ? (configuration.isPressed ? 0.76 : 1) : 0.45)
+    }
+}
+
+private struct LocalModelRowView: View {
+    let entry: LocalModelEntry
+    let importingInkling: Bool
+    let downloadingVoiceModels: Bool
+    let locomoInstalling: Bool
+    let onAction: (LocalModelAction) -> Void
+
+    private var rowBusyLabel: String? {
+        if entry.state == .downloading { return "Downloading…" }
+        if importingInkling && (entry.id == "inkling-llm" || entry.id == "local-builder") {
+            return "Importing…"
+        }
+        if locomoInstalling && entry.id == "locomo-music" {
+            return "Installing…"
+        }
+        if downloadingVoiceModels && entry.action == .installVoiceModels {
+            return "Downloading…"
+        }
+        return nil
+    }
+
+    private func isProminent(_ action: LocalModelAction) -> Bool {
+        switch action {
+        case .installVoiceModels, .installLocomo, .importInkling, .startVoiceModels:
+            return true
+        case .retryInkling, .openInklingFolder:
+            return false
+        }
+    }
+
+    private func isDisabled(_ action: LocalModelAction) -> Bool {
+        switch action {
+        case .installVoiceModels, .startVoiceModels:
+            return downloadingVoiceModels
+        case .installLocomo:
+            return locomoInstalling
+        case .importInkling, .retryInkling:
+            return importingInkling
+        case .openInklingFolder:
+            return false
+        }
+    }
+
+    private var statusText: String {
+        if let busy = rowBusyLabel { return busy }
+        switch entry.state {
+        case .running: return "Running"
+        case .ready: return entry.isLoaded ? "Ready" : "Ready"
+        case .starting: return "Starting"
+        case .downloading: return "Downloading"
+        case .paused: return "Paused"
+        case .unavailable: return "Not installed"
+        case .off: return "Off"
+        }
+    }
+
+    private var dotColor: Color {
+        switch entry.state {
+        case .running: return .green
+        case .ready: return entry.isLoaded ? LocalModelState.ready.dotColor : TileWall.muted.opacity(0.45)
+        case .starting, .downloading: return .orange
+        case .paused, .unavailable, .off: return TileWall.muted.opacity(0.35)
+        }
+    }
+
+    private var tooltipText: String {
+        var parts = [entry.identifier, entry.backend]
+        if let task = entry.activeTask { parts.append(task) }
+        if let detail = entry.detail { parts.append(detail) }
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            if rowBusyLabel != nil || entry.state == .starting || entry.state == .downloading {
+                ProgressView()
+                    .controlSize(.mini)
+                    .scaleEffect(0.75)
+                    .frame(width: 8, height: 8)
+            } else {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 7, height: 7)
+            }
+
+            Text(entry.name)
+                .font(.callout)
+                .foregroundStyle(entry.state == .unavailable || entry.state == .off ? TileWall.muted : TileWall.ink)
+                .lineLimit(1)
+
+            Spacer(minLength: 8)
+
+            if let primary = entry.action, rowBusyLabel == nil {
+                Button(primary.label) { onAction(primary) }
+                    .buttonStyle(LocalModelActionButtonStyle(prominent: false))
+                    .disabled(isDisabled(primary))
+            } else {
+                Text(statusText)
+                    .font(.caption)
+                    .foregroundStyle(entry.state == .running ? .green : TileWall.muted)
+                    .monospacedDigit()
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .contentShape(Rectangle())
+        .help(tooltipText)
+    }
+}
+
+struct LocalModelsListView: View {
+    let entries: [LocalModelEntry]
+    let summary: LocalModelsSummary
+    let actionMessage: String?
+    let importingInkling: Bool
+    let downloadingVoiceModels: Bool
+    let locomoInstalling: Bool
+    let onAction: (LocalModelAction) -> Void
+    let onRefresh: () -> Void
+
+    @State private var expandedCategories: Set<LocalModelCategory> = []
+
+    private var groups: [LocalModelCategoryGroup] {
+        summary.groupedByPurpose
+    }
+
+    private var hasMissingVoiceStack: Bool {
+        entries.contains { $0.action == .installVoiceModels }
+    }
+
+    private var hasStartableVoiceStack: Bool {
+        entries.contains { $0.action == .startVoiceModels }
+    }
+
+    private func isExpanded(_ group: LocalModelCategoryGroup) -> Bool {
+        group.hasActivity || expandedCategories.contains(group.category)
+    }
+
+    private func toggleCategory(_ category: LocalModelCategory) {
+        if expandedCategories.contains(category) {
+            expandedCategories.remove(category)
+        } else {
+            expandedCategories.insert(category)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                if downloadingVoiceModels || importingInkling || locomoInstalling || summary.startingCount > 0 || summary.downloadingCount > 0 {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Circle()
+                        .fill(summary.runningCount > 0 ? Color.green : (summary.loadedCount > 0 ? LocalModelState.ready.dotColor : TileWall.muted.opacity(0.5)))
+                        .frame(width: 8, height: 8)
+                }
+                Text(summary.shortLabel)
+                    .font(.callout.weight(.medium))
+                    .monospacedDigit()
+                Spacer()
+                Button {
+                    onRefresh()
+                } label: {
+                    Label("Refresh", systemImage: "arrow.clockwise")
+                        .labelStyle(.iconOnly)
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(TileWall.muted)
+                .help("Refresh local model status")
+            }
+
+            if importingInkling || actionMessage != nil {
+                HStack(spacing: 8) {
+                    if importingInkling {
+                        ProgressView().controlSize(.mini)
+                    }
+                    Text(actionMessage ?? "Importing Inkling model files…")
+                        .font(.caption)
+                        .foregroundStyle(TileWall.ink)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(TileWall.stone.opacity(0.45), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            if entries.isEmpty {
+                Text("No local models detected yet.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 8)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        ForEach(groups) { group in
+                            categorySection(group)
+                        }
+                    }
+                    .padding(.trailing, 2)
+                }
+                .frame(maxHeight: 460)
+            }
+        }
+    }
+
+    private func categorySection(_ group: LocalModelCategoryGroup) -> some View {
+        let expanded = isExpanded(group)
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Button {
+                    if !group.hasActivity {
+                        toggleCategory(group.category)
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        if !group.hasActivity {
+                            Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(TileWall.muted)
+                                .frame(width: 10)
+                        }
+                        Text(group.category.title)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(group.hasActivity ? TileWall.ink : TileWall.muted)
+                        if !group.hasActivity {
+                            Text("· Unused")
+                                .font(.caption2)
+                                .foregroundStyle(TileWall.muted.opacity(0.75))
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 4)
+
+                if group.category == .localVoice && expanded && !downloadingVoiceModels {
+                    if hasMissingVoiceStack {
+                        Button("Install All") { onAction(.installVoiceModels) }
+                            .buttonStyle(LocalModelActionButtonStyle(prominent: false))
+                    } else if hasStartableVoiceStack {
+                        Button("Start") { onAction(.startVoiceModels) }
+                            .buttonStyle(LocalModelActionButtonStyle(prominent: false))
+                    }
+                }
+            }
+            .padding(.horizontal, 4)
+
+            if expanded {
+                VStack(spacing: 0) {
+                    ForEach(Array(group.entries.enumerated()), id: \.element.id) { index, entry in
+                        LocalModelRowView(
+                            entry: entry,
+                            importingInkling: importingInkling,
+                            downloadingVoiceModels: downloadingVoiceModels,
+                            locomoInstalling: locomoInstalling,
+                            onAction: onAction
+                        )
+                        if index < group.entries.count - 1 {
+                            Divider()
+                                .padding(.leading, 29)
+                        }
+                    }
+                }
+                .background(TileWall.ground.opacity(0.45), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        .strokeBorder(TileWall.stone.opacity(0.7), lineWidth: 0.5)
+                )
+            }
+        }
+    }
+}
+
+struct AgentModelDetailsView: View {
+    @ObservedObject var model: AgentModel
+
+    private var hasSetupBanner: Bool {
+        model.modelDownloadProgress != nil
+            || model.modelSetupMessage != nil
+            || model.inklingStartupError != nil
+            || model.voiceStartupError != nil
+            || model.voiceStarting
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if hasSetupBanner {
+                setupBanner
+                    .padding(11)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(TileWall.ground.opacity(0.6), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            }
+
+            LocalModelsListView(
+                entries: model.localModels,
+                summary: model.localModelsSummary,
+                actionMessage: model.modelActionMessage,
+                importingInkling: model.importingInkling,
+                downloadingVoiceModels: model.downloadingVoiceModels,
+                locomoInstalling: model.locomoInstalling,
+                onAction: model.performLocalModelAction,
+                onRefresh: { model.refreshLocalModels(forceProbe: true) }
+            )
+        }
+        .onAppear { model.refreshLocalModels(forceProbe: true) }
+    }
+
+    @ViewBuilder private var setupBanner: some View {
+        VStack(alignment: .leading, spacing: 7) {
             if let progress = model.modelDownloadProgress {
                 Text(progress.title)
+                    .font(.callout.weight(.medium))
                 if let bytes = progress.bytes, let total = progress.totalBytes, total > 0 {
                     ProgressView(value: Double(min(bytes, total)), total: Double(total))
                     Text("\(ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)) of \(ByteCountFormatter.string(fromByteCount: Int64(total), countStyle: .file))")
@@ -511,29 +1015,113 @@ private struct AgentModelDetailsView: View {
                 } else {
                     ProgressView().progressViewStyle(.linear)
                 }
-                Text("Step \(progress.step) of \(progress.stages)").font(.caption).foregroundStyle(.secondary)
+                Text("Step \(progress.step) of \(progress.stages)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
             } else if let message = model.modelSetupMessage {
-                Text(message).foregroundStyle(.secondary)
+                Text(message)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
                 Button("Retry download", action: model.downloadVoiceModels)
-            } else if let error = model.voiceStartupError {
-                Text(error).foregroundStyle(.secondary)
-                if model.voiceCanStart { Button("Retry startup", action: model.startVoiceModels) }
+                    .buttonStyle(LocalModelActionButtonStyle(prominent: true))
+            } else if let error = model.inklingStartupError ?? model.voiceStartupError {
+                Label(error, systemImage: "exclamationmark.circle.fill")
+                    .font(.callout)
+                    .foregroundStyle(.red)
+                if model.voiceCanStart {
+                    Button("Retry startup", action: model.startVoiceModels)
+                        .buttonStyle(LocalModelActionButtonStyle(prominent: true))
+                }
             } else if model.voiceStarting {
                 ProgressView().progressViewStyle(.linear)
-                Text(model.modelStartupDetail ?? "Starting models…").foregroundStyle(.secondary)
+                Text(model.modelStartupDetail ?? "Starting models…")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
             } else if model.voiceModelsDownloaded {
-                Text("Models downloaded")
-                ProgressView(value: 1.0)
-                    .accessibilityLabel("Download complete")
-                if !model.speechEnabled {
-                    Text("Local inference is paused.").foregroundStyle(.secondary)
-                } else if model.voiceCanStart {
-                    Button("Start models", action: model.startVoiceModels)
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Voice models downloaded")
+                            .font(.callout.weight(.medium))
+                        if !model.speechEnabled {
+                            Text("Local inference is paused.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer()
+                    if model.voiceCanStart {
+                        Button("Start models", action: model.startVoiceModels)
+                            .buttonStyle(LocalModelActionButtonStyle(prominent: true))
+                    }
                 }
             } else {
                 Text(model.modelSetupEnabled ? "Waiting for model setup." : "Model setup is paused.")
+                    .font(.callout)
                     .foregroundStyle(.secondary)
             }
         }
+    }
+}
+
+struct HostLocalModelsView: View {
+    @ObservedObject var host: HostModel
+
+    private var activeDownloadProgress: AgentModel.ModelDownloadProgress? {
+        host.tenants.values.compactMap(\.modelDownloadProgress).first
+    }
+
+    private var isDownloadingVoice: Bool {
+        host.hostDownloadingVoiceModels || host.tenants.values.contains(where: \.downloadingVoiceModels)
+    }
+
+    private var isInstallingLocomo: Bool {
+        host.hostLocomoInstalling || host.tenants.values.contains(where: \.locomoInstalling)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if let progress = activeDownloadProgress {
+                VStack(alignment: .leading, spacing: 7) {
+                    Text(progress.title)
+                        .font(.callout.weight(.medium))
+                    if let bytes = progress.bytes, let total = progress.totalBytes, total > 0 {
+                        ProgressView(value: Double(min(bytes, total)), total: Double(total))
+                        Text("\(ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)) of \(ByteCountFormatter.string(fromByteCount: Int64(total), countStyle: .file))")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ProgressView().progressViewStyle(.linear)
+                    }
+                    Text("Step \(progress.step) of \(progress.stages)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                .padding(11)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(TileWall.ground.opacity(0.6), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            } else if host.hostDownloadingVoiceModels || host.hostLocomoInstalling {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.mini)
+                    Text(host.hostDownloadingVoiceModels ? "Downloading local voice models…" : "Installing Locomo Music…")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(11)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(TileWall.ground.opacity(0.6), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            }
+
+            LocalModelsListView(
+                entries: host.localModels,
+                summary: host.localModelsSummary,
+                actionMessage: host.modelActionMessage,
+                importingInkling: host.importingInkling,
+                downloadingVoiceModels: isDownloadingVoice,
+                locomoInstalling: isInstallingLocomo,
+                onAction: host.performLocalModelAction,
+                onRefresh: host.refreshLocalModels
+            )
+        }
+        .onAppear { host.refreshLocalModels() }
     }
 }

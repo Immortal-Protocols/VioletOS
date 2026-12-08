@@ -208,7 +208,7 @@ pub fn sys_cap(line: &str) -> Option<Cap> {
     let mut w = line.split_whitespace();
     match (w.next()?, w.next()) {
         ("open" | "launch" | "install" | "uninstall" | "shield-agent" | "shield-link" | "shield-mode" | "shield-release" | "update", _) => Some(Cap::System),
-        ("wifi", Some("join" | "leave" | "forget")) | ("relay", Some(_)) => Some(Cap::WifiAdmin),
+        ("wifi", Some("join" | "leave" | "forget")) | ("relay", Some(_)) | ("cellular", Some("on" | "off" | "probe" | "apn" | "pin")) => Some(Cap::WifiAdmin),
         ("install-app", _) => Some(Cap::InstallApps),
         ("mic", _) => Some(Cap::Mic),
         ("location", _) => Some(Cap::Location),
@@ -266,7 +266,7 @@ pub fn path_rule(owner: &str, profile: &Profile, path: &str, write: bool) -> Res
         let name = rest.split('/').next().unwrap_or("");
         return if !name.starts_with('.') || image && profile.tmp.iter().any(|t| covers(t, name)) { Ok(()) } else { Err(ENOENT) };
     }
-    if path == "/data/.publish-code" {
+    if matches!(path, "/data/.publish-code" | "/data/.publish-key") {
         return if image && owner == "agent" && !write { Ok(()) } else { Err(ENOENT) };
     }
     if let Some(rest) = path.strip_prefix("/data/") {

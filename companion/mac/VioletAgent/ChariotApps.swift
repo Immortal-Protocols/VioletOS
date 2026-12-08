@@ -1,15 +1,96 @@
-// Full-stack apps: the builder writes a backend in the workspace's
-// servers/NAME/ and calls deploy_backend; this side puts it on the app's own
-// Chariot agent with tools/chariot_app.py (the Chariot CLI, signed in on this
-// Mac), since the builder's sandbox has no network. The phone app then talks
-// to the HTTPS URL it returns.
 import Foundation
 
+struct BackendDeployment: Codable, Equatable, Identifiable {
+    var id: String { name }
+    let name: String
+    let url: String
+    let revision: Int?
+    let source: String // "deployed" or "shared"
+}
+
 enum ChariotApps {
-    /// Deploy workspace/servers/NAME. Returns the tool result text for the builder.
-    static func deploy(_ name: String, repo: URL, workspace: URL, log: @escaping (String) -> Void) async -> (ok: Bool, text: String) {
+    private struct StoredDeployment: Codable {
+        let url: String
+        let revision: Int
+    }
+
+    static func deploymentFile(for name: String, workspace: URL) -> URL {
+        workspace.appendingPathComponent("servers/\(name)/deployment.json")
+    }
+
+    static func loadDeployment(for name: String, workspace: URL) -> BackendDeployment? {
+        let file = deploymentFile(for: name, workspace: workspace)
+        guard let data = try? Data(contentsOf: file),
+              let saved = try? JSONDecoder().decode(StoredDeployment.self, from: data),
+              saved.url.hasPrefix("https://") else { return nil }
+        return BackendDeployment(name: name, url: saved.url.trimmingCharacters(in: .whitespacesAndNewlines),
+                                 revision: saved.revision, source: "deployed")
+    }
+
+    static func saveDeployment(name: String, url: String, revision: Int, workspace: URL) {
+        let clean = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        let serverDir = workspace.appendingPathComponent("servers/\(name)")
+        let fm = FileManager.default
+        if fm.fileExists(atPath: serverDir.path) || (try? fm.createDirectory(at: serverDir, withIntermediateDirectories: true)) != nil {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            if let data = try? encoder.encode(StoredDeployment(url: clean, revision: revision)) {
+                try? data.write(to: deploymentFile(for: name, workspace: workspace), options: .atomic)
+            }
+        }
+        for folder in ["python", "apps"] {
+            let appDir = workspace.appendingPathComponent("\(folder)/\(name)")
+            if fm.fileExists(atPath: appDir.path) {
+                try? (clean + "\n").write(to: appDir.appendingPathComponent("backend_url.txt"),
+                                          atomically: true, encoding: .utf8)
+            }
+        }
+    }
+
+    static func backendURL(for name: String, workspace: URL) -> String? {
+        for folder in ["python", "apps"] {
+            let file = workspace.appendingPathComponent("\(folder)/\(name)/backend_url.txt")
+            if let raw = try? String(contentsOf: file, encoding: .utf8) {
+                let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if clean.hasPrefix("https://") { return clean }
+            }
+        }
+        return loadDeployment(for: name, workspace: workspace)?.url
+    }
+
+    static func allBackends(workspace: URL) -> [String: BackendDeployment] {
+        let fm = FileManager.default
+        var found: [String: BackendDeployment] = [:]
+        for folder in ["python", "apps"] {
+            let root = workspace.appendingPathComponent(folder)
+            guard let dirs = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) else { continue }
+            for dir in dirs {
+                let name = dir.lastPathComponent
+                let file = dir.appendingPathComponent("backend_url.txt")
+                if let raw = try? String(contentsOf: file, encoding: .utf8) {
+                    let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if clean.hasPrefix("https://") {
+                        found[name] = BackendDeployment(name: name, url: clean, revision: nil, source: "shared")
+                    }
+                }
+            }
+        }
+        let serversRoot = workspace.appendingPathComponent("servers")
+        if let dirs = try? fm.contentsOfDirectory(at: serversRoot, includingPropertiesForKeys: nil) {
+            for dir in dirs {
+                let name = dir.lastPathComponent
+                if let deployed = loadDeployment(for: name, workspace: workspace) {
+                    found[name] = deployed
+                }
+            }
+        }
+        return found
+    }
+
+    /// Deploy workspace/servers/NAME. Returns the tool result text and release metadata for the builder.
+    @MainActor static func deploy(_ name: String, workspace: URL, publisher: Publisher, revision: Int? = nil) async -> (ok: Bool, text: String, url: String?, revision: Int?) {
         guard name.range(of: #"^[a-zA-Z0-9_-]{1,80}$"#, options: .regularExpression) != nil else {
-            return (false, "Invalid backend app key.")
+            return (false, "Invalid backend app key.", nil, nil)
         }
         let dir = workspace.appendingPathComponent("servers/\(name)")
         let module = dir.appendingPathComponent("worker.mjs")
@@ -20,51 +101,12 @@ enum ChariotApps {
                     throw PublisherFailure("The module must be a file in this backend directory.")
                 }
                 let source = try String(contentsOf: module, encoding: .utf8)
-                let release = try await Publisher.shared.publish(key: name, source: source)
-                return (true, "Published backend revision \(release.revision) at " + release.url)
-            } catch { return (false, error.localizedDescription) }
+                let cached = loadDeployment(for: name, workspace: workspace)?.revision
+                let release = try await publisher.publish(key: name, source: source, revision: revision, cachedRevision: cached)
+                saveDeployment(name: name, url: release.url, revision: release.revision, workspace: workspace)
+                return (true, "Published backend revision \(release.revision) at " + release.url, release.url, release.revision)
+            } catch { return (false, error.localizedDescription, nil, nil) }
         }
-        guard FileManager.default.fileExists(atPath: dir.appendingPathComponent("server.py").path) else {
-            return (false, "Write servers/\(name)/server.py first (start from servers/example).")
-        }
-        guard let chariot = await CompanionAccounts.command("binary").path else {
-            return (false, "Could not prepare the managed Chariot CLI. Open Settings to check it.")
-        }
-        defer { Task { @MainActor in await CompanionAccounts.shared.refresh() } }
-        return await withCheckedContinuation { done in
-            DispatchQueue.global().async {
-                let p = Process()
-                p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-                p.arguments = [repo.appendingPathComponent("tools/chariot_app.py").path, "deploy", name, dir.path]
-                var env = ProcessInfo.processInfo.environment
-                env["VIOLET_CHARIOT"] = chariot
-                env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:" + (env["PATH"] ?? "")
-                p.environment = env
-                let out = Pipe(), err = Pipe()
-                p.standardOutput = out
-                p.standardError = err
-                // Progress lines go to the log as they come.
-                err.fileHandleForReading.readabilityHandler = { h in
-                    let d = h.availableData
-                    if !d.isEmpty, let s = String(data: d, encoding: .utf8) {
-                        for line in s.split(separator: "\n") { log("chariot \(name): \(line)") }
-                    }
-                }
-                do { try p.run() } catch {
-                    return done.resume(returning: (false, "Could not run the deploy: \(error.localizedDescription)"))
-                }
-                let data = out.fileHandleForReading.readDataToEndOfFile()
-                p.waitUntilExit()
-                err.fileHandleForReading.readabilityHandler = nil
-                let line = String(data: data, encoding: .utf8)?.split(separator: "\n").last.map(String.init) ?? ""
-                let json = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any]
-                if p.terminationStatus == 0, let url = json?["url"] as? String {
-                    let fresh = (json?["created"] as? Bool) == true ? " on a new Chariot agent" : ""
-                    done.resume(returning: (true, "Deployed servers/\(name)\(fresh). Its URL is \(url) (\(url)/health answers). Use this exact URL in the phone app."))
-                } else {
-                    done.resume(returning: (false, "The deploy failed: \(json?["error"] as? String ?? line)"))
-                }
-            }
-        }
+        return (false, "Write servers/\(name)/worker.mjs to publish with the connected phone.", nil, nil)
     }
 }

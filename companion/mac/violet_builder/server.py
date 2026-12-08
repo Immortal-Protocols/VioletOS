@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sys
 import threading
 from pathlib import Path
@@ -39,9 +40,17 @@ def main() -> int:
     ap.add_argument("--workspace", type=Path, required=True)
     ap.add_argument("--port", type=int, default=int(os.environ.get("VIOLET_NANO_PORT", "8080")))
     ap.add_argument("--model", default=os.environ.get("VIOLET_NANO_MODEL", "flint"))
-    ap.add_argument("--host-python", default=os.environ.get("VIOLET_HOST_PYTHON", "/opt/homebrew/bin/python3.12"))
+    default_python = os.environ.get("VIOLET_HOST_PYTHON") or next(
+        (p for p in ("/opt/homebrew/bin/python3.12", shutil.which("python3.12"), "/opt/homebrew/bin/python3", "/usr/local/bin/python3", sys.executable) if p and Path(p).exists()),
+        sys.executable,
+    )
+    ap.add_argument("--host-python", default=default_python)
     args = ap.parse_args()
 
+    # The companion can cancel a compiler and its child processes along with
+    # this worker before handing the host build slot to the next phone.
+    if os.getpgrp() != os.getpid():
+        os.setpgid(0, 0)
     emit(ev="ready", port=args.port, model=args.model)
 
     for raw in sys.stdin:

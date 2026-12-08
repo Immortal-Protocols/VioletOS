@@ -1,0 +1,646 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Taste · Claude desktop app (shipped bundle)</title>
+<style>
+  /* The canvas around the pieces, never the pieces themselves. */
+  :root { --canvas: #e9e9ec; --canvas-ink: #6e6e73; }
+  /* The taste's values, named by role. Light set first; the -dark set is the same roles at night. */
+  :root {
+    --taste-ground: #ffffff;
+    --taste-sidebar: #fafafa;
+    --taste-ink: rgba(0, 0, 0, .9);
+    --taste-ink-soft: rgba(0, 0, 0, .6);
+    --taste-ink-muted: rgba(0, 0, 0, .467);
+    --taste-line: rgba(0, 0, 0, .1);
+    --taste-hover: rgba(0, 0, 0, .05);
+    --taste-selected: rgba(0, 0, 0, .1);
+    --taste-ground-dark: #191919;
+    --taste-sidebar-dark: #1f1f1f;
+    --taste-popover-dark: #303030;
+    --taste-ink-dark: rgba(255, 255, 255, .93);
+    --taste-ink-soft-dark: rgba(255, 255, 255, .569);
+    --taste-ink-muted-dark: rgba(255, 255, 255, .4);
+    --taste-line-dark: rgba(255, 255, 255, .1);
+    --taste-hover-dark: rgba(255, 255, 255, .075);
+    --taste-selected-dark: rgba(255, 255, 255, .15);
+    --taste-accent: #257de0;
+    --taste-clay: #d97757;
+    --taste-warning: #fbb315;
+    --taste-dot-idle: #a4a4a4;
+    --taste-sans: system-ui, -apple-system, "Helvetica Neue", sans-serif;
+    --taste-serif: ui-serif, "New York", Georgia, serif;
+    --taste-radius: 8px;
+    --taste-radius-composer: 14px;
+    --taste-ease: cubic-bezier(.32, .72, 0, 1);
+    --taste-ease-out: cubic-bezier(.165, .84, .44, 1);
+  }
+</style>
+<script src="canvas.js"></script>
+</head>
+<body>
+<!--
+TASTE · CLAUDE DESKTOP APP (shipped bundle)
+Source:   /Applications/Claude.app, read statically: app.asar (.vite/renderer/main_window) and ion-dist.asar
+          (assets/v1/shared-styles-CNVwaWaA.css, c6a992d55-x6jr7I9j.css, shared-45/-35/-27/-47 chunks) · 8 Dec 2026
+Feels:    a quiet desktop utility; white and near-white greys, ink at alpha, one hairline, colour only for status
+Rules:    - Sidebar flush to the window edge: 288 wide, #fafafa / #1f1f1f, one 1px line at 10% ink on its right, no radius
+          - Rows 32 tall, radius 8, 14px text, 20px icon in a 28 slot; hover ink 5% / 7.5%, selected 10% / 15%, never accent
+          - Ink is black or white at alpha: 90 / 60 / 47% light, 93 / 57 / 40% dark; group labels 12px at 60%
+          - Status: running = 6px grey dot blinking .3 to 1 in 1.2s; awaiting #fbb315; unread #257de0; working = clay #d97757
+          - Composer: radius 14, 8px pad, 1px ring at 8% plus 0 4px 20px at 3.5%; + bottom left; model, voice, send bottom right
+          - Motion 120 / 200 / 300ms on cubic-bezier(.32,.72,0,1); voice control is a spring 600/30; press scales to .97
+Swaps:    Anthropic Sans → system-ui (SF Pro; the app ships a system-font switch); Anthropic Serif → ui-serif / Georgia
+Avoid:    a floating or tinted sidebar, shadows on the sidebar, accent-filled selection, weights above 580, borders on rows
+Notes:    no image source: every value is read from the shipped CSS and JS, nothing by eye. Pieces are at 1:1.
+-->
+
+<!-- ============ Palette ============ -->
+<template id="palette" data-name="Palette · light and dark, ink at alpha, status only in colour" data-w="680">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font: 13px/18px var(--taste-sans); }
+    .wrap { padding: 28px; }
+    h3 { margin: 0 0 10px; font: 500 12px/16px var(--taste-sans); color: var(--taste-ink-soft); }
+    .strip { display: flex; height: 72px; border-radius: 8px; overflow: hidden; box-shadow: 0 0 0 1px var(--taste-line); margin-bottom: 18px; }
+    .keys { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px 16px; margin-bottom: 26px; }
+    .keys i { display: block; width: 14px; height: 14px; border-radius: 4px; margin-bottom: 6px; box-shadow: 0 0 0 1px var(--taste-line); }
+    .role { color: var(--taste-ink-soft); font-size: 12px; }
+    .keys:last-child { margin-bottom: 0; }
+  </style>
+  <div class="wrap">
+    <h3>Light</h3>
+    <div class="strip">
+      <div style="flex:58;background:#fff"></div><div style="flex:24;background:#fafafa"></div>
+      <div style="flex:6;background:rgba(0,0,0,.9)"></div><div style="flex:4;background:rgba(0,0,0,.6)"></div>
+      <div style="flex:3;background:rgba(0,0,0,.1)"></div><div style="flex:2;background:#a4a4a4"></div>
+      <div style="flex:1;background:#257de0"></div><div style="flex:1;background:#fbb315"></div><div style="flex:1;background:#d97757"></div><div style="flex:1;background:#ba5b3c"></div>
+    </div>
+    <div class="keys">
+      <div><i style="background:#fff"></i>#ffffff<div class="role">page, composer card</div></div>
+      <div><i style="background:#fafafa"></i>#fafafa<div class="role">sidebar ground</div></div>
+      <div><i style="background:rgba(0,0,0,.9)"></i>black 90%<div class="role">ink · titles, rows</div></div>
+      <div><i style="background:rgba(0,0,0,.6)"></i>black 60%<div class="role">ink · labels, icons</div></div>
+      <div><i style="background:rgba(0,0,0,.467)"></i>black 47%<div class="role">ink · muted, meta</div></div>
+      <div><i style="background:rgba(0,0,0,.1)"></i>black 10%<div class="role">hairline, selected row</div></div>
+      <div><i style="background:rgba(0,0,0,.05)"></i>black 5%<div class="role">row hover</div></div>
+      <div><i style="background:#a4a4a4"></i>#a4a4a4<div class="role">running dot</div></div>
+      <div><i style="background:#257de0"></i>#257de0<div class="role">unread, focus ring</div></div>
+      <div><i style="background:#fbb315"></i>#fbb315<div class="role">awaiting input</div></div>
+      <div><i style="background:#d97757"></i>#d97757 / #ba5b3c<div class="role">working mark; send fill</div></div>
+    </div>
+    <h3>Dark</h3>
+    <div class="strip">
+      <div style="flex:58;background:#191919"></div><div style="flex:24;background:#1f1f1f"></div>
+      <div style="flex:6;background:#303030"></div><div style="flex:4;background:rgba(255,255,255,.93)"></div>
+      <div style="flex:3;background:rgba(255,255,255,.569)"></div><div style="flex:2;background:rgba(255,255,255,.15)"></div>
+      <div style="flex:1;background:#6aabf1"></div><div style="flex:1;background:#fbb315"></div><div style="flex:1;background:#d97757"></div>
+    </div>
+    <div class="keys">
+      <div><i style="background:#191919"></i>#191919<div class="role">page</div></div>
+      <div><i style="background:#1f1f1f"></i>#1f1f1f<div class="role">sidebar ground</div></div>
+      <div><i style="background:#303030"></i>#303030<div class="role">popover, composer</div></div>
+      <div><i style="background:rgba(255,255,255,.93)"></i>white 93%<div class="role">ink · titles, rows</div></div>
+      <div><i style="background:rgba(255,255,255,.569)"></i>white 57%<div class="role">ink · labels</div></div>
+      <div><i style="background:rgba(255,255,255,.4)"></i>white 40%<div class="role">ink · muted</div></div>
+      <div><i style="background:rgba(255,255,255,.15)"></i>white 15% / 7.5%<div class="role">selected / hover</div></div>
+      <div><i style="background:#6aabf1"></i>#6aabf1<div class="role">accent text on dark</div></div>
+    </div>
+  </div>
+</template>
+
+<!-- ============ Fonts ============ -->
+<template id="fonts" data-name="Fonts · system sans for the frame, serif for the greeting" data-w="600">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font-family: var(--taste-sans); }
+    .card { padding: 28px; display: grid; grid-template-columns: auto 1fr; gap: 6px 28px; align-items: end; }
+    .aa { font-size: 112px; line-height: .8; letter-spacing: -0.03em; font-weight: 500; }
+    .serif .aa { font-family: var(--taste-serif); font-weight: 400; }
+    .set { font-size: 14px; line-height: 20px; color: var(--taste-ink-soft); word-break: break-all; }
+    .serif .set { font-family: var(--taste-serif); font-size: 15px; }
+    .weights { grid-column: 1 / -1; margin-top: 20px; border-top: 1px solid var(--taste-line); }
+    .weights div { display: flex; justify-content: space-between; align-items: baseline; padding: 9px 0; border-bottom: 1px solid var(--taste-line); font-size: 20px; }
+    .weights span { font: 400 12px var(--taste-sans); color: var(--taste-ink-soft); }
+    .name { grid-column: 1 / -1; margin-top: 12px; font-size: 12px; color: var(--taste-ink-soft); }
+    .serif { border-top: 8px solid #fafafa; }
+  </style>
+  <div class="card">
+    <div class="aa">Aa</div>
+    <div class="set">ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 0123456789</div>
+    <div class="weights">
+      <div style="font-weight:400">Reindex the photo library <span>400 · body, rows</span></div>
+      <div style="font-weight:435">Reindex the photo library <span>435 · controls</span></div>
+      <div style="font-weight:520">Reindex the photo library <span>520 · headers</span></div>
+      <div style="font-weight:580">Reindex the photo library <span>580 · semibold, rare</span></div>
+    </div>
+    <div class="name">Anthropic Sans (licensed) → system-ui / SF Pro, which the app also offers as its system-font mode</div>
+  </div>
+  <div class="card serif">
+    <div class="aa">Aa</div>
+    <div class="set">ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz 0123456789</div>
+    <div class="name">Anthropic Serif (licensed) → ui-serif / New York / Georgia · 400 only, greeting and wordmark</div>
+  </div>
+</template>
+
+<!-- ============ Type scale ============ -->
+<template id="type-scale" data-name="Type scale · display 28/36 to caption 12/17" data-w="720">
+  <style>
+    :host { display: block; background: var(--taste-ground); color: var(--taste-ink); font-family: var(--taste-sans); }
+    .row { display: grid; grid-template-columns: 1fr 230px; align-items: baseline; gap: 24px; padding: 12px 28px; border-top: 1px solid var(--taste-line); }
+    .row:first-child { border-top: 0; padding-top: 26px; }
+    .row:last-child { padding-bottom: 26px; }
+    .label { font-size: 12px; line-height: 16px; color: var(--taste-ink-soft); font-variant-numeric: tabular-nums; }
+  </style>
+  <div class="row"><span style="font: 400 28px/36px var(--taste-serif)">Morning. What should we tidy?</span><span class="label">greeting · serif 400 · 28/36</span></div>
+  <div class="row"><span style="font: 500 24px/32px var(--taste-sans)">Weekly backups</span><span class="label">page title · 500 · 24/32</span></div>
+  <div class="row"><span style="font: 500 22px/28px var(--taste-sans)">Three folders changed</span><span class="label">title · 500 · 22/28</span></div>
+  <div class="row"><span style="font: 400 15px/21px var(--taste-sans)">I moved the receipts into one folder and kept the originals.</span><span class="label">prose · 400 · 15/21</span></div>
+  <div class="row"><span style="font: 400 14px/20px var(--taste-sans)">Rename screenshots by date</span><span class="label">body, sidebar row · 400 · 14/20</span></div>
+  <div class="row"><span style="font: 400 13px/17px var(--taste-sans); color: var(--taste-ink-soft)">Downloads · 4 min ago</span><span class="label">footnote, row meta · 400 · 13/17</span></div>
+  <div class="row"><span style="font: 400 12px/17px var(--taste-sans); color: var(--taste-ink-soft)">Today</span><span class="label">group label · 400 · 12/17 · ink 60%</span></div>
+</template>
+
+<!-- ============ Signature ============ -->
+<template id="signature" data-name="Signature · flush sidebar with live sessions beside the composer" data-w="960" data-h="580">
+  <style>
+    :host { display: block; height: 100%; background: var(--taste-ground); color: var(--taste-ink); font: 400 14px/20px var(--taste-sans); }
+    .win { position: relative; height: 100%; overflow: hidden; }
+    .side { position: absolute; inset: 0 auto 0 0; width: 288px; background: var(--taste-sidebar); border-inline-end: 1px solid var(--taste-line); display: flex; flex-direction: column; padding: 0 8px; box-sizing: border-box; }
+    .lights { display: flex; gap: 8px; height: 48px; align-items: center; padding-inline-start: 12px; }
+    .lights i { width: 12px; height: 12px; border-radius: 50%; box-shadow: inset 0 0 0 .5px rgba(0,0,0,.12); }
+    .row { display: flex; align-items: center; gap: 4px; height: 32px; padding: 0 2px; border-radius: 8px; margin-bottom: 2px; color: var(--taste-ink); cursor: default;
+           transition: background-color 120ms var(--taste-ease); }
+    .row:hover { background: var(--taste-hover); }
+    .row[aria-current] { background: var(--taste-selected); }
+    .row:focus-visible { outline: none; box-shadow: inset 0 0 0 1px var(--taste-accent); }
+    .slot { width: 28px; height: 28px; display: grid; place-items: center; color: var(--taste-ink-soft); flex: none; }
+    .slot svg { width: 20px; height: 20px; }
+    .label { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; -webkit-mask-image: linear-gradient(90deg,#000 calc(100% - 12px),transparent); mask-image: linear-gradient(90deg,#000 calc(100% - 12px),transparent); }
+    .trail { width: 24px; display: grid; place-items: center; flex: none; margin-inline-end: 4px; }
+    .group { height: 32px; display: flex; align-items: center; padding-inline-start: 8px; margin-top: 14px; font-size: 12px; color: var(--taste-ink-soft); }
+    .dot { width: 6px; height: 6px; border-radius: 50%; display: block; }
+    .run { background: var(--taste-dot-idle); animation: blink 1.2s ease-in-out infinite; }
+    .await { background: var(--taste-warning); }
+    .unread { background: var(--taste-accent); }
+    @keyframes blink { 0%, 100% { opacity: .3 } 50% { opacity: 1 } }
+    .foot { margin-top: auto; padding: 8px 0; }
+    .avatar { width: 24px; height: 24px; border-radius: 50%; background: #e8ddd4; color: #6b4a36; font: 500 11px/24px var(--taste-sans); text-align: center; }
+    .main { position: absolute; inset: 0 0 0 288px; display: flex; flex-direction: column; }
+    .head { height: 48px; display: flex; align-items: center; padding: 0 16px; gap: 8px; font-weight: 500; }
+    .head span { font-weight: 400; color: var(--taste-ink-muted); font-size: 13px; }
+    .body { flex: 1; padding: 8px 32px 0; max-width: 600px; margin: 0 auto; width: 100%; box-sizing: border-box; }
+    .you { margin-inline-start: auto; width: fit-content; max-width: 78%; background: rgba(0,0,0,.05); border-radius: 14px; padding: 8px 12px; font-size: 15px; line-height: 21px; }
+    .reply { margin-top: 18px; font-size: 15px; line-height: 21px; }
+    .reply p { margin: 0 0 10px; }
+    .step { display: flex; align-items: center; gap: 8px; color: var(--taste-ink-soft); font-size: 13px; line-height: 17px; margin-top: 6px; }
+    .dots { display: inline-flex; gap: 3px; }
+    .dots i { width: 3px; height: 3px; border-radius: 50%; background: var(--taste-ink-soft); animation: pulse 1.8s linear infinite; }
+    .dots i:nth-child(2) { animation-delay: .2s } .dots i:nth-child(3) { animation-delay: .4s }
+    @keyframes pulse { 0%, 5% { opacity: .3 } 15%, 25% { opacity: 1 } 65%, 100% { opacity: .3 } }
+    .dock { padding: 0 32px 20px; max-width: 664px; margin: 0 auto; width: 100%; box-sizing: border-box; }
+    .composer { background: #fff; border-radius: var(--taste-radius-composer); padding: 8px; box-shadow: inset 0 0 0 1px rgba(0,0,0,.08), 0 4px 20px rgba(0,0,0,.035); }
+    .composer .text { min-height: 32px; padding: 6px 4px 0; font-size: 15px; line-height: 21px; color: var(--taste-ink-muted); }
+    .actions { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+    .btn { height: 32px; min-width: 32px; display: inline-grid; place-items: center; border-radius: 8px; border: 0; background: none; color: var(--taste-ink-soft); padding: 0; cursor: default; font: 435 13px var(--taste-sans); transition: background-color 120ms var(--taste-ease), transform 120ms var(--taste-ease); }
+    .btn:hover { background: var(--taste-hover); }
+    .btn:active { transform: scale(.97); }
+    .btn:focus-visible { outline: 2px solid var(--taste-accent); outline-offset: 1px; }
+    .btn svg { width: 20px; height: 20px; }
+    .model { padding: 0 8px; display: inline-flex; gap: 4px; color: var(--taste-ink); margin-inline-start: auto; }
+    .model svg { width: 14px; height: 14px; color: var(--taste-ink-muted); }
+    .stop { background: none; color: var(--taste-ink); }
+    @media (prefers-reduced-motion: reduce) { .run, .dots i { animation: none; opacity: 1; } }
+  </style>
+  <div class="win">
+    <nav class="side" aria-label="Sessions">
+      <div class="lights"><i style="background:#ff5f57"></i><i style="background:#febc2e"></i><i style="background:#28c840"></i></div>
+      <div class="row" tabindex="0"><span class="slot"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M10 4.5v11M4.5 10h11"/></svg></span><span class="label">New session</span></div>
+      <div class="row" tabindex="0"><span class="slot"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="9" cy="9" r="4.75"/><path d="M12.5 12.5l3.5 3.5" stroke-linecap="round"/></svg></span><span class="label">Search</span></div>
+      <div class="row" tabindex="0"><span class="slot"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4"><circle cx="10" cy="10" r="6.25"/><path d="M10 6.5V10l2.5 1.5" stroke-linecap="round"/></svg></span><span class="label">Scheduled</span></div>
+      <div class="group">Pinned</div>
+      <div class="row" tabindex="0"><span class="slot"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M3.5 6.5a1.5 1.5 0 0 1 1.5-1.5h3l1.5 1.75H15a1.5 1.5 0 0 1 1.5 1.5v6.25A1.5 1.5 0 0 1 15 16H5a1.5 1.5 0 0 1-1.5-1.5z"/></svg></span><span class="label">Household paperwork</span></div>
+      <div class="group">Today</div>
+      <div class="row" aria-current="page" tabindex="0"><span class="slot"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M4 5.5h12M4 10h12M4 14.5h7" stroke-linecap="round"/></svg></span><span class="label">Sort receipts into tax folders</span><span class="trail"><i class="dot run"></i></span></div>
+      <div class="row" tabindex="0"><span class="slot"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M4 5.5h12M4 10h12M4 14.5h7" stroke-linecap="round"/></svg></span><span class="label">Rename screenshots by date</span><span class="trail"><i class="dot await"></i></span></div>
+      <div class="row" tabindex="0"><span class="slot"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M4 5.5h12M4 10h12M4 14.5h7" stroke-linecap="round"/></svg></span><span class="label">Compare two lease drafts</span><span class="trail"><i class="dot unread"></i></span></div>
+      <div class="row" tabindex="0"><span class="slot"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M4 5.5h12M4 10h12M4 14.5h7" stroke-linecap="round"/></svg></span><span class="label">Clean up the Desktop folder</span><span class="trail"></span></div>
+      <div class="group">Yesterday</div>
+      <div class="row" tabindex="0"><span class="slot"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4"><path d="M4 5.5h12M4 10h12M4 14.5h7" stroke-linecap="round"/></svg></span><span class="label">Plan the garden watering rota</span><span class="trail"></span></div>
+      <div class="foot"><div class="row" tabindex="0"><span class="slot"><span class="avatar">MV</span></span><span class="label">Mara Vos</span></div></div>
+    </nav>
+    <main class="main">
+      <div class="head">Sort receipts into tax folders <span>· Documents</span></div>
+      <div class="body">
+        <div class="you">Put this year’s receipts into folders by month, and keep anything I already filed.</div>
+        <div class="reply">
+          <p>I found 214 receipts across Downloads and Desktop. 38 were already filed, so I’m leaving them where they are.</p>
+          <div class="step"><span class="dots"><i></i><i></i><i></i></span>Moving March into Taxes/2026/03</div>
+        </div>
+      </div>
+      <div class="dock">
+        <div class="composer">
+          <div class="text">Reply…</div>
+          <div class="actions">
+            <button class="btn" type="button" aria-label="Add files"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M10 4.5v11M4.5 10h11"/></svg></button>
+            <button class="btn model" type="button">Opus <svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"><path d="M4 5.5l3 3 3-3"/></svg></button>
+            <button class="btn" type="button" aria-label="Voice"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M3.6 9.6v.8M6.8 7.6v4.8M10 3.6v12.8M13.2 7.6v4.8M16.4 9.6v.8"/></svg></button>
+            <button class="btn stop" type="button" aria-label="Stop"><svg viewBox="0 0 20 20"><rect x="6" y="6" width="8" height="8" rx="1.5" fill="currentColor"/></svg></button>
+          </div>
+        </div>
+      </div>
+    </main>
+  </div>
+</template>
+
+<!-- ============ Sidebar row states ============ -->
+<template id="row-states" data-name="List row · rest, hover, selected, menu open, light and dark" data-w="640">
+  <style>
+    :host { display: grid; grid-template-columns: 1fr 1fr; background: var(--taste-sidebar); font: 400 14px/20px var(--taste-sans); }
+    @media (prefers-reduced-motion: reduce) { .row { transition: none; } }
+    .col { padding: 22px 16px; }
+    .light { background: var(--taste-sidebar); color: var(--taste-ink); --h: var(--taste-hover); --s: var(--taste-selected); --soft: var(--taste-ink-soft); }
+    .dark { background: var(--taste-sidebar-dark); color: var(--taste-ink-dark); --h: var(--taste-hover-dark); --s: var(--taste-selected-dark); --soft: var(--taste-ink-soft-dark); border-inline-start: 1px solid var(--taste-line-dark); }
+    .cap { font-size: 12px; color: var(--soft); margin: 0 0 4px 8px; height: 20px; }
+    .row { display: flex; align-items: center; gap: 4px; height: 32px; padding: 0 2px; border-radius: 8px; margin-bottom: 10px; transition: background-color 120ms var(--taste-ease); cursor: default; }
+    .row:hover, .row.h { background: var(--h); }
+    .row.s { background: var(--s); }
+    .row.s:hover { background-image: linear-gradient(var(--h), var(--h)); }
+    .row:focus-visible { outline: none; box-shadow: inset 0 0 0 1px var(--taste-accent); background: var(--h); }
+    .slot { width: 28px; height: 28px; display: grid; place-items: center; color: var(--soft); }
+    .row.h .slot, .row.s .slot, .row:hover .slot { color: inherit; }
+    .slot svg { width: 20px; height: 20px; }
+    .label { flex: 1; white-space: nowrap; overflow: hidden; }
+    .more { width: 24px; height: 24px; display: grid; place-items: center; color: var(--soft); opacity: 0; margin-inline-end: 4px; }
+    .row.m .more, .row:hover .more { opacity: 1; }
+    .row.m { background: var(--h); }
+  </style>
+  <div class="col light">
+    <div class="cap">rest</div>
+    <div class="row" tabindex="0"><span class="slot"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M4 5.5h12M4 10h12M4 14.5h7"/></svg></span><span class="label">Back up the photo library</span><span class="more">···</span></div>
+    <div class="cap">hover · ink 5%</div>
+    <div class="row h" tabindex="0"><span class="slot"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M4 5.5h12M4 10h12M4 14.5h7"/></svg></span><span class="label">Back up the photo library</span><span class="more">···</span></div>
+    <div class="cap">selected · ink 10%</div>
+    <div class="row s" tabindex="0"><span class="slot"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M4 5.5h12M4 10h12M4 14.5h7"/></svg></span><span class="label">Back up the photo library</span><span class="more">···</span></div>
+    <div class="cap">menu open · hover fill held</div>
+    <div class="row m" tabindex="0"><span class="slot"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M4 5.5h12M4 10h12M4 14.5h7"/></svg></span><span class="label">Back up the photo library</span><span class="more">···</span></div>
+  </div>
+  <div class="col dark">
+    <div class="cap">rest</div>
+    <div class="row" tabindex="0"><span class="slot"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M4 5.5h12M4 10h12M4 14.5h7"/></svg></span><span class="label">Back up the photo library</span><span class="more">···</span></div>
+    <div class="cap">hover · white 7.5%</div>
+    <div class="row h" tabindex="0"><span class="slot"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M4 5.5h12M4 10h12M4 14.5h7"/></svg></span><span class="label">Back up the photo library</span><span class="more">···</span></div>
+    <div class="cap">selected · white 15%</div>
+    <div class="row s" tabindex="0"><span class="slot"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M4 5.5h12M4 10h12M4 14.5h7"/></svg></span><span class="label">Back up the photo library</span><span class="more">···</span></div>
+    <div class="cap">menu open · hover fill held</div>
+    <div class="row m" tabindex="0"><span class="slot"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M4 5.5h12M4 10h12M4 14.5h7"/></svg></span><span class="label">Back up the photo library</span><span class="more">···</span></div>
+  </div>
+</template>
+
+<!-- ============ Status marks ============ -->
+<template id="status-marks" data-name="Status · running, awaiting, unread, idle, working, on the dark sidebar" data-w="560">
+  <style>
+    :host { display: block; background: var(--taste-sidebar-dark); color: var(--taste-ink-dark); font: 400 14px/20px var(--taste-sans); }
+    .wrap { padding: 22px 16px; }
+    .row { display: flex; align-items: center; height: 32px; padding: 0 10px; border-radius: 8px; margin-bottom: 2px; }
+    .row:hover { background: var(--taste-hover-dark); }
+    .row:focus-visible { outline: none; box-shadow: inset 0 0 0 1px #6aabf1; }
+    .label { flex: 1; }
+    .meta { color: var(--taste-ink-soft-dark); font-size: 13px; margin-inline-end: 12px; }
+    .mark { width: 24px; display: grid; place-items: center; }
+    .dot { width: 6px; height: 6px; border-radius: 50%; display: block; }
+    .run { background: #878787; animation: blink 1.2s ease-in-out infinite; }
+    .await { background: var(--taste-warning); }
+    .unread { background: var(--taste-accent); }
+    .idle { box-sizing: border-box; border: 1px solid rgba(255,255,255,.2); }
+    .clay { background: var(--taste-clay); animation: breathe 3s ease-in-out infinite; }
+    .dots { display: inline-flex; gap: 3px; }
+    .dots i { width: 2px; height: 2px; border-radius: 50%; background: var(--taste-ink-soft-dark); animation: pulse 1.8s linear infinite; }
+    .dots i:nth-child(2) { animation-delay: .2s } .dots i:nth-child(3) { animation-delay: .4s }
+    @keyframes blink { 0%, 100% { opacity: .3 } 50% { opacity: 1 } }
+    @keyframes breathe { 0%, 100% { transform: scale(.86); filter: brightness(.96) } 50% { transform: scale(1); filter: brightness(1.06) } }
+    @keyframes pulse { 0%, 5% { opacity: .3 } 15%, 25% { opacity: 1 } 65%, 100% { opacity: .3 } }
+    .paused * { animation-play-state: paused !important; }
+    .pause { display: block; margin: 10px 0 0 auto; font: 12px var(--taste-sans); background: none; border: 0; color: var(--taste-ink-soft-dark); cursor: pointer; }
+    .pause:focus-visible { outline: 2px solid #6aabf1; outline-offset: 2px; border-radius: 2px; }
+    @media (prefers-reduced-motion: reduce) { .run, .clay, .dots i { animation: none; opacity: 1; transform: none; } .pause { display: none; } }
+  </style>
+  <div class="wrap">
+    <div class="row" tabindex="0"><span class="label">Sync the shared calendar</span><span class="meta">Running</span><span class="mark"><i class="dot run"></i></span></div>
+    <div class="row" tabindex="0"><span class="label">Delete old installers?</span><span class="meta">Awaiting input</span><span class="mark"><i class="dot await"></i></span></div>
+    <div class="row" tabindex="0"><span class="label">Summarise the school newsletter</span><span class="meta">Unread response</span><span class="mark"><i class="dot unread"></i></span></div>
+    <div class="row" tabindex="0"><span class="label">Fix the printer queue</span><span class="meta">Idle</span><span class="mark"><i class="dot idle"></i></span></div>
+    <div class="row" tabindex="0"><span class="label">Draft the move checklist</span><span class="meta">Working</span><span class="mark"><span class="dots"><i></i><i></i><i></i></span></span></div>
+    <div class="row" tabindex="0"><span class="label">Index the music folder</span><span class="meta">Working mark</span><span class="mark"><i class="dot clay"></i></span></div>
+    <button class="pause" type="button">Pause</button>
+  </div>
+</template>
+<script>
+  taste.setup('status-marks', (root) => {
+    const wrap = root.querySelector('.wrap'), btn = root.querySelector('.pause')
+    btn.addEventListener('click', () => { const p = wrap.classList.toggle('paused'); btn.textContent = p ? 'Play' : 'Pause' })
+  })
+</script>
+
+<!-- ============ Composer ============ -->
+<template id="composer" data-name="Composer · empty, with a draft, and busy with a queued line" data-w="640">
+  <style>
+    :host { display: block; background: var(--taste-ground); font: 400 15px/21px var(--taste-sans); color: var(--taste-ink); }
+    .wrap { padding: 24px; display: grid; gap: 18px; }
+    .cap { font-size: 12px; color: var(--taste-ink-soft); margin-bottom: -10px; }
+    .card { background: #fff; border-radius: var(--taste-radius-composer); padding: 8px; box-shadow: inset 0 0 0 1px rgba(0,0,0,.08), 0 4px 20px rgba(0,0,0,.035); transition: box-shadow 200ms var(--taste-ease); }
+    .card:focus-within { box-shadow: inset 0 0 0 1px rgba(0,0,0,.2), 0 4px 20px rgba(0,0,0,.035); }
+    .field { display: block; width: 100%; box-sizing: border-box; border: 0; outline: none; resize: none; background: none; font: inherit; color: inherit; min-height: 32px; padding: 5px 4px; }
+    .field::placeholder { color: var(--taste-ink-muted); }
+    .actions { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
+    .btn { height: 32px; min-width: 32px; display: inline-grid; place-items: center; border-radius: 8px; border: 0; background: none; color: var(--taste-ink-soft); padding: 0; cursor: default; font: 435 13px var(--taste-sans); transition: background-color 120ms var(--taste-ease), transform 120ms var(--taste-ease), opacity 120ms; }
+    .btn:hover { background: var(--taste-hover); }
+    .btn:active { transform: scale(.97); }
+    .btn:focus-visible { outline: 2px solid var(--taste-accent); outline-offset: 1px; }
+    .btn svg { width: 20px; height: 20px; }
+    .model { padding: 0 8px; display: inline-flex; gap: 4px; color: var(--taste-ink); margin-inline-start: auto; }
+    .model svg { width: 14px; height: 14px; color: var(--taste-ink-muted); }
+    .send { background: #ba5b3c; color: #fff; }
+    .send:hover { background: var(--taste-clay); }
+    .send:disabled { background: none; color: var(--taste-ink-muted); opacity: .6; }
+    .queued { display: flex; align-items: center; gap: 8px; margin: 0 4px 6px; padding: 6px 10px; border-radius: 8px; background: var(--taste-hover); font-size: 13px; line-height: 17px; color: var(--taste-ink-soft); }
+    .queued b { font-weight: 435; color: var(--taste-ink); }
+    kbd { font: 12px var(--taste-sans); color: var(--taste-ink-muted); margin-inline-start: auto; }
+    @media (prefers-reduced-motion: reduce) { .btn, .card { transition: none; } }
+  </style>
+  <div class="wrap">
+    <div class="cap">empty · send rests as a ghost arrow</div>
+    <div class="card">
+      <textarea class="field" rows="1" placeholder="How can I help?" aria-label="Message"></textarea>
+      <div class="actions">
+        <button class="btn" type="button" aria-label="Add files"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M10 4.5v11M4.5 10h11"/></svg></button>
+        <button class="btn model" type="button">Sonnet <svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"><path d="M4 5.5l3 3 3-3"/></svg></button>
+        <button class="btn" type="button" aria-label="Voice"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M3.6 9.6v.8M6.8 7.6v4.8M10 3.6v12.8M13.2 7.6v4.8M16.4 9.6v.8"/></svg></button>
+        <button class="btn send" type="button" aria-label="Send" disabled><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 15.5v-11M5.5 9L10 4.5 14.5 9"/></svg></button>
+      </div>
+    </div>
+    <div class="cap">draft · send fills; Enter sends</div>
+    <div class="card">
+      <textarea class="field" rows="2" aria-label="Message">Find every invoice from the plumber and total them for this year</textarea>
+      <div class="actions">
+        <button class="btn" type="button" aria-label="Add files"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M10 4.5v11M4.5 10h11"/></svg></button>
+        <button class="btn model" type="button">Sonnet <svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"><path d="M4 5.5l3 3 3-3"/></svg></button>
+        <button class="btn" type="button" aria-label="Voice"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M3.6 9.6v.8M6.8 7.6v4.8M10 3.6v12.8M13.2 7.6v4.8M16.4 9.6v.8"/></svg></button>
+        <button class="btn send" type="button" aria-label="Send"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M10 15.5v-11M5.5 9L10 4.5 14.5 9"/></svg></button>
+      </div>
+    </div>
+    <div class="cap">busy · stop takes the send spot; ⌘↩ queues for later</div>
+    <div class="card">
+      <div class="queued"><b>Queued</b> Also check the shared drive<kbd>⌘↩</kbd></div>
+      <textarea class="field" rows="1" placeholder="Reply…" aria-label="Message"></textarea>
+      <div class="actions">
+        <button class="btn" type="button" aria-label="Add files"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M10 4.5v11M4.5 10h11"/></svg></button>
+        <button class="btn model" type="button">Sonnet <svg viewBox="0 0 14 14" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"><path d="M4 5.5l3 3 3-3"/></svg></button>
+        <button class="btn" type="button" aria-label="Stop" style="color:var(--taste-ink)"><svg viewBox="0 0 20 20"><rect x="6" y="6" width="8" height="8" rx="1.5" fill="currentColor"/></svg></button>
+      </div>
+    </div>
+  </div>
+</template>
+
+<!-- ============ Voice control ============ -->
+<template id="voice" data-name="Voice control · idle, connecting, active, muted, with live bars" data-w="560">
+  <style>
+    :host { display: block; background: var(--taste-ground); font: 400 14px/20px var(--taste-sans); color: var(--taste-ink); }
+    .wrap { padding: 26px 24px; display: grid; grid-template-columns: repeat(4, auto); justify-content: start; gap: 12px 22px; align-items: center; }
+    .cap { font-size: 12px; color: var(--taste-ink-soft); }
+    .vb { height: 32px; border: 0; border-radius: 8px; display: inline-flex; align-items: center; padding: 0 6px; font: 435 14px var(--taste-sans); background: none; color: var(--taste-ink-soft); cursor: default; transition: background-color 200ms var(--taste-ease), color 200ms var(--taste-ease); }
+    .vb:hover { background: var(--taste-hover); }
+    .vb:active { transform: scale(.97); }
+    .vb:focus-visible { outline: 2px solid var(--taste-accent); outline-offset: 1px; }
+    .vb.connecting { background: rgba(0,0,0,.05); color: var(--taste-accent); padding: 0 10px 0 10px; }
+    .vb.active { background: rgba(37,125,224,.12); color: var(--taste-accent); padding: 0 10px 0 10px; }
+    .vb.muted { background: rgba(37,125,224,.12); color: var(--taste-accent); padding: 0 10px; }
+    .vb span { padding-inline-start: 8px; white-space: nowrap; }
+    svg { width: 20px; height: 20px; overflow: visible; display: block; }
+    .pause { grid-column: 1 / -1; justify-self: end; font: 12px var(--taste-sans); background: none; border: 0; color: var(--taste-ink-soft); cursor: pointer; }
+    .pause:focus-visible { outline: 2px solid var(--taste-accent); outline-offset: 2px; }
+    @media (prefers-reduced-motion: reduce) { .vb { transition: none; } .pause { display: none; } }
+  </style>
+  <div class="wrap">
+    <span class="cap">idle</span><span class="cap">connecting</span><span class="cap">active</span><span class="cap">muted</span>
+    <button class="vb" type="button" aria-label="Use voice mode"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M3.6 9.6v.8M6.8 7.6v4.8M10 3.6v12.8M13.2 7.6v4.8M16.4 9.6v.8"/></svg></button>
+    <button class="vb connecting" type="button"><svg class="bars" data-mode="connecting" viewBox="0 0 21.2 21.2"></svg><span>Connecting…</span></button>
+    <button class="vb active" type="button"><svg class="bars" data-mode="active" viewBox="0 0 21.2 21.2"></svg><span>End</span></button>
+    <button class="vb muted" type="button"><svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M7.5 9V6.5a2.5 2.5 0 0 1 5 0V9a2.5 2.5 0 0 1-5 0zM5 9a5 5 0 0 0 10 0M10 14v2.5M4 4l12 12"/></svg><span>Muted</span></button>
+    <button class="pause" type="button">Pause</button>
+  </div>
+</template>
+<script>
+  taste.setup('voice', (root) => {
+    const NS = 'http://www.w3.org/2000/svg'
+    const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches
+    // Three bars, 4 wide, centred in a 21.2 box; height 6 + 10 × level (active) or 5 with a sequential 1.8s pulse (connecting).
+    const sets = [...root.querySelectorAll('.bars')].map((svg) => {
+      const xs = [2.6, 10.6, 18.6]
+      const rects = xs.map((x) => { const r = document.createElementNS(NS, 'rect'); r.setAttribute('width', 4); r.setAttribute('rx', 2); r.setAttribute('fill', 'currentColor'); r.setAttribute('x', x - 2); svg.append(r); return { r, h: 6, v: 0 } })
+      return { mode: svg.dataset.mode, rects }
+    })
+    let paused = false, t0 = performance.now(), raf
+    const draw = (t) => {
+      for (const s of sets) s.rects.forEach((b, i) => {
+        let target, op = 1
+        if (s.mode === 'connecting') {
+          target = 5
+          const p = reduce ? .6 : ((t - t0) % 1800) / 1800, st = i * .2
+          op = p < .6 ? (p < st ? .35 : p < st + .2 ? .35 + .65 * ((p - st) / .2) : 1) : 1 - .65 * ((p - .6) / .4)
+        } else {
+          const lvl = reduce ? .5 : Math.max(0, Math.sin(t / 260 + i * 1.7) * .5 + Math.sin(t / 97 + i) * .3 + .25)
+          target = 6 + 10 * Math.min(1, lvl) * [.4, 1, .4][i] * 1.6
+        }
+        // spring-ish follow (stiffness 300, damping 20, mass .5), integrated per frame
+        const k = 300, c = 20, m = .5, dt = 1 / 60
+        const a = (-k * (b.h - target) - c * b.v) / m
+        b.v += a * dt; b.h += b.v * dt
+        if (reduce) b.h = target
+        const h = Math.max(1, b.h)
+        b.r.setAttribute('height', h); b.r.setAttribute('y', 10.6 - h / 2); b.r.setAttribute('fill-opacity', op)
+      })
+      if (!paused) raf = requestAnimationFrame(draw)
+    }
+    raf = requestAnimationFrame(draw)
+    const btn = root.querySelector('.pause')
+    btn.addEventListener('click', () => { paused = !paused; btn.textContent = paused ? 'Play' : 'Pause'; if (!paused) raf = requestAnimationFrame(draw) })
+    return () => cancelAnimationFrame(raf)
+  })
+</script>
+
+<!-- ============ Dictation ============ -->
+<template id="dictation" data-name="Dictation · scrolling waveform in the composer, cancel and finish" data-w="600">
+  <style>
+    :host { display: block; background: var(--taste-ground); font: 400 15px/21px var(--taste-sans); color: var(--taste-ink); }
+    .wrap { padding: 24px; }
+    .card { background: #fff; border-radius: var(--taste-radius-composer); padding: 8px; box-shadow: inset 0 0 0 1px rgba(0,0,0,.08), 0 4px 20px rgba(0,0,0,.035); }
+    .said { padding: 5px 4px; min-height: 32px; }
+    .said em { font-style: normal; color: var(--taste-ink-muted); }
+    .strip { display: flex; align-items: center; justify-content: flex-end; gap: 12px; padding-inline-start: 6px; margin-top: 8px; }
+    .wave { position: relative; flex: 1; height: 20px; min-width: 112px; color: var(--taste-ink-soft); }
+    canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+    .grp { display: flex; gap: 8px; }
+    .btn { width: 32px; height: 32px; display: grid; place-items: center; border-radius: 8px; border: 0; background: none; color: var(--taste-ink-soft); cursor: default; transition: background-color 120ms var(--taste-ease), transform 120ms var(--taste-ease); }
+    .btn:hover { background: var(--taste-hover); }
+    .btn:active { transform: scale(.97); }
+    .btn:focus-visible { outline: 2px solid var(--taste-accent); outline-offset: 1px; }
+    .btn.done { background: rgba(0,0,0,.06); color: var(--taste-ink); }
+    .btn svg { width: 18px; height: 18px; }
+    .pause { display: block; margin: 10px 0 0 auto; font: 12px var(--taste-sans); background: none; border: 0; color: var(--taste-ink-soft); cursor: pointer; }
+    .pause:focus-visible { outline: 2px solid var(--taste-accent); outline-offset: 2px; }
+    @media (prefers-reduced-motion: reduce) { .btn { transition: none; } .pause { display: none; } }
+  </style>
+  <div class="wrap">
+    <div class="card">
+      <div class="said">Move the scans from last week into the insurance folder <em>and</em></div>
+      <div class="strip">
+        <div class="wave"><canvas></canvas></div>
+        <div class="grp" role="group" aria-label="Dictation">
+          <button class="btn" type="button" aria-label="Cancel dictation"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><path d="M5 5l8 8M13 5l-8 8"/></svg></button>
+          <button class="btn done" type="button" aria-label="Finish dictation"><svg viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9.5l3.2 3L14 5.5"/></svg></button>
+        </div>
+      </div>
+    </div>
+    <button class="pause" type="button">Pause</button>
+  </div>
+</template>
+<script>
+  taste.setup('dictation', (root) => {
+    // Bars 2 wide on a 7 pitch, radius 1, height 2..full × level; a new sample every 80ms enters at the right
+    // and slides left; bars shrink to nothing within 21px of either edge.
+    const cv = root.querySelector('canvas'), box = cv.parentElement
+    const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches
+    const levels = []; let last = 0, paused = false, raf, t0 = performance.now()
+    const level = (t) => { const s = (t - t0) / 1000; const word = (Math.sin(s * 2.1) + 1) / 2; const gap = (s % 3.2) > 2.6 ? 0 : 1; return Math.min(1, gap * (word * .7 + Math.random() * .35)) }
+    const draw = (t) => {
+      const w = box.clientWidth, h = box.clientHeight, dpr = devicePixelRatio || 1
+      if (cv.width !== w * dpr) { cv.width = w * dpr; cv.height = h * dpr }
+      const n = Math.max(1, Math.floor(w / 7))
+      if (reduce) { levels.length = 0; for (let i = 0; i < n; i++) levels.push(.3 + .3 * Math.abs(Math.sin(i * .9))) }
+      else if (t - last >= 80) { last = t; levels.push(level(t)); if (levels.length > n) levels.splice(0, levels.length - n) }
+      const frac = reduce ? 0 : Math.min(1, (t - last) / 80) * 7
+      const ctx = cv.getContext('2d'); ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, w, h)
+      ctx.fillStyle = getComputedStyle(box).color
+      const mid = h / 2, right = w - 7 - frac
+      levels.forEach((v, i) => {
+        const x = right - (levels.length - 1 - i) * 7, edge = Math.min(x, w - (x + 2))
+        const f = edge >= 21 ? 0 : 1 - Math.max(0, edge) / 21, k = Math.sqrt(Math.max(0, 1 - f * f))
+        const bh = Math.max(2, (2 + (h - 2) * v) * k)
+        ctx.beginPath(); ctx.roundRect(x, mid - bh / 2, 2, bh, 1); ctx.fill()
+      })
+      if (!paused && !reduce) raf = requestAnimationFrame(draw)
+    }
+    raf = requestAnimationFrame(draw)
+    const ro = new ResizeObserver(() => requestAnimationFrame(draw)); ro.observe(box)
+    const btn = root.querySelector('.pause')
+    btn.addEventListener('click', () => { paused = !paused; btn.textContent = paused ? 'Play' : 'Pause'; if (!paused) raf = requestAnimationFrame(draw) })
+    return () => { cancelAnimationFrame(raf); ro.disconnect() }
+  })
+</script>
+
+<!-- ============ Corners and depth ============ -->
+<template id="depth" data-name="Corners and depth · row 8, control 8, composer 14, popover 20" data-w="600">
+  <style>
+    :host { display: block; background: var(--taste-sidebar); font: 400 13px/17px var(--taste-sans); color: var(--taste-ink-soft); }
+    .wrap { padding: 28px 24px; display: grid; grid-template-columns: repeat(4, 1fr); gap: 20px; align-items: end; }
+    .tile { height: 96px; background: #fff; }
+    .t1 { border-radius: 8px; background: rgba(0,0,0,.1); height: 32px; }
+    .t2 { border-radius: 8px; box-shadow: 0 0 0 .5px rgba(0,0,0,.09), 0 1px 3px rgba(0,0,0,.05), 0 8px 20px rgba(0,0,0,.06); }
+    .t3 { border-radius: 14px; box-shadow: inset 0 0 0 1px rgba(0,0,0,.08), 0 4px 20px rgba(0,0,0,.035); }
+    .t4 { border-radius: 20px; box-shadow: 0 0 0 1px rgba(0,0,0,.08), 0 25px 50px -12px rgba(0,0,0,.25); }
+    p { margin: 10px 0 0; }
+  </style>
+  <div class="wrap">
+    <div><div class="tile t1"></div><p>selected row</p></div>
+    <div><div class="tile t2"></div><p>menu, lifted</p></div>
+    <div><div class="tile t3"></div><p>composer</p></div>
+    <div><div class="tile t4"></div><p>palette sheet</p></div>
+  </div>
+</template>
+
+<!-- ============ Motion: sidebar peek ============ -->
+<template id="peek" data-name="Motion · collapsed sidebar peeks in on hover" data-w="560" data-h="280">
+  <style>
+    :host { display: block; position: relative; height: 100%; background: var(--taste-ground); font: 400 14px/20px var(--taste-sans); color: var(--taste-ink); overflow: hidden; }
+    .rail { position: absolute; inset: 0 auto 0 0; width: 44px; border-inline-end: 1px solid var(--taste-line); background: var(--taste-sidebar); }
+    .sheet { position: absolute; top: 0; bottom: 0; left: 0; width: 240px; padding: 50px 8px 6px; box-sizing: border-box; background: #fff; border-inline-end: 1px solid var(--taste-line);
+             opacity: 0; transform: translateX(-4px); transition: opacity 200ms var(--taste-ease), transform 200ms var(--taste-ease); }
+    .on .sheet { opacity: 1; transform: none; }
+    .row { height: 32px; display: flex; align-items: center; padding: 0 10px; border-radius: 8px; margin-bottom: 2px; }
+    .row.s { background: var(--taste-selected); }
+    .page { position: absolute; inset: 0 0 0 44px; padding: 56px 36px; color: var(--taste-ink-soft); font-size: 15px; line-height: 21px; }
+    .pause { position: absolute; right: 12px; bottom: 12px; font: 12px var(--taste-sans); background: none; border: 0; color: var(--taste-ink-soft); cursor: pointer; }
+    .pause:focus-visible { outline: 2px solid var(--taste-accent); outline-offset: 2px; }
+    @media (prefers-reduced-motion: reduce) { .sheet { transition: none; opacity: 1; transform: none; } .pause { display: none; } }
+  </style>
+  <div class="stage">
+    <div class="rail"></div>
+    <div class="page">The list stays out of the way until the pointer reaches the edge.</div>
+    <div class="sheet">
+      <div class="row">Water the balcony plants</div>
+      <div class="row s">Sort receipts into tax folders</div>
+      <div class="row">Renew the car insurance</div>
+    </div>
+  </div>
+  <button class="pause" type="button">Pause</button>
+</template>
+<script>
+  taste.setup('peek', (root) => {
+    const st = root.querySelector('.stage'), btn = root.querySelector('.pause')
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) { st.classList.add('on'); return }
+    let on = false, paused = false
+    const tick = () => { if (paused) return; on = !on; st.classList.toggle('on', on) }
+    const id = setInterval(tick, 1600); tick()
+    btn.addEventListener('click', () => { paused = !paused; btn.textContent = paused ? 'Play' : 'Pause' })
+    return () => clearInterval(id)
+  })
+</script>
+
+<!-- ============ Application ============ -->
+<template id="application" data-name="Application · background builds panel for a menu bar agent" data-w="400">
+  <style>
+    :host { display: block; background: var(--taste-ground-dark); color: var(--taste-ink-dark); font: 400 14px/20px var(--taste-sans); }
+    .wrap { padding: 20px; }
+    .panel { background: var(--taste-sidebar-dark); border-radius: 14px; box-shadow: 0 0 0 1px var(--taste-line-dark), 0 12px 32px rgba(0,0,0,.25); padding: 6px 8px 8px; }
+    .head { display: flex; align-items: baseline; justify-content: space-between; height: 32px; align-items: center; padding: 0 8px; }
+    .head b { font-weight: 520; font-size: 13px; }
+    .head span { font-size: 12px; color: var(--taste-ink-soft-dark); }
+    .group { font-size: 12px; color: var(--taste-ink-soft-dark); padding: 10px 8px 4px; }
+    .row { display: grid; grid-template-columns: 1fr auto 24px; align-items: center; gap: 8px; min-height: 32px; padding: 6px 2px 6px 10px; border-radius: 8px; transition: background-color 120ms var(--taste-ease); }
+    .row:hover { background: var(--taste-hover-dark); }
+    .row[aria-current] { background: var(--taste-selected-dark); }
+    .row:focus-visible { outline: none; box-shadow: inset 0 0 0 1px #6aabf1; }
+    .t { white-space: nowrap; overflow: hidden; -webkit-mask-image: linear-gradient(90deg,#000 calc(100% - 12px),transparent); mask-image: linear-gradient(90deg,#000 calc(100% - 12px),transparent); }
+    .m { display: block; font-size: 13px; line-height: 17px; color: var(--taste-ink-soft-dark); }
+    .time { font-size: 12px; color: var(--taste-ink-muted-dark); font-variant-numeric: tabular-nums; }
+    .dot { width: 6px; height: 6px; border-radius: 50%; justify-self: center; }
+    .run { background: #878787; animation: blink 1.2s ease-in-out infinite; }
+    .await { background: var(--taste-warning); }
+    .unread { background: #6aabf1; }
+    @keyframes blink { 0%, 100% { opacity: .3 } 50% { opacity: 1 } }
+    .bar { display: flex; gap: 8px; margin-top: 8px; padding: 8px 2px 0; border-top: 1px solid var(--taste-line-dark); }
+    .b { height: 28px; border: 0; border-radius: 8px; padding: 0 10px; font: 435 13px var(--taste-sans); background: none; color: var(--taste-ink-soft-dark); cursor: default; transition: background-color 120ms var(--taste-ease), transform 120ms var(--taste-ease); }
+    .b:hover { background: var(--taste-hover-dark); }
+    .b:active { transform: scale(.97); }
+    .b:focus-visible { outline: 2px solid #6aabf1; outline-offset: 1px; }
+    .b.go { margin-inline-start: auto; background: var(--taste-popover-dark); color: var(--taste-ink-dark); }
+    @media (prefers-reduced-motion: reduce) { .run { animation: none; opacity: 1; } .row, .b { transition: none; } }
+  </style>
+  <div class="wrap">
+    <div class="panel">
+      <div class="head"><b>On this phone</b><span>3 running</span></div>
+      <div class="group">Needs you</div>
+      <div class="row" tabindex="0"><span class="t">Flash the new kernel<span class="m">Waiting for USB permission</span></span><span class="time">2m</span><i class="dot await"></i></div>
+      <div class="group">Running</div>
+      <div class="row" aria-current="true" tabindex="0"><span class="t">Build the camera service<span class="m">Linking · 412 of 530</span></span><span class="time">6m</span><i class="dot run"></i></div>
+      <div class="row" tabindex="0"><span class="t">Run the audio tests<span class="m">Second boot</span></span><span class="time">1m</span><i class="dot run"></i></div>
+      <div class="group">Done</div>
+      <div class="row" tabindex="0"><span class="t">Resize the wallpaper set<span class="m">18 images, ready to look at</span></span><span class="time">9:41</span><i class="dot unread"></i></div>
+      <div class="bar"><button class="b" type="button">Clear done</button><button class="b go" type="button">New task</button></div>
+    </div>
+  </div>
+</template>
+
+</body>
+</html>

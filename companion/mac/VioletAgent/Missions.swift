@@ -1,0 +1,543 @@
+// Missions: what is open to build in Violet and who has built it, as the website's missions page has them
+// (violet-site/src/content.js; the points are the site's proposal) and its leaderboard (GitHub's contributors,
+// points = commits × 25). An app mission can go straight to your agent; any mission can be copied as a prompt.
+import AppKit
+import SwiftUI
+
+struct Mission: Identifiable, Hashable {
+    enum Kind: String, CaseIterable { case apps = "Apps", os = "OS", security = "Security" }
+    let name: String
+    let kind: Kind
+    let points: Int
+    let text: String
+    let icon: String
+    var done = false
+    var id: String { name }
+
+    static func named(_ id: String) -> Mission? { all.first { $0.id == id } }
+
+    /// the app's own name: A camera app → Camera
+    /// your own idea: the agent shapes it with you first, so nothing is built until you press Build on its card
+    var openEnded: Bool { name == "Whatever you want on it" }
+
+    var appTitle: String {
+        if openEnded { return "Your app" }
+        var t = name
+        for p in ["A ", "An "] where t.hasPrefix(p) { t = String(t.dropFirst(p.count)) }
+        if t.hasSuffix(" app") { t = String(t.dropLast(4)) }
+        return t.prefix(1).uppercased() + t.dropFirst()
+    }
+
+    static let repository = URL(string: "https://github.com/Immortal-Protocols/VioletOS")!
+
+    /// what the agent is told when you take the mission on
+    var brief: String {
+        kind == .apps
+            ? "Mission: \(name). \(text) Build it for my phone, then tell me how to share it to the store."
+            : "Mission: \(name). \(text) This is work in Violet OS itself: give me a plan, and the prompt to hand to Claude or Codex in the repository."
+    }
+
+    /// what is missing today
+    var problem: String { Self.notes[name]?.0 ?? text }
+    /// what taking it on builds
+    var solution: String { Self.notes[name]?.1 ?? more }
+
+    private static let notes: [String: (String, String)] = [
+        "A camera app": ("Violet can’t take a picture yet. The phone has a camera, and nothing on it lets you use it.",
+                         "One screen: a live view, a round shutter key, and the last picture in the corner to open your pictures. Pictures are kept on the phone."),
+        "A messages app": ("There is no way to write to someone from Violet. Everyone still needs a second phone for that.",
+                           "A list of the people you write to, newest first, and a conversation view with a composer. Start with Bitchat’s network, which Violet already speaks."),
+        "Whatever you want on it": ("The best apps for Violet haven’t been thought of yet.",
+                                    "Your own idea, as small as it can be and still be useful. Your agent helps you shape it, builds it, and you share it to the store."),
+        "Offline maps": ("Maps needs a connection; without one, there is nothing to look at.",
+                         "Download a region’s map onto the phone and show it without a network: pan, zoom, and where you are."),
+        "A podcast app": ("There is no way to follow a show on Violet.",
+                          "Add a show by its feed, see its episodes, download them and listen, with your place kept."),
+        "Phone Internet on the Moto G Play": ("The Moto G Play goes online only through another phone. Its own modem isn’t used.",
+                                              "A modem service that brings up the cellular radio, registers on the network and gives Violet a data connection of its own."),
+        "All eight cores": ("The handset’s processor has eight cores, and Violet doesn’t use all of them yet.",
+                            "Bring up the other cores in seL4 and the system above it, and schedule work across all eight, with the proofs kept."),
+        "Bluetooth on the Moto G Play": ("Headphones, keyboards and watches can’t connect: Bluetooth isn’t brought up.",
+                                         "A Bluetooth service for the handset’s chip: pairing, audio out, and keyboards to start."),
+        "Violet on more phones": ("Violet runs on the Moto G Pure and the Moto G Play. Most phones in drawers are something else.",
+                                  "Bring Violet up on one more handset: its boot, screen, touch and storage, documented so the next one is easier."),
+        "Verified boot on the handset": ("The phone starts whatever is on it; nothing checks that the software is ours.",
+                                         "Check a signature on everything the phone starts, from the first instruction on, and refuse what isn’t signed."),
+        "Encrypted storage": ("What is kept on the phone can be read by anyone who takes its storage out.",
+                              "Encrypt everything at rest with a key that only your unlock opens, and prove the key never leaves the phone."),
+        "Rules for what an app may do": ("Apps declare what they need, but the rules aren’t checked everywhere.",
+                                         "Clear rules for each capability, checked by the system on every call, with tests that show an app can’t step outside them."),
+    ]
+
+    /// what taking it on means, in a few plain sentences
+    var more: String {
+        switch kind {
+        case .apps:
+            return "Your agent writes it, builds it and puts it on your phone; you watch it arrive. Share it to the store and the points are yours."
+        case .os:
+            return "This is work in Violet OS itself, on the phone’s own system. Your agent plans it with you; Claude or Codex do the work in the repository with the prompt. When your change is merged, the points are yours."
+        case .security:
+            return "This hardens Violet OS. Your agent plans it with you; Claude or Codex do the work in the repository with the prompt, and the proofs and tests show it holds. When it is merged, the points are yours."
+        }
+    }
+
+    var prompt: String {
+        "Work on this Violet OS mission: \(name). \(text) The repository is \(Self.repository.absoluteString) . Read its README first, then give me a plan before you write code."
+    }
+
+    static let all: [Mission] = [
+        Mission(name: "A camera app", kind: .apps, points: 450, text: "An app to take, keep and show pictures.", icon: "camera"),
+        Mission(name: "A messages app", kind: .apps, points: 400, text: "Write and read messages, with everyone you write to in one list.", icon: "message"),
+        Mission(name: "Whatever you want on it", kind: .apps, points: 300, text: "Your own idea. Open an issue, or just build it.", icon: "hammer"),
+        Mission(name: "Offline maps", kind: .apps, points: 280, text: "Maps that are kept on the phone and work without a connection.", icon: "map"),
+        Mission(name: "A podcast app", kind: .apps, points: 250, text: "Follow shows, download episodes and listen.", icon: "headphones"),
+        Mission(name: "Phone Internet on the Moto G Play", kind: .os, points: 800, text: "The modem, so the phone goes online by itself, without a second phone.", icon: "antenna.radiowaves.left.and.right"),
+        Mission(name: "All eight cores", kind: .os, points: 700, text: "The processor has eight cores. Violet should use every one of them.", icon: "cpu"),
+        Mission(name: "Bluetooth on the Moto G Play", kind: .os, points: 650, text: "For headphones, keyboards and watches.", icon: "wave.3.right"),
+        Mission(name: "Violet on more phones", kind: .os, points: 500, text: "Today it runs on one handset. Bring it to the one in your drawer.", icon: "iphone.gen3"),
+        Mission(name: "Verified boot on the handset", kind: .security, points: 600, text: "So the phone starts only software that is signed, from the first instruction on.", icon: "checkmark.shield"),
+        Mission(name: "Encrypted storage", kind: .security, points: 550, text: "Everything kept on the phone is encrypted, and opens only with your key.", icon: "lock"),
+        Mission(name: "Rules for what an app may do", kind: .security, points: 450, text: "Clear rules for what each app may touch, checked by the system.", icon: "hand.raised"),
+        // built already: the same four things, so the list reads as one checklist
+        Mission(name: "Violet OS starts on the Moto G Play", kind: .os, points: 0, text: "seL4 and the system above it, on the real handset.", icon: "cpu", done: true),
+        Mission(name: "An agent that builds apps", kind: .os, points: 0, text: "You say what you want; it writes it, builds it and installs it.", icon: "waveform", done: true),
+        Mission(name: "The open app store", kind: .apps, points: 0, text: "Apps are public repositories; the store lists them within minutes.", icon: "square.grid.2x2", done: true),
+        Mission(name: "Pairing with your Mac", kind: .os, points: 0, text: "One code to scan; from then on encrypted end to end.", icon: "qrcode", done: true),
+        Mission(name: "Internet through the phone you have", kind: .os, points: 0, text: "Reverse tether: Violet goes online through your other phone.", icon: "personalhotspot", done: true),
+        Mission(name: "Violet Shield", kind: .security, points: 0, text: "Rules on the phone, and a model on your Mac that watches what apps do.", icon: "shield", done: true),
+        Mission(name: "Twelve apps on Home", kind: .apps, points: 0, text: "Music, maps, notes, a browser, a calculator and more.", icon: "square.grid.3x3", done: true),
+    ]
+}
+
+/// The people who built it, in the order of their commits.
+final class Leaderboard: ObservableObject {
+    struct Person: Identifiable, Hashable {
+        let name: String
+        let commits: Int
+        var points: Int { commits * 25 }
+        var id: String { name }
+        var url: URL? { URL(string: "https://github.com/" + name) }
+    }
+
+    static let shared = Leaderboard()
+    /// as GitHub had them on 4 Dec 2026; they stand until the answer comes
+    @Published private(set) var people: [Person] = [Person(name: "nskpaun", commits: 538), Person(name: "wonderdawg", commits: 9)]
+    @Published private(set) var live = false
+    private var asked: Date?
+
+    func refresh() {
+        if let asked, Date().timeIntervalSince(asked) < 600 { return }
+        asked = Date()
+        var request = URLRequest(url: URL(string: "https://api.github.com/repos/Immortal-Protocols/VioletOS/contributors?per_page=100")!)
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.timeoutInterval = 10
+        Task {
+            guard let (data, response) = try? await URLSession.shared.data(for: request),
+                  (response as? HTTPURLResponse)?.statusCode == 200,
+                  let rows = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return }
+            let found = rows.compactMap { row -> Person? in
+                guard let login = row["login"] as? String, row["type"] as? String != "Bot" else { return nil }
+                return Person(name: login, commits: row["contributions"] as? Int ?? 0)
+            }
+            if !found.isEmpty { await MainActor.run { self.people = found; self.live = true } }
+        }
+    }
+}
+
+/// Missions: who has built Violet (the leaderboard: the top three, then you) and what is open to build, on one page.
+/// Click a mission to open it; Build starts a chat with it (your agent builds an app mission, and plans the others with
+/// you for Claude or Codex).
+struct MissionsPage: View {
+    let takeOn: (Mission) -> Void
+    @ObservedObject private var board = Leaderboard.shared
+    /// your GitHub name, typed in the board's last row (a new key: the board starts without it)
+    @AppStorage("leaderboardName") private var me = ""
+    @State private var kind: Mission.Kind?
+    /// the mission whose details are open (VIOLET_OPEN_MISSION names one to open at start, for a snapshot)
+    @State private var open: String? = ProcessInfo.processInfo.environment["VIOLET_OPEN_MISSION"]
+    @State private var copied: String?
+    @State private var everyone = false
+    @State private var naming = false
+    @State private var name = ""
+    @FocusState private var typing: Bool
+
+    private var shown: [Mission] {
+        Mission.all.filter { !$0.done && (kind == nil || $0.kind == kind) }.sorted { $0.points > $1.points }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                Text("Missions").font(Violet.display(34)).tracking(-0.34).foregroundStyle(Violet.ink)
+                Text("Build a part of Violet and earn its points. Build starts a chat with the mission: your agent makes an app mission for you, and plans the others with you for Claude or Codex.")
+                    .font(Violet.text(14.5)).foregroundStyle(Violet.inkSoft).lineSpacing(3)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 8)
+                leaders.padding(.top, 26)
+                missions
+            }
+            .padding(.top, 72)
+            .padding(.bottom, 40)
+            .padding(.horizontal, textInset)
+            .frame(maxWidth: Violet.column, alignment: .leading)
+            .padding(.horizontal, 32)
+            .frame(maxWidth: .infinity)
+        }
+        .scrollIndicators(.never)
+        .background(Violet.ground)
+        .onAppear { board.refresh() }
+    }
+
+    // MARK: leaders
+
+    /// The top three, everyone on request, and you.
+    private var leaders: some View {
+        let people = board.people
+        let mine = people.firstIndex { $0.name.caseInsensitiveCompare(me) == .orderedSame }
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Leaderboard").font(Violet.text(14).weight(.medium)).foregroundStyle(Violet.ink)
+                Spacer()
+                if people.count > 3 {
+                    Button(everyone ? "Show the top three" : "See everyone") {
+                        withAnimation(.spring(response: 0.38, dampingFraction: 0.88)) { everyone.toggle() }
+                    }
+                    .buttonStyle(.plain).font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
+                }
+            }
+            .padding(.bottom, 10)
+            VStack(spacing: Self.stacked ? 1 : 0) {
+                ForEach(Array(people.prefix(everyone ? 50 : 3).enumerated()), id: \.element.id) { i, p in
+                    VStack(spacing: 0) {
+                        if i > 0 && !Self.stacked { Rectangle().fill(Violet.line).frame(height: 1).padding(.leading, 96) }
+                        LeaderRow(rank: i + 1, person: p)
+                    }
+                    .transition(.opacity)
+                }
+                // you, always the last row: type your GitHub name and it shows your place; click it to change it
+                if !Self.stacked { Rectangle().fill(Violet.line).frame(height: 1) }
+                you(people: people, mine: mine)
+            }
+            .background { if !Self.stacked { RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Violet.raised) } }
+            .clipShape(RoundedRectangle(cornerRadius: Self.stacked ? Violet.tile : Violet.card, style: .continuous))
+        }
+    }
+
+    @ViewBuilder private func you(people: [Leaderboard.Person], mine: Int?) -> some View {
+        if me.isEmpty || naming {
+            HStack(spacing: 14) {
+                Text("–").font(Violet.text(13)).foregroundStyle(Violet.inkFaint).frame(width: 22, alignment: .trailing)
+                Image(systemName: "person.crop.circle").font(.system(size: 22, weight: .light)).foregroundStyle(Violet.inkSoft)
+                    .frame(width: 36, height: 36)
+                VStack(alignment: .leading, spacing: 2) {
+                    TextField("Your GitHub name", text: $name)
+                        .textFieldStyle(.plain).font(Violet.text(15)).foregroundStyle(Violet.ink)
+                        .focused($typing)
+                        .onSubmit(save)
+                    Text("To see your place. It stays on this Mac.").font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
+                }
+                Spacer()
+                if !name.trimmingCharacters(in: .whitespaces).isEmpty {
+                    Button("Show me", action: save).buttonStyle(Pill(kind: .dark, height: 32))
+                }
+            }
+            .padding(.horizontal, 14).padding(.vertical, Self.stacked ? 16 : 12)
+            .background { if Self.stacked { RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(Violet.raised) } }
+            .contentShape(Rectangle())
+            .onTapGesture { typing = true }
+        } else if let mine {
+            Button { name = me; naming = true; typing = true } label: { LeaderRow(rank: mine + 1, person: people[mine], you: true) }
+                .buttonStyle(.plain)
+                .help("Change your GitHub name")
+        } else {
+            Button { name = me; naming = true; typing = true } label: {
+                HStack(spacing: 14) {
+                    Text("–").font(Violet.text(13)).foregroundStyle(Violet.inkFaint).frame(width: 22, alignment: .trailing)
+                    Image(systemName: "person.crop.circle").font(.system(size: 22, weight: .light)).foregroundStyle(Violet.inkSoft)
+                        .frame(width: 36, height: 36)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(me).font(Violet.text(15)).foregroundStyle(Violet.ink)
+                        Text("You · not on the board yet: your first merged mission puts you here")
+                            .font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 14).padding(.vertical, Self.stacked ? 16 : 12)
+                .background { if Self.stacked { RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(Violet.raised)
+                    .overlay(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(Violet.fill)) } }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Change your GitHub name")
+        }
+    }
+
+    private func save() {
+        me = name.trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "@"))
+        naming = false
+        typing = false
+    }
+
+    /// Studio stacks rows as separate tiles
+    static var stacked: Bool { Look.current == .studio }
+
+    // MARK: missions
+
+    private var missions: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 4) {
+                filter(nil, "All")
+                ForEach(Mission.Kind.allCases, id: \.self) { k in filter(k, k.rawValue) }
+                Spacer()
+                Text("\(shown.reduce(0) { $0 + $1.points }.formatted()) pt to earn")
+                    .font(Violet.text(12.5).monospacedDigit()).foregroundStyle(Violet.inkFaint)
+                    .contentTransition(.numericText())
+            }
+            .padding(.top, 30).padding(.bottom, 10)
+            // Studio stacks the missions as tiles a hair apart; the other looks keep one card with hairlines
+            VStack(spacing: Self.stacked ? 1 : 0) {
+                ForEach(Array(shown.enumerated()), id: \.element.id) { i, m in
+                    VStack(spacing: 0) {
+                        if i > 0 && !Self.stacked { Rectangle().fill(Violet.line).frame(height: 1).padding(.leading, 58) }
+                        MissionRow(mission: m, open: open == m.id, copied: copied == m.id,
+                                   toggle: { withAnimation(.spring(response: 0.34 * Violet.slow, dampingFraction: 1)) { open = open == m.id ? nil : m.id } },
+                                   copy: { copy(m) }, takeOn: { takeOn(m) })
+                    }
+                }
+            }
+            .background { if !Self.stacked { RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Violet.raised) } }
+
+        }
+    }
+
+    /// a filter: the chosen one turns dark at once (nothing slides)
+    private func filter(_ k: Mission.Kind?, _ title: String) -> some View {
+        Button {
+            // the list swaps at once: no cross-fade for an opening row to be caught in
+            var swap = Transaction()
+            swap.disablesAnimations = true
+            withTransaction(swap) { kind = k; open = nil }
+        } label: {
+            Text(title)
+                .font(Violet.text(13))
+                .foregroundStyle(kind == k ? Violet.onChosenTile : (Look.current == .studio ? Violet.inkSoft : Violet.ink))
+                .padding(.horizontal, 13)
+                .frame(height: 28)
+                // studio: the chosen filter is a tile, the others only words
+                .background(Violet.pill.fill(kind == k ? Violet.chosenTile : (Look.current == .studio ? .clear : Violet.fill)))
+                .contentShape(Violet.pill)
+        }
+        .buttonStyle(PressScale())
+    }
+
+    private func copy(_ m: Mission) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(m.prompt, forType: .string)
+        withAnimation(Violet.spring) { copied = m.id }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { if copied == m.id { withAnimation(Violet.spring) { copied = nil } } }
+    }
+}
+
+/// A key that only answers the press: 0.97 while held.
+struct PressScale: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.97 : 1)
+            .animation(Violet.press, value: configuration.isPressed)
+    }
+}
+
+/// One mission: its name, kind and points, and Build. Click it to open the problem, what to build and the prompt.
+/// The details are always laid out and only their clipped height and opacity animate, so the row never re-flows and
+/// nothing jumps while it opens.
+private struct MissionRow: View {
+    let mission: Mission
+    let open: Bool
+    let copied: Bool
+    let toggle: () -> Void
+    let copy: () -> Void
+    let takeOn: () -> Void
+    @State private var hover = false
+    @State private var starting = false
+    @State private var detailHeight: CGFloat = 0
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center, spacing: 14) {
+                Image(systemName: mission.icon).font(.system(size: 14, weight: .light)).foregroundStyle(Violet.ink)
+                    .frame(width: 32, height: 32).background(Violet.round.fill(Violet.fill))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(mission.name).font(Violet.text(15)).foregroundStyle(Violet.ink).lineLimit(1)
+                    Text("\(mission.kind.rawValue) · \(mission.text)").font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft).lineLimit(1)
+                }
+                Spacer(minLength: 8)
+                HStack(alignment: .firstTextBaseline, spacing: 3) {
+                    Text("\(mission.points)").font(Violet.display(24)).monospacedDigit()
+                    Text("pt").font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
+                }
+                .foregroundStyle(Violet.ink)
+                .fixedSize()
+                Button(action: start) {
+                    HStack(spacing: 6) {
+                        if starting { AgentRing(mode: .load).frame(width: 14, height: 14) }
+                        Text(starting ? "Starting" : "Build")
+                    }
+                    .frame(minWidth: 52)
+                }
+                .buttonStyle(Pill(kind: .dark, height: 30)).fixedSize()
+                .disabled(starting)
+                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Violet.inkFaint)
+                    .rotationEffect(.degrees(open ? 180 : 0))
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 12)
+            .contentShape(Rectangle())
+            .onTapGesture(perform: toggle)
+            // Only this empty space changes height as the row opens. The details lie over it at their own, fixed
+            // size, anchored to its top, so their layout never changes while it animates: they are clipped to the
+            // space and fade in as one layer, and move only as the whole row moves.
+            Color.clear
+                .frame(height: open ? detailHeight : 0)
+                .frame(maxWidth: .infinity)
+                .overlay(alignment: .top) {
+                    details
+                        .fixedSize(horizontal: false, vertical: true)
+                        .background(GeometryReader { g in
+                            Color.clear
+                                .onAppear { detailHeight = g.size.height }
+                                .onChange(of: g.size.height) { _, h in detailHeight = h }
+                        })
+                        .compositingGroup()
+                        .opacity(open ? 1 : 0)
+                        .allowsHitTesting(open)
+                }
+                .clipped()
+        }
+        .padding(.vertical, MissionsPage.stacked ? 6 : 0)
+        // Studio: the row is its own tile and the whole tile darkens under the pointer; elsewhere a soft inset fill
+        .background {
+            if MissionsPage.stacked {
+                RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(Violet.raised)
+                    .overlay(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(hover && !open ? Violet.hoverTint : .clear)
+                        .animation(Violet.hover, value: hover))
+            } else {
+                RoundedRectangle(cornerRadius: 14, style: .continuous).fill(hover && !open ? Violet.fill.opacity(0.6) : .clear).padding(4)
+                    .animation(Violet.hover, value: hover)
+            }
+        }
+        // The hover's quick curve belongs to the tint alone. On the whole row it re-timed the row's text whenever the
+        // pointer crossed a row while the list was opening, so the words slid apart from their tiles.
+        .onHover { hover = $0 }
+        // One unit: when a row above opens, this row moves as a whole. Without it SwiftUI animated each word's own
+        // position and the row's too, so the words travelled twice as far as their tile, slid under the next one and
+        // came back at the end (seen frame by frame with VIOLET_SLOW).
+        .geometryGroup()
+    }
+
+    private var details: some View {
+        // room to read: 12 between the boxes, 18 inside them, a clear step down from the row's title
+        VStack(alignment: .leading, spacing: 12) {
+            // the problem, then what to build: one below the other, each in its own box
+            block("The problem", mission.problem, tile: Violet.problemTile, heading: Violet.problemInk)
+            block("What to build", mission.solution)
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text("The prompt").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
+                    Spacer()
+                    Button(action: copy) {
+                        Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
+                    }
+                    .buttonStyle(Pill(kind: .raised, height: 26))
+                }
+                Text(mission.prompt).font(.system(size: 12, design: .monospaced)).foregroundStyle(Violet.ink)
+                    .lineSpacing(4).fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(18)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: Look.current == .violet ? 6 : 14, style: .continuous).fill(Violet.fill))
+            HStack(spacing: 6) {
+                Button(action: start) { Label(mission.kind == .apps ? "Build it now" : "Plan it with your agent", systemImage: "hammer") }
+                    .buttonStyle(Pill(kind: .dark, height: 32))
+                Link(destination: Mission.repository) { Text("The repository") }.buttonStyle(Pill(kind: .raised, height: 32))
+                Spacer()
+            }
+            .padding(.top, 8)
+        }
+        .padding(.leading, 58)
+        .padding(.trailing, 18)
+        .padding(.bottom, 26)
+        .padding(.top, 10)
+    }
+
+    private func block(_ title: String, _ text: String, tile: Color = Violet.fill, heading: Color = Violet.inkSoft) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(title).font(Violet.text(12).weight(.medium)).foregroundStyle(heading)
+            Text(text).font(Violet.text(13.5)).foregroundStyle(Violet.ink).lineSpacing(4)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: Look.current == .violet ? 6 : 14, style: .continuous).fill(tile))
+    }
+
+    /// a moment of the ring at work on the key, then the mission's chat opens
+    private func start() {
+        withAnimation(Violet.spring) { starting = true }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) {
+            takeOn()
+            starting = false
+        }
+    }
+}
+
+/// A builder on the leaderboard: place, face, name and commits, and the points large.
+private struct LeaderRow: View {
+    let rank: Int
+    let person: Leaderboard.Person
+    var you = false
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Text("\(rank)").font(Violet.text(13).monospacedDigit()).foregroundStyle(Violet.inkFaint).frame(width: 22, alignment: .trailing)
+            AsyncImage(url: URL(string: "https://github.com/\(person.name).png?size=96")) { image in
+                image.resizable().scaledToFill()
+            } placeholder: {
+                Text(String(person.name.prefix(1)).uppercased()).font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity).background(Violet.fill)
+            }
+            .frame(width: 36, height: 36)
+            .clipShape(Violet.round)
+            VStack(alignment: .leading, spacing: 2) {
+                if let url = person.url {
+                    Link(destination: url) { Text(person.name).font(Violet.text(15)).foregroundStyle(Violet.ink) }
+                } else {
+                    Text(person.name).font(Violet.text(15)).foregroundStyle(Violet.ink)
+                }
+                Text(you ? "You · \(person.commits.formatted()) commits" : "\(person.commits.formatted()) commits").font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
+            }
+            Spacer()
+            HStack(alignment: .firstTextBaseline, spacing: 3) {
+                Text(person.points.formatted()).font(Violet.display(rank == 1 ? 30 : 24)).monospacedDigit()
+                Text("pt").font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
+            }
+            .foregroundStyle(Violet.ink)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, MissionsPage.stacked ? 16 : 12)
+        .background { shape }
+        .geometryGroup()
+    }
+
+    /// Studio: each row is its own tile, yours a shade darker, the same corners as the rest. Elsewhere the rows share
+    /// one card and yours is a rounded fill inside it.
+    @ViewBuilder private var shape: some View {
+        if MissionsPage.stacked {
+            ZStack {
+                RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(Violet.raised)
+                if you { RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(Violet.fill) }
+            }
+        } else if you {
+            RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Violet.fill).padding(4)
+        }
+    }
+}

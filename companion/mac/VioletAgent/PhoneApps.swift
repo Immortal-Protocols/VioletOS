@@ -89,27 +89,19 @@ enum PhoneAppCatalog {
         }
     }
 
-    static func customIconURL(for name: String) -> URL? {
+    static func customIconURL(for name: String, in directory: URL) -> URL? {
         guard !name.isEmpty, !name.contains("/"), !name.contains("..") else { return nil }
-        guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
-            return nil
-        }
-        let dir = appSupport.appendingPathComponent("Violet Agent/app-icons", isDirectory: true)
+        guard (try? directory.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false else { return nil }
         for ext in ["jpg", "jpeg", "png"] {
-            let url = dir.appendingPathComponent("\(name).\(ext)")
-            if FileManager.default.fileExists(atPath: url.path) {
-                return url
-            }
+            let url = directory.appendingPathComponent("\(name).\(ext)")
+            if let kind = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+               kind.isRegularFile == true && kind.isSymbolicLink == false { return url }
         }
         return nil
     }
 
-    static func isPersonApp(_ name: String) -> Bool {
-        customIconURL(for: name) != nil
-    }
-
-    static func category(for name: String) -> AppShelfCategory {
-        if customIconURL(for: name) != nil {
+    private static func category(for name: String, hasPortrait: Bool) -> AppShelfCategory {
+        if hasPortrait {
             return .people
         }
         switch name {
@@ -126,7 +118,7 @@ enum PhoneAppCatalog {
         }
     }
 
-    static func rank(for name: String) -> Int {
+    private static func rank(for name: String, hasPortrait: Bool) -> Int {
         switch name {
         // LISTEN, WATCH & LEARN
         case "locomo", "music": return 0
@@ -161,7 +153,7 @@ enum PhoneAppCatalog {
         case "buzz": return 0
         case "phone": return 1
         case "contacts": return 2
-        default: return customIconURL(for: name) != nil ? 0 : 20
+        default: return hasPortrait ? 0 : 20
         }
     }
 
@@ -215,7 +207,7 @@ enum PhoneAppCatalog {
         }
     }
 
-    static func sections(for apps: [PhoneApp], search: String = "") -> [(category: AppShelfCategory, apps: [PhoneApp])] {
+    static func sections(for apps: [PhoneApp], iconDirectory: URL, search: String = "") -> [(category: AppShelfCategory, apps: [PhoneApp])] {
         let needle = search.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let filtered = apps.enumerated().filter { _, app in
             guard !needle.isEmpty else { return true }
@@ -224,12 +216,13 @@ enum PhoneAppCatalog {
                 || displayLabel(for: app).lowercased().contains(needle)
         }
 
+        let portraits = Set(filtered.map(\.element.name).filter { customIconURL(for: $0, in: iconDirectory) != nil })
         return AppShelfCategory.allCases.compactMap { cat in
             let matches = filtered
-                .filter { _, app in category(for: app.name) == cat }
+                .filter { _, app in category(for: app.name, hasPortrait: portraits.contains(app.name)) == cat }
                 .sorted { lhs, rhs in
-                    let lr = rank(for: lhs.element.name)
-                    let rr = rank(for: rhs.element.name)
+                    let lr = rank(for: lhs.element.name, hasPortrait: portraits.contains(lhs.element.name))
+                    let rr = rank(for: rhs.element.name, hasPortrait: portraits.contains(rhs.element.name))
                     return lr != rr ? lr < rr : lhs.offset < rhs.offset
                 }
                 .map(\.element)

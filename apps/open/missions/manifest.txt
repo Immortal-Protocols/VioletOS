@@ -1,2 +1,2 @@
-caps:
-tmp: .faceplate-ask .faceplate-open
+caps: net
+tmp: .faceplate-ask .faceplate-open .faceplate-send

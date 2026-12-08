@@ -174,7 +174,11 @@ def cargo_build_env(arch):
         f"AR_{key}": str(bins[0] / "llvm-ar"),
         f"CFLAGS_{key}": a["cflags"],
         f"CARGO_TARGET_{key.upper()}_LINKER": str(lld),
-        f"CARGO_TARGET_{key.upper()}_RUSTFLAGS": " ".join(["-C", "linker-flavor=ld.lld", *a["cpu"], *pie_flags(rustc, arch=arch)]),
+        # Cargo splits CARGO_TARGET_<triple>_RUSTFLAGS on spaces, and the start
+        # files' paths may have some; the encoded form is split on \x1f only.
+        # With --target (every caller passes it) it applies to the target's
+        # crates alone, not to build scripts.
+        "CARGO_ENCODED_RUSTFLAGS": "\x1f".join(map(str, ["-C", "linker-flavor=ld.lld", *a["cpu"], *pie_flags(rustc, arch=arch)])),
         "CARGO_TARGET_DIR": str(ROOT / "build/open-cargo"),
         "RUSTC": str(rustc),
     })
@@ -405,9 +409,12 @@ def musl_loader(arch="aarch32"):
     # A loader built before LOADER_SEGMENTS (or from other sources) is redone whole.
     if work.exists():
         shutil.rmtree(work)
+    t = t.plain()   # musl's configure and Makefile split paths with spaces
+    work = t.work / "musl-shared"
     source = loader_source(build_python.fetch(build_python.MUSL, t.work), t.work / "musl-loader-src")
     b = build_python.ndk_bin()
-    builtins = build_python.builtins_for(t, b)
+    builtins = build_python.plain(build_python.builtins_for(t, b))
+    b = build_python.plain(b)
     tools = {"AR": str(b / "llvm-ar"), "RANLIB": str(b / "llvm-ranlib")}
     work.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, CC=f"{b / 'clang'} {t.flags}", **tools)
@@ -602,7 +609,7 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
     # the apps (VIOLET_LASTBOOK_MAP: a .vmap, or a Lastbook map database that is packed here;
     # empty ships no map). Every map is OpenStreetMap data under the ODbL: its notice ships
     # beside it, always, whichever map it is.
-    map_file = os.environ.get("VIOLET_LASTBOOK_MAP", ROOT / "apps/lib/atlas/maps/berlin.vmap")
+    map_file = os.environ.get("VIOLET_LASTBOOK_MAP", "" if "maps" in skip else ROOT / "apps/lib/atlas/maps/berlin.vmap")
     if map_file:
         from pack_lastbook import pack
         src = Path(map_file)
@@ -633,8 +640,13 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
             continue
         if (app / "Cargo.toml").exists():
             if cargo_out is None:
-                cargo_out = build_cargo(work, arch)
-            files[f"apps/{app.name}"] = ((cargo_out / cargo_package(app)).read_bytes(), 0o100755)
+                try:
+                    cargo_out = build_cargo(work, arch)
+                except (SystemExit, subprocess.CalledProcessError) as e:
+                    print(f"skipping the Rust apps: {e}", file=sys.stderr)
+                    cargo_out = False
+            if cargo_out:
+                files[f"apps/{app.name}"] = ((cargo_out / cargo_package(app)).read_bytes(), 0o100755)
             continue
         if (app / "main.go").exists():
             binary = work / app.name
@@ -734,12 +746,14 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
     if len(blob) > LIMIT:
         raise SystemExit(f"open apps image is {len(blob)} bytes; the window holds {LIMIT}")
     if compress:
-        import struct
-        from zopfli.gzip import compress as pack_gzip
-
-        # Firmware and the catalog share the space below the stock device tree.
-        # Keep the existing gzip wire format and spend the extra work on the host.
-        packed = pack_gzip(bytes(blob), numiterations=2)
+        import gzip, struct
+        try:
+            from zopfli.gzip import compress as pack_gzip
+            # Firmware and the catalog share the space below the stock device tree.
+            # Keep the existing gzip wire format and spend the extra work on the host.
+            packed = pack_gzip(bytes(blob), numiterations=2)
+        except ModuleNotFoundError:
+            packed = gzip.compress(bytes(blob), compresslevel=9, mtime=0)
         blob = b"VGZ1" + struct.pack("<I", len(packed)) + packed
     out.write_bytes(blob)
     print(f"open apps image: {len(files)} files, {len(blob)} bytes -> {out}")

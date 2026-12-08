@@ -133,8 +133,27 @@ pub struct Status {
     pub update_ready: bool,
     /// The agent is paired with a Mac (it says so in "agent.ui": "1|…").
     pub agent_paired: bool,
+    pub screen_access: bool,
+    pub screen_pair_ready: bool,
+    pub screen_save_failed: bool,
     /// The relay the agent reaches its Mac through, as a host name (Settings › Agent › Relay).
     pub relay_at: String,
+    pub cell_available: bool,
+    pub cell_enabled: bool,
+    pub cell_probe: bool,
+    pub cell_default: bool,
+    pub cell_state: String,
+    pub cell_sim: String,
+    pub cell_reg: String,
+    pub cell_bars: u8,
+    pub cell_rsrp: i16,
+    pub cell_carrier: String,
+    pub cell_plmn: String,
+    pub cell_apn: String,
+    pub cell_ip_mode: String,
+    pub cell_clat: bool,
+    pub cell_ipv4: String,
+    pub cell_iccid: String,
 }
 
 /// The days and months as Faceplate's Date and time page writes them (en-GB, lowercase by
@@ -201,6 +220,64 @@ pub fn link_value(s: &Status) -> String {
     if parts.is_empty() { "Not linked".into() } else { parts.join(" · ") }
 }
 
+fn decode_hex_utf8(hex: &str) -> String {
+    let bytes = hex.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let Ok(s) = core::str::from_utf8(pair) else { return String::new() };
+        let Ok(b) = u8::from_str_radix(s, 16) else { return String::new() };
+        out.push(b);
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
+pub fn cellular_status_parse(s: &mut Status, text: &str) {
+    let f = violet::fields(text);
+    s.cell_available = f.get("available").is_some_and(|v| v == "1");
+    s.cell_enabled = f.get("enabled").is_some_and(|v| v == "1");
+    s.cell_probe = f.get("probe").is_some_and(|v| v == "1");
+    s.cell_default = f.get("default").is_some_and(|v| v == "1");
+    s.cell_state = f.get("state").cloned().unwrap_or_default();
+    s.cell_sim = f.get("sim").cloned().unwrap_or_default();
+    s.cell_reg = f.get("reg").cloned().unwrap_or_default();
+    s.cell_bars = f.get("bars").and_then(|v| v.parse().ok()).unwrap_or(0);
+    s.cell_rsrp = f.get("rsrp").and_then(|v| v.parse().ok()).unwrap_or(0);
+    s.cell_plmn = f.get("plmn").filter(|v| *v != "-").cloned().unwrap_or_default();
+    s.cell_carrier = f.get("carrier").map(|h| decode_hex_utf8(h)).unwrap_or_default();
+    s.cell_apn = f.get("apn").cloned().unwrap_or_default();
+    s.cell_ip_mode = f.get("ip").cloned().unwrap_or_else(|| String::from("auto"));
+    s.cell_clat = f.get("clat").is_some_and(|v| v == "1");
+    s.cell_ipv4 = f.get("v4").filter(|v| *v != "0.0.0.0").cloned().unwrap_or_default();
+    s.cell_iccid = f.get("iccid").cloned().unwrap_or_default();
+}
+
+pub fn cellular_summary(s: &Status) -> String {
+    if !s.cell_available {
+        return String::from("Unavailable");
+    }
+    if !s.cell_enabled {
+        return String::from(if s.cell_probe { "Probing" } else { "Off" });
+    }
+    match s.cell_sim.as_str() {
+        "absent" => return String::from("No SIM"),
+        "pin" => return String::from("PIN required"),
+        "puk" | "error" => return String::from("SIM error"),
+        _ => {}
+    }
+    if s.cell_state == "online" || s.cell_default {
+        if !s.cell_carrier.is_empty() {
+            return format!("{} \u{00b7} LTE", s.cell_carrier);
+        }
+        return String::from("LTE");
+    }
+    match s.cell_state.as_str() {
+        "connecting" => String::from("Connecting\u{2026}"),
+        "attaching" => String::from("Searching\u{2026}"),
+        _ if s.cell_reg == "searching" => String::from("Searching\u{2026}"),
+        _ => String::from("Not connected"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,5 +295,19 @@ mod tests {
         assert_eq!(parse_shield_mode("mode=strict quarantined=- denied=0 reported=0 scored=0 warned=0 model=00000000\n"), Some(2));
         assert_eq!(parse_shield_mode("mode=enforce quarantined=maps"), Some(1));
         assert_eq!(parse_shield_mode("ok"), None);
+    }
+
+    #[test]
+    fn cellular_status_line_parses_into_summary_and_fields() {
+        let mut st = Status::default();
+        cellular_status_parse(
+            &mut st,
+            "available=1 enabled=1 probe=0 default=1 state=online sim=ready reg=home ps=1 rat=lte bars=4 rsrp=-89 rssi=-65 plmn=310-260 carrier=542d4d6f62696c65 apn=fast.t-mobile.com ip=v6 wds=2 clat=1 mtu=1420 v4=192.0.0.4 wds_err=0 iccid=8901260\n",
+        );
+        assert!(st.cell_available && st.cell_enabled && st.cell_clat && st.cell_default);
+        assert_eq!(st.cell_carrier, "T-Mobile");
+        assert_eq!(st.cell_bars, 4);
+        assert_eq!(st.cell_apn, "fast.t-mobile.com");
+        assert_eq!(cellular_summary(&st), "T-Mobile \u{00b7} LTE");
     }
 }

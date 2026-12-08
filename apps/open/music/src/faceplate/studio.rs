@@ -923,7 +923,29 @@ mod tests {
     }
 
     fn scene<'a>(view: &'a View, tracks: &'a [Track], filtered: &'a [usize], current: Option<&'a Track>) -> Scene<'a> {
-        Scene { view, tracks, filtered, current, playing: false, pos_ms: 0, bands: [0.; BANDS], level: 0., volume: 12 }
+        static OFFLINE: crate::sync::LinkMode = crate::sync::LinkMode::Offline;
+        static EMPTY: std::sync::OnceLock<std::collections::HashSet<String>> = std::sync::OnceLock::new();
+        Scene {
+            view,
+            tracks,
+            filtered,
+            local_ids: EMPTY.get_or_init(Default::default),
+            current,
+            downloading_id: None,
+            playing: false,
+            pos_ms: 0,
+            bands: [0.; BANDS],
+            level: 0.,
+            volume: 12,
+            link: &OFFLINE,
+            sync_msg: "",
+            mac_status: "",
+            gen_mode: 0,
+            gen_station: 10,
+            gen_length: 0,
+            gen_count: 5,
+            gen_picker: None,
+        }
     }
 
     fn studio() -> std::sync::MutexGuard<'static, ()> {

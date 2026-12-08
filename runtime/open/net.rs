@@ -54,10 +54,12 @@ fn base() -> usize {
 pub mod host {
     use std::cell::RefCell;
     /// The bytes the supervisor maps.
-    #[cfg(not(wide_sockets))]
+    #[cfg(not(any(wide_sockets, fogona_wide_sockets)))]
     pub const BYTES: usize = 0xd0000;
     #[cfg(wide_sockets)]
     pub const BYTES: usize = 0x24d000;
+    #[cfg(fogona_wide_sockets)]
+    pub const BYTES: usize = 0xa43000;
     std::thread_local!(static PAGES: RefCell<Vec<u32>> = RefCell::new(Vec::new()));
     pub fn base() -> usize {
         PAGES.with(|p| {
@@ -87,14 +89,22 @@ pub mod host {
     }
 }
 pub const SLOTS: usize = slots::SLOTS;
+#[cfg(not(any(wide_sockets, fogona_wide_sockets)))]
 const TX: u32 = 8192;
+#[cfg(wide_sockets)]
+const TX: u32 = 8192;
+#[cfg(fogona_wide_sockets)]
+const TX: u32 = 65536;
+const _: () = assert!(TX & (TX - 1) == 0);
 /// The receive ring, which is also each connection's TCP window in Radio
-/// (lwipopts.h): 64 KiB on the AArch64 handsets (`wide_sockets`, Radio's
-/// VIOLET_WIDE_SOCKETS), which maps the larger region; 16 KiB elsewhere.
-#[cfg(not(wide_sockets))]
+/// (lwipopts.h): 256 KiB on Moto G Play 2024 (`fogona_wide_sockets`), 64 KiB
+/// on Moto G Pure (`wide_sockets`), and 16 KiB elsewhere.
+#[cfg(not(any(wide_sockets, fogona_wide_sockets)))]
 const RX: u32 = 16384;
 #[cfg(wide_sockets)]
 const RX: u32 = 65536;
+#[cfg(fogona_wide_sockets)]
+const RX: u32 = 262144;
 const STRIDE: usize = (TX + RX) as usize;
 const MAGIC: u32 = 0x3254_454e;
 /// Slot headers: where they start, and the size of one.
@@ -102,12 +112,16 @@ const HEADERS: usize = 0x1000;
 const HEADER: usize = 512;
 /// The name field of a header: from byte 64, NUL-terminated.
 const NAME: usize = 256;
+// After the name, Radio publishes whether lwIP still owns outgoing payload.
+const TX_PENDING: usize = (64 + NAME) / 4;
 /// Rings: the first run of slots, how many it holds, and the second run.
 const RINGS_A: usize = 0x5000;
-#[cfg(not(wide_sockets))]
+#[cfg(not(any(wide_sockets, fogona_wide_sockets)))]
 const FIRST: usize = 9;
 #[cfg(wide_sockets)]
 const FIRST: usize = 3;
+#[cfg(fogona_wide_sockets)]
+const FIRST: usize = 0;
 const RINGS_B: usize = 0x4_3000;
 pub const CMD_CONNECT: u32 = 1;
 pub const CMD_CLOSE: u32 = 2;
@@ -148,6 +162,7 @@ fn get(slot: usize, i: usize) -> u32 {
 fn set(slot: usize, i: usize, v: u32) {
     unsafe { word(slot, i).write_volatile(v) }
 }
+#[allow(unused_comparisons)]
 fn tx(slot: usize) -> *mut u8 {
     (base() + if slot < FIRST { RINGS_A + slot * STRIDE } else { RINGS_B + (slot - FIRST) * STRIDE }) as *mut u8
 }
@@ -208,17 +223,25 @@ pub fn close(slot: usize) {
     // (linger_tick). As on Linux, `send` then `close` (or exit) delivers
     // what was sent, a datagram included.
     let stream = matches!(get(slot, 1), CMD_CONNECT | CMD_ACCEPT);
-    if (stream || get(slot, 1) == CMD_UDP) && taken(slot) && get(slot, 3) == OPEN && get(slot, 7) != get(slot, 8) {
+    let state = get(slot, 3);
+    let stream_active = stream && matches!(state, OPEN | PEER_CLOSED);
+    let datagram_active = get(slot, 1) == CMD_UDP && state == OPEN;
+    let queued = get(slot, 7) != get(slot, 8);
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+    let wait_peer_ack = stream && state == PEER_CLOSED && get(slot, TX_PENDING) != 0;
+    if taken(slot) && (((stream_active || datagram_active) && queued) || wait_peer_ack) {
         let l = lingering();
         if l.0 & (1 << slot) == 0 {
-            if stream {
-                set(slot, 11, 1);
-            }
+            if stream { set(slot, 11, 1); }
             l.0 |= 1 << slot;
             l.1[slot] = super::sys::now_ns() + LINGER_NS;
-            return;
         }
+        return;
     }
+    finish_close(slot);
+}
+
+fn finish_close(slot: usize) {
     lingering().0 &= !(1 << slot);
     set(slot, 1, CMD_CLOSE);
     core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
@@ -261,14 +284,15 @@ fn lingering() -> &'static mut (u32, [u64; SLOTS]) {
 /// Finish the closes that were waiting: sent and answered with the peer's
 /// close, failed, or out of time. Run from the loop.
 pub fn linger_tick(now: u64) {
-    let l = lingering();
+    let pending = lingering().0;
     for slot in 0..SLOTS {
-        if l.0 & (1 << slot) != 0
-            && ((get(slot, 7) == get(slot, 8) && (get(slot, 3) != OPEN || get(slot, 1) == CMD_UDP))
-                || get(slot, 3) == FAILED
-                || now > l.1[slot])
-        {
-            close(slot);
+        if pending & (1 << slot) == 0 { continue; }
+        let empty = get(slot, 7) == get(slot, 8);
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
+        let state = get(slot, 3);
+        let finished = get(slot, 1) == CMD_UDP || (state == PEER_CLOSED && get(slot, TX_PENDING) == 0);
+        if (empty && finished) || state == FAILED || now > lingering().1[slot] {
+            finish_close(slot);
         }
     }
 }
@@ -426,8 +450,13 @@ impl Net {
     pub fn send(&mut self, slot: usize, data: &[u8]) -> usize {
         let n = (self.tx_space(slot) as usize).min(data.len());
         let head = get(slot, 7);
-        for (k, b) in data[..n].iter().enumerate() {
-            unsafe { tx(slot).add((head.wrapping_add(k as u32) % TX) as usize).write_volatile(*b) };
+        let start = (head & (TX - 1)) as usize;
+        let first = n.min(TX as usize - start);
+        unsafe {
+            core::ptr::copy_nonoverlapping(data.as_ptr(), tx(slot).add(start), first);
+            if first < n {
+                core::ptr::copy_nonoverlapping(data.as_ptr().add(first), tx(slot), n - first);
+            }
         }
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
         set(slot, 7, head.wrapping_add(n as u32));
@@ -443,11 +472,18 @@ impl Net {
     /// (the network bridge reads into its window): how many.
     pub fn recv_into(&mut self, slot: usize, out: &mut [u8]) -> usize {
         let n = (self.rx_ready(slot) as usize).min(out.len());
+        if n == 0 { return 0; }
         core::sync::atomic::fence(core::sync::atomic::Ordering::Acquire);
         let tail = get(slot, 10);
-        for (k, o) in out[..n].iter_mut().enumerate() {
-            *o = unsafe { rx(slot).add((tail.wrapping_add(k as u32) % RX) as usize).read_volatile() };
+        // Radio published these bytes before its head, and cannot reuse their
+        // storage until we publish the tail. The socket window is shared RAM.
+        let start = (tail % RX) as usize;
+        let first = n.min(RX as usize - start);
+        unsafe {
+            core::ptr::copy_nonoverlapping(rx(slot).add(start), out.as_mut_ptr(), first);
+            core::ptr::copy_nonoverlapping(rx(slot), out.as_mut_ptr().add(first), n - first);
         }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
         set(slot, 10, tail.wrapping_add(n as u32));
         n
     }
@@ -515,6 +551,7 @@ impl Net {
         set(slot, 10, tail.wrapping_add((body + 2) as u32));
         Some(((ip, port), n))
     }
+    pub fn send_closed(&self, slot: usize) -> bool { get(slot, 11) != 0 }
     pub fn shutdown_send(&mut self, slot: usize) {
         if get(slot, 11) == 0 {
             set(slot, 11, 1);

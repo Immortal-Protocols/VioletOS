@@ -803,14 +803,20 @@ fn setting_key(k: &str) -> bool {
 }
 
 /// High-frequency live IPC keys (Home <-> Agent UI state) live strictly in RAM
-/// instead of persisting to UFS flash storage on every tick.
+/// instead of persisting to UFS flash storage on every tick, as do the "ui."
+/// hand-offs between apps (Home's "ui.settings wifi" opens Settings at Wi-Fi).
 fn is_ephemeral_setting(k: &str) -> bool {
     // "sound.<app>": the level of the sound an application makes or hears, about thirty
     // times a second, so that its tile on Home can move with it (Faceplate round 15).
-    k.starts_with("agent.") || k.starts_with("sound.")
+    // "ui.*": transient UI navigation hints (e.g. "ui.settings wifi" from Home setup).
+    k.starts_with("agent.") || k.starts_with("sound.") || k.starts_with("ui.")
 }
 
 impl Runtime {
+    /// The voice agent has a Mac: "peer" in its state, /data/agent.
+    pub fn agent_paired(&self) -> bool {
+        self.fs.with("/data/agent", |d| d.split(|&b| b == b'\n').any(|l| l.starts_with(b"peer "))) == Some(true)
+    }
     fn settings_text(&self) -> String {
         self.fs.with(SETTINGS, |d| String::from_utf8_lossy(d).into_owned()).unwrap_or_default()
     }
@@ -858,7 +864,7 @@ impl Runtime {
         }
         // A paired voice agent starts behind Home, so it hears the user without
         // being opened first (its state is /data/agent; "peer" once paired).
-        let paired = agent && self.fs.with("/data/agent", |d| d.split(|&b| b == b'\n').any(|l| l.starts_with(b"peer "))) == Some(true);
+        let paired = agent && self.agent_paired();
         if paired && self.fs.stat(super::appstore::INSTALLER).is_some() {
             match self.launch(super::appstore::INSTALLER, &[], None) {
                 Ok(_) => crate::log!("started the agent in the background"),
@@ -2257,7 +2263,10 @@ impl Runtime {
                 match net.state(*slot).0 {
                     super::net::CONNECTING => 0,
                     super::net::OPEN => (net.rx_ready(*slot) > 0) as u32 | if net.tx_space(*slot) > 0 { 4 } else { 0 },
-                    super::net::PEER_CLOSED => 1 | 0x10 | if net.rx_ready(*slot) > 0 { 0 } else { 0 } | 4,
+                    // EOF is readable even after the ring drains. The peer's FIN
+                    // closes only the read half; the send ring still has normal backpressure.
+                    super::net::PEER_CLOSED => 1 | 0x2000 | if net.send_closed(*slot) { 0x10 | 4 }
+                        else if net.tx_space(*slot) != 0 { 4 } else { 0 },
                     _ => 1 | 4 | 8 | 0x10,
                 }
             }
@@ -2398,12 +2407,12 @@ impl Runtime {
             Kind::Tcp { slot: None, .. } => return -107, // ENOTCONN
             Kind::Tcp { slot: Some(slot), .. } => {
                 let slot = *slot;
-                let (state, error) = self.net.state(slot);
                 let got = self.net.recv(slot, len as usize);
                 if !got.is_empty() {
                     super::sockets::touch(slot);
                 }
                 if got.is_empty() {
+                    let (state, error) = self.net.state(slot);
                     return match state {
                         super::net::PEER_CLOSED => 0,
                         super::net::FAILED => -error.max(1),
@@ -2602,6 +2611,12 @@ impl Runtime {
                 let admin = self.holds(i, Cap::WifiAdmin);
                 self.wifi.relay(admin, &mut words)
             }
+            // Cellular data modem, APN and SIM status (runtime/open/wifi.rs).
+            Some("cellular") => {
+                let admin = self.holds(i, Cap::WifiAdmin);
+                let now_s = (super::timesync::wall_ns(sys::now_ns()) / 1_000_000_000) as u32;
+                self.wifi.cellular_cmd(&mut self.fs, admin, &mut words, now_s)
+            }
             // Bring an app to the front, starting it if it is not running.
             Some("open") => match words.next() {
                 Some(path) => {
@@ -2637,22 +2652,111 @@ impl Runtime {
             Some("frames") => alloc::format!("{} {}", super::touch::describe(&self.ring), self.frames.report(sys::now_ns())),
             // `bench tap X Y N`: N synthetic presses on the app in front;
             // `bench drag X Y DY N`: N drags of DY pixels over 250 ms each.
-            // The agent's eyes and finger, for the owner's requests ("open my timer and start it"):
-            // "screenshot" writes what the panel shows, at half size (360 x 800 RGB), to
-            // /tmp/.agent-screen; "gesture X1 Y1 X2 Y2 MS" touches the screen (a tap when the
-            // points are the same). Only the agent (/apps/agent) may use them.
+            // The foreground app's name, without capturing any pixels (agent only).
+            Some("front") => {
+                let image_agent = self.apps[i].as_ref().is_some_and(|a| {
+                    !a.new_hash && !self.fs.from_layer(&a.path) && a.path == super::appstore::INSTALLER
+                });
+                if !image_agent {
+                    return String::from("error only the agent may query the foreground app\n");
+                }
+                if !self.focused || super::trusted_ui::locked() || super::trusted_ui::covers() || self.power.asleep {
+                    return String::from("error unavailable\n");
+                }
+                let front = self.foreground.and_then(|f| self.apps[f].as_ref()).map_or("apps", |a| a.name.as_str());
+                return alloc::format!("ok {}\n", front);
+            }
+            // Explicit screen-share control: revoke immediately or query active share.
+            Some("screen-access") => {
+                let app = self.apps[i].as_ref().unwrap();
+                let image = !app.new_hash && !self.fs.from_layer(&app.path);
+                return self.screen_access_command(app.pid, image && app.path == super::wifi::SETTINGS_APP, image && app.path == super::appstore::INSTALLER, words)
+            }
+            Some("screen-share") => match words.next() {
+                Some("stop") => {
+                    super::trusted_ui::screen_share_revoke();
+                    self.cancel_display_capture();
+                    let _ = self.fs.unlink("/tmp/.agent-screen", false);
+                    return String::from("ok\n");
+                }
+                Some("status") => {
+                    return match super::trusted_ui::screen_share_active() {
+                        Some((_, owner, one_shot)) => alloc::format!("active {} {}\n", owner, if one_shot { "once" } else { "app" }),
+                        None => String::from("off\n"),
+                    };
+                }
+                _ => return String::from("error usage: screen-share stop|status\n"),
+            },
+            // The agent's eyes and finger, for the owner's requests:
+            // "screenshot [once|app]" captures ONLY the explicitly user-authorized foreground
+            // app's own private Surface (never Display scanout, never sensitive system UI,
+            // never unrelated apps, never without Display-verified consent) into
+            // /tmp/.agent-screen; "gesture X1 Y1 X2 Y2 MS" touches the screen.
+            // Only the boot-image agent (/apps/agent) may use them.
             Some(verb @ ("screenshot" | "gesture")) => {
-                let path = self.apps[i].as_ref().map_or(String::new(), |a| a.path.clone());
-                if path != super::appstore::INSTALLER {
+                let image_agent = self.apps[i].as_ref().is_some_and(|a| {
+                    !a.new_hash && !self.fs.from_layer(&a.path) && a.path == super::appstore::INSTALLER
+                });
+                if !image_agent {
                     return String::from("error only the agent sees and touches the screen\n");
                 }
-                if !self.focused {
+                if verb == "screenshot" && words.clone().next() == Some("display") {
+                    words.next();
+                    let requester = self.apps[i].as_ref().unwrap().pid;
+                    return self.screenshot_display(requester, words);
+                }
+                if verb == "screenshot" {
+                    // Always clear any previously staged frame before checking authorization.
+                    let _ = self.fs.unlink("/tmp/.agent-screen", false);
+                }
+                if !self.focused || super::trusted_ui::locked() || super::trusted_ui::covers() || self.power.asleep {
                     return String::from("error the open apps are not on screen\n");
                 }
                 if verb == "screenshot" {
-                    let mut rgb = Vec::with_capacity(360 * 800 * 3);
+                    let one_shot = match words.next() {
+                        None | Some("app") => false,
+                        Some("once") => true,
+                        _ => return String::from("error usage: screenshot [app|once]\n"),
+                    };
+                    let Some(fg) = self.foreground else {
+                        return String::from("error no_foreground_app\n");
+                    };
+                    let Some((fg_pid, fg_owner, fg_name)) = self.apps[fg].as_ref().map(|a| (a.pid, a.owner.clone(), a.name.clone())) else {
+                        return String::from("error no_foreground_app\n");
+                    };
+                    let fg_image = self.profile(fg).origin == super::policy::Origin::Image;
+                    let fg_priv = fg_image
+                        && (self.holds(fg, Cap::System)
+                            || self.holds(fg, Cap::WifiAdmin)
+                            || self.holds(fg, Cap::Hci)
+                            || self.holds(fg, Cap::Biometrics));
+                    if !super::sysui::screen_share_target_allowed(&fg_owner, fg_image, fg_priv) {
+                        return String::from("error sensitive_ui\n");
+                    }
+                    match super::trusted_ui::screen_share_consume(fg_pid, &fg_owner) {
+                        Ok(_) => {}
+                        Err("wrong_app") => return String::from("error wrong_app\n"),
+                        Err("revoked") => return String::from("error revoked\n"),
+                        Err(_) => {
+                            let reason = self.request_screen_share(fg, one_shot);
+                            return alloc::format!("error {}\n", reason);
+                        }
+                    }
+                    let Some(s) = self.apps[fg].as_ref().and_then(|a| a.surface.as_ref()) else {
+                        return String::from("error no_frame\n");
+                    };
+                    if !s.has_frame {
+                        return String::from("error no_frame\n");
+                    }
+                    let cap_bytes = (WIDTH / 2) * (HEIGHT / 2) * 3;
+                    let mut rgb = Vec::new();
+                    if rgb.try_reserve_exact(cap_bytes).is_err() {
+                        return String::from("error no_memory\n");
+                    }
+                    let mut row = [0u32; WIDTH];
+                    let base = s.shown as usize * BUFFER_BYTES;
                     for y in (0..HEIGHT).step_by(2) {
-                        let row = unsafe { core::slice::from_raw_parts((super::scanout::latest() as *const u32).add(y * WIDTH), WIDTH) };
+                        s.copy_span(base + y * STRIDE, row.as_mut_ptr() as usize, STRIDE);
                         for &p in row.iter().step_by(2) {
                             rgb.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
                         }
@@ -2660,8 +2764,7 @@ impl Runtime {
                     if let Some(f) = self.fs.writable("/tmp/.agent-screen", true, true, 0) {
                         *f = rgb;
                     }
-                    let front = self.foreground.and_then(|f| self.apps[f].as_ref()).map_or("apps", |a| a.name.as_str());
-                    return alloc::format!("ok 360 800 {} {} {}\n", WIDTH, HEIGHT, front);
+                    return alloc::format!("ok {} {} {} {} {}\n", WIDTH / 2, HEIGHT / 2, WIDTH, HEIGHT, fg_name);
                 }
                 let v: Vec<i32> = words.map(|w| w.parse::<i32>().unwrap_or(-1)).collect();
                 let inside = |x: i32, y: i32| (0..WIDTH as i32).contains(&x) && (0..HEIGHT as i32).contains(&y);
@@ -2819,6 +2922,14 @@ impl Runtime {
                         if key == "fp.agentDrop" || key == "fp.form" {
                             super::trusted_ui::drop_top_set();
                         }
+                        if key == "time.city" {
+                            if let Ok(city) = value.parse::<usize>() {
+                                super::trusted_ui::time_city_set(city);
+                            }
+                        }
+                        if key == "time.24h" {
+                            super::trusted_ui::time_24h_set(matches!(value, "1" | "on" | "true"));
+                        }
                         let mut lines: Vec<String> = self.settings_text().lines()
                             .filter(|l| l.split_once('=').map_or(false, |(k, _)| k != key)).map(String::from).collect();
                         lines.push(alloc::format!("{}={}", key, value));
@@ -2863,14 +2974,16 @@ impl Runtime {
             Some("status") => {
                 let power = request(GET, POWER, 0);
                 let volume = request(GET, VOLUME, 0);
-                // listening=1 while the agent holds the microphone (in front or not).
+                // listening=1 while the agent holds the microphone (in front or not);
+                // paired=1 once the agent has a Mac (Home asks to pair until then).
                 alloc::format!(
-                    "battery={} volume={} headphones={} focused={} listening={} emulator={}{}{}\n",
+                    "battery={} volume={} headphones={} focused={} listening={} paired={} emulator={}{}{}\n",
                     if power.op == OK { power.value as i32 } else { -1 },
                     if volume.op == OK { volume.value as i32 } else { -1 },
                     (volume.op == OK && volume.arg & AUDIO_HEADPHONES != 0) as u32,
                     (self.focused && self.foreground == Some(i)) as u32,
                     self.background_listener().is_some() as u32,
+                    self.agent_paired() as u32,
                     (!cfg!(any(moto_board, fogona_board))) as u32,
                     // Display prints the band (and the agent's edge) over the app's own top rows:
                     // an app leaves its own edge to it (the agent's screen)

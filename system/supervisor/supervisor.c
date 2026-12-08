@@ -138,7 +138,9 @@ _Static_assert(PM_SLOT_TABLES != FAULT_SLOT && PM_SLOT_KERNEL2 != FAULT_SLOT &&
 // the 32-bit Open Runtime keeps its sockets itself and its catalog has no bridge.
 // The open apps' socket region (runtime/open/net.rs): wider rings on the
 // AArch64 handsets (see where they are mapped; fogona_supervisor.h's rows).
-#if (defined(VIOLET_MOTO) && VM_AARCH64) || defined(VIOLET_FOGONA)
+#ifdef VIOLET_FOGONA
+#define NET_EXTENT 0xa43000u
+#elif defined(VIOLET_MOTO) && VM_AARCH64
 #define NET_EXTENT 0x24d000u
 #else
 #define NET_EXTENT 0xd0000u
@@ -603,7 +605,7 @@ static void private_page(struct process *p, unsigned va,
 // record, violetfs/seal.rs) went past 32 KiB on AArch64. 128 KiB since the
 // eMMC's multi-block runs: their batches put Storage about 2 KiB past 48 KiB
 // on the phone (a VM fault at 0x023f37b0, November 29, 2026). Radio's stack is
-// separate too, and so is every other own_stack service's (two pages at
+// separate too, and so is every other own_stack service's (at
 // SERVICE_STACK_TOP, clear of the private RAM at 0x02800000), so their
 // packages may use the whole SERVICE_WINDOW.
 enum { STORAGE_STACK_TOP = 0x02400000, STORAGE_STACK_PAGES = 32 };
@@ -672,6 +674,11 @@ static void prepare_process(unsigned id) {
   // Audio keeps the microphone recording in 128 KiB of zeroed private RAM.
   if (id == AUDIO)
     for (unsigned off = 0; off < 0x20000; off += PAGE) private_page(p, 0x02800000 + off, 0, 0, false);
+  // Display's consent snapshot is private, zeroed, and never mapped into
+  // Open Runtime. Size is SNAPSHOT_BYTES in runtime/protocol.rs, rounded up.
+  if (id == DISPLAY)
+    for (unsigned off = 0; off < (720u / 2u) * (1600u / 2u) * 3u; off += PAGE)
+      private_page(p, 0x02800000 + off, 0, 0, false);
   // The Sentinel's heap: zeroed, private.
   if (id == SENTINEL)
     for (unsigned off = 0; off < SENTINEL_HEAP_BYTES; off += PAGE) private_page(p, SENTINEL_HEAP + off, 0, 0, false);
@@ -703,7 +710,7 @@ static void prepare_process(unsigned id) {
 #endif
 #ifdef FOGONA_WLAN_LOADER
   if (pkg->id == RADIO && pkg->abi == (5 | ABI_ARCH))
-    for (unsigned off = 0; off < 0x40000; off += PAGE) private_page(p, 0x02800000 + off, 0, 0, false);
+    for (unsigned off = 0; off < 0x100000; off += PAGE) private_page(p, 0x02800000 + off, 0, 0, false);
 #endif
   if (id == STORAGE) {
     for (unsigned i = 1; i <= STORAGE_STACK_PAGES; i++)
@@ -718,7 +725,9 @@ static void prepare_process(unsigned id) {
       private_page(p, OPEN_STACK_TOP - i * PAGE, 0, 0, false);
   } else if (id == BT) {
     // Its stack is the heap section's last 64 KiB (above).
-  } else if (id == FINGERPRINT) {
+  } else if (id == FINGERPRINT || id == DISPLAY) {
+    // Display's AArch64 overlay painting can exceed two pages. Keep a
+    // guard page below the enlarged stack, like the other private stacks.
     for (unsigned i = 1; i <= 4; i++)
       private_page(p, stack_top(id) - i * PAGE, 0, 0, false);
   } else {
@@ -1555,11 +1564,16 @@ static void procmgr_setup(struct task *t, struct task *pm) {
   give_pm(PM_SLOT_AUTHORITY, pm->thread);
   // It runs while the Open Runtime waits for its answer: at the runtime's priority.
   check(seL4_TCB_SetPriority(pm->thread, seL4_CapInitThreadTCB, OPEN_EVENT_PRIORITY));
-  // The endpoint app threads fault to: the Open Runtime receives on it, the
-  // process manager mints a badged copy into each app's CNode.
+  // The endpoint app threads fault to: the Open Runtime receives on it (and
+  // mints badged Write|GrantReply copies under MCS), while the process manager
+  // only mints badged Write|GrantReply copies into each app's CNode. Neither
+  // gets Grant (preventing capability smuggling across the trust boundary),
+  // and the process manager gets no Read right.
   seL4_CPtr fault_ep = create(ram, seL4_EndpointObject);
-  give_open(OPEN_SLOT_FAULT_EP, fault_ep);
-  give_pm(PM_SLOT_FAULT_EP, fault_ep);
+  check(seL4_CNode_Copy(t->caps, OPEN_SLOT_FAULT_EP, OPEN_BITS, seL4_CapInitThreadCNode, fault_ep, SEL4_DEPTH,
+                        seL4_CapRights_new(1, 0, 1, 1)));
+  check(seL4_CNode_Copy(pm->caps, PM_SLOT_FAULT_EP, PROCMGR_BITS, seL4_CapInitThreadCNode, fault_ep, SEL4_DEPTH,
+                        seL4_CapRights_new(1, 0, 0, 1)));
   give_pm(PM_SLOT_RT_CNODE, t->caps);
   give_pm(PM_SLOT_RT_PD, t->pd);
   // The file bridge's heap is the process manager's to map (pages.rs FILES_HEAP_PAGES).

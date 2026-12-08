@@ -1,1157 +1,330 @@
-//! Missions in Studio (faceplate os/apps/missions.js, `missionsLook: studio`; the owner-missions,
-//! owner-missions-board, owner-missions-built and owner-mission-page pictures): what is open to
-//! build in Violet, who has built the most, and what is built already.
+//! VioletOS Missions — Apple App Store-inspired Faceplate Round 5 mission board,
+//! editorial mission detail, one-tap Agent launch flow, and zero-account GitHub
+//! contributor leaderboard.
 //!
-//! Every page is in Studio's one order: its name small and centred, one big thin figure and what
-//! it counts, then rows of grey tiles 4 apart (both lines in full ink, a line picture or the
-//! person's picture at the right). The three places are one grey container at the foot with a
-//! white tile inside that slides to the chosen place on a spring (a tap, or the finger carries
-//! it along). What scrolls fades into the white over the last 48 above the foot. A mission's
-//! page comes from the right (the one movement, as Settings' pages) and goes back with Not now
-//! or the finger from the left edge; Build with Violet takes the mission on and hands it to
-//! the agent.
-//!
-//! Drawn once per change: a frame is drawn only while something moves (a scroll, the thumb, a
-//! page on its way, the agent's ring in a key, in its own box only).
+//! In Studio (`fp.form` studio, the phone's own) the same missions, leaderboard and hand-over
+//! to the agent are drawn as the Studio design draws Missions (studio.rs).
 mod data;
+mod faceplate;
+mod github;
+mod icons;
+mod model;
 mod pic;
+mod store;
+mod studio;
 
-use data::{Mission, ALL, BUILT, KINDS, PEOPLE};
+use faceplate::{Action, AppState, Face};
+use github::FetchMsg;
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 use violet::{
-    device::{self, TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP},
-    faceplate::{
-        self as fp,
-        ring::{self, Mode},
-        scroll::{self, Scroller},
-        spring::{project, rubberband, Glide, Motion, Tracker},
-        studio::{self, GROUND, INK, PRESSED, TILE},
-        tokens::{gesture, spring},
-        Style, Typography, SCALE,
-    },
-    Canvas, Color, Rect, Screen,
+    device,
+    faceplate::{self as fp, Typography},
+    keyboard, Fonts, Screen,
 };
 
-const NAMES: [&str; 3] = ["Missions", "Leaderboard", "Built"];
-/// The places' container: 56 high, 24 over the bottom edge; what scrolls stands above it.
-const FOOT: f32 = 800.0 - 24.0 - studio::PLACES_H;
-/// A page with keys at its foot: two keys 63 high a point apart, 24 over the bottom edge.
-const KEYS_TOP: f32 = 800.0 - 24.0 - 63.0 - 1.0 - 63.0;
-const KEY_H: f32 = 63.0;
-/// What scrolls fades out over its last 48 (`mask-image`, round 42).
-const FADE: f32 = 48.0;
-// Studio's translucent inks (black at 56 % and 44 %, the join row's dash at 32 %) as they stand
-// on the white and on a tile: the canvas prints text in an opaque colour (its alpha is not
-// read), so the shared studio::SOFT and FAINT would print black.
-const SOFT_ON_WHITE: Color = 0xFF707070;
-const SOFT_ON_TILE: Color = 0xFF6A6A6A;
-const FAINT_ON_WHITE: Color = 0xFF8F8F8F;
-const FAINTER: Color = 0xFFA3A3A3;
-/// The page's header: its name, the figure, what the figure counts; rows begin at 272.
-const NAME_TOP: f32 = 48.0;
-const FIGURE_TOP: f32 = 126.0;
-const SAY_TOP: f32 = 196.0;
-const ROWS_TOP: f32 = 272.0;
-/// The scroll's padding at its foot.
-const PAD_FOOT: f32 = 56.0;
-/// The right of a row: its picture 30 in from the row's edge.
-const PIC_X: f32 = 360.0 - studio::EDGE - 30.0;
+const AUTO_REFRESH_SECS: u64 = 60;
+const NOTICE_TTL: Duration = Duration::from_secs(3);
 
-/// The one plain size, 14/20. The reference sets it at -0.008 em in Inter Variable (whose
-/// text cut is a little narrower than the static Inter here); -0.0095 lands its lines' ends
-/// where the reference's are (studio::text_style carries the Faceplate body's -0.011).
-fn body() -> Style {
-    Style { tracking_em: -0.0095, ..studio::text_style() }
-}
-
-/// A page's name, 17/22 (-0.005 em).
-fn title() -> Style {
-    fp::t().title
-}
-
-/// The thin figures: the page's big one (64, -0.01 em), a place (34) and points (24) at the
-/// row's tracking (-0.112 px, inherited from the 14 of the page).
-fn thin(size: f32, line: f32) -> Style {
-    let tracking = if size >= 64.0 { -0.01 } else { -0.112 / size };
-    Style { size, line, weight: 300, tracking_em: tracking, ..body() }
-}
-
-/// The figures are tabular (`font-variant-numeric: tabular-nums`): every digit, and the plus,
-/// stands in a cell of Inter's tabular width (0.5948 em, measured on the reference: 38.07 at
-/// 64), its glyph in the middle. Other characters keep their own advance.
-fn tabular(ch: char) -> bool {
-    ch.is_ascii_digit() || ch == '+'
-}
-
-fn tab_width(f: &Typography, style: Style, text: &str) -> f32 {
-    let track = style.tracking_em * style.size;
-    let mut w = 0.0;
-    for ch in text.chars() {
-        w += if tabular(ch) { 0.5948 * style.size + track } else { f.width(style, ch.encode_utf8(&mut [0; 4])) };
-    }
-    w
-}
-
-fn tab_label(cv: &mut Canvas, f: &Typography, style: Style, text: &str, x: f32, top: f32, ink: Color) -> f32 {
-    let track = style.tracking_em * style.size;
-    let cell = 0.5948 * style.size;
-    let mut at = x;
-    for ch in text.chars() {
-        let s = ch.encode_utf8(&mut [0; 4]).to_string();
-        let w = f.width(style, &s);
-        if tabular(ch) {
-            f.label(cv, style, &s, at + (cell + track - w) / 2.0, top, ink);
-            at += cell + track;
+fn initial_missions() -> Vec<model::Mission> {
+    // The built-in view only presents real issue records. An older preview
+    // could leave an offline cache with unpublished missions and blank URLs.
+    let mut cached = store::load_cache().unwrap_or_default();
+    cached.retain(|m| m.url == format!("https://github.com/{}/issues/{}", github::REPO, m.number));
+    let published = github::parse_issues_json(include_bytes!("../../../../docs/missions.json"))
+        .unwrap_or_default();
+    for mission in published {
+        if let Some(old) = cached.iter_mut().find(|m| m.number == mission.number) {
+            if old.updated_at <= mission.updated_at || old.points.is_none() {
+                *old = mission;
+            }
         } else {
-            f.label(cv, style, &s, at, top, ink);
-            at += w;
+            cached.push(mission);
         }
     }
-    at - x
+    model::sort_missions(&mut cached);
+    cached
 }
 
-/// Words in the plain size at (x, top), shortened to `w`.
-fn words(cv: &mut Canvas, f: &Typography, text: &str, x: f32, top: f32, w: f32, ink: Color) {
-    f.label(cv, body(), &f.fit(body(), text, w), x, top, ink);
+/// Studio is the form: Missions is drawn by studio.rs.
+pub(crate) fn studio_on() -> bool {
+    fp::look().settings.studio()
 }
 
-/// Words broken into lines no wider than `w` (the browser's greedy break at spaces; two points
-/// of room, as the static Inter here sets a line a point or two wider than the reference's).
-fn wrap(f: &Typography, style: Style, text: &str, w: f32) -> Vec<String> {
-    let w = w + 2.0;
-    let mut lines = Vec::new();
-    let mut line = String::new();
-    for word in text.split_whitespace() {
-        let trial = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
-        if !line.is_empty() && f.width(style, &trial) > w {
-            lines.push(std::mem::replace(&mut line, word.to_string()));
-        } else {
-            line = trial;
-        }
-    }
-    if !line.is_empty() {
-        lines.push(line);
-    }
-    lines
+pub(crate) struct MissionsApp {
+    pub(crate) state: AppState,
+    face: Face,
+    tx: Sender<FetchMsg>,
+    rx: Receiver<FetchMsg>,
+    last_refresh: Option<Instant>,
+    last_board_refresh: Option<Instant>,
+    notice_at: Option<Instant>,
 }
 
-/// What a touch can press.
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Hit {
-    Mission(usize),
-    SeeAll(usize),
-    Join,
-    Take(usize),
-    NotNow,
-    Share,
-}
-
-enum Body {
-    /// A mission: its name, its points and size, its picture.
-    Mission(usize),
-    /// A person on the board (their place in PEOPLE), you or not.
-    Person(usize, bool),
-    /// You, with a GitHub name the board does not know yet.
-    Off(String),
-    /// You, before your GitHub name is known: the field (its words wrapped).
-    Join(Vec<String>),
-    /// What is built: its name (wrapped) and kind.
-    Done(Vec<String>, &'static str),
-    /// A mission taken on, in progress: the agent's ring.
-    Going(usize),
-    /// A mission's box: its label in its colour, its words, and the mission's picture.
-    Text(&'static str, Color, Vec<String>, Option<&'static str>),
-}
-
-struct Row {
-    top: f32,
-    h: f32,
-    body: Body,
-    hit: Option<Hit>,
-    fill: Color,
-}
-
-struct Group {
-    /// The group's box (36 high with See all, else 20); its words stand 8 down in the first.
-    top: f32,
-    text: &'static str,
-    see_all: Option<usize>,
-}
-
-struct Key {
-    y: f32,
-    word: &'static str,
-    dark: bool,
-    ring: bool,
-    hit: Hit,
-}
-
-/// One page laid out, in points from the top of what scrolls.
-struct Page {
-    name: String,
-    figure: (String, &'static str),
-    /// What the figure counts, in lines no wider than the page (344).
-    say: Vec<String>,
-    groups: Vec<Group>,
-    rows: Vec<Row>,
-    height: f32,
-    /// How much of the screen scrolls (down to the foot or the keys).
-    view: f32,
-    keys: Vec<Key>,
-    share: bool,
-    /// A group's name was the last thing laid out: the next row begins right under it.
-    fresh: bool,
-}
-
-impl Page {
-    fn new(f: &Typography, name: String, figure: (String, &'static str), say: String, view: f32) -> Self {
-        let say = wrap(f, body(), &say, 360.0 - 2.0 * studio::EDGE);
-        let height = ROWS_TOP + 20.0 * (say.len().max(1) - 1) as f32;
-        Page { name, figure, say, groups: Vec::new(), rows: Vec::new(), height, view, keys: Vec::new(), share: false, fresh: true }
-    }
-    /// A group's name (and See all) after the last row; the rows that follow begin under it.
-    fn group(&mut self, text: &'static str, see_all: Option<usize>) -> f32 {
-        let top = if self.rows.is_empty() && self.groups.is_empty() { self.height } else { self.height + 32.0 };
-        self.groups.push(Group { top, text, see_all });
-        let h = if see_all.is_some() { 36.0 } else { 20.0 };
-        self.height = top + h + 10.0;
-        self.fresh = true;
-        self.height
-    }
-    fn row(&mut self, h: f32, body: Body, hit: Option<Hit>, fill: Color) {
-        let top = if self.fresh { self.height } else { self.height + studio::gap() };
-        self.fresh = false;
-        self.rows.push(Row { top, h, body, hit, fill });
-        self.height = top + h;
-    }
-    fn end(mut self) -> Self {
-        self.height += PAD_FOOT;
-        self
-    }
-    fn max(&self) -> f32 {
-        (self.height - self.view).max(0.0)
-    }
-}
-
-/// What is in front: the places, or a page over them.
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Scr {
-    Main,
-    Mission(usize),
-    Kind(usize),
-}
-
-struct Over {
-    scr: Scr,
-    scroll: Scroller,
-}
-
-/// A finger that came down on something.
-#[derive(Default)]
-struct Down {
-    at: (f32, f32),
-    /// It came down in what scrolls (else on a key, or the places).
-    in_list: bool,
-    /// It carries the places' white tile.
-    on_places: bool,
-    moved: bool,
-}
-
-struct App {
-    place: usize,
-    /// Where the white tile stands, in places (a fraction while it slides).
-    thumb: Motion,
-    lists: [Scroller; 3],
-    stack: Vec<Over>,
-    pressed: Option<Hit>,
-    down: Option<Down>,
-    github: String,
-    taken: Vec<String>,
-    faces: pic::Faces,
-    began: Instant,
-}
-
-fn reduced() -> bool {
-    fp::look().settings.is("reduce", "on")
-}
-
-/// A setting of Missions' own (not one of Appearance's).
-fn own(key: &str) -> Option<String> {
-    let v = violet::sys(&format!("get fp.{key}"));
-    let v = v.trim();
-    (!v.is_empty() && !v.starts_with("error")).then(|| v.to_string())
-}
-
-impl App {
+impl MissionsApp {
     fn new() -> Self {
-        let mut app = App {
-            place: 0,
-            thumb: Motion::at(0.0),
-            lists: [Scroller::new(FOOT, 0.0), Scroller::new(FOOT, 0.0), Scroller::new(FOOT, 0.0)],
-            stack: Vec::new(),
-            pressed: None,
-            down: None,
-            github: String::new(),
-            taken: Vec::new(),
-            faces: pic::Faces::new(PEOPLE.iter().map(|(n, _)| *n)),
-            began: Instant::now(),
-        };
-        app.read();
-        app
-    }
-
-    /// Your GitHub name (the owner's own until another is given; none before it is known) and
-    /// the missions taken on.
-    fn read(&mut self) {
-        self.github = if own("missionsGithubOn").as_deref() == Some("not yet") {
-            String::new()
-        } else {
-            own("missionsGithub").unwrap_or_else(|| "Leanderlorenzo".into()).trim_start_matches('@').to_string()
-        };
-        self.taken = own("missionsTaken").map(|v| v.split(',').filter(|s| !s.is_empty()).map(String::from).collect()).unwrap_or_default();
-    }
-
-    fn is_taken(&self, m: &Mission) -> bool {
-        self.taken.contains(&data::id(m))
-    }
-
-    fn scr(&self) -> Scr {
-        self.stack.last().map_or(Scr::Main, |o| o.scr)
-    }
-
-    fn list(&mut self) -> &mut Scroller {
-        match self.stack.last_mut() {
-            Some(o) => &mut o.scroll,
-            None => &mut self.lists[self.place],
-        }
-    }
-
-    fn list_ref(&self) -> &Scroller {
-        match self.stack.last() {
-            Some(o) => &o.scroll,
-            None => &self.lists[self.place],
-        }
-    }
-
-    // ------------------------------------------------------------ the pages
-
-    fn page(&self, f: &Typography, scr: Scr) -> Page {
-        match scr {
-            Scr::Main => match self.place {
-                0 => self.missions(f),
-                1 => self.board(f),
-                _ => self.built(f),
+        let (tx, rx) = mpsc::channel();
+        let missions = initial_missions();
+        let contributors = store::load_leaderboard_cache().unwrap_or_default();
+        let started = store::load_started();
+        Self {
+            state: AppState {
+                missions,
+                started,
+                loading: false,
+                error: None,
+                contributors,
+                board_loading: false,
+                board_error: None,
+                notice: None,
             },
-            Scr::Mission(i) => self.mission(f, i),
-            Scr::Kind(k) => self.kind(f, k),
+            face: Face::new(),
+            tx,
+            rx,
+            last_refresh: None,
+            last_board_refresh: None,
+            notice_at: None,
         }
     }
 
-    /// Your points, and what it takes to pass the one ahead; the open missions by kind.
-    fn missions(&self, f: &Typography) -> Page {
-        let st = data::standing(&self.github);
-        let say = if self.github.is_empty() {
-            "your points, once the Leaderboard knows your GitHub name".to_string()
-        } else if let Some((n, _)) = st.ahead {
-            format!("your points, {} more to pass @{n}", data::pts(st.to_pass))
-        } else {
-            "your points: you lead".to_string()
-        };
-        let mut p = Page::new(f, "Missions".into(), (data::pts(st.mine), "pt"), say, FOOT);
-        for (k, kind) in KINDS.iter().enumerate() {
-            p.group(kind, Some(k));
-            for (i, _) in data::open().filter(|(_, m)| m.kind == *kind) {
-                p.row(studio::ROW_H, Body::Mission(i), Some(Hit::Mission(i)), TILE);
-            }
+    fn start_refresh(&mut self) {
+        if self.state.loading {
+            return;
         }
-        p.end()
+        self.state.loading = true;
+        self.last_refresh = Some(Instant::now());
+        github::spawn_fetch(self.tx.clone());
     }
 
-    /// The place first, then the person and their points; you in the chosen tone.
-    fn board(&self, f: &Typography) -> Page {
-        let st = data::standing(&self.github);
-        let h = studio::ROW_H;
-        if self.github.is_empty() {
-            // (8 Dec) without your GitHub name: the leader at the top, and the fourth row a field
-            let say = format!("@{} leads · {} people have built Violet", PEOPLE[0].0, PEOPLE.len());
-            let mut p = Page::new(f, "Leaderboard".into(), (data::pts(PEOPLE[0].1), "pt"), say, FOOT);
-            for i in 0..3 {
-                p.row(h, Body::Person(i, false), None, TILE);
-            }
-            // the words beside the field: 282 in the row, less the place (46), the picture (34: the
-            // row's own size for a picture wins over the field's 44) and two gaps
-            let lines = wrap(f, body(), "To see your place. It stays on this phone.", 282.0 - 46.0 - 34.0 - 32.0);
-            let jh = h.max(20.0 * (lines.len() + 1) as f32);
-            p.row(jh, Body::Join(lines), Some(Hit::Join), TILE);
-            for i in 3..PEOPLE.len() {
-                p.row(h, Body::Person(i, false), None, TILE);
-            }
-            return p.end();
+    fn start_board_refresh(&mut self) {
+        if self.state.board_loading {
+            return;
         }
-        let (figure, say) = match st.ahead {
-            Some((n, _)) => (data::pts(st.to_pass), format!("points to pass @{n}")),
-            None => ("0".into(), "you lead".into()),
-        };
-        let mut p = Page::new(f, "Leaderboard".into(), (figure, "pt"), say, FOOT);
-        let you = |p: &mut Page, i: usize| p.row(h, Body::Person(i, Some(i) == st.at), None, if Some(i) == st.at { studio::CHOSEN } else { TILE });
-        match st.at {
-            Some(at) if at <= 2 => (0..PEOPLE.len()).for_each(|i| you(&mut p, i)),
-            // (8 Dec, the owner: "1, 2, 3, and then the 4th position is you with your place
-            // standing there, and then below it comes place 4")
-            _ => {
-                (0..3).for_each(|i| you(&mut p, i));
-                match st.at {
-                    Some(at) => you(&mut p, at),
-                    None => p.row(h, Body::Off(self.github.clone()), None, studio::CHOSEN),
+        self.state.board_loading = true;
+        self.last_board_refresh = Some(Instant::now());
+        github::spawn_leaderboard_fetch(self.tx.clone());
+    }
+
+    /// How soon a fetch that runs (or a notice) wants looking at again.
+    pub(crate) fn worker_wait(&self) -> Option<Duration> {
+        let worker = (self.state.loading || self.state.board_loading).then_some(Duration::from_millis(60));
+        let notice = self.notice_at.map(|at| NOTICE_TTL.saturating_sub(at.elapsed()));
+        [worker, notice].into_iter().flatten().min()
+    }
+
+    /// The app is seen again: the look read again, what was taken on, and the missions and the
+    /// leaderboard fetched again when they are older than a minute.
+    pub(crate) fn seen(&mut self, fetch: bool) {
+        fp::refresh();
+        self.state.started = store::load_started();
+        if fetch {
+            if self.last_refresh.is_none_or(|at| at.elapsed() > Duration::from_secs(AUTO_REFRESH_SECS)) {
+                self.start_refresh();
+            }
+            if self.last_board_refresh.is_none_or(|at| at.elapsed() > Duration::from_secs(AUTO_REFRESH_SECS)) {
+                self.start_board_refresh();
+            }
+        }
+    }
+
+    pub(crate) fn poll_worker(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(msg) = self.rx.try_recv() {
+            changed = true;
+            match msg {
+                FetchMsg::Loaded(Ok(missions)) => {
+                    self.state.loading = false;
+                    self.state.error = None;
+                    self.state.missions = missions;
                 }
-                (3..PEOPLE.len()).filter(|&i| Some(i) != st.at).for_each(|i| you(&mut p, i));
-            }
-        }
-        p.end()
-    }
-
-    /// What is done, each with the black tick; what was taken on, in progress, with the ring.
-    fn built(&self, f: &Typography) -> Page {
-        let going: Vec<usize> = (0..ALL.len()).filter(|&i| self.is_taken(&ALL[i])).collect();
-        let still: u32 = going.iter().map(|&i| ALL[i].points).sum();
-        let mut p = if going.is_empty() {
-            Page::new(f, "Built".into(), (BUILT.len().to_string(), ""), format!("missions completed, {} still open", data::open().count()), FOOT)
-        } else {
-            let n = going.len();
-            Page::new(f, "Built".into(), (data::pts(still), "pt"), format!("still to come from {n} {} in progress", if n == 1 { "mission" } else { "missions" }), FOOT)
-        };
-        if !going.is_empty() {
-            p.group("In progress", None);
-            for &i in &going {
-                p.row(studio::ROW_H, Body::Going(i), Some(Hit::Mission(i)), TILE);
-            }
-        }
-        p.group("Completed", None);
-        for (name, kind) in BUILT {
-            // the words beside the disc: 282 less the disc (44) and the gap (16)
-            let lines = wrap(f, body(), name, 282.0 - 44.0 - 16.0);
-            let h = studio::ROW_H.max(20.0 * (lines.len() + 1) as f32);
-            p.row(h, Body::Done(lines, kind), None, TILE);
-        }
-        p.end()
-    }
-
-    /// A mission's page: what it is worth, the problem and the goal, and the two keys.
-    fn mission(&self, f: &Typography, i: usize) -> Page {
-        let m = &ALL[i];
-        let mut p = Page::new(f, format!("Take on {}.", m.name), (format!("+{}", data::pts(m.points)), "pt"), format!("{} · {}", m.kind, m.size), KEYS_TOP);
-        p.share = true;
-        let boxed = |label, ink, text: &str, icon: Option<&'static str>| {
-            let w = 282.0 - if icon.is_some() { 34.0 + 16.0 } else { 0.0 };
-            let lines = wrap(f, body(), text, w);
-            let h = (24.0 + 20.0 + 8.0 + 20.0 * lines.len() as f32 + 24.0).max(studio::ROW_H);
-            (h, Body::Text(label, ink, lines, icon))
-        };
-        let (h, b) = boxed("The problem", studio::PROBLEM, m.today, Some(m.icon));
-        p.row(h, b, None, TILE);
-        let (h, b) = boxed("Goal", studio::GOAL, m.builds, None);
-        p.row(h, b, None, TILE);
-        p.keys.push(Key { y: KEYS_TOP, word: "Build with Violet", dark: true, ring: true, hit: Hit::Take(i) });
-        p.keys.push(Key { y: KEYS_TOP + KEY_H + 1.0, word: "Not now", dark: false, ring: false, hit: Hit::NotNow });
-        p.end()
-    }
-
-    /// See all: every mission of a kind (the draft's, then the Mac companion's), most points first.
-    fn kind(&self, f: &Typography, k: usize) -> Page {
-        let mut list: Vec<usize> = (0..ALL.len()).filter(|&i| ALL[i].kind == KINDS[k]).collect();
-        list.sort_by_key(|&i| std::cmp::Reverse(ALL[i].points));
-        let total: u32 = list.iter().map(|&i| ALL[i].points).sum();
-        let top = 800.0 - 24.0 - KEY_H;
-        let mut p = Page::new(f, KINDS[k].into(), (data::pts(total), "pt"), format!("points open in {} missions", list.len()), top);
-        for i in list {
-            p.row(studio::ROW_H, Body::Mission(i), Some(Hit::Mission(i)), TILE);
-        }
-        p.keys.push(Key { y: top, word: "Back to Missions", dark: true, ring: false, hit: Hit::NotNow });
-        p.end()
-    }
-
-    // ------------------------------------------------------------ drawing
-
-    fn ring_t(&self) -> f64 {
-        if reduced() {
-            0.0
-        } else {
-            self.began.elapsed().as_secs_f64()
-        }
-    }
-
-    /// The screen in front.
-    fn draw(&self, cv: &mut Canvas, f: &Typography) {
-        self.draw_scr(cv, f, self.scr(), self.list_ref().shown(), self.pressed);
-    }
-
-    /// The page under the one in front, as it stands (for a page drawn back by the edge).
-    fn draw_under(&self, cv: &mut Canvas, f: &Typography) {
-        let n = self.stack.len();
-        let (scr, off) = if n >= 2 { (self.stack[n - 2].scr, self.stack[n - 2].scroll.shown()) } else { (Scr::Main, self.lists[self.place].shown()) };
-        self.draw_scr(cv, f, scr, off, None);
-    }
-
-    fn draw_scr(&self, cv: &mut Canvas, f: &Typography, scr: Scr, off: f32, pressed: Option<Hit>) {
-        let p = self.page(f, scr);
-        studio::page(cv);
-        let clip = cv.clip();
-        cv.set_clip(clip.intersect(Rect::new(0, 0, violet::W as i32, fp::px(p.view))));
-        let dy = -fp::px(off);
-        let o = dy as f32 / SCALE;
-        cv.shifted(dy, |cv| self.content(cv, f, &p, o, pressed));
-        cv.set_clip(clip);
-        fade(cv, p.view);
-        if p.share {
-            let on = pressed == Some(Hit::Share);
-            cv.circle(326.0 * SCALE, 62.0 * SCALE, 22.0 * SCALE, if on { PRESSED } else { TILE });
-            pic::share(cv, 317.0, 53.0, INK);
-        }
-        for k in &p.keys {
-            self.key(cv, f, k, pressed == Some(k.hit));
-        }
-        if scr == Scr::Main {
-            places(cv, f, FOOT, &NAMES, self.thumb.value, self.place);
-        }
-        fp::home_indicator(cv);
-    }
-
-    /// What scrolls, moved by `o` (whole device pixels, in points).
-    fn content(&self, cv: &mut Canvas, f: &Typography, p: &Page, o: f32, pressed: Option<Hit>) {
-        let view = p.view;
-        let w = f.width(title(), &p.name);
-        f.label(cv, title(), &p.name, ((360.0 - w) / 2.0).round(), NAME_TOP + o, INK);
-        figure(cv, f, &p.figure.0, p.figure.1, FIGURE_TOP + o);
-        for (n, line) in p.say.iter().enumerate() {
-            let w = f.width(body(), line);
-            f.label(cv, body(), line, (180.0 - w / 2.0).round(), SAY_TOP + 20.0 * n as f32 + o, SOFT_ON_WHITE);
-        }
-        for g in &p.groups {
-            let y = g.top + o;
-            if y > view || y + 36.0 < 0.0 {
-                continue;
-            }
-            match g.see_all {
-                Some(k) => {
-                    if pressed == Some(Hit::SeeAll(k)) {
-                        let w = f.width(body(), "See all") + 24.0;
-                        cv.round_rect(studio::rect(360.0 - studio::EDGE - 20.0 - w, y, w, 36.0), studio::KEY_RADIUS * SCALE, TILE);
-                    }
-                    group(cv, f, g.text, true, y + 8.0);
+                FetchMsg::Loaded(Err(err)) => {
+                    self.state.loading = false;
+                    self.state.error = Some(err);
                 }
-                None => group(cv, f, g.text, false, y),
+                FetchMsg::Leaderboard(Ok(contributors)) => {
+                    self.state.board_loading = false;
+                    self.state.board_error = None;
+                    self.state.contributors = contributors;
+                }
+                FetchMsg::Leaderboard(Err(err)) => {
+                    self.state.board_loading = false;
+                    self.state.board_error = Some(err);
+                }
             }
         }
-        for r in &p.rows {
-            let y = r.top + o;
-            if y > view || y + r.h < 0.0 {
-                continue;
+        if let Some(at) = self.notice_at {
+            if at.elapsed() >= NOTICE_TTL {
+                self.state.notice = None;
+                self.notice_at = None;
+                changed = true;
             }
-            let on = r.hit.is_some() && r.hit == pressed;
-            self.row(cv, f, r, y, on);
         }
+        changed
     }
 
-    fn row(&self, cv: &mut Canvas, f: &Typography, r: &Row, y: f32, pressed: bool) {
-        let (x, w, h) = (studio::EDGE, 360.0 - 2.0 * studio::EDGE, r.h);
-        studio::tile(cv, x, y, w, h, if pressed { PRESSED } else { r.fill });
-        let left = x + studio::IN;
-        let lines = |cv: &mut Canvas, list: &[(&str, Color)], at: f32| {
-            let top = y + ((h - 20.0 * list.len() as f32) / 2.0).round();
-            for (n, (text, ink)) in list.iter().enumerate() {
-                words(cv, f, text, at, top + 20.0 * n as f32, 360.0 - at - 50.0, *ink);
-            }
-        };
-        let mid = |side: f32| y + ((h - side) / 2.0).round();
-        match &r.body {
-            Body::Mission(i) => {
-                let m = &ALL[*i];
-                let second = format!("+{} pt · {}{}", data::pts(m.points), m.size, if self.is_taken(m) { " · taken on" } else { "" });
-                lines(cv, &[(m.name, INK), (&second, INK)], left);
-                pic::icon(cv, m.icon, PIC_X - 34.0, mid(34.0), 34.0, INK);
-            }
-            Body::Person(i, you) => {
-                let (name, points) = PEOPLE[*i];
-                self.place_figure(cv, f, &(i + 1).to_string(), y, INK);
-                let who = if *you { format!("@{name} · you") } else { format!("@{name}") };
-                words(cv, f, &who, left + 62.0, y + 18.0, 170.0, INK);
-                tab_label(cv, f, thin(24.0, 30.0), &format!("{} pt", data::pts(points)), left + 62.0, y + 38.0, INK);
-                self.faces.draw(cv, name, PIC_X - 44.0, mid(44.0));
-            }
-            Body::Off(name) => {
-                self.place_figure(cv, f, "\u{2013}", y, INK);
-                lines(cv, &[(&format!("@{name}"), INK), ("Your first merge puts you here", INK)], left + 62.0);
-                pic::icon(cv, "user", PIC_X - 34.0, mid(34.0), 34.0, INK);
-            }
-            Body::Join(words) => {
-                self.place_figure(cv, f, "\u{2013}", y, FAINTER);
-                let mut list = vec![("Your GitHub name", INK)];
-                list.extend(words.iter().map(|w| (w.as_str(), SOFT_ON_TILE)));
-                lines(cv, &list, left + 62.0);
-                pic::icon(cv, "user", PIC_X - 34.0, mid(34.0), 34.0, INK);
-            }
-            Body::Done(name, kind) => {
-                let second = format!("Completed · {kind}");
-                let mut list: Vec<(&str, Color)> = name.iter().map(|l| (l.as_str(), INK)).collect();
-                list.push((&second, SOFT_ON_TILE));
-                lines(cv, &list, left);
-                pic::done(cv, PIC_X - 44.0, mid(44.0));
-            }
-            Body::Going(i) => {
-                let m = &ALL[*i];
-                lines(cv, &[(m.name, INK), (&format!("Building · +{} pt", data::pts(m.points)), SOFT_ON_TILE)], left);
-                ring::draw(cv, PIC_X - 22.0, y + h / 2.0, 44.0, Mode::Hand, self.ring_t(), INK);
-            }
-            Body::Text(label, ink, lines_, icon) => {
-                words(cv, f, label, left, y + 24.0, 282.0, *ink);
-                for (n, w) in lines_.iter().enumerate() {
-                    f.label(cv, body(), w, left, y + 52.0 + 20.0 * n as f32, INK);
-                }
-                if let Some(icon) = icon {
-                    pic::icon(cv, icon, PIC_X - 34.0, mid(34.0), 34.0, INK);
+    pub(crate) fn handle_action(&mut self, action: Action) {
+        match action {
+            Action::Refresh => self.start_refresh(),
+            Action::RefreshBoard => self.start_board_refresh(),
+            Action::SendToAgent { number, prompt } => {
+                self.state.started = store::mark_started(number);
+                if let Err(err) = fp::send_to_agent(&prompt) {
+                    eprintln!("missions: send_to_agent failed: {err}");
+                    self.state.notice = Some("Couldn’t open Agent".into());
+                    self.notice_at = Some(Instant::now());
                 }
             }
         }
     }
 
-    /// A place on the board, large and thin, 32 in.
-    fn place_figure(&self, cv: &mut Canvas, f: &Typography, text: &str, y: f32, ink: Color) {
-        tab_label(cv, f, thin(34.0, 34.0), text, studio::EDGE + studio::IN, y + 26.0, ink);
-    }
-
-    /// A key at the foot: the dark one (with the agent's ring when it hands over to it) or a
-    /// tile; its word in the plain size, centred.
-    fn key(&self, cv: &mut Canvas, f: &Typography, k: &Key, pressed: bool) {
-        let (fill, ink) = match (k.dark, pressed) {
-            (true, false) => (studio::KEY, studio::ON_KEY),
-            (true, true) => (studio::KEY_PRESSED, studio::ON_KEY),
-            (false, false) => (TILE, INK),
-            (false, true) => (PRESSED, INK),
-        };
-        let (x, w) = (studio::EDGE, 360.0 - 2.0 * studio::EDGE);
-        cv.round_rect(studio::rect(x, k.y, w, KEY_H), studio::KEY_RADIUS * SCALE, fill);
-        let tw = f.width(body(), k.word);
-        let mark = if k.ring { 28.0 + 10.0 } else { 0.0 };
-        let left = x + (w - tw - mark) / 2.0;
-        if k.ring {
-            ring::draw(cv, left + 14.0, k.y + KEY_H / 2.0, 28.0, Mode::Hand, self.ring_t(), ink);
-        }
-        f.label(cv, body(), k.word, left + mark, k.y + ((KEY_H - 20.0) / 2.0).round(), ink);
-    }
-
-    /// Where the agent's ring is drawn now, if it is (device pixels): only those are drawn again
-    /// while it turns.
-    fn ring_box(&self, f: &Typography) -> Option<Rect> {
-        if reduced() {
-            return None;
-        }
-        let p = self.page(f, self.scr());
-        let mut out: Option<Rect> = None;
-        let mut add = |r: Rect| out = Some(out.map_or(r, |o: Rect| o.union(r)));
-        for k in p.keys.iter().filter(|k| k.ring) {
-            add(studio::rect(studio::EDGE, k.y, 344.0, KEY_H));
-        }
-        let off = self.list_ref().shown();
-        for r in p.rows.iter().filter(|r| matches!(r.body, Body::Going(_))) {
-            let y = r.top - off;
-            if y < p.view && y + r.h > 0.0 {
-                add(studio::rect(PIC_X - 48.0, y + r.h / 2.0 - 26.0, 52.0, 52.0).intersect(studio::rect(0.0, 0.0, 360.0, p.view - FADE)));
-            }
-        }
-        out.filter(|r| !r.is_empty())
-    }
-
-    // ------------------------------------------------------------ touch
-
-    fn hit(&self, f: &Typography, x: f32, y: f32) -> Option<(Hit, bool)> {
-        let p = self.page(f, self.scr());
-        if p.share && (x - 326.0).hypot(y - 62.0) <= 26.0 {
-            return Some((Hit::Share, false));
-        }
-        for k in &p.keys {
-            if (studio::EDGE..360.0 - studio::EDGE).contains(&x) && (k.y..k.y + KEY_H).contains(&y) {
-                return Some((k.hit, false));
-            }
-        }
-        if y >= p.view {
-            return None;
-        }
-        let cy = y + self.list_ref().shown();
-        for g in &p.groups {
-            if let Some(k) = g.see_all {
-                let w = f.width(body(), "See all") + 24.0;
-                let x0 = 360.0 - studio::EDGE - 20.0 - w;
-                if (x0..x0 + w).contains(&x) && (g.top..g.top + 36.0).contains(&cy) {
-                    return Some((Hit::SeeAll(k), true));
-                }
-            }
-        }
-        for r in &p.rows {
-            if (studio::EDGE..360.0 - studio::EDGE).contains(&x) && (r.top..r.top + r.h).contains(&cy) {
-                return r.hit.map(|h| (h, true));
-            }
-        }
-        None
-    }
-
-    /// The white tile under a finger at `x` (in places, 0 … 2).
-    fn thumb_at(x: f32) -> f32 {
-        let cell = (360.0 - 2.0 * studio::EDGE - 8.0) / 3.0;
-        (x - studio::EDGE - 4.0 - cell / 2.0).clamp(0.0, 2.0 * cell) / cell
-    }
-
-    fn go_place(&mut self, place: usize) {
-        if place != self.place {
-            fp::feel::haptic("tick");
-            self.place = place;
-            // (each place opens at its top, as the design draws it anew)
-            self.lists[place].set(0.0);
-        }
-        self.thumb.to(place as f32, self.thumb.velocity);
-    }
-
-    /// A touch on the page in front. What it asks for: a page to open or to close.
-    fn touch(&mut self, f: &Typography, kind: u16, x: f32, y: f32, t_us: u64) -> Option<Ask> {
-        let now = Instant::now();
-        match kind {
-            TOUCH_DOWN => {
-                self.pressed = None;
-                if self.scr() == Scr::Main && (FOOT..FOOT + studio::PLACES_H).contains(&y) && (studio::EDGE..360.0 - studio::EDGE).contains(&x) {
-                    self.down = Some(Down { at: (x, y), on_places: true, ..Down::default() });
-                    return None;
-                }
-                let hit = self.hit(f, x, y);
-                let view = self.page(f, self.scr()).view;
-                let in_list = y < view && !matches!(hit, Some((_, false)));
-                let caught = in_list && self.list().down(y, t_us, now);
-                if !caught {
-                    self.pressed = hit.map(|h| h.0);
-                }
-                self.down = Some(Down { at: (x, y), in_list, ..Down::default() });
-                None
-            }
-            TOUCH_MOVE => {
-                let d = self.down.as_mut()?;
-                let (dx, dy) = (x - d.at.0, y - d.at.1);
-                if d.on_places {
-                    if d.moved || dx.abs() >= 6.0 {
-                        d.moved = true;
-                        self.thumb.set(Self::thumb_at(x));
-                    }
-                    return None;
-                }
-                let in_list = d.in_list;
-                if in_list {
-                    if self.list_ref().tracking() {
-                        self.list().moved(y, t_us);
-                    } else if dx.hypot(dy) > gesture::SLOP {
-                        self.pressed = None;
-                        self.list().moved(y, t_us);
-                    } else {
-                        self.list().sample(y, t_us);
-                    }
-                } else if let Some(h) = self.pressed {
-                    // a key let go of when the finger leaves it
-                    if self.hit(f, x, y).map(|h| h.0) != Some(h) {
-                        self.pressed = None;
-                    }
-                }
-                None
-            }
-            TOUCH_UP => {
-                let d = self.down.take()?;
-                let pressed = self.pressed.take();
-                if d.on_places {
-                    let to = if d.moved { Self::thumb_at(x).round() as usize } else { studio::place_at(x, 3) };
-                    self.go_place(to);
-                    self.fit(f);
-                    return None;
-                }
-                if d.in_list {
-                    self.list().up(t_us, now);
-                }
-                self.act(pressed?)
-            }
-            _ => None,
-        }
-    }
-
-    /// A finger came down that draws the page back: nothing it touched is pressed.
-    fn cancel_touch(&mut self) {
-        self.pressed = None;
-        self.down = None;
-        self.list().cancel(Instant::now());
-    }
-
-    fn act(&mut self, hit: Hit) -> Option<Ask> {
-        match hit {
-            Hit::Mission(i) => Some(Ask::Open(Scr::Mission(i))),
-            Hit::SeeAll(k) => Some(Ask::Open(Scr::Kind(k))),
-            Hit::NotNow => Some(Ask::Close),
-            Hit::Take(i) => {
-                // taken on: it is in progress on Built, and the agent is asked to build it
-                let id = data::id(&ALL[i]);
-                if !self.taken.contains(&id) {
-                    let mut next = self.taken.clone();
-                    next.push(id);
-                    let value = next.join(",");
-                    // (a setting holds 64 characters: the oldest taken on make room)
-                    let value = if value.len() > 64 { value[value.len() - 64..].split_once(',').map_or(String::new(), |(_, v)| v.to_string()) } else { value };
-                    violet::sys(&format!("set fp.missionsTaken {value}"));
-                    self.read();
-                    if !self.taken.contains(&data::id(&ALL[i])) {
-                        self.taken = next;
-                    }
-                }
-                fp::feel::haptic("success");
-                let _ = fp::ask_agent(&data::brief(&ALL[i]));
-                None
-            }
-            // (the invitation sheet and the field you type your name in are not built yet)
-            Hit::Share | Hit::Join => {
-                fp::feel::haptic("tick");
-                None
-            }
-        }
-    }
-
-    fn open(&mut self, f: &Typography, scr: Scr) {
-        let p = self.page(f, scr);
-        let mut list = Scroller::new(p.view, 0.0);
-        list.resize(p.view, p.max());
-        self.stack.push(Over { scr, scroll: list });
-    }
-
-    /// The lists know how far they scroll (after a place or a setting changed).
-    fn fit(&mut self, f: &Typography) {
-        let p = self.page(f, self.scr());
-        let (view, max) = (p.view, p.max());
-        self.list().resize(view, max);
+    fn wait(&self) -> Option<Duration> {
+        let kb = self.face.wait();
+        let worker = (self.state.loading || self.state.board_loading)
+            .then_some(Duration::from_millis(60));
+        let notice = self
+            .notice_at
+            .map(|at| NOTICE_TTL.saturating_sub(at.elapsed()));
+        [kb, worker, notice].into_iter().flatten().min()
     }
 }
 
-/// What a touch asks of the loop.
-enum Ask {
-    Open(Scr),
-    Close,
-}
-
-/// The big thin figure with its unit after it at the same size in the faint ink ("630pt"),
-/// centred (studio::figure, in opaque inks).
-fn figure(cv: &mut Canvas, f: &Typography, value: &str, unit: &str, top: f32) {
-    let style = thin(64.0, 64.0);
-    let (wv, wu) = (tab_width(f, style, value), if unit.is_empty() { 0.0 } else { f.width(style, unit) });
-    let x = ((360.0 - wv - wu) / 2.0).round();
-    tab_label(cv, f, style, value, x, top, INK);
-    if !unit.is_empty() {
-        f.label(cv, style, unit, x + wv, top, FAINT_ON_WHITE);
-    }
-}
-
-/// A group's name (faint, 32 in) and See all at its right (studio::group, in opaque inks).
-fn group(cv: &mut Canvas, f: &Typography, text: &str, see_all: bool, top: f32) {
-    f.label(cv, body(), text, studio::EDGE + studio::IN, top, FAINT_ON_WHITE);
-    if see_all {
-        let w = f.width(body(), "See all");
-        f.label(cv, body(), "See all", 360.0 - studio::EDGE - studio::IN - w, top, INK);
-    }
-}
-
-/// The places at the foot: the grey container, the white tile 4 in standing at `at` (a
-/// fraction while it slides), the chosen word in ink (studio::places, in opaque inks).
-fn places(cv: &mut Canvas, f: &Typography, y: f32, names: &[&str], at: f32, chosen: usize) {
-    let (x, w) = (studio::EDGE, 360.0 - 2.0 * studio::EDGE);
-    studio::tile(cv, x, y, w, studio::PLACES_H, TILE);
-    let cell = (w - 8.0) / names.len() as f32;
-    cv.round_rect(studio::rect(studio::at(x + 4.0 + cell * at), y + 4.0, cell, studio::PLACES_H - 8.0), studio::KEY_RADIUS * SCALE, GROUND);
-    for (i, word) in names.iter().enumerate() {
-        let tw = f.width(body(), word);
-        let ink = if i == chosen { INK } else { SOFT_ON_TILE };
-        f.label(cv, body(), word, (x + 4.0 + cell * i as f32 + (cell - tw) / 2.0).round(), y + ((studio::PLACES_H - 20.0) / 2.0).round(), ink);
-    }
-}
-
-/// What scrolls dissolves into the white over its last 48 points (a linear mask, as the
-/// design's `mask-image: linear-gradient(to bottom, #000 calc(100% - 48px), transparent)`).
-fn fade(cv: &mut Canvas, view: f32) {
-    let (y0, y1) = (fp::px(view - FADE), fp::px(view));
-    let span = (y1 - y0).max(1) as f32;
-    let clip = cv.clip();
-    let w = cv.w;
-    for y in y0.max(clip.y0)..y1.min(clip.y1) {
-        // (per channel, rounded as the browser's mask rounds it)
-        let t = ((y - y0) as f32 + 0.5) / span;
-        let k = (t * 65536.0) as u32;
-        let row = y as usize * w;
-        for px in &mut cv.px[row + clip.x0 as usize..row + clip.x1 as usize] {
-            let c = *px;
-            let ch = |s: u32| {
-                let v = (c >> s) & 0xFF;
-                ((v * 65536 + (255 - v) * k + 32768) >> 16).min(255) << s
+#[cfg(target_os = "macos")]
+fn apply_host_scene(app: &mut MissionsApp) -> bool {
+    let Ok(scene) = std::env::var("MISSIONS_SCENE") else {
+        return false;
+    };
+    app.state = faceplate::sample_state();
+    match scene.as_str() {
+        "feed" | "feed_light" | "feed_dark" | "done" => {}
+        "detail" => {
+            app.face.open_detail_immediate(184);
+        }
+        "launch" => {
+            app.face
+                .open_launch_immediate(184, "Use subtle haptic tick on minute change", true);
+        }
+        "board" => {
+            app.face.open_board_immediate();
+        }
+        "profile" => {
+            app.face.open_profile_immediate("nskpaun");
+        }
+        "search" => {
+            app.face.open_search_immediate("timer", true);
+        }
+        "offline" => {
+            app.state = AppState {
+                error: Some("No network connection. Connect to Wi-Fi and try again.".into()),
+                ..AppState::default()
             };
-            *px = 0xFF00_0000 | ch(16) | ch(8) | ch(0);
         }
+        _ => {}
     }
+    true
 }
 
-// ---------------------------------------------------------------- a page from the right
-// (as Settings' pages: apps/open/settings/src/main.rs, pane.js in the design)
-
-/// A page drawn back by the finger from the left edge: it follows the finger one to one from
-/// where it stood, the slop taken out, the wrong way it resists; let go, it leaves when its
-/// momentum points past half the width.
-#[derive(Default)]
-struct EdgeDrag {
-    from: Option<(f32, f32)>,
-    at: Option<f32>,
-    start: f32,
-    ox: Option<f32>,
-    caught: bool,
-    moved: bool,
-    trail: Tracker,
-}
-
-impl EdgeDrag {
-    fn follow(&mut self, lx: f32, ly: f32, t_us: u64) -> Option<f32> {
-        let (sx, sy) = self.from?;
-        let (dx, dy) = (lx - sx, ly - sy);
-        self.trail.add(t_us, lx, ly);
-        self.moved |= dx.hypot(dy) > gesture::SLOP;
-        let ox = match self.ox {
-            Some(ox) => ox,
-            None if dx > gesture::SLOP && dx > dy.abs() => *self.ox.insert(gesture::SLOP.min(dx)),
-            None => {
-                if dx.hypot(dy) > gesture::SLOP {
-                    self.from = None;
-                }
-                return None;
-            }
-        };
-        let v = self.start / SCALE + dx - ox;
-        let v = if v < 0.0 { rubberband(v, violet::W as f32 / SCALE) } else { v };
-        self.at = Some(v * SCALE);
-        self.at
-    }
-
-    fn release(&mut self, at: f32) -> (bool, f32) {
-        use violet::faceplate::interactions::push;
-        if self.caught && !self.moved {
-            return (false, 0.0);
-        }
-        let speed = self.trail.velocity().0;
-        let w = violet::W as f32 / SCALE;
-        (at / SCALE + project(speed, gesture::DECELERATION_FAST) > w * push::DISMISS, speed)
-    }
-}
-
-/// A page on its way from the right or back to it: its left edge (device px) on the one
-/// movement, and whether the page on top is the one the app shows.
-struct Slide {
-    x: Glide,
-    on_top: bool,
-}
-
-impl Slide {
-    fn arrive(from: f32, speed: f32, now: Instant) -> Self {
-        let mut x = Glide::at(from);
-        x.to(0.0, true, speed, now);
-        Slide { x, on_top: true }
-    }
-    fn leave(from: f32, speed: f32, now: Instant) -> Self {
-        let mut x = Glide::at(from);
-        x.to(violet::W as f32, false, speed, now);
-        Slide { x, on_top: false }
-    }
-    fn catch(&mut self, lx: f32) -> Option<f32> {
-        let left = self.x.value / SCALE;
-        (self.on_top && lx >= left && lx < left + gesture::EDGE_WIDTH).then(|| {
-            self.x.set(self.x.value);
-            self.x.value
-        })
-    }
-}
-
-/// The page with its left edge at `split` over the page under it, which gives way by 0.3 of
-/// the travel.
-fn compose(c: &mut Canvas, page: &Canvas, under: &Canvas, split: f32) {
-    let (w, h) = (violet::W, violet::H);
-    let split = (split.round().max(0.0) as usize).min(w);
-    let shift = ((w - split) as f32 * violet::faceplate::interactions::push::UNDER).round() as usize;
-    for y in 0..h {
-        let row = y * w;
-        c.px[row..row + split].copy_from_slice(&under.px[row + shift..row + shift + split]);
-        c.px[row + split..row + w].copy_from_slice(&page.px[row..row + w - split]);
-    }
+#[cfg(not(target_os = "macos"))]
+fn apply_host_scene(_app: &mut MissionsApp) -> bool {
+    false
 }
 
 fn main() {
     let mut scr = Screen::open().expect("display");
     let events = violet::events().expect("input");
     let f = Typography::load();
-    let mut c = scr.canvas();
-    let mut app = App::new();
-    app.fit(&f);
-    let mut top = Canvas::new(violet::W, violet::H);
-    let mut under = Canvas::new(violet::W, violet::H);
-    let mut slide: Option<Slide> = None;
-    let mut edge = EdgeDrag::default();
-    let mut dirty = true;
-    let mut active = true;
-    // the agent's ring turning in its key: its own box, a few times a second less than the panel
-    let mut ring_due = Instant::now();
+    let old = Fonts::load();
+
+    let mut app = MissionsApp::new();
+    let host_scene = apply_host_scene(&mut app);
+    if !host_scene {
+        app.start_refresh();
+        app.start_board_refresh();
+    }
     println!("missions: ready");
+    // the form can change while Missions is behind: it is looked at each time it is seen again
     loop {
-        let now = violet::frame::time();
-        if active {
-            if app.thumb.moving() {
-                app.thumb.advance(now, &spring::MOVE, 0.002);
-                dirty = true;
-            }
-            if app.list_ref().moving() {
-                app.list().step(now);
-                dirty = true;
-            }
-            if let Some(s) = slide.as_mut() {
-                s.x.advance(now);
-                compose(&mut c, &top, &under, s.x.value.clamp(0.0, violet::W as f32));
-                scr.show_all(&c);
-                if !s.x.moving() {
-                    slide = None;
-                    dirty = true;
-                }
-            } else if let Some(at) = edge.at {
-                compose(&mut c, &top, &under, at);
-                scr.show_all(&c);
-            } else if dirty {
-                app.draw(&mut c, &f);
-                scr.show_all(&c);
-                dirty = false;
-                ring_due = Instant::now() + Duration::from_millis(33);
-            } else if let Some(r) = app.ring_box(&f).filter(|_| Instant::now() >= ring_due) {
-                c.set_clip(r);
-                app.draw(&mut c, &f);
-                c.reset_clip();
-                violet::frame::paced();
-                scr.show(&c, r);
-                ring_due = Instant::now() + Duration::from_millis(33);
-            }
+        let again = if studio_on() {
+            studio::run(&mut scr, &events, &f, &mut app, !host_scene)
+        } else {
+            board(&mut scr, &events, &f, &old, &mut app, host_scene)
+        };
+        if !again {
+            return;
         }
-        let moving = slide.is_some() || dirty || app.thumb.moving() || app.list_ref().moving();
-        let timeout = if !active {
-            None
-        } else if moving {
+    }
+}
+
+/// The Mission Board (Faceplate Round 5) until the events end (false) or Studio is the form
+/// when the app is seen again (true).
+fn board(scr: &mut Screen, events: &violet::Events, f: &Typography, old: &Fonts, app: &mut MissionsApp, host_scene: bool) -> bool {
+    let mut cv = scr.canvas();
+    let mut active = true;
+    let mut dirty = true;
+
+    loop {
+        if app.poll_worker() {
+            dirty = true;
+        }
+        let moving = app.face.advance(&app.state);
+        if app.face.tick() {
+            dirty = true;
+        }
+        if active && dirty {
+            app.face.draw(&mut cv, f, old, &app.state);
+            scr.show_all(&cv);
+            dirty = false;
+        }
+
+        let timeout = if active && moving {
             Some(violet::frame::due())
-        } else if app.ring_box(&f).is_some() {
-            Some(ring_due.saturating_duration_since(Instant::now()))
+        } else if active {
+            app.wait()
         } else {
             None
         };
+
         let mut next = match timeout {
             Some(wait) => match events.recv_timeout(wait) {
                 Ok(e) => Some(e),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
-                Err(_) => return,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    dirty |= moving;
+                    None
+                }
+                Err(_) => return false,
             },
             None => match events.recv() {
                 Ok(e) => Some(e),
-                Err(_) => return,
+                Err(_) => return false,
             },
         };
+
         while let Some(e) = next {
-            next = events.try_recv().ok();
             if e.kind == device::LIFECYCLE && e.value == device::FOCUS_LOST {
+                app.face.leave();
                 active = false;
-                app.pressed = None;
-                app.down = None;
-                edge = EdgeDrag::default();
             } else if e.focus_gained() {
                 active = true;
-                fp::refresh();
-                app.read();
-                app.fit(&f);
+                app.seen(!host_scene);
+                if studio_on() {
+                    return true;
+                }
                 dirty = true;
-            } else if active && matches!(e.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP) {
-                let now = Instant::now();
-                let t_us = scroll::stamp(e.t_us, now);
-                let (lx, ly) = (e.x as f32 / SCALE, e.y as f32 / SCALE);
-                let deep = !app.stack.is_empty();
-                if e.kind == TOUCH_DOWN {
-                    edge = EdgeDrag::default();
-                    match slide.as_mut() {
-                        // a page on its way in is caught by the strip at its left edge
-                        Some(s) if deep => {
-                            if let Some(x) = s.catch(lx) {
-                                slide = None;
-                                app.cancel_touch();
-                                edge = EdgeDrag { from: Some((lx, ly)), at: Some(x), start: x, ox: Some(0.0), caught: true, ..EdgeDrag::default() };
-                                edge.trail.start(t_us, lx, ly);
-                                compose(&mut c, &top, &under, x);
-                                scr.show_all(&c);
-                                continue;
-                            }
-                        }
-                        Some(_) => continue,
-                        None if deep && lx < gesture::EDGE_WIDTH => {
-                            edge.from = Some((lx, ly));
-                            edge.trail.start(t_us, lx, ly);
-                            // both pages drawn now, while nothing moves
-                            let pressed = app.pressed.take();
-                            app.draw(&mut top, &f);
-                            app.pressed = pressed;
-                            app.draw_under(&mut under, &f);
-                        }
-                        None => {}
+            } else if matches!(e.kind, device::TOUCH_DOWN | device::TOUCH_MOVE | device::TOUCH_UP) {
+                if active {
+                    let (redraw, action) =
+                        app.face.touch(e.kind, e.x, e.y, e.t_us, &app.state);
+                    dirty |= redraw;
+                    if let Some(act) = action {
+                        app.handle_action(act);
+                        dirty = true;
                     }
                 }
-                if let (TOUCH_MOVE, Some(_)) = (e.kind, edge.from) {
-                    let held = edge.at.is_some();
-                    if let Some(at) = edge.follow(lx, ly, t_us) {
-                        if !held {
-                            app.cancel_touch();
-                        }
-                        compose(&mut c, &top, &under, at);
-                        scr.show_all(&c);
-                        continue;
-                    }
-                }
-                if let (TOUCH_UP, Some(at)) = (e.kind, edge.at) {
-                    edge.trail.add(t_us, lx, ly);
-                    let (leave, speed) = edge.release(at);
-                    edge = EdgeDrag::default();
-                    let now = violet::frame::time();
-                    if leave {
-                        fp::feel::haptic("tick");
-                        app.stack.pop();
-                        app.fit(&f);
-                        slide = Some(Slide::leave(at, speed * SCALE, now));
-                    } else {
-                        slide = Some(Slide::arrive(at, speed * SCALE, now));
-                    }
-                    continue;
-                }
-                if slide.is_some() {
-                    continue;
-                }
-                let ask = app.touch(&f, e.kind, lx, ly, t_us);
-                dirty = true;
-                let now = violet::frame::time();
-                match ask {
-                    Some(Ask::Open(to)) => {
-                        app.draw(&mut under, &f);
-                        app.open(&f, to);
-                        app.draw(&mut top, &f);
-                        slide = Some(Slide::arrive(violet::W as f32, 0.0, now));
-                    }
-                    Some(Ask::Close) if deep => {
-                        app.draw(&mut top, &f);
-                        app.stack.pop();
-                        app.fit(&f);
-                        app.draw(&mut under, &f);
-                        slide = Some(Slide::leave(0.0, 0.0, now));
-                    }
-                    _ => {}
+            } else if let Some(key) = keyboard::from_event(&e) {
+                if active && app.face.typing() && app.face.input(key) {
+                    dirty = true;
                 }
             }
+            next = events.try_recv().ok();
         }
     }
 }

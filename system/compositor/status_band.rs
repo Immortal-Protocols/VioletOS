@@ -195,10 +195,40 @@ fn battery(p: &mut Pen<impl Hardware>, pct: u32, ink: u32, number: u32) {
     }
 }
 
-/// The band over the app's own pixels (no ground of its own): the time, Wi-Fi and the battery
-/// (status bits 0..16 the minute of the day, 16 Wi-Fi linked, 17 a battery, 18..25 its charge,
-/// 31 valid; runtime/open/trusted_ui.rs), the lamps, or while the agent's voice is live its bars,
-/// in `ink` (`band_ink`).
+/// Draw the four cellular signal bars (`apps/lib/violet/src/faceplate/art.rs` "signal" 24x24 box).
+fn signal(p: &mut Pen<impl Hardware>, x0: u32, y0: u32, lit: u32, ink: u32) {
+    const BARS: [(f32, f32, f32, f32); 4] = [
+        (4.0, 15.0, 3.0, 5.0),
+        (8.5, 11.5, 3.0, 8.5),
+        (13.0, 8.0, 3.0, 12.0),
+        (17.5, 4.0, 3.0, 16.0),
+    ];
+    let s = WIFI as f32 / 24.0;
+    let r = s;
+    let ink = ink & 0x00ff_ffff;
+    for (idx, &(bx, by, bw, bh)) in BARS.iter().enumerate() {
+        let (rx, ry, rw, rh) = (x0 as f32 + bx * s, y0 as f32 + by * s, bw * s, bh * s);
+        let scale = if (idx as u32) < lit { 1.0 } else { 97.0 / 255.0 };
+        let y_start = (ry as u32).max(p.clip.y0);
+        let y_end = ((ry + rh) as u32 + 1).min(p.clip.y1);
+        for py in y_start..y_end {
+            let Some((first, d)) = p.span(py, rx as u32, (rx + rw) as u32 + 1) else { continue };
+            let cy = py as f32 + 0.5;
+            for (i, px) in d.iter_mut().enumerate() {
+                let cx = (first + i as u32) as f32 + 0.5;
+                let a = round_cover(rx, ry, rw, rh, r, r, cx, cy) * scale;
+                if a > 0.0 {
+                    *px = mix(*px, ink, a);
+                }
+            }
+        }
+    }
+}
+
+/// The band over the app's own pixels (no ground of its own): the time, Wi-Fi, cellular signal
+/// and the battery (status bits 0..16 the minute of the day, 16 Wi-Fi linked, 17 a battery,
+/// 18..25 its charge, 25..28 cellular signal/bars [0=hidden, 1..5=0..4 bars], 31 valid;
+/// runtime/open/trusted_ui.rs), the lamps, or while the agent's voice is live its bars, in `ink`.
 pub fn paint_over(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, voice: &VoiceRender, ink: u32) {
     if voice.active {
         voice_bars(p, INSET, &voice.out_history, colors::ACCENT);
@@ -207,8 +237,14 @@ pub fn paint_over(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, voic
         }
     } else if status & (1 << 31) != 0 {
         time(p, (status & 0xffff).min(1439), ink);
-        if status & (1 << 16) != 0 {
+        let wifi = status & (1 << 16) != 0;
+        let cell = (status >> 25) & 7;
+        if wifi {
             glyph_over(p, WIFI_AT, WIFI, WIFI, WIFI_X, GAP, ink);
+        }
+        if cell != 0 {
+            let signal_x = if wifi { WIFI_X - GAP - WIFI as u32 } else { WIFI_X };
+            signal(p, signal_x, GAP, cell.saturating_sub(1).min(4), ink);
         }
         if status & (1 << 17) != 0 {
             battery(p, (status >> 18) & 0x7f, ink, number_ink(ink));
@@ -222,6 +258,33 @@ pub fn paint_over(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, voic
             }
         }
     }
+    screen_share_lamp(p, indicators);
+}
+
+/// Trusted screen-share pill in the top band (bit 2 of indicators, set by Display alone).
+/// Positioned in the left ear (`x = 224..284`, clear of the centered camera cutout)
+/// so the user always sees when an app screen share is active and can tap it to revoke.
+pub const SCREEN_SHARE_X0: u32 = 220;
+pub const SCREEN_SHARE_X1: u32 = 288;
+pub const SCREEN_SHARE_PILL: u32 = 0xffff_5a5f;
+
+pub fn screen_share_lamp(p: &mut Pen<impl Hardware>, indicators: u32) {
+    if indicators & 4 == 0 {
+        return;
+    }
+    for dy in 0..24u32 {
+        let inset = if dy == 0 || dy == 23 {
+            4
+        } else if dy == 1 || dy == 22 {
+            2
+        } else if dy == 2 || dy == 21 {
+            1
+        } else {
+            0
+        };
+        p.rect(SCREEN_SHARE_X0 + inset, 20 + dy, (SCREEN_SHARE_X1 - SCREEN_SHARE_X0) - 2 * inset, 1, SCREEN_SHARE_PILL);
+    }
+    p.text(SCREEN_SHARE_X0 + 16, 25, b"SCR", 2, 0xff19_1620);
 }
 
 /// The band on its own ground (a board with the hardware layer: the app's rows start below it).
@@ -520,7 +583,7 @@ pub mod edge {
     const DOT0: Dot = Dot { a: 0.0, far: 0.0, row: 0, x: 0.0, y: 0.0, end: 0.0 };
 
     /// What the edge keeps from frame to frame: its dots and the two voices' history. In
-    /// Display's static memory, not on its stack: Display runs on two pages of stack, and this
+    /// Display's static memory, not on its stack: this
     /// is most of them (it faulted there on the phone, 3 December).
     struct Data {
         dots: [Dot; MAX],

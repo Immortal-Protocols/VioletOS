@@ -23,6 +23,9 @@ import shutil
 import subprocess
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from plain_path import plain
+
 ROOT = Path(__file__).resolve().parents[1]
 WORK = ROOT / "build/open-toolchain"
 SYSROOT = WORK / "sysroot"
@@ -41,11 +44,18 @@ class Target:
 
     def __init__(self, arch, flags, triple, builtins, work):
         self.arch, self.flags, self.triple, self.work = arch, flags, triple, work
+        self.builtins_arch = builtins
         self.builtins = f"libclang_rt.builtins-{builtins}.a"   # the NDK's compiler runtime
         self.sysroot = work / "sysroot"
         self.pyroot = work / "python-root"
         self.python_build = work / "python-build"
         self.wrapper = work / "bin" / f"{triple}-cc"
+
+    def plain(self):
+        """This target with its folders reached through a path without spaces
+        (tools/plain_path.py), for the Makefiles and configure scripts that split them."""
+        self.work.mkdir(parents=True, exist_ok=True)
+        return Target(self.arch, self.flags, self.triple, self.builtins_arch, plain(self.work))
 
 
 TARGETS = {
@@ -92,9 +102,9 @@ def fetch(package, work=WORK):
 
 
 def build_musl(t=None):
-    t = t or target()
+    t = (t or target()).plain()
     source = fetch(MUSL, t.work)
-    b = ndk_bin()
+    b = plain(ndk_bin())
     env = dict(os.environ, CC=f"{b / 'clang'} {t.flags}", AR=str(b / "llvm-ar"), RANLIB=str(b / "llvm-ranlib"))
     subprocess.run(["./configure", "--prefix=/", f"--target={t.triple}", "--disable-shared"],
                    cwd=source, env=env, check=True, stdout=subprocess.DEVNULL)
@@ -111,9 +121,10 @@ def compiler_wrapper(t=None):
     with its RELRO sealed read-only before main (tools/relro_seal.rs).
     VIOLET_OPEN_PIE=0 links at a fixed address instead, as tools/build_initfs.py
     does (a development build only)."""
-    t = t or target()
+    t = (t or target()).plain()
     b = ndk_bin()
-    builtins = builtins_for(t, b)
+    builtins = plain(builtins_for(t, b))
+    b = plain(b)
     wrapper = t.wrapper
     wrapper.parent.mkdir(parents=True, exist_ok=True)
     lib = t.sysroot / "lib"
@@ -121,7 +132,7 @@ def compiler_wrapper(t=None):
     if pie:
         sys.path.insert(0, str(ROOT / "tools"))
         import build_initfs
-        compile_flags, link_flags, start = "-fPIE", f"-static-pie -Wl,-z,text -Wl,-z,relro {build_initfs.relro_seal(arch=t.arch)}", "rcrt1.o"
+        compile_flags, link_flags, start = "-fPIE", f"-static-pie -Wl,-z,text -Wl,-z,relro {plain(build_initfs.relro_seal(arch=t.arch))}", "rcrt1.o"
     else:
         compile_flags, link_flags, start = "", "-static", "crt1.o"
     what = "ARMv7" if t.arch == "aarch32" else "AArch64"
@@ -170,9 +181,9 @@ def host_python():
 
 
 def build_zlib(t=None):
-    t = t or target()
+    t = (t or target()).plain()
     source = fetch(ZLIB, t.work)
-    b = ndk_bin()
+    b = plain(ndk_bin())
     env = dict(os.environ, CC=f"{b / 'clang'} {t.flags} --sysroot={t.sysroot} -isystem {t.sysroot / 'include'}",
                AR=str(b / "llvm-ar"), RANLIB=str(b / "llvm-ranlib"), CHOST=t.triple)
     subprocess.run(["./configure", "--prefix=/", "--static"], cwd=source, env=env, check=True, stdout=subprocess.DEVNULL)
@@ -197,14 +208,14 @@ def install_https_module(t, source, build):
     setup.parent.mkdir(exist_ok=True)
     rust_sysroot = subprocess.check_output([env["RUSTC"], "--print", "sysroot"], text=True).strip()
     unwind = Path(rust_sysroot) / "lib/rustlib" / triple / "lib/self-contained/libunwind.a"
-    definition = f"*static*\n_violet_https {binding.name} {library} {unwind}\n"
+    definition = f"*static*\n_violet_https {binding.name} {plain(library)} {plain(unwind)}\n"
     if not setup.exists() or setup.read_text() != definition:
         setup.write_text(definition)
     return library
 
 
 def build_python(t=None):
-    t = t or target()
+    t = (t or target()).plain()
     SYSROOT, PYROOT = t.sysroot, t.pyroot
     if not (SYSROOT / "lib/libc.a").exists():
         build_musl(t)
@@ -212,7 +223,7 @@ def build_python(t=None):
         build_zlib(t)
     source = fetch(PYTHON, t.work)
     cc = compiler_wrapper(t)
-    b = ndk_bin()
+    b = plain(ndk_bin())
     build = t.python_build
     build.mkdir(exist_ok=True)
     https_lib = install_https_module(t, source, build)
@@ -229,18 +240,24 @@ def build_python(t=None):
               "xxlimited", "xxlimited_35"]
     answers = ("ac_cv_file__dev_ptmx=no\nac_cv_file__dev_ptc=no\nac_cv_buggy_getaddrinfo=no\n" +
                "".join(f"py_cv_module_{m}=n/a\n" for m in unused))
-    # Configure again when the answers change (a module added or left out).
-    if not site.exists() or site.read_text() != answers:
-        (build / "Makefile").unlink(missing_ok=True)
+    # Configure again when the answers change (a module added or left out),
+    # or when the build was configured through another path to it.
+    makefile = build / "Makefile"
+    if not site.exists() or site.read_text() != answers or (
+            makefile.exists() and f"abs_builddir=\t{build}\n" not in makefile.read_text()):
+        makefile.unlink(missing_ok=True)
     site.write_text(answers)
     # pkg-config sees only the target's libraries, never the Mac's.
     env = dict(os.environ, CC=str(cc), AR=str(b / "llvm-ar"), RANLIB=str(b / "llvm-ranlib"),
                READELF=str(b / "llvm-readelf"), CONFIG_SITE=str(site),
                PKG_CONFIG_LIBDIR=str(SYSROOT / "lib/pkgconfig"), PKG_CONFIG_PATH="",
-               PKG_CONFIG_SYSROOT_DIR=str(SYSROOT))
+               PKG_CONFIG_SYSROOT_DIR=str(SYSROOT),
+               # configure's abs_builddir is `pwd`: the shell keeps a PWD that names
+               # the current folder, so it stays the path without spaces.
+               PWD=str(build))
     if not (build / "Makefile").exists():
         subprocess.run([source / "configure", f"--host={t.triple}", "--build=aarch64-apple-darwin",
-                        "--prefix=/", f"--with-build-python={host_python()}", "--disable-shared",
+                        "--prefix=/", f"--with-build-python={plain(host_python())}", "--disable-shared",
                         "--without-ensurepip", "--disable-test-modules", "--with-pymalloc",
                         "MODULE_BUILDTYPE=static"], cwd=build, env=env, check=True)
     # The objects are position-independent either way (clang's default for

@@ -9,6 +9,8 @@
 
 #[path = "../../protocol.rs"]
 mod protocol;
+#[path = "../../router.rs"]
+mod router;
 #[path = "../../process.rs"]
 mod process;
 
@@ -35,6 +37,8 @@ mod harness {
 mod lanes {
     use crate::harness::{record, Sent};
     use crate::protocol::{Message, EMPTY};
+    pub fn cancel_auto_join() {}
+    pub fn publish_presenter(_token: u64) {}
     pub fn queue(lane: u32, _index: u32, owner: u32, m: Message) -> bool {
         record(Sent::Lane { lane, owner, op: m.op, key: m.key });
         true
@@ -45,8 +49,11 @@ mod lanes {
         /// sample lane 4 holds (`sample`): set by a test, per thread.
         pub static DONE: Cell<bool> = const { Cell::new(false) };
         pub static TOUCH: Cell<Option<Message>> = const { Cell::new(None) };
+        pub static PROFILE_SAMPLE: Cell<Option<Message>> = const { Cell::new(None) };
     }
-    pub fn take(_lane: u32, _index: u32) -> Option<Message> {
+    pub fn take(lane: u32, index: u32) -> Option<Message> {
+        if (lane, index) == (4, 16) { return TOUCH.with(|t| t.get()); }
+        if (lane, index) == (7, 16) { return PROFILE_SAMPLE.with(Cell::take); }
         DONE.with(|d| d.get()).then(|| Message::result(0))
     }
     pub fn sample(lane: u32, _index: u32, _who: u32, _m: Message) -> Message {

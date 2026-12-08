@@ -22,20 +22,21 @@ const EACCES: i32 = -13;
 
 #[test]
 fn factory_code_is_visible_only_to_the_image_agent_after_a_restart() {
-    let path = "/data/.publish-code";
-    let image_agent = Some(App { owner: "agent".into(), origin: 0, manifest: "caps: system".into() });
-    let replacement = Some(App { owner: "agent".into(), origin: 1, manifest: "caps: system".into() });
-    let (mut rt, bridge) = fb::phone(vec![image_agent, replacement, notes()]);
-    assert!(rt.fs.replace(path, b"test credential", 1));
-    assert!(fb::data::sync(&mut rt.fs));
-    fb::restart(&bridge, &mut rt);
-    // Access checks exercise the actual Files service independently of Runtime.
-    let who = rt.who(0, path);
-    assert_eq!(rt.fs.read_at_as(&who, path, 0, 32).as_deref(), Some(&b"test credential"[..]));
-    assert!(!rt.fs.create_as(&who, path, true, true, 2));
-    for i in [1, 2] {
-        let who = rt.who(i, path);
-        assert!(rt.fs.read_at_as(&who, path, 0, 32).is_none());
+    for path in ["/data/.publish-code", "/data/.publish-key"] {
+        let image_agent = Some(App { owner: "agent".into(), origin: 0, manifest: "caps: system".into() });
+        let replacement = Some(App { owner: "agent".into(), origin: 1, manifest: "caps: system".into() });
+        let (mut rt, bridge) = fb::phone(vec![image_agent, replacement, notes()]);
+        assert!(rt.fs.replace(path, b"test credential", 1));
+        assert!(fb::data::sync(&mut rt.fs));
+        fb::restart(&bridge, &mut rt);
+        // Access checks exercise the actual Files service independently of Runtime.
+        let who = rt.who(0, path);
+        assert_eq!(rt.fs.read_at_as(&who, path, 0, 32).as_deref(), Some(&b"test credential"[..]));
+        assert!(!rt.fs.create_as(&who, path, true, true, 2));
+        for i in [1, 2] {
+            let who = rt.who(i, path);
+            assert!(rt.fs.read_at_as(&who, path, 0, 32).is_none());
+        }
     }
 }
 
@@ -255,7 +256,7 @@ fn the_open_runtime_holds_no_storage_capability() {
     ));
     assert!(supervisor.contains("grant(&procs[FILES].task, FILES_SLOT_RUNTIME, procs[RUNTIME].ep, FILES_RUNTIME_BADGE, false);"));
     assert!(supervisor.contains("if (VM_AARCH64 && found[OPEN_RT] && !found[FILES])"));
-    let broker = include_str!("../../../runtime/process.rs");
+    let broker = include_str!("../../../runtime/router.rs");
     assert!(broker.contains("if who == FILES_BRIDGE || (who == OPEN_APPS && self.inventory & (1 << FILES_COMPONENT) == 0) =>"));
     // Every path under /data is the bridge's (vfs.rs `bridged`), and the
     // AArch64 runtime's own file layer refuses to lend one out.

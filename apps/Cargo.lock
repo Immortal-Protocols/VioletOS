@@ -395,13 +395,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "myviolet"
-version = "0.1.0"
-dependencies = [
- "violet",
-]
-
-[[package]]
 name = "multiversion_no_op"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -415,6 +408,13 @@ dependencies = [
  "serde",
  "serde_json",
  "symphonia",
+ "violet",
+]
+
+[[package]]
+name = "myviolet"
+version = "0.1.0"
+dependencies = [
  "violet",
 ]
 
@@ -762,6 +762,7 @@ version = "0.1.0"
 dependencies = [
  "fontdue",
  "libc",
+ "miniz_oxide",
  "ring",
  "rustls",
  "webpki-roots 0.26.11",

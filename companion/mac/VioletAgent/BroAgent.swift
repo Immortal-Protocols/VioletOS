@@ -17,8 +17,8 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
     var onBuild: (Int, String) -> Void = { _, _ in }
     var onBuildUpdate: (Int, String) -> Void = { _, _ in }
     var onBuildCancel: (Int) -> Void = { _ in }
-    var onDashboard: (String) -> Void = { _ in }
     var onFailed: (String) -> Void = { _ in }
+    var onStateChange: () -> Void = {}
     private(set) var ready = false
 
     private var session: URLSession?
@@ -34,7 +34,12 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
     private var silenceTimer: Timer?
     private var lastAudioSentAt = Date.distantPast
     private var lastFeedAt = Date.distantPast
-    private var pendingText: String?
+    private var pendingTexts: [String] = []
+    private var textRepliesPending = 0
+    private var lastUplinkSendUptime: TimeInterval = 0
+    private var uplinkBackoffUntilUptime: TimeInterval = 0
+    private var inFlightUplinkSends = 0
+    private var voiceActivityToken: NSObjectProtocol?
 
     // Audio uplink state: 16 kHz s16le -> AGC -> 24 kHz s16le -> strict 1.00x paced 100 ms chunks
     private var recentPeak: Float = 0.01
@@ -84,17 +89,50 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
     private var suppressDownlinkUntilNextTurn = false
     private var suppressedSilentChunks = 0
 
-    private let endpointURL: URL = {
-        let raw = ProcessInfo.processInfo.environment["BRO_VOICE_URL"] ?? "wss://127.0.0.1:9443/violet/voice"
-        return URL(string: raw) ?? URL(string: "wss://127.0.0.1:9443/violet/voice")!
-    }()
+    static func defaultEndpointString() -> String {
+        ProcessInfo.processInfo.environment["BRO_VOICE_URL"] ?? "wss://127.0.0.1:9443/violet/voice"
+    }
 
-    private let tokenPath: URL = {
+    static func defaultTokenPath() -> URL {
         if let env = ProcessInfo.processInfo.environment["BRO_PAIR_TOKEN_PATH"] {
             return URL(fileURLWithPath: env)
         }
         return URL(fileURLWithPath: NSHomeDirectory() + "/.config/pixel-voice/pair-token")
+    }
+
+    static func hasPairToken() -> Bool {
+        FileManager.default.isReadableFile(atPath: defaultTokenPath().path)
+    }
+
+    private let endpointURL: URL = {
+        let raw = BroAgent.defaultEndpointString()
+        return URL(string: raw) ?? URL(string: "wss://127.0.0.1:9443/violet/voice")!
     }()
+
+    private let tokenPath: URL = BroAgent.defaultTokenPath()
+
+    private let buildReceipt: URL
+    var hasActiveCall: Bool { task != nil }
+
+    init(buildReceipt: URL) {
+        self.buildReceipt = buildReceipt
+    }
+
+    func telemetrySnapshot(selected: Bool, activity: String, error: String? = nil) -> BroRuntimeSnapshot {
+        BroRuntimeSnapshot(
+            selected: selected,
+            hasPairToken: FileManager.default.isReadableFile(atPath: tokenPath.path),
+            endpoint: endpointURL.absoluteString,
+            connecting: connecting,
+            connected: wsReady,
+            ready: ready,
+            muted: isMuted,
+            speaking: speaking,
+            modelLabel: lastModelLabel,
+            activity: activity,
+            error: error
+        )
+    }
 
     func start() -> Bool {
         stopped = false
@@ -110,6 +148,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         onBus(["kind": "ready", "seconds": "0", "backend": "bro", "model": note,
                "stateLabel": "Bro is in standby — tap Moto orb to talk"])
         onBus(["kind": "status", "state": "listening"])
+        onStateChange()
     }
 
     private func readPairToken() -> String? {
@@ -121,12 +160,23 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
     private func connect() {
         guard !stopped, !connecting, task == nil else { return }
         guard let token = readPairToken() else {
+            finishInterruptedTextTurns()
             onFailed("Missing pixel-voice pair token at \(tokenPath.path)")
             return
         }
 
         connecting = true
         startedAt = Date()
+        lastUplinkSendUptime = 0
+        uplinkBackoffUntilUptime = 0
+        inFlightUplinkSends = 0
+        if voiceActivityToken == nil {
+            voiceActivityToken = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+                reason: "Active Bro voice session"
+            )
+        }
+        onStateChange()
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 15
         let s = URLSession(configuration: cfg, delegate: self, delegateQueue: .main)
@@ -134,6 +184,9 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
 
         var req = URLRequest(url: endpointURL)
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        if let receipt = try? Data(contentsOf: buildReceipt), receipt.count <= 2048 {
+            req.setValue(receipt.base64EncodedString(), forHTTPHeaderField: "X-Violet-Build-Receipt")
+        }
         let ws = s.webSocketTask(with: req)
         task = ws
         ws.resume()
@@ -154,6 +207,13 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         connecting = false
         isMuted = false
         speaking = false
+        lastUplinkSendUptime = 0
+        uplinkBackoffUntilUptime = 0
+        inFlightUplinkSends = 0
+        if let token = voiceActivityToken {
+            ProcessInfo.processInfo.endActivity(token)
+            voiceActivityToken = nil
+        }
         uplinkBuffer.removeAll(keepingCapacity: true)
         downlinkFlushWork?.cancel()
         downlinkFlushWork = nil
@@ -165,6 +225,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         resetDownlinkDSP()
         suppressDownlinkUntilNextTurn = false
         suppressedSilentChunks = 0
+        onStateChange()
     }
 
     private func startHeartbeat() {
@@ -177,12 +238,32 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
                 }
             }
         }
-        // Strict <= 1.00x real-time uplink pacer (max one 100 ms chunk per 100 ms).
+        // Strict <= 1.00x real-time uplink pacer (max one 100 ms chunk per 100 ms),
+        // guarded by monotonic uptime and in-flight WebSocket backpressure so macOS
+        // timer coalescing or loopback stalls can never burst > 1.2x real-time into OpenAI Live.
         // Never zero-pads a partial chunk mid-word when Moto audio arrives with jitter;
         // only pads silence after 250 ms without new Moto audio so VAD detects end-of-turn cleanly.
         silenceTimer?.invalidate()
-        silenceTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+        let pacer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             guard let self, self.wsReady, !self.stopped else { return }
+            let nowUptime = ProcessInfo.processInfo.systemUptime
+            guard nowUptime >= self.uplinkBackoffUntilUptime else {
+                // Drop stale queued audio during rate-limit backoff so we never burst on resume.
+                if self.uplinkBuffer.count > self.uplinkChunkBytes {
+                    self.uplinkBuffer.removeFirst(self.uplinkBuffer.count - self.uplinkChunkBytes)
+                }
+                return
+            }
+            guard self.lastUplinkSendUptime == 0 || (nowUptime - self.lastUplinkSendUptime) >= 0.098 else {
+                return
+            }
+            guard self.inFlightUplinkSends < 2 else {
+                // Loopback/upstream stalled: drop oldest excess PCM instead of piling up a burst.
+                if self.uplinkBuffer.count > self.uplinkChunkBytes {
+                    self.uplinkBuffer.removeFirst(self.uplinkBuffer.count - self.uplinkChunkBytes)
+                }
+                return
+            }
             let chunk: Data
             if self.isMuted {
                 // Match PixelVoiceWatch.swift: keep OpenAI Live's input audio clock ticking
@@ -204,9 +285,23 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
                 // Mid-stream jitter: wait one tick for the rest of the 100 ms frame instead of chopping words
                 return
             }
+            self.lastUplinkSendUptime = nowUptime
             self.lastAudioSentAt = Date()
-            self.sendJSON(["type": "session.input_audio.append", "audio": chunk.base64EncodedString()])
+            self.sendUplinkAudio(chunk)
         }
+        pacer.tolerance = 0.005
+        silenceTimer = pacer
+    }
+
+    private func textStatus(_ state: String, detail: String = "") {
+        onBus(["kind": "text_status", "state": state, "detail": detail])
+    }
+
+    private func finishInterruptedTextTurns() {
+        guard textRepliesPending > 0 else { return }
+        pendingTexts.removeAll()
+        textRepliesPending = 0
+        textStatus("interrupted")
     }
 
     /// Cleanly ends the active Bro session and returns to Standby (never auto-restarts).
@@ -219,7 +314,27 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
             segment &+= 1
             onControl(["type": "stop"])
         }
+        finishInterruptedTextTurns()
         enterStandby(cooldown: cooldown, note: "Standby (\(why))")
+    }
+
+    private func sendUplinkAudio(_ chunk: Data) {
+        guard let ws = task,
+              let data = try? JSONSerialization.data(withJSONObject: [
+                "type": "session.input_audio.append",
+                "audio": chunk.base64EncodedString()
+              ]),
+              let text = String(data: data, encoding: .utf8) else { return }
+        inFlightUplinkSends += 1
+        ws.send(.string(text)) { [weak self] error in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.inFlightUplinkSends = max(0, self.inFlightUplinkSends - 1)
+                if let error, self.task === ws {
+                    self.handleEnd(error.localizedDescription, cooldown: 2.5)
+                }
+            }
+        }
     }
 
     private func sendJSON(_ obj: [String: Any]) {
@@ -265,16 +380,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         let trimmed = assistantBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         assistantBuffer = ""
-        onBus(["kind": "rose_turn", "id": currentReplyId, "text": trimmed, "interrupted": interrupted])
-    }
-
-    private func flushUplinkChunks() {
-        while uplinkBuffer.count >= uplinkChunkBytes {
-            let chunk = uplinkBuffer.prefix(uplinkChunkBytes)
-            uplinkBuffer.removeFirst(uplinkChunkBytes)
-            lastAudioSentAt = Date()
-            sendJSON(["type": "session.input_audio.append", "audio": chunk.base64EncodedString()])
-        }
+        onBus(["kind": "assistant_turn", "id": currentReplyId, "text": trimmed, "interrupted": interrupted])
     }
 
     private func rawPeakPCM(_ pcm24k: Data) -> Float {
@@ -461,6 +567,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         if speaking {
             speaking = false
             emitStatus("listening")
+            onStateChange()
             // Defer both final bubble flush and speaker release by 650 ms so a brief
             // dramatic breath between sentences never splits one reply into two turns,
             // while releasing /dev/violet/audio promptly once Bro actually stops speaking.
@@ -507,7 +614,8 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
             speakerReleaseWork?.cancel()
             speakerReleaseWork = nil
             speaking = true
-            onBus(["kind": "rose_audio_start"])
+            onBus(["kind": "assistant_audio_start"])
+            onStateChange()
         }
 
         downlinkBuffer.append(boostDownlinkPCM(pcm24k))
@@ -550,14 +658,19 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
             lastModelLabel = modelLabel
             onBus(["kind": "ready", "seconds": elapsed, "backend": "bro", "model": modelLabel])
             onBus(["kind": "status", "state": "listening"])
+            onStateChange()
             if isMuted {
                 sendJSON(["type": "session.input_audio.mute"])
                 onBus(["kind": "ready", "seconds": elapsed, "backend": "bro", "model": "Muted",
                        "stateLabel": "Bro is muted — tap Moto orb to unmute"])
             }
-            if let queued = pendingText {
-                pendingText = nil
-                sendJSON(["type": "violet.text", "text": queued])
+            if !pendingTexts.isEmpty {
+                textStatus("sending")
+                let queued = pendingTexts
+                pendingTexts.removeAll()
+                for text in queued {
+                    sendJSON(["type": "violet.text", "text": text])
+                }
             }
 
         case "session.output_audio.delta":
@@ -609,17 +722,31 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
             let now = Date()
             if now.timeIntervalSince(lastPartialSentAt) >= 0.25 {
                 lastPartialSentAt = now
-                onBus(["kind": "rose_partial", "id": currentReplyId, "text": assistantBuffer])
+                onBus(["kind": "assistant_partial", "id": currentReplyId, "text": assistantBuffer])
             }
 
         case "watch.progress":
             flushUserTurnIfNeeded()
             onBus(["kind": "status", "state": "thinking"])
+            if e["delivery"] as? String == "text", textRepliesPending > 0 {
+                textStatus("working", detail: e["text"] as? String ?? "")
+            }
 
         case "watch.result":
             let state = e["state"] as? String ?? "completed"
-            if state == "failed", let txt = e["text"] as? String, !txt.isEmpty {
-                onBus(["kind": "warning", "text": txt])
+            if let text = e["text"] as? String, !text.isEmpty {
+                if e["delivery"] as? String == "text", let id = e["requestId"] as? String {
+                    onBus(["kind": "assistant_turn", "id": id, "text": text])
+                    textRepliesPending = max(0, textRepliesPending - 1)
+                    if textRepliesPending == 0 {
+                        textStatus("idle")
+                        onBus(["kind": "status", "state": "listening"])
+                    } else {
+                        textStatus("working")
+                    }
+                } else if state == "failed" {
+                    onBus(["kind": "warning", "text": text])
+                }
             }
 
         case "violet.call":
@@ -640,6 +767,17 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         case "error":
             let err = e["error"] as? [String: Any]
             let msg = err?["message"] as? String ?? "OpenAI Live error"
+            // OpenAI Live emits a non-fatal rate warning when a momentary jitter burst
+            // exceeds 1.2x real-time and drops just that append. Never tear down the
+            // active voice session over it; back off briefly and keep listening.
+            if msg.localizedCaseInsensitiveContains("Input audio is arriving too quickly")
+                || msg.localizedCaseInsensitiveContains("This append was dropped") {
+                uplinkBackoffUntilUptime = ProcessInfo.processInfo.systemUptime + 0.6
+                if uplinkBuffer.count > uplinkChunkBytes {
+                    uplinkBuffer.removeFirst(uplinkBuffer.count - uplinkChunkBytes)
+                }
+                return
+            }
             handleEnd(msg, cooldown: 2.5)
 
         case "session.closed":
@@ -724,6 +862,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
                 }
                 onBus(["kind": "ready", "seconds": "0", "backend": "bro", "model": "Muted",
                        "stateLabel": "Bro is muted — tap Moto orb to unmute"])
+                onStateChange()
             }
         } else {
             let wasMuted = isMuted
@@ -736,6 +875,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
                 }
                 onBus(["kind": "ready", "seconds": "0", "backend": "bro", "model": lastModelLabel,
                        "stateLabel": "Bro is listening (\(lastModelLabel))"])
+                onStateChange()
             }
         }
     }
@@ -752,12 +892,23 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
 
     func text(_ t: String) {
         guard !stopped else { return }
+        let trimmed = t.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        flushAssistantTurnIfNeeded()
+        lastRole = "user"
+        userBuffer = ""
         suppressDownlinkUntilNextTurn = false
         suppressedSilentChunks = 0
+        onBus(["kind": "user_turn", "text": trimmed])
+        onBus(["kind": "status", "state": "thinking"])
+        onStateChange()
+        textRepliesPending += 1
         if wsReady {
-            sendJSON(["type": "violet.text", "text": t])
+            textStatus("sending")
+            sendJSON(["type": "violet.text", "text": trimmed])
         } else {
-            pendingText = t
+            textStatus("connecting")
+            pendingTexts.append(trimmed)
             connect()
         }
     }
@@ -780,6 +931,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         flushAssistantTurnIfNeeded(interrupted: true)
         onControl(["type": "stop"])
         emitStatus("listening")
+        onStateChange()
     }
 
     func rename(_ name: String) {
@@ -799,6 +951,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
     }
 
     func terminate() {
+        finishInterruptedTextTurns()
         stopped = true
         if wsReady {
             sendJSON(["type": "session.close"])

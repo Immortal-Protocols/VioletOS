@@ -13,6 +13,7 @@ Default output: build/sel4/fogona/boot.img. The handset trials used a temporary
 `fastboot boot`. See README.md in this directory for the slot B handoff.
 """
 import argparse
+import fcntl
 import hashlib
 import importlib.util
 import os
@@ -23,6 +24,7 @@ import struct
 import subprocess
 import sys
 import tarfile
+import tempfile
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[1]
@@ -71,7 +73,7 @@ def module(name, path):
 
 
 def find_rustc(target):
-    """Find a rustc with `target` installed (supports rustup even when ~/.cargo/bin isn't in PATH)."""
+    """Find rustc with the target installed, including the checkout's AArch64 toolchain."""
     candidates = [os.environ.get("RUSTC"), os.environ.get("VIOLET_HOST_RUSTC"), shutil.which("rustc")]
     if shutil.which("rustup"):
         r = subprocess.run(["rustup", "which", "rustc"], capture_output=True, text=True)
@@ -80,13 +82,15 @@ def find_rustc(target):
     home_cargo = Path.home() / ".cargo/bin/rustc"
     if home_cargo.exists():
         candidates.append(str(home_cargo))
+    candidates.extend(sorted((REPO / "build/rust-aarch64/rustup").glob("toolchains/*/bin/rustc")))
     for rustc in filter(None, candidates):
         if not Path(rustc).exists():
             continue
         sysroot = subprocess.run([rustc, "--print", "sysroot"], capture_output=True, text=True).stdout.strip()
         if sysroot and (Path(sysroot) / "lib/rustlib" / target).is_dir():
-            return rustc
-    sys.exit(f"No rustc with target {target}: run `rustup target add {target}`")
+            return str(rustc)
+    sys.exit(f"No rustc with target {target}: run `rustup target add {target}` "
+             "or prepare the checkout's toolchain with `python3 targets/qemu64/toolchain.py`")
 
 
 def cmake_cache_matches(cache, expected):
@@ -99,6 +103,36 @@ def cmake_cache_matches(cache, expected):
         if not m or m.group(1).strip() != value:
             return False
     return True
+
+
+def kernel_source(parent, out):
+    """Cache the patched source by its pinned archive and ordered patch contents."""
+    patches = [
+        path.read_bytes()
+        for path in (
+            REPO / "kernel/sel4/aarch64/linux-svc.patch",
+            REPO / "kernel/sel4/aarch64/ellis-timer.patch",
+            HERE / "fogona-reset.patch",
+        )
+    ]
+    key = hashlib.sha256(parent.KERNEL[2].encode("ascii"))
+    for patch in patches:
+        key.update(hashlib.sha256(patch).digest())
+    cache = out / f"sel4-{key.hexdigest()}"
+    cache.mkdir(parents=True, exist_ok=True)
+    src = cache / "upstream"
+    with (cache / "source.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not src.is_dir():
+            # Publish only a fully patched tree, so an interrupted build can retry.
+            with tempfile.TemporaryDirectory(dir=cache) as staging:
+                fresh = Path(staging) / "upstream"
+                parent.source(parent.KERNEL, fresh)
+                git_env = {**os.environ, "GIT_CEILING_DIRECTORIES": staging}
+                for patch in patches:
+                    subprocess.run(["git", "apply"], input=patch, cwd=fresh, env=git_env, check=True)
+                fresh.rename(src)
+    return src
 
 
 def build_kernel(out, timeout_sec=0, cores=8):
@@ -116,8 +150,7 @@ def build_kernel(out, timeout_sec=0, cores=8):
         PATH=os.pathsep.join([str(py.parent), str(bins[0].parent), env["PATH"]]),
         CMAKE_POLICY_VERSION_MINIMUM="3.5",
     )
-    src = out / "upstream"
-    parent.source(parent.KERNEL, src)
+    src = kernel_source(parent, out)
 
     plat = src / "src/plat/fogona"
     plat.mkdir(parents=True, exist_ok=True)
@@ -134,39 +167,13 @@ def build_kernel(out, timeout_sec=0, cores=8):
     (headers / "fogona" / constants).parent.mkdir(parents=True, exist_ok=True)
     parent.update(headers / "fogona" / constants, (headers / "imx8mm-evk" / constants).read_bytes())
 
-    # Upgrade existing builds that grouped the RAM console with 4 KiB UARTs.
-    migration = HERE / "fogona-console.patch"
-    git_env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(src.parent)}
-    if subprocess.run(["git", "apply", "--check", migration], cwd=src, env=git_env,
-                      stderr=subprocess.DEVNULL).returncode == 0:
-        subprocess.run(["git", "apply", migration], cwd=src, env=git_env, check=True)
-
-    for patch in (
-        REPO / "kernel/sel4/aarch64/linux-svc.patch",
-        REPO / "kernel/sel4/aarch64/ellis-timer.patch",
-        HERE / "fogona-reset.patch",
-    ):
-        chk = subprocess.run(
-            ["git", "apply", "--reverse", "--check", patch],
-            cwd=src,
-            stderr=subprocess.DEVNULL,
-            env={**os.environ, "GIT_CEILING_DIRECTORIES": str(src.parent)},
-        )
-        if chk.returncode != 0:
-            subprocess.run(
-                ["git", "apply", patch],
-                cwd=src,
-                check=True,
-                env={**os.environ, "GIT_CEILING_DIRECTORIES": str(src.parent)},
-            )
-
     # seL4's default tick period is 2 ms (500 Hz).
     el1_ticks = timeout_sec * 500 if timeout_sec > 0 else 0
     parent.update(
         src / "include/fogona_timeout.h",
         f"#pragma once\n#undef VIOLET_FOGONA_EL1_TIMEOUT_TICKS\n#define VIOLET_FOGONA_EL1_TIMEOUT_TICKS {el1_ticks}\n".encode(),
     )
-    kernel = out / "kernel"
+    kernel = src.parent / "kernel"
     cache = kernel / "CMakeCache.txt"
     kernel_options = {
         "KernelPlatform": "fogona",
@@ -283,7 +290,7 @@ def make_vrk(path):
     path.write_bytes(blob)
 
 
-def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmware=None, speaker_acdb=None, speaker_profile=None, audio_bench=False, cores=8, fp_probe=False, fp_service=False, fp_radio_raw=None, gpu_firmware=None, gpu_zap_dir=None):
+def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmware=None, speaker_acdb=None, speaker_profile=None, audio_bench=False, cores=8, fp_probe=False, fp_service=False, fp_radio_raw=None, gpu_firmware=None, gpu_zap_dir=None, ipa_firmware=None):
     os.environ["VIOLET_ARCH"] = ARCH
     sys.path.insert(0, str(REPO / "targets/board"))
     sys.path.insert(0, str(REPO / "image/packages"))
@@ -368,7 +375,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         sys.path.insert(0, str(REPO / "targets/moto-g-pure"))
         from build_supplicant import objects as supplicant_objects
         from build_ip import objects as ip_objects
-        for source in ["modem_smem.c", "firmware_services.c", "radio_platform.c"] + (["audio_transport.c", "../ssc_wire.c", "../fastrpc_vfs.c"] if daily_audio else []):
+        for source in ["modem_smem.c", "firmware_services.c", "radio_platform.c", "qmi_cellular.c", "qmap.c", "ipa_gsi.c"] + (["audio_transport.c", "../ssc_wire.c", "../fastrpc_vfs.c"] if daily_audio else []):
             src_path = HERE / source[3:] if source.startswith("../") else wlan / source
             obj = out / (src_path.name + ".o")
             run(common + (["-DFOGONA_DAILY_AUDIO"] if daily_audio else []) + ["-DFOGONA_RADIO", "-DFOGONA_JOIN", "-DFOGONA_WPA",
@@ -376,8 +383,8 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
                           "-I", wlan, "-I", HERE, "-c", src_path, "-o", obj])
             radio_objects.append(obj)
         radio_objects.extend(supplicant_objects(REPO, out, common))
-        # Wide socket rings (runtime/open/net.rs `wide_sockets`, fogona_supervisor.h).
-        radio_objects.extend(ip_objects(REPO, out, [*common, "-DVIOLET_WIDE_SOCKETS"]))
+        # Wide socket rings (runtime/open/net.rs `fogona_wide_sockets`, fogona_supervisor.h).
+        radio_objects.extend(ip_objects(REPO, out, [*common, "-DVIOLET_WIDE_SOCKETS", "-DVIOLET_FOGONA_WIDE_SOCKETS"]))
         sys.path.insert(0, str(REPO / "services/radio"))
         from build_tls import build as radio_tls
         radio_objects.extend(radio_tls(REPO, out, common))
@@ -461,7 +468,9 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         saved_skip = os.environ.get("VIOLET_OPEN_SKIP")
         saved_extra = os.environ.get("VIOLET_OPEN_EXTRA_APPS")
         if saved_skip is None:
-            os.environ["VIOLET_OPEN_SKIP"] = "ladybird"
+            # Keep the core Faceplate apps + CPython 3.12 + firmware below ABL's FDT (0x44bdf000);
+            # additional apps can be installed from Store or opted in via VIOLET_OPEN_SKIP.
+            os.environ["VIOLET_OPEN_SKIP"] = "ladybird,gputest,community,recorder,maps,notes,pixels,arcade,compass,chess,calculator,health,themes,sounds,photosync,bitchat"
         if gpu_firmware is not None:
             gpu_apps = str(HERE / "gpu-apps")
             os.environ["VIOLET_OPEN_EXTRA_APPS"] = (
@@ -503,6 +512,13 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
               file=sys.stderr)
         touch_fw_inc = 'touch_fw_blob:\ntouch_fw_blob_end:\n'
     modem_inc = 'modem_blob:\nmodem_blob_end:\n'
+    ipa_inc = 'ipa_fw_blob:\nipa_fw_blob_end:\n'
+    if ipa_firmware is not None:
+        ipa_mod = module("fogona_ipa_firmware", HERE / "ipa_firmware.py")
+        ipa_blob = out / "ipa_fw.bin"
+        ipa_mod.pack(ipa_firmware, ipa_blob)
+        ipa_inc = ('.balign 16\n.global ipa_fw_blob,ipa_fw_blob_end\n'
+                   f'ipa_fw_blob: .incbin "{ipa_blob}"\nipa_fw_blob_end:\n')
     if wlan_firmware is not None:
         modem = module("fogona_modem_firmware", HERE / "modem_firmware.py")
         modem_blob = out / "modem.bin"
@@ -622,7 +638,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         '.balign 16\n.global touch_fw_blob,touch_fw_blob_end\n'
         f'{touch_fw_inc}'
         '.balign 16\n.global modem_blob,modem_blob_end\n'
-        f'{modem_inc}{audio_inc}{fp_inc}{gpu_inc}'
+        f'{modem_inc}{ipa_inc}{audio_inc}{fp_inc}{gpu_inc}'
     )
     loader_flags = [
         cc, "--target=aarch64-none-elf", "-mcpu=cortex-a53", "-mgeneral-regs-only",
@@ -633,6 +649,8 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
     ]
     if wlan_firmware is not None:
         loader_flags += ["-DFOGONA_WLAN_LOADER", "-I", wlan]
+    if ipa_firmware is not None:
+        loader_flags += ["-DFOGONA_IPA_FIRMWARE"]
     if daily_audio:
         loader_flags.append("-DFOGONA_DAILY_AUDIO")
     if audio_bench:
@@ -718,6 +736,7 @@ def main():
                    help="bare display and touch bring-up image: no Wi-Fi, audio DSP, speakers or microphone")
     p.add_argument("--wlan-firmware", type=Path, help="the extracted WLAN firmware tar (default: the shared firmware cache)")
     p.add_argument("--audio-firmware", type=Path, help="the signed Khaje audio DSP firmware tar (default: the shared firmware cache)")
+    p.add_argument("--ipa-firmware", type=Path, help="optional signed SM6225 ipa_fws firmware tar (from extract_ipa.py)")
     p.add_argument("--audio-bench", action="store_true", help="allow bounded microphone capture and route overrides over diagnostic USB")
     p.add_argument("--speaker-acdb", type=Path, help="include the factory speaker device graph in the audio trial")
     p.add_argument("--speaker-profile", type=Path, help="use RETUS Music presets for daily speakers with WLAN, or for the standalone tone")
@@ -735,7 +754,11 @@ def main():
     elif args.wlan_firmware is not None or args.audio_firmware is None:
         # The daily image, or a Wi-Fi trial: always with the audio DSP.
         daily_inputs(args)
-    build(args.out, timeout_sec=args.timeout_sec, skip_initfs=args.skip_initfs, wlan_firmware=args.wlan_firmware, audio_firmware=args.audio_firmware, speaker_acdb=args.speaker_acdb, speaker_profile=args.speaker_profile, audio_bench=args.audio_bench, cores=args.cores, fp_probe=args.fp_probe, fp_service=args.fp_service, fp_radio_raw=args.fp_radio_raw, gpu_firmware=args.gpu_firmware, gpu_zap_dir=args.gpu_zap_dir)
+    if args.ipa_firmware is None:
+        cached_ipa = firmware_cache() / "ipa-firmware.tar"
+        if cached_ipa.exists():
+            args.ipa_firmware = cached_ipa
+    build(args.out, timeout_sec=args.timeout_sec, skip_initfs=args.skip_initfs, wlan_firmware=args.wlan_firmware, audio_firmware=args.audio_firmware, speaker_acdb=args.speaker_acdb, speaker_profile=args.speaker_profile, audio_bench=args.audio_bench, cores=args.cores, fp_probe=args.fp_probe, fp_service=args.fp_service, fp_radio_raw=args.fp_radio_raw, gpu_firmware=args.gpu_firmware, gpu_zap_dir=args.gpu_zap_dir, ipa_firmware=args.ipa_firmware)
 
 
 if __name__ == "__main__":

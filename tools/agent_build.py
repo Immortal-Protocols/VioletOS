@@ -28,12 +28,14 @@ A folder python/NAME with main.py is a Python app: `build` checks it with this M
 Python 3.12, runs it once against a fake screen with taps across it (errors
 fail the build), and writes it as one #!/bin/python3 file.
 """
+import fcntl
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -44,13 +46,32 @@ import elf_check  # noqa: E402
 
 DEFAULT = ROOT / "build/agent-workspace"
 TEMPLATE = ROOT / "tools/agent-workspace"
-HOST_PYTHON = os.environ.get("VIOLET_HOST_PYTHON", "/opt/homebrew/bin/python3.12")
+
+
+def _default_host_python():
+    configured = os.environ.get("VIOLET_HOST_PYTHON")
+    if configured:
+        return configured
+    candidates = [
+        "/opt/homebrew/bin/python3.12",
+        shutil.which("python3.12"),
+        "/opt/homebrew/bin/python3",
+        "/usr/local/bin/python3",
+        sys.executable,
+    ]
+    for candidate in candidates:
+        if candidate and Path(candidate).exists():
+            return candidate
+    return "/opt/homebrew/bin/python3.12"
+
+
+HOST_PYTHON = _default_host_python()
 # Taps the check run makes: down the middle and across the usual button rows.
 CHECK_TAPS = ";".join(f"{x},{y}" for y in (300, 500, 700, 900, 1100, 1300, 1500) for x in (180, 540))
 CHECK_SECONDS = 8
 
 
-def environment(work):
+def environment(work, *, target_flags=False):
     arch = build_initfs.arch_of()
     a = build_initfs.ARCHES[arch]
     rustc, lld = build_initfs.toolchain(a["target"])
@@ -65,13 +86,17 @@ def environment(work):
         f"AR_{key}": str(bins[0] / "llvm-ar"),
         f"CFLAGS_{key}": a["cflags"],
         f"CARGO_TARGET_{key.upper()}_LINKER": str(lld),
-        f"CARGO_TARGET_{key.upper()}_RUSTFLAGS": " ".join(["-C", "linker-flavor=ld.lld", *a["cpu"],
-                                                               *map(str, build_initfs.pie_flags(rustc, arch=arch))]),
         "CARGO_TARGET_DIR": str(work / "target"),
         "CARGO_HOME": str(work / ".cargo-home"),
         "RUSTC": str(rustc),
         "TMPDIR": str(work / "target/tmp"),
     })
+    if target_flags:
+        # The target's link inputs live in the phone's own workspace. Keep
+        # Application Support paths intact when Cargo passes them to rustc.
+        seal = build_initfs.relro_seal(work / "target" / a["target"] / "relro-seal.o", arch=arch) if build_initfs.pie() else None
+        flags = ["-C", "linker-flavor=ld.lld", *a["cpu"], *build_initfs.pie_flags(rustc, seal=seal, arch=arch)]
+        env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(map(str, flags))
     (work / "target/tmp").mkdir(parents=True, exist_ok=True)
     return cargo, env, arch
 
@@ -90,6 +115,10 @@ def setup(work):
     shutil.rmtree(work / "apps/pyexample", ignore_errors=True)
     pyexample.parent.mkdir(exist_ok=True)
     shutil.copytree(TEMPLATE / "pyexample", pyexample)
+    # The design skill every app goes through (.agents/skills, where coding agents look for skills).
+    skills = work / ".agents/skills"
+    shutil.rmtree(skills, ignore_errors=True)
+    shutil.copytree(TEMPLATE / ".agents/skills", skills)
     # Full-stack apps: the backend template deploy_backend puts on Chariot.
     servers = work / "servers/example"
     shutil.rmtree(servers, ignore_errors=True)
@@ -103,6 +132,15 @@ def setup(work):
     font = ROOT / "build/violet-font.bin"
     if font.exists():
         shutil.copy2(font, pylib / "violet_font.bin")
+    for command in ("build", "build-server", "release"):
+        script = work / command
+        script.write_text(script.read_text().replace("@ROOT@", str(ROOT)))
+        script.chmod(0o755)
+    has_native_sources = (ROOT / "apps/lib/violet").is_dir() and (ROOT / "tools/agent-example/stopwatch").is_dir()
+    if not has_native_sources:
+        (work / "Cargo.toml").unlink(missing_ok=True)
+        print(json.dumps({"ok": True, "mode": "python-only", "workspace": str(work)}))
+        return 0
     example = work / "apps/example"
     if example.exists():
         shutil.rmtree(example)
@@ -110,10 +148,6 @@ def setup(work):
     toml = (example / "Cargo.toml").read_text().replace('name = "stopwatch"', 'name = "example"')
     (example / "Cargo.toml").write_text(toml)
     (example / "app.txt").write_text("Example\n")
-    for command in ("build", "build-server", "release"):
-        script = work / command
-        script.write_text(script.read_text().replace("@ROOT@", str(ROOT)))
-        script.chmod(0o755)
     violet = os.path.relpath(ROOT / "apps/lib/violet", work)
     cargo_toml = (work / "Cargo.toml").read_text().replace("@VIOLET@", violet)
     (work / "Cargo.toml").write_text(cargo_toml)
@@ -125,7 +159,14 @@ def setup(work):
             subprocess.run(["cp", "-c", "-R", str(src), str(home)], check=True)
         else:
             home.mkdir()
-    cargo, env, _ = environment(work)
+    try:
+        cargo, env, _ = environment(work)
+    except SystemExit as exc:
+        if os.environ.get("VIOLET_TRIAL_AGENT"):
+            raise
+        sys.stderr.write(f"Native Rust workspace warmup skipped: {exc}\n")
+        print(json.dumps({"ok": True, "mode": "python-only", "workspace": str(work)}))
+        return 0
     lock = work / "Cargo.lock"
     if not lock.exists() and (ROOT / "apps/Cargo.lock").exists():
         shutil.copy2(ROOT / "apps/Cargo.lock", lock)
@@ -154,8 +195,85 @@ def setup(work):
     return build(work, "example")
 
 
-def endpoint_url():
+def refresh_sdk(template, work):
+    """Refresh the generated SDK at its current checkout path, leaving phone projects intact."""
+    has_native = (ROOT / "apps/lib/violet").is_dir() and (template / "Cargo.toml").is_file()
+    manifest = None
+    if has_native:
+        original = os.path.relpath(ROOT / "apps/lib/violet", template)
+        manifest = (template / "Cargo.toml").read_text().replace(
+            f'path = "{original}"', "path = " + json.dumps(str(ROOT / "apps/lib/violet")))
+    paths = ("build", "build-server", "release", "AGENTS.md", "DESIGN.md", "violet.py",
+             "pylib/violet.py", "pylib/violet_font.bin", "python/tally/main.py",
+             *sorted(str(f.relative_to(template)) for f in (template / ".agents/skills").rglob("*") if f.is_file()))
+    if has_native:
+        paths = ("Cargo.toml", *paths)
+    for path in paths:
+        src, dest = template / path, work / path
+        if not src.is_file():
+            continue
+        if dest.parent.is_symlink() or dest.is_symlink():
+            raise ValueError(f"Expected a regular workspace SDK path: {dest}")
+        data = manifest.encode() if path == "Cargo.toml" and manifest is not None else src.read_bytes()
+        if dest.is_file() and dest.read_bytes() == data and dest.stat().st_mode == src.stat().st_mode:
+            continue
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as out:
+            pending = Path(out.name)
+            try:
+                out.write(data)
+                out.flush()
+                pending.chmod(src.stat().st_mode & 0o777)
+                pending.replace(dest)
+            finally:
+                pending.unlink(missing_ok=True)
+
+
+def clone_workspace(template, work, legacy=None):
+    """Install a tenant workspace atomically. Clone immutable starter bytes on APFS.
+    A legacy workspace is copied only for the explicitly identified original phone."""
+    if work.is_symlink():
+        raise ValueError("The phone workspace must be a directory in its profile.")
+    if work.is_dir():
+        refresh_sdk(template, work)
+        return
+    work.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=work.parent, prefix=".workspace-") as staging:
+        scratch = Path(staging) / "workspace"
+        if sys.platform == "darwin":
+            subprocess.run(["/bin/cp", "-cR", str(template), str(scratch)], check=True)
+        else:
+            shutil.copytree(template, scratch, symlinks=True)
+        refresh_sdk(template, scratch)
+        if legacy and legacy.is_dir():
+            # Keep the existing user's projects; today's SDK and warmed compiler
+            # cache come from the clean template, even for the migrating phone.
+            for folder in ("apps", "python", "servers", "github"):
+                source = legacy / folder
+                if source.is_dir() and not source.is_symlink():
+                    shutil.copytree(source, scratch / folder, dirs_exist_ok=True, symlinks=True)
+        try:
+            scratch.rename(work)
+        except OSError:
+            if not work.is_dir() or work.is_symlink():
+                raise
+
+
+def endpoint_url(work=None, app=None, name=None):
     url = os.environ.get("VIOLET_APP_BASE_URL")
+    if not url and app is not None:
+        url_file = app / "backend_url.txt"
+        if url_file.is_file():
+            url = url_file.read_text().strip() or None
+    if not url and work is not None and name:
+        deployment = work / "servers" / name / "deployment.json"
+        if deployment.is_file():
+            try:
+                meta = json.loads(deployment.read_text())
+            except ValueError:
+                meta = {}
+            if isinstance(meta, dict) and isinstance(meta.get("url"), str):
+                url = meta["url"].strip() or None
     if url is not None:
         # This value becomes a string literal in the client. Allow an HTTPS
         # origin and plain route segments, with no credentials, query or escape.
@@ -171,10 +289,14 @@ def build_python(work, name):
     source = check_script.read_text()
     out_dir = work / "target/python"
     out_dir.mkdir(parents=True, exist_ok=True)
+    if re.search(r"""os\.environ(?:\.get)?\s*[\[(]\s*["']VIOLET_APP_BASE_URL["']""", source):
+        raise SystemExit(
+            'Do not read VIOLET_APP_BASE_URL from os.environ on the phone; put the HTTPS URL directly in main.py or use "@VIOLET_APP_BASE_URL@".'
+        )
     if "@VIOLET_APP_BASE_URL@" in source:
-        url = endpoint_url()
+        url = endpoint_url(work, app, name)
         if not url:
-            raise SystemExit("Deploy this backend and set VIOLET_APP_BASE_URL when building its client")
+            raise SystemExit("Set VIOLET_APP_BASE_URL, add backend_url.txt, or deploy servers/" + name + " when building this client")
         source = source.replace("@VIOLET_APP_BASE_URL@", url)
         check_script = out_dir / f"{name}.check.py"
         check_script.write_text(source)
@@ -236,8 +358,12 @@ def build(work, name):
     if not re.fullmatch(r"[a-z0-9_-]{1,12}", name):
         raise SystemExit(f"app name {name!r}: up to 12 of a-z 0-9 _ - (the phone keeps /data/NAME.KEY in 16 characters)")
     python_app = work / "python" / name
+    rust_app = work / "apps" / name
     is_python = (python_app / "main.py").is_file()
-    app = python_app if is_python else work / "apps" / name
+    is_rust = (rust_app / "Cargo.toml").is_file()
+    if is_python and is_rust:
+        raise SystemExit(f"Both python/{name} and apps/{name} exist; keep only one language for {name}")
+    app = python_app if is_python else rust_app
     if not (app / build_initfs.MANIFEST).exists():
         for filename in ("manifest.yaml", "manifest.yml"):
             candidate = app / filename
@@ -245,10 +371,10 @@ def build(work, name):
                 raise SystemExit(f"Put the app capabilities in {app / build_initfs.MANIFEST} before building; {filename} is ignored.")
     if is_python:
         return build_python(work, name)
-    if not (app / "Cargo.toml").exists():
+    if not is_rust:
         raise SystemExit(f"no app at {app} (make python/{name}/main.py, or apps/{name}/Cargo.toml and src/main.rs)")
-    cargo, env, arch = environment(work)
-    if (url := endpoint_url()) is not None:
+    cargo, env, arch = environment(work, target_flags=True)
+    if (url := endpoint_url(work, app, name)) is not None:
         env["VIOLET_APP_BASE_URL"] = url
     target = build_initfs.ARCHES[arch]["target"]
     start = time.monotonic()
@@ -287,8 +413,23 @@ def build(work, name):
 
 def main():
     args = sys.argv[1:]
-    if not args or args[0] not in ("setup", "build"):
+    if not args or args[0] not in ("setup", "warm", "build", "clone"):
         raise SystemExit(__doc__)
+    if args[0] == "clone":
+        if len(args) not in (3, 4):
+            raise SystemExit("usage: agent_build.py clone TEMPLATE WORKSPACE [LEGACY]")
+        template = Path(args[1]).resolve()
+        with template.with_suffix(".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            return clone_workspace(template, Path(args[2]).absolute(),
+                                   Path(args[3]).resolve() if len(args) == 4 else None)
+    if args[0] == "warm":
+        template = Path(args[1]).resolve()
+        template.parent.mkdir(parents=True, exist_ok=True)
+        # Other companion profiles may warm or clone the same checkout concurrently.
+        with template.with_suffix(".lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return setup(template)
     if args[0] == "setup":
         work = Path(args[1]).resolve() if len(args) > 1 else DEFAULT
         return setup(work)
