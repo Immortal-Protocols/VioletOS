@@ -5,7 +5,7 @@ returns a session whose screen shows that scene."""
 # (round 18: Icons, id `pixels`, stands after Health; round 29: Community is installed, after
 # the Store and Settings)
 CATALOG = [(n, {"pixels": "Icons"}.get(n, n.capitalize())) for n in
-           "music recorder calculator compass notes maps arcade chess meld health pixels store settings community agent".split()]  # round 25 (os/shell.js CORE), round 29
+           "music recorder calculator compass notes maps arcade chess meld health pixels store settings community agent missions myviolet".split()]  # round 25 (os/shell.js CORE), round 29
 
 
 def app(name, settings=None, then=None, **more):
