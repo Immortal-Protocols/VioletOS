@@ -545,10 +545,14 @@ pub fn overlay<B: Hardware>(p: &mut Pen<B>, ui: &Ui, mode: Mode, wait: u64, note
 }
 
 /// A prompt, over whatever the screen showed (`clear`: the lock screen or
-/// the pad was up, and goes from around it).
-pub fn prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask, clear: bool) {
+/// the pad was up, and goes from around it). `studio`: in Studio, and
+/// whether the scrim is still to be laid over the app (Some(true) once).
+pub fn prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask, clear: bool, studio: Option<bool>) {
     if clear {
         p.rect(0, BAND_H, W, H - BAND_H, BG);
+    }
+    if let Some(scrim) = studio {
+        return studio_prompt(p, ask, scrim && !clear);
     }
     let (y, h) = (PROMPT_Y, PROMPT_H);
     p.rect(40, y, 640, h, ACCENT);
@@ -579,11 +583,7 @@ fn pair_prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask) {
     p.centered(y + 100, b"PAIR WITH", 3, INK);
     let title: &[u8] = if ask.len == 0 { b"A DEVICE" } else { ask.title() };
     p.centered(y + 150, title, 5, INK);
-    let (one, two): (&[u8], &[u8]) = match ask.kind {
-        trusted::PAIR_NUMERIC => (b"PAIR ONLY IF THE OTHER", b"DEVICE SHOWS THIS CODE"),
-        trusted::PAIR_PASSKEY => (b"TYPE THIS CODE ON IT", b"THEN PRESS ITS ENTER KEY"),
-        _ => (b"IT SHOWS NO CODE: PAIR ONLY", b"IF YOU ARE PAIRING IT NOW"),
-    };
+    let (one, two) = pair_lines(ask.kind);
     if ask.kind != trusted::PAIR_JUST_WORKS && ask.code.iter().all(|c| c.is_ascii_digit()) {
         p.centered(y + 230, &ask.code, 8, ACCENT);
     }
@@ -594,6 +594,97 @@ fn pair_prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask) {
         p.rect(x, by, w, bh, bg);
         let tw = label.len() as u32 * 24 - 4;
         p.text(x + (w - tw) / 2, by + (bh - 28) / 2, label, 4, ink);
+    }
+}
+
+/// What a pairing prompt says of the code, in two lines.
+fn pair_lines(kind: u8) -> (&'static [u8], &'static [u8]) {
+    match kind {
+        trusted::PAIR_NUMERIC => (b"PAIR ONLY IF THE OTHER", b"DEVICE SHOWS THIS CODE"),
+        trusted::PAIR_PASSKEY => (b"TYPE THIS CODE ON IT", b"THEN PRESS ITS ENTER KEY"),
+        _ => (b"IT SHOWS NO CODE: PAIR ONLY", b"IF YOU ARE PAIRING IT NOW"),
+    }
+}
+
+/// Studio's card and keys (black and #f0f0f0) and its print.
+const PAPER: u32 = 0xffff_ffff;
+const BLACK: u32 = 0xff00_0000;
+const GREY: u32 = 0xfff0_f0f0;
+const SOFT: u32 = 0xff5c_5c5c;
+
+/// A prompt in Studio (Faceplate os/system.js `allow` and `pairPrompt`, os/looks.css `.sy-ask`
+/// and `fp-dialog.sy-sheet`; handoff/screens/owner-allow and owner-pair), in the system's font:
+/// the app under a scrim of black at 18 % (`scrim`: laid once, as the prompt comes), a white
+/// card with corners of 27 at the foot, and the keys one under the other, the one that allows
+/// black (trusted.rs `studio_rect`). The app's picture is not drawn: Display has none.
+fn studio_prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask, scrim: bool) {
+    if scrim {
+        for y in BAND_H..H {
+            if let Some((_, d)) = p.span(y, 0, W) {
+                for px in d {
+                    *px = status_band::mix(*px, BLACK, 0.18);
+                }
+            }
+        }
+    }
+    let pair = ask.cap == trusted::CAP_PAIR;
+    let title: &[u8] = if ask.len == 0 { if pair { b"A DEVICE" } else { b"AN APP" } } else { ask.title() };
+    let mut line = [0u8; 40];
+    let mut code = [b' '; 7];
+    if pair {
+        // "Pair with Braun LE 1?" (17/22, left), the line in the soft ink (14/20), the figures
+        // (50/52, in two threes) and, under the card, Pair and Cancel
+        let shown = ask.kind != trusted::PAIR_JUST_WORKS && ask.code.iter().all(|c| c.is_ascii_digit());
+        let y = if shown { 932 } else { 1058 };
+        round_rect(p, 24, y, 672, 1304 - y, PAPER);
+        let n = join(&mut line, &[b"PAIR WITH ", title]);
+        p.text(72, y + 58, &line[..n], if n > 24 { 3 } else { 4 }, BLACK);
+        let (one, two) = pair_lines(ask.kind);
+        p.text(72, y + 120, one, 3, SOFT);
+        p.text(72, y + 160, two, 3, SOFT);
+        if shown {
+            code[..3].copy_from_slice(&ask.code[..3]);
+            code[4..].copy_from_slice(&ask.code[3..]);
+            p.centered(1161, &code, 10, BLACK);
+        }
+    } else {
+        // the question (17/22, centred, two lines), why in the soft ink (here: that the agent
+        // installed it) and, in the card, Allow and Do not allow
+        let why = ask.installed || ask.len == 0;
+        let y = if why { 1036 } else { 1092 };
+        round_rect(p, 24, y, 672, 1576 - y, PAPER);
+        let n = join(&mut line, &[b"ALLOW ", title, b" TO"]);
+        p.centered(y + 72, &line[..n], if n > 26 { 3 } else { 4 }, BLACK);
+        p.centered(y + 116, trusted::cap_words(ask.cap).unwrap_or("").as_bytes(), 4, BLACK);
+        if why {
+            p.centered(y + 178, b"INSTALLED BY VIOLET AGENT", 3, SOFT);
+        }
+    }
+    let keys: [&[u8]; 2] = if pair { [b"PAIR", b"CANCEL"] } else { [b"ALLOW", b"DO NOT ALLOW"] };
+    for (b, label) in [trusted::ALLOW, trusted::DENY].into_iter().zip(keys) {
+        let [x, y, w, h] = trusted::studio_rect(b, pair);
+        let allow = b == trusted::ALLOW;
+        round_rect(p, x, y, w, h, if allow { BLACK } else { GREY });
+        let tw = label.len() as u32 * 18 - 3;
+        p.text(x + (w - tw) / 2, y + (h - 21) / 2, label, 3, if allow { PAPER } else { BLACK });
+    }
+}
+
+/// A box with Studio's corners, 27 for a card and 19 for a key (device px 54 and 38; a box over
+/// 128 high is a card), each row's ends smoothed by how much of their pixel the curve covers.
+fn round_rect<B: Hardware>(p: &mut Pen<B>, x: u32, y: u32, w: u32, h: u32, color: u32) {
+    let r = if h > 128 { 54 } else { 38 };
+    for k in 0..h {
+        let m = k.min(h - 1 - k);
+        let d = if m < r { (r - m) as f32 - 0.5 } else { 0.0 };
+        let inset = r as f32 - sqrtf((r * r) as f32 - d * d);
+        let i = inset as u32;
+        p.rect(x + i + 1, y + k, w - 2 * i - 2, 1, color);
+        for ex in [x + i, x + w - 1 - i] {
+            if let Some(px) = p.px(ex as i32, (y + k) as i32) {
+                *px = status_band::mix(*px, color, 1.0 - (inset - i as f32));
+            }
+        }
     }
 }
 

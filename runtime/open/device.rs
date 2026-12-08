@@ -2816,8 +2816,8 @@ impl Runtime {
                         if key == "fp.edgeRows" {
                             super::trusted_ui::edge_rows_set(matches!(value, "ramp" | "three"));
                         }
-                        if key == "fp.agentDrop" {
-                            super::trusted_ui::drop_top_set(value == "top");
+                        if key == "fp.agentDrop" || key == "fp.form" {
+                            super::trusted_ui::drop_top_set();
                         }
                         let mut lines: Vec<String> = self.settings_text().lines()
                             .filter(|l| l.split_once('=').map_or(false, |(k, _)| k != key)).map(String::from).collect();
