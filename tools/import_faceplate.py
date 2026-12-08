@@ -333,11 +333,135 @@ def interactions(repo):
                 out += emit(value, indent + 1)
                 out.append(f"{pad}}}")
             else:
-                raise SystemExit(f"interactions.json: {key} is of a shape the importer does not know")
+                out.append(f"{pad}// {key}: a shape the importer does not know (skipped; read it in handoff/data/interactions.json)")
         return out
 
     lines += emit(data, 0)
     (OUT / "interactions.rs").write_text("\n".join(lines) + "\n")
+
+
+def marks(repo, sets=("rough",)):
+    """(8 Dec) The marker pictures (handoff/data/art.json, sets marker/sketch/rough/scrawl) as one data
+    file the applications read at start, as they read the fonts: apps/lib/violet/marks/marks.bin
+    (in the image at /etc/marks/marks.bin). Every frame of every film is flattened here into
+    polylines on the picture's 100 grid, so the handset only draws round-capped lines.
+
+    Format (little endian): b"MRK1", u16 pictures; per picture: u8 name length, name, u8 fps x 4
+    (quarter frames a second), u16 from (the first frame after the drawing itself), u8 turns (1: its
+    film plays for as long as it is shown, as the flag), u16 frames;
+    per frame: u16 strokes, u16 dots; per stroke: u8 width x 10 (on 100), u16 points, then points
+    as u8 x, u8 y, each (v + 14) x 2 (so -14 ... 113.5 in halves); per dot: u8 x, u8 y (as points),
+    u8 r x 10, u8 filled."""
+    import math, struct
+    # the pictures whose film never stops (MARK[name].wave in src/icons/art.js: the flag, the tree, and
+    # those of 8 Dec: the record, the voice, the lifter, weather, the map, the globe, the download)
+    TURNS = {"missions", "tree", "music", "recorder", "health", "weather", "maps", "browser", "store"}
+    src = repo / "handoff/data/art.json"
+    if not src.exists():
+        return
+    data = json.loads(src.read_text())
+    table = data.get("sets", data)
+    out = bytearray(b"MRK1")
+    pictures = []
+
+    def q(v):
+        return max(0, min(255, round((float(v) + 14) * 2)))
+
+    def flatten(d):
+        toks = re.findall(r"[MLCZmlcz]|-?\d+(?:\.\d+)?", d)
+        i, cur, start, polys, pl = 0, None, None, [], []
+
+        def n():
+            nonlocal i
+            v = float(toks[i]); i += 1
+            return v
+        while i < len(toks):
+            t = toks[i]; i += 1
+            if t == "M":
+                if len(pl) > 1:
+                    polys.append(pl)
+                cur = (n(), n()); start = cur; pl = [cur]
+                while i < len(toks) and not toks[i].isalpha():
+                    cur = (n(), n()); pl.append(cur)
+            elif t == "L":
+                while i < len(toks) and not toks[i].isalpha():
+                    cur = (n(), n()); pl.append(cur)
+            elif t == "C":
+                while i < len(toks) and not toks[i].isalpha():
+                    p1, p2, p3 = (n(), n()), (n(), n()), (n(), n())
+                    L = math.dist(cur, p1) + math.dist(p1, p2) + math.dist(p2, p3)
+                    steps = max(2, int(L / 3))
+                    for k in range(1, steps + 1):
+                        u = k / steps
+                        a, b, c, e = (1 - u) ** 3, 3 * (1 - u) ** 2 * u, 3 * (1 - u) * u * u, u ** 3
+                        pl.append((a * cur[0] + b * p1[0] + c * p2[0] + e * p3[0], a * cur[1] + b * p1[1] + c * p2[1] + e * p3[1]))
+                    cur = p3
+            elif t in "Zz" and start:
+                pl.append(start); cur = start
+        if len(pl) > 1:
+            polys.append(pl)
+        return polys
+
+    def cut(polys, share):
+        """the first `share` of the whole length (a path drawn so far: pathLength 1, dasharray)"""
+        total = sum(math.dist(a, b) for pl in polys for a, b in zip(pl, pl[1:]))
+        left, kept = total * share, []
+        for pl in polys:
+            if left <= 0:
+                break
+            part = [pl[0]]
+            for a, b in zip(pl, pl[1:]):
+                d = math.dist(a, b)
+                if d >= left:
+                    t = left / d if d else 0
+                    part.append((a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t)); left = 0
+                    break
+                part.append(b); left -= d
+            if len(part) > 1:
+                kept.append(part)
+        return kept
+
+    for set_name in sets:
+        for name, film in table.get(set_name, {}).items():
+            if not film or not film.get("frames"):
+                continue
+            frames = bytearray()
+            for markup in film["frames"]:
+                strokes, dots = [], []
+                for tag in re.finditer(r"<path ([^>]*)/?>", markup):
+                    attrs = dict(re.findall(r'([\w-]+)="([^"]*)"', tag.group(1)))
+                    if "d" not in attrs:
+                        continue
+                    width = float(attrs.get("stroke-width", "5"))
+                    polys = flatten(attrs["d"])
+                    dash = attrs.get("stroke-dasharray", "none")
+                    if dash not in ("none", "") and attrs.get("pathLength") == "1":
+                        share = float(dash.split()[0])
+                        polys = cut(polys, share)
+                    for pl in polys:
+                        strokes.append((width, pl))
+                for tag in re.finditer(r"<circle ([^>]*)/?>", markup):
+                    attrs = dict(re.findall(r'([\w-]+)="([^"]*)"', tag.group(1)))
+                    r = float(attrs.get("r", "0"))
+                    filled = attrs.get("fill", "") not in ("none",)
+                    dots.append((attrs.get("cx", "0"), attrs.get("cy", "0"), r, filled))
+                frames += struct.pack("<HH", len(strokes), len(dots))
+                for width, pl in strokes:
+                    frames += struct.pack("<BH", max(1, min(255, round(width * 10))), len(pl))
+                    for x, y in pl:
+                        frames += bytes((q(x), q(y)))
+                for cx, cy, r, filled in dots:
+                    frames += bytes((q(cx), q(cy), max(1, min(255, round(r * 10))), 1 if filled else 0))
+            key = name.encode()
+            turns = 1 if name in TURNS else 0
+            pictures.append(bytes((len(key),)) + key + struct.pack("<BHBH", max(1, min(255, round(film["fps"] * 4))), film.get("from", 1), turns, len(film["frames"])) + bytes(frames))
+    out += struct.pack("<H", len(pictures))
+    for p in pictures:
+        out += p
+    target = ROOT / "apps/lib/violet/marks"
+    target.mkdir(exist_ok=True)
+    (target / "marks.bin").write_bytes(bytes(out))
+    print(f"marks: {len(pictures)} pictures, {len(out):,} bytes")
 
 
 if __name__ == "__main__":
@@ -350,3 +474,4 @@ if __name__ == "__main__":
     looks(repo, tokens)
     art(repo)
     interactions(repo)
+    marks(repo)

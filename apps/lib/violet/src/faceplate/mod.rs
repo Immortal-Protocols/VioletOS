@@ -9,6 +9,8 @@ pub mod feel;
 pub mod interactions;
 pub mod look;
 pub mod looks;
+/// (8 Dec) the marker pictures (the design's rough icons), flattened by tools/import_faceplate.py.
+pub mod marks;
 pub mod orb;
 pub mod parts;
 pub mod scroll;
@@ -156,9 +158,9 @@ impl Typography {
     pub fn load() -> Self {
         crate::frame::start_mark("fonts begin");
         let me = Self {
-            light: handoff_face!("SpaceGrotesk-Light.ttf"),
-            regular: handoff_face!("SpaceGrotesk-Regular.ttf"),
-            medium: handoff_face!("SpaceGrotesk-Medium.ttf"),
+            light: handoff_face!("Inter-Light.ttf"),
+            regular: handoff_face!("Inter-Regular.ttf"),
+            medium: handoff_face!("Inter-Medium.ttf"),
             mono: handoff_face!("GeistMono-Regular.ttf"),
         };
         crate::frame::start_mark("faceplate fonts");
@@ -876,6 +878,10 @@ pub fn picture(canvas: &mut Canvas, name: &str, frame: usize, x: f32, y: f32, si
     let own = look().own_icon(name).copied();
     let name = picture_name(name);
     let settings = &look().settings;
+    // (8 Dec) in a marker set the design's own drawings, where there is one for this picture
+    if marks::on(settings.get("iconTheme")) && marks::draw(canvas, &name, frame, x * SCALE, y * SCALE, side * SCALE, color) {
+        return;
+    }
     let pixel = settings.is("iconTheme", "pixel") && name != "build";
     let fine = pixel && settings.is("pixelGrid", "fine");
     let join = match settings.get("join") {
@@ -992,6 +998,28 @@ pub fn application_picture(canvas: &mut Canvas, name: &str, frame: usize, x: f32
 pub fn film_frame_with(name: &str, elapsed_ms: f64, running: bool, rest_ms: f64) -> usize {
     let own = look().own_icon(name).is_some();
     let name = picture_name(name);
+    // (8 Dec) a marker picture draws itself once (interactions.artIcons.drawOnce), then either plays its
+    // film for as long as it is shown (the flag, the record, the voice …) or boils and rests
+    if !own && marks::on(look().settings.get("iconTheme")) {
+        if let Some((fps, count, from, turns)) = marks::film(&name) {
+            if count < 2 || elapsed_ms < 0.0 || look().settings.is("reduce", "on") {
+                return 0;
+            }
+            let interval = 1000.0 / fps.max(1.0);
+            let drawing = interval * from.saturating_sub(1) as f64;
+            if elapsed_ms < drawing {
+                return 1 + (elapsed_ms / interval) as usize;
+            }
+            let t = elapsed_ms - drawing;
+            let film = count.saturating_sub(from).max(1);
+            if turns || running {
+                return from + (t / interval) as usize % film;
+            }
+            let boil = interval * film as f64;
+            let t = if rest_ms > 0.0 { t % (boil + rest_ms) } else { t };
+            return if t < boil { from + (t / interval) as usize } else { 0 };
+        }
+    }
     let (fps, count) = if own {
         (OWN_FPS, OWN_STEPS + 1)
     } else {

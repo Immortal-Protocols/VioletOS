@@ -594,6 +594,9 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
             if asset.suffix == ".ttf":
                 data = trim_font(data)
             files[f"etc/fonts/{asset.relative_to(fonts)}"] = (data, 0o100444)
+    # (8 Dec) the marker pictures, flattened (tools/import_faceplate.py marks): read at start, as the fonts
+    for asset in sorted((ROOT / "apps/lib/violet/marks").glob("*.bin")):
+        files[f"etc/marks/{asset.name}"] = (asset.read_bytes(), 0o100444)
     # Ship the handoff's offline region by default: Lastbook's own map set, the centre of
     # Berlin (Faceplate round 23). A regional Lastbook import can replace it without changing
     # the apps (VIOLET_LASTBOOK_MAP: a .vmap, or a Lastbook map database that is packed here;

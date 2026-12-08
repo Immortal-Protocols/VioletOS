@@ -179,9 +179,52 @@ pub mod agent_open {
     pub const SCALE_FROM: f32 = 0.96;
     pub const MEASURED: [[f32; 2]; 15] = [[0.0, 0.08], [17.0, 0.19], [33.0, 0.3], [50.0, 0.42], [67.0, 0.52], [83.0, 0.6], [100.0, 0.68], [133.0, 0.79], [167.0, 0.87], [200.0, 0.92], [250.0, 0.962], [300.0, 0.983], [350.0, 0.992], [400.0, 0.996], [483.0, 1.0]];
 }
+pub mod agent_home {
+    #[allow(unused_imports)]
+    use super::*;
+    pub mod foot {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const ABOVE: f32 = 8.0;
+        pub const CLEAR: f32 = 16.0;
+        pub const SWAP: &str = "snap";
+    }
+    pub mod rest {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const OUT: f32 = 10.0;
+        pub const DOTS: f32 = 0.8;
+        pub const HIT: f32 = 30.0;
+    }
+    pub mod talk {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const HIGH: f32 = 64.0;
+        pub const HOLD: f32 = 0.35;
+        pub mod words {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const REST: &str = "Talk to build";
+            pub const LISTENING: &str = "Listening";
+            pub const HOLDING: &str = "Let go to send";
+            pub const THINKING: &str = "Thinking";
+            pub const SPEAKING: &str = "Answering";
+        }
+    }
+    pub mod voice {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const WORD_EVERY: f32 = 0.16;
+        pub const HEARD: f32 = 0.2;
+        pub const REST: &str = "Say what to build";
+        pub const STAND: [&str; 3] = ["Build a tea timer that rings twice", "Build a weather application for Berlin", "Make a habit tracker with a dot for each day"];
+    }
+}
 pub mod droplet {
     #[allow(unused_imports)]
     use super::*;
+    pub const CALM: Spring = spring(0.6, 1.0);
+    pub const VOICE: Spring = spring(0.16, 1.0);
     pub const KEY_Y: f32 = 297.5;
     pub const KEY_LEN: f32 = 72.0;
     pub const OUT: f32 = 15.0;
@@ -301,6 +344,14 @@ pub mod haptics {
         pub const LONG_MARK: &str = "press";
         pub const END: &str = "commit";
     }
+    pub mod scrub_line {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const REST: f32 = 6.0;
+        pub const HELD: f32 = 12.0;
+        pub const KNOB: f32 = 22.0;
+        pub const SETTLE: f32 = 220.0;
+    }
     pub const TABLE: [[&str; 3]; 6] = [["tick", "a step that is one of many", "a key of the keyboard · a step of a slider, a dial, a stepper · a choice in a segmented control, a menu, a checkbox · a dot drawn in Icons · a second on the tape scale · a mark of the compass · a tile changing its size · a piece lifted in Chess · letting go of something that then goes back (the key that powers off, a row swiped aside) · the agent hearing that you stopped"], ["press", "a key that does something at once", "every strong, accent and square key · a digit on the passcode keypad · taking hold of the key that powers off · a long mark on the tape scale · a point of the compass · handing words to the agent"], ["commit", "a state that is now different", "a switch thrown · a sheet or the agent coming up · an application closing to Home · Home entering its edit mode · a tile dropped in its new place · a row swiped far enough to delete when let go · a slider at its end · a marker chosen on the map · facing the point you are guided to · a move made in Chess · the end of the tape while winding"], ["success", "something finished as asked", "the passcode accepted · a fingerprint learnt · a device paired · a picture given to an application · a recording kept · an application installed · the phone powering off"], ["warning", "this cannot be left yet", "a touch beside a sheet that must be answered"], ["error", "refused", "a wrong passcode · a password a network refused · a sum that cannot be worked out"]];
     pub const NONE: [&str; 6] = ["scrolling, and reaching the end of a list", "a page arriving from the right or a sheet settling (its key already answered)", "the agent speaking, its voices and its edge", "a notice arriving while the phone is in the hand (the island moves; a notice that arrives while the screen is off is the one case with a pattern of its own, to come)", "typing a letter into a field beyond the key itself", "anything that repeats faster than twenty times a second"];
 }
@@ -323,6 +374,1532 @@ pub mod edge_listening {
         pub const REACH: f32 = 0.8;
         pub const MARKED: [f32; 3] = [0.2, 0.14, 0.1];
     }
+}
+pub mod edge_around {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const SPREAD: f32 = 0.6;
+    pub const CURVE: [f32; 4] = [0.2, 0.0, 0.0, 1.0];
+    pub const SOFT: f32 = 0.06;
+    pub const CREST: f32 = 0.6;
+    pub const CREST_WIDTH: f32 = 0.07;
+    pub const LISTEN: f32 = 0.62;
+    pub const MARKED: f32 = 0.22;
+    pub const BREATH: f32 = 0.08;
+    pub const BREATH_RATE: f32 = 1.25;
+    pub const SPEED: f32 = 900.0;
+    pub const FADES: f32 = 0.35;
+    pub const BEADS: f32 = 2.0;
+    pub const BEAD_SPEED: f32 = 0.32;
+    pub const BEAD_WIDTH: f32 = 14.0;
+    pub const LEAVE: f32 = 0.3;
+    pub const CLOSE_TAU: f32 = 0.075;
+    pub mod styles {
+        #[allow(unused_imports)]
+        use super::*;
+        pub mod swell {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const FORM: &str = "liquid";
+            pub const MODE: &str = "swell";
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const FIRST: f32 = 0.0;
+            pub const PITCH: f32 = 2.0;
+            pub mod drop {
+                #[allow(unused_imports)]
+                use super::*;
+                pub const OUT: f32 = 22.0;
+                pub const HALF: f32 = 18.0;
+                pub const DOTS: f32 = 1.6;
+                pub const SPRING: Spring = spring(0.22, 0.45);
+            }
+        }
+        pub mod spill {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const FORM: &str = "liquid";
+            pub const MODE: &str = "spill";
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const FIRST: f32 = 0.0;
+            pub const PITCH: f32 = 2.0;
+            pub const REACH: [f32; 2] = [34.0, 300.0];
+            pub const THICK: [f32; 2] = [3.2, 6.0];
+            pub const SH: f32 = 80.0;
+            pub const UP: f32 = 5.0;
+            pub const DOWN: f32 = 1.6;
+            pub const FLOW_DOTS: f32 = 3.0;
+            pub const DOT_SPEED: f32 = 70.0;
+        }
+        pub mod beads {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const FORM: &str = "liquid";
+            pub const MODE: &str = "beads";
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const FIRST: f32 = 0.0;
+            pub const PITCH: f32 = 2.0;
+            pub const RATE: [f32; 2] = [0.5, 4.0];
+            pub const SIZE: [f32; 2] = [5.0, 10.0];
+            pub const V0: f32 = 240.0;
+            pub const DRAG: f32 = 0.5;
+            pub const PULL: f32 = 5.0;
+        }
+        pub mod ripple {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const FORM: &str = "liquid";
+            pub const MODE: &str = "ripple";
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const FIRST: f32 = 0.0;
+            pub const PITCH: f32 = 2.0;
+            pub const FILM: [f32; 2] = [2.4, 3.4];
+            pub const SPAN: f32 = 360.0;
+            pub const ONSET: f32 = 0.07;
+            pub const GAPS: [f32; 2] = [0.45, 0.9];
+            pub const THINK: f32 = 1.1;
+            pub const HEIGHT: [f32; 2] = [6.0, 15.0];
+            pub const WIDTH: [f32; 2] = [30.0, 36.0];
+            pub const SPEED: f32 = 165.0;
+            pub const SLOW: f32 = 0.25;
+            pub const DECAY: f32 = 1.8;
+            pub const BIRTH: f32 = 0.22;
+            pub const DOTS: bool = true;
+            pub mod drop {
+                #[allow(unused_imports)]
+                use super::*;
+                pub const OUT: f32 = 7.0;
+                pub const HALF: f32 = 6.0;
+                pub const DOTS: f32 = 1.3;
+            }
+        }
+        pub mod round {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const FORM: &str = "liquid";
+            pub const MODE: &str = "ripple";
+            pub const LOOP: bool = true;
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const FIRST: f32 = 0.0;
+            pub const PITCH: f32 = 2.0;
+            pub const FILM: [f32; 2] = [1.8, 2.4];
+            pub const ONSET: f32 = 0.08;
+            pub const GAPS: [f32; 2] = [0.55, 1.1];
+            pub const THINK: f32 = 1.4;
+            pub const HEIGHT: [f32; 2] = [6.0, 13.0];
+            pub const WIDTH: [f32; 2] = [30.0, 10.0];
+            pub const SPEED: f32 = 330.0;
+            pub const SLOW: f32 = 0.0;
+            pub const DECAY: f32 = 5.0;
+            pub const BIRTH: f32 = 0.2;
+            pub const DOTS: bool = true;
+            pub mod drop {
+                #[allow(unused_imports)]
+                use super::*;
+                pub const OUT: f32 = 6.0;
+                pub const HALF: f32 = 5.0;
+                pub const DOTS: f32 = 1.3;
+            }
+        }
+        pub mod sea {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const FORM: &str = "liquid";
+            pub const MODE: &str = "pour";
+            pub const POUR: bool = true;
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const FIRST: f32 = 0.0;
+            pub const PITCH: f32 = 2.0;
+            pub const SPREAD: f32 = 1.9;
+            pub const CURVE: [f32; 4] = [0.42, 0.0, 0.18, 1.0];
+            pub const LEAVE: f32 = 1.4;
+            pub const LEAVE_CURVE: [f32; 4] = [0.25, 0.05, 0.2, 1.0];
+            pub const FILM: f32 = 6.0;
+            pub const TIP: f32 = 240.0;
+            pub const REACH_MAX: f32 = 0.62;
+            pub const NECK: [f32; 2] = [56.0, 130.0];
+            pub const FLOOR: f32 = 0.2;
+            pub const BLUR: f32 = 30.0;
+            pub const TRAVEL: f32 = 320.0;
+            pub const SPEED_GAIN: f32 = 1.8;
+            pub const UP: f32 = 22.0;
+            pub const DOWN: f32 = 9.0;
+            pub const ENV_UP: f32 = 30.0;
+            pub const ENV_DOWN: f32 = 10.0;
+            pub const STRETCH: f32 = 1.6;
+            pub const FILLET: f32 = 24.0;
+            pub const FILLET_GROW: f32 = 1.5;
+            pub const EASE: f32 = 3.0;
+            pub const EASE_R: f32 = 4.0;
+            pub const AMP: f32 = 4.8;
+            pub const WAVE: [f32; 2] = [380.0, 250.0];
+            pub const SPEED: f32 = 58.0;
+            pub const FALL: f32 = 650.0;
+            pub mod drop {
+                #[allow(unused_imports)]
+                use super::*;
+                pub const CALM: bool = true;
+                pub const OUT: f32 = 3.5;
+                pub const HALF: f32 = 4.0;
+                pub const DOTS: f32 = 1.25;
+            }
+        }
+        pub mod scoop {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const FORM: &str = "liquid";
+            pub const MODE: &str = "pour";
+            pub const POUR: bool = true;
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const FIRST: f32 = 0.0;
+            pub const PITCH: f32 = 2.0;
+            pub const SPREAD: f32 = 1.9;
+            pub const CURVE: [f32; 4] = [0.42, 0.0, 0.18, 1.0];
+            pub const LEAVE: f32 = 1.4;
+            pub const LEAVE_CURVE: [f32; 4] = [0.25, 0.05, 0.2, 1.0];
+            pub const FILM: f32 = 6.0;
+            pub const TIP: f32 = 240.0;
+            pub const REACH_MAX: f32 = 1.0;
+            pub const NECK: [f32; 2] = [56.0, 130.0];
+            pub const FLOOR: f32 = 0.2;
+            pub const BLUR: f32 = 30.0;
+            pub const TRAVEL: f32 = 320.0;
+            pub const SPEED_GAIN: f32 = 1.8;
+            pub const UP: f32 = 22.0;
+            pub const DOWN: f32 = 9.0;
+            pub const ENV_UP: f32 = 30.0;
+            pub const ENV_DOWN: f32 = 10.0;
+            pub const STRETCH: f32 = 1.6;
+            pub const FILLET: f32 = 24.0;
+            pub const FILLET_GROW: f32 = 1.5;
+            pub const EASE: f32 = 3.0;
+            pub const EASE_R: f32 = 4.0;
+            pub const AMP: f32 = 4.5;
+            pub const WAVE: [f32; 2] = [460.0, 300.0];
+            pub const SPEED: f32 = 62.0;
+            pub const FALL: f32 = 0.0;
+            pub mod drop {
+                #[allow(unused_imports)]
+                use super::*;
+                pub const CALM: bool = true;
+                pub const OUT: f32 = 3.5;
+                pub const HALF: f32 = 4.0;
+                pub const DOTS: f32 = 1.25;
+            }
+            pub const LEAD: f32 = 2.4;
+        }
+        pub mod current {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const FORM: &str = "liquid";
+            pub const MODE: &str = "pour";
+            pub const POUR: bool = true;
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const FIRST: f32 = 0.0;
+            pub const PITCH: f32 = 2.0;
+            pub const SPREAD: f32 = 1.9;
+            pub const CURVE: [f32; 4] = [0.42, 0.0, 0.18, 1.0];
+            pub const LEAVE: f32 = 1.4;
+            pub const LEAVE_CURVE: [f32; 4] = [0.25, 0.05, 0.2, 1.0];
+            pub const FILM: f32 = 6.0;
+            pub const TIP: f32 = 240.0;
+            pub const REACH_MAX: f32 = 1.0;
+            pub const NECK: [f32; 2] = [56.0, 130.0];
+            pub const FLOOR: f32 = 0.2;
+            pub const BLUR: f32 = 30.0;
+            pub const TRAVEL: f32 = 320.0;
+            pub const SPEED_GAIN: f32 = 2.2;
+            pub const UP: f32 = 22.0;
+            pub const DOWN: f32 = 9.0;
+            pub const ENV_UP: f32 = 30.0;
+            pub const ENV_DOWN: f32 = 10.0;
+            pub const STRETCH: f32 = 1.6;
+            pub const FILLET: f32 = 24.0;
+            pub const FILLET_GROW: f32 = 1.5;
+            pub const EASE: f32 = 3.0;
+            pub const EASE_R: f32 = 4.0;
+            pub const AMP: f32 = 4.2;
+            pub const WAVE: [f32; 2] = [520.0, 340.0];
+            pub const SPEED: f32 = 45.0;
+            pub const FALL: f32 = 0.0;
+            pub mod drop {
+                #[allow(unused_imports)]
+                use super::*;
+                pub const CALM: bool = true;
+                pub const OUT: f32 = 3.5;
+                pub const HALF: f32 = 4.0;
+                pub const DOTS: f32 = 1.25;
+            }
+            pub const CURRENT: bool = true;
+            pub const WEIGHTS: [f32; 2] = [0.55, 0.45];
+        }
+        pub mod surge {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const FORM: &str = "liquid";
+            pub const MODE: &str = "pour";
+            pub const POUR: bool = true;
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const FIRST: f32 = 0.0;
+            pub const PITCH: f32 = 2.0;
+            pub const SPREAD: f32 = 1.9;
+            pub const CURVE: [f32; 4] = [0.42, 0.0, 0.18, 1.0];
+            pub const LEAVE: f32 = 1.4;
+            pub const LEAVE_CURVE: [f32; 4] = [0.25, 0.05, 0.2, 1.0];
+            pub const FILM: f32 = 6.0;
+            pub const TIP: f32 = 240.0;
+            pub const REACH_MAX: f32 = 1.0;
+            pub const NECK: [f32; 2] = [40.0, 90.0];
+            pub const FLOOR: f32 = 0.2;
+            pub const BLUR: f32 = 30.0;
+            pub const TRAVEL: f32 = 320.0;
+            pub const SPEED_GAIN: f32 = 1.8;
+            pub const UP: f32 = 22.0;
+            pub const DOWN: f32 = 9.0;
+            pub const ENV_UP: f32 = 30.0;
+            pub const ENV_DOWN: f32 = 10.0;
+            pub const STRETCH: f32 = 1.6;
+            pub const FILLET: f32 = 24.0;
+            pub const FILLET_GROW: f32 = 1.5;
+            pub const EASE: f32 = 3.0;
+            pub const EASE_R: f32 = 4.0;
+            pub const AMP: f32 = 0.0;
+            // wave: a shape the importer does not know (skipped; read it in handoff/data/interactions.json)
+            pub const SPEED: f32 = 70.0;
+            pub const FALL: f32 = 0.0;
+            pub mod drop {
+                #[allow(unused_imports)]
+                use super::*;
+                pub const CALM: bool = true;
+                pub const OUT: f32 = 3.5;
+                pub const HALF: f32 = 4.0;
+                pub const DOTS: f32 = 1.25;
+            }
+            pub mod swell {
+                #[allow(unused_imports)]
+                use super::*;
+                pub const ONSET: f32 = 0.06;
+                pub const GAPS: [f32; 2] = [0.45, 1.2];
+                pub const HEIGHT: [f32; 2] = [2.5, 4.8];
+                pub const WIDTH: f32 = 130.0;
+                pub const SPEED: f32 = 260.0;
+                pub const DECAY: f32 = 3.0;
+            }
+        }
+        pub mod sea1 {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const FORM: &str = "liquid";
+            pub const MODE: &str = "sea";
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const FIRST: f32 = 0.0;
+            pub const PITCH: f32 = 2.0;
+            pub const FILM: f32 = 2.6;
+            pub const SPAN: f32 = 520.0;
+            pub const AMP: f32 = 15.0;
+            pub const WAVE: [f32; 2] = [640.0, 410.0];
+            pub const WEIGHTS: [f32; 2] = [0.62, 0.38];
+            pub const SPEED: f32 = 60.0;
+            pub const TRAVEL: f32 = 300.0;
+            pub const BLUR: f32 = 70.0;
+            pub const CLEAR: [f32; 2] = [24.0, 60.0];
+        }
+        pub mod bow {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const FORM: &str = "liquid";
+            pub const MODE: &str = "sea";
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const FIRST: f32 = 0.0;
+            pub const PITCH: f32 = 2.0;
+            pub const FILM: f32 = 2.6;
+            pub const SPAN: f32 = 700.0;
+            pub const AMP: f32 = 17.0;
+            pub const WAVE: [f32; 1] = [1150.0];
+            pub const WEIGHTS: [f32; 1] = [1.0];
+            pub const SPEED: f32 = 45.0;
+            pub const TRAVEL: f32 = 300.0;
+            pub const BLUR: f32 = 110.0;
+            pub const CLEAR: [f32; 2] = [24.0, 70.0];
+        }
+        pub mod rim {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const FORM: &str = "liquid";
+            pub const MODE: &str = "rim";
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const FIRST: f32 = 0.0;
+            pub const PITCH: f32 = 2.0;
+            pub const FILM: f32 = 2.4;
+            pub const NEAR: f32 = 5.0;
+            pub const SWELL: f32 = 7.0;
+            pub const TRAVEL: f32 = 700.0;
+            pub const FREQ: f32 = 0.006;
+            pub const RATE: f32 = 0.4;
+        }
+        pub mod light {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const FORM: &str = "light";
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const FIRST: f32 = 0.0;
+            pub const PITCH: f32 = 2.0;
+            pub const CORE: [f32; 2] = [1.2, 2.6];
+            pub const BODY: [f32; 2] = [3.0, 10.0];
+            pub const BLOOM: [f32; 2] = [8.0, 28.0];
+            pub const BODY_ALPHA: f32 = 0.55;
+            pub const BLOOM_ALPHA: f32 = 0.26;
+            pub const HOT: f32 = 0.3;
+            pub const HUES: [f32; 3] = [-18.0, 0.0, 22.0];
+            pub const LIGHTS: [f32; 3] = [-0.06, 0.0, 0.1];
+            pub const CFREQ: f32 = 0.0032;
+            pub const FLOW: f32 = 0.05;
+            pub const FLOW_GAIN: f32 = 0.3;
+            pub const ATTACK: f32 = 30.0;
+            pub const RELEASE: f32 = 7.0;
+            pub const GAIN: f32 = 1.2;
+            pub const GLOBAL: f32 = 0.35;
+            pub const TRAVEL_AMT: f32 = 0.45;
+            pub const TRAVEL: f32 = 900.0;
+            pub const FADE: f32 = 0.15;
+            pub const REST_ALL: f32 = 0.12;
+            pub const REST: f32 = 0.25;
+            pub const BREATH: f32 = 0.12;
+            pub const UP: f32 = 28.0;
+            pub const DOWN: f32 = 6.0;
+            pub const ENV_UP: f32 = 30.0;
+            pub const ENV_DOWN: f32 = 6.0;
+            pub const DARK: [f32; 2] = [1.6, 0.1];
+        }
+        pub mod ember {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const FORM: &str = "light";
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const FIRST: f32 = 0.0;
+            pub const PITCH: f32 = 2.0;
+            pub const CORE: [f32; 2] = [1.2, 2.6];
+            pub const BODY: [f32; 2] = [3.0, 10.0];
+            pub const BLOOM: [f32; 2] = [10.0, 34.0];
+            pub const BODY_ALPHA: f32 = 0.6;
+            pub const BLOOM_ALPHA: f32 = 0.3;
+            pub const HOT: f32 = 0.3;
+            pub const HUES: [f32; 3] = [-26.0, -4.0, 16.0];
+            pub const LIGHTS: [f32; 3] = [-0.12, 0.0, 0.06];
+            pub const CFREQ: f32 = 0.0032;
+            pub const FLOW: f32 = 0.03;
+            pub const FLOW_GAIN: f32 = 0.3;
+            pub const ATTACK: f32 = 30.0;
+            pub const RELEASE: f32 = 5.0;
+            pub const GAIN: f32 = 1.2;
+            pub const GLOBAL: f32 = 0.35;
+            pub const TRAVEL_AMT: f32 = 0.45;
+            pub const TRAVEL: f32 = 900.0;
+            pub const FADE: f32 = 0.15;
+            pub const REST_ALL: f32 = 0.12;
+            pub const REST: f32 = 0.25;
+            pub const BREATH: f32 = 0.12;
+            pub const UP: f32 = 28.0;
+            pub const DOWN: f32 = 6.0;
+            pub const ENV_UP: f32 = 30.0;
+            pub const ENV_DOWN: f32 = 6.0;
+            pub const DARK: [f32; 2] = [1.6, 0.1];
+        }
+        pub mod veil {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const FORM: &str = "light";
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const FIRST: f32 = 0.0;
+            pub const PITCH: f32 = 2.0;
+            pub const CORE: [f32; 2] = [1.0, 2.0];
+            pub const BODY: [f32; 2] = [2.5, 8.0];
+            pub const BLOOM: [f32; 2] = [12.0, 34.0];
+            pub const BODY_ALPHA: f32 = 0.55;
+            pub const BLOOM_ALPHA: f32 = 0.2;
+            pub const HOT: f32 = 0.15;
+            pub const HUES: [f32; 3] = [0.0, 0.0, 0.0];
+            pub const LIGHTS: [f32; 3] = [0.0, 0.0, 0.0];
+            pub const CFREQ: f32 = 0.0032;
+            pub const FLOW: f32 = 0.05;
+            pub const FLOW_GAIN: f32 = 0.3;
+            pub const ATTACK: f32 = 30.0;
+            pub const RELEASE: f32 = 7.0;
+            pub const GAIN: f32 = 1.2;
+            pub const GLOBAL: f32 = 0.35;
+            pub const TRAVEL_AMT: f32 = 0.45;
+            pub const TRAVEL: f32 = 900.0;
+            pub const FADE: f32 = 0.15;
+            pub const REST_ALL: f32 = 0.12;
+            pub const REST: f32 = 0.25;
+            pub const BREATH: f32 = 0.12;
+            pub const UP: f32 = 28.0;
+            pub const DOWN: f32 = 6.0;
+            pub const ENV_UP: f32 = 30.0;
+            pub const ENV_DOWN: f32 = 6.0;
+            pub const DARK: [f32; 2] = [1.6, 0.1];
+        }
+        pub mod throb {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const FORM: &str = "light";
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const FIRST: f32 = 0.0;
+            pub const PITCH: f32 = 2.0;
+            pub const CORE: [f32; 2] = [1.2, 2.6];
+            pub const BODY: [f32; 2] = [3.0, 12.0];
+            pub const BLOOM: [f32; 2] = [8.0, 32.0];
+            pub const BODY_ALPHA: f32 = 0.55;
+            pub const BLOOM_ALPHA: f32 = 0.26;
+            pub const HOT: f32 = 0.3;
+            pub const HUES: [f32; 3] = [-18.0, 0.0, 22.0];
+            pub const LIGHTS: [f32; 3] = [-0.06, 0.0, 0.1];
+            pub const CFREQ: f32 = 0.0032;
+            pub const FLOW: f32 = 0.05;
+            pub const FLOW_GAIN: f32 = 0.3;
+            pub const ATTACK: f32 = 40.0;
+            pub const RELEASE: f32 = 9.0;
+            pub const GAIN: f32 = 1.2;
+            pub const GLOBAL: f32 = 0.8;
+            pub const TRAVEL_AMT: f32 = 0.0;
+            pub const TRAVEL: f32 = 900.0;
+            pub const FADE: f32 = 0.15;
+            pub const REST_ALL: f32 = 0.12;
+            pub const REST: f32 = 0.25;
+            pub const BREATH: f32 = 0.12;
+            pub const UP: f32 = 28.0;
+            pub const DOWN: f32 = 6.0;
+            pub const ENV_UP: f32 = 30.0;
+            pub const ENV_DOWN: f32 = 6.0;
+            pub const DARK: [f32; 2] = [1.6, 0.1];
+        }
+        pub mod waves {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const FORM: &str = "light";
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const FIRST: f32 = 0.0;
+            pub const PITCH: f32 = 2.0;
+            pub const CORE: [f32; 2] = [1.2, 2.6];
+            pub const BODY: [f32; 2] = [3.0, 10.0];
+            pub const BLOOM: [f32; 2] = [8.0, 28.0];
+            pub const BODY_ALPHA: f32 = 0.55;
+            pub const BLOOM_ALPHA: f32 = 0.26;
+            pub const HOT: f32 = 0.3;
+            pub const HUES: [f32; 3] = [-18.0, 0.0, 22.0];
+            pub const LIGHTS: [f32; 3] = [-0.06, 0.0, 0.1];
+            pub const CFREQ: f32 = 0.0032;
+            pub const FLOW: f32 = 0.05;
+            pub const FLOW_GAIN: f32 = 0.3;
+            pub const ATTACK: f32 = 30.0;
+            pub const RELEASE: f32 = 7.0;
+            pub const GAIN: f32 = 1.2;
+            pub const GLOBAL: f32 = 0.25;
+            pub const TRAVEL_AMT: f32 = 0.2;
+            pub const TRAVEL: f32 = 900.0;
+            pub const FADE: f32 = 0.15;
+            pub const REST_ALL: f32 = 0.12;
+            pub const REST: f32 = 0.25;
+            pub const BREATH: f32 = 0.12;
+            pub const UP: f32 = 28.0;
+            pub const DOWN: f32 = 6.0;
+            pub const ENV_UP: f32 = 30.0;
+            pub const ENV_DOWN: f32 = 6.0;
+            pub const DARK: [f32; 2] = [1.6, 0.1];
+            pub const LOBES: [[f32; 4]; 3] = [[260.0, 0.35, 0.9, 3.0], [410.0, -0.22, 0.7, 3.0], [170.0, 0.6, 0.5, 4.0]];
+        }
+        pub mod pour {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const FORM: &str = "light";
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const FIRST: f32 = 0.0;
+            pub const PITCH: f32 = 2.0;
+            pub const CORE: [f32; 2] = [1.2, 2.6];
+            pub const BODY: [f32; 2] = [3.0, 10.0];
+            pub const BLOOM: [f32; 2] = [8.0, 28.0];
+            pub const BODY_ALPHA: f32 = 0.55;
+            pub const BLOOM_ALPHA: f32 = 0.26;
+            pub const HOT: f32 = 0.3;
+            pub const HUES: [f32; 3] = [-18.0, 0.0, 22.0];
+            pub const LIGHTS: [f32; 3] = [-0.06, 0.0, 0.1];
+            pub const CFREQ: f32 = 0.0032;
+            pub const FLOW: f32 = 0.05;
+            pub const FLOW_GAIN: f32 = 0.3;
+            pub const ATTACK: f32 = 30.0;
+            pub const RELEASE: f32 = 7.0;
+            pub const GAIN: f32 = 1.2;
+            pub const GLOBAL: f32 = 0.15;
+            pub const TRAVEL_AMT: f32 = 0.0;
+            pub const TRAVEL: f32 = 900.0;
+            pub const FADE: f32 = 0.15;
+            pub const REST_ALL: f32 = 0.0;
+            pub const REST: f32 = 0.35;
+            pub const BREATH: f32 = 0.12;
+            pub const UP: f32 = 28.0;
+            pub const DOWN: f32 = 6.0;
+            pub const ENV_UP: f32 = 30.0;
+            pub const ENV_DOWN: f32 = 6.0;
+            pub const DARK: [f32; 2] = [1.6, 0.1];
+            pub const TIDE: [f32; 3] = [0.12, 10.0, 2.2];
+            pub const TIDE_AMT: f32 = 0.85;
+        }
+        pub mod orbit {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const FORM: &str = "light";
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const FIRST: f32 = 0.0;
+            pub const PITCH: f32 = 2.0;
+            pub const CORE: [f32; 2] = [1.2, 2.6];
+            pub const BODY: [f32; 2] = [3.0, 10.0];
+            pub const BLOOM: [f32; 2] = [8.0, 28.0];
+            pub const BODY_ALPHA: f32 = 0.55;
+            pub const BLOOM_ALPHA: f32 = 0.26;
+            pub const HOT: f32 = 0.3;
+            pub const HUES: [f32; 3] = [-18.0, 0.0, 22.0];
+            pub const LIGHTS: [f32; 3] = [-0.06, 0.0, 0.1];
+            pub const CFREQ: f32 = 0.0032;
+            pub const FLOW: f32 = 0.05;
+            pub const FLOW_GAIN: f32 = 0.3;
+            pub const ATTACK: f32 = 30.0;
+            pub const RELEASE: f32 = 7.0;
+            pub const GAIN: f32 = 1.2;
+            pub const GLOBAL: f32 = 0.15;
+            pub const TRAVEL_AMT: f32 = 0.2;
+            pub const TRAVEL: f32 = 900.0;
+            pub const FADE: f32 = 0.15;
+            pub const REST_ALL: f32 = 0.08;
+            pub const REST: f32 = 0.15;
+            pub const BREATH: f32 = 0.12;
+            pub const UP: f32 = 28.0;
+            pub const DOWN: f32 = 6.0;
+            pub const ENV_UP: f32 = 30.0;
+            pub const ENV_DOWN: f32 = 6.0;
+            pub const DARK: [f32; 2] = [1.6, 0.1];
+            pub mod orbit {
+                #[allow(unused_imports)]
+                use super::*;
+                pub const COUNT: f32 = 2.0;
+                pub const SPEED: f32 = 260.0;
+                pub const WIDTH: f32 = 70.0;
+                pub const BASE: f32 = 0.45;
+                pub const AMP: f32 = 0.8;
+            }
+        }
+        pub mod rays {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const FORM: &str = "light";
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const FIRST: f32 = 0.0;
+            pub const PITCH: f32 = 2.0;
+            pub const CORE: [f32; 2] = [1.2, 2.6];
+            pub const BODY: [f32; 2] = [3.0, 10.0];
+            pub const BLOOM: [f32; 2] = [9.0, 36.0];
+            pub const BODY_ALPHA: f32 = 0.55;
+            pub const BLOOM_ALPHA: f32 = 0.3;
+            pub const HOT: f32 = 0.3;
+            pub const HUES: [f32; 3] = [-18.0, 0.0, 22.0];
+            pub const LIGHTS: [f32; 3] = [-0.06, 0.0, 0.1];
+            pub const CFREQ: f32 = 0.0032;
+            pub const FLOW: f32 = 0.05;
+            pub const FLOW_GAIN: f32 = 0.3;
+            pub const ATTACK: f32 = 30.0;
+            pub const RELEASE: f32 = 7.0;
+            pub const GAIN: f32 = 1.2;
+            pub const GLOBAL: f32 = 0.35;
+            pub const TRAVEL_AMT: f32 = 0.45;
+            pub const TRAVEL: f32 = 900.0;
+            pub const FADE: f32 = 0.15;
+            pub const REST_ALL: f32 = 0.12;
+            pub const REST: f32 = 0.25;
+            pub const BREATH: f32 = 0.12;
+            pub const UP: f32 = 28.0;
+            pub const DOWN: f32 = 6.0;
+            pub const ENV_UP: f32 = 30.0;
+            pub const ENV_DOWN: f32 = 6.0;
+            pub const DARK: [f32; 2] = [1.6, 0.1];
+            pub const MOD: f32 = 0.85;
+            pub const MFREQ: f32 = 0.11;
+            pub const MSPEED: f32 = 0.6;
+        }
+        pub mod caustic {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const FORM: &str = "light";
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const FIRST: f32 = 0.0;
+            pub const PITCH: f32 = 2.0;
+            pub const CORE: [f32; 2] = [1.2, 2.6];
+            pub const BODY: [f32; 2] = [3.0, 10.0];
+            pub const BLOOM: [f32; 2] = [9.0, 32.0];
+            pub const BODY_ALPHA: f32 = 0.55;
+            pub const BLOOM_ALPHA: f32 = 0.32;
+            pub const HOT: f32 = 0.3;
+            pub const HUES: [f32; 3] = [-18.0, 0.0, 22.0];
+            pub const LIGHTS: [f32; 3] = [-0.06, 0.0, 0.1];
+            pub const CFREQ: f32 = 0.0032;
+            pub const FLOW: f32 = 0.05;
+            pub const FLOW_GAIN: f32 = 0.3;
+            pub const ATTACK: f32 = 30.0;
+            pub const RELEASE: f32 = 7.0;
+            pub const GAIN: f32 = 1.2;
+            pub const GLOBAL: f32 = 0.35;
+            pub const TRAVEL_AMT: f32 = 0.45;
+            pub const TRAVEL: f32 = 900.0;
+            pub const FADE: f32 = 0.15;
+            pub const REST_ALL: f32 = 0.12;
+            pub const REST: f32 = 0.25;
+            pub const BREATH: f32 = 0.12;
+            pub const UP: f32 = 28.0;
+            pub const DOWN: f32 = 6.0;
+            pub const ENV_UP: f32 = 30.0;
+            pub const ENV_DOWN: f32 = 6.0;
+            pub const DARK: [f32; 2] = [1.6, 0.1];
+            pub const CAUSTIC: f32 = 0.6;
+        }
+        pub mod aurora {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const FORM: &str = "light";
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const FIRST: f32 = 0.0;
+            pub const PITCH: f32 = 2.0;
+            pub const CORE: [f32; 2] = [0.8, 1.6];
+            pub const BODY: [f32; 2] = [3.0, 10.0];
+            pub const BLOOM: [f32; 2] = [8.0, 40.0];
+            pub const BODY_ALPHA: f32 = 0.55;
+            pub const BLOOM_ALPHA: f32 = 0.28;
+            pub const HOT: f32 = 0.3;
+            pub const HUES: [f32; 3] = [-18.0, 0.0, 22.0];
+            pub const LIGHTS: [f32; 3] = [-0.06, 0.0, 0.1];
+            pub const CFREQ: f32 = 0.0032;
+            pub const FLOW: f32 = 0.03;
+            pub const FLOW_GAIN: f32 = 0.3;
+            pub const ATTACK: f32 = 30.0;
+            pub const RELEASE: f32 = 7.0;
+            pub const GAIN: f32 = 1.2;
+            pub const GLOBAL: f32 = 0.35;
+            pub const TRAVEL_AMT: f32 = 0.45;
+            pub const TRAVEL: f32 = 900.0;
+            pub const FADE: f32 = 0.15;
+            pub const REST_ALL: f32 = 0.12;
+            pub const REST: f32 = 0.25;
+            pub const BREATH: f32 = 0.12;
+            pub const UP: f32 = 28.0;
+            pub const DOWN: f32 = 6.0;
+            pub const ENV_UP: f32 = 30.0;
+            pub const ENV_DOWN: f32 = 6.0;
+            pub const DARK: [f32; 2] = [1.6, 0.1];
+            pub const MOD: f32 = 0.9;
+            pub const MFREQ: f32 = 0.012;
+            pub const MSPEED: f32 = 0.25;
+        }
+        pub mod prism {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const FORM: &str = "light";
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const FIRST: f32 = 0.0;
+            pub const PITCH: f32 = 2.0;
+            pub const CORE: [f32; 2] = [1.2, 2.6];
+            pub const BODY: [f32; 2] = [3.0, 10.0];
+            pub const BLOOM: [f32; 2] = [8.0, 28.0];
+            pub const BODY_ALPHA: f32 = 0.55;
+            pub const BLOOM_ALPHA: f32 = 0.26;
+            pub const HOT: f32 = 0.3;
+            pub const HUES: [f32; 3] = [-32.0, 0.0, 32.0];
+            pub const LIGHTS: [f32; 3] = [-0.08, 0.0, 0.12];
+            pub const CFREQ: f32 = 0.006;
+            pub const FLOW: f32 = 0.12;
+            pub const FLOW_GAIN: f32 = 1.4;
+            pub const ATTACK: f32 = 30.0;
+            pub const RELEASE: f32 = 7.0;
+            pub const GAIN: f32 = 1.2;
+            pub const GLOBAL: f32 = 0.35;
+            pub const TRAVEL_AMT: f32 = 0.45;
+            pub const TRAVEL: f32 = 900.0;
+            pub const FADE: f32 = 0.15;
+            pub const REST_ALL: f32 = 0.12;
+            pub const REST: f32 = 0.25;
+            pub const BREATH: f32 = 0.12;
+            pub const UP: f32 = 28.0;
+            pub const DOWN: f32 = 6.0;
+            pub const ENV_UP: f32 = 30.0;
+            pub const ENV_DOWN: f32 = 6.0;
+            pub const DARK: [f32; 2] = [1.6, 0.1];
+        }
+        pub mod halo {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const FORM: &str = "light";
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const FIRST: f32 = 0.0;
+            pub const PITCH: f32 = 2.0;
+            pub const CORE: [f32; 2] = [0.0, 0.0];
+            pub const BODY: [f32; 2] = [0.0, 0.0];
+            pub const BLOOM: [f32; 2] = [12.0, 40.0];
+            pub const BODY_ALPHA: f32 = 0.0;
+            pub const BLOOM_ALPHA: f32 = 0.34;
+            pub const HOT: f32 = 0.3;
+            pub const HUES: [f32; 3] = [-18.0, 0.0, 22.0];
+            pub const LIGHTS: [f32; 3] = [-0.06, 0.0, 0.1];
+            pub const CFREQ: f32 = 0.0032;
+            pub const FLOW: f32 = 0.05;
+            pub const FLOW_GAIN: f32 = 0.3;
+            pub const ATTACK: f32 = 30.0;
+            pub const RELEASE: f32 = 7.0;
+            pub const GAIN: f32 = 1.2;
+            pub const GLOBAL: f32 = 0.6;
+            pub const TRAVEL_AMT: f32 = 0.45;
+            pub const TRAVEL: f32 = 900.0;
+            pub const FADE: f32 = 0.15;
+            pub const REST_ALL: f32 = 0.12;
+            pub const REST: f32 = 0.25;
+            pub const BREATH: f32 = 0.12;
+            pub const UP: f32 = 28.0;
+            pub const DOWN: f32 = 6.0;
+            pub const ENV_UP: f32 = 30.0;
+            pub const ENV_DOWN: f32 = 6.0;
+            pub const DARK: [f32; 2] = [1.6, 0.1];
+        }
+        pub mod aura {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const FORM: &str = "aura";
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const FIRST: f32 = 0.0;
+            pub const PITCH: f32 = 2.0;
+            pub const GRID: f32 = 2.4;
+            pub const BAND: f32 = 34.0;
+            pub const RMAX: f32 = 0.95;
+            pub const GAMMA: f32 = 0.8;
+            pub const REST: f32 = 0.55;
+            pub const D0: f32 = 2.5;
+            pub const D_GAIN: f32 = 14.0;
+            pub const WF: f32 = 0.018;
+            pub const WD: f32 = 0.09;
+            pub const WS: f32 = 1.1;
+            pub const WISP: f32 = 0.9;
+            pub const TRAVEL: f32 = 700.0;
+            pub const GAIN: f32 = 1.5;
+            pub const FADE: f32 = 0.25;
+            pub const DEPTH: f32 = 0.45;
+            pub const FREQ: f32 = 0.006;
+            pub const RATE: f32 = 0.35;
+            pub const UP: f32 = 9.0;
+            pub const DOWN: f32 = 2.6;
+            pub const ENV_UP: f32 = 14.0;
+            pub const ENV_DOWN: f32 = 3.0;
+        }
+        pub mod mercury {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const FORM: &str = "mercury";
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const FIRST: f32 = 0.0;
+            pub const PITCH: f32 = 2.0;
+            pub const GRID: f32 = 2.4;
+            pub const BAND: f32 = 26.0;
+            pub const RMAX: f32 = 1.0;
+            pub const SOFT: f32 = 0.4;
+            pub const REST: f32 = 6.0;
+            pub const SKIN: f32 = 1.8;
+            pub const GROW: f32 = 34.0;
+            pub const SPLIT: f32 = 11.0;
+            pub const V0: f32 = 300.0;
+            pub const DRAG: f32 = 1.0;
+            pub const CREEP: f32 = 18.0;
+            pub const EVAP: f32 = 0.7;
+            pub const SINK: f32 = 0.05;
+            pub const ENV_UP: f32 = 16.0;
+            pub const ENV_DOWN: f32 = 3.0;
+        }
+        pub mod contour {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const FORM: &str = "contour";
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const FIRST: f32 = 0.0;
+            pub const PITCH: f32 = 2.0;
+            pub const LEVELS: [f32; 6] = [0.06, 0.13, 0.22, 0.34, 0.5, 0.7];
+            pub const LW: f32 = 0.7;
+            pub const REST: f32 = 0.55;
+            pub const D0: f32 = 2.0;
+            pub const D_GAIN: f32 = 8.0;
+            pub const WF: f32 = 0.012;
+            pub const WS: f32 = 0.9;
+            pub const WISP: f32 = 0.3;
+            pub const TRAVEL: f32 = 700.0;
+            pub const GAIN: f32 = 1.5;
+            pub const FADE: f32 = 0.25;
+            pub const DEPTH: f32 = 0.45;
+            pub const FREQ: f32 = 0.006;
+            pub const RATE: f32 = 0.35;
+            pub const UP: f32 = 9.0;
+            pub const DOWN: f32 = 2.6;
+            pub const ENV_UP: f32 = 14.0;
+            pub const ENV_DOWN: f32 = 3.0;
+        }
+        pub mod flow {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const FORM: &str = "flow";
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const FIRST: f32 = 0.0;
+            pub const PITCH: f32 = 2.0;
+            pub const REST: f32 = 1.8;
+            pub const FAR: f32 = 0.45;
+            pub const THICK: f32 = 6.0;
+            pub const TRAVEL: f32 = 700.0;
+            pub const GAIN: f32 = 1.6;
+            pub const FADE: f32 = 0.25;
+            pub const DEPTH: f32 = 0.7;
+            pub const FREQ: f32 = 0.006;
+            pub const RATE: f32 = 0.5;
+            pub const UP: f32 = 14.0;
+            pub const DOWN: f32 = 4.0;
+            pub const ENV_UP: f32 = 14.0;
+            pub const ENV_DOWN: f32 = 3.2;
+        }
+        pub mod ink {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const FORM: &str = "flow";
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const FIRST: f32 = 0.0;
+            pub const PITCH: f32 = 2.0;
+            pub const REST: f32 = 2.2;
+            pub const FAR: f32 = 0.5;
+            pub const THICK: f32 = 8.0;
+            pub const TRAVEL: f32 = 700.0;
+            pub const GAIN: f32 = 1.7;
+            pub const FADE: f32 = 0.2;
+            pub const DEPTH: f32 = 0.35;
+            pub const FREQ: f32 = 0.004;
+            pub const RATE: f32 = 0.4;
+            pub const LUMPS: [f32; 2] = [70.0, 150.0];
+            pub const UP: f32 = 16.0;
+            pub const DOWN: f32 = 4.0;
+            pub const ENV_UP: f32 = 16.0;
+            pub const ENV_DOWN: f32 = 3.2;
+        }
+        pub mod wire {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const FORM: &str = "beads";
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const FIRST: f32 = 5.0;
+            pub const PITCH: f32 = 13.0;
+            pub const R0: f32 = 1.05;
+            pub const R_GAIN: f32 = 0.35;
+            pub const PRESS: f32 = 1.1;
+            pub const AMP: f32 = 6.0;
+            pub const WAVE: f32 = 96.0;
+            pub const CPS: f32 = 1.5;
+            pub const TRAVEL: f32 = 700.0;
+            pub const GAIN: f32 = 1.6;
+            pub const FADE: f32 = 0.2;
+            pub const DEPTH: f32 = 0.3;
+            pub const FREQ: f32 = 0.01;
+            pub const RATE: f32 = 0.6;
+            pub const UP: f32 = 12.0;
+            pub const DOWN: f32 = 3.5;
+            pub const ENV_UP: f32 = 14.0;
+            pub const ENV_DOWN: f32 = 3.0;
+        }
+        pub mod comet {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const FORM: &str = "comet";
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const FIRST: f32 = 4.0;
+            pub const PITCH: f32 = 2.0;
+            pub const COUNT: f32 = 1.0;
+            pub const SPEED: f32 = 160.0;
+            pub const SPEED_GAIN: f32 = 1100.0;
+            pub const LEN: f32 = 70.0;
+            pub const LEN_GAIN: f32 = 380.0;
+            pub const WIDTH: f32 = 3.4;
+            pub const UP: f32 = 10.0;
+            pub const DOWN: f32 = 2.5;
+            pub const ENV_UP: f32 = 12.0;
+            pub const ENV_DOWN: f32 = 2.5;
+        }
+        pub mod dashes {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const FORM: &str = "dashes";
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const FIRST: f32 = 4.0;
+            pub const PITCH: f32 = 14.0;
+            pub const FILL: f32 = 0.28;
+            pub const LW: f32 = 1.7;
+            pub const LW_GAIN: f32 = 0.9;
+            pub const FLOW: f32 = 22.0;
+            pub const FLOW_GAIN: f32 = 90.0;
+            pub const TRAVEL: f32 = 700.0;
+            pub const GAIN: f32 = 1.6;
+            pub const FADE: f32 = 0.2;
+            pub const DEPTH: f32 = 0.5;
+            pub const FREQ: f32 = 0.008;
+            pub const RATE: f32 = 0.6;
+            pub const UP: f32 = 10.0;
+            pub const DOWN: f32 = 3.0;
+            pub const ENV_UP: f32 = 14.0;
+            pub const ENV_DOWN: f32 = 3.0;
+        }
+        pub mod drops {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const FORM: &str = "drops";
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const FIRST: f32 = 4.5;
+            pub const PITCH: f32 = 4.0;
+            pub const RATE: f32 = 34.0;
+            pub const IDLE_RATE: f32 = 4.0;
+            pub const R0: f32 = 0.9;
+            pub const R_GAIN: f32 = 1.8;
+            pub const V0: f32 = 320.0;
+            pub const V_GAIN: f32 = 520.0;
+            pub const DRAG: f32 = 1.1;
+            pub const LIFE: f32 = 2.8;
+            pub const SPREAD: f32 = 2.5;
+            pub const ENV_UP: f32 = 18.0;
+            pub const ENV_DOWN: f32 = 3.0;
+        }
+        pub mod spray {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const FORM: &str = "drops";
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const FIRST: f32 = 4.0;
+            pub const PITCH: f32 = 4.0;
+            pub const RATE: f32 = 140.0;
+            pub const IDLE_RATE: f32 = 12.0;
+            pub const R0: f32 = 0.55;
+            pub const R_GAIN: f32 = 0.8;
+            pub const V0: f32 = 420.0;
+            pub const V_GAIN: f32 = 900.0;
+            pub const DRAG: f32 = 0.7;
+            pub const LIFE: f32 = 1.5;
+            pub const SPREAD: f32 = 6.0;
+            pub const ENV_UP: f32 = 20.0;
+            pub const ENV_DOWN: f32 = 4.0;
+        }
+        pub mod halftone {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const FORM: &str = "halftone";
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const FIRST: f32 = 0.0;
+            pub const PITCH: f32 = 3.0;
+            pub const GRID: f32 = 4.2;
+            pub const BAND: f32 = 30.0;
+            pub const RMAX: f32 = 1.55;
+            pub const D0: f32 = 3.5;
+            pub const D_GAIN: f32 = 13.0;
+            pub const BASE: f32 = 0.75;
+            pub const TRAVEL: f32 = 700.0;
+            pub const GAIN: f32 = 1.5;
+            pub const FADE: f32 = 0.25;
+            pub const DEPTH: f32 = 0.75;
+            pub const FREQ: f32 = 0.007;
+            pub const RATE: f32 = 0.5;
+            pub const UP: f32 = 12.0;
+            pub const DOWN: f32 = 3.5;
+            pub const ENV_UP: f32 = 14.0;
+            pub const ENV_DOWN: f32 = 3.0;
+        }
+        pub mod pen {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const FORM: &str = "pen";
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const FIRST: f32 = 7.0;
+            pub const PITCH: f32 = 1.4;
+            pub const SPEED: f32 = 520.0;
+            pub const AMP: f32 = 5.0;
+            pub const CYCLE: f32 = 11.0;
+            pub const KEEP: f32 = 2.6;
+            pub const LW: f32 = 0.7;
+            pub const LW_NEW: f32 = 1.5;
+            pub const HEAD_R: f32 = 1.7;
+            pub const ENV_UP: f32 = 30.0;
+            pub const ENV_DOWN: f32 = 7.0;
+        }
+        pub mod hairline {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const ROWS: f32 = 1.0;
+            pub const PITCH: f32 = 3.0;
+            pub const FIRST: f32 = 3.0;
+            pub const GAP: f32 = 0.0;
+            pub const MIN: f32 = 0.3;
+            pub const MAX: f32 = 1.0;
+            pub const LISTEN: f32 = 0.45;
+            pub const MARKED: f32 = 0.0;
+            pub const BREATH: f32 = 0.05;
+            pub const CREST: f32 = 0.0;
+            pub const FADES: f32 = 0.2;
+            pub const BEADS: f32 = 1.0;
+            pub const BEAD_WIDTH: f32 = 30.0;
+            pub const BEAD_SPEED: f32 = 0.28;
+            pub mod ripple {
+                #[allow(unused_imports)]
+                use super::*;
+                pub const TRAVEL: f32 = 700.0;
+                pub const WAVE: f32 = 240.0;
+                pub const FLOW: f32 = 90.0;
+                pub const CARRIER: f32 = 0.3;
+                pub const SIZE: f32 = 0.55;
+                pub const LIFT: f32 = 2.0;
+                pub const IDLE: f32 = 0.05;
+                pub const IDLE_FLOW: f32 = 26.0;
+                pub const UP: f32 = 8.0;
+                pub const DOWN: f32 = 2.5;
+            }
+        }
+        pub mod bold {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const ROWS: f32 = 3.0;
+            pub const PITCH: f32 = 4.0;
+            pub const FIRST: f32 = 3.0;
+            pub const GAP: f32 = 2.8;
+            pub const MIN: f32 = 0.45;
+            pub const MAX: f32 = 1.15;
+            pub const LISTEN: f32 = 0.5;
+            pub const MARKED: f32 = 0.0;
+            pub const BREATH: f32 = 0.05;
+            pub const CREST: f32 = 0.0;
+            pub const FADES: f32 = 0.2;
+            pub const BEADS: f32 = 1.0;
+            pub const BEAD_WIDTH: f32 = 30.0;
+            pub const BEAD_SPEED: f32 = 0.28;
+            pub const ROW_REST: [f32; 3] = [0.5, 0.26, 0.1];
+            pub const ROW_GAIN: [f32; 3] = [1.0, 0.8, 0.55];
+            pub const ROW_SCALE: f32 = 0.9;
+            pub mod ripple {
+                #[allow(unused_imports)]
+                use super::*;
+                pub const TRAVEL: f32 = 700.0;
+                pub const WAVE: f32 = 240.0;
+                pub const FLOW: f32 = 90.0;
+                pub const CARRIER: f32 = 0.3;
+                pub const SIZE: f32 = 0.6;
+                pub const LIFT: f32 = 1.4;
+                pub const IDLE: f32 = 0.05;
+                pub const IDLE_FLOW: f32 = 26.0;
+                pub const UP: f32 = 8.0;
+                pub const DOWN: f32 = 2.5;
+            }
+        }
+        pub mod meter {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const COLUMNS: bool = true;
+            pub const ROWS: f32 = 4.0;
+            pub const PITCH: f32 = 3.0;
+            pub const FIRST: f32 = 2.5;
+            pub const GAP: f32 = 2.1;
+            pub const MIN: f32 = 0.3;
+            pub const MAX: f32 = 0.85;
+            pub const REST: f32 = 1.0;
+            pub const ROW_REST: [f32; 4] = [0.5, 0.05, 0.0, 0.0];
+            pub const ROW_SCALE: f32 = 0.94;
+            pub const FREQ: f32 = 0.22;
+            pub const RATE: f32 = 2.4;
+            pub const SHARP: f32 = 1.4;
+            pub const DEPTH: f32 = 0.85;
+            pub const GAIN: f32 = 1.05;
+            pub const UP: f32 = 30.0;
+            pub const DOWN: f32 = 6.0;
+            pub const SOFT: f32 = 0.6;
+            pub const IDLE: f32 = 0.08;
+        }
+        pub mod spikes {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const COLUMNS: bool = true;
+            pub const ROWS: f32 = 4.0;
+            pub const PITCH: f32 = 4.5;
+            pub const FIRST: f32 = 2.5;
+            pub const GAP: f32 = 2.3;
+            pub const MIN: f32 = 0.35;
+            pub const MAX: f32 = 0.95;
+            pub const REST: f32 = 1.0;
+            pub const ROW_REST: [f32; 4] = [0.5, 0.0, 0.0, 0.0];
+            pub const ROW_SCALE: f32 = 0.94;
+            pub const FREQ: f32 = 0.35;
+            pub const RATE: f32 = 3.2;
+            pub const SHARP: f32 = 3.0;
+            pub const DEPTH: f32 = 0.95;
+            pub const GAIN: f32 = 1.5;
+            pub const UP: f32 = 40.0;
+            pub const DOWN: f32 = 5.0;
+            pub const SOFT: f32 = 0.5;
+            pub const IDLE: f32 = 0.05;
+        }
+        pub mod pulse {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const COLUMNS: bool = true;
+            pub const ROWS: f32 = 4.0;
+            pub const PITCH: f32 = 3.0;
+            pub const FIRST: f32 = 2.5;
+            pub const GAP: f32 = 2.1;
+            pub const MIN: f32 = 0.3;
+            pub const MAX: f32 = 0.85;
+            pub const REST: f32 = 1.0;
+            pub const ROW_REST: [f32; 4] = [0.5, 0.05, 0.0, 0.0];
+            pub const ROW_SCALE: f32 = 0.94;
+            pub const FREQ: f32 = 0.08;
+            pub const RATE: f32 = 1.2;
+            pub const SHARP: f32 = 1.0;
+            pub const DEPTH: f32 = 0.3;
+            pub const GAIN: f32 = 1.1;
+            pub const UP: f32 = 16.0;
+            pub const DOWN: f32 = 4.0;
+            pub const SOFT: f32 = 0.8;
+            pub const IDLE: f32 = 0.06;
+        }
+        pub mod fine {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const ROWS: f32 = 4.0;
+            pub const PITCH: f32 = 2.0;
+            pub const FIRST: f32 = 2.5;
+            pub const GAP: f32 = 1.8;
+            pub const MIN: f32 = 0.3;
+            pub const MAX: f32 = 0.75;
+            pub const LISTEN: f32 = 0.5;
+            pub const MARKED: f32 = 0.0;
+            pub const BREATH: f32 = 0.05;
+            pub const CREST: f32 = 0.0;
+            pub const FADES: f32 = 0.2;
+            pub const BEADS: f32 = 1.0;
+            pub const BEAD_WIDTH: f32 = 30.0;
+            pub const BEAD_SPEED: f32 = 0.28;
+            pub const ROW_REST: [f32; 4] = [0.5, 0.28, 0.14, 0.06];
+            pub const ROW_GAIN: [f32; 4] = [1.0, 0.85, 0.65, 0.45];
+            pub const ROW_SCALE: f32 = 0.88;
+            pub mod ripple {
+                #[allow(unused_imports)]
+                use super::*;
+                pub const TRAVEL: f32 = 700.0;
+                pub const WAVE: f32 = 240.0;
+                pub const FLOW: f32 = 90.0;
+                pub const CARRIER: f32 = 0.3;
+                pub const SIZE: f32 = 0.6;
+                pub const LIFT: f32 = 1.4;
+                pub const IDLE: f32 = 0.05;
+                pub const IDLE_FLOW: f32 = 26.0;
+                pub const UP: f32 = 8.0;
+                pub const DOWN: f32 = 2.5;
+            }
+        }
+        pub mod stretch {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const KIND: &str = "stretch";
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const PITCH: f32 = 4.0;
+            pub const FIRST: f32 = 3.0;
+            pub const REST: f32 = 0.7;
+            pub const BASE: f32 = 0.95;
+            pub const TIP: f32 = 0.32;
+            pub const REACH: f32 = 13.0;
+            pub const TRAVEL: f32 = 700.0;
+            pub const GAIN: f32 = 1.5;
+            pub const FREQ: f32 = 0.16;
+            pub const RATE: f32 = 1.4;
+            pub const SHARP: f32 = 2.2;
+            pub const DEPTH: f32 = 0.85;
+            pub const FADE: f32 = 0.2;
+            pub const IDLE: f32 = 0.04;
+            pub const UP: f32 = 28.0;
+            pub const DOWN: f32 = 7.0;
+            pub const ENV_UP: f32 = 20.0;
+            pub const ENV_DOWN: f32 = 4.0;
+        }
+        pub mod fur {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const KIND: &str = "stretch";
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const PITCH: f32 = 2.2;
+            pub const FIRST: f32 = 2.5;
+            pub const REST: f32 = 0.42;
+            pub const BASE: f32 = 0.58;
+            pub const TIP: f32 = 0.2;
+            pub const REACH: f32 = 10.0;
+            pub const TRAVEL: f32 = 700.0;
+            pub const GAIN: f32 = 1.4;
+            pub const FREQ: f32 = 0.08;
+            pub const RATE: f32 = 1.1;
+            pub const SHARP: f32 = 1.5;
+            pub const DEPTH: f32 = 0.75;
+            pub const FADE: f32 = 0.2;
+            pub const IDLE: f32 = 0.05;
+            pub const UP: f32 = 22.0;
+            pub const DOWN: f32 = 6.0;
+            pub const ENV_UP: f32 = 16.0;
+            pub const ENV_DOWN: f32 = 3.5;
+        }
+        pub mod tall {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const KIND: &str = "stretch";
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const PITCH: f32 = 5.0;
+            pub const FIRST: f32 = 3.0;
+            pub const REST: f32 = 0.8;
+            pub const BASE: f32 = 1.1;
+            pub const TIP: f32 = 0.35;
+            pub const REACH: f32 = 26.0;
+            pub const TRAVEL: f32 = 700.0;
+            pub const GAIN: f32 = 1.5;
+            pub const FREQ: f32 = 0.2;
+            pub const RATE: f32 = 1.5;
+            pub const SHARP: f32 = 2.6;
+            pub const DEPTH: f32 = 0.9;
+            pub const FADE: f32 = 0.2;
+            pub const IDLE: f32 = 0.03;
+            pub const UP: f32 = 26.0;
+            pub const DOWN: f32 = 6.0;
+            pub const ENV_UP: f32 = 20.0;
+            pub const ENV_DOWN: f32 = 4.0;
+        }
+        pub mod bars {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const KIND: &str = "stretch";
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const PITCH: f32 = 5.0;
+            pub const FIRST: f32 = 3.0;
+            pub const REST: f32 = 0.8;
+            pub const BASE: f32 = 0.8;
+            pub const TIP: f32 = 0.8;
+            pub const REACH: f32 = 12.0;
+            pub const TRAVEL: f32 = 700.0;
+            pub const GAIN: f32 = 1.4;
+            pub const FREQ: f32 = 0.18;
+            pub const RATE: f32 = 1.6;
+            pub const SHARP: f32 = 1.6;
+            pub const DEPTH: f32 = 0.8;
+            pub const FADE: f32 = 0.2;
+            pub const IDLE: f32 = 0.04;
+            pub const UP: f32 = 30.0;
+            pub const DOWN: f32 = 7.0;
+            pub const ENV_UP: f32 = 20.0;
+            pub const ENV_DOWN: f32 = 4.0;
+        }
+        pub mod peaks {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const KIND: &str = "stretch";
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const PITCH: f32 = 4.0;
+            pub const FIRST: f32 = 3.0;
+            pub const REST: f32 = 0.7;
+            pub const BASE: f32 = 0.95;
+            pub const TIP: f32 = 0.32;
+            pub const REACH: f32 = 13.0;
+            pub const TRAVEL: f32 = 700.0;
+            pub const GAIN: f32 = 1.5;
+            pub const FREQ: f32 = 0.16;
+            pub const RATE: f32 = 1.4;
+            pub const SHARP: f32 = 2.2;
+            pub const DEPTH: f32 = 0.85;
+            pub const FADE: f32 = 0.2;
+            pub const IDLE: f32 = 0.04;
+            pub const UP: f32 = 28.0;
+            pub const DOWN: f32 = 7.0;
+            pub const ENV_UP: f32 = 20.0;
+            pub const ENV_DOWN: f32 = 4.0;
+            pub mod peak {
+                #[allow(unused_imports)]
+                use super::*;
+                pub const R: f32 = 0.6;
+                pub const ABOVE: f32 = 2.5;
+                pub const HOLD: f32 = 0.35;
+                pub const FALL: f32 = 3.0;
+            }
+        }
+        pub mod springs {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const KIND: &str = "springs";
+            pub const ROWS: f32 = 4.0;
+            pub const GAP: f32 = 2.1;
+            pub const PITCH: f32 = 3.5;
+            pub const FIRST: f32 = 2.5;
+            pub const N: f32 = 4.0;
+            pub const RADII: [f32; 4] = [0.75, 0.55, 0.42, 0.32];
+            pub const FULL: f32 = 0.95;
+            pub const REACH: f32 = 11.0;
+            pub const TRAVEL: f32 = 700.0;
+            pub const GAIN: f32 = 1.5;
+            pub const FREQ: f32 = 0.17;
+            pub const RATE: f32 = 1.5;
+            pub const SHARP: f32 = 2.0;
+            pub const DEPTH: f32 = 0.85;
+            pub const FADE: f32 = 0.2;
+            pub const IDLE: f32 = 0.04;
+            pub const UP: f32 = 26.0;
+            pub const DOWN: f32 = 6.0;
+            pub const ENV_UP: f32 = 20.0;
+            pub const ENV_DOWN: f32 = 4.0;
+        }
+        pub mod dunes {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const KIND: &str = "springs";
+            pub const ROWS: f32 = 4.0;
+            pub const GAP: f32 = 2.1;
+            pub const PITCH: f32 = 3.0;
+            pub const FIRST: f32 = 2.5;
+            pub const N: f32 = 4.0;
+            pub const RADII: [f32; 4] = [0.7, 0.5, 0.38, 0.28];
+            pub const FULL: f32 = 0.9;
+            pub const REACH: f32 = 11.0;
+            pub const TRAVEL: f32 = 700.0;
+            pub const GAIN: f32 = 1.4;
+            pub const FREQ: f32 = 0.035;
+            pub const RATE: f32 = 0.7;
+            pub const SHARP: f32 = 1.2;
+            pub const DEPTH: f32 = 0.7;
+            pub const FADE: f32 = 0.2;
+            pub const IDLE: f32 = 0.05;
+            pub const UP: f32 = 18.0;
+            pub const DOWN: f32 = 5.0;
+            pub const ENV_UP: f32 = 14.0;
+            pub const ENV_DOWN: f32 = 3.0;
+        }
+        pub mod trace {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const KIND: &str = "trace";
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const PITCH: f32 = 1.6;
+            pub const FIRST: f32 = 3.0;
+            pub const LINE: f32 = 7.0;
+            pub const IN: f32 = 8.0;
+            pub const OUT: f32 = 5.0;
+            pub const R: f32 = 0.42;
+            pub const R_FULL: f32 = 0.8;
+            pub const WAVES: [[f32; 3]; 2] = [[28.0, 1.3, 0.6], [67.0, -0.8, 0.4]];
+            pub const TRAVEL: f32 = 700.0;
+            pub const GAIN: f32 = 1.6;
+            pub const FREQ: f32 = 0.012;
+            pub const RATE: f32 = 0.9;
+            pub const SHARP: f32 = 1.0;
+            pub const DEPTH: f32 = 0.5;
+            pub const FADE: f32 = 0.2;
+            pub const IDLE: f32 = 0.06;
+            pub const UP: f32 = 20.0;
+            pub const DOWN: f32 = 5.0;
+            pub const ENV_UP: f32 = 14.0;
+            pub const ENV_DOWN: f32 = 3.5;
+        }
+        pub mod wave {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const KIND: &str = "trace";
+            pub const ROWS: f32 = 1.0;
+            pub const GAP: f32 = 0.0;
+            pub const PITCH: f32 = 1.6;
+            pub const FIRST: f32 = 3.0;
+            pub const LINE: f32 = 3.0;
+            pub const IN: f32 = 13.0;
+            pub const OUT: f32 = 0.0;
+            pub const ONE: bool = true;
+            pub const R: f32 = 0.42;
+            pub const R_FULL: f32 = 0.85;
+            pub const WAVES: [[f32; 3]; 2] = [[34.0, 1.1, 0.6], [79.0, -0.6, 0.4]];
+            pub const TRAVEL: f32 = 700.0;
+            pub const GAIN: f32 = 1.6;
+            pub const FREQ: f32 = 0.012;
+            pub const RATE: f32 = 0.9;
+            pub const SHARP: f32 = 1.0;
+            pub const DEPTH: f32 = 0.5;
+            pub const FADE: f32 = 0.2;
+            pub const IDLE: f32 = 0.04;
+            pub const UP: f32 = 20.0;
+            pub const DOWN: f32 = 5.0;
+            pub const ENV_UP: f32 = 14.0;
+            pub const ENV_DOWN: f32 = 3.5;
+        }
+        pub mod tide {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const ROWS: f32 = 1.0;
+            pub const PITCH: f32 = 3.0;
+            pub const FIRST: f32 = 3.0;
+            pub const GAP: f32 = 0.0;
+            pub const MIN: f32 = 0.3;
+            pub const MAX: f32 = 1.05;
+            pub const SPREAD: f32 = 0.5;
+            pub const REST: f32 = 0.14;
+            pub const GAIN: f32 = 1.6;
+            pub const UP: f32 = 10.0;
+            pub const DOWN: f32 = 2.2;
+            pub const BASE: f32 = 0.3;
+            pub const SOFT: f32 = 0.08;
+            pub const COMET: f32 = 0.12;
+            pub const ORBIT: f32 = 0.35;
+        }
+    }
+}
+pub mod edge_appears {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const DURATION: f32 = 0.45;
+    pub const CURVE: [f32; 4] = [0.2, 0.0, 0.0, 1.0];
+    pub const FROM: f32 = 0.35;
 }
 pub mod edge_rows {
     #[allow(unused_imports)]
@@ -350,6 +1927,177 @@ pub mod edge_rows {
         pub const REACH: [f32; 3] = [1.0, 0.68, 0.4];
     }
 }
+pub mod menu {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const TITLE: &str = "violet";
+    pub const AGENT: &str = "talk";
+    pub const AGENT_NOTE: &str = "say what you need";
+    pub const RUNNING: &str = "on";
+    pub const OPEN_AFTER: f32 = 0.16;
+    pub const HINTS: [[&str; 2]; 3] = [["tap", "open"], ["power twice", "talk"], ["pull down", "search"]];
+}
+pub mod genre_sketch {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const FPS: f32 = 8.0;
+    pub const SEEDS: f32 = 4.0;
+}
+pub mod play_icons {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const GRID: f32 = 24.0;
+    pub const IDLE_FPS: f32 = 12.0;
+    pub const FIDGET: [f32; 2] = [3.0, 9.0];
+    pub mod hop {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const FPS: f32 = 15.0;
+        pub const FRAMES: [[f32; 3]; 14] = [[0.0, 1.0, 1.0], [0.0, 1.12, 0.84], [-2.0, 0.9, 1.12], [-4.0, 0.95, 1.05], [-5.0, 1.0, 1.0], [-5.0, 1.0, 1.0], [-4.0, 1.0, 1.0], [-2.0, 1.0, 1.04], [0.0, 1.14, 0.82], [0.0, 0.95, 1.06], [0.0, 1.03, 0.98], [0.0, 1.0, 1.0], [0.0, 1.0, 1.0], [0.0, 1.0, 1.0]];
+    }
+}
+pub mod bit_icons {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const FIDGET: [f32; 2] = [3.0, 9.0];
+    pub mod films {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const MUSIC: [f32; 2] = [12.0, 24.0];
+        pub const RECORDER: [f32; 2] = [12.0, 24.0];
+        pub const CALCULATOR: [f32; 2] = [6.0, 13.0];
+        pub const COMPASS: [f32; 2] = [12.0, 22.0];
+        pub const NOTES: [f32; 2] = [10.0, 22.0];
+        pub const MAPS: [f32; 2] = [8.0, 16.0];
+        pub const ARCADE: [f32; 2] = [8.0, 12.0];
+        pub const HEALTH: [f32; 2] = [10.0, 14.0];
+        pub const PIXELS: [f32; 2] = [10.0, 56.0];
+        pub const COMMUNITY: [f32; 2] = [8.0, 24.0];
+        pub const SETTINGS: [f32; 2] = [10.0, 12.0];
+        pub const BROWSER: [f32; 2] = [8.0, 16.0];
+        pub const STORE: [f32; 2] = [12.0, 14.0];
+        pub const CHESS: [f32; 2] = [8.0, 12.0];
+        pub const MELD: [f32; 2] = [8.0, 20.0];
+        pub const WEATHER: [f32; 2] = [6.0, 16.0];
+        pub const CAMERA: [f32; 2] = [10.0, 12.0];
+        pub const CLOCK: [f32; 2] = [8.0, 12.0];
+        pub const MESSAGES: [f32; 2] = [6.0, 12.0];
+        pub const CALENDAR: [f32; 2] = [4.0, 8.0];
+        pub const DICE: [f32; 2] = [10.0, 18.0];
+        pub const MISSIONS: [f32; 2] = [5.0, 30.0];
+    }
+    pub const HEART: [f32; 14] = [1.0, 1.08, 1.12, 1.04, 1.0, 1.0, 1.06, 1.08, 1.02, 1.0, 1.0, 1.0, 1.0, 1.0];
+    pub const NEEDLE: [f32; 3] = [70.0, 0.62, 45.0];
+    pub mod pixels {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const HOLD: f32 = 9.0;
+        pub const TURN: f32 = 5.0;
+    }
+}
+pub mod stamp_icons {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const BOW: f32 = 0.024;
+    pub const EDGE: f32 = 1.15;
+    pub const SPREAD: f32 = 0.42;
+    pub const GRAIN: f32 = 0.64;
+    pub const ZONE: f32 = 0.5;
+    pub const RIM: f32 = 3.2;
+    pub const FPS: f32 = 8.0;
+    pub const LIVE: f32 = 8.0;
+}
+pub mod mark_films {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const MUSIC: [f32; 2] = [24.0, 8.0];
+    pub const RECORDER: [f32; 2] = [24.0, 8.0];
+    pub const HEALTH: [f32; 2] = [16.0, 9.0];
+    pub const WEATHER: [f32; 2] = [16.0, 8.0];
+    pub const MAPS: [f32; 2] = [24.0, 10.0];
+    pub const BROWSER: [f32; 2] = [12.0, 8.0];
+    pub const STORE: [f32; 2] = [12.0, 9.0];
+    pub const DRIFT: f32 = 3.0;
+    pub const FOLD: f32 = 0.4;
+    pub const DIP: f32 = 7.0;
+    pub const SWELL: f32 = 0.22;
+}
+pub mod art_icons {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const FIDGET: [f32; 2] = [3.0, 9.0];
+    pub const DRAW_ONCE: bool = true;
+    pub const PRESS: [f32; 4] = [1.0, 0.88, 1.04, 1.0];
+    pub mod lcd {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const GAP: f32 = 0.14;
+        pub const GHOST: f32 = 0.08;
+        pub const FPS: f32 = 8.0;
+    }
+    pub mod slit {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const BAR: f32 = 0.5;
+        pub const GHOST: f32 = 0.14;
+        pub const FPS: f32 = 8.0;
+    }
+    pub mod lit {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const BAR: f32 = 0.5;
+        pub const FPS: f32 = 8.0;
+    }
+    pub mod sketch {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const WIDTH: f32 = 2.2;
+        pub const PASSES: [[f32; 2]; 3] = [[2.6, 1.0], [3.2, 0.94], [2.4, 0.82]];
+    }
+    pub mod rough {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const WIDTH: f32 = 6.6;
+        pub const EDGE: f32 = 3.4;
+        pub const GRAIN: f32 = 0.07;
+        pub const AGAIN: [f32; 2] = [3.4, 2.2];
+    }
+    pub mod scrawl {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const WIDTH: f32 = 4.4;
+        pub const PASSES: [[f32; 2]; 2] = [[3.8, 1.0], [4.6, 0.66]];
+    }
+    pub mod stencil {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const WIDTH: f32 = 2.0;
+        pub const FPS: f32 = 8.0;
+    }
+    pub mod pressed {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const SHADE: f32 = 0.5;
+        pub const LIGHT: f32 = 0.9;
+        pub const HOLE: f32 = 0.07;
+        pub const SHIFT: [f32; 2] = [0.34, 0.4];
+    }
+    pub mod marker {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const WIDTH: f32 = 5.2;
+        pub const DRAW: f32 = 7.0;
+        pub const BOIL: [f32; 2] = [4.0, 0.9];
+        pub const FPS: f32 = 9.0;
+    }
+    pub mod ascii {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const ADVANCE: f32 = 0.6;
+        pub const LINE: f32 = 1.12;
+        pub const FPS: f32 = 5.0;
+    }
+}
 pub mod island {
     #[allow(unused_imports)]
     use super::*;
@@ -369,4 +2117,99 @@ pub mod island_line {
     pub const BEAD: f32 = 10.0;
     pub const FOLLOW: f32 = 16.0;
     pub const VOICE_GAIN: f32 = 1.6;
+}
+pub mod ring {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const BLEND: f32 = 5.0;
+    pub const JOIN: [f32; 2] = [3.0, 2.0];
+    pub const BREATHE: [[f32; 2]; 2] = [[0.82, 0.028], [1.93, 0.011]];
+    pub mod voice {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const UP: f32 = 14.0;
+        pub const DOWN: f32 = 4.5;
+        pub const DECAY: f32 = 2.6;
+    }
+    pub const COMETS: f32 = 2.6;
+    pub mod size {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const HOME: f32 = 216.0;
+        pub const BESIDE: f32 = 40.0;
+        pub const KEY: f32 = 28.0;
+    }
+    pub mod grain {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const SMALL: f32 = 2.1;
+        pub const LARGE: f32 = 1.45;
+        pub const SMALL_AT: f32 = 48.0;
+    }
+}
+pub mod flag {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const PERIOD: f32 = 1.8;
+    pub const PHASES: f32 = 12.0;
+    pub mod film {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const FRAMES: f32 = 8.0;
+        pub const FPS: f32 = 8.0;
+    }
+    pub const AMP: f32 = 1.3;
+    pub const WAVELENGTHS: f32 = 1.1;
+}
+pub mod spacing {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const LIVE: bool = true;
+    pub const SEAM_CLEARS_HOME_GAP: bool = true;
+}
+pub mod ring_hand {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const PERIOD: f32 = 2.6;
+    pub const ARC: f32 = 2.1;
+    pub const FADE: f32 = 2.094;
+    pub const REST: f32 = 0.25;
+    pub const SPIN: f32 = 0.12;
+}
+pub mod edge_show {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const VOICE: f32 = 3.2;
+    pub const AWAY: f32 = 9.0;
+    pub const AGAIN: f32 = 0.45;
+}
+pub mod notes_tray {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const DURATION: f32 = 0.38;
+    pub const EASE: [f32; 4] = [0.16, 1.0, 0.3, 1.0];
+    pub mod sizes {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const S: [f32; 2] = [15.0, 22.0];
+        pub const M: [f32; 2] = [17.0, 25.0];
+        pub const L: [f32; 2] = [20.0, 29.0];
+        pub const XL: [f32; 2] = [24.0, 34.0];
+    }
+}
+pub mod drop_tap {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const OPENS: bool = true;
+    pub mod arrow {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const HALF: f32 = 3.6;
+        pub const STROKE: f32 = 1.8;
+    }
+}
+pub mod home_pull {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const SEARCH: bool = false;
 }

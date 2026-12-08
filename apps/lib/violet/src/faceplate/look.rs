@@ -26,7 +26,17 @@ pub const OPTIONS: &[(&str, &[&str])] = &[
     ("depth", &["deep", "lifted"]),
     ("tones", &["one", "lead"]),
     ("appearance", &["light", "dark"]),
-    ("iconTheme", &["dots", "pixel"]),
+    // (8 Dec) the design's marker sets: the rough pictures the owner chose (faceplate::marks)
+    ("iconTheme", &["dots", "pixel", "rough", "marker", "sketch", "scrawl"]),
+    // (8 Dec) the design system: Faceplate as it was, or Studio (white, grey tiles, one black),
+    // the owner's choice for the whole phone (faceplate docs/studio.md)
+    ("form", &["faceplate", "studio"]),
+    ("missionsLook", &["violet", "studio"]),
+    // (8 Dec) Studio's spacing, in pt (Settings › Design › Spacing): the gap between tiles
+    // everywhere, the gap on Home, and Home's inset from the screen's edges
+    ("seam", &["4", "0", "1", "2", "3", "5", "6", "8", "10", "12", "16"]),
+    ("homeGap", &["4", "0", "1", "2", "3", "5", "6", "8", "10", "12", "16", "24"]),
+    ("homePad", &["12", "0", "4", "8", "10", "16", "20", "24", "32"]),
     ("pixelGrid", &["fine", "coarse"]),
     ("notesIcon", &["nib", "page", "pencil", "caret", "quill"]),
     ("dots", &["round", "bold", "fine", "square", "diamond"]),
@@ -77,7 +87,7 @@ pub const DEFAULTS: &[(&str, &str)] = &[("accentKey", "grain")];
 
 /// The one typeface on the handset. The reference offers others; none of them is installed,
 /// so the row is left out of Settings (HANDOFF 10: keep the family a single constant).
-pub const TYPEFACE: &str = "Space Grotesk";
+pub const TYPEFACE: &str = "Inter"; // (8 Dec, the owner: "just start with the Inter we have right now")
 
 #[derive(Clone, PartialEq, Debug)]
 pub struct Preset {
@@ -126,7 +136,10 @@ impl Default for Settings {
 // stays the preset the switch to dark takes, ground 950 and boxes 900)
 // (and the agent in dots along the edge, with a lamp and a word for an island: "the dotted one
 // for the edges that I liked ... is not live and not the default")
-pub const PHONE_BASE: &[(&str, &str)] = &[("appearance", "light"), ("theme", "ivory"), ("ground", "100"), ("box", "0"), ("keys", "split"), ("typeScale", "small"), ("agentForm", "edge"), ("agentIsle", "word")];
+// (8 Dec, the owner: "load that exact new design, the Studio design, with the settings I have on the
+// localhost") Studio: white page, #f0f0f0 tiles, Inter, the rough marker pictures, gaps 4 and 4, Home
+// 12 in, the agent's liquid edge
+pub const PHONE_BASE: &[(&str, &str)] = &[("look", "Studio"), ("form", "studio"), ("appearance", "light"), ("theme", "studio"), ("ground", "theme"), ("box", "theme"), ("iconTheme", "rough"), ("icons", "line"), ("switchStyle", "soft"), ("missionsLook", "studio"), ("typeScale", "small"), ("keys", "centre"), ("agentForm", "edge"), ("seam", "4"), ("homeGap", "4"), ("homePad", "12")];
 
 /// The light preset of the phone, "Elfenbein": the ivory theme on its own ground and boxes, as
 /// the owner's picture of the light phone shows it. Switching Appearance to light dresses the
@@ -150,7 +163,7 @@ fn step(value: &str) -> Option<usize> {
 /// ground is a mid tone of the theme's ramp and the boxes a step lighter, unless the owner has
 /// chosen steps of their own. The theme, its ground and its boxes.
 // round 28 (FIELD in os/shell.js at dfeb4b9): the four themes from the owner's pictures
-pub const FIELD: &[(&str, &str, &str)] = &[("plan", "400", "300"), ("navy", "300", "200"), ("internet", "500", "600"), ("print", "500", "600")];
+pub const FIELD: &[(&str, &str, &str)] = &[("studio", "0", "50"), ("plan", "400", "300"), ("navy", "300", "200"), ("internet", "500", "600"), ("print", "500", "600")];
 
 /// Stored values of round 25 and earlier that are now another (round 26: the top edge's "blur"
 /// is glass; frost stays frost).
@@ -160,7 +173,41 @@ fn step_name(step: Option<usize>) -> &'static str {
     step.map_or("theme", |i| RAMP[i])
 }
 
+/// (8 Dec) Studio's one plain size for everything read and thin figures for the few big numbers
+/// (os/looks.css, `:root[data-form="studio"]` in the design): names 17/22, text 14/20, figures light.
+pub const STUDIO_TYPE: Type = {
+    let s = looks::SMALL;
+    const fn plain(size: f32, line: f32, tracking_em: f32) -> Style { Style { mono: false, size, line, weight: 400, tracking_em, uppercase: false } }
+    const fn thin(size: f32, line: f32, tracking_em: f32) -> Style { Style { mono: false, size, line, weight: 300, tracking_em, uppercase: false } }
+    Type {
+        display: thin(96.0, 88.0, s.display.tracking_em),
+        readout_xl: thin(64.0, 64.0, s.readout_xl.tracking_em),
+        readout_lg: thin(50.0, 52.0, s.readout_lg.tracking_em),
+        readout_md: thin(34.0, 38.0, s.readout_md.tracking_em),
+        readout_sm: thin(26.0, 30.0, s.readout_sm.tracking_em),
+        title: plain(17.0, 22.0, s.title.tracking_em),
+        heading: plain(14.0, 20.0, 0.0),
+        body: plain(14.0, 20.0, s.body.tracking_em),
+        label: plain(14.0, 20.0, s.label.tracking_em),
+        caption: plain(14.0, 20.0, 0.0),
+        ..s
+    }
+};
+
+/// (8 Dec) Studio's corners: rows and tiles 23, keys 19, inner parts 12.
+pub const STUDIO_CORNERS: Corners = Corners { key: 19.0, tile: 23.0, plate: 23.0, inner: 12.0 };
+
 impl Settings {
+    /// Studio (the design system the owner chose, 8 Dec) rather than Faceplate as it was.
+    pub fn studio(&self) -> bool {
+        self.is("form", "studio")
+    }
+
+    /// A spacing of Studio in pt (Settings › Design › Spacing): `seam`, `homeGap`, `homePad`.
+    pub fn spacing(&self, key: &str) -> f32 {
+        self.get(key).parse().unwrap_or(4.0)
+    }
+
     /// The chosen option of a setting that is one of several.
     pub fn get(&self, key: &str) -> &'static str {
         let at = OPTIONS.iter().position(|(k, _)| *k == key).expect("a setting of Appearance");
@@ -398,15 +445,17 @@ impl Look {
             opposite_part: opposite_part(theme, dark, settings.is("agentShade", "grey")),
             dark,
             theme,
-            text: if settings.is("typeScale", "large") { looks::LARGE } else { looks::SMALL },
-            corner: if round {
+            text: if settings.studio() { STUDIO_TYPE } else if settings.is("typeScale", "large") { looks::LARGE } else { looks::SMALL },
+            corner: if settings.studio() {
+                STUDIO_CORNERS
+            } else if round {
                 Corners { key: looks::ROUND_KEY, tile: looks::ROUND_TILE, plate: looks::ROUND_PLATE, inner: looks::ROUND_INNER }
             } else {
                 Corners { key: radius::BOX, tile: radius::BOX, plate: radius::BOX, inner: radius::INNER }
             },
             key: if compact { looks::COMPACT_KEY } else { tokens::module(tokens::device::HANDSET.width, tokens::layout::COLS_COMPACT) },
             control_lg: if compact { looks::COMPACT_CONTROL_LG } else { size::CONTROL_LG },
-            row: if compact { looks::COMPACT_ROW_MD } else { size::ROW_MD },
+            row: if settings.studio() { 64.0 } else if compact { looks::COMPACT_ROW_MD } else { size::ROW_MD },
             key_icon_scale: if settings.is("keys", "split") { looks::SPLIT_ICON_SCALE } else { 1.0 },
             settings,
         }
@@ -484,6 +533,14 @@ pub fn read() -> Settings {
             store(key, value);
         }
         store("v", "15");
+    }
+    // version 18 (8 December): every phone once takes Studio, the owner's design (PHONE_BASE)
+    if cfg!(not(target_os = "macos")) && stored("v").parse::<u32>().unwrap_or(0) < 18 {
+        for (key, value) in PHONE_BASE {
+            settings.put(key, value);
+            store(key, value);
+        }
+        store("v", "18");
     }
     for slot in 1..=OWN_PRESETS {
         let value = stored(&format!("preset{slot}"));

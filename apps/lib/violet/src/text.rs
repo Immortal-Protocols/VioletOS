@@ -79,8 +79,8 @@ impl Fonts {
         me
     }
     pub fn faceplate() -> Fonts {
-        let medium=family_file!("faceplate/SpaceGrotesk-Medium.ttf");
-        Fonts{regular:family_file!("faceplate/SpaceGrotesk-Regular.ttf"),medium:medium.clone(),bold:medium}
+        let medium=family_file!("faceplate/Inter-Medium.ttf");
+        Fonts{regular:family_file!("faceplate/Inter-Regular.ttf"),medium:medium.clone(),bold:medium}
     }
     /// The browser uses regular for its toolbar and bold for emphasis.
     /// Share the regular family wherever UI helpers ask for medium.

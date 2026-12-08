@@ -30,7 +30,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 SCALE = 2
-FONT = ROOT / "apps/lib/violet/fonts/faceplate/SpaceGrotesk-Medium.ttf"
+FONT = ROOT / "apps/lib/violet/fonts/faceplate/Inter-Medium.ttf"
 
 
 class Font:
