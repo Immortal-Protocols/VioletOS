@@ -410,8 +410,14 @@ impl<'a, B: Hardware> Pen<'a, B> {
         }
     }
     pub fn text(&mut self, x: u32, y: u32, s: &[u8], scale: u32, color: u32) {
+        self.print(x, y, s, scale, color, true)
+    }
+    /// `s` in capitals (`upper`: as every system screen but Studio's prompts prints), or as it
+    /// is written, with the small letters, "?" and "'" (`SMALL`).
+    pub fn print(&mut self, x: u32, y: u32, s: &[u8], scale: u32, color: u32, upper: bool) {
         for (n, &c) in s.iter().enumerate() {
-            let Some(g) = self.hw.glyph(c.to_ascii_uppercase()) else { continue };
+            let g = if upper { self.hw.glyph(c.to_ascii_uppercase()) } else { small(c).or_else(|| self.hw.glyph(c)) };
+            let Some(g) = g else { continue };
             for (col, &bits) in g.iter().enumerate() {
                 for bit in 0..7 {
                     if bits & (1 << bit) != 0 {
@@ -422,8 +428,30 @@ impl<'a, B: Hardware> Pen<'a, B> {
         }
     }
     pub fn centered(&mut self, y: u32, s: &[u8], scale: u32, color: u32) {
+        self.middle(y, s, scale, color, true)
+    }
+    pub fn middle(&mut self, y: u32, s: &[u8], scale: u32, color: u32, upper: bool) {
         let w = (s.len() as u32 * 6 * scale).min(W);
-        self.text((W - w) / 2, y, s, scale, color);
+        self.print((W - w) / 2, y, s, scale, color, upper);
+    }
+}
+
+/// The system font's small letters g to z, "?" and "'" in its own style (src/glyphs.h has
+/// a to f already): five columns, bit 0 the top row. Display's alone (Studio's prompts).
+const SMALL: [[u8; 5]; 22] = [
+    [12, 82, 82, 82, 62], [127, 8, 4, 4, 120], [0, 68, 125, 64, 0], [32, 64, 68, 61, 0],
+    [127, 16, 40, 68, 0], [0, 65, 127, 64, 0], [124, 4, 24, 4, 120], [124, 8, 4, 4, 120],
+    [56, 68, 68, 68, 56], [124, 20, 20, 20, 8], [8, 20, 20, 24, 124], [124, 8, 4, 4, 8],
+    [72, 84, 84, 84, 32], [4, 63, 68, 64, 32], [60, 64, 64, 32, 124], [28, 32, 64, 32, 28],
+    [60, 64, 48, 64, 60], [68, 40, 16, 40, 68], [12, 80, 80, 80, 60], [68, 100, 84, 76, 68],
+    [2, 1, 81, 9, 6], [0, 5, 3, 0, 0],
+];
+fn small(c: u8) -> Option<[u8; 5]> {
+    match c {
+        b'g'..=b'z' => Some(SMALL[(c - b'g') as usize]),
+        b'?' => Some(SMALL[20]),
+        b'\'' => Some(SMALL[21]),
+        _ => None,
     }
 }
 
@@ -628,8 +656,8 @@ fn studio_prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask, scrim: bool) {
         }
     }
     let pair = ask.cap == trusted::CAP_PAIR;
-    let title: &[u8] = if ask.len == 0 { if pair { b"A DEVICE" } else { b"AN APP" } } else { ask.title() };
-    let mut line = [0u8; 40];
+    let title: &[u8] = if ask.len == 0 { if pair { b"a device" } else { b"an app" } } else { ask.title() };
+    let (mut line, mut more) = ([0u8; 40], [0u8; 40]);
     let mut code = [b' '; 7];
     if pair {
         // "Pair with Braun LE 1?" (17/22, left), the line in the soft ink (14/20), the figures
@@ -637,37 +665,54 @@ fn studio_prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask, scrim: bool) {
         let shown = ask.kind != trusted::PAIR_JUST_WORKS && ask.code.iter().all(|c| c.is_ascii_digit());
         let y = if shown { 932 } else { 1058 };
         round_rect(p, 24, y, 672, 1304 - y, PAPER);
-        let n = join(&mut line, &[b"PAIR WITH ", title]);
-        p.text(72, y + 58, &line[..n], if n > 24 { 3 } else { 4 }, BLACK);
+        let n = join(&mut line, &[b"Pair with ", title, b"?"]);
+        p.print(72, y + 58, &line[..n], if n > 24 { 3 } else { 4 }, BLACK, false);
+        // the old look's two lines in sentence case, a full stop after them
         let (one, two) = pair_lines(ask.kind);
-        p.text(72, y + 120, one, 3, SOFT);
-        p.text(72, y + 160, two, 3, SOFT);
+        let n = sentence(&mut line, &[one], 1);
+        p.print(72, y + 120, &line[..n], 3, SOFT, false);
+        let n = sentence(&mut more, &[two, b"."], 0);
+        p.print(72, y + 160, &more[..n], 3, SOFT, false);
         if shown {
             code[..3].copy_from_slice(&ask.code[..3]);
             code[4..].copy_from_slice(&ask.code[3..]);
             p.centered(1161, &code, 10, BLACK);
         }
     } else {
-        // the question (17/22, centred, two lines), why in the soft ink (here: that the agent
-        // installed it) and, in the card, Allow and Do not allow
+        // "Allow Compass to / use where you are?" (17/22, centred, two lines), why in the soft
+        // ink (here: that the agent installed it) and, in the card, Allow and Don't allow
         let why = ask.installed || ask.len == 0;
         let y = if why { 1036 } else { 1092 };
         round_rect(p, 24, y, 672, 1576 - y, PAPER);
-        let n = join(&mut line, &[b"ALLOW ", title, b" TO"]);
-        p.centered(y + 72, &line[..n], if n > 26 { 3 } else { 4 }, BLACK);
-        p.centered(y + 116, trusted::cap_words(ask.cap).unwrap_or("").as_bytes(), 4, BLACK);
+        let n = join(&mut line, &[b"Allow ", title, b" to"]);
+        p.middle(y + 72, &line[..n], if n > 26 { 3 } else { 4 }, BLACK, false);
+        let n = if ask.cap == trusted::CAP_LOCATION {
+            join(&mut more, &[b"use where you are?"])
+        } else {
+            sentence(&mut more, &[trusted::cap_words(ask.cap).unwrap_or("").as_bytes(), b"?"], 0)
+        };
+        p.middle(y + 116, &more[..n], 4, BLACK, false);
         if why {
-            p.centered(y + 178, b"INSTALLED BY VIOLET AGENT", 3, SOFT);
+            p.middle(y + 178, b"Installed by the Violet agent", 3, SOFT, false);
         }
     }
-    let keys: [&[u8]; 2] = if pair { [b"PAIR", b"CANCEL"] } else { [b"ALLOW", b"DO NOT ALLOW"] };
+    let keys: [&[u8]; 2] = if pair { [b"Pair", b"Cancel"] } else { [b"Allow", b"Don't allow"] };
     for (b, label) in [trusted::ALLOW, trusted::DENY].into_iter().zip(keys) {
         let [x, y, w, h] = trusted::studio_rect(b, pair);
         let allow = b == trusted::ALLOW;
         round_rect(p, x, y, w, h, if allow { BLACK } else { GREY });
         let tw = label.len() as u32 * 18 - 3;
-        p.text(x + (w - tw) / 2, y + (h - 21) / 2, label, 3, if allow { PAPER } else { BLACK });
+        p.print(x + (w - tw) / 2, y + (h - 21) / 2, label, 3, if allow { PAPER } else { BLACK }, false);
     }
+}
+
+/// `parts` one after another into `out`, every letter from `from` on small; how many bytes.
+fn sentence(out: &mut [u8], parts: &[&[u8]], from: usize) -> usize {
+    let n = join(out, parts);
+    for b in out[from.min(n)..n].iter_mut() {
+        b.make_ascii_lowercase();
+    }
+    n
 }
 
 /// A box with Studio's corners, 27 for a card and 19 for a key (device px 54 and 38; a box over
