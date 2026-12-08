@@ -24,20 +24,25 @@ final class Dictation: ObservableObject {
     private var session = UUID()
     /// on-device recognition failed before it heard anything: use Apple's server recognition from now on
     private var serverOnly = false
+    /// asking for permission or starting the microphone: a second start waits for this one
+    private var starting = false
 
     func toggle() { listening ? stop() : start() }
 
     func start() {
-        guard !listening else { return }
+        guard !listening, !starting else { return }
+        starting = true
         problem = nil
         SFSpeechRecognizer.requestAuthorization { status in
             DispatchQueue.main.async {
                 guard status == .authorized else {
+                    self.starting = false
                     self.problem = "Allow Speech Recognition for Violet Agent in System Settings › Privacy & Security."
                     return
                 }
                 AVCaptureDevice.requestAccess(for: .audio) { ok in
                     DispatchQueue.main.async {
+                        self.starting = false
                         guard ok else {
                             self.problem = "Allow the microphone for Violet Agent in System Settings › Privacy & Security."
                             return
@@ -110,6 +115,9 @@ final class Dictation: ObservableObject {
             self.history.append(value)
         }
     }
+
+    /// For rehearsing voice chat: words as if heard.
+    func pretend(_ said: String) { text = said }
 
     func stop() {
         request?.endAudio()

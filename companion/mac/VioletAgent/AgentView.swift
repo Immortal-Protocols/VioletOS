@@ -45,21 +45,25 @@ struct AgentScreen: View {
         .onAppear {
             focused = true
             voice.send = { actions.send($0) }
-            if PreviewScreen.requested != nil && CommandLine.arguments.contains("--voice") { voice.pretend() }
+            if PreviewScreen.requested != nil {
+                let args = CommandLine.arguments
+                if args.contains("--voice") { voice.pretend() }
+                if let i = args.firstIndex(of: "--voice-say"), i + 1 < args.count { voice.rehearse(args[i + 1]) }
+            }
         }
         .onChange(of: dictation.text) { _, said in
             guard dictation.listening || !said.isEmpty else { return }
             draft = dictationBase.isEmpty ? said : dictationBase + " " + said
         }
-        // in voice chat, the agent's reply is spoken
-        .onChange(of: lastAgentText) { _, text in
-            if let text, voice.phase == .thinking { voice.reply(text) }
+        // in voice chat, the agent's reply is spoken (its words, not its id)
+        .onChange(of: lastReply?.id) { _, _ in
+            if let reply = lastReply, voice.phase == .thinking { voice.reply(reply.text) }
         }
     }
 
-    private var lastAgentText: String? {
+    private var lastReply: (id: String, text: String)? {
         for item in state.items.reversed() {
-            if case .message(let user, let text, _, _) = item.kind, !user { return item.id + "\u{1}" + text }
+            if case .message(let user, let text, _, _) = item.kind, !user { return (item.id, text) }
         }
         return nil
     }
@@ -174,6 +178,11 @@ struct AgentScreen: View {
                         if !state.heard.isEmpty && !state.discreet {
                             HeardRow(text: state.heard).transition(.resolve)
                         }
+                        // in voice chat, what you are saying stands in the chat as you say it, and lifts into your
+                        // message when you pause
+                        if voice.phase == .listening && !saying.isEmpty {
+                            SayingRow(text: saying).transition(.resolve)
+                        }
                         Color.clear.frame(height: 4).id("end")
                     }
                     .animation(Violet.lift, value: state.items.count)
@@ -207,6 +216,7 @@ struct AgentScreen: View {
                 }
                 .onChange(of: state.items.count) { _, _ in withAnimation(Violet.spring) { proxy.scrollTo("end", anchor: .bottom) } }
                 .onChange(of: state.streaming) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
+                .onChange(of: saying) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
                 .onChange(of: state.live) { _, _ in withAnimation(Violet.spring) { proxy.scrollTo("end", anchor: .bottom) } }
                 .onAppear { proxy.scrollTo("end", anchor: .bottom) }
             }
@@ -246,6 +256,9 @@ struct AgentScreen: View {
             .frame(maxWidth: .infinity)
         }
     }
+
+    /// what you are saying in voice chat, before it is sent
+    private var saying: String { voice.on ? voice.ears.text.trimmingCharacters(in: .whitespaces) : "" }
 
     private func ring(_ size: CGFloat) -> some View {
         AgentRing(mode: ringMode, pulse: (state.streaming?.count ?? 0) + voice.spoken,
@@ -597,6 +610,22 @@ private struct HiddenRow: View {
             Button("Hidden on this Mac · Reveal", action: reveal).buttonStyle(Pill())
             if !user { Spacer() }
         }
+    }
+}
+
+/// Your words in voice chat while you are still saying them: your message forming, soft and in italics.
+private struct SayingRow: View {
+    let text: String
+    var body: some View {
+        HStack {
+            Spacer(minLength: 120)
+            Text(text).font(Violet.text(15.5)).italic().foregroundStyle(Violet.inkSoft)
+                .lineSpacing(3)
+                .padding(.horizontal, 16).padding(.vertical, 10)
+                .background(RoundedRectangle(cornerRadius: Violet.bubble, style: .continuous).strokeBorder(Violet.line, lineWidth: 1))
+                .animation(Violet.spring, value: text)
+        }
+        .accessibilityLabel("You are saying: \(text)")
     }
 }
 

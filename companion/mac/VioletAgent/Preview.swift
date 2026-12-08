@@ -117,7 +117,7 @@ struct PreviewRoot: View {
             Task { @MainActor in
                 try? await Task.sleep(for: .seconds(1.4))
                 state.live = nil
-                await say("Here is how I’d make it: one screen, two big numbers, a tap adds a point and a long press takes one away. Shall I build it?")
+                await say(Self.answer(to: text))
                 // what waited in line goes now
                 if !state.queued.isEmpty {
                     let next = state.queued.removeFirst()
@@ -141,6 +141,20 @@ struct PreviewRoot: View {
         a.sendNow = { id in state.queued.removeAll { $0.id == id } }
         a.removeQueued = { id in state.queued.removeAll { $0.id == id } }
         return a
+    }
+
+    /// A made-up answer that at least follows what you said; nothing in the preview reaches an agent.
+    static func answer(to text: String) -> String {
+        let said = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = said.lowercased()
+        let quoted = said.count > 70 ? String(said.prefix(68)) + "…" : said
+        if ["make", "build", "app", "game"].contains(where: lower.contains) {
+            return "I’d start with one screen for “\(quoted)”, then build it for your phone and put it on Home. This is the preview, so nothing is built; paired with your phone, I would make it now."
+        }
+        if ["hello", "hi ", "hey"].contains(where: { lower.hasPrefix($0) || lower == $0.trimmingCharacters(in: .whitespaces) }) {
+            return "Hi. I can hear you. In this preview no agent is behind me, so my answers are made up, but the talk works as it will with your phone."
+        }
+        return "You said “\(quoted)”. This preview has no agent behind it, so this answer is made up; with your phone paired, Violet answers here and says it aloud."
     }
 
     /// The made-up reply, word by word, then settled in place.

@@ -9,7 +9,11 @@ import SwiftUI
 final class VoiceChat: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     enum Phase: Equatable { case off, listening, thinking, speaking }
 
-    @Published private(set) var phase: Phase = .off
+    @Published private(set) var phase: Phase = .off {
+        didSet { if rehearsing && phase != oldValue { NSLog("Violet voice: %@", "\(phase)") } }
+    }
+    /// `--voice-say`: a talk without the microphone or the speaker
+    private var rehearsing = false
     @Published private(set) var muted = false
     /// one more for each word spoken, for the ring
     @Published private(set) var spoken = 0
@@ -23,6 +27,11 @@ final class VoiceChat: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     private var relay: AnyCancellable?
     private var trouble: AnyCancellable?
     private var pause: DispatchWorkItem?
+    private var stopped: AnyCancellable?
+    /// gives up on an answer that never comes, and listens again
+    private var waiting: DispatchWorkItem?
+    /// when the ears last had to be started again, to stop a loop if recognition keeps failing
+    private var restarts: [Date] = []
 
     override init() {
         super.init()
@@ -30,6 +39,10 @@ final class VoiceChat: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         watch = ears.$text.dropFirst().sink { [weak self] text in self?.heard(text) }
         // what the ears hear redraws whatever shows the voice chat
         relay = ears.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+        // recognition ends by itself after a quiet while or an error: what was said goes, or it listens again
+        stopped = ears.$listening.dropFirst().removeDuplicates().filter { !$0 }.sink { [weak self] _ in
+            DispatchQueue.main.async { self?.earsStopped() }
+        }
         // if the microphone or speech recognition is refused, voice chat ends and says why
         trouble = ears.$problem.compactMap { $0 }.sink { [weak self] p in
             guard let self, self.on else { return }
@@ -44,20 +57,37 @@ final class VoiceChat: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         guard phase == .off else { return }
         muted = false
         problem = nil
+        restarts = []
         listen()
     }
 
     func end() {
+        phase = .off
         pause?.cancel()
+        waiting?.cancel()
         ears.cancel()
         mouth.stopSpeaking(at: .immediate)
-        phase = .off
+    }
+
+    /// Stops the agent mid-sentence and listens to you.
+    func interrupt() {
+        guard phase == .speaking else { return }
+        mouth.stopSpeaking(at: .immediate)
+        listen()
     }
 
     /// For `--preview … --voice`: voice chat on and listening, muted, without the microphone (to photograph it).
     func pretend() {
         muted = true
         phase = .listening
+    }
+
+    /// For `--preview … --voice-say TEXT`: says TEXT as if into the microphone and runs the whole talk, silently.
+    func rehearse(_ said: String) {
+        rehearsing = true
+        muted = false
+        phase = .listening
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) { self.ears.pretend(said) }
     }
 
     func toggleMute() {
@@ -67,7 +97,24 @@ final class VoiceChat: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
     private func listen() {
         phase = .listening
-        if !muted { ears.start() }
+        if !muted && !rehearsing { ears.start() }
+    }
+
+    /// The ears stopped while it was listening: send what was said, or start them again.
+    private func earsStopped() {
+        guard phase == .listening, !muted else { return }
+        if !ears.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { finishTurn(); return }
+        let now = Date()
+        restarts = restarts.filter { now.timeIntervalSince($0) < 10 } + [now]
+        guard restarts.count <= 6 else {
+            problem = "Speech recognition keeps stopping on this Mac, so voice chat ended. Try again in a moment."
+            end()
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self, self.phase == .listening, !self.muted, !self.ears.listening else { return }
+            self.ears.start()
+        }
     }
 
     /// Each new word restarts the wait; 1.1 s of quiet after words means you are done.
@@ -81,24 +128,41 @@ final class VoiceChat: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 
     private func finishTurn() {
         let said = ears.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        ears.cancel()
-        guard !said.isEmpty else { listen(); return }
+        guard phase == .listening, !said.isEmpty else { return }
+        pause?.cancel()
+        // thinking first, so the ears stopping is not taken for a pause
         phase = .thinking
+        ears.cancel()
         send(said)
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.phase == .thinking else { return }
+            self.problem = "No answer came back, so it’s listening again."
+            self.listen()
+        }
+        waiting = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 90, execute: work)
     }
 
     /// The agent's reply to what was said: spoken aloud, then it listens again.
     func reply(_ text: String) {
         guard phase == .thinking else { return }
+        waiting?.cancel()
+        problem = nil
         phase = .speaking
-        let u = AVSpeechUtterance(string: text)
+        // read as words: no markdown marks, no links spelled out
+        let plain = text.replacingOccurrences(of: #"[*_`#>]+"#, with: "", options: .regularExpression)
+            .replacingOccurrences(of: #"https?://\S+"#, with: "the link", options: .regularExpression)
+        let u = AVSpeechUtterance(string: plain)
         u.rate = AVSpeechUtteranceDefaultSpeechRate * 1.02
+        if rehearsing { u.volume = 0; NSLog("Violet voice says: %@", plain) }
         mouth.speak(u)
     }
 
     func speechSynthesizer(_ s: AVSpeechSynthesizer, willSpeakRangeOfSpeechString r: NSRange, utterance: AVSpeechUtterance) {
         DispatchQueue.main.async { self.spoken += 1 }
     }
+
+    func speechSynthesizer(_ s: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {}
 
     func speechSynthesizer(_ s: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
         DispatchQueue.main.async { if self.phase == .speaking { self.listen() } }

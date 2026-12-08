@@ -39,12 +39,15 @@ struct Composer: View {
             }
             ZStack(alignment: .topLeading) {
                 if voice.on {
-                    // what you say, as you say it
+                    // on an empty chat, what you say, as you say it (in a conversation it stands in the chat);
+                    // while the agent speaks, a click stops it and it listens
                     Text(voiceLine).font(Violet.text(15.5)).italic().foregroundStyle(Violet.inkSoft)
                         .lineLimit(1...4)
                         .frame(maxWidth: .infinity, minHeight: 20, alignment: .leading)
                         .contentTransition(.opacity)
                         .animation(Violet.spring, value: voiceLine)
+                        .contentShape(Rectangle())
+                        .onTapGesture { voice.interrupt() }
                 }
                 TextField("", text: $draft,
                           prompt: Text(dictation.listening ? "Listening" : (state.canCompose ? "Ask \(state.agentName)" : "")).italic(dictation.listening),
@@ -145,7 +148,7 @@ struct Composer: View {
         }
     }
 
-    /// voice chat's row: mute on the left, what the agent is doing, and end on the right
+    /// voice chat's row: mute on the left and end on the right (what is happening is the line above)
     private var voiceKeys: some View {
         HStack(spacing: 8) {
             Button { voice.toggleMute() } label: {
@@ -154,9 +157,6 @@ struct Composer: View {
             // muted reads at a glance: the key turns red (as ChatGPT marks it)
             .buttonStyle(MuteKey(muted: voice.muted))
             .help(voice.muted ? "Unmute" : "Mute")
-            Text(voiceState).font(Violet.text(13)).foregroundStyle(Violet.inkSoft)
-                .contentTransition(.opacity)
-                .animation(Violet.spring, value: voiceState)
             Spacer()
             Button { voice.end() } label: {
                 HStack(spacing: 6) { Image(systemName: "xmark").font(.system(size: 10, weight: .bold)); Text("End") }
@@ -166,23 +166,14 @@ struct Composer: View {
         }
     }
 
-    private var voiceState: String {
-        if voice.muted { return "Muted" }
-        switch voice.phase {
-        case .listening: return "Listening"
-        case .thinking: return "Thinking"
-        case .speaking: return "Speaking"
-        case .off: return ""
-        }
-    }
-
     private var voiceLine: String {
         let said = voice.ears.text
-        if !said.isEmpty { return said }
+        if !said.isEmpty && state.items.isEmpty { return said }
         switch voice.phase {
-        case .listening: return voice.muted ? "Muted" : "Talk to \(state.agentName)"
-        case .thinking: return "…"
-        default: return ""
+        case .listening: return voice.muted ? "Muted · unmute to talk" : (said.isEmpty ? "Talk to \(state.agentName)" : "Pause when you’re done")
+        case .thinking: return "\(state.agentName) is thinking"
+        case .speaking: return "Click to interrupt"
+        case .off: return ""
         }
     }
 
