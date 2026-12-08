@@ -1232,8 +1232,8 @@ private struct ChapterRail: View {
     @State private var inMargin = false
     @State private var closing: DispatchWorkItem?
 
-    /// Open while the pointer is on the rail, the list or a generous margin around them; closed only after it has
-    /// been away a moment, so crossing the gap or overshooting an edge never shuts it.
+    /// Open while the pointer is on the rail, the list or a small margin round them; closed a fifth of a second after
+    /// it leaves (coming back cancels that), so an overshoot is forgiven but leaving on purpose closes it at once.
     private func follow() {
         if inRail || inMargin {
             closing?.cancel()
@@ -1246,7 +1246,7 @@ private struct ChapterRail: View {
                 closing = nil
             }
             closing = close
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: close)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: close)
         }
     }
 
@@ -1286,13 +1286,16 @@ private struct ChapterRail: View {
                 .padding(.vertical, 8).padding(.horizontal, 4)
                 .contentShape(Rectangle())
             }
+            // the gap between the lines and the list belongs to them, so crossing it never counts as leaving
+            .contentShape(Rectangle())
             .onHover { inside in inRail = inside; follow() }
-            // while open, a margin of 32 around the list and the lines still counts as on them
+            // While open, a small margin forgives an overshoot (hover intent, not a trap): 10 above, below and on the
+            // list's side, 18 towards the window's edge, where the pointer tends to run past the lines.
             .background {
                 if open {
                     Color.clear
                         .contentShape(Rectangle())
-                        .padding(-32)
+                        .padding(EdgeInsets(top: -10, leading: -10, bottom: -10, trailing: -18))
                         .onHover { inside in inMargin = inside; follow() }
                 }
             }
