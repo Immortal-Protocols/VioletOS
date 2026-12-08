@@ -469,7 +469,7 @@ impl Home {
             .iter()
             .enumerate()
             .filter_map(|(i, app)| {
-                let name = crate::ui::display_label(app).to_lowercase();
+                let name = crate::edit::renamed(&app.name).unwrap_or_else(|| crate::ui::display_label(app).to_string()).to_lowercase();
                 name.find(&query).map(|pos| (pos, i))
             })
             .collect();
@@ -772,8 +772,10 @@ impl Home {
         let name = picture(&app.name);
         // the box, the name, the lamp and the picture are the tile's own (tile.rs, which the
         // Arcade draws its tiles with too)
+        // (a name its owner gave it, from the hold menu's Rename)
+        let renamed = crate::edit::renamed(&app.name);
         let face = crate::tile::Face {
-            label: crate::ui::display_label(app),
+            label: renamed.as_deref().unwrap_or_else(|| crate::ui::display_label(app)),
             picture: name,
             frame: fp::film_frame(name, self.motion_ms - 60.0 * i as f64, running),
             live: self.live.get(&app.name),
@@ -810,6 +812,10 @@ impl Home {
     pub fn draw_key(&self, canvas: &mut Canvas, r: Rect, cell: Cell, visible: Rect, key_scale: f32) {
         let ground = &fp::look().ground;
         canvas.set_clip(visible);
+        if fp::studio::on() {
+            draw_studio_key(canvas, key_rect(r, cell), cell, key_scale, false);
+            return;
+        }
         {
             let key = key_rect(r, cell);
             let (kx, ky) = (key.x0 as f32 / fp::SCALE, key.y0 as f32 / fp::SCALE);
@@ -1096,10 +1102,51 @@ pub fn field_fill() -> violet::Color {
 
 /// The key in a tile's corner that changes its size, for a tile whose box is `r`.
 pub fn key_rect(r: Rect, cell: Cell) -> Rect {
+    if fp::studio::on() {
+        // (9 Dec, Studio: `interactions.editKey`) a white key 56 × 36, 14 in from the tile's top
+        // right corner; on a one-row tile in its middle, 14 from the right
+        let (w, h) = (fp::px(EDIT_KEY.0), fp::px(EDIT_KEY.1));
+        let inset = fp::px(EDIT_KEY_INSET);
+        let top = if cell.height == 1 { r.y0 + (r.height() - h) / 2 } else { r.y0 + inset };
+        return Rect::new(r.x1 - inset - w, top, r.x1 - inset, top + h);
+    }
     let side = fp::px(space::S24);
     let inset = fp::px(if cell.height == 1 { space::S12 } else { space::S8 });
     let top = if cell.height == 1 { r.y0 + (r.height() - side) / 2 } else { r.y0 + inset };
     Rect::new(r.x1 - fp::px(space::S32 - space::S2) - inset, top, r.x1 - inset, top + side)
+}
+
+/// Studio's size key (os/looks.css `.os-sz`, `interactions.editKey`): its size, how far in from
+/// the tile's corner, its squares, their pitch, and how far beyond it a touch still takes it.
+pub const EDIT_KEY: (f32, f32) = (56.0, 36.0);
+pub const EDIT_KEY_INSET: f32 = 14.0;
+const EDIT_KEY_CELL: f32 = 5.0;
+const EDIT_KEY_PITCH: f32 = 8.0;
+pub const EDIT_KEY_REACH: f32 = 12.0;
+const EDIT_KEY_PRESSED: violet::Color = 0xFFE8E8E8;
+/// The squares a tile does not take: black at 22 % on the white key.
+const EDIT_KEY_DIM: violet::Color = 0xFFC7C7C7;
+
+/// Where a touch takes the size key of a tile whose key is `key` (Studio: 12 beyond it).
+pub fn key_reach(key: Rect) -> Rect {
+    key.inset(-if fp::studio::on() { fp::px(EDIT_KEY_REACH) } else { 8 * 2 })
+}
+
+/// Studio's size key in `key` (device px), `scale` times its size about its middle: a white key
+/// (pressed #E8E8E8), radius 18, and in it the grid of four by two 5 pt squares 3 apart, the
+/// ones the tile takes black.
+pub fn draw_studio_key(canvas: &mut Canvas, key: Rect, cell: Cell, scale: f32, pressed: bool) {
+    let (cx, cy) = ((key.x0 + key.x1) as f32 / (2.0 * fp::SCALE), (key.y0 + key.y1) as f32 / (2.0 * fp::SCALE));
+    let (w, h) = (EDIT_KEY.0 * scale, EDIT_KEY.1 * scale);
+    canvas.round_rect(fp::bounds(cx - w / 2.0, cy - h / 2.0, w, h), h / 2.0 * fp::SCALE, if pressed { EDIT_KEY_PRESSED } else { 0xFFFFFFFF });
+    let (gw, gh) = (3.0 * EDIT_KEY_PITCH + EDIT_KEY_CELL, EDIT_KEY_PITCH + EDIT_KEY_CELL);
+    for row in 0..2 {
+        for col in 0..4 {
+            let lit = row < cell.height && col < cell.width;
+            let (sx, sy) = (cx + (col as f32 * EDIT_KEY_PITCH - gw / 2.0) * scale, cy + (row as f32 * EDIT_KEY_PITCH - gh / 2.0) * scale);
+            canvas.round_rect(fp::bounds(sx, sy, EDIT_KEY_CELL * scale, EDIT_KEY_CELL * scale), 1.5 * fp::SCALE * scale, if lit { 0xFF000000 } else { EDIT_KEY_DIM });
+        }
+    }
 }
 
 struct FootFrame {

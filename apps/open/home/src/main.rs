@@ -8,9 +8,11 @@ mod edit;
 mod foot;
 mod games;
 mod glide;
+mod hold;
 mod land;
 mod press;
 mod pull;
+mod rename;
 mod sheet;
 mod still;
 mod tile;
@@ -709,6 +711,17 @@ fn main() {
     let mut settling: Vec<carry::Carry> = Vec::new();
     // Home as it stood when the power sheet came, sharp: the sheet's frames are laid over it
     let mut sheet_under: Option<Canvas> = None;
+    // (9 Dec, Studio) a long hold on a tile: the black menu by it (hold.rs); its Rename's sheet
+    // (rename.rs); a size chosen in it, or a tile taken off Home: the tiles glide to their new
+    // places (glide.rs, without edit mode's tremble); the menu's Edit Home: edit mode begins
+    let mut hold: Option<hold::Menu> = None;
+    let mut renaming: Option<rename::Rename> = None;
+    let mut resized: Option<glide::Glide> = None;
+    let mut edit_now = false;
+    // a touch on the keyboard of the Rename sheet, until it lifts
+    let mut rename_keys = false;
+    // Home changed while the menu or the sheet stood over it: drawn whole once they are gone
+    let mut owe_draw = false;
     let mut sheet_drawn = Instant::now();
     // Home under the key at the foot while the key goes down after edit mode, without it
     let mut foot_under: Option<Canvas> = None;
@@ -730,7 +743,8 @@ fn main() {
         } else if let Some(t) = told.filter(|_| focused && landing.is_none()) {
             // a landing told ahead: woken to make it ready
             t.due().saturating_duration_since(Instant::now())
-        } else if focused && (landing.is_some() || press.as_ref().is_some_and(|p| p.moving()) || s.sheet.as_ref().is_some_and(|sh| sh.moving() || sh.animating(Instant::now()))) {
+        } else if focused && (landing.is_some() || press.as_ref().is_some_and(|p| p.moving()) || s.sheet.as_ref().is_some_and(|sh| sh.moving() || sh.animating(Instant::now()))
+            || hold.as_ref().is_some_and(|m| m.animating(Instant::now())) || renaming.as_ref().is_some_and(|r| r.moving()) || resized.is_some()) {
             // the tile an application landed in, a tile pressed: a frame for every frame of the
             // panel
             violet::frame::due()
@@ -747,7 +761,7 @@ fn main() {
             let now = Instant::now();
             // (the pictures are looked at only on Home itself: not under search, edit mode or
             // the power sheet, where a film or a sound woke Home for nothing)
-            let pictures = !home.searching && !home.editing && s.sheet.is_none();
+            let pictures = !home.searching && !home.editing && s.sheet.is_none() && hold.is_none() && renaming.is_none();
             let film = pictures.then(|| home.next_film(&s, boot_at.elapsed().as_secs_f64() * 1000.0)).flatten().map(|ms| Duration::from_secs_f64(ms.max(0.0) / 1000.0 + 0.0005));
             let sounding = pictures && s.apps.iter().any(|a| tells(&a.name) && s.running.contains(&a.path()));
             let sound = sounding.then(|| (last_sound + SOUND_PERIOD).saturating_duration_since(now));
@@ -759,6 +773,7 @@ fn main() {
             Duration::from_secs(1)
         };
         let timeout = home.keyboard.next_tick().filter(|_| home.searching).map_or(timeout, |at| timeout.min(at.saturating_duration_since(Instant::now())));
+        let timeout = renaming.as_ref().and_then(|r| r.keyboard.next_tick()).map_or(timeout, |at| timeout.min(at.saturating_duration_since(Instant::now())));
         // Paint the latest finger position. Keep the release, next press or
         // lifecycle event in order, even when several moves arrive during a draw.
         let mut event = deferred_event.take().map_or_else(|| events.recv_timeout(timeout), Ok);
@@ -800,6 +815,11 @@ fn main() {
                 println!("home: shown");
                 s.pressed = None;
                 drag = None;
+                hold = None;
+                renaming = None;
+                resized = None;
+                rename_keys = false;
+                owe_draw = false;
                 s.launch_error = None;
                 last_status = Instant::now() - Duration::from_secs(2);
                 home.searching = false;
@@ -877,6 +897,10 @@ fn main() {
                 drag = None;
                 s.sheet = None;
                 sheet_under = None;
+                hold = None;
+                renaming = None;
+                resized = None;
+                rename_keys = false;
                 landing = None;
                 press = None;
                 // something came in front: the runtime is told where every tile stands now, so
@@ -920,6 +944,33 @@ fn main() {
             }
             Ok(e) if e.kind == KEY_DOWN && e.code == KEY_POWER => {
                 println!("home: power sheet");
+                // (the hold menu or the Rename sheet goes at once: Home as it stood under it)
+                if hold.is_some() || renaming.is_some() || resized.is_some() {
+                    let held = hold.take().map(|m| (m.base, m.tile_shown.then_some(m.tile)));
+                    let under = renaming.take().map(|r| r.under);
+                    if let Some(g) = resized.take() {
+                        if let Some(st) = g.finish(&mut stage, &home, &s, Rect::new(0, violet::faceplate::px(bento::FIELD_Y), violet::W as i32, violet::H as i32)) {
+                            stage.keep_screen(st.canvas);
+                        }
+                        owe_draw = true;
+                    }
+                    match (held, under) {
+                        _ if owe_draw => {
+                            owe_draw = false;
+                            s.pressed = None;
+                            draw(&mut c, &mut s, &home, &glance, &mut screen);
+                        }
+                        (Some((base, tile)), _) => {
+                            c.copy_rows(&base, 0, c.h as i32);
+                            if let Some(r) = tile {
+                                home.draw(&mut c, &fonts, &s, r);
+                            }
+                        }
+                        (None, Some(under)) => c.copy_rows(&under, 0, c.h as i32),
+                        _ => {}
+                    }
+                    rename_keys = false;
+                }
                 drag = None;
                 pull = None;
                 let now = Instant::now();
@@ -958,6 +1009,192 @@ fn main() {
                     }
                 }
             }
+            // the hold menu: a size or a row pressed and chosen as the finger lifts on it; a touch
+            // beside it closes it; the finger that held lifting lets the tile out of its press
+            Ok(e) if hold.is_some() && s.sheet.is_none() && matches!(e.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP) => {
+                let now = Instant::now();
+                let tiles = Rect::new(0, violet::faceplate::px(bento::FIELD_Y), violet::W as i32, violet::H as i32);
+                let Some(m) = hold.as_mut() else { continue };
+                let was = m.pressed;
+                let mut chose = None;
+                match e.kind {
+                    TOUCH_DOWN if !m.closing() => {
+                        m.down = false;
+                        m.pressed = m.hit(e.x, e.y);
+                        if m.pressed.is_none() && !m.contains(e.x, e.y) {
+                            m.close(now);
+                            violet::haptic("tick");
+                        }
+                    }
+                    TOUCH_MOVE => {
+                        if m.pressed.is_some() && m.hit(e.x, e.y) != m.pressed {
+                            m.pressed = None;
+                        }
+                    }
+                    TOUCH_UP => {
+                        if m.down {
+                            m.release();
+                        } else {
+                            chose = m.pressed.take().filter(|h| m.hit(e.x, e.y) == Some(*h));
+                        }
+                    }
+                    _ => {}
+                }
+                if m.pressed != was && !m.closing() {
+                    m.paint(&home.fonts);
+                    if !m.animating(now) {
+                        let r = m.at;
+                        m.compose(&mut c, r, now);
+                        show(&mut c, &mut screen, r, &home, &s);
+                    }
+                }
+                let Some(hit) = chose else { continue };
+                violet::haptic("tick");
+                let name = m.name.clone();
+                match hit {
+                    // another size: the tile keeps its place, the others are pushed down or let
+                    // up, and all of them glide there under the menu, which closes a moment after
+                    hold::Hit::Size(size) if size != m.size => {
+                        m.size = size;
+                        m.paint(&home.fonts);
+                        let from = home.rects(&s.apps);
+                        let top = m.tile.y0;
+                        home.resize_in_place(&s.apps, &name, size);
+                        if let Err(err) = home.layout.save() { println!("home: layout save: {err}") }
+                        s.apps = home.layout.visible(&installed, visit);
+                        home.arrange(&s.apps);
+                        if let Some(r) = s.apps.iter().position(|a| a.name == name).and_then(|j| home.tile_rect(j)) {
+                            if r.y0 != top {
+                                home.scroll = bento::snap_within(home.scroll + (r.y0 - top) as f32 / violet::faceplate::SCALE, home.max_scroll());
+                                grid.set(home.scroll);
+                            }
+                        }
+                        m.tile_shown = false;
+                        let mut still = stage.screen();
+                        still.copy_rows(&m.base, tiles.y0, tiles.y1);
+                        let rects = from.clone();
+                        resized = Some(glide::Glide::start(&home, &s, &fonts, &mut stage, tiles, from, None, Some(glide::Still { canvas: still, rects }), None, now));
+                        m.close_after(now, 0.26);
+                    }
+                    hold::Hit::Size(_) => m.close(now),
+                    hold::Hit::Rename | hold::Hit::Edit | hold::Hit::Remove => {
+                        // the menu goes at once: Home as it stood, the tile at rest
+                        let Some(m) = hold.take() else { continue };
+                        c.copy_rows(&m.base, 0, c.h as i32);
+                        let at = s.apps.iter().position(|a| a.name == name);
+                        if owe_draw {
+                            owe_draw = false;
+                            draw(&mut c, &mut s, &home, &glance, &mut screen);
+                        } else {
+                            home.draw(&mut c, &fonts, &s, m.tile);
+                        }
+                        match hit {
+                            hold::Hit::Rename => {
+                                let title = at.map(|i| ui::display_label(&s.apps[i]).to_string()).unwrap_or_default();
+                                let shown = edit::renamed(&name).unwrap_or_else(|| title.clone());
+                                let mut under = stage.screen();
+                                under.copy_rows(&c, 0, c.h as i32);
+                                let r = rename::Rename::open(&name, &title, &shown, under, now);
+                                renaming = Some(r);
+                            }
+                            hold::Hit::Edit => edit_now = true,
+                            _ => {
+                                let from = home.rects(&s.apps);
+                                home.layout.take_off(&name);
+                                if let Err(err) = home.layout.save() { println!("home: layout save: {err}") }
+                                s.apps = home.layout.visible(&installed, visit);
+                                home.arrange(&s.apps);
+                                if s.apps.iter().any(|a| a.name == name) {
+                                    show(&mut c, &mut screen, m.tile, &home, &s);
+                                } else {
+                                    let mut still = stage.screen();
+                                    still.copy_rows(&c, tiles.y0, tiles.y1);
+                                    let rects = from.clone();
+                                    resized = Some(glide::Glide::start(&home, &s, &fonts, &mut stage, tiles, from, None, Some(glide::Still { canvas: still, rects }), None, now));
+                                }
+                            }
+                        }
+                        let all = c.bounds();
+                        show(&mut c, &mut screen, all, &home, &s);
+                    }
+                }
+            }
+            // the Rename sheet: its keyboard, Save and Cancel (nothing while it rises or falls)
+            Ok(e) if renaming.is_some() && s.sheet.is_none() && (matches!(e.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP) || violet::keyboard::from_event(&e).is_some()) => {
+                let now = Instant::now();
+                let Some(r) = renaming.as_mut() else { continue };
+                if r.moving() || r.closing {
+                    rename_keys = false;
+                    continue;
+                }
+                let mut keys = Vec::new();
+                let mut area = Rect::new(0, 0, 0, 0);
+                let mut done = rename::Done::Nothing;
+                match e.kind {
+                    TOUCH_DOWN if r.on_keys(e.y) => {
+                        rename_keys = true;
+                        keys = r.keyboard.touch(TOUCH_DOWN, e.x, e.y, &r.text.clone());
+                        area = rename::Rename::keyboard_area();
+                    }
+                    TOUCH_DOWN => {
+                        r.pressed = r.hit(e.x, e.y);
+                        area = rename::Rename::keys_area();
+                    }
+                    TOUCH_MOVE | TOUCH_UP if rename_keys => {
+                        keys = r.keyboard.touch(e.kind, e.x, e.y, &r.text.clone());
+                        area = rename::Rename::keyboard_area();
+                        rename_keys = e.kind != TOUCH_UP;
+                    }
+                    TOUCH_MOVE => {
+                        if r.pressed.is_some() && r.hit(e.x, e.y) != r.pressed {
+                            r.pressed = None;
+                            area = rename::Rename::keys_area();
+                        }
+                    }
+                    TOUCH_UP => {
+                        if let Some(h) = r.pressed.take().filter(|h| r.hit(e.x, e.y) == Some(*h)) {
+                            violet::haptic("tick");
+                            done = if h == rename::Hit::Save { rename::Done::Saved } else { rename::Done::Cancelled };
+                        }
+                        area = rename::Rename::keys_area();
+                    }
+                    _ => {
+                        if let Some(k) = violet::keyboard::from_event(&e) {
+                            keys.push(k);
+                        }
+                    }
+                }
+                if !keys.is_empty() {
+                    let (changed, d) = r.typed(keys);
+                    if changed {
+                        area = area.union(rename::Rename::field_area());
+                    }
+                    if d != rename::Done::Nothing {
+                        done = d;
+                    }
+                }
+                match done {
+                    rename::Done::Nothing => {
+                        if !area.is_empty() {
+                            r.draw(&mut c, &home.fonts, &fonts, area);
+                            show(&mut c, &mut screen, area, &home, &s);
+                        }
+                    }
+                    rename::Done::Saved | rename::Done::Cancelled => {
+                        if done == rename::Done::Saved {
+                            home.layout.rename(&r.id, &r.text, &r.title);
+                            if let Err(err) = home.layout.save() { println!("home: layout save: {err}") }
+                            violet::haptic("commit");
+                            // (Home under it with the new name on its tile)
+                            if let Some(t) = s.apps.iter().position(|a| a.name == r.id).and_then(|i| home.tile_rect(i)) {
+                                home.draw(&mut r.under, &fonts, &s, t);
+                            }
+                        }
+                        r.close(now);
+                        rename_keys = false;
+                    }
+                }
+            }
             Ok(e) if e.kind == TOUCH_DOWN && s.sheet.is_some() => {
                 // (on its way up or down a touch on the sheet does nothing)
                 let now = Instant::now();
@@ -966,7 +1203,7 @@ fn main() {
                     if let Some(sh) = s.sheet.as_mut() {
                         match hit {
                             // a touch beside the row: it goes down
-                            None if !sheet::CARD.contains(e.x, e.y) => {
+                            None if !sheet::card().contains(e.x, e.y) => {
                                 sh.close(now);
                                 sheet_drawn = now - DISPLAY_PERIOD;
                             }
@@ -980,13 +1217,13 @@ fn main() {
                     }
                     // a key pressed: the row alone, over Home as it was
                     if let (Some(sh), Some(under)) = (s.sheet.as_ref().filter(|sh| !sh.closing), sheet_under.as_ref()) {
-                        sheet::frame(&mut c, under, &home.fonts, sh, sheet::CARD, now);
-                        show(&mut c, &mut screen, sheet::CARD, &home, &s);
+                        sheet::frame(&mut c, under, &home.fonts, sh, sheet::card(), now);
+                        show(&mut c, &mut screen, sheet::card(), &home, &s);
                     }
                 }
             }
             // a finger holding the red key slides off it: it has let go (`tick`, the bar goes back)
-            Ok(e) if e.kind == TOUCH_MOVE && s.sheet.as_ref().is_some_and(|sh| sh.held_at.is_some()) && !sheet::KEY.contains(e.x, e.y) => {
+            Ok(e) if e.kind == TOUCH_MOVE && s.sheet.as_ref().is_some_and(|sh| sh.held_at.is_some()) && !sheet::key().contains(e.x, e.y) => {
                 if s.sheet.as_mut().is_some_and(|sh| sh.let_go(Instant::now())) {
                     violet::haptic("tick");
                 }
@@ -1009,8 +1246,8 @@ fn main() {
                 }
                 // (a key let go: the row alone again, its key in its own tone)
                 if let (Some(sh), Some(under)) = (s.sheet.as_ref().filter(|sh| !sh.moving() && !sh.going), sheet_under.as_ref()) {
-                    sheet::frame(&mut c, under, &home.fonts, sh, sheet::CARD, now);
-                    show(&mut c, &mut screen, sheet::CARD, &home, &s);
+                    sheet::frame(&mut c, under, &home.fonts, sh, sheet::card(), now);
+                    show(&mut c, &mut screen, sheet::card(), &home, &s);
                 }
             }
             // Searching, a swipe up from the bottom edge closes the search and goes back to the
@@ -1423,7 +1660,7 @@ fn main() {
                     if bento::Home::done().contains(e.x,e.y)||d.tile.is_none(){home.editing=false;violet::haptic("tick");}
                     else if !home.index && d.began.elapsed()<Duration::from_millis(violet::faceplate::tokens::gesture::LONG_PRESS as u64){
                         let i=d.tile.unwrap();
-                        if home.size_key(i).is_some_and(|r|r.inset(-16).contains(e.x,e.y)&&r.inset(-16).contains(d.start_x,d.start_y)){
+                        if home.size_key(i).map(bento::key_reach).is_some_and(|r|r.contains(e.x,e.y)&&r.contains(d.start_x,d.start_y)){
                             // another size (Round 24): the tile keeps its place, the others are
                             // pushed down or let up, and all of them glide there (glide.rs)
                             let now=Instant::now();
@@ -1774,7 +2011,9 @@ fn main() {
                     online = false;
                 }
             }
-            if focused {
+            if focused && (hold.is_some() || renaming.is_some() || resized.is_some()) {
+                owe_draw = true;
+            } else if focused {
                 draw(&mut c, &mut s, &home, &glance, &mut screen);
             }
         }
@@ -1782,7 +2021,27 @@ fn main() {
             continue;
         }
         // Poll handset services on the worker, away from finger tracking.
-        if !home.editing && !home.searching && drag.as_ref().is_some_and(|d| !d.moved && d.tile.is_some() && d.began.elapsed()>=Duration::from_millis(violet::faceplate::tokens::gesture::LONG_PRESS as u64)){
+        let long = !home.editing && !home.searching && hold.is_none() && renaming.is_none() && drag.as_ref().is_some_and(|d| !d.moved && d.tile.is_some() && d.began.elapsed()>=Duration::from_millis(violet::faceplate::tokens::gesture::LONG_PRESS as u64));
+        // (9 Dec) in Studio a long hold on a tile opens the black menu by it (hold.rs); its Edit
+        // Home is edit mode
+        if long && violet::faceplate::studio::on() && !home.index && s.sheet.is_none() {
+            let i = drag.as_ref().and_then(|d| d.tile).filter(|&i| i < s.apps.len());
+            if let Some(i) = i {
+                println!("home: hold menu");
+                violet::haptic("commit");
+                let now = Instant::now();
+                let at = press.take().filter(|p| p.name == s.apps[i].name).map(|p| p.size());
+                for r in landing.take().map(|l| l.rect) {
+                    home.draw(&mut c, &fonts, &s, r);
+                }
+                unblur(&mut c);
+                s.pressed = None;
+                hold = hold::Menu::open(&home, &s, &c, i, at.unwrap_or((1.0, 0.0)), now);
+                // (the finger that held is the menu's from here on)
+                drag = None;
+            }
+        } else if long || (edit_now && !home.editing && s.sheet.is_none()) {
+            edit_now = false;
             println!("home: editing");violet::haptic("commit");
             // what was pressed (or taking its landing) is drawn at rest, then edit mode's marks
             // are laid over Home as it stands on the screen: that is its still picture (Home
@@ -2072,6 +2331,90 @@ fn main() {
                 draw(&mut c, &mut s, &home, &glance, &mut screen);
             }
         }
+        // (9 Dec) the tiles gliding to their places after a size chosen in the hold menu, or a
+        // tile taken off Home: into Home as it stands under the menu, or onto the glass
+        let tiles_area = Rect::new(0, violet::faceplate::px(bento::FIELD_Y), violet::W as i32, violet::H as i32);
+        if resized.is_some() && s.sheet.is_none() && sheet_drawn.elapsed() >= DISPLAY_PERIOD - Duration::from_millis(4) {
+            sheet_drawn = Instant::now();
+            let now = Instant::now();
+            let ended = match (resized.as_mut(), hold.as_mut()) {
+                (Some(g), Some(m)) => g.frame(&mut m.base, &mut stage, &home, &s, tiles_area, &[], home.motion_ms, now),
+                (Some(g), None) => g.frame(&mut c, &mut stage, &home, &s, tiles_area, &[], home.motion_ms, now),
+                _ => None,
+            };
+            if let Some(m) = hold.as_mut() {
+                m.compose(&mut c, tiles_area, now);
+            }
+            if let Some(st) = ended {
+                stage.keep_screen(st.canvas);
+                resized = None;
+                // (at rest: Home as it draws itself, its pictures' films and all)
+                match hold.as_mut() {
+                    Some(m) => {
+                        home.draw(&mut m.base, &fonts, &s, tiles_area);
+                    }
+                    None if renaming.is_none() => {
+                        owe_draw = false;
+                        draw(&mut c, &mut s, &home, &glance, &mut screen);
+                    }
+                    None => owe_draw = true,
+                }
+            }
+            show(&mut c, &mut screen, tiles_area, &home, &s);
+        }
+        // the hold menu growing, fading, closing
+        if let Some(m) = hold.as_mut().filter(|m| m.animating(Instant::now()) && m.drawn.elapsed() >= DISPLAY_PERIOD - Duration::from_millis(4)) {
+            let now = Instant::now();
+            if m.gone(now) {
+                let m = hold.take().unwrap();
+                c.copy_rows(&m.base, 0, c.h as i32);
+                if owe_draw && resized.is_none() {
+                    owe_draw = false;
+                    draw(&mut c, &mut s, &home, &glance, &mut screen);
+                } else {
+                    if m.tile_shown {
+                        home.draw(&mut c, &fonts, &s, m.tile);
+                    }
+                    let all = c.bounds();
+                    show(&mut c, &mut screen, all, &home, &s);
+                }
+            } else {
+                let r = m.frame(&mut c, now);
+                show(&mut c, &mut screen, r, &home, &s);
+            }
+        }
+        // the Rename sheet rising or falling, with its keyboard
+        if let Some(r) = renaming.as_mut().filter(|r| r.moving() && r.drawn.elapsed() >= DISPLAY_PERIOD - Duration::from_millis(4)) {
+            let now = Instant::now();
+            r.drawn = now;
+            r.y.advance(now);
+            r.keyboard.advance(now);
+            let all = c.bounds();
+            if r.gone() {
+                let r = renaming.take().unwrap();
+                c.copy_rows(&r.under, 0, c.h as i32);
+                stage.keep_screen(r.under);
+                if owe_draw && resized.is_none() {
+                    owe_draw = false;
+                    draw(&mut c, &mut s, &home, &glance, &mut screen);
+                } else {
+                    show(&mut c, &mut screen, all, &home, &s);
+                }
+            } else {
+                r.draw(&mut c, &home.fonts, &fonts, all);
+                show(&mut c, &mut screen, all, &home, &s);
+            }
+        }
+        // its keyboard's own time: delete repeats while held, the letter above the finger goes
+        if let Some(r) = renaming.as_mut().filter(|r| !r.moving()) {
+            let (keys, redraw) = r.keyboard.tick();
+            if redraw || !keys.is_empty() {
+                let (changed, _) = r.typed(keys);
+                let area = if changed { rename::Rename::keyboard_area().union(rename::Rename::field_area()) } else { rename::Rename::keyboard_area() };
+                r.draw(&mut c, &home.fonts, &fonts, area);
+                show(&mut c, &mut screen, area, &home, &s);
+            }
+        }
         // a tile pressed, going down or coming back up on the press spring
         if let Some(p) = press.as_mut() {
             let now = Instant::now();
@@ -2139,7 +2482,7 @@ fn main() {
             }
         }
         // Home whole again a moment after a pull (see above), when nothing moves
-        if redraw_after.is_some_and(|at| Instant::now() >= at) && pull.is_none() && landing.is_none() {
+        if redraw_after.is_some_and(|at| Instant::now() >= at) && pull.is_none() && landing.is_none() && hold.is_none() && renaming.is_none() && resized.is_none() {
             redraw_after = None;
             draw(&mut c, &mut s, &home, &glance, &mut screen);
         }
@@ -2160,7 +2503,7 @@ fn main() {
         } else {
             ahead_done = true;
         }
-        if !home.searching && !home.editing && s.sheet.is_none() {
+        if !home.searching && !home.editing && s.sheet.is_none() && hold.is_none() && renaming.is_none() && resized.is_none() {
             let pictures_began = Instant::now();
             let before = home.motion_ms;
             home.motion_ms = boot_at.elapsed().as_secs_f64() * 1000.0;
@@ -2267,7 +2610,10 @@ fn main() {
                 // level changed at every poll, eight times a second, and Home was drawn whole
                 // each time, 70 to 85 ms on the phone)
                 shown_tick = tick;
-                if home.editing && s.sheet.is_none() {
+                if hold.is_some() || renaming.is_some() || resized.is_some() {
+                    // (under the hold menu or the Rename sheet: once they are gone)
+                    owe_draw = true;
+                } else if home.editing && s.sheet.is_none() {
                     // edit mode's frames draw the tiles: Home's rows above them are drawn here,
                     // and its still picture anew only if the tiles show something else now (Home
                     // drawn whole, every minute as the clock turned, was 50 ms on the phone)

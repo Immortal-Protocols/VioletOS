@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     fs, io,
+    sync::Mutex,
 };
 
 const FILE: &str = "/data/home.layout";
@@ -28,6 +29,17 @@ pub struct Layout {
     /// in the shared settings (games.rs), not in this file. Read when Home is shown.
     #[serde(skip)]
     pub games: Vec<String>,
+    /// (9 Dec) the names their owner gave applications on Home (the hold menu's Rename,
+    /// os/appsheets.js `renameSheet`; the design keeps them in the setting `names`), by id
+    pub names: HashMap<String, String>,
+}
+
+/// The names given, as Home last read or wrote them (the tiles print them).
+static NAMES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+/// The name its owner gave the application `id`, if one was given.
+pub fn renamed(id: &str) -> Option<String> {
+    NAMES.lock().ok()?.iter().find(|(k, _)| k == id).map(|(_, v)| v.clone())
 }
 impl Layout {
     pub fn load() -> Self {
@@ -36,7 +48,27 @@ impl Layout {
             .and_then(|s| serde_json::from_slice(&s).ok())
             .unwrap_or_default();
         layout.games = crate::games::read();
+        layout.publish_names();
         layout
+    }
+    /// The names given are what the tiles print from here on.
+    pub fn publish_names(&self) {
+        if let Ok(mut n) = NAMES.lock() {
+            *n = self.names.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        }
+    }
+    /// The application `id` is called `name` from now on (its own `title` again: forgotten).
+    pub fn rename(&mut self, id: &str, name: &str, title: &str) {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        if name == title {
+            self.names.remove(id);
+        } else {
+            self.names.insert(id.to_string(), name.chars().take(24).collect());
+        }
+        self.publish_names();
     }
     /// The application `id` leaves Home (its tile went into the bin). A game goes back to being
     /// only in the Arcade (it is taken out of `homeGames`); anything else is hidden.
