@@ -17,6 +17,10 @@
 mod catalogue;
 mod motion;
 mod studio;
+/// (8 Dec) Your own applications, as My Violet keeps them (its list and the shared settings).
+#[path = "../../myviolet/src/mine.rs"]
+#[allow(dead_code)]
+mod mine;
 
 use catalogue::{Entry, KINDS};
 use motion::KeyState;
@@ -39,7 +43,37 @@ use violet::{
 /// The catalogue as the handset has it now: what is here and what the image's manifests say.
 fn catalog() -> Vec<Entry> {
     let read = |path: &str| fs::read_to_string(path).unwrap_or_default();
-    catalogue::build(&read("/apps/.home"), &read("/apps/.manifests"))
+    let mut all = catalogue::build(&read("/apps/.home"), &read("/apps/.manifests"));
+    all.extend(yours(&mine::State::read()));
+    all
+}
+
+/// (8 Dec) Your applications as entries of the kind Mine (store.js, os/mine.js): by the name
+/// they go by now; "here" when they are on Home (their key says Open, else Add).
+fn yours(state: &mine::State) -> Vec<Entry> {
+    mine::MINE
+        .iter()
+        .enumerate()
+        .map(|(i, a)| Entry {
+            id: a.id.into(),
+            key: a.id.into(),
+            title: state.name(i).into(),
+            picture: a.icon.into(),
+            installed: state.on_home(i),
+            kind: Some(catalogue::Kind::Mine),
+            maker: Some("you".into()),
+            line: Some(a.line.into()),
+            uses: Vec::new(),
+            from: None,
+            fetched: 0,
+            made: Some((a.made, state.open(i))),
+        })
+        .collect()
+}
+
+/// One of yours opens as its page in My Violet (the Store hands the id over in /tmp).
+fn mine_page(id: &str) -> bool {
+    fs::write(mine::ASKED, id).is_ok() && fp::request_open("myviolet").is_ok()
 }
 
 /// An application's picture in a box `side` square at (x, y): the system's, or for an
@@ -836,7 +870,7 @@ impl Store {
             return Target::Build;
         }
         // the capsule's target reaches 12 beyond it: the whole end of the row
-        let word = self.results().get(i).map_or("Open", |e| studio_word(self.state(e)).0);
+        let word = self.results().get(i).map_or("Open", |e| if e.mine() { if e.installed { "Open" } else { "Add" } } else { studio_word(self.state(e)).0 });
         if x >= studio::X + studio::W - studio::PILL_END - studio::pill_reach(word) - BETWEEN { Target::RowKey(i) } else { Target::Row(i) }
     }
 
@@ -970,6 +1004,19 @@ impl Store {
             }
             Target::Row(i) | Target::RowKey(i) => {
                 let Some(entry) = self.results().get(i).map(|e| (*e).clone()) else { return };
+                if entry.mine() {
+                    // (8 Dec) yours: its key puts it on Home (Add) or opens it; the row opens its page
+                    if matches!(target, Target::RowKey(_)) && !entry.installed {
+                        if let Some(at) = mine::index(&entry.id) {
+                            mine::State::read().set_home(at, true);
+                            fp::feel::haptic("commit");
+                            self.entries = catalog();
+                        }
+                    } else if !mine_page(&entry.id) {
+                        self.message = "Couldn’t open My Violet".into();
+                    }
+                    return;
+                }
                 let state = self.state(&entry);
                 if matches!(target, Target::RowKey(_)) {
                     if entry.installed {
@@ -1608,7 +1655,8 @@ impl Store {
             };
             picture(cv, &entry.picture, 0, column + (studio::PIC_COL - studio::PIC) / 2.0, y + (h - studio::PIC) / 2.0, studio::PIC, ink);
             let state = self.state(entry);
-            let (word, dark) = studio_word(state);
+            // (yours: Add puts it on Home, Open in black when it is there)
+            let (word, dark) = if entry.mine() { if entry.installed { ("Open", true) } else { ("Add", false) } } else { studio_word(state) };
             let pill_y = y + (h - studio::PILL_H) / 2.0;
             let left = studio::pill(cv, f, x + w - studio::PILL_END, pill_y, word, dark, self.pressed == Some(Target::RowKey(i)));
             if state == KeyState::Busy {
@@ -1618,7 +1666,9 @@ impl Store {
             }
             // its name, and under it what it is: in Top its kind and how often it was fetched,
             // in a kind or a search who made it
-            let second = if ranked && entry.fetched > 0 {
+            let second = if let Some((made, open)) = entry.made {
+                Some(format!("Made {made} \u{b7} {}", if open { "open source" } else { "private" }))
+            } else if ranked && entry.fetched > 0 {
                 Some(match entry.kind {
                     Some(kind) => format!("{} · {} fetched", kind.name(), catalogue::count(entry.fetched)),
                     None => format!("{} fetched", catalogue::count(entry.fetched)),
@@ -2190,10 +2240,10 @@ mod tests {
         assert_eq!(s.hit(200.0, 284.0), Target::List, "the seam between two bars");
         assert_eq!(s.hit(200.0, 122.0), Target::Search);
         assert_eq!(s.hit(200.0, 750.0), Target::Add);
-        // the kinds: five cells across the trough
+        // the kinds: six cells across the trough (8 Dec: Mine second)
         assert_eq!(s.hit(40.0, 178.0), Target::Kind(0));
         assert_eq!(s.hit(114.0, 178.0), Target::Kind(1));
-        assert_eq!(s.hit(330.0, 178.0), Target::Kind(4));
+        assert_eq!(s.hit(330.0, 178.0), Target::Kind(5));
     }
 
     #[test]
@@ -2201,8 +2251,8 @@ mod tests {
         let mut s = store();
         assert!(s.ranked());
         assert_eq!(s.results().len(), 15);
-        s.tap(Target::Kind(1));
-        assert_eq!((s.kind, s.ranked()), (1, false));
+        s.tap(Target::Kind(2));
+        assert_eq!((s.kind, s.ranked()), (2, false));
         assert_eq!(s.results()[0].title, "Moon Lander");
         assert_eq!(s.results().len(), 7);
         assert_eq!(s.thumb.value, 0.0, "the thumb glides there");
@@ -2210,6 +2260,12 @@ mod tests {
         assert_eq!(s.results().iter().map(|e| e.title.as_str()).collect::<Vec<_>>(), ["Camera", "Calendar"]);
         s.tap(Target::Clear);
         assert_eq!(s.results().len(), 7, "the kind is kept under a search");
+        // (8 Dec) Mine: your own, and never in Top or All
+        s.entries.extend(yours(&mine::State::default_for_tests()));
+        s.tap(Target::Kind(1));
+        assert_eq!(s.results().iter().map(|e| e.title.as_str()).collect::<Vec<_>>(), ["Rounds", "Tide Table", "Plant Diary", "Dice for Two", "Night Sky"]);
+        s.tap(Target::Kind(0));
+        assert!(s.results().iter().all(|e| !e.mine()));
     }
 
     /// A key goes down on the spring `press` (not 2 px in one frame) and comes back on it:

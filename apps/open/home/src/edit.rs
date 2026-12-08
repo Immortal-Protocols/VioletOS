@@ -121,8 +121,9 @@ pub fn on_home(name: &str) -> bool {
         name,
         // (8 Dec, the owner: "the essential apps we need are missions, music, compass, recorder, and
         // then health, calculator, arcade, notes, store, settings"): Maps and Icons are off Home
+        // (9 Dec) My Violet, your applications (faceplate os/shell.js CORE)
         "missions" | "music" | "locomo" | "recorder" | "calculator" | "compass" | "notes" | "faceplate-notes" | "arcade"
-            | "health" | "store" | "violet-repos" | "settings"
+            | "health" | "store" | "violet-repos" | "settings" | "myviolet"
     )
 }
 pub fn protected(id: &str) -> bool {

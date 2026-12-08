@@ -9,12 +9,15 @@
 //! are not here at all: the page shows the design's own sign for a figure that is missing.
 //! Nothing here draws or reads a clock, so all of it can be checked.
 
-/// The kinds under the search field, pinned with it (`KINDS` in extra.js).
-pub const KINDS: [&str; 5] = ["Top", "Games", "Tools", "Media", "All"];
+/// The kinds under the search field, pinned with it (`KINDS` in extra.js; 8 Dec: Mine, your own
+/// applications made with Violet, second).
+pub const KINDS: [&str; 6] = ["Top", "Mine", "Games", "Tools", "Media", "All"];
 pub const TOP: usize = 0;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
+    /// Yours: made with Violet (My Violet's list, ../../myviolet/src/mine.rs).
+    Mine,
     Games,
     Tools,
     Media,
@@ -23,18 +26,20 @@ pub enum Kind {
 impl Kind {
     pub fn name(self) -> &'static str {
         match self {
-            Kind::Games => KINDS[1],
-            Kind::Tools => KINDS[2],
-            Kind::Media => KINDS[3],
+            Kind::Mine => KINDS[1],
+            Kind::Games => KINDS[2],
+            Kind::Tools => KINDS[3],
+            Kind::Media => KINDS[4],
         }
     }
 
     /// The kind chosen under the search field, if it is one (Top and All are not).
     pub fn chosen(index: usize) -> Option<Kind> {
         match index {
-            1 => Some(Kind::Games),
-            2 => Some(Kind::Tools),
-            3 => Some(Kind::Media),
+            1 => Some(Kind::Mine),
+            2 => Some(Kind::Games),
+            3 => Some(Kind::Tools),
+            4 => Some(Kind::Media),
             _ => None,
         }
     }
@@ -65,12 +70,19 @@ pub struct Entry {
     /// `fetched`), by which Studio's Top ranks and which its second line prints; 0 for an
     /// application the catalogue does not know.
     pub fetched: u32,
+    /// (8 Dec) One of yours: when it was made, and whether its source is open.
+    pub made: Option<(&'static str, bool)>,
 }
 
 impl Entry {
     /// A game is held by the Arcade, not by Home (round 25).
     pub fn game(&self) -> bool {
         self.kind == Some(Kind::Games)
+    }
+
+    /// One of your own (Mine).
+    pub fn mine(&self) -> bool {
+        self.kind == Some(Kind::Mine)
     }
 }
 
@@ -145,7 +157,7 @@ pub fn build(home: &str, manifests: &str) -> Vec<Entry> {
             continue;
         }
         if !here.iter().any(|e| e.id == id) {
-            here.push(Entry { id: id.into(), key: id.into(), title: title.into(), picture: id.into(), installed: true, kind: None, maker: None, line: None, uses: Vec::new(), from: None, fetched: 0 });
+            here.push(Entry { id: id.into(), key: id.into(), title: title.into(), picture: id.into(), installed: true, kind: None, maker: None, line: None, uses: Vec::new(), from: None, fetched: 0, made: None });
         }
     }
     here.sort_by_key(|e| e.title.to_lowercase());
@@ -164,6 +176,7 @@ pub fn build(home: &str, manifests: &str) -> Vec<Entry> {
             uses: Vec::new(),
             from: None,
             fetched: 0,
+            made: None,
         });
         entry.key = k.picture.into();
         entry.title = k.title.into();
@@ -211,7 +224,8 @@ pub fn shown<'a>(entries: &'a [Entry], query: &str, kind: usize) -> (Vec<&'a Ent
     }
     match Kind::chosen(kind) {
         Some(k) => (entries.iter().filter(|e| e.kind == Some(k)).collect(), false),
-        None => (entries.iter().collect(), kind == TOP),
+        // (Top and All are the Store's: your own are under Mine, and found by a search)
+        None => (entries.iter().filter(|e| !e.mine()).collect(), kind == TOP),
     }
 }
 
@@ -366,11 +380,11 @@ mod tests {
     fn kinds_filter_top_ranks_and_a_search_looks_through_everything() {
         let all = build("", "");
         let names = |q: &str, k: usize| shown(&all, q, k).0.iter().map(|e| e.title.clone()).collect::<Vec<_>>();
-        assert_eq!(names("", 1), ["Moon Lander", "Hypernova", "Orbit", "Stack", "Bastion", "Skybreak", "Violet City"]);
-        assert_eq!(names("", 3), ["Camera"]);
-        assert_eq!(names("", 2).len(), 7, "Tools: and Community, not built yet (round 29)");
-        assert_eq!(names("", TOP), names("", 4), "no counts on the handset: Top keeps the catalogue's order");
-        assert!(shown(&all, "", TOP).1 && !shown(&all, "", 4).1 && !shown(&all, "", 1).1);
+        assert_eq!(names("", 2), ["Moon Lander", "Hypernova", "Orbit", "Stack", "Bastion", "Skybreak", "Violet City"]);
+        assert_eq!(names("", 4), ["Camera"]);
+        assert_eq!(names("", 3).len(), 7, "Tools: and Community, not built yet (round 29)");
+        assert_eq!(names("", TOP), names("", 5), "no counts on the handset: Top keeps the catalogue's order");
+        assert!(shown(&all, "", TOP).1 && !shown(&all, "", 5).1 && !shown(&all, "", 2).1);
         // a search ignores the kind, and its bars carry no place
         assert_eq!(names("ca", 1), ["Camera", "Calendar"]);
         assert!(!shown(&all, "ca", TOP).1);

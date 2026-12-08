@@ -146,7 +146,7 @@ pub fn apps(listing: &str) -> Vec<App> {
     // (8 Dec) the owner's Home: Missions first, Music and Recorder, then Compass, Calculator, Notes, the
     // Arcade, Health, the Store and Settings (faceplate owner-home)
     for name in ["missions", "locomo", "music", "recorder", "compass", "calculator", "notes", "faceplate-notes", "arcade", "health",
-        "violet-repos", "store", "settings", "maps", "chess", "meld", "pixels", "community", "ladybird"] {
+        "violet-repos", "store", "settings", "myviolet", "maps", "chess", "meld", "pixels", "community", "ladybird"] {
         if let Some(pos) = found.iter().position(|a| a.name == name) {
             out.push(found.remove(pos));
         }
