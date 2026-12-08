@@ -64,7 +64,7 @@ impl Layout {
             .filter(|a| if crate::games::is_game(&a.name) { self.games.contains(&a.name) } else {
                 // only what is built for this design (3 December: "remove all the apps from the
                 // home screen we haven't built"); the rest stays installed, off Home
-                (!PHONE || on_home(&a.name)) && (!self.hidden.contains(&a.name) || protected(&a.name))
+                (!phone() || on_home(&a.name)) && (!self.hidden.contains(&a.name) || protected(&a.name))
             })
             .cloned()
             .collect();
@@ -77,14 +77,21 @@ impl Layout {
         // round 29: Community is not built (taken off, "make it the build screen ... don't like
         // it yet"); its tile stays on Home and opens its page in the Store, "not built yet · Ask
         // the agent", even where the earlier Community (round 27) is still installed
-        if PHONE && !self.hidden.contains(&format!("{SUGGEST}community")) {
-            apps.push(App { name: format!("{SUGGEST}community"), title: "Community".to_string() });
+        // (8 Dec, the owner: "just to test it, the browser, camera and messages; when you tap on that it
+        // should have the Build with Violet screen where it's just the icon") three tiles not built yet,
+        // each opening its page: its picture, Build with Violet, Take it off Home
+        if phone() {
+            for (id, title) in [("browser", "Browser"), ("camera", "Camera"), ("messages", "Messages")] {
+                if !self.hidden.contains(&format!("{SUGGEST}{id}")) {
+                    apps.push(App { name: format!("{SUGGEST}{id}"), title: title.to_string() });
+                }
+            }
         }
         // (on the phone no tile offers an application that is not built: the Store has them)
         let options: Vec<_> = CATALOG
             .iter()
             .filter(|(id, label, alias)| {
-                !PHONE
+                !phone()
                     && !self.hidden.contains(&format!("{SUGGEST}{id}"))
                     && !installed.iter().any(|a| a.name == *alias || a.name == *id || a.title.eq_ignore_ascii_case(label))
             })
@@ -99,6 +106,10 @@ impl Layout {
 
 /// The phone (and its emulator), not the Mac that draws the design's scenes.
 const PHONE: bool = cfg!(not(target_os = "macos"));
+/// The phone's Home also on the Mac, to draw the owner's scenes (FACEPLATE_PHONE=1).
+fn phone() -> bool {
+    PHONE || std::env::var_os("FACEPLATE_PHONE").is_some()
+}
 
 /// The applications other than games that Home shows on the phone: the design's own (os/shell.js
 /// CORE at 6c4c3f4: Music, Recorder, Calculator, Compass, Notes, Maps, the Arcade, Health,
@@ -108,8 +119,10 @@ const PHONE: bool = cfg!(not(target_os = "macos"));
 pub fn on_home(name: &str) -> bool {
     matches!(
         name,
-        "music" | "locomo" | "recorder" | "calculator" | "compass" | "notes" | "faceplate-notes" | "maps" | "arcade"
-            | "health" | "pixels" | "store" | "violet-repos" | "settings"
+        // (8 Dec, the owner: "the essential apps we need are missions, music, compass, recorder, and
+        // then health, calculator, arcade, notes, store, settings"): Maps and Icons are off Home
+        "missions" | "music" | "locomo" | "recorder" | "calculator" | "compass" | "notes" | "faceplate-notes" | "arcade"
+            | "health" | "store" | "violet-repos" | "settings"
     )
 }
 pub fn protected(id: &str) -> bool {

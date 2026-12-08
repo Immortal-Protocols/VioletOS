@@ -143,8 +143,10 @@ pub fn apps(listing: &str) -> Vec<App> {
     // the Store and Settings, as os/shell.js's CORE leaves it out), followed by the handset's
     // remaining applications.
     let mut out = Vec::with_capacity(found.len());
-    for name in ["locomo", "music", "recorder", "calculator", "compass", "notes", "maps", "arcade", "chess", "meld", "health", "pixels",
-        "violet-repos", "store", "settings", "community", "ladybird"] {
+    // (8 Dec) the owner's Home: Missions first, Music and Recorder, then Compass, Calculator, Notes, the
+    // Arcade, Health, the Store and Settings (faceplate owner-home)
+    for name in ["missions", "locomo", "music", "recorder", "compass", "calculator", "notes", "faceplate-notes", "arcade", "health",
+        "violet-repos", "store", "settings", "maps", "chess", "meld", "pixels", "community", "ladybird"] {
         if let Some(pos) = found.iter().position(|a| a.name == name) {
             out.push(found.remove(pos));
         }

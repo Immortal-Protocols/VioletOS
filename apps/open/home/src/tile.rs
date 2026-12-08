@@ -130,20 +130,25 @@ fn draw_tile(canvas: &mut Canvas, fonts: &Typography, r: Rect, (width, height): 
         fp::t().heading
     };
     let side = picture_side(width, height);
+    // (8 Dec) Studio sets a tile's name and picture 24 in (`--fp-pad-lg: 24px`), and its picture half
+    // way from the name's grey to the ink (faceplate os/looks.css, the owner: "slightly darker")
+    let studio = fp::look().settings.studio();
+    let pad = if studio { 24.0 } else { layout::PAD_LG };
+    let pic_ink = if studio && !face.lead { violet::canvas::mix(ink, boxes.ink_1, 0.5) } else { ink };
     // optical alignment: on a tile the picture meets the left and the bottom edge of
     // the padding box by what is lit in it; in a row the right edge and the middle
     let (pic_x, pic_y, hold) = if bar {
-        (x + w - layout::PAD_LG - side, y + ((h - side) / 2.0).round(), (fp::Hold::End, fp::Hold::Centre))
+        (x + w - pad - side, y + ((h - side) / 2.0).round(), (fp::Hold::End, fp::Hold::Centre))
     } else {
-        (x + layout::PAD_LG, y + h - layout::PAD_LG - side, (fp::Hold::Start, fp::Hold::End))
+        (x + pad, y + h - pad - side, (fp::Hold::Start, fp::Hold::End))
     };
-    let label_top = if bar { y + (h - style.line) / 2.0 } else { y + layout::PAD_LG };
-    let label_edge = if bar { fp::px(pic_x - layout::SEAM) } else { r.x1 - fp::px(layout::PAD_LG) };
+    let label_top = if bar { y + (h - style.line) / 2.0 } else { y + pad };
+    let label_edge = if bar { fp::px(pic_x - layout::SEAM) } else { r.x1 - fp::px(pad) };
     canvas.set_clip(visible.intersect(Rect::new(r.x0, r.y0, label_edge, r.y1)));
     if rigid {
-        rigid_label(canvas, fonts, style.into(), face.label, x + layout::PAD_LG, label_top, r.y0, ink);
+        rigid_label(canvas, fonts, style.into(), face.label, x + pad, label_top, r.y0, ink);
     } else {
-        fonts.label(canvas, style, face.label, x + layout::PAD_LG, label_top, ink);
+        fonts.label(canvas, style, face.label, x + pad, label_top, ink);
     }
     canvas.set_clip(visible);
     if face.running && !bar {
@@ -157,7 +162,7 @@ fn draw_tile(canvas: &mut Canvas, fonts: &Typography, r: Rect, (width, height): 
     }
     if !face.bare {
         canvas.set_clip(visible.intersect(r));
-        fp::picture(canvas, face.picture, face.frame, pic_x, pic_y, side, hold, ink, face.live);
+        fp::picture(canvas, face.picture, face.frame, pic_x, pic_y, side, hold, pic_ink, face.live);
         canvas.set_clip(visible);
     }
 }

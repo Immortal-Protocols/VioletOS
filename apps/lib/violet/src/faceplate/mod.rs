@@ -16,6 +16,10 @@ pub mod parts;
 pub mod scroll;
 pub mod soft;
 pub mod spring;
+/// (8 Dec) Studio's parts: the page, rows, keys, the places at the foot, the search field, figures.
+pub mod studio;
+/// (8 Dec) the agent's ring (os/ring.js).
+pub mod ring;
 pub mod themes;
 pub mod tokens;
 pub mod voice;
@@ -879,7 +883,9 @@ pub fn picture(canvas: &mut Canvas, name: &str, frame: usize, x: f32, y: f32, si
     let name = picture_name(name);
     let settings = &look().settings;
     // (8 Dec) in a marker set the design's own drawings, where there is one for this picture
-    if marks::on(settings.get("iconTheme")) && marks::draw(canvas, &name, frame, x * SCALE, y * SCALE, side * SCALE, color) {
+    // (Notes' picture is chosen among five; the marker sets draw one, `notes`)
+    let marked = if marks::film(&name).is_some() { name.as_str() } else { name.split('-').next().unwrap_or(&name) };
+    if marks::on(settings.get("iconTheme")) && marks::draw(canvas, marked, frame, x * SCALE, y * SCALE, side * SCALE, color) {
         return;
     }
     let pixel = settings.is("iconTheme", "pixel") && name != "build";
@@ -1001,7 +1007,7 @@ pub fn film_frame_with(name: &str, elapsed_ms: f64, running: bool, rest_ms: f64)
     // (8 Dec) a marker picture draws itself once (interactions.artIcons.drawOnce), then either plays its
     // film for as long as it is shown (the flag, the record, the voice …) or boils and rests
     if !own && marks::on(look().settings.get("iconTheme")) {
-        if let Some((fps, count, from, turns)) = marks::film(&name) {
+        if let Some((fps, count, from, turns)) = marks::film(&name).or_else(|| marks::film(name.split('-').next().unwrap_or(&name))) {
             if count < 2 || elapsed_ms < 0.0 || look().settings.is("reduce", "on") {
                 return 0;
             }
