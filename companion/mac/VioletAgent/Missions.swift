@@ -207,7 +207,7 @@ struct MissionsPage: View {
                 }
             }
             .padding(.bottom, 10)
-            VStack(spacing: Self.stacked ? 3 : 0) {
+            VStack(spacing: Self.stacked ? 1 : 0) {
                 ForEach(Array(people.prefix(everyone ? 50 : 3).enumerated()), id: \.element.id) { i, p in
                     VStack(spacing: 0) {
                         if i > 0 && !Self.stacked { Rectangle().fill(Violet.line).frame(height: 1).padding(.leading, 96) }
@@ -263,7 +263,7 @@ struct MissionsPage: View {
             }
             .padding(.top, 30).padding(.bottom, 10)
             // Studio stacks the missions as tiles a hair apart; the other looks keep one card with hairlines
-            VStack(spacing: Self.stacked ? 3 : 0) {
+            VStack(spacing: Self.stacked ? 1 : 0) {
                 ForEach(Array(shown.enumerated()), id: \.element.id) { i, m in
                     VStack(spacing: 0) {
                         if i > 0 && !Self.stacked { Rectangle().fill(Violet.line).frame(height: 1).padding(.leading, 58) }

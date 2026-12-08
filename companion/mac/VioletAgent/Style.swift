@@ -24,9 +24,9 @@ enum Violet {
     /// the Studio look on the aluminium ground (taste/studio): pure white, flat grey tiles, black keys, no lines
     private static var studio: Bool { Look.current == .studio && p == nil }
 
-    static var ground: Color { p.map { pair(rgb($0.ground.0), rgb($0.ground.1)) } ?? (studio ? pair(white(1), rgb(0x000000)) : pair(white(0.969), rgb(0x1c1c1d))) }
+    static var ground: Color { p.map { pair(rgb($0.ground.0), rgb($0.ground.1)) } ?? (studio ? pair(white(1), rgb(0x0b0b0b)) : pair(white(0.969), rgb(0x1c1c1d))) }
     /// a raised surface: the composer, cards
-    static var raised: Color { p.map { pair(rgb($0.raised.0), rgb($0.raised.1)) } ?? (studio ? pair(rgb(0xf0f0f0), rgb(0x1a1a1a)) : pair(white(1), rgb(0x2a2a2b))) }
+    static var raised: Color { p.map { pair(rgb($0.raised.0), rgb($0.raised.1)) } ?? (studio ? pair(rgb(0xf0f0f0), rgb(0x1c1c1c)) : pair(white(1), rgb(0x2a2a2b))) }
     /// pills, keys at rest and your messages: ink at a few percent over the ground
     static var fill: Color { p.map { inkPair($0, 0.06, 0.08) } ?? (studio ? pair(white(0, 0.059), white(1, 0.1)) : pair(white(0, 0.055), white(1, 0.08))) }
     /// under the pointer: clearly more than at rest
@@ -34,14 +34,14 @@ enum Violet {
     /// the one that is chosen: more again, so chosen, hovered and resting read apart
     static var fillSelected: Color { p.map { inkPair($0, 0.12, 0.15) } ?? (studio ? pair(white(0, 0.059), white(1, 0.1)) : pair(white(0, 0.11), white(1, 0.15))) }
     /// the sidebar, a step off the ground
-    static var side: Color { p.map { pair(rgb($0.side.0), rgb($0.side.1)) } ?? (studio ? pair(white(1), rgb(0x000000)) : pair(white(0.935), rgb(0x151516))) }
+    static var side: Color { p.map { pair(rgb($0.side.0), rgb($0.side.1)) } ?? (studio ? pair(white(1), rgb(0x0b0b0b)) : pair(white(0.935), rgb(0x151516))) }
     // ink: by alpha, never a grey hex (neo 72% / 44%, truffle 80% / 60%); tinted grounds take a tinted ink
-    static var ink: Color { p.map { inkPair($0, 1, 1) } ?? (studio ? pair(white(0, 0.92), white(1, 0.94)) : pair(white(0, 0.84), white(1, 0.92))) }
+    static var ink: Color { p.map { inkPair($0, 1, 1) } ?? (studio ? pair(white(0, 1), rgb(0xebebeb)) : pair(white(0, 0.84), white(1, 0.92))) }
     static var inkSoft: Color { p.map { inkPair($0, 0.66, 0.60) } ?? (studio ? pair(white(0, 0.56), white(1, 0.6)) : pair(white(0, 0.52), white(1, 0.6))) }
-    static var inkFaint: Color { p.map { inkPair($0, 0.51, 0.42) } ?? (studio ? pair(white(0, 0.42), white(1, 0.42)) : pair(white(0, 0.34), white(1, 0.38))) }
+    static var inkFaint: Color { p.map { inkPair($0, 0.51, 0.42) } ?? (studio ? pair(white(0, 0.44), white(1, 0.42)) : pair(white(0, 0.34), white(1, 0.38))) }
     static var line: Color { p.map { inkPair($0, 0.08, 0.08) } ?? (studio ? pair(white(0, 0.06), white(1, 0.1)) : pair(white(0, 0.07), white(1, 0.08))) }
     /// the one dark object: the send key (truffle rgba(0,0,0,.8)); in the dark it turns light
-    static var key: Color { p.map { pair(rgb($0.key), rgb($0.ink.1)) } ?? (studio ? pair(rgb(0x0a0a0a), rgb(0xf0f0f0)) : pair(white(0, 0.84), white(1, 0.92))) }
+    static var key: Color { p.map { pair(rgb($0.key), rgb($0.ink.1)) } ?? (studio ? pair(rgb(0x000000), rgb(0xffffff)) : pair(white(0, 0.84), white(1, 0.92))) }
     /// what stands on the key
     static var onKey: Color { p.map { pair(rgb($0.raised.0), rgb($0.ground.1)) } ?? pair(white(1), white(0.08)) }
 
@@ -71,7 +71,7 @@ enum Violet {
     static var bubble: CGFloat { Look.current == .violet ? 8 : 22 }
     static var composer: CGFloat { Look.current == .violet ? 10 : (Look.current == .studio ? 28 : 26) }
     /// a tile in a stack (Studio): rows that stand apart by a hair of white instead of hairlines
-    static var tile: CGFloat { Look.current == .violet ? 8 : 22 }
+    static var tile: CGFloat { Look.current == .violet ? 8 : (Look.current == .studio ? 18 : 22) }
     /// the shape of a small control: a capsule, or a tight rounded rectangle in the Violet look
     static var pill: AnyShape { Look.current == .violet ? AnyShape(RoundedRectangle(cornerRadius: 6, style: .continuous)) : AnyShape(Capsule(style: .continuous)) }
     /// the shape of a round key
@@ -96,7 +96,10 @@ enum Violet {
     // site, for the few large words; small caps for labels (TE)
     static func text(_ size: CGFloat = 15) -> Font { .system(size: size, weight: .regular) }
     /// the large words: Space Grotesk Light (track them only slightly: -0.01em, so nothing looks squeezed)
-    static func display(_ size: CGFloat) -> Font { .custom("SpaceGrotesk-Light", size: size) }
+    static func display(_ size: CGFloat) -> Font {
+        // Studio sets its big words in SF Pro Rounded Light (taste/studio); the other looks in Space Grotesk Light
+        Look.current == .studio ? .system(size: size, weight: .light, design: .rounded) : .custom("SpaceGrotesk-Light", size: size)
+    }
 
     /// Registers the bundled Space Grotesk (SIL Open Font License, Fonts/) for this process.
     static func registerFonts() {
