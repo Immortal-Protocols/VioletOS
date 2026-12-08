@@ -1478,6 +1478,17 @@ impl Menu {
         (top, foot)
     }
 
+    /// Where what scrolls can be seen and touched from: the window's top, or in Studio on the
+    /// first page the band's foot (os/studio.js `head`: the name and the search field are the
+    /// top of the page and scroll with it, "so the page reads top to bottom as one thing").
+    fn reach(&self, st: &Status) -> f32 {
+        if studio::on() && self.page() == Page::Root {
+            studio::BAND_FOOT
+        } else {
+            self.window(st).0
+        }
+    }
+
     fn bare_window(&self) -> (f32, f32) {
         let root = self.page() == Page::Root;
         // the head (Round 23): the title, 8, the search field, 16; on a page the title, 16
@@ -1609,9 +1620,8 @@ impl Menu {
             if !root {
                 studio::back(cv, self.back_pressed, self.travel(PressKey::Back(self.page()), self.back_pressed));
             }
-            studio::name(cv, f, &heading(self.page(), st), root);
-            if root {
-                studio::search(cv, f, &self.search, self.typing);
+            if !root {
+                studio::name(cv, f, &heading(self.page(), st), false);
             }
         } else {
             if !root {
@@ -1628,14 +1638,18 @@ impl Menu {
         let list = self.parts(st);
         let (tops, _) = self.place(&list);
         let clip = cv.clip();
-        cv.set_clip(clip.intersect(fp::bounds(x, top, FULL, bottom - top)));
+        let reach = self.reach(st);
+        cv.set_clip(clip.intersect(fp::bounds(x, reach, FULL, bottom - reach)));
         // the list stands at its offset on whole device pixels, its words moved with it
         // (diag-look: they stepped a logical pixel at a time against their boxes)
         let off = fp::snap(self.scroll());
         cv.shifted(-fp::px(off), |cv| {
+        if studio && root {
+            studio::root_head(cv, f, &self.search, self.typing, -off);
+        }
         for (n, (part, at)) in list.iter().zip(&tops).enumerate() {
             let y = top + at - off;
-            if y > bottom || y + self.height(part) < top {
+            if y > bottom || y + self.height(part) < reach {
                 if matches!(part, Part::Offer) {
                     // (out of sight its film's frame counts as drawn: it asks for no frames)
                     let mut clock = self.offer.borrow_mut();
@@ -1880,6 +1894,8 @@ impl Menu {
         self.blinking.set(blinking);
         self.blink_drawn.set(blink_lit());
         if studio {
+            // what scrolls is cut round (round 27) where it meets the window's top
+            parts::round_window(cv, x, reach, FULL, bottom - reach);
             // (round 42) what scrolls fades out over its last 40 above the key at the foot; the
             // key is always there on the first page: the agent writes the setting you ask for
             if self.has_foot(st) {
@@ -1925,7 +1941,7 @@ impl Menu {
     /// What is under a point of the window: the part, a row or field of it, and what it does.
     fn hit(&self, st: &Status, x: f32, y: f32) -> Option<(usize, usize, Act)> {
         let (top, bottom) = self.window(st);
-        if y < top || y >= bottom || !(layout::MARGIN..layout::MARGIN + FULL).contains(&x) {
+        if y < self.reach(st) || y >= bottom || !(layout::MARGIN..layout::MARGIN + FULL).contains(&x) {
             return None;
         }
         let s = &fp::look().settings;
@@ -2062,6 +2078,8 @@ impl Menu {
             };
         }
         let (top, bottom) = self.window(st);
+        // (in Studio the first page's name and search field scroll with its rows)
+        let reach = self.reach(st);
         if kind == TOUCH_DOWN && self.has_foot(st) {
             // the key at the foot, "Add a setting": a key, never the list's
             let (ky, kh) = self.add_key();
@@ -2074,14 +2092,14 @@ impl Menu {
             }
         }
         if kind == TOUCH_DOWN {
-            let slider = if y >= top { self.slider_under(st, y).map(|key| (key, slider_share(key, st))) } else { None };
+            let slider = if y >= reach { self.slider_under(st, y).map(|key| (key, slider_share(key, st))) } else { None };
             let (view, most) = self.range(st);
             self.list.resize(view, most);
             if !self.list.moving() {
                 self.list.set(self.scroll());
             }
             // (on a bar too: a vertical move that starts there is the list's)
-            let caught = y >= top && self.list.down(y, fp::scroll::stamp(self.stamp, Instant::now()), Instant::now());
+            let caught = y >= reach && self.list.down(y, fp::scroll::stamp(self.stamp, Instant::now()), Instant::now());
             self.down = Some(Down { x, y, dragged: false, slider: slider.filter(|_| !caught), ox: None, caught, foot: false });
             if caught {
                 self.pressed = None;
@@ -2139,7 +2157,7 @@ impl Menu {
                     // up or down: the list scrolls, the bar is let be
                     down.slider = None;
                     down.dragged = true;
-                    if down.y >= top {
+                    if down.y >= reach {
                         self.list.moved(y, fp::scroll::stamp(self.stamp, Instant::now()));
                         let at = self.list.offset();
                         if let Some(page) = self.stack.last_mut() {
@@ -2184,7 +2202,7 @@ impl Menu {
             }
             let (dragged, began) = (down.dragged, down.y);
             let _ = bottom;
-            if dragged && began >= top {
+            if dragged && began >= reach {
                 self.list.moved(y, fp::scroll::stamp(self.stamp, Instant::now()));
                 let at = self.list.offset();
                 if let Some(page) = self.stack.last_mut() {
@@ -2198,7 +2216,7 @@ impl Menu {
         }
         let down = self.down.take()?;
         self.pressed = None;
-        if down.dragged && down.y >= top {
+        if down.dragged && down.y >= reach {
             // let go: the list goes on, or springs back from past an end
             self.list.up(fp::scroll::stamp(self.stamp, Instant::now()), Instant::now());
             return None;
@@ -2210,7 +2228,7 @@ impl Menu {
             self.back();
             return None;
         }
-        let on_search = if studio::on() { studio::search_hit(y) } else { y >= top - layout::STACK_MD - size::CONTROL_MD && y < top - layout::STACK_MD };
+        let on_search = if studio::on() { studio::search_hit(y + self.scroll()) } else { y >= top - layout::STACK_MD - size::CONTROL_MD && y < top - layout::STACK_MD };
         if self.page() == Page::Root && on_search {
             let clear = if studio::on() { studio::clear_hit(x) } else { parts::search_clear_hit(x, layout::MARGIN, FULL) };
             if !self.search.is_empty() && clear {

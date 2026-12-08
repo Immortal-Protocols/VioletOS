@@ -44,6 +44,8 @@ const LEVEL: Color = 0xFFA6A6A6;
 /// The name of a page: its line's top, on the first page and on a page of its own.
 const NAME_ROOT: f32 = 60.0;
 const NAME_PAGE: f32 = 92.0;
+/// The foot of the band (the status bar): what scrolls on the first page is seen under it.
+pub const BAND_FOOT: f32 = 52.0;
 /// The search field of the first page.
 pub const SEARCH_Y: f32 = 122.0;
 /// Where what scrolls begins: 24 under the search field, 32 under a page's name.
@@ -246,6 +248,12 @@ pub fn bar(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, share: f32, 
     }
 }
 
+/// The head of the first page, scrolled `dy` (os/studio.js `head`): its name, its search field.
+pub fn root_head(cv: &mut Canvas, f: &Typography, text: &str, caret: bool, dy: f32) {
+    st::name(cv, f, "Settings", NAME_ROOT + dy);
+    search(cv, f, text, caret, dy);
+}
+
 /// The name of a page, 17, centred.
 pub fn name(cv: &mut Canvas, f: &Typography, text: &str, root: bool) {
     st::name(cv, f, text, if root { NAME_ROOT } else { NAME_PAGE });
@@ -268,9 +276,9 @@ pub fn back_hit(x: f32, y: f32) -> bool {
 /// magnifier 18 in at half the ink (os/looks.css), the words 46 in in the second ink; the
 /// caret while it is typed in, and the clear key, a grey disc with a white cross, while it holds
 /// words.
-pub fn search(cv: &mut Canvas, f: &Typography, text: &str, caret: bool) {
+pub fn search(cv: &mut Canvas, f: &Typography, text: &str, caret: bool, dy: f32) {
     let s = fp::SCALE;
-    let (x, y, h) = (X, SEARCH_Y, st::FIELD_H);
+    let (x, y, h) = (X, SEARCH_Y + dy, st::FIELD_H);
     cv.round_rect(st::rect(x, y, W, h), st::KEY_RADIUS * s, st::FIELD);
     // the magnifier: the design's 24-point drawing set at 18 (a ring of 6.5 at 10.5, a handle
     // from 15.5 to 20, a stroke of 1.8), black at half on the field
