@@ -75,7 +75,7 @@ final class MacChat: ObservableObject {
     /// The model menu's entries: the account's models (once ChatGPT has started), the chosen one ticked.
     var pickerModels: [ModelChoice] {
         models.isEmpty
-            ? [ModelChoice(id: model, name: "Violet with ChatGPT", line: "ChatGPT answers from this Mac, on your plan.", selected: true)]
+            ? [ModelChoice(id: model, name: model.split(separator: "-").map { $0 == "gpt" ? "GPT" : $0.prefix(1).uppercased() + $0.dropFirst() }.joined(separator: "-"), line: "", selected: true)]
             : models.map { ModelChoice(id: $0.id, name: $0.name, line: $0.line, selected: $0.id == model) }
     }
 
@@ -680,7 +680,9 @@ struct MacConversation: View {
         s.settledID = chat.settledID
         s.notice = chat.notice
         s.chatGPT = chat.status == .signIn ? false : (chat.status == .ready ? true : nil)
-        s.models = chat.pickerModels
+        // no phone: ChatGPT is the one provider here; its models under it, and how hard it thinks
+        s.models = [ModelChoice(id: "chatgpt", name: "ChatGPT", line: "Answers from this Mac, on your plan. Pair your phone for Violet's own agent.", selected: true)]
+        s.modelOptions = ModelOptions(models: chat.pickerModels, pick: { chat.choose(model: $0) })
         s.thinking = chat.thinkingChoice
         return s
     }
@@ -705,7 +707,6 @@ struct MacConversation: View {
         a.accountName = chat.account
         a.retryBuild = { id in if let b = chat.builds.first(where: { $0.id == id }) { chat.build(title: b.title, brief: b.brief) } }
         a.addModel = { if chat.status == .signIn { chat.signIn() } else { pair() } }
-        a.pickModel = { chat.choose(model: $0) }
         if chat.status == .signIn { a.fix = ("Sign in to ChatGPT", { chat.signIn() }) }
         return a
     }

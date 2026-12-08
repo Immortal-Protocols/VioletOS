@@ -125,7 +125,8 @@ struct Composer: View {
             .disabled(!state.canCompose || voice.on)
             .help("Add photos and files")
             Spacer(minLength: 8)
-            ModelPill(models: state.models, thinking: state.thinking, pick: pickModel, add: addModel)
+            ModelPill(models: state.models, choices: state.modelOptions, pick: pickModel, add: addModel)
+            if let thinking = state.thinking { ThinkingKey(thinking: thinking).transition(.opacity) }
             Button(action: toggleDictation) {
                 // dictating, the microphone becomes three bars that move with your voice
                 if dictation.listening {
@@ -241,60 +242,69 @@ struct MicKey: ButtonStyle {
     }
 }
 
-/// The model, in the composer's row: its name, and a menu of the others with a line each.
+/// Who answers, in the composer's row: the provider first (Violet on this Mac, ChatGPT, Bro) and, under the chosen
+/// one, its models. Quiet at rest (the name, its model softer, as ChatGPT sets it); a tile under the pointer.
 struct ModelPill: View {
+    /// the providers
     let models: [ModelChoice]
-    var thinking: ThinkingChoice? = nil
+    /// the chosen provider's own models, when it has a choice of them (ChatGPT)
+    var choices: ModelOptions? = nil
     let pick: (String) -> Void
     var add: () -> Void = {}
     @State private var open = false
+    /// the chosen provider's models show under it; a tap on it folds them away
+    @State private var folded = false
+
+    private var provider: ModelChoice? { models.first(where: \.selected) }
+    private var model: ModelChoice? { choices?.models.first(where: \.selected) }
 
     var body: some View {
-        Button { open.toggle() } label: {
-            HStack(spacing: 4) {
-                Text(models.first(where: \.selected)?.name ?? "Violet").lineLimit(1).truncationMode(.tail)
-                if let level = thinking?.current {
-                    Text(level.name).foregroundStyle(Violet.inkSoft).lineLimit(1).fixedSize()
+        Button { folded = false; open.toggle() } label: {
+            HStack(spacing: 5) {
+                Text(provider?.name ?? "Violet").lineLimit(1).fixedSize()
+                if let model {
+                    Text(model.name).foregroundStyle(Violet.inkSoft).lineLimit(1).truncationMode(.tail)
                 }
                 Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Violet.inkSoft)
             }
         }
-        .buttonStyle(Pill(height: 32))
+        .buttonStyle(ComposerQuietKey())
         .disabled(models.isEmpty)
+        .help("Who answers")
         .popover(isPresented: $open, arrowEdge: .top) {
             VStack(alignment: .leading, spacing: 2) {
-                if let thinking {
-                    // how hard it thinks: a slider of levels, the chosen one's line under it
-                    Text("Thinking").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft).padding(.horizontal, 12).padding(.bottom, 6)
-                    ThinkingSlider(thinking: thinking).padding(.horizontal, 8)
-                    Text(thinking.current?.line ?? "").font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.horizontal, 12).padding(.top, 8)
-                        .contentTransition(.opacity)
-                        .animation(Violet.hover, value: thinking.selected)
-                    Rectangle().fill(Violet.line).frame(height: 1).padding(.vertical, 8).padding(.horizontal, 8)
-                }
-                Text("Model").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft).padding(.horizontal, 12).padding(.bottom, 6)
+                Text("Answered by").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
+                    .padding(.horizontal, 12).padding(.bottom, 6)
                 ForEach(models) { m in
+                    let hasModels = m.selected && !(choices?.models.isEmpty ?? true)
                     Button {
-                        pick(m.id)
-                        open = false
-                    } label: {
-                        HStack(alignment: .top, spacing: 10) {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(m.name).font(Violet.text(14)).foregroundStyle(Violet.ink)
-                                Text(m.line).font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                            Spacer(minLength: 8)
-                            Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(Violet.ink).opacity(m.selected ? 1 : 0)
+                        if m.selected, hasModels {
+                            withAnimation(Violet.spring) { folded.toggle() }
+                        } else {
+                            pick(m.id)
+                            open = false
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 9)
-                        .contentShape(Rectangle())
+                    } label: {
+                        MenuLine(name: m.name, line: m.line, on: m.selected,
+                                 chevron: hasModels ? (folded ? "chevron.down" : "chevron.up") : nil)
                     }
                     .buttonStyle(MenuRow())
+                    // the chosen provider's models, one step in, opened under it
+                    if hasModels, !folded, let choices {
+                        VStack(alignment: .leading, spacing: 0) {
+                            ForEach(choices.models) { c in
+                                Button {
+                                    choices.pick(c.id)
+                                    open = false
+                                } label: {
+                                    MenuLine(name: c.name, line: c.line, on: c.selected, small: true)
+                                }
+                                .buttonStyle(MenuRow())
+                            }
+                        }
+                        .padding(.leading, 14)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                    }
                 }
                 Rectangle().fill(Violet.line).frame(height: 1).padding(.vertical, 6).padding(.horizontal, 8)
                 Button {
@@ -315,50 +325,112 @@ struct ModelPill: View {
                 .buttonStyle(MenuRow())
             }
             .padding(10)
-            .frame(width: thinking == nil ? 320 : 360)
+            .frame(width: 340)
         }
     }
 }
 
-/// The thinking levels as one track with the chosen level as a darker tile that slides to the one you pick.
-struct ThinkingSlider: View {
+/// How hard it thinks, as its own key in the composer's row: a gauge whose needle shows the level, and a menu of
+/// the levels, each with what it means.
+struct ThinkingKey: View {
     let thinking: ThinkingChoice
-    @Namespace private var space
-    @State private var hovered: String?
+    @State private var open = false
+
+    /// the needle rises with the level
+    private var symbol: String {
+        let i = thinking.levels.firstIndex { $0.id == thinking.selected } ?? 0
+        let steps = ["0percent", "33percent", "50percent", "67percent", "100percent"]
+        let step = thinking.levels.count <= 1 ? 2 : Int((Double(i) / Double(thinking.levels.count - 1) * 4).rounded())
+        return "gauge.with.dots.needle." + steps[min(4, max(0, step))]
+    }
 
     var body: some View {
-        HStack(spacing: 2) {
-            ForEach(thinking.levels) { level in
-                let on = level.id == thinking.selected
-                Button {
-                    withAnimation(Violet.spring) { thinking.pick(level.id) }
-                } label: {
-                    Text(level.name)
-                        .font(Violet.text(12.5))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                        .foregroundStyle(on ? Violet.onChosenTile : Violet.ink)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 30)
-                        .background {
-                            if on {
-                                RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Violet.chosenTile)
-                                    .matchedGeometryEffect(id: "level", in: space)
-                            } else if hovered == level.id {
-                                RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Violet.hoverTint)
-                            }
-                        }
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .onHover { inside in withAnimation(Violet.hover) { hovered = inside ? level.id : (hovered == level.id ? nil : hovered) } }
-                .help(level.line)
-                .accessibilityLabel("Thinking: \(level.name)")
-                .accessibilityAddTraits(on ? .isSelected : [])
-            }
+        Button { open.toggle() } label: {
+            Image(systemName: symbol).contentTransition(.symbolEffect(.replace))
         }
-        .padding(3)
-        .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(Violet.fill))
+        .buttonStyle(RoundKey(dark: false))
+        .help("Thinking: \(thinking.current?.name ?? "")")
+        .accessibilityLabel("Thinking, \(thinking.current?.name ?? "")")
+        .popover(isPresented: $open, arrowEdge: .top) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Thinking").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
+                    .padding(.horizontal, 12).padding(.bottom, 6)
+                ForEach(thinking.levels) { level in
+                    Button {
+                        thinking.pick(level.id)
+                        open = false
+                    } label: {
+                        MenuLine(name: level.name, line: level.line, on: level.id == thinking.selected)
+                    }
+                    .buttonStyle(MenuRow())
+                }
+                Text("More thinking gives better answers to hard questions, and takes longer.")
+                    .font(Violet.text(11.5)).foregroundStyle(Violet.inkFaint)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 12).padding(.top, 8)
+            }
+            .padding(10)
+            .frame(width: 310)
+        }
+    }
+}
+
+/// One line of a menu: a name, a softer line under it, and a tick when it is the one chosen.
+private struct MenuLine: View {
+    let name: String
+    let line: String
+    let on: Bool
+    var chevron: String? = nil
+    var small = false
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(name).font(Violet.text(small ? 13.5 : 14)).foregroundStyle(Violet.ink)
+                if !line.isEmpty {
+                    Text(line).font(Violet.text(small ? 11.5 : 12)).foregroundStyle(Violet.inkSoft)
+                        .lineLimit(small ? 1 : 2).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 8)
+            if let chevron {
+                Image(systemName: chevron).font(.system(size: 10, weight: .semibold)).foregroundStyle(Violet.inkSoft)
+                    .padding(.top, 3)
+            }
+            Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(Violet.ink).opacity(on ? 1 : 0).padding(.top, 3)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, small ? 7 : 9)
+        .contentShape(Rectangle())
+    }
+}
+
+/// A key of words with no tile at rest: a quiet label in the composer's row, the grey tile only under the pointer.
+struct ComposerQuietKey: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { QuietBody(configuration: configuration) }
+    private struct QuietBody: View {
+        let configuration: Configuration
+        @State private var hover = false
+        @Environment(\.isEnabled) private var enabled
+        var body: some View {
+            configuration.label
+                .font(Violet.text(13.5))
+                .foregroundStyle(Violet.ink)
+                .padding(.horizontal, 11)
+                .frame(height: 32)
+                .background {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(hover || configuration.isPressed ? Violet.fill : .clear)
+                        .animation(Violet.hover, value: hover)
+                }
+                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .scaleEffect(configuration.isPressed ? 0.985 : 1)
+                .animation(Violet.press, value: configuration.isPressed)
+                .opacity(enabled ? 1 : 0.4)
+                .geometryGroup()
+                .onHover { hover = $0 }
+        }
     }
 }
 

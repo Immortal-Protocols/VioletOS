@@ -26,6 +26,8 @@ struct ConversationState {
     var settledID: String?
     /// the minds the agent can use, for the model menu in the composer
     var models: [ModelChoice] = []
+    /// the chosen provider's own models, when it has a choice of them (ChatGPT on this Mac)
+    var modelOptions: ModelOptions?
     /// how hard the chosen model thinks, when it can be chosen (ChatGPT on this Mac)
     var thinking: ThinkingChoice?
     /// an old chat, read but not written in
@@ -46,7 +48,13 @@ struct ModelChoice: Identifiable, Equatable {
     var selected = false
 }
 
-/// How hard the model thinks, for the slider in the model menu: the levels it offers, lightest first, and the one chosen.
+/// A provider's own models, for the menu under it, and what picking one does.
+struct ModelOptions {
+    let models: [ModelChoice]
+    let pick: (String) -> Void
+}
+
+/// How hard the model thinks, for the thinking key in the composer: the levels it offers, lightest first, and the one chosen.
 struct ThinkingChoice {
     struct Level: Identifiable { let id: String; let name: String; let line: String }
     let levels: [Level]
@@ -277,7 +285,7 @@ struct LiveConversation: View {
         return [
             ModelChoice(id: "local", name: "Violet", line: "Inkling 2 Mini on this Mac. Private and quick; no account.",
                         selected: model.backendKind == .local && !signedIn),
-            ModelChoice(id: "codex", name: "Violet with ChatGPT", line: "Harder turns and builds go to GPT 6.1 Terra Fast, on your ChatGPT plan.",
+            ModelChoice(id: "codex", name: "ChatGPT", line: "Violet on this Mac, with harder turns and builds on your ChatGPT plan.",
                         selected: model.backendKind == .local && signedIn),
             ModelChoice(id: "bro", name: "Bro", line: "The Pixel Voice server on this Mac: audio straight through, no local model.",
                         selected: model.backendKind == .bro),
@@ -306,8 +314,11 @@ struct LiveConversation: View {
             s.queued = mac.queued
             s.settledID = mac.settledID
             s.notice = mac.notice
-            // ChatGPT on this Mac is the one talking: its models, and how hard it thinks
-            s.models = mac.pickerModels
+            // ChatGPT on this Mac is the one talking: it is the provider chosen, its models under it, and how hard it thinks
+            s.models = s.models.map { ModelChoice(id: $0.id, name: $0.id == "codex" ? "ChatGPT" : $0.name,
+                                                  line: $0.id == "codex" ? "Answers from this Mac, on your ChatGPT plan." : $0.line,
+                                                  selected: $0.id == "codex") }
+            s.modelOptions = ModelOptions(models: mac.pickerModels, pick: { mac.choose(model: $0) })
             s.thinking = mac.thinkingChoice
         }
         s.chatGPT = model.codexSignIn == .signedIn ? true : (model.codexSignIn == .required ? false : nil)
@@ -379,7 +390,7 @@ struct LiveConversation: View {
         a.stopBuild = { id in if mac.builds.contains(where: { $0.id == id }) { mac.stopBuild(id) } else { model.stopBuilder() } }
         a.addModel = { addingModel = true }
         a.pickModel = { id in
-            if useMac { return mac.choose(model: id) }
+            if useMac && id == "codex" { return }
             switch id {
             case "bro": model.setBackend(.bro)
             case "codex":
