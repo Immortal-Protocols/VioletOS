@@ -84,12 +84,14 @@ When the owner asks you to **create** an app that needs data shared between phon
 
 ## Python recipe
 
-1. Read `DESIGN.md`: every app follows its look (a white page, grey tiles, one black ink, one round black key) and
+1. Start with the `violet-app-brief` skill (`.agents/skills/violet-app-brief/SKILL.md`): what the app is for, how
+   the best apps of its kind show the same things, and how that becomes a Violet screen; the brief is `main.py`'s
+   docstring. Read `DESIGN.md`: every app follows its look (a white page, grey tiles, one black ink, one round black key) and
    its rules for keeping data, empty states, undo and pressed tiles. Work through the `violet-app-design` skill
    (`.agents/skills/violet-app-design/SKILL.md`): the screen first, the grid, every touch, the worst cases. The other
    design skills in `.agents/skills` (README.md there: extract-taste, interface-design, break-ui, emil-design-eng and
    more) are there to use too; they write for the web, so take their principles, and DESIGN.md wins. Then make `python/NAME/` with `main.py` and
-   `app.txt` (the title). Start from `python/tally` (a working counter that keeps its count, in that look).
+   `app.txt` (the title). Start from `python/tally` (a working counter that keeps its count, in that look) for its helpers and event loop, not its layout: the brief decides the layout.
 2. Write `main.py`: Python 3.12's standard library (without asyncio or subprocess) plus the `violet` module (`violet.py` in this folder; read it for the details). No other packages, no threads needed for drawing.
 3. Run `./build NAME`. It checks the script, runs it once on this Mac against a fake screen with taps across it, and prints one JSON line with `path`, or the error and traceback. Fix and rebuild.
 4. Call `install_app` with `name`, `title` and `path`. The first Python app also installs Python on the phone (once, about 5 MB), which takes longer.
@@ -129,7 +131,7 @@ violet.beep(880, 120)                   # a tone; violet.play(pcm) for 48 kHz st
 
 ## For both
 
-- Follow `DESIGN.md` and the `violet-app-design` skill for how the app looks and behaves (Rust apps too: its colours, tiles, the round key and
+- Start every app with the `violet-app-brief` skill, then follow `DESIGN.md` and the `violet-app-design` skill for how the app looks and behaves (Rust apps too: its colours, tiles, the round key and
   the rules for state). The `violet` module's own colour names (BACKGROUND, PANEL, ACCENT) are an older dark
   look: use the values in `DESIGN.md` instead.
 - Keep big touch targets (at least 120 px tall) and large text (24 px or more), with the title at the top and the home bar at the foot (DESIGN.md).

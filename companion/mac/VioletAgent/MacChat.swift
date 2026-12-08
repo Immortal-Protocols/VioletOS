@@ -350,12 +350,24 @@ final class MacChat: ObservableObject {
         let skillText = (try? String(contentsOf: folder.appendingPathComponent(skillPath), encoding: .utf8))
             ?? (try? String(contentsOf: AppDelegate.shared.repo.appendingPathComponent("tools/agent-workspace/" + skillPath), encoding: .utf8)) ?? ""
         let skill = skillText.components(separatedBy: "\n---\n").dropFirst().joined(separator: "\n---\n")
+        // the brief skill comes first: what the app is for, how the best apps of its kind show the same things,
+        // and how that becomes a Violet screen (it is written into main.py's docstring)
+        let briefPath = ".agents/skills/violet-app-brief/SKILL.md"
+        let briefText = (try? String(contentsOf: folder.appendingPathComponent(briefPath), encoding: .utf8))
+            ?? (try? String(contentsOf: AppDelegate.shared.repo.appendingPathComponent("tools/agent-workspace/" + briefPath), encoding: .utf8)) ?? ""
+        let brief = briefText.components(separatedBy: "\n---\n").dropFirst().joined(separator: "\n---\n")
         let c = Codex("writer", workspace: folder, instructions: """
         You write one small app for VioletOS, an open phone system, as one Python file (main.py) for its phone. \
         Answer with the complete contents of main.py and nothing else: no prose, no markdown fences, no tools. \
         One screen, readable, with short comments. Use only what the guide and the working example below use. \
         It must look and behave as DESIGN.md says (its values, tiles, the one round key, pressed tiles, kept data, \
-        empty states, undo): never the violet module's old dark colours (BACKGROUND, PANEL, ACCENT).
+        empty states, undo): never the violet module's old dark colours (BACKGROUND, PANEL, ACCENT). \
+        If it needs the internet or the Mac's model, make its first line `# caps: net` (or `# caps: llm`, or both: \
+        `# caps: net llm`; the other words are audio-out, mic, camera, bluetooth), ask with violet.ask first, and \
+        show a failed request on screen: the check on the Mac has no network.
+
+        First, the brief (its result is main.py's docstring):
+        \(brief)
 
         \(design)
 
@@ -430,6 +442,11 @@ final class MacChat: ObservableObject {
         try? FileManager.default.createDirectory(at: app, withIntermediateDirectories: true)
         try? source.write(to: app.appendingPathComponent("main.py"), atomically: true, encoding: .utf8)
         try? b.title.write(to: app.appendingPathComponent("app.txt"), atomically: true, encoding: .utf8)
+        // what the app may use, from a `# caps: net llm` line at its top, into the manifest ./build reads
+        try? FileManager.default.removeItem(at: app.appendingPathComponent("manifest.txt"))
+        if let caps = Self.caps(in: source) {
+            try? "caps: \(caps.joined(separator: " "))\n".write(to: app.appendingPathComponent("manifest.txt"), atomically: true, encoding: .utf8)
+        }
         updateBuild(id) { b in
             b.code = source
             if !b.steps.contains(where: { $0.hasPrefix("Wrote it") }) { b.steps.append("Wrote it: \(lines) lines of Python") }
@@ -474,6 +491,19 @@ final class MacChat: ObservableObject {
     }
 
     /// The source without the fences a model sometimes adds anyway.
+    /// The powers a written app asks for, from a `# caps: net llm` line in its first lines: only the words the
+    /// phone knows, so a stray word cannot fail the build.
+    static func caps(in source: String) -> [String]? {
+        let known = ["net", "audio-out", "mic", "camera", "bluetooth", "llm"]
+        for line in source.split(separator: "\n").prefix(8) {
+            let t = line.trimmingCharacters(in: .whitespaces)
+            guard t.hasPrefix("#"), let r = t.range(of: "caps:") else { continue }
+            let words = t[r.upperBound...].split(whereSeparator: { $0 == " " || $0 == "," }).map(String.init).filter(known.contains)
+            return words.isEmpty ? nil : words
+        }
+        return nil
+    }
+
     static func unfenced(_ text: String) -> String {
         var lines = text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
         if lines.first?.hasPrefix("```") == true { lines.removeFirst() }

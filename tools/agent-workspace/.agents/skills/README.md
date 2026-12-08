@@ -1,11 +1,12 @@
 # Skills for the apps the agent builds
 
-Coding agents in this workspace load skills from here. Start every app with **violet-app-design** (Violet's own,
-with `DESIGN.md`); the others are design skills by other authors, included as they are, each under its own MIT
+Coding agents in this workspace load skills from here. Start every app with **violet-app-brief**, then
+**violet-app-design** (Violet's own, with `DESIGN.md`); the others are design skills by other authors, included as they are, each under its own MIT
 licence (the LICENSE file in its folder).
 
 | Skill | What it is for | From |
 | --- | --- | --- |
+| violet-app-brief | First for every app: the job, how the best apps of its kind show it, and the Violet screen that comes of it | VioletOS |
 | violet-app-design | The order to apply DESIGN.md in, and the worst cases to check | VioletOS |
 | extract-taste | Turning a reference (a site, an image, an app) into measured values and rules | [ibelick/skills](https://github.com/ibelick/skills) (MIT, Julien Thibeaut) |
 | baseline-ui | A quick pass on spacing, hierarchy and type | ibelick/skills |
