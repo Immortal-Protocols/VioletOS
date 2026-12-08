@@ -126,30 +126,44 @@ final class RingEngine {
                 let behind = ((head - a).truncatingRemainder(dividingBy: tau) + tau).truncatingRemainder(dividingBy: tau)
                 if behind <= len { lit += min(1, behind / 0.1) * min(1, (len - behind) / 0.4) * loadMix }
             }
+            // building: the ring forming out of a cloud. A front goes round; behind it the grains drift in from the
+            // cloud and settle on the line, each a little after its neighbour (its own delay, eased), so it forms as a
+            // wave, not in pieces; two thirds of the way round, what formed first loosens back into the cloud ahead of
+            // the front, so it loops for as long as the work goes on.
+            var formed = 0.0, cloud = 0.0, drift = 0.0
             if buildMix > 0.001 {
-                // building: the ring in eight pieces that light one after another, round and round, each landing
-                // with a small snap and fading as the next one comes: steps being done
-                let n = 8.0, piece = tau / n, step = 0.42
-                let at = (((a - t * 0.18).truncatingRemainder(dividingBy: tau)) + tau).truncatingRemainder(dividingBy: tau) / piece
-                let index = floor(at), within = at - index
-                let edge = min(1, max(0, within - 0.06) / 0.1) * min(1, max(0, 0.94 - within) / 0.1)
-                let k = floor(t / step), frac = t / step - k
-                let age = ((k - index).truncatingRemainder(dividingBy: n) + n).truncatingRemainder(dividingBy: n) * step + frac * step
-                lit += exp(-age * 1.35) * edge * buildMix
-                snap = exp(-age * 7) * sin(age * 22) * 0.03 * edge * buildMix
+                func ease(_ x: Double) -> Double { let c = max(0, min(1, x)); return c * c * (3 - 2 * c) }
+                let front = t * 1.9 + 0.25 * sin(t * 0.8)
+                let behind = ((front - a).truncatingRemainder(dividingBy: tau) + tau).truncatingRemainder(dividingBy: tau)
+                let delay = 0.5 * pow(abs(sin(d.ph * 1.7)), 1.6)          // uneven: most grains early, a few late
+                let form = ease((behind - delay) / 1.2)
+                let loosen = ease((behind - tau * 0.64 + delay * 0.6) / 1.4)
+                formed = form * (1 - loosen) * buildMix
+                // where a grain waits in the cloud: off the line, in or out, drifting slowly
+                cloud = (d.k - 0.8) * 0.5 + 0.06 * sin(t * 0.7 + d.ph) + (d.o > 0 ? 0.08 : -0.06)
+                drift = (1 - formed) * 0.12 * sin(t * 0.5 + d.ph * 2)
             }
-            let other = loadMix + buildMix
+            let other = loadMix
             let on = lit / max(other, 0.001)
             gather = gather * (1 - other) + (1.3 - 1.05 * on) * other
-            let r = R * (1 + d.o * gather * (1 + 2.4 * L * d.k + 0.5 * eased) + 0.18 * L + breath + wave + snap)
+            var r = R * (1 + d.o * gather * (1 + 2.4 * L * d.k + 0.5 * eased) + 0.18 * L + breath + wave + snap)
+            if buildMix > 0.001 {
+                // between the cloud and the line, eased by how formed the grain is
+                let f = formed / buildMix
+                let rBuild = R * (1 + cloud * (1 - f) + d.o * 0.45 * f + breath * 0.6)
+                r = r * (1 - buildMix) + rBuild * buildMix
+            }
             // a voice moves the grains outward and brightens them; it barely grows them, so the ring stays fine
-            let sz = min(px * 2.6, px * d.s * (0.85 + 0.28 * L + 0.45 * near + 0.35 * on * other) * (1 + 0.06 * sin(t * 1.1 * d.rate + d.ph)))
+            let sz = min(px * 2.6, px * d.s * (0.85 + 0.28 * L + 0.45 * near + 0.35 * on * other + 0.3 * formed - 0.15 * (buildMix - formed)) * (1 + 0.06 * sin(t * 1.1 * d.rate + d.ph)))
             let quiet = 0.8 + 0.2 * L - 0.08 * idleMix
             var base = quiet * (1 - thinkMix) + (0.28 + 0.72 * near / max(thinkMix, 0.001)) * thinkMix
-            base = base * (1 - other) + (0.12 + 0.88 * on) * other * (buildMix > 0.001 && on < 0.02 ? 0.7 : 1)
+            base = base * (1 - other) + (0.12 + 0.88 * on) * other
+            // building: a faint cloud, the formed ring in full ink
+            base = base * (1 - buildMix) + (0.24 + 0.76 * formed / max(buildMix, 0.001)) * buildMix
             let shimmer = 0.94 + 0.06 * sin(t * 0.9 * d.rate + d.ph * 3)
             let op = alpha * min(1, base * shimmer * (d.faint < 1 ? 0.7 : 1) * (1 - min(0.45, abs(d.o) * 1.2))) * (d.extra ? joinMix * 0.85 : 1)
-            g.fill(Path(ellipseIn: CGRect(x: centre.x + c * r - sz / 2, y: centre.y + s * r - sz / 2, width: sz, height: sz)),
+            let da = a + drift
+            g.fill(Path(ellipseIn: CGRect(x: centre.x + cos(da) * r - sz / 2, y: centre.y + sin(da) * r - sz / 2, width: sz, height: sz)),
                    with: .color(colour.opacity(op)))
         }
     }
