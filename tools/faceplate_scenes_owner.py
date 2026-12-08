@@ -1,7 +1,7 @@
 """The owner's phone (8 Dec): exactly the system chosen on localhost, as the Faceplate scenes owner-*
 (tools/export-handoff.mjs) show it: Studio, Inter, the rough marker pictures, gaps 4 and 4, Home 12
 in, the essential applications on Home and Browser, Camera, Messages not built yet."""
-from faceplate_scenes import app, home
+from faceplate_scenes import app, home, pulled
 
 OWNER = {"form": "studio", "theme": "studio", "typeface": "Inter", "iconTheme": "rough", "icons": "line",
          "switchStyle": "soft", "missionsLook": "studio", "look": "Studio", "seam": "4", "homeGap": "4",
@@ -16,6 +16,8 @@ def owner_app(name, then=None):
 
 SCENES = {
     "owner-home": home(OWNER, order=ORDER),
+    # the keyboard in Studio (no design scene of its own: compare its part of owner-agent-typing)
+    "owner-keyboard": home(OWNER, order=ORDER, then=pulled()),
     "owner-music": owner_app("music"),
     "owner-compass": owner_app("compass"),
     "owner-recorder": owner_app("recorder"),

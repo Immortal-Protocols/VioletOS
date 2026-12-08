@@ -77,10 +77,12 @@ pub struct Keyboard {
 // The proportions (the reference's keyboard.js): the gap is a fifth of a key, rows are twice
 // the gap apart, so ten columns of key + gap fill the width. Round 18: 8 at each side (half a
 // gap before), a letter key 29 wide.
-const GAP: f32 = grid::SEAM + grid::SEAM_TIGHT;
+// (8 Dec) Studio's keyboard (faceplate owner-agent-typing, os/looks.css `[data-form="studio"] fp-keyboard`):
+// keys 40 high, 8 apart and 8 from the sides, rows 12 apart, corners 12; the tray 224 high
+const GAP: f32 = 8.0;
 const SIDE: f32 = space::S8;
 const KEY_W: f32 = (device::HANDSET.width - 2.0 * SIDE - 9.0 * GAP) / 10.0;
-const KEY_H: f32 = size::TARGET - grid::SEAM_TIGHT;
+const KEY_H: f32 = 40.0;
 const ROW_GAP: f32 = space::S12;
 const PAD_TOP: f32 = space::S8;
 pub const HEIGHT: f32 = PAD_TOP + 4.0 * KEY_H + 3.0 * ROW_GAP + space::S8 + device::HANDSET.safe_bottom;
@@ -224,7 +226,7 @@ fn meant(keys: &[(Key, f32, f32, f32, f32)], x: f32, y: f32, prior: Option<&[f32
 // tau 0.085 s up and 0.07 s down; full speed at once, a long soft end, never past its place.
 // (Round 18's springs, 0.4 up and 0.32 down from standstill, are gone.)
 /// The keys keep their own corner whatever the look says: "round" does not reach the keyboard.
-const CORNER: f32 = 8.0;
+const CORNER: f32 = 12.0;
 
 /// The room under a screen's deck while the keyboard is `up` (0 to 1): the bottom safe area
 /// closes to one small step, so the large key rides on the keyboard's top edge.
@@ -478,6 +480,11 @@ impl Keyboard {
         // chosen dark dress is the tone of the letter keys: the keys vanished into it.) Under the
         // agent's screen all of it is the agent's dress.
         let look = fp::look();
+        // (8 Dec) in Studio the keyboard is the same light tray everywhere, under the agent's black
+        // screen too (faceplate owner-agent-typing): #E8E8E8, white letters, flat function keys,
+        // the key that sends near black
+        let studio = look.settings.studio();
+        let opposite = opposite && !studio;
         let (ground, boxes) = if opposite { (&look.opposite_part, &look.opposite_part) } else { (&look.boxes, &look.boxes) };
         #[cfg(all(target_os = "macos", violet_mac_host))]
         mac_synth::record_draw(self.page, self.address, self.shift);
@@ -492,8 +499,9 @@ impl Keyboard {
         // are concentric
         let top = TOP + (drop * fp::SCALE) as i32;
         let r = TRAY_CORNER;
-        c.round_rect(Rect::new(0, top, W as i32, top + 2 * r), r as f32, ground.recess);
-        c.fill(Rect::new(0, top + r, W as i32, c.bounds().y1), ground.recess);
+        let tray = if studio { 0xFFE8E8E8 } else { ground.recess };
+        c.round_rect(Rect::new(0, top, W as i32, top + 2 * r), r as f32, tray);
+        c.fill(Rect::new(0, top + r, W as i32, c.bounds().y1), tray);
         let upper = self.page == Page::Letters && self.shift != Shift::Off;
         let all = keys(self.page, self.address);
         for &(key, x, y, w, h) in &all {
@@ -501,17 +509,28 @@ impl Keyboard {
             let down = self.pressed == Some(key);
             let strong = key == Key::Go || (key == Key::Shift && self.shift != Shift::Off);
             let function = !matches!(key, Key::Char(_) | Key::Space);
-            let bg = match (strong, function, down) {
-                (true, _, true) => ground.strong_pressed,
-                (true, _, _) => ground.strong,
-                // shift, delete and the layer key have their own tone (Round 22, key-quiet),
-                // `level` pressed
-                (_, true, true) => boxes.level,
-                (_, _, true) => boxes.key_pressed,
-                (_, true, _) => boxes.key_quiet,
-                _ => boxes.key,
+            let bg = if studio {
+                match (strong, function, down) {
+                    (true, _, true) => 0xFF424242,
+                    (true, _, _) => 0xFF1C1C1C,
+                    (_, true, true) => 0xFFD4D4D4,
+                    (_, _, true) => 0xFFE0E0E0,
+                    (_, true, _) => 0xFFE8E8E8,
+                    _ => 0xFFFFFFFF,
+                }
+            } else {
+                match (strong, function, down) {
+                    (true, _, true) => ground.strong_pressed,
+                    (true, _, _) => ground.strong,
+                    // shift, delete and the layer key have their own tone (Round 22, key-quiet),
+                    // `level` pressed
+                    (_, true, true) => boxes.level,
+                    (_, _, true) => boxes.key_pressed,
+                    (_, true, _) => boxes.key_quiet,
+                    _ => boxes.key,
+                }
             };
-            let ink = if strong { ground.on_strong } else if function && down { boxes.on_level } else { boxes.ink_1 };
+            let ink = if studio { if strong { 0xFFFFFFFF } else { 0xFF0F0F0F } } else if strong { ground.on_strong } else if function && down { boxes.on_level } else { boxes.ink_1 };
             // a pressed key is drawn a little smaller and is still the same target
             let k = if down { 0.94 } else { 1.0 };
             c.round_rect(fp::bounds(x + w * (1.0 - k) / 2.0, y + h * (1.0 - k) / 2.0, w * k, h * k), CORNER * fp::SCALE, bg);
