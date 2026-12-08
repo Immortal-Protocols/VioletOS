@@ -61,9 +61,8 @@ enum Snapshot {
             let w = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                              styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                              backing: .buffered, defer: false)
-            w.titlebarAppearsTransparent = true
-            w.titleVisibility = .hidden
             w.title = "Violet Agent · preview"
+            WindowChrome.apply(to: w)
             w.appearance = NSAppearance(named: UserDefaults.standard.string(forKey: "appearance") == "dark" ? .darkAqua : .aqua)
             w.contentView = NSHostingView(rootView: root())
             w.isReleasedWhenClosed = false

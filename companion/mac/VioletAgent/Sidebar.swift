@@ -50,6 +50,16 @@ struct AgentShell<PhonePage: View>: View {
     @AppStorage("look") private var look: Look = .liquid
     @AppStorage("keyTone") private var keyTone: KeyTone = .black
     @State private var settings = false
+    @State private var phonePanel = false
+    @ObservedObject private var emulator = Emulator.shared
+
+    /// the build running now, if any
+    private var runningBuild: BuilderSummary? { builders.first { $0.build.status == .running || $0.build.status == .queued } }
+
+    private func showPhone() {
+        withAnimation(Violet.glide) { phonePanel = true }
+        if !emulator.on && Snapshot.directory == nil { emulator.start() }
+    }
 
     /// the current chat: what was said since the last New chat
     private var current: ConversationState {
@@ -68,8 +78,12 @@ struct AgentShell<PhonePage: View>: View {
         // the look and the key colour are read as the views draw: a change redraws everything
         .id("\(look.rawValue)-\(keyTone.rawValue)")
         .background(Violet.ground)
+        .background(WindowChrome())
         .preferredColorScheme(appearance.scheme)
         .environment(\.ringPlace, ringPlace)
+        .environment(\.showPhone, showPhone)
+        // when your agent starts building, the phone opens on the right to watch it arrive
+        .onChange(of: runningBuild?.id) { _, id in if id != nil { showPhone() } }
         .onAppear { place = start; tab = startTab }
         .onChange(of: builders.map(\.id)) { _, ids in
             if case .builder(let id) = place, !ids.contains(id) { place = .current }
@@ -103,6 +117,10 @@ struct AgentShell<PhonePage: View>: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .animation(.easeOut(duration: 0.18), value: place)
             .animation(.easeOut(duration: 0.18), value: tab)
+            if phonePanel {
+                PhonePanel(emulator: emulator, building: runningBuild, close: { withAnimation(Violet.glide) { phonePanel = false } })
+                    .transition(.move(edge: .trailing))
+            }
     }
 
     // MARK: the bar on top
@@ -116,12 +134,19 @@ struct AgentShell<PhonePage: View>: View {
                     Button(action: newChat) { Image(systemName: "square.and.pencil") }.help("New chat  ⌘N")
                 }
                 .buttonStyle(RoundKey(dark: false, size: 30))
-                .padding(.leading, 74)
+                .padding(.leading, 88)
                 .transition(.opacity)
             }
             Spacer(minLength: 8)
             Tabs(selection: $tab)
             Spacer(minLength: 8)
+            Button { if phonePanel { withAnimation(Violet.glide) { phonePanel = false } } else { showPhone() } } label: {
+                Image(systemName: "iphone")
+            }
+            .buttonStyle(RoundKey(dark: false, size: 30))
+            .help(phonePanel ? "Hide the phone  ⌘3" : "Show the phone  ⌘3")
+            .keyboardShortcut("3", modifiers: .command)
+            .opacity(phonePanel ? 0 : 1)
             Button { settings = true } label: { Image(systemName: "gearshape") }
                 .buttonStyle(RoundKey(dark: false, size: 30))
                 .help("Settings  ⌘,")
@@ -155,6 +180,8 @@ struct AgentShell<PhonePage: View>: View {
             }
         case .missions:
             MissionsPage(takeOn: takeOn)
+        case .apps:
+            AppsPage(builders: builders, open: { place = .builder($0) }, missions: { place = .missions })
         case .builder(let id):
             if let b = builders.first(where: { $0.id == id }) {
                 BuilderView(builder: b,
@@ -165,32 +192,87 @@ struct AgentShell<PhonePage: View>: View {
         }
     }
 
+    /// Violet phone: the phone itself, live on the left (the emulator on this Mac); on the right how it is connected,
+    /// what your agent put on it, and what keeps it safe.
     private var phoneTab: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                Text(phone?.name ?? "No phone yet").font(Violet.display(32)).foregroundStyle(Violet.ink)
-                if let phone {
+            HStack(alignment: .top, spacing: 48) {
+                EmulatorScreen(emulator: emulator)
+                    .frame(width: 290, height: 620)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(phone?.name ?? "Violet phone").font(Violet.display(34)).tracking(-0.34).foregroundStyle(Violet.ink)
                     HStack(spacing: 8) {
-                        Circle().fill(phone.working ? Violet.live : (phone.online ? Violet.ink : Violet.inkFaint)).frame(width: 7, height: 7)
-                        Text(phone.online ? "Connected · \(phone.state)" : "Not connected").font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
+                        Circle().fill(phone?.online == true || emulator.state == .running ? Violet.ink : Violet.inkFaint).frame(width: 7, height: 7)
+                        Text(statusLine).font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
                     }
-                } else {
-                    Text("Pair your Violet phone and it lives here: its apps, its screen, its Shield.")
-                        .font(Violet.text(15)).foregroundStyle(Violet.inkSoft)
-                    Button("Pair your phone", action: pair).buttonStyle(Pill(kind: .dark))
+                    .padding(.top, 8)
+                    Text("Your phone, with your agent on it. Try what it builds here on the emulator, then on the phone in your hand.")
+                        .font(Violet.text(14.5)).foregroundStyle(Violet.inkSoft).lineSpacing(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.top, 14)
+                    HStack(spacing: 6) {
+                        if phone == nil { Button("Pair your phone", action: pair).buttonStyle(Pill(kind: .dark, height: 34)) }
+                        if emulator.on {
+                            Button("Turn the emulator off") { emulator.stop() }.buttonStyle(Pill(height: 34))
+                        } else {
+                            Button("Start the emulator") { emulator.start() }.buttonStyle(Pill(kind: phone == nil ? .plain : .dark, height: 34))
+                        }
+                    }
+                    .padding(.top, 18)
+                    section("On it") {
+                        let made = builders.filter { $0.build.status == .done }
+                        if made.isEmpty {
+                            Text("Nothing your agent made yet. Ask for an app, or take on a mission.").font(Violet.text(13.5)).foregroundStyle(Violet.inkSoft)
+                        } else {
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 64), spacing: 14, alignment: .leading)], alignment: .leading, spacing: 14) {
+                                ForEach(made) { b in
+                                    Button { place = .builder(b.id); tab = .agent } label: {
+                                        VStack(spacing: 6) {
+                                            Text(String(b.build.title.prefix(1))).font(Violet.display(24)).foregroundStyle(Violet.onKey)
+                                                .frame(width: 52, height: 52)
+                                                .background(RoundedRectangle(cornerRadius: 13, style: .continuous).fill(Violet.key))
+                                            Text(b.build.title).font(Violet.text(11.5)).foregroundStyle(Violet.inkSoft).lineLimit(1)
+                                        }
+                                        .frame(width: 64)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                    section("Connection") { phonePage }
+                    section("Shield") {
+                        Text("Rules on the phone say what each app may touch; a model on this Mac watches what apps do and tells you when something is off.")
+                            .font(Violet.text(13.5)).foregroundStyle(Violet.inkSoft).lineSpacing(2)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
-                phonePage
-                Text("Its apps, its screen and its Shield come to this tab next.")
-                    .font(Violet.text(13)).foregroundStyle(Violet.inkFaint).padding(.top, 8)
+                .frame(maxWidth: 440, alignment: .leading)
             }
             .padding(.top, 84)
-            .padding(.horizontal, textInset)
-            .frame(maxWidth: Violet.column, alignment: .leading)
-            .padding(.horizontal, 32)
+            .padding(.bottom, 40)
+            .padding(.horizontal, 40)
             .frame(maxWidth: .infinity)
         }
         .scrollIndicators(.never)
         .background(Violet.ground)
+    }
+
+    private var statusLine: String {
+        if let phone { return phone.online ? "Connected · \(phone.state)" : "Not connected" }
+        switch emulator.state {
+        case .running: return "Not paired · the emulator is running"
+        case .starting: return "Not paired · the emulator is starting"
+        default: return "Not paired yet"
+        }
+    }
+
+    private func section<C: View>(_ title: String, @ViewBuilder _ content: () -> C) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(title).font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
+            content()
+        }
+        .padding(.top, 30)
     }
 
     private func toggle() { withAnimation(Violet.glide) { sidebar.toggle() } }
@@ -305,33 +387,36 @@ struct Sidebar: View {
                 Image(systemName: "flag").font(.system(size: 12.5)).frame(width: 16)
                 Text("Missions")
             }
-            .padding(.bottom, 16)
+            row(selected: place == .apps, action: { place = .apps }) {
+                Image(systemName: "square.grid.2x2").font(.system(size: 12.5)).frame(width: 16)
+                Text("Your apps")
+                Spacer(minLength: 4)
+                if !builders.isEmpty {
+                    Text("\(builders.count)").font(Violet.text(12).monospacedDigit()).foregroundStyle(Violet.inkFaint)
+                }
+            }
+            // what is being made now, or needs you, stands under it; the rest is on its page
+            ForEach(builders.filter { $0.build.status != .done && $0.build.status != .stopped }) { b in
+                row(selected: place == .builder(b.id), action: { place = .builder(b.id) }) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        HStack(spacing: 6) {
+                            Text(b.build.title).lineLimit(1)
+                            Spacer(minLength: 6)
+                            BuilderGlyph(status: b.build.status)
+                        }
+                        if b.build.status == .running || b.build.status == .queued {
+                            BuildProgress(position: b.build.position)
+                            Text(b.stage).font(Violet.text(11.5)).lineLimit(1).foregroundStyle(Violet.inkFaint)
+                        }
+                    }
+                    .padding(.leading, 26)
+                }
+                .help("Open it to follow it, stop it or try again.")
+                .transition(.opacity)
+            }
+            Spacer().frame(height: 16)
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
-                    // what your agent is making comes first: it is what is happening now
-                    if !builders.isEmpty {
-                        Text("Your apps").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
-                            .padding(.horizontal, 12).padding(.bottom, 4)
-                        ForEach(builders) { b in
-                            row(selected: place == .builder(b.id), action: { place = .builder(b.id) }) {
-                                VStack(alignment: .leading, spacing: 5) {
-                                    HStack(spacing: 6) {
-                                        Text(b.build.title).lineLimit(1)
-                                        Spacer(minLength: 6)
-                                        BuilderGlyph(status: b.build.status)
-                                    }
-                                    if b.build.status == .running || b.build.status == .queued {
-                                        BuildProgress(position: b.build.position)
-                                        Text(b.stage).font(Violet.text(11.5)).lineLimit(1).foregroundStyle(Violet.inkFaint)
-                                    } else {
-                                        Text(b.line).font(Violet.text(11.5)).lineLimit(1).foregroundStyle(Violet.inkFaint)
-                                    }
-                                }
-                            }
-                            .help("What your agent built for your phone. Open it to follow it, stop it or share it.")
-                        }
-                        Spacer().frame(height: 16)
-                    }
                     Text("Chats").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
                         .padding(.horizontal, 12).padding(.bottom, 4)
                     if hasCurrent {

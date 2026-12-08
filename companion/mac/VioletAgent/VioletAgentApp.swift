@@ -8,7 +8,10 @@ import SwiftUI
 /// (macOS may not show one, for example while another copy is running).
 final class AppDelegate: NSObject, NSApplicationDelegate {
     static let shared = HostModel()
-    func applicationWillTerminate(_ notification: Notification) { AppDelegate.shared.stop() }
+    func applicationWillTerminate(_ notification: Notification) {
+        Emulator.shared.stop()
+        AppDelegate.shared.stop()
+    }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         Violet.registerFonts()

@@ -23,8 +23,8 @@ struct AgentWindow: View {
                     .id(phone.key)
                     .onAppear { model.start() }
             } else {
-                AgentShell(state: Self.unpaired, actions: ConversationActions(), chats: Self.noChats, draft: .constant(""),
-                           phone: nil, pair: { if host.pairingKeysAvailable { pairing = true } }) { EmptyView() }
+                // no phone's agent: ChatGPT answers from this Mac
+                MacConversation(chat: .shared, pair: { if host.pairingKeysAvailable { pairing = true } })
             }
         }
         .frame(minWidth: 760, minHeight: 560)

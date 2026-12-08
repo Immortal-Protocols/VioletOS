@@ -227,3 +227,29 @@ enum KeyTone: String, CaseIterable, Identifiable {
     var name: String { rawValue.capitalized }
     static var current: KeyTone { KeyTone(rawValue: UserDefaults.standard.string(forKey: "keyTone") ?? "") ?? .black }
 }
+
+/// The window as ChatGPT's and Codex's are: an empty unified toolbar under a hidden title, so the Mac draws its own
+/// close, minimise and zoom buttons further in from the corner (centred in the 52-point bar) and rounds the
+/// window's corners as it rounds every window with a toolbar.
+struct WindowChrome: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async { if let w = view.window { Self.apply(to: w) } }
+        return view
+    }
+    func updateNSView(_ view: NSView, context: Context) {
+        DispatchQueue.main.async { if let w = view.window, w.toolbar == nil { Self.apply(to: w) } }
+    }
+
+    static func apply(to w: NSWindow) {
+        w.styleMask.insert(.fullSizeContentView)
+        w.titleVisibility = .hidden
+        w.titlebarAppearsTransparent = true
+        let bar = NSToolbar(identifier: "violet.window")
+        bar.showsBaselineSeparator = false
+        bar.displayMode = .iconOnly
+        w.toolbar = bar
+        w.toolbarStyle = .unified
+        w.titlebarSeparatorStyle = .none
+    }
+}

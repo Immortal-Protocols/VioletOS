@@ -24,6 +24,7 @@ struct ChatRecord: Codable, Identifiable, Equatable {
 enum AgentPlace: Hashable {
     case current
     case missions
+    case apps
     case chat(UUID)
     case builder(String)
 }

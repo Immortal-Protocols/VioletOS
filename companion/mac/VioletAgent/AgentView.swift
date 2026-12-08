@@ -79,7 +79,6 @@ struct AgentScreen: View {
                           level: voice.on && voice.phase == .listening ? voice.ears.level : (dictation.listening ? dictation.level : nil),
                           engine: presence)
                     .frame(width: 176, height: 176)
-                    .matchedGeometryEffect(id: "ring", in: space)
                 // the greeting at the largest size that fits on one line
                 ViewThatFits(in: .horizontal) {
                     ForEach([42.0, 34, 28, 23], id: \.self) { size in
@@ -100,6 +99,9 @@ struct AgentScreen: View {
             if !state.canCompose {
                 Text(state.composeHint).font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft).padding(.top, 18)
             }
+            if let fix = actions.fix {
+                Button(fix.label, action: fix.run).buttonStyle(Pill(kind: .dark, height: 34)).padding(.top, 10)
+            }
             if let trouble = voice.problem ?? dictation.problem {
                 Text(trouble).font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft).padding(.top, 12).transition(.resolve)
             }
@@ -116,12 +118,14 @@ struct AgentScreen: View {
             ForEach(Array(Mission.all.filter { $0.kind == .apps && !$0.done }.sorted { $0.points > $1.points }.prefix(n))) { m in
                 Button { takeOn(m) } label: {
                     HStack(spacing: 7) {
-                        Image(systemName: m.icon).font(.system(size: 11.5, weight: .light))
+                        Image(systemName: "flag").font(.system(size: 12))
                         Text(m.name)
                         Text("\(m.points) pt").foregroundStyle(Violet.inkFaint).monospacedDigit()
                     }
+                    .font(Violet.text(14))
+                    .padding(.horizontal, 3)
                 }
-                .buttonStyle(Pill())
+                .buttonStyle(Pill(height: 36))
                 .fixedSize()
                 .help("Take on this mission: \(m.text)")
                 .disabled(!state.canCompose)
@@ -223,7 +227,13 @@ struct AgentScreen: View {
             VStack(spacing: 10) {
                 // in voice chat the ring comes down from the reply and sits over the composer, the face of the talk
                 if voice.on {
-                    ring(96).frame(maxWidth: .infinity).padding(.bottom, 4)
+                    // it grows where it stands (Codex's orb: from 12% on a spring), it does not fly in
+                    AgentRing(mode: ringMode, pulse: (state.streaming?.count ?? 0) + voice.spoken,
+                              level: voice.phase == .listening ? voice.ears.level : nil, engine: presence)
+                        .frame(width: 112, height: 112)
+                        .frame(maxWidth: .infinity)
+                        .transition(.scale(scale: 0.12).combined(with: .opacity)
+                            .animation(.spring(response: 0.48, dampingFraction: 0.65)))
                 }
                 if state.readOnly {
                     HStack(spacing: 10) {
@@ -759,19 +769,10 @@ private struct BuildRow: View {
     let stop: () -> Void
     let retry: () -> Void
     let share: () -> Void
-    @State private var big = false
+    @Environment(\.showPhone) private var showPhone
 
     var body: some View {
-        // the steps on the left; the phone on the right, where you watch the app arrive
-        HStack(alignment: .top, spacing: 22) {
-            steps
-            if build.status != .failed {
-                PhonePeek(build: build, screen: screen, big: big)
-                    .onTapGesture { withAnimation(Violet.glide) { big.toggle() } }
-                    .help(big ? "Make it small" : "Look closer")
-            }
-        }
-        .frame(maxWidth: 600, alignment: .leading)
+        steps.frame(maxWidth: 440, alignment: .leading)
     }
 
     private var steps: some View {
@@ -801,7 +802,11 @@ private struct BuildRow: View {
                 case .failed, .stopped:
                     if let label = build.retryLabel { Button(label.prefix(1).uppercased() + label.dropFirst(), action: retry).buttonStyle(Pill(kind: .dark)) }
                 case .running, .queued:
+                    Button(action: showPhone) { Label("Watch it on the phone", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark))
                     if build.canStop { Button("Stop", action: stop).buttonStyle(Pill()) }
+                }
+                if build.status == .done {
+                    Button(action: showPhone) { Label("Open it on the phone", systemImage: "iphone") }.buttonStyle(Pill())
                 }
             }
             .padding(.top, 2)
@@ -920,34 +925,39 @@ private struct SoftEdges: ViewModifier {
     }
 }
 
-/// The mission a chat took on, at the top of it: what it is, what it is worth, and where it stands.
+/// The mission a chat took on, at the top of it: a flag, what it is and what it is worth, and where it stands.
 private struct MissionBanner: View {
     let mission: Mission
     let builds: [BuildCardState]
 
     var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: mission.icon).font(.system(size: 14, weight: .light)).foregroundStyle(Violet.ink)
-                .frame(width: 32, height: 32).background(Violet.round.fill(Violet.fill))
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Mission · \(mission.kind.rawValue) · \(mission.points) pt").font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
-                Text(mission.name).font(Violet.text(15)).foregroundStyle(Violet.ink).lineLimit(1)
+        HStack(spacing: 14) {
+            Image(systemName: "flag.fill").font(.system(size: 15)).foregroundStyle(Violet.onKey)
+                .frame(width: 40, height: 40).background(Violet.round.fill(Violet.key))
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Mission taken on · \(mission.kind.rawValue)").font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
+                Text(mission.name).font(Violet.text(17)).foregroundStyle(Violet.ink).lineLimit(1)
             }
             Spacer(minLength: 8)
+            HStack(alignment: .firstTextBaseline, spacing: 3) {
+                Text("\(mission.points)").font(Violet.display(26)).monospacedDigit()
+                Text("pt").font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
+            }
+            .foregroundStyle(Violet.ink)
             HStack(spacing: 7) {
                 if stage == "Building" { LiveDot() }
                 Text(stage).contentTransition(.opacity)
             }
-            .font(Violet.text(12.5))
+            .font(Violet.text(13))
             .foregroundStyle(Violet.ink)
-            .padding(.horizontal, 11)
-            .frame(height: 26)
+            .padding(.horizontal, 12)
+            .frame(height: 30)
             .background(Violet.pill.fill(Violet.fill))
             .animation(Violet.spring, value: stage)
         }
-        .padding(.leading, textInset - 4)
-        .padding(.trailing, 12)
-        .padding(.vertical, 10)
+        .padding(.leading, 12)
+        .padding(.trailing, 14)
+        .padding(.vertical, 12)
         .background(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Violet.raised))
         .overlay(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).strokeBorder(Violet.line, lineWidth: 1))
     }
@@ -956,101 +966,7 @@ private struct MissionBanner: View {
         if builds.contains(where: { $0.status == .running || $0.status == .queued }) { return "Building" }
         if builds.contains(where: { $0.status == .done }) { return "Built · share it to earn" }
         if builds.contains(where: { $0.status == .failed }) { return "Needs you" }
-        return mission.kind == .apps ? "Taken on" : "Planning"
+        return mission.kind == .apps ? "Starting" : "Planning"
     }
 }
 
-/// The phone beside a build: its Home, where the new app's tile comes up as the build goes, or the phone's own
-/// screen when the Mac is mirroring it. Click it to look closer.
-private struct PhonePeek: View {
-    let build: BuildCardState
-    let screen: NSImage?
-    let big: Bool
-
-    private var width: CGFloat { big ? 210 : 96 }
-    private var running: Bool { build.status == .running || build.status == .queued }
-
-    var body: some View {
-        VStack(spacing: 8) {
-            ZStack {
-                RoundedRectangle(cornerRadius: width * 0.16, style: .continuous).fill(Color(white: 0.06))
-                    .overlay(RoundedRectangle(cornerRadius: width * 0.16, style: .continuous).strokeBorder(.white.opacity(0.1), lineWidth: 1))
-                Group {
-                    if let screen {
-                        Image(nsImage: screen).resizable().scaledToFill()
-                    } else {
-                        home
-                    }
-                }
-                .frame(width: width - 6, height: width * 2.1 - 6)
-                .clipShape(RoundedRectangle(cornerRadius: width * 0.14, style: .continuous))
-            }
-            .frame(width: width, height: width * 2.1)
-            .environment(\.colorScheme, .dark)
-            .contentShape(Rectangle())
-            Text(caption).font(Violet.text(11.5)).foregroundStyle(Violet.inkFaint).fixedSize()
-                .contentTransition(.opacity)
-        }
-        .animation(Violet.glide, value: build.status)
-    }
-
-    private var caption: String {
-        if screen != nil { return "Your phone, live" }
-        switch build.status {
-        case .queued, .running: return "Coming to your phone"
-        case .done: return "On your phone"
-        default: return "Your phone"
-        }
-    }
-
-    /// Home as the phone draws it: tiles in a grid, the new one last
-    private var home: some View {
-        let tile = (width - 6 - 4 * gap) / 3
-        return ZStack(alignment: .top) {
-            Color(white: 0.11)
-            VStack(alignment: .leading, spacing: gap) {
-                Text("Home").font(.custom("SpaceGrotesk-Light", size: width * 0.11)).foregroundStyle(.white.opacity(0.85))
-                    .padding(.bottom, 2)
-                ForEach(0..<3, id: \.self) { r in
-                    HStack(spacing: gap) {
-                        ForEach(0..<3, id: \.self) { c in
-                            let i = r * 3 + c
-                            if i < 7 {
-                                RoundedRectangle(cornerRadius: tile * 0.24, style: .continuous).fill(.white.opacity(0.09))
-                                    .frame(width: tile, height: tile)
-                            } else if i == 7 {
-                                newTile(tile)
-                            } else {
-                                Color.clear.frame(width: tile, height: tile)
-                            }
-                        }
-                    }
-                }
-                if big {
-                    Text(build.title).font(.system(size: 11)).foregroundStyle(.white.opacity(0.6))
-                        .padding(.top, 2).transition(.opacity)
-                }
-            }
-            .padding(.top, width * 0.16)
-            .padding(.horizontal, gap)
-        }
-    }
-
-    private var gap: CGFloat { big ? 9 : 5 }
-
-    /// the new app's place: the ring at work while it is made, its tile once it is on the phone
-    @ViewBuilder private func newTile(_ size: CGFloat) -> some View {
-        ZStack {
-            if build.status == .done {
-                RoundedRectangle(cornerRadius: size * 0.24, style: .continuous).fill(.white)
-                    .overlay(Text(String(build.title.prefix(1))).font(.custom("SpaceGrotesk-Light", size: size * 0.5)).foregroundStyle(.black))
-                    .transition(.scale(scale: 0.6).combined(with: .opacity))
-            } else {
-                RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
-                    .strokeBorder(.white.opacity(0.35), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
-                if running { AgentRing(mode: .think).frame(width: size * 0.7, height: size * 0.7) }
-            }
-        }
-        .frame(width: size, height: size)
-    }
-}

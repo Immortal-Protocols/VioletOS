@@ -100,6 +100,8 @@ struct ConversationActions {
     var addModel: () -> Void = {}
     /// a new chat was opened
     var newChat: () -> Void = {}
+    /// the one thing that would let it answer (sign in to ChatGPT), shown under the composer
+    var fix: (label: String, run: () -> Void)?
 }
 
 // MARK: from the model
