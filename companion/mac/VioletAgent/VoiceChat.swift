@@ -54,6 +54,12 @@ final class VoiceChat: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
         phase = .off
     }
 
+    /// For `--preview … --voice`: voice chat on and listening, muted, without the microphone (to photograph it).
+    func pretend() {
+        muted = true
+        phase = .listening
+    }
+
     func toggleMute() {
         muted.toggle()
         if muted { pause?.cancel(); ears.cancel() } else if phase == .listening { ears.start() }

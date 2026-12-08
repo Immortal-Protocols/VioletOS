@@ -45,6 +45,7 @@ struct AgentScreen: View {
         .onAppear {
             focused = true
             voice.send = { actions.send($0) }
+            if PreviewScreen.requested != nil && CommandLine.arguments.contains("--voice") { voice.pretend() }
         }
         .onChange(of: dictation.text) { _, said in
             guard dictation.listening || !said.isEmpty else { return }
@@ -128,8 +129,9 @@ struct AgentScreen: View {
 
     private var speaking: Bool { state.live != nil || state.streaming != nil }
 
-    /// where the ring stands: with the agent at work, else with its latest reply
+    /// where the ring stands: over the composer in voice chat, with the agent at work, else with its latest reply
     private var ringAt: String? {
+        if voice.on { return "voice" }
         if speaking { return "presence" }
         for item in state.items.reversed() {
             if case .message(let user, _, _, _) = item.kind, !user { return item.id }
@@ -209,6 +211,10 @@ struct AgentScreen: View {
                 .onAppear { proxy.scrollTo("end", anchor: .bottom) }
             }
             VStack(spacing: 10) {
+                // in voice chat the ring comes down from the reply and sits over the composer, the face of the talk
+                if voice.on {
+                    ring(96).frame(maxWidth: .infinity).padding(.bottom, 4)
+                }
                 if state.readOnly {
                     HStack(spacing: 10) {
                         Text("An earlier chat. Your agent still remembers it.").font(Violet.text(13)).foregroundStyle(Violet.inkSoft)
