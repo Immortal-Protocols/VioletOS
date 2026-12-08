@@ -18,6 +18,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if let i = CommandLine.arguments.firstIndex(of: "--ring-frames"), i + 1 < CommandLine.arguments.count {
+            RingFrames.write(to: URL(fileURLWithPath: CommandLine.arguments[i + 1]))
+            exit(0)
+        }
         // `--app-icon DIR`: writes the ring icon and quits
         if let i = CommandLine.arguments.firstIndex(of: "--app-icon"), i + 1 < CommandLine.arguments.count {
             RingIcon.write(to: URL(fileURLWithPath: CommandLine.arguments[i + 1]))
