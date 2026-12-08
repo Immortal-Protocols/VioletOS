@@ -206,16 +206,44 @@ struct PairingGuide: View {
     private var code: String? { host.showingCode ?? (preview ? "violet-agent:preview" : nil) }
     private var relayDown: Bool { !preview && !host.relayUp && now.timeIntervalSince(shownAt) > 12 }
 
+    enum Path: String, CaseIterable { case phone = "Your phone", emulator = "The emulator" }
+    @State private var path: Path = .phone
+
     var body: some View {
         VStack(spacing: 0) {
             Text("Pair your Violet phone").font(Violet.display(34)).tracking(-0.34).foregroundStyle(Violet.ink)
-            Text("Scan this code with your phone. You do it once.")
+            Text(path == .phone ? "Scan this code with your phone. You do it once." : "The same Violet, as an emulator on this Mac.")
                 .font(Violet.text(15)).foregroundStyle(Violet.inkSoft).padding(.top, 8)
+            // one way at a time: your phone, or the emulator
+            HStack(spacing: 2) {
+                ForEach(Path.allCases, id: \.self) { p in
+                    Button { path = p } label: {
+                        Text(p.rawValue).font(Violet.text(13)).foregroundStyle(path == p ? Violet.ink : Violet.inkSoft)
+                            .padding(.horizontal, 14).frame(height: 28)
+                            .background { if path == p { Violet.pill.fill(Violet.raised) } }
+                            .contentShape(Violet.pill)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(3)
+            .background(Violet.pill.fill(Violet.fill))
+            .padding(.top, 26)
+            if path == .phone { phone } else { emulatorPath }
+        }
+        .frame(maxWidth: .infinity)
+        .onAppear { if !preview { shownAt = Date(); if host.showingCode == nil { host.showCode() } } }
+        .onDisappear { if !preview { host.cancelCode() } }
+        .onReceive(tick) { now = $0 }
+    }
+
+    private var phone: some View {
+        VStack(spacing: 0) {
             ZStack {
                 RoundedRectangle(cornerRadius: 28, style: .continuous).fill(Color.white)
                 if !host.pairingKeysAvailable && !preview {
-                    Text("This Mac can’t open its pairing keys. Unlock the login Keychain, then open Violet again.")
-                        .font(Violet.text(13)).foregroundStyle(Color.black.opacity(0.6)).multilineTextAlignment(.center).padding(24)
+                    Text("This copy of Violet can’t read the pairing keys in your Keychain (it is a test build, signed differently). Open the Violet you installed to pair.")
+                        .font(Violet.text(13)).foregroundStyle(Color.black.opacity(0.6)).multilineTextAlignment(.center).padding(26)
                 } else if let code, let png = qrPNG(code), let image = NSImage(data: png) {
                     Image(nsImage: image).interpolation(.none).resizable().padding(22)
                         .opacity(relayDown ? 0.12 : 1)
@@ -228,7 +256,7 @@ struct PairingGuide: View {
                 }
             }
             .frame(width: 236, height: 236)
-            .padding(.top, 34)
+            .padding(.top, 30)
             .animation(.easeOut(duration: 0.25), value: code)
             keys("On your phone", ["Ask the agent", "Scan the Mac’s code"]).padding(.top, 24)
             if relayDown {
@@ -239,25 +267,19 @@ struct PairingGuide: View {
                 }
                 .padding(.top, 16)
             }
-            HStack(spacing: 14) {
-                Rectangle().fill(Violet.line).frame(height: 1)
-                Text("or").font(Violet.text(12.5)).foregroundStyle(Violet.inkFaint)
-                Rectangle().fill(Violet.line).frame(height: 1)
-            }
-            .frame(width: 320)
-            .padding(.top, 44)
+        }
+    }
+
+    private var emulatorPath: some View {
+        VStack(spacing: 0) {
+            EmulatorScreen(emulator: emulator, still: !emulator.on).frame(width: 214, height: 462).padding(.top, 30)
             if emulator.on {
-                keys("On the emulator", ["Ask the agent", "Connect to this Mac"]).padding(.top, 22)
+                keys("On it", ["Ask the agent", "Connect to this Mac"]).padding(.top, 22)
             } else {
-                Button { emulator.start(); showPhone() } label: { Label("Use the emulator on this Mac", systemImage: "iphone") }
-                    .buttonStyle(Pill(kind: .raised, height: 36))
-                    .padding(.top, 22)
+                Button { emulator.start() } label: { Label("Start the emulator", systemImage: "power") }
+                    .buttonStyle(Pill(kind: .dark, height: 36)).padding(.top, 22)
             }
         }
-        .frame(maxWidth: .infinity)
-        .onAppear { if !preview { shownAt = Date(); if host.showingCode == nil { host.showCode() } } }
-        .onDisappear { if !preview { host.cancelCode() } }
-        .onReceive(tick) { now = $0 }
     }
 
     /// "On your phone: [Ask the agent] then [Scan the Mac’s code]": the keys as the phone shows them

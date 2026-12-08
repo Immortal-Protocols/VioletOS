@@ -107,23 +107,25 @@ struct AppsPage: View {
                 }
                 Text("On your phone").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
                     .padding(.top, 30).padding(.bottom, 12)
-                LazyVGrid(columns: Array(repeating: GridItem(.fixed(76), spacing: 20, alignment: .top), count: 6), alignment: .leading, spacing: 22) {
+                // the phone's apps as its Home has them: one panel, soft tiles, no outlines
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 80, maximum: 104), spacing: 4, alignment: .top)], spacing: 20) {
                     ForEach(BuiltInApp.all) { app in
                         Button(action: showPhone) {
-                            VStack(spacing: 7) {
-                                Image(systemName: app.symbol).font(.system(size: 21, weight: .light)).foregroundStyle(Violet.ink)
-                                    .frame(width: 60, height: 60)
-                                    .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Violet.raised))
-                                    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Violet.line, lineWidth: 1))
+                            VStack(spacing: 8) {
+                                Image(systemName: app.symbol).font(.system(size: 20, weight: .light)).foregroundStyle(Violet.ink)
+                                    .frame(width: 54, height: 54)
+                                    .background(RoundedRectangle(cornerRadius: 15, style: .continuous).fill(Violet.fill))
                                 Text(app.name).font(Violet.text(12)).foregroundStyle(Violet.inkSoft).lineLimit(1)
                             }
-                            .frame(width: 76)
+                            .frame(maxWidth: .infinity)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(PressScale())
                         .help("Open the phone to try \(app.name)")
                     }
                 }
+                .padding(.vertical, 22).padding(.horizontal, 14)
+                .background(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Violet.raised))
             }
             .padding(.top, 72)
             .padding(.horizontal, textInset)
@@ -195,7 +197,8 @@ struct BuiltInApp: Identifiable {
     var id: String { name }
 
     static let all: [BuiltInApp] = [
-        BuiltInApp(name: "Agent", symbol: "circle.dotted"), BuiltInApp(name: "Music", symbol: "music.note"),
+        // (the agent is not a tile: it is the Ask the agent bar on Home)
+        BuiltInApp(name: "Music", symbol: "music.note"),
         BuiltInApp(name: "Recorder", symbol: "waveform"), BuiltInApp(name: "Compass", symbol: "location.north.circle"),
         BuiltInApp(name: "Calculator", symbol: "plus.forwardslash.minus"), BuiltInApp(name: "Notes", symbol: "note.text"),
         BuiltInApp(name: "Maps", symbol: "map"), BuiltInApp(name: "Health", symbol: "heart"),

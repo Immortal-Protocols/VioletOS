@@ -264,19 +264,20 @@ struct MissionsPage: View {
                                    toggle: { withAnimation(.spring(response: 0.34, dampingFraction: 1)) { open = open == m.id ? nil : m.id } },
                                    copy: { copy(m) }, takeOn: { takeOn(m) })
                     }
-                    .transition(.opacity)
                 }
             }
             .background(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Violet.raised))
-            .animation(.easeOut(duration: 0.16), value: kind)
+
         }
     }
 
     /// a filter: the chosen one turns dark at once (nothing slides)
     private func filter(_ k: Mission.Kind?, _ title: String) -> some View {
         Button {
-            kind = k
-            open = nil
+            // the list swaps at once: no cross-fade for an opening row to be caught in
+            var swap = Transaction()
+            swap.disablesAnimations = true
+            withTransaction(swap) { kind = k; open = nil }
         } label: {
             Text(title)
                 .font(Violet.text(13))
@@ -370,9 +371,16 @@ private struct MissionRow: View {
     }
 
     private var details: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            block("The problem", mission.problem)
-            block("What to build", mission.solution)
+        VStack(alignment: .leading, spacing: 12) {
+            // the problem and what to build, side by side in one quiet box
+            HStack(alignment: .top, spacing: 18) {
+                block("The problem", mission.problem)
+                Rectangle().fill(Violet.line).frame(width: 1)
+                block("What to build", mission.solution)
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: Look.current == .violet ? 6 : 14, style: .continuous).fill(Violet.fill))
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text("The prompt").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
@@ -405,9 +413,10 @@ private struct MissionRow: View {
     private func block(_ title: String, _ text: String) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(title).font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
-            Text(text).font(Violet.text(14)).foregroundStyle(Violet.ink).lineSpacing(3)
+            Text(text).font(Violet.text(13.5)).foregroundStyle(Violet.ink).lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     /// a moment of the ring at work on the key, then the mission's chat opens

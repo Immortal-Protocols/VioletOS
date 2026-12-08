@@ -37,10 +37,11 @@ final class MacChat: ObservableObject {
     static let instructions = """
     You are Violet, the agent of the Violet phone (VioletOS, an open phone system on seL4). You are talking in the \
     Violet app on the user's Mac. Answer in a few plain sentences, as you would say them aloud: no headings, no \
-    tables, no markdown. When they ask for an app for their phone, say briefly what you would make (one screen, what \
-    a tap does), then end your answer with one last line of exactly this form, which the app turns into a card with \
-    a Build button: BUILD: <short app name> | <one sentence: what it does and how it is played or used>. Write that \
-    line only when you propose an app; never explain it. The app builds it on their phone or on the VioletOS \
+    tables, no markdown. When they ask for a new app for their phone, say briefly what you would make (one screen, \
+    what a tap does), then end that answer with one last line of exactly this form, which the app turns into a card \
+    with a Build button: BUILD: <short app name> | <one sentence: what it does and how it is used>. Write that line \
+    once per app: never again for an app you already proposed, never in follow-ups, questions or small talk, and \
+    never explain it. The app builds it on their phone or on the VioletOS \
     emulator once one is paired, so do not say you cannot build. Be warm and direct.
     """
 
@@ -207,6 +208,109 @@ final class MacChat: ObservableObject {
         }
     }
 
+    // MARK: building without a phone
+
+    /// An app written on this Mac while no phone can build it: Codex writes its real source in a folder of its own,
+    /// and the chat shows each step and the code as it is written. It goes on the phone (or the emulator) once one
+    /// is paired, built there by the phone's own builder.
+    struct MacBuild: Identifiable {
+        let id: String
+        let title: String
+        let brief: String
+        let started: Date
+        let folder: URL
+        var steps: [String] = []
+        var detail = "Starting the writer"
+        var status: BuildCardState.Status = .running
+        var position: Double = 1
+    }
+
+    @Published private(set) var builds: [MacBuild] = []
+    private var writers: [String: Codex] = [:]
+
+    func build(title: String, brief: String) {
+        guard !builds.contains(where: { $0.title == title && $0.status == .running }) else { return }
+        guard let binary = Codex.cloudBinary() else { status = .failed("Codex isn’t on this Mac, so nothing can be written here."); return }
+        let id = UUID().uuidString
+        let slug = title.lowercased().filter { $0.isLetter || $0.isNumber }
+        let folder = workspace.deletingLastPathComponent().appendingPathComponent("mac-builds/\(slug)-\(id.prefix(6))")
+        try? FileManager.default.createDirectory(at: folder.deletingLastPathComponent(), withIntermediateDirectories: true)
+        // the phone builder's workspace, as it starts (its AGENTS.md, build tools and examples): a clone, so it costs nothing
+        let template = AppDelegate.shared.repo.appendingPathComponent("build/agent-workspace-template")
+        if (try? FileManager.default.copyItem(at: template, to: folder)) == nil {
+            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        builds.append(MacBuild(id: id, title: title, brief: brief, started: Date(), folder: folder))
+        let login = CodexLogin(home: codexHome, binary: binary)
+        try? login.prepare()
+        let repo = AppDelegate.shared.repo.path
+        // the phone builder's own permissions: write only in this folder, no network, the rest read-only
+        let c = Codex("builder", workspace: folder, instructions: """
+        You write one small app for VioletOS, an open phone system, in this workspace: follow its AGENTS.md and its \
+        examples (the VioletOS repository, read-only, is at \(repo)). Write the app's source in apps/, readable and \
+        complete, one screen. Do not install it: Violet Agent builds and installs it on the phone once one is paired. \
+        End with one short sentence saying what you made.
+        """, tools: [], effort: "medium")
+        c.architecture = "aarch64"
+        c.onLog = { NSLog("Violet writer: %@", $0) }
+        c.onProgress = { [weak self] p in NSLog("Violet writer step: %@", p); self?.updateBuild(id) { b in
+            if b.steps.last != p { b.steps.append(p) }
+            b.steps = Array(b.steps.suffix(12))
+            b.detail = "Writing it"
+            b.position = 2
+        } }
+        c.onActivity = { [weak self] a in if a == "thinking" { self?.updateBuild(id) { if $0.steps.isEmpty { $0.detail = "Reading how Violet apps are made" } } } }
+        c.onMessage = { [weak self] _, text in NSLog("Violet writer says: %@", text); self?.updateBuild(id) { $0.detail = text } }
+        c.onTurnEnd = { [weak self] ok in
+            guard let self else { return }
+            NSLog("Violet writer: turn ended (%@)", ok ? "done" : "failed")
+            // the turn can end "completed" with nothing written (its tools could not start): that is a failure
+            let wrote = SourcePeek.newest(in: folder, since: self.builds.first { $0.id == id }?.started.addingTimeInterval(-1) ?? Date()) != nil
+            self.updateBuild(id) { b in
+                b.status = ok && wrote ? .done : .failed
+                b.position = ok && wrote ? 3 : 2
+                if ok && wrote { b.steps.append("Wrote it on this Mac") }
+                else if ok { b.detail = "Codex on this Mac couldn’t run its tools, so nothing was written. It needs its code-mode helper (codex-code-mode-host), which this copy of Violet doesn’t bundle." }
+            }
+            self.writers[id]?.stop()
+            self.writers[id] = nil
+        }
+        writers[id] = c
+        c.start(login: login, account: { _ in }, ready: { [weak self, weak c] error in
+            guard let self else { return }
+            if let error {
+                NSLog("Violet writer: could not start: %@", error)
+                self.updateBuild(id) { $0.status = .failed; $0.detail = error }
+                return
+            }
+            NSLog("Violet writer: started for %@", title)
+            self.updateBuild(id) { $0.detail = "Reading how Violet apps are made" }
+            c?.say("Write this app: \(title). \(brief)")
+        })
+    }
+
+    private var handed: Set<String> = []
+
+    /// Gives the apps written here to a phone that can build them, once each.
+    func handOff(_ build: (String, String) -> Void) {
+        for b in builds where b.status == .done && !handed.contains(b.id) {
+            handed.insert(b.id)
+            build(b.title, b.brief)
+        }
+    }
+
+    func stopBuild(_ id: String) {
+        writers[id]?.interrupt()
+        writers[id]?.stop()
+        writers[id] = nil
+        updateBuild(id) { $0.status = .stopped; $0.detail = "Stopped." }
+    }
+
+    private func updateBuild(_ id: String, _ change: (inout MacBuild) -> Void) {
+        guard let i = builds.firstIndex(where: { $0.id == id }) else { return }
+        change(&builds[i])
+    }
+
     /// what to say under the composer, if anything
     var notice: String? {
         switch status {
@@ -218,13 +322,26 @@ final class MacChat: ObservableObject {
 
     /// The conversation's items, for the view.
     var items: [ConversationItem] {
-        lines.flatMap { l -> [ConversationItem] in
-            var out = [ConversationItem(id: l.id, at: l.at, kind: .message(user: l.user, text: l.text, linkURL: nil, linkLabel: nil))]
-            if let title = l.proposal {
+        // only the latest proposal of each app stands in the chat, and none once that app is being built
+        let latest = Dictionary(lines.compactMap { l in l.proposal.map { ($0, l.id) } }, uniquingKeysWith: { _, b in b })
+        let building = Set(builds.map(\.title))
+        var out: [ConversationItem] = []
+        for l in lines {
+            out.append(ConversationItem(id: l.id, at: l.at, kind: .message(user: l.user, text: l.text, linkURL: nil, linkLabel: nil)))
+            if let title = l.proposal, latest[title] == l.id, !building.contains(title) {
                 out.append(ConversationItem(id: l.id + "-build", at: l.at.addingTimeInterval(0.001), kind: .proposal(title: title, brief: l.brief ?? title)))
             }
-            return out
         }
+        for b in builds {
+            var card = BuildCardState(title: b.title, status: b.status, position: b.position, detail: b.detail, steps: b.steps,
+                                      seconds: b.status == .running ? nil : Date().timeIntervalSince(b.started),
+                                      started: b.status == .running ? b.started : nil, canStop: b.status == .running,
+                                      retryLabel: b.status == .failed || b.status == .stopped ? "try again" : nil)
+            card.code = SourcePeek.newest(in: b.folder, since: b.started.addingTimeInterval(-1))
+            card.installed = false
+            out.append(ConversationItem(id: b.id, at: b.started, kind: .build(card)))
+        }
+        return out.sorted { $0.at < $1.at }
     }
 }
 
@@ -268,6 +385,13 @@ struct MacConversation: View {
         a.removeQueued = { chat.remove($0) }
         a.newChat = { chat.newChat() }
         a.pair = pair
+        // no phone: the app is written on this Mac, with the emulator started for when it connects
+        a.build = { title, brief in
+            chat.build(title: title, brief: brief)
+            if !Emulator.shared.on { Emulator.shared.start() }
+        }
+        a.stopBuild = { chat.stopBuild($0) }
+        a.retryBuild = { id in if let b = chat.builds.first(where: { $0.id == id }) { chat.build(title: b.title, brief: b.brief) } }
         a.addModel = { if chat.status == .signIn { chat.signIn() } else { pair() } }
         if chat.status == .signIn { a.fix = ("Sign in to ChatGPT", { chat.signIn() }) }
         return a

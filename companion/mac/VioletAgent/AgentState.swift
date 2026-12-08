@@ -84,6 +84,8 @@ struct BuildCardState: Equatable {
     var retryLabel: String?
     /// the source as it is being written, when the Mac can read it
     var code: String?
+    /// on the phone at the end (false: written on the Mac, waiting for a phone to install it on)
+    var installed = true
 }
 
 struct ApprovalState: Equatable {
@@ -226,6 +228,11 @@ struct LiveConversation: View {
             if let phone = model.phone { PhoneDetails(model: model, phone: phone, pair: pair) }
         }
         .sheet(isPresented: $addingModel) { AddModelSheet(model: model, close: { addingModel = false }) }
+        // apps written on this Mac before the phone was paired are built on it now, by its own builder
+        .task {
+            try? await Task.sleep(for: .seconds(4))
+            if model.canBuildApps { mac.handOff { model.buildApp(title: $0, brief: $1) } }
+        }
     }
 
     private var sidebarPhone: SidebarPhone {

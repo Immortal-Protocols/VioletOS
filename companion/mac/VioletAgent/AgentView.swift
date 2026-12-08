@@ -839,7 +839,8 @@ private struct BuildRow: View {
                 codeOr(StepPill(text: liveStep, done: false), writes: build.code != nil).transition(.resolve)
             }
             if build.status == .done {
-                StepPill(text: "On your phone, with its own tile on Home", done: true).transition(.resolve)
+                StepPill(text: build.installed ? "On your phone, with its own tile on Home" : "It goes on your phone once one is connected",
+                         done: build.installed).transition(.resolve)
             }
             if build.status == .failed || build.status == .stopped, !build.detail.isEmpty {
                 Text(build.detail).font(Violet.text(13)).foregroundStyle(Violet.inkSoft).padding(.top, 2)
@@ -847,8 +848,12 @@ private struct BuildRow: View {
             HStack(spacing: 6) {
                 switch build.status {
                 case .done:
-                    Button(action: showPhone) { Label("Open it on the phone", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark, height: 34))
-                    Button("Share to the store", action: share).buttonStyle(Pill(kind: .raised, height: 34))
+                    if build.installed {
+                        Button(action: showPhone) { Label("Open it on the phone", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark, height: 34))
+                        Button("Share to the store", action: share).buttonStyle(Pill(kind: .raised, height: 34))
+                    } else {
+                        Button(action: showPhone) { Label("Connect the emulator", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark, height: 34))
+                    }
                 case .failed, .stopped:
                     if let label = build.retryLabel { Button(label.prefix(1).uppercased() + label.dropFirst(), action: retry).buttonStyle(Pill(kind: .dark)) }
                 case .running, .queued:
@@ -883,8 +888,8 @@ private struct BuildRow: View {
     private var label: String {
         switch build.status {
         case .queued: return "Waiting"
-        case .running: return "Building"
-        case .done: return "Built"
+        case .running: return build.installed ? "Building" : "Writing"
+        case .done: return build.installed ? "Built" : "Written"
         case .failed: return "Needs you"
         case .stopped: return "Stopped"
         }
@@ -1064,7 +1069,9 @@ private struct ChapterRail: View {
                             .frame(width: width(i), height: 2)
                     }
                 }
-                .padding(.vertical, top).padding(.leading, 18).padding(.trailing, 4)
+                .padding(.vertical, top).padding(.trailing, 4)
+                // a fixed hover area: the lines grow inside it, so the pointer never falls out of it and back
+                .frame(width: 44, alignment: .trailing)
                 .contentShape(Rectangle())
                 .onContinuousHover { phase in
                     switch phase {
@@ -1076,7 +1083,7 @@ private struct ChapterRail: View {
                 .animation(.easeOut(duration: 0.12), value: pointer)
                 if let over {
                     card(chapters[over])
-                        .offset(x: -46, y: max(0, top + CGFloat(over) * step - 18))
+                        .offset(x: -54, y: max(0, top + CGFloat(over) * step - 18))
                         .allowsHitTesting(false)
                         .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .trailing)))
                 }

@@ -21,6 +21,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         AppDelegate.shared.start()
         // `--emulator`: the VioletOS emulator starts with the app
         if CommandLine.arguments.contains("--emulator") { Emulator.shared.start() }
+        // `--write-app "Title|what it is"`: the Mac writes that app at once (to check the writer without the window)
+        let args = CommandLine.arguments
+        if let i = args.firstIndex(of: "--write-app"), i + 1 < args.count {
+            let parts = args[i + 1].split(separator: "|", maxSplits: 1).map(String.init)
+            MacChat.shared.build(title: parts[0], brief: parts.count > 1 ? parts[1] : parts[0])
+        }
         Snapshot.runIfAsked {
             if let screen = PreviewScreen.requested { AnyView(PreviewRoot(host: AppDelegate.shared, first: screen)) }
             else { AnyView(AgentWindow(host: AppDelegate.shared)) }
