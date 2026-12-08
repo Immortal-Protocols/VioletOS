@@ -11,19 +11,33 @@ extern unsigned long read_cntfrq(void);
 #endif
 #endif
 
-static uint64_t ipa_now_us(void)
+static uint64_t ipa_now_ticks(void)
 {
 #if defined(FOGONA_RADIO) && !defined(FG_HOST_TEST)
-    unsigned long freq = read_cntfrq();
-    if (freq == 0ul) return 0ull;
-    unsigned long cnt = read_counter();
-    return ((uint64_t)(cnt / freq) * 1000000ull) +
-           (((uint64_t)(cnt % freq) * 1000000ull) / freq);
+    return (uint64_t)read_counter();
 #elif defined(FG_HOST_TEST)
     extern unsigned long fg_modem_now_ms(void);
     return (uint64_t)fg_modem_now_ms() * 1000ull;
 #else
     return 0ull;
+#endif
+}
+
+static uint32_t ipa_ticks_to_us(uint64_t dt, uint64_t *freq_cache)
+{
+#if defined(FOGONA_RADIO) && !defined(FG_HOST_TEST)
+    uint64_t freq = *freq_cache;
+    if (freq == 0ull) {
+        freq = (uint64_t)read_cntfrq();
+        *freq_cache = freq;
+    }
+    if (freq == 0ull) return 0u;
+    uint64_t us = ((dt / freq) * 1000000ull) +
+                  (((dt % freq) * 1000000ull) / freq);
+    return (us > 0xffffffffull) ? 0xffffffffu : (uint32_t)us;
+#else
+    (void)freq_cache;
+    return (dt > 0xffffffffull) ? 0xffffffffu : (uint32_t)dt;
 #endif
 }
 
@@ -33,7 +47,6 @@ _Static_assert(sizeof(struct FgGsiEvent) == 16u, "GSI Event must be 16 bytes");
 enum {
     GSI_CHANNEL_TYPE_GPI   = 0x2u,
     GSI_EVT_TYPE_GPI       = 0x2u,
-    GSI_RING_BYTES         = FG_IPA_TRE_COUNT * 16u,
     FG_IPA_RING_STRIDE     = 4096u,
 
     DMA_OFF_TX_RINGS       = 0x00000u,
@@ -42,13 +55,20 @@ enum {
     DMA_OFF_RX_BUFS        = DMA_OFF_TX_BUFS + FG_IPA_TX_SLOTS * FG_IPA_BUF_STRIDE,
     DMA_OFF_CMD_SCRATCH    = DMA_OFF_RX_BUFS + FG_IPA_RX_SLOTS * FG_IPA_BUF_STRIDE,
     DMA_OFF_LAN_RX_BUFS    = DMA_OFF_CMD_SCRATCH + 0x4000u,
-    DMA_OFF_END            = DMA_OFF_LAN_RX_BUFS + FG_IPA_RX_SLOTS * FG_IPA_BUF_STRIDE,
+    DMA_OFF_END            = DMA_OFF_LAN_RX_BUFS + FG_IPA_LAN_RX_SLOTS * FG_IPA_BUF_STRIDE,
 
     RX_SW_QUEUE_CAP        = 8u,
     QMI_SCRATCH_CAP        = 1600u,
 };
 
-_Static_assert(DMA_OFF_END <= FG_IPA_DMA_MIN_BYTES, "IPA DMA layout exceeds minimum arena");
+_Static_assert(FG_IPA_TRE_COUNT * 16u <= FG_IPA_RING_STRIDE, "GSI TRE ring exceeds stride");
+_Static_assert(FG_IPA_LAN_TRE_COUNT == FG_IPA_LAN_RX_SLOTS, "LAN RX ring/slot mismatch");
+_Static_assert(FG_IPA_RX_SLOTS == FG_IPA_TRE_COUNT, "MODEM RX ring/slot mismatch");
+_Static_assert(FG_IPA_TX_MAX_INFLIGHT < FG_IPA_TX_SLOTS &&
+               FG_IPA_TX_MAX_INFLIGHT < FG_IPA_TRE_COUNT,
+               "TX max inflight must stay below ring and slot counts");
+_Static_assert(DMA_OFF_END <= FG_IPA_DMA_MIN_BYTES && DMA_OFF_END <= FG_IPA_DMA_BYTES,
+               "IPA DMA layout exceeds arena");
 
 struct FgIpaChannelRing {
     uint16_t head;
@@ -120,12 +140,18 @@ struct FgIpaState {
     uint8_t post_wda_rb_logged;
     uint8_t awaiting_rx_rsp;
     uint32_t lat_log_cnt;
-    uint64_t last_tx_submit_us;
-    uint64_t pending_tx_rx_start_us;
-    uint64_t tx_submit_us[FG_IPA_TRE_COUNT];
+    uint64_t cntfrq;
+    uint64_t last_tx_submit_ticks;
+    uint64_t pending_tx_rx_start_ticks;
+    uint64_t tx_submit_ticks[FG_IPA_TRE_COUNT];
     uint8_t tx_submit_armed[FG_IPA_TRE_COUNT];
-    uint64_t last_poll_us;
+    uint64_t last_poll_ticks;
+    uint64_t max_poll_gap_ticks;
     uint8_t poll_ts_armed;
+    uint16_t tx_buf_seq;
+    uint8_t tx_batch_active;
+    uint8_t tx_db_pending;
+    uint8_t tx_batch_count;
     uint8_t tx_track_head;
     uint8_t rx_track_head;
     uint16_t last_lat_port;
@@ -147,6 +173,8 @@ struct FgIpaState {
     uint8_t rx_sw_tail;
     uint8_t rx_sw_count;
 
+    _Alignas(8) uint8_t rx_stage[FG_IPA_BUF_STRIDE];
+    _Alignas(8) uint8_t tx_stage[FG_IPA_BUF_STRIDE];
     uint8_t qmi_buf[QMI_SCRATCH_CAP];
 };
 
@@ -225,10 +253,15 @@ static void latch_modem_resetting(void)
     s_ipa.post_wda_rb_logged = 0u;
     s_ipa.stats.reg_readback_valid = 0u;
     s_ipa.awaiting_rx_rsp = 0u;
-    s_ipa.last_tx_submit_us = 0ull;
-    s_ipa.pending_tx_rx_start_us = 0ull;
-    s_ipa.last_poll_us = 0ull;
+    s_ipa.last_tx_submit_ticks = 0ull;
+    s_ipa.pending_tx_rx_start_ticks = 0ull;
+    s_ipa.last_poll_ticks = 0ull;
+    s_ipa.max_poll_gap_ticks = 0ull;
     s_ipa.poll_ts_armed = 0u;
+    s_ipa.tx_buf_seq = 0u;
+    s_ipa.tx_batch_active = 0u;
+    s_ipa.tx_db_pending = 0u;
+    s_ipa.tx_batch_count = 0u;
     s_ipa.tx_track_head = 0u;
     s_ipa.rx_track_head = 0u;
     s_ipa.last_lat_port = 0u;
@@ -362,10 +395,70 @@ static uint64_t rx_slot_iova(uint16_t idx)
            (uint64_t)(idx % FG_IPA_RX_SLOTS) * FG_IPA_BUF_STRIDE;
 }
 
+static inline uint16_t ch_tre_count(uint32_t ch_id)
+{
+    return (ch_id == FG_IPA_CH_AP_LAN_RX) ? (uint16_t)FG_IPA_LAN_TRE_COUNT : (uint16_t)FG_IPA_TRE_COUNT;
+}
+
+static inline uint32_t ch_ring_bytes(uint32_t ch_id)
+{
+    return (uint32_t)ch_tre_count(ch_id) * 16u;
+}
+
+static void ipa_dma_copy_from_dev(uint8_t *dst, const volatile uint8_t *src, uint16_t len)
+{
+    uint16_t off = 0u;
+    if ((((uintptr_t)dst | (uintptr_t)src) & 7u) == 0u) {
+        const volatile uint64_t *s64 = (const volatile uint64_t *)(const volatile void *)src;
+        uint64_t *d64 = (uint64_t *)(void *)dst;
+        uint16_t n8 = (uint16_t)(len >> 3);
+        for (uint16_t i = 0u; i < n8; ++i)
+            d64[i] = s64[i];
+        off = (uint16_t)(n8 << 3);
+    }
+    while (off < len) {
+        dst[off] = src[off];
+        off++;
+    }
+}
+
+static void ipa_dma_copy_to_dev(volatile uint8_t *dst, const uint8_t *src, uint16_t len)
+{
+    uint16_t off = 0u;
+    if ((((uintptr_t)dst | (uintptr_t)src) & 7u) == 0u) {
+        volatile uint64_t *d64 = (volatile uint64_t *)(volatile void *)dst;
+        const uint64_t *s64 = (const uint64_t *)(const void *)src;
+        uint16_t n8 = (uint16_t)(len >> 3);
+        for (uint16_t i = 0u; i < n8; ++i)
+            d64[i] = s64[i];
+        off = (uint16_t)(n8 << 3);
+    }
+    while (off < len) {
+        dst[off] = src[off];
+        off++;
+    }
+}
+
+static void ipa_dma_zero_dev(volatile uint8_t *dst, uint32_t len)
+{
+    uint32_t off = 0u;
+    if (((uintptr_t)dst & 7u) == 0u) {
+        volatile uint64_t *d64 = (volatile uint64_t *)(volatile void *)dst;
+        uint32_t n8 = len >> 3;
+        for (uint32_t i = 0u; i < n8; ++i)
+            d64[i] = 0ull;
+        off = n8 << 3;
+    }
+    while (off < len) {
+        dst[off] = 0u;
+        off++;
+    }
+}
+
 static uint64_t lan_rx_slot_iova(uint16_t idx)
 {
     return s_ipa.cfg.dma_iova + DMA_OFF_LAN_RX_BUFS +
-           (uint64_t)(idx % FG_IPA_RX_SLOTS) * FG_IPA_BUF_STRIDE;
+           (uint64_t)(idx % FG_IPA_LAN_RX_SLOTS) * FG_IPA_BUF_STRIDE;
 }
 
 static inline void ipa_put_le32(uint8_t *p, uint32_t v)
@@ -384,7 +477,8 @@ static inline void ipa_put_le64(uint8_t *p, uint64_t v)
 
 static void gsi_ring_ch_doorbell(uint32_t ch_id)
 {
-    uint32_t idx = s_ipa.ch[ch_id].head % FG_IPA_TRE_COUNT;
+    uint16_t n_tre = ch_tre_count(ch_id);
+    uint32_t idx = s_ipa.ch[ch_id].head % n_tre;
     uint64_t db_addr = ch_tre_ring_iova(ch_id) + (uint64_t)idx * 16u;
     uint32_t db_off = ch_id * GSI_REG_DOORBELL_STRIDE;
     gsi_reg_write32(GSI_REG_CH_DOORBELL_HI_BASE + db_off, (uint32_t)(db_addr >> 32));
@@ -393,7 +487,8 @@ static void gsi_ring_ch_doorbell(uint32_t ch_id)
 
 static void gsi_ring_ev_doorbell(uint32_t ev_id, uint16_t next_unused)
 {
-    uint32_t last_done = (uint32_t)((next_unused + FG_IPA_TRE_COUNT - 1u) % FG_IPA_TRE_COUNT);
+    uint16_t n_tre = ch_tre_count(ev_id);
+    uint32_t last_done = (uint32_t)((next_unused + n_tre - 1u) % n_tre);
     uint64_t db_addr = ev_ring_iova(ev_id) + (uint64_t)last_done * 16u;
     uint32_t db_off = ev_id * GSI_REG_DOORBELL_STRIDE;
     /* Hardware latches 64-bit event ring pointer on LO write, so write HI first. */
@@ -484,6 +579,8 @@ static int gsi_program_channel_and_event(uint32_t ch_id, int toward_ipa)
     s_ipa.ch[ch_id].head = 0u;
     s_ipa.ch[ch_id].tail = 0u;
     s_ipa.ch[ch_id].ev_tail = 0u;
+    if (ch_id == FG_IPA_CH_AP_MODEM_TX) s_ipa.tx_buf_seq = 0u;
+    uint32_t ring_bytes = ch_ring_bytes(ch_id);
 
     /* Match Linux gsi_channel_setup_one(): ALLOCATE first, then program context, then START. */
     gsi_reg_write32(GSI_REG_EV_CH_CMD, (GSI_EVT_CMD_ALLOCATE << 24) | ch_id);
@@ -495,7 +592,7 @@ static int gsi_program_channel_and_event(uint32_t ch_id, int toward_ipa)
 
     gsi_reg_write32(GSI_REG_EV_CNTXT_0_BASE + ev_off,
                     GSI_EVT_TYPE_GPI | (1u << 16) | (16u << 24));
-    gsi_reg_write32(GSI_REG_EV_CNTXT_1_BASE + ev_off, GSI_RING_BYTES);
+    gsi_reg_write32(GSI_REG_EV_CNTXT_1_BASE + ev_off, ring_bytes);
     gsi_reg_write32(GSI_REG_EV_CNTXT_2_BASE + ev_off, (uint32_t)ev_iova);
     gsi_reg_write32(GSI_REG_EV_CNTXT_3_BASE + ev_off, (uint32_t)(ev_iova >> 32));
     gsi_reg_write32(GSI_REG_EV_CNTXT_8_BASE + ev_off, 0u);
@@ -513,7 +610,7 @@ static int gsi_program_channel_and_event(uint32_t ch_id, int toward_ipa)
     gsi_reg_write32(GSI_REG_CH_CNTXT_0_BASE + ch_off,
                     GSI_CHANNEL_TYPE_GPI | ((toward_ipa ? 1u : 0u) << 3) |
                     (ch_id << 14) | (16u << 24));
-    gsi_reg_write32(GSI_REG_CH_CNTXT_1_BASE + ch_off, GSI_RING_BYTES);
+    gsi_reg_write32(GSI_REG_CH_CNTXT_1_BASE + ch_off, ring_bytes);
     gsi_reg_write32(GSI_REG_CH_CNTXT_2_BASE + ch_off, (uint32_t)ch_iova);
     gsi_reg_write32(GSI_REG_CH_CNTXT_3_BASE + ch_off, (uint32_t)(ch_iova >> 32));
     gsi_reg_write32(GSI_REG_CH_QOS_BASE + ch_off,
@@ -573,7 +670,7 @@ static int gsi_alloc_modem_channel(uint32_t modem_ch_id)
 static void gsi_prime_rx_channel(uint32_t ch_id)
 {
     volatile struct FgGsiTre *ring = ch_tre_ring_virt(ch_id);
-    uint16_t count = FG_IPA_TRE_COUNT - 1u;
+    uint16_t count = (uint16_t)(ch_tre_count(ch_id) - 1u);
     int is_lan = (ch_id == FG_IPA_CH_AP_LAN_RX);
 
     for (uint16_t i = 0u; i < count; i++) {
@@ -714,12 +811,12 @@ static uint32_t build_gsi_rx_diag_word(void)
     return (tx_c << 24) | (lan_c << 16) | (mdm_c << 8) | cmd_c;
 }
 
-static uint32_t pack_gsi_slot_byte(uint32_t ptr_lo, uint64_t ring_base)
+static uint32_t pack_gsi_slot_byte(uint32_t ptr_lo, uint64_t ring_base, uint32_t ring_bytes)
 {
     uint32_t base_lo = (uint32_t)(ring_base & 0xffffffffu);
     if (!s_ipa.hw_configured) return 0xffu;
-    if (ptr_lo >= base_lo && ptr_lo < base_lo + GSI_RING_BYTES)
-        return ((ptr_lo - base_lo) / 16u) & 0x3fu;
+    if (ptr_lo >= base_lo && ptr_lo < base_lo + ring_bytes)
+        return ((ptr_lo - base_lo) / 16u) & 0x7fu;
     return (ptr_lo == 0u) ? 0xfeu : 0xffu;
 }
 
@@ -734,6 +831,7 @@ static void sample_gsi_diag_words(void)
         uint32_t ev_off = c * GSI_REG_EV_STRIDE;
         uint64_t ch_base = ch_tre_ring_iova(c);
         uint64_t ev_base = ev_ring_iova(c);
+        uint32_t ring_bytes = ch_ring_bytes(c);
 
         uint32_t ch_c0 = gsi_reg_read32(GSI_REG_CH_CNTXT_0_BASE + ch_off);
         uint32_t ch_rp = gsi_reg_read32(GSI_REG_CH_CNTXT_4_BASE + ch_off);
@@ -742,10 +840,10 @@ static void sample_gsi_diag_words(void)
         uint32_t ev_rp = gsi_reg_read32(GSI_REG_EV_CNTXT_4_BASE + ev_off);
         uint32_t ev_wp = gsi_reg_read32(GSI_REG_EV_CNTXT_6_BASE + ev_off);
 
-        ch_rp_w |= pack_gsi_slot_byte(ch_rp, ch_base) << (c * 8u);
-        ch_wp_w |= pack_gsi_slot_byte(ch_wp, ch_base) << (c * 8u);
-        ev_rp_w |= pack_gsi_slot_byte(ev_rp, ev_base) << (c * 8u);
-        ev_wp_w |= pack_gsi_slot_byte(ev_wp, ev_base) << (c * 8u);
+        ch_rp_w |= pack_gsi_slot_byte(ch_rp, ch_base, ring_bytes) << (c * 8u);
+        ch_wp_w |= pack_gsi_slot_byte(ch_wp, ch_base, ring_bytes) << (c * 8u);
+        ev_rp_w |= pack_gsi_slot_byte(ev_rp, ev_base, ring_bytes) << (c * 8u);
+        ev_wp_w |= pack_gsi_slot_byte(ev_wp, ev_base, ring_bytes) << (c * 8u);
         st_w |= (((ch_c0 >> 20) & 0xfu) << (c * 4u)) |
                 (((ev_c0 >> 20) & 0xfu) << (16u + c * 4u));
     }
@@ -844,7 +942,8 @@ static int ipa_cmd_push_tre(uint64_t payload_iova, uint16_t opcode, int ieot)
 {
     struct FgIpaChannelRing *cr = &s_ipa.ch[FG_IPA_CH_AP_CMD_TX];
     volatile struct FgGsiTre *ring = ch_tre_ring_virt(FG_IPA_CH_AP_CMD_TX);
-    uint16_t next = (uint16_t)((cr->head + 1u) % FG_IPA_TRE_COUNT);
+    uint16_t n_tre = ch_tre_count(FG_IPA_CH_AP_CMD_TX);
+    uint16_t next = (uint16_t)((cr->head + 1u) % n_tre);
     if (next == cr->tail) return -1;
     ring[cr->head].addr = payload_iova;
     ring[cr->head].len_opcode = opcode;
@@ -862,9 +961,10 @@ static void ipa_cmd_doorbell_and_wait(uint32_t prev_rp)
 
     if (!s_ipa.cfg.mmio_ops) {
         uint32_t ev_base_lo = (uint32_t)(ev_ring_iova(FG_IPA_CH_AP_CMD_TX) & 0xffffffffu);
+        uint32_t ring_bytes = ch_ring_bytes(FG_IPA_CH_AP_CMD_TX);
         for (unsigned tries = 0u; tries < 100000u; ++tries) {
             uint32_t rp = ipa_cmd_read_ev_rp();
-            if (rp != prev_rp && rp >= ev_base_lo && rp < ev_base_lo + GSI_RING_BYTES)
+            if (rp != prev_rp && rp >= ev_base_lo && rp < ev_base_lo + ring_bytes)
                 break;
         }
         poll_channel_events(FG_IPA_CH_AP_CMD_TX);
@@ -1486,97 +1586,141 @@ static void ipa_maybe_log_latency(uint32_t rx_us, uint32_t prev_rx_max_us, uint3
     fg_ipa_trace(msg, (unsigned long)packed);
 }
 
-static int commit_tx_tre(uint16_t frame_len)
+static uint16_t tx_inflight_count(void)
+{
+    const struct FgIpaChannelRing *cr = &s_ipa.ch[FG_IPA_CH_AP_MODEM_TX];
+    return (uint16_t)((cr->head + FG_IPA_TRE_COUNT - cr->tail) % FG_IPA_TRE_COUNT);
+}
+
+static void ipa_flush_tx_doorbell(void)
+{
+    if (!s_ipa.tx_db_pending) return;
+    if (!bus_access_allowed() || !s_ipa.stats.gsi_ready) return;
+    s_ipa.tx_db_pending = 0u;
+    s_ipa.tx_batch_count = 0u;
+    ipa_dmb();
+    gsi_ring_ch_doorbell(FG_IPA_CH_AP_MODEM_TX);
+}
+
+static int commit_tx_tre(uint16_t frame_len, uint16_t buf_slot)
 {
     struct FgIpaChannelRing *cr = &s_ipa.ch[FG_IPA_CH_AP_MODEM_TX];
     volatile struct FgGsiTre *ring = ch_tre_ring_virt(FG_IPA_CH_AP_MODEM_TX);
     uint16_t next, slot_idx;
-    uint64_t now_us;
+    uint64_t now_ticks;
 
     if (!bus_access_allowed() || !s_ipa.stats.gsi_ready) return -1;
     if (frame_len < QMAP_HEADER_SIZE || frame_len > FG_IPA_BUF_STRIDE) return -1;
+    if (tx_inflight_count() >= FG_IPA_TX_MAX_INFLIGHT) return -2;
     next = (uint16_t)((cr->head + 1u) % FG_IPA_TRE_COUNT);
     if (next == cr->tail) return -2;
 
     slot_idx = cr->head;
-    ring[slot_idx].addr = tx_slot_iova(slot_idx);
+    ring[slot_idx].addr = tx_slot_iova(buf_slot);
     ring[slot_idx].len_opcode = frame_len;
     ring[slot_idx].reserved = 0u;
     ring[slot_idx].flags = ((uint32_t)GSI_RE_XFER << GSI_TRE_TYPE_SHIFT) | GSI_TRE_FLAG_IEOT;
 
-    now_us = ipa_now_us();
-    s_ipa.tx_submit_us[slot_idx] = now_us;
+    now_ticks = ipa_now_ticks();
+    s_ipa.tx_submit_ticks[slot_idx] = now_ticks;
     s_ipa.tx_submit_armed[slot_idx] = 1u;
-    s_ipa.last_tx_submit_us = now_us;
+    s_ipa.last_tx_submit_ticks = now_ticks;
 
     cr->head = next;
-    ipa_dmb();
-    gsi_ring_ch_doorbell(FG_IPA_CH_AP_MODEM_TX);
+    s_ipa.tx_buf_seq = (uint16_t)((buf_slot + 1u) % FG_IPA_TX_SLOTS);
+    if (s_ipa.tx_batch_active) {
+        s_ipa.tx_db_pending = 1u;
+        if (++s_ipa.tx_batch_count >= 16u)
+            ipa_flush_tx_doorbell();
+    } else {
+        ipa_dmb();
+        gsi_ring_ch_doorbell(FG_IPA_CH_AP_MODEM_TX);
+    }
     return 0;
 }
 
 static int submit_qmap_tre_frame(const uint8_t *frame, uint16_t frame_len)
 {
-    struct FgIpaChannelRing *cr = &s_ipa.ch[FG_IPA_CH_AP_MODEM_TX];
-    uint16_t next;
+    uint16_t buf_slot;
     if (!bus_access_allowed() || !s_ipa.stats.gsi_ready) return -1;
     if (!frame || frame_len < QMAP_HEADER_SIZE || frame_len > FG_IPA_BUF_STRIDE) return -1;
-    next = (uint16_t)((cr->head + 1u) % FG_IPA_TRE_COUNT);
-    if (next == cr->tail) return -2;
-    memcpy(tx_slot_virt(cr->head), frame, frame_len);
-    return commit_tx_tre(frame_len);
+    if (tx_inflight_count() >= FG_IPA_TX_MAX_INFLIGHT) return -2;
+    buf_slot = s_ipa.tx_buf_seq;
+    ipa_dma_copy_to_dev(tx_slot_virt(buf_slot), frame, frame_len);
+    return commit_tx_tre(frame_len, buf_slot);
 }
 
 static void handle_qmap_rx_frame(const uint8_t *raw, uint16_t len)
 {
-    struct QmapFrame qf;
-    int rc;
-    if (qmap_decode_frame(raw, len, QMAP_DL_AGGR_LIMIT, &qf) < 0) {
-        s_ipa.stats.rx_drops++;
-        return;
-    }
-    if (qf.cd_bit) {
-        struct QmapFlowControlCmd cmd;
-        if (qmap_decode_flow_cmd(&qf, &cmd) == 0) {
-            s_ipa.stats.flow_cmds++;
-            if (cmd.cmd_type == QMAP_CMD_TYPE_REQUEST) {
-                uint8_t ack_buf[QMAP_HEADER_SIZE + QMAP_CMD_FLOW_PAYLOAD_LEN];
-                uint16_t ack_len = 0u;
-                if (cmd.command_name == QMAP_CMD_FLOW_DISABLE) s_ipa.stats.tx_flow_paused = 1u;
-                else if (cmd.command_name == QMAP_CMD_FLOW_ENABLE) s_ipa.stats.tx_flow_paused = 0u;
-                cmd.cmd_type = QMAP_CMD_TYPE_ACK;
-                if (qmap_encode_flow_cmd(&cmd, ack_buf, sizeof(ack_buf), &ack_len) == 0)
-                    (void)submit_qmap_tre_frame(ack_buf, ack_len);
-            }
-        } else {
+    uint8_t dl_limit = (s_ipa.stats.wda_dl_max_datagrams > 1u)
+                           ? (uint8_t)(s_ipa.stats.wda_dl_max_datagrams > 255u
+                                           ? 255u
+                                           : s_ipa.stats.wda_dl_max_datagrams)
+                           : (uint8_t)QMAP_DL_AGGR_LIMIT;
+    uint16_t off = 0u;
+    unsigned pkts = 0u;
+
+    while (off < len) {
+        struct QmapFrame qf;
+        int rc;
+        if (qmap_decode_frame(raw + off, (uint16_t)(len - off), dl_limit, &qf) < 0 ||
+            qf.consumed == 0u) {
             s_ipa.stats.rx_drops++;
+            return;
         }
-        return;
-    }
-    rc = s_ipa.rx_cb ? s_ipa.rx_cb(qf.mux_id, qf.payload, qf.payload_len)
-                     : cell_netif_rx_l3(qf.mux_id, qf.payload, qf.payload_len);
-    if (rc < 0) {
-        s_ipa.stats.rx_drops++;
-    } else {
-        uint16_t rx_port = 0u;
-        ipa_track_l3_pkt(qf.payload, qf.payload_len, 0, &rx_port);
-        if (rx_port != 0u) s_ipa.last_lat_port = rx_port;
-        s_ipa.stats.rx_packets++;
-        if (s_ipa.awaiting_rx_rsp) {
-            uint64_t now_us = ipa_now_us();
-            uint64_t dt = (now_us >= s_ipa.pending_tx_rx_start_us)
-                              ? (now_us - s_ipa.pending_tx_rx_start_us)
-                              : 0ull;
-            uint32_t us = (dt > 0xffffffffull) ? 0xffffffffu : (uint32_t)dt;
-            uint32_t prev_max = s_ipa.stats.tx_rx_max_us;
-            uint32_t burst = s_ipa.stats.tx_since_last_rx;
-            s_ipa.stats.tx_rx_last_us = us;
-            if (us > s_ipa.stats.tx_rx_max_us)
-                s_ipa.stats.tx_rx_max_us = us;
-            s_ipa.stats.last_tx_burst_before_rx = burst;
-            s_ipa.stats.tx_since_last_rx = 0u;
-            s_ipa.awaiting_rx_rsp = 0u;
-            ipa_maybe_log_latency(us, prev_max, burst, 0);
+        off = (uint16_t)(off + qf.consumed);
+        pkts++;
+        if (dl_limit > 1u && pkts > dl_limit) {
+            s_ipa.stats.rx_drops++;
+            return;
+        }
+        if (qf.cd_bit) {
+            struct QmapFlowControlCmd cmd;
+            if (qmap_decode_flow_cmd(&qf, &cmd) == 0) {
+                s_ipa.stats.flow_cmds++;
+                if (cmd.cmd_type == QMAP_CMD_TYPE_REQUEST) {
+                    uint8_t ack_buf[QMAP_HEADER_SIZE + QMAP_CMD_FLOW_PAYLOAD_LEN];
+                    uint16_t ack_len = 0u;
+                    if (cmd.command_name == QMAP_CMD_FLOW_DISABLE) s_ipa.stats.tx_flow_paused = 1u;
+                    else if (cmd.command_name == QMAP_CMD_FLOW_ENABLE) s_ipa.stats.tx_flow_paused = 0u;
+                    cmd.cmd_type = QMAP_CMD_TYPE_ACK;
+                    if (qmap_encode_flow_cmd(&cmd, ack_buf, sizeof(ack_buf), &ack_len) == 0)
+                        (void)submit_qmap_tre_frame(ack_buf, ack_len);
+                }
+            } else {
+                s_ipa.stats.rx_drops++;
+            }
+            continue;
+        }
+        if (qf.next_hdr) {
+            s_ipa.stats.rx_drops++;
+            continue;
+        }
+        rc = s_ipa.rx_cb ? s_ipa.rx_cb(qf.mux_id, qf.payload, qf.payload_len)
+                         : cell_netif_rx_l3(qf.mux_id, qf.payload, qf.payload_len);
+        if (rc < 0) {
+            s_ipa.stats.rx_drops++;
+        } else {
+            uint16_t rx_port = 0u;
+            ipa_track_l3_pkt(qf.payload, qf.payload_len, 0, &rx_port);
+            if (rx_port != 0u) s_ipa.last_lat_port = rx_port;
+            s_ipa.stats.rx_packets++;
+            if (s_ipa.awaiting_rx_rsp) {
+                uint64_t now_ticks = ipa_now_ticks();
+                uint64_t dt = (now_ticks >= s_ipa.pending_tx_rx_start_ticks)
+                                  ? (now_ticks - s_ipa.pending_tx_rx_start_ticks)
+                                  : 0ull;
+                uint32_t us = ipa_ticks_to_us(dt, &s_ipa.cntfrq);
+                uint32_t prev_max = s_ipa.stats.tx_rx_max_us;
+                uint32_t burst = s_ipa.stats.tx_since_last_rx;
+                s_ipa.stats.tx_rx_last_us = us;
+                if (us > s_ipa.stats.tx_rx_max_us)
+                    s_ipa.stats.tx_rx_max_us = us;
+                s_ipa.stats.last_tx_burst_before_rx = burst;
+                s_ipa.stats.tx_since_last_rx = 0u;
+                s_ipa.awaiting_rx_rsp = 0u;
+                ipa_maybe_log_latency(us, prev_max, burst, 0);
+            }
         }
     }
 }
@@ -1584,108 +1728,130 @@ static void handle_qmap_rx_frame(const uint8_t *raw, uint16_t len)
 static void poll_channel_events(uint32_t ch_id)
 {
     volatile struct FgGsiEvent *ev_ring = ev_ring_virt(ch_id);
-    uint32_t rp_lo;
-    uint64_t base_lo;
-    uint16_t hw_idx;
     struct FgIpaChannelRing *cr = &s_ipa.ch[ch_id];
+    uint16_t n_tre = ch_tre_count(ch_id);
+    uint32_t ring_bytes = ch_ring_bytes(ch_id);
+    uint64_t base_lo = ev_ring_iova(ch_id) & 0xffffffffu;
+    unsigned max_rounds = (ch_id == FG_IPA_CH_AP_MODEM_RX) ? 2u : 1u;
+    unsigned total_drained = 0u;
 
     if (!bus_access_allowed()) return;
 
-    rp_lo = gsi_reg_read32(GSI_REG_EV_CNTXT_4_BASE + ch_id * GSI_REG_EV_STRIDE);
-    base_lo = ev_ring_iova(ch_id) & 0xffffffffu;
-    if (rp_lo < base_lo || rp_lo >= base_lo + GSI_RING_BYTES) return;
-    hw_idx = (uint16_t)(((rp_lo - (uint32_t)base_lo) / 16u) % FG_IPA_TRE_COUNT);
-    if (hw_idx == cr->ev_tail) return;
+    for (unsigned round = 0u; round < max_rounds && total_drained < n_tre; ++round) {
+        uint32_t rp_lo = gsi_reg_read32(GSI_REG_EV_CNTXT_4_BASE + ch_id * GSI_REG_EV_STRIDE);
+        uint16_t hw_idx;
+        unsigned batch_drained = 0u;
 
-    ipa_dmb();
-    while (cr->ev_tail != hw_idx) {
-        struct FgGsiEvent ev = ev_ring[cr->ev_tail];
+        if (rp_lo < base_lo || rp_lo >= base_lo + ring_bytes) break;
+        hw_idx = (uint16_t)(((rp_lo - (uint32_t)base_lo) / 16u) % n_tre);
+        if (hw_idx == cr->ev_tail) break;
 
-        if (ch_id == FG_IPA_CH_AP_MODEM_TX || ch_id == FG_IPA_CH_AP_CMD_TX) {
-            uint64_t tre_base = ch_tre_ring_iova(ch_id);
-            uint16_t old_tail = cr->tail;
-            uint32_t retired = 0u;
-            if (ev.xfer_ptr >= tre_base && ev.xfer_ptr < tre_base + GSI_RING_BYTES) {
-                uint16_t tre_idx = (uint16_t)(((ev.xfer_ptr - tre_base) / 16u) % FG_IPA_TRE_COUNT);
-                cr->tail = (uint16_t)((tre_idx + 1u) % FG_IPA_TRE_COUNT);
-            } else if (cr->tail != cr->head) {
-                cr->tail = (uint16_t)((cr->tail + 1u) % FG_IPA_TRE_COUNT);
-            }
-            retired = (uint32_t)((cr->tail + FG_IPA_TRE_COUNT - old_tail) % FG_IPA_TRE_COUNT);
-            if (ch_id == FG_IPA_CH_AP_MODEM_TX) {
-                uint64_t now_us = ipa_now_us();
-                uint32_t prev_tc_max = s_ipa.stats.tx_comp_max_us;
-                for (uint16_t t = old_tail; t != cr->tail; t = (uint16_t)((t + 1u) % FG_IPA_TRE_COUNT)) {
-                    if (s_ipa.tx_submit_armed[t]) {
-                        uint64_t dt = (now_us >= s_ipa.tx_submit_us[t])
-                                          ? (now_us - s_ipa.tx_submit_us[t])
-                                          : 0ull;
-                        uint32_t us = (dt > 0xffffffffull) ? 0xffffffffu : (uint32_t)dt;
-                        s_ipa.tx_submit_armed[t] = 0u;
-                        s_ipa.stats.tx_comp_last_us = us;
-                        if (us > s_ipa.stats.tx_comp_max_us)
-                            s_ipa.stats.tx_comp_max_us = us;
+        ipa_dmb();
+        while (cr->ev_tail != hw_idx) {
+            const volatile uint64_t *ev64 =
+                (const volatile uint64_t *)(const volatile void *)&ev_ring[cr->ev_tail];
+            uint64_t ev_xfer_ptr = ev64[0];
+            uint16_t ev_len = (uint16_t)(ev64[1] & 0xffffu);
+
+            if (ch_id == FG_IPA_CH_AP_MODEM_TX || ch_id == FG_IPA_CH_AP_CMD_TX) {
+                uint64_t tre_base = ch_tre_ring_iova(ch_id);
+                uint16_t old_tail = cr->tail;
+                uint32_t retired = 0u;
+                if (ev_xfer_ptr >= tre_base && ev_xfer_ptr < tre_base + ring_bytes) {
+                    uint16_t tre_idx = (uint16_t)(((ev_xfer_ptr - tre_base) / 16u) % n_tre);
+                    cr->tail = (uint16_t)((tre_idx + 1u) % n_tre);
+                } else if (cr->tail != cr->head) {
+                    cr->tail = (uint16_t)((cr->tail + 1u) % n_tre);
+                }
+                retired = (uint32_t)((cr->tail + n_tre - old_tail) % n_tre);
+                if (ch_id == FG_IPA_CH_AP_MODEM_TX) {
+                    uint64_t now_ticks = ipa_now_ticks();
+                    uint32_t prev_tc_max = s_ipa.stats.tx_comp_max_us;
+                    for (uint16_t t = old_tail; t != cr->tail; t = (uint16_t)((t + 1u) % n_tre)) {
+                        if (s_ipa.tx_submit_armed[t]) {
+                            uint64_t dt = (now_ticks >= s_ipa.tx_submit_ticks[t])
+                                              ? (now_ticks - s_ipa.tx_submit_ticks[t])
+                                              : 0ull;
+                            uint32_t us = ipa_ticks_to_us(dt, &s_ipa.cntfrq);
+                            s_ipa.tx_submit_armed[t] = 0u;
+                            s_ipa.stats.tx_comp_last_us = us;
+                            if (us > s_ipa.stats.tx_comp_max_us)
+                                s_ipa.stats.tx_comp_max_us = us;
+                        }
+                    }
+                    if (s_ipa.stats.tx_comp_last_us >= 2000u && s_ipa.stats.tx_comp_max_us > prev_tc_max)
+                        ipa_maybe_log_latency(s_ipa.stats.tx_rx_last_us, s_ipa.stats.tx_rx_max_us,
+                                              s_ipa.stats.tx_since_last_rx, 1);
+                    s_ipa.tx_completed += retired;
+                } else {
+                    s_ipa.cmd_completed += retired;
+                }
+            } else {
+                int is_lan = (ch_id == FG_IPA_CH_AP_LAN_RX);
+                uint16_t rx_slots = is_lan ? (uint16_t)FG_IPA_LAN_RX_SLOTS : (uint16_t)FG_IPA_RX_SLOTS;
+                uint64_t tre_base = ch_tre_ring_iova(ch_id);
+                uint64_t rx_base = is_lan ? (s_ipa.cfg.dma_iova + DMA_OFF_LAN_RX_BUFS)
+                                          : (s_ipa.cfg.dma_iova + DMA_OFF_RX_BUFS);
+                volatile struct FgGsiTre *ring = ch_tre_ring_virt(ch_id);
+                uint16_t old_tail = cr->tail;
+                uint16_t next_tail = (uint16_t)((old_tail + 1u) % n_tre);
+                uint16_t slot = (uint16_t)(old_tail % rx_slots);
+                int from_tre = 0;
+
+                if (ev_xfer_ptr >= tre_base && ev_xfer_ptr < tre_base + ring_bytes) {
+                    uint16_t tre_idx = (uint16_t)(((ev_xfer_ptr - tre_base) / 16u) % n_tre);
+                    uint64_t buf_iova = ring[tre_idx].addr;
+                    if (buf_iova >= rx_base &&
+                        buf_iova < rx_base + (uint64_t)rx_slots * FG_IPA_BUF_STRIDE) {
+                        slot = (uint16_t)((buf_iova - rx_base) / FG_IPA_BUF_STRIDE);
+                    }
+                    if (!is_lan && tre_idx != old_tail) {
+                        s_ipa.stats.rx_drops +=
+                            (uint32_t)((tre_idx + n_tre - old_tail) % n_tre);
+                    }
+                    next_tail = (uint16_t)((tre_idx + 1u) % n_tre);
+                    from_tre = 1;
+                } else if (ev_xfer_ptr >= rx_base &&
+                           ev_xfer_ptr < rx_base + (uint64_t)rx_slots * FG_IPA_BUF_STRIDE) {
+                    slot = (uint16_t)((ev_xfer_ptr - rx_base) / FG_IPA_BUF_STRIDE);
+                }
+
+                if (is_lan) {
+                    s_ipa.lan_rx_events++;
+                } else {
+                    s_ipa.modem_rx_events++;
+                    if (ev_len == 0u || ev_len > FG_IPA_BUF_STRIDE) {
+                        s_ipa.stats.rx_drops++;
+                    } else {
+                        ipa_dma_copy_from_dev(s_ipa.rx_stage, rx_slot_virt(slot), ev_len);
+                        handle_qmap_rx_frame(s_ipa.rx_stage, ev_len);
                     }
                 }
-                if (s_ipa.stats.tx_comp_last_us >= 2000u && s_ipa.stats.tx_comp_max_us > prev_tc_max)
-                    ipa_maybe_log_latency(s_ipa.stats.tx_rx_last_us, s_ipa.stats.tx_rx_max_us,
-                                          s_ipa.stats.tx_since_last_rx, 1);
-                s_ipa.tx_completed += retired;
-            } else {
-                s_ipa.cmd_completed += retired;
-            }
-        } else {
-            int is_lan = (ch_id == FG_IPA_CH_AP_LAN_RX);
-            uint64_t tre_base = ch_tre_ring_iova(ch_id);
-            uint64_t rx_base = is_lan ? (s_ipa.cfg.dma_iova + DMA_OFF_LAN_RX_BUFS)
-                                      : (s_ipa.cfg.dma_iova + DMA_OFF_RX_BUFS);
-            volatile struct FgGsiTre *ring = ch_tre_ring_virt(ch_id);
-            uint16_t old_tail = cr->tail;
-            uint16_t next_tail = (uint16_t)((old_tail + 1u) % FG_IPA_TRE_COUNT);
-            uint16_t slot = old_tail % FG_IPA_RX_SLOTS;
-            int from_tre = 0;
 
-            if (ev.xfer_ptr >= tre_base && ev.xfer_ptr < tre_base + GSI_RING_BYTES) {
-                uint16_t tre_idx = (uint16_t)(((ev.xfer_ptr - tre_base) / 16u) % FG_IPA_TRE_COUNT);
-                uint64_t buf_iova = ring[tre_idx].addr;
-                if (buf_iova >= rx_base &&
-                    buf_iova < rx_base + (uint64_t)FG_IPA_RX_SLOTS * FG_IPA_BUF_STRIDE) {
-                    slot = (uint16_t)((buf_iova - rx_base) / FG_IPA_BUF_STRIDE);
-                }
-                if (!is_lan && tre_idx != old_tail) {
-                    s_ipa.stats.rx_drops +=
-                        (uint32_t)((tre_idx + FG_IPA_TRE_COUNT - old_tail) % FG_IPA_TRE_COUNT);
-                }
-                next_tail = (uint16_t)((tre_idx + 1u) % FG_IPA_TRE_COUNT);
-                from_tre = 1;
-            } else if (ev.xfer_ptr >= rx_base &&
-                       ev.xfer_ptr < rx_base + (uint64_t)FG_IPA_RX_SLOTS * FG_IPA_BUF_STRIDE) {
-                slot = (uint16_t)((ev.xfer_ptr - rx_base) / FG_IPA_BUF_STRIDE);
-            }
-
-            if (is_lan) {
-                s_ipa.lan_rx_events++;
-            } else {
-                s_ipa.modem_rx_events++;
-                if (ev.len == 0u || ev.len > FG_IPA_BUF_STRIDE)
-                    s_ipa.stats.rx_drops++;
-                else
-                    handle_qmap_rx_frame(rx_slot_virt(slot), ev.len);
-            }
-
-            /* Advance tail BEFORE re-enqueue so a full 63-descriptor ring recycles on packet #1. */
-            cr->tail = next_tail;
-            if (from_tre) {
-                for (uint16_t t = old_tail; t != next_tail; t = (uint16_t)((t + 1u) % FG_IPA_TRE_COUNT)) {
-                    uint64_t reuse_iova = ring[t].addr;
-                    uint16_t next = (uint16_t)((cr->head + 1u) % FG_IPA_TRE_COUNT);
-                    if (reuse_iova < rx_base ||
-                        reuse_iova >= rx_base + (uint64_t)FG_IPA_RX_SLOTS * FG_IPA_BUF_STRIDE) {
-                        uint16_t s = (uint16_t)(t % FG_IPA_RX_SLOTS);
-                        reuse_iova = is_lan ? lan_rx_slot_iova(s) : rx_slot_iova(s);
+                /* Advance tail BEFORE re-enqueue so a full ring recycles on packet #1. */
+                cr->tail = next_tail;
+                if (from_tre) {
+                    for (uint16_t t = old_tail; t != next_tail; t = (uint16_t)((t + 1u) % n_tre)) {
+                        uint64_t reuse_iova = ring[t].addr;
+                        uint16_t next = (uint16_t)((cr->head + 1u) % n_tre);
+                        if (reuse_iova < rx_base ||
+                            reuse_iova >= rx_base + (uint64_t)rx_slots * FG_IPA_BUF_STRIDE) {
+                            uint16_t s = (uint16_t)(t % rx_slots);
+                            reuse_iova = is_lan ? lan_rx_slot_iova(s) : rx_slot_iova(s);
+                        }
+                        if (next != cr->tail) {
+                            ring[cr->head].addr = reuse_iova;
+                            ring[cr->head].len_opcode = FG_IPA_BUF_STRIDE;
+                            ring[cr->head].reserved = 0u;
+                            ring[cr->head].flags = ((uint32_t)GSI_RE_XFER << GSI_TRE_TYPE_SHIFT) |
+                                                   GSI_TRE_FLAG_IEOT;
+                            cr->head = next;
+                        }
                     }
+                } else {
+                    uint16_t next = (uint16_t)((cr->head + 1u) % n_tre);
                     if (next != cr->tail) {
-                        ring[cr->head].addr = reuse_iova;
+                        ring[cr->head].addr = is_lan ? lan_rx_slot_iova(slot) : rx_slot_iova(slot);
                         ring[cr->head].len_opcode = FG_IPA_BUF_STRIDE;
                         ring[cr->head].reserved = 0u;
                         ring[cr->head].flags = ((uint32_t)GSI_RE_XFER << GSI_TRE_TYPE_SHIFT) |
@@ -1693,24 +1859,27 @@ static void poll_channel_events(uint32_t ch_id)
                         cr->head = next;
                     }
                 }
-            } else {
-                uint16_t next = (uint16_t)((cr->head + 1u) % FG_IPA_TRE_COUNT);
-                if (next != cr->tail) {
-                    ring[cr->head].addr = is_lan ? lan_rx_slot_iova(slot) : rx_slot_iova(slot);
-                    ring[cr->head].len_opcode = FG_IPA_BUF_STRIDE;
-                    ring[cr->head].reserved = 0u;
-                    ring[cr->head].flags = ((uint32_t)GSI_RE_XFER << GSI_TRE_TYPE_SHIFT) |
-                                           GSI_TRE_FLAG_IEOT;
-                    cr->head = next;
-                }
+            }
+            cr->ev_tail = (uint16_t)((cr->ev_tail + 1u) % n_tre);
+            batch_drained++;
+            total_drained++;
+            if ((ch_id == FG_IPA_CH_AP_MODEM_RX || ch_id == FG_IPA_CH_AP_LAN_RX) &&
+                s_ipa.rx_db_rung && (batch_drained & 31u) == 0u) {
+                gsi_ring_ev_doorbell(ch_id, cr->ev_tail);
+                ipa_dmb();
+                gsi_ring_ch_doorbell(ch_id);
+                batch_drained = 0u;
             }
         }
-        cr->ev_tail = (uint16_t)((cr->ev_tail + 1u) % FG_IPA_TRE_COUNT);
-    }
 
-    gsi_ring_ev_doorbell(ch_id, cr->ev_tail);
-    if ((ch_id == FG_IPA_CH_AP_MODEM_RX || ch_id == FG_IPA_CH_AP_LAN_RX) && s_ipa.rx_db_rung)
-        gsi_ring_ch_doorbell(ch_id);
+        if (batch_drained > 0u) {
+            gsi_ring_ev_doorbell(ch_id, cr->ev_tail);
+            if ((ch_id == FG_IPA_CH_AP_MODEM_RX || ch_id == FG_IPA_CH_AP_LAN_RX) && s_ipa.rx_db_rung) {
+                ipa_dmb();
+                gsi_ring_ch_doorbell(ch_id);
+            }
+        }
+    }
 }
 
 enum {
@@ -1784,7 +1953,7 @@ int fg_cell_ipa_init(const struct FgIpaConfig *cfg)
     if (s_ipa.cfg.ep_type == 0u) s_ipa.cfg.ep_type = QMI_DATA_EP_EMBEDDED;
     if (s_ipa.cfg.ep_iface_id == 0u) s_ipa.cfg.ep_iface_id = 1u;
 
-    memset((void *)s_ipa.cfg.dma_virt, 0, DMA_OFF_END);
+    ipa_dma_zero_dev((volatile uint8_t *)s_ipa.cfg.dma_virt, DMA_OFF_END);
     s_ipa.stats.initialized = 1u;
     s_ipa.stats.clock_active = cfg->clock_active;
     s_ipa.stats.modem_resetting = cfg->modem_resetting;
@@ -2463,14 +2632,17 @@ void fg_cell_ipa_poll(void)
     }
 
     if (s_ipa.stats.dataplane_ready) {
-        uint64_t now_us = ipa_now_us();
+        uint64_t now_ticks = ipa_now_ticks();
         if (s_ipa.poll_ts_armed) {
-            uint64_t gap = (now_us >= s_ipa.last_poll_us) ? (now_us - s_ipa.last_poll_us) : 0ull;
-            uint32_t gap_us = (gap > 0xffffffffull) ? 0xffffffffu : (uint32_t)gap;
-            if (gap_us > s_ipa.stats.max_poll_gap_us)
-                s_ipa.stats.max_poll_gap_us = gap_us;
+            uint64_t gap = (now_ticks >= s_ipa.last_poll_ticks)
+                               ? (now_ticks - s_ipa.last_poll_ticks)
+                               : 0ull;
+            if (gap > s_ipa.max_poll_gap_ticks) {
+                s_ipa.max_poll_gap_ticks = gap;
+                s_ipa.stats.max_poll_gap_us = ipa_ticks_to_us(gap, &s_ipa.cntfrq);
+            }
         }
-        s_ipa.last_poll_us = now_us;
+        s_ipa.last_poll_ticks = now_ticks;
         s_ipa.poll_ts_armed = 1u;
     } else {
         s_ipa.poll_ts_armed = 0u;
@@ -2481,6 +2653,7 @@ void fg_cell_ipa_poll(void)
         step_qmi_handshake();
         if (s_ipa.post_wda_rb_pending) maybe_sample_post_wda_readback();
         ipa_ring_primed_rx_doorbells_once();
+        if (s_ipa.tx_db_pending) ipa_flush_tx_doorbell();
         poll_channel_events(FG_IPA_CH_AP_MODEM_TX);
         poll_channel_events(FG_IPA_CH_AP_CMD_TX);
         poll_channel_events(FG_IPA_CH_AP_LAN_RX);
@@ -2499,30 +2672,49 @@ int fg_cell_ipa_ready(void)
     return s_ipa.stats.dataplane_ready ? 1 : 0;
 }
 
+/** Begin (begin != 0) or end/flush (begin == 0) TX doorbell batching on AP_MODEM_TX. */
+void fg_cell_ipa_tx_batch(int begin)
+{
+    if (begin) {
+        s_ipa.tx_batch_active = 1u;
+        s_ipa.tx_batch_count = 0u;
+        return;
+    }
+    s_ipa.tx_batch_active = 0u;
+    ipa_flush_tx_doorbell();
+}
+
+/** Return 1 iff AP_MODEM_TX has unretired TX descriptors in flight. */
+int fg_cell_ipa_tx_pending(void)
+{
+    if (!s_ipa.stats.dataplane_ready) return 0;
+    return (s_ipa.ch[FG_IPA_CH_AP_MODEM_TX].head != s_ipa.ch[FG_IPA_CH_AP_MODEM_TX].tail) ? 1 : 0;
+}
+
 /** Transmit a raw IPv4/IPv6 packet framed in QMAP v1 over GSI AP_MODEM_TX (ch=0). */
 int fg_cell_qmap_tx(uint8_t mux_id, const uint8_t *ip_pkt, uint16_t len)
 {
-    struct FgIpaChannelRing *cr = &s_ipa.ch[FG_IPA_CH_AP_MODEM_TX];
-    uint16_t next, qlen = 0u;
+    uint16_t buf_slot, qlen = 0u;
     int rc;
 
     if (!fg_cell_ipa_ready()) return -1;
     if (s_ipa.stats.tx_flow_paused) return -2;
-    next = (uint16_t)((cr->head + 1u) % FG_IPA_TRE_COUNT);
-    if (next == cr->tail) return -2;
+    if (tx_inflight_count() >= FG_IPA_TX_MAX_INFLIGHT) return -2;
 
     if (qmap_encode_raw_ip(mux_id ? mux_id : s_ipa.cfg.mux_id, ip_pkt, len, 1,
-                           tx_slot_virt(cr->head), FG_IPA_BUF_STRIDE, &qlen) < 0) {
+                           s_ipa.tx_stage, FG_IPA_BUF_STRIDE, &qlen) < 0) {
         return -1;
     }
-    rc = commit_tx_tre(qlen);
+    buf_slot = s_ipa.tx_buf_seq;
+    ipa_dma_copy_to_dev(tx_slot_virt(buf_slot), s_ipa.tx_stage, qlen);
+    rc = commit_tx_tre(qlen, buf_slot);
     if (rc == 0) {
         ipa_track_l3_pkt(ip_pkt, len, 1, &s_ipa.last_lat_port);
         s_ipa.stats.tx_packets++;
         s_ipa.stats.tx_since_last_rx++;
         if (!s_ipa.awaiting_rx_rsp) {
             s_ipa.awaiting_rx_rsp = 1u;
-            s_ipa.pending_tx_rx_start_us = s_ipa.last_tx_submit_us;
+            s_ipa.pending_tx_rx_start_ticks = s_ipa.last_tx_submit_ticks;
         }
     }
     return rc;

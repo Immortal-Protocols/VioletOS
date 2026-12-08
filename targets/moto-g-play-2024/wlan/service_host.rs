@@ -133,6 +133,10 @@ mod hardware {
     #[no_mangle]
     extern "C" fn fg_cell_ipa_ready() -> i32 { 0 }
     #[no_mangle]
+    extern "C" fn fg_cell_ipa_tx_batch(_: i32) {}
+    #[no_mangle]
+    extern "C" fn fg_cell_ipa_tx_pending() -> i32 { 0 }
+    #[no_mangle]
     unsafe extern "C" fn fg_cell_qmap_tx(_: u8, _: *const u8, _: u16) -> i32 { -1 }
     #[no_mangle]
     unsafe extern "C" fn fg_cell_qmap_rx_pop(_: *mut u8, _: *mut u8, _: u16, _: *mut u16) -> i32 { 0 }
@@ -665,4 +669,22 @@ fn cellular_ipc_and_wifi_failover_keep_sockets_online() {
         assert_eq!(h.cell_route_calls.last().copied(), Some(0));
         assert_eq!(h.sockets_online_calls.last().copied(), Some(1));
     });
+}
+
+#[test]
+fn active_burst_gate_yields_through_grace_window_and_idles_after() {
+    let mut gate = ActiveBurstGate::new();
+    let grace = 3;
+    assert!(!gate.should_yield(false, 100, grace));
+    assert!(gate.should_yield(true, 100, grace));
+    assert!(gate.should_yield(false, 101, grace));
+    assert!(gate.should_yield(false, 102, grace));
+    assert!(!gate.should_yield(false, 103, grace));
+    assert!(!gate.should_yield(false, 500, grace));
+
+    // Verify u32 tick wraparound preserves exact grace duration.
+    let start = u32::MAX - 1;
+    assert!(gate.should_yield(true, start, grace));
+    assert!(gate.should_yield(false, start.wrapping_add(2), grace));
+    assert!(!gate.should_yield(false, start.wrapping_add(3), grace));
 }

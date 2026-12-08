@@ -187,11 +187,14 @@ enum {
     IPA_CMD_REGISTER_WRITE     = 0x0cu,
     IPA_CMD_DMA_SHARED_MEM     = 0x13u,
 
-    FG_IPA_TRE_COUNT           = 64u,
-    FG_IPA_TX_SLOTS            = 64u,
-    FG_IPA_RX_SLOTS            = 64u,
+    FG_IPA_TRE_COUNT           = 128u,
+    FG_IPA_LAN_TRE_COUNT       = 16u,
+    FG_IPA_TX_SLOTS            = 88u,
+    FG_IPA_RX_SLOTS            = 128u,
+    FG_IPA_LAN_RX_SLOTS        = 16u,
+    FG_IPA_TX_MAX_INFLIGHT     = 87u,
     FG_IPA_BUF_STRIDE          = 2048u,
-    FG_IPA_DMA_MIN_BYTES       = 0x70000u,
+    FG_IPA_DMA_MIN_BYTES       = 0x80000u,
 };
 
 struct FgGsiTre {
@@ -379,6 +382,8 @@ int fg_ipa_can_dma(void);
 
 /* @tmo-net-ui cellular L3 dataplane interface (raw-IP over QMAP v1, aggr_limit=1). */
 int fg_cell_ipa_ready(void);
+void fg_cell_ipa_tx_batch(int begin);
+int fg_cell_ipa_tx_pending(void);
 int fg_cell_qmap_tx(uint8_t mux_id, const uint8_t *ip_pkt, uint16_t len);
 int fg_cell_qmap_rx_pop(uint8_t *mux_id, uint8_t *out, uint16_t cap, uint16_t *len);
 void fg_cell_ipa_set_rx_cb(FgCellRxL3Fn cb);

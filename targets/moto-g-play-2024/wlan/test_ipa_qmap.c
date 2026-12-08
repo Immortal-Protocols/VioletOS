@@ -204,6 +204,7 @@ struct MockQmiBus {
     uint32_t last_wda_ep_iface;
     uint32_t last_wda_dl_max_datagrams;
     uint32_t last_wda_dl_max_size;
+    uint32_t wda_rsp_dl_max_datagrams;
     uint32_t last_wda_dl_min_pad;
     uint8_t last_wda_has_dl_min_pad;
     uint32_t dpm_ep_type;
@@ -287,7 +288,8 @@ static int mock_qmi_send(unsigned src_port, unsigned dst_node, unsigned dst_port
             assert(qmi_tlv_add_u32(reply, &off, sizeof(reply), 0x11u, QMI_WDA_LINK_RAW_IP));
             assert(qmi_tlv_add_u32(reply, &off, sizeof(reply), 0x12u, QMI_WDA_AGG_QMAP));
             assert(qmi_tlv_add_u32(reply, &off, sizeof(reply), 0x13u, QMI_WDA_AGG_QMAP));
-            assert(qmi_tlv_add_u32(reply, &off, sizeof(reply), 0x15u, QMAP_DL_AGGR_LIMIT));
+            assert(qmi_tlv_add_u32(reply, &off, sizeof(reply), 0x15u,
+                               g_qmi.wda_rsp_dl_max_datagrams ? g_qmi.wda_rsp_dl_max_datagrams : QMAP_DL_AGGR_LIMIT));
             assert(qmi_tlv_add_u32(reply, &off, sizeof(reply), 0x16u, FG_IPA_BUF_STRIDE));
             assert(qmi_tlv_add_u32(reply, &off, sizeof(reply), 0x17u, QMAP_AGGR_LIMIT));
             assert(qmi_tlv_add_u32(reply, &off, sizeof(reply), 0x18u, FG_IPA_BUF_STRIDE));
@@ -346,7 +348,8 @@ static int mock_qmi_send(unsigned src_port, unsigned dst_node, unsigned dst_port
         assert(qmi_tlv_add_u32(reply, &off, sizeof(reply), 0x11u, QMI_WDA_LINK_RAW_IP));
         assert(qmi_tlv_add_u32(reply, &off, sizeof(reply), 0x12u, QMI_WDA_AGG_QMAP));
         assert(qmi_tlv_add_u32(reply, &off, sizeof(reply), 0x13u, QMI_WDA_AGG_QMAP));
-        assert(qmi_tlv_add_u32(reply, &off, sizeof(reply), 0x15u, QMAP_DL_AGGR_LIMIT));
+        assert(qmi_tlv_add_u32(reply, &off, sizeof(reply), 0x15u,
+                               g_qmi.wda_rsp_dl_max_datagrams ? g_qmi.wda_rsp_dl_max_datagrams : QMAP_DL_AGGR_LIMIT));
         assert(qmi_tlv_add_u32(reply, &off, sizeof(reply), 0x16u, FG_IPA_BUF_STRIDE));
         assert(qmi_tlv_add_u32(reply, &off, sizeof(reply), 0x17u, QMAP_AGGR_LIMIT));
         assert(qmi_tlv_add_u32(reply, &off, sizeof(reply), 0x18u, FG_IPA_BUF_STRIDE));
@@ -761,15 +764,16 @@ static void inject_modem_qmi_requests(uint8_t cmplt_status)
 
 static void push_mock_gsi_event(uint32_t ch_id, uint64_t xfer_ptr, uint16_t len, uint16_t *ev_wp)
 {
+    uint16_t n_tre = (ch_id == FG_IPA_CH_AP_LAN_RX) ? FG_IPA_LAN_TRE_COUNT : FG_IPA_TRE_COUNT;
     uint64_t ev_base_iova = 0x10000000u + 4u * 4096u + (uint64_t)ch_id * 4096u;
     struct FgGsiEvent *ev = (struct FgGsiEvent *)(g_hw.dma + 4u * 4096u + (uintptr_t)ch_id * 4096u);
-    uint16_t slot = *ev_wp % FG_IPA_TRE_COUNT;
+    uint16_t slot = *ev_wp % n_tre;
     memset(&ev[slot], 0, sizeof(ev[slot]));
     ev[slot].xfer_ptr = xfer_ptr;
     ev[slot].len = len;
     ev[slot].type = GSI_RE_XFER;
     ev[slot].chid = (uint8_t)ch_id;
-    *ev_wp = (uint16_t)((slot + 1u) % FG_IPA_TRE_COUNT);
+    *ev_wp = (uint16_t)((slot + 1u) % n_tre);
     g_hw.gsi[(GSI_REG_EV_CNTXT_4_BASE + ch_id * GSI_REG_EV_STRIDE) / 4u] =
         (uint32_t)(ev_base_iova + (uint64_t)(*ev_wp) * 16u);
 }
@@ -1340,10 +1344,12 @@ static void test_gsi_tx_retirement_and_rx_wrap(void)
     const struct FgIpaHandoff *ih = (const struct FgIpaHandoff *)(handoff_page + FG_IPA_HANDOFF_OFFSET);
     assert((ih->gsi_rx_diag & 0xffu) == 5u);
 
-    /* Saturate TX ring at 63 pending packets, then retire in batches to wrap the 64-slot ring cleanly. */
+    /* Saturate TX ring at 87 pending packets (88 TX slots, 128 TREs), then retire in batches to wrap cleanly. */
     g_mock_now_ms = 5000ul;
-    for (unsigned i = 0u; i < FG_IPA_TRE_COUNT - 1u; ++i)
+    assert(fg_cell_ipa_tx_pending() == 0);
+    for (unsigned i = 0u; i < FG_IPA_TX_MAX_INFLIGHT; ++i)
         assert(fg_cell_qmap_tx(1u, pkt, plen) == 0);
+    assert(fg_cell_ipa_tx_pending() == 1);
     assert(fg_cell_qmap_tx(1u, pkt, plen) == -2);
 
     g_mock_now_ms += 5ul;
@@ -1357,16 +1363,16 @@ static void test_gsi_tx_retirement_and_rx_wrap(void)
     for (unsigned i = 0u; i < 15u; ++i)
         assert(fg_cell_qmap_tx(1u, pkt, plen) == 0);
     fg_cell_ipa_stats(&st);
-    assert(st.tx_packets == (FG_IPA_TRE_COUNT - 1u) + 15u);
+    assert(st.tx_packets == FG_IPA_TX_MAX_INFLIGHT + 15u);
     assert(st.tx_comp_last_us == 5000u && st.tx_comp_max_us == 5000u);
     assert((ih->gsi_rx_diag >> 24) == 30u);
 
-    /* Simulate 80 DL QMAP frames using real hardware ev.xfer_ptr = tre_ring IOVA across full 64-slot wrap. */
+    /* Simulate 160 DL QMAP frames using real hardware ev.xfer_ptr = tre_ring IOVA across full 128-slot wrap. */
     fg_cell_ipa_set_rx_cb(test_rx_cb);
     uint16_t rx_hw_idx = 0u;
     struct FgGsiTre *mdm_ring = (struct FgGsiTre *)(g_hw.dma + 3u * 4096u);
     g_mock_now_ms += 1000ul;
-    for (unsigned n = 0u; n < 80u; ++n) {
+    for (unsigned n = 0u; n < 160u; ++n) {
         uint64_t buf_iova = mdm_ring[rx_hw_idx].addr;
         uint64_t rx_base = 0x10000000ull + 8u * 4096u + FG_IPA_TX_SLOTS * FG_IPA_BUF_STRIDE;
         assert(buf_iova >= rx_base &&
@@ -1384,7 +1390,7 @@ static void test_gsi_tx_retirement_and_rx_wrap(void)
         if (n == 0u) {
             fg_cell_ipa_stats(&st);
             assert(st.tx_rx_last_us == 1005000u && st.tx_rx_max_us == 1005000u);
-            assert(st.last_tx_burst_before_rx == (FG_IPA_TRE_COUNT - 1u) + 15u);
+            assert(st.last_tx_burst_before_rx == FG_IPA_TX_MAX_INFLIGHT + 15u);
             assert(st.tx_since_last_rx == 0u);
         }
         assert(g_cb_mux == 1u && g_cb_len == plen);
@@ -1392,22 +1398,24 @@ static void test_gsi_tx_retirement_and_rx_wrap(void)
         rx_hw_idx = (uint16_t)((rx_hw_idx + 1u) % FG_IPA_TRE_COUNT);
     }
 
-    /* Also verify AP_LAN_RX (ch=2) completion is tracked and recycled without dropping RX frames. */
+    /* Also verify AP_LAN_RX (ch=2) completion wraps 16-slot ring cleanly without dropping RX frames. */
     struct FgGsiTre *lan_ring = (struct FgGsiTre *)(g_hw.dma + 2u * 4096u);
     assert(lan_ring[0].addr != mdm_ring[0].addr);
-    for (unsigned k = 0u; k < 2u; ++k) {
+    for (unsigned k = 0u; k < 20u; ++k) {
+        uint16_t lidx = (uint16_t)(k % FG_IPA_LAN_TRE_COUNT);
         push_mock_gsi_event(FG_IPA_CH_AP_LAN_RX,
-                            0x10000000ull + 2u * 4096u + (uint64_t)k * 16u,
+                            0x10000000ull + 2u * 4096u + (uint64_t)lidx * 16u,
                             16u, &ev_wp[FG_IPA_CH_AP_LAN_RX]);
+        fg_cell_ipa_poll();
     }
-    fg_cell_ipa_poll();
     fg_cell_ipa_publish_handoff((uintptr_t)handoff_page);
     fg_cell_ipa_stats(&st);
-    assert(st.rx_packets == 80u && st.rx_drops == 0u);
-    assert(((ih->gsi_rx_diag >> 16) & 0xffu) == 2u);
-    assert(((ih->gsi_rx_diag >> 8) & 0xffu) == 80u);
+    assert(st.rx_packets == 160u && st.rx_drops == 0u);
+    assert(((ih->gsi_rx_diag >> 16) & 0xffu) == 20u);
+    assert(((ih->gsi_rx_diag >> 8) & 0xffu) == 160u);
     assert((ih->gsi_ch_state & 0xffffu) == 0x2222u);
-    assert(((ih->gsi_ev_rp >> 24) & 0xffu) == 16u);
+    assert(((ih->gsi_ev_rp >> 24) & 0x7fu) == 32u);
+    assert(((ih->gsi_ev_rp >> 16) & 0x7fu) == 4u);
 
     /* Verify strict single-packet QMAP DL + explicit RX drop accounting (zero silent drops). */
     {
@@ -1427,7 +1435,7 @@ static void test_gsi_tx_retirement_and_rx_wrap(void)
                             total_len, &ev_wp[FG_IPA_CH_AP_MODEM_RX]);
         fg_cell_ipa_poll();
         fg_cell_ipa_stats(&st);
-        assert(st.rx_packets == 80u && st.rx_drops == 1u);
+        assert(st.rx_packets == 160u && st.rx_drops == 1u);
         rx_hw_idx = (uint16_t)((rx_hw_idx + 1u) % FG_IPA_TRE_COUNT);
 
         /* 2) ev.len == 0 and ev.len > FG_IPA_BUF_STRIDE count as RX drops. */
@@ -1441,7 +1449,7 @@ static void test_gsi_tx_retirement_and_rx_wrap(void)
         rx_hw_idx = (uint16_t)((rx_hw_idx + 1u) % FG_IPA_TRE_COUNT);
         fg_cell_ipa_poll();
         fg_cell_ipa_stats(&st);
-        assert(st.rx_packets == 80u && st.rx_drops == 3u);
+        assert(st.rx_packets == 160u && st.rx_drops == 3u);
 
         /* 3) Downstream RX delivery failure (< 0) increments rx_drops without bumping rx_packets. */
         slot = (uint16_t)((mdm_ring[rx_hw_idx].addr - rx_base) / FG_IPA_BUF_STRIDE);
@@ -1453,7 +1461,7 @@ static void test_gsi_tx_retirement_and_rx_wrap(void)
                             sub_len, &ev_wp[FG_IPA_CH_AP_MODEM_RX]);
         fg_cell_ipa_poll();
         fg_cell_ipa_stats(&st);
-        assert(st.rx_packets == 80u && st.rx_drops == 4u);
+        assert(st.rx_packets == 160u && st.rx_drops == 4u);
         rx_hw_idx = (uint16_t)((rx_hw_idx + 1u) % FG_IPA_TRE_COUNT);
 
         /* 4) Skipping 2 RX TREs (tre_idx != old_tail) charges +2 rx_drops and delivers target TRE. */
@@ -1468,7 +1476,7 @@ static void test_gsi_tx_retirement_and_rx_wrap(void)
                             sub_len, &ev_wp[FG_IPA_CH_AP_MODEM_RX]);
         fg_cell_ipa_poll();
         fg_cell_ipa_stats(&st);
-        assert(st.rx_packets == 81u && st.rx_drops == 6u);
+        assert(st.rx_packets == 161u && st.rx_drops == 6u);
         assert(g_cb_mux == 1u && g_cb_len == plen && g_cb_pkt[plen - 1u] == 0xc3u);
         rx_hw_idx = (uint16_t)((skip_idx + 1u) % FG_IPA_TRE_COUNT);
 
@@ -1746,6 +1754,110 @@ static void test_sm6225_fltrt_encoding_and_runtime_filters(void)
            qmi_get_le32(scratch + 0x281cu) == 0x00010000u);
 }
 
+static void test_tx_batching_and_multi_dl_aggr(void)
+{
+    struct FgIpaConfig cfg;
+    struct FgIpaStats st;
+    uint8_t handoff_page[4096];
+    uint8_t pkt4[64], pkt6[80];
+    uint16_t p4 = make_ipv4_udp(pkt4, 9u);
+    uint16_t p6 = make_ipv6_udp(pkt6, 16u);
+    uint16_t ev_wp[FG_IPA_CH_COUNT] = {0, 0, 0, 0};
+
+    memset(&g_hw, 0, sizeof(g_hw));
+    memset(&g_qmi, 0, sizeof(g_qmi));
+    memset(&cfg, 0, sizeof(cfg));
+    memset(handoff_page, 0, sizeof(handoff_page));
+    g_hw.ipa[IPA_REG_SHARED_MEM_SIZE / 4u] = 0x0415u;
+    g_hw.gsi[GSI_REG_STATUS / 4u] = 1u;
+    g_qmi.wda_rsp_dl_max_datagrams = 4u;
+
+    cfg.dma_virt = (uintptr_t)g_hw.dma;
+    cfg.dma_iova = 0x10000000ull;
+    cfg.dma_size = sizeof(g_hw.dma);
+    cfg.handoff_va = (uintptr_t)handoff_page;
+    cfg.mmio_ops = &g_mmio_ops;
+    cfg.mux_id = 1u;
+    cfg.clock_active = 1u;
+    cfg.ep_type = QMI_DATA_EP_EMBEDDED;
+    cfg.ep_iface_id = 0u;
+
+    assert(fg_cell_ipa_init(&cfg) == 0);
+    fg_cell_ipa_bind_qmi(mock_qmi_send, mock_qmi_lookup);
+    fg_cell_ipa_poll();
+    inject_modem_qmi_requests(1u);
+    fg_cell_ipa_poll();
+    assert(fg_cell_ipa_ready() == 1);
+
+    /* TX doorbell batching: 20 frames -> 1 intermediate doorbell at 16, 1 final doorbell at tx_batch(0). */
+    uint32_t db0 = g_hw.tx_db_count;
+    fg_cell_ipa_tx_batch(1);
+    for (unsigned i = 0u; i < 15u; ++i)
+        assert(fg_cell_qmap_tx(1u, pkt6, p6) == 0);
+    assert(g_hw.tx_db_count == db0);
+    assert(fg_cell_qmap_tx(1u, pkt6, p6) == 0);
+    assert(g_hw.tx_db_count == db0 + 1u);
+    for (unsigned i = 0u; i < 4u; ++i)
+        assert(fg_cell_qmap_tx(1u, pkt6, p6) == 0);
+    assert(g_hw.tx_db_count == db0 + 1u);
+    fg_cell_ipa_tx_batch(0);
+    assert(g_hw.tx_db_count == db0 + 2u);
+    assert(fg_cell_ipa_tx_pending() == 1);
+
+    /* Guard: tx_batch(0) with clock_active == 0 must not perform any GSI MMIO write. */
+    fg_cell_ipa_tx_batch(1);
+    assert(fg_cell_qmap_tx(1u, pkt6, p6) == 0);
+    fg_cell_ipa_set_clock_active(0);
+    uint32_t gsi_w0 = g_hw.gsi_writes;
+    fg_cell_ipa_tx_batch(0);
+    assert(g_hw.gsi_writes == gsi_w0);
+    fg_cell_ipa_set_clock_active(1);
+    fg_cell_ipa_poll(); /* flushes pending doorbell once clock returns */
+    assert(g_hw.tx_db_count == db0 + 3u);
+
+    /* Wrap TX buffer slots (88) and 128-TRE ring cleanly by retiring & sending 140 packets. */
+    for (unsigned round = 0u; round < 7u; ++round) {
+        uint16_t retire_idx = (uint16_t)((round * 20u + 19u) % FG_IPA_TRE_COUNT);
+        push_mock_gsi_event(FG_IPA_CH_AP_MODEM_TX,
+                            0x10000000ull + (uint64_t)retire_idx * 16u,
+                            0u, &ev_wp[FG_IPA_CH_AP_MODEM_TX]);
+        fg_cell_ipa_poll();
+        if (round == 0u) {
+            /* Second retirement for the 1 extra packet queued in the guard test. */
+            push_mock_gsi_event(FG_IPA_CH_AP_MODEM_TX,
+                                0x10000000ull + 20u * 16u,
+                                0u, &ev_wp[FG_IPA_CH_AP_MODEM_TX]);
+            fg_cell_ipa_poll();
+            assert(fg_cell_ipa_tx_pending() == 0);
+        }
+        fg_cell_ipa_tx_batch(1);
+        for (unsigned i = 0u; i < 20u; ++i)
+            assert(fg_cell_qmap_tx(1u, pkt4, p4) == 0);
+        fg_cell_ipa_tx_batch(0);
+    }
+
+    /* Multi-packet QMAP DL aggregation when WDA negotiated dl_max_datagrams = 4. */
+    fg_cell_ipa_set_rx_cb(test_rx_cb);
+    g_cb_count = 0u;
+    struct FgGsiTre *mdm_ring = (struct FgGsiTre *)(g_hw.dma + 3u * 4096u);
+    uint64_t rx_base = 0x10000000ull + 8u * 4096u + FG_IPA_TX_SLOTS * FG_IPA_BUF_STRIDE;
+    uint16_t slot = (uint16_t)((mdm_ring[0].addr - rx_base) / FG_IPA_BUF_STRIDE);
+    uint8_t *slot_va = g_hw.dma + 8u * 4096u + (FG_IPA_TX_SLOTS + slot) * FG_IPA_BUF_STRIDE;
+    uint16_t l1 = 0u, l2 = 0u;
+    assert(qmap_encode_raw_ip(1u, pkt4, p4, 1, slot_va, FG_IPA_BUF_STRIDE, &l1) == 0);
+    assert(qmap_encode_raw_ip(2u, pkt6, p6, 1, slot_va + l1,
+                              (uint16_t)(FG_IPA_BUF_STRIDE - l1), &l2) == 0);
+    push_mock_gsi_event(FG_IPA_CH_AP_MODEM_RX,
+                        0x10000000ull + 3u * 4096u,
+                        (uint16_t)(l1 + l2), &ev_wp[FG_IPA_CH_AP_MODEM_RX]);
+    fg_cell_ipa_poll();
+    fg_cell_ipa_stats(&st);
+    assert(st.wda_dl_max_datagrams == 4u);
+    assert(g_cb_count == 2u && st.rx_packets == 2u && st.rx_drops == 0u);
+    assert(g_cb_mux == 2u && g_cb_len == p6);
+    assert(memcmp(g_cb_pkt, pkt6, p6) == 0);
+}
+
 int main(void)
 {
     test_qmap_codecs();
@@ -1756,6 +1868,7 @@ int main(void)
     test_dpm_open_port_and_wda_0x46_recovery();
     test_gsi_tx_retirement_and_rx_wrap();
     test_sm6225_fltrt_encoding_and_runtime_filters();
+    test_tx_batching_and_multi_dl_aggr();
     printf("PASS: test_ipa_qmap\n");
     return 0;
 }

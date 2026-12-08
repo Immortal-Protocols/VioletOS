@@ -50,7 +50,7 @@ struct tcp_pcb {
   // lwIP still counts it against its listener's backlog (delayed).
   tcp_accept_fn accept;
   unsigned listening, local_port, backlog, delayed, reuse;
-  unsigned char out[32768];
+  unsigned char out[262144];
 };
 #define TCP_WRITE_FLAG_COPY 1
 #define TCP_PRIO_MIN 1

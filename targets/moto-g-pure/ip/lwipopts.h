@@ -3,8 +3,8 @@
 #ifndef MEM_ALIGNMENT
 #define MEM_ALIGNMENT 4
 #endif
-#ifdef FOGONA_CELL_IPV6
-#define MEM_SIZE 98304
+#if defined(VIOLET_FOGONA_WIDE_SOCKETS) || defined(FOGONA_CELL_IPV6)
+#define MEM_SIZE 393216
 #else
 #define MEM_SIZE 24576
 #endif
@@ -62,8 +62,8 @@
 // capped per connection (TCP_OOSEQ_MAX_PBUFS) so that one lossy download
 // cannot hold every receive buffer.
 #define LWIP_DISABLE_TCP_SANITY_CHECKS 1
-#ifdef FOGONA_CELL_IPV6
-#define TCP_OOSEQ_MAX_PBUFS 16
+#if defined(VIOLET_FOGONA_WIDE_SOCKETS) || defined(FOGONA_CELL_IPV6)
+#define TCP_OOSEQ_MAX_PBUFS 32
 #else
 #define TCP_OOSEQ_MAX_PBUFS 6
 #endif
@@ -83,11 +83,11 @@
 #define TCP_RCV_SCALE 0
 #endif
 // What one connection may have sent and not yet acknowledged: 8 segments,
-// within a lone sender's share of the heap (sockets.c, MEM_SIZE / 2); 32 segments
-// on Fogona where MEM_SIZE is 96 KiB.
-#ifdef FOGONA_CELL_IPV6
-#define TCP_SND_BUF (32*TCP_MSS)
-#define TCP_SND_QUEUELEN 80
+// within a lone sender's share of the heap (sockets.c, MEM_SIZE / 2); 128 segments
+// on Fogona where MEM_SIZE is 384 KiB.
+#if defined(VIOLET_FOGONA_WIDE_SOCKETS) || defined(FOGONA_CELL_IPV6)
+#define TCP_SND_BUF (128*TCP_MSS)
+#define TCP_SND_QUEUELEN 320
 #else
 #define TCP_SND_BUF (8*TCP_MSS)
 #define TCP_SND_QUEUELEN 24
@@ -110,8 +110,8 @@
 // use at once, DNS_MAX_SOURCE_PORTS) and DHCP, and one to spare.
 #define MEMP_NUM_UDP_PCB 38
 // Segments queued to send: at least one for every slot that is sending.
-#ifdef FOGONA_CELL_IPV6
-#define MEMP_NUM_TCP_SEG 128
+#if defined(VIOLET_FOGONA_WIDE_SOCKETS) || defined(FOGONA_CELL_IPV6)
+#define MEMP_NUM_TCP_SEG 320
 #else
 #define MEMP_NUM_TCP_SEG 64
 #endif
@@ -123,8 +123,8 @@
 #define DNS_MAX_SOURCE_PORTS 4
 // Every received frame, until lwIP has handled it (copied into a slot's
 // ring, or queued out of order).
-#ifdef FOGONA_CELL_IPV6
-#define PBUF_POOL_SIZE 48
+#if defined(VIOLET_FOGONA_WIDE_SOCKETS) || defined(FOGONA_CELL_IPV6)
+#define PBUF_POOL_SIZE 96
 #else
 #define PBUF_POOL_SIZE 16
 #endif

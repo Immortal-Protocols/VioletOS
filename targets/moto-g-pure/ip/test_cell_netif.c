@@ -245,7 +245,11 @@ static void reply_dns4(const uint8_t *req_v4, uint16_t req_len,
 /* ---- Fake NET2 shared memory region matching sockets.c wide layout ---- */
 enum {
   W_MAGIC = 0x3254454e,
+#ifdef VIOLET_FOGONA_WIDE_SOCKETS
+  W_TX = 65536,
+#else
   W_TX = 8192,
+#endif
 #ifdef VIOLET_FOGONA_WIDE_SOCKETS
   W_RX = 262144,
 #elif defined(VIOLET_WIDE_SOCKETS)
@@ -266,7 +270,7 @@ enum {
 #endif
   W_RINGS_B = 0x43000,
 #ifdef VIOLET_FOGONA_WIDE_SOCKETS
-  W_EXTENT = 0x900000,
+  W_EXTENT = 0x1000000,
 #elif defined(VIOLET_WIDE_SOCKETS)
   W_EXTENT = 0x300000,
 #else

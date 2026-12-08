@@ -59,7 +59,7 @@ pub mod host {
     #[cfg(wide_sockets)]
     pub const BYTES: usize = 0x24d000;
     #[cfg(fogona_wide_sockets)]
-    pub const BYTES: usize = 0x883000;
+    pub const BYTES: usize = 0xa43000;
     std::thread_local!(static PAGES: RefCell<Vec<u32>> = RefCell::new(Vec::new()));
     pub fn base() -> usize {
         PAGES.with(|p| {
@@ -89,7 +89,13 @@ pub mod host {
     }
 }
 pub const SLOTS: usize = slots::SLOTS;
+#[cfg(not(any(wide_sockets, fogona_wide_sockets)))]
 const TX: u32 = 8192;
+#[cfg(wide_sockets)]
+const TX: u32 = 8192;
+#[cfg(fogona_wide_sockets)]
+const TX: u32 = 65536;
+const _: () = assert!(TX & (TX - 1) == 0);
 /// The receive ring, which is also each connection's TCP window in Radio
 /// (lwipopts.h): 256 KiB on Moto G Play 2024 (`fogona_wide_sockets`), 64 KiB
 /// on Moto G Pure (`wide_sockets`), and 16 KiB elsewhere.
@@ -444,8 +450,13 @@ impl Net {
     pub fn send(&mut self, slot: usize, data: &[u8]) -> usize {
         let n = (self.tx_space(slot) as usize).min(data.len());
         let head = get(slot, 7);
-        for (k, b) in data[..n].iter().enumerate() {
-            unsafe { tx(slot).add((head.wrapping_add(k as u32) % TX) as usize).write_volatile(*b) };
+        let start = (head & (TX - 1)) as usize;
+        let first = n.min(TX as usize - start);
+        unsafe {
+            core::ptr::copy_nonoverlapping(data.as_ptr(), tx(slot).add(start), first);
+            if first < n {
+                core::ptr::copy_nonoverlapping(data.as_ptr().add(first), tx(slot), n - first);
+            }
         }
         core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
         set(slot, 7, head.wrapping_add(n as u32));
