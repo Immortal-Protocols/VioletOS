@@ -2935,17 +2935,22 @@ class FogonaExtractor:
                     continue
                 if isinstance(st, ForStmt) and "fg_ram_devices" in st.cond:
                     for idx, row in enumerate(self.fg_ram_devices):
+                        va_boot = (
+                            0x0C200000
+                            if row.bits == 21
+                            else (0x0C0F0000 if row.bits == 16 else (row.va if row.owner_id == 0 else 0x0C040000 + idx * PAGE_SIZE))
+                        )
                         handle = self._op_device_map(
                             0,
                             row.pa,
-                            row.va if row.owner_id == 0 else 0x0C040000 + idx * PAGE_SIZE,
+                            va_boot,
                             row.bits,
                             Rights.ALL,
                             f"{row.source_file}:{row.line}",
                             table_name="fg_ram_devices",
                         )
                         row.obj_id = handle.obj_id
-                        if row.bits == 16:
+                        if row.bits >= 16:
                             self._op_unmap_page(handle)
                             row.mapped_in_bootstrap = False
                         else:

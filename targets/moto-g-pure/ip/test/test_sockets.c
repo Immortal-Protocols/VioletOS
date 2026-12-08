@@ -267,7 +267,10 @@ static unsigned dns_answer(const char *name, int a, int b, int c, int d) {
 // ---- The Open Runtime's side of the pages (as runtime/open/net.rs) ----------
 static unsigned char *region;
 static unsigned online = 1;
-#ifdef VIOLET_WIDE_SOCKETS
+#ifdef VIOLET_FOGONA_WIDE_SOCKETS
+// Moto G Play 2024's layout: 256 KiB receive rings, all 32 slots after the hole.
+enum { REGION = 0x900000, HOLE = 0x40000, HOLE_END = 0x43000, END = 0x883000, MAPPED = 0x883000 };
+#elif defined(VIOLET_WIDE_SOCKETS)
 // The AArch64 Moto G Pure's layout: 64 KiB receive rings, slots 0-2 before the hole.
 enum { REGION = 0x300000, HOLE = 0x40000, HOLE_END = 0x43000, END = 0x24d000, MAPPED = 0x24d000 };
 #else
@@ -549,13 +552,13 @@ static void layout_is_net2_and_keeps_out_of_the_hole(void) {
   fresh();
   unsigned *page0 = (unsigned *)region;
   assert(page0[0] == 0x3254454e && page0[2] == 32 && page0[3] == 8192 && page0[4] == RX);
-  assert(RX == (MAPPED == 0xd0000 ? 16384 : 65536));
+  assert(RX == (MAPPED == 0xd0000 ? 16384 : MAPPED == 0x24d000 ? 65536 : 262144));
   assert((unsigned char *)slot(0) == region + 0x1000 && (unsigned char *)slot(31) + 512 == region + 0x5000);
-  assert(tx_ring(0) == region + 0x5000 && rx_ring(FIRST - 1) + RX <= region + HOLE);
+  if (FIRST) assert(tx_ring(0) == region + 0x5000 && rx_ring(FIRST - 1) + RX <= region + HOLE);
   assert(tx_ring(FIRST) == region + HOLE_END && rx_ring(31) + RX == region + END);
   for (int i = 1; i < SLOTS; i++) assert(tx_ring(i) >= rx_ring(i - 1) + RX);
   // Every slot connects at once and moves a ring's worth each way, twice.
-  unsigned char data[RX], back[RX];
+  static unsigned char data[RX], back[RX];
   for (int i = 0; i < SLOTS; i++) open_tcp(i);
   assert(live_tcp == SLOTS);
   for (int round = 0; round < 2; round++)
@@ -846,7 +849,7 @@ static void received_bytes_hold_no_lwip_buffers(void) {
   fresh();
   open_tcp(0);
   struct tcp_pcb *pcb = pcb_of(0);
-  unsigned char data[RX * 3], back[RX * 3];
+  static unsigned char data[RX * 3], back[RX * 3];
   for (unsigned k = 0; k < sizeof data; k++) data[k] = k * 31 >> 3;
   // The app reads nothing: the peer may send exactly one ring's worth.
   unsigned sent = 0;
@@ -1324,7 +1327,10 @@ static void an_old_supervisor_gets_the_slots_it_mapped(void) {
   static const struct {
     unsigned extent, slots;
   } cases[] = {
-#ifdef VIOLET_WIDE_SOCKETS
+#ifdef VIOLET_FOGONA_WIDE_SOCKETS
+      {0, 0}, {0x31000, 0}, {0x85000, 1}, {0xc7000, 2}, {0x883000, 32}, {0x900000, 32},
+      {0x31001, 0}, {0x30000, 0}, {0xfffff000, 0}, {0x901000, 0}};
+#elif defined(VIOLET_WIDE_SOCKETS)
       {0, 2}, {0x31000, 2}, {0x3b000, 3}, {0x40000, 3}, {0x55000, 4}, {0x24d000, 32}, {0x300000, 32},
       {0x31001, 2}, {0x30000, 2}, {0xfffff000, 2}, {0x301000, 2}};
 #else
@@ -1341,7 +1347,7 @@ static void an_old_supervisor_gets_the_slots_it_mapped(void) {
     // Everything past what is mapped (and the Bluetooth pages) must stay untouched.
     memset(region + mapped, 0x77, REGION - mapped);
     if (mapped > HOLE) memset(region + HOLE, 0x77, HOLE_END - HOLE);
-    unsigned char data[RX];
+    static unsigned char data[RX];
     memset(data, 'd', sizeof data);
     for (unsigned i = 0; i < n; i++) {
       open_tcp(i);

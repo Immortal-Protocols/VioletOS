@@ -7,10 +7,12 @@ emulator's relay (tools/net_relay.py) and the supervisor's mappings
 one of them out of step would corrupt rings or fault at run time; this reads
 the constants out of each source and fails instead. Milliseconds, no build.
 
-Two layouts: the narrow one (16 KiB receive rings) everywhere but the
-AArch64 handsets (Moto G Pure and G Play), and their wide one (64 KiB: `wide_sockets` in net.rs,
-VIOLET_WIDE_SOCKETS in sockets.c and lwipopts.h, NET_EXTENT in the
-supervisor). Each is checked against the copies that use it.
+Three layouts: the narrow one (16 KiB receive rings) on QEMU and 32-bit,
+Moto G Pure AArch64's wide one (64 KiB: `wide_sockets` in net.rs,
+VIOLET_WIDE_SOCKETS in sockets.c and lwipopts.h, NET_EXTENT in supervisor.c),
+and Moto G Play 2024's scaled wide one (256 KiB: `fogona_wide_sockets` in
+net.rs, VIOLET_FOGONA_WIDE_SOCKETS in sockets.c and lwipopts.h). Each is
+checked against the copies that use it.
 """
 from pathlib import Path
 import re
@@ -21,31 +23,96 @@ sys.path.insert(0, str(ROOT / "tools"))
 import net_relay
 
 
-def rust_variant(text, wide):
-    """The Rust source as built with (wide) or without `--cfg wide_sockets`."""
-    drop = r"#\[cfg\(not\(wide_sockets\)\)\]" if wide else r"#\[cfg\(wide_sockets\)\]"
-    return re.sub(rf"[ \t]*{drop}\n[^\n]*\n", "", text)
+def rust_variant(text, variant="narrow"):
+    """The Rust source as built for 'narrow', 'wide' (`wide_sockets`), or 'fogona' (`fogona_wide_sockets`)."""
+    keep = {
+        "narrow": "#[cfg(not(any(wide_sockets, fogona_wide_sockets)))]",
+        "wide": "#[cfg(wide_sockets)]",
+        "fogona": "#[cfg(fogona_wide_sockets)]",
+    }[variant]
+    all_cfgs = (
+        r"#\[cfg\(not\(any\(wide_sockets, fogona_wide_sockets\)\)\)\]",
+        r"#\[cfg\(wide_sockets\)\]",
+        r"#\[cfg\(fogona_wide_sockets\)\]",
+    )
+    for pat in all_cfgs:
+        plain = pat.replace("\\", "")
+        if plain != keep:
+            text = re.sub(rf"[ \t]*{pat}\n[^\n]*\n", "", text)
+    return text
 
 
-def c_variant(text, wide):
-    """The C source as compiled with (wide) or without VIOLET_WIDE_SOCKETS."""
-    def pick(m):
-        return m.group(1) if wide else (m.group(2) or "")
-    return re.sub(r"#ifdef VIOLET_WIDE_SOCKETS\n(.*?)(?:#else\n(.*?))?#endif\n", pick, text, flags=re.S)
+def _eval_c_cond(cond, macros):
+    cond = re.sub(r"defined\s*\(\s*(\w+)\s*\)", lambda m: "1" if macros.get(m.group(1), 0) else "0", cond)
+    cond = re.sub(r"\b([A-Za-z_]\w*)\b", lambda m: str(macros.get(m.group(1), 0)) if m.group(1) not in ("and", "or", "not") else m.group(1), cond)
+    cond = cond.replace("&&", " and ").replace("||", " or ").replace("!", " not ")
+    return bool(eval(cond, {"__builtins__": {}}, {}))
 
 
-def rust(path, *names, wide=False):
-    text = rust_variant((ROOT / path).read_text(), wide)
+def c_variant(text, variant="narrow"):
+    """The C source as compiled for 'narrow', 'wide', or 'fogona'."""
+    macros = {
+        "VIOLET_WIDE_SOCKETS": 1 if variant in ("wide", "fogona") else 0,
+        "VIOLET_FOGONA_WIDE_SOCKETS": 1 if variant == "fogona" else 0,
+        "FOGONA_CELL_IPV6": 1 if variant == "fogona" else 0,
+        "LWIP_IPV6": 1 if variant == "fogona" else 0,
+    }
+    tracked = set(macros.keys())
+    out = []
+    # stack entries: (is_tracked, any_taken, currently_active)
+    stack = []
+    for line in text.splitlines(keepends=True):
+        s = line.strip()
+        m_if = re.match(r"^#(ifdef|ifndef|if)\s+(.+)$", s)
+        m_elif = re.match(r"^#elif\s+(.+)$", s)
+        if m_if:
+            kind, expr = m_if.group(1), m_if.group(2)
+            uses_tracked = any(re.search(rf"\b{k}\b", expr) for k in tracked)
+            if uses_tracked and all(t for _, _, t in stack):
+                if kind == "ifdef":
+                    taken = bool(macros.get(expr.strip(), 0))
+                elif kind == "ifndef":
+                    taken = not bool(macros.get(expr.strip(), 0))
+                else:
+                    taken = _eval_c_cond(expr, macros)
+                stack.append((True, taken, taken))
+                continue
+            stack.append((False, True, True))
+        elif m_elif and stack:
+            is_t, any_t, _cur = stack[-1]
+            if is_t:
+                parent_active = all(t for _, _, t in stack[:-1])
+                taken = parent_active and (not any_t) and _eval_c_cond(m_elif.group(1), macros)
+                stack[-1] = (True, any_t or taken, taken)
+                continue
+        elif s.startswith("#else") and stack:
+            is_t, any_t, _cur = stack[-1]
+            if is_t:
+                parent_active = all(t for _, _, t in stack[:-1])
+                taken = parent_active and (not any_t)
+                stack[-1] = (True, True, taken)
+                continue
+        elif s.startswith("#endif") and stack:
+            is_t, _, _ = stack.pop()
+            if is_t:
+                continue
+        if all(t for _, _, t in stack):
+            out.append(line)
+    return "".join(out)
+
+
+def rust(path, *names, variant="narrow"):
+    text = rust_variant((ROOT / path).read_text(), variant)
     found = {}
     for name in names:
         m = re.search(rf"\bconst {name}: \w+ = (0x[0-9a-fA-F_]+|\d[\d_]*);", text)
-        assert m, f"{path}: no const {name}"
+        assert m, f"{path} ({variant}): no const {name}"
         found[name] = int(m.group(1).replace("_", ""), 0)
     return found
 
 
-def c_enums(path, wide=False):
-    text = c_variant((ROOT / path).read_text(), wide)
+def c_enums(path, variant="narrow"):
+    text = c_variant((ROOT / path).read_text(), variant)
     found = {}
     for body in re.findall(r"enum\s*\{([^}]*)\}", text):
         for item in body.split(","):
@@ -55,8 +122,8 @@ def c_enums(path, wide=False):
     return found
 
 
-def defines(path, wide=False):
-    text = c_variant((ROOT / path).read_text(), wide)
+def defines(path, variant="narrow"):
+    text = c_variant((ROOT / path).read_text(), variant)
     return {m.group(1): m.group(2) for m in re.finditer(r"^#define (\w+) (.+)$", text, re.M)}
 
 
@@ -114,9 +181,14 @@ def main():
 
     loop = re.search(r"for \(unsigned off = 0; off < NET_EXTENT;\) \{\n\s*if \(off == (0x[0-9a-f]+)\) off = (0x[0-9a-f]+);(.*?)\n  \}", supervisor, re.S)
     assert loop, "the handset's socket mapping loop was not found"
-    extents = re.search(r"#if \(defined\(VIOLET_MOTO\) && VM_AARCH64\) \|\| defined\(VIOLET_FOGONA\)\n#define NET_EXTENT (0x[0-9a-f]+)u\n#else\n#define NET_EXTENT (0x[0-9a-f]+)u\n#endif", supervisor)
+    extents = re.search(
+        r"#ifdef VIOLET_FOGONA\n#define NET_EXTENT (0x[0-9a-f]+)u\n"
+        r"#elif defined\(VIOLET_MOTO\) && VM_AARCH64\n#define NET_EXTENT (0x[0-9a-f]+)u\n"
+        r"#else\n#define NET_EXTENT (0x[0-9a-f]+)u\n#endif",
+        supervisor,
+    )
     assert extents, "the supervisor's NET_EXTENT was not found"
-    wide_limit, limit = int(extents.group(1), 16), int(extents.group(2), 16)
+    fogona_limit, wide_limit, limit = int(extents.group(1), 16), int(extents.group(2), 16), int(extents.group(3), 16)
     skip_from, skip_to = (int(loop.group(i), 16) for i in (1, 2))
     body = loop.group(3)
     assert f"0x{0x0B000000:08x} + off" in body and f"0x{net['BASE']:08x} + off" in body
@@ -176,17 +248,18 @@ def main():
     assert "ASKS = APP_ASKS + ASKS_EACH" in sockets_c
     assert radio["APP_ASKS"] >= apps * radio["ASKS_EACH"]
     assert int(lwip["DNS_TABLE_SIZE"]) >= radio["APP_ASKS"] + radio["ASKS_EACH"] + 4
-    wide_end = check_wide(count, hole, wide_limit, stride_narrow=stride)
-    print(f"socket layout: {count} slots, {end:#x} bytes ({wide_end:#x} with the AArch64 handsets' wide rings), "
+    wide_end, stride_wide = check_wide(count, hole, wide_limit, stride_narrow=stride)
+    fogona_end = check_fogona_wide(count, hole, fogona_limit, stride_wide=stride_wide)
+    print(f"socket layout: {count} slots, {end:#x} bytes ({wide_end:#x} Moto G Pure 64-bit, {fogona_end:#x} Fogona 256 KiB), "
           "consistent in net.rs, sockets.c, net_relay.py and supervisor.c")
 
 
 def check_wide(count, hole, limit, stride_narrow):
-    """The AArch64 handsets' layout: 64 KiB receive rings, the same headers."""
+    """Moto G Pure AArch64's layout: 64 KiB receive rings, the same headers."""
     names = ("BASE", "TX", "RX", "MAGIC", "HEADERS", "HEADER", "NAME", "RINGS_A", "FIRST", "RINGS_B")
-    net = rust("runtime/open/net.rs", *names, wide=True)
+    net = rust("runtime/open/net.rs", *names, variant="wide")
     narrow = rust("runtime/open/net.rs", *names)
-    radio = c_enums("targets/moto-g-pure/ip/sockets.c", wide=True)
+    radio = c_enums("targets/moto-g-pure/ip/sockets.c", variant="wide")
     for key in names[1:]:
         assert net[key] == radio[key], f"wide {key}: net.rs {net[key]:#x}, sockets.c {radio[key]:#x}"
     for key in ("BASE", "TX", "MAGIC", "HEADERS", "HEADER", "NAME", "RINGS_A", "RINGS_B"):
@@ -203,13 +276,45 @@ def check_wide(count, hole, limit, stride_narrow):
     assert host and int(host.group(1), 16) == end, "net.rs's host buffer is not the wide region"
     # Radio's and the bridge's next mappings are clear of it.
     assert 0x0B000000 + end <= 0x0B000000 + 0x300000 and net["BASE"] + end <= 0x09700000
-    lwip = defines("targets/moto-g-pure/ip/lwipopts.h", wide=True)
+    lwip = defines("targets/moto-g-pure/ip/lwipopts.h", variant="wide")
     assert int(lwip["TCP_WND"]) == min(net["RX"], 0xffff), "the wide window is not the ring"
     assert lwip["LWIP_DISABLE_TCP_SANITY_CHECKS"] == "1" and 0 < int(lwip["TCP_OOSEQ_MAX_PBUFS"]) < int(lwip["PBUF_POOL_SIZE"])
     build = (ROOT / "image/packages/build.py").read_text()
-    assert '"--cfg", "wide_sockets"] if target in ("moto", "fogona") and name == "net" and arch == "aarch64"' in build
+    assert '"--cfg", "wide_sockets"] if target == "moto" and name == "net" and arch == "aarch64"' in build
     assert '"-DVIOLET_WIDE_SOCKETS"] if arch == "aarch64"' in build
-    assert '[*common, "-DVIOLET_WIDE_SOCKETS"]' in (ROOT / "targets/moto-g-play-2024/build.py").read_text()
+    return end, stride
+
+
+def check_fogona_wide(count, hole, limit, stride_wide):
+    """Moto G Play 2024's scaled layout: 256 KiB receive rings, TCP_RCV_SCALE=3."""
+    names = ("BASE", "TX", "RX", "MAGIC", "HEADERS", "HEADER", "NAME", "RINGS_A", "FIRST", "RINGS_B")
+    net = rust("runtime/open/net.rs", *names, variant="fogona")
+    narrow = rust("runtime/open/net.rs", *names)
+    radio = c_enums("targets/moto-g-pure/ip/sockets.c", variant="fogona")
+    for key in names[1:]:
+        assert net[key] == radio[key], f"fogona {key}: net.rs {net[key]:#x}, sockets.c {radio[key]:#x}"
+    for key in ("BASE", "TX", "MAGIC", "HEADERS", "HEADER", "NAME", "RINGS_A", "RINGS_B"):
+        assert net[key] == narrow[key], f"fogona {key} differs from the narrow layout's"
+    assert net["RX"] == 262144 and net["RX"] & (net["RX"] - 1) == 0 and net["FIRST"] == 0
+    stride = net["TX"] + net["RX"]
+    assert stride > stride_wide
+    assert net["RINGS_A"] + (net["FIRST"] + 1) * stride > hole[0]
+    assert net["RINGS_B"] >= hole[1]
+    end = net["RINGS_B"] + (count - net["FIRST"]) * stride
+    assert end == limit, f"the Fogona supervisor maps {limit:#x} bytes, needs {end:#x}"
+    assert end <= radio["MAX_EXTENT"]
+    host = re.search(r"#\[cfg\(fogona_wide_sockets\)\]\n\s*pub const BYTES: usize = (0x[0-9a-f]+);", (ROOT / "runtime/open/net.rs").read_text())
+    assert host and int(host.group(1), 16) == end, "net.rs's host buffer is not the Fogona wide region"
+    assert 0x0B000000 + end <= 0x0B000000 + radio["MAX_EXTENT"] and net["BASE"] + end <= 0x09d00000
+    lwip = defines("targets/moto-g-pure/ip/lwipopts.h", variant="fogona")
+    tcp_wnd = int(lwip["TCP_WND"])
+    rcv_scale = int(lwip["TCP_RCV_SCALE"])
+    assert lwip["LWIP_WND_SCALE"] == "1" and rcv_scale == 3 and (tcp_wnd >> rcv_scale) <= 0xffff
+    assert tcp_wnd == net["RX"], f"Fogona TCP_WND {tcp_wnd} != RX {net['RX']}"
+    assert lwip["LWIP_DISABLE_TCP_SANITY_CHECKS"] == "1" and 0 < int(lwip["TCP_OOSEQ_MAX_PBUFS"]) < int(lwip["PBUF_POOL_SIZE"])
+    build = (ROOT / "image/packages/build.py").read_text()
+    assert '"--cfg", "fogona_wide_sockets"] if target == "fogona" and name == "net" and arch == "aarch64"' in build
+    assert '[*common, "-DVIOLET_WIDE_SOCKETS", "-DVIOLET_FOGONA_WIDE_SOCKETS"]' in (ROOT / "targets/moto-g-play-2024/build.py").read_text()
     check_fogona(net, stride, count, hole, end, radio["MAX_EXTENT"])
     return end
 
@@ -221,7 +326,7 @@ def check_fogona(net, stride, count, hole, end, max_extent):
     base = int(re.search(r"FG_PA_NET\s*=\s*(0x[0-9a-f]+)u", header).group(1), 16)
     rows = [(int(pa, 16), int(va, 16), 1 << int(bits or 12)) for pa, va, bits in
             re.findall(r"\{OPEN_RT, (0x[0-9a-f]+)u, (0x[0-9a-f]+)u, 0(?:, (\d+))?\}", header)]
-    rows = [r for r in rows if base <= r[0] < base + 0x400000]
+    rows = [r for r in rows if base <= r[0] < base + 0x1000000]
     assert rows == sorted(rows) and rows[0][0] == base, "socket rows must come first, lowest address first"
     table = header.index("static struct device_page fg_ram_devices[] = {")
     first_row = header.index("{", table + len("static struct device_page fg_ram_devices[] = {"))

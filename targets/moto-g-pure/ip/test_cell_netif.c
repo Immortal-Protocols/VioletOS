@@ -246,14 +246,32 @@ static void reply_dns4(const uint8_t *req_v4, uint16_t req_len,
 enum {
   W_MAGIC = 0x3254454e,
   W_TX = 8192,
+#ifdef VIOLET_FOGONA_WIDE_SOCKETS
+  W_RX = 262144,
+#elif defined(VIOLET_WIDE_SOCKETS)
   W_RX = 65536,
+#else
+  W_RX = 16384,
+#endif
   W_HEADERS = 0x1000,
   W_HEADER = 512,
   W_NAME = 256,
   W_RINGS_A = 0x5000,
+#ifdef VIOLET_FOGONA_WIDE_SOCKETS
+  W_FIRST = 0,
+#elif defined(VIOLET_WIDE_SOCKETS)
   W_FIRST = 3,
+#else
+  W_FIRST = 9,
+#endif
   W_RINGS_B = 0x43000,
+#ifdef VIOLET_FOGONA_WIDE_SOCKETS
+  W_EXTENT = 0x900000,
+#elif defined(VIOLET_WIDE_SOCKETS)
   W_EXTENT = 0x300000,
+#else
+  W_EXTENT = 0x100000,
+#endif
   W_CMD_CONNECT = 1,
   W_CMD_CLOSE = 2,
   W_CMD_UDP = 3,

@@ -46,10 +46,12 @@
 // RAM, and sockets.c never offers more than the ring has room for. A window
 // caps a connection at a window a round trip: 4 segments (5.8 KB) held a
 // download to about 2 Mbps at a 25 ms round trip; 16 KiB allows about 5 Mbps
-// there, 13 at 10 ms. On the AArch64 handsets (Moto G Pure and G Play) the ring is 64 KiB
-// (VIOLET_WIDE_SOCKETS): lwIP's largest window without window scaling, about
-// 20 Mbps a connection at 25 ms and 50 at 10 ms.
-#ifdef VIOLET_WIDE_SOCKETS
+// there, 13 at 10 ms. On the Moto G Pure AArch64 (VIOLET_WIDE_SOCKETS) the ring
+// is 64 KiB (lwIP's largest unscaled window); on the Moto G Play 2024
+// (VIOLET_FOGONA_WIDE_SOCKETS) it is 256 KiB with RFC 1323 scaling.
+#ifdef VIOLET_FOGONA_WIDE_SOCKETS
+#define TCP_WND 262144
+#elif defined(VIOLET_WIDE_SOCKETS)
 #define TCP_WND 65535
 #else
 #define TCP_WND 16384
@@ -61,16 +63,19 @@
 // cannot hold every receive buffer.
 #define LWIP_DISABLE_TCP_SANITY_CHECKS 1
 #ifdef FOGONA_CELL_IPV6
-#define TCP_OOSEQ_MAX_PBUFS 12
+#define TCP_OOSEQ_MAX_PBUFS 16
 #else
 #define TCP_OOSEQ_MAX_PBUFS 6
 #endif
 // Tell the sender which out-of-order segments arrived (SACK), so a loss on
 // Wi-Fi costs one retransmission, not the rest of the window.
 #define LWIP_TCP_SACK_OUT 1
-// Enable RFC 1323 window scaling on Fogona (sending uses peer's scaled window;
-// local receive window stays capped at the 64 KiB socket ring with TCP_RCV_SCALE 0).
-#ifdef FOGONA_CELL_IPV6
+// Enable RFC 1323 window scaling on Fogona (256 KiB receive window with shift 3
+// advertises 32768 <= 65535, plus sends using peer's scaled window).
+#ifdef VIOLET_FOGONA_WIDE_SOCKETS
+#define LWIP_WND_SCALE 1
+#define TCP_RCV_SCALE 3
+#elif defined(FOGONA_CELL_IPV6)
 #define LWIP_WND_SCALE 1
 #define TCP_RCV_SCALE 0
 #else

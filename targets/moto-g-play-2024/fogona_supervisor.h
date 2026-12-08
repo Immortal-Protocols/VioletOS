@@ -18,7 +18,7 @@
  *   Mid       [0x0f400000, 0xc0000000): MDSS Display FB (0x5c000000),
  *                                       Open Runtime pool piece 1 (0x80000000 512M),
  *                                       pstore log (0xaf000000)
- *   High DRAM [0xc4000000, 0xf4000000): open apps' sockets (0xc4000000..0xc424cfff),
+ *   High DRAM [0xc4000000, 0xf4000000): open apps' sockets (0xc4000000..0xc4882fff),
  *                                       virtual devices + catalogs (0xc5000000..0xc58fffff),
  *                                       WLAN/ADSP/FastRPC windows (0xc5c01000..0xc77fffff),
  *                                       Open Runtime pool piece 2 (0xc8000000 128M),
@@ -190,11 +190,11 @@ static struct device_page fg_gpu_low_devices[] = {
 /* Virtual RAM-backed device pages (mirroring QEMU's devices[], mapped as Normal Cacheable
  * except the two UFS DMA pages). */
 static struct device_page fg_ram_devices[] = {
-    /* Open apps' sockets (runtime/open/net.rs, wide_sockets: 64 KiB receive
-       rings), NET_EXTENT bytes of clean DRAM below the scratch region, which
-       the loader zeroes (FG_PA_NET). Lowest addresses first: in 64 KiB frames
-       except beside the Bluetooth pages (+0x40000, +0x41000; +0x42000 is
-       Radio's own) and in the tail (tools/test_net_layout.py checks these). */
+    /* Open apps' sockets (runtime/open/net.rs, fogona_wide_sockets: 256 KiB
+       receive rings), NET_EXTENT bytes of clean DRAM below the scratch region,
+       which the loader zeroes (FG_PA_NET). Lowest addresses first: in 2 MiB /
+       64 KiB frames except beside the Bluetooth pages (+0x40000, +0x41000;
+       +0x42000 is Radio's own) and in the tail (tools/test_net_layout.py). */
     {OPEN_RT, 0xc4000000u, 0x09400000u, 0, 16},
     {OPEN_RT, 0xc4010000u, 0x09410000u, 0, 16},
     {OPEN_RT, 0xc4020000u, 0x09420000u, 0, 16},
@@ -241,23 +241,20 @@ static struct device_page fg_ram_devices[] = {
     {OPEN_RT, 0xc41d0000u, 0x095d0000u, 0, 16},
     {OPEN_RT, 0xc41e0000u, 0x095e0000u, 0, 16},
     {OPEN_RT, 0xc41f0000u, 0x095f0000u, 0, 16},
-    {OPEN_RT, 0xc4200000u, 0x09600000u, 0, 16},
-    {OPEN_RT, 0xc4210000u, 0x09610000u, 0, 16},
-    {OPEN_RT, 0xc4220000u, 0x09620000u, 0, 16},
-    {OPEN_RT, 0xc4230000u, 0x09630000u, 0, 16},
-    {OPEN_RT, 0xc4240000u, 0x09640000u, 0},
-    {OPEN_RT, 0xc4241000u, 0x09641000u, 0},
-    {OPEN_RT, 0xc4242000u, 0x09642000u, 0},
-    {OPEN_RT, 0xc4243000u, 0x09643000u, 0},
-    {OPEN_RT, 0xc4244000u, 0x09644000u, 0},
-    {OPEN_RT, 0xc4245000u, 0x09645000u, 0},
-    {OPEN_RT, 0xc4246000u, 0x09646000u, 0},
-    {OPEN_RT, 0xc4247000u, 0x09647000u, 0},
-    {OPEN_RT, 0xc4248000u, 0x09648000u, 0},
-    {OPEN_RT, 0xc4249000u, 0x09649000u, 0},
-    {OPEN_RT, 0xc424a000u, 0x0964a000u, 0},
-    {OPEN_RT, 0xc424b000u, 0x0964b000u, 0},
-    {OPEN_RT, 0xc424c000u, 0x0964c000u, 0},
+    {OPEN_RT, 0xc4200000u, 0x09600000u, 0, 21},
+    {OPEN_RT, 0xc4400000u, 0x09800000u, 0, 21},
+    {OPEN_RT, 0xc4600000u, 0x09a00000u, 0, 21},
+    {OPEN_RT, 0xc4800000u, 0x09c00000u, 0, 16},
+    {OPEN_RT, 0xc4810000u, 0x09c10000u, 0, 16},
+    {OPEN_RT, 0xc4820000u, 0x09c20000u, 0, 16},
+    {OPEN_RT, 0xc4830000u, 0x09c30000u, 0, 16},
+    {OPEN_RT, 0xc4840000u, 0x09c40000u, 0, 16},
+    {OPEN_RT, 0xc4850000u, 0x09c50000u, 0, 16},
+    {OPEN_RT, 0xc4860000u, 0x09c60000u, 0, 16},
+    {OPEN_RT, 0xc4870000u, 0x09c70000u, 0, 16},
+    {OPEN_RT, 0xc4880000u, 0x09c80000u, 0},
+    {OPEN_RT, 0xc4881000u, 0x09c81000u, 0},
+    {OPEN_RT, 0xc4882000u, 0x09c82000u, 0},
     {0,       0xc5005000u, 0x0a003000u, 0},
     {TOUCH,   FG_PA_TOUCH_MBOX, 0x09006000u, 0}, /* Touch inject/debug mailbox */
     {STORAGE, 0xc5008000u, 0x0a008000u, 0}, /* UFS transfer and command descriptors */
@@ -2169,7 +2166,7 @@ static void fogona_wire_devices(void) {
   for (unsigned i = 0; i < sizeof(fg_ram_devices) / sizeof(*fg_ram_devices); i++) {
     unsigned bits = fg_ram_devices[i].bits ? fg_ram_devices[i].bits : 12;
     device(0, fg_ram_devices[i].pa,
-           bits == 16 ? 0x0c0f0000u : fg_ram_devices[i].id ? 0x0c040000u + i * PAGE : fg_ram_devices[i].va, bits);
+           bits == 21 ? 0x0c200000u : bits == 16 ? 0x0c0f0000u : fg_ram_devices[i].id ? 0x0c040000u + i * PAGE : fg_ram_devices[i].va, bits);
     fg_ram_devices[i].frame = WINDOW_FIRST;
     fg_ram_devices[i].pieces = WINDOW_COUNT;
     fg_ram_devices[i].piece_bits = window_bits;
@@ -2177,7 +2174,7 @@ static void fogona_wire_devices(void) {
     if (fg_ram_devices[i].id == OPEN_RT && fg_ram_devices[i].va == 0x09400000u)
       ((volatile unsigned *)0x0c0f0000u)[5] = NET_EXTENT;
 #endif
-    if (bits == 16)
+    if (bits >= 16)
       for (unsigned k = 0; k < fg_ram_devices[i].pieces; k++)
         check(seL4_ARM_Page_Unmap(fg_ram_devices[i].frame + k));
   }
