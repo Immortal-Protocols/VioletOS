@@ -1227,6 +1227,28 @@ private struct ChapterRail: View {
     let jump: (String) -> Void
     @State private var open = false
     @State private var over: String?
+    /// the pointer on the lines or the list, and in the margin around them while the list is open
+    @State private var inRail = false
+    @State private var inMargin = false
+    @State private var closing: DispatchWorkItem?
+
+    /// Open while the pointer is on the rail, the list or a generous margin around them; closed only after it has
+    /// been away a moment, so crossing the gap or overshooting an edge never shuts it.
+    private func follow() {
+        if inRail || inMargin {
+            closing?.cancel()
+            closing = nil
+            if !open { withAnimation(.easeOut(duration: 0.14)) { open = true } }
+        } else if closing == nil {
+            let close = DispatchWorkItem {
+                withAnimation(.easeOut(duration: 0.14)) { open = false }
+                over = nil
+                closing = nil
+            }
+            closing = close
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: close)
+        }
+    }
 
     // Hovering the lines opens every question asked, as a list beside them; the one under the pointer is tinted and
     // its line darkens. Nothing moves but the list fading in, and the hovered row's tint.
@@ -1264,9 +1286,15 @@ private struct ChapterRail: View {
                 .padding(.vertical, 8).padding(.horizontal, 4)
                 .contentShape(Rectangle())
             }
-            .onHover { inside in
-                withAnimation(.easeOut(duration: 0.14)) { open = inside }
-                if !inside { over = nil }
+            .onHover { inside in inRail = inside; follow() }
+            // while open, a margin of 32 around the list and the lines still counts as on them
+            .background {
+                if open {
+                    Color.clear
+                        .contentShape(Rectangle())
+                        .padding(-32)
+                        .onHover { inside in inMargin = inside; follow() }
+                }
             }
             .animation(.easeOut(duration: 0.1), value: over)
         }
