@@ -8,7 +8,7 @@ Violet Agent for macOS uses a pinned **Sparkle 2.10.1** (`Sparkle.framework`) in
 - **No startup pop-up.** Background checks use Sparkle's silent `checkForUpdateInformation()` probe and never display dialogs or permission prompts.
 - **Persistent Settings toggle.** Users can turn automatic checks off or on in **Settings → Updates** (and macOS Settings), or click **Check now**.
 - **Small sidebar indicator.** When a newer compatible signed build is available, a compact **Update available** item appears at the foot of the left sidebar.
-- **User-initiated install & relaunch.** Clicking **Update available** opens a small Violet-styled update sheet showing download/verification progress and a retryable error state. After Sparkle verifies the signed feed and archive signature, the user explicitly clicks **Install and relaunch** (or **Later**).
+- **One-click install & automatic relaunch.** Clicking **Update available** opens a small Violet-styled update sheet showing download/verification progress and a retryable error state. As soon as Sparkle verifies the signed feed and archive signature, Violet Agent installs the update and automatically restarts and reopens with the new version.
 
 ## Security & fail-closed invariants
 

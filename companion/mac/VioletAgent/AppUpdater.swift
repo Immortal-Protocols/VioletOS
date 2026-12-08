@@ -546,13 +546,11 @@ extension AppUpdater: SPUUserDriver {
 
             if state.stage == .installing {
                 installReply = reply
-                phase = .readyToInstall(version: candidate.displayVersion)
-                showUpdateSheet = true
                 recordStagingEvent("ready_to_install", details: ["version": candidate.displayVersion])
-                handleStagingAutoDriver(for: "ready_to_install")
+                confirmInstallAndRelaunch()
             } else {
-                // User clicked "Update available": proceed directly to download & signature verification,
-                // then pause at showReadyToInstallAndRelaunch so the user explicitly confirms restart.
+                // User clicked "Update available": proceed directly to download, signature verification,
+                // and automatic install & relaunch once ready.
                 downloadedBytes = 0
                 expectedBytes = nil
                 phase = .downloading(received: 0, expected: nil)
@@ -640,12 +638,14 @@ extension AppUpdater: SPUUserDriver {
 
     nonisolated func showReady(toInstallAndRelaunch reply: @escaping (SPUUserUpdateChoice) -> Void) {
         MainActor.assumeIsolated {
+            guard activeUserInitiatedFlow else {
+                reply(.dismiss)
+                return
+            }
             let version = availableUpdate?.displayVersion ?? ""
             installReply = reply
-            phase = .readyToInstall(version: version)
-            showUpdateSheet = true
             recordStagingEvent("ready_to_install", details: ["version": version])
-            handleStagingAutoDriver(for: "ready_to_install")
+            confirmInstallAndRelaunch()
         }
     }
 
