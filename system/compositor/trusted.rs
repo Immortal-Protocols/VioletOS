@@ -714,7 +714,8 @@ impl Ask {
         let mut title = [0u8; TITLE];
         let mut len = 0;
         for &b in name.iter().take_while(|&&b| b != 0).take(TITLE) {
-            title[len] = clean(b);
+            // (small letters kept for Studio's prompts; the old look prints capitals)
+            title[len] = if b.is_ascii_lowercase() { b } else { clean(b) };
             len += 1;
         }
         Ask { pid, cap, title, len, installed, code: [0; 6], kind: 0, by: 0 }
