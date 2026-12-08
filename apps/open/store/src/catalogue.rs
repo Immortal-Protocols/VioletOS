@@ -61,6 +61,10 @@ pub struct Entry {
     pub uses: Vec<String>,
     /// Where it comes from.
     pub from: Option<String>,
+    /// (8 Dec, Studio) How often it was fetched: the design's stand-in figure (extra.js
+    /// `fetched`), by which Studio's Top ranks and which its second line prints; 0 for an
+    /// application the catalogue does not know.
+    pub fetched: u32,
 }
 
 impl Entry {
@@ -80,6 +84,7 @@ struct Known {
     line: &'static str,
     uses: &'static [&'static str],
     from: Option<&'static str>,
+    fetched: u32,
 }
 
 /// The maker of the phone's own games (extra.js `by`).
@@ -88,23 +93,23 @@ const AGENT: &str = "the agent";
 
 /// The catalogue of extra.js, in its order, without the stand-ins (fetched, size, version).
 const KNOWN: &[Known] = &[
-    Known { title: "Weather", picture: "weather", ids: &["weather"], kind: Kind::Tools, maker: AGENT, line: "The sky over where you are, for the next hours and days.", uses: &["net", "location"], from: None },
-    Known { title: "Browser", picture: "browser", ids: &["ladybird", "browser"], kind: Kind::Tools, maker: "LadybirdBrowser", line: "The web, drawn by Ladybird.", uses: &["net"], from: Some("github.com/LadybirdBrowser/ladybird") },
-    Known { title: "Camera", picture: "camera", ids: &["obskura", "camera"], kind: Kind::Media, maker: AGENT, line: "Stills from the lens at the back, kept on the phone.", uses: &["camera"], from: None },
-    Known { title: "Messages", picture: "messages", ids: &["buzz", "messages"], kind: Kind::Tools, maker: AGENT, line: "Letters to people near you, from phone to phone, without a network.", uses: &["net"], from: None },
+    Known { title: "Weather", picture: "weather", ids: &["weather"], kind: Kind::Tools, maker: AGENT, line: "The sky over where you are, for the next hours and days.", uses: &["net", "location"], from: None, fetched: 18420 },
+    Known { title: "Browser", picture: "browser", ids: &["ladybird", "browser"], kind: Kind::Tools, maker: "LadybirdBrowser", line: "The web, drawn by Ladybird.", uses: &["net"], from: Some("github.com/LadybirdBrowser/ladybird"), fetched: 15210 },
+    Known { title: "Camera", picture: "camera", ids: &["obskura", "camera"], kind: Kind::Media, maker: AGENT, line: "Stills from the lens at the back, kept on the phone.", uses: &["camera"], from: None, fetched: 12980 },
+    Known { title: "Messages", picture: "messages", ids: &["buzz", "messages"], kind: Kind::Tools, maker: AGENT, line: "Letters to people near you, from phone to phone, without a network.", uses: &["net"], from: None, fetched: 9640 },
     // round 29: Community is not built yet (its first version was taken off); its tile on Home
     // opens its page here, "not built yet", and the agent's key
-    Known { title: "Community", picture: "community", ids: &["community"], kind: Kind::Tools, maker: AGENT, line: "The people who build the system: where they are, who is at work now, and what each has given.", uses: &["net"], from: None },
-    Known { title: "Calendar", picture: "calendar", ids: &["calendar"], kind: Kind::Tools, maker: AGENT, line: "Days and what is planned for them.", uses: &[], from: None },
-    Known { title: "Moon Lander", picture: "moonlander", ids: &["moonlander"], kind: Kind::Games, maker: WONDERDAWG, line: "Bring the lander down on the pad with the fuel you have.", uses: &[], from: Some("github.com/wonderdawg/violetos-moonlander") },
-    Known { title: "Hypernova", picture: "hypernova", ids: &["hypernova"], kind: Kind::Games, maker: WONDERDAWG, line: "Hold out as the star comes apart around you.", uses: &[], from: None },
-    Known { title: "Orbit", picture: "orbit", ids: &["orbit"], kind: Kind::Games, maker: WONDERDAWG, line: "One touch changes your orbit. Miss what crosses it.", uses: &[], from: None },
-    Known { title: "Stack", picture: "stack", ids: &["stack"], kind: Kind::Games, maker: WONDERDAWG, line: "Set each block squarely on the one before. What overhangs is lost.", uses: &[], from: None },
-    Known { title: "Bastion", picture: "bastion", ids: &["bastion"], kind: Kind::Games, maker: WONDERDAWG, line: "One tower, and everything that comes for it.", uses: &[], from: None },
-    Known { title: "Skybreak", picture: "skybreak", ids: &["skybreak"], kind: Kind::Games, maker: WONDERDAWG, line: "Fly low and fast under what falls from the sky.", uses: &[], from: None },
-    Known { title: "Violet City", picture: "violetcity", ids: &["violetcity"], kind: Kind::Games, maker: WONDERDAWG, line: "A city that grows a block at a time.", uses: &[], from: None },
-    Known { title: "Dice", picture: "dice", ids: &["dice"], kind: Kind::Tools, maker: WONDERDAWG, line: "One to six dice, thrown by shaking the phone.", uses: &[], from: None },
-    Known { title: "Scorekeeper", picture: "scorekeeper", ids: &["scorekeeper"], kind: Kind::Tools, maker: WONDERDAWG, line: "The score of a game at the table, for up to six.", uses: &[], from: None },
+    Known { title: "Community", picture: "community", ids: &["community"], kind: Kind::Tools, maker: AGENT, line: "The people who build the system: where they are, who is at work now, and what each has given.", uses: &["net"], from: None, fetched: 6120 },
+    Known { title: "Calendar", picture: "calendar", ids: &["calendar"], kind: Kind::Tools, maker: AGENT, line: "Days and what is planned for them.", uses: &[], from: None, fetched: 7310 },
+    Known { title: "Moon Lander", picture: "moonlander", ids: &["moonlander"], kind: Kind::Games, maker: WONDERDAWG, line: "Bring the lander down on the pad with the fuel you have.", uses: &[], from: Some("github.com/wonderdawg/violetos-moonlander"), fetched: 21350 },
+    Known { title: "Hypernova", picture: "hypernova", ids: &["hypernova"], kind: Kind::Games, maker: WONDERDAWG, line: "Hold out as the star comes apart around you.", uses: &[], from: None, fetched: 16870 },
+    Known { title: "Orbit", picture: "orbit", ids: &["orbit"], kind: Kind::Games, maker: WONDERDAWG, line: "One touch changes your orbit. Miss what crosses it.", uses: &[], from: None, fetched: 11240 },
+    Known { title: "Stack", picture: "stack", ids: &["stack"], kind: Kind::Games, maker: WONDERDAWG, line: "Set each block squarely on the one before. What overhangs is lost.", uses: &[], from: None, fetched: 14530 },
+    Known { title: "Bastion", picture: "bastion", ids: &["bastion"], kind: Kind::Games, maker: WONDERDAWG, line: "One tower, and everything that comes for it.", uses: &[], from: None, fetched: 8120 },
+    Known { title: "Skybreak", picture: "skybreak", ids: &["skybreak"], kind: Kind::Games, maker: WONDERDAWG, line: "Fly low and fast under what falls from the sky.", uses: &[], from: None, fetched: 6940 },
+    Known { title: "Violet City", picture: "violetcity", ids: &["violetcity"], kind: Kind::Games, maker: WONDERDAWG, line: "A city that grows a block at a time.", uses: &[], from: None, fetched: 5410 },
+    Known { title: "Dice", picture: "dice", ids: &["dice"], kind: Kind::Tools, maker: WONDERDAWG, line: "One to six dice, thrown by shaking the phone.", uses: &[], from: None, fetched: 4380 },
+    Known { title: "Scorekeeper", picture: "scorekeeper", ids: &["scorekeeper"], kind: Kind::Tools, maker: WONDERDAWG, line: "The score of a game at the table, for up to six.", uses: &[], from: None, fetched: 3020 },
 ];
 
 /// What an application of the image may use: the `caps:` of its block in `/apps/.manifests`
@@ -140,7 +145,7 @@ pub fn build(home: &str, manifests: &str) -> Vec<Entry> {
             continue;
         }
         if !here.iter().any(|e| e.id == id) {
-            here.push(Entry { id: id.into(), key: id.into(), title: title.into(), picture: id.into(), installed: true, kind: None, maker: None, line: None, uses: Vec::new(), from: None });
+            here.push(Entry { id: id.into(), key: id.into(), title: title.into(), picture: id.into(), installed: true, kind: None, maker: None, line: None, uses: Vec::new(), from: None, fetched: 0 });
         }
     }
     here.sort_by_key(|e| e.title.to_lowercase());
@@ -158,6 +163,7 @@ pub fn build(home: &str, manifests: &str) -> Vec<Entry> {
             line: None,
             uses: Vec::new(),
             from: None,
+            fetched: 0,
         });
         entry.key = k.picture.into();
         entry.title = k.title.into();
@@ -167,6 +173,7 @@ pub fn build(home: &str, manifests: &str) -> Vec<Entry> {
         entry.line = Some(k.line.into());
         entry.uses = k.uses.iter().map(|u| u.to_string()).collect();
         entry.from = k.from.map(String::from);
+        entry.fetched = k.fetched;
         out.push(entry);
     }
     out.extend(here);
@@ -216,6 +223,23 @@ pub fn under_name(entry: &Entry, ranked: bool) -> Option<String> {
         return None;
     }
     entry.maker.as_ref().map(|m| format!("by {m}").to_lowercase())
+}
+
+/// How often something was fetched, as store.js `count` writes it: "21k", "9.6k", "312".
+pub fn count(n: u32) -> String {
+    if n >= 1000 {
+        let k = n as f64 / 1000.0;
+        if n >= 10000 { format!("{}k", k.round()) } else { format!("{:.1}k", k) }
+    } else {
+        n.to_string()
+    }
+}
+
+/// (8 Dec) Studio's Top: everything, the most fetched first (store.js `draw`); what the catalogue
+/// does not know keeps its order after.
+pub fn by_fetched<'a>(mut list: Vec<&'a Entry>) -> Vec<&'a Entry> {
+    list.sort_by_key(|e| std::cmp::Reverse(e.fetched));
+    list
 }
 
 /// A capability of the manifest in the phone's own words, with its picture (`USES` in
