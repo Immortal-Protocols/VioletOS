@@ -142,15 +142,15 @@ enum AppUpdaterHost {
         let dlMsg = UpdaterPolicy.friendlyErrorMessage(domain: "SUSparkleErrorDomain", code: 2001, localizedDescription: "raw")
         precondition(dlMsg.lowercased().contains("download"))
 
-        // 7. Quiet check schedule (24h background, 6h activation cooldown)
+        // 7. Quiet background + immediate return-to-app check schedule (24h background, 5s activation debounce)
         precondition(UpdaterPolicy.defaultPeriodicInterval == 24 * 60 * 60)
-        precondition(UpdaterPolicy.foregroundRecheckCooldown == 6 * 60 * 60)
+        precondition(UpdaterPolicy.foregroundRecheckCooldown == 5)
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         precondition(!UpdaterPolicy.shouldCheckOnActivation(automaticChecksEnabled: false, lastCheckedAt: nil, now: now))
         precondition(UpdaterPolicy.shouldCheckOnActivation(automaticChecksEnabled: true, lastCheckedAt: nil, now: now))
-        precondition(!UpdaterPolicy.shouldCheckOnActivation(automaticChecksEnabled: true, lastCheckedAt: now.addingTimeInterval(-5 * 3600), now: now))
-        precondition(UpdaterPolicy.shouldCheckOnActivation(automaticChecksEnabled: true, lastCheckedAt: now.addingTimeInterval(-6 * 3600), now: now))
-        precondition(UpdaterPolicy.shouldCheckOnActivation(automaticChecksEnabled: true, lastCheckedAt: now.addingTimeInterval(-7 * 3600), now: now))
+        precondition(!UpdaterPolicy.shouldCheckOnActivation(automaticChecksEnabled: true, lastCheckedAt: now.addingTimeInterval(-3), now: now))
+        precondition(UpdaterPolicy.shouldCheckOnActivation(automaticChecksEnabled: true, lastCheckedAt: now.addingTimeInterval(-5), now: now))
+        precondition(UpdaterPolicy.shouldCheckOnActivation(automaticChecksEnabled: true, lastCheckedAt: now.addingTimeInterval(-30), now: now))
 
         print("PASS: AppUpdaterHost (all policy, fail-closed, defaults, schedule, and error tests passed)")
     }

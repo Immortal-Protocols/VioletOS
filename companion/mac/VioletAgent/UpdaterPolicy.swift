@@ -100,7 +100,7 @@ enum UpdaterPolicy {
     static let stagingAllowKey = "VioletAllowStagingFeed"
     static let automaticChecksDefaultsKey = "automaticUpdateChecks"
     static let defaultPeriodicInterval: TimeInterval = 24 * 60 * 60
-    static let foregroundRecheckCooldown: TimeInterval = 6 * 60 * 60
+    static let foregroundRecheckCooldown: TimeInterval = 5
 
     static func shouldCheckOnActivation(
         automaticChecksEnabled: Bool,

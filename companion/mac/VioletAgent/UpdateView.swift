@@ -342,6 +342,6 @@ struct UpdateSettingsSection: View {
         if let note = updater.statusNote, !note.isEmpty {
             return "\(base) · \(note)"
         }
-        return "\(base) · Checks at launch and daily in the background."
+        return "\(base) · Checks at launch and when you return to Violet."
     }
 }
