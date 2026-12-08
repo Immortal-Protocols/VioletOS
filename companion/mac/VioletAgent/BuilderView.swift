@@ -117,6 +117,7 @@ struct AppsPage: View {
                 }
             }
             .padding(.top, 72)
+            .padding(.bottom, 96)
             .padding(.horizontal, textInset)
             .frame(maxWidth: Violet.column, alignment: .leading)
             .padding(.horizontal, 32)
@@ -152,10 +153,13 @@ private struct AppCard: View {
                 Text(build.title).font(Violet.text(15)).foregroundStyle(Violet.ink).lineLimit(1)
                 Text(running ? builder.stage : builder.line).font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft).lineLimit(1)
             }
-            if running { BuildProgress(position: build.position) }
         }
-        .padding(16)
-        .frame(maxWidth: .infinity, minHeight: 150, alignment: .topLeading)
+        // the same space on every side; a build's progress runs along the bottom edge, inside it
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .overlay(alignment: .bottom) {
+            if running { BuildProgress(position: build.position).padding(.horizontal, 18).padding(.bottom, 8) }
+        }
         .background(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Violet.raised))
         .contentShape(RoundedRectangle(cornerRadius: Violet.card, style: .continuous))
     }

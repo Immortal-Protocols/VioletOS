@@ -147,13 +147,15 @@ final class Leaderboard: ObservableObject {
 struct MissionsPage: View {
     let takeOn: (Mission) -> Void
     @ObservedObject private var board = Leaderboard.shared
-    @AppStorage("githubLogin") private var me = ""
+    /// your GitHub name, typed in the board's last row (a new key: the board starts without it)
+    @AppStorage("leaderboardName") private var me = ""
     @State private var kind: Mission.Kind?
     @State private var open: String?
     @State private var copied: String?
     @State private var everyone = false
     @State private var naming = false
     @State private var name = ""
+    @FocusState private var typing: Bool
 
     private var shown: [Mission] {
         Mission.all.filter { !$0.done && (kind == nil || $0.kind == kind) }.sorted { $0.points > $1.points }
@@ -180,13 +182,6 @@ struct MissionsPage: View {
         .scrollIndicators(.never)
         .background(Violet.ground)
         .onAppear { board.refresh() }
-        .alert("Your GitHub name", isPresented: $naming) {
-            TextField("GitHub name", text: $name)
-            Button("Save") { me = name.trimmingCharacters(in: .whitespaces) }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("So the leaderboard can show your place. It stays on this Mac.")
-        }
     }
 
     // MARK: leaders
@@ -211,37 +206,72 @@ struct MissionsPage: View {
                 ForEach(Array(people.prefix(everyone ? 50 : 3).enumerated()), id: \.element.id) { i, p in
                     VStack(spacing: 0) {
                         if i > 0 && !Self.stacked { Rectangle().fill(Violet.line).frame(height: 1).padding(.leading, 96) }
-                        LeaderRow(rank: i + 1, person: p, you: i == mine)
+                        LeaderRow(rank: i + 1, person: p)
                     }
                     .transition(.opacity)
                 }
-                // you: your place, wherever it is
+                // you, always the last row: type your GitHub name and it shows your place; click it to change it
                 if !Self.stacked { Rectangle().fill(Violet.line).frame(height: 1) }
-                if let mine, !(everyone || mine < 3) {
-                    LeaderRow(rank: mine + 1, person: people[mine], you: true)
-                } else if mine == nil {
-                    Button { name = me; naming = true } label: {
-                        HStack(spacing: 14) {
-                            Text("–").font(Violet.text(13)).foregroundStyle(Violet.inkFaint).frame(width: 22, alignment: .trailing)
-                            Image(systemName: "person.crop.circle").font(.system(size: 22, weight: .light)).foregroundStyle(Violet.inkSoft)
-                                .frame(width: 36, height: 36)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("You").font(Violet.text(15)).foregroundStyle(Violet.ink)
-                                Text(me.isEmpty ? "Add your GitHub name to see your place" : "Not on the board yet: your first merged mission puts you here")
-                                    .font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
-                            }
-                            Spacer()
-                        }
-                        .padding(.horizontal, 14).padding(.vertical, Self.stacked ? 16 : 12)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .background { if Self.stacked { RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(Violet.raised) } }
-                }
+                you(people: people, mine: mine)
             }
             .background { if !Self.stacked { RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Violet.raised) } }
             .clipShape(RoundedRectangle(cornerRadius: Self.stacked ? Violet.tile : Violet.card, style: .continuous))
         }
+    }
+
+    @ViewBuilder private func you(people: [Leaderboard.Person], mine: Int?) -> some View {
+        if me.isEmpty || naming {
+            HStack(spacing: 14) {
+                Text("–").font(Violet.text(13)).foregroundStyle(Violet.inkFaint).frame(width: 22, alignment: .trailing)
+                Image(systemName: "person.crop.circle").font(.system(size: 22, weight: .light)).foregroundStyle(Violet.inkSoft)
+                    .frame(width: 36, height: 36)
+                VStack(alignment: .leading, spacing: 2) {
+                    TextField("Your GitHub name", text: $name)
+                        .textFieldStyle(.plain).font(Violet.text(15)).foregroundStyle(Violet.ink)
+                        .focused($typing)
+                        .onSubmit(save)
+                    Text("To see your place. It stays on this Mac.").font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
+                }
+                Spacer()
+                if !name.trimmingCharacters(in: .whitespaces).isEmpty {
+                    Button("Show me", action: save).buttonStyle(Pill(kind: .dark, height: 32))
+                }
+            }
+            .padding(.horizontal, 14).padding(.vertical, Self.stacked ? 16 : 12)
+            .background { if Self.stacked { RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(Violet.raised) } }
+            .contentShape(Rectangle())
+            .onTapGesture { typing = true }
+        } else if let mine {
+            Button { name = me; naming = true; typing = true } label: { LeaderRow(rank: mine + 1, person: people[mine], you: true) }
+                .buttonStyle(.plain)
+                .help("Change your GitHub name")
+        } else {
+            Button { name = me; naming = true; typing = true } label: {
+                HStack(spacing: 14) {
+                    Text("–").font(Violet.text(13)).foregroundStyle(Violet.inkFaint).frame(width: 22, alignment: .trailing)
+                    Image(systemName: "person.crop.circle").font(.system(size: 22, weight: .light)).foregroundStyle(Violet.inkSoft)
+                        .frame(width: 36, height: 36)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(me).font(Violet.text(15)).foregroundStyle(Violet.ink)
+                        Text("You · not on the board yet: your first merged mission puts you here")
+                            .font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 14).padding(.vertical, Self.stacked ? 16 : 12)
+                .background { if Self.stacked { RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(Violet.raised)
+                    .overlay(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(Violet.fill)) } }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("Change your GitHub name")
+        }
+    }
+
+    private func save() {
+        me = name.trimmingCharacters(in: .whitespaces).trimmingCharacters(in: CharacterSet(charactersIn: "@"))
+        naming = false
+        typing = false
     }
 
     /// Studio stacks rows as separate tiles
@@ -375,26 +405,23 @@ private struct MissionRow: View {
         .background {
             if MissionsPage.stacked {
                 RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(Violet.raised)
-                    .overlay(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(hover && !open ? Violet.hoverTint : .clear))
+                    .overlay(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(hover && !open ? Violet.hoverTint : .clear)
+                        .animation(Violet.hover, value: hover))
             } else {
                 RoundedRectangle(cornerRadius: 14, style: .continuous).fill(hover && !open ? Violet.fill.opacity(0.6) : .clear).padding(4)
+                    .animation(Violet.hover, value: hover)
             }
         }
-        .animation(Violet.hover, value: hover)
+        // The hover's quick curve belongs to the tint alone. On the whole row it re-timed the row's text whenever the
+        // pointer crossed a row while the list was opening, so the words slid apart from their tiles.
         .onHover { hover = $0 }
     }
 
     private var details: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            // the problem and what to build, side by side in one quiet box
-            HStack(alignment: .top, spacing: 18) {
-                block("The problem", mission.problem)
-                Rectangle().fill(Violet.line).frame(width: 1)
-                block("What to build", mission.solution)
-            }
-            .padding(16)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: Look.current == .violet ? 6 : 14, style: .continuous).fill(Violet.fill))
+        VStack(alignment: .leading, spacing: 8) {
+            // the problem, then what to build: one below the other, each in its own box
+            block("The problem", mission.problem)
+            block("What to build", mission.solution)
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text("The prompt").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
@@ -417,6 +444,7 @@ private struct MissionRow: View {
                 Link(destination: Mission.repository) { Text("The repository") }.buttonStyle(Pill(kind: .raised, height: 32))
                 Spacer()
             }
+            .padding(.top, 6)
         }
         .padding(.leading, 58)
         .padding(.trailing, 14)
@@ -430,7 +458,9 @@ private struct MissionRow: View {
             Text(text).font(Violet.text(13.5)).foregroundStyle(Violet.ink).lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
         }
+        .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: Look.current == .violet ? 6 : 14, style: .continuous).fill(Violet.fill))
     }
 
     /// a moment of the ring at work on the key, then the mission's chat opens

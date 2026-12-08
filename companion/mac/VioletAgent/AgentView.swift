@@ -798,11 +798,17 @@ private struct WorkedRow: View {
 struct StepPill: View {
     let text: String
     var done = true
+    /// a step that wrote code: a small code mark before the check, to say it opens the code
+    var opensCode = false
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
             Text(text).lineLimit(2).fixedSize(horizontal: false, vertical: true)
                 .foregroundStyle(done ? Violet.inkSoft : Violet.ink)
             Spacer(minLength: 8)
+            if opensCode {
+                Image(systemName: "chevron.left.forwardslash.chevron.right").font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(Violet.inkSoft)
+            }
             if done {
                 Image(systemName: "checkmark").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Violet.inkFaint)
             } else {
@@ -911,11 +917,7 @@ private struct BuildRow: View {
     @ViewBuilder private func codeOr(_ pill: StepPill, writes: Bool) -> some View {
         if writes, let code = build.code {
             Button { showCode.toggle() } label: {
-                HStack(spacing: 0) {
-                    pill
-                    Image(systemName: "chevron.left.forwardslash.chevron.right").font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(Violet.inkSoft).padding(.leading, -34).allowsHitTesting(false)
-                }
+                StepPill(text: pill.text, done: pill.done, opensCode: true)
             }
             .buttonStyle(PressScale())
             .help("See the code")
@@ -1090,71 +1092,51 @@ private struct ChapterRail: View {
     struct Chapter: Identifiable { let id: String; let ask: String; let reply: String }
     let chapters: [Chapter]
     let jump: (String) -> Void
-    @State private var pointer: CGFloat?
-    private let step: CGFloat = 11
-    private let top: CGFloat = 10
+    @State private var open = false
+    @State private var over: String?
 
-    private var over: Int? {
-        guard let pointer, !chapters.isEmpty else { return nil }
-        return min(max(Int(((pointer - top) / step).rounded(.down)), 0), chapters.count - 1)
-    }
-
+    // Hovering the lines opens every question asked, as a list beside them; the one under the pointer is tinted and
+    // its line darkens. Nothing moves but the list fading in, and the hovered row's tint.
     var body: some View {
         if chapters.count >= 2 {
-            ZStack(alignment: .topTrailing) {
-                VStack(alignment: .trailing, spacing: step - 2) {
-                    ForEach(Array(chapters.enumerated()), id: \.element.id) { i, _ in
-                        Capsule()
-                            .fill(i == over ? Violet.ink : Violet.inkFaint.opacity(pointer == nil ? 0.7 : 1))
-                            .frame(width: width(i), height: 2)
+            HStack(alignment: .center, spacing: 10) {
+                if open {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(chapters) { c in
+                            Button { jump(c.id) } label: {
+                                Text(c.ask.replacingOccurrences(of: "\n", with: " "))
+                                    .font(Violet.text(13)).lineLimit(1)
+                                    .foregroundStyle(over == c.id ? Violet.ink : Violet.inkSoft)
+                                    .frame(width: 240, alignment: .leading)
+                                    .padding(.horizontal, 12).frame(height: 32)
+                                    .background(RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .fill(over == c.id ? Violet.hoverTint : .clear))
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .onHover { if $0 { over = c.id } }
+                        }
+                    }
+                    .padding(6)
+                    .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Violet.raised))
+                    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Violet.edge, lineWidth: 1))
+                    .transition(.opacity)
+                }
+                VStack(alignment: .trailing, spacing: 7) {
+                    ForEach(chapters) { c in
+                        Capsule().fill(over == c.id ? Violet.ink : Violet.inkFaint)
+                            .frame(width: 14, height: 2)
                     }
                 }
-                .padding(.vertical, top).padding(.trailing, 4)
-                // a fixed hover area: the lines grow inside it, so the pointer never falls out of it and back
-                .frame(width: 44, alignment: .trailing)
+                .padding(.vertical, 8).padding(.horizontal, 4)
                 .contentShape(Rectangle())
-                .onContinuousHover { phase in
-                    switch phase {
-                    case .active(let p): pointer = p.y
-                    case .ended: pointer = nil
-                    }
-                }
-                .onTapGesture { if let over { jump(chapters[over].id) } }
-                .animation(.easeOut(duration: 0.12), value: pointer)
-                if let over {
-                    card(chapters[over])
-                        .offset(x: -54, y: max(0, top + CGFloat(over) * step - 18))
-                        .allowsHitTesting(false)
-                        .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .trailing)))
-                }
             }
-            .animation(.spring(response: 0.3, dampingFraction: 0.88), value: over)
-        }
-    }
-
-    /// longer near the pointer, as a dock magnifies
-    private func width(_ i: Int) -> CGFloat {
-        guard let pointer else { return 12 }
-        let y = top + CGFloat(i) * step + 1
-        let near = max(0, 1 - abs(y - pointer) / 34)
-        return 12 + 14 * near * near
-    }
-
-    private func card(_ c: Chapter) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(c.ask.replacingOccurrences(of: "\n", with: " "))
-                .font(Violet.text(13.5).weight(.medium)).foregroundStyle(Violet.ink).lineLimit(2)
-            if !c.reply.isEmpty {
-                Text(c.reply.replacingOccurrences(of: "\n", with: " "))
-                    .font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft).lineLimit(3).lineSpacing(1)
+            .onHover { inside in
+                withAnimation(.easeOut(duration: 0.14)) { open = inside }
+                if !inside { over = nil }
             }
+            .animation(.easeOut(duration: 0.1), value: over)
         }
-        .id(c.id)
-        .transition(.opacity)
-        .padding(.horizontal, 14).padding(.vertical, 11)
-        .frame(width: 290, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Violet.raised))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Violet.edge, lineWidth: 1))
     }
 }
 
@@ -1230,17 +1212,23 @@ private struct CodeView: View {
 /// The last lines of the code being written, in a tile, fading out at the top; the newest line at the bottom.
 private struct LiveCode: View {
     let code: String
+    // A fixed size: eleven lines, each cut at the edge rather than wrapped, so the panel never changes its height or
+    // width as the code comes in; only the lines move up.
+    private let shown = 11
     var body: some View {
-        let lines = code.split(separator: "\n", omittingEmptySubsequences: false).suffix(11).joined(separator: "\n")
-        Text(lines)
-            .font(.system(size: 11.5, design: .monospaced))
-            .foregroundStyle(Violet.ink)
-            .lineSpacing(2)
-            .frame(maxWidth: .infinity, minHeight: 170, alignment: .bottomLeading)
-            .padding(16)
-            .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.35)], startPoint: .top, endPoint: .bottom))
-            .background(RoundedRectangle(cornerRadius: Look.current == .violet ? 6 : 18, style: .continuous).fill(Violet.fill))
-            .frame(maxWidth: 440, alignment: .leading)
-            .animation(.easeOut(duration: 0.15), value: code.count / 40)
+        let lines = code.split(separator: "\n", omittingEmptySubsequences: false).suffix(shown).map(String.init)
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
+                Text(line.isEmpty ? " " : line).lineLimit(1).truncationMode(.tail)
+            }
+        }
+        .font(.system(size: 11.5, design: .monospaced))
+        .foregroundStyle(Violet.ink)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+        .padding(16)
+        .frame(width: 440, height: 210)
+        .clipped()
+        .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.35)], startPoint: .top, endPoint: .bottom))
+        .background(RoundedRectangle(cornerRadius: Look.current == .violet ? 6 : 18, style: .continuous).fill(Violet.fill))
     }
 }
