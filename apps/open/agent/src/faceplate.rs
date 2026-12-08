@@ -1,4 +1,6 @@
 use super::{dust, motion, Activity, Agent};
+#[path = "studio.rs"]
+mod studio;
 use std::cell::{Cell, RefCell};
 use std::time::Instant;
 use violet::{
@@ -43,12 +45,27 @@ const ATTACH_MENU_ABOVE: f32 = ATTACH_MENU_H + 4.;
 pub struct Ring {
     pub dust: dust::Dust,
     points: usize,
+    /// (8 Dec) In Studio the ring is the companion's (violet::faceplate::ring, os/ring.js), of
+    /// these points.
+    pub glow: fp::ring::Ring,
+    glow_points: usize,
     drawn: std::time::Instant,
     shown: bool,
 }
 impl Ring {
     pub fn new(points: usize) -> Self {
-        Ring { dust: dust::Dust::new(points), points, drawn: std::time::Instant::now(), shown: false }
+        Self::with_glow(points, fp::ring::POINTS)
+    }
+    pub fn with_glow(points: usize, glow_points: usize) -> Self {
+        Ring { dust: dust::Dust::new(points), points, glow: fp::ring::Ring::new(glow_points), glow_points, drawn: std::time::Instant::now(), shown: false }
+    }
+    /// Draw it in a box `side` across whose top left is (x, y): Studio's ring, else the dust.
+    fn paint(&self, cv: &mut Canvas, x: f32, y: f32, side: f32, ink: u32) {
+        if studio::on() {
+            self.glow.draw(cv, x + side / 2., y + side / 2., side, ink)
+        } else {
+            self.dust.draw(cv, x, y, side, ink)
+        }
     }
     /// Move it on to `now` (the frame's time) in `mode` with the voice at `level`; it is about
     /// to be drawn. (Stepped on the frame's own time, a frame that draws only the ring and one
@@ -56,12 +73,17 @@ impl Ring {
     fn step(&mut self, mode: dust::Mode, level: f32, now: Instant) {
         if !self.shown {
             self.dust = dust::Dust::new(self.points);
+            self.glow = fp::ring::Ring::new(self.glow_points);
             self.drawn = now;
         }
         self.shown = true;
+        let dt = now.saturating_duration_since(self.drawn).as_secs_f32();
         self.dust.mode = mode;
         self.dust.push(level);
-        self.dust.advance(now.saturating_duration_since(self.drawn).as_secs_f32());
+        self.dust.advance(dt);
+        self.glow.set(studio::mode(mode));
+        self.glow.push(level);
+        self.glow.step(dt);
         self.drawn = now;
     }
     /// It is not on the screen: it rests until it comes again (with nothing of a voice left in
@@ -69,10 +91,12 @@ impl Ring {
     fn hide(&mut self) {
         self.shown = false;
         self.dust.rest();
+        self.glow.rest();
     }
-    /// It is on the screen and moves without news (`Dust::lively`).
+    /// It is on the screen and moves without news (`Dust::lively`; Studio's ring always turns
+    /// and breathes, as os/ring.js does, unless motion is reduced while it rests).
     fn lively(&self) -> bool {
-        self.shown && self.dust.lively()
+        self.shown && if studio::on() { self.glow.lively() } else { self.dust.lively() }
     }
 }
 /// The ring over the first words of an empty conversation: 128 across (`.ag-first`).
@@ -125,6 +149,10 @@ pub struct Touch {
     scrolling: bool,
     caught: bool,
     moved: bool,
+    /// (Studio) on the suggestions: how far they were scrolled sideways when it came down, and
+    /// whether it has taken them sideways.
+    tips: Option<f32>,
+    sideways: bool,
 }
 pub struct Composer {
     /// The ring over the first words of an empty conversation (round 25: the grille and the
@@ -181,6 +209,8 @@ pub struct Composer {
     /// only their squares are drawn (`parts`).
     pending_drawn: Cell<Option<RingDrawn>>,
     first_drawn: Cell<Option<RingDrawn>>,
+    /// (Studio) how far the suggestions are scrolled sideways (they snap to a suggestion's start).
+    tips: Cell<fp::spring::Glide>,
 }
 /// Where a ring of the conversation stood in the last whole frame: its box's top left and side,
 /// and the window that cuts it (logical px: x, y, w, h), whose corners are painted back over it
@@ -192,12 +222,15 @@ struct RingDrawn {
     side: f32,
     window: (f32, f32, f32, f32),
     corners: bool,
+    /// (Studio) "Thinking" stands beside it, and moves with it.
+    word: bool,
 }
 impl RingDrawn {
     /// Its square as the window cuts it (device px).
     fn square(&self) -> violet::Rect {
         let (wx, wy, ww, wh) = self.window;
-        fp::bounds(self.x, self.y, self.side, self.side).intersect(fp::bounds(wx, wy, ww, wh))
+        let w = self.side + if self.word { 16. + studio::THINKING_W } else { 0. };
+        fp::bounds(self.x, self.y, w, self.side).intersect(fp::bounds(wx, wy, ww, wh))
     }
 }
 /// What moves on the pairing screen (round 26): the code arriving ring by ring since it was
@@ -237,7 +270,7 @@ impl PairView {
 impl Composer {
     pub fn new() -> Self {
         Self {
-            first_ring: std::cell::RefCell::new(Ring::new(dust::FIRST_POINTS)),
+            first_ring: std::cell::RefCell::new(Ring::with_glow(dust::FIRST_POINTS, fp::ring::FIRST_POINTS)),
             pending_ring: std::cell::RefCell::new(Ring::new(dust::PENDING_POINTS)),
             log: std::cell::RefCell::new(Log { scroll: fp::scroll::Scroller::new(1., 0.), height: 0., view: 0., at_end: true }),
             sides: std::cell::RefCell::new(Sides { edge: fp::edge::Edge::new(tokens::device::HANDSET.width), stepped: std::time::Instant::now(), was: fp::edge::Phase::Idle }),
@@ -269,6 +302,7 @@ impl Composer {
             key_pop: Cell::new(("", None)),
             pending_drawn: Cell::new(None),
             first_drawn: Cell::new(None),
+            tips: Cell::new(fp::spring::Glide::at(0.)),
         }
     }
     /// The live grain of the orange key has stepped on since it was drawn (eight times a
@@ -330,7 +364,14 @@ impl Composer {
     }
     /// Something on the agent's screens opens or closes now: it is drawn again at every frame.
     pub fn moving(&self) -> bool {
-        self.menu_pop.get().moving() || self.attach_pop.get().moving() || self.kb.get().moving() || self.kb_on.get() != self.typing || self.pane.get().moving() || self.entering()
+        self.menu_pop.get().moving() || self.attach_pop.get().moving() || self.kb.get().moving() || self.kb_on.get() != self.typing || self.pane.get().moving() || self.entering() || self.tips.get().moving()
+    }
+    /// How far the suggestions are scrolled sideways at `now` (Studio).
+    fn tips_at(&self, now: Instant) -> f32 {
+        let mut g = self.tips.get();
+        let v = if g.moving() { g.advance(now) } else { g.value };
+        self.tips.set(g);
+        v
     }
     /// An entrance of the conversation is under way: drawn on every frame.
     fn entering(&self) -> bool {
@@ -351,12 +392,16 @@ impl Composer {
     /// keyboard while it is up, and its keys 8 above its foot.
     fn tool_y(&self) -> f32 {
         let floor = tokens::device::HANDSET.height - violet::keyboard::HEIGHT * self.kb.get().value();
+        if studio::on() {
+            return studio::tool_y(floor);
+        }
         floor - tokens::layout::MARGIN - tokens::space::S8 - tokens::size::CONTROL_SM
     }
     fn field_rows(&self, f: &Typography) -> Vec<String> {
         if self.draft.is_empty() || self.dictation.is_some() {
             return vec![String::new()];
         }
+        let (style, width) = if studio::on() { (studio::body(), studio::FIELD_W) } else { (fp::t().body, FIELD_W) };
         let mut rows = Vec::new();
         let mut row = String::new();
         for ch in self.draft.chars() {
@@ -365,7 +410,7 @@ impl Composer {
                 continue;
             }
             row.push(ch);
-            if f.width(fp::t().body, &row) > FIELD_W && row.len() > ch.len_utf8() {
+            if f.width(style, &row) > width && row.len() > ch.len_utf8() {
                 row.pop();
                 if let Some(space) = row.rfind(' ') {
                     let tail = row.split_off(space + 1);
@@ -389,13 +434,19 @@ impl Composer {
         tokens::layout::MARGIN + tokens::space::S16
     }
     fn field_y(&self, rows: usize) -> f32 {
+        if studio::on() {
+            return studio::field_y(self.tool_y(), rows);
+        }
         self.tool_y() - 8. - 24. * rows.max(1) as f32
     }
     fn plate_y(&self, rows: usize) -> f32 {
+        if studio::on() {
+            return studio::plate_y(self.field_y(rows), !self.attachments.is_empty());
+        }
         self.field_y(rows) - 12. - if self.attachments.is_empty() { 0. } else { 32. }
     }
     fn chips(&self, f: &Typography) -> Vec<(usize, f32, f32)> {
-        let mut x = 24.;
+        let mut x = if studio::on() { studio::FIELD_X - 4. } else { 24. };
         self.attachments
             .iter()
             .map(|&i| {
@@ -670,7 +721,7 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32, now: Instant) 
             if e > 0. && ry + PENDING_SIDE > WINDOW_TOP && ry < foot {
                 ring.dust.draw(cv, x + pad, ry, PENDING_SIDE, violet::mix(dress.chassis, dress.accent, e));
                 if e >= 1. {
-                    a.composer.pending_drawn.set(Some(RingDrawn { x: x + pad, y: ry, side: PENDING_SIDE, window: (x, WINDOW_TOP, w, view), corners: true }));
+                    a.composer.pending_drawn.set(Some(RingDrawn { x: x + pad, y: ry, side: PENDING_SIDE, window: (x, WINDOW_TOP, w, view), corners: true, word: false }));
                 }
             }
         }
@@ -720,11 +771,17 @@ fn conversation_motion(a: &Agent) -> Motion {
 fn conversation_parts(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> Option<Vec<violet::Rect>> {
     let edit = &a.composer;
     let dress = &fp::look().opposite;
-    let (first_mode, first_level, accent) = first_state(a);
-    let (pending_mode, pending_level) = pending_state(a);
+    let in_studio = studio::on();
+    let (first_mode, first_level, accent) = if in_studio { let (m, l) = studio::first_state(a); (m, l, false) } else { first_state(a) };
+    let (pending_mode, pending_level) = if in_studio { studio::pending_state(a) } else { pending_state(a) };
+    let (first_ink, pending_ink, ground) = if in_studio {
+        (studio::WHITE, studio::WHITE, studio::BLACK)
+    } else {
+        (if accent { dress.accent } else { dress.ink_1 }, dress.accent, dress.chassis)
+    };
     let rings = [
-        (&edit.first_ring, edit.first_drawn.get(), first_mode, first_level, if accent { dress.accent } else { dress.ink_1 }),
-        (&edit.pending_ring, edit.pending_drawn.get(), pending_mode, pending_level, dress.accent),
+        (&edit.first_ring, edit.first_drawn.get(), first_mode, first_level, first_ink),
+        (&edit.pending_ring, edit.pending_drawn.get(), pending_mode, pending_level, pending_ink),
     ];
     let moving: Vec<_> = rings.into_iter().filter(|(ring, ..)| ring.borrow().lively()).collect();
     let mut squares = Vec::with_capacity(moving.len());
@@ -738,10 +795,13 @@ fn conversation_parts(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) 
     for ((ring, drawn, mode, level, ink), &square) in moving.into_iter().zip(&squares) {
         let Some(at) = drawn else { continue };
         cv.set_clip(square);
-        cv.fill(square, dress.chassis);
+        cv.fill(square, ground);
         let mut ring = ring.borrow_mut();
         ring.step(mode, level, now);
-        ring.dust.draw(cv, at.x, at.y, at.side, ink);
+        ring.paint(cv, at.x, at.y, at.side, ink);
+        if at.word {
+            studio::thinking_word(cv, f, at.y, now);
+        }
         let (wx, wy, ww, wh) = at.window;
         // (only when the square reaches a corner's rows; its columns are the ring's anyway)
         if at.corners && (at.y < wy + corner || at.y + at.side > wy + wh - corner) {
@@ -1382,6 +1442,9 @@ fn large_key(cv: &mut Canvas, f: &Typography, (x, y, w, h): (f32, f32, f32, f32)
 }
 /// The conversation as it stands at `now` (the frame's time).
 fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Instant) {
+    if studio::on() {
+        return studio::draw(a, cv, f, fonts, now);
+    }
     cv.fill(cv.bounds(), fp::look().opposite.chassis);
     let edit = &a.composer;
     // (the log and the first screen say again where their rings stand, if they stand)
@@ -1414,7 +1477,7 @@ fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Instant)
             let dress = &fp::look().opposite;
             let x = tokens::layout::MARGIN + FIRST_INSET;
             ring.dust.draw(cv, x, first.ring, FIRST_SIDE, if accent { dress.accent } else { dress.ink_1 });
-            edit.first_drawn.set(Some(RingDrawn { x, y: first.ring, side: FIRST_SIDE, window, corners: false }));
+            edit.first_drawn.set(Some(RingDrawn { x, y: first.ring, side: FIRST_SIDE, window, corners: false, word: false }));
         } else {
             ring.hide();
         }
@@ -1781,8 +1844,12 @@ impl Agent {
         let caught = scrolling && edit.log.borrow_mut().scroll.down(ly, fp::scroll::stamp(t_us, now), now);
         // the composer's three keys, where compose_tap takes them
         let tools_y = edit.tool_y();
-        let tool = (paired && !on_keys && (tools_y..tools_y + 40.).contains(&ly)).then(|| {
-            if lx >= 306. {
+        let in_studio = studio::on();
+        let key_h = if in_studio { studio::KEY_SIDE } else { 40. };
+        let tool = (paired && !on_keys && (tools_y..tools_y + key_h).contains(&ly)).then(|| {
+            if in_studio {
+                studio::tool_at(lx)
+            } else if lx >= 306. {
                 Some(Press::Send)
             } else if lx >= 268. {
                 Some(Press::Mic)
@@ -1804,7 +1871,16 @@ impl Agent {
                 fp::feel::haptic("tick");
             }
         }
-        edit.touch = Some(Touch { x: lx, y: ly, scrolling, caught, moved: caught });
+        // (Studio) the suggestions scroll sideways under the finger
+        let top = edit.plate_y(edit.field_rows(f).len());
+        let tips = (in_studio && paired && !talk && !on_keys && !edit.attachment_menu && studio::tip_at(edit, top, lx, ly).is_some()).then(|| {
+            let mut g = edit.tips.get();
+            let v = if g.moving() { g.advance(now) } else { g.value };
+            g.set(v);
+            edit.tips.set(g);
+            v
+        });
+        edit.touch = Some(Touch { x: lx, y: ly, scrolling, caught, moved: caught, tips, sideways: false });
         self.dirty = true;
     }
 
@@ -1817,6 +1893,22 @@ impl Agent {
         let (dx, dy) = (lx - touch.x, ly - touch.y);
         if dx.abs().max(dy.abs()) > tokens::press::CANCEL_DISTANCE && (edit.press.take().is_some() | edit.keys.pressed.take().is_some()) {
             self.dirty = true;
+        }
+        if let Some(from) = touch.tips {
+            if !touch.sideways && dx.abs() > tokens::gesture::SLOP && dx.abs() >= dy.abs() {
+                touch.sideways = true;
+            }
+            if touch.sideways {
+                // one to one, and past either end a third as far
+                let most = studio::tips_most();
+                let want = from - dx;
+                let at = if want < 0. { want / 3. } else if want > most { most + (want - most) / 3. } else { want };
+                let mut g = edit.tips.get();
+                g.set(at);
+                edit.tips.set(g);
+                self.dirty = true;
+            }
+            return;
         }
         if !touch.scrolling {
             return;
@@ -1842,6 +1934,16 @@ impl Agent {
             self.dirty = true;
         }
         let Some(touch) = edit.touch.take() else { return false };
+        if let (Some(from), true) = (touch.tips, touch.sideways) {
+            // let go: to the nearest suggestion's start, leaning the way it was moved
+            let now = std::time::Instant::now();
+            let mut g = edit.tips.get();
+            let at = g.value;
+            g.to(studio::tips_rest(at, at - from), true, 0., now);
+            edit.tips.set(g);
+            self.dirty = true;
+            return true;
+        }
         if touch.scrolling {
             let now = std::time::Instant::now();
             let mut log = edit.log.borrow_mut();
@@ -2051,6 +2153,46 @@ impl Agent {
         }
         let tools_y = edit.tool_y();
         let top = edit.plate_y(edit.field_rows(f).len());
+        if studio::on() {
+            let talk = has_talk(self);
+            let edit = &mut self.composer;
+            let bottom = tools_y + studio::KEY_SIDE + tokens::space::S8;
+            let key = if (tools_y..tools_y + studio::KEY_SIDE).contains(&ly) { studio::tool_at(lx) } else { None };
+            let mut tip = None;
+            if edit.typing && y >= violet::keyboard::TOP {
+                if let Some(k) = edit.keys.key_for_text(x, y, &edit.draft) {
+                    self.typed_key(k)
+                }
+            } else if ly >= top && ly < bottom {
+                let chip = (!edit.attachments.is_empty() && ly < top + 34.).then(|| edit.chips(f).into_iter().find(|(_, x, w)| lx >= *x && lx < *x + *w)).flatten();
+                if let Some((index, _, _)) = chip {
+                    edit.attachments.retain(|i| *i != index);
+                } else if key == Some(Press::Send) && (!edit.draft.trim().is_empty() || !edit.attachments.is_empty()) {
+                    self.send_draft()
+                } else if key == Some(Press::Send) && edit.dictation.is_none() {
+                    self.toggle_voice();
+                    if self.home_session {
+                        violet::home();
+                    }
+                } else if key == Some(Press::Mic) {
+                    self.dictate()
+                } else if key == Some(Press::Plus) {
+                    edit.attachment_menu = true
+                } else {
+                    edit.typing = true;
+                    edit.message.clear()
+                }
+            } else if !talk {
+                tip = studio::tip_at(edit, top, lx, ly);
+            }
+            if let Some(i) = tip {
+                let tip = TIPS[i];
+                self.composer.draft = format!("{} {}", tip.0, tip.1);
+                self.send_draft()
+            }
+            self.dirty = true;
+            return;
+        }
         if edit.typing && y >= violet::keyboard::TOP {
             if let Some(k) = edit.keys.key_for_text(x, y, &edit.draft) {
                 self.typed_key(k)
