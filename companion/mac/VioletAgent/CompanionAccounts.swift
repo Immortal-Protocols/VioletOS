@@ -93,11 +93,17 @@ struct CompanionSettingsView: View {
 /// voice profile live in the selected phone's Settings tab.
 struct HostPrivacySettings: View {
     @AppStorage("authenticatePhoneInspection") private var authenticate = false
+    @ObservedObject private var updater = AppUpdater.shared
     @State private var error: String?
     @State private var checking = false
 
     var body: some View {
         Form {
+            Section("Updates") {
+                Toggle("Check for updates automatically", isOn: $updater.automaticChecksEnabled)
+                Text("Checks for signed Violet Agent updates at launch and periodically while open. You choose when to install.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
             Section("Phone privacy") {
                 Toggle("Require Touch ID or the Mac password to inspect discreet phones",
                        isOn: Binding(get: { authenticate }, set: update))

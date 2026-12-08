@@ -56,6 +56,7 @@ struct AgentShell<PhonePage: View>: View {
     /// the phone beside the conversation; the Violet phone tab already shows the phone itself, so not there
     private var panelShown: Bool { phonePanel && tab == .agent }
     @ObservedObject private var emulator = Emulator.shared
+    @ObservedObject private var updater = AppUpdater.shared
 
     /// the build running now, if any
     private var runningBuild: BuilderSummary? { builders.first { $0.build.status == .running || $0.build.status == .queued } }
@@ -99,7 +100,14 @@ struct AgentShell<PhonePage: View>: View {
             if case .builder(let id) = place, !ids.contains(id) { place = .current }
         }
         .sheet(isPresented: $settings) {
-            SettingsSheet(look: $look, keyTone: $keyTone, appearance: $appearance, ringPlace: $ringPlace, theme: $theme, texture: $texture) { settings = false }
+            SettingsSheet(look: $look, keyTone: $keyTone, appearance: $appearance, ringPlace: $ringPlace, theme: $theme, texture: $texture, updater: updater, openUpdate: {
+                settings = false
+                updater.beginInstallFromSidebar()
+            }) { settings = false }
+                .preferredColorScheme(appearance.scheme)
+        }
+        .sheet(isPresented: $updater.showUpdateSheet) {
+            UpdateSheet(updater: updater)
                 .preferredColorScheme(appearance.scheme)
         }
     }
@@ -114,7 +122,7 @@ struct AgentShell<PhonePage: View>: View {
                         open: { tab = .agent },
                         account: AccountLine(signedIn: state.chatGPT, fix: actions.fix, name: actions.accountName,
                                              signIn: actions.signIn, signOut: actions.signOut),
-                        settings: { settings = true }, appearance: $appearance)
+                        settings: { settings = true }, appearance: $appearance, updater: updater)
                     .transition(.move(edge: .leading))
             }
             ZStack(alignment: .top) {
@@ -431,6 +439,7 @@ struct Sidebar: View {
     var account: AccountLine = AccountLine()
     var settings: () -> Void = {}
     @Binding var appearance: Appearance
+    @ObservedObject var updater: AppUpdater = .shared
     @State private var renaming: ChatRecord?
     @State private var overNew = false
     @State private var newTitle = ""
@@ -522,6 +531,8 @@ struct Sidebar: View {
                 }
             }
             .scrollIndicators(.never)
+            // small update item above the foot, only when a newer compatible build is available
+            SidebarUpdateItem(updater: updater)
             // you, and light or dark, at the foot
             SidebarFoot(account: account, settings: settings, appearance: $appearance)
         }
@@ -644,6 +655,8 @@ struct SettingsSheet: View {
     @Binding var ringPlace: RingPlace
     @Binding var theme: Theme
     @Binding var texture: Texture
+    @ObservedObject var updater: AppUpdater = .shared
+    var openUpdate: () -> Void = {}
     let close: () -> Void
 
     var body: some View {
@@ -678,6 +691,7 @@ struct SettingsSheet: View {
             choice("The ring", "Where the agent’s ring stands beside its latest reply.") {
                 Picker("", selection: $ringPlace) { ForEach(RingPlace.allCases) { Text($0.short).tag($0) } }.pickerStyle(.segmented).labelsHidden()
             }
+            UpdateSettingsSection(updater: updater, onOpenUpdate: openUpdate)
             HStack { Spacer(); Button("Done", action: close).buttonStyle(Pill(kind: .dark)).keyboardShortcut(.defaultAction) }
         }
         .padding(26)
