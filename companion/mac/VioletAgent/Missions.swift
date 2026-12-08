@@ -435,11 +435,12 @@ private struct MissionRow: View {
     }
 
     private var details: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        // room to read: 12 between the boxes, 18 inside them, a clear step down from the row's title
+        VStack(alignment: .leading, spacing: 12) {
             // the problem, then what to build: one below the other, each in its own box
             block("The problem", mission.problem, tile: Violet.problemTile, heading: Violet.problemInk)
             block("What to build", mission.solution)
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     Text("The prompt").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
                     Spacer()
@@ -449,9 +450,9 @@ private struct MissionRow: View {
                     .buttonStyle(Pill(kind: .raised, height: 26))
                 }
                 Text(mission.prompt).font(.system(size: 12, design: .monospaced)).foregroundStyle(Violet.ink)
-                    .lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+                    .lineSpacing(4).fixedSize(horizontal: false, vertical: true)
             }
-            .padding(14)
+            .padding(18)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(RoundedRectangle(cornerRadius: Look.current == .violet ? 6 : 14, style: .continuous).fill(Violet.fill))
             HStack(spacing: 6) {
@@ -460,21 +461,21 @@ private struct MissionRow: View {
                 Link(destination: Mission.repository) { Text("The repository") }.buttonStyle(Pill(kind: .raised, height: 32))
                 Spacer()
             }
-            .padding(.top, 6)
+            .padding(.top, 8)
         }
         .padding(.leading, 58)
-        .padding(.trailing, 14)
-        .padding(.bottom, 18)
-        .padding(.top, 2)
+        .padding(.trailing, 18)
+        .padding(.bottom, 26)
+        .padding(.top, 10)
     }
 
     private func block(_ title: String, _ text: String, tile: Color = Violet.fill, heading: Color = Violet.inkSoft) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 7) {
             Text(title).font(Violet.text(12).weight(.medium)).foregroundStyle(heading)
-            Text(text).font(Violet.text(13.5)).foregroundStyle(Violet.ink).lineSpacing(3)
+            Text(text).font(Violet.text(13.5)).foregroundStyle(Violet.ink).lineSpacing(4)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(14)
+        .padding(18)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: Look.current == .violet ? 6 : 14, style: .continuous).fill(tile))
     }
