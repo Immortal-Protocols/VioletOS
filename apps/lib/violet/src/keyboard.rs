@@ -471,10 +471,13 @@ impl Keyboard {
         true
     }
 
-    pub fn draw(&self, c: &mut Canvas, _fonts: &Fonts) { self.draw_with_appearance(c, false); }
+    pub fn draw(&self, c: &mut Canvas, _fonts: &Fonts) { self.draw_with_appearance(c, false, false); }
+    /// (9 Dec) Home's search, in Studio: the keyboard on its grey tray (#C8C8C8, keys #F0F0F0), as the
+    /// design draws it there (owner-keyboard); everywhere else the light tray (owner-rename, the agent).
+    pub fn draw_grey(&self, c: &mut Canvas, _fonts: &Fonts) { self.draw_with_appearance(c, false, true); }
     /// Under the agent's screen the keyboard takes the agent's appearance.
-    pub fn draw_dark(&self, c: &mut Canvas, _fonts: &Fonts) { self.draw_with_appearance(c, true); }
-    fn draw_with_appearance(&self, c: &mut Canvas, opposite: bool) {
+    pub fn draw_dark(&self, c: &mut Canvas, _fonts: &Fonts) { self.draw_with_appearance(c, true, false); }
+    fn draw_with_appearance(&self, c: &mut Canvas, opposite: bool, grey: bool) {
         // The keyboard is a part: every tone of it is the boxes' dress (`ctx()` in the
         // reference), the tray their recess. (Its tray was the ground's recess, which under a
         // chosen dark dress is the tone of the letter keys: the keys vanished into it.) Under the
@@ -487,7 +490,7 @@ impl Keyboard {
         // (9 Dec) under the agent's black screen the light tray (#E8E8E8, white keys); on a white page the
         // grey one (#C8C8C8, keys in the tiles' #F0F0F0, function keys #D4D4D4): both as the design draws them
         // (owner-agent-typing, owner-keyboard)
-        let under_agent = opposite;
+        let under_agent = !grey;
         let opposite = opposite && !studio;
         let (ground, boxes) = if opposite { (&look.opposite_part, &look.opposite_part) } else { (&look.boxes, &look.boxes) };
         #[cfg(all(target_os = "macos", violet_mac_host))]

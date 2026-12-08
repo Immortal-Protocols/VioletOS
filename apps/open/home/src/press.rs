@@ -80,6 +80,13 @@ impl Press {
     }
 }
 
+/// The tile `i` on its own in its full box, in its pressed tones or its own (hold.rs).
+pub fn sprite_of(home: &Home, s: &State, i: usize, rect: Rect, pressed: bool) -> Option<Canvas> {
+    let mut t = s.clone();
+    t.pressed = pressed.then_some(i);
+    sprite(home, &t, i, rect)
+}
+
 /// The tile `i` on its own in its full box, in the tones `s` gives it (pressed or not).
 fn sprite(home: &Home, s: &State, i: usize, rect: Rect) -> Option<Canvas> {
     let cell = home.cell(i)?;
