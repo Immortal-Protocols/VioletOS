@@ -72,8 +72,9 @@ struct AgentScreen: View {
                     .matchedGeometryEffect(id: "ring", in: space)
                 // the greeting at the largest size that fits on one line
                 ViewThatFits(in: .horizontal) {
-                    ForEach([34.0, 28, 23, 19], id: \.self) { size in
-                        Text("What should we make?").font(Violet.display(size)).foregroundStyle(Violet.ink).fixedSize()
+                    ForEach([42.0, 34, 28, 23], id: \.self) { size in
+                        Text("What should we make?").font(Violet.display(size)).tracking(-size * 0.01)
+                            .foregroundStyle(Violet.ink).fixedSize()
                     }
                 }
             }

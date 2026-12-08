@@ -17,18 +17,18 @@ enum Violet {
         NSColor(srgbRed: CGFloat((hex >> 16) & 0xff) / 255, green: CGFloat((hex >> 8) & 0xff) / 255, blue: CGFloat(hex & 0xff) / 255, alpha: 1)
     }
 
-    // ground: aluminium, never pure white (gentle #f6f6f6, neo #f7f7f7); in the dark the owner's slate (#101317 to #161d20)
-    static let ground = pair(white(0.969), rgb(0x161d20))
-    /// a raised surface: the composer, cards (truffle, gentle #ffffff; in the dark a step up the slate)
-    static let raised = pair(white(1), rgb(0x20282c))
+    // ground: aluminium, never pure white (gentle #f6f6f6, neo #f7f7f7); in the dark a neutral charcoal, no blue or green
+    static let ground = pair(white(0.969), rgb(0x1c1c1d))
+    /// a raised surface: the composer, cards (truffle, gentle #ffffff; in the dark a step up the charcoal)
+    static let raised = pair(white(1), rgb(0x2a2a2b))
     /// pills, keys at rest and your messages: ink at 5.5% over the ground (gentle #eeeeee)
     static let fill = pair(white(0, 0.055), white(1, 0.08))
     /// under the pointer: clearly more than at rest
     static let fillHover = pair(white(0, 0.095), white(1, 0.13))
     /// the one that is chosen: more again, so chosen, hovered and resting read apart
     static let fillSelected = pair(white(0, 0.11), white(1, 0.15))
-    /// the sidebar, a step off the ground (in the dark, the slate's deep end)
-    static let side = pair(white(0.935), rgb(0x101317))
+    /// the sidebar, a step off the ground (in the dark, anthracite)
+    static let side = pair(white(0.935), rgb(0x151516))
     // ink: by alpha, never a grey hex (neo 72% / 44%, truffle 80% / 60%)
     static let ink = pair(white(0, 0.84), white(1, 0.92))
     static let inkSoft = pair(white(0, 0.52), white(1, 0.6))
@@ -76,8 +76,8 @@ enum Violet {
     // type: SF Pro at one weight for what is read; Space Grotesk Light, the agent's own face on the phone and the
     // site, for the few large words; small caps for labels (TE)
     static func text(_ size: CGFloat = 15) -> Font { .system(size: size, weight: .regular) }
-    /// the large words: Space Mono, set at its own spacing (nothing squeezed)
-    static func display(_ size: CGFloat) -> Font { .custom("SpaceMono-Regular", size: size) }
+    /// the large words: Space Grotesk Light (track them only slightly: -0.01em, so nothing looks squeezed)
+    static func display(_ size: CGFloat) -> Font { .custom("SpaceGrotesk-Light", size: size) }
 
     /// Registers the bundled Space Grotesk (SIL Open Font License, Fonts/) for this process.
     static func registerFonts() {

@@ -94,6 +94,8 @@ struct ConversationActions {
     var deny: (String) -> Void = { _ in }
     var pickModel: (String) -> Void = { _ in }
     var addModel: () -> Void = {}
+    /// a new chat was opened
+    var newChat: () -> Void = {}
 }
 
 // MARK: from the model

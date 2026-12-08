@@ -108,8 +108,9 @@ struct AgentShell<PhonePage: View>: View {
         HStack(spacing: 8) {
             if !sidebar {
                 HStack(spacing: 6) {
-                    Button(action: toggle) { Image(systemName: "sidebar.left") }.help("Show the sidebar")
-                    Button(action: newChat) { Image(systemName: "square.and.pencil") }.help("New chat")
+                    Button(action: toggle) { Image(systemName: "sidebar.left") }.help("Show the sidebar  ⌃⌘S")
+                        .keyboardShortcut("s", modifiers: [.command, .control])
+                    Button(action: newChat) { Image(systemName: "square.and.pencil") }.help("New chat  ⌘N")
                 }
                 .buttonStyle(RoundKey(dark: false, size: 30))
                 .padding(.leading, 74)
@@ -120,7 +121,8 @@ struct AgentShell<PhonePage: View>: View {
             Spacer(minLength: 8)
             Button { settings = true } label: { Image(systemName: "gearshape") }
                 .buttonStyle(RoundKey(dark: false, size: 30))
-                .help("Settings")
+                .help("Settings  ⌘,")
+                .keyboardShortcut(",", modifiers: .command)
             AppearanceKey(appearance: $appearance)
         }
         .padding(.horizontal, 12)
@@ -191,6 +193,7 @@ struct AgentShell<PhonePage: View>: View {
     private func newChat() {
         withAnimation(.easeOut(duration: 0.18)) {
             if !current.items.isEmpty { chats.newChat(from: current.items) }
+            actions.newChat()
             draft = ""
             place = .current
             tab = .agent
@@ -209,7 +212,10 @@ struct Tabs: View {
                 Button {
                     withAnimation(Violet.spring) { selection = t }
                 } label: {
-                    Text(t.rawValue)
+                    HStack(spacing: 6) {
+                        Text(t.rawValue)
+                        Shortcut(t == .agent ? "⌘1" : "⌘2")
+                    }
                         .font(Violet.text(13))
                         .foregroundStyle(selection == t ? Violet.ink : Violet.inkSoft)
                         .padding(.horizontal, 14)
@@ -224,6 +230,7 @@ struct Tabs: View {
                         .contentShape(Violet.pill)
                 }
                 .buttonStyle(.plain)
+                .keyboardShortcut(t == .agent ? "1" : "2", modifiers: .command)
             }
         }
         .padding(3)
@@ -250,7 +257,8 @@ struct Sidebar: View {
                 Spacer()
                 Button(action: hide) { Image(systemName: "sidebar.left") }
                     .buttonStyle(RoundKey(dark: false, size: 28))
-                    .help("Hide the sidebar")
+                    .help("Hide the sidebar  ⌃⌘S")
+                    .keyboardShortcut("s", modifiers: [.command, .control])
             }
             .frame(height: 52)
             Button {
@@ -260,6 +268,7 @@ struct Sidebar: View {
                     Image(systemName: "square.and.pencil").font(.system(size: 13))
                     Text("New chat")
                     Spacer()
+                    Shortcut("⌘N")
                 }
                 .font(Violet.text(13.5))
                 .foregroundStyle(Violet.ink)
@@ -268,6 +277,7 @@ struct Sidebar: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(FilledRow())
+            .keyboardShortcut("n", modifiers: .command)
             .padding(.bottom, 18)
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
@@ -439,5 +449,14 @@ struct SettingsSheet: View {
             if let line { Text(line).font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft).fixedSize(horizontal: false, vertical: true) }
             control()
         }
+    }
+}
+
+/// A keyboard shortcut, shown quietly beside what it does.
+struct Shortcut: View {
+    let keys: String
+    init(_ keys: String) { self.keys = keys }
+    var body: some View {
+        Text(keys).font(.system(size: 11.5)).foregroundStyle(Violet.inkFaint).monospacedDigit()
     }
 }

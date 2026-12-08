@@ -135,6 +135,8 @@ struct PreviewRoot: View {
         a.deny = { id in state.items.removeAll { $0.id == id } }
         a.pickModel = { model = $0 }
         a.addModel = { addingModel = true }
+        // the made-up reply that was running belongs to the old chat: the new one starts empty
+        a.newChat = { state.streaming = nil; state.live = nil; state.queued = [] }
         a.sendNow = { id in state.queued.removeAll { $0.id == id } }
         a.removeQueued = { id in state.queued.removeAll { $0.id == id } }
         return a
