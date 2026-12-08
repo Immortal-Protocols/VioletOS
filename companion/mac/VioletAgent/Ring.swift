@@ -128,7 +128,7 @@ struct AgentRing: View {
     }
 }
 
-/// The app's icon: the ring, black dust on a white tile, as the studio look draws it.
+/// The app's icon: the ring, black dust on a grey gradient tile.
 /// `--app-icon DIR` writes it at 1024 px (icon_1024.png); the asset catalog's sizes are scaled from it.
 enum RingIcon {
     /// writes agent-<size>.png for every size the asset catalog uses; small sizes get heavier grains to stay legible
@@ -140,7 +140,13 @@ enum RingIcon {
                 // the macOS icon grid: an 824 tile in 1024, with its continuous corners
                 let inset = s * 100 / 1024, tile = s - inset * 2
                 let rect = CGRect(x: inset, y: inset, width: tile, height: tile)
-                g.fill(Path(roundedRect: rect, cornerRadius: tile * 0.225, style: .continuous), with: .color(.white))
+                // a grey tile, light at the top and darker towards the bottom, as brushed aluminium in soft light
+                g.fill(Path(roundedRect: rect, cornerRadius: tile * 0.225, style: .continuous),
+                       with: .linearGradient(Gradient(stops: [
+                           .init(color: Color(white: 0.95), location: 0),
+                           .init(color: Color(white: 0.87), location: 0.5),
+                           .init(color: Color(white: 0.72), location: 1),
+                       ]), startPoint: CGPoint(x: s / 2, y: inset), endPoint: CGPoint(x: s / 2, y: s - inset)))
                 let e = RingEngine(points: side <= 64 ? 70 : 150)
                 e.step(to: Date(timeIntervalSinceReferenceDate: 0))
                 e.draw(&g, centre: CGPoint(x: s / 2, y: s / 2), size: tile * 1.02, colour: .black,
