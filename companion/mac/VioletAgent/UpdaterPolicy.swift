@@ -99,7 +99,19 @@ enum UpdaterPolicy {
     static let bundleIdentifier = "com.immortal.violet.agent"
     static let stagingAllowKey = "VioletAllowStagingFeed"
     static let automaticChecksDefaultsKey = "automaticUpdateChecks"
-    static let defaultPeriodicInterval: TimeInterval = 4 * 60 * 60
+    static let defaultPeriodicInterval: TimeInterval = 24 * 60 * 60
+    static let foregroundRecheckCooldown: TimeInterval = 6 * 60 * 60
+
+    static func shouldCheckOnActivation(
+        automaticChecksEnabled: Bool,
+        lastCheckedAt: Date?,
+        now: Date = Date(),
+        cooldown: TimeInterval = foregroundRecheckCooldown
+    ) -> Bool {
+        guard automaticChecksEnabled else { return false }
+        guard let lastCheckedAt else { return true }
+        return now.timeIntervalSince(lastCheckedAt) >= cooldown
+    }
 
     static let allowedArchiveExtensions = [".dmg", ".zip", ".tar.xz", ".tar.gz", ".tar.bz2"]
 

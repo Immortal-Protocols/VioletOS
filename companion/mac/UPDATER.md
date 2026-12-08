@@ -4,7 +4,7 @@ Violet Agent for macOS uses a pinned **Sparkle 2.10.1** (`Sparkle.framework`) in
 
 ## Product behavior
 
-- **Automatic checks default to ON** (`UserDefaults` key `automaticUpdateChecks`, default `true`), running once at app launch and periodically while the app stays open (every 4 hours).
+- **Automatic checks default to ON** (`UserDefaults` key `automaticUpdateChecks`, default `true`), running once at app launch, daily (every 24 hours) while open in the background, and when switching back to Violet Agent if it has been more than 6 hours since the last check.
 - **No startup pop-up.** Background checks use Sparkle's silent `checkForUpdateInformation()` probe and never display dialogs or permission prompts.
 - **Persistent Settings toggle.** Users can turn automatic checks off or on in **Settings → Updates** (and macOS Settings), or click **Check now**.
 - **Small sidebar indicator.** When a newer compatible signed build is available, a compact **Update available** item appears at the foot of the left sidebar.

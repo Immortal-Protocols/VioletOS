@@ -16,11 +16,13 @@ final class AppUpdater: NSObject, ObservableObject {
             recordStagingEvent("automatic_checks_toggled", details: ["enabled": automaticChecksEnabled])
             if automaticChecksEnabled {
                 schedulePeriodicChecks()
+                observeAppActivation()
                 if isConfigured, !phase.isActiveFlow {
                     checkForUpdatesSilently()
                 }
             } else {
                 cancelPeriodicChecks()
+                stopObservingAppActivation()
             }
         }
     }
@@ -49,6 +51,8 @@ final class AppUpdater: NSObject, ObservableObject {
     private var config: ValidatedUpdaterConfig?
     private var updater: SPUUpdater?
     private var periodicTimer: Timer?
+    private var activationObserver: NSObjectProtocol?
+    private var lastCheckAttemptAt: Date?
     private var started = false
     private var activeUserInitiatedFlow = false
     private var pendingInstallStart = false
@@ -111,6 +115,7 @@ final class AppUpdater: NSObject, ObservableObject {
         if automaticChecksEnabled {
             checkForUpdatesSilently()
             schedulePeriodicChecks()
+            observeAppActivation()
         } else {
             recordStagingEvent("automatic_checks_disabled")
         }
@@ -118,11 +123,13 @@ final class AppUpdater: NSObject, ObservableObject {
 
     func stop() {
         cancelPeriodicChecks()
+        stopObservingAppActivation()
     }
 
     func checkForUpdatesSilently() {
         guard isConfigured, let updater, !updater.sessionInProgress, !phase.isActiveFlow else { return }
         activeUserInitiatedFlow = false
+        lastCheckAttemptAt = Date()
         recordStagingEvent("silent_check_started")
         updater.checkForUpdateInformation()
     }
@@ -136,6 +143,7 @@ final class AppUpdater: NSObject, ObservableObject {
         guard !updater.sessionInProgress else { return }
         manualSettingsProbe = true
         activeUserInitiatedFlow = false
+        lastCheckAttemptAt = Date()
         statusNote = "Checking for updates…"
         recordStagingEvent("manual_probe_started")
         updater.checkForUpdateInformation()
@@ -164,6 +172,7 @@ final class AppUpdater: NSObject, ObservableObject {
         pendingInstallStart = false
         activeUserInitiatedFlow = true
         manualSettingsProbe = false
+        lastCheckAttemptAt = Date()
         downloadedBytes = 0
         expectedBytes = nil
         phase = .checking
@@ -244,7 +253,7 @@ final class AppUpdater: NSObject, ObservableObject {
                 self.checkForUpdatesSilently()
             }
         }
-        timer.tolerance = min(interval * 0.1, 300)
+        timer.tolerance = min(interval * 0.1, 1800)
         RunLoop.main.add(timer, forMode: .common)
         periodicTimer = timer
     }
@@ -252,6 +261,43 @@ final class AppUpdater: NSObject, ObservableObject {
     private func cancelPeriodicChecks() {
         periodicTimer?.invalidate()
         periodicTimer = nil
+    }
+
+    private func observeAppActivation() {
+        guard isConfigured, automaticChecksEnabled, activationObserver == nil else { return }
+        activationObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleAppDidBecomeActive()
+            }
+        }
+    }
+
+    private func stopObservingAppActivation() {
+        if let observer = activationObserver {
+            NotificationCenter.default.removeObserver(observer)
+            activationObserver = nil
+        }
+    }
+
+    private func handleAppDidBecomeActive() {
+        let mostRecentCheck: Date?
+        switch (lastCheckAttemptAt, lastCheckedAt) {
+        case let (a?, b?): mostRecentCheck = max(a, b)
+        case let (a?, nil): mostRecentCheck = a
+        case let (nil, b?): mostRecentCheck = b
+        case (nil, nil): mostRecentCheck = nil
+        }
+        guard UpdaterPolicy.shouldCheckOnActivation(
+            automaticChecksEnabled: automaticChecksEnabled,
+            lastCheckedAt: mostRecentCheck
+        ) else {
+            return
+        }
+        checkForUpdatesSilently()
     }
 
     private func effectivePeriodicInterval() -> TimeInterval {
