@@ -151,6 +151,12 @@ struct AgentShell<PhonePage: View>: View {
             if let record = chats.chats.first(where: { $0.id == id }) {
                 AgentScreen(state: record.state, actions: ConversationActions(), draft: .constant(""), newChat: newChat)
             }
+        case .missions:
+            MissionsPage(build: { m in
+                // an app mission goes to the agent, in the composer of the current chat
+                draft = "Make me " + m.name.prefix(1).lowercased() + m.name.dropFirst() + ": " + m.text
+                place = .current
+            })
         case .builder(let id):
             if let b = builders.first(where: { $0.id == id }) {
                 BuilderView(builder: b,
@@ -214,12 +220,7 @@ struct Tabs: View {
                 Button {
                     withAnimation(Violet.spring) { selection = t }
                 } label: {
-                    HStack(spacing: 6) {
-                        Text(t.rawValue)
-                        // the shortcut, only under the pointer
-                        if over == t { Shortcut(t == .agent ? "⌘1" : "⌘2").transition(.opacity) }
-                    }
-                    .onHover { inside in withAnimation(Violet.hover) { over = inside ? t : (over == t ? nil : over) } }
+                    Text(t.rawValue)
                         .font(Violet.text(13))
                         .foregroundStyle(selection == t ? Violet.ink : Violet.inkSoft)
                         .padding(.horizontal, 14)
@@ -288,7 +289,12 @@ struct Sidebar: View {
             }
             .buttonStyle(FilledRow())
             .keyboardShortcut("n", modifiers: .command)
-            .padding(.bottom, 18)
+            .padding(.bottom, 4)
+            row(selected: place == .missions, action: { place = .missions }) {
+                Image(systemName: "flag").font(.system(size: 12.5)).frame(width: 16)
+                Text("Missions")
+            }
+            .padding(.bottom, 16)
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Chats").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)

@@ -21,6 +21,7 @@ struct ChatRecord: Codable, Identifiable, Equatable {
 /// What the main area shows.
 enum AgentPlace: Hashable {
     case current
+    case missions
     case chat(UUID)
     case builder(String)
 }
@@ -51,9 +52,10 @@ final class ChatStore: ObservableObject {
     }
 
     /// For the preview: made-up chats, kept in memory.
-    init(preview chats: [ChatRecord]) {
+    init(preview chats: [ChatRecord], since: Date = .distantPast) {
         file = nil
         self.chats = chats
+        self.since = since
     }
 
     /// Puts what was said in the current chat away under its first words, and starts an empty one.

@@ -4,7 +4,7 @@
 import SwiftUI
 
 enum PreviewScreen: String, CaseIterable {
-    case unpaired, home, working, done, pair, builder, chat, phone
+    case unpaired, home, working, done, pair, builder, chat, phone, missions
 
     static var requested: PreviewScreen? {
         let args = CommandLine.arguments
@@ -20,7 +20,8 @@ struct PreviewRoot: View {
     @State private var draft = ""
     @State private var state = PreviewRoot.working
     @State private var model = "codex"
-    @StateObject private var chats = ChatStore(preview: PreviewRoot.oldChats)
+    // the current chat began an hour ago; what the agent built before that stays in Builders
+    @StateObject private var chats = ChatStore(preview: PreviewRoot.oldChats, since: Date().addingTimeInterval(-3600))
     @State private var addingModel = false
 
     private var shown: PreviewScreen { screen ?? first }
@@ -78,6 +79,7 @@ struct PreviewRoot: View {
         switch shown {
         case .builder: return .builder("4")
         case .chat: return .chat(Self.oldChats[0].id)
+        case .missions: return .missions
         default: return .current
         }
     }
@@ -147,7 +149,18 @@ struct PreviewRoot: View {
         s.phoneName = "Violet phone"
         s.online = true
         s.canCompose = true
+        s.items = history
         return s
+    }
+
+    /// what the agent built before this chat: not in the chat, still in Builders
+    static var history: [ConversationItem] {
+        [ConversationItem(id: "8", at: Date().addingTimeInterval(-86400), kind: .build(BuildCardState(
+            title: "Moon lander", status: .done, position: 4, detail: "",
+            steps: ["Wrote it: 340 lines of Rust", "Built it in 11s"], seconds: 52, started: nil))),
+         ConversationItem(id: "9", at: Date().addingTimeInterval(-3 * 86400), kind: .build(BuildCardState(
+            title: "Habit tracker", status: .failed, position: 3, detail: "The build stopped: a missing font. Try again and I’ll use the system one.",
+            steps: ["Wrote it: 180 lines of Python"], seconds: 31, started: nil, retryLabel: "try again")))]
     }
 
     static func at(_ seconds: Double) -> Date { Date().addingTimeInterval(-400 + seconds) }
@@ -184,10 +197,10 @@ struct PreviewRoot: View {
                 title: "Share Scorekeeper to the store?",
                 detail: "It becomes a public repository on your GitHub, tagged for the Violet store. Anyone can install it.",
                 reason: ""))),
-            ConversationItem(id: "8", at: at(-3000), kind: .build(BuildCardState(
+            ConversationItem(id: "8", at: Date().addingTimeInterval(-86400), kind: .build(BuildCardState(
                 title: "Moon lander", status: .done, position: 4, detail: "",
                 steps: ["Wrote it: 340 lines of Rust", "Built it in 11s"], seconds: 52, started: nil))),
-            ConversationItem(id: "9", at: at(-9000), kind: .build(BuildCardState(
+            ConversationItem(id: "9", at: Date().addingTimeInterval(-3 * 86400), kind: .build(BuildCardState(
                 title: "Habit tracker", status: .failed, position: 3, detail: "The build stopped: a missing font. Try again and I’ll use the system one.",
                 steps: ["Wrote it: 180 lines of Python"], seconds: 31, started: nil, retryLabel: "try again"))),
         ]
@@ -199,7 +212,7 @@ struct PreviewRoot: View {
     /// Done: built, on the phone, and the ring at rest beside the last reply.
     static var done: ConversationState {
         var s = ready
-        s.items = [
+        s.items = history + [
             ConversationItem(id: "1", at: at(0), kind: .message(user: true, text: "Make me a scorekeeper for two teams", linkURL: nil, linkLabel: nil)),
             ConversationItem(id: "2", at: at(2), kind: .message(user: false, text: "Nothing in the store fits, so I’m making one: two big numbers, a tap adds a point, a long press takes one away.", linkURL: nil, linkLabel: nil)),
             ConversationItem(id: "4", at: at(10), kind: .build(BuildCardState(

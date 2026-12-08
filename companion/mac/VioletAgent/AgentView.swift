@@ -196,10 +196,6 @@ struct AgentScreen: View {
                 .onAppear { proxy.scrollTo("end", anchor: .bottom) }
             }
             VStack(spacing: 10) {
-                ForEach(state.queued) { q in
-                    QueuedPill(message: q, sendNow: { actions.sendNow(q.id) }, remove: { actions.removeQueued(q.id) })
-                        .transition(.lift)
-                }
                 if state.readOnly {
                     HStack(spacing: 10) {
                         Text("An earlier chat. Your agent still remembers it.").font(Violet.text(13)).foregroundStyle(Violet.inkSoft)
@@ -209,7 +205,15 @@ struct AgentScreen: View {
                     .padding(.horizontal, textInset)
                     .frame(height: 52)
                 } else {
-                    composer
+                    // what waits in line sits on top of the composer, joined to it
+                    VStack(spacing: 0) {
+                        if !state.queued.isEmpty {
+                            QueueTray(queued: state.queued, sendNow: actions.sendNow, remove: actions.removeQueued)
+                                .padding(.horizontal, 14)
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
+                        composer.zIndex(1)
+                    }
                 }
                 if let notice = state.notice ?? voice.problem ?? dictation.problem {
                     Text(notice).font(Violet.text(12)).foregroundStyle(Violet.inkSoft).transition(.resolve)
@@ -799,26 +803,45 @@ private struct ApprovalCard: View {
     }
 }
 
-private struct QueuedPill: View {
-    let message: QueuedMessage
-    let sendNow: () -> Void
-    let remove: () -> Void
+/// The queue: messages waiting for the agent to finish (Cmd-Return), on a tray joined to the composer's top. Each
+/// can go now or be taken out.
+private struct QueueTray: View {
+    let queued: [QueuedMessage]
+    let sendNow: (UUID) -> Void
+    let remove: (UUID) -> Void
 
     var body: some View {
-        HStack(spacing: 8) {
-            Text("Next").foregroundStyle(Violet.inkFaint)
-            Text(message.text).foregroundStyle(Violet.inkSoft).lineLimit(1)
-            Spacer(minLength: 6)
-            Button("Send now", action: sendNow).buttonStyle(Pill(kind: .raised, height: 24))
-            Button(action: remove) { Image(systemName: "xmark") }
-                .buttonStyle(RoundKey(dark: false, size: 24))
-                .accessibilityLabel("Remove")
+        VStack(spacing: 0) {
+            ForEach(Array(queued.enumerated()), id: \.element.id) { i, q in
+                if i > 0 { Rectangle().fill(Violet.line).frame(height: 1).padding(.horizontal, 12) }
+                HStack(spacing: 10) {
+                    Image(systemName: "arrow.turn.down.right").font(.system(size: 10, weight: .medium)).foregroundStyle(Violet.inkFaint)
+                    Text(q.text).foregroundStyle(Violet.inkSoft).lineLimit(1)
+                    Spacer(minLength: 8)
+                    Button("Send now") { sendNow(q.id) }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Violet.ink)
+                    Button { remove(q.id) } label: {
+                        Image(systemName: "xmark").font(.system(size: 9, weight: .semibold)).frame(width: 18, height: 18)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Violet.inkFaint)
+                    .accessibilityLabel("Take it out of the queue")
+                }
+                .font(Violet.text(13))
+                .padding(.horizontal, 14)
+                .frame(height: 34)
+                .transition(.opacity)
+            }
         }
-        .font(Violet.text(13))
-        .padding(.leading, 14)
-        .padding(.trailing, 4)
-        .frame(height: 32)
-        .background(Violet.pill.fill(Violet.fill))
+        .padding(.bottom, 6)
+        .background(
+            UnevenRoundedRectangle(topLeadingRadius: Look.current == .violet ? 6 : 14, bottomLeadingRadius: 0,
+                                   bottomTrailingRadius: 0, topTrailingRadius: Look.current == .violet ? 6 : 14, style: .continuous)
+                .fill(Violet.fill)
+        )
+        .padding(.bottom, -6)
+        .animation(Violet.spring, value: queued)
     }
 }
 
