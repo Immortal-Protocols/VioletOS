@@ -50,6 +50,7 @@ struct AgentShell<PhonePage: View>: View {
     @AppStorage("look") private var look: Look = .liquid
     @AppStorage("keyTone") private var keyTone: KeyTone = .black
     @AppStorage("theme") private var theme: Theme = .aluminium
+    @AppStorage("texture") private var texture: Texture = .none
     @State private var settings = false
     @State private var phonePanel = false
     @ObservedObject private var emulator = Emulator.shared
@@ -77,7 +78,9 @@ struct AgentShell<PhonePage: View>: View {
             shell
         }
         // the look and the key colour are read as the views draw: a change redraws everything
-        .id("\(look.rawValue)-\(keyTone.rawValue)-\(theme.rawValue)")
+        // the texture lies over the window at a few percent, so the grounds read as surfaces
+        .overlay { TextureLayer() }
+        .id("\(look.rawValue)-\(keyTone.rawValue)-\(theme.rawValue)-\(texture.rawValue)")
         .background(Violet.ground)
         .background(WindowChrome())
         .preferredColorScheme(appearance.scheme)
@@ -94,7 +97,7 @@ struct AgentShell<PhonePage: View>: View {
             if case .builder(let id) = place, !ids.contains(id) { place = .current }
         }
         .sheet(isPresented: $settings) {
-            SettingsSheet(look: $look, keyTone: $keyTone, appearance: $appearance, ringPlace: $ringPlace, theme: $theme) { settings = false }
+            SettingsSheet(look: $look, keyTone: $keyTone, appearance: $appearance, ringPlace: $ringPlace, theme: $theme, texture: $texture) { settings = false }
                 .preferredColorScheme(appearance.scheme)
         }
     }
@@ -590,13 +593,14 @@ struct SettingsSheet: View {
     @Binding var appearance: Appearance
     @Binding var ringPlace: RingPlace
     @Binding var theme: Theme
+    @Binding var texture: Texture
     let close: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 22) {
             Text("Settings").font(Violet.display(26)).foregroundStyle(Violet.ink)
-            choice("Ground", "The colour of the window: aluminium, or one taken from a photograph.") {
-                HStack(spacing: 10) {
+            choice("Ground", "The colour of the window: aluminium, or one taken from a photograph. The last four came from dark photographs and are at their best in the dark.") {
+                HStack(spacing: 8) {
                     ForEach(Theme.allCases) { th in
                         Button { theme = th } label: {
                             VStack(spacing: 5) {
@@ -608,6 +612,9 @@ struct SettingsSheet: View {
                         .buttonStyle(PressScale())
                     }
                 }
+            }
+            choice("Texture", "A fine grain or a felt-like pile over the ground, as in the photographs.") {
+                Picker("", selection: $texture) { ForEach(Texture.allCases) { Text($0.name).tag($0) } }.pickerStyle(.segmented).labelsHidden()
             }
             choice("Look", "Liquid glass is rounded and lets the window show through; Violet is the brand’s: tight corners, solid surfaces, hairlines.") {
                 Picker("", selection: $look) { ForEach(Look.allCases) { Text($0.name).tag($0) } }.pickerStyle(.segmented).labelsHidden()

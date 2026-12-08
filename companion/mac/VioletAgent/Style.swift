@@ -269,7 +269,7 @@ struct WindowChrome: NSViewRepresentable {
 /// The ground: aluminium, or one taken from a photograph (taste/grounds: measured, then lifted to a window's
 /// lightness with the contrast checked: ink 13:1, soft 4.6:1, faint 3:1 on every surface).
 enum Theme: String, CaseIterable, Identifiable {
-    case aluminium, sage, paper, mist, olive
+    case aluminium, sage, paper, mist, olive, slate, graphite, felt, night
     var id: String { rawValue }
     var name: String { rawValue.capitalized }
     static var current: Theme { Theme(rawValue: UserDefaults.standard.string(forKey: "theme") ?? "") ?? .aluminium }
@@ -287,12 +287,94 @@ enum Theme: String, CaseIterable, Identifiable {
         case .paper: return Palette(ground: (0xeee9dd, 0x1e1c14), raised: (0xf9f7f0, 0x2a2720), side: (0xe4dfd2, 0x16140d), ink: (0x221e14, 0xece9e2), key: 0x262318)
         case .mist: return Palette(ground: (0xdde9ec, 0x161d1f), raised: (0xeef5f6, 0x22292b), side: (0xd2dfe2, 0x0f1517), ink: (0x162022, 0xe4ebed), key: 0x1b2527)
         case .olive: return Palette(ground: (0xe6e4d3, 0x1e1c13), raised: (0xf2f0e7, 0x29281e), side: (0xdcdac8, 0x16140b), ink: (0x201e12, 0xebeae0), key: 0x252317)
+        // dark-first, from the second set of photographs: the dark variant is the photo's own tone
+        case .slate: return Palette(ground: (0xdadee2, 0x2b2d30), raised: (0xe9ebed, 0x373a3d), side: (0xd0d4d9, 0x222528), ink: (0x1b1e22, 0xe7eaec), key: 0x202327)
+        case .graphite: return Palette(ground: (0xe8e8e8, 0x2d2d2d), raised: (0xf5f5f5, 0x393939), side: (0xdedede, 0x242424), ink: (0x1e1e1e, 0xe9e9e9), key: 0x232323)
+        case .felt: return Palette(ground: (0xe3e8e5, 0x2b2e2c), raised: (0xf1f4f2, 0x373b39), side: (0xd8dedb, 0x222624), ink: (0x1b1f1d, 0xe7eae8), key: 0x202422)
+        case .night: return Palette(ground: (0xe7e5ec, 0x161419), raised: (0xf4f2f7, 0x222025), side: (0xdedbe3, 0x0e0c11), ink: (0x1f1d23, 0xeae8ed), key: 0x242227)
         }
     }
+
+    /// the ones taken from dark photographs show their dark tone in settings
+    var darkFirst: Bool { [.slate, .graphite, .felt, .night].contains(self) }
 
     /// the swatch in settings
     var swatch: Color {
         guard let p = palette else { return Color(white: 0.969) }
-        return Color(red: Double((p.ground.0 >> 16) & 0xff) / 255, green: Double((p.ground.0 >> 8) & 0xff) / 255, blue: Double(p.ground.0 & 0xff) / 255)
+        let hex = darkFirst ? p.ground.1 : p.ground.0
+        return Color(red: Double((hex >> 16) & 0xff) / 255, green: Double((hex >> 8) & 0xff) / 255, blue: Double(hex & 0xff) / 255)
+    }
+}
+
+
+/// A texture over the ground, drawn in code (taste/grounds): grain, per-pixel noise as in the dark photographs, or
+/// pile, short vertical runs as in felt and velvet. White where the noise is above zero, black below, at a few percent.
+enum Texture: String, CaseIterable, Identifiable {
+    case none, grain, pile
+    var id: String { rawValue }
+    var name: String { self == .none ? "None" : rawValue.capitalized }
+    static var current: Texture { Texture(rawValue: UserDefaults.standard.string(forKey: "texture") ?? "") ?? .none }
+
+    /// strength, light and dark (taste/grounds: grain .02 / .035, pile .03 / .065)
+    func alpha(dark: Bool) -> CGFloat {
+        switch self {
+        case .none: return 0
+        case .grain: return dark ? 0.035 : 0.02
+        case .pile: return dark ? 0.065 : 0.03
+        }
+    }
+
+    private static var tiles: [String: NSImage] = [:]
+
+    /// a 256-pixel tile, made once, drawn at the screen's pixel size so each value is one device pixel
+    func tile(dark: Bool) -> NSImage? {
+        guard self != .none else { return nil }
+        let key = "\(rawValue)-\(dark)"
+        if let t = Self.tiles[key] { return t }
+        let size = 256
+        var seed: UInt64 = self == .pile ? 7 : 3
+        func r() -> Double { seed = (seed * 16807) % 2147483647; return Double(seed) / 2147483647 }
+        var v = [Double](repeating: 0, count: size * size)
+        if self == .pile {
+            for x in 0..<size {
+                var y = 0
+                while y < size {
+                    let run = 2 + Int(r() * 3), n = r() * 2 - 1
+                    var k = 0
+                    while k < run && y < size { v[y * size + x] = n; k += 1; y += 1 }
+                }
+            }
+        } else {
+            for i in 0..<v.count { v[i] = r() * 2 - 1 }
+        }
+        let a = Double(alpha(dark: dark))
+        var px = [UInt8](repeating: 0, count: size * size * 4)
+        for i in 0..<v.count {
+            let n = v[i], w: UInt8 = n > 0 ? 255 : 0, al = UInt8(min(255, abs(n) * a * 255))
+            // premultiplied
+            let c = UInt8((Double(w) * Double(al)) / 255)
+            px[i * 4] = c; px[i * 4 + 1] = c; px[i * 4 + 2] = c; px[i * 4 + 3] = al
+        }
+        guard let provider = CGDataProvider(data: Data(px) as CFData),
+              let cg = CGImage(width: size, height: size, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: size * 4,
+                               space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                               bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                               provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent) else { return nil }
+        let scale = NSScreen.main?.backingScaleFactor ?? 2
+        let image = NSImage(cgImage: cg, size: NSSize(width: CGFloat(size) / scale, height: CGFloat(size) / scale))
+        Self.tiles[key] = image
+        return image
+    }
+}
+
+/// The texture over the whole window, under the pointer's reach (it takes no clicks).
+struct TextureLayer: View {
+    @Environment(\.colorScheme) private var scheme
+    var body: some View {
+        if let tile = Texture.current.tile(dark: scheme == .dark) {
+            Image(nsImage: tile).resizable(resizingMode: .tile).interpolation(.none)
+                .allowsHitTesting(false)
+                .ignoresSafeArea()
+        }
     }
 }

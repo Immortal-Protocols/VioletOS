@@ -19,6 +19,17 @@
     --mist-d-ground: #161d1f; --mist-d-raised: #22292b; --mist-d-side: #0f1517; --mist-d-ink: #e4ebed;
     --olive-ground: #e6e4d3; --olive-raised: #f2f0e7; --olive-side: #dcdac8; --olive-ink: #201e12; --olive-key: #252317;
     --olive-d-ground: #1e1c13; --olive-d-raised: #29281e; --olive-d-side: #16140b; --olive-d-ink: #ebeae0;
+    /* Round 2: dark-first grounds (the dark variant is the faithful one, except Slate and Graphite whose light sources are faithful too) */
+    --slate-ground: #dadee2; --slate-raised: #e9ebed; --slate-side: #d0d4d9; --slate-ink: #1b1e22; --slate-key: #202327;
+    --slate-d-ground: #2b2d30; --slate-d-raised: #373a3d; --slate-d-side: #222528; --slate-d-ink: #e7eaec;
+    --graphite-ground: #e8e8e8; --graphite-raised: #f5f5f5; --graphite-side: #dedede; --graphite-ink: #1e1e1e; --graphite-key: #232323;
+    --graphite-d-ground: #2d2d2d; --graphite-d-raised: #393939; --graphite-d-side: #242424; --graphite-d-ink: #e9e9e9;
+    --felt-ground: #e3e8e5; --felt-raised: #f1f4f2; --felt-side: #d8dedb; --felt-ink: #1b1f1d; --felt-key: #202422;
+    --felt-d-ground: #2b2e2c; --felt-d-raised: #373b39; --felt-d-side: #222624; --felt-d-ink: #e7eae8;
+    --night-ground: #e7e5ec; --night-raised: #f4f2f7; --night-side: #dedbe3; --night-ink: #1f1d23; --night-key: #242227;
+    --night-d-ground: #161419; --night-d-raised: #222025; --night-d-side: #0e0c11; --night-d-ink: #eae8ed;
+    /* Texture overlays: per device pixel, v uniform in [-1, 1]; white at alpha a·v where v > 0, black at a·|v| where v < 0 */
+    --grain-a: .02; --grain-d-a: .035; --pile-a: .025; --pile-d-a: .05;
     --taste-soft: .66; --taste-faint: .51; --taste-line: .08; --taste-fill: .06; --taste-hover: .10; --taste-selected: .12;
     --taste-d-soft: .60; --taste-d-faint: .42; --taste-d-line: .08; --taste-d-fill: .08; --taste-d-hover: .13; --taste-d-selected: .15;
     --taste-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
@@ -43,6 +54,10 @@ Swaps:    SF Pro → system-ui (the same face on a Mac); Space Grotesk Light fro
 Avoid:    pure white or black, saturated accents, the photo's own mid tone as a window ground (it cannot hold ink at 7:1)
 Note:     source-*.png are the reference: not committed (.gitignore), remove them before sharing.
           Sage and Mist measure the same hue (189° vs 197°); their theme hues are spread to 170° and 215° by eye.
+Round 2:  nine more photographs (source-ant-paper … source-embossed-paper .png), 8 December 2026: Slate, Graphite, Felt, Night.
+          Dark-first: the dark ground keeps the photo's hue and chroma and drops in lightness only until raised holds
+          ink 7 / soft 4.5 / faint 3 at the shared alphas, which caps a dark ground at OKLCH L ≈ .30. Grain and pile overlays are optional.
+          Merged: 26 + 31 → Slate; 27 + 28 + 30 + 34 → Graphite; 29 + 32 → Night. Felt (33) measures as Slate; its hue 160° is by eye.
 -->
 
 <template id="source" data-name="Source · four reference photographs" data-w="720">
@@ -253,6 +268,14 @@ Note:     source-*.png are the reference: not committed (.gitignore), remove the
     .t.mist.dark{--g:var(--mist-d-ground);--r:var(--mist-d-raised);--s:var(--mist-d-side);--i:var(--mist-d-ink);--k:var(--mist-d-ink);--ok:var(--mist-d-ground)}
     .t.olive{--g:var(--olive-ground);--r:var(--olive-raised);--s:var(--olive-side);--i:var(--olive-ink);--k:var(--olive-key);--ok:var(--olive-raised)}
     .t.olive.dark{--g:var(--olive-d-ground);--r:var(--olive-d-raised);--s:var(--olive-d-side);--i:var(--olive-d-ink);--k:var(--olive-d-ink);--ok:var(--olive-d-ground)}
+    .t.slate{--g:var(--slate-ground);--r:var(--slate-raised);--s:var(--slate-side);--i:var(--slate-ink);--k:var(--slate-key);--ok:var(--slate-raised)}
+    .t.slate.dark{--g:var(--slate-d-ground);--r:var(--slate-d-raised);--s:var(--slate-d-side);--i:var(--slate-d-ink);--k:var(--slate-d-ink);--ok:var(--slate-d-ground)}
+    .t.graphite{--g:var(--graphite-ground);--r:var(--graphite-raised);--s:var(--graphite-side);--i:var(--graphite-ink);--k:var(--graphite-key);--ok:var(--graphite-raised)}
+    .t.graphite.dark{--g:var(--graphite-d-ground);--r:var(--graphite-d-raised);--s:var(--graphite-d-side);--i:var(--graphite-d-ink);--k:var(--graphite-d-ink);--ok:var(--graphite-d-ground)}
+    .t.felt{--g:var(--felt-ground);--r:var(--felt-raised);--s:var(--felt-side);--i:var(--felt-ink);--k:var(--felt-key);--ok:var(--felt-raised)}
+    .t.felt.dark{--g:var(--felt-d-ground);--r:var(--felt-d-raised);--s:var(--felt-d-side);--i:var(--felt-d-ink);--k:var(--felt-d-ink);--ok:var(--felt-d-ground)}
+    .t.night{--g:var(--night-ground);--r:var(--night-raised);--s:var(--night-side);--i:var(--night-ink);--k:var(--night-key);--ok:var(--night-raised)}
+    .t.night.dark{--g:var(--night-d-ground);--r:var(--night-d-raised);--s:var(--night-d-side);--i:var(--night-d-ink);--k:var(--night-d-ink);--ok:var(--night-d-ground)}
     .t{--sa:var(--taste-soft);--fa:var(--taste-faint);--la:var(--taste-line);--fi:var(--taste-fill);--ho:var(--taste-hover);--se:var(--taste-selected)}
     .t.dark{--sa:var(--taste-d-soft);--fa:var(--taste-d-faint);--la:var(--taste-d-line);--fi:var(--taste-d-fill);--ho:var(--taste-d-hover);--se:var(--taste-d-selected)}
     .t{--soft-c:color-mix(in srgb,var(--i) calc(var(--sa)*100%),transparent);--faint-c:color-mix(in srgb,var(--i) calc(var(--fa)*100%),transparent);--line-c:color-mix(in srgb,var(--i) calc(var(--la)*100%),transparent);--fill-c:color-mix(in srgb,var(--i) calc(var(--fi)*100%),transparent);--hover-c:color-mix(in srgb,var(--i) calc(var(--ho)*100%),transparent);--sel-c:color-mix(in srgb,var(--i) calc(var(--se)*100%),transparent)}
@@ -282,6 +305,14 @@ Note:     source-*.png are the reference: not committed (.gitignore), remove the
     .t.mist.dark{--g:var(--mist-d-ground);--r:var(--mist-d-raised);--s:var(--mist-d-side);--i:var(--mist-d-ink);--k:var(--mist-d-ink);--ok:var(--mist-d-ground)}
     .t.olive{--g:var(--olive-ground);--r:var(--olive-raised);--s:var(--olive-side);--i:var(--olive-ink);--k:var(--olive-key);--ok:var(--olive-raised)}
     .t.olive.dark{--g:var(--olive-d-ground);--r:var(--olive-d-raised);--s:var(--olive-d-side);--i:var(--olive-d-ink);--k:var(--olive-d-ink);--ok:var(--olive-d-ground)}
+    .t.slate{--g:var(--slate-ground);--r:var(--slate-raised);--s:var(--slate-side);--i:var(--slate-ink);--k:var(--slate-key);--ok:var(--slate-raised)}
+    .t.slate.dark{--g:var(--slate-d-ground);--r:var(--slate-d-raised);--s:var(--slate-d-side);--i:var(--slate-d-ink);--k:var(--slate-d-ink);--ok:var(--slate-d-ground)}
+    .t.graphite{--g:var(--graphite-ground);--r:var(--graphite-raised);--s:var(--graphite-side);--i:var(--graphite-ink);--k:var(--graphite-key);--ok:var(--graphite-raised)}
+    .t.graphite.dark{--g:var(--graphite-d-ground);--r:var(--graphite-d-raised);--s:var(--graphite-d-side);--i:var(--graphite-d-ink);--k:var(--graphite-d-ink);--ok:var(--graphite-d-ground)}
+    .t.felt{--g:var(--felt-ground);--r:var(--felt-raised);--s:var(--felt-side);--i:var(--felt-ink);--k:var(--felt-key);--ok:var(--felt-raised)}
+    .t.felt.dark{--g:var(--felt-d-ground);--r:var(--felt-d-raised);--s:var(--felt-d-side);--i:var(--felt-d-ink);--k:var(--felt-d-ink);--ok:var(--felt-d-ground)}
+    .t.night{--g:var(--night-ground);--r:var(--night-raised);--s:var(--night-side);--i:var(--night-ink);--k:var(--night-key);--ok:var(--night-raised)}
+    .t.night.dark{--g:var(--night-d-ground);--r:var(--night-d-raised);--s:var(--night-d-side);--i:var(--night-d-ink);--k:var(--night-d-ink);--ok:var(--night-d-ground)}
     .t{--sa:var(--taste-soft);--fa:var(--taste-faint);--la:var(--taste-line);--fi:var(--taste-fill);--ho:var(--taste-hover);--se:var(--taste-selected)}
     .t.dark{--sa:var(--taste-d-soft);--fa:var(--taste-d-faint);--la:var(--taste-d-line);--fi:var(--taste-d-fill);--ho:var(--taste-d-hover);--se:var(--taste-d-selected)}
     .t{--soft-c:color-mix(in srgb,var(--i) calc(var(--sa)*100%),transparent);--faint-c:color-mix(in srgb,var(--i) calc(var(--fa)*100%),transparent);--line-c:color-mix(in srgb,var(--i) calc(var(--la)*100%),transparent);--fill-c:color-mix(in srgb,var(--i) calc(var(--fi)*100%),transparent);--hover-c:color-mix(in srgb,var(--i) calc(var(--ho)*100%),transparent);--sel-c:color-mix(in srgb,var(--i) calc(var(--se)*100%),transparent)}
@@ -315,6 +346,14 @@ Note:     source-*.png are the reference: not committed (.gitignore), remove the
     .t.mist.dark{--g:var(--mist-d-ground);--r:var(--mist-d-raised);--s:var(--mist-d-side);--i:var(--mist-d-ink);--k:var(--mist-d-ink);--ok:var(--mist-d-ground)}
     .t.olive{--g:var(--olive-ground);--r:var(--olive-raised);--s:var(--olive-side);--i:var(--olive-ink);--k:var(--olive-key);--ok:var(--olive-raised)}
     .t.olive.dark{--g:var(--olive-d-ground);--r:var(--olive-d-raised);--s:var(--olive-d-side);--i:var(--olive-d-ink);--k:var(--olive-d-ink);--ok:var(--olive-d-ground)}
+    .t.slate{--g:var(--slate-ground);--r:var(--slate-raised);--s:var(--slate-side);--i:var(--slate-ink);--k:var(--slate-key);--ok:var(--slate-raised)}
+    .t.slate.dark{--g:var(--slate-d-ground);--r:var(--slate-d-raised);--s:var(--slate-d-side);--i:var(--slate-d-ink);--k:var(--slate-d-ink);--ok:var(--slate-d-ground)}
+    .t.graphite{--g:var(--graphite-ground);--r:var(--graphite-raised);--s:var(--graphite-side);--i:var(--graphite-ink);--k:var(--graphite-key);--ok:var(--graphite-raised)}
+    .t.graphite.dark{--g:var(--graphite-d-ground);--r:var(--graphite-d-raised);--s:var(--graphite-d-side);--i:var(--graphite-d-ink);--k:var(--graphite-d-ink);--ok:var(--graphite-d-ground)}
+    .t.felt{--g:var(--felt-ground);--r:var(--felt-raised);--s:var(--felt-side);--i:var(--felt-ink);--k:var(--felt-key);--ok:var(--felt-raised)}
+    .t.felt.dark{--g:var(--felt-d-ground);--r:var(--felt-d-raised);--s:var(--felt-d-side);--i:var(--felt-d-ink);--k:var(--felt-d-ink);--ok:var(--felt-d-ground)}
+    .t.night{--g:var(--night-ground);--r:var(--night-raised);--s:var(--night-side);--i:var(--night-ink);--k:var(--night-key);--ok:var(--night-raised)}
+    .t.night.dark{--g:var(--night-d-ground);--r:var(--night-d-raised);--s:var(--night-d-side);--i:var(--night-d-ink);--k:var(--night-d-ink);--ok:var(--night-d-ground)}
     .t{--sa:var(--taste-soft);--fa:var(--taste-faint);--la:var(--taste-line);--fi:var(--taste-fill);--ho:var(--taste-hover);--se:var(--taste-selected)}
     .t.dark{--sa:var(--taste-d-soft);--fa:var(--taste-d-faint);--la:var(--taste-d-line);--fi:var(--taste-d-fill);--ho:var(--taste-d-hover);--se:var(--taste-d-selected)}
     .t{--soft-c:color-mix(in srgb,var(--i) calc(var(--sa)*100%),transparent);--faint-c:color-mix(in srgb,var(--i) calc(var(--fa)*100%),transparent);--line-c:color-mix(in srgb,var(--i) calc(var(--la)*100%),transparent);--fill-c:color-mix(in srgb,var(--i) calc(var(--fi)*100%),transparent);--hover-c:color-mix(in srgb,var(--i) calc(var(--ho)*100%),transparent);--sel-c:color-mix(in srgb,var(--i) calc(var(--se)*100%),transparent)}
@@ -351,6 +390,14 @@ Note:     source-*.png are the reference: not committed (.gitignore), remove the
     .t.mist.dark{--g:var(--mist-d-ground);--r:var(--mist-d-raised);--s:var(--mist-d-side);--i:var(--mist-d-ink);--k:var(--mist-d-ink);--ok:var(--mist-d-ground)}
     .t.olive{--g:var(--olive-ground);--r:var(--olive-raised);--s:var(--olive-side);--i:var(--olive-ink);--k:var(--olive-key);--ok:var(--olive-raised)}
     .t.olive.dark{--g:var(--olive-d-ground);--r:var(--olive-d-raised);--s:var(--olive-d-side);--i:var(--olive-d-ink);--k:var(--olive-d-ink);--ok:var(--olive-d-ground)}
+    .t.slate{--g:var(--slate-ground);--r:var(--slate-raised);--s:var(--slate-side);--i:var(--slate-ink);--k:var(--slate-key);--ok:var(--slate-raised)}
+    .t.slate.dark{--g:var(--slate-d-ground);--r:var(--slate-d-raised);--s:var(--slate-d-side);--i:var(--slate-d-ink);--k:var(--slate-d-ink);--ok:var(--slate-d-ground)}
+    .t.graphite{--g:var(--graphite-ground);--r:var(--graphite-raised);--s:var(--graphite-side);--i:var(--graphite-ink);--k:var(--graphite-key);--ok:var(--graphite-raised)}
+    .t.graphite.dark{--g:var(--graphite-d-ground);--r:var(--graphite-d-raised);--s:var(--graphite-d-side);--i:var(--graphite-d-ink);--k:var(--graphite-d-ink);--ok:var(--graphite-d-ground)}
+    .t.felt{--g:var(--felt-ground);--r:var(--felt-raised);--s:var(--felt-side);--i:var(--felt-ink);--k:var(--felt-key);--ok:var(--felt-raised)}
+    .t.felt.dark{--g:var(--felt-d-ground);--r:var(--felt-d-raised);--s:var(--felt-d-side);--i:var(--felt-d-ink);--k:var(--felt-d-ink);--ok:var(--felt-d-ground)}
+    .t.night{--g:var(--night-ground);--r:var(--night-raised);--s:var(--night-side);--i:var(--night-ink);--k:var(--night-key);--ok:var(--night-raised)}
+    .t.night.dark{--g:var(--night-d-ground);--r:var(--night-d-raised);--s:var(--night-d-side);--i:var(--night-d-ink);--k:var(--night-d-ink);--ok:var(--night-d-ground)}
     .t{--sa:var(--taste-soft);--fa:var(--taste-faint);--la:var(--taste-line);--fi:var(--taste-fill);--ho:var(--taste-hover);--se:var(--taste-selected)}
     .t.dark{--sa:var(--taste-d-soft);--fa:var(--taste-d-faint);--la:var(--taste-d-line);--fi:var(--taste-d-fill);--ho:var(--taste-d-hover);--se:var(--taste-d-selected)}
     .t{--soft-c:color-mix(in srgb,var(--i) calc(var(--sa)*100%),transparent);--faint-c:color-mix(in srgb,var(--i) calc(var(--fa)*100%),transparent);--line-c:color-mix(in srgb,var(--i) calc(var(--la)*100%),transparent);--fill-c:color-mix(in srgb,var(--i) calc(var(--fi)*100%),transparent);--hover-c:color-mix(in srgb,var(--i) calc(var(--ho)*100%),transparent);--sel-c:color-mix(in srgb,var(--i) calc(var(--se)*100%),transparent)}
@@ -395,6 +442,305 @@ Note:     source-*.png are the reference: not committed (.gitignore), remove the
     }
     btn.addEventListener('click', onClick)
     return () => btn.removeEventListener('click', onClick)
+  })
+</script>
+<script>
+  // Texture overlays drawn in code, no image files: one value per device pixel.
+  window.grounds = {
+    tile(kind, a, size = 128) {
+      const c = document.createElement('canvas'); c.width = c.height = size
+      const ctx = c.getContext('2d'), img = ctx.createImageData(size, size), d = img.data
+      let seed = kind === 'pile' ? 7 : 3; const r = () => ((seed = (seed * 16807) % 2147483647) / 2147483647)
+      const v = new Float32Array(size * size)
+      if (kind === 'pile') { // short vertical runs, 2–4 px tall, 1 px wide
+        for (let x = 0; x < size; x++) { let y = 0; while (y < size) { const run = 2 + Math.floor(r() * 3), n = r() * 2 - 1; for (let k = 0; k < run && y < size; k++, y++) v[y * size + x] = n } }
+      } else for (let i = 0; i < v.length; i++) v[i] = r() * 2 - 1
+      for (let i = 0; i < v.length; i++) { const n = v[i], w = n > 0 ? 255 : 0; d[i * 4] = d[i * 4 + 1] = d[i * 4 + 2] = w; d[i * 4 + 3] = Math.round(Math.abs(n) * a * 255) }
+      ctx.putImageData(img, 0, 0)
+      return { url: `url(${c.toDataURL()})`, size: `${size / (devicePixelRatio || 1)}px` }
+    },
+    alpha(kind, dark) { const s = getComputedStyle(document.documentElement); return parseFloat(s.getPropertyValue(`--${kind}${dark ? '-d' : ''}-a`)) },
+  }
+</script>
+
+<template id="source-2" data-name="Source · nine more reference photographs" data-w="720">
+  <style>
+    :host { display: block; background: #f4f4f2; color: #1d1d1f; font: 12px/16px var(--taste-sans); }
+    .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px 12px; padding: 24px; }
+    figure { margin: 0; }
+    img { display: block; width: 100%; height: 120px; object-fit: cover; border-radius: 4px; }
+    figcaption { margin-top: 8px; color: rgb(0 0 0 / .55); }
+    b { font-weight: 500; color: #1d1d1f; }
+  </style>
+  <div class="grid">
+    <figure><img src="source-ant-paper.png" alt="An ant pressed through pale cool-grey paper"><figcaption><b>26 · Slate</b> · 1222×1462 · paper over an ant</figcaption></figure>
+    <figure><img src="source-slate.png" alt="Dark slate blue-grey behind white type"><figcaption><b>31 · Slate</b> · 494×628 · slate behind type</figcaption></figure>
+    <figure><img src="source-felt.png" alt="Dark slate green-grey felt"><figcaption><b>33 · Felt</b> · 400×622 · felt</figcaption></figure>
+    <figure><img src="source-embossed-paper.png" alt="Light grey paper with embossed line marks"><figcaption><b>34 · Graphite</b> · 1516×1462 · embossed paper</figcaption></figure>
+    <figure><img src="source-grey-noise.png" alt="Dark mid-grey with fine noise"><figcaption><b>27 · Graphite</b> · 986×486 · grey noise</figcaption></figure>
+    <figure><img src="source-weave.png" alt="Dark grey fine-weave fabric"><figcaption><b>30 · Graphite</b> · 344×144 · fine weave</figcaption></figure>
+    <figure><img src="source-velvet.png" alt="Near-black velvet with a grey bloom on the left"><figcaption><b>28 · Graphite</b> · 868×1192 · velvet</figcaption></figure>
+    <figure><img src="source-specks.png" alt="Black with fine specks"><figcaption><b>29 · Night</b> · 270×282 · black with specks</figcaption></figure>
+    <figure><img src="source-black-noise.png" alt="Near-black with fine noise"><figcaption><b>32 · Night</b> · 376×260 · black noise</figcaption></figure>
+  </div>
+</template>
+
+<template id="palette-2" data-name="Palette · four dark-first grounds from nine photographs" data-w="720">
+  <style>
+    :host { display: block; background: #f4f4f2; color: #1d1d1f; font: 12px/16px var(--taste-sans); }
+    .wrap { padding: 24px; display: grid; gap: 22px; }
+    .src { display: flex; height: 44px; border-radius: 6px; overflow: hidden; }
+    .src div { display: flex; align-items: flex-end; padding: 5px 6px; font-size: 10.5px; }
+    .theme { display: grid; grid-template-columns: 78px 1fr; gap: 6px 14px; align-items: center; }
+    .name { font: 300 20px/24px var(--taste-display); }
+    .strip { display: flex; height: 40px; border-radius: 6px; overflow: hidden; outline: 1px solid rgb(0 0 0 / .06); }
+    .keys { grid-column: 2; display: grid; grid-template-columns: repeat(5, 1fr); gap: 4px 10px; color: rgb(0 0 0 / .55); font-variant-numeric: tabular-nums; }
+    .keys b { display: block; font-weight: 500; color: #1d1d1f; }
+    .note { color: rgb(0 0 0 / .55); }
+  </style>
+  <div class="wrap">
+    <div>
+      <div class="src">
+        <div style="flex:34;background:#aaaeb2;color:rgb(0 0 0 / .6)">26</div><div style="flex:97;background:#3b3e41;color:rgb(255 255 255 / .75)">31 #3b3e41</div><div style="flex:100;background:#3c4041;color:rgb(255 255 255 / .75)">33 #3c4041</div>
+        <div style="flex:89;background:#e8e8e8;color:rgb(0 0 0 / .6)">34 #e8e8e8</div><div style="flex:100;background:#525252;color:rgb(255 255 255 / .75)">27 #525252</div><div style="flex:100;background:#444444;color:rgb(255 255 255 / .75)">30 #444444</div>
+        <div style="flex:84;background:#2f2e2f;color:rgb(255 255 255 / .75)">28 #2f2e2f</div><div style="flex:98;background:#161419;color:rgb(255 255 255 / .75)">29 #161419</div><div style="flex:93;background:#0e0e0e;color:rgb(255 255 255 / .75)">32 #0e0e0e</div>
+      </div>
+      <div class="note" style="margin-top:6px">Median of each flat area; band width = its share of the photo. 26 is #aaaeb2.</div>
+    </div>
+    <div class="theme">
+      <div class="name">Slate</div>
+      <div class="strip"><div style="flex:40;background:#2b2d30"></div><div style="flex:12;background:#222528"></div><div style="flex:8;background:#373a3d"></div><div style="flex:4;background:#e7eaec"></div><div style="flex:0 0 6px;background:#f4f4f2"></div><div style="flex:62;background:#dadee2"></div><div style="flex:18;background:#d0d4d9"></div><div style="flex:12;background:#e9ebed"></div><div style="flex:5;background:#1b1e22"></div><div style="flex:3;background:#202327"></div></div>
+      <div class="keys"><div><b>#2b2d30</b>dark ground</div><div><b>#373a3d</b>dark raised</div><div><b>#222528</b>dark side</div><div><b>#e7eaec</b>dark ink · key</div><div><b>248° · C 0.0066</b>hue, chroma</div>
+        <div><b>#dadee2</b>ground</div><div><b>#e9ebed</b>raised · onKey</div><div><b>#d0d4d9</b>side</div><div><b>#1b1e22</b>ink</div><div><b>#202327</b>key</div>
+        <div style="grid-column:1/-1">26 paper (light) + 31 slate (dark); 33 measures the same — dark ink 11.43 / soft 5.14 / faint 3.3 on ground; on raised 9.47 / 4.56 / 3.04 — light 12.37 / 4.75 / 3.1; on side 11.23 / 4.51 / 3.02</div></div>
+    </div>
+    <div class="theme">
+      <div class="name">Graphite</div>
+      <div class="strip"><div style="flex:40;background:#2d2d2d"></div><div style="flex:12;background:#242424"></div><div style="flex:8;background:#393939"></div><div style="flex:4;background:#e9e9e9"></div><div style="flex:0 0 6px;background:#f4f4f2"></div><div style="flex:62;background:#e8e8e8"></div><div style="flex:18;background:#dedede"></div><div style="flex:12;background:#f5f5f5"></div><div style="flex:5;background:#1e1e1e"></div><div style="flex:3;background:#232323"></div></div>
+      <div class="keys"><div><b>#2d2d2d</b>dark ground</div><div><b>#393939</b>dark raised</div><div><b>#242424</b>dark side</div><div><b>#e9e9e9</b>dark ink · key</div><div><b>0° · C 0.0</b>hue, chroma</div>
+        <div><b>#e8e8e8</b>ground</div><div><b>#f5f5f5</b>raised · onKey</div><div><b>#dedede</b>side</div><div><b>#1e1e1e</b>ink</div><div><b>#232323</b>key</div>
+        <div style="grid-column:1/-1">34 paper (light) + 27, 30, 28 (dark, lands on 28) — dark ink 11.34 / soft 5.14 / faint 3.3 on ground; on raised 9.51 / 4.58 / 3.05 — light 13.61 / 4.9 / 3.18; on side 12.39 / 4.75 / 3.1</div></div>
+    </div>
+    <div class="theme">
+      <div class="name">Felt</div>
+      <div class="strip"><div style="flex:40;background:#2b2e2c"></div><div style="flex:12;background:#222624"></div><div style="flex:8;background:#373b39"></div><div style="flex:4;background:#e7eae8"></div><div style="flex:0 0 6px;background:#f4f4f2"></div><div style="flex:62;background:#e3e8e5"></div><div style="flex:18;background:#d8dedb"></div><div style="flex:12;background:#f1f4f2"></div><div style="flex:5;background:#1b1f1d"></div><div style="flex:3;background:#202422"></div></div>
+      <div class="keys"><div><b>#2b2e2c</b>dark ground</div><div><b>#373b39</b>dark raised</div><div><b>#222624</b>dark side</div><div><b>#e7eae8</b>dark ink · key</div><div><b>160° · C 0.0065</b>hue, chroma</div>
+        <div><b>#e3e8e5</b>ground</div><div><b>#f1f4f2</b>raised · onKey</div><div><b>#d8dedb</b>side</div><div><b>#1b1f1d</b>ink</div><div><b>#202422</b>key</div>
+        <div style="grid-column:1/-1">33 felt, hue 160° by eye — dark ink 11.33 / soft 5.14 / faint 3.3 on ground; on raised 9.38 / 4.52 / 3.01 — light 13.44 / 4.92 / 3.19; on side 12.21 / 4.69 / 3.07</div></div>
+    </div>
+    <div class="theme">
+      <div class="name">Night</div>
+      <div class="strip"><div style="flex:40;background:#161419"></div><div style="flex:12;background:#0e0c11"></div><div style="flex:8;background:#222025"></div><div style="flex:4;background:#eae8ed"></div><div style="flex:0 0 6px;background:#f4f4f2"></div><div style="flex:62;background:#e7e5ec"></div><div style="flex:18;background:#dedbe3"></div><div style="flex:12;background:#f4f2f7"></div><div style="flex:5;background:#1f1d23"></div><div style="flex:3;background:#242227"></div></div>
+      <div class="keys"><div><b>#161419</b>dark ground</div><div><b>#222025</b>dark raised</div><div><b>#0e0c11</b>dark side</div><div><b>#eae8ed</b>dark ink · key</div><div><b>303.6° · C 0.0104</b>hue, chroma</div>
+        <div><b>#e7e5ec</b>ground</div><div><b>#f4f2f7</b>raised · onKey</div><div><b>#dedbe3</b>side</div><div><b>#1f1d23</b>ink</div><div><b>#242227</b>key</div>
+        <div style="grid-column:1/-1">29 specks + 32 black (side ≈ 32) — dark ink 15.04 / soft 6.01 / faint 3.58 on ground; on raised 13.27 / 5.65 / 3.49 — light 13.36 / 4.89 / 3.17; on side 12.2 / 4.68 / 3.09</div></div>
+    </div>
+  </div>
+</template>
+
+<template id="signature-2" data-name="Surface · four photographs settling into their dark grounds" data-w="720">
+  <style>
+    .t.sage{--g:var(--sage-ground);--r:var(--sage-raised);--s:var(--sage-side);--i:var(--sage-ink);--k:var(--sage-key);--ok:var(--sage-raised)}
+    .t.sage.dark{--g:var(--sage-d-ground);--r:var(--sage-d-raised);--s:var(--sage-d-side);--i:var(--sage-d-ink);--k:var(--sage-d-ink);--ok:var(--sage-d-ground)}
+    .t.paper{--g:var(--paper-ground);--r:var(--paper-raised);--s:var(--paper-side);--i:var(--paper-ink);--k:var(--paper-key);--ok:var(--paper-raised)}
+    .t.paper.dark{--g:var(--paper-d-ground);--r:var(--paper-d-raised);--s:var(--paper-d-side);--i:var(--paper-d-ink);--k:var(--paper-d-ink);--ok:var(--paper-d-ground)}
+    .t.mist{--g:var(--mist-ground);--r:var(--mist-raised);--s:var(--mist-side);--i:var(--mist-ink);--k:var(--mist-key);--ok:var(--mist-raised)}
+    .t.mist.dark{--g:var(--mist-d-ground);--r:var(--mist-d-raised);--s:var(--mist-d-side);--i:var(--mist-d-ink);--k:var(--mist-d-ink);--ok:var(--mist-d-ground)}
+    .t.olive{--g:var(--olive-ground);--r:var(--olive-raised);--s:var(--olive-side);--i:var(--olive-ink);--k:var(--olive-key);--ok:var(--olive-raised)}
+    .t.olive.dark{--g:var(--olive-d-ground);--r:var(--olive-d-raised);--s:var(--olive-d-side);--i:var(--olive-d-ink);--k:var(--olive-d-ink);--ok:var(--olive-d-ground)}
+    .t.slate{--g:var(--slate-ground);--r:var(--slate-raised);--s:var(--slate-side);--i:var(--slate-ink);--k:var(--slate-key);--ok:var(--slate-raised)}
+    .t.slate.dark{--g:var(--slate-d-ground);--r:var(--slate-d-raised);--s:var(--slate-d-side);--i:var(--slate-d-ink);--k:var(--slate-d-ink);--ok:var(--slate-d-ground)}
+    .t.graphite{--g:var(--graphite-ground);--r:var(--graphite-raised);--s:var(--graphite-side);--i:var(--graphite-ink);--k:var(--graphite-key);--ok:var(--graphite-raised)}
+    .t.graphite.dark{--g:var(--graphite-d-ground);--r:var(--graphite-d-raised);--s:var(--graphite-d-side);--i:var(--graphite-d-ink);--k:var(--graphite-d-ink);--ok:var(--graphite-d-ground)}
+    .t.felt{--g:var(--felt-ground);--r:var(--felt-raised);--s:var(--felt-side);--i:var(--felt-ink);--k:var(--felt-key);--ok:var(--felt-raised)}
+    .t.felt.dark{--g:var(--felt-d-ground);--r:var(--felt-d-raised);--s:var(--felt-d-side);--i:var(--felt-d-ink);--k:var(--felt-d-ink);--ok:var(--felt-d-ground)}
+    .t.night{--g:var(--night-ground);--r:var(--night-raised);--s:var(--night-side);--i:var(--night-ink);--k:var(--night-key);--ok:var(--night-raised)}
+    .t.night.dark{--g:var(--night-d-ground);--r:var(--night-d-raised);--s:var(--night-d-side);--i:var(--night-d-ink);--k:var(--night-d-ink);--ok:var(--night-d-ground)}
+    .t{--sa:var(--taste-soft);--fa:var(--taste-faint);--la:var(--taste-line);--fi:var(--taste-fill);--ho:var(--taste-hover);--se:var(--taste-selected)}
+    .t.dark{--sa:var(--taste-d-soft);--fa:var(--taste-d-faint);--la:var(--taste-d-line);--fi:var(--taste-d-fill);--ho:var(--taste-d-hover);--se:var(--taste-d-selected)}
+    .t{--soft-c:color-mix(in srgb,var(--i) calc(var(--sa)*100%),transparent);--faint-c:color-mix(in srgb,var(--i) calc(var(--fa)*100%),transparent);--line-c:color-mix(in srgb,var(--i) calc(var(--la)*100%),transparent);--fill-c:color-mix(in srgb,var(--i) calc(var(--fi)*100%),transparent);--hover-c:color-mix(in srgb,var(--i) calc(var(--ho)*100%),transparent);--sel-c:color-mix(in srgb,var(--i) calc(var(--se)*100%),transparent)}
+    :host { display: block; background: #1b1b1b; font-family: var(--taste-sans); }
+    .row { display: grid; grid-template-columns: repeat(4, 1fr); }
+    .panel { position: relative; display: flex; flex-direction: column; }
+    canvas { display: block; width: 100%; height: 250px; }
+    .lift { height: 90px; }
+    .ground { position: relative; height: 150px; padding: 0 16px 20px; display: flex; flex-direction: column; justify-content: flex-end; background: var(--g); color: var(--i); }
+    .ground::before { content: ""; position: absolute; inset: 0; background-image: var(--grain); background-size: var(--grain-size); pointer-events: none; }
+    .ground h3 { position: relative; margin: 0; font: 300 30px/36px var(--taste-display); letter-spacing: -0.01em; }
+    .ground p { position: relative; margin: 4px 0 0; font: 400 12.5px/17px var(--taste-sans); color: var(--soft-c); }
+    .slate .lift { background: linear-gradient(#3b3e41, var(--slate-d-ground)); }
+    .felt .lift { background: linear-gradient(#3c4041, var(--felt-d-ground)); }
+    .graphite .lift { background: linear-gradient(#2f2e2f, var(--graphite-d-ground)); }
+    .night .lift { background: linear-gradient(#161419, var(--night-d-ground)); }
+  </style>
+  <div class="row">
+    <div class="panel t slate dark"><canvas data-kind="slate" role="img" aria-label="A smooth dark slate surface"></canvas><div class="lift"></div><div class="ground"><h3>Slate</h3><p>wet stone after the type is gone</p></div></div>
+    <div class="panel t felt dark"><canvas data-kind="felt" role="img" aria-label="Dark green-grey felt with a fine speckle"></canvas><div class="lift"></div><div class="ground"><h3>Felt</h3><p>the cloth under a soldering iron</p></div></div>
+    <div class="panel t graphite dark"><canvas data-kind="velvet" role="img" aria-label="Charcoal velvet with a grey bloom at the left"></canvas><div class="lift"></div><div class="ground"><h3>Graphite</h3><p>velvet, a lamp off to one side</p></div></div>
+    <div class="panel t night dark"><canvas data-kind="night" role="img" aria-label="Near-black with a few pale specks"></canvas><div class="lift"></div><div class="ground"><h3>Night</h3><p>black card, a little dust on it</p></div></div>
+  </div>
+</template>
+<script>
+  taste.setup('signature-2', (root) => {
+    const rand = (seed) => () => ((seed = (seed * 16807) % 2147483647) / 2147483647)
+    const noise = (ctx, r, amp, runY = 1, runX = 1) => { // luminance noise in runs (pile, felt)
+      const W = ctx.canvas.width, H = ctx.canvas.height, img = ctx.getImageData(0, 0, W, H), d = img.data
+      for (let y = 0; y < H; y += runY) for (let x = 0; x < W; x += runX) { const n = (r() - .5) * 2 * amp
+        for (let j = 0; j < runY && y + j < H; j++) for (let i = 0; i < runX && x + i < W; i++) { const p = ((y + j) * W + x + i) * 4; d[p] += n; d[p + 1] += n; d[p + 2] += n } }
+      ctx.putImageData(img, 0, 0)
+    }
+    const draw = {
+      slate(ctx, w, h, r) { ctx.fillStyle = '#3b3e41'; ctx.fillRect(0, 0, w, h); noise(ctx, r, 2.2, 3, 3) },
+      felt(ctx, w, h, r) { ctx.fillStyle = '#3c4041'; ctx.fillRect(0, 0, w, h); noise(ctx, r, 5, 2, 2); noise(ctx, r, 4) },
+      velvet(ctx, w, h, r) {
+        ctx.fillStyle = '#2f2e2f'; ctx.fillRect(0, 0, w, h)
+        const g = ctx.createLinearGradient(0, 0, w * .45, 0); g.addColorStop(0, 'rgba(120,120,122,.35)'); g.addColorStop(.25, 'rgba(90,90,92,.22)'); g.addColorStop(1, 'rgba(60,60,60,0)')
+        ctx.fillStyle = g; ctx.fillRect(0, 0, w, h)
+        const e = ctx.createLinearGradient(0, 0, 18, 0); e.addColorStop(0, 'rgba(10,10,10,.7)'); e.addColorStop(1, 'rgba(10,10,10,0)'); ctx.fillStyle = e; ctx.fillRect(0, 0, 18, h)
+        noise(ctx, r, 9, 4, 1)
+      },
+      night(ctx, w, h, r) {
+        ctx.fillStyle = '#161419'; ctx.fillRect(0, 0, w, h); noise(ctx, r, 4, 1, 2)
+        for (let k = 0; k < 40; k++) { ctx.globalAlpha = .25 + r() * .5; ctx.fillStyle = r() < .6 ? '#777d77' : '#444948'; ctx.fillRect(r() * w, r() * h, 1 + r() * 1.5, 1) }
+        ctx.globalAlpha = 1
+      },
+    }
+    const panels = [...root.querySelectorAll('.panel')]
+    panels.forEach((p) => { const t = grounds.tile(p.classList.contains('graphite') ? 'pile' : 'grain', grounds.alpha(p.classList.contains('graphite') ? 'pile' : 'grain', true)); p.style.setProperty('--grain', t.url); p.style.setProperty('--grain-size', t.size) })
+    const canvases = [...root.querySelectorAll('canvas')]
+    const paint = () => canvases.forEach((c, i) => {
+      const dpr = devicePixelRatio || 1, w = c.clientWidth, h = c.clientHeight
+      c.width = Math.round(w * dpr); c.height = Math.round(h * dpr)
+      const ctx = c.getContext('2d', { willReadFrequently: true }); ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+      draw[c.dataset.kind](ctx, w, h, rand(4321 + i * 91))
+    })
+    const ro = new ResizeObserver(paint); canvases.forEach((c) => ro.observe(c))
+    return () => ro.disconnect()
+  })
+</script>
+
+<template id="texture" data-name="Texture · grain and pile, off and on, light and dark" data-w="640">
+  <style>
+    .t.sage{--g:var(--sage-ground);--r:var(--sage-raised);--s:var(--sage-side);--i:var(--sage-ink);--k:var(--sage-key);--ok:var(--sage-raised)}
+    .t.sage.dark{--g:var(--sage-d-ground);--r:var(--sage-d-raised);--s:var(--sage-d-side);--i:var(--sage-d-ink);--k:var(--sage-d-ink);--ok:var(--sage-d-ground)}
+    .t.paper{--g:var(--paper-ground);--r:var(--paper-raised);--s:var(--paper-side);--i:var(--paper-ink);--k:var(--paper-key);--ok:var(--paper-raised)}
+    .t.paper.dark{--g:var(--paper-d-ground);--r:var(--paper-d-raised);--s:var(--paper-d-side);--i:var(--paper-d-ink);--k:var(--paper-d-ink);--ok:var(--paper-d-ground)}
+    .t.mist{--g:var(--mist-ground);--r:var(--mist-raised);--s:var(--mist-side);--i:var(--mist-ink);--k:var(--mist-key);--ok:var(--mist-raised)}
+    .t.mist.dark{--g:var(--mist-d-ground);--r:var(--mist-d-raised);--s:var(--mist-d-side);--i:var(--mist-d-ink);--k:var(--mist-d-ink);--ok:var(--mist-d-ground)}
+    .t.olive{--g:var(--olive-ground);--r:var(--olive-raised);--s:var(--olive-side);--i:var(--olive-ink);--k:var(--olive-key);--ok:var(--olive-raised)}
+    .t.olive.dark{--g:var(--olive-d-ground);--r:var(--olive-d-raised);--s:var(--olive-d-side);--i:var(--olive-d-ink);--k:var(--olive-d-ink);--ok:var(--olive-d-ground)}
+    .t.slate{--g:var(--slate-ground);--r:var(--slate-raised);--s:var(--slate-side);--i:var(--slate-ink);--k:var(--slate-key);--ok:var(--slate-raised)}
+    .t.slate.dark{--g:var(--slate-d-ground);--r:var(--slate-d-raised);--s:var(--slate-d-side);--i:var(--slate-d-ink);--k:var(--slate-d-ink);--ok:var(--slate-d-ground)}
+    .t.graphite{--g:var(--graphite-ground);--r:var(--graphite-raised);--s:var(--graphite-side);--i:var(--graphite-ink);--k:var(--graphite-key);--ok:var(--graphite-raised)}
+    .t.graphite.dark{--g:var(--graphite-d-ground);--r:var(--graphite-d-raised);--s:var(--graphite-d-side);--i:var(--graphite-d-ink);--k:var(--graphite-d-ink);--ok:var(--graphite-d-ground)}
+    .t.felt{--g:var(--felt-ground);--r:var(--felt-raised);--s:var(--felt-side);--i:var(--felt-ink);--k:var(--felt-key);--ok:var(--felt-raised)}
+    .t.felt.dark{--g:var(--felt-d-ground);--r:var(--felt-d-raised);--s:var(--felt-d-side);--i:var(--felt-d-ink);--k:var(--felt-d-ink);--ok:var(--felt-d-ground)}
+    .t.night{--g:var(--night-ground);--r:var(--night-raised);--s:var(--night-side);--i:var(--night-ink);--k:var(--night-key);--ok:var(--night-raised)}
+    .t.night.dark{--g:var(--night-d-ground);--r:var(--night-d-raised);--s:var(--night-d-side);--i:var(--night-d-ink);--k:var(--night-d-ink);--ok:var(--night-d-ground)}
+    .t{--sa:var(--taste-soft);--fa:var(--taste-faint);--la:var(--taste-line);--fi:var(--taste-fill);--ho:var(--taste-hover);--se:var(--taste-selected)}
+    .t.dark{--sa:var(--taste-d-soft);--fa:var(--taste-d-faint);--la:var(--taste-d-line);--fi:var(--taste-d-fill);--ho:var(--taste-d-hover);--se:var(--taste-d-selected)}
+    .t{--soft-c:color-mix(in srgb,var(--i) calc(var(--sa)*100%),transparent);--faint-c:color-mix(in srgb,var(--i) calc(var(--fa)*100%),transparent);--line-c:color-mix(in srgb,var(--i) calc(var(--la)*100%),transparent);--fill-c:color-mix(in srgb,var(--i) calc(var(--fi)*100%),transparent);--hover-c:color-mix(in srgb,var(--i) calc(var(--ho)*100%),transparent);--sel-c:color-mix(in srgb,var(--i) calc(var(--se)*100%),transparent)}
+    :host { display: block; background: #f4f4f2; font-family: var(--taste-sans); }
+    .grid { display: grid; grid-template-columns: repeat(3, 1fr); }
+    .tile { position: relative; height: 128px; background: var(--g); color: var(--i); padding: 14px 16px; box-sizing: border-box; }
+    .tile::before { content: ""; position: absolute; inset: 0; background-image: var(--tex, none); background-size: var(--tex-size); pointer-events: none; }
+    .tile span { position: relative; font: 500 12px/16px var(--taste-sans); color: var(--faint-c); }
+    .tile .pill { position: absolute; left: 16px; right: 16px; bottom: 14px; height: 30px; border-radius: 999px; background: var(--r); outline: 1px solid var(--line-c); }
+    .tile .pill::before { content: ""; position: absolute; inset: 0; border-radius: inherit; background-image: var(--tex, none); background-size: var(--tex-size); }
+    .zoom { display: grid; grid-template-columns: repeat(4, 1fr); }
+    .zoom div { position: relative; height: 96px; background: var(--g); }
+    .zoom div::before { content: ""; position: absolute; inset: 0; background-image: var(--tex); background-size: calc(var(--tex-size) * 6); image-rendering: pixelated; }
+    .zoom span { position: absolute; left: 12px; bottom: 10px; font: 500 12px/16px var(--taste-sans); color: var(--faint-c); z-index: 1; }
+  </style>
+  <div class="grid">
+    <div class="tile t graphite"><span>plain</span><div class="pill"></div></div>
+    <div class="tile t graphite" data-tex="grain"><span>grain</span><div class="pill"></div></div>
+    <div class="tile t graphite" data-tex="pile"><span>pile</span><div class="pill"></div></div>
+    <div class="tile t graphite dark"><span>plain</span><div class="pill"></div></div>
+    <div class="tile t graphite dark" data-tex="grain"><span>grain</span><div class="pill"></div></div>
+    <div class="tile t graphite dark" data-tex="pile"><span>pile</span><div class="pill"></div></div>
+  </div>
+  <div class="zoom">
+    <div class="t graphite" data-tex="grain"><span>grain, 6×</span></div>
+    <div class="t graphite" data-tex="pile"><span>pile, 6×</span></div>
+    <div class="t graphite dark" data-tex="grain"><span>grain, 6×</span></div>
+    <div class="t graphite dark" data-tex="pile"><span>pile, 6×</span></div>
+  </div>
+</template>
+<script>
+  taste.setup('texture', (root) => {
+    root.querySelectorAll('[data-tex]').forEach((el) => {
+      const kind = el.dataset.tex, t = grounds.tile(kind, grounds.alpha(kind, el.classList.contains('dark')))
+      el.style.setProperty('--tex', t.url); el.style.setProperty('--tex-size', t.size)
+    })
+  })
+</script>
+
+<template id="application-2" data-name="Application · the chat window in the dark-first grounds, with grain" data-w="640">
+  <style>
+    .t.sage{--g:var(--sage-ground);--r:var(--sage-raised);--s:var(--sage-side);--i:var(--sage-ink);--k:var(--sage-key);--ok:var(--sage-raised)}
+    .t.sage.dark{--g:var(--sage-d-ground);--r:var(--sage-d-raised);--s:var(--sage-d-side);--i:var(--sage-d-ink);--k:var(--sage-d-ink);--ok:var(--sage-d-ground)}
+    .t.paper{--g:var(--paper-ground);--r:var(--paper-raised);--s:var(--paper-side);--i:var(--paper-ink);--k:var(--paper-key);--ok:var(--paper-raised)}
+    .t.paper.dark{--g:var(--paper-d-ground);--r:var(--paper-d-raised);--s:var(--paper-d-side);--i:var(--paper-d-ink);--k:var(--paper-d-ink);--ok:var(--paper-d-ground)}
+    .t.mist{--g:var(--mist-ground);--r:var(--mist-raised);--s:var(--mist-side);--i:var(--mist-ink);--k:var(--mist-key);--ok:var(--mist-raised)}
+    .t.mist.dark{--g:var(--mist-d-ground);--r:var(--mist-d-raised);--s:var(--mist-d-side);--i:var(--mist-d-ink);--k:var(--mist-d-ink);--ok:var(--mist-d-ground)}
+    .t.olive{--g:var(--olive-ground);--r:var(--olive-raised);--s:var(--olive-side);--i:var(--olive-ink);--k:var(--olive-key);--ok:var(--olive-raised)}
+    .t.olive.dark{--g:var(--olive-d-ground);--r:var(--olive-d-raised);--s:var(--olive-d-side);--i:var(--olive-d-ink);--k:var(--olive-d-ink);--ok:var(--olive-d-ground)}
+    .t.slate{--g:var(--slate-ground);--r:var(--slate-raised);--s:var(--slate-side);--i:var(--slate-ink);--k:var(--slate-key);--ok:var(--slate-raised)}
+    .t.slate.dark{--g:var(--slate-d-ground);--r:var(--slate-d-raised);--s:var(--slate-d-side);--i:var(--slate-d-ink);--k:var(--slate-d-ink);--ok:var(--slate-d-ground)}
+    .t.graphite{--g:var(--graphite-ground);--r:var(--graphite-raised);--s:var(--graphite-side);--i:var(--graphite-ink);--k:var(--graphite-key);--ok:var(--graphite-raised)}
+    .t.graphite.dark{--g:var(--graphite-d-ground);--r:var(--graphite-d-raised);--s:var(--graphite-d-side);--i:var(--graphite-d-ink);--k:var(--graphite-d-ink);--ok:var(--graphite-d-ground)}
+    .t.felt{--g:var(--felt-ground);--r:var(--felt-raised);--s:var(--felt-side);--i:var(--felt-ink);--k:var(--felt-key);--ok:var(--felt-raised)}
+    .t.felt.dark{--g:var(--felt-d-ground);--r:var(--felt-d-raised);--s:var(--felt-d-side);--i:var(--felt-d-ink);--k:var(--felt-d-ink);--ok:var(--felt-d-ground)}
+    .t.night{--g:var(--night-ground);--r:var(--night-raised);--s:var(--night-side);--i:var(--night-ink);--k:var(--night-key);--ok:var(--night-raised)}
+    .t.night.dark{--g:var(--night-d-ground);--r:var(--night-d-raised);--s:var(--night-d-side);--i:var(--night-d-ink);--k:var(--night-d-ink);--ok:var(--night-d-ground)}
+    .t{--sa:var(--taste-soft);--fa:var(--taste-faint);--la:var(--taste-line);--fi:var(--taste-fill);--ho:var(--taste-hover);--se:var(--taste-selected)}
+    .t.dark{--sa:var(--taste-d-soft);--fa:var(--taste-d-faint);--la:var(--taste-d-line);--fi:var(--taste-d-fill);--ho:var(--taste-d-hover);--se:var(--taste-d-selected)}
+    .t{--soft-c:color-mix(in srgb,var(--i) calc(var(--sa)*100%),transparent);--faint-c:color-mix(in srgb,var(--i) calc(var(--fa)*100%),transparent);--line-c:color-mix(in srgb,var(--i) calc(var(--la)*100%),transparent);--fill-c:color-mix(in srgb,var(--i) calc(var(--fi)*100%),transparent);--hover-c:color-mix(in srgb,var(--i) calc(var(--ho)*100%),transparent);--sel-c:color-mix(in srgb,var(--i) calc(var(--se)*100%),transparent)}
+    :host { display: block; background: #f4f4f2; font-family: var(--taste-sans); }
+    .bar { display: flex; justify-content: flex-end; gap: 8px; padding: 14px 20px 0; }
+    .switch { font: 500 12px/1 var(--taste-sans); color: rgb(0 0 0 / .66); background: rgb(0 0 0 / .06); border: 0; border-radius: 999px; padding: 7px 12px; cursor: pointer; transition: background-color 250ms var(--taste-ease); }
+    .switch:hover { background: rgb(0 0 0 / .10); }
+    .switch:focus-visible { outline: 2px solid #1d1d1f; outline-offset: 2px; }
+    .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; padding: 14px 20px 22px; }
+    .win { position: relative; border-radius: 10px; overflow: hidden; background: var(--g); color: var(--i); outline: 1px solid var(--line-c); height: 214px; display: grid; grid-template-columns: 86px 1fr; }
+    .win::after { content: ""; position: absolute; inset: 0; background-image: var(--tex, none); background-size: var(--tex-size); pointer-events: none; }
+    .win.plain::after { display: none; }
+    .side { background: var(--s); padding: 8px 6px; display: flex; flex-direction: column; gap: 1px; }
+    .lights { display: flex; gap: 5px; padding: 2px 4px 10px; }
+    .lights i { width: 7px; height: 7px; border-radius: 50%; background: var(--line-c); outline: 1px solid var(--line-c); }
+    .rowi { font-size: 10.5px; line-height: 14px; padding: 4px 6px; border-radius: 5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .rowi.sel { background: var(--sel-c); }
+    .cap { font-size: 9.5px; line-height: 12px; font-weight: 500; color: var(--faint-c); padding: 8px 6px 2px; }
+    .main { display: flex; flex-direction: column; padding: 14px 14px 10px; min-width: 0; }
+    .me { align-self: flex-end; background: var(--fill-c); border-radius: 12px; padding: 6px 10px; font-size: 11px; line-height: 15px; max-width: 80%; }
+    .reply { margin-top: 12px; font-size: 11px; line-height: 16px; }
+    .meta { margin-top: 4px; font-size: 9.5px; line-height: 12px; color: var(--soft-c); }
+    .composer { margin-top: auto; display: flex; align-items: center; gap: 8px; background: var(--r); border-radius: 999px; padding: 5px 5px 5px 12px; outline: 1px solid var(--line-c); }
+    .composer span { flex: 1; font-size: 10.5px; color: var(--faint-c); }
+    .send { width: 20px; height: 20px; border-radius: 50%; background: var(--k); display: grid; place-items: center; }
+    .send svg { width: 10px; height: 10px; stroke: var(--ok); }
+    @media (prefers-reduced-motion: reduce) { .switch { transition: none; } }
+  </style>
+  <div class="bar"><button class="switch tex" type="button" aria-pressed="true">Texture on</button><button class="switch mode" type="button" aria-pressed="true">Show light</button></div>
+  <div class="grid">
+    <div class="win t slate dark" data-tex="grain" role="img" aria-label="Slate chat window"><div class="side"><div class="lights"><i></i><i></i><i></i></div><div class="rowi">New chat</div><div class="cap">today</div><div class="rowi sel">Slate build</div><div class="rowi">Boot log</div><div class="rowi">Missions</div></div><div class="main"><div class="me">Is the trial image on B?</div><div class="reply">Yes. It boots once; mark it good if it comes up.</div><div class="meta">2 files · 14 s</div><div class="composer"><span>Ask anything</span><div class="send"><svg viewBox="0 0 10 10" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 8.5V1.8M2 4.6 5 1.6l3 3"/></svg></div></div></div></div>
+    <div class="win t felt dark" data-tex="grain" role="img" aria-label="Felt chat window"><div class="side"><div class="lights"><i></i><i></i><i></i></div><div class="rowi">New chat</div><div class="cap">today</div><div class="rowi sel">Felt build</div><div class="rowi">Boot log</div><div class="rowi">Missions</div></div><div class="main"><div class="me">Solder the test pads?</div><div class="reply">Two pads on the Pure. The iron is warm.</div><div class="meta">2 files · 14 s</div><div class="composer"><span>Ask anything</span><div class="send"><svg viewBox="0 0 10 10" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 8.5V1.8M2 4.6 5 1.6l3 3"/></svg></div></div></div></div>
+    <div class="win t graphite dark" data-tex="pile" role="img" aria-label="Graphite chat window"><div class="side"><div class="lights"><i></i><i></i><i></i></div><div class="rowi">New chat</div><div class="cap">today</div><div class="rowi sel">Graphite build</div><div class="rowi">Boot log</div><div class="rowi">Missions</div></div><div class="main"><div class="me">What is on the phone?</div><div class="reply">The build from 9:40, with the new touch driver.</div><div class="meta">2 files · 14 s</div><div class="composer"><span>Ask anything</span><div class="send"><svg viewBox="0 0 10 10" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 8.5V1.8M2 4.6 5 1.6l3 3"/></svg></div></div></div></div>
+    <div class="win t night dark" data-tex="grain" role="img" aria-label="Night chat window"><div class="side"><div class="lights"><i></i><i></i><i></i></div><div class="rowi">New chat</div><div class="cap">today</div><div class="rowi sel">Night build</div><div class="rowi">Boot log</div><div class="rowi">Missions</div></div><div class="main"><div class="me">Anything left tonight?</div><div class="reply">One mission open. The log is quiet.</div><div class="meta">2 files · 14 s</div><div class="composer"><span>Ask anything</span><div class="send"><svg viewBox="0 0 10 10" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 8.5V1.8M2 4.6 5 1.6l3 3"/></svg></div></div></div></div>
+  </div>
+</template>
+<script>
+  taste.setup('application-2', (root) => {
+    const mode = root.querySelector('.mode'), tex = root.querySelector('.tex'), wins = [...root.querySelectorAll('.win')]
+    const apply = () => wins.forEach((w) => {
+      const dark = w.classList.contains('dark'), kind = w.dataset.tex, t = grounds.tile(kind, grounds.alpha(kind, dark))
+      w.style.setProperty('--tex', t.url); w.style.setProperty('--tex-size', t.size)
+    })
+    const onMode = () => { const dark = mode.getAttribute('aria-pressed') !== 'true'; mode.setAttribute('aria-pressed', String(dark)); mode.textContent = dark ? 'Show light' : 'Show dark'; wins.forEach((w) => w.classList.toggle('dark', dark)); apply() }
+    const onTex = () => { const on = tex.getAttribute('aria-pressed') !== 'true'; tex.setAttribute('aria-pressed', String(on)); tex.textContent = on ? 'Texture on' : 'Texture off'; wins.forEach((w) => w.classList.toggle('plain', !on)) }
+    mode.addEventListener('click', onMode); tex.addEventListener('click', onTex); apply()
+    return () => { mode.removeEventListener('click', onMode); tex.removeEventListener('click', onTex) }
   })
 </script>
 </body>
