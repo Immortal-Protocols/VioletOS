@@ -86,6 +86,13 @@ impl Layout {
                     apps.push(App { name: format!("{SUGGEST}{id}"), title: title.to_string() });
                 }
             }
+            // (9 Dec) My Violet stands after them, the last tile, unless its owner has moved it
+            if !self.order.iter().any(|n| n == "myviolet") {
+                if let Some(at) = apps.iter().position(|a| a.name == "myviolet") {
+                    let mine = apps.remove(at);
+                    apps.push(mine);
+                }
+            }
         }
         // (on the phone no tile offers an application that is not built: the Store has them)
         let options: Vec<_> = CATALOG
