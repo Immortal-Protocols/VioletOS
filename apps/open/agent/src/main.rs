@@ -1465,14 +1465,9 @@ fn main() {
             match msg {
                 Msg::Ui(e) if e.focus_gained() => {
                     violet::faceplate::refresh();
-                    a.dirty = true;
-                    a.focused = true;
-                    if a.home_session && !a.muted {
-                        a.home_session = false;
-                        a.pending_mic_wake = false;
-                        a.muted = true;
-                        a.send_json(json!({"t":"mic","listening":false,"end":true}));
-                    }
+                    // Home's compact voice surface and this full Agent screen share one
+                    // session. Focusing the Agent changes the view, not the user's intent.
+                    agent_focus_gained(&mut a);
                     host_phase(&mut a);
                     a.receive_handoff();
                     a.update_mic();
@@ -1864,8 +1859,26 @@ fn frame_wanted(moving: bool, since: Duration) -> bool {
     moving || since >= NEWS_EVERY
 }
 
+fn agent_focus_gained(a: &mut Agent) {
+    a.focused = true;
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn opening_agent_preserves_the_live_home_voice_session() {
+        let mut a = super::test_agent();
+        a.home_session = true;
+        a.muted = false;
+        a.focused = false;
+
+        super::agent_focus_gained(&mut a);
+
+        assert!(a.focused);
+        assert!(a.home_session);
+        assert!(!a.muted);
+    }
+
     #[test]
     fn what_moves_is_drawn_on_every_frame_of_the_panel() {
         use std::time::Duration;
