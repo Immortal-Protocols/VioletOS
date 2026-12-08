@@ -315,12 +315,12 @@ enum Texture: String, CaseIterable, Identifiable {
     var name: String { self == .none ? "None" : rawValue.capitalized }
     static var current: Texture { Texture(rawValue: UserDefaults.standard.string(forKey: "texture") ?? "") ?? .none }
 
-    /// strength, light and dark (taste/grounds: grain .02 / .035, pile .03 / .065)
+    /// strength, light and dark (taste/grounds: grain .02 / .035, pile .025 / .05)
     func alpha(dark: Bool) -> CGFloat {
         switch self {
         case .none: return 0
         case .grain: return dark ? 0.035 : 0.02
-        case .pile: return dark ? 0.065 : 0.03
+        case .pile: return dark ? 0.05 : 0.025
         }
     }
 
