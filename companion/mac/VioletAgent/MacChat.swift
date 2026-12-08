@@ -358,7 +358,7 @@ final class MacChat: ObservableObject {
                     b.status = ok ? .done : .failed
                     b.position = ok ? 4 : 3.6
                     b.installed = ok
-                    if ok { b.steps.append("On your phone"); b.detail = "" } else { b.detail = text }
+                    b.detail = ok ? "" : text
                 }
             }
         }
@@ -391,7 +391,7 @@ final class MacChat: ObservableObject {
                         b.status = ok ? .done : .failed
                         b.installed = ok
                         b.position = ok ? 4 : 3.6
-                        if ok { b.steps.append("On your phone"); b.detail = "" } else { b.detail = text }
+                        b.detail = ok ? "" : text
                     }
                 }
             }

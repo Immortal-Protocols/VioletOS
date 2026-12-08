@@ -1430,18 +1430,27 @@ final class AgentModel: ObservableObject {
     /// An app written and checked on this Mac (MacChat), installed on this phone: copied into the phone's app
     /// workspace, built there with `./build` (no Codex tools needed for a Python app), and handed to the same install
     /// the builder's install_app uses.
+    /// Installs a Python app written and checked on this Mac: its source and its build go into this phone's
+    /// workspace (python/NAME and target/python/NAME, where an install is taken from), then onto the phone. It needs
+    /// none of the phone builder's toolchain, so it works on a Mac without Rust.
     func installMacApp(name: String, title: String, from folder: URL, _ done: @escaping (Bool, String) -> Void) {
         Task { @MainActor in
-            guard await self.ensureWorkspace() else { return done(false, "The phone’s app workspace couldn’t be prepared.") }
             let fm = FileManager.default
-            let source = folder.appendingPathComponent("python/\(name)")
-            let target = self.workspace.appendingPathComponent("python/\(name)")
-            try? fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try? fm.removeItem(at: target)
-            do { try fm.copyItem(at: source, to: target) } catch { return done(false, "The app couldn’t be copied to the phone’s workspace.") }
-            let built = await MacAppBuild.run(name, in: self.workspace)
+            let built = await MacAppBuild.run(name, in: folder)
             guard built.ok, let path = built.path else { return done(false, built.error) }
-            self.install(["name": name, "title": title, "path": path], fromBuilder: true) { ok, text in
+            let source = workspace.appendingPathComponent("python/\(name)")
+            let target = workspace.appendingPathComponent("target/python/\(name)")
+            do {
+                for dir in [source.deletingLastPathComponent(), target.deletingLastPathComponent()] {
+                    try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                }
+                for url in [source, target] where fm.fileExists(atPath: url.path) { try fm.removeItem(at: url) }
+                try fm.copyItem(at: folder.appendingPathComponent("python/\(name)"), to: source)
+                try fm.copyItem(at: URL(fileURLWithPath: path), to: target)
+            } catch {
+                return done(false, "The app couldn’t be put in the phone’s workspace: \(error.localizedDescription)")
+            }
+            self.install(["name": name, "title": title, "path": target.path], fromBuilder: true) { ok, text in
                 if ok { self.refreshAppBackends() }
                 done(ok, text)
             }

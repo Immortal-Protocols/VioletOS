@@ -86,7 +86,35 @@ enum Store {
     // The login keychain uses legacy access controls. Disable their prompts
     // before any companion keychain access, including the Shield signer.
     private static let noninteractive = SecKeychainSetUserInteractionAllowed(false) == errSecSuccess
-    static let initial = load()
+    /// the keys as the Keychain holds them; nil when it won't give them to this build
+    private static let fromKeychain = load()
+    /// A development profile (VIOLET_AGENT_PROFILE) that the Keychain refuses (an ad-hoc signed build can't read an
+    /// item another signature made) keeps its own keys in a private file in its support folder, so it can still pair
+    /// a phone or the emulator. The installed app, with no profile, only ever uses the Keychain.
+    static let initial = fromKeychain ?? loadFile()
+
+    private static var file: URL? {
+        let p = ProcessInfo.processInfo.environment["VIOLET_AGENT_PROFILE"] ?? ""
+        guard !p.isEmpty else { return nil }
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        return base.appendingPathComponent("Violet Agent \(p)/pairing-keys.json")
+    }
+
+    private static func loadFile() -> Saved? {
+        guard let file else { return nil }
+        if let data = try? Data(contentsOf: file), let saved = try? JSONDecoder().decode(Saved.self, from: data) { return saved }
+        let fresh = Saved(seed: Curve25519.Signing.PrivateKey().rawRepresentation.hex, phones: [])
+        return writeFile(fresh) ? fresh : nil
+    }
+
+    @discardableResult
+    private static func writeFile(_ saved: Saved) -> Bool {
+        guard let file, let data = try? JSONEncoder().encode(saved) else { return false }
+        let fm = FileManager.default
+        try? fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard fm.createFile(atPath: file.path, contents: data, attributes: [.posixPermissions: 0o600]) else { return false }
+        return true
+    }
 
     private static var item: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
@@ -126,6 +154,7 @@ enum Store {
 
     static func save(_ saved: Saved) {
         guard initial != nil else { return }
+        if fromKeychain == nil { writeFile(saved); return }
         if update(saved) == errSecItemNotFound { add(saved) }
     }
 

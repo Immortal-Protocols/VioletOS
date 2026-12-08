@@ -53,6 +53,8 @@ struct AgentShell<PhonePage: View>: View {
     @AppStorage("texture") private var texture: Texture = .none
     @State private var settings = false
     @State private var phonePanel = false
+    /// the phone beside the conversation; the Violet phone tab already shows the phone itself, so not there
+    private var panelShown: Bool { phonePanel && tab == .agent }
     @ObservedObject private var emulator = Emulator.shared
 
     /// the build running now, if any
@@ -126,11 +128,11 @@ struct AgentShell<PhonePage: View>: View {
             }
             // the conversation gives way when the phone opens beside it: the panel takes the window's right edge and
             // the conversation the room left, so nothing is ever pushed off the window
-            .padding(.trailing, phonePanel ? 340 : 0)
+            .padding(.trailing, panelShown ? 340 : 0)
             .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
             .overlay(alignment: .trailing) {
-                if phonePanel {
+                if panelShown {
                     PhonePanel(emulator: emulator, building: runningBuild, close: { withAnimation(Violet.glide) { phonePanel = false } })
                         .transition(.move(edge: .trailing))
                 }

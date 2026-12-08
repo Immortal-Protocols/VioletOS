@@ -800,6 +800,8 @@ struct StepPill: View {
     var done = true
     /// a step that wrote code: a small code mark before the check, to say it opens the code
     var opensCode = false
+    /// false: a step that waits for you (no check, no ring)
+    var working = true
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
             Text(text).lineLimit(2).fixedSize(horizontal: false, vertical: true)
@@ -811,7 +813,7 @@ struct StepPill: View {
             }
             if done {
                 Image(systemName: "checkmark").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Violet.inkFaint)
-            } else {
+            } else if working {
                 // the step being worked on: the ring at work, where the check will be
                 AgentRing(mode: .think).frame(width: 18, height: 18)
             }
@@ -834,6 +836,7 @@ private struct BuildRow: View {
     let retry: () -> Void
     let share: () -> Void
     @Environment(\.showPhone) private var showPhone
+    @Environment(\.colorScheme) private var scheme
     @State private var showCode = false
     @State private var showAllCode = false
 
@@ -875,7 +878,9 @@ private struct BuildRow: View {
                         .frame(height: 230)
                         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
                         .padding(5)
-                        .background(RoundedRectangle(cornerRadius: 21, style: .continuous).fill(Violet.key))
+                        // a phone's black bezel; on a dark ground a grey one, so it still reads as a phone
+                        .background(RoundedRectangle(cornerRadius: 21, style: .continuous)
+                            .fill(scheme == .dark ? Color(white: 0.2) : Color.black))
                     Text("Its layout, as the check on this Mac drew it. The lettering shows on the phone.")
                         .font(Violet.text(12.5)).foregroundStyle(Violet.inkFaint)
                         .fixedSize(horizontal: false, vertical: true)
@@ -886,7 +891,7 @@ private struct BuildRow: View {
             }
             if build.status == .done {
                 StepPill(text: build.installed ? "On your phone, with its own tile on Home" : "It goes on your phone once one is connected",
-                         done: build.installed).transition(.resolve)
+                         done: build.installed, working: false).transition(.resolve)
             }
             if build.status == .failed || build.status == .stopped, !build.detail.isEmpty {
                 Text(build.detail).font(Violet.text(13)).foregroundStyle(Violet.inkSoft).padding(.top, 2)
