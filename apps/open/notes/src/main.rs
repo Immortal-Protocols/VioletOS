@@ -1,6 +1,12 @@
 //! Notes (os/apps/notes.js). Two screens and nothing else: every note in a list, and one
 //! note to write in. A note has no title field: its first line is its name. It is saved as
 //! it is typed, and a note left empty is thrown away.
+// (8 Dec) Studio's parts of the Store's first page (its search field, its dark key with a plus, the
+// fade above the foot, a page's name), taken in here as they are.
+#[allow(dead_code)]
+#[path = "../../store/src/studio.rs"]
+mod studio;
+
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 use std::{fs, io};
@@ -143,8 +149,27 @@ struct Frame {
 /// look says at rest (lower when keys are compact), a control's height with the keyboard up,
 /// and between the two by the keyboard's own place (round 18, corrected 2 December).
 fn key_height(up: f32) -> f32 {
-    keyboard::key_height(fp::look().key, up)
+    keyboard::key_height(if studio_on() { studio::KEY_H } else { fp::look().key }, up)
 }
+
+/// (8 Dec) Studio is the design in use: the first page is drawn as owner-notes measures it.
+fn studio_on() -> bool {
+    fp::studio::on()
+}
+
+/// The search field's height.
+fn field_h() -> f32 {
+    if studio_on() { fp::studio::FIELD_H } else { size::CONTROL_MD }
+}
+
+/// A note's row in Studio (owner-notes): 86 high, its name and its day 22 down, how it goes on
+/// 2 under them in the soft ink, all 32 in and 24 from the end.
+const ROW_H: f32 = 86.0;
+const ROW_IN: f32 = 32.0;
+const ROW_END: f32 = 24.0;
+/// The day (13/20, black at 44 % on the tile) and how the note goes on (black at 56 %).
+const DAY: violet::Color = 0xFF868686;
+const ON: violet::Color = 0xFF6A6A6A;
 
 /// The head is pinned (Round 23, the pattern's): the title, 8 under it the search field, 16
 /// under that the window.
@@ -152,6 +177,17 @@ fn key_height(up: f32) -> f32 {
 /// (`81 − (81 − 48) · up`); the key, `high` now, stands in the middle of the row (as the
 /// reference's pictures measure it: `notes-typing`, `home-compact-apps`).
 fn frame(up: f32, high: f32) -> Frame {
+    if studio_on() {
+        // (owner-notes) the name, the field at 114, the rows from 182; the key in the middle of a
+        // module over 12 at the foot (8 over the keyboard), the list's window 5 over it
+        let module = tokens::module(W, layout::COLS_COMPACT);
+        let module = keyboard::key_height(module, (studio::KEY_H - high) / (studio::KEY_H - size::CONTROL_MD));
+        let foot = studio::FOOT - (studio::FOOT - space::S8) * up.clamp(0.0, 1.0);
+        let deck = H - keyboard_height(up) - foot - module;
+        let high = high.min(module);
+        let key_y = deck + (module - high) / 2.0;
+        return Frame { search: studio::FIELD_TOP, window: (studio::KINDS_TOP, key_y - studio::FADE_GAP), key: (studio::X, key_y, studio::W, high) };
+    }
     let search = parts::head_follows(false);
     // (the row is as high as its key gets low: a key kept at its own height keeps its row)
     let module = tokens::module(W, layout::COLS_COMPACT);
@@ -500,12 +536,19 @@ impl Notes {
         order.sort_by_key(|&i| std::cmp::Reverse(self.book.notes[i].1));
         let caption = parts::caption_style();
         let inner = FULL - 2.0 * layout::PAD_LG;
+        let studio = studio_on();
         order
             .into_iter()
             .map(|index| {
                 let (made, _, text) = &self.book.notes[index];
                 let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
                 let rest = rest.split_whitespace().collect::<Vec<_>>().join(" ");
+                if studio {
+                    // one line under the name, cut with an ellipsis where it runs out of room
+                    let room = studio::W - ROW_IN - ROW_END;
+                    let more = if rest.is_empty() { Vec::new() } else { vec![f.fit(fp::studio::text_style(), &rest, room)] };
+                    return Bar { index, first: if first.trim().is_empty() { "Empty".into() } else { first.to_string() }, day: when(*made), height: ROW_H, more };
+                }
                 let mut more = if rest.is_empty() { Vec::new() } else { parts::wrap(f, caption, &rest, inner) };
                 if more.len() > MORE_LINES {
                     let tail = more.split_off(MORE_LINES - 1).join(" ");
@@ -564,6 +607,10 @@ impl Notes {
     }
 
     fn draw_bar(&self, cv: &mut Canvas, bar: &Bar, y: f32) {
+        if studio_on() {
+            self.draw_studio_bar(cv, bar, y);
+            return;
+        }
         let (f, bx) = (&self.fonts, fp::b());
         let (heading, fine, caption) = (fp::t().heading, fp::t().fine, parts::caption_style());
         let held = self.pressed == Some(Press::Bar(bar.index));
@@ -580,13 +627,49 @@ impl Notes {
         }
     }
 
+    /// A note's row in Studio: its name and, at its end, the day; under them how it goes on.
+    fn draw_studio_bar(&self, cv: &mut Canvas, bar: &Bar, y: f32) {
+        let f = &self.fonts;
+        let held = self.pressed == Some(Press::Bar(bar.index));
+        fp::studio::tile(cv, studio::X, y, studio::W, bar.height, if held { fp::studio::PRESSED } else { fp::studio::TILE });
+        let (left, right) = (studio::X + ROW_IN, studio::X + studio::W - ROW_END);
+        let lines = if bar.more.is_empty() { 1.0 } else { 2.0 };
+        let top = y + ((bar.height - 20.0 * lines - 2.0 * (lines - 1.0)) / 2.0).floor();
+        let name = studio::row_style();
+        let day = Style { size: 13.0, ..name };
+        let room = right - left - space::S12 - f.width(day, &bar.day) - 4.0;
+        f.label(cv, name, &f.fit(name, &bar.first, room), left, top, studio::INK);
+        // (Studio sets the day as it is written: the month with its capital)
+        let mut written = bar.day.clone();
+        if let Some(at) = written.find(|c: char| c.is_ascii_alphabetic()).filter(|_| written.starts_with(|c: char| c.is_ascii_digit())) {
+            written[at..at + 1].make_ascii_uppercase();
+        }
+        f.label_end(cv, day, &written, right, top, DAY);
+        for (n, line) in bar.more.iter().enumerate() {
+            f.label(cv, fp::studio::text_style(), line, left, top + 22.0 + n as f32 * 20.0, ON);
+        }
+    }
+
     /// The first screen. `typing`: the search field has the caret and the keyboard is up.
     fn draw_list(&mut self, cv: &mut Canvas, typing: bool) {
         parts::ground(cv);
         self.hits.clear();
         let at = self.frame(typing);
-        parts::title(cv, &self.fonts, "Notes", false);
-        parts::search(cv, &self.fonts, layout::MARGIN, at.search, FULL, "Search notes", &self.search, typing);
+        let studio = studio_on();
+        if studio {
+            fp::studio::page(cv);
+            self.fonts.label_mid(cv, studio::name_style(), "Notes", 0.0, W, studio::NAME_TOP, studio::INK);
+            studio::search(cv, &self.fonts, at.search, "Search notes", &self.search);
+            if typing {
+                studio::caret(cv, &self.fonts, at.search, &self.search);
+            }
+            if !self.search.is_empty() {
+                studio::clear_disc(cv, at.search);
+            }
+        } else {
+            parts::title(cv, &self.fonts, "Notes", false);
+            parts::search(cv, &self.fonts, layout::MARGIN, at.search, FULL, "Search notes", &self.search, typing);
+        }
         let (top, foot) = at.window;
         let window = fp::bounds(layout::MARGIN, top, FULL, foot - top);
         let clip = cv.clip();
@@ -632,6 +715,14 @@ impl Notes {
                     round_corner(cv, row, right, bottom);
                 }
             }
+        }
+        if studio {
+            // in Studio what scrolls dissolves into the page above the key
+            cv.set_clip(clip);
+            studio::fade_above(cv, foot, studio::FADE_H);
+            let (kx, ky, kw, kh) = at.key;
+            studio::plus_key(cv, &self.fonts, kx, ky, kw, kh, "New note", self.pressed == Some(Press::New));
+            return;
         }
         // what scrolls is cut round where the window cuts it, and by nothing else (round 27:
         // no blurred edge inside an application)
@@ -1070,8 +1161,9 @@ impl Notes {
             Some(Press::Trash) => self.delete_open(),
             None if self.page == Page::List => {
                 let field = self.frame(self.typing).search;
-                if y >= field && y < field + size::CONTROL_MD {
-                    if !self.search.is_empty() && parts::search_clear_hit(x, layout::MARGIN, FULL) {
+                if y >= field && y < field + field_h() {
+                    let clear = if studio_on() { x >= studio::X + studio::W - 48.0 } else { parts::search_clear_hit(x, layout::MARGIN, FULL) };
+                    if !self.search.is_empty() && clear {
                         self.search.clear();
                     }
                     if !self.typing {
@@ -1457,16 +1549,17 @@ mod tests {
     /// handoff/screens/notes.json (Round 23): the head is pinned, the bars follow in the window.
     #[test]
     fn the_first_screen_measures_as_the_reference_does() {
-        let _look = dressed(&[]);
+        // (the system's own form; Studio's is `studio_s_first_page_stands_where_owner_notes_measures_it`)
+        let _look = dressed(&[("form", "faceplate"), ("look", "Faceplate"), ("theme", "ivory")]);
         let notes = fresh("measures");
         let at = frame(0.0, key_height(0.0));
         assert_eq!(at, Frame { search: 98.0, window: (162.0, 703.0), key: (12.0, 707.0, 336.0, 81.0) });
         // every bar 66, a note that goes on for long one line too (notes.json: 162, 232, 302)
         let heights: Vec<f32> = notes.bars().iter().map(|b| b.height).collect();
         assert_eq!(heights, [66.0, 66.0, 66.0]);
-        // the day stands on the baseline of the first line: 8 lower in small type
+        // the day stands on the baseline of the first line: 7 lower in small type (8 Dec: Inter's)
         let f = &notes.fonts;
-        assert_eq!(baseline(f, fp::t().heading) - baseline(f, fp::t().fine), 8.0);
+        assert_eq!(baseline(f, fp::t().heading) - baseline(f, fp::t().fine), 7.0);
         // one note: its day 16 under the bar of the back key, its text 16 under that
         assert_eq!(page(0.0), (100.0, 128.0, 764.0));
         assert_eq!(trash_key(), (316.0, 44.0, 32.0));
@@ -1645,16 +1738,34 @@ mod tests {
         assert!(notes.film_damage().is_none());
     }
 
+    /// (8 Dec) Studio's first page (owner-notes): the field at 114, the rows 86 high from 182, the
+    /// dark key 63 high in the middle of a module over the foot (716).
+    #[test]
+    fn studio_s_first_page_stands_where_owner_notes_measures_it() {
+        let _look = dressed(&[("form", "studio"), ("look", "Studio"), ("theme", "studio")]);
+        let notes = fresh("studio");
+        let at = frame(0.0, key_height(0.0));
+        assert_eq!((at.search, at.window.0), (114.0, 182.0));
+        assert_eq!(at.key, (12.0, 716.0, 336.0, 63.0));
+        let heights: Vec<f32> = notes.bars().iter().map(|b| b.height).collect();
+        assert_eq!(heights, [86.0, 86.0, 86.0]);
+        // over the keyboard the key is a control high and the list still ends over it
+        let up = frame(1.0, key_height(1.0));
+        assert_eq!(up.key.3, size::CONTROL_MD);
+        assert!(up.window.1 < up.key.1);
+    }
+
     #[test]
     fn large_type_moves_the_head_and_raises_the_bars() {
         // handoff/screens/look-large-type-notes.json (Round 23): the field 108, the first bar 172
-        let _look = dressed(&[("typeScale", "large")]);
+        let _look = dressed(&[("typeScale", "large"), ("form", "faceplate"), ("look", "Faceplate"), ("theme", "ivory")]);
         let notes = fresh("large");
         assert_eq!(frame(0.0, key_height(0.0)).search, 108.0);
         assert_eq!(frame(0.0, key_height(0.0)).window.0, 172.0);
         let heights: Vec<f32> = notes.bars().iter().map(|b| b.height).collect();
         assert_eq!(heights, [68.0, 68.0, 68.0]);
-        assert_eq!(baseline(&notes.fonts, fp::t().heading) - baseline(&notes.fonts, fp::t().fine), 10.0);
+        // (8 Dec: 9 in Inter)
+        assert_eq!(baseline(&notes.fonts, fp::t().heading) - baseline(&notes.fonts, fp::t().fine), 9.0);
     }
 
     #[test]

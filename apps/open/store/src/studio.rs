@@ -42,10 +42,10 @@ pub const PIC: f32 = 32.0;
 /// The dark key at the foot: 63 high, 12 over the bottom edge.
 pub const KEY_H: f32 = 63.0;
 pub const FOOT: f32 = 12.0;
-/// What scrolls dissolves into the page over the 38 above the foot of its window, which is 5
-/// above the key (owner-store: the white is whole at 720, the key stands at 725).
-pub const FADE_H: f32 = 38.0;
-pub const FADE_GAP: f32 = 5.0;
+/// What scrolls dissolves into the page over the 40 above the foot of its window, a seam above
+/// the key (owner-store: a straight ramp from 681 to 721, the key at 725).
+pub const FADE_H: f32 = 40.0;
+pub const FADE_GAP: f32 = 4.0;
 
 /// What scrolls dissolves into the page over the `h` points above `y`, evenly (owner-store
 /// measures a straight ramp; `fp::studio::fade_above` eases it).
@@ -155,9 +155,10 @@ pub const INK: Color = 0xFF0F0F0F;
 pub fn search(cv: &mut Canvas, f: &Typography, y: f32, placeholder: &str, text: &str) {
     cv.round_rect(st::rect(X, y, W, st::FIELD_H), st::KEY_RADIUS * fp::SCALE, st::FIELD);
     let s = fp::SCALE;
-    let (cx, cy) = (X + 26.75, y + 24.5);
-    cv.ring(cx * s, cy * s, 5.0 * s, 1.5 * s, st::TILE_INK);
-    cv.line((cx + 4.1) * s, (cy + 4.1) * s, (cx + 7.0) * s, (cy + 7.2) * s, 1.5 * s, st::TILE_INK);
+    // (the magnifier in black at 44 % on the field's grey)
+    let (cx, cy, ink) = (X + 26.25, y + 24.5, 0xFF828282);
+    cv.ring(cx * s, cy * s, 5.0 * s, 1.5 * s, ink);
+    cv.line((cx + 4.0) * s, (cy + 4.0) * s, (cx + 7.6) * s, (cy + 7.6) * s, 1.5 * s, ink);
     let (words, ink) = if text.is_empty() { (placeholder, st::TILE_INK) } else { (text, INK) };
     fp::parts::clip(cv, f, st::text_style(), words, X + 46.0, y + 17.0, W - 60.0, ink);
 }

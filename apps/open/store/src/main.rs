@@ -493,10 +493,12 @@ impl Store {
         let path = "/tmp/.faceplate-suggestion";
         if let Ok(id) = fs::read_to_string(path) {
             let _ = fs::remove_file(path);
+            // (8 Dec: Home's tiles Browser, Camera and Messages open their page here even where a
+            // first version of one is installed, as the owner asked "just to test it")
             self.suggestion = self
                 .entries
                 .iter()
-                .find(|entry| !entry.installed && (entry.key == id || entry.id == id))
+                .find(|entry| entry.key == id || (!entry.installed && entry.id == id))
                 .cloned();
         }
         if self.suggestion.is_some() {
@@ -1020,12 +1022,14 @@ impl Store {
             Target::Scrim => self.hide_sheet(0.0),
             Target::Ask => {
                 if let Some(entry) = self.suggestion.clone() {
-                    self.ask(&format!("Build a {} application", entry.title.to_lowercase()));
+                    let a = if entry.title.starts_with(['A', 'E', 'I', 'O', 'U']) { "an" } else { "a" };
+                    self.ask(&format!("Build {a} {} application", entry.title.to_lowercase()));
                 }
             }
             Target::Dismiss => {
                 if let Some(entry) = &self.suggestion {
-                    if fs::write("/tmp/.faceplate-suggestion.dismiss", &entry.id).is_ok() {
+                    // (by the catalogue's name, which Home's tile carries: `suggest-browser`)
+                    if fs::write("/tmp/.faceplate-suggestion.dismiss", &entry.key).is_ok() {
                         violet::home();
                     }
                 }
