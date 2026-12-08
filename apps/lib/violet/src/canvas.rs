@@ -271,6 +271,18 @@ impl Canvas {
         let row = y as usize * self.w + (x + from as i32) as usize;
         let dst = &mut self.px[row..row + (to - from)];
         let solid = c | 0xff00_0000;
+        // (9 Dec) a colour with its own opacity (Studio's soft and faint inks, black at 56 % and 44 %)
+        // covers by that share; 0 and 255 are both read as opaque, as every colour was before
+        let alpha = c >> 24;
+        if alpha != 0 && alpha != 255 {
+            for (d, &a) in dst.iter_mut().zip(&mask[from..to]) {
+                if a != 0 {
+                    let a = (a as u32 * alpha + 127) / 255;
+                    *d = mix_w(*d, c, WEIGHT[a.min(255) as usize] as u32);
+                }
+            }
+            return;
+        }
         for (d, &a) in dst.iter_mut().zip(&mask[from..to]) {
             match a {
                 0 => {}

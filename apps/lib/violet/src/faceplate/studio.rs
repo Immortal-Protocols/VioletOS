@@ -36,7 +36,7 @@ pub const KEY_H: f32 = 63.0;
 pub const PLACES_H: f32 = 56.0;
 pub const FIELD_H: f32 = 52.0;
 /// a page's name: its line box's top
-pub const NAME_TOP: f32 = 49.0;
+pub const NAME_TOP: f32 = 48.0;
 
 /// Studio is the design in use (Settings: form studio).
 pub fn on() -> bool {
@@ -95,7 +95,7 @@ pub fn words_centred(cv: &mut Canvas, f: &Typography, text: &str, cx: f32, top: 
 /// The big thin figure of a page (Missions' points, Recorder's time, Compass' heading) with its
 /// unit after it at the same size in the faint ink ("630pt"), centred, its line's top at `top`.
 pub fn figure(cv: &mut Canvas, f: &Typography, value: &str, unit: &str, top: f32) {
-    let style = super::t().readout_xl;
+    let style = super::Style { tracking_em: -0.01, ..super::t().readout_xl };
     let (wv, wu) = (f.width(style, value), if unit.is_empty() { 0.0 } else { f.width(style, unit) });
     let x = ((360.0 - wv - wu) / 2.0).round();
     f.label(cv, style, value, x, top, INK);
@@ -190,7 +190,7 @@ pub fn fade_above(cv: &mut Canvas, y: f32, h: f32) {
     let (y0, y1) = (d(y - h), d(y));
     for row in y0.max(0)..y1.min(cv.h as i32) {
         let t = (row - y0) as f32 / (y1 - y0).max(1) as f32;
-        let a = (t * t * (3.0 - 2.0 * t) * 255.0) as u8;
+        let a = (t * 255.0) as u8; // linear, as the design's mask
         for x in 0..cv.w as i32 {
             cv.blend8(x, row, GROUND, a);
         }
