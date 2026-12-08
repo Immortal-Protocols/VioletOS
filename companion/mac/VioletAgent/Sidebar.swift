@@ -206,6 +206,7 @@ struct AgentShell<PhonePage: View>: View {
 struct Tabs: View {
     @Binding var selection: ShellTab
     @Namespace private var lift
+    @State private var over: ShellTab?
 
     var body: some View {
         HStack(spacing: 2) {
@@ -215,8 +216,10 @@ struct Tabs: View {
                 } label: {
                     HStack(spacing: 6) {
                         Text(t.rawValue)
-                        Shortcut(t == .agent ? "⌘1" : "⌘2")
+                        // the shortcut, only under the pointer
+                        if over == t { Shortcut(t == .agent ? "⌘1" : "⌘2").transition(.opacity) }
                     }
+                    .onHover { inside in withAnimation(Violet.hover) { over = inside ? t : (over == t ? nil : over) } }
                         .font(Violet.text(13))
                         .foregroundStyle(selection == t ? Violet.ink : Violet.inkSoft)
                         .padding(.horizontal, 14)
@@ -253,6 +256,7 @@ struct Sidebar: View {
 
     @Namespace private var selection
     @State private var renaming: ChatRecord?
+    @State private var overNew = false
     @State private var newTitle = ""
 
     var body: some View {
@@ -273,8 +277,9 @@ struct Sidebar: View {
                     Image(systemName: "square.and.pencil").font(.system(size: 13))
                     Text("New chat")
                     Spacer()
-                    Shortcut("⌘N")
+                    Shortcut("⌘N").opacity(overNew ? 1 : 0)
                 }
+                .onHover { over in withAnimation(Violet.hover) { overNew = over } }
                 .font(Violet.text(13.5))
                 .foregroundStyle(Violet.ink)
                 .padding(.horizontal, 12)
