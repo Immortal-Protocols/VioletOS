@@ -85,6 +85,10 @@ enum Violet {
     static var chosenTile: Color { Look.current == .studio ? pair(white(0, 0.12), white(1, 0.17)) : key }
     /// the words on a chosen tile
     static var onChosenTile: Color { Look.current == .studio ? ink : onKey }
+    /// a problem, said on a light red tile: the mission's "The problem" (the one place the page uses a colour)
+    static var problemTile: Color { pair(rgb(0xf9dbd7), rgb(0x3a1d1b)) }
+    /// its heading, a deeper red that reads on that tile
+    static var problemInk: Color { pair(rgb(0xb3261e), rgb(0xff9b91)) }
     /// the shape of a round key
     static var round: AnyShape { Look.current == .violet ? AnyShape(RoundedRectangle(cornerRadius: 7, style: .continuous)) : AnyShape(Circle()) }
     static let column: CGFloat = 700     // ChatGPT 42–48 rem

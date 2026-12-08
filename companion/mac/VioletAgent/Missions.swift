@@ -153,7 +153,8 @@ struct MissionsPage: View {
     /// your GitHub name, typed in the board's last row (a new key: the board starts without it)
     @AppStorage("leaderboardName") private var me = ""
     @State private var kind: Mission.Kind?
-    @State private var open: String?
+    /// the mission whose details are open (VIOLET_OPEN_MISSION names one to open at start, for a snapshot)
+    @State private var open: String? = ProcessInfo.processInfo.environment["VIOLET_OPEN_MISSION"]
     @State private var copied: String?
     @State private var everyone = false
     @State private var naming = false
@@ -436,7 +437,7 @@ private struct MissionRow: View {
     private var details: some View {
         VStack(alignment: .leading, spacing: 8) {
             // the problem, then what to build: one below the other, each in its own box
-            block("The problem", mission.problem)
+            block("The problem", mission.problem, tile: Violet.problemTile, heading: Violet.problemInk)
             block("What to build", mission.solution)
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
@@ -467,15 +468,15 @@ private struct MissionRow: View {
         .padding(.top, 2)
     }
 
-    private func block(_ title: String, _ text: String) -> some View {
+    private func block(_ title: String, _ text: String, tile: Color = Violet.fill, heading: Color = Violet.inkSoft) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(title).font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
+            Text(title).font(Violet.text(12).weight(.medium)).foregroundStyle(heading)
             Text(text).font(Violet.text(13.5)).foregroundStyle(Violet.ink).lineSpacing(3)
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(RoundedRectangle(cornerRadius: Look.current == .violet ? 6 : 14, style: .continuous).fill(Violet.fill))
+        .background(RoundedRectangle(cornerRadius: Look.current == .violet ? 6 : 14, style: .continuous).fill(tile))
     }
 
     /// a moment of the ring at work on the key, then the mission's chat opens
