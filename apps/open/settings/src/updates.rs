@@ -25,6 +25,8 @@ use violet::faceplate::{
 };
 use violet::{Canvas, Fonts};
 
+use super::studio;
+
 pub const URL: Option<&str> = option_env!("VIOLET_UPDATE_URL");
 const PIECE: usize = 64 << 10;
 const HASH_STEP: u32 = 2048;
@@ -230,9 +232,9 @@ impl App {
     fn plan(&self, phase: &Phase) -> (f32, Option<f32>, f32, f32, Option<f32>) {
         let f = &self.fonts;
         let gap = layout::STACK_LG;
-        let mut y = parts::title_top(true) + fp::t().readout_md.line + layout::STACK_MD;
-        let list = y + parts::caption_style().line + layout::STACK_SM;
-        y = list + parts::list_height(f, &self.rows(), FULL) + gap;
+        let mut y = if studio::on() { studio::PAGE_TOP } else { parts::title_top(true) + fp::t().readout_md.line + layout::STACK_MD };
+        let list = y + studio::label_top() + parts::caption_style().line + layout::STACK_SM;
+        y = list + studio::list_height_any(f, &self.rows()) + gap;
         let bar = matches!(phase, Phase::Checking | Phase::Downloading { .. } | Phase::Verifying { .. } | Phase::Ready(_)).then_some(y);
         if bar.is_some() {
             y += BAR + layout::STACK_MD;
@@ -253,7 +255,7 @@ impl App {
 
     fn on_key(&self, x: f32, y: f32) -> bool {
         let Some(top) = self.plan(&self.phase()).4 else { return false };
-        (layout::MARGIN..layout::MARGIN + FULL).contains(&x) && y >= top && y < top + fp::look().key
+        (layout::MARGIN..layout::MARGIN + FULL).contains(&x) && y >= top && y < top + key_h()
     }
 
     pub fn touch(&mut self, kind: u16, x: i32, y: i32) {
@@ -261,7 +263,7 @@ impl App {
         match kind {
             TOUCH_DOWN => {
                 self.pressed = self.on_key(x, y) && !self.busy();
-                self.back = parts::back_hit(x, y);
+                self.back = studio::back_hit_any(x, y);
                 // Download and install (strong) and the back key (square) are felt as they go down
                 if self.pressed || self.back {
                     violet::faceplate::feel::haptic("press");
@@ -269,10 +271,10 @@ impl App {
             }
             TOUCH_MOVE => {
                 self.pressed &= self.on_key(x, y);
-                self.back &= parts::back_hit(x, y);
+                self.back &= studio::back_hit_any(x, y);
             }
             TOUCH_UP => {
-                if self.back && parts::back_hit(x, y) && !self.busy() {
+                if self.back && studio::back_hit_any(x, y) && !self.busy() {
                     self.exit = true;
                 } else if self.pressed && self.on_key(x, y) {
                     self.start();
@@ -288,12 +290,11 @@ impl App {
         let f = &self.fonts;
         let phase = self.phase();
         parts::ground(c);
-        parts::back_moving(c, self.back, self.presses.travel(0, self.back));
-        parts::title(c, f, "Updates", true);
+        studio::head(c, f, "Updates", self.back, self.presses.travel(0, self.back));
         let x = layout::MARGIN;
         let (list, bar, line, note, key) = self.plan(&phase);
-        parts::note(c, f, "This system", x, list - parts::caption_style().line - layout::STACK_SM, FULL);
-        parts::list(c, f, x, list, FULL, &self.rows(), None);
+        studio::label_any(c, f, "This system", x, list - parts::caption_style().line - layout::STACK_SM);
+        studio::list_any(c, f, x, list, &self.rows(), None);
         let g = fp::g();
         if let Some(y) = bar {
             // fp-progress lg: level while it downloads (to 80) and verifies (80 to 100), full and
@@ -317,7 +318,15 @@ impl App {
             f.label(c, fp::t().label, l, x + layout::PAD, line + i as f32 * fp::t().label.line, if fault { g.fault } else { g.ink_2 });
         }
         parts::note(c, f, NOTE, x, note, FULL);
-        if let Some(y) = key {
+        if let (Some(y), true) = (key, studio::on()) {
+            // (Studio: the key at the end of the body is the black one, 63 high, its picture before its word)
+            let h = key_h();
+            let busy = self.busy();
+            fp::studio::key(c, f, x, y, FULL, h, if busy { "" } else { "Download and install" }, true, self.pressed, if busy { 0.0 } else { 20.0 }, |c, mx, my, side, ink| fp::icon(c, "download", mx, my, side, ink));
+            if busy {
+                super::faceplate::spinner(c, x + FULL / 2.0, y + h / 2.0, fp::tokens::size::ICON_MD, fp::studio::ON_KEY, fp::studio::KEY);
+            }
+        } else if let Some(y) = key {
             let h = fp::look().key;
             if self.busy() {
                 // loading: the key keeps its tone and shows only the spinner
@@ -329,6 +338,15 @@ impl App {
             }
         }
         fp::home_indicator(c);
+    }
+}
+
+/// The height of the key the page is for (in Studio the black key of 63).
+fn key_h() -> f32 {
+    if studio::on() {
+        studio::KEY_H
+    } else {
+        fp::look().key
     }
 }
 

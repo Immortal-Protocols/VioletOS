@@ -885,7 +885,9 @@ fn blink_due() -> std::time::Duration {
 /// A lamp at the right of a row `h` high whose top is `top`, in a list `x`..`x + w`.
 pub fn row_lamp(cv: &mut Canvas, x: f32, w: f32, top: f32, h: f32, lamp: Lamp) {
     if let Some(tone) = lamp_tone(lamp) {
-        parts::lamp(cv, x + w - layout::PAD_LG - size::LAMP_MD / 2.0, top + h / 2.0, size::LAMP_MD, tone);
+        // (in Studio a row's words and what ends it stand 26 in)
+        let right = if studio::on() { studio::X + studio::W - 26.0 } else { x + w - layout::PAD_LG };
+        parts::lamp(cv, right - size::LAMP_MD / 2.0, top + h / 2.0, size::LAMP_MD, tone);
     }
 }
 
@@ -909,7 +911,8 @@ pub fn spinner(cv: &mut Canvas, cx: f32, cy: f32, side: f32, ink: u32, under: u3
 /// The row's spinner at its right (sm, 20), where a chevron or a lamp would be.
 pub fn row_spinner(cv: &mut Canvas, x: f32, w: f32, top: f32, h: f32) {
     let side = size::ICON_SM;
-    spinner(cv, x + w - layout::PAD_LG - side / 2.0, top + h / 2.0, side, fp::b().ink_1, fp::b().key);
+    let right = if studio::on() { studio::X + studio::W - 26.0 } else { x + w - layout::PAD_LG };
+    spinner(cv, right - side / 2.0, top + h / 2.0, side, fp::b().ink_1, fp::b().key);
 }
 
 /// A notice from the top edge (os.notify). Round 27: it comes out of the island and goes back
@@ -1522,6 +1525,7 @@ impl Menu {
                 Part::Slider { .. } => return studio::BAR_H,
                 Part::Themes { .. } => return labelled(THEMES.len() as f32 * (fp::look().row + studio::seam()) - studio::seam()),
                 Part::Key { .. } => return studio::KEY_H,
+                Part::Offer => return studio::OFFER_H,
                 _ => {}
             }
         }
@@ -1645,10 +1649,7 @@ impl Menu {
                     let rows: Vec<Row> = rows.iter().map(|(r, act)| self.gliding(r, act)).collect();
                     let tops = studio::list(cv, f, y, *label, &rows, self.pressed.filter(|(p, _)| *p == n).map(|(_, r)| r));
                     for (i, lamp) in lamps.iter().enumerate() {
-                        if let Some(tone) = lamp_tone(*lamp) {
-                            let (cx, cy) = studio::lamp_centre(tops[i], studio::row_height(f, &rows[i]));
-                            parts::lamp(cv, cx, cy, size::LAMP_MD, tone);
-                        }
+                        row_lamp(cv, x, FULL, tops[i], studio::row_height(f, &rows[i]), *lamp);
                         blinking |= *lamp == Lamp::Busy;
                     }
                 }
@@ -1859,6 +1860,11 @@ impl Menu {
                 Part::Note(text) => {
                     parts::note(cv, f, text, x, y, FULL);
                 }
+                Part::Offer if studio => {
+                    // (Studio: a tile with the agent's ring, still; no film asks for frames)
+                    self.offer.borrow_mut().track(None);
+                    studio::offer(cv, f, y, self.search.trim(), self.pressed == Some((n, 0)));
+                }
                 Part::Offer => {
                     let mut clock = self.offer.borrow_mut();
                     clock.track(Some(self.search.trim()));
@@ -1867,7 +1873,7 @@ impl Menu {
             }
         }
         });
-        if !list.iter().any(|p| matches!(p, Part::Offer)) {
+        if studio || !list.iter().any(|p| matches!(p, Part::Offer)) {
             self.offer.borrow_mut().track(None);
         }
         cv.set_clip(clip);

@@ -185,11 +185,6 @@ pub fn row(cv: &mut Canvas, f: &Typography, y: f32, r: &Row, pressed: bool) -> f
     h
 }
 
-/// Where a lamp stands in a row (a state at its right, where a chevron would be).
-pub fn lamp_centre(top: f32, h: f32) -> (f32, f32) {
-    (X + W - IN - 4.0, top + h / 2.0)
-}
-
 /// The soft switch: a round slot, grey when off and black when on (`on` runs from 0 to 1 with
 /// the knob), a round light knob of 20 in it.
 pub fn switch(cv: &mut Canvas, x: f32, y: f32, on: f32) {
@@ -292,7 +287,7 @@ pub fn search(cv: &mut Canvas, f: &Typography, text: &str, caret: bool) {
         f.label(cv, style, "Search settings", x + 46.0, top, ink_2());
     } else {
         f.label(cv, style, &shown, x + 46.0, top, ink());
-        let (cx, cy) = (x + W - 15.0 - 11.0, y + h / 2.0);
+        let (cx, cy) = (x + W - 30.0, y + h / 2.0);
         cv.circle(cx * s, cy * s, 11.0 * s, 0xFFB3B3B3);
         let d = 3.5;
         cv.line((cx - d) * s, (cy - d) * s, (cx + d) * s, (cy + d) * s, 1.6 * s, 0xFFFFFFFF);
@@ -302,6 +297,26 @@ pub fn search(cv: &mut Canvas, f: &Typography, text: &str, caret: bool) {
         let at = x + 46.0 + if shown.is_empty() { 0.0 } else { f.width(style, &shown) };
         cv.fill(st::rect(at, top - 1.0, 1.5, LINE + 2.0), ink());
     }
+}
+
+/// The bar that hands a search that found nothing to the agent (`os.offer` in Studio): a tile
+/// 64 high, the agent's ring 18 in, "Add" and the words, the black round key with the arrow.
+pub const OFFER_H: f32 = 64.0;
+
+pub fn offer(cv: &mut Canvas, f: &Typography, y: f32, words: &str, pressed: bool) {
+    let s = fp::SCALE;
+    st::tile(cv, X, y, W, OFFER_H, if pressed { st::PRESSED } else { fp::b().key });
+    fp::ring::draw(cv, X + 18.0 + 15.0, y + OFFER_H / 2.0, 30.0, fp::ring::Mode::Hand, 0.0, ink());
+    let style = fp::t().label;
+    let top = y + (OFFER_H - LINE) / 2.0;
+    let left = X + 62.0;
+    f.label(cv, style, "Add", left, top, ink_2());
+    let at = left + f.width(style, "Add ");
+    let quoted = format!("\u{201c}{words}\u{201d}");
+    f.label(cv, style, &f.fit(style, &quoted, X + W - 10.0 - 44.0 - 14.0 - at), at, top, ink());
+    let (cx, cy) = (X + W - 10.0 - 22.0, y + OFFER_H / 2.0);
+    cv.circle(cx * s, cy * s, 22.0 * s, st::KEY);
+    fp::icon(cv, "arrow-right", cx - 10.0, cy - 10.0, 20.0, st::ON_KEY);
 }
 
 pub fn search_hit(y: f32) -> bool {
@@ -332,5 +347,93 @@ pub fn fade(cv: &mut Canvas, bottom: f32) {
         for x in 0..w {
             cv.blend8(x, row, ground, a);
         }
+    }
+}
+
+// ------------------------------------------------ the pages drawn on their own (Wi-Fi, Bluetooth, Updates)
+
+/// A page's head: in Studio the grey back key and the name centred, else the square key and
+/// the large name.
+pub fn head(cv: &mut Canvas, f: &Typography, title: &str, pressed: bool, travel: f32) {
+    if on() {
+        back(cv, pressed, travel);
+        name(cv, f, &f.fit(fp::t().title, title, W - 2.0 * 56.0), false);
+    } else {
+        parts::back_moving(cv, pressed, travel);
+        parts::title(cv, f, &f.fit(fp::t().readout_md, title, parts::FULL - fp::tokens::layout::INSET), true);
+    }
+}
+
+/// A touch on a page's back key.
+pub fn back_hit_any(x: f32, y: f32) -> bool {
+    if on() {
+        back_hit(x, y)
+    } else {
+        parts::back_hit(x, y)
+    }
+}
+
+/// A list without a name: Studio's tiles, or Faceplate's plate. The top of each row and the
+/// foot of the last (in Studio a seam stands between two rows: `row_span` gives a row's own
+/// height).
+pub fn list_any(cv: &mut Canvas, f: &Typography, x: f32, y: f32, rows: &[Row], pressed: Option<usize>) -> Vec<f32> {
+    if on() {
+        list(cv, f, y, None, rows, pressed)
+    } else {
+        parts::list(cv, f, x, y, parts::FULL, rows, pressed)
+    }
+}
+
+pub fn list_height_any(f: &Typography, rows: &[Row]) -> f32 {
+    if on() {
+        list_height(f, false, rows)
+    } else {
+        parts::list_height(f, rows, parts::FULL)
+    }
+}
+
+/// The height of row `i` of a list whose tops `list_any` gave.
+pub fn row_span(tops: &[f32], i: usize) -> f32 {
+    let h = tops[i + 1] - tops[i];
+    if on() && i + 2 < tops.len() {
+        h - seam()
+    } else {
+        h
+    }
+}
+
+/// The height of one row as it is drawn.
+pub fn row_height_any(f: &Typography, row: &Row) -> f32 {
+    if on() {
+        row_height(f, row)
+    } else {
+        row.height(f, parts::FULL)
+    }
+}
+
+/// The distance from one row's top to the next one's in a list of rows of one height.
+pub fn pitch(h: f32) -> f32 {
+    if on() {
+        h + seam()
+    } else {
+        h
+    }
+}
+
+/// The name over a list, its line's top at `y` (in Studio 28 in, else the caption 12 in).
+pub fn label_any(cv: &mut Canvas, f: &Typography, text: &str, x: f32, y: f32) {
+    if on() {
+        st::words(cv, f, text, X + LABEL_IN, y, W - 2.0 * LABEL_IN, ink_2());
+    } else {
+        parts::note(cv, f, text, x, y, parts::FULL);
+    }
+}
+
+/// What stands above a list's name besides the gap between parts (Studio's 12).
+pub fn label_top() -> f32 {
+    if on() {
+        LABEL_TOP
+    } else {
+        0.0
     }
 }
