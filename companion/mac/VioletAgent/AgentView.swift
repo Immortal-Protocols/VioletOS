@@ -175,13 +175,11 @@ struct AgentScreen: View {
                 .zIndex(1)
                 // under the card the conversation dissolves: a progressive blur that fades out downwards
                 .overlay(alignment: .bottom) {
-                    ZStack {
-                        Rectangle().fill(.ultraThinMaterial)
-                        LinearGradient(colors: [Violet.ground, Violet.ground.opacity(0.2)], startPoint: .top, endPoint: .bottom)
-                    }
-                    .mask(LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .clear, location: 1)], startPoint: .top, endPoint: .bottom))
-                    .frame(height: 30)
-                    .offset(y: 30)
+                    // the ground itself, fading out: no material, so nothing lighter than the page shows (studio: no glass)
+                    LinearGradient(stops: [.init(color: Violet.ground, location: 0), .init(color: Violet.ground.opacity(0), location: 1)],
+                                   startPoint: .top, endPoint: .bottom)
+                    .frame(height: 28)
+                    .offset(y: 28)
                     .allowsHitTesting(false)
                 }
             }
@@ -210,7 +208,6 @@ struct AgentScreen: View {
                     }
                     .animation(Violet.lift, value: state.items.count)
                     .animation(Violet.spring, value: state.live)
-                    .animation(Violet.glide, value: ringAt)
                     .padding(.top, state.mission == nil ? 60 : 22)
                     .padding(.bottom, 24)
                     .frame(maxWidth: Violet.column)
@@ -325,8 +322,8 @@ struct AgentScreen: View {
         AgentRing(mode: ringMode, pulse: (state.streaming?.count ?? 0) + voice.spoken,
                   level: voice.phase == .listening ? voice.ears.level : nil, engine: presence)
             .frame(width: size, height: size)
-            .matchedGeometryEffect(id: "ring", in: space)
-            .transition(.opacity)
+            // it appears where the newest reply is (one engine, so its motion carries on), never travelling there
+            .transition(.opacity.animation(.easeOut(duration: 0.2)))
     }
 
     static func isAgentMessage(_ item: ConversationItem?) -> Bool {
@@ -803,6 +800,8 @@ struct StepPill: View {
     /// a step that wrote code: a small code mark before the check, to say it opens the code
     var opensCode = false
     var codeOpen = false
+    /// drawn inside a tile that is already there (the code step)
+    var bare = false
     /// false: a step that waits for you (no check, no ring)
     var working = true
     var body: some View {
@@ -830,8 +829,9 @@ struct StepPill: View {
         .padding(.vertical, 12)
         .frame(minHeight: Look.current == .studio ? 52 : 44)
         .background(RoundedRectangle(cornerRadius: Look.current == .violet ? 6 : (Look.current == .studio ? 18 : 14), style: .continuous)
-            .fill(done ? Violet.fill : Violet.raised))
+            .fill(bare ? .clear : (done ? Violet.fill : Violet.raised)))
         .frame(maxWidth: 440, alignment: .leading)
+        .contentShape(Rectangle())
     }
 }
 
@@ -845,8 +845,8 @@ private struct BuildRow: View {
     /// opens the app on the phone, when the Mac knows its name there
     var open: (() -> Void)? = nil
     @Environment(\.showPhone) private var showPhone
-    /// the code under the step that wrote it: open unless you close it
-    @State private var codeOpen = true
+    /// the code inside the step that wrote it: closed until you open it
+    @State private var codeOpen = false
 
     var body: some View {
         steps.frame(maxWidth: 440, alignment: .leading)
@@ -865,15 +865,11 @@ private struct BuildRow: View {
             }
             .padding(.bottom, 4)
             ForEach(Array(shownSteps.enumerated()), id: \.offset) { _, step in
-                let writes = Self.writes(step)
-                codeOr(StepPill(text: step, done: true), writes: writes)
+                codeOr(step, done: true, writes: Self.writes(step))
                     .transition(.resolve)
-                if writes, codeOpen, let code = build.code, !running { CodeBlock(code: code, live: false).transition(.opacity) }
             }
             if running {
-                codeOr(StepPill(text: liveStep, done: false), writes: build.code != nil).transition(.resolve)
-                // the code as it is written, line by line, the newest in view
-                if codeOpen, let code = build.code { CodeBlock(code: code, live: true).transition(.opacity) }
+                codeOr(liveStep, done: false, writes: build.code != nil && Self.writes(liveStep)).transition(.resolve)
             }
             if build.status == .done {
                 StepPill(text: build.installed ? "On your phone, with its own tile on Home" : "It goes on your phone once one is connected",
@@ -909,16 +905,26 @@ private struct BuildRow: View {
     private var motion: String { "\(build.status)|\(build.steps.count)|\(build.installed)|\(codeOpen)|\(build.code == nil)" }
     private static func writes(_ step: String) -> Bool { step.lowercased().hasPrefix("wrote") || step.lowercased().hasPrefix("writ") }
 
-    /// a step that wrote code opens and closes the code under it
-    @ViewBuilder private func codeOr(_ pill: StepPill, writes: Bool) -> some View {
-        if writes, build.code != nil {
-            Button { withAnimation(Violet.spring) { codeOpen.toggle() } } label: {
-                StepPill(text: pill.text, done: pill.done, opensCode: true, codeOpen: codeOpen)
+    /// A step that writes code is one tile that opens: closed it says what it is doing, open it holds the code,
+    /// live while it is written. Not a box of its own.
+    @ViewBuilder private func codeOr(_ text: String, done: Bool, writes: Bool) -> some View {
+        if writes, let code = build.code {
+            let shape = RoundedRectangle(cornerRadius: Look.current == .violet ? 6 : (Look.current == .studio ? 18 : 14), style: .continuous)
+            VStack(alignment: .leading, spacing: 0) {
+                Button { withAnimation(Violet.spring) { codeOpen.toggle() } } label: {
+                    StepPill(text: text, done: done, opensCode: true, codeOpen: codeOpen, bare: true)
+                }
+                .buttonStyle(.plain)
+                .help(codeOpen ? "Hide the code" : "Show the code")
+                if codeOpen {
+                    CodeBlock(code: code, live: !done).padding(.bottom, 10)
+                }
             }
-            .buttonStyle(PressScale())
-            .help(codeOpen ? "Hide the code" : "Show the code")
+            .frame(maxWidth: 440, alignment: .leading)
+            .background(shape.fill(done ? Violet.fill : Violet.raised))
+            .clipShape(shape)
         } else {
-            pill
+            StepPill(text: text, done: done)
         }
     }
 
@@ -935,6 +941,14 @@ private struct BuildRow: View {
     private var shownSteps: [String] { Array(build.steps.suffix(3)) }
 
     private var liveStep: String {
+        if let code = build.code, build.detail.hasPrefix("Writing") {
+            let n = code.split(separator: "\n", omittingEmptySubsequences: false).count
+            return "Writing main.py · \(n) line\(n == 1 ? "" : "s")"
+        }
+        return liveWords
+    }
+
+    private var liveWords: String {
         if build.status == .queued { return "Waiting for the builder" }
         let stage = Int(build.position.rounded())
         let words = ["Listening", "Looking in the store", "Writing it", "Building it", "Putting it on your phone", "Sharing it"]
@@ -1024,12 +1038,9 @@ private struct QueueTray: View {
 /// Content fades under the top of the window instead of a line (Apple's scroll edge, where the system has it).
 private struct SoftEdges: ViewModifier {
     func body(content: Content) -> some View {
-        if #available(macOS 26.0, *) {
-            content.scrollEdgeEffectStyle(.soft, for: .top)
-        } else {
-            content.mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.06),
-                                                .init(color: .black, location: 1)], startPoint: .top, endPoint: .bottom))
-        }
+        // a plain fade into the ground at the top edge; the system's soft edge is a blur, and studio has no glass
+        content.mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.05),
+                                            .init(color: .black, location: 1)], startPoint: .top, endPoint: .bottom))
     }
 }
 
@@ -1074,6 +1085,7 @@ private struct MissionBanner: View {
         if builds.contains(where: { $0.status == .running || $0.status == .queued }) { return "Building" }
         if builds.contains(where: { $0.status == .done }) { return "Built · share it to earn" }
         if builds.contains(where: { $0.status == .failed }) { return "Needs you" }
+        if mission.openEnded { return "Choosing the idea" }
         return mission.kind == .apps ? "Starting" : "Planning"
     }
 }
@@ -1223,15 +1235,16 @@ private struct CodeBlock: View {
                 }
             }
             .font(.system(size: 11.5, design: .monospaced))
-            .textSelection(.enabled)
-            .padding(.vertical, 14).padding(.trailing, 16).padding(.leading, 6)
+            .padding(.vertical, 8).padding(.trailing, 18).padding(.leading, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .defaultScrollAnchor(live ? .bottom : .top)
         .defaultScrollAnchor(live ? .bottom : .top, for: .sizeChanges)
-        .frame(width: 440, height: 260)
-        .background(RoundedRectangle(cornerRadius: Look.current == .violet ? 6 : 18, style: .continuous).fill(Violet.fill))
-        .clipShape(RoundedRectangle(cornerRadius: Look.current == .violet ? 6 : 18, style: .continuous))
+        .frame(height: 240)
+        .frame(maxWidth: .infinity)
+        // the lines that scroll under the step's own words fade there, inside the one tile
+        .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.06),
+                                     .init(color: .black, location: 1)], startPoint: .top, endPoint: .bottom))
         .transaction { $0.animation = nil }
     }
 }

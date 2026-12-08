@@ -112,7 +112,8 @@ struct AgentShell<PhonePage: View>: View {
                         newChat: newChat, hide: toggle, rename: { chats.rename($0, to: $1) },
                         delete: { id in withAnimation(Violet.spring) { chats.delete(id); if place == .chat(id) { place = .current } } },
                         open: { tab = .agent },
-                        account: AccountLine(signedIn: state.chatGPT, fix: actions.fix),
+                        account: AccountLine(signedIn: state.chatGPT, fix: actions.fix, name: actions.accountName,
+                                             signIn: actions.signIn, signOut: actions.signOut),
                         settings: { settings = true }, appearance: $appearance)
                     .transition(.move(edge: .leading))
             }
@@ -203,7 +204,12 @@ struct AgentShell<PhonePage: View>: View {
                 .transition(.opacity)
         case .chat(let id):
             if let record = chats.chats.first(where: { $0.id == id }) {
-                AgentScreen(state: record.state, actions: ConversationActions(), draft: .constant(""), newChat: newChat)
+                if actions.resume != nil {
+                    // an earlier chat you can write in: your message takes it up again, where it left off
+                    AgentScreen(state: writable(record), actions: takingUp(record), draft: $draft, newChat: newChat)
+                } else {
+                    AgentScreen(state: record.state, actions: ConversationActions(), draft: .constant(""), newChat: newChat)
+                }
             }
         case .missions:
             MissionsPage(takeOn: takeOn)
@@ -328,10 +334,31 @@ struct AgentShell<PhonePage: View>: View {
         }
         actions.send(m.brief)
         // an app mission is built at once where a phone can build it (your phone, or the emulator paired)
-        if m.kind == .apps, let build = actions.build {
+        if m.kind == .apps, !m.openEnded, let build = actions.build {
             build(m.appTitle, m.text + " " + m.more)
             showPhone()
         }
+    }
+
+    private func writable(_ record: ChatRecord) -> ConversationState {
+        var s = record.state
+        s.readOnly = false
+        s.canCompose = true
+        s.chatGPT = current.chatGPT
+        return s
+    }
+
+    /// The actions of an earlier chat: whatever you send first makes it the current chat again, then is sent.
+    private func takingUp(_ record: ChatRecord) -> ConversationActions {
+        var a = actions
+        let resume = { [actions] in
+            if !current.items.isEmpty { chats.newChat(from: current.items); actions.newChat() }
+            if let r = chats.reopen(record.id) { actions.resume?(r.lines) }
+            place = .current
+        }
+        a.send = { text in resume(); actions.send(text) }
+        a.queue = { text in resume(); actions.send(text) }
+        return a
     }
 
     private func newChat() {
@@ -666,6 +693,10 @@ struct Shortcut: View {
 struct AccountLine {
     var signedIn: Bool?
     var fix: (label: String, run: () -> Void)?
+    /// the ChatGPT account, when signed in
+    var name: String? = nil
+    var signIn: (() -> Void)? = nil
+    var signOut: (() -> Void)? = nil
 }
 
 /// The sidebar's foot: you (your ChatGPT account and the settings) and light, dark or as the Mac is.
@@ -677,8 +708,15 @@ private struct SidebarFoot: View {
     var body: some View {
         HStack(spacing: 6) {
             Menu {
+                if account.signedIn == true {
+                    if let name = account.name { Text("ChatGPT: \(name)") }
+                    if let signOut = account.signOut { Button("Sign out of ChatGPT", action: signOut) }
+                } else if let signIn = account.signIn {
+                    Button("Sign in with ChatGPT…", action: signIn)
+                }
+                Divider()
                 Button("Settings…", action: settings)
-                if let fix = account.fix { Button(fix.label, action: fix.run) }
+                if let fix = account.fix, account.signedIn != false || account.signIn == nil { Button(fix.label, action: fix.run) }
             } label: {
                 HStack(spacing: 10) {
                     Image(systemName: "person.crop.circle").font(.system(size: 20, weight: .light)).foregroundStyle(Violet.ink)
@@ -709,7 +747,7 @@ private struct SidebarFoot: View {
 
     private var line: String {
         switch account.signedIn {
-        case true?: return "ChatGPT · signed in"
+        case true?: return account.name.map { "ChatGPT · \($0)" } ?? "ChatGPT · signed in"
         case false?: return "ChatGPT · not signed in"
         default: return "Account and settings"
         }

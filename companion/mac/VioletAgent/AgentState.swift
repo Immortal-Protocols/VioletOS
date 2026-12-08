@@ -108,6 +108,13 @@ struct ConversationActions {
     var queue: (String) -> Void = { _ in }
     var sendNow: (UUID) -> Void = { _ in }
     var removeQueued: (UUID) -> Void = { _ in }
+    /// takes up an earlier chat (nil: earlier chats can only be read)
+    var resume: (([SavedLine]) -> Void)? = nil
+    /// signs in to ChatGPT, or out of it
+    var signIn: (() -> Void)? = nil
+    var signOut: (() -> Void)? = nil
+    /// the ChatGPT account signed in
+    var accountName: String? = nil
     /// opens an app on the paired phone, by its name there
     var openApp: (String) -> Void = { _ in }
     var stopBuild: (String) -> Void = { _ in }
@@ -288,6 +295,8 @@ struct LiveConversation: View {
             s.notice = mac.notice
         }
         s.chatGPT = model.codexSignIn == .signedIn ? true : (model.codexSignIn == .required ? false : nil)
+        // when ChatGPT on this Mac is the one talking, its own sign-in is the one that counts
+        if useMac { s.chatGPT = mac.status == .signIn ? false : (mac.account != nil || mac.status == .ready ? true : s.chatGPT) }
         if model.textTurnStatus == .interrupted { s.notice = "The chat disconnected before the reply arrived." }
 
         var items: [ConversationItem] = model.lines.map {
@@ -345,6 +354,12 @@ struct LiveConversation: View {
         }
         a.pair = pair
         a.openApp = { model.openOnPhone($0) }
+        if useMac {
+            a.resume = { mac.resume($0) }
+            a.signIn = { mac.signIn() }
+            a.signOut = { mac.signOut() }
+            a.accountName = mac.account
+        }
         a.stopBuild = { id in if mac.builds.contains(where: { $0.id == id }) { mac.stopBuild(id) } else { model.stopBuilder() } }
         a.addModel = { addingModel = true }
         a.pickModel = { id in

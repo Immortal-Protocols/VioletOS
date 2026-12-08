@@ -22,6 +22,8 @@ final class Codex {
     private(set) var thread: String?
     private(set) var activeTurn: String?
     private(set) var model = "gpt-6.2-sol"
+    /// the ChatGPT account signed in, as account/read gives it
+    private(set) var accountEmail: String?
     private var tier = "ultrafast"
     private let workspace: URL
     private let instructions: String
@@ -53,7 +55,11 @@ final class Codex {
     var architecture: String?
     var deniedDirectories: [URL] = []
 
-    init(_ label: String, workspace: URL, instructions: String, tools: [[String: Any]], sandbox: String = "workspace-write", effort: String = "low") {
+    /// false: the standard tier, for answers that should take their time rather than come at once
+    private var fast = true
+
+    init(_ label: String, workspace: URL, instructions: String, tools: [[String: Any]], sandbox: String = "workspace-write", effort: String = "low", fast: Bool = true) {
+        self.fast = fast
         self.label = label
         self.workspace = workspace
         self.instructions = instructions
@@ -131,6 +137,7 @@ final class Codex {
                     return ready("Could not check ChatGPT sign-in: \(err)")
                 }
                 let signedIn = (r?["account"] as? [String: Any])?["type"] as? String == "chatgpt"
+                self.accountEmail = signedIn ? (r?["account"] as? [String: Any])?["email"] as? String : nil
                 account(signedIn)
                 if accountOnly { return ready(nil) }
                 guard signedIn else { return ready("Builder is waiting for ChatGPT sign-in") }
@@ -140,7 +147,7 @@ final class Codex {
                     let chosen = models.first { $0["id"] as? String == self.model } ?? models.first { $0["isDefault"] as? Bool == true }
                     if let m = chosen?["id"] as? String { self.model = m }
                     let tiers = ((chosen?["serviceTiers"] as? [[String: Any]]) ?? []).compactMap { $0["id"] as? String }
-                    self.tier = tiers.contains("ultrafast") ? "ultrafast" : tiers.contains("priority") ? "priority" : "default"
+                    self.tier = self.fast && tiers.contains("ultrafast") ? "ultrafast" : tiers.contains("priority") ? "priority" : "default"
                     if self.isAppAnswerer { ready(nil) } else { self.newThread(ready) }
                 }
             }

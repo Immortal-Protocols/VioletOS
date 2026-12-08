@@ -7,7 +7,7 @@ import Combine
 import SwiftUI
 
 final class MacChat: ObservableObject {
-    struct Line: Identifiable, Equatable {
+    struct Line: Identifiable, Equatable, Codable {
         let id: String; let user: Bool; let text: String; let at: Date
         var proposal: String? = nil, brief: String? = nil
     }
@@ -16,7 +16,12 @@ final class MacChat: ObservableObject {
     static let shared = MacChat(codexHome: AppDelegate.shared.codexHome,
                                 workspace: AppDelegate.shared.support.appendingPathComponent("mac-chat"))
 
-    @Published private(set) var lines: [Line] = []
+    /// the current chat's words, kept on disk so quitting the app never loses them
+    @Published private(set) var lines: [Line] = [] { didSet { if lines != oldValue { saveLines() } } }
+    /// the ChatGPT account this Mac is signed in with (its email), once ChatGPT has started
+    @Published private(set) var account: String?
+    /// an earlier chat taken up again: what was said, for ChatGPT with the next message
+    private var earlier: String?
     @Published private(set) var streaming: String?
     @Published private(set) var thinking: Date?
     @Published private(set) var status: Status = .off
@@ -37,12 +42,16 @@ final class MacChat: ObservableObject {
     static let instructions = """
     You are Violet, the agent of the Violet phone (VioletOS, an open phone system on seL4). You are talking in the \
     Violet app on the user's Mac. Answer in a few plain sentences, as you would say them aloud: no headings, no \
-    tables, no markdown. When they ask for a new app for their phone, say briefly what you would make (one screen, \
-    what a tap does), then end that answer with one last line of exactly this form, which the app turns into a card \
-    with a Build button: BUILD: <short app name> | <one sentence: what it does and how it is used>. Write that line \
-    once per app: never again for an app you already proposed, never in follow-ups, questions or small talk, and \
-    never explain it. The app builds it on their phone or on the VioletOS \
-    emulator once one is paired, so do not say you cannot build. Be warm and direct.
+    tables, no markdown. Think it through before you answer: a good answer matters more than a fast one.
+
+    Building apps: the app shows a card with a Build button only for a line of exactly this form, as the last line \
+    of your answer: BUILD: <short app name> | <one sentence: what it does and how it is used>. Without that line \
+    there is no button, so never say "tap Build" or offer to build without it. Write it when you propose a new app \
+    for their phone (one screen, what a tap does), when they change what an app you proposed should be (with the \
+    new description), when they ask you to build one, and in your first answer to a message that starts with \
+    "Mission:" for an app mission (for their own idea, choose one small, useful app yourself). Do not write it in \
+    answers that only discuss, ask or chat, and never explain the line. The app builds on their phone or on the \
+    VioletOS emulator, so never say you cannot build. Be warm and direct.
     """
 
     /// The answer without its build line, and the app it proposes, if any.
@@ -62,6 +71,18 @@ final class MacChat: ObservableObject {
     init(codexHome: URL, workspace: URL) {
         self.codexHome = codexHome
         self.workspace = workspace
+        // the chat that was open when the app last quit: its words again, and ChatGPT hears them with the next message
+        if let data = try? Data(contentsOf: linesFile), let saved = try? JSONDecoder().decode([Line].self, from: data), !saved.isEmpty {
+            lines = saved
+            earlier = saved.map { ($0.user ? "Me: " : "You: ") + $0.text }.joined(separator: "\n")
+        }
+    }
+
+    private var linesFile: URL { workspace.appendingPathComponent("current-chat.json") }
+
+    private func saveLines() {
+        try? FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+        try? JSONEncoder().encode(lines).write(to: linesFile, options: .atomic)
     }
 
     var busy: Bool { thinking != nil || streaming != nil }
@@ -79,7 +100,8 @@ final class MacChat: ObservableObject {
         let login = CodexLogin(home: codexHome, binary: binary)
         try? login.prepare()
         try? FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
-        let c = Codex("chat", workspace: workspace, instructions: Self.instructions, tools: [], sandbox: "read-only", effort: "low")
+        // ChatGPT's newest model, thinking it through (high effort, the standard tier): a real answer, not an instant one
+        let c = Codex("chat", workspace: workspace, instructions: Self.instructions, tools: [], sandbox: "read-only", effort: "high", fast: false)
         c.onDelta = { [weak self] item, delta in
             guard let self else { return }
             self.partial[item, default: ""] += delta
@@ -123,8 +145,8 @@ final class MacChat: ObservableObject {
         }
         codex = c
         status = .starting
-        c.start(login: login, account: { [weak self] signedIn in
-            if !signedIn { self?.status = .signIn }
+        c.start(login: login, account: { [weak self, weak c] signedIn in
+            if !signedIn { self?.status = .signIn; self?.account = nil } else { self?.account = c?.accountEmail }
         }, ready: { [weak self] error in
             guard let self, self.codex === c else { return }
             if let error {
@@ -157,9 +179,14 @@ final class MacChat: ObservableObject {
     func send(_ text: String) {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        lines.append(Line(id: UUID().uuidString, user: true, text: text, at: Date()))
+        // always after what stands (a chat taken up again is dated from the moment it was)
+        let at = max(Date(), (lines.last?.at ?? .distantPast).addingTimeInterval(0.001))
+        lines.append(Line(id: UUID().uuidString, user: true, text: text, at: at))
         thinking = Date()
-        if status == .ready, let codex { codex.say(text) } else { waiting.append(text); start() }
+        // a chat taken up again: ChatGPT gets what was said before with the first new message
+        let said = earlier.map { "Earlier in this chat:\n\($0)\n\nNow: \(text)" } ?? text
+        earlier = nil
+        if status == .ready, let codex { codex.say(said) } else { waiting.append(said); start() }
     }
 
     /// Cmd-Return: after the answer being written
@@ -189,6 +216,32 @@ final class MacChat: ObservableObject {
         thinking = nil
         queued = []
         partial = [:]
+    }
+
+    /// Takes up an earlier chat: its words stand again and the next message carries them to ChatGPT.
+    func resume(_ saved: [SavedLine]) {
+        newChat()
+        let now = Date()
+        // dated from now, in their order: the current chat shows what was said since it began
+        lines = saved.enumerated().map { i, l in Line(id: UUID().uuidString, user: l.user, text: l.text, at: now.addingTimeInterval(Double(i + 1) * 0.001)) }
+        earlier = saved.map { ($0.user ? "Me: " : "You: ") + $0.text }.joined(separator: "\n")
+    }
+
+    /// Signs this Mac out of ChatGPT (`codex logout` with the app's Codex home).
+    func signOut() {
+        codex?.stop()
+        codex = nil
+        guard let binary = Codex.cloudBinary() else { return }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: binary)
+        p.arguments = ["logout"]
+        p.environment = ProcessInfo.processInfo.environment.merging(["CODEX_HOME": codexHome.path]) { _, new in new }
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try? p.run()
+        p.waitUntilExit()
+        account = nil
+        status = .signIn
     }
 
     /// `codex login` in Terminal, with the app's Codex home; when it ends well, ChatGPT starts.
@@ -282,9 +335,9 @@ final class MacChat: ObservableObject {
 
         The working example, python/tally/main.py:
         \(example)
-        """, tools: [], sandbox: "read-only", effort: "medium")
+        """, tools: [], sandbox: "read-only", effort: "high", fast: false)
         c.onActivity = { [weak self] a in
-            if a == "thinking" { self?.updateBuild(id) { if $0.code.isEmpty { $0.detail = "Reading how Violet apps are made" } } }
+            if a == "thinking" { self?.updateBuild(id) { if $0.code.isEmpty { $0.detail = "Thinking it through" } } }
         }
         // The code arrives a few characters at a time. It reaches the window at most ten times a second, as whole
         // pieces, so the window draws what was written, not every token as it comes.
@@ -309,7 +362,7 @@ final class MacChat: ObservableObject {
                 self.updateBuild(id) { $0.status = .failed; $0.detail = error }
                 return
             }
-            self.updateBuild(id) { $0.detail = "Reading how Violet apps are made" }
+            self.updateBuild(id) { $0.detail = "Thinking it through" }
             c?.say("Write this app: \(title). \(brief)")
         })
     }
@@ -323,7 +376,6 @@ final class MacChat: ObservableObject {
         guard let more = pendingCode.removeValue(forKey: id), !more.isEmpty else { return }
         updateBuild(id) { b in
             if b.code.isEmpty {
-                if !b.steps.contains("Read how Violet apps are made") { b.steps.append("Read how Violet apps are made") }
                 b.detail = "Writing main.py"
                 b.position = 2
             }
@@ -348,7 +400,7 @@ final class MacChat: ObservableObject {
         updateBuild(id) { b in
             b.code = source
             if !b.steps.contains(where: { $0.hasPrefix("Wrote it") }) { b.steps.append("Wrote it: \(lines) lines of Python") }
-            b.detail = "Building it and trying it on a test screen"
+            b.detail = "Checking it on this Mac"
             b.position = 3
         }
         let built = await MacAppBuild.run(b.name, in: b.folder)
@@ -364,7 +416,7 @@ final class MacChat: ObservableObject {
         }
         finishWriter(id)
         updateBuild(id) { b in
-            b.steps.append("Built it and tried it: \(built.check.isEmpty ? "it ran" : built.check)")
+            b.steps.append("Checked it on this Mac")
             b.detail = ""
         }
         guard let install = installers[id] else {
@@ -510,6 +562,10 @@ struct MacConversation: View {
             if !Emulator.shared.on { Emulator.shared.start() }
         }
         a.stopBuild = { chat.stopBuild($0) }
+        a.resume = { chat.resume($0) }
+        a.signIn = { chat.signIn() }
+        a.signOut = { chat.signOut() }
+        a.accountName = chat.account
         a.retryBuild = { id in if let b = chat.builds.first(where: { $0.id == id }) { chat.build(title: b.title, brief: b.brief) } }
         a.addModel = { if chat.status == .signIn { chat.signIn() } else { pair() } }
         if chat.status == .signIn { a.fix = ("Sign in to ChatGPT", { chat.signIn() }) }

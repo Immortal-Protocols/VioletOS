@@ -81,6 +81,16 @@ final class ChatStore: ObservableObject {
         save()
     }
 
+    /// An earlier chat becomes the current one again (it leaves the list; what it said goes back to the agent).
+    func reopen(_ id: UUID) -> ChatRecord? {
+        guard let i = chats.firstIndex(where: { $0.id == id }) else { return nil }
+        let record = chats.remove(at: i)
+        since = Date()
+        mission = record.mission
+        save()
+        return record
+    }
+
     /// The current chat takes on a mission.
     func takeOn(_ missionID: String) {
         mission = missionID

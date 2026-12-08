@@ -17,8 +17,11 @@ struct Mission: Identifiable, Hashable {
     static func named(_ id: String) -> Mission? { all.first { $0.id == id } }
 
     /// the app's own name: A camera app → Camera
+    /// your own idea: the agent shapes it with you first, so nothing is built until you press Build on its card
+    var openEnded: Bool { name == "Whatever you want on it" }
+
     var appTitle: String {
-        if name == "Whatever you want on it" { return "Your app" }
+        if openEnded { return "Your app" }
         var t = name
         for p in ["A ", "An "] where t.hasPrefix(p) { t = String(t.dropFirst(p.count)) }
         if t.hasSuffix(" app") { t = String(t.dropLast(4)) }
@@ -395,6 +398,8 @@ private struct MissionRow: View {
                         .onAppear { detailHeight = g.size.height }
                         .onChange(of: g.size.height) { _, h in detailHeight = h }
                 })
+                // one layer: the boxes and their words fade and move together, never one by one
+                .compositingGroup()
                 .frame(height: open ? detailHeight : 0, alignment: .top)
                 .clipped()
                 .opacity(open ? 1 : 0)
@@ -433,7 +438,6 @@ private struct MissionRow: View {
                 }
                 Text(mission.prompt).font(.system(size: 12, design: .monospaced)).foregroundStyle(Violet.ink)
                     .lineSpacing(3).fixedSize(horizontal: false, vertical: true)
-                    .textSelection(.enabled)
             }
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .leading)
