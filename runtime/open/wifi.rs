@@ -1109,9 +1109,39 @@ impl Wifi {
         }
     }
 
+    fn restore_cellular_from(&mut self, saved: Option<&str>, absent: bool, auto_enable_default: bool) -> bool {
+        let mut pushed = false;
+        if let Some(saved) = saved {
+            self.cell.restored = true;
+            let (en, manual) = parse_cellular_saved(saved);
+            self.cell.desired_enabled = en;
+            self.cell.manual_apn = manual;
+            let cur_mode = if self.cell.probe_only { 2 } else if self.cell.enabled { 1 } else { 0 };
+            if en != cur_mode {
+                self.cell.queue.push_back((CellStep::SetEnable, cell_enable_msg(en)));
+                pushed = true;
+            }
+            if let Some((ref apn, ip)) = self.cell.manual_apn {
+                self.cell.queue.push_back((CellStep::SetApn, cell_apn_msg(apn, ip)));
+                pushed = true;
+            }
+        } else if absent {
+            self.cell.restored = true;
+            if auto_enable_default {
+                self.cell.desired_enabled = 1;
+                let cur_mode = if self.cell.probe_only { 2 } else if self.cell.enabled { 1 } else { 0 };
+                if cur_mode != 1 {
+                    self.cell.queue.push_back((CellStep::SetEnable, cell_enable_msg(1)));
+                    pushed = true;
+                }
+            }
+        }
+        pushed
+    }
+
     fn tick_cellular(&mut self, fs: &Files, now: u64) {
         if !cfg!(fogona_board) && !self.cell.bg_enabled {
-            if fs.contents(CELLULAR_SAVED).is_none() {
+            if fs.with(CELLULAR_SAVED, |_| ()).is_none() {
                 return;
             }
             self.cell.bg_enabled = true;
@@ -1136,20 +1166,13 @@ impl Wifi {
         self.cell.next_poll_ns = now + CELLULAR_POLL_NS;
         let mut pushed = false;
         if !self.cell.restored {
-            self.cell.restored = true;
-            if let Some(saved) = fs.contents(CELLULAR_SAVED).and_then(|d| core::str::from_utf8(d).ok()) {
-                let (en, manual) = parse_cellular_saved(saved);
-                self.cell.desired_enabled = en;
-                self.cell.manual_apn = manual;
-                let cur_mode = if self.cell.probe_only { 2 } else if self.cell.enabled { 1 } else { 0 };
-                if en != cur_mode {
-                    self.cell.queue.push_back((CellStep::SetEnable, cell_enable_msg(en)));
-                    pushed = true;
-                }
-                if let Some((ref apn, ip)) = self.cell.manual_apn {
-                    self.cell.queue.push_back((CellStep::SetApn, cell_apn_msg(apn, ip)));
-                    pushed = true;
-                }
+            let saved = fs.with(CELLULAR_SAVED, |d| core::str::from_utf8(d).ok().map(String::from)).flatten();
+            #[cfg(all(target_os = "none", target_arch = "aarch64"))]
+            let absent = saved.is_none() && fs.absent(CELLULAR_SAVED);
+            #[cfg(not(all(target_os = "none", target_arch = "aarch64")))]
+            let absent = saved.is_none() && fs.stat(CELLULAR_SAVED).is_none();
+            if self.restore_cellular_from(saved.as_deref(), absent, cfg!(fogona_board)) {
+                pushed = true;
             }
         }
 
@@ -1306,12 +1329,12 @@ impl Wifi {
                 if !self.exec_cell_cmd(CellStep::SetEnable, cell_enable_msg(1)) {
                     return String::from("error unavailable\n");
                 }
+                self.cell.restored = true;
                 self.cell.desired_enabled = 1;
                 self.cell.enabled = true;
                 self.cell.probe_only = false;
-                if let Some(f) = fs.writable(CELLULAR_SAVED, true, true, now_s) {
-                    *f = format_cellular_saved(1, self.cell.manual_apn.as_ref()).into_bytes();
-                }
+                let saved = format_cellular_saved(1, self.cell.manual_apn.as_ref());
+                let _ = fs.replace(CELLULAR_SAVED, saved.as_bytes(), now_s);
                 self.refresh_cellular();
                 String::from("ok\n")
             }
@@ -1319,12 +1342,12 @@ impl Wifi {
                 if !self.exec_cell_cmd(CellStep::SetEnable, cell_enable_msg(0)) {
                     return String::from("error unavailable\n");
                 }
+                self.cell.restored = true;
                 self.cell.desired_enabled = 0;
                 self.cell.enabled = false;
                 self.cell.probe_only = false;
-                if let Some(f) = fs.writable(CELLULAR_SAVED, true, true, now_s) {
-                    *f = format_cellular_saved(0, self.cell.manual_apn.as_ref()).into_bytes();
-                }
+                let saved = format_cellular_saved(0, self.cell.manual_apn.as_ref());
+                let _ = fs.replace(CELLULAR_SAVED, saved.as_bytes(), now_s);
                 self.refresh_cellular();
                 String::from("ok\n")
             }
@@ -1332,12 +1355,12 @@ impl Wifi {
                 if !self.exec_cell_cmd(CellStep::SetEnable, cell_enable_msg(2)) {
                     return String::from("error unavailable\n");
                 }
+                self.cell.restored = true;
                 self.cell.desired_enabled = 2;
                 self.cell.enabled = false;
                 self.cell.probe_only = true;
-                if let Some(f) = fs.writable(CELLULAR_SAVED, true, true, now_s) {
-                    *f = format_cellular_saved(2, self.cell.manual_apn.as_ref()).into_bytes();
-                }
+                let saved = format_cellular_saved(2, self.cell.manual_apn.as_ref());
+                let _ = fs.replace(CELLULAR_SAVED, saved.as_bytes(), now_s);
                 self.refresh_cellular();
                 String::from("ok\n")
             }
@@ -1356,9 +1379,8 @@ impl Wifi {
                     if !self.exec_cell_cmd(CellStep::SetApn, cell_apn_msg(apn, fam)) {
                         return String::from("error unavailable\n");
                     }
-                    if let Some(f) = fs.writable(CELLULAR_SAVED, true, true, now_s) {
-                        *f = format_cellular_saved(self.cell.desired_enabled, None).into_bytes();
-                    }
+                    let saved = format_cellular_saved(self.cell.desired_enabled, None);
+                    let _ = fs.replace(CELLULAR_SAVED, saved.as_bytes(), now_s);
                     self.refresh_cellular();
                     return String::from("ok\n");
                 }
@@ -1379,9 +1401,8 @@ impl Wifi {
                 }
                 let pair = (String::from(arg), fam);
                 self.cell.manual_apn = Some(pair.clone());
-                if let Some(f) = fs.writable(CELLULAR_SAVED, true, true, now_s) {
-                    *f = format_cellular_saved(self.cell.desired_enabled, Some(&pair)).into_bytes();
-                }
+                let saved = format_cellular_saved(self.cell.desired_enabled, Some(&pair));
+                let _ = fs.replace(CELLULAR_SAVED, saved.as_bytes(), now_s);
                 self.refresh_cellular();
                 String::from("ok\n")
             }
@@ -1465,5 +1486,51 @@ mod cell_tests {
         assert!(!w.apply_cell_page0(&Message::error(OFFLINE)));
         assert!(!w.cell.available);
         assert_eq!(w.cell_band_bits(), 0);
+    }
+
+    #[test]
+    fn restore_cellular_handles_saved_absent_and_transient_bridge_states() {
+        // 1. Saved ON + manual APN overrides boot probe mode.
+        let mut w1 = Wifi::default();
+        w1.cell.probe_only = true;
+        assert!(w1.restore_cellular_from(Some("enabled=1\nmanual=1\napn=wholesale\nip=4\n"), false, false));
+        assert!(w1.cell.restored);
+        assert_eq!(w1.cell.desired_enabled, 1);
+        assert_eq!(w1.cell.manual_apn, Some((String::from("wholesale"), 4)));
+        assert_eq!(w1.cell.queue.len(), 2);
+        assert!(matches!(w1.cell.queue[0], (CellStep::SetEnable, m) if m.arg == 1));
+        assert!(matches!(w1.cell.queue[1], (CellStep::SetApn, m) if m.arg == 4));
+
+        // 2. Saved OFF overrides boot probe mode and disables cellular.
+        let mut w2 = Wifi::default();
+        w2.cell.probe_only = true;
+        assert!(w2.restore_cellular_from(Some("enabled=0\nmanual=0\n"), false, true));
+        assert!(w2.cell.restored);
+        assert_eq!(w2.cell.desired_enabled, 0);
+        assert_eq!(w2.cell.queue.len(), 1);
+        assert!(matches!(w2.cell.queue[0], (CellStep::SetEnable, m) if m.arg == 0));
+
+        // 3. First boot (absent /data/cellular) on Fogona auto-enables LTE.
+        let mut w3 = Wifi::default();
+        w3.cell.probe_only = true;
+        assert!(w3.restore_cellular_from(None, true, true));
+        assert!(w3.cell.restored);
+        assert_eq!(w3.cell.desired_enabled, 1);
+        assert_eq!(w3.cell.queue.len(), 1);
+        assert!(matches!(w3.cell.queue[0], (CellStep::SetEnable, m) if m.arg == 1));
+
+        // 4. First boot (absent /data/cellular) on non-Fogona leaves boot probe mode alone.
+        let mut w4 = Wifi::default();
+        w4.cell.probe_only = true;
+        assert!(!w4.restore_cellular_from(None, true, false));
+        assert!(w4.cell.restored);
+        assert!(w4.cell.queue.is_empty());
+
+        // 5. Transient bridge failure (not present and not absent) retries on the next tick.
+        let mut w5 = Wifi::default();
+        w5.cell.probe_only = true;
+        assert!(!w5.restore_cellular_from(None, false, true));
+        assert!(!w5.cell.restored);
+        assert!(w5.cell.queue.is_empty());
     }
 }
