@@ -565,7 +565,7 @@ fn main() {
         let wait = if !focused {
             // behind another application: thirty times a second while it plays, for Home's tile
             Duration::from_millis(if is_playing { 33 } else { 500 })
-        } else if face.native && (face.animating() || sliding.is_some() || ((is_playing || held.is_some()) && view == View::NowPlaying) || (dirty && !drew)) {
+        } else if face.native && (face.animating() || face.live_due() || sliding.is_some() || ((is_playing || held.is_some()) && view == View::NowPlaying) || (dirty && !drew)) {
             // what moves, the player's reels and scale included, on the panel's grid (perf-9:
             // a fixed 16 ms beat against it, frames came 16 ms plus the drawing apart)
             let due = violet::frame::due();
@@ -1117,6 +1117,11 @@ fn main() {
                         }
                         kit::slide(&mut frame, &stage.px, &pane.px, (off * violet::faceplate::SCALE).round() as i32, from_right);
                         screen.show_all(&frame);
+                    }
+                    // (Studio) only the drawings' boil, the ring, the pictures of what plays have a new frame
+                    None if !touched && face.live_only(&scene) => {
+                        carry_shown = false;
+                        face.live_frame(&mut frame, &scene, &mut screen)
                     }
                     None if animate_only => {
                         carry_shown = false;

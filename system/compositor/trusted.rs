@@ -227,6 +227,13 @@ pub fn prompt_rect(button: u8) -> [u32; 4] {
 pub fn prompt_hit(x: i32, y: i32) -> Option<u8> {
     [DENY, ALLOW].into_iter().find(|&b| inside(prompt_rect(b), x, y))
 }
+/// Studio's keys (Faceplate os/system.js `allow` and `pairPrompt`): one under the other at the
+/// foot, 4 apart, the one that allows first; a pairing's 336 x 64 under its card, the others
+/// 320 x 63 in it (device px: scale 2).
+pub fn studio_rect(button: u8, pair: bool) -> [u32; 4] {
+    let (x, y, h) = if pair { (24, 1312, 128) } else { (40, 1300, 126) };
+    [x, if button == ALLOW { y } else { y + h + 8 }, WIDTH - 2 * x, h]
+}
 
 // ---- the passcode ----
 //
@@ -707,7 +714,8 @@ impl Ask {
         let mut title = [0u8; TITLE];
         let mut len = 0;
         for &b in name.iter().take_while(|&&b| b != 0).take(TITLE) {
-            title[len] = clean(b);
+            // (small letters kept for Studio's prompts; the old look prints capitals)
+            title[len] = if b.is_ascii_lowercase() { b } else { clean(b) };
             len += 1;
         }
         Ask { pid, cap, title, len, installed, code: [0; 6], kind: 0, by: 0 }
@@ -766,6 +774,8 @@ pub struct Ui {
     pub taps: Taps,
     /// The overlay `taps` was armed for (`arm`, when it is drawn).
     armed: Mode,
+    /// Prompts in Studio (the Open Runtime's SYNC: the look's `form`).
+    pub studio: bool,
 }
 
 /// What the band shows, to redraw it when any of it changes: the overlay,
@@ -778,7 +788,7 @@ pub fn band_key(mode: Mode, pid: u32, path: &[u8], indicators: u32) -> [u32; 4] 
 
 impl Ui {
     pub fn new() -> Ui {
-        Ui { pass: Pass::new(), prompt: None, answer: None, answer_by: 0, taps: Taps::default(), armed: Mode::App }
+        Ui { pass: Pass::new(), prompt: None, answer: None, answer_by: 0, taps: Taps::default(), armed: Mode::App, studio: false }
     }
     /// The overlay now up has just been drawn: its buttons arm from `now`.
     /// `held`: a finger is on the glass.
@@ -838,7 +848,10 @@ impl Ui {
         let target = match mode {
             Mode::Lock | Mode::Entry if self.pass.keyboard => kb_hit(x, y, mode == Mode::Entry),
             Mode::Lock | Mode::Entry => pad_hit(x, y, mode == Mode::Entry),
-            Mode::Prompt => prompt_hit(x, y),
+            Mode::Prompt => match self.prompt {
+                Some(p) if self.studio => [DENY, ALLOW].into_iter().find(|&b| inside(studio_rect(b, p.cap == CAP_PAIR), x, y)),
+                _ => prompt_hit(x, y),
+            },
             Mode::App => return 0,
         };
         // An overlay raised since the last was armed (and not drawn yet):

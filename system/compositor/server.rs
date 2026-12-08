@@ -691,6 +691,8 @@ pub struct Display {
     dirty: bool,
     /// A prompt over the lock screen or the pad: clear what they drew.
     clear: bool,
+    /// A prompt over the app, not drawn yet: Studio lays its scrim over the app first (once).
+    scrim: bool,
     /// Seconds of back-off last drawn.
     wait: u64,
     /// For the Open Runtime's next SYNC: EV_* bits, and the pid answered.
@@ -783,6 +785,7 @@ impl Display {
             shown: Mode::App,
             dirty: true,
             clear: false,
+            scrim: false,
             wait: 0,
             events: 0,
             answered: 0,
@@ -1201,6 +1204,10 @@ impl Display {
         self.voice.update(m.tail[4], m.tail[5], m.tail[6]);
         self.island.update([m.data[28], m.data[29], m.data[30], m.data[31]], m.tail[4] & VOICE_ACTIVE != 0);
         self.drop_top = m.tail[7] & 1 != 0;
+        // (never while a prompt is up: its keys stay where they were drawn)
+        if self.ui.prompt.is_none() {
+            self.ui.studio = m.tail[7] & 2 != 0;
+        }
         self.work(hw, now);
         let _ = self.idle(now);
         Message::result(0)
@@ -1630,6 +1637,7 @@ impl Display {
             self.ui.arm(now, self.down || self.ui.taps.held);
             self.dirty = true;
             self.clear = mode == Mode::Prompt && from != Mode::App;
+            self.scrim = mode == Mode::Prompt && from == Mode::App;
             self.band_press = None;
         }
         let wait = self.ui.pass.not_before.saturating_sub(now).div_ceil(1_000_000_000);
@@ -2344,15 +2352,22 @@ impl Display {
         if mode != Mode::App && self.dirty {
             self.dirty = false;
             let t0 = hw.ticks();
-            let was_clear = self.clear;
+            // Studio's prompt lies over all of the app's rows (its scrim reads them): the buffer
+            // as it will be shown, all of it written again
+            let studio = mode == Mode::Prompt && self.ui.studio;
+            if studio {
+                hw.scanout_sync_back();
+            }
+            let was_clear = self.clear || studio;
             let (y0, y1) = {
                 let mut pen = Pen::new(&mut *hw, clip);
                 if mode == Mode::Prompt {
                     let clear = core::mem::take(&mut self.clear);
+                    let scrim = core::mem::take(&mut self.scrim);
                     if let Some(ask) = self.ui.prompt.as_ref() {
-                        ui::prompt(&mut pen, ask, clear);
+                        ui::prompt(&mut pen, ask, clear, studio.then_some(scrim));
                     }
-                    if clear { (BAND_H, H) } else { (trusted::PROMPT_Y, trusted::PROMPT_Y + trusted::PROMPT_H) }
+                    if was_clear { (BAND_H, H) } else { (trusted::PROMPT_Y, trusted::PROMPT_Y + trusted::PROMPT_H) }
                 } else {
                     ui::overlay(&mut pen, &self.ui, mode, self.wait, self.counts.0, self.counts.1);
                     (BAND_H, H)

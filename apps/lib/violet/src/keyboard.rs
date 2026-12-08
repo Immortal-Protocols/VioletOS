@@ -484,6 +484,10 @@ impl Keyboard {
         // screen too (faceplate owner-agent-typing): #E8E8E8, white letters, flat function keys,
         // the key that sends near black
         let studio = look.settings.studio();
+        // (9 Dec) under the agent's black screen the light tray (#E8E8E8, white keys); on a white page the
+        // grey one (#C8C8C8, keys in the tiles' #F0F0F0, function keys #D4D4D4): both as the design draws them
+        // (owner-agent-typing, owner-keyboard)
+        let under_agent = opposite;
         let opposite = opposite && !studio;
         let (ground, boxes) = if opposite { (&look.opposite_part, &look.opposite_part) } else { (&look.boxes, &look.boxes) };
         #[cfg(all(target_os = "macos", violet_mac_host))]
@@ -499,7 +503,7 @@ impl Keyboard {
         // are concentric
         let top = TOP + (drop * fp::SCALE) as i32;
         let r = TRAY_CORNER;
-        let tray = if studio { 0xFFE8E8E8 } else { ground.recess };
+        let tray = if studio { if under_agent { 0xFFE8E8E8 } else { 0xFFC8C8C8 } } else { ground.recess };
         c.round_rect(Rect::new(0, top, W as i32, top + 2 * r), r as f32, tray);
         c.fill(Rect::new(0, top + r, W as i32, c.bounds().y1), tray);
         let upper = self.page == Page::Letters && self.shift != Shift::Off;
@@ -513,10 +517,10 @@ impl Keyboard {
                 match (strong, function, down) {
                     (true, _, true) => 0xFF424242,
                     (true, _, _) => 0xFF1C1C1C,
-                    (_, true, true) => 0xFFD4D4D4,
-                    (_, _, true) => 0xFFE0E0E0,
-                    (_, true, _) => 0xFFE8E8E8,
-                    _ => 0xFFFFFFFF,
+                    (_, true, true) => if under_agent { 0xFFD4D4D4 } else { 0xFFB4B4B4 },
+                    (_, _, true) => if under_agent { 0xFFE0E0E0 } else { 0xFFDCDCDC },
+                    (_, true, _) => if under_agent { 0xFFE8E8E8 } else { 0xFFD4D4D4 },
+                    _ => if under_agent { 0xFFFFFFFF } else { 0xFFF0F0F0 },
                 }
             } else {
                 match (strong, function, down) {

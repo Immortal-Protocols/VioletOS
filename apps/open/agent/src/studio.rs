@@ -319,12 +319,12 @@ pub(super) fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, no
     // the system's keyboard in its own (Studio) dress; under the agent's screen nothing of the
     // agent's edge goes round it (the owner, 8 Dec)
     if up >= 1. {
-        edit.keys.draw(cv, fonts)
+        edit.keys.draw_dark(cv, fonts)
     } else if up > 0. {
         let down = fp::px((1. - up) * violet::keyboard::HEIGHT);
         let mut s = edit.scratch(cv.w, cv.h);
         motion::raised(&mut s, cv, violet::keyboard::TOP, down, violet::keyboard::TRAY_CORNER);
-        edit.keys.draw(&mut s, fonts);
+        edit.keys.draw_dark(&mut s, fonts);
         motion::lowered(cv, &s, violet::keyboard::TOP, down);
     }
     // the plus key's menu opens above it
