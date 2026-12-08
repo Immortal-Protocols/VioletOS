@@ -258,6 +258,7 @@ test-unit:
 	cc -std=gnu11 -O1 -Wall -Wextra system/supervisor/test_open_recover.c -o build/tests/tcbsplit/open_recover
 	build/tests/tcbsplit/open_recover
 	python3 tools/test_open_contain.py
+	python3 tools/test_plain_path.py
 	@mkdir -p build/tests/abi
 	"$(HOST_RUSTC)" --edition=2021 --test -O runtime/open/tests/abi_host.rs -o build/tests/abi/host
 	build/tests/abi/host

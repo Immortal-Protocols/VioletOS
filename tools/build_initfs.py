@@ -174,7 +174,11 @@ def cargo_build_env(arch):
         f"AR_{key}": str(bins[0] / "llvm-ar"),
         f"CFLAGS_{key}": a["cflags"],
         f"CARGO_TARGET_{key.upper()}_LINKER": str(lld),
-        f"CARGO_TARGET_{key.upper()}_RUSTFLAGS": " ".join(["-C", "linker-flavor=ld.lld", *a["cpu"], *pie_flags(rustc, arch=arch)]),
+        # Cargo splits CARGO_TARGET_<triple>_RUSTFLAGS on spaces, and the start
+        # files' paths may have some; the encoded form is split on \x1f only.
+        # With --target (every caller passes it) it applies to the target's
+        # crates alone, not to build scripts.
+        "CARGO_ENCODED_RUSTFLAGS": "\x1f".join(map(str, ["-C", "linker-flavor=ld.lld", *a["cpu"], *pie_flags(rustc, arch=arch)])),
         "CARGO_TARGET_DIR": str(ROOT / "build/open-cargo"),
         "RUSTC": str(rustc),
     })
@@ -405,9 +409,12 @@ def musl_loader(arch="aarch32"):
     # A loader built before LOADER_SEGMENTS (or from other sources) is redone whole.
     if work.exists():
         shutil.rmtree(work)
+    t = t.plain()   # musl's configure and Makefile split paths with spaces
+    work = t.work / "musl-shared"
     source = loader_source(build_python.fetch(build_python.MUSL, t.work), t.work / "musl-loader-src")
     b = build_python.ndk_bin()
-    builtins = build_python.builtins_for(t, b)
+    builtins = build_python.plain(build_python.builtins_for(t, b))
+    b = build_python.plain(b)
     tools = {"AR": str(b / "llvm-ar"), "RANLIB": str(b / "llvm-ranlib")}
     work.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, CC=f"{b / 'clang'} {t.flags}", **tools)

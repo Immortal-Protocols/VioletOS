@@ -22,6 +22,7 @@ import gzip
 import io
 import os
 import py_compile
+import shutil
 import stat
 import struct
 import subprocess
@@ -36,7 +37,10 @@ import build_initfs  # noqa: E402
 import build_python  # noqa: E402
 
 FONT = ROOT / "build/violet-font.bin"
-HOST_PYTHON = os.environ.get("VIOLET_HOST_PYTHON", "/opt/homebrew/bin/python3.12")
+# Homebrew's python3.12, else the first python3.12 on PATH (as tools/build_python.py looks).
+HOST_PYTHON = os.environ.get("VIOLET_HOST_PYTHON") or next(
+    (p for p in ("/opt/homebrew/bin/python3.12", shutil.which("python3.12")) if p and Path(p).exists()),
+    "/opt/homebrew/bin/python3.12")
 # Parts of the standard library that need what the phone lacks (a terminal,
 # Tk, a compiler, pip) or that only test CPython.
 # violet.py is shipped alongside its font atlas and should resolve there.
@@ -61,7 +65,7 @@ ENCODINGS = {"__init__.py", "aliases.py", "utf_8.py", "utf_8_sig.py", "ascii.py"
 def font():
     """The glyph atlas from apps/lib/violet/examples/font_atlas.rs."""
     if not FONT.exists():
-        rustc, _ = build_initfs.toolchain()
+        rustc, _ = build_initfs.toolchain(build_initfs.app()["target"])   # any toolchain the build has: this runs on the Mac
         env = dict(os.environ, RUSTC=str(rustc), CARGO_HOME=str(ROOT / "build/cargo-home"))
         subprocess.run([str(rustc.parent / "cargo"), "run", "-q", "--release", "--example", "font_atlas", "-p", "violet",
                         "--target-dir", str(ROOT / "build/open-cargo-host"), "--", str(FONT)],
