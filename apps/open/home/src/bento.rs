@@ -209,6 +209,11 @@ pub fn pack(apps: &[App], sizes: &HashMap<String, TileSize>, index: bool) -> Vec
 }
 
 pub fn field() -> Rect {
+    if fp::studio::on() {
+        // (9 Dec, Studio: os/looks.css `.os-searchbar`, owner-keyboard) one field 336 × 52, radius
+        // 23, the round black microphone key inside its right end
+        return fp::bounds(layout::MARGIN, FIELD_Y, DECK, STUDIO_FIELD_H);
+    }
     fp::bounds(
         layout::MARGIN,
         FIELD_Y,
@@ -218,6 +223,9 @@ pub fn field() -> Rect {
 }
 
 pub fn mic() -> Rect {
+    if fp::studio::on() {
+        return fp::bounds(WIDTH - layout::MARGIN - 4.0 - STUDIO_MIC, FIELD_Y + 4.0, STUDIO_MIC, STUDIO_MIC);
+    }
     fp::bounds(
         WIDTH - layout::MARGIN - size::CONTROL_MD,
         FIELD_Y,
@@ -225,6 +233,17 @@ pub fn mic() -> Rect {
         size::CONTROL_MD,
     )
 }
+
+/// Studio's search field: its height, its corner, the microphone key's side, where its words
+/// begin, and its clear key (a grey disc 22 across at the right end of the words).
+const STUDIO_FIELD_H: f32 = 52.0;
+const STUDIO_FIELD_R: f32 = 23.0;
+const STUDIO_MIC: f32 = 44.0;
+const STUDIO_WORDS_X: f32 = 62.0;
+const STUDIO_CLEAR: (f32, f32) = (281.0, 11.0);
+/// The applications search offers before anything is typed, after the ones used last
+/// (os/shell.js `CORE`).
+const CORE: [&str; 15] = ["music", "recorder", "calculator", "compass", "notes", "maps", "arcade", "chess", "meld", "health", "pixels", "missions", "myviolet", "store", "settings"];
 
 pub struct Home {
     pub fonts: Typography,
@@ -465,11 +484,26 @@ impl Home {
 
     fn results(&self, apps: &[App]) -> Vec<usize> {
         let query = self.query.trim().to_lowercase();
+        if query.is_empty() && fp::studio::on() {
+            // (os/shell.js: the four used last, then the system's own in its order)
+            let alias = |n: &str| match n { "locomo" => "music", "faceplate-notes" => "notes", "violet-repos" => "store", o => o }.to_string();
+            let rank = |a: &App| {
+                let n = alias(&a.name);
+                match self.layout.recent.iter().position(|r| alias(r) == n) {
+                    Some(k) => k,
+                    None => 100 + CORE.iter().position(|c| *c == n).unwrap_or(100),
+                }
+            };
+            let mut all: Vec<usize> = (0..apps.len()).filter(|&i| !apps[i].name.starts_with(crate::edit::SUGGEST)).collect();
+            all.sort_by_key(|&i| (rank(&apps[i]), i));
+            all.truncate(4);
+            return all;
+        }
         let mut hits: Vec<_> = apps
             .iter()
             .enumerate()
             .filter_map(|(i, app)| {
-                let name = crate::ui::display_label(app).to_lowercase();
+                let name = crate::edit::renamed(&app.name).unwrap_or_else(|| crate::ui::display_label(app).to_string()).to_lowercase();
                 name.find(&query).map(|pos| (pos, i))
             })
             .collect();
@@ -495,7 +529,15 @@ impl Home {
         if let Some(dy) = bar {
             let f = field().offset(0, dy);
             // the clear key: a square the field's height at its right end, shown with text
-            if !self.query.is_empty() && f.contains(x, y) && x >= f.x1 - fp::px(size::CONTROL_MD) {
+            if fp::studio::on() {
+                if mic().offset(0, dy).contains(x, y) {
+                    return Some(crate::ui::MIC);
+                }
+                let c = fp::px(STUDIO_CLEAR.0);
+                if !self.query.is_empty() && f.contains(x, y) && (c - fp::px(22.0)..mic().x0).contains(&x) {
+                    return Some(CLEAR);
+                }
+            } else if !self.query.is_empty() && f.contains(x, y) && x >= f.x1 - fp::px(size::CONTROL_MD) {
                 return Some(CLEAR);
             }
             if f.contains(x, y) {
@@ -658,6 +700,18 @@ impl Home {
             let field = field().offset(0, dy);
             let top = field.y0 as f32 / fp::SCALE;
             canvas.set_clip(previous.intersect(clip).intersect(Rect::new(0, if self.searching { fp::px(device::HANDSET.safe_top) } else { 0 }, violet::W as i32, violet::H as i32)));
+            if fp::studio::on() {
+                self.draw_studio_field(canvas, state, field, dy);
+                canvas.set_clip(previous.intersect(clip));
+                if !self.still && (self.editing || self.foot.shown()) {
+                    self.draw_done(canvas);
+                }
+                if let Some(sheet) = &state.sheet {
+                    crate::sheet::draw_sheet(canvas, &self.fonts, sheet, sheet.bar(std::time::Instant::now()));
+                }
+                canvas.set_clip(previous);
+                return;
+            }
             // Home's field in the tiles' own tone (the owner, 3 December: "search bar should
             // have same colour as the widgets"; round 23's key-field stays for the fields set
             // among other boxes in the applications)
@@ -772,8 +826,10 @@ impl Home {
         let name = picture(&app.name);
         // the box, the name, the lamp and the picture are the tile's own (tile.rs, which the
         // Arcade draws its tiles with too)
+        // (a name its owner gave it, from the hold menu's Rename)
+        let renamed = crate::edit::renamed(&app.name);
         let face = crate::tile::Face {
-            label: crate::ui::display_label(app),
+            label: renamed.as_deref().unwrap_or_else(|| crate::ui::display_label(app)),
             picture: name,
             frame: fp::film_frame(name, self.motion_ms - 60.0 * i as f64, running),
             live: self.live.get(&app.name),
@@ -810,6 +866,10 @@ impl Home {
     pub fn draw_key(&self, canvas: &mut Canvas, r: Rect, cell: Cell, visible: Rect, key_scale: f32) {
         let ground = &fp::look().ground;
         canvas.set_clip(visible);
+        if fp::studio::on() {
+            draw_studio_key(canvas, key_rect(r, cell), cell, key_scale, false);
+            return;
+        }
         {
             let key = key_rect(r, cell);
             let (kx, ky) = (key.x0 as f32 / fp::SCALE, key.y0 as f32 / fp::SCALE);
@@ -929,7 +989,51 @@ impl Home {
     }
 
     /// Search's caret, after what was typed in the field at rest (device px).
+    /// Studio's field (owner-keyboard): the grey field, a magnifier, the words (the name grey
+    /// before anything is typed), the clear disc with something typed, the round black key.
+    fn draw_studio_field(&self, canvas: &mut Canvas, state: &State, field: Rect, dy: i32) {
+        use fp::studio as st;
+        let top = field.y0 as f32 / fp::SCALE;
+        canvas.round_rect(field, STUDIO_FIELD_R * fp::SCALE, st::TILE);
+        // the magnifier: a ring 5 across its line, 1.5 wide, and its handle down to the right
+        let (cx, cy) = (41.75 * fp::SCALE, (top + 24.75) * fp::SCALE);
+        let ink = 0xFF3C3C3C;
+        canvas.ring(cx, cy, 5.0 * fp::SCALE, 1.5 * fp::SCALE, ink);
+        let k = 5.0 * std::f32::consts::FRAC_1_SQRT_2 * fp::SCALE;
+        canvas.line(cx + k, cy + k, cx + k + 4.2 * fp::SCALE, cy + k + 4.2 * fp::SCALE, 1.5 * fp::SCALE, ink);
+        let placeholder = self.query.is_empty();
+        let style = st::text_style();
+        let words_top = top + (STUDIO_FIELD_H - style.line) / 2.0;
+        let was = canvas.clip();
+        canvas.set_clip(was.intersect(fp::bounds(STUDIO_WORDS_X, top, STUDIO_CLEAR.0 - 14.0 - STUDIO_WORDS_X, STUDIO_FIELD_H).offset(0, 0)));
+        self.fonts.label(canvas, style, if placeholder { "Search or ask" } else { &self.query }, STUDIO_WORDS_X, words_top, if placeholder { st::TILE_INK } else { st::INK });
+        canvas.set_clip(was);
+        if !placeholder {
+            let (x, r) = STUDIO_CLEAR;
+            let pressed = state.pressed == Some(CLEAR);
+            let (ccx, ccy) = (x * fp::SCALE, (top + STUDIO_FIELD_H / 2.0) * fp::SCALE);
+            canvas.circle(ccx, ccy, r * fp::SCALE, if pressed { 0xFF8C8C8C } else { 0xFFA8A8A8 });
+            let a = 3.5 * fp::SCALE;
+            canvas.line(ccx - a, ccy - a, ccx + a, ccy + a, 1.5 * fp::SCALE, 0xFFFFFFFF);
+            canvas.line(ccx + a, ccy - a, ccx - a, ccy + a, 1.5 * fp::SCALE, 0xFFFFFFFF);
+            if self.searching && !self.no_caret {
+                canvas.fill(self.caret().offset(0, dy), st::INK);
+            }
+        }
+        let mic = mic().offset(0, dy);
+        let pressed = state.pressed == Some(crate::ui::MIC);
+        let (mx, my) = ((mic.x0 + mic.x1) as f32 / 2.0, (mic.y0 + mic.y1) as f32 / 2.0);
+        canvas.round_rect(mic, STUDIO_MIC / 2.0 * fp::SCALE, if pressed { st::KEY_PRESSED } else { st::KEY });
+        fp::icon(canvas, "mic", mx / fp::SCALE - 10.0, my / fp::SCALE - 10.0, 20.0, st::ON_KEY);
+    }
+
     pub fn caret(&self) -> Rect {
+        if fp::studio::on() {
+            let top = field().y0 as f32 / fp::SCALE;
+            let style = fp::studio::text_style();
+            let x = STUDIO_WORDS_X + if self.query.is_empty() { 0.0 } else { self.fonts.width(style, &self.query) + 1.0 };
+            return fp::bounds(x, top + (STUDIO_FIELD_H - style.line) / 2.0, 1.5, style.line);
+        }
         let top = field().y0 as f32 / fp::SCALE;
         let x = layout::MARGIN + space::S16 + if self.query.is_empty() { 0.0 } else { self.fonts.width(fp::t().label, &self.query) };
         fp::bounds(x, top + (size::CONTROL_MD - fp::t().label.line) / 2.0 - 1.0, 1.5, fp::t().label.line + 2.0)
@@ -939,6 +1043,13 @@ impl Home {
     /// open: its last frame is search without the caret). Returns where it was drawn.
     pub fn draw_caret(&self, canvas: &mut Canvas) -> Rect {
         let r = self.caret();
+        // (Studio: black, and only once something is typed, as the reference shows the field)
+        if fp::studio::on() {
+            if !self.query.is_empty() {
+                canvas.fill(r, fp::studio::INK);
+            }
+            return r;
+        }
         canvas.fill(r, fp::look().boxes.accent);
         r
     }
@@ -1096,10 +1207,51 @@ pub fn field_fill() -> violet::Color {
 
 /// The key in a tile's corner that changes its size, for a tile whose box is `r`.
 pub fn key_rect(r: Rect, cell: Cell) -> Rect {
+    if fp::studio::on() {
+        // (9 Dec, Studio: `interactions.editKey`) a white key 56 × 36, 14 in from the tile's top
+        // right corner; on a one-row tile in its middle, 14 from the right
+        let (w, h) = (fp::px(EDIT_KEY.0), fp::px(EDIT_KEY.1));
+        let inset = fp::px(EDIT_KEY_INSET);
+        let top = if cell.height == 1 { r.y0 + (r.height() - h) / 2 } else { r.y0 + inset };
+        return Rect::new(r.x1 - inset - w, top, r.x1 - inset, top + h);
+    }
     let side = fp::px(space::S24);
     let inset = fp::px(if cell.height == 1 { space::S12 } else { space::S8 });
     let top = if cell.height == 1 { r.y0 + (r.height() - side) / 2 } else { r.y0 + inset };
     Rect::new(r.x1 - fp::px(space::S32 - space::S2) - inset, top, r.x1 - inset, top + side)
+}
+
+/// Studio's size key (os/looks.css `.os-sz`, `interactions.editKey`): its size, how far in from
+/// the tile's corner, its squares, their pitch, and how far beyond it a touch still takes it.
+pub const EDIT_KEY: (f32, f32) = (56.0, 36.0);
+pub const EDIT_KEY_INSET: f32 = 14.0;
+const EDIT_KEY_CELL: f32 = 5.0;
+const EDIT_KEY_PITCH: f32 = 8.0;
+pub const EDIT_KEY_REACH: f32 = 12.0;
+const EDIT_KEY_PRESSED: violet::Color = 0xFFE8E8E8;
+/// The squares a tile does not take: black at 22 % on the white key.
+const EDIT_KEY_DIM: violet::Color = 0xFFC7C7C7;
+
+/// Where a touch takes the size key of a tile whose key is `key` (Studio: 12 beyond it).
+pub fn key_reach(key: Rect) -> Rect {
+    key.inset(-if fp::studio::on() { fp::px(EDIT_KEY_REACH) } else { 8 * 2 })
+}
+
+/// Studio's size key in `key` (device px), `scale` times its size about its middle: a white key
+/// (pressed #E8E8E8), radius 18, and in it the grid of four by two 5 pt squares 3 apart, the
+/// ones the tile takes black.
+pub fn draw_studio_key(canvas: &mut Canvas, key: Rect, cell: Cell, scale: f32, pressed: bool) {
+    let (cx, cy) = ((key.x0 + key.x1) as f32 / (2.0 * fp::SCALE), (key.y0 + key.y1) as f32 / (2.0 * fp::SCALE));
+    let (w, h) = (EDIT_KEY.0 * scale, EDIT_KEY.1 * scale);
+    canvas.round_rect(fp::bounds(cx - w / 2.0, cy - h / 2.0, w, h), h / 2.0 * fp::SCALE, if pressed { EDIT_KEY_PRESSED } else { 0xFFFFFFFF });
+    let (gw, gh) = (3.0 * EDIT_KEY_PITCH + EDIT_KEY_CELL, EDIT_KEY_PITCH + EDIT_KEY_CELL);
+    for row in 0..2 {
+        for col in 0..4 {
+            let lit = row < cell.height && col < cell.width;
+            let (sx, sy) = (cx + (col as f32 * EDIT_KEY_PITCH - gw / 2.0) * scale, cy + (row as f32 * EDIT_KEY_PITCH - gh / 2.0) * scale);
+            canvas.round_rect(fp::bounds(sx, sy, EDIT_KEY_CELL * scale, EDIT_KEY_CELL * scale), 1.5 * fp::SCALE * scale, if lit { 0xFF000000 } else { EDIT_KEY_DIM });
+        }
+    }
 }
 
 struct FootFrame {

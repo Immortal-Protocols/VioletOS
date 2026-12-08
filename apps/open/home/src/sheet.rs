@@ -182,7 +182,7 @@ impl Sheet {
 
     /// How far below its place the row is drawn (device px).
     pub fn drop_px(&self) -> i32 {
-        (self.y.value.clamp(0.0, 1.0) * (H as i32 - GRAB.y0) as f32).round() as i32
+        (self.y.value.clamp(0.0, 1.0) * (H as i32 - grab().y0) as f32).round() as i32
     }
 
     /// How much of the scrim is laid, 0 to 1.
@@ -195,16 +195,58 @@ impl Sheet {
 /// 251 wide, 81 high (`power.height`), its foot 12 over the glass's; the square Cancel key of
 /// the same height 4 beside it; the sheet's grab 10 over them.
 const ROW_Y: f32 = 707.0;
-pub const KEY: Rect = Rect::new(24, 1414, 24 + 502, 1414 + 162);
-pub const CANCEL: Rect = Rect::new(534, 1414, 534 + 162, 1414 + 162);
-const GRAB: Rect = Rect::new(328, 1394, 328 + 64, 1394 + 8);
+const KEY_FACEPLATE: Rect = Rect::new(24, 1414, 24 + 502, 1414 + 162);
+const CANCEL_FACEPLATE: Rect = Rect::new(534, 1414, 534 + 162, 1414 + 162);
+const GRAB_FACEPLATE: Rect = Rect::new(328, 1394, 328 + 64, 1394 + 8);
 /// What a frame of the sheet at rest redraws: the grab, the key and Cancel.
-pub const CARD: Rect = Rect::new(0, 1380, W as i32, H as i32);
+const CARD_FACEPLATE: Rect = Rect::new(0, 1380, W as i32, H as i32);
+
+/// (9 Dec) Studio's power sheet (faceplate os/looks.css `.sy-power`, owner-power): a white card
+/// 12 in from the sides, radius 27, padding 8, its foot 12 over the glass's; in it the black
+/// "Hold to power off" (63 high, radius 19, the power icon at its right) whose fill turns the one
+/// red while it is held, and under it, 4 apart, a grey Cancel of the same size; the grab 8 over
+/// the card; the page under it dimmed 18 %.
+mod studio {
+    use violet::Rect;
+    const fn r(x: i32, y: i32, w: i32, h: i32) -> Rect {
+        Rect::new(x * 2, y * 2, (x + w) * 2, (y + h) * 2)
+    }
+    pub const CARD: Rect = r(12, 642, 336, 146);
+    pub const KEY: Rect = r(20, 650, 320, 63);
+    pub const CANCEL: Rect = r(20, 717, 320, 63);
+    pub const GRAB: Rect = r(164, 630, 32, 4);
+    /// what a frame of the sheet at rest redraws
+    pub const AREA: Rect = Rect::new(0, 1250, violet::W as i32, violet::H as i32);
+    pub const RED: u32 = 0xFFB04A3C;
+    pub const SCRIM: f32 = 0.18;
+}
+
+fn studio_on() -> bool {
+    fp::studio::on()
+}
+
+/// The red key (in Studio the black one), where it stands at rest.
+pub fn key() -> Rect {
+    if studio_on() { studio::KEY } else { KEY_FACEPLATE }
+}
+
+fn cancel() -> Rect {
+    if studio_on() { studio::CANCEL } else { CANCEL_FACEPLATE }
+}
+
+fn grab() -> Rect {
+    if studio_on() { studio::GRAB } else { GRAB_FACEPLATE }
+}
+
+/// What a frame of the sheet at rest redraws.
+pub fn card() -> Rect {
+    if studio_on() { studio::AREA } else { CARD_FACEPLATE }
+}
 
 pub fn sheet_hit(x: i32, y: i32) -> Option<SheetHit> {
-    if KEY.contains(x, y) {
+    if key().contains(x, y) {
         Some(SheetHit::Off)
-    } else if CANCEL.contains(x, y) {
+    } else if cancel().contains(x, y) {
         Some(SheetHit::Cancel)
     } else {
         None
@@ -213,11 +255,15 @@ pub fn sheet_hit(x: i32, y: i32) -> Option<SheetHit> {
 
 /// The sheet over the scrim, with the bar at `bar` of the key.
 pub fn draw_sheet(c: &mut Canvas, f: &Typography, s: &Sheet, bar: f32) {
+    if studio_on() {
+        draw_studio(c, f, s, bar);
+        return;
+    }
     let look = fp::look();
     let (g, b) = (&look.ground, &look.boxes);
     c.round_rect_alpha(Rect::new(0, 0, W as i32, H as i32), 0.0, g.scrim | 0xff00_0000, (g.scrim >> 24) as f32 / 255.0 * s.scrim());
     let dy = s.drop_px();
-    let (key, cancel, grab) = (KEY.offset(0, dy), CANCEL.offset(0, dy), GRAB.offset(0, dy));
+    let (key, cancel, grab) = (KEY_FACEPLATE.offset(0, dy), CANCEL_FACEPLATE.offset(0, dy), GRAB_FACEPLATE.offset(0, dy));
     if grab.y0 >= H as i32 {
         return;
     }
@@ -243,6 +289,39 @@ pub fn draw_sheet(c: &mut Canvas, f: &Typography, s: &Sheet, bar: f32) {
     let pressed = s.pressed == Some(SheetHit::Cancel);
     c.round_rect(cancel, corner, if pressed { b.key_pressed } else { b.key });
     fp::icon(c, "close", 267.0 + (power::HEIGHT - icon) / 2.0, top + (power::HEIGHT - icon) / 2.0, icon, b.ink_1);
+}
+
+/// Studio's sheet over its scrim (`studio`), with the red fill at `bar` of the black key.
+fn draw_studio(c: &mut Canvas, f: &Typography, s: &Sheet, bar: f32) {
+    use fp::studio as st;
+    c.round_rect_alpha(Rect::new(0, 0, W as i32, H as i32), 0.0, 0xFF00_0000, studio::SCRIM * s.scrim());
+    let dy = s.drop_px();
+    let (card, key, cancel, grab) = (studio::CARD.offset(0, dy), studio::KEY.offset(0, dy), studio::CANCEL.offset(0, dy), studio::GRAB.offset(0, dy));
+    if grab.y0 >= H as i32 {
+        return;
+    }
+    c.round_rect(grab, 2.0 * fp::SCALE, st::TILE);
+    c.round_rect(card, 27.0 * fp::SCALE, st::GROUND);
+    let corner = st::KEY_RADIUS * fp::SCALE;
+    c.round_rect(key, corner, st::KEY);
+    // the one red over it from its left edge as it is held (its right edge straight: it shows time)
+    let reach = (bar.clamp(0.0, 1.0) * key.width() as f32).round() as i32;
+    if reach > 0 {
+        let was = c.clip();
+        c.set_clip(Rect::new(key.x0, key.y0, key.x0 + reach, key.y1).intersect(was));
+        c.round_rect(key, corner, studio::RED);
+        c.set_clip(was);
+    }
+    let top = key.y0 as f32 / fp::SCALE;
+    let style = fp::Style { size: 15.0, line: 20.0, tracking_em: 0.0, ..fp::t().body };
+    f.label(c, style, s.word(), key.x0 as f32 / fp::SCALE + 28.0, top + 21.5, st::ON_KEY);
+    let icon = 32.0;
+    fp::icon(c, "power", key.x1 as f32 / fp::SCALE - 24.0 - icon, top + (63.0 - icon) / 2.0, icon, st::ON_KEY);
+    let pressed = s.pressed == Some(SheetHit::Cancel);
+    c.round_rect(cancel, corner, if pressed { st::PRESSED } else { st::TILE });
+    let words = fp::Style { size: 15.0, line: 20.0, tracking_em: -0.0075, ..fp::t().body };
+    let (l, r) = (cancel.x0 as f32 / fp::SCALE, cancel.x1 as f32 / fp::SCALE);
+    f.label_mid(c, words, "Cancel", l, r, cancel.y0 as f32 / fp::SCALE + 21.5, st::INK);
 }
 
 /// A frame of the sheet over `under` (Home as it stood when the sheet came, sharp), within
@@ -276,7 +355,7 @@ mod tests {
         let t0 = Instant::now();
         let mut s = Sheet::rising(t0);
         assert!(s.moving());
-        assert_eq!((s.drop_px(), s.scrim()), (H as i32 - GRAB.y0, 0.0));
+        assert_eq!((s.drop_px(), s.scrim()), (H as i32 - GRAB_FACEPLATE.y0, 0.0));
         let mut last = s.drop_px();
         for ms in (16..1000).step_by(16) {
             s.y.advance(t0 + Duration::from_millis(ms));
@@ -360,11 +439,11 @@ mod tests {
         under.fill(under.bounds(), 0xffaa_bbcc);
         let mut s = Sheet::default();
         s.pressed = Some(SheetHit::Cancel);
-        frame(&mut c, &under, &fonts, &s, CARD, Instant::now());
-        assert_eq!(c.get(W as i32 / 2, CARD.y0 - 10), 0xff11_2233, "above it");
+        frame(&mut c, &under, &fonts, &s, CARD_FACEPLATE, Instant::now());
+        assert_eq!(c.get(W as i32 / 2, CARD_FACEPLATE.y0 - 10), 0xff11_2233, "above it");
         // (in the key's padding, left of its words)
-        assert_ne!(c.get(KEY.x0 + 12, (KEY.y0 + KEY.y1) / 2), 0xff11_2233, "the key");
-        assert_eq!(c.get(KEY.x0 + 12, (KEY.y0 + KEY.y1) / 2), fp::look().boxes.fault, "in the full red");
+        assert_ne!(c.get(KEY_FACEPLATE.x0 + 12, (KEY_FACEPLATE.y0 + KEY_FACEPLATE.y1) / 2), 0xff11_2233, "the key");
+        assert_eq!(c.get(KEY_FACEPLATE.x0 + 12, (KEY_FACEPLATE.y0 + KEY_FACEPLATE.y1) / 2), fp::look().boxes.fault, "in the full red");
     }
 
     /// The bar covers the key from its left as far as it has come, in the deeper red.
@@ -375,9 +454,9 @@ mod tests {
         let mut c = Canvas::new(W, H);
         let s = Sheet { y: Glide::at(0.0), ..Default::default() };
         draw_sheet(&mut c, &fonts, &s, 0.5);
-        let (mid_y, b) = ((KEY.y0 + KEY.y1) / 2 + 30, &fp::look().boxes);
-        assert_eq!(c.get(KEY.x0 + 12, mid_y), b.fault_level);
-        assert_eq!(c.get(KEY.x0 + KEY.width() / 2 + 20, mid_y), b.fault);
+        let (mid_y, b) = ((KEY_FACEPLATE.y0 + KEY_FACEPLATE.y1) / 2 + 30, &fp::look().boxes);
+        assert_eq!(c.get(KEY_FACEPLATE.x0 + 12, mid_y), b.fault_level);
+        assert_eq!(c.get(KEY_FACEPLATE.x0 + KEY_FACEPLATE.width() / 2 + 20, mid_y), b.fault);
     }
 
     #[test]
@@ -385,6 +464,6 @@ mod tests {
         assert_eq!(sheet_hit(200, 1490), Some(SheetHit::Off));
         assert_eq!(sheet_hit(600, 1490), Some(SheetHit::Cancel));
         assert_eq!(sheet_hit(360, 300), None);
-        assert!(KEY.x1 < CANCEL.x0 && CANCEL.x1 <= W as i32 - 24);
+        assert!(KEY_FACEPLATE.x1 < CANCEL_FACEPLATE.x0 && CANCEL_FACEPLATE.x1 <= W as i32 - 24);
     }
 }
