@@ -266,6 +266,7 @@ pub(crate) fn test_agent() -> Agent {
         install: None,
         python_requested: None,
         locomo: locomo::Locomo::default(),
+        llm: llm::Broker::default(),
         built: None,
         listening: Arc::new(AtomicBool::new(false)),
         muted: true,
