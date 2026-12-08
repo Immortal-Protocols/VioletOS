@@ -1,0 +1,71 @@
+Violet Agent for macOS — Third-Party Software Notices
+=====================================================
+
+Violet Agent bundles or links the following third-party open-source components.
+Full license texts for bundled CLI binaries and fonts are included alongside
+this file in Contents/Resources/ of the application bundle.
+
+1. OpenAI Codex CLI (v0.167.1)
+   - Source: https://github.com/openai/codex
+   - License: Apache License 2.0
+   - Full texts bundled as: Contents/Resources/Codex-LICENSE, Contents/Resources/Codex-NOTICE
+
+2. GitHub CLI (gh v2.106.0)
+   - Source: https://github.com/cli/cli
+   - License: MIT License
+   - Full text bundled as: Contents/Resources/GitHub-CLI-LICENSE
+
+3. Space Grotesk Font (SpaceGrotesk-Light.ttf)
+   - Source: https://github.com/floriankarsten/space-grotesk
+   - License: SIL Open Font License 1.1
+   - Full text bundled as: Contents/Resources/SpaceGrotesk-OFL.txt
+
+4. Hugging Face swift-transformers (v1.3.5)
+   - Source: https://github.com/huggingface/swift-transformers
+   - License: Apache License 2.0
+
+5. Hugging Face swift-huggingface (v1.0.1)
+   - Source: https://github.com/huggingface/swift-huggingface
+   - License: Apache License 2.0
+
+6. Hugging Face swift-jinja (v2.5.2)
+   - Source: https://github.com/huggingface/swift-jinja
+   - License: Apache License 2.0
+
+7. Apple swift-crypto (v4.5.2)
+   - Source: https://github.com/apple/swift-crypto
+   - License: Apache License 2.0 (with BoringSSL / ISC / OpenSSL notices)
+
+8. Apple swift-asn1 (v1.7.5)
+   - Source: https://github.com/apple/swift-asn1
+   - License: Apache License 2.0
+
+9. Apple swift-collections (v1.7.6)
+   - Source: https://github.com/apple/swift-collections
+   - License: Apache License 2.0
+
+10. EventSource (v1.6.1)
+    - Source: https://github.com/mattt/EventSource
+    - License: MIT License
+
+11. yyjson (v0.12.0)
+    - Source: https://github.com/ibireme/yyjson
+    - License: MIT License
+
+12. Violet App Workspace Design Skills
+    - Individual skill licenses are bundled under:
+      Contents/Resources/violet-runtime/tools/agent-workspace/.agents/skills/*/LICENSE
+
+--------------------------------------------------------------------------------
+Apache License 2.0 (summary notice)
+Licensed under the Apache License, Version 2.0 (the "License"); you may not use
+these components except in compliance with the License. A copy of the Apache
+License 2.0 is bundled in Contents/Resources/Codex-LICENSE and available at
+http://www.apache.org/licenses/LICENSE-2.0.
+
+MIT License (summary notice)
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+the MIT-licensed software and associated documentation files, to deal in the
+Software without restriction, including without limitation the rights to use,
+copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the
+Software, subject to preserving copyright and permission notices.

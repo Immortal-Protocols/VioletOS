@@ -66,20 +66,34 @@ def checked(data, digest):
     return data
 
 
-def bundle(resources, archs):
+def bundle(resources, archs, helpers=None):
     resources.mkdir(parents=True, exist_ok=True)
+    helpers = helpers or resources
+    helpers.mkdir(parents=True, exist_ok=True)
     for architecture in archs:
         arch = {"x86_64": "amd64", "arm64": "arm64"}[architecture]
-        bundle_github(resources, arch)
-        bundle_codex(resources, {"arm64": "aarch64", "x86_64": "x86_64"}[architecture])
+        bundle_github(resources, arch, helpers=helpers)
+        bundle_codex(resources, {"arm64": "aarch64", "x86_64": "x86_64"}[architecture], helpers=helpers)
 
 
-def bundle_codex(resources, arch):
+def _archive_cache_dir():
+    configured = os.environ.get("VIOLET_CLI_ARCHIVES")
+    if configured:
+        path = Path(configured)
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+    return None
+
+
+def bundle_codex(resources, arch, helpers=None):
+    helpers = helpers or resources
     tag = f"rust-v{CODEX_VERSION}"
     stem = f"codex-{arch}-apple-darwin"
     name = stem + ".tar.gz"
-    cache = Path(os.environ["VIOLET_CLI_ARCHIVES"]) / name
-    cache.parent.mkdir(parents=True, exist_ok=True)
+    cache_dir = _archive_cache_dir()
+    if cache_dir is None:
+        raise KeyError("VIOLET_CLI_ARCHIVES")
+    cache = cache_dir / name
 
     def digest(path):
         result = hashlib.sha256()
@@ -95,36 +109,41 @@ def bundle_codex(resources, arch):
         member = archive.getmember(stem)
         if not member.isfile() or member.size > 512 << 20:
             raise ValueError("Invalid Codex CLI binary")
-        with archive.extractfile(member) as source, tempfile.TemporaryDirectory(dir=resources) as temporary:
+        with archive.extractfile(member) as source, tempfile.TemporaryDirectory(dir=helpers) as temporary:
             staged = Path(temporary) / stem
             with staged.open("wb") as output:
                 shutil.copyfileobj(source, output)
             staged.chmod(0o755)
-            os.replace(staged, resources / ("codex-" + arch))
+            os.replace(staged, helpers / ("codex-" + arch))
     for filename, expected in CODEX_NOTICES.items():
         cached = cache.parent / ("codex-" + tag + "-" + filename)
         if not cached.is_file() or digest(cached) != expected:
             url = f"https://raw.githubusercontent.com/openai/codex/{tag}/{filename}"
             atomic(cached, checked(download(url, 1 << 20), expected))
-        atomic(resources / ("Codex-" + filename), cached.read_bytes())
+        atomic(resources / ("Codex-" + filename), cached.read_bytes(), mode=0o644)
 
 
-def bundle_github(resources, arch):
+def bundle_github(resources, arch, helpers=None):
+    helpers = helpers or resources
     stem = f"gh_{GH_VERSION}_macOS_{arch}"
     name = stem + ".zip"
-    dest = resources / name
-    if dest.is_file() and hashlib.sha256(dest.read_bytes()).hexdigest() == GH_PIN[arch]:
+    cache_dir = _archive_cache_dir()
+    dest = (cache_dir / name) if cache_dir is not None else None
+    if dest is not None and dest.is_file() and hashlib.sha256(dest.read_bytes()).hexdigest() == GH_PIN[arch]:
         data = dest.read_bytes()
     else:
         url = f"https://github.com/cli/cli/releases/download/v{GH_VERSION}/{name}"
         data = checked(download(url), GH_PIN[arch])
-        atomic(dest, data)
+        if dest is not None:
+            atomic(dest, data)
+    # Remove any legacy zip previously cached directly in Resources/.
+    (resources / name).unlink(missing_ok=True)
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         binary = archive.getinfo(f"{stem}/bin/gh")
         if binary.is_dir() or binary.file_size > LIMIT:
             raise ValueError("Invalid GitHub CLI binary")
-        atomic(resources / ("gh-" + arch), archive.read(binary), mode=0o755)
-        atomic(resources / "GitHub-CLI-LICENSE", archive.read(f"{stem}/LICENSE"))
+        atomic(helpers / ("gh-" + arch), archive.read(binary), mode=0o755)
+        atomic(resources / "GitHub-CLI-LICENSE", archive.read(f"{stem}/LICENSE"), mode=0o644)
 
 
 def atomic(path, data, mode=None):
@@ -249,13 +268,22 @@ def account(binary, root, run=subprocess.run, revision=credential_revision):
 def main(args):
     cmd = args[0]
     if cmd == "bundle":
-        bundle(Path(args[1]), args[2:])
+        resources = Path(args[1])
+        rest = args[2:]
+        helpers = None
+        if len(rest) >= 2 and rest[0] == "--helpers":
+            helpers = Path(rest[1])
+            rest = rest[2:]
+        bundle(resources, rest, helpers=helpers)
         return {}
     if cmd == "github":
         arch = {"arm64": "arm64", "x86_64": "amd64"}[platform.machine()]
-        bundled = BUNDLE / ("gh-" + arch)
-        return publishing_account(gh=os.environ.get("VIOLET_GH_BIN") or
-                                  (str(bundled) if os.access(bundled, os.X_OK) else None))
+        candidates = [
+            BUNDLE.parent / "Helpers" / ("gh-" + arch),
+            BUNDLE / ("gh-" + arch),
+        ]
+        bundled = next((p for p in candidates if os.access(p, os.X_OK)), None)
+        return publishing_account(gh=os.environ.get("VIOLET_GH_BIN") or (str(bundled) if bundled else None))
     cli = managed(ROOT, BUNDLE, cmd == "update")
     if cmd in ("binary", "update"):
         return cli

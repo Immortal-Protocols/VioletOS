@@ -250,7 +250,6 @@ final class MacAppRunner: ObservableObject {
         let candidates = [
             env["CARGO"],
             repo.appendingPathComponent("build/host-tools/cargo/bin/cargo").path,
-            NSHomeDirectory() + "/Documents/Codex/2026-11-23/ok-x20/work/host-tools/cargo/bin/cargo",
             NSHomeDirectory() + "/.cargo/bin/cargo",
             "/opt/homebrew/bin/cargo",
             "/usr/local/bin/cargo",

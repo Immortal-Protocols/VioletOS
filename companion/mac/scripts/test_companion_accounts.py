@@ -110,6 +110,53 @@ class AccountTest(unittest.TestCase):
             self.assertEqual(accounts.managed(installed, self.root), updated)
             self.assertEqual(accounts.version_of(first["path"]), accounts.VERSION)
 
+    def test_bundle_places_binaries_in_helpers_and_caches_gh_zip_outside_resources(self):
+        import zipfile
+        cache = self.root / "cache"
+        resources = self.root / "Contents" / "Resources"
+        helpers = self.root / "Contents" / "Helpers"
+        stem = f"gh_{accounts.GH_VERSION}_macOS_arm64"
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as zf:
+            zf.writestr(f"{stem}/bin/gh", b"#!/bin/sh\necho gh\n")
+            zf.writestr(f"{stem}/LICENSE", b"MIT License\n")
+        gh_zip = buf.getvalue()
+        gh_digest = hashlib.sha256(gh_zip).hexdigest()
+
+        codex_stem = "codex-aarch64-apple-darwin"
+        codex_buf = io.BytesIO()
+        with tarfile.open(fileobj=codex_buf, mode="w:gz") as tf:
+            payload = b"#!/bin/sh\necho codex\n"
+            info = tarfile.TarInfo(codex_stem)
+            info.size = len(payload)
+            tf.addfile(info, io.BytesIO(payload))
+        codex_tgz = codex_buf.getvalue()
+        codex_digest = hashlib.sha256(codex_tgz).hexdigest()
+        lic_bytes = b"Apache License 2.0\n"
+        notice_bytes = b"Codex Notice\n"
+        cache.mkdir(parents=True)
+        (cache / f"{codex_stem}.tar.gz").write_bytes(codex_tgz)
+        (cache / f"codex-rust-v{accounts.CODEX_VERSION}-LICENSE").write_bytes(lic_bytes)
+        (cache / f"codex-rust-v{accounts.CODEX_VERSION}-NOTICE").write_bytes(notice_bytes)
+
+        with patch.dict(os.environ, {"VIOLET_CLI_ARCHIVES": str(cache)}), \
+             patch.dict(accounts.GH_PIN, arm64=gh_digest), \
+             patch.dict(accounts.CODEX_PIN, aarch64=codex_digest), \
+             patch.dict(accounts.CODEX_NOTICES, LICENSE=hashlib.sha256(lic_bytes).hexdigest(),
+                        NOTICE=hashlib.sha256(notice_bytes).hexdigest()), \
+             patch.object(accounts, "download", return_value=gh_zip):
+            accounts.main(["bundle", str(resources), "--helpers", str(helpers), "arm64"])
+
+        self.assertTrue((helpers / "gh-arm64").is_file())
+        self.assertTrue((helpers / "codex-aarch64").is_file())
+        self.assertFalse((resources / "gh-arm64").exists())
+        self.assertFalse((resources / "codex-aarch64").exists())
+        self.assertFalse((resources / f"{stem}.zip").exists())
+        self.assertTrue((cache / f"{stem}.zip").is_file())
+        self.assertEqual((resources / "GitHub-CLI-LICENSE").stat().st_mode & 0o777, 0o644)
+        self.assertEqual((resources / "Codex-LICENSE").stat().st_mode & 0o777, 0o644)
+        self.assertEqual((resources / "Codex-NOTICE").stat().st_mode & 0o777, 0o644)
+
 
 if __name__ == "__main__":
     unittest.main()

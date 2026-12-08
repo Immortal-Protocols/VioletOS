@@ -103,6 +103,8 @@ final class Codex {
         #else
         let architecture = "x86_64"
         #endif
+        let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/codex-" + architecture)
+        if FileManager.default.isExecutableFile(atPath: helper.path) { return helper.path }
         if let executable = Bundle.main.url(forResource: "codex-" + architecture, withExtension: nil),
            FileManager.default.isExecutableFile(atPath: executable.path) { return executable.path }
         return nil

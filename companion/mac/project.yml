@@ -37,29 +37,63 @@ targets:
         basedOnDependencyAnalysis: false
         script: |
           export VIOLET_CLI_ARCHIVES="$SRCROOT/../../build/cli-archives"
-          /usr/bin/python3 "$SRCROOT/scripts/companion_accounts.py" bundle "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH" $ARCHS
+          rm -f "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH"/codex-* \
+                "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH"/gh-* \
+                "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH"/gh_*.zip
+          /usr/bin/python3 "$SRCROOT/scripts/companion_accounts.py" bundle \
+            "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH" \
+            --helpers "$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers" \
+            $ARCHS
+      - name: Bundle clean-Mac runtime and third-party notices
+        basedOnDependencyAnalysis: false
+        script: |
+          /usr/bin/python3 "$SRCROOT/scripts/bundle_runtime.py" \
+            "$SRCROOT/../.." \
+            "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH"
+          if [ "$CONFIGURATION" = "Release" ]; then
+            /usr/libexec/PlistBuddy -c "Delete :VioletRepoPath" "$TARGET_BUILD_DIR/$INFOPLIST_PATH" 2>/dev/null || true
+          fi
     dependencies:
       - package: swift-transformers
         product: Tokenizers
     settings:
-      PRODUCT_NAME: Violet Agent
-      ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-      PRODUCT_BUNDLE_IDENTIFIER: com.immortal.violet.agent
-      CODE_SIGN_ENTITLEMENTS: VioletAgent/VioletAgent.entitlements
-      ENABLE_HARDENED_RUNTIME: YES
-      MARKETING_VERSION: "1.1"
-      CURRENT_PROJECT_VERSION: "2"
+      base:
+        ARCHS: arm64
+        PRODUCT_NAME: Violet Agent
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        PRODUCT_BUNDLE_IDENTIFIER: com.immortal.violet.agent
+        CODE_SIGN_ENTITLEMENTS: VioletAgent/VioletAgent.entitlements
+        ENABLE_HARDENED_RUNTIME: YES
+        MARKETING_VERSION: "1.1"
+        CURRENT_PROJECT_VERSION: "2"
+      configs:
+        Debug:
+          VIOLET_REPO_PATH: $(SRCROOT)/../..
+        Release:
+          VIOLET_REPO_PATH: ""
+          DEPLOYMENT_POSTPROCESSING: YES
+          STRIP_INSTALLED_PRODUCT: YES
+          COPY_PHASE_STRIP: YES
+          STRIP_STYLE: all
+          OTHER_SWIFT_FLAGS:
+            - "-file-prefix-map"
+            - "$(SRCROOT)/../..=VioletOS"
+            - "-debug-prefix-map"
+            - "$(SRCROOT)/../..=VioletOS"
     info:
       path: VioletAgent/Info.plist
       properties:
         CFBundleDisplayName: Violet Agent
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         LSApplicationCategoryType: public.app-category.developer-tools
+        NSHumanReadableCopyright: Copyright © Immortal Company. All rights reserved.
         NSCameraUsageDescription: Violet Agent reads your VioletOS phone's pairing code with the camera.
         NSLocalNetworkUsageDescription: Violet Agent talks to your VioletOS phone directly over your Wi-Fi network, which is much faster than going through the internet relay.
         NSSpeechRecognitionUsageDescription: Violet Agent turns what you dictate into text on this Mac.
         NSMicrophoneUsageDescription: Violet Agent listens through this Mac's microphone only while you dictate a message to your agent.
-        # The VioletOS checkout this app was built from: its tools and app workspace.
-        VioletRepoPath: $(SRCROOT)/../..
+        # Populated in Debug builds only; stripped from Release Info.plist.
+        VioletRepoPath: $(VIOLET_REPO_PATH)
 schemes:
   VioletAgent:
     build:

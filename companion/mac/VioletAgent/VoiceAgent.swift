@@ -84,12 +84,18 @@ final class VoiceAgent: VoiceBackend {
     private(set) var ready = false
 
     /// Python environment for the voice server (MLX, VAD/ASR/TTS models):
-    /// VOICE_ENV, build/voice-env (companion/mac/voice/setup.sh), or legacy build/rose-env.
-    static func environment(repo: URL) -> URL? {
+    /// VOICE_ENV, Application Support/Violet Agent/voice-env, build/voice-env, or legacy build/rose-env.
+    static func environment(repo: URL, support: URL? = nil) -> URL? {
         var candidates: [URL] = []
         let env = ProcessInfo.processInfo.environment
         if let custom = env["VOICE_ENV"] ?? env["ROSE_ENV"] {
             candidates.append(URL(fileURLWithPath: custom))
+        }
+        if let support {
+            candidates.append(support.appendingPathComponent("voice-env"))
+        }
+        if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            candidates.append(appSupport.appendingPathComponent("Violet Agent/voice-env"))
         }
         candidates.append(repo.appendingPathComponent("build/voice-env"))
         candidates.append(repo.appendingPathComponent("build/rose-env"))
@@ -98,6 +104,7 @@ final class VoiceAgent: VoiceBackend {
 
     func start(
         repo: URL,
+        support: URL? = nil,
         workspace: URL,
         profile: URL,
         name: String,
@@ -106,7 +113,7 @@ final class VoiceAgent: VoiceBackend {
         login: CodexLogin?,
         nanoPort: Int
     ) -> Bool {
-        guard let env = VoiceAgent.environment(repo: repo) else {
+        guard let env = VoiceAgent.environment(repo: repo, support: support) else {
             onFailed("Download voice models to run Violet on this Mac.")
             return false
         }

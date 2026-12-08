@@ -46,7 +46,26 @@ import elf_check  # noqa: E402
 
 DEFAULT = ROOT / "build/agent-workspace"
 TEMPLATE = ROOT / "tools/agent-workspace"
-HOST_PYTHON = os.environ.get("VIOLET_HOST_PYTHON", "/opt/homebrew/bin/python3.12")
+
+
+def _default_host_python():
+    configured = os.environ.get("VIOLET_HOST_PYTHON")
+    if configured:
+        return configured
+    candidates = [
+        "/opt/homebrew/bin/python3.12",
+        shutil.which("python3.12"),
+        "/opt/homebrew/bin/python3",
+        "/usr/local/bin/python3",
+        sys.executable,
+    ]
+    for candidate in candidates:
+        if candidate and Path(candidate).exists():
+            return candidate
+    return "/opt/homebrew/bin/python3.12"
+
+
+HOST_PYTHON = _default_host_python()
 # Taps the check run makes: down the middle and across the usual button rows.
 CHECK_TAPS = ";".join(f"{x},{y}" for y in (300, 500, 700, 900, 1100, 1300, 1500) for x in (180, 540))
 CHECK_SECONDS = 8
@@ -113,6 +132,15 @@ def setup(work):
     font = ROOT / "build/violet-font.bin"
     if font.exists():
         shutil.copy2(font, pylib / "violet_font.bin")
+    for command in ("build", "build-server", "release"):
+        script = work / command
+        script.write_text(script.read_text().replace("@ROOT@", str(ROOT)))
+        script.chmod(0o755)
+    has_native_sources = (ROOT / "apps/lib/violet").is_dir() and (ROOT / "tools/agent-example/stopwatch").is_dir()
+    if not has_native_sources:
+        (work / "Cargo.toml").unlink(missing_ok=True)
+        print(json.dumps({"ok": True, "mode": "python-only", "workspace": str(work)}))
+        return 0
     example = work / "apps/example"
     if example.exists():
         shutil.rmtree(example)
@@ -120,10 +148,6 @@ def setup(work):
     toml = (example / "Cargo.toml").read_text().replace('name = "stopwatch"', 'name = "example"')
     (example / "Cargo.toml").write_text(toml)
     (example / "app.txt").write_text("Example\n")
-    for command in ("build", "build-server", "release"):
-        script = work / command
-        script.write_text(script.read_text().replace("@ROOT@", str(ROOT)))
-        script.chmod(0o755)
     violet = os.path.relpath(ROOT / "apps/lib/violet", work)
     cargo_toml = (work / "Cargo.toml").read_text().replace("@VIOLET@", violet)
     (work / "Cargo.toml").write_text(cargo_toml)
@@ -135,7 +159,14 @@ def setup(work):
             subprocess.run(["cp", "-c", "-R", str(src), str(home)], check=True)
         else:
             home.mkdir()
-    cargo, env, _ = environment(work)
+    try:
+        cargo, env, _ = environment(work)
+    except SystemExit as exc:
+        if os.environ.get("VIOLET_TRIAL_AGENT"):
+            raise
+        sys.stderr.write(f"Native Rust workspace warmup skipped: {exc}\n")
+        print(json.dumps({"ok": True, "mode": "python-only", "workspace": str(work)}))
+        return 0
     lock = work / "Cargo.lock"
     if not lock.exists() and (ROOT / "apps/Cargo.lock").exists():
         shutil.copy2(ROOT / "apps/Cargo.lock", lock)
@@ -166,18 +197,24 @@ def setup(work):
 
 def refresh_sdk(template, work):
     """Refresh the generated SDK at its current checkout path, leaving phone projects intact."""
-    original = os.path.relpath(ROOT / "apps/lib/violet", template)
-    manifest = (template / "Cargo.toml").read_text().replace(
-        f'path = "{original}"', "path = " + json.dumps(str(ROOT / "apps/lib/violet")))
-    for path in ("Cargo.toml", "build", "build-server", "release", "AGENTS.md", "DESIGN.md", "violet.py",
-                 "pylib/violet.py", "pylib/violet_font.bin", "python/tally/main.py",
-                 *sorted(str(f.relative_to(template)) for f in (template / ".agents/skills").rglob("*") if f.is_file())):
+    has_native = (ROOT / "apps/lib/violet").is_dir() and (template / "Cargo.toml").is_file()
+    manifest = None
+    if has_native:
+        original = os.path.relpath(ROOT / "apps/lib/violet", template)
+        manifest = (template / "Cargo.toml").read_text().replace(
+            f'path = "{original}"', "path = " + json.dumps(str(ROOT / "apps/lib/violet")))
+    paths = ("build", "build-server", "release", "AGENTS.md", "DESIGN.md", "violet.py",
+             "pylib/violet.py", "pylib/violet_font.bin", "python/tally/main.py",
+             *sorted(str(f.relative_to(template)) for f in (template / ".agents/skills").rglob("*") if f.is_file()))
+    if has_native:
+        paths = ("Cargo.toml", *paths)
+    for path in paths:
         src, dest = template / path, work / path
         if not src.is_file():
             continue
         if dest.parent.is_symlink() or dest.is_symlink():
             raise ValueError(f"Expected a regular workspace SDK path: {dest}")
-        data = manifest.encode() if path == "Cargo.toml" else src.read_bytes()
+        data = manifest.encode() if path == "Cargo.toml" and manifest is not None else src.read_bytes()
         if dest.is_file() and dest.read_bytes() == data and dest.stat().st_mode == src.stat().st_mode:
             continue
         dest.parent.mkdir(parents=True, exist_ok=True)

@@ -828,9 +828,11 @@ final class LocomoUsbSync: ObservableObject {
         let fm = FileManager.default
         let env = ProcessInfo.processInfo.environment
         let infoRepo = Bundle.main.object(forInfoDictionaryKey: "VioletRepoPath") as? String
+        let bundledRuntime = Bundle.main.resourceURL?.appendingPathComponent("violet-runtime").path
         let candidates = [
             env["VIOLET_REPO"],
             infoRepo,
+            bundledRuntime,
             fm.homeDirectoryForCurrentUser.appendingPathComponent("VioletOS").path,
         ].compactMap { $0 }.filter { !$0.isEmpty }
         for base in candidates {
@@ -850,7 +852,7 @@ final class LocomoUsbSync: ObservableObject {
             devices = []
             selectedDeviceID = ""
             if !syncing {
-                status = "USB sync tool not found in VioletOS checkout."
+                status = "USB sync helper is unavailable."
             }
             return
         }

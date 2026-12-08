@@ -31,12 +31,13 @@ final class Emulator: ObservableObject {
     private var lastWritten = Date.distantPast
 
     /// A VioletOS checkout with the emulator built (build/sel4/qemu-aarch64): VIOLET_EMULATOR_ROOT, the one you chose,
-    /// or the one this app was built from.
+    /// or the local checkout if this app is running from one.
     var root: URL? {
         let fm = FileManager.default
         let chosen = UserDefaults.standard.string(forKey: "emulatorRoot").map { URL(fileURLWithPath: $0) }
         let env = ProcessInfo.processInfo.environment["VIOLET_EMULATOR_ROOT"].map { URL(fileURLWithPath: $0) }
-        return [env, chosen, AppDelegate.shared.repo].compactMap { $0 }.first {
+        let localCheckout = AppDelegate.shared.hasLocalCheckout ? AppDelegate.shared.repo : nil
+        return [env, chosen, localCheckout].compactMap { $0 }.first {
             fm.fileExists(atPath: $0.appendingPathComponent("tools/run.py").path)
                 && fm.fileExists(atPath: $0.appendingPathComponent("build/sel4/qemu-aarch64/qemu64.json").path)
         }
@@ -44,11 +45,13 @@ final class Emulator: ObservableObject {
 
     var on: Bool { state == .starting || state == .running }
 
-    /// a Python new enough for the build tools: the checkout's own venv first, then uv's or Homebrew's
+    /// a Python new enough for the build tools: the checkout's own venv first, then uv's, Homebrew's, or system Python
     static func python(in root: URL?) -> String? {
         let home = NSHomeDirectory()
         let candidates = [root.map { $0.appendingPathComponent("build/sel4/venv/bin/python3").path },
-                          home + "/.local/bin/python3.12", home + "/.local/bin/python3.13", "/opt/homebrew/bin/python3", "/usr/local/bin/python3"]
+                          home + "/.local/bin/python3.12", home + "/.local/bin/python3.13",
+                          "/opt/homebrew/bin/python3.12", "/opt/homebrew/bin/python3",
+                          "/usr/local/bin/python3", "/usr/bin/python3"]
         return candidates.compactMap { $0 }.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
@@ -57,10 +60,10 @@ final class Emulator: ObservableObject {
         guard let root else { state = .missing; return }
         let fm = FileManager.default
         // the emulator finds this app through build/local-companion in its own checkout (tools/net_relay.py): when
-        // it runs from another checkout, that folder points at this app's
-        let mine = AppDelegate.shared.repo.appendingPathComponent("build/local-companion")
+        // it runs from another checkout (or clean-Mac Application Support), point that folder at this app's.
+        let mine = AppDelegate.shared.localCompanionDirectory
         let theirs = root.appendingPathComponent("build/local-companion")
-        if root.standardizedFileURL != AppDelegate.shared.repo.standardizedFileURL,
+        if theirs.standardizedFileURL != mine.standardizedFileURL,
            (try? fm.destinationOfSymbolicLink(atPath: theirs.path)) != mine.path {
             try? fm.createDirectory(at: mine, withIntermediateDirectories: true)
             if (try? theirs.checkResourceIsReachable()) == true, (try? fm.destinationOfSymbolicLink(atPath: theirs.path)) == nil {
@@ -161,8 +164,9 @@ final class Emulator: ObservableObject {
         start()
     }
 
-    /// `make qemu-image` in Terminal, in the checkout this app was built from.
+    /// `make qemu-image` in Terminal, when running from a local VioletOS checkout.
     func build() {
+        guard AppDelegate.shared.hasLocalCheckout else { choose(); return }
         let repo = AppDelegate.shared.repo
         let script = FileManager.default.temporaryDirectory.appendingPathComponent("Build the VioletOS emulator.command")
         let quoted = "'" + repo.path.replacingOccurrences(of: "'", with: "'\\''") + "'"
@@ -335,10 +339,16 @@ struct EmulatorScreen: View {
                 AgentRing(mode: .load, colour: .white).frame(width: 64, height: 64)
                 Text("Starting VioletOS").font(Violet.text(13)).foregroundStyle(.white.opacity(0.7))
             case .missing:
-                Text("This checkout has no emulator built. Build it once (a few minutes), or choose a VioletOS folder that has one.")
-                    .font(Violet.text(12.5)).foregroundStyle(.white.opacity(0.7)).multilineTextAlignment(.center)
-                Button("Build the emulator") { emulator.build() }.buttonStyle(Pill(kind: .raised, height: 32))
-                Button("Choose a folder…") { emulator.choose() }.buttonStyle(Pill(height: 32)).environment(\.colorScheme, .dark)
+                if AppDelegate.shared.hasLocalCheckout {
+                    Text("This checkout has no emulator built. Build it once (a few minutes), or choose a VioletOS folder that has one.")
+                        .font(Violet.text(12.5)).foregroundStyle(.white.opacity(0.7)).multilineTextAlignment(.center)
+                    Button("Build the emulator") { emulator.build() }.buttonStyle(Pill(kind: .raised, height: 32))
+                    Button("Choose a folder…") { emulator.choose() }.buttonStyle(Pill(height: 32)).environment(\.colorScheme, .dark)
+                } else {
+                    Text("The optional local emulator needs a VioletOS source folder with the emulator built. Choose that folder, or pair a VioletOS phone.")
+                        .font(Violet.text(12.5)).foregroundStyle(.white.opacity(0.7)).multilineTextAlignment(.center)
+                    Button("Choose a folder…") { emulator.choose() }.buttonStyle(Pill(kind: .raised, height: 32))
+                }
             case .failed(let why):
                 Text(why).font(Violet.text(12)).foregroundStyle(.white.opacity(0.6)).multilineTextAlignment(.center).lineLimit(5)
                 Button("Start it again") { emulator.start() }.buttonStyle(Pill(kind: .raised, height: 32))

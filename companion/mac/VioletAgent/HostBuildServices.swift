@@ -9,12 +9,12 @@ final class HostBuildServices: ObservableObject {
 
     /// The old build/agent-workspace may contain the original phone's private projects.
     /// Only a fresh template populated by the shipped recipe is ever cloned into new phones.
-    @MainActor func warm(repo: URL, log: URL) async -> Bool {
+    @MainActor func warm(repo: URL, template: URL, log: URL) async -> Bool {
         if let warming { return await warming.value }
         templateState = "Preparing…"
         let task = Task {
             await AgentSetupTool.run("/usr/bin/python3", [repo.appendingPathComponent("tools/agent_build.py").path,
-                "warm", repo.appendingPathComponent("build/agent-workspace-template").path], log: log)
+                "warm", template.path], log: log)
         }
         warming = task
         let ok = await task.value

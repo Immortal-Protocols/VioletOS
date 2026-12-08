@@ -23,6 +23,10 @@ final class HostModel: ObservableObject {
 
     let support: URL
     let repo: URL
+    let hasLocalCheckout: Bool
+    let workspaceTemplate: URL
+    let localCompanionDirectory: URL
+    let voiceEnvironmentTarget: URL
     let codexHome: URL
     let identity: Curve25519.Signing.PrivateKey
     let pairingKeysAvailable: Bool
@@ -54,10 +58,39 @@ final class HostModel: ObservableObject {
         support = base.appendingPathComponent(profile.isEmpty ? "Violet Agent" : "Violet Agent \(profile)")
         codexHome = env["VIOLET_AGENT_CODEX_HOME"].map { URL(fileURLWithPath: $0) }
             ?? base.appendingPathComponent("Violet Agent/Codex")
-        let path = Bundle.main.object(forInfoDictionaryKey: "VioletRepoPath") as? String ?? ""
-        let built = URL(fileURLWithPath: env["VIOLET_REPO"] ?? path).standardizedFileURL
-        repo = fm.fileExists(atPath: built.appendingPathComponent("tools/agent_build.py").path)
-            ? built : fm.homeDirectoryForCurrentUser.appendingPathComponent("VioletOS")
+        let envRepo = (env["VIOLET_REPO"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let infoRepo = (Bundle.main.object(forInfoDictionaryKey: "VioletRepoPath") as? String ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let bundledRuntime = Bundle.main.resourceURL?.appendingPathComponent("violet-runtime", isDirectory: true)
+        let homeRepo = fm.homeDirectoryForCurrentUser.appendingPathComponent("VioletOS", isDirectory: true)
+        func hasAgentBuild(_ candidate: URL) -> Bool {
+            fm.fileExists(atPath: candidate.appendingPathComponent("tools/agent_build.py").path)
+        }
+        if !envRepo.isEmpty, hasAgentBuild(URL(fileURLWithPath: envRepo).standardizedFileURL) {
+            repo = URL(fileURLWithPath: envRepo).standardizedFileURL
+            hasLocalCheckout = true
+        } else if !infoRepo.isEmpty, hasAgentBuild(URL(fileURLWithPath: infoRepo).standardizedFileURL) {
+            repo = URL(fileURLWithPath: infoRepo).standardizedFileURL
+            hasLocalCheckout = true
+        } else if let bundledRuntime, hasAgentBuild(bundledRuntime) {
+            repo = bundledRuntime
+            hasLocalCheckout = false
+        } else if hasAgentBuild(homeRepo) {
+            repo = homeRepo
+            hasLocalCheckout = true
+        } else {
+            repo = bundledRuntime ?? support.appendingPathComponent("violet-runtime", isDirectory: true)
+            hasLocalCheckout = false
+        }
+        workspaceTemplate = hasLocalCheckout
+            ? repo.appendingPathComponent("build/agent-workspace-template", isDirectory: true)
+            : support.appendingPathComponent("agent-workspace-template", isDirectory: true)
+        localCompanionDirectory = hasLocalCheckout
+            ? repo.appendingPathComponent("build/local-companion", isDirectory: true)
+            : support.appendingPathComponent("local-companion", isDirectory: true)
+        voiceEnvironmentTarget = hasLocalCheckout
+            ? repo.appendingPathComponent("build/voice-env", isDirectory: true)
+            : support.appendingPathComponent("voice-env", isDirectory: true)
         let stored = Store.initial
         let initial = stored ?? Saved(seed: "", phones: [])
         pairingKeysAvailable = stored != nil
@@ -93,7 +126,7 @@ final class HostModel: ObservableObject {
         if inventories.isEmpty {
             let probe = InklingAssetProbe.inspect()
             let inklingSnap = NanoServer.liveSnapshot(probe: probe)
-            let voiceEnv = VoiceAgent.environment(repo: repo)
+            let voiceEnv = VoiceAgent.environment(repo: repo, support: support)
             let downloaded = voiceEnv.map {
                 FileManager.default.fileExists(atPath: $0.appendingPathComponent(".violet-voice-models-ready").path)
             } ?? false
@@ -194,12 +227,14 @@ final class HostModel: ObservableObject {
             refreshLocalModels()
             let script = repo.appendingPathComponent("companion/mac/voice/setup.sh")
             let output = support.appendingPathComponent("model-setup.log")
+            let targetEnv = voiceEnvironmentTarget.path
             Task { @MainActor in
                 defer {
                     hostDownloadingVoiceModels = false
                     refreshLocalModels()
                 }
-                let ok = await AgentSetupTool.run("/bin/bash", [script.path], log: output)
+                let ok = await AgentSetupTool.run("/bin/bash", [script.path], log: output,
+                                                  environment: ["VOICE_ENV": targetEnv])
                 modelActionMessage = ok ? "Voice models installed." : "Voice model setup failed. See model-setup.log."
             }
         case .startVoiceModels:
@@ -284,13 +319,13 @@ final class HostModel: ObservableObject {
                                                     attributes: [.posixPermissions: 0o700])
         } catch { issue = error.localizedDescription }
         Task { @MainActor in
-            _ = await buildServices.warm(repo: repo, log: support.appendingPathComponent("workspace-setup.log"))
+            _ = await buildServices.warm(repo: repo, template: workspaceTemplate, log: support.appendingPathComponent("workspace-setup.log"))
         }
         for p in saved.phones { attach(p) }
-        let key = ProcessInfo.processInfo.environment["VIOLET_SHIELD_KEY"].map { URL(fileURLWithPath: $0) }
-            ?? repo.appendingPathComponent("build/shield/companion-signing.pem")
+        let key: URL? = ProcessInfo.processInfo.environment["VIOLET_SHIELD_KEY"].map { URL(fileURLWithPath: $0) }
+            ?? (hasLocalCheckout ? repo.appendingPathComponent("build/shield/companion-signing.pem") : nil)
         Shield.shared.start(emulatorKey: key, dataDirectory: support.appendingPathComponent("phones/emulator-socks/shield"))
-        local = LocalCompanion(repo: repo, invitation: { [weak self] in self?.inviteEmulator() }) { [weak self] port in
+        local = LocalCompanion(repo: repo, directory: localCompanionDirectory, invitation: { [weak self] in self?.inviteEmulator() }) { [weak self] port in
             guard let self else { return }
             self.localPort = port
             for tenant in self.tenants.values where tenant.phone?.relay == LocalCompanion.relay {

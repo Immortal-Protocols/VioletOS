@@ -46,13 +46,13 @@ final class NanoServer {
         host?.snapshot(probe: probe) ?? Self.liveSnapshot(port: port, probe: probe)
     }
 
-    func start(repo: URL) {
+    func start(repo: URL, support: URL? = nil) {
         let host = Self.hosts[port] ?? NanoProcess(port: port)
         Self.hosts[port] = host
         self.host = host
         host.clients.add(self)
         if host.ready { complete(true) }
-        else if !host.starting { host.start(repo: repo) }
+        else if !host.starting { host.start(repo: repo, support: support) }
     }
 
     fileprivate func complete(_ ready: Bool) {
@@ -124,7 +124,7 @@ private final class NanoProcess {
     }
 
     /// Start nanoattention if not already reachable on `port`.
-    func start(repo: URL) {
+    func start(repo: URL, support: URL? = nil) {
         starting = true
         stopped = false
         lastError = nil
@@ -140,11 +140,11 @@ private final class NanoProcess {
                 self.onReady(true)
                 return
             }
-            self.launch(repo: repo)
+            self.launch(repo: repo, support: support)
         }
     }
 
-    private func launch(repo: URL) {
+    private func launch(repo: URL, support: URL? = nil) {
         let env = ProcessInfo.processInfo.environment
         let fm = FileManager.default
         let assets = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -161,8 +161,8 @@ private final class NanoProcess {
             return
         }
         let python = env["VIOLET_NANO_PYTHON"]
-            ?? VoiceAgent.environment(repo: repo)?.appendingPathComponent("bin/python").path
-            ?? repo.appendingPathComponent("build/voice-env/bin/python").path
+            ?? VoiceAgent.environment(repo: repo, support: support)?.appendingPathComponent("bin/python").path
+            ?? (support ?? repo.appendingPathComponent("build")).appendingPathComponent("voice-env/bin/python").path
         var args = [adapter]
         if env["VIOLET_NANO_ADAPTER"] == nil {
             args.insert(repo.appendingPathComponent("companion/mac/voice/inkling_server.py").path, at: 0)

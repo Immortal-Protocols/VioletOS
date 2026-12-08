@@ -36,11 +36,19 @@ final class LocalInklingBuilder {
     }
 
     func start(_ onReady: @escaping (String?) -> Void) {
-        let py = ProcessInfo.processInfo.environment["VIOLET_HOST_PYTHON"] ?? "/opt/homebrew/bin/python3.12"
+        let processEnv = ProcessInfo.processInfo.environment
+        let pyCandidates = [
+            processEnv["VIOLET_HOST_PYTHON"],
+            "/opt/homebrew/bin/python3.12",
+            "/opt/homebrew/bin/python3",
+            "/usr/local/bin/python3",
+            "/usr/bin/python3",
+        ].compactMap { $0 }
+        let py = pyCandidates.first { FileManager.default.isExecutableFile(atPath: $0) } ?? "/usr/bin/python3"
         let server = repo.appendingPathComponent("companion/mac/violet_builder/server.py")
         guard FileManager.default.isExecutableFile(atPath: py),
               FileManager.default.fileExists(atPath: server.path) else {
-            return onReady("LocalInklingBuilder: missing python3.12 or violet_builder/server.py")
+            return onReady("LocalInklingBuilder: missing python3 or violet_builder/server.py")
         }
         let p = Process()
         let workspace = self.workspace.resolvingSymlinksInPath()

@@ -280,7 +280,7 @@ final class AgentModel: ObservableObject {
         hasMadeFirstApp = host.saved.phonesWithFirstApp?.contains(phone.key) == true
         link = PhoneLink(identity: host.identity) { [weak self] e in self?.on(e) }
         let fm = FileManager.default
-        if let environment = VoiceAgent.environment(repo: repo) {
+        if let environment = VoiceAgent.environment(repo: repo, support: host.support) {
             voiceModelsDownloaded = fm.fileExists(atPath: environment.appendingPathComponent(".violet-voice-models-ready").path)
         }
         restoreMissionBuilds()
@@ -309,7 +309,7 @@ final class AgentModel: ObservableObject {
         let broAgent = agent as? BroAgent
 
         let speechSnap = VoiceSpeechRuntimeSnapshot(
-            environmentInstalled: VoiceAgent.environment(repo: repo) != nil,
+            environmentInstalled: VoiceAgent.environment(repo: repo, support: host.support) != nil,
             modelsDownloaded: voiceModelsDownloaded,
             downloading: downloadingVoiceModels,
             downloadTitle: modelDownloadProgress?.title,
@@ -487,7 +487,7 @@ final class AgentModel: ObservableObject {
         workspacePreparing = true
         workspaceState = "Preparing the app workspace…"
         Task { @MainActor in
-            let ok = await host.buildServices.warm(repo: repo, log: host.support.appendingPathComponent("workspace-setup.log"))
+            let ok = await host.buildServices.warm(repo: repo, template: host.workspaceTemplate, log: host.support.appendingPathComponent("workspace-setup.log"))
             // Legacy projects must also be ready for sharing and preview before the first build.
             var ready = ok
             if ok, let key = phone?.key, host.legacyWorkspaceOwner == key {
@@ -502,10 +502,10 @@ final class AgentModel: ObservableObject {
     }
 
     @MainActor private func ensureWorkspace() async -> Bool {
-        let template = repo.appendingPathComponent("build/agent-workspace-template")
-        guard await host.buildServices.warm(repo: repo, log: host.support.appendingPathComponent("workspace-setup.log")) else { return false }
+        let template = host.workspaceTemplate
+        guard await host.buildServices.warm(repo: repo, template: template, log: host.support.appendingPathComponent("workspace-setup.log")) else { return false }
         var args = [repo.appendingPathComponent("tools/agent_build.py").path, "clone", template.path, workspace.path]
-        if let key = phone?.key, key == host.legacyWorkspaceOwner {
+        if host.hasLocalCheckout, let key = phone?.key, key == host.legacyWorkspaceOwner {
             args.append(repo.appendingPathComponent("build/agent-workspace").path)
         }
         return await AgentSetupTool.run("/usr/bin/python3", args, log: support.appendingPathComponent("workspace-clone.log"))
@@ -578,7 +578,10 @@ final class AgentModel: ObservableObject {
             }
             guard await AgentSetupTool.run("/bin/bash", [script.path], log: output,
                                            append: !packages.isEmpty,
-                                           environment: ["VIOLET_MODEL_PROGRESS_PATH": progress.path]) else {
+                                           environment: [
+                                               "VIOLET_MODEL_PROGRESS_PATH": progress.path,
+                                               "VOICE_ENV": host.voiceEnvironmentTarget.path,
+                                           ]) else {
                 modelSetupMessage = "Model setup failed. See model-setup.log."
                 return
             }
@@ -791,7 +794,7 @@ final class AgentModel: ObservableObject {
         wireBackend(voice, label: "Violet")
         speechState = login == nil ? "Starting Violet (Local Inkling)…" : "Starting Violet (Inkling + Codex)…"
         voiceStarting = true
-        if voice.start(repo: repo, workspace: workspace, profile: voiceProfile, name: agentName, voice: phone?.voice,
+        if voice.start(repo: repo, support: host.support, workspace: workspace, profile: voiceProfile, name: agentName, voice: phone?.voice,
                        log: support.appendingPathComponent("voice.log"), login: login, nanoPort: nanoPort) {
             voice.phone(online: online)
         }
@@ -1126,7 +1129,11 @@ final class AgentModel: ObservableObject {
     private func launchBuilder(login: CodexLogin, architecture: String, ready: @escaping (String?) -> Void) {
         let builder = Codex("builder", workspace: workspace, instructions: Self.builderInstructions, tools: Self.builderTools)
         builder.architecture = architecture
-        builder.deniedDirectories = [support.deletingLastPathComponent(), codexHome, repo.appendingPathComponent("build/agent-workspace")]
+        var denied = [support.deletingLastPathComponent(), codexHome]
+        if host.hasLocalCheckout {
+            denied.append(repo.appendingPathComponent("build/agent-workspace"))
+        }
+        builder.deniedDirectories = denied
         builder.onStop = { [weak self, weak builder] in
             guard let self, let builder, self.builder === builder else { return }
             self.builder = nil
@@ -1253,7 +1260,7 @@ final class AgentModel: ObservableObject {
             self.refreshLocalModels()
             onReady(server, ready)
         }
-        server.start(repo: repo)
+        server.start(repo: repo, support: host.support)
         refreshLocalModels()
     }
 
@@ -2627,10 +2634,15 @@ final class AgentModel: ObservableObject {
         }
         let package = pythonPackage
         let arch = pythonArch
+        let canBuildPackage = host.hasLocalCheckout
         log(phonePython == true ? "the phone's Python is not this Mac's package (another architecture or build): installing it again"
                                 : "the phone has no Python yet: installing it first")
         DispatchQueue.global().async {
             if !FileManager.default.fileExists(atPath: package.path) {
+                guard canBuildPackage else {
+                    DispatchQueue.main.async { done(false, "this phone needs a VioletOS system image with Python preinstalled") }
+                    return
+                }
                 let p = Process()
                 p.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
                 p.environment = ProcessInfo.processInfo.environment.merging(["VIOLET_ARCH": arch]) { _, new in new }

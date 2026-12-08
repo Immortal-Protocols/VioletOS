@@ -387,7 +387,7 @@ final class MacChat: ObservableObject {
         let folder = workspace.deletingLastPathComponent().appendingPathComponent("mac-builds/\(name)-\(id.prefix(6))")
         try? FileManager.default.createDirectory(at: folder.deletingLastPathComponent(), withIntermediateDirectories: true)
         // the phone builder's workspace, as it starts (its guide, build script and examples): a clone, so it costs nothing
-        let template = AppDelegate.shared.repo.appendingPathComponent("build/agent-workspace-template")
+        let template = AppDelegate.shared.workspaceTemplate
         if (try? FileManager.default.copyItem(at: template, to: folder)) == nil {
             try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         }
@@ -406,10 +406,12 @@ final class MacChat: ObservableObject {
         try? login.prepare()
         // A Python app: it needs no compiler, ./build checks it on this Mac, and the writer answers in text, so none of
         // Codex's tools are needed. The guide's Python part and its working example go in with the request.
-        let agents = (try? String(contentsOf: folder.appendingPathComponent("AGENTS.md"), encoding: .utf8)) ?? ""
+        let agents = (try? String(contentsOf: folder.appendingPathComponent("AGENTS.md"), encoding: .utf8))
+            ?? (try? String(contentsOf: AppDelegate.shared.repo.appendingPathComponent("tools/agent-workspace/AGENTS.md"), encoding: .utf8)) ?? ""
         let recipe = agents.range(of: "## Python recipe").map { String(agents[$0.lowerBound...].prefix(2500)) } ?? ""
         let guide = agents.range(of: "### The phone, from Python").map { String(agents[$0.lowerBound...].prefix(3500)) } ?? ""
-        let example = (try? String(contentsOf: folder.appendingPathComponent("python/tally/main.py"), encoding: .utf8)) ?? ""
+        let example = (try? String(contentsOf: folder.appendingPathComponent("python/tally/main.py"), encoding: .utf8))
+            ?? (try? String(contentsOf: AppDelegate.shared.repo.appendingPathComponent("tools/agent-workspace/pyexample/main.py"), encoding: .utf8)) ?? ""
         // Violet's look and the rules every app keeps (tools/agent-workspace/DESIGN.md), so no app comes out in the
         // old dark default
         let design = (try? String(contentsOf: folder.appendingPathComponent("DESIGN.md"), encoding: .utf8))

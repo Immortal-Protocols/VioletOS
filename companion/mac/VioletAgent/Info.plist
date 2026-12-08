@@ -24,6 +24,8 @@
 	<string>public.app-category.developer-tools</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Violet Agent reads your VioletOS phone's pairing code with the camera.</string>
+	<key>NSHumanReadableCopyright</key>
+	<string>Copyright © Immortal Company. All rights reserved.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Violet Agent talks to your VioletOS phone directly over your Wi-Fi network, which is much faster than going through the internet relay.</string>
 	<key>NSMicrophoneUsageDescription</key>
@@ -31,6 +33,6 @@
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Violet Agent turns what you dictate into text on this Mac.</string>
 	<key>VioletRepoPath</key>
-	<string>$(SRCROOT)/../..</string>
+	<string>$(VIOLET_REPO_PATH)</string>
 </dict>
 </plist>

@@ -53,6 +53,8 @@ enum AgentSetupTool {
         #else
         let suffix = "amd64"
         #endif
+        let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/gh-" + suffix)
+        if FileManager.default.isExecutableFile(atPath: helper.path) { return helper.path }
         if let binary = Bundle.main.url(forResource: "gh-" + suffix, withExtension: nil),
            FileManager.default.isExecutableFile(atPath: binary.path) { return binary.path }
         return executable("gh")

@@ -28,9 +28,9 @@ final class LocalCompanion {
 
     private var manifest: URL { directory.appendingPathComponent("connection.json") }
 
-    init(repo: URL, invitation: @escaping () -> String?, status: @escaping (UInt16?) -> Void) {
+    init(repo: URL, directory: URL, invitation: @escaping () -> String?, status: @escaping (UInt16?) -> Void) {
         self.repo = repo
-        directory = repo.appendingPathComponent("build/local-companion")
+        self.directory = directory
         self.invitation = invitation
         self.status = status
     }
