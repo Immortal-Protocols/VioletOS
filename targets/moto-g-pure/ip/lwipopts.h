@@ -4,7 +4,7 @@
 #define MEM_ALIGNMENT 4
 #endif
 #ifdef FOGONA_CELL_IPV6
-#define MEM_SIZE 65536
+#define MEM_SIZE 98304
 #else
 #define MEM_SIZE 24576
 #endif
@@ -68,12 +68,21 @@
 // Tell the sender which out-of-order segments arrived (SACK), so a loss on
 // Wi-Fi costs one retransmission, not the rest of the window.
 #define LWIP_TCP_SACK_OUT 1
-// What one connection may have sent and not yet acknowledged: 8 segments,
-// within a lone sender's share of the heap (sockets.c, MEM_SIZE / 2); 16 segments
-// on Fogona where MEM_SIZE is 64 KiB.
+// Enable RFC 1323 window scaling on Fogona (sending uses peer's scaled window;
+// local receive window stays capped at the 64 KiB socket ring with TCP_RCV_SCALE 0).
 #ifdef FOGONA_CELL_IPV6
-#define TCP_SND_BUF (16*TCP_MSS)
-#define TCP_SND_QUEUELEN 48
+#define LWIP_WND_SCALE 1
+#define TCP_RCV_SCALE 0
+#else
+#define LWIP_WND_SCALE 0
+#define TCP_RCV_SCALE 0
+#endif
+// What one connection may have sent and not yet acknowledged: 8 segments,
+// within a lone sender's share of the heap (sockets.c, MEM_SIZE / 2); 32 segments
+// on Fogona where MEM_SIZE is 96 KiB.
+#ifdef FOGONA_CELL_IPV6
+#define TCP_SND_BUF (32*TCP_MSS)
+#define TCP_SND_QUEUELEN 80
 #else
 #define TCP_SND_BUF (8*TCP_MSS)
 #define TCP_SND_QUEUELEN 24
@@ -97,7 +106,7 @@
 #define MEMP_NUM_UDP_PCB 38
 // Segments queued to send: at least one for every slot that is sending.
 #ifdef FOGONA_CELL_IPV6
-#define MEMP_NUM_TCP_SEG 96
+#define MEMP_NUM_TCP_SEG 128
 #else
 #define MEMP_NUM_TCP_SEG 64
 #endif
