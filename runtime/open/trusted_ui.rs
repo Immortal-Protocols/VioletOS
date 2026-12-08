@@ -75,9 +75,10 @@ struct State {
     hush_at: u64,
     /// `fp.edgeRows` is three (None: not read yet).
     pub(super) edge_rows: Option<bool>,
-    /// The agent's liquid at the top edge over the front camera (round 34's `agentDrop`: top),
-    /// or beside the power key: read once, and again whenever it is set.
-    pub(super) drop_top: Option<bool>,
+    /// What Display is told of the look in SYNC tail[7]: bit 0, the agent's liquid at the top
+    /// edge over the front camera (round 34's `agentDrop`: top) or beside the power key; bit 1,
+    /// the prompts in Studio (`fp.form` studio). Read once, and again whenever either is set.
+    pub(super) drop_top: Option<u8>,
     battery_checked: Option<u64>,
     battery_present: bool,
     /// Its charge, percent (the band's battery pill prints it: bars.js `.bat`).
@@ -195,9 +196,9 @@ pub fn edge_rows_set(three: bool) {
     st().edge_rows = Some(three);
 }
 
-/// `fp.agentDrop` was set: the agent's liquid at the top edge, or beside the power key.
-pub fn drop_top_set(top: bool) {
-    st().drop_top = Some(top);
+/// `fp.agentDrop` or `fp.form` was set: read them again.
+pub fn drop_top_set() {
+    st().drop_top = None;
 }
 
 pub fn on_voice_cmd(cmd: &str, now: u64) {
@@ -426,10 +427,11 @@ impl Runtime {
         let status = band_status(minute, self.wifi.linked(), st().battery_present, st().battery_percent);
         let island = self.island_word(now, v_flags & VOICE_ACTIVE != 0);
         if st().drop_top.is_none() {
-            st().drop_top = Some(self.setting("fp.agentDrop").is_some_and(|v| v.trim() == "top"));
+            let is = |key, value| self.setting(key).is_some_and(|v| v.trim() == value) as u8;
+            st().drop_top = Some(is("fp.agentDrop", "top") | is("fp.form", "studio") << 1);
         }
-        // tail[7]: bit 0, the agent's liquid at the top edge (round 34)
-        let drop = st().drop_top == Some(true);
+        // tail[7]: bit 0, the agent's liquid at the top edge (round 34); bit 1, Studio's prompts
+        let drop = st().drop_top.unwrap_or(0);
         let told = [key[0], key[1], key[2], key[3], counts, flags, voice_word, status, island, drop as u32];
         let sync_period = if v_flags & VOICE_ACTIVE != 0 {
             if cfg!(any(moto_board, fogona_board)) { 80_000_000 } else { 40_000_000 }
@@ -459,7 +461,7 @@ impl Runtime {
             m.tail[4] = v_flags;
             m.tail[5] = v_out;
             m.tail[6] = v_in;
-            m.tail[7] = drop as u8;
+            m.tail[7] = drop;
             let r = call(m);
             if r.op == OK {
                 self.ui_events(r.arg, u32::from_le_bytes([r.data[0], r.data[1], r.data[2], r.data[3]]), now);
