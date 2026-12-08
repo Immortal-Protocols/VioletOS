@@ -218,14 +218,19 @@ fn decode(
             window.clear();
         }
 
-        if !write_pcm(&pcm,audio,stop,paused,frames){return false;}
+        if !write_pcm(&pcm,audio,stop,paused,frames,seek_ms){return false;}
     }
 }
 
-fn write_pcm(pcm:&[u8],audio:&Mutex<File>,stop:&AtomicBool,paused:&AtomicBool,frames:&AtomicI64)->bool{
+/// (A place asked for while paused leaves the rest of this piece unwritten: the tape is wound
+/// there at once, as the reference's player seeks while it is paused.)
+fn write_pcm(pcm:&[u8],audio:&Mutex<File>,stop:&AtomicBool,paused:&AtomicBool,frames:&AtomicI64,seek:&AtomicI64)->bool{
         let mut at = 0;
         while at < pcm.len() && !stop.load(Relaxed) {
             while paused.load(Relaxed) && !stop.load(Relaxed) {
+                if seek.load(Relaxed) >= 0 {
+                    return true;
+                }
                 thread::sleep(Duration::from_millis(20));
             }
             if stop.load(Relaxed) {
@@ -258,7 +263,7 @@ fn play_song(song:&crate::synth::Song,stop:&AtomicBool,audio:&Mutex<File>,frames
         if n==0{break}
         song.render(at,&mut mono[..n]);spectrum(&mono[..n],bands,level);
         pcm.clear();for sample in &mono[..n]{let bytes=((sample.clamp(-1.,1.)*32767.)as i16).to_le_bytes();pcm.extend_from_slice(&bytes);pcm.extend_from_slice(&bytes);}
-        if !write_pcm(&pcm,audio,stop,paused,frames){return false}
+        if !write_pcm(&pcm,audio,stop,paused,frames,seek){return false}
         at+=n as u64;
     }
     !stop.load(Relaxed)
