@@ -49,6 +49,7 @@ struct AgentShell<PhonePage: View>: View {
     @AppStorage("ringPlace") private var ringPlace: RingPlace = .beside
     @AppStorage("look") private var look: Look = .liquid
     @AppStorage("keyTone") private var keyTone: KeyTone = .black
+    @AppStorage("theme") private var theme: Theme = .aluminium
     @State private var settings = false
     @State private var phonePanel = false
     @ObservedObject private var emulator = Emulator.shared
@@ -76,7 +77,7 @@ struct AgentShell<PhonePage: View>: View {
             shell
         }
         // the look and the key colour are read as the views draw: a change redraws everything
-        .id("\(look.rawValue)-\(keyTone.rawValue)")
+        .id("\(look.rawValue)-\(keyTone.rawValue)-\(theme.rawValue)")
         .background(Violet.ground)
         .background(WindowChrome())
         .preferredColorScheme(appearance.scheme)
@@ -89,7 +90,7 @@ struct AgentShell<PhonePage: View>: View {
             if case .builder(let id) = place, !ids.contains(id) { place = .current }
         }
         .sheet(isPresented: $settings) {
-            SettingsSheet(look: $look, keyTone: $keyTone, appearance: $appearance, ringPlace: $ringPlace) { settings = false }
+            SettingsSheet(look: $look, keyTone: $keyTone, appearance: $appearance, ringPlace: $ringPlace, theme: $theme) { settings = false }
                 .preferredColorScheme(appearance.scheme)
         }
     }
@@ -101,7 +102,9 @@ struct AgentShell<PhonePage: View>: View {
                         currentMission: current.mission, builders: builders, place: $place,
                         newChat: newChat, hide: toggle, rename: { chats.rename($0, to: $1) },
                         delete: { id in withAnimation(Violet.spring) { chats.delete(id); if place == .chat(id) { place = .current } } },
-                        open: { tab = .agent })
+                        open: { tab = .agent },
+                        account: AccountLine(signedIn: state.chatGPT, fix: actions.fix),
+                        settings: { settings = true }, appearance: $appearance)
                     .transition(.move(edge: .leading))
             }
             ZStack(alignment: .top) {
@@ -151,16 +154,21 @@ struct AgentShell<PhonePage: View>: View {
                 .buttonStyle(RoundKey(dark: false, size: 30))
                 .help("Settings  ⌘,")
                 .keyboardShortcut(",", modifiers: .command)
-            AppearanceKey(appearance: $appearance)
         }
         .padding(.horizontal, 12)
         .frame(height: 52)
         // what scrolls up goes softly under the bar instead of running into it
         .background(alignment: .top) {
-            LinearGradient(stops: [.init(color: Violet.ground, location: 0), .init(color: Violet.ground, location: 0.55),
-                                   .init(color: Violet.ground.opacity(0), location: 1)], startPoint: .top, endPoint: .bottom)
-                .frame(height: 70)
-                .allowsHitTesting(false)
+            // a progressive blur: what passes under is blurred and tinted to the ground at the top, and the blur
+            // fades out toward the bottom of the bar, so text dissolves instead of being cut
+            ZStack {
+                Rectangle().fill(.ultraThinMaterial)
+                LinearGradient(colors: [Violet.ground, Violet.ground.opacity(0.4)], startPoint: .top, endPoint: .bottom)
+            }
+            .mask(LinearGradient(stops: [.init(color: .black, location: 0), .init(color: .black, location: 0.45),
+                                         .init(color: .clear, location: 1)], startPoint: .top, endPoint: .bottom))
+            .frame(height: 62)
+            .allowsHitTesting(false)
         }
         .animation(Violet.spring, value: sidebar)
     }
@@ -196,6 +204,33 @@ struct AgentShell<PhonePage: View>: View {
     /// what your agent put on it, and what keeps it safe.
     private var phoneTab: some View {
         ScrollView {
+            if phone == nil {
+                // no phone yet: how to pair it, with the code, then the emulator to try it first
+                VStack(alignment: .leading, spacing: 0) {
+                    Text("Pair your Violet phone").font(Violet.display(34)).tracking(-0.34).foregroundStyle(Violet.ink)
+                    Text("Your agent lives on the phone. Pair it once and it is here, in every chat.")
+                        .font(Violet.text(14.5)).foregroundStyle(Violet.inkSoft).padding(.top, 8).padding(.bottom, 26)
+                    PairingGuide(host: AppDelegate.shared, preview: PreviewScreen.requested != nil)
+                    Rectangle().fill(Violet.line).frame(height: 1).padding(.vertical, 34)
+                    Text("Or try it first on the emulator").font(Violet.text(14.5).weight(.medium)).foregroundStyle(Violet.ink)
+                    Text("The same Violet, on this Mac. On its Agent app, tap Connect to this Mac and it pairs by itself.")
+                        .font(Violet.text(13.5)).foregroundStyle(Violet.inkSoft).padding(.top, 4).padding(.bottom, 16)
+                    EmulatorScreen(emulator: emulator).frame(width: 260, height: 560)
+                }
+                .padding(.top, 84)
+                .padding(.bottom, 40)
+                .padding(.horizontal, 40)
+                .frame(maxWidth: 720, alignment: .leading)
+                .frame(maxWidth: .infinity)
+            } else {
+                pairedPhone
+            }
+        }
+        .scrollIndicators(.never)
+        .background(Violet.ground)
+    }
+
+    private var pairedPhone: some View {
             HStack(alignment: .top, spacing: 48) {
                 EmulatorScreen(emulator: emulator)
                     .frame(width: 290, height: 620)
@@ -253,9 +288,6 @@ struct AgentShell<PhonePage: View>: View {
             .padding(.bottom, 40)
             .padding(.horizontal, 40)
             .frame(maxWidth: .infinity)
-        }
-        .scrollIndicators(.never)
-        .background(Violet.ground)
     }
 
     private var statusLine: String {
@@ -303,14 +335,13 @@ struct AgentShell<PhonePage: View>: View {
 /// Agent | Violet phone: a capsule with the chosen one lifted out of it; the lift slides across.
 struct Tabs: View {
     @Binding var selection: ShellTab
-    @Namespace private var lift
     @State private var over: ShellTab?
 
     var body: some View {
         HStack(spacing: 2) {
             ForEach(ShellTab.allCases) { t in
                 Button {
-                    withAnimation(Violet.spring) { selection = t }
+                    selection = t
                 } label: {
                     Text(t.rawValue)
                         .font(Violet.text(13))
@@ -321,7 +352,6 @@ struct Tabs: View {
                             if selection == t {
                                 Violet.pill.fill(Violet.raised)
                                     .shadow(color: .black.opacity(0.06), radius: 2, y: 1)
-                                    .matchedGeometryEffect(id: "tab", in: lift)
                             }
                         }
                         .contentShape(Violet.pill)
@@ -347,8 +377,9 @@ struct Sidebar: View {
     let rename: (UUID, String) -> Void
     let delete: (UUID) -> Void
     let open: () -> Void
-
-    @Namespace private var selection
+    var account: AccountLine = AccountLine()
+    var settings: () -> Void = {}
+    @Binding var appearance: Appearance
     @State private var renaming: ChatRecord?
     @State private var overNew = false
     @State private var newTitle = ""
@@ -364,25 +395,14 @@ struct Sidebar: View {
                     .keyboardShortcut("s", modifiers: [.command, .control])
             }
             .frame(height: 52)
-            Button {
-                newChat()
-            } label: {
-                HStack(spacing: 9) {
-                    Image(systemName: "square.and.pencil").font(.system(size: 13))
-                    Text("New chat")
-                    Spacer()
-                    Shortcut("⌘N").opacity(overNew ? 1 : 0)
-                }
-                .onHover { over in withAnimation(Violet.hover) { overNew = over } }
-                .font(Violet.text(13.5))
-                .foregroundStyle(Violet.ink)
-                .padding(.horizontal, 12)
-                .frame(height: 34)
-                .contentShape(Rectangle())
+            row(selected: place == .current && !hasCurrent, action: newChat) {
+                Image(systemName: "square.and.pencil").font(.system(size: 13)).frame(width: 16)
+                Text("New chat")
+                Spacer()
+                Shortcut("⌘N").opacity(overNew ? 1 : 0)
             }
-            .buttonStyle(FilledRow())
+            .onHover { over in withAnimation(Violet.hover) { overNew = over } }
             .keyboardShortcut("n", modifiers: .command)
-            .padding(.bottom, 4)
             row(selected: place == .missions, action: { place = .missions }) {
                 Image(systemName: "flag").font(.system(size: 12.5)).frame(width: 16)
                 Text("Missions")
@@ -449,9 +469,10 @@ struct Sidebar: View {
                             .padding(.horizontal, 12).padding(.vertical, 4)
                     }
                 }
-                .animation(Violet.spring, value: place)
             }
             .scrollIndicators(.never)
+            // you, and light or dark, at the foot
+            SidebarFoot(account: account, settings: settings, appearance: $appearance)
         }
         .padding(.horizontal, 10)
         .frame(width: 248)
@@ -468,7 +489,8 @@ struct Sidebar: View {
     /// A row; the chosen one carries a fill that slides from row to row.
     private func row<Label: View>(selected: Bool, action: @escaping () -> Void, @ViewBuilder label: () -> Label) -> some View {
         Button {
-            withAnimation(Violet.spring) { action(); open() }
+            // the place changes at once: the fill turns on where you clicked, nothing slides
+            action(); open()
         } label: {
             HStack(spacing: 10) { label() }
                 .font(Violet.text(13.5))
@@ -478,9 +500,7 @@ struct Sidebar: View {
                 .padding(.vertical, 8)
                 .background {
                     if selected {
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .fill(Violet.fillSelected)
-                            .matchedGeometryEffect(id: "selection", in: selection)
+                        RoundedRectangle(cornerRadius: 11, style: .continuous).fill(Violet.fillSelected)
                     }
                 }
                 .contentShape(Rectangle())
@@ -566,11 +586,26 @@ struct SettingsSheet: View {
     @Binding var keyTone: KeyTone
     @Binding var appearance: Appearance
     @Binding var ringPlace: RingPlace
+    @Binding var theme: Theme
     let close: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 22) {
             Text("Settings").font(Violet.display(26)).foregroundStyle(Violet.ink)
+            choice("Ground", "The colour of the window: aluminium, or one taken from a photograph.") {
+                HStack(spacing: 10) {
+                    ForEach(Theme.allCases) { th in
+                        Button { theme = th } label: {
+                            VStack(spacing: 5) {
+                                Circle().fill(th.swatch).frame(width: 30, height: 30)
+                                    .overlay(Circle().strokeBorder(theme == th ? Violet.ink : Violet.line, lineWidth: theme == th ? 2 : 1))
+                                Text(th.name).font(Violet.text(11.5)).foregroundStyle(theme == th ? Violet.ink : Violet.inkSoft)
+                            }
+                        }
+                        .buttonStyle(PressScale())
+                    }
+                }
+            }
             choice("Look", "Liquid glass is rounded and lets the window show through; Violet is the brand’s: tight corners, solid surfaces, hairlines.") {
                 Picker("", selection: $look) { ForEach(Look.allCases) { Text($0.name).tag($0) } }.pickerStyle(.segmented).labelsHidden()
             }
@@ -605,5 +640,60 @@ struct Shortcut: View {
     init(_ keys: String) { self.keys = keys }
     var body: some View {
         Text(keys).font(.system(size: 11.5)).foregroundStyle(Violet.inkFaint).monospacedDigit()
+    }
+}
+
+
+/// Who you are here, for the sidebar's foot: ChatGPT signed in or not, and what would fix it.
+struct AccountLine {
+    var signedIn: Bool?
+    var fix: (label: String, run: () -> Void)?
+}
+
+/// The sidebar's foot: you (your ChatGPT account and the settings) and light, dark or as the Mac is.
+private struct SidebarFoot: View {
+    let account: AccountLine
+    let settings: () -> Void
+    @Binding var appearance: Appearance
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Menu {
+                Button("Settings…", action: settings)
+                if let fix = account.fix { Button(fix.label, action: fix.run) }
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "person.crop.circle").font(.system(size: 20, weight: .light)).foregroundStyle(Violet.ink)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("You").font(Violet.text(13.5)).foregroundStyle(Violet.ink)
+                        Text(line).font(Violet.text(11.5)).foregroundStyle(Violet.inkFaint).lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 46)
+                .contentShape(Rectangle())
+            }
+            .menuStyle(.button)
+            .buttonStyle(SidebarRow())
+            .menuIndicator(.hidden)
+            Button {
+                appearance = appearance.next
+            } label: {
+                Image(systemName: appearance.symbol).contentTransition(.symbolEffect(.replace))
+            }
+            .buttonStyle(RoundKey(dark: false, size: 30))
+            .help("Appearance: \(appearance.name)")
+        }
+        .padding(.vertical, 8)
+        .overlay(alignment: .top) { Rectangle().fill(Violet.line).frame(height: 1).padding(.horizontal, -10) }
+    }
+
+    private var line: String {
+        switch account.signedIn {
+        case true?: return "ChatGPT · signed in"
+        case false?: return "ChatGPT · not signed in"
+        default: return "Account and settings"
+        }
     }
 }

@@ -191,3 +191,57 @@ struct PairSheet: View {
         host.showCode()
     }
 }
+
+/// Pairing, on the Violet phone page when there is no phone yet: the code to scan beside three plain steps, in the
+/// words the phone itself shows (apps/open/agent), and the emulator as the way to try it first.
+struct PairingGuide: View {
+    @ObservedObject var host: HostModel
+    var preview = false
+    @State private var shownAt = Date()
+    @State private var now = Date()
+    private let tick = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+
+    private var code: String? { host.showingCode ?? (preview ? "violet-agent:preview" : nil) }
+    private var relayDown: Bool { !preview && !host.relayUp && now.timeIntervalSince(shownAt) > 12 }
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 36) {
+            ZStack {
+                RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Color.white)
+                if let code, let png = qrPNG(code), let image = NSImage(data: png) {
+                    Image(nsImage: image).interpolation(.none).resizable().padding(16)
+                        .opacity(relayDown ? 0.15 : 1)
+                        .transition(.opacity)
+                } else {
+                    ProgressView().controlSize(.small)
+                }
+            }
+            .frame(width: 216, height: 216)
+            .overlay(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).strokeBorder(Violet.line, lineWidth: 1))
+            VStack(alignment: .leading, spacing: 18) {
+                step("On the phone", "Open Agent, the first app on Home. It shows Open Violet Agent on your Mac.")
+                step("Scan", "Tap Scan the Mac’s code and hold the phone up to this code, a hand’s width away.")
+                step("Done", "The phone says it is connected, and this page shows it. Your chats, builds and apps now go to the phone.")
+                Text(relayDown ? "This Mac can’t reach the relay. Check the internet connection, then try again."
+                               : "The phone and the Mac don’t need the same Wi-Fi. The code works once; a new one comes each time you open this page.")
+                    .font(Violet.text(12.5)).foregroundStyle(relayDown ? Violet.ink : Violet.inkFaint)
+                    .fixedSize(horizontal: false, vertical: true)
+                if relayDown {
+                    Button("Try again") { host.cancelCode(); shownAt = Date(); host.showCode() }.buttonStyle(Pill(kind: .dark))
+                }
+            }
+            .frame(maxWidth: 360, alignment: .leading)
+        }
+        .onAppear { if !preview { shownAt = Date(); if host.showingCode == nil { host.showCode() } } }
+        .onDisappear { if !preview { host.cancelCode() } }
+        .onReceive(tick) { now = $0 }
+    }
+
+    private func step(_ title: String, _ line: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(Violet.text(14.5).weight(.medium)).foregroundStyle(Violet.ink)
+            Text(line).font(Violet.text(13.5)).foregroundStyle(Violet.inkSoft).lineSpacing(2)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}

@@ -30,6 +30,8 @@ struct ConversationState {
     var readOnly = false
     /// the mission this chat took on
     var mission: Mission?
+    /// signed in to ChatGPT (nil: not known yet)
+    var chatGPT: Bool?
     /// the phone's screen as it is now (its mirror), when the Mac has it: a build shows it beside its steps
     var screen: NSImage?
 }
@@ -250,6 +252,7 @@ struct LiveConversation: View {
         s.settledID = ledger.settledID
         s.models = models
         s.screen = model.activeMirrorFrame
+        s.chatGPT = model.codexSignIn == .signedIn ? true : (model.codexSignIn == .required ? false : nil)
         if model.textTurnStatus == .interrupted { s.notice = "The chat disconnected before the reply arrived." }
 
         var items: [ConversationItem] = model.lines.map {

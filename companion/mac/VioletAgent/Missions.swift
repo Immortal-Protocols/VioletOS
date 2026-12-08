@@ -100,18 +100,19 @@ final class Leaderboard: ObservableObject {
     }
 }
 
-/// Missions: what is open to build in Violet, and who has built it (the website's list and leaderboard), as two
-/// views of one page. Click a mission to open it; Build starts a chat with it (your agent builds an app mission,
-/// and plans the others with you for Claude or Codex).
+/// Missions: who has built Violet (the leaderboard: the top three, then you) and what is open to build, on one page.
+/// Click a mission to open it; Build starts a chat with it (your agent builds an app mission, and plans the others with
+/// you for Claude or Codex).
 struct MissionsPage: View {
-    enum View2: String, CaseIterable { case missions = "Missions", leaders = "Leaderboard" }
     let takeOn: (Mission) -> Void
     @ObservedObject private var board = Leaderboard.shared
-    @State private var view: View2 = .missions
+    @AppStorage("githubLogin") private var me = ""
     @State private var kind: Mission.Kind?
     @State private var open: String?
     @State private var copied: String?
-    @Namespace private var lift
+    @State private var everyone = false
+    @State private var naming = false
+    @State private var name = ""
 
     private var shown: [Mission] {
         Mission.all.filter { !$0.done && (kind == nil || $0.kind == kind) }.sorted { $0.points > $1.points }
@@ -120,28 +121,14 @@ struct MissionsPage: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text(view == .missions ? "Missions" : "Leaderboard").font(Violet.display(34)).tracking(-0.34).foregroundStyle(Violet.ink)
-                        .contentTransition(.opacity)
-                    Spacer()
-                    HStack(spacing: 2) {
-                        ForEach(View2.allCases, id: \.self) { v in
-                            choice(v.rawValue, chosen: view == v, id: "view") { view = v }
-                        }
-                    }
-                    .padding(3)
-                    .background(Violet.pill.fill(Violet.fill))
-                }
-                Text(view == .missions
-                     ? "Build a part of Violet and earn its points. Build starts a chat with the mission: your agent makes an app mission for you, and plans the others with you for Claude or Codex."
-                     : "Everyone who has built Violet, by their work on GitHub. Each commit counts 25 points; a mission’s points come when its work is merged.")
+                Text("Missions").font(Violet.display(34)).tracking(-0.34).foregroundStyle(Violet.ink)
+                Text("Build a part of Violet and earn its points. Build starts a chat with the mission: your agent makes an app mission for you, and plans the others with you for Claude or Codex.")
                     .font(Violet.text(14.5)).foregroundStyle(Violet.inkSoft).lineSpacing(3)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 8)
-                    .contentTransition(.opacity)
-                if view == .missions { missions.transition(.opacity) } else { leaders.transition(.opacity) }
+                leaders.padding(.top, 26)
+                missions
             }
-            .animation(.easeOut(duration: 0.18), value: view)
             .padding(.top, 72)
             .padding(.bottom, 40)
             .padding(.horizontal, textInset)
@@ -152,7 +139,70 @@ struct MissionsPage: View {
         .scrollIndicators(.never)
         .background(Violet.ground)
         .onAppear { board.refresh() }
+        .alert("Your GitHub name", isPresented: $naming) {
+            TextField("GitHub name", text: $name)
+            Button("Save") { me = name.trimmingCharacters(in: .whitespaces) }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("So the leaderboard can show your place. It stays on this Mac.")
+        }
     }
+
+    // MARK: leaders
+
+    /// The top three, everyone on request, and you.
+    private var leaders: some View {
+        let people = board.people
+        let mine = people.firstIndex { $0.name.caseInsensitiveCompare(me) == .orderedSame }
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Leaderboard").font(Violet.text(14).weight(.medium)).foregroundStyle(Violet.ink)
+                Spacer()
+                if people.count > 3 {
+                    Button(everyone ? "Show the top three" : "See everyone") {
+                        withAnimation(.spring(response: 0.38, dampingFraction: 0.88)) { everyone.toggle() }
+                    }
+                    .buttonStyle(.plain).font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
+                }
+            }
+            .padding(.bottom, 10)
+            VStack(spacing: 0) {
+                ForEach(Array(people.prefix(everyone ? 50 : 3).enumerated()), id: \.element.id) { i, p in
+                    VStack(spacing: 0) {
+                        if i > 0 { Rectangle().fill(Violet.line).frame(height: 1).padding(.leading, 96) }
+                        LeaderRow(rank: i + 1, person: p, you: i == mine)
+                    }
+                    .transition(.opacity)
+                }
+                // you: your place, wherever it is
+                Rectangle().fill(Violet.line).frame(height: 1)
+                if let mine, !(everyone || mine < 3) {
+                    LeaderRow(rank: mine + 1, person: people[mine], you: true)
+                } else if mine == nil {
+                    Button { name = me; naming = true } label: {
+                        HStack(spacing: 14) {
+                            Text("–").font(Violet.text(13)).foregroundStyle(Violet.inkFaint).frame(width: 22, alignment: .trailing)
+                            Image(systemName: "person.crop.circle").font(.system(size: 22, weight: .light)).foregroundStyle(Violet.inkSoft)
+                                .frame(width: 36, height: 36)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("You").font(Violet.text(15)).foregroundStyle(Violet.ink)
+                                Text(me.isEmpty ? "Add your GitHub name to see your place" : "Not on the board yet: your first merged mission puts you here")
+                                    .font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
+                            }
+                            Spacer()
+                        }
+                        .padding(.horizontal, 14).padding(.vertical, 12)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .background(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Violet.raised))
+            .clipShape(RoundedRectangle(cornerRadius: Violet.card, style: .continuous))
+        }
+    }
+
+    // MARK: missions
 
     private var missions: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -164,62 +214,39 @@ struct MissionsPage: View {
                     .font(Violet.text(12.5).monospacedDigit()).foregroundStyle(Violet.inkFaint)
                     .contentTransition(.numericText())
             }
-            .padding(.top, 22).padding(.bottom, 10)
+            .padding(.top, 30).padding(.bottom, 10)
             VStack(spacing: 0) {
                 ForEach(Array(shown.enumerated()), id: \.element.id) { i, m in
                     VStack(spacing: 0) {
                         if i > 0 { Rectangle().fill(Violet.line).frame(height: 1).padding(.leading, 58) }
                         MissionRow(mission: m, open: open == m.id, copied: copied == m.id,
-                                   toggle: { withAnimation(.easeOut(duration: 0.16)) { open = open == m.id ? nil : m.id } },
+                                   toggle: { withAnimation(.spring(response: 0.36, dampingFraction: 0.9)) { open = open == m.id ? nil : m.id } },
                                    copy: { copy(m) }, takeOn: { takeOn(m) })
                     }
                     .transition(.opacity)
                 }
             }
             .background(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Violet.raised))
-            .animation(.easeOut(duration: 0.18), value: kind)
+            .clipShape(RoundedRectangle(cornerRadius: Violet.card, style: .continuous))
+            .animation(.easeOut(duration: 0.16), value: kind)
         }
     }
 
-    private var leaders: some View {
-        let people = Array(board.people.prefix(20))
-        return VStack(alignment: .leading, spacing: 0) {
-            VStack(spacing: 0) {
-                ForEach(Array(people.enumerated()), id: \.element.id) { i, p in
-                    VStack(spacing: 0) {
-                        if i > 0 { Rectangle().fill(Violet.line).frame(height: 1).padding(.leading, 96) }
-                        LeaderRow(rank: i + 1, person: p)
-                    }
-                }
-            }
-            .background(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Violet.raised))
-            .padding(.top, 22)
-            Text(board.live ? "From GitHub, now." : "As GitHub had them on 4 December 2026; it asks again when it can.")
-                .font(Violet.text(12.5)).foregroundStyle(Violet.inkFaint).padding(.top, 10).padding(.leading, 4)
-        }
-    }
-
-    /// one choice in a set: the chosen one carries a dark lift that slides to it
-    private func choice(_ title: String, chosen: Bool, id: String, _ pick: @escaping () -> Void) -> some View {
+    /// a filter: the chosen one turns dark at once (nothing slides)
+    private func filter(_ k: Mission.Kind?, _ title: String) -> some View {
         Button {
-            withAnimation(Violet.glide) { pick() }
+            kind = k
+            open = nil
         } label: {
             Text(title)
                 .font(Violet.text(13))
-                .foregroundStyle(chosen ? Violet.onKey : Violet.ink)
+                .foregroundStyle(kind == k ? Violet.onKey : Violet.ink)
                 .padding(.horizontal, 13)
                 .frame(height: 28)
-                .background {
-                    if chosen { Violet.pill.fill(Violet.key).matchedGeometryEffect(id: id, in: lift) }
-                }
+                .background(Violet.pill.fill(kind == k ? Violet.key : Violet.fill))
                 .contentShape(Violet.pill)
         }
-        .buttonStyle(.plain)
-    }
-
-    private func filter(_ k: Mission.Kind?, _ title: String) -> some View {
-        choice(title, chosen: kind == k, id: "filter") { kind = k; open = nil }
-            .background(kind == k ? nil : Violet.pill.fill(Violet.fill))
+        .buttonStyle(PressScale())
     }
 
     private func copy(_ m: Mission) {
@@ -227,6 +254,15 @@ struct MissionsPage: View {
         NSPasteboard.general.setString(m.prompt, forType: .string)
         withAnimation(Violet.spring) { copied = m.id }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { if copied == m.id { withAnimation(Violet.spring) { copied = nil } } }
+    }
+}
+
+/// A key that only answers the press: 0.97 while held.
+struct PressScale: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.97 : 1)
+            .animation(Violet.press, value: configuration.isPressed)
     }
 }
 
@@ -314,6 +350,7 @@ private struct MissionRow: View {
 private struct LeaderRow: View {
     let rank: Int
     let person: Leaderboard.Person
+    var you = false
 
     var body: some View {
         HStack(spacing: 14) {
@@ -332,7 +369,7 @@ private struct LeaderRow: View {
                 } else {
                     Text(person.name).font(Violet.text(15)).foregroundStyle(Violet.ink)
                 }
-                Text("\(person.commits.formatted()) commits").font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
+                Text(you ? "You · \(person.commits.formatted()) commits" : "\(person.commits.formatted()) commits").font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
             }
             Spacer()
             HStack(alignment: .firstTextBaseline, spacing: 3) {
@@ -343,5 +380,6 @@ private struct LeaderRow: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
+        .background(you ? Violet.fill : Color.clear)
     }
 }

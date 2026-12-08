@@ -4,7 +4,7 @@
 import SwiftUI
 
 enum PreviewScreen: String, CaseIterable {
-    case unpaired, home, working, done, pair, builder, chat, phone, missions, mission
+    case unpaired, home, working, done, pair, builder, chat, phone, missions, mission, pairing, apps
 
     static var requested: PreviewScreen? {
         let args = CommandLine.arguments
@@ -29,9 +29,9 @@ struct PreviewRoot: View {
     var body: some View {
         ZStack {
             switch shown {
-            case .unpaired:
+            case .unpaired, .pairing:
                 AgentShell(state: AgentWindow.unpaired, actions: ConversationActions(), chats: ChatStore(preview: []),
-                           draft: $draft, phone: nil, pair: { screen = .pair }) { EmptyView() }
+                           draft: $draft, phone: nil, pair: { screen = .pair }, startTab: shown == .pairing ? .phone : .agent) { EmptyView() }
             case .pair:
                 AgentShell(state: AgentWindow.unpaired, actions: ConversationActions(), chats: ChatStore(preview: []),
                            draft: $draft, phone: nil, pair: {}) { EmptyView() }
@@ -81,6 +81,7 @@ struct PreviewRoot: View {
         case .builder: return .builder("4")
         case .chat: return .chat(Self.oldChats[0].id)
         case .missions: return .missions
+        case .apps: return .apps
         default: return .current
         }
     }
@@ -112,6 +113,14 @@ struct PreviewRoot: View {
             state.live = LiveRun(detail: "Thinking", started: Date(), steps: [])
             if let m = Mission.all.first(where: { text.hasPrefix("Mission: \($0.name).") }) {
                 Task { @MainActor in await takeOn(m) }
+                return
+            }
+            // a real answer from ChatGPT on this Mac when it can (not while photographing)
+            if Snapshot.directory == nil && MacChat.available {
+                Task { @MainActor in
+                    _ = await chatGPT(text)
+                    if !state.queued.isEmpty { actions.send(state.queued.removeFirst().text) }
+                }
                 return
             }
             Task { @MainActor in
@@ -157,6 +166,28 @@ struct PreviewRoot: View {
         return "You said “\(quoted)”. This preview has no agent behind it, so this answer is made up; with your phone paired, Violet answers here and says it aloud."
     }
 
+    /// ChatGPT's answer, streamed into the conversation as it comes, then settled in place.
+    @MainActor private func chatGPT(_ text: String) async -> String {
+        await withCheckedContinuation { done in
+            MacChat.shared.ask(text) { partial, final in
+                if let partial {
+                    state.live = nil
+                    state.streaming = partial
+                } else {
+                    let reply = final ?? ""
+                    let id = UUID().uuidString
+                    state.live = nil
+                    state.settledID = id
+                    state.streaming = nil
+                    if !reply.isEmpty {
+                        state.items.append(ConversationItem(id: id, at: Date(), kind: .message(user: false, text: reply, linkURL: nil, linkLabel: nil)))
+                    }
+                    done.resume(returning: reply)
+                }
+            }
+        }
+    }
+
     /// The made-up reply, word by word, then settled in place.
     @MainActor private func say(_ reply: String) async {
         var shown = ""
@@ -185,6 +216,14 @@ struct PreviewRoot: View {
     /// A mission taken on in the preview: an app is planned, built step by step and comes up on the phone; the
     /// others get a plan and the prompt.
     @MainActor private func takeOn(_ m: Mission) async {
+        let real = Snapshot.directory == nil && MacChat.available
+        if real {
+            // ChatGPT answers the mission itself; the build that follows is made up (no phone builds in the preview)
+            _ = await chatGPT(m.brief + " Answer in two or three sentences: what you will make, then that you start now.")
+            guard m.kind == .apps else { return }
+            await runBuild(m)
+            return
+        }
         try? await Task.sleep(for: .seconds(1.2))
         state.live = nil
         guard m.kind == .apps else {
@@ -197,6 +236,20 @@ struct PreviewRoot: View {
         if m.name == "Whatever you want on it" { title = "Your app" }
         title = title.prefix(1).uppercased() + title.dropFirst()
         await say("Taking it on. Nothing in the store does this yet, so I’m making \(title): \(m.text.prefix(1).lowercased() + m.text.dropFirst()) Watch it come up on your phone.")
+        await runBuild(m)
+    }
+
+    private static func appTitle(_ m: Mission) -> String {
+        var title = m.name
+        for p in ["A ", "An "] where title.hasPrefix(p) { title = String(title.dropFirst(p.count)) }
+        if title.hasSuffix(" app") { title = String(title.dropLast(4)) }
+        if m.name == "Whatever you want on it" { title = "Your app" }
+        return title.prefix(1).uppercased() + title.dropFirst()
+    }
+
+    /// A made-up build of the mission's app, step by step, until it is on the phone.
+    @MainActor private func runBuild(_ m: Mission) async {
+        let title = Self.appTitle(m)
         let id = UUID().uuidString
         let started = Date()
         state.items.append(ConversationItem(id: id, at: Date(), kind: .build(BuildCardState(
@@ -227,6 +280,7 @@ struct PreviewRoot: View {
         s.phoneName = "Violet phone"
         s.online = true
         s.canCompose = true
+        s.chatGPT = true
         s.items = history
         return s
     }

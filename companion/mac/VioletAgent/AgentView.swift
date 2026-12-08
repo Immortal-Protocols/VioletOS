@@ -160,15 +160,21 @@ struct AgentScreen: View {
 
     private var threadView: some View {
         VStack(spacing: 0) {
+            // a mission's card stays at the top, under the bar, while the conversation scrolls under it
+            if let mission = state.mission {
+                MissionBanner(mission: mission, builds: state.items.compactMap {
+                    if case .build(let b) = $0.kind { return b } else { return nil }
+                })
+                .padding(.top, 58)
+                .padding(.bottom, 4)
+                .frame(maxWidth: Violet.column)
+                .padding(.horizontal, 32)
+                .frame(maxWidth: .infinity)
+                .zIndex(1)
+            }
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 22) {
-                        if let mission = state.mission {
-                            MissionBanner(mission: mission, builds: state.items.compactMap {
-                                if case .build(let b) = $0.kind { return b } else { return nil }
-                            })
-                            .transition(.resolve)
-                        }
                         ForEach(Array(state.items.enumerated()), id: \.element.id) { i, item in
                             row(item, firstOfTurn: i == 0 || !Self.isAgentMessage(state.items[i - 1]))
                                 .id(item.id)
@@ -192,18 +198,27 @@ struct AgentScreen: View {
                     .animation(Violet.lift, value: state.items.count)
                     .animation(Violet.spring, value: state.live)
                     .animation(Violet.glide, value: ringAt)
-                    .padding(.top, 60)
+                    .padding(.top, state.mission == nil ? 60 : 22)
                     .padding(.bottom, 24)
                     .frame(maxWidth: Violet.column)
                     .padding(.horizontal, 32)
                     .frame(maxWidth: .infinity)
                 }
                 .scrollIndicators(.never)
+                // new words keep the end in view without a jump
+                .defaultScrollAnchor(.bottom, for: .sizeChanges)
                 .modifier(SoftEdges())
                 .onScrollGeometryChange(for: Bool.self) { g in
                     g.contentOffset.y + g.containerSize.height >= g.contentSize.height - 60
                 } action: { _, end in
                     withAnimation(Violet.spring) { atEnd = end }
+                }
+                // the chapters of the chat: a line for each thing you asked; hover to read them, click to go there
+                .overlay(alignment: .trailing) {
+                    ChapterRail(chapters: chapters) { id in
+                        withAnimation(Violet.glide) { proxy.scrollTo(id, anchor: .top) }
+                    }
+                    .padding(.trailing, 14)
                 }
                 .overlay(alignment: .bottom) {
                     if !atEnd {
@@ -267,6 +282,14 @@ struct AgentScreen: View {
         }
     }
 
+    /// your messages, the chapters of the chat
+    private var chapters: [(id: String, text: String)] {
+        state.items.compactMap { item in
+            if case .message(let user, let text, _, _) = item.kind, user { return (item.id, text) }
+            return nil
+        }
+    }
+
     /// what you are saying in voice chat, before it is sent
     private var saying: String { voice.on ? voice.ears.text.trimmingCharacters(in: .whitespaces) : "" }
 
@@ -326,7 +349,7 @@ struct AgentScreen: View {
             } else {
                 turn(anchor: ringAt == item.id, named: firstOfTurn) {
                     AgentMessage(text: text, linkURL: url, linkLabel: label, id: item.id,
-                                 retry: state.readOnly || item.id != lastReplyID ? nil : { tryAgain() })
+                                 retry: state.readOnly || item.id != state.items.last?.id ? nil : { tryAgain() })
                 }
                 // the streamed words become this message in place
                 .transition(item.id == state.settledID ? .identity : .resolve)
@@ -402,7 +425,12 @@ private struct PresenceRow: View {
     var body: some View {
         ZStack(alignment: .topLeading) {
             if let streaming {
-                StreamingWords(text: streaming).transition(.resolve)
+                VStack(alignment: .leading, spacing: 10) {
+                    StreamingWords(text: streaming)
+                    // where copy, read aloud and try again come when it is done
+                    Color.clear.frame(height: 26)
+                }
+                .transition(.opacity)
             } else if let live {
                 ThinkingLine(run: live).transition(.resolve)
             }
@@ -461,7 +489,7 @@ private struct AgentMessage: View {
                 .buttonStyle(Pill())
             }
             // under the latest reply: copy, read aloud, try again
-            if retry != nil { ReplyActions(text: text, id: id, retry: retry) }
+            if retry != nil { ReplyActions(text: text, id: id, retry: retry).transition(.opacity) }
         }
         .padding(.leading, textInset)
         .padding(.trailing, 24)
@@ -553,60 +581,55 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 }
 
 /// A reply as it is written: each new word resolves out of a blur (neo's text swap), nothing moves.
+/// The reply being written: one text, set exactly as the finished reply is (same face, size, spacing and width), so
+/// it lines up word for word and nothing re-flows when it is done. The newest words fade in out of a light blur,
+/// drawn by a text renderer, so the text never moves while it appears.
 private struct StreamingWords: View {
     let text: String
-    var body: some View {
-        let words = text.split(separator: " ", omittingEmptySubsequences: false).map(String.init)
-        WordFlow(spacing: 4.2, lineSpacing: 5) {
-            ForEach(Array(words.enumerated()), id: \.offset) { _, word in
-                ResolvingWord(word: word)
-            }
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(text)
-    }
-}
-
-private struct ResolvingWord: View {
-    let word: String
-    @State private var shown = false
-    @Environment(\.accessibilityReduceMotion) private var still
+    @State private var settled = ""
+    @State private var fade: Double = 1
 
     var body: some View {
-        Text(word)
+        let fresh = text.hasPrefix(settled) ? String(text.dropFirst(settled.count)) : text
+        let old = text.hasPrefix(settled) ? settled : ""
+        (Text(old) + Text(fresh).customAttribute(FreshWords()))
             .font(Violet.text(15.5))
             .foregroundStyle(Violet.ink)
-            .resolving(shown || still)
-            .onAppear { withAnimation(Violet.resolve) { shown = true } }
+            .lineSpacing(5)
+            .fixedSize(horizontal: false, vertical: true)
+            .textRenderer(FreshWordsRenderer(progress: fade))
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .onChange(of: text) { previous, _ in
+                // what was there before is settled; what came now fades in
+                settled = previous.count <= text.count && text.hasPrefix(previous) ? previous : ""
+                fade = 0
+                withAnimation(.easeOut(duration: 0.32)) { fade = 1 }
+            }
+            .accessibilityLabel(text)
     }
 }
 
-/// Lays words out in lines, as text does.
-private struct WordFlow: Layout {
-    var spacing: CGFloat
-    var lineSpacing: CGFloat
+private struct FreshWords: TextAttribute {}
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let width = proposal.width ?? 600
-        var x: CGFloat = 0, y: CGFloat = 0, line: CGFloat = 0, widest: CGFloat = 0
-        for s in subviews {
-            let size = s.sizeThatFits(.unspecified)
-            if x > 0 && x + size.width > width { y += line + lineSpacing; x = 0; line = 0 }
-            x += size.width + spacing
-            line = max(line, size.height)
-            widest = max(widest, x)
-        }
-        return CGSize(width: min(width, widest), height: y + line)
+private struct FreshWordsRenderer: TextRenderer {
+    var progress: Double
+    var animatableData: Double {
+        get { progress }
+        set { progress = newValue }
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        var x = bounds.minX, y = bounds.minY, line: CGFloat = 0
-        for s in subviews {
-            let size = s.sizeThatFits(.unspecified)
-            if x > bounds.minX && x + size.width > bounds.maxX { y += line + lineSpacing; x = bounds.minX; line = 0 }
-            s.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
-            x += size.width + spacing
-            line = max(line, size.height)
+    func draw(layout: Text.Layout, in ctx: inout GraphicsContext) {
+        for line in layout {
+            for run in line {
+                if run[FreshWords.self] != nil && progress < 1 {
+                    var c = ctx
+                    c.opacity = progress
+                    c.addFilter(.blur(radius: (1 - progress) * 2.5))
+                    c.draw(run)
+                } else {
+                    ctx.draw(run)
+                }
+            }
         }
     }
 }
@@ -932,8 +955,8 @@ private struct MissionBanner: View {
 
     var body: some View {
         HStack(spacing: 14) {
-            Image(systemName: "flag.fill").font(.system(size: 15)).foregroundStyle(Violet.onKey)
-                .frame(width: 40, height: 40).background(Violet.round.fill(Violet.key))
+            Image(systemName: "flag").font(.system(size: 16, weight: .regular)).foregroundStyle(Violet.ink)
+                .frame(width: 22)
             VStack(alignment: .leading, spacing: 3) {
                 Text("Mission taken on · \(mission.kind.rawValue)").font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
                 Text(mission.name).font(Violet.text(17)).foregroundStyle(Violet.ink).lineLimit(1)
@@ -955,9 +978,9 @@ private struct MissionBanner: View {
             .background(Violet.pill.fill(Violet.fill))
             .animation(Violet.spring, value: stage)
         }
-        .padding(.leading, 12)
-        .padding(.trailing, 14)
-        .padding(.vertical, 12)
+        .padding(.leading, 18)
+        .padding(.trailing, 12)
+        .padding(.vertical, 10)
         .background(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Violet.raised))
         .overlay(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).strokeBorder(Violet.line, lineWidth: 1))
     }
@@ -970,3 +993,54 @@ private struct MissionBanner: View {
     }
 }
 
+
+
+/// The chat's chapters on its right edge, as ChatGPT marks a long conversation: a short line for each thing you
+/// asked. Under the pointer the lines open into a list of those questions; click one to go there.
+private struct ChapterRail: View {
+    let chapters: [(id: String, text: String)]
+    let jump: (String) -> Void
+    @State private var open = false
+    @State private var over: String?
+
+    var body: some View {
+        if chapters.count >= 2 {
+            HStack(alignment: .center, spacing: 10) {
+                if open {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(chapters, id: \.id) { c in
+                            Button { jump(c.id) } label: {
+                                Text(c.text.replacingOccurrences(of: "\n", with: " "))
+                                    .font(Violet.text(12.5)).lineLimit(1)
+                                    .foregroundStyle(over == c.id ? Violet.ink : Violet.inkSoft)
+                                    .frame(width: 220, alignment: .leading)
+                                    .padding(.horizontal, 10).frame(height: 28)
+                                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(over == c.id ? Violet.fill : .clear))
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .onHover { if $0 { over = c.id } }
+                        }
+                    }
+                    .padding(6)
+                    .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Violet.raised))
+                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Violet.line, lineWidth: 1))
+                    .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .trailing)))
+                }
+                VStack(alignment: .trailing, spacing: 7) {
+                    ForEach(chapters, id: \.id) { c in
+                        Capsule().fill(over == c.id ? Violet.ink : Violet.inkFaint)
+                            .frame(width: over == c.id ? 18 : 12, height: 2)
+                    }
+                }
+                .padding(.vertical, 8).padding(.horizontal, 4)
+                .contentShape(Rectangle())
+            }
+            .onHover { inside in
+                withAnimation(.easeOut(duration: 0.16)) { open = inside }
+                if !inside { over = nil }
+            }
+            .animation(.easeOut(duration: 0.12), value: over)
+        }
+    }
+}

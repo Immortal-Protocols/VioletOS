@@ -27,6 +27,8 @@ final class MacChat: ObservableObject {
     private var waiting: [String] = []
     private var partial: [String: String] = [:]
     private var signingIn: CodexLogin.TerminalCommand?
+    /// someone else shows the answer (the preview): the words so far, then the whole answer
+    private var listener: ((_ partial: String?, _ final: String?) -> Void)?
     private var poll: Timer?
 
     static let instructions = """
@@ -60,12 +62,14 @@ final class MacChat: ObservableObject {
         c.onDelta = { [weak self] item, delta in
             guard let self else { return }
             self.partial[item, default: ""] += delta
+            if let listener = self.listener { listener(self.partial[item], nil); return }
             self.thinking = nil
             self.streaming = self.partial[item]
         }
         c.onMessage = { [weak self] item, text in
             guard let self else { return }
             self.partial.removeValue(forKey: item)
+            if let listener = self.listener { self.listener = nil; listener(nil, text); return }
             self.settledID = item
             self.streaming = nil
             self.thinking = nil
@@ -73,6 +77,12 @@ final class MacChat: ObservableObject {
         }
         c.onTurnEnd = { [weak self] ok in
             guard let self else { return }
+            if let listener = self.listener {
+                self.listener = nil
+                listener(nil, self.partial.values.first ?? (ok ? "" : "ChatGPT didn’t finish that answer."))
+                self.partial = [:]
+                return
+            }
             self.thinking = nil
             if let left = self.streaming {
                 // a stream that ended without its message: keep what came
@@ -95,6 +105,10 @@ final class MacChat: ObservableObject {
             guard let self, self.codex === c else { return }
             if let error {
                 if self.status != .signIn { self.status = .failed(error) }
+                if let listener = self.listener {
+                    self.listener = nil
+                    listener(nil, self.status == .signIn ? "Sign in to ChatGPT first: the model menu has Sign in." : "ChatGPT couldn’t start here: \(error)")
+                }
                 self.thinking = nil
                 c.stop()
                 self.codex = nil
@@ -106,6 +120,15 @@ final class MacChat: ObservableObject {
             for text in said { c.say(text) }
         })
     }
+
+    /// An answer from ChatGPT shown by someone else (the preview); nothing is added to this chat's lines.
+    func ask(_ text: String, _ update: @escaping (_ partial: String?, _ final: String?) -> Void) {
+        listener = update
+        if status == .ready, let codex { codex.say(text) } else { waiting.append(text); start() }
+    }
+
+    /// whether ChatGPT can answer here (Codex is on this Mac)
+    static var available: Bool { Codex.cloudBinary() != nil }
 
     func send(_ text: String) {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -203,6 +226,7 @@ struct MacConversation: View {
         s.queued = chat.queued
         s.settledID = chat.settledID
         s.notice = chat.notice
+        s.chatGPT = chat.status == .signIn ? false : (chat.status == .ready ? true : nil)
         s.models = [ModelChoice(id: "chatgpt", name: "Violet with ChatGPT", line: "ChatGPT answers from this Mac, on your plan. Pair your phone for its own agent and builds.", selected: true)]
         return s
     }

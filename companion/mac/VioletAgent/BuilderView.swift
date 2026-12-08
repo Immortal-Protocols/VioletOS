@@ -10,6 +10,7 @@ struct BuilderView: View {
 
     private var build: BuildCardState { builder.build }
     private var running: Bool { build.status == .running || build.status == .queued }
+    @Environment(\.showPhone) private var showPhone
 
     var body: some View {
         ScrollView {
@@ -42,10 +43,13 @@ struct BuilderView: View {
                 }
                 HStack(spacing: 6) {
                     switch build.status {
-                    case .done: Button("Share to the store", action: share).buttonStyle(Pill(kind: .dark))
+                    case .done:
+                        Button(action: showPhone) { Label("Test it", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark))
+                        Button("Share to the store", action: share).buttonStyle(Pill())
                     case .failed, .stopped:
                         if let label = build.retryLabel { Button(label.prefix(1).uppercased() + label.dropFirst(), action: retry).buttonStyle(Pill(kind: .dark)) }
                     case .running, .queued:
+                        Button(action: showPhone) { Label("Watch it on the phone", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark))
                         if build.canStop { Button("Stop", action: stop).buttonStyle(Pill()) }
                     }
                 }
@@ -77,15 +81,17 @@ struct AppsPage: View {
     let builders: [BuilderSummary]
     let open: (String) -> Void
     let missions: () -> Void
+    @Environment(\.showPhone) private var showPhone
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 Text("Your apps").font(Violet.display(34)).tracking(-0.34).foregroundStyle(Violet.ink)
-                Text("What your agent made for your phone, and what it is making now. Open one to follow it, try it again or share it to the store.")
+                Text("Every app on your phone: the ones your agent made, and the ones Violet comes with. Open one your agent made to follow it, test it or share it to the store; any of them opens on the phone.")
                     .font(Violet.text(14.5)).foregroundStyle(Violet.inkSoft).lineSpacing(3)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 8).padding(.bottom, 24)
+                Text("Made by your agent").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft).padding(.bottom, 10)
                 if builders.isEmpty {
                     VStack(alignment: .leading, spacing: 12) {
                         Text("Nothing yet. Ask your agent for an app, or take on a mission and earn points for it.")
@@ -97,6 +103,24 @@ struct AppsPage: View {
                         ForEach(builders) { b in
                             Button { open(b.id) } label: { AppCard(builder: b) }.buttonStyle(CardPress())
                         }
+                    }
+                }
+                Text("On your phone").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
+                    .padding(.top, 30).padding(.bottom, 12)
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 14, alignment: .top)], alignment: .leading, spacing: 18) {
+                    ForEach(BuiltInApp.all) { app in
+                        Button(action: showPhone) {
+                            VStack(spacing: 7) {
+                                Image(systemName: app.symbol).font(.system(size: 20, weight: .light)).foregroundStyle(Violet.ink)
+                                    .frame(width: 56, height: 56)
+                                    .background(RoundedRectangle(cornerRadius: 15, style: .continuous).fill(Violet.raised))
+                                Text(app.name).font(Violet.text(12)).foregroundStyle(Violet.inkSoft).lineLimit(1)
+                            }
+                            .frame(width: 84)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(PressScale())
+                        .help("Open the phone to try \(app.name)")
                     }
                 }
             }
@@ -160,4 +184,23 @@ struct CardPress: ButtonStyle {
                 .onHover { hover = $0 }
         }
     }
+}
+
+
+/// The apps Violet comes with (apps/open), as they stand on the phone's Home.
+struct BuiltInApp: Identifiable {
+    let name: String
+    let symbol: String
+    var id: String { name }
+
+    static let all: [BuiltInApp] = [
+        BuiltInApp(name: "Agent", symbol: "circle.dotted"), BuiltInApp(name: "Music", symbol: "music.note"),
+        BuiltInApp(name: "Recorder", symbol: "waveform"), BuiltInApp(name: "Compass", symbol: "location.north.circle"),
+        BuiltInApp(name: "Calculator", symbol: "plus.forwardslash.minus"), BuiltInApp(name: "Notes", symbol: "note.text"),
+        BuiltInApp(name: "Maps", symbol: "map"), BuiltInApp(name: "Health", symbol: "heart"),
+        BuiltInApp(name: "Chess", symbol: "checkerboard.rectangle"), BuiltInApp(name: "Arcade", symbol: "gamecontroller"),
+        BuiltInApp(name: "Browser", symbol: "globe"), BuiltInApp(name: "Pixels", symbol: "square.grid.3x3"),
+        BuiltInApp(name: "Store", symbol: "bag"), BuiltInApp(name: "Missions", symbol: "flag"),
+        BuiltInApp(name: "Settings", symbol: "gearshape"),
+    ]
 }
