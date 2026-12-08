@@ -73,7 +73,18 @@ enum Violet {
     /// a tile in a stack (Studio): rows that stand apart by a hair of white instead of hairlines
     static var tile: CGFloat { Look.current == .violet ? 8 : (Look.current == .studio ? 18 : 22) }
     /// the shape of a small control: a capsule, or a tight rounded rectangle in the Violet look
-    static var pill: AnyShape { Look.current == .violet ? AnyShape(RoundedRectangle(cornerRadius: 6, style: .continuous)) : AnyShape(Capsule(style: .continuous)) }
+    static var pill: AnyShape {
+        switch Look.current {
+        case .violet: return AnyShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        // studio has no capsules: its keys are tiles with soft corners (19 at 63 tall, so ~0.3 of a key's height)
+        case .studio: return AnyShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        default: return AnyShape(Capsule(style: .continuous))
+        }
+    }
+    /// a chosen tile in studio: one tone step darker than a tile (#e0e0e0 on white), never black
+    static var chosenTile: Color { Look.current == .studio ? pair(white(0, 0.12), white(1, 0.17)) : key }
+    /// the words on a chosen tile
+    static var onChosenTile: Color { Look.current == .studio ? ink : onKey }
     /// the shape of a round key
     static var round: AnyShape { Look.current == .violet ? AnyShape(RoundedRectangle(cornerRadius: 7, style: .continuous)) : AnyShape(Circle()) }
     static let column: CGFloat = 700     // ChatGPT 42–48 rem
@@ -143,32 +154,40 @@ struct Pill: ButtonStyle {
 
         var body: some View {
             configuration.label
-                .font(Violet.text(13))
+                .font(Violet.text(studio ? 14 : 13))
                 .lineLimit(1)
-                .padding(.horizontal, 13)
+                .padding(.horizontal, studio ? 16 : 13)
                 .frame(height: height)
-                .foregroundStyle(kind == .dark ? Violet.onKey : Violet.ink)
+                .foregroundStyle(kind == .dark && !studio ? Violet.onKey : Violet.ink)
                 // The hover lives in the key's own fill, with its own animation: an animation on the whole key would
                 // re-time its words whenever the key moved under the pointer (a list opening), and they would trail.
                 .background {
                     ZStack {
-                        Violet.pill.fill(fill)
-                        // Studio: the key darkens a little under the pointer; a dark key lightens
-                        if Look.current == .studio && hover {
-                            Violet.pill.fill(kind == .dark ? Violet.ground.opacity(0.14) : Violet.hoverTint)
-                        }
+                        shape.fill(fill)
+                        // Studio: a tile that steps one tone darker under the pointer (no black keys with words)
+                        if studio && hover { shape.fill(Violet.hoverTint) }
                     }
                     .animation(Violet.hover, value: hover)
                 }
                 .overlay { if kind == .raised && Look.current != .studio { Violet.pill.stroke(Violet.line, lineWidth: 1).padding(0.5) } }
-                .contentShape(Violet.pill)
-                .scaleEffect(configuration.isPressed ? 0.98 : 1)
+                .contentShape(shape)
+                .scaleEffect(configuration.isPressed ? (studio ? 0.985 : 0.98) : 1)
                 .animation(Violet.press, value: configuration.isPressed)
                 .opacity(enabled ? 1 : 0.4)
+                // a key moves as one: its words never travel apart from its tile when the key moves
+                .geometryGroup()
                 .onHover { hover = $0 }
         }
 
+        private var studio: Bool { Look.current == .studio }
+        /// studio: a tile with corners at ~0.3 of its height (19 at 63); elsewhere the pill
+        private var shape: AnyShape {
+            studio ? AnyShape(RoundedRectangle(cornerRadius: (height * 0.3).rounded(), style: .continuous)) : Violet.pill
+        }
+
         private var fill: Color {
+            // studio: every key with words is the same grey tile (black 6%), which reads on the page and on a tile
+            if studio { return Violet.fill }
             switch kind {
             case .plain: return Look.current == .studio ? Violet.fill : (hover ? Violet.raised : Violet.fill)
             case .raised: return Look.current == .studio ? Violet.raised : (hover ? Violet.fillHover : Violet.raised)

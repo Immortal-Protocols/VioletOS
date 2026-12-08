@@ -319,10 +319,11 @@ struct MissionsPage: View {
         } label: {
             Text(title)
                 .font(Violet.text(13))
-                .foregroundStyle(kind == k ? Violet.onKey : Violet.ink)
+                .foregroundStyle(kind == k ? Violet.onChosenTile : (Look.current == .studio ? Violet.inkSoft : Violet.ink))
                 .padding(.horizontal, 13)
                 .frame(height: 28)
-                .background(Violet.pill.fill(kind == k ? Violet.key : Violet.fill))
+                // studio: the chosen filter is a tile, the others only words
+                .background(Violet.pill.fill(kind == k ? Violet.chosenTile : (Look.current == .studio ? .clear : Violet.fill)))
                 .contentShape(Violet.pill)
         }
         .buttonStyle(PressScale())
@@ -377,7 +378,7 @@ private struct MissionRow: View {
                 .fixedSize()
                 Button(action: start) {
                     HStack(spacing: 6) {
-                        if starting { AgentRing(mode: .think).frame(width: 14, height: 14).environment(\.colorScheme, .dark) }
+                        if starting { AgentRing(mode: .think).frame(width: 14, height: 14) }
                         Text(starting ? "Starting" : "Build")
                     }
                     .frame(minWidth: 52)

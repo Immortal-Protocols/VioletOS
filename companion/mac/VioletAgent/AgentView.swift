@@ -868,9 +868,10 @@ struct PlanCard<Detail: View>: View {
                     .padding(.horizontal, 18).padding(.top, 14).padding(.bottom, 2)
             }
             ForEach(steps) { step in
-                row(step)
+                // each step, and the code it opens, moves as one when the code opens above it (as the missions do)
+                row(step).geometryGroup()
                 if step.opens, let open, open.wrappedValue {
-                    detail().padding(.horizontal, 6).padding(.bottom, 6).transition(.opacity)
+                    detail().padding(.horizontal, 6).padding(.bottom, 6).geometryGroup().transition(.opacity)
                 }
             }
         }
@@ -902,7 +903,7 @@ struct PlanCard<Detail: View>: View {
         .frame(minHeight: 40)
         .contentShape(Rectangle())
         if step.opens, let open {
-            Button { withAnimation(Violet.spring) { open.wrappedValue.toggle() } } label: { line }
+            Button { withAnimation(.spring(response: 0.36 * Violet.slow, dampingFraction: 1)) { open.wrappedValue.toggle() } } label: { line }
                 .buttonStyle(.plain)
                 .help(open.wrappedValue ? "Hide the code" : "Show the code")
         } else {
@@ -968,20 +969,21 @@ private struct BuildRow: View {
                 switch build.status {
                 case .done:
                     if build.installed {
-                        Button { showPhone(); open?() } label: { Label("Open it on the phone", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark, height: 34))
-                        Button("Share to the store", action: share).buttonStyle(Pill(kind: .raised, height: 34))
+                        Button { showPhone(); open?() } label: { Label("Open it on the phone", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark, height: 40))
+                        Button("Share to the store", action: share).buttonStyle(Pill(kind: .raised, height: 40))
                     } else {
-                        Button(action: showPhone) { Label("Connect the emulator", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark, height: 34))
+                        Button(action: showPhone) { Label("Connect the emulator", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark, height: 40))
                     }
                 case .failed, .stopped:
-                    if let label = build.retryLabel { Button(label.prefix(1).uppercased() + label.dropFirst(), action: retry).buttonStyle(Pill(kind: .dark)) }
+                    if let label = build.retryLabel { Button(label.prefix(1).uppercased() + label.dropFirst(), action: retry).buttonStyle(Pill(kind: .dark, height: 40)) }
                 case .running, .queued:
-                    Button(action: showPhone) { Label("Watch it on the phone", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark, height: 34))
-                    if build.canStop { Button("Stop", action: stop).buttonStyle(Pill(kind: .raised, height: 34)) }
+                    Button(action: showPhone) { Label("Watch it on the phone", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark, height: 40))
+                    if build.canStop { Button("Stop", action: stop).buttonStyle(Pill(kind: .raised, height: 40)) }
                 }
 
             }
             .padding(.top, 2)
+            .geometryGroup()
         }
         // the card moves when a step comes or goes, never for each letter of code that arrives
         .animation(Violet.spring, value: motion)

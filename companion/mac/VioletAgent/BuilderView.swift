@@ -138,11 +138,11 @@ private struct AppCard: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .top) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous).fill(running ? Violet.fill : Violet.key)
+                    RoundedRectangle(cornerRadius: 12, style: .continuous).fill(running ? Violet.fill : Violet.chosenTile)
                     if running {
                         AgentRing(mode: .think).frame(width: 30, height: 30)
                     } else {
-                        Text(String(build.title.prefix(1))).font(Violet.display(24)).foregroundStyle(Violet.onKey)
+                        Text(String(build.title.prefix(1))).font(Violet.display(24)).foregroundStyle(Violet.onChosenTile)
                     }
                 }
                 .frame(width: 48, height: 48)

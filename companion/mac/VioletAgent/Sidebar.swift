@@ -283,9 +283,9 @@ struct AgentShell<PhonePage: View>: View {
                                 ForEach(made) { b in
                                     Button { place = .builder(b.id); tab = .agent } label: {
                                         VStack(spacing: 6) {
-                                            Text(String(b.build.title.prefix(1))).font(Violet.display(24)).foregroundStyle(Violet.onKey)
+                                            Text(String(b.build.title.prefix(1))).font(Violet.display(24)).foregroundStyle(Violet.onChosenTile)
                                                 .frame(width: 52, height: 52)
-                                                .background(RoundedRectangle(cornerRadius: 13, style: .continuous).fill(Violet.key))
+                                                .background(RoundedRectangle(cornerRadius: 13, style: .continuous).fill(Violet.chosenTile))
                                             Text(b.build.title).font(Violet.text(11.5)).foregroundStyle(Violet.inkSoft).lineLimit(1)
                                         }
                                         .frame(width: 64)
@@ -615,8 +615,10 @@ struct BuilderGlyph: View {
         case .running, .queued: AgentRing(mode: .think).frame(width: 20, height: 20)
         case .done: Image(systemName: "checkmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(Violet.inkSoft).frame(width: 20)
         case .failed:
-            Text("Needs you").font(Violet.text(11)).foregroundStyle(Violet.onLive)
-                .padding(.horizontal, 7).frame(height: 18).background(Violet.pill.fill(Violet.live))
+            Text("Needs you").font(Violet.text(11))
+                .foregroundStyle(Look.current == .studio ? Violet.ink : Violet.onLive)
+                .padding(.horizontal, 7).frame(height: 18)
+                .background(Violet.pill.fill(Look.current == .studio ? Violet.chosenTile : Violet.live))
         case .stopped: Image(systemName: "pause").font(.system(size: 9, weight: .semibold)).foregroundStyle(Violet.inkFaint).frame(width: 20)
         }
     }
