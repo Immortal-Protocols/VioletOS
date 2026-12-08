@@ -48,9 +48,9 @@ final class MacChat: ObservableObject {
         ["low": "Low", "medium": "Medium", "high": "High", "xhigh": "Extra high", "max": "Max"][e] ?? e.capitalized
     }
     static func effortLine(_ e: String) -> String {
-        ["low": "Quick answers, lighter thinking.", "medium": "Balanced for everyday questions.",
-         "high": "Thinks it through. The default here.", "xhigh": "Extra depth for hard questions; slower.",
-         "max": "The most thinking it can do; the slowest."][e] ?? ""
+        ["low": "Quick answers, light thinking.", "medium": "Balanced, for everyday questions.",
+         "high": "Thinks it through. The default.", "xhigh": "More depth for hard questions.",
+         "max": "Thinks longest. The slowest."][e] ?? ""
     }
 
     /// Answers with this model from the next message on (the chat carries on).
@@ -681,7 +681,7 @@ struct MacConversation: View {
         s.notice = chat.notice
         s.chatGPT = chat.status == .signIn ? false : (chat.status == .ready ? true : nil)
         // no phone: ChatGPT is the one provider here; its models under it, and how hard it thinks
-        s.models = [ModelChoice(id: "chatgpt", name: "ChatGPT", line: "Answers from this Mac, on your plan. Pair your phone for Violet's own agent.", selected: true)]
+        s.models = [ModelChoice(id: "chatgpt", name: "ChatGPT", line: "Answers on your ChatGPT plan.", selected: true)]
         s.modelOptions = ModelOptions(models: chat.pickerModels, pick: { chat.choose(model: $0) })
         s.thinking = chat.thinkingChoice
         return s

@@ -283,11 +283,11 @@ struct LiveConversation: View {
     private var models: [ModelChoice] {
         let signedIn = model.codexSignIn == .signedIn
         return [
-            ModelChoice(id: "local", name: "Violet", line: "Inkling 2 Mini on this Mac. Private and quick; no account.",
+            ModelChoice(id: "local", name: "Violet", line: "On this Mac. Private, no account.",
                         selected: model.backendKind == .local && !signedIn),
-            ModelChoice(id: "codex", name: "ChatGPT", line: "Violet on this Mac, with harder turns and builds on your ChatGPT plan.",
+            ModelChoice(id: "codex", name: "ChatGPT", line: "Harder turns and builds on your plan.",
                         selected: model.backendKind == .local && signedIn),
-            ModelChoice(id: "bro", name: "Bro", line: "The Pixel Voice server on this Mac: audio straight through, no local model.",
+            ModelChoice(id: "bro", name: "Bro", line: "The Pixel Voice server on this Mac.",
                         selected: model.backendKind == .bro),
         ]
     }
@@ -316,7 +316,7 @@ struct LiveConversation: View {
             s.notice = mac.notice
             // ChatGPT on this Mac is the one talking: it is the provider chosen, its models under it, and how hard it thinks
             s.models = s.models.map { ModelChoice(id: $0.id, name: $0.id == "codex" ? "ChatGPT" : $0.name,
-                                                  line: $0.id == "codex" ? "Answers from this Mac, on your ChatGPT plan." : $0.line,
+                                                  line: $0.id == "codex" ? "Answers on your ChatGPT plan." : $0.line,
                                                   selected: $0.id == "codex") }
             s.modelOptions = ModelOptions(models: mac.pickerModels, pick: { mac.choose(model: $0) })
             s.thinking = mac.thinkingChoice

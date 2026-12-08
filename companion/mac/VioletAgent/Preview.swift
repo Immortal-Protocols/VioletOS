@@ -4,7 +4,7 @@
 import SwiftUI
 
 enum PreviewScreen: String, CaseIterable {
-    case unpaired, home, working, done, pair, builder, chat, phone, missions, mission, pairing, apps
+    case unpaired, home, working, done, pair, builder, chat, phone, missions, mission, pairing, apps, menus
 
     static var requested: PreviewScreen? {
         let args = CommandLine.arguments
@@ -32,6 +32,8 @@ struct PreviewRoot: View {
             case .unpaired, .pairing:
                 AgentShell(state: AgentWindow.unpaired, actions: ConversationActions(), chats: ChatStore(preview: []),
                            draft: $draft, phone: nil, pair: { screen = .pair }, startTab: shown == .pairing ? .phone : .agent) { EmptyView() }
+            case .menus:
+                MenusPreview()
             case .pair:
                 AgentShell(state: AgentWindow.unpaired, actions: ConversationActions(), chats: ChatStore(preview: []),
                            draft: $draft, phone: nil, pair: {}) { EmptyView() }
@@ -421,5 +423,62 @@ struct PreviewRoot: View {
             ConversationItem(id: "6", at: at(60), kind: .message(user: false, text: "It’s on your phone. Tap a side to score; hold to take a point back. Want team names?", linkURL: nil, linkLabel: nil)),
         ]
         return s
+    }
+}
+
+
+/// `--preview menus`: the composer's two menus drawn in place, as their popovers show them, to look at and photograph.
+private struct MenusPreview: View {
+    @State private var folded = false
+    @State private var effort = "high"
+    @State private var model = "gpt-6.2-sol"
+    private let names: [(String, String, String)] = [
+        ("gpt-6.2-sol", "GPT-6.2-Sol", "Fast, go-to model for coding and everyday work."),
+        ("gpt-6.2-astra", "GPT-6.2-Astra", "Our most capable model for complex coding and professional work."),
+        ("gpt-6.1-terra", "GPT-6.1 Terra", "Efficient model that excels at visual understanding and computer use."),
+        ("gpt-6.1-sol", "GPT-6.1-Sol", "Previous generation model for coding and everyday work."),
+        ("gpt-6-astra", "GPT-6-Astra", "Previous generation model for complex coding and professional work."),
+        ("gpt-6-sol", "GPT-6-Sol", "Legacy model for coding and everyday work."),
+        ("gpt-6-luna", "GPT-6-Luna", "Fast and affordable model for easier tasks."),
+        ("gpt-5.6-luna", "GPT-5.6-Luna", "Legacy fast model for simpler tasks."),
+    ]
+
+    var body: some View {
+        let providers = [
+            ModelChoice(id: "local", name: "Violet", line: "On this Mac. Private, no account."),
+            ModelChoice(id: "codex", name: "ChatGPT", line: "Answers on your ChatGPT plan.", selected: true),
+            ModelChoice(id: "bro", name: "Bro", line: "The Pixel Voice server on this Mac."),
+        ]
+        let options = ModelOptions(models: names.map { ModelChoice(id: $0.0, name: $0.1, line: $0.2, selected: $0.0 == model) },
+                                   pick: { model = $0 })
+        let thinking = ThinkingChoice(levels: MacChat.efforts.map { .init(id: $0, name: MacChat.effortName($0), line: MacChat.effortLine($0)) },
+                                      selected: effort, pick: { effort = $0 })
+        VStack(spacing: 28) {
+            HStack(alignment: .bottom, spacing: 40) {
+                panel { ModelMenu(models: providers, choices: options, pick: { _ in }, folded: $folded) }
+                panel { ThinkingMenu(thinking: thinking) }
+            }
+            // the composer's row, as it reads under them
+            HStack(spacing: 6) {
+                Spacer()
+                ModelPill(models: providers, choices: options, pick: { _ in })
+                ThinkingKey(thinking: thinking)
+                Image(systemName: "mic").frame(width: 32, height: 32).foregroundStyle(Violet.inkSoft)
+                    .background(Violet.round.fill(Violet.fill))
+            }
+            .padding(10)
+            .frame(width: 620)
+            .background(RoundedRectangle(cornerRadius: Violet.composer, style: .continuous).fill(Violet.raised))
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Violet.ground)
+    }
+
+    /// a popover's face: the system draws it near white, with a soft edge
+    private func panel<C: View>(@ViewBuilder _ content: () -> C) -> some View {
+        content()
+            .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color(nsColor: .windowBackgroundColor)))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.black.opacity(0.08), lineWidth: 0.5))
+            .shadow(color: .black.opacity(0.12), radius: 18, y: 8)
     }
 }

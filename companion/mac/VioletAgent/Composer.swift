@@ -272,6 +272,21 @@ struct ModelPill: View {
         .disabled(models.isEmpty)
         .help("Who answers")
         .popover(isPresented: $open, arrowEdge: .top) {
+            ModelMenu(models: models, choices: choices, pick: pick, add: add, folded: $folded) { open = false }
+        }
+    }
+}
+
+/// The menu under the model key: the providers, the chosen one's models under it, and Add a model.
+struct ModelMenu: View {
+    let models: [ModelChoice]
+    var choices: ModelOptions?
+    let pick: (String) -> Void
+    var add: () -> Void = {}
+    @Binding var folded: Bool
+    var close: () -> Void = {}
+
+    var body: some View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Answered by").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
                     .padding(.horizontal, 12).padding(.bottom, 6)
@@ -282,11 +297,10 @@ struct ModelPill: View {
                             withAnimation(Violet.spring) { folded.toggle() }
                         } else {
                             pick(m.id)
-                            open = false
+                            close()
                         }
                     } label: {
-                        MenuLine(name: m.name, line: m.line, on: m.selected,
-                                 chevron: hasModels ? (folded ? "chevron.down" : "chevron.up") : nil)
+                        MenuLine(name: m.name, line: m.line, on: m.selected)
                     }
                     .buttonStyle(MenuRow())
                     // the chosen provider's models, one step in, opened under it
@@ -295,11 +309,12 @@ struct ModelPill: View {
                             ForEach(choices.models) { c in
                                 Button {
                                     choices.pick(c.id)
-                                    open = false
+                                    close()
                                 } label: {
-                                    MenuLine(name: c.name, line: c.line, on: c.selected, small: true)
+                                    MenuLine(name: c.name, line: "", on: c.selected, small: true)
                                 }
                                 .buttonStyle(MenuRow())
+                                .help(c.line)
                             }
                         }
                         .padding(.leading, 14)
@@ -308,7 +323,7 @@ struct ModelPill: View {
                 }
                 Rectangle().fill(Violet.line).frame(height: 1).padding(.vertical, 6).padding(.horizontal, 8)
                 Button {
-                    open = false
+                    close()
                     add()
                 } label: {
                     HStack(spacing: 8) {
@@ -325,8 +340,7 @@ struct ModelPill: View {
                 .buttonStyle(MenuRow())
             }
             .padding(10)
-            .frame(width: 340)
-        }
+            .frame(width: 300)
     }
 }
 
@@ -352,13 +366,24 @@ struct ThinkingKey: View {
         .help("Thinking: \(thinking.current?.name ?? "")")
         .accessibilityLabel("Thinking, \(thinking.current?.name ?? "")")
         .popover(isPresented: $open, arrowEdge: .top) {
+            ThinkingMenu(thinking: thinking) { open = false }
+        }
+    }
+}
+
+/// The menu under the thinking key: the levels, each with what it means.
+struct ThinkingMenu: View {
+    let thinking: ThinkingChoice
+    var close: () -> Void = {}
+
+    var body: some View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Thinking").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
                     .padding(.horizontal, 12).padding(.bottom, 6)
                 ForEach(thinking.levels) { level in
                     Button {
                         thinking.pick(level.id)
-                        open = false
+                        close()
                     } label: {
                         MenuLine(name: level.name, line: level.line, on: level.id == thinking.selected)
                     }
@@ -370,8 +395,7 @@ struct ThinkingKey: View {
                     .padding(.horizontal, 12).padding(.top, 8)
             }
             .padding(10)
-            .frame(width: 310)
-        }
+            .frame(width: 290)
     }
 }
 
@@ -380,7 +404,6 @@ private struct MenuLine: View {
     let name: String
     let line: String
     let on: Bool
-    var chevron: String? = nil
     var small = false
 
     var body: some View {
@@ -389,19 +412,15 @@ private struct MenuLine: View {
                 Text(name).font(Violet.text(small ? 13.5 : 14)).foregroundStyle(Violet.ink)
                 if !line.isEmpty {
                     Text(line).font(Violet.text(small ? 11.5 : 12)).foregroundStyle(Violet.inkSoft)
-                        .lineLimit(small ? 1 : 2).fixedSize(horizontal: false, vertical: true)
+                        .lineLimit(1)
                 }
             }
             Spacer(minLength: 8)
-            if let chevron {
-                Image(systemName: chevron).font(.system(size: 10, weight: .semibold)).foregroundStyle(Violet.inkSoft)
-                    .padding(.top, 3)
-            }
             Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(Violet.ink).opacity(on ? 1 : 0).padding(.top, 3)
+                .foregroundStyle(Violet.ink).opacity(on ? 1 : 0).padding(.top, small ? 1 : 3)
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, small ? 7 : 9)
+        .padding(.vertical, small ? 6 : 9)
         .contentShape(Rectangle())
     }
 }
