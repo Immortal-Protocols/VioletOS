@@ -58,6 +58,8 @@ pub const KEY_H: f32 = 63.0;
 /// What scrolls fades out over its last 40 (`mask-image` on the display), 4 above the key.
 pub const FADE: f32 = 40.0;
 pub const FADE_GAP: f32 = 4.0;
+/// A page without a key at its foot: its window ends 16 above the bottom edge.
+pub const PAGE_FOOT: f32 = 16.0;
 const RING: f32 = 28.0;
 
 pub fn on() -> bool {

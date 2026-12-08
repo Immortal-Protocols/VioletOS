@@ -1500,7 +1500,9 @@ impl Menu {
         } else {
             studio::PAGE_TOP
         };
-        let rest = H - fp::tokens::device::HANDSET.safe_bottom;
+        // (Studio: a page's window ends 16 above the bottom edge, what scrolls fading out over
+        // its last 40)
+        let rest = if studio::on() { H - studio::PAGE_FOOT } else { H - fp::tokens::device::HANDSET.safe_bottom };
         let foot = rest + (violet::keyboard::TOP as f32 / fp::SCALE - rest) * self.kb_up();
         (top, foot)
     }
@@ -1898,8 +1900,8 @@ impl Menu {
             parts::round_window(cv, x, reach, FULL, bottom - reach);
             // (round 42) what scrolls fades out over its last 40 above the key at the foot; the
             // key is always there on the first page: the agent writes the setting you ask for
+            studio::fade(cv, bottom);
             if self.has_foot(st) {
-                studio::fade(cv, bottom);
                 let (ky, _) = self.add_key();
                 let word = if self.adding(st) { format!("Add \u{201c}{}\u{201d}", self.search.trim()) } else { "Add a setting".into() };
                 studio::foot_key(cv, f, ky, &word, self.adding_pressed, 0.0);
