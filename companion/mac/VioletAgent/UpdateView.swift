@@ -161,6 +161,7 @@ struct UpdateSheet: View {
                 Text(progress > 0 ? "Signature verified. Preparing Violet Agent \(versionLabel)…" : "Verifying signature and preparing Violet Agent \(versionLabel)…")
                     .font(Violet.text(13.5))
                     .foregroundStyle(Violet.inkSoft)
+                    .fixedSize(horizontal: false, vertical: true)
                 UpdateProgressBar(fraction: progress > 0 ? progress : nil)
             }
 
@@ -182,6 +183,7 @@ struct UpdateSheet: View {
                 Text("Installing Violet Agent \(versionLabel) and relaunching…")
                     .font(Violet.text(13.5))
                     .foregroundStyle(Violet.inkSoft)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
         case .upToDate:
@@ -312,12 +314,12 @@ struct UpdateSettingsSection: View {
                 .toggleStyle(.switch)
                 .font(Violet.text(13))
                 .foregroundStyle(Violet.ink)
-            HStack(spacing: 8) {
+            HStack(alignment: .center, spacing: 12) {
                 Text(detailLine)
                     .font(Violet.text(12))
                     .foregroundStyle(Violet.inkSoft)
-                    .lineLimit(2)
-                Spacer(minLength: 8)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 if updater.availableUpdate != nil {
                     Button("Update available…", action: onOpenUpdate)
                         .buttonStyle(Pill(kind: .dark, height: 26))

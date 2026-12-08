@@ -80,8 +80,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.immortal.violet.agent
         CODE_SIGN_ENTITLEMENTS: VioletAgent/VioletAgent.entitlements
         ENABLE_HARDENED_RUNTIME: YES
-        MARKETING_VERSION: "1.2"
-        CURRENT_PROJECT_VERSION: "3"
+        MARKETING_VERSION: "1.2.1"
+        CURRENT_PROJECT_VERSION: "4"
       configs:
         Debug:
           VIOLET_REPO_PATH: $(SRCROOT)/../..
