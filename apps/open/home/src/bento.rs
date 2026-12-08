@@ -1019,6 +1019,10 @@ impl Home {
             ),
             crate::ui::Setup::Ready => return,
         };
+        if fp::studio::on() {
+            self.draw_studio_setup(canvas, card, btn, pressed, (heading, detail, action, icon_name), state.setup == crate::ui::Setup::Pair);
+            return;
+        }
 
         // Left icon well inside the card header.
         let well_sz = 40.0;
@@ -1071,6 +1075,31 @@ impl Home {
             icon_s,
             boxes.on_accent,
         );
+    }
+
+    /// The onboarding card in Studio's parts, in the same place (its touch is the same): the
+    /// white under it, one grey tile, its picture and words in the plain size (the step and the
+    /// line under the name in the tile's grey), and the black key with its word centred.
+    fn draw_studio_setup(&self, canvas: &mut Canvas, card: Rect, btn: Rect, pressed: bool, words: (&str, &str, &str, &str), pair: bool) {
+        use fp::studio as st;
+        let (heading, detail, action, icon_name) = words;
+        canvas.fill(Rect::new(0, card.y0 - fp::px(8.0), violet::W as i32, violet::H as i32), st::GROUND);
+        canvas.round_rect(card, st::ROW_RADIUS * fp::SCALE, st::TILE);
+        let (x, y) = (card.x0 as f32 / fp::SCALE, card.y0 as f32 / fp::SCALE);
+        let style = st::text_style();
+        let pad = 24.0;
+        fp::icon(canvas, icon_name, x + pad, y + pad, size::ICON_MD, st::INK);
+        let text_x = x + pad + size::ICON_MD + space::S12;
+        let step = if pair { "Step 2 of 2" } else { "Step 1 of 2" };
+        self.fonts.label(canvas, style, step, text_x, y + pad - 2.0, st::TILE_INK);
+        self.fonts.label(canvas, style, heading, text_x, y + pad - 2.0 + style.line, st::INK);
+        let room = card.x1 as f32 / fp::SCALE - pad - text_x;
+        self.fonts.label(canvas, style, &self.fonts.fit(style, detail, room), text_x, y + pad - 2.0 + 2.0 * style.line, st::TILE_INK);
+        canvas.round_rect(btn, st::KEY_RADIUS * fp::SCALE, if pressed { st::KEY_PRESSED } else { st::KEY });
+        let w = self.fonts.width(style, action);
+        let (bx, by) = (btn.x0 as f32 / fp::SCALE, btn.y0 as f32 / fp::SCALE);
+        let (bw, bh) = (btn.width() as f32 / fp::SCALE, btn.height() as f32 / fp::SCALE);
+        self.fonts.label(canvas, style, action, (bx + (bw - w) / 2.0).round(), by + ((bh - style.line) / 2.0).round(), st::ON_KEY);
     }
 
     /// Edit mode's key at the foot, over the tiles (interactions.editFoot): "Done"; red

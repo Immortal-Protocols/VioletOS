@@ -351,7 +351,9 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32, now: Instant) 
     let body = body();
     let foot = top - TALK_FOOT;
     let view = (foot - LOG_TOP).max(0.);
-    let said: Vec<(bool, &str)> = a.lines.iter().map(|(b, v)| (*b, v.as_str())).chain(a.partial.as_deref().map(|s| (false, s))).collect();
+    // (a mission handed over from Missions, still waiting for the Mac, stands at the end)
+    let queued = queued_mission(a);
+    let said: Vec<(bool, &str)> = a.lines.iter().map(|(b, v)| (*b, v.as_str())).chain(a.partial.as_deref().map(|s| (false, s))).chain(queued.map(|t| (true, t))).collect();
     let thinking = a.activity == Activity::Thinking;
     let speaking = a.speaking || a.activity == Activity::Speaking;
     // the ring: alone at the end while it thinks (or speaks before its words come); else over the
@@ -362,19 +364,28 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32, now: Instant) 
         None => newest,
     };
     let acts = if thinking || speaking { None } else { newest };
-    struct Item {
+    struct Item<'a> {
         you: bool,
         ring: bool,
         acts: bool,
         rows: Vec<String>,
+        /// A mission's brief, shown as its card (faceplate.rs `MissionCard`).
+        card: Option<MissionCard<'a>>,
     }
     let items: Vec<Item> = said
         .iter()
         .enumerate()
-        .map(|(i, &(you, text))| Item { you, ring: ringed == Some(i), acts: acts == Some(i), rows: wrap(f, body, text, if you { YOU_MAX - 2. * YOU_PAD.1 } else { WORDS_W }) })
-        .chain(std::iter::once(Item { you: false, ring: true, acts: false, rows: Vec::new() }).filter(|_| ringed == Some(said.len())))
+        .map(|(i, &(you, text))| {
+            let card = if you { MissionCard::from_brief(text) } else { None };
+            let rows = if card.is_some() { Vec::new() } else { wrap(f, body, text, if you { YOU_MAX - 2. * YOU_PAD.1 } else { WORDS_W }) };
+            Item { you, ring: ringed == Some(i), acts: acts == Some(i), rows, card }
+        })
+        .chain(std::iter::once(Item { you: false, ring: true, acts: false, rows: Vec::new(), card: None }).filter(|_| ringed == Some(said.len())))
         .collect();
     let high = |it: &Item| {
+        if it.card.is_some() {
+            return MISSION_CARD_HEIGHT;
+        }
         let words = body.line * it.rows.len() as f32;
         if it.you {
             words + 2. * YOU_PAD.0
@@ -422,7 +433,17 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32, now: Instant) 
             ring_at = Some((y, it.rows.is_empty() && thinking));
         }
         if y + h > LOG_TOP && y < foot {
-            if it.you {
+            if let Some(card) = &it.card {
+                // the card as your words are drawn, as wide as they may be: its name, and under it
+                // where the build stands in the soft ink
+                let latest = n + 1 == said.len();
+                let status = card.status(a, latest && queued.is_some(), latest);
+                let room = YOU_MAX - 2. * YOU_PAD.1;
+                cv.round_rect(fp::studio::rect(YOU_RIGHT - YOU_MAX, y, YOU_MAX, h), YOU_R * fp::SCALE, TILE);
+                let top = y + ((h - 2. * body.line) / 2.).round();
+                f.label(cv, body, &f.fit(body, card.title, room), YOU_RIGHT - YOU_MAX + YOU_PAD.1, top, INK);
+                f.label(cv, body, &f.fit(body, status, room), YOU_RIGHT - YOU_MAX + YOU_PAD.1, top + body.line, SOFT);
+            } else if it.you {
                 let text_w = it.rows.iter().map(|r| f.width(body, r)).fold(0., f32::max);
                 let bw = (text_w + 2. * YOU_PAD.1).ceil().min(YOU_MAX);
                 let words = |cv: &mut Canvas, y: f32| {
