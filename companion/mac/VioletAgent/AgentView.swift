@@ -389,6 +389,10 @@ struct AgentScreen: View {
                      open: build.appName.map { name in { actions.openApp(name) } })
                 .padding(.leading, textInset)
                 .transition(.resolve)
+        case .plan(let steps):
+            PlanCard(steps: steps.enumerated().map { PlanStep(id: $0.offset, text: $0.element, state: .next) }, title: "Plan")
+                .padding(.leading, textInset)
+                .transition(.resolve)
         case .proposal(let title, let brief):
             ProposalCard(title: title, brief: brief, build: actions.build, pair: actions.pair, ask: { actions.send($0) })
                 .padding(.leading, textInset)
@@ -835,6 +839,89 @@ struct StepPill: View {
     }
 }
 
+/// A plan: the agent's steps in one tile, as it works through them. Done ones carry a check, the one it is on the
+/// ring at work, the ones to come a dashed circle; the words go from soft to full ink as they become current. A step
+/// that opens (the one that writes the code) holds what it made inside the same tile.
+enum PlanState: Equatable { case done, now, next, failed }
+struct PlanStep: Identifiable, Equatable { let id: Int; var text: String; var state: PlanState; var opens = false }
+
+struct PlanCard<Detail: View>: View {
+    typealias State = PlanState
+    typealias Step = PlanStep
+    let steps: [Step]
+    var title: String? = nil
+    var open: Binding<Bool>? = nil
+    @ViewBuilder var detail: () -> Detail
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if let title {
+                Text(title).font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
+                    .padding(.horizontal, 18).padding(.top, 14).padding(.bottom, 2)
+            }
+            ForEach(steps) { step in
+                row(step)
+                if step.opens, let open, open.wrappedValue {
+                    detail().padding(.horizontal, 6).padding(.bottom, 6).transition(.opacity)
+                }
+            }
+        }
+        .padding(.vertical, 6)
+        .frame(maxWidth: 440, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: Look.current == .violet ? 6 : 18, style: .continuous).fill(Violet.raised))
+    }
+
+    @ViewBuilder private func row(_ step: Step) -> some View {
+        let line = HStack(alignment: .center, spacing: 12) {
+            mark(step.state).frame(width: 18, height: 18)
+            Text(step.text)
+                .font(Violet.text(14))
+                // the step it is on in full ink; what is done and what comes, softer
+                .foregroundStyle(step.state == .now || step.state == .failed ? Violet.ink : Violet.inkSoft)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            if step.opens, let open {
+                HStack(spacing: 5) {
+                    Image(systemName: "chevron.left.forwardslash.chevron.right")
+                    Image(systemName: "chevron.down").rotationEffect(.degrees(open.wrappedValue ? 180 : 0))
+                }
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(Violet.inkSoft)
+            }
+        }
+        .padding(.horizontal, 18)
+        .frame(minHeight: 40)
+        .contentShape(Rectangle())
+        if step.opens, let open {
+            Button { withAnimation(Violet.spring) { open.wrappedValue.toggle() } } label: { line }
+                .buttonStyle(.plain)
+                .help(open.wrappedValue ? "Hide the code" : "Show the code")
+        } else {
+            line
+        }
+    }
+
+    @ViewBuilder private func mark(_ state: State) -> some View {
+        switch state {
+        case .done:
+            Image(systemName: "checkmark").font(.system(size: 10, weight: .bold)).foregroundStyle(Violet.inkSoft)
+        case .now:
+            AgentRing(mode: .think)
+        case .next:
+            Circle().strokeBorder(Violet.inkFaint, style: StrokeStyle(lineWidth: 1.3, dash: [2.2, 2.2])).padding(2)
+        case .failed:
+            Image(systemName: "exclamationmark").font(.system(size: 11, weight: .bold)).foregroundStyle(Violet.ink)
+        }
+    }
+}
+
+extension PlanCard where Detail == EmptyView {
+    init(steps: [Step], title: String? = nil) {
+        self.init(steps: steps, title: title, open: nil, detail: { EmptyView() })
+    }
+}
+
 /// A build: its name, the steps it has taken as pills, the one it is on live, and the one thing to do next.
 private struct BuildRow: View {
     let build: BuildCardState
@@ -864,17 +951,8 @@ private struct BuildRow: View {
                 time
             }
             .padding(.bottom, 4)
-            ForEach(Array(shownSteps.enumerated()), id: \.offset) { _, step in
-                codeOr(step, done: true, writes: Self.writes(step))
-                    .transition(.resolve)
-            }
-            if running {
-                codeOr(liveStep, done: false, writes: build.code != nil && Self.writes(liveStep)).transition(.resolve)
-            }
-            if build.status == .done {
-                StepPill(text: build.installed ? "On your phone, with its own tile on Home" : "It goes on your phone once one is connected",
-                         done: build.installed, working: false).transition(.resolve)
-            }
+            // the work as one plan: what is done, what it is on, what comes; the code opens inside its step
+            PlanCard(steps: plan, open: $codeOpen) { CodeBlock(code: build.code ?? "", live: running) }
             if build.status == .failed || build.status == .stopped, !build.detail.isEmpty {
                 Text(build.detail).font(Violet.text(13)).foregroundStyle(Violet.inkSoft).padding(.top, 2)
             }
@@ -902,6 +980,31 @@ private struct BuildRow: View {
     }
 
     private var running: Bool { build.status == .running || build.status == .queued }
+
+    /// The build as a plan. A build written on this Mac has four steps that are always the same; a build on the
+    /// phone shows the steps it reported, then the one it is on.
+    private var plan: [PlanStep] {
+        let failed = build.status == .failed || build.status == .stopped
+        func state(done: Bool, now: Bool) -> PlanState { done ? .done : now ? (failed ? .failed : .now) : .next }
+        guard build.appName != nil else {
+            var out = build.steps.enumerated().map { PlanStep(id: $0.offset, text: $0.element, state: .done, opens: Self.writes($0.element) && build.code != nil) }
+            if running || failed { out.append(PlanStep(id: out.count, text: liveStep, state: failed ? .failed : .now, opens: Self.writes(liveStep) && build.code != nil)) }
+            if build.status == .done { out.append(PlanStep(id: out.count, text: build.installed ? "On your phone, with its own tile on Home" : "It goes on your phone once one is connected", state: build.installed ? .done : .next)) }
+            return out
+        }
+        let wrote = build.steps.first { $0.hasPrefix("Wrote it") }
+        let checked = build.steps.contains("Checked it on this Mac")
+        let fixing = build.steps.contains { $0.hasPrefix("Fixing") } && !checked
+        let onPhone = build.installed && build.status == .done
+        return [
+            PlanStep(id: 0, text: wrote ?? (build.code == nil ? (running ? liveStep : "Write it") : liveStep),
+                          state: state(done: wrote != nil && !fixing, now: wrote == nil || fixing), opens: build.code != nil),
+            PlanStep(id: 1, text: checked ? "Checked it on this Mac" : fixing ? "Fixing what the check found" : "Check it on this Mac",
+                          state: state(done: checked, now: wrote != nil && !checked && !fixing)),
+            PlanStep(id: 2, text: onPhone ? "On your phone, with its own tile on Home" : build.status == .done ? "It goes on your phone once one is connected" : "Put it on your phone",
+                          state: state(done: onPhone, now: checked && !onPhone && running)),
+        ]
+    }
     private var motion: String { "\(build.status)|\(build.steps.count)|\(build.installed)|\(codeOpen)|\(build.code == nil)" }
     private static func writes(_ step: String) -> Bool { step.lowercased().hasPrefix("wrote") || step.lowercased().hasPrefix("writ") }
 

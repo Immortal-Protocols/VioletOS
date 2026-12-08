@@ -81,6 +81,8 @@ enum Violet {
     // motion: springs that start from where things are, so everything can be caught mid-way (Apple, ChatGPT)
     /// the default: critically damped, ≈ 350 ms
     static let spring = Animation.spring(response: 0.36, dampingFraction: 1)
+    /// VIOLET_SLOW=10: motion ten times slower, to see each frame of it (a debugging aid)
+    static let slow: Double = Double(ProcessInfo.processInfo.environment["VIOLET_SLOW"] ?? "") ?? 1
     /// something picked up and put down (your message leaving the composer): a little give
     static let lift = Animation.spring(response: 0.42, dampingFraction: 0.82)
     /// large moves (the composer gliding from the middle to the bottom)
@@ -146,16 +148,23 @@ struct Pill: ButtonStyle {
                 .padding(.horizontal, 13)
                 .frame(height: height)
                 .foregroundStyle(kind == .dark ? Violet.onKey : Violet.ink)
-                .background(Violet.pill.fill(fill))
-                // Studio: the key darkens a little under the pointer; elsewhere a raised key keeps a hairline
-                .overlay { if Look.current == .studio && hover && kind != .dark { Violet.pill.fill(Violet.hoverTint) } }
+                // The hover lives in the key's own fill, with its own animation: an animation on the whole key would
+                // re-time its words whenever the key moved under the pointer (a list opening), and they would trail.
+                .background {
+                    ZStack {
+                        Violet.pill.fill(fill)
+                        // Studio: the key darkens a little under the pointer; a dark key lightens
+                        if Look.current == .studio && hover {
+                            Violet.pill.fill(kind == .dark ? Violet.ground.opacity(0.14) : Violet.hoverTint)
+                        }
+                    }
+                    .animation(Violet.hover, value: hover)
+                }
                 .overlay { if kind == .raised && Look.current != .studio { Violet.pill.stroke(Violet.line, lineWidth: 1).padding(0.5) } }
-                .opacity(Look.current == .studio && hover && kind == .dark ? 0.86 : 1)
                 .contentShape(Violet.pill)
                 .scaleEffect(configuration.isPressed ? 0.98 : 1)
-                .opacity(enabled ? 1 : 0.4)
                 .animation(Violet.press, value: configuration.isPressed)
-                .animation(Violet.hover, value: hover)
+                .opacity(enabled ? 1 : 0.4)
                 .onHover { hover = $0 }
         }
 

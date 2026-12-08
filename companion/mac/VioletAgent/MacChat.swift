@@ -10,6 +10,7 @@ final class MacChat: ObservableObject {
     struct Line: Identifiable, Equatable, Codable {
         let id: String; let user: Bool; let text: String; let at: Date
         var proposal: String? = nil, brief: String? = nil
+        var plan: [String]? = nil
     }
     enum Status: Equatable { case off, starting, signIn, ready, failed(String) }
 
@@ -51,7 +52,12 @@ final class MacChat: ObservableObject {
     new description), when they ask you to build one, and in your first answer to a message that starts with \
     "Mission:" for an app mission (for their own idea, choose one small, useful app yourself). Do not write it in \
     answers that only discuss, ask or chat, and never explain the line. The app builds on their phone or on the \
-    VioletOS emulator, so never say you cannot build. Be warm and direct.
+    VioletOS emulator, so never say you cannot build.
+
+    Plans: when you plan work with them (a mission that is not an app, or when they ask how something would be \
+    done), end with one line of this form, which the app shows as a plan: PLAN: <step> | <step> | <step> (three to \
+    seven short steps, each a few words, in the order you would do them). Never both a BUILD and a PLAN line. \
+    Be warm and direct.
     """
 
     /// The answer without its build line, and the app it proposes, if any.
@@ -60,12 +66,21 @@ final class MacChat: ObservableObject {
         var proposal: (String, String)?
         for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
             let l = line.trimmingCharacters(in: .whitespaces)
+            if l.uppercased().hasPrefix("PLAN:") { continue }
             if l.uppercased().hasPrefix("BUILD:") {
                 let parts = l.dropFirst(6).split(separator: "|", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
                 if let title = parts.first, !title.isEmpty { proposal = (title, parts.count > 1 ? parts[1] : title) }
             } else { kept.append(line) }
         }
         return (kept.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines), proposal)
+    }
+
+    /// The plan an answer ends with (its PLAN line), if any.
+    static func plan(_ text: String) -> [String]? {
+        guard let line = text.split(separator: "\n").last(where: { $0.trimmingCharacters(in: .whitespaces).uppercased().hasPrefix("PLAN:") }) else { return nil }
+        let steps = line.trimmingCharacters(in: .whitespaces).dropFirst(5).split(separator: "|")
+            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        return steps.isEmpty ? nil : steps
     }
 
     init(codexHome: URL, workspace: URL) {
@@ -119,7 +134,8 @@ final class MacChat: ObservableObject {
             self.streaming = nil
             self.thinking = nil
             let (said, proposal) = Self.split(text)
-            self.lines.append(Line(id: item, user: false, text: said, at: Date(), proposal: proposal?.title, brief: proposal?.brief))
+            self.lines.append(Line(id: item, user: false, text: said, at: Date(), proposal: proposal?.title, brief: proposal?.brief,
+                                   plan: proposal == nil ? Self.plan(text) : nil))
         }
         c.onTurnEnd = { [weak self] ok in
             guard let self else { return }
@@ -498,6 +514,9 @@ final class MacChat: ObservableObject {
         var out: [ConversationItem] = []
         for l in lines {
             out.append(ConversationItem(id: l.id, at: l.at, kind: .message(user: l.user, text: l.text, linkURL: nil, linkLabel: nil)))
+            if let steps = l.plan {
+                out.append(ConversationItem(id: l.id + "-plan", at: l.at.addingTimeInterval(0.001), kind: .plan(steps)))
+            }
             if let title = l.proposal, latest[title] == l.id, !building.contains(title) {
                 out.append(ConversationItem(id: l.id + "-build", at: l.at.addingTimeInterval(0.001), kind: .proposal(title: title, brief: l.brief ?? title)))
             }

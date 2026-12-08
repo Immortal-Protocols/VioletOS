@@ -82,8 +82,8 @@ struct MenuRow: ButtonStyle {
         @State private var hover = false
         var body: some View {
             configuration.label
-                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(hover || configuration.isPressed ? Violet.fill : .clear))
-                .animation(Violet.hover, value: hover)
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(hover || configuration.isPressed ? Violet.fill : .clear)
+                    .animation(Violet.hover, value: hover))
                 .onHover { hover = $0 }
         }
     }

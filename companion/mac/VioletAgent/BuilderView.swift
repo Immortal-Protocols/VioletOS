@@ -174,12 +174,13 @@ struct CardPress: ButtonStyle {
         var body: some View {
             configuration.label
                 .overlay(RoundedRectangle(cornerRadius: Violet.card, style: .continuous)
-                    .fill(Look.current == .studio && hover ? Violet.hoverTint : .clear))
+                    .fill(Look.current == .studio && hover ? Violet.hoverTint : .clear)
+                    .animation(Violet.hover, value: hover))
                 .overlay(RoundedRectangle(cornerRadius: Violet.card, style: .continuous)
-                    .strokeBorder(Look.current == .studio ? .clear : Violet.line.opacity(hover ? 2 : 0), lineWidth: 1))
+                    .strokeBorder(Look.current == .studio ? .clear : Violet.line.opacity(hover ? 2 : 0), lineWidth: 1)
+                    .animation(Violet.hover, value: hover))
                 .scaleEffect(configuration.isPressed ? 0.98 : 1)
                 .animation(Violet.press, value: configuration.isPressed)
-                .animation(Violet.hover, value: hover)
                 .onHover { hover = $0 }
         }
     }
@@ -220,9 +221,9 @@ private struct HomeTile: View {
         .padding(16)
         .frame(maxWidth: .infinity, minHeight: 104, alignment: .topLeading)
         .background(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(Violet.raised))
-        .overlay(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(hover ? Violet.hoverTint : .clear))
+        .overlay(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous).fill(hover ? Violet.hoverTint : .clear)
+            .animation(Violet.hover, value: hover))
         .contentShape(RoundedRectangle(cornerRadius: Violet.tile, style: .continuous))
-        .animation(Violet.hover, value: hover)
         .onHover { hover = $0 }
     }
 }

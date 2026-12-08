@@ -299,7 +299,7 @@ struct MissionsPage: View {
                     VStack(spacing: 0) {
                         if i > 0 && !Self.stacked { Rectangle().fill(Violet.line).frame(height: 1).padding(.leading, 58) }
                         MissionRow(mission: m, open: open == m.id, copied: copied == m.id,
-                                   toggle: { withAnimation(.spring(response: 0.34, dampingFraction: 1)) { open = open == m.id ? nil : m.id } },
+                                   toggle: { withAnimation(.spring(response: 0.34 * Violet.slow, dampingFraction: 1)) { open = open == m.id ? nil : m.id } },
                                    copy: { copy(m) }, takeOn: { takeOn(m) })
                     }
                 }
@@ -391,19 +391,25 @@ private struct MissionRow: View {
             .padding(.vertical, 12)
             .contentShape(Rectangle())
             .onTapGesture(perform: toggle)
-            details
-                .fixedSize(horizontal: false, vertical: true)
-                .background(GeometryReader { g in
-                    Color.clear
-                        .onAppear { detailHeight = g.size.height }
-                        .onChange(of: g.size.height) { _, h in detailHeight = h }
-                })
-                // one layer: the boxes and their words fade and move together, never one by one
-                .compositingGroup()
-                .frame(height: open ? detailHeight : 0, alignment: .top)
+            // Only this empty space changes height as the row opens. The details lie over it at their own, fixed
+            // size, anchored to its top, so their layout never changes while it animates: they are clipped to the
+            // space and fade in as one layer, and move only as the whole row moves.
+            Color.clear
+                .frame(height: open ? detailHeight : 0)
+                .frame(maxWidth: .infinity)
+                .overlay(alignment: .top) {
+                    details
+                        .fixedSize(horizontal: false, vertical: true)
+                        .background(GeometryReader { g in
+                            Color.clear
+                                .onAppear { detailHeight = g.size.height }
+                                .onChange(of: g.size.height) { _, h in detailHeight = h }
+                        })
+                        .compositingGroup()
+                        .opacity(open ? 1 : 0)
+                        .allowsHitTesting(open)
+                }
                 .clipped()
-                .opacity(open ? 1 : 0)
-                .allowsHitTesting(open)
         }
         .padding(.vertical, MissionsPage.stacked ? 6 : 0)
         // Studio: the row is its own tile and the whole tile darkens under the pointer; elsewhere a soft inset fill

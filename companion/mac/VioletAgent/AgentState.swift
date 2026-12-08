@@ -63,6 +63,8 @@ struct ConversationItem: Identifiable {
         case approval(ApprovalState)
         /// an app the agent proposes to build: its name and what it is
         case proposal(title: String, brief: String)
+        /// the agent's plan for a piece of work: its steps, in order
+        case plan([String])
     }
     let id: String
     let at: Date

@@ -130,13 +130,19 @@ struct AgentShell<PhonePage: View>: View {
             // the conversation gives way when the phone opens beside it: the panel takes the window's right edge and
             // the conversation the room left, so nothing is ever pushed off the window
             .padding(.trailing, panelShown ? 340 : 0)
+            // the room the panel leaves (or takes) changes on the panel's own glide, also when a tab hides it
+            .animation(Violet.glide, value: panelShown)
             .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
             .overlay(alignment: .trailing) {
-                if panelShown {
-                    PhonePanel(emulator: emulator, building: runningBuild, close: { withAnimation(Violet.glide) { phonePanel = false } })
-                        .transition(.move(edge: .trailing))
+                // on Violet phone the phone is the page itself, so the panel slides away; back on Agent it slides in
+                ZStack {
+                    if panelShown {
+                        PhonePanel(emulator: emulator, building: runningBuild, close: { withAnimation(Violet.glide) { phonePanel = false } })
+                            .transition(.move(edge: .trailing).combined(with: .opacity))
+                    }
                 }
+                .animation(Violet.glide, value: panelShown)
             }
             .animation(.easeOut(duration: 0.18), value: place)
             .animation(.easeOut(duration: 0.18), value: tab)
@@ -558,10 +564,11 @@ private struct SidebarRow: ButtonStyle {
         @State private var hover = false
         var body: some View {
             configuration.label
-                .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(hover ? (Look.current == .studio ? Violet.hoverTint : Violet.fill) : .clear))
+                // the hover's animation on the tint alone, never on the row's words
+                .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(hover ? (Look.current == .studio ? Violet.hoverTint : Violet.fill) : .clear)
+                    .animation(Violet.hover, value: hover))
                 .scaleEffect(configuration.isPressed ? 0.98 : 1)
                 .animation(Violet.press, value: configuration.isPressed)
-                .animation(Violet.hover, value: hover)
                 .onHover { hover = $0 }
         }
     }
@@ -575,10 +582,10 @@ struct FilledRow: ButtonStyle {
         @State private var hover = false
         var body: some View {
             configuration.label
-                .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(hover ? Violet.fillHover : Violet.fill))
+                .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(hover ? Violet.fillHover : Violet.fill)
+                    .animation(Violet.hover, value: hover))
                 .scaleEffect(configuration.isPressed ? 0.98 : 1)
                 .animation(Violet.press, value: configuration.isPressed)
-                .animation(Violet.hover, value: hover)
                 .onHover { hover = $0 }
         }
     }
