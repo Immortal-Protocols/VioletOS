@@ -561,10 +561,10 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             tls_objects.extend(fingerprint_objects)
         link_script = script
         if moto_radio:
-            # ABI 4 reserves 192 KiB for Ellis. Fogona's ABI 5 also holds its
-            # firmware transport and station queues in 256 KiB of private RAM.
+            # ABI 4 reserves 192 KiB for Ellis. Fogona's ABI 5 expands private
+            # RAM to 1 MiB for larger lwIP upload/OOO buffers and IPA datapath state.
             link_script = dest / "radio.ld"
-            private_bytes = 0x80000 if fogona_radio else 0x30000
+            private_bytes = 0x100000 if fogona_radio else 0x30000
             link_script.write_text(script.read_text().replace(".bss (NOLOAD)", ". = 0x02800000; .bss (NOLOAD)")
                                    + f'\nASSERT(SIZEOF(.bss) <= {private_bytes:#x}, "Radio private RAM exceeded")\n')
         elf = dest / (name + ".elf")

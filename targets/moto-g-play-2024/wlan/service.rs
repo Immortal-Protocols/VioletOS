@@ -53,6 +53,8 @@ extern "C" {
     fn fg_cell_set_pin(pin: *const u8);
     fn fg_cell_ipa_poll();
     fn fg_cell_ipa_ready() -> i32;
+    fn fg_cell_ipa_tx_batch(begin: i32);
+    fn fg_cell_ipa_tx_pending() -> i32;
     fn fg_cell_qmap_tx(mux_id: u8, ip_pkt: *const u8, len: u16) -> i32;
     fn cell_netif_set_io(
         tx_fn: Option<unsafe extern "C" fn(u8, *const u8, u16) -> i32>,
@@ -849,6 +851,30 @@ impl Radio {
     }
 }
 
+struct ActiveBurstGate {
+    active: bool,
+    last_active: u32,
+}
+
+impl ActiveBurstGate {
+    const fn new() -> Self {
+        Self { active: false, last_active: 0 }
+    }
+
+    fn should_yield(&mut self, busy_now: bool, now: u32, grace_ticks: u32) -> bool {
+        if busy_now {
+            self.active = true;
+            self.last_active = now;
+            return true;
+        }
+        if self.active && now.wrapping_sub(self.last_active) < grace_ticks {
+            return true;
+        }
+        self.active = false;
+        false
+    }
+}
+
 pub fn run() -> ! {
     let ready = unsafe { fg_platform_init() } != 0;
     unsafe {
@@ -871,41 +897,66 @@ pub fn run() -> ! {
         recovery: None, draining: false, job: None, token: 0, waiting: false, result: None,
         cell_gen: 0,
     };
+    let one_ms_ticks = unsafe { ticks_per_ms }.max(1);
+    let burst_grace_ticks = one_ms_ticks.saturating_mul(3);
+    let mut last_qmi_ticks = unsafe { ticks() };
+    let mut burst_gate = ActiveBurstGate::new();
     loop {
-        unsafe {
+        let now = unsafe { ticks() };
+        let cell_online = unsafe {
             fg_driver_poll();
             state.available = available && fg_driver_available() != 0;
             if state.connected != 0 {
                 if fg_driver_link() == 1 {
                     station_net_poll();
                     if station_net_has_address() == 0 {
-                        state.lost_link(ticks());
+                        state.lost_link(now);
                     }
                 } else {
-                    state.lost_link(ticks());
+                    state.lost_link(now);
                 }
             }
-            state.sync_cellular();
-            state.advance(ticks());
-            let online = state.connected != 0 || cell_netif_is_online() != 0;
+            let cell_up_before = cell_netif_is_online() != 0;
+            if state.connected == 0
+                && cell_up_before
+                && fg_cell_ipa_ready() != 0
+                && fg_cell_bearer_generation() == state.cell_gen
+                && now.wrapping_sub(last_qmi_ticks) < one_ms_ticks
+            {
+                fg_cell_ipa_poll();
+                cell_netif_poll();
+            } else {
+                state.sync_cellular();
+                last_qmi_ticks = now;
+            }
+            state.advance(now);
+            let cell_up = cell_netif_is_online() != 0;
+            let online = state.connected != 0 || cell_up;
+            if cell_up {
+                fg_cell_ipa_tx_batch(1);
+            }
             open_sockets_poll(SOCKETS, online as u32);
-        }
+            if cell_up {
+                fg_cell_ipa_tx_batch(0);
+            }
+            cell_up
+        };
         let mut request = Message::default();
         if unsafe { ipc_try_receive(SERVER, &mut request) } == 0 {
-            let cell_online = unsafe { cell_netif_is_online() != 0 };
             let cell_rx = if cell_online { unsafe { cell_netif_rx_frames() } } else { 0 };
             let cell_tx = if cell_online { unsafe { cell_netif_tx_frames() } } else { 0 };
             let sock_act = unsafe { open_sockets_active() };
             if cell_tx != 0 {
                 unsafe { fg_cell_ipa_poll() };
             }
-            // A completion can contain control work before the next Ethernet
-            // indication. Check the next ready descriptors before the idle nap.
-            if (state.connected != 0 && unsafe { station_net_frames() != 0 || fg_driver_rx_ready() != 0 })
+            let busy_now = (state.connected != 0 && unsafe { station_net_frames() != 0 || fg_driver_rx_ready() != 0 })
                 || cell_rx != 0
                 || cell_tx != 0
                 || sock_act != 0
-            {
+                || (cell_online && unsafe { fg_cell_ipa_tx_pending() != 0 });
+            // Keep polling across short active-traffic bursts (TX completions, 1 ms LTE TTIs,
+            // and immediate app follow-ups) without burning CPU when idle.
+            if burst_gate.should_yield(busy_now, unsafe { ticks() }, burst_grace_ticks) {
                 unsafe { yield_cpu() };
             } else {
                 unsafe { delay_ms(1) };

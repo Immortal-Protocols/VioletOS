@@ -186,23 +186,38 @@ static int matches_shared_flow(const struct clat464_cfg *cfg,
   return 0;
 }
 
+static const uint8_t *pbuf_contiguous_or_copy(struct pbuf *p, uint8_t *scratch, uint16_t cap, uint16_t *out_len) {
+  if (!p || p->tot_len == 0 || p->tot_len > cap)
+    return NULL;
+  if (p->next == NULL && p->len == p->tot_len && p->payload != NULL) {
+    *out_len = p->tot_len;
+    return (const uint8_t *)p->payload;
+  }
+  u16_t len = pbuf_copy_partial(p, scratch, p->tot_len, 0);
+  if (len != p->tot_len)
+    return NULL;
+  *out_len = len;
+  return scratch;
+}
+
 static err_t cell_ip4_output(struct netif *n, struct pbuf *p, const ip4_addr_t *ipaddr) {
   (void)ipaddr;
   if (!cell_attached || !cur_cfg.wds_up || !io_is_ready())
     return ERR_IF;
   if (!p || p->tot_len < 20 || p->tot_len > sizeof(scratch_tx))
     return ERR_BUF;
-  u16_t len = pbuf_copy_partial(p, scratch_tx, p->tot_len, 0);
-  if (len != p->tot_len || (scratch_tx[0] >> 4) != 4)
+  uint16_t len = 0;
+  const uint8_t *pkt = pbuf_contiguous_or_copy(p, scratch_tx, sizeof(scratch_tx), &len);
+  if (!pkt || (pkt[0] >> 4) != 4)
     return ERR_VAL;
 
 #if LWIP_IPV6
   if (!cur_cfg.has_v4 && clat_cfg.active) {
     uint16_t v6_len = 0;
-    if (clat464_4to6(&clat_cfg, scratch_tx, len, scratch_xlat, sizeof(scratch_xlat), &v6_len) != 0)
+    if (clat464_4to6(&clat_cfg, pkt, len, scratch_xlat, sizeof(scratch_xlat), &v6_len) != 0)
       return ERR_VAL;
     if (clat_cfg.shared_src_v6)
-      record_shared_flow(scratch_tx, len);
+      record_shared_flow(pkt, len);
     if (io_tx(cur_cfg.mux_id ? cur_cfg.mux_id : 1u, scratch_xlat, v6_len) == 0) {
       tx_frames_sent++;
       return ERR_OK;
@@ -212,7 +227,7 @@ static err_t cell_ip4_output(struct netif *n, struct pbuf *p, const ip4_addr_t *
 #endif
   if (!cur_cfg.has_v4 || !n)
     return ERR_IF;
-  if (io_tx(cur_cfg.mux_id ? cur_cfg.mux_id : 1u, scratch_tx, len) == 0) {
+  if (io_tx(cur_cfg.mux_id ? cur_cfg.mux_id : 1u, pkt, len) == 0) {
     tx_frames_sent++;
     return ERR_OK;
   }
@@ -227,10 +242,11 @@ static err_t cell_ip6_output(struct netif *n, struct pbuf *p, const ip6_addr_t *
     return ERR_IF;
   if (!p || p->tot_len < 40 || p->tot_len > sizeof(scratch_tx))
     return ERR_BUF;
-  u16_t len = pbuf_copy_partial(p, scratch_tx, p->tot_len, 0);
-  if (len != p->tot_len || (scratch_tx[0] >> 4) != 6)
+  uint16_t len = 0;
+  const uint8_t *pkt = pbuf_contiguous_or_copy(p, scratch_tx, sizeof(scratch_tx), &len);
+  if (!pkt || (pkt[0] >> 4) != 6)
     return ERR_VAL;
-  if (io_tx(cur_cfg.mux_id ? cur_cfg.mux_id : 1u, scratch_tx, len) == 0) {
+  if (io_tx(cur_cfg.mux_id ? cur_cfg.mux_id : 1u, pkt, len) == 0) {
     tx_frames_sent++;
     return ERR_OK;
   }

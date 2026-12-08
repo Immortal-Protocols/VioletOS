@@ -1,7 +1,7 @@
 /* VioletOS AArch64 seL4 loader for Moto G Play 2024 (fogona).
  *
  * Entered at EL1 with MMU/D-cache off. Prepares clean DRAM regions for:
- *   - Open apps' sockets (0xc4000000..0xc4883000), zeroed
+ *   - Open apps' sockets (0xc4000000..0xc4a43000), zeroed
  *   - Virtual device + catalog scratch (0xc5000000..0xc5900000), VRK1
  *   - /apps initfs.cpio (0xd0000000)
  *   - seL4 kernel ELF (0xc0000000)
@@ -40,7 +40,7 @@ typedef unsigned char u8;
 /* Open apps' sockets (fogona_supervisor.h FG_PA_NET, NET_EXTENT): zeroed so
    no slot of an earlier boot survives a restart. */
 #define NET_PA       0xc4000000ul
-#define NET_SIZE     0x00883000ul
+#define NET_SIZE     0x00a43000ul
 #define ROOT_KEY_PA  0xc5013000ul
 #define APPS_PA      0xd0000000ul
 #define FP_TA_PA     0xf2000000ul

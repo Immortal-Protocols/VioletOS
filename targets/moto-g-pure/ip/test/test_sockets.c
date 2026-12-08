@@ -268,8 +268,8 @@ static unsigned dns_answer(const char *name, int a, int b, int c, int d) {
 static unsigned char *region;
 static unsigned online = 1;
 #ifdef VIOLET_FOGONA_WIDE_SOCKETS
-// Moto G Play 2024's layout: 256 KiB receive rings, all 32 slots after the hole.
-enum { REGION = 0x900000, HOLE = 0x40000, HOLE_END = 0x43000, END = 0x883000, MAPPED = 0x883000 };
+// Moto G Play 2024's layout: 64 KiB transmit / 256 KiB receive rings, all 32 slots after the hole.
+enum { REGION = 0x1000000, HOLE = 0x40000, HOLE_END = 0x43000, END = 0xa43000, MAPPED = 0xa43000 };
 #elif defined(VIOLET_WIDE_SOCKETS)
 // The AArch64 Moto G Pure's layout: 64 KiB receive rings, slots 0-2 before the hole.
 enum { REGION = 0x300000, HOLE = 0x40000, HOLE_END = 0x43000, END = 0x24d000, MAPPED = 0x24d000 };
@@ -551,7 +551,7 @@ static void udp_binds_the_port_it_was_given(void) {
 static void layout_is_net2_and_keeps_out_of_the_hole(void) {
   fresh();
   unsigned *page0 = (unsigned *)region;
-  assert(page0[0] == 0x3254454e && page0[2] == 32 && page0[3] == 8192 && page0[4] == RX);
+  assert(page0[0] == 0x3254454e && page0[2] == 32 && page0[3] == TX && page0[4] == RX);
   assert(RX == (MAPPED == 0xd0000 ? 16384 : MAPPED == 0x24d000 ? 65536 : 262144));
   assert((unsigned char *)slot(0) == region + 0x1000 && (unsigned char *)slot(31) + 512 == region + 0x5000);
   if (FIRST) assert(tx_ring(0) == region + 0x5000 && rx_ring(FIRST - 1) + RX <= region + HOLE);
@@ -944,8 +944,12 @@ static void stalled_senders_share_the_heap(void) {
   app_send(0, data, TX);
   poll();
   assert(pcb_of(0)->out_len == (TX < TCP_SND_BUF ? TX : TCP_SND_BUF));
-  app_send(0, data, TX);
-  poll();
+  for (unsigned sent = pcb_of(0)->out_len; sent < TCP_SND_BUF;) {
+    app_send(0, data, TX);
+    poll();
+    assert(pcb_of(0)->out_len > sent);
+    sent = pcb_of(0)->out_len;
+  }
   assert(pcb_of(0)->out_len == TCP_SND_BUF && TCP_SND_BUF > TX);
   // Twenty whose peers never acknowledge: together at most half the heap,
   // so the connection that is being acknowledged keeps moving.
@@ -1328,8 +1332,8 @@ static void an_old_supervisor_gets_the_slots_it_mapped(void) {
     unsigned extent, slots;
   } cases[] = {
 #ifdef VIOLET_FOGONA_WIDE_SOCKETS
-      {0, 0}, {0x31000, 0}, {0x85000, 1}, {0xc7000, 2}, {0x883000, 32}, {0x900000, 32},
-      {0x31001, 0}, {0x30000, 0}, {0xfffff000, 0}, {0x901000, 0}};
+      {0, 0}, {0x31000, 0}, {0x93000, 1}, {0xe3000, 2}, {0xa43000, 32}, {0x1000000, 32},
+      {0x31001, 0}, {0x30000, 0}, {0xfffff000, 0}, {0x1001000, 0}};
 #elif defined(VIOLET_WIDE_SOCKETS)
       {0, 2}, {0x31000, 2}, {0x3b000, 3}, {0x40000, 3}, {0x55000, 4}, {0x24d000, 32}, {0x300000, 32},
       {0x31001, 2}, {0x30000, 2}, {0xfffff000, 2}, {0x301000, 2}};

@@ -499,6 +499,21 @@ int main(void) {
   step(5);
   assert(s[0].owed == 0 && ws->wnd >= ((TCP_WND - s[0].pcb->mss) >> TCP_RCV_SCALE));
   assert(ws->wnd <= (TCP_WND >> TCP_RCV_SCALE));
+#if TCP_SND_BUF > 0xffff
+  assert((unsigned)s[0].pcb->snd_buf == TCP_SND_BUF);
+  unsigned tx_acked = ws->theirs;
+  for (int round = 0; round < 2; round++) {
+    static char tx_bulk[TX];
+    memset(tx_bulk, 'A' + round, TX);
+    app_send(0, tx_bulk, TX);
+    now_ms += 5;
+    open_sockets_poll(region, 1);
+    assert(slot(0)->tx_tail == slot(0)->tx_head);
+  }
+  assert((unsigned)s[0].pcb->snd_buf == TCP_SND_BUF - 2 * TX && slot(0)->tx_pending);
+  for (int k = 0; k < 16 && (ws->theirs < tx_acked + 2 * TX || slot(0)->tx_pending); k++) step(5);
+  assert(ws->theirs == tx_acked + 2 * TX && !slot(0)->tx_pending);
+#endif
   start(0, CMD_CLOSE, 0, 0, NULL);
   step(5);
   peer_wscale = 0;

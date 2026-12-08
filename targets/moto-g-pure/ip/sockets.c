@@ -78,7 +78,7 @@
 #include <string.h>
 
 #ifdef VIOLET_FOGONA_WIDE_SOCKETS
-enum { SLOTS = 32, TX = 8192, RX = 262144, STRIDE = TX + RX };
+enum { SLOTS = 32, TX = 65536, RX = 262144, STRIDE = TX + RX };
 enum { HEADERS = 0x1000, HEADER = 512, NAME = 256, RINGS_A = 0x5000, FIRST = 0, RINGS_B = 0x43000 };
 #elif defined(VIOLET_WIDE_SOCKETS)
 enum { SLOTS = 32, TX = 8192, RX = 65536, STRIDE = TX + RX };
@@ -110,7 +110,7 @@ enum { RESOLVE_MS = 5000, CONNECT_MS = 8000, RELAY_MS = 5000 };
 enum { MIN_SHARE = 256 };
 // The region of a supervisor that does not say how much it mapped (49 pages).
 #ifdef VIOLET_FOGONA_WIDE_SOCKETS
-enum { LEGACY_EXTENT = 0x31000, MAX_EXTENT = 0x900000 };
+enum { LEGACY_EXTENT = 0x31000, MAX_EXTENT = 0x1000000 };
 #elif defined(VIOLET_WIDE_SOCKETS)
 enum { LEGACY_EXTENT = 0x31000, MAX_EXTENT = 0x300000 };
 #else
@@ -519,7 +519,8 @@ static void relay_step(int i, unsigned now) {
       unsigned char b[8 + NAME];
       unsigned n = relay_message(i, b);
       if (!n) return fail(i, E_NETUNREACH);
-      if (tcp_sndbuf(s[i].pcb) < n || tcp_write(s[i].pcb, b, n, TCP_WRITE_FLAG_COPY) != ERR_OK) break;
+      /* Use pcb->snd_buf directly: lwIP's tcp_sndbuf() caps at 65535 via TCPWND16. */
+      if ((unsigned)s[i].pcb->snd_buf < n || tcp_write(s[i].pcb, b, n, TCP_WRITE_FLAG_COPY) != ERR_OK) break;
       tcp_output(s[i].pcb);
       s[i].sent = 1;
     }
@@ -953,7 +954,7 @@ static void command(int i, unsigned online, unsigned now) {
 // A TCP slot that is sending: bytes wait in its ring or in lwIP.
 static int sending(int i) {
   return s[i].phase == P_UP && s[i].pcb &&
-         (slot(i)->tx_head != slot(i)->tx_tail || tcp_sndbuf(s[i].pcb) < TCP_SND_BUF);
+         (slot(i)->tx_head != slot(i)->tx_tail || (unsigned)s[i].pcb->snd_buf < TCP_SND_BUF);
 }
 
 static void pump(int i, unsigned now) {
@@ -969,17 +970,19 @@ static void pump(int i, unsigned now) {
   if (superseded(i)) return;
   if (head - tail > TX) return fail(i, E_RESET);
   while (head != tail) {
-    unsigned n = head - tail, at = tail % TX, room = tcp_sndbuf(s[i].pcb);
+    /* Read pcb->snd_buf directly: lwIP's tcp_sndbuf() caps at 65535 via TCPWND16. */
+    unsigned n = head - tail, at = tail % TX, room = (unsigned)s[i].pcb->snd_buf;
     unsigned queued = room < TCP_SND_BUF ? TCP_SND_BUF - room : 0;
     if (queued >= share) break;
     if (n > TX - at) n = TX - at;
     if (n > room) n = room;
     if (n > share - queued) n = share - queued;
+    if (n > 0x8000u) n = 0x8000u;
     if (!n || tcp_write(s[i].pcb, tx_ring(i) + at, n, TCP_WRITE_FLAG_COPY) != ERR_OK) break;
     tail += n;
   }
   // Publish the lwIP queue before exposing a drained app ring to close().
-  q->tx_pending = tcp_sndbuf(s[i].pcb) < TCP_SND_BUF ||
+  q->tx_pending = (unsigned)s[i].pcb->snd_buf < TCP_SND_BUF ||
                   (s[i].shut && s[i].eof && (s[i].pcb->unsent || s[i].pcb->unacked));
   if (tail != q->tx_tail) {
     barrier();

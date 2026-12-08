@@ -139,7 +139,7 @@ _Static_assert(PM_SLOT_TABLES != FAULT_SLOT && PM_SLOT_KERNEL2 != FAULT_SLOT &&
 // The open apps' socket region (runtime/open/net.rs): wider rings on the
 // AArch64 handsets (see where they are mapped; fogona_supervisor.h's rows).
 #ifdef VIOLET_FOGONA
-#define NET_EXTENT 0x883000u
+#define NET_EXTENT 0xa43000u
 #elif defined(VIOLET_MOTO) && VM_AARCH64
 #define NET_EXTENT 0x24d000u
 #else
@@ -710,7 +710,7 @@ static void prepare_process(unsigned id) {
 #endif
 #ifdef FOGONA_WLAN_LOADER
   if (pkg->id == RADIO && pkg->abi == (5 | ABI_ARCH))
-    for (unsigned off = 0; off < 0x80000; off += PAGE) private_page(p, 0x02800000 + off, 0, 0, false);
+    for (unsigned off = 0; off < 0x100000; off += PAGE) private_page(p, 0x02800000 + off, 0, 0, false);
 #endif
   if (id == STORAGE) {
     for (unsigned i = 1; i <= STORAGE_STACK_PAGES; i++)

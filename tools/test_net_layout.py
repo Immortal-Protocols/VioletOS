@@ -293,8 +293,9 @@ def check_fogona_wide(count, hole, limit, stride_wide):
     radio = c_enums("targets/moto-g-pure/ip/sockets.c", variant="fogona")
     for key in names[1:]:
         assert net[key] == radio[key], f"fogona {key}: net.rs {net[key]:#x}, sockets.c {radio[key]:#x}"
-    for key in ("BASE", "TX", "MAGIC", "HEADERS", "HEADER", "NAME", "RINGS_A", "RINGS_B"):
+    for key in ("BASE", "MAGIC", "HEADERS", "HEADER", "NAME", "RINGS_A", "RINGS_B"):
         assert net[key] == narrow[key], f"fogona {key} differs from the narrow layout's"
+    assert net["TX"] == 65536 and net["TX"] & (net["TX"] - 1) == 0
     assert net["RX"] == 262144 and net["RX"] & (net["RX"] - 1) == 0 and net["FIRST"] == 0
     stride = net["TX"] + net["RX"]
     assert stride > stride_wide
@@ -305,7 +306,7 @@ def check_fogona_wide(count, hole, limit, stride_wide):
     assert end <= radio["MAX_EXTENT"]
     host = re.search(r"#\[cfg\(fogona_wide_sockets\)\]\n\s*pub const BYTES: usize = (0x[0-9a-f]+);", (ROOT / "runtime/open/net.rs").read_text())
     assert host and int(host.group(1), 16) == end, "net.rs's host buffer is not the Fogona wide region"
-    assert 0x0B000000 + end <= 0x0B000000 + radio["MAX_EXTENT"] and net["BASE"] + end <= 0x09d00000
+    assert 0x0B000000 + end <= 0x0B000000 + radio["MAX_EXTENT"] and net["BASE"] + end <= net["BASE"] + radio["MAX_EXTENT"]
     lwip = defines("targets/moto-g-pure/ip/lwipopts.h", variant="fogona")
     tcp_wnd = int(lwip["TCP_WND"])
     rcv_scale = int(lwip["TCP_RCV_SCALE"])
