@@ -1164,77 +1164,57 @@ fn on_the_handset_there_is_no_island_in_the_band() {
 }
 
 #[test]
-fn on_the_handset_the_agents_edge_lights_the_top_corners_over_any_app() {
+fn on_the_handset_the_agents_liquid_pours_round_the_whole_screen_over_any_app() {
     if !cfg!(band_over_app) {
         return;
     }
     let (mut d, mut p) = phone(None);
     p.surface.fill(0xff13_1211);
     show(&mut d, &mut p, Rect::new(0, 0, W, H));
-    // the word island with the edge as the agent's form (bit 6), listening, for a second
-    for _ in 0..60 {
-        p.now += 16_700_000;
-        let _ = d.next_tick_ms(p.now, false);
-        sync_island(&mut d, &mut p, [0x3a, 0x38, 0x35, 1 << 3 | 0x40]);
+    // the edge as the agent's form (bit 6), listening: half a second in, it has come out of the
+    // droplet beside the key but not yet round to the far side
+    let tick = |d: &mut Display, p: &mut Phone, n: usize| {
+        for _ in 0..n {
+            p.now += 16_700_000;
+            let _ = d.next_tick_ms(p.now, false);
+            sync_island(d, p, [0x3a, 0x38, 0x35, 1 << 3 | 0x40]);
+        }
+    };
+    tick(&mut d, &mut p, 30);
+    assert_eq!(p.pixel(W - 3, 700), 0xff00_0000, "beside the key it has poured out");
+    assert_eq!(p.pixel(2, 1200), 0xff13_1211, "not yet round to the far side");
+    // the scoop takes 1.9 s: then it is round the whole screen, an even film about 6 px in
+    tick(&mut d, &mut p, 120);
+    for (x, y) in [(2, 1200), (360, 2), (360, H - 3), (W - 3, 1400), (6, 6)] {
+        assert_eq!(p.pixel(x, y), 0xff00_0000, "the liquid at {x},{y}");
     }
-    if let Ok(dir) = std::env::var("DUMP_ISLAND_DIR") {
-        let mut out = format!("P6\n{W} 128\n255\n").into_bytes();
-        for y in 0..128 {
+    for (x, y) in [(40, 1200), (360, 40), (360, H - 41), (W / 2, H / 2)] {
+        assert_eq!(p.pixel(x, y), 0xff13_1211, "the app's own pixels at {x},{y}");
+    }
+    if let Ok(dir) = std::env::var("LIQUID_DIR") {
+        let mut out = format!("P6\n{W} {H}\n255\n").into_bytes();
+        for y in 0..H {
             for x in 0..W {
                 let px = p.pixel(x, y);
                 out.extend([(px >> 16) as u8, (px >> 8) as u8, px as u8]);
             }
         }
-        std::fs::write(format!("{dir}/edge.ppm"), out).unwrap();
-    }
-    // the agent's side breathes in the accent near the left corner, even while silent
-    let warm = (0..128).flat_map(|y| (0..120).map(move |x| (x, y))).filter(|&(x, y)| {
-        let c = p.pixel(x, y);
-        (c >> 16) & 255 > 0x60 && (c & 255) < 0x50
-    }).count();
-    assert!(warm > 20, "the agent's side is lit: {warm} warm pixels");
-    // below the edge's rows the app's own pixels are untouched
-    assert_eq!(p.pixel(5, 200), 0xff13_1211);
-}
-
-#[test]
-fn the_edge_listening_lights_all_three_rows_each_a_little_less_inside() {
-    // rounds 31-32: while it listens every row is lit, each a little less than the one outside
-    // it, each row's dots 0.82 the size of the row outside; the ramp of three rows
-    let mut e = ui::edge::Edge::new();
-    e.set_rows(true);
-    assert_eq!(e.rows(), 3);
-    e.start();
-    e.phase = ui::edge::LISTENING;
-    for _ in 0..90 {
-        e.push(0.0, 0.0);
-        e.step(1.0 / 60.0);
-    }
-    // the agent's side along the top, near its corner, where the ramp's three rows all run
-    // (its inner rows end at 0.68 and 0.4 of the length): the rows by their height (3.8, 7.7,
-    // 11.6 logical in: 7.6, 15.4, 23.2 device)
-    let mut rows = [(0.0f32, 0.0f32); 3];
-    e.each(|x, y, r, a, left| {
-        if left && x > 50.0 && x < 90.0 {
-            let k = if y < 10.0 { 0 } else if y < 18.0 { 1 } else { 2 };
-            rows[k] = (rows[k].0.max(a), rows[k].1.max(r));
+        std::fs::write(format!("{dir}/phone-rest.ppm"), out).unwrap();
+        let (e, dr) = d.liquid();
+        let mut out = format!("P6\n{W} {H}\n255\n").into_bytes();
+        for y in 0..H {
+            for x in 0..W {
+                let g = (200.0 * (1.0 - e.cover(x, y).max(dr.cover(x, y)))) as u8;
+                out.extend([g, g, g]);
+            }
         }
-    });
-    assert!(rows.iter().all(|&(a, _)| a > 0.5), "every row is lit: {rows:?}");
-    assert!(rows[0].0 >= rows[1].0 && rows[1].0 >= rows[2].0, "each a little less inside: {rows:?}");
-    assert!(rows[1].1 < rows[0].1 && rows[2].1 < rows[1].1, "each row's dots smaller inside: {rows:?}");
-    assert!(rows[0].1 <= 1.2 * 2.0 + 0.01, "the outer dots at most 1.2 (the ramp's max): {rows:?}");
-    // round 32: solid dots, their middles on half pixels
-    e.each(|x, y, _, a, _| assert!(a == 1.0 && (x * 2.0).fract() == 0.0 && (y * 2.0).fract() == 0.0, "{x} {y} {a}"));
-    // two rows when chosen: fewer dots
-    let count = |e: &ui::edge::Edge| { let mut n = 0; e.each(|_, _, _, _, _| n += 1); n };
-    let three = count(&e);
-    e.set_rows(false);
-    for _ in 0..90 {
-        e.push(0.0, 0.0);
-        e.step(1.0 / 60.0);
+        std::fs::write(format!("{dir}/phone-cover.ppm"), out).unwrap();
     }
-    assert!(count(&e) < three, "two rows have fewer dots");
+    // a frame of the app is never copied bare under it
+    p.surface.fill(0xff23_2221);
+    show(&mut d, &mut p, Rect::new(0, 0, W, H));
+    assert_eq!(p.pixel(2, 1200), 0xff00_0000);
+    assert_eq!(p.pixel(W / 2, H / 2), 0xff23_2221);
 }
 
 #[test]
@@ -1265,7 +1245,7 @@ fn on_the_handset_the_power_keys_droplet_comes_out_and_is_pulled_to_open_the_age
         std::fs::write(format!("{dir}/droplet.ppm"), out).unwrap();
     }
     assert_eq!(p.pixel(715, 595), 0xff00_0000, "black at the key");
-    assert_eq!(p.pixel(715, 400), 0xfff3_f2ed, "the app above it");
+    assert_eq!(p.pixel(690, 400), 0xfff3_f2ed, "the app above it (past the liquid edge)");
     assert_eq!(p.pixel(600, 595), 0xfff3_f2ed, "the app beside it");
     // a short pull goes back
     p.now += 100_000_000;
@@ -1543,25 +1523,26 @@ fn sync_titled(d: &mut Display, p: &mut Phone, title: &str, isle: [u8; 4]) -> Me
 }
 
 #[test]
-fn on_the_handset_the_edge_leaves_nothing_behind_below_the_band() {
-    // display-agent-7: its dots reach about 110 rows down, the band's print 72. When it goes,
-    // its rows are given back at once (os/edge.js stop() clears its canvas)
+fn on_the_handset_the_liquid_drains_back_and_leaves_nothing_behind() {
+    // sent away, it drains back into the droplet over 1.4 s, the droplet goes, and every pixel
+    // it stood on is given back
     if !cfg!(band_over_app) {
         return;
     }
     let (mut d, mut p) = phone(None);
     p.surface.fill(0xff13_1211);
     show(&mut d, &mut p, Rect::new(0, 0, W, H));
-    for _ in 0..60 {
+    for _ in 0..150 {
         p.now += 16_700_000;
         sync_island(&mut d, &mut p, [0x3a, 0x38, 0x35, 1 << 3 | 0x40]);
     }
-    let lit = |p: &Phone| (BAND_H..ui::edge::ROWS).flat_map(|y| (0..W).map(move |x| (x, y))).filter(|&(x, y)| p.pixel(x, y) != 0xff13_1211).count();
-    assert!(lit(&p) > 0, "the edge's side rows reach below the band");
-    // the edge is not the agent's form any more: one pass, and nothing of it is left
-    p.now += 16_700_000;
-    sync_island(&mut d, &mut p, [0x3a, 0x38, 0x35, 1 << 3]);
-    assert_eq!(lit(&p), 0, "no dots left frozen below the band");
+    let lit = |p: &Phone| (0..H).filter(|&y| [0u32, 6].iter().any(|&x| p.pixel(x, y) != 0xff13_1211)).count();
+    assert!(lit(&p) > 1000, "round the screen");
+    for _ in 0..150 {
+        p.now += 16_700_000;
+        sync_island(&mut d, &mut p, [0x3a, 0x38, 0x35, 1 << 3]);
+    }
+    assert_eq!(lit(&p), 0, "nothing of it left");
 }
 
 #[test]
@@ -1786,7 +1767,7 @@ fn on_the_handset_the_band_printed_between_two_pour_frames_keeps_the_pour_over_i
         sync_island(&mut d, &mut p, isle);
     }
     assert!(p.pixel(20, 1200) != 0xfff3_f2ed, "pouring, the screen nearly filled");
-    let app = |p: &Phone| (BAND_H..ui::edge::ROWS).filter(|&y| p.pixel(300, y) == 0xfff3_f2ed).count();
+    let app = |p: &Phone| (BAND_H..128).filter(|&y| p.pixel(300, y) == 0xfff3_f2ed).count();
     assert_eq!(app(&p), 0, "poured over the band's rows");
     // a pass 4 ms later: the band is printed, the pour is not (once a panel frame)
     p.now += 4_000_000;
@@ -1848,26 +1829,6 @@ fn the_liquid_comes_to_rest_without_a_last_jump() {
 }
 
 #[test]
-fn the_edge_comes_into_view_on_the_strong_ease_out() {
-    // display-agent-17: the owner's rule overrides os/edge.js's smoothstep in the port: on
-    // (0.2, 0, 0, 1) over its 0.45 s it is half in after a fifth of it (smoothstep: 0.13)
-    let mut e = ui::edge::Edge::new();
-    e.start();
-    e.phase = ui::edge::LISTENING;
-    let mut last = e.shown();
-    assert_eq!(last, 0.0);
-    for k in 1..=30 {
-        e.step(1.0 / 60.0);
-        assert!(e.shown() >= last);
-        last = e.shown();
-        if k == 6 {
-            assert!(last > 0.45, "{last}");
-        }
-    }
-    assert!(last >= 0.999);
-}
-
-#[test]
 fn called_back_while_it_leaves_it_turns_round_where_it_is() {
     // display-agent-19: agent.js `out.to(G().out)` keeps the spring's place and speed
     use ui::droplet;
@@ -1922,17 +1883,10 @@ fn it_swells_when_the_agent_has_answered_and_a_tap_kicks_it() {
     steps(&mut d, 200);
     steps(&mut twin, 200);
     assert!((d.reach_at(edge) - twin.reach_at(edge)).abs() < 0.3, "and back, once: {} {}", d.reach_at(edge), twin.reach_at(edge));
-    // a tap: kicked in
+    // a tap opens the agent (the owner, 8 December)
     let mut d = rested();
-    let rest = d.reach_at(297.5);
     assert!(d.press(352.0, 297.5, 0.0));
-    assert_eq!(d.release(0.08), droplet::NOTHING);
-    let mut most = 0.0f32;
-    for _ in 0..40 {
-        d.step(0.004);
-        most = most.max(d.reach_at(297.5));
-    }
-    assert!(most > rest + 4.0, "a tap kicks it: {rest} {most}");
+    assert_eq!(d.release(0.08), droplet::OPEN);
 }
 
 #[test]
@@ -2528,8 +2482,10 @@ fn round4_the_band_is_printed_once_a_panel_frame_whatever_calls_come() {
         finger(&mut d, &mut p, 0, 0, false);
     }
     let frames = ((p.now - start) / 16_666_667 + 1) as u64;
-    assert!(p.band_rows_put <= frames * 128, "{} band rows written over {frames} frames", p.band_rows_put);
-    assert!(p.band_rows_put >= (frames - 2) * 128, "the edge moves every frame: {} rows", p.band_rows_put);
+    // (the liquid round the screen: of the top 128 rows the corners' 48 whole, the rest at its
+    // two sides, 208 writes a print)
+    assert!(p.band_rows_put <= frames * 208, "{} band rows written over {frames} frames", p.band_rows_put);
+    assert!(p.band_rows_put >= (frames - 2) * 208, "the edge moves every frame: {} rows", p.band_rows_put);
 }
 
 /// The first column from x 260 on that is not Home's, on row y (the pour's inner edge; the
@@ -2618,9 +2574,9 @@ fn round4_the_band_rows_keep_home_while_it_pours() {
 }
 
 #[test]
-fn round4_the_edge_stays_over_the_pour() {
-    // agent-12 (handoff agent-open-mid.png): the dotted sides at the top corners are drawn over
-    // the pour, the time under it
+fn round4_the_liquid_edge_is_gone_under_the_pour() {
+    // the agent's own screen has no liquid round it (the owner, 8 December: "the keyboard
+    // scooping around the edge should no longer be the case"): the pour covers it and it is gone
     if !cfg!(band_over_app) {
         return;
     }
@@ -2630,13 +2586,8 @@ fn round4_the_edge_stays_over_the_pour() {
         p.now += 16_700_000;
         sync_island(&mut d, &mut p, EDGE);
     }
-    let pour = p.pixel(200, 100);
-    assert_ne!(pour, HOME, "poured over the top corner");
-    let lit = (0..128).flat_map(|y| (0..120).map(move |x| (x, y))).filter(|&(x, y)| {
-        let c = p.pixel(x, y);
-        c != pour && (c >> 16) & 255 > 0xa0 && (c & 255) < 0x60
-    }).count();
-    assert!(lit > 10, "the agent's side, lit over the pour: {lit} pixels");
+    assert_ne!(p.pixel(200, 100), HOME, "poured over the top corner");
+    assert!(!d.edge_visible());
 }
 
 #[test]
@@ -3132,4 +3083,69 @@ fn round4_timings_on_this_mac() {
         passes += 1;
     }
     eprintln!("the pour with the beam: {passes} passes in 0.5 s, {:.1} us a pass, the most {most:.1}", t.elapsed().as_secs_f64() * 1e6 / passes as f64);
+}
+
+#[test]
+fn film_of_the_liquid_edge() {
+    // The liquid as the compositor draws it, at moments of the scoop, the voice and the drain,
+    // written as PPM pictures to LIQUID_DIR (compare with the design's frames: os/edge.js, scoop)
+    let dir = std::env::var("LIQUID_DIR").ok();
+    use ui::{droplet, edge};
+    let mut d = droplet::Droplet::new();
+    let mut e = edge::Edge::new();
+    d.show();
+    let (mut t, dt) = (0.0f32, 1.0 / 60.0);
+    let shots = [(0.15, "a"), (0.35, "b"), (0.6, "c"), (0.9, "d"), (1.25, "e"), (1.9, "f"), (2.6, "g"), (4.0, "h"), (5.0, "i"), (5.3, "j"), (5.7, "k"), (6.2, "l"), (6.6, "m")];
+    let mut k = 0;
+    while k < shots.len() {
+        if t >= 0.0 && !e.visible() && t < 4.5 {
+            e.start();
+        }
+        e.phase = edge::LISTENING;
+        // a voice from 3 s to 4.5 s: syllables
+        let v = if (3.0..4.5).contains(&t) { (0.5 + 0.5 * (t * 9.0).sin()).powi(2) } else { 0.0 };
+        e.push(v);
+        if t >= 4.5 {
+            e.stop();
+        }
+        if !e.visible() && t > 4.5 {
+            d.hide();
+        }
+        d.calm = e.visible();
+        d.step(dt);
+        e.step(dt, &d.outline(), false);
+        t += dt;
+        // between the corners' rows the paint's one height a side is the same as `cover`
+        if let Some((l, r)) = e.sides(800) {
+            for x in (0..40).chain(W - 40..W) {
+                let k = if x < W / 2 { l - x as f32 } else { r - (W - 1 - x) as f32 }.clamp(0.0, 1.0);
+                assert!((k - e.cover(x, 800)).abs() < 0.02, "{x}: {k} {}", e.cover(x, 800));
+            }
+        }
+        if t >= shots[k].0 && dir.is_none() {
+            k += 1;
+        } else if t >= shots[k].0 {
+            let dir = dir.as_deref().unwrap();
+            let mut out = format!("P6\n{W} {H}\n255\n").into_bytes();
+            let mut dots = vec![false; (W * H) as usize];
+            d.dots(|cx, cy, r| {
+                for y in (cy - r - 1.0) as u32..(cy + r + 2.0) as u32 {
+                    for x in (cx - r - 1.0) as u32..(cx + r + 2.0) as u32 {
+                        if ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt() <= r {
+                            dots[(y * W + x) as usize] = true;
+                        }
+                    }
+                }
+            });
+            for y in 0..H {
+                for x in 0..W {
+                    let c = e.cover(x, y).max(d.cover(x, y));
+                    let g = (0xf3 as f32 * (1.0 - c)) as u8;
+                    out.extend(if dots[(y * W + x) as usize] { [0xff, 0x5a, 0x14] } else { [g, g, g] });
+                }
+            }
+            std::fs::write(format!("{dir}/liquid-{}.ppm", shots[k].1), out).unwrap();
+            k += 1;
+        }
+    }
 }

@@ -21,7 +21,7 @@ pub use status_band::droplet::{self, Droplet};
 pub use status_band::edge::{self, Edge};
 pub use status_band::paint_droplet;
 pub use status_band::{band_ink, dots_box, droplet_row, paint_edge, paint_over, reach_columns, regrow, LIGHT_INK};
-pub use status_band::{IslandView, ISLE_WORD, PHASE_SPEAKING, PHASE_THINKING};
+pub use status_band::{IslandView, PHASE_SPEAKING, PHASE_THINKING};
 pub const BAND_BG: u32 = status_band::colors::CHASSIS;
 pub const HOME_BAND_BG: u32 = BAND_BG;
 pub const HOME_MIC_GREEN: u32 = 0xff1f7a4c;
@@ -486,8 +486,8 @@ pub fn band_system<B: Hardware>(p: &mut Pen<B>, mode: Mode, indicators: u32) {
 /// reads on what lies under them (`band_ink`), and no ground.
 pub fn band_over_app<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32, voice: &VoiceRender, island: &IslandView, edge: Option<&Edge>, ink: u32) {
     match edge {
-        // the agent's strip: its two sides as dots along the edge and the island between them
-        Some(e) => status_band::paint_edge(p, e, ink),
+        // the agent's liquid edge round the screen
+        Some(e) => status_band::paint_edge(p, e),
         None => status_band::paint_over(p, status, indicators, voice, ink),
     }
     status_band::island(p, island);
