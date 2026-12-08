@@ -6,7 +6,7 @@
 import SwiftUI
 
 final class RingEngine {
-    /// build: it is working through steps (a build, a tool); load: it is waiting for something to arrive
+    /// build: it is working through steps (a build, a tool), drawn as it thinks; load: it is waiting for something to arrive
     enum Mode { case idle, listen, think, speak, build, load }
 
     /// `extra`: one of the grains that join the ring only while it thinks or listens (at rest it is as it always was)
@@ -19,7 +19,7 @@ final class RingEngine {
     /// how many of the extra grains have gathered: 0 at rest, 1 while it thinks or listens
     private var joinMix = 0.0
     /// how much of building and of loading is showing
-    private var buildMix = 0.0, loadMix = 0.0
+    private var loadMix = 0.0
     private var history = [Double](repeating: 0, count: 40)
     private var head = 0
     private var grains: [Grain] = []
@@ -68,14 +68,15 @@ final class RingEngine {
         acc += dt
         while acc > 1.0 / 60 { history[head] = eased; head = (head + 1) % history.count; acc -= 1.0 / 60 }
         let blend = 1 - exp(-dt * 5)   // ≈ 0.4 s to change mode
-        thinkMix += ((mode == .think ? 1 : 0) - thinkMix) * blend
+        // building looks as thinking does: the three comets going round
+        let thinking = mode == .think || mode == .build
+        thinkMix += ((thinking ? 1 : 0) - thinkMix) * blend
         idleMix += ((mode == .idle ? 1 : 0) - idleMix) * blend
-        buildMix += ((mode == .build ? 1 : 0) - buildMix) * blend
         loadMix += ((mode == .load ? 1 : 0) - loadMix) * blend
         // the extra grains drift in over about half a second and out a little slower
         let wantJoin = (mode == .think || mode == .listen || mode == .build || mode == .load) ? 1.0 : 0.0
         joinMix += (wantJoin - joinMix) * (1 - exp(-dt * (wantJoin > joinMix ? 3.0 : 2.0)))
-        let wantSpin = mode == .think ? 1.3 : mode == .idle || mode == .build || mode == .load ? 0.25 : 0.45 + eased * 1.2
+        let wantSpin = thinking ? 1.3 : mode == .idle || mode == .load ? 0.25 : 0.45 + eased * 1.2
         spinRate += (wantSpin - spinRate) * blend
         spin += dt * spinRate
     }
@@ -98,8 +99,6 @@ final class RingEngine {
         // long tail fading behind it (the head's front edge is sharp, its tail long, as a thing in motion leaves it)
         let heads = (0..<3).map { k in t * 2.6 + Double(k) * tau / 3 }
         let every = size < 48 ? 2 : 1
-        // building: where the sweep is now (it surges a little and eases, so it never runs like a clock)
-        let sweep = t * 2.3 + 0.45 * sin(t * 1.15)
         for (i, d) in grains.enumerated() {
             if d.extra && (joinMix < 0.01 || i % every != 0) { continue }
             let a = d.a + spin * d.v * 0.5, c = cos(a), s = sin(a)
@@ -140,52 +139,10 @@ final class RingEngine {
             base = base * (1 - other) + (0.12 + 0.88 * on) * other
             let shimmer = 0.94 + 0.06 * sin(t * 0.9 * d.rate + d.ph * 3)
             let join = d.extra ? joinMix * 0.85 : 1
-            var op = alpha * min(1, base * shimmer * (d.faint < 1 ? 0.7 : 1) * (1 - min(0.45, abs(d.o) * 1.2))) * join
-            var x = centre.x + cos(a) * r, y = centre.y + sin(a) * r, dot = sz
-            if buildMix > 0.001 {
-                let b = built(d, a: a, R: R, breath: breath, sweep: sweep)
-                x += (centre.x + b.x - x) * buildMix
-                y += (centre.y + b.y - y) * buildMix
-                dot += (min(px * 2.6, px * d.s * b.size) - dot) * buildMix
-                op += (alpha * min(1, b.ink * shimmer) * join - op) * buildMix
-            }
-            g.fill(Path(ellipseIn: CGRect(x: x - dot / 2, y: y - dot / 2, width: dot, height: dot)), with: .color(colour.opacity(op)))
+            let op = alpha * min(1, base * shimmer * (d.faint < 1 ? 0.7 : 1) * (1 - min(0.45, abs(d.o) * 1.2))) * join
+            let x = centre.x + cos(a) * r, y = centre.y + sin(a) * r
+            g.fill(Path(ellipseIn: CGRect(x: x - sz / 2, y: y - sz / 2, width: sz, height: sz)), with: .color(colour.opacity(op)))
         }
-    }
-
-    static func ease(_ x: Double) -> Double { let c = max(0, min(1, x)); return c * c * (3 - 2 * c) }
-
-    /// the shortest turn from `from` to `to`, -pi to pi
-    private static func turn(_ from: Double, _ to: Double) -> Double {
-        let tau = Double.pi * 2
-        var d = (to - from).truncatingRemainder(dividingBy: tau)
-        if d > .pi { d -= tau } else if d < -.pi { d += tau }
-        return d
-    }
-
-    /// Building: the ring is always a ring, but loose: its dust spread wide off the line and drifting round at
-    /// its own speeds. A sweep goes round (the loading arc's falloff, longer): where it passes, the dust swirls
-    /// in, carried forward a little as it is caught, and settles into an almost perfect circle; behind it the
-    /// circle slowly loosens again, so it keeps going round, from scattered to whole, for as long as it builds.
-    private func built(_ d: Grain, a: Double, R: Double, breath: Double, sweep: Double) -> (x: Double, y: Double, size: Double, ink: Double) {
-        let tau = Double.pi * 2
-        let behind = ((sweep - a).truncatingRemainder(dividingBy: tau) + tau).truncatingRemainder(dividingBy: tau)
-        // a sharp but soft front, then a long tail; a grain's own lag makes the front a little ragged, not a cut
-        let lag = 0.18 * (0.5 + 0.5 * sin(d.ph * 3.7))
-        let caught = Self.ease((behind - lag) / 0.55)
-        // whole for a stretch, then loosening slowly, all the way round to just before the sweep comes again
-        let tight = caught * (1 - Self.ease((behind - lag - 1.3) / (tau - 2.0)))
-        // loose: spread off the line both ways, each grain wandering in and out on its own slow rhythm
-        let loose = (d.o * 1.85 + (d.k - 0.8) * 0.14) * (1 + 0.35 * sin(t * 0.7 * d.rate + d.ph))
-        // the swirl: a grain being caught is carried forward along the sweep and spirals in to the line
-        let swirl = 0.42 * tight * (1 - tight) * 4 * (0.6 + 0.4 * d.k) + 0.06 * (1 - tight) * sin(t * 0.5 * d.rate + d.ph * 2)
-        let aa = a + swirl
-        let r = R * (1 + loose * (1 - tight) + d.o * 0.22 * tight + breath * (0.9 - 0.6 * tight))
-        // the head of the sweep, where it is just whole, reads a touch darker and finer
-        let head = exp(-pow(behind - lag - 0.5, 2) * 6) * tight
-        return (x: cos(aa) * r, y: sin(aa) * r,
-                size: 1.08 - 0.2 * tight + 0.12 * head,
-                ink: 0.4 + 0.54 * tight + 0.06 * head)
     }
 }
 
@@ -264,7 +221,7 @@ enum RingFrames {
         var n = 0
         // (seconds into the run, mode, voice level pushed each frame) and when to save a frame
         let script: [(Double, RingEngine.Mode, Double)] = [(1.5, .idle, 0), (4.5, .think, 0), (2.0, .idle, 0), (4.0, .listen, 0.0),
-                                                            (1.5, .idle, 0), (8.0, .build, 0), (1.5, .idle, 0), (4.5, .load, 0), (1.0, .idle, 0)]
+                                                            (1.5, .idle, 0), (4.5, .build, 0), (1.5, .idle, 0), (4.5, .load, 0), (1.0, .idle, 0)]
         let saves: Set<Int> = [60, 110, 150, 200, 290, 330, 400, 470, 540, 600, 680, 720]
         var frame = 0
         for (seconds, mode, _) in script {
