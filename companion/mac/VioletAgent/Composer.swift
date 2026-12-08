@@ -125,7 +125,7 @@ struct Composer: View {
             .disabled(!state.canCompose || voice.on)
             .help("Add photos and files")
             Spacer(minLength: 8)
-            ModelPill(models: state.models, pick: pickModel, add: addModel)
+            ModelPill(models: state.models, thinking: state.thinking, pick: pickModel, add: addModel)
             Button(action: toggleDictation) {
                 // dictating, the microphone becomes three bars that move with your voice
                 if dictation.listening {
@@ -244,6 +244,7 @@ struct MicKey: ButtonStyle {
 /// The model, in the composer's row: its name, and a menu of the others with a line each.
 struct ModelPill: View {
     let models: [ModelChoice]
+    var thinking: ThinkingChoice? = nil
     let pick: (String) -> Void
     var add: () -> Void = {}
     @State private var open = false
@@ -252,6 +253,9 @@ struct ModelPill: View {
         Button { open.toggle() } label: {
             HStack(spacing: 4) {
                 Text(models.first(where: \.selected)?.name ?? "Violet").lineLimit(1).truncationMode(.tail)
+                if let level = thinking?.current {
+                    Text(level.name).foregroundStyle(Violet.inkSoft).lineLimit(1).fixedSize()
+                }
                 Image(systemName: "chevron.down").font(.system(size: 8.5, weight: .semibold)).foregroundStyle(Violet.inkSoft)
             }
         }
@@ -259,6 +263,17 @@ struct ModelPill: View {
         .disabled(models.isEmpty)
         .popover(isPresented: $open, arrowEdge: .top) {
             VStack(alignment: .leading, spacing: 2) {
+                if let thinking {
+                    // how hard it thinks: a slider of levels, the chosen one's line under it
+                    Text("Thinking").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft).padding(.horizontal, 12).padding(.bottom, 6)
+                    ThinkingSlider(thinking: thinking).padding(.horizontal, 8)
+                    Text(thinking.current?.line ?? "").font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 12).padding(.top, 8)
+                        .contentTransition(.opacity)
+                        .animation(Violet.hover, value: thinking.selected)
+                    Rectangle().fill(Violet.line).frame(height: 1).padding(.vertical, 8).padding(.horizontal, 8)
+                }
                 Text("Model").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft).padding(.horizontal, 12).padding(.bottom, 6)
                 ForEach(models) { m in
                     Button {
@@ -300,8 +315,50 @@ struct ModelPill: View {
                 .buttonStyle(MenuRow())
             }
             .padding(10)
-            .frame(width: 320)
+            .frame(width: thinking == nil ? 320 : 360)
         }
+    }
+}
+
+/// The thinking levels as one track with the chosen level as a darker tile that slides to the one you pick.
+struct ThinkingSlider: View {
+    let thinking: ThinkingChoice
+    @Namespace private var space
+    @State private var hovered: String?
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(thinking.levels) { level in
+                let on = level.id == thinking.selected
+                Button {
+                    withAnimation(Violet.spring) { thinking.pick(level.id) }
+                } label: {
+                    Text(level.name)
+                        .font(Violet.text(12.5))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                        .foregroundStyle(on ? Violet.onChosenTile : Violet.ink)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 30)
+                        .background {
+                            if on {
+                                RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Violet.chosenTile)
+                                    .matchedGeometryEffect(id: "level", in: space)
+                            } else if hovered == level.id {
+                                RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Violet.hoverTint)
+                            }
+                        }
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .onHover { inside in withAnimation(Violet.hover) { hovered = inside ? level.id : (hovered == level.id ? nil : hovered) } }
+                .help(level.line)
+                .accessibilityLabel("Thinking: \(level.name)")
+                .accessibilityAddTraits(on ? .isSelected : [])
+            }
+        }
+        .padding(3)
+        .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(Violet.fill))
     }
 }
 

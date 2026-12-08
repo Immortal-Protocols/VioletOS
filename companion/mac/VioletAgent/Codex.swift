@@ -21,7 +21,13 @@ final class Codex {
     private var pending: [Int: ([String: Any]?, String?) -> Void] = [:]
     private(set) var thread: String?
     private(set) var activeTurn: String?
+    /// the model it starts on; changing it takes effect from the next turn (`use(model:)`)
     private(set) var model = "gpt-6.2-sol"
+    /// the models the account offers, as model/list gives them (id, displayName, description, supportedReasoningEfforts)
+    private(set) var available: [[String: Any]] = []
+    var onModels: ([[String: Any]]) -> Void = { _ in }
+    /// a chat sends its model with every turn, so a change in the picker applies to the next answer in the same thread
+    var modelPerTurn = false
     /// the ChatGPT account signed in, as account/read gives it
     private(set) var accountEmail: String?
     private var tier = "ultrafast"
@@ -50,7 +56,8 @@ final class Codex {
         return ["--strict-config", "-c", "default_permissions=\"\(Self.builderPermissions)\"", "-c", profile]
     }
     private let sandbox: String
-    private let effort: String
+    /// how hard it thinks: low, medium, high, xhigh or max; a change applies from the next turn
+    var effort: String
     let label: String
     var architecture: String?
     var deniedDirectories: [URL] = []
@@ -66,6 +73,19 @@ final class Codex {
         self.tools = tools
         self.sandbox = sandbox
         self.effort = effort
+    }
+
+    /// the service tier for a model: ultrafast when wanted and offered, else priority, else the standard one
+    private func tier(for entry: [String: Any]?) -> String {
+        let tiers = ((entry?["serviceTiers"] as? [[String: Any]]) ?? []).compactMap { $0["id"] as? String }
+        return fast && tiers.contains("ultrafast") ? "ultrafast" : tiers.contains("priority") ? "priority" : "default"
+    }
+
+    /// Answers with another of the account's models from the next turn on (the thread and what was said stay).
+    func use(model id: String) {
+        guard let entry = available.first(where: { $0["id"] as? String == id }) else { model = id; return }
+        model = id
+        tier = tier(for: entry)
     }
 
     static func binary() -> String? {
@@ -143,11 +163,12 @@ final class Codex {
                 guard signedIn else { return ready("Builder is waiting for ChatGPT sign-in") }
                 self.call("model/list", [:]) { r, error in
                     if self.isAppAnswerer, let error { return ready(error) }
-                    let models = (r?["data"] as? [[String: Any]]) ?? []
+                    let models = ((r?["data"] as? [[String: Any]]) ?? []).filter { $0["hidden"] as? Bool != true }
+                    self.available = models
                     let chosen = models.first { $0["id"] as? String == self.model } ?? models.first { $0["isDefault"] as? Bool == true }
                     if let m = chosen?["id"] as? String { self.model = m }
-                    let tiers = ((chosen?["serviceTiers"] as? [[String: Any]]) ?? []).compactMap { $0["id"] as? String }
-                    self.tier = self.fast && tiers.contains("ultrafast") ? "ultrafast" : tiers.contains("priority") ? "priority" : "default"
+                    self.tier = self.tier(for: chosen)
+                    self.onModels(models)
                     if self.isAppAnswerer { ready(nil) } else { self.newThread(ready) }
                 }
             }
@@ -264,6 +285,7 @@ final class Codex {
         guard let thread else { return }
         onActivity("thinking")
         var params: [String: Any] = ["threadId": thread, "input": input, "effort": effort, "serviceTierForTurn": tier]
+        if modelPerTurn { params["model"] = model }
         if isBuilder { params["permissions"] = Self.builderPermissions }
         call("turn/start", params) { [weak self] r, err in
             if let err { self?.onLog("Codex \(self?.label ?? "") turn failed: \(err)"); self?.onActivity("idle"); self?.onTurnEnd(false); return }

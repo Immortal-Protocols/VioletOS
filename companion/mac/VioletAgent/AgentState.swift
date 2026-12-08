@@ -26,6 +26,8 @@ struct ConversationState {
     var settledID: String?
     /// the minds the agent can use, for the model menu in the composer
     var models: [ModelChoice] = []
+    /// how hard the chosen model thinks, when it can be chosen (ChatGPT on this Mac)
+    var thinking: ThinkingChoice?
     /// an old chat, read but not written in
     var readOnly = false
     /// the mission this chat took on
@@ -42,6 +44,15 @@ struct ModelChoice: Identifiable, Equatable {
     let name: String
     let line: String
     var selected = false
+}
+
+/// How hard the model thinks, for the slider in the model menu: the levels it offers, lightest first, and the one chosen.
+struct ThinkingChoice {
+    struct Level: Identifiable { let id: String; let name: String; let line: String }
+    let levels: [Level]
+    let selected: String
+    let pick: (String) -> Void
+    var current: Level? { levels.first { $0.id == selected } }
 }
 
 struct LiveRun: Equatable {
@@ -295,6 +306,9 @@ struct LiveConversation: View {
             s.queued = mac.queued
             s.settledID = mac.settledID
             s.notice = mac.notice
+            // ChatGPT on this Mac is the one talking: its models, and how hard it thinks
+            s.models = mac.pickerModels
+            s.thinking = mac.thinkingChoice
         }
         s.chatGPT = model.codexSignIn == .signedIn ? true : (model.codexSignIn == .required ? false : nil)
         // when ChatGPT on this Mac is the one talking, its own sign-in is the one that counts
@@ -365,6 +379,7 @@ struct LiveConversation: View {
         a.stopBuild = { id in if mac.builds.contains(where: { $0.id == id }) { mac.stopBuild(id) } else { model.stopBuilder() } }
         a.addModel = { addingModel = true }
         a.pickModel = { id in
+            if useMac { return mac.choose(model: id) }
             switch id {
             case "bro": model.setBackend(.bro)
             case "codex":

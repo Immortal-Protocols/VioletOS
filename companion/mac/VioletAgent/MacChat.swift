@@ -30,6 +30,62 @@ final class MacChat: ObservableObject {
     /// the line whose stream just ended, so it takes the streamed words' place without a transition
     @Published private(set) var settledID: String?
 
+    /// One of the account's models, for the picker.
+    struct ChatModel: Identifiable, Equatable {
+        let id: String
+        let name: String
+        let line: String
+        /// the thinking levels it offers, lightest first
+        let efforts: [String]
+    }
+    /// the account's models (from ChatGPT, once it has started), and the one and the thinking level chosen
+    @Published private(set) var models: [ChatModel] = []
+    @Published private(set) var model = UserDefaults.standard.string(forKey: "violet.chat.model") ?? "gpt-6.2-sol"
+    @Published private(set) var effort = UserDefaults.standard.string(forKey: "violet.chat.effort") ?? "high"
+    /// the thinking levels the picker offers ("ultra" hands work to other agents, which a chat without tools has none of)
+    static let efforts = ["low", "medium", "high", "xhigh", "max"]
+    static func effortName(_ e: String) -> String {
+        ["low": "Low", "medium": "Medium", "high": "High", "xhigh": "Extra high", "max": "Max"][e] ?? e.capitalized
+    }
+    static func effortLine(_ e: String) -> String {
+        ["low": "Quick answers, lighter thinking.", "medium": "Balanced for everyday questions.",
+         "high": "Thinks it through. The default here.", "xhigh": "Extra depth for hard questions; slower.",
+         "max": "The most thinking it can do; the slowest."][e] ?? ""
+    }
+
+    /// Answers with this model from the next message on (the chat carries on).
+    func choose(model id: String) {
+        model = id
+        UserDefaults.standard.set(id, forKey: "violet.chat.model")
+        codex?.use(model: id)
+        // a level the new model does not offer falls to the nearest one it does
+        if let m = models.first(where: { $0.id == id }), !m.efforts.contains(effort),
+           let near = m.efforts.last(where: { (Self.efforts.firstIndex(of: $0) ?? 0) <= (Self.efforts.firstIndex(of: effort) ?? 2) }) ?? m.efforts.first {
+            choose(effort: near)
+        }
+    }
+
+    /// Thinks this hard from the next message on.
+    func choose(effort e: String) {
+        effort = e
+        UserDefaults.standard.set(e, forKey: "violet.chat.effort")
+        codex?.effort = e
+    }
+
+    /// The model menu's entries: the account's models (once ChatGPT has started), the chosen one ticked.
+    var pickerModels: [ModelChoice] {
+        models.isEmpty
+            ? [ModelChoice(id: model, name: "Violet with ChatGPT", line: "ChatGPT answers from this Mac, on your plan.", selected: true)]
+            : models.map { ModelChoice(id: $0.id, name: $0.name, line: $0.line, selected: $0.id == model) }
+    }
+
+    /// The thinking slider: the levels the chosen model offers, and the one chosen.
+    var thinkingChoice: ThinkingChoice {
+        let offered = models.first(where: { $0.id == model })?.efforts ?? Self.efforts
+        return ThinkingChoice(levels: offered.map { .init(id: $0, name: Self.effortName($0), line: Self.effortLine($0)) },
+                              selected: effort, pick: { [weak self] in self?.choose(effort: $0) })
+    }
+
     private let codexHome: URL
     private let workspace: URL
     private var codex: Codex?
@@ -115,8 +171,22 @@ final class MacChat: ObservableObject {
         let login = CodexLogin(home: codexHome, binary: binary)
         try? login.prepare()
         try? FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
-        // ChatGPT's newest model, thinking it through (high effort, the standard tier): a real answer, not an instant one
-        let c = Codex("chat", workspace: workspace, instructions: Self.instructions, tools: [], sandbox: "read-only", effort: "high", fast: false)
+        // the model and thinking level chosen in the picker (by default ChatGPT's newest, thinking it through on the
+        // standard tier: a real answer, not an instant one); a change applies from the next message
+        let c = Codex("chat", workspace: workspace, instructions: Self.instructions, tools: [], sandbox: "read-only", effort: effort, fast: false)
+        c.use(model: model)
+        c.modelPerTurn = true
+        c.onModels = { [weak self] list in
+            guard let self else { return }
+            self.models = list.compactMap { m in
+                guard let id = m["id"] as? String else { return nil }
+                let offered = ((m["supportedReasoningEfforts"] as? [[String: Any]]) ?? []).compactMap { $0["reasoningEffort"] as? String }
+                return ChatModel(id: id, name: m["displayName"] as? String ?? id, line: m["description"] as? String ?? "",
+                                 efforts: Self.efforts.filter { offered.isEmpty || offered.contains($0) })
+            }
+            // a model kept from before that the account no longer offers gives way to the one ChatGPT chose
+            if !self.models.contains(where: { $0.id == self.model }) { self.model = c.model }
+        }
         c.onDelta = { [weak self] item, delta in
             guard let self else { return }
             self.partial[item, default: ""] += delta
@@ -610,7 +680,8 @@ struct MacConversation: View {
         s.settledID = chat.settledID
         s.notice = chat.notice
         s.chatGPT = chat.status == .signIn ? false : (chat.status == .ready ? true : nil)
-        s.models = [ModelChoice(id: "chatgpt", name: "Violet with ChatGPT", line: "ChatGPT answers from this Mac, on your plan. Pair your phone for its own agent and builds.", selected: true)]
+        s.models = chat.pickerModels
+        s.thinking = chat.thinkingChoice
         return s
     }
 
@@ -634,6 +705,7 @@ struct MacConversation: View {
         a.accountName = chat.account
         a.retryBuild = { id in if let b = chat.builds.first(where: { $0.id == id }) { chat.build(title: b.title, brief: b.brief) } }
         a.addModel = { if chat.status == .signIn { chat.signIn() } else { pair() } }
+        a.pickModel = { chat.choose(model: $0) }
         if chat.status == .signIn { a.fix = ("Sign in to ChatGPT", { chat.signIn() }) }
         return a
     }
