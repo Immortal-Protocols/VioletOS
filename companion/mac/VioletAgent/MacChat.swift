@@ -7,7 +7,10 @@ import Combine
 import SwiftUI
 
 final class MacChat: ObservableObject {
-    struct Line: Identifiable, Equatable { let id: String; let user: Bool; let text: String; let at: Date }
+    struct Line: Identifiable, Equatable {
+        let id: String; let user: Bool; let text: String; let at: Date
+        var proposal: String? = nil, brief: String? = nil
+    }
     enum Status: Equatable { case off, starting, signIn, ready, failed(String) }
 
     static let shared = MacChat(codexHome: AppDelegate.shared.codexHome,
@@ -35,8 +38,25 @@ final class MacChat: ObservableObject {
     You are Violet, the agent of the Violet phone (VioletOS, an open phone system on seL4). You are talking in the \
     Violet app on the user's Mac. Answer in a few plain sentences, as you would say them aloud: no headings, no \
     tables, no markdown. When they ask for an app for their phone, say briefly what you would make (one screen, what \
-    a tap does) and that you build it when their phone is paired. Be warm and direct.
+    a tap does), then end your answer with one last line of exactly this form, which the app turns into a card with \
+    a Build button: BUILD: <short app name> | <one sentence: what it does and how it is played or used>. Write that \
+    line only when you propose an app; never explain it. The app builds it on their phone or on the VioletOS \
+    emulator once one is paired, so do not say you cannot build. Be warm and direct.
     """
+
+    /// The answer without its build line, and the app it proposes, if any.
+    static func split(_ text: String) -> (text: String, proposal: (title: String, brief: String)?) {
+        var kept: [Substring] = []
+        var proposal: (String, String)?
+        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            let l = line.trimmingCharacters(in: .whitespaces)
+            if l.uppercased().hasPrefix("BUILD:") {
+                let parts = l.dropFirst(6).split(separator: "|", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+                if let title = parts.first, !title.isEmpty { proposal = (title, parts.count > 1 ? parts[1] : title) }
+            } else { kept.append(line) }
+        }
+        return (kept.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines), proposal)
+    }
 
     init(codexHome: URL, workspace: URL) {
         self.codexHome = codexHome
@@ -62,9 +82,11 @@ final class MacChat: ObservableObject {
         c.onDelta = { [weak self] item, delta in
             guard let self else { return }
             self.partial[item, default: ""] += delta
-            if let listener = self.listener { listener(self.partial[item], nil); return }
+            // the build line is for the app, not for reading: it never shows while the answer streams
+            let shown = Self.split(self.partial[item] ?? "").text
+            if let listener = self.listener { listener(shown, nil); return }
             self.thinking = nil
-            self.streaming = self.partial[item]
+            self.streaming = shown
         }
         c.onMessage = { [weak self] item, text in
             guard let self else { return }
@@ -73,7 +95,8 @@ final class MacChat: ObservableObject {
             self.settledID = item
             self.streaming = nil
             self.thinking = nil
-            self.lines.append(Line(id: item, user: false, text: text, at: Date()))
+            let (said, proposal) = Self.split(text)
+            self.lines.append(Line(id: item, user: false, text: said, at: Date(), proposal: proposal?.title, brief: proposal?.brief))
         }
         c.onTurnEnd = { [weak self] ok in
             guard let self else { return }
@@ -195,7 +218,13 @@ final class MacChat: ObservableObject {
 
     /// The conversation's items, for the view.
     var items: [ConversationItem] {
-        lines.map { ConversationItem(id: $0.id, at: $0.at, kind: .message(user: $0.user, text: $0.text, linkURL: nil, linkLabel: nil)) }
+        lines.flatMap { l -> [ConversationItem] in
+            var out = [ConversationItem(id: l.id, at: l.at, kind: .message(user: l.user, text: l.text, linkURL: nil, linkLabel: nil))]
+            if let title = l.proposal {
+                out.append(ConversationItem(id: l.id + "-build", at: l.at.addingTimeInterval(0.001), kind: .proposal(title: title, brief: l.brief ?? title)))
+            }
+            return out
+        }
     }
 }
 
@@ -238,6 +267,7 @@ struct MacConversation: View {
         a.sendNow = { chat.sendNow($0) }
         a.removeQueued = { chat.remove($0) }
         a.newChat = { chat.newChat() }
+        a.pair = pair
         a.addModel = { if chat.status == .signIn { chat.signIn() } else { pair() } }
         if chat.status == .signIn { a.fix = ("Sign in to ChatGPT", { chat.signIn() }) }
         return a

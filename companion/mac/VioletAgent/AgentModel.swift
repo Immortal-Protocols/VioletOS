@@ -192,6 +192,8 @@ final class AgentModel: ObservableObject {
     private var pendingBuildLink: (label: String, url: String)?
     private var builderReply = ""
     @Published private(set) var missionBuilds: [MissionBuild] = []
+    /// what the builder said it did for each mission build, as it went (the build's steps on the Mac)
+    @Published private(set) var missionSteps: [UInt64: [String]] = [:]
     @Published private(set) var missionBuildError: String?
     private let missionStore: MissionBuildStore
     private var missionDelivery: (number: UInt64, token: UUID)?
@@ -1139,7 +1141,11 @@ final class AgentModel: ObservableObject {
         builder.onProgress = { [weak self, weak builder] p in
             guard let self, let builder, self.builder === builder, let b = self.building else { return }
             self.log("builder: \(p)")
-            if b.mission == nil { self.agent.buildProgress(b.task, p) }
+            if let m = b.mission {
+                var steps = self.missionSteps[m] ?? []
+                if steps.last != p { steps.append(p) }
+                self.missionSteps[m] = Array(steps.suffix(40))
+            } else { self.agent.buildProgress(b.task, p) }
         }
         builder.onTool = { [weak self, weak builder] tool, args, done in
             guard let self, let builder, self.builder === builder, self.building?.running == true else {
@@ -1408,6 +1414,21 @@ final class AgentModel: ObservableObject {
             link.send(["t": "mission_build", "number": job.id, "title": job.title, "stage": "failed"])
         }
     }
+
+    /// An app asked for on the Mac (in the chat, or a mission taken on there), built and delivered to this phone the
+    /// way a mission from the phone's Missions app is: the Codex builder writes and checks it in the phone's app
+    /// workspace, and Violet Agent installs it. Needs this phone paired and ChatGPT signed in.
+    @discardableResult func buildApp(title: String, brief: String) -> Bool {
+        let number = UInt64(Date().timeIntervalSince1970 * 1000) % 1_000_000_000_000
+        let text = "VioletOS Mission #\(number): \(title)\nCategory: Apps | Tier: Mac\nIssue: https://github.com/Immortal-Protocols/VioletOS\n\(brief)"
+        guard let mission = AppMission(brief: text) else { return false }
+        if !started { start() }
+        submitMission(mission)
+        return true
+    }
+
+    /// whether a build asked for here can run now: the phone paired and the builder signed in
+    var canBuildApps: Bool { phone != nil && codexSignIn == .signedIn }
 
     func retryMission(_ job: MissionBuild) {
         guard missionBuilds.first(where: { $0.id == job.id })?.stage == .failed else { return }

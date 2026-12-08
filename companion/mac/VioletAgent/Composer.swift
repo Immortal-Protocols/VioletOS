@@ -129,7 +129,7 @@ struct Composer: View {
             Button(action: toggleDictation) {
                 // dictating, the microphone becomes three bars that move with your voice
                 if dictation.listening {
-                    VoiceBars(level: dictation.level).transition(.opacity)
+                    VoiceBars(level: dictation.level, live: true).transition(.opacity)
                 } else {
                     Image(systemName: "mic").transition(.opacity)
                 }
@@ -142,8 +142,8 @@ struct Composer: View {
             Button {
                 if empty { voice.start() } else { send() }
             } label: {
-                Image(systemName: empty ? "waveform" : "arrow.up")
-                    .contentTransition(.symbolEffect(.replace))
+                // voice chat wears the same five bars as dictation; send is an arrow
+                if empty { VoiceBars().transition(.opacity) } else { Image(systemName: "arrow.up").transition(.opacity) }
             }
             .buttonStyle(ActionKey(tone: empty ? .live : .ink))
             .disabled(!state.canCompose || dictation.listening && empty)
@@ -324,24 +324,26 @@ private struct FileChip: View {
 }
 
 
-/// Three bars that follow your voice while you dictate: the middle one most, the outer ones less, each with a little
-/// life of its own so they never stand still together.
+/// Five bars, the one voice mark of the app: on the voice chat key at rest (a small waveform), and on the dictate key
+/// while you dictate, where they follow your voice, the middle most, each with a little life of its own.
 struct VoiceBars: View {
-    let level: Double
+    var level: Double = 0
+    var live = false
     @Environment(\.accessibilityReduceMotion) private var still
+    private static let shape: [Double] = [0.38, 0.7, 1, 0.7, 0.38]
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: still)) { t in
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: still || !live)) { t in
             let time = t.date.timeIntervalSinceReferenceDate
-            HStack(spacing: 2.5) {
-                ForEach(0..<3, id: \.self) { i in
-                    let weight = i == 1 ? 1.0 : 0.7
-                    let wobble = still ? 0 : 0.18 * (sin(time * (7 + Double(i) * 2.3) + Double(i)) + 1) / 2
-                    let h = 3 + 11 * min(1, max(0, level * 1.6 * weight + wobble * level + 0.06))
-                    Capsule().frame(width: 2.5, height: h)
+            HStack(spacing: 2) {
+                ForEach(0..<5, id: \.self) { i in
+                    let rest = Self.shape[i]
+                    let wobble = (still || !live) ? 0 : 0.22 * (sin(time * (6.5 + Double(i) * 1.9) + Double(i) * 1.3) + 1) / 2
+                    let reach = live ? min(1, 0.22 + level * 1.5 * rest + wobble * (0.4 + level)) : rest
+                    Capsule().frame(width: 2.2, height: 3 + 11 * reach)
                 }
             }
-            .frame(height: 16)
+            .frame(height: 15)
             .animation(.easeOut(duration: 0.08), value: level)
         }
     }

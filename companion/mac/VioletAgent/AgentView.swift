@@ -150,6 +150,8 @@ struct AgentScreen: View {
     private var ringMode: RingEngine.Mode {
         if state.streaming != nil { return .speak }
         if state.live != nil { return .think }
+        // while an app is being built the ring keeps working, its comet going round
+        if building { return .think }
         switch voice.phase {
         case .listening: return .listen
         case .thinking: return .think
@@ -282,12 +284,26 @@ struct AgentScreen: View {
         }
     }
 
-    /// your messages, the chapters of the chat
-    private var chapters: [(id: String, text: String)] {
-        state.items.compactMap { item in
-            if case .message(let user, let text, _, _) = item.kind, user { return (item.id, text) }
-            return nil
+    /// an app being built now
+    private var building: Bool {
+        state.items.contains { item in
+            if case .build(let b) = item.kind { return b.status == .running || b.status == .queued }
+            return false
         }
+    }
+
+    /// your messages, the chapters of the chat, each with how its answer began
+    private var chapters: [ChapterRail.Chapter] {
+        var out: [ChapterRail.Chapter] = []
+        for (i, item) in state.items.enumerated() {
+            guard case .message(let user, let text, _, _) = item.kind, user else { continue }
+            let reply = state.items[(i + 1)...].lazy.compactMap { next -> String? in
+                if case .message(let u, let t, _, _) = next.kind, !u { return t }
+                return nil
+            }.first ?? ""
+            out.append(.init(id: item.id, ask: text, reply: reply))
+        }
+        return out
     }
 
     /// what you are saying in voice chat, before it is sent
@@ -361,6 +377,10 @@ struct AgentScreen: View {
                      stop: { actions.stopBuild(item.id) },
                      retry: { actions.retryBuild(item.id) },
                      share: { draft = "Share \(build.title) to the store"; focused = true })
+                .padding(.leading, textInset)
+                .transition(.resolve)
+        case .proposal(let title, let brief):
+            ProposalCard(title: title, brief: brief, build: actions.build, pair: actions.pair, ask: { actions.send($0) })
                 .padding(.leading, textInset)
                 .transition(.resolve)
         case .approval(let approval):
@@ -777,10 +797,10 @@ struct StepPill: View {
                 LiveDot()
             }
         }
-        .font(Violet.text(13))
-        .padding(.horizontal, 13)
-        .frame(height: 28)
-        .background(Violet.pill.fill(done ? Violet.fill : Violet.raised))
+        .font(Violet.text(14))
+        .padding(.horizontal, 16)
+        .frame(height: 44)
+        .background(RoundedRectangle(cornerRadius: Look.current == .violet ? 6 : 14, style: .continuous).fill(done ? Violet.fill : Violet.raised))
         .frame(maxWidth: 440, alignment: .leading)
     }
 }
@@ -793,6 +813,7 @@ private struct BuildRow: View {
     let retry: () -> Void
     let share: () -> Void
     @Environment(\.showPhone) private var showPhone
+    @State private var showCode = false
 
     var body: some View {
         steps.frame(maxWidth: 440, alignment: .leading)
@@ -801,6 +822,9 @@ private struct BuildRow: View {
     private var steps: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 10) {
+                if build.status == .running || build.status == .queued {
+                    AgentRing(mode: .think).frame(width: 18, height: 18).alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 4 }
+                }
                 Caps(label, color: build.status == .running ? Violet.live : Violet.inkSoft)
                 Text(build.title).font(Violet.text(15)).foregroundStyle(Violet.ink)
                 Spacer()
@@ -808,10 +832,11 @@ private struct BuildRow: View {
             }
             .padding(.bottom, 4)
             ForEach(Array(shownSteps.enumerated()), id: \.offset) { _, step in
-                StepPill(text: step, done: true).transition(.resolve)
+                codeOr(StepPill(text: step, done: true), writes: step.lowercased().contains("wrote") || step.lowercased().contains("writ"))
+                    .transition(.resolve)
             }
             if build.status == .running || build.status == .queued {
-                StepPill(text: liveStep, done: false).transition(.resolve)
+                codeOr(StepPill(text: liveStep, done: false), writes: build.code != nil).transition(.resolve)
             }
             if build.status == .done {
                 StepPill(text: "On your phone, with its own tile on Home", done: true).transition(.resolve)
@@ -821,20 +846,38 @@ private struct BuildRow: View {
             }
             HStack(spacing: 6) {
                 switch build.status {
-                case .done: Button("Share to the store", action: share).buttonStyle(Pill())
+                case .done:
+                    Button(action: showPhone) { Label("Open it on the phone", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark, height: 34))
+                    Button("Share to the store", action: share).buttonStyle(Pill(kind: .raised, height: 34))
                 case .failed, .stopped:
                     if let label = build.retryLabel { Button(label.prefix(1).uppercased() + label.dropFirst(), action: retry).buttonStyle(Pill(kind: .dark)) }
                 case .running, .queued:
-                    Button(action: showPhone) { Label("Watch it on the phone", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark))
-                    if build.canStop { Button("Stop", action: stop).buttonStyle(Pill()) }
+                    Button(action: showPhone) { Label("Watch it on the phone", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark, height: 34))
+                    if build.canStop { Button("Stop", action: stop).buttonStyle(Pill(kind: .raised, height: 34)) }
                 }
-                if build.status == .done {
-                    Button(action: showPhone) { Label("Open it on the phone", systemImage: "iphone") }.buttonStyle(Pill())
-                }
+
             }
             .padding(.top, 2)
         }
         .animation(Violet.spring, value: build)
+    }
+
+    /// a step that wrote code opens it: click it to read the source, live while it is being written
+    @ViewBuilder private func codeOr(_ pill: StepPill, writes: Bool) -> some View {
+        if writes, let code = build.code {
+            Button { showCode.toggle() } label: {
+                HStack(spacing: 0) {
+                    pill
+                    Image(systemName: "chevron.left.forwardslash.chevron.right").font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Violet.inkSoft).padding(.leading, -34).allowsHitTesting(false)
+                }
+            }
+            .buttonStyle(PressScale())
+            .help("See the code")
+            .popover(isPresented: $showCode, arrowEdge: .trailing) { CodeView(code: code) }
+        } else {
+            pill
+        }
     }
 
     private var label: String {
@@ -996,51 +1039,156 @@ private struct MissionBanner: View {
 
 
 /// The chat's chapters on its right edge, as ChatGPT marks a long conversation: a short line for each thing you
-/// asked. Under the pointer the lines open into a list of those questions; click one to go there.
+/// asked. The lines swell under the pointer like a magnifier; the one you are on is ink, and one card beside it says
+/// what you asked and how the answer began. The card glides from line to line. Click to go there.
 private struct ChapterRail: View {
-    let chapters: [(id: String, text: String)]
+    struct Chapter: Identifiable { let id: String; let ask: String; let reply: String }
+    let chapters: [Chapter]
     let jump: (String) -> Void
-    @State private var open = false
-    @State private var over: String?
+    @State private var pointer: CGFloat?
+    private let step: CGFloat = 11
+    private let top: CGFloat = 10
+
+    private var over: Int? {
+        guard let pointer, !chapters.isEmpty else { return nil }
+        return min(max(Int(((pointer - top) / step).rounded(.down)), 0), chapters.count - 1)
+    }
 
     var body: some View {
         if chapters.count >= 2 {
-            HStack(alignment: .center, spacing: 10) {
-                if open {
-                    VStack(alignment: .leading, spacing: 2) {
-                        ForEach(chapters, id: \.id) { c in
-                            Button { jump(c.id) } label: {
-                                Text(c.text.replacingOccurrences(of: "\n", with: " "))
-                                    .font(Violet.text(12.5)).lineLimit(1)
-                                    .foregroundStyle(over == c.id ? Violet.ink : Violet.inkSoft)
-                                    .frame(width: 220, alignment: .leading)
-                                    .padding(.horizontal, 10).frame(height: 28)
-                                    .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(over == c.id ? Violet.fill : .clear))
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .onHover { if $0 { over = c.id } }
-                        }
-                    }
-                    .padding(6)
-                    .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Violet.raised))
-                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Violet.line, lineWidth: 1))
-                    .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .trailing)))
-                }
-                VStack(alignment: .trailing, spacing: 7) {
-                    ForEach(chapters, id: \.id) { c in
-                        Capsule().fill(over == c.id ? Violet.ink : Violet.inkFaint)
-                            .frame(width: over == c.id ? 18 : 12, height: 2)
+            ZStack(alignment: .topTrailing) {
+                VStack(alignment: .trailing, spacing: step - 2) {
+                    ForEach(Array(chapters.enumerated()), id: \.element.id) { i, _ in
+                        Capsule()
+                            .fill(i == over ? Violet.ink : Violet.inkFaint.opacity(pointer == nil ? 0.7 : 1))
+                            .frame(width: width(i), height: 2)
                     }
                 }
-                .padding(.vertical, 8).padding(.horizontal, 4)
+                .padding(.vertical, top).padding(.leading, 18).padding(.trailing, 4)
                 .contentShape(Rectangle())
+                .onContinuousHover { phase in
+                    switch phase {
+                    case .active(let p): pointer = p.y
+                    case .ended: pointer = nil
+                    }
+                }
+                .onTapGesture { if let over { jump(chapters[over].id) } }
+                .animation(.easeOut(duration: 0.12), value: pointer)
+                if let over {
+                    card(chapters[over])
+                        .offset(x: -46, y: max(0, top + CGFloat(over) * step - 18))
+                        .allowsHitTesting(false)
+                        .transition(.opacity.combined(with: .scale(scale: 0.97, anchor: .trailing)))
+                }
             }
-            .onHover { inside in
-                withAnimation(.easeOut(duration: 0.16)) { open = inside }
-                if !inside { over = nil }
-            }
-            .animation(.easeOut(duration: 0.12), value: over)
+            .animation(.spring(response: 0.3, dampingFraction: 0.88), value: over)
         }
+    }
+
+    /// longer near the pointer, as a dock magnifies
+    private func width(_ i: Int) -> CGFloat {
+        guard let pointer else { return 12 }
+        let y = top + CGFloat(i) * step + 1
+        let near = max(0, 1 - abs(y - pointer) / 34)
+        return 12 + 14 * near * near
+    }
+
+    private func card(_ c: Chapter) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(c.ask.replacingOccurrences(of: "\n", with: " "))
+                .font(Violet.text(13.5).weight(.medium)).foregroundStyle(Violet.ink).lineLimit(2)
+            if !c.reply.isEmpty {
+                Text(c.reply.replacingOccurrences(of: "\n", with: " "))
+                    .font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft).lineLimit(3).lineSpacing(1)
+            }
+        }
+        .id(c.id)
+        .transition(.opacity)
+        .padding(.horizontal, 14).padding(.vertical, 11)
+        .frame(width: 290, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Violet.raised))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Violet.line, lineWidth: 1))
+    }
+}
+
+
+/// An app the agent proposes: its name and what it is, and the one next step. With a phone (or the emulator)
+/// paired it builds there; without one it offers the emulator, which pairs from its own Agent app, or your phone.
+/// Under it, a few ways to shape it before building.
+private struct ProposalCard: View {
+    let title: String
+    let brief: String
+    let build: ((String, String) -> Void)?
+    let pair: () -> Void
+    let ask: (String) -> Void
+    @Environment(\.showPhone) private var showPhone
+    @State private var started = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("An app for your phone").font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
+                Text(title).font(Violet.text(18)).foregroundStyle(Violet.ink)
+                Text(brief).font(Violet.text(14)).foregroundStyle(Violet.inkSoft).lineSpacing(2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if started {
+                HStack(spacing: 8) {
+                    AgentRing(mode: .think).frame(width: 18, height: 18)
+                    Text("Building it: watch it on the phone").font(Violet.text(13.5)).foregroundStyle(Violet.ink)
+                }
+                .transition(.opacity)
+            } else if let build {
+                HStack(spacing: 8) {
+                    Button { withAnimation(Violet.spring) { started = true }; build(title, brief); showPhone() } label: {
+                        Label("Build it", systemImage: "hammer")
+                    }
+                    .buttonStyle(Pill(kind: .dark, height: 34))
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Button(action: showPhone) { Label("Try it on the emulator", systemImage: "iphone") }
+                            .buttonStyle(Pill(kind: .dark, height: 34))
+                        Button("Pair your phone", action: pair).buttonStyle(Pill(kind: .raised, height: 34))
+                    }
+                    Text("Building needs a phone. The emulator is one on this Mac: start it, tap Connect to this Mac in its Agent app, and Build it appears here.")
+                        .font(Violet.text(12.5)).foregroundStyle(Violet.inkFaint).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            HStack(spacing: 6) {
+                ForEach(["Make it simpler", "Add sound", "Change how it looks"], id: \.self) { idea in
+                    Button(idea) { ask(idea + " (" + title + ")") }.buttonStyle(Pill(height: 30))
+                }
+            }
+        }
+        .padding(18)
+        .frame(maxWidth: 520, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Violet.raised))
+        .overlay(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).strokeBorder(Violet.line, lineWidth: 1))
+    }
+}
+
+
+/// The source a build is writing, as it is written: monospaced, the newest lines in view.
+private struct CodeView: View {
+    let code: String
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                Text(code)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(Violet.ink)
+                    .lineSpacing(2)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(16)
+                Color.clear.frame(height: 1).id("end")
+            }
+            .onAppear { proxy.scrollTo("end", anchor: .bottom) }
+            .onChange(of: code) { _, _ in withAnimation(.easeOut(duration: 0.2)) { proxy.scrollTo("end", anchor: .bottom) } }
+        }
+        .frame(width: 520, height: 420)
+        .background(Violet.raised)
     }
 }

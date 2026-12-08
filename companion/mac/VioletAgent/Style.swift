@@ -133,6 +133,8 @@ struct Pill: ButtonStyle {
                 .frame(height: height)
                 .foregroundStyle(kind == .dark ? Violet.onKey : Violet.ink)
                 .background(Violet.pill.fill(fill))
+                // a raised key keeps a hairline, so it reads against the ground as well as on a card
+                .overlay { if kind == .raised { Violet.pill.stroke(Violet.line, lineWidth: 1).padding(0.5) } }
                 .contentShape(Violet.pill)
                 .scaleEffect(configuration.isPressed ? 0.98 : 1)
                 .opacity(enabled ? 1 : 0.4)
@@ -171,8 +173,9 @@ struct RoundKey: ButtonStyle {
 extension View {
     /// Apple's material where the system has it (Liquid Glass, macOS 26), a frosted raised surface where it does not.
     @ViewBuilder func glass(radius: CGFloat) -> some View {
-        if Look.current == .violet {
-            // the Violet look: a solid surface and one hairline, no glass
+        if Look.current == .violet || Theme.current != .aluminium {
+            // the Violet look, and every coloured ground: a solid surface and one hairline, no glass (glass over a
+            // tinted ground reads as a second, muddier colour)
             self.overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).strokeBorder(Violet.line, lineWidth: 1))
         } else if #available(macOS 26.0, *) {
             self.glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: radius, style: .continuous))

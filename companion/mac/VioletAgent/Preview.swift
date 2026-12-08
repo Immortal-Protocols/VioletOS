@@ -138,6 +138,8 @@ struct PreviewRoot: View {
         a.queue = { text in
             if state.live != nil || state.streaming != nil { state.queued.append(QueuedMessage(text: text)) } else { send(text) }
         }
+        // the preview's builds are made up, step by step
+        a.build = { title, _ in Task { @MainActor in await runBuild(title: title) } }
         a.stopBuild = { id in
             update(id) { $0.status = .stopped; $0.canStop = false; $0.detail = "Stopped. Try again when you like."; $0.retryLabel = "try again" }
         }
@@ -174,13 +176,16 @@ struct PreviewRoot: View {
                     state.live = nil
                     state.streaming = partial
                 } else {
-                    let reply = final ?? ""
+                    let (reply, proposal) = MacChat.split(final ?? "")
                     let id = UUID().uuidString
                     state.live = nil
                     state.settledID = id
                     state.streaming = nil
                     if !reply.isEmpty {
                         state.items.append(ConversationItem(id: id, at: Date(), kind: .message(user: false, text: reply, linkURL: nil, linkLabel: nil)))
+                    }
+                    if let proposal {
+                        state.items.append(ConversationItem(id: id + "-build", at: Date(), kind: .proposal(title: proposal.title, brief: proposal.brief)))
                     }
                     done.resume(returning: reply)
                 }
@@ -219,9 +224,8 @@ struct PreviewRoot: View {
         let real = Snapshot.directory == nil && MacChat.available
         if real {
             // ChatGPT answers the mission itself; the build that follows is made up (no phone builds in the preview)
-            _ = await chatGPT(m.brief + " Answer in two or three sentences: what you will make, then that you start now.")
-            guard m.kind == .apps else { return }
-            await runBuild(m)
+            // (the build itself starts from the shell's Build: a made-up one here)
+            _ = await chatGPT(m.brief + " Answer in two or three sentences: what you will make, then that you start now. No BUILD line: it is already building.")
             return
         }
         try? await Task.sleep(for: .seconds(1.2))
@@ -236,7 +240,6 @@ struct PreviewRoot: View {
         if m.name == "Whatever you want on it" { title = "Your app" }
         title = title.prefix(1).uppercased() + title.dropFirst()
         await say("Taking it on. Nothing in the store does this yet, so I’m making \(title): \(m.text.prefix(1).lowercased() + m.text.dropFirst()) Watch it come up on your phone.")
-        await runBuild(m)
     }
 
     private static func appTitle(_ m: Mission) -> String {
@@ -247,9 +250,48 @@ struct PreviewRoot: View {
         return title.prefix(1).uppercased() + title.dropFirst()
     }
 
+    /// What a builder writes for a small Violet app (made up, for the preview).
+    static func sampleSource(_ title: String) -> String {
+        """
+        //! \(title): one screen for the Violet phone.
+        use violet::{App, Canvas, Color, Touch, Ui};
+
+        struct \(title.filter { $0.isLetter }) {
+            count: u32,
+            pressed: bool,
+        }
+
+        impl App for \(title.filter { $0.isLetter }) {
+            fn name(&self) -> &str { "\(title)" }
+
+            fn touch(&mut self, t: Touch) {
+                match t {
+                    Touch::Down(_) => self.pressed = true,
+                    Touch::Up(_) => {
+                        self.pressed = false;
+                        self.count += 1;
+                    }
+                    Touch::Hold(_) => self.count = self.count.saturating_sub(1),
+                }
+            }
+
+            fn draw(&self, c: &mut Canvas, ui: &Ui) {
+                c.fill(Color::GROUND);
+                c.title(ui, "\(title)");
+                let size = if self.pressed { 220.0 } else { 200.0 };
+                c.number(ui, self.count, size, c.center());
+                c.caption(ui, "Tap to add, hold to take away", c.bottom(120.0));
+            }
+        }
+
+        fn main() {
+            violet::run(\(title.filter { $0.isLetter }) { count: 0, pressed: false });
+        }
+        """
+    }
+
     /// A made-up build of the mission's app, step by step, until it is on the phone.
-    @MainActor private func runBuild(_ m: Mission) async {
-        let title = Self.appTitle(m)
+    @MainActor private func runBuild(title: String) async {
         let id = UUID().uuidString
         let started = Date()
         state.items.append(ConversationItem(id: id, at: Date(), kind: .build(BuildCardState(
@@ -264,7 +306,17 @@ struct PreviewRoot: View {
                 b.detail = stage.0
                 if let done = stage.1 { b.steps.append(done) }
             }
-            try? await Task.sleep(for: .seconds(1.8))
+            if i == 1 {
+                // the source arrives line by line, as a builder writes it
+                let lines = Self.sampleSource(title).split(separator: "\n", omittingEmptySubsequences: false)
+                for n in 1...lines.count {
+                    guard build(id)?.status == .running else { return }
+                    update(id) { $0.code = "// src/main.rs\n" + lines.prefix(n).joined(separator: "\n") }
+                    try? await Task.sleep(for: .milliseconds(90))
+                }
+            } else {
+                try? await Task.sleep(for: .seconds(1.8))
+            }
         }
         guard build(id)?.status == .running else { return }
         update(id) { b in
@@ -272,7 +324,8 @@ struct PreviewRoot: View {
             b.steps.append("On your phone in 2s"); b.seconds = Date().timeIntervalSince(started)
         }
         try? await Task.sleep(for: .seconds(0.8))
-        await say("\(title) is on your phone, with its own tile on Home. Try it; when you like it, share it to the store and the \(m.points) points are yours.")
+        let points = Mission.all.first { $0.appTitle == title }.map { " and the \($0.points) points are yours" } ?? ""
+        await say("\(title) is on your phone, with its own tile on Home. Try it; when you like it, share it to the store\(points).")
     }
 
     static var ready: ConversationState {

@@ -205,7 +205,7 @@ struct PairingGuide: View {
     private var relayDown: Bool { !preview && !host.relayUp && now.timeIntervalSince(shownAt) > 12 }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 36) {
+        VStack(alignment: .leading, spacing: 22) {
             ZStack {
                 RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Color.white)
                 if let code, let png = qrPNG(code), let image = NSImage(data: png) {
@@ -216,10 +216,10 @@ struct PairingGuide: View {
                     ProgressView().controlSize(.small)
                 }
             }
-            .frame(width: 216, height: 216)
+            .frame(width: 184, height: 184)
             .overlay(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).strokeBorder(Violet.line, lineWidth: 1))
             VStack(alignment: .leading, spacing: 18) {
-                step("On the phone", "Open Agent, the first app on Home. It shows Open Violet Agent on your Mac.")
+                step("On the phone", "On Home, tap Ask the agent. It says Open Violet Agent on your Mac.")
                 step("Scan", "Tap Scan the Mac’s code and hold the phone up to this code, a hand’s width away.")
                 step("Done", "The phone says it is connected, and this page shows it. Your chats, builds and apps now go to the phone.")
                 Text(relayDown ? "This Mac can’t reach the relay. Check the internet connection, then try again."

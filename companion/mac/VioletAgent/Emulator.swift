@@ -56,6 +56,19 @@ final class Emulator: ObservableObject {
         guard !on else { return }
         guard let root else { state = .missing; return }
         let fm = FileManager.default
+        // the emulator finds this app through build/local-companion in its own checkout (tools/net_relay.py): when
+        // it runs from another checkout, that folder points at this app's
+        let mine = AppDelegate.shared.repo.appendingPathComponent("build/local-companion")
+        let theirs = root.appendingPathComponent("build/local-companion")
+        if root.standardizedFileURL != AppDelegate.shared.repo.standardizedFileURL,
+           (try? fm.destinationOfSymbolicLink(atPath: theirs.path)) != mine.path {
+            try? fm.createDirectory(at: mine, withIntermediateDirectories: true)
+            if (try? theirs.checkResourceIsReachable()) == true, (try? fm.destinationOfSymbolicLink(atPath: theirs.path)) == nil {
+                try? fm.moveItem(at: theirs, to: theirs.appendingPathExtension("own"))
+            }
+            try? fm.removeItem(at: theirs)
+            try? fm.createSymbolicLink(at: theirs, withDestinationURL: mine)
+        }
         let dir = fm.temporaryDirectory.appendingPathComponent("violet-emulator-\(UUID().uuidString.prefix(8))")
         do {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -275,9 +288,14 @@ struct PhonePanel: View {
     private var screen: some View { EmulatorScreen(emulator: emulator).frame(maxHeight: 640) }
 }
 
-/// The phone's screen, live: the emulator's frame in a phone's body, taps passed through; before it runs, what to do.
+/// The phone's screen, live: the emulator's frame in a phone's body, taps passed through; before it runs, what to do
+/// (or, with `still`, Violet's Home as the emulator showed it, for a page that shows the phone before it is paired).
 struct EmulatorScreen: View {
     @ObservedObject var emulator: Emulator
+    var still = false
+
+    /// Violet's Home, as the app read it from the emulator (PhoneHome.png)
+    static let home: NSImage? = Bundle.main.image(forResource: "PhoneHome")
 
     var body: some View {
         GeometryReader { g in
@@ -293,8 +311,13 @@ struct EmulatorScreen: View {
                             .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .local)
                                 .onChanged { v in emulator.touch(x: v.location.x / (w - 12), y: v.location.y / (h - 12), down: true) }
                                 .onEnded { _ in emulator.touch(x: 0, y: 0, down: false) })
+                    } else if still, let home = Self.home {
+                        Image(nsImage: home).resizable().interpolation(.high)
                     } else {
-                        idle.padding(18)
+                        ZStack {
+                            if let home = Self.home { Image(nsImage: home).resizable().interpolation(.high).opacity(0.16) }
+                            idle.padding(18)
+                        }
                     }
                 }
                 .frame(width: w - 12, height: h - 12)

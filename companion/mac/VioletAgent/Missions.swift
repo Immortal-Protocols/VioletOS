@@ -16,6 +16,15 @@ struct Mission: Identifiable, Hashable {
 
     static func named(_ id: String) -> Mission? { all.first { $0.id == id } }
 
+    /// the app's own name: A camera app → Camera
+    var appTitle: String {
+        if name == "Whatever you want on it" { return "Your app" }
+        var t = name
+        for p in ["A ", "An "] where t.hasPrefix(p) { t = String(t.dropFirst(p.count)) }
+        if t.hasSuffix(" app") { t = String(t.dropLast(4)) }
+        return t.prefix(1).uppercased() + t.dropFirst()
+    }
+
     static let repository = URL(string: "https://github.com/Immortal-Protocols/VioletOS")!
 
     /// what the agent is told when you take the mission on
@@ -24,6 +33,38 @@ struct Mission: Identifiable, Hashable {
             ? "Mission: \(name). \(text) Build it for my phone, then tell me how to share it to the store."
             : "Mission: \(name). \(text) This is work in Violet OS itself: give me a plan, and the prompt to hand to Claude or Codex in the repository."
     }
+
+    /// what is missing today
+    var problem: String { Self.notes[name]?.0 ?? text }
+    /// what taking it on builds
+    var solution: String { Self.notes[name]?.1 ?? more }
+
+    private static let notes: [String: (String, String)] = [
+        "A camera app": ("Violet can’t take a picture yet. The phone has a camera, and nothing on it lets you use it.",
+                         "One screen: a live view, a round shutter key, and the last picture in the corner to open your pictures. Pictures are kept on the phone."),
+        "A messages app": ("There is no way to write to someone from Violet. Everyone still needs a second phone for that.",
+                           "A list of the people you write to, newest first, and a conversation view with a composer. Start with Bitchat’s network, which Violet already speaks."),
+        "Whatever you want on it": ("The best apps for Violet haven’t been thought of yet.",
+                                    "Your own idea, as small as it can be and still be useful. Your agent helps you shape it, builds it, and you share it to the store."),
+        "Offline maps": ("Maps needs a connection; without one, there is nothing to look at.",
+                         "Download a region’s map onto the phone and show it without a network: pan, zoom, and where you are."),
+        "A podcast app": ("There is no way to follow a show on Violet.",
+                          "Add a show by its feed, see its episodes, download them and listen, with your place kept."),
+        "Phone Internet on the Moto G Play": ("The Moto G Play goes online only through another phone. Its own modem isn’t used.",
+                                              "A modem service that brings up the cellular radio, registers on the network and gives Violet a data connection of its own."),
+        "All eight cores": ("The handset’s processor has eight cores, and Violet doesn’t use all of them yet.",
+                            "Bring up the other cores in seL4 and the system above it, and schedule work across all eight, with the proofs kept."),
+        "Bluetooth on the Moto G Play": ("Headphones, keyboards and watches can’t connect: Bluetooth isn’t brought up.",
+                                         "A Bluetooth service for the handset’s chip: pairing, audio out, and keyboards to start."),
+        "Violet on more phones": ("Violet runs on the Moto G Pure and the Moto G Play. Most phones in drawers are something else.",
+                                  "Bring Violet up on one more handset: its boot, screen, touch and storage, documented so the next one is easier."),
+        "Verified boot on the handset": ("The phone starts whatever is on it; nothing checks that the software is ours.",
+                                         "Check a signature on everything the phone starts, from the first instruction on, and refuse what isn’t signed."),
+        "Encrypted storage": ("What is kept on the phone can be read by anyone who takes its storage out.",
+                              "Encrypt everything at rest with a key that only your unlock opens, and prove the key never leaves the phone."),
+        "Rules for what an app may do": ("Apps declare what they need, but the rules aren’t checked everywhere.",
+                                         "Clear rules for each capability, checked by the system on every call, with tests that show an app can’t step outside them."),
+    ]
 
     /// what taking it on means, in a few plain sentences
     var more: String {
@@ -220,14 +261,13 @@ struct MissionsPage: View {
                     VStack(spacing: 0) {
                         if i > 0 { Rectangle().fill(Violet.line).frame(height: 1).padding(.leading, 58) }
                         MissionRow(mission: m, open: open == m.id, copied: copied == m.id,
-                                   toggle: { withAnimation(.spring(response: 0.36, dampingFraction: 0.9)) { open = open == m.id ? nil : m.id } },
+                                   toggle: { withAnimation(.spring(response: 0.34, dampingFraction: 1)) { open = open == m.id ? nil : m.id } },
                                    copy: { copy(m) }, takeOn: { takeOn(m) })
                     }
                     .transition(.opacity)
                 }
             }
             .background(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Violet.raised))
-            .clipShape(RoundedRectangle(cornerRadius: Violet.card, style: .continuous))
             .animation(.easeOut(duration: 0.16), value: kind)
         }
     }
@@ -266,8 +306,9 @@ struct PressScale: ButtonStyle {
     }
 }
 
-/// One mission: its name, kind and points, and Build. Click it to open what taking it on means, its prompt and the
-/// repository; the row itself stays still while it opens.
+/// One mission: its name, kind and points, and Build. Click it to open the problem, what to build and the prompt.
+/// The details are always laid out and only their clipped height and opacity animate, so the row never re-flows and
+/// nothing jumps while it opens.
 private struct MissionRow: View {
     let mission: Mission
     let open: Bool
@@ -277,6 +318,7 @@ private struct MissionRow: View {
     let takeOn: () -> Void
     @State private var hover = false
     @State private var starting = false
+    @State private var detailHeight: CGFloat = 0
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -310,30 +352,62 @@ private struct MissionRow: View {
             .padding(.vertical, 12)
             .contentShape(Rectangle())
             .onTapGesture(perform: toggle)
-            if open {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text(mission.text + " " + mission.more).font(Violet.text(13.5)).foregroundStyle(Violet.ink).lineSpacing(3)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Text(mission.prompt).font(.system(size: 12, design: .monospaced)).foregroundStyle(Violet.inkSoft)
-                        .lineSpacing(2).fixedSize(horizontal: false, vertical: true)
-                        .padding(12)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(RoundedRectangle(cornerRadius: Look.current == .violet ? 6 : 12, style: .continuous).fill(Violet.fill))
-                    HStack(spacing: 6) {
-                        Button(copied ? "Copied" : "Copy prompt", action: copy).buttonStyle(Pill(height: 32))
-                        Link(destination: Mission.repository) { Text("The repository") }.buttonStyle(Pill(height: 32))
-                        Spacer()
-                    }
-                }
-                .padding(.leading, 58)
-                .padding(.trailing, 14)
-                .padding(.bottom, 16)
-                .transition(.opacity)
-            }
+            details
+                .fixedSize(horizontal: false, vertical: true)
+                .background(GeometryReader { g in
+                    Color.clear
+                        .onAppear { detailHeight = g.size.height }
+                        .onChange(of: g.size.height) { _, h in detailHeight = h }
+                })
+                .frame(height: open ? detailHeight : 0, alignment: .top)
+                .clipped()
+                .opacity(open ? 1 : 0)
+                .allowsHitTesting(open)
         }
-        .background(hover && !open ? Violet.fill.opacity(0.5) : Color.clear)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(hover && !open ? Violet.fill.opacity(0.6) : .clear).padding(4))
         .animation(Violet.hover, value: hover)
         .onHover { hover = $0 }
+    }
+
+    private var details: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            block("The problem", mission.problem)
+            block("What to build", mission.solution)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("The prompt").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
+                    Spacer()
+                    Button(action: copy) {
+                        Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
+                    }
+                    .buttonStyle(Pill(kind: .raised, height: 26))
+                }
+                Text(mission.prompt).font(.system(size: 12, design: .monospaced)).foregroundStyle(Violet.ink)
+                    .lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(RoundedRectangle(cornerRadius: Look.current == .violet ? 6 : 14, style: .continuous).fill(Violet.fill))
+            HStack(spacing: 6) {
+                Button(action: start) { Label(mission.kind == .apps ? "Build it now" : "Plan it with your agent", systemImage: "hammer") }
+                    .buttonStyle(Pill(kind: .dark, height: 32))
+                Link(destination: Mission.repository) { Text("The repository") }.buttonStyle(Pill(kind: .raised, height: 32))
+                Spacer()
+            }
+        }
+        .padding(.leading, 58)
+        .padding(.trailing, 14)
+        .padding(.bottom, 18)
+        .padding(.top, 2)
+    }
+
+    private func block(_ title: String, _ text: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
+            Text(text).font(Violet.text(14)).foregroundStyle(Violet.ink).lineSpacing(3)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     /// a moment of the ring at work on the key, then the mission's chat opens

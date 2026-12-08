@@ -107,16 +107,17 @@ struct AppsPage: View {
                 }
                 Text("On your phone").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
                     .padding(.top, 30).padding(.bottom, 12)
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 14, alignment: .top)], alignment: .leading, spacing: 18) {
+                LazyVGrid(columns: Array(repeating: GridItem(.fixed(76), spacing: 20, alignment: .top), count: 6), alignment: .leading, spacing: 22) {
                     ForEach(BuiltInApp.all) { app in
                         Button(action: showPhone) {
                             VStack(spacing: 7) {
-                                Image(systemName: app.symbol).font(.system(size: 20, weight: .light)).foregroundStyle(Violet.ink)
-                                    .frame(width: 56, height: 56)
-                                    .background(RoundedRectangle(cornerRadius: 15, style: .continuous).fill(Violet.raised))
+                                Image(systemName: app.symbol).font(.system(size: 21, weight: .light)).foregroundStyle(Violet.ink)
+                                    .frame(width: 60, height: 60)
+                                    .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(Violet.raised))
+                                    .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(Violet.line, lineWidth: 1))
                                 Text(app.name).font(Violet.text(12)).foregroundStyle(Violet.inkSoft).lineLimit(1)
                             }
-                            .frame(width: 84)
+                            .frame(width: 76)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(PressScale())

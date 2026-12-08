@@ -85,7 +85,11 @@ struct AgentShell<PhonePage: View>: View {
         .environment(\.showPhone, showPhone)
         // when your agent starts building, the phone opens on the right to watch it arrive
         .onChange(of: runningBuild?.id) { _, id in if id != nil { showPhone() } }
-        .onAppear { place = start; tab = startTab }
+        .onAppear {
+            place = start
+            tab = startTab
+            if CommandLine.arguments.contains("--emulator") { phonePanel = true }
+        }
         .onChange(of: builders.map(\.id)) { _, ids in
             if case .builder(let id) = place, !ids.contains(id) { place = .current }
         }
@@ -117,13 +121,19 @@ struct AgentShell<PhonePage: View>: View {
                 .transition(.opacity)
                 topBar
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // the conversation gives way when the phone opens beside it: the panel takes the window's right edge and
+            // the conversation the room left, so nothing is ever pushed off the window
+            .padding(.trailing, phonePanel ? 340 : 0)
+            .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
+            .overlay(alignment: .trailing) {
+                if phonePanel {
+                    PhonePanel(emulator: emulator, building: runningBuild, close: { withAnimation(Violet.glide) { phonePanel = false } })
+                        .transition(.move(edge: .trailing))
+                }
+            }
             .animation(.easeOut(duration: 0.18), value: place)
             .animation(.easeOut(duration: 0.18), value: tab)
-            if phonePanel {
-                PhonePanel(emulator: emulator, building: runningBuild, close: { withAnimation(Violet.glide) { phonePanel = false } })
-                    .transition(.move(edge: .trailing))
-            }
     }
 
     // MARK: the bar on top
@@ -210,12 +220,25 @@ struct AgentShell<PhonePage: View>: View {
                     Text("Pair your Violet phone").font(Violet.display(34)).tracking(-0.34).foregroundStyle(Violet.ink)
                     Text("Your agent lives on the phone. Pair it once and it is here, in every chat.")
                         .font(Violet.text(14.5)).foregroundStyle(Violet.inkSoft).padding(.top, 8).padding(.bottom, 26)
-                    PairingGuide(host: AppDelegate.shared, preview: PreviewScreen.requested != nil)
-                    Rectangle().fill(Violet.line).frame(height: 1).padding(.vertical, 34)
-                    Text("Or try it first on the emulator").font(Violet.text(14.5).weight(.medium)).foregroundStyle(Violet.ink)
-                    Text("The same Violet, on this Mac. On its Agent app, tap Connect to this Mac and it pairs by itself.")
-                        .font(Violet.text(13.5)).foregroundStyle(Violet.inkSoft).padding(.top, 4).padding(.bottom, 16)
-                    EmulatorScreen(emulator: emulator).frame(width: 260, height: 560)
+                    HStack(alignment: .top, spacing: 44) {
+                        // the phone, as it looks: Violet's Home, or the emulator live once it runs
+                        EmulatorScreen(emulator: emulator, still: !emulator.on).frame(width: 236, height: 512)
+                        PairingGuide(host: AppDelegate.shared, preview: PreviewScreen.requested != nil)
+                    }
+                    Rectangle().fill(Violet.line).frame(height: 1).padding(.vertical, 30)
+                    HStack(alignment: .center, spacing: 16) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Or try it first on the emulator").font(Violet.text(14.5).weight(.medium)).foregroundStyle(Violet.ink)
+                            Text("The same Violet, on this Mac. On its Home, tap Ask the agent, then Connect to this Mac: it pairs by itself.")
+                                .font(Violet.text(13.5)).foregroundStyle(Violet.inkSoft).fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer()
+                        if emulator.on {
+                            Button("Turn it off") { emulator.stop() }.buttonStyle(Pill(kind: .raised, height: 34))
+                        } else {
+                            Button("Start the emulator") { emulator.start() }.buttonStyle(Pill(kind: .dark, height: 34))
+                        }
+                    }
                 }
                 .padding(.top, 84)
                 .padding(.bottom, 40)
@@ -319,6 +342,11 @@ struct AgentShell<PhonePage: View>: View {
             tab = .agent
         }
         actions.send(m.brief)
+        // an app mission is built at once where a phone can build it (your phone, or the emulator paired)
+        if m.kind == .apps, let build = actions.build {
+            build(m.appTitle, m.text + " " + m.more)
+            showPhone()
+        }
     }
 
     private func newChat() {

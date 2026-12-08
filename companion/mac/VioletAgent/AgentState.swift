@@ -61,6 +61,8 @@ struct ConversationItem: Identifiable {
         case run(seconds: Double, steps: [String], stopped: Bool)
         case build(BuildCardState)
         case approval(ApprovalState)
+        /// an app the agent proposes to build: its name and what it is
+        case proposal(title: String, brief: String)
     }
     let id: String
     let at: Date
@@ -80,6 +82,8 @@ struct BuildCardState: Equatable {
     var started: Date?
     var canStop = false
     var retryLabel: String?
+    /// the source as it is being written, when the Mac can read it
+    var code: String?
 }
 
 struct ApprovalState: Equatable {
@@ -102,6 +106,10 @@ struct ConversationActions {
     var addModel: () -> Void = {}
     /// a new chat was opened
     var newChat: () -> Void = {}
+    /// build an app on the paired phone (nil: no phone that can build yet)
+    var build: ((_ title: String, _ brief: String) -> Void)?
+    /// pair a phone (or the emulator)
+    var pair: () -> Void = {}
     /// the one thing that would let it answer (sign in to ChatGPT), shown under the composer
     var fix: (label: String, run: () -> Void)?
 }
@@ -197,6 +205,8 @@ struct LiveConversation: View {
     @ObservedObject var model: AgentModel
     @ObservedObject var ledger: ConversationLedger
     @ObservedObject var chats: ChatStore
+    /// ChatGPT on this Mac, which talks when the phone's own agent is not running here
+    @ObservedObject private var mac = MacChat.shared
     let discreet: Bool
     @Binding var draft: String
     let pair: () -> Void
@@ -252,6 +262,14 @@ struct LiveConversation: View {
         s.settledID = ledger.settledID
         s.models = models
         s.screen = model.activeMirrorFrame
+        if useMac {
+            s.canCompose = true
+            s.streaming = mac.streaming
+            s.live = mac.thinking.map { LiveRun(detail: "Thinking", started: $0, steps: []) }
+            s.queued = mac.queued
+            s.settledID = mac.settledID
+            s.notice = mac.notice
+        }
         s.chatGPT = model.codexSignIn == .signedIn ? true : (model.codexSignIn == .required ? false : nil)
         if model.textTurnStatus == .interrupted { s.notice = "The chat disconnected before the reply arrived." }
 
@@ -269,18 +287,35 @@ struct LiveConversation: View {
             items.append(ConversationItem(id: "task-\(id)", at: started, kind: .build(card)))
         }
         for job in model.missionBuilds {
-            items.append(ConversationItem(id: "mission-\(job.id)", at: job.created, kind: .build(Self.card(job))))
+            var card = Self.card(job)
+            card.steps = model.missionSteps[job.id] ?? []
+            if job.stage != .queued { card.code = SourcePeek.newest(in: model.workspace, since: job.created) }
+            items.append(ConversationItem(id: "mission-\(job.id)", at: job.created, kind: .build(card)))
         }
+        if useMac { items += mac.items }
         s.items = items.sorted { $0.at < $1.at }
         return s
     }
 
+    /// the phone's own agent is not running on this Mac (no voice server or local models): ChatGPT talks instead
+    private var useMac: Bool { !model.canCompose && MacChat.available }
+
     private var actions: ConversationActions {
         var a = ConversationActions()
-        a.send = { ledger.send($0) }
-        a.queue = { ledger.queue($0) }
-        a.sendNow = { ledger.sendNow($0) }
-        a.removeQueued = { ledger.remove($0) }
+        if useMac {
+            a.send = { mac.send($0) }
+            a.queue = { mac.queue($0) }
+            a.sendNow = { mac.sendNow($0) }
+            a.removeQueued = { mac.remove($0) }
+            a.newChat = { mac.newChat() }
+        } else {
+            a.send = { ledger.send($0) }
+            a.queue = { ledger.queue($0) }
+            a.sendNow = { ledger.sendNow($0) }
+            a.removeQueued = { ledger.remove($0) }
+        }
+        a.build = { title, brief in model.buildApp(title: title, brief: brief) }
+        a.pair = pair
         a.stopBuild = { _ in model.stopBuilder() }
         a.addModel = { addingModel = true }
         a.pickModel = { id in
@@ -395,5 +430,35 @@ struct AddModelSheet: View {
         .padding(24)
         .frame(width: 600)
         .background(Violet.ground)
+    }
+}
+
+
+/// The newest source file the builder wrote in the phone's app workspace since a build began, read at most once a
+/// second (the view asks for it on every redraw).
+enum SourcePeek {
+    private static var cache: (key: String, at: Date, text: String?)?
+
+    static func newest(in folder: URL, since: Date) -> String? {
+        let key = folder.path + "\(since.timeIntervalSince1970)"
+        if let c = cache, c.key == key, Date().timeIntervalSince(c.at) < 1 { return c.text }
+        let fm = FileManager.default
+        var best: (URL, Date)?
+        if let walk = fm.enumerator(at: folder, includingPropertiesForKeys: [.contentModificationDateKey, .isRegularFileKey],
+                                     options: [.skipsHiddenFiles]) {
+            for case let url as URL in walk {
+                if url.pathComponents.contains("target") || url.pathComponents.contains("node_modules") { walk.skipDescendants(); continue }
+                guard ["rs", "py", "toml", "js", "ts", "swift"].contains(url.pathExtension),
+                      let date = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+                      date >= since else { continue }
+                if best == nil || date > best!.1 { best = (url, date) }
+            }
+        }
+        var text: String?
+        if let (url, _) = best, let source = try? String(contentsOf: url, encoding: .utf8) {
+            text = "// \(url.lastPathComponent)\n" + source
+        }
+        cache = (key, Date(), text)
+        return text
     }
 }
