@@ -455,7 +455,7 @@ private struct MenusPreview: View {
                                       selected: effort, pick: { effort = $0 })
         VStack(spacing: 28) {
             HStack(alignment: .bottom, spacing: 40) {
-                panel { ModelMenu(models: providers, choices: options, pick: { _ in }, folded: $folded) }
+                panel { ModelMenu(models: providers, choices: options, inChat: true, pick: { _ in }, folded: $folded) }
                 panel { ThinkingMenu(thinking: thinking) }
             }
             // the composer's row, as it reads under them

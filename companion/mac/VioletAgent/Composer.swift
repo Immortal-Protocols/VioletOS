@@ -72,9 +72,9 @@ struct Composer: View {
                         return .handled
                     }
             }
-            .padding(.horizontal, textInset - 8)
+            .padding(.horizontal, textInset - 12)
             .padding(.top, 8)
-            .padding(.bottom, 2)
+            .padding(.bottom, 6)
             .frame(maxWidth: .infinity, alignment: .leading)
             ZStack {
                 if voice.on {
@@ -85,7 +85,8 @@ struct Composer: View {
             }
             .animation(Violet.spring, value: voice.on)
         }
-        .padding(8)
+        // 12 all round: the round keys sit concentric in the composer's corners (16 + 12 = 28)
+        .padding(12)
         // files dropped on the composer are added, as + does
         .dropDestination(for: URL.self) { urls, _ in
             let new = urls.filter { $0.isFileURL && !files.contains($0) }
@@ -112,7 +113,7 @@ struct Composer: View {
     // MARK: the row of keys
 
     private var keys: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 8) {
             Menu {
                 Button("Photos and files…", systemImage: "paperclip") { pickFiles() }
             } label: {
@@ -125,7 +126,7 @@ struct Composer: View {
             .disabled(!state.canCompose || voice.on)
             .help("Add photos and files")
             Spacer(minLength: 8)
-            ModelPill(models: state.models, choices: state.modelOptions, pick: pickModel, add: addModel)
+            ModelPill(models: state.models, choices: state.modelOptions, inChat: !state.items.isEmpty, pick: pickModel, add: addModel)
             if let thinking = state.thinking { ThinkingKey(thinking: thinking).transition(.opacity) }
             Button(action: toggleDictation) {
                 // dictating, the microphone becomes three bars that move with your voice
@@ -249,6 +250,8 @@ struct ModelPill: View {
     let models: [ModelChoice]
     /// the chosen provider's own models, when it has a choice of them (ChatGPT)
     var choices: ModelOptions? = nil
+    /// the chat has messages: changing provider starts a new chat, so the menu asks first
+    var inChat = false
     let pick: (String) -> Void
     var add: () -> Void = {}
     @State private var open = false
@@ -272,7 +275,7 @@ struct ModelPill: View {
         .disabled(models.isEmpty)
         .help("Who answers")
         .popover(isPresented: $open, arrowEdge: .top) {
-            ModelMenu(models: models, choices: choices, pick: pick, add: add, folded: $folded) { open = false }
+            ModelMenu(models: models, choices: choices, inChat: inChat, pick: pick, add: add, folded: $folded) { open = false }
         }
     }
 }
@@ -281,10 +284,13 @@ struct ModelPill: View {
 struct ModelMenu: View {
     let models: [ModelChoice]
     var choices: ModelOptions?
+    var inChat = false
     let pick: (String) -> Void
     var add: () -> Void = {}
     @Binding var folded: Bool
     var close: () -> Void = {}
+    /// the provider tapped while a chat is open: it waits for Switch, said under its row
+    @State private var confirming: String?
 
     var body: some View {
             VStack(alignment: .leading, spacing: 2) {
@@ -295,6 +301,11 @@ struct ModelMenu: View {
                     Button {
                         if m.selected, hasModels {
                             withAnimation(Violet.spring) { folded.toggle() }
+                        } else if m.selected {
+                            close()
+                        } else if inChat {
+                            // another provider keeps its own conversation: say so before leaving this one
+                            withAnimation(Violet.spring) { confirming = confirming == m.id ? nil : m.id }
                         } else {
                             pick(m.id)
                             close()
@@ -303,6 +314,25 @@ struct ModelMenu: View {
                         MenuLine(name: m.name, line: m.line, on: m.selected)
                     }
                     .buttonStyle(MenuRow())
+                    if confirming == m.id {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("Switching to \(m.name) starts a new chat. This one stays in Chats, to go back to.")
+                                .font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
+                                .fixedSize(horizontal: false, vertical: true)
+                            HStack(spacing: 8) {
+                                Button("Switch") {
+                                    confirming = nil
+                                    pick(m.id)
+                                    close()
+                                }
+                                .buttonStyle(Pill(height: 30))
+                                Button("Cancel") { withAnimation(Violet.spring) { confirming = nil } }
+                                    .buttonStyle(ComposerQuietKey())
+                            }
+                        }
+                        .padding(.horizontal, 12).padding(.bottom, 10)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                    }
                     // the chosen provider's models, one step in, opened under it
                     if hasModels, !folded, let choices {
                         VStack(alignment: .leading, spacing: 0) {
