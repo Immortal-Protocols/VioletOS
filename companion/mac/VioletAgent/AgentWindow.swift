@@ -192,11 +192,13 @@ struct PairSheet: View {
     }
 }
 
-/// Pairing, on the Violet phone page when there is no phone yet: the code to scan beside three plain steps, in the
-/// words the phone itself shows (apps/open/agent), and the emulator as the way to try it first.
+/// Pairing, on the Violet phone page when there is no phone yet: the code, one line saying which two keys to press
+/// on the phone (in the words the phone shows, apps/open/agent), and the emulator as the other way.
 struct PairingGuide: View {
     @ObservedObject var host: HostModel
+    @ObservedObject var emulator: Emulator
     var preview = false
+    let showPhone: () -> Void
     @State private var shownAt = Date()
     @State private var now = Date()
     private let tick = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
@@ -205,43 +207,69 @@ struct PairingGuide: View {
     private var relayDown: Bool { !preview && !host.relayUp && now.timeIntervalSince(shownAt) > 12 }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 22) {
+        VStack(spacing: 0) {
+            Text("Pair your Violet phone").font(Violet.display(34)).tracking(-0.34).foregroundStyle(Violet.ink)
+            Text("Scan this code with your phone. You do it once.")
+                .font(Violet.text(15)).foregroundStyle(Violet.inkSoft).padding(.top, 8)
             ZStack {
-                RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Color.white)
-                if let code, let png = qrPNG(code), let image = NSImage(data: png) {
-                    Image(nsImage: image).interpolation(.none).resizable().padding(16)
-                        .opacity(relayDown ? 0.15 : 1)
+                RoundedRectangle(cornerRadius: 28, style: .continuous).fill(Color.white)
+                if !host.pairingKeysAvailable && !preview {
+                    Text("This Mac can’t open its pairing keys. Unlock the login Keychain, then open Violet again.")
+                        .font(Violet.text(13)).foregroundStyle(Color.black.opacity(0.6)).multilineTextAlignment(.center).padding(24)
+                } else if let code, let png = qrPNG(code), let image = NSImage(data: png) {
+                    Image(nsImage: image).interpolation(.none).resizable().padding(22)
+                        .opacity(relayDown ? 0.12 : 1)
                         .transition(.opacity)
                 } else {
-                    ProgressView().controlSize(.small)
+                    VStack(spacing: 10) {
+                        ProgressView().controlSize(.small).colorScheme(.light)
+                        Text("Making a code").font(Violet.text(12.5)).foregroundStyle(Color.black.opacity(0.5))
+                    }
                 }
             }
-            .frame(width: 184, height: 184)
-            .overlay(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).strokeBorder(Violet.line, lineWidth: 1))
-            VStack(alignment: .leading, spacing: 18) {
-                step("On the phone", "On Home, tap Ask the agent. It says Open Violet Agent on your Mac.")
-                step("Scan", "Tap Scan the Mac’s code and hold the phone up to this code, a hand’s width away.")
-                step("Done", "The phone says it is connected, and this page shows it. Your chats, builds and apps now go to the phone.")
-                Text(relayDown ? "This Mac can’t reach the relay. Check the internet connection, then try again."
-                               : "The phone and the Mac don’t need the same Wi-Fi. The code works once; a new one comes each time you open this page.")
-                    .font(Violet.text(12.5)).foregroundStyle(relayDown ? Violet.ink : Violet.inkFaint)
-                    .fixedSize(horizontal: false, vertical: true)
-                if relayDown {
+            .frame(width: 236, height: 236)
+            .padding(.top, 34)
+            .animation(.easeOut(duration: 0.25), value: code)
+            keys("On your phone", ["Ask the agent", "Scan the Mac’s code"]).padding(.top, 24)
+            if relayDown {
+                VStack(spacing: 10) {
+                    Text("This Mac can’t reach the relay. Check the internet, then try again.")
+                        .font(Violet.text(13)).foregroundStyle(Violet.ink)
                     Button("Try again") { host.cancelCode(); shownAt = Date(); host.showCode() }.buttonStyle(Pill(kind: .dark))
                 }
+                .padding(.top, 16)
             }
-            .frame(maxWidth: 360, alignment: .leading)
+            HStack(spacing: 14) {
+                Rectangle().fill(Violet.line).frame(height: 1)
+                Text("or").font(Violet.text(12.5)).foregroundStyle(Violet.inkFaint)
+                Rectangle().fill(Violet.line).frame(height: 1)
+            }
+            .frame(width: 320)
+            .padding(.top, 44)
+            if emulator.on {
+                keys("On the emulator", ["Ask the agent", "Connect to this Mac"]).padding(.top, 22)
+            } else {
+                Button { emulator.start(); showPhone() } label: { Label("Use the emulator on this Mac", systemImage: "iphone") }
+                    .buttonStyle(Pill(kind: .raised, height: 36))
+                    .padding(.top, 22)
+            }
         }
+        .frame(maxWidth: .infinity)
         .onAppear { if !preview { shownAt = Date(); if host.showingCode == nil { host.showCode() } } }
         .onDisappear { if !preview { host.cancelCode() } }
         .onReceive(tick) { now = $0 }
     }
 
-    private func step(_ title: String, _ line: String) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(title).font(Violet.text(14.5).weight(.medium)).foregroundStyle(Violet.ink)
-            Text(line).font(Violet.text(13.5)).foregroundStyle(Violet.inkSoft).lineSpacing(2)
-                .fixedSize(horizontal: false, vertical: true)
+    /// "On your phone: [Ask the agent] then [Scan the Mac’s code]": the keys as the phone shows them
+    private func keys(_ lead: String, _ names: [String]) -> some View {
+        HStack(spacing: 8) {
+            Text(lead).font(Violet.text(13.5)).foregroundStyle(Violet.inkSoft)
+            ForEach(Array(names.enumerated()), id: \.offset) { i, name in
+                if i > 0 { Text("then").font(Violet.text(13.5)).foregroundStyle(Violet.inkFaint) }
+                Text(name).font(Violet.text(13.5)).foregroundStyle(Violet.ink)
+                    .padding(.horizontal, 11).frame(height: 28)
+                    .background(Violet.pill.fill(Violet.fill))
+            }
         }
     }
 }

@@ -1112,9 +1112,8 @@ private struct ChapterRail: View {
 }
 
 
-/// An app the agent proposes: its name and what it is, and the one next step. With a phone (or the emulator)
-/// paired it builds there; without one it offers the emulator, which pairs from its own Agent app, or your phone.
-/// Under it, a few ways to shape it before building.
+/// An app the agent proposes: its name, what it is, and the one next step. With a phone (or the emulator) paired
+/// it builds there; without one it offers the emulator or your phone. Nothing else.
 private struct ProposalCard: View {
     let title: String
     let brief: String
@@ -1125,44 +1124,31 @@ private struct ProposalCard: View {
     @State private var started = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("An app for your phone").font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 5) {
                 Text(title).font(Violet.text(18)).foregroundStyle(Violet.ink)
                 Text(brief).font(Violet.text(14)).foregroundStyle(Violet.inkSoft).lineSpacing(2)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if started {
-                HStack(spacing: 8) {
+            HStack(spacing: 8) {
+                if started {
                     AgentRing(mode: .think).frame(width: 18, height: 18)
-                    Text("Building it: watch it on the phone").font(Violet.text(13.5)).foregroundStyle(Violet.ink)
-                }
-                .transition(.opacity)
-            } else if let build {
-                HStack(spacing: 8) {
+                    Text("Building it").font(Violet.text(13.5)).foregroundStyle(Violet.ink)
+                } else if let build {
                     Button { withAnimation(Violet.spring) { started = true }; build(title, brief); showPhone() } label: {
                         Label("Build it", systemImage: "hammer")
                     }
                     .buttonStyle(Pill(kind: .dark, height: 34))
-                }
-            } else {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        Button(action: showPhone) { Label("Try it on the emulator", systemImage: "iphone") }
-                            .buttonStyle(Pill(kind: .dark, height: 34))
-                        Button("Pair your phone", action: pair).buttonStyle(Pill(kind: .raised, height: 34))
-                    }
-                    Text("Building needs a phone. The emulator is one on this Mac: start it, tap Connect to this Mac in its Agent app, and Build it appears here.")
-                        .font(Violet.text(12.5)).foregroundStyle(Violet.inkFaint).fixedSize(horizontal: false, vertical: true)
+                } else {
+                    Button(action: showPhone) { Label("Build it on the emulator", systemImage: "iphone") }
+                        .buttonStyle(Pill(kind: .dark, height: 34))
+                        .help("The emulator is a Violet phone on this Mac. Start it, connect it once, and it builds there.")
+                    Button("Pair your phone", action: pair).buttonStyle(Pill(kind: .raised, height: 34))
                 }
             }
-            HStack(spacing: 6) {
-                ForEach(["Make it simpler", "Add sound", "Change how it looks"], id: \.self) { idea in
-                    Button(idea) { ask(idea + " (" + title + ")") }.buttonStyle(Pill(height: 30))
-                }
-            }
+            .animation(Violet.spring, value: started)
         }
-        .padding(18)
+        .padding(20)
         .frame(maxWidth: 520, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Violet.raised))
         .overlay(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).strokeBorder(Violet.line, lineWidth: 1))

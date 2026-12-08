@@ -215,36 +215,11 @@ struct AgentShell<PhonePage: View>: View {
     private var phoneTab: some View {
         ScrollView {
             if phone == nil {
-                // no phone yet: how to pair it, with the code, then the emulator to try it first
-                VStack(alignment: .leading, spacing: 0) {
-                    Text("Pair your Violet phone").font(Violet.display(34)).tracking(-0.34).foregroundStyle(Violet.ink)
-                    Text("Your agent lives on the phone. Pair it once and it is here, in every chat.")
-                        .font(Violet.text(14.5)).foregroundStyle(Violet.inkSoft).padding(.top, 8).padding(.bottom, 26)
-                    HStack(alignment: .top, spacing: 44) {
-                        // the phone, as it looks: Violet's Home, or the emulator live once it runs
-                        EmulatorScreen(emulator: emulator, still: !emulator.on).frame(width: 236, height: 512)
-                        PairingGuide(host: AppDelegate.shared, preview: PreviewScreen.requested != nil)
-                    }
-                    Rectangle().fill(Violet.line).frame(height: 1).padding(.vertical, 30)
-                    HStack(alignment: .center, spacing: 16) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Or try it first on the emulator").font(Violet.text(14.5).weight(.medium)).foregroundStyle(Violet.ink)
-                            Text("The same Violet, on this Mac. On its Home, tap Ask the agent, then Connect to this Mac: it pairs by itself.")
-                                .font(Violet.text(13.5)).foregroundStyle(Violet.inkSoft).fixedSize(horizontal: false, vertical: true)
-                        }
-                        Spacer()
-                        if emulator.on {
-                            Button("Turn it off") { emulator.stop() }.buttonStyle(Pill(kind: .raised, height: 34))
-                        } else {
-                            Button("Start the emulator") { emulator.start() }.buttonStyle(Pill(kind: .dark, height: 34))
-                        }
-                    }
-                }
-                .padding(.top, 84)
-                .padding(.bottom, 40)
-                .padding(.horizontal, 40)
-                .frame(maxWidth: 720, alignment: .leading)
-                .frame(maxWidth: .infinity)
+                // no phone yet: the code and the two keys to press, or the emulator
+                PairingGuide(host: AppDelegate.shared, emulator: emulator, preview: PreviewScreen.requested != nil, showPhone: showPhone)
+                    .padding(.top, 110)
+                    .padding(.bottom, 60)
+                    .padding(.horizontal, 40)
             } else {
                 pairedPhone
             }
