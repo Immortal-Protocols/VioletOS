@@ -159,7 +159,7 @@ struct PairSheet: View {
                         .opacity(relayDown ? 0.15 : 1)
                         .transition(.resolve)
                 } else {
-                    ProgressView().controlSize(.small)
+                    AgentRing(mode: .load, colour: .black).frame(width: 40, height: 40)
                 }
             }
             .frame(width: 236, height: 236)
@@ -277,7 +277,7 @@ struct PairingGuide: View {
                         .transition(.opacity)
                 } else {
                     VStack(spacing: 10) {
-                        ProgressView().controlSize(.small).colorScheme(.light)
+                        AgentRing(mode: .load, colour: .black).frame(width: 40, height: 40)
                         Text("Making a code").font(Violet.text(12.5)).foregroundStyle(Color.black.opacity(0.5))
                     }
                 }

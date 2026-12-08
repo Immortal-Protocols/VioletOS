@@ -16,7 +16,7 @@ struct BuilderView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 HStack(alignment: .center, spacing: 18) {
-                    AgentRing(mode: running ? .think : .idle)
+                    AgentRing(mode: running ? .build : .idle)
                         .frame(width: 84, height: 84)
                         .opacity(running ? 1 : 0.55)
                     VStack(alignment: .leading, spacing: 6) {
@@ -140,7 +140,7 @@ private struct AppCard: View {
                 ZStack {
                     RoundedRectangle(cornerRadius: 12, style: .continuous).fill(running ? Violet.fill : Violet.chosenTile)
                     if running {
-                        AgentRing(mode: .think).frame(width: 30, height: 30)
+                        AgentRing(mode: .build).frame(width: 30, height: 30)
                     } else {
                         Text(String(build.title.prefix(1))).font(Violet.display(24)).foregroundStyle(Violet.onChosenTile)
                     }

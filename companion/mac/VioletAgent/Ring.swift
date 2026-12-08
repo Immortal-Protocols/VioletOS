@@ -6,7 +6,8 @@
 import SwiftUI
 
 final class RingEngine {
-    enum Mode { case idle, listen, think, speak }
+    /// build: it is working through steps (a build, a tool); load: it is waiting for something to arrive
+    enum Mode { case idle, listen, think, speak, build, load }
 
     /// `extra`: one of the grains that join the ring only while it thinks or listens (at rest it is as it always was)
     private struct Grain { let a, o, s, v, ph, k, faint, rate: Double; var extra = false }
@@ -17,6 +18,8 @@ final class RingEngine {
     private var thinkMix = 0.0, idleMix = 1.0, spinRate = 0.2
     /// how many of the extra grains have gathered: 0 at rest, 1 while it thinks or listens
     private var joinMix = 0.0
+    /// how much of building and of loading is showing
+    private var buildMix = 0.0, loadMix = 0.0
     private var history = [Double](repeating: 0, count: 40)
     private var head = 0
     private var grains: [Grain] = []
@@ -67,10 +70,12 @@ final class RingEngine {
         let blend = 1 - exp(-dt * 5)   // ≈ 0.4 s to change mode
         thinkMix += ((mode == .think ? 1 : 0) - thinkMix) * blend
         idleMix += ((mode == .idle ? 1 : 0) - idleMix) * blend
+        buildMix += ((mode == .build ? 1 : 0) - buildMix) * blend
+        loadMix += ((mode == .load ? 1 : 0) - loadMix) * blend
         // the extra grains drift in over about half a second and out a little slower
-        let wantJoin = (mode == .think || mode == .listen) ? 1.0 : 0.0
+        let wantJoin = (mode == .think || mode == .listen || mode == .build || mode == .load) ? 1.0 : 0.0
         joinMix += (wantJoin - joinMix) * (1 - exp(-dt * (wantJoin > joinMix ? 3.0 : 2.0)))
-        let wantSpin = mode == .think ? 1.3 : mode == .idle ? 0.2 : 0.45 + eased * 1.2
+        let wantSpin = mode == .think ? 1.3 : mode == .idle || mode == .build || mode == .load ? 0.25 : 0.45 + eased * 1.2
         spinRate += (wantSpin - spinRate) * blend
         spin += dt * spinRate
     }
@@ -110,12 +115,38 @@ final class RingEngine {
             let breath = 0.02 * sin(t * 1.3 * d.rate + d.ph) + 0.008 * sin(t * 0.6 + d.ph * 2)
             // a slow wave runs round while it thinks; near a head the grains pull in tight to the line
             let wave = 0.016 * sin(3 * a - t * 2.2) * thinkMix
-            let gather = 1 - 0.6 * near + 0.2 * thinkMix * (1 - near)
-            let r = R * (1 + d.o * gather * (1 + 2.4 * L * d.k + 0.5 * eased) + 0.18 * L + breath + wave)
+            var gather = 1 - 0.6 * near + 0.2 * thinkMix * (1 - near)
+            // building and loading: where the grains are "on", from 0 to 1, and a small snap as a step lands
+            var lit = 0.0, snap = 0.0
+            if loadMix > 0.001 {
+                // loading: one arc sweeps round; its head runs ahead and its tail catches up, so it stretches and
+                // gathers as it goes (the rhythm of a spinner, in dust)
+                let head = t * 3.6 + 0.7 * sin(t * 2.1)
+                let len = 1.25 + 0.95 * sin(t * 2.1 + 1.4)
+                let behind = ((head - a).truncatingRemainder(dividingBy: tau) + tau).truncatingRemainder(dividingBy: tau)
+                if behind <= len { lit += min(1, behind / 0.1) * min(1, (len - behind) / 0.4) * loadMix }
+            }
+            if buildMix > 0.001 {
+                // building: the ring in eight pieces that light one after another, round and round, each landing
+                // with a small snap and fading as the next one comes: steps being done
+                let n = 8.0, piece = tau / n, step = 0.42
+                let at = (((a - t * 0.18).truncatingRemainder(dividingBy: tau)) + tau).truncatingRemainder(dividingBy: tau) / piece
+                let index = floor(at), within = at - index
+                let edge = min(1, max(0, within - 0.06) / 0.1) * min(1, max(0, 0.94 - within) / 0.1)
+                let k = floor(t / step), frac = t / step - k
+                let age = ((k - index).truncatingRemainder(dividingBy: n) + n).truncatingRemainder(dividingBy: n) * step + frac * step
+                lit += exp(-age * 1.35) * edge * buildMix
+                snap = exp(-age * 7) * sin(age * 22) * 0.03 * edge * buildMix
+            }
+            let other = loadMix + buildMix
+            let on = lit / max(other, 0.001)
+            gather = gather * (1 - other) + (1.3 - 1.05 * on) * other
+            let r = R * (1 + d.o * gather * (1 + 2.4 * L * d.k + 0.5 * eased) + 0.18 * L + breath + wave + snap)
             // a voice moves the grains outward and brightens them; it barely grows them, so the ring stays fine
-            let sz = min(px * 2.6, px * d.s * (0.85 + 0.28 * L + 0.45 * near) * (1 + 0.06 * sin(t * 1.1 * d.rate + d.ph)))
+            let sz = min(px * 2.6, px * d.s * (0.85 + 0.28 * L + 0.45 * near + 0.35 * on * other) * (1 + 0.06 * sin(t * 1.1 * d.rate + d.ph)))
             let quiet = 0.8 + 0.2 * L - 0.08 * idleMix
-            let base = quiet * (1 - thinkMix) + (0.28 + 0.72 * near / max(thinkMix, 0.001)) * thinkMix
+            var base = quiet * (1 - thinkMix) + (0.28 + 0.72 * near / max(thinkMix, 0.001)) * thinkMix
+            base = base * (1 - other) + (0.12 + 0.88 * on) * other * (buildMix > 0.001 && on < 0.02 ? 0.7 : 1)
             let shimmer = 0.94 + 0.06 * sin(t * 0.9 * d.rate + d.ph * 3)
             let op = alpha * min(1, base * shimmer * (d.faint < 1 ? 0.7 : 1) * (1 - min(0.45, abs(d.o) * 1.2))) * (d.extra ? joinMix * 0.85 : 1)
             g.fill(Path(ellipseIn: CGRect(x: centre.x + c * r - sz / 2, y: centre.y + s * r - sz / 2, width: sz, height: sz)),
@@ -196,7 +227,8 @@ enum RingFrames {
         var now = Date(timeIntervalSinceReferenceDate: 0)
         var n = 0
         // (seconds into the run, mode, voice level pushed each frame) and when to save a frame
-        let script: [(Double, RingEngine.Mode, Double)] = [(1.5, .idle, 0), (4.5, .think, 0), (2.0, .idle, 0), (4.0, .listen, 0.0)]
+        let script: [(Double, RingEngine.Mode, Double)] = [(1.5, .idle, 0), (4.5, .think, 0), (2.0, .idle, 0), (4.0, .listen, 0.0),
+                                                            (1.5, .idle, 0), (4.5, .build, 0), (1.5, .idle, 0), (4.5, .load, 0), (1.0, .idle, 0)]
         let saves: Set<Int> = [60, 110, 150, 200, 290, 330, 400, 470, 540, 600, 680, 720]
         var frame = 0
         for (seconds, mode, _) in script {

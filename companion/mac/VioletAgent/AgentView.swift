@@ -832,8 +832,8 @@ struct StepPill: View {
             if done {
                 Image(systemName: "checkmark").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Violet.inkFaint)
             } else if working {
-                // the step being worked on: the ring at work, where the check will be
-                AgentRing(mode: .think).frame(width: 18, height: 18)
+                // the step being worked on: the ring building, where the check will be
+                AgentRing(mode: .build).frame(width: 18, height: 18)
             }
         }
         .font(Violet.text(14))
@@ -931,7 +931,7 @@ struct PlanCard<Detail: View>: View {
         case .done:
             Image(systemName: "checkmark").font(.system(size: 10, weight: .bold)).foregroundStyle(Violet.inkSoft)
         case .now:
-            AgentRing(mode: .think)
+            AgentRing(mode: .build)
         case .next:
             Circle().strokeBorder(Violet.inkFaint, style: StrokeStyle(lineWidth: 1.3, dash: [2.2, 2.2])).padding(2)
         case .failed:
@@ -1325,7 +1325,7 @@ private struct ProposalCard: View {
             }
             HStack(spacing: 8) {
                 if started {
-                    AgentRing(mode: .think).frame(width: 18, height: 18)
+                    AgentRing(mode: .load).frame(width: 18, height: 18)
                     Text("Building it").font(Violet.text(13.5)).foregroundStyle(Violet.ink)
                 } else if let build {
                     Button { withAnimation(Violet.spring) { started = true }; build(title, brief); showPhone() } label: {

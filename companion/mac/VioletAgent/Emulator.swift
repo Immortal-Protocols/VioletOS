@@ -332,7 +332,7 @@ struct EmulatorScreen: View {
         VStack(spacing: 14) {
             switch emulator.state {
             case .starting:
-                AgentRing(mode: .think).frame(width: 64, height: 64)
+                AgentRing(mode: .load, colour: .white).frame(width: 64, height: 64)
                 Text("Starting VioletOS").font(Violet.text(13)).foregroundStyle(.white.opacity(0.7))
             case .missing:
                 Text("This checkout has no emulator built. Build it once (a few minutes), or choose a VioletOS folder that has one.")

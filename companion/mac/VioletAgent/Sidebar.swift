@@ -616,7 +616,7 @@ struct BuilderGlyph: View {
     let status: BuildCardState.Status
     var body: some View {
         switch status {
-        case .running, .queued: AgentRing(mode: .think).frame(width: 20, height: 20)
+        case .running, .queued: AgentRing(mode: .build).frame(width: 20, height: 20)
         case .done: Image(systemName: "checkmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(Violet.inkSoft).frame(width: 20)
         case .failed:
             Text("Needs you").font(Violet.text(11))

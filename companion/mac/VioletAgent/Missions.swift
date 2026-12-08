@@ -378,7 +378,7 @@ private struct MissionRow: View {
                 .fixedSize()
                 Button(action: start) {
                     HStack(spacing: 6) {
-                        if starting { AgentRing(mode: .think).frame(width: 14, height: 14) }
+                        if starting { AgentRing(mode: .load).frame(width: 14, height: 14) }
                         Text(starting ? "Starting" : "Build")
                     }
                     .frame(minWidth: 52)
