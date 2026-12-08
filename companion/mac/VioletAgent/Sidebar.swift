@@ -374,7 +374,8 @@ struct Tabs: View {
             }
         }
         .padding(3)
-        .background(Violet.pill.fill(Violet.fill))
+        // solid: the ground under the fill, so the conversation scrolling beneath never shows through
+        .background(Violet.pill.fill(Violet.ground).overlay(Violet.pill.fill(Violet.fill)))
     }
 }
 

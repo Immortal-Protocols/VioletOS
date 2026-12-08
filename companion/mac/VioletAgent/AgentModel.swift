@@ -1451,10 +1451,21 @@ final class AgentModel: ObservableObject {
                 return done(false, "The app couldn’t be put in the phone’s workspace: \(error.localizedDescription)")
             }
             self.install(["name": name, "title": title, "path": target.path], fromBuilder: true) { ok, text in
-                if ok { self.refreshAppBackends() }
+                if ok {
+                    self.refreshAppBackends()
+                    // it opens on the phone at once, so what you test is the real app, running there
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.openOnPhone(name) }
+                }
                 done(ok, text)
             }
         }
+    }
+
+    /// Opens an app on the paired phone (the phone's agent launches it, as when you tap its tile).
+    func openOnPhone(_ name: String) {
+        guard phone != nil, online else { return }
+        log("opening \(name) on the phone")
+        link.send(["t": "open", "name": name])
     }
 
     /// whether a build asked for here can run now: the phone paired and the builder signed in

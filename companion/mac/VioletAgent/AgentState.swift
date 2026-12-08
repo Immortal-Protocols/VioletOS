@@ -86,13 +86,13 @@ struct BuildCardState: Equatable {
     var code: String?
     /// on the phone at the end (false: written on the Mac, waiting for a phone to install it on)
     var installed = true
-    /// the app's screen as its check on the Mac drew it
-    var preview: NSImage?
+    /// the app's name on the phone (python/NAME), to open it there
+    var appName: String?
 
     static func == (a: Self, b: Self) -> Bool {
         a.title == b.title && a.status == b.status && a.position == b.position && a.detail == b.detail && a.steps == b.steps
             && a.seconds == b.seconds && a.started == b.started && a.canStop == b.canStop && a.retryLabel == b.retryLabel
-            && a.code == b.code && a.installed == b.installed && (a.preview == nil) == (b.preview == nil)
+            && a.code == b.code && a.installed == b.installed && a.appName == b.appName
     }
 }
 
@@ -108,6 +108,8 @@ struct ConversationActions {
     var queue: (String) -> Void = { _ in }
     var sendNow: (UUID) -> Void = { _ in }
     var removeQueued: (UUID) -> Void = { _ in }
+    /// opens an app on the paired phone, by its name there
+    var openApp: (String) -> Void = { _ in }
     var stopBuild: (String) -> Void = { _ in }
     var retryBuild: (String) -> Void = { _ in }
     var approve: (String, Bool) -> Void = { _, _ in }
@@ -342,6 +344,7 @@ struct LiveConversation: View {
             if model.phone == nil, !Emulator.shared.on { Emulator.shared.start() }
         }
         a.pair = pair
+        a.openApp = { model.openOnPhone($0) }
         a.stopBuild = { id in if mac.builds.contains(where: { $0.id == id }) { mac.stopBuild(id) } else { model.stopBuilder() } }
         a.addModel = { addingModel = true }
         a.pickModel = { id in

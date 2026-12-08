@@ -229,8 +229,6 @@ final class MacChat: ObservableObject {
         var name = "app"
         /// how often the writer was asked to fix a failed check
         var fixes = 0
-        /// the screen the check drew
-        var preview: NSImage?
         /// on a phone at the end
         var installed = false
     }
@@ -281,17 +279,18 @@ final class MacChat: ObservableObject {
         c.onActivity = { [weak self] a in
             if a == "thinking" { self?.updateBuild(id) { if $0.code.isEmpty { $0.detail = "Reading how Violet apps are made" } } }
         }
+        // The code arrives a few characters at a time. It reaches the window at most ten times a second, as whole
+        // pieces, so the window draws what was written, not every token as it comes.
         c.onDelta = { [weak self] _, delta in
-            self?.updateBuild(id) { b in
-                if b.code.isEmpty {
-                    if !b.steps.contains("Read how Violet apps are made") { b.steps.append("Read how Violet apps are made") }
-                    b.detail = "Writing main.py"
-                    b.position = 2
-                }
-                b.code += delta
-            }
+            guard let self else { return }
+            self.pendingCode[id, default: ""] += delta
+            guard self.flushing.insert(id).inserted else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in self?.flushCode(id) }
         }
-        c.onMessage = { [weak self] _, text in self?.updateBuild(id) { $0.code = text } }
+        c.onMessage = { [weak self] _, text in
+            self?.pendingCode[id] = nil
+            self?.updateBuild(id) { $0.code = text }
+        }
         c.onTurnEnd = { [weak self] ok in
             guard let self else { return }
             Task { @MainActor in await self.check(id, ok: ok) }
@@ -309,6 +308,21 @@ final class MacChat: ObservableObject {
     }
 
     private var installers: [String: Installer] = [:]
+    private var pendingCode: [String: String] = [:]
+    private var flushing: Set<String> = []
+
+    private func flushCode(_ id: String) {
+        flushing.remove(id)
+        guard let more = pendingCode.removeValue(forKey: id), !more.isEmpty else { return }
+        updateBuild(id) { b in
+            if b.code.isEmpty {
+                if !b.steps.contains("Read how Violet apps are made") { b.steps.append("Read how Violet apps are made") }
+                b.detail = "Writing main.py"
+                b.position = 2
+            }
+            b.code += more
+        }
+    }
 
     /// Saves what was written, builds and checks it here; a failed check goes back to the writer (twice at most);
     /// a good one is installed on the phone when there is one.
@@ -342,10 +356,8 @@ final class MacChat: ObservableObject {
             return updateBuild(id) { $0.status = .failed; $0.detail = "It didn’t pass its check: " + String(built.error.suffix(300)) }
         }
         finishWriter(id)
-        let picture = MacAppBuild.preview(b.name, in: b.folder)
         updateBuild(id) { b in
             b.steps.append("Built it and tried it: \(built.check.isEmpty ? "it ran" : built.check)")
-            b.preview = picture
             b.detail = ""
         }
         guard let install = installers[id] else {
@@ -436,9 +448,9 @@ final class MacChat: ObservableObject {
                                       seconds: b.status == .running ? nil : Date().timeIntervalSince(b.started),
                                       started: b.status == .running ? b.started : nil, canStop: b.status == .running,
                                       retryLabel: b.status == .failed || b.status == .stopped ? "try again" : nil)
-            card.code = b.code.isEmpty ? nil : "# main.py\n" + Self.unfenced(b.code)
+            card.code = b.code.isEmpty ? nil : Self.unfenced(b.code)
             card.installed = b.installed
-            card.preview = b.preview
+            card.appName = b.name
             out.append(ConversationItem(id: b.id, at: b.started, kind: .build(card)))
         }
         return out.sorted { $0.at < $1.at }

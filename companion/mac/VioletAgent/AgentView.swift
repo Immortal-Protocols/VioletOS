@@ -107,8 +107,8 @@ struct AgentScreen: View {
             }
             Spacer()
         }
-        .padding(.horizontal, 32)
-        .frame(maxWidth: Violet.column + 64)
+        .padding(.horizontal, 60)
+        .frame(maxWidth: Violet.column + 120)
         .frame(maxWidth: .infinity)
     }
 
@@ -170,7 +170,7 @@ struct AgentScreen: View {
                 .padding(.top, 58)
                 .padding(.bottom, 4)
                 .frame(maxWidth: Violet.column)
-                .padding(.horizontal, 32)
+                .padding(.horizontal, 60)
                 .frame(maxWidth: .infinity)
                 .zIndex(1)
                 // under the card the conversation dissolves: a progressive blur that fades out downwards
@@ -214,7 +214,8 @@ struct AgentScreen: View {
                     .padding(.top, state.mission == nil ? 60 : 22)
                     .padding(.bottom, 24)
                     .frame(maxWidth: Violet.column)
-                    .padding(.horizontal, 32)
+                    // room for the ring, which stands out to the left of the words, so it never meets the edge
+                    .padding(.horizontal, 60)
                     .frame(maxWidth: .infinity)
                 }
                 .scrollIndicators(.never)
@@ -290,7 +291,7 @@ struct AgentScreen: View {
             .animation(Violet.glide, value: voice.on)
             .padding(.bottom, 18)
             .frame(maxWidth: Violet.column)
-            .padding(.horizontal, 32)
+            .padding(.horizontal, 60)
             .frame(maxWidth: .infinity)
         }
     }
@@ -387,7 +388,8 @@ struct AgentScreen: View {
             BuildRow(build: build, screen: state.screen,
                      stop: { actions.stopBuild(item.id) },
                      retry: { actions.retryBuild(item.id) },
-                     share: { draft = "Share \(build.title) to the store"; focused = true })
+                     share: { draft = "Share \(build.title) to the store"; focused = true },
+                     open: build.appName.map { name in { actions.openApp(name) } })
                 .padding(.leading, textInset)
                 .transition(.resolve)
         case .proposal(let title, let brief):
@@ -800,6 +802,7 @@ struct StepPill: View {
     var done = true
     /// a step that wrote code: a small code mark before the check, to say it opens the code
     var opensCode = false
+    var codeOpen = false
     /// false: a step that waits for you (no check, no ring)
     var working = true
     var body: some View {
@@ -808,8 +811,12 @@ struct StepPill: View {
                 .foregroundStyle(done ? Violet.inkSoft : Violet.ink)
             Spacer(minLength: 8)
             if opensCode {
-                Image(systemName: "chevron.left.forwardslash.chevron.right").font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(Violet.inkSoft)
+                HStack(spacing: 5) {
+                    Image(systemName: "chevron.left.forwardslash.chevron.right")
+                    Image(systemName: "chevron.down").rotationEffect(.degrees(codeOpen ? 180 : 0))
+                }
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundStyle(Violet.inkSoft)
             }
             if done {
                 Image(systemName: "checkmark").font(.system(size: 9.5, weight: .semibold)).foregroundStyle(Violet.inkFaint)
@@ -835,10 +842,11 @@ private struct BuildRow: View {
     let stop: () -> Void
     let retry: () -> Void
     let share: () -> Void
+    /// opens the app on the phone, when the Mac knows its name there
+    var open: (() -> Void)? = nil
     @Environment(\.showPhone) private var showPhone
-    @Environment(\.colorScheme) private var scheme
-    @State private var showCode = false
-    @State private var showAllCode = false
+    /// the code under the step that wrote it: open unless you close it
+    @State private var codeOpen = true
 
     var body: some View {
         steps.frame(maxWidth: 440, alignment: .leading)
@@ -857,37 +865,15 @@ private struct BuildRow: View {
             }
             .padding(.bottom, 4)
             ForEach(Array(shownSteps.enumerated()), id: \.offset) { _, step in
-                codeOr(StepPill(text: step, done: true), writes: step.lowercased().contains("wrote") || step.lowercased().contains("writ"))
+                let writes = Self.writes(step)
+                codeOr(StepPill(text: step, done: true), writes: writes)
                     .transition(.resolve)
+                if writes, codeOpen, let code = build.code, !running { CodeBlock(code: code, live: false).transition(.opacity) }
             }
-            if build.status == .running || build.status == .queued {
+            if running {
                 codeOr(StepPill(text: liveStep, done: false), writes: build.code != nil).transition(.resolve)
-            }
-            if let code = build.code, build.status == .running || build.status == .queued {
-                // the code as it is written, the newest lines in view; click for all of it
-                Button { showAllCode = true } label: { LiveCode(code: code) }
-                    .buttonStyle(PressScale())
-                    .help("See all of the code")
-                    .popover(isPresented: $showAllCode, arrowEdge: .trailing) { CodeView(code: code) }
-                    .transition(.opacity)
-            }
-            if let picture = build.preview {
-                // the screen its check drew on this Mac: what it will look like on the phone
-                HStack(alignment: .bottom, spacing: 14) {
-                    Image(nsImage: picture).resizable().interpolation(.high).aspectRatio(720.0 / 1600.0, contentMode: .fit)
-                        .frame(height: 230)
-                        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        .padding(5)
-                        // a phone's black bezel; on a dark ground a grey one, so it still reads as a phone
-                        .background(RoundedRectangle(cornerRadius: 21, style: .continuous)
-                            .fill(scheme == .dark ? Color(white: 0.2) : Color.black))
-                    Text("Its layout, as the check on this Mac drew it. The lettering shows on the phone.")
-                        .font(Violet.text(12.5)).foregroundStyle(Violet.inkFaint)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .frame(maxWidth: 150, alignment: .leading)
-                }
-                .padding(.vertical, 4)
-                .transition(.opacity)
+                // the code as it is written, line by line, the newest in view
+                if codeOpen, let code = build.code { CodeBlock(code: code, live: true).transition(.opacity) }
             }
             if build.status == .done {
                 StepPill(text: build.installed ? "On your phone, with its own tile on Home" : "It goes on your phone once one is connected",
@@ -900,7 +886,7 @@ private struct BuildRow: View {
                 switch build.status {
                 case .done:
                     if build.installed {
-                        Button(action: showPhone) { Label("Open it on the phone", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark, height: 34))
+                        Button { showPhone(); open?() } label: { Label("Open it on the phone", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark, height: 34))
                         Button("Share to the store", action: share).buttonStyle(Pill(kind: .raised, height: 34))
                     } else {
                         Button(action: showPhone) { Label("Connect the emulator", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark, height: 34))
@@ -915,18 +901,22 @@ private struct BuildRow: View {
             }
             .padding(.top, 2)
         }
-        .animation(Violet.spring, value: build)
+        // the card moves when a step comes or goes, never for each letter of code that arrives
+        .animation(Violet.spring, value: motion)
     }
 
-    /// a step that wrote code opens it: click it to read the source, live while it is being written
+    private var running: Bool { build.status == .running || build.status == .queued }
+    private var motion: String { "\(build.status)|\(build.steps.count)|\(build.installed)|\(codeOpen)|\(build.code == nil)" }
+    private static func writes(_ step: String) -> Bool { step.lowercased().hasPrefix("wrote") || step.lowercased().hasPrefix("writ") }
+
+    /// a step that wrote code opens and closes the code under it
     @ViewBuilder private func codeOr(_ pill: StepPill, writes: Bool) -> some View {
-        if writes, let code = build.code {
-            Button { showCode.toggle() } label: {
-                StepPill(text: pill.text, done: pill.done, opensCode: true)
+        if writes, build.code != nil {
+            Button { withAnimation(Violet.spring) { codeOpen.toggle() } } label: {
+                StepPill(text: pill.text, done: pill.done, opensCode: true, codeOpen: codeOpen)
             }
             .buttonStyle(PressScale())
-            .help("See the code")
-            .popover(isPresented: $showCode, arrowEdge: .trailing) { CodeView(code: code) }
+            .help(codeOpen ? "Hide the code" : "Show the code")
         } else {
             pill
         }
@@ -1214,26 +1204,34 @@ private struct CodeView: View {
 }
 
 
-/// The last lines of the code being written, in a tile, fading out at the top; the newest line at the bottom.
-private struct LiveCode: View {
+/// The code, as an editor shows it: numbered lines in a box of one height. While it is written the newest line stays
+/// in view and each line simply arrives below the last; nothing fades or slides, so what you see is what came in.
+/// Written, it can be scrolled and selected.
+private struct CodeBlock: View {
     let code: String
-    // A fixed size: eleven lines, each cut at the edge rather than wrapped, so the panel never changes its height or
-    // width as the code comes in; only the lines move up.
-    private let shown = 11
+    let live: Bool
     var body: some View {
-        let lines = code.split(separator: "\n", omittingEmptySubsequences: false).suffix(shown).map(String.init)
-        VStack(alignment: .leading, spacing: 2) {
-            ForEach(Array(lines.enumerated()), id: \.offset) { _, line in
-                Text(line.isEmpty ? " " : line).lineLimit(1).truncationMode(.tail)
+        let lines = code.split(separator: "\n", omittingEmptySubsequences: false)
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 3) {
+                ForEach(lines.indices, id: \.self) { i in
+                    HStack(alignment: .firstTextBaseline, spacing: 14) {
+                        Text("\(i + 1)").foregroundStyle(Violet.inkFaint).frame(width: 24, alignment: .trailing)
+                        Text(lines[i].isEmpty ? " " : String(lines[i])).foregroundStyle(Violet.ink)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
             }
+            .font(.system(size: 11.5, design: .monospaced))
+            .textSelection(.enabled)
+            .padding(.vertical, 14).padding(.trailing, 16).padding(.leading, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .font(.system(size: 11.5, design: .monospaced))
-        .foregroundStyle(Violet.ink)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
-        .padding(16)
-        .frame(width: 440, height: 210)
-        .clipped()
-        .mask(LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black, location: 0.35)], startPoint: .top, endPoint: .bottom))
+        .defaultScrollAnchor(live ? .bottom : .top)
+        .defaultScrollAnchor(live ? .bottom : .top, for: .sizeChanges)
+        .frame(width: 440, height: 260)
         .background(RoundedRectangle(cornerRadius: Look.current == .violet ? 6 : 18, style: .continuous).fill(Violet.fill))
+        .clipShape(RoundedRectangle(cornerRadius: Look.current == .violet ? 6 : 18, style: .continuous))
+        .transaction { $0.animation = nil }
     }
 }
