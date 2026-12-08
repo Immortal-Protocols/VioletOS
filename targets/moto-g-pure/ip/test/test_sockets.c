@@ -1377,6 +1377,46 @@ static void an_old_supervisor_gets_the_slots_it_mapped(void) {
   assert(((unsigned *)region)[2] == SLOTS && ((unsigned *)region)[5] == MAPPED);
 }
 
+static void rx_ring_wrap_and_open_sockets_active(void) {
+  fresh();
+  open_tcp(0);
+  assert(pcb_of(0) && pcb_of(0)->nagle_off == 1);
+  assert(open_sockets_active() > 0);
+  poll();
+  assert(open_sockets_active() == 0);
+
+  /* Accepted inbound TCP socket must also disable Nagle. */
+  listen_on(1, 9090, 2);
+  struct tcp_pcb *inc = net_incoming(s[1].listener, ip4(192, 168, 1, 42), 54321);
+  assert(inc != NULL);
+  accept_on(2, 1);
+  assert(state(2) == OPEN && pcb_of(2) == inc && inc->nagle_off == 1);
+
+  /* Advance rx_head/rx_tail close to RX boundary, then deliver a split pbuf across wrap. */
+  unsigned char bulk[1024];
+  memset(bulk, 'a', sizeof bulk);
+  for (unsigned done = 0; done < RX - 512; done += sizeof bulk) {
+    unsigned chunk = RX - 512 - done;
+    if (chunk > sizeof bulk) chunk = sizeof bulk;
+    assert(net_deliver(pcb_of(0), bulk, chunk) == ERR_OK);
+    poll();
+    unsigned char drain[1024];
+    assert(app_read(0, drain, chunk) == chunk);
+  }
+  assert(open_sockets_active() > 0);
+  unsigned char wrap_in[1024], wrap_out[1024];
+  for (unsigned k = 0; k < sizeof wrap_in; k++) wrap_in[k] = (unsigned char)(k ^ 0x5au);
+  assert(net_deliver(pcb_of(0), wrap_in, sizeof wrap_in) == ERR_OK);
+  assert(open_sockets_active() > 0);
+  poll();
+  assert(app_read(0, wrap_out, sizeof wrap_out) == sizeof wrap_out);
+  assert(memcmp(wrap_in, wrap_out, sizeof wrap_in) == 0);
+  poll();
+  assert(open_sockets_active() > 0); /* credit() reopened TCP window */
+  poll();
+  assert(open_sockets_active() == 0);
+}
+
 int main(void) {
   RUN(layout_is_net2_and_keeps_out_of_the_hole);
   RUN(a_connect_that_never_answers_delays_nobody);
@@ -1400,6 +1440,7 @@ int main(void) {
   RUN(listening_is_bounded);
   RUN(parked_connections_are_bounded_per_app_and_in_time);
   RUN(udp_binds_the_port_it_was_given);
+  RUN(rx_ring_wrap_and_open_sockets_active);
   puts("sockets.c: all tests passed");
   return 0;
 }

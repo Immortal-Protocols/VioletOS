@@ -290,7 +290,7 @@ def make_vrk(path):
     path.write_bytes(blob)
 
 
-def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmware=None, speaker_acdb=None, speaker_profile=None, audio_bench=False, cores=8, fp_probe=False, fp_service=False, fp_radio_raw=None, gpu_firmware=None, gpu_zap_dir=None):
+def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmware=None, speaker_acdb=None, speaker_profile=None, audio_bench=False, cores=8, fp_probe=False, fp_service=False, fp_radio_raw=None, gpu_firmware=None, gpu_zap_dir=None, ipa_firmware=None):
     os.environ["VIOLET_ARCH"] = ARCH
     sys.path.insert(0, str(REPO / "targets/board"))
     sys.path.insert(0, str(REPO / "image/packages"))
@@ -375,7 +375,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         sys.path.insert(0, str(REPO / "targets/moto-g-pure"))
         from build_supplicant import objects as supplicant_objects
         from build_ip import objects as ip_objects
-        for source in ["modem_smem.c", "firmware_services.c", "radio_platform.c"] + (["audio_transport.c", "../ssc_wire.c", "../fastrpc_vfs.c"] if daily_audio else []):
+        for source in ["modem_smem.c", "firmware_services.c", "radio_platform.c", "qmi_cellular.c", "qmap.c", "ipa_gsi.c"] + (["audio_transport.c", "../ssc_wire.c", "../fastrpc_vfs.c"] if daily_audio else []):
             src_path = HERE / source[3:] if source.startswith("../") else wlan / source
             obj = out / (src_path.name + ".o")
             run(common + (["-DFOGONA_DAILY_AUDIO"] if daily_audio else []) + ["-DFOGONA_RADIO", "-DFOGONA_JOIN", "-DFOGONA_WPA",
@@ -512,6 +512,13 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
               file=sys.stderr)
         touch_fw_inc = 'touch_fw_blob:\ntouch_fw_blob_end:\n'
     modem_inc = 'modem_blob:\nmodem_blob_end:\n'
+    ipa_inc = 'ipa_fw_blob:\nipa_fw_blob_end:\n'
+    if ipa_firmware is not None:
+        ipa_mod = module("fogona_ipa_firmware", HERE / "ipa_firmware.py")
+        ipa_blob = out / "ipa_fw.bin"
+        ipa_mod.pack(ipa_firmware, ipa_blob)
+        ipa_inc = ('.balign 16\n.global ipa_fw_blob,ipa_fw_blob_end\n'
+                   f'ipa_fw_blob: .incbin "{ipa_blob}"\nipa_fw_blob_end:\n')
     if wlan_firmware is not None:
         modem = module("fogona_modem_firmware", HERE / "modem_firmware.py")
         modem_blob = out / "modem.bin"
@@ -631,7 +638,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         '.balign 16\n.global touch_fw_blob,touch_fw_blob_end\n'
         f'{touch_fw_inc}'
         '.balign 16\n.global modem_blob,modem_blob_end\n'
-        f'{modem_inc}{audio_inc}{fp_inc}{gpu_inc}'
+        f'{modem_inc}{ipa_inc}{audio_inc}{fp_inc}{gpu_inc}'
     )
     loader_flags = [
         cc, "--target=aarch64-none-elf", "-mcpu=cortex-a53", "-mgeneral-regs-only",
@@ -642,6 +649,8 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
     ]
     if wlan_firmware is not None:
         loader_flags += ["-DFOGONA_WLAN_LOADER", "-I", wlan]
+    if ipa_firmware is not None:
+        loader_flags += ["-DFOGONA_IPA_FIRMWARE"]
     if daily_audio:
         loader_flags.append("-DFOGONA_DAILY_AUDIO")
     if audio_bench:
@@ -727,6 +736,7 @@ def main():
                    help="bare display and touch bring-up image: no Wi-Fi, audio DSP, speakers or microphone")
     p.add_argument("--wlan-firmware", type=Path, help="the extracted WLAN firmware tar (default: the shared firmware cache)")
     p.add_argument("--audio-firmware", type=Path, help="the signed Khaje audio DSP firmware tar (default: the shared firmware cache)")
+    p.add_argument("--ipa-firmware", type=Path, help="optional signed SM6225 ipa_fws firmware tar (from extract_ipa.py)")
     p.add_argument("--audio-bench", action="store_true", help="allow bounded microphone capture and route overrides over diagnostic USB")
     p.add_argument("--speaker-acdb", type=Path, help="include the factory speaker device graph in the audio trial")
     p.add_argument("--speaker-profile", type=Path, help="use RETUS Music presets for daily speakers with WLAN, or for the standalone tone")
@@ -744,7 +754,11 @@ def main():
     elif args.wlan_firmware is not None or args.audio_firmware is None:
         # The daily image, or a Wi-Fi trial: always with the audio DSP.
         daily_inputs(args)
-    build(args.out, timeout_sec=args.timeout_sec, skip_initfs=args.skip_initfs, wlan_firmware=args.wlan_firmware, audio_firmware=args.audio_firmware, speaker_acdb=args.speaker_acdb, speaker_profile=args.speaker_profile, audio_bench=args.audio_bench, cores=args.cores, fp_probe=args.fp_probe, fp_service=args.fp_service, fp_radio_raw=args.fp_radio_raw, gpu_firmware=args.gpu_firmware, gpu_zap_dir=args.gpu_zap_dir)
+    if args.ipa_firmware is None:
+        cached_ipa = firmware_cache() / "ipa-firmware.tar"
+        if cached_ipa.exists():
+            args.ipa_firmware = cached_ipa
+    build(args.out, timeout_sec=args.timeout_sec, skip_initfs=args.skip_initfs, wlan_firmware=args.wlan_firmware, audio_firmware=args.audio_firmware, speaker_acdb=args.speaker_acdb, speaker_profile=args.speaker_profile, audio_bench=args.audio_bench, cores=args.cores, fp_probe=args.fp_probe, fp_service=args.fp_service, fp_radio_raw=args.fp_radio_raw, gpu_firmware=args.gpu_firmware, gpu_zap_dir=args.gpu_zap_dir, ipa_firmware=args.ipa_firmware)
 
 
 if __name__ == "__main__":

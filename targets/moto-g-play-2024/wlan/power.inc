@@ -60,6 +60,10 @@ static int rpm_send(struct RpmPipe pipe, unsigned command, unsigned channel, uns
     return 1;
 }
 
+static unsigned rpm_unhandled_cmd;
+static unsigned rpm_open_diag;
+static u32 ipa_rpm_diag_word;
+
 static int rpm_frame(struct RpmLink *link, unsigned *command, unsigned *channel,
                      unsigned *argument, u32 *payload, unsigned *body_bytes)
 {
@@ -82,6 +86,7 @@ static int rpm_frame(struct RpmLink *link, unsigned *command, unsigned *channel,
         if (body>128 || rpm_word(pipe,tail+12)!=0) return 0;
     } else if (*command!=0 && *command!=1 && *command!=3 && *command!=4 &&
                *command!=6 && *command!=11 && *command!=13 && *command!=15) {
+        rpm_unhandled_cmd = *command;
         rpm_print("RPM GLINK unhandled command ", *command);
         return 0;
     }
@@ -94,13 +99,23 @@ static int rpm_frame(struct RpmLink *link, unsigned *command, unsigned *channel,
     return 1;
 }
 
-static int rpm_open(struct RpmLink *link)
+static int rpm_open_ms(struct RpmLink *link, unsigned timeout_ms)
 {
     const u32 channel_name[] = {0x5f6d7072u,0x75716572u,0x73747365u,0};
-    if (!rpm_pipes(link)) return 0;
-    if (!rpm_send(link->tx,0,1,0,0,0)) return 0;
+    if (link->peer) {
+        rpm_open_diag = 1u;
+        return 1;
+    }
+    if (!rpm_pipes(link)) {
+        rpm_open_diag = 2u;
+        return 0;
+    }
+    if (!rpm_send(link->tx,0,1,0,0,0)) {
+        rpm_open_diag = 3u;
+        return 0;
+    }
     unsigned opened=0, confirmed=0;
-    u64 deadline=read_counter()+5*read_cntfrq();
+    u64 deadline=read_counter()+(read_cntfrq()*timeout_ms)/1000u;
     while (read_counter()<deadline) {
         live_usb_poll();
         unsigned cmd, channel, argument, length;
@@ -108,19 +123,69 @@ static int rpm_open(struct RpmLink *link)
         if (!rpm_frame(link,&cmd,&channel,&argument,body,&length)) continue;
         rpm_print("RPM GLINK control command/channel ", ((u64)channel<<32)|cmd);
         if (cmd==0 && channel==1) {
-            if (!rpm_send(link->tx,1,1,0,0,0)) return 0;
+            if (!rpm_send(link->tx,1,1,0,0,0)) {
+                rpm_open_diag = 3u;
+                return 0;
+            }
         } else if (cmd==1 && channel==1 && !opened) {
             opened=rpm_send(link->tx,2,RPM_LOCAL_CHANNEL,13,channel_name,4);
         } else if (cmd==2 && length==13 && body[0]==channel_name[0] &&
                    body[1]==channel_name[1] && body[2]==channel_name[2] && !(body[3]&255)) {
-            if (!rpm_send(link->tx,4,channel,0,0,0)) return 0;
+            if (!rpm_send(link->tx,4,channel,0,0,0)) {
+                rpm_open_diag = 3u;
+                return 0;
+            }
             link->peer=channel;
         } else if (cmd==4 && channel==RPM_LOCAL_CHANNEL) {
             confirmed=1;
         }
-        if (opened && confirmed && link->peer) return 1;
+        if (opened && confirmed && link->peer) {
+            rpm_open_diag = 1u;
+            return 1;
+        }
     }
+    link->peer = 0;
+    rpm_open_diag = 3u;
     return 0;
+}
+
+static int rpm_open(struct RpmLink *link)
+{
+    return rpm_open_ms(link, 5000u);
+}
+
+/* Returns 1 on RPM ACK OK, 2 on RPM "err\0" NACK, 3 on TX error / timeout. */
+static unsigned rpm_send_wait_status(struct RpmLink *link, const u32 *packet, unsigned words,
+                                     unsigned seq, unsigned timeout_ms)
+{
+    if (!rpm_send(link->tx, 9, RPM_LOCAL_CHANNEL, 0, packet, words)) return 3u;
+    u64 freq = read_cntfrq();
+    u64 deadline = read_counter() + (freq * timeout_ms) / 1000u;
+    while (read_counter() < deadline) {
+        live_usb_poll();
+        unsigned cmd, channel, value, length;
+        u32 response[32];
+        if (!rpm_frame(link, &cmd, &channel, &value, response, &length)) continue;
+        if (cmd != 9 || channel != link->peer || length < 20 || response[0] != 0x00716572 ||
+            response[1] > length - 8 || (response[1] & 3)) continue;
+        int seen = 0, error = 0;
+        unsigned end = 2 + response[1] / 4;
+        for (unsigned at = 2; at + 2 <= end;) {
+            unsigned kind = response[at], bytes = response[at + 1];
+            at += 2;
+            if (bytes > 4 * (end - at)) return 3u;
+            if (kind == 0x2367736d && bytes == 4 && response[at] == seq) seen = 1;
+            if (kind == 0x00727265) error = 1;
+            at += (bytes + 3) / 4;
+        }
+        if (seen) return error ? 2u : 1u;
+    }
+    return 3u;
+}
+
+static int rpm_send_wait_ack(struct RpmLink *link, const u32 *packet, unsigned words, unsigned seq)
+{
+    return rpm_send_wait_status(link, packet, words, seq, 3000u) == 1u;
 }
 
 static int rpm_vote(struct RpmLink *link, unsigned id, unsigned microvolts, unsigned seq, unsigned enable)
@@ -130,28 +195,7 @@ static int rpm_vote(struct RpmLink *link, unsigned id, unsigned microvolts, unsi
         52,0, 0x00716572,44, seq,0,0x616f646c,id,24,
         0x00007675,4,microvolts, 0x6e657773,4,enable,
     };
-    if (!rpm_send(link->tx,9,RPM_LOCAL_CHANNEL,0,packet,sizeof(packet)/sizeof(packet[0]))) return 0;
-    u64 deadline=read_counter()+3*read_cntfrq();
-    while (read_counter()<deadline) {
-        live_usb_poll();
-        unsigned cmd, channel, value, length;
-        u32 response[32];
-        if (!rpm_frame(link,&cmd,&channel,&value,response,&length)) continue;
-        if (cmd!=9 || channel!=link->peer || length<20 || response[0]!=0x00716572 ||
-            response[1]>length-8 || (response[1]&3)) continue;
-        int seen=0, error=0;
-        unsigned end=2+response[1]/4;
-        for (unsigned at=2; at+2<=end;) {
-            unsigned kind=response[at], bytes=response[at+1];
-            at+=2;
-            if (bytes>4*(end-at)) return 0;
-            if (kind==0x2367736d && bytes==4 && response[at]==seq) seen=1;
-            if (kind==0x00727265) error=1;
-            at+=(bytes+3)/4;
-        }
-        if (seen) return !error;
-    }
-    return 0;
+    return rpm_send_wait_ack(link, packet, sizeof(packet) / sizeof(packet[0]), seq);
 }
 
 #ifndef FOGONA_RADIO
@@ -206,7 +250,122 @@ static void wlan_show_rails(unsigned phase)
 }
 #endif
 
+static unsigned rpm_clk_vote_status(struct RpmLink *link_arg, unsigned set, unsigned type,
+                                      unsigned id, unsigned key, unsigned val, unsigned seq,
+                                      unsigned timeout_ms)
+{
+    const u32 packet[] = {
+        40u, 0u,
+        0x00716572u, 32u,
+        seq, set, type, id, 12u,
+        key, 4u, val,
+    };
+    return rpm_send_wait_status(link_arg, packet, sizeof(packet) / sizeof(packet[0]), seq, timeout_ms);
+}
+
+/* SM6225 icc-rpm (qcom_icc_rpm_set) sends "bw\0\0" KVP as 8-byte uint64_t (lo32, hi32). */
+static unsigned rpm_vote_u64_status(struct RpmLink *link_arg, unsigned set, unsigned type,
+                                      unsigned id, unsigned key, u64 val, unsigned seq,
+                                      unsigned timeout_ms)
+{
+    const u32 packet[] = {
+        44u, 0u,
+        0x00716572u, 36u,
+        seq, set, type, id, 16u,
+        key, 8u, (u32)(val & 0xffffffffu), (u32)(val >> 32),
+    };
+    return rpm_send_wait_status(link_arg, packet, sizeof(packet) / sizeof(packet[0]), seq, timeout_ms);
+}
+
 static struct RpmLink link;
+#ifdef FOGONA_RADIO
+u32 fg_ipa_rpm_diag(void)
+{
+    return ipa_rpm_diag_word |
+           (link.peer ? (1u << 31) : 0u) |
+           ((rpm_open_diag & 0x3u) << 28) |
+           ((rpm_unhandled_cmd & 0xfu) << 24);
+}
+
+int fg_ipa_clock_vote(int enable)
+{
+    static unsigned sequence = 0x490000u;
+    /* SM6225 qcom,ipa@0x5800000: core_clk <rpmcc 0x44> ("ipa") plus verified clk-smd-rpm +
+     * qnoc-bengal interconnect hops (`bmas`/`bslv` use 8-byte "bw\0\0" uint64_t KVP).
+     * Slots 0..8 map 1:1 into ipa_rpm_diag bits [23:6]; slots 9..12 set bit 30 on any != 1. */
+    static const struct { u32 type, id, key; u64 val; } bus_votes[] = {
+        { 0x316b6c63u, 0u,  0x007a484bu, 75000ull },     /* [0] clk1:0 snoc_periph_clk */
+        { 0x316b6c63u, 1u,  0x007a484bu, 75000ull },     /* [1] clk1:1 cnoc_clk (apps->ipa CNOC) */
+        { 0x316b6c63u, 2u,  0x007a484bu, 100000ull },    /* [2] clk1:2 snoc_clk (IPA AXI) */
+        { 0x326b6c63u, 0u,  0x007a484bu, 200000ull },    /* [3] clk2:0 bimc_clk (EBI1) */
+        { 0x73616d62u, 59u, 0x00007762u, 100000000ull }, /* [4] bmas:59 qxm_ipa */
+        { 0x73616d62u, 0u,  0x00007762u, 80000000ull },  /* [5] bmas:0 apps_proc */
+        { 0x766c7362u, 24u, 0x00007762u, 100000000ull }, /* [6] bslv:24 slv_snoc_bimc */
+        { 0x766c7362u, 0u,  0x00007762u, 100000000ull }, /* [7] bslv:0 ebi */
+        { 0x766c7362u, 26u, 0x00007762u, 80000000ull },  /* [8] bslv:26 qxs_imem */
+        { 0x73616d62u, 3u,  0x00007762u, 100000000ull }, /* [9] bmas:3 mas_snoc_bimc */
+        { 0x766c7362u, 25u, 0x00007762u, 80000000ull },  /* [10] bslv:25 slv_snoc_cnoc */
+        { 0x73616d62u, 21u, 0x00007762u, 80000000ull },  /* [11] bmas:21 mas_bimc_snoc */
+        { 0x766c7362u, 2u,  0x00007762u, 80000000ull },  /* [12] bslv:2 slv_bimc_snoc */
+    };
+    if (!rpm_open_ms(&link, 500u)) {
+        ipa_rpm_diag_word = 0u;
+        return 0;
+    }
+
+    if (enable) {
+        u32 diag = 0u;
+        u32 bridge_diag = 0u;
+        u32 rate_khz = 100000u;
+        unsigned st_100 = rpm_clk_vote_status(&link, 0u, 0x00617069u, 0u, 0x007a484bu,
+                                              rate_khz, ++sequence, 500u);
+        diag |= (st_100 & 3u);
+        int ipa_ok = (st_100 == 1u);
+        if (!ipa_ok) {
+            rate_khz = 80000u;
+            unsigned st_80 = rpm_clk_vote_status(&link, 0u, 0x00617069u, 0u, 0x007a484bu,
+                                                 rate_khz, ++sequence, 500u);
+            diag |= ((st_80 & 3u) << 2);
+            ipa_ok = (st_80 == 1u);
+        }
+        if (ipa_ok) {
+            unsigned st_slp = rpm_clk_vote_status(&link, 1u, 0x00617069u, 0u, 0x007a484bu,
+                                                  rate_khz, ++sequence, 150u);
+            diag |= ((st_slp & 3u) << 4);
+            for (unsigned i = 0; i < sizeof(bus_votes) / sizeof(bus_votes[0]); ++i) {
+                unsigned bs;
+                if (bus_votes[i].key == 0x00007762u) {
+                    bs = rpm_vote_u64_status(&link, 0u, bus_votes[i].type, bus_votes[i].id,
+                                             bus_votes[i].key, bus_votes[i].val,
+                                             ++sequence, 150u);
+                } else {
+                    bs = rpm_clk_vote_status(&link, 0u, bus_votes[i].type, bus_votes[i].id,
+                                             bus_votes[i].key, (u32)bus_votes[i].val,
+                                             ++sequence, 150u);
+                }
+                if (i < 9u) {
+                    diag |= ((bs & 3u) << (6u + i * 2u));
+                } else {
+                    bridge_diag |= ((bs & 3u) << ((i - 9u) * 2u));
+                    if (bs != 1u) diag |= (1u << 30);
+                }
+            }
+        }
+        ipa_rpm_diag_word = diag;
+        rpm_print("RPM IPA bridge diag  ", bridge_diag);
+        rpm_print("RPM IPA clk+bus diag ", fg_ipa_rpm_diag());
+        return ipa_ok;
+    }
+
+    unsigned st_off = rpm_clk_vote_status(&link, 0u, 0x00617069u, 0u, 0x007a484bu, 0u, ++sequence, 150u);
+    (void)rpm_clk_vote_status(&link, 1u, 0x00617069u, 0u, 0x007a484bu, 0u, ++sequence, 150u);
+    for (unsigned i = 4u; i < sizeof(bus_votes) / sizeof(bus_votes[0]); ++i) {
+        (void)rpm_vote_u64_status(&link, 0u, bus_votes[i].type, bus_votes[i].id,
+                                  bus_votes[i].key, 0ull, ++sequence, 150u);
+    }
+    return st_off == 1u;
+}
+#endif
 #if defined(FOGONA_RADIO) && defined(FOGONA_DAILY_AUDIO)
 int fg_headphone_supply(int enable)
 {

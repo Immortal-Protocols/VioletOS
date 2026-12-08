@@ -755,6 +755,7 @@ version = "0.1.0"
 dependencies = [
  "fontdue",
  "libc",
+ "miniz_oxide",
  "ring",
  "rustls",
  "webpki-roots 0.26.11",

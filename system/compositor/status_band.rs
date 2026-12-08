@@ -30,9 +30,12 @@ const FINE_W: usize = byte(10);
 const FINE_H: usize = byte(11);
 const FINE_ADV: u32 = half(12);
 const WIFI: usize = byte(14);
+const SIGNAL: usize = byte(15);
 const TIME_AT: usize = 16;
 const WIFI_AT: usize = TIME_AT + 11 * TIME_W * TIME_H;
 const FINE_AT: usize = WIFI_AT + WIFI * WIFI;
+const SIGNAL_AT: usize = FINE_AT + 10 * FINE_W * FINE_H;
+const SIGNAL_SOFT: u32 = 97;
 /// The battery (bars.js `.bat`, handoff/screens/home-search.json 'fp-band' box 310,10 24x12 r 3):
 /// its body in device px, the nub 1 px right of it (2x4, its right corners round by 1), and the
 /// share of the ink its body and nub are printed in (`color-mix(currentColor 46%)`).
@@ -69,21 +72,26 @@ fn blend(under: u32, ink: u32, a: u32) -> u32 {
     0xff00_0000 | ch(16) | ch(8) | ch(0)
 }
 
-/// The atlas cell at `at` (w x h) laid over what is under it in `ink`, its first row at screen
-/// row y and its first column at x, as far as the pen's clip lets it.
-fn glyph_over(p: &mut Pen<impl Hardware>, at: usize, w: usize, h: usize, x: u32, y: u32, ink: u32) {
+fn glyph_over_scaled(p: &mut Pen<impl Hardware>, at: usize, w: usize, h: usize, x: u32, y: u32, ink: u32, scale: u32) {
     let (y0, y1) = (y.max(p.clip.y0), (y + h as u32).min(p.clip.y1));
     for sy in y0..y1 {
         let row = at + (sy - y) as usize * w;
         let Some((first, d)) = p.span(sy, x, x + w as u32) else { continue };
         let skip = (first - x) as usize;
         for (i, px) in d.iter_mut().enumerate() {
-            let a = ATLAS.get(row + skip + i).copied().unwrap_or(0) as u32;
+            let raw = ATLAS.get(row + skip + i).copied().unwrap_or(0) as u32;
+            let a = if scale == 255 { raw } else { (raw * scale + 127) / 255 };
             if a != 0 {
                 *px = blend(*px, ink, a);
             }
         }
     }
+}
+
+/// The atlas cell at `at` (w x h) laid over what is under it in `ink`, its first row at screen
+/// row y and its first column at x, as far as the pen's clip lets it.
+fn glyph_over(p: &mut Pen<impl Hardware>, at: usize, w: usize, h: usize, x: u32, y: u32, ink: u32) {
+    glyph_over_scaled(p, at, w, h, x, y, ink, 255);
 }
 
 fn voice_bars(p: &mut Pen<impl Hardware>, x: u32, levels: &[u8; 12], color: u32) {
@@ -195,10 +203,10 @@ fn battery(p: &mut Pen<impl Hardware>, pct: u32, ink: u32, number: u32) {
     }
 }
 
-/// The band over the app's own pixels (no ground of its own): the time, Wi-Fi and the battery
-/// (status bits 0..16 the minute of the day, 16 Wi-Fi linked, 17 a battery, 18..25 its charge,
-/// 31 valid; runtime/open/trusted_ui.rs), the lamps, or while the agent's voice is live its bars,
-/// in `ink` (`band_ink`).
+/// The band over the app's own pixels (no ground of its own): the time, Wi-Fi, cellular signal
+/// and the battery (status bits 0..16 the minute of the day, 16 Wi-Fi linked, 17 a battery,
+/// 18..25 its charge, 25..28 cellular signal/bars [0=hidden, 1..5=0..4 bars], 31 valid;
+/// runtime/open/trusted_ui.rs), the lamps, or while the agent's voice is live its bars, in `ink`.
 pub fn paint_over(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, voice: &VoiceRender, ink: u32) {
     if voice.active {
         voice_bars(p, INSET, &voice.out_history, colors::ACCENT);
@@ -207,8 +215,18 @@ pub fn paint_over(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, voic
         }
     } else if status & (1 << 31) != 0 {
         time(p, (status & 0xffff).min(1439), ink);
-        if status & (1 << 16) != 0 {
+        let wifi = status & (1 << 16) != 0;
+        let cell = (status >> 25) & 7;
+        if wifi {
             glyph_over(p, WIFI_AT, WIFI, WIFI, WIFI_X, GAP, ink);
+        }
+        if cell != 0 && SIGNAL > 0 {
+            let signal_x = if wifi { WIFI_X - GAP - SIGNAL as u32 } else { WIFI_X };
+            let lit = cell.saturating_sub(1).min(4);
+            for bar in 0..4usize {
+                let scale = if (bar as u32) < lit { 255 } else { SIGNAL_SOFT };
+                glyph_over_scaled(p, SIGNAL_AT + bar * SIGNAL * SIGNAL, SIGNAL, SIGNAL, signal_x, GAP, ink, scale);
+            }
         }
         if status & (1 << 17) != 0 {
             battery(p, (status >> 18) & 0x7f, ink, number_ink(ink));

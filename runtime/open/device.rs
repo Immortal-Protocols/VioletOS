@@ -2611,6 +2611,12 @@ impl Runtime {
                 let admin = self.holds(i, Cap::WifiAdmin);
                 self.wifi.relay(admin, &mut words)
             }
+            // Cellular data modem, APN and SIM status (runtime/open/wifi.rs).
+            Some("cellular") => {
+                let admin = self.holds(i, Cap::WifiAdmin);
+                let now_s = (super::timesync::wall_ns(sys::now_ns()) / 1_000_000_000) as u32;
+                self.wifi.cellular_cmd(&mut self.fs, admin, &mut words, now_s)
+            }
             // Bring an app to the front, starting it if it is not running.
             Some("open") => match words.next() {
                 Some(path) => {

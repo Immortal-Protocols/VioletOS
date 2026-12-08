@@ -4,6 +4,9 @@
 #include "usb_schedule.h"
 #ifdef FOGONA_WLAN_LOADER
 #include "wlan/memory.h"
+#ifdef FOGONA_WLAN_LOADER
+#include "wlan/qmi_cellular.h"
+#endif
 #endif
 /* Moto G Play 2024 (fogona / Qualcomm SM6225) board wiring and live EL0 DWC3 USB
  * diagnostics for the VioletOS AArch64 supervisor.
@@ -498,6 +501,29 @@ static unsigned fg_append_kv(unsigned char *dst, unsigned pos, unsigned cap, con
   if (pos < cap) dst[pos++] = '\n';
   return pos;
 }
+static unsigned fg_append_u64(unsigned char *dst, unsigned pos, unsigned cap, unsigned long v) {
+  char tmp[24];
+  unsigned n = 0;
+  do {
+    tmp[n++] = (char)('0' + (v % 10ul));
+    v /= 10ul;
+  } while (v && n < sizeof(tmp));
+  while (n > 0u && pos < cap) dst[pos++] = (unsigned char)tmp[--n];
+  return pos;
+}
+static unsigned fg_append_i32(unsigned char *dst, unsigned pos, unsigned cap, int v) {
+  unsigned long mag = v < 0 ? (0ul - (unsigned long)(long)v) : (unsigned long)(long)v;
+  if (v < 0 && pos < cap) dst[pos++] = '-';
+  return fg_append_u64(dst, pos, cap, mag);
+}
+static unsigned fg_append_tenths(unsigned char *dst, unsigned pos, unsigned cap, int tenths) {
+  unsigned long mag = tenths < 0 ? (0ul - (unsigned long)(long)tenths) : (unsigned long)(long)tenths;
+  if (tenths < 0 && pos < cap) dst[pos++] = '-';
+  pos = fg_append_u64(dst, pos, cap, mag / 10ul);
+  if (pos < cap) dst[pos++] = '.';
+  if (pos < cap) dst[pos++] = (unsigned char)('0' + (mag % 10ul));
+  return pos;
+}
 
 static void fg_log_puts(const char *s) {
   while (*s) seL4_DebugPutChar(*s++);
@@ -909,6 +935,259 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
       dst[p++] = c;
     }
     if (p < cap) dst[p++] = '\n';
+    const volatile struct FgCellHandoff *ch =
+        (const volatile struct FgCellHandoff *)((uintptr_t)fg_wlan_status + FG_CELL_HANDOFF_OFFSET);
+    if (ch->magic == FG_CELL_HANDOFF_MAGIC) {
+      p = fg_append_kv(dst, p, cap, "cell_state   ", ch->state);
+      p = fg_append_kv(dst, p, cap, "cell_sim     ", ch->sim_state);
+      p = fg_append_kv(dst, p, cap, "cell_dms     ", ch->dms_mode);
+      p = fg_append_kv(dst, p, cap, "cell_nas     ",
+                       ((unsigned long)ch->nas_reg << 32) |
+                       ((unsigned long)(ch->rat & 0xffffu) << 16) |
+                       (ch->signal_bars & 0xffffu));
+      p = fg_append_kv(dst, p, cap, "cell_wds     ",
+                       ((unsigned long)ch->wds_up << 32) | ch->ipv4_addr);
+      p = fg_append_kv(dst, p, cap, "cell_mtu     ", ch->mtu);
+      {
+        int rsrp = (int)(int32_t)ch->rsrp_dbm;
+        int rsrq = (int)(int8_t)((ch->rf_qual_diag >> 8) & 0xffu);
+        int rssi = (int)(int8_t)(ch->rf_qual_diag & 0xffu);
+        int snr10 = (int)(int16_t)((ch->rf_qual_diag >> 16) & 0xffffu);
+        unsigned b_lte = ch->lte_band_info & 0xffffu;
+        unsigned b_raw = (ch->lte_band_info >> 16) & 0xffffu;
+        unsigned bw10 = ch->lte_bw_flags & 0xffu;
+        p = fg_append_str(dst, p, cap, "cell_rf      rsrp=");
+        p = fg_append_i32(dst, p, cap, rsrp);
+        p = fg_append_str(dst, p, cap, " rsrq=");
+        p = fg_append_i32(dst, p, cap, rsrq);
+        p = fg_append_str(dst, p, cap, " snr=");
+        p = fg_append_tenths(dst, p, cap, snr10);
+        p = fg_append_str(dst, p, cap, " rssi=");
+        p = fg_append_i32(dst, p, cap, rssi);
+        p = fg_append_str(dst, p, cap, " b=");
+        p = fg_append_u64(dst, p, cap, b_lte);
+        p = fg_append_str(dst, p, cap, " earfcn=");
+        p = fg_append_u64(dst, p, cap, ch->lte_earfcn);
+        p = fg_append_str(dst, p, cap, " bw=");
+        p = fg_append_tenths(dst, p, cap, (int)bw10);
+        if (!b_lte && b_raw) {
+          p = fg_append_str(dst, p, cap, " raw=");
+          p = fg_append_u64(dst, p, cap, b_raw);
+        }
+        if (p < cap) dst[p++] = '\n';
+        p = fg_append_str(dst, p, cap, "cell_rate    tx=");
+        p = fg_append_u64(dst, p, cap, ch->wds_cur_tx_bps);
+        p = fg_append_str(dst, p, cap, " rx=");
+        p = fg_append_u64(dst, p, cap, ch->wds_cur_rx_bps);
+        p = fg_append_str(dst, p, cap, " max_tx=");
+        p = fg_append_u64(dst, p, cap, ch->wds_max_tx_bps);
+        p = fg_append_str(dst, p, cap, " max_rx=");
+        p = fg_append_u64(dst, p, cap, ch->wds_max_rx_bps);
+        if (p < cap) dst[p++] = '\n';
+      }
+      p = fg_append_kv(dst, p, cap, "cell_flags   ", ch->flags);
+      p = fg_append_kv(dst, p, cap, "cell_tx_rx   ", ch->tx_rx);
+      p = fg_append_kv(dst, p, cap, "cell_qrtr    ",
+                       ((unsigned long)ch->qrtr_services_seen << 32) |
+                       ((unsigned long)(ch->qrtr_del_seen & 0xffffu) << 16) |
+                       (ch->glink_cont_frames & 0xffffu));
+      p = fg_append_kv(dst, p, cap, "cell_tftp    ",
+                       ((unsigned long)ch->tftp_rw_files << 32) | ch->tftp_rw_bytes);
+      p = fg_append_kv(dst, p, cap, "cell_memshare ", ch->memshare_non1);
+      p = fg_append_kv(dst, p, cap, "cell_mshare2 ",
+                       ((unsigned long)ch->memshare_diag << 32) | ch->memshare_last_bytes);
+      p = fg_append_kv(dst, p, cap, "cell_rmtfs   ", ch->rmtfs_diag);
+      p = fg_append_kv(dst, p, cap, "cell_svc_lo  ", ch->qrtr_svc_mask_lo);
+      p = fg_append_kv(dst, p, cap, "cell_svc_hi  ",
+                       ((unsigned long)ch->qrtr_extra_svcs[3] << 48) |
+                       ((unsigned long)ch->qrtr_extra_svcs[2] << 32) |
+                       ((unsigned long)ch->qrtr_extra_svcs[1] << 16) |
+                       (unsigned long)ch->qrtr_extra_svcs[0]);
+      if (ch->qrtr_extra_svcs[4] || ch->qrtr_extra_svcs[5]) {
+        p = fg_append_kv(dst, p, cap, "cell_svc_hi2 ",
+                         ((unsigned long)ch->qrtr_extra_svcs[5] << 16) |
+                         (unsigned long)ch->qrtr_extra_svcs[4]);
+      }
+      p = fg_append_kv(dst, p, cap, "cell_qrtr2   ",
+                       ((unsigned long)ch->qrtr_lookup_diag << 32) | ch->qrtr_drop_diag);
+      p = fg_append_kv(dst, p, cap, "cell_dms_cap ", ch->dms_cap_diag);
+      p = fg_append_kv(dst, p, cap, "cell_pdc     ", ch->pdc_info);
+      p = fg_append_kv(dst, p, cap, "cell_pdc2    ", ch->pdc_diag2);
+      if (ch->dms_band_cap || ch->dms_lte_bands) {
+        p = fg_append_kv(dst, p, cap, "cell_band_gw ", ch->dms_band_cap);
+        p = fg_append_kv(dst, p, cap, "cell_band_lte", ch->dms_lte_bands);
+      }
+      static const char *const cell_str_keys[6] = {
+        "cell_imei    ", "cell_iccid   ", "cell_mcc     ", "cell_mnc     ",
+        "cell_glink   ", "cell_pdc_lbl ",
+      };
+      const volatile char *cell_strs[6] = {
+        ch->imei, ch->iccid, ch->mcc, ch->mnc, ch->glink_other_ch, ch->pdc_label
+      };
+      unsigned cell_lens[6] = {
+        sizeof(ch->imei), sizeof(ch->iccid), sizeof(ch->mcc), sizeof(ch->mnc),
+        sizeof(ch->glink_other_ch), sizeof(ch->pdc_label)
+      };
+      for (unsigned k = 0; k < 6u; k++) {
+        p = fg_append_str(dst, p, cap, cell_str_keys[k]);
+        if (!cell_strs[k][0]) {
+          if (p < cap) dst[p++] = '-';
+        } else {
+          for (unsigned i = 0; i < cell_lens[k] && p < cap; i++) {
+            unsigned char c = (unsigned char)cell_strs[k][i];
+            if (!c) break;
+            dst[p++] = (c >= 0x20u && c < 0x7fu) ? c : '.';
+          }
+        }
+        if (p < cap) dst[p++] = '\n';
+      }
+      {
+        const volatile struct FgRfsPreseedHandoff *rh =
+            (const volatile struct FgRfsPreseedHandoff *)((uintptr_t)fg_wlan_status + FG_RFS_PRESEED_HANDOFF_OFFSET);
+        if (rh->magic == FG_RFS_PRESEED_HANDOFF_MAGIC) {
+          unsigned hob_kib = rh->hob_part_bytes
+              ? ((rh->hob_part_bytes >> 10) ? (rh->hob_part_bytes >> 10) : 1u) : 0u;
+          unsigned dhob_kib = rh->dhob_part_bytes
+              ? ((rh->dhob_part_bytes >> 10) ? (rh->dhob_part_bytes >> 10) : 1u) : 0u;
+          if (hob_kib > 0xfffu) hob_kib = 0xfffu;
+          if (dhob_kib > 0xfffu) dhob_kib = 0xfffu;
+          p = fg_append_kv(dst, p, cap, "cell_rfs_pre ",
+                           ((unsigned long)rh->flags << 48) |
+                           ((unsigned long)(rh->file_count & 0xffu) << 40) |
+                           ((unsigned long)(rh->runtime_hits & 0xffu) << 32) |
+                           (unsigned long)rh->total_bytes);
+          p = fg_append_kv(dst, p, cap, "cell_rfs_src ",
+                           ((unsigned long)rh->found_mask << 32) |
+                           ((unsigned long)((uint32_t)rh->persist_err & 0xffu) << 24) |
+                           ((unsigned long)hob_kib << 12) |
+                           (unsigned long)dhob_kib);
+          if (rh->runtime_hits || rh->runtime_hit_mask) {
+            p = fg_append_kv(dst, p, cap, "cell_rfs_hit ",
+                             ((unsigned long)rh->runtime_hits << 32) |
+                             (unsigned long)rh->runtime_hit_mask);
+          }
+        }
+      }
+      {
+        const volatile struct FgCellDiagHandoff *cd =
+            (const volatile struct FgCellDiagHandoff *)((uintptr_t)fg_wlan_status + FG_CELL_DIAG_HANDOFF_OFFSET);
+        if (cd->magic == FG_CELL_DIAG_HANDOFF_MAGIC) {
+          p = fg_append_kv(dst, p, cap, "cell_dms_ext ",
+                           ((unsigned long)cd->imei_valid << 48) |
+                           ((unsigned long)cd->hw_restricted_valid << 44) |
+                           ((unsigned long)(cd->hw_restricted_mode & 0xfu) << 40) |
+                           ((unsigned long)cd->offline_reason_valid << 36) |
+                           ((unsigned long)(cd->dms_set_mask & 0xfu) << 32) |
+                           ((unsigned long)cd->offline_reason << 16) |
+                           (unsigned long)(cd->miss_total & 0xffffu));
+          unsigned mc = cd->miss_count <= FG_CELL_DIAG_MISS_MAX
+              ? cd->miss_count : FG_CELL_DIAG_MISS_MAX;
+          for (unsigned i = 0; i < mc; ++i) {
+            char key[16] = "cell_miss_0  ";
+            key[10] = (char)('0' + i);
+            p = fg_append_str(dst, p, cap, key);
+            if (p < cap) dst[p++] = cd->misses[i].is_write ? 'W' : 'R';
+            if (p < cap) dst[p++] = ' ';
+            for (unsigned j = 0; j < FG_CELL_DIAG_MISS_PATH_LEN && p < cap; ++j) {
+              unsigned char c = (unsigned char)cd->misses[i].path[j];
+              if (!c) break;
+              dst[p++] = (c >= 0x20u && c < 0x7fu) ? c : '.';
+            }
+            if (p + 4u < cap) {
+              dst[p++] = ' ';
+              dst[p++] = 'x';
+              unsigned cnt = cd->misses[i].count;
+              if (cnt >= 100u) cnt = 99u;
+              if (cnt >= 10u) dst[p++] = (unsigned char)('0' + (cnt / 10u));
+              dst[p++] = (unsigned char)('0' + (cnt % 10u));
+            }
+            if (p < cap) dst[p++] = '\n';
+          }
+          unsigned wc = cd->wr_count <= FG_CELL_DIAG_WR_MAX
+              ? cd->wr_count : FG_CELL_DIAG_WR_MAX;
+          for (unsigned i = 0; i < wc; ++i) {
+            char key[16] = "cell_wr_0    ";
+            key[8] = (char)('0' + i);
+            p = fg_append_str(dst, p, cap, key);
+            for (unsigned j = 0; j < FG_CELL_DIAG_WR_NAME_LEN && p < cap; ++j) {
+              unsigned char c = (unsigned char)cd->writes[i].name[j];
+              if (!c) break;
+              dst[p++] = (c >= 0x20u && c < 0x7fu) ? c : '.';
+            }
+            if (p + 8u < cap) {
+              dst[p++] = '(';
+              unsigned sz = cd->writes[i].size;
+              unsigned div = 1u;
+              while (sz / div >= 10u) div *= 10u;
+              while (div && p + 4u < cap) {
+                dst[p++] = (unsigned char)('0' + ((sz / div) % 10u));
+                div /= 10u;
+              }
+              dst[p++] = ')';
+              dst[p++] = ':';
+              dst[p++] = ' ';
+            }
+            for (unsigned j = 0; j < FG_CELL_DIAG_WR_SNIPPET_LEN && p < cap; ++j) {
+              unsigned char c = (unsigned char)cd->writes[i].snippet[j];
+              if (!c) break;
+              dst[p++] = (c >= 0x20u && c < 0x7fu) ? c : '.';
+            }
+            if (p < cap) dst[p++] = '\n';
+          }
+        }
+      }
+    }
+    {
+      const volatile struct FgCellDiagHandoff *mcd =
+          (const volatile struct FgCellDiagHandoff *)((uintptr_t)fg_wlan_status + FG_CELL_DIAG_HANDOFF_OFFSET);
+      if (mcd->magic == FG_CELL_DIAG_HANDOFF_MAGIC &&
+          (mcd->mmi_smem_status || mcd->mmi_smem_rev || mcd->mmi_smem_radio || mcd->mmi_smem_dev[0])) {
+        p = fg_append_kv(dst, p, cap, "cell_mmi_smem ",
+                         ((unsigned long)mcd->mmi_smem_status << 32) |
+                         ((unsigned long)(mcd->mmi_smem_rev & 0xffffu) << 16) |
+                         (unsigned long)(mcd->mmi_smem_radio & 0xffffu));
+        p = fg_append_str(dst, p, cap, "cell_mmi_dev ");
+        if (!mcd->mmi_smem_dev[0]) {
+          if (p < cap) dst[p++] = '-';
+        } else {
+          for (unsigned j = 0; j < sizeof(mcd->mmi_smem_dev) && p < cap; ++j) {
+            unsigned char c = (unsigned char)mcd->mmi_smem_dev[j];
+            if (!c) break;
+            dst[p++] = (c >= 0x20u && c < 0x7fu) ? c : '.';
+          }
+        }
+        if (p < cap) dst[p++] = '\n';
+      }
+    }
+    const volatile struct FgIpaHandoff *ih =
+        (const volatile struct FgIpaHandoff *)((uintptr_t)fg_wlan_status + FG_IPA_HANDOFF_OFFSET);
+    if (ih->magic == FG_IPA_HANDOFF_MAGIC) {
+      p = fg_append_kv(dst, p, cap, "ipa_state    ", ih->state);
+      p = fg_append_kv(dst, p, cap, "ipa_clk      ", ih->clock_active);
+      p = fg_append_kv(dst, p, cap, "ipa_reset    ", ih->modem_resetting);
+      p = fg_append_kv(dst, p, cap, "ipa_wda_qmi  ",
+                       ((unsigned long)ih->wda_done << 32) | ih->ipa_qmi_done);
+      p = fg_append_kv(dst, p, cap, "ipa_gsi      ", ih->gsi_ready);
+      p = fg_append_kv(dst, p, cap, "ipa_tx_ok    ", ih->tx_ok);
+      p = fg_append_kv(dst, p, cap, "ipa_rx_ok    ", ih->rx_ok);
+      p = fg_append_kv(dst, p, cap, "ipa_errors   ", ih->errors);
+      p = fg_append_kv(dst, p, cap, "ipa_qmi_err  ", ih->last_qmi_err);
+      p = fg_append_kv(dst, p, cap, "ipa_wda_ep   ", ih->wda_mode);
+      p = fg_append_kv(dst, p, cap, "ipa_rpm_diag ", ih->rpm_diag);
+      p = fg_append_kv(dst, p, cap, "ipa_smem_reg ", ih->smem_reg);
+      p = fg_append_kv(dst, p, cap, "ipa_bcr      ", ih->bcr_val);
+      p = fg_append_kv(dst, p, cap, "ipa_loader   ", ih->loader_diag);
+      p = fg_append_kv(dst, p, cap, "ipa_qmi_diag ", ih->qmi_diag);
+      p = fg_append_kv(dst, p, cap, "ipa_hw_diag  ", ih->hw_diag);
+      p = fg_append_kv(dst, p, cap, "ipa_smp2p    ", ih->smp2p_diag);
+      p = fg_append_kv(dst, p, cap, "ipa_qmi_rx   ", ih->qmi_rx_diag);
+      p = fg_append_kv(dst, p, cap, "ipa_ch_rp    ", ih->gsi_ch_rp);
+      p = fg_append_kv(dst, p, cap, "ipa_ch_wp    ", ih->gsi_ch_wp);
+      p = fg_append_kv(dst, p, cap, "ipa_ev_rp    ", ih->gsi_ev_rp);
+      p = fg_append_kv(dst, p, cap, "ipa_ev_wp    ", ih->gsi_ev_wp);
+      p = fg_append_kv(dst, p, cap, "ipa_ch_state ", ih->gsi_ch_state);
+      p = fg_append_kv(dst, p, cap, "ipa_rx_diag  ", ih->gsi_rx_diag);
+    }
   }
 #endif
   if (fg_touch_mbox_mapped) {
@@ -1090,7 +1369,7 @@ static void fg_handle_setup(void) {
 #endif
     if (bReq == 0x51) {
       /* Status + Open Runtime log summary (chunked by wVal * 256). */
-      static unsigned char status_buf[3584];
+      static unsigned char status_buf[8192];
       unsigned total = fg_build_status(status_buf, sizeof(status_buf));
       unsigned off = (unsigned)wVal * 256u;
       unsigned len = off < total ? total - off : 0;
@@ -1657,7 +1936,7 @@ static struct {
   unsigned pa, count, bits;
   seL4_CPtr first;
   seL4_CapRights_t rights;
-} fg_radio_windows[48];
+} fg_radio_windows[64];
 static unsigned fg_radio_count;
 
 static void fg_radio_window(unsigned pa, unsigned bytes, seL4_CapRights_t rights) {
@@ -1800,6 +2079,10 @@ static void fogona_wire_devices(void) {
       device(0, FG_PA_DWC3_C000, FG_VA_DWC3_C000, 12);
       device(0, FG_PA_DWC3_D000, FG_VA_DWC3_D000, 12);
       device(0, FG_PA_QSCRATCH,  FG_VA_QSCRATCH,  12);
+#ifdef FOGONA_WLAN_LOADER
+      fg_radio_window(FG_IPA_GSI_MMIO_PA, FG_IPA_GSI_MMIO_BYTES, seL4_AllRights);
+      fg_radio_window(FG_IPA_MMIO_PA, FG_IPA_MMIO_BYTES, seL4_AllRights);
+#endif
 #ifdef FOGONA_GPU
       for (unsigned g = 0; g < sizeof(fg_gpu_low_devices) / sizeof(*fg_gpu_low_devices); g++) {
         unsigned bits = fg_gpu_low_devices[g].bits ? fg_gpu_low_devices[g].bits : 12;
@@ -1926,8 +2209,10 @@ static void fogona_wire_devices(void) {
 #ifdef FOGONA_DAILY_AUDIO
   fg_radio_window(0xc6940000u, 0x40000u, seL4_AllRights);
 #endif
+  fg_radio_window(FG_IPA_DMA_PA, FG_IPA_DMA_BYTES, seL4_AllRights);
   fg_wlan_status = (void *)0x0e050000u;
   fg_radio_window(FG_WLAN_EFS, FG_WLAN_EFS_BYTES, seL4_AllRights);
+  fg_radio_window(FG_WLAN_RFS_PRESEED_PA, FG_WLAN_RFS_PRESEED_BYTES, seL4_CanRead);
   fg_radio_window(FG_WLAN_FIRMWARE, FG_WLAN_FW_BYTES, seL4_CanRead);
 #endif
   fg_bar(2, 0xff38df82u);

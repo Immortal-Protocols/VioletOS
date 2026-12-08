@@ -208,7 +208,7 @@ pub fn sys_cap(line: &str) -> Option<Cap> {
     let mut w = line.split_whitespace();
     match (w.next()?, w.next()) {
         ("open" | "launch" | "install" | "uninstall" | "shield-agent" | "shield-link" | "shield-mode" | "shield-release" | "update", _) => Some(Cap::System),
-        ("wifi", Some("join" | "leave" | "forget")) | ("relay", Some(_)) => Some(Cap::WifiAdmin),
+        ("wifi", Some("join" | "leave" | "forget")) | ("relay", Some(_)) | ("cellular", Some("on" | "off" | "probe" | "apn" | "pin")) => Some(Cap::WifiAdmin),
         ("install-app", _) => Some(Cap::InstallApps),
         ("mic", _) => Some(Cap::Mic),
         ("location", _) => Some(Cap::Location),

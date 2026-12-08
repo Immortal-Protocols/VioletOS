@@ -1,7 +1,8 @@
 """Rasterize the trusted band's tiny status glyphs without a font engine in Display.
 
-Usage: python3 tools/build_faceplate_band.py <faceplate reference>   (writes
-system/compositor/faceplate-band.alpha; status_band.rs reads its header).
+Usage:
+  python3 tools/build_faceplate_band.py <faceplate reference>   (writes system/compositor/faceplate-band.alpha)
+  python3 tools/build_faceplate_band.py --patch-signal        (updates byte 15 + appends 4 signal bar glyphs)
 
 The band is the reference's fp-band (src/components/bars.js): the time in the caption type at
 the scale 'small' (12/16, weight 500, tracking -0.036 px) with tabular figures
@@ -16,11 +17,12 @@ outlines filled with the nonzero rule at 16 samples a pixel down and exact cover
 
 Atlas (device px, scale 2), all alpha bytes:
   header 16 bytes: b"FBA2", TIME_W, TIME_H, TIME_ADV (u16, 1/16 px), COLON_ADV (u16, 1/16 px),
-                   FINE_W, FINE_H, FINE_ADV (u16, 1/16 px), WIFI, 0
+                   FINE_W, FINE_H, FINE_ADV (u16, 1/16 px), WIFI, SIGNAL
   '0'..'9', ':' in the time type, each TIME_W x TIME_H (its line box: rows 16..48 of the band),
                    the pen at column 0, the baseline where CSS puts it in a 16 px line
   the Wi-Fi icon, WIFI x WIFI
   '0'..'9' in the fine type, each FINE_W x FINE_H (its 12 px line box), the pen at column 0
+  4 cellular signal bar masks from art.rs "signal", each SIGNAL x SIGNAL
 """
 from pathlib import Path
 import json
@@ -299,7 +301,62 @@ def baseline_in(font, size, line):
     return (line - content) / 2 + font.ascent * s
 
 
+def rasterize_rounded_rect(w, h, rx, ry, rw, rh, rad, sub=8):
+    """Exact supersampled coverage (0..255 bytes) of a rounded rectangle."""
+    out = bytearray(w * h)
+    r = min(rad, rw / 2.0, rh / 2.0)
+    x0, y0, x1, y1 = rx + r, ry + r, rx + rw - r, ry + rh - r
+    inv = 1.0 / (sub * sub)
+    for py in range(h):
+        for px in range(w):
+            hits = 0
+            for sy in range(sub):
+                cy = py + (sy + 0.5) / sub
+                if cy < ry or cy > ry + rh:
+                    continue
+                for sx in range(sub):
+                    cx = px + (sx + 0.5) / sub
+                    if cx < rx or cx > rx + rw:
+                        continue
+                    qx = max(x0 - cx, cx - x1, 0.0)
+                    qy = max(y0 - cy, cy - y1, 0.0)
+                    if qx * qx + qy * qy <= r * r:
+                        hits += 1
+            out[py * w + px] = min(255, round(hits * inv * 255))
+    return out
+
+
+def signal_bar_cells(size):
+    """Render each of the 4 'signal' bars from apps/lib/violet/src/faceplate/art.rs (24x24 viewBox)."""
+    bars = [
+        (4.0, 15.0, 3.0, 5.0, 1.0),
+        (8.5, 11.5, 3.0, 8.5, 1.0),
+        (13.0, 8.0, 3.0, 12.0, 1.0),
+        (17.5, 4.0, 3.0, 16.0, 1.0),
+    ]
+    s = size / 24.0
+    cells = bytearray()
+    for x, y, w, h, r in bars:
+        cells.extend(rasterize_rounded_rect(size, size, x * s, y * s, w * s, h * s, r * s))
+    return cells
+
+
 def main():
+    atlas_path = ROOT / "system/compositor/faceplate-band.alpha"
+    if len(sys.argv) >= 2 and sys.argv[1] == "--patch-signal":
+        existing = bytearray(atlas_path.read_bytes())
+        assert existing[:4] == b"FBA2", "expected FBA2 atlas"
+        time_w, tline, _, _, fine_w, fline, _, wifi, _ = struct.unpack("<BBHHBBHBB", existing[4:16])
+        base_len = 16 + 11 * time_w * tline + wifi * wifi + 10 * fine_w * fline
+        assert len(existing) >= base_len
+        signal = wifi
+        atlas = bytearray(existing[:base_len])
+        atlas[15] = signal
+        atlas.extend(signal_bar_cells(signal))
+        atlas_path.write_bytes(atlas)
+        print(f"patched signal={signal} ({len(atlas)} bytes)")
+        return
+
     icons = json.loads((Path(sys.argv[1]) / "handoff/data/icons.json").read_text())
     font = Font(FONT)
     tnum = font.feature_map("tnum")
@@ -318,8 +375,9 @@ def main():
     fbase = baseline_in(font, fsize, fline)
     fine_w = math.ceil(fine_adv) + 1
     wifi = 16 * SCALE
+    signal = wifi
     header = b"FBA2" + struct.pack("<BBHHBBHBB", time_w, tline, round(time_adv * 16), round(colon_adv * 16),
-                                   fine_w, fline, round(fine_adv * 16), wifi, 0)
+                                   fine_w, fline, round(fine_adv * 16), wifi, signal)
     atlas = bytearray(header)
     for c in "0123456789:":
         g = digit(c) if c != ":" else font.cmap[ord(c)]
@@ -340,9 +398,10 @@ def main():
     for c in "0123456789":
         cell = glyph_cell(font, digit(c), fsize, fine_w, fline, fbase)
         atlas.extend(cell)
+    atlas.extend(signal_bar_cells(signal))
     print(f"time advance {time_adv:.3f}, colon {colon_adv:.3f}, cell {time_w}x{tline}, baseline {base:.3f}")
     print(f"fine advance {fine_adv:.3f}, cell {fine_w}x{fline}, baseline {fbase:.3f}; {len(atlas)} bytes")
-    (ROOT / "system/compositor/faceplate-band.alpha").write_bytes(atlas)
+    atlas_path.write_bytes(atlas)
 
 
 if __name__ == "__main__":

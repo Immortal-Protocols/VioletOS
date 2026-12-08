@@ -121,6 +121,7 @@ pub fn run() -> ! {
                     Message::result(2)
                 }
             }
+            (GET | EXECUTE, CELLULAR) => Message::error(OFFLINE),
             _ => Message::error(OFFLINE),
         }
     })

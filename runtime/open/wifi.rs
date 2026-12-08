@@ -118,6 +118,183 @@ pub struct Wifi {
     keys: (u8, u8),
     /// The wall clock at the last tick (Unix seconds), for 802.1X joins.
     wall_s: u64,
+    /// Cellular modem, auto-APN, and status snapshot.
+    cell: Cellular,
+}
+
+/// Persisted cellular configuration: enabled=0|1|2, manual=0|1, apn=NAME, ip=4|6|46.
+pub const CELLULAR_SAVED: &str = "/data/cellular";
+const CELLULAR_POLL_NS: u64 = 2_000_000_000;
+const CELLULAR_UNSUPPORTED_BACKOFF_NS: u64 = 30_000_000_000;
+const CELLULAR_FALLBACK_NS: u64 = 8_000_000_000;
+
+#[derive(Clone, Copy, PartialEq)]
+enum CellStep {
+    Page0,
+    Page1,
+    Page2,
+    SetEnable,
+    SetApn,
+}
+
+struct Cellular {
+    available: bool,
+    bg_enabled: bool,
+    enabled: bool,
+    probe_only: bool,
+    default_route: bool,
+    clat: bool,
+    nas_reg: u8,
+    ps_attached: bool,
+    roaming: bool,
+    slot_present: bool,
+    sim_state: u8,
+    state: u8,
+    rat: u8,
+    bars: u8,
+    wds_up: u8,
+    ip_family: u8,
+    rsrp_dbm: i16,
+    rssi_dbm: i16,
+    mtu: u16,
+    last_wds_err: u16,
+    ipv4: u32,
+    mcc: [u8; 4],
+    mnc: [u8; 4],
+    mnc_len: u8,
+    op_name: String,
+    apn: String,
+    iccid: String,
+    restored: bool,
+    pending_actions: bool,
+    desired_enabled: u8,
+    manual_apn: Option<(String, u8)>,
+    auto_applied_plmn: Option<String>,
+    fallback_used: bool,
+    fallback_since_ns: u64,
+    next_poll_ns: u64,
+    job: Option<(CellStep, u32)>,
+    queue: VecDeque<(CellStep, Message)>,
+}
+
+impl Default for Cellular {
+    fn default() -> Self {
+        Self {
+            available: false,
+            bg_enabled: false,
+            enabled: false,
+            probe_only: false,
+            default_route: false,
+            clat: false,
+            nas_reg: 0,
+            ps_attached: false,
+            roaming: false,
+            slot_present: false,
+            sim_state: 0,
+            state: 0,
+            rat: 0,
+            bars: 0,
+            wds_up: 0,
+            ip_family: 0,
+            rsrp_dbm: 0,
+            rssi_dbm: 0,
+            mtu: 0,
+            last_wds_err: 0,
+            ipv4: 0,
+            mcc: [0; 4],
+            mnc: [0; 4],
+            mnc_len: 0,
+            op_name: String::new(),
+            apn: String::new(),
+            iccid: String::new(),
+            restored: false,
+            pending_actions: false,
+            desired_enabled: 1,
+            manual_apn: None,
+            auto_applied_plmn: None,
+            fallback_used: false,
+            fallback_since_ns: 0,
+            next_poll_ns: 0,
+            job: None,
+            queue: VecDeque::new(),
+        }
+    }
+}
+
+/// Auto-APN lookup table by SIM MCC/MNC: returns (primary_apn, primary_ip_family, fallback_apn, fallback_ip_family).
+pub fn lookup_apn(mcc: &str, mnc: &str) -> (&'static str, u8, &'static str, u8) {
+    match (mcc, mnc) {
+        ("310", "260" | "240" | "160" | "200" | "210" | "220" | "230" | "250" | "270" | "310" | "490" | "580" | "660" | "800") => {
+            ("fast.t-mobile.com", 6, "wholesale", 4)
+        }
+        ("310", "410" | "280" | "380" | "560" | "170") => ("nxtgenphone", 46, "phone", 4),
+        ("311", "480") | ("310", "012") => ("vzwinternet", 46, "vzwinternet", 4),
+        ("001", "01" | "001") => ("fast.t-mobile.com", 6, "wholesale", 4),
+        _ => ("fast.t-mobile.com", 46, "wholesale", 4),
+    }
+}
+
+pub fn parse_cellular_saved(text: &str) -> (u8, Option<(String, u8)>) {
+    let mut enabled = 1u8;
+    let mut manual = false;
+    let mut apn = String::new();
+    let mut ip = 6u8;
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let v = v.trim();
+        match k.trim() {
+            "enabled" => enabled = v.parse::<u8>().ok().filter(|&x| x <= 2).unwrap_or(1),
+            "manual" => manual = v == "1" || v == "true",
+            "apn" => apn = String::from(v),
+            "ip" => {
+                ip = match v {
+                    "4" | "v4" => 4,
+                    "6" | "v6" => 6,
+                    "46" | "v4v6" | "dual" => 46,
+                    _ => ip,
+                };
+            }
+            _ => {}
+        }
+    }
+    let override_apn = (manual && !apn.is_empty()).then_some((apn, ip));
+    (enabled, override_apn)
+}
+
+fn format_cellular_saved(enabled: u8, manual_apn: Option<&(String, u8)>) -> String {
+    match manual_apn {
+        Some((apn, ip)) => format!("enabled={}\nmanual=1\napn={}\nip={}\n", enabled, apn, ip),
+        None => format!("enabled={}\nmanual=0\n", enabled),
+    }
+}
+
+fn cstr_trim(bytes: &[u8]) -> &str {
+    let n = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    core::str::from_utf8(&bytes[..n]).unwrap_or("")
+}
+
+fn cell_apn_msg(apn: &str, fam: u8) -> Message {
+    let mut m = Message::new(EXECUTE, CELLULAR, CELL_CMD_SET_APN).with_arg(u32::from(fam));
+    m.put_text(&apn.as_bytes()[..apn.len().min(39)]);
+    m
+}
+
+fn cell_enable_msg(mode: u8) -> Message {
+    Message::new(EXECUTE, CELLULAR, CELL_CMD_SET_ENABLED).with_arg(u32::from(mode))
+}
+
+fn request_msg(m: Message) -> Message {
+    let r = m.call(sys::SLOT_RUNTIME);
+    if r.op != OK {
+        return Message::error(r.op);
+    }
+    loop {
+        let p = Message::new(POLL, 0, r.value).call(sys::SLOT_RUNTIME);
+        if p.op != BUSY {
+            return p;
+        }
+        sys::pause();
+    }
 }
 
 /// The Phone Internet pairing Settings keeps: "on CODE" or "off CODE".
@@ -352,6 +529,9 @@ impl Wifi {
                     }
                 }
             }
+            if self.cell.job.is_some() {
+                return;
+            }
             let Some((step, m)) = self.queue.pop_front() else { return };
             match submit(m) {
                 Ok(ticket) => self.job = Some((step, ticket)),
@@ -410,6 +590,7 @@ impl Wifi {
                 }
             }
         }
+        self.tick_cellular(fs, now);
         if self.job.is_some() || self.auto.paused || now < self.auto.next_ns {
             return;
         }
@@ -702,5 +883,550 @@ impl Wifi {
             }
             Some(_) => String::from("error usage: relay [on CODE|off]\n"),
         }
+    }
+
+    /// Cellular signal state and bars (0 hidden, 1..=5 => 0..4 bars) for status_band.rs.
+    pub(super) fn cell_band_bits(&self) -> u32 {
+        if !self.cell.available || !self.cell.enabled {
+            return 0;
+        }
+        if self.cell.nas_reg == 1 || self.cell.wds_up != 0 {
+            1 + u32::from(self.cell.bars.min(4))
+        } else if self.cell.sim_state == 4 {
+            1
+        } else {
+            0
+        }
+    }
+
+    fn apply_cell_page0(&mut self, r0: &Message) -> bool {
+        if r0.op == BUSY {
+            return false;
+        }
+        if r0.op != OK {
+            self.cell.available = false;
+            return false;
+        }
+        self.cell.available = r0.value & CELL_FLAG_AVAILABLE != 0;
+        if self.cell.available {
+            self.cell.bg_enabled = true;
+        }
+        self.cell.sim_state = (r0.value & 0xf) as u8;
+        self.cell.bars = ((r0.value >> 4) & 7) as u8;
+        self.cell.enabled = r0.value & CELL_FLAG_ENABLED != 0;
+        self.cell.nas_reg = if r0.value & CELL_FLAG_NAS_REG != 0 { 1 } else { 0 };
+        self.cell.ps_attached = r0.value & CELL_FLAG_PS != 0;
+        self.cell.wds_up = (if r0.value & CELL_FLAG_WDS_V4 != 0 { 1 } else { 0 })
+            | (if r0.value & CELL_FLAG_WDS_V6 != 0 { 2 } else { 0 });
+        self.cell.clat = r0.value & CELL_FLAG_CLAT != 0;
+        self.cell.default_route = r0.value & CELL_FLAG_DEFAULT != 0;
+        self.cell.probe_only = r0.value & CELL_FLAG_PROBE_ONLY != 0;
+        self.cell.ip_family = match (r0.value >> 16) & 3 {
+            1 => 4,
+            2 => 6,
+            3 => 46,
+            _ => 0,
+        };
+        self.cell.state = ((r0.value >> 18) & 0xf) as u8;
+        self.cell.rat = ((r0.value >> 22) & 0xf) as u8;
+        self.cell.roaming = r0.value & (1 << 26) != 0;
+        self.cell.slot_present = r0.value & (1 << 27) != 0;
+        self.cell.rsrp_dbm = (r0.arg & 0xffff) as i16;
+        self.cell.mtu = (r0.arg >> 16) as u16;
+        self.cell.mcc = [r0.data[0], r0.data[1], r0.data[2], 0];
+        self.cell.mnc_len = r0.data[3];
+        let mlen = usize::from(self.cell.mnc_len).min(3);
+        self.cell.mnc = [r0.data[4], r0.data[5], r0.data[6], 0];
+        if mlen > 0 && mlen < 4 {
+            self.cell.mnc[mlen] = 0;
+        }
+        if self.cell.nas_reg == 0 {
+            self.cell.nas_reg = r0.data[7];
+        }
+        self.cell.op_name = String::from(cstr_trim(&r0.data[8..32]));
+        self.cell.ipv4 = u32::from_le_bytes(r0.tail[0..4].try_into().unwrap());
+        self.cell.rssi_dbm = i16::from_le_bytes(r0.tail[4..6].try_into().unwrap());
+        self.cell.last_wds_err = u16::from_le_bytes(r0.tail[6..8].try_into().unwrap());
+        true
+    }
+
+    fn apply_cell_page1(&mut self, r1: &Message) {
+        if r1.op == OK {
+            let mut apn_bytes = [0u8; 40];
+            apn_bytes[..32].copy_from_slice(&r1.data);
+            apn_bytes[32..].copy_from_slice(&r1.tail);
+            self.cell.apn = String::from(cstr_trim(&apn_bytes));
+        }
+    }
+
+    fn apply_cell_page2(&mut self, r2: &Message) {
+        if r2.op == OK && r2.value & 1 != 0 {
+            self.cell.iccid = String::from(cstr_trim(&r2.data[0..24]));
+        }
+    }
+
+    fn drain_cell_for_sync(&mut self) -> bool {
+        self.poll();
+        let mut spins = 0u32;
+        while self.cell.job.is_some() && spins < 200 {
+            if self.poll_cell() {
+                break;
+            }
+            sys::pause();
+            spins += 1;
+        }
+        self.job.is_none() && self.cell.job.is_none()
+    }
+
+    fn exec_cell_cmd(&mut self, step: CellStep, m: Message) -> bool {
+        if !self.drain_cell_for_sync() {
+            self.cell.queue.push_back((step, m));
+            return true;
+        }
+        let r = request_msg(m);
+        if r.op == OK {
+            true
+        } else if r.op == BUSY {
+            self.cell.queue.push_back((step, m));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn refresh_cellular(&mut self) -> bool {
+        if !self.drain_cell_for_sync() {
+            if !self.cell.queue.iter().any(|(s, _)| *s == CellStep::Page0) {
+                self.cell.queue.push_back((CellStep::Page0, Message::new(GET, CELLULAR, 0)));
+            }
+            return self.cell.available;
+        }
+        let r0 = request(GET, CELLULAR, 0);
+        if r0.op == BUSY {
+            return self.cell.available;
+        }
+        if !self.apply_cell_page0(&r0) {
+            return false;
+        }
+        let r1 = request(GET, CELLULAR, 1);
+        self.apply_cell_page1(&r1);
+        if self.cell.iccid.is_empty() && self.cell.slot_present {
+            let r2 = request(GET, CELLULAR, 2);
+            self.apply_cell_page2(&r2);
+        }
+        true
+    }
+
+    /// Drive any queued non-blocking cellular IPC step without ever spinning on BUSY
+    /// or colliding with Wi-Fi on Router's single RADIO_LANE job slot.
+    fn poll_cell(&mut self) -> bool {
+        loop {
+            if let Some((step, ticket)) = self.cell.job {
+                let p = Message::new(POLL, 0, ticket).call(sys::SLOT_RUNTIME);
+                if p.op == BUSY {
+                    return false;
+                }
+                self.cell.job = None;
+                match step {
+                    CellStep::Page0 => {
+                        if p.op == BUSY {
+                            return false;
+                        }
+                        self.cell.pending_actions = true;
+                        if !self.apply_cell_page0(&p) {
+                            self.cell.queue.clear();
+                            return true;
+                        }
+                        if self.cell.available {
+                            self.cell.queue.push_back((CellStep::Page1, Message::new(GET, CELLULAR, 1)));
+                            if self.cell.iccid.is_empty() && self.cell.slot_present {
+                                self.cell.queue.push_back((CellStep::Page2, Message::new(GET, CELLULAR, 2)));
+                            }
+                        }
+                    }
+                    CellStep::Page1 => self.apply_cell_page1(&p),
+                    CellStep::Page2 => self.apply_cell_page2(&p),
+                    CellStep::SetEnable | CellStep::SetApn => {}
+                }
+            }
+            if self.job.is_some() {
+                return false;
+            }
+            let Some((step, m)) = self.cell.queue.pop_front() else {
+                return true;
+            };
+            match submit(m) {
+                Ok(ticket) => self.cell.job = Some((step, ticket)),
+                Err(BUSY) => {
+                    self.cell.queue.push_front((step, m));
+                    return false;
+                }
+                Err(_) if step == CellStep::Page0 => {
+                    self.cell.available = false;
+                    self.cell.pending_actions = true;
+                    self.cell.queue.clear();
+                    return true;
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    fn tick_cellular(&mut self, fs: &Files, now: u64) {
+        if !cfg!(fogona_board) && !self.cell.bg_enabled {
+            if fs.contents(CELLULAR_SAVED).is_none() {
+                return;
+            }
+            self.cell.bg_enabled = true;
+        }
+        if !self.poll_cell() {
+            return;
+        }
+        if !self.cell.pending_actions && now >= self.cell.next_poll_ns {
+            self.cell.next_poll_ns = now + CELLULAR_POLL_NS;
+            self.cell.queue.push_back((CellStep::Page0, Message::new(GET, CELLULAR, 0)));
+            if !self.poll_cell() {
+                return;
+            }
+        }
+        if !core::mem::take(&mut self.cell.pending_actions) {
+            return;
+        }
+        if !self.cell.available {
+            self.cell.next_poll_ns = now + CELLULAR_UNSUPPORTED_BACKOFF_NS;
+            return;
+        }
+        self.cell.next_poll_ns = now + CELLULAR_POLL_NS;
+        let mut pushed = false;
+        if !self.cell.restored {
+            self.cell.restored = true;
+            if let Some(saved) = fs.contents(CELLULAR_SAVED).and_then(|d| core::str::from_utf8(d).ok()) {
+                let (en, manual) = parse_cellular_saved(saved);
+                self.cell.desired_enabled = en;
+                self.cell.manual_apn = manual;
+                let cur_mode = if self.cell.probe_only { 2 } else if self.cell.enabled { 1 } else { 0 };
+                if en != cur_mode {
+                    self.cell.queue.push_back((CellStep::SetEnable, cell_enable_msg(en)));
+                    pushed = true;
+                }
+                if let Some((ref apn, ip)) = self.cell.manual_apn {
+                    self.cell.queue.push_back((CellStep::SetApn, cell_apn_msg(apn, ip)));
+                    pushed = true;
+                }
+            }
+        }
+
+        if self.cell.manual_apn.is_none() && self.cell.desired_enabled == 1 {
+            let mcc = cstr_trim(&self.cell.mcc);
+            let mnc = cstr_trim(&self.cell.mnc);
+            if !mcc.is_empty() && !mnc.is_empty() {
+                let plmn = format!("{mcc}-{mnc}");
+                let (apn, fam, fb_apn, fb_fam) = lookup_apn(mcc, mnc);
+                if self.cell.auto_applied_plmn.as_deref() != Some(plmn.as_str()) {
+                    if self.cell.apn != apn || self.cell.ip_family != fam {
+                        self.cell.queue.push_back((CellStep::SetApn, cell_apn_msg(apn, fam)));
+                        pushed = true;
+                    }
+                    self.cell.auto_applied_plmn = Some(plmn);
+                    self.cell.fallback_used = false;
+                    self.cell.fallback_since_ns = 0;
+                } else if !self.cell.fallback_used
+                    && self.cell.enabled
+                    && self.cell.sim_state == 4
+                    && self.cell.nas_reg == 1
+                    && self.cell.wds_up == 0
+                    && self.cell.last_wds_err != 0
+                {
+                    if self.cell.fallback_since_ns == 0 {
+                        self.cell.fallback_since_ns = now;
+                    } else if now.saturating_sub(self.cell.fallback_since_ns) >= CELLULAR_FALLBACK_NS {
+                        self.cell.fallback_used = true;
+                        self.cell.queue.push_back((CellStep::SetApn, cell_apn_msg(fb_apn, fb_fam)));
+                        pushed = true;
+                    }
+                } else {
+                    self.cell.fallback_since_ns = 0;
+                }
+            }
+        }
+        if pushed {
+            self.cell.queue.push_back((CellStep::Page0, Message::new(GET, CELLULAR, 0)));
+            let _ = self.poll_cell();
+            self.cell.pending_actions = false;
+        }
+    }
+
+    pub fn cellular_cmd(
+        &mut self,
+        fs: &mut Files,
+        admin: bool,
+        words: &mut core::str::SplitWhitespace,
+        now_s: u32,
+    ) -> String {
+        let sub = words.next();
+        if matches!(sub, Some("on" | "off" | "probe" | "apn" | "pin")) && !admin {
+            return String::from("error denied: only Settings changes cellular\n");
+        }
+        match sub {
+            None | Some("state") => {
+                self.refresh_cellular();
+                let c = &self.cell;
+                let sim = match c.sim_state {
+                    1 => "present",
+                    2 => "pin",
+                    3 => "puk",
+                    4 => "ready",
+                    5 => "error",
+                    _ => "absent",
+                };
+                let state = match c.state {
+                    1 => "probing",
+                    2 => "pin",
+                    3 => "attaching",
+                    4 => "connecting",
+                    5 => "online",
+                    6 => "error",
+                    _ => "idle",
+                };
+                let reg = match c.nas_reg {
+                    1 => if c.roaming { "roaming" } else { "home" },
+                    2 => "searching",
+                    3 => "denied",
+                    _ => "none",
+                };
+                let rat = if c.rat == 8 { "lte" } else if c.rat == 0 { "none" } else { "other" };
+                let ip = match c.ip_family {
+                    4 => "v4",
+                    6 => "v6",
+                    46 => "v4v6",
+                    _ => "auto",
+                };
+                let mcc = cstr_trim(&c.mcc);
+                let mnc = cstr_trim(&c.mnc);
+                let plmn = if mcc.is_empty() { String::from("-") } else { format!("{mcc}-{mnc}") };
+                let ip4 = c.ipv4;
+                format!(
+                    "available={} enabled={} probe={} default={} state={} sim={} reg={} ps={} rat={} bars={} rsrp={} rssi={} plmn={} carrier={} apn={} ip={} wds={} clat={} mtu={} v4={}.{}.{}.{} wds_err={} iccid={}\n",
+                    c.available as u8,
+                    c.enabled as u8,
+                    c.probe_only as u8,
+                    c.default_route as u8,
+                    state,
+                    sim,
+                    reg,
+                    c.ps_attached as u8,
+                    rat,
+                    c.bars,
+                    c.rsrp_dbm,
+                    c.rssi_dbm,
+                    plmn,
+                    hex(c.op_name.as_bytes()),
+                    c.apn,
+                    ip,
+                    c.wds_up,
+                    c.clat as u8,
+                    c.mtu,
+                    (ip4 >> 24) & 255,
+                    (ip4 >> 16) & 255,
+                    (ip4 >> 8) & 255,
+                    ip4 & 255,
+                    c.last_wds_err,
+                    c.iccid,
+                )
+            }
+            Some("info") => {
+                if !self.drain_cell_for_sync() {
+                    return String::from("busy\n");
+                }
+                if !self.refresh_cellular() {
+                    return String::from("unavailable\n");
+                }
+                let r2 = request(GET, CELLULAR, 2);
+                let r3 = request(GET, CELLULAR, 3);
+                let r4 = request(GET, CELLULAR, 4);
+                let (iccid, imsi) = if r2.op == OK {
+                    let mut ib = [0u8; 16];
+                    ib[..8].copy_from_slice(&r2.data[24..32]);
+                    ib[8..].copy_from_slice(&r2.tail);
+                    (
+                        String::from(cstr_trim(&r2.data[0..24])),
+                        String::from(cstr_trim(&ib)),
+                    )
+                } else {
+                    (String::new(), String::new())
+                };
+                let v6_hex = if r3.op == OK { hex(&r3.data[0..16]) } else { String::new() };
+                let dns6_hex = if r3.op == OK { hex(&r3.data[16..32]) } else { String::new() };
+                let nat64_hex = if r4.op == OK { hex(&r4.data[0..16]) } else { String::new() };
+                let clat_v6 = if r4.op == OK { hex(&r4.data[16..32]) } else { String::new() };
+                let nat64_len = if r4.op == OK { (r4.value >> 8) & 0xff } else { 0 };
+                format!(
+                    "iccid={} imsi={} v6={} dns6={} nat64={}/{} clat_v6={}\n",
+                    iccid, imsi, v6_hex, dns6_hex, nat64_hex, nat64_len, clat_v6
+                )
+            }
+            Some("on") => {
+                if !self.exec_cell_cmd(CellStep::SetEnable, cell_enable_msg(1)) {
+                    return String::from("error unavailable\n");
+                }
+                self.cell.desired_enabled = 1;
+                self.cell.enabled = true;
+                self.cell.probe_only = false;
+                if let Some(f) = fs.writable(CELLULAR_SAVED, true, true, now_s) {
+                    *f = format_cellular_saved(1, self.cell.manual_apn.as_ref()).into_bytes();
+                }
+                self.refresh_cellular();
+                String::from("ok\n")
+            }
+            Some("off") => {
+                if !self.exec_cell_cmd(CellStep::SetEnable, cell_enable_msg(0)) {
+                    return String::from("error unavailable\n");
+                }
+                self.cell.desired_enabled = 0;
+                self.cell.enabled = false;
+                self.cell.probe_only = false;
+                if let Some(f) = fs.writable(CELLULAR_SAVED, true, true, now_s) {
+                    *f = format_cellular_saved(0, self.cell.manual_apn.as_ref()).into_bytes();
+                }
+                self.refresh_cellular();
+                String::from("ok\n")
+            }
+            Some("probe") => {
+                if !self.exec_cell_cmd(CellStep::SetEnable, cell_enable_msg(2)) {
+                    return String::from("error unavailable\n");
+                }
+                self.cell.desired_enabled = 2;
+                self.cell.enabled = false;
+                self.cell.probe_only = true;
+                if let Some(f) = fs.writable(CELLULAR_SAVED, true, true, now_s) {
+                    *f = format_cellular_saved(2, self.cell.manual_apn.as_ref()).into_bytes();
+                }
+                self.refresh_cellular();
+                String::from("ok\n")
+            }
+            Some("apn") => {
+                let Some(arg) = words.next() else {
+                    return String::from("error usage: cellular apn [auto|APN [v4|v6|v4v6]]\n");
+                };
+                if arg == "auto" {
+                    self.cell.manual_apn = None;
+                    self.cell.auto_applied_plmn = None;
+                    self.cell.fallback_used = false;
+                    self.refresh_cellular();
+                    let mcc = cstr_trim(&self.cell.mcc);
+                    let mnc = cstr_trim(&self.cell.mnc);
+                    let (apn, fam, _, _) = lookup_apn(mcc, mnc);
+                    if !self.exec_cell_cmd(CellStep::SetApn, cell_apn_msg(apn, fam)) {
+                        return String::from("error unavailable\n");
+                    }
+                    if let Some(f) = fs.writable(CELLULAR_SAVED, true, true, now_s) {
+                        *f = format_cellular_saved(self.cell.desired_enabled, None).into_bytes();
+                    }
+                    self.refresh_cellular();
+                    return String::from("ok\n");
+                }
+                if arg.len() > 39 || !arg.bytes().all(|b| b.is_ascii_graphic()) {
+                    return String::from("error invalid apn\n");
+                }
+                let fam = match words.next() {
+                    Some("4" | "v4") => 4u8,
+                    Some("6" | "v6") => 6u8,
+                    Some("46" | "v4v6" | "dual") => 46u8,
+                    Some(_) => return String::from("error usage: cellular apn APN [v4|v6|v4v6]\n"),
+                    None if arg == "wholesale" => 4u8,
+                    None if arg == "fast.t-mobile.com" => 6u8,
+                    None => 46u8,
+                };
+                if !self.exec_cell_cmd(CellStep::SetApn, cell_apn_msg(arg, fam)) {
+                    return String::from("error unavailable\n");
+                }
+                let pair = (String::from(arg), fam);
+                self.cell.manual_apn = Some(pair.clone());
+                if let Some(f) = fs.writable(CELLULAR_SAVED, true, true, now_s) {
+                    *f = format_cellular_saved(self.cell.desired_enabled, Some(&pair)).into_bytes();
+                }
+                self.refresh_cellular();
+                String::from("ok\n")
+            }
+            Some("pin") => {
+                let Some(pin) = words.next().filter(|p| (4..=8).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_digit())) else {
+                    return String::from("error usage: cellular pin DIGITS\n");
+                };
+                if !self.drain_cell_for_sync() {
+                    return String::from("error busy\n");
+                }
+                let mut m = Message::new(EXECUTE, CELLULAR, CELL_CMD_SET_PIN);
+                m.data[..pin.len()].copy_from_slice(pin.as_bytes());
+                let r = request_msg(m);
+                if r.op == OK { String::from("ok\n") } else if r.op == BUSY { String::from("error busy\n") } else { String::from("error unavailable\n") }
+            }
+            Some(_) => String::from("error usage: cellular [state|info|on|off|probe|apn [auto|APN [v4|v6|v4v6]]|pin DIGITS]\n"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod cell_tests {
+    use super::*;
+
+    #[test]
+    fn apn_lookup_maps_tmobile_mvno_att_verizon_and_unknown() {
+        assert_eq!(lookup_apn("310", "260"), ("fast.t-mobile.com", 6, "wholesale", 4));
+        assert_eq!(lookup_apn("310", "240"), ("fast.t-mobile.com", 6, "wholesale", 4));
+        assert_eq!(lookup_apn("310", "410"), ("nxtgenphone", 46, "phone", 4));
+        assert_eq!(lookup_apn("311", "480"), ("vzwinternet", 46, "vzwinternet", 4));
+        assert_eq!(lookup_apn("999", "99"), ("fast.t-mobile.com", 46, "wholesale", 4));
+    }
+
+    #[test]
+    fn saved_cellular_config_roundtrips_manual_and_auto_modes() {
+        let manual = (String::from("wholesale"), 4);
+        let text = format_cellular_saved(1, Some(&manual));
+        assert_eq!(parse_cellular_saved(&text), (1, Some(manual)));
+
+        let probe_auto = format_cellular_saved(2, None);
+        assert_eq!(parse_cellular_saved(&probe_auto), (2, None));
+        assert_eq!(parse_cellular_saved("enabled=0\nmanual=1\napn=fast.t-mobile.com\nip=v4v6\n"),
+            (0, Some((String::from("fast.t-mobile.com"), 46))));
+    }
+
+    #[test]
+    fn cell_band_bits_track_availability_sim_and_registration_bars() {
+        let mut w = Wifi::default();
+        assert_eq!(w.cell_band_bits(), 0);
+        w.cell.available = true;
+        w.cell.enabled = true;
+        assert_eq!(w.cell_band_bits(), 0);
+        w.cell.sim_state = 4;
+        assert_eq!(w.cell_band_bits(), 1);
+        w.cell.nas_reg = 1;
+        w.cell.bars = 3;
+        assert_eq!(w.cell_band_bits(), 4);
+        w.cell.bars = 9;
+        assert_eq!(w.cell_band_bits(), 5);
+        w.cell.enabled = false;
+        assert_eq!(w.cell_band_bits(), 0);
+    }
+
+    #[test]
+    fn busy_page0_reply_preserves_cellular_availability_while_offline_clears_it() {
+        let mut w = Wifi::default();
+        let mut ok = Message::result(CELL_FLAG_AVAILABLE | CELL_FLAG_ENABLED | CELL_FLAG_NAS_REG | (3 << 4) | 4);
+        ok.data[..3].copy_from_slice(b"310");
+        ok.data[3] = 3;
+        ok.data[4..7].copy_from_slice(b"260");
+        assert!(w.apply_cell_page0(&ok));
+        assert!(w.cell.available);
+        assert_eq!(w.cell_band_bits(), 4);
+
+        // Transient RADIO_LANE BUSY contention must not hide Mobile data or drop bars.
+        assert!(!w.apply_cell_page0(&Message::error(BUSY)));
+        assert!(w.cell.available);
+        assert_eq!(w.cell_band_bits(), 4);
+
+        // Explicit OFFLINE from Radio clears cellular availability cleanly.
+        assert!(!w.apply_cell_page0(&Message::error(OFFLINE)));
+        assert!(!w.cell.available);
+        assert_eq!(w.cell_band_bits(), 0);
     }
 }

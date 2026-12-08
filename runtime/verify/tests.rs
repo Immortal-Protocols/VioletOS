@@ -106,7 +106,7 @@ fn radio_reply_returns_only_to_its_requester() {
 #[test]
 fn wifi_management_is_limited_to_open_runtime() {
     let (mut rt, mut w) = start();
-    for key in [NETWORK, PROFILE, RADIO_TEST, SCAN, WIFI_SECRET] {
+    for key in [NETWORK, PROFILE, RADIO_TEST, SCAN, WIFI_SECRET, CELLULAR] {
         send(&mut rt, &mut w, WATCH, GET, key, 0);
         send(&mut rt, &mut w, WATCH, EXECUTE, key, 0);
     }
@@ -163,4 +163,34 @@ fn storage_route_uses_the_owner_region_and_confines_appstore() {
     assert_eq!(storage_route(OPEN_APPS, &appstore), StorageRoute::AppStore(STORAGE_APPS));
     assert_eq!(storage_route(WATCH, &appstore), StorageRoute::Reject);
     assert_eq!(storage_route(4, &appstore), StorageRoute::Reject);
+}
+
+#[test]
+fn open_apps_cellular_routes_via_radio_lane_ticket_and_poll() {
+    assert_eq!(service(CELLULAR), RADIO_LANE);
+    assert_eq!(component(CELLULAR), RADIO_LANE);
+    assert_eq!(job_slot(CELLULAR), 4);
+
+    let (mut rt, mut w) = start();
+    for who in [LAUNCHER, WATCH, 11] {
+        send(&mut rt, &mut w, who, GET, CELLULAR, 0);
+        assert_eq!(w.cell(RADIO_LANE, who).state, 0);
+    }
+
+    send(&mut rt, &mut w, OPEN_APPS, GET, CELLULAR, 0);
+    let slot = job_slot(CELLULAR);
+    let ticket = rt.clients[OPEN_APPS as usize].jobs[slot].ticket;
+    assert_ne!(ticket, 0);
+    assert_eq!(rt.clients[OPEN_APPS as usize].jobs[slot].lane, RADIO_LANE);
+    assert_eq!(w.cell(RADIO_LANE, OPEN_APPS).state, 1);
+
+    // Polling before Radio completes answers stays on the RADIO_LANE job slot.
+    send(&mut rt, &mut w, OPEN_APPS, POLL, 0, ticket);
+    assert_eq!(rt.clients[OPEN_APPS as usize].jobs[slot].ticket, ticket);
+
+    // Once Radio completes, POLL clears the job slot and returns Radio's reply.
+    w.complete(RADIO_LANE, OPEN_APPS, &rt);
+    send(&mut rt, &mut w, OPEN_APPS, POLL, 0, ticket);
+    assert_eq!(rt.clients[OPEN_APPS as usize].jobs[slot].ticket, 0);
+    assert_eq!(rt.clients[OPEN_APPS as usize].jobs[slot].lane, 0);
 }
