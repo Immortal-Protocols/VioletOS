@@ -20,9 +20,6 @@ final class RingEngine {
     private var joinMix = 0.0
     /// how much of building and of loading is showing
     private var buildMix = 0.0, loadMix = 0.0
-    /// building runs as a written word: when the current one began, and how long one takes to write and let go
-    private var buildT0 = 0.0, wasBuild = false
-    static let writePeriod = 5.6
     private var history = [Double](repeating: 0, count: 40)
     private var head = 0
     private var grains: [Grain] = []
@@ -75,9 +72,6 @@ final class RingEngine {
         idleMix += ((mode == .idle ? 1 : 0) - idleMix) * blend
         buildMix += ((mode == .build ? 1 : 0) - buildMix) * blend
         loadMix += ((mode == .load ? 1 : 0) - loadMix) * blend
-        // a new build starts its first word as the clouds gather, not halfway through one
-        if mode == .build && !wasBuild && buildMix < 0.3 { buildT0 = t - 0.1 * Self.writePeriod }
-        wasBuild = mode == .build
         // the extra grains drift in over about half a second and out a little slower
         let wantJoin = (mode == .think || mode == .listen || mode == .build || mode == .load) ? 1.0 : 0.0
         joinMix += (wantJoin - joinMix) * (1 - exp(-dt * (wantJoin > joinMix ? 3.0 : 2.0)))
@@ -94,16 +88,18 @@ final class RingEngine {
 
     /// Draws in a square of `size` about `centre`. `grain` scales the dots: the site draws on a canvas at twice its
     /// size, so on the Mac they are drawn larger to weigh the same.
-    func draw(_ g: inout GraphicsContext, centre: CGPoint, size: Double, colour: Color, alpha: Double = 1, grain: Double = 1.45) {
+    /// `fine` scales every dot on top of that (the small rings beside a line of text draw theirs a little finer).
+    func draw(_ g: inout GraphicsContext, centre: CGPoint, size: Double, colour: Color, alpha: Double = 1, grain: Double = 1.45, fine: Double = 1) {
         let tau = Double.pi * 2
         // breathing: a slow rhythm and a quicker, smaller one, so it never reads as a metronome
         let breathe = 1 + 0.028 * sin(t * 0.82) + 0.011 * sin(t * 1.93 + 1.3)
-        let R = size * 0.33 * (1 + 0.08 * eased) * breathe, px = max(1, size / 170 * grain)
+        let R = size * 0.33 * (1 + 0.08 * eased) * breathe, px = max(1, size / 170 * grain) * fine
         // thinking: three soft comets chase each other round, a third of the circle apart, each a bright head with a
         // long tail fading behind it (the head's front edge is sharp, its tail long, as a thing in motion leaves it)
         let heads = (0..<3).map { k in t * 2.6 + Double(k) * tau / 3 }
         let every = size < 48 ? 2 : 1
-        let word = buildMix > 0.001 ? Word(t: t, since: buildT0, spin: spin) : Word.none
+        // building: where the sweep is now (it surges a little and eases, so it never runs like a clock)
+        let sweep = t * 2.3 + 0.45 * sin(t * 1.15)
         for (i, d) in grains.enumerated() {
             if d.extra && (joinMix < 0.01 || i % every != 0) { continue }
             let a = d.a + spin * d.v * 0.5, c = cos(a), s = sin(a)
@@ -147,44 +143,13 @@ final class RingEngine {
             var op = alpha * min(1, base * shimmer * (d.faint < 1 ? 0.7 : 1) * (1 - min(0.45, abs(d.o) * 1.2))) * join
             var x = centre.x + cos(a) * r, y = centre.y + sin(a) * r, dot = sz
             if buildMix > 0.001 {
-                let b = written(d, a: a, R: R, breath: breath, w: word)
+                let b = built(d, a: a, R: R, breath: breath, sweep: sweep)
                 x += (centre.x + b.x - x) * buildMix
                 y += (centre.y + b.y - y) * buildMix
                 dot += (min(px * 2.6, px * d.s * b.size) - dot) * buildMix
                 op += (alpha * min(1, b.ink * shimmer) * join - op) * buildMix
             }
             g.fill(Path(ellipseIn: CGRect(x: x - dot / 2, y: y - dot / 2, width: dot, height: dot)), with: .color(colour.opacity(op)))
-        }
-    }
-
-    // Building: the ring written like a word in ink, taken from how the ink rings in Arrival are made (only the
-    // motion; it stays our dust). Soft clouds billow at three places round the circle; then, from one knot, the
-    // dust snaps into a thin dark line, the snap running round the circle; it holds, with a few dense knots; then
-    // the whole line goes wavy, frays into lace and drifts out and up, and that lace is the cloud the next word
-    // gathers from. One word takes `writePeriod` seconds and they follow each other for as long as the work goes on.
-    private struct Word {
-        static let none = Word(u: 0, knot: 0, puffs: [], gather: 0, lace: 0, wave: 0, t: 0)
-        let u, knot: Double, puffs: [(a: Double, r: Double)], gather, lace, wave, t: Double
-        init(u: Double, knot: Double, puffs: [(a: Double, r: Double)], gather: Double, lace: Double, wave: Double, t: Double) {
-            self.u = u; self.knot = knot; self.puffs = puffs; self.gather = gather; self.lace = lace; self.wave = wave; self.t = t
-        }
-        init(t: Double, since: Double, spin: Double) {
-            let tau = Double.pi * 2
-            let cyc = (t - since) / RingEngine.writePeriod, n = cyc.rounded(.down), u = cyc - n
-            // each word starts from a different knot, turning slowly with the ring
-            let h = sin(n * 127.1 + 311.7) * 43758.5453
-            knot = (h - h.rounded(.down)) * tau + spin * 0.25
-            // the clouds drift on their own slow paths, so the gathering never repeats exactly
-            puffs = (0..<3).map { j in
-                let jd = Double(j)
-                return (a: jd * tau / 3 + 0.55 * sin(t * 0.11 + jd * 2.1) + t * 0.07, r: 0.13 * sin(t * 0.31 + jd * 1.7))
-            }
-            // how far the dust has gathered into clouds; how much lace is left of the last word; how wavy the line is
-            gather = RingEngine.ease(u / 0.18) * (1 - RingEngine.ease((u - 0.55) / 0.3))
-            lace = u >= 0.5 ? RingEngine.ease((u - 0.76) / 0.2) : 1 - RingEngine.ease(u / 0.24)
-            wave = RingEngine.ease((u - 0.68) / 0.08) * (1 - RingEngine.ease((u - 0.86) / 0.1))
-            self.u = u
-            self.t = t
         }
     }
 
@@ -198,42 +163,29 @@ final class RingEngine {
         return d
     }
 
-    /// Where a grain is in the word being written (about the centre), how large and how dark.
-    private func written(_ d: Grain, a: Double, R: Double, breath: Double, w: Word) -> (x: Double, y: Double, size: Double, ink: Double) {
-        let tau = Double.pi * 2, ease = Self.ease
-        let jit = 0.5 + 0.5 * sin(d.ph * 3.7)
-        // the snap runs once round from the knot; each grain a little before or after its neighbours
-        let along = ((a - w.knot).truncatingRemainder(dividingBy: tau) + tau).truncatingRemainder(dividingBy: tau) / tau
-        let form = ease((w.u - 0.2 - 0.3 * along - 0.05 * jit) / 0.15)
-        let loosen = ease((w.u - 0.76 - 0.06 * jit) / 0.16)
-        let on = form * (1 - loosen)
-        // the line: thin, thicker at the knot and two smaller ones, going wavy just before it lets go
-        var knots = 0.0
-        for (j, off) in [0.0, 2.2, 4.1].enumerated() {
-            let dd = Self.turn(w.knot + off, a)
-            knots = max(knots, exp(-dd * dd * (j == 0 ? 16 : 40)) * (j == 0 ? 1 : 0.7))
-        }
-        let wavy = 0.045 * w.wave * sin(a * 7 + w.t * 1.6 + 0.8 * sin(a * 3 - w.t))
-        let rLine = R * (1 + d.o * (0.38 + 1.5 * knots) + wavy + breath * 0.4)
-        // the cloud: pulled towards the nearest of the soft clouds, billowing in and out of the circle
-        var near = w.puffs.first ?? (a: a, r: 0)
-        for p in w.puffs where abs(Self.turn(a, p.a)) < abs(Self.turn(a, near.a)) { near = p }
-        let pull = 0.5 * w.gather
-        let billow = (d.k - 0.8) * 0.62 * (0.35 + 0.65 * w.gather) + 0.1 * sin(w.t * 0.8 * d.rate + d.ph) * sin(w.t * 0.37 + d.ph * 1.3)
-            + near.r * w.gather
-        // the lace a word leaves: frayed outward and lifted a little, as smoke rises
-        let fray = w.lace * (0.06 + 0.26 * d.k * jit + 0.07 * sin(a * 9 + w.t * 0.9 + d.k * 2))
-        let wisp = 0.15 * sin(w.t * 0.6 * d.rate + d.ph * 2) * (0.4 + 0.8 * w.lace)
-        let aC = a + Self.turn(a, near.a) * pull + wisp
-        let rC = R * (1 + billow * (1 - w.lace) + fray)
-        let cx = cos(aC) * rC, cy = sin(aC) * rC - R * 0.07 * w.lace * jit
-        let lx = cos(a) * rLine, ly = sin(a) * rLine
-        // ink darkens a little ahead of the grain landing: it reads as a snap, not a fade
-        let dark = pow(on, 0.6)
-        let cloudInk = 0.18 + 0.12 * w.gather + 0.08 * w.lace * (1 - jit)
-        return (x: cx + (lx - cx) * on, y: cy + (ly - cy) * on,
-                size: 1.18 - 0.3 * on + 0.25 * knots * on,
-                ink: cloudInk + (1 - cloudInk) * dark)
+    /// Building: the ring is always a ring, but loose: its dust spread wide off the line and drifting round at
+    /// its own speeds. A sweep goes round (the loading arc's falloff, longer): where it passes, the dust swirls
+    /// in, carried forward a little as it is caught, and settles into an almost perfect circle; behind it the
+    /// circle slowly loosens again, so it keeps going round, from scattered to whole, for as long as it builds.
+    private func built(_ d: Grain, a: Double, R: Double, breath: Double, sweep: Double) -> (x: Double, y: Double, size: Double, ink: Double) {
+        let tau = Double.pi * 2
+        let behind = ((sweep - a).truncatingRemainder(dividingBy: tau) + tau).truncatingRemainder(dividingBy: tau)
+        // a sharp but soft front, then a long tail; a grain's own lag makes the front a little ragged, not a cut
+        let lag = 0.18 * (0.5 + 0.5 * sin(d.ph * 3.7))
+        let caught = Self.ease((behind - lag) / 0.55)
+        // whole for a stretch, then loosening slowly, all the way round to just before the sweep comes again
+        let tight = caught * (1 - Self.ease((behind - lag - 1.3) / (tau - 2.0)))
+        // loose: spread off the line both ways, each grain wandering in and out on its own slow rhythm
+        let loose = (d.o * 1.85 + (d.k - 0.8) * 0.14) * (1 + 0.35 * sin(t * 0.7 * d.rate + d.ph))
+        // the swirl: a grain being caught is carried forward along the sweep and spirals in to the line
+        let swirl = 0.42 * tight * (1 - tight) * 4 * (0.6 + 0.4 * d.k) + 0.06 * (1 - tight) * sin(t * 0.5 * d.rate + d.ph * 2)
+        let aa = a + swirl
+        let r = R * (1 + loose * (1 - tight) + d.o * 0.22 * tight + breath * (0.9 - 0.6 * tight))
+        // the head of the sweep, where it is just whole, reads a touch darker and finer
+        let head = exp(-pow(behind - lag - 0.5, 2) * 6) * tight
+        return (x: cos(aa) * r, y: sin(aa) * r,
+                size: 1.08 - 0.2 * tight + 0.12 * head,
+                ink: 0.4 + 0.54 * tight + 0.06 * head)
     }
 }
 
@@ -257,8 +209,10 @@ struct AgentRing: View {
                 e.mode = mode
                 if let level { e.push(level) }
                 e.step(to: timeline.date)
-                e.draw(&g, centre: CGPoint(x: size.width / 2, y: size.height / 2),
-                       size: min(size.width, size.height), colour: colour)
+                // a small ring (beside a line of text) draws its dots a fifth finer, so it reads as light as the text
+                let side = min(size.width, size.height)
+                e.draw(&g, centre: CGPoint(x: size.width / 2, y: size.height / 2), size: side, colour: colour,
+                       fine: side <= 44 ? 0.8 : min(1, 0.8 + 0.2 * (side - 44) / 46))
             }
         }
         // a typed or spoken word is a small pulse; a real voice level comes in through `level`
@@ -310,7 +264,7 @@ enum RingFrames {
         var n = 0
         // (seconds into the run, mode, voice level pushed each frame) and when to save a frame
         let script: [(Double, RingEngine.Mode, Double)] = [(1.5, .idle, 0), (4.5, .think, 0), (2.0, .idle, 0), (4.0, .listen, 0.0),
-                                                            (1.5, .idle, 0), (12.0, .build, 0), (1.5, .idle, 0), (4.5, .load, 0), (1.0, .idle, 0)]
+                                                            (1.5, .idle, 0), (8.0, .build, 0), (1.5, .idle, 0), (4.5, .load, 0), (1.0, .idle, 0)]
         let saves: Set<Int> = [60, 110, 150, 200, 290, 330, 400, 470, 540, 600, 680, 720]
         var frame = 0
         for (seconds, mode, _) in script {
