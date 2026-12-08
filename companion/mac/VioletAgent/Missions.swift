@@ -14,7 +14,28 @@ struct Mission: Identifiable, Hashable {
     var done = false
     var id: String { name }
 
+    static func named(_ id: String) -> Mission? { all.first { $0.id == id } }
+
     static let repository = URL(string: "https://github.com/Immortal-Protocols/VioletOS")!
+
+    /// what the agent is told when you take the mission on
+    var brief: String {
+        kind == .apps
+            ? "Mission: \(name). \(text) Build it for my phone, then tell me how to share it to the store."
+            : "Mission: \(name). \(text) This is work in Violet OS itself: give me a plan, and the prompt to hand to Claude or Codex in the repository."
+    }
+
+    /// what taking it on means, in a few plain sentences
+    var more: String {
+        switch kind {
+        case .apps:
+            return "Your agent writes it, builds it and puts it on your phone; you watch it arrive. Share it to the store and the points are yours."
+        case .os:
+            return "This is work in Violet OS itself, on the phone’s own system. Your agent plans it with you; Claude or Codex do the work in the repository with the prompt. When your change is merged, the points are yours."
+        case .security:
+            return "This hardens Violet OS. Your agent plans it with you; Claude or Codex do the work in the repository with the prompt, and the proofs and tests show it holds. When it is merged, the points are yours."
+        }
+    }
 
     var prompt: String {
         "Work on this Violet OS mission: \(name). \(text) The repository is \(Self.repository.absoluteString) . Read its README first, then give me a plan before you write code."
@@ -79,15 +100,18 @@ final class Leaderboard: ObservableObject {
     }
 }
 
-/// Missions: what is open to build in Violet, and who has built it (the website's list and leaderboard). An app
-/// mission goes straight to your agent; any mission can be copied as a prompt for Claude or Codex.
+/// Missions: what is open to build in Violet, and who has built it (the website's list and leaderboard). Click one
+/// to open it; take it on and a chat starts with it (an app mission is built by your agent, the others are planned
+/// with it and handed to Claude or Codex with their prompt).
 struct MissionsPage: View {
-    let build: (Mission) -> Void
+    let takeOn: (Mission) -> Void
     @ObservedObject private var board = Leaderboard.shared
     @State private var kind: Mission.Kind?
+    @State private var open: String?
     @State private var copied: String?
+    @Namespace private var filterLift
 
-    private var open: [Mission] {
+    private var shown: [Mission] {
         Mission.all.filter { !$0.done && (kind == nil || $0.kind == kind) }.sorted { $0.points > $1.points }
     }
 
@@ -95,25 +119,32 @@ struct MissionsPage: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 0) {
                 Text("Missions").font(Violet.display(34)).tracking(-0.34).foregroundStyle(Violet.ink)
-                Text("Build a part of Violet and earn points. Your agent can build an app mission for you; give the others to Claude or Codex with their prompt.")
+                Text("Build a part of Violet and earn points. Take one on and a chat starts with it: your agent builds an app mission for you, and plans the others with you for Claude or Codex.")
                     .font(Violet.text(14.5)).foregroundStyle(Violet.inkSoft).lineSpacing(3)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 8)
-                HStack(spacing: 6) {
+                HStack(spacing: 4) {
                     filter(nil, "All")
                     ForEach(Mission.Kind.allCases, id: \.self) { k in filter(k, k.rawValue) }
                     Spacer()
-                    Text("\(open.reduce(0) { $0 + $1.points }.formatted()) pt to earn").font(Violet.text(12.5)).foregroundStyle(Violet.inkFaint)
+                    Text("\(shown.reduce(0) { $0 + $1.points }.formatted()) pt to earn")
+                        .font(Violet.text(12.5).monospacedDigit()).foregroundStyle(Violet.inkFaint)
+                        .contentTransition(.numericText())
                 }
                 .padding(.top, 22).padding(.bottom, 10)
                 VStack(spacing: 0) {
-                    ForEach(Array(open.enumerated()), id: \.element.id) { i, m in
-                        if i > 0 { Rectangle().fill(Violet.line).frame(height: 1).padding(.leading, 56) }
-                        row(m)
+                    ForEach(Array(shown.enumerated()), id: \.element.id) { i, m in
+                        VStack(spacing: 0) {
+                            if i > 0 { Rectangle().fill(Violet.line).frame(height: 1).padding(.leading, 56) }
+                            MissionRow(mission: m, open: open == m.id, copied: copied == m.id,
+                                       toggle: { withAnimation(Violet.glide) { open = open == m.id ? nil : m.id } },
+                                       copy: { copy(m) }, takeOn: { takeOn(m) })
+                        }
+                        .transition(.opacity)
                     }
                 }
                 .background(RoundedRectangle(cornerRadius: Violet.card, style: .continuous).fill(Violet.raised))
-                .animation(Violet.spring, value: kind)
+                .animation(Violet.glide, value: kind)
                 Text("Leaders").font(Violet.text(14).weight(.medium)).foregroundStyle(Violet.ink).padding(.top, 30).padding(.bottom, 4)
                 Text(board.live ? "From GitHub, now. Points are commits × 25." : "As GitHub had them on 4 December 2026. Points are commits × 25.")
                     .font(Violet.text(12.5)).foregroundStyle(Violet.inkFaint).padding(.bottom, 10)
@@ -146,34 +177,91 @@ struct MissionsPage: View {
         .onAppear { board.refresh() }
     }
 
+    /// a filter: the chosen one carries a dark lift that slides to it
     private func filter(_ k: Mission.Kind?, _ title: String) -> some View {
-        Button(title) { withAnimation(Violet.spring) { kind = k } }
-            .buttonStyle(Pill(kind: kind == k ? .dark : .plain))
+        Button {
+            withAnimation(Violet.glide) { kind = k; open = nil }
+        } label: {
+            Text(title)
+                .font(Violet.text(13))
+                .foregroundStyle(kind == k ? Violet.onKey : Violet.ink)
+                .padding(.horizontal, 13)
+                .frame(height: 28)
+                .background {
+                    if kind == k {
+                        Violet.pill.fill(Violet.key).matchedGeometryEffect(id: "filter", in: filterLift)
+                    } else {
+                        Violet.pill.fill(Violet.fill)
+                    }
+                }
+                .contentShape(Violet.pill)
+        }
+        .buttonStyle(.plain)
     }
 
-    private func row(_ m: Mission) -> some View {
-        HStack(alignment: .center, spacing: 14) {
-            Image(systemName: m.icon).font(.system(size: 14, weight: .light)).foregroundStyle(Violet.ink)
-                .frame(width: 30, height: 30).background(Violet.round.fill(Violet.fill))
-            VStack(alignment: .leading, spacing: 3) {
-                Text(m.name).font(Violet.text(14.5)).foregroundStyle(Violet.ink).lineLimit(1)
-                Text("\(m.kind.rawValue) · \(m.text)").font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft).lineLimit(1)
+    private func copy(_ m: Mission) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(m.prompt, forType: .string)
+        withAnimation(Violet.spring) { copied = m.id }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { if copied == m.id { withAnimation(Violet.spring) { copied = nil } } }
+    }
+}
+
+/// One mission: its name, kind and points; click to open what taking it on means, its prompt and the repository.
+private struct MissionRow: View {
+    let mission: Mission
+    let open: Bool
+    let copied: Bool
+    let toggle: () -> Void
+    let copy: () -> Void
+    let takeOn: () -> Void
+    @State private var hover = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .center, spacing: 14) {
+                Image(systemName: mission.icon).font(.system(size: 14, weight: .light)).foregroundStyle(Violet.ink)
+                    .frame(width: 30, height: 30).background(Violet.round.fill(Violet.fill))
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(mission.name).font(Violet.text(14.5)).foregroundStyle(Violet.ink).lineLimit(1)
+                    Text("\(mission.kind.rawValue) · \(mission.text)").font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
+                        .lineLimit(open ? nil : 1)
+                        .fixedSize(horizontal: false, vertical: open)
+                }
+                Spacer(minLength: 8)
+                Text("\(mission.points) pt").font(Violet.text(13).monospacedDigit()).foregroundStyle(Violet.ink).fixedSize()
+                Button(action: takeOn) { Text(mission.kind == .apps ? "Build it" : "Take it on").frame(width: 72) }
+                    .buttonStyle(Pill(kind: .dark)).fixedSize()
+                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Violet.inkFaint)
+                    .rotationEffect(.degrees(open ? 180 : 0))
             }
-            Spacer(minLength: 8)
-            Text("\(m.points) pt").font(Violet.text(13).monospacedDigit()).foregroundStyle(Violet.ink).fixedSize()
-            Button(copied == m.id ? "Copied" : "Copy prompt") {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(m.prompt, forType: .string)
-                withAnimation(Violet.spring) { copied = m.id }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { if copied == m.id { withAnimation(Violet.spring) { copied = nil } } }
-            }
-            .buttonStyle(Pill())
-            .fixedSize()
-            if m.kind == .apps {
-                Button("Build it") { build(m) }.buttonStyle(Pill(kind: .dark)).fixedSize()
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .contentShape(Rectangle())
+            .onTapGesture(perform: toggle)
+            if open {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text(mission.more).font(Violet.text(13.5)).foregroundStyle(Violet.ink).lineSpacing(3)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Text(mission.prompt).font(.system(size: 12, design: .monospaced)).foregroundStyle(Violet.inkSoft)
+                        .lineSpacing(2).fixedSize(horizontal: false, vertical: true)
+                        .padding(12)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(RoundedRectangle(cornerRadius: Look.current == .violet ? 6 : 12, style: .continuous).fill(Violet.fill))
+                    HStack(spacing: 6) {
+                        Button(copied ? "Copied" : "Copy prompt", action: copy).buttonStyle(Pill())
+                        Link(destination: Mission.repository) { Text("The repository") }.buttonStyle(Pill())
+                        Spacer()
+                    }
+                }
+                .padding(.leading, 56)
+                .padding(.trailing, 14)
+                .padding(.bottom, 14)
+                .transition(.opacity.combined(with: .offset(y: -4)))
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .background(hover && !open ? Violet.fill.opacity(0.5) : Color.clear)
+        .animation(Violet.hover, value: hover)
+        .onHover { hover = $0 }
     }
 }

@@ -16,6 +16,8 @@ struct ChatRecord: Codable, Identifiable, Equatable {
     let started: Date
     let ended: Date
     let lines: [SavedLine]
+    /// the mission this chat took on, if any
+    var mission: String? = nil
 }
 
 /// What the main area shows.
@@ -32,13 +34,17 @@ final class ChatStore: ObservableObject {
     @Published private(set) var since: Date = .distantPast
     private let file: URL?
 
-    private struct Saved: Codable { var chats: [ChatRecord]; var since: Date }
+    /// the mission the current chat has taken on
+    @Published private(set) var mission: String?
+
+    private struct Saved: Codable { var chats: [ChatRecord]; var since: Date; var mission: String? }
 
     init(folder: URL?) {
         file = folder?.appendingPathComponent("chats.json")
         if let file, let data = try? Data(contentsOf: file), let saved = try? JSONDecoder().decode(Saved.self, from: data) {
             chats = saved.chats
             since = saved.since
+            mission = saved.mission
         }
     }
 
@@ -65,11 +71,18 @@ final class ChatStore: ObservableObject {
             return nil
         }
         if let first = lines.first(where: \.user) ?? lines.first {
-            let title = Self.title(first.text)
+            let title = mission.flatMap(Mission.named)?.name ?? Self.title(first.text)
             let started = items.first.map { $0.at == .distantPast ? Date() : $0.at } ?? Date()
-            chats.insert(ChatRecord(id: UUID(), title: title, started: started, ended: Date(), lines: lines), at: 0)
+            chats.insert(ChatRecord(id: UUID(), title: title, started: started, ended: Date(), lines: lines, mission: mission), at: 0)
         }
         since = Date()
+        mission = nil
+        save()
+    }
+
+    /// The current chat takes on a mission.
+    func takeOn(_ missionID: String) {
+        mission = missionID
         save()
     }
 
@@ -102,7 +115,7 @@ final class ChatStore: ObservableObject {
     private func save() {
         guard let file else { return }
         try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? JSONEncoder().encode(Saved(chats: chats, since: since)).write(to: file, options: .atomic)
+        try? JSONEncoder().encode(Saved(chats: chats, since: since, mission: mission)).write(to: file, options: .atomic)
     }
 }
 
@@ -111,6 +124,7 @@ extension ChatRecord {
     var state: ConversationState {
         var s = ConversationState()
         s.readOnly = true
+        s.mission = mission.flatMap(Mission.named)
         s.canCompose = false
         s.online = true
         s.items = lines.enumerated().map { i, line in

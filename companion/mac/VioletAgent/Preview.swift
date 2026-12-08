@@ -4,7 +4,7 @@
 import SwiftUI
 
 enum PreviewScreen: String, CaseIterable {
-    case unpaired, home, working, done, pair, builder, chat, phone, missions
+    case unpaired, home, working, done, pair, builder, chat, phone, missions, mission
 
     static var requested: PreviewScreen? {
         let args = CommandLine.arguments
@@ -67,10 +67,11 @@ struct PreviewRoot: View {
         .id(shown)
         .frame(minWidth: 760, minHeight: 560)
         .ignoresSafeArea()
-        .onAppear { state = Self.state(for: first) }
+        .onAppear { state = Self.state(for: first); if first == .mission { chats.takeOn("A camera app") } }
         .onReceive(NotificationCenter.default.publisher(for: Snapshot.show)) { note in
             guard let name = note.object as? String, let s = PreviewScreen(rawValue: name) else { return }
             state = Self.state(for: s)
+            if s == .mission { chats.takeOn("A camera app") }
             screen = s
         }
     }
@@ -88,6 +89,7 @@ struct PreviewRoot: View {
         switch s {
         case .home: return ready
         case .done: return done
+        case .mission: return mission
         default: return working
         }
     }
@@ -108,20 +110,14 @@ struct PreviewRoot: View {
         a.send = { text in
             state.items.append(ConversationItem(id: UUID().uuidString, at: Date(), kind: .message(user: true, text: text, linkURL: nil, linkLabel: nil)))
             state.live = LiveRun(detail: "Thinking", started: Date(), steps: [])
+            if let m = Mission.all.first(where: { text.hasPrefix("Mission: \($0.name).") }) {
+                Task { @MainActor in await takeOn(m) }
+                return
+            }
             Task { @MainActor in
                 try? await Task.sleep(for: .seconds(1.4))
                 state.live = nil
-                let reply = "Here is how I’d make it: one screen, two big numbers, a tap adds a point and a long press takes one away. Shall I build it?"
-                var shown = ""
-                for word in reply.split(separator: " ") {
-                    shown += (shown.isEmpty ? "" : " ") + word
-                    state.streaming = shown
-                    try? await Task.sleep(for: .milliseconds(70))
-                }
-                let id = UUID().uuidString
-                state.settledID = id
-                state.streaming = nil
-                state.items.append(ConversationItem(id: id, at: Date(), kind: .message(user: false, text: reply, linkURL: nil, linkLabel: nil)))
+                await say("Here is how I’d make it: one screen, two big numbers, a tap adds a point and a long press takes one away. Shall I build it?")
                 // what waited in line goes now
                 if !state.queued.isEmpty {
                     let next = state.queued.removeFirst()
@@ -133,6 +129,9 @@ struct PreviewRoot: View {
         a.queue = { text in
             if state.live != nil || state.streaming != nil { state.queued.append(QueuedMessage(text: text)) } else { send(text) }
         }
+        a.stopBuild = { id in
+            update(id) { $0.status = .stopped; $0.canStop = false; $0.detail = "Stopped. Try again when you like."; $0.retryLabel = "try again" }
+        }
         a.approve = { id, _ in state.items.removeAll { $0.id == id } }
         a.deny = { id in state.items.removeAll { $0.id == id } }
         a.pickModel = { model = $0 }
@@ -142,6 +141,71 @@ struct PreviewRoot: View {
         a.sendNow = { id in state.queued.removeAll { $0.id == id } }
         a.removeQueued = { id in state.queued.removeAll { $0.id == id } }
         return a
+    }
+
+    /// The made-up reply, word by word, then settled in place.
+    @MainActor private func say(_ reply: String) async {
+        var shown = ""
+        for word in reply.split(separator: " ") {
+            shown += (shown.isEmpty ? "" : " ") + word
+            state.streaming = shown
+            try? await Task.sleep(for: .milliseconds(55))
+        }
+        let id = UUID().uuidString
+        state.settledID = id
+        state.streaming = nil
+        state.items.append(ConversationItem(id: id, at: Date(), kind: .message(user: false, text: reply, linkURL: nil, linkLabel: nil)))
+    }
+
+    private func update(_ id: String, _ change: (inout BuildCardState) -> Void) {
+        guard let i = state.items.firstIndex(where: { $0.id == id }), case .build(var b) = state.items[i].kind else { return }
+        change(&b)
+        state.items[i] = ConversationItem(id: id, at: state.items[i].at, kind: .build(b))
+    }
+
+    private func build(_ id: String) -> BuildCardState? {
+        if let item = state.items.first(where: { $0.id == id }), case .build(let b) = item.kind { return b }
+        return nil
+    }
+
+    /// A mission taken on in the preview: an app is planned, built step by step and comes up on the phone; the
+    /// others get a plan and the prompt.
+    @MainActor private func takeOn(_ m: Mission) async {
+        try? await Task.sleep(for: .seconds(1.2))
+        state.live = nil
+        guard m.kind == .apps else {
+            await say("Here is the plan for \(m.name.prefix(1).lowercased() + m.name.dropFirst()): read how the board brings it up today, write the driver as its own service, and prove it on the handset with one test. The prompt for Claude or Codex is in the mission; when the change is merged, the \(m.points) points are yours.")
+            return
+        }
+        var title = m.name
+        for p in ["A ", "An "] where title.hasPrefix(p) { title = String(title.dropFirst(p.count)) }
+        if title.hasSuffix(" app") { title = String(title.dropLast(4)) }
+        if m.name == "Whatever you want on it" { title = "Your app" }
+        title = title.prefix(1).uppercased() + title.dropFirst()
+        await say("Taking it on. Nothing in the store does this yet, so I’m making \(title): \(m.text.prefix(1).lowercased() + m.text.dropFirst()) Watch it come up on your phone.")
+        let id = UUID().uuidString
+        let started = Date()
+        state.items.append(ConversationItem(id: id, at: Date(), kind: .build(BuildCardState(
+            title: title, status: .running, position: 1, detail: "Looking in the store", steps: [], seconds: nil,
+            started: started, canStop: true))))
+        let stages: [(String, String?)] = [("Looking in the store", nil), ("Writing it", "Looked in the store: nothing like it"),
+                                           ("Building it", "Wrote it: 286 lines of Rust"), ("Putting it on your phone", "Built it in 8s")]
+        for (i, stage) in stages.enumerated() {
+            guard build(id)?.status == .running else { return }
+            update(id) { b in
+                b.position = Double(i + 1)
+                b.detail = stage.0
+                if let done = stage.1 { b.steps.append(done) }
+            }
+            try? await Task.sleep(for: .seconds(1.8))
+        }
+        guard build(id)?.status == .running else { return }
+        update(id) { b in
+            b.status = .done; b.position = 4; b.detail = ""; b.canStop = false
+            b.steps.append("On your phone in 2s"); b.seconds = Date().timeIntervalSince(started)
+        }
+        try? await Task.sleep(for: .seconds(0.8))
+        await say("\(title) is on your phone, with its own tile on Home. Try it; when you like it, share it to the store and the \(m.points) points are yours.")
     }
 
     static var ready: ConversationState {
@@ -206,6 +270,20 @@ struct PreviewRoot: View {
         ]
         s.streaming = "While it builds: the scores are kept on the phone, so a game survives"
         s.queued = [QueuedMessage(text: "Make the numbers bigger too")]
+        return s
+    }
+
+    /// A mission taken on: the camera app half built, coming up on the phone.
+    static var mission: ConversationState {
+        var s = ready
+        let m = Mission.named("A camera app")!
+        s.items = history + [
+            ConversationItem(id: "m1", at: Date().addingTimeInterval(-40), kind: .message(user: true, text: m.brief, linkURL: nil, linkLabel: nil)),
+            ConversationItem(id: "m2", at: Date().addingTimeInterval(-38), kind: .message(user: false, text: "Taking it on. Nothing in the store does this yet, so I’m making Camera: an app to take, keep and show pictures. Watch it come up on your phone.", linkURL: nil, linkLabel: nil)),
+            ConversationItem(id: "m3", at: Date().addingTimeInterval(-30), kind: .build(BuildCardState(
+                title: "Camera", status: .running, position: 2, detail: "Writing it",
+                steps: ["Looked in the store: nothing like it"], seconds: nil, started: Date().addingTimeInterval(-30), canStop: true))),
+        ]
         return s
     }
 

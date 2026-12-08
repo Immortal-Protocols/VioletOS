@@ -28,6 +28,10 @@ struct ConversationState {
     var models: [ModelChoice] = []
     /// an old chat, read but not written in
     var readOnly = false
+    /// the mission this chat took on
+    var mission: Mission?
+    /// the phone's screen as it is now (its mirror), when the Mac has it: a build shows it beside its steps
+    var screen: NSImage?
 }
 
 /// One mind the agent can use: a name and one plain line (as ChatGPT's picker sets them out, read with REA).
@@ -243,6 +247,7 @@ struct LiveConversation: View {
         s.queued = ledger.queued
         s.settledID = ledger.settledID
         s.models = models
+        s.screen = model.activeMirrorFrame
         if model.textTurnStatus == .interrupted { s.notice = "The chat disconnected before the reply arrived." }
 
         var items: [ConversationItem] = model.lines.map {

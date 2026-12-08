@@ -55,6 +55,7 @@ struct AgentShell<PhonePage: View>: View {
     private var current: ConversationState {
         var s = state
         s.items = state.items.filter { $0.at >= chats.since }
+        s.mission = chats.mission.flatMap(Mission.named)
         return s
     }
 
@@ -82,7 +83,8 @@ struct AgentShell<PhonePage: View>: View {
     @ViewBuilder private var shell: some View {
             if sidebar {
                 Sidebar(chats: chats.chats, hasCurrent: !current.items.isEmpty,
-                        currentTitle: ChatStore.title(of: current.items) ?? "This chat", builders: builders, place: $place,
+                        currentTitle: current.mission?.name ?? ChatStore.title(of: current.items) ?? "This chat",
+                        currentMission: current.mission, builders: builders, place: $place,
                         newChat: newChat, hide: toggle, rename: { chats.rename($0, to: $1) },
                         delete: { id in withAnimation(Violet.spring) { chats.delete(id); if place == .chat(id) { place = .current } } },
                         open: { tab = .agent })
@@ -143,7 +145,7 @@ struct AgentShell<PhonePage: View>: View {
     @ViewBuilder private var content: some View {
         switch place {
         case .current:
-            AgentScreen(state: current, actions: actions, draft: $draft, newChat: newChat)
+            AgentScreen(state: current, actions: actions, draft: $draft, newChat: newChat, takeOn: takeOn)
                 // a new chat is a new page: it appears, nothing slides across
                 .id(chats.since)
                 .transition(.opacity)
@@ -152,11 +154,7 @@ struct AgentShell<PhonePage: View>: View {
                 AgentScreen(state: record.state, actions: ConversationActions(), draft: .constant(""), newChat: newChat)
             }
         case .missions:
-            MissionsPage(build: { m in
-                // an app mission goes to the agent, in the composer of the current chat
-                draft = "Make me " + m.name.prefix(1).lowercased() + m.name.dropFirst() + ": " + m.text
-                place = .current
-            })
+            MissionsPage(takeOn: takeOn)
         case .builder(let id):
             if let b = builders.first(where: { $0.id == id }) {
                 BuilderView(builder: b,
@@ -196,6 +194,18 @@ struct AgentShell<PhonePage: View>: View {
     }
 
     private func toggle() { withAnimation(Violet.glide) { sidebar.toggle() } }
+
+    /// A mission taken on: a chat of its own starts with it, and the agent is told what it is.
+    private func takeOn(_ m: Mission) {
+        withAnimation(.easeOut(duration: 0.18)) {
+            if !current.items.isEmpty { chats.newChat(from: current.items); actions.newChat() }
+            chats.takeOn(m.id)
+            draft = ""
+            place = .current
+            tab = .agent
+        }
+        actions.send(m.brief)
+    }
 
     private func newChat() {
         withAnimation(.easeOut(duration: 0.18)) {
@@ -247,6 +257,7 @@ struct Sidebar: View {
     let chats: [ChatRecord]
     let hasCurrent: Bool
     let currentTitle: String
+    var currentMission: Mission? = nil
     let builders: [BuilderSummary]
     @Binding var place: AgentPlace
     let newChat: () -> Void
@@ -297,23 +308,51 @@ struct Sidebar: View {
             .padding(.bottom, 16)
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
+                    // what your agent is making comes first: it is what is happening now
+                    if !builders.isEmpty {
+                        Text("Your apps").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
+                            .padding(.horizontal, 12).padding(.bottom, 4)
+                        ForEach(builders) { b in
+                            row(selected: place == .builder(b.id), action: { place = .builder(b.id) }) {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    HStack(spacing: 6) {
+                                        Text(b.build.title).lineLimit(1)
+                                        Spacer(minLength: 6)
+                                        BuilderGlyph(status: b.build.status)
+                                    }
+                                    if b.build.status == .running || b.build.status == .queued {
+                                        BuildProgress(position: b.build.position)
+                                        Text(b.stage).font(Violet.text(11.5)).lineLimit(1).foregroundStyle(Violet.inkFaint)
+                                    } else {
+                                        Text(b.line).font(Violet.text(11.5)).lineLimit(1).foregroundStyle(Violet.inkFaint)
+                                    }
+                                }
+                            }
+                            .help("What your agent built for your phone. Open it to follow it, stop it or share it.")
+                        }
+                        Spacer().frame(height: 16)
+                    }
                     Text("Chats").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
                         .padding(.horizontal, 12).padding(.bottom, 4)
                     if hasCurrent {
                         row(selected: place == .current, action: { place = .current }) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(currentTitle).lineLimit(1)
-                                Text("Now").font(Violet.text(11.5)).foregroundStyle(Violet.inkFaint)
+                                Text(currentMission == nil ? "Now" : "Mission · now").font(Violet.text(11.5)).foregroundStyle(Violet.inkFaint)
                             }
+                            Spacer(minLength: 0)
+                            if currentMission != nil { Image(systemName: "flag").font(.system(size: 10.5)).foregroundStyle(Violet.inkSoft) }
                         }
                     }
                     ForEach(chats) { chat in
                         row(selected: place == .chat(chat.id), action: { place = .chat(chat.id) }) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(chat.title).lineLimit(1)
-                                Text(chat.ended.formatted(.relative(presentation: .named)))
+                                Text((chat.mission != nil ? "Mission · " : "") + chat.ended.formatted(.relative(presentation: .named)))
                                     .font(Violet.text(11.5)).foregroundStyle(Violet.inkFaint)
                             }
+                            Spacer(minLength: 0)
+                            if chat.mission != nil { Image(systemName: "flag").font(.system(size: 10.5)).foregroundStyle(Violet.inkSoft) }
                         }
                         .contextMenu {
                             Button("Rename…") { newTitle = chat.title; renaming = chat }
@@ -323,24 +362,6 @@ struct Sidebar: View {
                     if !hasCurrent && chats.isEmpty {
                         Text("Your chats with the agent stand here.").font(Violet.text(12)).foregroundStyle(Violet.inkFaint)
                             .padding(.horizontal, 12).padding(.vertical, 4)
-                    }
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Builders").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
-                        Text("Apps your agent is making or has made. Open one to follow it.")
-                            .font(Violet.text(11.5)).foregroundStyle(Violet.inkFaint)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .padding(.horizontal, 12).padding(.top, 20).padding(.bottom, 6)
-                    ForEach(builders) { b in
-                        // the name, its state in a line, and its mark at the row's end (as ChatGPT and Claude set theirs)
-                        row(selected: place == .builder(b.id), action: { place = .builder(b.id) }) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(b.build.title).lineLimit(1)
-                                Text(b.line).font(Violet.text(11.5)).lineLimit(1).foregroundStyle(Violet.inkFaint)
-                            }
-                            Spacer(minLength: 6)
-                            BuilderGlyph(status: b.build.status)
-                        }
                     }
                 }
                 .animation(Violet.spring, value: place)
@@ -414,6 +435,20 @@ struct FilledRow: ButtonStyle {
                 .animation(Violet.hover, value: hover)
                 .onHover { hover = $0 }
         }
+    }
+}
+
+/// How far a build has come, from what you said to on your phone: a thin bar that fills as it goes.
+struct BuildProgress: View {
+    let position: Double
+    var body: some View {
+        GeometryReader { g in
+            Capsule().fill(Violet.fill).overlay(alignment: .leading) {
+                Capsule().fill(Violet.live).frame(width: max(4, g.size.width * min(max(position, 0.3), 4.6) / 4.6))
+            }
+        }
+        .frame(height: 3)
+        .animation(Violet.glide, value: position)
     }
 }
 
