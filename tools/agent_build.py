@@ -96,6 +96,10 @@ def setup(work):
     shutil.rmtree(work / "apps/pyexample", ignore_errors=True)
     pyexample.parent.mkdir(exist_ok=True)
     shutil.copytree(TEMPLATE / "pyexample", pyexample)
+    # The design skill every app goes through (.agents/skills, where coding agents look for skills).
+    skills = work / ".agents/skills"
+    shutil.rmtree(skills, ignore_errors=True)
+    shutil.copytree(TEMPLATE / ".agents/skills", skills)
     # Full-stack apps: the backend template deploy_backend puts on Chariot.
     servers = work / "servers/example"
     shutil.rmtree(servers, ignore_errors=True)
@@ -166,7 +170,8 @@ def refresh_sdk(template, work):
     manifest = (template / "Cargo.toml").read_text().replace(
         f'path = "{original}"', "path = " + json.dumps(str(ROOT / "apps/lib/violet")))
     for path in ("Cargo.toml", "build", "build-server", "release", "AGENTS.md", "DESIGN.md", "violet.py",
-                 "pylib/violet.py", "pylib/violet_font.bin", "python/tally/main.py"):
+                 "pylib/violet.py", "pylib/violet_font.bin", "python/tally/main.py",
+                 ".agents/skills/violet-app-design/SKILL.md"):
         src, dest = template / path, work / path
         if not src.is_file():
             continue

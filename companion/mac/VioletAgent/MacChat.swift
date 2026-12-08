@@ -344,6 +344,12 @@ final class MacChat: ObservableObject {
         // old dark default
         let design = (try? String(contentsOf: folder.appendingPathComponent("DESIGN.md"), encoding: .utf8))
             ?? (try? String(contentsOf: AppDelegate.shared.repo.appendingPathComponent("tools/agent-workspace/DESIGN.md"), encoding: .utf8)) ?? ""
+        // the design skill (the order to apply DESIGN.md in, and the worst cases to check): the writer has no tools
+        // to open it, so it goes in with the request, without its front matter
+        let skillPath = ".agents/skills/violet-app-design/SKILL.md"
+        let skillText = (try? String(contentsOf: folder.appendingPathComponent(skillPath), encoding: .utf8))
+            ?? (try? String(contentsOf: AppDelegate.shared.repo.appendingPathComponent("tools/agent-workspace/" + skillPath), encoding: .utf8)) ?? ""
+        let skill = skillText.components(separatedBy: "\n---\n").dropFirst().joined(separator: "\n---\n")
         let c = Codex("writer", workspace: folder, instructions: """
         You write one small app for VioletOS, an open phone system, as one Python file (main.py) for its phone. \
         Answer with the complete contents of main.py and nothing else: no prose, no markdown fences, no tools. \
@@ -352,6 +358,9 @@ final class MacChat: ObservableObject {
         empty states, undo): never the violet module's old dark colours (BACKGROUND, PANEL, ACCENT).
 
         \(design)
+
+        Work through this before you answer:
+        \(skill)
 
         \(recipe)
 
