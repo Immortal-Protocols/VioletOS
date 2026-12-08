@@ -28,6 +28,7 @@ final class Emulator: ObservableObject {
     private var lastSeq: UInt32 = .max
     private var lastFull = Date.distantPast
     private var stopping = false
+    private var lastWritten = Date.distantPast
 
     /// A VioletOS checkout with the emulator built (build/sel4/qemu-aarch64): VIOLET_EMULATOR_ROOT, the one you chose,
     /// or the one this app was built from.
@@ -176,7 +177,13 @@ final class Emulator: ObservableObject {
                                   bitmapInfo: CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue),
                                   provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent) else { return }
         frame = image
-        if state == .starting { state = .running }
+        if state == .starting { state = .running; NSLog("Violet emulator: first frame") }
+        // VIOLET_EMULATOR_FRAME=FILE.png: the frame as the app reads it, every few seconds (to check the viewer)
+        if let out = ProcessInfo.processInfo.environment["VIOLET_EMULATOR_FRAME"], Date().timeIntervalSince(lastWritten) > 3 {
+            lastWritten = Date()
+            let rep = NSBitmapImageRep(cgImage: image)
+            try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: out))
+        }
     }
 
     /// Maps the frame once the viewer script has said where the guest's RAM is.

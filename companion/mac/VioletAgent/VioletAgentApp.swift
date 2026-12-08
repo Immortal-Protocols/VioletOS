@@ -19,6 +19,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         AppDelegate.shared.start()
+        // `--emulator`: the VioletOS emulator starts with the app
+        if CommandLine.arguments.contains("--emulator") { Emulator.shared.start() }
         Snapshot.runIfAsked {
             if let screen = PreviewScreen.requested { AnyView(PreviewRoot(host: AppDelegate.shared, first: screen)) }
             else { AnyView(AgentWindow(host: AppDelegate.shared)) }
