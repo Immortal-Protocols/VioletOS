@@ -194,7 +194,7 @@ struct AgentScreen: View {
                         }
                         if speaking {
                             turn(anchor: ringAt == "presence", named: !Self.isAgentMessage(state.items.last)) {
-                                PresenceRow(live: state.live, streaming: state.streaming)
+                                PresenceRow(live: state.live, streaming: state.streaming, thinkingAbove: ringPlace == .named)
                             }
                             .transition(.asymmetric(insertion: .resolve, removal: .identity))
                         }
@@ -356,8 +356,12 @@ struct AgentScreen: View {
                             }
                         }
                         .frame(width: 24, height: 24)
-                        Text(state.agentName).font(Violet.text(13).weight(.medium)).foregroundStyle(Violet.inkSoft)
+                        // beside the ring, what it is doing while it thinks ("Thinking 4s"); no name: the ring is Violet
+                        if anchor, let live = state.live, state.streaming == nil {
+                            ThinkingLine(run: live).padding(.top, -2).transition(.opacity)
+                        }
                     }
+                    .frame(height: 24)
                     .padding(.leading, textInset - 5)
                 }
                 content()
@@ -457,6 +461,8 @@ struct AgentScreen: View {
 private struct PresenceRow: View {
     let live: LiveRun?
     let streaming: String?
+    /// the thinking line stands beside the ring above, so not here as well
+    var thinkingAbove = false
 
     var body: some View {
         ZStack(alignment: .topLeading) {
@@ -467,13 +473,13 @@ private struct PresenceRow: View {
                     Color.clear.frame(height: 26)
                 }
                 .transition(.opacity)
-            } else if let live {
+            } else if let live, !thinkingAbove {
                 ThinkingLine(run: live).transition(.resolve)
             }
         }
         .padding(.leading, textInset)
         .padding(.trailing, 24)
-        .frame(maxWidth: .infinity, minHeight: 22, alignment: .topLeading)
+        .frame(maxWidth: .infinity, minHeight: thinkingAbove && streaming == nil ? 0 : 22, alignment: .topLeading)
         .animation(Violet.resolve, value: streaming == nil)
     }
 }
