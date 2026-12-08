@@ -16,6 +16,7 @@
 //! its kind and where it comes from, and at the foot Get and the agent's key.
 mod catalogue;
 mod motion;
+mod studio;
 
 use catalogue::{Entry, KINDS};
 use motion::KeyState;
@@ -47,6 +48,11 @@ fn catalog() -> Vec<Entry> {
 /// under, read at every 16/9th place; cut in pixels in the pixel theme).
 fn picture(cv: &mut Canvas, name: &str, frame: usize, x: f32, y: f32, side: f32, color: Color) {
     let look = fp::look();
+    // (8 Dec) in a marker set every application of the catalogue has its own rough drawing
+    if fp::marks::on(look.settings.get("iconTheme")) && fp::marks::film(name).is_some() {
+        fp::picture(cv, name, frame, x, y, side, (Hold::Grid, Hold::Grid), color, None);
+        return;
+    }
     let Some(rows) = catalogue::rule_picture(name).filter(|_| look.own_icon(name).is_none()) else {
         fp::picture(cv, name, frame, x, y, side, (Hold::Grid, Hold::Grid), color, None);
         return;
@@ -63,6 +69,23 @@ fn picture(cv: &mut Canvas, name: &str, frame: usize, x: f32, y: f32, side: f32,
         fp::matrix(cv, &fp::fine_grid(&grid, cols), 2 * cols - 1, x, y, side, color, how);
     } else {
         fp::matrix(cv, &grid, cols, x, y, side, color, how);
+    }
+}
+
+/// What a touch on `target` scrolls: the list (and in Studio the head, which scrolls with it).
+fn scrolls(target: Target) -> bool {
+    matches!(target, Target::List | Target::Row(_) | Target::RowKey(_) | Target::Build) || (studio_on() && matches!(target, Target::Search | Target::Kind(_)))
+}
+
+/// (8 Dec) What a row's capsule says in Studio, and whether it is the black one: Get, nothing
+/// while it is fetched (the spinner turns in it), Open on grey for a moment after it has come,
+/// then Open in black.
+fn studio_word(state: KeyState) -> (&'static str, bool) {
+    match state {
+        KeyState::Get => ("Get", false),
+        KeyState::Busy => ("", false),
+        KeyState::Done => ("Open", false),
+        KeyState::Open => ("Open", true),
     }
 }
 
@@ -130,7 +153,12 @@ const GRAB: (f32, f32) = (space::S32, space::S4);
 const SHEET_BEYOND: f32 = space::S8;
 
 fn row_h() -> f32 {
-    fp::look().control_lg
+    if studio_on() { studio::ROW_H } else { fp::look().control_lg }
+}
+
+/// (8 Dec) Studio is the design in use: the Store is drawn as owner-store measures it.
+fn studio_on() -> bool {
+    fp::studio::on()
 }
 
 fn screen() -> &'static tokens::Profile {
@@ -363,6 +391,9 @@ impl Down {
 
 struct Store {
     suggestion: Option<Entry>,
+    /// Since when the page of the application not built yet is shown (its picture draws itself
+    /// once from then; the agent's ring turns on this clock).
+    suggested: Option<Instant>,
     entries: Vec<Entry>,
     query: String,
     address: String,
@@ -421,6 +452,7 @@ impl Store {
     fn new() -> Self {
         Self {
             suggestion: None,
+            suggested: None,
             entries: catalog(),
             query: String::new(),
             address: String::new(),
@@ -461,15 +493,18 @@ impl Store {
         let path = "/tmp/.faceplate-suggestion";
         if let Ok(id) = fs::read_to_string(path) {
             let _ = fs::remove_file(path);
+            // (8 Dec: Home's tiles Browser, Camera and Messages open their page here even where a
+            // first version of one is installed, as the owner asked "just to test it")
             self.suggestion = self
                 .entries
                 .iter()
-                .find(|entry| !entry.installed && (entry.key == id || entry.id == id))
+                .find(|entry| entry.key == id || (!entry.installed && entry.id == id))
                 .cloned();
         }
         if self.suggestion.is_some() {
             self.typing = None;
             self.page = None;
+            self.suggested = Some(Instant::now());
         }
         // a page of an application that is no longer in the catalogue closes
         if self.page.as_ref().is_some_and(|p| !self.entries.iter().any(|e| e.key == p.id)) {
@@ -504,6 +539,7 @@ impl Store {
     /// asked for is remembered, so its arrival is shown when the Store is seen again.
     fn leave(&mut self) {
         self.suggestion = None;
+        self.suggested = None;
         self.fetching.clear();
         self.down = None;
         self.pressed = None;
@@ -515,7 +551,9 @@ impl Store {
 
     /// What the list shows: the search's finds, or the chosen kind.
     fn results(&self) -> Vec<&Entry> {
-        catalogue::shown(&self.entries, &self.query, self.kind).0
+        let (list, ranked) = catalogue::shown(&self.entries, &self.query, self.kind);
+        // (Studio's Top ranks by how often each was fetched, as the design's does)
+        if ranked && studio_on() { catalogue::by_fetched(list) } else { list }
     }
 
     /// The bars carry their place (Top, not searching).
@@ -574,14 +612,30 @@ impl Store {
     /// frame, and it ends 8 above the keyboard. No movement of its own.
     fn add_key(&self) -> (f32, f32) {
         let up = self.up();
+        if studio_on() {
+            // Studio's dark key: 63 high, 12 over the edge; over the keyboard 8, a control high
+            let h = keyboard::key_height(studio::KEY_H, up);
+            let foot = studio::FOOT - (studio::FOOT - space::S8) * up.clamp(0.0, 1.0);
+            return (H - keyboard::HEIGHT * up - foot - h, h);
+        }
         let h = keyboard::key_height(Self::key_h(), up);
         (H - keyboard::HEIGHT * up - keyboard::foot(up) - h, h)
     }
 
     /// Where the window of the list begins and ends.
     fn window(&self) -> (f32, f32) {
+        if studio_on() {
+            // in Studio the head scrolls with the list: the whole page, down to 5 over the key
+            return (0.0, self.add_key().0 - studio::FADE_GAP);
+        }
         (head().2, self.add_key().0 - layout::SEAM)
     }
+
+    /// How far the page has been scrolled, on whole device pixels, as it is drawn.
+    fn lift(&self) -> f32 {
+        fp::snap(self.scroll)
+    }
+
 
     /// The deck of a page: its top, Get's width, and where the agent's square key begins
     /// (`.st-get`: Get across what is left of the square, a seam apart).
@@ -628,11 +682,18 @@ impl Store {
     fn most_scroll(&self) -> f32 {
         let (top, foot) = self.window();
         let n = self.rows() as f32;
+        if studio_on() {
+            let end = studio::LIST_TOP + n * studio::ROW_H + (n - 1.0).max(0.0) * studio::GAP + space::S24;
+            return (end - foot).max(0.0);
+        }
         let content = n * row_h() + (n - 1.0).max(0.0) * layout::SEAM + LIST_FOOT;
         (content - (foot - top)).max(0.0)
     }
 
     fn row_top(&self, i: usize) -> f32 {
+        if studio_on() {
+            return studio::LIST_TOP + i as f32 * (studio::ROW_H + studio::GAP) - self.lift();
+        }
         // (at the list's offset on whole device pixels, as it is drawn)
         self.window().0 + i as f32 * (row_h() + layout::SEAM) - fp::snap(self.scroll)
     }
@@ -666,6 +727,18 @@ impl Store {
 
     fn hit(&self, x: f32, y: f32) -> Target {
         let across = (layout::MARGIN..layout::MARGIN + FULL).contains(&x);
+        if self.suggestion.is_some() && studio_on() {
+            // Build with Violet, and under it Take it off Home: 8 in, across
+            let (tops, _, _) = studio::ask_layout(2);
+            if !(8.0..352.0).contains(&x) {
+                return Target::Nothing;
+            }
+            return match tops.iter().position(|&t| (t..t + studio::KEY_H).contains(&y)) {
+                Some(0) => Target::Ask,
+                Some(_) => Target::Dismiss,
+                None => Target::Nothing,
+            };
+        }
         if self.suggestion.is_some() {
             let (top, ask_x, ask_w, drop_x) = self.suggestion_keys();
             if !(top..top + Self::key_h()).contains(&y) {
@@ -693,6 +766,9 @@ impl Store {
         }
         if self.on_page() {
             return self.page_hit(x, y);
+        }
+        if studio_on() {
+            return self.studio_hit(x, y);
         }
         let (field, kinds, _) = head();
         let (top, foot) = self.window();
@@ -723,6 +799,45 @@ impl Store {
         }
         // the key's target reaches 12 beyond it: the whole end of the row
         if x >= layout::MARGIN + FULL - SQUARE - 2.0 * BETWEEN { Target::RowKey(i) } else { Target::Row(i) }
+    }
+
+    /// What a touch at (x, y) is on in Studio, where the head scrolls with the list.
+    fn studio_hit(&self, x: f32, y: f32) -> Target {
+        let (_, foot) = self.window();
+        let (add_top, add_h) = self.add_key();
+        if !(studio::X..studio::X + studio::W).contains(&x) {
+            return Target::Nothing;
+        }
+        if (add_top..add_top + add_h).contains(&y) {
+            return Target::Add;
+        }
+        if y >= foot {
+            return Target::Nothing;
+        }
+        let lift = self.lift();
+        let field = studio::FIELD_TOP - lift;
+        if (field..field + fp::studio::FIELD_H).contains(&y) {
+            return if !self.query.is_empty() && x >= studio::X + studio::W - 48.0 { Target::Clear } else { Target::Search };
+        }
+        let kinds = studio::KINDS_TOP - lift;
+        if (kinds..kinds + studio::KINDS_H).contains(&y) {
+            return Target::Kind(studio::kind_at(x, KINDS.len()));
+        }
+        let pitch = studio::ROW_H + studio::GAP;
+        let within = y - (studio::LIST_TOP - lift);
+        if within < 0.0 {
+            return Target::List;
+        }
+        let i = (within / pitch) as usize;
+        if within - i as f32 * pitch >= studio::ROW_H || i >= self.rows() {
+            return Target::List;
+        }
+        if self.offers_build() {
+            return Target::Build;
+        }
+        // the capsule's target reaches 12 beyond it: the whole end of the row
+        let word = self.results().get(i).map_or("Open", |e| studio_word(self.state(e)).0);
+        if x >= studio::X + studio::W - studio::PILL_END - studio::pill_reach(word) - BETWEEN { Target::RowKey(i) } else { Target::Row(i) }
     }
 
     // ---------------------------------------------------------------- what a touch does
@@ -907,12 +1022,14 @@ impl Store {
             Target::Scrim => self.hide_sheet(0.0),
             Target::Ask => {
                 if let Some(entry) = self.suggestion.clone() {
-                    self.ask(&format!("Build a {} application", entry.title.to_lowercase()));
+                    let a = if entry.title.starts_with(['A', 'E', 'I', 'O', 'U']) { "an" } else { "a" };
+                    self.ask(&format!("Build {a} {} application", entry.title.to_lowercase()));
                 }
             }
             Target::Dismiss => {
                 if let Some(entry) = &self.suggestion {
-                    if fs::write("/tmp/.faceplate-suggestion.dismiss", &entry.id).is_ok() {
+                    // (by the catalogue's name, which Home's tile carries: `suggest-browser`)
+                    if fs::write("/tmp/.faceplate-suggestion.dismiss", &entry.key).is_ok() {
                         violet::home();
                     }
                 }
@@ -941,7 +1058,10 @@ impl Store {
         match kind {
             TOUCH_DOWN => {
                 let target = self.hit(x, y);
-                self.pressed = matches!(target, Target::RowKey(_) | Target::Build | Target::Add | Target::SheetKey | Target::Ask | Target::Dismiss | Target::PageBack | Target::PageGet | Target::PageAsk).then_some(target);
+                // (in Studio a row is pressed too: its tile a step deeper)
+                self.pressed = (matches!(target, Target::RowKey(_) | Target::Build | Target::Add | Target::SheetKey | Target::Ask | Target::Dismiss | Target::PageBack | Target::PageGet | Target::PageAsk)
+                    || (studio_on() && matches!(target, Target::Row(_))))
+                .then_some(target);
                 // only a key that does something answers a touch
                 let busy = match target {
                     Target::RowKey(i) => self.results().get(i).is_some_and(|e| self.state(e) == KeyState::Busy),
@@ -959,7 +1079,7 @@ impl Store {
                 let t_us = fp::scroll::stamp(self.stamp, now);
                 let (top, foot) = self.window();
                 let mut caught = false;
-                if matches!(target, Target::List | Target::Row(_) | Target::RowKey(_) | Target::Build) {
+                if scrolls(target) {
                     self.list.resize(foot - top, self.most_scroll());
                     if !self.list.moving() {
                         self.list.set(self.scroll);
@@ -1028,15 +1148,17 @@ impl Store {
                 }
                 if !down.dragged {
                     // only what scrolls under the finger keeps its samples (not the page's grip)
+                    let scrolls = scrolls(down.target);
                     match (down.target, self.page.as_mut()) {
                         (Target::PageBody, Some(page)) => page.list.sample(y, t_us),
-                        (Target::List | Target::Row(_) | Target::RowKey(_) | Target::Build, _) => self.list.sample(y, t_us),
+                        (_, _) if scrolls => self.list.sample(y, t_us),
                         _ => {}
                     }
                     return redraw;
                 }
+                let scrolls = scrolls(down.target);
                 match down.target {
-                    Target::List | Target::Row(_) | Target::RowKey(_) | Target::Build => {
+                    _ if scrolls => {
                         // the list follows the finger one to one, and gives past its ends
                         self.list.moved(y, t_us);
                         self.scroll = self.list.offset();
@@ -1082,7 +1204,7 @@ impl Store {
                         _ => {}
                     }
                 }
-                if matches!(down.target, Target::List | Target::Row(_) | Target::RowKey(_) | Target::Build) {
+                if scrolls(down.target) {
                     // let go: the list goes on, or comes back from past an end
                     self.list.up(fp::scroll::stamp(self.stamp, now), now);
                 }
@@ -1195,9 +1317,25 @@ impl Store {
         // what moves by itself alone: fetches, arrivals, the build film (M5: they drew the
         // whole screen at every frame of the panel); not in the frame something else came to
         // rest in (its last step is drawn whole)
-        self.clocking = !others && self.calm && clocks && self.suggestion.is_none();
+        // (Studio's page of what is not built: the agent's ring turns in its key, the picture
+        // draws itself once; only their boxes are drawn again)
+        let asking = self.asking();
+        self.clocking = !others && self.calm && ((clocks && self.suggestion.is_none()) || asking);
         self.calm = !others;
-        others || (clocks && self.suggestion.is_none())
+        others || (clocks && self.suggestion.is_none()) || asking
+    }
+
+    /// The page of an application not built yet is shown in Studio and its ring turns.
+    fn asking(&self) -> bool {
+        self.suggestion.is_some() && studio_on() && !fp::look().settings.is("reduce", "on")
+    }
+
+    /// The ring's time on the page of what is not built (still with reduced motion).
+    fn ring_time(&self) -> f64 {
+        if fp::look().settings.is("reduce", "on") {
+            return 0.0;
+        }
+        self.suggested.map_or(0.0, |at| at.elapsed().as_secs_f64())
     }
 
     /// The rows that move by themselves when nothing else does (M5): those of the applications
@@ -1208,6 +1346,16 @@ impl Store {
     fn clock_rows(&self) -> Option<Rect> {
         if !self.clocking || self.page.is_some() || self.sheet_shown || self.notice.is_some() || self.typing.is_some() || self.keyboard.moving() {
             return None;
+        }
+        if self.asking() {
+            let (tops, _, middle) = studio::ask_layout(2);
+            // (the key the ring turns in, and the picture while it draws itself)
+            let mut r = fp::studio::rect(8.0, tops[0], 344.0, studio::KEY_H);
+            // (a picture that turns for ever, the globe, plays for as long as it is shown)
+            if self.suggested.is_some_and(|at| at.elapsed() < Duration::from_secs(4)) || self.suggestion.as_ref().and_then(|e| fp::marks::film(&e.picture)).is_some_and(|f| f.3) {
+                r = r.union(fp::studio::rect(132.0, middle - 48.0, 96.0, 96.0));
+            }
+            return Some(r);
         }
         let rows = |y0: f32, y1: f32| Rect::new(0, fp::px(y0), violet::W as i32, fp::px(y1));
         let (top, foot) = self.window();
@@ -1381,7 +1529,128 @@ impl Store {
         parts::round_window(cv, x, top, FULL, foot - top);
     }
 
+    /// (8 Dec) The Store in Studio (owner-store): the page scrolls whole under the foot's fade.
+    fn draw_studio(&self, cv: &mut Canvas, f: &Typography) {
+        fp::studio::page(cv);
+        let (_, foot) = self.window();
+        let lift = self.lift();
+        let outer = cv.clip();
+        let window = outer.intersect(fp::bounds(0.0, 0.0, W, foot));
+        cv.set_clip(window);
+        // (its words move with it by whole device pixels)
+        let shift = cv.shift_by(-fp::px(lift));
+        f.label_mid(cv, studio::name_style(), "Store", 0.0, W, studio::NAME_TOP - lift, studio::INK);
+        let field = studio::FIELD_TOP - lift;
+        studio::search(cv, f, field, "Search applications", &self.query);
+        if self.typing == Some(Field::Search) {
+            studio::caret(cv, f, field, &self.query);
+        }
+        if !self.query.is_empty() {
+            studio::clear_disc(cv, field);
+        }
+        studio::kinds(cv, f, studio::KINDS_TOP - lift, &KINDS, self.thumb.value, self.kind);
+        if self.offers_build() {
+            // a search that found nothing offers to build it (os.offer, the system's bar)
+            let frame = self.film_step();
+            self.film_drawn.set(frame);
+            parts::offer(cv, f, studio::X, self.row_top(0), studio::W, "Build", self.query.trim(), frame, false, self.pressed == Some(Target::Build));
+        } else {
+            self.draw_studio_rows(cv, f, foot);
+        }
+        cv.set_shift_y(shift);
+        cv.set_clip(outer);
+        studio::fade_above(cv, foot, studio::FADE_H);
+        if lift > 0.0 {
+            studio::fade_below(cv, studio::BAND, studio::BAND_FADE);
+        }
+        if !self.sheet_open {
+            let (top, h) = self.add_key();
+            studio::plus_key(cv, f, studio::X, top, studio::W, h, "Add an app", self.pressed == Some(Target::Add));
+        }
+    }
+
+    fn draw_studio_rows(&self, cv: &mut Canvas, f: &Typography, foot: f32) {
+        let (x, w, h) = (studio::X, studio::W, studio::ROW_H);
+        let ranked = self.ranked();
+        // in Top: its place, then its picture's column; otherwise the picture 20 in
+        let column = x + if ranked { studio::RANK_X + 22.0 + BETWEEN } else { 20.0 };
+        let name_x = column + studio::PIC_COL + BETWEEN;
+        let style = studio::row_style();
+        for (i, entry) in self.results().iter().enumerate() {
+            let y = self.row_top(i);
+            if y >= foot || y + h <= 0.0 {
+                continue;
+            }
+            let pressed = self.pressed == Some(Target::Row(i));
+            fp::studio::tile(cv, x, y, w, h, if pressed { fp::studio::PRESSED } else { fp::studio::TILE });
+            let landing = self.landed.get(&entry.key).map(|at| since(*at));
+            // what filled the row: growing while it is fetched, cut away toward the key when it has come
+            let filled = match (self.fetching.get(&entry.key), landing.and_then(motion::wipe)) {
+                (Some(began), _) => Some((0.0, motion::fill(since(*began)), 1.0)),
+                (None, Some((cut, tone))) => Some((cut, 1.0, tone)),
+                _ => None,
+            };
+            if let Some((from, to, tone)) = filled {
+                let clip = cv.clip();
+                cv.set_clip(clip.intersect(fp::bounds(x + w * from, y, w * (to - from), h)));
+                fp::studio::tile(cv, x, y, w, h, violet::mix(fp::studio::TILE, studio::FILL, tone));
+                cv.set_clip(clip);
+            }
+            if ranked {
+                let rank = studio::rank_style();
+                f.label(cv, rank, &(i + 1).to_string(), x + studio::RANK_X, y + (h - rank.line) / 2.0 + 0.5, fp::studio::INK);
+            }
+            // what is here is told by its picture: in ink, or in the tile's grey
+            let ink = match (entry.installed, landing) {
+                (true, Some(ms)) => violet::mix(fp::studio::TILE_INK, fp::studio::INK, motion::tint(ms)),
+                (true, None) => fp::studio::INK,
+                _ => fp::studio::TILE_INK,
+            };
+            picture(cv, &entry.picture, 0, column + (studio::PIC_COL - studio::PIC) / 2.0, y + (h - studio::PIC) / 2.0, studio::PIC, ink);
+            let state = self.state(entry);
+            let (word, dark) = studio_word(state);
+            let pill_y = y + (h - studio::PILL_H) / 2.0;
+            let left = studio::pill(cv, f, x + w - studio::PILL_END, pill_y, word, dark, self.pressed == Some(Target::RowKey(i)));
+            if state == KeyState::Busy {
+                let spun = self.fetching.get(&entry.key).map_or(0.0, |began| since(*began));
+                let cx = (left + x + w - studio::PILL_END) / 2.0;
+                spinner(cv, cx, pill_y + studio::PILL_H / 2.0, size::ICON_SM, motion::spin(spun), fp::studio::INK, 0xFFE2E2E2);
+            }
+            // its name, and under it what it is: in Top its kind and how often it was fetched,
+            // in a kind or a search who made it
+            let second = if ranked && entry.fetched > 0 {
+                Some(match entry.kind {
+                    Some(kind) => format!("{} · {} fetched", kind.name(), catalogue::count(entry.fetched)),
+                    None => format!("{} fetched", catalogue::count(entry.fetched)),
+                })
+            } else {
+                entry.maker.as_ref().map(|m| format!("by {m}"))
+            };
+            let room = left - BETWEEN - name_x;
+            match second {
+                Some(line) => {
+                    let top = y + ((h - 40.0) / 2.0).floor();
+                    parts::clip(cv, f, style, &entry.title, name_x, top, room, studio::INK);
+                    parts::clip(cv, f, style, &line, name_x, top + 20.0, room, fp::studio::INK);
+                }
+                None => parts::clip(cv, f, style, &entry.title, name_x, y + (h - 20.0) / 2.0, room, studio::INK),
+            }
+        }
+    }
+
     fn draw_suggestion(&self, cv: &mut Canvas, f: &Typography, entry: &Entry) {
+        if studio_on() {
+            // (owner-not-built) its name as a sentence, its picture large, what to say, the keys
+            let pressed = match self.pressed {
+                Some(Target::Ask) => Some(0),
+                Some(Target::Dismiss) => Some(1),
+                _ => None,
+            };
+            let frame = fp::film_frame_with(&entry.picture, self.suggested.map_or(-1.0, |at| since(at) as f64), false, 0.0);
+            studio::ask_page(cv, f, &format!("{} is not built yet.", entry.title), &entry.picture, frame, "Say what it should do; Violet builds it.", Some("Take it off Home"), pressed, self.ring_time());
+            fp::home_indicator(cv);
+            return;
+        }
         let g = fp::g();
         let (keys, ask_x, ask_w, drop_x) = self.suggestion_keys();
         // the display zone rests on the deck: the picture, the name over what it is, a line of help
@@ -1590,6 +1859,22 @@ impl Store {
         parts::ground(cv);
         if let Some(entry) = &self.suggestion {
             self.draw_suggestion(cv, f, entry);
+            return;
+        }
+        if studio_on() {
+            self.draw_studio(cv, f);
+            if !self.message.is_empty() && !self.sheet_shown {
+                self.draw_message(cv, f, self.window().1);
+            }
+            if self.typing.is_none() {
+                fp::home_indicator(cv)
+            }
+            if self.sheet_shown {
+                self.draw_sheet(cv, f);
+            }
+            if self.typing.is_some() || self.keyboard.moving() {
+                self.keyboard.draw(cv, old)
+            }
             return;
         }
         parts::title(cv, f, "Store", false);

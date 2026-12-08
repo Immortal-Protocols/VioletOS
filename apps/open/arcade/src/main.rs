@@ -16,6 +16,11 @@ mod games;
 mod tile;
 #[path = "../../home/src/tremble.rs"]
 mod tremble;
+// (8 Dec) Studio's parts of the Store's first page (a page's name, the dark key with a plus, the fade
+// above the foot), taken in here as they are.
+#[allow(dead_code)]
+#[path = "../../store/src/studio.rs"]
+mod studio;
 
 use std::time::{Duration, Instant};
 use violet::{
@@ -45,17 +50,32 @@ const STEP: f32 = (FULL + layout::SEAM) / 4.0;
 
 /// Where the tiles begin: 16 under the title (`fp-display flush`).
 fn top() -> f32 {
+    if studio_on() {
+        // (owner-arcade) under the page's name, where the Store's search field stands
+        return studio::FIELD_TOP;
+    }
     parts::head_foot(false, 0.0)
+}
+
+/// (8 Dec) Studio is the design in use: the Arcade is drawn as owner-arcade measures it.
+fn studio_on() -> bool {
+    fp::studio::on()
 }
 
 /// The key at the foot: its top and its height (a module, over the safe foot).
 fn deck() -> (f32, f32) {
+    if studio_on() {
+        return (H - studio::FOOT - studio::KEY_H, studio::KEY_H);
+    }
     let h = keyboard::key_height(look().key, 0.0);
     (H - keyboard::foot(0.0) - h, h)
 }
 
 /// The window the tiles scroll in: from under the title to a seam over the key at the foot.
 fn window() -> (f32, f32) {
+    if studio_on() {
+        return (top(), deck().0 - studio::FADE_GAP);
+    }
     (top(), deck().0 - layout::SEAM)
 }
 
@@ -480,7 +500,13 @@ impl Arcade {
     /// what stands still round it.
     fn draw_tiles(&self, cv: &mut Canvas, frames: &[usize]) {
         parts::ground(cv);
-        parts::title(cv, &self.f, "Arcade", false);
+        let studio = studio_on();
+        if studio {
+            fp::studio::page(cv);
+            self.f.label_mid(cv, studio::name_style(), "Arcade", 0.0, parts::W, studio::NAME_TOP, studio::INK);
+        } else {
+            parts::title(cv, &self.f, "Arcade", false);
+        }
         let (a, b) = window();
         let clip = cv.clip();
         let visible = clip.intersect(fp::bounds(0.0, a, parts::W, b - a));
@@ -495,6 +521,19 @@ impl Arcade {
                 continue;
             }
             let (_, _, cols, rows) = cell(i);
+            if studio {
+                // (owner-arcade) a tile with the key's corner, its name 24 in (the wide one in the
+                // name size), its rough picture 48 in the bottom left 24 in, both in the tile's grey
+                cv.set_clip(visible);
+                let pressed = self.pressed == Some(Hit::Game(i));
+                cv.round_rect(fp::bounds(x, y, w, h), fp::studio::KEY_RADIUS * fp::SCALE, if pressed { fp::studio::PRESSED } else { fp::studio::TILE });
+                let style = if cols > 2 { fp::Style { tracking_em: -0.022, ..fp::t().title } } else { studio::row_style() };
+                cv.set_clip(visible.intersect(fp::bounds(x, y, w - 24.0, h)));
+                self.f.label(cv, style, &game.name, x + 24.0, y + 24.0, fp::studio::TILE_INK);
+                cv.set_clip(visible.intersect(fp::bounds(x, y, w, h)));
+                fp::picture(cv, &game.id, frames.get(i).copied().unwrap_or(0), x + 24.0, y + h - 24.0 - 48.0, 48.0, (fp::Hold::Start, fp::Hold::End), fp::studio::TILE_INK, None);
+                cv.set_clip(visible);
+            } else {
             tile::draw(
                 cv,
                 &self.f,
@@ -513,6 +552,7 @@ impl Arcade {
                 },
                 visible,
             );
+            }
             if self.editing {
                 // the key: a plus on the ground's tone; a check on the strong tone once the
                 // game is on Home; pressed, a step deeper
@@ -532,6 +572,11 @@ impl Arcade {
         }
         cv.set_shift_y(shift);
         cv.set_clip(clip);
+        if studio {
+            // in Studio what scrolls dissolves into the page above the key
+            studio::fade_above(cv, b, studio::FADE_H);
+            return;
+        }
         // the window is cut by its round corners and nothing else (round 27: no blurred edge)
         parts::round_window(cv, layout::MARGIN, a, FULL, b - a);
     }
@@ -542,7 +587,16 @@ impl Arcade {
         let pressed = self.pressed == Some(Hit::Foot);
         // down and back on the spring `press` (one key at the foot, whichever word it has)
         let travel = self.presses.travel(0, pressed);
-        if self.editing {
+        if studio_on() {
+            // Studio's dark key: Make a game with its plus; Done while the tiles are held
+            if self.editing {
+                cv.round_rect(fp::studio::rect(layout::MARGIN, y, FULL, h), fp::studio::KEY_RADIUS * fp::SCALE, if pressed { fp::studio::KEY_PRESSED } else { fp::studio::KEY });
+                let style = fp::Style { size: 15.0, line: 20.0, tracking_em: -0.022, ..fp::studio::text_style() };
+                self.f.label_mid(cv, style, "Done", layout::MARGIN, layout::MARGIN + FULL, y + (h - 20.0) / 2.0, fp::studio::ON_KEY);
+            } else {
+                studio::plus_key(cv, &self.f, layout::MARGIN, y, FULL, h, "Make a game", pressed);
+            }
+        } else if self.editing {
             // Done: the strong key, its word set as a large key sets it; pressed, the word
             // shrinks with the plate round its middle (parts::key)
             parts::key_moving(cv, &self.f, layout::MARGIN, y, FULL, h, "", None, Tone::Strong, pressed, travel);
@@ -597,8 +651,16 @@ impl Arcade {
             let t_ms = violet::frame::time().saturating_duration_since(self.edit_began).as_secs_f64() * 1000.0;
             tremble::compose_with(cv, &flat, &rects, area, look().ground.chassis, |i| turn(i, t_ms));
             self.flat = Some(flat);
-            // (the window's corners stay round over the turning tiles)
-            parts::round_window(cv, layout::MARGIN, a, FULL, b - a);
+            if studio_on() {
+                // (in Studio the turning tiles dissolve into the page above the key)
+                let clip = cv.clip();
+                cv.set_clip(clip.intersect(area));
+                studio::fade_above(cv, b, studio::FADE_H);
+                cv.set_clip(clip);
+            } else {
+                // (the window's corners stay round over the turning tiles)
+                parts::round_window(cv, layout::MARGIN, a, FULL, b - a);
+            }
         } else {
             self.stale = true;
             self.draw_tiles(cv, &frames);
