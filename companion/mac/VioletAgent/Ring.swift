@@ -329,16 +329,18 @@ enum RingFrames {
                 // listening: a voice in bursts
                 if mode == .listen, frame % 40 < 22 { e.push(0.45 + 0.4 * abs(sin(Double(frame) * 0.21))) }
                 e.step(to: now)
-                if saves.contains(frame) {
+                // VIOLET_RING_EVERY=N: every Nth frame instead of the chosen ones (for a moving preview)
+                let every = Int(ProcessInfo.processInfo.environment["VIOLET_RING_EVERY"] ?? "") ?? 0
+                if every > 0 ? frame % every == 0 : saves.contains(frame) {
                     let view = Canvas { g, size in
                         g.fill(Path(CGRect(origin: .zero, size: size)), with: .color(.white))
                         e.draw(&g, centre: CGPoint(x: size.width / 2, y: size.height / 2), size: size.width, colour: .black)
                     }
                     .frame(width: 360, height: 360)
                     let r = ImageRenderer(content: view)
-                    r.scale = 2
+                    r.scale = every > 0 ? 1 : 2
                     if let image = r.cgImage, let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) {
-                        try? png.write(to: folder.appendingPathComponent(String(format: "f%02d-%@.png", n, "\(mode)")))
+                        try? png.write(to: folder.appendingPathComponent(String(format: "f%04d-%@.png", n, "\(mode)")))
                         n += 1
                     }
                 }
