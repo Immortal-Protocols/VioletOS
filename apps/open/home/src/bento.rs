@@ -655,7 +655,7 @@ impl Home {
                 );
                 canvas.set_clip(visible);
             }
-            self.keyboard.draw(canvas, legacy_fonts);
+            self.keyboard.draw_grey(canvas, legacy_fonts);
         } else {
             let lifted = self
                 .lifted
