@@ -426,6 +426,10 @@ private struct MissionRow: View {
         // The hover's quick curve belongs to the tint alone. On the whole row it re-timed the row's text whenever the
         // pointer crossed a row while the list was opening, so the words slid apart from their tiles.
         .onHover { hover = $0 }
+        // One unit: when a row above opens, this row moves as a whole. Without it SwiftUI animated each word's own
+        // position and the row's too, so the words travelled twice as far as their tile, slid under the next one and
+        // came back at the end (seen frame by frame with VIOLET_SLOW).
+        .geometryGroup()
     }
 
     private var details: some View {
@@ -518,6 +522,7 @@ private struct LeaderRow: View {
         .padding(.horizontal, 14)
         .padding(.vertical, MissionsPage.stacked ? 16 : 12)
         .background { shape }
+        .geometryGroup()
     }
 
     /// Studio: each row is its own tile, yours a shade darker, the same corners as the rest. Elsewhere the rows share

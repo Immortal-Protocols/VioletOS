@@ -188,6 +188,8 @@ struct AgentScreen: View {
                     VStack(alignment: .leading, spacing: 22) {
                         ForEach(Array(state.items.enumerated()), id: \.element.id) { i, item in
                             row(item, firstOfTurn: i == 0 || !Self.isAgentMessage(state.items[i - 1]))
+                                // each item moves as one when the ones above it grow (its words never travel apart)
+                                .geometryGroup()
                                 .id(item.id)
                         }
                         if speaking {

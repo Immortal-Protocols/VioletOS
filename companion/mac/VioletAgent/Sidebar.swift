@@ -540,6 +540,8 @@ struct Sidebar: View {
             action(); open()
         } label: {
             HStack(spacing: 10) { label() }
+                // moves as one when rows above it come or go
+                .geometryGroup()
                 .font(Violet.text(13.5))
                 .foregroundStyle(Violet.ink)
                 .frame(maxWidth: .infinity, alignment: .leading)
