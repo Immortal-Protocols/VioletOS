@@ -60,6 +60,24 @@ pub fn fade_above(cv: &mut Canvas, y: f32, h: f32) {
     }
 }
 
+/// What has scrolled up under the status bar: the page over it, and under it a fade of `h`
+/// from the page into what scrolls (so nothing stands against the system's time and charge).
+pub fn fade_below(cv: &mut Canvas, y: f32, h: f32) {
+    let clip = cv.clip();
+    cv.fill(clip.intersect(st::rect(0.0, 0.0, 360.0, y)), st::GROUND);
+    let (y0, y1) = (fp::px(y), fp::px(y + h));
+    for row in y0.max(clip.y0)..y1.min(clip.y1) {
+        let a = 255 - (((row - y0) as f32 + 0.5) / (y1 - y0).max(1) as f32 * 255.0).round() as u8;
+        for x in clip.x0..clip.x1 {
+            cv.blend8(x, row, st::GROUND, a);
+        }
+    }
+}
+
+/// Where the status bar ends and how far under it what scrolls dissolves.
+pub const BAND: f32 = 36.0;
+pub const BAND_FADE: f32 = 16.0;
+
 /// A page's name (17/22; the reference sets -0.085 px, which its variable Inter draws as
 /// wide as this static Inter does at -0.011 em).
 pub fn name_style() -> Style {
