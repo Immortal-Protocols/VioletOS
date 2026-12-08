@@ -563,7 +563,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             # ABI 4 reserves 192 KiB for Ellis. Fogona's ABI 5 also holds its
             # firmware transport and station queues in 256 KiB of private RAM.
             link_script = dest / "radio.ld"
-            private_bytes = 0x40000 if fogona_radio else 0x30000
+            private_bytes = 0x80000 if fogona_radio else 0x30000
             link_script.write_text(script.read_text().replace(".bss (NOLOAD)", ". = 0x02800000; .bss (NOLOAD)")
                                    + f'\nASSERT(SIZEOF(.bss) <= {private_bytes:#x}, "Radio private RAM exceeded")\n')
         elf = dest / (name + ".elf")
@@ -619,7 +619,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
 
     # Fogona embeds the factory catalog in its 2 MiB root image. Its RAM
     # update windows still enforce their independent 1 MiB bounds.
-    factory_limit = HANDSET_LIMIT if target == "fogona" else catalog_limit(target, arch)
+    factory_limit = 0x1b0000 if target == "fogona" else catalog_limit(target, arch)
     (out / "catalog.bin").write_bytes(
         pack([(dest / (n + ".vpk")).read_bytes() for n in names], limit=factory_limit, arch=arch)
     )

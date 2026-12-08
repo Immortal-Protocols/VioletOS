@@ -297,6 +297,8 @@ static void el1_main(u64 unused) {
     inv_range(APPS_PA, apps_end);
 #ifdef FOGONA_WLAN_LOADER
     inv_range(FG_WLAN_FIRMWARE, FG_WLAN_FIRMWARE + FG_WLAN_FW_BYTES);
+    inv_range(FG_IPA_DMA_PA, FG_IPA_DMA_PA + FG_IPA_DMA_BYTES);
+    inv_range(FG_IPA_SMMU_L1_PA, FG_IPA_SMMU_L1_PA + 0x4000ul);
 #endif
 #ifdef FOGONA_DAILY_AUDIO
     inv_range(0xc6940000ul, 0xc6980000ul);
@@ -700,6 +702,200 @@ static void fogona_quiesce_tlmm_irqs(void) {
  * 0xc6900000..2fff, camera 0xc6904000..5fff, FastRPC 0xc6906000..8fff and
  * CAL_SCRATCH 0xc6910000..). Switches SCTLR.M=1 in VBlank and verifies one live
  * scanout frame with FSR==0, rolling back to ABL bypass on any mismatch/fault. */
+#ifdef FOGONA_WLAN_LOADER
+/* Read-only verification of SM6225 UIM1 TLMM pinmux (GPIO 76..79 on SOUTH tile, func 1)
+ * and SIM tray card-present line without altering TZ-owned UIM pad configuration. */
+static void fogona_check_uim1_tlmm(void) {
+    u64 state = 0;
+    for (u32 i = 0; i < 4u; i++) {
+        u64 pa = fogona_tlmm_gpio_pa(76u + i);
+        u32 cfg = mmio_r32(pa);
+        u32 io = mmio_r32(pa + 4ul);
+        u32 func = (cfg >> 2) & 0xfu;
+        state |= ((u64)((func & 0xfu) | ((io & 1u) << 4)) << (i * 8u));
+    }
+    logx("tlmm: uim1_76_79 ", state);
+}
+
+/* Program apps_smmu@0x0c600000 Stage-1 4K LPAE bank for ipa_smmu_{ap,wlan,uc}
+ * SIDs 0x140..0x142 -> IOVA 0x10000000..0x1007ffff (512 KiB DMA) + IMEM 0x0c123000. */
+static u32 fogona_ipa_smmu_map(void) {
+    const u64 smmu = 0x0c600000ul;
+    const u32 sids[3] = { 0x140u, 0x141u, 0x142u };
+    if (mmio_r32(smmu + 0x20ul) != 0x4c017e32u ||
+        mmio_r32(smmu + 0x24ul) != 0x50000030u ||
+        (mmio_r32(smmu) & 0x409u) != 0x400u)
+        return 0u;
+
+    u32 slots[3] = { 0, 0, 0 };
+    u32 free_n = 0u;
+    u64 used = 0u;
+    for (u32 slot = 0u; slot < 50u; slot++) {
+        u32 smr = mmio_r32(smmu + 0x800ul + 4ul * slot);
+        u32 s2cr = mmio_r32(smmu + 0xc00ul + 4ul * slot);
+        if ((smr >> 31) == 0u) {
+            if (free_n < 3u) slots[free_n++] = slot;
+            continue;
+        }
+        for (u32 i = 0u; i < 3u; i++) {
+            if (((smr ^ sids[i]) & ~(smr >> 16) & 0x7fffu) == 0u)
+                return 0u;
+        }
+        if (((s2cr >> 16) & 3u) == 0u && (s2cr & 0xffu) < 48u)
+            used |= (1ul << (s2cr & 0xffu));
+    }
+    if (free_n < 3u) return 0u;
+
+    u32 bank = 0u;
+    for (u32 b = 47u; b >= 1u; b--) {
+        if (!(used & (1ul << b)) && (mmio_r32(smmu + 0x40000ul + (u64)b * 4096ul) & 1u) == 0u) {
+            bank = b;
+            break;
+        }
+    }
+    if (!bank) return 0u;
+
+    volatile u64 *l1 = (volatile u64 *)(u64)FG_IPA_SMMU_L1_PA;
+    volatile u64 *l2 = (volatile u64 *)(u64)FG_IPA_SMMU_L2_PA;
+    volatile u64 *l3_imem = (volatile u64 *)(u64)FG_IPA_SMMU_L3_IMEM_PA;
+    volatile u64 *l3_dma = (volatile u64 *)(u64)FG_IPA_SMMU_L3_DMA_PA;
+    for (u32 i = 0u; i < 512u; i++) {
+        l1[i] = 0ul; l2[i] = 0ul; l3_imem[i] = 0ul; l3_dma[i] = 0ul;
+    }
+    l1[0] = (u64)FG_IPA_SMMU_L2_PA | 3ul;
+    l2[(0x0c123000u >> 21) & 511u] = (u64)FG_IPA_SMMU_L3_IMEM_PA | 3ul;
+    l2[(FG_IPA_IOVA >> 21) & 511u] = (u64)FG_IPA_SMMU_L3_DMA_PA | 3ul;
+    for (u32 p = 0u; p < 2u; p++) {
+        u64 pa = 0x0c123000ul + (u64)p * 4096ul;
+        l3_imem[((0x0c123000u >> 12) & 511u) + p] = pa | (3ul << 53) | 0x743ul;
+    }
+    for (u32 p = 0u; p < (FG_IPA_DMA_BYTES / 4096u); p++) {
+        u64 pa = (u64)FG_IPA_DMA_PA + (u64)p * 4096ul;
+        l3_dma[p] = pa | (3ul << 53) | 0x743ul;
+    }
+    for (u64 a = FG_IPA_SMMU_L1_PA; a < FG_IPA_SMMU_L1_PA + 0x4000ul; a += 64ul)
+        __asm__ volatile("dc cvac, %0" ::"r"(a) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    u64 cb = smmu + 0x40000ul + (u64)bank * 4096ul;
+    u64 ttbr = (((u64)(0x100u + bank)) << 48) | (u64)FG_IPA_SMMU_L1_PA;
+    mmio_w32(smmu + 0x1800ul + 4ul * bank, 1u);
+    mmio_w32(smmu + 0x1000ul + 4ul * bank, 0x1f300u);
+    mmio_w32(cb + 0x10ul, 0x38010u);
+    mmio_w32(cb + 0x30ul, 0x803020u);
+    *(volatile u64 *)(cb + 0x20ul) = ttbr;
+    *(volatile u64 *)(cb + 0x28ul) = 0ul;
+    mmio_w32(cb + 0x38ul, 0x44u);
+    mmio_w32(cb + 0x3cul, 0u);
+    mmio_w32(cb + 0x610ul, 0x100u + bank);
+    mmio_w32(cb + 0x7f0ul, 0u);
+    for (u32 i = 0u; i < 10000u && (mmio_r32(cb + 0x7f4ul) & 1u); i++) {}
+    mmio_w32(cb, 0x1007u);
+    __asm__ volatile("dsb sy" ::: "memory");
+    if ((mmio_r32(cb) & 1u) == 0u || *(volatile u64 *)(cb + 0x20ul) != ttbr) {
+        mmio_w32(cb, 0u);
+        return 0u;
+    }
+    /* SID 0x140 (ipa_smmu_ap) uses the confined Stage-1 bank (0x10000000..0x1007ffff
+     * -> FG_IPA_DMA_PA); SIDs 0x141/0x142 (ipa_smmu_wlan/uc) use S2CR bypass (1<<16)
+     * so TZ-authenticated ipa_fws/uC can reach modem-owned DDR during QMI_IPA_INIT_DRIVER. */
+    for (u32 i = 0u; i < 3u; i++) {
+        u32 slot = slots[i];
+        u32 s2cr_val = (i == 0u) ? bank : (1u << 16);
+        mmio_w32(smmu + 0xc00ul + 4ul * slot, s2cr_val);
+        mmio_w32(smmu + 0x800ul + 4ul * slot, 0x80000000u | sids[i]);
+        if (mmio_r32(smmu + 0x800ul + 4ul * slot) != (0x80000000u | sids[i])) {
+            for (u32 j = 0u; j <= i; j++) mmio_w32(smmu + 0x800ul + 4ul * slots[j], 0u);
+            mmio_w32(cb, 0u);
+            return 0u;
+        }
+    }
+    return 1u;
+}
+#endif
+
+#ifdef FOGONA_IPA_FIRMWARE
+extern const u8 ipa_fw_blob[], ipa_fw_blob_end[];
+
+static u64 ipa_smc_pas(u32 fn, u64 a1, u64 a2, u64 a3, u64 *r1) {
+    u32 arginfo = fn == 0x42000201u ? 0x82u : (fn == 0x42000202u ? 3u : 1u);
+    register u64 x0 __asm__("x0") = fn;
+    register u64 x1 __asm__("x1") = arginfo;
+    register u64 x2 __asm__("x2") = a1;
+    register u64 x3 __asm__("x3") = a2;
+    register u64 x4 __asm__("x4") = a3;
+    register u64 x5 __asm__("x5") = 0;
+    register u64 x6 __asm__("x6") = 0;
+    register u64 x7 __asm__("x7") = 0;
+    for (u32 i = 0u; i < 32u; i++) {
+        x0 = fn;
+        x1 = arginfo;
+        x2 = a1;
+        x3 = a2;
+        x4 = a3;
+        x5 = x7 = 0;
+        __asm__ volatile("dsb sy; smc #0"
+                         : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
+                         :: "memory", "cc");
+        if (x0 != 1ul) break;
+    }
+    if (r1) *r1 = x1;
+    return x0;
+}
+
+static u32 ipa_pack_pas_err(u32 stage, u64 rc, u64 r1) {
+    u64 v = rc ? rc : r1;
+    return ((stage & 0xfu) << 4) | (((u32)(v & 0xffffffu)) << 8);
+}
+
+static u32 fogona_boot_ipa_fw(void) {
+    u64 total = (u64)(ipa_fw_blob_end - ipa_fw_blob);
+    if (total < 24u) { logx("ipa: missing blob ", total); return ipa_pack_pas_err(1u, total, 0u); }
+    const u32 *hdr = (const u32 *)ipa_fw_blob;
+    if (hdr[0] != 0x46415049u) { logx("ipa: bad magic ", hdr[0]); return ipa_pack_pas_err(1u, hdr[0], 0u); }
+    u32 mdt_sz = hdr[1], nseg = hdr[2], fw_base = hdr[3], span = hdr[4], pas = hdr[5];
+    u64 rec_off = 24ul, mdt_off = rec_off + (u64)nseg * 16ul;
+    if (mdt_off + mdt_sz > total || span == 0u || span > FG_IPA_FW_BYTES) {
+        logx("ipa: bounds ", span);
+        return ipa_pack_pas_err(1u, span, 0u);
+    }
+
+    /* Stage signed MDT outside ipa_fw_region@55600000, authenticate metadata first,
+     * call MEM_SETUP to open the PAS 15 window, then copy + flush segments and reset. */
+    u8 *mdt_stage = (u8 *)(u64)FG_IPA_DMA_PA;
+    for (u32 i = 0u; i < mdt_sz; i++) mdt_stage[i] = ipa_fw_blob[mdt_off + i];
+    for (u64 a = FG_IPA_DMA_PA; a < FG_IPA_DMA_PA + ((mdt_sz + 63ul) & ~63ul); a += 64ul)
+        __asm__ volatile("dc cvac, %0" ::"r"(a) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    u64 r1 = 0, rc = ipa_smc_pas(0x42000201u, pas, FG_IPA_DMA_PA, 0, &r1);
+    logx("ipa: PAS init_image ", rc | (r1 << 32));
+    if (rc || r1) return ipa_pack_pas_err(2u, rc, r1);
+
+    rc = ipa_smc_pas(0x42000202u, pas, fw_base, span, &r1);
+    logx("ipa: PAS mem_setup  ", rc | (r1 << 32));
+    if (rc || r1) return ipa_pack_pas_err(3u, rc, r1);
+
+    for (u32 i = 0u; i < nseg; i++) {
+        const u32 *r = (const u32 *)(ipa_fw_blob + rec_off + (u64)i * 16ul);
+        u32 pa = r[0], msz = r[1], boff = r[2], fsz = r[3];
+        if (pa < fw_base || (u64)(pa - fw_base) + msz > FG_IPA_FW_BYTES || (u64)boff + fsz > total)
+            return ipa_pack_pas_err(4u, i, pa);
+        u8 *dst = (u8 *)(u64)pa;
+        for (u32 j = 0u; j < fsz; j++) dst[j] = ipa_fw_blob[boff + j];
+        for (u32 j = fsz; j < msz; j++) dst[j] = 0u;
+    }
+    for (u64 a = fw_base; a < (u64)fw_base + span; a += 64ul)
+        __asm__ volatile("dc cvac, %0" ::"r"(a) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    rc = ipa_smc_pas(0x42000205u, pas, 0, 0, &r1);
+    logx("ipa: PAS auth_reset ", rc | (r1 << 32));
+    if (rc || r1) return ipa_pack_pas_err(5u, rc, r1);
+    return (1u << 2) | (6u << 4);
+}
+#endif
+
 static void fogona_mdss_smmu_map(void) {
     const u64 smmu = 0x0c600000ul;
     const u64 l1_pa = 0xc6909000ul;
@@ -1055,6 +1251,22 @@ void loader_main(u64 fdt, u64 entry_ticks, u64 img0, u64 img1) {
 #ifdef FOGONA_GPU
     extern void fogona_gpu_init(void (*)(const char *, u64));
     fogona_gpu_init(logx);
+#endif
+#ifdef FOGONA_WLAN_LOADER
+    fogona_check_uim1_tlmm();
+    u32 smmu_ok = fogona_ipa_smmu_map();
+    u32 ipa_loader_diag = (smmu_ok != 0u) ? 1u : 0u;
+    logx("ipa: SMMU SID 0x140..2 map ", smmu_ok);
+#ifdef FOGONA_IPA_FIRMWARE
+    ipa_loader_diag |= (1u << 1) | fogona_boot_ipa_fw();
+#endif
+    {
+        volatile struct FgIpaHandoff *ih =
+            (volatile struct FgIpaHandoff *)(FG_WLAN_HANDOFF + FG_IPA_HANDOFF_OFFSET);
+        fast_zero(FG_WLAN_HANDOFF + FG_IPA_HANDOFF_OFFSET, sizeof(*ih));
+        ih->loader_diag = ipa_loader_diag;
+    }
+    fast_zero(FG_IPA_DMA_PA, FG_IPA_DMA_BYTES);
 #endif
     fogona_mdss_smmu_map();
     u64 vrk_len = (u64)(vrk_blob_end - vrk_blob);

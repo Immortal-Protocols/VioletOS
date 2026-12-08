@@ -7,6 +7,7 @@
 #include "lwip/tcp.h"
 #include "lwip/timeouts.h"
 #include "netif/ethernet.h"
+#include "cell_netif.h"
 #include <string.h>
 extern int radio_l2_send(const unsigned char *, size_t),
     radio_l2_recv(unsigned char *, size_t);
@@ -123,33 +124,44 @@ extern void station_wpa_poll(void);
 // Frames the last station_net_poll took: Radio's loop sleeps only when none
 // came (radio.rs), so a download is not paced by its 1 ms naps.
 static unsigned frames_taken;
+static void client_on_failover(void);
+void radio_lwip_init(void) {
+  if (!initialized) {
+    lwip_init();
+    initialized = 1;
+    cell_netif_register_failover_cb(client_on_failover);
+  }
+}
+struct netif *station_wifi_netif(void) { return &iface; }
 int station_net_has_address(void) { return attached && !hosting && dhcp_supplied_address(&iface); }
 unsigned station_net_frames(void) { return frames_taken; }
 void station_net_poll(void) {
   frames_taken = 0;
-  if (!attached)
-    return;
-  // Every blocking wait in this file and in sockets.c spins on this call, so the
-  // supplicant's timers (group rekeys, retransmits) keep running during them.
-  station_wpa_poll();
-  // Up to 32 frames a call (the receive rings hold 128, wlan_axi.rs RX_SLOTS).
-  for (unsigned i = 0; i < 32; i++) {
-    int len = radio_l2_recv(frame, sizeof(frame));
-    if (!len)
-      break;
-    frames_taken++;
-    if (len < 0) {
-      failed = 1;
-      break;
+  if (attached) {
+    // Every blocking wait in this file and in sockets.c spins on this call, so the
+    // supplicant's timers (group rekeys, retransmits) keep running during them.
+    station_wpa_poll();
+    // Up to 32 frames a call (the receive rings hold 128, wlan_axi.rs RX_SLOTS).
+    for (unsigned i = 0; i < 32; i++) {
+      int len = radio_l2_recv(frame, sizeof(frame));
+      if (!len)
+        break;
+      frames_taken++;
+      if (len < 0) {
+        failed = 1;
+        break;
+      }
+      if (hosting && serve_dhcp(frame, len))
+        continue;
+      struct pbuf *p = pbuf_alloc(PBUF_RAW, (u16_t)len, PBUF_POOL);
+      if (p && (pbuf_take(p, frame, (u16_t)len) != ERR_OK ||
+                ethernet_input(p, &iface) != ERR_OK))
+        pbuf_free(p);
     }
-    if (hosting && serve_dhcp(frame, len))
-      continue;
-    struct pbuf *p = pbuf_alloc(PBUF_RAW, (u16_t)len, PBUF_POOL);
-    if (p && (pbuf_take(p, frame, (u16_t)len) != ERR_OK ||
-              ethernet_input(p, &iface) != ERR_OK))
-      pbuf_free(p);
   }
-  sys_check_timeouts();
+  cell_netif_poll();
+  if (attached || cell_netif_is_attached())
+    sys_check_timeouts();
 }
 static void abort_connection(void) {
   if (connection) {
@@ -163,6 +175,10 @@ static void abort_connection(void) {
     pending = NULL;
   }
   established = 0;
+}
+static void client_on_failover(void) {
+  abort_connection();
+  failed = 1;
 }
 void station_net_close(void) {
   abort_connection();
@@ -188,10 +204,7 @@ void station_net_relay_password(const unsigned char *p, unsigned n) {
 int station_net_host(const unsigned char *mac, unsigned wait_ms) {
   station_net_close();
   failed = 0;
-  if (!initialized) {
-    lwip_init();
-    initialized = 1;
-  }
+  radio_lwip_init();
   memset(&iface, 0, sizeof(iface));
   ip4_addr_t addr, mask, gw;
   IP4_ADDR(&addr, 192, 168, 77, 1);
@@ -222,16 +235,14 @@ int station_relay_info(unsigned char *password, unsigned *len) {
 int station_net_begin_join(const unsigned char *mac) {
   station_net_close();
   failed = 0;
-  if (!initialized) {
-    lwip_init();
-    initialized = 1;
-  }
+  radio_lwip_init();
   memset(&iface, 0, sizeof(iface));
   if (!netif_add(&iface, NULL, NULL, NULL, NULL, setup, ethernet_input))
     return 0;
   attached = 1;
   memcpy(iface.hwaddr, mac, 6);
-  netif_set_default(&iface);
+  if (!cell_netif_is_online())
+    netif_set_default(&iface);
   netif_set_up(&iface);
   netif_set_link_up(&iface);
   if (dhcp_start(&iface) == ERR_OK) return 1;
@@ -373,6 +384,7 @@ static int socks_connect(const char *host, unsigned port) {
 // the stream goes through the phone's SOCKS5 relay and the phone resolves `host`.
 static int relay_open(const char *host, unsigned port, int attempts) {
   IP4_ADDR(ip_2_ip4(&destination), 192, 168, 77, 2);
+  IP_SET_TYPE_VAL(destination, IPADDR_TYPE_V4);
   // The companion may still be starting its listener: retry (2 s per attempt).
   for (int attempt = 0; attempt < attempts && !established; attempt++) {
     abort_connection();
@@ -394,8 +406,14 @@ static int station_open(const char *host) {
   static unsigned generation;
   dns_state = ++generation;
   ip_addr_set_zero(&destination);
+#if LWIP_IPV6
+  err_t rc = dns_gethostbyname_addrtype(host, &destination, resolved,
+                                        (void *)(uintptr_t)dns_state,
+                                        cell_netif_dns_addrtype());
+#else
   err_t rc = dns_gethostbyname(host, &destination, resolved,
                                (void *)(uintptr_t)dns_state);
+#endif
   if (rc != ERR_OK && rc != ERR_INPROGRESS)
     return 0;
   unsigned start = sys_now();
@@ -403,7 +421,11 @@ static int station_open(const char *host) {
     station_net_poll();
   if (failed || ip_addr_isany_val(destination))
     return 0;
+#if LWIP_IPV6
+  connection = tcp_new_ip_type(IP_GET_TYPE(&destination));
+#else
   connection = tcp_new();
+#endif
   if (!connection)
     return 0;
   tcp_err(connection, error);
@@ -416,7 +438,9 @@ static int station_open(const char *host) {
   return established && !failed;
 }
 static int open_https(const char *host) {
-  if (hosting ? !(attached && leased) : !(attached && dhcp_supplied_address(&iface)))
+  int wifi_ok = hosting ? (attached && leased) : (attached && dhcp_supplied_address(&iface));
+  int cell_ok = !hosting && cell_netif_is_online();
+  if (!wifi_ok && !cell_ok)
     return 0;
   abort_connection();
   failed = 0;

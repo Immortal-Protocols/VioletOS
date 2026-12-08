@@ -3198,3 +3198,50 @@ fn display_enforces_screen_share_consent_indicator_and_revocation() {
     assert_eq!(r.value & ST_SCREEN_SHARE, 0);
     assert_eq!(d.call(&mut p, OPEN, Message::new(EXECUTE, SCREEN_SHARE, SHARE_CONSUME).with_arg(42)).op, DENIED);
 }
+
+#[test]
+fn round4_the_band_draws_cellular_signal_bars_with_and_without_wifi() {
+    if !cfg!(band_over_app) {
+        return;
+    }
+    let ground = 0xffe0_dfd8;
+    let ink = 0xff1f_1d1c;
+    let paint_status = |extra: u32| -> Phone {
+        let (mut d, mut p) = phone(None);
+        p.surface.fill(ground);
+        show(&mut d, &mut p, Rect::new(0, 0, W, H));
+        let status = (1u32 << 31) | (8 * 60 + 14) | (1 << 17) | (91 << 18) | extra;
+        let mut m = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP);
+        m.put_text(b"Home");
+        m.data[24..28].copy_from_slice(&status.to_le_bytes());
+        p.now += 16_700_000;
+        call(&mut d, &mut p, m);
+        p
+    };
+
+    // Bit 25..27 == 0 and no Wi-Fi leaves 520..615 empty.
+    let empty = paint_status(0);
+    assert_eq!(ink_box(&empty, 520, 615, ground), (W, H, 0, 0));
+
+    // Cellular only: occupies the Wi-Fi slot (~572..604), leaving x < 565 untouched.
+    let cell_0 = paint_status(1 << 25);
+    let cell_4 = paint_status(5 << 25);
+    assert_eq!(ink_box(&cell_4, 520, 565, ground), (W, H, 0, 0));
+    let box_only = ink_box(&cell_4, 565, 612, ground);
+    assert!(box_only.0 >= 570 && box_only.2 <= 606 && box_only.1 >= 20 && box_only.3 <= 46,
+        "cellular icon box: {box_only:?}");
+    let count_ink = |p: &Phone, x0: u32, x1: u32| -> usize {
+        (20..46)
+            .flat_map(|y| (x0..x1).filter(move |&x| near(p.pixel(x, y), ink, 8)))
+            .count()
+    };
+    assert!(count_ink(&cell_4, 570, 606) > count_ink(&cell_0, 570, 606),
+        "4 active bars should paint more full-ink pixels than 0 bars");
+
+    // Wi-Fi + Cellular: Wi-Fi stays in 572..604 and cellular shifts left into 520..568.
+    let both = paint_status((1 << 16) | (5 << 25));
+    assert_eq!(ink_box(&both, 570, 612, ground), (572, 20, 604, 44));
+    let left = ink_box(&both, 520, 568, ground);
+    assert!(left.0 < left.2 && left.2 <= 568 && left.1 >= 20 && left.3 <= 46,
+        "cellular icon left of Wi-Fi: {left:?}");
+}

@@ -43,6 +43,10 @@ pub enum Action {
     ScreenAccess(bool),
     /// Phone internet, on or off.
     Relay(bool),
+    /// Cellular data, on or off.
+    Cellular(bool),
+    CellularApnPreset(usize),
+    CellularIpFamily(usize),
     NewCode,
     City(usize),
     /// Delete these applications (by name): the dialog has been answered.
@@ -65,6 +69,7 @@ pub enum Action {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Page {
     Root,
+    Cellular,
     Look,
     Colours,
     /// "Home screen".
@@ -85,7 +90,8 @@ pub enum Page {
 
 /// The pages a search looks through, in the reference's order (settings.js `PAGES`, then the
 /// pages handset.js adds: its own pages keep the place of the ones they replace).
-const PAGES: [Page; 13] = [
+const PAGES: [Page; 14] = [
+    Page::Cellular,
     Page::Agent,
     Page::Apps,
     Page::Display,
@@ -122,6 +128,7 @@ enum Act {
     Shield(bool),
     ScreenAccess(bool),
     Relay(bool),
+    Cellular(bool),
     NewCode,
     City(usize),
     Passcode(&'static str),
@@ -253,6 +260,7 @@ fn look_name(s: &Settings) -> String {
 fn title(page: Page) -> &'static str {
     match page {
         Page::Root => "Settings",
+        Page::Cellular => "Mobile data",
         Page::Look => "Look",
         Page::Colours => "Colours",
         Page::Home => "Home screen",
@@ -297,17 +305,22 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
     let nav = |label: &str, icon: &'static str, value: String, to: Act| (Row::new(label).icon(icon).value(value).trail(Trail::Chevron), to);
     let info = |label: &str, value: &str| (Row::new(label).value(value), Act::None);
     match page {
-        Page::Root => vec![
+        Page::Root => {
+            let mut network_rows = vec![
+                nav("Wi-Fi", "wifi", st.wifi.clone(), Act::System(Section::Wifi)),
+            ];
+            if st.cell_available {
+                network_rows.push(nav("Mobile data", "signal", pages::cellular_summary(st), Act::Open(Page::Cellular)));
+            }
+            network_rows.push(nav("Bluetooth", "bluetooth", if st.bt_on { "On" } else { "Off" }.into(), Act::System(Section::Bluetooth)));
+            // VioletOS has no hotspot and no flight mode yet: the rows say so and do nothing
+            network_rows.push((Row::new("Hotspot").icon("link").value("Unavailable"), Act::None));
+            network_rows.push((Row::new("Flight mode").icon("plane").value("Unavailable"), Act::None));
+            vec![
             Part::Rows {
                 lamps: Vec::new(),
                 label: None,
-                rows: vec![
-                    nav("Wi-Fi", "wifi", st.wifi.clone(), Act::System(Section::Wifi)),
-                    nav("Bluetooth", "bluetooth", if st.bt_on { "On" } else { "Off" }.into(), Act::System(Section::Bluetooth)),
-                    // VioletOS has no hotspot and no flight mode yet: the rows say so and do nothing
-                    (Row::new("Hotspot").icon("link").value("Unavailable"), Act::None),
-                    (Row::new("Flight mode").icon("plane").value("Unavailable"), Act::None),
-                ],
+                rows: network_rows,
             },
             Part::Rows {
                 lamps: Vec::new(),
@@ -357,7 +370,8 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                     nav("Power", "power", String::new(), Act::Open(Page::Power)),
                 ],
             },
-        ],
+        ]
+        }
         // settings.js `look` (round 35, with handset.js): the looks, the parts of a look, the
         // icons, the switch and the agent at the top. Then the two choices of the review panel
         // that no page of the reference has: the tone of the agent's screen, Recorder's keys.
@@ -470,6 +484,7 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                 ],
             ),
         ],
+        Page::Cellular => cellular_page(st),
         Page::Battery => {
             let charge = if st.battery >= 0 { format!("{}%", st.battery) } else { "Unavailable".into() };
             let source = if st.charge.is_empty() || st.charge == "none" { "Battery".to_string() } else { st.charge.clone() };
@@ -521,6 +536,7 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
             let mut second = vec![
                 info("Battery", &pages::battery_line(st)),
                 info("Wi-Fi", &st.wifi),
+                info("Mobile data", &pages::cellular_summary(st)),
                 info("Applications", &st.installed.len().to_string()),
             ];
             if let Some(phase) = st.usb_phase {
@@ -672,6 +688,109 @@ fn link(st: &Status) -> Vec<Part> {
         }
     }
     out
+}
+
+fn cellular_page(st: &Status) -> Vec<Part> {
+    let info = |label: &str, value: &str| (Row::new(label).value(value), Act::None);
+    let usable = st.cell_available;
+    let on = usable && st.cell_enabled;
+    let mut top = vec![(
+        disabled(
+            Row::new("Mobile data")
+                .caption(if usable { "LTE packet data" } else { "Unavailable on this device" })
+                .trail(Trail::Switch(if on { 1.0 } else { 0.0 })),
+            !usable,
+        ),
+        if usable { Act::Cellular(!on) } else { Act::None },
+        Lamp::None,
+    )];
+    if usable {
+        let (word, lamp) = if !on {
+            ("Off".to_string(), Lamp::Off)
+        } else if st.cell_sim == "absent" {
+            ("No SIM card".to_string(), Lamp::Fault)
+        } else if st.cell_sim == "pin" {
+            ("SIM PIN required".to_string(), Lamp::Fault)
+        } else if st.cell_state == "online" || st.cell_default {
+            let tag = if st.cell_default { "Active data" } else { "Standby (Wi-Fi active)" };
+            (format!("{} \u{00b7} {tag}", if st.cell_carrier.is_empty() { "LTE" } else { &st.cell_carrier }),
+             if st.cell_default { Lamp::On } else { Lamp::Link })
+        } else if matches!(st.cell_state.as_str(), "connecting" | "attaching") || st.cell_reg == "searching" {
+            (pages::cellular_summary(st), Lamp::Busy)
+        } else {
+            (pages::cellular_summary(st), Lamp::Off)
+        };
+        top.push((Row::new(word), Act::None, lamp));
+    }
+
+    let carrier = match (st.cell_carrier.is_empty(), st.cell_plmn.is_empty()) {
+        (false, false) => format!("{} ({})", st.cell_carrier, st.cell_plmn),
+        (false, true) => st.cell_carrier.clone(),
+        (true, false) => st.cell_plmn.clone(),
+        (true, true) => String::from("\u{2014}"),
+    };
+    let signal = if !on || st.cell_reg == "none" {
+        String::from("\u{2014}")
+    } else if st.cell_rsrp != 0 {
+        format!("{}/4 \u{00b7} {} dBm", st.cell_bars.min(4), st.cell_rsrp)
+    } else {
+        format!("{}/4 bars", st.cell_bars.min(4))
+    };
+    let sim_txt = if st.cell_iccid.len() >= 4 {
+        format!("{} (\u{2026}{})", st.cell_sim, &st.cell_iccid[st.cell_iccid.len() - 4..])
+    } else if !st.cell_sim.is_empty() {
+        st.cell_sim.clone()
+    } else {
+        String::from("absent")
+    };
+    let ip_txt = if !on {
+        String::from("Disconnected")
+    } else if st.cell_state != "online" {
+        String::from("Not connected")
+    } else if st.cell_clat && !st.cell_ipv4.is_empty() {
+        format!("IPv6 + 464XLAT ({})", st.cell_ipv4)
+    } else if !st.cell_ipv4.is_empty() {
+        st.cell_ipv4.clone()
+    } else {
+        String::from("IPv6")
+    };
+
+    let apn_chosen = match st.cell_apn.as_str() {
+        "fast.t-mobile.com" => 1,
+        "wholesale" => 2,
+        _ => 0,
+    };
+    let fam_chosen = match st.cell_ip_mode.as_str() {
+        "v4v6" => 1,
+        "v4" => 2,
+        _ => 0,
+    };
+    let net_rows = vec![
+        info("Carrier", &carrier),
+        info("Signal", &signal),
+        info("SIM", &sim_txt),
+        info("APN", if st.cell_apn.is_empty() { "Auto" } else { &st.cell_apn }),
+        info("Address", &ip_txt),
+    ];
+    vec![
+        lit(None, top),
+        rows(Some("Network"), net_rows),
+        Part::Choice {
+            id: "apnPreset",
+            label: "Access point",
+            options: vec!["Auto", "fast.t-mobile.com", "wholesale"],
+            chosen: apn_chosen,
+            caption: "Auto chooses fast.t-mobile.com (IPv6) with wholesale fallback for T-Mobile and MVNO SIMs.",
+        },
+        Part::Choice {
+            id: "ipFamily",
+            label: "IP version",
+            options: vec!["IPv6", "IPv4/IPv6", "IPv4"],
+            chosen: fam_chosen,
+            caption: "IPv6 uses DNS64 and stateless 464XLAT for IPv4 apps; choose IPv4 for legacy CGNAT APNs.",
+        },
+        Part::Note("Data only \u{2014} no voice calls, SMS, or 911"),
+    ]
 }
 
 /// Every name a search can find, with the page it is on (`found()` in the reference).
@@ -1194,9 +1313,9 @@ impl Menu {
         }
     }
 
-    /// The page in view is Phone Link: its states change by the second.
+    /// The page in view is Phone Link or Mobile data: its states change by the second.
     pub fn on_link(&self) -> bool {
-        self.page() == Page::Link
+        matches!(self.page(), Page::Link | Page::Cellular)
     }
 
     /// A search on the first page that found nothing: the list offers the agent, and a key at
@@ -1498,6 +1617,7 @@ impl Menu {
                             Act::Switch { key, on, .. } => r.clone().trail(Trail::Switch(self.seg_at(key, s.is(key, on) as usize))),
                             Act::ScreenAccess(to) => r.clone().trail(Trail::Switch(self.seg_at("screenAccess", !*to as usize))),
                             Act::Relay(to) => r.clone().trail(Trail::Switch(self.seg_at("relay", !*to as usize))),
+                            Act::Cellular(to) => r.clone().trail(Trail::Switch(self.seg_at("cellular", !*to as usize))),
                             Act::May(k, to) => r.clone().trail(Trail::Switch(self.seg_at(MAY_KEYS[*k], !*to as usize))),
                             _ => r.clone(),
                         })
@@ -1575,7 +1695,7 @@ impl Menu {
                 }
                 Part::Choice { id, label, options, chosen, caption } => {
                     let mut y = y + parts::note(cv, f, label, x, y, FULL) + LABEL_GAP;
-                    parts::segmented(cv, f, x, y, FULL, options, self.seg_at(id, *chosen), *chosen, false);
+                    draw_choice_segmented(cv, f, x, y, FULL, options, self.seg_at(id, *chosen), *chosen);
                     y += size::CONTROL_MD + LABEL_GAP;
                     parts::note(cv, f, caption, x, y, FULL);
                 }
@@ -1738,7 +1858,7 @@ impl Menu {
                     (n, i, Act::Set(key, options[i].to_string()))
                 }),
                 Part::Choice { id, options, .. } => (0.0..size::CONTROL_MD).contains(&under_label).then(|| {
-                    let i = parts::segment_at(x, layout::MARGIN, FULL, options.len());
+                    let i = choice_segment_at(f, x, layout::MARGIN, FULL, options);
                     (n, i, Act::Choose(id, i))
                 }),
                 Part::Ramp { key, .. } => {
@@ -1858,7 +1978,7 @@ impl Menu {
             // (a choice, a switch: what changes is the choice itself, not the row)
             self.pressed = self
                 .hit(st, x, y)
-                .filter(|(_, _, act)| !matches!(act, Act::Set(..) | Act::Switch { .. } | Act::UsePreset(_) | Act::City(_) | Act::Shield(_) | Act::ScreenAccess(_) | Act::Relay(_) | Act::May(..) | Act::Choose(..)))
+                .filter(|(_, _, act)| !matches!(act, Act::Set(..) | Act::Switch { .. } | Act::UsePreset(_) | Act::City(_) | Act::Shield(_) | Act::ScreenAccess(_) | Act::Relay(_) | Act::Cellular(_) | Act::May(..) | Act::Choose(..)))
                 .map(|(n, i, _)| (n, i));
             // a strong or accent key is felt as it goes down (fp-button)
             if let Some((n, _)) = self.pressed {
@@ -2042,6 +2162,7 @@ impl Menu {
             Act::OpenAgent => Some(Action::OpenAgent),
             Act::Shield(on) => Some(Action::Shield(on)),
             Act::Relay(on) => Some(Action::Relay(on)),
+            Act::Cellular(on) => Some(Action::Cellular(on)),
             Act::ScreenAccess(on) => Some(Action::ScreenAccess(on)),
             Act::NewCode => Some(Action::NewCode),
             Act::City(i) => Some(Action::City(i)),
@@ -2083,6 +2204,8 @@ impl Menu {
             }
             Act::May(k, allow) => Some(Action::May(self.app()?, pages::MAY[k].0, allow)),
             Act::Choose("shieldMode", i) => Some(Action::ShieldMode(i)),
+            Act::Choose("apnPreset", i) => Some(Action::CellularApnPreset(i)),
+            Act::Choose("ipFamily", i) => Some(Action::CellularIpFamily(i)),
             Act::Choose(..) => None,
             Act::Release(name) => Some(Action::Release(name)),
             Act::Lock => Some(Action::Lock),
@@ -2104,7 +2227,7 @@ impl Menu {
     /// handing words to the agent presses.
     fn tap_feel(&self, st: &Status, n: usize, i: usize, act: &Act) -> Option<&'static str> {
         match act {
-            Act::Shield(_) | Act::ScreenAccess(_) | Act::Relay(_) | Act::May(..) | Act::Release(_) | Act::Switch { .. } => Some("commit"),
+            Act::Shield(_) | Act::ScreenAccess(_) | Act::Relay(_) | Act::Cellular(_) | Act::May(..) | Act::Release(_) | Act::Switch { .. } => Some("commit"),
             Act::NewCode => Some("tick"),
             Act::Ask => Some("press"),
             Act::Set(..) | Act::Choose(..) => {
@@ -2220,6 +2343,76 @@ fn outline(cv: &mut Canvas, r: violet::Rect, radius: f32, line: u32) {
         let under = cv.get(cx as i32, cy as i32);
         cv.arc(cx, cy, rf - hair as f32 / 2.0, hair as f32, from, to, violet::mix(under, line | 0xff00_0000, alpha));
     }
+}
+
+fn choice_segments(f: &Typography, w: f32, options: &[&str]) -> Vec<(f32, f32)> {
+    let n = options.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let inner_w = w - 2.0 * space::S4;
+    let equal = inner_w / n as f32;
+    let style = fp::t().label;
+    let pad = space::S8 * 2.0;
+    let widths: Vec<f32> = if options.iter().all(|o| f.width(style, o) + pad <= equal) {
+        vec![equal; n]
+    } else {
+        let needed: Vec<f32> = options.iter().map(|o| f.width(style, o) + pad).collect();
+        let sum: f32 = needed.iter().sum();
+        if sum <= inner_w {
+            let extra = (inner_w - sum) / n as f32;
+            needed.into_iter().map(|nw| nw + extra).collect()
+        } else {
+            let scale = inner_w / sum;
+            needed.into_iter().map(|nw| nw * scale).collect()
+        }
+    };
+    let mut out = Vec::with_capacity(n);
+    let mut cursor = 0.0;
+    for cw in widths {
+        out.push((cursor, cw));
+        cursor += cw;
+    }
+    out
+}
+
+fn draw_choice_segmented(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, options: &[&str], at: f32, chosen: usize) {
+    let (h, inset) = (size::CONTROL_MD, space::S4);
+    let bx = fp::b();
+    fp::plate(cv, fp::bounds(x, y, w, h), parts::well(false));
+    let cells = choice_segments(f, w, options);
+    if cells.is_empty() {
+        return;
+    }
+    let last = cells.len() - 1;
+    let clamped = at.clamp(0.0, last as f32);
+    let lo = (clamped.floor() as usize).min(last);
+    let hi = (lo + 1).min(last);
+    let frac = clamped - lo as f32;
+    let thumb_x = cells[lo].0 + (cells[hi].0 - cells[lo].0) * frac;
+    let thumb_w = cells[lo].1 + (cells[hi].1 - cells[lo].1) * frac;
+    fp::inner(cv, fp::bounds(x + inset + thumb_x, y + inset, thumb_w, h - 2.0 * inset), bx.key);
+    let (ink_on, ink_off) = (bx.ink_1, bx.ink_2);
+    for (i, (option, (off, cw))) in options.iter().zip(&cells).enumerate() {
+        let left = x + inset + *off;
+        let room = (cw - space::S8).max(0.0);
+        let style = if f.width(fp::t().label, option) <= room {
+            fp::t().label
+        } else {
+            fp::t().caption
+        };
+        let text = f.fit(style, option, room);
+        f.label_mid(cv, style, &text, left, left + *cw, y + (h - style.line) / 2.0, if i == chosen { ink_on } else { ink_off });
+    }
+}
+
+fn choice_segment_at(f: &Typography, x: f32, left: f32, w: f32, options: &[&str]) -> usize {
+    let cells = choice_segments(f, w, options);
+    let rel = x - left - space::S4;
+    cells
+        .iter()
+        .position(|(off, cw)| rel < off + cw)
+        .unwrap_or_else(|| cells.len().saturating_sub(1))
 }
 
 #[cfg(test)]
@@ -3079,5 +3272,69 @@ mod tests {
         let (_, max_time) = menu.range(&st);
         menu.stack.last_mut().unwrap().1 = max_time;
         assert!(matches!(menu.hit(&st, 180.0, 1122.0 / fp::SCALE), Some((_, _, Act::City(16)))));
+    }
+
+    #[test]
+    fn mobile_data_page_about_row_and_notice_behave_cleanly() {
+        let _held = look::hold_worn();
+        look::wear(Settings::default());
+        let mut st = Status::default();
+        pages::cellular_status_parse(
+            &mut st,
+            "available=1 enabled=1 probe=0 default=1 state=online sim=ready reg=home ps=1 rat=lte bars=3 rsrp=-95 rssi=-70 plmn=310-260 carrier=542d4d6f62696c65 apn=fast.t-mobile.com ip=v6 wds=2 clat=1 mtu=1420 v4=192.0.0.4 wds_err=0 iccid=89012600001234\n",
+        );
+        let root_rows = page(Page::Root, &st);
+        assert!(matches!(&root_rows[0], Part::Rows { rows, .. } if rows.iter().any(|(r, a)| r.label == "Mobile data" && *a == Act::Open(Page::Cellular))));
+        let about = page(Page::About, &st);
+        assert!(matches!(&about[1], Part::Rows { rows, .. } if rows.iter().any(|(r, _)| r.label == "Mobile data" && r.value.as_deref() == Some("T-Mobile \u{00b7} LTE"))));
+        let cell = page(Page::Cellular, &st);
+        assert!(cell.iter().any(|p| matches!(p, Part::Note(msg) if *msg == "Data only \u{2014} no voice calls, SMS, or 911")));
+        st.cell_default = false;
+        let standby = page(Page::Cellular, &st);
+        assert!(matches!(&standby[0], Part::Rows { rows, .. } if rows.iter().any(|(r, _)| r.label == "T-Mobile \u{00b7} Standby (Wi-Fi active)")));
+        st.cell_default = true;
+        let mut menu = Menu::new();
+        menu.open("cellular");
+        let mut cv = Canvas::new(violet::W, violet::H);
+        menu.draw(&mut cv, &st, &Fonts::faceplate());
+
+        // When Mobile data is turned OFF, stale clat/v4 fields must not show in Address.
+        let mut off_st = st.clone();
+        off_st.cell_enabled = false;
+        off_st.cell_state = "idle".into();
+        let off_cell = page(Page::Cellular, &off_st);
+        let addr_row = off_cell
+            .iter()
+            .find_map(|p| match p {
+                Part::Rows { rows, .. } => rows.iter().find(|(r, _)| r.label == "Address").map(|(r, _)| r.value.clone()),
+                _ => None,
+            })
+            .flatten();
+        assert_eq!(addr_row.as_deref(), Some("Disconnected"));
+
+        // Ensure "fast.t-mobile.com" fits cleanly inside its pill and hit-tests accurately.
+        let apn_options = ["Auto", "fast.t-mobile.com", "wholesale"];
+        let cells = choice_segments(&menu.fonts, FULL, &apn_options);
+        for (opt, (_, cw)) in apn_options.iter().zip(&cells) {
+            assert!(
+                menu.fonts.width(fp::t().label, opt) <= cw - space::S8,
+                "option {opt:?} width exceeds cell {cw}"
+            );
+        }
+        let parts = menu.parts(&st);
+        let (tops, _) = menu.place(&parts);
+        let apn_idx = parts
+            .iter()
+            .position(|p| matches!(p, Part::Choice { id: "apnPreset", .. }))
+            .expect("apnPreset choice");
+        let (top, _) = menu.window(&st);
+        let pill_y = top + tops[apn_idx] + parts::caption_style().line + LABEL_GAP + size::CONTROL_MD / 2.0;
+        for (i, (off, cw)) in cells.iter().enumerate() {
+            let cx = layout::MARGIN + space::S4 + off + cw / 2.0;
+            assert!(
+                matches!(menu.hit(&st, cx, pill_y), Some((_, hit_i, Act::Choose("apnPreset", choose_i))) if hit_i == i && choose_i == i),
+                "expected hit on segment {i} at x={cx}"
+            );
+        }
     }
 }

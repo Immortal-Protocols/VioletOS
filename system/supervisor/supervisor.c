@@ -708,7 +708,7 @@ static void prepare_process(unsigned id) {
 #endif
 #ifdef FOGONA_WLAN_LOADER
   if (pkg->id == RADIO && pkg->abi == (5 | ABI_ARCH))
-    for (unsigned off = 0; off < 0x40000; off += PAGE) private_page(p, 0x02800000 + off, 0, 0, false);
+    for (unsigned off = 0; off < 0x80000; off += PAGE) private_page(p, 0x02800000 + off, 0, 0, false);
 #endif
   if (id == STORAGE) {
     for (unsigned i = 1; i <= STORAGE_STACK_PAGES; i++)

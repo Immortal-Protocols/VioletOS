@@ -1,14 +1,39 @@
 #pragma once
 #define NO_SYS 1
+#ifndef MEM_ALIGNMENT
 #define MEM_ALIGNMENT 4
+#endif
+#ifdef FOGONA_CELL_IPV6
+#define MEM_SIZE 65536
+#else
 #define MEM_SIZE 24576
+#endif
 #define LWIP_SOCKET 0
 #define LWIP_NETCONN 0
 #define LWIP_STATS 0
 #define LWIP_DHCP 1
 #define LWIP_DNS 1
 #define LWIP_DNS_SECURE 7
+#ifdef FOGONA_CELL_IPV6
+#define LWIP_IPV6 1
+#define LWIP_ICMP6 1
+#define LWIP_IPV6_FORWARD 0
+#define LWIP_IPV6_FRAG 1
+#define LWIP_NETIF_TX_SINGLE_PBUF 1
+#define LWIP_IPV6_REASS 1
+#define IPV6_FRAG_COPYHEADER 1
+#define LWIP_IPV6_AUTOCONFIG 1
+#define LWIP_IPV6_SEND_ROUTER_SOLICIT 0
+#define LWIP_IPV6_DUP_DETECT_ATTEMPTS 0
+#define LWIP_IPV6_MLD 0
+#define LWIP_ND6_QUEUEING 0
+#define LWIP_IPV6_SCOPES 0
+#define LWIP_IPV6_NUM_ADDRESSES 3
+#define LWIP_ND6_RDNSS_MAX_DNS_SERVERS 0
+#else
 #define LWIP_IPV6 0
+#define LWIP_NETIF_TX_SINGLE_PBUF 0
+#endif
 #define LWIP_IPV4 1
 #define LWIP_IGMP 0
 #define IP_FORWARD 0
@@ -35,14 +60,24 @@
 // capped per connection (TCP_OOSEQ_MAX_PBUFS) so that one lossy download
 // cannot hold every receive buffer.
 #define LWIP_DISABLE_TCP_SANITY_CHECKS 1
+#ifdef FOGONA_CELL_IPV6
+#define TCP_OOSEQ_MAX_PBUFS 12
+#else
 #define TCP_OOSEQ_MAX_PBUFS 6
+#endif
 // Tell the sender which out-of-order segments arrived (SACK), so a loss on
 // Wi-Fi costs one retransmission, not the rest of the window.
 #define LWIP_TCP_SACK_OUT 1
 // What one connection may have sent and not yet acknowledged: 8 segments,
-// within a lone sender's share of the heap (sockets.c, MEM_SIZE / 2).
+// within a lone sender's share of the heap (sockets.c, MEM_SIZE / 2); 16 segments
+// on Fogona where MEM_SIZE is 64 KiB.
+#ifdef FOGONA_CELL_IPV6
+#define TCP_SND_BUF (16*TCP_MSS)
+#define TCP_SND_QUEUELEN 48
+#else
 #define TCP_SND_BUF (8*TCP_MSS)
 #define TCP_SND_QUEUELEN 24
+#endif
 // Open apps' sockets (32 slots, sockets.c), Radio's own HTTPS connection, and
 // room for connections that are closing; sockets.c lets lwIP take a closing
 // one back when a connect finds none free, and the connections parked on
@@ -61,7 +96,11 @@
 // use at once, DNS_MAX_SOURCE_PORTS) and DHCP, and one to spare.
 #define MEMP_NUM_UDP_PCB 38
 // Segments queued to send: at least one for every slot that is sending.
+#ifdef FOGONA_CELL_IPV6
+#define MEMP_NUM_TCP_SEG 96
+#else
 #define MEMP_NUM_TCP_SEG 64
+#endif
 // Names lwIP may be asking for at once. A question cannot be cancelled, so
 // sockets.c counts them by app (3 each, 36 for all twelve apps, 3 for the Open
 // Runtime's own sockets); the last 4 are Radio's own. About 280 bytes each.
@@ -70,7 +109,11 @@
 #define DNS_MAX_SOURCE_PORTS 4
 // Every received frame, until lwIP has handled it (copied into a slot's
 // ring, or queued out of order).
+#ifdef FOGONA_CELL_IPV6
+#define PBUF_POOL_SIZE 48
+#else
 #define PBUF_POOL_SIZE 16
+#endif
 // The local ports lwIP picks for connections and unbound UDP sockets: the
 // lower half of IANA's dynamic range. The Open Runtime picks ports for apps'
 // port 0 binds and loopback from the upper half (loopback.rs EPHEMERAL), so a

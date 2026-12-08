@@ -261,6 +261,24 @@ mod tests {
     }
 
     #[test]
+    fn cellular_is_routed_only_from_open_apps_to_radio_lane() {
+        use crate::router::{component, service, RADIO_LANE};
+        assert_eq!(service(CELLULAR), RADIO_LANE);
+        assert_eq!(component(CELLULAR), RADIO_LANE);
+        assert_eq!(job_slot(CELLULAR), 4);
+        for who in EVERYONE {
+            let mut rt = runtime(ALL, who);
+            for (op, key, val) in [(GET, CELLULAR, 0), (EXECUTE, CELLULAR, CELL_CMD_SET_ENABLED)] {
+                if who == OPEN_APPS {
+                    assert_eq!(lane_of(&mut rt, who, op, key, val), Some(RADIO_LANE));
+                } else {
+                    assert!(denied(&mut rt, who, op, key, val), "client {who} op {op} key {key}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn only_the_app_in_front_draws_makes_sound_or_listens() {
         for focus in [11, OPEN_APPS] {
             for who in EVERYONE {

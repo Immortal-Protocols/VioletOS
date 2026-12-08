@@ -341,11 +341,11 @@ fn demo_wave(ms: u64, period: u64) -> f32 {
 }
 
 /// The band's status word (system/compositor/status_band.rs `paint_over`): bit 31 valid, bits
-/// 0..16 the minute of the day, 16 Wi-Fi linked, 17 a battery, 18..25 its charge in percent (the
-/// battery pill prints it: bars.js `.bat`; Display draws it again whenever the word changes).
-fn band_status(minute: u32, wifi: bool, battery: bool, percent: u32) -> u32 {
+/// 0..16 the minute of the day, 16 Wi-Fi linked, 17 a battery, 18..25 its charge in percent,
+/// 25..28 cellular signal state/bars (`0` hidden, `1..=5` = 0..4 bars lit).
+fn band_status(minute: u32, wifi: bool, cell: u32, battery: bool, percent: u32) -> u32 {
     let charge = if battery { percent.min(100) << 18 } else { 0 };
-    (1 << 31) | (minute & 0xffff) | (wifi as u32) << 16 | (battery as u32) << 17 | charge
+    (1 << 31) | (minute & 0xffff) | (wifi as u32) << 16 | (battery as u32) << 17 | charge | ((cell & 7) << 25)
 }
 
 /// Pack `(VOICE_* flags, out_u8, in_u8)` for `SCREEN_SYNC` request `tail[4..7]`.
@@ -538,7 +538,7 @@ impl Runtime {
         }
         let utc_secs = (super::timesync::wall_ns(now) / 1_000_000_000) as i64;
         let minute = super::tz::band_minute(utc_secs, st().time_city.unwrap_or(0), st().time_24h.unwrap_or(false));
-        let status = band_status(minute, self.wifi.linked(), st().battery_present, st().battery_percent);
+        let status = band_status(minute, self.wifi.linked(), self.wifi.cell_band_bits(), st().battery_present, st().battery_percent);
         let island = self.island_word(now, v_flags & VOICE_ACTIVE != 0);
         if st().drop_top.is_none() {
             st().drop_top = Some(self.setting("fp.agentDrop").is_some_and(|v| v.trim() == "top"));

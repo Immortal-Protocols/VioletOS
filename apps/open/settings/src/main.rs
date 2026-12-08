@@ -51,7 +51,7 @@ fn status() -> Status {
     // what the shield does is asked only while it is on: the page shows it then alone
     let on = sh.get("on").is_some_and(|v| v == "1");
     let screen = violet::fields(&violet::sys("screen-access status"));
-    Status {
+    let mut out = Status {
         shield_mode: if on { pages::parse_shield_mode(&violet::sys("shield-mode")) } else { None },
         uses: None,
         usb_phase: st.get("usb_phase").and_then(|s| s.parse().ok()),
@@ -83,7 +83,10 @@ fn status() -> Status {
         screen_pair_ready: screen.get("paired").is_some_and(|v| v == "1"),
         screen_save_failed: screen.get("save_failed").is_some_and(|v| v == "1"),
         relay_at: faceplate::relay_host(&violet::sys("get relay")),
-    }
+        ..Status::default()
+    };
+    pages::cellular_status_parse(&mut out, &violet::sys("cellular"));
+    out
 }
 
 fn relay_state(s: &mut Status) {
@@ -193,6 +196,37 @@ impl App {
                     println!("settings: phone internet {}", if on { "on" } else { "off" });
                 } else {
                     self.menu.tell("The radio is busy", "try again in a moment");
+                }
+                self.refresh();
+            }
+            Action::Cellular(on) => {
+                let answer = violet::sys(if on { "cellular on" } else { "cellular off" });
+                println!("settings: cellular {} -> {answer}", if on { "on" } else { "off" });
+                if answer != "ok" {
+                    self.menu.tell("Could not change Mobile data", "");
+                }
+                self.refresh();
+            }
+            Action::CellularApnPreset(i) => {
+                let cmd = match i {
+                    1 => "cellular apn fast.t-mobile.com v6",
+                    2 => "cellular apn wholesale v4",
+                    _ => "cellular apn auto",
+                };
+                if violet::sys(cmd) != "ok" {
+                    self.menu.tell("Could not update APN", "");
+                }
+                self.refresh();
+            }
+            Action::CellularIpFamily(i) => {
+                let fam = match i {
+                    1 => "v4v6",
+                    2 => "v4",
+                    _ => "v6",
+                };
+                let apn = if self.status.cell_apn.is_empty() { "fast.t-mobile.com" } else { &self.status.cell_apn };
+                if violet::sys(&format!("cellular apn {apn} {fam}")) != "ok" {
+                    self.menu.tell("Could not update IP version", "");
                 }
                 self.refresh();
             }
@@ -747,6 +781,7 @@ mod preview {
             update_ready: false,
             agent_paired: false, screen_access: false, screen_pair_ready: false, screen_save_failed: false,
             relay_at: "relay.chariots.sh".into(),
+            ..Status::default()
         }
     }
 

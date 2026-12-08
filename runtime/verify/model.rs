@@ -186,7 +186,7 @@ impl World {
                     "radio request not bound to the caller"
                 );
                 assert!(!matches!(m.key, NETWORK | RADIO_TEST), "disallowed radio key reached worker");
-                if matches!(m.key, SCAN | PROFILE | WIFI_SECRET) {
+                if matches!(m.key, SCAN | PROFILE | WIFI_SECRET | CELLULAR) {
                     assert!(who == OPEN_APPS, "Wi-Fi management outside Open Runtime");
                 }
                 if m.key == LOCATION_FIX {

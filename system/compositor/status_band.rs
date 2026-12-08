@@ -195,10 +195,40 @@ fn battery(p: &mut Pen<impl Hardware>, pct: u32, ink: u32, number: u32) {
     }
 }
 
-/// The band over the app's own pixels (no ground of its own): the time, Wi-Fi and the battery
-/// (status bits 0..16 the minute of the day, 16 Wi-Fi linked, 17 a battery, 18..25 its charge,
-/// 31 valid; runtime/open/trusted_ui.rs), the lamps, or while the agent's voice is live its bars,
-/// in `ink` (`band_ink`).
+/// Draw the four cellular signal bars (`apps/lib/violet/src/faceplate/art.rs` "signal" 24x24 box).
+fn signal(p: &mut Pen<impl Hardware>, x0: u32, y0: u32, lit: u32, ink: u32) {
+    const BARS: [(f32, f32, f32, f32); 4] = [
+        (4.0, 15.0, 3.0, 5.0),
+        (8.5, 11.5, 3.0, 8.5),
+        (13.0, 8.0, 3.0, 12.0),
+        (17.5, 4.0, 3.0, 16.0),
+    ];
+    let s = WIFI as f32 / 24.0;
+    let r = s;
+    let ink = ink & 0x00ff_ffff;
+    for (idx, &(bx, by, bw, bh)) in BARS.iter().enumerate() {
+        let (rx, ry, rw, rh) = (x0 as f32 + bx * s, y0 as f32 + by * s, bw * s, bh * s);
+        let scale = if (idx as u32) < lit { 1.0 } else { 97.0 / 255.0 };
+        let y_start = (ry as u32).max(p.clip.y0);
+        let y_end = ((ry + rh) as u32 + 1).min(p.clip.y1);
+        for py in y_start..y_end {
+            let Some((first, d)) = p.span(py, rx as u32, (rx + rw) as u32 + 1) else { continue };
+            let cy = py as f32 + 0.5;
+            for (i, px) in d.iter_mut().enumerate() {
+                let cx = (first + i as u32) as f32 + 0.5;
+                let a = round_cover(rx, ry, rw, rh, r, r, cx, cy) * scale;
+                if a > 0.0 {
+                    *px = mix(*px, ink, a);
+                }
+            }
+        }
+    }
+}
+
+/// The band over the app's own pixels (no ground of its own): the time, Wi-Fi, cellular signal
+/// and the battery (status bits 0..16 the minute of the day, 16 Wi-Fi linked, 17 a battery,
+/// 18..25 its charge, 25..28 cellular signal/bars [0=hidden, 1..5=0..4 bars], 31 valid;
+/// runtime/open/trusted_ui.rs), the lamps, or while the agent's voice is live its bars, in `ink`.
 pub fn paint_over(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, voice: &VoiceRender, ink: u32) {
     if voice.active {
         voice_bars(p, INSET, &voice.out_history, colors::ACCENT);
@@ -207,8 +237,14 @@ pub fn paint_over(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, voic
         }
     } else if status & (1 << 31) != 0 {
         time(p, (status & 0xffff).min(1439), ink);
-        if status & (1 << 16) != 0 {
+        let wifi = status & (1 << 16) != 0;
+        let cell = (status >> 25) & 7;
+        if wifi {
             glyph_over(p, WIFI_AT, WIFI, WIFI, WIFI_X, GAP, ink);
+        }
+        if cell != 0 {
+            let signal_x = if wifi { WIFI_X - GAP - WIFI as u32 } else { WIFI_X };
+            signal(p, signal_x, GAP, cell.saturating_sub(1).min(4), ink);
         }
         if status & (1 << 17) != 0 {
             battery(p, (status >> 18) & 0x7f, ink, number_ink(ink));

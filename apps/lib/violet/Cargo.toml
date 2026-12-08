@@ -10,9 +10,10 @@ ring = "0.17"
 fontdue = "0.9"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 webpki-roots = { version = "0.26", optional = true }
+miniz_oxide = { version = "0.8", optional = true }
 
 [features]
 default = ["net"]
-net = ["dep:rustls", "dep:webpki-roots"]
+net = ["dep:rustls", "dep:webpki-roots", "dep:miniz_oxide"]
 python-https = ["net"]
 image-fonts = []

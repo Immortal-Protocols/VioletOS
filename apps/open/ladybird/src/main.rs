@@ -17,7 +17,7 @@ mod names {
     include!(concat!(env!("OUT_DIR"), "/names.rs"));
 }
 
-use std::sync::mpsc;
+use std::sync::{mpsc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use layout::{Item, Layout};
@@ -89,6 +89,31 @@ type Loaded = (u64, Location, Result<Fetched, String>);
 
 const MAX_SHEETS: usize = 6;
 const MAX_SHEET_BYTES: usize = 512 << 10;
+const MAX_SHEET_CACHE: usize = 16;
+
+fn sheet_cache() -> &'static Mutex<Vec<(String, String)>> {
+    static CACHE: OnceLock<Mutex<Vec<(String, String)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn cached_sheet_get(cache: &Mutex<Vec<(String, String)>>, url: &str) -> Option<String> {
+    let mut entries = cache.lock().unwrap();
+    let idx = entries.iter().position(|(k, _)| k == url)?;
+    let entry = entries.remove(idx);
+    let css = entry.1.clone();
+    entries.push(entry);
+    Some(css)
+}
+
+fn cached_sheet_put(cache: &Mutex<Vec<(String, String)>>, url: String, css: String) {
+    let mut entries = cache.lock().unwrap();
+    if let Some(idx) = entries.iter().position(|(k, _)| k == &url) {
+        entries.remove(idx);
+    } else if entries.len() >= MAX_SHEET_CACHE {
+        entries.remove(0);
+    }
+    entries.push((url, css));
+}
 
 /// Parse a fetched page with Ladybird's parser and, if asked, fetch the style
 /// sheets it links to. Runs on the loader thread.
@@ -113,15 +138,28 @@ fn prepare(name: &str, page: net::Page, fetch_sheets: bool) -> Fetched {
             .filter_map(|n| document.attribute(n, "href").map(str::to_string))
             .take(MAX_SHEETS)
             .collect();
+        let mut seen = Vec::new();
         for href in links {
             let Some(url) = page.url.join(&href) else { continue };
+            let key = url.document();
+            if seen.contains(&key) {
+                continue;
+            }
+            seen.push(key.clone());
+            if let Some(css) = cached_sheet_get(sheet_cache(), &key) {
+                println!("ladybird: style sheet {} (cached, {} bytes)", key, css.len());
+                sheets.push(css);
+                continue;
+            }
             match net::load(&url) {
                 Ok(css) if css.status == 200 && css.body.len() <= MAX_SHEET_BYTES => {
-                    println!("ladybird: style sheet {} ({} bytes)", url.document(), css.body.len());
-                    sheets.push(String::from_utf8_lossy(&css.body).into_owned());
+                    println!("ladybird: style sheet {} ({} bytes)", key, css.body.len());
+                    let text = String::from_utf8_lossy(&css.body).into_owned();
+                    cached_sheet_put(sheet_cache(), key, text.clone());
+                    sheets.push(text);
                 }
-                Ok(css) => println!("ladybird: style sheet {} skipped (status {}, {} bytes)", url.document(), css.status, css.body.len()),
-                Err(e) => println!("ladybird: style sheet {} failed: {e}", url.document()),
+                Ok(css) => println!("ladybird: style sheet {} skipped (status {}, {} bytes)", key, css.status, css.body.len()),
+                Err(e) => println!("ladybird: style sheet {} failed: {e}", key),
             }
         }
     }
@@ -623,5 +661,26 @@ fn main() {
             comp.set_indicator(view, ink);
             synced = Some(key);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stylesheet_cache_is_bounded_and_lru() {
+        let cache = Mutex::new(Vec::new());
+        for i in 0..MAX_SHEET_CACHE {
+            cached_sheet_put(&cache, format!("https://example.com/{i}.css"), format!("body {{ z-index: {i}; }}"));
+        }
+        // Touch entry 0 so entry 1 becomes least recently used.
+        assert_eq!(cached_sheet_get(&cache, "https://example.com/0.css").as_deref(), Some("body { z-index: 0; }"));
+        cached_sheet_put(&cache, "https://example.com/16.css".into(), "body { z-index: 16; }".into());
+
+        assert_eq!(cache.lock().unwrap().len(), MAX_SHEET_CACHE);
+        assert!(cached_sheet_get(&cache, "https://example.com/0.css").is_some());
+        assert!(cached_sheet_get(&cache, "https://example.com/1.css").is_none());
+        assert!(cached_sheet_get(&cache, "https://example.com/16.css").is_some());
     }
 }

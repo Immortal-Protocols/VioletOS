@@ -161,7 +161,7 @@ pub fn service(key: u32) -> u32 {
     match key {
         SAVE | FILE_LIST..=FILE_DELETE | APPSTORE => STORAGE_LANE,
         PRESENT => DISPLAY_LANE,
-        SCAN | NETWORK | PROFILE | RADIO | RADIO_TEST | RELAY | WIFI_SECRET | LOCATION_FIX => RADIO_LANE,
+        SCAN | NETWORK | PROFILE | RADIO | RADIO_TEST | RELAY | WIFI_SECRET | LOCATION_FIX | CELLULAR => RADIO_LANE,
         POWER | POWER_KEY => POWER_LANE,
         CATALOG | INBOX | INSTALL | REMOVE => PACKAGE_LANE,
         _ => 0,
@@ -173,7 +173,7 @@ pub fn job_slot(key: u32) -> usize {
 /// The component whose inventory bit gates a key.
 pub fn component(key: u32) -> u32 {
     match key {
-        RADIO | NETWORK | PROFILE | RADIO_TEST | SCAN | RELAY | WIFI_SECRET | LOCATION_FIX => RADIO_LANE,
+        RADIO | NETWORK | PROFILE | RADIO_TEST | SCAN | RELAY | WIFI_SECRET | LOCATION_FIX | CELLULAR => RADIO_LANE,
         POWER | POWER_KEY => POWER_LANE,
         SAVE | FILE_LIST..=FILE_DELETE | APPSTORE => STORAGE_LANE,
         VOLUME | PLAYBACK | MICROPHONE => AUDIO_COMPONENT,
@@ -546,6 +546,10 @@ impl Runtime {
             }
             // A network's credential (WPA3 password, 802.1X sign-in) for its next join.
             (EXECUTE, WIFI_SECRET) if who == OPEN_APPS => self.forward(who, RADIO_LANE, m, io),
+            // Cellular data status and configuration (Fogona Radio).
+            (GET | EXECUTE, CELLULAR) if who == OPEN_APPS => {
+                self.forward(who, RADIO_LANE, m, io)
+            }
             (EXECUTE, RADIO) if who == OPEN_APPS && m.value == 1 => {
                 self.forward(who, RADIO_LANE, m, io)
             }

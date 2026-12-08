@@ -327,6 +327,21 @@ pub const JOIN_DOWNGRADE: u32 = 63;
 /// sends it (for Settings).
 pub const WIFI_SECRET: u32 = 35;
 
+/// Cellular data modem and WDS session (Open Runtime only -> Fogona Radio).
+pub const CELLULAR: u32 = 36;
+pub const CELL_CMD_SET_ENABLED: u32 = 1;
+pub const CELL_CMD_SET_APN: u32 = 2;
+pub const CELL_CMD_SET_PIN: u32 = 3;
+pub const CELL_FLAG_AVAILABLE: u32 = 1 << 7;
+pub const CELL_FLAG_ENABLED: u32 = 1 << 8;
+pub const CELL_FLAG_NAS_REG: u32 = 1 << 9;
+pub const CELL_FLAG_PS: u32 = 1 << 10;
+pub const CELL_FLAG_WDS_V4: u32 = 1 << 11;
+pub const CELL_FLAG_WDS_V6: u32 = 1 << 12;
+pub const CELL_FLAG_CLAT: u32 = 1 << 13;
+pub const CELL_FLAG_DEFAULT: u32 = 1 << 14;
+pub const CELL_FLAG_PROBE_ONLY: u32 = 1 << 15;
+
 /// Phone internet: Radio hosts a Wi-Fi network for a phone running Violet Relay.
 /// GET: value is RELAY_OFF..=RELAY_ONLINE, arg the last failure code.
 /// EXECUTE 1 turns it on with the pairing code in the text (12 characters: the
