@@ -164,6 +164,7 @@ mod tests {
             focus,
             held: false,
             asleep: false,
+            mic_keep_asleep: false,
             locked: false,
             slept: false,
             contact_fresh: false,
@@ -314,6 +315,47 @@ mod tests {
         assert!(rt.asleep);
         // Asleep, nobody is in front.
         assert_eq!(rt.dispatch(11, Message::new(GET, FOCUS, 0), &mut Kernel).value, 0);
+    }
+
+    #[test]
+    fn open_apps_keep_asleep_preserves_mic_and_allows_mic_off_while_asleep() {
+        let mic_off = |went: &[Sent]| {
+            went.iter().any(|s| matches!(s, Sent::Call { slot: AUDIO_SLOT, key: MICROPHONE, value: MIC_OFF, op: EXECUTE }))
+        };
+        let mut rt = runtime(ALL, OPEN_APPS);
+        // Ordinary MIC_LISTEN (no MIC_KEEP_ASLEEP) still turns mic off on sleep.
+        let (code, _) = ask(&mut rt, OPEN_APPS, EXECUTE, MICROPHONE, MIC_LISTEN);
+        assert_eq!(code, OK);
+        assert!(!rt.mic_keep_asleep);
+        assert!(mic_off(&ask(&mut rt, OPEN_APPS, EXECUTE, POWER, 1).1));
+
+        // OPEN_APPS with MIC_KEEP_ASLEEP preserves mic across sleep (from OPEN_APPS or LAUNCHER).
+        let mut rt = runtime(ALL, OPEN_APPS);
+        sent();
+        let r = rt.dispatch(OPEN_APPS, Message::new(EXECUTE, MICROPHONE, MIC_LISTEN).with_arg(MIC_KEEP_ASLEEP), &mut Kernel);
+        assert_eq!(r.op, OK);
+        assert!(rt.mic_keep_asleep);
+        let (_, went) = ask(&mut rt, OPEN_APPS, EXECUTE, POWER, 1);
+        assert!(!mic_off(&went), "background voice mic stays active across sleep");
+        assert!(rt.asleep && rt.mic_keep_asleep);
+
+        // While asleep, OPEN_APPS still cannot start/restart capture (MIC_LISTEN/MIC_RECORD denied),
+        // but CAN turn the microphone off (MIC_OFF) immediately and clear mic_keep_asleep.
+        assert!(denied(&mut rt, OPEN_APPS, EXECUTE, MICROPHONE, MIC_LISTEN));
+        assert!(denied(&mut rt, OPEN_APPS, EXECUTE, MICROPHONE, MIC_RECORD));
+        let (code, went) = ask(&mut rt, OPEN_APPS, EXECUTE, MICROPHONE, MIC_OFF);
+        assert_eq!(code, OK);
+        assert!(mic_off(&went), "MIC_OFF must reach Audio while asleep");
+        assert!(!rt.mic_keep_asleep);
+
+        // Built-in apps cannot set MIC_KEEP_ASLEEP.
+        let mut rt = runtime(ALL, 11);
+        sent();
+        let r = rt.dispatch(11, Message::new(EXECUTE, MICROPHONE, MIC_LISTEN).with_arg(MIC_KEEP_ASLEEP), &mut Kernel);
+        assert_eq!(r.op, OK);
+        assert!(!rt.mic_keep_asleep, "non-OPEN_APPS MIC_KEEP_ASLEEP must be ignored");
+        assert!(mic_off(&ask(&mut rt, LAUNCHER, EXECUTE, POWER, 1).1));
+        assert!(denied(&mut rt, 11, EXECUTE, MICROPHONE, MIC_OFF), "only OPEN_APPS may send MIC_OFF while asleep");
     }
 
     #[test]

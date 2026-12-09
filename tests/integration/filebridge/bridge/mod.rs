@@ -106,8 +106,24 @@ pub mod host_storage {
             _ => Some(false),
         }
     }
-    /// storage.rs `apps` through the window.
+    type SlotHandler = Box<dyn FnMut(bool, u32, u32, &mut [u8]) -> Message>;
+    std::thread_local!(static SLOT_HANDLER: RefCell<Option<SlotHandler>> = RefCell::new(None));
+    /// Wire a slot-backed OTA Storage handler (`services/storage/storage.rs` `ota::serve`)
+    /// for `first & proto::SLOT != 0` requests on this thread. Pass `None` to clear.
+    pub fn set_slot_handler(handler: Option<SlotHandler>) {
+        SLOT_HANDLER.with(|h| *h.borrow_mut() = handler);
+    }
+    /// storage.rs `apps` (or `ota::serve` when `SLOT` is set and a slot handler is attached) through the window.
     pub fn app_call(op: u32, first: u32, count: u32) -> Message {
+        if first & super::proto::SLOT != 0 {
+            let win = storage_window();
+            let handled = SLOT_HANDLER.with(|h| {
+                h.borrow_mut().as_mut().map(|f| f(op == EXECUTE, first & !super::proto::SLOT, count, win))
+            });
+            if let Some(m) = handled {
+                return m;
+            }
+        }
         match crate::storage::apps(op == EXECUTE, first as usize, count as usize, storage_window()) {
             Ok(v) => Message::result(v),
             Err(_) => Message::error(OFFLINE),

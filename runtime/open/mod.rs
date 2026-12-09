@@ -67,6 +67,7 @@ pub mod sockets;
 pub mod sort;
 pub mod touch;
 pub mod sysui;
+pub mod mic_policy;
 pub mod trusted_ui;
 mod snapshot;
 pub mod policy;
@@ -1141,6 +1142,13 @@ impl Runtime {
         let began = sys::now_ns();
         // Its parent learns its wait status (syscall.rs, processes).
         self.proc_ended(&app);
+        // Close its descriptors before checking whether another mic reader stays
+        // active, so an exiting background listener cannot leave MIC_KEEP_ASLEEP set.
+        let had_mic = app.fds.iter().flatten().any(|f| matches!(f.borrow().kind, device::Kind::Mic { .. }));
+        app.fds.clear();
+        if had_mic {
+            self.sync_mic_keep_asleep();
+        }
         // Its wake lock, if it held one, ends with it.
         powerctl::app_gone(app.pid);
         // Any screen share or prompt bound to this process ends with it.
@@ -1923,7 +1931,7 @@ impl Runtime {
             // Runtime turned the microphone off with the screen: an agent
             // listening from the background hears again.
             if self.audio && self.background_listener().is_some() {
-                device::mic::resume();
+                device::mic::resume(true);
             }
         }
         if !focused && self.focused {
@@ -2465,7 +2473,7 @@ impl Runtime {
             .any(|t| t.index == i && t.pid == app.pid && (t.pending > 0 || now.wrapping_sub(t.last_ns) < lifecycle::GRACE_NS));
         let reason = app.path == appstore::INSTALLER || sending
             || app.fds.iter().flatten().any(|f| match f.borrow().kind {
-                Audio { .. } | Mic { .. } | Hci { .. } | Bluetooth { .. } => true,
+                Audio { .. } | Mic { revoked: false, .. } | Hci { .. } | Bluetooth { .. } => true,
                 Tcp { slot: Some(s), .. } if self.net.state(s).0 == net::CONNECTING => true,
                 // A connection offered or bytes sent to it lately (sockets.rs), so a server's clients do not hang.
                 ref k => self.socket_wakes(k, now),

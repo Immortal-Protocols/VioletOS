@@ -400,3 +400,31 @@ fn the_agents_model_needs_llm_and_the_users_yes() {
     assert_eq!(w.app(snaps).sys("consent llm"), "deny");
     assert_eq!(w.app(snaps).open("/dev/violet/agent", O_RDWR), Err(EACCES));
 }
+
+#[test]
+fn revoking_mic_consent_immediately_stops_capture_and_drops_background_reason() {
+    use crate::open::lifecycle::State;
+
+    let mut w = World::boot(Image::new());
+    w.install("voiceapp", "caps: mic\n");
+    let app = w.open_app("voiceapp");
+    assert_eq!(w.app(app).sys("consent mic"), "pending");
+    w.settle();
+    w.answer_prompt(true);
+    let fd = w.app(app).open("/dev/violet/mic", O_RDONLY).expect("mic opened after consent");
+    let buf = w.rt.apps[app].as_ref().unwrap().scratch;
+    assert_eq!(w.app(app).syscall(3, [fd as u32, buf, 64, 0, 0, 0]), 0, "read succeeds while authorized");
+
+    // Background execution stays Visible while mic is open and authorized.
+    w.front(None);
+    w.advance_secs(30);
+    assert_eq!(w.state(app), State::Visible);
+
+    // Revoking mic consent via shipped manifest::record_consent immediately fails
+    // reads on the already-open fd with EACCES and drops the background reason.
+    w.rt.record_consent("voiceapp", Cap::Mic, false);
+    assert_eq!(w.app(app).syscall(3, [fd as u32, buf, 64, 0, 0, 0]), EACCES, "open mic fd fails immediately on revocation");
+    assert_eq!(w.app(app).open("/dev/violet/mic", O_RDONLY), Err(EACCES));
+    w.advance_secs(20);
+    assert_eq!(w.state(app), State::Frozen, "revoked mic no longer holds background app alive");
+}

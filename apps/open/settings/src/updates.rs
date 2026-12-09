@@ -1,16 +1,18 @@
-//! Settings › Updates: download a signed system update over HTTPS and stage
-//! it in the phone's other boot slot.
+//! Settings › Updates: fetch a signed system update feed or bundle over HTTPS
+//! and stage it in the phone's other boot slot.
 //!
-//! The bundle (tools/ota_bundle.py) is a 512-byte signed manifest and the
-//! system image. Settings sends the manifest first and the supervisor checks
-//! it (signature, this phone's target, not older than the running system)
-//! before any of the image is downloaded; then each 64 KiB goes to the
-//! inactive slot through the Open Runtime's `update` commands
-//! (runtime/open/update.rs), Storage reads it all back and hashes it, and
-//! the supervisor switches the slot only if that read-back digest is the
-//! signed one. Settings itself decides nothing: a bundle it got wrong is
-//! refused. The next start tries the new system; it is kept once it has run
-//! healthy, and otherwise the phone goes back to this one by itself.
+//! A bundle (tools/ota_bundle.py) is a 512-byte signed manifest and the system
+//! image. A signed feed JSON (tools/ota_feed.py) carries the bundle's 128-byte
+//! signed `VOT1` manifest inline (`manifest_hex`) and its HTTPS `bundle_url`.
+//! Settings sends the manifest first and the supervisor checks it (signature,
+//! this phone's target/layout, not older than the running system) before any
+//! of the image is downloaded; then each 64 KiB goes to the inactive slot
+//! through the Open Runtime's `update` commands (runtime/open/update.rs),
+//! Storage reads it all back and hashes it, and the supervisor switches the
+//! slot only if that read-back digest is the signed one. Settings itself
+//! decides nothing: a bundle it got wrong is refused. The next start tries the
+//! new system; it is kept once it has run healthy, and otherwise the phone
+//! goes back to this one by itself.
 //!
 //! The server is set when the image is built (VIOLET_UPDATE_URL); a build
 //! without one says so.
@@ -32,6 +34,8 @@ const PIECE: usize = 64 << 10;
 const HASH_STEP: u32 = 2048;
 /// Settings' own file, which no other app can write or read (runtime/open/update.rs `staging`).
 const STAGING: &str = "/data/settings.ota-staging";
+const INTERRUPTED_MSG: &str = "The download was interrupted. Tap Download and install to try again.";
+const CLOCK_HINT_MSG: &str = "Couldn't verify the update server: the phone's clock is not set yet. Wait for Wi-Fi time sync and try again.";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase {
@@ -39,9 +43,17 @@ pub enum Phase {
     Checking,
     Downloading { done: u64, total: u64 },
     Verifying { done: u32, total: u32 },
+    /// Already running the latest signed version advertised by the feed.
+    UpToDate(u32),
     /// Staged: the next start runs this version.
     Ready(u32),
     Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Outcome {
+    Staged(u32),
+    UpToDate(u32),
 }
 
 /// What the supervisor's refusal codes mean (supervisor.c, ota_request).
@@ -74,14 +86,209 @@ impl Source for crate::fetch::Download {
     }
 }
 
+/// True when `url` points to a feed JSON rather than directly to a `.vota` bundle.
+pub fn is_feed_url(url: &str) -> bool {
+    match crate::fetch::split(url) {
+        Ok((_, _, path)) => {
+            let clean = path.split('?').next().unwrap_or(path);
+            !clean.ends_with(".vota")
+        }
+        Err(_) => !url.ends_with(".vota"),
+    }
+}
+
+/// Parsed signed update feed (tools/ota_feed.py schema 1).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Feed {
+    pub board: String,
+    pub version: u32,
+    pub bundle_url: String,
+    pub bundle_size: u64,
+    pub manifest: [u8; 512],
+}
+
+fn unhex_exact(s: &str, out: &mut [u8]) -> bool {
+    if s.len() != out.len() * 2 {
+        return false;
+    }
+    for (i, slot) in out.iter_mut().enumerate() {
+        let Some(pair) = s.get(i * 2..i * 2 + 2) else { return false };
+        let Ok(v) = u8::from_str_radix(pair, 16) else { return false };
+        *slot = v;
+    }
+    true
+}
+
+fn skip_ws(b: &[u8], i: &mut usize) {
+    while *i < b.len() && matches!(b[*i], b' ' | b'\t' | b'\r' | b'\n') {
+        *i += 1;
+    }
+}
+
+fn parse_json_str(b: &[u8], i: &mut usize) -> Option<String> {
+    if b.get(*i) != Some(&b'"') {
+        return None;
+    }
+    *i += 1;
+    let mut out = String::new();
+    while *i < b.len() {
+        let c = b[*i];
+        *i += 1;
+        match c {
+            b'"' => return Some(out),
+            b'\\' => {
+                let esc = *b.get(*i)?;
+                *i += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    _ => return None,
+                }
+            }
+            0x20..=0x7e => out.push(c as char),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn parse_json_u64(b: &[u8], i: &mut usize) -> Option<u64> {
+    let start = *i;
+    while *i < b.len() && b[*i].is_ascii_digit() {
+        *i += 1;
+    }
+    if *i == start {
+        return None;
+    }
+    core::str::from_utf8(&b[start..*i]).ok()?.parse().ok()
+}
+
+/// Parse and structurally validate a schema-1 update feed JSON document.
+/// Cryptographic verification of `manifest` is performed by the supervisor.
+pub fn parse_feed(bytes: &[u8]) -> Result<Feed, String> {
+    let mut i = 0usize;
+    skip_ws(bytes, &mut i);
+    if bytes.get(i) != Some(&b'{') {
+        return Err("The update feed is malformed".into());
+    }
+    i += 1;
+    let mut schema: Option<u64> = None;
+    let mut board: Option<String> = None;
+    let mut version: Option<u64> = None;
+    let mut bundle_url: Option<String> = None;
+    let mut bundle_size: Option<u64> = None;
+    let mut manifest_hex: Option<String> = None;
+
+    skip_ws(bytes, &mut i);
+    if bytes.get(i) == Some(&b'}') {
+        return Err("The update feed is malformed".into());
+    }
+    loop {
+        skip_ws(bytes, &mut i);
+        let key = parse_json_str(bytes, &mut i).ok_or_else(|| "The update feed is malformed".to_string())?;
+        skip_ws(bytes, &mut i);
+        if bytes.get(i) != Some(&b':') {
+            return Err("The update feed is malformed".into());
+        }
+        i += 1;
+        skip_ws(bytes, &mut i);
+        match key.as_str() {
+            "schema" => schema = Some(parse_json_u64(bytes, &mut i).ok_or("The update feed is malformed")?),
+            "version" => version = Some(parse_json_u64(bytes, &mut i).ok_or("The update feed is malformed")?),
+            "bundle_size" => bundle_size = Some(parse_json_u64(bytes, &mut i).ok_or("The update feed is malformed")?),
+            "board" => board = Some(parse_json_str(bytes, &mut i).ok_or("The update feed is malformed")?),
+            "bundle_url" => bundle_url = Some(parse_json_str(bytes, &mut i).ok_or("The update feed is malformed")?),
+            "manifest_hex" => manifest_hex = Some(parse_json_str(bytes, &mut i).ok_or("The update feed is malformed")?),
+            _ => {
+                // Skip other flat string/number fields (e.g. bundle_sha256).
+                if bytes.get(i) == Some(&b'"') {
+                    let _ = parse_json_str(bytes, &mut i).ok_or("The update feed is malformed")?;
+                } else {
+                    let _ = parse_json_u64(bytes, &mut i).ok_or("The update feed is malformed")?;
+                }
+            }
+        }
+        skip_ws(bytes, &mut i);
+        match bytes.get(i) {
+            Some(&b',') => i += 1,
+            Some(&b'}') => {
+                i += 1;
+                break;
+            }
+            _ => return Err("The update feed is malformed".into()),
+        }
+    }
+    skip_ws(bytes, &mut i);
+    if i != bytes.len() {
+        return Err("The update feed is malformed".into());
+    }
+    if schema != Some(1) {
+        return Err("The update feed version is not supported".into());
+    }
+    let board = board.filter(|b| !b.is_empty()).ok_or("The update feed is malformed")?;
+    let version: u32 = version.and_then(|v| u32::try_from(v).ok()).filter(|&v| v > 0).ok_or("The update feed is malformed")?;
+    let bundle_url = bundle_url.ok_or("The update feed is malformed")?;
+    crate::fetch::split(&bundle_url).map_err(|_| "The update feed URL must use HTTPS".to_string())?;
+    let bundle_size = bundle_size.ok_or("The update feed is malformed")?;
+    if bundle_size > crate::fetch::MAX_BUNDLE {
+        return Err("The update does not fit this phone".into());
+    }
+    let manifest_hex = manifest_hex.ok_or("The update feed is malformed")?;
+    let mut manifest = [0u8; 512];
+    if !unhex_exact(&manifest_hex, &mut manifest[..128]) || &manifest[..4] != b"VOT1" {
+        return Err("The update is damaged".into());
+    }
+    let m_version = u32::from_le_bytes([manifest[8], manifest[9], manifest[10], manifest[11]]);
+    let image_len = u32::from_le_bytes([manifest[20], manifest[21], manifest[22], manifest[23]]);
+    if m_version != version || image_len == 0 {
+        return Err("The update is damaged".into());
+    }
+    let sectors = image_len.div_ceil(512);
+    if bundle_size != 512 + 512 * u64::from(sectors) {
+        return Err("The update is damaged".into());
+    }
+    Ok(Feed { board, version, bundle_url, bundle_size, manifest })
+}
+
 fn field(answer: &str, key: &str) -> Option<u32> {
     violet::fields(answer).get(key).and_then(|v| v.parse().ok())
 }
 
-/// The whole install: `sys` is /dev/violet/sys, `stage` writes the next piece
-/// where the runtime takes it from. Returns the staged version.
-pub fn install(src: &mut dyn Source, sys: &mut dyn FnMut(&str) -> String, stage: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
-               progress: &mut dyn FnMut(Phase)) -> Result<u32, String> {
+pub fn format_download_error(err: &std::io::Error, clock_set: bool) -> String {
+    if crate::fetch::is_tls_time_error(err) && !clock_set {
+        return CLOCK_HINT_MSG.into();
+    }
+    if err.kind() == std::io::ErrorKind::UnexpectedEof {
+        return INTERRUPTED_MSG.into();
+    }
+    format!("Couldn't download: {err}")
+}
+
+/// Loop reads from `src` until `want` bytes have been collected, so short TLS
+/// records never trigger false sector-alignment or cut-off errors.
+fn read_exact_chunk(src: &mut dyn Source, buf: &mut [u8], want: usize) -> Result<usize, String> {
+    let mut got = 0usize;
+    while got < want {
+        let n = src.read(&mut buf[got..want]).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                INTERRUPTED_MSG.to_string()
+            } else {
+                format!("Download failed: {e}")
+            }
+        })?;
+        if n == 0 {
+            return Err(INTERRUPTED_MSG.into());
+        }
+        got += n;
+    }
+    Ok(got)
+}
+
+fn check_slot_ready(sys: &mut dyn FnMut(&str) -> String) -> Result<u32, String> {
     let info = sys("update info");
     let slot = field(&info, "slot").unwrap_or(0);
     if slot < 2 {
@@ -92,31 +299,25 @@ pub fn install(src: &mut dyn Source, sys: &mut dyn FnMut(&str) -> String, stage:
     if field(&info, "trial") != Some(0) {
         return Err(refusal(10).into());
     }
-    let mut manifest = [0u8; 512];
-    if src.length() < 1024 || src.read(&mut manifest).map_err(|e| format!("Download failed: {e}"))? != 512 {
-        return Err("The update is damaged".into());
-    }
-    let image_len = u32::from_le_bytes([manifest[20], manifest[21], manifest[22], manifest[23]]);
-    let sectors = image_len.div_ceil(512);
-    if image_len == 0 || src.length() != 512 + 512 * u64::from(sectors) || sectors + 1 > slot {
-        return Err("The update does not fit this phone".into());
-    }
-    // The supervisor checks the manifest before anything else is fetched.
-    stage(&manifest).map_err(|e| format!("Couldn't stage: {e}"))?;
-    if !sys("update manifest").starts_with("ok") {
-        return Err(refusal(8).into());
-    }
-    let checked = sys("update check");
-    if !checked.starts_with("ok") {
-        return Err(refusal(field(&checked, "refused").unwrap_or(8)).into());
-    }
+    Ok(slot)
+}
+
+fn stream_hash_and_apply(
+    src: &mut dyn Source,
+    sectors: u32,
+    sys: &mut dyn FnMut(&str) -> String,
+    stage: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
+    progress: &mut dyn FnMut(Phase),
+) -> Result<u32, String> {
     let mut piece = vec![0u8; PIECE];
     let mut sector = 0u32;
+    let total_bytes = 512 * u64::from(sectors);
     while sector < sectors {
-        progress(Phase::Downloading { done: 512 * u64::from(sector), total: 512 * u64::from(sectors) });
-        let n = src.read(&mut piece).map_err(|e| format!("Download failed: {e}"))?;
+        progress(Phase::Downloading { done: 512 * u64::from(sector), total: total_bytes });
+        let want = PIECE.min((sectors - sector) as usize * 512);
+        let n = read_exact_chunk(src, &mut piece, want)?;
         if n == 0 || n % 512 != 0 {
-            return Err("The download was cut off".into());
+            return Err(INTERRUPTED_MSG.into());
         }
         stage(&piece[..n]).map_err(|e| format!("Couldn't stage: {e}"))?;
         if !sys(&format!("update write {sector}")).starts_with("ok") {
@@ -141,6 +342,111 @@ pub fn install(src: &mut dyn Source, sys: &mut dyn FnMut(&str) -> String, stage:
     Ok(field(&applied, "version").unwrap_or(0))
 }
 
+/// Direct `.vota` bundle install: `sys` is /dev/violet/sys, `stage` writes the
+/// next piece where the runtime takes it from. Returns the staged version.
+pub fn install(
+    src: &mut dyn Source,
+    sys: &mut dyn FnMut(&str) -> String,
+    stage: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
+    progress: &mut dyn FnMut(Phase),
+) -> Result<u32, String> {
+    let slot = check_slot_ready(sys)?;
+    if src.length() < 1024 {
+        return Err("The update is damaged".into());
+    }
+    let mut manifest = [0u8; 512];
+    read_exact_chunk(src, &mut manifest, 512).map_err(|_| "The update is damaged".to_string())?;
+    let image_len = u32::from_le_bytes([manifest[20], manifest[21], manifest[22], manifest[23]]);
+    let sectors = image_len.div_ceil(512);
+    if image_len == 0 || src.length() != 512 + 512 * u64::from(sectors) || sectors + 1 > slot {
+        return Err("The update does not fit this phone".into());
+    }
+    // The supervisor checks the manifest before anything else is fetched.
+    stage(&manifest).map_err(|e| format!("Couldn't stage: {e}"))?;
+    if !sys("update manifest").starts_with("ok") {
+        return Err(refusal(8).into());
+    }
+    let checked = sys("update check");
+    if !checked.starts_with("ok") {
+        return Err(refusal(field(&checked, "refused").unwrap_or(8)).into());
+    }
+    stream_hash_and_apply(src, sectors, sys, stage, progress)
+}
+
+/// Signed feed install: parse `feed_bytes`, verify its `VOT1` manifest through
+/// the supervisor BEFORE downloading the bundle, return `Outcome::UpToDate` if
+/// already running that version, otherwise stream `feed.bundle_url` and assert
+/// its leading 512-byte manifest matches the verified feed manifest.
+pub fn install_from_feed<S: Source>(
+    feed_bytes: &[u8],
+    open_bundle: &mut dyn FnMut(&str) -> Result<S, String>,
+    sys: &mut dyn FnMut(&str) -> String,
+    stage: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
+    progress: &mut dyn FnMut(Phase),
+) -> Result<Outcome, String> {
+    let slot = check_slot_ready(sys)?;
+    let feed = parse_feed(feed_bytes)?;
+    let image_len = u32::from_le_bytes([feed.manifest[20], feed.manifest[21], feed.manifest[22], feed.manifest[23]]);
+    let sectors = image_len.div_ceil(512);
+    if sectors + 1 > slot {
+        return Err("The update does not fit this phone".into());
+    }
+    // Supervisor cryptographically verifies the feed's VOT1 manifest before any bundle download.
+    stage(&feed.manifest).map_err(|e| format!("Couldn't stage: {e}"))?;
+    if !sys("update manifest").starts_with("ok") {
+        return Err(refusal(8).into());
+    }
+    let checked = sys("update check");
+    if !checked.starts_with("ok") {
+        return Err(refusal(field(&checked, "refused").unwrap_or(8)).into());
+    }
+    if let Some(running) = field(&checked, "system") {
+        if feed.version == running {
+            return Ok(Outcome::UpToDate(running));
+        }
+    }
+    let mut src = open_bundle(&feed.bundle_url)?;
+    if src.length() != feed.bundle_size {
+        return Err("The downloaded system does not match the update feed".into());
+    }
+    let mut stream_manifest = [0u8; 512];
+    read_exact_chunk(&mut src, &mut stream_manifest, 512)?;
+    if stream_manifest != feed.manifest {
+        return Err("The downloaded system does not match its signature".into());
+    }
+    let v = stream_hash_and_apply(&mut src, sectors, sys, stage, progress)?;
+    Ok(Outcome::Staged(v))
+}
+
+/// Run an update session with wakelock protection and guaranteed staging cleanup
+/// on every Ok or Err exit path.
+pub fn run_update<S: Source>(
+    url: &str,
+    fetch_feed: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
+    open_bundle: &mut dyn FnMut(&str) -> Result<S, String>,
+    sys: &mut dyn FnMut(&str) -> String,
+    stage: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
+    cleanup: &mut dyn FnMut(),
+    progress: &mut dyn FnMut(Phase),
+) -> Result<Outcome, String> {
+    cleanup();
+    let _ = sys("wakelock 1");
+    let result = if is_feed_url(url) {
+        match fetch_feed(url) {
+            Ok(bytes) => install_from_feed(&bytes, open_bundle, sys, stage, progress),
+            Err(e) => Err(e),
+        }
+    } else {
+        match open_bundle(url) {
+            Ok(mut src) => install(&mut src, sys, stage, progress).map(Outcome::Staged),
+            Err(e) => Err(e),
+        }
+    };
+    cleanup();
+    let _ = sys("wakelock 0");
+    result
+}
+
 pub struct App {
     pub exit: bool,
     phase: Arc<Mutex<Phase>>,
@@ -160,7 +466,17 @@ pub struct App {
 
 impl App {
     pub fn new() -> App {
-        App { exit: false, phase: Arc::new(Mutex::new(Phase::Idle)), system: None, slot: String::new(), trial: false, pressed: false, back: false, presses: parts::Presses::default(), fonts: Typography::load() }
+        App {
+            exit: false,
+            phase: Arc::new(Mutex::new(Phase::Idle)),
+            system: None,
+            slot: String::new(),
+            trial: false,
+            pressed: false,
+            back: false,
+            presses: parts::Presses::default(),
+            fonts: Typography::load(),
+        }
     }
     /// An update is staged: the next start runs it.
     pub fn ready(&self) -> bool {
@@ -206,18 +522,28 @@ impl App {
         std::thread::spawn(move || {
             println!("settings: update from {url}");
             let set = |p: Phase| *phase.lock().unwrap() = p;
-            let result = match crate::fetch::Download::open(url) {
-                Ok(mut d) => install(&mut d, &mut |line| violet::sys(line), &mut |bytes| std::fs::write(STAGING, bytes),
-                                     &mut |p| set(p)),
-                Err(e) => Err(format!("Couldn't download: {e}")),
-            };
-            let _ = std::fs::remove_file(STAGING);
+            let clock_set = || violet::time::network_time().is_some();
+            let result = run_update(
+                url,
+                &mut |u| crate::fetch::fetch_small(u).map_err(|e| format_download_error(&e, clock_set())),
+                &mut |u| crate::fetch::Download::open(u).map_err(|e| format_download_error(&e, clock_set())),
+                &mut |line| violet::sys(line),
+                &mut |bytes| std::fs::write(STAGING, bytes),
+                &mut || {
+                    let _ = std::fs::remove_file(STAGING);
+                },
+                &mut |p| set(p),
+            );
             match result {
-                Ok(v) => {
+                Ok(Outcome::Staged(v)) => {
                     println!("settings: update staged version={v}");
                     set(Phase::Ready(v));
                     // the update is ready (handset.js `update`)
                     violet::faceplate::feel::haptic("success");
+                }
+                Ok(Outcome::UpToDate(v)) => {
+                    println!("settings: update up to date version={v}");
+                    set(Phase::UpToDate(v));
                 }
                 Err(e) => {
                     println!("settings: update failed: {e}");
@@ -362,6 +688,7 @@ fn line_of(phase: &Phase) -> (String, bool) {
         Phase::Checking => ("Checking the update\u{2026}".into(), false),
         Phase::Downloading { done, total } => (format!("Downloading\u{2026} {}%", done * 100 / (*total).max(1)), false),
         Phase::Verifying { done, total } => (format!("Verifying\u{2026} {}%", u64::from(*done) * 100 / u64::from(*total).max(1)), false),
+        Phase::UpToDate(v) => (format!("VioletOS version {v} is up to date"), false),
         // (the phone has no restart and is to have none: it is powered off and on)
         Phase::Ready(v) => (format!("Version {v} is ready. Power the phone off and on to start it."), false),
         Phase::Failed(e) => (e.clone(), true),
@@ -372,66 +699,192 @@ fn line_of(phase: &Phase) -> (String, bool) {
 mod tests {
     use super::*;
 
-    struct Bytes(Vec<u8>, usize);
+    struct Bytes {
+        data: Vec<u8>,
+        pos: usize,
+        /// Optional cap on bytes returned per `read()` to exercise short-TLS-record reassembly.
+        max_read: usize,
+        /// Optional byte offset where the stream abruptly drops with UnexpectedEof.
+        fail_at: Option<usize>,
+    }
+    impl Bytes {
+        fn new(data: Vec<u8>) -> Self {
+            Self { data, pos: 0, max_read: usize::MAX, fail_at: None }
+        }
+        fn chunked(data: Vec<u8>, max_read: usize) -> Self {
+            Self { data, pos: 0, max_read, fail_at: None }
+        }
+        fn failing(data: Vec<u8>, fail_at: usize) -> Self {
+            Self { data, pos: 0, max_read: usize::MAX, fail_at: Some(fail_at) }
+        }
+    }
     impl Source for Bytes {
         fn length(&self) -> u64 {
-            self.0.len() as u64
+            self.data.len() as u64
         }
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            let n = buf.len().min(self.0.len() - self.1);
-            buf[..n].copy_from_slice(&self.0[self.1..self.1 + n]);
-            self.1 += n;
+            if let Some(limit) = self.fail_at {
+                if self.pos >= limit {
+                    return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "stream cut off"));
+                }
+                let n = buf.len().min(self.max_read).min(limit - self.pos).min(self.data.len() - self.pos);
+                buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+                return Ok(n);
+            }
+            let n = buf.len().min(self.max_read).min(self.data.len() - self.pos);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
             Ok(n)
         }
     }
-    /// A bundle of `sectors` image sectors (the manifest's signature is the
-    /// supervisor's business; here only the layout matters).
-    fn bundle(sectors: u32) -> Vec<u8> {
+
+    /// A virtual streaming source for huge Fogona-sized bundles (76 MiB) without
+    /// allocating tens of megabytes in test RAM.
+    struct VirtualBundle {
+        manifest: [u8; 512],
+        total_len: u64,
+        pos: u64,
+    }
+    impl VirtualBundle {
+        fn new(version: u32, image_len: u32) -> Self {
+            let mut m = [0u8; 512];
+            m[..4].copy_from_slice(b"VOT1");
+            m[8..12].copy_from_slice(&version.to_le_bytes());
+            m[12..16].copy_from_slice(b"FOGO");
+            m[16..20].copy_from_slice(&3u32.to_le_bytes());
+            m[20..24].copy_from_slice(&image_len.to_le_bytes());
+            let sectors = image_len.div_ceil(512);
+            Self { manifest: m, total_len: 512 + 512 * u64::from(sectors), pos: 0 }
+        }
+    }
+    impl Source for VirtualBundle {
+        fn length(&self) -> u64 {
+            self.total_len
+        }
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let rem = (self.total_len - self.pos) as usize;
+            let n = buf.len().min(rem);
+            for (k, slot) in buf[..n].iter_mut().enumerate() {
+                let off = self.pos + k as u64;
+                *slot = if off < 512 { self.manifest[off as usize] } else { (off & 0xff) as u8 };
+            }
+            self.pos += n as u64;
+            Ok(n)
+        }
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    fn bundle_with_version(version: u32, sectors: u32) -> Vec<u8> {
         let mut b = vec![0u8; 512 + 512 * sectors as usize];
         b[..4].copy_from_slice(b"VOT1");
+        b[8..12].copy_from_slice(&version.to_le_bytes());
+        b[12..16].copy_from_slice(b"FOGO");
+        b[16..20].copy_from_slice(&3u32.to_le_bytes());
         b[20..24].copy_from_slice(&(sectors * 512 - 100).to_le_bytes());
         for (i, x) in b[512..].iter_mut().enumerate() {
             *x = i as u8;
         }
         b
     }
-    /// A model of the runtime's `update` commands, recording what was written.
+
+    fn bundle(sectors: u32) -> Vec<u8> {
+        bundle_with_version(3, sectors)
+    }
+
+    fn feed_json_for(b: &[u8], board: &str, version: u32, url: &str) -> Vec<u8> {
+        format!(
+            "{{\"schema\":1,\"board\":\"{board}\",\"version\":{version},\"bundle_url\":\"{url}\",\"bundle_size\":{},\"bundle_sha256\":\"{}\",\"manifest_hex\":\"{}\"}}",
+            b.len(),
+            "0".repeat(64),
+            hex(&b[..128]),
+        )
+        .into_bytes()
+    }
+
+    /// A model of the runtime's `update` and `wakelock` commands, recording what was written.
     struct Phone {
         log: Vec<String>,
         staged: Vec<u8>,
         slot: Vec<u8>,
+        slot_sectors: u32,
+        written_sectors: u32,
         manifest: Vec<u8>,
-        check: &'static str,
-        apply: &'static str,
+        check: String,
+        apply: String,
         trial: bool,
+        fail_write_at: Option<u32>,
+        wakelock_held: bool,
+        cleanups: u32,
     }
     impl Phone {
         fn new() -> Phone {
-            Phone { log: vec![], staged: vec![], slot: vec![0; 4096 * 512], manifest: vec![], check: "ok version=3 system=2", apply: "ok version=3 system=2", trial: false }
+            Self::with_capacity(4096, true)
+        }
+        fn with_capacity(slot_sectors: u32, store_bytes: bool) -> Phone {
+            Phone {
+                log: vec![],
+                staged: vec![],
+                slot: if store_bytes { vec![0; slot_sectors as usize * 512] } else { vec![] },
+                slot_sectors,
+                written_sectors: 0,
+                manifest: vec![],
+                check: "ok version=3 system=2".into(),
+                apply: "ok version=3 system=2".into(),
+                trial: false,
+                fail_write_at: None,
+                wakelock_held: false,
+                cleanups: 0,
+            }
         }
         fn sys(&mut self, line: &str) -> String {
             self.log.push(line.to_string());
             let w: Vec<&str> = line.split_whitespace().collect();
+            if w[0] == "wakelock" {
+                self.wakelock_held = w.get(1) == Some(&"1");
+                return "ok".into();
+            }
             match w[1] {
-                "info" => format!("slot=4096 running=a trial={}", self.trial as u8),
-                "manifest" => { self.manifest = std::mem::take(&mut self.staged); "ok 1".into() }
-                "check" => self.check.into(),
+                "info" => format!("slot={} running=a trial={}", self.slot_sectors, self.trial as u8),
+                "manifest" => {
+                    self.manifest = std::mem::take(&mut self.staged);
+                    "ok 1".into()
+                }
+                "check" => self.check.clone(),
                 "write" => {
                     let at: usize = w[2].parse().unwrap();
+                    if self.fail_write_at == Some(at as u32) {
+                        return "error write failed".into();
+                    }
                     let data = std::mem::take(&mut self.staged);
-                    self.slot[at * 512..at * 512 + data.len()].copy_from_slice(&data);
+                    if !self.slot.is_empty() {
+                        self.slot[at * 512..at * 512 + data.len()].copy_from_slice(&data);
+                    }
+                    self.written_sectors += (data.len() / 512) as u32;
                     format!("ok {}", data.len() / 512)
                 }
                 "hash" => format!("ok {}", w[2].parse::<u32>().unwrap() + w[3].parse::<u32>().unwrap()),
-                "apply" => self.apply.into(),
+                "apply" => self.apply.clone(),
                 _ => "error".into(),
             }
         }
     }
+
     fn run(phone: &mut Phone, b: Vec<u8>) -> Result<u32, String> {
         let cell = std::cell::RefCell::new(phone);
         let mut phases = vec![];
-        let r = install(&mut Bytes(b, 0), &mut |l| cell.borrow_mut().sys(l), &mut |d| { cell.borrow_mut().staged = d.to_vec(); Ok(()) }, &mut |p| phases.push(p));
+        let r = install(
+            &mut Bytes::new(b),
+            &mut |l| cell.borrow_mut().sys(l),
+            &mut |d| {
+                cell.borrow_mut().staged = d.to_vec();
+                Ok(())
+            },
+            &mut |p| phases.push(p),
+        );
         assert!(phases.iter().all(|p| matches!(p, Phase::Downloading { .. } | Phase::Verifying { .. })));
         r
     }
@@ -453,11 +906,11 @@ mod tests {
     #[test]
     fn refusals_stop_before_the_image_is_sent() {
         let mut phone = Phone::new();
-        phone.check = "error refused=5 system=4";
+        phone.check = "error refused=5 system=4".into();
         assert_eq!(run(&mut phone, bundle(10)), Err(refusal(5).into()));
         assert!(!phone.log.iter().any(|l| l.contains("write")));
         let mut phone = Phone::new();
-        phone.apply = "error refused=7 system=2";
+        phone.apply = "error refused=7 system=2".into();
         assert_eq!(run(&mut phone, bundle(10)), Err(refusal(7).into()));
     }
 
@@ -481,9 +934,313 @@ mod tests {
         assert_eq!(phone.log, ["update info"]);
         // A runtime that does not say counts as a trial too.
         let mut phone = Phone::new();
-        let r = install(&mut Bytes(bundle(10), 0), &mut |l| { phone.log.push(l.into()); "slot=4096 running=a".into() },
-                        &mut |_| Ok(()), &mut |_| {});
+        let r = install(
+            &mut Bytes::new(bundle(10)),
+            &mut |l| {
+                phone.log.push(l.into());
+                "slot=4096 running=a".into()
+            },
+            &mut |_| Ok(()),
+            &mut |_| {},
+        );
         assert_eq!(r, Err(refusal(10).into()));
+    }
+
+    #[test]
+    fn short_tls_reads_are_reassembled_into_sector_aligned_writes() {
+        let mut phone = Phone::new();
+        let b = bundle(200);
+        let cell = std::cell::RefCell::new(&mut phone);
+        // 137-byte reads never align with 512-byte sectors or 64 KiB pieces.
+        let r = install(
+            &mut Bytes::chunked(b.clone(), 137),
+            &mut |l| cell.borrow_mut().sys(l),
+            &mut |d| {
+                cell.borrow_mut().staged = d.to_vec();
+                Ok(())
+            },
+            &mut |_| {},
+        );
+        assert_eq!(r, Ok(3));
+        assert_eq!(&phone.slot[..200 * 512], &b[512..]);
+    }
+
+    #[test]
+    fn feed_precheck_up_to_date_skips_bundle_download() {
+        let mut phone = Phone::new();
+        phone.check = "ok version=2 system=2".into();
+        let b = bundle_with_version(2, 16);
+        let feed = feed_json_for(&b, "fogona", 2, "https://updates.violet.test/fogona-v2.vota");
+        let cell = std::cell::RefCell::new(&mut phone);
+        let mut opened = 0u32;
+        let r = install_from_feed(
+            &feed,
+            &mut |_| -> Result<Bytes, String> {
+                opened += 1;
+                Ok(Bytes::new(b.clone()))
+            },
+            &mut |l| cell.borrow_mut().sys(l),
+            &mut |d| {
+                cell.borrow_mut().staged = d.to_vec();
+                Ok(())
+            },
+            &mut |_| {},
+        );
+        assert_eq!(r, Ok(Outcome::UpToDate(2)));
+        assert_eq!(opened, 0, "must not open bundle URL when already up to date");
+    }
+
+    #[test]
+    fn feed_precheck_available_downloads_verifies_manifest_match_and_stages() {
+        let mut phone = Phone::new();
+        let b = bundle_with_version(3, 150);
+        let feed = feed_json_for(&b, "fogona", 3, "https://updates.violet.test/fogona-v3.vota");
+        let cell = std::cell::RefCell::new(&mut phone);
+        let mut fetched_url = String::new();
+        let r = install_from_feed(
+            &feed,
+            &mut |u| {
+                fetched_url = u.to_string();
+                Ok(Bytes::chunked(b.clone(), 4099))
+            },
+            &mut |l| cell.borrow_mut().sys(l),
+            &mut |d| {
+                cell.borrow_mut().staged = d.to_vec();
+                Ok(())
+            },
+            &mut |_| {},
+        );
+        assert_eq!(r, Ok(Outcome::Staged(3)));
+        assert_eq!(fetched_url, "https://updates.violet.test/fogona-v3.vota");
+        assert_eq!(&phone.slot[..150 * 512], &b[512..]);
+    }
+
+    #[test]
+    fn feed_rejects_mismatched_bundle_manifest_wrong_board_malformed_and_http() {
+        // 1. Tampered/mismatched bundle manifest after feed pre-check
+        let mut phone = Phone::new();
+        let b = bundle_with_version(3, 16);
+        let feed = feed_json_for(&b, "fogona", 3, "https://updates.violet.test/fogona-v3.vota");
+        let mut swapped = b.clone();
+        swapped[64] ^= 0x01;
+        let cell = std::cell::RefCell::new(&mut phone);
+        let r = install_from_feed(
+            &feed,
+            &mut |_| Ok(Bytes::new(swapped.clone())),
+            &mut |l| cell.borrow_mut().sys(l),
+            &mut |d| {
+                cell.borrow_mut().staged = d.to_vec();
+                Ok(())
+            },
+            &mut |_| {},
+        );
+        assert_eq!(r, Err(refusal(7).into()));
+        assert!(!phone.log.iter().any(|l| l.contains("write")));
+
+        // 2. Wrong board refused by supervisor before opening bundle
+        let mut phone = Phone::new();
+        phone.check = "error refused=2 system=2".into();
+        let mut opened = false;
+        let cell = std::cell::RefCell::new(&mut phone);
+        let r = install_from_feed(
+            &feed,
+            &mut |_| -> Result<Bytes, String> {
+                opened = true;
+                Ok(Bytes::new(b.clone()))
+            },
+            &mut |l| cell.borrow_mut().sys(l),
+            &mut |d| {
+                cell.borrow_mut().staged = d.to_vec();
+                Ok(())
+            },
+            &mut |_| {},
+        );
+        assert_eq!(r, Err(refusal(2).into()));
+        assert!(!opened);
+
+        // 3. Malformed feed JSON and http:// bundle_url
+        assert!(parse_feed(b"not json").is_err());
+        assert!(parse_feed(br#"{"schema":2}"#).is_err());
+        let http_feed = feed_json_for(&b, "fogona", 3, "http://updates.violet.test/fogona-v3.vota");
+        assert!(parse_feed(&http_feed).is_err());
+    }
+
+    #[test]
+    fn wakelock_and_staging_cleanup_run_for_all_refusals_and_success() {
+        let b = bundle_with_version(3, 16);
+        let feed = feed_json_for(&b, "fogona", 3, "https://updates.violet.test/fogona-v3.vota");
+
+        // Every refusal code 1..=10 releases wakelock and cleans staging.
+        for code in 1..=10u32 {
+            let mut phone = Phone::new();
+            if code == 10 {
+                phone.trial = true;
+            } else if code == 7 || code == 9 {
+                phone.apply = format!("error refused={code} system=2");
+            } else {
+                phone.check = format!("error refused={code} system=2");
+            }
+            let cell = std::cell::RefCell::new(&mut phone);
+            let r = run_update(
+                "https://updates.violet.test/feed.json",
+                &mut |_| Ok(feed.clone()),
+                &mut |_| Ok(Bytes::new(b.clone())),
+                &mut |l| cell.borrow_mut().sys(l),
+                &mut |d| {
+                    cell.borrow_mut().staged = d.to_vec();
+                    Ok(())
+                },
+                &mut || {
+                    let mut p = cell.borrow_mut();
+                    p.staged.clear();
+                    p.cleanups += 1;
+                },
+                &mut |_| {},
+            );
+            assert_eq!(r, Err(refusal(code).into()), "code {code}");
+            assert!(!phone.wakelock_held, "wakelock leaked on refusal {code}");
+            assert_eq!(phone.log.first().map(String::as_str), Some("wakelock 1"));
+            assert_eq!(phone.log.last().map(String::as_str), Some("wakelock 0"));
+            assert!(phone.staged.is_empty());
+            assert_eq!(phone.cleanups, 2);
+        }
+
+        // Success also acquires and releases wakelock + cleans staging.
+        let mut phone = Phone::new();
+        let cell = std::cell::RefCell::new(&mut phone);
+        let r = run_update(
+            "https://updates.violet.test/feed.json",
+            &mut |_| Ok(feed.clone()),
+            &mut |_| Ok(Bytes::new(b.clone())),
+            &mut |l| cell.borrow_mut().sys(l),
+            &mut |d| {
+                cell.borrow_mut().staged = d.to_vec();
+                Ok(())
+            },
+            &mut || {
+                let mut p = cell.borrow_mut();
+                p.staged.clear();
+                p.cleanups += 1;
+            },
+            &mut |_| {},
+        );
+        assert_eq!(r, Ok(Outcome::Staged(3)));
+        assert!(!phone.wakelock_held);
+        assert_eq!(phone.log.first().map(String::as_str), Some("wakelock 1"));
+        assert_eq!(phone.log.last().map(String::as_str), Some("wakelock 0"));
+        assert_eq!(phone.cleanups, 2);
+    }
+
+    #[test]
+    fn fogona_76_mib_virtual_bundle_stages_within_96_mib_slot() {
+        let fogona_image_len: u32 = 79_200_256; // real Fogona daily boot.img size (~75.53 MiB)
+        let slot_96_mib_sectors: u32 = (96 * 1024 * 1024) / 512;
+        let expected_sectors = fogona_image_len.div_ceil(512);
+        let vb = VirtualBundle::new(3, fogona_image_len);
+        let feed = format!(
+            "{{\"schema\":1,\"board\":\"fogona\",\"version\":3,\"bundle_url\":\"https://127.0.0.1:8443/fogona.vota\",\"bundle_size\":{},\"manifest_hex\":\"{}\"}}",
+            vb.total_len,
+            hex(&vb.manifest[..128]),
+        )
+        .into_bytes();
+
+        let mut phone = Phone::with_capacity(slot_96_mib_sectors, false);
+        let cell = std::cell::RefCell::new(&mut phone);
+        let r = install_from_feed(
+            &feed,
+            &mut |_| Ok(VirtualBundle::new(3, fogona_image_len)),
+            &mut |l| cell.borrow_mut().sys(l),
+            &mut |d| {
+                cell.borrow_mut().staged = d.to_vec();
+                Ok(())
+            },
+            &mut |_| {},
+        );
+        assert_eq!(r, Ok(Outcome::Staged(3)));
+        assert_eq!(phone.written_sectors, expected_sectors);
+    }
+
+    #[test]
+    fn mid_download_and_mid_write_failures_recover_on_retry() {
+        let b = bundle_with_version(3, 300);
+        let mut phone = Phone::new();
+
+        // 1. Mid-download UnexpectedEof cuts off transfer cleanly.
+        {
+            let cell = std::cell::RefCell::new(&mut phone);
+            let r = run_update(
+                "https://updates.violet.test/latest.vota",
+                &mut |_| unreachable!(),
+                &mut |_| Ok(Bytes::failing(b.clone(), 512 + 64 * 1024 + 1000)),
+                &mut |l| cell.borrow_mut().sys(l),
+                &mut |d| {
+                    cell.borrow_mut().staged = d.to_vec();
+                    Ok(())
+                },
+                &mut || {
+                    cell.borrow_mut().staged.clear();
+                },
+                &mut |_| {},
+            );
+            assert_eq!(r, Err(INTERRUPTED_MSG.into()));
+            assert!(!cell.borrow().wakelock_held);
+            assert!(cell.borrow().staged.is_empty());
+        }
+
+        // 2. Mid-write Storage failure also fails cleanly without applying.
+        phone.fail_write_at = Some(128);
+        {
+            let cell = std::cell::RefCell::new(&mut phone);
+            let r = run_update(
+                "https://updates.violet.test/latest.vota",
+                &mut |_| unreachable!(),
+                &mut |_| Ok(Bytes::new(b.clone())),
+                &mut |l| cell.borrow_mut().sys(l),
+                &mut |d| {
+                    cell.borrow_mut().staged = d.to_vec();
+                    Ok(())
+                },
+                &mut || {
+                    cell.borrow_mut().staged.clear();
+                },
+                &mut |_| {},
+            );
+            assert_eq!(r, Err(refusal(8).into()));
+            assert!(!cell.borrow().wakelock_held);
+        }
+
+        // 3. Retry succeeds cleanly and writes exact image bytes.
+        phone.fail_write_at = None;
+        {
+            let cell = std::cell::RefCell::new(&mut phone);
+            let r = run_update(
+                "https://updates.violet.test/latest.vota",
+                &mut |_| unreachable!(),
+                &mut |_| Ok(Bytes::new(b.clone())),
+                &mut |l| cell.borrow_mut().sys(l),
+                &mut |d| {
+                    cell.borrow_mut().staged = d.to_vec();
+                    Ok(())
+                },
+                &mut || {
+                    cell.borrow_mut().staged.clear();
+                },
+                &mut |_| {},
+            );
+            assert_eq!(r, Ok(Outcome::Staged(3)));
+            assert!(!cell.borrow().wakelock_held);
+        }
+        assert_eq!(&phone.slot[..300 * 512], &b[512..]);
+    }
+
+    #[test]
+    fn clock_not_set_tls_error_shows_hint() {
+        let e = std::io::Error::other("invalid peer certificate: NotValidYet");
+        assert_eq!(format_download_error(&e, false), CLOCK_HINT_MSG);
+        assert!(format_download_error(&e, true).starts_with("Couldn't download:"));
+        assert!(is_feed_url("https://192.168.1.5:8443/feed.json"));
+        assert!(!is_feed_url("https://updates.violet.test/latest.vota"));
+        assert!(!is_feed_url("https://updates.violet.test/latest.vota?t=1"));
     }
 
     /// SETTINGS_PREVIEW=dir also writes the Updates page in three states.
@@ -495,8 +1252,11 @@ mod tests {
         let mut app = App::new();
         app.system = Some(2);
         app.slot = "Running from slot A".into();
-        for (name, phase) in [("updates", Phase::Idle), ("updates-progress", Phase::Downloading { done: 6 << 20, total: 20 << 20 }),
-                              ("updates-ready", Phase::Ready(3))] {
+        for (name, phase) in [
+            ("updates", Phase::Idle),
+            ("updates-progress", Phase::Downloading { done: 6 << 20, total: 20 << 20 }),
+            ("updates-ready", Phase::Ready(3)),
+        ] {
             *app.phase.lock().unwrap() = phase;
             app.draw(&mut c, &fonts);
             let bytes: Vec<u8> = c.px.iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();

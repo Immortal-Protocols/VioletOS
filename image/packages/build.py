@@ -217,8 +217,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
     manifest = json.loads((repo / "image/catalog/components.json").read_text())
     from sign import config as signing_config
 
-    # Preserve the signing domain of existing Fogona development images.
-    package_signer = signing_config(repo, "qemu" if target == "fogona" else target)
+    package_signer = signing_config(repo, target)
     from sign import version_overrides
     test_versions = version_overrides(package_signer)
     unknown = set(test_versions) - {item.get("name") for item in manifest}

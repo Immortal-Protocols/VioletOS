@@ -266,6 +266,10 @@ pub struct Runtime {
     pub focus: u32,
     pub held: bool,
     pub asleep: bool,
+    /// OPEN_APPS asked to keep hardware microphone capture running across
+    /// screen-off (`MIC_KEEP_ASLEEP` on `EXECUTE MICROPHONE MIC_LISTEN`).
+    /// Cleared on `MIC_OFF`, non-keep listen/record, or focus change.
+    pub mic_keep_asleep: bool,
     /// The Open Runtime's lock screen is up (it says so with each GET FOCUS),
     /// or the phone slept and the Open Runtime has not answered since.
     pub locked: bool,
@@ -294,6 +298,7 @@ impl Runtime {
             focus: LAUNCHER,
             held: false,
             asleep: false,
+            mic_keep_asleep: false,
             locked: false,
             slept: false,
             contact_fresh: false,
@@ -331,7 +336,9 @@ impl Runtime {
     /// locked at once, not when the Open Runtime next polls.
     fn sleep(&mut self, io: &mut impl Io) {
         self.asleep = true;
-        self.mic_off(io);
+        if !self.mic_keep_asleep {
+            self.mic_off(io);
+        }
         if self.inventory & (1 << OPEN_COMPONENT) != 0 {
             self.locked = true;
             self.slept = true;
@@ -370,7 +377,8 @@ impl Runtime {
         busy
     }
     /// The microphone belongs to the app on screen: it stops when focus moves or the phone sleeps.
-    fn mic_off(&self, io: &mut impl Io) {
+    fn mic_off(&mut self, io: &mut impl Io) {
+        self.mic_keep_asleep = false;
         if self.inventory & (1 << AUDIO_COMPONENT) != 0 {
             io.audio(Message::new(EXECUTE, MICROPHONE, MIC_OFF));
         }
@@ -569,9 +577,21 @@ impl Runtime {
             }
             (GET, POWER) => self.forward(who, POWER_LANE, m, io),
             (GET, VOLUME | PLAYBACK | MICROPHONE) => io.audio(m),
+            // OPEN_APPS may always turn the microphone off, even while asleep,
+            // so a background voice session ending with the screen off stops
+            // hardware capture immediately.
+            (EXECUTE, MICROPHONE) if who == OPEN_APPS && m.value == MIC_OFF => {
+                self.mic_keep_asleep = false;
+                io.audio(m)
+            }
             // Volume is shared. Only the app on screen may change it, make sound
             // or listen.
-            (EXECUTE, VOLUME | PLAYBACK | MICROPHONE) if who == self.focus && !self.asleep => {
+            (EXECUTE, MICROPHONE) if who == self.focus && !self.asleep => {
+                self.mic_keep_asleep =
+                    who == OPEN_APPS && m.value == MIC_LISTEN && (m.arg & MIC_KEEP_ASLEEP != 0);
+                io.audio(m)
+            }
+            (EXECUTE, VOLUME | PLAYBACK) if who == self.focus && !self.asleep => {
                 io.audio(m)
             }
             (GET, POWER_KEY) if who == OPEN_APPS => self.forward(who, POWER_LANE, m, io),

@@ -1,6 +1,6 @@
 # Moto G Play 2024
 
-VioletOS officially supports the unlocked Motorola XT2413-2 (`fogona`, RETUS). It boots AArch64 seL4 from slot B and keeps stock Android on slot A. The display uses the bootloader’s 720 × 1600 scanout, Touch drives the Chipone ICNL9916C over QUP SPI, and Power reads the PM6125 power button and RT9426A fuel gauge. The daily Audio service drives the two physical speakers and reads the volume rocker. Camera uses a RAM fixture.
+VioletOS officially supports the unlocked Motorola XT2413-2 (`fogona`, RETUS). Dedicated installs boot AArch64 seL4 directly from slot A (or run VioletOS across both slots A and B once slot B’s bootloader firmware is populated) with no stock Android; optional bring-up dual-boot keeps stock Android on slot A and boots VioletOS from slot B. The display uses the bootloader’s 720 × 1600 scanout, Touch drives the Chipone ICNL9916C over QUP SPI, and Power reads the PM6125 power button and RT9426A fuel gauge. The daily Audio service drives the two physical speakers and reads the volume rocker. Camera uses a RAM fixture.
 
 The image includes AArch64 CPython 3.12 at `/bin/python3`, its compact
 standard library, and the Violet Python UI module. Install the host build

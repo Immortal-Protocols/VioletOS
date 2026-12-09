@@ -194,3 +194,54 @@ fn open_apps_cellular_routes_via_radio_lane_ticket_and_poll() {
     assert_eq!(rt.clients[OPEN_APPS as usize].jobs[slot].ticket, 0);
     assert_eq!(rt.clients[OPEN_APPS as usize].jobs[slot].lane, 0);
 }
+
+#[test]
+fn open_apps_voice_mic_survives_sleep_and_stops_cleanly_while_asleep() {
+    let (mut rt, mut w) = start();
+    send(&mut rt, &mut w, LAUNCHER, EXECUTE, OPEN, OPEN_APPS);
+    assert_eq!(rt.focus, OPEN_APPS);
+
+    // Enable MIC_KEEP_ASLEEP from OPEN_APPS while awake and in front.
+    w.begin(OPEN_APPS, &rt);
+    rt.handle(
+        OPEN_APPS,
+        Message::new(EXECUTE, MICROPHONE, MIC_LISTEN).with_arg(MIC_KEEP_ASLEEP),
+        &mut w,
+    );
+    assert_eq!(w.replies, 1);
+    assert!(invariant(&rt, &w));
+    assert!(rt.mic_keep_asleep);
+    let mic_slot = job_slot(MICROPHONE);
+    let t0 = rt.clients[OPEN_APPS as usize].jobs[mic_slot].ticket;
+    send(&mut rt, &mut w, OPEN_APPS, POLL, 0, t0);
+
+    // Sleep preserves mic_keep_asleep.
+    send(&mut rt, &mut w, OPEN_APPS, EXECUTE, POWER, 1);
+    assert!(rt.asleep);
+    assert!(rt.mic_keep_asleep);
+
+    // While asleep, MIC_LISTEN is denied (job result DENIED), while MIC_OFF succeeds and clears mic_keep_asleep.
+    send(&mut rt, &mut w, OPEN_APPS, EXECUTE, MICROPHONE, MIC_LISTEN);
+    assert_eq!(rt.clients[OPEN_APPS as usize].jobs[mic_slot].result.m.op, DENIED);
+    let t_listen = rt.clients[OPEN_APPS as usize].jobs[mic_slot].ticket;
+    send(&mut rt, &mut w, OPEN_APPS, POLL, 0, t_listen);
+
+    send(&mut rt, &mut w, OPEN_APPS, EXECUTE, MICROPHONE, MIC_OFF);
+    assert!(!rt.mic_keep_asleep);
+    assert_eq!(rt.clients[OPEN_APPS as usize].jobs[mic_slot].result.m.op, OK);
+    let t_off = rt.clients[OPEN_APPS as usize].jobs[mic_slot].ticket;
+    send(&mut rt, &mut w, OPEN_APPS, POLL, 0, t_off);
+
+    // Built-in client cannot set MIC_KEEP_ASLEEP.
+    let (mut rt2, mut w2) = start();
+    send(&mut rt2, &mut w2, LAUNCHER, EXECUTE, OPEN, WATCH);
+    w2.begin(WATCH, &rt2);
+    rt2.handle(
+        WATCH,
+        Message::new(EXECUTE, MICROPHONE, MIC_LISTEN).with_arg(MIC_KEEP_ASLEEP),
+        &mut w2,
+    );
+    assert_eq!(w2.replies, 1);
+    assert!(invariant(&rt2, &w2));
+    assert!(!rt2.mic_keep_asleep);
+}
