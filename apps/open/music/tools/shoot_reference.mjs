@@ -22,7 +22,6 @@ const hold = `(() => { const b = [...document.querySelectorAll('.mxp [data-play]
 const down = (x, up = false) => `(() => { const el = [...document.querySelectorAll('[data-scale]')].pop(), r = el.getBoundingClientRect(), o = (x) => ({ bubbles: true, composed: true, pointerId: 31, isPrimary: true, button: 0, clientX: x, clientY: r.y + 11 }); el.dispatchEvent(new PointerEvent('pointerdown', o(r.left + ${x}))); ${up ? "window.dispatchEvent(new PointerEvent('pointerup', o(r.left + " + x + ')));' : ''} })()`;
 const scenes = [
   { name: 'owner-music-end', steps: [[`document.querySelector('.mx-scroll').scrollTop = 99999`, 800]], about: 'Music in Studio: the end of the genres, Make a mixtape' },
-  { name: 'owner-music-genre', steps: [[click('[data-mxgenre]', 8), 1200]], about: 'Music in Studio: a genre (Lo-Fi Hip-Hop)' },
   { name: 'owner-music-tape', steps: [[tapes, 600], [tape, 1200]], about: 'Music in Studio: a tape, Play, its tracks' },
   { name: 'owner-music-player', steps: [[tapes, 600], [tape, 1000], [last('[data-playall]'), 1600], [hold, 300], [`document.querySelector('.mx') && 0`, 1400]], about: 'Music in Studio: the player, paused' },
   { name: 'owner-music-scrub', steps: [[tapes, 600], [tape, 1000], [last('[data-playall]'), 1600], [hold, 300], [down(120), 900]], about: 'Music in Studio: the tape line held' },

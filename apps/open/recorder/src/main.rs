@@ -1511,7 +1511,7 @@ impl Recorder {
         }
         let (top, bottom) = self.window();
         // a page from the right is drawn back by the strip at its left edge (pane.js grip)
-        if matches!(self.page, Page::Deleted | Page::Detail) && x < gesture::EDGE_WIDTH && y >= parts::TOP {
+        if matches!(self.page, Page::Deleted | Page::Detail) && x < fp::back::edge() && y >= parts::TOP {
             return Drag::Edge(self.page == Page::Deleted && y >= top && y < bottom);
         }
         match self.page {
@@ -1749,11 +1749,13 @@ impl Recorder {
         if let Drag::Edge(_) = down.drag {
             let vx = down.trail.velocity().0;
             if down.moved {
-                // let go: the page goes if where its momentum points is past half the width
+                // let go: the page goes on iOS's rule
                 let at = self.carry.value;
-                if at + fp::spring::project(vx, gesture::DECELERATION_FAST) > W * fp::interactions::push::DISMISS {
+                // (9 Dec) iOS's rule (faceplate interactions.swipeBack, fp::back)
+                let (leaves, thrown) = fp::back::release(&down.trail, at / W, W);
+                if leaves {
                     fp::feel::haptic("tick");
-                    self.thrown = (vx.max(0.), at.max(0.));
+                    self.thrown = (thrown.max(0.), at.max(0.));
                     self.carry.set(0.);
                     self.act(Hit::Back);
                 } else {
@@ -2658,7 +2660,7 @@ mod tests {
         app.page = Page::Detail;
         app.draw(&mut cv, &k, &fonts);
         let (x, y) = (parts::BACK.0 + parts::BACK.2 - 4., parts::BACK.1 + parts::BACK.2 / 2.);
-        assert!(x >= gesture::EDGE_WIDTH, "on the key, off the edge");
+        assert!(x >= fp::back::edge(), "on the key, off the edge");
         app.touch_down(&k, x, y, (fp::px(x), fp::px(y)));
         assert_eq!(app.pressed, Some(Hit::Back));
         app.draw(&mut cv, &k, &fonts);

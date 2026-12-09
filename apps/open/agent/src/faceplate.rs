@@ -1,6 +1,10 @@
 use super::{dust, motion, Activity, Agent};
 #[path = "studio.rs"]
 mod studio;
+/// (9 Dec) the first run's card that pairs the phone with a Mac, over Home (os/pairsheet.js)
+#[path = "pairsheet.rs"]
+mod pairsheet;
+pub use pairsheet::Sheet;
 use std::cell::{Cell, RefCell};
 use std::time::Instant;
 use violet::{
@@ -954,6 +958,9 @@ fn conversation_parts(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) 
 /// What moves on the agent's screen in front: the conversation once paired, else the pairing
 /// screen (`Motion`).
 pub fn motion(a: &Agent) -> Motion {
+    if let Some(s) = a.sheet.as_ref() {
+        return pairsheet::motion(a, s);
+    }
     if a.paired() { conversation_motion(a) } else { pairing_motion(a) }
 }
 
@@ -962,6 +969,9 @@ pub fn motion(a: &Agent) -> Motion {
 pub fn parts(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> Option<Vec<violet::Rect>> {
     if motion(a) != Motion::Parts {
         return None;
+    }
+    if let Some(s) = a.sheet.as_ref() {
+        return pairsheet::parts(a, s, cv, now);
     }
     if a.paired() { conversation_parts(a, cv, f, now) } else { pairing_parts(a, cv, f, now) }
 }
@@ -1921,6 +1931,10 @@ pub fn frame(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
 }
 
 fn frame_at(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Instant) {
+    if let Some(s) = a.sheet.as_ref() {
+        edit_drawn_clear(a);
+        return pairsheet::draw(a, s, cv, f, now);
+    }
     let edit = &a.composer;
     let paired = a.paired();
     let mut pane = edit.pane.get();
@@ -1968,6 +1982,15 @@ fn frame_at(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Inst
         edit.pending_drawn.set(None);
         edit.first_drawn.set(None);
     }
+}
+
+/// The pairing page's and the conversation's parts were not drawn by the last whole frame (the
+/// card over Home was): a frame of parts must not draw them over it.
+fn edit_drawn_clear(a: &Agent) {
+    let edit = &a.composer;
+    edit.pair.drawn.set(None);
+    edit.pending_drawn.set(None);
+    edit.first_drawn.set(None);
 }
 
 /// Talking with the agent here, on its own screen (a voice session while the screen is open).
@@ -2027,6 +2050,9 @@ impl Agent {
     /// A finger came down (device pixels; `t_us` the runtime's stamp): a key under it takes its
     /// pressed tone; in the conversation's window the finger may become a scroll.
     pub fn touch_down(&mut self, x: i32, y: i32, t_us: u64, f: &Typography) {
+        if self.sheet.is_some() {
+            return self.sheet_down(f, x, y);
+        }
         let (lx, ly) = (x as f32 / fp::SCALE, y as f32 / fp::SCALE);
         let now = std::time::Instant::now();
         let talk = has_talk(self);
@@ -2130,6 +2156,12 @@ impl Agent {
 
     /// The finger lifted. True when the touch was the conversation's (it presses nothing).
     pub fn touch_up(&mut self, t_us: u64) -> bool {
+        if let Some(s) = self.sheet.as_mut() {
+            if s.press_take() {
+                self.dirty = true;
+            }
+            return false;
+        }
         let edit = &mut self.composer;
         if edit.press.take().is_some() | edit.keys.pressed.take().is_some() {
             self.dirty = true;

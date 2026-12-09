@@ -1,3 +1,4 @@
 # What Home may use (runtime/open/policy.rs; packed into /apps/.manifests by tools/build_initfs.py).
 caps: net system
-tmp: .faceplate-ask .faceplate-open .faceplate-suggestion .home-tiles
+# /tmp/.home-under: the picture Home leaves for the agent's pairing card over it (violet::faceplate::under).
+tmp: .faceplate-ask .faceplate-open .faceplate-suggestion .home-tiles .home-under
