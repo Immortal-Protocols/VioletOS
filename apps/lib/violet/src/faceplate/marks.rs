@@ -346,6 +346,7 @@ pub mod pixels {
             64 => std::fs::read("/etc/marks/pixels-64.bin"),
             96 => std::fs::read("/etc/marks/pixels-96.bin"),
             112 => std::fs::read("/etc/marks/pixels-112.bin"),
+            224 => std::fs::read("/etc/marks/pixels-224.bin"),
             _ => return Vec::new(),
         };
         #[cfg(not(feature = "image-fonts"))]
@@ -353,6 +354,7 @@ pub mod pixels {
             64 => include_bytes!("../../marks/pixels-64.bin").to_vec(),
             96 => include_bytes!("../../marks/pixels-96.bin").to_vec(),
             112 => include_bytes!("../../marks/pixels-112.bin").to_vec(),
+            224 => include_bytes!("../../marks/pixels-224.bin").to_vec(),
             _ => return Vec::new(),
         });
         file.unwrap_or_default()
