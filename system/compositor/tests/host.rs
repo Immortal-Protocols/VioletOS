@@ -1819,11 +1819,39 @@ fn every_question_is_a_sentence_as_the_design_asks_it() {
     }
 }
 
+/// (9 Dec) In Studio a pairing prompt is the Allow card (Faceplate owner-pair): Pair is tapped
+/// where Allow is (40, 1300, 640 x 126) and Cancel where Don't allow is (1434); the keys of the
+/// old pairing card (24, 1312 and 1448, 672 wide) are no keys at their edges any more.
+#[test]
+fn in_studio_a_pairing_is_answered_on_the_allow_card_s_keys() {
+    use trusted::*;
+    assert_eq!(studio_rect(ALLOW), [40, 1300, 640, 126]);
+    assert_eq!(studio_rect(DENY), [40, 1434, 640, 126]);
+    let answer = |x: i32, y: i32| {
+        let mut ui = Ui::new();
+        ui.studio = true;
+        assert!(ui.ask(Ask::pair(7, b"Braun LE 1", b"482913", PAIR_NUMERIC)));
+        ui.arm(0, false);
+        let t = QUIET_NS + 1;
+        ui.touch(x, y, true, t);
+        ui.touch(x, y, false, t + 50_000_000);
+        ui.answer
+    };
+    assert_eq!(answer(360, 1363), Some((7, true)), "Pair");
+    assert_eq!(answer(60, 1310), Some((7, true)), "Pair, near its corner");
+    assert_eq!(answer(360, 1497), Some((7, false)), "Cancel");
+    assert_eq!(answer(670, 1550), Some((7, false)), "Cancel, near its corner");
+    // beside the keys, in the card's margin (the old pairing keys reached there)
+    assert_eq!(answer(30, 1363), None);
+    assert_eq!(answer(690, 1497), None);
+    assert_eq!(answer(360, 1430), None, "between the keys");
+}
+
 #[test]
 fn in_studio_the_screenshots_keys_are_where_its_card_draws_them() {
     use trusted::*;
     for b in [ALLOW, DENY] {
-        let [x, y, w, h] = studio_rect(b, false);
+        let [x, y, w, h] = studio_rect(b);
         assert_eq!(snapshot_hit((x + w / 2) as i32, (y + h / 2) as i32, true), Some(b));
         let [x, y, w, h] = snapshot_rect(b);
         assert_eq!(snapshot_hit((x + w / 2) as i32, (y + h / 2) as i32, false), Some(b));

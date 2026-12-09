@@ -242,10 +242,10 @@ pub fn prompt_hit(x: i32, y: i32) -> Option<u8> {
     [DENY, ALLOW].into_iter().find(|&b| inside(prompt_rect(b), x, y))
 }
 /// Studio's keys (Faceplate os/system.js `allow` and `pairPrompt`): one under the other at the
-/// foot, 4 apart, the one that allows first; a pairing's 336 x 64 under its card, the others
-/// 320 x 63 in it (device px: scale 2).
-pub fn studio_rect(button: u8, pair: bool) -> [u32; 4] {
-    let (x, y, h) = if pair { (24, 1312, 128) } else { (40, 1300, 126) };
+/// foot of the card, 4 apart, the one that allows first, 320 x 63 (device px: scale 2). (9 Dec) A
+/// pairing's are the Allow card's own (owner-pair): Pair where Allow is, Cancel where Don't allow.
+pub fn studio_rect(button: u8) -> [u32; 4] {
+    let (x, y, h) = (40, 1300, 126);
     [x, if button == ALLOW { y } else { y + h + 8 }, WIDTH - 2 * x, h]
 }
 
@@ -257,7 +257,7 @@ pub fn snapshot_rect(button: u8) -> [u32; 4] {
 
 /// `studio`: the confirmation is Studio's card, its keys where an Allow prompt's are.
 pub fn snapshot_hit(x: i32, y: i32, studio: bool) -> Option<u8> {
-    [DENY, ALLOW].into_iter().find(|&b| inside(if studio { studio_rect(b, false) } else { snapshot_rect(b) }, x, y))
+    [DENY, ALLOW].into_iter().find(|&b| inside(if studio { studio_rect(b) } else { snapshot_rect(b) }, x, y))
 }
 
 // ---- the passcode ----
@@ -884,7 +884,7 @@ impl Ui {
             Mode::Lock | Mode::Entry if self.pass.keyboard => kb_hit(x, y, mode == Mode::Entry),
             Mode::Lock | Mode::Entry => pad_hit(x, y, mode == Mode::Entry),
             Mode::Prompt => match self.prompt {
-                Some(p) if self.studio => [DENY, ALLOW].into_iter().find(|&b| inside(studio_rect(b, p.cap == CAP_PAIR), x, y)),
+                Some(_) if self.studio => [DENY, ALLOW].into_iter().find(|&b| inside(studio_rect(b), x, y)),
                 _ => prompt_hit(x, y),
             },
             Mode::App => return 0,
