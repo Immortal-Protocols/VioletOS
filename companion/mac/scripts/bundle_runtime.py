@@ -16,6 +16,8 @@ import shutil
 import sys
 from pathlib import Path
 
+from mac_build_utils import clear_xattrs, clone_file, clone_tree_filtered
+
 SKIP_DIRS = frozenset({
     "__pycache__",
     ".git",
@@ -43,27 +45,12 @@ def _should_skip_file(name: str) -> bool:
 
 
 def _copy_file(src: Path, dst: Path) -> None:
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(src, dst)
-    mode = src.stat().st_mode
-    is_exec = bool(mode & 0o111)
-    dst.chmod(0o755 if is_exec else 0o644)
+    mode = 0o755 if (src.stat().st_mode & 0o111) else 0o644
+    clone_file(src, dst, mode=mode)
 
 
 def _copy_tree(src: Path, dst: Path) -> None:
-    for root, dirs, files in os.walk(src):
-        dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
-        rel_root = Path(root).relative_to(src)
-        target_dir = dst / rel_root
-        target_dir.mkdir(parents=True, exist_ok=True)
-        target_dir.chmod(0o755)
-        for name in sorted(files):
-            if _should_skip_file(name):
-                continue
-            file_src = Path(root) / name
-            if file_src.is_symlink() or not file_src.is_file():
-                continue
-            _copy_file(file_src, target_dir / name)
+    clone_tree_filtered(src, dst, skip_dirs=SKIP_DIRS, skip_file_pred=_should_skip_file)
 
 
 def bundle_runtime(repo_root: Path, resources_dir: Path) -> None:
@@ -126,6 +113,7 @@ def bundle_runtime(repo_root: Path, resources_dir: Path) -> None:
     notices = repo_root / "companion/mac/THIRD_PARTY_NOTICES.txt"
     if notices.is_file():
         _copy_file(notices, resources_dir / "THIRD_PARTY_NOTICES.txt")
+    clear_xattrs(runtime_dir)
 
 
 def main(argv: list[str]) -> int:

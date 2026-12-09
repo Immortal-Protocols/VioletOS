@@ -27,11 +27,13 @@ targets:
       - name: Stage pinned Sparkle 2 framework
         basedOnDependencyAnalysis: false
         script: |
+          if [ "${VIOLET_SKIP_XCODE_BUNDLE_SCRIPTS:-0}" = "1" ]; then exit 0; fi
           /usr/bin/python3 "$SRCROOT/scripts/sparkle_framework.py" stage "$SRCROOT/../../build/sparkle" --fetch
     postBuildScripts:
       - name: Bundle pinned GitHub and Codex CLIs
         basedOnDependencyAnalysis: false
         script: |
+          if [ "${VIOLET_SKIP_XCODE_BUNDLE_SCRIPTS:-0}" = "1" ]; then exit 0; fi
           helpers="$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers"
           bundler="$SRCROOT/scripts/companion_accounts.py"
           if [ "$VIOLET_AGENT_PROFILE" = Dev ] &&
@@ -50,6 +52,7 @@ targets:
       - name: Bundle Violet Shield Core ML models
         basedOnDependencyAnalysis: false
         script: |
+          if [ "${VIOLET_SKIP_XCODE_BUNDLE_SCRIPTS:-0}" = "1" ]; then exit 0; fi
           /usr/bin/python3 "$SRCROOT/scripts/shield_models.py" bundle \
             "$SRCROOT/../../build/shield" \
             "$TARGET_BUILD_DIR/$UNLOCALIZED_RESOURCES_FOLDER_PATH" \
@@ -57,6 +60,7 @@ targets:
       - name: Bundle clean-Mac runtime and third-party notices
         basedOnDependencyAnalysis: false
         script: |
+          if [ "${VIOLET_SKIP_XCODE_BUNDLE_SCRIPTS:-0}" = "1" ]; then exit 0; fi
           if [ "$VIOLET_AGENT_PROFILE" = Dev ]; then exit 0; fi
           /usr/bin/python3 "$SRCROOT/scripts/bundle_runtime.py" \
             "$SRCROOT/../.." \

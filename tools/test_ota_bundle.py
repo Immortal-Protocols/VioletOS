@@ -24,17 +24,36 @@ import phone_image  # noqa: E402
 import sign  # noqa: E402
 
 
-def new_key(path):
-    subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", path], check=True)
+def new_key(path, seed=None):
+    if seed is None:
+        subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", path], check=True)
+        return path
+    trainer = str(ROOT / "tools/shield-trainer")
+    if trainer not in sys.path:
+        sys.path.insert(0, trainer)
+    import pairing  # noqa: E402
+
+    d = (int.from_bytes(hashlib.sha256(seed).digest(), "big") % (pairing.N - 1)) + 1
+    x, y = pairing._mul(d, pairing.G)
+    der = (
+        bytes.fromhex("30770201010420")
+        + d.to_bytes(32, "big")
+        + bytes.fromhex("a00a06082a8648ce3d030107a14403420004")
+        + x.to_bytes(32, "big")
+        + y.to_bytes(32, "big")
+    )
+    pem = subprocess.run(["openssl", "ec", "-inform", "DER", "-outform", "PEM"],
+                         input=der, capture_output=True, check=True).stdout
+    Path(path).write_bytes(pem)
     return path
 
 
 class Keys:
-    def __init__(self, directory, target="qemu"):
+    def __init__(self, directory, target="qemu", deterministic=False):
         d = Path(directory)
-        self.developer = new_key(d / "developer.pem")
-        self.release = new_key(d / "release.pem")
-        self.stranger = new_key(d / "stranger.pem")
+        self.developer = new_key(d / "developer.pem", b"violet-fixture-developer" if deterministic else None)
+        self.release = new_key(d / "release.pem", b"violet-fixture-release" if deterministic else None)
+        self.stranger = new_key(d / "stranger.pem", b"violet-fixture-stranger" if deterministic else None)
         self.points = {1: sign.public_point(self.release), 2: sign.public_point(self.developer)}
         self.dev = sign.Signer(target, 2, self.points, private=self.developer)
         self.root = sign.Signer(target, 1, self.points, private=self.release, release=True)
@@ -60,7 +79,7 @@ IMAGE = bytes(range(256)) * 20 + b"tail"  # 5124 bytes: 11 sectors, the last one
 def fixtures(directory):
     out = Path(directory)
     out.mkdir(parents=True, exist_ok=True)
-    keys = Keys(out)
+    keys = Keys(out, deterministic=True)
     digest = hashlib.sha256(ota_bundle.pad(IMAGE)).digest()
     base = {"version": 3, "layout": 1, "length": len(IMAGE)}
     files = {

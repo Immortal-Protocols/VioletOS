@@ -18,6 +18,7 @@ Checks:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import getpass
 import json
 import plistlib
@@ -27,6 +28,8 @@ import sys
 import tarfile
 import zipfile
 from pathlib import Path
+
+from mac_build_utils import inspect_macho, scan_user_paths, sha256_file
 
 MACHO_MAGICS = {
     bytes.fromhex(v)
@@ -70,7 +73,7 @@ FORBIDDEN_FILENAMES = {
 
 FORBIDDEN_SUFFIXES = (".pem", ".p8", ".p12", ".key", ".pyc", ".pyo")
 FORBIDDEN_TEST_RE = re.compile(r"(^|/)(tests?|test_[^/]+|[^/]+_test\.py)$", re.I)
-USER_PATH_RE = re.compile(rb"/Users/([A-Za-z0-9._-]+)")
+USER_PATH_RE = re.compile(rb"(?<![A-Za-z]:)/Users/([A-Za-z0-9._-]+)")
 FORBIDDEN_XATTRS = (
     "com.apple.quarantine",
     "com.apple.FinderInfo",
@@ -127,23 +130,23 @@ def parse_codesign_dvv(output: str) -> dict:
     return info
 
 
-def read_entitlements(path: Path) -> dict:
-    r = subprocess.run(
-        ["codesign", "-d", "--entitlements", "-", "--xml", str(path)],
-        capture_output=True,
-    )
-    if r.returncode != 0:
-        return {}
-    raw = r.stdout
-    start = raw.find(b"<?xml")
-    if start == -1:
-        start = raw.find(b"<plist")
-    if start == -1:
-        return {}
-    try:
-        return plistlib.loads(raw[start:])
-    except Exception:
-        return {}
+def inspect_codesign_and_entitlements(path: Path) -> tuple[bool, str, dict, dict]:
+    """Run codesign --verify and combined codesign -dvv --entitlements - --xml in two fast calls."""
+    v = subprocess.run(["codesign", "--verify", "--strict", str(path)], capture_output=True, text=True)
+    de = subprocess.run(["codesign", "-dvv", "--entitlements", "-", "--xml", str(path)], capture_output=True)
+    cs = parse_codesign_dvv(de.stderr.decode("utf-8", "replace"))
+    ents: dict = {}
+    if de.returncode == 0:
+        raw = de.stdout
+        start = raw.find(b"<?xml")
+        if start == -1:
+            start = raw.find(b"<plist")
+        if start != -1:
+            try:
+                ents = plistlib.loads(raw[start:])
+            except Exception:
+                ents = {}
+    return v.returncode == 0, v.stderr.strip(), cs, ents
 
 
 def inspect_archive_for_macho(path: Path) -> list[str]:
@@ -229,6 +232,7 @@ def scan_bundle(
     forbidden_terms_bytes = [t.encode("utf-8").lower() for t in extra_forbidden_terms if t]
 
     macho_records = []
+    macho_candidates: list[tuple[Path, str, str, dict]] = []
     nested_bundles = []
     file_count = 0
     user_path_hits = {}
@@ -267,17 +271,16 @@ def scan_bundle(
                     f"Archive inside bundle contains Mach-O binaries ({archive_machos[:3]}): {rel}"
                 )
 
-        # Read file bytes for path/term checks & Mach-O header detection
-        data = p.read_bytes()
-        header = data[:4]
-        macho = is_macho_header(header)
+        # In-process Mach-O header/load-command parsing (no lipo/otool subprocesses)
+        minfo = inspect_macho(p)
+        macho = minfo is not None
 
-        # Scan for /Users/<name> leaks
+        # Chunked scan for /Users/<name> leaks and forbidden terms (avoids loading 274M+ blobs into RAM)
         is_third_party_cli = macho and (
             base.startswith("codex") or base.startswith("gh-") or base == "gh"
         )
         is_guest_image = rel.startswith("Contents/Resources/Emulator/image/")
-        found_users = sorted({m.decode("ascii", "replace") for m in USER_PATH_RE.findall(data)})
+        found_users = scan_user_paths(p, USER_PATH_RE)
         for uname in found_users:
             if is_third_party_cli and uname == "runner":
                 continue
@@ -287,26 +290,22 @@ def scan_bundle(
             user_path_hits.setdefault(f"/Users/{uname}", []).append(rel)
             if is_guest_image and allow_guest_image_paths:
                 warnings.append(f"Guest image build path '/Users/{uname}' in {rel} (allowed for local preview)")
-            elif uname == current_user or not is_third_party_cli:
+            else:
                 problems.append(f"Developer path '/Users/{uname}' found in {rel}")
 
         if forbidden_terms_bytes:
-            low = data.lower()
+            low = p.read_bytes().lower()
             for term in forbidden_terms_bytes:
                 if term in low:
                     problems.append(f"Forbidden term {term.decode('utf-8', 'replace')!r} in {rel}")
 
-        if macho:
-            archs = run_cmd(["lipo", "-archs", str(p)]).stdout.split()
-            otool_l = run_cmd(["otool", "-L", str(p)]).stdout.splitlines()[1:]
-            libs = [line.strip().split(" (")[0] for line in otool_l if line.strip()]
+        if macho and minfo is not None:
+            archs = minfo["archs"]
+            libs = minfo.get("all_libs", minfo["libs"])
             bad_libs = [lib for lib in libs if not lib.startswith(ALLOWED_DYLIB_PREFIXES)]
             if bad_libs:
                 problems.append(f"Non-system dynamic library deps in {rel}: {bad_libs}")
-
-            otool_load = run_cmd(["otool", "-l", str(p)]).stdout
-            minos_match = re.search(r"minos ([0-9.]+)", otool_load)
-            minos = minos_match.group(1) if minos_match else None
+            minos = minfo["minos"]
 
             if expected_arch not in archs:
                 problems.append(f"Mach-O missing {expected_arch} slice ({archs}): {rel}")
@@ -332,87 +331,144 @@ def scan_bundle(
                 "dylib_count": len(libs),
                 "bad_dylibs": bad_libs,
             }
-
-            if verify_signed:
-                v = run_cmd(["codesign", "--verify", "--strict", str(p)])
-                dv = run_cmd(["codesign", "-dvv", str(p)])
-                cs = parse_codesign_dvv(dv.stdout + "\n" + dv.stderr)
-                ents = read_entitlements(p)
-                rec["codesign"] = cs
-                rec["entitlements"] = sorted(ents.keys())
-                rec["verify_ok"] = v.returncode == 0
-                if v.returncode != 0:
-                    problems.append(f"codesign --verify failed on {rel}: {v.stderr.strip()}")
-                if cs["adhoc"]:
-                    problems.append(f"Ad-hoc signature on {rel}")
-                if cs["team_id"] != team_id:
-                    problems.append(
-                        f"Wrong TeamIdentifier on {rel}: {cs['team_id']!r} != {team_id!r}"
-                    )
-                if not any(a.startswith("Developer ID Application:") for a in cs["authorities"]):
-                    problems.append(f"Missing Developer ID Authority on {rel}: {cs['authorities']}")
-                if not cs["runtime"]:
-                    problems.append(f"Missing Hardened Runtime flag on {rel}")
-                if not cs["timestamp"]:
-                    problems.append(f"Missing secure Timestamp on {rel}")
-                if ents.get("com.apple.security.get-task-allow"):
-                    problems.append(f"get-task-allow present on {rel}")
-                if base.startswith("codex"):
-                    for req_ent in (
-                        "com.apple.security.cs.allow-jit",
-                        "com.apple.security.cs.allow-unsigned-executable-memory",
-                    ):
-                        if not ents.get(req_ent):
-                            problems.append(f"Missing required entitlement {req_ent} on {rel}")
-                if base == "qemu-system-aarch64":
-                    for req_ent in (
-                        "com.apple.security.cs.allow-jit",
-                        "com.apple.security.cs.allow-unsigned-executable-memory",
-                        "com.apple.security.hypervisor",
-                    ):
-                        if not ents.get(req_ent):
-                            problems.append(f"Missing required entitlement {req_ent} on {rel}")
-
             macho_records.append(rec)
+            macho_candidates.append((p, rel, base, rec))
 
-    # 3. Verify nested bundles & top-level app when --verify-signed
+    # 3. Verify Mach-O signatures, nested bundles, and top-level app in parallel when --verify-signed
     nested_bundle_records = []
     app_entitlements = {}
     if verify_signed:
-        for b in nested_bundles:
-            rel = b.relative_to(app).as_posix()
-            v = run_cmd(["codesign", "--verify", "--strict", str(b)])
-            dv = run_cmd(["codesign", "-dvv", str(b)])
-            cs = parse_codesign_dvv(dv.stdout + "\n" + dv.stderr)
-            nested_bundle_records.append({"path": rel, "verify_ok": v.returncode == 0, "codesign": cs})
-            if v.returncode != 0:
-                problems.append(f"codesign --verify failed on nested bundle {rel}: {v.stderr.strip()}")
+        def _inspect_cs(item: tuple[Path, str, str, dict]) -> tuple[str, str, dict, list[str]]:
+            p, rel, base, rec = item
+            ok, err, cs, ents = inspect_codesign_and_entitlements(p)
+            local_probs: list[str] = []
+            rec["codesign"] = cs
+            rec["entitlements"] = sorted(ents.keys())
+            rec["verify_ok"] = ok
+            if not ok:
+                local_probs.append(f"codesign --verify failed on {rel}: {err}")
             if cs["adhoc"]:
-                problems.append(f"Ad-hoc signature on nested bundle {rel}")
+                local_probs.append(f"Ad-hoc signature on {rel}")
             if cs["team_id"] != team_id:
-                problems.append(
+                local_probs.append(
+                    f"Wrong TeamIdentifier on {rel}: {cs['team_id']!r} != {team_id!r}"
+                )
+            if not any(a.startswith("Developer ID Application:") for a in cs["authorities"]):
+                local_probs.append(f"Missing Developer ID Authority on {rel}: {cs['authorities']}")
+            if not cs["runtime"]:
+                local_probs.append(f"Missing Hardened Runtime flag on {rel}")
+            if not cs["timestamp"]:
+                local_probs.append(f"Missing secure Timestamp on {rel}")
+            if ents.get("com.apple.security.get-task-allow"):
+                local_probs.append(f"get-task-allow present on {rel}")
+            if base.startswith("codex"):
+                for req_ent in (
+                    "com.apple.security.cs.allow-jit",
+                    "com.apple.security.cs.allow-unsigned-executable-memory",
+                ):
+                    if not ents.get(req_ent):
+                        local_probs.append(f"Missing required entitlement {req_ent} on {rel}")
+            if base == "qemu-system-aarch64":
+                for req_ent in (
+                    "com.apple.security.cs.allow-jit",
+                    "com.apple.security.cs.allow-unsigned-executable-memory",
+                    "com.apple.security.hypervisor",
+                ):
+                    if not ents.get(req_ent):
+                        local_probs.append(f"Missing required entitlement {req_ent} on {rel}")
+            return rel, err, cs, local_probs
+
+        def _inspect_bundle(b: Path) -> tuple[dict, list[str]]:
+            rel = b.relative_to(app).as_posix()
+            ok, err, cs, _ = inspect_codesign_and_entitlements(b)
+            local_probs: list[str] = []
+            if not ok:
+                local_probs.append(f"codesign --verify failed on nested bundle {rel}: {err}")
+            if cs["adhoc"]:
+                local_probs.append(f"Ad-hoc signature on nested bundle {rel}")
+            if cs["team_id"] != team_id:
+                local_probs.append(
                     f"Wrong TeamIdentifier on nested bundle {rel}: {cs['team_id']!r} != {team_id!r}"
                 )
+            if not any(a.startswith("Developer ID Application:") for a in cs["authorities"]):
+                local_probs.append(f"Missing Developer ID Authority on nested bundle {rel}: {cs['authorities']}")
             if not cs["timestamp"]:
-                problems.append(f"Missing secure Timestamp on nested bundle {rel}")
+                local_probs.append(f"Missing secure Timestamp on nested bundle {rel}")
+            return {"path": rel, "verify_ok": ok, "codesign": cs}, local_probs
 
-        deep_v = run_cmd(["codesign", "--verify", "--deep", "--strict", "--verbose=4", str(app)])
+        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+            macho_futs = list(pool.map(_inspect_cs, macho_candidates))
+            bundle_futs = list(pool.map(_inspect_bundle, nested_bundles))
+            deep_fut = pool.submit(run_cmd, ["codesign", "--verify", "--deep", "--strict", "--verbose=4", str(app)])
+            app_cs_fut = pool.submit(inspect_codesign_and_entitlements, app)
+            xattr_fut = pool.submit(run_cmd, ["xattr", "-lr", str(app)])
+
+        for _rel, _err, _cs, mprobs in macho_futs:
+            problems.extend(mprobs)
+        for rec_b, bprobs in bundle_futs:
+            nested_bundle_records.append(rec_b)
+            problems.extend(bprobs)
+
+        deep_v = deep_fut.result()
         if deep_v.returncode != 0:
             problems.append(f"Top-level codesign --verify --deep --strict failed: {deep_v.stderr.strip()}")
 
-        app_entitlements = read_entitlements(app)
+        _ok, _err, _app_cs, app_entitlements = app_cs_fut.result()
         if app_entitlements.get("com.apple.security.get-task-allow"):
             problems.append("Top-level app contains com.apple.security.get-task-allow!")
         for req_ent in ("com.apple.security.device.audio-input", "com.apple.security.device.camera"):
             if not app_entitlements.get(req_ent):
                 problems.append(f"Top-level app missing expected entitlement: {req_ent}")
 
-        # Check xattrs
-        xa = run_cmd(["xattr", "-lr", str(app)])
+        xa = xattr_fut.result()
         for line in xa.stdout.splitlines():
             for bad_x in FORBIDDEN_XATTRS:
                 if bad_x in line:
                     problems.append(f"Forbidden xattr present: {line}")
+
+    # 4. Verify bundled Emulator manifest.json SHA-256 digests and license files if present
+    emu_res = app / "Contents" / "Resources" / "Emulator"
+    emu_manifest = emu_res / "manifest.json"
+    if emu_manifest.is_file():
+        try:
+            manifest = json.loads(emu_manifest.read_text(encoding="utf-8"))
+        except Exception as exc:
+            problems.append(f"Invalid Emulator/manifest.json: {exc}")
+            manifest = None
+        if isinstance(manifest, dict):
+            qemu_bin = (emu_res / str(manifest.get("qemuBinary", ""))).resolve()
+            plan_path = emu_res / str(manifest.get("imagePlan", ""))
+            initfs_path = emu_res / str(manifest.get("initfs", ""))
+            image_path = None
+            if plan_path.is_file():
+                try:
+                    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+                    image_path = emu_res / str(manifest.get("imageDir", "image")) / str(plan.get("image", ""))
+                except Exception as exc:
+                    problems.append(f"Invalid Emulator imagePlan: {exc}")
+            digest_targets = {
+                "qemuBinary": qemu_bin,
+                "imagePlan": plan_path,
+                "image": image_path,
+                "initfs": initfs_path,
+            }
+            sha_map = manifest.get("sha256") or {}
+            items = [(k, p) for k, p in digest_targets.items() if p is not None and p.is_file()]
+            for k, p in digest_targets.items():
+                if p is None or not p.is_file():
+                    problems.append(f"Missing Emulator artifact for {k}: {p}")
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                digests = dict(zip([k for k, _ in items], pool.map(sha256_file, [p for _, p in items])))
+            for k, actual in digests.items():
+                exp = sha_map.get(k)
+                if not exp:
+                    problems.append(f"Missing Emulator manifest sha256.{k}")
+                elif actual != exp:
+                    problems.append(f"Emulator manifest SHA-256 mismatch for {k}: {actual} != {exp}")
+            lic_dir = emu_res / str(manifest.get("licensesDir", "LICENSES"))
+            for req_lic in ("THIRD_PARTY_EMULATOR_NOTICES.txt", "qemu/COPYING", "qemu/LICENSE"):
+                if not (lic_dir / req_lic).is_file():
+                    problems.append(f"Missing Emulator license file: {req_lic}")
 
     return {
         "passed": len(problems) == 0,

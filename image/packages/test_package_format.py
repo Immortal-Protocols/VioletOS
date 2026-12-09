@@ -22,14 +22,11 @@ REPO = HERE.parents[1]
 os.environ["VIOLET_ARCH"] = "aarch32"
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(REPO / "system/package-manager"))
+sys.path.insert(0, str(REPO / "tools"))
 import package_format
 from package_format import HEADER, TRAILER, floors, inspect, pack, unpack, version
 import sign
-
-
-def new_key(path):
-    subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", path], check=True)
-    return path
+from test_ota_bundle import new_key
 
 
 def public_pem(private, path):
@@ -57,11 +54,11 @@ def raw_record(signer, body, key_id, version_word, target):
 
 
 class Keys:
-    def __init__(self, directory):
+    def __init__(self, directory, deterministic=False):
         d = Path(directory)
-        self.developer = new_key(d / "developer.pem")
-        self.release = new_key(d / "release.pem")
-        self.stranger = new_key(d / "stranger.pem")
+        self.developer = new_key(d / "developer.pem", b"violet-fixture-developer" if deterministic else None)
+        self.release = new_key(d / "release.pem", b"violet-fixture-release" if deterministic else None)
+        self.stranger = new_key(d / "stranger.pem", b"violet-fixture-stranger" if deterministic else None)
         self.release_public = public_pem(self.release, d / "release-root.pub.pem")
         self.points = {1: sign.public_point(self.release_public), 2: sign.public_point(self.developer)}
         self.dev = sign.Signer("qemu", 2, self.points, private=self.developer)
@@ -72,7 +69,7 @@ class Keys:
 def fixtures(directory):
     out = Path(directory)
     out.mkdir(parents=True, exist_ok=True)
-    keys = Keys(out)
+    keys = Keys(out, deterministic=True)
     body = unsigned(7, size=12288)
     files = {
         "good.vpk": keys.dev.sign(body, 3),

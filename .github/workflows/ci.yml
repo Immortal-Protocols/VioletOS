@@ -31,19 +31,27 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y device-tree-compiler libxml2-utils ninja-build python3-venv
-          rustup toolchain install 1.91.1 --profile minimal --target armv7a-none-eabi
+          rustup toolchain install 1.91.1 --profile minimal --target armv7a-none-eabi --target aarch64-unknown-none
           rustup override set 1.91.1
+      - name: Fingerprint Rust toolchain
+        id: toolchain
+        run: |
+          python3 -c 'import hashlib, subprocess; print("rustc=" + hashlib.sha256(subprocess.check_output(["rustc", "-vV"])).hexdigest()[:12])' >> "$GITHUB_OUTPUT"
       # The open apps' host tests (make test-unit) compile their dependencies
       # once per Cargo.lock; only the workspace's own crates build each run.
-      - name: Cache the apps' host test build
+      - name: Cache the apps' host test build and CAS
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             build/host-tests
-          key: host-tests-${{ runner.os }}-1.91.1-${{ hashFiles('apps/Cargo.lock') }}
-          restore-keys: host-tests-${{ runner.os }}-1.91.1-
+            build/tests/cas
+            build/tests/formal
+            build/tests/runtime-verify
+            build/sel4/downloads
+          key: host-tests-${{ runner.os }}-${{ steps.toolchain.outputs.rustc }}-${{ hashFiles('apps/Cargo.lock', 'apps/Cargo.toml', 'runtime/verify/Cargo.lock', 'tests/formal/Cargo.toml') }}
+          restore-keys: host-tests-${{ runner.os }}-${{ steps.toolchain.outputs.rustc }}-
       # The 32-bit image (AArch64, the default, is built and booted by the mac job).
       - name: Build the 32-bit QEMU image
         run: make qemu32-image
@@ -57,6 +65,7 @@ jobs:
     env:
       # The QEMU test needs Home and Settings; leave out
       # the apps that are slow to build, and skip whole-program optimisation.
+      NDK_VERSION: "28.2.13676358"
       VIOLET_OPEN_SKIP: ladybird,music,agent,bitchat,recorder,calculator,compass,notes,maps,arcade,chess,meld,health,pixels,store,community
       CARGO_PROFILE_RELEASE_LTO: "false"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
@@ -67,13 +76,24 @@ jobs:
       - name: Install build and emulator tools
         run: |
           brew install dtc ninja qemu
-          ndk_version=28.2.13676358
-          if [[ ! -f "$ANDROID_HOME/ndk/$ndk_version/source.properties" ]]; then
-            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$ndk_version"
+          if [[ ! -f "$ANDROID_HOME/ndk/$NDK_VERSION/source.properties" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$NDK_VERSION"
           fi
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$ndk_version" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
           rustup toolchain install 1.91.1 --profile minimal --target aarch64-unknown-none --target aarch64-unknown-linux-musl
           rustup override set 1.91.1
+      - name: Fingerprint Mac toolchain and build env
+        id: envkey
+        run: |
+          python3 -c '
+          import hashlib, os, subprocess
+          h = hashlib.sha256()
+          h.update(subprocess.check_output(["rustc", "-vV"]))
+          h.update(subprocess.check_output(["swiftc", "--version"]))
+          for k in sorted(k for k in os.environ if k.startswith(("VIOLET_", "CARGO_PROFILE_", "NDK_"))):
+              h.update(f"{k}={os.environ[k]}\n".encode())
+          print("id=" + h.hexdigest()[:16])
+          ' >> "$GITHUB_OUTPUT"
       # The build's Python packages and the apps' musl C library come from
       # pinned sources (tools/requirements-sel4.txt, tools/build_python.py),
       # so they are kept between runs instead of rebuilt (up to a minute each
@@ -90,15 +110,18 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: build/open-toolchain/aarch64/sysroot
-          key: musl64-${{ runner.os }}-${{ hashFiles('tools/build_python.py', 'targets/qemu64/musl.py') }}
-      - name: Cache the Rust apps' build
+          key: musl64-${{ runner.os }}-${{ env.NDK_VERSION }}-${{ hashFiles('tools/build_python.py', 'targets/qemu64/musl.py') }}
+      - name: Cache the Rust apps' build and Swift test CAS
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             build/cargo-home/registry
             build/open-cargo
-          key: open-apps-${{ runner.os }}-1.91.1-${{ hashFiles('apps/Cargo.lock') }}
-          restore-keys: open-apps-${{ runner.os }}-1.91.1-
+            build/tests/cas
+          key: open-apps-${{ runner.os }}-${{ steps.envkey.outputs.id }}-${{ hashFiles('apps/Cargo.lock', 'apps/Cargo.toml') }}
+          restore-keys: open-apps-${{ runner.os }}-${{ steps.envkey.outputs.id }}-
+      - name: Companion Swift host tests
+        run: python3 tools/run_unit_tests.py --swift-only
       - name: QEMU tests on AArch64 (supervisor boot, open apps)
         run: |
           # A restored venv is current: checkout made its requirements look newer.

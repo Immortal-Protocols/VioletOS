@@ -46,7 +46,7 @@ def raw(signer, key_id=None, version=3, target=None, kernel_len=len(KERNEL), roo
 def fixtures(directory):
     out = Path(directory)
     out.mkdir(parents=True, exist_ok=True)
-    keys = Keys(out)
+    keys = Keys(out, deterministic=True)
     update = ota_bundle.manifest(keys.dev, 3, 1, KERNEL, check_version=False)
     package = keys.dev.sign(b"VPK2" + bytes(12) + struct.pack("<2I", 168, 0) + bytes(168), 3)
     files = {

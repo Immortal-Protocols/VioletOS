@@ -9,6 +9,8 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import multiprocessing
+import os
 from pathlib import Path
 import re
 import tempfile
@@ -186,232 +188,207 @@ class TestRealFogonaExtraction(unittest.TestCase):
             self.assertEqual({v.subject for v in t_d.violations}, {"OPEN_RT", "PROCMGR"})
 
 
+def _run_mutation_worker(task):
+    key, kind, old, new, anchor, mode = task
+    src_path = SUPERVISOR_C if kind == "sup" else FOGONA_H
+    src = src_path.read_text(encoding="utf-8")
+    if mode == "replace":
+        assert old in src, f"{key}: anchor/old missing"
+        mutated = src.replace(old, new, 1)
+    else:
+        assert anchor in src, f"{key}: anchor missing"
+        mutated = src.replace(anchor, new, 1)
+    with tempfile.TemporaryDirectory() as tmp:
+        p = _write_temp(tmp, src_path.name, mutated)
+        try:
+            kwargs = {"supervisor_path": p} if kind == "sup" else {"fogona_header_path": p}
+            report = verify_fogona(REPO_ROOT, FogonaConfig.full(), **kwargs)
+            return key, ("ok", report)
+        except Exception as exc:
+            return key, ("err", type(exc), str(exc))
+
+
 class TestLiveSourceMutationDetection(unittest.TestCase):
     """Negative/mutation tests proving the verifier catches real leaks injected into
     copies of fogona_supervisor.h and supervisor.c (no hardcoded graphs!)."""
 
-    def test_mutation_1a_grant_in_grant_helper_caught(self) -> None:
-        """Injecting Grant into supervisor.c grant() must fail D1, D, B (via DISPLAY), and C (via SENTINEL)."""
-        src = SUPERVISOR_C.read_text(encoding="utf-8")
-        old = "seL4_CapRights_new(!server, 0, server, !server)"
-        new = "seL4_CapRights_new(!server, 1, server, !server)"
-        self.assertIn(old, src)
-        with tempfile.TemporaryDirectory() as tmp:
-            sup = _write_temp(tmp, "supervisor.c", src.replace(old, new, 1))
-            report = verify_fogona(REPO_ROOT, FogonaConfig.full(), supervisor_path=sup)
-            self.assertFalse(report.theorem("D1").passed)
-            self.assertFalse(report.theorem("D").passed)
-            # Transitive Take-Grant via DISPLAY & SENTINEL must ALSO break B & C!
-            self.assertFalse(report.theorem("B").passed)
-            self.assertFalse(report.theorem("C").passed)
-
-    def test_mutation_1b_grant_on_sentinel_endpoint_caught(self) -> None:
-        """Giving OPEN_RT Grant on procs[SENTINEL].ep must fail D1, D, AND C (transitive root key leak!)."""
-        src = SUPERVISOR_C.read_text(encoding="utf-8")
-        old = "grant(&procs[OPEN_RT].task, OPEN_SLOT_SENTINEL, procs[SENTINEL].ep, OPEN_RUNTIME_BADGE, false);"
-        new = "give_open(OPEN_SLOT_SENTINEL, procs[SENTINEL].ep);"
-        self.assertIn(old, src)
-        with tempfile.TemporaryDirectory() as tmp:
-            sup = _write_temp(tmp, "supervisor.c", src.replace(old, new, 1))
-            report = verify_fogona(REPO_ROOT, FogonaConfig.full(), supervisor_path=sup)
-            self.assertFalse(report.theorem("D1").passed)
-            self.assertTrue(any(v.obj_id == "ep_sentinel" for v in report.theorem("D1").violations))
-            self.assertFalse(report.theorem("C").passed)
-            self.assertTrue(
-                any("FG_PA_ROOT_KEY" in v.summary and v.subject == "OPEN_RT" for v in report.theorem("C").violations)
-            )
-
-    def test_mutation_2a_root_key_mapped_into_open_rt_code_caught(self) -> None:
-        """Mapping FG_PA_ROOT_KEY into OPEN_RT inside fogona_map_devices() must fail Theorem C."""
-        hdr = FOGONA_H.read_text(encoding="utf-8")
-        anchor = "if (d.pa == FG_PA_ROOT_KEY && procs[SENTINEL].task.pd) {"
-        leak = (
+    @classmethod
+    def setUpClass(cls) -> None:
+        sup_tasks = [
+            ("1a", "sup", "seL4_CapRights_new(!server, 0, server, !server)", "seL4_CapRights_new(!server, 1, server, !server)", None, "replace"),
+            ("1b", "sup", "grant(&procs[OPEN_RT].task, OPEN_SLOT_SENTINEL, procs[SENTINEL].ep, OPEN_RUNTIME_BADGE, false);", "give_open(OPEN_SLOT_SENTINEL, procs[SENTINEL].ep);", None, "replace"),
+            ("5", "sup", None, "map_shared(window, d, 0x09810000, seL4_AllRights);\n      map_shared(window, &procs[OPEN_RT].task, 0x09810000, seL4_CanRead);", "map_shared(window, d, 0x09810000, seL4_AllRights);", "anchor"),
+            ("7", "sup",
+             "  check(\n      seL4_ARM_Page_Map(copy, t->pd, va, rights,\n                        seL4_ARM_Default_VMAttributes | seL4_ARM_ExecuteNever));",
+             "  check(\n      seL4_ARM_Page_Map(copy, t->pd, va, seL4_AllRights,\n                        seL4_ARM_Default_VMAttributes | seL4_ARM_ExecuteNever));",
+             None, "replace"),
+        ]
+        fg_2a_anchor = "if (d.pa == FG_PA_ROOT_KEY && procs[SENTINEL].task.pd) {"
+        fg_2a_leak = (
             "if (d.pa == FG_PA_ROOT_KEY && procs[OPEN_RT].task.pd) {\n"
             "      seL4_CPtr leak_copy = next_slot++;\n"
             "      check(seL4_CNode_Copy(seL4_CapInitThreadCNode, leak_copy, SEL4_DEPTH,\n"
             "                            seL4_CapInitThreadCNode, d.frame, SEL4_DEPTH, seL4_CanRead));\n"
             "      check(seL4_ARM_Page_Map(leak_copy, procs[OPEN_RT].task.pd, 0x09320000,\n"
             "                              seL4_CanRead, ram_attrs));\n"
-            "    }\n    "
-            + anchor
+            "    }\n    " + fg_2a_anchor
         )
-        self.assertIn(anchor, hdr)
-        with tempfile.TemporaryDirectory() as tmp:
-            fg = _write_temp(tmp, "fogona_supervisor.h", hdr.replace(anchor, leak, 1))
-            report = verify_fogona(REPO_ROOT, FogonaConfig.full(), fogona_header_path=fg)
-            self.assertFalse(report.theorem("C").passed)
-            self.assertTrue(
-                any("FG_PA_ROOT_KEY" in v.summary and v.subject == "OPEN_RT" for v in report.theorem("C").violations)
-            )
-
-    def test_mutation_2b_root_key_in_fg_ram_devices_table_caught(self) -> None:
-        """Adding {OPEN_RT, FG_PA_ROOT_KEY, ...} into fg_ram_devices[] must fail Theorem C."""
-        hdr = FOGONA_H.read_text(encoding="utf-8")
-        anchor = "{STORAGE, FG_PA_ROOT_KEY, 0x0b004000u, 0},"
-        leak = anchor + "\n    {OPEN_RT, FG_PA_ROOT_KEY, 0x09320000u, 0},"
-        self.assertIn(anchor, hdr)
-        with tempfile.TemporaryDirectory() as tmp:
-            fg = _write_temp(tmp, "fogona_supervisor.h", hdr.replace(anchor, leak, 1))
-            report = verify_fogona(REPO_ROOT, FogonaConfig.full(), fogona_header_path=fg)
-            self.assertFalse(report.theorem("C").passed)
-            self.assertTrue(
-                any("FG_PA_ROOT_KEY" in v.summary and v.subject == "OPEN_RT" for v in report.theorem("C").violations)
-            )
-
-    def test_mutation_3a_duplicate_mmio_owner_in_fg_low_devices_caught(self) -> None:
-        """Mapping UFSHCI (0x04804000) into both STORAGE and DISPLAY in fg_low_devices[] must fail Theorem A."""
-        hdr = FOGONA_H.read_text(encoding="utf-8")
-        anchor = "{STORAGE, 0x04804000u,           0x0a004000u, 0},"
-        leak = anchor + "\n    {DISPLAY, 0x04804000u,           0x09850000u, 0},"
-        self.assertIn(anchor, hdr)
-        with tempfile.TemporaryDirectory() as tmp:
-            fg = _write_temp(tmp, "fogona_supervisor.h", hdr.replace(anchor, leak, 1))
-            report = verify_fogona(REPO_ROOT, FogonaConfig.full(), fogona_header_path=fg)
-            self.assertFalse(report.theorem("A").passed)
-            self.assertTrue(
-                any("0x4804000" in v.summary and "DISPLAY" in v.summary and "STORAGE" in v.summary for v in report.theorem("A").violations)
-            )
-
-    def test_mutation_3b_duplicate_mmio_owner_via_map_code_caught(self) -> None:
-        """Sharing Touch SPI MMIO (FG_PA_QUP_SPI0) with OPEN_RT in fogona_map_devices() must fail A & C."""
-        hdr = FOGONA_H.read_text(encoding="utf-8")
-        anchor = "check(seL4_ARM_Page_Map(d.frame + k, t->pd, d.va + ((seL4_Word)k << d.piece_bits),"
-        leak = (
+        fg_3b_anchor = "check(seL4_ARM_Page_Map(d.frame + k, t->pd, d.va + ((seL4_Word)k << d.piece_bits),"
+        fg_3b_leak = (
             "if (d.pa == FG_PA_QUP_SPI0) {\n"
             "        seL4_CPtr mmio_leak = next_slot++;\n"
             "        check(seL4_CNode_Copy(seL4_CapInitThreadCNode, mmio_leak, SEL4_DEPTH,\n"
             "                              seL4_CapInitThreadCNode, d.frame + k, SEL4_DEPTH, seL4_AllRights));\n"
             "        check(seL4_ARM_Page_Map(mmio_leak, procs[OPEN_RT].task.pd, 0x09900000u,\n"
             "                                seL4_AllRights, seL4_ARM_ExecuteNever));\n"
-            "      }\n      "
-            + anchor
+            "      }\n      " + fg_3b_anchor
         )
-        self.assertIn(anchor, hdr)
-        with tempfile.TemporaryDirectory() as tmp:
-            fg = _write_temp(tmp, "fogona_supervisor.h", hdr.replace(anchor, leak, 1))
-            report = verify_fogona(REPO_ROOT, FogonaConfig.full(), fogona_header_path=fg)
-            self.assertFalse(report.theorem("A").passed)
-            self.assertFalse(report.theorem("C").passed)
-
-    def test_mutation_4_scanout_fb_write_to_open_rt_caught(self) -> None:
-        """Giving OPEN_RT write access to FG_PA_FB inside fogona_display_map() must fail Theorem B."""
-        hdr = FOGONA_H.read_text(encoding="utf-8")
-        anchor = "check(seL4_ARM_Page_Map(copy, disp->pd, 0x08000000u + k * fg_fb_step,"
-        leak = (
+        fg_4_anchor = "check(seL4_ARM_Page_Map(copy, disp->pd, 0x08000000u + k * fg_fb_step,"
+        fg_4_leak = (
             "seL4_CPtr fb_leak = next_slot++;\n"
             "    check(seL4_CNode_Copy(seL4_CapInitThreadCNode, fb_leak, SEL4_DEPTH,\n"
             "                          seL4_CapInitThreadCNode, fg_fb_first + k, SEL4_DEPTH, seL4_AllRights));\n"
             "    check(seL4_ARM_Page_Map(fb_leak, procs[OPEN_RT].task.pd, 0x09a00000u,\n"
-            "                            seL4_AllRights, seL4_ARM_ExecuteNever));\n    "
-            + anchor
+            "                            seL4_AllRights, seL4_ARM_ExecuteNever));\n    " + fg_4_anchor
         )
-        self.assertIn(anchor, hdr)
-        with tempfile.TemporaryDirectory() as tmp:
-            fg = _write_temp(tmp, "fogona_supervisor.h", hdr.replace(anchor, leak, 1))
-            report = verify_fogona(REPO_ROOT, FogonaConfig.full(), fogona_header_path=fg)
-            self.assertFalse(report.theorem("B").passed)
-            self.assertTrue(
-                any(v.subject == "OPEN_RT" and "Write" in v.summary for v in report.theorem("B").violations)
-            )
-
-    def test_mutation_5_passcode_page_leak_to_open_rt_caught(self) -> None:
-        """Mapping Display<->Storage passcode page into OPEN_RT must fail Theorem C."""
-        src = SUPERVISOR_C.read_text(encoding="utf-8")
-        anchor = "map_shared(window, d, 0x09810000, seL4_AllRights);"
-        leak = anchor + "\n      map_shared(window, &procs[OPEN_RT].task, 0x09810000, seL4_CanRead);"
-        self.assertIn(anchor, src)
-        with tempfile.TemporaryDirectory() as tmp:
-            sup = _write_temp(tmp, "supervisor.c", src.replace(anchor, leak, 1))
-            report = verify_fogona(REPO_ROOT, FogonaConfig.full(), supervisor_path=sup)
-            self.assertFalse(report.theorem("C").passed)
-            self.assertTrue(
-                any("passcode page" in v.summary and v.subject == "OPEN_RT" for v in report.theorem("C").violations)
-            )
-
-    def test_mutation_6_pool_overlap_with_root_key_caught(self) -> None:
-        """Overlapping fg_pool[] untyped with FG_PA_ROOT_KEY must fail Theorems C and E."""
-        hdr = FOGONA_H.read_text(encoding="utf-8")
-        old = "{0x0c8000000ull, 27},"
-        new = "{0x0c4000000ull, 27},"  # overlaps 0xc4000000..0xc7ffffff including FG_PA_ROOT_KEY!
-        self.assertIn(old, hdr)
-        with tempfile.TemporaryDirectory() as tmp:
-            fg = _write_temp(tmp, "fogona_supervisor.h", hdr.replace(old, new, 1))
-            report = verify_fogona(REPO_ROOT, FogonaConfig.full(), fogona_header_path=fg)
-            self.assertFalse(report.theorem("E").passed)
-            self.assertFalse(report.theorem("C").passed)
-
-    def test_mutation_7_map_shared_all_rights_caught(self) -> None:
-        """Mutating map_shared() in supervisor.c to ignore `rights` and pass seL4_AllRights
-        must make OPEN_RT writable on SENTINEL_REPLY and fail Theorem C."""
-        src = SUPERVISOR_C.read_text(encoding="utf-8")
-        old = (
-            "  check(\n"
-            "      seL4_ARM_Page_Map(copy, t->pd, va, rights,\n"
-            "                        seL4_ARM_Default_VMAttributes | seL4_ARM_ExecuteNever));"
-        )
-        new = (
-            "  check(\n"
-            "      seL4_ARM_Page_Map(copy, t->pd, va, seL4_AllRights,\n"
-            "                        seL4_ARM_Default_VMAttributes | seL4_ARM_ExecuteNever));"
-        )
-        self.assertIn(old, src)
-        with tempfile.TemporaryDirectory() as tmp:
-            sup = _write_temp(tmp, "supervisor.c", src.replace(old, new, 1))
-            report = verify_fogona(REPO_ROOT, FogonaConfig.full(), supervisor_path=sup)
-            self.assertFalse(report.all_passed)
-            self.assertFalse(report.theorem("C").passed)
-            self.assertTrue(
-                any("Sentinel" in v.summary and "OPEN_RT" in v.subject for v in report.theorem("C").violations)
-            )
-
-    def test_mutation_8_gpu_pool_loop_overlap_fp_shm_caught(self) -> None:
-        """Changing the GPU pool loop start from 0x1c00000u to 0x1400000u (0xf2400000..0xf3ffffff)
-        overlaps Fingerprint SHM (0xf2400000..0xf2bfffff) and must fail Theorem E."""
-        hdr = FOGONA_H.read_text(encoding="utf-8")
-        old = "for (unsigned off = 0x1c00000u; off < 0x3000000u; off += 0x200000u)"
-        new = "for (unsigned off = 0x1400000u; off < 0x3000000u; off += 0x200000u)"
-        self.assertIn(old, hdr)
-        with tempfile.TemporaryDirectory() as tmp:
-            fg = _write_temp(tmp, "fogona_supervisor.h", hdr.replace(old, new, 1))
-            report = verify_fogona(REPO_ROOT, FogonaConfig.full(), fogona_header_path=fg)
-            self.assertFalse(report.all_passed)
-            self.assertFalse(report.theorem("E").passed)
-            self.assertTrue(
-                any("0xf2400000" in v.summary for v in report.theorem("E").violations)
-            )
-
-    def test_mutation_9_gpu_loop_unparseable_fails_closed(self) -> None:
-        """An unrepresentable GPU DRAM loop step/condition must fail closed (raise ExprError)
-        rather than silently emitting hardcoded ranges."""
-        hdr = FOGONA_H.read_text(encoding="utf-8")
-        old = "for (unsigned off = 0x1c00000u; off < 0x3000000u; off += 0x200000u)"
-        new = "for (unsigned off = 0x1c00000u; off != 0x3000000u; off *= 2u)"
-        self.assertIn(old, hdr)
-        with tempfile.TemporaryDirectory() as tmp:
-            fg = _write_temp(tmp, "fogona_supervisor.h", hdr.replace(old, new, 1))
-            with self.assertRaises(ExprError):
-                verify_fogona(REPO_ROOT, FogonaConfig.full(), fogona_header_path=fg)
-
-    def test_mutation_10_second_framebuffer_leak_caught(self) -> None:
-        """Leaking the second scanout framebuffer (FG_PA_FB1) to OPEN_RT must fail Theorem B."""
-        hdr = FOGONA_H.read_text(encoding="utf-8")
-        anchor = "check(seL4_ARM_Page_Map(copy, disp->pd, 0x08800000u + off + k * WINDOW_STEP,"
-        leak = (
+        fg_10_anchor = "check(seL4_ARM_Page_Map(copy, disp->pd, 0x08800000u + off + k * WINDOW_STEP,"
+        fg_10_leak = (
             "seL4_CPtr fb1_leak = next_slot++;\n"
             "      check(seL4_CNode_Copy(seL4_CapInitThreadCNode, fb1_leak, SEL4_DEPTH,\n"
             "                            seL4_CapInitThreadCNode, WINDOW_FIRST + k, SEL4_DEPTH, seL4_AllRights));\n"
             "      check(seL4_ARM_Page_Map(fb1_leak, procs[OPEN_RT].task.pd, 0x09a10000u,\n"
-            "                              seL4_AllRights, seL4_ARM_ExecuteNever));\n      "
-            + anchor
+            "                              seL4_AllRights, seL4_ARM_ExecuteNever));\n      " + fg_10_anchor
         )
-        self.assertIn(anchor, hdr)
-        with tempfile.TemporaryDirectory() as tmp:
-            fg = _write_temp(tmp, "fogona_supervisor.h", hdr.replace(anchor, leak, 1))
-            report = verify_fogona(REPO_ROOT, FogonaConfig.full(), fogona_header_path=fg)
-            self.assertFalse(report.theorem("B").passed)
-            self.assertTrue(
-                any(v.subject == "OPEN_RT" and "0x5c600000" in v.summary for v in report.theorem("B").violations)
-            )
+        fg_tasks = [
+            ("2a", "fg", None, fg_2a_leak, fg_2a_anchor, "anchor"),
+            ("2b", "fg", "{STORAGE, FG_PA_ROOT_KEY, 0x0b004000u, 0},", "{STORAGE, FG_PA_ROOT_KEY, 0x0b004000u, 0},\n    {OPEN_RT, FG_PA_ROOT_KEY, 0x09320000u, 0},", None, "replace"),
+            ("3a", "fg", "{STORAGE, 0x04804000u,           0x0a004000u, 0},", "{STORAGE, 0x04804000u,           0x0a004000u, 0},\n    {DISPLAY, 0x04804000u,           0x09850000u, 0},", None, "replace"),
+            ("3b", "fg", None, fg_3b_leak, fg_3b_anchor, "anchor"),
+            ("4", "fg", None, fg_4_leak, fg_4_anchor, "anchor"),
+            ("6", "fg", "{0x0c8000000ull, 27},", "{0x0c4000000ull, 27},", None, "replace"),
+            ("8", "fg", "for (unsigned off = 0x1c00000u; off < 0x3000000u; off += 0x200000u)", "for (unsigned off = 0x1400000u; off < 0x3000000u; off += 0x200000u)", None, "replace"),
+            ("9", "fg", "for (unsigned off = 0x1c00000u; off < 0x3000000u; off += 0x200000u)", "for (unsigned off = 0x1c00000u; off != 0x3000000u; off *= 2u)", None, "replace"),
+            ("10", "fg", None, fg_10_leak, fg_10_anchor, "anchor"),
+        ]
+        tasks = sup_tasks + fg_tasks
+        workers = min(len(tasks), os.cpu_count() or 4)
+        if hasattr(os, "fork") and workers > 1:
+            ctx = multiprocessing.get_context("fork")
+            with ctx.Pool(workers) as pool:
+                cls._results = dict(pool.map(_run_mutation_worker, tasks))
+        else:
+            cls._results = dict(map(_run_mutation_worker, tasks))
+
+    def _report(self, key: str):
+        kind, val = self._results[key][:2]
+        if kind == "err":
+            raise val(self._results[key][2])
+        return val
+
+    def test_mutation_1a_grant_in_grant_helper_caught(self) -> None:
+        """Injecting Grant into supervisor.c grant() must fail D1, D, B (via DISPLAY), and C (via SENTINEL)."""
+        report = self._report("1a")
+        self.assertFalse(report.theorem("D1").passed)
+        self.assertFalse(report.theorem("D").passed)
+        # Transitive Take-Grant via DISPLAY & SENTINEL must ALSO break B & C!
+        self.assertFalse(report.theorem("B").passed)
+        self.assertFalse(report.theorem("C").passed)
+
+    def test_mutation_1b_grant_on_sentinel_endpoint_caught(self) -> None:
+        """Giving OPEN_RT Grant on procs[SENTINEL].ep must fail D1, D, AND C (transitive root key leak!)."""
+        report = self._report("1b")
+        self.assertFalse(report.theorem("D1").passed)
+        self.assertTrue(any(v.obj_id == "ep_sentinel" for v in report.theorem("D1").violations))
+        self.assertFalse(report.theorem("C").passed)
+        self.assertTrue(
+            any("FG_PA_ROOT_KEY" in v.summary and v.subject == "OPEN_RT" for v in report.theorem("C").violations)
+        )
+
+    def test_mutation_2a_root_key_mapped_into_open_rt_code_caught(self) -> None:
+        """Mapping FG_PA_ROOT_KEY into OPEN_RT inside fogona_map_devices() must fail Theorem C."""
+        report = self._report("2a")
+        self.assertFalse(report.theorem("C").passed)
+        self.assertTrue(
+            any("FG_PA_ROOT_KEY" in v.summary and v.subject == "OPEN_RT" for v in report.theorem("C").violations)
+        )
+
+    def test_mutation_2b_root_key_in_fg_ram_devices_table_caught(self) -> None:
+        """Adding {OPEN_RT, FG_PA_ROOT_KEY, ...} into fg_ram_devices[] must fail Theorem C."""
+        report = self._report("2b")
+        self.assertFalse(report.theorem("C").passed)
+        self.assertTrue(
+            any("FG_PA_ROOT_KEY" in v.summary and v.subject == "OPEN_RT" for v in report.theorem("C").violations)
+        )
+
+    def test_mutation_3a_duplicate_mmio_owner_in_fg_low_devices_caught(self) -> None:
+        """Mapping UFSHCI (0x04804000) into both STORAGE and DISPLAY in fg_low_devices[] must fail Theorem A."""
+        report = self._report("3a")
+        self.assertFalse(report.theorem("A").passed)
+        self.assertTrue(
+            any("0x4804000" in v.summary and "DISPLAY" in v.summary and "STORAGE" in v.summary for v in report.theorem("A").violations)
+        )
+
+    def test_mutation_3b_duplicate_mmio_owner_via_map_code_caught(self) -> None:
+        """Sharing Touch SPI MMIO (FG_PA_QUP_SPI0) with OPEN_RT in fogona_map_devices() must fail A & C."""
+        report = self._report("3b")
+        self.assertFalse(report.theorem("A").passed)
+        self.assertFalse(report.theorem("C").passed)
+
+    def test_mutation_4_scanout_fb_write_to_open_rt_caught(self) -> None:
+        """Giving OPEN_RT write access to FG_PA_FB inside fogona_display_map() must fail Theorem B."""
+        report = self._report("4")
+        self.assertFalse(report.theorem("B").passed)
+        self.assertTrue(
+            any(v.subject == "OPEN_RT" and "Write" in v.summary for v in report.theorem("B").violations)
+        )
+
+    def test_mutation_5_passcode_page_leak_to_open_rt_caught(self) -> None:
+        """Mapping Display<->Storage passcode page into OPEN_RT must fail Theorem C."""
+        report = self._report("5")
+        self.assertFalse(report.theorem("C").passed)
+        self.assertTrue(
+            any("passcode page" in v.summary and v.subject == "OPEN_RT" for v in report.theorem("C").violations)
+        )
+
+    def test_mutation_6_pool_overlap_with_root_key_caught(self) -> None:
+        """Overlapping fg_pool[] untyped with FG_PA_ROOT_KEY must fail Theorems C and E."""
+        report = self._report("6")
+        self.assertFalse(report.theorem("E").passed)
+        self.assertFalse(report.theorem("C").passed)
+
+    def test_mutation_7_map_shared_all_rights_caught(self) -> None:
+        """Mutating map_shared() in supervisor.c to ignore `rights` and pass seL4_AllRights
+        must make OPEN_RT writable on SENTINEL_REPLY and fail Theorem C."""
+        report = self._report("7")
+        self.assertFalse(report.all_passed)
+        self.assertFalse(report.theorem("C").passed)
+        self.assertTrue(
+            any("Sentinel" in v.summary and "OPEN_RT" in v.subject for v in report.theorem("C").violations)
+        )
+
+    def test_mutation_8_gpu_pool_loop_overlap_fp_shm_caught(self) -> None:
+        """Changing the GPU pool loop start from 0x1c00000u to 0x1400000u (0xf2400000..0xf3ffffff)
+        overlaps Fingerprint SHM (0xf2400000..0xf2bfffff) and must fail Theorem E."""
+        report = self._report("8")
+        self.assertFalse(report.all_passed)
+        self.assertFalse(report.theorem("E").passed)
+        self.assertTrue(
+            any("0xf2400000" in v.summary for v in report.theorem("E").violations)
+        )
+
+    def test_mutation_9_gpu_loop_unparseable_fails_closed(self) -> None:
+        """An unrepresentable GPU DRAM loop step/condition must fail closed (raise ExprError)
+        rather than silently emitting hardcoded ranges."""
+        with self.assertRaises(ExprError):
+            self._report("9")
+
+    def test_mutation_10_second_framebuffer_leak_caught(self) -> None:
+        """Leaking the second scanout framebuffer (FG_PA_FB1) to OPEN_RT must fail Theorem B."""
+        report = self._report("10")
+        self.assertFalse(report.theorem("B").passed)
+        self.assertTrue(
+            any(v.subject == "OPEN_RT" and "0x5c600000" in v.summary for v in report.theorem("B").violations)
+        )
 
 
 class TestCapDLExportAndCLI(unittest.TestCase):

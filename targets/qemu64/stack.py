@@ -25,7 +25,9 @@ it would not load. Apps whose toolchain is missing (an AArch64 musl and Python
 from tools/build_python.py, Rust's aarch64-unknown-linux-musl) are skipped and named.
 """
 import argparse
+import hashlib
 import importlib.util
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -37,6 +39,7 @@ sys.path.insert(0, str(REPO / "targets/board"))
 sys.path.insert(0, str(REPO / "image/packages"))
 sys.path.insert(0, str(REPO / "tools"))
 import board as boards  # noqa: E402
+import violet_build_cas as cas  # noqa: E402
 
 
 def module(name, path):
@@ -54,9 +57,10 @@ ARCH = "aarch64"
 ROOT_BYTES = 0x180000
 
 
-def rust_flags(rustc, board):
+def rust_flags(rustc, board, out=None):
     return [rustc, "--edition=2021", "--target=" + boards.ARCHES[board["arch"]]["rust_target"], "-Cpanic=abort",
-            "-Copt-level=s", "-Ccodegen-units=1", "-Ctarget-cpu=" + board["cpu"]]
+            "-Copt-level=s", "-Ccodegen-units=1", "-Ctarget-cpu=" + board["cpu"],
+            *cas.rust_remap_flags(REPO, out, sysroot=cas.rust_sysroot(rustc))]
 
 
 def find_rustc(target):
@@ -86,102 +90,132 @@ def build(out):
     bearssl = REPO / "build/sel4/bearssl-0.6"
     if not bearssl.is_dir():
         sys.exit(f"{bearssl} is missing: make qemu-image fetches it (pinned, kernel/sel4/build.py)")
-    kernel = image.build_kernel(board, out)
-    cc, incs = image.kernel_tools(kernel)
-    # The timer the supervisor and the Open Runtime compile against is the
-    # kernel's (vm.h VM_USER_TIMER), or the build stops.
-    headers = [p.read_text() for inc in incs for p in Path(inc[2:]).glob("**/gen_config.h")]
+    # Branch B (`initfs.cpio`) is completely independent of kernel/packages/root: run in an isolated subprocess!
+    extra_apps = [str(HERE / "test-apps")] + [d for d in os.environ.get("VIOLET_OPEN_EXTRA_APPS", "").split(":") if d]
+    initfs_env = dict(os.environ, VIOLET_ARCH=ARCH, VIOLET_OPEN_EXTRA_APPS=":".join(extra_apps))
+    initfs_proc = subprocess.Popen(
+        [sys.executable, str(REPO / "tools/build_initfs.py"), str(out / "initfs.cpio"), "--arch", ARCH],
+        cwd=REPO, env=initfs_env,
+    )
+    kernel = None
     try:
-        timer = image.layout.user_timer((Path(kernel) / "CMakeCache.txt").read_text(), headers)
-    except ValueError as why:
-        sys.exit(f"qemu-aarch64: {why}")
-    ld, objcopy = (cc.with_name(n) for n in ("ld.lld", "llvm-objcopy"))
-    rustc = find_rustc(boards.ARCHES[ARCH]["rust_target"])
-    # The AArch32 build's flags with the architecture part from violet_arch, plus
-    # strict alignment: the supervisor parses catalogs and keys in windows it maps
-    # as device memory, where an unaligned access faults on AArch64.
-    common = [cc, *violet_arch.clang_flags(), "-mstrict-align", "-Oz", "-ffreestanding", "-fno-builtin",
-              "-fno-stack-protector", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-fno-pic",
-              "-ffunction-sections", "-fdata-sections"]
-    platform_include = REPO / "platform/sel4/include"
-    loader = REPO / "platform/sel4/loader"
-    defines = ["-DNDEBUG", f"-DROOT_BYTES={ROOT_BYTES:#x}", "-DVIOLET_CORES=" + os.environ.get("VIOLET_CORES", "1"),
-               "-DVIOLET_QEMU"]
+        kernel = image.build_kernel(board, out)
+        cc, incs = image.kernel_tools(kernel)
+        headers = [p.read_text() for inc in incs for p in Path(inc[2:]).glob("**/gen_config.h")]
+        try:
+            timer = image.layout.user_timer((Path(kernel) / "CMakeCache.txt").read_text(), headers)
+        except ValueError as why:
+            sys.exit(f"qemu-aarch64: {why}")
+        ld, objcopy = (cc.with_name(n) for n in ("ld.lld", "llvm-objcopy"))
+        rustc = find_rustc(boards.ARCHES[ARCH]["rust_target"])
+        c_remap = cas.c_remap_flags(REPO, out)
+        common = [cc, *violet_arch.clang_flags(), "-mstrict-align", "-Oz", "-ffreestanding", "-fno-builtin",
+                  "-fno-stack-protector", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-fno-pic",
+                  "-ffunction-sections", "-fdata-sections", *c_remap]
+        platform_include = REPO / "platform/sel4/include"
+        loader = REPO / "platform/sel4/loader"
+        # Match kernel/sel4/aarch64/build.py `cores("qemu")` = board["cores"] (4) unless VIOLET_CORES overrides.
+        defines = ["-DNDEBUG", f"-DROOT_BYTES={ROOT_BYTES:#x}", "-DVIOLET_CORES=" + str(image.cores(board)),
+                   "-DVIOLET_QEMU"]
 
-    def run(command, **kwargs):
-        subprocess.run([str(c) for c in command], cwd=out, check=True, **kwargs)
+        def run(command, **kwargs):
+            subprocess.run([str(c) for c in command], cwd=out, check=True, **kwargs)
 
-    # The packages, exactly as the AArch32 QEMU build makes them.
-    sys.path.insert(0, str(REPO / "services/touch"))
-    from firmware import prepare
-    prepare(out, "qemu", None)
-    os.environ["VIOLET_FIRMWARE_RS"] = str(out / "firmware.rs")
-    os.environ["VIOLET_CATALOG_VOLUME_RS"] = str(REPO / "system/package-manager/catalog_volume.rs")
-    shims = []
-    for source in [REPO / "services/touch/events.c", REPO / "services/storage/storage_ipc.c",
-                   REPO / "platform/sel4/board/watchdog.c", REPO / "targets/qemu/fixture.c", loader / "strings.c"]:
-        obj = out / ("component-" + source.name + ".o")
-        run(common + incs + defines + ["-DVIOLET_COMPONENT", "-I", out, "-I", platform_include, "-std=gnu11", "-c", source, "-o", obj])
-        shims.append(obj)
-    packages.components(REPO, out, cc, common, incs, rustc, shims, None, None, None, "qemu")
+        sys.path.insert(0, str(REPO / "services/touch"))
+        from firmware import prepare
+        prepare(out, "qemu", None)
+        os.environ["VIOLET_FIRMWARE_RS"] = str(out / "firmware.rs")
+        os.environ["VIOLET_CATALOG_VOLUME_RS"] = str(REPO / "system/package-manager/catalog_volume.rs")
 
-    # The supervisor: the root task, with the built-in catalog and the package verifier.
-    (out / "catalog.S").write_text('.section .rodata.catalog,"a"\n.balign 4\n.global builtin_catalog,builtin_catalog_end\n'
-                                   'builtin_catalog: .incbin "catalog.bin"\nbuiltin_catalog_end:\n.balign 4\n'
-                                   '.global recovery_manager\nrecovery_manager: .incbin "packages/package_manager.vpk"\n')
-    run(common + ["-c", out / "catalog.S", "-o", "catalog.o"])
-    from sign import config as signing_config, write_keys, summary as sign_summary
-    signer = signing_config(REPO, "qemu")
-    os.environ["VIOLET_PACKAGE_KEYS_RS"] = str(write_keys(signer, out))
-    sys.path.insert(0, str(REPO / "services/radio"))
-    from build_tls import build as build_crypto
-    run(common + ["-I", bearssl / "inc", "-I", REPO / "services/radio/freestanding", "-c",
-                  REPO / "system/package-manager/verify_crypto.c", "-o", "verify-crypto.o"])
-    rust = rust_flags(rustc, board)
-    run(rust + ["--crate-type=lib", "--emit=obj", REPO / "system/package-manager/verify.rs", "-o", "package-verify.o"])
-    # 1.4375 MiB catalog banks, as the handset's (catalog_volume.rs large_catalog).
-    run(rust + ["--crate-type=staticlib", "--cfg", "package_volume", "--cfg", "large_catalog", REPO / "system/package-manager/volume.rs", "-o", "volume.a"])
-    root_va = boards.number(board["memory"]["regions"]["root"]["va"], "root va")
-    if root_va != 0x100000:
-        sys.exit(f"the supervisor's AArch64 entry (platform/sel4/loader/root64.S) puts its stack above 0x100000, not {root_va:#x}")
-    run(common + [f"-DROOT_BYTES={ROOT_BYTES:#x}", "-c", loader / "root64.S", "-o", "supervisor-entry.o"])
-    for source in (loader / "strings.c", REPO / "system/supervisor/supervisor.c"):
-        run(common + incs + defines + ["-I", out, "-I", platform_include, "-std=gnu11", "-c", source, "-o", source.stem + ".o"])
-    (out / "root.ld").write_text(f"ENTRY(_start)\nSECTIONS {{ . = {root_va:#x}; .image : {{ KEEP(*(.entry)) *(.text*) *(.rodata*) "
-                                 ". = ALIGN(4096); writable_start = .; *(.data*) *(.got*) *(.bss*) *(COMMON) image_end = .; } "
-                                 "/DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) } }")
-    run([ld, "--gc-sections", "-z", "max-page-size=4096", "-T", "root.ld", "supervisor-entry.o", "supervisor.o", "strings.o",
-         "volume.a", "catalog.o", "package-verify.o", "verify-crypto.o", build_crypto(REPO, out, common)[1], "-o", "root.elf"])
-    run([objcopy, "-O", "binary", "root.elf", "root.bin"])
-    root = (out / "root.bin").read_bytes()
-    print(f"root.bin: {len(root)} bytes, {ROOT_BYTES - len(root)} left for the root stack (at least 8192 required)")
-    if len(root) > ROOT_BYTES - 8192:
-        sys.exit(f"root.bin is {len(root)} bytes: under 8192 bytes would be left for the root task's stack")
-    print(sign_summary(signer))
-    # The open apps for aarch64 Linux, through the same release gate, and
-    # this target's test program (test-apps/abi64: signals and processes,
-    # which targets/qemu/test_system.py --arch aarch64 runs from Home). This
-    # image is for development, as the AArch32 test image with its test apps
-    # is. Built before the boot image, whose manifest may bind it.
-    from build_initfs import main as build_initfs
-    extra = [str(HERE / "test-apps")] + [d for d in os.environ.get("VIOLET_OPEN_EXTRA_APPS", "").split(":") if d]
-    saved = os.environ.get("VIOLET_OPEN_EXTRA_APPS")
-    os.environ["VIOLET_OPEN_EXTRA_APPS"] = ":".join(extra)
-    try:
-        build_initfs(out / "initfs.cpio", arch=ARCH)
-    finally:
-        if saved is None:
-            os.environ.pop("VIOLET_OPEN_EXTRA_APPS")
-        else:
-            os.environ["VIOLET_OPEN_EXTRA_APPS"] = saved
+        from concurrent.futures import ThreadPoolExecutor
+        shims = []
+        shim_sources = [REPO / "services/touch/events.c", REPO / "services/storage/storage_ipc.c",
+                        REPO / "platform/sel4/board/watchdog.c", REPO / "targets/qemu/fixture.c", loader / "strings.c"]
+        with ThreadPoolExecutor(len(shim_sources)) as pool:
+            def _compile_shim(source):
+                obj = out / ("component-" + source.name + ".o")
+                run(common + incs + defines + ["-DVIOLET_COMPONENT", "-I", out, "-I", platform_include, "-std=gnu11", "-c", source, "-o", obj])
+                return obj
+            shims = list(pool.map(_compile_shim, shim_sources))
+        packages.components(REPO, out, cc, common, incs, rustc, shims, None, None, None, "qemu")
 
-    # Verified boot (boot/loader/verified.rs, docs/verified-boot.md), as the
-    # AArch32 QEMU loader does it: the entry stub starts the kernel and the
-    # supervisor only if they match a manifest signed by a key this image pins
-    # (the packages' signer), at a version not below the rollback floor
-    # tools/run.py hands over; the /apps image is bound too in a release or
-    # with VIOLET_BOOT_BIND_APPS=1. The check is verify.c with the AArch32
-    # loader's verified_lib.rs and BearSSL, built for AArch64.
+        (out / "catalog.S").write_text('.section .rodata.catalog,"a"\n.balign 4\n.global builtin_catalog,builtin_catalog_end\n'
+                                       'builtin_catalog: .incbin "catalog.bin"\nbuiltin_catalog_end:\n.balign 4\n'
+                                       '.global recovery_manager\nrecovery_manager: .incbin "packages/package_manager.vpk"\n')
+        run(common + ["-c", out / "catalog.S", "-o", "catalog.o"])
+        from sign import config as signing_config, write_keys, summary as sign_summary
+        signer = signing_config(REPO, "qemu")
+        os.environ["VIOLET_PACKAGE_KEYS_RS"] = str(write_keys(signer, out))
+        sys.path.insert(0, str(REPO / "services/radio"))
+        from build_tls import build as build_crypto
+        bearssl_objs = build_crypto(REPO, out, common)
+        rust = rust_flags(rustc, board, out)
+        rustc_ver = cas.tool_version(rustc, "-vV")
+        repo_res, out_res = REPO.resolve(), out.resolve()
+
+        def _cas_rust_step(tag, cmd_args, src_path, out_name, extra_env_vars=()):
+            out_file = out / out_name
+            dep_file = out / (out_name + ".d")
+            env_hashes = {k: cas.sha256_file(os.environ[k]) if os.environ.get(k) and Path(os.environ[k]).is_file() else os.environ.get(k, "")
+                          for k in extra_env_vars}
+            norm = [str(x).replace(str(out_res), "/violet-out").replace(str(REPO), "/violet") for x in cmd_args]
+            k = hashlib.sha256(json.dumps({
+                "tag": tag, "ver": rustc_ver, "cmd": norm, "env": env_hashes,
+                "src": cas.sha256_file(src_path),
+            }, sort_keys=True).encode()).hexdigest()[:16]
+            cdir = cas.cas_dir(REPO, "root64", f"{tag}-{k}")
+            meta_p = cdir / "meta.json"
+            cfile = cdir / out_name
+            if meta_p.is_file() and cfile.is_file():
+                meta = json.loads(meta_p.read_text())
+                if cas.verify_closure(meta["deps"], repo_res, out_res) and cas.sha256_file(cfile) == meta["sha256"]:
+                    cas.apfs_clone_file(cfile, out_file)
+                    return
+            with cas.cas_lock(cdir / ".lock"):
+                run(rust + cmd_args + [f"--emit=dep-info={dep_file},link", src_path, "-o", out_file])
+                closure = cas.encode_closure(cas.parse_dep_info(dep_file), repo_res, out_res)
+                if closure is not None:
+                    cas.apfs_clone_file(out_file, cfile)
+                    meta_p.write_text(json.dumps({"sha256": cas.sha256_file(cfile), "deps": closure}))
+
+        with ThreadPoolExecutor(4) as pool:
+            f_verify_c = pool.submit(run, common + ["-I", bearssl / "inc", "-I", REPO / "services/radio/freestanding", "-c",
+                                                   REPO / "system/package-manager/verify_crypto.c", "-o", "verify-crypto.o"])
+            f_pkg_v = pool.submit(_cas_rust_step, "pkg-verify", ["--crate-type=lib", "--emit=obj"],
+                                  REPO / "system/package-manager/verify.rs", "package-verify.o", ("VIOLET_PACKAGE_KEYS_RS",))
+            f_vol = pool.submit(_cas_rust_step, "volume", ["--crate-type=staticlib", "--cfg", "package_volume", "--cfg", "large_catalog"],
+                                REPO / "system/package-manager/volume.rs", "volume.a", ("VIOLET_CATALOG_VOLUME_RS",))
+            f_entry = pool.submit(run, common + [f"-DROOT_BYTES={ROOT_BYTES:#x}", "-c", loader / "root64.S", "-o", "supervisor-entry.o"])
+            f_strings = pool.submit(run, common + incs + defines + ["-I", out, "-I", platform_include, "-std=gnu11", "-c", loader / "strings.c", "-o", "strings.o"])
+            f_sup = pool.submit(run, common + incs + defines + ["-I", out, "-I", platform_include, "-std=gnu11", "-c", REPO / "system/supervisor/supervisor.c", "-o", "supervisor.o"])
+            f_loader_v = pool.submit(_cas_rust_step, "loader-verified", ["--crate-type=staticlib"],
+                                     REPO / "boot/loader/verified_lib.rs", "loader-verified.a")
+            for fut in (f_verify_c, f_pkg_v, f_vol, f_entry, f_strings, f_sup, f_loader_v):
+                fut.result()
+
+        root_va = boards.number(board["memory"]["regions"]["root"]["va"], "root va")
+        if root_va != 0x100000:
+            sys.exit(f"the supervisor's AArch64 entry (platform/sel4/loader/root64.S) puts its stack above 0x100000, not {root_va:#x}")
+        (out / "root.ld").write_text(f"ENTRY(_start)\nSECTIONS {{ . = {root_va:#x}; .image : {{ KEEP(*(.entry)) *(.text*) *(.rodata*) "
+                                     ". = ALIGN(4096); writable_start = .; *(.data*) *(.got*) *(.bss*) *(COMMON) image_end = .; } "
+                                     "/DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) } }")
+        run([ld, "--gc-sections", "-z", "max-page-size=4096", "-T", "root.ld", "supervisor-entry.o", "supervisor.o", "strings.o",
+             "volume.a", "catalog.o", "package-verify.o", "verify-crypto.o", bearssl_objs[1], "-o", "root.elf"])
+        run([objcopy, "-O", "binary", "root.elf", "root.bin"])
+        root = (out / "root.bin").read_bytes()
+        print(f"root.bin: {len(root)} bytes, {ROOT_BYTES - len(root)} left for the root stack (at least 8192 required)")
+        if len(root) > ROOT_BYTES - 8192:
+            sys.exit(f"root.bin is {len(root)} bytes: under 8192 bytes would be left for the root task's stack")
+        print(sign_summary(signer))
+    except BaseException:
+        if initfs_proc.poll() is None:
+            initfs_proc.terminate()
+        initfs_proc.wait()
+        raise
+
+    if initfs_proc.wait() != 0:
+        raise SystemExit(f"build_initfs.py failed with exit code {initfs_proc.returncode}")
+
     from boot_manifest import build as boot_manifest, verify as check_boot_manifest, system_version
     bind_apps = signer.release or os.environ.get("VIOLET_BOOT_BIND_APPS") == "1"
     apps = (out / "initfs.cpio").read_bytes() if bind_apps else None
@@ -189,22 +223,18 @@ def build(out):
         boot_version = system_version(root, os.environ.get("VIOLET_SYSTEM_VERSION"), signer.release)
     except ValueError as e:
         sys.exit(f"verified boot: {e}")
-    run(rust + ["--crate-type=staticlib", REPO / "boot/loader/verified_lib.rs", "-o", "loader-verified.a"])
 
     def verify(kernel_image, root_window):
         signed = boot_manifest(signer, boot_version, kernel_image, root_window, apps)
         check_boot_manifest(signed, signer.keys, "qemu", kernel_image, root_window, apps, require_apps=signer.release)
-        return signed, ["loader-verified.a", "verify-crypto.o", build_crypto(REPO, out, common)[1], "strings.o"]
+        return signed, ["loader-verified.a", "verify-crypto.o", bearssl_objs[1], "strings.o"]
 
-    # The kernel maps the whole window for the root task: image, then stack.
     entry = image.symbols(cc.with_name("llvm-nm"), out / "root.elf")["_start"]
     kernel_bytes = image.boot_image(out, board, kernel, root.ljust(ROOT_BYTES, b"\0"), entry, image.c_flags(cc, board), run, verify)
     print("Verified boot: the entry stub checks the kernel and the root task" +
           (" and the /apps image." if bind_apps else "; the /apps image is NOT bound (developer image)."))
 
-    # What this image gives up against AArch32, for test_system.py --arch aarch64 to print and check.
     differences = image.layout.differences(timer)
-    import json
     (out / "differences.json").write_text(json.dumps({"verified_boot": True, "boot_apps_bound": bind_apps, "user_timer": timer,
                                                       "differences": differences}, indent=2) + "\n")
     print(f"qemu-aarch64: kernel {kernel_bytes} bytes, supervisor {len(root)} bytes")

@@ -2470,19 +2470,24 @@ impl Runtime {
             Kind::Tcp { slot: None, .. } => return -107, // ENOTCONN
             Kind::Tcp { slot: Some(slot), .. } => {
                 let slot = *slot;
-                let got = self.net.recv(slot, len as usize);
-                if !got.is_empty() {
-                    super::sockets::touch(slot);
-                }
+                let mut got = self.net.recv(slot, len as usize);
                 if got.is_empty() {
                     let (state, error) = self.net.state(slot);
-                    return match state {
-                        super::net::PEER_CLOSED => 0,
-                        super::net::FAILED => -error.max(1),
-                        super::net::CONNECTING => EAGAIN,
-                        _ => EAGAIN,
-                    };
+                    if state == super::net::PEER_CLOSED {
+                        // Re-check recv once: the relay or stack may finish advancing `rin`
+                        // and set PEER_CLOSED between our initial recv() and state() checks.
+                        got = self.net.recv(slot, len as usize);
+                    }
+                    if got.is_empty() {
+                        return match state {
+                            super::net::PEER_CLOSED => 0,
+                            super::net::FAILED => -error.max(1),
+                            super::net::CONNECTING => EAGAIN,
+                            _ => EAGAIN,
+                        };
+                    }
                 }
+                super::sockets::touch(slot);
                 got
             }
             Kind::Udp { replies, slot, .. } => {

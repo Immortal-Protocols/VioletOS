@@ -30,6 +30,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 from plain_path import plain
+import violet_build_cas as cas
 BOARD = ROOT / "platform/sel4/board"
 MANIFEST = HERE / "delta.json"
 SHARED = HERE.parent / "delta.json"
@@ -219,11 +220,180 @@ def cores(target):
 GIC_FRAMES = {"VIOLET_GIC_FRAMES": "0x100000"}
 
 
+def _kernel_cas_key(manifest, parent, target, stock, clang_bin, py):
+    stock_sha = cas.sha256_file(stock) if target == "moto" else ""
+    if target == "moto":
+        expected_pin = next((e.get("handset", {}).get("factory_boot_sha256") for e in manifest["added"].values() if e.get("handset", {}).get("factory_boot_sha256")), None)
+        if not expected_pin or stock_sha != expected_pin:
+            sys.exit("Kernel delta check failed: the factory boot image is not the one kernel/sel4/aarch64/delta.json pins")
+    archive = parent.ensure_archive(parent.KERNEL)
+    dtc_archive = parent.ensure_archive(parent.DTC)
+    board_files = [
+        HERE / "config.cmake", HERE / "build.py", HERE.parent / "build.py", HERE.parent / "delta.py",
+        MANIFEST, SHARED, BOARD / "gic-single-core.py", BOARD / "qemu.dts", BOARD / "kernel-overlay.dts",
+        BOARD / "moto-radio-memory.dts", BOARD / "moto64-memory.dts", BOARD / "qemu64-memory.dts",
+        BOARD / "wifi/table.h", BOARD / "wifi/invoke.h", BOARD / "wifi/power.h",
+    ]
+    parts = [
+        "kernel64-v1",
+        target,
+        cores(target),
+        GIC_FRAMES["VIOLET_GIC_FRAMES"],
+        os.environ.get("VIOLET_MCS", ""),
+        stock_sha,
+        cas.sha256_file(archive),
+        cas.sha256_file(dtc_archive),
+        cas.tool_version(clang_bin, "--version"),
+        cas.tool_version("cmake", "--version"),
+        cas.tool_version("ninja", "--version"),
+        cas.tool_version(py, "--version"),
+        cas.tool_version("dtc", "--version") if target == "moto" else "",
+    ]
+    for p in board_files:
+        parts.append(f"{p.name}:{cas.sha256_file(p)}")
+    for rel, digest in sorted(manifest["sources"].items()):
+        parts.append(f"{rel}:{digest}:{cas.sha256_file(ROOT / rel)}")
+    return hashlib.sha256("\0".join(parts).encode()).hexdigest()[:20], archive
+
+
+def _cas_meta_valid(cas_dir):
+    meta_path = cas_dir / "manifest.json"
+    if not meta_path.is_file():
+        return None
+    try:
+        meta = json.loads(meta_path.read_text())
+        for rel, digest in meta.get("files", []):
+            p = cas_dir / rel
+            if not p.is_file() or cas.sha256_file(p) != digest:
+                return None
+        return meta
+    except Exception:
+        return None
+
+
+def _save_kernel_cas(cas_dir, src_plain, kernel_plain, cc_bin):
+    import shlex
+    cmds = subprocess.check_output(["ninja", "-C", kernel_plain, "-t", "commands", "sel4"], text=True).splitlines()
+    line = next(s for s in cmds if " -c " in s and s.endswith("/sel4_bootinfo.c"))
+    args = shlex.split(line)
+    raw_incs = [a[2:] for a in args if a.startswith("-I") and ("libsel4" in a or "autoconf" in a or "gen_config" in a)]
+    with __import__("tempfile").TemporaryDirectory(dir=cas_dir.parent) as tmp:
+        stage = Path(tmp)
+        k_stage = stage / "kernel"
+        s_stage = stage / "libsel4_src"
+        k_stage.mkdir()
+        s_stage.mkdir()
+        shutil.copy2(kernel_plain / "kernel.elf", k_stage / "kernel.elf")
+        shutil.copy2(kernel_plain / "CMakeCache.txt", k_stage / "CMakeCache.txt")
+        k_res = str(kernel_plain.resolve())
+        s_res = str((src_plain / "libsel4").resolve())
+        inc_specs = []
+        for inc in raw_incs:
+            inc_path = Path(inc).resolve()
+            if not inc_path.is_dir():
+                continue
+            inc_res = str(inc_path)
+            if inc_res == k_res or inc_res.startswith(k_res + "/"):
+                rel = os.path.relpath(inc_res, k_res)
+                inc_specs.append(["kernel", rel])
+                shutil.copytree(inc_path, k_stage / rel, symlinks=True, dirs_exist_ok=True)
+            elif inc_res == s_res or inc_res.startswith(s_res + "/"):
+                rel = os.path.relpath(inc_res, s_res)
+                inc_specs.append(["libsel4_src", rel])
+                shutil.copytree(inc_path, s_stage / rel, symlinks=True, dirs_exist_ok=True)
+        for extra in ("gen_config", "autoconf"):
+            if (kernel_plain / extra).is_dir():
+                shutil.copytree(kernel_plain / extra, k_stage / extra, symlinks=True, dirs_exist_ok=True)
+        files = [[str(p.relative_to(stage)), cas.sha256_file(p)] for p in sorted(stage.rglob("*")) if p.is_file()]
+        meta = {
+            "kernel_sha256": cas.sha256_file(k_stage / "kernel.elf"),
+            "cc": str(cc_bin),
+            "inc_specs": inc_specs,
+            "files": files,
+        }
+        (stage / "manifest.json").write_text(json.dumps(meta, indent=1) + "\n")
+        if cas_dir.exists():
+            shutil.rmtree(cas_dir)
+        os.replace(stage, cas_dir)
+        return meta
+
+
+def _ensure_build_tools_on_path():
+    """Ensure cmake/ninja (Android SDK CMake fallback on macOS) are discoverable via PATH."""
+    import shutil
+    extra = []
+    for tool in ("cmake", "ninja"):
+        if not shutil.which(tool):
+            found = next(
+                iter(sorted((Path.home() / "Library/Android/sdk/cmake").glob(f"*/bin/{tool}"), reverse=True)),
+                None,
+            )
+            if found:
+                extra.append(str(found.parent))
+    if extra:
+        cur = os.environ.get("PATH", "")
+        os.environ["PATH"] = os.pathsep.join([*dict.fromkeys(extra), *([cur] if cur else [])])
+
+
+def _write_compat_build_ninja(out_kernel, k_plain, clang_bin, resolved_incs):
+    """Materialize minimal build.ninja for callers such as services/check_aarch64.py (`ninja -t commands sel4`)."""
+    import shlex
+    bootinfo = next((k_plain / "libsel4_src").glob("**/sel4_bootinfo.c"), k_plain / "libsel4_src/src/sel4_bootinfo.c")
+    flags = shlex.join(resolved_incs)
+    content = (
+        "# Generated by VioletOS kernel64 CAS for libsel4 command introspection\n"
+        "rule cc\n"
+        f"  command = {shlex.quote(str(clang_bin))} {flags} -o $out -c $in\n"
+        f"build sel4_bootinfo.o: cc {shlex.quote(str(bootinfo))}\n"
+        "build sel4: phony sel4_bootinfo.o\n"
+    )
+    ninja_file = out_kernel / "build.ninja"
+    if not ninja_file.is_file() or ninja_file.read_text() != content:
+        ninja_file.write_text(content)
+
+
+def _materialize_kernel_cas(cas_dir, meta, out, clang_bin, cas_key):
+    out_kernel = out / "kernel"
+    stamp = out_kernel / ".violet-cas-key"
+    tools_json = out_kernel / "violet-kernel-tools.json"
+    elf = out_kernel / "kernel.elf"
+    k_plain = plain(out_kernel)
+    resolved_incs = [
+        "-I" + str((k_plain / rel) if kind == "kernel" else (k_plain / "libsel4_src" / rel))
+        for kind, rel in meta["inc_specs"]
+    ]
+    if (
+        stamp.is_file()
+        and stamp.read_text() == cas_key
+        and elf.is_file()
+        and cas.sha256_file(elf) == meta["kernel_sha256"]
+        and tools_json.is_file()
+        and (out_kernel / "build.ninja").is_file()
+        and all(Path(i[2:]).is_dir() for i in resolved_incs)
+    ):
+        existing = json.loads(tools_json.read_text())
+        if existing.get("cc") == str(clang_bin) and existing.get("incs") == resolved_incs:
+            _write_compat_build_ninja(out_kernel, k_plain, clang_bin, resolved_incs)
+            return k_plain
+    cas.apfs_clone_tree(cas_dir / "kernel", out_kernel)
+    cas.apfs_clone_tree(cas_dir / "libsel4_src", out_kernel / "libsel4_src")
+    k_plain = plain(out_kernel)
+    resolved_incs = [
+        "-I" + str((k_plain / rel) if kind == "kernel" else (k_plain / "libsel4_src" / rel))
+        for kind, rel in meta["inc_specs"]
+    ]
+    (out_kernel / "violet-kernel-tools.json").write_text(json.dumps({"cc": str(clang_bin), "incs": resolved_incs}) + "\n")
+    _write_compat_build_ninja(out_kernel, k_plain, clang_bin, resolved_incs)
+    (out_kernel / ".violet-cas-key").write_text(cas_key)
+    return k_plain
+
+
 def build(out, target="qemu", stock=None):
     """Build into `out`; returns the CMake build directory (kernel.elf and libsel4 headers).
     `target` "moto" builds the handset kernel from the factory boot image `stock`."""
     if target not in ("qemu", "moto") or (target == "moto") != (stock is not None):
         sys.exit("kernel/sel4/aarch64: target qemu, or moto with the factory boot image")
+    _ensure_build_tools_on_path()
     parent = _module("violet_kernel_build", HERE.parent / "build.py")
     ndk = Path(os.environ.get("ANDROID_NDK_HOME", Path.home() / "Library/Android/sdk/ndk/28.2.13676358"))
     bins = list(ndk.glob("toolchains/llvm/prebuilt/*/bin/clang"))
@@ -232,62 +402,63 @@ def build(out, target="qemu", stock=None):
     py = ROOT / "build/sel4/venv/bin/python3"
     if not py.exists():
         sys.exit("Run make setup once to install the kernel build's Python dependencies.")
+    manifest = load()
+    errors = source_errors(manifest)
+    if errors:
+        sys.exit("Kernel delta check failed (kernel/sel4/aarch64/delta.json):\n  " + "\n  ".join(errors))
+    cas_key, archive = _kernel_cas_key(manifest, parent, target, stock, bins[0], py)
+    cas_entry = cas.cas_dir(ROOT, "kernel64", cas_key)
+    out.mkdir(parents=True, exist_ok=True)
+    meta = _cas_meta_valid(cas_entry)
+    if meta is not None:
+        with (out / "build.lock").open("a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            return _materialize_kernel_cas(cas_entry, meta, out, bins[0], cas_key)
+
     env = os.environ.copy()
     env.update(PATH=os.pathsep.join([str(py.parent), str(bins[0].parent), env["PATH"]]),
                CMAKE_POLICY_VERSION_MINIMUM="3.5")
-    out.mkdir(parents=True, exist_ok=True)
-    with (out / "build.lock").open("a+") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        src = out / "upstream"
-        parent.source(parent.KERNEL, src)
-        base = handset_tree(stock) if target == "moto" else None
-        prepare(src, base)
-        enforce_tree(src, parent.BUILD / "downloads" / (parent.KERNEL[0] + ".tar.gz"),
-                     handset_base(stock, base) if target == "moto" else None)
-        # seL4's CMake writes the linker script's path into a flags string
-        # unquoted: a build folder with a space in its path cannot link, so CMake
-        # gets the folders through links without one (tools/plain_path.py).
-        # (The venv's folder, not its python: a python run through a link of its own is not in the venv.)
-        src, kernel, py = plain(src), plain(out / "kernel"), plain(py.parents[1]) / "bin" / py.name
-        cache = kernel / "CMakeCache.txt"
-        if cache.exists() and f"CMAKE_CACHEFILE_DIR:INTERNAL={kernel}\n" not in cache.read_text():
-            shutil.rmtree(out / "kernel")   # configured through the other path: CMake refuses to reuse it
-        (out / "kernel").mkdir(exist_ok=True)
-        subprocess.run([
-            "cmake", "-GNinja", "-S", src, "-B", kernel, "-DCMAKE_TOOLCHAIN_FILE=" + str(src / "llvm.cmake"),
-            "-DTRIPLE=aarch64-none-elf", "-DPYTHON3=" + str(py), "-DKernelPlatform=ellis",
-            "-DKernelSel4Arch=aarch64", "-DKernelIsMCS=OFF", "-DKernelPrinting=OFF",
-            "-DKernelDebugBuild=OFF", "-DKernelVerificationBuild=OFF",
-            # User level reads the virtual counter. The EL0 physical timer is
-            # not exported to every thread (any app could cancel or move
-            # another's wake-up): ellis-timer.patch gives it to flagged threads only.
-            "-DKernelArmExportVCNTUser=ON", "-DKernelArmExportPTMRUser=OFF",
-            # SMP: every core of the board (cores()); the loader starts them.
-            "-DKernelMaxNumNodes=" + cores(target),
-            # The VioletOS supervisor maps every device window in 4 KiB or
-            # 2 MiB frames (AArch64 has no 64 KiB or 1 MiB pages), about 6000
-            # capabilities on QEMU: a 2^16-slot root CNode (2 MiB) holds them.
-            "-DKernelRootCNodeSizeBits=16",
-            # EL1 kernel: QEMU virt without virtualization starts there; on
-            # the handset the loader drops from EL2 to EL1 (boot/loader/loader64.S).
-            "-DKernelArmHypervisorSupport=OFF",
-            # The handset: the 13 MHz timer (src/plat/ellis/config.cmake).
-            "-DVioletHandsetBoard=" + ("ON" if target == "moto" else "OFF")], env=env, check=True)
-        # The effective configuration, defaults included, differs from the
-        # nearest verified one exactly as delta.json says.
-        enforce_configuration((kernel / "CMakeCache.txt").read_text(), parent.BUILD / "downloads" / (parent.KERNEL[0] + ".tar.gz"))
-        generated = ["include/sel4/" + f for f in ["shared_types_gen.h", "syscall.h", "invocation.h"]]
-        generated += ["include/interfaces/sel4_client.h", "arch_include/arm/sel4/arch/invocation.h",
-                      "sel4_arch_include/aarch64/sel4/sel4_arch/invocation.h",
-                      "sel4_arch_include/aarch64/sel4/sel4_arch/types_gen.h"]
-        subprocess.run(["ninja", "-C", kernel, "kernel.elf", *["libsel4/" + f for f in generated]], env=env, check=True)
-        # Secure-monitor calls only in the handset's listed stubs; none on QEMU.
-        listing = subprocess.check_output([bins[0].with_name("llvm-objdump"), "-d", kernel / "kernel.elf"], text=True)
-        allowed = set(load()["smc"]["functions"]) if target == "moto" else set()
-        sites = set(map(str, delta.smc_sites(listing))) - allowed
-        if sites:
-            sys.exit("Kernel delta check failed: SMC instruction in " + ", ".join(sorted(sites)))
-        return kernel
+    with cas.cas_lock(cas_entry.parent / f".{cas_key}.lock"):
+        meta = _cas_meta_valid(cas_entry)
+        if meta is not None:
+            with (out / "build.lock").open("a+") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                return _materialize_kernel_cas(cas_entry, meta, out, bins[0], cas_key)
+        with (out / "build.lock").open("a+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            src = out / "upstream"
+            parent.source(parent.KERNEL, src)
+            base = handset_tree(stock) if target == "moto" else None
+            prepare(src, base)
+            enforce_tree(src, archive, handset_base(stock, base) if target == "moto" else None)
+            src, kernel, py = plain(src), plain(out / "kernel"), plain(py.parents[1]) / "bin" / py.name
+            cache = kernel / "CMakeCache.txt"
+            if cache.exists() and f"CMAKE_CACHEFILE_DIR:INTERNAL={kernel}\n" not in cache.read_text():
+                shutil.rmtree(out / "kernel")
+            (out / "kernel").mkdir(exist_ok=True)
+            subprocess.run([
+                "cmake", "-GNinja", "-S", src, "-B", kernel, "-DCMAKE_TOOLCHAIN_FILE=" + str(src / "llvm.cmake"),
+                "-DTRIPLE=aarch64-none-elf", "-DPYTHON3=" + str(py), "-DKernelPlatform=ellis",
+                "-DKernelSel4Arch=aarch64", "-DKernelIsMCS=OFF", "-DKernelPrinting=OFF",
+                "-DKernelDebugBuild=OFF", "-DKernelVerificationBuild=OFF",
+                "-DKernelArmExportVCNTUser=ON", "-DKernelArmExportPTMRUser=OFF",
+                "-DKernelMaxNumNodes=" + cores(target),
+                "-DKernelRootCNodeSizeBits=16",
+                "-DKernelArmHypervisorSupport=OFF",
+                "-DVioletHandsetBoard=" + ("ON" if target == "moto" else "OFF")], env=env, check=True)
+            enforce_configuration((kernel / "CMakeCache.txt").read_text(), archive)
+            generated = ["include/sel4/" + f for f in ["shared_types_gen.h", "syscall.h", "invocation.h"]]
+            generated += ["include/interfaces/sel4_client.h", "arch_include/arm/sel4/arch/invocation.h",
+                          "sel4_arch_include/aarch64/sel4/sel4_arch/invocation.h",
+                          "sel4_arch_include/aarch64/sel4/sel4_arch/types_gen.h"]
+            subprocess.run(["ninja", "-C", kernel, "kernel.elf", *["libsel4/" + f for f in generated]], env=env, check=True)
+            listing = subprocess.check_output([bins[0].with_name("llvm-objdump"), "-d", kernel / "kernel.elf"], text=True)
+            allowed = set(manifest["smc"]["functions"]) if target == "moto" else set()
+            sites = set(map(str, delta.smc_sites(listing))) - allowed
+            if sites:
+                sys.exit("Kernel delta check failed: SMC instruction in " + ", ".join(sorted(sites)))
+            meta = _save_kernel_cas(cas_entry, src, kernel, bins[0])
+            return _materialize_kernel_cas(cas_entry, meta, out, bins[0], cas_key)
 
 
 def main():

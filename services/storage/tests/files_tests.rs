@@ -164,9 +164,10 @@ fn cut_everywhere(work: &dyn Fn(&mut Store, &mut dyn FnMut(&mut Store))) -> Resu
     work(&mut s, &mut |s| states.push((dev.log_len(), all(s))));
     let base = dev.0.borrow().base.clone();
     let log = std::mem::take(&mut dev.0.borrow_mut().log);
-    let mut failure = None;
-    let images = sweep(&base, &log, |cut, image| {
-        if failure.is_some() {
+    let failure = std::sync::Mutex::new(None::<String>);
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let images = sweep_par(&base, &log, |cut, image| {
+        if failed.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
         let mut s = Store::new(&TestDisk::from_image(image));
@@ -174,19 +175,27 @@ fn cut_everywhere(work: &dyn Fn(&mut Store, &mut dyn FnMut(&mut Store))) -> Resu
         let now = match (s.list(OPEN), s.list(3)) {
             (Ok(a), Ok(b)) => (a, b),
             _ => {
-                failure = Some(format!("cut {cut}: a file does not read back"));
+                let mut guard = failure.lock().unwrap();
+                if guard.is_none() {
+                    *guard = Some(format!("cut {cut}: a file does not read back"));
+                }
+                failed.store(true, std::sync::atomic::Ordering::Relaxed);
                 return;
             }
         };
         if now != states[done].1 && states.get(done + 1).map_or(true, |st| now != st.1) {
-            failure = Some(format!("cut at device operation {cut} of {}: the files are neither those of step {done} nor of the next", log.len()));
+            let mut guard = failure.lock().unwrap();
+            if guard.is_none() {
+                *guard = Some(format!("cut at device operation {cut} of {}: the files are neither those of step {done} nor of the next", log.len()));
+            }
+            failed.store(true, std::sync::atomic::Ordering::Relaxed);
             return;
         }
         // And the store still works.
         s.replace(OPEN, "after", b"still works").unwrap();
         assert_eq!(s.list(OPEN).unwrap()["after"], b"still works");
     });
-    match failure {
+    match failure.into_inner().unwrap() {
         Some(e) => Err(e),
         None => Ok(images),
     }

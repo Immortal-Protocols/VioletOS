@@ -14,6 +14,7 @@ to Tier 0 deterministic rules.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -24,6 +25,14 @@ import tempfile
 import urllib.error
 import urllib.request
 from pathlib import Path
+
+from mac_build_utils import (
+    clear_xattrs,
+    clone_dir,
+    clone_file,
+    sha256_file,
+    sha256_tree_manifest,
+)
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 LOCK_PATH = SCRIPT_DIR / "shield_models.lock.json"
@@ -52,50 +61,39 @@ def load_lock(lock_path: Path = LOCK_PATH) -> dict:
     return json.loads(lock_path.read_text(encoding="utf-8"))
 
 
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
 def has_required_staged_assets(root: Path) -> bool:
     return all((root / rel).is_file() for rel in REQUIRED_STAGED_FILES)
 
 
-def newest_mtime(path: Path) -> float:
-    if path.is_file():
-        return path.stat().st_mtime
-    newest = path.stat().st_mtime
-    for child in path.rglob("*"):
-        try:
-            mt = child.stat().st_mtime
-        except OSError:
-            continue
-        if mt > newest:
-            newest = mt
-    return newest
-
-
 def copy_clean(src: Path, dst: Path) -> None:
-    if dst.exists() or dst.is_symlink():
-        if dst.is_dir() and not dst.is_symlink():
-            shutil.rmtree(dst)
-        else:
-            dst.unlink()
-    dst.parent.mkdir(parents=True, exist_ok=True)
     if src.is_dir():
-        shutil.copytree(src, dst, ignore=shutil.ignore_patterns(".DS_Store"))
+        clone_dir(src, dst)
+        ds = dst / ".DS_Store"
+        if ds.exists():
+            ds.unlink()
     else:
-        shutil.copy2(src, dst)
+        clone_file(src, dst)
 
 
-def sync_if_newer(src: Path, dst: Path) -> bool:
-    if dst.exists() and newest_mtime(dst) >= newest_mtime(src):
-        return False
-    copy_clean(src, dst)
-    return True
+def _coremlc_env_key() -> str:
+    parts = []
+    for cmd in (["xcrun", "coremlc", "version"], ["xcrun", "--show-sdk-version"]):
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        parts.append(r.stdout.strip() if r.returncode == 0 else "unknown")
+    return "|".join(parts)
+
+
+def _staged_assets_key(stage_dir: Path, lock_path: Path = LOCK_PATH) -> str:
+    h = hashlib.sha256()
+    if lock_path.is_file():
+        h.update(sha256_file(lock_path).encode("utf-8"))
+    for rel in REQUIRED_STAGED_FILES:
+        p = stage_dir / rel
+        h.update(f"\n{rel}:{sha256_file(p) if p.is_file() else 'missing'}".encode("utf-8"))
+    fixtures = stage_dir / "ShieldFixtures.json"
+    if fixtures.is_file():
+        h.update(f"\nShieldFixtures.json:{sha256_file(fixtures)}".encode("utf-8"))
+    return h.hexdigest()
 
 
 def remove_bundled_assets(resources_dir: Path) -> None:
@@ -113,10 +111,11 @@ def copy_staged_tree(src_root: Path, dst_root: Path) -> None:
     for name in ("VioletShieldEmbedder.mlpackage", "VioletShieldHead.mlpackage", "ShieldTokenizer"):
         src = src_root / name
         if src.is_dir():
-            sync_if_newer(src, dst_root / name)
+            copy_clean(src, dst_root / name)
     fixtures = src_root / "ShieldFixtures.json"
     if fixtures.is_file():
-        sync_if_newer(fixtures, dst_root / "ShieldFixtures.json")
+        copy_clean(fixtures, dst_root / "ShieldFixtures.json")
+    clear_xattrs(dst_root)
 
 
 def verify_cache_file(path: Path, entry: dict) -> bool:
@@ -166,14 +165,21 @@ def stage_assets(
     require: bool = False,
     lock_path: Path = LOCK_PATH,
 ) -> bool:
-    if has_required_staged_assets(stage_dir):
-        return True
+    lock = load_lock(lock_path)
+    repo = lock["repo"]
+    revision = lock["revision"]
+    url_template = lock["url_template"]
+    lock_sha = sha256_file(lock_path) if lock_path.is_file() else ""
+    stamp_path = stage_dir / ".stage-lock-stamp.json"
 
     override = os.environ.get("VIOLET_SHIELD_ASSETS", "").strip()
     if override:
         override_dir = Path(override)
         if has_required_staged_assets(override_dir):
-            copy_staged_tree(override_dir, stage_dir)
+            override_key = _staged_assets_key(override_dir, lock_path)
+            if not (has_required_staged_assets(stage_dir) and _staged_assets_key(stage_dir, lock_path) == override_key):
+                copy_staged_tree(override_dir, stage_dir)
+                stamp_path.unlink(missing_ok=True)
             return True
         msg = f"VIOLET_SHIELD_ASSETS={override_dir} is missing required Shield Core ML files"
         if require:
@@ -181,10 +187,22 @@ def stage_assets(
         print(f"warning: {msg}; continuing with Tier 0 rules-only fallback.", file=sys.stderr)
         return False
 
-    lock = load_lock(lock_path)
-    repo = lock["repo"]
-    revision = lock["revision"]
-    url_template = lock["url_template"]
+    if has_required_staged_assets(stage_dir):
+        # Preserve locally trained assets (`make shield-train`) that were not staged from lockfile cache;
+        # otherwise re-verify staged assets against the lockfile revision, lock SHA-256, and file SHAs.
+        if not stamp_path.is_file():
+            return True
+        try:
+            prev = json.loads(stamp_path.read_text(encoding="utf-8"))
+        except ValueError:
+            prev = {}
+        if (
+            prev.get("revision") == revision
+            and prev.get("lock_sha256") == lock_sha
+            and prev.get("stage_key") == _staged_assets_key(stage_dir, lock_path)
+        ):
+            return True
+
     cache_base = cache_root or Path(os.environ.get("VIOLET_SHIELD_CACHE", str(DEFAULT_CACHE_ROOT)))
     rev_cache = cache_base / revision
 
@@ -215,29 +233,65 @@ def stage_assets(
                 return False
 
     copy_staged_tree(rev_cache, stage_dir)
-    return has_required_staged_assets(stage_dir)
+    if not has_required_staged_assets(stage_dir):
+        return False
+    stamp_path.write_text(
+        json.dumps(
+            {
+                "revision": revision,
+                "lock_sha256": lock_sha,
+                "stage_key": _staged_assets_key(stage_dir, lock_path),
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return True
 
 
-def compile_models(stage_dir: Path) -> Path:
+def compile_models(stage_dir: Path, lock_path: Path = LOCK_PATH) -> tuple[Path, str]:
     compiled_dir = stage_dir / "compiled"
     compiled_dir.mkdir(parents=True, exist_ok=True)
-    for model in MODEL_NAMES:
+    stamp_path = compiled_dir / ".compile-stamp.json"
+    env_key = _coremlc_env_key()
+    pkg_keys = {m: sha256_tree_manifest(stage_dir / f"{m}.mlpackage") for m in MODEL_NAMES}
+    full_key = hashlib.sha256(
+        json.dumps({"env": env_key, "pkgs": pkg_keys}, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+
+    if stamp_path.is_file():
+        try:
+            stamp = json.loads(stamp_path.read_text(encoding="utf-8"))
+            if (
+                stamp.get("compile_key") == full_key
+                and all((compiled_dir / f"{m}.mlmodelc").is_dir() for m in MODEL_NAMES)
+            ):
+                return compiled_dir, full_key
+        except ValueError:
+            pass
+
+    def _compile_one(model: str) -> None:
         pkg = stage_dir / f"{model}.mlpackage"
         out_c = compiled_dir / f"{model}.mlmodelc"
-        if out_c.is_dir() and newest_mtime(out_c) >= newest_mtime(pkg):
-            continue
         with tempfile.TemporaryDirectory(prefix=f".compile-{model}.", dir=str(compiled_dir)) as tmp_dir:
-            subprocess.run(
-                ["xcrun", "coremlc", "compile", str(pkg), tmp_dir],
-                check=True,
-            )
+            subprocess.run(["xcrun", "coremlc", "compile", str(pkg), tmp_dir], check=True)
             built = Path(tmp_dir) / f"{model}.mlmodelc"
             if not built.is_dir():
                 raise SystemExit(f"coremlc did not produce {built}")
             if out_c.exists():
                 shutil.rmtree(out_c)
             shutil.move(str(built), str(out_c))
-    return compiled_dir
+        clear_xattrs(out_c)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(MODEL_NAMES)) as pool:
+        list(pool.map(_compile_one, MODEL_NAMES))
+
+    stamp_path.write_text(
+        json.dumps({"compile_key": full_key, "env": env_key, "pkgs": pkg_keys}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return compiled_dir, full_key
 
 
 def bundle_assets(
@@ -265,13 +319,45 @@ def bundle_assets(
         remove_bundled_assets(resources_dir)
         return 0
 
-    compiled_dir = compile_models(stage_dir)
-    for model in MODEL_NAMES:
-        sync_if_newer(compiled_dir / f"{model}.mlmodelc", resources_dir / f"{model}.mlmodelc")
-    sync_if_newer(stage_dir / "ShieldTokenizer", resources_dir / "ShieldTokenizer")
+    compiled_dir, compile_key = compile_models(stage_dir, lock_path=lock_path)
+    tok_key = sha256_tree_manifest(stage_dir / "ShieldTokenizer")
     fixtures = stage_dir / "ShieldFixtures.json"
+    fix_key = sha256_file(fixtures) if fixtures.is_file() else ""
+    bundle_key = hashlib.sha256(f"{compile_key}|{tok_key}|{fix_key}".encode("utf-8")).hexdigest()
+
+    stamps_file = compiled_dir / ".bundle-stamps.json"
+    res_key = str(resources_dir.resolve())
+    stamps: dict[str, dict] = {}
+    if stamps_file.is_file():
+        try:
+            stamps = json.loads(stamps_file.read_text(encoding="utf-8"))
+        except ValueError:
+            stamps = {}
+
+    head_dst = resources_dir / "VioletShieldHead.mlmodelc"
+    required_present = all(
+        (resources_dir / item).exists()
+        for item in ("VioletShieldEmbedder.mlmodelc", "VioletShieldHead.mlmodelc", "ShieldTokenizer")
+    ) and (not fixtures.is_file() or (resources_dir / "ShieldFixtures.json").is_file())
+    prev = stamps.get(res_key, {})
+    if (
+        required_present
+        and prev.get("bundle_key") == bundle_key
+        and prev.get("head_manifest") == sha256_tree_manifest(head_dst)
+    ):
+        return 0
+
+    for model in MODEL_NAMES:
+        copy_clean(compiled_dir / f"{model}.mlmodelc", resources_dir / f"{model}.mlmodelc")
+    copy_clean(stage_dir / "ShieldTokenizer", resources_dir / "ShieldTokenizer")
     if fixtures.is_file():
-        sync_if_newer(fixtures, resources_dir / "ShieldFixtures.json")
+        copy_clean(fixtures, resources_dir / "ShieldFixtures.json")
+    clear_xattrs(resources_dir)
+    stamps[res_key] = {
+        "bundle_key": bundle_key,
+        "head_manifest": sha256_tree_manifest(head_dst),
+    }
+    stamps_file.write_text(json.dumps(stamps, indent=2) + "\n", encoding="utf-8")
     return 0
 
 

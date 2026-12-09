@@ -12,9 +12,26 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
 import bundle_emulator as be
+import mac_build_utils as mbu
 
 
 class BundleEmulatorTests(unittest.TestCase):
+    def test_macho_parser_rejects_non_macho_and_matches_otool(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_class = Path(tmp) / "Fake.class"
+            # Java .class magic shares 0xCAFEBABE with FAT Mach-O
+            fake_class.write_bytes(b"\xca\xfe\xba\xbe\x00\x00\x00\x3d" + b"\x00" * 64)
+            self.assertIsNone(mbu.inspect_macho(fake_class))
+        sys_bin = Path("/usr/bin/true")
+        if sys_bin.is_file():
+            import re, subprocess
+            got = mbu.inspect_macho(sys_bin)
+            self.assertIsNotNone(got)
+            archs = subprocess.check_output(["lipo", "-archs", str(sys_bin)], text=True).split()
+            self.assertEqual(got["archs"], archs)
+            otool_l = subprocess.check_output(["otool", "-L", str(sys_bin)], text=True).splitlines()[1:]
+            libs = [l.strip().split(" (")[0] for l in otool_l if l.strip()]
+            self.assertEqual(got["libs"], libs)
     def test_lockfile_structure_and_pins(self) -> None:
         lock = be.load_lockfile()
         self.assertEqual(lock["schema_version"], 1)
