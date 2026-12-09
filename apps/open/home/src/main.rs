@@ -335,7 +335,7 @@ fn close_search(pull: &mut Option<pull::Pull>, c: &mut Canvas, home: &mut bento:
 
 /// (9 Dec) The agent's key laid again over what a tile pressed or landing drew into `r` by itself
 /// at Home's foot (key.rs: its fade blended once over what is there).
-fn over_key(c: &mut Canvas, home: &bento::Home, s: &ui::State, r: Rect) {
+fn over_key_only(c: &mut Canvas, home: &bento::Home, s: &ui::State, r: Rect) {
     let part = r.intersect(key::area());
     if part.is_empty() || !home.key_stands(s) {
         return;
@@ -344,6 +344,22 @@ fn over_key(c: &mut Canvas, home: &bento::Home, s: &ui::State, r: Rect) {
     c.set_clip(previous.intersect(part));
     home.draw_agent_key(c, s);
     c.set_clip(previous);
+}
+
+/// (9 Dec) What stands still at Home's foot laid again over what a tile drew into `r` by itself:
+/// the agent's key, and the first-run card (it stood over a pressed or landing tile's corner
+/// with the tile's own pixels through it).
+fn over_key(c: &mut Canvas, home: &bento::Home, s: &ui::State, r: Rect) {
+    over_key_only(c, home, s, r);
+    if s.setup_shown() {
+        let part = r.intersect(bento::Home::setup_card_rect());
+        if !part.is_empty() {
+            let previous = c.clip();
+            c.set_clip(previous.intersect(part));
+            home.draw_setup(c, s);
+            c.set_clip(previous);
+        }
+    }
 }
 
 /// Present `r`, with the glass over the top as Home has it now.
@@ -434,6 +450,14 @@ fn move_tiles(c: &mut Canvas, home: &bento::Home, s: &ui::State, fonts: &Fonts, 
         // fade is drawn anew, and the rows it was blended into that moved up out of it
         if home.key_stands(s) {
             foot = foot.union(Rect::new(0, (key::area().y0 - shift.max(0)).max(0), r.x1, r.y1));
+        }
+        // (9 Dec) the first-run card ("Connect Wi-Fi") stands still at the foot too: the rows it
+        // was in were copied up (or down) with the tiles, and showed it again and again on the
+        // phone as Home scrolled. Its rows, and those it was copied into, are drawn anew
+        if s.setup_shown() {
+            let card = bento::Home::setup_card_rect();
+            let n = shift.abs();
+            foot = foot.union(Rect::new(0, (card.y0 - n).max(r.y0), r.x1, (card.y1 + n).min(r.y1)));
         }
         for part in [strip, foot] {
             c.set_clip(part);
