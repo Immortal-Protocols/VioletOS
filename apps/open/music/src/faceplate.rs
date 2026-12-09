@@ -131,8 +131,6 @@ pub enum Action {
     PlayRow(usize),
     /// (Studio) Play a track found by the search (its id), its genre after it, and open the player.
     PlayTrack(String),
-    /// (Studio) Play the favourites from the first, and open the player (Favourites' heart key).
-    PlayFavourites,
     /// Toggle favorite on a specific track ID (persisted + synced to Mac Locomo).
     ToggleFavorite(String),
     /// Toggle favorite on the currently playing track.
@@ -219,6 +217,9 @@ enum Drag {
     /// The strip at the left edge of a page that came in from the right: it draws the page
     /// back (os/pane.js grip). True when the list lies under it (a vertical move scrolls it).
     Edge(bool),
+    /// (Studio, 9 Dec item 42) Music's two places carried sideways by a finger, the places' white
+    /// tile with them (faceplate interactions.musicPlaces).
+    Swipe,
 }
 
 struct Down {
@@ -1109,12 +1110,20 @@ impl Music {
                     self.pressed = None;
                     drag = Drag::Scroll;
                 }
+                // (Studio) the places' pages sliding are caught where they are by a touch on them
+                if Self::s_swipes(s) && matches!(drag, Drag::Scroll) && self.s_catch() {
+                    self.pressed = None;
+                    drag = Drag::Swipe;
+                }
                 // a key is felt as it goes down, on the frame it is drawn down
                 if let Some(kind) = self.pressed.and_then(press_feel) {
                     fp::feel::haptic(kind);
                 }
                 // the grille, the player or a page on its way back is caught where it is
                 let mut from = 0.;
+                if drag == Drag::Swipe {
+                    from = self.s_pages_at();
+                }
                 if drag == Drag::Grille && self.leaving.is_none() {
                     self.swing.set(self.swing.value);
                     from = self.swing.value;
@@ -1135,7 +1144,12 @@ impl Music {
                     self.s_asked(at);
                     self.s_hold_line(true);
                 }
-                if drag == Drag::Volume {
+                if drag == Drag::Volume && Self::studio() {
+                    // (Studio's slider) held where it is: it greys and grows; only the finger's
+                    // travel moves it, a touch that does not move puts it where it was touched
+                    self.notches.start(s.volume.min(15) as f32 / 15.);
+                    self.s_volume_down(s);
+                } else if drag == Drag::Volume {
                     // the bar answers where the finger comes down: a step is felt (slider.js onTap)
                     let level = Self::volume_at(x);
                     self.notches.start(s.volume.min(15) as f32 / 15.);
@@ -1153,6 +1167,19 @@ impl Music {
                 }
                 match down.drag {
                     Drag::Scroll => {
+                        // (Studio) more sideways than down: the places' pages, not the list
+                        if !down.moved && Self::s_swipes(s) && dx.abs() > gesture::SLOP && dx.abs() > dy.abs() {
+                            down.drag = Drag::Swipe;
+                            down.moved = true;
+                            down.ox = dx.signum() * gesture::SLOP;
+                            down.from = self.st.thumb.value;
+                            self.pressed = None;
+                            self.scroll.cancel(now);
+                            let (from, travel) = (down.from, dx - down.ox);
+                            self.set_typing(false);
+                            self.s_carry_pages(from, travel);
+                            return asked;
+                        }
                         if !down.moved && dy.abs() > gesture::SLOP {
                             down.moved = true;
                             self.pressed = None;
@@ -1183,6 +1210,32 @@ impl Music {
                                 self.s_asked(want);
                             }
                             asked.push(Action::Seek(want));
+                        }
+                    }
+                    Drag::Swipe => {
+                        if !down.moved && dx.abs() > gesture::SLOP {
+                            down.moved = true;
+                            down.ox = dx.signum() * gesture::SLOP;
+                        }
+                        if down.moved {
+                            let (from, travel) = (down.from, dx - down.ox);
+                            self.s_carry_pages(from, travel);
+                        }
+                    }
+                    Drag::Volume if Self::studio() => {
+                        // (Studio's slider, drag axis x after the slop) the value moves by the
+                        // finger's travel along it
+                        if !down.moved && dx.abs() > gesture::SLOP {
+                            down.moved = true;
+                            down.ox = dx.signum() * gesture::SLOP;
+                        }
+                        if down.moved {
+                            let travel = dx - down.ox;
+                            let level = self.s_volume_drag(travel);
+                            self.notches.moved(level as f32 / 15.);
+                            if level != s.volume {
+                                asked.push(Action::Volume(level));
+                            }
                         }
                     }
                     Drag::Volume => {
@@ -1250,6 +1303,27 @@ impl Music {
                 if matches!(down.drag, Drag::Scale(_)) && Self::studio() {
                     // let go: the line, its knob and the time settle back
                     self.s_hold_line(false);
+                }
+                if down.drag == Drag::Volume && Self::studio() {
+                    // let go: it settles back; touched without moving, it goes where it was touched
+                    let tapped = (!down.moved).then(|| Self::volume_at(x));
+                    self.s_volume_up(tapped);
+                    if let Some(level) = tapped {
+                        fp::feel::haptic("tick");
+                        self.pressed = None;
+                        if level != s.volume {
+                            asked.push(Action::Volume(level));
+                        }
+                        return asked;
+                    }
+                }
+                if down.drag == Drag::Swipe {
+                    // let go: where the pages would come to rest chooses the place; caught and let
+                    // go still, they go on to the nearer one
+                    down.trail.add(fp::scroll::stamp(self.stamp, now), x, y);
+                    let (vx, _) = down.trail.velocity();
+                    self.s_let_pages_go(down.from, vx, down.moved);
+                    return asked;
                 }
                 if matches!(down.drag, Drag::Scroll | Drag::Edge(true)) && !down.moved {
                     self.scroll.cancel(now);

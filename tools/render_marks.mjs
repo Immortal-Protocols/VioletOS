@@ -3,7 +3,9 @@
 // design's own code, at the sizes the handset draws its pictures, kept as 8-bit coverage for the handset to lay its ink
 // with.
 //
-//   node tools/render_marks.mjs [--origin http://localhost:4410] [--set rough]
+//   node tools/render_marks.mjs [--origin http://localhost:4410] [--set rough] [--genres-only]
+//
+// --genres-only makes Music's drawings alone (pixels-112.bin) and leaves the other files as they are.
 //
 // What is made (JOBS below):
 //   apps/lib/violet/marks/pixels-64.bin    32 logical: Home's rows (ICON_LG), the Store's and Music's rows; their
@@ -36,14 +38,14 @@ import zlib from 'node:zlib';
 
 const a = process.argv.slice(2), opt = (n, d) => { const i = a.indexOf(`--${n}`); return i >= 0 ? a[i + 1] : d; };
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const ORIGIN = opt('origin', 'http://localhost:4410'), SET = opt('set', 'rough');
+const ORIGIN = opt('origin', 'http://localhost:4410'), SET = opt('set', 'rough'), GENRES_ONLY = a.includes('--genres-only');
 const NOT_IN_ROWS = ['build', 'plant', 'tree', 'bluetooth'];
 const JOBS = [
   { size: 32, out: 'apps/lib/violet/marks/pixels-64.bin', skip: NOT_IN_ROWS, drawnAtRest: true },
   { size: 48, out: 'apps/lib/violet/marks/pixels-96.bin', skip: ['tree', 'bluetooth'] },
   { size: 64, out: 'system/compositor/prompt-pictures.mkp', only: ['compass', 'maps', 'bluetooth'] },
 ];
-const SIZES = [...new Set(JOBS.map((j) => j.size))];
+const SIZES = GENRES_ONLY ? [] : [...new Set(JOBS.map((j) => j.size))];
 const GENRE_JOBS = [
   { size: 56, out: 'apps/lib/violet/marks/pixels-112.bin', genre: true }, // (.mx-gs: a genre's pill, faceplate 8157a77)
 ];
@@ -117,7 +119,8 @@ for (const S of SIZES) {
 // steps through genreSketch.seeds seeds (an <animate> of discrete values 4, 9, 14 …): a frame a seed, the filter's own
 // markup (SKETCH_FILTER) with the seed set in place of the animation, at `.mx-gs`, 56 in a genre's pill (faceplate
 // 8157a77; the genre tile's 88 and the page's 112 are gone from the design, so they are not made); overflow hidden, as an inline <svg> is.
-const genres = await run(`(async () => { const { GENRES } = await import('/os/genres.js'); const { INTERACTIONS } = await import('/os/interactions.js'); return { names: GENRES.map((g) => g.name), seeds: INTERACTIONS.genreSketch.seeds }; })()`);
+// (9 Dec, item 42) and Favourites' heart, drawn in the same hand beside them (genre-sketch.js `Favourites`)
+const genres = await run(`(async () => { const { GENRES } = await import('/os/genres.js'); const { INTERACTIONS } = await import('/os/interactions.js'); return { names: [...GENRES.map((g) => g.name), 'Favourites'], seeds: INTERACTIONS.genreSketch.seeds }; })()`);
 for (const job of GENRE_JOBS) {
   const S = job.size, M = 8, cell = S + 2 * M, count = genres.seeds;
   for (const name of genres.names) {
@@ -141,7 +144,7 @@ for (const job of GENRE_JOBS) {
 }
 ws.close(); chrome.kill();
 
-for (const job of [...JOBS, ...GENRE_JOBS]) {
+for (const job of [...(GENRES_ONLY ? [] : JOBS), ...GENRE_JOBS]) {
   const list = entries.filter((e) => !!e.genre === !!job.genre && e.side === job.size * DPR && (!job.only || job.only.includes(e.name)) && !(job.skip || []).includes(e.name));
   const parts = [Buffer.from('MKP2'), Buffer.from(new Uint16Array([list.length]).buffer)];
   for (const e of list) {
