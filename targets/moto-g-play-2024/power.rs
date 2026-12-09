@@ -67,6 +67,11 @@ const OBSERVER_20: usize = 0x0901_d000;
 /// 0x10000 * 0x2f = 0x020f0000, fogona_supervisor.h).
 const MOTOR_WRITE: usize = 0x0901_b000;
 const _: () = assert!(motor::MOTOR == 0x2f, "the pages mapped (fogona_supervisor.h) are APID 0x2f's");
+/// EE0's write channel for motor::DVDD, APID 0x95, PM6125 GPIO1: the front
+/// camera's 1.2 V DVDD enable (phys 0x01e00000 + 0x10000 * 0x95 =
+/// 0x02750000, fogona_supervisor.h). Its observer is in OBSERVER's page.
+const DVDD_WRITE: usize = 0x0901_e000;
+const _: () = assert!(motor::DVDD == 0x95, "the write channel mapped (fogona_supervisor.h) is APID 0x95's");
 /// The SPMI arbiter's core page, mapped read-only (phys 0x01c40000,
 /// fogona_supervisor.h): its version, its APID count and the APID-to-PPID
 /// table (motor.rs `Arbiter`).
@@ -93,8 +98,18 @@ fn observer_apid(apid: u8, register: u8) -> Option<u8> {
 /// Only ever called through motor.rs `bring_up` (behind its gate) and,
 /// once that found the motor ready, by `Motor::set`.
 fn motor_write(register: u8, byte: u8) -> u8 {
+    channel_write(MOTOR_WRITE, register, byte)
+}
+
+/// EXT_WRITEL of one byte on motor::DVDD's channel: only through motor.rs
+/// `bring_up_pin` (behind its gate) and `switch`, once that found it ready.
+fn dvdd_write(register: u8, byte: u8) -> u8 {
+    channel_write(DVDD_WRITE, register, byte)
+}
+
+fn channel_write(channel: usize, register: u8, byte: u8) -> u8 {
     unsafe {
-        let base = MOTOR_WRITE as *mut u32;
+        let base = channel as *mut u32;
         base.add(4).write_volatile(u32::from(byte));
         core::arch::asm!("dsb sy", options(nostack, preserves_flags));
         base.write_volatile(u32::from(register) << 4);
@@ -169,6 +184,44 @@ impl Motor {
         let r = self.survey.report(self.state, self.refusal);
         m.data.copy_from_slice(&r[..32]);
         m.tail.copy_from_slice(&r[32..]);
+    }
+}
+
+/// The front camera's DVDD enable (PM6125 GPIO1), switched for Camera
+/// (protocol.rs CAMERA_DVDD). Set up on Camera's first request, from the
+/// table the motor's bring-up read at boot; never written unless that table
+/// gives GPIO1 APID 0x95 alone and 0x95 is an LV/MV GPIO.
+struct Dvdd {
+    /// STATE_UNKNOWN until Camera first asks.
+    state: u8,
+    survey: motor::Survey,
+    refusal: Option<motor::Refusal>,
+}
+
+impl Hardware {
+    /// EXECUTE CAMERA_DVDD on/off from Camera: the level written and read
+    /// back; the reply's value the state, the pin's report in data and tail.
+    pub fn camera_dvdd(&mut self, on: bool) -> Message {
+        if self.dvdd.state == motor::STATE_UNKNOWN {
+            let s = motor::bring_up_pin(motor::DVDD_PIN, self.motor.survey.arbiter, observer_apid, dvdd_write);
+            self.dvdd = Dvdd { state: s.state, survey: s.survey, refusal: s.refusal };
+        }
+        if self.dvdd.state == motor::STATE_READY {
+            match motor::switch(motor::DVDD_PIN, on, observer_apid, dvdd_write) {
+                Ok(level) => self.dvdd.survey.level = Some(level),
+                Err(r) => {
+                    // Not as asked (and, if it was on, set low again): no more this boot.
+                    self.dvdd.state = motor::STATE_WRITE_FAILED;
+                    self.dvdd.refusal = Some(r);
+                    self.dvdd.survey.level = observer_apid(motor::DVDD, motor::REG_SOURCE);
+                }
+            }
+        }
+        let mut reply = Message::result(u32::from(self.dvdd.state));
+        let r = self.dvdd.survey.report(self.dvdd.state, self.dvdd.refusal);
+        reply.data.copy_from_slice(&r[..32]);
+        reply.tail.copy_from_slice(&r[32..]);
+        reply
     }
 }
 
@@ -393,6 +446,7 @@ pub struct Hardware {
     pub charger: Charger,
     se1: Se1Bus,
     motor: Motor,
+    dvdd: Dvdd,
 }
 
 #[cfg(daily_audio)]
@@ -407,6 +461,7 @@ impl Hardware {
             charger: Charger::new(),
             se1: Se1Bus::new(),
             motor: Motor::start(),
+            dvdd: Dvdd { state: motor::STATE_UNKNOWN, survey: motor::Survey::default(), refusal: None },
         }
     }
     pub fn start_point(&self) -> usize { 0 }

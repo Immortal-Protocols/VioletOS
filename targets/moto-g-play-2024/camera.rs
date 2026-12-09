@@ -42,7 +42,6 @@ const CSIPHY0: usize = 0x0901_2000; // 0x05c52000 (2 pages)
 const TFE0: usize = 0x0901_4000; // 0x05c6e000 (5 pages: CSID0 +0x0000, TFE0 +0x1000, WM7 RDI0 +0x2300)
 const PPI0: usize = 0x0901_9000; // 0x05cb3000 (CSID PPI0 bridge; PPI2 is +0x400)
 const PPI2: usize = 0x0901_9400; // 0x05cb3400 (CSID PPI2 bridge for front CSIPHY2)
-const PMIC_GPIO1: usize = 0x0901_a000; // 0x02740000 (PM6125 GPIO1 APID 0x94: camera_ldo_8m_dvdd)
 const GPIO_VANA1: usize = 0x0901_b000; // GPIO 68 (0x00544000: camera_ldo_8m_avdd)
 const GPIO_RESET1: usize = 0x0901_c000; // GPIO 19 (0x00d13000: CAM_RESET1)
 const GPIO_MCLK1: usize = 0x0901_d000; // GPIO 21 (0x00d15000: CAMIF_MCLK1)
@@ -481,28 +480,26 @@ fn apply_hardware_ae(ev: i32) {
     let _ = cci_write(SENSOR_SID, 0x0204, gain, 2);
 }
 
-// ---------- PM6125 GPIO1 (SPMI v5 write channel APID 0x94) ----------
-fn pmic_gpio1_write(reg: u8, byte: u8) -> bool {
-    unsafe {
-        let base = PMIC_GPIO1 as *mut u32;
-        base.add(4).write_volatile(u32::from(byte));
-        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
-        base.write_volatile(u32::from(reg) << 4); // EXT_WRITEL, 1 byte
-        core::arch::asm!("dsb sy", options(nostack, preserves_flags));
-        for _ in 0..4096 {
-            let st = base.add(2).read_volatile() & 0xf;
-            if st != 0 {
-                return st == 1;
-            }
-        }
-    }
-    false
-}
+// ---------- PM6125 GPIO1: the front sensor's 1.2 V DVDD (camera_ldo_8m_dvdd), through Power ----------
+// Power drives the pin (services/power/motor.rs DVDD_PIN): only once the SPMI arbiter's table gives
+// PM6125 GPIO1 APID 0x95 alone, set up as Linux does (level low, a digital output, enabled), each
+// level read back. (Until 9 December this wrote MODE_CTL 0x90/0x10 and EN_CTL 0x80 on APID 0x94's
+// channel, which the table gives PPID 0x062, not GPIO1.) Power's answer is kept on the shared page,
+// words DVDD_WORDS.. (the pin's report, motor.rs `Survey::report`) and DVDD_WORDS + 10 (the reply's
+// op << 8 | state), for the Open Runtime's log (runtime/open/device.rs `camera`).
+const POWER_SLOT: u32 = 6;
+pub const DVDD_WORDS: usize = 24;
 
 fn pmic_gpio1_set(high: bool) {
-    // PM6125 Gen2 LV/MV GPIO: 0x40 MODE_CTL (0x10 = output, bit 7 = output level), 0x46 EN_CTL (0x80 = enable).
-    let _ = pmic_gpio1_write(0x40, if high { 0x90 } else { 0x10 });
-    let _ = pmic_gpio1_write(0x46, 0x80);
+    use crate::protocol::{Message, CAMERA_DVDD, EXECUTE};
+    let r = Message::new(EXECUTE, CAMERA_DVDD, u32::from(high)).call(POWER_SLOT);
+    let mut report = [0u8; 40];
+    report[..32].copy_from_slice(&r.data);
+    report[32..].copy_from_slice(&r.tail);
+    for (i, w) in report.chunks_exact(4).enumerate() {
+        crate::process::shared::set(DVDD_WORDS + i, u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
+    }
+    crate::process::shared::set(DVDD_WORDS + 10, r.op << 8 | (r.value & 0xff));
 }
 
 // ---------- CCI0 Master 1 Queue 1 (Front OV08F10) ----------

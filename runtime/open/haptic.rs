@@ -115,15 +115,28 @@ impl Report {
     }
 }
 
-/// One log line: the state, why not, the APID the table gives GPIO9, and every byte read
-/// (ff: not read).
+/// The pin a report is about, by its PPID: "PM6125 GPIO9 (PPID 0x0c8)".
+struct PinName(u16);
+impl core::fmt::Display for PinName {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        if (0x0c0..=0x0c8).contains(&self.0) {
+            write!(f, "PM6125 GPIO{} (PPID {:#05x})", self.0 - 0x0bf, self.0)
+        } else {
+            write!(f, "PPID {:#05x}", self.0)
+        }
+    }
+}
+
+/// One log line: the state, why not, the APID the table gives the pin, and every byte read
+/// (ff: not read), and the level last read back when there is one.
 impl core::fmt::Display for Report {
     fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
         let r = &self.0;
         let motor = r[8];
         let found = u16::from_le_bytes([r[9], r[10]]);
+        let pin = PinName(u16::from_le_bytes([r[25], r[26]]));
         match r[4] {
-            1 => write!(f, "ready, the arbiter's table gives PM6125 GPIO9 (PPID 0x0c8) APID {:#04x} alone", found)?,
+            1 => write!(f, "ready, the arbiter's table gives {} APID {:#04x} alone", pin, found)?,
             2 => {
                 write!(f, "none, never written: ")?;
                 match (r[5], r[6], r[7]) {
@@ -134,11 +147,12 @@ impl core::fmt::Display for Report {
                     (6, 0, v) => write!(f, "the SPMI arbiter is not a v5 (version {:#04x}......)", v)?,
                     (6, 1, v) => write!(f, "the SPMI arbiter's APID count {} (none, unread, or past the page mapped)", v)?,
                     (6, _, v) => write!(f, "the arbiter's table entry for APID {:#04x} unread", v)?,
-                    (7, _, _) => write!(f, "no APID in the arbiter's table is PM6125 GPIO9 (PPID 0x0c8)")?,
-                    (8, a, v) => write!(f, "{} APIDs in the arbiter's table are PM6125 GPIO9, the first {:#04x}", v, a)?,
+                    (7, _, _) => write!(f, "no APID in the arbiter's table is {}", pin)?,
+                    (8, a, v) => write!(f, "{} APIDs in the arbiter's table are {}, the first {:#04x}", v, pin, a)?,
                     (9, lo, hi) => write!(
                         f,
-                        "the arbiter's table gives PM6125 GPIO9 APID {:#04x}, but this build maps APID {:#04x}'s pages",
+                        "the arbiter's table gives {} APID {:#04x}, but this build maps APID {:#04x}'s pages",
+                        pin,
                         u16::from(hi) << 8 | u16::from(lo),
                         motor
                     )?,
@@ -161,7 +175,11 @@ impl core::fmt::Display for Report {
             motor,
             u32::from_le_bytes([r[13], r[14], r[15], r[16]]),
             r[17], r[18], r[19], r[20], r[21], r[22], r[23], r[24]
-        )
+        )?;
+        if r[27] != 0xff {
+            write!(f, "; level now {:02x}", r[27])?;
+        }
+        Ok(())
     }
 }
 
@@ -377,6 +395,7 @@ mod tests {
         r[9..13].copy_from_slice(&[0x2f, 0, 1, 0]);
         r[13..17].copy_from_slice(&0x0000_c800u32.to_le_bytes());
         r[17..25].copy_from_slice(&[0x10, 0x10, 0x00, 0x01, 0x05, 0x00, 0x01, 0x80]);
+        r[25..27].copy_from_slice(&0x0c8u16.to_le_bytes());
         let rep = Report(r);
         assert!(rep.known());
         assert_eq!(
@@ -395,12 +414,38 @@ mod tests {
         assert_eq!(line([3, 5, 0x40, 0x01]), "verified, but not driven: APID 0x2f register 0x40 read back 01");
         // The arbiter's table refusing (motor.rs WHY_ARBITER, WHY_ABSENT, WHY_TWICE, WHY_ELSEWHERE).
         assert_eq!(line([2, 7, 0, 0]), "none, never written: no APID in the arbiter's table is PM6125 GPIO9 (PPID 0x0c8)");
-        assert_eq!(line([2, 8, 0x2f, 2]), "none, never written: 2 APIDs in the arbiter's table are PM6125 GPIO9, the first 0x2f");
-        assert_eq!(line([2, 9, 0x9c, 0]), "none, never written: the arbiter's table gives PM6125 GPIO9 APID 0x9c, but this build maps APID 0x2f's pages");
+        assert_eq!(line([2, 8, 0x2f, 2]), "none, never written: 2 APIDs in the arbiter's table are PM6125 GPIO9 (PPID 0x0c8), the first 0x2f");
+        assert_eq!(line([2, 9, 0x9c, 0]), "none, never written: the arbiter's table gives PM6125 GPIO9 (PPID 0x0c8) APID 0x9c, but this build maps APID 0x2f's pages");
         assert_eq!(line([2, 6, 0, 0x70]), "none, never written: the SPMI arbiter is not a v5 (version 0x70......)");
         assert_eq!(line([2, 6, 0, 0xff]), "none, never written: the SPMI arbiter's version unread");
         assert_eq!(line([2, 6, 1, 0xff]), "none, never written: the SPMI arbiter's APID count 255 (none, unread, or past the page mapped)");
         assert_eq!(line([2, 6, 2, 0x10]), "none, never written: the arbiter's table entry for APID 0x10 unread");
+    }
+
+    #[test]
+    fn the_cameras_dvdd_line() {
+        // Power's answer to Camera (services/power/motor.rs DVDD_PIN), as on the phone's table.
+        let mut r = [0xffu8; 40];
+        r[..8].copy_from_slice(b"VIB2\x01\x00\x00\x00");
+        r[8] = 0x95;
+        r[9..13].copy_from_slice(&[0x95, 0, 1, 0]);
+        r[13..17].copy_from_slice(&0x0000_c000u32.to_le_bytes());
+        r[17..25].copy_from_slice(&[0x10, 0x11, 0x00, 0x01, 0x04, 0x00, 0x01, 0x00]);
+        r[25..28].copy_from_slice(&[0xc0, 0x00, 0x80]);
+        assert_eq!(
+            format!("{}", Report(r)),
+            "ready, the arbiter's table gives PM6125 GPIO1 (PPID 0x0c0) APID 0x95 alone; APID 0x95 entry 0x0000c000; \
+             type 10 subtype 11 mode 00 vin 01 pull 04 source 00 out 01 en 00; level now 80"
+        );
+        r[4..8].copy_from_slice(&[2, 9, 0x94, 0]);
+        r[27] = 0xff;
+        assert!(format!("{}", Report(r)).starts_with(
+            "none, never written: the arbiter's table gives PM6125 GPIO1 (PPID 0x0c0) APID 0x94, but this build maps APID 0x95's pages; "
+        ));
+        r[4..8].copy_from_slice(&[3, 5, 0x44, 0x00]);
+        r[27] = 0x00;
+        assert!(format!("{}", Report(r)).starts_with("verified, but not driven: APID 0x95 register 0x44 read back 00; "));
+        assert_eq!(format!("{}", PinName(0x204)), "PPID 0x204");
     }
 
     #[test]
