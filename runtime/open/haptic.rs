@@ -120,14 +120,20 @@ impl core::fmt::Display for Report {
     fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
         let r = &self.0;
         match r[4] {
-            1 => write!(f, "ready, PM6125 GPIO9 (APID 0x9c) verified")?,
+            1 => write!(f, "ready, the arbiter's table gives APID 0x9c to PM6125 GPIO9 (PPID 0x0c8)")?,
             2 => {
                 write!(f, "none, never written: ")?;
-                match r[5] {
-                    1 => write!(f, "APID {:#04x} register {:#04x} unread", r[6], r[7])?,
-                    2 => write!(f, "APID {:#04x} is not a GPIO (type {:#04x})", r[6], r[7])?,
-                    3 => write!(f, "APID {:#04x} is not an LV/MV GPIO (subtype {:#04x})", r[6], r[7])?,
-                    w => write!(f, "why {}", w)?,
+                match (r[5], r[6], r[7]) {
+                    (1, a, v) => write!(f, "APID {:#04x} register {:#04x} unread", a, v)?,
+                    (2, a, v) => write!(f, "APID {:#04x} is not a GPIO (type {:#04x})", a, v)?,
+                    (3, a, v) => write!(f, "APID {:#04x} is not an LV/MV GPIO (subtype {:#04x})", a, v)?,
+                    (6, 0, 0xff) => write!(f, "the SPMI arbiter's version unread")?,
+                    (6, 0, v) => write!(f, "the SPMI arbiter is not a v5 (version {:#04x}......)", v)?,
+                    (6, _, 0xff) => write!(f, "the SPMI arbiter's APID count unread")?,
+                    (6, _, v) => write!(f, "the SPMI arbiter's table ends at APID {:#04x}, before 0x9c", v)?,
+                    (7, 0xff, 0xff) => write!(f, "APID 0x9c's entry in the arbiter's table unread")?,
+                    (7, hi, lo) => write!(f, "the arbiter's table gives APID 0x9c to PPID {:#05x}, not PM6125 GPIO9 (0x0c8)", u16::from(hi) << 8 | u16::from(lo))?,
+                    (w, _, _) => write!(f, "why {}", w)?,
                 }
             }
             3 => {
@@ -156,9 +162,41 @@ impl core::fmt::Display for Report {
     }
 }
 
+/// Power's second report (GET POWER_HAPTIC|1, services/power/motor.rs `Arbiter::report`): the
+/// SPMI arbiter's version and features word, and its table's entries for APIDs 0x93..=0x9c.
+pub struct Table {
+    pub version: u32,
+    pub features: u32,
+    pub words: [u8; 40],
+}
+
+/// One log line: each APID's PPID (`---` an entry not read), and 0x9c's whole entry.
+impl core::fmt::Display for Table {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        write!(f, "SPMI arbiter version {:#010x}, ", self.version)?;
+        if self.features == u32::MAX {
+            write!(f, "APIDs unread")?;
+        } else {
+            write!(f, "{} APIDs", self.features & 0x7ff)?;
+        }
+        write!(f, "; APID>PPID")?;
+        let mut last = u32::MAX;
+        for (i, w) in self.words.chunks_exact(4).enumerate() {
+            let e = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+            if e == u32::MAX {
+                write!(f, " {:02x}>---", 0x93 + i)?;
+            } else {
+                write!(f, " {:02x}>{:03x}", 0x93 + i, (e >> 8) & 0xfff)?;
+            }
+            last = e;
+        }
+        write!(f, "; 9c entry {:#010x}", last)
+    }
+}
+
 #[cfg(not(test))]
 mod lane {
-    use super::{encode, pattern, rank, Limiter, Report};
+    use super::{encode, pattern, rank, Limiter, Report, Table};
     use super::super::sys;
     use crate::protocol::*;
 
@@ -199,6 +237,16 @@ mod lane {
         if !rep.known() {
             crate::log!("motor: Power does not play haptics here (op {})", r.op);
             return Motor::Absent;
+        }
+        // The arbiter's table as the gate read it: which pin each APID reaches.
+        let t = super::super::request_with(GET, POWER, POWER_HAPTIC | 1, 0);
+        if t.op == OK {
+            let mut words = [0u8; 40];
+            words[..32].copy_from_slice(&t.data);
+            words[32..].copy_from_slice(&t.tail);
+            crate::log!("motor: {}", Table { version: t.value, features: t.arg, words });
+        } else {
+            crate::log!("motor: the arbiter's table not reported (op {})", t.op);
         }
         crate::log!("motor: {}", rep);
         if rep.state() == 1 { Motor::Ready } else { Motor::Absent }
@@ -329,7 +377,7 @@ mod tests {
         assert!(rep.known());
         assert_eq!(
             format!("{rep}"),
-            "ready, PM6125 GPIO9 (APID 0x9c) verified; type 93..9d 01 10 10 10 10 10 10 10 10 10 ff; \
+            "ready, the arbiter's table gives APID 0x9c to PM6125 GPIO9 (PPID 0x0c8); type 93..9d 01 10 10 10 10 10 10 10 10 10 ff; \
              subtype 08 10 10 10 10 10 10 10 10 10 ff; 9c mode 10 source 00 en 80 vin 01 out 01 pull 05; \
              94 mode 90 source 00 out 02 en 80"
         );
@@ -340,5 +388,39 @@ mod tests {
         r[4..8].copy_from_slice(&[3, 5, 0x40, 0x01]);
         assert!(format!("{}", Report(r)).starts_with("verified, but not driven: APID 0x9c register 0x40 read back 01; type"));
         assert!(!Report([0; 40]).known());
+        // The arbiter's table refusing (motor.rs WHY_ARBITER, WHY_PPID).
+        let mut line = |why: [u8; 4]| {
+            r[4..8].copy_from_slice(&why);
+            let s = format!("{}", Report(r));
+            s[..s.find("; type").unwrap()].to_string()
+        };
+        assert_eq!(line([2, 7, 0x00, 0xc1]), "none, never written: the arbiter's table gives APID 0x9c to PPID 0x0c1, not PM6125 GPIO9 (0x0c8)");
+        assert_eq!(line([2, 7, 0x01, 0xc8]), "none, never written: the arbiter's table gives APID 0x9c to PPID 0x1c8, not PM6125 GPIO9 (0x0c8)");
+        assert_eq!(line([2, 7, 0xff, 0xff]), "none, never written: APID 0x9c's entry in the arbiter's table unread");
+        assert_eq!(line([2, 6, 0, 0x70]), "none, never written: the SPMI arbiter is not a v5 (version 0x70......)");
+        assert_eq!(line([2, 6, 0, 0xff]), "none, never written: the SPMI arbiter's version unread");
+        assert_eq!(line([2, 6, 1, 0x9c]), "none, never written: the SPMI arbiter's table ends at APID 0x9c, before 0x9c");
+    }
+
+    #[test]
+    fn the_table_line() {
+        let mut words = [0u8; 40];
+        let entry = |ppid: u32| (1u32 << 24 | ppid << 8).to_le_bytes();
+        words[..4].copy_from_slice(&entry(0x024));
+        for g in 0..9 {
+            words[4 + 4 * g..8 + 4 * g].copy_from_slice(&entry(0x0c0 + g as u32));
+        }
+        let t = Table { version: 0x5002_0000, features: 0x100, words };
+        assert_eq!(
+            format!("{t}"),
+            "SPMI arbiter version 0x50020000, 256 APIDs; APID>PPID 93>024 94>0c0 95>0c1 96>0c2 97>0c3 98>0c4 99>0c5 9a>0c6 \
+             9b>0c7 9c>0c8; 9c entry 0x0100c800"
+        );
+        let t = Table { version: u32::MAX, features: u32::MAX, words: [0xff; 40] };
+        assert_eq!(
+            format!("{t}"),
+            "SPMI arbiter version 0xffffffff, APIDs unread; APID>PPID 93>--- 94>--- 95>--- 96>--- 97>--- 98>--- 99>--- 9a>--- \
+             9b>--- 9c>---; 9c entry 0xffffffff"
+        );
     }
 }

@@ -167,6 +167,10 @@ pub const POWER_ACCEL: u32 = 0x900;
 // motor's report in data and tail (services/power/motor.rs `Survey::report`:
 // b"VIB1", state 1 ready / 2 no motor / 3 write failed, then the bytes read).
 // GET POWER_HAPTIC: the same report, the value 0.
+// GET POWER_HAPTIC|1: the SPMI arbiter's table as the motor's gate read it
+// (motor.rs `Arbiter::report`): its version in value, its features word in
+// arg, the table's entries for APIDs 0x93..=0x9c as little-endian words in
+// data and tail (the PPID in bits 19:8; 0xffffffff not read).
 pub const POWER_HAPTIC: u32 = 0xa00;
 pub const POWER_INFO_SENSOR: u32 = 1;
 pub const POWER_INFO_SENSOR_FAILED: u32 = 2;

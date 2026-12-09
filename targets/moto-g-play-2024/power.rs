@@ -61,6 +61,18 @@ pub fn prepare_bootloader() -> Message {
 const OBSERVER: usize = 0x0900_0000;
 /// EE0's write channel for APID 0x9c (phys 0x027c0000, fogona_supervisor.h).
 const MOTOR_WRITE: usize = 0x0901_b000;
+/// The SPMI arbiter's core page, mapped read-only (phys 0x01c40000,
+/// fogona_supervisor.h): its version, its APID count and the APID-to-PPID
+/// table (motor.rs `Arbiter`).
+const ARBITER_CORE: usize = 0x0901_c000;
+
+/// A word of the arbiter's core page (offsets in the page, whole words).
+fn arbiter_read(offset: u16) -> Option<u32> {
+    if offset >= 0x1000 || offset % 4 != 0 {
+        return None;
+    }
+    Some(unsafe { ((ARBITER_CORE + usize::from(offset)) as *const u32).read_volatile() })
+}
 
 fn observer_apid(apid: u8, register: u8) -> Option<u8> {
     if !(0x80..=0x9f).contains(&apid) {
@@ -105,11 +117,12 @@ struct Motor {
 }
 
 impl Motor {
-    /// Every boot: the reads, the gate, and only then GPIO9 set up as the
+    /// Every boot: the reads (the arbiter's table among them), the gate, and
+    /// only then GPIO9 set up as the
     /// stock kernel leaves it (level low, a digital output, enabled), each
     /// register read back before the next is written (motor.rs `bring_up`).
     fn start() -> Self {
-        let s = motor::bring_up(observer_apid, motor_write);
+        let s = motor::bring_up(observer_apid, arbiter_read, motor_write);
         Self { survey: s.survey, refusal: s.refusal, state: s.state, player: motor::Player::new(), stuck: 0 }
     }
 
@@ -189,6 +202,17 @@ impl Hardware {
     pub fn motor_status(&self) -> Message {
         let mut reply = Message::result(0);
         self.motor.report(&mut reply);
+        reply
+    }
+
+    /// GET POWER_HAPTIC|1: the arbiter's table as the gate read it (the
+    /// version in value, the features word in arg, the entries of APIDs
+    /// 0x93..=0x9c in data and tail; motor.rs `Arbiter::report`).
+    pub fn motor_table(&self) -> Message {
+        let (version, features, r) = self.motor.survey.arbiter.report();
+        let mut reply = Message::result(version).with_arg(features);
+        reply.data.copy_from_slice(&r[..32]);
+        reply.tail.copy_from_slice(&r[32..]);
         reply
     }
 

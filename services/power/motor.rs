@@ -15,14 +15,17 @@
 //! three registers Linux's pinctrl-spmi-gpio writes to make an LV/MV GPIO a
 //! push-pull output at a level (below), with the values it writes.
 //!
-//! GPIO1 is APID 0x94 (the camera drives it) and GPIO5 APID 0x98 (volume up,
-//! read on the phone), so GPIO9 should be APID 0x9c. That is not known from
-//! the arbiter's APID-to-PPID table (not mapped into Power), so before the
-//! first write, every boot, the nine APIDs 0x94..=0x9c are read through the
-//! observer and must all be GPIO peripherals of the LV/MV kind (TYPE 0x10,
-//! SUBTYPE 0x10..=0x15): nine GPIOs in a row from GPIO1, as the PM6125 has
-//! nine and is the only PMIC with GPIOs on this bus. Anything else, and the
-//! motor is never written.
+//! Which pin a write reaches is the SPMI arbiter's business: a write on APID
+//! 0x9c's channel goes to the peripheral (PPID) its APID-to-PPID table names
+//! for 0x9c. So before the first write, every boot, Power reads that table in
+//! the arbiter's core (mapped read-only, fogona_supervisor.h) and requires
+//! APID 0x9c to name PM6125 GPIO9 (PPID 0x0c8: SID 0, peripheral 0xc8),
+//! the arbiter to be a v5 (the table's place and layout) and to have that
+//! many APIDs (`Arbiter`). It also reads, through the observer, that the nine
+//! APIDs 0x94..=0x9c are GPIO peripherals of the LV/MV kind (TYPE 0x10,
+//! SUBTYPE 0x10..=0x15), so that GPIO9's registers are where these writes
+//! put them. Anything else, and the motor is never written; the table's
+//! entries are in Power's second report (`Arbiter::report`) for the log.
 
 /// A pattern has at most this many steps: ms on, off, on ... (the design's
 /// longest, `error`, has five).
@@ -153,6 +156,90 @@ pub const WHY_WRITE: u8 = 4;
 /// State 3: a register read back otherwise than written (`apid` holds the
 /// register, `value` the byte read, 0xff unread).
 pub const WHY_READBACK: u8 = 5;
+/// State 2: the arbiter is not one whose table this reads (`apid` 0: its
+/// version, `value` the version's top byte, 0xff unread), or its table is
+/// shorter than APID 0x9c (`apid` 1, `value` the count, at most 0xff).
+pub const WHY_ARBITER: u8 = 6;
+/// State 2: APID 0x9c's table entry names another peripheral, or none
+/// (`apid` and `value` the PPID's high and low byte; 0xff 0xff unread).
+pub const WHY_PPID: u8 = 7;
+
+// The SPMI arbiter's core (v5; stock dt "core", 0x1c40000 + 0x1100), as
+// Linux reads it at probe (drivers/spmi/spmi-pmic-arb.c): PMIC_ARB_VERSION,
+// PMIC_ARB_FEATURES (its APID count in bits 10:0) and the APID-to-PPID table
+// (pmic_arb_apid_map_offset_v5: 0x900 + 4 n; the PPID in bits 19:8, 0 an
+// unused APID). Offsets in the core page.
+pub const ARB_VERSION: u16 = 0x000;
+pub const ARB_FEATURES: u16 = 0x004;
+pub const ARB_APID_MAP: u16 = 0x900;
+/// Versions 5 and 6 keep the table there (PMIC_ARB_VERSION_V5_MIN; from
+/// PMIC_ARB_VERSION_V7_MIN it moves).
+pub const ARB_V5_MIN: u32 = 0x5000_0000;
+pub const ARB_V7_MIN: u32 = 0x7000_0000;
+pub const ARB_APIDS: u32 = 0x7ff;
+/// PM6125 GPIO9's PPID: SID 0 (pm6125@0), peripheral 0xc8 (pinctrl@c000, a
+/// GPIO every 0x100 from GPIO1; GPIO5 is 0xc4, the volume-up key).
+pub const PPID_GPIO9: u16 = 0x0c8;
+/// The APIDs whose entries Power keeps and reports: one below the nine GPIOs
+/// and the nine (ten words, one report).
+pub const TABLE_FIRST: u8 = 0x93;
+pub const TABLE_LAST: u8 = MOTOR;
+const TABLED: usize = (TABLE_LAST - TABLE_FIRST) as usize + 1;
+
+/// The PPID in an APID's table entry.
+pub fn ppid(entry: u32) -> u16 {
+    ((entry >> 8) & 0xfff) as u16
+}
+
+/// What the arbiter's core says. `None`: not read (no core page).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Arbiter {
+    pub version: Option<u32>,
+    pub features: Option<u32>,
+    /// The table's entries for APIDs 0x93..=0x9c.
+    pub map: [Option<u32>; TABLED],
+}
+
+impl Arbiter {
+    /// Reads only: `read(offset)` of a 32-bit word in the core page.
+    pub fn take(mut read: impl FnMut(u16) -> Option<u32>) -> Self {
+        let mut a = Arbiter { version: read(ARB_VERSION), features: read(ARB_FEATURES), ..Arbiter::default() };
+        for (i, apid) in (TABLE_FIRST..=TABLE_LAST).enumerate() {
+            a.map[i] = read(ARB_APID_MAP + 4 * u16::from(apid));
+        }
+        a
+    }
+
+    /// Ok only when APID 0x9c's channel reaches PM6125 GPIO9.
+    pub fn check(&self) -> Result<(), Refusal> {
+        let version = self.version.ok_or(Refusal { why: WHY_ARBITER, apid: 0, value: 0xff })?;
+        if !(ARB_V5_MIN..ARB_V7_MIN).contains(&version) {
+            return Err(Refusal { why: WHY_ARBITER, apid: 0, value: (version >> 24) as u8 });
+        }
+        let apids = self.features.ok_or(Refusal { why: WHY_ARBITER, apid: 1, value: 0xff })? & ARB_APIDS;
+        if apids <= u32::from(MOTOR) {
+            return Err(Refusal { why: WHY_ARBITER, apid: 1, value: apids.min(0xff) as u8 });
+        }
+        let entry = self.map[usize::from(MOTOR - TABLE_FIRST)];
+        match entry {
+            Some(e) if e != 0 && ppid(e) == PPID_GPIO9 => Ok(()),
+            Some(e) => Err(Refusal { why: WHY_PPID, apid: (ppid(e) >> 8) as u8, value: ppid(e) as u8 }),
+            None => Err(Refusal { why: WHY_PPID, apid: 0xff, value: 0xff }),
+        }
+    }
+
+    /// Power's second report (protocol.rs GET POWER_HAPTIC|1): the version
+    /// and the features word (value and arg), and the ten entries of APIDs
+    /// 0x93..=0x9c as little-endian words (data then tail). 0xffffffff
+    /// stands for a word not read.
+    pub fn report(&self) -> (u32, u32, [u8; 40]) {
+        let mut r = [0xffu8; 40];
+        for (i, e) in self.map.iter().enumerate() {
+            r[4 * i..4 * i + 4].copy_from_slice(&e.unwrap_or(u32::MAX).to_le_bytes());
+        }
+        (self.version.unwrap_or(u32::MAX), self.features.unwrap_or(u32::MAX), r)
+    }
+}
 
 /// The one write that switches the motor once it is set up: the output's
 /// level (on APID 0x9c's channel). The pin's direction stays an output.
@@ -195,13 +282,19 @@ pub struct Start {
 
 /// Every boot: the reads, the gate, and only once it passed the set-up
 /// (SET_UP), one register at a time, each read back before the next is
-/// written. `read(apid, register)` is the observer; `write(register, byte)`
-/// is APID 0x9c's write channel and is never called unless the gate passed.
+/// written. `read(apid, register)` is the observer; `table(offset)` a word
+/// of the arbiter's core; `write(register, byte)` is APID 0x9c's write
+/// channel and is never called unless the gate passed.
 /// A write or read-back that fails stops the set-up there (the pin is not
 /// made an output unless its level reads back low) and leaves the motor not
 /// driven (state 3), with the level set low again.
-pub fn bring_up(mut read: impl FnMut(u8, u8) -> Option<u8>, mut write: impl FnMut(u8, u8) -> u8) -> Start {
-    let survey = Survey::take(&mut read);
+pub fn bring_up(
+    mut read: impl FnMut(u8, u8) -> Option<u8>,
+    table: impl FnMut(u16) -> Option<u32>,
+    mut write: impl FnMut(u8, u8) -> u8,
+) -> Start {
+    let mut survey = Survey::take(&mut read);
+    survey.arbiter = Arbiter::take(table);
     if let Err(refusal) = survey.check() {
         return Start { survey, state: STATE_NO_MOTOR, refusal: Some(refusal) };
     }
@@ -247,6 +340,8 @@ pub struct Survey {
     pub camera_source: Option<u8>,
     pub camera_out: Option<u8>,
     pub camera_enable: Option<u8>,
+    /// The arbiter's table (`bring_up` reads it; `take` leaves it unread).
+    pub arbiter: Arbiter,
 }
 
 /// A failed check: why, which APID, the value read.
@@ -283,9 +378,11 @@ impl Survey {
         (self.types[i], self.subtypes[i])
     }
 
-    /// The gate: all nine of 0x94..=0x9c LV/MV GPIOs, and GPIO9's own
-    /// registers readable. Ok means APID 0x9c may be written.
+    /// The gate: the arbiter's table says APID 0x9c is PM6125 GPIO9, all
+    /// nine of 0x94..=0x9c are LV/MV GPIOs, and GPIO9's own registers are
+    /// readable. Ok means APID 0x9c may be written.
     pub fn check(&self) -> Result<(), Refusal> {
+        self.arbiter.check()?;
         for apid in FIRST_GPIO..=MOTOR {
             let (t, s) = self.at(apid);
             let t = t.ok_or(Refusal { why: WHY_UNREAD, apid, value: REG_TYPE })?;
@@ -634,18 +731,107 @@ mod tests {
         }
     }
 
+    /// The arbiter's core as Linux finds it on khaje: a v5, 0x100 APIDs, the
+    /// PMIC's GPIOs 1..9 (PPIDs 0x0c0..=0x0c8) at APIDs 0x94..=0x9c, each
+    /// with this EE as its interrupt owner (bit 24), and 0x93 the PMIC's
+    /// temperature alarm (PPID 0x024).
+    fn khaje(offset: u16) -> Option<u32> {
+        let entry = |ppid: u32| Some(1 << 24 | ppid << 8);
+        match offset {
+            ARB_VERSION => Some(0x5002_0000),
+            ARB_FEATURES => Some(0x0000_0100),
+            o if o >= ARB_APID_MAP && o < ARB_APID_MAP + 0x800 && o % 4 == 0 => match (o - ARB_APID_MAP) / 4 {
+                0x93 => entry(0x024),
+                n @ 0x94..=0x9c => entry(0x0c0 + u32::from(n - 0x94)),
+                _ => Some(0),
+            },
+            _ => None,
+        }
+    }
+
+    /// The reads `bring_up` makes: the observer's, and the arbiter's table.
+    fn surveyed(read: impl FnMut(u8, u8) -> Option<u8>) -> Survey {
+        let mut s = Survey::take(read);
+        s.arbiter = Arbiter::take(khaje);
+        s
+    }
+
     #[test]
     fn the_gate_passes_nine_lv_mv_gpios_in_a_row() {
-        let s = Survey::take(pm6125);
+        let s = surveyed(pm6125);
         assert_eq!(s.check(), Ok(()));
         // The neighbours are only recorded: a GPIO beside the nine is no reason to refuse.
-        let s = Survey::take(|a, r| if a == SURVEY_LAST { pm6125(MOTOR, r) } else { pm6125(a, r) });
+        let s = surveyed(|a, r| if a == SURVEY_LAST { pm6125(MOTOR, r) } else { pm6125(a, r) });
         assert_eq!(s.check(), Ok(()));
+        // Without the arbiter's table read, never.
+        assert_eq!(Survey::take(pm6125).check(), Err(Refusal { why: WHY_ARBITER, apid: 0, value: 0xff }));
+    }
+
+    #[test]
+    fn the_table_must_say_0x9c_is_gpio9() {
+        let with = |offset: u16, v: Option<u32>| {
+            let mut s = Survey::take(pm6125);
+            s.arbiter = Arbiter::take(|o| if o == offset { v } else { khaje(o) });
+            s.check()
+        };
+        let motor = ARB_APID_MAP + 4 * u16::from(MOTOR);
+        assert_eq!(with(motor, khaje(motor)), Ok(()));
+        // Another GPIO of the PM6125 (GPIO1, the camera's LDO; GPIO2, the panel's bias).
+        assert_eq!(with(motor, Some(0x0100_c000)), Err(Refusal { why: WHY_PPID, apid: 0x00, value: 0xc0 }));
+        assert_eq!(with(motor, Some(0x0100_c100)), Err(Refusal { why: WHY_PPID, apid: 0x00, value: 0xc1 }));
+        // Peripheral 0xc8 of another SID is not this pin.
+        assert_eq!(with(motor, Some(0x0101_c800)), Err(Refusal { why: WHY_PPID, apid: 0x01, value: 0xc8 }));
+        // An unused APID, or an entry not read.
+        assert_eq!(with(motor, Some(0)), Err(Refusal { why: WHY_PPID, apid: 0, value: 0 }));
+        assert_eq!(with(motor, None), Err(Refusal { why: WHY_PPID, apid: 0xff, value: 0xff }));
+        // Only the PPID's bits count (the interrupt owner, bit 24, is not ours to judge).
+        assert_eq!(with(motor, Some(0x0000_c800)), Ok(()));
+        // An arbiter whose table is elsewhere or laid out otherwise (v1-v3, v7, v8).
+        assert_eq!(with(ARB_VERSION, Some(0x3000_0000)), Err(Refusal { why: WHY_ARBITER, apid: 0, value: 0x30 }));
+        assert_eq!(with(ARB_VERSION, Some(0x7000_0000)), Err(Refusal { why: WHY_ARBITER, apid: 0, value: 0x70 }));
+        assert_eq!(with(ARB_VERSION, Some(0x6fff_ffff)), Ok(()));
+        assert_eq!(with(ARB_VERSION, None), Err(Refusal { why: WHY_ARBITER, apid: 0, value: 0xff }));
+        // A table that does not reach APID 0x9c.
+        assert_eq!(with(ARB_FEATURES, Some(0x9c)), Err(Refusal { why: WHY_ARBITER, apid: 1, value: 0x9c }));
+        assert_eq!(with(ARB_FEATURES, Some(0xffff_f89d)), Ok(()), "only bits 10:0 count");
+        assert_eq!(with(ARB_FEATURES, None), Err(Refusal { why: WHY_ARBITER, apid: 1, value: 0xff }));
+        // Checked before the observer's reads: a wrong table is the reason given.
+        let mut s = Survey::take(|_, _| None);
+        s.arbiter = Arbiter::take(|o| if o == motor { Some(0x0100_c100) } else { khaje(o) });
+        assert_eq!(s.check(), Err(Refusal { why: WHY_PPID, apid: 0x00, value: 0xc1 }));
+    }
+
+    #[test]
+    fn the_table_reads_stay_in_the_core_page() {
+        let mut seen = Vec::new();
+        let a = Arbiter::take(|o| {
+            seen.push(o);
+            khaje(o)
+        });
+        let mut want = vec![ARB_VERSION, ARB_FEATURES];
+        want.extend((TABLE_FIRST..=TABLE_LAST).map(|apid| 0x900 + 4 * u16::from(apid)));
+        assert_eq!(seen, want);
+        assert!(seen.iter().all(|&o| o < 0x1000 && o % 4 == 0), "one page, whole words");
+        assert_eq!(*seen.last().unwrap(), 0xb70, "APID 0x9c's entry");
+        assert_eq!(a.check(), Ok(()));
+        assert_eq!(ppid(0x0100_c800), PPID_GPIO9);
+    }
+
+    #[test]
+    fn the_table_report() {
+        let (version, features, r) = Arbiter::take(khaje).report();
+        assert_eq!((version, features), (0x5002_0000, 0x100));
+        assert_eq!(&r[..4], &0x0100_2400u32.to_le_bytes(), "0x93");
+        assert_eq!(&r[4..8], &0x0100_c000u32.to_le_bytes(), "0x94: GPIO1");
+        assert_eq!(&r[36..40], &0x0100_c800u32.to_le_bytes(), "0x9c: GPIO9");
+        let (version, features, r) = Arbiter::default().report();
+        assert_eq!((version, features), (u32::MAX, u32::MAX));
+        assert!(r.iter().all(|&b| b == 0xff));
     }
 
     #[test]
     fn the_gate_refuses_anything_else() {
-        let with = |apid: u8, reg: u8, v: Option<u8>| Survey::take(move |a, r| if (a, r) == (apid, reg) { v } else { pm6125(a, r) }).check();
+        let with = |apid: u8, reg: u8, v: Option<u8>| surveyed(move |a, r| if (a, r) == (apid, reg) { v } else { pm6125(a, r) }).check();
         // A gap in the run: 0x9a is not a GPIO, so 0x9c cannot be GPIO9.
         assert_eq!(with(0x9a, REG_TYPE, Some(0x21)), Err(Refusal { why: WHY_NOT_GPIO, apid: 0x9a, value: 0x21 }));
         // The motor's own APID something else.
@@ -664,7 +850,7 @@ mod tests {
         assert_eq!(with(0x97, REG_SUBTYPE, None), Err(Refusal { why: WHY_UNREAD, apid: 0x97, value: REG_SUBTYPE }));
         assert_eq!(with(MOTOR, REG_ENABLE, None), Err(Refusal { why: WHY_UNREAD, apid: MOTOR, value: REG_ENABLE }));
         // Nothing answers at all (another board, a dead bus).
-        assert_eq!(Survey::take(|_, _| None).check(), Err(Refusal { why: WHY_UNREAD, apid: FIRST_GPIO, value: REG_TYPE }));
+        assert_eq!(surveyed(|_, _| None).check(), Err(Refusal { why: WHY_UNREAD, apid: FIRST_GPIO, value: REG_TYPE }));
     }
 
     #[test]
@@ -689,14 +875,17 @@ mod tests {
         sticky: Option<u8>,
         /// Bits a register reads with beyond those written (reserved bits).
         extra: Option<(u8, u8)>,
+        /// The arbiter's core.
+        table: fn(u16) -> Option<u32>,
     }
 
     impl Pmic {
         /// GPIO9 as it might be found: an output at a high level, disabled.
         fn new() -> Self {
-            Pmic { regs: [(REG_MODE, 0x01), (REG_SOURCE, 0x80), (REG_ENABLE, 0x00)].into(), writes: Vec::new(), refuse: None, sticky: None, extra: None }
+            Pmic { regs: [(REG_MODE, 0x01), (REG_SOURCE, 0x80), (REG_ENABLE, 0x00)].into(), writes: Vec::new(), refuse: None, sticky: None, extra: None, table: khaje }
         }
         fn start(&mut self, survey: impl Fn(u8, u8) -> Option<u8>) -> Start {
+            let table = self.table;
             let regs = std::cell::RefCell::new(&mut *self);
             bring_up(
                 |a, r| {
@@ -708,6 +897,7 @@ mod tests {
                         survey(a, r)
                     }
                 },
+                table,
                 |r, b| {
                     let mut p = regs.borrow_mut();
                     p.writes.push((r, b));
@@ -728,9 +918,9 @@ mod tests {
     #[test]
     fn nothing_is_written_unless_the_gate_passed() {
         for refused in [
-            Survey::take(|_, _| None),
-            Survey::take(|a, r| if (a, r) == (0x9a, REG_TYPE) { Some(0x21) } else { pm6125(a, r) }),
-            Survey::take(|a, r| if (a, r) == (MOTOR, REG_SUBTYPE) { Some(0x09) } else { pm6125(a, r) }),
+            surveyed(|_, _| None),
+            surveyed(|a, r| if (a, r) == (0x9a, REG_TYPE) { Some(0x21) } else { pm6125(a, r) }),
+            surveyed(|a, r| if (a, r) == (MOTOR, REG_SUBTYPE) { Some(0x09) } else { pm6125(a, r) }),
         ] {
             let mut p = Pmic::new();
             let s = p.start(|a, r| {
@@ -744,6 +934,20 @@ mod tests {
             assert_eq!(s.state, STATE_NO_MOTOR);
             assert_eq!(s.refusal, refused.check().err());
             assert!(p.writes.is_empty(), "written without the gate: {:?}", p.writes);
+        }
+        // The table naming another pin for 0x9c (GPIO2, the panel's bias), or not read at all.
+        for table in [
+            (|o| if o == 0xb70 { Some(0x0100_c100) } else { khaje(o) }) as fn(u16) -> Option<u32>,
+            |_| None,
+            |o| if o == ARB_VERSION { Some(0x7000_0000) } else { khaje(o) },
+        ] {
+            let mut p = Pmic::new();
+            p.table = table;
+            let s = p.start(pm6125);
+            assert_eq!(s.state, STATE_NO_MOTOR);
+            assert!(matches!(s.refusal, Some(Refusal { why: WHY_PPID | WHY_ARBITER, .. })), "{:?}", s.refusal);
+            assert!(p.writes.is_empty(), "written with the table refusing: {:?}", p.writes);
+            assert_eq!(s.survey.arbiter, Arbiter::take(table), "what was read is kept for the report");
         }
     }
 
@@ -840,7 +1044,7 @@ mod tests {
         assert_eq!(&r[30..40], &[0x10, 0x00, 0x80, 0x01, 0x90, 0x00, 0x01, 0x05, 0x02, 0x80]);
         let r = s.report(STATE_WRITE_FAILED, Some(Refusal { why: WHY_READBACK, apid: REG_MODE, value: 0x01 }));
         assert_eq!(&r[4..8], &[STATE_WRITE_FAILED, WHY_READBACK, REG_MODE, 0x01]);
-        let none = Survey::take(|_, _| None);
+        let none = surveyed(|_, _| None);
         let r = none.report(STATE_NO_MOTOR, none.check().err());
         assert_eq!(&r[4..8], &[STATE_NO_MOTOR, WHY_UNREAD, FIRST_GPIO, REG_TYPE]);
         assert!(r[8..36].iter().all(|&b| b == 0xff));
