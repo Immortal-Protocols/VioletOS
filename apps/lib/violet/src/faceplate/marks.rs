@@ -307,9 +307,9 @@ pub mod pixels {
     use std::cell::RefCell;
 
     /// The sizes there are pixels for (device px): the app pictures at 32 and 48 a side, Music's
-    /// genres at 56 (a genre's pill, faceplate 8157a77; its tile at 88 and its page at 112 are gone
-    /// from the design).
-    pub const SIDES: [u16; 3] = [64, 96, 112];
+    /// genres at 56 (a genre's pill, faceplate 8157a77) and at 112 (the head of a genre's page and of
+    /// Favourites', 9 Dec night: drawn from the pill's they were blocks).
+    pub const SIDES: [u16; 4] = [64, 96, 112, 224];
 
     struct Film {
         /// where its name, its frames' table and its stream are in the file
