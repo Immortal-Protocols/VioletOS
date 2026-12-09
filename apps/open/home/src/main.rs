@@ -785,6 +785,7 @@ fn main() {
     home.arrange(&s.apps);
     refresh();
     draw(&mut c, &mut s, &home, &glance, &mut screen);
+    land::publish(&home, &s);
     println!("home: ready");
     let mut online = false;
     let mut last_fetch = Instant::now();
@@ -990,6 +991,9 @@ fn main() {
                 home.foot.place(home.editing);
                 bin_now(&mut home, &mut s, &installed, visit, &mut swallow, &mut stage);
                 home.arrange(&s.apps);
+                // (the runtime reads the tiles' corner for the next opening from the list too:
+                // told in the look Home is shown in now)
+                land::publish(&home, &s);
                 let open_request = violet::faceplate::OPEN_REQUEST;
                 if let Ok(name) = std::fs::read_to_string(open_request) {
                     if std::fs::remove_file(open_request).is_ok() {
