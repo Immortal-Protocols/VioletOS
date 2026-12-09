@@ -1,11 +1,12 @@
 //! Studio's prompt type and pictures (tools/build_faceplate_prompt.py): Inter as the reference
 //! sets the system's prompts (Faceplate os/looks.css `.sy-ask`, handoff/screens/owner-ask-*), cut to
 //! its ink and kept as runs of 16 levels, kerned as the browser kerns it; and the rough marker
-//! pictures, at rest, of the apps that ask and of a pairing.
+//! pictures, at rest, of the apps that ask and of a pairing (9 Dec: as Chrome draws them from the
+//! design's own code, tools/render_marks.mjs, kept as 8-bit coverage in runs).
 use super::{Hardware, Pen, W};
 
 const ATLAS: &[u8] = include_bytes!("faceplate-prompt.alpha");
-const _: () = assert!(ATLAS[0] == b'F' && ATLAS[1] == b'P' && ATLAS[2] == b'P' && ATLAS[3] == b'1', "faceplate-prompt.alpha: run tools/build_faceplate_prompt.py");
+const _: () = assert!(ATLAS[0] == b'F' && ATLAS[1] == b'P' && ATLAS[2] == b'P' && ATLAS[3] == b'2', "faceplate-prompt.alpha: run tools/build_faceplate_prompt.py");
 
 const fn u16_at(i: usize) -> u32 {
     ATLAS[i] as u32 | (ATLAS[i + 1] as u32) << 8
@@ -216,7 +217,7 @@ fn draw<B: Hardware>(p: &mut Pen<B>, g: &Glyph, x: i32, y: i32, ink: u32, share:
 }
 
 /// The picture called `name` (an app's, as its folder is named, or "bluetooth"): where its
-/// strokes are in the atlas.
+/// coverage is in the atlas.
 pub fn picture(name: &[u8]) -> Option<usize> {
     let mut at = PICTURES_AT;
     for _ in 0..ATLAS[5] {
@@ -226,50 +227,55 @@ pub fn picture(name: &[u8]) -> Option<usize> {
         if found {
             return Some(at);
         }
-        let strokes = u16_at(at);
-        at += 2;
-        for _ in 0..strokes {
-            at += 3 + 2 * u16_at(at + 1) as usize;
+        let total = (u16_at(at + 4) * u16_at(at + 6)) as usize;
+        at += 8;
+        let mut i = 0;
+        while i < total {
+            let t = ATLAS[at] as usize;
+            if t & 0x80 != 0 {
+                i += (t & 0x3f) + 1;
+                at += 1;
+            } else {
+                i += t + 1;
+                at += 1 + t + 1;
+            }
         }
     }
     None
 }
 
-/// The picture whose strokes are at `at`, drawn into the square at (x, y), `side` across, on the
-/// design's 100 grid: each pixel covered by how near it lies to the nearest stroke (its half
-/// width, smoothed over one pixel), round at the ends and the joins.
+/// The picture whose coverage is at `at`, its box `side` across at (x, y): the browser's pixels
+/// of it at rest (at the card's size, 128), the ink laid by them.
 pub fn draw_picture<B: Hardware>(p: &mut Pen<B>, at: usize, x: u32, y: u32, side: u32, ink: u32) {
-    let k = side as f32 / 100.0;
-    let point = |i: usize| (x as f32 + (ATLAS[i] as f32 / 2.0 - 14.0) * k, y as f32 + (ATLAS[i + 1] as f32 / 2.0 - 14.0) * k);
-    let strokes = u16_at(at);
-    for row in y..y + side {
-        let Some((x0, d)) = p.span(row, x, x + side) else { continue };
-        let py = row as f32 + 0.5;
-        for (i, px) in d.iter_mut().enumerate() {
-            let qx = (x0 as usize + i) as f32 + 0.5;
-            let mut cover = 0.0f32;
-            let mut s = at + 2;
-            for _ in 0..strokes {
-                let half = ATLAS[s] as f32 / 10.0 * k / 2.0;
-                let points = u16_at(s + 1) as usize;
-                let first = s + 3;
-                s = first + 2 * points;
-                for n in 0..points.saturating_sub(1) {
-                    let ((ax, ay), (bx, by)) = (point(first + 2 * n), point(first + 2 * n + 2));
-                    let reach = half + 1.0;
-                    if qx < ax.min(bx) - reach || qx > ax.max(bx) + reach || py < ay.min(by) - reach || py > ay.max(by) + reach {
-                        continue;
-                    }
-                    let (vx, vy) = (bx - ax, by - ay);
-                    let len = vx * vx + vy * vy;
-                    let t = if len > 0.0 { (((qx - ax) * vx + (py - ay) * vy) / len).clamp(0.0, 1.0) } else { 0.0 };
-                    let (dx, dy) = (qx - ax - t * vx, py - ay - t * vy);
-                    cover = cover.max((half + 0.5 - super::sqrtf(dx * dx + dy * dy)).clamp(0.0, 1.0));
+    let _ = side;
+    let (ox, oy) = (u16_at(at) as u16 as i16 as i32, u16_at(at + 2) as u16 as i16 as i32);
+    let (w, h) = (u16_at(at + 4) as i32, u16_at(at + 6) as i32);
+    let (x0, y0) = (x as i32 + ox, y as i32 + oy);
+    let (total, mut i, mut at) = (w * h, 0, at + 8);
+    let mut lay = |p: &mut Pen<B>, k: i32, a: u32| {
+        if a != 0 {
+            if let Some(px) = p.px(x0 + k % w, y0 + k / w) {
+                *px = blend(*px, ink, a);
+            }
+        }
+    };
+    while i < total {
+        let t = ATLAS[at] as i32;
+        at += 1;
+        if t & 0x80 != 0 {
+            let (n, a) = ((t & 0x3f) + 1, if t & 0x40 != 0 { 255 } else { 0 });
+            if a != 0 {
+                for k in i..i + n {
+                    lay(p, k, a);
                 }
             }
-            if cover > 0.0 {
-                *px = blend(*px, ink, (cover * 255.0 + 0.5) as u32);
+            i += n;
+        } else {
+            for k in i..i + t + 1 {
+                lay(p, k, ATLAS[at] as u32);
+                at += 1;
             }
+            i += t + 1;
         }
     }
 }
