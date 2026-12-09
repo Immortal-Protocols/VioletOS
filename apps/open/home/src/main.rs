@@ -989,8 +989,15 @@ fn main() {
                 home.apart.clear();
                 press = None;
                 home.foot.place(home.editing);
+                // (9 Dec, the owner: closing an app whose tile is low on Home "glitches, it tries to
+                // bring Home back") arranging clamps to the scroll Home has without the first run at
+                // its foot: scrolled down to a low tile, above the first run's words, Home jumped up by
+                // their room as the window came into the tile, and the tile went under them. Home
+                // keeps where it was, within the scroll it really has (the first run's room too).
+                let kept = home.scroll;
                 bin_now(&mut home, &mut s, &installed, visit, &mut swallow, &mut stage);
                 home.arrange(&s.apps);
+                home.scroll = bento::snap_within(kept, home.max_scroll_for(&s));
                 // (the runtime reads the tiles' corner for the next opening from the list too:
                 // told in the look Home is shown in now)
                 land::publish(&home, &s);
