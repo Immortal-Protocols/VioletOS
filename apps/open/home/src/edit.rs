@@ -325,6 +325,8 @@ mod tests {
     #[test]
     fn hides_and_restores_without_reinstalling() {
         let _look = violet::faceplate::look::hold_worn();
+        // (the default look, worn here: other tests wear Studio, and the look is the process's)
+        violet::faceplate::look::wear(violet::faceplate::look::Settings::default());
         let installed: Vec<_> = ["notes", "settings", "weather", "music"]
             .iter()
             .map(|n| App {
@@ -373,6 +375,8 @@ mod tests {
     #[test]
     fn a_game_has_a_tile_on_home_only_while_its_owner_keeps_it_there() {
         let _look = violet::faceplate::look::hold_worn();
+        // (the default look, worn here: other tests wear Studio, and the look is the process's)
+        violet::faceplate::look::wear(violet::faceplate::look::Settings::default());
         let installed = listed(&["music", "arcade", "chess", "meld", "moonlander", "settings"]);
         let mut layout = Layout::default();
         let names = |layout: &Layout| -> Vec<String> { layout.visible(&installed, 0).into_iter().map(|a| a.name).filter(|n| !n.starts_with(SUGGEST)).collect() };
