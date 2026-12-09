@@ -248,7 +248,7 @@ pub const SWITCH_BELOW: f32 = 4.0;
 const SWITCH_RADIUS: f32 = 27.0;
 const SWITCH_KEY: f32 = 44.0;
 const SWITCH_KEY_RADIUS: f32 = 23.0;
-pub const SWITCH: [&str; 4] = ["Everything", "Games", "Tools", "Media"];
+pub const SWITCH: [&str; 4] = ["All", "Games", "Tools", "Media"]; // (9 Dec, the owner: "not Everything but All")
 /// How many of the most fetched stand on the first page.
 pub const MOST: usize = 3;
 /// What the page leaves under its last row (`.sx` padding-bottom).
@@ -270,7 +270,7 @@ pub struct Mix {
 }
 
 pub fn mix(most: usize) -> Mix {
-    let yours_name = MIX_FIELD_TOP + fp::studio::FIELD_H + BELOW_FIELD;
+    let yours_name = FIELD_TOP + fp::studio::FIELD_H + BELOW_FIELD; // (9 Dec: no figure, the field under the name)
     let yours = yours_name + LINE + GROUP_BELOW + GAP;
     let most_name = yours + YOURS_H + GAP + GROUP_ABOVE;
     let rows = most_name + LINE + GROUP_BELOW + GAP;
@@ -361,10 +361,11 @@ mod tests {
     /// 530 · 620 · 710; owner-store-mix-games: the switch 52 high, its first row 60 under its top.
     #[test]
     fn the_first_page_stands_where_the_design_measures_it() {
-        assert_eq!(mix(3), Mix { yours_name: 356.0, yours: 388.0, most_name: 498.0, most: 530.0, switch: 820.0, list: 880.0 });
+        // (9 Dec: no figure, so all of it 162 higher: the field at 114, as every first page)
+        assert_eq!(mix(3), Mix { yours_name: 194.0, yours: 226.0, most_name: 336.0, most: 368.0, switch: 658.0, list: 718.0 });
         // the switch's keys: 79 wide, 4 apart, 4 in (Games at 99 in owner-store-mix-games)
         assert_eq!([55.0, 138.0, 221.0, 304.0].map(switch_at), [0, 1, 2, 3]);
         assert_eq!(X + 4.0 + switch_cell() + GAP, 99.0);
-        assert!(see_all_hit(300.0, 508.0, 498.0) && !see_all_hit(100.0, 508.0, 498.0) && !see_all_hit(300.0, 540.0, 498.0));
+        assert!(see_all_hit(300.0, 346.0, 336.0) && !see_all_hit(100.0, 346.0, 336.0) && !see_all_hit(300.0, 378.0, 336.0));
     }
 }
