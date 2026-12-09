@@ -19,19 +19,21 @@ down, exact across).
 
 The applications' pictures that ask on the phone (the image's apps whose manifests ask for
 something the Sentinel asks the user about: Compass and Maps ask for where you are) and the
-Bluetooth rune of a pairing: the rough marker set's picture at rest (frame 0 of
-apps/lib/violet/marks/marks.bin, as tools/import_faceplate.py flattened it), its strokes as they are.
+Bluetooth rune of a pairing: the rough marker set's picture at rest (9 Dec: frame 0 as Chrome draws it
+from the design's art.js at 64, its torn edge and all: system/compositor/prompt-pictures.mkp, made by
+tools/render_marks.mjs), as 8-bit coverage.
 
 Atlas (all little endian):
-  b"FPP1", u8 faces, u8 pictures, u16 kern pairs, u32 kern_at, u32 pictures_at
+  b"FPP2", u8 faces, u8 pictures, u16 kern pairs, u32 kern_at, u32 pictures_at
   per face (16 bytes): u8 size (device px), u8 line (device px), u8 baseline (device px under the
       line box's top, as Chrome puts it), u8 glyphs, u32 directory_at, u32 runs_at, u16 upm, u8
       kerned, u8 0
   per glyph (12 bytes, by code): u8 code, u8 w, u8 h, i8 x (the ink's left from the pen), i8 y (the
       ink's top from the baseline), u8 0, u16 advance (1/16 device px), u32 its runs (from runs_at)
   kern: u8 left code, u8 right code, i16 font units; sorted by (left, right)
-  pictures: u8 name length, name, u16 strokes; per stroke u8 width x 10 (on 100), u16 points, the
-      points u8 x, u8 y, each (v + 14) x 2
+  pictures: u8 name length, name, i16 x, i16 y (the coverage's top left from the picture's box, device
+      px), u16 w, u16 h, then the w x h coverage row by row in runs: a byte t; t & 0x80: (t & 0x3f) + 1
+      pixels of 255 if t & 0x40 else 0; else t + 1 pixels whose values follow
 Codes: ASCII as it is, 0x92 ’, 0xb7 ·, and 0x80..0x89 the tabular figures 0 to 9.
 """
 from pathlib import Path
@@ -49,6 +51,8 @@ TEXT = [chr(c) for c in range(0x20, 0x7f)] + ["’", "·"]
 KEYS = sorted(set("Allow" "Don’t allow" "Pair" "Cancel" "Share"))
 CODE = {"’": 0x92, "·": 0xb7}
 PICTURES = ("compass", "maps", "bluetooth")
+# the card's picture (os/looks.css `.sy-ask fp-dots`, size lg: 64), device px
+PICTURE_SIDE = 128
 
 
 def code_of(c):
@@ -118,27 +122,48 @@ def kerning(font, chars):
     return sorted(out)
 
 
+def runs8(cov):
+    """8-bit coverage as runs: blank and full stretches as one byte, the rest as it is."""
+    out, i, n = bytearray(), 0, len(cov)
+    while i < n:
+        v = cov[i]
+        if v in (0, 255):
+            k = 1
+            while i + k < n and cov[i + k] == v and k < 64:
+                k += 1
+            out.append(0x80 | (0x40 if v else 0) | (k - 1))
+            i += k
+        else:
+            k = 1
+            while i + k < n and cov[i + k] not in (0, 255) and k < 128:
+                k += 1
+            out.append(k - 1)
+            out += bytes(cov[i:i + k])
+            i += k
+    return bytes(out)
+
+
 def pictures():
-    d = (ROOT / "apps/lib/violet/marks/marks.bin").read_bytes()
-    assert d[:4] == b"MRK1"
+    import zlib
+    d = (ROOT / "system/compositor/prompt-pictures.mkp").read_bytes()
+    assert d[:4] == b"MKP2"
     n, p, out = struct.unpack_from("<H", d, 4)[0], 6, {}
     for _ in range(n):
         ln = d[p]
         name = d[p + 1:p + 1 + ln].decode()
         p += 1 + ln
-        _, _, _, frames = struct.unpack_from("<BHBH", d, p)
-        p += 6
-        for f in range(frames):
-            strokes, dots = struct.unpack_from("<HH", d, p)
-            start = p
-            p += 4
-            for _ in range(strokes):
-                _, points = struct.unpack_from("<BH", d, p)
-                p += 3 + 2 * points
-            p += 4 * dots
-            if f == 0 and name in PICTURES:
-                assert dots == 0, f"{name}: dots are not drawn"
-                out[name] = d[start:start + 2] + d[start + 4:p]
+        side, x, y, w, h, frames, kept = struct.unpack_from("<HhhHHHH", d, p)
+        p += 14
+        at = struct.unpack_from(f"<{frames}H", d, p)
+        p += 2 * frames
+        size = struct.unpack_from("<I", d, p)[0]
+        if name in PICTURES:
+            assert side == PICTURE_SIDE, f"{name}: {side}"
+            cov = zlib.decompress(d[p + 4:p + 4 + size], -15)
+            assert len(cov) == w * h * kept
+            first = at[0] * w * h
+            out[name] = struct.pack("<hhHH", x, y, w, h) + runs8(cov[first:first + w * h])
+        p += 4 + size
     return [(name, out[name]) for name in PICTURES]
 
 
@@ -164,7 +189,7 @@ def main():
     kern_blob = b"".join(struct.pack("<BBh", a, b, v) for a, b, v in kern)
     pics_at = kern_at + len(kern_blob)
     pic_blob = b"".join(bytes((len(n),)) + n.encode() + body for n, body in pics)
-    out = bytearray(b"FPP1" + struct.pack("<BBHII", len(faces), len(pics), len(kern), kern_at, pics_at))
+    out = bytearray(b"FPP2" + struct.pack("<BBHII", len(faces), len(pics), len(kern), kern_at, pics_at))
     for i, (size, line, base, count, dir_at, runs_at) in enumerate(dirs):
         kerned = 1 if i < 3 else 0
         out += struct.pack("<BBBBIIHBB", size, line, base, count, dir_at, runs_at, regular.upm, kerned, 0)

@@ -1037,26 +1037,10 @@ pub fn film_frame_with(name: &str, elapsed_ms: f64, running: bool, rest_ms: f64)
     let own = look().own_icon(name).is_some();
     let name = picture_name(name);
     // (8 Dec) a marker picture draws itself once (interactions.artIcons.drawOnce), then either plays its
-    // film for as long as it is shown (the flag, the record, the voice …) or boils and rests
-    if !own && marks::on(look().settings.get("iconTheme")) {
-        if let Some((fps, count, from, turns)) = marks::film(&name).or_else(|| marks::film(name.split('-').next().unwrap_or(&name))) {
-            if count < 2 || elapsed_ms < 0.0 || look().settings.is("reduce", "on") {
-                return 0;
-            }
-            let interval = 1000.0 / fps.max(1.0);
-            let drawing = interval * from.saturating_sub(1) as f64;
-            if elapsed_ms < drawing {
-                return 1 + (elapsed_ms / interval) as usize;
-            }
-            let t = elapsed_ms - drawing;
-            let film = count.saturating_sub(from).max(1);
-            if turns || running {
-                return from + (t / interval) as usize % film;
-            }
-            let boil = interval * film as f64;
-            let t = if rest_ms > 0.0 { t % (boil + rest_ms) } else { t };
-            return if t < boil { from + (t / interval) as usize } else { 0 };
-        }
+    // film for as long as it is shown (the flag, the record, the voice …) or rests and, now and then,
+    // boils (9 Dec: as dots.js plays it, marks::at)
+    if let Some(at) = mark_at(&name, own, elapsed_ms, running, rest_ms) {
+        return at.0;
     }
     let (fps, count) = if own {
         (OWN_FPS, OWN_STEPS + 1)
@@ -1087,9 +1071,34 @@ pub fn film_frame_with(name: &str, elapsed_ms: f64, running: bool, rest_ms: f64)
     0
 }
 
+/// A marker picture's frame `elapsed_ms` in and how long until the next (marks::at), for a picture
+/// the marker set draws; None for any other (and for an owner's own picture).
+fn mark_at(name: &str, own: bool, elapsed_ms: f64, running: bool, rest_ms: f64) -> Option<(usize, Option<f64>)> {
+    if own || !marks::on(look().settings.get("iconTheme")) {
+        return None;
+    }
+    let base = name.split('-').next().unwrap_or(name);
+    let (key, (fps, count, from, turns)) = marks::film(name).map(|f| (name, f)).or_else(|| marks::film(base).map(|f| (base, f)))?;
+    if count < 2 || look().settings.is("reduce", "on") {
+        return Some((0, None));
+    }
+    Some(marks::at(key, fps, count, from, turns || running, elapsed_ms, rest_ms > 0.0))
+}
+
+/// For a picture the marker set draws: how long (ms) until it shows another frame than it does
+/// `elapsed_ms` in (None: it holds still from here); the outer None for any other picture.
+pub fn mark_next(name: &str, elapsed_ms: f64, running: bool, rest_ms: f64) -> Option<Option<f64>> {
+    let own = look().own_icon(name).is_some();
+    mark_at(&picture_name(name), own, elapsed_ms, running, rest_ms).map(|(_, next)| next)
+}
+
+/// Home's rest between plays (`rest="3"` on its tiles with motion always; 0: they play once).
+pub fn home_rest_ms() -> f64 {
+    if look().settings.is("motion", "always") { 3000.0 } else { 0.0 }
+}
+
 pub fn film_frame(name: &str, elapsed_ms: f64, running: bool) -> usize {
-    let rest = if look().settings.is("motion", "always") { 3000.0 } else { 0.0 };
-    film_frame_with(name, elapsed_ms, running, rest)
+    film_frame_with(name, elapsed_ms, running, home_rest_ms())
 }
 
 #[cfg(test)]

@@ -183,7 +183,6 @@ pub struct State {
     pub thumb: Motion,
     /// How far the tape line is held, 0 at rest to 1.
     pub held: Settle,
-    pub masks: sketch::Masks,
     /// Whether the screen last drawn shows drawings that boil, and a ring; the step of the boil
     /// and the ring's frame it showed; a step has come that it has not drawn.
     boiling: bool,
@@ -205,7 +204,7 @@ pub struct State {
 
 impl Default for State {
     fn default() -> Self {
-        Self { place: 0, thumb: Motion::at(0.0), held: Settle::default(), masks: sketch::Masks::default(), boiling: false, ringing: false, drawn: (0, 0), due: false, easing: false, asked: None, shown: None, shown_playing: false, open: None, folds: Vec::new() }
+        Self { place: 0, thumb: Motion::at(0.0), held: Settle::default(), boiling: false, ringing: false, drawn: (0, 0), due: false, easing: false, asked: None, shown: None, shown_playing: false, open: None, folds: Vec::new() }
     }
 }
 
@@ -644,7 +643,7 @@ impl Music {
     pub(super) fn s_tick(&mut self, now: Instant) {
         self.st.thumb.advance(now, &spring::MOVE, 0.002);
         let t = now.saturating_duration_since(self.began).as_secs_f64();
-        let (boil, ring) = ((t * sketch::FPS as f64) as u64, (t * RING_FPS as f64) as u64);
+        let (boil, ring) = ((t * sketch::TICKS as f64) as u64, (t * RING_FPS as f64) as u64);
         self.st.due = (self.st.boiling && boil != self.st.drawn.0) || (self.st.ringing && ring != self.st.drawn.1);
     }
 
@@ -657,7 +656,7 @@ impl Music {
     pub(super) fn s_wait(&self) -> Option<Duration> {
         let t = violet::frame::time().saturating_duration_since(self.began).as_secs_f64();
         let next = |fps: f64| Duration::from_secs_f64(((t * fps).floor() + 1.0) / fps - t);
-        [self.st.boiling.then(|| next(sketch::FPS as f64)), self.st.ringing.then(|| next(RING_FPS as f64))].into_iter().flatten().min()
+        [self.st.boiling.then(|| next(sketch::TICKS as f64)), self.st.ringing.then(|| next(RING_FPS as f64))].into_iter().flatten().min()
     }
 
     /// A boil step or a ring frame is due (a frame is wanted at the panel's next).
@@ -692,7 +691,7 @@ impl Music {
             _ => self.s_root(cv, s),
         }
         let t = self.seconds();
-        self.st.drawn = ((t * sketch::FPS as f64) as u64, (t * RING_FPS as f64) as u64);
+        self.st.drawn = ((t * sketch::TICKS as f64) as u64, (t * RING_FPS as f64) as u64);
         self.st.due = false;
         self.st.shown = s.current.map(|t| t.id.clone());
         self.st.shown_playing = s.playing;
@@ -702,7 +701,7 @@ impl Music {
     /// Only what boils and what rings, drawn again where it stands, and shown.
     pub fn live_frame(&mut self, cv: &mut Canvas, s: &Scene, screen: &mut violet::Screen) {
         let t = self.seconds();
-        let now = ((t * sketch::FPS as f64) as u64, (t * RING_FPS as f64) as u64);
+        let now = ((t * sketch::TICKS as f64) as u64, (t * RING_FPS as f64) as u64);
         let (boil, ring) = (self.st.boiling && now.0 != self.st.drawn.0, self.st.ringing && now.1 != self.st.drawn.1);
         let (top, bottom) = self.s_window(s);
         let off = fp::snap(self.scroll.offset());
@@ -804,10 +803,10 @@ impl Music {
         });
     }
 
-    /// A genre's drawing, boiling: the seed of its noise at this moment.
+    /// A genre's drawing, boiling: the browser's pixels at the seed of its noise at this moment.
     fn s_drawing(&mut self, cv: &mut Canvas, name: &str, x: f32, y: f32, side: f32) {
         let seed = sketch::seed_at(self.seconds(), sketch::phase(name));
-        self.st.masks.draw(cv, sketch::index(name), seed, x, y, side, PICTURE);
+        sketch::draw(cv, name, seed, x, y, side, PICTURE);
         self.st.boiling = !still();
     }
 

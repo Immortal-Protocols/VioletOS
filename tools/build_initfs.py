@@ -178,7 +178,9 @@ def cargo_build_env(arch):
         # files' paths may have some; the encoded form is split on \x1f only.
         # With --target (every caller passes it) it applies to the target's
         # crates alone, not to build scripts.
-        "CARGO_ENCODED_RUSTFLAGS": "\x1f".join(map(str, ["-C", "linker-flavor=ld.lld", *a["cpu"], *pie_flags(rustc, arch=arch)])),
+        # (9 Dec) no unwind tables: the apps abort on a panic (tools/no-unwind.ld)
+        "CARGO_ENCODED_RUSTFLAGS": "\x1f".join(map(str, ["-C", "linker-flavor=ld.lld", *a["cpu"], *pie_flags(rustc, arch=arch),
+                                                          "-C", f"link-arg=-T{ROOT / 'tools/no-unwind.ld'}"])),
         "CARGO_TARGET_DIR": str(ROOT / "build/open-cargo"),
         "RUSTC": str(rustc),
     })
@@ -424,6 +426,18 @@ def musl_loader(arch="aarch32"):
                    cwd=work, check=True, stdout=subprocess.DEVNULL)
     built.write_text("")
     return lib
+
+
+def stripped(lib):
+    """(9 Dec) musl's libc.so without its static symbol table (.symtab, .strtab: 249 KB, 55 KB
+    gzipped in the boot image); its dynamic symbols, which the loader and the programs it starts
+    use, stay."""
+    sys.path.insert(0, str(ROOT / "tools"))
+    import build_python
+    strip = build_python.ndk_bin() / "llvm-strip"
+    out = lib.with_name(lib.name + ".stripped")
+    subprocess.run([strip, "--strip-all", lib, "-o", out], check=True)
+    return out.read_bytes()
 
 
 def build_c_dynamic(folder, out, arch="aarch32"):
@@ -736,7 +750,7 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
         files.update(runtime_files(arch))
     # musl's dynamic loader, for dynamically linked programs (make test-abi).
     if os.environ.get("VIOLET_OPEN_LDSO") == "1":
-        files[ARCHES[arch]["loader"]] = (musl_loader(arch).read_bytes(), 0o100755)
+        files[ARCHES[arch]["loader"]] = (stripped(musl_loader(arch)), 0o100755)
     # The loader refuses programs that break W^X: fail here, not on the phone.
     # The release gate: every program is position-independent, so its code
     # moves on every start, and seals its RELRO. Only Go test programs

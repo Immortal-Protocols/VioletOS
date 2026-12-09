@@ -65,36 +65,25 @@ pub fn picture() -> &'static str {
     if fp::look().settings.is("buildIcon", "plant") { "plant" } else { "build" }
 }
 
-/// The picture's frame `ms` after the tile appeared: it draws itself once, then plays its film
-/// for as long as the build goes on (marks.rs: frames 1 … from − 1, then from … again and
-/// again); still on its rest picture when the build failed, and with reduced motion.
+/// The picture's frame `ms` after the tile appeared: as the design plays `<fp-dots playing>`
+/// (marks::at), the picture at rest for an interval, the drawing once, then its film for as long
+/// as the build goes on; still on its rest picture when the build failed, and with reduced motion.
 pub fn frame(build: &Build, ms: f64) -> usize {
     let Some((fps, count, from, _)) = marks::film(picture()) else { return 0 };
-    if !build.moving() || count < 2 || ms < 0.0 || fp::look().settings.is("reduce", "on") {
+    if !build.moving() || count < 2 || fp::look().settings.is("reduce", "on") {
         return 0;
     }
-    let interval = 1000.0 / fps.max(1.0);
-    let step = (ms / interval) as usize;
-    let from = from.clamp(1, count - 1);
-    if step < from - 1 {
-        1 + step
-    } else {
-        from + (step - (from - 1)) % (count - from).max(1)
-    }
+    marks::at(picture(), fps, count, from, true, ms, false).0
 }
 
 /// How long (ms) until the picture shows another frame than it does `ms` after the tile
 /// appeared; None when it stands still.
 pub fn next(build: &Build, ms: f64) -> Option<f64> {
-    let (fps, count, _, _) = marks::film(picture())?;
+    let (fps, count, from, _) = marks::film(picture())?;
     if !build.moving() || count < 2 || fp::look().settings.is("reduce", "on") {
         return None;
     }
-    if ms < 0.0 {
-        return Some(-ms);
-    }
-    let interval = 1000.0 / fps.max(1.0);
-    Some((interval - ms % interval).max(0.5))
+    marks::at(picture(), fps, count, from, true, ms, false).1.map(|ms| ms.max(0.5))
 }
 
 /// Where the picture is drawn in the tile whose box is `r` (with a little air for the pen's
@@ -160,11 +149,14 @@ mod tests {
         let Some((fps, count, from, turns)) = marks::film("build") else { panic!("marks.bin has build") };
         assert!(turns && count > from && from > 1);
         let at = |k: f64| (k + 0.5) * 1000.0 / fps;
-        assert_eq!(frame(&going, at(0.0)), 1);
-        assert_eq!(frame(&going, at((from - 2) as f64)), from - 1);
-        assert_eq!(frame(&going, at((from - 1) as f64)), from);
+        // (as dots.js plays it: the picture at rest for an interval, then the drawing, then the film)
+        assert_eq!(frame(&going, at(0.0)), 0);
+        assert_eq!(frame(&going, at(1.0)), 1);
+        assert_eq!(frame(&going, at((from - 1) as f64)), from - 1);
+        assert_eq!(frame(&going, at(from as f64)), from);
+        assert_eq!(frame(&going, at((count - 1) as f64)), count - 1);
         // round and round: after the film it starts again where the drawing ended
-        assert_eq!(frame(&going, at((count - 1) as f64)), from);
+        assert_eq!(frame(&going, at(count as f64)), from);
         assert_ne!(frame(&going, at(3.0)), frame(&going, at(4.0)));
         assert_eq!(frame(&failed, at(5.0)), 0);
         assert_eq!(next(&failed, 100.0), None);

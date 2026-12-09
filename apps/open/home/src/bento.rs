@@ -34,12 +34,20 @@ const DECK: f32 = WIDTH - 2.0 * layout::MARGIN;
 const STEP: f32 = (DECK + layout::SEAM) / layout::COLS_COMPACT;
 /// (9 Dec, the owner: "redesign the top bar to search stuff with the suggested apps, cleaner and in our
 /// style"; faceplate 735a42b os/looks.css `.os-sgroup`, `.os-sugg`, `.os-srow`, `.os-saskkey`) search in
-/// Studio: 20 under the 52 field the group's line (14/20, 44 % ink), 8 under it one card of four
-/// applications (picture over name) or the rows that match (64 high, 4 apart), and the agent's black key
-/// 16 under them (63 high, corner 19)
+/// Studio: 20 under the 52 field the group's line (14/20, 44 % ink), 12 under it (its margin 8 and the
+/// page's gap 4) one card of four applications (picture over name) or the rows that match (64 high, 4
+/// apart), and the agent's black key 20 under them (the gap 4 and its margin 16; 63 high, corner 19).
+/// (9 Dec, measured in the page: the card 144 to 260, 18 8 14 in; each application a key 80 by 84, 4 in,
+/// its picture's box 44 high with the 32 picture in its middle, the name 10 under the box)
 const S_LABEL_Y: f32 = FIELD_Y + 52.0 + 20.0;
-const S_BODY_Y: f32 = S_LABEL_Y + 28.0;
-const S_CARD_H: f32 = 98.0;
+const S_BODY_Y: f32 = S_LABEL_Y + 32.0;
+const S_CARD_H: f32 = 116.0;
+/// An application in the card: its key's top in the card, its height, its picture's and its name's tops
+/// in the key.
+const S_APP_TOP: f32 = 18.0;
+const S_APP_H: f32 = 84.0;
+const S_APP_PICTURE: f32 = 10.0;
+const S_APP_NAME: f32 = 58.0;
 const S_ROW_H: f32 = 64.0;
 const S_ROWS: usize = 5;
 const S_KEY_H: f32 = 63.0;
@@ -616,7 +624,7 @@ impl Home {
     fn result_at(&self, row: usize) -> Rect {
         if fp::studio::on() {
             return if self.query.trim().is_empty() {
-                fp::bounds(layout::MARGIN + 8.0 + row as f32 * (DECK - 16.0) / 4.0, S_BODY_Y + 8.0, (DECK - 16.0) / 4.0, S_CARD_H - 16.0)
+                fp::bounds(layout::MARGIN + 8.0 + row as f32 * (DECK - 16.0) / 4.0, S_BODY_Y + S_APP_TOP, (DECK - 16.0) / 4.0, S_APP_H)
             } else {
                 fp::bounds(layout::MARGIN, S_BODY_Y + row as f32 * (S_ROW_H + 4.0), DECK, S_ROW_H)
             };
@@ -1406,9 +1414,9 @@ impl Home {
                 if pressed {
                     canvas.round_rect(r, 16.0 * fp::SCALE, PRESSED);
                 }
-                crate::tile::draw_picture(canvas, &title, picture(&state.apps[i].name), 0, x + (w - 32.0) / 2.0, y + 6.0, 32.0, (fp::Hold::Centre, fp::Hold::Grid), INK, None);
+                crate::tile::draw_picture(canvas, &title, picture(&state.apps[i].name), 0, x + (w - 32.0) / 2.0, y + S_APP_PICTURE, 32.0, (fp::Hold::Centre, fp::Hold::Grid), INK, None);
                 // (9 Dec, the owner: "long names … add … at the end") one line, cut with "…"
-                fp::parts::one_line_mid(canvas, &self.fonts, body, &title, x + 4.0, x + w - 4.0, y + 6.0 + 32.0 + 10.0, INK);
+                fp::parts::one_line_mid(canvas, &self.fonts, body, &title, x + 4.0, x + w - 4.0, y + S_APP_NAME, INK);
             } else {
                 canvas.round_rect(r, 23.0 * fp::SCALE, if pressed { 0xFFE8E8E8 } else { TILE });
                 crate::tile::draw_picture(canvas, &title, picture(&state.apps[i].name), 0, x + 20.0, y + (S_ROW_H - 32.0) / 2.0, 32.0, (fp::Hold::Centre, fp::Hold::Grid), INK, None);
@@ -1438,7 +1446,7 @@ impl Home {
 
     fn ask(&self, count: usize) -> Rect {
         if fp::studio::on() {
-            let top = if count == 0 { S_BODY_Y } else { S_BODY_Y + count as f32 * (S_ROW_H + 4.0) - 4.0 + 16.0 };
+            let top = S_BODY_Y + count as f32 * (S_ROW_H + 4.0) + 16.0;
             return fp::bounds(layout::MARGIN, top, DECK, S_KEY_H);
         }
         fp::bounds(
@@ -1454,11 +1462,11 @@ impl Home {
 
     pub fn changed_picture(&self, state: &State, i: usize, before: f64) -> Option<Rect> {
         let cell = self.cells.get(i)?;
-        if cell.height == 1 {
-            return None;
-        } // Compact pictures are still 9 × 9 glyphs.
         let app = &state.apps[i];
         let name = picture(&app.name);
+        if cell.height == 1 && !marked(name) {
+            return None;
+        } // Compact pictures are still 9 × 9 glyphs (a marker set's play there too: dots.js).
         let running = state.running.contains(&app.path());
         let delay = 60.0 * i as f64;
         if fp::film_frame(name, before - delay, running)
@@ -1477,7 +1485,7 @@ impl Home {
         let mut next: Option<f64> = None;
         for (i, app) in state.apps.iter().enumerate() {
             let Some(cell) = self.cells.get(i) else { continue };
-            if cell.height == 1 || self.live.contains_key(&app.name) || !cell.rect(self.scroll).touches(screen) {
+            if (cell.height == 1 && !marked(picture(&app.name))) || self.live.contains_key(&app.name) || !cell.rect(self.scroll).touches(screen) {
                 continue;
             }
             let running = state.running.contains(&app.path());
@@ -1507,17 +1515,19 @@ impl Home {
     /// Where the film of tile `i` is drawn (not a row's: its picture is still).
     fn film_area(&self, i: usize) -> Option<Rect> {
         let cell = self.cells.get(i)?;
+        if cell.height == 1 {
+            // (a row's picture in a marker set, at its right, with the air its strokes take)
+            return self.picture_rect(i);
+        }
         let r = cell.rect(self.scroll);
-        let side = fp::px(picture_side(cell)) + 2;
-        // (the optical move may put the picture up to a dot's air outside its box)
-        let left = r.x0 + fp::px(layout::PAD_LG) - fp::px(space::S4);
-        let bottom = r.y1 - fp::px(layout::PAD_LG) + fp::px(space::S4) + fp::px(space::S2);
-        let area = Rect::new(left, bottom - side - fp::px(space::S8), left + side + fp::px(space::S8), bottom).intersect(Rect::new(
-            0,
-            0,
-            violet::W as i32,
-            violet::H as i32,
-        ));
+        // the picture's box where tile.rs puts it (Studio 24 in, else PAD_LG: 9 Dec, the top of
+        // Missions' flag was left out of the area in Studio, its last frame standing there), and
+        // round it the air the optical move or a stroke's torn edge may take
+        let (pad, side) = (fp::px(crate::tile::pad()), fp::px(picture_side(cell)));
+        let air = fp::px(space::S8);
+        let area = Rect::new(r.x0 + pad - air, r.y1 - pad - side - air, r.x0 + pad + side + air, r.y1 - pad + air)
+            .intersect(r)
+            .intersect(Rect::new(0, 0, violet::W as i32, violet::H as i32));
         (!area.is_empty()).then_some(area)
     }
 
@@ -1527,7 +1537,7 @@ impl Home {
         let cell = self.cells.get(i)?;
         let r = cell.rect(self.scroll);
         let side = fp::px(picture_side(cell)) + 2 * fp::px(space::S4);
-        let pad = fp::px(layout::PAD_LG) - fp::px(space::S4);
+        let pad = fp::px(crate::tile::pad()) - fp::px(space::S4);
         let area = if cell.height == 1 {
             Rect::new(r.x1 - pad - side, r.y0, r.x1 - pad, r.y1)
         } else {
@@ -1542,14 +1552,14 @@ impl Home {
     /// picture.
     pub fn moving_picture(&self, state: &State, i: usize) -> Option<Rect> {
         let app = state.apps.get(i)?;
-        if self.cells.get(i)?.height == 1 {
+        let name = picture(&app.name);
+        if self.cells.get(i)?.height == 1 && !marked(name) {
             return None;
         }
         if self.live.contains_key(&app.name) {
             return self.picture_rect(i);
         }
-        let name = picture(&app.name);
-        let film = fp::look().own_icon(name).is_some() || fp::art::film(&fp::picture_name(name)).is_some();
+        let film = fp::look().own_icon(name).is_some() || marked(name) || fp::art::film(&fp::picture_name(name)).is_some();
         if film { self.film_area(i) } else { None }
     }
 
@@ -1576,6 +1586,10 @@ impl Home {
 /// `elapsed_ms` into it, by `fp::film_frame`'s own timing: None when it never will (a film
 /// played once and at rest, a still picture, reduced motion).
 pub fn film_next(name: &str, elapsed_ms: f64, running: bool) -> Option<f64> {
+    // (9 Dec) a picture of the marker set plays as the design plays it (fp::marks::at)
+    if let Some(next) = fp::mark_next(name, elapsed_ms, running, fp::home_rest_ms()) {
+        return next.map(|ms| ms.max(0.5));
+    }
     let look = fp::look();
     let own = look.own_icon(name).is_some();
     let name = fp::picture_name(name);
@@ -1679,6 +1693,12 @@ fn picture_side(cell: &Cell) -> f32 {
     crate::tile::picture_side(cell.width, cell.height)
 }
 
+/// Whether the marker set draws this picture (its film is the design's own: marks.rs).
+fn marked(name: &str) -> bool {
+    let pic = fp::picture_name(name);
+    fp::marks::on(fp::look().settings.get("iconTheme")) && (fp::marks::film(&pic).is_some() || fp::marks::film(pic.split('-').next().unwrap_or(&pic)).is_some())
+}
+
 fn picture(id: &str) -> &str {
     let id = id.strip_prefix(crate::edit::SUGGEST).unwrap_or(id);
     match id {
@@ -1757,9 +1777,15 @@ mod tests {
     #[test]
     fn a_films_next_frame_is_when_film_frame_changes() {
         let _look = violet::faceplate::look::hold_worn();
-        for settings in [fp::look::settings_from(&[]), fp::look::settings_from(&[("motion", "always")])] {
+        // (9 Dec) and the marker set's pictures, played as the design plays them (marks::at)
+        for settings in [
+            fp::look::settings_from(&[]),
+            fp::look::settings_from(&[("motion", "always")]),
+            fp::look::settings_from(&[("iconTheme", "rough")]),
+            fp::look::settings_from(&[("iconTheme", "rough"), ("motion", "always")]),
+        ] {
             fp::look::wear(settings);
-            for name in ["compass", "music", "notes", "browser", "maps", "recorder", "calculator", "health", "store", "settings", "arcade"] {
+            for name in ["compass", "music", "notes", "browser", "maps", "recorder", "calculator", "health", "store", "settings", "arcade", "missions", "myviolet"] {
                 for running in [false, true] {
                     for start in [-40.3f64, 0.3, 13.3, 140.3, 400.3, 1234.7, 5000.3] {
                         let frame = |t: f64| fp::film_frame(name, t, running);

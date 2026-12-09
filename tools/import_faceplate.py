@@ -346,22 +346,24 @@ def marks(repo, sets=("rough",)):
     (in the image at /etc/marks/marks.bin). Every frame of every film is flattened here into
     polylines on the picture's 100 grid, so the handset only draws round-capped lines.
 
-    Format (little endian): b"MRK1", u16 pictures; per picture: u8 name length, name, u8 fps x 4
+    Format (little endian): b"MRK2", u16 pictures; per picture: u8 name length, name, u8 fps x 4
     (quarter frames a second), u16 from (the first frame after the drawing itself), u8 turns (1: its
     film plays for as long as it is shown, as the flag), u16 frames;
-    per frame: u16 strokes, u16 dots; per stroke: u8 width x 10 (on 100), u16 points, then points
-    as u8 x, u8 y, each (v + 14) x 2 (so -14 ... 113.5 in halves); per dot: u8 x, u8 y (as points),
-    u8 r x 10, u8 filled."""
+    per frame: u16 strokes, u16 dots; per stroke: u8 width x 10 (on 100), u16 points, then the first
+    point as u8 x, u8 y, each (v + 14) x 2 (so -14 ... 113.5 in halves), and each next one as i8 dx,
+    i8 dy from the last (9 Dec: the image is gzipped, and steps compress to two thirds of what places
+    do), or, for a step further than an i8 goes, -128, 0 and then the point as u8 x, u8 y; per dot:
+    u8 x, u8 y (as points), u8 r x 10, u8 filled."""
     import math, struct
     # the pictures whose film never stops (MARK[name].wave in src/icons/art.js: the flag, the tree, and
     # those of 8 Dec: the record, the voice, the lifter, weather, the map, the globe, the download)
-    TURNS = {"missions", "tree", "music", "recorder", "health", "weather", "maps", "browser", "store", "build", "plant", "bluetooth"}
+    TURNS = {"missions", "tree", "music", "recorder", "health", "weather", "maps", "browser", "store", "build", "plant"}
     src = repo / "handoff/data/art.json"
     if not src.exists():
         return
     data = json.loads(src.read_text())
     table = data.get("sets", data)
-    out = bytearray(b"MRK1")
+    out = bytearray(b"MRK2")
     pictures = []
 
     def q(v):
@@ -447,9 +449,12 @@ def marks(repo, sets=("rough",)):
                     dots.append((attrs.get("cx", "0"), attrs.get("cy", "0"), r, filled))
                 frames += struct.pack("<HH", len(strokes), len(dots))
                 for width, pl in strokes:
+                    pl = [(q(x), q(y)) for x, y in pl]
                     frames += struct.pack("<BH", max(1, min(255, round(width * 10))), len(pl))
-                    for x, y in pl:
-                        frames += bytes((q(x), q(y)))
+                    frames += bytes(pl[0])
+                    for (x0, y0), (x1, y1) in zip(pl, pl[1:]):
+                        dx, dy = x1 - x0, y1 - y0
+                        frames += struct.pack("<bb", dx, dy) if -128 < dx < 128 and -128 < dy < 128 else bytes((0x80, 0, x1, y1))
                 for cx, cy, r, filled in dots:
                     frames += bytes((q(cx), q(cy), max(1, min(255, round(r * 10))), 1 if filled else 0))
             key = name.encode()
