@@ -380,7 +380,7 @@ enum Field {
 /// Get (strong) and its agent's key (square). A row's own key is not a strong key: its fetch
 /// is felt instead.
 fn key_feel(target: Target) -> Option<&'static str> {
-    matches!(target, Target::Add | Target::SheetKey | Target::Ask | Target::Dismiss | Target::PageBack | Target::PageGet | Target::PageAsk).then_some("press")
+    matches!(target, Target::Add | Target::SheetKey | Target::SheetCancel | Target::Ask | Target::Dismiss | Target::PageBack | Target::PageGet | Target::PageAsk).then_some("press")
 }
 
 /// What a finger came down on.
@@ -400,6 +400,9 @@ enum Target {
     Add,
     SheetField,
     SheetKey,
+    /// (9 Dec, Studio's card) Cancel under Add app, and the clear disc in the field.
+    SheetCancel,
+    SheetClear,
     /// The sheet, between its parts: it can be dragged down.
     Sheet,
     Scrim,
@@ -450,6 +453,8 @@ struct Store {
     /// Since when the page of the application not built yet is shown (its picture draws itself
     /// once from then; the agent's ring turns on this clock).
     suggested: Option<Instant>,
+    /// (Studio) Since when the card of Add an app is up: the time of the ring in its key.
+    card_at: Option<Instant>,
     entries: Vec<Entry>,
     query: String,
     address: String,
@@ -531,6 +536,7 @@ impl Store {
         Self {
             suggestion: None,
             suggested: None,
+            card_at: None,
             entries,
             query: String::new(),
             address: String::new(),
@@ -754,25 +760,24 @@ impl Store {
         self.mix() && self.query.trim().is_empty()
     }
 
-    /// The rows of the first page: the most fetched (three) and then every application of the
-    /// switch's kind (Everything: the most fetched first; a kind: in the catalogue's order); and
-    /// how many of them are the most fetched.
+    /// The rows of the first page: the switch's kind's most fetched (three) and then every
+    /// application of that kind, the most fetched first (faceplate 8332971: the switch at the top
+    /// chooses both); and how many of them are the most fetched.
     fn mix_rows(&self) -> (Vec<&Entry>, usize) {
-        let theirs: Vec<&Entry> = self.entries.iter().filter(|e| !e.mine()).collect();
-        let top = catalogue::by_fetched(theirs.clone());
-        let most: Vec<&Entry> = top.iter().take(studio::MOST).copied().collect();
-        let n = most.len();
+        let shown = self.mix_kind();
+        let n = shown.len().min(studio::MOST);
+        (shown.iter().take(n).copied().chain(shown.iter().copied()).collect(), n)
+    }
+
+    /// Every application of the switch's kind, the most fetched first (All: the Store's own).
+    fn mix_kind(&self) -> Vec<&Entry> {
         let kind = match self.kind2 {
             1 => Some(catalogue::Kind::Games),
             2 => Some(catalogue::Kind::Tools),
             3 => Some(catalogue::Kind::Media),
             _ => None,
         };
-        let shown: Vec<&Entry> = match kind {
-            Some(k) => theirs.into_iter().filter(|e| e.kind == Some(k)).collect(),
-            None => top,
-        };
-        (most.into_iter().chain(shown).collect(), n)
+        catalogue::by_fetched(self.entries.iter().filter(|e| !e.mine() && kind.is_none_or(|k| e.kind == Some(k))).collect())
     }
 
     fn mix_layout(&self) -> studio::Mix {
@@ -854,9 +859,7 @@ impl Store {
         let up = self.up();
         if studio_on() {
             // Studio's dark key: 63 high, 12 over the edge; over the keyboard 8, a control high
-            let h = keyboard::key_height(studio::KEY_H, up);
-            let foot = studio::FOOT - (studio::FOOT - space::S8) * up.clamp(0.0, 1.0);
-            return (H - keyboard::HEIGHT * up - foot - h, h);
+            return studio::add_key(up);
         }
         let h = keyboard::key_height(Self::key_h(), up);
         (H - keyboard::HEIGHT * up - keyboard::foot(up) - h, h)
@@ -957,6 +960,10 @@ impl Store {
 
     /// How high the sheet's parts stand together, and how far it travels to be gone.
     fn sheet_travel(&self) -> f32 {
+        if studio_on() {
+            // (Studio) the card, 12 over the foot, and 8 beyond
+            return studio::CARD_H + studio::CARD_GAP + SHEET_BEYOND;
+        }
         let note = if self.message.is_empty() { 0.0 } else { space::S4 + fp::t().caption.line };
         let stack = GRAB.1 + space::S4 + layout::SEAM_TIGHT + size::CONTROL_LG + note + layout::SEAM_TIGHT + Self::key_h();
         stack + screen().safe_bottom.max(layout::MARGIN) + SHEET_BEYOND
@@ -968,6 +975,14 @@ impl Store {
         let key = self.foot() + self.sheet.value - Self::key_h();
         let field = key - layout::SEAM_TIGHT - note - size::CONTROL_LG;
         (field - layout::SEAM_TIGHT - space::S4 - GRAB.1, field, key)
+    }
+
+    /// (Studio) The top of the card of Add an app as it stands now: 12 over the keyboard's top
+    /// edge while the keyboard is up or on its way (it rides on it), 12 over the screen's foot
+    /// when it is down; lower by the way it has still to come.
+    fn card_top(&self) -> f32 {
+        let floor = if self.typing.is_some() || self.keyboard.moving() { self.keyboard.top().min(H) } else { H };
+        studio::card_top(floor) + self.sheet.value
     }
 
     /// The two keys of an application that is not built yet: asking the agent across three
@@ -1003,6 +1018,25 @@ impl Store {
                 Target::Dismiss
             } else {
                 Target::Nothing
+            };
+        }
+        if self.sheet_open && studio_on() {
+            // (Studio) the card: its field (and the clear disc in it), Add app, Cancel; round it the scrim
+            let top = self.card_top();
+            if !(studio::X..studio::X + studio::W).contains(&x) || y < top - 20.0 || y >= top + studio::CARD_H {
+                return Target::Scrim;
+            }
+            let on = |(kx, ky, kw, kh): (f32, f32, f32, f32)| (kx..kx + kw).contains(&x) && (ky..ky + kh).contains(&y);
+            return if !self.address.is_empty() && studio::card_clear_hit(top, x, y) {
+                Target::SheetClear
+            } else if on(studio::card_field(top)) {
+                Target::SheetField
+            } else if on(studio::card_key(top, 0)) {
+                Target::SheetKey
+            } else if on(studio::card_key(top, 1)) {
+                Target::SheetCancel
+            } else {
+                Target::Sheet
             };
         }
         if self.sheet_open {
@@ -1197,6 +1231,13 @@ impl Store {
         self.sheet_no_release = None;
         self.sheet_open = true;
         self.sheet_shown = true;
+        if studio_on() {
+            self.card_at = Some(Instant::now());
+            // (Studio) the card comes with the keyboard, its field typed in at once (store.js
+            // `addSheet` focuses it), and rides on the keyboard
+            self.typing = Some(Field::Address);
+            self.keyboard = Keyboard::with_action("done");
+        }
         // round 27: the sheet rises on the one glide (tau 0.085 s), never past its place
         self.sheet.set(self.sheet_travel());
         self.sheet.to(0.0, true, 0.0, Instant::now());
@@ -1328,7 +1369,8 @@ impl Store {
                 }
             }
             Target::Yours => self.drill_to(Some(catalogue::MINE)),
-            Target::SeeAll => self.drill_to(Some(catalogue::TOP)),
+            // (Trending's See all: the switch's kind, or Top under All)
+            Target::SeeAll => self.drill_to(Some(if self.kind2 == 0 { catalogue::TOP } else { self.kind2 + 1 })),
             Target::Back => self.drill_to(None),
             Target::Switch(k) => {
                 if k != self.kind2 {
@@ -1359,7 +1401,23 @@ impl Store {
                     self.keyboard = Keyboard::with_action("done");
                 }
             }
-            Target::SheetKey => self.hand_over(),
+            Target::SheetKey => {
+                // (Studio) Add app waits until the address can be right
+                if !studio_on() || self.sheet_busy || self.sheet_no_release.is_some() || studio::card_ready(&self.address) {
+                    self.hand_over();
+                }
+            }
+            Target::SheetCancel => self.hide_sheet(0.0),
+            Target::SheetClear => {
+                fp::feel::haptic("tick");
+                self.address.clear();
+                self.message.clear();
+                self.sheet_no_release = None;
+                if !self.sheet_busy && self.typing != Some(Field::Address) {
+                    self.typing = Some(Field::Address);
+                    self.keyboard = Keyboard::with_action("done");
+                }
+            }
             Target::Scrim => self.hide_sheet(0.0),
             Target::Ask => {
                 if let Some(entry) = self.suggestion.clone() {
@@ -1405,7 +1463,7 @@ impl Store {
                 }
                 let target = self.hit(x, y);
                 // (in Studio a row is pressed too: its tile a step deeper)
-                self.pressed = (matches!(target, Target::RowKey(_) | Target::Build | Target::Add | Target::SheetKey | Target::Ask | Target::Dismiss | Target::PageBack | Target::PageGet | Target::PageAsk)
+                self.pressed = (matches!(target, Target::RowKey(_) | Target::Build | Target::Add | Target::SheetKey | Target::SheetCancel | Target::Ask | Target::Dismiss | Target::PageBack | Target::PageGet | Target::PageAsk)
                     || (studio_on() && matches!(target, Target::Row(_) | Target::Yours)))
                 .then_some(target);
                 // only a key that does something answers a touch
@@ -1444,7 +1502,7 @@ impl Store {
                 let page_most = self.page_most_scroll();
                 let mut from = self.sheet.value;
                 let mut resume = None;
-                if matches!(target, Target::Sheet | Target::SheetField | Target::SheetKey) && self.sheet.moving() {
+                if matches!(target, Target::Sheet | Target::SheetField | Target::SheetKey | Target::SheetCancel | Target::SheetClear) && self.sheet.moving() {
                     // a sheet on its way is caught where it is, so what the finger carries is
                     // what is on the screen
                     resume = Some((self.sheet.target, self.sheet.target <= 0.0));
@@ -1518,7 +1576,7 @@ impl Store {
                         self.scroll = self.list.offset();
                         true
                     }
-                    Target::Sheet | Target::SheetField | Target::SheetKey => {
+                    Target::Sheet | Target::SheetField | Target::SheetKey | Target::SheetCancel | Target::SheetClear => {
                         // so does the sheet, downward; upward it resists
                         let to = down.sheet + y - down.y - down.ox;
                         self.sheet.set(if to < 0.0 { springs::rubberband(to, travel) } else { to });
@@ -1599,7 +1657,7 @@ impl Store {
                         page.send(0.0, velocity);
                     }
                 }
-                if matches!(down.target, Target::Sheet | Target::SheetField | Target::SheetKey) {
+                if matches!(down.target, Target::Sheet | Target::SheetField | Target::SheetKey | Target::SheetCancel | Target::SheetClear) {
                     // let go: it leaves if where its momentum points is past half its way
                     let velocity = down.speed().1;
                     let travel = self.sheet_travel();
@@ -1697,9 +1755,11 @@ impl Store {
         others || (clocks && self.suggestion.is_none()) || asking
     }
 
-    /// The page of an application not built yet is shown in Studio and its ring turns.
+    /// The page of an application not built yet is shown in Studio and its ring turns; or the
+    /// card of Add an app is up with its key ready, the ring in it turning.
     fn asking(&self) -> bool {
-        self.suggestion.is_some() && studio_on() && !fp::look().settings.is("reduce", "on")
+        let card = self.sheet_shown && !self.sheet_busy && (self.sheet_no_release.is_some() || studio::card_ready(&self.address));
+        (self.suggestion.is_some() || card) && studio_on() && !fp::look().settings.is("reduce", "on")
     }
 
     /// The ring's time on the page of what is not built (still with reduced motion).
@@ -1951,8 +2011,13 @@ impl Store {
             studio::yours(cv, f, m.yours - lift, &mine, self.pressed == Some(Target::Yours), |cv, name, x, y| picture(cv, name, 0, x, y, studio::PIC, studio::INK));
             studio::group(cv, f, "Trending", "See all", true, m.most_name - lift);
             studio::switch(cv, f, m.switch - lift, self.kind2);
+            studio::group(cv, f, studio::list_name(self.kind2), &self.mix_kind().len().to_string(), false, m.list_name - lift);
         } else if self.drill.is_some() && self.query.trim().is_empty() {
-            let name = if self.kind == catalogue::MINE { "Yours" } else { "Trending" };
+            let name = match self.kind {
+                catalogue::MINE => "Yours",
+                catalogue::TOP => "Trending",
+                k => catalogue::KINDS[k.min(catalogue::KINDS.len() - 1)],
+            };
             studio::back(cv, f, self.list_top() - studio::BACK_H - lift, name);
         }
         if self.offers_build() {
@@ -2094,6 +2159,38 @@ impl Store {
     }
 
     fn draw_sheet(&self, cv: &mut Canvas, f: &Typography) {
+        if studio_on() {
+            // (Studio) the card of every question (faceplate 8332971)
+            let travel = self.sheet_travel();
+            let (word, ring) = if self.sheet_busy {
+                match self.downloading.get(SHEET_KEY) {
+                    Some(github::InstallStage::Downloading) => ("Downloading\u{2026}", false),
+                    Some(github::InstallStage::Installing) => ("Installing\u{2026}", false),
+                    _ => ("Checking\u{2026}", false),
+                }
+            } else if self.sheet_no_release.is_some() {
+                ("Build with Violet", true)
+            } else {
+                ("Add app", true)
+            };
+            let card = studio::Card {
+                address: &self.address,
+                caret: self.typing == Some(Field::Address),
+                message: &self.message,
+                word,
+                ready: self.sheet_busy || self.sheet_no_release.is_some() || studio::card_ready(&self.address),
+                ring,
+                pressed: match self.pressed {
+                    Some(Target::SheetKey) => Some(0),
+                    Some(Target::SheetCancel) => Some(1),
+                    _ => None,
+                },
+                ring_t: if fp::look().settings.is("reduce", "on") { 0.0 } else { self.card_at.map_or(0.0, |at| at.elapsed().as_secs_f64()) },
+                shown: (1.0 - self.sheet.value / travel).clamp(0.0, 1.0),
+            };
+            studio::card(cv, f, self.card_top(), &card);
+            return;
+        }
         let (g, bx) = (fp::g(), fp::b());
         let travel = self.sheet_travel();
         // the scrim clears as the sheet goes down: with its place, not on a timer
@@ -2783,16 +2880,29 @@ mod tests {
 
     #[test]
     fn the_key_that_adds_follows_the_keyboard_in_the_same_frame_and_nothing_else() {
+        // (9 Dec) Studio's dark key "Add an app" (owner-store-add): 63 high, 12 over the edge; with
+        // the keyboard up a control high, 8 over the keyboard's top edge (the 9 Dec keyboard)
+        assert_eq!(studio::add_key(0.0), (725.0, 63.0));
+        let kb = keyboard::TOP as f32 / fp::SCALE;
+        let (top, h) = studio::add_key(1.0);
+        assert_eq!(h, size::CONTROL_MD);
+        assert!((top + h + 8.0 - kb).abs() < 0.5, "8 over the keyboard: {top} + {h} against {kb}");
+        // halfway, the same movement: height and place in the same frame
+        let (mid, mh) = studio::add_key(0.5);
+        assert!(mid > top && mid < 725.0 && mh > h && mh < 63.0);
+        // the default look's key: a module, and over the keyboard a control high, 8 above it
         let mut s = store();
         assert_eq!(s.add_key(), (707.0, 81.0));
         // text in the field no longer lowers it (the design, 2 December: the Store has no rule of its own)
         s.query = "ca".into();
         assert_eq!(s.add_key(), (707.0, 81.0));
-        // with the keyboard up it is a control high, 8 above the keyboard
         s.typing = Some(Field::Search);
         s.keyboard.stand();
-        assert_eq!(s.add_key(), (512.0, 48.0));
+        let (top, h) = s.add_key();
+        assert_eq!(h, size::CONTROL_MD);
+        assert!((top + h + 8.0 - kb).abs() < 0.5, "8 over the keyboard: {top} + {h} against {kb}");
     }
+
 
     #[test]
     fn a_touch_elsewhere_takes_the_caret_out_of_the_field() {
@@ -2882,19 +2992,32 @@ mod tests {
 
     #[test]
     fn the_sheet_stands_on_the_foot_and_rides_on_the_keyboard() {
+        // (9 Dec, faceplate 8332971, owner-store-add) Studio's card of Add an app: its foot 12 over
+        // the keyboard's top edge, and 12 over the screen's foot while the keyboard is down
+        let kb = keyboard::TOP as f32 / fp::SCALE;
+        let top = studio::card_top(kb);
+        assert_eq!(top + studio::CARD_H + studio::CARD_GAP, kb);
+        assert_eq!(studio::card_top(H) + studio::CARD_H, H - 12.0);
+        // its field 134 under its top, Add app and Cancel 4 apart, 8 in from its sides and foot
+        assert_eq!(studio::card_field(top).1 - top, 134.0);
+        let (cancel, add) = (studio::card_key(top, 1), studio::card_key(top, 0));
+        assert_eq!((cancel.1 - add.1, cancel.0, cancel.1 + cancel.3 + 8.0), (67.0, studio::X + 8.0, top + studio::CARD_H));
+        // the default look keeps its sheet: grab, field and key over the keyboard, then on the foot
         let mut s = store();
         s.sheet_open = true;
-        // handoff/screens/store-add.json, with the keyboard up: grab 399, field 409, key 475
         s.typing = Some(Field::Address);
-        assert_eq!(s.sheet_parts(), (399.0, 409.0, 475.0));
-        assert_eq!(s.hit(180.0, 440.0), Target::SheetField);
-        assert_eq!(s.hit(180.0, 500.0), Target::SheetKey);
+        let (grab, field, key) = s.sheet_parts();
+        assert_eq!((field - grab, key - field), (10.0, 66.0));
+        assert_eq!(key, kb - screen().safe_bottom - Store::key_h());
+        assert_eq!(s.hit(180.0, field + 30.0), Target::SheetField);
+        assert_eq!(s.hit(180.0, key + 25.0), Target::SheetKey);
         assert_eq!(s.hit(180.0, 200.0), Target::Scrim);
         s.typing = None;
         assert_eq!(s.sheet_parts().2, 707.0);
         // 4 + 4 + 2 + 64 + 2 + 81 high, 12 from the foot, 8 beyond
         assert_eq!(s.sheet_travel(), 177.0);
     }
+
 
     #[test]
     fn a_fetch_is_remembered_until_the_application_is_here() {
