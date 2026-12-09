@@ -2044,6 +2044,7 @@ static void cell_handle_uim_rx(const uint8_t *data, unsigned bytes, uint8_t cntl
         if (qmi_uim_parse_get_card_status(data, bytes, &card, &err)) {
             uint8_t prev_sim = cell.st.sim_state;
             cell.uim_card_known = 1;
+            cell.st.card_known = 1; /* kept after a refresh: the band's "No SIM" (CELL_FLAG_SIM_KNOWN) */
             cell.uim_app_type = card.app_type;
             cell.uim_app_state = card.app_state;
             cell.uim_perso_state = card.perso_state;

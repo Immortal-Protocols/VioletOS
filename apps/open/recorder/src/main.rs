@@ -4,6 +4,7 @@ mod audio;
 mod kit;
 mod library;
 mod motion;
+mod studio;
 use audio::{Capture, Player, Update};
 use kit::{Item, Kit, Part, Size, H, W};
 use library::{day, short, Clip, Library, COLUMNS, RATE};
@@ -226,6 +227,16 @@ fn word(label: &'static str) -> &'static str {
     if fp::look().settings.is("recKeys", "icons") { "" } else { label }
 }
 
+/// The height of the Record key: a module, 63 in Studio (owner-recorder).
+fn record_height() -> f32 {
+    if studio::on() { fp::studio::KEY_H } else { Size::Key.height() }
+}
+
+/// The search field's height: a control, 52 in Studio.
+fn field_height() -> f32 {
+    if studio::on() { fp::studio::FIELD_H } else { size::CONTROL_MD }
+}
+
 fn bar_height() -> f32 {
     2. * layout::PAD + fp::t().heading.line + layout::STACK_XS + fp::t().caption.line
 }
@@ -251,7 +262,9 @@ fn page_top() -> f32 {
 /// stands with the time in the middle of what the heading and the deck leave free.
 fn stage(page: bool, deck_rows: usize, trimming: bool) -> Stage {
     let u = kit::module();
-    let top = if page { page_top() } else { parts::title_top(false) } + 2. * fp::t().readout_sm.line + layout::STACK_MD;
+    // (a recording's page in Studio has its heading in two lines of 22)
+    let lines = if page && studio::on() { studio::HEADING_LINE } else { fp::t().readout_sm.line };
+    let top = if page { page_top() } else { parts::title_top(false) } + 2. * lines + layout::STACK_MD;
     let bottom = kit::deck_top(deck_rows) - layout::SEAM - layout::STACK_LG;
     let trim = if trimming { layout::STACK_MD + size::CONTROL_MD + layout::STACK_SM + fp::t().data.line } else { 0. };
     let rest = layout::STACK_MD + fp::t().readout_lg.line + trim;
@@ -283,6 +296,12 @@ fn wave(cv: &mut Canvas, k: &Kit, levels: &[f32], t: f32, y: f32, height: f32) {
     let rate = COLUMNS as f32;
     let dev = |v: f32| v * fp::SCALE;
     let to_come = kit::over(g.chassis, g.line_strong);
+    // (round 42, the owner: "all the dotted stuff is no longer our visual identity") in Studio
+    // silence is one quiet line across, under the sound, and there are no hairlines
+    let studio = studio::on();
+    if studio {
+        cv.fill(fp::bounds(0., y + mid.round() - 0.5, W, size::STROKE_HAIR), to_come);
+    }
     if !levels.is_empty() {
         let first = ((t - cx / PIXELS_A_SECOND) * rate).floor().max(0.) as usize;
         let last = (((t + (W - cx) / PIXELS_A_SECOND) * rate).ceil().max(0.) as usize).min(levels.len() - 1);
@@ -302,8 +321,10 @@ fn wave(cv: &mut Canvas, k: &Kit, levels: &[f32], t: f32, y: f32, height: f32) {
     // the time scale lies under the sound, on the line the playhead stands on; and the same
     // line lies over it (round 27, "the recorder app misses a top line": the sound lies between two)
     let line = kit::stack(g.chassis, &[g.line]);
-    cv.fill(fp::bounds(0., y + base, W, size::STROKE_HAIR), line);
-    cv.fill(fp::bounds(0., y, W, size::STROKE_HAIR), line);
+    if !studio {
+        cv.fill(fp::bounds(0., y + base, W, size::STROKE_HAIR), line);
+        cv.fill(fp::bounds(0., y, W, size::STROKE_HAIR), line);
+    }
     let fine = fp::Style { tracking_em: 0., ..fp::t().fine };
     let from = (((t - cx / PIXELS_A_SECOND) * 2.).floor() / 2.).max(0.);
     let mut half_seconds = (from * 2.) as i32;
@@ -313,7 +334,9 @@ fn wave(cv: &mut Canvas, k: &Kit, levels: &[f32], t: f32, y: f32, height: f32) {
         let whole = half_seconds % 2 == 0;
         let tick = if whole { ruler - space::S4 - space::S2 } else { space::S4 + size::STROKE_HAIR };
         cv.fill(fp::bounds(x, y + base, size::STROKE_HAIR, tick), to_come);
-        cv.fill(fp::bounds(x, y + base, size::STROKE_HAIR, size::STROKE_HAIR), kit::stack(g.chassis, &[g.line, g.line_strong]));
+        if !studio {
+            cv.fill(fp::bounds(x, y + base, size::STROKE_HAIR, size::STROKE_HAIR), kit::stack(g.chassis, &[g.line, g.line_strong]));
+        }
         if whole {
             k.f.label(cv, fine, &short(second), x + space::S4, y + h - (space::S8 - size::STROKE_HAIR) - k.baseline(fine), g.ink_2);
         }
@@ -453,21 +476,24 @@ impl Recorder {
     /// high as it is.
     fn deck_row(&self) -> f32 {
         // (the room under the deck closes to one small step as the keyboard comes up: round 18)
-        H - violet::keyboard::HEIGHT * self.lifted() - violet::keyboard::foot(self.lifted()) - violet::keyboard::key_height(Size::Key.height(), self.lifted())
+        let up = self.lifted();
+        // (Studio: the key is 63 high and its foot 21 over the edge, owner-recorder)
+        let foot = if studio::on() { studio::KEY_FOOT - (studio::KEY_FOOT - space::S8) * up.clamp(0., 1.) } else { violet::keyboard::foot(up) };
+        H - violet::keyboard::HEIGHT * up - foot - violet::keyboard::key_height(record_height(), up)
     }
 
     /// The key across that row: its top and its height. While the keyboard is up the key is
     /// a control high, in the middle of its row (HANDOFF round 17; `notes-typing.json`).
     fn record_frame(&self) -> (f32, f32) {
         // (the row gets low with the key: it ends 8 above the keyboard, design 2 December)
-        let h = violet::keyboard::key_height(Size::Key.height(), self.lifted());
+        let h = violet::keyboard::key_height(record_height(), self.lifted());
         (self.deck_row(), h)
     }
 
     /// The search field under the headline, pinned with it: 8 under the title (Round 23, the
     /// pattern's head).
     fn search_top(&self) -> f32 {
-        parts::head_follows(false)
+        if studio::on() { studio::SEARCH_TOP } else { parts::head_follows(false) }
     }
 
     fn set_typing(&mut self, on: bool) {
@@ -731,6 +757,14 @@ impl Recorder {
     }
 
     /// How far a key stands down now, held or not (on the spring `press`).
+    /// (9 Dec, item 38) How much of its pressed tone a key shows now (`Presses::tone`).
+    fn tone(&self, hit: Hit) -> f32 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (hit, "tone").hash(&mut h);
+        self.presses.tone(h.finish(), self.pressed == Some(hit))
+    }
+
     fn travel(&self, hit: Hit) -> f32 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -803,6 +837,9 @@ impl Recorder {
     fn window(&self) -> (f32, f32) {
         if self.page == Page::Deleted {
             return (page_top() + 2. * fp::t().readout_sm.line + layout::STACK_MD, kit::deck_top(1) - layout::SEAM);
+        }
+        if studio::on() {
+            return (studio::LIST_TOP, self.deck_row() - layout::SEAM);
         }
         (parts::head_foot(false, size::CONTROL_MD), self.deck_row() - layout::SEAM)
     }
@@ -1106,6 +1143,9 @@ impl Recorder {
     fn bar(&self, cv: &mut Canvas, k: &Kit, index: usize, y: f32, pressed: bool) {
         let (f, bx) = (&k.f, fp::b());
         let clip = &self.book.clips[index];
+        if studio::on() {
+            return self.studio_bar(cv, k, index, y, pressed);
+        }
         fp::plate(cv, fp::bounds(layout::MARGIN, y, FULL, bar_height()), if pressed { bx.key_pressed } else { bx.key });
         let (heading, fine) = (fp::t().heading, fp::t().fine);
         let (left, right, top) = (layout::MARGIN + layout::PAD_LG, layout::MARGIN + FULL - layout::PAD_LG, y + layout::PAD);
@@ -1129,13 +1169,45 @@ impl Recorder {
         f.label(cv, parts::caption_style(), time, left, top + heading.line + layout::STACK_XS, bx.ink_2);
     }
 
+    /// A recording's row in Studio (studio::row), its words kept as long as it stays.
+    fn studio_bar(&self, cv: &mut Canvas, k: &Kit, index: usize, y: f32, pressed: bool) {
+        let f = &k.f;
+        let clip = &self.book.clips[index];
+        let (text, fine) = (fp::studio::text_style(), fp::t().fine);
+        let room = FULL - 2. * studio::ROW_IN;
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (&clip.title, clip.created, clip.duration().to_bits(), "studio").hash(&mut h);
+        let print = h.finish();
+        let mut words = self.bar_words.borrow_mut();
+        if words.len() <= index {
+            words.resize_with(self.book.clips.len().max(index + 1), || (0, String::new(), String::new(), String::new()));
+        }
+        let kept = &mut words[index];
+        if kept.0 != print || print == 0 {
+            let date = day(clip.created).to_lowercase();
+            *kept = (print, f.fit(text, &clip.title, room - space::S12 - f.width(fine, &date)), date, short(clip.duration()));
+        }
+        let (_, title, date, time) = &*kept;
+        let top = y + layout::PAD;
+        studio::row(cv, f, layout::MARGIN, y, FULL, bar_height(), title, date, time, k.top_beside(fine, text, top), pressed);
+    }
+
     fn draw_library(&self, cv: &mut Canvas, k: &Kit) {
         let f = &k.f;
-        parts::title(cv, f, "Recordings", false);
-        parts::search(cv, f, layout::MARGIN, self.search_top(), FULL, "Search recordings", &self.search, self.typing);
+        if studio::on() {
+            let all: f32 = self.list(false).iter().map(|&i| self.book.clips[i].duration()).sum();
+            studio::head(cv, f, &studio::mmss(all), &studio::counts(self.list(false).len()));
+            studio::search(cv, f, layout::MARGIN, self.search_top(), FULL, "Search recordings", &self.search, self.typing);
+        } else {
+            parts::title(cv, f, "Recordings", false);
+            parts::search(cv, f, layout::MARGIN, self.search_top(), FULL, "Search recordings", &self.search, self.typing);
+        }
         let (top, bottom) = self.window();
         let clip = cv.clip();
-        cv.set_clip(clip.intersect(fp::bounds(layout::MARGIN, top, FULL, bottom - top)));
+        // (9 Dec, evening, the scroll edge: faceplate 3b48da0) in Studio what scrolls runs on under
+        // Record to the screen's bottom edge (never under the keyboard); the key floats over it
+        let low = if studio::on() && self.lifted() <= 0. { H } else { bottom };
+        cv.set_clip(clip.intersect(fp::bounds(layout::MARGIN, top, FULL, low - top)));
         let (count, deleted, _) = self.layout(k);
         // the list stands at its offset on whole device pixels, its words moved with it
         // (diag-look: they stepped a logical pixel at a time against their bars)
@@ -1155,7 +1227,7 @@ impl Recorder {
             for (n, &i) in shown.iter().enumerate() {
                 let y = origin + n as f32 * step;
                 let r = fp::bounds(layout::MARGIN, y, FULL, bar_height());
-                if y < bottom && y + bar_height() > top && r.touches(seen) {
+                if y < low && y + bar_height() > top && r.touches(seen) {
                     self.bar(cv, k, i, y, self.pressed == Some(Hit::Bar(i)));
                 }
             }
@@ -1169,15 +1241,27 @@ impl Recorder {
             kit::round_corners(cv, row);
         }
         cv.set_clip(clip);
-        parts::round_window(cv, layout::MARGIN, top, FULL, bottom - top);
+        parts::round_window(cv, layout::MARGIN, top, FULL, low - top);
+        if studio::on() {
+            // the ground under the pinned head once the list is scrolled, and over the last of
+            // what runs on under Record, each only while something is under it
+            let (head, foot) = fp::studio::edges(off, (self.layout(k).2 - (bottom - top)).max(0.));
+            fp::studio::head_edge_at(cv, top, head);
+            fp::studio::foot_edge(cv, if self.lifted() > 0. { bottom } else { self.record_frame().0 }, foot);
+        }
         let ((y, h), held) = (self.record_frame(), self.pressed == Some(Hit::Record));
+        if studio::on() {
+            // (Studio: the key always carries its word, recKeys is the system's own form's)
+            studio::record_key(cv, f, layout::MARGIN, y, FULL, h, "Record", if held { press::TRAVEL } else { 0. }, self.tone(Hit::Record));
+            return;
+        }
         // the accent key: lit from its corner and grained (round 25, `parts::key_plate`)
         kit::key_toned(cv, f, layout::MARGIN, y, FULL, h, Size::Key, word("Record"), Some("record"), Tone::Accent, held);
     }
 
     fn draw_deleted(&self, cv: &mut Canvas, k: &Kit) {
         let f = &k.f;
-        parts::back_moving(cv, self.pressed == Some(Hit::Back), self.travel(Hit::Back));
+        self.back(cv);
         kit::heading(cv, f, "Recently deleted", "kept until you clear them", page_top());
         let (top, bottom) = self.window();
         let rows = self.deleted_rows();
@@ -1242,13 +1326,37 @@ impl Recorder {
         kit::key_moving(cv, f, x2, y, w2, Size::Key, "", Some("check"), Tone::Strong, self.pressed == Some(Hit::Finish), self.travel(Hit::Finish));
     }
 
+    /// The back key of a page: the system's, or Studio's (44, the key's corner).
+    fn back(&self, cv: &mut Canvas) {
+        if studio::on() {
+            studio::back(cv, self.pressed == Some(Hit::Back), self.travel(Hit::Back));
+        } else {
+            parts::back_moving(cv, self.pressed == Some(Hit::Back), self.travel(Hit::Back));
+        }
+    }
+
+    /// The key that plays: a grey key, or in Studio the black one.
+    fn play_key(&self, cv: &mut Canvas, k: &Kit, x: f32, y: f32, w: f32, word: &str, glyph: &str) {
+        let pressed = self.pressed == Some(Hit::Play);
+        if studio::on() {
+            let (fill, ink) = studio::play_tones(pressed);
+            kit::key_in_moving(cv, &k.f, x, y, w, Size::Key.height(), Size::Key, word, Some(glyph), Some(fill), ink, self.travel(Hit::Play));
+        } else {
+            kit::key_moving(cv, &k.f, x, y, w, Size::Key, word, Some(glyph), Tone::Key, pressed, self.travel(Hit::Play));
+        }
+    }
+
     fn draw_detail(&self, cv: &mut Canvas, k: &Kit) {
         let f = &k.f;
         let r = &self.book.clips[self.index];
         // where it plays: the clock locked to the frames while it plays (perf-5)
         let t = self.wave_t;
-        parts::back_moving(cv, self.pressed == Some(Hit::Back), self.travel(Hit::Back));
-        kit::heading(cv, f, &r.title, &format!("{} · {}", day(r.created), short(r.duration())), page_top());
+        self.back(cv);
+        if studio::on() {
+            studio::heading(cv, f, &r.title, &format!("{} · {}", day(r.created), short(r.duration())), page_top());
+        } else {
+            kit::heading(cv, f, &r.title, &format!("{} · {}", day(r.created), short(r.duration())), page_top());
+        }
         let stage = self.stage();
         wave(cv, k, &self.levels, t, stage.wave, stage.height);
         self.clock(cv, k, (f64::from(t) * RATE as f64).round() as usize, stage.clock);
@@ -1268,7 +1376,7 @@ impl Recorder {
             let tags: Vec<String> = [(r.speed != 1.).then(|| format!("{}×", r.speed)), r.skip.then(|| "skip silence".to_string()), r.enhance.then(|| "enhanced".to_string())].into_iter().flatten().collect();
             f.label_mid(cv, data, &tags.join(" · "), x, x + w, line, fp::g().ink_2);
             let (top, low) = (kit::deck_top(2), kit::deck_top(1));
-            kit::key_moving(cv, f, layout::MARGIN, top, FULL, Size::Key, if playing { "Pause" } else { "Play selection" }, Some(glyph), Tone::Key, self.pressed == Some(Hit::Play), self.travel(Hit::Play));
+            self.play_key(cv, k, layout::MARGIN, top, FULL, if playing { "Pause" } else { "Play selection" }, glyph);
             let ((x1, w1), (x2, w2)) = (kit::columns(0, 2), kit::columns(2, 2));
             kit::key_moving(cv, f, x1, low, w1, Size::Key, "Cancel", None, Tone::Key, self.pressed == Some(Hit::CancelTrim), self.travel(Hit::CancelTrim));
             kit::key_moving(cv, f, x2, low, w2, Size::Key, "Trim", None, Tone::Strong, self.pressed == Some(Hit::ApplyTrim), self.travel(Hit::ApplyTrim));
@@ -1276,8 +1384,14 @@ impl Recorder {
             // the same two keys as while recording: the wide one runs it, the black one holds everything else
             let y = kit::deck_top(1);
             let ((x, w), (x2, w2)) = (kit::columns(0, 3), kit::columns(3, 1));
-            kit::key_moving(cv, f, x, y, w, Size::Key, word(if playing { "Pause" } else { "Play" }), Some(glyph), Tone::Key, self.pressed == Some(Hit::Play), self.travel(Hit::Play));
-            kit::key_moving(cv, f, x2, y, w2, Size::Key, "", Some("more"), Tone::Strong, self.pressed == Some(Hit::More), self.travel(Hit::More));
+            self.play_key(cv, k, x, y, w, word(if playing { "Pause" } else { "Play" }), glyph);
+            if studio::on() {
+                let pressed = self.pressed == Some(Hit::More);
+                let (fill, ink) = studio::more_tones(pressed);
+                kit::key_in_moving(cv, f, x2, y, w2, Size::Key.height(), Size::Key, "", Some("more"), Some(fill), ink, self.travel(Hit::More));
+            } else {
+                kit::key_moving(cv, f, x2, y, w2, Size::Key, "", Some("more"), Tone::Strong, self.pressed == Some(Hit::More), self.travel(Hit::More));
+            }
         }
     }
 
@@ -1331,7 +1445,7 @@ impl Recorder {
                     return Some(Hit::Record);
                 }
                 let field = self.search_top();
-                if y >= field && y < field + size::CONTROL_MD && (layout::MARGIN..layout::MARGIN + FULL).contains(&x) {
+                if y >= field && y < field + field_height() && (layout::MARGIN..layout::MARGIN + FULL).contains(&x) {
                     return Some(if !self.search.is_empty() && parts::search_clear_hit(x, layout::MARGIN, FULL) { Hit::Clear } else { Hit::Search });
                 }
                 if y < top || y >= bottom || !(layout::MARGIN..layout::MARGIN + FULL).contains(&x) {
@@ -1410,7 +1524,7 @@ impl Recorder {
         }
         let (top, bottom) = self.window();
         // a page from the right is drawn back by the strip at its left edge (pane.js grip)
-        if matches!(self.page, Page::Deleted | Page::Detail) && x < gesture::EDGE_WIDTH && y >= parts::TOP {
+        if matches!(self.page, Page::Deleted | Page::Detail) && x < fp::back::edge() && y >= parts::TOP {
             return Drag::Edge(self.page == Page::Deleted && y >= top && y < bottom);
         }
         match self.page {
@@ -1648,11 +1762,13 @@ impl Recorder {
         if let Drag::Edge(_) = down.drag {
             let vx = down.trail.velocity().0;
             if down.moved {
-                // let go: the page goes if where its momentum points is past half the width
+                // let go: the page goes on iOS's rule
                 let at = self.carry.value;
-                if at + fp::spring::project(vx, gesture::DECELERATION_FAST) > W * fp::interactions::push::DISMISS {
+                // (9 Dec) iOS's rule (faceplate interactions.swipeBack, fp::back)
+                let (leaves, thrown) = fp::back::release(&down.trail, at / W, W);
+                if leaves {
                     fp::feel::haptic("tick");
-                    self.thrown = (vx.max(0.), at.max(0.));
+                    self.thrown = (thrown.max(0.), at.max(0.));
                     self.carry.set(0.);
                     self.act(Hit::Back);
                 } else {
@@ -2557,7 +2673,7 @@ mod tests {
         app.page = Page::Detail;
         app.draw(&mut cv, &k, &fonts);
         let (x, y) = (parts::BACK.0 + parts::BACK.2 - 4., parts::BACK.1 + parts::BACK.2 / 2.);
-        assert!(x >= gesture::EDGE_WIDTH, "on the key, off the edge");
+        assert!(x >= fp::back::edge(), "on the key, off the edge");
         app.touch_down(&k, x, y, (fp::px(x), fp::px(y)));
         assert_eq!(app.pressed, Some(Hit::Back));
         app.draw(&mut cv, &k, &fonts);
@@ -2613,10 +2729,11 @@ mod tests {
         app.act(Hit::Search);
         app.keyboard.stand();
         assert!(app.typing);
-        // (handoff/screens/notes-typing.json, 2 December: the key at 512, 48 high, 8 above the keyboard)
-        assert_eq!(violet::keyboard::HEIGHT, 232.);
-        assert_eq!((app.deck_row(), app.record_frame()), (512., (512., 48.)));
-        assert_eq!(app.window().1, 508.);
+        // (handoff/screens/notes-typing.json, 2 December: the key 48 high, 8 above the keyboard, the
+        // window 4 above the key; the keyboard is the iPhone's since 9 December, 229.55 high)
+        let key = 800.0 - violet::keyboard::HEIGHT - 8.0 - 48.0;
+        assert_eq!((app.deck_row(), app.record_frame()), (key, (key, 48.)));
+        assert_eq!(app.window().1, key - 4.0);
         // typing writes into the field, and the action key puts the keyboard away
         app.search.clear();
         app.type_key(Key::Char('2'));

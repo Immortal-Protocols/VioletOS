@@ -106,7 +106,7 @@ fn a_pairing_is_asked_by_the_service_and_answered_to_it_alone() {
     let shown = crate::display::with(|d, _| d.ui.prompt).expect("Display shows it");
     assert_eq!((shown.cap, shown.by, shown.pid), (CAP_PAIR, crate::display::server::BLUETOOTH, pid(&w, settings)));
     assert_eq!(&shown.code, digits.as_bytes());
-    assert_eq!(&shown.title[..3], b"MAC");
+    assert_eq!(&shown.title[..3], b"Mac");
 
     // What a compromised Open Runtime can send. A pairing prompt of its own: refused.
     let text = crate::open::bluetooth::prompt_text("Mac", asked.method, asked.digits);

@@ -90,9 +90,10 @@ struct State {
     hush_at: u64,
     /// `fp.edgeRows` is three (None: not read yet).
     pub(super) edge_rows: Option<bool>,
-    /// The agent's liquid at the top edge over the front camera (round 34's `agentDrop`: top),
-    /// or beside the power key: read once, and again whenever it is set.
-    pub(super) drop_top: Option<bool>,
+    /// What Display is told of the look in SYNC tail[7]: bit 0, the agent's liquid at the top
+    /// edge over the front camera (round 34's `agentDrop`: top) or beside the power key; bit 1,
+    /// the prompts in Studio (`fp.form` studio). Read once, and again whenever either is set.
+    pub(super) drop_top: Option<u8>,
     /// Cached `time.city` index (`0..20`, default 0 = San Francisco) and `time.24h` (default false = 12-hour).
     pub(super) time_city: Option<usize>,
     pub(super) time_24h: Option<bool>,
@@ -100,6 +101,10 @@ struct State {
     battery_present: bool,
     /// Its charge, percent (the band's battery pill prints it: bars.js `.bat`).
     battery_percent: u32,
+    /// The charger's state (Power's POWER_INFO), read every CHARGE_EVERY_NS: on a charger,
+    /// charging or full, the band's battery has its bolt.
+    charge_checked: Option<u64>,
+    charging: bool,
     synced_ns: u64,
     /// The screen is off (power.rs): Display locks.
     asleep: bool,
@@ -135,6 +140,8 @@ fn st() -> &'static mut State {
             battery_checked: None,
             battery_present: false,
             battery_percent: 0,
+            charge_checked: None,
+            charging: false,
             synced_ns: 0,
             asleep: false,
             usb: false,
@@ -293,9 +300,9 @@ pub fn edge_rows_set(three: bool) {
     st().edge_rows = Some(three);
 }
 
-/// `fp.agentDrop` was set: the agent's liquid at the top edge, or beside the power key.
-pub fn drop_top_set(top: bool) {
-    st().drop_top = Some(top);
+/// `fp.agentDrop` or `fp.form` was set: read them again.
+pub fn drop_top_set() {
+    st().drop_top = None;
 }
 
 /// `time.city` was set: city index `0..20` for status-bar local time.
@@ -350,11 +357,17 @@ fn demo_wave(ms: u64, period: u64) -> f32 {
 
 /// The band's status word (system/compositor/status_band.rs `paint_over`): bit 31 valid, bits
 /// 0..16 the minute of the day, 16 Wi-Fi linked, 17 a battery, 18..25 its charge in percent,
-/// 25..28 cellular signal state/bars (`0` hidden, `1..=5` = 0..4 bars lit).
-fn band_status(minute: u32, wifi: bool, cell: u32, battery: bool, percent: u32) -> u32 {
+/// 25..28 cellular signal state/bars (`0` hidden, `1..=5` = 0..4 bars lit), and `words`: BAND_LTE,
+/// BAND_NO_SIM (wifi.rs `cell_band_words`) and BAND_CHARGING (protocol.rs).
+fn band_status(minute: u32, wifi: bool, cell: u32, battery: bool, percent: u32, words: u32) -> u32 {
     let charge = if battery { percent.min(100) << 18 } else { 0 };
-    (1 << 31) | (minute & 0xffff) | (wifi as u32) << 16 | (battery as u32) << 17 | charge | ((cell & 7) << 25)
+    let words = words & (BAND_LTE | BAND_NO_SIM | if battery { BAND_CHARGING } else { 0 });
+    (1 << 31) | (minute & 0xffff) | (wifi as u32) << 16 | (battery as u32) << 17 | charge | ((cell & 7) << 25) | words
 }
+
+/// How often the band asks Power whether the phone is on its charger: a cable put in shows its
+/// bolt within this long.
+const CHARGE_EVERY_NS: u64 = 5_000_000_000;
 
 /// Pack `(VOICE_* flags, out_u8, in_u8)` for `SCREEN_SYNC` request `tail[4..7]`.
 fn voice_pack(now: u64) -> (u8, u8, u8) {
@@ -538,6 +551,13 @@ impl Runtime {
             st().battery_present = battery.op == OK && battery.value <= 100;
             st().battery_percent = if st().battery_present { battery.value } else { 0 };
         }
+        if st().charge_checked.is_none_or(|t| now.saturating_sub(t) >= CHARGE_EVERY_NS) {
+            // POWER_INFO's tail word 0: the charger's state in its low four bits
+            let info = super::request_with(GET, POWER, POWER_INFO, 0);
+            let state = u32::from_le_bytes([info.tail[0], info.tail[1], info.tail[2], info.tail[3]]) & 0xf;
+            st().charge_checked = Some(now);
+            st().charging = info.op == OK && matches!(state, POWER_CHARGE_CHARGING | POWER_CHARGE_FULL);
+        }
         if st().time_city.is_none() {
             st().time_city = Some(self.setting("time.city").and_then(|v| v.trim().parse().ok()).unwrap_or(0));
         }
@@ -546,13 +566,24 @@ impl Runtime {
         }
         let utc_secs = (super::timesync::wall_ns(now) / 1_000_000_000) as i64;
         let minute = super::tz::band_minute(utc_secs, st().time_city.unwrap_or(0), st().time_24h.unwrap_or(false));
-        let status = band_status(minute, self.wifi.linked(), self.wifi.cell_band_bits(), st().battery_present, st().battery_percent);
+        let words = self.wifi.cell_band_words() | if st().charging { BAND_CHARGING } else { 0 };
+        let status = band_status(minute, self.wifi.linked(), self.wifi.cell_band_bits(), st().battery_present, st().battery_percent, words);
         let island = self.island_word(now, v_flags & VOICE_ACTIVE != 0);
         if st().drop_top.is_none() {
-            st().drop_top = Some(self.setting("fp.agentDrop").is_some_and(|v| v.trim() == "top"));
+            let is = |key, value| self.setting(key).is_some_and(|v| v.trim() == value) as u8;
+            let keyed = self.setting("fp.agentKey").is_some_and(|v| !matches!(v.trim(), "" | "off")) as u8;
+            // Studio's prompts: `fp.form` studio, or on the phone with no form set at all, where the
+            // applications draw Studio too (apps/lib/violet faceplate/look.rs PHONE_BASE). (9 Dec: the
+            // phone had no fp.form, its apps were Studio and its prompts were still the old ones)
+            let form = self.setting("fp.form");
+            let studio = form.as_deref().map_or(cfg!(band_over_app), |v| v.trim() == "studio") as u8;
+            st().drop_top = Some(is("fp.agentDrop", "top") | studio << 1 | keyed << 2);
         }
-        // tail[7]: bit 0, the agent's liquid at the top edge (round 34)
-        let drop = st().drop_top == Some(true);
+        // tail[7]: bit 0, the agent's liquid at the top edge (round 34); bit 1, Studio's prompts;
+        // bit 2 (9 Dec), the agent's key stands at the foot of Home and Home is in front: the
+        // droplet gives way to it there (Faceplate os/agentkey.js)
+        let home_front = app.is_some() && app == self.home;
+        let drop = st().drop_top.unwrap_or(0) & if home_front { 7 } else { 3 };
         let told = [key[0], key[1], key[2], key[3], counts, flags, voice_word, status, island, drop as u32];
         let sync_period = if !st().asleep && v_flags & VOICE_ACTIVE != 0 {
             if cfg!(any(moto_board, fogona_board)) { 80_000_000 } else { 40_000_000 }
@@ -582,7 +613,7 @@ impl Runtime {
             m.tail[4] = v_flags;
             m.tail[5] = v_out;
             m.tail[6] = v_in;
-            m.tail[7] = drop as u8;
+            m.tail[7] = drop;
             let r = call(m);
             if r.op == OK {
                 self.ui_events(r.arg, u32::from_le_bytes([r.data[0], r.data[1], r.data[2], r.data[3]]), now);
@@ -607,6 +638,7 @@ impl Runtime {
         let Some((pid, cap)) = want else { return };
         let i = (0..self.apps.len()).find(|&i| self.apps[i].as_ref().is_some_and(|a| a.pid == pid));
         let (title, installed) = i.map_or((String::new(), true), |i| self.app_title(i));
+        self.prompt_words(i, pid);
         let mut m = Message::new(EXECUTE, SCREEN_PROMPT, cap).with_arg(pid);
         put_title(&mut m, &title);
         m.tail[0] = installed as u8;
@@ -615,6 +647,26 @@ impl Runtime {
         } else {
             // Not now (locked, the pad up): no answer is kept.
             st().consent.cancel(pid);
+        }
+    }
+
+    /// What Studio's prompt says of app `i` besides its title, told Display just before it
+    /// (protocol SCREEN_PROMPT_WHY): for an app of the boot image, its picture (named as its
+    /// folder is) and why it asks (its manifest's `why:` line, sysui.rs `manifest_why`); for
+    /// anything else nothing (Display says the agent installed it).
+    fn prompt_words(&self, i: Option<usize>, pid: u32) {
+        let image = i.map(|i| (i, self.profile(i))).filter(|(i, p)| p.origin == super::policy::Origin::Image && !self.apps[*i].as_ref().is_some_and(|a| a.new_hash));
+        let (why, n) = image.as_ref().map_or(([0; sysui::WHY], 0), |(_, p)| sysui::manifest_why(p.text()));
+        let name = image.and_then(|(i, _)| self.apps[i].as_ref().map(|a| a.owner.clone())).unwrap_or_default();
+        let mut m = Message::new(EXECUTE, SCREEN_PROMPT_WHY, 0).with_arg(pid);
+        for (d, b) in m.data.iter_mut().zip(name.bytes().take(sysui::PICTURE_NAME)) {
+            *d = b;
+        }
+        call(m);
+        for (k, piece) in why[..n].chunks(32).enumerate() {
+            let mut m = Message::new(EXECUTE, SCREEN_PROMPT_WHY, k as u32 + 1).with_arg(pid);
+            m.data[..piece.len()].copy_from_slice(piece);
+            call(m);
         }
     }
 
@@ -730,9 +782,23 @@ impl Runtime {
         }
     }
 
+    /// (9 Dec) Whether the agent is on (its live voice call): a press of the power key then sends it
+    /// away instead of putting the screen out.
+    pub fn agent_on(&self) -> bool {
+        st().voice.active
+    }
+
     /// Start or end the live Agent voice call (used by Power double-press).
     pub fn toggle_agent_voice_call(&mut self, now: u64) -> &'static str {
         self.dispatch_voice_action(now, VoiceAction::ToggleStop, "power double")
+    }
+
+    /// The power key held: start the live Agent voice call; if it is on already, leave it on.
+    pub fn summon_agent_voice_call(&mut self, now: u64) -> &'static str {
+        if st().voice.active {
+            return "talk";
+        }
+        self.dispatch_voice_action(now, VoiceAction::ToggleStop, "power hold")
     }
 
     /// The island in Display's band (Faceplate 0.22): its tone r, g, b and a byte of its
@@ -896,7 +962,7 @@ impl Runtime {
 
     /// The app's name for the band and prompts: the image's title for an
     /// app from the boot image, its file name for anything installed (whose
-    /// title the installer chose). Upper case, at most 20 letters.
+    /// title the installer chose). At most 20 letters; upper case unless Studio's prompts are on.
     fn app_title(&self, i: usize) -> (String, bool) {
         let Some(a) = self.apps[i].as_ref() else { return (String::new(), false) };
         // The app's own name: an installed bundle runs as /apps/NAME/bin/....
@@ -904,7 +970,9 @@ impl Runtime {
         let installed = self.fs.from_layer(&a.path) || a.new_hash;
         let listed = core::str::from_utf8(self.fs.contents("/apps/.home").unwrap_or(&[])).unwrap_or("");
         let title = listed.lines().filter(|_| !installed).find_map(|l| l.strip_prefix(name)?.strip_prefix('\t')).unwrap_or(name);
-        (title.bytes().take(20).map(|b| b.to_ascii_uppercase() as char).collect(), installed)
+        // in Studio the name as it is written ("Allow Compass to"); the old prompts print capitals
+        let studio = st().drop_top.is_some_and(|d| d & 2 != 0);
+        (title.bytes().take(20).map(|b| if studio { b as char } else { b.to_ascii_uppercase() as char }).collect(), installed)
     }
 
     /// What `may` needs to know about the caller of a /dev/violet/sys command.

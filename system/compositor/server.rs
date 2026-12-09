@@ -56,6 +56,14 @@ const VOICE_ANIM_MS: u32 = 50;
 const ISLAND_ANIM_MS: u32 = 16;
 /// A panel frame (60 Hz) until the beam says otherwise (Board::scan_line).
 const FRAME_NS: u64 = 16_666_667;
+/// Studio's question coming in (Faceplate os/interactions.js `systemAsk`): the OS's glide, a
+/// critically damped spring of response 0.344 s (its ω, 2π / 0.344), at rest once (1 + ωt)e^(−ωt)
+/// is under 1/2000 of the way (ωt 9.23, 0.505 s); its scrim black at 18 % (`--fp-scrim` in
+/// Studio); drawn ASK_STRIP rows at a time.
+const ASK_OMEGA: f32 = core::f32::consts::TAU / 0.344;
+const ASK_REST: f32 = 9.23;
+const ASK_SCRIM: f32 = 0.18;
+const ASK_STRIP: u32 = 16;
 /// A paced print whose rows the beam is on waits for it this long at most, there and then;
 /// longer, Display comes back when the beam will have left them (its timer).
 const SPIN_NS: u64 = 500_000;
@@ -63,15 +71,6 @@ const SPIN_NS: u64 = 500_000;
 const CLOSE_WAIT_NS: u64 = 33_400_000;
 /// The pour waits this long at most for the agent's page to be handed over once it is in front.
 const PAGE_WAIT_NS: u64 = 250_000_000;
-/// The top strip's pull (device px): down 28 (or a flick of 12 in under a quarter second)
-/// opens the agent's screen, up 14 sends the agent away (os/agent.js: dy < -14).
-const PULL_OPEN: i32 = 56;
-const PULL_FLICK: i32 = 24;
-const FLICK_NS: u64 = 250_000_000;
-const PUSH_AWAY: i32 = 28;
-/// The top strip as the agent's handle (round 22). The owner, 3 December: the power key's
-/// droplet is "the trigger instead of the top dynamic island".
-const TOP_STRIP_PULL: bool = false;
 /// A finger that came down on the band over an app and goes down this far (px, more down than
 /// sideways) is the app's from where it came down: Home pulls search from the very top edge
 /// (the owner, 3 December: the top-edge pull "still buggy"; a pull begun on the band never
@@ -327,6 +326,10 @@ struct Job {
     hold: bool,
     /// The top droplet's reach is in `cols` (0: now, 1: as printed).
     top: bool,
+    /// The liquid round the screen is printed with it (`whole`: all of the band the app's frames
+    /// left to it, else at each row as far as it reaches now or as printed).
+    ring: bool,
+    whole: bool,
     /// The droplet's outline now and as printed (worked out once a print), and where its three
     /// loading dots stand, now and as printed.
     on: ui::droplet::Outline,
@@ -353,6 +356,8 @@ impl Job {
         was: false,
         hold: false,
         top: false,
+        ring: false,
+        whole: false,
         on: ui::droplet::Outline::ZERO,
         ow: ui::droplet::Outline::ZERO,
         dn: None,
@@ -383,6 +388,8 @@ fn job_buf() -> &'static mut Job {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Band {
     status: u32,
+    /// In Studio's print (the Open Runtime's SYNC: the look's `form`, tail[7] bit 1).
+    studio: bool,
     title: [u8; TITLE],
     len: usize,
     app: bool,
@@ -405,129 +412,30 @@ struct ScreenShare {
     one_shot: bool,
 }
 
-/// A value on a spring (response s, damping ratio), stepped by the frame.
-#[derive(Clone, Copy, Default)]
-struct Sprung {
-    x: f32,
-    v: f32,
-    to: f32,
-}
-
-impl Sprung {
-    /// True while it moves.
-    fn step(&mut self, dt: f32, response: f32, ratio: f32) -> bool {
-        if self.x == self.to && self.v == 0.0 {
-            return false;
-        }
-        let w = core::f32::consts::TAU / response;
-        let (k, c) = (w * w, 2.0 * ratio * w);
-        let n = 4;
-        let h = dt / n as f32;
-        for _ in 0..n {
-            let a = -k * (self.x - self.to) - c * self.v;
-            self.v += a * h;
-            self.x += self.v * h;
-        }
-        if (self.x - self.to).abs() < 0.002 && self.v.abs() < 0.02 {
-            self.x = self.to;
-            self.v = 0.0;
-        }
-        true
-    }
-}
-
-/// The island in the band while the agent is there (Faceplate 0.22, os/agent.js): what the
-/// runtime says of the agent (SCREEN_SYNC data[28..32]: the island's tone, then its version,
-/// the agent's phase and whether it has answered), the answer spring `e` (0.4, 0.88), the dip
-/// that says "pull me" (on the snap spring: 9 when the agent comes, 7 when it answers) and the
-/// lamp that breathes while it thinks (1 to 0.25 and back in 1.6 s).
 /// Rows given back and painted over at once (the band, the droplet): small enough that the
 /// panel, reading the memory as it is written, never catches a strip half done.
 const STRIP: u32 = 4;
 
-/// Faceplate round 31: the island is out of use (interactions.island, islandLine, agentIsle).
-const NO_ISLAND: bool = true;
-
+/// What the runtime says of the agent (SCREEN_SYNC data[28..32]: its island's tone, then the
+/// island's version, the agent's phase and whether it has answered). Faceplate round 31: the
+/// island itself is out of use (interactions.island, islandLine, agentIsle); the edge and the
+/// droplet are the agent's.
 #[derive(Clone, Copy, Default)]
 struct IslandState {
-    style: u8,
     phase: u8,
     answered: bool,
     tone: u32,
-    shown: bool,
-    /// The agent's form is the edge (bit 6): its sides are dots along the corners.
+    /// The agent's form is the edge (bit 6): the liquid round the screen.
     edged: bool,
-    /// The edge in three rows of smaller dots (bit 7; `edgeRows`, round 27), else two.
-    three: bool,
-    e: Sprung,
-    nod: Sprung,
-    nod_back: bool,
-    think_s: f32,
-    last_ns: u64,
-    dirty: bool,
 }
 
 impl IslandState {
     fn update(&mut self, word: [u8; 4], active: bool) {
         let flags = word[3];
-        // round 31: no island in the band; the edge and the droplet are the agent's (the word,
-        // tab, hidden and line versions are out of use)
-        let style = if active && !NO_ISLAND { (flags >> 3) & 7 } else { 0 };
-        let phase = flags & 3;
-        let answered = flags & 4 != 0;
-        let tone = 0xff00_0000 | (word[0] as u32) << 16 | (word[1] as u32) << 8 | word[2] as u32;
+        self.phase = flags & 3;
+        self.answered = flags & 4 != 0;
+        self.tone = 0xff00_0000 | (word[0] as u32) << 16 | (word[1] as u32) << 8 | word[2] as u32;
         self.edged = active && flags & 0x40 != 0;
-        self.three = flags & 0x80 != 0;
-        let shown = style != 0;
-        if shown && !self.shown {
-            self.e = Sprung::default();
-            self.nod = Sprung { to: 9.0, ..Sprung::default() };
-            self.nod_back = true;
-        }
-        if answered != self.answered {
-            self.e.to = if answered { 1.0 } else { 0.0 };
-            if answered {
-                self.nod.to = 7.0;
-                self.nod_back = true;
-            }
-        }
-        self.dirty |= (style, phase, answered, tone, shown) != (self.style, self.phase, self.answered, self.tone, self.shown);
-        (self.style, self.phase, self.answered, self.tone, self.shown) = (style, phase, answered, tone, shown);
-    }
-
-    fn animating(&self) -> bool {
-        self.shown && (self.e.x != self.e.to || self.e.v != 0.0 || self.nod.x != self.nod.to || self.nod.v != 0.0 || self.nod_back || (self.phase == ui::PHASE_THINKING && self.style == ui::ISLE_WORD))
-    }
-
-    fn step(&mut self, now: u64) {
-        let dt = if self.last_ns == 0 { 0.016 } else { (now.saturating_sub(self.last_ns) as f32 * 1e-9).clamp(0.0, 0.064) };
-        self.last_ns = now;
-        if !self.animating() || dt <= 0.0 {
-            return;
-        }
-        if self.nod_back && (self.nod.x - self.nod.to).abs() < 0.5 {
-            self.nod.to = 0.0;
-            self.nod_back = false;
-        }
-        let moved = self.e.step(dt, 0.4, 0.88) | self.nod.step(dt, 0.24, 0.8);
-        self.think_s = if self.phase == ui::PHASE_THINKING { (self.think_s + dt) % 1.6 } else { 0.0 };
-        self.dirty |= moved || self.phase == ui::PHASE_THINKING;
-    }
-
-    fn view(&self, level: f32) -> ui::IslandView {
-        // ag-think: 0.8 s each way, ease-in-out, from 1 to 0.25
-        let k = if self.think_s < 0.8 { self.think_s / 0.8 } else { (1.6 - self.think_s) / 0.8 };
-        let eased = k * k * (3.0 - 2.0 * k);
-        ui::IslandView {
-            style: if self.shown { self.style } else { 0 },
-            phase: self.phase,
-            answered: self.answered,
-            tone: self.tone,
-            e: self.e.x,
-            nod: self.nod.x,
-            lamp: if self.phase == ui::PHASE_THINKING { 1.0 - 0.75 * eased } else { 1.0 },
-            level,
-        }
     }
 }
 
@@ -665,14 +573,11 @@ pub struct Display {
     voice: VoiceState,
     /// The island between the agent's two sides (round 22).
     island: IslandState,
-    /// The agent's two sides as dots along the top corners (round 20), over whatever is in
-    /// front while the agent is there with the edge as its form.
+    /// The agent's liquid edge round the screen (edgeSpan: scoop), over whatever is in front
+    /// while the agent is there with the edge as its form and its page is not in front.
     edge: ui::Edge,
     edge_on: bool,
     edge_ns: u64,
-    /// The edge has just gone: its rows below the band (its dots reach about 110 down, the
-    /// band's print 72) are given back once with the band's next print.
-    edge_left: bool,
     /// The liquid edge beside the power key: there while the agent is, pulled to open its page.
     droplet: ui::Droplet,
     droplet_ns: u64,
@@ -723,6 +628,11 @@ pub struct Display {
     /// The agent's liquid at the top edge (`agentDrop`: top, round 34), and whether the agent's
     /// page was in front at the last pass (its leaving runs the liquid's closing).
     drop_top: bool,
+    /// What the Open Runtime said of the next prompt besides its title (SCREEN_PROMPT_WHY).
+    pub words: trusted::Words,
+    /// (9 Dec) The agent's key stands at the foot of Home and Home is in front (SYNC tail[7] bit
+    /// 2): no droplet there.
+    key_home: bool,
     agent_was_front: bool,
     /// Notifications and Shield warnings, the lock screen's counts.
     counts: (u32, u32),
@@ -737,6 +647,14 @@ pub struct Display {
     dirty: bool,
     /// A prompt over the lock screen or the pad: clear what they drew.
     clear: bool,
+    /// A prompt over the app, not drawn yet: Studio lays its scrim over the app first (once).
+    scrim: bool,
+    /// (9 Dec, the owner: "this weird grey screen that doesn't appear smoothly but appears all
+    /// janky, wiping or glitching on ... a nice ease out") Studio's question coming in over the
+    /// app: when it began to (0: at its place, or not coming), and when a frame of it was last
+    /// drawn (`ask_frame`).
+    ask_ns: u64,
+    ask_drawn: u64,
     /// Seconds of back-off last drawn.
     wait: u64,
     /// For the Open Runtime's next SYNC: EV_* bits, and the pid answered.
@@ -786,7 +704,7 @@ pub struct Display {
 impl Display {
     pub fn new() -> Display {
         *printed() = ui::Droplet::new();
-        let band = Band { status: 0, title: [0; TITLE], len: 0, app: false, installed: false, indicators: 0 };
+        let band = Band { status: 0, studio: false, title: [0; TITLE], len: 0, app: false, installed: false, indicators: 0 };
         Display {
             comp: Compositor::new(),
             ui: Ui::new(),
@@ -798,7 +716,6 @@ impl Display {
             edge: ui::Edge::new(),
             edge_on: false,
             edge_ns: 0,
-            edge_left: false,
             droplet: ui::Droplet::new(),
             droplet_ns: 0,
             droplet_t0: 0,
@@ -824,6 +741,8 @@ impl Display {
             front_since: 0,
             droplet_cover: false,
             drop_top: false,
+            words: trusted::Words::NONE,
+            key_home: false,
             agent_was_front: false,
             counts: (0, 0),
             focused: false,
@@ -832,6 +751,9 @@ impl Display {
             shown: Mode::App,
             dirty: true,
             clear: false,
+            scrim: false,
+            ask_ns: 0,
+            ask_drawn: 0,
             wait: 0,
             events: 0,
             answered: 0,
@@ -1094,11 +1016,20 @@ impl Display {
                     let ask = if m.value == trusted::CAP_PAIR {
                         Ask::pair(m.arg, &name[..TITLE], &name[24..30], name[30])
                     } else {
-                        Ask::new(m.arg, m.value, &name[..TITLE], m.tail[0] == 1)
+                        let mut ask = Ask::new(m.arg, m.value, &name[..TITLE], m.tail[0] == 1);
+                        // what the Open Runtime said of this app's prompt just before it
+                        if self.words.pid == m.arg {
+                            ask.words = self.words;
+                        }
+                        ask
                     };
+                    self.words = trusted::Words::NONE;
                     self.ui.ask(ask)
                 };
                 if ok { Message::result(0) } else { Message::error(DENIED) }
+            }
+            SCREEN_PROMPT_WHY => {
+                if self.words.take(m.arg, m.value, &m.data) { Message::result(0) } else { Message::error(DENIED) }
             }
             SCREEN_SHARE => match m.value {
                 SHARE_REVOKE => {
@@ -1265,6 +1196,15 @@ impl Display {
 
     /// When Display's next pass is due, in milliseconds from `now` (None:
     /// only when called). `ring`: touches arrive by Touch's signal.
+    #[cfg(test)]
+    pub fn edge_visible(&self) -> bool {
+        self.edge.visible()
+    }
+    #[cfg(test)]
+    pub fn liquid(&self) -> (&ui::Edge, &ui::Droplet) {
+        (&self.edge, &self.droplet)
+    }
+
     pub fn next_tick_ms(&self, now: u64, ring: bool) -> Option<u32> {
         if !self.started {
             return None;
@@ -1283,6 +1223,11 @@ impl Display {
         }
         if covered {
             at(if ring { COVERED_RING_MS } else { COVERED_SAMPLE_MS });
+            // Studio's question coming in: back at the next panel frame (or when the beam lets it)
+            if self.ask_ns != 0 {
+                let next = if self.print_at > now { self.print_at } else { self.ask_drawn + self.pace.period };
+                at((next.saturating_sub(now).div_ceil(1_000_000) as u32).clamp(1, ISLAND_ANIM_MS));
+            }
         } else if self.focused && !self.off && self.voice.animating() {
             at(VOICE_ANIM_MS);
         }
@@ -1291,11 +1236,11 @@ impl Display {
         // of a print that waits for it; a closing held for the app under it, when it may wait no
         // longer
         if self.focused && !self.off && self.over_app {
-            let moving = self.droplet.animates() || self.edge_on || self.drop_dirty || self.band_dirty || self.drop_force || (!covered && self.island.animating());
+            let moving = self.droplet.animates() || self.edge.printing() || self.drop_dirty || self.band_dirty || self.drop_force;
             if moving {
                 // (with a beam, a moment into the frame: once it has left the band's and the
                 // edge's rows, which then print at once, the liquid's further down still ahead of it)
-                let lead = if self.pace.lines > 0 { (ui::edge::ROWS + display::BEAM_MARGIN) as u64 * self.pace.line_ns() } else { 0 };
+                let lead = if self.pace.lines > 0 { (BAND_H + display::BEAM_MARGIN) as u64 * self.pace.line_ns() } else { 0 };
                 let next = self.printed_frame.max(self.stepped_frame) + self.pace.period + lead;
                 let at_ns = if self.print_at > now { self.print_at.min(next) } else { next };
                 at((at_ns.saturating_sub(now).div_ceil(1_000_000) as u32).clamp(1, ISLAND_ANIM_MS));
@@ -1422,7 +1367,7 @@ impl Display {
             self.revoke_screen_share(true);
         }
         let text = m.text();
-        let mut band = Band { status: u32::from_le_bytes(m.data[24..28].try_into().unwrap()), title: [0; TITLE], len: 0, app: m.value & SYNC_APP != 0, installed: m.value & SYNC_INSTALLED != 0, indicators: 0 };
+        let mut band = Band { status: u32::from_le_bytes(m.data[24..28].try_into().unwrap()), studio: m.tail[7] & 2 != 0 && cfg!(band_over_app), title: [0; TITLE], len: 0, app: m.value & SYNC_APP != 0, installed: m.value & SYNC_INSTALLED != 0, indicators: 0 };
         band.indicators = (m.value & SYNC_MIC != 0) as u32 | ((m.value & SYNC_CAM != 0) as u32) << 1 | ((self.screen_share.is_some() as u32) << 2);
         for &b in text[..TITLE].iter().take_while(|&&b| b != 0) {
             band.title[band.len] = trusted::clean(b);
@@ -1443,6 +1388,13 @@ impl Display {
         self.voice.update(m.tail[4], m.tail[5], m.tail[6]);
         self.island.update([m.data[28], m.data[29], m.data[30], m.data[31]], m.tail[4] & VOICE_ACTIVE != 0);
         self.drop_top = m.tail[7] & 1 != 0;
+        self.key_home = m.tail[7] & 4 != 0;
+        // (never while a prompt or the screenshot's confirmation is up: its keys stay where
+        // they were drawn)
+        if self.ui.prompt.is_none() && !self.ui.snapshot_prompt {
+            // (Studio's prompts are only in the phone's Display: elsewhere the plain ones, and their keys)
+            self.ui.studio = m.tail[7] & 2 != 0 && cfg!(band_over_app);
+        }
         self.work(hw, now);
         let _ = self.idle(now);
         Message::result(0)
@@ -1710,7 +1662,7 @@ impl Display {
         if let Some(p) = self.band_press.filter(|_| down && cfg!(band_over_app) && self.focused && self.ui.mode() == Mode::App) {
             let (dx, dy) = (x - p.sx, y - p.sy);
             // (decided by the first way it goes: one that went sideways first stays the band's)
-            if !p.moved && dy >= BAND_HANDOFF && dy > dx.abs() && !(TOP_STRIP_PULL && self.island.shown) {
+            if !p.moved && dy >= BAND_HANDOFF && dy > dx.abs() {
                 self.band_press = None;
                 self.band_handed = true;
                 self.band_down = Some((p.sx, p.sy));
@@ -1733,7 +1685,7 @@ impl Display {
     fn system_touch(&mut self, x: i32, y: i32, down: bool, now: u64) {
         if self.ui.snapshot_prompt {
             if self.snapshot.state == SnapshotState::Waiting && self.snapshot.armed && now < self.snapshot.until {
-                if let Some(button) = self.ui.taps.touch(trusted::snapshot_hit(x, y), down, now) {
+                if let Some(button) = self.ui.taps.touch(trusted::snapshot_hit(x, y, self.ui.studio), down, now) {
                     if button == trusted::ALLOW {
                         self.snapshot.state = SnapshotState::Approved;
                         self.snapshot.until = now + SNAPSHOT_READ_NS;
@@ -1775,17 +1727,6 @@ impl Display {
             }
         } else if let Some(p) = self.band_press.take() {
             let dt = now.saturating_sub(p.down_ns);
-            // the whole top strip is the agent's handle while it is there (round 22): pulled
-            // down it opens the agent's screen, pushed up (14) it sends the agent away
-            let dy = y - p.sy;
-            if TOP_STRIP_PULL && self.island.shown && dy <= -PUSH_AWAY {
-                self.events |= EV_AGENT_AWAY;
-                return;
-            }
-            if TOP_STRIP_PULL && self.island.shown && (dy >= PULL_OPEN || (dy >= PULL_FLICK && dt < FLICK_NS)) {
-                self.events |= EV_AGENT_OPEN;
-                return;
-            }
             if dt >= HOLD_NS {
                 self.events |= EV_HOME;
             } else if dt <= VOICE_TAP_MAX_NS && !p.moved && (p.sy as u32) < BAND_H {
@@ -1927,6 +1868,11 @@ impl Display {
             self.ui.arm(now, self.down || self.ui.taps.held);
             self.dirty = true;
             self.clear = mode == Mode::Prompt && from != Mode::App && !self.ui.snapshot_prompt;
+            self.scrim = mode == Mode::Prompt && from == Mode::App;
+            // Studio's question over the app comes in on one movement (`ask_frame`); over the
+            // lock screen or the pad it stands at once, as before
+            self.ask_ns = if self.scrim && self.ui.studio && cfg!(band_over_app) { now.max(1) } else { 0 };
+            self.ask_drawn = 0;
             self.band_press = None;
         }
         let wait = self.ui.pass.not_before.saturating_sub(now).div_ceil(1_000_000_000);
@@ -1943,7 +1889,6 @@ impl Display {
         self.comp.scene.set_under(self.over_app);
         if mode == Mode::App && self.focused && !self.off {
             self.voice.step(now, !self.over_app);
-            self.island.step(now);
         }
         // the panel's frame now: over the app, what moves on its own (the edge, the liquid) moves
         // once a frame, and is printed once a frame (agent-9)
@@ -1963,25 +1908,42 @@ impl Display {
             self.voice.dirty = false;
             self.band_dirty = true;
         }
-        // the edge: on while the agent is there with it as its form, on a board whose band is
-        // printed over the app
+        // the edge: the agent is there with it as its form, on a board whose band is printed over
+        // the app (the band's time and charge give way to it)
         let edge_on = self.over_app && self.island.edged && self.focused && !self.off;
-        self.edge.set_rows(self.island.three);
-        if edge_on && !self.edge_on {
-            self.edge.start();
-            self.edge_ns = now;
-            self.band_dirty = true;
-        }
-        if self.edge_on && !edge_on {
-            // its dots below the band would stay frozen on a still app: those rows are given
-            // back once, the band printed over them without the edge (os/edge.js stop() clears
-            // its whole canvas at once)
-            self.edge_left = true;
-            self.comp.top_wanted = true;
-        }
+        self.band_dirty |= edge_on != self.edge_on;
         self.edge_on = edge_on;
-        self.comp.top_rows = if edge_on || self.edge_left { ui::edge::ROWS } else { 0 };
-        if edge_on && fresh {
+        self.settle_droplet(mode, now, fresh);
+        self.settle_edge(mode, now, fresh);
+        // The hardware layer (planes.rs) off before system UI is drawn under
+        // it, and while the Open Runtime is not in front or the screen is
+        // off; on again once the client's rows are its own.
+        self.comp.sync_layer(hw, if self.focused && !self.off { OPEN } else { 0 });
+        self.draw(hw, mode, now);
+    }
+
+    /// The liquid round the screen: it pours out of the droplet while the agent is there with the
+    /// edge as its form and the droplet stands at rest (not in the agent's own screen: the owner,
+    /// "the keyboard scooping around the edge should no longer be the case"), drains back into it
+    /// when the agent goes, and is gone at once when the agent's screen pours over it.
+    #[inline(never)]
+    fn settle_edge(&mut self, mode: Mode, now: u64, fresh: bool) {
+        let shown = self.over_app && self.focused && !self.off && mode == Mode::App;
+        if self.edge_on && shown && self.voice.active && matches!(self.droplet.phase, ui::droplet::SHOWN | ui::droplet::HELD) && &self.band.title[..self.band.len] != b"AGENT" {
+            if !self.edge.visible() {
+                self.edge_ns = now;
+            }
+            self.edge.start();
+        } else if self.droplet.covers() {
+            // (the pour covers it: nothing of it is given back)
+            self.edge.cut(false);
+        } else if !shown || &self.band.title[..self.band.len] == b"AGENT" {
+            self.edge.cut(true);
+        } else {
+            self.edge.stop();
+        }
+        self.droplet.calm = self.edge.visible();
+        if fresh && self.edge.printing() {
             let dt = (now.saturating_sub(self.edge_ns) as f32 * 1e-9).clamp(0.0, 0.05);
             self.edge_ns = now;
             self.edge.phase = match self.island.phase {
@@ -1989,18 +1951,12 @@ impl Display {
                 ui::PHASE_SPEAKING => ui::edge::SPEAKING,
                 _ => ui::edge::LISTENING,
             };
-            // the agent's voice on its side only while it speaks; yours on yours
-            let agent = if self.island.phase == ui::PHASE_SPEAKING { self.voice.out_env } else { 0.0 };
-            self.edge.push(agent, self.voice.in_env);
-            self.edge.step(dt);
-            self.band_dirty = true;
+            // the agent's voice while it speaks, yours while it listens (os/agent.js `push`)
+            self.edge.push(if self.island.phase == ui::PHASE_SPEAKING { self.voice.out_env } else { self.voice.in_env });
+            self.edge.step(dt, &self.droplet.outline(), self.droplet.top());
+            self.drop_dirty = true;
         }
-        self.settle_droplet(mode, now, fresh);
-        // The hardware layer (planes.rs) off before system UI is drawn under
-        // it, and while the Open Runtime is not in front or the screen is
-        // off; on again once the client's rows are its own.
-        self.comp.sync_layer(hw, if self.focused && !self.off { OPEN } else { 0 });
-        self.draw(hw, mode, now);
+        self.comp.ring = self.edge.frame();
     }
 
     /// The droplet beside the power key: out of the edge while the agent is there and its page
@@ -2010,7 +1966,11 @@ impl Display {
     #[inline(never)]
     fn settle_droplet(&mut self, mode: Mode, now: u64, fresh: bool) {
         let agent_front = &self.band.title[..self.band.len] == b"AGENT";
-        let want = self.over_app && self.focused && !self.off && mode == Mode::App && self.voice.active && !agent_front;
+        // (the agent gone, it waits for the liquid round the screen to drain back into it: one
+        // movement into the edge)
+        // (9 Dec: not on Home while the agent's key stands at its foot, Faceplate os/agentkey.js:
+        // the key says what the agent does there, and a tap on it opens the agent)
+        let want = self.over_app && self.focused && !self.off && mode == Mode::App && (self.voice.active || self.edge.draining()) && !agent_front && !self.key_home;
         let before = (self.droplet.phase, self.droplet.visible(), self.droplet.waiting());
         self.droplet.set_top(self.drop_top);
         // the agent's page has left (its key, or the power key pressed twice): it runs back into
@@ -2047,6 +2007,10 @@ impl Display {
         if !self.voice.active {
             self.droplet.go_too();
         }
+        // (the liquid edge its form: calm from its first frame out, os/agent.js `show`; Studio's
+        // dots white)
+        self.droplet.calm = self.edge_on || self.edge.visible();
+        self.droplet.dots_ink = if self.band.studio { 0xffff_ffff } else { ui::DOTS_ACCENT };
         if want {
             self.droplet.show();
         } else if !self.droplet.covers() {
@@ -2092,11 +2056,6 @@ impl Display {
             self.droplet_ns = now;
         }
         if before != (self.droplet.phase, self.droplet.visible(), self.droplet.waiting()) {
-            self.drop_dirty = true;
-        }
-        // (poured out and still, waiting for the agent's page: the edge's dots over it go on
-        // moving, printed with the pour's rows, the only ones it may print then)
-        if fresh && self.edge_on && self.droplet.phase == ui::droplet::LAUNCH {
             self.drop_dirty = true;
         }
         let cover = self.droplet.covers();
@@ -2257,9 +2216,11 @@ impl Display {
         hw.scanout_sync_back();
         let left = self.comp.overlay_left;
         let top = self.comp.top_wanted;
+        let ring_left = self.comp.ring_left;
         let Some(buf) = self.comp.shown_buf() else {
             self.comp.overlay_left = Rect::new(0, 0, 0, 0);
             self.comp.overlay_wanted = false;
+            self.comp.ring_left = false;
             return;
         };
         let band = (mode, self.band);
@@ -2268,7 +2229,7 @@ impl Display {
         }
         let launching = self.droplet.phase == ui::droplet::LAUNCH;
         // (pouring, the band's rows wait for the fade: they do not make a print that cannot wait)
-        let app = !left.is_empty() || (top && !launching);
+        let app = !left.is_empty() || (top && !launching) || ring_left;
         let force = self.drop_force;
         let due = (self.band_dirty || self.drop_dirty) && (self.pace.after(self.frame_now, self.printed_frame) || (self.print_at != 0 && now >= self.print_at));
         if !app && !force && !due {
@@ -2277,17 +2238,20 @@ impl Display {
         let drawn_now = self.droplet.visible() && !self.droplet.waiting();
         let was = printed().visible() && printed().alpha() > 0.0;
         let top_drop = (drawn_now && self.droplet.top()) || (was && printed().top());
-        let (band_want, drop_want) = (self.band_dirty || top, self.drop_dirty || force);
+        let (band_want, drop_want) = (self.band_dirty || top, self.drop_dirty || force || ring_left);
         let job = job_buf();
         // (pouring, the band's rows are not given back: the surface holds the agent's page by
         // now, and the pour covers them as it comes, agent-7; they are when it fades)
         job.band = band_want && !launching;
-        job.band_rows = if self.edge_on || self.edge_left { ui::edge::ROWS } else { BAND_H };
+        job.band_rows = BAND_H;
         job.ink = self.ink;
         job.voice = self.voice.render();
         job.left = left;
         // (a closing that waits keeps the screen as it is: nothing of it moves until it goes)
         job.drop = drop_want && !self.droplet.waiting();
+        // the liquid round the screen with it
+        job.ring = job.drop && self.edge.printing();
+        job.whole = ring_left;
         job.swept = !top_drop && drawn_now && was && self.droplet.colour() == printed().colour() && self.droplet.alpha() >= 1.0 && printed().alpha() >= 1.0;
         job.launching = launching;
         job.now = drawn_now;
@@ -2307,7 +2271,7 @@ impl Display {
             if was { ui::reach_columns(printed(), &mut c[1]) } else { c[1].fill(0.0) }
         }
         // the band's print, worked out once a print from what will lie under it (agent-5)
-        if jb || (launching && self.edge_on && jd) {
+        if jb {
             job.ink = self.band_ink(hw, job);
             self.ink = job.ink;
         }
@@ -2316,6 +2280,9 @@ impl Display {
         let mut drop_span = (H, 0);
         if !left.is_empty() {
             drop_span = hull(drop_span, (left.y0, left.y1));
+        }
+        if job.ring {
+            drop_span = (0, H);
         }
         if jd {
             if drawn_now {
@@ -2385,7 +2352,6 @@ impl Display {
         if band_done {
             self.band_dirty = false;
             self.drawn_band = Some(band);
-            self.edge_left = false;
             self.comp.top_wanted = false;
         } else if !band_want {
             self.drawn_band = Some(band);
@@ -2394,12 +2360,17 @@ impl Display {
             self.drop_dirty = false;
             self.drop_force = false;
             *printed() = self.droplet;
+            if job.ring {
+                self.edge.printed();
+                self.comp.ring = self.edge.frame();
+            }
         } else if !drop_want {
             self.drop_force = false;
         }
         if app || force {
             self.comp.overlay_left = Rect::new(0, 0, 0, 0);
             self.comp.overlay_wanted = false;
+            self.comp.ring_left = false;
             self.drop_force = false;
         }
         if (band_done || !jb) && (drop_done || !jd) {
@@ -2436,11 +2407,18 @@ impl Display {
         let need = display::beam_need(
             line_ns,
             |k| {
-                let (a, b) = self.row_span(y0 + k, j);
-                if a >= b { 0 } else { (row_ns + (b - a) as u64 * px_ps / 1000) * 5 / 4 }
+                let n: u32 = self.row_spans(y0 + k, j).iter().map(|&(a, b)| b.saturating_sub(a)).sum();
+                if n == 0 { 0 } else { (row_ns + n as u64 * px_ps / 1000) * 5 / 4 }
             },
             y1 - y0,
         );
+        self.beam_fits(hw, (line, lines), t, y0, y1, need)
+    }
+
+    /// Rows y0..y1, whose print needs `need` ns of lead on the beam (`display::beam_need`), may
+    /// be printed now (`beam_ready`'s rule; `line` as read at `t`).
+    fn beam_fits<B: Board>(&mut self, hw: &mut B, (line, lines): (u32, u32), t: u64, y0: u32, y1: u32, need: u64) -> bool {
+        let line_ns = self.pace.line_ns();
         let Some(wait) = display::beam_fit(line, lines, line_ns, y0, y1, need) else { return true };
         if wait > SPIN_NS {
             self.print_at = t + wait - SPIN_NS / 2;
@@ -2500,11 +2478,33 @@ impl Display {
         let c = cols();
         let cn = if j.top { Some(&c[0][..]) } else { None };
         let band_row = y < j.band_rows;
-        let (a, b) = self.row_span(y, j);
-        if a >= b {
-            return 0;
+        let mut n = 0;
+        for (a, b) in self.row_spans(y, j) {
+            if a < b {
+                n += self.compose_row(hw, y, a, b, j, cn, band_row);
+            }
         }
-        self.compose_row(hw, y, a, b, j, cn, band_row)
+        n
+    }
+
+    /// The columns of row `y` an overlay print writes: the one span of `row_span` and, with the
+    /// liquid round the screen, its two at the sides (or the whole row), joined where they meet.
+    fn row_spans(&self, y: u32, j: &Job) -> [(u32, u32); 3] {
+        let (a, b) = self.row_span(y, j);
+        if !(j.ring && j.drop) {
+            return [(a, b), (0, 0), (0, 0)];
+        }
+        let (mut l, mut r) = self.edge.spans(y, j.whole);
+        let mut mid = (a, b);
+        if a < b && a <= l {
+            (l, mid) = (l.max(b), (0, 0));
+        } else if a < b && b >= r {
+            (r, mid) = (r.min(a), (0, 0));
+        }
+        if l >= r {
+            return [(0, W), (0, 0), (0, 0)];
+        }
+        [(0, l), mid, (r, W)]
     }
 
     /// The columns of row `y` an overlay print writes (a >= b: none).
@@ -2536,7 +2536,7 @@ impl Display {
                 // beside the key, whole and one colour: only between the two edges (each edge's
                 // mixed pixel with it) did anything change; nothing where the edge stood still or
                 // both cover the row whole (a pour that has filled the screen writes nothing)
-                (Some(_), Some(_)) if j.swept && dots == (None, None) && !(band_row && self.edge_on) => {
+                (Some(_), Some(_)) if j.swept && dots == (None, None) => {
                     let at = (y as f32 + 0.5) / 2.0;
                     let (en, ew) = (W as f32 - j.on.at(at) * 2.0, W as f32 - j.ow.at(at) * 2.0);
                     if en != ew && (en > 0.0 || ew > 0.0) {
@@ -2557,7 +2557,7 @@ impl Display {
 
     /// Row `y`'s columns a..b composed (over the app's surface, or while it pours over what scanout
     /// shows) and written once. The pixels written.
-    fn compose_row<B: Board>(&mut self, hw: &mut B, y: u32, a: u32, b: u32, j: &Job, cn: Option<&[f32]>, band_row: bool) -> u32 {
+    fn compose_row<B: Board>(&mut self, hw: &mut B, y: u32, a: u32, b: u32, j: &Job, cn: Option<&[f32]>, _band_row: bool) -> u32 {
         let c = cols();
         let cw = if j.top { Some(&c[1][..]) } else { None };
         let row = row_buf();
@@ -2581,11 +2581,6 @@ impl Display {
                     let cur = hw.scanout().get((y * W + x) as usize).copied().unwrap_or(0);
                     if now <= 0.0 { cur } else { ui::regrow(cur, was_colour, if j.was { cover(x, sw, cw) * walpha } else { 0.0 }, colour, now) }
                 };
-            }
-            if band_row && self.edge_on {
-                // the agent's edge stays over the pour (agent-12; handoff agent-open-mid.png)
-                let mut pen = Pen { hw: &mut *hw, clip, row: Some((y, &mut row[..])) };
-                ui::paint_edge(&mut pen, &self.edge, j.ink);
             }
             hw.put_row(y, a, &row[a as usize..b as usize]);
         } else if j.cached {
@@ -2611,28 +2606,135 @@ impl Display {
     }
 
     /// Over the app's pixels of row `y`: the band's time, Wi-Fi and battery (under the liquid,
-    /// as the reference hides "9:…" under the pour), the liquid, then the agent's edge over it
-    /// (agent-12).
+    /// as the reference hides "9:…" under the pour; not while the agent's edge is there), the
+    /// liquid round the screen, then the droplet and its dots over it (one black: one liquid).
     fn lay<H: super::display::Hardware>(&self, pen: &mut Pen<H>, y: u32, j: &Job, cols: Option<&[f32]>) {
+        // (9 Dec) only the phone's Display lays the band over an app (`over_app` is cfg!(band_over_app) && …): said
+        // where the compiler sees it, so elsewhere the liquid's and the droplet's drawing is not built at all (the
+        // 32-bit QEMU image's catalog has one 1 MiB window)
+        if !cfg!(band_over_app) {
+            return;
+        }
         let band_row = y < j.band_rows;
         if band_row && !self.edge_on {
-            ui::paint_over(pen, self.band.status, self.band.indicators, &j.voice, j.ink);
+            ui::paint_over(pen, self.band.status, self.band.indicators, &j.voice, j.ink, self.band.studio);
         } else if band_row {
             ui::screen_share_lamp(pen, self.band.indicators);
         }
+        ui::paint_edge(pen, &self.edge);
         if j.hold {
             if j.was {
                 let c = self::cols();
                 let dots = j.dw.is_some_and(|b| y >= b.1 && y < b.3);
-                ui::paint_droplet(pen, printed(), &j.ow, if j.top { Some(&c[1][..]) } else { None }, dots);
+                ui::paint_droplet(pen, printed(), &j.ow, if j.top { Some(&c[1][..]) } else { None }, dots, true);
             }
         } else if j.now {
             let dots = j.dn.is_some_and(|b| y >= b.1 && y < b.3);
-            ui::paint_droplet(pen, &self.droplet, &j.on, cols, dots);
+            ui::paint_droplet(pen, &self.droplet, &j.on, cols, dots, !self.edge.visible());
         }
-        if band_row && self.edge_on {
-            ui::paint_edge(pen, &self.edge, j.ink);
+    }
+
+    /// A frame of Studio's question coming in over the app (Faceplate interactions.systemAsk, os/
+    /// system.js `allow`): ONE movement, the OS's glide (a critically damped spring of 0.344 s),
+    /// on which the card rises from under the screen's foot to its place and the scrim deepens to
+    /// its 18 % of black; as iOS brings an alert in, its dimming and its scale on one critically
+    /// damped spring (iOS 27, measured frame by frame: Faceplate tools/ios-alert). Every row is
+    /// composed once a panel frame from the app's own surface (never from what scanout shows: the
+    /// scrim is never laid twice), the scrim, the band's ink, then the card, sixteen rows at a
+    /// time, written top down from the moment the beam leaves the screen's last row, so the panel
+    /// never shows a row half done. (Before: the scrim laid over scanout's rows in one pass that
+    /// took several of the panel's frames, its rows reaching the panel as the cache let them go,
+    /// and then the card at once: the "wiping" the owner saw.) False: the app's surface cannot be
+    /// read here; the question stands at once.
+    #[cfg(band_over_app)]
+    #[inline(never)]
+    fn ask_frame<B: Board>(&mut self, hw: &mut B, now: u64) -> bool {
+        if !self.focused || self.off {
+            return false;
         }
+        let Some(buf) = self.comp.shown_buf() else { return false };
+        if hw.open_surface(buf).is_none() {
+            return false;
+        }
+        if !hw.scanout_ready() {
+            return true;
+        }
+        // once a panel frame: the next one, or when the beam lets the whole screen be written
+        if self.ask_drawn != 0 && now < self.ask_drawn + self.pace.period / 2 && !(self.print_at != 0 && now >= self.print_at) {
+            return true;
+        }
+        if let Some(line) = hw.scan_line() {
+            let t = hw.now_ns();
+            if let Some(line) = self.pace.read(Some(line), t) {
+                // every row: copied, its scrim, a strip's share of the card (half again a plain
+                // print's cost a pixel)
+                let row = (self.row_ns as u64 + W as u64 * self.px_ps as u64 / 1000) * 3 / 2;
+                let need = display::beam_need(self.pace.line_ns(), |_| row, H);
+                if !self.beam_fits(hw, line, t, 0, H, need) {
+                    return true;
+                }
+            }
+        }
+        self.print_at = 0;
+        let t = hw.now_ns().max(now);
+        let wt = ASK_OMEGA * (t.saturating_sub(self.ask_ns) as f32 * 1e-9);
+        let still = wt >= ASK_REST;
+        let p = if still { 1.0 } else { 1.0 - (1.0 + wt) * ui::expf(-wt) };
+        let ask = if self.ui.snapshot_prompt { None } else { self.ui.prompt };
+        let ongoing = self.snapshot.grant_prompt;
+        if ask.is_none() && !self.ui.snapshot_prompt {
+            return false;
+        }
+        // where the card stands at its place, and so how far under it it stands now: at 0 wholly
+        // under the screen's foot
+        let top = ui::studio_ask(&mut Pen::new(&mut *hw, Rect::new(0, 0, 0, 0)), ask.as_ref(), ongoing, 0);
+        let lift = ((1.0 - p) * H.saturating_sub(top) as f32 + 0.5) as u32;
+        // the scrim: black at 18 % of the way there, as an integer weight of 256
+        let dim = (p * ASK_SCRIM * 256.0 + 0.5) as u32;
+        let (status, indicators) = (self.band.status, self.band.indicators);
+        let t0 = hw.ticks();
+        let mut y = 0;
+        while y < H {
+            let y1 = (y + ASK_STRIP).min(H);
+            for r in y..y1 {
+                let row = row_buf();
+                let at = (r * W) as usize;
+                match hw.open_surface(buf).and_then(|s| s.get(at..at + W as usize)) {
+                    Some(s) => row.copy_from_slice(s),
+                    None => row.fill(0xff00_0000),
+                }
+                if dim > 0 {
+                    for px in row.iter_mut() {
+                        let ch = |s: u32| ((((*px >> s) & 255) * (256 - dim)) >> 8) << s;
+                        *px = 0xff00_0000 | ch(16) | ch(8) | ch(0);
+                    }
+                }
+                if r < BAND_H {
+                    // the band as it stands while the system asks, in its own ink over the scrim
+                    let mut pen = Pen { hw: &mut *hw, clip: Rect::new(0, r, W, r + 1), row: Some((r, &mut row[..])) };
+                    ui::band_system(&mut pen, Mode::Prompt, indicators, status, true);
+                }
+                hw.put_row(r, 0, &row[..]);
+            }
+            ui::studio_ask(&mut Pen::new(&mut *hw, Rect::new(0, y, W, y1)), ask.as_ref(), ongoing, lift);
+            hw.clean(y, y1);
+            y = y1;
+        }
+        hw.scanout_wrote(Rect::new(0, 0, W, H));
+        self.comp.noted(hw, t0, (W * H) as u64, 0, H);
+        self.ask_drawn = now;
+        self.dirty = false;
+        self.drawn_band = Some((Mode::Prompt, self.band));
+        if still {
+            self.ask_ns = 0;
+        }
+        true
+    }
+
+    /// (only the phone's Display draws Studio's prompts: elsewhere they are never coming in)
+    #[cfg(not(band_over_app))]
+    fn ask_frame<B: Board>(&mut self, _hw: &mut B, _now: u64) -> bool {
+        false
     }
 
     fn draw<B: Board>(&mut self, hw: &mut B, mode: Mode, now: u64) {
@@ -2640,22 +2742,48 @@ impl Display {
             return;
         }
         let clip = self.comp.scene.system_region();
+        if mode == Mode::Prompt && self.ask_ns != 0 {
+            if self.ask_frame(hw, now) {
+                return;
+            }
+            // (no surface to read the app's rows from: it stands at once, as before)
+            self.ask_ns = 0;
+        }
+        // (9 Dec, the owner's phone: the time printed over the last minute's while a question stood)
+        // The band changed under Studio's question (the minute, the charge): its rows lie over the
+        // scrim, so the question is composed again, at rest, from the app's own rows
+        #[cfg(band_over_app)]
+        if mode == Mode::Prompt && self.ui.studio && self.ask_ns == 0 && self.drawn_band.is_some() && self.drawn_band != Some((mode, self.band)) {
+            self.ask_ns = 1;
+            if self.ask_frame(hw, now) {
+                return;
+            }
+            self.ask_ns = 0;
+        }
         if mode != Mode::App && self.dirty {
             self.dirty = false;
             let t0 = hw.ticks();
-            let was_clear = self.clear;
+            // Studio's prompt lies over all of the app's rows (its scrim reads them): the buffer
+            // as it will be shown, all of it written again
+            let studio = mode == Mode::Prompt && self.ui.studio;
+            if studio {
+                hw.scanout_sync_back();
+            }
+            let was_clear = self.clear || studio;
             let (y0, y1) = {
                 let mut pen = Pen::new(&mut *hw, clip);
                 if mode == Mode::Prompt {
                     let clear = core::mem::take(&mut self.clear);
+                    let scrim = core::mem::take(&mut self.scrim);
                     if self.ui.snapshot_prompt {
-                        ui::snapshot_prompt(&mut pen, self.snapshot.grant_prompt);
+                        ui::snapshot_prompt(&mut pen, self.snapshot.grant_prompt, studio.then_some(scrim));
                         self.ui.arm(now, self.down);
                         self.snapshot.armed = true;
                     } else if let Some(ask) = self.ui.prompt.as_ref() {
-                        ui::prompt(&mut pen, ask, clear);
+                        ui::prompt(&mut pen, ask, clear, studio.then_some(scrim));
                     }
-                    if clear { (BAND_H, H) } else { (trusted::PROMPT_Y, trusted::PROMPT_Y + trusted::PROMPT_H) }
+                    // (Studio's scrim lies over the band's rows too: ui.rs `lay_scrim`)
+                    if studio { (0, H) } else if was_clear { (BAND_H, H) } else { (trusted::PROMPT_Y, trusted::PROMPT_Y + trusted::PROMPT_H) }
                 } else {
                     ui::overlay(&mut pen, &self.ui, mode, self.wait, self.counts.0, self.counts.1);
                     (BAND_H, H)
@@ -2687,9 +2815,9 @@ impl Display {
             {
                 let mut pen = Pen::new(&mut *hw, clip);
                 if mode != Mode::App {
-                    ui::band_system(&mut pen, mode, self.band.indicators);
+                    ui::band_system(&mut pen, mode, self.band.indicators, self.band.status, self.ui.studio);
                 } else {
-                    ui::band_app(&mut pen, self.band.status, self.band.indicators, &self.voice.render());
+                    ui::band_app(&mut pen, self.band.status, self.band.indicators, &self.voice.render(), self.band.studio);
                 }
             }
             hw.scanout_wrote(Rect::new(0, 0, W, BAND_H));

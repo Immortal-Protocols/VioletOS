@@ -4,21 +4,23 @@ use super::{Hardware, Pen, VoiceRender, BAND_H, W};
 #[path = "../../apps/lib/violet/src/faceplate/tokens.rs"]
 mod tokens;
 pub use self::tokens::theme::ash::light as colors;
+/// The droplet's three dots outside Studio: the accent (in Studio they are white).
+pub const DOTS_ACCENT: u32 = colors::ACCENT;
 
-/// tools/build_faceplate_band.py: a 16-byte header, then the time's figures and colon, the Wi-Fi
-/// icon and the battery's figures (see the tool for the layout).
+/// tools/build_faceplate_band.py: a 24-byte header, then the time's figures and colon, the Wi-Fi
+/// arcs, the battery's figures, the words "LTE" and "No SIM" and the charging bolt (see the tool
+/// for the layout).
 const ATLAS: &[u8] = include_bytes!("faceplate-band.alpha");
 const SCALE: f32 = tokens::device::HANDSET.scale;
 const INSET: u32 = (tokens::layout::INSET * SCALE) as u32;
 const GAP: u32 = (tokens::space::S8 * SCALE) as u32;
-const ICON: u32 = (tokens::size::ICON_XS * SCALE) as u32;
 const fn byte(i: usize) -> usize {
     ATLAS[i] as usize
 }
 const fn half(i: usize) -> u32 {
     ATLAS[i] as u32 | (ATLAS[i + 1] as u32) << 8
 }
-const _: () = assert!(ATLAS[0] == b'F' && ATLAS[1] == b'B' && ATLAS[2] == b'A' && ATLAS[3] == b'2', "faceplate-band.alpha: run tools/build_faceplate_band.py");
+const _: () = assert!(ATLAS[0] == b'F' && ATLAS[1] == b'B' && ATLAS[2] == b'A' && ATLAS[3] == b'3', "faceplate-band.alpha: run tools/build_faceplate_band.py");
 /// The time (bars.js: caption at the scale 'small', 12/16, tabular figures): each figure's cell
 /// and the advance of a figure and of the colon, in sixteenths of a device px.
 const TIME_W: usize = byte(4);
@@ -29,18 +31,78 @@ const COLON_ADV: u32 = half(8);
 const FINE_W: usize = byte(10);
 const FINE_H: usize = byte(11);
 const FINE_ADV: u32 = half(12);
-const WIFI: usize = byte(14);
-const TIME_AT: usize = 16;
+/// Wi-Fi's three arcs (bars.js `.wifi`, 15 x 11), the words in the fine type (their strips end
+/// where their advance ends; "LTE"'s advance in sixteenths), and the bolt (6 x 8, its cell's top
+/// BOLT_Y rows under the fine line box's).
+const WIFI_W: usize = byte(14);
+const WIFI_H: usize = byte(15);
+const LTE_W: usize = byte(16);
+const NOSIM_W: usize = byte(17);
+const BOLT_W: usize = byte(18);
+const BOLT_H: usize = byte(19);
+const BOLT_Y: u32 = byte(20) as u32;
+const LTE_ADV: u32 = half(21);
+const TIME_AT: usize = 24;
 const WIFI_AT: usize = TIME_AT + 11 * TIME_W * TIME_H;
-const FINE_AT: usize = WIFI_AT + WIFI * WIFI;
-/// The battery (bars.js `.bat`, handoff/screens/home-search.json 'fp-band' box 310,10 24x12 r 3):
-/// its body in device px, the nub 1 px right of it (2x4, its right corners round by 1), and the
-/// share of the ink its body and nub are printed in (`color-mix(currentColor 46%)`).
-pub const BATTERY: (u32, u32, u32, u32) = (W - INSET - (tokens::space::S2 * SCALE) as u32 - (tokens::space::S24 * SCALE) as u32, 20, (tokens::space::S24 * SCALE) as u32, (tokens::space::S12 * SCALE) as u32);
+const FINE_AT: usize = WIFI_AT + WIFI_W * WIFI_H;
+const LTE_AT: usize = FINE_AT + 10 * FINE_W * FINE_H;
+const NOSIM_AT: usize = LTE_AT + LTE_W * FINE_H;
+const BOLT_AT: usize = NOSIM_AT + NOSIM_W * FINE_H;
+const _: () = assert!(BOLT_AT + BOLT_W * BOLT_H == ATLAS.len(), "faceplate-band.alpha: run tools/build_faceplate_band.py");
+/// The battery (bars.js `.bat`): its body in device px at its least (two figures, not charging:
+/// 28 wide, owner-band-cell 306,10 28x12), the nub 1 px right of it (2x4, its right corners
+/// round by 1), and the share of the ink its body and nub are printed in (`color-mix(currentColor
+/// 46%)`). (9 Dec, faceplate e5e53c9, the owner: "the battery is not showing the percentage text
+/// with enough white space left and right") the pill is as wide as its figure and 4 on each side
+/// of it, never under 28 (`battery_box`); its right end stays.
+pub const BATTERY: (u32, u32, u32, u32) = (BATTERY_RIGHT - BATTERY_LEAST, 20, BATTERY_LEAST, (tokens::space::S12 * SCALE) as u32);
+const BATTERY_RIGHT: u32 = W - INSET - (tokens::space::S2 * SCALE) as u32;
+const BATTERY_LEAST: u32 = (28.0 * SCALE) as u32;
+const BATTERY_PAD: f32 = tokens::space::S4 * SCALE;
 const BATTERY_CORNER: f32 = tokens::radius::INNER * SCALE;
 const BATTERY_SOFT: f32 = 0.46;
-/// The Wi-Fi icon's left edge: 8 left of the battery (handoff: 286).
-pub const WIFI_X: u32 = BATTERY.0 - GAP - ICON;
+/// Wi-Fi's top row (the svg's 11 in the middle of the band's 32, at 10.5: Chrome draws it from
+/// 11); its left edge is 8 left of the battery's (owner-band-nosim: 282.64 by a battery 28.36
+/// wide).
+const WIFI_Y: u32 = 22;
+
+/// How many figures the charge is printed in.
+fn figures(pct: u32) -> u32 {
+    if pct >= 100 { 3 } else if pct >= 10 { 2 } else { 1 }
+}
+
+/// The battery's body for a charge of `pct`, charging or not (device px; its left edge where
+/// the width puts it): the figures (after the bolt and 1 px while charging) and 4 each side,
+/// never under 28, its right end where it always is (owner-band-nosim: 305.64, 28.36 wide, at
+/// 45 % charging).
+/// (9 Dec, the owner: "the battery icon should look more sleek, kinda stretched right now"; faceplate
+/// os/looks.css `--bat-*`) Studio's battery: the iPhone's shape, a fixed 25 x 12 with a 4 corner.
+pub const STUDIO_BATTERY_W: f32 = 25.0 * SCALE;
+pub const STUDIO_BATTERY_CORNER: f32 = 4.0 * SCALE;
+pub fn battery_box_in(pct: u32, charging: bool, studio: bool) -> (f32, f32, f32, f32) {
+    if studio {
+        return (BATTERY_RIGHT as f32 - STUDIO_BATTERY_W, BATTERY.1 as f32, STUDIO_BATTERY_W, BATTERY.3 as f32);
+    }
+    battery_box(pct, charging)
+}
+pub fn battery_box(pct: u32, charging: bool) -> (f32, f32, f32, f32) {
+    // (9 Dec, the owner: "when the phone is charging it should only show the charging icon, not
+    // the percentage"; faceplate b81749f) charging: the bolt alone in it
+    let content = if charging { BOLT_W as f32 } else { (figures(pct) * FINE_ADV) as f32 / 16.0 };
+    let w = (content + 2.0 * BATTERY_PAD).max(BATTERY_LEAST as f32);
+    (BATTERY_RIGHT as f32 - w, BATTERY.1 as f32, w, BATTERY.3 as f32)
+}
+/// The band's status word past the minute, Wi-Fi, the battery and the signal (runtime/open/
+/// trusted_ui.rs `band_status`): the data goes over the mobile network, LTE (bars.js `net`); the
+/// battery is charging (`charging`: the bolt); the radio has no SIM (`nosim`: the words).
+pub const ST_LTE: u32 = 1 << 28;
+pub const ST_CHARGING: u32 = 1 << 29;
+pub const ST_NO_SIM: u32 = 1 << 30;
+/// A charge this low or lower fills in the one red (bars.js `low`, --fp-color-red-base).
+pub const LOW: u32 = 15;
+/// Studio's print (rgb 15 15 15) and its battery's number, white as its ground.
+pub const STUDIO_INK: u32 = 0xff0f_0f0f;
+const STUDIO_NUMBER: u32 = 0xffff_ffff;
 /// The light print, over what is dark.
 pub const LIGHT_INK: u32 = 0xfff2_f1ec;
 
@@ -48,6 +110,12 @@ pub const LIGHT_INK: u32 = 0xfff2_f1ec;
 /// spring.rs `ease`): the bezier's x(s) = t found by halving, then y(s). Strong from the start,
 /// a long soft end; never the symmetric smoothstep.
 pub fn ease_out(t: f32) -> f32 {
+    bezier(t, (0.2, 0.0, 0.0, 1.0))
+}
+
+/// cubic-bezier(x1, y1, x2, y2) at `t`: x(s) = t found by halving, then y(s).
+#[inline(never)]
+pub fn bezier(t: f32, (x1, y1, x2, y2): (f32, f32, f32, f32)) -> f32 {
     if t <= 0.0 {
         return 0.0;
     }
@@ -58,9 +126,9 @@ pub fn ease_out(t: f32) -> f32 {
     let (mut lo, mut hi) = (0.0f32, 1.0f32);
     for _ in 0..20 {
         let mid = (lo + hi) * 0.5;
-        if bez(mid, 0.2, 0.0) < t { lo = mid } else { hi = mid }
+        if bez(mid, x1, x2) < t { lo = mid } else { hi = mid }
     }
-    bez((lo + hi) * 0.5, 0.0, 1.0)
+    bez((lo + hi) * 0.5, y1, y2)
 }
 
 /// `under` with `ink` laid over it by `a` (0..255).
@@ -69,16 +137,16 @@ fn blend(under: u32, ink: u32, a: u32) -> u32 {
     0xff00_0000 | ch(16) | ch(8) | ch(0)
 }
 
-/// The atlas cell at `at` (w x h) laid over what is under it in `ink`, its first row at screen
-/// row y and its first column at x, as far as the pen's clip lets it.
-fn glyph_over(p: &mut Pen<impl Hardware>, at: usize, w: usize, h: usize, x: u32, y: u32, ink: u32) {
+/// The atlas cell at `at` (w x h) laid over what is under it in `ink` at `share` (of 256), its
+/// first row at screen row y and its first column at x, as far as the pen's clip lets it.
+fn glyph_over(p: &mut Pen<impl Hardware>, at: usize, w: usize, h: usize, x: u32, y: u32, ink: u32, share: u32) {
     let (y0, y1) = (y.max(p.clip.y0), (y + h as u32).min(p.clip.y1));
     for sy in y0..y1 {
         let row = at + (sy - y) as usize * w;
         let Some((first, d)) = p.span(sy, x, x + w as u32) else { continue };
         let skip = (first - x) as usize;
         for (i, px) in d.iter_mut().enumerate() {
-            let a = ATLAS.get(row + skip + i).copied().unwrap_or(0) as u32;
+            let a = ATLAS.get(row + skip + i).copied().unwrap_or(0) as u32 * share >> 8;
             if a != 0 {
                 *px = blend(*px, ink, a);
             }
@@ -140,7 +208,7 @@ fn time(p: &mut Pen<impl Hardware>, minute: u32, ink: u32) {
     let chars = [(hour / 10) as u8, (hour % 10) as u8, 10, (minute / 10) as u8, (minute % 10) as u8];
     let mut pen = INSET * 16;
     for &c in &chars[if hour >= 10 { 0 } else { 1 }..] {
-        glyph_over(p, TIME_AT + c as usize * TIME_W * TIME_H, TIME_W, TIME_H, (pen + 8) / 16, GAP, ink);
+        glyph_over(p, TIME_AT + c as usize * TIME_W * TIME_H, TIME_W, TIME_H, (pen + 8) / 16, GAP, ink, 256);
         pen += if c == 10 { COLON_ADV } else { TIME_ADV };
     }
 }
@@ -148,7 +216,8 @@ fn time(p: &mut Pen<impl Hardware>, minute: u32, ink: u32) {
 /// How much of the pixel whose middle is (cx, cy) lies inside the box (x, y, w, h) whose left
 /// corners are round by `rl` and right ones by `rr`.
 fn round_cover(x: f32, y: f32, w: f32, h: f32, rl: f32, rr: f32, cx: f32, cy: f32) -> f32 {
-    let r = if cx < x + w / 2.0 { rl } else { rr }.min(w / 2.0).min(h / 2.0);
+    // (a square corner is taken as round by half a px: at 0 a pixel inside covered only half)
+    let r = if cx < x + w / 2.0 { rl } else { rr }.min(w / 2.0).min(h / 2.0).max(0.5);
     let qx = (x + r - cx).max(cx - (x + w - r)).max(0.0);
     let qy = (y + r - cy).max(cy - (y + h - r)).max(0.0);
     let outside = super::sqrtf(qx * qx + qy * qy) - r;
@@ -157,66 +226,70 @@ fn round_cover(x: f32, y: f32, w: f32, h: f32, rl: f32, rr: f32, cx: f32, cy: f3
 }
 
 /// The battery (bars.js `.bat`): its body in the ink at 46 %, the charge filled in the whole
-/// ink as far as it goes (cut by the body's round corners: `.bat i { overflow: hidden }`), the
-/// nub 1 px right of it in the ink at 46 %, and the number in `number`, in the middle.
-fn battery(p: &mut Pen<impl Hardware>, pct: u32, ink: u32, number: u32) {
-    let (bx, by, bw, bh) = BATTERY;
-    let (x, y, w, h) = (bx as f32, by as f32, bw as f32, bh as f32);
-    let level = x + w * pct.min(100) as f32 / 100.0;
+/// ink as far as it goes (cut by the body's round corners: `.bat i { overflow: hidden }`), or at
+/// LOW and under in the one red (`low`), the nub 1 px right of it in the ink at 46 %, and the
+/// number in `number`, in the middle, after the bolt while charging (`.bat b svg`, 1 px before
+/// the figures). `corner`: Studio's battery is round at its ends.
+pub(super) fn battery(p: &mut Pen<impl Hardware>, pct: u32, ink: u32, number: u32, charging: bool, corner: f32, studio: bool) {
+    let (x, y, w, h) = battery_box_in(pct, charging, studio);
+    let (bx, by, bh) = (x as u32, y as u32, h as u32);
+    // (`.bat i::before { width: var(--lvl) }`: Chrome ends it on a whole logical px)
+    let level = x + (((w / SCALE) * pct.min(100) as f32 / 100.0 + 0.5) as u32) as f32 * SCALE;
     let ink = ink & 0x00ff_ffff;
+    let fill = if pct <= LOW { tokens::color::RED_BASE } else { ink };
     let (nx, ny, nw, nh) = (x + w + SCALE, y + h / 2.0 - 2.0 * SCALE, 2.0 * SCALE, 4.0 * SCALE);
     for py in by.max(p.clip.y0)..(by + bh).min(p.clip.y1) {
         let Some((first, d)) = p.span(py, bx, (nx + nw) as u32 + 1) else { continue };
         for (i, px) in d.iter_mut().enumerate() {
             let (cx, cy) = ((first + i as u32) as f32 + 0.5, py as f32 + 0.5);
-            let body = round_cover(x, y, w, h, BATTERY_CORNER, BATTERY_CORNER, cx, cy);
-            let a = if body > 0.0 {
+            let body = round_cover(x, y, w, h, corner, corner, cx, cy);
+            if body > 0.0 {
                 let lit = (level - (cx - 0.5)).clamp(0.0, 1.0);
-                body * (BATTERY_SOFT + (1.0 - BATTERY_SOFT) * lit)
+                *px = mix(mix(*px, ink, body * BATTERY_SOFT), fill, body * lit);
             } else {
-                BATTERY_SOFT * round_cover(nx, ny, nw, nh, 0.0, SCALE, cx, cy)
-            };
-            if a > 0.0 {
-                *px = mix(*px, ink, a);
+                let a = BATTERY_SOFT * round_cover(nx, ny, nw, nh, 0.0, SCALE, cx, cy);
+                if a > 0.0 {
+                    *px = mix(*px, ink, a);
+                }
             }
         }
     }
     let mut digits = [0u8; 3];
-    let n = if pct >= 100 { 3 } else if pct >= 10 { 2 } else { 1 };
+    let n = figures(pct) as usize;
     let mut v = pct.min(100);
     for k in (0..n).rev() {
         digits[k] = (v % 10) as u8;
         v /= 10;
     }
-    let mut pen = (bx + bw / 2) * 16 - n as u32 * FINE_ADV / 2;
+    if charging {
+        // the bolt alone, in the middle (no figures while it charges)
+        let at = ((x + w / 2.0) * 16.0 + 0.5) as u32 - (BOLT_W as u32 * 16) / 2;
+        glyph_over(p, BOLT_AT, BOLT_W, BOLT_H, (at + 8) / 16, by + BOLT_Y, number, 256);
+        return;
+    }
+    let mut pen = ((x + w / 2.0) * 16.0 + 0.5) as u32 - (n as u32 * FINE_ADV) / 2;
     for &c in &digits[..n] {
-        glyph_over(p, FINE_AT + c as usize * FINE_W * FINE_H, FINE_W, FINE_H, (pen + 8) / 16, by, number);
+        glyph_over(p, FINE_AT + c as usize * FINE_W * FINE_H, FINE_W, FINE_H, (pen + 8) / 16, by, number, 256);
         pen += FINE_ADV;
     }
 }
 
-/// Draw the four cellular signal bars (`apps/lib/violet/src/faceplate/art.rs` "signal" 24x24 box).
-fn signal(p: &mut Pen<impl Hardware>, x0: u32, y0: u32, lit: u32, ink: u32) {
-    const BARS: [(f32, f32, f32, f32); 4] = [
-        (4.0, 15.0, 3.0, 5.0),
-        (8.5, 11.5, 3.0, 8.5),
-        (13.0, 8.0, 3.0, 12.0),
-        (17.5, 4.0, 3.0, 16.0),
-    ];
-    let s = WIFI as f32 / 24.0;
-    let r = s;
+/// The mobile signal (bars.js `.cell`): four bars 3 wide and 1.5 apart, 4, 6, 8 and 10 high,
+/// standing on the band's row 21 (logical), round by 1; `lit` of them in the ink, the others at
+/// 25 %. `right`: where the last bar ends (device px). Each bar starts at the whole logical px
+/// nearest its place, as Chrome draws them (owner-band-cell: 264, 268, 273, 277).
+fn signal(p: &mut Pen<impl Hardware>, right: f32, lit: u32, ink: u32) {
     let ink = ink & 0x00ff_ffff;
-    for (idx, &(bx, by, bw, bh)) in BARS.iter().enumerate() {
-        let (rx, ry, rw, rh) = (x0 as f32 + bx * s, y0 as f32 + by * s, bw * s, bh * s);
-        let scale = if (idx as u32) < lit { 1.0 } else { 97.0 / 255.0 };
-        let y_start = (ry as u32).max(p.clip.y0);
-        let y_end = ((ry + rh) as u32 + 1).min(p.clip.y1);
-        for py in y_start..y_end {
-            let Some((first, d)) = p.span(py, rx as u32, (rx + rw) as u32 + 1) else { continue };
-            let cy = py as f32 + 0.5;
+    let foot = 21 * SCALE as u32;
+    for k in 0..4u32 {
+        let at = right / SCALE - (4.0 * 3.0 + 3.0 * 1.5) + k as f32 * 4.5;
+        let x = (at + 0.5) as u32 * SCALE as u32;
+        let (w, h) = (3 * SCALE as u32, (4 + 2 * k) * SCALE as u32);
+        let share = if k < lit { 1.0 } else { 0.25 };
+        for py in (foot - h).max(p.clip.y0)..foot.min(p.clip.y1) {
+            let Some((first, d)) = p.span(py, x, x + w) else { continue };
             for (i, px) in d.iter_mut().enumerate() {
-                let cx = (first + i as u32) as f32 + 0.5;
-                let a = round_cover(rx, ry, rw, rh, r, r, cx, cy) * scale;
+                let a = round_cover(x as f32, (foot - h) as f32, w as f32, h as f32, SCALE, SCALE, (first + i as u32) as f32 + 0.5, py as f32 + 0.5) * share;
                 if a > 0.0 {
                     *px = mix(*px, ink, a);
                 }
@@ -225,11 +298,15 @@ fn signal(p: &mut Pen<impl Hardware>, x0: u32, y0: u32, lit: u32, ink: u32) {
     }
 }
 
-/// The band over the app's own pixels (no ground of its own): the time, Wi-Fi, cellular signal
+/// The band over the app's own pixels (no ground of its own): the time, then from the battery
+/// leftwards Wi-Fi, the mobile signal and "LTE" or "No SIM" (Faceplate bars.js FpBand, 9 December),
 /// and the battery (status bits 0..16 the minute of the day, 16 Wi-Fi linked, 17 a battery,
-/// 18..25 its charge, 25..28 cellular signal/bars [0=hidden, 1..5=0..4 bars], 31 valid;
-/// runtime/open/trusted_ui.rs), the lamps, or while the agent's voice is live its bars, in `ink`.
-pub fn paint_over(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, voice: &VoiceRender, ink: u32) {
+/// 18..25 its charge, 25..28 cellular signal/bars [0=hidden, 1..5=0..4 bars], 28 LTE, 29
+/// charging, 30 no SIM, 31 valid; runtime/open/trusted_ui.rs), the lamps, or while the agent's
+/// voice is live its bars, in `ink`. `studio`: in Studio's print, its battery round at its ends
+/// with a white number.
+pub fn paint_over(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, voice: &VoiceRender, ink: u32, studio: bool) {
+    let ink = if studio && ink == colors::INK_1 { STUDIO_INK } else { ink };
     if voice.active {
         voice_bars(p, INSET, &voice.out_history, colors::ACCENT);
         if !voice.muted {
@@ -237,17 +314,32 @@ pub fn paint_over(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, voic
         }
     } else if status & (1 << 31) != 0 {
         time(p, (status & 0xffff).min(1439), ink);
-        let wifi = status & (1 << 16) != 0;
-        let cell = (status >> 25) & 7;
-        if wifi {
-            glyph_over(p, WIFI_AT, WIFI, WIFI, WIFI_X, GAP, ink);
+        // each thing 8 left of the one after it (the band's gap), from the battery's left end
+        // (as wide as its figure)
+        let (bat_x, ..) = battery_box_in((status >> 18) & 0x7f, status & ST_CHARGING != 0, studio);
+        let mut end = (bat_x - GAP as f32 + 0.5) as u32;
+        if status & (1 << 16) != 0 {
+            let wifi_x = (bat_x - GAP as f32 - WIFI_W as f32 + 0.5) as u32;
+            glyph_over(p, WIFI_AT, WIFI_W, WIFI_H, wifi_x, WIFI_Y, ink, 256);
+            end = wifi_x - GAP;
         }
-        if cell != 0 {
-            let signal_x = if wifi { WIFI_X - GAP - WIFI as u32 } else { WIFI_X };
-            signal(p, signal_x, GAP, cell.saturating_sub(1).min(4), ink);
+        let cell = (status >> 25) & 7;
+        if status & ST_NO_SIM != 0 {
+            // `.nosim`: the words at 56 %
+            glyph_over(p, NOSIM_AT, NOSIM_W, FINE_H, end - NOSIM_W as u32, BATTERY.1, ink, 143);
+        } else if cell != 0 {
+            let mut right = end as f32;
+            if status & ST_LTE != 0 {
+                // `.net`: 4 after the bars (the gap less its margin of -4)
+                glyph_over(p, LTE_AT, LTE_W, FINE_H, end - LTE_W as u32, BATTERY.1, ink, 256);
+                right -= LTE_ADV as f32 / 16.0 + 4.0 * SCALE;
+            }
+            signal(p, right, cell - 1, ink);
         }
         if status & (1 << 17) != 0 {
-            battery(p, (status >> 18) & 0x7f, ink, number_ink(ink));
+            let number = if studio && luma(ink) < 128 { STUDIO_NUMBER } else { number_ink(ink) };
+            let corner = if studio { STUDIO_BATTERY_CORNER } else { BATTERY_CORNER };
+            battery(p, (status >> 18) & 0x7f, ink, number, status & ST_CHARGING != 0, corner, studio);
         }
     }
     for (bit, x) in [(1, 184), (2, 204)] {
@@ -287,10 +379,11 @@ pub fn screen_share_lamp(p: &mut Pen<impl Hardware>, indicators: u32) {
     p.text(SCREEN_SHARE_X0 + 16, 25, b"SCR", 2, 0xff19_1620);
 }
 
-/// The band on its own ground (a board with the hardware layer: the app's rows start below it).
-pub fn paint(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, voice: &VoiceRender) {
-    p.rect(0, 0, W, BAND_H, colors::CHASSIS);
-    paint_over(p, status, indicators, voice, colors::INK_1);
+/// The band on its own ground (a board with the hardware layer: the app's rows start below it),
+/// Studio's white in Studio.
+pub fn paint(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, voice: &VoiceRender, studio: bool) {
+    p.rect(0, 0, W, BAND_H, if studio { STUDIO_NUMBER } else { colors::CHASSIS });
+    paint_over(p, status, indicators, voice, colors::INK_1, studio);
 }
 
 // ---------------------------------------------------------------- the island (round 22)
@@ -356,7 +449,7 @@ fn luma(c: u32) -> u32 {
     (((c >> 16) & 255) * 3 + ((c >> 8) & 255) * 6 + (c & 255)) / 10
 }
 
-fn mix(a: u32, b: u32, t: f32) -> u32 {
+pub(super) fn mix(a: u32, b: u32, t: f32) -> u32 {
     let t = (t.clamp(0.0, 1.0) * 256.0) as u32;
     let ch = |s: u32| ((((a >> s) & 255) * (256 - t) + ((b >> s) & 255) * t) >> 8) << s;
     0xff00_0000 | ch(16) | ch(8) | ch(0)
@@ -458,142 +551,109 @@ pub fn island(p: &mut Pen<impl Hardware>, v: &IslandView) {
     }
 }
 
-// ---------------------------------------------------------------- the agent's edge (round 20)
+// ---------------------------------------------------------------- the agent's liquid edge (round 37 v)
 
-/// The agent's two sides as dots along the screen's edge in each top corner, while the agent
-/// is there, over whatever is in front (os/edge.js at ba503af; apps/lib/violet/src/faceplate/
-/// edge.rs draws the same in the agent's own screen). Two rows of fine dots 4 and 8.5 in from
-/// the edge, 5 apart along each row, down the side 50 and along the top 104 from the corner's
-/// middle; the agent at the left in the accent, you at the right in the print of what lies
-/// under. A voice runs from the corner outward at 320 a second; listening, the agent's side
-/// breathes once in 5.03 s; thinking, beads run outward.
+/// The agent's edge as the design draws it (os/edge.js `createAround`, form `liquid`, edgeSpan
+/// `scoop`, the default since v17): ONE black shape, the screen's edge pushed in by a height
+/// along it. Summoned, it pours out of the droplet round the whole screen, a swell leading it, the
+/// two fronts meeting on the far side; then it rests as an even film with long waves running
+/// through it, higher with a voice; sent away, it drains back into the droplet in one movement.
+/// The droplet's own outline is joined to it by a soft max, and the whole outline eased, so the
+/// two are one liquid. Its numbers are os/interactions.js `POUR` and `scoop` (round 37 v).
 pub mod edge {
     use super::super::{expf, sinf, sqrtf};
+    use super::droplet::Outline;
+    use core::f32::consts::{PI, TAU};
 
-    /// Device rows the edge reaches down (the field is 64 logical high).
-    pub const ROWS: u32 = 128;
     const SCALE: f32 = 2.0;
-    const WIDTH: f32 = 360.0;
-    const RADIUS: f32 = 24.0;
-    const TOP: f32 = 104.0;
-    const SIDE: f32 = 50.0;
-    const SPEED: f32 = 320.0;
-    /// interactions::edge_rows (round 27): two rows, or three of slightly smaller dots to try
-    /// (`edgeRows`): pitch, the first row in from the edge, the gap to the next, the dot's
-    /// radius at rest and lit.
-    #[derive(Clone, Copy)]
-    struct Rows {
-        n: u8,
-        pitch: f32,
-        first: f32,
-        gap: f32,
-        /// A dot's radius from MIN (hardly lit) to MAX (wholly): round 32's solid dots carry
-        /// their strength in their size, never their transparency.
-        min: f32,
-        max: f32,
-        /// How far along its length each row runs (the ramp's inner rows end sooner).
-        reach: [f32; 3],
-    }
-    // interactions::edge_rows (round 32): two rows in use; the other choice a ramp of three
-    const TWO: Rows = Rows { n: 2, pitch: 5.0, first: 4.0, gap: 4.6, min: 0.5, max: 1.3, reach: [1.0, 1.0, 1.0] };
-    const THREE: Rows = Rows { n: 3, pitch: 4.6, first: 3.8, gap: 3.9, min: 0.46, max: 1.2, reach: [1.0, 0.68, 0.4] };
-    // interactions::edge_listening (round 27): while it only listens the outer row alone is
-    // lit (BRIGHT over REACH of its length, breathing); the rows further in are only marked,
-    // and every row's dots are INNER the size of the row outside it; your side the same way in
-    // the print of what lies under (ink-1), its outer row lit at YOU_BRIGHT
-    // round 31 (interactions::edge_listening): while it listens ALL its rows are lit, each a
-    // little less than the one outside it (ROW_BRIGHT), and each row's dots INNER the size of
-    // the row outside it; yours the same way at YOU_BRIGHT (round 27's one row was a misreading)
-    const BRIGHT: f32 = 0.94;
-    const REACH: f32 = 0.8;
-    const INNER: f32 = 0.82;
-    const ROW_BRIGHT: [f32; 3] = [1.0, 0.84, 0.68];
-    const MARKED: [f32; 3] = [0.2, 0.14, 0.1];
-    const YOU_BRIGHT: f32 = 0.8;
-    const YOU_MARKED: [f32; 3] = [0.2, 0.14, 0.1];
-    const SOFT: f32 = 0.3;
-    const BREATH: f32 = 0.045;
-    const PERIOD: f32 = 5.03;
-    const MEMORY: usize = 256;
-    const RATE: f32 = 120.0;
-    const MAX: usize = 128;
-    /// How long the edge takes to come into view (os/edge.js `born`, 0.45 s), on the ease-out.
-    const BORN_S: f32 = 0.45;
+    const W: f32 = 360.0;
+    const H: f32 = 800.0;
+    /// The screen's corner (os/agent.js `corner`; the loop runs on it, `first` 0).
+    const R: f32 = 24.0;
+    const Q: f32 = PI * R / 2.0;
+    /// Where each stretch of the loop ends, clockwise from the top's left end: the top, its right
+    /// corner, the right side, its corner, the foot, its corner, the left side, its corner.
+    const B1: f32 = W - 2.0 * R;
+    const B2: f32 = B1 + Q;
+    const B3: f32 = B2 + H - 2.0 * R;
+    const B4: f32 = B3 + Q;
+    const B5: f32 = B4 + B1;
+    const B6: f32 = B5 + Q;
+    const B7: f32 = B6 + H - 2.0 * R;
+    const L: f32 = B7 + Q;
+    /// One place every 4 along it (the design's `pitch` is 2: its waves are hundreds of px long
+    /// and its outline eased over ±8, so twice that is the same curve in a quarter of the memory
+    /// Display's image carries).
+    const N: usize = 570;
+    const P: f32 = L / N as f32;
+    /// Device rows from the top and the foot printed whole (the corners lie in them).
+    pub const CORNER: u32 = 48;
+    // POUR: it pours over SPREAD s on CURVE, drains over LEAVE s on LEAVE_CURVE; always FILM px,
+    // the waves AMP above it (never less than FLOOR of that while it listens), its tip an S TIP
+    // long; by the droplet a crest's height for NECK.0 and easing into the waves over NECK.1; the
+    // voice spread ±2 × BLUR and remembered at TRAVEL px/s, each place following it at UP/DOWN a
+    // second, the memory at ENV; the droplet's shoulders up to STRETCH × longer, joined by a soft
+    // max of FILLET.0 + FILLET.1 × the thickness (/4), the outline eased (`ease` 3 passes of ±4).
+    // scoop: waves WAVE long (weights 0.6, 0.4) at SPEED px/s (+ SPEED_GAIN × the voice), a swell
+    // LEAD px high leading it round.
+    const SPREAD: f32 = 1.9;
+    const CURVE: (f32, f32, f32, f32) = (0.42, 0.0, 0.18, 1.0);
+    const LEAVE: f32 = 1.4;
+    const LEAVE_CURVE: (f32, f32, f32, f32) = (0.25, 0.05, 0.2, 1.0);
+    const FILM: f32 = 6.0;
+    const TIP: f32 = 240.0;
+    const NECK: (f32, f32) = (56.0, 130.0);
+    const FLOOR: f32 = 0.2;
+    const BLUR: f32 = 30.0;
+    const TRAVEL: f32 = 320.0;
+    const UP: f32 = 22.0;
+    const DOWN: f32 = 9.0;
+    const ENV: (f32, f32) = (30.0, 10.0);
+    const STRETCH: f32 = 1.6;
+    const FILLET: (f32, f32) = (24.0, 1.5);
+    const EASE: f32 = 0.3;
+    const AMP: f32 = 4.5;
+    const WAVE: (f32, f32) = (460.0, 300.0);
+    const SPEED: f32 = 62.0;
+    const SPEED_GAIN: f32 = 1.8;
+    const LEAD: f32 = 2.4;
+    /// The voice's memory: MEMORY samples, RATE a second (4.3 s: half the loop at TRAVEL).
+    const MEMORY: usize = 128;
+    const RATE: f32 = 30.0;
 
     pub const IDLE: u8 = 0;
     pub const LISTENING: u8 = 1;
     pub const THINKING: u8 = 2;
     pub const SPEAKING: u8 = 3;
 
-    fn smooth(x: f32) -> f32 {
-        let t = x.clamp(0.0, 1.0);
-        t * t * (3.0 - 2.0 * t)
+    /// Smootherstep (its curvature never jumps: every S of the liquid, round 37 r).
+    #[inline(never)]
+    fn s2(x: f32) -> f32 {
+        let x = x.clamp(0.0, 1.0);
+        x * x * x * (x * (6.0 * x - 15.0) + 10.0)
     }
-    /// The nearest half pixel to `v` (device px, not negative): a dot's middle lies on one, so
-    /// every dot is the same crisp disc (round 32).
-    fn floor_half(v: f32) -> f32 {
-        ((v * 2.0 + 0.5) as i32) as f32 / 2.0
+    #[inline(never)]
+    fn follow(x: &mut f32, to: f32, dt: f32, up: f32, down: f32) {
+        *x += (to - *x) * (1.0 - expf(-dt * if to > *x { up } else { down }));
     }
-    fn cosf(x: f32) -> f32 {
-        sinf(x + core::f32::consts::FRAC_PI_2)
-    }
-
-    #[derive(Clone, Copy)]
-    struct Dot {
-        a: f32,
-        far: f32,
-        row: u8,
-        x: f32,
-        y: f32,
-        end: f32,
+    /// 0.5 + 0.5 sin x: a wave between 0 and 1.
+    #[inline(never)]
+    fn wave(x: f32) -> f32 {
+        0.5 + 0.5 * sinf(x)
     }
 
-    #[derive(Clone, Copy)]
-    struct Memory {
-        level: f32,
-        e: f32,
-        hist: [f32; MEMORY],
-        at: usize,
-        acc: f32,
-    }
-
-    impl Memory {
-        const fn new() -> Self {
-            Memory { level: 0.0, e: 0.0, hist: [0.0; MEMORY], at: 0, acc: 0.0 }
-        }
-        fn step(&mut self, dt: f32) {
-            let rate = if self.level > self.e { 30.0 } else { 7.0 };
-            self.e += (self.level - self.e) * (1.0 - expf(-dt * rate));
-            self.acc += dt * RATE;
-            while self.acc >= 1.0 {
-                self.acc -= 1.0;
-                self.at = (self.at + 1) % MEMORY;
-                self.hist[self.at] = self.e;
-            }
-        }
-        fn ago(&self, s: f32) -> f32 {
-            let f = (s * RATE).clamp(0.0, (MEMORY - 2) as f32);
-            let i = f as usize;
-            let a = self.hist[(self.at + MEMORY - i) % MEMORY];
-            let b = self.hist[(self.at + MEMORY - i - 1) % MEMORY];
-            a + (b - a) * (f - i as f32)
-        }
-    }
-
-    const DOT0: Dot = Dot { a: 0.0, far: 0.0, row: 0, x: 0.0, y: 0.0, end: 0.0 };
-
-    /// What the edge keeps from frame to frame: its dots and the two voices' history. In
-    /// Display's static memory, not on its stack: this
-    /// is most of them (it faulted there on the phone, 3 December).
+    /// What it keeps from frame to frame, in Display's static memory (its stack is two pages,
+    /// and every byte of it is in Display's image): the height at each place now and as printed
+    /// (device px, `dev`), and the voice's memory.
     struct Data {
-        dots: [Dot; MAX],
-        lit: [[f32; MAX]; 2],
-        glow: [[f32; MAX]; 2],
-        side: [Memory; 2],
+        h: [f32; N],
+        hp: [u8; N],
+        hist: [f32; MEMORY],
     }
+    const DATA0: Data = Data { h: [0.0; N], hp: [0; N], hist: [0.0; MEMORY] };
 
     #[cfg(not(test))]
-    static mut DATA: Data = Data { dots: [DOT0; MAX], lit: [[0.0; MAX]; 2], glow: [[1.0; MAX]; 2], side: [Memory::new(), Memory::new()] };
+    static mut DATA: Data = DATA0;
 
     #[cfg(not(test))]
     fn data() -> &'static mut Data {
@@ -601,202 +661,340 @@ pub mod edge {
         unsafe { &mut *core::ptr::addr_of_mut!(DATA) }
     }
 
-    // (the host tests run many Displays at once, each on a thread of its own: an edge each)
     #[cfg(test)]
     fn data() -> &'static mut Data {
-        std::thread_local!(static DATA: *mut Data = Box::into_raw(Box::new(Data { dots: [DOT0; MAX], lit: [[0.0; MAX]; 2], glow: [[1.0; MAX]; 2], side: [Memory::new(), Memory::new()] })));
+        std::thread_local!(static DATA: *mut Data = Box::into_raw(Box::new(DATA0)));
         unsafe { &mut *DATA.with(|d| *d) }
     }
 
+    /// A height in device px with the pixel its edge mixes, and one to spare (0: nothing).
+    fn dev(h: f32) -> u32 {
+        if h > 0.0 { (h * SCALE) as u32 + 3 } else { 0 }
+    }
+
+    /// How far in it reaches (device px) between `a` and `b` along the loop.
+    #[inline(never)]
+    fn most(a: f32, b: f32) -> u32 {
+        let h = &data().h;
+        dev((0..((b - a) / P) as usize + 2).map(|k| h[((a / P) as usize + k) % N]).fold(0.0, f32::max))
+    }
+
+    /// How far in it reaches at `s` along the loop now or as printed (device px).
+    #[inline(never)]
+    fn side(s: f32) -> u32 {
+        let (d, i) = (data(), (s / P) as usize);
+        let (a, b) = (i % N, (i + 1) % N);
+        dev(d.h[a].max(d.h[b])).max(d.hp[a].max(d.hp[b]) as u32)
+    }
+
+    /// The height at `s` along the loop.
+    fn at(h: &[f32; N], s: f32) -> f32 {
+        let mut f = s / P;
+        if f < 0.0 {
+            f += N as f32;
+        }
+        let i = f as usize;
+        let a = h[i % N];
+        a + (h[(i + 1) % N] - a) * (f - i as f32)
+    }
+
+    /// A logical point as (along the loop, in from the edge).
+    fn place(x: f32, y: f32) -> (f32, f32) {
+        let (left, up) = (x < R, y < R);
+        if (left || x > W - R) && (up || y > H - R) {
+            let (dx, dy) = (x - if left { R } else { W - R }, y - if up { R } else { H - R });
+            let (ax, ay) = (dx.abs(), dy.abs());
+            // how far round the corner, clockwise: its share of the arc by the pseudo-angle (within
+            // 4°, 1.7 px along: the outline is eased over ±8)
+            let k = if left == up { ay } else { ax } / (ax + ay).max(1e-6);
+            let s = if up { if left { B7 } else { B1 } } else if left { B5 } else { B3 };
+            return (s + Q * k, R - sqrtf(dx * dx + dy * dy));
+        }
+        if up {
+            (x - R, y)
+        } else if y > H - R {
+            (B4 + W - R - x, H - y)
+        } else if x < W / 2.0 {
+            (B6 + H - R - y, x)
+        } else {
+            (B2 + y - R, W - x)
+        }
+    }
+
     pub struct Edge {
-        n: usize,
-        t: f32,
-        born: f32,
         pub phase: u8,
-        rows: Rows,
+        on: bool,
+        leaving: bool,
+        born: f32,
+        gone: f32,
+        reach: f32,
+        level: f32,
+        env: f32,
+        env2: f32,
+        at: usize,
+        acc: f32,
+        fast: f32,
+        cv: f32,
+        nv: f32,
+        fl: f32,
+        flow: f32,
+        /// How far in it reaches on each side (top, right, foot, left; device px), now and as
+        /// printed.
+        m: [u32; 4],
+        mp: [u32; 4],
     }
 
     impl Edge {
-        pub fn new() -> Self {
-            let mut e = Edge { n: 0, t: 0.0, born: 0.0, phase: IDLE, rows: TWO };
-            e.lay();
-            e
+        pub const fn new() -> Self {
+            Edge { phase: IDLE, on: false, leaving: false, born: 0.0, gone: 0.0, reach: 0.0, level: 0.0, env: 0.0, env2: 0.0, at: 0, acc: 0.0, fast: 0.0, cv: 0.0, nv: 0.0, fl: FLOOR, flow: 0.0, m: [0; 4], mp: [0; 4] }
         }
 
-        /// Two rows or three (`edgeRows`): the dots are laid out again when it changes.
-        pub fn set_rows(&mut self, three: bool) {
-            let rows = if three { THREE } else { TWO };
-            if rows.n != self.rows.n {
-                self.rows = rows;
-                self.lay();
-                let data = data();
-                data.lit = [[0.0; MAX]; 2];
-            }
-        }
-
-        pub fn rows(&self) -> u8 {
-            self.rows.n
-        }
-
-        fn lay(&mut self) {
-            let e = self;
-            e.n = 0;
-            let Rows { n: rows, pitch, first, gap, .. } = e.rows;
-            let data = data();
-            let r_screen = RADIUS.max(first + gap * 2.0 + 2.0);
-            let arc = r_screen * core::f32::consts::FRAC_PI_4;
-            for row in 0..rows {
-                let d = first + row as f32 * gap;
-                let r = r_screen - d;
-                let half = r * core::f32::consts::FRAC_PI_4;
-                let mut u = -(SIDE - arc + half);
-                while u <= TOP - arc + half && e.n < MAX {
-                    let k = u / pitch;
-                    let n = (if k < 0.0 { (k - 0.5) as i32 } else { (k + 0.5) as i32 }) as f32 * pitch;
-                    let (x, y, s) = if n > half {
-                        (r_screen + (n - half), d, arc + (n - half))
-                    } else if n < -half {
-                        (d, r_screen + (-n - half), -(arc + (-n - half)))
-                    } else {
-                        let th = core::f32::consts::FRAC_PI_4 + n / r;
-                        (r_screen - cosf(th) * r, r_screen - sinf(th) * r, n / r * r_screen)
-                    };
-                    let a = if s < 0.0 { -s } else { s };
-                    let far = a / (if s > 0.0 { TOP } else { SIDE } * e.rows.reach[(row as usize).min(2)]);
-                    if far > 1.0 {
-                        u += pitch;
-                        continue;
-                    }
-                    data.dots[e.n] = Dot { a, far, row, x, y, end: ((1.0 - far) / 0.2).min(1.0) };
-                    e.n += 1;
-                    u += pitch;
-                }
-            }
-        }
-
-        /// The edge has come into view.
+        /// It pours out of the droplet; called again while it drains, it pours out again from
+        /// where it stands (os/edge.js `start`).
         pub fn start(&mut self) {
-            self.born = 0.0;
-            let data = data();
-            data.lit = [[0.0; MAX]; 2];
-            data.side = [Memory::new(), Memory::new()];
+            if self.on && !self.leaving {
+                return;
+            }
+            if self.on {
+                let (mut lo, mut hi) = (0.0, 1.0);
+                for _ in 0..20 {
+                    let mid = (lo + hi) * 0.5;
+                    if super::bezier(mid, CURVE) < self.reach { lo = mid } else { hi = mid }
+                }
+                (self.born, self.leaving) = (lo, false);
+                return;
+            }
+            let mp = self.mp;
+            *self = Edge { on: true, mp, ..Edge::new() };
+            data().hist.fill(0.0);
         }
 
-        /// The two levels of this moment, 0 to 1: the agent's voice and yours.
-        pub fn push(&mut self, agent: f32, you: f32) {
-            let data = data();
-            data.side[0].level = agent.clamp(0.0, 1.0);
-            data.side[1].level = you.clamp(0.0, 1.0);
+        /// It drains back into the droplet (os/edge.js `set('idle')`).
+        pub fn stop(&mut self) {
+            if self.on && !self.leaving {
+                (self.leaving, self.gone) = (true, 0.0);
+            }
         }
 
-        pub fn step(&mut self, dt: f32) {
+        /// Gone at once: its pixels given back with the next print (`back`), or not (the agent's
+        /// screen pours over it).
+        pub fn cut(&mut self, back: bool) {
+            let mp = if back { self.mp } else { [0; 4] };
+            *self = Edge { mp, ..Edge::new() };
+            let d = data();
+            d.h.fill(0.0);
+            if !back {
+                d.hp.fill(0);
+            }
+        }
+
+        pub fn visible(&self) -> bool {
+            self.on
+        }
+        /// Draining, with more of it to go than the droplet holds (the droplet goes in with the
+        /// rest of it).
+        pub fn draining(&self) -> bool {
+            self.on && self.leaving && self.gone < 0.7
+        }
+        /// On the screen now or as printed (a print gives its pixels back).
+        pub fn printing(&self) -> bool {
+            self.on || self.mp != [0; 4]
+        }
+        /// How far in from each side of the screen (top, right, foot, left; device px) the app's
+        /// frames leave the pixels to it, as it stands or as printed: the top's and the foot's
+        /// CORNER rows at least, its corners in them. Nowhere: all 0.
+        pub fn frame(&self) -> [u32; 4] {
+            if !self.printing() {
+                return [0; 4];
+            }
+            let m = |k: usize| self.m[k].max(self.mp[k]);
+            [m(0).max(CORNER), m(1), m(2).max(CORNER), m(3)]
+        }
+
+        /// The voice now, 0 to 1.
+        pub fn push(&mut self, v: f32) {
+            self.level = v.clamp(0.0, 1.0);
+        }
+
+        /// The voice that has reached `s` from the droplet, spread ±2 BLUR along the edge (os/edge.js
+        /// `vAt`): what it remembers of it from when it left.
+        #[inline(never)]
+        fn voice(&self, hist: &[f32; MEMORY], s: f32) -> f32 {
+            let mut v = 0.0;
+            for o in -2..=2 {
+                let f = ((s + o as f32 * BLUR).max(0.0) / TRAVEL * RATE).min((MEMORY - 2) as f32);
+                let i = f as usize;
+                let a = hist[(self.at + MEMORY - i) % MEMORY];
+                v += a + (hist[(self.at + MEMORY - i - 1) % MEMORY] - a) * (f - i as f32);
+            }
+            (v * 0.28).min(1.0)
+        }
+
+        /// One frame. `drop`: the droplet's outline, on the top edge (`top`) or beside the key.
+        pub fn step(&mut self, dt: f32, drop: &Outline, top: bool) {
+            if !self.on {
+                return;
+            }
             let dt = dt.clamp(0.0, 0.05);
-            self.t += dt;
-            self.born = (self.born + dt / BORN_S).min(1.0);
-            if self.phase == IDLE {
-                return;
-            }
-            let _ = PERIOD;
-            let data = data();
-            for sd in 0..2 {
-                data.side[sd].step(dt);
-                let thinking = sd == 0 && self.phase == THINKING;
-                for i in 0..self.n {
-                    let Dot { a, far, row, .. } = data.dots[i];
-                    let row_f = row as f32;
-                    let (mut want, mut glow) = if thinking {
-                        let wave = 0.5 + 0.5 * cosf(((a - self.t * 84.0) / 44.0 - row_f * 0.12) * core::f32::consts::TAU);
-                        let w2 = wave * wave;
-                        // (1 − far)^0.7 as (1 − far)^0.75: Display has no powf
-                        let f = (1.0 - far).max(0.0);
-                        (w2 * w2 * wave * sqrtf(f) * sqrtf(sqrtf(f)) * if row > 0 { 0.7 } else { 1.0 }, 1.0)
-                    } else {
-                        // round 29: the inner rows reach nearly as far as the outer (0.04 of the
-                        // length less for each row; it was 0.12)
-                        let lv = data.side[sd].ago(a / SPEED + row_f * 0.02);
-                        (smooth((lv * 1.3 - far - row_f * 0.04) / 0.2), 0.62 + 0.38 * (lv * 1.4).min(1.0))
-                    };
-                    // one row lit is for listening; while the agent speaks every row of its side is
-                    // lit at least as while listening, the voice running through them (round 29)
-                    {
-                        // each side breathes on its own (design: sin(t · 1.25 + side · 1.6))
-                        let breath = REACH + BREATH * sinf(self.t * 1.25 + sd as f32 * 1.6);
-                        let here = if sd == 0 { BRIGHT } else { YOU_BRIGHT } * ROW_BRIGHT[(row as usize).min(2)] * smooth((breath - far - row_f * 0.03) / SOFT);
-                        if here > want * glow {
-                            want = here;
-                            glow = 1.0;
-                        }
-                    }
-                    data.glow[sd][i] = glow;
-                    let lit = &mut data.lit[sd][i];
-                    *lit += (want - *lit) * (1.0 - expf(-dt * if want > *lit { 28.0 } else { 9.0 }));
+            self.born = (self.born + dt / SPREAD).min(1.0);
+            if self.leaving {
+                self.gone += dt / LEAVE;
+                if self.gone >= 1.0 {
+                    self.on = false;
+                    self.m = [0; 4];
+                    data().h.fill(0.0);
+                    return;
                 }
             }
-        }
-
-        /// How far it has come into view, 0 to 1: its BORN_S clock on the design's ease-out
-        /// (0.2, 0, 0, 1), strong from the first frame. (os/edge.js has smoothstep here, a slow
-        /// symmetric start; the owner's rule for motion overrides it in the port, 3 December.)
-        pub fn shown(&self) -> f32 {
-            super::ease_out(self.born)
-        }
-
-        /// Each dot: its middle and radius in device px, and how much it shows (0 to 1), the
-        /// agent's side first (`left` true).
-        pub fn each(&self, f: impl FnMut(f32, f32, f32, f32, bool)) {
-            self.each_near(f32::MIN, f32::MAX, f);
-        }
-
-        /// The same for the dots that can reach device rows y0..y1 (the rest are not worked out).
-        pub fn each_near(&self, y0: f32, y1: f32, mut f: impl FnMut(f32, f32, f32, f32, bool)) {
-            if self.phase == IDLE {
-                return;
+            let reach = super::bezier(self.born, CURVE) * if self.leaving { 1.0 - super::bezier(self.gone, LEAVE_CURVE) } else { 1.0 };
+            self.reach = reach;
+            let d = data();
+            let idle = self.leaving;
+            let lvl = if idle { 0.0 } else { self.level };
+            // (each place follows the voice at UP/DOWN as it reaches it: the same easing laid on the
+            // memory as it is written, so no place keeps a voice of its own)
+            follow(&mut self.env, lvl, dt, ENV.0, ENV.1);
+            follow(&mut self.env2, self.env, dt, UP, DOWN);
+            self.acc += dt * RATE;
+            while self.acc >= 1.0 {
+                self.acc -= 1.0;
+                self.at = (self.at + 1) % MEMORY;
+                d.hist[self.at] = self.env2;
             }
-            let show = self.shown();
-            let data = data();
-            for sd in 0..2 {
-                for i in 0..self.n {
-                    let dot = data.dots[i];
-                    // (a dot's radius is at most 1.3 · 2 device px, its middle on a half px)
-                    if dot.y * SCALE + 4.0 < y0 || dot.y * SCALE - 4.0 > y1 {
-                        continue;
+            follow(&mut self.fast, (lvl * 1.4).min(1.0), dt, 30.0, 6.0);
+            follow(&mut self.cv, self.fast, dt, UP, DOWN);
+            self.flow += dt * SPEED * (0.7 + SPEED_GAIN * self.cv);
+            follow(&mut self.fl, if self.phase == THINKING { 0.5 } else { FLOOR }, dt, 3.0, 3.0);
+            let v_at = |e: &Edge, s: f32| if idle { 0.0 } else { e.voice(&d.hist, s) };
+            let v0 = v_at(self, 0.0);
+            follow(&mut self.nv, v0, dt, UP, DOWN);
+            let (fl, flow) = (self.fl, self.flow);
+            let neck = FILM + AMP * (fl + (1.0 - fl) * self.nv);
+            // (1 − born)^0.6, as its square root: Display has no powf
+            let lead = if idle { 0.0 } else { LEAD * sqrtf(1.0 - self.born) };
+            let front = reach * (L / 2.0 + TIP);
+            let thin = if idle { 0.5 + 0.5 * s2(reach * 1.6) } else { 1.0 };
+            let s0 = if top { 180.0 - R } else { B2 + super::droplet::KEY_Y - R };
+            let stretch = 1.0 + (STRETCH - 1.0) * reach;
+            for i in 0..N {
+                let s = i as f32 * P;
+                let ds = (s - s0).abs();
+                let dist = ds.min(L - ds);
+                let e = v_at(self, dist);
+                let fill = s2((front - dist) / TIP);
+                let mut h = 0.0;
+                if fill > 0.0 {
+                    let wv = 0.6 * wave(TAU * (dist - flow) / WAVE.0) + 0.4 * wave(TAU * (dist - flow * 0.7) / WAVE.1 + 1.7);
+                    let mut hg = FILM + AMP * (fl + (1.0 - fl) * e) * wv;
+                    let a = (dist - (front - TIP * 0.9)).abs();
+                    if lead > 0.0 && a < TIP {
+                        // scoop: a swell leads the liquid round, and the two meet on the far side
+                        hg += lead * wave(PI * a / TIP + PI / 2.0);
                     }
-                    let on = data.lit[sd][i];
-                    // round 32: solid dots. How lit a dot is, is its size (MIN to MAX, × INNER a
-                    // row inward), never its transparency; its middle on a half pixel
-                    let row = (dot.row as usize).min(2);
-                    let marked = if sd == 0 { MARKED } else { YOU_MARKED }[row];
-                    let f1 = (1.0 - dot.far).max(0.0);
-                    // (1 − far)^(0.9 + 0.3 row) without powf: 0.9 as f·f^-0.1, 1.2 and 1.5 near
-                    let fall = match row { 0 => f1 / sqrtf(sqrtf(sqrtf(f1.max(1e-6)))), 1 => f1 * sqrtf(sqrtf(f1)), _ => f1 * sqrtf(f1) };
-                    let level = (marked * fall + on * data.glow[sd][i]).min(1.0) * dot.end;
-                    let Rows { min, max, .. } = self.rows;
-                    let mut inner = 1.0;
-                    for _ in 0..row {
-                        inner *= INNER;
+                    let wn = s2(1.0 - (dist - NECK.0).max(0.0) / NECK.1);
+                    h = (hg + (hg.max(neck) - hg) * wn) * fill * thin;
+                }
+                // the droplet's own outline on its edge, joined by a soft max (a polynomial one as
+                // wide as the design's soft plus: k ln 2 at the crossing)
+                let along = if top { (s < B1).then_some(s + R) } else { (s >= B2 && s < B3).then(|| s - B2 + R) };
+                if let Some(a) = along {
+                    let p = drop.profile(a, stretch);
+                    let w = 0.6925 * (FILLET.0 + FILLET.1 * h);
+                    let k = (0.5 + 0.5 * (p - h) / w).clamp(0.0, 1.0);
+                    h += (p - h) * k + w * k * (1.0 - k);
+                }
+                d.h[i] = h;
+            }
+            // the whole outline eased, the easing faded in with the pour (nothing poured: the
+            // droplet's own outline). The design runs 3 moving averages of ±4 places (2 px each):
+            // here one smoothing each way round the loop (EASE a place), about as wide
+            let we = s2(reach * 4.0);
+            for back in [false, true] {
+                let mut y = 0.0;
+                for k in 0..N + 24 {
+                    let i = if back { (2 * N + 23 - k) % N } else { (k + N - 24) % N };
+                    let x = d.h[i];
+                    y += (x - y) * EASE;
+                    if k >= 24 {
+                        d.h[i] = x + (y - x) * we;
                     }
-                    let rad = (min + (max - min) * level) * inner * (0.35 + 0.65 * show);
-                    if level < 0.04 || rad < 0.3 {
-                        continue;
-                    }
-                    let x = if sd == 1 { WIDTH - dot.x } else { dot.x };
-                    let half = |v: f32| floor_half(v * SCALE);
-                    f(half(x), half(dot.y), rad * SCALE, (show * 1.5).min(1.0), sd == 0);
                 }
             }
+            // how far in it reaches on each side, its corners with both
+            self.m = [most(B7, L + B2), most(B1, B4), most(B3, B6), most(B5, L)];
+        }
+
+        /// The print has put it on the screen as it stands.
+        pub fn printed(&mut self) {
+            self.mp = self.m;
+            let d = data();
+            for i in 0..N {
+                d.hp[i] = dev(d.h[i]).min(255) as u8;
+            }
+        }
+
+        /// The columns of device row `y` it prints: 0..a and b..W (a >= b: the whole row). Between
+        /// the top's and the foot's rows, at each side as far as it reaches there now or as
+        /// printed; `whole`: all the band the app's frames left to it.
+        pub fn spans(&self, y: u32, whole: bool) -> (u32, u32) {
+            let (f, w, h) = (self.frame(), (W * SCALE) as u32, (H * SCALE) as u32);
+            if f == [0; 4] {
+                return (0, w);
+            }
+            if y < f[0] || y >= h - f[2] {
+                return (w, 0);
+            }
+            if whole {
+                return (f[3], w - f[1]);
+            }
+            let yl = (y as f32 + 0.5) / SCALE;
+            (side(B6 + H - R - yl), w - side(B2 + yl - R))
+        }
+
+        /// Between the corners' rows: how far in it reaches at the left and the right of device
+        /// row `y` (device px, less the half pixel to a pixel's middle).
+        pub fn sides(&self, y: u32) -> Option<(f32, f32)> {
+            if y < CORNER || y >= (H * SCALE) as u32 - CORNER || !self.on {
+                return None;
+            }
+            let (h, yl) = (&data().h, (y as f32 + 0.5) / SCALE);
+            Some((at(h, B6 + H - R - yl) * SCALE - 0.5, at(h, B2 + yl - R) * SCALE - 0.5))
+        }
+
+        /// How much of the device pixel (px, py) it covers, 0 to 1.
+        pub fn cover(&self, px: u32, py: u32) -> f32 {
+            let (s, depth) = place((px as f32 + 0.5) / SCALE, (py as f32 + 0.5) / SCALE);
+            let h = at(&data().h, s);
+            if !self.on || h <= 0.02 {
+                return 0.0;
+            }
+            // (past a corner's arc, as on it: where the liquid is thin there, it is thin there too)
+            ((h - depth.max(0.0)) * SCALE).clamp(0.0, 1.0)
         }
     }
 }
 
-/// The agent's edge over the app's top rows: the accent at the left, the print of what lies
-/// under (`ink`, `band_ink`) at the right. Only the dots that reach the pen's rows are worked out
-/// (a print composes a row at a time).
-pub fn paint_edge(p: &mut Pen<impl Hardware>, e: &edge::Edge, ink: u32) {
-    let ink = ink & 0x00ff_ffff;
-    let accent = colors::ACCENT & 0x00ff_ffff;
-    let (y0, y1) = (p.clip.y0 as f32, p.clip.y1 as f32);
-    // each dot drawn as it comes (no list of them: Display's stack is two pages)
-    e.each_near(y0, y1, |x, y, r, a, left| disc_rows(p, x, y, r, if left { accent } else { ink }, a, edge::ROWS as i32));
+/// The liquid edge over the pen's rows, in black.
+pub fn paint_edge(p: &mut Pen<impl Hardware>, e: &edge::Edge) {
+    if !e.visible() {
+        return;
+    }
+    let c = p.clip;
+    for py in c.y0..c.y1 {
+        // between the corners' rows each side is one height a row (device px)
+        let sides = e.sides(py);
+        let Some((first, row)) = p.span(py, c.x0, c.x1) else { continue };
+        for (i, px) in row.iter_mut().enumerate() {
+            let x = first + i as u32;
+            let k = match sides {
+                Some((l, r)) => if x < W / 2 { l - x as f32 } else { r - (W - 1 - x) as f32 }.clamp(0.0, 1.0),
+                None => e.cover(x, py),
+            };
+            if k > 0.0 {
+                *px = mix(*px, 0, k);
+            }
+        }
+    }
 }
 
 /// A dot, cut by the rows the edge owns.
@@ -882,10 +1080,9 @@ pub mod droplet {
     const HINT_BY: f32 = 10.0;
     /// The first beckon comes this long after it appears (agent.js `beckonAt = born + 1400`).
     const FIRST_BECKON: f32 = 1.4;
-    /// A press that moved less than this is a tap (the drag helper's slop, 3): it kicks the
-    /// liquid by TAP_KICK beckons (agent.js `onTap`).
+    /// A press that moved less than this is a tap (the drag helper's slop, 3): it opens the
+    /// agent's page (the owner, 8 December: the dots back, and a tap opens it).
     const TAP_SLOP: f32 = 3.0;
-    const TAP_KICK: f32 = 1.4;
     /// Springs come to rest within these of their place, in the value's own units (position
     /// px and px/s; the pour's progress and progress/s), never a share of the target.
     const PX: (f32, f32) = (0.01, 0.1);
@@ -913,6 +1110,8 @@ pub mod droplet {
     const WOBBLE: (f32, f32) = (0.5, 0.42);
     /// Its own shape's spring (it comes, it returns).
     const SHAPE: (f32, f32) = (0.34, 0.62);
+    /// With the liquid edge as its form (interactions `droplet.calm`): critically damped.
+    const CALM: (f32, f32) = (0.6, 1.0);
     /// Pulled: its middle follows the finger along the edge by FOLLOWS, the plateau grows by a
     /// quarter of the pull.
     const FOLLOWS: f32 = 0.5;
@@ -1036,6 +1235,20 @@ pub mod droplet {
             }
             self.o * shoulder_at(1.0 - (d - self.half) / self.sh.max(0.01))
         }
+
+        /// The same with its shoulders `k` × longer, carried on smoothly under the edge past its
+        /// foot (os/edge.js, round 37 p and q): what the liquid edge joins.
+        pub fn profile(&self, a: f32, k: f32) -> f32 {
+            if self.o < 0.3 {
+                return -1e3;
+            }
+            let (r, sh) = ((a - self.cy).abs() - self.half, self.sh * k);
+            if r < sh {
+                return Outline { sh, ..*self }.at(a);
+            }
+            let e = r - sh;
+            if e < 20.0 { -0.015 * e * e } else { -6.0 - 0.6 * (e - 20.0) }
+        }
     }
 
     /// (Copied as it was printed: Display gives back what that print covered as it moves.)
@@ -1095,6 +1308,14 @@ pub mod droplet {
         beckon_in: f32,
         /// The tone of the agent's screen, which the droplet's black gives way to as it pours.
         pub tone: u32,
+        /// The liquid edge is its form (it pours out of it, or is out): it does not beckon, and it
+        /// comes out and settles on the critically damped CALM spring, at its own length, never
+        /// past its place and back (interactions `drop.calm`, os/agent.js `show`: `out.to(G().out,
+        /// { spring: N.calm })`).
+        pub calm: bool,
+        /// Its three dots' ink: the accent, or white in Studio (os/looks.css `[data-form="studio"]
+        /// .os-drop circle { fill: #ffffff }`).
+        pub dots_ink: u32,
     }
 
     /// One shoulder's curve at parameter `u` (0 at the edge, 1 at the plateau): how far out it
@@ -1166,7 +1387,7 @@ pub mod droplet {
                 pour: Spr::at(0.0), from: (0.0, 0.0, KEY_Y, SIDE.shoulder), alpha: 1.0, arrived: false, fade_t: 0.0, late: false,
                 close_t: 0.0, going: false, waiting: false, close_p: 1.0, close_tau: CLOSE_TAU, lip_base: 1.0, page_wait: false, leaving: false, leave_t: 0.0, leave_tau: CLOSE_TAU, leave_from: (0.0, 0.0),
                 hint: Spr::at(0.0), answered: false, start: (0.0, 0.0), held_cy: KEY_Y,
-                pull: 0.0, moved: 0.0, last: (0.0, 0.0), speed: 0.0, t: 0.0, beckon_in: BECKON_EVERY, tone: 0xff00_0000,
+                pull: 0.0, moved: 0.0, last: (0.0, 0.0), speed: 0.0, t: 0.0, beckon_in: BECKON_EVERY, tone: 0xff00_0000, calm: false, dots_ink: super::DOTS_ACCENT,
             }
         }
 
@@ -1189,7 +1410,7 @@ pub mod droplet {
         /// its clock and whether the agent had answered.
         fn fresh(&self) -> Droplet {
             let mut d = Droplet::new();
-            (d.tone, d.top, d.t, d.answered) = (self.tone, self.top, self.t, self.answered);
+            (d.tone, d.top, d.t, d.answered, d.calm, d.dots_ink) = (self.tone, self.top, self.t, self.answered, self.calm, self.dots_ink);
             d
         }
 
@@ -1238,7 +1459,10 @@ pub mod droplet {
             self.phase = SHOWN;
             self.cy = Spr::at(g.mid);
             self.held_cy = g.mid;
-            self.plateau = Spr { x: g.plateau * 1.7, v: 0.0, to: g.plateau };
+            // (9 Dec, the owner: "when it goes down from inactive to active ... at the end it just
+            // goes back into the edge, not smoothly") with the liquid edge it comes out at its own
+            // length on the calm spring: no bulge gathering in, no going past its place and back
+            self.plateau = if self.calm { Spr::at(g.plateau) } else { Spr { x: g.plateau * 1.7, v: 0.0, to: g.plateau } };
             self.out.to = g.out;
             self.beckon_in = FIRST_BECKON;
         }
@@ -1544,7 +1768,8 @@ pub mod droplet {
             let g = self.g();
             self.forget(t);
             // (os/agent.js: pulled `commit − out` from where it stands, or flicked in)
-            if self.pull >= COMMIT - g.out || self.speed >= FLICK {
+            // (a tap opens it too, os/agent.js: the dots say it can be opened)
+            if self.pull >= COMMIT - g.out || self.speed >= FLICK || self.moved < TAP_SLOP {
                 self.launch();
                 return OPEN;
             }
@@ -1559,11 +1784,6 @@ pub mod droplet {
             self.plateau.to = g.plateau;
             self.cy.to = g.mid;
             self.beckon_in = BECKON_EVERY;
-            if self.moved < TAP_SLOP {
-                // a tap: it is kicked in as by a beckon, stronger (agent.js onTap)
-                self.out.v = 0.0;
-                self.wobble.v += TAP_KICK * BECKON;
-            }
             NOTHING
         }
 
@@ -1668,8 +1888,9 @@ pub mod droplet {
                     self.fade_t = 0.0;
                 }
             } else {
-                moving |= self.out.step(dt, SHAPE, PX);
-                moving |= self.plateau.step(dt, SHAPE, PX);
+                let shape = if self.calm { CALM } else { SHAPE };
+                moving |= self.out.step(dt, shape, PX);
+                moving |= self.plateau.step(dt, shape, PX);
                 moving |= self.cy.step(dt, SHAPE, PX);
                 moving |= self.wobble.step(dt, WOBBLE, PX);
                 moving |= self.hint.step(dt, HINT, PX);
@@ -1681,7 +1902,7 @@ pub mod droplet {
                 if self.phase == SHOWN {
                     // it says it can be pulled: once every few seconds it bulges in
                     self.beckon_in -= dt;
-                    if self.beckon_in <= 0.0 {
+                    if self.beckon_in <= 0.0 && !self.calm {
                         self.beckon_in = BECKON_EVERY;
                         self.wobble.v += BECKON;
                     }
@@ -1824,8 +2045,11 @@ fn mix_w(a: u32, b: u32, w: u32) -> u32 {
 /// each row a span from the edge, its inner end the only pixel mixed by its cover; at the top each
 /// column one (`cols`: its reach, `reach_columns`); then its three dots in the accent. Translucent
 /// (the page seen through it), every pixel is mixed by one integer weight.
-pub fn paint_droplet(p: &mut Pen<impl Hardware>, d: &droplet::Droplet, o: &droplet::Outline, cols: Option<&[f32]>, dots: bool) {
+/// `body`: false while the liquid edge holds it (one outline, drawn by the edge: os/edge.js
+/// `data-holds`, the droplet keeps only its dots).
+pub fn paint_droplet(p: &mut Pen<impl Hardware>, d: &droplet::Droplet, o: &droplet::Outline, cols: Option<&[f32]>, dots: bool, body: bool) {
     let (x0, y0, x1, y1) = d.bounds();
+    let y1 = if body { y1 } else { y0 };
     let colour = d.colour() & 0x00ff_ffff;
     let alpha = d.alpha();
     if alpha <= 0.0 || !d.visible() {
@@ -1870,8 +2094,8 @@ pub fn paint_droplet(p: &mut Pen<impl Hardware>, d: &droplet::Droplet, o: &dropl
         }
     }
     if dots {
-        let accent = colors::ACCENT & 0x00ff_ffff;
-        d.dots(|cx, cy, r| disc_rows(p, cx, cy, r, accent, 1.0, super::H as i32));
+        let ink = d.dots_ink & 0x00ff_ffff;
+        d.dots(|cx, cy, r| disc_rows(p, cx, cy, r, ink, 1.0, super::H as i32));
     }
 }
 

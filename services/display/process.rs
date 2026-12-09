@@ -272,6 +272,12 @@ struct Board {
     zc_flips: u32,
     gpu_blits: u32,
     fg_boot_layer0: u32,
+    /// (9 Dec) The backlight Settings asked for last (percent, bits 0-7), whether this board
+    /// drove the panel with it (bit 8: the G Pure's DCS 0x51; the G Play does not yet), and how
+    /// often it was asked (bits 16-31): status word 443.
+    lit: u32,
+    /// (9 Dec) What the last backlight command came to on the G Play (`fg_dcs_brightness`).
+    lit_dsi: u32,
 }
 
 fn mdss_r32(addr: usize) -> u32 {
@@ -284,6 +290,76 @@ fn mdss_w32(addr: usize, val: u32) {
     unsafe {
         core::arch::asm!("dsb sy");
     }
+}
+
+/// The G Play's DSI0, 6G layout (Linux msm dsi.xml offsets + 4).
+const FG_DSI_CTRL: usize = 0x004;
+const FG_DSI_CMD_DMA_CTRL: usize = 0x03c;
+const FG_DSI_DMA_BASE: usize = 0x048;
+const FG_DSI_DMA_LEN: usize = 0x04c;
+const FG_DSI_ACK_ERR_STATUS: usize = 0x068;
+const FG_DSI_TRIG_CTRL: usize = 0x084;
+const FG_DSI_TRIG_DMA: usize = 0x090;
+/// Where the command packet stands: scanout 0 past its 720 x 1600 x 4 pixels (0x465000), still in
+/// the 64 KiB window mapped to Display and in the MDSS's 1:1 read-only view (loader.c, apps-smmu CB3).
+const FG_DSI_PACKET_OFF: usize = 0x46_8000;
+/// The panels' brightest and dimmest levels (stock dtbo).
+const FG_BL_MAX: u32 = 0x665;
+const FG_BL_MIN: u32 = 9;
+
+/// DCS 0x51 with `percent` of the panel's levels (0: dark), sent once; what it came to, for the
+/// status page: the level (bits 0-11), bit 12 sent, bit 13 done (CMD_DMA_DONE seen), bits 16-31
+/// the controller's ack/error status after it.
+#[cfg(fogona_board)]
+fn fg_dcs_brightness(percent: u32) -> u32 {
+    let lvl = if percent == 0 { 0 } else { (FG_BL_MIN + (percent * (FG_BL_MAX - FG_BL_MIN) + 50) / 100).min(FG_BL_MAX) };
+    // MSM's command format in memory: word count low and high, the data type (DCS long write
+    // 0x39), then bit 7 the last packet and bit 6 a long one; the payload; 0xff to the word
+    let w0 = 3 | (0x39 << 16) | (0xc0 << 24);
+    let w1 = 0x51 | ((lvl >> 8) & 0xff) << 8 | (lvl & 0xff) << 16 | 0xff << 24;
+    let packet = SCANOUT + FG_DSI_PACKET_OFF;
+    unsafe {
+        (packet as *mut u32).write_volatile(w0);
+        ((packet + 4) as *mut u32).write_volatile(w1);
+        #[cfg(target_arch = "aarch64")]
+        core::arch::asm!("dsb sy");
+    }
+    let ctrl = mdss_r32(FG_DSI0 + FG_DSI_CTRL);
+    let trig = mdss_r32(FG_DSI0 + FG_DSI_TRIG_CTRL);
+    let dma = mdss_r32(FG_DSI0 + FG_DSI_CMD_DMA_CTRL);
+    let ic = mdss_r32(FG_DSI0 + DSI_INT_CTRL);
+    // the done flag cleared (it is written 1 to clear; the masks kept as they are)
+    mdss_w32(FG_DSI0 + DSI_INT_CTRL, (ic & 0x0222_0202) | 1);
+    // the command engine beside video, for this one transfer (dsi_host.c xfer_prepare)
+    mdss_w32(FG_DSI0 + FG_DSI_CTRL, ctrl | (1 << 2) | 1);
+    // triggered by software, never inside a frame (BLOCK_DMA_WITHIN_FRAME)
+    mdss_w32(FG_DSI0 + FG_DSI_TRIG_CTRL, (trig & !7) | 4 | (1 << 12));
+    // from memory, at high speed
+    mdss_w32(FG_DSI0 + FG_DSI_CMD_DMA_CTRL, (dma & !(1 << 26)) | (1 << 28));
+    mdss_w32(FG_DSI0 + FG_DSI_DMA_BASE, FG_SCANOUT_PA[0] + FG_DSI_PACKET_OFF as u32);
+    mdss_w32(FG_DSI0 + FG_DSI_DMA_LEN, 8);
+    mdss_w32(FG_DSI0 + FG_DSI_TRIG_DMA, 1);
+    // done within two frames, or given up
+    let mut done = false;
+    for _ in 0..40_000 {
+        if mdss_r32(FG_DSI0 + DSI_INT_CTRL) & 1 != 0 {
+            done = true;
+            break;
+        }
+        core::hint::spin_loop();
+    }
+    let ack = mdss_r32(FG_DSI0 + FG_DSI_ACK_ERR_STATUS);
+    let ic2 = mdss_r32(FG_DSI0 + DSI_INT_CTRL);
+    mdss_w32(FG_DSI0 + DSI_INT_CTRL, (ic2 & 0x0222_0202) | 1);
+    // the controller as it was
+    mdss_w32(FG_DSI0 + FG_DSI_CMD_DMA_CTRL, dma);
+    mdss_w32(FG_DSI0 + FG_DSI_TRIG_CTRL, trig);
+    mdss_w32(FG_DSI0 + FG_DSI_CTRL, ctrl);
+    lvl & 0xfff | 1 << 12 | (done as u32) << 13 | (ack & 0xffff) << 16
+}
+#[cfg(not(fogona_board))]
+fn fg_dcs_brightness(_percent: u32) -> u32 {
+    0
 }
 
 fn fg_clear_stray_mdss_irqs() {
@@ -708,6 +784,10 @@ impl Board {
         // Words 441-442: Fogona zero-copy VSync flips and GPU 2D blit count.
         put(441, self.zc_flips);
         put(442, self.gpu_blits);
+        // Word 443: the backlight asked for (`set_brightness`).
+        put(443, self.lit);
+        // Word 444: the G Play's last backlight command: its level, done, the panel's ack/error.
+        put(444, self.lit_dsi);
         for (i, w) in d.comp.budget.words().iter().enumerate() {
             put(5 + i, *w);
         }
@@ -1108,6 +1188,25 @@ impl Hardware for Board {
         }
     }
     fn set_brightness(&mut self, percent: u8) {
+        // (9 Dec, the owner: "we have a slider but you can't control the display brightness on
+        // the phone yet") Settings' slider reaches here on every board (Settings › Display, sys
+        // `brightness N`, SCREEN_BRIGHTNESS, the compositor's `set_brightness`; also 0 when the
+        // screen goes off and the kept value when it comes on): what was asked is kept for the
+        // status page, word 443, read over USB (`moto-package display-status`).
+        let asks = (self.lit >> 16).wrapping_add(1) & 0xffff;
+        self.lit = percent.min(100) as u32 | (cfg!(moto_board) as u32) << 8 | asks << 16;
+        if cfg!(fogona_board) {
+            // Moto G Play 2024 (9 Dec): every panel the stock dtbo lists for it (icnl9916c tm,
+            // nt36528 csot, ili9883c txd) sets its backlight by DCS 0x51 (WRDISBV), two bytes,
+            // levels 9..0x665 (`qcom,mdss-dsi-bl-pmic-control-type = "bl_ctrl_dcs"`,
+            // `qcom,mdss-dsi-bl-max-level`). It goes out as Linux's msm DSI sends a command in
+            // video mode (dsi_host.c, the 6G register map: dsi.xml + 4): the packet in memory the
+            // MDSS reads 1:1 (the tail of scanout 0, past its pixels, which nothing shows), the
+            // command engine on beside video for the one transfer, triggered by software and held
+            // to the blanking, then the controller as it was.
+            self.lit_dsi = fg_dcs_brightness(percent.min(100) as u32);
+            return;
+        }
         if !cfg!(moto_board) {
             return;
         }
@@ -1549,6 +1648,8 @@ pub fn run() -> ! {
         zc_flips: 0,
         gpu_blits: 0,
         fg_boot_layer0: (1 << 24) | (2 << 0),
+        lit: 0,
+        lit_dsi: 0,
     };
     board.probe();
     // The beam's registers and its burst (4 ms), once, before anything is

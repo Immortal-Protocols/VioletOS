@@ -1,0 +1,3 @@
+https://wttr.in/Berlin	Berlin
+https://violet.dev/	Violet OS
+https://en.wikipedia.org/wiki/Seed_bank	Seed bank

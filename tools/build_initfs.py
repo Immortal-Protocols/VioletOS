@@ -246,7 +246,11 @@ def cargo_build_env(arch):
         f"AR_{key}": str(bins[0] / "llvm-ar"),
         f"CFLAGS_{key}": f"{a['cflags']} {remap_c}".strip(),
         f"CARGO_TARGET_{key.upper()}_LINKER": str(lld),
-        "CARGO_ENCODED_RUSTFLAGS": "\x1f".join(map(str, ["-C", "linker-flavor=ld.lld", *a["cpu"], *pie_flags(rustc, seal=seal, arch=arch), *remap_rust])),
+        # (9 Dec) no unwind tables: the apps abort on a panic (tools/no-unwind.ld)
+        "CARGO_ENCODED_RUSTFLAGS": "\x1f".join(map(str, [
+            "-C", "linker-flavor=ld.lld", *a["cpu"], *pie_flags(rustc, seal=seal, arch=arch),
+            *remap_rust, "-C", f"link-arg=-T{ROOT / 'tools/no-unwind.ld'}",
+        ])),
         "CARGO_TARGET_DIR": str(ROOT / "build/open-cargo"),
         "RUSTC": str(rustc),
     })
@@ -537,6 +541,18 @@ def musl_loader(arch="aarch32"):
     return lib
 
 
+def stripped(lib):
+    """(9 Dec) musl's libc.so without its static symbol table (.symtab, .strtab: 249 KB, 55 KB
+    gzipped in the boot image); its dynamic symbols, which the loader and the programs it starts
+    use, stay."""
+    sys.path.insert(0, str(ROOT / "tools"))
+    import build_python
+    strip = build_python.ndk_bin() / "llvm-strip"
+    out = lib.with_name(lib.name + ".stripped")
+    subprocess.run([strip, "--strip-all", lib, "-o", out], check=True)
+    return out.read_bytes()
+
+
 def build_c_dynamic(folder, out, arch="aarch32"):
     """A C program linked against musl's libc.so, run by /lib/ld-musl-armhf.so.1
     (a folder with a file named "dynamic"; only with VIOLET_OPEN_LDSO=1)."""
@@ -606,12 +622,15 @@ def root_certificates():
 
 
 # An app's manifest: what it may use (runtime/open/policy.rs). "caps:" names
-# capabilities, "data:" files directly in /data it shares; '#' starts a comment.
+# capabilities, "data:" files directly in /data it shares, "why:" why it asks
+# for them in its own words (a sentence Studio's prompt prints under the
+# question: runtime/open/sysui.rs `manifest_why`); '#' starts a comment.
 # An app without one gets only its own /data, the screen and touch.
 MANIFEST = "manifest.txt"
 CAPS = ("net", "audio-out", "mic", "bluetooth", "camera", "hci", "wifi-admin", "system", "install-apps", "biometrics", "location", "llm")
 SHARE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,22}")
 SERVE = ("apps", "lan")
+WHY = 96
 
 
 def read_manifest(text, where, others=()):
@@ -624,8 +643,16 @@ def read_manifest(text, where, others=()):
             continue
         key, sep, rest = line.partition(":")
         words = rest.replace(",", " ").split()
-        if not sep or key.strip() not in ("caps", "data", "tmp", "serve"):
-            raise SystemExit(f"{where}:{n}: expected 'caps: ...', 'data: ...', 'tmp: ...' or 'serve: ...'")
+        if not sep or key.strip() not in ("caps", "data", "tmp", "serve", "why"):
+            raise SystemExit(f"{where}:{n}: expected 'caps: ...', 'data: ...', 'tmp: ...', 'serve: ...' or 'why: ...'")
+        if key.strip() == "why":
+            # as written (its commas too): what Display's prompt type has, ASCII, ’ and ·
+            why = " ".join(rest.split())
+            bad = sorted({c for c in why if not (" " <= c <= "~" or c in "\u2019\u00b7")})
+            if not why or bad or len(why) > WHY:
+                raise SystemExit(f"{where}:{n}: why: is one sentence of at most {WHY} characters in ASCII, ’ and · (got {bad or len(why)})")
+            out.append(f"why: {why}")
+            continue
         if key.strip() == "serve":
             # Who its sockets serve (runtime/open/loopback.rs serve_words):
             # other apps over loopback, and the network on the wildcard.
@@ -834,6 +861,9 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
         for ff in font_futs:
             k, v = ff.result()
             files[k] = v
+        # (8 Dec) the marker pictures, flattened (tools/import_faceplate.py marks): read at start, as the fonts
+        for asset in sorted((ROOT / "apps/lib/violet/marks").glob("*.bin")):
+            files[f"etc/marks/{asset.name}"] = (asset.read_bytes(), 0o100444)
 
         fixed_ok = set()
         for _, af in app_futs:
@@ -861,7 +891,6 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
                 for app in active_apps:
                     if app.name != "ladybird" and (app / "Cargo.toml").exists():
                         files[f"apps/{app.name}"] = ((cargo_out / cargo_package(app)).read_bytes(), 0o100755)
-
     # Ship the handoff's offline region by default: Lastbook's own map set, the centre of
     # Berlin (Faceplate round 23). A regional Lastbook import can replace it without changing
     # the apps (VIOLET_LASTBOOK_MAP: a .vmap, or a Lastbook map database that is packed here;
@@ -917,7 +946,7 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
         files.update(runtime_files(arch))
     # musl's dynamic loader, for dynamically linked programs (make test-abi).
     if os.environ.get("VIOLET_OPEN_LDSO") == "1":
-        files[ARCHES[arch]["loader"]] = (musl_loader(arch).read_bytes(), 0o100755)
+        files[ARCHES[arch]["loader"]] = (stripped(musl_loader(arch)), 0o100755)
     # The loader refuses programs that break W^X: fail here, not on the phone.
     # The release gate: every program is position-independent, so its code
     # moves on every start, and seals its RELRO. Only Go test programs

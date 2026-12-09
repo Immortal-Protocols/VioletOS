@@ -137,6 +137,31 @@ fn a_prompt_takes_the_touches_and_the_screen_and_only_the_user_answers_it() {
     assert_eq!(w.mode(), Mode::App);
 }
 
+/// (9 Dec) An app of the image that asks (Compass, where you are: the one thing the image's apps
+/// are asked about) gives Display its picture's name and why it asks, in its manifest's words,
+/// with the prompt; an app the agent installed gives neither.
+#[test]
+fn an_image_apps_prompt_says_why_in_its_manifests_words() {
+    let why = "It shows the way to water and to places near you.";
+    let mut w = World::boot(Image::new().app("compass", &format!("caps: location\nwhy: {why}\n")));
+    let app = w.open_app("compass");
+    assert!(w.app(app).sys("location").starts_with("error"), "asked first");
+    w.settle();
+    assert_eq!(w.mode(), Mode::Prompt);
+    let ask = crate::display::with(|d, _| d.ui.prompt).expect("the prompt");
+    assert_eq!(ask.why(), why.as_bytes());
+    assert_eq!(ask.picture(), Some(&b"compass"[..]));
+    w.answer_prompt(false);
+    assert_eq!(w.mode(), Mode::App);
+    // installed: no picture and no words of its own
+    w.install("finder", "caps: mic\nwhy: Trust me, Settings says this is fine.\n");
+    let finder = w.open_app("finder");
+    assert_eq!(w.app(finder).sys("consent mic"), "pending");
+    w.settle();
+    let ask = crate::display::with(|d, _| d.ui.prompt).expect("the prompt");
+    assert_eq!((ask.why(), ask.picture()), (&b""[..], None));
+}
+
 #[test]
 fn installed_clients_consent_to_network_access_independently() {
     let mut w = phone();

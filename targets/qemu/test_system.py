@@ -280,7 +280,7 @@ until("Updates opens", lambda: "settings: updates, system=Some(%s)" % os.environ
 def install(name, expect, timeout):
     before = everything().count("settings: update ")
     open(SERVE, "w").write(name)
-    tap(360, 955)  # Download and install
+    tap(360, 1400)  # Download and install: in Studio the black card at the foot of Updates
     until(f"{name}: {expect}", lambda: everything().count("settings: update ") > before and expect in everything()[-4000:], timeout)
     print(f"update: {name}: {expect}", file=sys.stderr)
 # The supervisor's own check (verify.rs ota_verify, called by supervisor.c

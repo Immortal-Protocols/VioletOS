@@ -77,8 +77,72 @@ pub fn parse_uses(text: &str) -> Option<[bool; MAY.len()]> {
 pub fn uses_command(name: &str) -> String {
     format!("consents {name}")
 }
+/// Off takes the answer back; on lets the application ask again the next time it needs it
+/// (only the system's prompt allows: runtime/open/manifest.rs `consent_set`).
 pub fn may_command(name: &str, cap: &str, allow: bool) -> String {
-    format!("consent-set {name} {cap} {}", if allow { "allow" } else { "deny" })
+    format!("consent-set {name} {cap} {}", if allow { "ask" } else { "deny" })
+}
+
+/// The eight things the system asks the person for (system/compositor/trusted.rs `cap_words`),
+/// as Settings › Privacy names its groups (faceplate settings.js `privacy`, 9 Dec): the
+/// runtime's word for each, the group's name.
+pub const PRIVACY: [(&str, &str); 8] = [
+    ("location", "Where you are"),
+    ("mic", "Microphone"),
+    ("camera", "Camera"),
+    ("net", "The internet"),
+    ("bluetooth", "Bluetooth"),
+    ("install-apps", "Install apps"),
+    ("jit", "Run code it writes"),
+    ("llm", "The paired agent"),
+];
+
+/// One application's answer for one of `PRIVACY`: allowed, or taken back (refused).
+#[derive(Clone, PartialEq, Debug)]
+pub struct Consent {
+    pub name: String,
+    pub title: String,
+    pub cap: &'static str,
+    pub allow: bool,
+}
+
+/// The name a built-in application goes by (its folder's name is not always its name).
+pub fn app_title(name: &str, installed: &[Installed]) -> String {
+    if let Some(a) = installed.iter().find(|a| a.name == name) {
+        return a.title.clone();
+    }
+    match name {
+        "faceplate-notes" | "notes" => "Notes".into(),
+        "myviolet" => "My Violet".into(),
+        _ => {
+            let mut c = name.chars();
+            c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+        }
+    }
+}
+
+/// The runtime's answer to "consents" (manifest.rs `consents`): a line for each application,
+/// "NAME CAP=allow|deny|ask …", or "none". Only what was answered is kept (an ask still
+/// waiting is no answer), in the order the system lists them (the applications installed first).
+/// None when the system has no such verb.
+pub fn parse_consents(text: &str, installed: &[Installed]) -> Option<Vec<Consent>> {
+    let text = text.trim();
+    if text.is_empty() || text.starts_with("error") || text == "ok" {
+        return None;
+    }
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let mut words = line.split_whitespace();
+        let Some(name) = words.next().filter(|n| *n != "none") else { continue };
+        for w in words {
+            let Some((cap, answer)) = w.split_once('=') else { continue };
+            let Some(&(cap, _)) = PRIVACY.iter().find(|(c, _)| *c == cap) else { continue };
+            if answer == "allow" || answer == "deny" {
+                out.push(Consent { name: name.into(), title: app_title(name, installed), cap, allow: answer == "allow" });
+            }
+        }
+    }
+    Some(out)
 }
 
 /// What the shield does (handset.js `shieldmode`, round 26): its words in the segmented
@@ -154,6 +218,13 @@ pub struct Status {
     pub cell_clat: bool,
     pub cell_ipv4: String,
     pub cell_iccid: String,
+    /// Wi-Fi is joined to a network.
+    pub wifi_up: bool,
+    /// The connection test (Settings › Mobile data › Test the connection) as it stands.
+    pub net: super::nettest::Outcome,
+    /// Every application's answers to the system's questions (Settings › Privacy), read while
+    /// that page is open; None while the system has not said.
+    pub consents: Option<Vec<Consent>>,
 }
 
 /// The days and months as Faceplate's Date and time page writes them (en-GB, lowercase by
@@ -287,7 +358,21 @@ mod tests {
         assert_eq!(parse_uses("net=allow location=deny mic=ask install-apps=allow\n"), Some([true, false, false, false, false, true]));
         assert_eq!(parse_uses("error unknown command\n"), None);
         assert_eq!(parse_uses(""), None);
-        assert_eq!(may_command("weather", "mic", true), "consent-set weather mic allow");
+        assert_eq!(may_command("weather", "mic", true), "consent-set weather mic ask");
+        assert_eq!(may_command("weather", "mic", false), "consent-set weather mic deny");
+    }
+
+    /// Settings › Privacy reads every application's answers: allowed and taken back are kept,
+    /// an ask still waiting is not; built-in applications are called by their names.
+    #[test]
+    fn who_was_allowed_what_is_read_from_the_answer() {
+        let installed = parse_installed("rounds\t2048\tRounds\n");
+        let all = parse_consents("compass location=allow\nrounds net=allow jit=deny llm=ask\nfaceplate-notes llm=allow\n", &installed).unwrap();
+        let seen: Vec<(&str, &str, bool)> = all.iter().map(|c| (c.title.as_str(), c.cap, c.allow)).collect();
+        assert_eq!(seen, [("Compass", "location", true), ("Rounds", "net", true), ("Rounds", "jit", false), ("Notes", "llm", true)]);
+        assert_eq!(parse_consents("none\n", &installed), Some(vec![]));
+        assert_eq!(parse_consents("error unknown command\n", &installed), None);
+        assert_eq!(parse_consents("ok", &installed), None, "a system that does not know the verb");
     }
 
     #[test]

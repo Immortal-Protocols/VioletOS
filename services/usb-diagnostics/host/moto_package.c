@@ -239,6 +239,9 @@ int main(int argc,char **argv) {
                 }
                 if (W(440)) printf("confinement probe of %08x: faults before ST1 %08x VA %08x PA %08x ID %08x, after ST1 %08x VA %08x PA %08x ID %08x\n",
                        W(440),W(432),W(433),W(434),W(435),W(436),W(437),W(438),W(439));
+                // (9 Dec) word 443: the backlight Settings asked for last, whether the board drove
+                // the panel with it, and how often it was asked (process.rs set_brightness)
+                if (W(443)>>16) printf("backlight asked %u%% (%s), %u times\n",W(443)&0xff,W(443)&0x100?"sent to the panel":"NOT driven on this board yet",W(443)>>16);
                 const char *names[]={"OVL0 0x000","OVL0 0xf40","OVL0 0x200","larb0 0x000","larb0 0x380","M4U 0x000","M4U 0x100",
                                      "at start: M4U 0x000","at start: sysirq 0xa80","at start: larb0 0x380"};
                 const unsigned at[]={16,144,176,240,256,272,336,368,400,420}, count[]={128,32,64,16,16,64,32,32,20,8};

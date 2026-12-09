@@ -41,9 +41,18 @@ impl Runtime {
             }
             match self.power.key.update(key.value & 1 != 0, key.arg, now, !self.power.asleep) {
                 Some(Press::Short) if self.power.asleep => self.screen_on(),
+                // (9 Dec, the owner: "to close the agent you should just need to press the button again
+                // once: while the agent is on you can't put the phone out until you close the agent
+                // first and then tap again") a press while the agent is on sends it away
+                Some(Press::Short) if self.agent_on() => {
+                    let verb = self.toggle_agent_voice_call(now);
+                    log!("power key pressed: the agent goes ({verb})");
+                }
                 Some(Press::Short) => self.screen_off(),
-                Some(Press::Double) => self.power_double(now),
-                Some(Press::Long) => self.power_sheet(),
+                // (9 Dec, the owner: a press turns the screen on or off, a hold brings the agent at
+                // once, two presses power off; os/interactions.js powerKey)
+                Some(Press::Double) => self.power_sheet(),
+                Some(Press::Long) => self.power_hold(now),
                 None => {}
             }
             return;
@@ -111,8 +120,10 @@ impl Runtime {
         request(EXECUTE, POWER, 0);
     }
 
-    /// Double-press of the power key: toggle the live Agent voice call (start or end).
-    fn power_double(&mut self, now: u64) {
+    /// The power key held (LONG_NS): the live Agent voice call starts at that moment, before
+    /// the key is let go; held again while it is on, nothing more (it is ended from its own
+    /// screen or by swiping it away).
+    fn power_hold(&mut self, now: u64) {
         if self.power.asleep {
             self.screen_on();
         }
@@ -125,10 +136,10 @@ impl Runtime {
         // one (the owner, 3 December: the pairing screen there meant the agent could not be
         // tested). It cannot answer until a Mac is paired; the pairing page is in Settings.
         if !paired && cfg!(band_over_app) {
-            log!("power key double-pressed: agent unpaired, its edge comes all the same");
+            log!("power key held: agent unpaired, its edge comes all the same");
         }
         if !paired && !cfg!(band_over_app) {
-            log!("power key double-pressed: agent unpaired, opening agent");
+            log!("power key held: agent unpaired, opening agent");
             if let Some(n) = (0..super::MAX_APPS)
                 .find(|&n| self.apps[n].as_ref().is_some_and(|a| a.path == super::appstore::INSTALLER))
             {
@@ -151,17 +162,17 @@ impl Runtime {
             .any(|n| self.apps[n].as_ref().is_some_and(|a| a.path == super::appstore::INSTALLER));
         if !agent_running && self.fs.stat(super::appstore::INSTALLER).is_some() {
             match self.launch(super::appstore::INSTALLER, &[], None) {
-                Ok(_) => log!("power key double-pressed: started agent in background"),
+                Ok(_) => log!("power key held: started agent in background"),
                 Err(e) => {
-                    log!("power key double-pressed: could not start agent: {}", e);
+                    log!("power key held: could not start agent: {}", e);
                     return;
                 }
             }
         }
-        self.toggle_agent_voice_call(now);
+        self.summon_agent_voice_call(now);
     }
 
-    /// The key was held: Home shows its power sheet (not over the lock screen,
+    /// Two presses: Home shows its power sheet (not over the lock screen,
     /// which owns the screen: there the press only turns the screen on).
     fn power_sheet(&mut self) {
         if self.power.asleep {

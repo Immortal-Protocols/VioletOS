@@ -412,6 +412,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "myviolet"
+version = "0.1.0"
+dependencies = [
+ "violet",
+]
+
+[[package]]
 name = "notes"
 version = "0.1.0"
 dependencies = [

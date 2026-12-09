@@ -59,18 +59,21 @@ pub const CAP_SCREEN_APP: u32 = 1 << 15;
 pub const PAIR_NUMERIC: u8 = 1;
 pub const PAIR_JUST_WORKS: u8 = 2;
 pub const PAIR_PASSKEY: u8 = 3;
+/// What a prompt asks an app to be allowed to do, the end of "Allow Compass to …?" (Faceplate
+/// os/system.js `allow`, 9 December: the phone's eight things as sentences; and the agent's two
+/// screen shares). The old look prints it in its capitals.
 pub fn cap_words(cap: u32) -> Option<&'static str> {
     Some(match cap {
-        CAP_INSTALL_APPS => "INSTALL APPS",
-        CAP_NET => "USE THE INTERNET",
-        CAP_MIC => "USE THE MICROPHONE",
-        CAP_CAMERA => "USE THE CAMERA",
-        CAP_BLUETOOTH => "USE BLUETOOTH",
-        CAP_JIT => "RUN CODE IT WRITES",
-        CAP_LLM => "USE THE PAIRED AGENT",
-        CAP_LOCATION => "Use your location",
-        CAP_SCREEN_ONCE => "SHARE THIS SCREEN ONCE",
-        CAP_SCREEN_APP => "SHARE THIS APP SCREEN",
+        CAP_INSTALL_APPS => "install apps",
+        CAP_NET => "use the internet",
+        CAP_MIC => "use the microphone",
+        CAP_CAMERA => "use the camera",
+        CAP_BLUETOOTH => "use Bluetooth",
+        CAP_JIT => "run code it writes",
+        CAP_LLM => "use the paired agent",
+        CAP_LOCATION => "use where you are",
+        CAP_SCREEN_ONCE => "share this screen once",
+        CAP_SCREEN_APP => "share this app's screen",
         _ => return None,
     })
 }
@@ -238,6 +241,13 @@ pub fn prompt_rect(button: u8) -> [u32; 4] {
 pub fn prompt_hit(x: i32, y: i32) -> Option<u8> {
     [DENY, ALLOW].into_iter().find(|&b| inside(prompt_rect(b), x, y))
 }
+/// Studio's keys (Faceplate os/system.js `allow` and `pairPrompt`): one under the other at the
+/// foot of the card, 4 apart, the one that allows first, 320 x 63 (device px: scale 2). (9 Dec) A
+/// pairing's are the Allow card's own (owner-pair): Pair where Allow is, Cancel where Don't allow.
+pub fn studio_rect(button: u8) -> [u32; 4] {
+    let (x, y, h) = (40, 1300, 126);
+    [x, if button == ALLOW { y } else { y + h + 8 }, WIDTH - 2 * x, h]
+}
 
 // The screenshot confirmation is above the outlying keypad keys and uses
 // different targets from ordinary permission and pairing prompts.
@@ -245,8 +255,9 @@ pub fn snapshot_rect(button: u8) -> [u32; 4] {
     [if button == ALLOW { 80 } else { 380 }, PROMPT_Y + 160, 260, 75]
 }
 
-pub fn snapshot_hit(x: i32, y: i32) -> Option<u8> {
-    [DENY, ALLOW].into_iter().find(|&b| inside(snapshot_rect(b), x, y))
+/// `studio`: the confirmation is Studio's card, its keys where an Allow prompt's are.
+pub fn snapshot_hit(x: i32, y: i32, studio: bool) -> Option<u8> {
+    [DENY, ALLOW].into_iter().find(|&b| inside(if studio { studio_rect(b) } else { snapshot_rect(b) }, x, y))
 }
 
 // ---- the passcode ----
@@ -703,6 +714,53 @@ impl Pass {
 
 /// The longest app name a prompt or the band shows.
 pub const TITLE: usize = 24;
+/// The longest reason a prompt gives, and the longest name of a picture (runtime/open/sysui.rs
+/// `manifest_why`, protocol SCREEN_PROMPT_WHY).
+pub const WHY: usize = 96;
+pub const PICTURE_NAME: usize = 16;
+
+/// What a prompt says besides its title, as the Open Runtime gives it just before the prompt
+/// (SCREEN_PROMPT_WHY): the name of the app's picture and why it asks, in Studio's type's codes
+/// (printable ASCII, 0x92 ’ and 0xb7 ·; anything else is left out).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Words {
+    pub pid: u32,
+    pub picture: [u8; PICTURE_NAME],
+    pub picture_len: usize,
+    pub why: [u8; WHY],
+    pub why_len: usize,
+}
+impl Words {
+    pub const NONE: Words = Words { pid: 0, picture: [0; PICTURE_NAME], picture_len: 0, why: [0; WHY], why_len: 0 };
+    /// Piece `k` of SCREEN_PROMPT_WHY for app `pid`: 0 the picture's name (and the words start
+    /// afresh), 1, 2 and 3 why's 32-byte pieces in turn; a piece for another app, or out of
+    /// turn, is not taken.
+    pub fn take(&mut self, pid: u32, k: u32, data: &[u8; 32]) -> bool {
+        let text = &data[..data.iter().position(|&b| b == 0).unwrap_or(32)];
+        if k == 0 {
+            *self = Words::NONE;
+            self.pid = pid;
+            for &b in text.iter().take(PICTURE_NAME) {
+                if b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_' {
+                    self.picture[self.picture_len] = b;
+                    self.picture_len += 1;
+                }
+            }
+            return true;
+        }
+        if pid == 0 || pid != self.pid || k > 3 || self.why_len > (k as usize - 1) * 32 {
+            return false;
+        }
+        self.why_len = self.why_len.max((k as usize - 1) * 32).min(WHY);
+        for &b in text {
+            if self.why_len < WHY && ((0x20..0x7f).contains(&b) || b == 0x92 || b == 0xb7) {
+                self.why[self.why_len] = b;
+                self.why_len += 1;
+            }
+        }
+        true
+    }
+}
 
 /// A prompt as Display shows it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -721,6 +779,8 @@ pub struct Ask {
     /// did (the Bluetooth service's pairing prompt). Only the asker may
     /// withdraw it, and its answer goes to the asker alone.
     pub by: u32,
+    /// The app's picture and why it asks (Studio's prompts).
+    pub words: Words,
 }
 impl Ask {
     /// The app's name as it may be drawn: the system font's letters only.
@@ -728,10 +788,11 @@ impl Ask {
         let mut title = [0u8; TITLE];
         let mut len = 0;
         for &b in name.iter().take_while(|&&b| b != 0).take(TITLE) {
-            title[len] = clean(b);
+            // (small letters kept for Studio's prompts; the old look prints capitals)
+            title[len] = if b.is_ascii_lowercase() { b } else { clean(b) };
             len += 1;
         }
-        Ask { pid, cap, title, len, installed, code: [0; 6], kind: 0, by: 0 }
+        Ask { pid, cap, title, len, installed, code: [0; 6], kind: 0, by: 0, words: Words::NONE }
     }
     /// A pairing prompt: the device's name, the digits and which prompt.
     pub fn pair(pid: u32, name: &[u8], code: &[u8], kind: u8) -> Ask {
@@ -744,6 +805,14 @@ impl Ask {
     }
     pub fn title(&self) -> &[u8] {
         &self.title[..self.len.min(TITLE)]
+    }
+    /// Why the app asks, in its own words (empty: it gave none).
+    pub fn why(&self) -> &[u8] {
+        &self.words.why[..self.words.why_len.min(WHY)]
+    }
+    /// The name of the app's picture, if it was given one.
+    pub fn picture(&self) -> Option<&[u8]> {
+        (self.words.picture_len > 0).then(|| &self.words.picture[..self.words.picture_len.min(PICTURE_NAME)])
     }
 }
 /// A byte as the trusted UI draws it: capitals, digits, space and `-./:`.
@@ -790,6 +859,8 @@ pub struct Ui {
     pub taps: Taps,
     /// The overlay `taps` was armed for (`arm`, when it is drawn).
     armed: Mode,
+    /// Prompts in Studio (the Open Runtime's SYNC: the look's `form`).
+    pub studio: bool,
 }
 
 /// What the band shows, to redraw it when any of it changes: the overlay,
@@ -802,7 +873,7 @@ pub fn band_key(mode: Mode, pid: u32, path: &[u8], indicators: u32) -> [u32; 4] 
 
 impl Ui {
     pub fn new() -> Ui {
-        Ui { pass: Pass::new(), prompt: None, snapshot_prompt: false, answer: None, answer_by: 0, answer_cap: 0, taps: Taps::default(), armed: Mode::App }
+        Ui { pass: Pass::new(), prompt: None, snapshot_prompt: false, answer: None, answer_by: 0, answer_cap: 0, taps: Taps::default(), armed: Mode::App, studio: false }
     }
     /// The overlay now up has just been drawn: its buttons arm from `now`.
     /// `held`: a finger is on the glass.
@@ -869,7 +940,10 @@ impl Ui {
         let target = match mode {
             Mode::Lock | Mode::Entry if self.pass.keyboard => kb_hit(x, y, mode == Mode::Entry),
             Mode::Lock | Mode::Entry => pad_hit(x, y, mode == Mode::Entry),
-            Mode::Prompt => prompt_hit(x, y),
+            Mode::Prompt => match self.prompt {
+                Some(_) if self.studio => [DENY, ALLOW].into_iter().find(|&b| inside(studio_rect(b), x, y)),
+                _ => prompt_hit(x, y),
+            },
             Mode::App => return 0,
         };
         // An overlay raised since the last was armed (and not drawn yet):

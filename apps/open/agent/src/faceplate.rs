@@ -1,9 +1,15 @@
 use super::{dust, motion, Activity, Agent};
+#[path = "studio.rs"]
+mod studio;
+/// (9 Dec) the first run's card that pairs the phone with a Mac, over Home (os/pairsheet.js)
+#[path = "pairsheet.rs"]
+mod pairsheet;
+pub use pairsheet::Sheet;
 use std::cell::{Cell, RefCell};
 use std::time::Instant;
 use violet::{
     faceplate::{
-        self as fp,
+        self as fp, building,
         tokens,
         Typography,
     },
@@ -43,12 +49,27 @@ const ATTACH_MENU_ABOVE: f32 = ATTACH_MENU_H + 4.;
 pub struct Ring {
     pub dust: dust::Dust,
     points: usize,
+    /// (8 Dec) In Studio the ring is the companion's (violet::faceplate::ring, os/ring.js), of
+    /// these points.
+    pub glow: fp::ring::Ring,
+    glow_points: usize,
     drawn: std::time::Instant,
     shown: bool,
 }
 impl Ring {
     pub fn new(points: usize) -> Self {
-        Ring { dust: dust::Dust::new(points), points, drawn: std::time::Instant::now(), shown: false }
+        Self::with_glow(points, fp::ring::POINTS)
+    }
+    pub fn with_glow(points: usize, glow_points: usize) -> Self {
+        Ring { dust: dust::Dust::new(points), points, glow: fp::ring::Ring::new(glow_points), glow_points, drawn: std::time::Instant::now(), shown: false }
+    }
+    /// Draw it in a box `side` across whose top left is (x, y): Studio's ring, else the dust.
+    fn paint(&self, cv: &mut Canvas, x: f32, y: f32, side: f32, ink: u32) {
+        if studio::on() {
+            self.glow.draw(cv, x + side / 2., y + side / 2., side, ink)
+        } else {
+            self.dust.draw(cv, x, y, side, ink)
+        }
     }
     /// Move it on to `now` (the frame's time) in `mode` with the voice at `level`; it is about
     /// to be drawn. (Stepped on the frame's own time, a frame that draws only the ring and one
@@ -56,12 +77,17 @@ impl Ring {
     fn step(&mut self, mode: dust::Mode, level: f32, now: Instant) {
         if !self.shown {
             self.dust = dust::Dust::new(self.points);
+            self.glow = fp::ring::Ring::new(self.glow_points);
             self.drawn = now;
         }
         self.shown = true;
+        let dt = now.saturating_duration_since(self.drawn).as_secs_f32();
         self.dust.mode = mode;
         self.dust.push(level);
-        self.dust.advance(now.saturating_duration_since(self.drawn).as_secs_f32());
+        self.dust.advance(dt);
+        self.glow.set(studio::mode(mode));
+        self.glow.push(level);
+        self.glow.step(dt);
         self.drawn = now;
     }
     /// It is not on the screen: it rests until it comes again (with nothing of a voice left in
@@ -69,10 +95,12 @@ impl Ring {
     fn hide(&mut self) {
         self.shown = false;
         self.dust.rest();
+        self.glow.rest();
     }
-    /// It is on the screen and moves without news (`Dust::lively`).
+    /// It is on the screen and moves without news (`Dust::lively`; Studio's ring always turns
+    /// and breathes, as os/ring.js does, unless motion is reduced while it rests).
     fn lively(&self) -> bool {
-        self.shown && self.dust.lively()
+        self.shown && if studio::on() { self.glow.lively() } else { self.dust.lively() }
     }
 }
 /// The ring over the first words of an empty conversation: 128 across (`.ag-first`).
@@ -125,6 +153,10 @@ pub struct Touch {
     scrolling: bool,
     caught: bool,
     moved: bool,
+    /// (Studio) on the suggestions: how far they were scrolled sideways when it came down, and
+    /// whether it has taken them sideways.
+    tips: Option<f32>,
+    sideways: bool,
 }
 pub struct Composer {
     /// The ring over the first words of an empty conversation (round 25: the grille and the
@@ -181,6 +213,8 @@ pub struct Composer {
     /// only their squares are drawn (`parts`).
     pending_drawn: Cell<Option<RingDrawn>>,
     first_drawn: Cell<Option<RingDrawn>>,
+    /// (Studio) how far the suggestions are scrolled sideways (they snap to a suggestion's start).
+    tips: Cell<fp::spring::Glide>,
 }
 /// Where a ring of the conversation stood in the last whole frame: its box's top left and side,
 /// and the window that cuts it (logical px: x, y, w, h), whose corners are painted back over it
@@ -192,12 +226,15 @@ struct RingDrawn {
     side: f32,
     window: (f32, f32, f32, f32),
     corners: bool,
+    /// (Studio) "Thinking" stands beside it, and moves with it.
+    word: bool,
 }
 impl RingDrawn {
     /// Its square as the window cuts it (device px).
     fn square(&self) -> violet::Rect {
         let (wx, wy, ww, wh) = self.window;
-        fp::bounds(self.x, self.y, self.side, self.side).intersect(fp::bounds(wx, wy, ww, wh))
+        let w = self.side + if self.word { 16. + studio::THINKING_W } else { 0. };
+        fp::bounds(self.x, self.y, w, self.side).intersect(fp::bounds(wx, wy, ww, wh))
     }
 }
 /// What moves on the pairing screen (round 26): the code arriving ring by ring since it was
@@ -213,10 +250,14 @@ pub struct PairView {
     /// Where the screen's moving parts stood when it was last drawn whole on the screen (None:
     /// it was not, or something else was drawn since): what a frame that draws only them needs.
     drawn: Cell<Option<PairDrawn>>,
+    /// (Studio, item 45) the step on the screen and its crossing over, and where its turning rings
+    /// stood when it was last drawn whole (pairsheet.rs).
+    steps: pairsheet::Steps,
+    studio_drawn: Cell<Option<pairsheet::Drawn>>,
 }
 impl PairView {
     fn new() -> Self {
-        PairView { ring: std::cell::RefCell::new(Ring::new(dust::PAIRING_POINTS)), code_shown: std::cell::Cell::new(None), code: RefCell::new(None), drawn: Cell::new(None) }
+        PairView { ring: std::cell::RefCell::new(Ring::new(dust::PAIRING_POINTS)), code_shown: std::cell::Cell::new(None), code: RefCell::new(None), drawn: Cell::new(None), steps: pairsheet::Steps::new(), studio_drawn: Cell::new(None) }
     }
     /// The code for `url`, made again only when the address changes.
     fn code(&self, url: &str) -> std::cell::Ref<'_, Option<super::code::Code>> {
@@ -237,7 +278,7 @@ impl PairView {
 impl Composer {
     pub fn new() -> Self {
         Self {
-            first_ring: std::cell::RefCell::new(Ring::new(dust::FIRST_POINTS)),
+            first_ring: std::cell::RefCell::new(Ring::with_glow(dust::FIRST_POINTS, fp::ring::FIRST_POINTS)),
             pending_ring: std::cell::RefCell::new(Ring::new(dust::PENDING_POINTS)),
             log: std::cell::RefCell::new(Log { scroll: fp::scroll::Scroller::new(1., 0.), height: 0., view: 0., at_end: true }),
             sides: std::cell::RefCell::new(Sides { edge: fp::edge::Edge::new(tokens::device::HANDSET.width), stepped: std::time::Instant::now(), was: fp::edge::Phase::Idle }),
@@ -269,6 +310,7 @@ impl Composer {
             key_pop: Cell::new(("", None)),
             pending_drawn: Cell::new(None),
             first_drawn: Cell::new(None),
+            tips: Cell::new(fp::spring::Glide::at(0.)),
         }
     }
     /// The live grain of the orange key has stepped on since it was drawn (eight times a
@@ -341,7 +383,14 @@ impl Composer {
     }
     /// Something on the agent's screens opens or closes now: it is drawn again at every frame.
     pub fn moving(&self) -> bool {
-        self.menu_pop.get().moving() || self.attach_pop.get().moving() || self.kb.get().moving() || self.kb_on.get() != self.typing || self.pane.get().moving() || self.entering()
+        self.menu_pop.get().moving() || self.attach_pop.get().moving() || self.kb.get().moving() || self.kb_on.get() != self.typing || self.pane.get().moving() || self.entering() || self.tips.get().moving()
+    }
+    /// How far the suggestions are scrolled sideways at `now` (Studio).
+    fn tips_at(&self, now: Instant) -> f32 {
+        let mut g = self.tips.get();
+        let v = if g.moving() { g.advance(now) } else { g.value };
+        self.tips.set(g);
+        v
     }
     /// An entrance of the conversation is under way: drawn on every frame.
     fn entering(&self) -> bool {
@@ -362,12 +411,16 @@ impl Composer {
     /// keyboard while it is up, and its keys 8 above its foot.
     fn tool_y(&self) -> f32 {
         let floor = tokens::device::HANDSET.height - violet::keyboard::HEIGHT * self.kb.get().value();
+        if studio::on() {
+            return studio::tool_y(floor);
+        }
         floor - tokens::layout::MARGIN - tokens::space::S8 - tokens::size::CONTROL_SM
     }
     fn field_rows(&self, f: &Typography) -> Vec<String> {
         if self.draft.is_empty() || self.dictation.is_some() {
             return vec![String::new()];
         }
+        let (style, width) = if studio::on() { (studio::body(), studio::FIELD_W) } else { (fp::t().body, FIELD_W) };
         let mut rows = Vec::new();
         let mut row = String::new();
         for ch in self.draft.chars() {
@@ -376,7 +429,7 @@ impl Composer {
                 continue;
             }
             row.push(ch);
-            if f.width(fp::t().body, &row) > FIELD_W && row.len() > ch.len_utf8() {
+            if f.width(style, &row) > width && row.len() > ch.len_utf8() {
                 row.pop();
                 if let Some(space) = row.rfind(' ') {
                     let tail = row.split_off(space + 1);
@@ -400,13 +453,19 @@ impl Composer {
         tokens::layout::MARGIN + tokens::space::S16
     }
     fn field_y(&self, rows: usize) -> f32 {
+        if studio::on() {
+            return studio::field_y(self.tool_y(), rows);
+        }
         self.tool_y() - 8. - 24. * rows.max(1) as f32
     }
     fn plate_y(&self, rows: usize) -> f32 {
+        if studio::on() {
+            return studio::plate_y(self.field_y(rows), !self.attachments.is_empty());
+        }
         self.field_y(rows) - 12. - if self.attachments.is_empty() { 0. } else { 32. }
     }
     fn chips(&self, f: &Typography) -> Vec<(usize, f32, f32)> {
-        let mut x = 24.;
+        let mut x = if studio::on() { studio::FIELD_X - 4. } else { 24. };
         self.attachments
             .iter()
             .map(|&i| {
@@ -667,6 +726,19 @@ impl MissionStage {
         })
     }
 
+    /// The stage of Home's tile (violet::faceplate::building); None once installed: the tile
+    /// goes.
+    fn home(self) -> Option<building::Stage> {
+        Some(match self {
+            Self::Queued => building::Stage::Queued,
+            Self::Building => building::Stage::Building,
+            Self::Ready => building::Stage::Ready,
+            Self::Installing => building::Stage::Installing,
+            Self::Installed => return None,
+            Self::Failed => building::Stage::Failed,
+        })
+    }
+
     fn label(self) -> &'static str {
         match self {
             Self::Queued => "App build queued",
@@ -796,7 +868,7 @@ fn draw_log(a: &Agent, cv: &mut Canvas, f: &Typography, top: f32, now: Instant) 
             if e > 0. && ry + PENDING_SIDE > WINDOW_TOP && ry < foot {
                 ring.dust.draw(cv, x + pad, ry, PENDING_SIDE, violet::mix(dress.chassis, dress.accent, e));
                 if e >= 1. {
-                    a.composer.pending_drawn.set(Some(RingDrawn { x: x + pad, y: ry, side: PENDING_SIDE, window: (x, WINDOW_TOP, w, view), corners: true }));
+                    a.composer.pending_drawn.set(Some(RingDrawn { x: x + pad, y: ry, side: PENDING_SIDE, window: (x, WINDOW_TOP, w, view), corners: true, word: false }));
                 }
             }
         }
@@ -846,11 +918,17 @@ fn conversation_motion(a: &Agent) -> Motion {
 fn conversation_parts(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> Option<Vec<violet::Rect>> {
     let edit = &a.composer;
     let dress = &fp::look().opposite;
-    let (first_mode, first_level, accent) = first_state(a);
-    let (pending_mode, pending_level) = pending_state(a);
+    let in_studio = studio::on();
+    let (first_mode, first_level, accent) = if in_studio { let (m, l) = studio::first_state(a); (m, l, false) } else { first_state(a) };
+    let (pending_mode, pending_level) = if in_studio { studio::pending_state(a) } else { pending_state(a) };
+    let (first_ink, pending_ink, ground) = if in_studio {
+        (studio::WHITE, studio::WHITE, studio::BLACK)
+    } else {
+        (if accent { dress.accent } else { dress.ink_1 }, dress.accent, dress.chassis)
+    };
     let rings = [
-        (&edit.first_ring, edit.first_drawn.get(), first_mode, first_level, if accent { dress.accent } else { dress.ink_1 }),
-        (&edit.pending_ring, edit.pending_drawn.get(), pending_mode, pending_level, dress.accent),
+        (&edit.first_ring, edit.first_drawn.get(), first_mode, first_level, first_ink),
+        (&edit.pending_ring, edit.pending_drawn.get(), pending_mode, pending_level, pending_ink),
     ];
     let moving: Vec<_> = rings.into_iter().filter(|(ring, ..)| ring.borrow().lively()).collect();
     let mut squares = Vec::with_capacity(moving.len());
@@ -864,10 +942,13 @@ fn conversation_parts(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) 
     for ((ring, drawn, mode, level, ink), &square) in moving.into_iter().zip(&squares) {
         let Some(at) = drawn else { continue };
         cv.set_clip(square);
-        cv.fill(square, dress.chassis);
+        cv.fill(square, ground);
         let mut ring = ring.borrow_mut();
         ring.step(mode, level, now);
-        ring.dust.draw(cv, at.x, at.y, at.side, ink);
+        ring.paint(cv, at.x, at.y, at.side, ink);
+        if at.word {
+            studio::thinking_word(cv, f, at.y, now);
+        }
         let (wx, wy, ww, wh) = at.window;
         // (only when the square reaches a corner's rows; its columns are the ring's anyway)
         if at.corners && (at.y < wy + corner || at.y + at.side > wy + wh - corner) {
@@ -881,6 +962,9 @@ fn conversation_parts(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) 
 /// What moves on the agent's screen in front: the conversation once paired, else the pairing
 /// screen (`Motion`).
 pub fn motion(a: &Agent) -> Motion {
+    if let Some(s) = a.sheet.as_ref() {
+        return pairsheet::motion(a, s);
+    }
     if a.paired() { conversation_motion(a) } else { pairing_motion(a) }
 }
 
@@ -889,6 +973,9 @@ pub fn motion(a: &Agent) -> Motion {
 pub fn parts(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> Option<Vec<violet::Rect>> {
     if motion(a) != Motion::Parts {
         return None;
+    }
+    if let Some(s) = a.sheet.as_ref() {
+        return pairsheet::parts(a, s, cv, now);
     }
     if a.paired() { conversation_parts(a, cv, f, now) } else { pairing_parts(a, cv, f, now) }
 }
@@ -997,6 +1084,9 @@ fn pair_theme() -> &'static fp::themes::Theme {
 /// The pairing screen's dress (os/apps/handset.js `pairing`): the other appearance of the
 /// agent's theme, as a pane of its own (no grey shade over it).
 fn pair_dress() -> fp::Roles {
+    if studio::on() {
+        return studio::pair_dress();
+    }
     let theme = pair_theme();
     if fp::look().dark { theme.light } else { theme.dark }
 }
@@ -1022,6 +1112,14 @@ fn pair_mode(a: &Agent) -> Pairing {
 /// The key at the foot (`fp-button shape="block" size="key"`): the margin at the sides, a
 /// module high, 12 above the bottom edge.
 fn foot_key() -> (f32, f32, f32, f32) {
+    foot_key_in(studio::on())
+}
+fn foot_key_in(in_studio: bool) -> (f32, f32, f32, f32) {
+    if in_studio {
+        // (Studio: the black key, 63 high)
+        let h = studio::FOOT_H;
+        return (tokens::layout::MARGIN, tokens::device::HANDSET.height - tokens::layout::MARGIN - h, FULL, h);
+    }
     let h = tokens::module(tokens::device::HANDSET.width, tokens::layout::COLS_COMPACT);
     (tokens::layout::MARGIN, tokens::device::HANDSET.height - tokens::layout::MARGIN - h, FULL, h)
 }
@@ -1040,6 +1138,21 @@ fn local_word(a: &Agent) -> &'static str {
 /// What a finger on the pairing screen is on.
 pub fn pair_hit(a: &Agent, f: &Typography, x: f32, y: f32) -> Option<Press> {
     let mode = pair_mode(a);
+    if studio::on() {
+        // (Studio, item 45: the close key where Settings has its back key; the grey key at the
+        // foot while there is one)
+        let (kx, ky, kw, kh) = studio_foot_key();
+        let (lx, ly, lw, lh) = local_key(f, a);
+        return if in_box(studio_close_key(), x, y) {
+            Some(Press::Close)
+        } else if mode != Pairing::Pairing && x >= kx && x < kx + kw && y >= ky && y < ky + kh {
+            Some(Press::Foot)
+        } else if a.emulator && mode == Pairing::Code && x >= lx && x < lx + lw && y >= ly && y < ly + lh {
+            Some(Press::Local)
+        } else {
+            None
+        };
+    }
     let (kx, ky, kw, kh) = foot_key();
     let (lx, ly, lw, lh) = local_key(f, a);
     if in_key(HEAD_KEY, x, y) {
@@ -1086,7 +1199,11 @@ impl PairDrawn {
     /// The small ring's own square in the relay's row: fp-spinner sm, 20 across, centred 16 in
     /// from the row's right edge, with a point of room round its stroke's caps.
     fn spinner(&self) -> (f32, f32, violet::Rect) {
-        let (cx, cy) = (tokens::layout::MARGIN + FULL - tokens::layout::PAD_LG - SPINNER / 2., self.relay + self.row / 2.);
+        let (cx, cy) = if studio::on() {
+            studio::relay_trail(self.relay, SPINNER)
+        } else {
+            (tokens::layout::MARGIN + FULL - tokens::layout::PAD_LG - SPINNER / 2., self.relay + self.row / 2.)
+        };
         let half = SPINNER / 2. + 1.;
         (cx, cy, fp::bounds(cx - half, cy - half, 2. * half, 2. * half))
     }
@@ -1126,6 +1243,9 @@ const PAIRING_RING: f32 = tokens::space::S96;
 /// asks for it whole.
 fn pairing_motion(a: &Agent) -> Motion {
     let edit = &a.composer;
+    if studio::on() {
+        return pairing_studio_motion(a);
+    }
     if !edit.sides_off.get() && edit.sides.borrow().edge.phase != fp::edge::Phase::Idle {
         return Motion::Whole;
     }
@@ -1149,6 +1269,14 @@ fn pairing_motion(a: &Agent) -> Motion {
 /// a part).
 fn pairing_parts(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> Option<Vec<violet::Rect>> {
     let view = &a.composer.pair;
+    if studio::on() {
+        let d = view.studio_drawn.get()?;
+        let rects: Vec<violet::Rect> = [d.ring, d.big].iter().flatten().map(|&(cx, cy)| fp::bounds(cx - 30., cy - 30., 60., 60.)).collect();
+        if notice_over(a, f, &rects) {
+            return None;
+        }
+        return Some(pairsheet::ring_parts(cv, d.ring, d.big, now));
+    }
     let mut laid = view.drawn.get()?;
     let d = pair_dress();
     let clip = laid.clip();
@@ -1172,13 +1300,13 @@ fn pairing_parts(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> Op
         dust.dust.draw(cv, x, y, PAIRING_RING, d.accent);
     }
     if let Some((x, y, side)) = code {
-        let light = pair_theme().light;
+        let (ink, paper) = code_tones(pair_theme());
         let square = fp::bounds(x, y, side, side);
         cv.set_clip(square.intersect(clip));
-        cv.fill(square, light.key);
+        cv.fill(square, paper);
         let shown = view.code_age(now);
         if let Some(code) = view.code(&a.pairing_url()).as_ref() {
-            code.draw(cv, x, y, side, light.ink_1, light.key, shown);
+            code.draw(cv, x, y, side, ink, paper, shown);
         }
         laid.code_whole = shown.is_none_or(|t| t >= super::code::arrival());
     }
@@ -1307,20 +1435,27 @@ struct PairLayout {
 }
 
 fn pair_layout(f: &Typography, mode: Pairing, secondary: &str, list: &[&str]) -> PairLayout {
-    let head = fp::t().readout_md;
+    pair_layout_in(studio::on(), f, mode, secondary, list)
+}
+/// `pair_layout` in Studio (`in_studio`) or not, whichever look is in use.
+fn pair_layout_in(in_studio: bool, f: &Typography, mode: Pairing, secondary: &str, list: &[&str]) -> PairLayout {
+    let head = if in_studio { studio::pair_head() } else { fp::t().readout_md };
     let top = PAIR_TOP + tokens::layout::STACK_MD;
     let rows = balanced(f, head, secondary, tokens::device::HANDSET.width - 2. * tokens::layout::INSET);
     let plate = top + head.line * (1 + rows.len()) as f32 + tokens::layout::STACK_MD;
     // square, but for the code: 3.6 modules high
-    let high = if mode == Pairing::Code { tokens::module(tokens::device::HANDSET.width, tokens::layout::COLS_COMPACT) * super::code::PLATE_MODULES } else { FULL };
+    // (Studio: the tiles are 344 across, so the square plates too)
+    let square = if in_studio { studio::PAIR_W } else { FULL };
+    let high = if mode == Pairing::Code { tokens::module(tokens::device::HANDSET.width, tokens::layout::COLS_COMPACT) * super::code::PLATE_MODULES } else { square };
     let steps = plate + high + tokens::layout::STACK_MD;
-    let step_rows = step_rows(f, list);
-    let steps_high = step_rows.iter().map(|r| step_height(r)).sum::<f32>();
+    let step_rows = if in_studio { studio::step_rows(f, list) } else { step_rows(f, list) };
+    let steps_high = step_rows.iter().map(|r| if in_studio { studio::step_height(r) } else { step_height(r) }).sum::<f32>();
     let relay = steps + steps_high + tokens::layout::STACK_MD;
     // the display ends a seam over the deck's key (fp-screen no-scroll: what does not fit is cut
     // there, as the relay's row is while the camera's view stands)
-    let cut = (mode != Pairing::Pairing).then(|| foot_key().1 - tokens::layout::SEAM);
-    PairLayout { head: top, rows, plate, high, steps, step_rows, steps_high, relay, row: fp::look().row, cut }
+    let cut = (mode != Pairing::Pairing).then(|| foot_key_in(in_studio).1 - tokens::layout::SEAM);
+    let row = if in_studio { studio::RELAY_H } else { fp::look().row };
+    PairLayout { head: top, rows, plate, high, steps, step_rows, steps_high, relay, row, cut }
 }
 
 /// What the pairing screen says in `mode`: its heading's two tones and its two steps.
@@ -1382,19 +1517,119 @@ fn corner_marks(cv: &mut Canvas, x: f32, y: f32, side: f32, ink: u32) {
     }
 }
 
+/// (Studio, item 45) The close key (interactions.pairMac.page: 44 square at (12, 38), as
+/// Settings' back key) and the grey key at the foot (12 from the screen's sides and foot, 63).
+fn studio_close_key() -> (f32, f32, f32, f32) {
+    use violet::faceplate::interactions::pair_mac::page;
+    (page::CLOSE_AT[0], page::CLOSE_AT[1], page::CLOSE, page::CLOSE)
+}
+fn studio_foot_key() -> (f32, f32, f32, f32) {
+    let h = fp::studio::KEY_H;
+    (fp::studio::FOOT_SIDE, tokens::device::HANDSET.height - fp::studio::FOOT_BOTTOM - h, tokens::device::HANDSET.width - 2. * fp::studio::FOOT_SIDE, h)
+}
+fn in_box((x0, y0, w, h): (f32, f32, f32, f32), x: f32, y: f32) -> bool {
+    x >= x0 && x < x0 + w && y >= y0 && y < y0 + h
+}
+
+/// The agent's pairing step as the shared parts name it.
+fn studio_step(mode: Pairing) -> pairsheet::Mode {
+    match mode {
+        Pairing::Code => pairsheet::Mode::Code,
+        Pairing::Scan => pairsheet::Mode::Scan,
+        Pairing::NoCamera => pairsheet::Mode::NoCamera,
+        Pairing::Pairing => pairsheet::Mode::Pairing,
+    }
+}
+
+/// Pair with your Mac in Studio (item 45; Faceplate os/apps/handset.js `pairPage`, `.pm` of
+/// os/looks.css, interactions.pairMac; handoff/screens/studio-pair, -scan, -pairing): a white page
+/// of the system's own in the order of every Studio page. The close key where Settings has its back
+/// key; the name on one line 92 from the top and 4 under it one sentence at 56 %; the code itself,
+/// 288 across, black on the white with its quiet zone (no plate, and it does not arrive on its
+/// own), 236 from the top; 16 under it how it stands in words with the small turning ring (no
+/// lamp); one grey key at the foot, the other way round. Code, scan and pairing fill the same
+/// slots: the square's content crosses over in 0.25 s and the key fades where it stood.
+fn pairing_studio(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> PairDrawn {
+    use violet::faceplate::interactions::pair_mac::page;
+    let d = pair_dress();
+    let mode = pair_mode(a);
+    let step = studio_step(mode);
+    let view = &a.composer.pair;
+    cv.fill(cv.bounds(), fp::studio::GROUND);
+    let press = a.composer.press;
+    studio::pair_close(cv, (page::CLOSE_AT[0], page::CLOSE_AT[1], page::CLOSE), &d, press == Some(Press::Close));
+    if a.emulator && mode == Pairing::Code {
+        let (x, y, w, h) = local_key(f, a);
+        fp::plate(cv, fp::bounds(x, y, w, h), if press == Some(Press::Local) { d.key_pressed } else { d.key });
+        f.label_mid(cv, fp::t().label, local_word(a), x, x + w, y + (h - fp::t().label.line) / 2., d.ink_1);
+    }
+    let mac = pairsheet::mac_of(a);
+    let up = a.relay_shown();
+    let w = pairsheet::words(step, &mac, up);
+    pairsheet::head(cv, f, page::NAME, &w);
+    let from = view.steps.at(step, now);
+    let sq = ((360. - page::CODE) / 2., page::CODE_TOP, page::CODE);
+    let big = match from {
+        Some((was, k)) => {
+            pairsheet::crossed(cv, fp::bounds(sq.0, sq.1, sq.2, sq.2), k, |cv| { pairsheet::square(a, f, cv, was, sq, page::VIEW_IN, now); }, |cv| { pairsheet::square(a, f, cv, step, sq, page::VIEW_IN, now); });
+            None
+        }
+        None => pairsheet::square(a, f, cv, step, sq, page::VIEW_IN, now),
+    };
+    let ring = pairsheet::status(cv, f, page::CODE_TOP + page::CODE + page::STATUS, &w, now);
+    // the key: there while it waits, fading where it stands when it pairs
+    let keyed = |m: pairsheet::Mode| if pairsheet::keyed(m) { 1. } else { 0. };
+    let seen = from.map_or(keyed(step), |(was, k)| keyed(was) + (keyed(step) - keyed(was)) * k);
+    let word = if w.swap.is_empty() { from.map_or("", |(was, _)| pairsheet::words(was, &mac, up).swap) } else { w.swap };
+    pairsheet::grey_key(cv, f, studio_foot_key(), word, press == Some(Press::Foot), seen);
+    draw_sides(a, cv, &d);
+    draw_notice(a, cv, f, &d, !fp::look().dark);
+    view.studio_drawn.set(from.is_none().then_some(pairsheet::Drawn { mode: step, relay: up, press: None, ring, big }));
+    PairDrawn { mode, plate: 0., high: 0., relay: 0., row: 0., cut: None, spinning: !up, code_whole: true }
+}
+
+/// What moves on the Studio page now: a step crossing over and news it has not drawn yet move it
+/// whole; its turning rings are its parts.
+fn pairing_studio_motion(a: &Agent) -> Motion {
+    let edit = &a.composer;
+    if !edit.sides_off.get() && edit.sides.borrow().edge.phase != fp::edge::Phase::Idle {
+        return Motion::Whole;
+    }
+    if edit.pair.steps.crossing(Instant::now()) {
+        return Motion::Whole;
+    }
+    let (Some(d), Some(_)) = (edit.pair.studio_drawn.get(), edit.pair.drawn.get()) else { return Motion::Whole };
+    if d.mode != studio_step(pair_mode(a)) || d.relay != a.relay_shown() {
+        return Motion::Whole;
+    }
+    if fp::look().is("reduce", "on") {
+        return Motion::Still;
+    }
+    if d.ring.is_some() || d.big.is_some() { Motion::Parts } else { Motion::Still }
+}
+
 /// Pairing the agent with a Mac (HANDOFF round 26, os/apps/handset.js `pairing`): the key that
 /// closes, a two-line heading, the plate (the code in dots on a light plate 3.6 modules high,
 /// the camera's view, or the agent's ring while it pairs), the steps counted in a box, the
 /// relay's state in a list of one row, and at the foot one key. Drawn whole at `now`; what it
 /// drew where is returned for the frames that draw only its moving parts (`pairing_parts`).
 fn pairing_at(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> PairDrawn {
+    if studio::on() {
+        return pairing_studio(a, cv, f, now);
+    }
     let d = pair_dress();
     let theme = pair_theme();
     let mode = pair_mode(a);
+    // (9 Dec) in Studio a white page of the system's own (round 42, studio.rs)
+    let in_studio = studio::on();
     cv.fill(cv.bounds(), d.chassis);
     let press = a.composer.press;
     let tone = |p: Press| if press == Some(p) { d.key_pressed } else { d.key };
-    square(cv, HEAD_KEY.0, HEAD_KEY.1, HEAD_KEY.2, "chevron-down", tone(Press::Close), d.ink_1, press == Some(Press::Close));
+    if in_studio {
+        studio::pair_close(cv, HEAD_KEY, &d, press == Some(Press::Close));
+    } else {
+        square(cv, HEAD_KEY.0, HEAD_KEY.1, HEAD_KEY.2, "chevron-down", tone(Press::Close), d.ink_1, press == Some(Press::Close));
+    }
     if a.emulator && mode == Pairing::Code {
         let (x, y, w, h) = local_key(f, a);
         fp::plate(cv, fp::bounds(x, y, w, h), tone(Press::Local));
@@ -1404,14 +1639,23 @@ fn pairing_at(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> PairD
     let (primary, secondary, list) = pair_words(mode, &name);
     let laid = pair_layout(f, mode, &secondary, &[list[0].as_str(), list[1].as_str()]);
     // the heading (fp-heading size lg) 16 under the key, at the inset
-    let head = fp::t().readout_md;
-    f.label(cv, head, primary, tokens::layout::INSET, laid.head, d.ink_1);
-    for (i, row) in laid.rows.iter().enumerate() {
-        f.label(cv, head, row, tokens::layout::INSET, laid.head + head.line * (i + 1) as f32, d.ink_3);
+    if in_studio {
+        // (Studio: centred, 17/22)
+        studio::pair_heading(cv, f, &d, primary, &laid.rows, laid.head);
+    } else {
+        let head = fp::t().readout_md;
+        f.label(cv, head, primary, tokens::layout::INSET, laid.head, d.ink_1);
+        for (i, row) in laid.rows.iter().enumerate() {
+            f.label(cv, head, row, tokens::layout::INSET, laid.head + head.line * (i + 1) as f32, d.ink_3);
+        }
     }
     // the plate: as wide as the boxes, corner 8; square, but for the code 3.6 modules high
-    let (px, py, side) = (tokens::layout::MARGIN, laid.plate, FULL);
-    let corner = fp::look().corner.tile;
+    // (Studio: a grey tile 8 in, 344 across, corner 23)
+    let (px, py, side) = if in_studio { (studio::PAIR_X, laid.plate, studio::PAIR_W) } else { (tokens::layout::MARGIN, laid.plate, FULL) };
+    let corner = if in_studio { fp::studio::ROW_RADIUS } else { fp::look().corner.tile };
+    let plate = |cv: &mut Canvas, h: f32, fill: u32| {
+        if in_studio { fp::studio::tile(cv, px, py, side, h, fill) } else { fp::tile(cv, fp::bounds(px, py, side, h), fill) }
+    };
     let view = &a.composer.pair;
     if mode == Pairing::Code {
         if view.code_shown.get().is_none() {
@@ -1430,18 +1674,19 @@ fn pairing_at(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> PairD
     match mode {
         Pairing::Code => {
             // always light, whatever the screen's colours: a scanner needs dark on light
-            let light = theme.light;
-            fp::tile(cv, fp::bounds(px, py, side, laid.high), light.key);
+            let (ink, paper) = code_tones(theme);
+            plate(cv, laid.high, paper);
             let shown = view.code_age(now);
             if let Some(code) = view.code(&a.pairing_url()).as_ref() {
                 let (x, y, high) = drawn.code();
-                code.draw(cv, x, y, high, light.ink_1, light.key, shown);
+                code.draw(cv, x, y, high, ink, paper, shown);
             }
             drawn.code_whole = shown.is_none_or(|t| t >= super::code::arrival());
         }
         Pairing::Scan | Pairing::NoCamera => {
-            let dark = theme.dark;
-            fp::tile(cv, fp::bounds(px, py, side, side), dark.recess);
+            // (Studio: the camera's view on the grey tile, the marks and the words in its inks)
+            let dark = if in_studio { d } else { theme.dark };
+            plate(cv, side, if in_studio { d.key } else { dark.recess });
             if mode == Pairing::Scan {
                 draw_camera(cv, a.preview.as_ref(), px, py, side);
                 round_corners(cv, px, py, side, side, corner, d.chassis);
@@ -1452,7 +1697,7 @@ fn pairing_at(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> PairD
             corner_marks(cv, px, py, side, dark.ink_1);
         }
         Pairing::Pairing => {
-            fp::tile(cv, fp::bounds(px, py, side, side), d.key);
+            plate(cv, side, d.key);
             // the agent's ring of fine dust, 96 across, in the accent, its brighter part
             // running round (`createOrb(…, { points: 640, form: 'ring', fine: true })`, think)
             let (x, y) = drawn.ring_at();
@@ -1462,16 +1707,26 @@ fn pairing_at(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> PairD
     }
     drop(ring);
     // the steps, counted
-    steps(cv, f, &d, laid.steps, &laid.step_rows);
+    if in_studio {
+        studio::pair_steps(cv, f, &d, laid.steps, &laid.step_rows);
+    } else {
+        steps(cv, f, &d, laid.steps, &laid.step_rows);
+    }
     // the relay's state: a list of one row with a lamp, or a small ring while it is reached
     let label = fp::t().label;
     let (ry, rh) = (laid.relay, laid.row);
-    fp::tile(cv, fp::bounds(tokens::layout::MARGIN, ry, FULL, rh), d.key);
-    f.label(cv, label, if up { "Relay connected" } else { "Connecting to the relay" }, tokens::layout::MARGIN + tokens::layout::PAD_LG, ry + (rh - label.line) / 2., d.ink_1);
-    let right = tokens::layout::MARGIN + FULL - tokens::layout::PAD_LG;
+    let said = if up { "Relay connected" } else { "Connecting to the relay" };
+    let lamp = tokens::size::LAMP_MD;
+    let lamp_at = if in_studio {
+        studio::pair_relay(cv, f, &d, ry, said);
+        studio::relay_trail(ry, lamp)
+    } else {
+        fp::tile(cv, fp::bounds(tokens::layout::MARGIN, ry, FULL, rh), d.key);
+        f.label(cv, label, said, tokens::layout::MARGIN + tokens::layout::PAD_LG, ry + (rh - label.line) / 2., d.ink_1);
+        (tokens::layout::MARGIN + FULL - tokens::layout::PAD_LG - lamp / 2., ry + rh / 2.)
+    };
     if up {
-        let lamp = tokens::size::LAMP_MD;
-        fp::parts::lamp(cv, right - lamp / 2., ry + rh / 2., lamp, d.active);
+        fp::parts::lamp(cv, lamp_at.0, lamp_at.1, lamp, d.active);
     } else {
         let (cx, cy, _) = drawn.spinner();
         spinner_at(cv, cx, cy, &d, spin_time(now));
@@ -1479,11 +1734,21 @@ fn pairing_at(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> PairD
     cv.reset_clip();
     if laid.cut.is_some() {
         let (word, glyph) = if mode == Pairing::Code { ("Scan the Mac’s code", "camera") } else { ("Show my code instead", "qr") };
-        large_key(cv, f, foot_key(), word, glyph, press == Some(Press::Foot), &d);
+        if in_studio {
+            studio::pair_key(cv, f, foot_key(), word, glyph, press == Some(Press::Foot));
+        } else {
+            large_key(cv, f, foot_key(), word, glyph, press == Some(Press::Foot), &d);
+        }
     }
     draw_sides(a, cv, &d);
     draw_notice(a, cv, f, &d, !fp::look().dark);
     drawn
+}
+
+/// The code's dots and its paper: always dark on light, whatever the screen's colours (a scanner
+/// needs dark on light); in Studio black on the grey tile (looks.css `.hs-plate`: #F0F0F0, #000).
+fn code_tones(theme: &fp::themes::Theme) -> (u32, u32) {
+    if studio::on() { (fp::studio::INK, fp::studio::TILE) } else { (theme.light.ink_1, theme.light.key) }
 }
 
 /// The large key of a deck in a dress of its own (parts::large_key takes the phone's boxes):
@@ -1512,6 +1777,9 @@ fn large_key(cv: &mut Canvas, f: &Typography, (x, y, w, h): (f32, f32, f32, f32)
 }
 /// The conversation as it stands at `now` (the frame's time).
 fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Instant) {
+    if studio::on() {
+        return studio::draw(a, cv, f, fonts, now);
+    }
     cv.fill(cv.bounds(), fp::look().opposite.chassis);
     let edit = &a.composer;
     // (the log and the first screen say again where their rings stand, if they stand)
@@ -1544,7 +1812,7 @@ fn draw(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Instant)
             let dress = &fp::look().opposite;
             let x = tokens::layout::MARGIN + FIRST_INSET;
             ring.dust.draw(cv, x, first.ring, FIRST_SIDE, if accent { dress.accent } else { dress.ink_1 });
-            edit.first_drawn.set(Some(RingDrawn { x, y: first.ring, side: FIRST_SIDE, window, corners: false }));
+            edit.first_drawn.set(Some(RingDrawn { x, y: first.ring, side: FIRST_SIDE, window, corners: false, word: false }));
         } else {
             ring.hide();
         }
@@ -1787,6 +2055,10 @@ pub fn frame(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts) {
 }
 
 fn frame_at(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Instant) {
+    if let Some(s) = a.sheet.as_ref() {
+        edit_drawn_clear(a);
+        return pairsheet::draw(a, s, cv, f, now);
+    }
     let edit = &a.composer;
     let paired = a.paired();
     let mut pane = edit.pane.get();
@@ -1799,8 +2071,9 @@ fn frame_at(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Inst
                 *edit.pane_under.borrow_mut() = Some(last);
             }
             if !paired {
-                // a new pane: its code arrives anew, ring by ring
+                // a new pane: its code arrives anew, ring by ring (Studio: its first step whole)
                 edit.pair.code_shown.set(None);
+                edit.pair.steps.reset();
             }
             pane.go(!paired, now);
         }
@@ -1829,11 +2102,23 @@ fn frame_at(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Inst
         pairing_at(a, &mut s, f, now);
         motion::lowered(cv, &s, 0, down);
     }
+    if drawn.is_none() {
+        edit.pair.studio_drawn.set(None);
+    }
     edit.pair.drawn.set(drawn);
     if !(alone && paired) {
         edit.pending_drawn.set(None);
         edit.first_drawn.set(None);
     }
+}
+
+/// The pairing page's and the conversation's parts were not drawn by the last whole frame (the
+/// card over Home was): a frame of parts must not draw them over it.
+fn edit_drawn_clear(a: &Agent) {
+    let edit = &a.composer;
+    edit.pair.drawn.set(None);
+    edit.pending_drawn.set(None);
+    edit.first_drawn.set(None);
 }
 
 /// Talking with the agent here, on its own screen (a voice session while the screen is open).
@@ -1893,6 +2178,9 @@ impl Agent {
     /// A finger came down (device pixels; `t_us` the runtime's stamp): a key under it takes its
     /// pressed tone; in the conversation's window the finger may become a scroll.
     pub fn touch_down(&mut self, x: i32, y: i32, t_us: u64, f: &Typography) {
+        if self.sheet.is_some() {
+            return self.sheet_down(f, x, y);
+        }
         let (lx, ly) = (x as f32 / fp::SCALE, y as f32 / fp::SCALE);
         let now = std::time::Instant::now();
         let talk = has_talk(self);
@@ -1911,8 +2199,12 @@ impl Agent {
         let caught = scrolling && edit.log.borrow_mut().scroll.down(ly, fp::scroll::stamp(t_us, now), now);
         // the composer's three keys, where compose_tap takes them
         let tools_y = edit.tool_y();
-        let tool = (paired && !on_keys && (tools_y..tools_y + 40.).contains(&ly)).then(|| {
-            if lx >= 306. {
+        let in_studio = studio::on();
+        let key_h = if in_studio { studio::KEY_SIDE } else { 40. };
+        let tool = (paired && !on_keys && (tools_y..tools_y + key_h).contains(&ly)).then(|| {
+            if in_studio {
+                studio::tool_at(lx)
+            } else if lx >= 306. {
                 Some(Press::Send)
             } else if lx >= 268. {
                 Some(Press::Mic)
@@ -1934,7 +2226,16 @@ impl Agent {
                 fp::feel::haptic("tick");
             }
         }
-        edit.touch = Some(Touch { x: lx, y: ly, scrolling, caught, moved: caught });
+        // (Studio) the suggestions scroll sideways under the finger
+        let top = edit.plate_y(edit.field_rows(f).len());
+        let tips = (in_studio && paired && !talk && !on_keys && !edit.attachment_menu && studio::tip_at(edit, top, lx, ly).is_some()).then(|| {
+            let mut g = edit.tips.get();
+            let v = if g.moving() { g.advance(now) } else { g.value };
+            g.set(v);
+            edit.tips.set(g);
+            v
+        });
+        edit.touch = Some(Touch { x: lx, y: ly, scrolling, caught, moved: caught, tips, sideways: false });
         self.dirty = true;
     }
 
@@ -1947,6 +2248,22 @@ impl Agent {
         let (dx, dy) = (lx - touch.x, ly - touch.y);
         if dx.abs().max(dy.abs()) > tokens::press::CANCEL_DISTANCE && (edit.press.take().is_some() | edit.keys.pressed.take().is_some()) {
             self.dirty = true;
+        }
+        if let Some(from) = touch.tips {
+            if !touch.sideways && dx.abs() > tokens::gesture::SLOP && dx.abs() >= dy.abs() {
+                touch.sideways = true;
+            }
+            if touch.sideways {
+                // one to one, and past either end a third as far
+                let most = studio::tips_most();
+                let want = from - dx;
+                let at = if want < 0. { want / 3. } else if want > most { most + (want - most) / 3. } else { want };
+                let mut g = edit.tips.get();
+                g.set(at);
+                edit.tips.set(g);
+                self.dirty = true;
+            }
+            return;
         }
         if !touch.scrolling {
             return;
@@ -1967,11 +2284,27 @@ impl Agent {
 
     /// The finger lifted. True when the touch was the conversation's (it presses nothing).
     pub fn touch_up(&mut self, t_us: u64) -> bool {
+        if let Some(s) = self.sheet.as_mut() {
+            if s.press_take() {
+                self.dirty = true;
+            }
+            return false;
+        }
         let edit = &mut self.composer;
         if edit.press.take().is_some() | edit.keys.pressed.take().is_some() {
             self.dirty = true;
         }
         let Some(touch) = edit.touch.take() else { return false };
+        if let (Some(from), true) = (touch.tips, touch.sideways) {
+            // let go: to the nearest suggestion's start, leaning the way it was moved
+            let now = std::time::Instant::now();
+            let mut g = edit.tips.get();
+            let at = g.value;
+            g.to(studio::tips_rest(at, at - from), true, 0., now);
+            edit.tips.set(g);
+            self.dirty = true;
+            return true;
+        }
         if touch.scrolling {
             let now = std::time::Instant::now();
             let mut log = edit.log.borrow_mut();
@@ -2127,6 +2460,12 @@ impl Agent {
         let Some(title) = message["title"].as_str().filter(|s| !s.is_empty() && !s.contains(['\r', '\n'])) else { return };
         let Some(stage) = message["stage"].as_str().and_then(MissionStage::from_wire) else { return };
         self.mission_builds.insert(number, stage);
+        // (9 Dec) Home shows the build as its first tile until it is installed (the app itself
+        // arrives on Home then): told through the shared setting `agent.build` (main.rs)
+        self.home_build = Some(match stage.home() {
+            Some(stage) => building::Build { title: title.to_string(), stage }.wire(),
+            None => building::NONE.to_string(),
+        });
         if !self.lines.iter().any(|(user, text)| {
             *user && MissionCard::from_brief(text).is_some_and(|card| card.number == number)
         }) {
@@ -2259,6 +2598,46 @@ impl Agent {
         }
         let tools_y = edit.tool_y();
         let top = edit.plate_y(edit.field_rows(f).len());
+        if studio::on() {
+            let talk = has_talk(self);
+            let edit = &mut self.composer;
+            let bottom = tools_y + studio::KEY_SIDE + tokens::space::S8;
+            let key = if (tools_y..tools_y + studio::KEY_SIDE).contains(&ly) { studio::tool_at(lx) } else { None };
+            let mut tip = None;
+            if edit.typing && y >= violet::keyboard::TOP {
+                if let Some(k) = edit.keys.key_for_text(x, y, &edit.draft) {
+                    self.typed_key(k)
+                }
+            } else if ly >= top && ly < bottom {
+                let chip = (!edit.attachments.is_empty() && ly < top + 34.).then(|| edit.chips(f).into_iter().find(|(_, x, w)| lx >= *x && lx < *x + *w)).flatten();
+                if let Some((index, _, _)) = chip {
+                    edit.attachments.retain(|i| *i != index);
+                } else if key == Some(Press::Send) && (!edit.draft.trim().is_empty() || !edit.attachments.is_empty()) {
+                    self.send_draft()
+                } else if key == Some(Press::Send) && edit.dictation.is_none() {
+                    self.toggle_voice();
+                    if self.home_session {
+                        violet::home();
+                    }
+                } else if key == Some(Press::Mic) {
+                    self.dictate()
+                } else if key == Some(Press::Plus) {
+                    edit.attachment_menu = true
+                } else {
+                    edit.typing = true;
+                    edit.message.clear()
+                }
+            } else if !talk {
+                tip = studio::tip_at(edit, top, lx, ly);
+            }
+            if let Some(i) = tip {
+                let tip = TIPS[i];
+                self.composer.draft = format!("{} {}", tip.0, tip.1);
+                self.send_draft()
+            }
+            self.dirty = true;
+            return;
+        }
         if edit.typing && y >= violet::keyboard::TOP {
             if let Some(k) = edit.keys.key_for_text(x, y, &edit.draft) {
                 self.typed_key(k)
@@ -2307,12 +2686,28 @@ impl Agent {
     }
 }
 
+/// The bare defaults ("the classic look"), worn for the whole of a test and held until the guard
+/// is dropped. The look is one for the whole process: a test that reads it (draws, or lays out)
+/// must not see another test's look come in between. (9 Dec, CI on Linux: a test machine reads
+/// the classic phone's defaults, keys split; `the_first_ring_rides_on_the_text_box` wore the bare
+/// defaults, keys centred, between the two frames of
+/// `the_code_arrives_in_its_square_and_then_stands`, whose foot key then differed, device px
+/// (74, 1467)-(641, 1523). On the Mac both are the bare defaults.) Every test of this crate that
+/// reads the look takes it, so Linux and the Mac test the same look.
+#[cfg(test)]
+pub(crate) fn classic() -> std::sync::MutexGuard<'static, ()> {
+    let held = violet::faceplate::look::hold_worn();
+    violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[]));
+    held
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn the_square_keys_and_the_orange_key_press_as_they_go_down_and_the_plain_ones_do_not() {
+        let _look = classic();
         for p in [Press::Close, Press::New, Press::Plus, Press::Mic, Press::Send] {
             assert_eq!(p.feel(), Some("press"), "{p:?}");
         }
@@ -2322,6 +2717,7 @@ mod tests {
 
     #[test]
     fn the_ring_stands_where_the_answer_will_be() {
+        let _look = classic();
         let asked = [(true, "Build a weather application")];
         // thinking: alone, after everything
         assert_eq!(pending_index(true, false, &asked), Some(1));
@@ -2337,6 +2733,7 @@ mod tests {
 
     #[test]
     fn an_item_is_as_high_as_its_ring_and_words() {
+        let _look = classic();
         let line = fp::t().body.line;
         assert_eq!(item_height(false, true, 0), PENDING_SIDE);
         assert_eq!(item_height(false, true, 2), PENDING_SIDE + tokens::space::S8 + 2. * line);
@@ -2346,6 +2743,7 @@ mod tests {
 
     #[test]
     fn a_still_grain_asks_for_no_frames() {
+        let _look = classic();
         // the grain moves only when it is live: otherwise the key alone never wakes the screen
         let c = Composer::new();
         assert_eq!(c.grain_due(), fp::parts::grain_live() && fp::parts::grain_step() != 0);
@@ -2355,6 +2753,8 @@ mod tests {
 
     #[test]
     fn the_first_ring_rides_on_the_text_box() {
+        // (the classic look, worn here: what a machine has stored must not decide it)
+        let _look = classic();
         let f = Typography::load();
         let mut c = Composer::new();
         // the text box's keys 12 + 8 over the bottom edge, or over the keyboard
@@ -2366,17 +2766,18 @@ mod tests {
         assert_eq!(first.tips, 494.);
         assert_eq!(first.ring, 254.);
         assert_eq!(first.heading - first.ring, 147.5);
+        // (9 Dec: the iPhone's keyboard, 5.55 taller than 8 Dec's, so the text box rides at 518.45)
         c.typing = true;
         // the keyboard glides up; once there, the text box rides on it
         let now = Instant::now();
         assert_eq!(c.keyboard_at(now), 0.);
         let rising = c.keyboard_at(now + std::time::Duration::from_millis(16));
-        assert!(rising > 0. && rising < 0.1 && c.tool_y() < 748. && c.tool_y() > 516., "{rising}");
+        assert!(rising > 0. && rising < 0.1 && c.tool_y() < 748. && c.tool_y() > 518.45, "{rising}");
         // nine tenths of the way or more after one response, not yet at rest
         let most = c.keyboard_at(now + std::time::Duration::from_secs_f32(fp::spring::GLIDE_OPEN));
-        assert!(most >= 0.9 && most < 1. && c.tool_y() < 748. && c.tool_y() > 516., "{most}");
+        assert!(most >= 0.9 && most < 1. && c.tool_y() < 748. && c.tool_y() > 518.45, "{most}");
         c.keyboard_at(now + std::time::Duration::from_secs(2));
-        assert_eq!(c.tool_y(), 516.);
+        assert!((c.tool_y() - 518.45).abs() < 0.01, "{}", c.tool_y());
         let up = c.first(&f);
         // the keyboard up, it no longer fits: it starts at the window's top (agent-app-typing;
         // round 35, no row of keys over it: the ring at 64)
@@ -2446,8 +2847,59 @@ mod tests {
         assert!((port - design).abs() <= 0.501, "{what}: the port has {port}, the design {design}");
     }
 
+    /// (9 Dec) Studio's white pairing page (studio.rs) where the design has it: studio-pair.json,
+    /// but for the code's tile 291.6 high, as the owner's settings (gaps 4) make it on localhost,
+    /// where the picture (no gap set) has 294.3; everything under it is 2.7 higher.
+    #[test]
+    fn the_studio_pairing_page_stands_where_the_design_has_it() {
+        let _look = classic();
+        let f = Typography::load();
+        let (primary, secondary, list) = pair_words(Pairing::Code, "Studio Mac");
+        let laid = pair_layout_in(true, &f, Pairing::Code, &secondary, &[list[0].as_str(), list[1].as_str()]);
+        let lower = 294.3 - 291.6;
+        near(laid.head, 112., "Pair");
+        assert_eq!(laid.rows, ["with your Mac"]);
+        near(laid.plate, 172., "the code's tile");
+        near(laid.high, 291.6, "its height");
+        near(laid.steps, 482.3 - lower, "the steps");
+        near(laid.steps_high, 112., "their height");
+        near(laid.relay, 610.3 - lower, "the relay's row");
+        near(laid.row, 64., "its height");
+        assert_eq!(foot_key_in(true), (12., 725., 336., 63.));
+        let (lx, ly) = studio::relay_trail(laid.relay, tokens::size::LAMP_MD);
+        near(lx - 5., 312., "the lamp");
+        near(ly - 5., 637.3 - lower, "the lamp");
+        let Some(design) = reference("studio-pair") else { return };
+        let (x, y, w, h) = part(&design, "div.hs-plate", None);
+        assert_eq!((x, w), (studio::PAIR_X, studio::PAIR_W));
+        near(laid.plate, y, "the code's tile");
+        near(laid.high + lower, h, "its height");
+        let (x, y, w, h) = part(&design, "div.hs-steps", None);
+        assert_eq!((x, w), (studio::PAIR_X, studio::PAIR_W));
+        near(laid.steps + lower, y, "the steps");
+        near(laid.steps_high, h, "their height");
+        let (x, y, w, h) = part(&design, "fp-row.row", None);
+        assert_eq!((x, w, h), (studio::RELAY_X, studio::RELAY_W, studio::RELAY_H));
+        near(laid.relay + lower, y, "the relay's row");
+        // (a text's box in Studio's pictures is its glyphs' 20 or 17, inside its line: the line's
+        // top is half the difference over it)
+        let top = |text: &str| {
+            let p = design["parts"].as_array().unwrap().iter().find(|p| p["text"] == text).unwrap();
+            let n = |k: &str| p[k].as_f64().unwrap() as f32;
+            (n("x"), n("y") - (n("line") - n("h")) / 2.)
+        };
+        near(laid.head, top(primary).1, primary);
+        near(laid.head + studio::pair_head().line, top(&secondary).1, &secondary);
+        let (x, y) = top(&list[0]);
+        near(studio::STEP_WORDS_X, x, &list[0]);
+        near(laid.steps + lower + (studio::STEP_H - 20.) / 2., y, &list[0]);
+        let (x, y, w, h) = part(&design, "fp-button.press", Some(336.));
+        assert_eq!((x, y, w, h), foot_key_in(true));
+    }
+
     #[test]
     fn the_pairing_screen_stands_where_the_design_has_it() {
+        let _look = classic();
         let f = Typography::load();
         // (scene, mode, heading, plate top and height, steps, relay) as handoff/screens has them
         let scenes = [
@@ -2526,6 +2978,7 @@ mod tests {
 
     #[test]
     fn nothing_of_the_heading_stands_on_the_key_that_closes() {
+        let _look = classic();
         let f = Typography::load();
         let fonts = Fonts::load();
         let a = crate::test_agent();
@@ -2550,6 +3003,7 @@ mod tests {
     /// whole; the casing shows round every part and the deck's key stands at 707.
     #[test]
     fn pictures_of_the_pairing_screen() {
+        let _look = classic();
         let f = Typography::load();
         let fonts = Fonts::load();
         let long_ago = Instant::now() - Duration::from_secs(5);
@@ -2602,6 +3056,7 @@ mod tests {
 
     #[test]
     fn the_waiting_pairing_screen_draws_only_its_small_ring_and_idle_draws_nothing() {
+        let _look = classic();
         let f = Typography::load();
         let fonts = Fonts::load();
         let mut a = crate::test_agent();
@@ -2642,6 +3097,7 @@ mod tests {
 
     #[test]
     fn the_code_arrives_in_its_square_and_then_stands() {
+        let _look = classic();
         let f = Typography::load();
         let fonts = Fonts::load();
         let mut a = crate::test_agent();
@@ -2670,6 +3126,7 @@ mod tests {
 
     #[test]
     fn while_it_pairs_only_the_ring_moves() {
+        let _look = classic();
         let f = Typography::load();
         let fonts = Fonts::load();
         let mut a = crate::test_agent();
@@ -2694,6 +3151,7 @@ mod tests {
 
     #[test]
     fn while_it_thinks_only_the_ring_where_the_answer_will_stand_is_drawn() {
+        let _look = classic();
         // perf-7: the conversation was drawn whole at every frame while the agent thought (its
         // comet); with Display's edge over the screen (a voice is live) only the ring moves
         let f = Typography::load();
@@ -2741,6 +3199,7 @@ mod tests {
 
     #[test]
     fn the_pages_ground_is_what_the_liquid_pours_in() {
+        let _look = classic();
         // the liquid gives way to the agent's page's own casing (main.rs `island_word`)
         let f = Typography::load();
         let fonts = Fonts::load();
@@ -2756,6 +3215,7 @@ mod tests {
 
     #[test]
     fn the_ring_of_dust_stays_while_the_keyboard_is_up() {
+        let _look = classic();
         // agent-app-typing: the ring at 16, 64, 128 across over "Ask," with the keyboard up
         // (design-parity-6: it was hidden, under room for keys round 35 took away)
         let f = Typography::load();
@@ -2782,6 +3242,7 @@ mod tests {
     /// stand). `cargo test --release -p agent alone_cost -- --nocapture`.
     #[test]
     fn the_moving_parts_alone_cost_a_fraction_of_the_whole_screen() {
+        let _look = classic();
         let f = Typography::load();
         let fonts = Fonts::load();
         let waiting = crate::test_agent();
@@ -2827,6 +3288,7 @@ mod tests {
 
     #[test]
     fn while_it_speaks_over_the_first_words_only_that_ring_is_drawn() {
+        let _look = classic();
         // the ring over the first words with the agent's voice in it (it speaks before anything
         // was asked here): its own 128 square, exactly as a whole frame draws it
         let f = Typography::load();
@@ -2856,6 +3318,7 @@ mod tests {
 
     #[test]
     fn a_finger_taken_away_leaves_no_key_down_and_nothing_held() {
+        let _look = classic();
         // focus lost with a finger on the screen (Home's gesture took the touch): no lift comes
         let f = Typography::load();
         let mut a = crate::test_agent();
@@ -2888,6 +3351,7 @@ mod tests {
 
     #[test]
     fn the_small_ring_turns_only_where_it_can_be_seen() {
+        let _look = classic();
         // its square, not its row's top, decides: a row that begins over the cut but whose ring
         // stands under it asks for no frames
         let at = |relay: f32| PairDrawn { mode: Pairing::Code, plate: 204., high: 291.59, relay, row: 56., cut: Some(703.), spinning: true, code_whole: true };
@@ -2899,6 +3363,7 @@ mod tests {
 
     #[test]
     fn a_ring_put_away_while_its_voice_still_falls_asks_for_no_frames() {
+        let _look = classic();
         // round 4 review: the ring where the answer will stand, put away the moment the agent
         // has said it, kept its voice's last level (nothing moved it on while it was away) and
         // with it `lively`: the conversation was drawn whole at every frame from then on
@@ -2953,6 +3418,7 @@ mod tests {
 
     #[test]
     fn ask_handoff_populates_editable_draft_without_sending() {
+        let _look = classic();
         let mut a = crate::test_agent();
         let (phone_s, _mac_s) = paired_sessions();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2972,6 +3438,7 @@ mod tests {
 
     #[test]
     fn missions_display_as_cards_without_affecting_plain_chat() {
+        let _look = classic();
         let brief = "VioletOS Mission #178: Focus Timer\nCategory: Apps | Tier: Medium\nIssue: https://github.com/Immortal-Protocols/VioletOS/issues/178\n\nGoal:\nBuild a timer.";
         let card = MissionCard::from_brief(brief).unwrap();
         assert_eq!(card.title, "Focus Timer");
@@ -2997,8 +3464,35 @@ mod tests {
         picture(&cv, "agent-mission-build-card");
     }
 
+    /// (9 Dec) Home's tile follows the stage the Mac reports; installed takes it away.
+    #[test]
+    fn the_build_on_home_follows_the_macs_stages() {
+        let _look = classic();
+        let mut a = crate::test_agent();
+        assert_eq!(a.home_build, None);
+        for (stage, home) in [
+            ("queued", "queued|Focus~Timer"),
+            ("building", "building|Focus~Timer"),
+            ("ready", "ready|Focus~Timer"),
+            ("installing", "installing|Focus~Timer"),
+            ("installed", "-"),
+            ("failed", "failed|Focus~Timer"),
+        ] {
+            a.on_json(serde_json::json!({
+                "t": "mission_build", "number": 178, "title": "Focus Timer", "stage": stage
+            }));
+            assert_eq!(a.home_build.as_deref(), Some(home), "{stage}");
+        }
+        // a stage it does not know changes nothing
+        a.on_json(serde_json::json!({"t": "mission_build", "number": 178, "title": "Focus Timer", "stage": "shipped"}));
+        assert_eq!(a.home_build.as_deref(), Some("failed|Focus~Timer"));
+        let shown = building::Build::parse(a.home_build.as_deref().unwrap()).unwrap();
+        assert_eq!((shown.heading(), shown.says()), ("Building Focus Timer".into(), "Did not build · see Builds on your Mac".into()));
+    }
+
     #[test]
     fn durable_mission_status_updates_a_single_card() {
+        let _look = classic();
         let mut a = crate::test_agent();
         for (stage, label) in [
             ("queued", "App build queued"),
@@ -3019,6 +3513,7 @@ mod tests {
 
     #[test]
     fn send_handoff_submits_immediately_when_session_is_ready() {
+        let _look = classic();
         let mut a = crate::test_agent();
         let (phone_s, mut mac_s) = paired_sessions();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -3045,6 +3540,7 @@ mod tests {
 
     #[test]
     fn send_handoff_queues_while_connecting_and_flushes_when_session_comes_up() {
+        let _look = classic();
         let mut a = crate::test_agent();
         let (phone_s, mut mac_s) = paired_sessions();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -3073,6 +3569,7 @@ mod tests {
 
     #[test]
     fn send_handoff_ignores_empty_and_oversized_files() {
+        let _look = classic();
         let mut a = crate::test_agent();
         let (phone_s, _mac_s) = paired_sessions();
         let (tx, rx) = std::sync::mpsc::channel();

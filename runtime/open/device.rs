@@ -219,12 +219,15 @@ fn render_motion(dst: usize, app: Option<&Surface>, small: Option<&[u32]>, home:
         tile: rect(motion.tile),
         corner: look.corner,
         cover: look.cover,
+        plain: look.plain,
         keep: look.keep,
         hole: look.hole.zip(motion.ground).map(|(t, g)| (rect(t), g)),
         in_place: !motion.at_home,
         over,
         band: band as usize,
         small: look.small,
+        zoom: look.zoom,
+        ground: motion.ground.unwrap_or(0xff00_0000),
     };
     // the writable back buffer, all of it (scanout `target`)
     let dst = unsafe { core::slice::from_raw_parts_mut(dst as *mut u32, WIDTH * HEIGHT) };
@@ -544,6 +547,34 @@ pub mod camera {
     pub fn frames() -> u32 {
         get(10)
     }
+    /// Power's last answer to Camera about the front sensor's DVDD (PM6125
+    /// GPIO1; targets/moto-g-play-2024/camera.rs `pmic_gpio1_set`), logged when
+    /// it changes: words 24..34 the pin's report, 34 the reply's op << 8 | state.
+    #[cfg(not(small_catalog))]
+    fn dvdd() {
+        static LAST: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        let answer = get(34);
+        if answer == 0 {
+            return;
+        }
+        let mut report = [0u8; 40];
+        let mut sig = answer;
+        for i in 0..10 {
+            let w = get(24 + i);
+            report[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
+            sig = sig.rotate_left(5) ^ w;
+        }
+        if LAST.swap(sig, core::sync::atomic::Ordering::Relaxed) == sig {
+            return;
+        }
+        let report = super::super::haptic::Report(report);
+        if answer >> 8 == 0 && report.known() {
+            super::super::Log::line(format_args!("camera: front DVDD {}", report));
+        } else {
+            super::super::Log::line(format_args!("camera: front DVDD not switched: Power answered op {}", answer >> 8));
+        }
+    }
+
     /// The CameraFrame header (runtime/open/abi.rs) for the newest frame, its
     /// offset in the window and its length, or the header alone after a failure.
     pub fn newest() -> ([u32; 8], Option<(usize, usize)>) {
@@ -558,6 +589,8 @@ pub mod camera {
                 "camera: state={} err=0x{:x} sensor=0x{:x} frames={} aux=0x{:x}",
                 state, error, get(17), frames, get(23)
             ));
+            #[cfg(not(small_catalog))]
+            dvdd();
         }
         (h, frame)
     }
@@ -1021,6 +1054,7 @@ impl Runtime {
                 let mut motion = Motion::opened(owner, tile.unwrap_or(Tile::fallback()), now);
                 motion.at_home = tile.is_some();
                 motion.ground = self.home_ground();
+                motion.corner = self.home_corner();
                 self.shell.motion = Some(motion);
             }
             self.shell.motion.as_mut().unwrap().grab(x, y, now);
@@ -1352,6 +1386,11 @@ impl Runtime {
         self.fs.with(HOME_TILES, |d| super::app_motion::ground_of(core::str::from_utf8(d).unwrap_or(""))).flatten()
     }
 
+    /// The corner of Home's tiles (device px), from its list of tiles ("corner N").
+    fn home_corner(&self) -> Option<i32> {
+        self.fs.with(HOME_TILES, |d| super::app_motion::corner_of(core::str::from_utf8(d).unwrap_or(""))).flatten()
+    }
+
     /// Home's surface, once it has drawn.
     fn home_surface(&self) -> Option<&Surface> {
         self.home.and_then(|i| self.apps[i].as_ref()).and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame)
@@ -1383,11 +1422,12 @@ impl Runtime {
             Some(m) => m.retarget(0.0, true, now),
             None => {
                 let tile = self.home_tile(i, owner);
-                let ground = self.home_ground();
+                let (ground, corner) = (self.home_ground(), self.home_corner());
                 self.shell.motion = Some(Motion::closing(owner, tile.unwrap_or(Tile::fallback()), now));
                 if let Some(m) = self.shell.motion.as_mut() {
                     m.at_home = tile.is_some();
                     m.ground = ground;
+                    m.corner = corner;
                 }
             }
         }
@@ -1520,8 +1560,9 @@ impl Runtime {
                 self.shell.motion.as_mut().unwrap().retry_at(now);
                 return;
             };
-            // the tile's corner: 8 in every look (os/shell.js uses 8 / s0 whatever the look says)
-            let corner = 16;
+            // the tile's own corner, as Home draws its tiles (its list's "corner"); 8 logical
+            // from a Home that does not say (os/shell.js uses 8 / s0 whatever the look says)
+            let corner = motion.corner.unwrap_or(16);
             let t0 = sys::now_ns();
             // the app's frame made half size, a part a frame, while its window is on its way to
             // small (app_motion SMALL_SOON); drawn from once it is whole
@@ -1622,7 +1663,7 @@ impl Runtime {
         let (x, y) = m.tile.centre();
         let when = at + (ahead * 1e9) as u64;
         self.shell.told = Some(m.owner);
-        let code = super::app_motion::landing_code(rate);
+        let code = m.landing_code_for(rate);
         self.event(h, InputEvent { timestamp_us: when / 1000, kind: EVENT_LIFECYCLE, code, x, y, value: LIFECYCLE_LANDED });
     }
 
@@ -1679,13 +1720,14 @@ impl Runtime {
             None if self.shell.origin.is_some_and(|(p, _)| p == pid) => self.shell.origin = None,
             None => {}
         }
-        let ground = self.home_ground();
+        let (ground, corner) = (self.home_ground(), self.home_corner());
         self.shell.motion = Some(Motion::opening(pid, tile.unwrap_or(Tile::fallback()), sys::now_ns()));
         if let Some(m) = self.shell.motion.as_mut() {
             // (Home's own tile: caught while it opens and swiped home, it lands back in it)
             m.at_home = tile.is_some();
             m.under = if tile.is_some() { None } else { under };
             m.ground = ground;
+            m.corner = corner;
         }
         self.shell.meter = MotionMeter::default();
         true
@@ -2949,6 +2991,17 @@ impl Runtime {
                 }
             }
             Some("installed") => self.store.list(),
+            // Settings › Privacy: what every app was answered when the system asked for one of its
+            // powers (manifest.rs `consents`), and an answer taken back. Settings only
+            // (the system capability: policy.rs `sys_cap`).
+            // (not in the 32-bit QEMU image, whose catalog has one 1 MiB window: its look has no Privacy page)
+            #[cfg(not(small_catalog))]
+            Some("consents") => self.consents(words.next()),
+            #[cfg(not(small_catalog))]
+            Some("consent-set") => match (words.next(), words.next().and_then(Cap::parse), words.next()) {
+                (Some(name), Some(cap), Some(to)) => self.consent_set(name, cap, to),
+                _ => String::from("error usage: consent-set NAME CAP deny|ask\n"),
+            },
             // Full-system updates into the inactive boot slot (update.rs), for Settings and the agent.
             Some("update") => {
                 let path = self.apps[i].as_ref().map_or(String::new(), |a| a.path.clone());
@@ -2995,8 +3048,8 @@ impl Runtime {
                         if key == "fp.edgeRows" {
                             super::trusted_ui::edge_rows_set(matches!(value, "ramp" | "three"));
                         }
-                        if key == "fp.agentDrop" {
-                            super::trusted_ui::drop_top_set(value == "top");
+                        if key == "fp.agentDrop" || key == "fp.form" || key == "fp.agentKey" {
+                            super::trusted_ui::drop_top_set();
                         }
                         if key == "time.city" {
                             if let Ok(city) = value.parse::<usize>() {

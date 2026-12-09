@@ -1699,3 +1699,186 @@ fn fogona_zerocopy_dual_pipe_app_band_and_covered_transitions() {
     assert!(b.zc_hw_active, "returning to Mode::App re-enables zero-copy dual-pipe mode");
     assert_eq!(b.shown_pixel(360, 800), 0xffaa_bbcc);
 }
+
+// ---- the band's status (Faceplate 7be4554: bars.js FpBand) ----
+
+/// The band printed over white by `word` (runtime/open/trusted_ui.rs `band_status`).
+fn band_over_white(word: u32, studio: bool) -> Fake {
+    let mut hw = Fake::new();
+    hw.screen[..(trusted::BAND_H * W) as usize].fill(0xffff_ffff);
+    let ink = ui::band_ink(|_, _| 0xffff_ffff, 0);
+    let mut pen = ui::Pen::new(&mut hw, Rect::new(0, 0, W, trusted::BAND_H));
+    ui::paint_over(&mut pen, word, 0, &ui::VoiceRender::ZERO, ink, studio);
+    hw
+}
+fn band_word(wifi: bool, cell: u32, percent: u32, words: u32) -> u32 {
+    (1 << 31) | 46 | (wifi as u32) << 16 | 1 << 17 | percent << 18 | (cell & 7) << 25 | words
+}
+/// How many pixels of x0..x1 x y0..y1 are not white.
+fn inked(hw: &Fake, x0: u32, x1: u32, y0: u32, y1: u32) -> usize {
+    (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| hw.screen[(y * W + x) as usize] != 0xffff_ffff).count()
+}
+
+#[test]
+fn the_band_status_bits_are_the_protocols() {
+    assert_eq!((ui::ST_LTE, ui::ST_CHARGING, ui::ST_NO_SIM), (protocol::BAND_LTE, protocol::BAND_CHARGING, protocol::BAND_NO_SIM));
+    // above the signal's three bits (25..28), below the valid bit
+    assert_eq!((ui::ST_LTE | ui::ST_CHARGING | ui::ST_NO_SIM) & (7 << 25 | 1 << 31 | 0x7f << 18 | 3 << 16 | 0xffff), 0);
+}
+
+#[test]
+fn lte_stands_after_the_bars_only_while_the_data_goes_over_the_mobile_network() {
+    // owner-band-cell (e5e53c9) with Studio's battery 25 wide (9 Dec, the owner: "more sleek"):
+    // the bars from 525 to 558, "LTE" from 566 to 602, the battery at 618
+    let lte = band_over_white(band_word(false, 5, 91, ui::ST_LTE), true);
+    assert!(inked(&lte, 568, 602, 20, 44) > 100, "LTE printed");
+    assert!(inked(&lte, 525, 558, 22, 42) > 300, "the four bars");
+    assert_eq!(inked(&lte, 478, 525, 0, 64), 0, "nothing left of the bars");
+    let bars_only = band_over_white(band_word(false, 5, 91, 0), true);
+    assert_eq!(inked(&bars_only, 525, 558, 0, 64), 0, "without LTE the bars move to its place");
+    assert!(inked(&bars_only, 569, 602, 22, 42) > 300, "the bars end 8 left of the battery");
+    // the bars stand on row 42, the tallest 20 high, each 6 wide, crisp at whole logical px
+    assert_eq!(lte.screen[(41 * W + 554) as usize], ui::STUDIO_INK);
+    assert_eq!(lte.screen[(42 * W + 554) as usize], 0xffff_ffff);
+    assert_eq!(lte.screen[(30 * W + 525) as usize], 0xffff_ffff);
+    assert_eq!(lte.screen[(30 * W + 551) as usize], 0xffff_ffff);
+}
+
+#[test]
+fn unlit_bars_are_a_quarter_of_the_ink() {
+    let one = band_over_white(band_word(false, 2, 50, ui::ST_LTE), true);
+    let lit = one.screen[(38 * W + 528) as usize] & 0xff;
+    let ghost = one.screen[(38 * W + 554) as usize] & 0xff;
+    assert_eq!(lit, 0x0f);
+    assert!((185..=200).contains(&ghost), "ghost {ghost}");
+}
+
+#[test]
+fn no_sim_is_said_in_words_where_the_bars_stand_and_wifi_stands_beside_it() {
+    let w = band_over_white(band_word(true, 0, 45, ui::ST_NO_SIM), true);
+    // "No SIM" ends 8 left of Wi-Fi (574..604), in the ink at 56 %: no pixel of it darker than that
+    assert!(inked(&w, 486, 558, 20, 44) > 150, "No SIM printed");
+    let darkest = (20..44).flat_map(|y| (486..558).map(move |x| (x, y))).map(|(x, y)| w.screen[(y * W + x) as usize] & 0xff).min().unwrap();
+    assert!((105..=125).contains(&darkest), "the words at 56 %: {darkest}");
+    assert!(inked(&w, 574, 604, 22, 44) > 100, "Wi-Fi's arcs");
+    // no bars even with a signal in the cell bits (the words win): nothing in the full ink
+    let w = band_over_white(band_word(false, 5, 45, ui::ST_NO_SIM), true);
+    let darkest = (0..64).flat_map(|y| (440..604).map(move |x| (x, y))).map(|(x, y)| w.screen[(y * W + x) as usize] & 0xff).min().unwrap();
+    assert!(darkest >= 105, "no bar: {darkest}");
+}
+
+#[test]
+fn a_low_battery_fills_in_the_red_and_a_charging_one_shows_its_bolt() {
+    let red = 0xffb8_402f;
+    // (Studio's battery, 25 wide whatever the figure: ui::battery_box_in)
+    let at = ui::battery_box_in(ui::LOW, false, true).0 as u32 + 2;
+    let low = band_over_white(band_word(false, 0, ui::LOW, 0), true);
+    assert_eq!(low.screen[(32 * W + at) as usize], red, "15 % fills in red");
+    let ok = band_over_white(band_word(false, 0, ui::LOW + 1, 0), true);
+    assert_eq!(ok.screen[(32 * W + at) as usize], ui::STUDIO_INK, "16 % in the ink");
+    // (9 Dec, the owner: charging shows the charging icon only, not the percentage) the bolt alone,
+    // in the middle of the pill, in the number's white; no figures beside it
+    let bolt = band_over_white(band_word(false, 0, 45, ui::ST_CHARGING), true);
+    let (left, _, w, _) = ui::battery_box_in(45, true, true);
+    let mid = (left + w / 2.0).round() as u32;
+    let white = |hw: &Fake, x0: u32, x1: u32| (26..40).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| hw.screen[(y * W + x) as usize] == 0xffff_ffff).count();
+    assert!(white(&bolt, mid - 6, mid + 6) > 12, "the bolt in the middle");
+    let edge = left.round() as u32;
+    assert_eq!(white(&bolt, edge + 2, mid - 8) + white(&bolt, mid + 8, edge + w as u32 - 2), 0, "no figures while it charges");
+}
+
+/// (9 Dec, faceplate e5e53c9: owner-band-cell, owner-band-nosim) the pill is as wide as its
+/// figure and 4 each side, never under 28, its right end where it stands: two figures 28, three
+/// wider, the bolt alone 28.
+#[test]
+fn the_battery_is_as_wide_as_its_figure_and_room_each_side() {
+    let (x, _, w, _) = ui::battery_box(91, false);
+    assert_eq!((x, w), (612.0, 56.0), "owner-band-cell: 306, 28 wide");
+    // charging: the bolt alone, so the least pill (owner-band-nosim, 9 Dec b81749f)
+    let (x, _, w, _) = ui::battery_box(45, true);
+    assert!((w - 56.0).abs() < 0.01 && (x + w - 668.0).abs() < 0.01, "charging: 28 wide: {x} {w}");
+    let (x, _, w, _) = ui::battery_box(100, false);
+    assert!(w > 56.0 && x + w == 668.0, "three figures: {w}");
+    let (_, _, w, _) = ui::battery_box(7, false);
+    assert_eq!(w, 56.0, "never under 28");
+}
+
+#[test]
+fn studio_s_battery_is_round_at_its_ends_and_its_number_white() {
+    let (x, y, _, h) = ui::BATTERY;
+    let studio = band_over_white(band_word(false, 0, 91, 0), true);
+    let old = band_over_white(band_word(false, 0, 91, 0), false);
+    // one px in from the corner: inside the old look's corner of 6, outside Studio's of 12
+    assert_ne!(old.screen[((y + 2) * W + x + 2) as usize], 0xffff_ffff);
+    assert_eq!(studio.screen[((y + 2) * W + x + 2) as usize], 0xffff_ffff);
+    let whites = |hw: &Fake| (y..y + h).flat_map(|r| (x..x + 48).map(move |c| (c, r))).filter(|&(c, r)| hw.screen[(r * W + c) as usize] == 0xffff_ffff).count();
+    assert!(whites(&studio) > whites(&old) + 40, "the figures in white");
+}
+
+// ---- the system's questions (Faceplate 7be4554: os/system.js `allow`) ----
+
+#[test]
+fn every_question_is_a_sentence_as_the_design_asks_it() {
+    use trusted::*;
+    for (cap, words) in [
+        (CAP_LOCATION, "use where you are"),
+        (CAP_NET, "use the internet"),
+        (CAP_MIC, "use the microphone"),
+        (CAP_CAMERA, "use the camera"),
+        (CAP_BLUETOOTH, "use Bluetooth"),
+        (CAP_INSTALL_APPS, "install apps"),
+        (CAP_JIT, "run code it writes"),
+        (CAP_LLM, "use the paired agent"),
+    ] {
+        assert_eq!(cap_words(cap), Some(words));
+    }
+    // no word in capitals, in any question the trusted UI asks
+    for bit in 0..32 {
+        if let Some(w) = cap_words(1 << bit) {
+            assert!(w.split(' ').all(|word| word.len() < 2 || word.bytes().any(|b| b.is_ascii_lowercase())), "{w}");
+            assert!(w.as_bytes()[0].is_ascii_lowercase(), "{w}: it follows \"Allow Compass to\"");
+        }
+    }
+}
+
+/// (9 Dec) In Studio a pairing prompt is the Allow card (Faceplate owner-pair): Pair is tapped
+/// where Allow is (40, 1300, 640 x 126) and Cancel where Don't allow is (1434); the keys of the
+/// old pairing card (24, 1312 and 1448, 672 wide) are no keys at their edges any more.
+#[test]
+fn in_studio_a_pairing_is_answered_on_the_allow_card_s_keys() {
+    use trusted::*;
+    assert_eq!(studio_rect(ALLOW), [40, 1300, 640, 126]);
+    assert_eq!(studio_rect(DENY), [40, 1434, 640, 126]);
+    let answer = |x: i32, y: i32| {
+        let mut ui = Ui::new();
+        ui.studio = true;
+        assert!(ui.ask(Ask::pair(7, b"Braun LE 1", b"482913", PAIR_NUMERIC)));
+        ui.arm(0, false);
+        let t = QUIET_NS + 1;
+        ui.touch(x, y, true, t);
+        ui.touch(x, y, false, t + 50_000_000);
+        ui.answer
+    };
+    assert_eq!(answer(360, 1363), Some((7, true)), "Pair");
+    assert_eq!(answer(60, 1310), Some((7, true)), "Pair, near its corner");
+    assert_eq!(answer(360, 1497), Some((7, false)), "Cancel");
+    assert_eq!(answer(670, 1550), Some((7, false)), "Cancel, near its corner");
+    // beside the keys, in the card's margin (the old pairing keys reached there)
+    assert_eq!(answer(30, 1363), None);
+    assert_eq!(answer(690, 1497), None);
+    assert_eq!(answer(360, 1430), None, "between the keys");
+}
+
+#[test]
+fn in_studio_the_screenshots_keys_are_where_its_card_draws_them() {
+    use trusted::*;
+    for b in [ALLOW, DENY] {
+        let [x, y, w, h] = studio_rect(b);
+        assert_eq!(snapshot_hit((x + w / 2) as i32, (y + h / 2) as i32, true), Some(b));
+        let [x, y, w, h] = snapshot_rect(b);
+        assert_eq!(snapshot_hit((x + w / 2) as i32, (y + h / 2) as i32, false), Some(b));
+    }
+    // the old look's Share is not a key of Studio's card
+    let [x, y, w, h] = snapshot_rect(ALLOW);
+    assert_eq!(snapshot_hit((x + w / 2) as i32, (y + h / 2) as i32, true), None);
+}

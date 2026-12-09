@@ -8,7 +8,9 @@ mod faceplate;
 mod wifi;
 mod wifi_ui;
 mod fetch;
+mod nettest;
 mod updates;
+mod studio;
 
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
@@ -83,6 +85,7 @@ fn status() -> Status {
         screen_pair_ready: screen.get("paired").is_some_and(|v| v == "1"),
         screen_save_failed: screen.get("save_failed").is_some_and(|v| v == "1"),
         relay_at: faceplate::relay_host(&violet::sys("get relay")),
+        wifi_up: violet::wifi::state().connected != 0,
         ..Status::default()
     };
     pages::cellular_status_parse(&mut out, &violet::sys("cellular"));
@@ -107,6 +110,8 @@ struct App {
     /// The system's keypad was asked to set or remove the passcode: what it was before.
     passcode_asked: Option<(&'static str, bool)>,
     screen_access_asked: bool,
+    /// The connection test (Settings › Mobile data › Test the connection).
+    test: nettest::Test,
 }
 
 impl App {
@@ -155,6 +160,11 @@ impl App {
         self.status.relay_on = self.relay_on;
         self.status.code = self.code.clone();
         self.status.update_ready = self.updates.ready();
+        self.status.net = self.test.outcome();
+        // Privacy open: every application's answers (runtime/open/manifest.rs `consents`)
+        if self.menu.on_privacy() {
+            self.status.consents = pages::parse_consents(&violet::sys("consents"), &self.status.installed);
+        }
     }
 
     /// What a touch on the menu asked for.
@@ -301,6 +311,25 @@ impl App {
                     self.menu.tell("Could not start", "try again");
                 }
             }
+            Action::NetTest => {
+                // (without a network there is nothing to test: the page says what to turn on)
+                self.refresh();
+                if faceplate::has_network(&self.status) {
+                    self.test.start();
+                    self.refresh();
+                }
+            }
+            Action::Consent(name, cap, allow) => {
+                let answer = violet::sys(&pages::may_command(&name, cap, allow));
+                println!("settings: {name} {cap}: {} -> {answer}", if allow { "asks again" } else { "taken back" });
+                let title = pages::app_title(&name, &self.status.installed);
+                if answer != "ok" {
+                    self.menu.tell(format!("Could not change {title}"), "");
+                } else if allow {
+                    self.menu.tell(title, "asks the next time it needs it");
+                }
+                self.refresh();
+            }
             Action::PowerOff => {
                 println!("settings: powering off");
                 let answer = violet::sys("power off");
@@ -321,6 +350,59 @@ impl App {
             self.status.brightness = pct;
         }
         println!("settings: brightness {}%", self.status.brightness);
+    }
+
+    /// The page in view is over another and can be drawn back from the left edge: a page of
+    /// the menu over another, or Wi-Fi, Bluetooth and Updates (pages over the menu) at their
+    /// first page.
+    fn can_go_back(&self) -> bool {
+        match self.section {
+            Section::Menu => self.menu.deep(),
+            Section::Wifi => self.wifi.at_top(),
+            Section::Bluetooth => self.bt.at_top(),
+            Section::Updates => self.updates.at_top(),
+        }
+    }
+
+    /// The page in view, nothing on it pressed.
+    fn draw_unpressed(&mut self, cv: &mut Canvas, fonts: &Fonts) {
+        let st = self.status.clone();
+        match self.section {
+            Section::Menu => self.menu.draw_unpressed(cv, &st, fonts),
+            Section::Wifi => self.wifi.draw(cv, fonts),
+            Section::Bluetooth => self.bt.draw(cv, fonts),
+            Section::Updates => self.updates.draw(cv, fonts),
+        }
+    }
+
+    /// The page under the one in view, as it stands.
+    fn draw_under(&mut self, cv: &mut Canvas, fonts: &Fonts) {
+        let st = self.status.clone();
+        match self.section {
+            Section::Menu => self.menu.draw_under(cv, &st, fonts),
+            _ => self.menu.draw_unpressed(cv, &st, fonts),
+        }
+    }
+
+    /// The finger that is down now draws the page back: nothing it touched is pressed.
+    fn cancel_touch(&mut self) {
+        match self.section {
+            Section::Menu => self.menu.cancel_touch(),
+            Section::Wifi => self.wifi.cancel_touch(),
+            Section::Bluetooth => self.bt.pressed = None,
+            Section::Updates => self.updates.cancel_touch(),
+        }
+    }
+
+    /// Back to the page under the one in view, at once (the drag back let it go).
+    fn go_back(&mut self) {
+        match self.section {
+            Section::Menu => {
+                self.menu.back();
+                let _ = self.menu.take_slide();
+            }
+            _ => self.go(Section::Menu),
+        }
     }
 
     /// True when the screen needs drawing.
@@ -358,8 +440,8 @@ impl App {
 
 /// A page drawn back by the finger from the left edge (Faceplate round 21, pane.js; as
 /// Notes does): it follows the finger one to one from where it stood, the slop taken out, the
-/// wrong way it resists; let go, it leaves when its momentum points past half the width, and
-/// glides there with the hand's speed.
+/// wrong way it resists; let go, it leaves on iOS's rule (`back::release`, 9 Dec), and glides
+/// there with the hand's speed.
 #[derive(Default)]
 struct EdgeDrag {
     /// Where a finger came down in the strip at the left edge, on a page that can go back
@@ -408,14 +490,112 @@ impl EdgeDrag {
     /// (logical px a second). Caught on its way and let go without moving it, it goes on to
     /// its place.
     fn release(&mut self, at: f32) -> (bool, f32) {
-        use violet::faceplate::{interactions::push, spring::project, tokens::gesture, SCALE};
+        use violet::faceplate::SCALE;
         if self.caught && !self.moved {
             return (false, 0.0);
         }
-        let speed = self.trail.velocity().0;
+        // (9 Dec) iOS's rule (faceplate interactions.swipeBack): where it is + 0.35 s of its speed
+        // and acceleration past half the width, a flick 4.25 times as fast
         let w = violet::W as f32 / SCALE;
-        (at / SCALE + project(speed, gesture::DECELERATION_FAST) > w * push::DISMISS, speed)
+        violet::faceplate::back::release(&self.trail, at / SCALE / w, w)
     }
+}
+
+/// The pages that move, as Settings' loop keeps them: one on its way (`slide`), one a finger
+/// holds (`edge`), the two pictures they are made of, and the section last drawn.
+struct Pages<'a> {
+    slide: &'a mut Option<Slide>,
+    edge: &'a mut EdgeDrag,
+    top: &'a mut Canvas,
+    under: &'a mut Canvas,
+    last_section: &'a mut Section,
+}
+
+/// What a touch came to.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Touched {
+    /// The finger has a page, or caught one on its way: `c` is the frame to show now.
+    Shown,
+    /// A page was let go and glides on (the loop draws it).
+    LetGo,
+    /// The app's own touch: whether the screen needs drawing.
+    App(bool),
+}
+
+/// A touch as Settings' loop takes it from the system (and as the tests feed it): on a page
+/// that can go back, the strip at the left edge draws it back (os/pane.js; iOS's rule,
+/// `back::release`); anything else is the app's. (9 Dec: Wi-Fi, Bluetooth and Updates are
+/// pages over the menu too; before, only the menu's own pages could be drawn back, and a
+/// swipe from the edge of Wi-Fi was a tap on the row under the finger.)
+fn touch_event(app: &mut App, p: Pages, fonts: &Fonts, c: &mut Canvas, (kind, ex, ey): (u16, i32, i32), t_us: u64, now: Instant) -> Touched {
+    use violet::faceplate::SCALE;
+    let (lx, ly) = (ex as f32 / SCALE, ey as f32 / SCALE);
+    let deep = app.can_go_back();
+    if kind == TOUCH_DOWN {
+        *p.edge = EdgeDrag::default();
+        match p.slide.as_mut() {
+            // a page on its way in (or back) is caught by the strip at its left edge, where it
+            // is; the finger then carries it
+            Some(s) if deep => {
+                if let Some(x) = s.catch(lx) {
+                    *p.slide = None;
+                    app.cancel_touch();
+                    *p.edge = EdgeDrag { from: Some((lx, ly)), at: Some(x), start: x, ox: Some(0.0), caught: true, ..EdgeDrag::default() };
+                    p.edge.trail.start(t_us, lx, ly);
+                    compose(c, p.top, p.under, x);
+                    return Touched::Shown;
+                }
+            }
+            Some(_) => {}
+            None if deep && lx < violet::faceplate::back::edge() => {
+                p.edge.from = Some((lx, ly));
+                p.edge.trail.start(t_us, lx, ly);
+                // the page and the one under it are drawn now, while nothing moves, so the
+                // first frame of the drag is only put together
+                app.draw_unpressed(p.top, fonts);
+                app.draw_under(p.under, fonts);
+            }
+            None => {}
+        }
+    }
+    if let (TOUCH_MOVE, Some(_)) = (kind, p.edge.from) {
+        let held = p.edge.at.is_some();
+        if let Some(at) = p.edge.follow(lx, ly, t_us) {
+            if !held {
+                // the page lets go of the touch and follows the finger
+                app.cancel_touch();
+            }
+            compose(c, p.top, p.under, at);
+            return Touched::Shown;
+        }
+    }
+    if let (TOUCH_UP, Some(at)) = (kind, p.edge.at) {
+        p.edge.trail.add(t_us, lx, ly);
+        let (leave, speed) = p.edge.release(at);
+        let tapped = p.edge.caught && !p.edge.moved;
+        *p.edge = EdgeDrag::default();
+        // a page caught on its way and let go where it was caught was tapped, not drawn: it goes
+        // on arriving, and the tap is the page's, where the finger is on it (CI's QEMU taps the
+        // back key while Wi-Fi still slides in; on the phone a key is tapped as the page comes)
+        if tapped {
+            *p.slide = Some(Slide::arrive(at, 0.0, now));
+            let x = ex - at.round() as i32;
+            app.touch(TOUCH_DOWN, x, ey);
+            return Touched::App(app.touch(TOUCH_UP, x, ey));
+        }
+        // let go far enough: the page goes, and that is felt (pane.js); it glides out
+        // (closing) or back (opening) from where it is, at the hand's speed
+        if leave {
+            violet::faceplate::feel::haptic("tick");
+            app.go_back();
+            *p.last_section = app.section;
+            *p.slide = Some(Slide::leave(at, speed * SCALE, now));
+        } else {
+            *p.slide = Some(Slide::arrive(at, speed * SCALE, now));
+        }
+        return Touched::LetGo;
+    }
+    Touched::App(app.touch(kind, ex, ey))
 }
 
 /// A page on its way from the right or back to it, drawn over the page under it: its left
@@ -427,14 +607,17 @@ struct Slide {
 }
 
 impl Slide {
+    /// To its place from `from`, at `speed` (panel px a second): a finger's when it let the page
+    /// go, whichever way it went (spring::Glide::release: let go still moving right, the page
+    /// goes on with the hand, turns and comes back; it stopped dead there), or 0 from rest.
     fn arrive(from: f32, speed: f32, now: Instant) -> Self {
         let mut x = violet::faceplate::spring::Glide::at(from);
-        x.to(0.0, true, speed, now);
+        x.release(0.0, true, speed, now);
         Slide { x, on_top: true }
     }
     fn leave(from: f32, speed: f32, now: Instant) -> Self {
         let mut x = violet::faceplate::spring::Glide::at(from);
-        x.to(violet::W as f32, false, speed, now);
+        x.release(violet::W as f32, false, speed, now);
         Slide { x, on_top: false }
     }
     /// The page arriving is sent back at once: the same movement turns, with the speed it has.
@@ -445,9 +628,9 @@ impl Slide {
     /// A finger at `lx` (logical px) on the strip at the left edge of a page that arrives or
     /// comes back: it is caught where it is (its left edge, panel px).
     fn catch(&mut self, lx: f32) -> Option<f32> {
-        use violet::faceplate::{tokens::gesture, SCALE};
+        use violet::faceplate::SCALE;
         let left = self.x.value / SCALE;
-        (self.on_top && lx >= left && lx < left + gesture::EDGE_WIDTH).then(|| {
+        (self.on_top && lx >= left && lx < left + violet::faceplate::back::edge()).then(|| {
             self.x.set(self.x.value);
             self.x.value
         })
@@ -455,14 +638,17 @@ impl Slide {
 }
 
 /// The page with its left edge at `split` (panel pixels) over the page under it, which
-/// gives way by 0.3 of the travel (interactions.push.UNDER).
+/// gives way by 0.3 of the travel (interactions.push.UNDER), dimmed, with the page's shadow.
 fn compose(c: &mut Canvas, page: &Canvas, under: &Canvas, split: f32) {
     let (w, h) = (violet::W, violet::H);
     let split = (split.round().max(0.0) as usize).min(w);
     let shift = ((w - split) as f32 * violet::faceplate::interactions::push::UNDER).round() as usize;
+    // (9 Dec) the page under it dimmed and the shadow at the edge, as iOS (fp::back::Shade),
+    // in the same pass as the copy
+    let shade = violet::faceplate::back::Shade::new(split, w);
     for y in 0..h {
         let row = y * w;
-        c.px[row..row + split].copy_from_slice(&under.px[row + shift..row + shift + split]);
+        shade.copy(&mut c.px[row..row + split], &under.px[row + shift..row + shift + split]);
         c.px[row + split..row + w].copy_from_slice(&page.px[row..row + w - split]);
     }
 }
@@ -487,6 +673,7 @@ fn main() {
         relay_on,
         passcode_asked: None,
         screen_access_asked: false,
+        test: nettest::Test::default(),
     };
     if saved.is_empty() {
         app.keep_relay();
@@ -528,6 +715,10 @@ fn main() {
         if dirty || slide.is_some() {
             // the instant of the frame being drawn, on the panel's grid (diag-perf M1)
             let now = violet::frame::time();
+            if app.section == Section::Wifi {
+                // the keyboard, and the password card riding on it, to this frame
+                app.wifi.advance(now);
+            }
             let asked = if !dirty {
                 None
             } else if app.section != last_section && (last_section == Section::Menu || app.section == Section::Menu) {
@@ -633,6 +824,11 @@ fn main() {
             // behind another application the offer's film does not play on: no frame, and no
             // wake, for it alone (the search is cleared when Settings comes back)
             dirty |= ticked && !(behind && app.menu.film_only());
+            // a quick tap in the list, its press shown for a flash, is acted on now (9 Dec)
+            if app.menu.flashed(&app.status) {
+                dirty = true;
+                others = true;
+            }
             // a dialog's answer is done once the dialog has fallen away (round 27)
             if let Some(action) = app.menu.answered() {
                 app.act(action);
@@ -671,74 +867,24 @@ fn main() {
                 }
                 dirty = true;
             } else if matches!(e.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP) {
-                use violet::faceplate::{tokens::gesture, SCALE};
                 app.menu.stamp = e.t_us;
                 let now = Instant::now();
                 let t_us = violet::faceplate::scroll::stamp(e.t_us, now);
-                let (lx, ly) = (e.x as f32 / SCALE, e.y as f32 / SCALE);
-                let deep = app.section == Section::Menu && app.menu.deep();
-                if e.kind == TOUCH_DOWN {
-                    edge = EdgeDrag::default();
-                    match slide.as_mut() {
-                        // a page on its way in (or back) is caught by the strip at its left
-                        // edge, where it is; the finger then carries it
-                        Some(s) if deep => {
-                            if let Some(x) = s.catch(lx) {
-                                slide = None;
-                                app.menu.cancel_touch();
-                                edge = EdgeDrag { from: Some((lx, ly)), at: Some(x), start: x, ox: Some(0.0), caught: true, ..EdgeDrag::default() };
-                                edge.trail.start(t_us, lx, ly);
-                                compose(&mut c, &top, &under, x);
-                                screen.show_all(&c);
-                                next = events.try_recv().ok();
-                                continue;
-                            }
-                        }
-                        Some(_) => {}
-                        None if deep && lx < gesture::EDGE_WIDTH => {
-                            edge.from = Some((lx, ly));
-                            edge.trail.start(t_us, lx, ly);
-                            // the page and the one under it are drawn now, while nothing moves,
-                            // so the first frame of the drag is only put together
-                            let st = app.status.clone();
-                            app.menu.draw_unpressed(&mut top, &st, &fonts);
-                            app.menu.draw_under(&mut under, &st, &fonts);
-                        }
-                        None => {}
-                    }
-                }
-                if let (TOUCH_MOVE, Some(_)) = (e.kind, edge.from) {
-                    let held = edge.at.is_some();
-                    if let Some(at) = edge.follow(lx, ly, t_us) {
-                        if !held {
-                            // the page lets go of the touch and follows the finger
-                            app.menu.cancel_touch();
-                        }
-                        compose(&mut c, &top, &under, at);
+                let pages = Pages { slide: &mut slide, edge: &mut edge, top: &mut top, under: &mut under, last_section: &mut last_section };
+                match touch_event(&mut app, pages, &fonts, &mut c, (e.kind, e.x, e.y), t_us, now) {
+                    // the finger has a page, or caught one on its way: shown at once
+                    Touched::Shown => {
                         screen.show_all(&c);
                         next = events.try_recv().ok();
                         continue;
                     }
-                }
-                if let (TOUCH_UP, Some(at)) = (e.kind, edge.at) {
-                    edge.trail.add(t_us, lx, ly);
-                    let (leave, speed) = edge.release(at);
-                    edge = EdgeDrag::default();
-                    // let go far enough: the page goes, and that is felt (pane.js); it glides
-                    // out (closing) or back (opening) from where it is, at the hand's speed
-                    if leave {
-                        violet::faceplate::feel::haptic("tick");
-                        app.menu.back();
-                        let _ = app.menu.take_slide();
-                        last_section = app.section;
-                        slide = Some(Slide::leave(at, speed * SCALE, now));
-                    } else {
-                        slide = Some(Slide::arrive(at, speed * SCALE, now));
+                    // a page let go glides on, drawn by the loop
+                    Touched::LetGo => {
+                        next = events.try_recv().ok();
+                        continue;
                     }
-                    next = events.try_recv().ok();
-                    continue;
+                    Touched::App(d) => dirty |= d,
                 }
-                dirty |= app.touch(e.kind, e.x, e.y);
             } else if app.section==Section::Menu && app.menu.typing && violet::keyboard::from_event(&e).is_some(){app.menu.key(violet::keyboard::from_event(&e).unwrap()); dirty=true;
             } else if let (Section::Wifi, Some(k)) = (app.section, violet::keyboard::from_event(&e)) {
                 // A Bluetooth keyboard types the password too.
@@ -763,6 +909,194 @@ fn main() {
                 others = true;
             }
         }
+    }
+}
+
+/// The swipe back fed as the phone feeds it: device px and the touch's own times through
+/// `touch_event`, the loop's entry point (9 Dec: on the phone, a swipe from the left edge of
+/// Settings › Wi-Fi did not move the page and was taken as a tap on the row under the finger).
+#[cfg(test)]
+mod swipe_back {
+    use super::*;
+    use violet::device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
+
+    fn app() -> App {
+        App {
+            menu: faceplate::Menu::new(),
+            section: Section::Menu,
+            status: Status::default(),
+            wifi: wifi::App::new(),
+            bt: bluetooth::App::new(),
+            updates: updates::App::new(),
+            code: "3FA94C0B17DE".into(),
+            relay_on: false,
+            passcode_asked: None,
+            screen_access_asked: false,
+            test: nettest::Test::default(),
+        }
+    }
+
+    /// What the loop keeps, and the frame it shows.
+    struct Lp { slide: Option<Slide>, edge: EdgeDrag, top: Canvas, under: Canvas, last: Section, c: Canvas }
+
+    impl Lp {
+        fn new(app: &App) -> Self {
+            Lp { slide: None, edge: EdgeDrag::default(), top: Canvas::new(violet::W, violet::H), under: Canvas::new(violet::W, violet::H), last: app.section, c: Canvas::new(violet::W, violet::H) }
+        }
+        fn touch(&mut self, app: &mut App, fonts: &Fonts, kind: u16, x: i32, y: i32, t_ms: u64) -> Touched {
+            let pages = Pages { slide: &mut self.slide, edge: &mut self.edge, top: &mut self.top, under: &mut self.under, last_section: &mut self.last };
+            touch_event(app, pages, fonts, &mut self.c, (kind, x, y), t_ms * 1000, Instant::now())
+        }
+    }
+
+    /// The coordinator's injection on the phone (fogona-host touch): down at 24, 800, moves to
+    /// 30, 50, 80, 120, 170, 230 and 300 every 40 ms, up at 300 (device px, 720 wide).
+    fn the_phones_swipe(app: &mut App, lp: &mut Lp, fonts: &Fonts, from: i32) -> Vec<Touched> {
+        let mut out = vec![lp.touch(app, fonts, TOUCH_DOWN, from, 800, 0)];
+        for (i, x) in [30, 50, 80, 120, 170, 230, 300].into_iter().enumerate() {
+            out.push(lp.touch(app, fonts, TOUCH_MOVE, x, 800, 40 * (i as u64 + 1)));
+        }
+        out
+    }
+
+    #[test]
+    fn wifi_is_drawn_back_by_its_left_edge_and_the_row_under_the_finger_is_not_tapped() {
+        let fonts = Fonts::faceplate();
+        for from in [24, 4] {
+            let mut app = app();
+            app.go(Section::Wifi);
+            app.wifi.show(&["SugarCat", "Harbour", "Low sun", "Glass", "Meridian", "Slow lane", "Paper kite", "North wall", "Tin roof", "Half light"]);
+            assert!(app.can_go_back(), "Wi-Fi is a page over the menu");
+            let mut lp = Lp::new(&app);
+            let got = the_phones_swipe(&mut app, &mut lp, &fonts, from);
+            // the touch-down is the row's (it shows its press); from the first move past the slop
+            // the page is the finger's, every frame
+            assert_eq!(got[0], Touched::App(true));
+            assert!(got[2..].iter().all(|t| *t == Touched::Shown), "{got:?}");
+            // held at 300: the page's left edge where the finger is, less the slop (device px)
+            let at = lp.edge.at.expect("the finger has the page");
+            assert!((at - (300 - from) as f32 + 2.0 * violet::faceplate::interactions::swipe_back::SLOP).abs() < 1.0, "{at}");
+            // the frame shows it: Wi-Fi's own picture from that column on
+            let col = at.round() as usize + 8;
+            assert_eq!(lp.c.px[400 * violet::W + col], lp.top.px[400 * violet::W + col - at.round() as usize]);
+            // let go: it leaves to the menu, gliding from where it is, and nothing was tapped
+            assert_eq!(lp.touch(&mut app, &fonts, TOUCH_UP, 300, 800, 320), Touched::LetGo);
+            assert_eq!(app.section, Section::Menu, "back on the menu");
+            assert!(app.wifi.at_top(), "no password card was opened");
+            assert!(lp.slide.as_ref().is_some_and(|s| !s.on_top), "the page glides out from where it was let go");
+        }
+    }
+
+    #[test]
+    fn a_page_of_the_menu_is_drawn_back_the_same_way() {
+        let fonts = Fonts::faceplate();
+        let mut app = app();
+        app.menu.open("display");
+        assert!(app.can_go_back());
+        let mut lp = Lp::new(&app);
+        let got = the_phones_swipe(&mut app, &mut lp, &fonts, 24);
+        assert!(got[2..].iter().all(|t| *t == Touched::Shown), "{got:?}");
+        assert_eq!(lp.touch(&mut app, &fonts, TOUCH_UP, 300, 800, 320), Touched::LetGo);
+        assert!(!app.menu.deep(), "back on the first page");
+    }
+
+    /// CI's QEMU test (targets/qemu/test_open_apps.py `back`): a tap at (100, 113), the press and
+    /// the release queued together, takes Wi-Fi back to the menu, in either look.
+    #[test]
+    fn the_back_key_tapped_takes_wifi_back_to_the_menu() {
+        let fonts = Fonts::faceplate();
+        for studio in [false, true] {
+            let _look = violet::faceplate::look::hold_worn();
+            violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[("form", if studio { "studio" } else { "faceplate" })]));
+            let mut app = app();
+            app.go(Section::Wifi);
+            app.wifi.show(&["SugarCat", "Harbour", "Low sun"]);
+            let mut lp = Lp::new(&app);
+            let down = lp.touch(&mut app, &fonts, TOUCH_DOWN, 100, 113, 0);
+            let up = lp.touch(&mut app, &fonts, TOUCH_UP, 100, 113, 0);
+            assert_eq!(app.section, Section::Menu, "studio {studio}: {down:?} {up:?}");
+        }
+    }
+
+    /// CI's QEMU test taps Wi-Fi's back key while the page still slides in: the finger lands on
+    /// the page's strip, is not moved, and the tap is the page's: back to the menu, and the page
+    /// that was arriving turns back.
+    #[test]
+    fn a_tap_on_a_page_still_arriving_is_the_pages_tap() {
+        let fonts = Fonts::faceplate();
+        let mut app = app();
+        app.go(Section::Wifi);
+        app.wifi.show(&["SugarCat", "Harbour", "Low sun"]);
+        let mut lp = Lp::new(&app);
+        // Wi-Fi's left edge 40 device px in, on its way to 0
+        lp.slide = Some(Slide::arrive(40.0, 0.0, Instant::now()));
+        let down = lp.touch(&mut app, &fonts, TOUCH_DOWN, 100, 113, 0);
+        assert_eq!(down, Touched::Shown, "the strip catches the page");
+        let up = lp.touch(&mut app, &fonts, TOUCH_UP, 100, 113, 0);
+        assert!(matches!(up, Touched::App(_)), "{up:?}");
+        assert_eq!(app.section, Section::Menu, "the back key was tapped");
+        assert!(lp.slide.is_some(), "the page goes on from where it was");
+        assert!(lp.edge.at.is_none());
+    }
+
+    /// (9 Dec) Wi-Fi drawn back a little and let go while the finger still moves right, slowly
+    /// enough that it comes back (iOS's rule, fp::back): the page goes on with the hand, turns
+    /// and comes back to its place; its speed at the release is the hand's, no frame stands
+    /// still and it never passes its place (Slide::arrive stopped it dead: Glide::to takes a
+    /// hand only toward the target).
+    #[test]
+    fn let_go_still_moving_right_the_page_goes_on_with_the_hand_turns_and_comes_back() {
+        use std::time::Duration;
+        use violet::faceplate::SCALE;
+        let fonts = Fonts::faceplate();
+        let mut app = app();
+        app.go(Section::Wifi);
+        app.wifi.show(&["SugarCat", "Harbour", "Low sun"]);
+        let mut lp = Lp::new(&app);
+        // down at 24 and right 8 device px every 16 ms (250 logical px a second), to 120
+        assert_eq!(lp.touch(&mut app, &fonts, TOUCH_DOWN, 24, 800, 0), Touched::App(true));
+        for k in 1..=12u64 {
+            lp.touch(&mut app, &fonts, TOUCH_MOVE, 24 + 8 * k as i32, 800, 16 * k);
+        }
+        let at = lp.edge.at.expect("the finger has the page");
+        assert_eq!(lp.touch(&mut app, &fonts, TOUCH_UP, 120, 800, 16 * 12), Touched::LetGo);
+        let t0 = Instant::now();
+        assert_eq!(app.section, Section::Wifi, "not far enough: it comes back");
+        let s = lp.slide.as_mut().expect("the page glides back from where it was let go");
+        assert!(s.on_top && s.x.target == 0.0);
+        // the hand's speed, right: 250 logical px a second
+        let hand = 250.0 * SCALE;
+        let v = s.x.speed_now(t0);
+        assert!((v - hand).abs() < 0.1 * hand, "{v} {hand}");
+        let (mut last, mut peak) = (at, at);
+        for k in 1..=120u64 {
+            let x = s.x.advance(t0 + Duration::from_millis(8 * k));
+            assert!(x >= 0.0, "past its place: {x}");
+            if !s.x.moving() {
+                assert_eq!(x, 0.0);
+                break;
+            }
+            assert!(x != last, "frame {k} stood still at {x}");
+            peak = peak.max(x);
+            last = x;
+        }
+        assert!(peak > at, "it went on to the right before it turned: {peak} {at}");
+        assert!(!s.x.moving() && s.x.value == 0.0);
+    }
+
+    #[test]
+    fn outside_the_strip_or_on_the_menu_itself_it_is_the_apps_touch() {
+        let fonts = Fonts::faceplate();
+        let mut app = app();
+        app.go(Section::Wifi);
+        let mut lp = Lp::new(&app);
+        // down 40 logical px in: past the strip (36), so a swipe there is not the edge's
+        assert_eq!(lp.touch(&mut app, &fonts, TOUCH_DOWN, 80, 800, 0), Touched::App(true));
+        assert_eq!(lp.touch(&mut app, &fonts, TOUCH_MOVE, 300, 800, 40), Touched::App(true));
+        let mut app2 = super::swipe_back::app();
+        let mut lp2 = Lp::new(&app2);
+        assert!(!app2.can_go_back(), "the first page of Settings has nothing under it");
+        assert_eq!(lp2.touch(&mut app2, &fonts, TOUCH_DOWN, 24, 800, 0), Touched::App(true));
     }
 }
 
@@ -798,10 +1132,12 @@ mod preview {
         assert!((at / SCALE - 20.0).abs() < 1e-3, "{}", at / SCALE);
         let at = e.follow(110.0, 402.0, 64_000).unwrap();
         assert!((at / SCALE - 90.0).abs() < 1e-3);
-        // 100 logical px in 64 ms, read from the stamps, not from when they were handled
+        // read from the stamps, not from when they were handled: the last 70 logical px in 32 ms,
+        // and a flick (never under 1.5 widths a second), so it leaves 4.25 times as fast (iOS's
+        // swipe back, violet::faceplate::back)
         e.trail.add(64_000, 110.0, 402.0);
         let (leave, speed) = e.release(at);
-        assert!((speed - 100.0 / 0.064).abs() < 1.0 && leave, "{speed}");
+        assert!((speed - 70.0 / 0.032 * 4.25).abs() < 1.0 && leave, "{speed}");
         // a vertical start is not the edge's, even if it turns sideways later
         let mut e = EdgeDrag { from: Some((10.0, 400.0)), ..EdgeDrag::default() };
         assert_eq!(e.follow(12.0, 430.0, 16_000), None);

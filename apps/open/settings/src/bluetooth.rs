@@ -202,6 +202,9 @@ enum Block {
 
 /// Where the page's parts begin: under the name of the page (as every Settings page).
 fn window_top() -> f32 {
+    if super::studio::on() {
+        return super::studio::PAGE_TOP;
+    }
     parts::title_top(true) + fp::t().readout_md.line + layout::STACK_MD
 }
 
@@ -306,7 +309,7 @@ impl App {
         let mut out = Vec::new();
         let mut y = window_top();
         let list = |out: &mut Vec<Block>, y: &mut f32, rows: Vec<(Row, Option<Hit>, Lamp, bool)>| {
-            let h = parts::list_height(f, &rows.iter().map(|r| r.0.clone()).collect::<Vec<_>>(), FULL);
+            let h = super::studio::list_height_any(f, &rows.iter().map(|r| r.0.clone()).collect::<Vec<_>>());
             let (rows, rest): (Vec<Row>, Vec<_>) = rows.into_iter().map(|(r, hit, lamp, spin)| (r, (hit, lamp, spin))).unzip();
             let hits = rest.iter().map(|r| r.0).collect();
             let lamps = rest.iter().map(|r| r.1).collect();
@@ -335,27 +338,27 @@ impl App {
         if !m.ready {
             return out;
         }
-        y += gap;
+        y += gap + super::studio::label_top();
         out.push(Block::Label("My devices", y));
         y += parts::caption_style().line + label_gap;
         if m.bonds.is_empty() {
             out.push(Block::Empty("None yet", y));
-            y += fp::t().readout_sm.line;
+            y += if super::studio::on() { super::studio::LINE } else { fp::t().readout_sm.line };
         } else {
             let rows = m.bonds.iter().enumerate().map(|(i, b)| (Row::new(b.name.clone()).caption(if b.hid { "Keyboard or mouse" } else { "Paired" }).trail(Trail::Chevron), Some(Hit::Bond(i)), Lamp::None, false)).collect();
             list(&mut out, &mut y, rows);
         }
-        y += gap;
+        y += gap + super::studio::label_top();
         let scanning = self.scanning();
         out.push(Block::Label(if scanning { "Nearby \u{b7} looking\u{2026}" } else { "Nearby" }, y));
         y += parts::caption_style().line + label_gap;
         // as many as stand above Scan again
         let scan_h = Row::new("Scan again").icon("refresh").height(f, FULL);
         let room = H - HANDSET.safe_bottom - gap - scan_h - gap - y;
-        let fits = (room / fp::look().row).floor().max(0.0) as usize;
+        let fits = ((room + super::studio::pitch(0.0)) / super::studio::pitch(fp::look().row)).floor().max(0.0) as usize;
         if m.nearby.is_empty() {
             out.push(Block::Empty(if scanning { "Looking for devices" } else { "No devices found" }, y));
-            y += fp::t().readout_sm.line;
+            y += if super::studio::on() { super::studio::LINE } else { fp::t().readout_sm.line };
         } else {
             let rows = m
                 .nearby
@@ -378,7 +381,7 @@ impl App {
 
     /// What is under a point, in logical pixels.
     pub fn hit(&self, x: f32, y: f32) -> Option<Hit> {
-        if parts::back_hit(x, y) {
+        if super::studio::back_hit_any(x, y) {
             return Some(Hit::Back);
         }
         if !(layout::MARGIN..layout::MARGIN + FULL).contains(&x) {
@@ -388,11 +391,12 @@ impl App {
             if let Block::List { y: top, rows, hits, .. } = block {
                 let mut edge = top;
                 for (row, hit) in rows.iter().zip(hits) {
-                    let h = row.height(&self.fonts, FULL);
-                    if y >= edge && y < edge + h {
+                    let h = super::studio::row_height_any(&self.fonts, row);
+                    // (in Studio a touch in the seam under a row is that row's)
+                    if y >= edge && y < edge + super::studio::pitch(h) {
                         return hit;
                     }
-                    edge += h;
+                    edge += super::studio::pitch(h);
                 }
             }
         }
@@ -460,26 +464,33 @@ impl App {
         }
     }
 
+    /// At its first page (no device opened, nothing asked), where the left edge draws it
+    /// back to the menu.
+    pub fn at_top(&self) -> bool {
+        self.model.open.is_none() && self.dialog.is_none()
+    }
+
     pub fn draw(&self, c: &mut Canvas, _old: &Fonts) {
         let f = &self.fonts;
         let m = &self.model;
         parts::ground(c);
         let back = self.pressed == Some(Hit::Back);
-        parts::back_moving(c, back, self.presses.travel(0, back));
-        let title = m.open.and_then(|i| m.bonds.get(i)).map_or("Bluetooth".to_string(), |b| f.fit(fp::t().readout_md, &b.name, FULL - layout::INSET));
-        parts::title(c, f, &title, true);
+        let title = m.open.and_then(|i| m.bonds.get(i)).map_or("Bluetooth".to_string(), |b| b.name.clone());
+        super::studio::head(c, f, &title, back, self.presses.travel(0, back));
         let x = layout::MARGIN;
         for block in self.plan() {
             match block {
-                Block::Label(text, y) => {
-                    parts::note(c, f, text, x, y, FULL);
+                Block::Label(text, y) => super::studio::label_any(c, f, text, x, y),
+                // (9 Dec) in Studio a group with nothing in it says so in one soft line, 28 in (as Wi-Fi's)
+                Block::Empty(text, y) if super::studio::on() => {
+                    super::studio::note(c, f, text, y);
                 }
                 Block::Empty(text, y) => f.label(c, fp::t().readout_sm, text, x + layout::PAD, y, fp::g().ink_1),
                 Block::List { y, rows, hits, lamps, spin } => {
                     let pressed = self.pressed.and_then(|p| hits.iter().position(|h| *h == Some(p)));
-                    let tops = parts::list(c, f, x, y, FULL, &rows, pressed);
+                    let tops = super::studio::list_any(c, f, x, y, &rows, pressed);
                     for i in 0..rows.len() {
-                        let h = tops[i + 1] - tops[i];
+                        let h = super::studio::row_span(&tops, i);
                         fpage::row_lamp(c, x, FULL, tops[i], h, lamps[i]);
                         if spin[i] {
                             fpage::row_spinner(c, x, FULL, tops[i], h);

@@ -148,9 +148,28 @@ static struct device_page fg_low_devices[] = {
     {CAMERA, 0x01458000u, 0x0900b000u, 0}, /* GCC CAMSS GDSC + AHB + AXI */
     {CAMERA, 0x01459000u, 0x0900c000u, 0}, /* GCC CSI0..2PHYTIMER */
     {POWER, 0x01479000u, 0x09013000u, 0},
+    /* SPMI arbiter v5 "core" (stock dt reg 0x1c40000+0x1100): its version, its
+     * APID count and the APID-to-PPID table at +0x900. Power searches it for
+     * PM6125 GPIO9 before the motor's first write (services/power/motor.rs);
+     * mapped read-only (below). */
+    {POWER, 0x01c40000u,             0x0901c000u, 0},
+    /* PM6125 GPIO9 (PPID 0x0c8) is APID 0x2f (the stock bootloader's SPMI
+     * channel table; Power checks the live table): its write channel,
+     * 0x01e00000 + 0x10000 * 0x2f, the vibrator's LDO, written only once
+     * verified (services/power/motor.rs). */
+    {POWER, 0x020f0000u,             0x0901b000u, 0},
     {POWER, 0x026e0000u,             0x09001000u, 0}, /* PON write channel */
-    {CAMERA, 0x02740000u,            0x0901a000u, 0}, /* PM6125 GPIO1 (APID 0x94): camera_ldo_8m_dvdd */
-    {POWER, 0x027c0000u,             0x0901b000u, 0}, /* PM6125 GPIO9 (APID 0x9c): the vibrator's LDO, written only once verified (services/power/motor.rs) */
+    /* PM6125 GPIO1 (PPID 0x0c0) is APID 0x95: its write channel, 0x01e00000 +
+     * 0x10000 * 0x95, the front camera's DVDD enable (camera_ldo_8m_dvdd).
+     * Power switches it for Camera (protocol.rs CAMERA_DVDD) once the live
+     * table gives GPIO1 APID 0x95 alone (services/power/motor.rs DVDD_PIN).
+     * Until 9 December Camera had APID 0x94's channel here, which is PPID
+     * 0x062, not GPIO1. */
+    {POWER, 0x02750000u,             0x0901e000u, 0},
+    /* SPMI observer, EE0, APIDs 0x20..0x3f (0x03e00000 + 0x80 n): GPIO9's
+     * reads (APID 0x2f at +0x780). An observer channel only reads the PMIC,
+     * but a read is begun by writing its command register. */
+    {POWER, 0x03e01000u,             0x0901d000u, 0},
     {POWER, 0x03e04000u,             0x09000000u, 0},
     {POWER, 0x0440b000u,             0x09016000u, 0}, /* PS_HOLD */
     {STORAGE, 0x04804000u,           0x0a004000u, 0}, /* UFSHCI */
@@ -1249,6 +1268,8 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
   if (fg_disp_status_mapped && fg_disp_status) {
     p = fg_append_kv(dst, p, cap, "disp_flips   ", fg_disp_status[13]);
     p = fg_append_kv(dst, p, cap, "disp_irqs    ", fg_disp_status[14]);
+    p = fg_append_kv(dst, p, cap, "disp_bl      ",
+                     ((unsigned long)fg_disp_status[443] << 32) | fg_disp_status[444]);
     p = fg_append_kv(dst, p, cap, "mdss_zc      ",
                      ((unsigned long)fg_disp_status[441] << 32) | fg_disp_status[442]);
   }
@@ -2065,7 +2086,10 @@ static void fogona_wire_devices(void) {
       device(0, 0x0141c000u, FG_VA_PHY_RESET, 12);
       device(0, 0x0141d000u, FG_VA_PHY_BUS, 12);
     }
-    if (fg_low_devices[i].pa == 0x026e0000u) {
+    /* The USB PHY's two pages before the first row above them, the SPMI
+     * arbiter's core (0x01c40000; before 9 December the PON write channel,
+     * 0x026e0000, the next row then): same pages, same order. */
+    if (fg_low_devices[i].pa == 0x01c40000u) {
       device(0, 0x0149f000u, FG_VA_PHY_REF, 12);
       device(0, 0x01613000u, FG_VA_USB_PHY, 12);
     }
@@ -2290,10 +2314,13 @@ static void fogona_map_devices(void) {
     struct device_page d = fg_low_devices[i];
     struct task *t = &procs[d.id].task;
     if (!t || !t->pd) continue;
+    /* The SPMI arbiter's core is only read (Power's motor check). */
+    seL4_CapRights_t rights = seL4_AllRights;
+    if (d.pa == 0x01c40000u) rights = seL4_CanRead;
     for (unsigned k = 0; k < d.pieces; k++) {
       check(seL4_ARM_Page_Unmap(d.frame + k));
       check(seL4_ARM_Page_Map(d.frame + k, t->pd, d.va + ((seL4_Word)k << d.piece_bits),
-                              seL4_AllRights, seL4_ARM_ExecuteNever));
+                              rights, seL4_ARM_ExecuteNever));
     }
     if (d.pa == FG_PA_TLMM_GPIO80) {
       seL4_CPtr copy = next_slot++;

@@ -1,6 +1,12 @@
 //! Notes (os/apps/notes.js). Two screens and nothing else: every note in a list, and one
 //! note to write in. A note has no title field: its first line is its name. It is saved as
 //! it is typed, and a note left empty is thrown away.
+// (8 Dec) Studio's parts of the Store's first page (its search field, its dark key with a plus, the
+// fade above the foot, a page's name), taken in here as they are.
+#[allow(dead_code)]
+#[path = "../../store/src/studio.rs"]
+mod studio;
+
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 use std::{fs, io};
@@ -8,7 +14,7 @@ use std::{fs, io};
 use violet::faceplate::{
     self as fp,
     parts::{self, Tone, FULL, H, TOP, W},
-    spring::{project, rubberband, Glide, Tracker},
+    spring::{rubberband, Glide, Tracker},
     swipe::SwipeRow,
     tokens::{self, gesture, layout, size, space},
     Style, Typography,
@@ -143,8 +149,30 @@ struct Frame {
 /// look says at rest (lower when keys are compact), a control's height with the keyboard up,
 /// and between the two by the keyboard's own place (round 18, corrected 2 December).
 fn key_height(up: f32) -> f32 {
-    keyboard::key_height(fp::look().key, up)
+    keyboard::key_height(if studio_on() { studio::KEY_H } else { fp::look().key }, up)
 }
+
+/// (8 Dec) Studio is the design in use: the first page is drawn as owner-notes measures it.
+fn studio_on() -> bool {
+    fp::studio::on()
+}
+
+/// The search field's height.
+fn field_h() -> f32 {
+    if studio_on() { fp::studio::FIELD_H } else { size::CONTROL_MD }
+}
+
+/// A note's row in Studio (owner-notes): 86 high, its name and its day 22 down, how it goes on
+/// 2 under them in the soft ink, all 32 in and 24 from the end.
+const ROW_H: f32 = 86.0;
+const ROW_IN: f32 = 32.0;
+const ROW_END: f32 = 24.0;
+/// (9 Dec, `.nt-none`) "No notes": 24 under the window's top, black at 56 % on the white.
+const NONE_BELOW: f32 = 24.0;
+const NONE_INK: violet::Color = 0xFF707070;
+/// The day (13/20, black at 44 % on the tile) and how the note goes on (black at 56 %).
+const DAY: violet::Color = 0xFF868686;
+const ON: violet::Color = 0xFF6A6A6A;
 
 /// The head is pinned (Round 23, the pattern's): the title, 8 under it the search field, 16
 /// under that the window.
@@ -152,6 +180,14 @@ fn key_height(up: f32) -> f32 {
 /// (`81 − (81 − 48) · up`); the key, `high` now, stands in the middle of the row (as the
 /// reference's pictures measure it: `notes-typing`, `home-compact-apps`).
 fn frame(up: f32, high: f32) -> Frame {
+    if studio_on() {
+        // (owner-notes) the name, the field at 114, the rows from 182. (9 Dec, one rule for every
+        // foot: faceplate 8f20295) the deck's row is as high as its key: the key 12 over the foot
+        // (8 over the keyboard), not in the middle of a module; the list's window 4 over it
+        let foot = fp::studio::FOOT_BOTTOM - (fp::studio::FOOT_BOTTOM - space::S8) * up.clamp(0.0, 1.0);
+        let key_y = H - keyboard_height(up) - foot - high;
+        return Frame { search: studio::FIELD_TOP, window: (studio::KINDS_TOP, key_y - studio::FADE_GAP), key: (studio::X, key_y, studio::W, high) };
+    }
     let search = parts::head_follows(false);
     // (the row is as high as its key gets low: a key kept at its own height keeps its row)
     let module = tokens::module(W, layout::COLS_COMPACT);
@@ -277,8 +313,6 @@ enum Press {
     Back,
     Trash,
     Undo,
-    /// The bar a search that found nothing offers: it hands the words to the agent.
-    Offer,
 }
 
 /// What the notice says.
@@ -353,8 +387,6 @@ impl Pane {
 struct Notes {
     /// The touch being handled was sampled at this time (`Event::t_us`): for the list's speed.
     stamp: u64,
-    /// The film of the bar that hands an empty search to the agent.
-    offer: parts::OfferClock,
     fonts: Typography,
     legacy: Fonts,
     base: String,
@@ -424,7 +456,6 @@ impl Notes {
             kb_on: false,
             drawn_foot: None,
             stamp: 0,
-            offer: Default::default(),
             flow: fp::scroll::Scroller::new(1.0, 0.0),
             spare: None,
             spare_ready: false,
@@ -432,6 +463,14 @@ impl Notes {
     }
 
     /// How far a key stands down now, held or not (on the spring `press`).
+    /// (9 Dec, item 38) How much of its pressed tone a key shows now (`Presses::tone`).
+    fn tone(&self, key: Press) -> f32 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (key, "tone").hash(&mut h);
+        self.presses.tone(h.finish(), self.pressed == Some(key))
+    }
+
     fn travel(&self, key: Press) -> f32 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -500,12 +539,19 @@ impl Notes {
         order.sort_by_key(|&i| std::cmp::Reverse(self.book.notes[i].1));
         let caption = parts::caption_style();
         let inner = FULL - 2.0 * layout::PAD_LG;
+        let studio = studio_on();
         order
             .into_iter()
             .map(|index| {
                 let (made, _, text) = &self.book.notes[index];
                 let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
                 let rest = rest.split_whitespace().collect::<Vec<_>>().join(" ");
+                if studio {
+                    // one line under the name, cut with an ellipsis where it runs out of room
+                    let room = studio::W - ROW_IN - ROW_END;
+                    let more = if rest.is_empty() { Vec::new() } else { vec![f.fit(fp::studio::text_style(), &rest, room)] };
+                    return Bar { index, first: if first.trim().is_empty() { "Empty".into() } else { first.to_string() }, day: when(*made), height: ROW_H, more };
+                }
                 let mut more = if rest.is_empty() { Vec::new() } else { parts::wrap(f, caption, &rest, inner) };
                 if more.len() > MORE_LINES {
                     let tail = more.split_off(MORE_LINES - 1).join(" ");
@@ -564,6 +610,10 @@ impl Notes {
     }
 
     fn draw_bar(&self, cv: &mut Canvas, bar: &Bar, y: f32) {
+        if studio_on() {
+            self.draw_studio_bar(cv, bar, y);
+            return;
+        }
         let (f, bx) = (&self.fonts, fp::b());
         let (heading, fine, caption) = (fp::t().heading, fp::t().fine, parts::caption_style());
         let held = self.pressed == Some(Press::Bar(bar.index));
@@ -580,17 +630,56 @@ impl Notes {
         }
     }
 
+    /// A note's row in Studio: its name and, at its end, the day; under them how it goes on.
+    fn draw_studio_bar(&self, cv: &mut Canvas, bar: &Bar, y: f32) {
+        let f = &self.fonts;
+        let held = self.pressed == Some(Press::Bar(bar.index));
+        fp::studio::tile(cv, studio::X, y, studio::W, bar.height, if held { fp::studio::PRESSED } else { fp::studio::TILE });
+        let (left, right) = (studio::X + ROW_IN, studio::X + studio::W - ROW_END);
+        let lines = if bar.more.is_empty() { 1.0 } else { 2.0 };
+        let top = y + ((bar.height - 20.0 * lines - 2.0 * (lines - 1.0)) / 2.0).floor();
+        let name = studio::row_style();
+        let day = Style { size: 13.0, ..name };
+        let room = right - left - space::S12 - f.width(day, &bar.day) - 4.0;
+        f.label(cv, name, &f.fit(name, &bar.first, room), left, top, studio::INK);
+        // (Studio sets the day as it is written: the month with its capital)
+        let mut written = bar.day.clone();
+        if let Some(at) = written.find(|c: char| c.is_ascii_alphabetic()).filter(|_| written.starts_with(|c: char| c.is_ascii_digit())) {
+            written[at..at + 1].make_ascii_uppercase();
+        }
+        f.label_end(cv, day, &written, right, top, DAY);
+        for (n, line) in bar.more.iter().enumerate() {
+            f.label(cv, fp::studio::text_style(), line, left, top + 22.0 + n as f32 * 20.0, ON);
+        }
+    }
+
     /// The first screen. `typing`: the search field has the caret and the keyboard is up.
     fn draw_list(&mut self, cv: &mut Canvas, typing: bool) {
         parts::ground(cv);
         self.hits.clear();
         let at = self.frame(typing);
-        parts::title(cv, &self.fonts, "Notes", false);
-        parts::search(cv, &self.fonts, layout::MARGIN, at.search, FULL, "Search notes", &self.search, typing);
+        let studio = studio_on();
+        if studio {
+            fp::studio::page(cv);
+            self.fonts.label_mid(cv, studio::name_style(), "Notes", 0.0, W, studio::NAME_TOP, studio::INK);
+            studio::search(cv, &self.fonts, at.search, "Search notes", &self.search);
+            if typing {
+                studio::caret(cv, &self.fonts, at.search, &self.search);
+            }
+            if !self.search.is_empty() {
+                studio::clear_disc(cv, at.search);
+            }
+        } else {
+            parts::title(cv, &self.fonts, "Notes", false);
+            parts::search(cv, &self.fonts, layout::MARGIN, at.search, FULL, "Search notes", &self.search, typing);
+        }
         let (top, foot) = at.window;
         let window = fp::bounds(layout::MARGIN, top, FULL, foot - top);
+        // (9 Dec, evening, the scroll edge: faceplate 3b48da0) in Studio what scrolls runs on under
+        // New note to the screen's bottom edge (never under the keyboard); touches stay in the window
+        let shown = if studio && !typing { fp::bounds(layout::MARGIN, top, FULL, H - top) } else { window };
         let clip = cv.clip();
-        cv.set_clip(clip.intersect(window));
+        cv.set_clip(clip.intersect(shown));
         let bars = self.bars();
         // the list stands at its offset on whole device pixels, its words moved with it
         // (diag-look: they stepped a logical pixel at a time against their bars)
@@ -599,18 +688,22 @@ impl Notes {
         cv.shifted(-fp::px(off), |cv| {
             for bar in &bars {
                 let plate = fp::bounds(layout::MARGIN, y, FULL, bar.height);
-                if plate.touches(window) {
+                if plate.touches(shown) {
                     self.draw_bar(cv, bar, y);
+                }
+                if plate.touches(window) {
                     self.hits.push((bar.index, plate.intersect(window)));
                 }
                 y += bar.height + layout::SEAM;
             }
         });
-        let words = self.search.trim().to_string();
-        if self.offer.track((bars.is_empty() && !words.is_empty()).then_some(words.as_str())) {
-            // a search that found nothing offers to write it: the bar that hands it to the agent
-            let frame = self.offer.frame();
-            cv.shifted(-fp::px(off), |cv| parts::offer(cv, &self.fonts, layout::MARGIN, top - off, FULL, "Write", &words, frame, false, self.pressed == Some(Press::Offer)));
+        // (9 Dec, the owner: "searching shows the Write … offer; it should just say No notes";
+        // faceplate aa0385b) a search that finds nothing, and a list with no notes, say so; the
+        // agent is not offered here. In Studio one centred line in the soft ink, 24 under the
+        // window's top (`.nt-none`)
+        if bars.is_empty() && studio {
+            let style = fp::studio::text_style();
+            fp::parts::one_line_mid(cv, &self.fonts, style, "No notes", layout::MARGIN, layout::MARGIN + FULL, top + NONE_BELOW - off, NONE_INK);
         } else if bars.is_empty() {
             // nothing here: one line, on the ground (round 17)
             let words = "No notes";
@@ -632,6 +725,17 @@ impl Notes {
                     round_corner(cv, row, right, bottom);
                 }
             }
+        }
+        if studio {
+            // in Studio the ground comes in under the pinned head once the list is scrolled, and
+            // over the last of what runs on under the key, each only while something is under it
+            cv.set_clip(clip);
+            let (head, low) = fp::studio::edges(off, self.most_scroll());
+            fp::studio::head_edge_at(cv, top, head);
+            fp::studio::foot_edge(cv, if typing { foot } else { at.key.1 }, low);
+            let (kx, ky, kw, kh) = at.key;
+            studio::plus_key(cv, &self.fonts, kx, ky, kw, kh, "New note", self.tone(Press::New));
+            return;
         }
         // what scrolls is cut round where the window cuts it, and by nothing else (round 27:
         // no blurred edge inside an application)
@@ -765,31 +869,11 @@ impl Notes {
             Page::Edit(_) => page(self.up()).2,
         };
         let was = self.drawn_foot.replace(foot);
-        let alone = self.keys.moving() && !self.offer.playing() && self.pane.is_none() && self.notice.is_none() && !self.swipe.animating() && !self.flow.moving() && self.down.is_none() && !self.presses.moving();
+        let alone = self.keys.moving() && self.pane.is_none() && self.notice.is_none() && !self.swipe.animating() && !self.flow.moving() && self.down.is_none() && !self.presses.moving();
         let was = was.filter(|_| alone)?;
         // (from a little above, for the caret and the last line's descenders)
         let top = fp::px(was.min(foot) - fp::t().heading.line).max(0);
         Some(violet::Rect::new(0, top, violet::W as i32, violet::H as i32))
-    }
-
-    /// The rows of the offer's film, when it is all that moves on the list (perf-8: the film
-    /// square at the screen's width, 64 rows twelve times a second instead of the whole
-    /// screen). None while anything else moves or is held; empty when it is out of sight.
-    fn film_damage(&self) -> Option<violet::Rect> {
-        let alone = self.page == Page::List
-            && self.offer.playing()
-            && self.pane.is_none()
-            && self.notice.is_none()
-            && self.down.is_none()
-            && self.typing == self.kb_on
-            && !(self.keys.moving() || self.swipe.animating() || self.flow.moving() || self.presses.moving());
-        if !alone {
-            return None;
-        }
-        let (top, foot) = self.frame(self.typing).window;
-        let film = parts::offer_film(layout::MARGIN, top - fp::snap(self.scroll));
-        let rows = |y0: i32, y1: i32| violet::Rect::new(0, y0, violet::W as i32, y1);
-        Some(rows(film.y0, film.y1).intersect(rows(fp::px(top), fp::px(foot))))
     }
 
     fn draw(&mut self, cv: &mut Canvas) {
@@ -808,11 +892,15 @@ impl Notes {
             // what lies under gives way: it moves the other way by 0.3 of the note's travel
             // (round 21's push)
             let shift = ((cv.w - off) as f32 * fp::interactions::push::UNDER).round() as usize;
+            // (9 Dec) dimmed, with the note's shadow, as iOS (fp::back::Shade): the list is
+            // drawn anew each frame, so it is shaded once
+            let shade = fp::back::Shade::new(off, cv.w);
             for row in 0..cv.h.min(pane.shot.h) {
                 let (to, from) = (row * cv.w, row * pane.shot.w);
                 if shift > 0 {
                     cv.px.copy_within(to + shift..to + shift + off, to);
                 }
+                shade.row(&mut cv.px[to..to + off]);
                 cv.px[to + off..to + cv.w].copy_from_slice(&pane.shot.px[from..from + cv.w - off]);
             }
             self.pane = Some(pane);
@@ -909,12 +997,6 @@ impl Notes {
         // (diag-perf M1), not to the moment the loop woke
         let now = violet::frame::time();
         let mut dirty = false;
-        // the bar's film plays while it is shown (an open note shows no list): a frame when it
-        // steps, 12 a second, not at every frame of the panel (perf-8)
-        if self.page != Page::List {
-            self.offer.track(None);
-        }
-        dirty |= self.offer.changed();
         if self.swipe.animating() {
             if let Some(i) = self.swipe.advance() {
                 self.swiped = None;
@@ -993,8 +1075,7 @@ impl Notes {
         let now = Instant::now();
         let notice = self.notice.as_ref().filter(|n| !n.leaving).map(|n| (n.since + NOTICE).saturating_duration_since(now));
         let keys = self.keys.next_tick().filter(|_| self.typing).map(|at| at.saturating_duration_since(now));
-        // the offer's film, when it steps
-        [notice, keys, self.offer.next_change()].into_iter().flatten().min()
+        [notice, keys].into_iter().flatten().min()
     }
 
     // ------------------------------------------------------------ keys
@@ -1039,10 +1120,6 @@ impl Notes {
                 if x >= kx && x < kx + kw && y >= ky && y < ky + kh {
                     return Some(Press::New);
                 }
-                let (top, foot) = self.frame(self.typing).window;
-                if self.bars().is_empty() && !self.search.trim().is_empty() && y >= top && y < foot && parts::offer_hit(x, y, layout::MARGIN, top - self.scroll, FULL) {
-                    return Some(Press::Offer);
-                }
                 self.hits.iter().find(|(_, r)| r.contains(fp::px(x), fp::px(y))).map(|(i, _)| Press::Bar(*i))
             }
             Page::Edit(_) if parts::back_hit(x, y) => Some(Press::Back),
@@ -1055,11 +1132,6 @@ impl Notes {
     fn tap(&mut self, what: Option<Press>, x: f32, y: f32) {
         match what {
             Some(Press::Undo) => self.undo(),
-            Some(Press::Offer) => {
-                // handing words to the agent (shell.js: an offer is felt as a press)
-                fp::feel::haptic("press");
-                let _ = fp::ask_agent(&format!("Write a note: {}", self.search.trim()));
-            }
             Some(Press::New) => {
                 // notes.js: a new note is felt as it is made
                 fp::feel::haptic("press");
@@ -1070,8 +1142,9 @@ impl Notes {
             Some(Press::Trash) => self.delete_open(),
             None if self.page == Page::List => {
                 let field = self.frame(self.typing).search;
-                if y >= field && y < field + size::CONTROL_MD {
-                    if !self.search.is_empty() && parts::search_clear_hit(x, layout::MARGIN, FULL) {
+                if y >= field && y < field + field_h() {
+                    let clear = if studio_on() { x >= studio::X + studio::W - 48.0 } else { parts::search_clear_hit(x, layout::MARGIN, FULL) };
+                    if !self.search.is_empty() && clear {
                         self.search.clear();
                     }
                     if !self.typing {
@@ -1097,15 +1170,15 @@ impl Notes {
     fn touch(&mut self, kind: u16, px: i32, py: i32) -> bool {
         use device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
         // A note on its way is never landed by a touch (os/pane.js): it glides on, and the
-        // touch is answered by the page it is going to. A finger on its grip, the 20 px strip
-        // at its left edge, catches it where it is; the finger then carries it, and lets it go
-        // with its own speed. (Only a note arriving or coming back: one leaving is the list's.)
+        // touch is answered by the page it is going to. A finger on its grip, the strip at its
+        // left edge (a tenth of the width, 36 px: fp::back::edge), catches it where it is; the
+        // finger then carries it, and lets it go with its own speed. (Only a note arriving or coming back: one leaving is the list's.)
         let stamp = fp::scroll::stamp(self.stamp, Instant::now());
         if kind == TOUCH_DOWN {
             self.spare_ready = false;
             let (x, y) = (px as f32 / fp::SCALE, py as f32 / fp::SCALE);
             if let (Some(pane), Page::Edit(_)) = (self.pane.as_mut(), self.page) {
-                if !pane.held && pane.way != Way::Out && y >= TOP && x >= pane.at.value && x < pane.at.value + gesture::EDGE_WIDTH {
+                if !pane.held && pane.way != Way::Out && y >= TOP && x >= pane.at.value && x < pane.at.value + fp::back::edge() {
                     pane.at.set(pane.at.value);
                     pane.held = true;
                     pane.start = pane.at.value;
@@ -1136,7 +1209,7 @@ impl Notes {
         match kind {
             TOUCH_DOWN => {
                 self.pressed = self.press_at(x, y);
-                let edge = matches!(self.page, Page::Edit(_)) && x < gesture::EDGE_WIDTH && y >= TOP;
+                let edge = matches!(self.page, Page::Edit(_)) && x < fp::back::edge() && y >= TOP;
                 let scroll = if self.page == Page::List { self.scroll } else { self.text_scroll };
                 // a list that is still moving is caught where it is; that touch presses nothing
                 let (view, most) = self.flow_range();
@@ -1253,10 +1326,11 @@ impl Notes {
                         pane.at.to(0.0, pane.way == Way::In, 0.0, Instant::now());
                         return true;
                     }
-                    // where its momentum points decides: past half the width it leaves
+                    // (9 Dec) iOS's rule decides (faceplate interactions.swipeBack, fp::back):
+                    // where it is + 0.35 s of its speed and acceleration past half the width
                     pane.trail.add(stamp, x, y);
-                    let speed = pane.trail.velocity().0;
-                    if pane.at.value + project(speed, gesture::DECELERATION_FAST) > W * fp::interactions::push::DISMISS {
+                    let (leaves, speed) = fp::back::release(&pane.trail, pane.at.value / W, W);
+                    if leaves {
                         // let go far enough: the page goes (pane.js)
                         fp::feel::haptic("tick");
                         self.close(speed);
@@ -1327,9 +1401,6 @@ fn main() {
                 Err(_) => return,
             },
         };
-        // (a frame for the offer's film alone, with nothing else moving and nothing touched, is
-        // paced at the film's 12 a second: not a movement for the meter)
-        let film_only = notes.offer.changed() && notes.wait() != Some(Duration::ZERO) && next.is_none();
         let mut dirty = notes.step() || pending.is_some();
         pending = None;
         // handle everything that queued up, then draw once
@@ -1368,16 +1439,7 @@ fn main() {
                 pending = Some(due);
                 continue;
             }
-            // the offer's film alone: its rows only (out of sight, nothing), at its own 12
-            // frames a second, which is not a movement for the meter
-            let film = notes.film_damage().filter(|_| film_only);
-            if film.is_some_and(|r| !r.is_empty()) {
-                violet::frame::paced();
-            }
-            match film.or_else(|| notes.keyboard_damage()) {
-                Some(r) if r.is_empty() => {
-                    notes.offer.frame();
-                }
+            match notes.keyboard_damage() {
                 Some(r) => {
                     let clip = cv.clip();
                     cv.set_clip(r);
@@ -1457,16 +1519,17 @@ mod tests {
     /// handoff/screens/notes.json (Round 23): the head is pinned, the bars follow in the window.
     #[test]
     fn the_first_screen_measures_as_the_reference_does() {
-        let _look = dressed(&[]);
+        // (the system's own form; Studio's is `studio_s_first_page_stands_where_owner_notes_measures_it`)
+        let _look = dressed(&[("form", "faceplate"), ("look", "Faceplate"), ("theme", "ivory")]);
         let notes = fresh("measures");
         let at = frame(0.0, key_height(0.0));
         assert_eq!(at, Frame { search: 98.0, window: (162.0, 703.0), key: (12.0, 707.0, 336.0, 81.0) });
         // every bar 66, a note that goes on for long one line too (notes.json: 162, 232, 302)
         let heights: Vec<f32> = notes.bars().iter().map(|b| b.height).collect();
         assert_eq!(heights, [66.0, 66.0, 66.0]);
-        // the day stands on the baseline of the first line: 8 lower in small type
+        // the day stands on the baseline of the first line: 7 lower in small type (8 Dec: Inter's)
         let f = &notes.fonts;
-        assert_eq!(baseline(f, fp::t().heading) - baseline(f, fp::t().fine), 8.0);
+        assert_eq!(baseline(f, fp::t().heading) - baseline(f, fp::t().fine), 7.0);
         // one note: its day 16 under the bar of the back key, its text 16 under that
         assert_eq!(page(0.0), (100.0, 128.0, 764.0));
         assert_eq!(trash_key(), (316.0, 44.0, 32.0));
@@ -1580,11 +1643,13 @@ mod tests {
     fn over_the_keyboard_the_large_key_is_a_control_high() {
         let _look = dressed(&[]);
         let mut notes = fresh("typing");
-        // (handoff/screens/notes-typing.json, 2 December: the key at 512, 8 above the keyboard)
-        assert_eq!(frame(1.0, key_height(1.0)).key, (12.0, 512.0, 336.0, 48.0));
+        // (handoff/screens/notes-typing.json, 2 December: the key 8 above the keyboard, at 512 then;
+        // 9 Dec, the iPhone's keyboard (studio-port 5c9579f1) is lower, and the key with it)
+        let over = H - keyboard::HEIGHT - 8.0 - 48.0;
+        assert_eq!(frame(1.0, key_height(1.0)).key, (12.0, over, 336.0, 48.0));
         notes.typing = true;
         notes.keys.stand();
-        assert_eq!(notes.frame(true).key, (12.0, 512.0, 336.0, 48.0));
+        assert_eq!(notes.frame(true).key, (12.0, over, 336.0, 48.0));
         // in a note the keyboard is up too, but the key is the list's: it keeps its own height
         notes.typing = false;
         notes.open(0);
@@ -1607,54 +1672,71 @@ mod tests {
             let inked: Vec<i32> = (fp::px(top)..fp::px(foot)).filter(|&y| (0..violet::W as i32).any(|x| cv.get(x, y) | 0xff00_0000 != ground)).collect();
             (inked.len(), inked.last().map_or(0.0, |y| *y as f32 / fp::SCALE - top))
         };
-        // a search that finds nothing offers to write it: one bar, the height of a large control
+        // (9 Dec, the owner) a search that finds nothing says so in the same one line, and offers
+        // nothing: no bar that hands the words to the agent, nothing under a touch
         notes.search = "zz".into();
         let (rows, reach) = lines(&mut notes);
-        assert!(rows > 0 && reach <= parts::offer_height(), "one bar only: {reach}");
-        assert_eq!(notes.press_at(180.0, notes.frame(false).window.0 + 10.0), Some(Press::Offer));
+        assert!(rows > 0 && reach <= fp::t().readout_sm.line, "one line only: {reach}");
+        assert_eq!(notes.press_at(180.0, notes.frame(false).window.0 + 10.0), None);
         notes.search.clear();
         notes.book.notes.clear();
         let (rows, reach) = lines(&mut notes);
         assert!(rows > 0 && reach <= fp::t().readout_sm.line, "one line only: {reach}");
     }
 
-    /// perf-8: a search that found nothing shows the bar that hands it to the agent; when its
-    /// film steps and nothing else moves, only the film's rows (full width) are drawn again,
-    /// and they make the screen drawn whole; with a finger down, the whole screen.
+    /// (9 Dec, the owner: "searching shows the Write … offer; it should just say No notes";
+    /// owner-notes-none) In Studio a search that finds nothing says "No notes", one line in the
+    /// soft ink centred on the page, 24 under the window's top; nothing moves by itself.
     #[test]
-    fn the_offer_s_film_alone_draws_only_its_rows() {
-        let _look = dressed(&[]);
-        let mut notes = fresh("film");
-        notes.search = "zz".into();
-        let mut shown = Canvas::new(violet::W, violet::H);
-        notes.draw(&mut shown);
-        assert!(notes.offer.playing() && !notes.offer.changed());
-        let wait = notes.wait().expect("the film's next step");
-        assert!(wait > Duration::ZERO && wait <= Duration::from_micros(83_600), "{wait:?}");
-        std::thread::sleep(wait);
-        assert!(notes.step(), "the film stepped");
-        let rows = notes.film_damage().expect("the film alone");
-        assert_eq!((rows.x0, rows.x1, rows.height()), (0, violet::W as i32, fp::px(size::ICON_LG)));
-        shown.set_clip(rows);
-        notes.draw(&mut shown);
-        shown.set_clip(shown.bounds());
-        let mut whole = Canvas::new(violet::W, violet::H);
-        notes.draw(&mut whole);
-        assert!(shown.px[..] == whole.px[..], "the rows drawn alone are the screen drawn whole");
-        notes.down = Some(Down { x: 0.0, y: 0.0, scroll: 0.0, moved: false, scrolling: false, edge: false });
-        assert!(notes.film_damage().is_none());
+    fn studio_s_search_that_finds_nothing_says_no_notes_centred() {
+        let _look = dressed(&[("form", "studio"), ("look", "Studio"), ("theme", "studio")]);
+        let mut notes = fresh("none");
+        notes.search = "zebra".into();
+        let mut cv = Canvas::new(violet::W, violet::H);
+        notes.draw(&mut cv);
+        let (top, foot) = notes.frame(false).window;
+        let inked = |cv: &Canvas, x: i32, y: i32| cv.get(x, y) | 0xff00_0000 != 0xffff_ffff;
+        let rows: Vec<i32> = (fp::px(top)..fp::px(foot)).filter(|&y| (0..violet::W as i32).any(|x| inked(&cv, x, y))).collect();
+        let (first, last) = (rows[0] as f32 / fp::SCALE, *rows.last().unwrap() as f32 / fp::SCALE);
+        assert!(first >= top + NONE_BELOW && last < top + NONE_BELOW + 20.0, "one line 24 under the top: {first}..{last}");
+        let cols: Vec<i32> = (0..violet::W as i32).filter(|&x| rows.iter().any(|&y| inked(&cv, x, y))).collect();
+        let (left, right) = (cols[0] as f32 / fp::SCALE, (*cols.last().unwrap() + 1) as f32 / fp::SCALE);
+        assert!(((left + right) / 2.0 - 180.0).abs() < 1.5, "centred: {left}..{right}");
+        let darkest = rows.iter().flat_map(|&y| cols.iter().map(move |&x| (x, y))).map(|(x, y)| cv.get(x, y) & 0xff).min().unwrap();
+        assert_eq!(darkest, NONE_INK & 0xff, "in the soft ink");
+        assert_eq!(notes.press_at(180.0, top + 30.0), None, "nothing to touch");
+        assert_eq!(notes.wait(), None, "and nothing moves");
+    }
+
+    /// (8 Dec) Studio's first page (owner-notes): the field at 114, the rows 86 high from 182, the
+    /// dark key 63 high, 12 over the foot (725: the one rule of every foot, 9 Dec).
+    #[test]
+    fn studio_s_first_page_stands_where_owner_notes_measures_it() {
+        let _look = dressed(&[("form", "studio"), ("look", "Studio"), ("theme", "studio")]);
+        let notes = fresh("studio");
+        let at = frame(0.0, key_height(0.0));
+        assert_eq!((at.search, at.window.0), (114.0, 182.0));
+        assert_eq!(at.key, (12.0, 725.0, 336.0, 63.0));
+        assert_eq!(at.window.1, 721.0, "the list ends 4 over the key");
+        let heights: Vec<f32> = notes.bars().iter().map(|b| b.height).collect();
+        assert_eq!(heights, [86.0, 86.0, 86.0]);
+        // over the keyboard the key is a control high and the list still ends over it
+        let up = frame(1.0, key_height(1.0));
+        assert_eq!(up.key.3, size::CONTROL_MD);
+        assert!(up.window.1 < up.key.1);
     }
 
     #[test]
     fn large_type_moves_the_head_and_raises_the_bars() {
         // handoff/screens/look-large-type-notes.json (Round 23): the field 108, the first bar 172
-        let _look = dressed(&[("typeScale", "large")]);
+        let _look = dressed(&[("typeScale", "large"), ("form", "faceplate"), ("look", "Faceplate"), ("theme", "ivory")]);
         let notes = fresh("large");
         assert_eq!(frame(0.0, key_height(0.0)).search, 108.0);
         assert_eq!(frame(0.0, key_height(0.0)).window.0, 172.0);
         let heights: Vec<f32> = notes.bars().iter().map(|b| b.height).collect();
         assert_eq!(heights, [68.0, 68.0, 68.0]);
-        assert_eq!(baseline(&notes.fonts, fp::t().heading) - baseline(&notes.fonts, fp::t().fine), 10.0);
+        // (8 Dec: 9 in Inter)
+        assert_eq!(baseline(&notes.fonts, fp::t().heading) - baseline(&notes.fonts, fp::t().fine), 9.0);
     }
 
     #[test]

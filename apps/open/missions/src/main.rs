@@ -1,11 +1,17 @@
 //! VioletOS Missions — Apple App Store-inspired Faceplate Round 5 mission board,
 //! editorial mission detail, one-tap Agent launch flow, and zero-account GitHub
 //! contributor leaderboard.
+//!
+//! In Studio (`fp.form` studio, the phone's own) the same missions, leaderboard and hand-over
+//! to the agent are drawn as the Studio design draws Missions (studio.rs).
+mod data;
 mod faceplate;
 mod github;
 mod icons;
 mod model;
+mod pic;
 mod store;
+mod studio;
 
 use faceplate::{Action, AppState, Face};
 use github::FetchMsg;
@@ -40,8 +46,13 @@ fn initial_missions() -> Vec<model::Mission> {
     cached
 }
 
-struct MissionsApp {
-    state: AppState,
+/// Studio is the form: Missions is drawn by studio.rs.
+pub(crate) fn studio_on() -> bool {
+    fp::look().settings.studio()
+}
+
+pub(crate) struct MissionsApp {
+    pub(crate) state: AppState,
     face: Face,
     tx: Sender<FetchMsg>,
     rx: Receiver<FetchMsg>,
@@ -94,7 +105,29 @@ impl MissionsApp {
         github::spawn_leaderboard_fetch(self.tx.clone());
     }
 
-    fn poll_worker(&mut self) -> bool {
+    /// How soon a fetch that runs (or a notice) wants looking at again.
+    pub(crate) fn worker_wait(&self) -> Option<Duration> {
+        let worker = (self.state.loading || self.state.board_loading).then_some(Duration::from_millis(60));
+        let notice = self.notice_at.map(|at| NOTICE_TTL.saturating_sub(at.elapsed()));
+        [worker, notice].into_iter().flatten().min()
+    }
+
+    /// The app is seen again: the look read again, what was taken on, and the missions and the
+    /// leaderboard fetched again when they are older than a minute.
+    pub(crate) fn seen(&mut self, fetch: bool) {
+        fp::refresh();
+        self.state.started = store::load_started();
+        if fetch {
+            if self.last_refresh.is_none_or(|at| at.elapsed() > Duration::from_secs(AUTO_REFRESH_SECS)) {
+                self.start_refresh();
+            }
+            if self.last_board_refresh.is_none_or(|at| at.elapsed() > Duration::from_secs(AUTO_REFRESH_SECS)) {
+                self.start_board_refresh();
+            }
+        }
+    }
+
+    pub(crate) fn poll_worker(&mut self) -> bool {
         let mut changed = false;
         while let Ok(msg) = self.rx.try_recv() {
             changed = true;
@@ -129,7 +162,7 @@ impl MissionsApp {
         changed
     }
 
-    fn handle_action(&mut self, action: Action) {
+    pub(crate) fn handle_action(&mut self, action: Action) {
         match action {
             Action::Refresh => self.start_refresh(),
             Action::RefreshBoard => self.start_board_refresh(),
@@ -197,7 +230,6 @@ fn apply_host_scene(_app: &mut MissionsApp) -> bool {
 
 fn main() {
     let mut scr = Screen::open().expect("display");
-    let mut cv = scr.canvas();
     let events = violet::events().expect("input");
     let f = Typography::load();
     let old = Fonts::load();
@@ -208,10 +240,26 @@ fn main() {
         app.start_refresh();
         app.start_board_refresh();
     }
+    println!("missions: ready");
+    // the form can change while Missions is behind: it is looked at each time it is seen again
+    loop {
+        let again = if studio_on() {
+            studio::run(&mut scr, &events, &f, &mut app, !host_scene)
+        } else {
+            board(&mut scr, &events, &f, &old, &mut app, host_scene)
+        };
+        if !again {
+            return;
+        }
+    }
+}
 
+/// The Mission Board (Faceplate Round 5) until the events end (false) or Studio is the form
+/// when the app is seen again (true).
+fn board(scr: &mut Screen, events: &violet::Events, f: &Typography, old: &Fonts, app: &mut MissionsApp, host_scene: bool) -> bool {
+    let mut cv = scr.canvas();
     let mut active = true;
     let mut dirty = true;
-    println!("missions: ready");
 
     loop {
         if app.poll_worker() {
@@ -222,7 +270,7 @@ fn main() {
             dirty = true;
         }
         if active && dirty {
-            app.face.draw(&mut cv, &f, &old, &app.state);
+            app.face.draw(&mut cv, f, old, &app.state);
             scr.show_all(&cv);
             dirty = false;
         }
@@ -242,11 +290,11 @@ fn main() {
                     dirty |= moving;
                     None
                 }
-                Err(_) => return,
+                Err(_) => return false,
             },
             None => match events.recv() {
                 Ok(e) => Some(e),
-                Err(_) => return,
+                Err(_) => return false,
             },
         };
 
@@ -256,21 +304,9 @@ fn main() {
                 active = false;
             } else if e.focus_gained() {
                 active = true;
-                fp::refresh();
-                app.state.started = store::load_started();
-                if !host_scene {
-                    if app
-                        .last_refresh
-                        .is_none_or(|at| at.elapsed() > Duration::from_secs(AUTO_REFRESH_SECS))
-                    {
-                        app.start_refresh();
-                    }
-                    if app
-                        .last_board_refresh
-                        .is_none_or(|at| at.elapsed() > Duration::from_secs(AUTO_REFRESH_SECS))
-                    {
-                        app.start_board_refresh();
-                    }
+                app.seen(!host_scene);
+                if studio_on() {
+                    return true;
                 }
                 dirty = true;
             } else if matches!(e.kind, device::TOUCH_DOWN | device::TOUCH_MOVE | device::TOUCH_UP) {

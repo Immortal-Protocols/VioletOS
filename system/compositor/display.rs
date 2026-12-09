@@ -295,8 +295,12 @@ pub struct Compositor {
     /// The client's rows under the band changed and wait for the band to be printed over
     /// them (`recopy_top`, then the band, at once: never one without the other).
     pub top_wanted: bool,
-    /// How far down the band's print reaches over the app (the band, or the agent's edge).
-    pub top_rows: u32,
+    /// The agent's liquid edge round the screen (how far in from the top, the right, the foot
+    /// and the left, device px, as it stands and as it was printed): the composition never
+    /// copies the app's pixels bare there; it leaves them to the overlay's print (`ring_left`),
+    /// which gives them back under it.
+    pub ring: [u32; 4],
+    pub ring_left: bool,
     /// Rows and columns the system draws over the app (the power key's droplet, as it stands
     /// and as it was last printed): the composition never copies the app's pixels there bare,
     /// even for an instant (the panel would show the app without the liquid over it: the owner,
@@ -322,7 +326,8 @@ impl Compositor {
             flips: 0,
             late_flips: 0,
             top_wanted: false,
-            top_rows: 0,
+            ring: [0; 4],
+            ring_left: false,
             overlay: Rect::new(0, 0, 0, 0),
             overlay_wanted: false,
             overlay_left: Rect::new(0, 0, 0, 0),
@@ -399,7 +404,7 @@ impl Compositor {
         // top with the band printed over it) and the layer shows the rest; while the agent's
         // liquid lies over the client's rows there is no layer (the liquid is printed in scanout
         // over the client's pixels: a layer over scanout would hide it).
-        let want = if hw.has_open_layer() && shown && self.overlay.is_empty() {
+        let want = if hw.has_open_layer() && shown && self.overlay.is_empty() && self.ring == [0; 4] {
             planes::open_layer_rows(&self.scene, open)
                 .map(|r| if self.scene.under() { Rect::new(r.x0, r.y0.max(self.scene.band_rows()), r.x1, r.y1) } else { r })
                 .filter(|r| !r.is_empty())
@@ -555,12 +560,22 @@ impl Compositor {
         // under the band the rows are left for the band's own step (`recopy_top`), which
         // copies them and prints the band over them at once
         let under = layer.is_none() && self.scene.under();
-        let band = self.scene.band_rows().max(self.top_rows);
+        let band = self.scene.band_rows();
+        let f = self.ring;
+        let inner = Rect::new(f[3], f[0], W - f[1], H - f[2]);
         for i in 0..self.scene.damage.len() {
             let mut r = self.scene.damage.rect(i).intersect(&allowed);
             if under && r.y0 < band {
                 self.top_wanted |= !r.is_empty();
                 r = r.intersect(&Rect::new(0, band, W, H));
+            }
+            if f != [0; 4] && layer.is_none() {
+                let c = r.intersect(&inner);
+                if c != r {
+                    self.ring_left = true;
+                    self.overlay_wanted = true;
+                }
+                r = c;
             }
             if r.is_empty() {
                 continue;

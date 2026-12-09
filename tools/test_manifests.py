@@ -169,6 +169,14 @@ class Manifests(unittest.TestCase):
         for text in ["tmp: plain", "tmp: ./x", "tmp: .a/b", "tmp: ."]:
             with self.assertRaises(SystemExit, msg=text):
                 build_initfs.read_manifest(text, "x")
+        # why: is kept as written, its commas too (Studio's prompt prints it: sysui.rs manifest_why)
+        self.assertEqual(build_initfs.read_manifest("why: Type these figures on it,  then press Enter. # a note", "x"),
+                         ["why: Type these figures on it, then press Enter."])
+        for text in ["why:", "why: Café au lait", "why: " + "a" * 97]:
+            with self.assertRaises(SystemExit, msg=text):
+                build_initfs.read_manifest(text, "x")
+        text = build_initfs.pack_manifests([a for a in (ROOT / "apps/open").iterdir() if a.is_dir()])
+        self.assertIn("@compass\ncaps: location\ndata: lastbook-map.vmap\ntmp: .faceplate-target .faceplate-open\nwhy: It shows the way to water and to places near you.\n", text)
 
     def test_reserved_tmp_names_are_declared_by_both_ends(self):
         text = build_initfs.pack_manifests([a for a in (ROOT / "apps/open").iterdir() if a.is_dir()])

@@ -124,6 +124,8 @@ fn main() {
     let mut tracks = library::load_index();
     let mut local_ids: HashSet<String> = library::scan_local_ids();
     synth::include(&mut tracks,&mut local_ids);
+    // (9 Dec, faceplate 8157a77) until a heart is touched, Favourites holds the design's own picks
+    library::seed_favourites(&mut tracks);
     println!("music: loaded {} indexed tracks ({} local on phone)", tracks.len(), local_ids.len());
 
     let (sync_tx, sync_rx) = sync::spawn();
@@ -384,9 +386,21 @@ fn main() {
                         face.rest();
                     }
                 }
+                Action::PlayTrack(id) => {
+                    // (Studio, music.js `playId`) a title found plays, then the rest of its genre
+                    if let Some(t) = tracks.iter().find(|t| t.id == id) {
+                        queue = tapes::genre_queue(&tracks, tapes::genre_of(t));
+                        held = None;
+                        play_track(id, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
+                        prev_view = view.clone();
+                        view = View::NowPlaying;
+                        face.rest();
+                    }
+                }
                 Action::ToggleFavorite(id) => {
                     if library::toggle_favorite(&mut tracks, &id).is_some() {
                         library::save_index(&tracks);
+                        library::keep_favourites();
                         let list_view = if view == View::NowPlaying { &prev_view } else { &view };
                         filtered = compute_filtered(&tracks, list_view, &query);
                     }
@@ -396,6 +410,7 @@ fn main() {
                     if let Some(cid) = current_id.clone() {
                         if library::toggle_favorite(&mut tracks, &cid).is_some() {
                             library::save_index(&tracks);
+                            library::keep_favourites();
                             let list_view = if view == View::NowPlaying { &prev_view } else { &view };
                             filtered = compute_filtered(&tracks, list_view, &query);
                         }
@@ -703,7 +718,7 @@ fn main() {
         let wait = if !focused {
             // behind another application: thirty times a second while it plays, for Home's tile
             Duration::from_millis(if is_playing { 33 } else { 500 })
-        } else if face.native && (face.animating() || sliding.is_some() || ((is_playing || held.is_some()) && view == View::NowPlaying) || (dirty && !drew)) {
+        } else if face.native && (face.animating() || face.live_due() || sliding.is_some() || ((is_playing || held.is_some()) && view == View::NowPlaying) || (dirty && !drew)) {
             // what moves, the player's reels and scale included, on the panel's grid (perf-9:
             // a fixed 16 ms beat against it, frames came 16 ms plus the drawing apart)
             let due = violet::frame::due();
@@ -1220,7 +1235,7 @@ fn main() {
                             shot.resize(was.len(), 0);
                             shot.copy_from_slice(was);
                             let mut pos = violet::faceplate::spring::Glide::at(if opening { far } else { carried_to.clamp(0., far) });
-                            pos.to(if opening { 0. } else { far }, opening, if opening { 0. } else { speed }, now);
+                            pos.release(if opening { 0. } else { far }, opening, if opening { 0. } else { speed }, now);
                             sliding = Some(Slide { pos, from_right, opening, from: before.clone() });
                         }
                     }
@@ -1264,6 +1279,11 @@ fn main() {
                         }
                         kit::slide(&mut frame, &stage.px, &pane.px, (off * violet::faceplate::SCALE).round() as i32, from_right);
                         screen.show_all(&frame);
+                    }
+                    // (Studio) only the drawings' boil, the ring, the pictures of what plays have a new frame
+                    None if !touched && face.live_only(&scene) => {
+                        carry_shown = false;
+                        face.live_frame(&mut frame, &scene, &mut screen)
                     }
                     None if animate_only => {
                         carry_shown = false;

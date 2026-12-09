@@ -73,7 +73,7 @@ class Session:
     # every session not yet closed: a scene that fails half-way is cleaned up by the runner
     live = []
 
-    def __init__(self, app, settings=None, data=None, catalog=None, env=None, files=None):
+    def __init__(self, app, settings=None, data=None, catalog=None, env=None, files=None, answers=None):
         self.dir = Path(tempfile.mkdtemp(prefix="fph-", dir="/tmp"))
         self.child = None
         Session.live.append(self)
@@ -85,6 +85,8 @@ class Session:
         (self.dir / "apps").mkdir()
         (self.dir / "tmp").mkdir()
         self.settings = dict(settings or {})
+        # what /dev/violet/sys answers to a line beyond the fixed answers (a scene's own radio, its consents)
+        self.answers = dict(answers or {})
         # what one application leaves for another in /tmp (a request to open, a draft for the
         # agent) is not part of a session: an earlier run must not reach into this one
         for left in ("/tmp/.faceplate-ask", "/tmp/.faceplate-open", "/tmp/.faceplate-suggestion", "/tmp/.faceplate-suggestion.dismiss"):
@@ -205,7 +207,7 @@ class Session:
             "notifications": "", "passcode": "set=0", "shield": "", "installed": "", "memory": "",
             "power accel": "x=0 y=0 z=980", "frames": "",
         }
-        return fixed.get(line, "ok") + "\n"
+        return self.answers.get(line, fixed.get(line, "ok")) + "\n"
 
     def send(self, kind, x=0, y=0, value=0, code=0):
         self.events.sendall(struct.pack("<QHHiii", 0, kind, code, int(x), int(y), int(value)))
@@ -296,13 +298,14 @@ class Session:
 
 # ---------------------------------------------------------------- comparison
 
-def compare(scene, raw, reference, out):
+def compare(scene, raw, reference, out, picture=None):
     """Measure a native picture against the handoff: flat colours, the edges of boxes,
     and where text and pictures stand. Returns a record and writes the pair."""
     from PIL import Image, ImageChops, ImageDraw
     native = Image.frombytes("RGBA", (W, H), raw, "raw", "BGRA").convert("RGB")
-    ref = Image.open(reference / f"{scene}.png").convert("RGB")
-    info = json.loads((reference / f"{scene}.json").read_text())
+    picture = picture or scene
+    ref = Image.open(reference / f"{picture}.png").convert("RGB")
+    info = json.loads((reference / f"{picture}.json").read_text())
     below = (0, BAND, W, H)
     difference = ImageChops.difference(ref.crop(below), native.crop(below))
     # (as every earlier run measured it, so the figures stay comparable: the difference seen
@@ -494,8 +497,15 @@ def scenes():
     sys.path.insert(0, str(here))
     table = {}
     for file in sorted(here.glob("faceplate_scenes*.py")):
-        table.update(importlib.import_module(file.stem).SCENES)
+        module = importlib.import_module(file.stem)
+        table.update(module.SCENES)
+        # a scene the handoff has no picture of under its own name is measured on the one named
+        REFERENCE_OF.update(getattr(module, "REFERENCE", {}))
     return table
+
+
+# scene -> the handoff picture it is measured on, when that is not its own name
+REFERENCE_OF = {}
 
 
 def main():
@@ -523,7 +533,8 @@ def main():
     skipped, failed = [], []
     for name in wanted:
         # a picture withdrawn by a later round of the design: nothing to measure against
-        if not (reference / f"{name}.png").exists() or not (reference / f"{name}.json").exists():
+        picture = REFERENCE_OF.get(name, name)
+        if not (reference / f"{picture}.png").exists() or not (reference / f"{picture}.json").exists():
             print(f"{name}: skipped, the reference has no picture of it (withdrawn)")
             results.pop(name, None)
             skipped.append(name)
@@ -548,7 +559,7 @@ def main():
                 session.close()
             for left in list(Session.live):
                 left.close()
-        record = compare(name, raw, reference, OUT)
+        record = compare(name, raw, reference, OUT, picture)
         results[name] = record
         print(f"{name}: {record['equal_pixels_pct']}% equal ({record['near_pixels_pct']}% within {NEAR}) · edges {record['edges']} · colours {record['flat_colours']} · placed {record['placed']}"
               + (" · REFERENCE DEFECT" if "reference_defect" in record else ""))

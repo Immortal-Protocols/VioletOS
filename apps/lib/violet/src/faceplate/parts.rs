@@ -87,6 +87,85 @@ pub fn back_moving(cv: &mut Canvas, pressed: bool, travel: f32) {
 #[derive(Default, Debug)]
 pub struct Presses {
     keys: std::cell::RefCell<Vec<(u64, super::spring::Motion)>>,
+    /// (9 Dec, item 38) each key's pressed tone: held (None), or let go at that instant
+    tones: std::cell::RefCell<Vec<(u64, Option<std::time::Instant>)>>,
+}
+
+/// (9 Dec, item 38; the owner: "add to buttons a nice physical feel when you press them, like
+/// Apple's iOS buttons"; faceplate 3b48da0 interactions.press) How much of its pressed tone a key
+/// let go `since` ago still shows: UIButton's release, 0.25 s on ease-in-out (iOS 27.0 UIKitCore:
+/// -[UIButtonConfigurationVisualProvider _animateContentIfNeededWithBlock:], never on touch-down).
+pub fn released(since: std::time::Duration) -> f32 {
+    use super::interactions::press::{CURVE, UP};
+    1.0 - super::spring::bezier(CURVE, since.as_secs_f32() / UP)
+}
+
+/// (9 Dec, item 38) The press of a screen that keeps the key under the finger as
+/// `pressed: Option<H>` (Studio's pages): shown its key each time it draws (`see`), it gives each
+/// key its tone (`tone`: 1 held, fading back over `press::UP` once let go, as `Presses::tone`), and
+/// asks for frames while one fades (`moving`).
+pub struct Fading<H> {
+    held: std::cell::Cell<Option<H>>,
+    gone: std::cell::Cell<Option<(H, std::time::Instant)>>,
+}
+
+impl<H: Copy + std::fmt::Debug> std::fmt::Debug for Fading<H> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Fading").field("held", &self.held.get()).field("gone", &self.gone.get()).finish()
+    }
+}
+
+impl<H: Copy> Default for Fading<H> {
+    fn default() -> Self {
+        Fading { held: std::cell::Cell::new(None), gone: std::cell::Cell::new(None) }
+    }
+}
+
+impl<H: Copy + PartialEq> Fading<H> {
+    /// The key held now (None: no finger on a key). A key let go since the last time begins to
+    /// fade from this frame.
+    pub fn see(&self, held: Option<H>) {
+        let was = self.held.get();
+        if was != held {
+            if let Some(was) = was {
+                self.gone.set(Some((was, crate::frame::time())));
+            }
+            self.held.set(held);
+        }
+    }
+
+    /// How much of its pressed tone key `h` shows now, 0 to 1.
+    pub fn tone(&self, h: H) -> f32 {
+        if self.held.get() == Some(h) {
+            return 1.0;
+        }
+        match self.gone.get() {
+            Some((g, at)) if g == h => released(crate::frame::time().saturating_duration_since(at)).max(0.0),
+            _ => 0.0,
+        }
+    }
+
+    /// A key is still fading back.
+    pub fn moving(&self) -> bool {
+        self.gone.get().is_some_and(|(_, at)| released(crate::frame::time().saturating_duration_since(at)) > 0.0)
+    }
+
+    /// Nothing fades (the screen went, or was entered anew).
+    pub fn clear(&self) {
+        self.held.set(None);
+        self.gone.set(None);
+    }
+}
+
+/// A colour `tone` of the way from `rest` to `pressed` (a key's fill as its press fades).
+pub fn toned(rest: Color, pressed: Color, tone: f32) -> Color {
+    if tone <= 0.0 {
+        rest
+    } else if tone >= 1.0 {
+        pressed
+    } else {
+        crate::mix(rest, pressed, tone)
+    }
 }
 
 impl Presses {
@@ -120,6 +199,35 @@ impl Presses {
         press::TRAVEL * at.clamp(0.0, 1.2)
     }
 
+    /// How much of its pressed tone key `id` shows now, 0 to 1 (its fill is `toned(rest,
+    /// pressed, tone)`): all of it at once while held (no fade on the way down: the finger must
+    /// see it under it); let go, it fades back over `press::UP` on `press::CURVE`, as UIButton's.
+    /// Asked for while drawing, with `travel`; `moving` asks for frames while it fades.
+    pub fn tone(&self, id: u64, held: bool) -> f32 {
+        let now = crate::frame::time();
+        let mut tones = self.tones.borrow_mut();
+        let at = tones.iter().position(|(k, _)| *k == id);
+        match (held, at) {
+            (true, Some(i)) => {
+                tones[i].1 = None;
+                1.0
+            }
+            (true, None) => {
+                tones.push((id, None));
+                1.0
+            }
+            (false, Some(i)) => {
+                let since = now.saturating_duration_since(*tones[i].1.get_or_insert(now));
+                let v = released(since);
+                if v <= 0.0 {
+                    tones.remove(i);
+                }
+                v.max(0.0)
+            }
+            (false, None) => 0.0,
+        }
+    }
+
     /// A key is still on its way down or back. Each is stepped here too, so a key that is no
     /// longer drawn (its page went while it moved) still comes to rest and stops asking for
     /// frames.
@@ -132,7 +240,10 @@ impl Presses {
             m.advance(now, &spring::PRESS, 0.001);
         }
         keys.retain(|(_, m)| m.moving() || m.value != 0.0);
-        keys.iter().any(|(_, m)| m.moving())
+        // (a tone fading back asks for frames until it is gone)
+        let mut tones = self.tones.borrow_mut();
+        tones.retain(|(_, at)| at.is_none_or(|at| released(now.saturating_duration_since(at)) > 0.0));
+        keys.iter().any(|(_, m)| m.moving()) || tones.iter().any(|(_, at)| at.is_some())
     }
 
     /// No finger holds a key: every key still down, drawn or not, comes back from where it is
@@ -152,6 +263,10 @@ impl Presses {
             }
         }
         keys.retain(|(_, m)| m.moving() || m.value != 0.0);
+        // every tone still held fades back from now
+        for (_, at) in self.tones.borrow_mut().iter_mut() {
+            at.get_or_insert(now);
+        }
     }
 
     /// Every key at rest at once: for keys no one will see come back (the application went
@@ -159,6 +274,7 @@ impl Presses {
     /// already shows the key at rest.
     pub fn clear(&self) {
         self.keys.borrow_mut().clear();
+        self.tones.borrow_mut().clear();
     }
 
     /// Each key still on its way down or back, by its id (for a screen that draws only what
@@ -186,9 +302,9 @@ pub fn square_key(cv: &mut Canvas, x: f32, y: f32, name: &str, pressed: bool) {
 }
 
 /// The same key gone down `travel` (from `Presses::travel`: on the spring `press`).
-pub fn square_key_moving(cv: &mut Canvas, x: f32, y: f32, name: &str, pressed: bool, travel: f32) {
+pub fn square_key_moving(cv: &mut Canvas, x: f32, y: f32, name: &str, pressed: impl Into<f32>, travel: f32) {
     let side = size::CONTROL_SM;
-    super::plate(cv, bounds(x + travel, y + travel, side - 2.0 * travel, side - 2.0 * travel), if pressed { b().key_pressed } else { b().key });
+    super::plate(cv, bounds(x + travel, y + travel, side - 2.0 * travel, side - 2.0 * travel), toned(b().key, b().key_pressed, pressed.into()));
     let small = size::ICON_XS * (side - 2.0 * travel) / side;
     icon(cv, name, x + (side - small) / 2.0, y + (side - small) / 2.0, small, b().ink_1);
 }
@@ -307,11 +423,14 @@ pub struct Row {
     /// A low row (44): one of several options.
     pub small: bool,
     pub disabled: bool,
+    /// How far the knob of its switch is stretched toward its travel while held, 0 at rest to
+    /// 1 (× `press::STRETCH` of the travel; switch.js), on the spring `press`.
+    pub held: f32,
 }
 
 impl Row {
     pub fn new(label: impl Into<String>) -> Self {
-        Self { label: label.into(), icon: None, caption: None, value: None, trail: Trail::None, small: false, disabled: false }
+        Self { label: label.into(), icon: None, caption: None, value: None, trail: Trail::None, small: false, disabled: false, held: 0.0 }
     }
     pub fn icon(mut self, name: &'static str) -> Self {
         self.icon = Some(name);
@@ -418,7 +537,7 @@ pub fn list(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, rows: &[Row
             }
             Trail::Switch(on) => {
                 let (sw, sh) = switch_size();
-                switch(cv, right - sw, top + (h - sh) / 2.0, on, false, true);
+                switch(cv, right - sw, top + (h - sh) / 2.0, on, row.held, true);
                 right -= sw + space::S12;
             }
         }
@@ -471,11 +590,46 @@ pub fn group_label_height(f: &Typography, text: &str, w: f32) -> f32 {
     wrap(f, style, text, w - 2.0 * layout::PAD).len() as f32 * style.line + space::S8
 }
 
-/// A name on one line (Round 23, `.clip`): it never wraps, and too long it ends in an ellipsis.
+/// (9 Dec, the owner: "long names: instead of wrapping and the pill getting larger, add … at the
+/// end, so we don't need text wraps on pills") The one rule for words in a pill, a row, a key or a
+/// place: one line, never wrapped, never growing what holds it. Line breaks and runs of spaces
+/// become one space; a line wider than `w` is cut and ends in "…". Returns the line as set.
+pub fn one_line_text(f: &Typography, style: Style, text: &str, w: f32) -> String {
+    let line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    f.fit(style, &line, w.max(0.0))
+}
+
+/// `one_line_text` drawn: its left at `x`, its line box's top at `top`, no wider than `w`.
+/// Returns the width it took.
+#[allow(clippy::too_many_arguments)]
+pub fn one_line(cv: &mut Canvas, f: &Typography, style: Style, text: &str, x: f32, top: f32, w: f32, ink: Color) -> f32 {
+    let line = one_line_text(f, style, text, w);
+    f.label(cv, style, &line, x, top, ink);
+    f.width(style, &line)
+}
+
+/// The same, ending at `right` (a value at the right of its row).
+#[allow(clippy::too_many_arguments)]
+pub fn one_line_end(cv: &mut Canvas, f: &Typography, style: Style, text: &str, right: f32, top: f32, w: f32, ink: Color) -> f32 {
+    let line = one_line_text(f, style, text, w);
+    let lw = f.width(style, &line);
+    f.label(cv, style, &line, right - lw, top, ink);
+    lw
+}
+
+/// The same, centred between `left` and `right` (a key's word, a place's name).
+#[allow(clippy::too_many_arguments)]
+pub fn one_line_mid(cv: &mut Canvas, f: &Typography, style: Style, text: &str, left: f32, right: f32, top: f32, ink: Color) -> f32 {
+    let line = one_line_text(f, style, text, right - left);
+    let lw = f.width(style, &line);
+    f.label(cv, style, &line, ((left + right - lw) / 2.0).round(), top, ink);
+    lw
+}
+
+/// A name on one line (Round 23, `.clip`): `one_line` under its first name.
 #[allow(clippy::too_many_arguments)]
 pub fn clip(cv: &mut Canvas, f: &Typography, style: Style, text: &str, x: f32, top: f32, w: f32, ink: Color) {
-    let line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    f.label(cv, style, &f.fit(style, &line, w), x, top, ink);
+    one_line(cv, f, style, text, x, top, w, ink);
 }
 
 // ---------------------------------------------------------------- the switch (HANDOFF 5.6)
@@ -497,8 +651,11 @@ pub fn switch_size() -> (f32, f32) {
 }
 
 /// A slot that turns black when on, with a light knob in it. `on` runs from 0 to 1 with the
-/// knob; `on_box` says whether it sits in a box (a row) or on the ground.
-pub fn switch(cv: &mut Canvas, x: f32, y: f32, on: f32, held: bool, on_box: bool) {
+/// knob; `held` how far the knob is stretched toward its travel, 0 at rest to 1 (switch.js: it
+/// widens by `press::STRETCH` of the travel while a finger holds it, its far end where it
+/// will be, and takes the pressed tone); `on_box` says whether it sits in a box (a row) or on
+/// the ground.
+pub fn switch(cv: &mut Canvas, x: f32, y: f32, on: f32, held: f32, on_box: bool) {
     let (tw, thumb, inset, travel, share) = switch_cut();
     let (w, h) = switch_size();
     let r = look().corner.key * share;
@@ -506,8 +663,15 @@ pub fn switch(cv: &mut Canvas, x: f32, y: f32, on: f32, held: bool, on_box: bool
     let slot = bounds(x, y, w, h);
     cv.round_rect(slot, r * SCALE, well(on_box));
     cv.round_rect_alpha(slot, r * SCALE, bx.strong, on.clamp(0.0, 1.0));
-    let knob = bounds(x + inset + on.clamp(0.0, 1.0) * travel, y + inset, tw, thumb);
-    cv.round_rect(knob, (r - inset).max(size::STROKE_HAIR) * SCALE, if held { bx.key_pressed } else { bx.key });
+    let grow = knob_stretch(held, travel);
+    let knob = bounds(x + inset + on.clamp(0.0, 1.0) * (travel - grow), y + inset, tw + grow, thumb);
+    cv.round_rect(knob, (r - inset).max(size::STROKE_HAIR) * SCALE, if held > 0.5 { bx.key_pressed } else { bx.key });
+}
+
+/// How much wider a switch's knob is, held `held` (0 to 1, a little over while its spring
+/// overshoots), for a travel of `travel`: `press::STRETCH` of the travel at most.
+pub fn knob_stretch(held: f32, travel: f32) -> f32 {
+    held.clamp(0.0, 1.2) * super::tokens::press::STRETCH * travel
 }
 
 // ---------------------------------------------------------------- one of a few (fp-segmented)
@@ -711,7 +875,20 @@ pub enum Tone {
 }
 
 /// The fill and the print of a key in a tone.
-pub fn key_tones(tone: Tone, pressed: bool) -> (Option<Color>, Color) {
+pub fn key_tones(tone: Tone, pressed: impl Into<f32>) -> (Option<Color>, Color) {
+    // (9 Dec, item 38) `pressed` held or not, or how much of the press still shows as it fades
+    // back (`Presses::tone`): the fill on the way between the two
+    let p: f32 = pressed.into();
+    let (rest, down) = (key_tones_at(tone, false), key_tones_at(tone, true));
+    let fill = match (rest.0, down.0) {
+        (Some(a), Some(b)) => Some(toned(a, b, p)),
+        (None, Some(b)) if p > 0.0 => Some(toned(g().chassis, b, p)),
+        (a, _) => a,
+    };
+    (fill, if p >= 0.5 { down.1 } else { rest.1 })
+}
+
+fn key_tones_at(tone: Tone, pressed: bool) -> (Option<Color>, Color) {
     let bx = b();
     match (tone, pressed) {
         (Tone::Key, false) => (Some(bx.key), bx.ink_1),
@@ -1026,7 +1203,7 @@ pub fn grain_surface(cv: &mut Canvas, frame: Rect, radius: f32, accent: Color, s
 /// `accent_surface`, pressed or not (in the reference the grain lies over the pressed tone too:
 /// a pressed accent key shows its travel). An application that draws its own key with
 /// `key_tones` takes its plate from here.
-pub fn key_plate(cv: &mut Canvas, frame: Rect, tone: Tone, pressed: bool) {
+pub fn key_plate(cv: &mut Canvas, frame: Rect, tone: Tone, pressed: impl Into<f32>) {
     let (fill, _) = key_tones(tone, pressed);
     match (tone, fill) {
         (Tone::Accent, _) if grained() => accent_surface(cv, frame, look().corner.key * SCALE, grain_step()),
@@ -1048,7 +1225,8 @@ pub fn key(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, word
 /// The same key gone down `travel` (from `Presses::travel`: on the spring `press`), what is
 /// on it shrinking with it.
 #[allow(clippy::too_many_arguments)]
-pub fn key_moving(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, word: &str, glyph: Option<&str>, tone: Tone, pressed: bool, travel: f32) {
+pub fn key_moving(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, word: &str, glyph: Option<&str>, tone: Tone, pressed: impl Into<f32>, travel: f32) {
+    let pressed: f32 = pressed.into();
     let ink = key_tones(tone, pressed).1;
     key_plate(cv, bounds(x + travel, y + travel, w - 2.0 * travel, h - 2.0 * travel), tone, pressed);
     // what the key is (its style, its icon's size) is decided at rest; pressed, all of it is
@@ -1103,7 +1281,8 @@ pub fn large_key(cv: &mut Canvas, f: &Typography, frame: (f32, f32, f32, f32), w
 /// The same large key gone down `travel` (from `Presses::travel`: on the spring `press`), its
 /// picture and its word shrinking with it; the tone is the pressed one at once.
 #[allow(clippy::too_many_arguments)]
-pub fn large_key_moving(cv: &mut Canvas, f: &Typography, (x, y, w, h): (f32, f32, f32, f32), word: &str, glyph: &str, tone: Tone, pressed: bool, travel: f32) {
+pub fn large_key_moving(cv: &mut Canvas, f: &Typography, (x, y, w, h): (f32, f32, f32, f32), word: &str, glyph: &str, tone: Tone, pressed: impl Into<f32>, travel: f32) {
+    let pressed: f32 = pressed.into();
     key_moving(cv, f, x, y, w, h, "", None, tone, pressed, travel);
     let ink = key_tones(tone, pressed).1;
     let look = look();
@@ -1513,7 +1692,8 @@ mod tests {
         // handoff/screens/notice.json at 0.19: the plate 184 wide, the key 59.13 wide and 4 in
         let ((x, _, w, h), key) = notice_frames(&f, "Note deleted", "", Some("Undo"), NOTICE_TOP);
         let (kx, ky, kw, kh) = key.unwrap();
-        assert!((w - 184.0).abs() <= 1.0 && (x - 88.0).abs() <= 0.5 && h == 40.0, "{x} {w}");
+        // (within 2: the type was set again for Studio, 8 Dec, and the words measure a little narrower)
+        assert!((w - 184.0).abs() <= 2.0 && (x - 88.0).abs() <= 1.0 && h == 40.0, "{x} {w}");
         assert!((kw - 59.13).abs() < 0.3 && (kx - 207.75).abs() < 1.0 && kh == 32.0, "{kx} {kw}");
         assert_eq!(ky - NOTICE_TOP, 4.0);
         assert_eq!(raised(), b().key_pressed);
@@ -1562,7 +1742,7 @@ mod tests {
         let tops = list(&mut cv, &f, layout::MARGIN, 10.0, FULL, &[Row::new("System").value("VioletOS"), Row::new("Wi-Fi").value("Studio").trail(Trail::Chevron)], None);
         let middle = |i: usize| (tops[i] + tops[i + 1]) / 2.0;
         let (_, end) = ink_span(&cv, middle(0), 200.0, 347.0, b().key).unwrap();
-        assert!((end - 320.0).abs() <= 1.0, "{end}");
+        assert!((end - 320.0).abs() <= 2.0, "{end}"); // (within 2: the type set again for Studio, 8 Dec)
         // with a chevron the chevron's box ends 16 from the edge, as before (its stroke a
         // little inside it), and the value 12 before the box
         let (_, end) = ink_span(&cv, middle(1), 200.0, 347.0, b().key).unwrap();
@@ -1856,5 +2036,58 @@ mod tests {
         assert_eq!(segment_at(20.0, 12.0, 336.0, 5), 0);
         assert_eq!(segment_at(340.0, 12.0, 336.0, 5), 4);
         assert_eq!(segment_at(181.0, 12.0, 336.0, 2), 1);
+    }
+
+    /// (9 Dec) Words in a pill never wrap and never grow it: one line, cut with "…" to the room.
+    #[test]
+    fn words_in_a_pill_stand_on_one_line_cut_with_an_ellipsis() {
+        let _look = hold_look();
+        wear(settings_from(&[]));
+        let f = Typography::load();
+        let style = t().label;
+        let long = "Tide table for the Elbe at Hamburg,\nwith the moon";
+        for w in [40.0, 120.0, 200.0, 336.0] {
+            let line = one_line_text(&f, style, long, w);
+            assert!(!line.contains('\n') && !line.contains("  "), "{line:?}");
+            assert!(f.width(style, &line) <= w, "{line:?} wider than {w}");
+            let whole = f.width(style, "Tide table for the Elbe at Hamburg, with the moon");
+            assert_eq!(line.ends_with('\u{2026}'), whole > w, "{line:?}");
+        }
+        // what fits is left alone (its spaces made one)
+        assert_eq!(one_line_text(&f, style, "Hotspot", 200.0), "Hotspot");
+        assert_eq!(one_line_text(&f, style, "Phone\n  Link", 200.0), "Phone Link");
+    }
+}
+
+#[cfg(test)]
+mod press_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// (item 38) UIButton's press: all of the pressed tone at once while held, back over 0.25 s on
+    /// ease-in-out once let go, never faded on the way down.
+    #[test]
+    fn a_press_shows_at_once_and_fades_back_over_a_quarter_second() {
+        assert_eq!(released(Duration::ZERO), 1.0);
+        assert!((released(Duration::from_millis(125)) - 0.5).abs() < 0.01, "half way at half the time (ease-in-out)");
+        assert!(released(Duration::from_millis(25)) > 0.97, "it leaves gently");
+        assert_eq!(released(Duration::from_millis(250)), 0.0);
+        assert_eq!(toned(0xFFF0F0F0, 0xFFE8E8E8, 0.0), 0xFFF0F0F0);
+        assert_eq!(toned(0xFFF0F0F0, 0xFFE8E8E8, 1.0), 0xFFE8E8E8);
+        let presses = Presses::default();
+        assert_eq!(presses.tone(7, true), 1.0, "under the finger: at once");
+        assert_eq!(presses.tone(7, false), 1.0, "let go: it begins to fade from here");
+        assert!(presses.moving(), "frames are asked for while it fades");
+        std::thread::sleep(Duration::from_millis(280));
+        assert_eq!(presses.tone(7, false), 0.0);
+        assert!(!presses.moving());
+        let fading = Fading::default();
+        fading.see(Some(3));
+        assert_eq!((fading.tone(3), fading.tone(4)), (1.0, 0.0));
+        fading.see(None);
+        assert!(fading.tone(3) > 0.9 && fading.moving());
+        std::thread::sleep(Duration::from_millis(280));
+        assert_eq!(fading.tone(3), 0.0);
+        assert!(!fading.moving());
     }
 }

@@ -492,9 +492,11 @@ pub fn slide(cv: &mut Canvas, under: &[Color], pane: &[Color], offset: i32, from
     let (w, h) = (cv.w, cv.h);
     if from_right {
         let off = offset.clamp(0, w as i32) as usize;
+        // (9 Dec) the page under it dimmed, with the page's shadow, as iOS (fp::back::Shade)
+        let shade = violet::faceplate::back::Shade::new(off, w);
         for y in 0..h {
             let row = y * w;
-            cv.px[row..row + off].copy_from_slice(&under[row..row + off]);
+            shade.copy(&mut cv.px[row..row + off], &under[row..row + off]);
             cv.px[row + off..row + w].copy_from_slice(&pane[row..row + w - off]);
         }
     } else {
@@ -524,11 +526,13 @@ mod tests {
     #[test]
     fn keys_and_decks_measure_as_the_reference_s() {
         wear(settings_from(&[]));
-        // handoff/screens/recorder-detail.json: "0:00.0" in readout-lg is 116.52 wide
+        // handoff/screens/recorder-detail.json: "0:00.0" in readout-lg is 116.52 wide in the
+        // design's Space Grotesk; the phone carries Inter alone since Studio came to it
+        // (552178de: Typography::load), where the same figures in Inter Light 44 are 120.76
         let f = Typography::load();
         let style = fp::t().readout_lg;
         let width = 4.0 * tabular(style) + f.width(style, ":") + f.width(style, ".");
-        assert!((width - 116.52).abs() < 0.1, "{width}");
+        assert!((width - 120.76).abs() < 0.1, "{width}");
         assert_eq!(module(), 81.0);
         assert_eq!(columns(0, 3), (12.0, 251.0));
         assert_eq!(columns(3, 1), (267.0, 81.0));

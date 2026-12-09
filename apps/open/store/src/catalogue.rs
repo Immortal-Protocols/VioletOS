@@ -11,12 +11,17 @@
 
 use crate::github::{self, RemoteRepo, RepoKind};
 
-/// The kinds under the search field, pinned with it (`KINDS` in extra.js).
-pub const KINDS: [&str; 5] = ["Top", "Games", "Tools", "Media", "All"];
+/// The kinds under the search field, pinned with it (`KINDS` in extra.js; 8 Dec: Mine, your own
+/// applications made with Violet, second).
+pub const KINDS: [&str; 6] = ["Top", "Mine", "Games", "Tools", "Media", "All"];
 pub const TOP: usize = 0;
+/// Your own applications (the kind Mine), opened from the first page's tile Yours in Studio.
+pub const MINE: usize = 1;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {
+    /// Yours: made with Violet (My Violet's list, ../../myviolet/src/mine.rs).
+    Mine,
     Games,
     Tools,
     Media,
@@ -35,18 +40,20 @@ impl From<RepoKind> for Kind {
 impl Kind {
     pub fn name(self) -> &'static str {
         match self {
-            Kind::Games => KINDS[1],
-            Kind::Tools => KINDS[2],
-            Kind::Media => KINDS[3],
+            Kind::Mine => KINDS[1],
+            Kind::Games => KINDS[2],
+            Kind::Tools => KINDS[3],
+            Kind::Media => KINDS[4],
         }
     }
 
     /// The kind chosen under the search field, if it is one (Top and All are not).
     pub fn chosen(index: usize) -> Option<Kind> {
         match index {
-            1 => Some(Kind::Games),
-            2 => Some(Kind::Tools),
-            3 => Some(Kind::Media),
+            1 => Some(Kind::Mine),
+            2 => Some(Kind::Games),
+            3 => Some(Kind::Tools),
+            4 => Some(Kind::Media),
             _ => None,
         }
     }
@@ -73,12 +80,23 @@ pub struct Entry {
     pub uses: Vec<String>,
     /// Where it comes from.
     pub from: Option<String>,
+    /// (8 Dec, Studio) How often it was fetched: the design's stand-in figure (extra.js
+    /// `fetched`), by which Studio's Top ranks and which its second line prints; 0 for an
+    /// application the catalogue does not know.
+    pub fetched: u32,
+    /// (8 Dec) One of yours: when it was made, and whether its source is open.
+    pub made: Option<(&'static str, bool)>,
 }
 
 impl Entry {
     /// A game is held by the Arcade, not by Home (round 25).
     pub fn game(&self) -> bool {
         self.kind == Some(Kind::Games)
+    }
+
+    /// One of your own (Mine).
+    pub fn mine(&self) -> bool {
+        self.kind == Some(Kind::Mine)
     }
 }
 
@@ -92,6 +110,7 @@ struct Known {
     line: &'static str,
     uses: &'static [&'static str],
     from: Option<&'static str>,
+    fetched: u32,
 }
 
 /// The maker of the phone's own games (extra.js `by`).
@@ -100,23 +119,23 @@ const AGENT: &str = "the agent";
 
 /// The catalogue of extra.js, in its order, without the stand-ins (fetched, size, version).
 const KNOWN: &[Known] = &[
-    Known { title: "Weather", picture: "weather", ids: &["weather"], kind: Kind::Tools, maker: AGENT, line: "The sky over where you are, for the next hours and days.", uses: &["net", "location"], from: None },
-    Known { title: "Browser", picture: "browser", ids: &["ladybird", "browser"], kind: Kind::Tools, maker: "LadybirdBrowser", line: "The web, drawn by Ladybird.", uses: &["net"], from: Some("github.com/LadybirdBrowser/ladybird") },
-    Known { title: "Camera", picture: "camera", ids: &["obskura", "camera"], kind: Kind::Media, maker: AGENT, line: "Stills from the lens at the back, kept on the phone.", uses: &["camera"], from: Some("github.com/wonderdawg/violetos-obskura") },
-    Known { title: "Messages", picture: "messages", ids: &["buzz", "messages"], kind: Kind::Tools, maker: AGENT, line: "Letters to people near you, from phone to phone, without a network.", uses: &["net"], from: None },
+    Known { title: "Weather", picture: "weather", ids: &["weather"], kind: Kind::Tools, maker: AGENT, line: "The sky over where you are, for the next hours and days.", uses: &["net", "location"], from: None, fetched: 18420 },
+    Known { title: "Browser", picture: "browser", ids: &["ladybird", "browser"], kind: Kind::Tools, maker: "LadybirdBrowser", line: "The web, drawn by Ladybird.", uses: &["net"], from: Some("github.com/LadybirdBrowser/ladybird"), fetched: 15210 },
+    Known { title: "Camera", picture: "camera", ids: &["obskura", "camera"], kind: Kind::Media, maker: AGENT, line: "Stills from the lens at the back, kept on the phone.", uses: &["camera"], from: Some("github.com/wonderdawg/violetos-obskura"), fetched: 12980 },
+    Known { title: "Messages", picture: "messages", ids: &["buzz", "messages"], kind: Kind::Tools, maker: AGENT, line: "Letters to people near you, from phone to phone, without a network.", uses: &["net"], from: None, fetched: 9640 },
     // round 29: Community is not built yet (its first version was taken off); its tile on Home
     // opens its page here, "not built yet", and the agent's key
-    Known { title: "Community", picture: "community", ids: &["community"], kind: Kind::Tools, maker: AGENT, line: "The people who build the system: where they are, who is at work now, and what each has given.", uses: &["net"], from: None },
-    Known { title: "Calendar", picture: "calendar", ids: &["calendar"], kind: Kind::Tools, maker: AGENT, line: "Days and what is planned for them.", uses: &[], from: None },
-    Known { title: "Moon Lander", picture: "moonlander", ids: &["moonlander"], kind: Kind::Games, maker: WONDERDAWG, line: "Bring the lander down on the pad with the fuel you have.", uses: &[], from: Some("github.com/wonderdawg/violetos-moonlander") },
-    Known { title: "Hypernova", picture: "hypernova", ids: &["hypernova"], kind: Kind::Games, maker: WONDERDAWG, line: "Hold out as the star comes apart around you.", uses: &[], from: Some("github.com/wonderdawg/violetos-hypernova") },
-    Known { title: "Orbit", picture: "orbit", ids: &["orbit"], kind: Kind::Games, maker: WONDERDAWG, line: "One touch changes your orbit. Miss what crosses it.", uses: &[], from: Some("github.com/wonderdawg/violetos-orbit") },
-    Known { title: "Stack", picture: "stack", ids: &["stack"], kind: Kind::Games, maker: WONDERDAWG, line: "Set each block squarely on the one before. What overhangs is lost.", uses: &[], from: Some("github.com/wonderdawg/violetos-stack") },
-    Known { title: "Bastion", picture: "bastion", ids: &["bastion"], kind: Kind::Games, maker: WONDERDAWG, line: "One tower, and everything that comes for it.", uses: &[], from: Some("github.com/wonderdawg/violetos-bastion") },
-    Known { title: "Skybreak", picture: "skybreak", ids: &["skybreak"], kind: Kind::Games, maker: WONDERDAWG, line: "Fly low and fast under what falls from the sky.", uses: &[], from: Some("github.com/nskpaun/skybreak-arena") },
-    Known { title: "Violet City", picture: "violetcity", ids: &["violetcity"], kind: Kind::Games, maker: WONDERDAWG, line: "A city that grows a block at a time.", uses: &[], from: Some("github.com/wonderdawg/violetos-violetcity") },
-    Known { title: "Dice", picture: "dice", ids: &["dice"], kind: Kind::Tools, maker: WONDERDAWG, line: "One to six dice, thrown by shaking the phone.", uses: &[], from: None },
-    Known { title: "Scorekeeper", picture: "scorekeeper", ids: &["scorekeeper"], kind: Kind::Tools, maker: WONDERDAWG, line: "The score of a game at the table, for up to six.", uses: &[], from: None },
+    Known { title: "Community", picture: "community", ids: &["community"], kind: Kind::Tools, maker: AGENT, line: "The people who build the system: where they are, who is at work now, and what each has given.", uses: &["net"], from: None, fetched: 6120 },
+    Known { title: "Calendar", picture: "calendar", ids: &["calendar"], kind: Kind::Tools, maker: AGENT, line: "Days and what is planned for them.", uses: &[], from: None, fetched: 7310 },
+    Known { title: "Moon Lander", picture: "moonlander", ids: &["moonlander"], kind: Kind::Games, maker: WONDERDAWG, line: "Bring the lander down on the pad with the fuel you have.", uses: &[], from: Some("github.com/wonderdawg/violetos-moonlander"), fetched: 21350 },
+    Known { title: "Hypernova", picture: "hypernova", ids: &["hypernova"], kind: Kind::Games, maker: WONDERDAWG, line: "Hold out as the star comes apart around you.", uses: &[], from: Some("github.com/wonderdawg/violetos-hypernova"), fetched: 16870 },
+    Known { title: "Orbit", picture: "orbit", ids: &["orbit"], kind: Kind::Games, maker: WONDERDAWG, line: "One touch changes your orbit. Miss what crosses it.", uses: &[], from: Some("github.com/wonderdawg/violetos-orbit"), fetched: 11240 },
+    Known { title: "Stack", picture: "stack", ids: &["stack"], kind: Kind::Games, maker: WONDERDAWG, line: "Set each block squarely on the one before. What overhangs is lost.", uses: &[], from: Some("github.com/wonderdawg/violetos-stack"), fetched: 14530 },
+    Known { title: "Bastion", picture: "bastion", ids: &["bastion"], kind: Kind::Games, maker: WONDERDAWG, line: "One tower, and everything that comes for it.", uses: &[], from: Some("github.com/wonderdawg/violetos-bastion"), fetched: 8120 },
+    Known { title: "Skybreak", picture: "skybreak", ids: &["skybreak"], kind: Kind::Games, maker: WONDERDAWG, line: "Fly low and fast under what falls from the sky.", uses: &[], from: Some("github.com/nskpaun/skybreak-arena"), fetched: 6940 },
+    Known { title: "Violet City", picture: "violetcity", ids: &["violetcity"], kind: Kind::Games, maker: WONDERDAWG, line: "A city that grows a block at a time.", uses: &[], from: Some("github.com/wonderdawg/violetos-violetcity"), fetched: 5410 },
+    Known { title: "Dice", picture: "dice", ids: &["dice"], kind: Kind::Tools, maker: WONDERDAWG, line: "One to six dice, thrown by shaking the phone.", uses: &[], from: None, fetched: 4380 },
+    Known { title: "Scorekeeper", picture: "scorekeeper", ids: &["scorekeeper"], kind: Kind::Tools, maker: WONDERDAWG, line: "The score of a game at the table, for up to six.", uses: &[], from: None, fetched: 3020 },
 ];
 
 /// What an application of the image may use: the `caps:` of its block in `/apps/.manifests`
@@ -158,7 +177,7 @@ pub fn build_with_remote(home: &str, manifests: &str, remote: &[RemoteRepo]) -> 
             continue;
         }
         if !here.iter().any(|e| e.id == id) {
-            here.push(Entry { id: id.into(), key: id.into(), title: title.into(), picture: id.into(), installed: true, kind: None, maker: None, line: None, uses: Vec::new(), from: None });
+            here.push(Entry { id: id.into(), key: id.into(), title: title.into(), picture: id.into(), installed: true, kind: None, maker: None, line: None, uses: Vec::new(), from: None, fetched: 0, made: None });
         }
     }
     here.sort_by_key(|e| e.title.to_lowercase());
@@ -186,6 +205,8 @@ pub fn build_with_remote(home: &str, manifests: &str, remote: &[RemoteRepo]) -> 
             line: None,
             uses: Vec::new(),
             from: None,
+            fetched: 0,
+            made: None,
         });
         entry.key = k.picture.into();
         entry.title = k.title.into();
@@ -198,6 +219,7 @@ pub fn build_with_remote(home: &str, manifests: &str, remote: &[RemoteRepo]) -> 
             .from
             .map(String::from)
             .or_else(|| r_idx.map(|i| format!("github.com/{}", remote[i].full_name)));
+        entry.fetched = k.fetched;
         out.push(entry);
     }
     for (i, r) in remote.iter().enumerate() {
@@ -228,6 +250,8 @@ pub fn build_with_remote(home: &str, manifests: &str, remote: &[RemoteRepo]) -> 
             line: None,
             uses: Vec::new(),
             from: None,
+            fetched: 0,
+            made: None,
         });
         entry.key = r.pkg_id.clone();
         if entry.title.is_empty() || !entry.installed {
@@ -277,7 +301,8 @@ pub fn shown<'a>(entries: &'a [Entry], query: &str, kind: usize) -> (Vec<&'a Ent
     }
     match Kind::chosen(kind) {
         Some(k) => (entries.iter().filter(|e| e.kind == Some(k)).collect(), false),
-        None => (entries.iter().collect(), kind == TOP),
+        // (Top and All are the Store's: your own are under Mine, and found by a search)
+        None => (entries.iter().filter(|e| !e.mine()).collect(), kind == TOP),
     }
 }
 
@@ -289,6 +314,23 @@ pub fn under_name(entry: &Entry, ranked: bool) -> Option<String> {
         return None;
     }
     entry.maker.as_ref().map(|m| format!("by {m}").to_lowercase())
+}
+
+/// How often something was fetched, as store.js `count` writes it: "21k", "9.6k", "312".
+pub fn count(n: u32) -> String {
+    if n >= 1000 {
+        let k = n as f64 / 1000.0;
+        if n >= 10000 { format!("{}k", k.round()) } else { format!("{:.1}k", k) }
+    } else {
+        n.to_string()
+    }
+}
+
+/// (8 Dec) Studio's Top: everything, the most fetched first (store.js `draw`); what the catalogue
+/// does not know keeps its order after.
+pub fn by_fetched<'a>(mut list: Vec<&'a Entry>) -> Vec<&'a Entry> {
+    list.sort_by_key(|e| std::cmp::Reverse(e.fetched));
+    list
 }
 
 /// A capability of the manifest in the phone's own words, with its picture (`USES` in
@@ -415,11 +457,11 @@ mod tests {
     fn kinds_filter_top_ranks_and_a_search_looks_through_everything() {
         let all = build("", "");
         let names = |q: &str, k: usize| shown(&all, q, k).0.iter().map(|e| e.title.clone()).collect::<Vec<_>>();
-        assert_eq!(names("", 1), ["Moon Lander", "Hypernova", "Orbit", "Stack", "Bastion", "Skybreak", "Violet City"]);
-        assert_eq!(names("", 3), ["Camera"]);
-        assert_eq!(names("", 2).len(), 7, "Tools: and Community, not built yet (round 29)");
-        assert_eq!(names("", TOP), names("", 4), "no counts on the handset: Top keeps the catalogue's order");
-        assert!(shown(&all, "", TOP).1 && !shown(&all, "", 4).1 && !shown(&all, "", 1).1);
+        assert_eq!(names("", 2), ["Moon Lander", "Hypernova", "Orbit", "Stack", "Bastion", "Skybreak", "Violet City"]);
+        assert_eq!(names("", 4), ["Camera"]);
+        assert_eq!(names("", 3).len(), 7, "Tools: and Community, not built yet (round 29)");
+        assert_eq!(names("", TOP), names("", 5), "no counts on the handset: Top keeps the catalogue's order");
+        assert!(shown(&all, "", TOP).1 && !shown(&all, "", 5).1 && !shown(&all, "", 2).1);
         // a search ignores the kind, and its bars carry no place
         assert_eq!(names("ca", 1), ["Camera", "Calendar"]);
         assert!(!shown(&all, "ca", TOP).1);

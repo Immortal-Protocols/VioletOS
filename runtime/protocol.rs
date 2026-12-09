@@ -171,8 +171,12 @@ pub const POWER_ACCEL: u32 = 0x900;
 // the power key, as GET POWER_KEY's (the Open Runtime's haptic request stands
 // in for its key question on Power's lane, runtime/open/haptic.rs), with the
 // motor's report in data and tail (services/power/motor.rs `Survey::report`:
-// b"VIB1", state 1 ready / 2 no motor / 3 write failed, then the bytes read).
+// b"VIB2", state 1 ready / 2 no motor / 3 write failed, then the bytes read).
 // GET POWER_HAPTIC: the same report, the value 0.
+// GET POWER_HAPTIC|1: the SPMI arbiter's table as the motor's gate searched it
+// (motor.rs `Arbiter::report`): its version in value, its features word in
+// arg, and in data and tail every APID whose entry names a PM6125 GPIO
+// (APID, PPID's low byte), with how many there were and were searched.
 pub const POWER_HAPTIC: u32 = 0xa00;
 pub const POWER_INFO_SENSOR: u32 = 1;
 pub const POWER_INFO_SENSOR_FAILED: u32 = 2;
@@ -347,6 +351,10 @@ pub const CELL_FLAG_WDS_V6: u32 = 1 << 12;
 pub const CELL_FLAG_CLAT: u32 = 1 << 13;
 pub const CELL_FLAG_DEFAULT: u32 = 1 << 14;
 pub const CELL_FLAG_PROBE_ONLY: u32 = 1 << 15;
+/// (page 0, beside the state 18..22, radio technology 22..26, roaming 26 and the card in its
+/// slot 27) The modem has answered UIM's card status at least once: an absent SIM (state 0)
+/// means there is none, not that the card has not been read yet.
+pub const CELL_FLAG_SIM_KNOWN: u32 = 1 << 28;
 
 /// Phone internet: Radio hosts a Wi-Fi network for a phone running Violet Relay.
 /// GET: value is RELAY_OFF..=RELAY_ONLINE, arg the last failure code.
@@ -439,6 +447,14 @@ pub const PMIC_ACCESS: u32 = 0x4070;
 pub const CAMERA_COMPONENT: u32 = 25;
 /// Internal: Camera -> supervisor (lifecycle slot 7): camera power, clocks and pins.
 pub const CAMERA_PLATFORM: u32 = 0x4043;
+/// Internal: Camera -> Power (Moto G Play 2024): EXECUTE value 1 or 0 turns
+/// the front sensor's 1.2 V DVDD on or off (stock `camera_ldo_8m_dvdd`,
+/// enabled by PM6125 GPIO1, which Power drives once the SPMI arbiter's table
+/// gives it APID 0x95 alone: services/power/motor.rs DVDD_PIN). Answered OK
+/// with value 1 switched and read back, 2 refused (never written), 3 a write
+/// or read-back failed; the pin's report in data and tail (motor.rs
+/// `Survey::report`, b"VIB2"). Any other value, or another board: INVALID.
+pub const CAMERA_DVDD: u32 = 0x4071;
 
 // Open Runtime. It hosts Linux-ABI apps (see runtime/open) and is Runtime's
 // client 9, an identity no catalog app uses. The launcher brings it to the
@@ -497,6 +513,12 @@ pub const SCREEN_PASSCODE: u32 = 0x5c04;
 /// A prompt for the app in front: value the capability (one bit, 0 to
 /// withdraw), arg its pid, data[0..24] its title, tail[0] 1 if installed.
 pub const SCREEN_PROMPT: u32 = 0x5c05;
+/// What the next prompt for app `arg` says besides its title (Studio's,
+/// system/compositor/trusted.rs `Words`), sent just before its SCREEN_PROMPT:
+/// value 0, data the name of its picture (its folder's name, zero-padded; the
+/// words start afresh); value 1, 2, 3, data the next 32 bytes of why it asks
+/// (runtime/open/sysui.rs `manifest_why`). DENIED for a piece out of turn.
+pub const SCREEN_PROMPT_WHY: u32 = 0x5c0d;
 /// The Bluetooth service (component 23, AArch64; services/bluetooth/server.rs)
 /// asks Display for the pairing prompt itself, on its own capability badged
 /// BLUETOOTH_COMPONENT: SCREEN_PROMPT with value CAP_PAIR (trusted.rs) and
@@ -576,6 +598,14 @@ pub const SYNC_INSTALLED: u32 = 4;
 pub const SYNC_MIC: u32 = 8;
 pub const SYNC_CAM: u32 = 16;
 pub const SYNC_ASLEEP: u32 = 32;
+/// The band's status word (SYNC data[24..28]; system/compositor/status_band.rs `paint_over`,
+/// runtime/open/trusted_ui.rs `band_status`), past the minute (0..16), Wi-Fi (16), the battery
+/// (17, its charge 18..25) and the mobile signal (25..28): the data goes over the mobile network,
+/// LTE ("LTE" after the bars); the battery is charging (the bolt); the radio has no SIM ("No
+/// SIM" where the bars stand). Bit 31: the word is valid.
+pub const BAND_LTE: u32 = 1 << 28;
+pub const BAND_CHARGING: u32 = 1 << 29;
+pub const BAND_NO_SIM: u32 = 1 << 30;
 pub const SCREEN_MODE: u32 = 3;
 pub const ST_LOCKED: u32 = 1 << 8;
 pub const ST_OPENED: u32 = 1 << 9;

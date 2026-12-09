@@ -18,6 +18,11 @@ pub const MIC_END: usize = usize::MAX - 3;
 pub const MIC_OPEN: usize = usize::MAX - 4;
 pub const WIFI: usize = usize::MAX - 5;
 pub const SETUP: usize = usize::MAX - 9;
+/// (9 Dec) The build on Home: the black tile first on Home while the Mac builds an app (build.rs).
+pub const BUILD: usize = usize::MAX - 10;
+/// (9 Dec) The agent's key at the foot of Home (key.rs), and the bar's microphone in it.
+pub const AGENT_KEY: usize = usize::MAX - 11;
+pub const AGENT_MIC: usize = usize::MAX - 12;
 
 /// Apps that ship in /apps (kept for test compatibility).
 pub const BUILT_IN: [(&str, &str); 5] = [
@@ -73,6 +78,8 @@ pub struct AgentUi {
     pub phase: AgentPhase,
     pub level: u8,
     pub line: String,
+    /// (9 Dec) It thinks (agent.isle's third word, as the island has it): the agent's key says so.
+    pub thinking: bool,
 }
 
 impl AgentUi {
@@ -98,7 +105,7 @@ impl AgentUi {
         };
         let level = level_s.parse::<u8>().unwrap_or(0).min(100);
         let line = line_val.trim().replace('~', " ");
-        Self { paired, phase, level, line }
+        Self { paired, phase, level, line, thinking: false }
     }
 }
 
@@ -138,6 +145,10 @@ pub struct State {
     pub can_lock: bool,
     pub shield: Shield,
     pub wifi: WifiStatus,
+    /// (9 Dec) The network being joined or joined (its name, as the radio has it), and whether
+    /// the radio is joining one now (the first run's key turns its ring).
+    pub wifi_name: String,
+    pub wifi_joining: bool,
     pub battery: i32,
     pub charging: bool,
     pub listening: bool,
@@ -146,6 +157,10 @@ pub struct State {
     pub anim_tick: u32,
     pub row_scroll: [i32; CATEGORY_COUNT],
     pub sheet: Option<crate::sheet::Sheet>,
+    /// (9 Dec) The app the Mac is building for the phone, as the agent tells it (build.rs).
+    pub build: Option<violet::faceplate::building::Build>,
+    /// (9 Dec) The app last built and installed, and when Home heard it was (key.rs `installed`).
+    pub built: Option<(String, std::time::Instant)>,
 }
 
 impl State {
@@ -164,7 +179,8 @@ pub fn apps(listing: &str) -> Vec<App> {
         let Some((name, title)) = line.split_once('\t') else { continue };
         let name = name.trim();
         let title = title.trim();
-        if name.is_empty() || name == "home" || name == "bitchat" || !seen.insert(name.to_string()) {
+        // (9 Dec) in Studio bitchat is Messages, designed (faceplate os/apps/messages.js): it is on Home
+        if name.is_empty() || name == "home" || (name == "bitchat" && !violet::faceplate::studio::on()) || !seen.insert(name.to_string()) {
             continue;
         }
         found.push(App { name: name.to_string(), title: title.to_string() });
@@ -182,8 +198,15 @@ pub fn apps(listing: &str) -> Vec<App> {
     // the Store and Settings, as os/shell.js's CORE leaves it out), followed by the handset's
     // remaining applications.
     let mut out = Vec::with_capacity(found.len());
-    for name in ["music", "locomo", "recorder", "calculator", "compass", "notes", "maps", "arcade", "chess", "meld", "health", "pixels",
-        "violet-repos", "store", "settings", "community", "ladybird", "missions"] {
+    // (8 Dec) the owner's Home: Missions first, Music and Recorder, then Compass, Calculator, Notes, the
+    // Arcade, Health, the Store and Settings (faceplate owner-home)
+    // (9 Dec) the owner's order is Studio's; the classic look keeps the order it had
+    const STUDIO_ORDER: [&str; 20] = ["missions", "locomo", "music", "recorder", "compass", "calculator", "notes", "faceplate-notes", "arcade", "health",
+        "violet-repos", "store", "settings", "myviolet", "maps", "chess", "meld", "pixels", "community", "ladybird"];
+    const CLASSIC_ORDER: [&str; 18] = ["music", "locomo", "recorder", "calculator", "compass", "notes", "maps", "arcade", "chess", "meld", "health", "pixels",
+        "violet-repos", "store", "settings", "community", "ladybird", "missions"];
+    let order: &[&str] = if violet::faceplate::studio::on() { &STUDIO_ORDER } else { &CLASSIC_ORDER };
+    for &name in order {
         if let Some(pos) = found.iter().position(|a| a.name == name) {
             out.push(found.remove(pos));
         }
@@ -204,6 +227,7 @@ pub fn display_label(a: &App) -> &str {
         "agent" => "Agent",
         "obskura" => "Camera",
         "buzz" => "Chat",
+        "bitchat" => "Messages",
         "settings" => "Settings",
         "missions" => "Missions",
         // the games' names, as the Arcade prints them (games.rs)

@@ -29,6 +29,9 @@ use violet::{
     Canvas,
 };
 
+mod sketch;
+mod studio;
+
 /// The screen in view is a list of tracks (a tape, or one of the older look's lists).
 fn rows_page(view: &View) -> bool {
     matches!(view, View::Playlist(kind) if !matches!(kind, PlaylistKind::Genre(_)))
@@ -126,6 +129,8 @@ pub enum Action {
     Back,
     /// Play a track of the list in view (its place in the list) and open the player.
     PlayRow(usize),
+    /// (Studio) Play a track found by the search (its id), its genre after it, and open the player.
+    PlayTrack(String),
     /// Toggle favorite on a specific track ID (persisted + synced to Mac Locomo).
     ToggleFavorite(String),
     /// Toggle favorite on the currently playing track.
@@ -183,6 +188,9 @@ enum Hit {
     Prev,
     Play,
     Next,
+    /// Studio: a place at the foot, and the black Play of a tape.
+    Place(usize),
+    PlayAll,
     /// Native Generate view controls.
     GenMode(usize),
     GenStation,
@@ -209,6 +217,9 @@ enum Drag {
     /// The strip at the left edge of a page that came in from the right: it draws the page
     /// back (os/pane.js grip). True when the list lies under it (a vertical move scrolls it).
     Edge(bool),
+    /// (Studio, 9 Dec item 42) Music's two places carried sideways by a finger, the places' white
+    /// tile with them (faceplate interactions.musicPlaces).
+    Swipe,
 }
 
 struct Down {
@@ -234,7 +245,7 @@ struct Down {
 fn press_feel(hit: Hit) -> Option<&'static str> {
     match hit {
         // the accent key and the strong one
-        Hit::Generate | Hit::FavSaveAll | Hit::GenSubmit | Hit::Play => fp::feel::key_press(true, false),
+        Hit::Generate | Hit::FavSaveAll | Hit::GenSubmit | Hit::Play | Hit::PlayAll => fp::feel::key_press(true, false),
         Hit::Back
         | Hit::Close
         | Hit::MiniKey
@@ -256,7 +267,8 @@ fn press_feel(hit: Hit) -> Option<&'static str> {
         | Hit::Offer
         | Hit::GenStation
         | Hit::GenLength
-        | Hit::GenPickerRow(_) => None,
+        | Hit::GenPickerRow(_)
+        | Hit::Place(_) => None,
     }
 }
 
@@ -562,11 +574,13 @@ pub struct Music {
     presses: parts::Presses,
     /// The volume bar's steps under the finger: a tick at each, a commit at either end.
     notches: fp::feel::Notches,
+    /// What the Studio design keeps (studio.rs).
+    st: studio::State,
 }
 
 impl Music {
     pub fn new() -> Self {
-        Self { native: true, patterns: Vec::new(), k: Kit::load(), scroll: fp::scroll::Scroller::new(1.0, 0.0), stamp: 0, offer: Default::default(), pressed: None, down: None, swing: Motion::at(0.), leaving: None, began: Instant::now(), search: String::new(), typing: false, keys: Keyboard::with_action("search"), on_keys: false, stale: false, kept: Vec::new(), thrown: (0., 0.), carry: Glide::at(0.), carry_right: false, presses: Default::default(), notches: Default::default() }
+        Self { native: true, patterns: Vec::new(), k: Kit::load(), scroll: fp::scroll::Scroller::new(1.0, 0.0), stamp: 0, offer: Default::default(), pressed: None, down: None, swing: Motion::at(0.), leaving: None, began: Instant::now(), search: String::new(), typing: false, keys: Keyboard::with_action("search"), on_keys: false, stale: false, kept: Vec::new(), thrown: (0., 0.), carry: Glide::at(0.), carry_right: false, presses: Default::default(), notches: Default::default(), st: Default::default() }
     }
 
     /// A screen comes into view: its list starts at its top and nothing is held.
@@ -621,13 +635,22 @@ impl Music {
 
     /// Only the offer's film has a new frame: nothing else on the screen moves.
     pub fn film_only(&self) -> bool {
-        self.offer.changed() && !(self.scroll.moving() || self.swing.moving() || self.keys.moving() || self.carry.moving() || self.presses.moving())
+        self.offer.changed() && !(self.scroll.moving() || self.swing.moving() || self.keys.moving() || self.carry.moving() || self.presses.moving() || self.s_moving())
     }
 
     /// Is something on the screen moving by itself.
     pub fn animating(&self) -> bool {
         // (the offer's film steps 12 times a second: a frame when it has, not every frame, perf-8)
-        self.scroll.moving() || self.swing.moving() || self.keys.moving() || self.offer.changed() || self.carry.moving() || self.presses.moving()
+        self.scroll.moving() || self.swing.moving() || self.keys.moving() || self.offer.changed() || self.carry.moving() || self.presses.moving() || self.s_moving()
+    }
+
+    /// (9 Dec, item 38) How much of its pressed tone a key shows now (`Presses::tone`: at once
+    /// under the finger, fading back once let go).
+    fn tone(&self, hit: Hit) -> f32 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (hit, "tone").hash(&mut h);
+        self.presses.tone(h.finish(), self.pressed == Some(hit))
     }
 
     /// How far a key stands down now, held or not (on the spring `press`).
@@ -685,7 +708,7 @@ impl Music {
 
     /// Has the keyboard changed what the screen shows since this was last asked.
     pub fn stale(&mut self) -> bool {
-        std::mem::take(&mut self.stale)
+        std::mem::take(&mut self.stale) || self.st.due
     }
 
     /// The speed of the hand that threw the player or a page shut, and how far it had
@@ -697,8 +720,8 @@ impl Music {
     /// How long the keyboard can wait before it wants its time (delete repeats while held).
     pub fn wait(&self) -> Option<Duration> {
         let keys = self.keys.next_tick().filter(|_| self.typing).map(|at| at.saturating_duration_since(Instant::now()));
-        // the offer's film, when it steps (perf-8)
-        [keys, self.offer.next_change()].into_iter().flatten().min()
+        // the offer's film, when it steps (perf-8); in Studio the drawings' boil and the ring
+        [keys, self.offer.next_change(), self.s_wait().filter(|_| Self::studio())].into_iter().flatten().min()
     }
 
     /// What the first screen or a genre's screen shows, and where. The first screen: the
@@ -749,6 +772,7 @@ impl Music {
         self.swing.advance(now, &spring::THROW, 0.5);
         self.carry.advance(now);
         self.keys.advance(now);
+        self.s_tick(now);
         if self.typing {
             let (keys, redraw) = self.keys.tick();
             self.stale |= redraw || !keys.is_empty();
@@ -797,6 +821,10 @@ impl Music {
             let key = kit::foot() - Size::Key.height();
             return (key, None, (top, kit::foot() - layout::SEAM));
         }
+        if Self::studio() {
+            let (top, bottom) = self.s_window(s);
+            return (bottom, None, (top, bottom));
+        }
         let page = matches!(s.view, View::Playlist(_));
         let key = self.key_box(s).0;
         let mini = Self::has_mini(s).then(|| key - layout::SEAM - row_height());
@@ -832,6 +860,9 @@ impl Music {
     }
 
     fn most_scroll(&self, s: &Scene) -> f32 {
+        if Self::studio() && *s.view != View::Generate {
+            return self.s_most_scroll(s);
+        }
         let (_, _, (top, bottom)) = self.list_frame(s);
         if *s.view == View::Generate {
             let Some(picker) = s.gen_picker else { return 0. };
@@ -854,6 +885,9 @@ impl Music {
     }
 
     fn hit(&self, s: &Scene, x: f32, y: f32) -> Option<Hit> {
+        if Self::studio() && *s.view != View::Generate {
+            return self.s_hit(s, x, y);
+        }
         let across = (layout::MARGIN..layout::MARGIN + FULL).contains(&x);
         if *s.view == View::NowPlaying {
             let p = player();
@@ -1003,7 +1037,10 @@ impl Music {
         None
     }
 
-    fn drag_at(&self, s: &Scene, y: f32) -> Drag {
+    fn drag_at(&self, s: &Scene, x: f32, y: f32) -> Drag {
+        if Self::studio() && *s.view != View::Generate {
+            return self.s_drag_at(s, x, y);
+        }
         if *s.view == View::NowPlaying {
             let p = player();
             return if y >= p.bar && y < kit::foot() {
@@ -1026,6 +1063,9 @@ impl Music {
     }
 
     fn volume_at(x: f32) -> u32 {
+        if Self::studio() {
+            return Self::s_volume_at(x);
+        }
         (((x - layout::MARGIN) / FULL).clamp(0., 1.) * 15.).round() as u32
     }
 
@@ -1055,10 +1095,10 @@ impl Music {
         match kind {
             TOUCH_DOWN => {
                 self.pressed = self.hit(s, x, y);
-                let mut drag = self.drag_at(s, y);
+                let mut drag = self.drag_at(s, x, y);
                 // a page from the right is drawn back by the strip at its left edge
                 if (matches!(s.view, View::Playlist(_)) || (*s.view == View::Generate && s.gen_picker.is_none()))
-                    && x < gesture::EDGE_WIDTH
+                    && x < fp::back::edge()
                     && y >= parts::TOP
                     && matches!(drag, Drag::Scroll | Drag::None)
                 {
@@ -1079,12 +1119,20 @@ impl Music {
                     self.pressed = None;
                     drag = Drag::Scroll;
                 }
+                // (Studio) the places' pages sliding are caught where they are by a touch on them
+                if Self::s_swipes(s) && matches!(drag, Drag::Scroll) && self.s_catch() {
+                    self.pressed = None;
+                    drag = Drag::Swipe;
+                }
                 // a key is felt as it goes down, on the frame it is drawn down
                 if let Some(kind) = self.pressed.and_then(press_feel) {
                     fp::feel::haptic(kind);
                 }
                 // the grille, the player or a page on its way back is caught where it is
                 let mut from = 0.;
+                if drag == Drag::Swipe {
+                    from = self.s_pages_at();
+                }
                 if drag == Drag::Grille && self.leaving.is_none() {
                     self.swing.set(self.swing.value);
                     from = self.swing.value;
@@ -1096,7 +1144,21 @@ impl Music {
                 let mut trail = Tracker::default();
                 trail.start(t_us, x, y);
                 self.down = Some(Down { x, y, drag, moved: caught, trail, from, ox: 0., wound: (s.pos_ms / 1000, false) });
-                if drag == Drag::Volume {
+                if let (true, Drag::Scale(at), Some(down)) = (Self::studio(), drag, self.down.as_mut()) {
+                    // (8 Dec) in Studio a touch puts the tape where the finger is, felt as a
+                    // second of it, and the line answers while it is held
+                    down.wound = (at / 1000, false);
+                    fp::feel::haptic(fp::interactions::haptics::scrub::SECOND);
+                    asked.push(Action::Seek(at));
+                    self.s_asked(at);
+                    self.s_hold_line(true);
+                }
+                if drag == Drag::Volume && Self::studio() {
+                    // (Studio's slider) held where it is: it greys and grows; only the finger's
+                    // travel moves it, a touch that does not move puts it where it was touched
+                    self.notches.start(s.volume.min(15) as f32 / 15.);
+                    self.s_volume_down(s);
+                } else if drag == Drag::Volume {
                     // the bar answers where the finger comes down: a step is felt (slider.js onTap)
                     let level = Self::volume_at(x);
                     self.notches.start(s.volume.min(15) as f32 / 15.);
@@ -1114,6 +1176,19 @@ impl Music {
                 }
                 match down.drag {
                     Drag::Scroll => {
+                        // (Studio) more sideways than down: the places' pages, not the list
+                        if !down.moved && Self::s_swipes(s) && dx.abs() > gesture::SLOP && dx.abs() > dy.abs() {
+                            down.drag = Drag::Swipe;
+                            down.moved = true;
+                            down.ox = dx.signum() * gesture::SLOP;
+                            down.from = self.st.thumb.value;
+                            self.pressed = None;
+                            self.scroll.cancel(now);
+                            let (from, travel) = (down.from, dx - down.ox);
+                            self.set_typing(false);
+                            self.s_carry_pages(from, travel);
+                            return asked;
+                        }
                         if !down.moved && dy.abs() > gesture::SLOP {
                             down.moved = true;
                             self.pressed = None;
@@ -1126,16 +1201,50 @@ impl Music {
                         }
                     }
                     Drag::Scale(from) => {
-                        if !down.moved && dx.abs() >= size::STROKE_MARK {
+                        let studio = Self::studio();
+                        // (Studio's line takes the drag after 2: `drag(scale, { slop: 2 })`)
+                        if !down.moved && dx.abs() >= if studio { 2. } else { size::STROKE_MARK } {
                             down.moved = true;
                         }
                         if down.moved {
                             let length = s.current.map_or(0, |t| t.duration_ms) as f32;
-                            let want = from as f32 - dx / PIXELS_A_SECOND * 1000.;
+                            // the scale winds against the finger; Studio's line is a bar, so the
+                            // finger takes the point along it
+                            let want = if studio { from as f32 + dx / studio::LINE_SPAN * length } else { from as f32 - dx / PIXELS_A_SECOND * 1000. };
                             if let Some(kind) = scrub_feel(&mut down.wound, want, length) {
                                 fp::feel::haptic(kind);
                             }
-                            asked.push(Action::Seek(want.clamp(0., length) as u64));
+                            let want = want.clamp(0., length) as u64;
+                            if studio {
+                                self.s_asked(want);
+                            }
+                            asked.push(Action::Seek(want));
+                        }
+                    }
+                    Drag::Swipe => {
+                        if !down.moved && dx.abs() > gesture::SLOP {
+                            down.moved = true;
+                            down.ox = dx.signum() * gesture::SLOP;
+                        }
+                        if down.moved {
+                            let (from, travel) = (down.from, dx - down.ox);
+                            self.s_carry_pages(from, travel);
+                        }
+                    }
+                    Drag::Volume if Self::studio() => {
+                        // (Studio's slider, drag axis x after the slop) the value moves by the
+                        // finger's travel along it
+                        if !down.moved && dx.abs() > gesture::SLOP {
+                            down.moved = true;
+                            down.ox = dx.signum() * gesture::SLOP;
+                        }
+                        if down.moved {
+                            let travel = dx - down.ox;
+                            let level = self.s_volume_drag(travel);
+                            self.notches.moved(level as f32 / 15.);
+                            if level != s.volume {
+                                asked.push(Action::Volume(level));
+                            }
                         }
                     }
                     Drag::Volume => {
@@ -1200,6 +1309,31 @@ impl Music {
             TOUCH_UP => {
                 let pressed = self.pressed.take();
                 let Some(mut down) = self.down.take() else { return asked };
+                if matches!(down.drag, Drag::Scale(_)) && Self::studio() {
+                    // let go: the line, its knob and the time settle back
+                    self.s_hold_line(false);
+                }
+                if down.drag == Drag::Volume && Self::studio() {
+                    // let go: it settles back; touched without moving, it goes where it was touched
+                    let tapped = (!down.moved).then(|| Self::volume_at(x));
+                    self.s_volume_up(tapped);
+                    if let Some(level) = tapped {
+                        fp::feel::haptic("tick");
+                        self.pressed = None;
+                        if level != s.volume {
+                            asked.push(Action::Volume(level));
+                        }
+                        return asked;
+                    }
+                }
+                if down.drag == Drag::Swipe {
+                    // let go: where the pages would come to rest chooses the place; caught and let
+                    // go still, they go on to the nearer one
+                    down.trail.add(fp::scroll::stamp(self.stamp, now), x, y);
+                    let (vx, _) = down.trail.velocity();
+                    self.s_let_pages_go(down.from, vx, down.moved);
+                    return asked;
+                }
                 if matches!(down.drag, Drag::Scroll | Drag::Edge(true)) && !down.moved {
                     self.scroll.cancel(now);
                 }
@@ -1241,17 +1375,20 @@ impl Music {
                                 fp::feel::haptic("tick");
                                 asked.push(Action::ClosePlayer);
                             } else {
-                                self.carry.to(0., true, vy, now);
+                                // (the hand's speed whichever way it went: spring::Glide::release)
+                                self.carry.release(0., true, vy, now);
                             }
                         }
                         Drag::Edge(_) => {
                             let at = self.carry.value;
-                            if at + project(vx, gesture::DECELERATION_FAST) > W * fp::interactions::push::DISMISS {
-                                self.thrown = (vx.max(0.), at.max(0.));
+                            // (9 Dec) iOS's rule (faceplate interactions.swipeBack, fp::back)
+                            let (leaves, thrown) = fp::back::release(&down.trail, at / W, W);
+                            if leaves {
+                                self.thrown = (thrown.max(0.), at.max(0.));
                                 fp::feel::haptic("tick");
                                 asked.push(Action::Back);
                             } else {
-                                self.carry.to(0., true, vx, now);
+                                self.carry.release(0., true, vx, now);
                             }
                         }
                         _ => {}
@@ -1279,8 +1416,13 @@ impl Music {
                     }
                     _ => self.set_typing(false),
                 }
+                if Self::studio() && *s.view != View::Generate && !matches!(hit, Hit::Row(_) | Hit::Back | Hit::Close | Hit::Mini | Hit::MiniKey | Hit::Play | Hit::Prev | Hit::Next | Hit::PlayerHeart) {
+                    asked.extend(self.s_action(hit, s));
+                    return asked;
+                }
                 asked.push(match hit {
-                    Hit::Search | Hit::Clear => return asked,
+                    Hit::Search | Hit::Clear | Hit::Place(_) => return asked,
+                    Hit::PlayAll => Action::PlayRow(0),
                     Hit::MacStatus => Action::RefreshLibrary,
                     Hit::SaveAll | Hit::FavSaveAll => Action::SyncFavorites,
                     Hit::Item(n) => {
@@ -1381,7 +1523,9 @@ impl Music {
         let (seed, tempo) = pattern_of(t);
         let beat = if on { s.pos_ms as f32 / 1000. * tempo } else { 0. };
         let pitch = side / n as f32;
-        let square = matches!(fp::look().settings.get("dots"), "square");
+        // (square holes when the dots are square, or when the icons are not dots: `dotSquare()`)
+        let settings = &fp::look().settings;
+        let square = matches!(settings.get("dots"), "square" | "pixel") || !settings.is("iconTheme", "dots");
         for row in 0..n {
             for col in 0..n {
                 let Some((play, rest)) = hole(seed, n, col, row, beat, level, &band) else { continue };
@@ -1391,7 +1535,9 @@ impl Music {
                 let r = pitch * (0.07 + 0.4 * *cell);
                 let (cx, cy) = (x + (col as f32 + 0.5) * pitch, y + (row as f32 + 0.5) * pitch);
                 if square {
-                    cv.round_rect(fp::bounds(cx - r, cy - r, 2. * r, 2. * r), r * 0.3 * fp::SCALE, color)
+                    // where it falls, not snapped to the pixels: a hole smaller than a pixel is
+                    // a lighter pixel, as the reference's canvas draws it
+                    square_at(cv, (cx - r) * fp::SCALE, (cy - r) * fp::SCALE, 2. * r * fp::SCALE, r * 0.3 * fp::SCALE, color)
                 } else {
                     cv.circle(cx * fp::SCALE, cy * fp::SCALE, r * fp::SCALE, color)
                 }
@@ -1409,6 +1555,9 @@ impl Music {
 
     /// The screen in view as it stands (its keys as their springs have them).
     fn paint(&mut self, cv: &mut Canvas, s: &Scene) {
+        if Self::studio() && *s.view != View::Generate {
+            return self.s_paint(cv, s);
+        }
         parts::ground(cv);
         match s.view {
             View::Stations | View::Playlist(PlaylistKind::Genre(_)) => self.draw_shelf(cv, s),
@@ -2188,6 +2337,9 @@ impl Music {
 
     /// While a track plays, only what moves is drawn again: the grille, the time, the scale.
     pub fn playback_frame(&mut self, cv: &mut Canvas, s: &Scene, screen: &mut violet::Screen) {
+        if Self::studio() {
+            return self.s_playback_frame(cv, s, screen);
+        }
         let Some(t) = s.current else { return };
         let p = player();
         let face = fp::bounds(0., p.face.0, W, p.face.1 - p.face.0);
@@ -2208,6 +2360,41 @@ impl Music {
     #[cfg(test)]
     fn grille_frame() -> (f32, f32, f32) {
         player().grille
+    }
+}
+
+/// A square with rounded corners at a place of fractions of a pixel (device px), its edges
+/// covered as far as it covers them (`roundRect` on a canvas): what is wholly inside is filled,
+/// an edge pixel takes its share, a corner pixel its distance from the corner's arc.
+fn square_at(cv: &mut Canvas, x0: f32, y0: f32, side: f32, radius: f32, color: u32) {
+    let (x1, y1) = (x0 + side, y0 + side);
+    let radius = radius.min(side / 2.);
+    let (ix0, iy0, ix1, iy1) = (x0.floor() as i32, y0.floor() as i32, x1.ceil() as i32, y1.ceil() as i32);
+    // the pixels wholly inside, less the corners' rows and columns
+    let (fx0, fy0, fx1, fy1) = ((x0 + radius).ceil() as i32, y0.ceil() as i32, (x1 - radius).floor() as i32, y1.floor() as i32);
+    if fx1 > fx0 && fy1 > fy0 {
+        cv.fill(violet::Rect::new(fx0, fy0, fx1, fy1), color | 0xff00_0000);
+    }
+    let (gx0, gy0, gx1, gy1) = (x0.ceil() as i32, (y0 + radius).ceil() as i32, x1.floor() as i32, (y1 - radius).floor() as i32);
+    if gx1 > gx0 && gy1 > gy0 {
+        cv.fill(violet::Rect::new(gx0, gy0, gx1, gy1), color | 0xff00_0000);
+    }
+    for py in iy0..iy1 {
+        let oy = ((py + 1) as f32).min(y1) - (py as f32).max(y0);
+        let cy = py as f32 + 0.5;
+        // (only the pixels the two fills left: the edges and the corners)
+        let (a, b) = if py >= gy0 && py < gy1 && gx1 > gx0 { (gx0, gx1) } else if py >= fy0 && py < fy1 && fx1 > fx0 { (fx0, fx1) } else { (ix1, ix1) };
+        for px in (ix0..a.min(ix1)).chain(b.max(ix0)..ix1) {
+            let ox = ((px + 1) as f32).min(x1) - (px as f32).max(x0);
+            let mut cov = ox.clamp(0., 1.) * oy.clamp(0., 1.);
+            let cx = px as f32 + 0.5;
+            let (kx, ky) = (if cx < x0 + radius { x0 + radius } else if cx > x1 - radius { x1 - radius } else { cx }, if cy < y0 + radius { y0 + radius } else if cy > y1 - radius { y1 - radius } else { cy });
+            if (kx != cx) && (ky != cy) {
+                let d = ((cx - kx).powi(2) + (cy - ky).powi(2)).sqrt() - radius;
+                cov = cov.min((0.5 - d).clamp(0., 1.));
+            }
+            cv.blend(px, py, color, cov);
+        }
     }
 }
 
@@ -2322,9 +2509,11 @@ mod tests {
         // (it starts from under the edge: nothing has moved yet)
         assert_eq!((face.deck_row(), face.key_frame()), (707., (707., 81.)));
         face.keys.stand();
-        // (handoff/screens/notes-typing.json, 2 December: the key at 512, 48 high, 8 above the keyboard)
-        assert_eq!((keyboard::HEIGHT, face.deck_row(), face.key_frame()), (232., 512., (512., 48.)));
-        assert_eq!(face.list_frame(&scene(&first, &tracks, &[], None)).2 .1, 508.);
+        // (handoff/screens/notes-typing.json, 2 December: the key 48 high, 8 above the keyboard, at
+        // 512 then; 9 Dec the iPhone's keyboard (studio-port 5c9579f1) is lower, and the key with it)
+        let over = H - keyboard::HEIGHT - 8. - 48.;
+        assert_eq!((face.deck_row(), face.key_frame()), (over, (over, 48.)));
+        assert_eq!(face.list_frame(&scene(&first, &tracks, &[], None)).2 .1, over - 4.);
         let p = player();
         assert_eq!((p.plate, p.scale, p.keys, p.bar), (535., 603., 655., 740.));
         // the grille: 80 % of the smaller of the face's width less 24 and its height, in the middle

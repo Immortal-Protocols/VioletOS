@@ -57,6 +57,29 @@ impl Book {
     pub fn reserved(&self, name: &str) -> bool {
         policy::shared_by_image(self.table, name)
     }
+    /// The names of the image's apps that have a manifest.
+    fn image_names(&self) -> impl Iterator<Item = &'static str> {
+        self.table.lines().filter_map(|l| l.trim_end().strip_prefix('@'))
+    }
+}
+
+/// Does a manifest's text declare `cap`? Its "caps:" lines, read as the Sentinel reads them
+/// (system/sentinel/decide.rs `Profile::parse`). Only to tell the person which powers an app
+/// was asked about (Settings › Privacy): what an app may do is still the Sentinel's answer.
+fn declares(text: &str, cap: Cap) -> bool {
+    text.lines()
+        .filter_map(|l| l.split('#').next().and_then(|l| l.split_once(':')))
+        .filter(|(key, _)| key.trim() == "caps")
+        .any(|(_, rest)| rest.split(|c: char| c.is_whitespace() || c == ',').any(|w| w == cap.name()))
+}
+
+/// An answer as `consents` writes it.
+fn answer_word(d: Decision) -> &'static str {
+    match d {
+        Decision::Allow => "allow",
+        Decision::Deny => "deny",
+        Decision::Ask => "ask",
+    }
 }
 
 impl Runtime {
@@ -171,6 +194,88 @@ impl Runtime {
             Decision::Ask => consent(pid, &owner, cap),
             d => d,
         }
+    }
+
+    /// The manifest app `name` runs under when it is started as /apps/NAME: the installed
+    /// one's, else the image's.
+    fn named_profile(&self, name: &str) -> Option<Profile> {
+        if let Some(e) = self.store.entries.iter().find(|e| e.name == name && !e.package) {
+            return Some(Profile::parse(&e.manifest, Origin::Installed));
+        }
+        policy::image_manifest(self.book.table, name).map(|m| Profile::parse(m, Origin::Image))
+    }
+
+    /// The powers of app `name` that only the person grants (the system's prompt asks for
+    /// each: trusted.rs `cap_words`), each with the answer that stands: an installed app's
+    /// every consent power its manifest declares, a built-in app's position.
+    fn answers(&self, name: &str) -> Vec<(Cap, Decision)> {
+        let Some(p) = self.named_profile(name) else { return Vec::new() };
+        policy::CAPS
+            .iter()
+            .map(|(c, _)| *c)
+            .filter(|c| c.bit() & policy::CONSENT != 0 && declares(p.text(), *c))
+            .filter(|c| match p.origin {
+                Origin::Installed => true,
+                Origin::Image => *c == Cap::Location,
+                Origin::Other => false,
+            })
+            .map(|c| (c, policy::ask(&p, &self.book.grants, name, c)))
+            .collect()
+    }
+
+    /// "consents": a line for every app that was asked for a power, "NAME CAP=allow|deny|ask
+    /// …" ("none" when no app was); "consents NAME": that app's "CAP=… …" alone.
+    pub fn consents(&self, only: Option<&str>) -> String {
+        let words = |a: &[(Cap, Decision)]| a.iter().map(|(c, d)| alloc::format!("{}={}", c.name(), answer_word(*d))).collect::<Vec<_>>().join(" ");
+        if let Some(name) = only {
+            return match self.named_profile(name) {
+                Some(_) => alloc::format!("{}\n", words(&self.answers(name))),
+                None => String::from("error no such app\n"),
+            };
+        }
+        let mut names: Vec<&str> = self.store.entries.iter().filter(|e| !e.package).map(|e| e.name.as_str()).collect();
+        for n in self.book.image_names() {
+            if !names.contains(&n) {
+                names.push(n);
+            }
+        }
+        let mut out = String::new();
+        for name in names {
+            let a = self.answers(name);
+            if !a.is_empty() {
+                out.push_str(&alloc::format!("{} {}\n", name, words(&a)));
+            }
+        }
+        if out.is_empty() { String::from("none\n") } else { out }
+    }
+
+    /// "consent-set NAME CAP deny": an answer taken back (Settings › Privacy); "… ask": the app
+    /// asks again the next time it needs it. Only the person allows, in the system's prompt:
+    /// "allow" is refused here.
+    pub fn consent_set(&mut self, name: &str, cap: Cap, to: &str) -> String {
+        let answers = self.answers(name);
+        if !answers.iter().any(|(c, _)| *c == cap) {
+            return String::from("error it was not asked for that\n");
+        }
+        match to {
+            "deny" => self.record_consent(name, cap, false),
+            "ask" => {
+                // the Sentinel forgets an app's answers together: the others are kept again
+                super::trusted_ui::forget_consent(name);
+                self.book.grants.forget(name);
+                for (c, d) in answers {
+                    if c != cap && d != Decision::Ask {
+                        self.book.grants.record(name, c, d == Decision::Allow);
+                    }
+                }
+                if cap == Cap::Location {
+                    self.cancel_location();
+                }
+                self.save_grants();
+            }
+            _ => return String::from("error only the system's prompt allows\n"),
+        }
+        String::from("ok\n")
     }
 
     /// A program was installed as app `name` (a new one, or over the old):

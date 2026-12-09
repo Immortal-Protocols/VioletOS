@@ -955,6 +955,11 @@ fn http_get_follow(url: &str, initial_headers: &[(&str, &str)]) -> Result<violet
 }
 
 pub fn fetch_catalog() -> Result<Vec<RemoteRepo>, String> {
+    // (the Mac's scenes, tools/faceplate_scenes_store_mix_owner.py: the catalogue the image
+    // carries, not what GitHub lists that day, so a picture can be compared with the design's)
+    if cfg!(target_os = "macos") && std::env::var_os("STORE_OFFLINE").is_some() {
+        return Err("offline".into());
+    }
     let resp = http_get_follow(
         SEARCH_URL,
         &[

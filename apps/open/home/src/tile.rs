@@ -44,6 +44,11 @@ pub fn picture_side(width: usize, height: usize) -> f32 {
     }
 }
 
+/// How far in a tile's name and picture stand: Studio sets them 24 in (`--fp-pad-lg: 24px`).
+pub fn pad() -> f32 {
+    if fp::look().settings.studio() { 24.0 } else { layout::PAD_LG }
+}
+
 /// The fill and the print of a tile.
 pub fn tones(lead: bool, pressed: bool) -> (Color, Color) {
     let boxes = &fp::look().boxes;
@@ -140,17 +145,23 @@ fn draw_tile(canvas: &mut Canvas, fonts: &Typography, r: Rect, (width, height): 
         fp::t().heading
     };
     let side = picture_side(width, height);
+    // (8 Dec) Studio sets a tile's name and picture 24 in (`--fp-pad-lg: 24px`), and its picture half
+    // way from the name's grey to the ink (faceplate os/looks.css, the owner: "slightly darker")
+    let studio = fp::look().settings.studio();
+    let pad = pad();
+    let pic_ink = if studio && !face.lead { violet::canvas::mix(ink, boxes.ink_1, 0.5) } else { ink };
     // optical alignment: on a tile the picture meets the left and the bottom edge of
     // the padding box by what is lit in it; in a row the right edge and the middle
+    let middle = ((h - side) / 2.0).round();
     let (pic_x, pic_y, hold) = if bar {
-        (x + w - layout::PAD_LG - side, y + ((h - side) / 2.0).round(), (fp::Hold::End, fp::Hold::Centre))
+        (x + w - pad - side, y + middle, (fp::Hold::End, fp::Hold::Centre))
     } else {
-        (x + layout::PAD_LG, y + h - layout::PAD_LG - side, (fp::Hold::Start, fp::Hold::End))
+        (x + pad, y + h - pad - side, (fp::Hold::Start, fp::Hold::End))
     };
-    let label_top = if bar { y + (h - style.line) / 2.0 } else { y + layout::PAD_LG };
-    let edge = if bar { pic_x - layout::SEAM } else { x + w - layout::PAD_LG };
+    let label_top = if bar { y + (h - style.line) / 2.0 } else { y + pad };
+    let edge = if bar { pic_x - layout::SEAM } else { x + w - pad };
     let badge_style = fp::t().caption;
-    let label_x = x + layout::PAD_LG;
+    let label_x = x + pad;
     let label_edge = if face.new_install {
         edge - fonts.width(badge_style, "New") - space::S8
     } else {
@@ -163,7 +174,14 @@ fn draw_tile(canvas: &mut Canvas, fonts: &Typography, r: Rect, (width, height): 
     } else {
         face.label
     };
-    canvas.set_clip(visible.intersect(Rect::new(r.x0, r.y0, fp::px(label_edge), r.y1)));
+    let clip_edge = if face.new_install {
+        fp::px(label_edge)
+    } else if bar {
+        fp::px(pic_x - layout::SEAM)
+    } else {
+        r.x1 - fp::px(pad)
+    };
+    canvas.set_clip(visible.intersect(Rect::new(r.x0, r.y0, clip_edge, r.y1)));
     if rigid {
         rigid_label(canvas, fonts, style.into(), label, label_x, label_top, r.y0, ink);
     } else {
@@ -178,7 +196,7 @@ fn draw_tile(canvas: &mut Canvas, fonts: &Typography, r: Rect, (width, height): 
         } else {
             fonts.label(canvas, badge_style, "New", badge_x, badge_top, boxes.accent);
         }
-    } else if face.running && !bar {
+    } else if face.running && !bar && !fp::look().settings.studio() { // (9 Dec, the owner: "remove the dot that's on Home next to the apps": no lamp on a tile in Studio)
         let lamp = size::LAMP_MD / 2.0;
         canvas.circle(
             (x + w - layout::PAD_LG - lamp) * fp::SCALE,
@@ -189,7 +207,7 @@ fn draw_tile(canvas: &mut Canvas, fonts: &Typography, r: Rect, (width, height): 
     }
     if !face.bare {
         canvas.set_clip(visible.intersect(r));
-        draw_picture(canvas, face.label, face.picture, face.frame, pic_x, pic_y, side, hold, ink, face.live);
+        draw_picture(canvas, face.label, face.picture, face.frame, pic_x, pic_y, side, hold, pic_ink, face.live);
         canvas.set_clip(visible);
     }
 }
@@ -267,6 +285,11 @@ fn has_faceplate_art(name: &str, frame: usize, side: f32) -> bool {
         return true;
     }
     let pic = fp::picture_name(name);
+    // (9 Dec) in a marker set the design's own drawings come first (fp::picture draws them):
+    // My Violet has only that one, and stood on the phone as upstream's dotted initial
+    if fp::marks::on(look.settings.get("iconTheme")) && fp::marks::film(&pic).is_some() {
+        return true;
+    }
     let fine = look.settings.is("iconTheme", "pixel")
         && pic != "build"
         && look.settings.is("pixelGrid", "fine");

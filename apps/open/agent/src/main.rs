@@ -162,6 +162,8 @@ struct Install {
 
 struct Agent {
     composer: faceplate::Composer,
+    /// (9 Dec) The first run's card over Home (Home asked for it: `ui.agent sheet`), while it is up.
+    sheet: Option<faceplate::Sheet>,
     emulator: bool,
     local_pending: bool,
     /// The Mac offers Violet Shield (its hello).
@@ -217,6 +219,10 @@ struct Agent {
     out_level: f32,
     lines: Vec<(bool, String)>,
     mission_builds: std::collections::HashMap<u64, faceplate::MissionStage>,
+    /// (9 Dec) The build Home shows as its first tile, as the shared setting `agent.build` says it
+    /// (violet::faceplate::building): the last stage the Mac reported, "-" once installed. None
+    /// until a build is heard of (a restarted agent leaves what Home was told alone).
+    home_build: Option<String>,
     /// The agent's words so far this turn, shown as they arrive.
     partial: Option<String>,
     install: Option<Install>,
@@ -265,6 +271,7 @@ pub(crate) fn test_agent() -> Agent {
     let seed = [7; 32];
     Agent {
         composer: faceplate::Composer::new(),
+        sheet: None,
         emulator: false,
         local_pending: false,
         shield_requested: false,
@@ -303,6 +310,7 @@ pub(crate) fn test_agent() -> Agent {
         out_level: 0.0,
         lines: Vec::new(),
         mission_builds: Default::default(),
+        home_build: None,
         partial: None,
         install: None,
         python_requested: None,
@@ -1279,6 +1287,7 @@ impl Agent {
     }
 
     fn tap(&mut self, x: i32, y: i32, f:&violet::faceplate::Typography) {
+        if self.sheet.is_some() { self.sheet_tap(f, x, y); return; }
         if self.paired() { self.compose_tap(x,y,f); return; }
         let (lx, ly) = (x as f32 / violet::faceplate::SCALE, y as f32 / violet::faceplate::SCALE);
         match faceplate::pair_hit(self, f, lx, ly) {
@@ -1592,6 +1601,7 @@ fn main() {
     let status = violet::fields(&status);
     let mut a = Agent {
         composer: faceplate::Composer::new(),
+        sheet: None,
         emulator: status.get("emulator").is_some_and(|v| v == "1"),
         local_pending: false,
         shield_requested: false,
@@ -1630,6 +1640,7 @@ fn main() {
         out_level: 0.0,
         lines: Vec::new(),
         mission_builds: Default::default(),
+        home_build: None,
         partial: None,
         install: None,
         python_requested: None,
@@ -1688,6 +1699,7 @@ fn main() {
     let mut last_cmd = String::new();
     let mut last_ui_pub = String::new();
     let mut last_isle = String::new();
+    let mut last_home_build: Option<String> = None;
     let mut last_line_pub = String::new();
     // How long the loop may wait for news: 20 ms, or less when a frame is due sooner on the
     // panel's grid (violet::frame::due); and a finger's news, drawn on the next frame of the
@@ -1710,6 +1722,7 @@ fn main() {
                     // session. Focusing the Agent (or waking the display) changes the view,
                     // not the user's voice intent.
                     agent_focus_gained(&mut a);
+                    a.ask_sheet();
                     host_phase(&mut a);
                     a.receive_handoff();
                     a.update_mic();
@@ -1897,6 +1910,13 @@ fn main() {
                 last_isle = isle.clone();
                 let _ = violet::sys(&format!("set agent.isle {isle}"));
             }
+            // (9 Dec) the build on Home: the stage the Mac reported last (faceplate::building)
+            if a.home_build.is_some() && a.home_build != last_home_build {
+                last_home_build = a.home_build.clone();
+                if let Some(value) = &a.home_build {
+                    let _ = violet::sys(&format!("set {} {value}", violet::faceplate::building::KEY));
+                }
+            }
             if ui_pub != last_ui_pub {
                 last_ui_pub = ui_pub.clone();
                 let _ = violet::sys(&format!("set agent.ui {ui_pub}"));
@@ -1960,6 +1980,7 @@ fn main() {
         // while the relay was being reached, "agent: movement 537 frames in 16289 ms, gap avg
         // 30.4"; now only the parts that move are drawn and presented, the rest once: there,
         // and for the ring where the answer will stand while the agent thinks)
+        a.step_sheet();
         let opening = a.composer.moving() || a.notice.as_ref().is_some_and(|n| n.moving());
         let motion = faceplate::motion(&a);
         let moving = a.focused && (opening || motion != faceplate::Motion::Still);
@@ -2378,6 +2399,7 @@ mod tests {
 
     #[test]
     fn the_liquid_pours_in_the_tone_of_the_agents_own_page() {
+        let _look = super::faceplate::classic();
         // Display's liquid gives way to this tone as the agent's screen pours out; it is the
         // page's own ground, paired or not (round 4: it was the island's light stone over the
         // dark page, a light flash over the whole screen)

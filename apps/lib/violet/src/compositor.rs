@@ -55,8 +55,14 @@ struct View {
     /// The scroll a band was last asked for (so it is asked once).
     band_asked: Option<i32>,
     indicator: Option<Color>,
+    /// Drawn over the view's window each time it is shown, within it (a soft edge over a bar
+    /// at its foot: Ladybird's in Studio).
+    edge: Option<Edge>,
     settled: bool,
 }
+
+/// What `set_edge` draws over a view: the screen canvas, clipped to the view, and the view's rect.
+pub type Edge = fn(&mut Canvas, Rect);
 
 impl View {
     fn moving(&self) -> bool {
@@ -163,6 +169,7 @@ impl Compositor {
             shown: None,
             band_asked: None,
             indicator: None,
+            edge: None,
             settled: true,
         });
         s.views.len() - 1
@@ -200,6 +207,14 @@ impl Compositor {
     pub fn set_indicator(&self, view: usize, color: Option<Color>) {
         self.update(view, |v| {
             v.indicator = color;
+            v.shown = None;
+        });
+    }
+
+    /// Draw `edge` over the view's window each frame it is shown (or nothing).
+    pub fn set_edge(&self, view: usize, edge: Option<Edge>) {
+        self.update(view, |v| {
+            v.edge = edge;
             v.shown = None;
         });
     }
@@ -392,6 +407,12 @@ fn blit(c: &mut Canvas, v: &View) {
         let src = src_y as usize * layer.w;
         c.px[dst..dst + w].copy_from_slice(&layer.px[src..src + w]);
     }
+    if let Some(edge) = v.edge {
+        let was = c.clip();
+        c.set_clip(r);
+        edge(c, r);
+        c.set_clip(was);
+    }
     if let (Some(color), true) = (v.indicator, v.max_scroll > 0) {
         let track = r.height() - 20;
         let content = v.max_scroll + r.height();
@@ -413,7 +434,7 @@ mod tests {
         }
         View {
             viewport, layer: Some(layer), origin, max_scroll, scroll: 0.0, velocity: 0.0, press: None, last_move: None,
-            shown: None, band_asked: None, indicator: None, settled: true,
+            shown: None, band_asked: None, indicator: None, edge: None, settled: true,
         }
     }
     fn shared(v: View) -> Shared {
@@ -442,6 +463,23 @@ mod tests {
         // The view's top row shows content row 300.
         assert_eq!(c.get(5, 100), 0xff00_0000 | 300);
         assert_eq!(c.get(5, 1599), 0xff00_0000 | (300 + 1499));
+    }
+
+    /// A view's edge is drawn over its window each time it is shown, and never outside it.
+    #[test]
+    fn an_edge_is_drawn_over_the_view_and_only_there() {
+        fn mark(c: &mut Canvas, r: Rect) {
+            c.fill(Rect::new(0, r.y1 - 10, W as i32, r.y1 + 10), 0xff12_3456);
+        }
+        let mut v = view(Rect::new(0, 100, 720, 1500), 6000, 0, 5000);
+        v.edge = Some(mark);
+        let mut s = shared(v);
+        let mut c = Canvas::new(W, H);
+        c.fill(c.bounds(), 0xffff_ffff);
+        step(&mut s, &mut c, 0.016);
+        assert_eq!(c.get(5, 1495), 0xff12_3456, "over the view's last rows");
+        assert_eq!(c.get(5, 1505), 0xffff_ffff, "not under the view");
+        assert_eq!(c.get(5, 1400), 0xff00_0000 | 1300, "the rest of the window as the layer has it");
     }
 
     #[test]

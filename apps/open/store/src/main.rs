@@ -17,6 +17,11 @@
 mod catalogue;
 mod github;
 mod motion;
+mod studio;
+/// (8 Dec) Your own applications, as My Violet keeps them (its list and the shared settings).
+#[path = "../../myviolet/src/mine.rs"]
+#[allow(dead_code)]
+mod mine;
 
 use catalogue::{Entry, KINDS};
 use motion::KeyState;
@@ -43,7 +48,37 @@ const SHEET_KEY: &str = "__sheet__";
 /// and the cached/live `topic:violetos` GitHub apps.
 fn catalog(remote: &[github::RemoteRepo]) -> Vec<Entry> {
     let read = |path: &str| fs::read_to_string(path).unwrap_or_default();
-    catalogue::build_with_remote(&read("/apps/.home"), &read("/apps/.manifests"), remote)
+    let mut all = catalogue::build_with_remote(&read("/apps/.home"), &read("/apps/.manifests"), remote);
+    all.extend(yours(&mine::State::read()));
+    all
+}
+
+/// (8 Dec) Your applications as entries of the kind Mine (store.js, os/mine.js): by the name
+/// they go by now; "here" when they are on Home (their key says Open, else Add).
+fn yours(state: &mine::State) -> Vec<Entry> {
+    mine::MINE
+        .iter()
+        .enumerate()
+        .map(|(i, a)| Entry {
+            id: a.id.into(),
+            key: a.id.into(),
+            title: state.name(i).into(),
+            picture: a.icon.into(),
+            installed: state.on_home(i),
+            kind: Some(catalogue::Kind::Mine),
+            maker: Some("you".into()),
+            line: Some(a.line.into()),
+            uses: Vec::new(),
+            from: None,
+            fetched: 0,
+            made: Some((a.made, state.open(i))),
+        })
+        .collect()
+}
+
+/// One of yours opens as its page in My Violet (the Store hands the id over in /tmp).
+fn mine_page(id: &str) -> bool {
+    fs::write(mine::ASKED, id).is_ok() && fp::request_open("myviolet").is_ok()
 }
 
 /// An application's picture in a box `side` square at (x, y): the system's, or for an
@@ -52,6 +87,11 @@ fn catalog(remote: &[github::RemoteRepo]) -> Vec<Entry> {
 /// under, read at every 16/9th place; cut in pixels in the pixel theme).
 fn picture(cv: &mut Canvas, name: &str, frame: usize, x: f32, y: f32, side: f32, color: Color) {
     let look = fp::look();
+    // (8 Dec) in a marker set every application of the catalogue has its own rough drawing
+    if fp::marks::on(look.settings.get("iconTheme")) && fp::marks::film(name).is_some() {
+        fp::picture(cv, name, frame, x, y, side, (Hold::Grid, Hold::Grid), color, None);
+        return;
+    }
     let resolved = if look.own_icon(name).is_some()
         || catalogue::rule_picture(name).is_some()
         || art::film(name).is_some()
@@ -84,6 +124,24 @@ fn picture(cv: &mut Canvas, name: &str, frame: usize, x: f32, y: f32, side: f32,
         fp::matrix(cv, &fp::fine_grid(&grid, cols), 2 * cols - 1, x, y, side, color, how);
     } else {
         fp::matrix(cv, &grid, cols, x, y, side, color, how);
+    }
+}
+
+/// What a touch on `target` scrolls: the list (and in Studio the head, which scrolls with it).
+fn scrolls(target: Target) -> bool {
+    matches!(target, Target::List | Target::Row(_) | Target::RowKey(_) | Target::Build)
+        || (studio_on() && matches!(target, Target::Search | Target::Kind(_) | Target::Yours | Target::SeeAll | Target::Switch(_) | Target::Back))
+}
+
+/// (8 Dec) What a row's capsule says in Studio, and whether it is the black one: Get, nothing
+/// while it is fetched (the spinner turns in it), Open on grey for a moment after it has come,
+/// then Open in black.
+fn studio_word(state: KeyState) -> (&'static str, bool) {
+    match state {
+        KeyState::Get => ("Get", false),
+        KeyState::Busy => ("", false),
+        KeyState::Done => ("Open", false),
+        KeyState::Open => ("Open", true),
     }
 }
 
@@ -144,7 +202,12 @@ const GRAB: (f32, f32) = (space::S32, space::S4);
 const SHEET_BEYOND: f32 = space::S8;
 
 fn row_h() -> f32 {
-    fp::look().control_lg
+    if studio_on() { studio::ROW_H } else { fp::look().control_lg }
+}
+
+/// (8 Dec) Studio is the design in use: the Store is drawn as owner-store measures it.
+fn studio_on() -> bool {
+    fp::studio::on()
 }
 
 fn screen() -> &'static tokens::Profile {
@@ -205,11 +268,12 @@ impl Page {
         Self { id: id.into(), at, leaving: false, scroll: 0.0, list: fp::scroll::Scroller::new(1.0, 0.0), content: 0.0 }
     }
 
-    /// Back to its place (opening) or away to the right (closing), on the one glide (round 27:
-    /// tau 0.085 s opening, 0.07 closing); thrown, it leaves at the finger's speed and never
-    /// passes its place.
+    /// Back to its place (opening) or away to the right (closing), on the one glide (0.35 s
+    /// opening, 0.32 closing); let go by a finger it sets off at the finger's speed whichever
+    /// way that goes (spring::Glide::release: moving away it carries on, turns and comes back)
+    /// and never passes its place.
     fn send(&mut self, to: f32, velocity: f32) {
-        self.at.to(to, to <= 0.0, velocity, Instant::now());
+        self.at.release(to, to <= 0.0, velocity, Instant::now());
     }
 }
 
@@ -316,7 +380,7 @@ enum Field {
 /// Get (strong) and its agent's key (square). A row's own key is not a strong key: its fetch
 /// is felt instead.
 fn key_feel(target: Target) -> Option<&'static str> {
-    matches!(target, Target::Add | Target::SheetKey | Target::Ask | Target::Dismiss | Target::PageBack | Target::PageGet | Target::PageAsk).then_some("press")
+    matches!(target, Target::Add | Target::SheetKey | Target::SheetCancel | Target::Ask | Target::Dismiss | Target::PageBack | Target::PageGet | Target::PageAsk).then_some("press")
 }
 
 /// What a finger came down on.
@@ -336,6 +400,9 @@ enum Target {
     Add,
     SheetField,
     SheetKey,
+    /// (9 Dec, Studio's card) Cancel under Add app, and the clear disc in the field.
+    SheetCancel,
+    SheetClear,
     /// The sheet, between its parts: it can be dragged down.
     Sheet,
     Scrim,
@@ -343,6 +410,12 @@ enum Target {
     Dismiss,
     /// One of the kinds under the search field.
     Kind(usize),
+    /// (9 Dec, Studio's first page, mix) the tile Yours, Most fetched's "See all", one of the
+    /// switch of four, and the line that leads back from a list opened from the page.
+    Yours,
+    SeeAll,
+    Switch(usize),
+    Back,
     /// On a page: its back key, Get, the agent's key, the strip at its left edge that draws
     /// it back, and the rest of it.
     PageBack,
@@ -377,6 +450,11 @@ impl Down {
 
 struct Store {
     suggestion: Option<Entry>,
+    /// Since when the page of the application not built yet is shown (its picture draws itself
+    /// once from then; the agent's ring turns on this clock).
+    suggested: Option<Instant>,
+    /// (Studio) Since when the card of Add an app is up: the time of the ring in its key.
+    card_at: Option<Instant>,
     entries: Vec<Entry>,
     query: String,
     address: String,
@@ -392,6 +470,9 @@ struct Store {
     message: String,
     down: Option<Down>,
     pressed: Option<Target>,
+    /// What the finger in the list came down on, held back until it stays still or lifts
+    /// (9 Dec, the iOS audit: rows flashed grey at the start of every scroll; fp::scroll::Held).
+    held: fp::scroll::Held<Target>,
     /// How far each key that was touched has gone down: on the spring `press`, down under the
     /// finger and back after it (fp-button, gesture.js `pressable`), not in one frame.
     presses: parts::Presses,
@@ -434,6 +515,10 @@ struct Store {
     /// The kind chosen under the search field (`KINDS`), and where its thumb stands.
     kind: usize,
     thumb: Motion,
+    /// (9 Dec) Studio's first page (mix): the list opened from it (Most fetched's See all: Top;
+    /// the tile Yours: Mine), None on the page itself; and which of its switch of four is chosen.
+    drill: Option<usize>,
+    kind2: usize,
     /// The page of one application, if one is open or on its way.
     page: Option<Page>,
     /// Where the page is drawn while it moves over the list.
@@ -450,6 +535,8 @@ impl Store {
         let entries = catalog(&remote);
         Self {
             suggestion: None,
+            suggested: None,
+            card_at: None,
             entries,
             query: String::new(),
             address: String::new(),
@@ -462,6 +549,7 @@ impl Store {
             message: String::new(),
             down: None,
             pressed: None,
+            held: fp::scroll::Held::default(),
             presses: parts::Presses::default(),
             kb_on: false,
             sheet_open: false,
@@ -486,6 +574,8 @@ impl Store {
             built_for: String::new(),
             kind: catalogue::TOP,
             thumb: Motion::at(catalogue::TOP as f32),
+            drill: None,
+            kind2: 0,
             page: None,
             shot: None,
             notice: None,
@@ -580,15 +670,18 @@ impl Store {
         let path = "/tmp/.faceplate-suggestion";
         if let Ok(id) = fs::read_to_string(path) {
             let _ = fs::remove_file(path);
+            // (8 Dec: Home's tiles Browser, Camera and Messages open their page here even where a
+            // first version of one is installed, as the owner asked "just to test it")
             self.suggestion = self
                 .entries
                 .iter()
-                .find(|entry| !entry.installed && (entry.key == id || entry.id == id))
+                .find(|entry| entry.key == id || (!entry.installed && entry.id == id))
                 .cloned();
         }
         if self.suggestion.is_some() {
             self.typing = None;
             self.page = None;
+            self.suggested = Some(Instant::now());
         }
         self.mark_build();
     }
@@ -627,23 +720,90 @@ impl Store {
     /// remembered, so its arrival is shown when the Store is seen again.
     fn leave(&mut self) {
         self.suggestion = None;
+        self.suggested = None;
         self.fetching.retain(|k, _| self.downloading.contains_key(k));
         self.down = None;
         self.pressed = None;
+        self.held.cancel();
         // (a key held as the Store went behind, Ask the agent among them, is at rest when the
         // Store is seen again)
         self.presses.clear();
         self.on_keys = false;
     }
 
-    /// What the list shows: the search's finds, or the chosen kind.
+    /// What the list shows: the search's finds, or the chosen kind; on Studio's first page the
+    /// three most fetched and then every application of the kind its switch has chosen.
     fn results(&self) -> Vec<&Entry> {
-        catalogue::shown(&self.entries, &self.query, self.kind).0
+        if self.mix_page() {
+            return self.mix_rows().0;
+        }
+        let (list, ranked) = catalogue::shown(&self.entries, &self.query, self.kind);
+        // (Studio's Top ranks by how often each was fetched, as the design's does)
+        if ranked && studio_on() { catalogue::by_fetched(list) } else { list }
     }
 
     /// The bars carry their place (Top, not searching).
     fn ranked(&self) -> bool {
-        catalogue::shown(&self.entries, &self.query, self.kind).1
+        !self.mix_page() && catalogue::shown(&self.entries, &self.query, self.kind).1
+    }
+
+    // ---------------------------------------------------------------- Studio's first page (mix)
+
+    /// (9 Dec, store.js `alt('mix')`) In Studio the first page is mix: its head has the figure
+    /// while no list is opened from it (searching too).
+    fn mix(&self) -> bool {
+        studio_on() && self.drill.is_none()
+    }
+
+    /// The first page's own parts are shown: it is the first page and nothing is searched for.
+    fn mix_page(&self) -> bool {
+        self.mix() && self.query.trim().is_empty()
+    }
+
+    /// The rows of the first page: the switch's kind's most fetched (three) and then every
+    /// application of that kind, the most fetched first (faceplate 8332971: the switch at the top
+    /// chooses both); and how many of them are the most fetched.
+    fn mix_rows(&self) -> (Vec<&Entry>, usize) {
+        let shown = self.mix_kind();
+        let n = shown.len().min(studio::MOST);
+        (shown.iter().take(n).copied().chain(shown.iter().copied()).collect(), n)
+    }
+
+    /// Every application of the switch's kind, the most fetched first (All: the Store's own).
+    fn mix_kind(&self) -> Vec<&Entry> {
+        let kind = match self.kind2 {
+            1 => Some(catalogue::Kind::Games),
+            2 => Some(catalogue::Kind::Tools),
+            3 => Some(catalogue::Kind::Media),
+            _ => None,
+        };
+        catalogue::by_fetched(self.entries.iter().filter(|e| !e.mine() && kind.is_none_or(|k| e.kind == Some(k))).collect())
+    }
+
+    fn mix_layout(&self) -> studio::Mix {
+        studio::mix(self.mix_rows().1)
+    }
+
+    /// Where the search field stands in Studio: under the figure on the first page.
+    fn field_top(&self) -> f32 {
+        studio::FIELD_TOP // (9 Dec: mix has no figure any more)
+    }
+
+    /// Where the rows of a list begin in Studio (a search, or a list opened from the first page,
+    /// under its line back).
+    fn list_top(&self) -> f32 {
+        let top = self.field_top() + fp::studio::FIELD_H + studio::BELOW_FIELD;
+        if self.drill.is_some() && self.query.trim().is_empty() { top + studio::BACK_H } else { top }
+    }
+
+    /// Open a list from the first page (Top or Mine), or go back to it (None).
+    fn drill_to(&mut self, to: Option<usize>) {
+        fp::feel::haptic("tick");
+        self.drill = to;
+        self.kind = to.unwrap_or(catalogue::TOP);
+        self.scroll = 0.0;
+        self.list.set(0.0);
+        self.mark_build();
     }
 
     /// The entry whose page is open.
@@ -697,14 +857,28 @@ impl Store {
     /// frame, and it ends 8 above the keyboard. No movement of its own.
     fn add_key(&self) -> (f32, f32) {
         let up = self.up();
+        if studio_on() {
+            // Studio's dark key: 63 high, 12 over the edge; over the keyboard 8, a control high
+            return studio::add_key(up);
+        }
         let h = keyboard::key_height(Self::key_h(), up);
         (H - keyboard::HEIGHT * up - keyboard::foot(up) - h, h)
     }
 
     /// Where the window of the list begins and ends.
     fn window(&self) -> (f32, f32) {
+        if studio_on() {
+            // in Studio the head scrolls with the list: the whole page, down to 5 over the key
+            return (0.0, self.add_key().0 - studio::FADE_GAP);
+        }
         (head().2, self.add_key().0 - layout::SEAM)
     }
+
+    /// How far the page has been scrolled, on whole device pixels, as it is drawn.
+    fn lift(&self) -> f32 {
+        fp::snap(self.scroll)
+    }
+
 
     /// The deck of a page: its top, Get's width, and where the agent's square key begins
     /// (`.st-get`: Get across what is left of the square, a seam apart).
@@ -737,8 +911,9 @@ impl Store {
                 return Target::PageAsk;
             }
         }
-        // the strip at the left edge draws the page back (os/pane.js, the grip)
-        if x < space::S20 {
+        // the strip at the left edge draws the page back (os/pane.js, the grip; a tenth of the
+        // width, iOS's, since 9 Dec: fp::back::edge)
+        if x < fp::back::edge() {
             return Target::PageGrip;
         }
         Target::PageBody
@@ -751,11 +926,30 @@ impl Store {
     fn most_scroll(&self) -> f32 {
         let (top, foot) = self.window();
         let n = self.rows() as f32;
+        if studio_on() {
+            // under the last row (on the first page at least under the switch, when its kind has
+            // none) 24 of the page
+            let rows = self.rows();
+            let last = if rows > 0 { self.row_top(rows - 1) + self.lift() + studio::ROW_H } else { self.list_top() };
+            let switch = if self.mix_page() { self.mix_layout().switch + studio::SWITCH_H } else { 0.0 };
+            let end = last.max(switch) + studio::MIX_FOOT;
+            let _ = n;
+            return (end - foot).max(0.0);
+        }
         let content = n * row_h() + (n - 1.0).max(0.0) * layout::SEAM + LIST_FOOT;
         (content - (foot - top)).max(0.0)
     }
 
     fn row_top(&self, i: usize) -> f32 {
+        if studio_on() {
+            let pitch = studio::ROW_H + studio::GAP;
+            if self.mix_page() {
+                let (m, most) = (self.mix_layout(), self.mix_rows().1);
+                let at = if i < most { m.most + i as f32 * pitch } else { m.list + (i - most) as f32 * pitch };
+                return at - self.lift();
+            }
+            return self.list_top() + i as f32 * pitch - self.lift();
+        }
         // (at the list's offset on whole device pixels, as it is drawn)
         self.window().0 + i as f32 * (row_h() + layout::SEAM) - fp::snap(self.scroll)
     }
@@ -766,6 +960,10 @@ impl Store {
 
     /// How high the sheet's parts stand together, and how far it travels to be gone.
     fn sheet_travel(&self) -> f32 {
+        if studio_on() {
+            // (Studio) the card, 12 over the foot, and 8 beyond
+            return studio::CARD_H + studio::CARD_GAP + SHEET_BEYOND;
+        }
         let note = if self.message.is_empty() { 0.0 } else { space::S4 + fp::t().caption.line };
         let stack = GRAB.1 + space::S4 + layout::SEAM_TIGHT + size::CONTROL_LG + note + layout::SEAM_TIGHT + Self::key_h();
         stack + screen().safe_bottom.max(layout::MARGIN) + SHEET_BEYOND
@@ -779,6 +977,14 @@ impl Store {
         (field - layout::SEAM_TIGHT - space::S4 - GRAB.1, field, key)
     }
 
+    /// (Studio) The top of the card of Add an app as it stands now: 12 over the keyboard's top
+    /// edge while the keyboard is up or on its way (it rides on it), 12 over the screen's foot
+    /// when it is down; lower by the way it has still to come.
+    fn card_top(&self) -> f32 {
+        let floor = if self.typing.is_some() || self.keyboard.moving() { self.keyboard.top().min(H) } else { H };
+        studio::card_top(floor) + self.sheet.value
+    }
+
     /// The two keys of an application that is not built yet: asking the agent across three
     /// columns, and removing the suggestion in the fourth.
     fn suggestion_keys(&self) -> (f32, f32, f32, f32) {
@@ -789,6 +995,18 @@ impl Store {
 
     fn hit(&self, x: f32, y: f32) -> Target {
         let across = (layout::MARGIN..layout::MARGIN + FULL).contains(&x);
+        if self.suggestion.is_some() && studio_on() {
+            // Build with Violet, and under it Take it off Home: 8 in, across
+            let (tops, _, _) = studio::ask_layout(2);
+            if !(8.0..352.0).contains(&x) {
+                return Target::Nothing;
+            }
+            return match tops.iter().position(|&t| (t..t + studio::KEY_H).contains(&y)) {
+                Some(0) => Target::Ask,
+                Some(_) => Target::Dismiss,
+                None => Target::Nothing,
+            };
+        }
         if self.suggestion.is_some() {
             let (top, ask_x, ask_w, drop_x) = self.suggestion_keys();
             if !(top..top + Self::key_h()).contains(&y) {
@@ -800,6 +1018,25 @@ impl Store {
                 Target::Dismiss
             } else {
                 Target::Nothing
+            };
+        }
+        if self.sheet_open && studio_on() {
+            // (Studio) the card: its field (and the clear disc in it), Add app, Cancel; round it the scrim
+            let top = self.card_top();
+            if !(studio::X..studio::X + studio::W).contains(&x) || y < top - 20.0 || y >= top + studio::CARD_H {
+                return Target::Scrim;
+            }
+            let on = |(kx, ky, kw, kh): (f32, f32, f32, f32)| (kx..kx + kw).contains(&x) && (ky..ky + kh).contains(&y);
+            return if !self.address.is_empty() && studio::card_clear_hit(top, x, y) {
+                Target::SheetClear
+            } else if on(studio::card_field(top)) {
+                Target::SheetField
+            } else if on(studio::card_key(top, 0)) {
+                Target::SheetKey
+            } else if on(studio::card_key(top, 1)) {
+                Target::SheetCancel
+            } else {
+                Target::Sheet
             };
         }
         if self.sheet_open {
@@ -816,6 +1053,9 @@ impl Store {
         }
         if self.on_page() {
             return self.page_hit(x, y);
+        }
+        if studio_on() {
+            return self.studio_hit(x, y);
         }
         let (field, kinds, _) = head();
         let (top, foot) = self.window();
@@ -846,6 +1086,55 @@ impl Store {
         }
         // the key's target reaches 12 beyond it: the whole end of the row
         if x >= layout::MARGIN + FULL - SQUARE - 2.0 * BETWEEN { Target::RowKey(i) } else { Target::Row(i) }
+    }
+
+    /// What a touch at (x, y) is on in Studio, where the head scrolls with the list.
+    fn studio_hit(&self, x: f32, y: f32) -> Target {
+        let (_, foot) = self.window();
+        let (add_top, add_h) = self.add_key();
+        if !(studio::X..studio::X + studio::W).contains(&x) {
+            return Target::Nothing;
+        }
+        if (add_top..add_top + add_h).contains(&y) {
+            return Target::Add;
+        }
+        if y >= foot {
+            return Target::Nothing;
+        }
+        let lift = self.lift();
+        let field = self.field_top() - lift;
+        if (field..field + fp::studio::FIELD_H).contains(&y) {
+            return if !self.query.is_empty() && x >= studio::X + studio::W - 48.0 { Target::Clear } else { Target::Search };
+        }
+        if self.mix_page() {
+            let m = self.mix_layout();
+            if (m.yours - lift..m.yours - lift + studio::YOURS_H).contains(&y) {
+                return Target::Yours;
+            }
+            if studio::see_all_hit(x, y, m.most_name - lift) {
+                return Target::SeeAll;
+            }
+            if (m.switch - lift..m.switch - lift + studio::SWITCH_H).contains(&y) {
+                return Target::Switch(studio::switch_at(x));
+            }
+        } else if self.drill.is_some() && self.query.trim().is_empty() {
+            let back = self.list_top() - studio::BACK_H - lift;
+            if (back - 12.0..back + studio::LINE + 8.0).contains(&y) && x < studio::X + studio::W / 2.0 {
+                return Target::Back;
+            }
+        }
+        let Some(i) = (0..self.rows()).find(|&i| {
+            let top = self.row_top(i);
+            (top..top + studio::ROW_H).contains(&y)
+        }) else {
+            return Target::List;
+        };
+        if self.offers_build() {
+            return Target::Build;
+        }
+        // the capsule's target reaches 12 beyond it: the whole end of the row
+        let word = self.results().get(i).map_or("Open", |e| if e.mine() { if e.installed { "Open" } else { "Add" } } else { studio_word(self.state(e)).0 });
+        if x >= studio::X + studio::W - studio::PILL_END - studio::pill_reach(word) - BETWEEN { Target::RowKey(i) } else { Target::Row(i) }
     }
 
     // ---------------------------------------------------------------- what a touch does
@@ -942,6 +1231,13 @@ impl Store {
         self.sheet_no_release = None;
         self.sheet_open = true;
         self.sheet_shown = true;
+        if studio_on() {
+            self.card_at = Some(Instant::now());
+            // (Studio) the card comes with the keyboard, its field typed in at once (store.js
+            // `addSheet` focuses it), and rides on the keyboard
+            self.typing = Some(Field::Address);
+            self.keyboard = Keyboard::with_action("done");
+        }
         // round 27: the sheet rises on the one glide (tau 0.085 s), never past its place
         self.sheet.set(self.sheet_travel());
         self.sheet.to(0.0, true, 0.0, Instant::now());
@@ -953,8 +1249,8 @@ impl Store {
         if self.typing == Some(Field::Address) {
             self.typing = None;
         }
-        // closing (tau 0.07 s); flicked, it leaves at the finger's speed
-        self.sheet.to(self.sheet_travel(), false, velocity, Instant::now());
+        // closing (0.32 s); let go, it leaves at the finger's speed, whichever way it went
+        self.sheet.release(self.sheet_travel(), false, velocity, Instant::now());
     }
 
     /// Try direct GitHub Release install for `owner/repo`, or hand off to the Agent when no
@@ -1033,6 +1329,19 @@ impl Store {
             }
             Target::Row(i) | Target::RowKey(i) => {
                 let Some(entry) = self.results().get(i).map(|e| (*e).clone()) else { return };
+                if entry.mine() {
+                    // (8 Dec) yours: its key puts it on Home (Add) or opens it; the row opens its page
+                    if matches!(target, Target::RowKey(_)) && !entry.installed {
+                        if let Some(at) = mine::index(&entry.id) {
+                            mine::State::read().set_home(at, true);
+                            fp::feel::haptic("commit");
+                            self.entries = catalog(&self.remote);
+                        }
+                    } else if !mine_page(&entry.id) {
+                        self.message = "Couldn’t open My Violet".into();
+                    }
+                    return;
+                }
                 let state = self.state(&entry);
                 if matches!(target, Target::RowKey(_)) {
                     if entry.installed {
@@ -1059,6 +1368,17 @@ impl Store {
                     self.mark_build();
                 }
             }
+            Target::Yours => self.drill_to(Some(catalogue::MINE)),
+            // (Trending's See all: the switch's kind, or Top under All)
+            Target::SeeAll => self.drill_to(Some(if self.kind2 == 0 { catalogue::TOP } else { self.kind2 + 1 })),
+            Target::Back => self.drill_to(None),
+            Target::Switch(k) => {
+                if k != self.kind2 {
+                    // a choice in the switch (index's `.sx-seg`)
+                    fp::feel::haptic("tick");
+                    self.kind2 = k;
+                }
+            }
             Target::PageBack => self.close_page(0.0),
             Target::PageGet => {
                 let Some(entry) = self.page_entry().cloned() else { return };
@@ -1081,16 +1401,34 @@ impl Store {
                     self.keyboard = Keyboard::with_action("done");
                 }
             }
-            Target::SheetKey => self.hand_over(),
+            Target::SheetKey => {
+                // (Studio) Add app waits until the address can be right
+                if !studio_on() || self.sheet_busy || self.sheet_no_release.is_some() || studio::card_ready(&self.address) {
+                    self.hand_over();
+                }
+            }
+            Target::SheetCancel => self.hide_sheet(0.0),
+            Target::SheetClear => {
+                fp::feel::haptic("tick");
+                self.address.clear();
+                self.message.clear();
+                self.sheet_no_release = None;
+                if !self.sheet_busy && self.typing != Some(Field::Address) {
+                    self.typing = Some(Field::Address);
+                    self.keyboard = Keyboard::with_action("done");
+                }
+            }
             Target::Scrim => self.hide_sheet(0.0),
             Target::Ask => {
                 if let Some(entry) = self.suggestion.clone() {
-                    self.ask(&format!("Build a {} application", entry.title.to_lowercase()));
+                    let a = if entry.title.starts_with(['A', 'E', 'I', 'O', 'U']) { "an" } else { "a" };
+                    self.ask(&format!("Build {a} {} application", entry.title.to_lowercase()));
                 }
             }
             Target::Dismiss => {
                 if let Some(entry) = &self.suggestion {
-                    if fs::write("/tmp/.faceplate-suggestion.dismiss", &entry.id).is_ok() {
+                    // (by the catalogue's name, which Home's tile carries: `suggest-browser`)
+                    if fs::write("/tmp/.faceplate-suggestion.dismiss", &entry.key).is_ok() {
                         violet::home();
                     }
                 }
@@ -1118,8 +1456,16 @@ impl Store {
         let now = Instant::now();
         match kind {
             TOUCH_DOWN => {
+                // a quick tap still showing its press is acted on before this touch is taken
+                let overtaken = self.held.due(now, true);
+                if let Some(target) = overtaken {
+                    self.tap(target);
+                }
                 let target = self.hit(x, y);
-                self.pressed = matches!(target, Target::RowKey(_) | Target::Build | Target::Add | Target::SheetKey | Target::Ask | Target::Dismiss | Target::PageBack | Target::PageGet | Target::PageAsk).then_some(target);
+                // (in Studio a row is pressed too: its tile a step deeper)
+                self.pressed = (matches!(target, Target::RowKey(_) | Target::Build | Target::Add | Target::SheetKey | Target::SheetCancel | Target::Ask | Target::Dismiss | Target::PageBack | Target::PageGet | Target::PageAsk)
+                    || (studio_on() && matches!(target, Target::Row(_) | Target::Yours)))
+                .then_some(target);
                 // only a key that does something answers a touch
                 let busy = match target {
                     Target::RowKey(i) => self.results().get(i).is_some_and(|e| self.state(e) == KeyState::Busy),
@@ -1129,6 +1475,9 @@ impl Store {
                 if busy {
                     self.pressed = None;
                 }
+                // what is in the list waits until the finger stays still or lifts, as it may be
+                // the start of a scroll; a key outside it is pressed at once
+                self.pressed = self.held.down(self.pressed, scrolls(target), now);
                 // the strong, accent and square keys are felt as they go down (fp-button)
                 if let Some(feel) = self.pressed.and_then(key_feel) {
                     fp::feel::haptic(feel);
@@ -1137,7 +1486,7 @@ impl Store {
                 let t_us = fp::scroll::stamp(self.stamp, now);
                 let (top, foot) = self.window();
                 let mut caught = false;
-                if matches!(target, Target::List | Target::Row(_) | Target::RowKey(_) | Target::Build) {
+                if scrolls(target) {
                     self.list.resize(foot - top, self.most_scroll());
                     if !self.list.moving() {
                         self.list.set(self.scroll);
@@ -1145,6 +1494,7 @@ impl Store {
                     caught = self.list.down(y, t_us, now);
                     if caught {
                         self.scroll = self.list.offset();
+                        self.held.cancel();
                         self.pressed = None;
                     }
                 }
@@ -1152,7 +1502,7 @@ impl Store {
                 let page_most = self.page_most_scroll();
                 let mut from = self.sheet.value;
                 let mut resume = None;
-                if matches!(target, Target::Sheet | Target::SheetField | Target::SheetKey) && self.sheet.moving() {
+                if matches!(target, Target::Sheet | Target::SheetField | Target::SheetKey | Target::SheetCancel | Target::SheetClear) && self.sheet.moving() {
                     // a sheet on its way is caught where it is, so what the finger carries is
                     // what is on the screen
                     resume = Some((self.sheet.target, self.sheet.target <= 0.0));
@@ -1185,7 +1535,7 @@ impl Store {
                 let mut trail = springs::Tracker::default();
                 trail.start(t_us, x, y);
                 self.down = Some(Down { target, x, y, sheet: from, dragged: caught, ox: 0.0, resume, trail });
-                self.pressed.is_some() || caught
+                self.pressed.is_some() || caught || overtaken.is_some()
             }
             TOUCH_MOVE => {
                 let travel = self.sheet_travel();
@@ -1201,26 +1551,32 @@ impl Store {
                 }
                 let away = (x - down.x).hypot(y - down.y) > tokens::press::CANCEL_DISTANCE;
                 let mut redraw = false;
-                if (down.dragged || away) && self.pressed.take().is_some() {
-                    redraw = true;
+                if down.dragged || away {
+                    // (a press still held back is forgotten: a scroll presses nothing)
+                    self.held.cancel();
+                    if self.pressed.take().is_some() {
+                        redraw = true;
+                    }
                 }
                 if !down.dragged {
                     // only what scrolls under the finger keeps its samples (not the page's grip)
+                    let scrolls = scrolls(down.target);
                     match (down.target, self.page.as_mut()) {
                         (Target::PageBody, Some(page)) => page.list.sample(y, t_us),
-                        (Target::List | Target::Row(_) | Target::RowKey(_) | Target::Build, _) => self.list.sample(y, t_us),
+                        (_, _) if scrolls => self.list.sample(y, t_us),
                         _ => {}
                     }
                     return redraw;
                 }
+                let scrolls = scrolls(down.target);
                 match down.target {
-                    Target::List | Target::Row(_) | Target::RowKey(_) | Target::Build => {
+                    _ if scrolls => {
                         // the list follows the finger one to one, and gives past its ends
                         self.list.moved(y, t_us);
                         self.scroll = self.list.offset();
                         true
                     }
-                    Target::Sheet | Target::SheetField | Target::SheetKey => {
+                    Target::Sheet | Target::SheetField | Target::SheetKey | Target::SheetCancel | Target::SheetClear => {
                         // so does the sheet, downward; upward it resists
                         let to = down.sheet + y - down.y - down.ox;
                         self.sheet.set(if to < 0.0 { springs::rubberband(to, travel) } else { to });
@@ -1248,6 +1604,16 @@ impl Store {
                 let Some(mut down) = self.down.take() else { return false };
                 down.trail.add(fp::scroll::stamp(self.stamp, now), x, y);
                 self.pressed = None;
+                // a tap lifted within the slop, its press still held back: shown now, for a
+                // flash, and acted on once it has been seen (`tick`)
+                let tapped = !down.dragged && (x - down.x).hypot(y - down.y) <= gesture::SLOP;
+                let flash = match tapped.then(|| self.held.lift(now)) {
+                    Some(fp::scroll::Lift::Flash(target)) => Some(target),
+                    _ => {
+                        self.held.cancel();
+                        None
+                    }
+                };
                 if !down.dragged {
                     // caught on its way and let go without moving it: it goes on where it was going
                     match (down.resume, down.target) {
@@ -1260,7 +1626,7 @@ impl Store {
                         _ => {}
                     }
                 }
-                if matches!(down.target, Target::List | Target::Row(_) | Target::RowKey(_) | Target::Build) {
+                if scrolls(down.target) {
                     // let go: the list goes on, or comes back from past an end
                     self.list.up(fp::scroll::stamp(self.stamp, now), now);
                 }
@@ -1268,24 +1634,30 @@ impl Store {
                     page.list.up(fp::scroll::stamp(self.stamp, now), now);
                 }
                 if !down.dragged {
-                    if (x - down.x).hypot(y - down.y) <= gesture::SLOP {
+                    if let Some(target) = flash {
+                        self.pressed = Some(target);
+                        if let Some(feel) = key_feel(target) {
+                            fp::feel::haptic(feel);
+                        }
+                    } else if tapped {
                         self.tap(down.target);
                     }
                     return true;
                 }
                 if down.target == Target::PageGrip {
-                    // let go: the page leaves if where its momentum points is past half the screen
+                    // let go: the page leaves on iOS's rule (9 Dec, faceplate interactions.swipeBack,
+                    // fp::back: where it is + 0.35 s of its speed and acceleration past half the width)
                     let velocity = down.speed().0;
-                    let gone = self.page.as_ref().is_some_and(|p| p.at.value + springs::project(velocity, gesture::DECELERATION_FAST) > W * interactions::push::DISMISS);
+                    let (gone, thrown) = self.page.as_ref().map_or((false, velocity), |p| fp::back::release(&down.trail, p.at.value / W, W));
                     if gone {
                         // let go far enough: the page goes (pane.js)
                         fp::feel::haptic("tick");
-                        self.close_page(velocity);
+                        self.close_page(thrown);
                     } else if let Some(page) = self.page.as_mut() {
                         page.send(0.0, velocity);
                     }
                 }
-                if matches!(down.target, Target::Sheet | Target::SheetField | Target::SheetKey) {
+                if matches!(down.target, Target::Sheet | Target::SheetField | Target::SheetKey | Target::SheetCancel | Target::SheetClear) {
                     // let go: it leaves if where its momentum points is past half its way
                     let velocity = down.speed().1;
                     let travel = self.sheet_travel();
@@ -1296,7 +1668,9 @@ impl Store {
                         }
                         self.hide_sheet(velocity);
                     } else {
-                        self.sheet.to(0.0, true, velocity, Instant::now());
+                        // back up at the finger's speed: let go still moving down, it goes on
+                        // down with the hand, turns and comes back (spring::Glide::release)
+                        self.sheet.release(0.0, true, velocity, Instant::now());
                     }
                 }
                 true
@@ -1373,9 +1747,27 @@ impl Store {
         // what moves by itself alone: fetches, arrivals, the build film (M5: they drew the
         // whole screen at every frame of the panel); not in the frame something else came to
         // rest in (its last step is drawn whole)
-        self.clocking = !others && self.calm && clocks && self.suggestion.is_none();
+        // (Studio's page of what is not built: the agent's ring turns in its key, the picture
+        // draws itself once; only their boxes are drawn again)
+        let asking = self.asking();
+        self.clocking = !others && self.calm && ((clocks && self.suggestion.is_none()) || asking);
         self.calm = !others;
-        others || (clocks && self.suggestion.is_none())
+        others || (clocks && self.suggestion.is_none()) || asking
+    }
+
+    /// The page of an application not built yet is shown in Studio and its ring turns; or the
+    /// card of Add an app is up with its key ready, the ring in it turning.
+    fn asking(&self) -> bool {
+        let card = self.sheet_shown && !self.sheet_busy && (self.sheet_no_release.is_some() || studio::card_ready(&self.address));
+        (self.suggestion.is_some() || card) && studio_on() && !fp::look().settings.is("reduce", "on")
+    }
+
+    /// The ring's time on the page of what is not built (still with reduced motion).
+    fn ring_time(&self) -> f64 {
+        if fp::look().settings.is("reduce", "on") {
+            return 0.0;
+        }
+        self.suggested.map_or(0.0, |at| at.elapsed().as_secs_f64())
     }
 
     /// The rows that move by themselves when nothing else does (M5): those of the applications
@@ -1386,6 +1778,16 @@ impl Store {
     fn clock_rows(&self) -> Option<Rect> {
         if !self.clocking || self.page.is_some() || self.sheet_shown || self.notice.is_some() || self.typing.is_some() || self.keyboard.moving() {
             return None;
+        }
+        if self.asking() {
+            let (tops, _, middle) = studio::ask_layout(2);
+            // (the key the ring turns in, and the picture while it draws itself)
+            let mut r = fp::studio::rect(8.0, tops[0], 344.0, studio::KEY_H);
+            // (a picture that turns for ever, the globe, plays for as long as it is shown)
+            if self.suggested.is_some_and(|at| at.elapsed() < Duration::from_secs(4)) || self.suggestion.as_ref().and_then(|e| fp::marks::film(&e.picture)).is_some_and(|f| f.3) {
+                r = r.union(fp::studio::rect(132.0, middle - 48.0, 96.0, 96.0));
+            }
+            return Some(r);
         }
         let rows = |y0: f32, y1: f32| Rect::new(0, fp::px(y0), violet::W as i32, fp::px(y1));
         let (top, foot) = self.window();
@@ -1424,6 +1826,14 @@ impl Store {
     }
 
     /// How far a key stands down now, held or not (on the spring `press`).
+    /// (9 Dec, item 38) How much of its pressed tone a key shows now (`Presses::tone`).
+    fn tone(&self, key: Target) -> f32 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (key, "tone").hash(&mut h);
+        self.presses.tone(h.finish(), self.pressed == Some(key))
+    }
+
     fn travel(&self, key: Target) -> f32 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -1433,15 +1843,31 @@ impl Store {
 
     /// The keyboard's own time: delete repeats while it is held, the letter above the finger goes.
     fn tick(&mut self) -> bool {
+        // a finger still in the list for long enough shows its press; a quick tap whose press
+        // has been seen for its flash is acted on (fp::scroll::Held)
+        let now = Instant::now();
+        let mut held = false;
+        if let Some(target) = self.held.step(now) {
+            self.pressed = Some(target);
+            if let Some(feel) = key_feel(target) {
+                fp::feel::haptic(feel);
+            }
+            held = true;
+        }
+        if let Some(target) = self.held.due(now, false) {
+            self.pressed = None;
+            self.tap(target);
+            held = true;
+        }
         if self.typing.is_none() {
-            return false;
+            return held;
         }
         let (keys, redraw) = self.keyboard.tick();
         let typed = !keys.is_empty();
         for key in keys {
             self.input(key);
         }
-        typed || redraw
+        typed || redraw || held
     }
 
     fn wait(&self) -> Option<Duration> {
@@ -1450,7 +1876,9 @@ impl Store {
         // a notice that stands wakes the screen when it is time for it to go
         let notice = self.notice.as_ref().and_then(|(_, n)| n.due(now)).filter(|_| held_ms().is_none());
         let worker = (self.refreshing || !self.downloading.is_empty()).then_some(Duration::from_millis(60));
-        [keys, notice, worker].into_iter().flatten().min()
+        // a press held back in the list, or a quick tap waiting for its flash to be over
+        let held = self.held.wait(now);
+        [keys, notice, worker, held].into_iter().flatten().min()
     }
 
     // ---------------------------------------------------------------- drawing
@@ -1560,7 +1988,167 @@ impl Store {
         parts::round_window(cv, x, top, FULL, foot - top);
     }
 
+    /// (8 Dec) The Store in Studio (owner-store): the page scrolls whole, on under the key at its foot.
+    fn draw_studio(&self, cv: &mut Canvas, f: &Typography) {
+        fp::studio::page(cv);
+        let (_, foot) = self.window();
+        let lift = self.lift();
+        let outer = cv.clip();
+        // (9 Dec, evening, the scroll edge: faceplate 3b48da0) what scrolls runs on under the key at
+        // the foot to the screen's bottom edge (never under the keyboard); the key floats over it
+        let low = if self.up() > 0.0 { foot } else { H };
+        let window = outer.intersect(fp::bounds(0.0, 0.0, W, low));
+        cv.set_clip(window);
+        // (its words move with it by whole device pixels)
+        let shift = cv.shift_by(-fp::px(lift));
+        f.label_mid(cv, studio::name_style(), "Store", 0.0, W, studio::NAME_TOP - lift, studio::INK);
+        if self.mix() {
+            // (9 Dec, mix) the number of applications the Store lists as the page's figure
+            // (9 Dec, the owner: "Store mix: I don't want the 20 apps text at the top, just remove that
+            // section") no figure: the name alone, as every first page
+        }
+        let field = self.field_top() - lift;
+        studio::search(cv, f, field, "Search applications", &self.query);
+        if self.typing == Some(Field::Search) {
+            studio::caret(cv, f, field, &self.query);
+        }
+        if !self.query.is_empty() {
+            studio::clear_disc(cv, field);
+        }
+        if self.mix_page() {
+            let m = self.mix_layout();
+            let mine: Vec<String> = self.entries.iter().filter(|e| e.mine()).map(|e| e.picture.clone()).collect();
+            studio::group(cv, f, "Yours", &mine.len().to_string(), false, m.yours_name - lift);
+            studio::yours(cv, f, m.yours - lift, &mine, self.pressed == Some(Target::Yours), |cv, name, x, y| picture(cv, name, 0, x, y, studio::PIC, studio::INK));
+            studio::group(cv, f, "Trending", "See all", true, m.most_name - lift);
+            studio::switch(cv, f, m.switch - lift, self.kind2);
+            studio::group(cv, f, studio::list_name(self.kind2), &self.mix_kind().len().to_string(), false, m.list_name - lift);
+        } else if self.drill.is_some() && self.query.trim().is_empty() {
+            let name = match self.kind {
+                catalogue::MINE => "Yours",
+                catalogue::TOP => "Trending",
+                k => catalogue::KINDS[k.min(catalogue::KINDS.len() - 1)],
+            };
+            studio::back(cv, f, self.list_top() - studio::BACK_H - lift, name);
+        }
+        if self.offers_build() {
+            // a search that found nothing offers to build it (os.offer, the system's bar)
+            let frame = self.film_step();
+            self.film_drawn.set(frame);
+            parts::offer(cv, f, studio::X, self.row_top(0), studio::W, "Build", self.query.trim(), frame, false, self.pressed == Some(Target::Build));
+        } else {
+            self.draw_studio_rows(cv, f, low);
+        }
+        cv.set_shift_y(shift);
+        cv.set_clip(outer);
+        // the ground under the status band once the page is scrolled, and over the last of what
+        // runs under the key, each only while something is under it
+        let (head, low) = fp::studio::edges(lift, self.most_scroll());
+        fp::studio::head_edge(cv, 0.0, fp::studio::HEAD_EDGE, head);
+        fp::studio::foot_edge(cv, self.add_key().0, low);
+        if !self.sheet_open {
+            let (top, h) = self.add_key();
+            studio::plus_key(cv, f, studio::X, top, studio::W, h, "Add an app", self.tone(Target::Add));
+        }
+    }
+
+    fn draw_studio_rows(&self, cv: &mut Canvas, f: &Typography, foot: f32) {
+        let (x, w, h) = (studio::X, studio::W, studio::ROW_H);
+        let ranked = self.ranked();
+        // (9 Dec) the first page's rows (`.sx-row`): every picture in ink, what it is in the
+        // soft ink with the plain tracking, its kind and how often it was fetched
+        let mix = self.mix_page();
+        // in Top: its place, then its picture's column; otherwise the picture 20 in
+        // (9 Dec, the owner: "Most fetched should be Trending, with numbers in front: 1 2 3") on the
+        // first page the trending rows carry their place too
+        let most_n = if mix { self.mix_rows().1 } else { 0 };
+        let column_of = |i: usize| x + if ranked || i < most_n { studio::RANK_X + 22.0 + BETWEEN } else { 20.0 };
+        let style = studio::row_style();
+        for (i, entry) in self.results().iter().enumerate() {
+            let y = self.row_top(i);
+            if y >= foot || y + h <= 0.0 {
+                continue;
+            }
+            let pressed = self.pressed == Some(Target::Row(i));
+            fp::studio::tile(cv, x, y, w, h, if pressed { fp::studio::PRESSED } else { fp::studio::TILE });
+            let landing = self.landed.get(&entry.key).map(|at| since(*at));
+            // what filled the row: growing while it is fetched, cut away toward the key when it has come
+            let filled = match (self.fetching.get(&entry.key), landing.and_then(motion::wipe)) {
+                (Some(began), _) => Some((0.0, motion::fill(since(*began)), 1.0)),
+                (None, Some((cut, tone))) => Some((cut, 1.0, tone)),
+                _ => None,
+            };
+            if let Some((from, to, tone)) = filled {
+                let clip = cv.clip();
+                cv.set_clip(clip.intersect(fp::bounds(x + w * from, y, w * (to - from), h)));
+                fp::studio::tile(cv, x, y, w, h, violet::mix(fp::studio::TILE, studio::FILL, tone));
+                cv.set_clip(clip);
+            }
+            let (column, name_x) = (column_of(i), column_of(i) + studio::PIC_COL + BETWEEN);
+            if ranked || i < most_n {
+                let rank = studio::rank_style();
+                f.label(cv, rank, &(i + 1).to_string(), x + studio::RANK_X, y + (h - rank.line) / 2.0 + 0.5, fp::studio::INK);
+            }
+            // what is here is told by its picture: in ink, or in the tile's grey
+            let ink = match (entry.installed, landing) {
+                _ if mix => studio::INK,
+                (true, Some(ms)) => violet::mix(fp::studio::TILE_INK, fp::studio::INK, motion::tint(ms)),
+                (true, None) => fp::studio::INK,
+                _ => fp::studio::TILE_INK,
+            };
+            picture(cv, &entry.picture, 0, column + (studio::PIC_COL - studio::PIC) / 2.0, y + (h - studio::PIC) / 2.0, studio::PIC, ink);
+            let state = self.state(entry);
+            // (yours: Add puts it on Home, Open in black when it is there)
+            let (word, dark) = if entry.mine() { if entry.installed { ("Open", true) } else { ("Add", false) } } else { studio_word(state) };
+            let pill_y = y + (h - studio::PILL_H) / 2.0;
+            let left = studio::pill(cv, f, x + w - studio::PILL_END, pill_y, word, dark, self.pressed == Some(Target::RowKey(i)));
+            if state == KeyState::Busy {
+                let spun = self.fetching.get(&entry.key).map_or(0.0, |began| since(*began));
+                let cx = (left + x + w - studio::PILL_END) / 2.0;
+                spinner(cv, cx, pill_y + studio::PILL_H / 2.0, size::ICON_SM, motion::spin(spun), fp::studio::INK, 0xFFE2E2E2);
+            }
+            // its name, and under it what it is: in Top its kind and how often it was fetched,
+            // in a kind or a search who made it
+            let second = if let Some((made, open)) = entry.made {
+                Some(format!("Made {made} \u{b7} {}", if open { "open source" } else { "private" }))
+            } else if mix && entry.fetched > 0 {
+                // (one the catalogue has no count for, an application of the system's own, says
+                // who made it, as in a kind)
+                Some(format!("{} \u{b7} {} fetched", entry.kind.map_or("App", |k| k.name()), catalogue::count(entry.fetched)))
+            } else if ranked && entry.fetched > 0 {
+                Some(match entry.kind {
+                    Some(kind) => format!("{} · {} fetched", kind.name(), catalogue::count(entry.fetched)),
+                    None => format!("{} fetched", catalogue::count(entry.fetched)),
+                })
+            } else {
+                entry.maker.as_ref().map(|m| format!("by {m}"))
+            };
+            let room = left - BETWEEN - name_x;
+            let (style, soft) = if mix { (fp::studio::text_style(), fp::studio::SOFT) } else { (style, fp::studio::INK) };
+            match second {
+                Some(line) => {
+                    let top = y + ((h - 40.0) / 2.0).floor();
+                    parts::clip(cv, f, style, &entry.title, name_x, top, room, studio::INK);
+                    parts::clip(cv, f, style, &line, name_x, top + 20.0, room, soft);
+                }
+                None => parts::clip(cv, f, style, &entry.title, name_x, y + (h - 20.0) / 2.0, room, studio::INK),
+            }
+        }
+    }
+
     fn draw_suggestion(&self, cv: &mut Canvas, f: &Typography, entry: &Entry) {
+        if studio_on() {
+            // (owner-not-built) its name as a sentence, its picture large, what to say, the keys
+            let pressed = match self.pressed {
+                Some(Target::Ask) => Some(0),
+                Some(Target::Dismiss) => Some(1),
+                _ => None,
+            };
+            let frame = fp::film_frame_with(&entry.picture, self.suggested.map_or(-1.0, |at| since(at) as f64), false, 0.0);
+            studio::ask_page(cv, f, &format!("{} is not built yet.", entry.title), &entry.picture, frame, "Say what it should do; Violet builds it.", Some("Take it off Home"), pressed, self.ring_time());
+            fp::home_indicator(cv);
+            return;
+        }
         let g = fp::g();
         let (keys, ask_x, ask_w, drop_x) = self.suggestion_keys();
         // the display zone rests on the deck: the picture, the name over what it is, a line of help
@@ -1583,6 +2171,38 @@ impl Store {
     }
 
     fn draw_sheet(&self, cv: &mut Canvas, f: &Typography) {
+        if studio_on() {
+            // (Studio) the card of every question (faceplate 8332971)
+            let travel = self.sheet_travel();
+            let (word, ring) = if self.sheet_busy {
+                match self.downloading.get(SHEET_KEY) {
+                    Some(github::InstallStage::Downloading) => ("Downloading\u{2026}", false),
+                    Some(github::InstallStage::Installing) => ("Installing\u{2026}", false),
+                    _ => ("Checking\u{2026}", false),
+                }
+            } else if self.sheet_no_release.is_some() {
+                ("Build with Violet", true)
+            } else {
+                ("Add app", true)
+            };
+            let card = studio::Card {
+                address: &self.address,
+                caret: self.typing == Some(Field::Address),
+                message: &self.message,
+                word,
+                ready: self.sheet_busy || self.sheet_no_release.is_some() || studio::card_ready(&self.address),
+                ring,
+                pressed: match self.pressed {
+                    Some(Target::SheetKey) => Some(0),
+                    Some(Target::SheetCancel) => Some(1),
+                    _ => None,
+                },
+                ring_t: if fp::look().settings.is("reduce", "on") { 0.0 } else { self.card_at.map_or(0.0, |at| at.elapsed().as_secs_f64()) },
+                shown: (1.0 - self.sheet.value / travel).clamp(0.0, 1.0),
+            };
+            studio::card(cv, f, self.card_top(), &card);
+            return;
+        }
         let (g, bx) = (fp::g(), fp::b());
         let travel = self.sheet_travel();
         // the scrim clears as the sheet goes down: with its place, not on a timer
@@ -1772,11 +2392,15 @@ impl Store {
             page.content = reach;
         }
         let shift = ((cv.w - off) as f32 * interactions::push::UNDER).round() as usize;
+        let shade = fp::back::Shade::new(off, cv.w);
         for row in 0..cv.h.min(shot.h) {
             let (to, from) = (row * cv.w, row * shot.w);
             if shift > 0 {
                 cv.px.copy_within(to + shift..to + shift + off, to);
             }
+            // (9 Dec) dimmed, with the page's shadow, as iOS (fp::back::Shade): the store is
+            // drawn anew each frame, so it is shaded once
+            shade.row(&mut cv.px[to..to + off]);
             cv.px[to + off..to + cv.w].copy_from_slice(&shot.px[from..from + cv.w - off]);
         }
         self.shot = Some(shot);
@@ -1786,6 +2410,22 @@ impl Store {
         parts::ground(cv);
         if let Some(entry) = &self.suggestion {
             self.draw_suggestion(cv, f, entry);
+            return;
+        }
+        if studio_on() {
+            self.draw_studio(cv, f);
+            if !self.message.is_empty() && !self.sheet_shown {
+                self.draw_message(cv, f, self.window().1);
+            }
+            if self.typing.is_none() {
+                fp::home_indicator(cv)
+            }
+            if self.sheet_shown {
+                self.draw_sheet(cv, f);
+            }
+            if self.typing.is_some() || self.keyboard.moving() {
+                self.keyboard.draw(cv, old)
+            }
             return;
         }
         parts::title(cv, f, "Store", false);
@@ -1956,6 +2596,54 @@ mod tests {
         Store { entries: catalogue::build("", ""), ..Store::new() }
     }
 
+    /// (9 Dec, the iOS audit: rows flashed grey at the start of every scroll) In the list a
+    /// press waits as UIScrollView's does (a row's key here; in Studio the row too): a touch
+    /// that moves past the slop within 150 ms never draws it; a still touch shows it at 150 ms
+    /// and is acted on as it lifts; a quick tap shows it as it lifts and is handed back to be
+    /// acted on once the flash is over (`tick`). The key at the foot is pressed at once. (The
+    /// default look, as every test here wears it; nothing is fetched.)
+    #[test]
+    fn a_press_in_the_list_waits_for_the_finger_to_stay_still() {
+        let at = |v: f32| fp::px(v);
+        let (x, y) = (316.0, 250.0);
+        // a scroll: past the slop at 60 ms, nothing pressed before or after 150 ms
+        let mut s = store();
+        assert_eq!(s.hit(x, y), Target::RowKey(0));
+        s.touch(device::TOUCH_DOWN, at(x), at(y));
+        assert_eq!(s.pressed, None, "nothing on the touch-down");
+        std::thread::sleep(Duration::from_millis(60));
+        s.touch(device::TOUCH_MOVE, at(x), at(y - 16.0));
+        std::thread::sleep(Duration::from_millis(120));
+        s.tick();
+        assert_eq!(s.pressed, None, "a scroll presses nothing");
+        assert!(!s.held.pending());
+        // still: shown at 150 ms (a frame, and the loop wakes for it); let go, it is acted on then
+        let mut s = store();
+        s.touch(device::TOUCH_DOWN, at(x), at(y));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!s.tick() && s.pressed.is_none(), "not yet at 100 ms");
+        assert!(s.wait().is_some_and(|w| w <= Duration::from_millis(50)), "the loop wakes for it");
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(s.tick(), "a frame for the press");
+        assert_eq!(s.pressed, Some(Target::RowKey(0)));
+        assert_eq!(s.held.lift(Instant::now()), fp::scroll::Lift::Now(Target::RowKey(0)), "a lift now acts at once");
+        // a quick tap: shown as it lifts, acted on once the flash is over
+        let mut s = store();
+        s.touch(device::TOUCH_DOWN, at(x), at(y));
+        s.touch(device::TOUCH_UP, at(x), at(y));
+        assert_eq!(s.pressed, Some(Target::RowKey(0)), "shown as it lifts");
+        assert!(s.fetching.is_empty(), "not acted on before its press is seen");
+        assert_eq!(s.held.due(Instant::now(), false), None);
+        assert!(s.wait().is_some_and(|w| w <= fp::scroll::FLASH));
+        std::thread::sleep(fp::scroll::FLASH + Duration::from_millis(5));
+        assert_eq!(s.held.due(Instant::now(), false), Some(Target::RowKey(0)), "then handed back to be acted on");
+        // the key at the foot is not in the list: pressed at once
+        let mut s = store();
+        let (ky, kh) = s.add_key();
+        s.touch(device::TOUCH_DOWN, at(180.0), at(ky + kh / 2.0));
+        assert_eq!(s.pressed, Some(Target::Add));
+    }
+
     fn index(s: &Store, id: &str) -> usize {
         s.entries.iter().position(|e| e.id == id).unwrap()
     }
@@ -2109,10 +2797,10 @@ mod tests {
         assert_eq!(s.hit(200.0, 284.0), Target::List, "the seam between two bars");
         assert_eq!(s.hit(200.0, 122.0), Target::Search);
         assert_eq!(s.hit(200.0, 750.0), Target::Add);
-        // the kinds: five cells across the trough
+        // the kinds: six cells across the trough (8 Dec: Mine second)
         assert_eq!(s.hit(40.0, 178.0), Target::Kind(0));
         assert_eq!(s.hit(114.0, 178.0), Target::Kind(1));
-        assert_eq!(s.hit(330.0, 178.0), Target::Kind(4));
+        assert_eq!(s.hit(330.0, 178.0), Target::Kind(5));
     }
 
     #[test]
@@ -2120,8 +2808,8 @@ mod tests {
         let mut s = store();
         assert!(s.ranked());
         assert_eq!(s.results().len(), 15);
-        s.tap(Target::Kind(1));
-        assert_eq!((s.kind, s.ranked()), (1, false));
+        s.tap(Target::Kind(2));
+        assert_eq!((s.kind, s.ranked()), (2, false));
         assert_eq!(s.results()[0].title, "Moon Lander");
         assert_eq!(s.results().len(), 7);
         assert_eq!(s.thumb.value, 0.0, "the thumb glides there");
@@ -2129,6 +2817,12 @@ mod tests {
         assert_eq!(s.results().iter().map(|e| e.title.as_str()).collect::<Vec<_>>(), ["Camera", "Calendar"]);
         s.tap(Target::Clear);
         assert_eq!(s.results().len(), 7, "the kind is kept under a search");
+        // (8 Dec) Mine: your own, and never in Top or All
+        s.entries.extend(yours(&mine::State::default_for_tests()));
+        s.tap(Target::Kind(1));
+        assert_eq!(s.results().iter().map(|e| e.title.as_str()).collect::<Vec<_>>(), ["Rounds", "Tide Table", "Plant Diary", "Dice for Two", "Night Sky"]);
+        s.tap(Target::Kind(0));
+        assert!(s.results().iter().all(|e| !e.mine()));
     }
 
     /// A key goes down on the spring `press` (not 2 px in one frame) and comes back on it:
@@ -2198,16 +2892,29 @@ mod tests {
 
     #[test]
     fn the_key_that_adds_follows_the_keyboard_in_the_same_frame_and_nothing_else() {
+        // (9 Dec) Studio's dark key "Add an app" (owner-store-add): 63 high, 12 over the edge; with
+        // the keyboard up a control high, 8 over the keyboard's top edge (the 9 Dec keyboard)
+        assert_eq!(studio::add_key(0.0), (725.0, 63.0));
+        let kb = keyboard::TOP as f32 / fp::SCALE;
+        let (top, h) = studio::add_key(1.0);
+        assert_eq!(h, size::CONTROL_MD);
+        assert!((top + h + 8.0 - kb).abs() < 0.5, "8 over the keyboard: {top} + {h} against {kb}");
+        // halfway, the same movement: height and place in the same frame
+        let (mid, mh) = studio::add_key(0.5);
+        assert!(mid > top && mid < 725.0 && mh > h && mh < 63.0);
+        // the default look's key: a module, and over the keyboard a control high, 8 above it
         let mut s = store();
         assert_eq!(s.add_key(), (707.0, 81.0));
         // text in the field no longer lowers it (the design, 2 December: the Store has no rule of its own)
         s.query = "ca".into();
         assert_eq!(s.add_key(), (707.0, 81.0));
-        // with the keyboard up it is a control high, 8 above the keyboard
         s.typing = Some(Field::Search);
         s.keyboard.stand();
-        assert_eq!(s.add_key(), (512.0, 48.0));
+        let (top, h) = s.add_key();
+        assert_eq!(h, size::CONTROL_MD);
+        assert!((top + h + 8.0 - kb).abs() < 0.5, "8 over the keyboard: {top} + {h} against {kb}");
     }
+
 
     #[test]
     fn a_touch_elsewhere_takes_the_caret_out_of_the_field() {
@@ -2297,19 +3004,32 @@ mod tests {
 
     #[test]
     fn the_sheet_stands_on_the_foot_and_rides_on_the_keyboard() {
+        // (9 Dec, faceplate 8332971, owner-store-add) Studio's card of Add an app: its foot 12 over
+        // the keyboard's top edge, and 12 over the screen's foot while the keyboard is down
+        let kb = keyboard::TOP as f32 / fp::SCALE;
+        let top = studio::card_top(kb);
+        assert_eq!(top + studio::CARD_H + studio::CARD_GAP, kb);
+        assert_eq!(studio::card_top(H) + studio::CARD_H, H - 12.0);
+        // its field 134 under its top, Add app and Cancel 4 apart, 8 in from its sides and foot
+        assert_eq!(studio::card_field(top).1 - top, 134.0);
+        let (cancel, add) = (studio::card_key(top, 1), studio::card_key(top, 0));
+        assert_eq!((cancel.1 - add.1, cancel.0, cancel.1 + cancel.3 + 8.0), (67.0, studio::X + 8.0, top + studio::CARD_H));
+        // the default look keeps its sheet: grab, field and key over the keyboard, then on the foot
         let mut s = store();
         s.sheet_open = true;
-        // handoff/screens/store-add.json, with the keyboard up: grab 399, field 409, key 475
         s.typing = Some(Field::Address);
-        assert_eq!(s.sheet_parts(), (399.0, 409.0, 475.0));
-        assert_eq!(s.hit(180.0, 440.0), Target::SheetField);
-        assert_eq!(s.hit(180.0, 500.0), Target::SheetKey);
+        let (grab, field, key) = s.sheet_parts();
+        assert_eq!((field - grab, key - field), (10.0, 66.0));
+        assert_eq!(key, kb - screen().safe_bottom - Store::key_h());
+        assert_eq!(s.hit(180.0, field + 30.0), Target::SheetField);
+        assert_eq!(s.hit(180.0, key + 25.0), Target::SheetKey);
         assert_eq!(s.hit(180.0, 200.0), Target::Scrim);
         s.typing = None;
         assert_eq!(s.sheet_parts().2, 707.0);
         // 4 + 4 + 2 + 64 + 2 + 81 high, 12 from the foot, 8 beyond
         assert_eq!(s.sheet_travel(), 177.0);
     }
+
 
     #[test]
     fn a_fetch_is_remembered_until_the_application_is_here() {

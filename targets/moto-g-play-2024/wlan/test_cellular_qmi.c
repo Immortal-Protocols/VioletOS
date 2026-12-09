@@ -1413,6 +1413,7 @@ static void test_qmi_fsm_end_to_end(void)
     assert(st.state == FG_CELL_STATE_PROBING);
     assert(st.imei_valid && strcmp(st.imei, "354999110011223") == 0);
     assert(st.sim_state == FG_SIM_READY && st.slot_present == 1u);
+    assert(st.card_known == 1u); /* the card's status was read: the band may say "No SIM" when there is none */
     assert(st.iccid_valid && strcmp(st.iccid, "8901260021436587091") == 0);
     assert(st.imsi_valid && strcmp(st.imsi, "310260123456789") == 0);
     assert(strcmp(st.mcc, "310") == 0 && strcmp(st.mnc, "260") == 0 && st.mnc_len == 3u);
