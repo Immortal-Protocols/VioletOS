@@ -1,9 +1,16 @@
 //! Chess, against a friend on one handset or against the phone, as Faceplate draws it
-//! (os/apps/chess.js; HANDOFF 7, round 14 for the two bars, round 25 for the phone): Black's
-//! bar, the board, White's bar, centred in the height that is left; in the deck who the other
-//! side is (A friend · The phone) and New game. The rules are in rules.rs, how the phone
-//! plays in think.rs.
+//! (os/apps/chess.js; HANDOFF 7, round 14 for the two bars, round 25 for the phone, round 41
+//! for the figures drawn by hand and for Studio): Black's bar, the board, White's bar, centred
+//! in the height that is left; in the deck who the other side is (A friend · Violet) and New
+//! game. The rules are in rules.rs, how the phone plays in think.rs, the figures (the
+//! browser's own pixels) in pieces.rs.
+//!
+//! In Studio (the owner's phone) the board is a tile with a corner of 23 and squares of two
+//! greys, each side a row of 64 that is white while it waits and grey while it is to move,
+//! the choice of the other side Studio's switch of 56 and New game the black key of 63
+//! (chess.js, `[data-form="studio"]`; handoff/screens/owner-chess*.json).
 mod motion;
+mod pieces;
 mod rules;
 mod think;
 
@@ -26,8 +33,6 @@ use violet::{
 
 // ---------------------------------------------------------------- measures (chess.js)
 
-/// A piece on the board, as a share of its square (round 25: 82 %).
-const ON_SQUARE: f32 = 0.82;
 /// A dot of a figure, as a share of its pitch (the radius the reference draws).
 const FIG_DOT: f32 = 0.38;
 /// Dots across a figure (round 25: 13 × 13).
@@ -53,6 +58,43 @@ const BECOMES: [u8; 4] = *b"qrbn";
 /// The sheet's grab line, and how far beyond its own height it starts and ends (sheet.js).
 const GRAB: (f32, f32) = (space::S32, space::S4);
 const SHEET_BEYOND: f32 = space::S8;
+/// The setting that says how the figures are drawn (round 41: `sketch`, drawn by hand, the
+/// default; `dots`, the figures of before).
+const PIECES_SETTING: &str = "fp.chessPieces";
+
+/// (round 41) Studio's Chess, chess.js `[data-form="studio"]`: the board's light and dark
+/// squares and the one picked, the bars white while they wait and grey while it is their move,
+/// their print black at 56 % and black.
+mod studio_look {
+    use violet::Color;
+    pub const LIGHT: Color = 0xFFF4F4F4;
+    pub const DARK: Color = 0xFFDCDCDC;
+    pub const PICKED: Color = 0xFFC4C4C4;
+    pub const WAITS: Color = 0xFFFFFFFF;
+    pub const MOVES: Color = 0xFFF0F0F0;
+    /// The print of a bar that waits is black at 56 %, of the one to move black.
+    pub const INK_WAITS: f32 = 0.56;
+    pub const CORNER: f32 = 23.0;
+    pub const BAR: f32 = 64.0;
+    /// A bar's room left and right of what is in it.
+    pub const PAD: (f32, f32) = (16.0, 22.0);
+    /// The switch of who the other side is: Studio's fp-segmented (looks.css: 56 high, its
+    /// trough #F0F0F0 with a corner of 23, the thumb white with 19, 4 in).
+    pub const SWITCH: f32 = 56.0;
+    pub const TROUGH: Color = 0xFFF0F0F0;
+    pub const THUMB: Color = 0xFFFFFFFF;
+    pub const THUMB_CORNER: f32 = 19.0;
+    /// New game: `--fp-strong` black, pressed `--fp-strong-pressed`.
+    pub const KEY: Color = 0xFF000000;
+    pub const KEY_PRESSED: Color = 0xFF424242;
+    pub const ON_KEY: Color = 0xFFFFFFFF;
+    /// A busy lamp put out shows `--fp-line-strong`: ink 1 at 30 % in Studio.
+    pub const LINE_STRONG: f32 = 0.30;
+    /// Tabular figures of the clocks (font-variant-numeric: tabular-nums), in em: a figure and
+    /// the colon, as Inter sets them (measured in the browser: 9.078 and 3.766 at 14 px).
+    pub const FIGURE_EM: f32 = 9.078 / 14.0;
+    pub const COLON_EM: f32 = 3.766 / 14.0;
+}
 
 /// What a move made is felt as (chess.js `make`): the game over, a king in check, a piece
 /// taken, or a plain move.
@@ -80,42 +122,63 @@ struct Table {
     white: f32,
     seats: f32,
     new_game: f32,
-    /// The height of a bar and of New game; the side of a square.
+    /// The height of a bar; the side of a square.
     bar: f32,
     cell: f32,
+    /// Where the board and the bars stand across (Studio: 8 in, 344 wide; else the margin's
+    /// 12 and 336).
+    left: f32,
+    width: f32,
+    /// The heights of the choice of the other side and of New game.
+    seat_h: f32,
+    new_h: f32,
+    /// The gap between parts (`--fp-seam`; in Studio the owner's spacing).
+    gap: f32,
+    studio: bool,
 }
 
 fn table() -> Table {
-    let bar = fp::look().control_lg;
-    let new_game = H - safe_bottom() - bar;
-    let seats = new_game - layout::SEAM - size::CONTROL_MD;
+    let studio = fp::studio::on();
+    let (left, bar, seat_h, new_h, gap) = if studio {
+        (fp::studio::EDGE, studio_look::BAR, studio_look::SWITCH, fp::studio::KEY_H, fp::studio::gap())
+    } else {
+        (layout::MARGIN, fp::look().control_lg, size::CONTROL_MD, fp::look().control_lg, layout::SEAM)
+    };
+    let width = tokens::device::HANDSET.width - 2.0 * left;
+    let new_game = H - safe_bottom() - new_h;
+    let seats = new_game - gap - seat_h;
     // the display zone: 8 under the band, down to its own foot over the deck
-    let (top, foot) = (parts::TOP + space::S8, seats - layout::SEAM - layout::STACK_LG);
-    let high = bar + layout::SEAM + FULL + layout::SEAM + bar;
+    let (top, foot) = (parts::TOP + space::S8, seats - gap - layout::STACK_LG);
+    let high = bar + gap + width + gap + bar;
     let black = top + (foot - top - high) / 2.0;
-    let board = black + bar + layout::SEAM;
-    Table { black, board, white: board + FULL + layout::SEAM, seats, new_game, bar, cell: FULL / 8.0 }
+    let board = black + bar + gap;
+    Table { black, board, white: board + width + gap, seats, new_game, bar, cell: width / 8.0, left, width, seat_h, new_h, gap, studio }
 }
 
 impl Table {
     fn square(&self, x: f32, y: f32) -> Option<usize> {
-        let (left, top) = (layout::MARGIN, self.board);
-        ((left..left + FULL).contains(&x) && (top..top + FULL).contains(&y)).then(|| ((y - top) / self.cell) as usize * 8 + ((x - left) / self.cell) as usize)
+        let (left, top) = (self.left, self.board);
+        ((left..left + self.width).contains(&x) && (top..top + self.width).contains(&y)).then(|| ((y - top) / self.cell) as usize * 8 + ((x - left) / self.cell) as usize)
     }
 
     fn center(&self, sq: usize) -> (f32, f32) {
-        (layout::MARGIN + ((sq % 8) as f32 + 0.5) * self.cell, self.board + ((sq / 8) as f32 + 0.5) * self.cell)
+        (self.left + ((sq % 8) as f32 + 0.5) * self.cell, self.board + ((sq / 8) as f32 + 0.5) * self.cell)
     }
 
     /// The top of the row of pieces a pawn may become, and the side of one of its keys.
     fn becomes(&self, offset: f32) -> (f32, f32) {
         let key = fp::look().key;
-        (H - safe_bottom().max(layout::MARGIN) - key + offset, (FULL - 3.0 * layout::SEAM) / 4.0)
+        (H - safe_bottom().max(layout::MARGIN) - key + offset, (FULL - 3.0 * self.gap) / 4.0)
+    }
+
+    /// The gap under the sheet's grab line (`--fp-seam-tight`: 2, in Studio the owner's seam).
+    fn sheet_gap(&self) -> f32 {
+        if self.studio { self.gap } else { layout::SEAM_TIGHT }
     }
 
     /// How far the sheet travels to be gone.
     fn sheet_travel(&self) -> f32 {
-        GRAB.1 + space::S4 + layout::SEAM_TIGHT + fp::look().key + safe_bottom().max(layout::MARGIN) + SHEET_BEYOND
+        GRAB.1 + space::S4 + self.sheet_gap() + fp::look().key + safe_bottom().max(layout::MARGIN) + SHEET_BEYOND
     }
 }
 
@@ -132,7 +195,7 @@ type Rows = [&'static str; GRID];
 /// A figure in dots on a 9 by 9 matrix (`FIG` in chess.js at 6c4c3f4: round 30 brings back
 /// the nine-dot figures; round 25's finer ones on 13 are withdrawn), row by row from the top,
 /// '#' a dot.
-fn figure(piece: u8) -> Option<Rows> {
+fn dots_of(piece: u8) -> Option<Rows> {
     Some(match piece.to_ascii_lowercase() {
         b'p' => [".........", ".........", "....#....", "...###...", "...###...", "....#....", "...###...", "..#####..", ".#######."],
         b'r' => [".........", ".#.###.#.", ".#######.", "..#####..", "..#####..", "..#####..", "..#####..", ".#######.", "#########"],
@@ -157,7 +220,7 @@ fn dot(rows: &Rows, white: bool, x: i32, y: i32) -> bool {
 /// (device pixels). The canvas's own circle weighs a pixel by the distance of its middle,
 /// which leaves the outermost pixels of a lamp a shade short of its tone.
 fn disc(cv: &mut Canvas, cx: f32, cy: f32, r: f32, color: Color) {
-    const N: i32 = 4;
+    const N: i32 = 16;
     let reach = std::f32::consts::FRAC_1_SQRT_2;
     let clip = cv.clip();
     for y in ((cy - r).floor() as i32).max(clip.y0)..((cy + r).ceil() as i32).min(clip.y1) {
@@ -185,7 +248,7 @@ fn disc(cv: &mut Canvas, cx: f32, cy: f32, r: f32, color: Color) {
 /// middle. The box stands on whole device pixels, as the reference's browser sets a drawing;
 /// the dots in it do not.
 fn fig(cv: &mut Canvas, piece: u8, cx: f32, cy: f32, side: f32, scale: f32, color: Color) {
-    let Some(rows) = figure(piece) else { return };
+    let Some(rows) = dots_of(piece) else { return };
     let half = side * fp::SCALE / 2.0;
     let (mx, my) = ((cx * fp::SCALE - half).round() + half, (cy * fp::SCALE - half).round() + half);
     let pitch = side / GRID as f32 * scale * fp::SCALE;
@@ -197,6 +260,43 @@ fn fig(cv: &mut Canvas, piece: u8, cx: f32, cy: f32, side: f32, scale: f32, colo
             }
         }
     }
+}
+
+/// Draw a figure with its middle at (cx, cy) in a box `side` across, at `scale` of its size
+/// and `seen` of it (a taken piece going): drawn by hand, the browser's own pictures of it
+/// for this place (pieces.rs), or with `chessPieces: dots` in dots in `ink`, faded into
+/// `under`.
+#[allow(clippy::too_many_arguments)]
+fn figure(cv: &mut Canvas, dots: bool, set: pieces::Set, piece: u8, cx: f32, cy: f32, side: f32, scale: f32, ink: Color, seen: f32, under: Color) {
+    if dots {
+        fig(cv, piece, cx, cy, side, scale, blend(under, ink, seen));
+    } else if set == pieces::Set::Took {
+        // (what was taken is painted on whole pixels, as a box is: the reference's pawn under
+        // White's name at 551.5 stands from 552)
+        pieces::draw(cv, piece, fp::studio::on(), set, css(cx - side / 2.0), css(cy - side / 2.0), side, scale, seen);
+    } else {
+        pieces::draw(cv, piece, fp::studio::on(), set, cx - side / 2.0, cy - side / 2.0, side, scale, seen);
+    }
+}
+
+/// Where the browser paints a box that its layout puts at `v` (logical px): on the nearest
+/// whole logical pixel, a half rounded up (the reference's pictures: Studio's table centred at
+/// 100.5 is painted from 101). The figures are layers of their own and stand exactly where the
+/// layout puts them.
+fn css(v: f32) -> f32 {
+    (v + 0.5).floor()
+}
+
+/// A box as the browser paints it: its edges on whole logical pixels (`css`).
+fn painted(x: f32, y: f32, w: f32, h: f32) -> Rect {
+    let (x0, y0) = (css(x), css(y));
+    fp::bounds(x0, y0, css(x + w) - x0, css(y + h) - y0)
+}
+
+/// The side of a figure's box on the board: 82 % of a square (as the browser lays it out, on
+/// its grid of 1/64 px).
+fn on_square(cell: f32) -> f32 {
+    pieces::side_of(cell)
 }
 
 /// The scrim under the sheet, weighed as the reference's browser weighs it (both terms in
@@ -330,14 +430,25 @@ fn blink_next(since: Instant, now: Instant) -> Instant {
     since + Duration::from_millis((cycle * BLINK_MS + edge) as u64)
 }
 
+/// How long the phone waits before it thinks (PAUSE). On the Mac a scene may hold it in its
+/// thinking longer (CHESS_PAUSE, seconds), so that a picture of it thinking is not missed on a
+/// busy machine.
+fn pause() -> Duration {
+    #[cfg(target_os = "macos")]
+    if let Some(s) = std::env::var("CHESS_PAUSE").ok().and_then(|v| v.parse::<f32>().ok()) {
+        return Duration::from_secs_f32(s);
+    }
+    PAUSE
+}
+
 /// A seed for the phone's chances. On the Mac a scene may fix it (CHESS_SEED), so that a
-/// picture of the phone's answer can be made again.
+/// picture of the phone's answer can be made again; 0 holds its chances still (think.rs).
 fn seed() -> u64 {
     #[cfg(target_os = "macos")]
     if let Some(seed) = std::env::var("CHESS_SEED").ok().and_then(|v| v.parse().ok()) {
         return seed;
     }
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64)
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64).max(1)
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -386,6 +497,8 @@ struct Game {
     /// How far New game has gone down: on the spring `press`, down under the finger and back
     /// after it (fp-button, gesture.js `pressable`), not in one frame.
     presses: parts::Presses,
+    /// The figures in dots (`chessPieces: dots`) rather than drawn by hand.
+    dots: bool,
 }
 
 impl Game {
@@ -415,6 +528,7 @@ impl Game {
             sheet: Glide::at(0.0),
             pressed: false,
             presses: parts::Presses::default(),
+            dots: false,
         };
         game.lit = [Fade::at(game.lit_now(-1)), Fade::at(game.lit_now(1))];
         game
@@ -423,9 +537,9 @@ impl Game {
     /// A new game keeps who the other side is, and the bars change over as on any move. A
     /// move the phone is still thinking of is forgotten.
     fn fresh(&mut self) {
-        let (lit, seat) = (self.lit, self.seat);
+        let (lit, seat, dots) = (self.lit, self.seat, self.dots);
         let chance = std::mem::replace(&mut self.chance, think::Chance::new(1));
-        *self = Self { lit, seat, chance, ..Self::new(self.phone) };
+        *self = Self { lit, seat, chance, dots, ..Self::new(self.phone) };
     }
 
     /// Is it the phone's turn: it is the other side, Black is to move and has a move.
@@ -442,11 +556,13 @@ impl Game {
         }
         let reply = self.reply.get_or_insert(Reply { asked: now, thinking: None, answer: None });
         if reply.thinking.is_none() {
-            if now < reply.asked + PAUSE {
+            if now < reply.asked + pause() {
                 return false;
             }
             let (tx, rx) = mpsc::channel();
-            let (pos, seed) = (self.pos.clone(), (f64::from(self.chance.next()) * u64::MAX as f64) as u64);
+            // (the thread's own chances: held still when these are, else seeded from them)
+            let seed = if self.chance.still() { 0 } else { ((f64::from(self.chance.next()) * u64::MAX as f64) as u64).max(1) };
+            let pos = self.pos.clone();
             std::thread::spawn(move || {
                 let mut chance = think::Chance::new(seed);
                 let _ = tx.send(think::think(&pos, think::DEPTH, &mut || chance.next()));
@@ -481,7 +597,7 @@ impl Game {
         let reply = self.reply.as_ref().filter(|_| self.its_turn())?;
         let blink = blink_next(reply.asked, now);
         let part = match &reply.thinking {
-            None => reply.asked + PAUSE,
+            None => reply.asked + pause(),
             Some((_, _)) if reply.answer.is_none() => now + violet::frame::due(),
             Some((began, _)) => *began + LEAST,
         };
@@ -604,15 +720,15 @@ impl Game {
         let across = (layout::MARGIN..layout::MARGIN + FULL).contains(&x);
         if self.promotion.is_some() {
             let (top, key) = t.becomes(self.sheet.value);
-            let i = ((x - layout::MARGIN) / (key + layout::SEAM)) as usize;
+            let i = ((x - layout::MARGIN) / (key + t.gap)) as usize;
             return if across && (top..top + fp::look().key).contains(&y) && i < BECOMES.len() { Target::Become(i) } else { Target::Scrim };
         }
         if let Some(sq) = t.square(x, y) {
             // while the phone thinks the board takes no touch
             if self.its_turn() { Target::Nothing } else { Target::Board(sq) }
-        } else if across && (t.seats..t.seats + size::CONTROL_MD).contains(&y) {
+        } else if across && (t.seats..t.seats + t.seat_h).contains(&y) {
             Target::Other(parts::segment_at(x, layout::MARGIN, FULL, 2))
-        } else if across && (t.new_game..t.new_game + t.bar).contains(&y) {
+        } else if across && (t.new_game..t.new_game + t.new_h).contains(&y) {
             Target::NewGame
         } else {
             Target::Nothing
@@ -677,15 +793,19 @@ impl Game {
 
 // ---------------------------------------------------------------- drawing
 
-/// What a side is called: White and Black between friends; against the phone, You and The phone.
+/// What a side is called: White and Black between friends; against the phone, You and Violet
+/// (round 41: the phone is Violet).
 fn name(phone: bool, side_id: i8) -> &'static str {
     match (phone, side_id > 0) {
         (false, true) => "White",
         (false, false) => "Black",
         (true, true) => "You",
-        (true, false) => "The phone",
+        (true, false) => "Violet",
     }
 }
+
+/// Who the other side may be, in the deck (chess.js: `options="A friend,Violet"`).
+const OTHERS: [&str; 2] = ["A friend", "Violet"];
 
 /// The word at the right of a side's bar, before its clock.
 fn word(g: &Game, side_id: i8) -> &'static str {
@@ -701,73 +821,188 @@ fn word(g: &Game, side_id: i8) -> &'static str {
     }
 }
 
-fn draw_bar(g: &Game, cv: &mut Canvas, f: &Typography, side_id: i8, t: &Table, y: f32) {
+/// The lamp of a side's bar: the side to move `now` (busy while the phone thinks: ink, put out
+/// in the middle of each second), the winner `on`, else off. `fill` is the bar's tone under it.
+fn lamp_tone(g: &Game, side_id: i8, fill: Color) -> Color {
     let bx = fp::b();
     let mine = g.pos.turn == side_id;
     let (over, check) = (g.over(), g.pos.check(g.pos.turn));
+    let on = if over { !mine && check } else { mine };
+    let busy = g.reply.as_ref().filter(|_| on && !over && g.its_turn() && side_id < 0);
+    // what a busy lamp shows put out: `--fp-line-strong` over the bar
+    let out = if fp::studio::on() { blend(fill, bx.ink_1, studio_look::LINE_STRONG) } else { blend(fill, bx.line_strong | 0xff00_0000, ((bx.line_strong >> 24) & 0xff) as f32 / 255.0) };
+    match (on, over, busy) {
+        (true, false, Some(reply)) if !blink_lit(reply.asked.elapsed().as_millis()) => out,
+        (true, false, Some(_)) => bx.ink_1,
+        (true, true, _) => bx.active,
+        (true, false, None) => bx.accent,
+        _ => bx.lamp_off,
+    }
+}
+
+/// A lamp of 10 whose box's top-left the layout puts at (x, y): painted on whole pixels.
+fn draw_lamp(cv: &mut Canvas, x: f32, y: f32, tone: Color) {
+    let r = size::LAMP_MD / 2.0;
+    disc(cv, (css(x) + r) * fp::SCALE, (css(y) + r) * fp::SCALE, r * fp::SCALE, tone);
+}
+
+/// What a side has taken, the heaviest first, and by how much it leads.
+fn took(g: &Game, side_id: i8) -> (Vec<u8>, i32) {
+    let took: Vec<u8> = g.captured.iter().copied().filter(|p| side(*p) == -side_id).collect();
+    let lead: i32 = g.captured.iter().map(|p| -i32::from(side(*p) * side_id) * ((rules::worth(*p) as f32 / 100.0).round() as i32)).sum();
+    (took, lead)
+}
+
+fn clock_text(g: &Game, side_id: i8) -> String {
+    let seconds = g.clock(side_id).as_secs();
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+fn draw_bar(g: &Game, cv: &mut Canvas, f: &Typography, side_id: i8, t: &Table, y: f32) {
+    if t.studio {
+        return draw_bar_studio(g, cv, f, side_id, t, y);
+    }
+    let bx = fp::b();
     let fade = g.lit[(side_id > 0) as usize];
     // both players have a box: the one who waits lies in a recess, the one to move is lit
     let lit = fade.value();
     let ink = blend(bx.ink_2, bx.ink_1, lit);
     let fill = blend(bx.recess, bx.key, lit);
-    fp::plate(cv, fp::bounds(layout::MARGIN, y, FULL, t.bar), fill);
+    fp::plate(cv, painted(t.left, y, t.width, t.bar), fill);
     let king = if side_id > 0 { b'K' } else { b'k' };
-    let left = layout::MARGIN + layout::PAD;
-    fig(cv, king, left + space::S32 / 2.0, y + t.bar / 2.0, space::S32, 1.0, ink);
+    let left = t.left + layout::PAD;
+    figure(cv, g.dots, pieces::Set::Bar, king, left + space::S32 / 2.0, y + t.bar / 2.0, space::S32, 1.0, ink, 1.0, fill);
     // the name over what the side has taken, the heaviest first, and by how much it leads
     let label = fp::t().label;
     let name = Style { weight: if fade.to > 0.0 { NAME_LIT } else { label.weight }, ..label };
     let text = left + space::S32 + space::S12;
     let top = y + (t.bar - (label.line + space::S2 + space::S16)) / 2.0;
     f.label(cv, name, self::name(g.phone, side_id), text, top, ink);
-    let took: Vec<u8> = g.captured.iter().copied().filter(|p| side(*p) == -side_id).collect();
-    let lead: i32 = g.captured.iter().map(|p| -i32::from(side(*p) * side_id) * ((rules::worth(*p) as f32 / 100.0).round() as i32)).sum();
+    let (took, lead) = took(g, side_id);
     let row = top + label.line + space::S2;
     let step = space::S16 - space::S4;
     for (i, p) in took.iter().enumerate() {
-        fig(cv, *p, text + space::S16 / 2.0 + step * i as f32, row + space::S16 / 2.0, space::S16, 1.0, bx.ink_2);
+        figure(cv, g.dots, pieces::Set::Took, *p, text + space::S16 / 2.0 + step * i as f32, row + space::S16 / 2.0, space::S16, 1.0, bx.ink_2, 1.0, fill);
     }
     let fine = fp::t().fine;
     if lead > 0 {
         f.label(cv, fine, &format!("+{lead}"), text + step * took.len() as f32 + space::S12, row + (space::S16 - fine.line) / 2.0, bx.ink_2);
     }
     // at the right: a word when there is one, the clock, the lamp
-    let lamp = layout::MARGIN + FULL - layout::PAD_LG - size::LAMP_MD;
-    let on = if over { !mine && check } else { mine };
-    // the phone's lamp is busy while it is its move: ink, put out in the middle of each second
-    let busy = g.reply.as_ref().filter(|_| on && !over && g.its_turn() && side_id < 0);
-    let tone = match (on, over, busy) {
-        (true, false, Some(reply)) if !blink_lit(reply.asked.elapsed().as_millis()) => blend(fill, bx.line_strong | 0xff00_0000, ((bx.line_strong >> 24) & 0xff) as f32 / 255.0),
-        (true, false, Some(_)) => bx.ink_1,
-        (true, true, _) => bx.active,
-        (true, false, None) => bx.accent,
-        _ => bx.lamp_off,
-    };
-    disc(cv, (lamp + size::LAMP_MD / 2.0) * fp::SCALE, (y + t.bar / 2.0) * fp::SCALE, size::LAMP_MD / 2.0 * fp::SCALE, tone);
-    let seconds = g.clock(side_id).as_secs();
-    let clock = format!("{}:{:02}", seconds / 60, seconds % 60);
+    let lamp = t.left + t.width - layout::PAD_LG - size::LAMP_MD;
+    draw_lamp(cv, lamp, y + (t.bar - size::LAMP_MD) / 2.0, lamp_tone(g, side_id, fill));
+    let clock = clock_text(g, side_id);
     let data = fp::t().data;
     let clock_x = lamp - space::S8 - f.width(data, &clock);
     f.label(cv, data, &clock, clock_x, y + (t.bar - data.line) / 2.0, ink);
     f.label_end(cv, fine, word(g, side_id), clock_x - space::S12, y + (t.bar - fine.line) / 2.0, bx.ink_2);
 }
 
+/// Figures set in tabular figures (`font-variant-numeric: tabular-nums`): each figure, and the
+/// colon, in a cell of its own width, the glyph in its middle, as Inter's tabular forms are.
+/// Its width.
+fn tabular_width(style: Style, text: &str) -> f32 {
+    text.chars().map(|c| if c.is_ascii_digit() { studio_look::FIGURE_EM } else { studio_look::COLON_EM } * style.size).sum()
+}
+
+fn tabular(cv: &mut Canvas, f: &Typography, style: Style, text: &str, x: f32, top: f32, ink: Color) {
+    let mut at = x;
+    let mut one = [0u8; 4];
+    for c in text.chars() {
+        let cell = if c.is_ascii_digit() { studio_look::FIGURE_EM } else { studio_look::COLON_EM } * style.size;
+        let glyph = c.encode_utf8(&mut one);
+        f.label(cv, style, glyph, at + (cell - f.width(style, glyph)) / 2.0, top, ink);
+        at += cell;
+    }
+}
+
+/// (round 41) A side's bar in Studio: a row of 64 with a corner of 23, white while it waits and
+/// #F0F0F0 while it is to move (the change over the base duration, as before), its print black
+/// at 56 % and black; the king 32, the name, under it what was taken (16) and the lead, at the
+/// right the word, the clock in tabular figures and the lamp, 22 from its end.
+fn draw_bar_studio(g: &Game, cv: &mut Canvas, f: &Typography, side_id: i8, t: &Table, y: f32) {
+    let bx = fp::b();
+    let lit = g.lit[(side_id > 0) as usize].value();
+    let fill = blend(studio_look::WAITS, studio_look::MOVES, lit);
+    let alpha = studio_look::INK_WAITS + (1.0 - studio_look::INK_WAITS) * lit;
+    let ink = (((alpha * 255.0).round() as u32) << 24) | (fp::studio::INK & 0x00ff_ffff);
+    cv.round_rect(painted(t.left, y, t.width, t.bar), studio_look::CORNER * fp::SCALE, fill);
+    let king = if side_id > 0 { b'K' } else { b'k' };
+    let left = t.left + studio_look::PAD.0;
+    figure(cv, g.dots, pieces::Set::Bar, king, left + space::S32 / 2.0, y + t.bar / 2.0, space::S32, 1.0, blend(fill, fp::studio::INK, alpha), 1.0, fill);
+    let label = fp::t().label;
+    let text = left + space::S32 + space::S12;
+    let top = y + (t.bar - (label.line + space::S2 + space::S16)) / 2.0;
+    f.label(cv, label, self::name(g.phone, side_id), text, top, ink);
+    let (took, lead) = took(g, side_id);
+    let row = top + label.line + space::S2;
+    let step = space::S16 - space::S4;
+    for (i, p) in took.iter().enumerate() {
+        figure(cv, g.dots, pieces::Set::Took, *p, text + space::S16 / 2.0 + step * i as f32, row + space::S16 / 2.0, space::S16, 1.0, bx.ink_2, 1.0, fill);
+    }
+    let fine = fp::t().fine;
+    if lead > 0 {
+        f.label(cv, fine, &format!("+{lead}"), text + step * took.len() as f32 + space::S12, row + (space::S16 - fine.line) / 2.0, bx.ink_2);
+    }
+    let lamp = t.left + t.width - studio_look::PAD.1 - size::LAMP_MD;
+    draw_lamp(cv, lamp, y + (t.bar - size::LAMP_MD) / 2.0, lamp_tone(g, side_id, fill));
+    let clock = clock_text(g, side_id);
+    let style = Style { tracking_em: 0.0, ..label };
+    let clock_x = lamp - space::S8 - tabular_width(style, &clock);
+    tabular(cv, f, style, &clock, clock_x, y + (t.bar - style.line) / 2.0, ink);
+    f.label_end(cv, fine, word(g, side_id), clock_x - space::S12, y + (t.bar - fine.line) / 2.0, bx.ink_2);
+}
+
 /// The tone of a square as it is now.
 fn square_tone(g: &Game, sq: usize, king: Option<usize>) -> Color {
     let bx = fp::b();
+    let studio = fp::studio::on();
+    let dark_square = (sq % 8 + sq / 8) % 2 == 1;
+    if studio {
+        // (round 41, chess.js in Studio: the picked square's grey and the dark squares' outweigh
+        // the last move's tones, `[data-form="studio"] .ch-sq[data-from]` and `[data-dark]`
+        // against `.ch-sq[data-last]`: the last move shows on the light squares only)
+        return match g.last.filter(|_| king != Some(sq)) {
+            _ if g.picked == Some(sq) => studio_look::PICKED,
+            _ if dark_square => studio_look::DARK,
+            Some(m) if m.to == sq => blend(bx.key, bx.accent, LAST_TO),
+            Some(m) if m.from == sq => blend(bx.key, bx.accent, LAST_FROM),
+            _ => studio_look::LIGHT,
+        };
+    }
+    let (light, dark, picked) = (bx.key, bx.level_soft, bx.level);
     // (a king in check keeps its square; the last move comes before the piece that is picked)
     match g.last.filter(|_| king != Some(sq)) {
         Some(m) if m.to == sq => blend(bx.key, bx.accent, LAST_TO),
         Some(m) if m.from == sq => blend(bx.key, bx.accent, LAST_FROM),
-        _ if g.picked == Some(sq) => bx.level,
-        _ if (sq % 8 + sq / 8) % 2 == 1 => bx.level_soft,
-        _ => bx.key,
+        _ if g.picked == Some(sq) => picked,
+        _ if dark_square => dark,
+        _ => light,
+    }
+}
+
+/// Studio's board is a tile with a corner of 23 (`overflow: hidden`): what stands outside its
+/// corners is the page again, cut as a rounded rectangle is.
+fn round_board(cv: &mut Canvas, t: &Table, page: Color) {
+    let s = fp::SCALE;
+    let r = studio_look::CORNER * s;
+    let (x0, y0) = (css(t.left) * s, css(t.board) * s);
+    let (x1, y1) = (css(t.left + t.width) * s, css(t.board + t.width) * s);
+    let ri = r.ceil() as i32;
+    for (cx, cy, xs, ys) in [(x0 + r, y0 + r, x0 as i32, y0 as i32), (x1 - r, y0 + r, x1 as i32 - ri, y0 as i32), (x0 + r, y1 - r, x0 as i32, y1 as i32 - ri), (x1 - r, y1 - r, x1 as i32 - ri, y1 as i32 - ri)] {
+        for y in ys..ys + ri {
+            for x in xs..xs + ri {
+                let d = ((x as f32 + 0.5 - cx).powi(2) + (y as f32 + 0.5 - cy).powi(2)).sqrt() - r;
+                // the share of the pixel outside the corner's arc
+                cv.blend(x, y, page, (d + 0.5).clamp(0.0, 1.0));
+            }
+        }
     }
 }
 
 fn draw_board(g: &Game, cv: &mut Canvas, t: &Table) {
     let bx = fp::b();
-    let piece_side = t.cell * ON_SQUARE;
+    let piece_side = on_square(t.cell);
     let king = g.pos.check(g.pos.turn).then(|| g.pos.board.iter().position(|&p| p.to_ascii_lowercase() == b'k' && side(p) == g.pos.turn)).flatten();
     // the square under the finger while a piece is carried
     let under = g.carry.and_then(|(x, y)| t.square(x, y));
@@ -775,26 +1010,33 @@ fn draw_board(g: &Game, cv: &mut Canvas, t: &Table) {
     for (sq, &piece) in g.pos.board.iter().enumerate() {
         let (cx, cy) = t.center(sq);
         let (x, y) = (cx - t.cell / 2.0, cy - t.cell / 2.0);
-        cv.fill(fp::bounds(x, y, t.cell, t.cell), square_tone(g, sq, king));
+        let tone = square_tone(g, sq, king);
+        cv.fill(painted(x, y, t.cell, t.cell), tone);
         // where the picked piece may go: a point, or a bar over a piece that would be taken
         if let (Some(from), true) = (g.picked, g.targets().any(|m| m.to == sq)) {
             let last = g.last.is_some_and(|m| m.from == sq || m.to == sq) && king != Some(sq);
-            let tone = if last { bx.ink_1 } else { bx.accent };
+            let point = if last { bx.ink_1 } else { bx.accent };
             let k = motion::pop(opened, motion::far(from, sq)) * if under == Some(sq) { motion::POP_UNDER } else { 1.0 };
             if piece == b'.' {
-                disc(cv, cx * fp::SCALE, cy * fp::SCALE, space::S8 / 2.0 * k * fp::SCALE, tone);
+                // a disc of 8 in the middle of its square, painted on whole pixels, grown round its middle
+                let (px, py) = (css(cx - space::S4) + space::S4, css(cy - space::S4) + space::S4);
+                disc(cv, px * fp::SCALE, py * fp::SCALE, space::S8 / 2.0 * k * fp::SCALE, point);
             } else if k > 0.0 {
-                let (w, h) = (t.cell * (1.0 - 2.0 * TAKE_INSET) * k, space::S4 * k);
-                fp::inner(cv, fp::bounds(cx - w / 2.0, y + space::S2 + (space::S4 - h) / 2.0, w, h), tone);
+                // a bar of 4 over the piece, 2 under the square's top, 22 % in from either side
+                let full = painted(x + t.cell * TAKE_INSET, y + space::S2, t.cell * (1.0 - 2.0 * TAKE_INSET), space::S4);
+                let (mx, my) = ((full.x0 + full.x1) as f32 / 2.0, (full.y0 + full.y1) as f32 / 2.0);
+                let (w, h) = ((full.x1 - full.x0) as f32 * k, (full.y1 - full.y0) as f32 * k);
+                let bar = Rect::new((mx - w / 2.0).round() as i32, (my - h / 2.0).round() as i32, (mx + w / 2.0).round() as i32, (my + h / 2.0).round() as i32);
+                cv.round_rect(bar, fp::look().corner.inner * fp::SCALE, point);
             }
         }
         let afloat = (g.carry.is_some() && g.picked == Some(sq)) || g.flights.iter().any(|f| f.sq == sq) || g.back.is_some_and(|f| f.sq == sq);
         if !afloat {
-            fig(cv, piece, cx, cy, piece_side, 1.0, bx.ink_1);
+            figure(cv, g.dots, pieces::Set::Board, piece, cx, cy, piece_side, 1.0, bx.ink_1, 1.0, tone);
         }
         if king == Some(sq) {
             // a king in check: an accent mark across the foot of its square
-            fp::inner(cv, fp::bounds(x + space::S4, y + t.cell - space::S2 - space::S2, t.cell - 2.0 * space::S4, space::S2), bx.accent);
+            cv.round_rect(painted(x + space::S4, y + t.cell - space::S2 - space::S2, t.cell - 2.0 * space::S4, space::S2), fp::look().corner.inner * fp::SCALE, bx.accent);
         }
     }
     // what is on its way stands over the board
@@ -807,21 +1049,24 @@ fn draw_board(g: &Game, cv: &mut Canvas, t: &Table) {
         } else {
             motion::glide(ms(flight.at), flight.lift).unwrap_or((0.0, 1.0))
         };
-        fig(cv, piece, cx + (flight.from.0 - cx) * to_go, cy + (flight.from.1 - cy) * to_go, piece_side, scale, bx.ink_1);
+        figure(cv, g.dots, pieces::Set::Board, piece, cx + (flight.from.0 - cx) * to_go, cy + (flight.from.1 - cy) * to_go, piece_side, scale, bx.ink_1, 1.0, bx.ink_1);
     }
     // let go elsewhere: back to its square on `move`, from the hand's speed
     if let Some(b) = g.back {
-        fig(cv, g.pos.board[b.sq], b.x.value, b.y.value, piece_side, b.scale.value, bx.ink_1);
+        figure(cv, g.dots, pieces::Set::Board, g.pos.board[b.sq], b.x.value, b.y.value, piece_side, b.scale.value, bx.ink_1, 1.0, bx.ink_1);
     }
     if let Some(gone) = g.taken {
         if let Some((scale, seen)) = motion::taken(ms(gone.at), gone.waits) {
             let (cx, cy) = t.center(gone.sq);
-            fig(cv, gone.piece, cx, cy, piece_side, scale, blend(square_tone(g, gone.sq, king), bx.ink_1, seen));
+            figure(cv, g.dots, pieces::Set::Board, gone.piece, cx, cy, piece_side, scale, bx.ink_1, seen, square_tone(g, gone.sq, king));
         }
     }
     if let (Some(sq), Some((x, y))) = (g.picked, g.carry) {
         let piece = g.pos.board[sq];
-        fig(cv, piece, x, y - motion::CARRY_LIFT, piece_side, motion::CARRY_SCALE, bx.ink_1);
+        figure(cv, g.dots, pieces::Set::Board, piece, x, y - motion::CARRY_LIFT, piece_side, motion::CARRY_SCALE, bx.ink_1, 1.0, bx.ink_1);
+    }
+    if t.studio {
+        round_board(cv, t, fp::g().chassis);
     }
 }
 
@@ -832,15 +1077,39 @@ fn draw_sheet(g: &Game, cv: &mut Canvas, t: &Table) {
     veil(cv, cv.bounds(), gr.scrim, shown);
     let (top, key) = t.becomes(g.sheet.value);
     let high = fp::look().key;
-    let grab = top - layout::SEAM_TIGHT - space::S4 - GRAB.1;
+    let grab = top - t.sheet_gap() - space::S4 - GRAB.1;
     cv.round_rect_alpha(fp::bounds((tokens::device::HANDSET.width - GRAB.0) / 2.0, grab, GRAB.0, GRAB.1), fp::look().corner.inner * fp::SCALE, bx.key, shown);
     // (the side that moved is the one whose pawn it is; after the choice the turn has passed)
     let white = g.promotion.map_or(g.pos.turn < 0, |_| g.pos.turn > 0);
     for (i, piece) in BECOMES.iter().enumerate() {
-        let x = layout::MARGIN + i as f32 * (key + layout::SEAM);
+        let x = layout::MARGIN + i as f32 * (key + t.gap);
         fp::plate(cv, fp::bounds(x, top, key, high), bx.key);
-        fig(cv, if white { piece.to_ascii_uppercase() } else { *piece }, x + key / 2.0, top + high / 2.0, size::CONTROL_MD, 1.0, bx.ink_1);
+        figure(cv, g.dots, pieces::Set::Pick, if white { piece.to_ascii_uppercase() } else { *piece }, x + key / 2.0, top + high / 2.0, size::CONTROL_MD, 1.0, bx.ink_1, 1.0, bx.key);
     }
+}
+
+/// (round 41) The deck in Studio: who the other side is as Studio's switch (a trough of 56,
+/// #F0F0F0, corner 23; the thumb white, 19, 4 in, gliding; the word chosen ink 1, the other
+/// ink 2), and New game the black key of 63 with a corner of 19, its word 14/20 in white.
+fn draw_deck_studio(g: &Game, cv: &mut Canvas, f: &Typography, t: &Table) {
+    let bx = fp::b();
+    let (x, w, h) = (layout::MARGIN, FULL, t.seat_h);
+    cv.round_rect(fp::studio::rect(x, t.seats, w, h), studio_look::CORNER * fp::SCALE, studio_look::TROUGH);
+    let cell = (w - 2.0 * space::S4) / OTHERS.len() as f32;
+    cv.round_rect(fp::studio::rect(x + space::S4 + g.seat.value * cell, t.seats + space::S4, cell, h - 2.0 * space::S4), studio_look::THUMB_CORNER * fp::SCALE, studio_look::THUMB);
+    let label = fp::t().label;
+    for (i, word) in OTHERS.iter().enumerate() {
+        let left = x + space::S4 + i as f32 * cell;
+        f.label_mid(cv, label, word, left, left + cell, t.seats + (h - label.line) / 2.0, if i == g.phone as usize { bx.ink_1 } else { bx.ink_2 });
+    }
+    // New game, gone down `travel` on the spring `press`, its word with it
+    let travel = g.presses.travel(0, g.pressed);
+    let (y, hk) = (t.new_game, t.new_h);
+    let fill = if g.pressed { studio_look::KEY_PRESSED } else { studio_look::KEY };
+    cv.round_rect(fp::studio::rect(x + travel, y + travel, w - 2.0 * travel, hk - 2.0 * travel), fp::studio::KEY_RADIUS * fp::SCALE, fill);
+    let k = (hk - 2.0 * travel) / hk;
+    let style = Style { size: label.size * k, line: label.line * k, ..label };
+    f.label_mid(cv, style, "New game", x, x + w, y + (hk - style.line) / 2.0, studio_look::ON_KEY);
 }
 
 fn draw(g: &Game, cv: &mut Canvas, f: &Typography) {
@@ -849,8 +1118,12 @@ fn draw(g: &Game, cv: &mut Canvas, f: &Typography) {
     draw_bar(g, cv, f, -1, &t, t.black);
     draw_board(g, cv, &t);
     draw_bar(g, cv, f, 1, &t, t.white);
-    parts::segmented(cv, f, layout::MARGIN, t.seats, FULL, &["A friend", "The phone"], g.seat.value, g.phone as usize, false);
-    parts::key_moving(cv, f, layout::MARGIN, t.new_game, FULL, t.bar, "New game", None, Tone::Strong, g.pressed, g.presses.travel(0, g.pressed));
+    if t.studio {
+        draw_deck_studio(g, cv, f, &t);
+    } else {
+        parts::segmented(cv, f, layout::MARGIN, t.seats, FULL, &OTHERS, g.seat.value, g.phone as usize, false);
+        parts::key_moving(cv, f, layout::MARGIN, t.new_game, FULL, t.new_h, "New game", None, Tone::Strong, g.pressed, g.presses.travel(0, g.pressed));
+    }
     fp::home_indicator(cv);
     if g.sheet_shown {
         draw_sheet(g, cv, &t);
@@ -861,8 +1134,10 @@ fn main() {
     let mut screen = Screen::open().expect("display");
     let events = violet::events().expect("touch");
     let fonts = Typography::load();
-    // who the other side is, as it was chosen last
+    // who the other side is, as it was chosen last; how the figures are drawn
     let mut game = Game::new(violet::sys(&format!("get {PHONE_SETTING}")).trim() == "on");
+    let dots = || violet::sys(&format!("get {PIECES_SETTING}")).trim() == "dots";
+    game.dots = dots();
     let mut cv = screen.canvas();
     let mut active = true;
     let mut down: Option<(f32, f32, Target)> = None;
@@ -918,6 +1193,7 @@ fn main() {
             if event.focus_gained() {
                 active = true;
                 fp::refresh();
+                game.dots = dots();
                 dirty = true;
             } else if event.value == device::FOCUS_LOST {
                 active = false;
@@ -992,11 +1268,44 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use violet::faceplate::look::{settings_from, wear};
+    use violet::faceplate::look::{hold_worn, settings_from, wear, PHONE_BASE};
 
-    fn game() -> Game {
-        wear(settings_from(&[]));
-        Game::new(false)
+    /// The look is one for the whole process: a test holds it while it runs (`hold_worn`), so
+    /// one that wears Studio and one that wears Faceplate's own form never meet. A test that
+    /// starts a second game already holds it.
+    struct Worn(Option<std::sync::MutexGuard<'static, ()>>);
+
+    thread_local! {
+        static HOLDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    impl Drop for Worn {
+        fn drop(&mut self) {
+            if self.0.is_some() {
+                HOLDING.with(|h| h.set(false));
+            }
+        }
+    }
+
+    fn worn(pairs: &[(&str, &str)]) -> Worn {
+        let held = (!HOLDING.with(|h| h.get())).then(|| {
+            let guard = hold_worn();
+            HOLDING.with(|h| h.set(true));
+            guard
+        });
+        wear(settings_from(pairs));
+        Worn(held)
+    }
+
+    fn game() -> (Game, Worn) {
+        let held = worn(&[]);
+        (Game::new(false), held)
+    }
+
+    /// A game on the owner's phone: Studio (look.rs PHONE_BASE).
+    fn studio_game() -> (Game, Worn) {
+        let held = worn(PHONE_BASE);
+        (Game::new(false), held)
     }
 
     fn at(name: &str) -> usize {
@@ -1017,7 +1326,7 @@ mod tests {
     /// frames run while it moves, none once it rests.
     #[test]
     fn new_game_goes_down_and_back_on_the_press_spring_and_then_rests() {
-        let mut g = game();
+        let (mut g, _worn) = game();
         let f = Typography::load();
         let mut cv = Canvas::new(violet::W, violet::H);
         draw(&g, &mut cv, &f);
@@ -1066,7 +1375,7 @@ mod tests {
 
     #[test]
     fn the_table_stands_where_the_reference_measures_it() {
-        wear(settings_from(&[]));
+        let _worn = worn(&[]);
         // handoff/screens/chess.json: Black's bar 108, the board 176, White's bar 516, the deck 672 and 724
         let t = table();
         assert_eq!((t.black, t.board, t.white, t.seats, t.new_game), (108.0, 176.0, 516.0, 672.0, 724.0));
@@ -1080,13 +1389,13 @@ mod tests {
 
     #[test]
     fn the_bar_of_the_side_to_move_is_lit_and_at_the_end_the_winners() {
-        let mut g = game();
+        let (mut g, _worn) = game();
         assert_eq!((g.lit_now(1), g.lit_now(-1)), (1.0, 0.0));
         g.select(at("e2"));
         g.select(at("e4"));
         assert_eq!((g.lit_now(1), g.lit_now(-1)), (0.0, 1.0));
         // the fool's mate: f3 e5 g4 Qh4
-        let mut g = game();
+        let (mut g, _worn) = game();
         for (from, to) in [("f2", "f3"), ("e7", "e5"), ("g2", "g4"), ("d8", "h4")] {
             g.select(at(from));
             g.select(at(to));
@@ -1097,7 +1406,7 @@ mod tests {
 
     #[test]
     fn a_touch_picks_a_piece_and_a_second_moves_it() {
-        let mut g = game();
+        let (mut g, _worn) = game();
         g.select(at("e2"));
         assert_eq!(g.picked, Some(at("e2")));
         assert_eq!(g.targets().map(|m| m.to).collect::<Vec<_>>(), vec![at("e3"), at("e4")]);
@@ -1117,7 +1426,7 @@ mod tests {
     fn a_piece_lifted_ticks_and_a_move_is_felt_by_what_it_does() {
         use violet::faceplate::feel;
         feel::record(true);
-        let mut g = game();
+        let (mut g, _worn) = game();
         g.select(at("e2"));
         assert_eq!(feel::take(), ["tick"]);
         g.select(at("e4"));
@@ -1131,7 +1440,7 @@ mod tests {
         }
         assert_eq!(felt, ["tick", "press", "tick", "commit"]);
         // the fool's mate ends in success
-        let mut g = game();
+        let (mut g, _worn) = game();
         for (from, to) in [("f2", "f3"), ("e7", "e5"), ("g2", "g4"), ("d8", "h4")] {
             g.select(at(from));
             g.select(at(to));
@@ -1149,7 +1458,7 @@ mod tests {
 
     #[test]
     fn what_is_taken_is_kept_and_glides_away() {
-        let mut g = game();
+        let (mut g, _worn) = game();
         for (from, to) in [("e2", "e4"), ("d7", "d5"), ("e4", "d5")] {
             g.select(at(from));
             g.select(at(to));
@@ -1165,7 +1474,7 @@ mod tests {
     #[test]
     fn in_castling_the_rook_glides_too() {
         let king = |from: &str, to: &str| {
-            let mut g = game();
+            let (mut g, _worn) = game();
             set(&mut g, &[("a8", b'r'), ("e8", b'k'), ("h8", b'r'), ("a1", b'R'), ("e1", b'K'), ("h1", b'R')]);
             let m = g.legal.iter().copied().find(|m| m.from == at(from) && m.to == at(to)).expect("castling is legal");
             (rook_of(g.pos.board[m.from], m), m)
@@ -1180,7 +1489,7 @@ mod tests {
 
     #[test]
     fn white_is_the_outline_of_the_black_figure() {
-        let rook = figure(b'r').unwrap();
+        let rook = dots_of(b'r').unwrap();
         // the middle of the rook's body is lit all round: black draws it, white leaves it out
         assert!(dot(&rook, false, 4, 7));
         assert!(!dot(&rook, true, 4, 7));
@@ -1194,14 +1503,14 @@ mod tests {
         // round 30: the nine-dot figures again (round 25's thirteen are withdrawn)
         assert_eq!(GRID, 9);
         for piece in *b"prnbqk" {
-            let rows = figure(piece).unwrap();
+            let rows = dots_of(piece).unwrap();
             assert!(rows.iter().all(|r| r.len() == GRID), "{}", piece as char);
             // every figure stands on its foot: the last row is lit
             assert!(rows[GRID - 1].contains('#'));
         }
         // the king's cross: one dot at the top, in the middle
-        assert_eq!(figure(b'k').unwrap()[0], "....#....");
-        assert!(figure(b'x').is_none());
+        assert_eq!(dots_of(b'k').unwrap()[0], "....#....");
+        assert!(dots_of(b'x').is_none());
     }
 
     /// Make a move by two touches, as a player does.
@@ -1225,10 +1534,10 @@ mod tests {
 
     #[test]
     fn the_other_side_is_a_friend_or_the_phone() {
-        let mut g = game();
+        let (mut g, _worn) = game();
         assert_eq!((name(false, 1), name(false, -1)), ("White", "Black"));
-        assert_eq!((name(true, 1), name(true, -1)), ("You", "The phone"));
-        // the deck: A friend at the left, The phone at the right (handoff/screens/chess-phone.json)
+        assert_eq!((name(true, 1), name(true, -1)), ("You", "Violet"));
+        // the deck: A friend at the left, Violet at the right (handoff/screens/chess-phone.json)
         let t = table();
         assert_eq!(g.hit(96.0, t.seats + 24.0), Target::Other(0));
         assert_eq!(g.hit(262.0, t.seats + 24.0), Target::Other(1));
@@ -1241,7 +1550,7 @@ mod tests {
 
     #[test]
     fn the_phone_waits_thinks_and_answers_no_sooner_than_it_should() {
-        let mut g = game();
+        let (mut g, _worn) = game();
         g.phone = true;
         touch(&mut g, "e2", "e4");
         assert!(g.its_turn());
@@ -1272,7 +1581,7 @@ mod tests {
 
     #[test]
     fn a_new_game_or_a_friend_forgets_the_move_the_phone_was_finding() {
-        let mut g = game();
+        let (mut g, _worn) = game();
         g.phone = true;
         touch(&mut g, "e2", "e4");
         let asked = Instant::now();
@@ -1311,7 +1620,7 @@ mod tests {
 
     #[test]
     fn while_the_phone_thinks_only_its_lamp_and_the_clocks_ask_for_a_drawing() {
-        let mut g = game();
+        let (mut g, _worn) = game();
         assert_eq!(g.face(), (0, 0, None), "between friends there is no busy lamp");
         g.phone = true;
         touch(&mut g, "e2", "e4");
@@ -1334,7 +1643,7 @@ mod tests {
 
     #[test]
     fn a_pawn_on_the_far_row_asks_what_it_becomes() {
-        let mut g = game();
+        let (mut g, _worn) = game();
         set(&mut g, &[("e8", b'k'), ("a7", b'P'), ("e1", b'K')]);
         g.select(at("a7"));
         g.select(at("a8"));
@@ -1361,7 +1670,7 @@ mod tests {
 
     #[test]
     fn the_sheet_rises_on_the_opening_glide() {
-        let mut g = game();
+        let (mut g, _worn) = game();
         set(&mut g, &[("e8", b'k'), ("a7", b'P'), ("e1", b'K')]);
         g.select(at("a7"));
         let before = Instant::now();
@@ -1382,5 +1691,173 @@ mod tests {
             last = v;
         }
         assert!(least >= 0.0 && g.sheet.value == 0.0 && !g.sheet.moving());
+    }
+
+    /// The design's own rules and play on 176 positions (tools/chess_reference.mjs runs chess.js:
+    /// games at random, castling both ways, taking in passing, a pawn about to become a queen,
+    /// check, mate, stalemate).
+    fn reference() -> Vec<(Position, bool, Vec<String>, String)> {
+        include_str!("reference.txt")
+            .lines()
+            .map(|line| {
+                let f: Vec<&str> = line.split(' ').collect();
+                let pos = Position::of_parts(f[0], if f[1] == "w" { 1 } else { -1 }, f[2], f[3].parse().ok());
+                let list = if f[5] == "-" { Vec::new() } else { f[5].split(',').map(String::from).collect() };
+                (pos, f[4] == "1", list, f[6].to_string())
+            })
+            .collect()
+    }
+
+    fn named(m: &Move) -> String {
+        format!("{}-{}{}", m.from, m.to, if m.promote { "q" } else { "" })
+    }
+
+    #[test]
+    fn the_rules_are_the_designs() {
+        let all = reference();
+        assert_eq!(all.len(), 176);
+        let (mut checks, mut mates, mut stalemates, mut queens, mut castles, mut passing) = (0, 0, 0, 0, 0, 0);
+        for (pos, check, list, _) in &all {
+            let moves: Vec<String> = pos.moves().iter().map(named).collect();
+            // every legal move, in the order chess.js lists them (the phone searches them in it)
+            assert_eq!(&moves, list, "{}", String::from_utf8_lossy(&pos.board));
+            assert_eq!(pos.check(pos.turn), *check);
+            checks += *check as usize;
+            mates += (*check && list.is_empty()) as usize;
+            stalemates += (!*check && list.is_empty()) as usize;
+            queens += moves.iter().filter(|m| m.ends_with('q')).count();
+            castles += pos.moves().iter().filter(|m| pos.board[m.from].eq_ignore_ascii_case(&b'k') && m.from.abs_diff(m.to) == 2).count();
+            passing += pos.moves().iter().filter(|m| m.passing.is_some()).count();
+        }
+        assert!(checks >= 5 && mates >= 2 && stalemates >= 1 && queens >= 1 && castles >= 2 && passing >= 1, "{checks} {mates} {stalemates} {queens} {castles} {passing}");
+    }
+
+    #[test]
+    fn violet_answers_as_the_design_does() {
+        // depth 3, its chances held still: the first of its best, as chess.js with Math.random at 0
+        for (pos, _, _, best) in reference() {
+            let answer = think::think(&pos, think::DEPTH, &mut || 0.0).map_or("-".to_string(), |m| named(&m));
+            assert_eq!(answer, best, "{}", String::from_utf8_lossy(&pos.board));
+        }
+    }
+
+    #[test]
+    fn the_words_say_check_mate_wins_and_no_move_left() {
+        let (mut g, _worn) = game();
+        assert_eq!((word(&g, 1), word(&g, -1)), ("", ""));
+        // 1. e4 f6 2. Qh5+: Black is in check
+        for (from, to) in [("e2", "e4"), ("f7", "f6"), ("d1", "h5")] {
+            touch(&mut g, from, to);
+        }
+        assert!(g.pos.check(-1) && !g.over());
+        assert_eq!((word(&g, -1), word(&g, 1)), ("check", ""));
+        // the fool's mate: White is mated, Black wins; the clocks stop
+        let (mut g, _worn) = game();
+        for (from, to) in [("f2", "f3"), ("e7", "e5"), ("g2", "g4"), ("d8", "h4")] {
+            touch(&mut g, from, to);
+        }
+        assert!(g.over());
+        assert_eq!((word(&g, 1), word(&g, -1)), ("mate", "wins"));
+        assert_eq!(g.running(), None);
+        // stalemate: Black has no move and is not in check
+        let (mut g, _worn) = game();
+        let mut board = [b'.'; 64];
+        for (square, piece) in [("a8", b'k'), ("c7", b'Q'), ("b6", b'K')] {
+            board[at(square)] = piece;
+        }
+        g.pos = Position::of(std::str::from_utf8(&board).unwrap(), -1);
+        g.legal = g.pos.moves();
+        assert!(g.over() && !g.pos.check(-1));
+        assert_eq!((word(&g, 1), word(&g, -1)), ("no move left", "no move left"));
+        assert_eq!((g.lit_now(1), g.lit_now(-1)), (0.0, 0.0), "nobody has won: both bars are put out");
+    }
+
+    #[test]
+    fn a_pawn_takes_in_passing_and_a_king_castles() {
+        let (mut g, _worn) = game();
+        for (from, to) in [("e2", "e4"), ("a7", "a6"), ("e4", "e5"), ("d7", "d5")] {
+            touch(&mut g, from, to);
+        }
+        // e5 takes d5 in passing: the pawn on d5 is gone, White's pawn stands on d6
+        touch(&mut g, "e5", "d6");
+        assert_eq!((g.pos.board[at("d6")], g.pos.board[at("d5")]), (b'P', b'.'));
+        assert_eq!(g.captured, vec![b'p']);
+        // castling on the king's side once the squares between are empty
+        let (mut g, _worn) = game();
+        for (from, to) in [("e2", "e4"), ("e7", "e5"), ("g1", "f3"), ("b8", "c6"), ("f1", "c4"), ("g8", "f6")] {
+            touch(&mut g, from, to);
+        }
+        touch(&mut g, "e1", "g1");
+        assert_eq!((g.pos.board[at("g1")], g.pos.board[at("f1")], g.pos.board[at("h1")]), (b'K', b'R', b'.'));
+        assert_eq!(g.flights.len(), 2, "the rook glides with the king");
+    }
+
+    #[test]
+    fn studio_stands_where_the_owners_reference_measures_it() {
+        // handoff/screens/owner-chess.json: Black's bar at 100.5, the board at 168.5 (344 from 8),
+        // White's bar at 516.5, the switch at 665 (56 from 12), New game at 725 (63)
+        let (g, _worn) = studio_game();
+        let t = table();
+        assert!(t.studio);
+        assert_eq!((t.black, t.board, t.white, t.seats, t.new_game), (100.5, 168.5, 516.5, 665.0, 725.0));
+        assert_eq!((t.left, t.width, t.cell, t.bar, t.seat_h, t.new_h), (8.0, 344.0, 43.0, 64.0, 56.0, 63.0));
+        // the figures' boxes: 35.25 at 3.875 in each square (the browser's grid of 1/64 px)
+        assert_eq!(on_square(t.cell), 35.25);
+        assert_eq!(t.center(at("a8")), (29.5, 190.0));
+        assert_eq!(t.square(8.0, 168.5), Some(at("a8")));
+        assert_eq!(t.square(351.9, 512.4), Some(at("h1")));
+        assert_eq!(t.square(7.9, 300.0), None);
+        // what the browser paints: the bars and the board on whole pixels, a half rounded up
+        assert_eq!((css(t.black), css(t.board), css(t.white)), (101.0, 169.0, 517.0));
+        // the deck: A friend at the left, Violet at the right, New game under them
+        assert_eq!(g.hit(96.0, 690.0), Target::Other(0));
+        assert_eq!(g.hit(262.0, 690.0), Target::Other(1));
+        assert_eq!(g.hit(180.0, 760.0), Target::NewGame);
+        assert_eq!(g.hit(180.0, 723.0), Target::Nothing);
+        // the sheet's keys: 81 square, 4 apart, their tops at 707, the grab line at 695
+        let (top, key) = t.becomes(0.0);
+        assert_eq!((top, key, top - t.sheet_gap() - space::S4 - GRAB.1), (707.0, 81.0, 695.0));
+    }
+
+    #[test]
+    fn studio_squares_are_two_greys_and_the_dark_ones_keep_their_grey() {
+        // chess.js in Studio: the light squares #F4F4F4, the dark #DCDCDC, the picked #C4C4C4; the
+        // last move's squares black at 20 % and 46 % over #F0F0F0, but a dark square keeps its grey
+        // (`[data-form="studio"] .ch-sq[data-dark]` outweighs `.ch-sq[data-last]`), and the picked
+        // square is grey whatever else it is
+        let (mut g, _worn) = studio_game();
+        let tone = |g: &Game, name: &str| square_tone(g, at(name), None) & 0xffffff;
+        assert_eq!((tone(&g, "a8"), tone(&g, "b8")), (0xF4F4F4, 0xDCDCDC));
+        g.select(at("e2"));
+        assert_eq!(tone(&g, "e2"), 0xC4C4C4);
+        g.select(at("e4"));
+        // e2 and e4 are light squares: the square left black at 20 %, the one reached at 46 %
+        assert_eq!((tone(&g, "e2"), tone(&g, "e4")), (0xC0C0C0, 0x828282));
+        g.select(at("g8"));
+        g.select(at("f6"));
+        // g8 is light, f6 is dark: the square left is black at 20 %, the one reached keeps its grey
+        assert_eq!((tone(&g, "g8"), tone(&g, "f6")), (0xC0C0C0, 0xDCDCDC));
+        // the knight picked again on its dark square is the picked grey
+        g.select(at("g1"));
+        assert_eq!(tone(&g, "g1"), 0xC4C4C4);
+    }
+
+    #[test]
+    fn studio_paints_the_bars_board_and_deck_as_the_reference() {
+        // pixels of handoff/screens/owner-chess.png (device px): Black's bar waits (white, so the
+        // page), White's is to move (#F0F0F0, rows 1034 to 1161), the board from 338 to 1025 with a
+        // corner of 23 (its first pixel inside at 16, 338 is the page), the lamp of the side to move
+        // black and the one that waits #0F0F0F, the switch's trough and thumb, New game black
+        let (g, _worn) = studio_game();
+        let f = Typography::load();
+        let mut cv = Canvas::new(violet::W, violet::H);
+        draw(&g, &mut cv, &f);
+        let at = |x: i32, y: i32| cv.get(x, y) & 0xffffff;
+        assert_eq!((at(400, 1033), at(400, 1034), at(400, 1161), at(400, 1162)), (0xFFFFFF, 0xF0F0F0, 0xF0F0F0, 0xFFFFFF));
+        assert_eq!((at(400, 337), at(400, 338), at(400, 423), at(400, 424)), (0xFFFFFF, 0xF4F4F4, 0xF4F4F4, 0xDCDCDC));
+        assert_eq!((at(16, 338), at(300, 1024)), (0xFFFFFF, 0xF4F4F4));
+        assert_eq!((at(650, 1098), at(650, 266)), (0x000000, 0x0F0F0F));
+        assert_eq!((at(30, 1360), at(100, 1360), at(600, 1360)), (0xF0F0F0, 0xFFFFFF, 0xF0F0F0));
+        assert_eq!((at(100, 1460), at(100, 1560)), (0x000000, 0x000000));
     }
 }
