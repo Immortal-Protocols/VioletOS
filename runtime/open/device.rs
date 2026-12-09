@@ -2927,7 +2927,7 @@ impl Runtime {
                         if key == "fp.edgeRows" {
                             super::trusted_ui::edge_rows_set(matches!(value, "ramp" | "three"));
                         }
-                        if key == "fp.agentDrop" || key == "fp.form" {
+                        if key == "fp.agentDrop" || key == "fp.form" || key == "fp.agentKey" {
                             super::trusted_ui::drop_top_set();
                         }
                         if key == "time.city" {

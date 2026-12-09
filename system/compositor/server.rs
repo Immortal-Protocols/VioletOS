@@ -620,6 +620,9 @@ pub struct Display {
     /// The agent's liquid at the top edge (`agentDrop`: top, round 34), and whether the agent's
     /// page was in front at the last pass (its leaving runs the liquid's closing).
     drop_top: bool,
+    /// (9 Dec) The agent's key stands at the foot of Home and Home is in front (SYNC tail[7] bit
+    /// 2): no droplet there.
+    key_home: bool,
     agent_was_front: bool,
     /// Notifications and Shield warnings, the lock screen's counts.
     counts: (u32, u32),
@@ -722,6 +725,7 @@ impl Display {
             front_since: 0,
             droplet_cover: false,
             drop_top: false,
+            key_home: false,
             agent_was_front: false,
             counts: (0, 0),
             focused: false,
@@ -1351,6 +1355,7 @@ impl Display {
         self.voice.update(m.tail[4], m.tail[5], m.tail[6]);
         self.island.update([m.data[28], m.data[29], m.data[30], m.data[31]], m.tail[4] & VOICE_ACTIVE != 0);
         self.drop_top = m.tail[7] & 1 != 0;
+        self.key_home = m.tail[7] & 4 != 0;
         // (never while a prompt or the screenshot's confirmation is up: its keys stay where
         // they were drawn)
         if self.ui.prompt.is_none() && !self.ui.snapshot_prompt {
@@ -1925,7 +1930,9 @@ impl Display {
         let agent_front = &self.band.title[..self.band.len] == b"AGENT";
         // (the agent gone, it waits for the liquid round the screen to drain back into it: one
         // movement into the edge)
-        let want = self.over_app && self.focused && !self.off && mode == Mode::App && (self.voice.active || self.edge.draining()) && !agent_front;
+        // (9 Dec: not on Home while the agent's key stands at its foot, Faceplate os/agentkey.js:
+        // the key says what the agent does there, and a tap on it opens the agent)
+        let want = self.over_app && self.focused && !self.off && mode == Mode::App && (self.voice.active || self.edge.draining()) && !agent_front && !self.key_home;
         let before = (self.droplet.phase, self.droplet.visible(), self.droplet.waiting());
         self.droplet.set_top(self.drop_top);
         // the agent's page has left (its key, or the power key pressed twice): it runs back into

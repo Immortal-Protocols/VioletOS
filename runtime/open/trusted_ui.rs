@@ -563,10 +563,14 @@ impl Runtime {
         let island = self.island_word(now, v_flags & VOICE_ACTIVE != 0);
         if st().drop_top.is_none() {
             let is = |key, value| self.setting(key).is_some_and(|v| v.trim() == value) as u8;
-            st().drop_top = Some(is("fp.agentDrop", "top") | is("fp.form", "studio") << 1);
+            let keyed = self.setting("fp.agentKey").is_some_and(|v| !matches!(v.trim(), "" | "off")) as u8;
+            st().drop_top = Some(is("fp.agentDrop", "top") | is("fp.form", "studio") << 1 | keyed << 2);
         }
-        // tail[7]: bit 0, the agent's liquid at the top edge (round 34); bit 1, Studio's prompts
-        let drop = st().drop_top.unwrap_or(0);
+        // tail[7]: bit 0, the agent's liquid at the top edge (round 34); bit 1, Studio's prompts;
+        // bit 2 (9 Dec), the agent's key stands at the foot of Home and Home is in front: the
+        // droplet gives way to it there (Faceplate os/agentkey.js)
+        let home_front = app.is_some() && app == self.home;
+        let drop = st().drop_top.unwrap_or(0) & if home_front { 7 } else { 3 };
         let told = [key[0], key[1], key[2], key[3], counts, flags, voice_word, status, island, drop as u32];
         let sync_period = if v_flags & VOICE_ACTIVE != 0 {
             if cfg!(any(moto_board, fogona_board)) { 80_000_000 } else { 40_000_000 }

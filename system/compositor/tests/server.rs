@@ -1217,6 +1217,36 @@ fn on_the_handset_the_agents_liquid_pours_round_the_whole_screen_over_any_app() 
     assert_eq!(p.pixel(W / 2, H / 2), 0xff23_2221);
 }
 
+/// (9 Dec, Faceplate os/agentkey.js) While the agent's key stands at the foot of Home (SYNC
+/// tail[7] bit 2: the look's agentKey, Home in front), the droplet does not come out beside the
+/// power key there: the key says what the agent does and opens it. Without the bit it does.
+#[test]
+fn on_home_the_droplet_gives_way_to_the_agents_key() {
+    if !cfg!(band_over_app) {
+        return;
+    }
+    for keyed in [true, false] {
+        let (mut d, mut p) = phone(None);
+        p.surface.fill(0xfff3_f2ed);
+        show(&mut d, &mut p, Rect::new(0, 0, W, H));
+        for _ in 0..40 {
+            p.now += 16_700_000;
+            let mut m = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP);
+            m.put_text(b"Home");
+            m.tail[4] = VOICE_ACTIVE;
+            m.tail[7] = if keyed { 4 } else { 0 };
+            m.data[28..32].copy_from_slice(&[0xd8, 0xd7, 0xd0, 1 << 3 | 0x40]);
+            call(&mut d, &mut p, m);
+        }
+        let at_key = p.pixel(715, 595);
+        if keyed {
+            assert_eq!(at_key, 0xfff3_f2ed, "no droplet at the key: Home's own pixels");
+        } else {
+            assert_eq!(at_key, 0xff00_0000, "the droplet at the key");
+        }
+    }
+}
+
 #[test]
 fn on_the_handset_the_power_keys_droplet_comes_out_and_is_pulled_to_open_the_agent() {
     if !cfg!(band_over_app) {
