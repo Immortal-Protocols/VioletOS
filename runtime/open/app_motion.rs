@@ -478,8 +478,8 @@ pub fn home_face(tile: Tile, rect: Tile) -> (u32, u32) {
         let t = t.clamp(0.0, 1.0);
         t * t * (3.0 - 2.0 * t)
     };
-    let face = (ease(2.0 * u - 1.0) * 256.0).round() as u32;
-    let app = ((1.0 - ease(2.0 * u)) * 256.0).round() as u32;
+    let face = round(ease(2.0 * u - 1.0) * 256.0) as u32;
+    let app = round((1.0 - ease(2.0 * u)) * 256.0) as u32;
     (face, 256 - face - app)
 }
 
