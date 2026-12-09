@@ -29,7 +29,7 @@ use violet::{
         self as fp,
         ring::{self, Mode},
         scroll::{self, Scroller},
-        spring::{project, rubberband, Glide, Motion, Tracker},
+        spring::{rubberband, Glide, Motion, Tracker},
         studio::{self, GROUND, INK, PRESSED, TILE},
         tokens::{gesture, spring},
         Style, Typography, SCALE,
@@ -999,13 +999,12 @@ impl EdgeDrag {
     }
 
     fn release(&mut self, at: f32) -> (bool, f32) {
-        use violet::faceplate::interactions::push;
         if self.caught && !self.moved {
             return (false, 0.0);
         }
-        let speed = self.trail.velocity().0;
+        // (9 Dec) iOS's rule (faceplate interactions.swipeBack, violet::faceplate::back)
         let w = violet::W as f32 / SCALE;
-        (at / SCALE + project(speed, gesture::DECELERATION_FAST) > w * push::DISMISS, speed)
+        violet::faceplate::back::release(&self.trail, at / SCALE / w, w)
     }
 }
 
@@ -1029,7 +1028,7 @@ impl Slide {
     }
     fn catch(&mut self, lx: f32) -> Option<f32> {
         let left = self.x.value / SCALE;
-        (self.on_top && lx >= left && lx < left + gesture::EDGE_WIDTH).then(|| {
+        (self.on_top && lx >= left && lx < left + violet::faceplate::back::edge()).then(|| {
             self.x.set(self.x.value);
             self.x.value
         })
@@ -1171,7 +1170,7 @@ pub fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, live: &mut
                             }
                         }
                         Some(_) => continue,
-                        None if deep && lx < gesture::EDGE_WIDTH => {
+                        None if deep && lx < violet::faceplate::back::edge() => {
                             edge.from = Some((lx, ly));
                             edge.trail.start(t_us, lx, ly);
                             // both pages drawn now, while nothing moves

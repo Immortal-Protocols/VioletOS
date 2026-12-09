@@ -2,6 +2,7 @@
 //! Colours, type sizes and corners are those of the look in use (look.rs), never constants:
 //! `g()` gives the roles of the ground, `b()` those of a box, `t()` the text styles.
 pub mod art;
+pub mod back;
 /// (9 Dec) the build on Home: what the agent tells Home of the Mac's build (`agent.build`).
 pub mod building;
 pub mod colours;

@@ -1089,7 +1089,7 @@ impl Face {
             if field.contains(x, y) {
                 return Target::LaunchField;
             }
-            if x < space::S20 {
+            if x < fp::back::edge() {
                 return Target::LaunchGrip;
             }
             return Target::LaunchCard;
@@ -1099,7 +1099,7 @@ impl Face {
             if parts::back_hit(x, y) {
                 return Target::ProfileBack;
             }
-            if x < space::S20 {
+            if x < fp::back::edge() {
                 return Target::ProfileGrip;
             }
             return Target::ProfileBody;
@@ -1114,7 +1114,7 @@ impl Face {
             if can_start && y >= deck && y < deck + DETAIL_DECK_H && x >= layout::MARGIN && x < layout::MARGIN + FULL {
                 return Target::DetailStart;
             }
-            if x < space::S20 {
+            if x < fp::back::edge() {
                 return Target::DetailGrip;
             }
             return Target::DetailBody;
@@ -1124,7 +1124,7 @@ impl Face {
             if parts::back_hit(x, y) {
                 return Target::BoardBack;
             }
-            if x < space::S20 {
+            if x < fp::back::edge() {
                 return Target::BoardGrip;
             }
             let (top, foot) = board_window();
@@ -1656,61 +1656,53 @@ impl Face {
                 let vx = down.trail.velocity().0;
                 match down.target {
                     Target::BoardGrip => {
-                        let gone = self.board.as_ref().is_some_and(|p| {
-                            p.at.value + springs::project(vx, gesture::DECELERATION_FAST)
-                                > W * interactions::push::DISMISS
-                        });
+                        // (9 Dec) iOS's rule (faceplate interactions.swipeBack, fp::back)
+                        let (gone, thrown) = self.board.as_ref().map_or((false, vx), |p| fp::back::release(&down.trail, p.at.value / W, W));
                         if let Some(b) = self.board.as_mut() {
                             if gone {
                                 fp::feel::haptic("tick");
                                 b.leaving = true;
-                                b.send(W, vx);
+                                b.send(W, thrown);
                             } else {
                                 b.send(0.0, vx);
                             }
                         }
                     }
                     Target::DetailGrip => {
-                        let gone = self.detail.as_ref().is_some_and(|p| {
-                            p.at.value + springs::project(vx, gesture::DECELERATION_FAST)
-                                > W * interactions::push::DISMISS
-                        });
+                        // (9 Dec) iOS's rule (faceplate interactions.swipeBack, fp::back)
+                        let (gone, thrown) = self.detail.as_ref().map_or((false, vx), |p| fp::back::release(&down.trail, p.at.value / W, W));
                         if let Some(d) = self.detail.as_mut() {
                             if gone {
                                 fp::feel::haptic("tick");
                                 d.leaving = true;
-                                d.send(W, vx);
+                                d.send(W, thrown);
                             } else {
                                 d.send(0.0, vx);
                             }
                         }
                     }
                     Target::LaunchGrip => {
-                        let gone = self.launch.as_ref().is_some_and(|p| {
-                            p.at.value + springs::project(vx, gesture::DECELERATION_FAST)
-                                > W * interactions::push::DISMISS
-                        });
+                        // (9 Dec) iOS's rule (faceplate interactions.swipeBack, fp::back)
+                        let (gone, thrown) = self.launch.as_ref().map_or((false, vx), |p| fp::back::release(&down.trail, p.at.value / W, W));
                         if let Some(l) = self.launch.as_mut() {
                             if gone {
                                 fp::feel::haptic("tick");
                                 l.typing = false;
                                 l.leaving = true;
-                                l.send(W, vx);
+                                l.send(W, thrown);
                             } else {
                                 l.send(0.0, vx);
                             }
                         }
                     }
                     Target::ProfileGrip => {
-                        let gone = self.profile.as_ref().is_some_and(|p| {
-                            p.at.value + springs::project(vx, gesture::DECELERATION_FAST)
-                                > W * interactions::push::DISMISS
-                        });
+                        // (9 Dec) iOS's rule (faceplate interactions.swipeBack, fp::back)
+                        let (gone, thrown) = self.profile.as_ref().map_or((false, vx), |p| fp::back::release(&down.trail, p.at.value / W, W));
                         if let Some(p) = self.profile.as_mut() {
                             if gone {
                                 fp::feel::haptic("tick");
                                 p.leaving = true;
-                                p.send(W, vx);
+                                p.send(W, thrown);
                             } else {
                                 p.send(0.0, vx);
                             }

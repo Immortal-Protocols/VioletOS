@@ -14,7 +14,7 @@ use std::{fs, io};
 use violet::faceplate::{
     self as fp,
     parts::{self, Tone, FULL, H, TOP, W},
-    spring::{project, rubberband, Glide, Tracker},
+    spring::{rubberband, Glide, Tracker},
     swipe::SwipeRow,
     tokens::{self, gesture, layout, size, space},
     Style, Typography,
@@ -1189,15 +1189,15 @@ impl Notes {
     fn touch(&mut self, kind: u16, px: i32, py: i32) -> bool {
         use device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
         // A note on its way is never landed by a touch (os/pane.js): it glides on, and the
-        // touch is answered by the page it is going to. A finger on its grip, the 20 px strip
-        // at its left edge, catches it where it is; the finger then carries it, and lets it go
-        // with its own speed. (Only a note arriving or coming back: one leaving is the list's.)
+        // touch is answered by the page it is going to. A finger on its grip, the strip at its
+        // left edge (a tenth of the width, 36 px: fp::back::edge), catches it where it is; the
+        // finger then carries it, and lets it go with its own speed. (Only a note arriving or coming back: one leaving is the list's.)
         let stamp = fp::scroll::stamp(self.stamp, Instant::now());
         if kind == TOUCH_DOWN {
             self.spare_ready = false;
             let (x, y) = (px as f32 / fp::SCALE, py as f32 / fp::SCALE);
             if let (Some(pane), Page::Edit(_)) = (self.pane.as_mut(), self.page) {
-                if !pane.held && pane.way != Way::Out && y >= TOP && x >= pane.at.value && x < pane.at.value + gesture::EDGE_WIDTH {
+                if !pane.held && pane.way != Way::Out && y >= TOP && x >= pane.at.value && x < pane.at.value + fp::back::edge() {
                     pane.at.set(pane.at.value);
                     pane.held = true;
                     pane.start = pane.at.value;
@@ -1228,7 +1228,7 @@ impl Notes {
         match kind {
             TOUCH_DOWN => {
                 self.pressed = self.press_at(x, y);
-                let edge = matches!(self.page, Page::Edit(_)) && x < gesture::EDGE_WIDTH && y >= TOP;
+                let edge = matches!(self.page, Page::Edit(_)) && x < fp::back::edge() && y >= TOP;
                 let scroll = if self.page == Page::List { self.scroll } else { self.text_scroll };
                 // a list that is still moving is caught where it is; that touch presses nothing
                 let (view, most) = self.flow_range();
@@ -1345,10 +1345,11 @@ impl Notes {
                         pane.at.to(0.0, pane.way == Way::In, 0.0, Instant::now());
                         return true;
                     }
-                    // where its momentum points decides: past half the width it leaves
+                    // (9 Dec) iOS's rule decides (faceplate interactions.swipeBack, fp::back):
+                    // where it is + 0.35 s of its speed and acceleration past half the width
                     pane.trail.add(stamp, x, y);
-                    let speed = pane.trail.velocity().0;
-                    if pane.at.value + project(speed, gesture::DECELERATION_FAST) > W * fp::interactions::push::DISMISS {
+                    let (leaves, speed) = fp::back::release(&pane.trail, pane.at.value / W, W);
+                    if leaves {
                         // let go far enough: the page goes (pane.js)
                         fp::feel::haptic("tick");
                         self.close(speed);

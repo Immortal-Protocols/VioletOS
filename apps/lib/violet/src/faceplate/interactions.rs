@@ -16,6 +16,29 @@ pub mod push {
     pub const UNDER: f32 = 0.3;
     pub const DISMISS: f32 = 0.5;
 }
+/// (9 Dec, faceplate interactions.swipeBack: iOS's interactive pop, measured on the iOS 27 simulator and read
+/// out of UIKitCore; faceplate tools/ios-pop) the swipe back from the left edge
+pub mod swipe_back {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const EDGE: f32 = 0.1;
+    pub const ANYWHERE: bool = false;
+    pub const SLOP: f32 = 10.0;
+    pub const TRACK: Spring = spring(0.08, 0.85);
+    pub const AHEAD: f32 = 0.35;
+    pub const LEAVE: f32 = 187.5;
+    pub const SAMPLES: f32 = 3.0;
+    pub const JERK: f32 = 5.0;
+    pub const GAP: f32 = 0.001;
+    pub const RECENT: f32 = 0.025;
+    pub const FLICK_BOOST: f32 = 4.25;
+    pub const FLICK_BELOW: f32 = 1.5;
+    pub const RELEASE: Spring = spring(0.3, 0.85);
+    pub const BUTTON: Spring = spring(0.3, 1.0);
+    pub const RUBBER_BAND: f32 = 0.5;
+    pub const UNDER: f32 = 0.3;
+    pub const DIM: f32 = 0.1;
+}
 pub mod power_key {
     #[allow(unused_imports)]
     use super::*;

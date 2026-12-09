@@ -387,8 +387,8 @@ impl App {
 
 /// A page drawn back by the finger from the left edge (Faceplate round 21, pane.js; as
 /// Notes does): it follows the finger one to one from where it stood, the slop taken out, the
-/// wrong way it resists; let go, it leaves when its momentum points past half the width, and
-/// glides there with the hand's speed.
+/// wrong way it resists; let go, it leaves on iOS's rule (`back::release`, 9 Dec), and glides
+/// there with the hand's speed.
 #[derive(Default)]
 struct EdgeDrag {
     /// Where a finger came down in the strip at the left edge, on a page that can go back
@@ -437,13 +437,14 @@ impl EdgeDrag {
     /// (logical px a second). Caught on its way and let go without moving it, it goes on to
     /// its place.
     fn release(&mut self, at: f32) -> (bool, f32) {
-        use violet::faceplate::{interactions::push, spring::project, tokens::gesture, SCALE};
+        use violet::faceplate::SCALE;
         if self.caught && !self.moved {
             return (false, 0.0);
         }
-        let speed = self.trail.velocity().0;
+        // (9 Dec) iOS's rule (faceplate interactions.swipeBack): where it is + 0.35 s of its speed
+        // and acceleration past half the width, a flick 4.25 times as fast
         let w = violet::W as f32 / SCALE;
-        (at / SCALE + project(speed, gesture::DECELERATION_FAST) > w * push::DISMISS, speed)
+        violet::faceplate::back::release(&self.trail, at / SCALE / w, w)
     }
 }
 
@@ -474,9 +475,9 @@ impl Slide {
     /// A finger at `lx` (logical px) on the strip at the left edge of a page that arrives or
     /// comes back: it is caught where it is (its left edge, panel px).
     fn catch(&mut self, lx: f32) -> Option<f32> {
-        use violet::faceplate::{tokens::gesture, SCALE};
+        use violet::faceplate::SCALE;
         let left = self.x.value / SCALE;
-        (self.on_top && lx >= left && lx < left + gesture::EDGE_WIDTH).then(|| {
+        (self.on_top && lx >= left && lx < left + violet::faceplate::back::edge()).then(|| {
             self.x.set(self.x.value);
             self.x.value
         })
@@ -701,7 +702,7 @@ fn main() {
                 }
                 dirty = true;
             } else if matches!(e.kind, TOUCH_DOWN | TOUCH_MOVE | TOUCH_UP) {
-                use violet::faceplate::{tokens::gesture, SCALE};
+                use violet::faceplate::SCALE;
                 app.menu.stamp = e.t_us;
                 let now = Instant::now();
                 let t_us = violet::faceplate::scroll::stamp(e.t_us, now);
@@ -725,7 +726,7 @@ fn main() {
                             }
                         }
                         Some(_) => {}
-                        None if deep && lx < gesture::EDGE_WIDTH => {
+                        None if deep && lx < violet::faceplate::back::edge() => {
                             edge.from = Some((lx, ly));
                             edge.trail.start(t_us, lx, ly);
                             // the page and the one under it are drawn now, while nothing moves,
@@ -828,10 +829,12 @@ mod preview {
         assert!((at / SCALE - 20.0).abs() < 1e-3, "{}", at / SCALE);
         let at = e.follow(110.0, 402.0, 64_000).unwrap();
         assert!((at / SCALE - 90.0).abs() < 1e-3);
-        // 100 logical px in 64 ms, read from the stamps, not from when they were handled
+        // read from the stamps, not from when they were handled: the last 70 logical px in 32 ms,
+        // and a flick (never under 1.5 widths a second), so it leaves 4.25 times as fast (iOS's
+        // swipe back, violet::faceplate::back)
         e.trail.add(64_000, 110.0, 402.0);
         let (leave, speed) = e.release(at);
-        assert!((speed - 100.0 / 0.064).abs() < 1.0 && leave, "{speed}");
+        assert!((speed - 70.0 / 0.032 * 4.25).abs() < 1.0 && leave, "{speed}");
         // a vertical start is not the edge's, even if it turns sideways later
         let mut e = EdgeDrag { from: Some((10.0, 400.0)), ..EdgeDrag::default() };
         assert_eq!(e.follow(12.0, 430.0, 16_000), None);
