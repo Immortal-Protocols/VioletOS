@@ -18,6 +18,21 @@ pub struct Cell {
     pub tag: Origin,
 }
 
+#[cfg(kani)]
+pub fn builtin_app_slot(app: u32) -> usize {
+    match app {
+        LAUNCHER => 0,
+        WATCH => 1,
+        WIFI => 2,
+        11 => 3,
+        12 => 4,
+        13 => 5,
+        APP_LAST => 6,
+        _ => panic!("not a built-in app"),
+    }
+}
+
+#[cfg(not(kani))]
 pub struct World {
     pub cells: [[Cell; 32]; 6],
     /// Last value Runtime published to the display worker.
@@ -37,7 +52,48 @@ pub struct World {
     pub auto_join_cancelled: u32,
 }
 
+/// Compact `World` for Kani: stores only the exact cells reachable while
+/// serving `who` (plus startup boot cells), with zero slot aliasing. Any
+/// access outside that set panics identically to `World::reachable`.
+#[cfg(kani)]
+pub struct World {
+    /// `(DISPLAY_LANE..=PACKAGE_LANE, who)` for `is_client(who)` or `(STORAGE_LANE, FILES_BRIDGE)`.
+    pub client_jobs: [Cell; 5],
+    /// `(RADIO_LANE, stream_cell(who))`.
+    pub stream_radio: Cell,
+    /// `(POWER_LANE, stream_cell(who))`.
+    pub stream_power: Cell,
+    /// `(TOUCH_LANE, CONTACT_CELL)` (`16`).
+    pub contact: Cell,
+    /// `(RADIO_LANE, PROFILE_SAMPLE_CELL)` (`16`, distinct lane from `contact`).
+    pub profile_sample: Cell,
+    /// `(POWER_LANE, 0)` (distinct index from any client `who >= 1`).
+    pub wake: Cell,
+    /// `(TOUCH_LANE, BOOT_SLOT)` (`31`).
+    pub boot_touch: Cell,
+    /// `(STORAGE_LANE, BOOT_SLOT)` (`31`).
+    pub boot_storage: Cell,
+    /// `(DISPLAY_LANE, app)` for `app in builtin_apps()` when `who == OPEN_APPS`.
+    pub builtin_presents: [Cell; 7],
+    /// Last value Runtime published to the display worker.
+    pub presentation: u64,
+    /// The request being handled and the Runtime state it arrived in.
+    pub who: u32,
+    pub focus: u32,
+    pub asleep: bool,
+    pub locked: bool,
+    pub inventory: u32,
+    pub replies: u32,
+    pub reply_op: u32,
+    /// Test builds: the contents of the next worker, Audio, or supervisor reply.
+    pub next: Message,
+    pub lifecycle_ok: bool,
+    /// Test builds: count of auto-join cancellations issued to the Radio lane.
+    pub auto_join_cancelled: u32,
+}
+
 impl World {
+    #[cfg(not(kani))]
     pub fn empty() -> Self {
         Self {
             cells: [[Cell::default(); 32]; 6],
@@ -54,9 +110,66 @@ impl World {
             auto_join_cancelled: 0,
         }
     }
+    #[cfg(kani)]
+    pub fn empty() -> Self {
+        Self {
+            client_jobs: [Cell::default(); 5],
+            stream_radio: Cell::default(),
+            stream_power: Cell::default(),
+            contact: Cell::default(),
+            profile_sample: Cell::default(),
+            wake: Cell::default(),
+            boot_touch: Cell::default(),
+            boot_storage: Cell::default(),
+            builtin_presents: [Cell::default(); 7],
+            presentation: 0,
+            who: 0,
+            focus: LAUNCHER,
+            asleep: false,
+            locked: false,
+            inventory: 0,
+            replies: 0,
+            reply_op: 0,
+            next: Message::default(),
+            lifecycle_ok: true,
+            auto_join_cancelled: 0,
+        }
+    }
+    #[cfg(not(kani))]
     pub fn cell(&mut self, lane: u32, index: u32) -> &mut Cell {
         assert!((TOUCH_LANE..=PACKAGE_LANE).contains(&lane) && index < 32, "cell out of range");
         &mut self.cells[(lane - TOUCH_LANE) as usize][index as usize]
+    }
+    #[cfg(kani)]
+    pub fn cell(&mut self, lane: u32, index: u32) -> &mut Cell {
+        assert!((TOUCH_LANE..=PACKAGE_LANE).contains(&lane) && index < 32, "cell out of range");
+        match (lane, index) {
+            (TOUCH_LANE, BOOT_SLOT) => &mut self.boot_touch,
+            (STORAGE_LANE, BOOT_SLOT) => &mut self.boot_storage,
+            (TOUCH_LANE, CONTACT_CELL) => &mut self.contact,
+            (RADIO_LANE, PROFILE_SAMPLE_CELL) => &mut self.profile_sample,
+            (POWER_LANE, 0) => &mut self.wake,
+            (RADIO_LANE, idx) if is_client(self.who) && idx == stream_cell(self.who) => {
+                &mut self.stream_radio
+            }
+            (POWER_LANE, idx) if is_client(self.who) && idx == stream_cell(self.who) => {
+                &mut self.stream_power
+            }
+            (DISPLAY_LANE, idx) if self.who == OPEN_APPS && is_app(idx) => {
+                &mut self.builtin_presents[builtin_app_slot(idx)]
+            }
+            (lane, idx)
+                if (is_client(self.who)
+                    && (DISPLAY_LANE..=PACKAGE_LANE).contains(&lane)
+                    && idx == self.who)
+                    || (self.who == FILES_BRIDGE
+                        && lane == STORAGE_LANE
+                        && idx == FILES_BRIDGE) =>
+            {
+                &mut self.client_jobs[(lane - DISPLAY_LANE) as usize]
+            }
+            _ => panic!("Runtime touched an unreachable request cell"),
+        }
     }
     /// Record the request about to be handled.
     pub fn begin(&mut self, who: u32, rt: &Runtime) {
@@ -81,26 +194,7 @@ impl World {
     pub fn complete(&mut self, lane: u32, index: u32, rt: &Runtime) -> bool {
         let presentation = self.presentation;
         let c = self.cell(lane, index);
-        if c.state != 1 {
-            return false;
-        }
-        c.state = 2;
-        if lane == TOUCH_LANE && c.key != STATUS {
-            c.tag = Origin::Touch(rt.focus);
-        }
-        if lane != DISPLAY_LANE {
-            return false;
-        }
-        let mut m = Message::new(c.op, c.key, c.value);
-        m.tail = c.presentation.to_le_bytes();
-        let shown = present_allowed(c.owner, &m, presentation);
-        if shown {
-            assert!(c.owner == rt.presenter(), "pixels from a client not in front");
-            assert!(c.value == c.owner, "a client presented another client's surface");
-            assert!(c.presentation == rt.presentation, "a stale presentation reached Display");
-            assert!(!rt.locked || c.owner == OPEN_APPS, "built-in app presented behind lock screen");
-        }
-        shown
+        complete_cell(lane, index, c, presentation, rt)
     }
 
     /// While serving a client, Runtime touches only that client's own cells,
@@ -286,13 +380,14 @@ impl Io for World {
     }
     fn take(&mut self, lane: u32, index: u32) -> Option<Out> {
         self.reachable(lane, index, true);
-        let m = self.result();
         let c = self.cell(lane, index);
         if c.state != 2 {
             return None;
         }
         c.state = 0;
-        Some(Out { m, origin: c.tag })
+        let origin = c.tag;
+        let m = self.result();
+        Some(Out { m, origin })
     }
     fn cancel_auto_join(&mut self) {
         assert!(self.who == OPEN_APPS, "auto-join cancelled outside Open Runtime");
@@ -348,6 +443,37 @@ impl Io for World {
             Origin::System => panic!("raw system reply"),
         }
     }
+}
+
+/// Shared single-cell worker completion logic used by both `World::complete`
+/// (concrete tests) and Kani's `worker_step_keeps_policy` proof.
+pub fn complete_cell(
+    lane: u32,
+    _index: u32,
+    c: &mut Cell,
+    presentation: u64,
+    rt: &Runtime,
+) -> bool {
+    if c.state != 1 {
+        return false;
+    }
+    c.state = 2;
+    if lane == TOUCH_LANE && c.key != STATUS {
+        c.tag = Origin::Touch(rt.focus);
+    }
+    if lane != DISPLAY_LANE {
+        return false;
+    }
+    let mut m = Message::new(c.op, c.key, c.value);
+    m.tail = c.presentation.to_le_bytes();
+    let shown = present_allowed(c.owner, &m, presentation);
+    if shown {
+        assert!(c.owner == rt.presenter(), "pixels from a client not in front");
+        assert!(c.value == c.owner, "a client presented another client's surface");
+        assert!(c.presentation == rt.presentation, "a stale presentation reached Display");
+        assert!(!rt.locked || c.owner == OPEN_APPS, "built-in app presented behind lock screen");
+    }
+    shown
 }
 
 pub fn builtin_apps() -> [u32; 7] {
@@ -420,37 +546,218 @@ pub fn state_ok(rt: &Runtime, w: &World) -> bool {
         && !(rt.startup.disk_pending && rt.startup.disk_reason_pending)
 }
 
-/// Each pending job points at its own lane and holds only this client's data,
-/// and each active non-contact stream implies its backing service is in `inventory`.
-pub fn client_ok(rt: &Runtime, who: u32) -> bool {
-    let c = &rt.clients[who as usize];
-    if who == FILES_BRIDGE {
-        let no_streams = c.streams.iter().all(|s| s.id == 0);
-        let jobs_ok = c.jobs.iter().enumerate().all(|(slot, job)| {
-            (job.lane == 0 || (slot == job_slot(APPSTORE) && job.lane == STORAGE_LANE))
-                && (job.result.origin == Origin::Runtime || job.result.origin == Origin::App(FILES_BRIDGE))
-        });
-        return no_streams && jobs_ok;
-    }
-    let jobs_ok = c.jobs.iter().enumerate().all(|(slot, job)| {
-        (job.lane == 0 || (slot >= 2 && job.lane == slot as u32 + 3))
-            && (job.result.origin == Origin::Runtime || job.result.origin == Origin::App(who))
-    });
-    let streams_ok = c.streams.iter().enumerate().all(|(idx, s)| {
-        s.id == 0 || idx == 0 || rt.inventory & (1 << component(STREAM_KEYS[idx])) != 0
-    });
-    jobs_ok && streams_ok
+/// Per-job invariant shared by `single_client_ok` and `OPEN_APPS GET FOCUS`
+/// built-in Display slot checks.
+pub fn job_ok(job: &Job, who: u32, slot: usize) -> bool {
+    let lane_ok = if who == FILES_BRIDGE {
+        job.lane == 0 || (slot == job_slot(APPSTORE) && job.lane == STORAGE_LANE)
+    } else {
+        job.lane == 0 || (slot >= 2 && job.lane == slot as u32 + 3)
+    };
+    let origin_ok = job.result.origin == Origin::Runtime || job.result.origin == Origin::App(who);
+    lane_ok && origin_ok
 }
 
+/// Each pending job points at its own lane and holds only this client's data,
+/// and each active non-contact stream implies its backing service is in `inventory`.
+pub fn single_client_ok(c: &Client, who: u32, inventory: u32) -> bool {
+    let mut ok = true;
+    let mut slot = 0;
+    while slot < 7 {
+        ok &= job_ok(&c.jobs[slot], who, slot);
+        slot += 1;
+    }
+    if who == FILES_BRIDGE {
+        let mut idx = 0;
+        while idx < STREAMS {
+            ok &= c.streams[idx].id == 0;
+            idx += 1;
+        }
+        return ok;
+    }
+    let mut idx = 1;
+    while idx < STREAMS {
+        let s = &c.streams[idx];
+        ok &= s.id == 0 || inventory & (1 << component(STREAM_KEYS[idx])) != 0;
+        idx += 1;
+    }
+    ok
+}
+
+pub fn client_ok(rt: &Runtime, who: u32) -> bool {
+    single_client_ok(&rt.clients[who as usize], who, rt.inventory)
+}
+
+#[cfg(not(kani))]
 pub fn cell_at(rt: &Runtime, w: &World, lane: u32, index: u32) -> bool {
     cell_ok(rt, lane, index, &w.cells[(lane - TOUCH_LANE) as usize][index as usize])
 }
 
 /// The inductive invariant connecting Runtime's state to the cells.
+#[cfg(not(kani))]
 pub fn invariant(rt: &Runtime, w: &World) -> bool {
-    state_ok(rt, w)
-        && all_callers().iter().all(|&who| client_ok(rt, who))
-        && (TOUCH_LANE..=PACKAGE_LANE).all(|lane| (0..32).all(|index| cell_at(rt, w, lane, index)))
+    if !state_ok(rt, w) {
+        return false;
+    }
+    let callers = all_callers();
+    let mut ci = 0;
+    while ci < callers.len() {
+        if !client_ok(rt, callers[ci]) {
+            return false;
+        }
+        ci += 1;
+    }
+    let mut lane = TOUCH_LANE;
+    while lane <= PACKAGE_LANE {
+        let mut index = 0;
+        while index < 32 {
+            if !cell_at(rt, w, lane, index) {
+                return false;
+            }
+            index += 1;
+        }
+        lane += 1;
+    }
+    true
+}
+
+/// Compact-World equivalent of `invariant` for startup/unadmitted harnesses
+/// where only boot cells can ever be touched (all other cells remain `state == 0`,
+/// which trivially satisfies `cell_ok`).
+#[cfg(kani)]
+pub fn invariant(rt: &Runtime, w: &World) -> bool {
+    if !state_ok(rt, w) {
+        return false;
+    }
+    let callers = all_callers();
+    let mut ci = 0;
+    while ci < callers.len() {
+        if !client_ok(rt, callers[ci]) {
+            return false;
+        }
+        ci += 1;
+    }
+    if !cell_ok(rt, TOUCH_LANE, BOOT_SLOT, &w.boot_touch)
+        || !cell_ok(rt, STORAGE_LANE, BOOT_SLOT, &w.boot_storage)
+    {
+        return false;
+    }
+    let mut i = 0;
+    while i < 5 {
+        if w.client_jobs[i].state != 0 {
+            return false;
+        }
+        i += 1;
+    }
+    let mut b = 0;
+    while b < 7 {
+        if w.builtin_presents[b].state != 0 {
+            return false;
+        }
+        b += 1;
+    }
+    w.stream_radio.state == 0
+        && w.stream_power.state == 0
+        && w.contact.state == 0
+        && w.profile_sample.state == 0
+        && w.wake.state == 0
+}
+
+/// Cells invariant for compact `World` restricted to `who`'s reachable set.
+#[cfg(kani)]
+pub fn world_cells_ok(rt: &Runtime, w: &World, who: u32, include_presents: bool) -> bool {
+    if !cell_ok(rt, TOUCH_LANE, BOOT_SLOT, &w.boot_touch)
+        || !cell_ok(rt, STORAGE_LANE, BOOT_SLOT, &w.boot_storage)
+    {
+        return false;
+    }
+    if who == FILES_BRIDGE {
+        if !cell_ok(rt, STORAGE_LANE, FILES_BRIDGE, &w.client_jobs[(STORAGE_LANE - DISPLAY_LANE) as usize]) {
+            return false;
+        }
+        let mut i = 0;
+        while i < 5 {
+            if i != (STORAGE_LANE - DISPLAY_LANE) as usize && w.client_jobs[i].state != 0 {
+                return false;
+            }
+            i += 1;
+        }
+        let mut b = 0;
+        while b < 7 {
+            if w.builtin_presents[b].state != 0 {
+                return false;
+            }
+            b += 1;
+        }
+        return w.stream_radio.state == 0
+            && w.stream_power.state == 0
+            && w.contact.state == 0
+            && w.profile_sample.state == 0
+            && w.wake.state == 0;
+    }
+    if !is_client(who) {
+        let mut i = 0;
+        while i < 5 {
+            if w.client_jobs[i].state != 0 {
+                return false;
+            }
+            i += 1;
+        }
+        let mut b = 0;
+        while b < 7 {
+            if w.builtin_presents[b].state != 0 {
+                return false;
+            }
+            b += 1;
+        }
+        return w.stream_radio.state == 0
+            && w.stream_power.state == 0
+            && w.contact.state == 0
+            && w.profile_sample.state == 0
+            && w.wake.state == 0;
+    }
+    let mut i = 0;
+    while i < 5 {
+        if !cell_ok(rt, DISPLAY_LANE + i as u32, who, &w.client_jobs[i]) {
+            return false;
+        }
+        i += 1;
+    }
+    let sc = stream_cell(who);
+    if !cell_ok(rt, RADIO_LANE, sc, &w.stream_radio)
+        || !cell_ok(rt, POWER_LANE, sc, &w.stream_power)
+    {
+        return false;
+    }
+    if is_app(who) {
+        if !cell_ok(rt, TOUCH_LANE, CONTACT_CELL, &w.contact)
+            || !cell_ok(rt, POWER_LANE, 0, &w.wake)
+            || w.profile_sample.state != 0
+        {
+            return false;
+        }
+    } else {
+        // OPEN_APPS
+        if !cell_ok(rt, RADIO_LANE, PROFILE_SAMPLE_CELL, &w.profile_sample)
+            || w.contact.state != 0
+            || w.wake.state != 0
+        {
+            return false;
+        }
+    }
+    let apps = builtin_apps();
+    let mut b = 0;
+    while b < 7 {
+        if include_presents {
+            if !cell_ok(rt, DISPLAY_LANE, apps[b], &w.builtin_presents[b]) {
+                return false;
+            }
+        } else if w.builtin_presents[b].state != 0 {
+            return false;
+        }
+        b += 1;
+    }
+    true
 }
 
 /// The cells Runtime may touch while serving `who` (see `World::reachable`).

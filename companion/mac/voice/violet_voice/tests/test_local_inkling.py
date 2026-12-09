@@ -8,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from violet_voice.codex_conductor import CodexConductor, Session
@@ -123,6 +124,15 @@ class TestLocalChatAvailability(unittest.TestCase):
             with self.assertRaises(InklingUnavailable):
                 chat.start()
         self.assertFalse(chat.ready.is_set())
+
+    def test_startup_retries_once_after_native_worker_failure(self):
+        chat = LocalInklingChat(lambda: "", log=Mock())
+        failure = HTTPError("http://127.0.0.1", 502, "Bad Gateway", None, None)
+        reply = {"choices": [{"message": {"content": "ok"}}]}
+        with patch("violet_voice.local_inkling._chat_completion", side_effect=[failure, reply]) as complete:
+            chat.start()
+        self.assertTrue(chat.ready.is_set())
+        self.assertEqual(complete.call_count, 2)
 
     def test_only_the_reply_is_spoken_with_a_chat_route(self):
         spoken = []

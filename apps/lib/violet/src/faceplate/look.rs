@@ -86,6 +86,9 @@ pub const OPTIONS: &[(&str, &[&str])] = &[
     // black capsule in the middle, a round key under the right thumb, or a bar the width of Home
     // (Home's key.rs)
     ("agentKey", &["off", "capsule", "thumb", "bar"]),
+    // Settings › Agent › Speak replies to Mac messages: off by default for new and existing
+    // installs so typed Mac messages (and their delayed build updates) stay text-only on the phone.
+    ("agentSpeakMac", &["off", "on"]),
 ];
 
 /// The settings whose default is not their first option: the reference lists the options in

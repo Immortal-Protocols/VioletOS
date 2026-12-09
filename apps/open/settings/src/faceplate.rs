@@ -492,6 +492,15 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                         .trail(Trail::Switch(if st.screen_access { 1.0 } else { 0.0 })),
                     if st.screen_pair_ready { Act::ScreenAccess(!st.screen_access) } else { Act::None },
                 )]),
+                rows(Some("Voice replies"), vec![
+                    switch(
+                        "Speak replies to Mac messages",
+                        Some("Read aloud replies and build updates from typed Mac messages"),
+                        "agentSpeakMac",
+                        "on",
+                        "off",
+                    ),
+                ]),
                 Part::Rows {
                     lamps: Vec::new(),
                     label: Some("Summon"),
@@ -2915,15 +2924,14 @@ fn back_hit(x: f32, y: f32) -> bool {
 /// Ask the system for the power sheet (runtime/open/power.rs, the sheet the held power key
 /// brings on Home). True when it said it is coming; on the Mac, and on a system that does not
 /// know the word yet, false.
-/// What the phone is, as the system says (Settings › About; HANDOFF section 8: it was fixed in
-/// the code as the Moto G Pure, also on the Moto G Play).
+/// What the phone is, as the system says (Settings › About).
 fn device_name() -> String {
     if cfg!(any(test, target_os = "macos")) {
-        return "Moto G Play (2024)".into();
+        return "Violet phone".into();
     }
     let name = violet::sys("device");
     let name = name.trim();
-    if name.is_empty() || name.starts_with("error") { "This phone".into() } else { name.into() }
+    if name.is_empty() || name.starts_with("error") { "Violet phone".into() } else { name.into() }
 }
 
 fn power_sheet() -> bool {
@@ -3101,7 +3109,7 @@ mod tests {
             (Page::Colours, &["presets", "ground", "box"]),
             (Page::Display, &["appearance", "theme"]),
             (Page::Home, &["home", "searchBar", "topEdge", "dots", "join", "icons", "motion", "searchMove"]),
-            (Page::Agent, &["agentLook"]),
+            (Page::Agent, &["agentSpeakMac", "agentLook"]),
             (Page::Sound, &["haptics", "reduce"]),
         ];
         for (at, keys) in table {
@@ -3201,8 +3209,13 @@ mod tests {
         assert_eq!(rows.iter().map(|(r, _)| r.label.as_str()).collect::<Vec<_>>(), ["Pair with your Mac", "Relay"]);
         assert_eq!((&rows[0].1, rows[1].0.value.as_deref()), (&Act::OpenAgent, Some("relay.chariots.sh")));
         assert!(matches!(&parts[2], Part::Rows { label: Some("Screen sharing"), .. }));
-        assert!(matches!(&parts[3], Part::Rows { label: Some("Summon"), .. }));
-        assert!(matches!(&parts[4], Part::Seg { key: "agentLook", .. }));
+        let Part::Rows { label: voice_label, rows: voice_rows, .. } = &parts[3] else { panic!() };
+        assert_eq!(*voice_label, Some("Voice replies"));
+        assert_eq!(voice_rows[0].0.label, "Speak replies to Mac messages");
+        assert_eq!(voice_rows[0].0.trail, Trail::Switch(0.0), "off by default for new and existing installs");
+        assert!(matches!(voice_rows[0].1, Act::Switch { key: "agentSpeakMac", on: "on", off: "off" }));
+        assert!(matches!(&parts[4], Part::Rows { label: Some("Summon"), .. }));
+        assert!(matches!(&parts[5], Part::Seg { key: "agentLook", .. }));
         let paired = page(Page::Agent, &Status { agent_paired: true, ..st.clone() });
         let Part::Rows { rows, lamps, .. } = &paired[1] else { panic!() };
         assert_eq!((rows[0].0.label.as_str(), lamps[0]), ("Your Mac", Lamp::On));
@@ -4161,5 +4174,21 @@ mod tests {
         assert!(root.iter().any(|p| matches!(p, Part::Rows { rows, .. } if rows.iter().any(|(r, a)| r.label == "Privacy" && *a == Act::Open(Page::Privacy)))));
         st.consents = None;
         assert!(matches!(page(Page::Privacy, &st).as_slice(), [Part::Note(_)]));
+    }
+
+    #[test]
+    fn about_device_name_omits_moto_branding() {
+        assert_eq!(device_name(), "Violet phone");
+        let mut menu = Menu::new();
+        menu.open("about");
+        let parts = menu.parts(&Status::default());
+        let dev = parts
+            .iter()
+            .find_map(|p| match p {
+                Part::Rows { rows, .. } => rows.iter().find(|(r, _)| r.label == "Device").and_then(|(r, _)| r.value.clone()),
+                _ => None,
+            })
+            .expect("Device row in Settings -> About");
+        assert_eq!(dev, "Violet phone");
     }
 }

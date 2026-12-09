@@ -199,7 +199,8 @@ def build(out):
     common = c_flags(cc, board)
     rustc = find_rustc()
     rust = [rustc, "--edition=2021", "--target=" + arch["rust_target"], "-Cpanic=abort", "-Copt-level=s", "-Ccodegen-units=1",
-            "-Crelocation-model=static", "-Ctarget-cpu=" + board["cpu"]]
+            "-Crelocation-model=static", "-Ctarget-cpu=" + board["cpu"],
+            f"--remap-path-prefix={REPO}=/violet", f"--remap-path-prefix={Path.home()}=/src"]
 
     # The test program: a static ELF64 with its code, constants and data on separate pages.
     (out / "app.ld").write_text("""ENTRY(_start)

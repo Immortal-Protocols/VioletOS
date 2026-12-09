@@ -5,15 +5,18 @@ import Vision
 
 final class ScannerController: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate {
     let session = AVCaptureSession()
-    var onCode: (String) -> Void = { _ in }
+    var onCode: (Invitation) -> Void = { _ in }
     var onError: (String) -> Void = { _ in }
     private let queue = DispatchQueue(label: "scanner")
+    private var active = false
     private var found = false
     private var lastLook = Date.distantPast
 
     func start() {
+        active = true
         AVCaptureDevice.requestAccess(for: .video) { ok in
             DispatchQueue.main.async {
+                guard self.active else { return }
                 guard ok else { return self.onError("Allow the camera for Violet Agent in System Settings › Privacy") }
                 self.configure()
             }
@@ -39,6 +42,7 @@ final class ScannerController: NSObject, AVCaptureVideoDataOutputSampleBufferDel
     }
 
     func stop() {
+        active = false
         queue.async { self.session.stopRunning() }
     }
 
@@ -49,9 +53,11 @@ final class ScannerController: NSObject, AVCaptureVideoDataOutputSampleBufferDel
         req.symbologies = [.qr]
         try? VNImageRequestHandler(cvPixelBuffer: pixels, options: [:]).perform([req])
         for r in req.results ?? [] {
-            if let s = r.payloadStringValue, s.hasPrefix("violet-agent:") {
+            if let code = r.payloadStringValue, let invitation = Invitation(code), !invitation.fromMac {
                 found = true
-                DispatchQueue.main.async { self.onCode(s) }
+                DispatchQueue.main.async {
+                    if self.active { self.onCode(invitation) }
+                }
                 return
             }
         }
@@ -72,27 +78,51 @@ struct CameraPreview: NSViewRepresentable {
 }
 
 struct ScannerView: View {
-    let onCode: (String) -> Void
+    let onCode: (Invitation) -> Void
     let onCancel: () -> Void
     @State private var controller = ScannerController()
     @State private var error: String?
+    @State private var connecting = false
 
     var body: some View {
-        VStack(spacing: 14) {
-            Text("Show the phone's code to the camera").font(.title2.bold())
-            Text("Open Agent on the phone. Its code works once.").foregroundStyle(.secondary)
+        VStack(spacing: 18) {
+            Text("Show your Violet’s code to the camera")
+                .font(Violet.display(26)).foregroundStyle(Violet.ink)
+                .multilineTextAlignment(.center)
             ZStack {
                 CameraPreview(session: controller.session)
-                    .clipShape(RoundedRectangle(cornerRadius: 16))
-                RoundedRectangle(cornerRadius: 16).stroke(.purple.opacity(0.7), lineWidth: 3).padding(60)
-                if let error { Text(error).padding().background(.thinMaterial, in: RoundedRectangle(cornerRadius: 10)) }
+                    .clipShape(RoundedRectangle(cornerRadius: Violet.card))
+                RoundedRectangle(cornerRadius: Violet.card)
+                    .strokeBorder(.white.opacity(0.8), lineWidth: 1)
+                    .shadow(color: .black.opacity(0.65), radius: 2)
+                    .padding(30)
+                if connecting {
+                    ProgressView {
+                        Text("Connecting…").font(Violet.text(12)).foregroundStyle(Violet.ink)
+                    }
+                    .padding(12)
+                    .background(Violet.raised, in: RoundedRectangle(cornerRadius: Violet.card))
+                } else if let error {
+                    Text(error)
+                        .font(Violet.text(12))
+                        .foregroundStyle(Violet.ink)
+                        .multilineTextAlignment(.center)
+                        .padding(12)
+                        .background(Violet.raised, in: RoundedRectangle(cornerRadius: Violet.card))
+                        .padding(.horizontal, 8)
+                }
             }
-            .frame(width: 560, height: 420)
-            Button("Cancel", action: onCancel).keyboardShortcut(.cancelAction)
+            .frame(width: 236, height: 236)
+            Button("Cancel", action: onCancel)
+                .buttonStyle(Pill())
+                .keyboardShortcut(.cancelAction)
         }
-        .padding(24)
         .onAppear {
-            controller.onCode = { s in controller.stop(); onCode(s) }
+            controller.onCode = { invitation in
+                connecting = true
+                controller.stop()
+                onCode(invitation)
+            }
             controller.onError = { e in error = e }
             controller.start()
         }

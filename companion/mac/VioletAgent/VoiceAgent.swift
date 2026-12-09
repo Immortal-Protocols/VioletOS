@@ -12,6 +12,10 @@ private final class SpeechDaemon {
     private var socket: URL?
     private var lifetime: Pipe?
     private var observer: NSObjectProtocol?
+    var processID: pid_t? {
+        guard let process, process.isRunning else { return nil }
+        return process.processIdentifier
+    }
     var isRunning: Bool { process?.isRunning == true }
 
     func endpoint(repo: URL, python: URL) throws -> URL {
@@ -68,6 +72,7 @@ final class VoiceAgent: VoiceBackend {
     var onFailed: (String) -> Void = { _ in }
     var onStateChange: () -> Void = {}
 
+    static var speechDaemonPID: pid_t? { SpeechDaemon.shared.processID }
     static var speechDaemonRunning: Bool { SpeechDaemon.shared.isRunning }
     var isRunning: Bool { process?.isRunning == true }
     var configuredTTSRepo: String { ProcessInfo.processInfo.environment["VIOLET_TTS"] ?? LocalModelInventory.defaultTTSRepo }
@@ -222,8 +227,9 @@ final class VoiceAgent: VoiceBackend {
 
     func phone(online: Bool) { command(["cmd": "phone", "online": online]) }
     func setListening(_ listening: Bool, explicitToggle: Bool, endSession: Bool) {}
+    func setSpeakMacReplies(_ enabled: Bool) { command(["cmd": "speak_mac_replies", "on": enabled]) }
     func client(_ msg: [String: Any]) { command(["cmd": "client", "msg": msg]) }
-    func text(_ t: String) { command(["cmd": "text", "text": t]) }
+    func text(_ t: String, origin: TurnOrigin) { command(["cmd": "text", "text": t, "origin": origin.rawValue]) }
     func interrupt() { command(["cmd": "interrupt"]) }
     func instructionSettings() { command(["cmd": "instructions"]) }
     func rename(_ name: String) { command(["cmd": "rename", "name": name]) }

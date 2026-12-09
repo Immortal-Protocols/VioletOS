@@ -126,7 +126,7 @@ fn main() {
     synth::include(&mut tracks,&mut local_ids);
     // (9 Dec, faceplate 8157a77) until a heart is touched, Favourites holds the design's own picks
     library::seed_favourites(&mut tracks);
-    println!("music: loaded {} indexed tracks ({} local on Moto)", tracks.len(), local_ids.len());
+    println!("music: loaded {} indexed tracks ({} local on phone)", tracks.len(), local_ids.len());
 
     let (sync_tx, sync_rx) = sync::spawn();
     let mut player = player::Player::new().ok();
@@ -238,7 +238,7 @@ fn main() {
             println!("music: playing local {id}");
         } else {
             *downloading_id = Some(id.clone());
-            *sync_msg = "Downloading to Moto…".into();
+            *sync_msg = "Downloading to Violet…".into();
             if let Some(p) = player.as_mut() {
                 p.stop();
             }

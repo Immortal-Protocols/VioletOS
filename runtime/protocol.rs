@@ -45,8 +45,14 @@ impl Message {
         unsafe { ipc_reply(&mut self) }
     }
     pub fn put_text(&mut self, bytes: &[u8]) {
-        for (dest, src) in self.data.iter_mut().chain(&mut self.tail).zip(bytes) {
-            *dest = *src;
+        let mut i = 0;
+        while i < bytes.len() && i < 40 {
+            if i < 32 {
+                self.data[i] = bytes[i];
+            } else {
+                self.tail[i - 32] = bytes[i];
+            }
+            i += 1;
         }
     }
     pub fn text(&self) -> [u8; 40] {

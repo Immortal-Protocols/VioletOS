@@ -50,7 +50,30 @@ enum MultiPhoneRoutingHost {
         let room = pairingRoom(invite.secret)
         rooms[room]!.receive(.message(Offer(identity: b, role: Wire.phone, mode: Wire.pairing, room: room,
                                             secret: invite.secret, answering: Data(count: 32)).message))
-        precondition(paired?.key == b.publicKey.rawRepresentation.hex && first.online && !aRelay.stopped)
+        precondition(paired?.key == b.publicKey.rawRepresentation.hex && paired?.name == "VioletOS emulator" && first.online && !aRelay.stopped)
+        // Pairing a physical phone via Mac invite defaults to "Violet phone"; legacy QR n=Moto normalizes too.
+        var physicalPaired: PairedPhone?
+        let physPairing = PhoneLink(identity: mac, openRelay: open) {
+            if case .paired(let p) = $0 { physicalPaired = p }
+        }
+        let physInvite = Invitation(physPairing.invite(relay: "https://relay.chariots.sh", name: "Mac"))!
+        let physRoom = pairingRoom(physInvite.secret)
+        rooms[physRoom]!.receive(.message(Offer(identity: b, role: Wire.phone, mode: Wire.pairing, room: physRoom,
+                                                secret: physInvite.secret, answering: Data(count: 32)).message))
+        precondition(physicalPaired?.name == "Violet phone")
+        physPairing.stop()
+        var qrPaired: PairedPhone?
+        let qrPairing = PhoneLink(identity: mac, openRelay: open) {
+            if case .paired(let p) = $0 { qrPaired = p }
+        }
+        let qrSecret = Data(repeating: 0x42, count: 32)
+        let legacyQR = "violet-agent:1?r=https://relay.chariots.sh&k=\(b.publicKey.rawRepresentation.base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: ""))&s=\(qrSecret.base64EncodedString().replacingOccurrences(of: "+", with: "-").replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: ""))&n=Moto"
+        qrPairing.pair(Invitation(legacyQR)!)
+        let qrRoom = pairingRoom(qrSecret)
+        rooms[qrRoom]!.receive(.message(Offer(identity: b, role: Wire.phone, mode: Wire.pairing, room: qrRoom,
+                                              secret: qrSecret, answering: Data(count: 32)).message))
+        precondition(qrPaired?.name == "Violet phone")
+        qrPairing.stop()
         let (second, bSession, bRelay) = session(b)
         pairing.stop()
         let apps = Data([0x10]) + Data(#"{"t":"apps","id":1}"#.utf8)

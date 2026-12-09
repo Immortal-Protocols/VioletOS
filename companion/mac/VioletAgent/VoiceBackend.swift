@@ -128,6 +128,13 @@ enum AgentBackendKind: String, Codable, CaseIterable, Identifiable {
     }
 }
 
+enum TurnOrigin: String {
+    /// Typed in Violet Agent for Mac (or Mac CLI `--say`).
+    case macText = "mac_text"
+    /// Spoken or typed on the paired VioletOS phone.
+    case phone = "phone"
+}
+
 protocol VoiceBackend: AnyObject {
     var onBus: ([String: Any]) -> Void { get set }
     var onControl: ([String: Any]) -> Void { get set }
@@ -142,8 +149,9 @@ protocol VoiceBackend: AnyObject {
     func feed(_ pcm: Data)
     func phone(online: Bool)
     func setListening(_ listening: Bool, explicitToggle: Bool, endSession: Bool)
+    func setSpeakMacReplies(_ enabled: Bool)
     func client(_ msg: [String: Any])
-    func text(_ t: String)
+    func text(_ t: String, origin: TurnOrigin)
     func interrupt()
     func rename(_ name: String)
     func answer(_ id: Int, _ result: [String: Any])

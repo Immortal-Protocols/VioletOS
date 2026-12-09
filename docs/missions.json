@@ -1,9 +1,22 @@
 {
   "schema_version": "1.0.0",
   "repo": "Immortal-Protocols/VioletOS",
-  "count": 28,
-  "generated_at": "2026-12-09T03:29:57Z",
+  "count": 29,
+  "generated_at": "2026-12-09T10:34:00Z",
   "missions": [
+    {
+      "number": 228,
+      "title": "Seamless Voice Network Handoff",
+      "state": "open",
+      "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/228",
+      "updated_at": "2026-12-09T10:33:36Z",
+      "labels": [
+        "mission",
+        "mission:os",
+        "tier:medium"
+      ],
+      "body": "## Summary\nKeep live voice responsive when Wi-Fi fades but cellular data is available.\n\n## Points\n300\n\n## Goal\nWhen someone moves out of Wi-Fi range during an active live voice session, VioletOS should recognize that the Wi-Fi path has become unreliable and move the session onto available cellular data promptly. The session should continue as the same conversation instead of hanging while Wi-Fi remains associated or forcing the person to restart. Respect the user's mobile-data settings, microphone permissions, and existing privacy boundaries.\n\n## Acceptance Criteria\n- [ ] A degraded or stalled Wi-Fi data path is detected promptly, even while the device remains associated with the access point; signal strength alone is not treated as proof that internet access works\n- [ ] If cellular data is enabled and usable, the active voice session moves to cellular without waiting for Wi-Fi to fully disconnect and without requiring a manual network toggle or app restart\n- [ ] The same conversation and session state are preserved through handoff; do not create a duplicate session, silently end capture, or replay stale audio\n- [ ] Switching uses sensible hysteresis so brief Wi-Fi fluctuations do not cause repeated Wi-Fi/cellular bouncing; return to Wi-Fi only after it is stably usable\n- [ ] If cellular data is unavailable or disabled, keep the existing session state accurate and recover when a usable path returns; never enable mobile data or bypass the user's network preferences\n- [ ] Host integration tests cover degraded-but-associated Wi-Fi with cellular available, Wi-Fi loss, unavailable cellular, recovery, and transient signal changes\n- [ ] Document a Fogona handset check that walks from usable Wi-Fi toward weak coverage during a live voice session while cellular data remains available\n\n## Hints\n- Inspect VioletOS network selection, connectivity validation, and live voice transport/reconnect behavior before choosing the handoff point\n- Prefer validating actual path reachability and session health over relying on Wi-Fi signal bars alone\n- Keep network-path migration scoped to an active voice session unless the existing network architecture clearly supports a broader safe fix\n"
+    },
     {
       "number": 221,
       "title": "[Mission] Keep live voice sessions active while the screen is off",

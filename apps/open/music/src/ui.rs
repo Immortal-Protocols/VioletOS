@@ -333,9 +333,9 @@ fn draw_stations(c: &mut Canvas, f: &Fonts, s: &UiState) {
         let sub = if fav_total == 0 {
             "Connecting to your Mac…".to_string()
         } else if fav_local == fav_total {
-            format!("{fav_total} songs · All on Moto")
+            format!("{fav_total} songs · All on Violet")
         } else {
-            format!("{fav_total} songs · {fav_local} on Moto")
+            format!("{fav_total} songs · {fav_local} on Violet")
         };
         f.regular(23.0).draw(c, &sub, hero.x0 + 30, hero.y0 + 132, t.active_fg);
 
@@ -360,7 +360,7 @@ fn draw_stations(c: &mut Canvas, f: &Fonts, s: &UiState) {
         f.bold(27.0).draw(c, "All Songs", all_r.x0 + 26, all_r.y0 + 52, t.ink);
         let total = s.tracks.len();
         let local = s.local_ids.len();
-        let meta = format!("{total} tracks · {local} on Moto  ›");
+        let meta = format!("{total} tracks · {local} on Violet  ›");
         let mf = f.regular(22.0);
         mf.draw(c, &meta, all_r.x1 - 24 - mf.width(&meta), all_r.y0 + 51, t.muted);
     }
@@ -467,7 +467,7 @@ fn draw_playlist(c: &mut Canvas, f: &Fonts, s: &UiState, kind: &PlaylistKind) {
             let status_tag = if is_dl {
                 "Downloading…"
             } else if is_cached {
-                "On Moto"
+                "On Violet"
             } else {
                 "Mac"
             };
@@ -572,7 +572,7 @@ fn draw_generate(c: &mut Canvas, f: &Fonts, s: &UiState) {
         return;
     }
 
-    f.regular(24.0).draw(c, "Generates on your Mac's Locomo Music & saves to Moto.", 26, 174, t.muted);
+    f.regular(24.0).draw(c, "Generates on your Mac's Locomo Music & saves to Violet.", 26, 174, t.muted);
 
     for (i, title) in ["One Song", "Continuous", "Overnight"].iter().enumerate() {
         style::pill(c, GEN_MODES[i], 18.0, s.gen_mode == i, t);
@@ -668,7 +668,7 @@ fn draw_mini_player(c: &mut Canvas, f: &Fonts, s: &UiState) {
         };
         (tr.title.as_str(), st, tr.favorite)
     } else {
-        ("Downloading track…", "Saving to Moto".to_string(), false)
+        ("Downloading track…", "Saving to Violet".to_string(), false)
     };
 
     let tf = f.bold(25.0);
@@ -767,7 +767,7 @@ fn draw_now_playing(c: &mut Canvas, f: &Fonts, s: &UiState) {
     if let Some(tr) = s.current_track {
         let tf = f.bold(38.0);
         tf.draw(c, &tf.fit(&tr.title, 560), 36, 906, t.ink);
-        let cached_txt = if s.local_ids.contains(&tr.id) { "Saved on Moto" } else { "Downloading…" };
+        let cached_txt = if s.local_ids.contains(&tr.id) { "Saved on Violet" } else { "Downloading…" };
         let sub = format!("{}  ·  {}", tr.station, cached_txt);
         f.regular(24.0).draw(c, &sub, 36, 946, t.muted);
 

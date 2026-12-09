@@ -589,7 +589,7 @@ fn worker(cmd_rx: Receiver<SyncCmd>, evt: Sender<SyncEvent>) {
                 fav_sync_done = 0;
                 fav_sync_failed = 0;
                 if fav_sync_total == 0 {
-                    let _ = evt.send(SyncEvent::SyncProgress("All favorites saved on Moto!".into()));
+                    let _ = evt.send(SyncEvent::SyncProgress("All favorites saved on Violet!".into()));
                 } else {
                     if lan.is_none() {
                         mode = probe_lan(&mut lan);
@@ -735,7 +735,7 @@ fn worker(cmd_rx: Receiver<SyncCmd>, evt: Sender<SyncEvent>) {
                     }
                     if pending_fav_sync.is_empty() {
                         let done_msg = if fav_sync_failed == 0 {
-                            format!("Saved {fav_sync_done}/{fav_sync_total} favorites on Moto")
+                            format!("Saved {fav_sync_done}/{fav_sync_total} favorites on Violet")
                         } else {
                             format!(
                                 "Saved {fav_sync_done}/{fav_sync_total} favorites ({fav_sync_failed} failed)"

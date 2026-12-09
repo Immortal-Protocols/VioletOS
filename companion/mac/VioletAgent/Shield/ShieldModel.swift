@@ -22,10 +22,10 @@ final class ShieldModel: @unchecked Sendable {
         let tokens: Int
     }
 
-    static func load() async throws -> ShieldModel {
-        guard let tokDir = Bundle.main.url(forResource: "ShieldTokenizer", withExtension: nil),
-              let embURL = Bundle.main.url(forResource: "VioletShieldEmbedder", withExtension: "mlmodelc"),
-              let headURL = Bundle.main.url(forResource: "VioletShieldHead", withExtension: "mlmodelc") else {
+    static func load(from bundle: Bundle = .main) async throws -> ShieldModel {
+        guard let tokDir = bundle.url(forResource: "ShieldTokenizer", withExtension: nil),
+              let embURL = bundle.url(forResource: "VioletShieldEmbedder", withExtension: "mlmodelc"),
+              let headURL = bundle.url(forResource: "VioletShieldHead", withExtension: "mlmodelc") else {
             throw NSError(domain: "Shield", code: 1, userInfo: [NSLocalizedDescriptionKey: "model files missing from the app bundle (run tools/shield-trainer/train.py)"])
         }
         let tok = try await AutoTokenizer.from(modelFolder: tokDir)

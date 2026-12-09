@@ -24,6 +24,28 @@ fn a_restart_keeps_what_the_write_back_keeps_and_nothing_else() {
 }
 
 #[test]
+fn agent_speak_mac_replies_setting_defaults_off_and_persists_across_restart() {
+    let mut w = World::boot(Image::new().app("settings", "").app("agent", ""));
+    let settings = w.open_app("settings");
+    let agent = w.open_app("agent");
+    // Unset on a new or existing install -> empty (interpreted as off).
+    assert_eq!(w.app(agent).sys("get fp.agentSpeakMac").trim(), "");
+
+    // Opt in from Settings and reboot: preference persists.
+    assert!(w.app(settings).sys("set fp.agentSpeakMac on").starts_with("ok"));
+    let mut w = w.reboot();
+    let agent = w.open_app("agent");
+    assert_eq!(w.app(agent).sys("get fp.agentSpeakMac").trim(), "on");
+
+    // Turn back off and reboot: off persists.
+    let settings = w.open_app("settings");
+    assert!(w.app(settings).sys("set fp.agentSpeakMac off").starts_with("ok"));
+    let mut w = w.reboot();
+    let agent = w.open_app("agent");
+    assert_eq!(w.app(agent).sys("get fp.agentSpeakMac").trim(), "off");
+}
+
+#[test]
 fn a_new_boot_starts_with_every_page_free() {
     // The first boot's apps still hold memory when it goes down; procmgr.rs's
     // frame ledger must not carry their claims into the next boot.

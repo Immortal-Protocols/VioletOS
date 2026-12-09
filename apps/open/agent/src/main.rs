@@ -173,6 +173,10 @@ struct Agent {
     /// unless the user turned it on. Nothing Shield goes to the Mac while off.
     shield_on: bool,
     shield_checked: Option<Instant>,
+    /// Settings › Agent › Speak replies to Mac messages (fp.agentSpeakMac): off by default.
+    speak_mac_replies: bool,
+    /// True while the Mac's current speaking turn originated as a typed Mac message.
+    speech_origin_mac: bool,
     me: Identity,
     saved: Saved,
     /// Our relay: the shared setting "relay", else the built-in one.
@@ -274,6 +278,8 @@ pub(crate) fn test_agent() -> Agent {
         shield_polled: None,
         shield_on: false,
         shield_checked: None,
+        speak_mac_replies: false,
+        speech_origin_mac: false,
         me: Identity::from_seed(seed),
         saved: Saved { seed, peer: None, pairing: None, peer_name: String::new(), name: "Violet".into(), relay: None },
         relay: RELAY.into(),
@@ -419,7 +425,7 @@ impl Agent {
 
     fn pairing_url(&self) -> String {
         let s = self.secret.unwrap_or_default();
-        format!("violet-agent:1?r={}&k={}&s={}&n=Moto", self.relay, secure::b64url(&self.me.public()), secure::b64url(&s))
+        format!("violet-agent:1?r={}&k={}&s={}&n=Violet", self.relay, secure::b64url(&self.me.public()), secure::b64url(&s))
     }
 
     /// A message to the Mac: over the direct path when it is open, else the relay.
@@ -629,11 +635,13 @@ impl Agent {
         self.shield_requested = false;
         self.shield_polled = None;
         self.shield_on = shield_link_on();
+        self.speak_mac_replies = speak_mac_replies_on();
+        self.speech_origin_mac = false;
         self.shield_checked = Some(Instant::now());
         self.status = self.connected();
         let listening = !self.muted;
-        let device = if self.emulator { "VioletOS emulator" } else { "Moto G Pure" };
-        self.send_json(json!({"t": "hello", "publisher_workspace": publisher::workspace(), "name": device, "version": 1, "listening": listening, "python": has_python(), "python_https": std::path::Path::new("/lib/python3.12/violet-https-v1").is_file(), "python_arch": true, "arch": if cfg!(target_pointer_width = "64") { "aarch64" } else { "aarch32" }, "speech_mulaw": true, "shield": self.shield_on}));
+        let device = handshake_device_name(self.emulator);
+        self.send_json(json!({"t": "hello", "publisher_workspace": publisher::workspace(), "name": device, "version": 1, "listening": listening, "python": has_python(), "python_https": std::path::Path::new("/lib/python3.12/violet-https-v1").is_file(), "python_arch": true, "arch": if cfg!(target_pointer_width = "64") { "aarch64" } else { "aarch32" }, "speech_mulaw": true, "shield": self.shield_on, "speak_mac_replies": self.speak_mac_replies}));
         if self.pending_mic_wake || (self.home_session && !self.muted) {
             self.pending_mic_wake = false;
             self.pending_mic_since = None;
@@ -674,13 +682,17 @@ impl Agent {
                 }
             }
             0x21 if body.len() >= 4 => {
-                let seg = u32::from_le_bytes(body[..4].try_into().unwrap());
-                let _ = self.speech.send(voice::Speech::Pcm(seg, body[4..].to_vec()));
+                if self.allow_incoming_speech() {
+                    let seg = u32::from_le_bytes(body[..4].try_into().unwrap());
+                    let _ = self.speech.send(voice::Speech::Pcm(seg, body[4..].to_vec()));
+                }
             }
             // The same speech in µ-law, half the bytes (the Mac sends it once our hello says "speech_mulaw").
             0x24 if body.len() >= 4 => {
-                let seg = u32::from_le_bytes(body[..4].try_into().unwrap());
-                let _ = self.speech.send(voice::Speech::Pcm(seg, voice::unmulaw(&body[4..])));
+                if self.allow_incoming_speech() {
+                    let seg = u32::from_le_bytes(body[..4].try_into().unwrap());
+                    let _ = self.speech.send(voice::Speech::Pcm(seg, voice::unmulaw(&body[4..])));
+                }
             }
             0x33 => self.locomo.part(body),
             0x32 if self.shield_requested && self.shield_on && body.len() <= 512 => {
@@ -699,12 +711,28 @@ impl Agent {
         }
     }
 
+    fn allow_incoming_speech(&self) -> bool {
+        !self.speech_origin_mac || self.speak_mac_replies
+    }
+
+    fn apply_speak_mac_replies(&mut self, on: bool) {
+        if on == self.speak_mac_replies {
+            return;
+        }
+        self.speak_mac_replies = on;
+        println!("agent: speak replies to Mac messages {}", if on { "on" } else { "off" });
+        self.send_json(json!({"t": "speak_mac_replies", "on": on}));
+        if !on && self.speech_origin_mac && (self.speaking || self.activity == Activity::Speaking) {
+            self.stop_speaking(true);
+        }
+    }
+
     fn poll_shield(&mut self) {
         if self.session.is_none() {
             return;
         }
         // Follow Settings: tell the Mac when the choice changes, so it starts
-        // or stops its side (scoring, shield-verdicts.jsonl).
+        // or stops its side (scoring, shield-verdicts.jsonl) and speech routing.
         if self.shield_checked.map_or(true, |at| at.elapsed() >= Duration::from_secs(2)) {
             self.shield_checked = Some(Instant::now());
             let on = shield_link_on();
@@ -714,6 +742,7 @@ impl Agent {
                 println!("agent: Violet Shield {}", if on { "on" } else { "off" });
                 self.send_json(json!({"t": "shield", "on": on}));
             }
+            self.apply_speak_mac_replies(speak_mac_replies_on());
         }
         if !self.shield_requested || !self.shield_on
             || self.shield_polled.is_some_and(|last| last.elapsed() < Duration::from_millis(250)) {
@@ -786,9 +815,15 @@ impl Agent {
             }
             "state" => {
                 let was = self.activity;
+                match v["origin"].as_str() {
+                    Some("mac_text") => self.speech_origin_mac = true,
+                    Some("phone") => self.speech_origin_mac = false,
+                    _ if v["state"].as_str() != Some("speaking") => self.speech_origin_mac = false,
+                    _ => {}
+                }
                 self.activity = match v["state"].as_str() {
                     Some("thinking") => Activity::Thinking,
-                    Some("speaking") => Activity::Speaking,
+                    Some("speaking") if self.allow_incoming_speech() => Activity::Speaking,
                     Some("building") => Activity::Building,
                     _ => Activity::Listening,
                 };
@@ -827,6 +862,9 @@ impl Agent {
                 let gain = v["ctl"]["gain"].as_f64().unwrap_or(0.25) as f32;
                 if kind == "stop" {
                     self.activity = Activity::Listening;
+                    self.speech_origin_mac = false;
+                } else if !self.allow_incoming_speech() {
+                    return;
                 }
                 let _ = self.speech.send(voice::Speech::Control(kind, gain));
             }
@@ -1118,6 +1156,7 @@ impl Agent {
             "talk" => {
                 self.home_session = true;
                 self.muted = false;
+                self.speech_origin_mac = false;
                 self.update_mic();
                 if self.session.is_some() {
                     self.pending_mic_wake = false;
@@ -1151,6 +1190,7 @@ impl Agent {
                 self.home_session = true;
                 self.stop_speaking(true);
                 self.muted = false;
+                self.speech_origin_mac = false;
                 self.update_mic();
                 if self.session.is_some() {
                     self.pending_mic_wake = false;
@@ -1275,6 +1315,7 @@ impl Agent {
         } else {
             self.muted = false;
             self.home_session = true;
+            self.speech_origin_mac = false;
             if self.session.is_some() {
                 self.pending_mic_wake = false;
                 self.pending_mic_since = None;
@@ -1348,6 +1389,12 @@ fn host_relay_up() -> bool {
 /// Settings' choice for Violet Shield's link to the Mac (runtime "shield-link").
 fn shield_link_on() -> bool {
     violet::sys("shield-link").trim() == "on"
+}
+
+/// Settings › Agent › Speak replies to Mac messages (runtime "fp.agentSpeakMac").
+/// Defaults to off for new and existing installs when unset or any value other than "on".
+fn speak_mac_replies_on() -> bool {
+    violet::sys("get fp.agentSpeakMac").trim() == "on"
 }
 
 /// The catalog survives reboot and includes packages and a final free-space row.
@@ -1561,6 +1608,8 @@ fn main() {
         shield_polled: None,
         shield_on: false,
         shield_checked: None,
+        speak_mac_replies: speak_mac_replies_on(),
+        speech_origin_mac: false,
         me,
         saved,
         using: relay.clone(),
@@ -2382,7 +2431,7 @@ mod tests {
     #[test]
     fn pairing_code_draws() {
         let mut c = violet::Canvas::new(720, 1600);
-        let url = "violet-agent:1?r=https://example.apps.chariots.sh&k=nif642QP8M59daxr5YLqmjdgUWfZVPTYZFsd-zX23_Y&s=Cgs7s24Ubm5GCft4oiKaZJgeb61R67Vkao0TtA2kv0U&n=Moto";
+        let url = "violet-agent:1?r=https://example.apps.chariots.sh&k=nif642QP8M59daxr5YLqmjdgUWfZVPTYZFsd-zX23_Y&s=Cgs7s24Ubm5GCft4oiKaZJgeb61R67Vkao0TtA2kv0U&n=Violet";
         let (paper, ink) = (0xfff1_f0ef, 0xff1e_1e1d);
         c.fill(c.bounds(), ink);
         let high = violet::faceplate::tokens::module(360., 4.) * super::code::PLATE_MODULES;
@@ -2398,6 +2447,65 @@ mod tests {
         let out = std::env::var("AGENT_QR_OUT").unwrap_or_else(|_| std::env::temp_dir().join("agent-qr.ppm").display().to_string());
         std::fs::write(out, ppm).unwrap();
     }
+
+    #[test]
+    fn handshake_device_name_omits_moto_branding() {
+        assert_eq!(super::handshake_device_name(false), "Violet phone");
+        assert_eq!(super::handshake_device_name(true), "VioletOS emulator");
+    }
+    #[test]
+    fn mac_typed_audio_silent_by_default_and_respects_opt_in() {
+        use serde_json::json;
+        let (speech_tx, speech_rx) = mpsc::channel();
+        let mut a = super::test_agent();
+        a.speech = speech_tx;
+        assert!(!a.speak_mac_replies, "default off for new and existing installs");
+
+        // Mac-origin speaking state + PCM must be dropped while opt-in is off,
+        // while text transcripts still sync cleanly.
+        a.on_json(json!({"t": "state", "state": "speaking", "origin": "mac_text"}));
+        assert!(a.activity != super::Activity::Speaking);
+        let mut pcm_rec = vec![0x21u8];
+        pcm_rec.extend_from_slice(&1u32.to_le_bytes());
+        pcm_rec.extend_from_slice(&[0x10, 0x20, 0x30, 0x40]);
+        a.on_record(&pcm_rec);
+        let mut mulaw_rec = vec![0x24u8];
+        mulaw_rec.extend_from_slice(&2u32.to_le_bytes());
+        mulaw_rec.extend_from_slice(&[0x7f, 0x80]);
+        a.on_record(&mulaw_rec);
+        assert!(speech_rx.try_recv().is_err(), "no phone audio sent when opt-in is off");
+
+        a.on_json(json!({"t": "transcript", "who": "user", "text": "build a daily quote app", "final": true}));
+        a.on_json(json!({"t": "transcript", "who": "agent", "text": "Installed Daily Quote on your phone.", "final": true}));
+        assert_eq!(a.lines.len(), 2);
+        assert_eq!(a.lines[0], (true, "build a daily quote app".into()));
+        assert_eq!(a.lines[1], (false, "Installed Daily Quote on your phone.".into()));
+
+        // Phone-origin voice turn still plays normally while opt-in is off.
+        a.on_json(json!({"t": "state", "state": "speaking", "origin": "phone"}));
+        assert!(a.activity == super::Activity::Speaking);
+        a.on_record(&pcm_rec);
+        assert!(matches!(speech_rx.try_recv(), Ok(super::voice::Speech::Pcm(1, _))));
+
+        // Opt-in enabled: Mac-origin speech routes to the speaker.
+        a.apply_speak_mac_replies(true);
+        assert!(a.speak_mac_replies);
+        a.on_json(json!({"t": "state", "state": "speaking", "origin": "mac_text"}));
+        assert!(a.activity == super::Activity::Speaking);
+        a.on_record(&mulaw_rec);
+        assert!(matches!(speech_rx.try_recv(), Ok(super::voice::Speech::Pcm(2, _))));
+
+        // Turning opt-in off while Mac-origin speech is active stops playback.
+        a.speaking = true;
+        a.apply_speak_mac_replies(false);
+        assert!(!a.speak_mac_replies);
+        assert!(matches!(speech_rx.try_recv(), Ok(super::voice::Speech::Control(ref k, _)) if k == "stop"));
+        assert!(a.activity == super::Activity::Listening);
+    }
+}
+
+fn handshake_device_name(emulator: bool) -> &'static str {
+    if emulator { "VioletOS emulator" } else { "Violet phone" }
 }
 
 /// What Display is told of the agent's island and liquid (runtime/open/trusted_ui.rs

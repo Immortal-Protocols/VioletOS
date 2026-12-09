@@ -19,8 +19,27 @@ struct PairedPhone: Codable, Equatable, Identifiable {
     var allowPublishing: Bool?
     var addedAt: Date?
     var id: String { key }
-    var displayName: String { label ?? name }
+    var displayName: String { label ?? Self.normalizedName(name) }
     var discreet: Bool { discreetOnMac ?? true }
+
+    static let defaultHandsetName = "Violet phone"
+
+    /// Replace legacy Moto model names (from older pairings, QR codes, or phone handshakes)
+    /// with "Violet phone" without requiring re-pairing.
+    static func normalizedName(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return defaultHandsetName }
+        let lower = trimmed.lowercased()
+        if lower == "moto"
+            || lower.contains("moto g")
+            || lower.contains("motorola")
+            || lower.contains("xt2163")
+            || lower.contains("xt2413")
+        {
+            return defaultHandsetName
+        }
+        return trimmed
+    }
 }
 
 struct Saved: Codable {
@@ -44,14 +63,30 @@ struct Saved: Codable {
         phones[0].backend = backend
     }
 
+    /// Rewrite any saved legacy Moto model names in-place so existing pairings stop surfacing them.
+    @discardableResult
+    mutating func migrateLegacyNames() -> Bool {
+        var changed = false
+        for i in phones.indices {
+            let clean = PairedPhone.normalizedName(phones[i].name)
+            if phones[i].name != clean {
+                phones[i].name = clean
+                changed = true
+            }
+        }
+        return changed
+    }
+
     /// A new handshake may change the route and reported name, but the phone keeps its profile.
     mutating func paired(_ incoming: PairedPhone) -> PairedPhone {
+        let cleanName = PairedPhone.normalizedName(incoming.name)
         if let i = phones.firstIndex(where: { $0.key == incoming.key }) {
             phones[i].relay = incoming.relay
-            phones[i].name = incoming.name
+            phones[i].name = cleanName
             return phones[i]
         }
         var phone = incoming
+        phone.name = cleanName
         phone.isPrimary = phones.isEmpty
         phone.discreetOnMac = !phones.isEmpty
         phone.addedAt = Date()
@@ -72,15 +107,49 @@ struct Saved: Codable {
         phonesWithFirstApp?.remove(key)
     }
 
+    /// The phone the chat window targets: when the local emulator is active, route to the
+    /// emulator so chat/builds/installs never hit a paired physical handset; otherwise the
+    /// primary phone (or first paired).
+    func activeShownPhone(emulatorActive: Bool, emulatorRelay: String) -> PairedPhone? {
+        if emulatorActive, let emu = phones.first(where: { $0.relay == emulatorRelay }) {
+            return emu
+        }
+        return phones.first { $0.isPrimary == true } ?? phones.first
+    }
+
+    /// Register or refresh the local emulator pairing without disturbing any physical phone
+    /// pairing or its `isPrimary` flag.
+    @discardableResult
+    mutating func registerLocalEmulator(key: String, relay: String) -> PairedPhone {
+        // Replace any stale local-emulator entry with a different key, leaving all physical phones intact.
+        phones.removeAll { $0.relay == relay && $0.key != key }
+        if let i = phones.firstIndex(where: { $0.key == key }) {
+            phones[i].relay = relay
+            phones[i].name = "VioletOS emulator"
+            phones[i].discreetOnMac = false
+            return phones[i]
+        }
+        var phone = PairedPhone(key: key, name: "VioletOS emulator", relay: relay)
+        phone.isPrimary = phones.isEmpty
+        phone.discreetOnMac = false
+        phone.addedAt = Date()
+        phones.append(phone)
+        return phone
+    }
+
 }
 
 enum Store {
     static let productionRelay = "https://relay.chariots.sh"
     private static let service = "com.immortal.violet.agent"
     /// VIOLET_AGENT_PROFILE keeps a separate identity and pairing (the QEMU test uses "test").
+    static var profile: String {
+        ProcessInfo.processInfo.environment["VIOLET_AGENT_PROFILE"]
+            ?? (Bundle.main.object(forInfoDictionaryKey: "VioletAgentProfile") as? String ?? "")
+    }
+
     private static var account: String {
-        let p = ProcessInfo.processInfo.environment["VIOLET_AGENT_PROFILE"] ?? ""
-        return p.isEmpty ? "identity" : "identity-\(p)"
+        profile.isEmpty ? "identity" : "identity-\(profile)"
     }
 
     // The login keychain uses legacy access controls. Disable their prompts
@@ -94,7 +163,7 @@ enum Store {
     static let initial = fromKeychain ?? loadFile()
 
     private static var file: URL? {
-        let p = ProcessInfo.processInfo.environment["VIOLET_AGENT_PROFILE"] ?? ""
+        let p = profile
         guard !p.isEmpty else { return nil }
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         return base.appendingPathComponent("Violet Agent \(p)/pairing-keys.json")
@@ -102,7 +171,10 @@ enum Store {
 
     private static func loadFile() -> Saved? {
         guard let file else { return nil }
-        if let data = try? Data(contentsOf: file), let saved = try? JSONDecoder().decode(Saved.self, from: data) { return saved }
+        if let data = try? Data(contentsOf: file), var saved = try? JSONDecoder().decode(Saved.self, from: data) {
+            if saved.migrateLegacyNames() { writeFile(saved) }
+            return saved
+        }
         let fresh = Saved(seed: Curve25519.Signing.PrivateKey().rawRepresentation.hex, phones: [])
         return writeFile(fresh) ? fresh : nil
     }
@@ -148,7 +220,8 @@ enum Store {
         }
         let legacyProfile = saved.legacyWorkspaceOwner
         saved.migrateSinglePhone()
-        if !migrated.isEmpty || legacyProfile != saved.legacyWorkspaceOwner { update(saved) }
+        let renamed = saved.migrateLegacyNames()
+        if !migrated.isEmpty || legacyProfile != saved.legacyWorkspaceOwner || renamed { update(saved) }
         return saved
     }
 

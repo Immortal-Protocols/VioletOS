@@ -2703,13 +2703,9 @@ impl Runtime {
             Some("location") if words.next().is_none() && self.foreground == Some(i) && self.focused && !super::trusted_ui::covers() => self.location.read(i, sys::now_ns()),
             Some("location") => String::from("unavailable\n"),
             // What the phone is (Settings › About › Device).
-            Some("device") if words.next().is_none() => String::from(if cfg!(fogona_board) {
-                "Moto G Play (2024)\n"
-            } else if cfg!(moto_board) {
-                "Moto G Pure (XT2163DL)\n"
-            } else {
-                "QEMU\n"
-            }),
+            Some("device") if words.next().is_none() => {
+                alloc::format!("{}\n", device_label(cfg!(fogona_board), cfg!(moto_board)))
+            }
             Some("apps") => {
                 self.set_foreground(None);
                 self.shell.dirty = true;
@@ -3257,5 +3253,14 @@ fn sound_name(sound: u32) -> &'static str {
         SOUND_RECORDING => "recording",
         SOUND_STREAM => "stream",
         _ => "none",
+    }
+}
+
+/// Customer-facing device name reported by `violet::sys("device")` (Settings › About › Device).
+pub fn device_label(fogona: bool, moto: bool) -> &'static str {
+    if fogona || moto {
+        "Violet phone"
+    } else {
+        "QEMU"
     }
 }

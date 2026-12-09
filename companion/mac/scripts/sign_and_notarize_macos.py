@@ -40,6 +40,10 @@ from scan_macos_bundle import (
     is_macho,
     scan_bundle,
 )
+from bundle_emulator import (
+    QEMU_ENTITLEMENTS_PATH,
+    refresh_manifest as refresh_emulator_manifest,
+)
 
 DEFAULT_IDENTITY = "6E1739CEBD219E54CDA4421ABE2496ADBBA3A4FF"
 DEFAULT_TEAM_ID = "3UGCLFLDJ6"
@@ -264,8 +268,16 @@ def sign_bundle_inside_out(
         ]
         if p.name.startswith("codex"):
             cmd += ["--entitlements", str(codex_entitlements)]
+        elif p.name == "qemu-system-aarch64":
+            cmd += ["--entitlements", str(QEMU_ENTITLEMENTS_PATH)]
         cmd.append(str(p))
         runner.run("sign-machos", cmd)
+
+    # 3b. If the bundled emulator is present, refresh manifest.json SHA-256 digests
+    # now that qemu-system-aarch64 has its final Developer ID signature, BEFORE
+    # signing the top-level app bundle (which seals Contents/Resources/).
+    if (app / "Contents" / "Resources" / "Emulator" / "manifest.json").is_file():
+        refresh_emulator_manifest(app)
 
     # 4. Sign all nested bundles/frameworks/apps/xpc deepest-first
     nested_bundles = [
@@ -348,7 +360,12 @@ def smoke_test_helpers(runner: Runner, app: Path) -> list[dict]:
     for p in sorted(app.rglob("*")):
         if p.is_symlink() or not p.is_file() or not is_macho(p):
             continue
-        if p.name.startswith("codex") or p.name.startswith("gh-") or p.name == "gh":
+        if (
+            p.name.startswith("codex")
+            or p.name.startswith("gh-")
+            or p.name == "gh"
+            or p.name == "qemu-system-aarch64"
+        ):
             r = runner.run(f"smoke-{p.name}", [str(p), "--version"])
             results.append(
                 {
@@ -421,6 +438,7 @@ def verify_dmg_and_inside_app(
             expected_arch=expected_arch,
             team_id=team_id,
             verify_signed=True,
+            allow_guest_image_paths=True,
             allow_resource_macho=allow_resource_macho,
             extra_forbidden_terms=[],
         )
@@ -526,6 +544,7 @@ def main() -> int:
         expected_arch=args.arch,
         team_id=args.team_id,
         verify_signed=True,
+        allow_guest_image_paths=True,
         allow_resource_macho=args.allow_resource_macho,
         extra_forbidden_terms=[],
     )

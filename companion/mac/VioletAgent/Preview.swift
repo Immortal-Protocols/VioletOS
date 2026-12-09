@@ -4,7 +4,7 @@
 import SwiftUI
 
 enum PreviewScreen: String, CaseIterable {
-    case unpaired, home, working, done, pair, builder, built, chat, phone, missions, mission, pairing, apps, menus
+    case unpaired, home, working, done, pair, builder, built, chat, phone, missions, mission, pairing, apps, menus, models, buy
 
     static var requested: PreviewScreen? {
         let args = CommandLine.arguments
@@ -29,14 +29,17 @@ struct PreviewRoot: View {
     var body: some View {
         ZStack {
             switch shown {
-            case .unpaired, .pairing:
+            case .unpaired, .pairing, .buy:
                 AgentShell(state: AgentWindow.unpaired, actions: ConversationActions(), chats: ChatStore(preview: []),
-                           draft: $draft, phone: nil, pair: { screen = .pair }, startTab: shown == .pairing ? .phone : .agent) { EmptyView() }
+                           draft: $draft, phone: nil, pair: { screen = .pair },
+                           start: shown == .buy ? .buyViolet : .current,
+                           startTab: shown == .pairing ? .phone : .agent,
+                           showBuyVioletOverride: true) { EmptyView() }
             case .menus:
                 MenusPreview()
             case .pair:
                 AgentShell(state: AgentWindow.unpaired, actions: ConversationActions(), chats: ChatStore(preview: []),
-                           draft: $draft, phone: nil, pair: {}) { EmptyView() }
+                           draft: $draft, phone: nil, pair: {}, showBuyVioletOverride: true) { EmptyView() }
                 Color.black.opacity(0.08).ignoresSafeArea()
                 PairSheet(host: host, close: { screen = .unpaired }, preview: true)
                     .clipShape(RoundedRectangle(cornerRadius: Violet.card, style: .continuous))
@@ -44,7 +47,8 @@ struct PreviewRoot: View {
                 AgentShell(state: withModels(state), actions: actions, chats: chats, draft: $draft,
                            phone: SidebarPhone(name: "Violet phone", online: true, state: shown == .working ? "building" : "here",
                                                working: shown == .working),
-                           pair: {}, start: start, startTab: shown == .phone ? .phone : .agent) {
+                           pair: {}, start: start, startTab: shown == .phone ? .phone : .agent,
+                           showBuyVioletOverride: false) {
                     VStack(alignment: .leading, spacing: 12) {
                         ForEach([("Connection", "Direct, on this Wi-Fi"), ("System", "AArch64"), ("On this Mac", "2 models running"), ("ChatGPT", "Signed in")], id: \.0) { row in
                             HStack { Text(row.0).foregroundStyle(Violet.inkSoft); Spacer(); Text(row.1) }.font(Violet.text(13.5))
@@ -85,6 +89,7 @@ struct PreviewRoot: View {
         case .chat: return .chat(Self.oldChats[0].id)
         case .missions: return .missions
         case .apps: return .apps
+        case .models: return .settings
         default: return .current
         }
     }
@@ -458,6 +463,11 @@ private struct MenusPreview: View {
             HStack(alignment: .bottom, spacing: 40) {
                 panel { ModelMenu(models: providers, choices: options, inChat: true, pick: { _ in }, folded: $folded) }
                 panel { ThinkingMenu(thinking: thinking) }
+            }
+            // the key back to the latest, while the agent works and once it is done
+            HStack(spacing: 24) {
+                BackToLatestKey(working: true) {}
+                BackToLatestKey(working: false) {}
             }
             // the composer's row, as it reads under them
             HStack(spacing: 6) {

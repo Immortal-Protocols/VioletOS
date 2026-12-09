@@ -1,0 +1,68 @@
+{
+  "comment": "Pinned Violet Shield Core ML assets from the documented Hugging Face model repo (docs/violet-shield-poc.md).",
+  "repo": "NateRunsA-LIST/violet-shield-embeddinggemma2",
+  "revision": "c426dd30afc1e8adde5ae6a628d706e3ae214023",
+  "url_template": "https://huggingface.co/{repo}/resolve/{revision}/{remote}",
+  "files": [
+    {
+      "remote": "VioletShieldEmbedder.mlpackage/Manifest.json",
+      "local": "VioletShieldEmbedder.mlpackage/Manifest.json",
+      "size": 617,
+      "sha256": "43799277d85ecda5303078c747382f259a664261899ce83a1476216795c98f48"
+    },
+    {
+      "remote": "VioletShieldEmbedder.mlpackage/Data/com.apple.CoreML/model.mlmodel",
+      "local": "VioletShieldEmbedder.mlpackage/Data/com.apple.CoreML/model.mlmodel",
+      "size": 670461,
+      "sha256": "9def47c30971f816c7093e2dcbfc8247a880a9e18198ef9a1c97582339308e51"
+    },
+    {
+      "remote": "VioletShieldEmbedder.mlpackage/Data/com.apple.CoreML/weights/weight.bin",
+      "local": "VioletShieldEmbedder.mlpackage/Data/com.apple.CoreML/weights/weight.bin",
+      "size": 273811904,
+      "sha256": "5c78c0f9da91c5b96f5ba2971701bdf28bb3cceb54de9c7b148e26a83a895888"
+    },
+    {
+      "remote": "VioletShieldHead.mlpackage/Manifest.json",
+      "local": "VioletShieldHead.mlpackage/Manifest.json",
+      "size": 617,
+      "sha256": "a93ede0a08d1f4f590610b911dd5d0773acd782608a4be7ca8d568efd22c9db3"
+    },
+    {
+      "remote": "VioletShieldHead.mlpackage/Data/com.apple.CoreML/model.mlmodel",
+      "local": "VioletShieldHead.mlpackage/Data/com.apple.CoreML/model.mlmodel",
+      "size": 5277,
+      "sha256": "c2b72227dc88d8a841f2dd41d08b2702925c52cb62ab0a4efe9fb777a6e666e9"
+    },
+    {
+      "remote": "VioletShieldHead.mlpackage/Data/com.apple.CoreML/weights/weight.bin",
+      "local": "VioletShieldHead.mlpackage/Data/com.apple.CoreML/weights/weight.bin",
+      "size": 473088,
+      "sha256": "90502874dd78b6b3880547a7bc14a1530730689ce0149cd595370f55db9d1e92"
+    },
+    {
+      "remote": "tokenizer/chat_template.jinja",
+      "local": "ShieldTokenizer/chat_template.jinja",
+      "size": 1016,
+      "sha256": "4b852efc0b9960283e735363331e6f325b33bc74bdbaa076f595bc4e9b94d85e"
+    },
+    {
+      "remote": "tokenizer/tokenizer.json",
+      "local": "ShieldTokenizer/tokenizer.json",
+      "size": 32170510,
+      "sha256": "4d777ef5bdc1aa36227abdfb77c3e49e7b9c892d16e1b6bda41c393504828be4"
+    },
+    {
+      "remote": "tokenizer/tokenizer_config.json",
+      "local": "ShieldTokenizer/tokenizer_config.json",
+      "size": 1600,
+      "sha256": "fd4bc42eca490af2f3ab7e1e22cdef97a8c5a2354146d5700d5d55ecf70f1de5"
+    },
+    {
+      "remote": "ShieldFixtures.json",
+      "local": "ShieldFixtures.json",
+      "size": 38340,
+      "sha256": "55375c575aa07e3ef56967a2716a146bea9fc35f770cf5a49c175506586a66ec"
+    }
+  ]
+}

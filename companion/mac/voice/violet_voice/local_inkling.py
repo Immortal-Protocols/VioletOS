@@ -11,6 +11,7 @@ import os
 import re
 import threading
 import time
+import urllib.error
 import urllib.request
 from typing import Callable
 
@@ -197,64 +198,97 @@ VIOLET_LOCAL_TOOLS = [
 ]
 
 
-def _chat_completion(port: int, payload: dict, timeout: float = 60.0) -> dict:
-    url = f"http://127.0.0.1:{port}/v1/chat/completions"
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode(),
-        headers={"Content-Type": "application/json", "Authorization": "Bearer local"},
-    )
+def _models_healthy(port: int, model: str, timeout: float = 2.0) -> bool:
+    url = f"http://127.0.0.1:{port}/v1/models"
+    req = urllib.request.Request(url, headers={"Authorization": "Bearer local"})
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(req, timeout=timeout) as r:
-        return json.load(r)
+    try:
+        with opener.open(req, timeout=timeout) as r:
+            if r.status != 200:
+                return False
+            body = json.load(r)
+            ids = [m.get("id") for m in (body.get("data") or []) if isinstance(m, dict)]
+            return model in ids or bool(ids)
+    except Exception:
+        return False
+
+
+def _chat_completion(port: int, payload: dict, timeout: float = 60.0, max_busy_retries: int = 8) -> dict:
+    url = f"http://127.0.0.1:{port}/v1/chat/completions"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    for attempt in range(max_busy_retries + 1):
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json", "Authorization": "Bearer local"},
+        )
+        try:
+            with opener.open(req, timeout=timeout) as r:
+                return json.load(r)
+        except urllib.error.HTTPError as exc:
+            if exc.code in (429, 503) and attempt < max_busy_retries:
+                time.sleep(min(0.4 * (1.6 ** attempt), 3.0))
+                continue
+            raise
+    raise RuntimeError("Inkling completion retries exhausted")
 
 
 def _chat_stream(port: int, payload: dict, on_delta: Callable[[str], None], cancelled: Callable[[], bool],
-                 timeout: float = 60.0) -> tuple[str, list[dict]]:
+                 timeout: float = 60.0, max_busy_retries: int = 8) -> tuple[str, list[dict]]:
     """Stream SSE deltas from nanoattention for minimum time-to-first-spoken-word."""
     url = f"http://127.0.0.1:{port}/v1/chat/completions"
     stream_payload = dict(payload, stream=True)
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(stream_payload).encode(),
-        headers={"Content-Type": "application/json", "Authorization": "Bearer local"},
-    )
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    full = []
-    tool_calls: dict[int, dict] = {}
-    sanitizer = _StreamSanitizer(lambda s: (full.append(s), on_delta(s)))
-    with opener.open(req, timeout=timeout) as r:
-        for raw_line in r:
-            if cancelled():
-                break
-            line = raw_line.decode("utf-8", errors="ignore").strip()
-            if not line.startswith("data:"):
+    for attempt in range(max_busy_retries + 1):
+        if cancelled():
+            return "", []
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(stream_payload).encode(),
+            headers={"Content-Type": "application/json", "Authorization": "Bearer local"},
+        )
+        full = []
+        tool_calls: dict[int, dict] = {}
+        sanitizer = _StreamSanitizer(lambda s: (full.append(s), on_delta(s)))
+        try:
+            with opener.open(req, timeout=timeout) as r:
+                for raw_line in r:
+                    if cancelled():
+                        break
+                    line = raw_line.decode("utf-8", errors="ignore").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data)
+                    except ValueError:
+                        continue
+                    if chunk.get("error"):
+                        raise RuntimeError("Inkling reported a streaming error")
+                    delta = (chunk.get("choices") or [{}])[0].get("delta") or {}
+                    text_part = delta.get("content")
+                    if text_part:
+                        sanitizer.feed(text_part)
+                    for tc in delta.get("tool_calls") or []:
+                        idx = tc.get("index", 0)
+                        cur = tool_calls.setdefault(idx, {"id": tc.get("id", f"call_{idx}"), "type": "function",
+                                                          "function": {"name": "", "arguments": ""}})
+                        fn = tc.get("function") or {}
+                        if fn.get("name"):
+                            cur["function"]["name"] += fn["name"]
+                        if fn.get("arguments"):
+                            cur["function"]["arguments"] += fn["arguments"]
+            sanitizer.flush()
+            ordered_tools = [tool_calls[k] for k in sorted(tool_calls)]
+            return sanitize_inkling_text("".join(full)), ordered_tools
+        except urllib.error.HTTPError as exc:
+            if exc.code in (429, 503) and attempt < max_busy_retries and not cancelled():
+                time.sleep(min(0.4 * (1.6 ** attempt), 3.0))
                 continue
-            data = line[5:].strip()
-            if data == "[DONE]":
-                break
-            try:
-                chunk = json.loads(data)
-            except ValueError:
-                continue
-            if chunk.get("error"):
-                raise RuntimeError("Inkling reported a streaming error")
-            delta = (chunk.get("choices") or [{}])[0].get("delta") or {}
-            text_part = delta.get("content")
-            if text_part:
-                sanitizer.feed(text_part)
-            for tc in delta.get("tool_calls") or []:
-                idx = tc.get("index", 0)
-                cur = tool_calls.setdefault(idx, {"id": tc.get("id", f"call_{idx}"), "type": "function",
-                                                  "function": {"name": "", "arguments": ""}})
-                fn = tc.get("function") or {}
-                if fn.get("name"):
-                    cur["function"]["name"] += fn["name"]
-                if fn.get("arguments"):
-                    cur["function"]["arguments"] += fn["arguments"]
-    sanitizer.flush()
-    ordered_tools = [tool_calls[k] for k in sorted(tool_calls)]
-    return sanitize_inkling_text("".join(full)), ordered_tools
+            raise
+    raise RuntimeError("Inkling stream retries exhausted")
 
 
 class InklingUnavailable(RuntimeError):
@@ -294,13 +328,26 @@ class LocalInklingChat:
     def start(self) -> None:
         self.ready.clear()
         started = time.monotonic()
+        startup_prompt = {
+            "model": self.model,
+            "messages": [{"role": "user", "content": "Say ok."}],
+            "temperature": 0.0,
+            "max_tokens": 8,
+        }
         try:
-            response = _chat_completion(self.port, {
-                "model": self.model,
-                "messages": [{"role": "user", "content": "Say ok."}],
-                "temperature": 0.0,
-                "max_tokens": 8,
-            }, timeout=45.0)
+            try:
+                response = _chat_completion(self.port, startup_prompt, timeout=45.0)
+            except urllib.error.HTTPError as exc:
+                if exc.code in (429, 503) and _models_healthy(self.port, self.model):
+                    # Shared single-slot Inkling server is alive and busy serving another tenant.
+                    self.log(f"[violet] Inkling on port {self.port} is busy (HTTP {exc.code}) but healthy; marking ready")
+                    self.ready.set()
+                    return
+                if exc.code != 502:
+                    raise
+                # The adapter discards the failed native session. Try once with a fresh worker.
+                self.log("[violet] Inkling startup check failed; retrying with a fresh worker")
+                response = _chat_completion(self.port, startup_prompt, timeout=45.0)
             if not isinstance(response["choices"][0]["message"], dict):
                 raise ValueError("Inkling returned an invalid chat response")
         except Exception as exc:

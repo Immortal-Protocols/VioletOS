@@ -169,10 +169,11 @@ class _Seg:
 class Utterance:
     """One reply's speech. ``add`` is called from the conductor as text streams."""
 
-    def __init__(self, speaker: "Speaker", reply_id: int, t_user_end: float | None):
+    def __init__(self, speaker: "Speaker", reply_id: int, t_user_end: float | None, origin: str = "phone"):
         self.speaker = speaker
         self.id = reply_id
         self.t_user_end = t_user_end
+        self.origin = origin
         self.done = threading.Event()
         self.first_audio_at: float | None = None
         self.first_chunk_at: float | None = None  # first chunk ready for TTS
@@ -413,7 +414,7 @@ class Utterance:
             sp.transport.send_audio(seg.id, piece)
         sp._notify_audible()
         if first:
-            sp.bus.emit("assistant_audio_start", id=self.id,
+            sp.bus.emit("assistant_audio_start", id=self.id, origin=self.origin,
                         latency_ms=None if self.t_user_end is None else round((now - self.t_user_end) * 1000),
                         tts_ms=round((now - (self.first_chunk_at or now)) * 1000, 1))
 
@@ -477,8 +478,8 @@ class Speaker:
         self.voice = self.models.call("load_voice", voice=voice)["voice"]
 
     # ------------------------------------------------------------ speaking
-    def utterance(self, reply_id: int, t_user_end: float | None) -> Utterance:
-        utt = Utterance(self, reply_id, t_user_end)
+    def utterance(self, reply_id: int, t_user_end: float | None, origin: str = "phone") -> Utterance:
+        utt = Utterance(self, reply_id, t_user_end, origin=origin)
         with self._lock:
             self._active.append(utt)
         return utt

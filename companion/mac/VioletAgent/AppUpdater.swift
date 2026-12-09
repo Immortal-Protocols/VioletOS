@@ -64,13 +64,17 @@ final class AppUpdater: NSObject, ObservableObject {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        self.automaticChecksEnabled = UpdaterPolicy.automaticChecksDefault(in: defaults)
+        self.automaticChecksEnabled = Store.profile != "Dev" && UpdaterPolicy.automaticChecksDefault(in: defaults)
         super.init()
     }
 
     func start() {
         guard !started else { return }
         started = true
+        if Store.profile == "Dev" {
+            configurationProblem = "Updates are disabled in Violet Agent Dev."
+            return
+        }
 
         let info = Bundle.main.infoDictionary ?? [:]
         switch UpdaterPolicy.validateConfiguration(info: info, bundleURL: Bundle.main.bundleURL) {

@@ -12,6 +12,8 @@ struct ConversationState {
     var online = false
     var discreet = false
     var canCompose = false
+    /// a message sent now is answered (canCompose also holds while ChatGPT is still starting)
+    var chatReady = false
     var composeHint = "Available when the models are running"
     var items: [ConversationItem] = []
     /// the reply being written now
@@ -38,6 +40,10 @@ struct ConversationState {
     var chatGPT: Bool?
     /// the phone's screen as it is now (its mirror), when the Mac has it: a build shows it beside its steps
     var screen: NSImage?
+    /// the paired phone's synced or cached app inventory, used to reconcile Your apps across relaunches and chat switches
+    var phoneApps: PhoneAppInventory = .unpaired
+    /// the paired phone's app workspace, used to find local shareable artifacts for installed apps
+    var appsWorkspace: URL? = nil
 }
 
 /// One mind the agent can use: a name and one plain line (as ChatGPT's picker sets them out, read with REA).
@@ -111,11 +117,14 @@ struct BuildCardState: Equatable {
     var appName: String?
     /// the app as one installable file, when the Mac built it: what "Share with a friend" sends
     var file: URL?
+    /// the paired phone key this build belongs to, if scoped to a specific device
+    var deviceID: String? = nil
 
     static func == (a: Self, b: Self) -> Bool {
         a.title == b.title && a.status == b.status && a.position == b.position && a.detail == b.detail && a.steps == b.steps
             && a.seconds == b.seconds && a.started == b.started && a.canStop == b.canStop && a.retryLabel == b.retryLabel
             && a.code == b.code && a.installed == b.installed && a.appName == b.appName && a.file == b.file
+            && a.deviceID == b.deviceID
     }
 }
 
@@ -135,6 +144,7 @@ struct ConversationActions {
     var resume: (([SavedLine]) -> Void)? = nil
     /// signs in to ChatGPT, or out of it
     var signIn: (() -> Void)? = nil
+    var connectCloud: (() -> Void)? = nil
     var signOut: (() -> Void)? = nil
     /// the ChatGPT account signed in
     var accountName: String? = nil
@@ -188,8 +198,12 @@ final class ConversationLedger: ObservableObject {
         watchStream = model.$replyText.sink { [weak self] replies in
             if replies.values.contains(where: { !$0.isEmpty }) { self?.streamedAt = Date() }
         }
-        watchLines = model.$lines.sink { [weak self] lines in
-            guard let self, let last = lines.last, !last.user, let at = self.streamedAt,
+        watchLines = model.$lines.sink { [weak self, weak model] lines in
+            guard let self else { return }
+            if let model {
+                ChatStore.of(model).syncLive(lines: lines.map { ($0.user, $0.text, $0.at) })
+            }
+            guard let last = lines.last, !last.user, let at = self.streamedAt,
                   Date().timeIntervalSince(at) < 2 else { return }
             self.settledID = last.id.uuidString
             self.streamedAt = nil
@@ -249,6 +263,8 @@ struct LiveConversation: View {
     @ObservedObject var chats: ChatStore
     /// ChatGPT on this Mac, which talks when the phone's own agent is not running here
     @ObservedObject private var mac = MacChat.shared
+    @ObservedObject private var onboarding = AppDelegate.shared.onboarding
+    @ObservedObject private var host = AppDelegate.shared
     let discreet: Bool
     @Binding var draft: String
     let pair: () -> Void
@@ -268,10 +284,13 @@ struct LiveConversation: View {
             if let phone = model.phone { PhoneDetails(model: model, phone: phone, pair: pair) }
         }
         .sheet(isPresented: $addingModel) { AddModelSheet(model: model, close: { addingModel = false }) }
+        // ChatGPT is the one talking here: it starts now, not with the first message, so the chat is ready to be told so
+        .onAppear { if useMac { mac.start() } }
+        .onChange(of: useMac) { _, now in if now { mac.start() } }
         // apps written on this Mac before the phone was paired are built on it now, by its own builder
         .task {
             try? await Task.sleep(for: .seconds(4))
-            if model.phone != nil { mac.handOff(installer) }
+            if let key = model.phone?.key { mac.handOff(installer, phoneKey: key) }
         }
     }
 
@@ -301,7 +320,13 @@ struct LiveConversation: View {
         s.online = model.online
         s.discreet = discreet
         s.canCompose = model.canCompose
+        s.chatReady = model.canCompose || (useMac && mac.status == .ready)
         s.composeHint = model.speechEnabled ? "Available when the models are running" : "The agent is off on this Mac"
+        // local models alone were chosen at setup: while they arrive, say so (nothing asks for ChatGPT)
+        if localOnly, !model.canCompose {
+            s.composeHint = host.modelInstallSnapshot.localVoiceGroup.phase.isTerminalReady
+                ? LocalWait.starting : LocalWait.waiting(host.modelInstallSnapshot).hint
+        }
         s.heard = model.heard
         s.streaming = model.streamingReply
         s.live = ledger.live
@@ -309,8 +334,21 @@ struct LiveConversation: View {
         s.settledID = ledger.settledID
         s.models = models
         s.screen = model.activeMirrorFrame
+        s.phoneApps = model.phoneAppsInventory
+        s.appsWorkspace = model.workspace
         if useMac {
-            s.canCompose = true
+            if case .failed(let why) = mac.status {
+                s.canCompose = false
+                s.composeHint = why
+            } else if mac.status == .signIn || model.codexSignIn == .required {
+                s.canCompose = false
+                s.composeHint = "Sign in to ChatGPT to send messages here."
+            } else if mac.status == .ready {
+                s.canCompose = true
+            } else {
+                s.canCompose = false
+                s.composeHint = "Connecting to ChatGPT…"
+            }
             s.streaming = mac.streaming
             s.live = mac.thinking.map { LiveRun(detail: "Thinking", started: $0, steps: []) }
             s.queued = mac.queued
@@ -326,6 +364,10 @@ struct LiveConversation: View {
         s.chatGPT = model.codexSignIn == .signedIn ? true : (model.codexSignIn == .required ? false : nil)
         // when ChatGPT on this Mac is the one talking, its own sign-in is the one that counts
         if useMac { s.chatGPT = mac.status == .signIn ? false : (mac.account != nil || mac.status == .ready ? true : s.chatGPT) }
+        if !s.canCompose, model.inklingStartupError != nil {
+            s.composeHint = "Set up Inkling in Settings → Models to chat locally."
+            s.notice = s.composeHint
+        }
         if model.textTurnStatus == .interrupted { s.notice = "The chat disconnected before the reply arrived." }
 
         var items: [ConversationItem] = model.lines.map {
@@ -337,24 +379,30 @@ struct LiveConversation: View {
                                           kind: .run(seconds: run.seconds, steps: run.steps, stopped: run.stopped)))
         }
         for (id, task) in model.tasks {
-            guard let card = Self.card(task, building: model.buildingApp) else { continue }
+            guard var card = Self.card(task, building: model.buildingApp) else { continue }
+            card.deviceID = model.phone?.key
             let started = (task["started"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date()
             items.append(ConversationItem(id: "task-\(id)", at: started, kind: .build(card)))
         }
         for job in model.missionBuilds {
             var card = Self.card(job)
+            card.deviceID = model.phone?.key
             card.steps = model.missionSteps[job.id] ?? []
             if job.stage != .queued { card.code = SourcePeek.newest(in: model.workspace, since: job.created) }
             items.append(ConversationItem(id: "mission-\(job.id)", at: job.created, kind: .build(card)))
         }
         // apps written on this Mac stand in the conversation either way; ChatGPT's words only when it is the one talking
-        items += useMac ? mac.items : mac.items.filter { if case .build = $0.kind { return true } else { return false } }
+        let macItems = mac.items(forPhoneKey: model.phone?.key)
+        items += useMac ? macItems : macItems.filter { if case .build = $0.kind { return true } else { return false } }
         s.items = items.sorted { $0.at < $1.at }
         return s
     }
 
     /// the phone's own agent is not running on this Mac (no voice server or local models): ChatGPT talks instead
-    private var useMac: Bool { !model.canCompose && MacChat.available }
+    private var useMac: Bool { !model.canCompose && MacChat.available && !localOnly }
+
+    /// local models alone were chosen at setup: ChatGPT does not stand in for them
+    private var localOnly: Bool { onboarding.record.path == .local }
 
     private var installer: MacChat.Installer {
         { [model] name, title, folder, done in model.installMacApp(name: name, title: title, from: folder, done) }
@@ -377,17 +425,22 @@ struct LiveConversation: View {
         // ChatGPT writes the app on this Mac and the Mac checks it; then it goes onto the paired phone (or the
         // emulator, which pairs as one). The phone's own builder needs Codex's tools, which this build can't run.
         let install: MacChat.Installer? = model.phone == nil ? nil : installer
+        let targetPhoneKey = model.phone?.key
         a.build = { title, brief in
-            mac.build(title: title, brief: brief, install: install)
+            mac.build(title: title, brief: brief, phoneKey: targetPhoneKey, install: install)
             if model.phone == nil, !Emulator.shared.on { Emulator.shared.start() }
         }
         a.pair = pair
         a.openApp = { model.openOnPhone($0) }
+        a.connectCloud = { model.signInToCodex() }
         if useMac {
             a.resume = { mac.resume($0) }
             a.signIn = { mac.signIn() }
             a.signOut = { mac.signOut() }
             a.accountName = mac.account
+            if mac.status == .signIn {
+                a.fix = ("Sign in to ChatGPT", { mac.signIn() })
+            }
         }
         a.stopBuild = { id in if mac.builds.contains(where: { $0.id == id }) { mac.stopBuild(id) } else { model.stopBuilder() } }
         a.addModel = { addingModel = true }
@@ -403,7 +456,7 @@ struct LiveConversation: View {
         }
         a.retryBuild = { id in
             if let b = mac.builds.first(where: { $0.id == id }) {
-                mac.build(title: b.title, brief: b.brief, install: install)
+                mac.build(title: b.title, brief: b.brief, phoneKey: targetPhoneKey, install: install)
             } else if id.hasPrefix("mission-"), let n = UInt64(id.dropFirst("mission-".count)),
                let job = model.missionBuilds.first(where: { $0.id == n }) {
                 model.retryMission(job)
@@ -417,6 +470,57 @@ struct LiveConversation: View {
     private func cardTitle(_ id: String) -> String? {
         guard id.hasPrefix("task-"), let n = Int(id.dropFirst("task-".count)), let task = model.tasks[n] else { return nil }
         return task["goal"] as? String
+    }
+
+    /// Merges persisted pre-relaunch live lines from `ChatStore.live` with live `model.lines` (at >= since)
+    /// so a conversation started on a device remains intact in its history across relaunches without duplicates.
+    static func mergedLiveItems(model: AgentModel, ledger: ConversationLedger, chats: ChatStore) -> [ConversationItem] {
+        let liveModelLines = model.lines.filter { $0.at >= chats.since }
+        let persisted = chats.live?.lines ?? []
+        let incoming = liveModelLines.map { SavedLine(user: $0.user, text: $0.text) }
+        let mergedLines = ChatStore.mergeLines(base: persisted, incoming: incoming)
+        let prefixCount = max(0, mergedLines.count - liveModelLines.count)
+
+        var items: [ConversationItem] = []
+        let baseStart = chats.live?.started ?? Date()
+        for i in 0..<prefixCount {
+            let line = mergedLines[i]
+            items.append(ConversationItem(
+                id: "persisted-\(chats.live?.id.uuidString ?? "live")-\(i)",
+                at: baseStart.addingTimeInterval(Double(i) * 0.001),
+                kind: .message(user: line.user, text: line.text, linkURL: nil, linkLabel: nil)
+            ))
+        }
+        for line in liveModelLines {
+            items.append(ConversationItem(
+                id: line.id.uuidString,
+                at: line.at,
+                kind: .message(user: line.user, text: line.text, linkURL: line.linkURL, linkLabel: line.linkLabel)
+            ))
+        }
+        for (i, run) in ledger.runs.enumerated() where run.started >= chats.since {
+            items.append(ConversationItem(
+                id: "run-\(i)",
+                at: run.started.addingTimeInterval(run.seconds),
+                kind: .run(seconds: run.seconds, steps: run.steps, stopped: run.stopped)
+            ))
+        }
+        for (id, task) in model.tasks {
+            guard var card = Self.card(task, building: model.buildingApp) else { continue }
+            card.deviceID = model.phone?.key
+            let started = (task["started"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date()
+            if started >= chats.since {
+                items.append(ConversationItem(id: "task-\(id)", at: started, kind: .build(card)))
+            }
+        }
+        for job in model.missionBuilds where job.created >= chats.since {
+            var card = Self.card(job)
+            card.deviceID = model.phone?.key
+            card.steps = model.missionSteps[job.id] ?? []
+            if job.stage != .queued { card.code = SourcePeek.newest(in: model.workspace, since: job.created) }
+            items.append(ConversationItem(id: "mission-\(job.id)", at: job.created, kind: .build(card)))
+        }
+        return items.sorted { $0.at < $1.at }
     }
 
     /// A task from the voice server: builds get the stages; phone tasks a shorter card.
@@ -469,7 +573,9 @@ struct LiveConversation: View {
                               detail: job.detail.isEmpty ? job.stage.label : job.detail, steps: [],
                               seconds: nil, started: job.stage == .building ? job.created : nil,
                               canStop: job.stage == .building,
-                              retryLabel: job.stage == .failed ? (job.artifact == nil ? "build again" : "install again") : nil)
+                              retryLabel: job.stage == .failed ? (job.artifact == nil ? "build again" : "install again") : nil,
+                              installed: job.stage == .installed,
+                              appName: job.artifact?.name)
     }
 
     /// Where a build is, read from what it last said it was doing.
@@ -536,5 +642,83 @@ enum SourcePeek {
         }
         cache = (key, Date(), text)
         return text
+    }
+}
+
+/// Live conversation screen for a paired non-default device (such as a paired physical Violet phone
+/// while the local emulator is the default Mac chat target). Observes that device's own AgentModel,
+/// ConversationLedger, and ChatStore directly so phone-originated turns stream live and stay in that
+/// device's history without touching emulator chats.
+struct DeviceLiveChatView: View {
+    @ObservedObject var model: AgentModel
+    @ObservedObject var ledger: ConversationLedger
+    @ObservedObject var chats: ChatStore
+    let discreet: Bool
+    @Binding var draft: String
+    let pair: () -> Void
+    let newChat: () -> Void
+    let takeOn: (Mission) -> Void
+
+    init(
+        model: AgentModel,
+        discreet: Bool,
+        draft: Binding<String>,
+        pair: @escaping () -> Void,
+        newChat: @escaping () -> Void,
+        takeOn: @escaping (Mission) -> Void
+    ) {
+        self.model = model
+        self.ledger = ConversationLedger.of(model)
+        self.chats = ChatStore.of(model)
+        self.discreet = discreet
+        self._draft = draft
+        self.pair = pair
+        self.newChat = newChat
+        self.takeOn = takeOn
+    }
+
+    var body: some View {
+        AgentScreen(state: state, actions: actions, draft: $draft, newChat: newChat, takeOn: takeOn)
+            .id("\(model.phone?.key ?? "device")-\(chats.since.timeIntervalSince1970)")
+            .transition(.opacity)
+    }
+
+    private var state: ConversationState {
+        var s = ConversationState()
+        s.agentName = model.agentName
+        s.phoneName = model.phone?.displayName ?? "Violet"
+        s.online = model.online
+        s.discreet = discreet
+        s.canCompose = model.canCompose
+        s.chatReady = model.canCompose
+        s.composeHint = model.online
+            ? (model.speechEnabled ? "Available when the models are running" : "The agent is off on this Mac")
+            : "\(s.phoneName) is offline · saved conversation"
+        s.heard = model.heard
+        s.streaming = model.streamingReply
+        s.live = ledger.live
+        s.queued = ledger.queued
+        s.settledID = ledger.settledID
+        s.screen = model.activeMirrorFrame
+        s.phoneApps = model.phoneAppsInventory
+        s.appsWorkspace = model.workspace
+        s.mission = chats.mission.flatMap(Mission.named)
+        s.chatGPT = model.codexSignIn == .signedIn ? true : (model.codexSignIn == .required ? false : nil)
+        if model.textTurnStatus == .interrupted { s.notice = "The chat disconnected before the reply arrived." }
+        s.items = LiveConversation.mergedLiveItems(model: model, ledger: ledger, chats: chats)
+        return s
+    }
+
+    private var actions: ConversationActions {
+        var a = ConversationActions()
+        a.send = { ledger.send($0) }
+        a.queue = { ledger.queue($0) }
+        a.sendNow = { ledger.sendNow($0) }
+        a.removeQueued = { ledger.remove($0) }
+        a.pair = pair
+        a.openApp = { model.openOnPhone($0) }
+        a.connectCloud = { model.signInToCodex() }
+        a.stopBuild = { _ in model.stopBuilder() }
+        return a
     }
 }
