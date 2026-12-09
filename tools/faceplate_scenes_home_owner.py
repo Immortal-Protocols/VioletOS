@@ -22,8 +22,9 @@ from faceplate_scenes_owner import OWNER, ORDER
 
 KEY_DOWN, KEY_POWER = 4, 4
 RECORDER = (222, 250)
-# the menu's rows under Recorder (owner-hold-menu.json, e5e53c9: no sizes since): 390, then 52 a row
-RENAME, EDIT_HOME = (214, 416), (214, 468)
+# the menu's rows under Recorder (owner-hold-menu.json, e5e53c9: no sizes since): 390, then 52 a row;
+# Edit Home first, Rename under it since 9 Dec evening (faceplate e096896)
+EDIT_HOME, RENAME = (214, 416), (214, 468)
 
 
 # (Missions, first on the owner's Home, is not in faceplate_scenes' catalogue; My Violet is, but

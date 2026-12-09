@@ -1,9 +1,10 @@
 //! The pieces as round 41 draws them (os/apps/chess.js `sketch`, the default of `chessPieces`): one line
-//! figure each on 24, filled white or black, roughened by a turbulence that displaces it and traced a second
-//! time a hair apart. A filter of the browser's (feTurbulence, feDisplacementMap) makes the line what it is,
+//! figure each on 24, filled white or black, roughened by a turbulence that displaces it; White traced a
+//! second time a hair apart. (9 Dec, faceplate 3c69650, the owner: "too rough ... just make them black":
+//! the turbulence slower and lighter, .2 and .7 for .32 and 1.2, and Black solid ink, nothing inside.) A filter of the browser's (feTurbulence, feDisplacementMap) makes the line what it is,
 //! so the figures are the browser's own pixels: tools/chess_pieces.mjs draws every figure at every size the
 //! game shows it, in Studio and in Faceplate's form, and tools/chess_pieces.py keeps each as a premultiplied
-//! grey and a coverage per device pixel (apps/open/chess/pieces.bin, 64 figures, about 83 KB, 23 KB packed).
+//! grey and a coverage per device pixel (apps/open/chess/pieces.bin, 64 figures, about 56 KB, 10 KB packed).
 //!
 //! At rest a figure is set on the device pixels the browser set it on: its box's top-left floored to a whole
 //! device pixel, plus the offset the picture was read at, exactly. A figure on its way (gliding, carried,

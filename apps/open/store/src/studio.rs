@@ -361,6 +361,9 @@ mod tests {
     /// 530 · 620 · 710; owner-store-mix-games: the switch 52 high, its first row 60 under its top.
     #[test]
     fn the_first_page_stands_where_the_design_measures_it() {
+        // (it reads the look: held, as every test that does, so its first read never puts the stored
+        // look in place under a test of the Arcade that has worn its own)
+        let _look = violet::faceplate::look::hold_worn();
         // (9 Dec: no figure, so all of it 162 higher: the field at 114, as every first page)
         assert_eq!(mix(3), Mix { yours_name: 194.0, yours: 226.0, most_name: 336.0, most: 368.0, switch: 658.0, list: 718.0 });
         // the switch's keys: 79 wide, 4 apart, 4 in (Games at 99 in owner-store-mix-games)

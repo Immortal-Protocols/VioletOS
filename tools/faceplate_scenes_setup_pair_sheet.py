@@ -36,9 +36,9 @@ def sheet(env=None):
 
 SCENES = {
     "owner-setup-pair-sheet": sheet(),
-    # (no design picture of these: drawn to be looked at, measured on the code's)
+    # (item 45: the card's other steps, in the same slots)
     "owner-setup-pair-sheet-scan": sheet({"VIOLET_AGENT_PAIR": "scan"}),
     "owner-setup-pair-sheet-pairing": sheet({"VIOLET_AGENT_PAIR": "pairing:Studio Mac"}),
 }
 
-REFERENCE = {"owner-setup-pair-sheet-scan": "owner-setup-pair-sheet", "owner-setup-pair-sheet-pairing": "owner-setup-pair-sheet"}
+REFERENCE = {}
