@@ -65,6 +65,11 @@ pub enum Action {
     Release(String),
     /// Lock now: the system's lock screen.
     Lock,
+    /// (9 Dec) The connection test runs: its page opened, or "Test again".
+    NetTest,
+    /// (9 Dec) Settings › Privacy: application `name`'s answer for `cap` (a word of
+    /// `pages::PRIVACY`) taken back (false), or the application lets ask again (true).
+    Consent(String, &'static str, bool),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -93,15 +98,23 @@ pub enum Page {
     Spacing,
     /// (8 Dec, Studio) Hotspot: the phone cannot share its connection yet.
     Hotspot,
+    /// (9 Dec) Mobile data › Access point: the APN and the IP version.
+    Apn,
+    /// (9 Dec) Mobile data › Test the connection.
+    NetTest,
+    /// (9 Dec) Privacy: the eight things the system asks for, and who was allowed each.
+    Privacy,
 }
 
 /// The pages a search looks through, in the reference's order (settings.js `PAGES`, then the
 /// pages handset.js adds: its own pages keep the place of the ones they replace).
-const PAGES: [Page; 17] = [
+const PAGES: [Page; 20] = [
     Page::Type,
     Page::Spacing,
     Page::Hotspot,
     Page::Cellular,
+    Page::Apn,
+    Page::NetTest,
     Page::Agent,
     Page::Apps,
     Page::Display,
@@ -110,6 +123,7 @@ const PAGES: [Page; 17] = [
     Page::Home,
     Page::Sound,
     Page::Battery,
+    Page::Privacy,
     Page::Passcode,
     Page::Time,
     Page::About,
@@ -161,6 +175,12 @@ enum Act {
     Respace,
     /// (Studio) Flight mode's switch: the phone has no flight mode yet, and says so.
     Flight,
+    /// (9 Dec) Roaming's switch: the phone cannot keep the data at home yet, and says so.
+    Roaming,
+    /// (9 Dec) The connection test again.
+    Retest,
+    /// (9 Dec) A switch of Privacy: the application, the power, on (it may ask again) or off.
+    Grant(String, &'static str, bool),
 }
 
 /// A state at the right of its row (fp-lamp): on green, link blue, fault red, busy blinking.
@@ -208,6 +228,11 @@ enum Part {
     /// (Studio) A spacing of the design system as a bar in points, 0 to `max`, its name over it
     /// (settings.js `spacing`); it takes the nearest value the system keeps.
     Spacing { key: &'static str, label: &'static str, max: f32 },
+    /// (9 Dec, settings.js `.st-cellfig`) The figure of a page: thin and centred with its unit
+    /// in the faint ink, what it counts under it (Mobile data, the connection test).
+    Figure { value: String, unit: String, say: String },
+    /// (9 Dec) A group with nothing in it: its name, and one soft line under it.
+    Quiet { label: &'static str, line: &'static str },
 }
 
 /// A list without lamps.
@@ -295,6 +320,9 @@ fn title(page: Page) -> &'static str {
         Page::Type => "Type",
         Page::Spacing => "Spacing",
         Page::Hotspot => "Hotspot",
+        Page::Apn => "Access point",
+        Page::NetTest => "Connection test",
+        Page::Privacy => "Privacy",
     }
 }
 
@@ -336,19 +364,15 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                         (Row::new("Spacing").value(spacing_value(s)).trail(Trail::Chevron), Act::Open(Page::Spacing)),
                     ],
                 },
-                Part::Rows {
-                    lamps: Vec::new(),
-                    label: None,
-                    rows: vec![
-                        nav("Wi-Fi", "wifi", st.wifi.clone(), Act::System(Section::Wifi)),
-                    ],
-                },
+                Part::Rows { lamps: Vec::new(), label: None, rows: Vec::new() },
             ];
             if let Some(Part::Rows { rows, .. }) = out.last_mut() {
+                // (9 Dec, settings.js `root`) Mobile data first in the connections, then Wi-Fi
                 if st.cell_available {
                     rows.push(nav("Mobile data", "signal", pages::cellular_summary(st), Act::Open(Page::Cellular)));
                 }
                 rows.extend([
+                        nav("Wi-Fi", "wifi", st.wifi.clone(), Act::System(Section::Wifi)),
                         nav("Bluetooth", "bluetooth", if st.bt_on { "On" } else { "Off" }.into(), Act::System(Section::Bluetooth)),
                         // VioletOS has no hotspot and no flight mode yet: Hotspot is off (its page
                         // says why), and Flight mode's switch stays off and says so when touched
@@ -496,6 +520,9 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
             ),
         ],
         Page::Cellular => cellular_page(st),
+        Page::Apn => apn_page(st),
+        Page::NetTest => nettest_page(st),
+        Page::Privacy => privacy_page(st),
         Page::Battery => {
             let charge = if st.battery >= 0 { format!("{}%", st.battery) } else { "Unavailable".into() };
             let source = if st.charge.is_empty() || st.charge == "none" { "Battery".to_string() } else { st.charge.clone() };
@@ -656,6 +683,8 @@ fn root_rest(st: &Status) -> Vec<Part> {
             lamps: Vec::new(),
             label: None,
             rows: vec![
+                // (9 Dec, settings.js `root`: Privacy first in its group)
+                nav("Privacy", "eye", String::new(), Act::Open(Page::Privacy)),
                 nav("Passcode", "lock", if st.passcode { "On" } else { "Off" }.into(), Act::Open(Page::Passcode)),
                 nav("Date and time", "clock", CITIES[st.city.min(CITIES.len() - 1)].into(), Act::Open(Page::Time)),
             ],
@@ -804,60 +833,87 @@ fn link(st: &Status) -> Vec<Part> {
     out
 }
 
-fn cellular_page(st: &Status) -> Vec<Part> {
-    let info = |label: &str, value: &str| (Row::new(label).value(value), Act::None);
-    let usable = st.cell_available;
-    let on = usable && st.cell_enabled;
-    let mut top = vec![(
-        disabled(
-            Row::new("Mobile data")
-                .caption(if usable { "LTE packet data" } else { "Unavailable on this device" })
-                .trail(Trail::Switch(if on { 1.0 } else { 0.0 })),
-            !usable,
-        ),
-        if usable { Act::Cellular(!on) } else { Act::None },
-        Lamp::None,
-    )];
-    if usable {
-        let (word, lamp) = if !on {
-            ("Off".to_string(), Lamp::Off)
-        } else if st.cell_sim == "absent" {
-            ("No SIM card".to_string(), Lamp::Fault)
-        } else if st.cell_sim == "pin" {
-            ("SIM PIN required".to_string(), Lamp::Fault)
-        } else if st.cell_state == "online" || st.cell_default {
-            let tag = if st.cell_default { "Active data" } else { "Standby (Wi-Fi active)" };
-            (format!("{} \u{00b7} {tag}", if st.cell_carrier.is_empty() { "LTE" } else { &st.cell_carrier }),
-             if st.cell_default { Lamp::On } else { Lamp::Link })
-        } else if matches!(st.cell_state.as_str(), "connecting" | "attaching") || st.cell_reg == "searching" {
-            (pages::cellular_summary(st), Lamp::Busy)
-        } else {
-            (pages::cellular_summary(st), Lamp::Off)
-        };
-        top.push((Row::new(word), Act::None, lamp));
-    }
+/// A signal of 0 to 4 bars as the design's row Signal says it (settings.js `cell`).
+const SIGNAL_WORDS: [&str; 5] = ["none", "weak", "fair", "good", "excellent"];
 
-    let carrier = match (st.cell_carrier.is_empty(), st.cell_plmn.is_empty()) {
-        (false, false) => format!("{} ({})", st.cell_carrier, st.cell_plmn),
-        (false, true) => st.cell_carrier.clone(),
-        (true, false) => st.cell_plmn.clone(),
-        (true, true) => String::from("\u{2014}"),
+fn signal_word(st: &Status) -> &'static str {
+    SIGNAL_WORDS[st.cell_bars.min(4) as usize]
+}
+
+/// The radio carries data now (online, or the default route).
+fn cell_online(st: &Status) -> bool {
+    st.cell_state == "online" || st.cell_default
+}
+
+/// The figure at the top of Mobile data, its unit and the line under it. The design's figure
+/// is the data used this month; the runtime counts no bytes over the cellular link
+/// (runtime/open/wifi.rs `cellular_cmd` reports none), so the phone shows the signal its radio
+/// measures (RSRP, in dBm), or, while there is none, the network's name, and otherwise what
+/// stands in the way.
+fn cell_figure(st: &Status) -> (String, String, String) {
+    let none = |say: &str| ("\u{2013}".to_string(), String::new(), say.to_string());
+    if !st.cell_available {
+        return none("this phone has no mobile radio");
+    }
+    if !st.cell_enabled {
+        return none("mobile data is off");
+    }
+    match st.cell_sim.as_str() {
+        "absent" => return none("put a SIM in to use mobile data"),
+        "pin" => return none("the SIM asks for its PIN"),
+        "puk" | "error" => return none("the SIM cannot be read"),
+        _ => {}
+    }
+    if st.cell_rsrp != 0 && st.cell_reg != "none" {
+        let carrier = if st.cell_carrier.is_empty() { String::new() } else { format!(" \u{b7} {}", st.cell_carrier) };
+        return (st.cell_rsrp.to_string(), "dBm".into(), format!("the signal now, {}{carrier}", signal_word(st)));
+    }
+    let state = pages::cellular_summary(st).to_lowercase();
+    if !st.cell_carrier.is_empty() {
+        return (st.cell_carrier.clone(), String::new(), state);
+    }
+    none(&state)
+}
+
+/// What the row Network says: LTE while the data goes over it, standing by while Wi-Fi carries
+/// it (settings.js `cell`), else how far the radio has got.
+fn network_value(st: &Status) -> String {
+    if !st.cell_enabled {
+        return "off".into();
+    }
+    if cell_online(st) {
+        return if st.cell_default { "LTE".into() } else { "LTE \u{b7} standing by".into() };
+    }
+    match st.cell_state.as_str() {
+        "connecting" => "connecting".into(),
+        "attaching" => "searching".into(),
+        _ if st.cell_reg == "searching" => "searching".into(),
+        _ if st.cell_reg == "denied" => "refused".into(),
+        _ => "not connected".into(),
+    }
+}
+
+/// The SIM as the phone knows it: its state, and the last four figures of its number (ICCID).
+fn sim_value(st: &Status) -> String {
+    let state = match st.cell_sim.as_str() {
+        "ready" => "ready",
+        "present" => "in the phone",
+        "pin" => "asks for its PIN",
+        "puk" => "locked",
+        "error" => "cannot be read",
+        _ => "none",
     };
-    let signal = if !on || st.cell_reg == "none" {
-        String::from("\u{2014}")
-    } else if st.cell_rsrp != 0 {
-        format!("{}/4 \u{00b7} {} dBm", st.cell_bars.min(4), st.cell_rsrp)
+    if st.cell_iccid.len() >= 4 && st.cell_sim != "absent" {
+        format!("{state} \u{b7} \u{2026}{}", &st.cell_iccid[st.cell_iccid.len() - 4..])
     } else {
-        format!("{}/4 bars", st.cell_bars.min(4))
-    };
-    let sim_txt = if st.cell_iccid.len() >= 4 {
-        format!("{} (\u{2026}{})", st.cell_sim, &st.cell_iccid[st.cell_iccid.len() - 4..])
-    } else if !st.cell_sim.is_empty() {
-        st.cell_sim.clone()
-    } else {
-        String::from("absent")
-    };
-    let ip_txt = if !on {
+        state.into()
+    }
+}
+
+/// The address the data goes out from (Access point).
+fn address_value(st: &Status) -> String {
+    let on = st.cell_available && st.cell_enabled;
+    if !on {
         String::from("Disconnected")
     } else if st.cell_state != "online" {
         String::from("Not connected")
@@ -867,8 +923,64 @@ fn cellular_page(st: &Status) -> Vec<Part> {
         st.cell_ipv4.clone()
     } else {
         String::from("IPv6")
-    };
+    }
+}
 
+/// (9 Dec, settings.js `cell`, handoff owner-cell) Mobile data: the figure, the two switches,
+/// what the radio knows (Carrier, Network, Signal, Access point, SIM), and the connection test.
+/// Upstream's controls (the APN preset and the IP version, #212/#215) are the page Access point.
+fn cellular_page(st: &Status) -> Vec<Part> {
+    let info = |label: &str, value: &str| (Row::new(label).value(value), Act::None);
+    let usable = st.cell_available;
+    let on = usable && st.cell_enabled;
+    let (value, unit, say) = cell_figure(st);
+    let roaming = if st.cell_reg == "roaming" { "Roaming now \u{b7} data abroad can cost more" } else { "Data abroad can cost more" };
+    let mut out = vec![
+        Part::Figure { value, unit, say },
+        rows(
+            None,
+            vec![
+                (disabled(Row::new("Mobile data").trail(Trail::Switch(if on { 1.0 } else { 0.0 })), !usable), if usable { Act::Cellular(!on) } else { Act::None }),
+                // (the phone cannot keep the data at home yet: the switch stays off and says so)
+                (disabled(Row::new("Roaming").caption(roaming).trail(Trail::Switch(0.0)), !usable), if usable { Act::Roaming } else { Act::None }),
+            ],
+        ),
+    ];
+    if usable && st.cell_sim != "absent" {
+        let carrier = match (st.cell_carrier.is_empty(), st.cell_plmn.is_empty()) {
+            (false, _) => st.cell_carrier.clone(),
+            (true, false) => st.cell_plmn.clone(),
+            (true, true) => String::from("\u{2013}"),
+        };
+        let signal = if !on || st.cell_reg == "none" {
+            String::from("\u{2013}")
+        } else if st.cell_rsrp != 0 {
+            format!("{} \u{b7} {} dBm", signal_word(st), st.cell_rsrp)
+        } else {
+            signal_word(st).to_string()
+        };
+        let apn = if st.cell_apn.is_empty() { "as the carrier sets it".to_string() } else { st.cell_apn.clone() };
+        out.push(rows(
+            Some("The network"),
+            vec![
+                info("Carrier", &carrier),
+                info("Network", &network_value(st)),
+                info("Signal", &signal),
+                (Row::new("Access point").value(apn).trail(Trail::Chevron), Act::Open(Page::Apn)),
+                info("SIM", &sim_value(st)),
+            ],
+        ));
+    }
+    // (the design's value "checks it now" leaves the name no room on the phone: the name alone)
+    out.push(rows(None, vec![(Row::new("Test the connection").icon("globe").trail(Trail::Chevron), Act::Open(Page::NetTest))]));
+    out.push(Part::Note("Data only \u{2014} no voice calls, SMS, or 911"));
+    out
+}
+
+/// (9 Dec, settings.js `apn`) Access point: what the carrier's gateway is now and the address
+/// the data goes out from; then upstream's choices: which access point (as the carrier sets
+/// it, or one of two named), and the IP version.
+fn apn_page(st: &Status) -> Vec<Part> {
     let apn_chosen = match st.cell_apn.as_str() {
         "fast.t-mobile.com" => 1,
         "wholesale" => 2,
@@ -879,23 +991,15 @@ fn cellular_page(st: &Status) -> Vec<Part> {
         "v4" => 2,
         _ => 0,
     };
-    let net_rows = vec![
-        info("Carrier", &carrier),
-        info("Signal", &signal),
-        info("SIM", &sim_txt),
-        info("APN", if st.cell_apn.is_empty() { "Auto" } else { &st.cell_apn }),
-        info("Address", &ip_txt),
-    ];
+    let presets = ["As the carrier sets it", "fast.t-mobile.com", "wholesale"]
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (Row::new(*name).small().trail(Trail::Check(apn_chosen == i)), Act::Choose("apnPreset", i)))
+        .collect();
     vec![
-        lit(None, top),
-        rows(Some("Network"), net_rows),
-        Part::Choice {
-            id: "apnPreset",
-            label: "Access point",
-            options: vec!["Auto", "fast.t-mobile.com", "wholesale"],
-            chosen: apn_chosen,
-            caption: "Auto chooses fast.t-mobile.com (IPv6) with wholesale fallback for T-Mobile and MVNO SIMs.",
-        },
+        rows(None, vec![info_row("Access point", if st.cell_apn.is_empty() { "Auto" } else { &st.cell_apn }), info_row("Address", &address_value(st))]),
+        rows(Some("Which one"), presets),
+        Part::Note("As the carrier sets it: fast.t-mobile.com (IPv6), with wholesale for T-Mobile and MVNO SIMs when it fails."),
         Part::Choice {
             id: "ipFamily",
             label: "IP version",
@@ -903,8 +1007,108 @@ fn cellular_page(st: &Status) -> Vec<Part> {
             chosen: fam_chosen,
             caption: "IPv6 uses DNS64 and stateless 464XLAT for IPv4 apps; choose IPv4 for legacy CGNAT APNs.",
         },
-        Part::Note("Data only \u{2014} no voice calls, SMS, or 911"),
     ]
+}
+
+/// What carries the data now, as the connection test names it: mobile data while it is the
+/// default route, else Wi-Fi joined, else the iPhone's internet; None without any.
+fn network_name(st: &Status) -> Option<String> {
+    if st.cell_available && st.cell_enabled && cell_online(st) && st.cell_default {
+        return Some(format!("{}, LTE", if st.cell_carrier.is_empty() { "Mobile data" } else { &st.cell_carrier }));
+    }
+    if st.wifi_up {
+        return Some(match st.wifi.as_str() {
+            "" | "Connected" => "Wi-Fi".into(),
+            name => format!("Wi-Fi, {name}"),
+        });
+    }
+    if st.relay == "online" {
+        return Some("Phone internet".into());
+    }
+    if st.cell_available && st.cell_enabled && cell_online(st) {
+        return Some(format!("{}, LTE", if st.cell_carrier.is_empty() { "Mobile data" } else { &st.cell_carrier }));
+    }
+    None
+}
+
+/// Something carries data: the connection test has a network to test.
+pub fn has_network(st: &Status) -> bool {
+    network_name(st).is_some()
+}
+
+/// (9 Dec, settings.js `nettest`, handoff owner-nettest) The connection test: the speed down as
+/// the figure (or the time a page took, when the speed could not be read), then what it
+/// checked: the network, names, a page, the round trip (nettest.rs). The speed up is not
+/// measured: the phone has nothing to send it to. Without a network: "turn on Wi-Fi or mobile
+/// data".
+fn nettest_page(st: &Status) -> Vec<Part> {
+    use super::nettest::Step;
+    let again = rows(None, vec![(Row::new("Test again").icon("globe"), Act::Retest)]);
+    let Some(net) = network_name(st) else {
+        return vec![
+            Part::Figure { value: "\u{2013}".into(), unit: String::new(), say: "turn on Wi-Fi or mobile data".into() },
+            rows(Some("What it checked"), vec![info_row("The network", "not reached")]),
+            again,
+        ];
+    };
+    let o = &st.net;
+    let running = o.running || !o.started;
+    let figure = match o.figure() {
+        Some((v, "Mbps")) => Part::Figure { value: v, unit: "Mbps".into(), say: "down, the speed a page loads at".into() },
+        Some((v, unit)) => Part::Figure { value: v, unit: unit.into(), say: "a page took this long; the speed was not read".into() },
+        None if running => Part::Figure { value: "\u{2013}".into(), unit: String::new(), say: "testing it now".into() },
+        None => Part::Figure {
+            value: "\u{2013}".into(),
+            unit: String::new(),
+            say: if o.names == Step::Failed { "names are not found: no way to the internet".into() } else { "the internet does not answer".into() },
+        },
+    };
+    let found = |step: Step, done: &dyn Fn(u32) -> String, failed: &str| match step {
+        Step::Took(ms) => done(ms),
+        Step::Failed => failed.to_string(),
+        Step::Waiting if running => "\u{2026}".to_string(),
+        Step::Waiting => "\u{2013}".to_string(),
+    };
+    vec![
+        figure,
+        rows(
+            Some("What it checked"),
+            vec![
+                info_row("The network", &net),
+                info_row("Names", &found(o.names, &|ms| format!("found \u{b7} {ms} ms"), "not found")),
+                info_row("A page", &found(o.page, &|ms| format!("loaded \u{b7} {ms} ms"), "did not load")),
+                info_row("Round trip", &found(o.trip, &|ms| format!("{ms} ms"), "no answer")),
+            ],
+        ),
+        again,
+    ]
+}
+
+/// (9 Dec, settings.js `privacy`, handoff owner-privacy) Privacy: every one of the eight things
+/// the system asks for, each with the applications that were answered: a switch on for those
+/// allowed, which takes it back; off for those refused, which lets them ask again. A group no
+/// application has asked for says so in one soft line.
+fn privacy_page(st: &Status) -> Vec<Part> {
+    let Some(all) = &st.consents else {
+        return vec![Part::Note("This system does not say yet which applications were allowed what.")];
+    };
+    let mut out: Vec<Part> = pages::PRIVACY
+        .iter()
+        .map(|&(cap, label)| {
+            let asked: Vec<(Row, Act)> = all
+                .iter()
+                .filter(|c| c.cap == cap)
+                .map(|c| (Row::new(c.title.clone()).trail(Trail::Switch(if c.allow { 1.0 } else { 0.0 })), Act::Grant(c.name.clone(), cap, !c.allow)))
+                .collect();
+            if asked.is_empty() {
+                Part::Quiet { label, line: "No app has asked" }
+            } else {
+                rows(Some(label), asked)
+            }
+        })
+        .collect();
+    out.push(Part::Note("An application asks the first time it needs one of these. Turned off, it may not use it; turned on again, it asks the next time it needs it."));
+    out
 }
 
 /// Every name a search can find, with the page it is on (`found()` in the reference).
@@ -935,7 +1139,8 @@ fn names(st: &Status) -> Vec<(String, Page)> {
                 Part::Code { label, .. } => out.push((label.to_string(), at)),
                 Part::Key { word, .. } => out.push((word.to_string(), at)),
                 Part::Spacing { label, .. } => out.push((label.to_string(), at)),
-                Part::Note(_) | Part::Offer | Part::Readout { .. } | Part::Empty(_) => {}
+                Part::Quiet { label, .. } => out.push((label.to_string(), at)),
+                Part::Note(_) | Part::Offer | Part::Readout { .. } | Part::Empty(_) | Part::Figure { .. } => {}
             }
         }
     }
@@ -1437,7 +1642,12 @@ impl Menu {
 
     /// The page in view is Phone Link or Mobile data: its states change by the second.
     pub fn on_link(&self) -> bool {
-        matches!(self.page(), Page::Link | Page::Cellular)
+        matches!(self.page(), Page::Link | Page::Cellular | Page::Apn | Page::NetTest)
+    }
+
+    /// Privacy is open (in view or under the page in view): who was allowed what is read.
+    pub fn on_privacy(&self) -> bool {
+        self.stack.iter().any(|(p, _)| *p == Page::Privacy)
     }
 
     /// A search on the first page that found nothing: the list offers the agent, and a key at
@@ -1678,6 +1888,8 @@ impl Menu {
                 Part::Themes { .. } => return labelled(THEMES.len() as f32 * (fp::look().row + studio::seam()) - studio::seam()),
                 Part::Key { .. } => return studio::KEY_H,
                 Part::Offer => return studio::OFFER_H,
+                Part::Figure { .. } => return studio::FIGURE_H,
+                Part::Quiet { .. } => return studio::label_height() + studio::LINE,
                 _ => {}
             }
         }
@@ -1693,6 +1905,8 @@ impl Menu {
                 style.line + space::S4 + parts::caption_style().line + bar.map_or(0.0, |_| layout::STACK_MD + BAR) + tag.map_or(0.0, |_| space::S12 + TAG)
             }
             Part::Empty(_) => fp::t().readout_sm.line,
+            Part::Figure { .. } => fp::t().readout_xl.line + space::S4 + parts::caption_style().line,
+            Part::Quiet { line, .. } => labelled(parts::note_height(f, line, FULL)),
             Part::Key { .. } => fp::look().key,
             Part::Seg { caption, .. } => labelled(size::CONTROL_MD) + caption.map_or(0.0, |c| LABEL_GAP + parts::note_height(f, c, FULL)),
             Part::Choice { caption, .. } => labelled(size::CONTROL_MD) + LABEL_GAP + parts::note_height(f, caption, FULL),
@@ -1874,6 +2088,25 @@ impl Menu {
                 }
                 Part::Empty(text) => {
                     f.label(cv, fp::t().readout_sm, text, x + layout::PAD, y, fp::g().ink_1);
+                }
+                Part::Figure { value, unit, say } if studio => studio::figure(cv, f, y, value, unit, say),
+                Part::Figure { value, unit, say } => {
+                    // (Faceplate: the readout's figure, its unit and its caption under it)
+                    let g = fp::g();
+                    let style = fp::t().readout_xl;
+                    let vx = x + layout::PAD;
+                    f.label(cv, style, value, vx, y, g.ink_1);
+                    if !unit.is_empty() {
+                        let body = fp::t().body;
+                        let unit_top = y + (style.line - body.line) / 2.0 + (style.size - body.size) * 0.36;
+                        f.label(cv, body, unit, vx + f.width(style, value) + space::S2, unit_top, g.ink_3);
+                    }
+                    f.label(cv, parts::caption_style(), say, vx, y + style.line + space::S4, g.ink_2);
+                }
+                Part::Quiet { label, line } if studio => studio::quiet(cv, f, y, label, line),
+                Part::Quiet { label, line } => {
+                    let y = y + parts::note(cv, f, label, x, y, FULL) + LABEL_GAP;
+                    parts::note(cv, f, line, x, y, FULL);
                 }
                 Part::Key { word, glyph, tone, .. } => {
                     let held = self.pressed == Some((n, 0));
@@ -2152,7 +2385,7 @@ impl Menu {
                 }
                 Part::Offer => Some((n, 0, Act::Ask)),
                 Part::Key { act, .. } => Some((n, 0, act.clone())),
-                Part::Slider { .. } | Part::Spacing { .. } | Part::Note(_) | Part::Code { .. } | Part::Readout { .. } | Part::Empty(_) => None,
+                Part::Slider { .. } | Part::Spacing { .. } | Part::Note(_) | Part::Code { .. } | Part::Readout { .. } | Part::Empty(_) | Part::Figure { .. } | Part::Quiet { .. } => None,
             };
         }
         None
@@ -2254,7 +2487,7 @@ impl Menu {
             // (a choice, a switch: what changes is the choice itself, not the row)
             self.pressed = self
                 .hit(st, x, y)
-                .filter(|(_, _, act)| !matches!(act, Act::Set(..) | Act::Switch { .. } | Act::UsePreset(_) | Act::City(_) | Act::Shield(_) | Act::ScreenAccess(_) | Act::Relay(_) | Act::Cellular(_) | Act::May(..) | Act::Choose(..)))
+                .filter(|(_, _, act)| !matches!(act, Act::Set(..) | Act::Switch { .. } | Act::UsePreset(_) | Act::City(_) | Act::Shield(_) | Act::ScreenAccess(_) | Act::Relay(_) | Act::Cellular(_) | Act::May(..) | Act::Choose(..) | Act::Grant(..) | Act::Roaming))
                 .map(|(n, i, _)| (n, i));
             // a strong or accent key is felt as it goes down (fp-button)
             if let Some((n, _)) = self.pressed {
@@ -2412,7 +2645,12 @@ impl Menu {
                     Page::Apps => println!("settings: AgentApps"),
                     _ => {}
                 }
-                None
+                // (the connection test runs when its page opens; Privacy reads who was allowed what)
+                match page {
+                    Page::NetTest => Some(Action::NetTest),
+                    Page::Privacy => Some(Action::App),
+                    _ => None,
+                }
             }
             Act::System(section) => {
                 self.keys_go_with_the_page();
@@ -2496,6 +2734,12 @@ impl Menu {
                 self.tell("Flight mode", "Not on this phone yet");
                 None
             }
+            Act::Roaming => {
+                self.tell("Roaming", "The phone cannot keep the data at home yet");
+                None
+            }
+            Act::Retest => Some(Action::NetTest),
+            Act::Grant(name, cap, allow) => Some(Action::Consent(name, cap, allow)),
             Act::Respace => {
                 for (key, value) in [("seam", "4"), ("homeGap", "4"), ("homePad", "12")] {
                     look::set(key, value);
@@ -2521,7 +2765,8 @@ impl Menu {
     fn tap_feel(&self, st: &Status, n: usize, i: usize, act: &Act) -> Option<&'static str> {
         match act {
             Act::Shield(_) | Act::ScreenAccess(_) | Act::Relay(_) | Act::Cellular(_) | Act::May(..) | Act::Release(_) | Act::Switch { .. } => Some("commit"),
-            Act::Respace => Some("tick"),
+            Act::Respace | Act::Retest => Some("tick"),
+            Act::Grant(..) => Some("commit"),
             Act::NewCode => Some("tick"),
             Act::Ask => Some("press"),
             Act::Set(..) | Act::Choose(..) => {
@@ -3625,9 +3870,24 @@ mod tests {
         assert!(matches!(&about[1], Part::Rows { rows, .. } if rows.iter().any(|(r, _)| r.label == "Mobile data" && r.value.as_deref() == Some("T-Mobile \u{00b7} LTE"))));
         let cell = page(Page::Cellular, &st);
         assert!(cell.iter().any(|p| matches!(p, Part::Note(msg) if *msg == "Data only \u{2014} no voice calls, SMS, or 911")));
+        let value = |parts: &[Part], label: &str| {
+            parts
+                .iter()
+                .find_map(|p| match p {
+                    Part::Rows { rows, .. } => rows.iter().find(|(r, _)| r.label == label).map(|(r, _)| r.value.clone()),
+                    _ => None,
+                })
+                .flatten()
+        };
+        // (9 Dec) what the radio knows, in the design's rows
+        assert_eq!(value(&cell, "Carrier").as_deref(), Some("T-Mobile"));
+        assert_eq!(value(&cell, "Network").as_deref(), Some("LTE"));
+        assert_eq!(value(&cell, "Signal").as_deref(), Some("good \u{b7} -95 dBm"));
+        assert_eq!(value(&cell, "Access point").as_deref(), Some("fast.t-mobile.com"));
+        assert_eq!(value(&cell, "SIM").as_deref(), Some("ready \u{b7} \u{2026}1234"));
         st.cell_default = false;
         let standby = page(Page::Cellular, &st);
-        assert!(matches!(&standby[0], Part::Rows { rows, .. } if rows.iter().any(|(r, _)| r.label == "T-Mobile \u{00b7} Standby (Wi-Fi active)")));
+        assert_eq!(value(&standby, "Network").as_deref(), Some("LTE \u{b7} standing by"));
         st.cell_default = true;
         let mut menu = Menu::new();
         menu.open("cellular");
@@ -3638,39 +3898,210 @@ mod tests {
         let mut off_st = st.clone();
         off_st.cell_enabled = false;
         off_st.cell_state = "idle".into();
-        let off_cell = page(Page::Cellular, &off_st);
-        let addr_row = off_cell
+        assert_eq!(value(&page(Page::Apn, &off_st), "Address").as_deref(), Some("Disconnected"));
+        assert_eq!(value(&page(Page::Apn, &st), "Address").as_deref(), Some("IPv6 + 464XLAT (192.0.0.4)"));
+
+        // Access point: the three access points are rows, the one in use checked, each touched
+        // chooses it (upstream's preset, CellularApnPreset)
+        let mut menu = Menu::new();
+        menu.open("apn");
+        let (top, bottom) = menu.window(&st);
+        let mut found = Vec::new();
+        let mut y = top;
+        while y < bottom {
+            if let Some((_, _, Act::Choose("apnPreset", i))) = menu.hit(&st, 180.0, y) {
+                if found.last() != Some(&i) {
+                    found.push(i);
+                }
+            }
+            y += 2.0;
+        }
+        assert_eq!(found, [0, 1, 2]);
+        let apn = page(Page::Apn, &st);
+        let checked: Vec<bool> = apn
             .iter()
             .find_map(|p| match p {
-                Part::Rows { rows, .. } => rows.iter().find(|(r, _)| r.label == "Address").map(|(r, _)| r.value.clone()),
+                Part::Rows { label: Some("Which one"), rows, .. } => Some(rows.iter().map(|(r, _)| r.trail == Trail::Check(true)).collect()),
                 _ => None,
             })
-            .flatten();
-        assert_eq!(addr_row.as_deref(), Some("Disconnected"));
+            .unwrap();
+        assert_eq!(checked, [false, true, false]);
+    }
 
-        // Ensure "fast.t-mobile.com" fits cleanly inside its pill and hit-tests accurately.
-        let apn_options = ["Auto", "fast.t-mobile.com", "wholesale"];
-        let cells = choice_segments(&menu.fonts, FULL, &apn_options);
-        for (opt, (_, cw)) in apn_options.iter().zip(&cells) {
-            assert!(
-                menu.fonts.width(fp::t().label, opt) <= cw - space::S8,
-                "option {opt:?} width exceeds cell {cw}"
-            );
+    /// The phone as the owner has it: Studio.
+    fn studio_worn() {
+        look::wear(look::settings_from(&[("form", "studio"), ("look", "Studio"), ("theme", "studio"), ("seam", "4"), ("switchStyle", "soft")]));
+    }
+
+    fn online() -> Status {
+        let mut st = Status::default();
+        pages::cellular_status_parse(
+            &mut st,
+            "available=1 enabled=1 probe=0 default=1 state=online sim=ready reg=home ps=1 rat=lte bars=3 rsrp=-84 rssi=-70 plmn=310-260 carrier=542d4d6f62696c65 apn=fast.t-mobile.com ip=v6 wds=2 clat=1 mtu=1420 v4=192.0.0.4 wds_err=0 iccid=89012600001234\n",
+        );
+        st
+    }
+
+    /// The first part of a page and the line of every row of a list, by label.
+    fn row_value(parts: &[Part], label: &str) -> Option<String> {
+        parts.iter().find_map(|p| match p {
+            Part::Rows { rows, .. } => rows.iter().find(|(r, _)| r.label == label).map(|(r, _)| r.value.clone().unwrap_or_default()),
+            _ => None,
+        })
+    }
+
+    /// Every action a touch on a page hands Settings, from the top of its window to its foot,
+    /// the page scrolled as far as it goes as well.
+    fn acts_on(menu: &mut Menu, st: &Status) -> Vec<Act> {
+        let mut out = Vec::new();
+        let (_, most) = menu.range(st);
+        for scroll in [0.0, most] {
+            menu.stack.last_mut().unwrap().1 = scroll;
+            let (top, bottom) = menu.window(st);
+            let mut y = top;
+            while y < bottom {
+                if let Some((_, _, act)) = menu.hit(st, 180.0, y) {
+                    if !out.contains(&act) {
+                        out.push(act);
+                    }
+                }
+                y += 2.0;
+            }
         }
-        let parts = menu.parts(&st);
-        let (tops, _) = menu.place(&parts);
-        let apn_idx = parts
+        menu.stack.last_mut().unwrap().1 = 0.0;
+        out
+    }
+
+    /// (9 Dec, handoff owner-cell) Mobile data in Studio: first among the connections with the
+    /// signal and "T-Mobile · LTE"; its page opens on the figure (the signal: the phone counts no
+    /// bytes), the two switches, The network, and the connection test.
+    #[test]
+    fn mobile_data_opens_on_its_figure_and_the_network() {
+        let _held = look::hold_worn();
+        studio_worn();
+        let st = online();
+        let root = page(Page::Root, &st);
+        let Part::Rows { rows, label: None, .. } = &root[1] else { panic!("the connections") };
+        assert_eq!((rows[0].0.label.as_str(), rows[0].0.icon, rows[0].0.value.as_deref()), ("Mobile data", Some("signal"), Some("T-Mobile \u{b7} LTE")));
+        assert_eq!(rows[1].0.label, "Wi-Fi");
+        let cell = page(Page::Cellular, &st);
+        assert!(matches!(&cell[0], Part::Figure { value, unit, say } if value == "-84" && unit == "dBm" && say == "the signal now, good \u{b7} T-Mobile"));
+        assert_eq!(row_labels(&cell[1]), ["Mobile data", "Roaming"]);
+        assert!(matches!(&cell[2], Part::Rows { label: Some("The network"), .. }));
+        assert_eq!(row_labels(&cell[2]), ["Carrier", "Network", "Signal", "Access point", "SIM"]);
+        assert_eq!(row_labels(&cell[3]), ["Test the connection"]);
+        // the figure measures as the design's: 24, the figure 64, 6, its line, 32
+        let menu = Menu::new();
+        assert_eq!(menu.height(&cell[0]), 146.0);
+        // the radio without its signal yet: the network's name; no SIM: what to do
+        let mut quiet = st.clone();
+        quiet.cell_rsrp = 0;
+        assert!(matches!(&page(Page::Cellular, &quiet)[0], Part::Figure { value, unit, .. } if value == "T-Mobile" && unit.is_empty()));
+        quiet.cell_sim = "absent".into();
+        let none = page(Page::Cellular, &quiet);
+        assert!(matches!(&none[0], Part::Figure { value, say, .. } if value == "\u{2013}" && say == "put a SIM in to use mobile data"));
+        assert!(!none.iter().any(|p| matches!(p, Part::Rows { label: Some("The network"), .. })), "no SIM, no network to list");
+        // every row there is touched: the switch, Roaming, Access point, the test
+        let mut menu = Menu::new();
+        menu.open("cellular");
+        let acts = acts_on(&mut menu, &st);
+        for want in [Act::Cellular(false), Act::Roaming, Act::Open(Page::Apn), Act::Open(Page::NetTest)] {
+            assert!(acts.contains(&want), "{want:?} in {acts:?}");
+        }
+        let mut cv = Canvas::new(violet::W, violet::H);
+        menu.draw(&mut cv, &st, &Fonts::faceplate());
+    }
+
+    /// (9 Dec, handoff owner-nettest) The connection test: opening its page runs it; the figure
+    /// is the speed down, the rows what it checked; without a network it says what to turn on.
+    #[test]
+    fn the_connection_test_runs_when_opened_and_says_what_it_found() {
+        use super::super::nettest::{Outcome, Step};
+        let _held = look::hold_worn();
+        studio_worn();
+        let mut st = online();
+        st.net = Outcome { running: false, started: true, names: Step::Took(21), trip: Step::Took(48), page: Step::Took(180), down: Some(304) };
+        let test = page(Page::NetTest, &st);
+        assert!(matches!(&test[0], Part::Figure { value, unit, say } if value == "30" && unit == "Mbps" && say == "down, the speed a page loads at"));
+        assert_eq!(row_labels(&test[1]), ["The network", "Names", "A page", "Round trip"]);
+        assert_eq!(row_value(&test, "The network").as_deref(), Some("T-Mobile, LTE"));
+        assert_eq!(row_value(&test, "Names").as_deref(), Some("found \u{b7} 21 ms"));
+        assert_eq!(row_value(&test, "A page").as_deref(), Some("loaded \u{b7} 180 ms"));
+        assert_eq!(row_value(&test, "Round trip").as_deref(), Some("48 ms"));
+        assert_eq!(row_labels(&test[2]), ["Test again"]);
+        // on Wi-Fi, the network is its name; the speed not read: the page's time
+        st.cell_default = false;
+        st.wifi_up = true;
+        st.wifi = "Studio".into();
+        st.net.down = None;
+        let test = page(Page::NetTest, &st);
+        assert_eq!(row_value(&test, "The network").as_deref(), Some("Wi-Fi, Studio"));
+        assert!(matches!(&test[0], Part::Figure { value, unit, .. } if value == "180" && unit == "ms"));
+        // still running: what has not been found yet waits
+        st.net = Outcome { running: true, started: true, names: Step::Took(21), ..Outcome::default() };
+        let test = page(Page::NetTest, &st);
+        assert!(matches!(&test[0], Part::Figure { say, .. } if say == "testing it now"));
+        assert_eq!(row_value(&test, "A page").as_deref(), Some("\u{2026}"));
+        // nothing carries data
+        let mut off = Status::default();
+        off.wifi = "Not connected".into();
+        let none = page(Page::NetTest, &off);
+        assert!(matches!(&none[0], Part::Figure { value, say, .. } if value == "\u{2013}" && say == "turn on Wi-Fi or mobile data"));
+        assert!(!has_network(&off) && has_network(&st));
+        // its row on Mobile data opens it and runs it; Test again runs it again
+        let mut menu = Menu::new();
+        menu.open("cellular");
+        let st = online();
+        let (_, most) = menu.range(&st);
+        menu.stack.last_mut().unwrap().1 = most;
+        let (top, bottom) = menu.window(&st);
+        let y = (0..((bottom - top) as i32)).map(|d| top + d as f32).find(|&y| matches!(menu.hit(&st, 180.0, y), Some((_, _, Act::Open(Page::NetTest))))).expect("the row");
+        assert_eq!(touch_at(&mut menu, &st, violet::device::TOUCH_DOWN, 180.0, y), None);
+        assert_eq!(touch_at(&mut menu, &st, violet::device::TOUCH_UP, 180.0, y), Some(Action::NetTest));
+        assert_eq!(menu.page(), Page::NetTest);
+        assert!(acts_on(&mut menu, &st).contains(&Act::Retest));
+    }
+
+    /// (9 Dec, handoff owner-privacy) Privacy: all eight things the system asks for, in the
+    /// design's order and words; each with the applications answered, a switch on for those
+    /// allowed (off takes it back) and off for those refused (on lets them ask again); a group
+    /// nobody has asked for says so; a system that does not tell says that.
+    #[test]
+    fn privacy_lists_who_was_allowed_each_of_the_eight() {
+        let _held = look::hold_worn();
+        studio_worn();
+        let mut st = Status::default();
+        st.installed = pages::parse_installed("rounds\t2048\tRounds\n");
+        st.consents = pages::parse_consents("compass location=allow\nrecorder mic=allow\nrounds net=allow jit=deny\n", &st.installed);
+        let parts = page(Page::Privacy, &st);
+        let groups: Vec<&str> = parts
             .iter()
-            .position(|p| matches!(p, Part::Choice { id: "apnPreset", .. }))
-            .expect("apnPreset choice");
-        let (top, _) = menu.window(&st);
-        let pill_y = top + tops[apn_idx] + parts::caption_style().line + LABEL_GAP + size::CONTROL_MD / 2.0;
-        for (i, (off, cw)) in cells.iter().enumerate() {
-            let cx = layout::MARGIN + space::S4 + off + cw / 2.0;
-            assert!(
-                matches!(menu.hit(&st, cx, pill_y), Some((_, hit_i, Act::Choose("apnPreset", choose_i))) if hit_i == i && choose_i == i),
-                "expected hit on segment {i} at x={cx}"
-            );
-        }
+            .filter_map(|p| match p {
+                Part::Rows { label, .. } => *label,
+                Part::Quiet { label, .. } => Some(*label),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(groups, ["Where you are", "Microphone", "Camera", "The internet", "Bluetooth", "Install apps", "Run code it writes", "The paired agent"]);
+        assert_eq!(row_labels(&parts[0]), ["Compass"]);
+        assert!(matches!(&parts[2], Part::Quiet { label: "Camera", line: "No app has asked" }));
+        let Part::Rows { rows, .. } = &parts[6] else { panic!("Run code it writes") };
+        assert_eq!((rows[0].0.trail, &rows[0].1), (Trail::Switch(0.0), &Act::Grant("rounds".into(), "jit", true)));
+        let Part::Rows { rows, .. } = &parts[3] else { panic!("The internet") };
+        assert_eq!((rows[0].0.trail, &rows[0].1), (Trail::Switch(1.0), &Act::Grant("rounds".into(), "net", false)));
+        // a switch thrown hands Settings the answer to give the system
+        let mut menu = Menu::new();
+        menu.open("privacy");
+        let (top, bottom) = menu.window(&st);
+        let y = (0..((bottom - top) as i32)).map(|d| top + d as f32).find(|&y| matches!(menu.hit(&st, 180.0, y), Some((_, _, Act::Grant(..))))).expect("Compass' switch");
+        assert_eq!(touch_at(&mut menu, &st, violet::device::TOUCH_DOWN, 300.0, y), None);
+        assert_eq!(touch_at(&mut menu, &st, violet::device::TOUCH_UP, 300.0, y), Some(Action::Consent("compass".into(), "location", false)));
+        let mut cv = Canvas::new(violet::W, violet::H);
+        menu.draw(&mut cv, &st, &Fonts::faceplate());
+        // the first page opens it, and it reads who was allowed what
+        let root = page(Page::Root, &st);
+        assert!(root.iter().any(|p| matches!(p, Part::Rows { rows, .. } if rows.iter().any(|(r, a)| r.label == "Privacy" && *a == Act::Open(Page::Privacy)))));
+        st.consents = None;
+        assert!(matches!(page(Page::Privacy, &st).as_slice(), [Part::Note(_)]));
     }
 }

@@ -26,7 +26,7 @@ const ROW_SM: f32 = 44.0;
 const LABEL_IN: f32 = 28.0;
 const LABEL_TOP: f32 = 12.0;
 const LABEL_GAP: f32 = 8.0;
-const LINE: f32 = 20.0;
+pub const LINE: f32 = 20.0;
 const ICON: f32 = 24.0;
 const CHEVRON: f32 = 16.0;
 const CHECK: f32 = 20.0;
@@ -335,6 +335,22 @@ pub fn search_hit(y: f32) -> bool {
 
 pub fn clear_hit(x: f32) -> bool {
     x >= X + W - 52.0
+}
+
+/// (9 Dec, os/looks.css `.st-cellfig`) A page's one figure (Mobile data, the connection test):
+/// 24 above it, the figure thin and centred with its unit in the faint ink (64 high), 6, what it
+/// counts in the soft ink (14/20), 32 under it.
+pub const FIGURE_H: f32 = 24.0 + 64.0 + 6.0 + LINE + 32.0;
+
+pub fn figure(cv: &mut Canvas, f: &Typography, y: f32, value: &str, unit: &str, say: &str) {
+    st::figure(cv, f, value, unit, y + 24.0);
+    st::words_centred(cv, f, say, X + W / 2.0, y + 24.0 + 64.0 + 6.0, st::SOFT);
+}
+
+/// A group nothing stands in: its name where a list's name stands, one soft line under it.
+pub fn quiet(cv: &mut Canvas, f: &Typography, y: f32, label: &str, line: &str) {
+    st::words(cv, f, label, X + LABEL_IN, y + LABEL_TOP, W - 2.0 * LABEL_IN, ink_2());
+    st::words(cv, f, line, X + LABEL_IN, y + label_height(), W - 2.0 * LABEL_IN, st::FAINT);
 }
 
 /// The dark key at the foot, "Add a setting", the agent's ring before its word.
