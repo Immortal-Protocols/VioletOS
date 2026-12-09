@@ -538,7 +538,11 @@ pub fn read() -> Settings {
     // edge). The Mac build, which draws the reference's scenes, keeps the design's.
     // (9 Dec) QEMU takes the phone's defaults as they were before Studio (CI's tests tap that look); the phone
     // takes Studio's
-    let qemu = cfg!(not(target_os = "macos")) && crate::sys("device").starts_with("QEMU");
+    // (no runtime answers on a test machine: `sys` is empty there, as main's tests had it, the classic defaults)
+    let qemu = cfg!(not(target_os = "macos")) && {
+        let device = crate::sys("device");
+        device.is_empty() || device.starts_with("QEMU")
+    };
     if cfg!(not(target_os = "macos")) && stored("v").parse::<u32>().unwrap_or(0) < 15 {
         for (key, value) in if qemu { CLASSIC_PHONE_BASE } else { PHONE_BASE } {
             settings.put(key, value);

@@ -2574,6 +2574,9 @@ mod tests {
 
     #[test]
     fn the_first_ring_rides_on_the_text_box() {
+        // (the classic look, worn here: what a machine has stored must not decide it)
+        let _look = violet::faceplate::look::hold_worn();
+        violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[]));
         let f = Typography::load();
         let mut c = Composer::new();
         // the text box's keys 12 + 8 over the bottom edge, or over the keyboard
@@ -2585,17 +2588,18 @@ mod tests {
         assert_eq!(first.tips, 494.);
         assert_eq!(first.ring, 254.);
         assert_eq!(first.heading - first.ring, 147.5);
+        // (the keyboard is Studio's everywhere since 8 Dec: 224 high, so the text box rides at 524, not 516)
         c.typing = true;
         // the keyboard glides up; once there, the text box rides on it
         let now = Instant::now();
         assert_eq!(c.keyboard_at(now), 0.);
         let rising = c.keyboard_at(now + std::time::Duration::from_millis(16));
-        assert!(rising > 0. && rising < 0.1 && c.tool_y() < 748. && c.tool_y() > 516., "{rising}");
+        assert!(rising > 0. && rising < 0.1 && c.tool_y() < 748. && c.tool_y() > 524., "{rising}");
         // nine tenths of the way or more after one response, not yet at rest
         let most = c.keyboard_at(now + std::time::Duration::from_secs_f32(fp::spring::GLIDE_OPEN));
-        assert!(most >= 0.9 && most < 1. && c.tool_y() < 748. && c.tool_y() > 516., "{most}");
+        assert!(most >= 0.9 && most < 1. && c.tool_y() < 748. && c.tool_y() > 524., "{most}");
         c.keyboard_at(now + std::time::Duration::from_secs(2));
-        assert_eq!(c.tool_y(), 516.);
+        assert_eq!(c.tool_y(), 524.);
         let up = c.first(&f);
         // the keyboard up, it no longer fits: it starts at the window's top (agent-app-typing;
         // round 35, no row of keys over it: the ring at 64)

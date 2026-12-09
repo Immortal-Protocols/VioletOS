@@ -595,19 +595,18 @@ mod tests {
 
     #[test]
     fn the_keys_measure_as_the_handoff_says() {
-        // a letter 29 × 42, 6 apart, rows 12 apart, 8 at the sides, the tray 232 high (HANDOFF 5.7, round 18)
-        assert_eq!((KEY_W, KEY_H, GAP, SIDE, HEIGHT), (29.0, 42.0, 6.0, 8.0, 232.0));
+        // (8 Dec, Studio's keyboard everywhere, faceplate studio-os: keys 40 high, 8 apart, corners 12)
+        // a letter 27.2 × 40, 8 apart, 8 at the sides, the tray 224 high
+        let near = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01;
+        assert_eq!((KEY_W, KEY_H, GAP, SIDE, HEIGHT), (27.2, 40.0, 8.0, 8.0, 224.0));
         let all = keys(Page::Letters, false);
         let x_of = |key| all.iter().find(|k| k.0 == key).map(|k| (k.1, k.3)).unwrap();
-        assert_eq!(x_of(Key::Char('q')), (8.0, 29.0));
-        assert_eq!(x_of(Key::Char('a')), (25.5, 29.0));
-        assert_eq!(x_of(Key::Shift), (8.0, 40.5));
-        assert_eq!(x_of(Key::Char('z')), (60.5, 29.0));
-        assert_eq!(x_of(Key::Back), (311.5, 40.5));
-        assert_eq!(x_of(Key::Page(Page::Numbers)), (8.0, 81.5));
-        assert_eq!(x_of(Key::Space), (95.5, 169.0));
-        assert_eq!(x_of(Key::Go), (270.5, 81.5));
+        for (key, want) in [(Key::Char('q'), (8.0, 27.2)), (Key::Char('a'), (25.6, 27.2)), (Key::Shift, (8.0, 36.8)), (Key::Char('z'), (60.8, 27.2)),
+            (Key::Back, (315.2, 36.8)), (Key::Page(Page::Numbers), (8.0, 80.0)), (Key::Space, (96.0, 168.0)), (Key::Go, (272.0, 80.0))] {
+            assert!(near(x_of(key), want), "{key:?}: {:?} {want:?}", x_of(key));
+        }
     }
+
 
     #[test]
     fn it_rises_on_the_glide_without_a_bounce_and_the_large_key_moves_with_it() {
