@@ -397,18 +397,6 @@ fn main() {
                         face.rest();
                     }
                 }
-                Action::PlayFavourites => {
-                    // (Studio) Favourites' heart key: the favourites from the first
-                    let favs: Vec<String> = tapes::favorite_indices(&tracks).into_iter().map(|i| tracks[i].id.clone()).collect();
-                    if let Some(first) = favs.first().cloned() {
-                        queue = favs;
-                        held = None;
-                        play_track(first, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
-                        prev_view = view.clone();
-                        view = View::NowPlaying;
-                        face.rest();
-                    }
-                }
                 Action::ToggleFavorite(id) => {
                     if library::toggle_favorite(&mut tracks, &id).is_some() {
                         library::save_index(&tracks);

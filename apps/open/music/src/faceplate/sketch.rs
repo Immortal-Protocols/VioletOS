@@ -21,10 +21,12 @@ pub const FPS: f32 = genre_sketch::FPS;
 /// How often some drawing takes its next seed: the three noises step a third of a step apart.
 pub const TICKS: f32 = FPS * 3.0;
 
-/// The genres the design draws (os/genre-sketch.js `P`, in its order).
+/// The genres the design draws (os/genre-sketch.js `P`, in its order), and Favourites.
 pub const DRAWN: [&str; NAMES_N] = NAMES;
-const NAMES_N: usize = 18;
-const NAMES: [&str; NAMES_N] = ["Future French House", "Latin House", "House", "Synth-Pop", "Indie Pop", "Classic Rock", "Punk Rock", "Boom Bap", "Lo-Fi Hip-Hop", "Country Pop", "Cool Jazz", "Jazz Fusion", "Techno", "Latin Techno", "Indie Folk", "Thrash Metal", "Progressive Metal", "Cinematic Hip-Hop"];
+/// (9 Dec, item 42) and Favourites' heart in the same hand (the owner: "change it to a rough
+/// marker design"), drawn beside the genres on the first page and at the head of its page.
+const NAMES_N: usize = 19;
+const NAMES: [&str; NAMES_N] = ["Future French House", "Latin House", "House", "Synth-Pop", "Indie Pop", "Classic Rock", "Punk Rock", "Boom Bap", "Lo-Fi Hip-Hop", "Country Pop", "Cool Jazz", "Jazz Fusion", "Techno", "Latin Techno", "Indie Folk", "Thrash Metal", "Progressive Metal", "Cinematic Hip-Hop", "Favourites"];
 
 /// The drawing a genre has: its own, or House's.
 pub fn drawing(name: &str) -> &str {
