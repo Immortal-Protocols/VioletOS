@@ -353,7 +353,7 @@ endif
 	$(PYTHON) -m tools.cap_verify --profile full
 	$(PYTHON) -m unittest discover -s tools/cap_verify -p 'test_*.py'
 	RUSTC="$(abspath $(HOST_RUSTC))" "$(abspath $(HOST_CARGO))" test --release --tests --manifest-path tests/formal/Cargo.toml
-	cd apps && RUSTC="$(abspath $(HOST_RUSTC))" "$(abspath $(HOST_CARGO))" test --release --locked --lib --bins -p violet -p home -p settings -p bitchat -p agent --target-dir ../build/host-tests
+	cd apps && CARGO_PROFILE_RELEASE_LTO=false RUSTC="$(abspath $(HOST_RUSTC))" "$(abspath $(HOST_CARGO))" test --release --locked --lib --bins -p violet -p home -p settings -p bitchat -p agent --target-dir ../build/host-tests
 	cd apps && RUSTC="$(abspath $(HOST_RUSTC))" "$(abspath $(HOST_CARGO))" test --release --locked --no-default-features --lib -p violet --target-dir ../build/host-tests -- wifi::tests::pmk_matches_ieee_test_vector
 
 # Storage on the host, longer than CI's run (local, about a minute): more

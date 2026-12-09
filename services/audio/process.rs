@@ -120,6 +120,8 @@ const STREAM_IDLE_MS: u32 = 750;
 const AUDIO_POWER_SLOT: u32 = 6;
 /// services/power/policy.rs `KIND_AUDIO`.
 const KIND_AUDIO: u32 = 1;
+/// Backoff before retrying a refused wake-lock acquisition (e.g. full lock table).
+const POWER_LOCK_RETRY_MS: u32 = 1000;
 
 struct Audio {
     caps: u32,
@@ -150,6 +152,8 @@ struct Audio {
     protect: protect::SpeakerProtect,
     /// Whether this service currently holds a KIND_AUDIO wake lock in Power.
     power_lock: bool,
+    /// When the last refused wake-lock acquisition happened (ticks), for backoff.
+    power_lock_retry: Option<u32>,
 }
 impl Audio {
     /// Where output goes: the jack decides unless a developer request forced it.
@@ -234,12 +238,33 @@ impl Audio {
     /// microphone capture is active, releasing it immediately when idle.
     fn sync_power_lock(&mut self) {
         let want = self.output_on || self.mic_mode != MIC_OFF;
-        if want == self.power_lock {
+        if !want {
+            self.power_lock_retry = None;
+            if self.power_lock {
+                let _ = Message::new(EXECUTE, POWER, POWER_LOCK | KIND_AUDIO)
+                    .call(AUDIO_POWER_SLOT);
+                self.power_lock = false;
+            }
             return;
         }
-        let _ = Message::new(EXECUTE, POWER, POWER_LOCK | ((want as u32) << 4) | KIND_AUDIO)
+        if self.power_lock {
+            return;
+        }
+        let now = unsafe { ticks() };
+        let ms = unsafe { ticks_per_ms };
+        if let Some(at) = self.power_lock_retry {
+            if now.wrapping_sub(at) < POWER_LOCK_RETRY_MS * ms {
+                return;
+            }
+        }
+        let r = Message::new(EXECUTE, POWER, POWER_LOCK | (1 << 4) | KIND_AUDIO)
             .call(AUDIO_POWER_SLOT);
-        self.power_lock = want;
+        if r.op == OK {
+            self.power_lock = true;
+            self.power_lock_retry = None;
+        } else {
+            self.power_lock_retry = Some(now);
+        }
     }
     fn finish(&mut self, outcome: u32) {
         self.stream_idle_since = None;
@@ -546,6 +571,7 @@ pub fn run() -> ! {
         settle: 0,
         protect: protect::SpeakerProtect::new(),
         power_lock: false,
+        power_lock_retry: None,
     };
     // The supervisor always maps the PCM ring; it stays empty without an Open Runtime.
     audio.stream = true;
