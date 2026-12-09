@@ -149,13 +149,23 @@ static struct device_page fg_low_devices[] = {
     {CAMERA, 0x01459000u, 0x0900c000u, 0}, /* GCC CSI0..2PHYTIMER */
     {POWER, 0x01479000u, 0x09013000u, 0},
     /* SPMI arbiter v5 "core" (stock dt reg 0x1c40000+0x1100): its version, its
-     * APID count and the APID-to-PPID table at +0x900. Power reads that APID
-     * 0x9c is PM6125 GPIO9 before the motor's first write (services/power/
-     * motor.rs); mapped read-only (below). */
+     * APID count and the APID-to-PPID table at +0x900. Power searches it for
+     * PM6125 GPIO9 before the motor's first write (services/power/motor.rs);
+     * mapped read-only (below). */
     {POWER, 0x01c40000u,             0x0901c000u, 0},
+    /* PM6125 GPIO9 (PPID 0x0c8) is APID 0x2f (the stock bootloader's SPMI
+     * channel table; Power checks the live table): its write channel,
+     * 0x01e00000 + 0x10000 * 0x2f, the vibrator's LDO, written only once
+     * verified (services/power/motor.rs). */
+    {POWER, 0x020f0000u,             0x0901b000u, 0},
     {POWER, 0x026e0000u,             0x09001000u, 0}, /* PON write channel */
+    /* (APID 0x94 is PPID 0x062 in the arbiter's table, not GPIO1, which is
+     * APID 0x95: services/power/README.md "The vibration motor".) */
     {CAMERA, 0x02740000u,            0x0901a000u, 0}, /* PM6125 GPIO1 (APID 0x94): camera_ldo_8m_dvdd */
-    {POWER, 0x027c0000u,             0x0901b000u, 0}, /* PM6125 GPIO9 (APID 0x9c): the vibrator's LDO, written only once verified (services/power/motor.rs) */
+    /* SPMI observer, EE0, APIDs 0x20..0x3f (0x03e00000 + 0x80 n): GPIO9's
+     * reads (APID 0x2f at +0x780). An observer channel only reads the PMIC,
+     * but a read is begun by writing its command register. */
+    {POWER, 0x03e01000u,             0x0901d000u, 0},
     {POWER, 0x03e04000u,             0x09000000u, 0},
     {POWER, 0x0440b000u,             0x09016000u, 0}, /* PS_HOLD */
     {STORAGE, 0x04804000u,           0x0a004000u, 0}, /* UFSHCI */

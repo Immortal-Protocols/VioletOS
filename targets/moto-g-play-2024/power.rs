@@ -59,8 +59,14 @@ pub fn prepare_bootloader() -> Message {
 /// APID 0x80's observer channel; each APID's is 0x80 bytes on (PON 0x8e at
 /// 0x0900_0700, GPIO5 0x98 at 0x0900_0c00), APIDs 0x80..=0x9f in this page.
 const OBSERVER: usize = 0x0900_0000;
-/// EE0's write channel for APID 0x9c (phys 0x027c0000, fogona_supervisor.h).
+/// APID 0x20's observer channel, the same way: APIDs 0x20..=0x3f, PM6125
+/// GPIO9 (motor::MOTOR, 0x2f) at 0x0901_d780 (phys 0x03e01000, read-only,
+/// fogona_supervisor.h).
+const OBSERVER_20: usize = 0x0901_d000;
+/// EE0's write channel for motor::MOTOR, APID 0x2f (phys 0x01e00000 +
+/// 0x10000 * 0x2f = 0x020f0000, fogona_supervisor.h).
 const MOTOR_WRITE: usize = 0x0901_b000;
+const _: () = assert!(motor::MOTOR == 0x2f, "the pages mapped (fogona_supervisor.h) are APID 0x2f's");
 /// The SPMI arbiter's core page, mapped read-only (phys 0x01c40000,
 /// fogona_supervisor.h): its version, its APID count and the APID-to-PPID
 /// table (motor.rs `Arbiter`).
@@ -75,13 +81,14 @@ fn arbiter_read(offset: u16) -> Option<u32> {
 }
 
 fn observer_apid(apid: u8, register: u8) -> Option<u8> {
-    if !(0x80..=0x9f).contains(&apid) {
-        return None;
+    match apid {
+        0x80..=0x9f => observer_read(OBSERVER + usize::from(apid - 0x80) * 0x80, register),
+        0x20..=0x3f => observer_read(OBSERVER_20 + usize::from(apid - 0x20) * 0x80, register),
+        _ => None,
     }
-    observer_read(OBSERVER + usize::from(apid - 0x80) * 0x80, register)
 }
 
-/// EXT_WRITEL of one byte on APID 0x9c's channel (as `pon_write`): the
+/// EXT_WRITEL of one byte on motor::MOTOR's channel (as `pon_write`): the
 /// arbiter's status (1 done, 2 failed, 4 denied, 8 dropped; 0 no answer).
 /// Only ever called through motor.rs `bring_up` (behind its gate) and,
 /// once that found the motor ready, by `Motor::set`.
@@ -205,9 +212,9 @@ impl Hardware {
         reply
     }
 
-    /// GET POWER_HAPTIC|1: the arbiter's table as the gate read it (the
-    /// version in value, the features word in arg, the entries of APIDs
-    /// 0x93..=0x9c in data and tail; motor.rs `Arbiter::report`).
+    /// GET POWER_HAPTIC|1: the arbiter's table as the gate searched it (the
+    /// version in value, the features word in arg, every APID of a PM6125
+    /// GPIO in data and tail; motor.rs `Arbiter::report`).
     pub fn motor_table(&self) -> Message {
         let (version, features, r) = self.motor.survey.arbiter.report();
         let mut reply = Message::result(version).with_arg(features);
