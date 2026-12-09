@@ -876,11 +876,15 @@ impl Notes {
             // what lies under gives way: it moves the other way by 0.3 of the note's travel
             // (round 21's push)
             let shift = ((cv.w - off) as f32 * fp::interactions::push::UNDER).round() as usize;
+            // (9 Dec) dimmed, with the note's shadow, as iOS (fp::back::Shade): the list is
+            // drawn anew each frame, so it is shaded once
+            let shade = fp::back::Shade::new(off, cv.w);
             for row in 0..cv.h.min(pane.shot.h) {
                 let (to, from) = (row * cv.w, row * pane.shot.w);
                 if shift > 0 {
                     cv.px.copy_within(to + shift..to + shift + off, to);
                 }
+                shade.row(&mut cv.px[to..to + off]);
                 cv.px[to + off..to + cv.w].copy_from_slice(&pane.shot.px[from..from + cv.w - off]);
             }
             self.pane = Some(pane);

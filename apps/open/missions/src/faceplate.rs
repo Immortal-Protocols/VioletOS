@@ -3207,11 +3207,15 @@ impl Face {
 /// shifting the underlying view left by `interactions::push::UNDER`.
 fn composite_slide(cv: &mut Canvas, shot: &Canvas, off: usize) {
     let shift = ((cv.w - off) as f32 * interactions::push::UNDER).round() as usize;
+    let shade = fp::back::Shade::new(off, cv.w);
     for row in 0..cv.h.min(shot.h) {
         let (to, from) = (row * cv.w, row * shot.w);
         if shift > 0 {
             cv.px.copy_within(to + shift..to + shift + off, to);
         }
+        // (9 Dec) dimmed, with the page's shadow, as iOS (fp::back::Shade): what is under is
+        // drawn anew each frame, so it is shaded once
+        shade.row(&mut cv.px[to..to + off]);
         cv.px[to + off..to + cv.w].copy_from_slice(&shot.px[from..from + cv.w - off]);
     }
 }

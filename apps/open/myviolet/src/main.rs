@@ -1014,9 +1014,12 @@ fn compose(c: &mut Canvas, page: &Canvas, under: &Canvas, split: f32, down: bool
     }
     let split = (split.round().max(0.0) as usize).min(w);
     let shift = ((w - split) as f32 * violet::faceplate::interactions::push::UNDER).round() as usize;
+    // (9 Dec) the page under it dimmed and the shadow at the edge, as iOS (fp::back::Shade),
+    // in the same pass as the copy
+    let shade = violet::faceplate::back::Shade::new(split, w);
     for y in 0..h {
         let row = y * w;
-        c.px[row..row + split].copy_from_slice(&under.px[row + shift..row + shift + split]);
+        shade.copy(&mut c.px[row..row + split], &under.px[row + shift..row + shift + split]);
         c.px[row + split..row + w].copy_from_slice(&page.px[row..row + w - split]);
     }
 }
