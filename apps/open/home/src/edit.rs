@@ -228,6 +228,14 @@ impl Layout {
                     apps.push(App { name: format!("{SUGGEST}{id}"), title: title.to_string() });
                 }
             }
+            // (9 Dec, night, the owner: "Missions should always be at the top: a rule that always
+            // applies") in Studio Missions is Home's first tile, wherever it was put
+            if violet::faceplate::studio::on() {
+                if let Some(at) = apps.iter().position(|a| a.name == "missions").filter(|&at| at > 0) {
+                    let m = apps.remove(at);
+                    apps.insert(0, m);
+                }
+            }
             // (9 Dec) My Violet stands after them, the last tile, unless its owner has moved it
             if !self.order.iter().any(|n| n == "myviolet") {
                 if let Some(at) = apps.iter().position(|a| a.name == "myviolet") {
