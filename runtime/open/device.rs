@@ -1705,8 +1705,10 @@ impl Runtime {
     fn animate_open(&mut self, i: usize, tile: Option<super::app_motion::Tile>, opener: Option<usize>) -> bool {
         use super::app_motion::{Motion, Tile};
         // (Home is drawn round the movement: without it there is nothing to draw it over; the
-        // agent's own screen comes in on Display's liquid, its one movement)
-        if self.home_surface().is_none() || self.started_from(i, "/apps/agent") {
+        // agent's own screen comes in on Display's liquid, its one movement, unless Home gave it a
+        // tile to grow out of: search's Ask Violet key (9 Dec, night, the owner: "when I tap on it,
+        // it just opens instantly"))
+        if self.home_surface().is_none() || (self.started_from(i, "/apps/agent") && tile.is_none()) {
             return false;
         }
         let Some(pid) = self.apps[i].as_ref().map(|a| a.pid) else { return false };
