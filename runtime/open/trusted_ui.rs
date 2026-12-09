@@ -22,11 +22,19 @@
 //! for a prompt, but it cannot draw over the band, the lock screen or a
 //! prompt, read their pixels, see the passcode's keys, or try a passcode.
 use super::device;
+use super::mic_policy;
 use super::policy::{Cap, Decision};
 use super::sysui::{self, Mode};
 use super::{sys, Runtime};
 use crate::protocol::*;
 use alloc::string::String;
+
+const _: () = assert!(
+    mic_policy::MODE_APP == Mode::App as u32
+        && mic_policy::MODE_LOCK == Mode::Lock as u32
+        && mic_policy::MODE_ENTRY == Mode::Entry as u32
+        && mic_policy::MODE_PROMPT == Mode::Prompt as u32
+);
 
 /// The passcode record of the builds before the key block held it, which
 /// the first VioletFS volume moved in from the flat files: never an app's.
@@ -546,7 +554,7 @@ impl Runtime {
         // tail[7]: bit 0, the agent's liquid at the top edge (round 34)
         let drop = st().drop_top == Some(true);
         let told = [key[0], key[1], key[2], key[3], counts, flags, voice_word, status, island, drop as u32];
-        let sync_period = if v_flags & VOICE_ACTIVE != 0 {
+        let sync_period = if !st().asleep && v_flags & VOICE_ACTIVE != 0 {
             if cfg!(any(moto_board, fogona_board)) { 80_000_000 } else { 40_000_000 }
         } else {
             100_000_000
@@ -851,10 +859,11 @@ impl Runtime {
                 st().screen_prompt = None;
                 st().screen_denied = None;
             }
-            // Under any system UI nothing records: not the app in front (its
-            // FOCUS_LOST did that), not the agent listening from behind, so
-            // no one hears the keypad or the room while a prompt is read.
-            if self.audio {
+            // Under system UI nothing records unless an already-active authorized
+            // background voice session continues across the lock screen (Display's
+            // trusted band still shows MIC). Passcode entry, permission prompts,
+            // and ordinary foreground apps always stop recording.
+            if self.audio && !mic_policy::keep_mic_on_ui_switch(to as u32, self.background_listener().is_some()) {
                 super::request(EXECUTE, MICROPHONE, MIC_OFF);
             }
             if self.camera {
@@ -863,7 +872,7 @@ impl Runtime {
         }
         if to == Mode::App {
             if self.audio && self.background_listener().is_some() {
-                device::mic::resume();
+                device::mic::resume(true);
             }
             self.shell.arm_with(held);
             match self.foreground {

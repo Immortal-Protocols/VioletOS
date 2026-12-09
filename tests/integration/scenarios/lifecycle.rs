@@ -84,6 +84,24 @@ fn an_app_with_a_reason_to_run_stays_visible() {
 }
 
 #[test]
+fn closing_mic_drops_background_reason_while_agent_with_mic_stays_visible() {
+    let mut w = World::boot(Image::new().app("recorder", "caps: mic\n"));
+    let agent = w.open_app("agent");
+    assert!(w.app(agent).open("/dev/violet/mic", O_RDONLY).is_ok());
+    let rec = w.open_app("recorder");
+    let fd = w.app(rec).open("/dev/violet/mic", O_RDONLY).expect("recorder opens mic");
+    w.front(None);
+    w.advance_secs(30);
+    assert_eq!(w.state(agent), State::Visible);
+    assert_eq!(w.state(rec), State::Visible, "active mic keeps app visible");
+    // Closing the mic drops the reason so an idle app freezes normally.
+    assert_eq!(w.app(rec).syscall(6, [fd as u32, 0, 0, 0, 0, 0]), 0);
+    w.advance_secs(20);
+    assert_eq!(w.state(rec), State::Frozen, "closing mic allows normal freeze");
+    assert_eq!(w.state(agent), State::Visible);
+}
+
+#[test]
 fn low_memory_closes_the_frozen_app_not_the_one_in_front_or_home() {
     let mut w = phone();
     let home = w.rt.home.unwrap();

@@ -116,6 +116,10 @@ const IDLE_MS: u32 = 4;
 /// Keep stream output amps warm across brief pauses between sentences/chunks so
 /// AW88261 power-up doesn't pop or clip the first syllable of speech.
 const STREAM_IDLE_MS: u32 = 750;
+/// Power endpoint capability granted by supervisor.c (`AUDIO_POWER_SLOT`).
+const AUDIO_POWER_SLOT: u32 = 6;
+/// services/power/policy.rs `KIND_AUDIO`.
+const KIND_AUDIO: u32 = 1;
 
 struct Audio {
     caps: u32,
@@ -144,6 +148,8 @@ struct Audio {
     settle: u32,
     /// Speaker-only 200 Hz HPF + peak limiter (bypassed when ADSP Smart-PA IV-sense handles protection).
     protect: protect::SpeakerProtect,
+    /// Whether this service currently holds a KIND_AUDIO wake lock in Power.
+    power_lock: bool,
 }
 impl Audio {
     /// Where output goes: the jack decides unless a developer request forced it.
@@ -224,6 +230,17 @@ impl Audio {
             _ => board::debug(command, param),
         }
     }
+    /// Hold a KIND_AUDIO service wake lock in Power while audio output or
+    /// microphone capture is active, releasing it immediately when idle.
+    fn sync_power_lock(&mut self) {
+        let want = self.output_on || self.mic_mode != MIC_OFF;
+        if want == self.power_lock {
+            return;
+        }
+        let _ = Message::new(EXECUTE, POWER, POWER_LOCK | ((want as u32) << 4) | KIND_AUDIO)
+            .call(AUDIO_POWER_SLOT);
+        self.power_lock = want;
+    }
     fn finish(&mut self, outcome: u32) {
         self.stream_idle_since = None;
         self.protect.reset();
@@ -234,6 +251,7 @@ impl Audio {
             board::stop();
             self.output_on = false;
         }
+        self.sync_power_lock();
     }
     fn play(&mut self, sound: u32, arg: u32) -> Message {
         if sound == SOUND_STOP {
@@ -264,6 +282,7 @@ impl Audio {
             return Message::error(OFFLINE);
         }
         self.output_on = true;
+        self.sync_power_lock();
         board::set_volume(self.level, self.to_headphones());
         self.voice = Some(voice);
         self.playback()
@@ -356,6 +375,7 @@ impl Audio {
             }
             _ => return Message::error(INVALID),
         }
+        self.sync_power_lock();
         self.microphone()
     }
     fn poll_mic(&mut self) {
@@ -433,6 +453,7 @@ impl Audio {
                         self.output_on = false;
                         self.sound = 0;
                         self.stream_idle_since = None;
+                        self.sync_power_lock();
                     }
                     Some(_) => {}
                 }
@@ -448,6 +469,7 @@ impl Audio {
             }
             self.output_on = true;
             self.sound = SOUND_STREAM;
+            self.sync_power_lock();
             board::set_volume(self.level, self.to_headphones());
         }
         let gain = board::GAIN[self.level as usize];
@@ -523,6 +545,7 @@ pub fn run() -> ! {
         clip_peak: 0,
         settle: 0,
         protect: protect::SpeakerProtect::new(),
+        power_lock: false,
     };
     // The supervisor always maps the PCM ring; it stays empty without an Open Runtime.
     audio.stream = true;
@@ -563,6 +586,7 @@ pub fn run() -> ! {
         let m = audio.microphone();
         board::publish_mic(m.arg, m.value);
         audio.snapshot();
+        audio.sync_power_lock();
         // Every millisecond while there are samples to move; with nothing
         // playing and the microphone off, the buttons, the jack and a new
         // stream are looked at every IDLE_MS (a command waits that long at

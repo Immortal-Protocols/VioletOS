@@ -2366,4 +2366,84 @@ mod tests {
         assert!(b.take().is_empty());
         assert_eq!(m.next_tick(&b, 10), None);
     }
+
+    #[test]
+    fn active_voice_service_and_app_locks_defer_suspend_and_release_cleanly() {
+        let mut b = Fake::new(&[]);
+        let mut m = Manager::new(ZONE, 0);
+
+        // Idle baseline: no wake locks -> screen off immediately suspends.
+        assert_eq!(m.locks.count(), 0);
+        assert_eq!(m.sleep(&mut b, 0), Ok(0));
+        assert_eq!(b.take(), ["screen false", "power 1"]);
+        assert!(m.wake(&mut b));
+        assert_eq!(b.take(), ["screen true", "power 0"]);
+
+        // Audio service (component 22) KIND_AUDIO lock keeps CPU/audio alive
+        // across screen-off past APP_SCREEN_OFF_MS (30 min), while the screen
+        // itself turns off normally, and suspends immediately once released.
+        m.lock(&mut b, AUDIO, KIND_AUDIO, true, 1_000).unwrap();
+        assert_eq!(m.sleep(&mut b, 2_000), Ok(1 << KIND_AUDIO));
+        assert_eq!(b.take(), ["screen false"]);
+        let long_call = 2_000 + 2 * APP_SCREEN_OFF_MS;
+        m.tick(&mut b, long_call);
+        assert!(b.take().is_empty(), "service audio lock must not expire at 30 min");
+        assert!(b.last.sleep_deferred && !b.last.screen_on && !b.last.suspended);
+        assert_eq!((b.last.locks, b.last.blockers), (1, 1 << KIND_AUDIO));
+        m.lock(&mut b, AUDIO, KIND_AUDIO, false, long_call + 100).unwrap();
+        assert_eq!(b.take(), ["power 1"]);
+        assert_eq!(m.locks.count(), 0);
+        assert!(m.wake(&mut b));
+        b.take();
+
+        // Combined Agent app lock (KIND_CPU) + Audio service lock (KIND_AUDIO):
+        // explicit hangup while screen is off must release both and suspend immediately.
+        let t1 = long_call + 10_000;
+        m.lock(&mut b, APP, KIND_CPU, true, t1).unwrap();
+        m.lock(&mut b, AUDIO, KIND_AUDIO, true, t1).unwrap();
+        assert_eq!(m.sleep(&mut b, t1 + 100), Ok((1 << KIND_CPU) | (1 << KIND_AUDIO)));
+        assert_eq!(b.take(), ["screen false"]);
+        // Releasing app lock alone while Audio still captures/plays stays deferred.
+        m.lock(&mut b, APP, KIND_CPU, false, t1 + 200).unwrap();
+        assert!(b.take().is_empty());
+        assert_eq!(m.locks.blockers(t1 + 200), 1 << KIND_AUDIO);
+        // Releasing Audio lock too completes the deferred suspend at once.
+        m.lock(&mut b, AUDIO, KIND_AUDIO, false, t1 + 300).unwrap();
+        assert_eq!(b.take(), ["power 1"]);
+        assert_eq!(m.locks.count(), 0);
+        assert!(m.wake(&mut b));
+        b.take();
+
+        // Muted pause during an active voice session: Audio releases KIND_AUDIO
+        // when mic/output are idle, while Agent's KIND_CPU keeps the session alive
+        // until hangup/disconnect releases KIND_CPU.
+        let t2 = t1 + 60_000;
+        m.lock(&mut b, APP, KIND_CPU, true, t2).unwrap();
+        m.lock(&mut b, AUDIO, KIND_AUDIO, true, t2).unwrap();
+        assert_eq!(m.sleep(&mut b, t2 + 100), Ok((1 << KIND_CPU) | (1 << KIND_AUDIO)));
+        assert_eq!(b.take(), ["screen false"]);
+        m.lock(&mut b, AUDIO, KIND_AUDIO, false, t2 + 200).unwrap();
+        assert!(b.take().is_empty(), "app lock holds suspend during muted pause");
+        m.lock(&mut b, APP, KIND_CPU, false, t2 + 300).unwrap();
+        assert_eq!(b.take(), ["power 1"]);
+        assert_eq!(m.locks.count(), 0);
+        assert!(m.wake(&mut b));
+        b.take();
+
+        // Long screen-off call (>30 min): even after the app lock lapses at
+        // APP_SCREEN_OFF_MS, Audio's KIND_AUDIO lock continues holding the call
+        // alive until Audio stops, then suspends immediately.
+        let t3 = t2 + 60_000;
+        m.lock(&mut b, APP, KIND_CPU, true, t3).unwrap();
+        m.lock(&mut b, AUDIO, KIND_AUDIO, true, t3).unwrap();
+        assert_eq!(m.sleep(&mut b, t3 + 100), Ok((1 << KIND_CPU) | (1 << KIND_AUDIO)));
+        assert_eq!(b.take(), ["screen false"]);
+        let past_cap = t3 + 100 + APP_SCREEN_OFF_MS + 1_000;
+        m.tick(&mut b, past_cap);
+        assert!(b.take().is_empty(), "Audio service lock keeps call alive past app cap");
+        assert_eq!(m.locks.blockers(past_cap), 1 << KIND_AUDIO);
+        m.lock(&mut b, AUDIO, KIND_AUDIO, false, past_cap + 100).unwrap();
+        assert_eq!(b.take(), ["power 1"]);
+        assert_eq!(m.locks.count(), 0);
+    }
 }

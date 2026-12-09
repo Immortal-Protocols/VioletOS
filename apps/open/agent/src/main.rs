@@ -52,6 +52,12 @@ const STUN: [&str; 2] = ["stun.l.google.com:19302", "stun.cloudflare.com:3478"];
 const STUN_BUILT: Option<&str> = option_env!("VIOLET_AGENT_STUN");
 const TALK: Rect = Rect::new(0, 380, W as i32, 900);
 const LINES: Rect = Rect::new(0, 900, W as i32, 1320);
+/// Renew the CPU wake lock before the runtime's 10-minute lapse (`runtime/open/powerctl.rs`).
+const WAKELOCK_RENEW: Duration = Duration::from_secs(240);
+/// Throttle retries if the runtime declines a wake lock (e.g., busy or no Power service).
+const WAKELOCK_RETRY: Duration = Duration::from_secs(5);
+/// Bound how long a tap-to-talk attempt waits for the Mac session before giving up.
+const PENDING_MIC_TIMEOUT: Duration = Duration::from_secs(15);
 
 enum Msg {
     Ui(violet::Event),
@@ -221,6 +227,14 @@ struct Agent {
     home_session: bool,
     /// User tapped Talk before `session` finished connecting; send `mic` as soon as `on_hello` completes.
     pending_mic_wake: bool,
+    /// When `pending_mic_wake` started waiting for `session` to connect.
+    pending_mic_since: Option<Instant>,
+    /// Whether this process currently holds a Power CPU wake lock (`wakelock 1`).
+    wakelock_held: bool,
+    /// When `wakelock 1` was last requested (for renewal before the 10-minute lapse).
+    wakelock_at: Option<Instant>,
+    /// Injectable hook for `wakelock 1` / `wakelock 0` (defaults to `violet::sys`).
+    wakelock_hook: Box<dyn FnMut(bool) -> bool>,
     /// One-tap `/tmp/.faceplate-send` request queued while waiting for `session` to connect.
     pending_send: Option<String>,
     focused: bool,
@@ -293,6 +307,10 @@ pub(crate) fn test_agent() -> Agent {
         muted: true,
         home_session: false,
         pending_mic_wake: false,
+        pending_mic_since: None,
+        wakelock_held: false,
+        wakelock_at: None,
+        wakelock_hook: Box::new(|_| true),
         pending_send: None,
         focused: true,
         speech,
@@ -371,6 +389,7 @@ impl Agent {
         });
         self.link = Some(link::spawn(self.using.clone(), self.room, "phone", tx));
         self.update_mic();
+        self.sync_wakelock();
         self.dirty = true;
     }
 
@@ -507,24 +526,36 @@ impl Agent {
             }
             link::Net::PeerUp => self.offer_hello(),
             link::Net::PeerDown => {
+                let had_session = self.session.is_some();
                 self.phone_epoch.fetch_add(1, Ordering::Relaxed);
                 self.session = None;
                 self.offer = None;
                 self.stop_direct();
+                if had_session && (self.home_session || !self.muted || self.speaking) {
+                    self.end_voice_session(false);
+                } else {
+                    self.update_mic();
+                    self.sync_wakelock();
+                }
                 if self.paired() {
                     self.status = format!("Waiting for {}…", self.mac_name());
                 }
-                self.update_mic();
             }
             link::Net::Lost(why) => {
                 println!("agent: relay: {why}");
+                let had_session = self.session.is_some();
                 self.relay_up = false;
                 self.phone_epoch.fetch_add(1, Ordering::Relaxed);
                 self.session = None;
                 self.offer = None;
                 self.stop_direct();
+                if had_session && (self.home_session || !self.muted || self.speaking) {
+                    self.end_voice_session(false);
+                } else {
+                    self.update_mic();
+                    self.sync_wakelock();
+                }
                 self.status = "Reconnecting…".into();
-                self.update_mic();
             }
             link::Net::Message(m) if m.first() == Some(&secure::HELLO) => self.on_hello(&m),
             link::Net::Message(m) => {
@@ -597,6 +628,7 @@ impl Agent {
         self.send_json(json!({"t": "hello", "publisher_workspace": publisher::workspace(), "name": device, "version": 1, "listening": listening, "python": has_python(), "python_https": std::path::Path::new("/lib/python3.12/violet-https-v1").is_file(), "python_arch": true, "arch": if cfg!(target_pointer_width = "64") { "aarch64" } else { "aarch32" }, "speech_mulaw": true, "shield": self.shield_on}));
         if self.pending_mic_wake || (self.home_session && !self.muted) {
             self.pending_mic_wake = false;
+            self.pending_mic_since = None;
             println!("agent: waking Mac voice session after handshake");
             self.send_json(json!({"t": "mic", "listening": true}));
         }
@@ -604,6 +636,7 @@ impl Agent {
         self.python_requested = None;
         self.ensure_python();
         self.update_mic();
+        self.sync_wakelock();
         self.direct_fails = 0;
         self.start_direct();
     }
@@ -957,7 +990,10 @@ impl Agent {
         if tell {
             self.send_json(json!({"t": "stop", "at": now_ms()}));
         }
+        self.speaking = false;
+        self.out_level = 0.0;
         self.activity = Activity::Listening;
+        self.sync_wakelock();
     }
 
     fn unpair(&mut self, tell: bool) {
@@ -967,6 +1003,7 @@ impl Agent {
             self.send_json(json!({"t": "unpair"}));
             std::thread::sleep(Duration::from_millis(300));
         }
+        self.end_voice_session(false);
         println!("agent: unpaired");
         self.phone_epoch.fetch_add(1, Ordering::Relaxed);
         violet::sys("screen-access forget");
@@ -986,6 +1023,148 @@ impl Agent {
     fn update_mic(&mut self) {
         let on = self.session.is_some() && (!self.muted || (self.focused && self.composer.dictation.as_ref().is_some_and(|d|d.ready)));
         self.listening.store(on, Ordering::Relaxed);
+    }
+
+    /// True while a live voice session needs CPU/network continuity (including while muted
+    /// inside an active session or while awaiting initial handshake after tapping Talk).
+    pub(crate) fn voice_session_active(&self) -> bool {
+        (self.home_session || !self.muted || self.speaking)
+            && (self.session.is_some() || self.pending_mic_wake)
+    }
+
+    /// Hold a CPU wake lock only while a live voice session is active, renewing before the
+    /// runtime's 10-minute lapse and releasing immediately on hangup/revocation/disconnect.
+    pub(crate) fn sync_wakelock(&mut self) {
+        self.sync_wakelock_at(Instant::now());
+    }
+
+    pub(crate) fn sync_wakelock_at(&mut self, now: Instant) {
+        if self.voice_session_active() {
+            let need = if self.wakelock_held {
+                self.wakelock_at.is_none_or(|t| now.saturating_duration_since(t) >= WAKELOCK_RENEW)
+            } else {
+                self.wakelock_at.is_none_or(|t| now.saturating_duration_since(t) >= WAKELOCK_RETRY)
+            };
+            if need {
+                self.wakelock_held = (self.wakelock_hook)(true);
+                self.wakelock_at = Some(now);
+            }
+        } else {
+            if self.wakelock_held {
+                let _ = (self.wakelock_hook)(false);
+                self.wakelock_held = false;
+            }
+            self.wakelock_at = None;
+        }
+    }
+
+    /// End the active live voice session completely: clear state, stop speaker and mic capture,
+    /// optionally notify the paired Mac, and release any wake lock immediately.
+    pub(crate) fn end_voice_session(&mut self, tell_mac: bool) {
+        self.home_session = false;
+        self.pending_mic_wake = false;
+        self.pending_mic_since = None;
+        self.muted = true;
+        self.level = 0.0;
+        self.stop_speaking(tell_mac);
+        self.update_mic();
+        self.gate.reset_buffers();
+        self.silence = 0;
+        if tell_mac {
+            self.send_json(json!({"t": "mic", "listening": false, "end": true}));
+        }
+        self.sync_wakelock();
+        self.dirty = true;
+    }
+
+    /// Abort a pending tap-to-talk attempt if the Mac session does not come up in time,
+    /// so a failed start neither leaks a wake lock nor wakes capture unexpectedly later.
+    pub(crate) fn check_pending_mic_timeout(&mut self, now: Instant) {
+        if self.session.is_none()
+            && self.pending_mic_wake
+            && self.pending_mic_since.is_some_and(|at| now.saturating_duration_since(at) >= PENDING_MIC_TIMEOUT)
+        {
+            println!("agent: voice connect timed out");
+            self.end_voice_session(false);
+            self.status = format!("Could not reach {}", self.mac_name());
+        }
+    }
+
+    /// Microphone permission was revoked while active: immediately tear down capture and
+    /// release power holds.
+    pub(crate) fn on_mic_permission_denied(&mut self, why: String) {
+        println!("agent: {why}");
+        if self.composer.dictation.is_some() {
+            self.cancel_dictation();
+            self.composer.message = "Microphone access denied".into();
+        }
+        self.end_voice_session(true);
+        self.status = why;
+        self.dirty = true;
+    }
+
+    /// Handle a Home / top-band / power-key voice IPC verb (`talk`, `mute`, `barge`, `end`).
+    /// Returns true when queued mic chunks should be drained.
+    pub(crate) fn handle_agent_cmd(&mut self, verb: &str) -> bool {
+        match verb {
+            "talk" => {
+                self.home_session = true;
+                self.muted = false;
+                self.update_mic();
+                if self.session.is_some() {
+                    self.pending_mic_wake = false;
+                    self.pending_mic_since = None;
+                    self.send_json(json!({"t": "mic", "listening": true}));
+                } else {
+                    self.pending_mic_wake = true;
+                    self.pending_mic_since = Some(Instant::now());
+                    if !self.relay_up {
+                        self.relay_send(Vec::new());
+                    }
+                }
+                self.sync_wakelock();
+                self.dirty = true;
+                false
+            }
+            "mute" => {
+                self.home_session = true;
+                self.muted = true;
+                self.pending_mic_wake = false;
+                self.pending_mic_since = None;
+                self.update_mic();
+                self.gate.reset_buffers();
+                self.silence = 0;
+                self.send_json(json!({"t": "mic", "listening": false, "end": false}));
+                self.sync_wakelock();
+                self.dirty = true;
+                true
+            }
+            "barge" => {
+                self.home_session = true;
+                self.stop_speaking(true);
+                self.muted = false;
+                self.update_mic();
+                if self.session.is_some() {
+                    self.pending_mic_wake = false;
+                    self.pending_mic_since = None;
+                    self.send_json(json!({"t": "mic", "listening": true, "barge": true}));
+                } else {
+                    self.pending_mic_wake = true;
+                    self.pending_mic_since = Some(Instant::now());
+                    if !self.relay_up {
+                        self.relay_send(Vec::new());
+                    }
+                }
+                self.sync_wakelock();
+                self.dirty = true;
+                false
+            }
+            "end" => {
+                self.end_voice_session(true);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Read the Mac's code with the camera instead of showing ours.
@@ -1080,26 +1259,35 @@ impl Agent {
         self.dirty = true;
     }
     fn toggle_voice(&mut self) {
-            if self.speaking || self.activity == Activity::Speaking {
-                self.stop_speaking(true);
+        if self.speaking || self.activity == Activity::Speaking {
+            self.stop_speaking(true);
+        } else if !self.muted {
+            self.end_voice_session(true);
+        } else {
+            self.muted = false;
+            self.home_session = true;
+            if self.session.is_some() {
+                self.pending_mic_wake = false;
+                self.pending_mic_since = None;
+                self.send_json(json!({"t": "mic", "listening": true}));
             } else {
-                self.muted = !self.muted;
-                self.home_session = !self.muted;
-                self.pending_mic_wake = !self.muted && self.session.is_none();
-                self.update_mic();
-                let listening = !self.muted;
-                // speaking here begins (agent.js `talkHere`: a commit as it comes up)
-                if listening {
-                    violet::faceplate::feel::haptic("commit");
+                self.pending_mic_wake = true;
+                self.pending_mic_since = Some(Instant::now());
+                if !self.relay_up {
+                    self.relay_send(Vec::new());
                 }
-                self.send_json(json!({"t": "hello", "listening": listening}));
             }
+            self.update_mic();
+            // speaking here begins (agent.js `talkHere`: a commit as it comes up)
+            violet::faceplate::feel::haptic("commit");
+            self.sync_wakelock();
+        }
         self.dirty = true;
     }
 }
 
 /// On the Mac only: the agent's phase for a picture (`VIOLET_AGENT_PHASE`), set again when the
-/// screen comes to the front (which otherwise ends a voice session). `thinking` is the agent
+/// screen comes to the front. `thinking` is the agent
 /// thinking about a written request (no voice session: the orange key still speaks); with
 /// `VIOLET_AGENT_DICTATING=1` the text box is dictating, as if the Mac had said it is ready.
 #[cfg(target_os = "macos")]
@@ -1404,6 +1592,10 @@ fn main() {
         muted: true,
         home_session: false,
         pending_mic_wake: false,
+        pending_mic_since: None,
+        wakelock_held: false,
+        wakelock_at: None,
+        wakelock_hook: Box::new(|on| violet::sys(if on { "wakelock 1" } else { "wakelock 0" }).starts_with("ok")),
         pending_send: None,
         // Started behind Home at boot when paired, so not necessarily in front.
         focused: status.get("focused").map_or(true, |v| v == "1"),
@@ -1465,26 +1657,19 @@ fn main() {
             match msg {
                 Msg::Ui(e) if e.focus_gained() => {
                     violet::faceplate::refresh();
-                    a.dirty = true;
-                    a.focused = true;
-                    if a.home_session && !a.muted {
-                        a.home_session = false;
-                        a.pending_mic_wake = false;
-                        a.muted = true;
-                        a.send_json(json!({"t":"mic","listening":false,"end":true}));
-                    }
+                    // Home's compact voice surface and this full Agent screen share one
+                    // session. Focusing the Agent (or waking the display) changes the view,
+                    // not the user's voice intent.
+                    agent_focus_gained(&mut a);
                     host_phase(&mut a);
                     a.receive_handoff();
                     a.update_mic();
+                    a.sync_wakelock();
                     a.dirty = true;
                 }
                 Msg::Ui(e) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::FOCUS_LOST => {
                     touch_start=None;
-                    // a finger on it when it went: no key left down, nothing left held
-                    a.let_go();
-                    a.cancel_dictation();
-                    a.focused = false;
-                    a.update_mic();
+                    agent_focus_lost(&mut a);
                 }
                 Msg::Ui(e) if e.kind == violet::device::TOUCH_DOWN => { touched = true; touch_start=Some((e.x,e.y)); a.touch_down(e.x, e.y, e.t_us, &typography); }
                 Msg::Ui(e) if e.kind == violet::device::TOUCH_MOVE => {
@@ -1546,6 +1731,7 @@ fn main() {
                     } else if a.activity == Activity::Speaking {
                         a.activity = Activity::Listening;
                     }
+                    a.sync_wakelock();
                     a.dirty = true;
                 }
             }
@@ -1599,6 +1785,9 @@ fn main() {
                         a.dirty = true;
                     }
                 }
+                voice::Mic::PermissionDenied(why) => {
+                    a.on_mic_permission_denied(why);
+                }
                 voice::Mic::Failed(why) => {
                     println!("agent: {why}");
                     a.status = why;
@@ -1607,6 +1796,8 @@ fn main() {
             }
         }
         if a.composer.dictation.as_ref().is_some_and(|d|d.began.elapsed()>Duration::from_secs(95)){a.cancel_dictation();a.composer.message="Dictation timed out".into();a.dirty=true;}
+        a.check_pending_mic_timeout(Instant::now());
+        a.sync_wakelock();
         a.poll_shield();
         if a.session.is_none() && a.llm.busy() {
             a.llm.fail_all("offline", "The phone lost its connection to the Mac.");
@@ -1621,62 +1812,8 @@ fn main() {
             if !cmd_s.is_empty() && cmd_s != last_cmd && !cmd_s.starts_with("error") {
                 last_cmd = cmd_s.to_string();
                 if let Some((_, verb)) = cmd_s.split_once(':') {
-                    match verb {
-                        "talk" => {
-                            a.home_session = true;
-                            a.muted = false;
-                            a.update_mic();
-                            if a.session.is_some() {
-                                a.pending_mic_wake = false;
-                                a.send_json(json!({"t": "mic", "listening": true}));
-                            } else {
-                                a.pending_mic_wake = true;
-                                if !a.relay_up {
-                                    a.relay_send(Vec::new());
-                                }
-                            }
-                            a.dirty = true;
-                        }
-                        "mute" => {
-                            a.home_session = true;
-                            a.muted = true;
-                            a.pending_mic_wake = false;
-                            a.update_mic();
-                            while mic_rx.try_recv().is_ok() {}
-                            a.gate.reset_buffers();
-                            a.silence = 0;
-                            a.send_json(json!({"t": "mic", "listening": false, "end": false}));
-                            a.dirty = true;
-                        }
-                        "barge" => {
-                            a.home_session = true;
-                            a.stop_speaking(true);
-                            a.muted = false;
-                            a.update_mic();
-                            if a.session.is_some() {
-                                a.pending_mic_wake = false;
-                                a.send_json(json!({"t": "mic", "listening": true, "barge": true}));
-                            } else {
-                                a.pending_mic_wake = true;
-                                if !a.relay_up {
-                                    a.relay_send(Vec::new());
-                                }
-                            }
-                            a.dirty = true;
-                        }
-                        "end" => {
-                            a.home_session = false;
-                            a.pending_mic_wake = false;
-                            a.stop_speaking(true);
-                            a.muted = true;
-                            a.update_mic();
-                            while mic_rx.try_recv().is_ok() {}
-                            a.gate.reset_buffers();
-                            a.silence = 0;
-                            a.send_json(json!({"t": "mic", "listening": false, "end": true}));
-                            a.dirty = true;
-                        }
-                        _ => {}
+                    if a.handle_agent_cmd(verb) {
+                        while mic_rx.try_recv().is_ok() {}
                     }
                 }
             }
@@ -1864,8 +2001,303 @@ fn frame_wanted(moving: bool, since: Duration) -> bool {
     moving || since >= NEWS_EVERY
 }
 
+fn agent_focus_gained(a: &mut Agent) {
+    a.focused = true;
+    a.dirty = true;
+}
+
+fn agent_focus_lost(a: &mut Agent) {
+    // a finger on it when it went: no key left down, nothing left held
+    a.let_go();
+    a.cancel_dictation();
+    a.focused = false;
+    a.update_mic();
+    a.sync_wakelock();
+}
+
 #[cfg(test)]
 mod tests {
+    use std::sync::{atomic::Ordering, Arc, Mutex};
+    use std::sync::mpsc::{self, Receiver};
+    use std::time::{Duration, Instant};
+
+    use serde_json::Value;
+
+    use crate::{link, secure, Activity, Agent};
+
+    fn paired_sessions() -> (secure::Session, secure::Session, secure::Identity, [u8; 16]) {
+        let phone = secure::Identity::from_seed([7; 32]);
+        let mac = secure::Identity::from_seed([22; 32]);
+        let (pk, mk) = (phone.public(), mac.public());
+        let room = secure::session_room(&pk, &mk);
+        let offer = secure::offer(&phone, secure::PHONE, secure::SESSION, &room, None);
+        let hp = secure::parse_hello(&offer.message, &room).unwrap();
+        let ans = secure::answer(&mac, secure::MAC, secure::SESSION, &room, None, &hp.x);
+        let hm = secure::parse_hello(&ans.message, &room).unwrap();
+        let phone_s = secure::complete(offer, &hm, secure::PHONE, &room, &pk, &mk).unwrap();
+        let mac_s = secure::complete(ans, &hp, secure::MAC, &room, &pk, &mk).unwrap();
+        (phone_s, mac_s, mac, room)
+    }
+
+    fn connected_agent() -> (Agent, Receiver<Vec<u8>>, secure::Session, secure::Identity, [u8; 16], Arc<Mutex<Vec<bool>>>) {
+        let mut a = super::test_agent();
+        let (phone_s, mac_s, mac, room) = paired_sessions();
+        let (tx, rx) = mpsc::channel();
+        let locks = Arc::new(Mutex::new(Vec::new()));
+        let locks_hook = locks.clone();
+        a.saved.peer = Some(mac.public());
+        a.room = room;
+        a.relay_up = true;
+        a.session = Some(phone_s);
+        a.link = Some(tx);
+        a.wakelock_hook = Box::new(move |on| {
+            locks_hook.lock().unwrap().push(on);
+            true
+        });
+        (a, rx, mac_s, mac, room, locks)
+    }
+
+    fn drain_json(rx: &Receiver<Vec<u8>>, mac_s: &mut secure::Session) -> Vec<Value> {
+        let mut out = Vec::new();
+        while let Ok(raw) = rx.try_recv() {
+            if let Some(plain) = mac_s.open(&raw) {
+                if plain.first() == Some(&0x10) {
+                    if let Ok(v) = serde_json::from_slice::<Value>(&plain[1..]) {
+                        out.push(v);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn opening_agent_preserves_the_live_home_voice_session() {
+        let (mut a, rx, mut mac_s, _, _, locks) = connected_agent();
+        a.focused = false;
+        assert!(!a.handle_agent_cmd("talk"));
+        let sent = drain_json(&rx, &mut mac_s);
+        assert_eq!(sent, vec![serde_json::json!({"t": "mic", "listening": true})]);
+        assert!(a.listening.load(Ordering::Relaxed));
+        assert!(a.wakelock_held);
+        assert_eq!(*locks.lock().unwrap(), vec![true]);
+
+        a.speaking = true;
+        a.activity = Activity::Speaking;
+        a.dirty = false;
+
+        super::agent_focus_gained(&mut a);
+        a.update_mic();
+        a.sync_wakelock();
+
+        assert!(a.focused);
+        assert!(a.dirty);
+        assert!(a.home_session);
+        assert!(!a.muted);
+        assert!(a.speaking);
+        assert!(a.listening.load(Ordering::Relaxed));
+        assert!(a.wakelock_held);
+        assert!(drain_json(&rx, &mut mac_s).is_empty(), "focus_gained must not send mic end or reconnect");
+        assert_eq!(*locks.lock().unwrap(), vec![true]);
+    }
+
+    #[test]
+    fn barge_in_and_unmute_in_liquid_agent_stay_on_agent_screen() {
+        let (mut a, rx, mut mac_s, _, _, locks) = connected_agent();
+        // Start from idle Agent screen: collapses to Home's compact voice surface.
+        assert!(a.orange_voice_tap(), "starting voice from idle Agent returns to Home");
+        assert!(a.home_session && !a.muted && a.listening.load(Ordering::Relaxed) && a.wakelock_held);
+        assert_eq!(drain_json(&rx, &mut mac_s), vec![serde_json::json!({"t": "mic", "listening": true})]);
+
+        // Barge-in while Bro is speaking in Liquid Agent view: stays on Agent screen.
+        a.speaking = true;
+        a.activity = Activity::Speaking;
+        assert!(!a.orange_voice_tap(), "barge-in must not kick out of Liquid Agent");
+        assert!(a.home_session && !a.muted && !a.speaking && a.listening.load(Ordering::Relaxed) && a.wakelock_held);
+        let msgs = drain_json(&rx, &mut mac_s);
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["t"], "stop");
+
+        // Mute inside active session, then unmute via orange key: stays on Agent screen.
+        assert!(a.handle_agent_cmd("mute"));
+        let _ = drain_json(&rx, &mut mac_s);
+        assert!(a.home_session && a.muted && !a.listening.load(Ordering::Relaxed) && a.wakelock_held);
+        assert!(!a.orange_voice_tap(), "unmuting an active session stays in Liquid Agent");
+        assert!(a.home_session && !a.muted && a.listening.load(Ordering::Relaxed) && a.wakelock_held);
+        assert_eq!(drain_json(&rx, &mut mac_s), vec![serde_json::json!({"t": "mic", "listening": true})]);
+
+        // Tap stop while listening (not speaking): ends session cleanly and releases wake lock.
+        assert!(!a.orange_voice_tap());
+        assert!(!a.home_session && a.muted && !a.listening.load(Ordering::Relaxed) && !a.wakelock_held);
+        let ended = drain_json(&rx, &mut mac_s);
+        assert!(ended.iter().any(|m| *m == serde_json::json!({"t": "mic", "listening": false, "end": true})));
+        assert_eq!(*locks.lock().unwrap(), vec![true, false]);
+    }
+
+    #[test]
+    fn focus_lost_and_wake_preserve_live_voice_session_and_cancel_dictation() {
+        let (mut a, rx, mut mac_s, _, _, locks) = connected_agent();
+        a.handle_agent_cmd("talk");
+        let _ = drain_json(&rx, &mut mac_s);
+
+        // Screen off or switching behind Home -> FOCUS_LOST keeps session and wake lock alive.
+        super::agent_focus_lost(&mut a);
+        assert!(!a.focused);
+        assert!(a.home_session && !a.muted && a.listening.load(Ordering::Relaxed) && a.wakelock_held);
+        assert!(drain_json(&rx, &mut mac_s).is_empty());
+
+        // Screen wake -> FOCUS_GAINED resumes the same session with no extra wire traffic.
+        super::agent_focus_gained(&mut a);
+        a.update_mic();
+        a.sync_wakelock();
+        assert!(a.focused);
+        assert!(a.home_session && !a.muted && a.listening.load(Ordering::Relaxed) && a.wakelock_held);
+        assert!(drain_json(&rx, &mut mac_s).is_empty());
+        assert_eq!(*locks.lock().unwrap(), vec![true]);
+
+        // Foreground-only dictation cancels on FOCUS_LOST.
+        a.end_voice_session(true);
+        let _ = drain_json(&rx, &mut mac_s);
+        a.composer.dictation = Some(super::faceplate::Dictation {
+            token: 42,
+            ready: true,
+            finishing: false,
+            heard: String::new(),
+            began: Instant::now(),
+        });
+        a.update_mic();
+        assert!(a.listening.load(Ordering::Relaxed));
+        super::agent_focus_lost(&mut a);
+        assert!(a.composer.dictation.is_none());
+        assert!(!a.listening.load(Ordering::Relaxed));
+        assert!(!a.wakelock_held);
+        assert_eq!(drain_json(&rx, &mut mac_s), vec![serde_json::json!({"t": "dictation", "action": "cancel", "id": 42})]);
+    }
+
+    #[test]
+    fn explicit_hangup_stops_capture_releases_wakelock_and_wake_does_not_restart() {
+        let (mut a, rx, mut mac_s, _, _, locks) = connected_agent();
+        a.handle_agent_cmd("talk");
+        a.speaking = true;
+        a.activity = Activity::Speaking;
+        let _ = drain_json(&rx, &mut mac_s);
+
+        assert!(a.handle_agent_cmd("end"));
+        assert!(!a.home_session && a.muted && !a.speaking && !a.pending_mic_wake);
+        assert!(!a.listening.load(Ordering::Relaxed));
+        assert!(!a.wakelock_held);
+        assert_eq!(*locks.lock().unwrap(), vec![true, false]);
+        let msgs = drain_json(&rx, &mut mac_s);
+        assert!(msgs.iter().any(|m| m["t"] == "stop"));
+        assert!(msgs.iter().any(|m| *m == serde_json::json!({"t": "mic", "listening": false, "end": true})));
+
+        // Screen off + wake must not restart mic capture or re-acquire a wake lock.
+        super::agent_focus_lost(&mut a);
+        super::agent_focus_gained(&mut a);
+        a.update_mic();
+        a.sync_wakelock();
+        assert!(!a.home_session && a.muted && !a.listening.load(Ordering::Relaxed) && !a.wakelock_held);
+        assert!(drain_json(&rx, &mut mac_s).is_empty());
+        assert_eq!(*locks.lock().unwrap(), vec![true, false]);
+    }
+
+    #[test]
+    fn mic_permission_revocation_tears_down_session_and_releases_wakelock() {
+        let (mut a, rx, mut mac_s, _, _, locks) = connected_agent();
+        a.handle_agent_cmd("talk");
+        let _ = drain_json(&rx, &mut mac_s);
+        assert!(a.listening.load(Ordering::Relaxed) && a.wakelock_held);
+
+        a.on_mic_permission_denied("microphone: permission denied".into());
+        assert!(!a.home_session && a.muted && !a.pending_mic_wake);
+        assert!(!a.listening.load(Ordering::Relaxed));
+        assert!(!a.wakelock_held);
+        assert_eq!(a.status, "microphone: permission denied");
+        assert_eq!(*locks.lock().unwrap(), vec![true, false]);
+        let msgs = drain_json(&rx, &mut mac_s);
+        assert!(msgs.iter().any(|m| *m == serde_json::json!({"t": "mic", "listening": false, "end": true})));
+
+        super::agent_focus_gained(&mut a);
+        a.update_mic();
+        a.sync_wakelock();
+        assert!(!a.listening.load(Ordering::Relaxed) && !a.wakelock_held);
+    }
+
+    #[test]
+    fn transport_failure_ends_active_session_releases_wakelock_and_reconnect_does_not_restart() {
+        for loss in [link::Net::PeerDown, link::Net::Lost("socket reset".into())] {
+            let (mut a, rx, mut mac_s, mac, room, locks) = connected_agent();
+            a.handle_agent_cmd("talk");
+            a.speaking = true;
+            let _ = drain_json(&rx, &mut mac_s);
+            assert!(a.listening.load(Ordering::Relaxed) && a.wakelock_held);
+
+            a.on_net(loss);
+            assert!(a.session.is_none());
+            assert!(!a.home_session && a.muted && !a.pending_mic_wake && !a.speaking);
+            assert!(!a.listening.load(Ordering::Relaxed));
+            assert!(!a.wakelock_held);
+            assert_eq!(*locks.lock().unwrap(), vec![true, false]);
+
+            // Later reconnect handshake must not silently re-wake mic capture.
+            a.relay_up = true;
+            a.offer_hello();
+            let offer_msg = rx.try_recv().expect("offer hello sent");
+            let hp = secure::parse_hello(&offer_msg, &room).unwrap();
+            let ans = secure::answer(&mac, secure::MAC, secure::SESSION, &room, None, &hp.x);
+            let ans_msg = ans.message.clone();
+            let mut new_mac_s = secure::complete(ans, &hp, secure::MAC, &room, &a.me.public(), &mac.public()).unwrap();
+            a.on_hello(&ans_msg);
+            assert!(a.session.is_some());
+            let post = drain_json(&rx, &mut new_mac_s);
+            assert!(post.iter().any(|m| m["t"] == "hello" && m["listening"] == false));
+            assert!(!post.iter().any(|m| m["t"] == "mic" && m["listening"] == true));
+            assert!(!a.listening.load(Ordering::Relaxed));
+            assert!(!a.wakelock_held);
+            assert_eq!(*locks.lock().unwrap(), vec![true, false]);
+        }
+
+        // Pending tap-to-talk while offline times out and releases its wake lock.
+        let (mut a, _, _, _, _, locks) = connected_agent();
+        a.session = None;
+        a.handle_agent_cmd("talk");
+        assert!(a.pending_mic_wake && a.wakelock_held);
+        let started = a.pending_mic_since.unwrap();
+        a.check_pending_mic_timeout(started + Duration::from_secs(5));
+        assert!(a.pending_mic_wake && a.wakelock_held);
+        a.check_pending_mic_timeout(started + super::PENDING_MIC_TIMEOUT);
+        assert!(!a.pending_mic_wake && !a.home_session && a.muted && !a.wakelock_held);
+        assert_eq!(*locks.lock().unwrap(), vec![true, false]);
+    }
+
+    #[test]
+    fn idle_agent_holds_no_mic_and_no_wakelock_and_active_renews_before_lapse() {
+        let (mut a, rx, mut mac_s, _, _, locks) = connected_agent();
+        super::agent_focus_gained(&mut a);
+        a.update_mic();
+        a.sync_wakelock();
+        super::agent_focus_lost(&mut a);
+        assert!(!a.listening.load(Ordering::Relaxed));
+        assert!(!a.wakelock_held);
+        assert!(locks.lock().unwrap().is_empty(), "idle agent must never take a wake lock");
+
+        let t0 = Instant::now();
+        a.handle_agent_cmd("talk");
+        let _ = drain_json(&rx, &mut mac_s);
+        a.wakelock_at = Some(t0);
+        assert_eq!(*locks.lock().unwrap(), vec![true]);
+
+        a.sync_wakelock_at(t0 + Duration::from_secs(100));
+        assert_eq!(*locks.lock().unwrap(), vec![true], "no premature renewal");
+
+        a.sync_wakelock_at(t0 + super::WAKELOCK_RENEW);
+        assert_eq!(*locks.lock().unwrap(), vec![true, true], "renews before 10-minute lapse");
+
+        a.handle_agent_cmd("end");
+        assert_eq!(*locks.lock().unwrap(), vec![true, true, false]);
+        assert!(!a.wakelock_held);
+    }
+
     #[test]
     fn what_moves_is_drawn_on_every_frame_of_the_panel() {
         use std::time::Duration;
