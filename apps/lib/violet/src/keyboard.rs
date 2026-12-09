@@ -527,7 +527,7 @@ impl Keyboard {
         // (9 Dec) under the agent's black screen the light tray (#E8E8E8, white keys); on a white page the
         // grey one (#C8C8C8, keys in the tiles' #F0F0F0, function keys #D4D4D4): both as the design draws them
         // (owner-agent-typing, owner-keyboard)
-        let under_agent = !grey;
+        let _ = grey; // (the grey tray and the light one are the same in Studio)
         // (the dark keyboard: asked for, `draw_dark`, under the agent's screen)
         let asked_dark = opposite;
         let opposite = opposite && !studio;
