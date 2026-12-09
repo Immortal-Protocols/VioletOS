@@ -15,6 +15,7 @@ enum DeviceCoexistenceHost {
         try testEmulatorOnly()
         try testSameNameAppsNoConflationAndDistinctOpenRouting()
         try testChatsCoexistenceSeparateStoresAndOwningMutations()
+        try testLivePhysicalPhoneVisibilityAndRelaunchPersistence()
         print("DeviceCoexistenceHost: all tests passed")
     }
 
@@ -207,5 +208,54 @@ enum DeviceCoexistenceHost {
         precondition(DiskStore(folder: physDir).chats[0].title == "Battery Check")
         reloadedPhys.delete(physChatID)
         precondition(DiskStore(folder: physDir).chats.isEmpty)
+    }
+
+    private static func testLivePhysicalPhoneVisibilityAndRelaunchPersistence() throws {
+        let phones = [makePhysical(), makeEmulator()]
+
+        // Default Mac-created chat/build target stays emulator-first while physical Violet is paired.
+        precondition(DeviceCoexistence.defaultChatTarget(phones: phones, hasEmulatorCapability: true)?.key == emulatorKey)
+
+        // Incoming turn on physical Violet triggers live row visibility even when no saved chats exist yet.
+        precondition(!DeviceCoexistence.hasLiveDeviceConversation(
+            liveLineCount: 0, heard: "", streaming: nil, isWorking: false, hasPersistedLive: false))
+        precondition(DeviceCoexistence.hasLiveDeviceConversation(
+            liveLineCount: 0, heard: "what is the weather", streaming: nil, isWorking: false, hasPersistedLive: false))
+        precondition(DeviceCoexistence.hasLiveDeviceConversation(
+            liveLineCount: 2, heard: "", streaming: nil, isWorking: false, hasPersistedLive: false))
+        precondition(DeviceCoexistence.hasLiveDeviceConversation(
+            liveLineCount: 0, heard: "", streaming: nil, isWorking: false, hasPersistedLive: true))
+
+        // Live row title comes from the phone-originated user turn, falling back to heard speech or device name.
+        precondition(DeviceCoexistence.liveDeviceConversationTitle(
+            firstUserText: "remind me to buy milk tomorrow",
+            firstAnyText: "remind me to buy milk tomorrow",
+            heard: "",
+            fallbackDeviceName: "Violet phone"
+        ) == "Remind me to buy milk tomorrow")
+        precondition(DeviceCoexistence.liveDeviceConversationTitle(
+            firstUserText: nil,
+            firstAnyText: nil,
+            heard: "check my calendar",
+            fallbackDeviceName: "Violet phone"
+        ) == "Check my calendar")
+        precondition(DeviceCoexistence.liveDeviceConversationTitle(
+            firstUserText: nil,
+            firstAnyText: nil,
+            heard: "",
+            fallbackDeviceName: "Violet phone"
+        ) == "Live on Violet phone")
+
+        // Auto-focus rule: focuses physical live chat only when default emulator chat is empty and idle.
+        precondition(DeviceCoexistence.shouldAutoFocusIncomingPhysicalChat(
+            currentPlaceIsDefault: true, defaultChatIsEmpty: true, defaultDraftIsEmpty: true, hasRunningDefaultBuild: false))
+        precondition(!DeviceCoexistence.shouldAutoFocusIncomingPhysicalChat(
+            currentPlaceIsDefault: true, defaultChatIsEmpty: false, defaultDraftIsEmpty: true, hasRunningDefaultBuild: false))
+        precondition(!DeviceCoexistence.shouldAutoFocusIncomingPhysicalChat(
+            currentPlaceIsDefault: true, defaultChatIsEmpty: true, defaultDraftIsEmpty: false, hasRunningDefaultBuild: false))
+        precondition(!DeviceCoexistence.shouldAutoFocusIncomingPhysicalChat(
+            currentPlaceIsDefault: true, defaultChatIsEmpty: true, defaultDraftIsEmpty: true, hasRunningDefaultBuild: true))
+        precondition(!DeviceCoexistence.shouldAutoFocusIncomingPhysicalChat(
+            currentPlaceIsDefault: false, defaultChatIsEmpty: true, defaultDraftIsEmpty: true, hasRunningDefaultBuild: false))
     }
 }

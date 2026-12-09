@@ -198,8 +198,12 @@ final class ConversationLedger: ObservableObject {
         watchStream = model.$replyText.sink { [weak self] replies in
             if replies.values.contains(where: { !$0.isEmpty }) { self?.streamedAt = Date() }
         }
-        watchLines = model.$lines.sink { [weak self] lines in
-            guard let self, let last = lines.last, !last.user, let at = self.streamedAt,
+        watchLines = model.$lines.sink { [weak self, weak model] lines in
+            guard let self else { return }
+            if let model {
+                ChatStore.of(model).syncLive(lines: lines.map { ($0.user, $0.text, $0.at) })
+            }
+            guard let last = lines.last, !last.user, let at = self.streamedAt,
                   Date().timeIntervalSince(at) < 2 else { return }
             self.settledID = last.id.uuidString
             self.streamedAt = nil
@@ -468,6 +472,57 @@ struct LiveConversation: View {
         return task["goal"] as? String
     }
 
+    /// Merges persisted pre-relaunch live lines from `ChatStore.live` with live `model.lines` (at >= since)
+    /// so a conversation started on a device remains intact in its history across relaunches without duplicates.
+    static func mergedLiveItems(model: AgentModel, ledger: ConversationLedger, chats: ChatStore) -> [ConversationItem] {
+        let liveModelLines = model.lines.filter { $0.at >= chats.since }
+        let persisted = chats.live?.lines ?? []
+        let incoming = liveModelLines.map { SavedLine(user: $0.user, text: $0.text) }
+        let mergedLines = ChatStore.mergeLines(base: persisted, incoming: incoming)
+        let prefixCount = max(0, mergedLines.count - liveModelLines.count)
+
+        var items: [ConversationItem] = []
+        let baseStart = chats.live?.started ?? Date()
+        for i in 0..<prefixCount {
+            let line = mergedLines[i]
+            items.append(ConversationItem(
+                id: "persisted-\(chats.live?.id.uuidString ?? "live")-\(i)",
+                at: baseStart.addingTimeInterval(Double(i) * 0.001),
+                kind: .message(user: line.user, text: line.text, linkURL: nil, linkLabel: nil)
+            ))
+        }
+        for line in liveModelLines {
+            items.append(ConversationItem(
+                id: line.id.uuidString,
+                at: line.at,
+                kind: .message(user: line.user, text: line.text, linkURL: line.linkURL, linkLabel: line.linkLabel)
+            ))
+        }
+        for (i, run) in ledger.runs.enumerated() where run.started >= chats.since {
+            items.append(ConversationItem(
+                id: "run-\(i)",
+                at: run.started.addingTimeInterval(run.seconds),
+                kind: .run(seconds: run.seconds, steps: run.steps, stopped: run.stopped)
+            ))
+        }
+        for (id, task) in model.tasks {
+            guard var card = Self.card(task, building: model.buildingApp) else { continue }
+            card.deviceID = model.phone?.key
+            let started = (task["started"] as? Double).map { Date(timeIntervalSince1970: $0) } ?? Date()
+            if started >= chats.since {
+                items.append(ConversationItem(id: "task-\(id)", at: started, kind: .build(card)))
+            }
+        }
+        for job in model.missionBuilds where job.created >= chats.since {
+            var card = Self.card(job)
+            card.deviceID = model.phone?.key
+            card.steps = model.missionSteps[job.id] ?? []
+            if job.stage != .queued { card.code = SourcePeek.newest(in: model.workspace, since: job.created) }
+            items.append(ConversationItem(id: "mission-\(job.id)", at: job.created, kind: .build(card)))
+        }
+        return items.sorted { $0.at < $1.at }
+    }
+
     /// A task from the voice server: builds get the stages; phone tasks a shorter card.
     static func card(_ task: [String: Any], building: Bool) -> BuildCardState? {
         let goal = (task["goal"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -587,5 +642,83 @@ enum SourcePeek {
         }
         cache = (key, Date(), text)
         return text
+    }
+}
+
+/// Live conversation screen for a paired non-default device (such as a paired physical Violet phone
+/// while the local emulator is the default Mac chat target). Observes that device's own AgentModel,
+/// ConversationLedger, and ChatStore directly so phone-originated turns stream live and stay in that
+/// device's history without touching emulator chats.
+struct DeviceLiveChatView: View {
+    @ObservedObject var model: AgentModel
+    @ObservedObject var ledger: ConversationLedger
+    @ObservedObject var chats: ChatStore
+    let discreet: Bool
+    @Binding var draft: String
+    let pair: () -> Void
+    let newChat: () -> Void
+    let takeOn: (Mission) -> Void
+
+    init(
+        model: AgentModel,
+        discreet: Bool,
+        draft: Binding<String>,
+        pair: @escaping () -> Void,
+        newChat: @escaping () -> Void,
+        takeOn: @escaping (Mission) -> Void
+    ) {
+        self.model = model
+        self.ledger = ConversationLedger.of(model)
+        self.chats = ChatStore.of(model)
+        self.discreet = discreet
+        self._draft = draft
+        self.pair = pair
+        self.newChat = newChat
+        self.takeOn = takeOn
+    }
+
+    var body: some View {
+        AgentScreen(state: state, actions: actions, draft: $draft, newChat: newChat, takeOn: takeOn)
+            .id("\(model.phone?.key ?? "device")-\(chats.since.timeIntervalSince1970)")
+            .transition(.opacity)
+    }
+
+    private var state: ConversationState {
+        var s = ConversationState()
+        s.agentName = model.agentName
+        s.phoneName = model.phone?.displayName ?? "Violet"
+        s.online = model.online
+        s.discreet = discreet
+        s.canCompose = model.canCompose
+        s.chatReady = model.canCompose
+        s.composeHint = model.online
+            ? (model.speechEnabled ? "Available when the models are running" : "The agent is off on this Mac")
+            : "\(s.phoneName) is offline · saved conversation"
+        s.heard = model.heard
+        s.streaming = model.streamingReply
+        s.live = ledger.live
+        s.queued = ledger.queued
+        s.settledID = ledger.settledID
+        s.screen = model.activeMirrorFrame
+        s.phoneApps = model.phoneAppsInventory
+        s.appsWorkspace = model.workspace
+        s.mission = chats.mission.flatMap(Mission.named)
+        s.chatGPT = model.codexSignIn == .signedIn ? true : (model.codexSignIn == .required ? false : nil)
+        if model.textTurnStatus == .interrupted { s.notice = "The chat disconnected before the reply arrived." }
+        s.items = LiveConversation.mergedLiveItems(model: model, ledger: ledger, chats: chats)
+        return s
+    }
+
+    private var actions: ConversationActions {
+        var a = ConversationActions()
+        a.send = { ledger.send($0) }
+        a.queue = { ledger.queue($0) }
+        a.sendNow = { ledger.sendNow($0) }
+        a.removeQueued = { ledger.remove($0) }
+        a.pair = pair
+        a.openApp = { model.openOnPhone($0) }
+        a.connectCloud = { model.signInToCodex() }
+        a.stopBuild = { _ in model.stopBuilder() }
+        return a
     }
 }
