@@ -212,7 +212,7 @@ pub fn ask_layout(keys: usize) -> (Vec<f32>, f32, f32) {
 #[allow(clippy::too_many_arguments)]
 pub fn ask_page(cv: &mut Canvas, f: &Typography, sentence: &str, picture: &str, frame: usize, line: &str, white: Option<&str>, pressed: Option<usize>, ring_t: f64) {
     st::page(cv);
-    f.label_mid(cv, name_style(), sentence, 8.0, 352.0, 48.0, INK);
+    f.label_mid(cv, name_style(), sentence, 8.0, 352.0, 60.0, INK); // (9 Dec, the owner: every first page's name at the Recorder's and Notes' height; faceplate c77c259 interactions.studioTitle)
     let (tops, line_top, middle) = ask_layout(if white.is_some() { 2 } else { 1 });
     fp::picture(cv, picture, frame, 132.0, middle - 48.0, 96.0, (fp::Hold::Grid, fp::Hold::Grid), INK, None);
     let body = st::text_style();

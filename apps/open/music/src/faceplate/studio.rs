@@ -35,7 +35,7 @@ const GENRE: f32 = 170.0;
 const GENRE_PAD: f32 = 18.0;
 const DRAWING: f32 = 88.0;
 /// The page's name (`.mx-name`): its line's top, then 24 to what follows (`.mx-scroll` 48).
-const NAME_TOP: f32 = 48.0;
+const NAME_TOP: f32 = 60.0; // (9 Dec, the owner: every first page's name at the Recorder's and Notes' height; faceplate c77c259 interactions.studioTitle)
 const FIRST: f32 = 94.0;
 /// The tops of the pages over the root (`.mxp-top`: 44 down, a round key of 44).
 const PAGE_TOP: f32 = 88.0;

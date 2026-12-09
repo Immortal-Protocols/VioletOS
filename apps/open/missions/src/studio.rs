@@ -53,7 +53,7 @@ const SOFT_ON_TILE: Color = 0xFF6A6A6A;
 const FAINT_ON_WHITE: Color = 0xFF8F8F8F;
 const FAINTER: Color = 0xFFA3A3A3;
 /// The page's header: its name, the figure, what the figure counts; rows begin at 272.
-const NAME_TOP: f32 = 48.0;
+const NAME_TOP: f32 = 60.0; // (9 Dec, the owner: every first page's name at the Recorder's and Notes' height; faceplate c77c259 interactions.studioTitle)
 const FIGURE_TOP: f32 = 126.0;
 const SAY_TOP: f32 = 196.0;
 const ROWS_TOP: f32 = 272.0;

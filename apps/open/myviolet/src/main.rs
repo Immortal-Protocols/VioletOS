@@ -66,6 +66,9 @@ const NOTICE: Duration = Duration::from_millis(2000);
 
 /// The one plain size, 14/20 (as Missions sets it: -0.0095 lands the lines' ends where the
 /// reference's variable Inter has them).
+// (9 Dec, the owner: every first page's name at the Recorder's and Notes' height; faceplate c77c259 interactions.studioTitle)
+const NAME_TOP: f32 = 60.0;
+
 fn body() -> Style {
     Style { tracking_em: -0.0095, ..studio::text_style() }
 }
@@ -331,7 +334,7 @@ impl App {
         let yours = self.place == 0;
         let list: Vec<usize> = (0..MINE.len()).filter(|&i| yours || self.state.open(i)).collect();
         let mut parts = vec![
-            Part::Centred(if yours { "My Violet" } else { "Open source" }.into(), title(), studio::NAME_TOP, INK),
+            Part::Centred(if yours { "My Violet" } else { "Open source" }.into(), title(), NAME_TOP, INK),
             Part::Figure(list.len().to_string(), 126.0),
         ];
         let say = if yours { format!("apps you made with Violet, {} of them open source", self.state.open_count()) } else { "of your apps are public on GitHub".into() };
@@ -399,7 +402,7 @@ impl App {
 
     /// The name, what it says, and below it the parts of a sheet; its two keys at the foot.
     fn sheet(&self, f: &Typography, name: String, say: &str, first: (&str, Hit), second: (&str, Hit), typing: bool) -> (Vec<Part>, f32, Vec<Key_>) {
-        let mut parts = vec![Part::Centred(name, title(), studio::NAME_TOP, INK)];
+        let mut parts = vec![Part::Centred(name, title(), NAME_TOP, INK)];
         let mut y = 110.0;
         for line in wrap(f, body(), say, 280.0) {
             parts.push(Part::Centred(line, body(), y, SOFT_ON_WHITE));
