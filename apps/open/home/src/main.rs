@@ -1932,7 +1932,19 @@ fn main() {
                                 let _ = violet::sys("set ui.settings wifi");
                                 "/apps/settings"
                             }
-                            _ => "/apps/agent",
+                            _ => {
+                                // (9 Dec, os/pairsheet.js) in Studio the agent pairs in a card over
+                                // Home: Home leaves the picture it shows (its key at rest) for the
+                                // agent to draw the card over (violet::faceplate::under)
+                                if violet::faceplate::studio::on() {
+                                    s.pressed = None;
+                                    draw(&mut c, &mut s, &home, &glance, &mut screen);
+                                    if violet::faceplate::under::leave(&c) {
+                                        let _ = violet::sys(&format!("set {} {}", violet::faceplate::under::HINT, violet::faceplate::under::SHEET));
+                                    }
+                                }
+                                "/apps/agent"
+                            }
                         };
                         println!("home: setup {:?} -> {path}", s.setup);
                         let answer = violet::sys(&format!("open {path}"));
