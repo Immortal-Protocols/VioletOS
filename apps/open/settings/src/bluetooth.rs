@@ -343,7 +343,7 @@ impl App {
         y += parts::caption_style().line + label_gap;
         if m.bonds.is_empty() {
             out.push(Block::Empty("None yet", y));
-            y += fp::t().readout_sm.line;
+            y += if super::studio::on() { super::studio::LINE } else { fp::t().readout_sm.line };
         } else {
             let rows = m.bonds.iter().enumerate().map(|(i, b)| (Row::new(b.name.clone()).caption(if b.hid { "Keyboard or mouse" } else { "Paired" }).trail(Trail::Chevron), Some(Hit::Bond(i)), Lamp::None, false)).collect();
             list(&mut out, &mut y, rows);
@@ -358,7 +358,7 @@ impl App {
         let fits = ((room + super::studio::pitch(0.0)) / super::studio::pitch(fp::look().row)).floor().max(0.0) as usize;
         if m.nearby.is_empty() {
             out.push(Block::Empty(if scanning { "Looking for devices" } else { "No devices found" }, y));
-            y += fp::t().readout_sm.line;
+            y += if super::studio::on() { super::studio::LINE } else { fp::t().readout_sm.line };
         } else {
             let rows = m
                 .nearby
@@ -475,6 +475,10 @@ impl App {
         for block in self.plan() {
             match block {
                 Block::Label(text, y) => super::studio::label_any(c, f, text, x, y),
+                // (9 Dec) in Studio a group with nothing in it says so in one soft line, 28 in (as Wi-Fi's)
+                Block::Empty(text, y) if super::studio::on() => {
+                    super::studio::note(c, f, text, y);
+                }
                 Block::Empty(text, y) => f.label(c, fp::t().readout_sm, text, x + layout::PAD, y, fp::g().ink_1),
                 Block::List { y, rows, hits, lamps, spin } => {
                     let pressed = self.pressed.and_then(|p| hits.iter().position(|h| *h == Some(p)));

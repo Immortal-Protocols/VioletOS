@@ -378,7 +378,8 @@ impl App {
     }
 
     fn ask_password(&mut self, net: Network, text: String, error: Option<String>) {
-        self.keyboard = Keyboard::default();
+        // (Studio, faceplate owner-wifi-password: the keyboard's key at the foot says "done")
+        self.keyboard = if super::studio::on() { Keyboard::with_action("done") } else { Keyboard::default() };
         self.page = Page::Password { net, text, show: false, error };
     }
 
@@ -495,8 +496,22 @@ impl App {
             return Some(Hit::Home);
         }
         match &self.page {
+            Page::List if super::studio::on() => {
+                // (Studio) the whole page scrolls: nothing is touched outside its window
+                let (top, bottom) = ui::window();
+                if !(top..bottom).contains(&y) {
+                    return None;
+                }
+                if ui::scan_rect(self.nets.len(), self.scroll).contains(x, y) {
+                    return Some(Hit::Scan);
+                }
+                if ui::state_rect(self.scroll).contains(x, y) {
+                    return Some(Hit::Switch);
+                }
+                (0..self.nets.len()).find(|&i| ui::row_rect(i, self.scroll).contains(x, y)).map(Hit::Row)
+            }
             Page::List => {
-                if ui::scan_rect(self.nets.len()).contains(x, y) {
+                if ui::scan_rect(self.nets.len(), 0).contains(x, y) {
                     return Some(Hit::Scan);
                 }
                 if (ui::list_top()..ui::LIST_BOTTOM).contains(&y) {
@@ -510,6 +525,7 @@ impl App {
                 }
                 (0..ui::FIELDS.len()).find(|&i| ui::field_rect(i).contains(x, y)).map(Hit::Field)
             }
+            Page::Password { .. } if super::studio::on() => ui::pw_hit(x, y),
             Page::Password { .. } => {
                 if ui::SHOW.contains(x, y) {
                     Some(Hit::Show)
@@ -543,6 +559,9 @@ impl App {
                 self.message = None;
                 self.scan();
             }
+            // (Studio) the radio stays on: its switch says so
+            Hit::Switch => self.message = Some("Wi-Fi stays on on this phone".into()),
+            Hit::Cancel => self.page = Page::List,
             Hit::Row(i) => self.choose(i),
             Hit::Show => {
                 if let Page::Password { show, .. } = &mut self.page {

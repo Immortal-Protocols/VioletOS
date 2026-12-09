@@ -1252,6 +1252,11 @@ fn blink_due() -> std::time::Duration {
 
 /// A lamp at the right of a row `h` high whose top is `top`, in a list `x`..`x + w`.
 pub fn row_lamp(cv: &mut Canvas, x: f32, w: f32, top: f32, h: f32, lamp: Lamp) {
+    // (9 Dec, docs/studio.md: "no colour anywhere: no green lamp") in Studio a state is said in
+    // the row's words; only a real fault keeps its lamp (the one red), and work in progress blinks
+    if studio::on() && matches!(lamp, Lamp::On | Lamp::Link | Lamp::Off) {
+        return;
+    }
     if let Some(tone) = lamp_tone(lamp) {
         // (in Studio a row's words and what ends it stand 26 in)
         let right = if studio::on() { studio::X + studio::W - 26.0 } else { x + w - layout::PAD_LG };
@@ -1910,6 +1915,7 @@ impl Menu {
                 Part::Seg { caption, .. } => return studio::label_height() + studio::SEG_H + caption.map_or(0.0, |c| LABEL_GAP + studio::note_height(f, c)),
                 Part::Choice { caption, .. } => return studio::label_height() + studio::SEG_H + LABEL_GAP + studio::note_height(f, caption),
                 Part::Spacing { .. } => return studio::label_height() + studio::BAR_H,
+                Part::Code { .. } => return studio::label_height() + studio::ROW,
                 Part::Note(text) => return studio::note_height(f, text),
                 Part::Readout { .. } => return studio::FIGURE_H,
                 Part::Slider { .. } => return studio::BAR_H,
@@ -2064,6 +2070,19 @@ impl Menu {
                     for (i, lamp) in lamps.iter().enumerate() {
                         row_lamp(cv, x, FULL, row_tops[i], row_tops[i + 1] - row_tops[i], *lamp);
                         blinking |= *lamp == Lamp::Busy;
+                    }
+                }
+                // (9 Dec) in Studio the pairing code is a row (64, corner 23) under its name, 26 in
+                Part::Code { label, code } if studio => {
+                    let y = studio::part_name(cv, f, label, y);
+                    violet::faceplate::studio::tile(cv, studio::X, y, studio::W, studio::ROW, fp::b().key);
+                    let style = fp::t().title;
+                    let mut gx = studio::X + 26.0;
+                    let groups: Vec<String> = code.as_bytes().chunks(4).map(|g| String::from_utf8_lossy(g).into_owned()).collect();
+                    let groups = if groups.len() == 3 { groups } else { vec!["\u{2014}".to_string()] };
+                    for group in groups {
+                        f.label(cv, style, &group, gx, y + (studio::ROW - style.line) / 2.0, fp::b().ink_1);
+                        gx += f.width(style, &group) + space::S16;
                     }
                 }
                 Part::Code { label, code } => {

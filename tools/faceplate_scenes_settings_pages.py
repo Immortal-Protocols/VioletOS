@@ -43,3 +43,52 @@ SCENES.update({f"set-{n}": found(w) for n, w in {
 }.items()})
 SCENES["set-nettest"] = found("Connection test", env={"VIOLET_NETTEST": "21 48 180 304"})
 SCENES["set-updates"] = owner_app("settings", then=to_updates, answers=ANSWERS)
+
+# (9 Dec) Wi-Fi with the design's networks (handset.js NETS): Studio joined, the others as the radio reports them
+NETS = "\n".join(f"id={i} ssid={name.encode().hex()} rssi=-{50 + 4 * i} channel={ch} security={sec}" for i, (name, ch, sec) in enumerate(
+    [("Studio", 36, "wpa2"), ("Workshop 5G", 149, "wpa3"), ("Hochschule", 6, "enterprise"), ("Elfenbein guest", 11, "open"), ("Printer setup", 1, "wep")], 1))
+WIFI = {**ANSWERS, "wifi list": NETS, "wifi": "state=idle connected=1 ssid=53747564696f hosting=0 last=- keys=8 td=0"}
+
+
+def wifi_then(*more):
+    def then(session):
+        session.tap(180, ROOT["wifi"])
+        session.settle(quiet=.6)
+        for step in more:
+            step(session)
+    return owner_app("settings", then=then, answers=WIFI)
+
+
+def scrolled(by):
+    def step(session):
+        session.drag([(180, 640 - by * i / 30) for i in range(31)], step=.02, lift=False)
+        session.wait(.4)
+        session.up(180, 640 - by)
+        session.settle(quiet=.6)
+    return step
+
+
+def tapped(x, y):
+    def step(session):
+        session.tap(x, y)
+        session.settle(quiet=.8)
+    return step
+
+
+SCENES["set-wifi"] = wifi_then()
+# more networks than the window holds, scrolled: the page moves as one, cut round under the name
+MANY = NETS + "\n" + "\n".join(f"id={i} ssid={n.encode().hex()} rssi=-80 channel=11 security=wpa2" for i, n in enumerate(["Atelier", "Kiosk 2.4", "Nachbar", "FRITZ!Box 7590 KL", "Café Elfenbein Gäste-WLAN mit sehr langem Namen"], 6))
+
+
+def wifi_many(*more):
+    def then(session):
+        session.tap(180, ROOT["wifi"])
+        session.settle(quiet=.6)
+        for step in more:
+            step(session)
+    return owner_app("settings", then=then, answers={**WIFI, "wifi list": MANY})
+
+
+SCENES["set-wifi-scrolled"] = wifi_many(scrolled(150))
+SCENES["set-wifi-password"] = wifi_then(tapped(180, 397))
+REFERENCE = {"set-wifi-scrolled": "set-wifi", "set-wifi-password": "owner-wifi-password"}

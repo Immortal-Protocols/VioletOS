@@ -11,6 +11,8 @@ const PAGES = {
   hotspot: ['hotspot'], agent: ['agent'], apps: ['apps'], look: ['look'], colours: ['colours'], display: ['display'], home: ['home'], sound: ['sound'],
   battery: ['battery'], storage: ['storage'], privacy: ['privacy'], lock: ['lock'], time: ['time'], language: ['language'], developer: ['developer'],
   about: ['about'], updates: ['updates'], link: ['link'], power: ['power'],
+  // a step '!x' touches the element [data-hs="x"] (a key of handset.js): a dialog over its page
+  'apps-delete': ['apps', '!appdelall'], 'power-off': ['power', '!poweroff'], 'wifi-password': ['wifi', '!net:Workshop 5G'],
 };
 const st = { v: 19, look: 'Studio', form: 'studio', theme: 'studio', typeface: 'Inter', iconTheme: 'rough', icons: 'line', switchStyle: 'soft', missionsLook: 'studio', seam: 4, homeGap: 4, homePad: 12, agentForm: 'edge', motion: 'once',
   hidden: ['maps', 'chess', 'meld', 'pixels'], installed: ['browser', 'camera', 'messages'] };
@@ -40,7 +42,7 @@ for (const name of list) {
   const [page, scroll] = name.split('@');
   const taps = PAGES[page]; if (!taps) { console.log(name, 'unknown'); continue; }
   await send('Page.navigate', { url: 'http://localhost:4410/os/?frame=1&app=settings' }); await sleep(2600);
-  for (const t of taps) { await ev(settle(`[...document.querySelectorAll('.os-app fp-row[data-nav="${t}"]')].pop().click()`)); await sleep(1400); }
+  for (const t of taps) { await ev(settle(t.startsWith('!') ? `[...document.querySelectorAll('.os-app [data-hs="${t.slice(1)}"]')].pop().click()` : `[...document.querySelectorAll('.os-app fp-row[data-nav="${t}"]')].pop().click()`)); await sleep(1400); }
   if (scroll) { await ev(`(() => { const app = document.querySelector('.os-app[data-app="settings"]'); const panes = app.querySelectorAll(':scope > .app-pane'); const s = panes.length ? panes[panes.length - 1].querySelector('fp-screen') : app.querySelector(':scope > fp-screen'); const sc = s.shadowRoot.querySelector('.scroll, [part~="display"]') ; (sc || s).scrollTop = ${+scroll}; return !!sc; })()`); await sleep(900); }
   const parts = JSON.parse(await ev(M));
   await writeFile(`${dir}/${name}.json`, JSON.stringify({ scene: name, about: `the design's Settings in Studio: ${taps.join(' › ') || 'the first page'}${scroll ? ` scrolled ${scroll}` : ''}`, screen: { width: 360, height: 800, scale: 2 }, parts }, null, 1));
