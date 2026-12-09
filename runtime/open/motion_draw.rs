@@ -246,10 +246,15 @@ pub fn draw<A: Frame + ?Sized, B: Frame + ?Sized>(
     let tile = plan.tile;
     let start = r.x.clamp(0, wi);
     let end = (r.x + r.w).clamp(start, wi);
-    let cover = if app.is_none() { 256 } else { plan.cover.min(256) };
-    let plain = if app.is_none() { 0 } else { plan.plain.min(256 - cover) };
+    // (no app yet: its share is the face's, but the box keeps its own)
+    let plain = plan.plain.min(256);
+    let cover = if app.is_none() { 256 - plain } else { plan.cover.min(256 - plain) };
+    // The face of a tile on Home grown past it is its box with its name and picture on it: what
+    // the tile has no row for, and Home's ground round its corners, are the box's tone (while the
+    // window is away from the tile, `hole`; in it, the tile exactly as Home draws it).
+    let clean = if cover > 0 && !plan.in_place { plan.hole.map(|(_, g)| g) } else { None };
     // (the box's tone, its share of a pixel weighed once for the frame)
-    let tone = if plain > 0 { box_tone(home, tile) } else { 0 };
+    let tone = if plain > 0 || clean.is_some() { box_tone(home, tile) } else { 0 };
     let keep = plan.keep.min(32);
     let hole = plan.hole.map(|(h, g)| (h, dim(g, keep)));
     // What is under the window in place is its face: darkened as what is round it, or the window
@@ -385,9 +390,25 @@ pub fn draw<A: Frame + ?Sized, B: Frame + ?Sized>(
             if plan.in_place && plan.over {
                 // what is under it in place is what the closing below drew into this row
                 face_samples[c0..c1].copy_from_slice(&row[c0..c1]);
+            } else if plan.in_place {
+                home.read(y.clamp(0, hi - 1) as usize, c0, &mut face_samples[c0..c1]);
             } else {
-                let cy = if plan.in_place { y } else { face_row(y) }.clamp(0, hi - 1) as usize;
-                home.read(cy, c0, &mut face_samples[c0..c1]);
+                let fy = face_row(y);
+                let outside = fy < tile.y || fy >= tile.y + tile.h;
+                match clean {
+                    Some(_) if outside => face_samples[c0..c1].fill(tone),
+                    _ => {
+                        let cy = fy.clamp(tile.y, tile.y + tile.h - 1).clamp(0, hi - 1) as usize;
+                        home.read(cy, c0, &mut face_samples[c0..c1]);
+                        if let Some(g) = clean {
+                            for p in face_samples[c0..c1].iter_mut() {
+                                if *p | 0xff00_0000 == g | 0xff00_0000 {
+                                    *p = tone;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         let pixel = |x: usize| {
@@ -581,6 +602,48 @@ mod tests {
         // the face out of the box: what is not the name is the box's tone exactly
         draw(&mut dst, &Plan { cover: 128, plain: 128, ..plan(tile) }, Some(&app[..]), &home[..], None, |y| y);
         assert_eq!(dst[(tile.y + 200) as usize * W + (tile.x + 200) as usize], tone, "no app under the face");
+    }
+
+    /// A tile's face grown past the tile is its box with its name on it: no row of the tile's
+    /// edge repeated down the window, no ground of its round corners inside the window; at the
+    /// tile itself it is the tile exactly (9 December: notches of the ground down the window's
+    /// sides as an app opened out of a short tile).
+    #[test]
+    fn a_grown_face_is_the_tiles_box_with_its_name_and_nothing_of_the_ground() {
+        let (tile, ground, tone, name) = (Rect { x: 24, y: 1270, w: 332, h: 162 }, 0xffff_ffffu32, 0xffef_efef, 0xff30_3030);
+        let mut home = vec![ground; W * H];
+        for y in tile.y..tile.y + tile.h {
+            for x in tile.x..tile.x + tile.w {
+                let (dx, dy) = ((x - tile.x).min(tile.x + tile.w - 1 - x), (y - tile.y).min(tile.y + tile.h - 1 - y));
+                // round corners of 40: the ground outside them
+                let off = dx < 40 && dy < 40 && (40 - dx) * (40 - dx) + (40 - dy) * (40 - dy) > 1600;
+                let label = (60..70).contains(&(y - tile.y)) && (48..140).contains(&(x - tile.x));
+                home[y as usize * W + x as usize] = if off { ground } else if label { name } else { tone };
+            }
+        }
+        let rect = Rect { x: 20, y: 1200, w: 380, h: 250 };
+        let k = tile.w as f32 / rect.w as f32;
+        let face = |y: i32| {
+            let fy = ((y - rect.y) as f32 * k) as i32;
+            let height = (rect.h as f32 * k) as i32;
+            tile.y + fy - (height - tile.h) / 2
+        };
+        let mut dst = vec![0u32; W * H];
+        let p = Plan { cover: 256, tile, hole: Some((tile, ground)), ..plan(rect) };
+        draw(&mut dst, &p, None::<&[u32]>, &home[..], None, face);
+        let mut named = 0;
+        for y in rect.y..rect.y + rect.h {
+            for x in rect.x..rect.x + rect.w {
+                let px = dst[y as usize * W + x as usize];
+                assert!(px == tone || px == name || (px & 0xff) < 0xff, "ground inside the grown face at {x},{y}: {px:08x}");
+                assert_ne!(px, ground, "at {x},{y}");
+                named += (px == name) as u32;
+            }
+        }
+        assert!(named > 0, "its name is on it");
+        // in its tile, the tile exactly as Home draws it, its corners' ground and all
+        draw(&mut dst, &Plan { cover: 256, tile, ..plan(tile) }, None::<&[u32]>, &home[..], None, |y| y);
+        assert!(dst == home);
     }
 
     #[test]
