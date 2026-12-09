@@ -79,13 +79,28 @@ pub struct Keyboard {
 // gap before), a letter key 29 wide.
 // (8 Dec) Studio's keyboard (faceplate owner-agent-typing, os/looks.css `[data-form="studio"] fp-keyboard`):
 // keys 40 high, 8 apart and 8 from the sides, rows 12 apart, corners 12; the tray 224 high
-const GAP: f32 = 8.0;
-const SIDE: f32 = space::S8;
+// (9 Dec, the owner: "a 1:1 clone of the iPhone keyboard, only the colours ours; keys connected when
+// tapping; more top padding") the iPhone 17's keyboard measured in the iOS 27 simulator and scaled to
+// 360 (faceplate os/interactions.js › keyboard): keys 30 x 38.5, 5.4 apart, rows 9.85 apart, 6 at the
+// sides, 20 above the keys and 14 under them; shift and delete 41 wide, 12.2 from the letters
+const GAP: f32 = 5.4;
+const SIDE: f32 = 6.0;
 const KEY_W: f32 = (device::HANDSET.width - 2.0 * SIDE - 9.0 * GAP) / 10.0;
-const KEY_H: f32 = 40.0;
-const ROW_GAP: f32 = space::S12;
-const PAD_TOP: f32 = space::S8;
-pub const HEIGHT: f32 = PAD_TOP + 4.0 * KEY_H + 3.0 * ROW_GAP + space::S8 + device::HANDSET.safe_bottom;
+const KEY_H: f32 = 38.5;
+const ROW_GAP: f32 = 9.85;
+const PAD_TOP: f32 = 20.0;
+const PAD_BOTTOM: f32 = 14.0;
+const SIDE_KEY: f32 = 41.0;
+const SIDE_GAP: f32 = 12.2;
+/// The callout joined to its key (the iPhone's balloon): its head `BALLOON` wide and high, flaring out
+/// of the key over `NECK`, its corner `BALLOON_R`, the letter `BALLOON_LETTER` px; it keeps `EDGE` from
+/// the screen's sides
+const BALLOON: (f32, f32) = (51.0, 50.0);
+const NECK: f32 = 10.0;
+const BALLOON_R: f32 = 10.0;
+const BALLOON_LETTER: f32 = 34.0;
+const EDGE: f32 = 2.0;
+pub const HEIGHT: f32 = PAD_TOP + 4.0 * KEY_H + 3.0 * ROW_GAP + PAD_BOTTOM + device::HANDSET.safe_bottom;
 pub const TOP: i32 = ((device::HANDSET.height - HEIGHT) * fp::SCALE) as i32;
 /// The tray's two top corners (device px): a key's corner plus the room between the keys and
 /// the tray's edge (Faceplate c4a31a6). What is under them is whatever the keyboard is drawn
@@ -96,7 +111,7 @@ const LIFT: f32 = 2.0;
 /// A finger that has travelled this far since it came down is aiming again.
 const AIM: f32 = 6.0;
 /// The letter above the finger stays this long after the finger has lifted.
-const LINGER: Duration = Duration::from_millis(70);
+const LINGER: Duration = Duration::from_millis(40); // (9 Dec: the iPhone's callout is gone ~40 ms after the finger)
 const REPEAT_AFTER: Duration = Duration::from_millis(400);
 const REPEAT_EVERY: Duration = Duration::from_millis(60);
 /// The handset's touch reports one finger. A second thumb that comes down while the first
@@ -128,14 +143,14 @@ fn keys(page: Page, address: bool) -> Vec<(Key, f32, f32, f32, f32)> {
         }
     }
     // shift and delete: what the third row leaves, less twice the gap towards the letters
-    let side = 1.5 * KEY_W - 0.5 * GAP;
+    let side = SIDE_KEY;
     let left = match page {
         Page::Letters => Key::Shift,
         Page::Numbers => Key::Page(Page::Symbols),
         Page::Symbols => Key::Page(Page::Numbers),
     };
     out.push((left, SIDE, row_y(2), side, KEY_H));
-    let mut x = SIDE + side + 2.0 * GAP;
+    let mut x = SIDE + side + SIDE_GAP;
     for c in letters[2].chars() {
         out.push((Key::Char(c), x, row_y(2), KEY_W, KEY_H));
         x += KEY_W + GAP;
@@ -226,7 +241,7 @@ fn meant(keys: &[(Key, f32, f32, f32, f32)], x: f32, y: f32, prior: Option<&[f32
 // tau 0.085 s up and 0.07 s down; full speed at once, a long soft end, never past its place.
 // (Round 18's springs, 0.4 up and 0.32 down from standstill, are gone.)
 /// The keys keep their own corner whatever the look says: "round" does not reach the keyboard.
-const CORNER: f32 = 12.0;
+const CORNER: f32 = 8.0; // (9 Dec: the iPhone's, ~9 pt at 402)
 
 /// The room under a screen's deck while the keyboard is `up` (0 to 1): the bottom safe area
 /// closes to one small step, so the large key rides on the keyboard's top edge.
@@ -506,7 +521,8 @@ impl Keyboard {
         // are concentric
         let top = TOP + (drop * fp::SCALE) as i32;
         let r = TRAY_CORNER;
-        let tray = if studio { if under_agent { 0xFFE8E8E8 } else { 0xFFC8C8C8 } } else { ground.recess };
+        let _ = under_agent;
+        let tray = if studio { 0xFFE6E6E6 } else { ground.recess };
         c.round_rect(Rect::new(0, top, W as i32, top + 2 * r), r as f32, tray);
         c.fill(Rect::new(0, top + r, W as i32, c.bounds().y1), tray);
         let upper = self.page == Page::Letters && self.shift != Shift::Off;
@@ -514,16 +530,16 @@ impl Keyboard {
         for &(key, x, y, w, h) in &all {
             let y = y + drop;
             let down = self.pressed == Some(key);
-            let strong = key == Key::Go || (key == Key::Shift && self.shift != Shift::Off);
+            // (9 Dec) in Studio shift stays a white key when on, its arrow filled (the iPhone's)
+            let strong = key == Key::Go || (key == Key::Shift && self.shift != Shift::Off && !studio);
             let function = !matches!(key, Key::Char(_) | Key::Space);
             let bg = if studio {
-                match (strong, function, down) {
-                    (true, _, true) => 0xFF424242,
-                    (true, _, _) => 0xFF1C1C1C,
-                    (_, true, true) => if under_agent { 0xFFD4D4D4 } else { 0xFFB4B4B4 },
-                    (_, _, true) => if under_agent { 0xFFE0E0E0 } else { 0xFFDCDCDC },
-                    (_, true, _) => if under_agent { 0xFFE8E8E8 } else { 0xFFD4D4D4 },
-                    _ => if under_agent { 0xFFFFFFFF } else { 0xFFF0F0F0 },
+                // (9 Dec) the iPhone's: every key white on the grey tray, pressed #D4D4D4, the one black key
+                match (strong, down) {
+                    (true, true) => 0xFF262626,
+                    (true, false) => 0xFF000000,
+                    (false, true) => 0xFFD4D4D4,
+                    (false, false) => 0xFFFFFFFF,
                 }
             } else {
                 match (strong, function, down) {
@@ -539,9 +555,13 @@ impl Keyboard {
             };
             let ink = if studio { if strong { 0xFFFFFFFF } else { 0xFF0F0F0F } } else if strong { ground.on_strong } else if function && down { boxes.on_level } else { boxes.ink_1 };
             // a pressed key is drawn a little smaller and is still the same target
-            let k = if down { 0.94 } else { 1.0 };
+            let k = if down && !studio { 0.94 } else { 1.0 }; // (Studio: no shrink, the callout says it)
             c.round_rect(fp::bounds(x + w * (1.0 - k) / 2.0, y + h * (1.0 - k) / 2.0, w * k, h * k), CORNER * fp::SCALE, bg);
             let (mx, my) = (x + w / 2.0, y + h / 2.0);
+            if studio && matches!(key, Key::Shift | Key::Back) {
+                if key == Key::Shift { shift_glyph(c, mx, my, self.shift != Shift::Off, ink); } else { delete_glyph(c, mx, my, ink); }
+                continue;
+            }
             let symbol = match key { Key::Shift => Some("arrow-up"), Key::Back => Some("arrow-left"), _ => None };
             if let Some(name) = symbol {
                 fp::icon(c, name, mx - size::ICON_SM / 2.0, my - size::ICON_SM / 2.0, size::ICON_SM, ink);
@@ -564,11 +584,20 @@ impl Keyboard {
                 _ => continue,
             };
             // a letter stands in the middle of its key by its body, not by its line: 1 px up
-            let (style, lift) = if function { (fp::t().caption, 0.0) } else { (fp::t().heading, grid::SEAM_TIGHT / 2.0) };
+            let (style, lift) = if studio { (fp::Style { mono: false, size: if function { 16.0 } else { 20.0 }, line: 24.0, weight: 400, tracking_em: 0.0, uppercase: false }, if function { 0.0 } else { 1.0 }) }
+                else if function { (fp::t().caption.into(), 0.0) } else { (fp::t().heading.into(), grid::SEAM_TIGHT / 2.0) };
             fonts.label_mid(c, style, label, x, x + w, my - style.line / 2.0 - lift, ink);
         }
         // the letter under the finger, shown above it: the finger hides the key it is on
         if let Some((key, _)) = self.shown {
+            if studio {
+                if let (Some(&(_, x, y, w, h)), Key::Char(ch)) = (all.iter().find(|k| k.0 == key), key) {
+                    let text = if upper { ch.to_ascii_uppercase().to_string() } else { ch.to_string() };
+                    balloon(c, fonts, x, y + drop, w, h, &text);
+                }
+                c.set_shift_y(shift);
+                return;
+            }
             if let Some(&(_, x, y, w, _)) = all.iter().find(|k| k.0 == key) {
                 let (pw, ph) = (KEY_H, size::TARGET + grid::SEAM);
                 let px = (x + w / 2.0 - pw / 2.0).clamp(SIDE, device::HANDSET.width - pw - SIDE);
@@ -584,6 +613,72 @@ impl Keyboard {
     }
 }
 
+/// The iPhone's shift: an outlined arrow, filled while shift is on (faceplate keyboard.js `.ig`, 24 px
+/// box, stroke 1.5).
+fn shift_glyph(c: &mut Canvas, mx: f32, my: f32, on: bool, ink: crate::canvas::Color) {
+    let s = fp::SCALE;
+    let p = |x: f32, y: f32| ((mx + (x - 12.0)) * s, (my + (y - 12.0)) * s);
+    let pts = [p(12.0, 3.5), p(20.5, 12.0), p(16.0, 12.0), p(16.0, 20.0), p(8.0, 20.0), p(8.0, 12.0), p(3.5, 12.0)];
+    if on {
+        let (a, b, c0, d, e, f, g) = (pts[0], pts[1], pts[2], pts[3], pts[4], pts[5], pts[6]);
+        c.triangle([[a.0, a.1], [b.0, b.1], [g.0, g.1]], ink);
+        c.triangle([[f.0, f.1], [c0.0, c0.1], [d.0, d.1]], ink);
+        c.triangle([[f.0, f.1], [d.0, d.1], [e.0, e.1]], ink);
+    }
+    for i in 0..pts.len() {
+        let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+        c.line(a.0, a.1, b.0, b.1, 1.5 * s, ink);
+    }
+}
+
+/// The iPhone's delete: the tag pointing left with its cross.
+fn delete_glyph(c: &mut Canvas, mx: f32, my: f32, ink: crate::canvas::Color) {
+    let s = fp::SCALE;
+    let p = |x: f32, y: f32| ((mx + (x - 12.0)) * s, (my + (y - 12.0)) * s);
+    let tag = [p(8.5, 5.0), p(19.5, 5.0), p(21.0, 6.5), p(21.0, 17.5), p(19.5, 19.0), p(8.5, 19.0), p(2.5, 12.0)];
+    for i in 0..tag.len() {
+        let (a, b) = (tag[i], tag[(i + 1) % tag.len()]);
+        c.line(a.0, a.1, b.0, b.1, 1.5 * s, ink);
+    }
+    for (a, b) in [(p(11.0, 9.2), p(16.6, 14.8)), (p(16.6, 9.2), p(11.0, 14.8))] {
+        c.line(a.0, a.1, b.0, b.1, 1.5 * s, ink);
+    }
+}
+
+/// The callout joined to its key (faceplate keyboard.js `.balloon`): one white shape, the key, a neck
+/// that flares out of its top over `NECK`, and the head above it with the letter large; a soft shadow
+/// round it. Keys at the edges lean their head inward.
+fn balloon(c: &mut Canvas, fonts: &Typography, kx: f32, ky: f32, kw: f32, kh: f32, text: &str) {
+    let s = fp::SCALE;
+    let (bw, bh) = BALLOON;
+    let hx = (kx + kw / 2.0 - bw / 2.0).clamp(EDGE, device::HANDSET.width - EDGE - bw);
+    let hb = ky - NECK;
+    let ht = hb - bh;
+    let white = 0xFFFFFFFFu32;
+    // the shadow: three soft rounds of ink at low alpha, under the head and the key
+    for (grow, a) in [(3.0, 0.03), (1.5, 0.05), (0.5, 0.10)] {
+        c.round_rect_alpha(fp::bounds(hx - grow, ht - grow + 1.0, bw + 2.0 * grow, bh + NECK + kh + 2.0 * grow), (BALLOON_R + grow) * s, 0xFF000000, a);
+    }
+    // the head (its bottom corners square: the neck runs on from them) and the key (its top corners square)
+    c.round_rect(fp::bounds(hx, ht, bw, bh), BALLOON_R * s, white);
+    c.fill(fp::bounds(hx, hb - BALLOON_R, bw, BALLOON_R), white);
+    c.round_rect(fp::bounds(kx, ky, kw, kh), CORNER * s, white);
+    c.fill(fp::bounds(kx, ky, kw, CORNER), white);
+    // the neck, row by device row: from the key's width at its top to the head's at its bottom, eased
+    let (y0, y1) = ((hb * s).floor() as i32, (ky * s).ceil() as i32);
+    for y in y0..y1 {
+        let t = 1.0 - ((y as f32 + 0.5) / s - hb) / NECK; // 0 at the key, 1 at the head
+        let e = t * t * (3.0 - 2.0 * t);
+        let (l, r) = ((kx + (hx - kx) * e) * s, ((kx + kw) + (hx + bw - kx - kw) * e) * s);
+        let (li, ri) = (l.ceil() as i32, r.floor() as i32);
+        c.fill(Rect::new(li, y, ri, y + 1), white);
+        c.blend(li - 1, y, white, li as f32 - l);
+        c.blend(ri, y, white, r - ri as f32);
+    }
+    let style = fp::Style { mono: false, size: BALLOON_LETTER, line: 40.0, weight: 400, tracking_em: 0.0, uppercase: false };
+    fonts.label_mid(c, style, text, hx, hx + bw, ht + (bh - style.line) / 2.0 - 1.0, 0xFF000000);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -595,17 +690,19 @@ mod tests {
 
     #[test]
     fn the_keys_measure_as_the_handoff_says() {
-        // (8 Dec, Studio's keyboard everywhere, faceplate studio-os: keys 40 high, 8 apart, corners 12)
-        // a letter 27.2 × 40, 8 apart, 8 at the sides, the tray 224 high
-        let near = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01;
-        assert_eq!((KEY_W, KEY_H, GAP, SIDE, HEIGHT), (27.2, 40.0, 8.0, 8.0, 224.0));
+        // (9 Dec, the iPhone 17's keyboard at 360: faceplate os/interactions.js › keyboard) keys 29.94 x 38.5,
+        // 5.4 apart, 6 at the sides, rows 9.85 apart, 20 above the keys and 14 under them
+        let near = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).abs() < 0.02 && (a.1 - b.1).abs() < 0.02;
+        assert!((KEY_W - 29.94).abs() < 0.01 && KEY_H == 38.5 && GAP == 5.4 && SIDE == 6.0);
+        assert!((HEIGHT - (20.0 + 4.0 * 38.5 + 3.0 * 9.85 + 14.0 + device::HANDSET.safe_bottom)).abs() < 0.01);
         let all = keys(Page::Letters, false);
         let x_of = |key| all.iter().find(|k| k.0 == key).map(|k| (k.1, k.3)).unwrap();
-        for (key, want) in [(Key::Char('q'), (8.0, 27.2)), (Key::Char('a'), (25.6, 27.2)), (Key::Shift, (8.0, 36.8)), (Key::Char('z'), (60.8, 27.2)),
-            (Key::Back, (315.2, 36.8)), (Key::Page(Page::Numbers), (8.0, 80.0)), (Key::Space, (96.0, 168.0)), (Key::Go, (272.0, 80.0))] {
+        for (key, want) in [(Key::Char('q'), (6.0, 29.94)), (Key::Char('a'), (23.67, 29.94)), (Key::Shift, (6.0, 41.0)), (Key::Char('z'), (59.2, 29.94)),
+            (Key::Back, (313.0, 41.0)), (Key::Page(Page::Numbers), (6.0, 82.95)), (Key::Space, (94.35, 171.3)), (Key::Go, (271.05, 82.95))] {
             assert!(near(x_of(key), want), "{key:?}: {:?} {want:?}", x_of(key));
         }
     }
+
 
 
     #[test]
