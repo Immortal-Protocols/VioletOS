@@ -16,6 +16,12 @@ pub mod push {
     pub const UNDER: f32 = 0.3;
     pub const DISMISS: f32 = 0.5;
 }
+pub mod power_key {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const HOLD: f32 = 0.42;
+    pub const DOUBLE: f32 = 0.32;
+}
 pub mod power {
     #[allow(unused_imports)]
     use super::*;
@@ -289,6 +295,51 @@ pub mod resize {
     pub const DURATION: f32 = 0.6;
     pub const KEY: &str = "press";
     pub const PULSE: f32 = 1.3;
+}
+pub mod calculator {
+    #[allow(unused_imports)]
+    use super::*;
+    pub mod signs {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const OPERATORS: f32 = 24.0;
+        pub const MODIFIERS: f32 = 20.0;
+    }
+}
+pub mod first_run {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const ROOM: f32 = 104.0;
+    pub mod lines {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const WIFI: &str = "1 of 2 · Join a network to get online";
+        pub const JOINING: &str = "1 of 2 · Joining the network";
+        pub const PAIR: &str = "2 of 2 · Pair with your Mac to build with Violet";
+    }
+    pub mod keys {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const WIFI: &str = "Connect to Wi-Fi";
+        pub const JOINING: &str = "Studio";
+        pub const PAIR: &str = "Pair with your Mac";
+    }
+    pub const WIFI_PATH: &str = "M3 9a13 13 0 0 1 18 0M6 12.5a8.5 8.5 0 0 1 12 0M9 16a4 4 0 0 1 6 0M12 19.5h.01";
+    pub const PAIR_PATH: &str = "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h2v2h-2zM18 18h2v2h-2zM14 18h2";
+}
+pub mod foot_edge {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const GAP: f32 = 12.0;
+    pub const FADE: f32 = 16.0;
+}
+pub mod edit_remove {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const TO: f32 = 0.86;
+    pub const SECONDS: f32 = 0.2;
+    pub const SIZE: f32 = 26.0;
+    pub const OUT: f32 = 7.0;
 }
 pub mod edit_foot {
     #[allow(unused_imports)]
@@ -1935,7 +1986,7 @@ pub mod menu {
     pub const AGENT_NOTE: &str = "say what you need";
     pub const RUNNING: &str = "on";
     pub const OPEN_AFTER: f32 = 0.16;
-    pub const HINTS: [[&str; 2]; 3] = [["tap", "open"], ["power twice", "talk"], ["pull down", "search"]];
+    pub const HINTS: [[&str; 2]; 3] = [["tap", "open"], ["hold power", "talk"], ["pull down", "search"]];
 }
 pub mod genre_sketch {
     #[allow(unused_imports)]

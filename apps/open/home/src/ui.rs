@@ -145,6 +145,10 @@ pub struct State {
     pub can_lock: bool,
     pub shield: Shield,
     pub wifi: WifiStatus,
+    /// (9 Dec) The network being joined or joined (its name, as the radio has it), and whether
+    /// the radio is joining one now (the first run's key turns its ring).
+    pub wifi_name: String,
+    pub wifi_joining: bool,
     pub battery: i32,
     pub charging: bool,
     pub listening: bool,

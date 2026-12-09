@@ -26,7 +26,7 @@ pub use status_band::paint_droplet;
 pub use status_band::{band_ink, dots_box, droplet_row, paint_edge, paint_over, reach_columns, regrow, screen_share_lamp, LIGHT_INK, SCREEN_SHARE_PILL, SCREEN_SHARE_X0, SCREEN_SHARE_X1};
 pub use status_band::{IslandView, PHASE_SPEAKING, PHASE_THINKING};
 #[allow(unused_imports)]
-pub use status_band::{BATTERY, LOW, ST_CHARGING, ST_LTE, ST_NO_SIM, STUDIO_INK};
+pub use status_band::{battery_box, BATTERY, LOW, ST_CHARGING, ST_LTE, ST_NO_SIM, STUDIO_INK};
 pub const BAND_BG: u32 = status_band::colors::CHASSIS;
 pub const HOME_BAND_BG: u32 = BAND_BG;
 pub const HOME_MIC_GREEN: u32 = 0xff1f7a4c;

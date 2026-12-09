@@ -4,18 +4,18 @@
 //! (response 0.32, damping 0.78) about the middle of the tile's side it stands on, fading in over
 //! 0.14 s, while the page dims (black 14 %, over 0.2 s); 8 from the tile, below it when it fits,
 //! else above. The held tile grows to 1.03 of its size (with the press it still has while the
-//! finger is down). First the sizes, as pictures of Home's four by two grid (Small 2 × 1, Square
-//! 2 × 2, Wide 4 × 2; the part the tile would take lit, the rest at 25 %), the tile's own white
-//! with black ink, the others #1C1C1C with white at 62 %; then rows 52 high: Rename, Edit Home,
-//! Take it off Home, each with its small line picture at the right. (Open source is for the
-//! owner's own applications: the phone has none yet.) Choosing, or touching beside it, closes it.
+//! finger is down). Rows 52 high: Rename, Edit Home, each with its small line picture at the
+//! right. (9 Dec, faceplate e5e53c9, the owner: "we don't need the wide, small, square things up
+//! top; we just need rename, edit home and open source; take it off Home we don't need here: that
+//! is in Edit Home": no sizes, no Take it off Home. Open source is for the owner's own
+//! applications, which Home does not carry yet.) Choosing, or touching beside it, closes it.
 //!
 //! What it costs: Home as it stood is kept (`base`) and the menu drawn once into a picture of its
 //! own; a frame sets the base, the tile at its size, the dim and the menu at its size and
 //! opacity, over the whole glass only while the dim changes, else over the menu and the tile.
 use std::time::Instant;
 
-use crate::bento::{Home, TileSize};
+use crate::bento::Home;
 use crate::ui::State;
 use violet::canvas::mix_w;
 use violet::faceplate::{self as fp, spring::{self, Motion}, tokens, Typography};
@@ -37,31 +37,19 @@ const GROW: f32 = 1.03;
 const GROW_SPRING: tokens::Spring = spring::spring(0.26, 0.78);
 const PAD: f32 = 6.0;
 const RADIUS: f32 = 27.0;
-const SIZES_H: f32 = 67.0;
-const SIZE_GAP: f32 = 4.0;
 const ROW_H: f32 = 52.0;
 const INNER_RADIUS: f32 = 21.0;
-const CHOSEN: Color = 0xFFFFFFFF;
-const OTHER: Color = 0xFF1C1C1C;
 const PRESSED: Color = 0xFF262626;
-/// white at 62 % on #1C1C1C, and its squares at a quarter of that
-const OTHER_INK: Color = 0xFFA9A9A9;
-const OTHER_DIM: Color = 0xFF3F3F3F;
-/// black at 25 % on white
-const CHOSEN_DIM: Color = 0xFFBFBFBF;
 /// the rows' pictures: white at 80 % on black
 const ROW_ICON: Color = 0xFFCCCCCC;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Hit {
-    Size(TileSize),
     Rename,
     Edit,
-    Remove,
 }
 
-const ROWS: [(Hit, &str); 3] = [(Hit::Rename, "Rename"), (Hit::Edit, "Edit Home"), (Hit::Remove, "Take it off Home")];
-const SIZES: [(TileSize, &str); 3] = [(TileSize::Quarter, "Small"), (TileSize::Half, "Square"), (TileSize::Full, "Wide")];
+const ROWS: [(Hit, &str); 2] = [(Hit::Rename, "Rename"), (Hit::Edit, "Edit Home")];
 
 pub struct Menu {
     /// the application held, and the tile's index in Home's list when it was held
@@ -73,8 +61,6 @@ pub struct Menu {
     pub at: Rect,
     /// the point it grows from (device px)
     origin: (f32, f32),
-    /// the tile's size now (the chosen picture)
-    pub size: TileSize,
     pub pressed: Option<Hit>,
     scale: Motion,
     press: Motion,
@@ -115,7 +101,7 @@ pub fn place(tile: Rect, rows: usize) -> (Rect, bool) {
 }
 
 fn height(rows: usize) -> f32 {
-    PAD + SIZES_H + PAD + rows as f32 * ROW_H + PAD
+    PAD + rows as f32 * ROW_H + PAD
 }
 
 impl Menu {
@@ -123,12 +109,6 @@ impl Menu {
     /// its press as it is now (size and speed).
     pub fn open(home: &Home, s: &State, c: &Canvas, i: usize, press: (f32, f32), now: Instant) -> Option<Menu> {
         let tile = home.tile_rect(i)?;
-        let cell = home.cell(i)?;
-        let size = match (cell.width, cell.height) {
-            (4, _) => TileSize::Full,
-            (_, 1) => TileSize::Quarter,
-            _ => TileSize::Half,
-        };
         let (at, below) = place(tile, ROWS.len());
         let origin = ((tile.x0 + tile.x1) as f32 / 2.0, if below { at.y0 as f32 } else { at.y1 as f32 });
         let mut base = Canvas::new(c.w, c.h);
@@ -146,7 +126,6 @@ impl Menu {
             tile,
             at,
             origin,
-            size,
             pressed: None,
             scale,
             press: pm,
@@ -171,7 +150,7 @@ impl Menu {
 
     /// The menu drawn anew into its picture (a size chosen, a row pressed).
     pub fn paint(&mut self, f: &Typography) {
-        draw_menu(&mut self.sprite, f, self.size, self.pressed);
+        draw_menu(&mut self.sprite, f, self.pressed);
     }
 
     /// What a touch at (x, y) is on: a size, a row, or nothing of the menu (None).
@@ -180,13 +159,8 @@ impl Menu {
             return None;
         }
         let (lx, ly) = ((x - self.at.x0) as f32 / fp::SCALE, (y - self.at.y0) as f32 / fp::SCALE);
-        let inner = WIDTH - 2.0 * PAD;
-        if (PAD..PAD + SIZES_H).contains(&ly) {
-            let w = (inner - 2.0 * SIZE_GAP) / 3.0;
-            let k = (((lx - PAD) / (w + SIZE_GAP)).floor().max(0.0) as usize).min(2);
-            return Some(Hit::Size(SIZES[k].0));
-        }
-        let top = PAD + SIZES_H + PAD;
+        let _ = lx;
+        let top = PAD;
         if ly >= top {
             let k = ((ly - top) / ROW_H).floor() as usize;
             return ROWS.get(k).map(|r| r.0);
@@ -429,20 +403,8 @@ pub fn grown(out: &mut Canvas, sprite: &Canvas, rect: Rect, k: f32, ground: u32,
     }
 }
 
-/// Home's grid as a picture (os/shell.js `gridPic`): four by two squares of 8, 11 apart, the part
-/// a tile of `size` takes in `lit`, the rest in `dim`, its top left at (x, y) (points).
-fn grid_pic(c: &mut Canvas, x: f32, y: f32, size: TileSize, lit: Color, dim: Color) {
-    let (w, h) = size.modules();
-    for r in 0..2 {
-        for col in 0..4 {
-            let on = col < w && r < h;
-            c.round_rect(fp::bounds(x + col as f32 * 11.0, y + r as f32 * 11.0, 8.0, 8.0), 2.0 * fp::SCALE, if on { lit } else { dim });
-        }
-    }
-}
-
 /// The rows' pictures (os/shell.js: 24 × 24, a line 1.6 with round ends, drawn 18 across): a pen,
-/// two lines, a cross.
+/// two lines.
 fn row_icon(c: &mut Canvas, hit: Hit, x: f32, y: f32) {
     let s = 18.0 / 24.0;
     let p = |px: f32, py: f32| ((x + px * s) * fp::SCALE, (y + py * s) * fp::SCALE);
@@ -462,35 +424,18 @@ fn row_icon(c: &mut Canvas, hit: Hit, x: f32, y: f32) {
             seg((4.0, 8.0), (20.0, 8.0));
             seg((4.0, 16.0), (20.0, 16.0));
         }
-        Hit::Remove => {
-            seg((6.0, 6.0), (18.0, 18.0));
-            seg((18.0, 6.0), (6.0, 18.0));
-        }
-        Hit::Size(_) => {}
     }
 }
 
 /// The menu at rest into `c` (its own picture, the menu's size, black where the menu is):
-/// `size` the tile's size now, `pressed` what a finger is on.
-pub fn draw_menu(c: &mut Canvas, f: &Typography, size: TileSize, pressed: Option<Hit>) {
+/// `pressed` what a finger is on.
+pub fn draw_menu(c: &mut Canvas, f: &Typography, pressed: Option<Hit>) {
     let all = c.bounds();
     c.reset_clip();
     c.fill(all, 0xFF00_0000);
     let inner = WIDTH - 2.0 * PAD;
-    let bw = (inner - 2.0 * SIZE_GAP) / 3.0;
-    let label = fp::Style { size: 13.0, line: 16.0, tracking_em: -0.112 / 13.0, ..fp::t().body };
-    for (k, (sz, word)) in SIZES.iter().enumerate() {
-        let x = PAD + k as f32 * (bw + SIZE_GAP);
-        let chosen = *sz == size;
-        let fill = if pressed == Some(Hit::Size(*sz)) { PRESSED } else if chosen { CHOSEN } else { OTHER };
-        c.round_rect(fp::bounds(x, PAD, bw, SIZES_H), INNER_RADIUS * fp::SCALE, fill);
-        let (lit, dim, ink) = if chosen && fill == CHOSEN { (0xFF00_0000, CHOSEN_DIM, 0xFF00_0000) } else { (OTHER_INK, OTHER_DIM, OTHER_INK) };
-        // (on a whole point, as the reference's browser sets the middle one: half a point down)
-        grid_pic(c, (x + (bw - 41.0) / 2.0 - 0.1).round(), PAD + 14.0, *sz, lit, dim);
-        f.label_mid(c, label, word, x, x + bw, PAD + 14.0 + 19.0 + 8.0, ink);
-    }
     let words = fp::Style { size: 15.0, line: 20.0, tracking_em: -0.112 / 15.0, ..fp::t().body };
-    let mut y = PAD + SIZES_H + PAD;
+    let mut y = PAD;
     for (hit, word) in ROWS {
         if pressed == Some(hit) {
             c.round_rect(fp::bounds(PAD, y, inner, ROW_H), INNER_RADIUS * fp::SCALE, PRESSED);
@@ -506,13 +451,14 @@ mod tests {
     use super::*;
 
     /// Under Recorder (182, 210, 166 × 166), the menu stands 8 below it at its right edge, 268
-    /// wide and 241 high (owner-hold-menu.json: 80, 384, 268 × 241); near the foot it goes above.
+    /// wide and 116 high (owner-hold-menu.json, e5e53c9: 80, 384, 268 × 116); near the foot it
+    /// goes above.
     #[test]
     fn the_menu_stands_by_the_tile() {
-        let (r, below) = place(fp::bounds(182.0, 210.0, 166.0, 166.0), 3);
+        let (r, below) = place(fp::bounds(182.0, 210.0, 166.0, 166.0), ROWS.len());
         assert!(below);
-        assert_eq!(r, fp::bounds(80.0, 384.0, 268.0, 241.0));
-        let (r, below) = place(fp::bounds(12.0, 635.0, 166.0, 81.0), 3);
+        assert_eq!(r, fp::bounds(80.0, 384.0, 268.0, 116.0));
+        let (r, below) = place(fp::bounds(12.0, 635.0, 166.0, 81.0), ROWS.len());
         assert!(!below);
         assert_eq!((r.x0, r.y1), (fp::px(12.0), fp::px(635.0 - 8.0)));
     }

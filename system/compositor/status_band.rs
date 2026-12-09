@@ -47,16 +47,38 @@ const LTE_AT: usize = FINE_AT + 10 * FINE_W * FINE_H;
 const NOSIM_AT: usize = LTE_AT + LTE_W * FINE_H;
 const BOLT_AT: usize = NOSIM_AT + NOSIM_W * FINE_H;
 const _: () = assert!(BOLT_AT + BOLT_W * BOLT_H == ATLAS.len(), "faceplate-band.alpha: run tools/build_faceplate_band.py");
-/// The battery (bars.js `.bat`, handoff/screens/home-search.json 'fp-band' box 310,10 24x12 r 3):
-/// its body in device px, the nub 1 px right of it (2x4, its right corners round by 1), and the
-/// share of the ink its body and nub are printed in (`color-mix(currentColor 46%)`).
-pub const BATTERY: (u32, u32, u32, u32) = (W - INSET - (tokens::space::S2 * SCALE) as u32 - (tokens::space::S24 * SCALE) as u32, 20, (tokens::space::S24 * SCALE) as u32, (tokens::space::S12 * SCALE) as u32);
+/// The battery (bars.js `.bat`): its body in device px at its least (two figures, not charging:
+/// 28 wide, owner-band-cell 306,10 28x12), the nub 1 px right of it (2x4, its right corners
+/// round by 1), and the share of the ink its body and nub are printed in (`color-mix(currentColor
+/// 46%)`). (9 Dec, faceplate e5e53c9, the owner: "the battery is not showing the percentage text
+/// with enough white space left and right") the pill is as wide as its figure and 4 on each side
+/// of it, never under 28 (`battery_box`); its right end stays.
+pub const BATTERY: (u32, u32, u32, u32) = (BATTERY_RIGHT - BATTERY_LEAST, 20, BATTERY_LEAST, (tokens::space::S12 * SCALE) as u32);
+const BATTERY_RIGHT: u32 = W - INSET - (tokens::space::S2 * SCALE) as u32;
+const BATTERY_LEAST: u32 = (28.0 * SCALE) as u32;
+const BATTERY_PAD: f32 = tokens::space::S4 * SCALE;
 const BATTERY_CORNER: f32 = tokens::radius::INNER * SCALE;
 const BATTERY_SOFT: f32 = 0.46;
-/// Wi-Fi's left edge, 8 left of the battery (Faceplate handoff/screens/owner-band-nosim: 287),
-/// and its top row (the svg's 11 in the middle of the band's 32, at 10.5: Chrome draws it from 11).
-pub const WIFI_X: u32 = BATTERY.0 - GAP - WIFI_W as u32;
+/// Wi-Fi's top row (the svg's 11 in the middle of the band's 32, at 10.5: Chrome draws it from
+/// 11); its left edge is 8 left of the battery's (owner-band-nosim: 282.64 by a battery 28.36
+/// wide).
 const WIFI_Y: u32 = 22;
+
+/// How many figures the charge is printed in.
+fn figures(pct: u32) -> u32 {
+    if pct >= 100 { 3 } else if pct >= 10 { 2 } else { 1 }
+}
+
+/// The battery's body for a charge of `pct`, charging or not (device px; its left edge where
+/// the width puts it): the figures (after the bolt and 1 px while charging) and 4 each side,
+/// never under 28, its right end where it always is (owner-band-nosim: 305.64, 28.36 wide, at
+/// 45 % charging).
+pub fn battery_box(pct: u32, charging: bool) -> (f32, f32, f32, f32) {
+    let bolt = if charging { (BOLT_W as u32 + SCALE as u32) * 16 } else { 0 };
+    let content = (figures(pct) * FINE_ADV + bolt) as f32 / 16.0;
+    let w = (content + 2.0 * BATTERY_PAD).max(BATTERY_LEAST as f32);
+    (BATTERY_RIGHT as f32 - w, BATTERY.1 as f32, w, BATTERY.3 as f32)
+}
 /// The band's status word past the minute, Wi-Fi, the battery and the signal (runtime/open/
 /// trusted_ui.rs `band_status`): the data goes over the mobile network, LTE (bars.js `net`); the
 /// battery is charging (`charging`: the bolt); the radio has no SIM (`nosim`: the words).
@@ -196,10 +218,10 @@ fn round_cover(x: f32, y: f32, w: f32, h: f32, rl: f32, rr: f32, cx: f32, cy: f3
 /// number in `number`, in the middle, after the bolt while charging (`.bat b svg`, 1 px before
 /// the figures). `corner`: Studio's battery is round at its ends.
 pub(super) fn battery(p: &mut Pen<impl Hardware>, pct: u32, ink: u32, number: u32, charging: bool, corner: f32) {
-    let (bx, by, bw, bh) = BATTERY;
-    let (x, y, w, h) = (bx as f32, by as f32, bw as f32, bh as f32);
+    let (x, y, w, h) = battery_box(pct, charging);
+    let (bx, by, bh) = (x as u32, y as u32, h as u32);
     // (`.bat i::before { width: var(--lvl) }`: Chrome ends it on a whole logical px)
-    let level = x + ((bw / SCALE as u32 * pct.min(100) + 50) / 100 * SCALE as u32) as f32;
+    let level = x + (((w / SCALE) * pct.min(100) as f32 / 100.0 + 0.5) as u32) as f32 * SCALE;
     let ink = ink & 0x00ff_ffff;
     let fill = if pct <= LOW { tokens::color::RED_BASE } else { ink };
     let (nx, ny, nw, nh) = (x + w + SCALE, y + h / 2.0 - 2.0 * SCALE, 2.0 * SCALE, 4.0 * SCALE);
@@ -220,14 +242,14 @@ pub(super) fn battery(p: &mut Pen<impl Hardware>, pct: u32, ink: u32, number: u3
         }
     }
     let mut digits = [0u8; 3];
-    let n = if pct >= 100 { 3 } else if pct >= 10 { 2 } else { 1 };
+    let n = figures(pct) as usize;
     let mut v = pct.min(100);
     for k in (0..n).rev() {
         digits[k] = (v % 10) as u8;
         v /= 10;
     }
     let bolt = if charging { (BOLT_W as u32 + SCALE as u32) * 16 } else { 0 };
-    let mut pen = (bx + bw / 2) * 16 - (n as u32 * FINE_ADV + bolt) / 2;
+    let mut pen = ((x + w / 2.0) * 16.0 + 0.5) as u32 - (n as u32 * FINE_ADV + bolt) / 2;
     if charging {
         glyph_over(p, BOLT_AT, BOLT_W, BOLT_H, (pen + 8) / 16, by + BOLT_Y, number, 256);
         pen += bolt;
@@ -278,11 +300,14 @@ pub fn paint_over(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, voic
         }
     } else if status & (1 << 31) != 0 {
         time(p, (status & 0xffff).min(1439), ink);
-        // each thing 8 left of the one after it (the band's gap)
-        let mut end = BATTERY.0 - GAP;
+        // each thing 8 left of the one after it (the band's gap), from the battery's left end
+        // (as wide as its figure)
+        let (bat_x, ..) = battery_box((status >> 18) & 0x7f, status & ST_CHARGING != 0);
+        let mut end = (bat_x - GAP as f32 + 0.5) as u32;
         if status & (1 << 16) != 0 {
-            glyph_over(p, WIFI_AT, WIFI_W, WIFI_H, WIFI_X, WIFI_Y, ink, 256);
-            end = WIFI_X - GAP;
+            let wifi_x = (bat_x - GAP as f32 - WIFI_W as f32 + 0.5) as u32;
+            glyph_over(p, WIFI_AT, WIFI_W, WIFI_H, wifi_x, WIFI_Y, ink, 256);
+            end = wifi_x - GAP;
         }
         let cell = (status >> 25) & 7;
         if status & ST_NO_SIM != 0 {

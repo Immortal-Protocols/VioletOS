@@ -189,18 +189,15 @@ impl Sim {
         let grab = cr.grab;
         d.grab_offset = Some(grab);
         home.lifted = Some((s.apps[i].name.clone(), x - grab.0, y - grab.1));
-        home.over_remove = bento::Home::over_remove_key(x, y);
-        if !home.over_remove {
-            let was = d.tile;
-            crate::exchange(home, s, d, grab, &self.fonts, &mut self.stage, &mut self.gliding, &mut self.flat, &mut self.was_flat, now);
-            if d.tile != was {
-                self.events.push("exchange");
-            }
+        let was = d.tile;
+        crate::exchange(home, s, d, grab, &self.fonts, &mut self.stage, &mut self.gliding, &mut self.flat, &mut self.was_flat, now);
+        if d.tile != was {
+            self.events.push("exchange");
         }
         self.event_time += began.elapsed();
     }
 
-    /// The finger lifts (main.rs, TOUCH_UP in edit mode, not over the bin).
+    /// The finger lifts (main.rs, TOUCH_UP in edit mode).
     pub fn up(&mut self, x: i32, y: i32) {
         let now = self.clock();
         let began = Instant::now();
@@ -208,7 +205,6 @@ impl Sim {
         let lifted = self.home.lifted.take();
         let mut d = self.drag.take();
         if let Some((id, _, _)) = lifted {
-            self.home.over_remove = false;
             let velocity = d.as_mut().map_or((0.0, 0.0), |d| d.trail.release(x, y, t_us));
             match (self.carry.as_mut().filter(|cr| cr.name == id), self.s.apps.iter().position(|a| a.name == id).and_then(|i| self.home.tile_rect(i))) {
                 (Some(cr), Some(cell)) => {
@@ -241,7 +237,7 @@ impl Sim {
             self.auto_scroll = None;
         }
         if let (Some(cr), Some(d)) = (self.carry.as_mut().filter(|_| home.lifted.is_some()), self.drag.as_mut()) {
-            let depth = if home.over_remove { 0.0 } else { carry::scroll_depth(d.at.1) };
+            let depth = carry::scroll_depth(d.at.1);
             let by = cr.scroll_by(depth, dt, now);
             if by != 0.0 {
                 let was = home.scroll;

@@ -22,8 +22,8 @@ from faceplate_scenes_owner import OWNER, ORDER
 
 KEY_DOWN, KEY_POWER = 4, 4
 RECORDER = (222, 250)
-# the menu's rows under Recorder (owner-hold-menu.json): the sizes 390–457, then 52 a row
-SQUARE, RENAME, EDIT_HOME = (214, 423), (214, 489), (214, 541)
+# the menu's rows under Recorder (owner-hold-menu.json, e5e53c9: no sizes since): 390, then 52 a row
+RENAME, EDIT_HOME = (214, 416), (214, 468)
 
 
 # (Missions, first on the owner's Home, is not in faceplate_scenes' catalogue; My Violet is, but
@@ -31,11 +31,11 @@ SQUARE, RENAME, EDIT_HOME = (214, 423), (214, 489), (214, 541)
 OWNED = [(n, t) for n, t in CATALOG if n != "myviolet"] + [("missions", "Missions")]
 
 
-def owner_home(then=None, catalog=OWNED, order=ORDER, extra=None):
+def owner_home(then=None, catalog=OWNED, order=ORDER, extra=None, answers=None):
     def make(Session):
         layout = {"order": order, "hidden": [], "sizes": {}}
         session = Session("home", settings={"fp.reduce": "on", **{f"fp.{k}": v for k, v in OWNER.items()}, **(extra or {})},
-                          catalog=catalog, files={"home.layout": json.dumps(layout)})
+                          catalog=catalog, files={"home.layout": json.dumps(layout)}, answers=answers)
         session.settle()
         if then:
             then(session)
@@ -89,7 +89,24 @@ def agent_key(form, doing):
     return owner_home(installed if doing == "done" else None, extra=extra)
 
 
+# (9 Dec, Faceplate e5e53c9) The first run at Home's foot, as the radio and the runtime tell it:
+# no network (Connect to Wi-Fi), one being joined (the ring and its name, "Studio"), online and
+# not paired (Pair with your Mac). Home at its top, as the design shoots it (the foot keeps 104
+# free under the last tile once Home is at its end).
+WIFI_DOWN = "state=idle link=down connected=0 hosting=0 last=- keys=0 td=0"
+WIFI_JOINING = "state=joining link=connecting connected=0 ssid=53747564696f hosting=0 last=- keys=0 td=0"
+STATUS_UNPAIRED = "listening=0 battery=91 wifi=up volume=12 headphones=0 paired=0"
+
+
+SETUP = {
+    "owner-setup-wifi": {"wifi": WIFI_DOWN},
+    "owner-setup-joining": {"wifi": WIFI_JOINING},
+    "owner-setup-pair": {"status": STATUS_UNPAIRED},
+}
+
+
 SCENES = {
+    **{name: owner_home(answers=answers) for name, answers in SETUP.items()},
     "owner-hold-menu": owner_home(hold_menu),
     "owner-edit": owner_home(edit_home),
     # (owner-rename is My Violet's scene, faceplate_scenes_mine_owner.py: Home's Rename is measured

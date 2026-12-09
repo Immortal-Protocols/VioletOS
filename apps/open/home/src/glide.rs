@@ -472,56 +472,67 @@ impl Glide {
 /// The size a tile goes into the bin from: the size it was carried at (os.css `.os-lift`).
 pub const SWALLOW_FROM: f32 = crate::carry::LIFT;
 
-/// A tile going into the bin (os/shell.js › carry › onEnd): from where it was let go it goes
-/// small toward the middle of the key and is gone in `swallow` seconds.
+/// A tile taken off Home with its remove key (faceplate e5e53c9, os/shell.js `[data-rm]`,
+/// `interactions.editRemove`): where it stands it shrinks to `to` of its size and fades, its key
+/// with it, in `seconds` on cubic-bezier(0.32, 0.72, 0, 1); then the others close up. (Before,
+/// a tile let go over the key at the foot went small toward it, into a bin: withdrawn.)
 pub struct Swallow {
     pub id: String,
+    /// the tile at rest, on its own (its size key on it)
     pub sprite: Canvas,
-    /// its middle when it was let go (device pixels)
+    /// its middle (device pixels)
     pub from: (f32, f32),
     /// the glide that closes the gap has begun
     pub closed: bool,
 }
 
 impl Swallow {
-    /// Draw it at `t` seconds after it was let go, within `area`; false once it is gone.
+    /// Draw it at `t` seconds after its key was pressed, within `area`; false once it is gone.
     pub fn draw(&self, out: &mut Canvas, t: f32, area: Rect) -> bool {
-        let span = violet::faceplate::interactions::edit_foot::SWALLOW;
+        use violet::faceplate::interactions::edit_remove;
+        let span = edit_remove::SECONDS;
         if t >= span {
             return false;
         }
-        let k = crate::foot::swallow(t / span);
-        let (kx, ky) = Home::foot_middle();
-        let (cx, cy) = (self.from.0 + (kx - self.from.0) * k, self.from.1 + (ky - self.from.1) * k);
-        // (the reference's keyframes: from its lifted size, 1.04, to 0.12 of it, from seen to
-        // gone)
-        let scale = SWALLOW_FROM + (0.12 - SWALLOW_FROM) * k;
+        let k = crate::remove::curve(t / span);
+        let (cx, cy) = self.from;
+        let scale = 1.0 + (edit_remove::TO - 1.0) * k;
         let alpha = ((1.0 - k) * 256.0) as u32;
         let (w, h) = (self.sprite.w as f32 * scale, self.sprite.h as f32 * scale);
         let dst = Rect::new((cx - w / 2.0).round() as i32, (cy - h / 2.0).round() as i32, (cx + w / 2.0).round() as i32, (cy + h / 2.0).round() as i32).intersect(area);
-        if dst.is_empty() || alpha == 0 {
+        if alpha == 0 {
             return true;
         }
-        let ground = violet::faceplate::g().chassis;
-        let (x0, y0) = (cx - w / 2.0, cy - h / 2.0);
-        // (the column of the tile each pixel of a row takes, found once for all the rows: a
-        // division a pixel, a quarter of a million of them as it sets off)
-        let sw = self.sprite.w;
-        let cols: Vec<usize> = (dst.x0..dst.x1).map(|x| (((x as f32 + 0.5 - x0) / scale) as usize).min(sw - 1)).collect();
-        for y in dst.y0..dst.y1 {
-            let sy = (((y as f32 + 0.5 - y0) / scale) as usize).min(self.sprite.h - 1);
-            let src = &self.sprite.px[sy * sw..(sy + 1) * sw];
-            let row = y as usize * out.w + dst.x0 as usize;
-            let dst_row = &mut out.px[row..row + cols.len()];
-            for (d, &sx) in dst_row.iter_mut().zip(&cols) {
-                let p = src[sx];
-                // (the ground in the tile's corners is not part of it)
-                if p != ground {
-                    *d = violet::canvas::mix_w(*d, p, alpha);
+        if !dst.is_empty() {
+            let ground = violet::faceplate::g().chassis;
+            let (x0, y0) = (cx - w / 2.0, cy - h / 2.0);
+            // (the column of the tile each pixel of a row takes, found once for all the rows)
+            let sw = self.sprite.w;
+            let cols: Vec<usize> = (dst.x0..dst.x1).map(|x| (((x as f32 + 0.5 - x0) / scale) as usize).min(sw - 1)).collect();
+            for y in dst.y0..dst.y1 {
+                let sy = (((y as f32 + 0.5 - y0) / scale) as usize).min(self.sprite.h - 1);
+                let src = &self.sprite.px[sy * sw..(sy + 1) * sw];
+                let row = y as usize * out.w + dst.x0 as usize;
+                let dst_row = &mut out.px[row..row + cols.len()];
+                for (d, &sx) in dst_row.iter_mut().zip(&cols) {
+                    let p = src[sx];
+                    // (the ground in the tile's corners is not part of it)
+                    if p != ground {
+                        *d = violet::canvas::mix_w(*d, p, alpha);
+                    }
                 }
             }
         }
+        self.key(out, scale, 1.0 - k, area);
         true
+    }
+
+    /// Its remove key, `scale` of its size about the tile's middle and `alpha` of it.
+    fn key(&self, out: &mut Canvas, scale: f32, alpha: f32, area: Rect) {
+        let (cx, cy) = self.from;
+        let tile = Rect::new((cx - self.sprite.w as f32 / 2.0).round() as i32, (cy - self.sprite.h as f32 / 2.0).round() as i32, 0, 0);
+        let (mx, my) = crate::remove::middle(tile);
+        crate::remove::draw(out, cx + (mx - cx) * scale, cy + (my - cy) * scale, scale, alpha, area);
     }
 }
 
@@ -628,23 +639,23 @@ mod tests {
         assert_eq!(stage.base.as_ref().unwrap().px[..].as_ptr(), base);
     }
 
-    /// The tile going into the bin as it was drawn before its columns were found once for all
-    /// its rows: what it draws now has to be this, pixel for pixel.
+    /// The tile taken off as it would be drawn a pixel at a time: what it draws has to be
+    /// this, pixel for pixel.
     fn swallowed_a_pixel_at_a_time(sw: &Swallow, out: &mut Canvas, t: f32, area: Rect) {
-        let span = violet::faceplate::interactions::edit_foot::SWALLOW;
+        use violet::faceplate::interactions::edit_remove;
+        let span = edit_remove::SECONDS;
         if t >= span {
             return;
         }
-        let k = crate::foot::swallow(t / span);
-        let (kx, ky) = Home::foot_middle();
-        let (cx, cy) = (sw.from.0 + (kx - sw.from.0) * k, sw.from.1 + (ky - sw.from.1) * k);
-        let scale = SWALLOW_FROM + (0.12 - SWALLOW_FROM) * k;
+        let k = crate::remove::curve(t / span);
+        let (cx, cy) = sw.from;
+        let scale = 1.0 + (edit_remove::TO - 1.0) * k;
         let alpha = ((1.0 - k) * 256.0) as u32;
-        let (w, h) = (sw.sprite.w as f32 * scale, sw.sprite.h as f32 * scale);
-        let dst = Rect::new((cx - w / 2.0).round() as i32, (cy - h / 2.0).round() as i32, (cx + w / 2.0).round() as i32, (cy + h / 2.0).round() as i32).intersect(area);
-        if dst.is_empty() || alpha == 0 {
+        if alpha == 0 {
             return;
         }
+        let (w, h) = (sw.sprite.w as f32 * scale, sw.sprite.h as f32 * scale);
+        let dst = Rect::new((cx - w / 2.0).round() as i32, (cy - h / 2.0).round() as i32, (cx + w / 2.0).round() as i32, (cy + h / 2.0).round() as i32).intersect(area);
         let ground = violet::faceplate::g().chassis;
         let (x0, y0) = (cx - w / 2.0, cy - h / 2.0);
         for y in dst.y0..dst.y1 {
@@ -659,6 +670,7 @@ mod tests {
                 out.px[at] = violet::canvas::mix_w(out.px[at], p, alpha);
             }
         }
+        sw.key(out, scale, 1.0 - k, area);
     }
 
     fn a_tile_to_swallow() -> (Swallow, Canvas) {
@@ -677,14 +689,14 @@ mod tests {
         (Swallow { id: "notes".into(), sprite, from: (360.0, 700.0), closed: false }, under)
     }
 
-    /// The tile going into the bin is drawn, at every moment of its way, as it was a pixel at a
+    /// The tile taken off is drawn, at every moment of its way, as it would be a pixel at a
     /// time, its ground left out and cut off by the area's edges.
     #[test]
-    fn a_tile_going_into_the_bin_is_the_pixels_it_was() {
+    fn a_tile_taken_off_is_the_pixels_it_was() {
         let _look = violet::faceplate::look::hold_worn();
         violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[]));
         let (sw, under) = a_tile_to_swallow();
-        let span = violet::faceplate::interactions::edit_foot::SWALLOW;
+        let span = violet::faceplate::interactions::edit_remove::SECONDS;
         for area in [under.bounds(), Rect::new(0, violet::faceplate::px(crate::bento::FIELD_Y), violet::W as i32, 1300)] {
             for k in 0..=40 {
                 let t = span * k as f32 / 40.0;
@@ -705,7 +717,7 @@ mod tests {
     fn swallow_frame_time() {
         violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[]));
         let (sw, mut out) = a_tile_to_swallow();
-        let span = violet::faceplate::interactions::edit_foot::SWALLOW;
+        let span = violet::faceplate::interactions::edit_remove::SECONDS;
         let area = out.bounds();
         for (name, old) in [("now", false), ("as it was", true)] {
             let began = Instant::now();
@@ -717,7 +729,7 @@ mod tests {
                     n += 1;
                 }
             }
-            println!("a frame of a full tile going into the bin, {name}: {:.3} ms", began.elapsed().as_secs_f64() * 1000.0 / n as f64);
+            println!("a frame of a full tile taken off, {name}: {:.3} ms", began.elapsed().as_secs_f64() * 1000.0 / n as f64);
         }
     }
 

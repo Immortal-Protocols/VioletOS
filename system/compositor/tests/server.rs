@@ -2987,7 +2987,8 @@ fn round4_the_band_prints_the_time_wifi_and_battery_as_the_reference() {
     // look-1 and look-5 (handoff/screens/home-search.png, measured there): the time '8:14' in
     // tabular figures at 12 px, ink 49..98 x 23..40; Wi-Fi's three arcs 574..604 x 23..44 (since
     // Faceplate 7be4554: owner-band-nosim, 575..603 with its outer arc a ghost); the battery a
-    // pill 620..668 x 20..44 (corner 6) in the ink at 46 %, filled in the
+    // pill 612..668 x 20..44 (28 wide since Faceplate e5e53c9: the figure and 4 each side, never
+    // under 28; corner 6) in the ink at 46 %, filled in the
     // whole ink as far as the charge, a nub 4 x 8 at 670, and '91' in the ground in its middle
     if !cfg!(band_over_app) {
         return;
@@ -2997,17 +2998,17 @@ fn round4_the_band_prints_the_time_wifi_and_battery_as_the_reference() {
     let (_d, p) = band_over(ground, 8 * 60 + 14, 91);
     // (Inter since the Studio port, 552178de: 49..101; Space Grotesk's was 49..99)
     assert_eq!(ink_box(&p, 0, 200, ground), (49, 23, 101, 41), "the time");
-    assert_eq!(ink_box(&p, 560, 610, ground), (574, 23, 604, 44), "Wi-Fi");
-    assert_eq!(ink_box(&p, 610, W, ground), (620, 20, 674, 44), "the battery and its nub");
+    assert_eq!(ink_box(&p, 550, 606, ground), (566, 23, 596, 44), "Wi-Fi");
+    assert_eq!(ink_box(&p, 606, W, ground), (612, 20, 674, 44), "the battery and its nub");
     assert!(near(p.pixel(624, 32), ink, 2), "filled: {:08x}", p.pixel(624, 32));
     let soft = 0xff00_0000 | (0..3).fold(0, |a, k| {
         let (g, i) = (((ground >> (8 * k)) & 255) as f32, ((ink >> (8 * k)) & 255) as f32);
         a | (((g + (i - g) * 0.46) as u32) << (8 * k))
     });
     assert!(near(p.pixel(672, 32), soft, 3), "the nub at 46 %: {:08x} {soft:08x}", p.pixel(672, 32));
-    // the number in the ground over the fill, about 631..657 (reference 631.2..656.8)
+    // the number in the ground over the fill, about 627..653 (owner-band-cell 626.6..653.4)
     let number = ink_box_of(&p, |c| near(c, ground, 60));
-    assert!(number.0 >= 629 && number.2 <= 660 && number.1 >= 22 && number.3 <= 42, "the number: {number:?}");
+    assert!(number.0 >= 625 && number.2 <= 656 && number.1 >= 22 && number.3 <= 42, "the number: {number:?}");
     // half full: the right half the body's 46 % only
     let (_d, p) = band_over(ground, 8 * 60 + 14, 50);
     assert!(near(p.pixel(662, 32), soft, 3), "past the charge, the body only: {:08x} {soft:08x}", p.pixel(662, 32));
@@ -3015,14 +3016,14 @@ fn round4_the_band_prints_the_time_wifi_and_battery_as_the_reference() {
     // over a dark ground the print is light, and the number dark
     let (_d, p) = band_over(0xff14_121a, 17 * 60 + 19, 91);
     assert!(near(p.pixel(624, 32), ui::LIGHT_INK, 2), "{:08x}", p.pixel(624, 32));
-    assert_eq!(ink_box(&p, 610, W, 0xff14_121a).0, 620);
+    assert_eq!(ink_box(&p, 606, W, 0xff14_121a).0, 612);
 }
 
 /// The box of pixels inside the battery's body (clear of its round corners) that `f` picks.
 fn ink_box_of(p: &Phone, f: impl Fn(u32) -> bool) -> (u32, u32, u32, u32) {
     let mut b = (W, H, 0, 0);
     for y in 22..42 {
-        for x in 623..665 {
+        for x in 615..665 {
             if f(p.pixel(x, y)) {
                 b = (b.0.min(x), b.1.min(y), b.2.max(x + 1), b.3.max(y + 1));
             }
@@ -3251,31 +3252,32 @@ fn round4_the_band_draws_cellular_signal_bars_with_and_without_wifi() {
         p
     };
 
-    // Bit 25..27 == 0 and no Wi-Fi leaves 520..615 empty.
+    // Bit 25..27 == 0 and no Wi-Fi leaves 520..610 empty (the battery, 28 wide since Faceplate
+    // e5e53c9, begins at 612).
     let empty = paint_status(0);
-    assert_eq!(ink_box(&empty, 520, 615, ground), (W, H, 0, 0));
+    assert_eq!(ink_box(&empty, 520, 610, ground), (W, H, 0, 0));
 
-    // Cellular only: four bars where Wi-Fi would stand, ending 8 left of the battery (571..604),
-    // leaving x < 565 untouched (Faceplate bars.js `.cell`).
+    // Cellular only: four bars where Wi-Fi would stand, ending 8 left of the battery (563..596),
+    // leaving x < 557 untouched (Faceplate bars.js `.cell`).
     let cell_0 = paint_status(1 << 25);
     let cell_4 = paint_status(5 << 25);
-    assert_eq!(ink_box(&cell_4, 520, 565, ground), (W, H, 0, 0));
-    let box_only = ink_box(&cell_4, 565, 612, ground);
-    assert!(box_only.0 >= 570 && box_only.2 <= 606 && box_only.1 >= 20 && box_only.3 <= 46,
+    assert_eq!(ink_box(&cell_4, 512, 557, ground), (W, H, 0, 0));
+    let box_only = ink_box(&cell_4, 557, 606, ground);
+    assert!(box_only.0 >= 562 && box_only.2 <= 598 && box_only.1 >= 20 && box_only.3 <= 46,
         "cellular icon box: {box_only:?}");
     let count_ink = |p: &Phone, x0: u32, x1: u32| -> usize {
         (20..46)
             .flat_map(|y| (x0..x1).filter(move |&x| near(p.pixel(x, y), ink, 8)))
             .count()
     };
-    assert!(count_ink(&cell_4, 570, 606) > count_ink(&cell_0, 570, 606),
+    assert!(count_ink(&cell_4, 562, 598) > count_ink(&cell_0, 562, 598),
         "4 active bars should paint more full-ink pixels than 0 bars");
 
-    // Wi-Fi + Cellular: Wi-Fi stays in 574..604 and cellular shifts left into 520..568.
+    // Wi-Fi + Cellular: Wi-Fi stays in 566..596 and cellular shifts left into 512..560.
     let both = paint_status((1 << 16) | (5 << 25));
-    assert_eq!(ink_box(&both, 570, 612, ground), (574, 23, 604, 44));
-    let left = ink_box(&both, 520, 568, ground);
-    assert!(left.0 < left.2 && left.2 <= 568 && left.1 >= 20 && left.3 <= 46,
+    assert_eq!(ink_box(&both, 562, 606, ground), (566, 23, 596, 44));
+    let left = ink_box(&both, 512, 560, ground);
+    assert!(left.0 < left.2 && left.2 <= 560 && left.1 >= 20 && left.3 <= 46,
         "cellular icon left of Wi-Fi: {left:?}");
 }
 

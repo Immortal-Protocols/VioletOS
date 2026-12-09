@@ -42,22 +42,14 @@ pub const PIC: f32 = 32.0;
 /// The dark key at the foot: 63 high, 12 over the bottom edge.
 pub const KEY_H: f32 = 63.0;
 pub const FOOT: f32 = 12.0;
-/// What scrolls dissolves into the page over the 40 above the foot of its window, a seam above
-/// the key (owner-store: a straight ramp from 681 to 721, the key at 725).
-pub const FADE_H: f32 = 40.0;
+/// The foot of what scrolls stands a seam above the key.
 pub const FADE_GAP: f32 = 4.0;
 
-/// What scrolls dissolves into the page over the `h` points above `y`, evenly (owner-store
-/// measures a straight ramp; `fp::studio::fade_above` eases it).
-pub fn fade_above(cv: &mut Canvas, y: f32, h: f32) {
-    let (y0, y1) = (fp::px(y - h), fp::px(y));
-    let clip = cv.clip();
-    for row in y0.max(clip.y0)..y1.min(clip.y1) {
-        let a = (((row - y0) as f32 + 0.5) / (y1 - y0).max(1) as f32 * 255.0).round() as u8;
-        for x in clip.x0..clip.x1 {
-            cv.blend8(x, row, st::GROUND, a);
-        }
-    }
+/// What scrolls dissolves into the page above `y`, the foot of its window, by the one rule of
+/// every foot (fp::studio::foot_edge, faceplate e5e53c9: whole until 28 over it, faded over 16,
+/// the last 12 plain). Before: an even ramp over the 40 above it.
+pub fn fade_above(cv: &mut Canvas, y: f32) {
+    fp::studio::foot_edge(cv, y);
 }
 
 /// What has scrolled up under the status bar: the page over it, and under it a fade of `h`

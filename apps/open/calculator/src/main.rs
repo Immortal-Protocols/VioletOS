@@ -432,7 +432,7 @@ impl Face {
                 let (fill, ink) = studio_tones(tone, pressed);
                 canvas.fill(cell_rect(i), fp::studio::GROUND);
                 canvas.round_rect(fp::bounds(x + t, y + t, w - 2.0 * t, h - 2.0 * t), (h / 2.0 - t) * fp::SCALE, fill);
-                let style = fp::t().title;
+                let style = studio_sign(word, tone);
                 fonts.label_mid(canvas, style, word, x, x + w, y + (h - style.line) / 2.0, ink);
                 continue;
             }
@@ -450,6 +450,20 @@ impl Face {
         fp::home_indicator(canvas);
         canvas.reset_clip();
     }
+}
+
+/// (9 Dec, faceplate 436fc06, the owner: "make the calculator signs slightly larger") In Studio
+/// Inter draws ÷ × − + = small beside its figures: the operators (the dark keys) at 24, ± and %
+/// at 20 (`interactions.calculator.signs`, line-height 1), the figures and AC stay in `title` 17.
+fn studio_sign(word: &str, tone: Tone) -> fp::Style {
+    use fp::interactions::calculator::signs;
+    let title = fp::t().title;
+    let size = match (word, tone) {
+        (_, Tone::Strong | Tone::Accent) => signs::OPERATORS,
+        ("±" | "%", _) => signs::MODIFIERS,
+        _ => return title,
+    };
+    fp::Style { size, line: size, ..title }
 }
 
 /// Studio's round keys (owner-calculator): the digits the grey tile, the functions a darker
@@ -715,6 +729,17 @@ mod tests {
 
     /// Studio (owner-calculator): round keys a whole cell each, 81 across and the page's gap
     /// (4) apart, the zero a capsule over two cells.
+    #[test]
+    fn in_studio_the_signs_are_larger_than_the_figures() {
+        let _look = dressed(&[("form", "studio"), ("theme", "studio"), ("seam", "4")]);
+        assert_eq!(studio_sign("÷", Tone::Strong).size, 24.0);
+        assert_eq!(studio_sign("=", Tone::Accent).size, 24.0);
+        assert_eq!(studio_sign("±", Tone::Well).size, 20.0);
+        assert_eq!(studio_sign("%", Tone::Well).size, 20.0);
+        assert_eq!(studio_sign("7", Tone::Key).size, fp::t().title.size);
+        assert_eq!(studio_sign("AC", Tone::Well).size, fp::t().title.size);
+    }
+
     #[test]
     fn in_studio_the_keys_are_discs_81_across_4_apart() {
         let _look = dressed(&[("form", "studio"), ("theme", "studio"), ("seam", "4")]);
