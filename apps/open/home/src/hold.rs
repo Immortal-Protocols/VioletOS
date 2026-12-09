@@ -4,7 +4,7 @@
 //! (response 0.32, damping 0.78) about the middle of the tile's side it stands on, fading in over
 //! 0.14 s, while the page dims (black 14 %, over 0.2 s); 8 from the tile, below it when it fits,
 //! else above. The held tile grows to 1.03 of its size (with the press it still has while the
-//! finger is down). Rows 52 high: Rename, Edit Home, each with its small line picture at the
+//! finger is down). Rows 52 high: Edit Home, Rename (9 Dec, evening), each with its small line picture at the
 //! right. (9 Dec, faceplate e5e53c9, the owner: "we don't need the wide, small, square things up
 //! top; we just need rename, edit home and open source; take it off Home we don't need here: that
 //! is in Edit Home": no sizes, no Take it off Home. Open source is for the owner's own
@@ -49,7 +49,8 @@ pub enum Hit {
     Edit,
 }
 
-const ROWS: [(Hit, &str); 2] = [(Hit::Rename, "Rename"), (Hit::Edit, "Edit Home")];
+// (9 Dec, evening, the owner: "first the Edit Home and then the Rename below that"; faceplate e096896)
+const ROWS: [(Hit, &str); 2] = [(Hit::Edit, "Edit Home"), (Hit::Rename, "Rename")];
 
 pub struct Menu {
     /// the application held, and the tile's index in Home's list when it was held
