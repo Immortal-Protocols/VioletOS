@@ -513,7 +513,12 @@ impl App {
             return Page::new(f, String::new(), (String::new(), ""), String::new(), KEYS_TOP).end();
         };
         let worth = m.points.map_or("\u{2013}".to_string(), |p| format!("+{}", data::pts(p)));
-        let mut p = Page::new(f, format!("Take on {}.", m.name), (worth, "pt"), format!("{} · {}", m.kind, m.size), KEYS_TOP);
+        // (9 Dec, faceplate e5e53c9, the owner: "on Built, when you click Build with Violet it
+        // should say Open Violet and take you to that chat where you are building it") a mission
+        // already taken on is being built: its title says so, and its key opens the agent
+        let going = self.is_taken(m);
+        let title = if going { format!("Building {}.", m.name) } else { format!("Take on {}.", m.name) };
+        let mut p = Page::new(f, title, (worth, "pt"), format!("{} · {}", m.kind, m.size), KEYS_TOP);
         p.share = true;
         let boxed = |label, ink, text: &str, icon: Option<&'static str>| {
             let w = 282.0 - if icon.is_some() { 34.0 + 16.0 } else { 0.0 };
@@ -525,7 +530,7 @@ impl App {
         p.row(h, b, None, TILE);
         let (h, b) = boxed("Goal", studio::GOAL, &m.builds, None);
         p.row(h, b, None, TILE);
-        p.keys.push(Key { y: KEYS_TOP, word: "Build with Violet", dark: true, ring: true, hit: Hit::Take(number) });
+        p.keys.push(Key { y: KEYS_TOP, word: if going { "Open Violet" } else { "Build with Violet" }, dark: true, ring: true, hit: Hit::Take(number) });
         p.keys.push(Key { y: KEYS_TOP + KEY_H + 1.0, word: "Not now", dark: false, ring: false, hit: Hit::NotNow });
         p.end()
     }
@@ -868,6 +873,12 @@ impl App {
             Hit::Mission(i) => Some(Ask::Open(Scr::Mission(i))),
             Hit::SeeAll(k) => Some(Ask::Open(Scr::Kind(k))),
             Hit::NotNow => Some(Ask::Close),
+            // already being built: back to the agent, where it is being built; nothing asked
+            // anew (os/apps/missions.js `take`: `os.agent.write()`)
+            Hit::Take(n) if self.get(n).is_some_and(|m| self.is_taken(m)) => {
+                fp::feel::haptic("tick");
+                Some(Ask::OpenAgent)
+            }
             Hit::Take(n) => {
                 // taken on: it is in progress on Built, and the agent is asked to build it (the
                 // Mission Board's own hand-over: main.rs keeps it as started)
@@ -903,6 +914,8 @@ enum Ask {
     Close,
     /// Build with Violet: the mission's number.
     Agent(u64),
+    /// Open Violet: the agent, as it is (a mission already being built).
+    OpenAgent,
 }
 
 /// The big thin figure with its unit after it at the same size in the faint ink ("630pt"),
@@ -1215,6 +1228,13 @@ pub fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, live: &mut
                             live.handle_action(Action::SendToAgent { number: n, prompt });
                             app.sync(&live.state);
                             app.fit(&f);
+                        }
+                    }
+                    Some(Ask::OpenAgent) => {
+                        // (as the build on Home opens it: `open /apps/agent`)
+                        let said = violet::sys("open /apps/agent");
+                        if said.trim() != "ok" {
+                            println!("missions: open agent: {}", said.trim());
                         }
                     }
                     Some(Ask::Close) if deep => {
