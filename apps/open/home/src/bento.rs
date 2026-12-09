@@ -1645,7 +1645,7 @@ pub fn field_fill() -> violet::Color {
 /// The key in a tile's corner that changes its size, for a tile whose box is `r`.
 pub fn key_rect(r: Rect, cell: Cell) -> Rect {
     if fp::studio::on() {
-        // (9 Dec, Studio: `interactions.editKey`) a white key 56 × 36, 14 in from the tile's top
+        // (9 Dec, Studio: `interactions.editKey`) a white key 48 × 30, 14 in from the tile's top
         // right corner; on a one-row tile in its middle, 14 from the right
         let (w, h) = (fp::px(EDIT_KEY.0), fp::px(EDIT_KEY.1));
         let inset = fp::px(EDIT_KEY_INSET);
@@ -1660,7 +1660,8 @@ pub fn key_rect(r: Rect, cell: Cell) -> Rect {
 
 /// Studio's size key (os/looks.css `.os-sz`, `interactions.editKey`): its size, how far in from
 /// the tile's corner, its squares, their pitch, and how far beyond it a touch still takes it.
-pub const EDIT_KEY: (f32, f32) = (56.0, 36.0);
+// (9 Dec, evening, the owner: "make that button slightly smaller"; faceplate e096896) was 56 × 36
+pub const EDIT_KEY: (f32, f32) = (48.0, 30.0);
 pub const EDIT_KEY_INSET: f32 = 14.0;
 const EDIT_KEY_CELL: f32 = 5.0;
 const EDIT_KEY_PITCH: f32 = 8.0;
@@ -1675,7 +1676,7 @@ pub fn key_reach(key: Rect) -> Rect {
 }
 
 /// Studio's size key in `key` (device px), `scale` times its size about its middle: a white key
-/// (pressed #E8E8E8), radius 18, and in it the grid of four by two 5 pt squares 3 apart, the
+/// (pressed #E8E8E8), round at half its height (15), and in it the grid of four by two 5 pt squares 3 apart, the
 /// ones the tile takes black.
 pub fn draw_studio_key(canvas: &mut Canvas, key: Rect, cell: Cell, scale: f32, pressed: bool) {
     let (cx, cy) = ((key.x0 + key.x1) as f32 / (2.0 * fp::SCALE), (key.y0 + key.y1) as f32 / (2.0 * fp::SCALE));

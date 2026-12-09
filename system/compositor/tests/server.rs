@@ -651,6 +651,11 @@ fn in_studio_a_prompt_has_the_band_in_ink_and_says_why_it_asks() {
         m.put_text(b"Compass");
         assert_eq!(call(&mut d, &mut p, m).op, OK);
         assert_eq!(mode(&mut d, &mut p), Mode::Prompt);
+        // it comes in on its one movement (`ask_frame`): at its place within 0.505 s
+        for _ in 0..34 {
+            p.now += 16_700_000;
+            d.tick(&mut p);
+        }
         let ask = d.ui.prompt.expect("the prompt");
         assert_eq!(ask.why(), &why[..]);
         assert_eq!(ask.picture(), Some(&b"compass"[..]));
@@ -3368,4 +3373,117 @@ fn the_brightness_asked_for_reaches_the_board() {
     assert_eq!(d.call(&mut p, OPEN, Message::new(EXECUTE, SCREEN_BRIGHTNESS, u32::MAX)).arg, 40);
     assert_eq!(d.call(&mut p, OPEN, Message::new(EXECUTE, SCREEN_BRIGHTNESS, 150)).arg, 40);
     assert_eq!(p.lit.len(), asked, "a question or a value past 100 asks the board nothing");
+}
+
+/// (9 Dec, the owner: "when the allowance comes down I still get this weird grey screen that
+/// doesn't appear smoothly but appears all janky, wiping or glitching on ... with a nice ease
+/// out") Studio's question over the app comes in on ONE movement (Faceplate interactions.systemAsk):
+/// every panel frame the whole screen is composed again from the app's own surface, the scrim a
+/// little deeper and the card a little higher, never laid over what scanout already shows; the
+/// card rises from wholly under the foot to its place and the scrim deepens to 18 % on the same
+/// critically damped glide, both without a step back, and the last frame is the question at rest.
+#[cfg(band_over_app)]
+#[test]
+fn in_studio_the_question_comes_in_on_one_movement() {
+    for layer in [false, true] {
+        let (mut d, mut p) = phone_with(None, layer);
+        p.surface.fill(0xfff3_f2ed);
+        show(&mut d, &mut p, Rect::new(0, 0, W, H));
+        let mut m = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP);
+        m.put_text(b"Compass");
+        m.tail[7] = 2;
+        call(&mut d, &mut p, m);
+        let mut m = Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_LOCATION).with_arg(321);
+        m.put_text(b"Compass");
+        assert_eq!(call(&mut d, &mut p, m).op, OK);
+        // the card's top (the first row of white at x = 360 under the band) and the scrim's tone
+        // (the app's ivory, darkened) at a place the card never covers
+        let top = |p: &Phone| (72..H).find(|&y| p.pixel(360, y) == 0xffff_ffff).unwrap_or(H);
+        let ground = |p: &Phone| p.pixel(360, 300) & 0xff;
+        let (mut tops, mut grounds) = (vec![top(&p)], vec![ground(&p)]);
+        for _ in 0..40 {
+            p.now += 16_700_000;
+            d.tick(&mut p);
+            tops.push(top(&p));
+            grounds.push(ground(&p));
+            // the app's surface is never laid over twice: the scrim is never deeper than 18 %
+            assert!(ground(&p) >= (0xed * 210) / 256, "the scrim too deep: {:x}", p.pixel(360, 300));
+        }
+        assert!(tops[0] > 1400, "it starts under the foot, not at its place: {tops:?}");
+        assert!(grounds[0] > 0xe0, "the scrim starts light: {grounds:?}");
+        assert!(tops.windows(2).all(|w| w[1] <= w[0]), "the card only rises: {tops:?}");
+        assert!(grounds.windows(2).all(|w| w[1] <= w[0]), "the scrim only deepens: {grounds:?}");
+        // a glide, not a jump: several frames on the way, none of them more than a fifth of it
+        let way = tops[0] - tops[40];
+        assert!(tops.windows(2).filter(|w| w[0] != w[1]).count() >= 8, "{tops:?}");
+        assert!(tops.windows(2).all(|w| w[0] - w[1] <= way / 4), "a step too large: {tops:?}");
+        // at rest: as the question stands drawn at once (the card at its place, the scrim 18 %)
+        let rest = tops[40];
+        assert!(tops[32..].iter().all(|&t| t == rest), "at rest by 0.53 s: {tops:?}");
+        assert_eq!(ground(&p), (0xed * (256 - 46)) >> 8, "black at 18 % over the app");
+        assert!((892..1020).any(|y| (296..424).any(|x| p.pixel(x, y) == 0xff3a_3a3a)) || rest < 1100, "its picture or its place");
+        // standing still, Display is not called back once a frame for it
+        assert!(d.next_tick_ms(p.now, true).is_none_or(|ms| ms > 100), "{:?}", d.next_tick_ms(p.now, true));
+        // and the keys are where a tap finds them
+        let [x, y, w, h] = trusted::studio_rect(trusted::ALLOW);
+        assert_eq!(p.pixel(x + w / 2, y + 6), 0xff00_0000, "Allow, black, at its place");
+        let _ = h;
+    }
+}
+
+/// (9 Dec, the owner: "the agent, when it goes down from inactive to active ... at the end it just
+/// goes back into the edge of the phone, not smoothly. And the dots are orange, not white") With the
+/// liquid edge as its form the droplet comes out on the calm spring (os/agent.js `show`, interactions
+/// `droplet.calm`, critically damped): never past its place and back into the edge, at the top over
+/// the camera or beside the power key; and in Studio its dots are white.
+#[test]
+fn with_the_liquid_edge_the_droplet_comes_out_without_going_back_and_its_dots_are_white_in_studio() {
+    use ui::droplet;
+    for (top, mid, out) in [(true, 180.0, 39.0), (false, 297.5, 15.0)] {
+        let mut d = droplet::Droplet::new();
+        d.set_top(top);
+        d.calm = true;
+        d.show();
+        let mut was = 0.0f32;
+        let mut most = 0.0f32;
+        for f in 0..90 {
+            d.step(1.0 / 60.0);
+            let now = d.reach_at(mid);
+            // (out, and the breath: 1.6 at most, still rising over the first 0.7 s)
+            if f < 40 {
+                assert!(now >= was - 0.01, "top {top}: back into the edge at frame {f}: {was} then {now}");
+            }
+            most = most.max(now);
+            was = now;
+        }
+        assert!(most <= out + 1.6 + 0.05, "top {top}: past its place ({most} over {out} and its breath)");
+        assert!(was > out - 2.0, "top {top}: out ({was})");
+        // without the edge (calm off) it keeps its own spring, as before
+        let mut d = droplet::Droplet::new();
+        d.set_top(top);
+        d.show();
+        let most = (0..40).map(|_| { d.step(1.0 / 60.0); d.reach_at(mid) }).fold(0.0, f32::max);
+        assert!(most > out + 1.6, "top {top}: the shape spring still wobbles out ({most})");
+    }
+    if !cfg!(band_over_app) {
+        return;
+    }
+    // the phone: the agent there with the edge, in Studio (tail[7] bit 1): white dots on the black
+    for (studio, ink) in [(true, 0xffff_ffffu32), (false, ui::DOTS_ACCENT)] {
+        let (mut d, mut p) = phone(None);
+        p.surface.fill(HOME);
+        show(&mut d, &mut p, Rect::new(0, 0, W, H));
+        for _ in 0..40 {
+            p.now += 16_700_000;
+            let mut m = Message::new(EXECUTE, SCREEN_SYNC, SYNC_FOCUSED | SYNC_APP);
+            m.put_text(b"Notes");
+            m.tail[4] = VOICE_ACTIVE;
+            m.tail[7] = if studio { 2 } else { 0 };
+            m.data[28..32].copy_from_slice(&EDGE);
+            call(&mut d, &mut p, m);
+        }
+        // (beside the power key: 297.5 along, its dots half way out)
+        let seen = (540..660).flat_map(|y| (640..W).map(move |x| (x, y))).filter(|&(x, y)| p.pixel(x, y) == ink).count();
+        assert!(seen > 6, "studio {studio}: its dots in {ink:x}: {seen}");
+    }
 }

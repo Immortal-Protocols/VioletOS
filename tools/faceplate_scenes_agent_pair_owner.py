@@ -1,11 +1,9 @@
-"""The agent's "Pair with your Mac" page on the owner's phone (9 Dec, Studio), for
-tools/faceplate_host.py: the white page of round 42 (os/apps/handset.js `pairing` with the
-`[data-form="studio"] .hs-agent` rules of os/looks.css), measured on handoff/screens/studio-pair:
-the grey round key with its chevron, "Pair" centred with "with your Mac" under it, the code in
-black dots on a grey tile, the two steps in one tile, the relay's row with its lamp, and the black
-key "Scan the Mac's code" at the foot.
-
-The design has no owner-* picture of this page: the scenes are measured on studio-pair (REFERENCE).
+"""The agent's "Pair with your Mac" page on the owner's phone (9 Dec, Studio; item 45), for
+tools/faceplate_host.py: the white page of os/apps/handset.js `pairPage` (`.pm` of os/looks.css,
+interactions.pairMac), measured on handoff/screens/studio-pair, -scan and -pairing: the grey round
+key with its chevron, the name on one line and one sentence under it, the code in black dots on the
+white with no plate, how it stands in words with the small ring (no lamp), and the grey key "Scan
+the Mac's code instead" at the foot.
 """
 from faceplate_scenes import app
 from faceplate_scenes_owner import OWNER
@@ -20,14 +18,13 @@ def unpaired(env=None, then=None):
 UP = {"VIOLET_AGENT_RELAY": "up"}
 
 SCENES = {
-    # the code on its grey tile, the steps, the relay connected (its lamp green)
+    # the code on the white, "Waiting for your Mac" with the small ring
     "owner-agent-pair": unpaired(UP),
-    # the same while the relay is being reached: the small ring turns at the row's right
+    # the same while the relay is being reached: "Connecting to the relay"
     "owner-agent-pair-relay": unpaired(),
-    # (no Studio picture of these in the design: drawn to be looked at, measured on studio-pair)
     "owner-agent-pair-scan": unpaired({**UP, "VIOLET_AGENT_PAIR": "scan"}),
     "owner-agent-pair-pairing": unpaired({**UP, "VIOLET_AGENT_PAIR": "pairing:Studio Mac"}),
 }
 
 # the picture each scene is measured on, where its own name has none in the handoff
-REFERENCE = {name: "studio-pair" for name in SCENES}
+REFERENCE = {"owner-agent-pair": "studio-pair", "owner-agent-pair-relay": "studio-pair", "owner-agent-pair-scan": "studio-pair-scan", "owner-agent-pair-pairing": "studio-pair-pairing"}

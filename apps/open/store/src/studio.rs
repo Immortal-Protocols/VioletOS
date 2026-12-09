@@ -559,6 +559,9 @@ mod tests {
     /// its tile 286, Trending 396, its rows 428 · 518 · 608, "All apps" 718, its first row 750.
     #[test]
     fn the_first_page_stands_where_the_design_measures_it() {
+        // (it reads the look: held, as every test that does, so its first read never puts the stored
+        // look in place under a test of the Arcade that has worn its own)
+        let _look = violet::faceplate::look::hold_worn();
         assert_eq!(mix(3), Mix { switch: 178.0, yours_name: 254.0, yours: 286.0, most_name: 396.0, most: 428.0, list_name: 718.0, list: 750.0 });
         assert_eq!([0, 1, 2, 3].map(list_name), ["All apps", "Games", "Tools", "Media"]);
         // the switch's keys: 79 wide, 4 apart, 4 in (Games at 99 in owner-store-mix-games)

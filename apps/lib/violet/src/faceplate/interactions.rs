@@ -44,6 +44,50 @@ pub mod swipe_back {
         pub const TO: f32 = 0.071;
     }
 }
+pub mod system_ask {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const SPRING: Spring = spring(0.344, 1.0);
+    pub const SCRIM: f32 = 0.18;
+    pub const FROM: &str = "below";
+    pub mod ios {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const RESPONSE: f32 = 0.27;
+        pub const DAMPING_RATIO: f32 = 1.0;
+        pub const DIMMING: f32 = 0.2;
+        pub const SCALE_FROM: f32 = 1.2;
+        pub const REST: f32 = 0.42;
+    }
+    pub const MEASURED: [[f32; 2]; 17] = [[0.0, 0.0], [17.0, 0.067], [33.0, 0.192], [50.0, 0.331], [67.0, 0.465], [83.0, 0.579], [100.0, 0.675], [117.0, 0.753], [133.0, 0.813], [150.0, 0.861], [167.0, 0.897], [183.0, 0.924], [200.0, 0.944], [250.0, 0.979], [300.0, 0.992], [350.0, 0.997], [417.0, 1.0]];
+}
+pub mod pair_mac {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const SAY: f32 = 4.0;
+    pub const FADE: f32 = 0.25;
+    pub mod page {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const CLOSE: f32 = 44.0;
+        pub const CLOSE_AT: [f32; 2] = [12.0, 38.0];
+        pub const NAME: f32 = 92.0;
+        pub const CODE: f32 = 288.0;
+        pub const CODE_TOP: f32 = 236.0;
+        pub const STATUS: f32 = 16.0;
+        pub const VIEW_IN: f32 = 22.0;
+    }
+    pub mod card {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const PAD: [f32; 3] = [28.0, 8.0, 8.0];
+        pub const CODE: f32 = 216.0;
+        pub const CODE_TOP: f32 = 12.0;
+        pub const STATUS: f32 = 12.0;
+        pub const KEYS: f32 = 24.0;
+        pub const VIEW_IN: f32 = 16.0;
+    }
+}
 pub mod power_key {
     #[allow(unused_imports)]
     use super::*;
