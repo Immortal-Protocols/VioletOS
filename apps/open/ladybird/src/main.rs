@@ -6,10 +6,16 @@
 //! layout.rs lays the page out for the 720-pixel-wide screen; this file
 //! paints it, scrolls it, follows links and keeps the history. Scripts are
 //! not run. Pages load over HTTPS (rustls) or HTTP in a background thread.
+//!
+//! (9 Dec) In Studio, the phone's design, its chrome is the design's Browser
+//! (studio.rs, after faceplate os/apps/browser.js): a start page of its own
+//! (the field, four favourites, the pages last opened) and, under a page that
+//! fills the screen, one bar at its foot. The classic look keeps its toolbar.
 mod ak_runtime;
 mod dom;
 mod layout;
 mod net;
+mod studio;
 mod style;
 mod url;
 mod names {
@@ -23,6 +29,7 @@ use std::time::{Duration, Instant};
 use layout::{Item, Layout};
 use url::Url;
 use violet::device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
+use violet::faceplate::{self as fp, Typography};
 use violet::keyboard::{Key, Keyboard, TOP as KEYBOARD_TOP};
 use violet::{colors, compositor, mix, rgb, Canvas, Compositor, Fonts, Rect, Screen, H, W};
 
@@ -180,6 +187,15 @@ struct Browser {
     tx: mpsc::Sender<Loaded>,
     /// Counts pages shown, so the compositor's layer is repainted for a new one.
     serial: u64,
+    /// Studio (the design in use): the design's chrome round the page.
+    studio: bool,
+    type_: Typography,
+    /// In Studio: the start page is in front (the page, if there is one, waits behind it).
+    start: bool,
+    /// The pages opened (studio::HISTORY), for Recent.
+    visits: String,
+    /// The part of the chrome under a finger.
+    pressed: Option<studio::Press>,
 }
 
 fn viewport() -> i32 {
@@ -219,6 +235,7 @@ impl Browser {
                 self.show(Location::Start, prepare("about:home", page, false));
             }
             Location::Web(url) => {
+                self.start = false;
                 self.loading = Some((self.generation, to.clone()));
                 self.status = format!("Loading {}…", url.host());
                 let (tx, generation, url, location) = (self.tx.clone(), self.generation, url.clone(), to.clone());
@@ -257,6 +274,11 @@ impl Browser {
             Location::Web(_) => Location::Web(page.url.clone()),
             start => start,
         };
+        // a page that came (not an error, not the classic start page) joins the history for Recent
+        if let (Location::Web(u), 200..=399) = (&location, page.status) {
+            self.visits = studio::remember(&self.visits, &u.document(), &title);
+            let _ = std::fs::write(studio::HISTORY, &self.visits);
+        }
         self.scroll = match &page.url.fragment {
             Some(f) => layout.anchors.get(f).copied().unwrap_or(0),
             None => 0,
@@ -292,6 +314,10 @@ impl Browser {
     }
 
     fn back(&mut self) {
+        if self.studio && self.history.is_empty() {
+            self.start = true;
+            return;
+        }
         if let Some((location, scroll)) = self.history.pop() {
             if let Location::Web(u) = &location {
                 println!("ladybird: back to {}", u.document());
@@ -314,9 +340,27 @@ impl Browser {
     }
 
     fn clamp_scroll(&mut self) {
-        let height = self.page.as_ref().map_or(0, |p| p.layout.height);
-        let room = if self.editing.is_some() { KEYBOARD_TOP - TOOLBAR } else { viewport() };
-        self.scroll = self.scroll.clamp(0, (height - room + 40).max(0));
+        self.scroll = self.scroll.clamp(0, self.max_scroll());
+    }
+
+    /// Where the page is seen on the screen: under the toolbar (over the keyboard while typing),
+    /// or in Studio the whole screen over the bar.
+    fn page_rect(&self) -> Rect {
+        if self.studio {
+            studio::page_rect()
+        } else {
+            Rect::new(0, TOOLBAR, W as i32, if self.editing.is_some() { KEYBOARD_TOP } else { H as i32 })
+        }
+    }
+
+    /// The compositor's view: the page's rect, or nothing while Studio's start page is in front.
+    fn view_rect(&self) -> Rect {
+        if self.studio && self.start { Rect::new(0, 0, 0, 0) } else { self.page_rect() }
+    }
+
+    /// Rows over the page's first in what scrolls (Studio: the status bar's).
+    fn inset(&self) -> i32 {
+        if self.studio { studio::INSET } else { 0 }
     }
 
     fn follow(&mut self, href: &str) {
@@ -390,11 +434,11 @@ impl Browser {
 
     /// How far the page scrolls, with the keyboard up or not.
     fn visible_rows(&self) -> i32 {
-        if self.editing.is_some() { KEYBOARD_TOP - TOOLBAR } else { viewport() }
+        self.page_rect().height()
     }
 
     fn max_scroll(&self) -> i32 {
-        let height = self.page.as_ref().map_or(0, |p| p.layout.height);
+        let height = self.page.as_ref().map_or(0, |p| p.layout.height) + self.inset();
         (height - self.visible_rows() + 40).max(0)
     }
 
@@ -411,7 +455,8 @@ impl Browser {
             None => c.fill(c.bounds(), rgb(0xff, 0xff, 0xff)),
             Some(page) => {
                 c.fill(c.bounds(), page.layout.background);
-                Self::paint_items(&mut c, &self.fonts, &page.layout, -origin, origin - 200, origin + band_h + 200);
+                let inset = self.inset();
+                Self::paint_items(&mut c, &self.fonts, &page.layout, inset - origin, origin - inset - 200, origin - inset + band_h + 200);
             }
         }
         (c, origin)
@@ -470,9 +515,35 @@ impl Browser {
         self.draw_keyboard();
     }
 
+    /// Studio's chrome: the start page with the keyboard while it is typed in, or a page's bar.
+    fn draw_studio(&self, c: &mut Canvas) -> Rect {
+        if self.start {
+            let favs = studio::favourites();
+            let recent = studio::recent(&self.visits);
+            let typed = self.editing.as_deref();
+            studio::start(c, &self.type_, &studio::Start { favs: &favs, recent: &recent, typed, pressed: self.pressed });
+            if self.editing.is_some() {
+                self.keyboard.draw(c, &self.fonts);
+            }
+            return c.bounds();
+        }
+        // the address: where it is going while it loads, else the page's own
+        let going = self.loading.as_ref().map(|(_, l)| l).or(self.page.as_ref().map(|p| &p.location));
+        let (host, secure) = match going {
+            Some(Location::Web(u)) => (u.host().to_string(), u.https),
+            _ => (String::new(), false),
+        };
+        let host = if self.status.is_empty() || self.loading.is_some() { host } else { self.status.clone() };
+        studio::bar(c, &self.type_, &studio::Bar { host: &host, secure, loading: self.loading.is_some(), pressed: self.pressed });
+        Rect::new(0, fp::px(studio::BAR_TOP), W as i32, H as i32)
+    }
+
     /// The toolbar and, while typing, the keyboard: drawn on the screen
     /// around the compositor's page view. Returns the area drawn.
     fn draw_chrome(&mut self, screen: &mut Canvas) -> Rect {
+        if self.studio {
+            return self.draw_studio(screen);
+        }
         std::mem::swap(&mut self.c, screen);
         self.draw_toolbar();
         self.draw_keyboard();
@@ -483,7 +554,104 @@ impl Browser {
 
     // Input.
 
+    /// What a finger that comes down at (x, y) presses in Studio's chrome (it is drawn pressed).
+    fn press_at(&self, x: i32, y: i32) -> Option<studio::Press> {
+        let (lx, ly) = (x as f32 / fp::SCALE, y as f32 / fp::SCALE);
+        if self.start {
+            if self.editing.is_some() && y >= KEYBOARD_TOP {
+                return None;
+            }
+            studio::start_hit(lx, ly, studio::recent(&self.visits).len())
+        } else {
+            studio::bar_hit(lx, ly)
+        }
+    }
+
+    /// A tap in Studio: the start page (the field, a favourite, a page opened before, the
+    /// keyboard while it is typed in), or a page's bar and its links.
+    fn tap_studio(&mut self, x: i32, y: i32) {
+        let (lx, ly) = (x as f32 / fp::SCALE, y as f32 / fp::SCALE);
+        if self.start {
+            if let Some(text) = self.editing.as_mut() {
+                if y >= KEYBOARD_TOP {
+                    // (a touch on the keyboard's tray never reaches a row hidden under it)
+                    let Some(key) = self.keyboard.key_at(x, y) else { return };
+                    if key == Key::Go {
+                        let typed = std::mem::take(text);
+                        self.editing = None;
+                        println!("ladybird: go {typed:?}");
+                        if let Some(u) = interpret(&typed) {
+                            self.navigate(Location::Web(u), true);
+                        }
+                    } else {
+                        self.keyboard.press(key, text, usize::MAX);
+                    }
+                    return;
+                }
+            }
+            let recent = studio::recent(&self.visits);
+            let to = match studio::start_hit(lx, ly, recent.len()) {
+                Some(studio::Press::Field) => {
+                    if self.editing.is_none() {
+                        self.editing = Some(String::new());
+                        self.keyboard = Keyboard::address();
+                        println!("ladybird: editing address");
+                    }
+                    return;
+                }
+                Some(studio::Press::Fav(i)) => studio::favourites().get(i).map(|f| f.url.clone()),
+                Some(studio::Press::Recent(i)) => recent.get(i).map(|v| v.url.clone()),
+                _ => None,
+            };
+            self.editing = None;
+            if let Some(u) = to.as_deref().and_then(Url::parse) {
+                self.navigate(Location::Web(u), true);
+            }
+            return;
+        }
+        match studio::bar_hit(lx, ly) {
+            Some(studio::Press::Back) => self.back(),
+            Some(studio::Press::Address) => {
+                // the address goes back into the field of the start page, to be typed over
+                let host = match self.page.as_ref().map(|p| &p.location) {
+                    Some(Location::Web(u)) => u.host().to_string(),
+                    _ => String::new(),
+                };
+                self.start = true;
+                self.editing = Some(host);
+                self.keyboard = Keyboard::address();
+            }
+            Some(studio::Press::Reload) => {
+                if let Some(Location::Web(u)) = self.page.as_ref().map(|p| p.location.clone()) {
+                    self.navigate(Location::Web(u), false);
+                }
+            }
+            _ => {
+                let (px, py) = (x, y - self.page_rect().y0 + self.scroll - self.inset());
+                self.follow_at(px, py);
+            }
+        }
+    }
+
+    /// The link under a tap at content (px, py), followed.
+    fn follow_at(&mut self, px: i32, py: i32) {
+        let href = self.page.as_ref().and_then(|p| {
+            // The closest link area under the finger, with a little slack.
+            p.layout.links.iter().filter(|(r, _)| r.inset(-8).contains(px, py)).min_by_key(|(r, _)| {
+                let (cx, cy) = ((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2);
+                (cx - px).abs() / 4 + (cy - py).abs()
+            })
+        });
+        if let Some((_, href)) = href {
+            let href = href.clone();
+            self.follow(&href);
+        }
+    }
+
     fn tap(&mut self, x: i32, y: i32) {
+        if self.studio {
+            return self.tap_studio(x, y);
+        }
         if violet::HOME_BOX.contains(x, y) {
             violet::home();
             return;
@@ -521,18 +689,7 @@ impl Browser {
         if y < TOOLBAR {
             return;
         }
-        let (px, py) = (x, y - TOOLBAR + self.scroll);
-        let href = self.page.as_ref().and_then(|p| {
-            // The closest link area under the finger, with a little slack.
-            p.layout.links.iter().filter(|(r, _)| r.inset(-8).contains(px, py)).min_by_key(|(r, _)| {
-                let (cx, cy) = ((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2);
-                (cx - px).abs() / 4 + (cy - py).abs()
-            })
-        });
-        if let Some((_, href)) = href {
-            let href = href.clone();
-            self.follow(&href);
-        }
+        self.follow_at(x, y - TOOLBAR + self.scroll);
     }
 }
 
@@ -542,12 +699,39 @@ pub fn register_names() {
     ONCE.call_once(|| names::register(&mut ak_runtime::intern_str));
 }
 
+impl Browser {
+    fn new(fonts: Fonts, c: Canvas, tx: mpsc::Sender<Loaded>) -> Browser {
+        let studio = fp::studio::on();
+        Browser {
+            fonts,
+            c,
+            page: None,
+            scroll: 0,
+            history: Vec::new(),
+            loading: None,
+            generation: 0,
+            status: String::new(),
+            editing: None,
+            keyboard: Keyboard::address(),
+            tx,
+            serial: 0,
+            studio,
+            type_: Typography::load(),
+            start: studio,
+            visits: std::fs::read_to_string(studio::HISTORY).unwrap_or_default(),
+            pressed: None,
+        }
+    }
+}
+
 /// On the Mac only: lay out an HTML file and write what the screen would show
 /// as a PPM image, for checking layout without booting QEMU.
 #[cfg(target_os = "macos")]
 fn render_to_file(input: &str, output: &str, scroll: i32) {
     let (tx, _rx) = mpsc::channel::<Loaded>();
-    let mut b = Browser { fonts: Fonts::regular_and_bold(), c: Canvas::new(W, H), page: None, scroll: 0, history: Vec::new(), loading: None, generation: 0, status: String::new(), editing: None, keyboard: Keyboard::address(), tx, serial: 0 };
+    let mut b = Browser::new(Fonts::regular_and_bold(), Canvas::new(W, H), tx);
+    b.studio = false;
+    b.start = false;
     let body = std::fs::read(input).expect("input");
     let url = Url::parse("http://localhost/").unwrap();
     let sheets: Vec<String> = std::env::args().skip(5).map(|p| std::fs::read_to_string(p).expect("style sheet")).collect();
@@ -557,11 +741,54 @@ fn render_to_file(input: &str, output: &str, scroll: i32) {
     b.scroll = scroll;
     b.clamp_scroll();
     b.draw();
+    write_ppm(&b.c, output);
+}
+
+#[cfg(target_os = "macos")]
+fn write_ppm(c: &Canvas, output: &str) {
     let mut ppm = format!("P6 {W} {H} 255\n").into_bytes();
-    for p in &b.c.px {
+    for p in c.px.iter() {
         ppm.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, *p as u8]);
     }
     std::fs::write(output, ppm).expect("output");
+}
+
+/// On the Mac only: Studio's screens as the phone shows them, for comparing with the design's
+/// pictures (tools/ladybird_owner.py). `ladybird --studio HISTORY OUT.ppm` draws the start page with
+/// that history (Recent); `ladybird --studio HISTORY OUT.ppm PAGE.html ADDRESS` a page as Ladybird
+/// paints it, under the bar, its soft edge drawn as the compositor draws it.
+#[cfg(target_os = "macos")]
+fn render_studio(history: &str, output: &str, page: Option<(&str, &str)>) {
+    let (tx, _rx) = mpsc::channel::<Loaded>();
+    let mut b = Browser::new(Fonts::regular_and_bold(), Canvas::new(W, H), tx);
+    b.studio = true;
+    b.visits = std::fs::read_to_string(history).unwrap_or_default();
+    let mut c = Canvas::new(W, H);
+    c.fill(c.bounds(), rgb(0xff, 0xff, 0xff));
+    b.start = page.is_none();
+    if let Some((html, address)) = page {
+        let url = Url::parse(address).expect("address");
+        let body = std::fs::read(html).expect("page");
+        let visits = b.visits.clone();
+        b.show(Location::Web(url.clone()), prepare(html, net::Page { url, status: 200, content_type: "text/html".into(), body }, false));
+        b.visits = visits;
+        b.start = false;
+        // what the compositor does: the view's window of the layer, the soft edge over the bar
+        let view = b.view_rect();
+        let (layer, origin) = b.band(b.scroll, None);
+        for row in 0..view.height() {
+            let src = (b.scroll - origin + row) as usize;
+            if src < layer.h {
+                let dst = (view.y0 + row) as usize * W;
+                c.px[dst..dst + W].copy_from_slice(&layer.px[src * W..(src + 1) * W]);
+            }
+        }
+        c.set_clip(view);
+        studio::edge(&mut c, view);
+        c.reset_clip();
+    }
+    b.draw_studio(&mut c);
+    write_ppm(&c, output);
 }
 
 fn main() {
@@ -572,33 +799,29 @@ fn main() {
             render_to_file(&args[2], &args[3], args.get(4).and_then(|s| s.parse().ok()).unwrap_or(0));
             return;
         }
+        if args.len() >= 4 && args[1] == "--studio" {
+            let page = args.get(4).map(|p| (p.as_str(), args.get(5).map_or("https://localhost/", |a| a.as_str())));
+            render_studio(&args[2], &args[3], page);
+            return;
+        }
     }
     let screen = Screen::open().expect("no screen");
     // The compositor (violet::compositor) owns the screen: it scrolls the page
     // at the panel's rate, from the touch stream, while this thread lays out
     // pages and paints bands of them. The toolbar and keyboard are chrome.
     let (comp, events) = Compositor::start(screen).expect("no events");
-    let view = comp.add_view(Rect::new(0, TOOLBAR, W as i32, H as i32));
     let (tx, results) = mpsc::channel::<Loaded>();
-    let mut b = Browser {
-        fonts: Fonts::regular_and_bold(),
-        c: Canvas::new(1, 1), // swapped for the screen while chrome is drawn
-        page: None,
-        scroll: 0,
-        history: Vec::new(),
-        loading: None,
-        generation: 0,
-        status: String::new(),
-        editing: None,
-        keyboard: Keyboard::address(),
-        tx,
-        serial: 0,
-    };
-    println!("ladybird: starting (Ladybird HTML parser {})", env!("LADYBIRD_COMMIT"));
-    b.navigate(Location::Start, false);
+    // (the screen canvas is swapped in while chrome is drawn)
+    let mut b = Browser::new(Fonts::regular_and_bold(), Canvas::new(1, 1), tx);
+    let view = comp.add_view(b.view_rect());
+    comp.set_edge(view, if b.studio { Some(studio::edge) } else { None });
+    println!("ladybird: starting (Ladybird HTML parser {}){}", env!("LADYBIRD_COMMIT"), if b.studio { " in Studio" } else { "" });
+    if !b.studio {
+        b.navigate(Location::Start, false);
+    }
 
-    // What the compositor's layer shows: page, scroll it was painted around, typing.
-    let mut synced: Option<(u64, i32, bool)> = None;
+    // What the compositor's layer shows: page, scroll it was painted around, the view's rect.
+    let mut synced: Option<(u64, i32, Rect)> = None;
     let mut press: Option<(i32, i32)> = None; // a press that may become a tap
     let mut chrome = true;
     loop {
@@ -608,6 +831,17 @@ fn main() {
             Ok(e) if e.focus_gained() => {
                 chrome = true;
                 synced = None;
+                // a setting of Design may have changed while another application was in front
+                if fp::refresh() && b.studio != fp::studio::on() {
+                    b.studio = fp::studio::on();
+                    b.start = b.studio && b.page.as_ref().is_none_or(|p| p.location == Location::Start);
+                    if b.start {
+                        b.page = None;
+                    } else if b.page.is_none() {
+                        b.navigate(Location::Start, false);
+                    }
+                    comp.set_edge(view, if b.studio { Some(studio::edge) } else { None });
+                }
             }
             Ok(e) if e.kind == compositor::SCROLL => {
                 b.scroll = e.value;
@@ -623,10 +857,18 @@ fn main() {
                     b.keyboard.pressed = b.keyboard.key_at(e.x, e.y);
                     chrome |= b.keyboard.pressed.is_some();
                 }
+                if b.studio {
+                    b.pressed = b.press_at(e.x, e.y);
+                    chrome |= b.pressed.is_some();
+                }
             }
-            Ok(e) if e.kind == TOUCH_MOVE && e.code == compositor::SCROLLING => press = None,
+            Ok(e) if e.kind == TOUCH_MOVE && e.code == compositor::SCROLLING => {
+                press = None;
+                chrome |= b.pressed.take().is_some();
+            }
             Ok(e) if e.kind == TOUCH_UP => {
                 chrome |= b.keyboard.pressed.take().is_some();
+                chrome |= b.pressed.take().is_some();
                 if let Some((x, y)) = press.take().filter(|_| e.code != compositor::SCROLLING) {
                     b.scroll = comp.scroll(view);
                     b.tap(x, y);
@@ -640,17 +882,19 @@ fn main() {
             b.loaded(r);
             chrome = true;
         }
+        let rect = b.view_rect();
+        if synced.is_none_or(|s| s.2 != rect) {
+            // (the view first, so a page's first frame is never drawn over the start page's chrome)
+            comp.set_viewport(view, rect);
+            synced = None;
+            chrome = true;
+        }
         if chrome || b.loading.is_some() {
             comp.chrome(|c| b.draw_chrome(c));
             chrome = false;
         }
-        let editing = b.editing.is_some();
-        let key = (b.serial, b.scroll, editing);
-        if synced != Some(key) || band_at.is_some() {
-            if synced.map_or(true, |s| s.2 != editing) {
-                let bottom = if editing { KEYBOARD_TOP } else { H as i32 };
-                comp.set_viewport(view, Rect::new(0, TOOLBAR, W as i32, bottom));
-            }
+        let key = (b.serial, b.scroll, rect);
+        if !rect.is_empty() && (synced != Some(key) || band_at.is_some()) {
             let around = band_at.unwrap_or(b.scroll);
             let (layer, origin) = b.band(around, comp.take_layer(view));
             comp.set_layer(view, layer, origin, b.max_scroll());
