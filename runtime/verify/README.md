@@ -5,8 +5,7 @@ These proofs check that Runtime keeps clients apart when it routes touches, pixe
 ```sh
 cd runtime/verify
 cargo test --locked                                         # concrete regression scenarios (<1 s)
-cargo kani -Z stubbing -Z unstable-options --no-assertion-reach-checks \
-  -j 4 --output-format terse --cbmc-args --max-field-sensitivity-array-size 7  # all 63 Kani proofs
+KANI_JOBS=4 ./run_shard.sh all                              # all 56 Kani proofs
 ```
 
 ## What is proven
@@ -26,7 +25,7 @@ For every request any caller can send, and every point at which a service worker
 
 The proof is inductive. [proofs.rs](proofs.rs) shows that an invariant linking Runtime's state to the request cells holds after startup (`startup_establishes_invariant`), and is preserved by the startup diagnostics step (`startup_step_keeps_policy`), by every request across all 9 admitted callers × 6 operation groups (`subscribe`, `poll`, `forget`, `get`, `execute`, `other`), and by every worker completion step (`worker_step_keeps_policy`). So the policy holds after any number of steps, not only for bounded traces.
 
-To keep solver memory and runtime bounded, each request harness fixes the calling client and operation (9 callers × 6 operation groups, with `OPEN_APPS` `GET` split into `open_apps_focus` and `open_apps_non_focus`, plus 6 `core` harnesses and 2 generator equivalence meta-proofs = 63 proofs total) and initializes only the cells reachable by that caller via a compact non-aliasing `World` and constructive invariant generators (proven both valid/non-vacuous and complete/surjective onto `state_ok`/`client_ok`/`cell_ok` by `generator_validity_and_coverage` and `generator_completeness`). The model fails if Runtime touches any unreachable cell (`World::reachable` / compact `World::cell`) or mutates any other client (`others_untouched`), except `OPEN_APPS`'s `GET FOCUS` lock-screen `presenting()` sweep, where all 7 built-in apps' Display job slots and Display lane cells are explicitly included in the symbolic state and re-verified by `client_ok` and `world_cells_ok`.
+To keep solver memory and runtime bounded, each request harness fixes the calling client and operation (9 callers × 5 active operation groups, with `OPEN_APPS` `GET` split exhaustively into `open_apps_focus_presenting`, `open_apps_focus_fast`, and `open_apps_non_focus`, plus 1 symbolic-caller `other_ops_are_invalid` harness covering all 9 callers, 6 `core` harnesses, and 2 generator equivalence meta-proofs = 56 proofs total) and initializes only the cells reachable by that caller via a compact non-aliasing `World` and constructive invariant generators (proven both valid/non-vacuous and complete/surjective onto `state_ok`/`client_ok`/`cell_ok` by `generator_validity_and_coverage` and `generator_completeness`). The model fails if Runtime touches any unreachable cell (`World::reachable` / compact `World::cell`) or mutates any other client (`others_untouched`), except `OPEN_APPS`'s `GET FOCUS` lock-screen `presenting()` sweep, where all 7 built-in apps' Display job slots and Display lane cells are explicitly included in the symbolic state and re-verified by `job_ok` (paired with `others_untouched`) and `world_cells_ok`.
 
 There is one deliberate cross-app flow: every client's `STATUS` shows whether the stopwatch checkpoint could be read at startup (**DISK READY**), marked by `Out::stopwatch_checkpoint_loaded`.
 

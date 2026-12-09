@@ -546,50 +546,42 @@ pub fn state_ok(rt: &Runtime, w: &World) -> bool {
         && !(rt.startup.disk_pending && rt.startup.disk_reason_pending)
 }
 
+/// Per-job invariant shared by `single_client_ok` and `OPEN_APPS GET FOCUS`
+/// built-in Display slot checks.
+pub fn job_ok(job: &Job, who: u32, slot: usize) -> bool {
+    let lane_ok = if who == FILES_BRIDGE {
+        job.lane == 0 || (slot == job_slot(APPSTORE) && job.lane == STORAGE_LANE)
+    } else {
+        job.lane == 0 || (slot >= 2 && job.lane == slot as u32 + 3)
+    };
+    let origin_ok = job.result.origin == Origin::Runtime || job.result.origin == Origin::App(who);
+    lane_ok && origin_ok
+}
+
 /// Each pending job points at its own lane and holds only this client's data,
 /// and each active non-contact stream implies its backing service is in `inventory`.
 pub fn single_client_ok(c: &Client, who: u32, inventory: u32) -> bool {
+    let mut ok = true;
+    let mut slot = 0;
+    while slot < 7 {
+        ok &= job_ok(&c.jobs[slot], who, slot);
+        slot += 1;
+    }
     if who == FILES_BRIDGE {
         let mut idx = 0;
         while idx < STREAMS {
-            if c.streams[idx].id != 0 {
-                return false;
-            }
+            ok &= c.streams[idx].id == 0;
             idx += 1;
         }
-        let appstore_slot = job_slot(APPSTORE);
-        let mut slot = 0;
-        while slot < 7 {
-            let job = &c.jobs[slot];
-            let lane_ok = job.lane == 0 || (slot == appstore_slot && job.lane == STORAGE_LANE);
-            let origin_ok =
-                job.result.origin == Origin::Runtime || job.result.origin == Origin::App(FILES_BRIDGE);
-            if !lane_ok || !origin_ok {
-                return false;
-            }
-            slot += 1;
-        }
-        return true;
-    }
-    let mut slot = 0;
-    while slot < 7 {
-        let job = &c.jobs[slot];
-        let lane_ok = job.lane == 0 || (slot >= 2 && job.lane == slot as u32 + 3);
-        let origin_ok = job.result.origin == Origin::Runtime || job.result.origin == Origin::App(who);
-        if !lane_ok || !origin_ok {
-            return false;
-        }
-        slot += 1;
+        return ok;
     }
     let mut idx = 1;
     while idx < STREAMS {
         let s = &c.streams[idx];
-        if s.id != 0 && inventory & (1 << component(STREAM_KEYS[idx])) == 0 {
-            return false;
-        }
+        ok &= s.id == 0 || inventory & (1 << component(STREAM_KEYS[idx])) != 0;
         idx += 1;
     }
-    true
+    ok
 }
 
 pub fn client_ok(rt: &Runtime, who: u32) -> bool {

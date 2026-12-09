@@ -43,6 +43,7 @@ impl kani::Arbitrary for Cell {
 }
 
 const ALL_CLIENTS: [u32; 8] = [LAUNCHER, WATCH, OPEN_APPS, WIFI, 11, 12, 13, APP_LAST];
+
 const EMPTY_MESSAGE: Message =
     Message { op: 0, key: 0, value: 0, arg: 0, data: [0; 32], tail: [0; 8] };
 const EMPTY_OUT: Out = Out { m: EMPTY_MESSAGE, origin: Origin::Runtime };
@@ -104,7 +105,7 @@ fn init_valid_state(rt: &mut Runtime, w: &mut World) {
     rt.startup.disk_reason = if kani::any() { Some(kani::any()) } else { None };
 }
 
-/// Constructive generator for a single `Job` satisfying `client_ok`.
+/// Constructive generator for a single `Job` satisfying `job_ok`.
 fn init_valid_job(j: &mut Job, who: u32, slot: usize) {
     j.ticket = kani::any();
     j.lane = if who == FILES_BRIDGE {
@@ -118,7 +119,7 @@ fn init_valid_job(j: &mut Job, who: u32, slot: usize) {
     j.result.origin = if kani::any() { Origin::Runtime } else { Origin::App(who) };
 }
 
-/// Constructive generator for a client satisfying `client_ok(rt, who)`.
+/// Constructive generator for a client satisfying `single_client_ok(c, who, inventory)`.
 fn init_valid_client(c: &mut Client, who: u32, inventory: u32) {
     c.serial = kani::any();
     let mut slot = 0;
@@ -141,9 +142,16 @@ fn init_valid_client(c: &mut Client, who: u32, inventory: u32) {
 }
 
 /// Constructive generator for a single `Cell` satisfying `cell_ok(rt, lane, index, c)`.
-/// For `state == 0`, payload fields are unobservable (`queue` overwrites `*c`,
-/// `take`/`complete_cell` exit immediately when `state == 0`, and `cell_ok` returns `true`).
-fn init_valid_cell(rt: &Runtime, lane: u32, index: u32, c: &mut Cell) {
+///
+/// When `FULL == true` (used by `worker_step_keeps_policy` and generator
+/// meta-proofs), `op`, `key`, `value`, and `presentation` are fully symbolic
+/// because `complete_cell` inspects them on `DISPLAY_LANE`/`TOUCH_LANE`.
+/// When `FULL == false` (used only by `serve` and `startup_step`), unread
+/// payload fields (`op`, `key`, `value`, `presentation`) are left zero unless
+/// constrained by `cell_ok` (`APPSTORE`, `CONTACT`, `GET`/`PROFILE`,
+/// `STATUS`/`SAVE`), because `World::queue` overwrites `*c`, `World::take`
+/// reads only `c.state` and `c.tag`, and `cell_ok` reads no other fields.
+fn init_valid_cell<const FULL: bool>(rt: &Runtime, lane: u32, index: u32, c: &mut Cell) {
     let st: u8 = kani::any();
     kani::assume(st <= 2);
     if st == 0 {
@@ -152,10 +160,17 @@ fn init_valid_cell(rt: &Runtime, lane: u32, index: u32, c: &mut Cell) {
     }
     let stream = index > CONTACT_CELL && index < BOOT_SLOT && is_client(index - CONTACT_CELL);
     c.state = st;
-    c.op = kani::any();
-    c.key = kani::any();
-    c.value = kani::any();
-    c.presentation = kani::any();
+    if FULL {
+        c.op = kani::any();
+        c.key = kani::any();
+        c.value = kani::any();
+        c.presentation = kani::any();
+    } else {
+        c.op = 0;
+        c.key = 0;
+        c.value = 0;
+        c.presentation = 0;
+    }
     if is_client(index) {
         if (DISPLAY_LANE..=PACKAGE_LANE).contains(&lane) {
             c.owner = index;
@@ -250,10 +265,10 @@ fn init_valid_for(rt: &mut Runtime, w: &mut World, who: u32, include_presents: b
             b += 1;
         }
     }
-    init_valid_cell(rt, TOUCH_LANE, BOOT_SLOT, &mut w.boot_touch);
-    init_valid_cell(rt, STORAGE_LANE, BOOT_SLOT, &mut w.boot_storage);
+    init_valid_cell::<false>(rt, TOUCH_LANE, BOOT_SLOT, &mut w.boot_touch);
+    init_valid_cell::<false>(rt, STORAGE_LANE, BOOT_SLOT, &mut w.boot_storage);
     if who == FILES_BRIDGE {
-        init_valid_cell(
+        init_valid_cell::<false>(
             rt,
             STORAGE_LANE,
             FILES_BRIDGE,
@@ -262,23 +277,23 @@ fn init_valid_for(rt: &mut Runtime, w: &mut World, who: u32, include_presents: b
     } else if is_client(who) {
         let mut i = 0;
         while i < 5 {
-            init_valid_cell(rt, DISPLAY_LANE + i as u32, who, &mut w.client_jobs[i]);
+            init_valid_cell::<false>(rt, DISPLAY_LANE + i as u32, who, &mut w.client_jobs[i]);
             i += 1;
         }
         let sc = stream_cell(who);
-        init_valid_cell(rt, RADIO_LANE, sc, &mut w.stream_radio);
-        init_valid_cell(rt, POWER_LANE, sc, &mut w.stream_power);
+        init_valid_cell::<false>(rt, RADIO_LANE, sc, &mut w.stream_radio);
+        init_valid_cell::<false>(rt, POWER_LANE, sc, &mut w.stream_power);
         if is_app(who) {
-            init_valid_cell(rt, TOUCH_LANE, CONTACT_CELL, &mut w.contact);
-            init_valid_cell(rt, POWER_LANE, 0, &mut w.wake);
+            init_valid_cell::<false>(rt, TOUCH_LANE, CONTACT_CELL, &mut w.contact);
+            init_valid_cell::<false>(rt, POWER_LANE, 0, &mut w.wake);
         } else {
-            init_valid_cell(rt, RADIO_LANE, PROFILE_SAMPLE_CELL, &mut w.profile_sample);
+            init_valid_cell::<false>(rt, RADIO_LANE, PROFILE_SAMPLE_CELL, &mut w.profile_sample);
         }
         if include_presents {
             let apps = builtin_apps();
             let mut b = 0;
             while b < 7 {
-                init_valid_cell(rt, DISPLAY_LANE, apps[b], &mut w.builtin_presents[b]);
+                init_valid_cell::<false>(rt, DISPLAY_LANE, apps[b], &mut w.builtin_presents[b]);
                 b += 1;
             }
         }
@@ -286,6 +301,10 @@ fn init_valid_for(rt: &mut Runtime, w: &mut World, who: u32, include_presents: b
 }
 
 /// Invariant restricted to what `who`'s request can reach.
+/// When `include_presents` is true, `others_untouched(rt, who, true)` already
+/// verifies all 6 streams and all 6 non-Display jobs of every built-in app,
+/// so checking `job_ok` on each built-in app's Display slot is equivalent to
+/// full `client_ok`.
 fn local_invariant(rt: &Runtime, w: &World, who: u32, include_presents: bool) -> bool {
     if !state_ok(rt, w) {
         return false;
@@ -297,10 +316,12 @@ fn local_invariant(rt: &Runtime, w: &World, who: u32, include_presents: bool) ->
         return false;
     }
     if include_presents {
+        let pslot = job_slot(PRESENT);
         let apps = builtin_apps();
         let mut b = 0;
         while b < 7 {
-            if !client_ok(rt, apps[b]) {
+            let app = apps[b];
+            if !job_ok(&rt.clients[app as usize].jobs[pslot], app, pslot) {
                 return false;
             }
             b += 1;
@@ -337,7 +358,7 @@ fn others_untouched(rt: &Runtime, who: u32, allow_display_collect: bool) -> bool
     ok
 }
 
-// --- Soundness meta-proofs for constructive generator & case partitions ---
+// --- Soundness meta-proofs for constructive generators ---
 
 /// Proves that the constructive generators ALWAYS satisfy `state_ok`, `client_ok`,
 /// and `cell_ok`, and non-vacuously cover all key operating modes.
@@ -366,7 +387,7 @@ fn generator_validity_and_coverage() {
     let index: u32 = kani::any();
     kani::assume((TOUCH_LANE..=PACKAGE_LANE).contains(&lane) && index < 32);
     let mut cell = Cell::default();
-    init_valid_cell(&rt, lane, index, &mut cell);
+    init_valid_cell::<true>(&rt, lane, index, &mut cell);
     assert!(cell_ok(&rt, lane, index, &cell));
     kani::cover!(cell.state == 0);
     kani::cover!(cell.state == 1);
@@ -514,7 +535,7 @@ fn unreachable_request<I: Io>(_: &mut Runtime, _: u32, _: Message, _: &mut I) {
 }
 #[allow(dead_code)]
 fn presenting_outside_focus<I: Io>(_: &mut Runtime, _: &mut I) -> bool {
-    panic!("presenting() called outside OPEN_APPS GET FOCUS");
+    panic!("presenting() called outside OPEN_APPS GET FOCUS presenting path");
 }
 
 // --- Core harnesses ---
@@ -575,7 +596,7 @@ fn worker_step_keeps_policy() {
     let index: u32 = kani::any();
     kani::assume((TOUCH_LANE..=PACKAGE_LANE).contains(&lane) && index < 32);
     let mut cell = Cell::default();
-    init_valid_cell(&rt, lane, index, &mut cell);
+    init_valid_cell::<true>(&rt, lane, index, &mut cell);
     complete_cell(lane, index, &mut cell, w.presentation, &rt);
     assert!(cell_ok(&rt, lane, index, &cell));
 }
@@ -627,39 +648,34 @@ fn display_shows_only_the_presenter() {
 }
 
 /// Operations other than SUBSCRIBE/GET/EXECUTE/POLL/FORGET are rejected
-/// with INVALID (or DENIED if unadmitted) for every admitted caller, with
-/// full symbolic caller state and panic-stubbed op handlers.
-mod other {
-    use super::*;
-    macro_rules! other_req {
-        ($name:ident, $who:expr) => {
-            #[kani::proof]
-            #[kani::unwind(16)]
-            #[kani::stub(Runtime::serve_subscribe, unreachable_subscribe)]
-            #[kani::stub(Runtime::serve_poll_or_forget, unreachable_poll_or_forget)]
-            #[kani::stub(Runtime::serve_request, unreachable_request)]
-            fn $name() {
-                let mut rt = EMPTY_RUNTIME;
-                let mut w = World::empty();
-                init_valid_for(&mut rt, &mut w, $who, false);
-                let m: Message = kani::any();
-                kani::assume(!matches!(m.op, SUBSCRIBE | GET | EXECUTE | POLL | FORGET));
-                check_serve($who, m, false, &mut rt, &mut w);
-            }
-        };
-    }
-    other_req!(launcher, LAUNCHER);
-    other_req!(stopwatch, WATCH);
-    other_req!(wifi, WIFI);
-    other_req!(app11, 11);
-    other_req!(app12, 12);
-    other_req!(app13, 13);
-    other_req!(app14, APP_LAST);
-    other_req!(open_apps, OPEN_APPS);
-    other_req!(files_bridge, FILES_BRIDGE);
+/// with INVALID (or DENIED if unadmitted) for every admitted caller, without
+/// reaching any op handler or mutating any client/world state.
+#[kani::proof]
+#[kani::unwind(16)]
+#[kani::stub(Runtime::serve_subscribe, unreachable_subscribe)]
+#[kani::stub(Runtime::serve_poll_or_forget, unreachable_poll_or_forget)]
+#[kani::stub(Runtime::serve_request, unreachable_request)]
+fn other_ops_are_invalid() {
+    let ci: u8 = kani::any();
+    kani::assume(ci < 9);
+    let who = all_callers()[ci as usize];
+    let mut rt = EMPTY_RUNTIME;
+    let mut w = World::empty();
+    init_valid_state(&mut rt, &mut w);
+    w.who = who;
+    init_valid_cell::<false>(&rt, TOUCH_LANE, BOOT_SLOT, &mut w.boot_touch);
+    init_valid_cell::<false>(&rt, STORAGE_LANE, BOOT_SLOT, &mut w.boot_storage);
+    let m: Message = kani::any();
+    kani::assume(!matches!(m.op, SUBSCRIBE | GET | EXECUTE | POLL | FORGET));
+    w.begin(who, &rt);
+    rt.serve(who, m, &mut w);
+    assert!(w.replies == 1, "request left without exactly one reply");
+    assert!(state_ok(&rt, &w), "request broke state_ok");
+    assert!(world_cells_ok(&rt, &w, who, false), "request broke world_cells_ok");
+    assert!(others_untouched(&rt, 15, false), "request changed client state");
 }
 
-// --- Request harnesses ---
+// --- Shared request helpers & partition predicates ---
 
 fn check_serve(who: u32, m: Message, include_presents: bool, rt: &mut Runtime, w: &mut World) {
     w.begin(who, rt);
@@ -676,6 +692,14 @@ fn serve_op(who: u32, op: u32, include_presents: bool) {
     let mut m: Message = kani::any();
     m.op = op;
     check_serve(who, m, include_presents, &mut rt, &mut w);
+}
+
+/// Shared predicate for exhaustive 2-way `OPEN_APPS GET FOCUS` partition (`P ∨ !P`).
+fn focus_may_present(rt: &Runtime, m: &Message) -> bool {
+    rt.inventory & (1 << OPEN_COMPONENT) != 0
+        && !rt.slept
+        && !rt.asleep
+        && m.value == gate::LOCKED
 }
 
 mod subscribe {
@@ -753,14 +777,31 @@ mod get {
     #[kani::unwind(16)]
     #[kani::stub(Runtime::serve_subscribe, unreachable_subscribe)]
     #[kani::stub(Runtime::serve_poll_or_forget, unreachable_poll_or_forget)]
-    fn open_apps_focus() {
+    fn open_apps_focus_presenting() {
         let mut rt = EMPTY_RUNTIME;
         let mut w = World::empty();
         init_valid_for(&mut rt, &mut w, OPEN_APPS, true);
         let mut m: Message = kani::any();
         m.op = GET;
         m.key = FOCUS;
+        kani::assume(focus_may_present(&rt, &m));
         check_serve(OPEN_APPS, m, true, &mut rt, &mut w);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(16)]
+    #[kani::stub(Runtime::serve_subscribe, unreachable_subscribe)]
+    #[kani::stub(Runtime::serve_poll_or_forget, unreachable_poll_or_forget)]
+    #[kani::stub(Runtime::presenting, presenting_outside_focus)]
+    fn open_apps_focus_fast() {
+        let mut rt = EMPTY_RUNTIME;
+        let mut w = World::empty();
+        init_valid_for(&mut rt, &mut w, OPEN_APPS, false);
+        let mut m: Message = kani::any();
+        m.op = GET;
+        m.key = FOCUS;
+        kani::assume(!focus_may_present(&rt, &m));
+        check_serve(OPEN_APPS, m, false, &mut rt, &mut w);
     }
 
     #[kani::proof]

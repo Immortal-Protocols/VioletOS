@@ -70,9 +70,15 @@ jobs:
             -Cpanic=abort -Copt-level=s -Dwarnings build/ci/runtime.rs -o build/ci/runtime-armv7a.a
 
   proofs:
-    name: Kani proofs
+    name: Kani proofs (${{ matrix.shard }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # Balanced 6-shard matrix; `core-sub` also runs `./run_shard.sh check`
+        # against `cargo kani list` to guarantee 100% harness coverage.
+        shard: [core-sub, forget, get, execute, poll-a, poll-b]
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -92,12 +98,4 @@ jobs:
           cargo kani setup
       - name: Prove the Runtime policy
         working-directory: runtime/verify
-        run: |
-          # --no-assertion-reach-checks avoids CBMC --json-ui serializing ~250 MiB
-          # of discarded reachability traces per passing harness while keeping all
-          # assertions, panics, bounds/overflow/unwinding checks, and kani::cover!
-          # active. --max-field-sensitivity-array-size 7 keeps [u8; 32] and
-          # [Client; 15] compact during symex with full bit-blasted array semantics.
-          cargo kani -Z stubbing -Z unstable-options --no-assertion-reach-checks \
-            -j "$KANI_JOBS" --output-format terse \
-            --cbmc-args --max-field-sensitivity-array-size 7
+        run: bash ./run_shard.sh "${{ matrix.shard }}"
