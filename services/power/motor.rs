@@ -612,7 +612,8 @@ mod tests {
     }
 
     /// A PMIC as the reads find it: APIDs 0x94..=0x9c GPIO_LV, the PON at
-    /// 0x8e (TYPE 0x01) beyond, GPIO9 output low and enabled.
+    /// 0x8e (TYPE 0x01) beyond, GPIO9 enabled at a low level with MODE_CTL
+    /// 0x10 (as the build before 9 December left it: an input).
     fn pm6125(apid: u8, reg: u8) -> Option<u8> {
         match (apid, reg) {
             (FIRST_GPIO..=MOTOR, REG_TYPE) => Some(TYPE_GPIO),
