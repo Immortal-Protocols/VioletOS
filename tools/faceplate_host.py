@@ -298,13 +298,14 @@ class Session:
 
 # ---------------------------------------------------------------- comparison
 
-def compare(scene, raw, reference, out):
+def compare(scene, raw, reference, out, picture=None):
     """Measure a native picture against the handoff: flat colours, the edges of boxes,
     and where text and pictures stand. Returns a record and writes the pair."""
     from PIL import Image, ImageChops, ImageDraw
     native = Image.frombytes("RGBA", (W, H), raw, "raw", "BGRA").convert("RGB")
-    ref = Image.open(reference / f"{scene}.png").convert("RGB")
-    info = json.loads((reference / f"{scene}.json").read_text())
+    picture = picture or scene
+    ref = Image.open(reference / f"{picture}.png").convert("RGB")
+    info = json.loads((reference / f"{picture}.json").read_text())
     below = (0, BAND, W, H)
     difference = ImageChops.difference(ref.crop(below), native.crop(below))
     # (as every earlier run measured it, so the figures stay comparable: the difference seen
@@ -496,8 +497,15 @@ def scenes():
     sys.path.insert(0, str(here))
     table = {}
     for file in sorted(here.glob("faceplate_scenes*.py")):
-        table.update(importlib.import_module(file.stem).SCENES)
+        module = importlib.import_module(file.stem)
+        table.update(module.SCENES)
+        # a scene the handoff has no picture of under its own name is measured on the one named
+        REFERENCE_OF.update(getattr(module, "REFERENCE", {}))
     return table
+
+
+# scene -> the handoff picture it is measured on, when that is not its own name
+REFERENCE_OF = {}
 
 
 def main():
@@ -525,7 +533,8 @@ def main():
     skipped, failed = [], []
     for name in wanted:
         # a picture withdrawn by a later round of the design: nothing to measure against
-        if not (reference / f"{name}.png").exists() or not (reference / f"{name}.json").exists():
+        picture = REFERENCE_OF.get(name, name)
+        if not (reference / f"{picture}.png").exists() or not (reference / f"{picture}.json").exists():
             print(f"{name}: skipped, the reference has no picture of it (withdrawn)")
             results.pop(name, None)
             skipped.append(name)
@@ -550,7 +559,7 @@ def main():
                 session.close()
             for left in list(Session.live):
                 left.close()
-        record = compare(name, raw, reference, OUT)
+        record = compare(name, raw, reference, OUT, picture)
         results[name] = record
         print(f"{name}: {record['equal_pixels_pct']}% equal ({record['near_pixels_pct']}% within {NEAR}) · edges {record['edges']} · colours {record['flat_colours']} · placed {record['placed']}"
               + (" · REFERENCE DEFECT" if "reference_defect" in record else ""))
