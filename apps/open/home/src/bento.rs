@@ -34,12 +34,20 @@ const DECK: f32 = WIDTH - 2.0 * layout::MARGIN;
 const STEP: f32 = (DECK + layout::SEAM) / layout::COLS_COMPACT;
 /// (9 Dec, the owner: "redesign the top bar to search stuff with the suggested apps, cleaner and in our
 /// style"; faceplate 735a42b os/looks.css `.os-sgroup`, `.os-sugg`, `.os-srow`, `.os-saskkey`) search in
-/// Studio: 20 under the 52 field the group's line (14/20, 44 % ink), 8 under it one card of four
-/// applications (picture over name) or the rows that match (64 high, 4 apart), and the agent's black key
-/// 16 under them (63 high, corner 19)
+/// Studio: 20 under the 52 field the group's line (14/20, 44 % ink), 12 under it (its margin 8 and the
+/// page's gap 4) one card of four applications (picture over name) or the rows that match (64 high, 4
+/// apart), and the agent's black key 20 under them (the gap 4 and its margin 16; 63 high, corner 19).
+/// (9 Dec, measured in the page: the card 144 to 260, 18 8 14 in; each application a key 80 by 84, 4 in,
+/// its picture's box 44 high with the 32 picture in its middle, the name 10 under the box)
 const S_LABEL_Y: f32 = FIELD_Y + 52.0 + 20.0;
-const S_BODY_Y: f32 = S_LABEL_Y + 28.0;
-const S_CARD_H: f32 = 98.0;
+const S_BODY_Y: f32 = S_LABEL_Y + 32.0;
+const S_CARD_H: f32 = 116.0;
+/// An application in the card: its key's top in the card, its height, its picture's and its name's tops
+/// in the key.
+const S_APP_TOP: f32 = 18.0;
+const S_APP_H: f32 = 84.0;
+const S_APP_PICTURE: f32 = 10.0;
+const S_APP_NAME: f32 = 58.0;
 const S_ROW_H: f32 = 64.0;
 const S_ROWS: usize = 5;
 const S_KEY_H: f32 = 63.0;
@@ -614,7 +622,7 @@ impl Home {
     fn result_at(&self, row: usize) -> Rect {
         if fp::studio::on() {
             return if self.query.trim().is_empty() {
-                fp::bounds(layout::MARGIN + 8.0 + row as f32 * (DECK - 16.0) / 4.0, S_BODY_Y + 8.0, (DECK - 16.0) / 4.0, S_CARD_H - 16.0)
+                fp::bounds(layout::MARGIN + 8.0 + row as f32 * (DECK - 16.0) / 4.0, S_BODY_Y + S_APP_TOP, (DECK - 16.0) / 4.0, S_APP_H)
             } else {
                 fp::bounds(layout::MARGIN, S_BODY_Y + row as f32 * (S_ROW_H + 4.0), DECK, S_ROW_H)
             };
@@ -1408,10 +1416,10 @@ impl Home {
                 if pressed {
                     canvas.round_rect(r, 16.0 * fp::SCALE, PRESSED);
                 }
-                crate::tile::draw_picture(canvas, &title, picture(&state.apps[i].name), 0, x + (w - 32.0) / 2.0, y + 6.0, 32.0, (fp::Hold::Centre, fp::Hold::Grid), INK, None);
+                crate::tile::draw_picture(canvas, &title, picture(&state.apps[i].name), 0, x + (w - 32.0) / 2.0, y + S_APP_PICTURE, 32.0, (fp::Hold::Centre, fp::Hold::Grid), INK, None);
                 canvas.set_clip(visible.intersect(r));
                 let tw = self.fonts.width(body, &title).min(w - 8.0);
-                self.fonts.label(canvas, body, &title, x + (w - tw) / 2.0, y + 6.0 + 32.0 + 10.0, INK);
+                self.fonts.label(canvas, body, &title, x + (w - tw) / 2.0, y + S_APP_NAME, INK);
                 canvas.set_clip(visible);
             } else {
                 canvas.round_rect(r, 23.0 * fp::SCALE, if pressed { 0xFFE8E8E8 } else { TILE });
@@ -1441,7 +1449,7 @@ impl Home {
 
     fn ask(&self, count: usize) -> Rect {
         if fp::studio::on() {
-            let top = if count == 0 { S_BODY_Y } else { S_BODY_Y + count as f32 * (S_ROW_H + 4.0) - 4.0 + 16.0 };
+            let top = S_BODY_Y + count as f32 * (S_ROW_H + 4.0) + 16.0;
             return fp::bounds(layout::MARGIN, top, DECK, S_KEY_H);
         }
         fp::bounds(
