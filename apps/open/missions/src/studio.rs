@@ -38,10 +38,15 @@ use violet::{
 };
 
 const NAMES: [&str; 3] = ["Missions", "Leaderboard", "Built"];
-/// The places' container: 56 high, 24 over the bottom edge; what scrolls stands above it.
-const FOOT: f32 = 800.0 - 24.0 - studio::PLACES_H;
-/// A page with keys at its foot: two keys 63 high a point apart, 24 over the bottom edge.
-const KEYS_TOP: f32 = 800.0 - 24.0 - 63.0 - 1.0 - 63.0;
+/// (9 Dec, the owner: "the bottom padding from buttons is not the same as the left and right";
+/// faceplate aa0385b, one rule for every foot in Studio) the places and the keys at the foot stand
+/// 12 from the screen's sides and 12 from its bottom; keys one over the other 4 apart.
+const SIDE: f32 = studio::FOOT_SIDE;
+const KEYS_GAP: f32 = 4.0;
+/// The places' container: 56 high, 12 over the bottom edge; what scrolls stands above it.
+const FOOT: f32 = 800.0 - studio::FOOT_BOTTOM - studio::PLACES_H;
+/// A page with keys at its foot: two keys 63 high, 4 apart, 12 over the bottom edge.
+const KEYS_TOP: f32 = 800.0 - studio::FOOT_BOTTOM - 63.0 - KEYS_GAP - 63.0;
 const KEY_H: f32 = 63.0;
 /// How far over its foot what scrolls fades (`--studio-foot-mask`, faceplate e5e53c9).
 const FADE: f32 = fp::studio::FOOT_EDGE;
@@ -52,11 +57,15 @@ const SOFT_ON_WHITE: Color = 0xFF707070;
 const SOFT_ON_TILE: Color = 0xFF6A6A6A;
 const FAINT_ON_WHITE: Color = 0xFF8F8F8F;
 const FAINTER: Color = 0xFFA3A3A3;
-/// The page's header: its name, the figure, what the figure counts; rows begin at 272.
-const NAME_TOP: f32 = 60.0; // (9 Dec, the owner: every first page's name at the Recorder's and Notes' height; faceplate c77c259 interactions.studioTitle)
-const FIGURE_TOP: f32 = 126.0;
-const SAY_TOP: f32 = 196.0;
-const ROWS_TOP: f32 = 272.0;
+/// The page's header: its name, the figure, what the figure counts; rows begin at 284.
+/// (9 Dec, the owner: every first page's name at the Recorder's and Notes' height; faceplate
+/// c77c259 interactions.studioTitle) the name 12 lower, and all under it with it (owner-missions,
+/// owner-mission-page, owner-missions-board and -built at aa0385b: the figure 132, its line 209,
+/// the first row 284)
+const NAME_TOP: f32 = 60.0;
+const FIGURE_TOP: f32 = 138.0;
+const SAY_TOP: f32 = 208.0;
+const ROWS_TOP: f32 = 284.0;
 /// The scroll's padding at its foot.
 const PAD_FOOT: f32 = 56.0;
 /// The right of a row: its picture 30 in from the row's edge.
@@ -115,9 +124,16 @@ fn tab_label(cv: &mut Canvas, f: &Typography, style: Style, text: &str, x: f32, 
     at - x
 }
 
-/// Words in the plain size at (x, top), shortened to `w`.
+/// Words in the plain size at (x, top): one line, cut with … to `w` (9 Dec, the owner: "long
+/// names: instead of wrapping and the pill getting larger, add … at the end").
 fn words(cv: &mut Canvas, f: &Typography, text: &str, x: f32, top: f32, w: f32, ink: Color) {
-    f.label(cv, body(), &f.fit(body(), text, w), x, top, ink);
+    fp::parts::one_line(cv, f, body(), text, x, top, w, ink);
+}
+
+/// The room of a row's words beside its picture (`.ms-row`: 32 in, 30 from its end, 16 to the
+/// picture): 344 less those and the picture's width.
+fn room(picture: f32) -> f32 {
+    360.0 - 2.0 * studio::EDGE - studio::IN - 30.0 - 16.0 - picture
 }
 
 /// Words broken into lines no wider than `w` (the browser's greedy break at spaces; two points
@@ -148,7 +164,6 @@ enum Hit {
     Join,
     Take(u64),
     NotNow,
-    Share,
 }
 
 enum Body {
@@ -160,8 +175,8 @@ enum Body {
     Off(String),
     /// You, before your GitHub name is known: the field (its words wrapped).
     Join(Vec<String>),
-    /// What is built: its name (wrapped) and kind.
-    Done(Vec<String>, &'static str),
+    /// What is built: its name (one line) and kind.
+    Done(String, &'static str),
     /// A mission taken on, in progress: the agent's ring.
     Going(u64),
     /// A mission's box: its label in its colour, its words, and the mission's picture.
@@ -203,7 +218,6 @@ struct Page {
     /// How much of the screen scrolls (down to the foot or the keys).
     view: f32,
     keys: Vec<Key>,
-    share: bool,
     /// A group's name was the last thing laid out: the next row begins right under it.
     fresh: bool,
 }
@@ -212,7 +226,7 @@ impl Page {
     fn new(f: &Typography, name: String, figure: (String, &'static str), say: String, view: f32) -> Self {
         let say = wrap(f, body(), &say, 360.0 - 2.0 * studio::EDGE);
         let height = ROWS_TOP + 20.0 * (say.len().max(1) - 1) as f32;
-        Page { name, figure, say, groups: Vec::new(), rows: Vec::new(), height, view, keys: Vec::new(), share: false, fresh: true }
+        Page { name, figure, say, groups: Vec::new(), rows: Vec::new(), height, view, keys: Vec::new(), fresh: true }
     }
     /// A group's name (and See all) after the last row; the rows that follow begin under it.
     fn group(&mut self, text: &'static str, see_all: Option<usize>) -> f32 {
@@ -492,12 +506,8 @@ impl App {
             }
         }
         p.group("Completed", None);
-        let mut row = |name: &str, kind: &'static str| {
-            // the words beside the disc: 282 less the disc (44) and the gap (16)
-            let lines = wrap(f, body(), name, 282.0 - 44.0 - 16.0);
-            let h = studio::ROW_H.max(20.0 * (lines.len() + 1) as f32);
-            p.row(h, Body::Done(lines, kind), None, TILE);
-        };
+        // (9 Dec) a name too long for its row is cut with …: the row never grows
+        let mut row = |name: &str, kind: &'static str| p.row(studio::ROW_H, Body::Done(name.to_string(), kind), None, TILE);
         for m in &done {
             row(&m.name, m.kind);
         }
@@ -518,8 +528,8 @@ impl App {
         // already taken on is being built: its title says so, and its key opens the agent
         let going = self.is_taken(m);
         let title = if going { format!("Building {}.", m.name) } else { format!("Take on {}.", m.name) };
+        // (9 Dec, the owner: "Missions: remove the share key"; faceplate aa0385b) nothing at the top right
         let mut p = Page::new(f, title, (worth, "pt"), format!("{} · {}", m.kind, m.size), KEYS_TOP);
-        p.share = true;
         let boxed = |label, ink, text: &str, icon: Option<&'static str>| {
             let w = 282.0 - if icon.is_some() { 34.0 + 16.0 } else { 0.0 };
             let lines = wrap(f, body(), text, w);
@@ -531,7 +541,7 @@ impl App {
         let (h, b) = boxed("Goal", studio::GOAL, &m.builds, None);
         p.row(h, b, None, TILE);
         p.keys.push(Key { y: KEYS_TOP, word: if going { "Open Violet" } else { "Build with Violet" }, dark: true, ring: true, hit: Hit::Take(number) });
-        p.keys.push(Key { y: KEYS_TOP + KEY_H + 1.0, word: "Not now", dark: false, ring: false, hit: Hit::NotNow });
+        p.keys.push(Key { y: KEYS_TOP + KEY_H + KEYS_GAP, word: "Not now", dark: false, ring: false, hit: Hit::NotNow });
         p.end()
     }
 
@@ -540,7 +550,7 @@ impl App {
         let mut list: Vec<&Mission> = self.open_of(KINDS[k]).collect();
         list.sort_by_key(|m| std::cmp::Reverse(m.points.unwrap_or(0)));
         let total: u32 = list.iter().filter_map(|m| m.points).sum();
-        let top = 800.0 - 24.0 - KEY_H;
+        let top = 800.0 - studio::FOOT_BOTTOM - KEY_H;
         let mut p = Page::new(f, KINDS[k].into(), (data::pts(total), "pt"), format!("points open in {} missions", list.len()), top);
         for m in list {
             p.row(studio::ROW_H, Body::Mission(m.number), Some(Hit::Mission(m.number)), TILE);
@@ -581,11 +591,6 @@ impl App {
         cv.shifted(dy, |cv| self.content(cv, f, &p, o, pressed));
         cv.set_clip(clip);
         fade(cv, p.view);
-        if p.share {
-            let on = pressed == Some(Hit::Share);
-            cv.circle(326.0 * SCALE, 62.0 * SCALE, 22.0 * SCALE, if on { PRESSED } else { TILE });
-            pic::share(cv, 317.0, 53.0, INK);
-        }
         for k in &p.keys {
             self.key(cv, f, k, pressed == Some(k.hit));
         }
@@ -635,10 +640,10 @@ impl App {
         let (x, w, h) = (studio::EDGE, 360.0 - 2.0 * studio::EDGE, r.h);
         studio::tile(cv, x, y, w, h, if pressed { PRESSED } else { r.fill });
         let left = x + studio::IN;
-        let lines = |cv: &mut Canvas, list: &[(&str, Color)], at: f32| {
+        let lines = |cv: &mut Canvas, list: &[(&str, Color)], at: f32, w: f32| {
             let top = y + ((h - 20.0 * list.len() as f32) / 2.0).round();
             for (n, (text, ink)) in list.iter().enumerate() {
-                words(cv, f, text, at, top + 20.0 * n as f32, 360.0 - at - 50.0, *ink);
+                words(cv, f, text, at, top + 20.0 * n as f32, w, *ink);
             }
         };
         let mid = |side: f32| y + ((h - side) / 2.0).round();
@@ -647,7 +652,7 @@ impl App {
                 let Some(m) = self.get(*n) else { return };
                 let worth = m.points.map_or(String::new(), |p| format!("+{} pt · ", data::pts(p)));
                 let second = format!("{worth}{}{}", m.size, if self.is_taken(m) { " · taken on" } else { "" });
-                lines(cv, &[(&m.name, INK), (&second, INK)], left);
+                lines(cv, &[(&m.name, INK), (&second, INK)], left, room(34.0));
                 pic::icon(cv, m.icon, PIC_X - 34.0, mid(34.0), 34.0, INK);
             }
             Body::Person(i, you) => {
@@ -661,21 +666,19 @@ impl App {
             }
             Body::Off(name) => {
                 self.place_figure(cv, f, "\u{2013}", y, INK);
-                lines(cv, &[(&format!("@{name}"), INK), ("Your first merge puts you here", INK)], left + 62.0);
+                lines(cv, &[(&format!("@{name}"), INK), ("Your first merge puts you here", INK)], left + 62.0, room(34.0) - 62.0);
                 pic::icon(cv, "user", PIC_X - 34.0, mid(34.0), 34.0, INK);
             }
             Body::Join(words) => {
                 self.place_figure(cv, f, "\u{2013}", y, FAINTER);
                 let mut list = vec![("Your GitHub name", INK)];
                 list.extend(words.iter().map(|w| (w.as_str(), SOFT_ON_TILE)));
-                lines(cv, &list, left + 62.0);
+                lines(cv, &list, left + 62.0, room(34.0) - 62.0);
                 pic::icon(cv, "user", PIC_X - 34.0, mid(34.0), 34.0, INK);
             }
             Body::Done(name, kind) => {
                 let second = format!("Completed · {kind}");
-                let mut list: Vec<(&str, Color)> = name.iter().map(|l| (l.as_str(), INK)).collect();
-                list.push((&second, SOFT_ON_TILE));
-                lines(cv, &list, left);
+                lines(cv, &[(name.as_str(), INK), (&second, SOFT_ON_TILE)], left, room(44.0));
                 pic::done(cv, PIC_X - 44.0, mid(44.0));
             }
             Body::Going(n) => {
@@ -684,7 +687,7 @@ impl App {
                     Some(p) => format!("Building · +{} pt", data::pts(p)),
                     None => "Building".to_string(),
                 };
-                lines(cv, &[(&m.name, INK), (&second, SOFT_ON_TILE)], left);
+                lines(cv, &[(&m.name, INK), (&second, SOFT_ON_TILE)], left, room(44.0));
                 ring::draw(cv, PIC_X - 22.0, y + h / 2.0, 44.0, Mode::Hand, self.ring_t(), INK);
             }
             Body::Text(label, ink, lines_, icon) => {
@@ -713,7 +716,7 @@ impl App {
             (false, false) => (TILE, INK),
             (false, true) => (PRESSED, INK),
         };
-        let (x, w) = (studio::EDGE, 360.0 - 2.0 * studio::EDGE);
+        let (x, w) = (SIDE, 360.0 - 2.0 * SIDE);
         cv.round_rect(studio::rect(x, k.y, w, KEY_H), studio::KEY_RADIUS * SCALE, fill);
         let tw = f.width(body(), k.word);
         let mark = if k.ring { 28.0 + 10.0 } else { 0.0 };
@@ -734,7 +737,7 @@ impl App {
         let mut out: Option<Rect> = None;
         let mut add = |r: Rect| out = Some(out.map_or(r, |o: Rect| o.union(r)));
         for k in p.keys.iter().filter(|k| k.ring) {
-            add(studio::rect(studio::EDGE, k.y, 344.0, KEY_H));
+            add(studio::rect(SIDE, k.y, 360.0 - 2.0 * SIDE, KEY_H));
         }
         let off = self.list_ref().shown();
         for r in p.rows.iter().filter(|r| matches!(r.body, Body::Going(_))) {
@@ -750,11 +753,8 @@ impl App {
 
     fn hit(&self, f: &Typography, x: f32, y: f32) -> Option<(Hit, bool)> {
         let p = self.page(f, self.scr());
-        if p.share && (x - 326.0).hypot(y - 62.0) <= 26.0 {
-            return Some((Hit::Share, false));
-        }
         for k in &p.keys {
-            if (studio::EDGE..360.0 - studio::EDGE).contains(&x) && (k.y..k.y + KEY_H).contains(&y) {
+            if (SIDE..360.0 - SIDE).contains(&x) && (k.y..k.y + KEY_H).contains(&y) {
                 return Some((k.hit, false));
             }
         }
@@ -781,8 +781,8 @@ impl App {
 
     /// The white tile under a finger at `x` (in places, 0 … 2).
     fn thumb_at(x: f32) -> f32 {
-        let cell = (360.0 - 2.0 * studio::EDGE - 8.0) / 3.0;
-        (x - studio::EDGE - 4.0 - cell / 2.0).clamp(0.0, 2.0 * cell) / cell
+        let cell = (360.0 - 2.0 * SIDE - 8.0) / 3.0;
+        (x - SIDE - 4.0 - cell / 2.0).clamp(0.0, 2.0 * cell) / cell
     }
 
     fn go_place(&mut self, place: usize) {
@@ -801,7 +801,7 @@ impl App {
         match kind {
             TOUCH_DOWN => {
                 self.pressed = None;
-                if self.scr() == Scr::Main && (FOOT..FOOT + studio::PLACES_H).contains(&y) && (studio::EDGE..360.0 - studio::EDGE).contains(&x) {
+                if self.scr() == Scr::Main && (FOOT..FOOT + studio::PLACES_H).contains(&y) && (SIDE..360.0 - SIDE).contains(&x) {
                     self.down = Some(Down { at: (x, y), on_places: true, ..Down::default() });
                     return None;
                 }
@@ -886,7 +886,7 @@ impl App {
                 Some(Ask::Agent(n))
             }
             // (the invitation sheet and the field you type your name in are not built yet)
-            Hit::Share | Hit::Join => {
+            Hit::Join => {
                 fp::feel::haptic("tick");
                 None
             }
@@ -942,7 +942,7 @@ fn group(cv: &mut Canvas, f: &Typography, text: &str, see_all: bool, top: f32) {
 /// The places at the foot: the grey container, the white tile 4 in standing at `at` (a
 /// fraction while it slides), the chosen word in ink (studio::places, in opaque inks).
 fn places(cv: &mut Canvas, f: &Typography, y: f32, names: &[&str], at: f32, chosen: usize) {
-    let (x, w) = (studio::EDGE, 360.0 - 2.0 * studio::EDGE);
+    let (x, w) = (SIDE, 360.0 - 2.0 * SIDE);
     studio::tile(cv, x, y, w, studio::PLACES_H, TILE);
     let cell = (w - 8.0) / names.len() as f32;
     cv.round_rect(studio::rect(studio::at(x + 4.0 + cell * at), y + 4.0, cell, studio::PLACES_H - 8.0), studio::KEY_RADIUS * SCALE, GROUND);

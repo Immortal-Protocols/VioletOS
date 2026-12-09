@@ -1,6 +1,6 @@
 //! The pictures of Missions: each mission's line picture (the design's ICON table, an SVG on a
 //! 34 field, stroke 1.5, round ends), the people's faces (the three real builders' GitHub
-//! pictures, the rest GitHub's own five-by-five squares, `identicon()`), the share mark and the
+//! pictures, the rest GitHub's own five-by-five squares, `identicon()`), the
 //! tick of what is done. Positions are logical points; the canvas is in device pixels.
 use violet::faceplate::SCALE;
 use violet::{Canvas, Color};
@@ -183,16 +183,6 @@ pub fn icon(cv: &mut Canvas, name: &str, x: f32, y: f32, side: f32, ink: Color) 
         }
         _ => {}
     }
-}
-
-/// The share mark of a mission's page (`M12 15V4M8 8l4-4 4 4M6 12v7h12v-7`, stroke 1.6 on 24),
-/// 18 points across at (x, y).
-pub fn share(cv: &mut Canvas, x: f32, y: f32, ink: Color) {
-    let k = 18.0 / 24.0;
-    let mut p = Pen { cv, x, y, k, w: 1.6 * k * SCALE, ink };
-    p.poly(&[12.0, 15.0, 12.0, 4.0]);
-    p.poly(&[8.0, 8.0, 12.0, 4.0, 16.0, 8.0]);
-    p.poly(&[6.0, 12.0, 6.0, 19.0, 18.0, 19.0, 18.0, 12.0]);
 }
 
 /// What is done: the black disc 44 across at (x, y) and its white tick (`M3 8.5 6.5 12 13 4`,
