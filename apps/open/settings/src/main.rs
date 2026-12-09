@@ -572,7 +572,17 @@ fn touch_event(app: &mut App, p: Pages, fonts: &Fonts, c: &mut Canvas, (kind, ex
     if let (TOUCH_UP, Some(at)) = (kind, p.edge.at) {
         p.edge.trail.add(t_us, lx, ly);
         let (leave, speed) = p.edge.release(at);
+        let tapped = p.edge.caught && !p.edge.moved;
         *p.edge = EdgeDrag::default();
+        // a page caught on its way and let go where it was caught was tapped, not drawn: it goes
+        // on arriving, and the tap is the page's, where the finger is on it (CI's QEMU taps the
+        // back key while Wi-Fi still slides in; on the phone a key is tapped as the page comes)
+        if tapped {
+            *p.slide = Some(Slide::arrive(at, 0.0, now));
+            let x = ex - at.round() as i32;
+            app.touch(TOUCH_DOWN, x, ey);
+            return Touched::App(app.touch(TOUCH_UP, x, ey));
+        }
         // let go far enough: the page goes, and that is felt (pane.js); it glides out
         // (closing) or back (opening) from where it is, at the hand's speed
         if leave {
@@ -985,7 +995,7 @@ mod swipe_back {
         let fonts = Fonts::faceplate();
         for studio in [false, true] {
             let _look = violet::faceplate::look::hold_worn();
-            violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[("form", if studio { "studio" } else { "classic" })]));
+            violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[("form", if studio { "studio" } else { "faceplate" })]));
             let mut app = app();
             app.go(Section::Wifi);
             app.wifi.show(&["SugarCat", "Harbour", "Low sun"]);
@@ -994,6 +1004,27 @@ mod swipe_back {
             let up = lp.touch(&mut app, &fonts, TOUCH_UP, 100, 113, 0);
             assert_eq!(app.section, Section::Menu, "studio {studio}: {down:?} {up:?}");
         }
+    }
+
+    /// CI's QEMU test taps Wi-Fi's back key while the page still slides in: the finger lands on
+    /// the page's strip, is not moved, and the tap is the page's: back to the menu, and the page
+    /// that was arriving turns back.
+    #[test]
+    fn a_tap_on_a_page_still_arriving_is_the_pages_tap() {
+        let fonts = Fonts::faceplate();
+        let mut app = app();
+        app.go(Section::Wifi);
+        app.wifi.show(&["SugarCat", "Harbour", "Low sun"]);
+        let mut lp = Lp::new(&app);
+        // Wi-Fi's left edge 40 device px in, on its way to 0
+        lp.slide = Some(Slide::arrive(40.0, 0.0, Instant::now()));
+        let down = lp.touch(&mut app, &fonts, TOUCH_DOWN, 100, 113, 0);
+        assert_eq!(down, Touched::Shown, "the strip catches the page");
+        let up = lp.touch(&mut app, &fonts, TOUCH_UP, 100, 113, 0);
+        assert!(matches!(up, Touched::App(_)), "{up:?}");
+        assert_eq!(app.section, Section::Menu, "the back key was tapped");
+        assert!(lp.slide.is_some(), "the page goes on from where it was");
+        assert!(lp.edge.at.is_none());
     }
 
     #[test]
