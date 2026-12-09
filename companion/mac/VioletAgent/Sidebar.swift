@@ -1,6 +1,5 @@
-// The shell: a sidebar flush against the window's left edge, and at the right a bar on top (Agent and Violet phone,
-// the ring's place, light or dark) over the place that is open. The sidebar holds New chat (the way home), the
-// chats, and the builders: the apps your agent is making or has made, each with a page of its own.
+// The shell: a sidebar flush against the window's left edge and a top bar over the current page.
+// The sidebar holds New chat, phone pairing, and navigation for chats and apps.
 import AppKit
 import SwiftUI
 
@@ -12,9 +11,8 @@ struct SidebarPhone {
     var working: Bool
 }
 
-enum ShellTab: String, CaseIterable, Identifiable {
-    case agent = "Agent", phone = "Violet phone"
-    var id: String { rawValue }
+enum ShellTab {
+    case agent, phone
 }
 
 /// Where the agent's ring stands in a conversation; three ways to compare.
@@ -40,6 +38,7 @@ struct AgentShell<PhonePage: View>: View {
     let pair: () -> Void
     var start: AgentPlace = .current
     var startTab: ShellTab = .agent
+    var showBuyVioletOverride: Bool? = nil
     @ViewBuilder var phonePage: PhonePage
 
     @State private var place = AgentPlace.current
@@ -51,19 +50,33 @@ struct AgentShell<PhonePage: View>: View {
     @AppStorage("keyTone") private var keyTone: KeyTone = .black
     @AppStorage("theme") private var theme: Theme = .aluminium
     @AppStorage("texture") private var texture: Texture = .none
-    @State private var settings = false
     @State private var phonePanel = false
+    @State private var composerFocusRequest = 0
     /// the phone beside the conversation; the Violet phone tab already shows the phone itself, so not there
-    private var panelShown: Bool { phonePanel && tab == .agent }
+    private var panelShown: Bool { phonePanel && tab == .agent && place != .settings && place != .buyViolet }
+    @ObservedObject private var host = AppDelegate.shared
+
+    private var showBuyViolet: Bool {
+        showBuyVioletOverride ?? DeviceCoexistence.shouldShowBuyViolet(phones: host.saved.phones)
+    }
+
     @ObservedObject private var emulator = Emulator.shared
     @ObservedObject private var updater = AppUpdater.shared
+    @ObservedObject private var router = ShellRouter.shared
+    @ObservedObject private var onboarding = AppDelegate.shared.onboarding
 
     /// the build running now, if any
     private var runningBuild: BuilderSummary? { builders.first { $0.build.status == .running || $0.build.status == .queued } }
 
     private func showPhone() {
+        router.panel = true
         withAnimation(Violet.glide) { phonePanel = true }
         if !emulator.on && Snapshot.directory == nil { emulator.start() }
+    }
+
+    private func hidePhone() {
+        router.panel = false
+        withAnimation(Violet.glide) { phonePanel = false }
     }
 
     /// the current chat: what was said since the last New chat
@@ -74,16 +87,85 @@ struct AgentShell<PhonePage: View>: View {
         return s
     }
 
-    private var builders: [BuilderSummary] { BuilderSummary.from(state.items) }
+    private var coexistingApps: (builders: [BuilderSummary], emptyState: YourAppsCatalog.EmptyState, isOfflineCached: Bool, canOpenOnPhone: Bool) {
+        if PreviewScreen.requested == nil && (!host.saved.phones.isEmpty) {
+            let emuTenant = host.emulatorTenant
+            let physPhone = host.physicalPhone
+            let physTenant = host.physicalTenant
+            let shownKey = host.shownPhone?.key
+            let emuItems = (emuTenant != nil && shownKey == emuTenant?.phone?.key) ? state.items : []
+            let physItems = (physTenant != nil && shownKey == physTenant?.phone?.key) ? state.items : []
+            let result = BuilderSummary.reconciledCoexisting(
+                emulatorItems: emuItems,
+                emulatorInventory: emuTenant?.phoneAppsInventory ?? .unpaired,
+                emulatorWorkspace: emuTenant?.workspace,
+                physicalPhone: physPhone,
+                physicalItems: physItems,
+                physicalInventory: physTenant?.phoneAppsInventory ?? .unpaired,
+                physicalWorkspace: physTenant?.workspace
+            )
+            let anyOffline = result.snapshot.emulatorOfflineCached || result.snapshot.physicalOfflineCached
+            let anyCanOpen = (emuTenant?.phoneAppsInventory.canOpenOnPhone ?? false) || (physTenant?.phoneAppsInventory.canOpenOnPhone ?? false)
+            return (result.builders, result.snapshot.emptyState, anyOffline, anyCanOpen)
+        }
+        let single = BuilderSummary.reconciled(from: state.items, inventory: state.phoneApps, workspace: state.appsWorkspace)
+        return (single.builders, single.snapshot.emptyState, single.snapshot.isOfflineCached, single.snapshot.canOpenOnPhone)
+    }
+
+    private var builders: [BuilderSummary] { coexistingApps.builders }
+
+    private var chatGroups: [SidebarChatStoreGroup] {
+        guard PreviewScreen.requested == nil, !host.saved.phones.isEmpty else { return [] }
+        var groups: [SidebarChatStoreGroup] = []
+        if let emu = host.emulatorTenant {
+            groups.append(SidebarChatStoreGroup(
+                key: DeviceOrigin.emulator.storageKey,
+                label: DeviceOrigin.emulator.displayLabel,
+                store: ChatStore.of(emu)
+            ))
+        }
+        if let phys = host.physicalPhone, let physTenant = host.physicalTenant {
+            let origin = DeviceOrigin.physical(deviceID: phys.key, name: phys.displayName)
+            groups.append(SidebarChatStoreGroup(
+                key: origin.storageKey,
+                label: origin.displayLabel,
+                store: ChatStore.of(physTenant)
+            ))
+        }
+        return groups
+    }
+
+    private func chatStore(forKey key: String) -> ChatStore? {
+        chatGroups.first(where: { $0.key == key })?.store
+    }
+
+    private func openPairedApp(_ appName: String) {
+        actions.openApp(appName)
+        if emulatorOnly { showPhone() }
+    }
+
+    private func openBuilderApp(_ b: BuilderSummary) {
+        guard let pkg = b.build.appName else { return }
+        switch b.origin {
+        case .emulator:
+            showPhone()
+            host.openApp(on: .emulator(packageName: pkg))
+        case .physical(let deviceID, _):
+            host.openApp(on: .physical(deviceID: deviceID, packageName: pkg))
+        }
+    }
+
+    /// The look, the key colour, the ground and the texture as one value. They are read as the views draw, so each
+    /// part of the window is drawn again when it changes: all but Settings, which keeps its place, its scroll and
+    /// its keyboard focus while you try things there, and redraws its own preview (LookBuilder.swift).
+    private var stamp: String { "\(look.rawValue)-\(keyTone.rawValue)-\(theme.rawValue)-\(texture.rawValue)" }
 
     var body: some View {
         HStack(spacing: 0) {
             shell
         }
-        // the look and the key colour are read as the views draw: a change redraws everything
         // the texture lies over the window at a few percent, so the grounds read as surfaces
-        .overlay { TextureLayer() }
-        .id("\(look.rawValue)-\(keyTone.rawValue)-\(theme.rawValue)-\(texture.rawValue)")
+        .overlay { TextureLayer().id(stamp) }
         .background(Violet.ground)
         .background(WindowChrome())
         .preferredColorScheme(appearance.scheme)
@@ -92,19 +174,51 @@ struct AgentShell<PhonePage: View>: View {
         // when your agent starts building, the phone opens on the right to watch it arrive
         .onChange(of: runningBuild?.id) { _, id in if id != nil { showPhone() } }
         .onAppear {
-            place = start
-            tab = startTab
+            let carried = router.carry
+            router.carry = false
+            if carried {
+                // pairing swapped the conversation under the user: they stay where they were
+                if router.panel || emulator.on { phonePanel = true }
+                if let last = router.last {
+                    tab = last.tab
+                    switch last.place {
+                    case .chat, .savedChat, .builder, .buyViolet: place = .current   // the other conversation's own chats and builds
+                    default: place = last.place
+                    }
+                } else {
+                    place = start
+                    tab = startTab
+                }
+            } else {
+                place = start
+                tab = startTab
+                if start == .current, startTab == .agent, router.pending == nil,
+                   PreviewScreen.requested == nil, Snapshot.directory == nil,
+                   !onboarding.fixture.fresh {
+                    showPhone()
+                }
+            }
             if CommandLine.arguments.contains("--emulator") { phonePanel = true }
+            go(router.pending)
+            greetNewPhone()
+        }
+        .onChange(of: router.pending) { _, request in go(request) }
+        .onChange(of: phonePanel) { _, now in router.panel = now }
+        .onChange(of: place) { _, now in router.last = (now, tab); greetNewPhone() }
+        .onChange(of: tab) { _, now in router.last = (place, now); greetNewPhone() }
+        .onChange(of: state.chatReady) { _, _ in greetNewPhone() }
+        .onChange(of: state.live == nil && state.streaming == nil) { _, _ in greetNewPhone() }
+        .onChange(of: onboarding.record.pendingChat) { _, _ in greetNewPhone() }
+        .onReceive(NotificationCenter.default.publisher(for: Snapshot.show)) { note in
+            guard onboarding.fixture.fresh, let scene = (note.object as? String).flatMap(OnboardingFixture.Scene.init),
+                  let request = ShellRequest(scene: scene) else { return }
+            go(request)
         }
         .onChange(of: builders.map(\.id)) { _, ids in
             if case .builder(let id) = place, !ids.contains(id) { place = .current }
         }
-        .sheet(isPresented: $settings) {
-            SettingsSheet(look: $look, keyTone: $keyTone, appearance: $appearance, ringPlace: $ringPlace, theme: $theme, texture: $texture, updater: updater, openUpdate: {
-                settings = false
-                updater.beginInstallFromSidebar()
-            }) { settings = false }
-                .preferredColorScheme(appearance.scheme)
+        .onChange(of: showBuyViolet) { _, shown in
+            if !shown && place == .buyViolet { place = .current }
         }
         .sheet(isPresented: $updater.showUpdateSheet) {
             UpdateSheet(updater: updater)
@@ -114,26 +228,32 @@ struct AgentShell<PhonePage: View>: View {
 
     @ViewBuilder private var shell: some View {
             if sidebar {
-                Sidebar(chats: chats.chats, hasCurrent: !current.items.isEmpty,
+                Sidebar(chats: chats.chats, chatGroups: chatGroups, hasCurrent: !current.items.isEmpty,
                         currentTitle: current.mission?.name ?? ChatStore.title(of: current.items) ?? "This chat",
                         currentMission: current.mission, builders: builders, place: $place,
-                        newChat: newChat, hide: toggle, rename: { chats.rename($0, to: $1) },
+                        newChat: newChat, hide: toggle,
+                        rename: { chats.rename($0, to: $1) },
                         delete: { id in withAnimation(Violet.spring) { chats.delete(id); if place == .chat(id) { place = .current } } },
-                        open: { tab = .agent },
-                        account: AccountLine(signedIn: state.chatGPT, fix: actions.fix, name: actions.accountName,
-                                             signIn: actions.signIn, signOut: actions.signOut),
-                        settings: { settings = true }, appearance: $appearance, updater: updater)
+                        renameInGroup: { key, id, title in chatStore(forKey: key)?.rename(id, to: title) },
+                        deleteInGroup: { key, id in
+                            withAnimation(Violet.spring) {
+                                chatStore(forKey: key)?.delete(id)
+                                if place == .savedChat(storeKey: key, id: id) { place = .current }
+                            }
+                        },
+                        tab: $tab, updater: updater, showBuyViolet: showBuyViolet, openModels: { go(.models) })
+                    .id(stamp)
                     .transition(.move(edge: .leading))
             }
             ZStack(alignment: .top) {
                 Group {
                     switch tab {
-                    case .agent: content.id(place)
-                    case .phone: phoneTab
+                    case .agent: content.id(place).id(place == .settings || place == .buyViolet ? "" : stamp)
+                    case .phone: phoneTab.id(stamp)
                     }
                 }
                 .transition(.opacity)
-                topBar
+                topBar.id(stamp)
             }
             // the conversation gives way when the phone opens beside it: the panel takes the window's right edge and
             // the conversation the room left, so nothing is ever pushed off the window
@@ -146,7 +266,8 @@ struct AgentShell<PhonePage: View>: View {
                 // on Violet phone the phone is the page itself, so the panel slides away; back on Agent it slides in
                 ZStack {
                     if panelShown {
-                        PhonePanel(emulator: emulator, building: runningBuild, close: { withAnimation(Violet.glide) { phonePanel = false } })
+                        PhonePanel(emulator: emulator, building: runningBuild, close: hidePhone)
+                            .id(stamp)
                             .transition(.move(edge: .trailing).combined(with: .opacity))
                     }
                 }
@@ -159,11 +280,7 @@ struct AgentShell<PhonePage: View>: View {
     // MARK: the bar on top
 
     private var topBar: some View {
-        // the tabs in the true middle, the keys laid over the sides (so unequal sides never push them off centre)
-        ZStack {
-            Tabs(selection: $tab)
-            topKeys
-        }
+        topKeys
         .padding(.horizontal, 12)
         .frame(height: 52)
         // what scrolls up goes softly under the bar instead of running into it
@@ -193,17 +310,14 @@ struct AgentShell<PhonePage: View>: View {
                 .transition(.opacity)
             }
             Spacer(minLength: 8)
-            Button { if phonePanel { withAnimation(Violet.glide) { phonePanel = false } } else { showPhone() } } label: {
-                Image(systemName: "iphone")
+            // the phone beside the chat, opened and closed from here; the panel's own key closes it too
+            if tab == .agent && place != .settings && place != .buyViolet {
+                Button { if phonePanel { hidePhone() } else { showPhone() } } label: { Image(systemName: "iphone") }
+                    .buttonStyle(PanelKey(on: phonePanel))
+                    .help(phonePanel ? "Hide the phone" : "Show the phone")
+                    .accessibilityLabel("Phone")
+                    .accessibilityAddTraits(phonePanel ? .isSelected : [])
             }
-            .buttonStyle(RoundKey(dark: false, size: 30))
-            .help(phonePanel ? "Hide the phone  ⌘3" : "Show the phone  ⌘3")
-            .keyboardShortcut("3", modifiers: .command)
-            .opacity(phonePanel ? 0 : 1)
-            Button { settings = true } label: { Image(systemName: "gearshape") }
-                .buttonStyle(RoundKey(dark: false, size: 30))
-                .help("Settings  ⌘,")
-                .keyboardShortcut(",", modifiers: .command)
         }
     }
 
@@ -212,7 +326,8 @@ struct AgentShell<PhonePage: View>: View {
     @ViewBuilder private var content: some View {
         switch place {
         case .current:
-            AgentScreen(state: current, actions: actions, draft: $draft, newChat: newChat, takeOn: takeOn)
+            AgentScreen(state: current, actions: actions, draft: $draft, newChat: newChat, takeOn: takeOn,
+                        composerFocusRequest: composerFocusRequest)
                 // a new chat is a new page: it appears, nothing slides across
                 .id(chats.since)
                 .transition(.opacity)
@@ -225,34 +340,83 @@ struct AgentShell<PhonePage: View>: View {
                     AgentScreen(state: record.state, actions: ConversationActions(), draft: .constant(""), newChat: newChat)
                 }
             }
+        case .savedChat(let storeKey, let id):
+            if let store = chatStore(forKey: storeKey), let record = store.chats.first(where: { $0.id == id }) {
+                if store === chats, actions.resume != nil {
+                    AgentScreen(state: writable(record), actions: takingUp(record), draft: $draft, newChat: newChat)
+                } else {
+                    AgentScreen(state: record.state, actions: ConversationActions(), draft: .constant(""), newChat: newChat)
+                }
+            }
         case .missions:
             MissionsPage(takeOn: takeOn)
         case .apps:
-            AppsPage(builders: builders, open: { place = .builder($0) }, missions: { place = .missions })
+            let catalog = coexistingApps
+            AppsPage(builders: catalog.builders,
+                     emptyState: catalog.emptyState,
+                     isOfflineCached: catalog.isOfflineCached,
+                     canOpenOnPhone: catalog.canOpenOnPhone,
+                     phoneName: phone?.name ?? state.phoneName,
+                     physicalVioletName: host.physicalPhone?.displayName,
+                     physicalVioletOnline: host.physicalTenant?.online ?? false,
+                     open: { place = .builder($0) },
+                     openApp: { openPairedApp($0) },
+                     openBuilderApp: { openBuilderApp($0) },
+                     sendBuilderToViolet: { b in
+                         guard let pkg = b.build.appName else { return }
+                         host.sendAppToPhysicalViolet(name: pkg, title: b.build.title, fileURL: b.build.file) { _, _ in }
+                     },
+                     missions: { place = .missions })
+        case .buyViolet:
+            BuyVioletPage(openVioletTab: { tab = .phone })
+        case .settings:
+            SettingsPage(look: $look, keyTone: $keyTone, appearance: $appearance, ringPlace: $ringPlace,
+                         theme: $theme, texture: $texture, stamp: stamp, updater: updater,
+                         cloudConnected: state.chatGPT == true, connectCloud: actions.connectCloud ?? actions.signIn,
+                         signOutCloud: actions.signOut,
+                         openUpdate: updater.beginInstallFromSidebar)
         case .builder(let id):
-            if let b = builders.first(where: { $0.id == id }) {
+            let catalog = coexistingApps
+            if let b = catalog.builders.first(where: { $0.id == id }) {
+                let rawID = b.rawID ?? b.id
                 BuilderView(builder: b,
-                            stop: { actions.stopBuild(id) },
-                            retry: { actions.retryBuild(id) },
+                            canOpenOnPhone: b.canOpen,
+                            phoneName: b.origin.displayLabel,
+                            openOnPhone: b.build.appName != nil ? { openBuilderApp(b) } : nil,
+                            canSendToViolet: b.origin.isEmulator && b.build.installed && b.build.appName != nil && host.physicalPhone != nil,
+                            physicalVioletName: host.physicalPhone?.displayName,
+                            physicalVioletOnline: host.physicalTenant?.online ?? false,
+                            sendToViolet: b.build.appName.map { pkg in
+                                { done in
+                                    host.sendAppToPhysicalViolet(name: pkg, title: b.build.title, fileURL: b.build.file, done: done)
+                                }
+                            },
+                            stop: { actions.stopBuild(rawID) },
+                            retry: { actions.retryBuild(rawID) },
                             share: { draft = "Share \(b.build.title) to the store"; place = .current })
             }
         }
     }
 
-    /// Violet phone: the phone itself, live on the left (the emulator on this Mac); on the right how it is connected,
-    /// what your agent put on it, and what keeps it safe.
+    /// Violet tab: always shows the physical Violet phone (including offline status when paired),
+    /// showing a pairing QR only when no physical Violet is saved.
     private var phoneTab: some View {
         ScrollView {
-            if phone == nil || emulatorOnly {
-                // no phone in your hand yet: the code and the two keys to press first; the emulator is the other way
-                // (connected, when it is the one paired)
-                PairingGuide(host: AppDelegate.shared, emulator: emulator, preview: PreviewScreen.requested != nil, showPhone: showPhone,
-                             askAgent: { prompt in newChat(); actions.send(prompt) }, emulatorPaired: emulatorOnly)
-                    .padding(.top, 110)
-                    .padding(.bottom, 60)
-                    .padding(.horizontal, 40)
-            } else {
-                pairedPhone
+            switch host.violetTabState {
+            case .unpairedShowQR:
+                VStack(spacing: 22) {
+                    PairingGuide(host: AppDelegate.shared, preview: PreviewScreen.requested != nil || onboarding.fixture.fresh)
+                    // no phone in the hand: the emulator on this Mac is one, and builds go to it
+                    if !emulator.on {
+                        Button("No phone? Start the emulator") { go(.emulator) }
+                            .buttonStyle(.plain).font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft)
+                    }
+                }
+                .padding(.top, 110)
+                .padding(.bottom, 60)
+                .padding(.horizontal, 40)
+            case .pairedPhysical(let physical, let online):
+                pairedPhysicalPhone(physical, online: online)
             }
         }
         .scrollIndicators(.never)
@@ -262,34 +426,33 @@ struct AgentShell<PhonePage: View>: View {
     /// the phone paired is the emulator on this Mac, not a phone in your hand
     private var emulatorOnly: Bool { phone?.name.localizedCaseInsensitiveContains("emulator") == true }
 
-    private var pairedPhone: some View {
+    private func pairedPhysicalPhone(_ physical: PairedPhone, online: Bool) -> some View {
             HStack(alignment: .top, spacing: 48) {
-                EmulatorScreen(emulator: emulator)
+                EmulatorScreen(emulator: emulator, still: !emulator.on)
                     .frame(width: 290, height: 620)
                 VStack(alignment: .leading, spacing: 0) {
-                    Text(phone?.name ?? "Violet phone").font(Violet.display(34)).tracking(-0.34).foregroundStyle(Violet.ink)
+                    Text(physical.displayName).font(Violet.display(34)).tracking(-0.34).foregroundStyle(Violet.ink)
                     HStack(spacing: 8) {
-                        Circle().fill(phone?.online == true || emulator.state == .running ? Violet.ink : Violet.inkFaint).frame(width: 7, height: 7)
-                        Text(statusLine).font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
+                        Circle().fill(online ? Violet.ink : Violet.inkFaint).frame(width: 7, height: 7)
+                        Text(online ? "Connected" : "Offline").font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
                     }
                     .padding(.top, 8)
-                    Text("Your phone, with your agent on it. Try what it builds here on the emulator, then on the phone in your hand.")
+                    Text("Your physical Violet phone. Build and test in the emulator by default, then choose Send to Violet when you want an app on your phone.")
                         .font(Violet.text(14.5)).foregroundStyle(Violet.inkSoft).lineSpacing(3)
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.top, 14)
                     HStack(spacing: 6) {
-                        if phone == nil { Button("Pair your phone", action: pair).buttonStyle(Pill(kind: .dark, height: 34)) }
                         if emulator.on {
                             Button("Turn the emulator off") { emulator.stop() }.buttonStyle(Pill(height: 34))
                         } else {
-                            Button("Start the emulator") { emulator.start() }.buttonStyle(Pill(kind: phone == nil ? .plain : .dark, height: 34))
+                            Button("Start the emulator") { emulator.start() }.buttonStyle(Pill(kind: .dark, height: 34))
                         }
                     }
                     .padding(.top, 18)
                     section("On it") {
-                        let made = builders.filter { $0.build.status == .done }
+                        let made = builders.filter { $0.origin.isPhysical && $0.build.status == .done }
                         if made.isEmpty {
-                            Text("Nothing your agent made yet. Ask for an app, or take on a mission.").font(Violet.text(13.5)).foregroundStyle(Violet.inkSoft)
+                            Text("Nothing sent to \(physical.displayName) yet. Build in the emulator, then choose Send to Violet.").font(Violet.text(13.5)).foregroundStyle(Violet.inkSoft)
                         } else {
                             LazyVGrid(columns: [GridItem(.adaptive(minimum: 64), spacing: 14, alignment: .leading)], alignment: .leading, spacing: 14) {
                                 ForEach(made) { b in
@@ -307,7 +470,13 @@ struct AgentShell<PhonePage: View>: View {
                             }
                         }
                     }
-                    section("Connection") { phonePage }
+                    section("Connection") {
+                        if let physTenant = host.physicalTenant {
+                            PhoneDetails(model: physTenant, phone: physical, pair: pair)
+                        } else {
+                            phonePage
+                        }
+                    }
                     section("Shield") {
                         Text("Rules on the phone say what each app may touch; a model on this Mac watches what apps do and tells you when something is off.")
                             .font(Violet.text(13.5)).foregroundStyle(Violet.inkSoft).lineSpacing(2)
@@ -341,6 +510,46 @@ struct AgentShell<PhonePage: View>: View {
 
     private func toggle() { withAnimation(Violet.glide) { sidebar.toggle() } }
 
+    /// Goes where something outside the shell asked (setup ending, the sidebar's models item, a fix under the chat).
+    private func go(_ request: ShellRequest?) {
+        guard let request else { return }
+        DispatchQueue.main.async { if router.pending == request { router.pending = nil } }
+        switch request {
+        case .violetTab: tab = .phone
+        case .models:
+            router.openModels = true
+            router.modelsAsked += 1
+            place = .settings
+            tab = .agent
+        case .missions: place = .missions; tab = .agent
+        case .home: place = .current; tab = .agent
+        case .emulator:
+            // the emulator pairs itself, which it cannot do while a code for a phone is up
+            AppDelegate.shared.cancelCode()
+            place = .current
+            tab = .agent
+            showPhone()
+        }
+    }
+
+    /// A newly paired phone's one new chat: started when the chat can answer, and opened only if that does not take
+    /// the user from what they are reading.
+    private func greetNewPhone() {
+        let spot: ShellSpot = tab == .phone ? .violetTab : (place == .current ? .chatHome : .elsewhere)
+        switch NewChatRule.step(pending: onboarding.record.pendingChat, shown: phone == nil ? nil : AppDelegate.shared.shownPhone?.key, chatReady: state.chatReady,
+                                busy: state.live != nil || state.streaming != nil, spot: spot) {
+        case .nothing, .wait: return
+        case .create(let open):
+            onboarding.clearPendingChat()
+            // something already waits in an empty chat (a mission taken on, words being typed): that is the new chat
+            if current.items.isEmpty, !draft.isEmpty || chats.mission != nil { return }
+            if !current.items.isEmpty { chats.newChat(from: current.items) }
+            actions.newChat()
+            draft = ""
+            if open { withAnimation(.easeOut(duration: 0.18)) { place = .current; tab = .agent } }
+        }
+    }
+
     /// A mission taken on: a chat of its own starts with it, and the agent is told what it is.
     private func takeOn(_ m: Mission) {
         withAnimation(.easeOut(duration: 0.18)) {
@@ -350,6 +559,8 @@ struct AgentShell<PhonePage: View>: View {
             place = .current
             tab = .agent
         }
+        // nothing can answer yet (local models still arriving): the mission waits in the composer, unsent
+        guard state.canCompose else { draft = m.brief; return }
         actions.send(m.brief)
         // an app mission is built at once where a phone can build it (your phone, or the emulator paired)
         if m.kind == .apps, !m.openEnded, let build = actions.build {
@@ -386,46 +597,22 @@ struct AgentShell<PhonePage: View>: View {
             draft = ""
             place = .current
             tab = .agent
+            composerFocusRequest += 1
         }
+        showPhone()
     }
 }
 
-/// Agent | Violet phone: a capsule with the chosen one lifted out of it; the lift slides across.
-struct Tabs: View {
-    @Binding var selection: ShellTab
-    @State private var over: ShellTab?
-
-    var body: some View {
-        HStack(spacing: 2) {
-            ForEach(ShellTab.allCases) { t in
-                Button {
-                    selection = t
-                } label: {
-                    Text(t.rawValue)
-                        .font(Violet.text(13))
-                        .foregroundStyle(selection == t ? Violet.ink : Violet.inkSoft)
-                        .padding(.horizontal, 14)
-                        .frame(height: 28)
-                        .background {
-                            if selection == t {
-                                Violet.pill.fill(Violet.chosen)
-                                    .shadow(color: .black.opacity(Look.current == .liquid ? 0.06 : 0), radius: 2, y: 1)
-                            }
-                        }
-                        .contentShape(Violet.pill)
-                }
-                .buttonStyle(.plain)
-                .keyboardShortcut(t == .agent ? "1" : "2", modifiers: .command)
-            }
-        }
-        .padding(3)
-        // solid: the ground under the fill, so the conversation scrolling beneath never shows through
-        .background(Violet.pill.fill(Violet.ground).overlay(Violet.pill.fill(Violet.fill)))
-    }
+struct SidebarChatStoreGroup: Identifiable {
+    let key: String
+    let label: String
+    let store: ChatStore
+    var id: String { key }
 }
 
 struct Sidebar: View {
     let chats: [ChatRecord]
+    var chatGroups: [SidebarChatStoreGroup] = []
     let hasCurrent: Bool
     let currentTitle: String
     var currentMission: Mission? = nil
@@ -435,13 +622,13 @@ struct Sidebar: View {
     let hide: () -> Void
     let rename: (UUID, String) -> Void
     let delete: (UUID) -> Void
-    let open: () -> Void
-    var account: AccountLine = AccountLine()
-    var settings: () -> Void = {}
-    @Binding var appearance: Appearance
+    var renameInGroup: (String, UUID, String) -> Void = { _, _, _ in }
+    var deleteInGroup: (String, UUID) -> Void = { _, _ in }
+    @Binding var tab: ShellTab
     @ObservedObject var updater: AppUpdater = .shared
-    @State private var renaming: ChatRecord?
-    @State private var overNew = false
+    var showBuyViolet: Bool = false
+    var openModels: () -> Void = {}
+    @State private var renaming: (storeKey: String?, chat: ChatRecord)?
     @State private var newTitle = ""
 
     var body: some View {
@@ -455,14 +642,6 @@ struct Sidebar: View {
                     .keyboardShortcut("s", modifiers: [.command, .control])
             }
             .frame(height: 52)
-            row(selected: place == .current && !hasCurrent, action: newChat) {
-                Image(systemName: "square.and.pencil").font(.system(size: 13)).frame(width: 16)
-                Text("New chat")
-                Spacer()
-                Shortcut("⌘N").opacity(overNew ? 1 : 0)
-            }
-            .onHover { over in withAnimation(Violet.hover) { overNew = over } }
-            .keyboardShortcut("n", modifiers: .command)
             row(selected: place == .missions, action: { place = .missions }) {
                 Image(systemName: "flag").font(.system(size: 12.5)).frame(width: 16)
                 Text("Missions")
@@ -497,8 +676,23 @@ struct Sidebar: View {
             Spacer().frame(height: 16)
             ScrollView {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Chats").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
-                        .padding(.horizontal, 12).padding(.bottom, 4)
+                    HStack {
+                        Text("Chats").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
+                        Spacer()
+                        Button(action: newChat) {
+                            Image(systemName: "square.and.pencil")
+                                .font(.system(size: 13))
+                                .foregroundStyle(Violet.inkSoft)
+                                .frame(width: 28, height: 28)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("New chat")
+                        .help("New chat  ⌘N")
+                        .keyboardShortcut("n", modifiers: .command)
+                    }
+                    .padding(.leading, 12)
+                    .padding(.trailing, 4)
                     if hasCurrent {
                         row(selected: place == .current, action: { place = .current }) {
                             VStack(alignment: .leading, spacing: 2) {
@@ -509,50 +703,88 @@ struct Sidebar: View {
                             if currentMission != nil { Image(systemName: "flag").font(.system(size: 10.5)).foregroundStyle(Violet.inkSoft) }
                         }
                     }
-                    ForEach(chats) { chat in
-                        row(selected: place == .chat(chat.id), action: { place = .chat(chat.id) }) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(chat.title).lineLimit(1)
-                                Text((chat.mission != nil ? "Mission · " : "") + chat.ended.formatted(.relative(presentation: .named)))
-                                    .font(Violet.text(11.5)).foregroundStyle(Violet.inkFaint)
+                    if !chatGroups.isEmpty {
+                        ForEach(chatGroups) { group in
+                            SidebarChatGroupSection(
+                                group: group,
+                                place: $place,
+                                tab: $tab,
+                                onRename: { chat in
+                                    newTitle = chat.title
+                                    renaming = (group.key, chat)
+                                },
+                                onDelete: { id in deleteInGroup(group.key, id) }
+                            )
+                        }
+                    } else {
+                        ForEach(chats) { chat in
+                            row(selected: place == .chat(chat.id), action: { place = .chat(chat.id) }) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(chat.title).lineLimit(1)
+                                    Text((chat.mission != nil ? "Mission · " : "") + chat.ended.formatted(.relative(presentation: .named)))
+                                        .font(Violet.text(11.5)).foregroundStyle(Violet.inkFaint)
+                                }
+                                Spacer(minLength: 0)
+                                if chat.mission != nil { Image(systemName: "flag").font(.system(size: 10.5)).foregroundStyle(Violet.inkSoft) }
                             }
-                            Spacer(minLength: 0)
-                            if chat.mission != nil { Image(systemName: "flag").font(.system(size: 10.5)).foregroundStyle(Violet.inkSoft) }
+                            .contextMenu {
+                                Button("Rename…") { newTitle = chat.title; renaming = (nil, chat) }
+                                Button("Delete chat", role: .destructive) { delete(chat.id) }
+                            }
                         }
-                        .contextMenu {
-                            Button("Rename…") { newTitle = chat.title; renaming = chat }
-                            Button("Delete chat", role: .destructive) { delete(chat.id) }
-                        }
-                    }
-                    if !hasCurrent && chats.isEmpty {
-                        Text("Your chats with the agent stand here.").font(Violet.text(12)).foregroundStyle(Violet.inkFaint)
-                            .padding(.horizontal, 12).padding(.vertical, 4)
                     }
                 }
             }
             .scrollIndicators(.never)
-            // small update item above the foot, only when a newer compatible build is available
+            // small update item above the last two rows, only when a newer compatible build is available
             SidebarUpdateItem(updater: updater)
-            // you, and light or dark, at the foot
-            SidebarFoot(account: account, settings: settings, appearance: $appearance)
+            // the local models while they arrive, and once when local chat is ready; it opens Settings → Models
+            SidebarModelsItem(host: AppDelegate.shared, onboarding: AppDelegate.shared.onboarding, open: openModels)
+            if showBuyViolet {
+                row(selected: place == .buyViolet, action: { place = .buyViolet }) {
+                    Image(systemName: "bag").font(.system(size: 13)).frame(width: 16)
+                    Text("Buy Violet")
+                }
+                .transition(.opacity)
+            }
+            row(selected: true, destination: .phone, action: {}) {
+                Image(systemName: "iphone").font(.system(size: 13)).frame(width: 16)
+                Text("Violet")
+            }
+            row(selected: place == .settings, action: { place = .settings }) {
+                Image(systemName: "gearshape").font(.system(size: 13)).frame(width: 16)
+                Text("Settings")
+            }
         }
         .padding(.horizontal, 10)
+        // Violet and Settings close the sidebar: the same rows as the rest, the side's own margin under them
+        .padding(.bottom, 10)
         .frame(width: 248)
         .frame(maxHeight: .infinity, alignment: .top)
         .background(Violet.side)
         .overlay(alignment: .trailing) { Rectangle().fill(Violet.line).frame(width: 1) }
         .alert("Rename chat", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) {
             TextField("Name", text: $newTitle)
-            Button("Rename") { if let c = renaming { rename(c.id, newTitle) }; renaming = nil }
+            Button("Rename") {
+                if let target = renaming {
+                    if let key = target.storeKey {
+                        renameInGroup(key, target.chat.id, newTitle)
+                    } else {
+                        rename(target.chat.id, newTitle)
+                    }
+                }
+                renaming = nil
+            }
             Button("Cancel", role: .cancel) { renaming = nil }
         }
     }
 
     /// A row; the chosen one carries a fill that slides from row to row.
-    private func row<Label: View>(selected: Bool, action: @escaping () -> Void, @ViewBuilder label: () -> Label) -> some View {
+    private func row<Label: View>(selected: Bool, destination: ShellTab = .agent, action: @escaping () -> Void, @ViewBuilder label: () -> Label) -> some View {
         Button {
             // the place changes at once: the fill turns on where you clicked, nothing slides
-            action(); open()
+            action()
+            tab = destination
         } label: {
             HStack(spacing: 10) { label() }
                 // moves as one when rows above it come or go
@@ -563,7 +795,7 @@ struct Sidebar: View {
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
                 .background {
-                    if selected {
+                    if selected && tab == destination {
                         RoundedRectangle(cornerRadius: 11, style: .continuous).fill(Violet.fillSelected)
                     }
                 }
@@ -573,8 +805,89 @@ struct Sidebar: View {
     }
 }
 
+/// One labeled group of saved chats (Emulator or physical Violet), observing its own ChatStore directly
+/// so renames and deletes act only on the owning store and both groups stay visible regardless of online/running state.
+private struct SidebarChatGroupSection: View {
+    let group: SidebarChatStoreGroup
+    @ObservedObject var store: ChatStore
+    @Binding var place: AgentPlace
+    @Binding var tab: ShellTab
+    let onRename: (ChatRecord) -> Void
+    let onDelete: (UUID) -> Void
+
+    init(group: SidebarChatStoreGroup, place: Binding<AgentPlace>, tab: Binding<ShellTab>,
+         onRename: @escaping (ChatRecord) -> Void, onDelete: @escaping (UUID) -> Void) {
+        self.group = group
+        self._store = ObservedObject(wrappedValue: group.store)
+        self._place = place
+        self._tab = tab
+        self.onRename = onRename
+        self.onDelete = onDelete
+    }
+
+    var body: some View {
+        if !store.chats.isEmpty {
+            Text(group.label)
+                .font(Violet.text(11).weight(.medium))
+                .foregroundStyle(Violet.inkFaint)
+                .padding(.horizontal, 12)
+                .padding(.top, 10)
+                .padding(.bottom, 2)
+            ForEach(store.chats) { chat in
+                let target = AgentPlace.savedChat(storeKey: group.key, id: chat.id)
+                Button {
+                    place = target
+                    tab = .agent
+                } label: {
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(chat.title).lineLimit(1)
+                            Text((chat.mission != nil ? "Mission · " : "") + chat.ended.formatted(.relative(presentation: .named)))
+                                .font(Violet.text(11.5)).foregroundStyle(Violet.inkFaint)
+                        }
+                        Spacer(minLength: 0)
+                        if chat.mission != nil { Image(systemName: "flag").font(.system(size: 10.5)).foregroundStyle(Violet.inkSoft) }
+                    }
+                    .geometryGroup()
+                    .font(Violet.text(13.5))
+                    .foregroundStyle(Violet.ink)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background {
+                        if place == target && tab == .agent {
+                            RoundedRectangle(cornerRadius: 11, style: .continuous).fill(Violet.fillSelected)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(SidebarRow())
+                .contextMenu {
+                    Button("Rename…") { onRename(chat) }
+                    Button("Delete chat", role: .destructive) { onDelete(chat.id) }
+                }
+            }
+        }
+    }
+}
+
+/// The round key for a panel beside the page: as the bar's other keys at rest, darker and in ink while its panel is open.
+private struct PanelKey: ButtonStyle {
+    let on: Bool
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(on ? Violet.ink : Violet.inkSoft)
+            .frame(width: 30, height: 30)
+            .background(Violet.round.fill(on ? Violet.fillSelected : Violet.fill))
+            .contentShape(Violet.round)
+            .scaleEffect(configuration.isPressed ? 0.94 : 1)
+            .animation(Violet.press, value: configuration.isPressed)
+    }
+}
+
 /// A list row: nothing at rest, a fill under the pointer, 0.98 when pressed.
-private struct SidebarRow: ButtonStyle {
+struct SidebarRow: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View { RowBody(configuration: configuration) }
     private struct RowBody: View {
         let configuration: Configuration
@@ -648,63 +961,109 @@ extension EnvironmentValues {
 }
 
 /// Violet's settings: the look, the talk key's colour, light or dark, and where the ring stands.
-struct SettingsSheet: View {
+private struct SettingsPage: View {
     @Binding var look: Look
     @Binding var keyTone: KeyTone
     @Binding var appearance: Appearance
     @Binding var ringPlace: RingPlace
     @Binding var theme: Theme
     @Binding var texture: Texture
+    /// changes with the look, the key colour, the ground and the texture (AgentShell.stamp)
+    let stamp: String
     @ObservedObject var updater: AppUpdater = .shared
-    var openUpdate: () -> Void = {}
-    let close: () -> Void
+    let cloudConnected: Bool
+    let connectCloud: (() -> Void)?
+    /// signs this Mac out of ChatGPT, when it can be done from here
+    var signOutCloud: (() -> Void)? = nil
+    let openUpdate: () -> Void
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 22) {
-            Text("Settings").font(Violet.display(26)).foregroundStyle(Violet.ink)
-            choice("Ground", "The colour of the window: aluminium, or one taken from a photograph. The last four came from dark photographs and are at their best in the dark.") {
-                HStack(spacing: 8) {
-                    ForEach(Theme.allCases) { th in
-                        Button { theme = th } label: {
-                            VStack(spacing: 5) {
-                                Circle().fill(th.swatch).frame(width: 30, height: 30)
-                                    .overlay(Circle().strokeBorder(theme == th ? Violet.ink : Violet.line, lineWidth: theme == th ? 2 : 1))
-                                Text(th.name).font(Violet.text(11.5)).foregroundStyle(theme == th ? Violet.ink : Violet.inkSoft)
-                            }
-                        }
-                        .buttonStyle(PressScale())
-                    }
-                }
-            }
-            choice("Texture", "A fine grain or a felt-like pile over the ground, as in the photographs.") {
-                Picker("", selection: $texture) { ForEach(Texture.allCases) { Text($0.name).tag($0) } }.pickerStyle(.segmented).labelsHidden()
-            }
-            choice("Look", "Liquid glass is rounded and lets the window show through; Violet is the brand’s: tight corners, solid surfaces, hairlines.") {
-                Picker("", selection: $look) { ForEach(Look.allCases) { Text($0.name).tag($0) } }.pickerStyle(.segmented).labelsHidden()
-            }
-            choice("Talk key", "The colour of the voice chat key, and of what is live.") {
-                Picker("", selection: $keyTone) { ForEach(KeyTone.allCases) { Text($0.name).tag($0) } }.pickerStyle(.segmented).labelsHidden()
-            }
-            choice("Appearance", nil) {
-                Picker("", selection: $appearance) { ForEach(Appearance.allCases) { Text($0.name).tag($0) } }.pickerStyle(.segmented).labelsHidden()
-            }
-            choice("The ring", "Where the agent’s ring stands beside its latest reply.") {
-                Picker("", selection: $ringPlace) { ForEach(RingPlace.allCases) { Text($0.short).tag($0) } }.pickerStyle(.segmented).labelsHidden()
-            }
-            UpdateSettingsSection(updater: updater, onOpenUpdate: openUpdate)
-            HStack { Spacer(); Button("Done", action: close).buttonStyle(Pill(kind: .dark)).keyboardShortcut(.defaultAction) }
-        }
-        .padding(26)
-        .frame(width: 500)
-        .background(Violet.ground)
+    private enum Section: String, CaseIterable {
+        case look = "Look"
+        case models = "Models"
+        case updates = "Updates"
     }
 
-    private func choice<C: View>(_ title: String, _ line: String?, @ViewBuilder _ control: () -> C) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title).font(Violet.text(14).weight(.medium)).foregroundStyle(Violet.ink)
-            if let line { Text(line).font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft).fixedSize(horizontal: false, vertical: true) }
-            control()
+    @State private var section: Section = (PreviewScreen.requested == .models || ProcessInfo.processInfo.environment["VIOLET_SETTINGS_SECTION"] == "models" || ShellRouter.shared.openModels) ? .models : .look
+    @ObservedObject private var router = ShellRouter.shared
+
+    var body: some View {
+        HStack(spacing: 0) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Settings")
+                    .font(Violet.text(12).weight(.medium))
+                    .foregroundStyle(Violet.inkSoft)
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 4)
+                    .accessibilityAddTraits(.isHeader)
+                ForEach(Section.allCases, id: \.self) { item in
+                    Button { section = item } label: {
+                        Text(item.rawValue)
+                            .font(Violet.text(13.5))
+                            .foregroundStyle(Violet.ink)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background {
+                                if section == item {
+                                    RoundedRectangle(cornerRadius: 11).fill(Violet.fillSelected)
+                                }
+                            }
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(SidebarRow())
+                    .accessibilityAddTraits(section == item ? .isSelected : [])
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.top, 72)
+            .frame(width: 148)
+            .frame(maxHeight: .infinity, alignment: .top)
+            .background(Violet.side)
+            .overlay(alignment: .trailing) { Rectangle().fill(Violet.line).frame(width: 1) }
+
+            if section == .look {
+                // the look is a builder with a page of its own: a live preview and the choices (LookBuilder.swift)
+                LookBuilder(theme: $theme, texture: $texture, look: $look, keyTone: $keyTone,
+                            appearance: $appearance, ringPlace: $ringPlace, stamp: stamp)
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: section == .models ? 26 : 22) {
+                        Text(section.rawValue)
+                            .font(Violet.display(34)).tracking(-0.34).foregroundStyle(Violet.ink)
+                            .accessibilityAddTraits(.isHeader)
+                        if section == .models {
+                            cloudModels
+                            localModels
+                        } else {
+                            UpdateSettingsSection(updater: updater, onOpenUpdate: openUpdate)
+                        }
+                    }
+                    .padding(.top, 72)
+                    .padding(.bottom, 40)
+                    .padding(.horizontal, 24)
+                    .frame(maxWidth: Violet.column, alignment: .leading)
+                    .frame(maxWidth: .infinity)
+                }
+                .id("\(section.rawValue)-\(stamp)")
+                .scrollIndicators(.never)
+            }
         }
+        .background(Violet.ground)
+        // asked for from outside (the sidebar's models item) while Settings is already open, or about to be
+        .onChange(of: router.modelsAsked) { _, _ in section = .models; router.openModels = false }
+        .onAppear { router.openModels = false }
+    }
+
+    private var cloudModels: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ModelsSectionHeading("ChatGPT account")
+                .frame(minHeight: 22)
+            ModelsAccountRow(connected: cloudConnected, connect: connectCloud, signOut: signOutCloud)
+        }
+    }
+
+    private var localModels: some View {
+        HostLocalModelsView(host: AppDelegate.shared, scrolls: false, heading: "On this Mac")
     }
 }
 
@@ -714,71 +1073,5 @@ struct Shortcut: View {
     init(_ keys: String) { self.keys = keys }
     var body: some View {
         Text(keys).font(.system(size: 11.5)).foregroundStyle(Violet.inkFaint).monospacedDigit()
-    }
-}
-
-
-/// Who you are here, for the sidebar's foot: ChatGPT signed in or not, and what would fix it.
-struct AccountLine {
-    var signedIn: Bool?
-    var fix: (label: String, run: () -> Void)?
-    /// the ChatGPT account, when signed in
-    var name: String? = nil
-    var signIn: (() -> Void)? = nil
-    var signOut: (() -> Void)? = nil
-}
-
-/// The sidebar's foot: you (your ChatGPT account and the settings) and light, dark or as the Mac is.
-private struct SidebarFoot: View {
-    let account: AccountLine
-    let settings: () -> Void
-    @Binding var appearance: Appearance
-
-    var body: some View {
-        HStack(spacing: 6) {
-            Menu {
-                if account.signedIn == true {
-                    if let name = account.name { Text("ChatGPT: \(name)") }
-                    if let signOut = account.signOut { Button("Sign out of ChatGPT", action: signOut) }
-                } else if let signIn = account.signIn {
-                    Button("Sign in with ChatGPT…", action: signIn)
-                }
-                Divider()
-                Button("Settings…", action: settings)
-                if let fix = account.fix, account.signedIn != false || account.signIn == nil { Button(fix.label, action: fix.run) }
-            } label: {
-                HStack(spacing: 10) {
-                    Image(systemName: "person.crop.circle").font(.system(size: 20, weight: .light)).foregroundStyle(Violet.ink)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text("You").font(Violet.text(13.5)).foregroundStyle(Violet.ink)
-                        Text(line).font(Violet.text(11.5)).foregroundStyle(Violet.inkFaint).lineLimit(1)
-                    }
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 10)
-                .frame(height: 46)
-                .contentShape(Rectangle())
-            }
-            .menuStyle(.button)
-            .buttonStyle(SidebarRow())
-            .menuIndicator(.hidden)
-            Button {
-                appearance = appearance.next
-            } label: {
-                Image(systemName: appearance.symbol).contentTransition(.symbolEffect(.replace))
-            }
-            .buttonStyle(RoundKey(dark: false, size: 30))
-            .help("Appearance: \(appearance.name)")
-        }
-        .padding(.vertical, 8)
-        .overlay(alignment: .top) { Rectangle().fill(Violet.line).frame(height: 1).padding(.horizontal, -10) }
-    }
-
-    private var line: String {
-        switch account.signedIn {
-        case true?: return account.name.map { "ChatGPT · \($0)" } ?? "ChatGPT · signed in"
-        case false?: return "ChatGPT · not signed in"
-        default: return "Account and settings"
-        }
     }
 }

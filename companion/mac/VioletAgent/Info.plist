@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>Violet Agent</string>
+	<string>$(PRODUCT_NAME)</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -32,6 +32,8 @@
 	<string>Violet Agent listens through this Mac's microphone only while you dictate a message to your agent.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>Violet Agent turns what you dictate into text on this Mac.</string>
+	<key>VioletAgentProfile</key>
+	<string>$(VIOLET_AGENT_PROFILE)</string>
 	<key>VioletRepoPath</key>
 	<string>$(VIOLET_REPO_PATH)</string>
 </dict>

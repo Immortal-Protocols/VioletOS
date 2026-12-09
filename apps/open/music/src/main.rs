@@ -124,7 +124,7 @@ fn main() {
     let mut tracks = library::load_index();
     let mut local_ids: HashSet<String> = library::scan_local_ids();
     synth::include(&mut tracks,&mut local_ids);
-    println!("music: loaded {} indexed tracks ({} local on Moto)", tracks.len(), local_ids.len());
+    println!("music: loaded {} indexed tracks ({} local on phone)", tracks.len(), local_ids.len());
 
     let (sync_tx, sync_rx) = sync::spawn();
     let mut player = player::Player::new().ok();
@@ -236,7 +236,7 @@ fn main() {
             println!("music: playing local {id}");
         } else {
             *downloading_id = Some(id.clone());
-            *sync_msg = "Downloading to Moto…".into();
+            *sync_msg = "Downloading to Violet…".into();
             if let Some(p) = player.as_mut() {
                 p.stop();
             }

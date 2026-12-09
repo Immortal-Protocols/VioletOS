@@ -160,6 +160,7 @@ class VoiceServer:
         self.models = None
         self.local_model_runtime = None
         self._audio_lock = threading.Lock()
+        self.speak_mac_replies = False
         self.ready = False
         self._stopping = threading.Event()
         self._load_s: dict[str, float] = {}
@@ -234,6 +235,7 @@ class VoiceServer:
             )
             conductor.bridge = self.bridge
             conductor.phone_control = self.phone_control
+            conductor.set_speak_mac_replies(self.speak_mac_replies)
 
             def exec_tool(name, args):
                 if name == "look_at_screen":
@@ -309,6 +311,11 @@ class VoiceServer:
                     getattr(obj, method)()
         with contextlib.suppress(Exception):
             self.phone.close()
+
+    def set_speak_mac_replies(self, enabled: bool) -> None:
+        self.speak_mac_replies = bool(enabled)
+        if self.conductor is not None:
+            self.conductor.set_speak_mac_replies(self.speak_mac_replies)
 
     def set_online(self, online):
         with self._audio_lock:
@@ -409,8 +416,11 @@ def main() -> int:
                 server.set_online(bool(c.get("online")))
             elif cmd == "client":
                 server.transport.report(c.get("msg") or {})
+            elif cmd == "speak_mac_replies":
+                server.set_speak_mac_replies(bool(c.get("on", False)))
             elif cmd == "text" and conductor is not None:
-                conductor.inject_text_turn(str(c.get("text", "")))
+                origin = str(c.get("origin") or "phone")
+                conductor.inject_text_turn(str(c.get("text", "")), origin=origin)
             elif cmd == "interrupt" and conductor is not None:
                 conductor._background(conductor._interrupt_reply, "phone tap")
             elif cmd == "rename" and conductor is not None and conductor.identity is not None:

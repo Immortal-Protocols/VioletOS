@@ -136,11 +136,12 @@ class VioletConductor(CodexConductor):
             return
         started = time.monotonic()
         self.bus.emit("status", state="thinking")
+        speak = bool(self.speaker and self._should_speak(s.reply_origin))
         said = {"utterance": None, "text": ""}
 
         def piece(p):
-            if said["utterance"] is None and self.speaker:
-                said["utterance"] = s.utterance = self.speaker.utterance(s.rid, started)
+            if speak and said["utterance"] is None and self.speaker:
+                said["utterance"] = s.utterance = self.speaker.utterance(s.rid, started, origin=s.reply_origin)
             said["text"] += p
             self.bus.emit("assistant_partial", id=s.rid, text=redact(said["text"]))
             if said["utterance"]:
@@ -182,11 +183,40 @@ class VioletConductor(CodexConductor):
         )
         u = said["utterance"]
         if u is None:
+            if not speak:
+                self._finish_silent_local(
+                    s.rid, s.conversation, s.thread, s.turn, text, reply,
+                    interrupted=s.cancelled.is_set(), origin=s.reply_origin,
+                )
+                return
             self.bus.emit("assistant_turn", id=s.rid, text="", interrupted=s.cancelled.is_set())
             self.bus.emit("status", state="listening")
             return
         u.finish()
         self._background(self._heard_local, u, s.rid, s.conversation, s.thread, s.turn, text)
+
+    def _finish_silent_local(self, rid, conversation, thread, turn, user, reply, *, interrupted=False, origin="mac_text"):
+        super()._finish_silent_turn(rid, conversation, thread, turn, reply, interrupted=interrupted, origin=origin)
+        if self.local_only:
+            return
+        cut = ", and the owner cut you off there" if interrupted else ""
+        note = (
+            f'(Answered on this Mac without you, before this message: the owner said "{user}"; '
+            f'you said "{reply.strip()}"{cut}.)'
+        )
+        with self._lock:
+            self._late_notes.append((conversation, note))
+
+    def _finish_silent_turn(self, rid, conversation, thread, turn, text, *, interrupted=False, origin="mac_text"):
+        super()._finish_silent_turn(rid, conversation, thread, turn, text, interrupted=interrupted, origin=origin)
+        if self.local is None:
+            return
+        with self._lock:
+            user = self._codex_turns.pop(rid, None)
+        self.local.record(
+            user if user is not None else "(no message: you gave them a task update)",
+            text,
+        )
 
     def _heard_local(self, utterance, rid, conversation, thread, turn, user):
         super()._heard(utterance, rid, conversation, thread, turn)
@@ -322,7 +352,9 @@ class VioletConductor(CodexConductor):
                     "active_task_id": running.id, "active_goal": running.goal,
                     "message": "A build is already running. This request did not start.",
                 }
-            task = Task(next(self._ids), "build", request)
+            conv = self.sessions.get("conversation")
+            turn_origin = conv.reply_origin if conv is not None else "phone"
+            task = Task(next(self._ids), "build", request, turn_origin=turn_origin)
             task.detail = "Starting the build."
             self.tasks[task.id] = task
             self._publish(task)
@@ -368,7 +400,9 @@ class VioletConductor(CodexConductor):
             t.result, t.detail, t.finished = str(result), "", time.time()
             self._publish(t)
         s = self.sessions["conversation"]
-        self._announcements.put(TaskAnnouncement(self.conversation, t.id, t.result, s.thread, s.turn))
+        self._announcements.put(TaskAnnouncement(
+            self.conversation, t.id, t.result, s.thread, s.turn, turn_origin=t.turn_origin,
+        ))
 
     def announce_slow_build(self, task_id, text):
         task = self._build(task_id)
@@ -376,7 +410,9 @@ class VioletConductor(CodexConductor):
             return
         session = self.sessions["conversation"]
         # Announcements are deduplicated by task ID; use a separate key for the slow-build notice.
-        self._announcements.put(TaskAnnouncement(self.conversation, -task.id, text, session.thread, session.turn))
+        self._announcements.put(TaskAnnouncement(
+            self.conversation, -task.id, text, session.thread, session.turn, turn_origin=task.turn_origin,
+        ))
 
     def _publish(self, task):
         self.bus.emit("task", task=self.task_snapshot(task))

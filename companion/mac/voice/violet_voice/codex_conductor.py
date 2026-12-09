@@ -140,6 +140,7 @@ class Session:
     computer: bool = False
     workspace_task: str | None = None  # the page task this conversation turn serves (docs/APP-BUILDER.md §4.3)
     workspace_turn: tuple | None = None  # (turnId, page task) once that turn started: its tool calls report to it
+    reply_origin: str = 'phone'  # 'phone' | 'mac_text'
 
 
 @dataclass(frozen=True)
@@ -149,6 +150,7 @@ class TaskAnnouncement:
     text: str
     thread: str | None
     turn: str | None
+    turn_origin: str = 'phone'
 
 
 class CodexConductor:
@@ -161,6 +163,7 @@ class CodexConductor:
         self.computer_link, self.computer_tools = computer_link, []
         self._activity_heartbeat_at = 0.0
         self.model = model
+        self.speak_mac_replies = False
         self.conversation = transcripts.new(model)
         self.sessions = {'conversation': Session('conversation', conversation=self.conversation)}
         self.tasks = {}
@@ -244,17 +247,34 @@ class CodexConductor:
     def _background(self, fn, *args):
         threading.Thread(target=fn, args=args, daemon=True).start()
 
-    def inject_text_turn(self, text, workspace_task=None):
-        self._background(self._user_turn, text, workspace_task)
+    def set_speak_mac_replies(self, enabled: bool):
+        enabled = bool(enabled)
+        with self._lock:
+            self.speak_mac_replies = enabled
+        if not enabled:
+            s = self.sessions.get('conversation')
+            if s is not None and s.reply_origin == 'mac_text' and s.utterance is not None:
+                s.utterance.cancel()
+                if self.speaker:
+                    self.speaker.stop()
 
-    def _user_turn(self, text, workspace_task=None):
+    def _should_speak(self, origin: str) -> bool:
+        if origin == 'mac_text':
+            with self._lock:
+                return self.speak_mac_replies
+        return True
+
+    def inject_text_turn(self, text, workspace_task=None, origin='phone'):
+        self._background(self._user_turn, text, workspace_task, origin)
+
+    def _user_turn(self, text, workspace_task=None, origin='phone'):
         if self.life is not None:
             self.life.user_active()
         s = self.sessions['conversation']
         try:
             with s.submit_lock:
                 if self.sessions['conversation'] is not s:  # a reset replaced it while this turn waited:
-                    self._background(self._user_turn, text, workspace_task)  # run on the new one instead
+                    self._background(self._user_turn, text, workspace_task, origin)  # run on the new one instead
                     return
                 try:
                     self._interrupt_reply('new user turn')  # a page task whose turn had not ended is cancelled
@@ -263,8 +283,9 @@ class CodexConductor:
                 s.cancelled.clear()
                 s.rid = next(self._reply_ids)
                 s.turn = None
-                self.log(s, 'user_message', text=text, reply_id=s.rid)
-                self.bus.emit('user_turn', id=s.rid, text=redact(text))
+                s.reply_origin = origin or 'phone'
+                self.log(s, 'user_message', text=text, reply_id=s.rid, origin=s.reply_origin)
+                self.bus.emit('user_turn', id=s.rid, text=redact(text), origin=s.reply_origin)
                 if self.life is not None and hasattr(self.life, 'record_user'):
                     try:self.life.record_user(text)
                     except Exception:self.log(s,'memory_unavailable')
@@ -286,7 +307,11 @@ class CodexConductor:
             s.task.status, s.task.finished = 'running', None
             self._task_event(s)
         else:
-            s.utterance = self.speaker.utterance(s.rid, s.started) if self.speaker else None
+            s.utterance = (
+                self.speaker.utterance(s.rid, s.started, origin=s.reply_origin)
+                if (self.speaker and self._should_speak(s.reply_origin))
+                else None
+            )
             self.bus.emit('status', state='thinking')
         notes = []
         if not s.task:
@@ -356,7 +381,9 @@ class CodexConductor:
                                          'The idle workspace could not be released. Check the phone before restarting Rose.')
             with self._lock:
                 tid = next(self._ids)
-                task = Task(tid, 'phone', goal)
+                conv = self.sessions.get('conversation')
+                turn_origin = conv.reply_origin if (origin == 'user' and conv is not None) else 'phone'
+                task = Task(tid, 'phone', goal, turn_origin=turn_origin)
                 s = Session(f'app-{tid}', task=task, app=app, package=package, conversation=self.conversation,
                             origin=origin, wake_id=wake_id, action_id=action_id)
                 if origin == 'autonomous':
@@ -698,15 +725,13 @@ class CodexConductor:
                 # A follow-up can replace this session's task before speech is free.
                 if s.origin == 'user':
                     self._announcements.put(TaskAnnouncement(s.conversation, s.task.id, s.task.result,
-                                                             s.thread, s.turn))
+                                                             s.thread, s.turn, turn_origin=s.task.turn_origin))
             elif s.utterance:
                 s.utterance.finish()
                 self._background(self._heard, s.utterance, s.rid, s.conversation, s.thread, s.turn)
             else:
-                if self.life is not None and hasattr(self.life, 'record_assistant'):
-                    self._background(self.life.record_assistant, s.text, status != 'completed')
-                self.bus.emit('assistant_turn', id=s.rid, text=redact(s.text), interrupted=status != 'completed')
-                self.bus.emit('status', state='listening')
+                self._finish_silent_turn(s.rid, s.conversation, s.thread, s.turn, s.text,
+                                         interrupted=(status != 'completed'), origin=s.reply_origin)
         elif kind == 'failure':
             if e.get('fatal') and s.task:self.cancel(s.task.id)
             if s.busy:
@@ -1036,6 +1061,15 @@ class CodexConductor:
         self._task_event(s)
         return result, view.ensure_image()
 
+    def _finish_silent_turn(self, rid, conversation, thread, turn, text, *, interrupted=False, origin='mac_text'):
+        self.store.append(conversation, 'conversation', 'assistant_heard',
+                          dict(text=text, interrupted=interrupted, silent=True, origin=origin),
+                          thread=thread, turn=turn, model=self.model)
+        self.bus.emit('assistant_turn', id=rid, text=redact(text), interrupted=interrupted, origin=origin)
+        self.bus.emit('status', state='listening')
+        if self.life is not None and hasattr(self.life, 'record_assistant'):
+            self._background(self.life.record_assistant, text, interrupted)
+
     def _heard(self, utterance, rid, conversation, thread, turn):
         utterance.done.wait(180)
         text = utterance.heard()
@@ -1089,7 +1123,7 @@ class CodexConductor:
                 self.log(self.sessions['conversation'], 'user_message', text=ev.text)
                 self._background(self._interrupt_reply, 'voice hold')
             else:
-                self.inject_text_turn(ev.text)
+                self.inject_text_turn(ev.text, origin='phone')
 
     def _announce(self):
         s = self.sessions['conversation']
@@ -1110,17 +1144,23 @@ class CodexConductor:
                     key = (announcement.conversation, announcement.task_id)
                     if announcement.conversation == s.conversation and key not in self._reported_tasks:
                         break
-            if not self.speaker or not announcement.text:
+            if not announcement.text:
                 return
             rid = next(self._reply_ids)
-            utterance = self.speaker.utterance(rid, None)
-            s.rid, s.utterance = rid, utterance
-            utterance.add(announcement.text)
-            utterance.finish()
             with self._lock:
                 self._reported_tasks.add(key)
-            self._background(self._heard, utterance, rid, announcement.conversation,
-                             announcement.thread, announcement.turn)
+            if self.speaker and self._should_speak(announcement.turn_origin):
+                utterance = self.speaker.utterance(rid, None, origin=announcement.turn_origin)
+                s.rid, s.utterance, s.reply_origin = rid, utterance, announcement.turn_origin
+                utterance.add(announcement.text)
+                utterance.finish()
+                self._background(self._heard, utterance, rid, announcement.conversation,
+                                 announcement.thread, announcement.turn)
+            else:
+                s.rid, s.utterance, s.reply_origin = rid, None, announcement.turn_origin
+                self._finish_silent_turn(rid, announcement.conversation, announcement.thread,
+                                         announcement.turn, announcement.text,
+                                         interrupted=False, origin=announcement.turn_origin)
         finally:
             s.submit_lock.release()
 

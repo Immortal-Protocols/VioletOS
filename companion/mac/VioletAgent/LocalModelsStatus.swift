@@ -29,7 +29,13 @@ enum LocalModelCategory: String, CaseIterable, Codable, Sendable, Identifiable {
     case safetyAndSystem = "Safety & System"
 
     var id: String { rawValue }
-    var title: String { rawValue }
+    var title: String {
+        switch self {
+        case .broVoice: return "OpenAI Voice"
+        case .localVoice: return "Local Voice and Chat"
+        default: return rawValue
+        }
+    }
 
     var purpose: String {
         switch self {
@@ -113,6 +119,7 @@ enum LocalModelAction: String, CaseIterable, Codable, Sendable {
     case installVoiceModels
     case startVoiceModels
     case installLocomo
+    case installInkling
     case importInkling
     case openInklingFolder
     case retryInkling
@@ -122,6 +129,7 @@ enum LocalModelAction: String, CaseIterable, Codable, Sendable {
         case .installVoiceModels: return "Install"
         case .startVoiceModels: return "Start"
         case .installLocomo: return "Install"
+        case .installInkling: return "Install"
         case .importInkling: return "Import…"
         case .openInklingFolder: return "Open Folder"
         case .retryInkling: return "Retry"
@@ -427,6 +435,8 @@ enum InklingAssetProbe {
         return ConfigMetadata(nameOrPath: nameOrPath, modelType: modelType, architecture: architecture)
     }
 
+    static let runtimeDirectoryName = "nanoattention-0.3.76"
+
     static func assetsDirectory(appSupport: URL? = nil) -> URL {
         let base = appSupport ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         return base.appendingPathComponent("Violet Agent/Inkling", isDirectory: true)
@@ -438,7 +448,7 @@ enum InklingAssetProbe {
     ) -> Inspection {
         let fm = FileManager.default
         let assets = assetsDirectory(appSupport: appSupport)
-        let runtime = assets.appendingPathComponent("nanoattention-0.3.4", isDirectory: true)
+        let runtime = assets.appendingPathComponent(runtimeDirectoryName, isDirectory: true)
         let adapterPath = environment["VIOLET_NANO_ADAPTER"] ?? runtime.appendingPathComponent("tools/inkling_adapter.py").path
         let binaryPath = environment["VIOLET_NANO_BINARY"] ?? runtime.appendingPathComponent("nano").path
         let checkpointPath = environment["VIOLET_INKLING_SNAPSHOT"] ?? assets.appendingPathComponent("checkpoint").path
@@ -496,7 +506,7 @@ enum InklingAssetInstaller {
             }
             var missing: [String] = []
             if !inspection.checkpointInstalled { missing.append("checkpoint") }
-            if !inspection.runtimeInstalled { missing.append("nanoattention-0.3.4") }
+            if !inspection.runtimeInstalled { missing.append(InklingAssetProbe.runtimeDirectoryName) }
             return "Imported \(list). Still missing: \(missing.joined(separator: ", "))."
         }
     }
@@ -508,7 +518,7 @@ enum InklingAssetInstaller {
         var errorDescription: String? {
             switch self {
             case .unrecognizedFolder:
-                return "Select an Inkling folder containing checkpoint/config.json, nanoattention-0.3.4/nano, or draft/model.safetensors."
+                return "Select an Inkling folder containing checkpoint/config.json, \(InklingAssetProbe.runtimeDirectoryName)/nano, or draft/model.safetensors."
             case .copyFailed(let message):
                 return "Could not import Inkling assets: \(message)"
             }
@@ -532,10 +542,11 @@ enum InklingAssetInstaller {
         if fm.isReadableFile(atPath: subCheckpoint.appendingPathComponent("config.json").path) {
             plan.append(("checkpoint", subCheckpoint, assets.appendingPathComponent("checkpoint", isDirectory: true)))
         }
-        let subRuntime = source.appendingPathComponent("nanoattention-0.3.4", isDirectory: true)
+        let runtimeDir = InklingAssetProbe.runtimeDirectoryName
+        let subRuntime = source.appendingPathComponent(runtimeDir, isDirectory: true)
         if fm.isExecutableFile(atPath: subRuntime.appendingPathComponent("nano").path),
            fm.isReadableFile(atPath: subRuntime.appendingPathComponent("tools/inkling_adapter.py").path) {
-            plan.append(("nanoattention-0.3.4", subRuntime, assets.appendingPathComponent("nanoattention-0.3.4", isDirectory: true)))
+            plan.append((runtimeDir, subRuntime, assets.appendingPathComponent(runtimeDir, isDirectory: true)))
         }
         let subDraft = source.appendingPathComponent("draft", isDirectory: true)
         if fm.isReadableFile(atPath: subDraft.appendingPathComponent("model.safetensors").path) {
@@ -547,7 +558,7 @@ enum InklingAssetInstaller {
                 plan.append(("checkpoint", source, assets.appendingPathComponent("checkpoint", isDirectory: true)))
             } else if fm.isExecutableFile(atPath: source.appendingPathComponent("nano").path),
                       fm.isReadableFile(atPath: source.appendingPathComponent("tools/inkling_adapter.py").path) {
-                plan.append(("nanoattention-0.3.4", source, assets.appendingPathComponent("nanoattention-0.3.4", isDirectory: true)))
+                plan.append((runtimeDir, source, assets.appendingPathComponent(runtimeDir, isDirectory: true)))
             } else if fm.isReadableFile(atPath: source.appendingPathComponent("model.safetensors").path) {
                 plan.append(("draft", source, assets.appendingPathComponent("draft", isDirectory: true)))
             }
@@ -805,8 +816,8 @@ enum LocalModelInventory {
             action = nil
             secondaryAction = nil
         } else if !nano.checkpointInstalled || !nano.runtimeInstalled {
-            action = .importInkling
-            secondaryAction = .openInklingFolder
+            action = .installInkling
+            secondaryAction = nil
         } else if speech.speechEnabled && !input.voiceBackendIsBro {
             action = .retryInkling
             secondaryAction = .openInklingFolder
@@ -900,8 +911,8 @@ enum LocalModelInventory {
         let vadState = resolveSpeechState(
             id: "voice-vad",
             isListenerComponent: true,
-            activelyRunning: s.online,
-            activeTaskText: hearing ? "Speech detected" : "Listening (16 kHz)",
+            activelyRunning: hearing,
+            activeTaskText: "Speech detected",
             loadedDetail: (s.online ? "32 ms frames @ 16 kHz" : "Loaded · phone offline") + listenerLoadSuffix
         )
         let streamASRState = resolveSpeechState(
@@ -1120,7 +1131,7 @@ enum LocalModelInventory {
         let action: LocalModelAction?
         if state == .unavailable {
             if !input.inkling.checkpointInstalled || !input.inkling.runtimeInstalled {
-                action = .importInkling
+                action = .installInkling
             } else if !input.inkling.ready && !input.inkling.starting {
                 action = .retryInkling
             } else {

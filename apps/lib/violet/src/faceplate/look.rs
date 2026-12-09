@@ -69,6 +69,9 @@ pub const OPTIONS: &[(&str, &[&str])] = &[
     // Settings › Sound and touch › Touch signals (os/shell.js `haptics: true`): off, nothing
     // asks the motor for a signal (`crate::haptic`).
     ("haptics", &["on", "off"]),
+    // Settings › Agent › Speak replies to Mac messages: off by default for new and existing
+    // installs so typed Mac messages (and their delayed build updates) stay text-only on the phone.
+    ("agentSpeakMac", &["off", "on"]),
 ];
 
 /// The settings whose default is not their first option: the reference lists the options in

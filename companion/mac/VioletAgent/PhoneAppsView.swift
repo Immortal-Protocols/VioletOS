@@ -135,7 +135,7 @@ struct PhoneAppsView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
-                    Text(model.phone?.name ?? "VioletOS Phone")
+                    Text(model.phone?.displayName ?? "Violet phone")
                         .font(.system(size: 24, weight: .bold))
                         .foregroundStyle(VioletPalette.ink)
                     HStack(spacing: 8) {
@@ -252,7 +252,7 @@ struct PhoneAppsView: View {
         VStack(spacing: 10) {
             if model.phoneAppsSyncing {
                 ProgressView()
-                Text("Syncing apps from \(model.phone?.name ?? "phone")…")
+                Text("Syncing apps from \(model.phone?.displayName ?? "Violet phone")…")
                     .font(.callout)
                     .foregroundStyle(VioletPalette.muted)
             } else if !search.isEmpty {

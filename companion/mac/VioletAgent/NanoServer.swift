@@ -42,6 +42,12 @@ final class NanoServer {
         )
     }
 
+    static func liveProcessID(
+        port: Int = Int(ProcessInfo.processInfo.environment["VIOLET_NANO_PORT"] ?? "8080") ?? 8080
+    ) -> pid_t? {
+        hosts[port]?.processIdentifier
+    }
+
     func snapshot(probe: InklingAssetProbe.Inspection) -> InklingRuntimeSnapshot {
         host?.snapshot(probe: probe) ?? Self.liveSnapshot(port: port, probe: probe)
     }
@@ -95,6 +101,10 @@ private final class NanoProcess {
     }
 
     private var process: Process?
+    var processIdentifier: pid_t? {
+        guard let process, process.isRunning else { return nil }
+        return process.processIdentifier
+    }
     private var observer: NSObjectProtocol?
     private(set) var ready = false
     private(set) var attachedExternal = false
@@ -132,12 +142,26 @@ private final class NanoProcess {
         checkHealth { [weak self] alive, models in
             guard let self, !self.stopped else { return }
             if alive {
-                self.ready = true
-                self.attachedExternal = true
-                self.servedModels = models
-                self.lastError = nil
-                self.onLog("NanoServer: attached to existing Inkling server on 127.0.0.1:\(self.port)")
-                self.onReady(true)
+                self.onLog("NanoServer: verifying existing Inkling server on 127.0.0.1:\(self.port)…")
+                self.verifyCompletion { [weak self] result in
+                    guard let self, !self.stopped else { return }
+                    switch result {
+                    case .success:
+                        self.ready = true
+                        self.attachedExternal = true
+                        self.servedModels = models
+                        self.lastError = nil
+                        self.onLog("NanoServer: attached to verified Inkling server on 127.0.0.1:\(self.port)")
+                        self.onReady(true)
+                    case .failure(let error):
+                        self.ready = false
+                        self.attachedExternal = false
+                        self.servedModels = []
+                        self.lastError = error.localizedDescription
+                        self.onLog("NanoServer: existing Inkling server on 127.0.0.1:\(self.port) failed completion check: \(error.localizedDescription)")
+                        self.onReady(false)
+                    }
+                }
                 return
             }
             self.launch(repo: repo, support: support)
@@ -149,7 +173,7 @@ private final class NanoProcess {
         let fm = FileManager.default
         let assets = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Violet Agent/Inkling", isDirectory: true)
-        let runtime = assets.appendingPathComponent("nanoattention-0.3.4", isDirectory: true)
+        let runtime = assets.appendingPathComponent(InklingAssetProbe.runtimeDirectoryName, isDirectory: true)
         let adapter = env["VIOLET_NANO_ADAPTER"] ?? runtime.appendingPathComponent("tools/inkling_adapter.py").path
         let binary = env["VIOLET_NANO_BINARY"] ?? runtime.appendingPathComponent("nano").path
         let checkpoint = env["VIOLET_INKLING_SNAPSHOT"] ?? assets.appendingPathComponent("checkpoint").path
@@ -238,11 +262,25 @@ private final class NanoProcess {
         checkHealth { [weak self] alive, models in
             guard let self, !self.stopped, self.process === process else { return }
             if alive {
-                self.ready = true
-                self.servedModels = models
-                self.lastError = nil
-                self.onLog("NanoServer: Inkling 2 Mini ready on 127.0.0.1:\(self.port)")
-                self.onReady(true)
+                self.onLog("NanoServer: verifying Inkling 2 Mini completion on 127.0.0.1:\(self.port)…")
+                self.verifyCompletion { [weak self] result in
+                    guard let self, !self.stopped, self.process === process else { return }
+                    switch result {
+                    case .success:
+                        self.ready = true
+                        self.servedModels = models
+                        self.lastError = nil
+                        self.onLog("NanoServer: Inkling 2 Mini ready on 127.0.0.1:\(self.port)")
+                        self.onReady(true)
+                    case .failure(let error):
+                        let message = error.localizedDescription
+                        self.onLog("NanoServer: Inkling 2 Mini completion check failed: \(message)")
+                        self.stop()
+                        self.lastError = message
+                        self.notifyStateChange()
+                        self.onReady(false)
+                    }
+                }
             } else {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
                     guard !self.stopped, self.process === process else { return }
@@ -263,6 +301,90 @@ private final class NanoProcess {
             let ok = (resp as? HTTPURLResponse)?.statusCode == 200 && ids.contains(model)
             DispatchQueue.main.async { done(ok, ids) }
         }.resume()
+    }
+
+    private func verifyCompletion(_ done: @escaping (Result<Void, Error>) -> Void) {
+        let model = ProcessInfo.processInfo.environment["VIOLET_NANO_MODEL"] ?? "flint"
+        Self.runCompletionProbe(port: port, model: model, timeout: 60.0, done: done)
+    }
+
+    static func runCompletionProbe(
+        port: Int,
+        model: String,
+        timeout: TimeInterval = 60.0,
+        attempt: Int = 0,
+        done: @escaping (Result<Void, Error>) -> Void
+    ) {
+        guard let url = URL(string: "http://127.0.0.1:\(port)/v1/chat/completions") else {
+            return DispatchQueue.main.async {
+                done(.failure(ProbeError("invalid completion URL")))
+            }
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = timeout
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue("Bearer local", forHTTPHeaderField: "Authorization")
+        let body: [String: Any] = [
+            "model": model,
+            "messages": [["role": "user", "content": "Say ok."]],
+            "temperature": 0.0,
+            "max_tokens": 8,
+        ]
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+        URLSession.shared.dataTask(with: req) { data, resp, error in
+            let statusCode = (resp as? HTTPURLResponse)?.statusCode
+            let validPayload = data.map(Self.isValidCompletionPayload) ?? false
+            let detail = error?.localizedDescription ?? Self.extractErrorDetail(from: data)
+            let outcome = NanoProbePolicy.classify(
+                statusCode: statusCode,
+                validPayload: validPayload,
+                errorDetail: detail,
+                attempt: attempt
+            )
+            DispatchQueue.main.async {
+                switch outcome {
+                case .ready, .busyButHealthy:
+                    done(.success(()))
+                case .retryBusy(let delay):
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                        Self.runCompletionProbe(port: port, model: model, timeout: timeout, attempt: attempt + 1, done: done)
+                    }
+                case .failed(let message):
+                    done(.failure(ProbeError(message)))
+                }
+            }
+        }.resume()
+    }
+
+    private static func isValidCompletionPayload(_ data: Data) -> Bool {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let choices = obj["choices"] as? [[String: Any]],
+              let first = choices.first,
+              first["message"] is [String: Any] else {
+            return false
+        }
+        return true
+    }
+
+    private static func extractErrorDetail(from data: Data?) -> String? {
+        guard let data, !data.isEmpty else { return nil }
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let err = obj["error"] as? [String: Any], let msg = err["message"] as? String, !msg.isEmpty {
+                return msg
+            }
+            if let msg = obj["error"] as? String, !msg.isEmpty {
+                return msg
+            }
+        }
+        let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (raw?.isEmpty == false) ? raw : nil
+    }
+
+    private struct ProbeError: LocalizedError {
+        let message: String
+        init(_ message: String) { self.message = message }
+        var errorDescription: String? { message }
     }
 
     private struct Models: Decodable {

@@ -38,6 +38,8 @@ final class AgentModel: ObservableObject {
     @Published private(set) var modelDownloadProgress: ModelDownloadProgress?
     @Published private(set) var modelStartupDetail: String?
     @Published private(set) var localModels: [LocalModelEntry] = []
+    @Published private(set) var modelInstallSnapshot = ModelInstallSnapshot()
+    @Published private(set) var modelResourceSnapshot = ModelResourceSnapshot()
     @Published private(set) var modelActionMessage: String?
     @Published private(set) var importingInkling = false
     var localModelsSummary: LocalModelsSummary { LocalModelsSummary(entries: localModels) }
@@ -98,10 +100,33 @@ final class AgentModel: ObservableObject {
     private var locomoRegistration: URL { host.support.appendingPathComponent("locomo-plugin") }
 
     @Published var phoneApps: [PhoneApp] = []
+    @Published private(set) var phoneAppsHasSnapshot = false
+    @Published private(set) var phoneAppsSyncedLive = false
     @Published var appBackends: [String: BackendDeployment] = [:]
     @Published var phoneAppsFreeBytes: Int64?
     @Published var phoneAppsPythonInstalled: Bool?
     @Published var phoneAppsSyncing = false
+
+    /// Reconcilable inventory state for the paired phone: distinguishes live sync, offline cache, syncing, and unavailable.
+    var phoneAppsInventory: PhoneAppInventory {
+        guard let key = phone?.key else { return .unpaired }
+        if online {
+            if phoneAppsSyncing {
+                return .syncing(deviceID: key, cached: phoneAppsHasSnapshot ? phoneApps : [])
+            }
+            if phoneAppsSyncedLive {
+                return .synced(deviceID: key, apps: phoneApps)
+            }
+            if phoneAppsHasSnapshot {
+                return .cachedOffline(deviceID: key, apps: phoneApps)
+            }
+            return .unavailable(deviceID: key)
+        }
+        if phoneAppsHasSnapshot {
+            return .cachedOffline(deviceID: key, apps: phoneApps)
+        }
+        return .unavailable(deviceID: key)
+    }
     @Published var activeMirrorFrame: NSImage?
     @Published var activeMirrorPackage: String?
     @Published var activeMirrorStatus = ""
@@ -239,6 +264,10 @@ final class AgentModel: ObservableObject {
     /// The phone takes Violet's speech as µ-law (record 0x24, half the bytes of
     /// 0x21's s16le), which matters through a relay: "speech_mulaw" in its hello.
     private var phoneMulaw = false
+    /// Settings › Agent › Speak replies to Mac messages on the paired phone (default off).
+    @Published private(set) var phoneSpeakMacReplies = false
+    /// Origin of the currently speaking reply ("phone" or "mac_text") for defense-in-depth audio gating.
+    private var currentSpeechOrigin: String = TurnOrigin.phone.rawValue
     private var request = ""
     private var installs: [String: (UUID, ([String: Any]) -> Void)] = [:]
     /// Answers the phone owes: its list of apps, and removals by name.
@@ -283,6 +312,8 @@ final class AgentModel: ObservableObject {
         if let environment = VoiceAgent.environment(repo: repo, support: host.support) {
             voiceModelsDownloaded = fm.fileExists(atPath: environment.appendingPathComponent(".violet-voice-models-ready").path)
         }
+        modelInstallSnapshot = host.modelInstallSnapshot
+        modelResourceSnapshot = host.modelResourceSnapshot
         restoreMissionBuilds()
         loadCachedPhoneApps()
         refreshAppBackends()
@@ -529,6 +560,84 @@ final class AgentModel: ObservableObject {
 
     func downloadVoiceModels() { host.requestModels(for: self) }
 
+    func setModelsViewVisible(_ visible: Bool) {
+        host.setModelsViewVisible(visible)
+    }
+
+    func refreshModelResources(forceDiskRescan: Bool = false) {
+        host.refreshModelResources(forceDiskRescan: forceDiskRescan)
+    }
+
+    func syncHostResourceSnapshot(_ snapshot: ModelResourceSnapshot) {
+        if snapshot != modelResourceSnapshot {
+            modelResourceSnapshot = snapshot
+        }
+    }
+
+    func installModel(id: String) {
+        if id == "locomo-music" {
+            modelActionMessage = nil
+            setupLocomo()
+            return
+        }
+        host.installModel(id: id)
+    }
+
+    func installAllLocalVoice() {
+        host.installAllLocalVoice()
+    }
+
+    func cancelInstall(modelID: String? = nil) {
+        host.cancelInstall(modelID: modelID)
+    }
+
+    func resumeInstall(modelID: String) {
+        host.resumeInstall(modelID: modelID)
+    }
+
+    func retryInstall(modelID: String) {
+        if modelID == "locomo-music" {
+            modelActionMessage = nil
+            setupLocomo()
+            return
+        }
+        host.retryInstall(modelID: modelID)
+    }
+
+    func startModel(id: String) {
+        if id == "inkling-llm" || id == "local-builder" {
+            retryInkling()
+        } else if ModelInstallUnit.speechStack.modelIDs.contains(id) {
+            startVoiceModels()
+        }
+    }
+
+    func syncHostInstallSnapshot(_ snapshot: ModelInstallSnapshot) {
+        modelInstallSnapshot = snapshot
+        let speechActive = snapshot.activeUnit == .speechStack || snapshot.queuedUnits.contains(.speechStack)
+        downloadingVoiceModels = speechActive
+        let speechState = snapshot.state(for: "voice-vad")
+        if let err = speechState?.errorMessage {
+            modelSetupMessage = err
+        } else if speechActive || speechState?.phase.isTerminalReady == true {
+            modelSetupMessage = nil
+        }
+        if snapshot.activeUnit == .speechStack {
+            let group = snapshot.localVoiceGroup
+            let progress = group.progress
+            modelDownloadProgress = ModelDownloadProgress(
+                title: group.detail ?? "Downloading voice models…",
+                step: group.phase == .preparing || group.phase == .installing ? 1 : 2,
+                stages: 3,
+                bytes: progress?.downloadedBytes.map { Int(min($0, Int64(Int.max))) },
+                totalBytes: progress?.totalBytes.map { Int(min($0, Int64(Int.max))) }
+            )
+        } else {
+            modelDownloadProgress = nil
+        }
+        refreshLocalModels()
+    }
+
     func modelSetupFinished(ready: Bool, error: String?) {
         if ready { modelsInstalled() }
         else { modelSetupMessage = error }
@@ -617,6 +726,8 @@ final class AgentModel: ObservableObject {
         case .installLocomo:
             modelActionMessage = nil
             setupLocomo()
+        case .installInkling:
+            host.installInkling()
         case .importInkling:
             importInklingAssets()
         case .openInklingFolder:
@@ -644,7 +755,7 @@ final class AgentModel: ObservableObject {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
                                                     attributes: [.posixPermissions: 0o700])
             NSWorkspace.shared.open(dir)
-            modelActionMessage = "Place checkpoint/ and nanoattention-0.3.4/ in \(dir.path), then click Retry."
+            modelActionMessage = "Place checkpoint/ and \(InklingAssetProbe.runtimeDirectoryName)/ in \(dir.path), then click Retry."
         } catch {
             modelActionMessage = "Could not open Inkling folder: \(error.localizedDescription)"
         }
@@ -652,10 +763,10 @@ final class AgentModel: ObservableObject {
     }
 
     func importInklingAssets() {
-        guard !importingInkling else { return }
+        guard !importingInkling, !host.installingInkling else { return }
         let panel = NSOpenPanel()
         panel.title = "Import Inkling 2 Mini"
-        panel.message = "Choose an Inkling folder (containing checkpoint/, nanoattention-0.3.4/, or draft/) or any individual component folder."
+        panel.message = "Choose an Inkling folder (containing checkpoint/, \(InklingAssetProbe.runtimeDirectoryName)/, or draft/) or any individual component folder."
         panel.prompt = "Import"
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
@@ -676,6 +787,7 @@ final class AgentModel: ObservableObject {
                 modelActionMessage = outcome.summary
                 log("inkling import: \(outcome.summary)")
                 refreshLocalModels(forceProbe: true)
+                host.refreshModelResources(forceDiskRescan: true)
                 host.syncActionFeedback(from: self)
                 if outcome.isComplete && backendKind == .local && speechEnabled {
                     retryInkling()
@@ -684,6 +796,7 @@ final class AgentModel: ObservableObject {
                 modelActionMessage = error.localizedDescription
                 log("inkling import failed: \(error.localizedDescription)")
                 refreshLocalModels(forceProbe: true)
+                host.refreshModelResources(forceDiskRescan: true)
                 host.syncActionFeedback(from: self)
             }
         }
@@ -780,6 +893,7 @@ final class AgentModel: ObservableObject {
         voiceStarting = true
         if bro.start() {
             bro.phone(online: online)
+            bro.setSpeakMacReplies(phoneSpeakMacReplies)
         }
         refreshLocalModels()
     }
@@ -797,14 +911,15 @@ final class AgentModel: ObservableObject {
         if voice.start(repo: repo, support: host.support, workspace: workspace, profile: voiceProfile, name: agentName, voice: phone?.voice,
                        log: support.appendingPathComponent("voice.log"), login: login, nanoPort: nanoPort) {
             voice.phone(online: online)
+            voice.setSpeakMacReplies(phoneSpeakMacReplies)
         }
         refreshLocalModels()
     }
 
-    /// A typed turn from the Mac window, heard by the active agent as if spoken.
+    /// A typed turn from the Mac window (silent on the phone unless the phone opted in).
     func userTurn(_ t: String) {
         guard canCompose else { return }
-        agent.text(t)
+        agent.text(t, origin: .macText)
     }
 
     /// Give the agent a new name from the Mac window.
@@ -838,6 +953,7 @@ final class AgentModel: ObservableObject {
             voiceReady = true
             lastPhoneVoiceNotice = nil
             if backendKind == .local { voiceModelsDownloaded = true }
+            agent.setSpeakMacReplies(phoneSpeakMacReplies)
             (agent as? VoiceAgent)?.instructionSettings()
             if backendKind == .bro {
                 let modelLabel = m["model"] as? String ?? "Bro"
@@ -868,7 +984,12 @@ final class AgentModel: ObservableObject {
             default: textTurnStatus = .idle
             }
         case "assistant_audio_start":
-            setActivity("speaking")
+            let origin = m["origin"] as? String ?? TurnOrigin.phone.rawValue
+            currentSpeechOrigin = origin
+            if origin == TurnOrigin.macText.rawValue && !phoneSpeakMacReplies {
+                break
+            }
+            setActivity("speaking", origin: origin)
         case "partial":
             heard = m["text"] as? String ?? ""
         case "user_turn":
@@ -1032,9 +1153,11 @@ final class AgentModel: ObservableObject {
             reportCodexConnection(error)
         } else if building != nil {
             refreshBuilderAfterBuild = true
+            host.onboarding.connectedChatGPT()
             codexSignIn = .checking
             reportCodexConnection("You’re signed in. ChatGPT will be used for your next build.")
         } else {
+            host.onboarding.connectedChatGPT()
             reportCodexConnection("Connecting ChatGPT…")
             startBuilder()
         }
@@ -1246,9 +1369,14 @@ final class AgentModel: ObservableObject {
             onReady(existing, true)
             return
         }
-        nanoServer?.stop()
-        let server = NanoServer()
-        nanoServer = server
+        let server: NanoServer
+        if let existing = nanoServer, existing.starting {
+            server = existing
+        } else {
+            nanoServer?.stop()
+            server = NanoServer()
+            nanoServer = server
+        }
         server.onLog = { [weak self] line in self?.log(line) }
         server.onStateChange = { [weak self, weak server] in
             guard let self, let server, self.nanoServer === server else { return }
@@ -1260,7 +1388,7 @@ final class AgentModel: ObservableObject {
             self.refreshLocalModels()
             onReady(server, ready)
         }
-        server.start(repo: repo, support: host.support)
+        if !server.starting { server.start(repo: repo, support: host.support) }
         refreshLocalModels()
     }
 
@@ -1462,6 +1590,42 @@ final class AgentModel: ObservableObject {
                 if ok {
                     self.refreshAppBackends()
                     // it opens on the phone at once, so what you test is the real app, running there
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.openOnPhone(name) }
+                }
+                done(ok, text)
+            }
+        }
+    }
+
+    /// Explicitly install an already-built app file (e.g. built and tested in the emulator) onto this phone.
+    /// Used only when the user explicitly chooses "Send to Violet".
+    func installBuiltFile(name: String, title: String, fileURL: URL, _ done: @escaping (Bool, String) -> Void) {
+        Task { @MainActor in
+            guard online else {
+                done(false, "\(phone?.displayName ?? "Violet phone") is offline.")
+                return
+            }
+            let fm = FileManager.default
+            guard fm.fileExists(atPath: fileURL.path) else {
+                done(false, "Could not find the built app file for \(title).")
+                return
+            }
+            let data = (try? Data(contentsOf: fileURL)) ?? Data()
+            let isPython = data.starts(with: Data("#!".utf8))
+            let subdir = isPython ? "python" : "apps"
+            let dest = workspace.appendingPathComponent("target/\(subdir)/\(name)")
+            do {
+                try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+                if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
+                try fm.copyItem(at: fileURL, to: dest)
+            } catch {
+                done(false, "Could not stage \(title) for \(phone?.displayName ?? "Violet phone"): \(error.localizedDescription)")
+                return
+            }
+            if isPython { await self.ensureFont() }
+            self.install(["name": name, "title": title, "path": dest.path], fromBuilder: false) { ok, text in
+                if ok {
+                    self.refreshPhoneApps()
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.openOnPhone(name) }
                 }
                 done(ok, text)
@@ -1819,7 +1983,7 @@ final class AgentModel: ObservableObject {
         guard let s = pendingSays.first, online, voiceReady else { return }
         pendingSays.removeFirst()
         log("typed request: \(s)")
-        agent.text(s)
+        agent.text(s, origin: .macText)
         guard !pendingSays.isEmpty else { return }
         let args = CommandLine.arguments
         let gap = args.firstIndex(of: "--say-gap").flatMap { $0 + 1 < args.count ? Double(args[$0 + 1]) : nil } ?? 10
@@ -1911,6 +2075,7 @@ final class AgentModel: ObservableObject {
                     }
                 }
                 phoneAppsSyncing = false
+                phoneAppsSyncedLive = false
                 phonePython = nil
                 phonePythonHTTPS = nil
                 phoneChecksPython = false
@@ -2213,6 +2378,9 @@ final class AgentModel: ObservableObject {
             if let https = o["python_https"] as? Bool { phonePythonHTTPS = https }
             if let checks = o["python_arch"] as? Bool { phoneChecksPython = checks }
             if let m = o["speech_mulaw"] as? Bool { phoneMulaw = m }
+            let speakMac = o["speak_mac_replies"] as? Bool ?? false
+            phoneSpeakMacReplies = speakMac
+            agent.setSpeakMacReplies(speakMac)
             if let listening = o["listening"] as? Bool {
                 let explicitToggle = (o["version"] == nil)
                 log("phone listening=\(listening) (toggle=\(explicitToggle))")
@@ -2227,9 +2395,12 @@ final class AgentModel: ObservableObject {
                 if py { pythonRestartPeer = nil }
             }
             // A phone paired by reading our code is named once it says hello.
-            if let name = o["name"] as? String, !name.isEmpty, var p = phone, p.name != name {
-                p.name = name
-                host.update(p)
+            if let rawName = o["name"] as? String, !rawName.isEmpty {
+                let name = PairedPhone.normalizedName(rawName)
+                if var p = phone, p.name != name {
+                    p.name = name
+                    host.update(p)
+                }
             }
             if o["version"] != nil {
                 phoneHello = true
@@ -2249,6 +2420,11 @@ final class AgentModel: ObservableObject {
             let on = o["on"] as? Bool == true
             log("Violet Shield \(on ? "on" : "off") on the phone")
             shield.setEnabled(on)
+        case "speak_mac_replies":
+            let on = o["on"] as? Bool == true
+            phoneSpeakMacReplies = on
+            log("phone speak replies to Mac messages \(on ? "on" : "off")")
+            agent.setSpeakMacReplies(on)
         case "locomo_control":
             guard let app = locomoApp, let peer = phone?.key,
                   let action = o["control"] as? String, ["stop", "disarm"].contains(action) else { return }
@@ -2292,7 +2468,7 @@ final class AgentModel: ObservableObject {
         case "typed":
             if let text = o["text"] as? String, !text.isEmpty, text.utf8.count <= 4096 {
                 if let mission = AppMission(brief: text) { submitMission(mission) }
-                else { agent.text(text) }
+                else { agent.text(text, origin: .phone) }
             }
         case "mic":
             if let listening = o["listening"] as? Bool {
@@ -2326,6 +2502,7 @@ final class AgentModel: ObservableObject {
             log("the phone removed \(name): \(o["ok"] ?? false)")
             removals.removeValue(forKey: name)?(o)
             if o["ok"] as? Bool == true {
+                recordUninstalledPhoneApp(name: name)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in self?.refreshPhoneApps() }
             }
         case "phone_result":
@@ -2435,6 +2612,9 @@ final class AgentModel: ObservableObject {
     }
 
     private func sendSpeech(_ id: UInt32, _ pcm: Data) {
+        if currentSpeechOrigin == TurnOrigin.macText.rawValue && !phoneSpeakMacReplies {
+            return
+        }
         var body = Data()
         withUnsafeBytes(of: id.littleEndian) { body.append(contentsOf: $0) }
         if phoneMulaw {
@@ -2447,11 +2627,13 @@ final class AgentModel: ObservableObject {
     }
 
     /// Agent state shown on the phone: listening, thinking, speaking, or building while listening.
-    private func setActivity(_ a: String) {
+    private func setActivity(_ a: String, origin: String? = nil) {
         var state = a == "idle" ? "listening" : a
         if state == "listening" && building != nil { state = "building" }
         activity = state
-        link.send(["t": "state", "state": state])
+        var msg: [String: Any] = ["t": "state", "state": state]
+        if let origin { msg["origin"] = origin }
+        link.send(msg)
         macRunner.updateAgentState(ui: hostAgentUIString(), line: hostAgentLineString())
         refreshLocalModels()
     }
@@ -2536,12 +2718,15 @@ final class AgentModel: ObservableObject {
             self.timing["transfer_install_s"] = round(secs * 10) / 10
             if let at = self.requestAt { self.timing["installed_s"] = round(Date().timeIntervalSince(at) * 10) / 10 }
             self.log("installed \(name): \(ok) \(error) in \(String(format: "%.1f", secs)) s")
-            if ok, fromBuilder, let installPeer, installPeer == self.phone?.key {
-                self.recordFirstApp(on: installPeer)
+            if ok, let installPeer, installPeer == self.phone?.key {
+                self.recordInstalledPhoneApp(name: name, title: title, bytes: data.count)
+                if fromBuilder {
+                    self.recordFirstApp(on: installPeer)
+                }
             }
             if ok, !self.afterInstall.isEmpty {
                 let next = self.afterInstall.removeFirst()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 8) { self.log("typed request: \(next)"); self.agent.text(next) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 8) { self.log("typed request: \(next)"); self.agent.text(next, origin: .macText) }
             }
             done(ok, ok ? "Installed \(title) on the phone. It has an icon on the phone's Home screen and survives a restart; the user can tap Open \(title) in the agent."
                      : "The phone could not install it: \(error)")
@@ -2764,7 +2949,7 @@ final class AgentModel: ObservableObject {
     private func writeStatus() {
         let summary = localModelsSummary
         let s: [String: Any] = [
-            "relay": relayUp, "online": online, "phone": phone?.name ?? "", "codex": codexState,
+            "relay": relayUp, "online": online, "phone": phone?.displayName ?? "", "codex": codexState,
             "direct": directPath ?? "", "architecture": phoneArch ?? "", "showing_code": host.showingCode != nil,
             "speech": speechState, "workspace": workspaceState, "activity": activity,
             "local_models_summary": summary.shortLabel,
@@ -2813,9 +2998,33 @@ final class AgentModel: ObservableObject {
               let data = try? Data(contentsOf: appsCacheURL(for: key)),
               let cached = try? JSONDecoder().decode(CachedAppsPayload.self, from: data) else { return }
         phoneApps = cached.apps
+        phoneAppsHasSnapshot = true
+        phoneAppsSyncedLive = false
         phoneAppsFreeBytes = cached.freeBytes
         phoneAppsPythonInstalled = cached.pythonInstalled
         recognizePreviouslyBuiltApp(cached.apps, on: key)
+    }
+
+    private func recordInstalledPhoneApp(name: String, title: String, bytes: Int) {
+        let pkg = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !pkg.isEmpty, !PhoneAppCatalog.internalPackages.contains(pkg.lowercased()) else { return }
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let app = PhoneApp(name: pkg, title: cleanTitle.isEmpty ? pkg : cleanTitle,
+                           bytes: max(bytes, 1), builtIn: false, runningOnPhone: false)
+        if let idx = phoneApps.firstIndex(where: { $0.name.lowercased() == pkg.lowercased() }) {
+            phoneApps[idx] = app
+        } else {
+            phoneApps.append(app)
+        }
+        phoneAppsHasSnapshot = true
+        saveCachedPhoneApps()
+    }
+
+    private func recordUninstalledPhoneApp(name: String) {
+        let pkg = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !pkg.isEmpty else { return }
+        phoneApps.removeAll { $0.name.lowercased() == pkg }
+        saveCachedPhoneApps()
     }
 
     private func saveCachedPhoneApps() {
@@ -2836,21 +3045,27 @@ final class AgentModel: ObservableObject {
         var pyInstalled: Bool?
         var homeRaw: [(package: String, label: String)] = []
         var gotApps = false
+        var receivedApps = false
         var gotHome = false
 
         func finishIfReady() {
             guard gotApps && gotHome else { return }
             phoneAppsSyncing = false
             guard phone?.key == activeKey else { return }
-            let merged = PhoneAppCatalog.merge(homeApps: homeRaw, installed: installedRaw, running: [])
-            if !merged.isEmpty {
-                phoneApps = merged
-                phoneAppsFreeBytes = freeBytes
-                phoneAppsPythonInstalled = pyInstalled
-                saveCachedPhoneApps()
-                if let activeKey { recognizePreviouslyBuiltApp(merged, on: activeKey) }
-                log("apps: synced \(merged.count) phone apps")
+            guard receivedApps else {
+                // `{"t":"apps"}` timed out: preserve any cached inventory rather than overwriting it with built-in-only data.
+                phoneAppsSyncedLive = false
+                return
             }
+            let merged = PhoneAppCatalog.merge(homeApps: homeRaw, installed: installedRaw, running: [], installedKnown: true)
+            phoneApps = merged
+            phoneAppsHasSnapshot = true
+            phoneAppsSyncedLive = true
+            phoneAppsFreeBytes = freeBytes
+            phoneAppsPythonInstalled = pyInstalled
+            saveCachedPhoneApps()
+            if let activeKey { recognizePreviouslyBuiltApp(merged, on: activeKey) }
+            log("apps: synced \(merged.count) phone apps")
         }
 
         // 1. Installed package metadata (`{"t":"apps"}`)
@@ -2858,6 +3073,7 @@ final class AgentModel: ObservableObject {
         appLists.append { o in
             guard !handledApps else { return }
             handledApps = true
+            receivedApps = true
             let list = o["apps"] as? [[String: Any]] ?? []
             installedRaw = list.compactMap { item in
                 guard let name = item["name"] as? String else { return nil }

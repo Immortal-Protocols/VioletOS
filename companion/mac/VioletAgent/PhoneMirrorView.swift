@@ -52,7 +52,7 @@ struct PhoneMirrorView: View {
                                 Text("Phone Offline")
                                     .font(.headline)
                                     .foregroundStyle(.white)
-                                Text("Waiting for \(model.phone?.name ?? "your phone") to connect…")
+                                Text("Waiting for \(model.phone?.displayName ?? "your Violet phone") to connect…")
                                     .font(.caption)
                                     .foregroundStyle(.white.opacity(0.7))
                                     .multilineTextAlignment(.center)
@@ -64,7 +64,7 @@ struct PhoneMirrorView: View {
                                     .font(.headline)
                                     .foregroundStyle(.white)
                                 Text(err.contains("not on screen")
-                                     ? "Wake & unlock your Moto screen to mirror and tap live."
+                                     ? "Wake & unlock your Violet screen to mirror and tap live."
                                      : err)
                                     .font(.caption)
                                     .foregroundStyle(.white.opacity(0.72))
@@ -143,7 +143,7 @@ struct PhoneMirrorView: View {
                     .foregroundStyle(VioletPalette.vermilion)
                     .lineLimit(2)
             } else if let pkg = model.activeMirrorPackage, !pkg.isEmpty {
-                Text("Live on \(model.phone?.name ?? "phone") · \(pkg) · \(model.directPath != nil ? "Direct UDP" : "Relay")")
+                Text("Live on \(model.phone?.displayName ?? "Violet phone") · \(pkg) · \(model.directPath != nil ? "Direct UDP" : "Relay")")
                     .font(.caption)
                     .foregroundStyle(VioletPalette.muted)
             }

@@ -180,6 +180,7 @@ def scan_bundle(
     verify_signed: bool,
     allow_resource_macho: bool,
     extra_forbidden_terms: list[str],
+    allow_guest_image_paths: bool = False,
 ) -> dict:
     problems: list[str] = []
     warnings: list[str] = []
@@ -275,12 +276,15 @@ def scan_bundle(
         is_third_party_cli = macho and (
             base.startswith("codex") or base.startswith("gh-") or base == "gh"
         )
+        is_guest_image = rel.startswith("Contents/Resources/Emulator/image/")
         found_users = sorted({m.decode("ascii", "replace") for m in USER_PATH_RE.findall(data)})
         for uname in found_users:
             if is_third_party_cli and uname == "runner":
                 continue
             user_path_hits.setdefault(f"/Users/{uname}", []).append(rel)
-            if uname == current_user or not is_third_party_cli:
+            if is_guest_image and allow_guest_image_paths:
+                warnings.append(f"Guest image build path '/Users/{uname}' in {rel} (allowed for local preview)")
+            elif uname == current_user or not is_third_party_cli:
                 problems.append(f"Developer path '/Users/{uname}' found in {rel}")
 
         if forbidden_terms_bytes:
@@ -357,6 +361,14 @@ def scan_bundle(
                     ):
                         if not ents.get(req_ent):
                             problems.append(f"Missing required entitlement {req_ent} on {rel}")
+                if base == "qemu-system-aarch64":
+                    for req_ent in (
+                        "com.apple.security.cs.allow-jit",
+                        "com.apple.security.cs.allow-unsigned-executable-memory",
+                        "com.apple.security.hypervisor",
+                    ):
+                        if not ents.get(req_ent):
+                            problems.append(f"Missing required entitlement {req_ent} on {rel}")
 
             macho_records.append(rec)
 
@@ -429,6 +441,11 @@ def main() -> int:
         action="store_true",
         help="Warn instead of failing if a Mach-O sits in Contents/Resources/",
     )
+    ap.add_argument(
+        "--allow-guest-image-paths",
+        action="store_true",
+        help="Warn instead of failing on build-machine /Users/ strings inside guest OS images",
+    )
     ap.add_argument("--forbid-term", action="append", default=[], help="Extra forbidden string to reject")
     ap.add_argument("--json-out", type=Path, help="Write JSON report to this path")
     args = ap.parse_args()
@@ -441,6 +458,7 @@ def main() -> int:
         verify_signed=args.verify_signed,
         allow_resource_macho=args.allow_resource_macho,
         extra_forbidden_terms=args.forbid_term,
+        allow_guest_image_paths=args.allow_guest_image_paths,
     )
 
     if args.json_out:
