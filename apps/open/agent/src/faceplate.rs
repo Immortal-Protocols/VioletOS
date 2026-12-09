@@ -5,7 +5,7 @@ use std::cell::{Cell, RefCell};
 use std::time::Instant;
 use violet::{
     faceplate::{
-        self as fp,
+        self as fp, building,
         tokens,
         Typography,
     },
@@ -715,6 +715,19 @@ impl MissionStage {
             "installed" => Self::Installed,
             "failed" => Self::Failed,
             _ => return None,
+        })
+    }
+
+    /// The stage of Home's tile (violet::faceplate::building); None once installed: the tile
+    /// goes.
+    fn home(self) -> Option<building::Stage> {
+        Some(match self {
+            Self::Queued => building::Stage::Queued,
+            Self::Building => building::Stage::Building,
+            Self::Ready => building::Stage::Ready,
+            Self::Installing => building::Stage::Installing,
+            Self::Installed => return None,
+            Self::Failed => building::Stage::Failed,
         })
     }
 
@@ -2233,6 +2246,12 @@ impl Agent {
         let Some(title) = message["title"].as_str().filter(|s| !s.is_empty() && !s.contains(['\r', '\n'])) else { return };
         let Some(stage) = message["stage"].as_str().and_then(MissionStage::from_wire) else { return };
         self.mission_builds.insert(number, stage);
+        // (9 Dec) Home shows the build as its first tile until it is installed (the app itself
+        // arrives on Home then): told through the shared setting `agent.build` (main.rs)
+        self.home_build = Some(match stage.home() {
+            Some(stage) => building::Build { title: title.to_string(), stage }.wire(),
+            None => building::NONE.to_string(),
+        });
         if !self.lines.iter().any(|(user, text)| {
             *user && MissionCard::from_brief(text).is_some_and(|card| card.number == number)
         }) {
@@ -3132,6 +3151,31 @@ mod tests {
         let mut cv = screen();
         frame_at(&a, &mut cv, &Typography::load(), &Fonts::load(), Instant::now());
         picture(&cv, "agent-mission-build-card");
+    }
+
+    /// (9 Dec) Home's tile follows the stage the Mac reports; installed takes it away.
+    #[test]
+    fn the_build_on_home_follows_the_macs_stages() {
+        let mut a = crate::test_agent();
+        assert_eq!(a.home_build, None);
+        for (stage, home) in [
+            ("queued", "queued|Focus~Timer"),
+            ("building", "building|Focus~Timer"),
+            ("ready", "ready|Focus~Timer"),
+            ("installing", "installing|Focus~Timer"),
+            ("installed", "-"),
+            ("failed", "failed|Focus~Timer"),
+        ] {
+            a.on_json(serde_json::json!({
+                "t": "mission_build", "number": 178, "title": "Focus Timer", "stage": stage
+            }));
+            assert_eq!(a.home_build.as_deref(), Some(home), "{stage}");
+        }
+        // a stage it does not know changes nothing
+        a.on_json(serde_json::json!({"t": "mission_build", "number": 178, "title": "Focus Timer", "stage": "shipped"}));
+        assert_eq!(a.home_build.as_deref(), Some("failed|Focus~Timer"));
+        let shown = building::Build::parse(a.home_build.as_deref().unwrap()).unwrap();
+        assert_eq!((shown.heading(), shown.says()), ("Building Focus Timer".into(), "Did not build · see Builds on your Mac".into()));
     }
 
     #[test]
