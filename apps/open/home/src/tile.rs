@@ -279,6 +279,11 @@ fn has_faceplate_art(name: &str, frame: usize, side: f32) -> bool {
         return true;
     }
     let pic = fp::picture_name(name);
+    // (9 Dec) in a marker set the design's own drawings come first (fp::picture draws them):
+    // My Violet has only that one, and stood on the phone as upstream's dotted initial
+    if fp::marks::on(look.settings.get("iconTheme")) && fp::marks::film(&pic).is_some() {
+        return true;
+    }
     let fine = look.settings.is("iconTheme", "pixel")
         && pic != "build"
         && look.settings.is("pixelGrid", "fine");
