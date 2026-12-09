@@ -684,6 +684,26 @@ impl App {
         }
     }
 
+    /// Networks as a scan would find them, all asking for a password (the tests' Wi-Fi page).
+    #[cfg(test)]
+    pub fn show(&mut self, names: &[&str]) {
+        self.nets = names.iter().enumerate().map(|(i, n)| Network { id: i as u32, channel: 6, rssi: None, security: Security::Wpa2, ssid: n.as_bytes().to_vec() }).collect();
+        self.scanning = false;
+    }
+
+    /// At its first page (the networks), where the left edge draws it back to the menu.
+    pub fn at_top(&self) -> bool {
+        matches!(self.page, Page::List)
+    }
+
+    /// A finger that was this page's draws the page back now: nothing it touched is pressed.
+    pub fn cancel_touch(&mut self) {
+        self.touch = None;
+        self.pressed = None;
+        self.keyboard.pressed = None;
+        self.held_back = None;
+    }
+
     pub fn touch(&mut self, kind: u16, x: i32, y: i32) {
         let typing = matches!(self.page, Page::Password { .. }) || matches!(&self.page, Page::Enterprise { form, .. } if form.focus.is_some());
         let on_keys = typing && y >= keyboard::TOP;

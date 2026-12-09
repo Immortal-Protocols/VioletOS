@@ -464,6 +464,12 @@ impl App {
         }
     }
 
+    /// At its first page (no device opened, nothing asked), where the left edge draws it
+    /// back to the menu.
+    pub fn at_top(&self) -> bool {
+        self.model.open.is_none() && self.dialog.is_none()
+    }
+
     pub fn draw(&self, c: &mut Canvas, _old: &Fonts) {
         let f = &self.fonts;
         let m = &self.model;

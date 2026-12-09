@@ -624,6 +624,18 @@ impl App {
         }
     }
 
+    /// Not busy downloading or installing: the left edge draws it back to the menu (as its
+    /// back key does).
+    pub fn at_top(&self) -> bool {
+        !self.busy()
+    }
+
+    /// A finger that was this page's draws the page back now: nothing it touched is pressed.
+    pub fn cancel_touch(&mut self) {
+        self.pressed = false;
+        self.back = false;
+    }
+
     pub fn draw(&self, c: &mut Canvas, _old: &Fonts) {
         let f = &self.fonts;
         let phase = self.phase();
