@@ -775,7 +775,7 @@ impl Store {
 
     /// Where the search field stands in Studio: under the figure on the first page.
     fn field_top(&self) -> f32 {
-        if self.mix() { studio::MIX_FIELD_TOP } else { studio::FIELD_TOP }
+        studio::FIELD_TOP // (9 Dec: mix has no figure any more)
     }
 
     /// Where the rows of a list begin in Studio (a search, or a list opened from the first page,
@@ -1877,8 +1877,8 @@ impl Store {
         f.label_mid(cv, studio::name_style(), "Store", 0.0, W, studio::NAME_TOP - lift, studio::INK);
         if self.mix() {
             // (9 Dec, mix) the number of applications the Store lists as the page's figure
-            let yours = self.entries.iter().filter(|e| e.mine()).count();
-            studio::figure(cv, f, &self.entries.len().to_string(), &format!("apps \u{b7} {yours} made by you"), lift);
+            // (9 Dec, the owner: "Store mix: I don't want the 20 apps text at the top, just remove that
+            // section") no figure: the name alone, as every first page
         }
         let field = self.field_top() - lift;
         studio::search(cv, f, field, "Search applications", &self.query);
@@ -1893,10 +1893,10 @@ impl Store {
             let mine: Vec<String> = self.entries.iter().filter(|e| e.mine()).map(|e| e.picture.clone()).collect();
             studio::group(cv, f, "Yours", &mine.len().to_string(), false, m.yours_name - lift);
             studio::yours(cv, f, m.yours - lift, &mine, self.pressed == Some(Target::Yours), |cv, name, x, y| picture(cv, name, 0, x, y, studio::PIC, studio::INK));
-            studio::group(cv, f, "Most fetched", "See all", true, m.most_name - lift);
+            studio::group(cv, f, "Trending", "See all", true, m.most_name - lift);
             studio::switch(cv, f, m.switch - lift, self.kind2);
         } else if self.drill.is_some() && self.query.trim().is_empty() {
-            let name = if self.kind == catalogue::MINE { "Yours" } else { "Most fetched" };
+            let name = if self.kind == catalogue::MINE { "Yours" } else { "Trending" };
             studio::back(cv, f, self.list_top() - studio::BACK_H - lift, name);
         }
         if self.offers_build() {
@@ -1926,8 +1926,10 @@ impl Store {
         // soft ink with the plain tracking, its kind and how often it was fetched
         let mix = self.mix_page();
         // in Top: its place, then its picture's column; otherwise the picture 20 in
-        let column = x + if ranked { studio::RANK_X + 22.0 + BETWEEN } else { 20.0 };
-        let name_x = column + studio::PIC_COL + BETWEEN;
+        // (9 Dec, the owner: "Most fetched should be Trending, with numbers in front: 1 2 3") on the
+        // first page the trending rows carry their place too
+        let most_n = if mix { self.mix_rows().1 } else { 0 };
+        let column_of = |i: usize| x + if ranked || i < most_n { studio::RANK_X + 22.0 + BETWEEN } else { 20.0 };
         let style = studio::row_style();
         for (i, entry) in self.results().iter().enumerate() {
             let y = self.row_top(i);
@@ -1949,7 +1951,8 @@ impl Store {
                 fp::studio::tile(cv, x, y, w, h, violet::mix(fp::studio::TILE, studio::FILL, tone));
                 cv.set_clip(clip);
             }
-            if ranked {
+            let (column, name_x) = (column_of(i), column_of(i) + studio::PIC_COL + BETWEEN);
+            if ranked || i < most_n {
                 let rank = studio::rank_style();
                 f.label(cv, rank, &(i + 1).to_string(), x + studio::RANK_X, y + (h - rank.line) / 2.0 + 0.5, fp::studio::INK);
             }

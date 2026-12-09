@@ -184,39 +184,90 @@ pub fn search(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, placehold
     self::words(cv, f, words_, x + 46.0, y + 16.0, w - 60.0, ink);
 }
 
-/// (9 Dec, faceplate e5e53c9: `interactions.footEdge`, os/looks.css `--studio-foot-mask`) One rule
-/// for every foot in Studio, a switcher or a key at the bottom of a page: what scrolls in a
-/// window whose foot is at `bottom` (the scrolling part's own foot, the mask's `100%`) stays
-/// whole until `gap + fade` over it, dissolves into the page over `fade`
-/// (`linear-gradient(to bottom, #000 calc(100% - 28px), transparent calc(100% - 12px))`), and the
-/// last `gap` is the plain page. Before: 40 to 48 of fade reaching into the page. Within the
-/// canvas's clip.
+/// (9 Dec, the owner: "the edge above the Genres/Tapes still reaches into the screen as a linear
+/// white gradient overlay, which sucks"; faceplate 452dbc0 `interactions.softEdge2`, os/looks.css)
+/// One rule for every foot in Studio: the iPhone's soft scroll edge. What scrolls in a window whose
+/// foot is at `bottom` is not washed out; over its last `HEIGHT` px it is blurred (a 6 px blur, as
+/// two box passes of 15 device px each way), the blur mixed in more the nearer the foot (`MIX` at 0,
+/// 1/3, 2/3 and all of the way up), under a light tint of the ground (`TINT`). What lies under
+/// `bottom` is read as the ground, so the content's own end is soft. Within the canvas's clip.
 pub fn foot_edge(cv: &mut Canvas, bottom: f32) {
-    use super::interactions::foot_edge::{FADE, GAP};
-    let (y0, y1, y2) = (d(bottom - GAP - FADE), d(bottom - GAP), d(bottom));
+    use super::interactions::soft_edge2::{HEIGHT, MIX, TINT};
+    const R: i32 = 15; // device px, each box pass
     let clip = cv.clip();
-    let span = (y1 - y0).max(1) as f32;
-    let w = cv.w;
-    for y in y0.max(clip.y0)..y1.min(clip.y1) {
-        // (per channel, rounded as the browser's mask rounds it)
-        let t = ((y - y0) as f32 + 0.5) / span;
-        let k = (t * 65536.0) as u32;
-        let row = y as usize * w;
-        for px in &mut cv.px[row + clip.x0 as usize..row + clip.x1 as usize] {
-            let c = *px;
-            let ch = |s: u32| {
-                let v = (c >> s) & 0xFF;
-                ((v * 65536 + (255 - v) * k + 32768) >> 16).min(255) << s
-            };
-            *px = 0xFF00_0000 | ch(16) | ch(8) | ch(0);
+    let (y0, y2) = (d(bottom - HEIGHT).max(clip.y0), d(bottom).min(clip.y1));
+    if y2 <= y0 || clip.x1 <= clip.x0 {
+        return;
+    }
+    let (x0, x1) = (clip.x0 as usize, clip.x1 as usize);
+    let w = x1 - x0;
+    // the source: the rows the blur reads, 2R over and under, the ground under `bottom`
+    let (s0, s1) = (y0 - 2 * R, y2 + 2 * R);
+    let rows = (s1 - s0) as usize;
+    let mut buf = vec![[0f32; 3]; rows * w];
+    for r in 0..rows {
+        let y = s0 + r as i32;
+        for x in 0..w {
+            let c = if y >= d(bottom) || y < 0 || y >= cv.h as i32 { GROUND } else { cv.px[y as usize * cv.w + x0 + x] };
+            buf[r * w + x] = [((c >> 16) & 255) as f32, ((c >> 8) & 255) as f32, (c & 255) as f32];
         }
     }
-    cv.fill(Rect::new(clip.x0, y1.max(clip.y0), clip.x1, y2.min(clip.y1)), GROUND);
+    let mut tmp = buf.clone();
+    let boxh = |src: &Vec<[f32; 3]>, dst: &mut Vec<[f32; 3]>| {
+        for r in 0..rows {
+            let mut acc = [0f32; 3];
+            let at = |x: i32| src[r * w + x.clamp(0, w as i32 - 1) as usize];
+            for k in -R..=R { let p = at(k); for c in 0..3 { acc[c] += p[c]; } }
+            for x in 0..w as i32 {
+                for c in 0..3 { dst[r * w + x as usize][c] = acc[c] / (2 * R + 1) as f32; }
+                let (a, b) = (at(x + R + 1), at(x - R));
+                for c in 0..3 { acc[c] += a[c] - b[c]; }
+            }
+        }
+    };
+    let boxv = |src: &Vec<[f32; 3]>, dst: &mut Vec<[f32; 3]>| {
+        for x in 0..w {
+            let mut acc = [0f32; 3];
+            let at = |r: i32| src[r.clamp(0, rows as i32 - 1) as usize * w + x];
+            for k in -R..=R { let p = at(k); for c in 0..3 { acc[c] += p[c]; } }
+            for r in 0..rows as i32 {
+                for c in 0..3 { dst[r as usize * w + x][c] = acc[c] / (2 * R + 1) as f32; }
+                let (a, b) = (at(r + R + 1), at(r - R));
+                for c in 0..3 { acc[c] += a[c] - b[c]; }
+            }
+        }
+    };
+    boxh(&buf, &mut tmp); boxh(&tmp, &mut buf); boxv(&buf, &mut tmp); boxv(&tmp, &mut buf);
+    let span = HEIGHT * super::SCALE;
+    let ramp = |stops: &[f32; 4], t: f32| { // t: 0 at the foot, 1 at the top of the edge
+        let u = (t * 3.0).clamp(0.0, 3.0);
+        let i = (u as usize).min(2);
+        stops[i] + (stops[i + 1] - stops[i]) * (u - i as f32)
+    };
+    let g = [((GROUND >> 16) & 255) as f32, ((GROUND >> 8) & 255) as f32, (GROUND & 255) as f32];
+    for y in y0..y2 {
+        let t = ((d(bottom) - y) as f32 - 0.5) / span;
+        let (m, tint) = (ramp(&MIX, t), ramp(&TINT, t));
+        let r = (y - s0) as usize;
+        let row = y as usize * cv.w;
+        for x in 0..w {
+            let c = cv.px[row + x0 + x];
+            let src = [((c >> 16) & 255) as f32, ((c >> 8) & 255) as f32, (c & 255) as f32];
+            let bl = buf[r * w + x];
+            let mut out = 0xFF00_0000u32;
+            for (k, sh) in [16u32, 8, 0].iter().enumerate() {
+                let v = src[k] + (bl[k] - src[k]) * m;
+                let v = v + (g[k] - v) * tint;
+                out |= (v.round().clamp(0.0, 255.0) as u32) << sh;
+            }
+            cv.px[row + x0 + x] = out;
+        }
+    }
 }
 
 /// How far over the foot of what scrolls the foot's edge reaches (`foot_edge`): above it nothing
 /// is touched.
-pub const FOOT_EDGE: f32 = super::interactions::foot_edge::GAP + super::interactions::foot_edge::FADE;
+pub const FOOT_EDGE: f32 = super::interactions::soft_edge2::HEIGHT;
 
 /// A fade from the page into what stands at the foot (`fp-screen window`: no hard edge above a
 /// bottom bar): the rows above `y` dissolve into white over `h` points.

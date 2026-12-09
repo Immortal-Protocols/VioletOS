@@ -41,6 +41,13 @@ impl Runtime {
             }
             match self.power.key.update(key.value & 1 != 0, key.arg, now, !self.power.asleep) {
                 Some(Press::Short) if self.power.asleep => self.screen_on(),
+                // (9 Dec, the owner: "to close the agent you should just need to press the button again
+                // once: while the agent is on you can't put the phone out until you close the agent
+                // first and then tap again") a press while the agent is on sends it away
+                Some(Press::Short) if self.agent_on() => {
+                    let verb = self.toggle_agent_voice_call(now);
+                    log!("power key pressed: the agent goes ({verb})");
+                }
                 Some(Press::Short) => self.screen_off(),
                 // (9 Dec, the owner: a press turns the screen on or off, a hold brings the agent at
                 // once, two presses power off; os/interactions.js powerKey)
