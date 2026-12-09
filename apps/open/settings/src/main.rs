@@ -824,6 +824,11 @@ fn main() {
             // behind another application the offer's film does not play on: no frame, and no
             // wake, for it alone (the search is cleared when Settings comes back)
             dirty |= ticked && !(behind && app.menu.film_only());
+            // a quick tap in the list, its press shown for a flash, is acted on now (9 Dec)
+            if app.menu.flashed(&app.status) {
+                dirty = true;
+                others = true;
+            }
             // a dialog's answer is done once the dialog has fallen away (round 27)
             if let Some(action) = app.menu.answered() {
                 app.act(action);

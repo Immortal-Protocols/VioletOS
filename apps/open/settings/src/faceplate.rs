@@ -1509,6 +1509,18 @@ enum PressKey {
     Back(Page),
     Part(Page, usize),
     Add,
+    /// The knob of the switch of row `i` of part `n`, stretched while held (switch.js).
+    Knob(Page, usize, usize),
+}
+
+/// What a finger in the list presses (9 Dec, the iOS audit): row `i` of part `n` (or a key
+/// among the parts), whose tile takes its pressed tone, felt as it shows when it is a strong or
+/// accent key; or the switch of a row, whose knob stretches toward its travel (switch.js). It is
+/// held back while the finger may still be the start of a scroll (`fp::scroll::Held`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Touch {
+    Row(usize, usize, bool),
+    Knob(usize, usize),
 }
 
 pub struct Menu {
@@ -1526,6 +1538,14 @@ pub struct Menu {
     /// Thumbs and knobs on their way, by the key of their setting.
     moving: RefCell<HashMap<&'static str, Motion>>,
     pressed: Option<(usize, usize)>,
+    /// The row whose switch's knob is held (part, row): it stretches toward its travel.
+    knob: Option<(usize, usize)>,
+    /// What the finger in the list came down on, held back until it stays still or lifts.
+    held: fp::scroll::Held<Touch>,
+    /// Where a quick tap in the list lifted: acted on there once its press has been seen.
+    tap_at: Option<(f32, f32)>,
+    /// What a quick tap, acted on after its flash, asks of the application.
+    tapped: Option<Action>,
     /// The finger that is down came down on the keyboard.
     on_keys: bool,
     /// The page's list: it follows the finger, is thrown, gives past its ends and springs
@@ -1591,6 +1611,10 @@ impl Menu {
             slide: None,
             moving: RefCell::new(HashMap::new()),
             pressed: None,
+            knob: None,
+            held: fp::scroll::Held::default(),
+            tap_at: None,
+            tapped: None,
             on_keys: false,
             list: fp::scroll::Scroller::new(1.0, 0.0),
             offer: RefCell::new(parts::OfferClock::default()),
@@ -1642,7 +1666,40 @@ impl Menu {
 
     /// What a dialog's answer asks for, once the dialog has fallen away (once).
     pub fn answered(&mut self) -> Option<Action> {
-        self.answered.take()
+        self.answered.take().or_else(|| self.tapped.take())
+    }
+
+    /// What is shown pressed follows what the finger holds: a row's tile, or a switch's knob.
+    fn show_held(&mut self) {
+        (self.pressed, self.knob) = match self.held.shown() {
+            Some(Touch::Row(n, i, _)) => (Some((n, i)), None),
+            Some(Touch::Knob(n, i)) => (None, Some((n, i))),
+            None => (None, None),
+        };
+    }
+
+    /// A quick tap in the list whose press has been seen for its flash (or, `force`d, one that
+    /// a new touch overtakes) is acted on now, where it lifted. True when it was: a frame is
+    /// needed, and what it asks of the application waits in `answered`.
+    fn act_on_tap(&mut self, st: &Status, now: Instant, force: bool) -> bool {
+        if self.held.due(now, force).is_none() {
+            return false;
+        }
+        self.show_held();
+        if let Some((x, y)) = self.tap_at.take() {
+            self.tapped = self.activate(st, x, y).or(self.tapped.take());
+        }
+        true
+    }
+
+    /// The loop's turn for a quick tap in the list: acted on once its flash is over.
+    pub fn flashed(&mut self, st: &Status) -> bool {
+        self.act_on_tap(st, Instant::now(), false)
+    }
+
+    /// Row `i` of part `n` ends in a switch that answers a touch: its knob is what is held.
+    fn switch_row(&self, st: &Status, n: usize, i: usize) -> bool {
+        matches!(self.parts(st).get(n), Some(Part::Rows { rows, .. }) if rows.get(i).is_some_and(|(r, act)| matches!(r.trail, Trail::Switch(_)) && !r.disabled && *act != Act::None))
     }
 
     /// A page over the first: it can be drawn back from the left edge (nothing is asked).
@@ -1653,6 +1710,9 @@ impl Menu {
     /// The finger that is down now draws the page back: nothing it touched is pressed.
     pub fn cancel_touch(&mut self) {
         self.pressed = None;
+        self.knob = None;
+        self.held.cancel();
+        self.tap_at = None;
         self.down = None;
         self.back_pressed = false;
         self.adding_pressed = false;
@@ -1664,9 +1724,9 @@ impl Menu {
     /// Draw the page in view as it will look once a drag from the edge takes the press away
     /// (drawn on the touch-down in the strip, before the finger has moved).
     pub fn draw_unpressed(&mut self, cv: &mut Canvas, st: &Status, old: &Fonts) {
-        let kept = (self.pressed.take(), std::mem::take(&mut self.back_pressed), std::mem::take(&mut self.adding_pressed));
+        let kept = (self.pressed.take(), self.knob.take(), std::mem::take(&mut self.back_pressed), std::mem::take(&mut self.adding_pressed));
         self.draw(cv, st, old);
-        (self.pressed, self.back_pressed, self.adding_pressed) = kept;
+        (self.pressed, self.knob, self.back_pressed, self.adding_pressed) = kept;
     }
 
     /// Draw the page under the one in view, as it stands (for the drag back from the edge).
@@ -1725,6 +1785,9 @@ impl Menu {
         self.search.clear();
         self.typing = false;
         self.pressed = None;
+        self.knob = None;
+        self.held.cancel();
+        self.tap_at = None;
         self.down = None;
         self.adding_pressed = false;
         // (the menu is seen anew: a key held as it went is at rest)
@@ -1790,6 +1853,18 @@ impl Menu {
     pub fn tick(&mut self) -> bool {
         // the instant of the frame to be drawn, on the panel's grid (diag-perf M1)
         let now = violet::frame::time();
+        // a finger that has stayed still in the list: what it came down on shows its press now
+        // (by the clock the touch was stamped on, which the loop's wake (`wait`) is set by)
+        let held = match self.held.step(Instant::now()) {
+            Some(touch) => {
+                self.show_held();
+                if matches!(touch, Touch::Row(_, _, true)) {
+                    fp::feel::haptic("press");
+                }
+                true
+            }
+            None => false,
+        };
         // a notice comes and goes on the glide; while it stands nothing is drawn for it
         let mut noticed = self.notice.as_mut().is_some_and(|n| n.step(now));
         if self.notice.as_ref().is_some_and(Notice::gone) {
@@ -1829,7 +1904,7 @@ impl Menu {
         } else {
             (false, false)
         };
-        let others = typed || redraw || rising || blinked || noticed || thrown;
+        let others = typed || redraw || rising || blinked || noticed || thrown || held;
         self.film_alone = filmed && !others;
         others || filmed
     }
@@ -1840,7 +1915,10 @@ impl Menu {
         let notice = self.notice.as_ref().and_then(|n| n.due(Instant::now()));
         // the offer's film, when it steps (perf-8)
         let film = self.offer.borrow().next_change();
-        [keys, blink, notice, film].into_iter().flatten().min()
+        // a press held back in the list, shown when the finger has stayed still; a quick tap,
+        // acted on when its flash is over
+        let held = self.held.wait(Instant::now());
+        [keys, blink, notice, film, held].into_iter().flatten().min()
     }
 
     /// True once after a page was opened, false once after one was left.
@@ -1981,6 +2059,17 @@ impl Menu {
         (tops, y + space::S32)
     }
 
+    /// Row `i` of part `n` as it is drawn now: its switch glides to where its setting stands,
+    /// and its knob, held, stretches toward its travel on the spring `press` (switch.js).
+    fn drawn_row(&self, n: usize, i: usize, r: &Row, act: &Act) -> Row {
+        let mut row = self.gliding(r, act);
+        if matches!(row.trail, Trail::Switch(_)) {
+            let held = self.knob == Some((n, i));
+            row.held = self.travel(PressKey::Knob(self.page(), n, i), held) / fp::tokens::press::TRAVEL;
+        }
+        row
+    }
+
     /// A row as it is drawn now: its switch glides to where its setting stands.
     fn gliding(&self, r: &Row, act: &Act) -> Row {
         let s = &fp::look().settings;
@@ -2007,7 +2096,7 @@ impl Menu {
         let f = &self.fonts;
         let look = fp::look();
         let s = &look.settings;
-        if self.pressed.is_none() && !self.back_pressed && !self.adding_pressed {
+        if self.pressed.is_none() && self.knob.is_none() && !self.back_pressed && !self.adding_pressed {
             // a key let go on a page that has gone (its back key, a large key) comes back there
             // too, so it is not still down when that page is seen again
             self.presses.let_go();
@@ -2061,7 +2150,7 @@ impl Menu {
             }
             match part {
                 Part::Rows { label, rows, lamps } if studio => {
-                    let rows: Vec<Row> = rows.iter().map(|(r, act)| self.gliding(r, act)).collect();
+                    let rows: Vec<Row> = rows.iter().enumerate().map(|(i, (r, act))| self.drawn_row(n, i, r, act)).collect();
                     let tops = studio::list(cv, f, y, *label, &rows, self.pressed.filter(|(p, _)| *p == n).map(|(_, r)| r));
                     for (i, lamp) in lamps.iter().enumerate() {
                         row_lamp(cv, x, FULL, tops[i], studio::row_height(f, &rows[i]), *lamp);
@@ -2075,7 +2164,7 @@ impl Menu {
                         y += fp::t().caption.line + LABEL_GAP;
                     }
                     // a switch glides to where its setting now stands
-                    let rows: Vec<Row> = rows.iter().map(|(r, act)| fit_value(f, self.gliding(r, act))).collect();
+                    let rows: Vec<Row> = rows.iter().enumerate().map(|(i, (r, act))| fit_value(f, self.drawn_row(n, i, r, act))).collect();
                     let row_tops = parts::list(cv, f, x, y, FULL, &rows, self.pressed.filter(|(p, _)| *p == n).map(|(_, r)| r));
                     for (i, lamp) in lamps.iter().enumerate() {
                         row_lamp(cv, x, FULL, row_tops[i], row_tops[i + 1] - row_tops[i], *lamp);
@@ -2523,7 +2612,7 @@ impl Menu {
                 _ => false,
             };
         }
-        let (top, bottom) = self.window(st);
+        let (_, bottom) = self.window(st);
         // (in Studio the first page's name and search field scroll with its rows)
         let reach = self.reach(st);
         if kind == TOUCH_DOWN && self.has_foot(st) {
@@ -2538,6 +2627,8 @@ impl Menu {
             }
         }
         if kind == TOUCH_DOWN {
+            // a quick tap still showing its press is acted on before this touch is taken
+            self.act_on_tap(st, Instant::now(), true);
             let slider = if y >= reach { self.slider_under(st, y).map(|key| (key, slider_share(key, st))) } else { None };
             let (view, most) = self.range(st);
             self.list.resize(view, most);
@@ -2548,20 +2639,25 @@ impl Menu {
             let caught = y >= reach && self.list.down(y, fp::scroll::stamp(self.stamp, Instant::now()), Instant::now());
             self.down = Some(Down { x, y, dragged: false, slider: slider.filter(|_| !caught), ox: None, caught, foot: false });
             if caught {
-                self.pressed = None;
+                self.held.cancel();
+                self.show_held();
                 return None;
             }
-            // (a choice, a switch: what changes is the choice itself, not the row)
-            self.pressed = self
-                .hit(st, x, y)
-                .filter(|(_, _, act)| !matches!(act, Act::Set(..) | Act::Switch { .. } | Act::UsePreset(_) | Act::City(_) | Act::Shield(_) | Act::ScreenAccess(_) | Act::Relay(_) | Act::Cellular(_) | Act::May(..) | Act::Choose(..) | Act::Grant(..) | Act::Roaming))
-                .map(|(n, i, _)| (n, i));
-            // a strong or accent key is felt as it goes down (fp-button)
-            if let Some((n, _)) = self.pressed {
-                if matches!(self.parts(st).get(n), Some(Part::Key { tone: Tone::Strong | Tone::Accent, .. })) {
-                    fp::feel::haptic("press");
+            // (a choice, a switch: what changes is the choice itself, not the row; a row that
+            // ends in a switch: its knob, held, stretches toward its travel)
+            let touch = self.hit(st, x, y).and_then(|(n, i, act)| {
+                if self.switch_row(st, n, i) {
+                    return Some(Touch::Knob(n, i));
                 }
-            }
+                let choice = matches!(act, Act::Set(..) | Act::Switch { .. } | Act::UsePreset(_) | Act::City(_) | Act::Shield(_) | Act::ScreenAccess(_) | Act::Relay(_) | Act::Cellular(_) | Act::May(..) | Act::Choose(..) | Act::Grant(..) | Act::Roaming);
+                // a strong or accent key is felt as its press shows (fp-button)
+                let felt = matches!(self.parts(st).get(n), Some(Part::Key { tone: Tone::Strong | Tone::Accent, .. }));
+                (!choice).then_some(Touch::Row(n, i, felt))
+            });
+            // (9 Dec, the iOS audit) everything here is in the list, and the finger may be the
+            // start of a scroll: its press waits until it stays still or lifts (fp::scroll::Held)
+            self.held.down(touch, true, Instant::now());
+            self.show_held();
             // a bar changes nothing as the finger comes down: a drag moves it from where it
             // is, a tap sets it there (slider.js)
             if let Some((_, share)) = slider {
@@ -2644,7 +2740,9 @@ impl Menu {
                 down.dragged = true;
             }
             if down.dragged {
+                self.held.cancel();
                 self.pressed = None;
+                self.knob = None;
             }
             let (dragged, began) = (down.dragged, down.y);
             let _ = bottom;
@@ -2661,15 +2759,36 @@ impl Menu {
             return None;
         }
         let down = self.down.take()?;
-        self.pressed = None;
         if down.dragged && down.y >= reach {
+            self.held.cancel();
+            self.show_held();
             // let go: the list goes on, or springs back from past an end
             self.list.up(fp::scroll::stamp(self.stamp, Instant::now()), Instant::now());
             return None;
         }
         if down.caught || down.dragged || (x - down.x).abs() > fp::tokens::gesture::SLOP {
+            self.held.cancel();
+            self.show_held();
             return None;
         }
+        let lift = self.held.lift(Instant::now());
+        self.show_held();
+        if let fp::scroll::Lift::Flash(touch) = lift {
+            // a quick tap in the list: its press is shown now, for a flash, and the tap is
+            // acted on once it has been seen (`flashed`), so a page that opens slides over it
+            if matches!(touch, Touch::Row(_, _, true)) {
+                fp::feel::haptic("press");
+            }
+            self.tap_at = Some((x, y));
+            return None;
+        }
+        self.activate(st, x, y)
+    }
+
+    /// A tap that lifted at `x`, `y` (logical px) is acted on: the back key, the search
+    /// field, or what the list has there.
+    fn activate(&mut self, st: &Status, x: f32, y: f32) -> Option<Action> {
+        let top = self.window(st).0;
         if self.page() != Page::Root && back_hit(x, y) {
             self.back();
             return None;
@@ -3154,6 +3273,153 @@ mod tests {
         assert_eq!(rows[3].0.value.as_deref(), Some("bento"));
     }
 
+    /// Where a finger in the list lands on row `i` of part `n` that does what `want` asks: the
+    /// middle of that row (logical px), at x 100.
+    fn row_middle(menu: &Menu, st: &Status, want: impl Fn(usize, usize, &Act) -> bool) -> (usize, usize, f32) {
+        let ys: Vec<(usize, usize, f32)> = (0..800)
+            .map(|y| y as f32)
+            .filter_map(|y| menu.hit(st, 100.0, y).filter(|(n, i, act)| want(*n, *i, act)).map(|(n, i, _)| (n, i, y)))
+            .collect();
+        let (n, i, first) = *ys.first().expect("such a row");
+        let last = ys.iter().filter(|(m, j, _)| (*m, *j) == (n, i)).map(|(_, _, y)| *y).fold(first, f32::max);
+        (n, i, ((first + last) / 2.0).round())
+    }
+
+    /// (9 Dec, the iOS audit: rows flashed grey at the start of every scroll) In the list a
+    /// row's press waits, as UIScrollView's does: a touch that moves past the slop within
+    /// 150 ms never draws the pressed fill; a still touch shows it at 150 ms and opens its page
+    /// as it lifts; a quick tap shows it as it lifts, for the flash, and then opens the page.
+    /// The back key, out of the list, is pressed on the frame it goes down.
+    #[test]
+    fn a_row_in_the_list_shows_its_press_once_the_finger_stays_still() {
+        use std::time::Duration;
+        use violet::device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
+        // (the look is held for the whole test, and given back as default before it is let go)
+        let _held = look::hold_worn();
+        for studio in [false, true] {
+            look::wear(if studio { look::settings_from(&[("form", "studio")]) } else { Settings::default() });
+            let st = Status::default();
+            let fonts = Fonts::faceplate();
+            let opens = |_: usize, _: usize, act: &Act| matches!(act, Act::Open(_));
+            let (n, i, y) = row_middle(&Menu::new(), &st, opens);
+            let fill = |menu: &Menu, y: f32| {
+                let mut c = Canvas::new(violet::W, violet::H);
+                menu.draw(&mut c, &st, &fonts);
+                // (the row's tile beside its words, 4 in from the window's edge)
+                c.px[fp::px(y) as usize * violet::W + fp::px(layout::MARGIN + 4.0) as usize]
+            };
+            let rest = fill(&Menu::new(), y);
+            // a scroll: past the slop at 60 ms; the fill is never drawn, before or after 150 ms
+            let mut menu = Menu::new();
+            touch_at(&mut menu, &st, TOUCH_DOWN, 100.0, y);
+            assert_eq!(menu.pressed, None, "studio {studio}: nothing on the touch-down");
+            assert_eq!(fill(&menu, y), rest);
+            std::thread::sleep(Duration::from_millis(60));
+            touch_at(&mut menu, &st, TOUCH_MOVE, 100.0, y - 16.0);
+            std::thread::sleep(Duration::from_millis(120));
+            menu.tick();
+            assert_eq!(menu.pressed, None, "studio {studio}: a scroll presses nothing");
+            // (the list went up 6: the row is drawn there, at rest)
+            assert_eq!(fill(&menu, y - 6.0), rest, "studio {studio}: no grey under the finger");
+            touch_at(&mut menu, &st, TOUCH_UP, 100.0, y - 16.0);
+            assert_eq!(menu.page(), Page::Root);
+            // still: nothing for 150 ms, then the fill, and its page as it lifts
+            let mut menu = Menu::new();
+            touch_at(&mut menu, &st, TOUCH_DOWN, 100.0, y);
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(!menu.tick() && menu.pressed.is_none(), "studio {studio}: not yet at 100 ms");
+            assert!(menu.wait().is_some_and(|w| w <= Duration::from_millis(50)), "the loop wakes for it");
+            std::thread::sleep(Duration::from_millis(60));
+            assert!(menu.tick(), "a frame for the press");
+            assert_eq!(menu.pressed, Some((n, i)));
+            assert_ne!(fill(&menu, y), rest, "studio {studio}: the pressed fill");
+            assert_eq!(menu.touch(&st, TOUCH_UP, fp::px(100.0), fp::px(y)), None);
+            assert_ne!(menu.page(), Page::Root, "studio {studio}: held, then let go: its page");
+            // a quick tap: the fill as it lifts, the page once the flash is over
+            let mut menu = Menu::new();
+            menu.touch(&st, TOUCH_DOWN, fp::px(100.0), fp::px(y));
+            assert_eq!(menu.pressed, None);
+            menu.touch(&st, TOUCH_UP, fp::px(100.0), fp::px(y));
+            assert_eq!(menu.pressed, Some((n, i)), "studio {studio}: shown as it lifts");
+            assert_ne!(fill(&menu, y), rest);
+            assert_eq!(menu.page(), Page::Root, "not acted on before its press is seen");
+            assert!(!menu.flashed(&st));
+            std::thread::sleep(fp::scroll::FLASH + Duration::from_millis(5));
+            assert!(menu.flashed(&st), "studio {studio}: acted on after the flash");
+            assert_eq!(menu.pressed, None);
+            assert_ne!(menu.page(), Page::Root, "studio {studio}: a quick tap still opens the row's page");
+            // the back key, out of the list: at once
+            menu.touch(&st, TOUCH_DOWN, fp::px(30.0), fp::px(60.0));
+            assert!(menu.back_pressed);
+        }
+        look::wear(Settings::default());
+    }
+
+    /// (9 Dec) A switch's knob, held, widens toward its travel on `press` (switch.js), once the
+    /// finger has stayed still in the list; a quick tap stretches it as it lifts and flips the
+    /// switch after the flash; a scroll leaves it alone.
+    #[test]
+    fn a_held_switch_stretches_its_knob_toward_its_travel() {
+        use std::time::Duration;
+        use violet::device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
+        // (the look is held for the whole test, and given back as default before it is let go)
+        let _held = look::hold_worn();
+        for studio in [false, true] {
+            look::wear(if studio { look::settings_from(&[("form", "studio")]) } else { Settings::default() });
+            let st = Status::default();
+            let mut menu = Menu::new();
+            menu.open("sound");
+            let haptics = |_: usize, _: usize, act: &Act| matches!(act, Act::Switch { key: "haptics", .. });
+            let (n, i, y) = row_middle(&menu, &st, haptics);
+            let knob = |menu: &Menu| {
+                let Part::Rows { rows, .. } = &menu.parts(&st)[n] else { panic!() };
+                menu.drawn_row(n, i, &rows[i].0, &rows[i].1).held
+            };
+            // a scroll: never held
+            touch_at(&mut menu, &st, TOUCH_DOWN, 100.0, y);
+            touch_at(&mut menu, &st, TOUCH_MOVE, 100.0, y + 16.0);
+            std::thread::sleep(Duration::from_millis(170));
+            menu.tick();
+            assert_eq!(menu.knob, None, "studio {studio}");
+            assert_eq!(knob(&menu), 0.0);
+            touch_at(&mut menu, &st, TOUCH_UP, 100.0, y + 16.0);
+            // held still: the knob, not the row, and it widens on its spring
+            let mut menu = Menu::new();
+            menu.open("sound");
+            touch_at(&mut menu, &st, TOUCH_DOWN, 100.0, y);
+            std::thread::sleep(Duration::from_millis(160));
+            menu.tick();
+            assert_eq!((menu.pressed, menu.knob), (None, Some((n, i))), "studio {studio}");
+            assert_eq!(knob(&menu), 0.0, "from rest");
+            std::thread::sleep(Duration::from_millis(40));
+            let part = knob(&menu);
+            assert!(part > 0.1 && part < 1.0, "studio {studio}: on its way: {part}");
+            std::thread::sleep(Duration::from_millis(300));
+            assert!((knob(&menu) - 1.0).abs() < 0.02, "studio {studio}: stretched");
+            // let go: it flips, and the knob narrows back
+            assert!(fp::look().is("haptics", "on"));
+            touch_at(&mut menu, &st, TOUCH_UP, 100.0, y);
+            assert!(fp::look().is("haptics", "off"), "studio {studio}: thrown");
+            assert_eq!(menu.knob, None);
+            // (turned back on the frame drawn after the lift, from where it stood)
+            assert!(knob(&menu) > 0.9, "studio {studio}: it narrows on its spring, not at once");
+            std::thread::sleep(Duration::from_millis(400));
+            assert!(knob(&menu) < 0.02, "studio {studio}: back at rest");
+            // a quick tap: stretched as it lifts, thrown after the flash
+            let mut menu = Menu::new();
+            menu.open("sound");
+            menu.touch(&st, TOUCH_DOWN, fp::px(100.0), fp::px(y));
+            menu.touch(&st, TOUCH_UP, fp::px(100.0), fp::px(y));
+            assert_eq!(menu.knob, Some((n, i)));
+            assert!(fp::look().is("haptics", "off"), "not yet");
+            std::thread::sleep(fp::scroll::FLASH + Duration::from_millis(5));
+            assert!(menu.flashed(&st));
+            assert!(fp::look().is("haptics", "on"), "studio {studio}: thrown after the flash");
+            assert_eq!(menu.knob, None);
+        }
+        look::wear(Settings::default());
+    }
+
     /// settings.js `sound` and `display`: Touch signals and Reduce motion are switches under the
     /// volume; Dark appearance a switch under the brightness, the themes under it. A switch
     /// thrown sets its setting to the other value at once, and is felt as a commit.
@@ -3315,7 +3581,13 @@ mod tests {
     }
 
     fn touch_at(menu: &mut Menu, st: &Status, kind: u16, x: f32, y: f32) -> Option<Action> {
-        menu.touch(st, kind, (x * fp::SCALE) as i32, (y * fp::SCALE) as i32)
+        let got = menu.touch(st, kind, (x * fp::SCALE) as i32, (y * fp::SCALE) as i32);
+        // (a quick tap in the list shows its press for a flash and is acted on after it: here
+        // at once, as the loop would 80 ms later)
+        if kind == violet::device::TOUCH_UP && menu.act_on_tap(st, Instant::now(), true) {
+            return got.or_else(|| menu.answered());
+        }
+        got
     }
 
     /// The brightness bar is dragged by the finger's travel from where it stood (the slop

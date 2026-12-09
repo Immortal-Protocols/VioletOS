@@ -606,7 +606,12 @@ impl Music {
             Hit::Place(i) => {
                 if i != self.st.place {
                     self.st.place = i;
-                    self.st.thumb.to(i as f32, 0.0);
+                    // (9 Dec, the iOS audit) chosen again mid-slide, the white tile turns from where
+                    // it has got to with the speed it has there, as Missions' does, not from rest
+                    let now = violet::frame::time();
+                    self.st.thumb.advance(now, &spring::MOVE, 0.002);
+                    let speed = self.st.thumb.velocity;
+                    self.st.thumb.to(i as f32, speed);
                     self.scroll.set(0.0);
                     fp::feel::haptic("tick");
                 }
@@ -1403,6 +1408,33 @@ mod tests {
         // the volume, the player's foot from 12 to 348
         assert_eq!(face.touch(TOUCH_DOWN, 2 * 344, 2 * 756, &s), [Action::Volume(15)]);
         face.touch(TOUCH_UP, 2 * 344, 2 * 756, &s);
+    }
+
+    /// (9 Dec, the iOS audit) Genres · Tapes changed back while its white tile slides: the tile
+    /// turns from where it is with the speed it had, on `move`, instead of stopping dead.
+    #[test]
+    fn the_places_tile_keeps_its_speed_when_turned_mid_slide() {
+        let _look = studio();
+        let tracks = library();
+        let mut face = Music::new();
+        let first = View::Stations;
+        let s = scene(&first, &tracks, &[], None);
+        assert!(tap(&mut face, &s, 264., 760.).is_empty());
+        assert_eq!(face.st.place, 1);
+        std::thread::sleep(Duration::from_millis(60));
+        face.st.thumb.advance(violet::frame::time(), &spring::MOVE, 0.002);
+        let (at, speed) = (face.st.thumb.value, face.st.thumb.velocity);
+        assert!(at > 0.05 && at < 0.95 && speed > 1.0, "on its way to Tapes: {at} {speed}");
+        // Genres again, mid-slide
+        assert!(tap(&mut face, &s, 96., 760.).is_empty());
+        assert_eq!((face.st.place, face.st.thumb.target), (0, 0.0));
+        assert!(face.st.thumb.velocity > 0.5 * speed, "it keeps going for a moment: {} of {speed}", face.st.thumb.velocity);
+        std::thread::sleep(Duration::from_millis(15));
+        face.st.thumb.advance(violet::frame::time(), &spring::MOVE, 0.002);
+        assert!(face.st.thumb.value >= at - 0.01, "no dead stop: {} from {at}", face.st.thumb.value);
+        std::thread::sleep(Duration::from_millis(700));
+        face.st.thumb.advance(violet::frame::time(), &spring::MOVE, 0.002);
+        assert!(face.st.thumb.value.abs() < 0.01, "home at Genres");
     }
 
     /// owner-music-search: a touch on the field brings the keyboard; what is typed lists the titles
