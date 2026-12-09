@@ -574,6 +574,124 @@ pub(super) fn mode(m: dust::Mode) -> fring::Mode {
     }
 }
 
+// ---------------------------------------------------------------- pairing (round 42)
+
+// (9 Dec) "Pair with your Mac" in Studio (round 42, the owner: "you also have to redesign the pair
+// with your agent / Mac screen"; os/looks.css `[data-form="studio"] .hs-agent`): a white page of
+// the system's own, not the agent's dark dress. The grey key with its chevron at the top left,
+// the name centred (17/22, its second tone in ink 3), the code black on a grey tile, the two steps
+// as one tile, the relay as a row with its lamp, and the black key at the foot. Measured on
+// handoff/screens/studio-pair.json (lengths in points of 360 × 800).
+
+/// The tiles: 8 in from the screen's sides, 344 across, corner 23 (the plate and the steps).
+pub(super) const PAIR_X: f32 = fp::studio::EDGE;
+pub(super) const PAIR_W: f32 = 360. - 2. * fp::studio::EDGE;
+/// A step's row: 56 high, its figure in a column of 24 from 24 into the tile, its words 12 after.
+pub(super) const STEP_H: f32 = 56.;
+const STEP_FIGURE_X: f32 = PAIR_X + 24.;
+pub(super) const STEP_WORDS_X: f32 = STEP_FIGURE_X + 24. + 12.;
+/// The relay's row (fp-row in a list): the margin in, 336 × 64, its words 26 in, the lamp (or the
+/// small ring) at its right 26 in.
+pub(super) const RELAY_X: f32 = tokens::layout::MARGIN;
+pub(super) const RELAY_W: f32 = 360. - 2. * tokens::layout::MARGIN;
+pub(super) const RELAY_H: f32 = 64.;
+pub(super) const RELAY_IN: f32 = 26.;
+/// The black key at the foot: the margin in, 63 high, 12 over the bottom edge, corner 19.
+pub(super) const FOOT_H: f32 = fp::studio::KEY_H;
+
+/// The page's dress: Studio's own roles on white, its tiles #F0F0F0.
+pub(super) fn pair_dress() -> fp::Roles {
+    let theme = fp::themes::THEMES.iter().find(|t| t.name == "studio").unwrap_or(fp::look().theme);
+    fp::Roles { chassis: fp::studio::GROUND, key: fp::studio::TILE, key_pressed: fp::studio::PRESSED, ..theme.light }
+}
+/// The name of the page and its second tone: 17/22, no tracking in the design; here −0.012 em,
+/// as the design's Inter (variable, its optical size at 17) sets these words narrower than the
+/// phone's at 14 does ("with your Mac" 221 device px across, not 226).
+pub(super) fn pair_head() -> fp::Style {
+    style(17., 22., 400, -0.012)
+}
+/// A step's words and the relay's: 14/20 (letter-spacing −0.112 px).
+fn pair_words() -> fp::Style {
+    style(14., 20., 400, -0.008)
+}
+/// A step's figure: the data type (Geist Mono 13/16), in ink 2.
+fn pair_figure() -> fp::Style {
+    fp::t().data
+}
+/// The key's word: 15/20 (letter-spacing −0.33 px, −0.022 em; here −0.0276 em for the optical
+/// size, as `pair_head`: 279 device px across, as in the design).
+fn pair_key_word() -> fp::Style {
+    style(15., 20., 400, -0.0276)
+}
+
+/// How high the steps' rows are: 56, or more for a step of two lines.
+pub(super) fn step_height(lines: &[String]) -> f32 {
+    (20. * lines.len() as f32 + 2. * tokens::space::S8).max(STEP_H)
+}
+/// Each step's words in lines, in the room the tile leaves them (24 at its right).
+pub(super) fn step_rows(f: &Typography, list: &[&str]) -> Vec<Vec<String>> {
+    let room = PAIR_X + PAIR_W - 24. - STEP_WORDS_X;
+    list.iter().map(|words| wrap(f, pair_words(), words, room)).collect()
+}
+
+/// The key that closes: a grey square key 48 with the corner 19 and the chevron 20 in ink.
+pub(super) fn pair_close(cv: &mut Canvas, (x, y, side): (f32, f32, f32), d: &fp::Roles, pressed: bool) {
+    cv.round_rect(fp::bounds(x, y, side, side), fp::studio::KEY_RADIUS * fp::SCALE, if pressed { d.key_pressed } else { d.key });
+    fp::icon(cv, "chevron-down", x + (side - 20.) / 2., y + (side - 20.) / 2., 20., d.ink_1);
+}
+
+/// The name centred, its line box's top at `top`; the second tone's lines under it in ink 3.
+pub(super) fn pair_heading(cv: &mut Canvas, f: &Typography, d: &fp::Roles, primary: &str, rows: &[String], top: f32) {
+    let head = pair_head();
+    let mid = |cv: &mut Canvas, text: &str, y: f32, ink: u32| {
+        f.label(cv, head, text, (180. - f.width(head, text) / 2.).round(), y, ink);
+    };
+    mid(cv, primary, top, d.ink_1);
+    for (i, row) in rows.iter().enumerate() {
+        mid(cv, row, top + head.line * (i + 1) as f32, d.ink_3);
+    }
+}
+
+/// The steps in one grey tile, a row each (no line between them): the figure in ink 2 centred in
+/// its column, the words in ink 1.
+pub(super) fn pair_steps(cv: &mut Canvas, f: &Typography, d: &fp::Roles, y: f32, rows: &[Vec<String>]) {
+    let (words, figure) = (pair_words(), pair_figure());
+    let height: f32 = rows.iter().map(|r| step_height(r)).sum();
+    fp::studio::tile(cv, PAIR_X, y, PAIR_W, height, d.key);
+    let mut top = y;
+    for (i, lines) in rows.iter().enumerate() {
+        let h = step_height(lines);
+        f.label_mid(cv, figure, &(i + 1).to_string(), STEP_FIGURE_X, STEP_FIGURE_X + 24., top + (h - figure.line) / 2., d.ink_2);
+        let first = top + (h - words.line * lines.len() as f32) / 2.;
+        for (n, line) in lines.iter().enumerate() {
+            f.label(cv, words, line, STEP_WORDS_X, first + words.line * n as f32, d.ink_1);
+        }
+        top += h;
+    }
+}
+
+/// The relay's row: its tile and its words (what stands at its right is drawn by the caller).
+pub(super) fn pair_relay(cv: &mut Canvas, f: &Typography, d: &fp::Roles, y: f32, said: &str) {
+    let words = pair_words();
+    fp::studio::tile(cv, RELAY_X, y, RELAY_W, RELAY_H, d.key);
+    f.label(cv, words, said, RELAY_X + RELAY_IN, y + (RELAY_H - words.line) / 2., d.ink_1);
+}
+/// The middle of the lamp (or of the small ring) at the relay's row's right.
+pub(super) fn relay_trail(y: f32, side: f32) -> (f32, f32) {
+    (RELAY_X + RELAY_W - RELAY_IN - side / 2., y + RELAY_H / 2.)
+}
+
+/// The key at the foot: black, its picture 32 and its word in white, 8 apart, centred.
+pub(super) fn pair_key(cv: &mut Canvas, f: &Typography, (x, y, w, h): (f32, f32, f32, f32), word: &str, glyph: &str, pressed: bool) {
+    let fill = if pressed { fp::studio::KEY_PRESSED } else { fp::studio::KEY };
+    cv.round_rect(fp::bounds(x, y, w, h), fp::studio::KEY_RADIUS * fp::SCALE, fill);
+    let style = pair_key_word();
+    let side = tokens::size::ICON_LG;
+    let left = x + (w - side - tokens::space::S8 - f.width(style, word)) / 2.;
+    fp::icon(cv, glyph, left, y + (h - side) / 2., side, fp::studio::ON_KEY);
+    f.label(cv, style, word, left + side + tokens::space::S8, y + (h - style.line) / 2., fp::studio::ON_KEY);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
