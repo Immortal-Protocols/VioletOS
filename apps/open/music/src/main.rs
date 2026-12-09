@@ -1247,7 +1247,7 @@ fn main() {
                             shot.resize(was.len(), 0);
                             shot.copy_from_slice(was);
                             let mut pos = violet::faceplate::spring::Glide::at(if opening { far } else { carried_to.clamp(0., far) });
-                            pos.to(if opening { 0. } else { far }, opening, if opening { 0. } else { speed }, now);
+                            pos.release(if opening { 0. } else { far }, opening, if opening { 0. } else { speed }, now);
                             sliding = Some(Slide { pos, from_right, opening, from: before.clone() });
                         }
                     }

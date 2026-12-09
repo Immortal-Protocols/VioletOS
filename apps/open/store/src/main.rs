@@ -268,11 +268,12 @@ impl Page {
         Self { id: id.into(), at, leaving: false, scroll: 0.0, list: fp::scroll::Scroller::new(1.0, 0.0), content: 0.0 }
     }
 
-    /// Back to its place (opening) or away to the right (closing), on the one glide (round 27:
-    /// tau 0.085 s opening, 0.07 closing); thrown, it leaves at the finger's speed and never
-    /// passes its place.
+    /// Back to its place (opening) or away to the right (closing), on the one glide (0.35 s
+    /// opening, 0.32 closing); let go by a finger it sets off at the finger's speed whichever
+    /// way that goes (spring::Glide::release: moving away it carries on, turns and comes back)
+    /// and never passes its place.
     fn send(&mut self, to: f32, velocity: f32) {
-        self.at.to(to, to <= 0.0, velocity, Instant::now());
+        self.at.release(to, to <= 0.0, velocity, Instant::now());
     }
 }
 
@@ -1202,8 +1203,8 @@ impl Store {
         if self.typing == Some(Field::Address) {
             self.typing = None;
         }
-        // closing (tau 0.07 s); flicked, it leaves at the finger's speed
-        self.sheet.to(self.sheet_travel(), false, velocity, Instant::now());
+        // closing (0.32 s); let go, it leaves at the finger's speed, whichever way it went
+        self.sheet.release(self.sheet_travel(), false, velocity, Instant::now());
     }
 
     /// Try direct GitHub Release install for `owner/repo`, or hand off to the Agent when no
@@ -1576,7 +1577,9 @@ impl Store {
                         }
                         self.hide_sheet(velocity);
                     } else {
-                        self.sheet.to(0.0, true, velocity, Instant::now());
+                        // back up at the finger's speed: let go still moving down, it goes on
+                        // down with the hand, turns and comes back (spring::Glide::release)
+                        self.sheet.release(0.0, true, velocity, Instant::now());
                     }
                 }
                 true

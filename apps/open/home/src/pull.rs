@@ -160,24 +160,6 @@ pub fn band_slope(sp: f32) -> f32 {
     gesture::RUBBER_BAND * left * left
 }
 
-/// `g` sent to `target` from where it is, with the speed `v` (units a second) it has from the
-/// finger, whichever way that goes. `Glide::to` takes a hand's speed toward the target only,
-/// but keeps a speed the glide already has either way (it carries on, turns and comes back
-/// without passing its place): a speed away from the target is given to it as its own first,
-/// set off at exactly `v` toward a point past it (far enough that `v` is within what the spring
-/// takes there), and at the same instant it is sent to its place.
-fn glide_to(g: &mut Glide, target: f32, opening: bool, v: f32, now: Instant) {
-    let d = g.value - target;
-    if v != 0.0 && d != 0.0 && v.signum() == d.signum() {
-        let at = g.value;
-        g.set(at);
-        g.to(at + v.signum() * (v.abs() + 1.0), opening, v, now);
-        g.to(target, opening, 0.0, now);
-    } else {
-        g.to(target, opening, v, now);
-    }
-}
-
 /// Does a release at `sp` with the finger's speed (px a second, downward) open search.
 pub fn opens(sp: f32, velocity: f32) -> bool {
     sp + project(velocity, gesture::DECELERATION_FAST) / reach() > threshold()
@@ -339,13 +321,14 @@ impl Sp {
                 let (at, v, _) = self.sample(now);
                 let speed_now = if speed == 0.0 { v } else { speed };
                 let mut g = Glide::at(at);
-                glide_to(&mut g, to, opening, speed_now, now);
+                // (with the finger's speed whichever way it goes: spring::Glide::release)
+                g.release(to, opening, speed_now, now);
                 self.value = g.value;
                 self.way = if g.moving() { Way::Glide(g) } else { Way::Still };
                 return;
             }
         };
-        glide_to(&mut g, to, opening, speed, now);
+        g.release(to, opening, speed, now);
         self.value = g.value;
         self.way = if g.moving() { Way::Glide(g) } else { Way::Still };
     }

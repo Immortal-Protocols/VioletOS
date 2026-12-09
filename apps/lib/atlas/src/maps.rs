@@ -1256,7 +1256,9 @@ impl Maps {
                 }
                 let to = stops.iter().copied().min_by(|a, b| (a - rest).abs().total_cmp(&(b - rest).abs())).unwrap_or(PEEK);
                 self.typing &= to == TRAY;
-                self.settle(to, -speed);
+                // let go: at the hand's speed whichever way it went (spring::Glide::release)
+                let opening = to >= self.tray.value;
+                self.tray.release(to, opening, -speed, Instant::now());
             }
             Hold::Search => {
                 if !self.query.is_empty() && parts::search_clear_hit(x, layout::MARGIN, parts::FULL) {

@@ -607,14 +607,17 @@ struct Slide {
 }
 
 impl Slide {
+    /// To its place from `from`, at `speed` (panel px a second): a finger's when it let the page
+    /// go, whichever way it went (spring::Glide::release: let go still moving right, the page
+    /// goes on with the hand, turns and comes back; it stopped dead there), or 0 from rest.
     fn arrive(from: f32, speed: f32, now: Instant) -> Self {
         let mut x = violet::faceplate::spring::Glide::at(from);
-        x.to(0.0, true, speed, now);
+        x.release(0.0, true, speed, now);
         Slide { x, on_top: true }
     }
     fn leave(from: f32, speed: f32, now: Instant) -> Self {
         let mut x = violet::faceplate::spring::Glide::at(from);
-        x.to(violet::W as f32, false, speed, now);
+        x.release(violet::W as f32, false, speed, now);
         Slide { x, on_top: false }
     }
     /// The page arriving is sent back at once: the same movement turns, with the speed it has.
@@ -1025,6 +1028,51 @@ mod swipe_back {
         assert_eq!(app.section, Section::Menu, "the back key was tapped");
         assert!(lp.slide.is_some(), "the page goes on from where it was");
         assert!(lp.edge.at.is_none());
+    }
+
+    /// (9 Dec) Wi-Fi drawn back a little and let go while the finger still moves right, slowly
+    /// enough that it comes back (iOS's rule, fp::back): the page goes on with the hand, turns
+    /// and comes back to its place; its speed at the release is the hand's, no frame stands
+    /// still and it never passes its place (Slide::arrive stopped it dead: Glide::to takes a
+    /// hand only toward the target).
+    #[test]
+    fn let_go_still_moving_right_the_page_goes_on_with_the_hand_turns_and_comes_back() {
+        use std::time::Duration;
+        use violet::faceplate::SCALE;
+        let fonts = Fonts::faceplate();
+        let mut app = app();
+        app.go(Section::Wifi);
+        app.wifi.show(&["SugarCat", "Harbour", "Low sun"]);
+        let mut lp = Lp::new(&app);
+        // down at 24 and right 8 device px every 16 ms (250 logical px a second), to 120
+        assert_eq!(lp.touch(&mut app, &fonts, TOUCH_DOWN, 24, 800, 0), Touched::App(true));
+        for k in 1..=12u64 {
+            lp.touch(&mut app, &fonts, TOUCH_MOVE, 24 + 8 * k as i32, 800, 16 * k);
+        }
+        let at = lp.edge.at.expect("the finger has the page");
+        assert_eq!(lp.touch(&mut app, &fonts, TOUCH_UP, 120, 800, 16 * 12), Touched::LetGo);
+        let t0 = Instant::now();
+        assert_eq!(app.section, Section::Wifi, "not far enough: it comes back");
+        let s = lp.slide.as_mut().expect("the page glides back from where it was let go");
+        assert!(s.on_top && s.x.target == 0.0);
+        // the hand's speed, right: 250 logical px a second
+        let hand = 250.0 * SCALE;
+        let v = s.x.speed_now(t0);
+        assert!((v - hand).abs() < 0.1 * hand, "{v} {hand}");
+        let (mut last, mut peak) = (at, at);
+        for k in 1..=120u64 {
+            let x = s.x.advance(t0 + Duration::from_millis(8 * k));
+            assert!(x >= 0.0, "past its place: {x}");
+            if !s.x.moving() {
+                assert_eq!(x, 0.0);
+                break;
+            }
+            assert!(x != last, "frame {k} stood still at {x}");
+            peak = peak.max(x);
+            last = x;
+        }
+        assert!(peak > at, "it went on to the right before it turned: {peak} {at}");
+        assert!(!s.x.moving() && s.x.value == 0.0);
     }
 
     #[test]

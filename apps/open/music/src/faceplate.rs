@@ -1292,7 +1292,8 @@ impl Music {
                                 fp::feel::haptic("tick");
                                 asked.push(Action::ClosePlayer);
                             } else {
-                                self.carry.to(0., true, vy, now);
+                                // (the hand's speed whichever way it went: spring::Glide::release)
+                                self.carry.release(0., true, vy, now);
                             }
                         }
                         Drag::Edge(_) => {
@@ -1304,7 +1305,7 @@ impl Music {
                                 fp::feel::haptic("tick");
                                 asked.push(Action::Back);
                             } else {
-                                self.carry.to(0., true, vx, now);
+                                self.carry.release(0., true, vx, now);
                             }
                         }
                         _ => {}

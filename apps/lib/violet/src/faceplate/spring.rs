@@ -143,10 +143,36 @@ impl Glide {
     /// Glide to `target` from where it is now, opening or closing; `speed` the hand's in units
     /// a second (signed; 0 when nothing threw it). Caught mid-way it goes on from where it is
     /// with the speed it has (or the hand's, if that is faster toward the target), even when
-    /// that speed points away from the new target.
+    /// that speed points away from the new target. A hand's speed away from the target is not
+    /// taken here: a part a finger let go goes on `release`.
     pub fn to(&mut self, target: f32, opening: bool, speed: f32, now: Instant) {
         self.advance(now);
-        let now_speed = self.speed_now(now);
+        let own = self.speed_now(now);
+        self.go(target, opening, speed, own, now);
+    }
+
+    /// Let go by a hand at `speed` (units a second, signed) and sent to `target`, as a page or a
+    /// sheet is when the finger lifts: it sets off at the hand's speed whichever way that goes,
+    /// so there is no stopped frame and no jump in speed at the release. Toward its place it is
+    /// `to` (a hand faster than the spring takes shortens the response); away from it (iOS: a
+    /// cancelled swipe back goes on with the hand) the hand's speed becomes its own, and it
+    /// carries on, turns and comes back without passing its place. With no hand (0) it keeps
+    /// the speed it has. (It was home/pull.rs's `glide_to`, 9 Dec: Settings' pages, the Store's
+    /// page and sheet, Maps' tray and Music's player stopped dead when let go moving away.)
+    pub fn release(&mut self, target: f32, opening: bool, speed: f32, now: Instant) {
+        self.advance(now);
+        let d = self.value - target;
+        if speed != 0.0 && (d.abs() <= f32::EPSILON || speed.signum() == d.signum()) {
+            self.go(target, opening, 0.0, speed, now);
+        } else {
+            let own = self.speed_now(now);
+            self.go(target, opening, speed, own, now);
+        }
+    }
+
+    /// Set off for `target` from where it is, with `now_speed` its own speed (kept whichever way
+    /// it goes) and `speed` a hand's (taken only toward the target).
+    fn go(&mut self, target: f32, opening: bool, speed: f32, now_speed: f32, now: Instant) {
         let d = self.value - target;
         if d.abs() <= f32::EPSILON && now_speed.abs() <= f32::EPSILON {
             self.set(target);
@@ -193,7 +219,8 @@ impl Glide {
         self.at = Some(now);
     }
 
-    fn speed_now(&self, now: Instant) -> f32 {
+    /// Its speed at `now`, units a second.
+    pub fn speed_now(&self, now: Instant) -> f32 {
         let Some(t0) = self.at else { return 0.0 };
         self.speed_at(now.saturating_duration_since(t0).as_secs_f32())
     }
@@ -564,6 +591,69 @@ mod tests {
         assert!(v > 0.0 && v < 1e-7 && s > 1e-3, "{v} {s}");
         g.to(v + 5e-8, true, 0.0, t2);
         assert!(g.advance(t2 + Duration::from_millis(20)) > v + 5e-8 + 1e-5, "it stood still");
+    }
+
+    /// (9 Dec) A page or a sheet a finger lets go: it sets off at the hand's speed whichever way
+    /// that goes. Let go still moving away from its place, it goes on with the hand, turns and
+    /// comes back (it stopped dead: `to` takes a hand only toward the target); no frame at 60 a
+    /// second stands still until it rests, there is no jump in speed at the release, and it
+    /// never passes its place.
+    #[test]
+    fn let_go_it_keeps_the_hands_speed_either_way_and_no_frame_stands_still() {
+        use std::time::Duration;
+        let t0 = Instant::now();
+        // (from, the hand's speed, its place, opening): drawn back to 120 of 360 and let go still
+        // going right, slowly and fast; a sheet let go going down when it goes back up; a
+        // page leaving let go going left; toward its place; let go at its place but moving
+        for (from, hand, place, opening) in [
+            (120.0, 400.0, 0.0, true),
+            (120.0, 2500.0, 0.0, true),
+            (40.0, 300.0, 0.0, true),
+            (300.0, -250.0, 360.0, false),
+            (200.0, -900.0, 0.0, true),
+            (0.0, 500.0, 0.0, true),
+        ] {
+            let mut g = Glide::at(from);
+            g.release(place, opening, hand, t0);
+            // the speed it sets off at is the hand's: no jump
+            assert!((g.speed_now(t0) - hand).abs() < 1e-3 * hand.abs(), "{from} {hand}: {}", g.speed_now(t0));
+            // and the first instant after it the hand's still (a tenth of a millisecond)
+            let early = (g.advance(t0 + Duration::from_micros(100)) - from) / 1e-4;
+            assert!((early - hand).abs() < 0.05 * hand.abs(), "{from} {hand}: {early}");
+            let mut g = Glide::at(from);
+            g.release(place, opening, hand, t0);
+            let away = (from - place) * hand > 0.0 || from == place;
+            let (mut last, mut peak) = (from, from);
+            for k in 1..=120 {
+                let v = g.advance(t0 + Duration::from_secs_f32(k as f32 / 60.0));
+                if k == 1 {
+                    // the first frame goes the way the hand went
+                    assert!((v - from) * hand > 0.0, "{from} {hand}: the first frame went {}", v - from);
+                }
+                // never past its place
+                assert!((v - place) * (from - place) >= 0.0 || from == place, "{from} {hand}: past its place at {v}");
+                if from == place {
+                    assert!((v - place) * hand >= 0.0, "{hand}: past its place at {v}");
+                }
+                if !g.moving() {
+                    assert_eq!(v, place);
+                    break;
+                }
+                assert!(v != last, "{from} {hand}: frame {k} stood still at {v}");
+                if (v - place).abs() > (peak - place).abs() {
+                    peak = v;
+                }
+                last = v;
+            }
+            assert!(!g.moving() && g.value == place, "{from} {hand}: it rests at its place");
+            // moving away, it went further out than where it was let go before it turned
+            assert_eq!(away, (peak - place).abs() > (from - place).abs(), "{from} {hand}: peak {peak}");
+        }
+        // `to` keeps its rule: a hand away from the target is not taken (what keeps its own
+        // speed is a glide caught mid-way)
+        let mut g = Glide::at(120.0);
+        g.to(0.0, true, 400.0, t0);
+        assert_eq!(g.speed_now(t0), 0.0);
     }
 
     #[test]
