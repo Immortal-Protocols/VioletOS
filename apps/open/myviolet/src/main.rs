@@ -530,7 +530,8 @@ impl App {
         studio::tile(cv, SIDE, y, 336.0, t.h, if pressed { PRESSED } else { TILE });
         let left = match t.pic {
             Some(name) => {
-                fp::picture(cv, name, film_frame(name, self.began), SIDE + 20.0, y + ((t.h - 48.0) / 2.0).round(), 48.0, (Hold::Grid, Hold::Grid), PIC_INK, None);
+                // (9 Dec) a row's picture stands at rest, as `.mv-row fp-dots` does (it is not played)
+                fp::picture(cv, name, 0, SIDE + 20.0, y + ((t.h - 48.0) / 2.0).round(), 48.0, (Hold::Grid, Hold::Grid), PIC_INK, None);
                 SIDE + 84.0
             }
             None => SIDE + studio::IN,
