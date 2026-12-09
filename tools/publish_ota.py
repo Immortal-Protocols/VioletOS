@@ -88,7 +88,11 @@ def _r2_put(cf_cmd: list[str], cwd: Path | None, bucket: str, key: str, file_pat
 
 
 def _verify_http(url: str, expected_size: int | None = None) -> None:
-    req = urllib.request.Request(url, method="HEAD" if expected_size is not None else "GET")
+    req = urllib.request.Request(
+        url,
+        method="HEAD" if expected_size is not None else "GET",
+        headers={"User-Agent": "VioletOS-OTA-Publisher/1.0"},
+    )
     with urllib.request.urlopen(req, timeout=20) as resp:
         if resp.status != 200:
             raise RuntimeError(f"GET/HEAD {url} returned HTTP {resp.status}")
