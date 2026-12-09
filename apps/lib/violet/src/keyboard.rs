@@ -72,6 +72,9 @@ pub struct Keyboard {
     sunk: fp::spring::Glide,
     /// `show` or `hide` has been called: the application moves it.
     shown_once: bool,
+    /// What rides on the tray's top edge, logical px (`carrying`): the tray travels that much
+    /// further, so what stands on it comes up from under the bottom edge with it.
+    carry: f32,
 }
 
 // The proportions (the reference's keyboard.js): the gap is a fifth of a key, rows are twice
@@ -280,6 +283,22 @@ impl Keyboard {
         }
     }
 
+    /// (9 Dec) A part `px` high (logical) rides on the tray's top edge, as Settings › Wi-Fi's
+    /// password card does 12 over the keys: the tray rises from that much further under the
+    /// bottom edge and falls as far, on its own movement (the glide, 0.35 s up and 0.32 down),
+    /// so the part comes and goes with it and never stands on the screen before the tray comes
+    /// (iOS: the card and the keyboard rise together). `up` is the share of that way.
+    pub fn carrying(mut self, px: f32) -> Self {
+        self.carry = px.max(0.0);
+        self
+    }
+
+    /// Where the tray's top edge is drawn now, logical px from the top of the screen, on whole
+    /// device pixels as it is drawn: `TOP` when it is up, lower while it rises or falls.
+    pub fn top(&self) -> f32 {
+        TOP as f32 / fp::SCALE + fp::snap(self.drop())
+    }
+
     /// Stand up at once, with no movement.
     pub fn stand(&mut self) {
         self.shown_once = true;
@@ -307,7 +326,7 @@ impl Keyboard {
 
     /// How far it is drawn below its place, in logical pixels.
     fn drop(&self) -> f32 {
-        self.sunk.value.max(0.0) * HEIGHT
+        self.sunk.value.max(0.0) * (HEIGHT + self.carry)
     }
 
     pub fn address() -> Self {

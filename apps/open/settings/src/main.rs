@@ -715,6 +715,10 @@ fn main() {
         if dirty || slide.is_some() {
             // the instant of the frame being drawn, on the panel's grid (diag-perf M1)
             let now = violet::frame::time();
+            if app.section == Section::Wifi {
+                // the keyboard, and the password card riding on it, to this frame
+                app.wifi.advance(now);
+            }
             let asked = if !dirty {
                 None
             } else if app.section != last_section && (last_section == Section::Menu || app.section == Section::Menu) {
