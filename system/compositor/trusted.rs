@@ -59,18 +59,21 @@ pub const CAP_SCREEN_APP: u32 = 1 << 15;
 pub const PAIR_NUMERIC: u8 = 1;
 pub const PAIR_JUST_WORKS: u8 = 2;
 pub const PAIR_PASSKEY: u8 = 3;
+/// What a prompt asks an app to be allowed to do, the end of "Allow Compass to …?" (Faceplate
+/// os/system.js `allow`, 9 December: the phone's eight things as sentences; and the agent's two
+/// screen shares). The old look prints it in its capitals.
 pub fn cap_words(cap: u32) -> Option<&'static str> {
     Some(match cap {
-        CAP_INSTALL_APPS => "INSTALL APPS",
-        CAP_NET => "USE THE INTERNET",
-        CAP_MIC => "USE THE MICROPHONE",
-        CAP_CAMERA => "USE THE CAMERA",
-        CAP_BLUETOOTH => "USE BLUETOOTH",
-        CAP_JIT => "RUN CODE IT WRITES",
-        CAP_LLM => "USE THE PAIRED AGENT",
-        CAP_LOCATION => "Use your location",
-        CAP_SCREEN_ONCE => "SHARE THIS SCREEN ONCE",
-        CAP_SCREEN_APP => "SHARE THIS APP SCREEN",
+        CAP_INSTALL_APPS => "install apps",
+        CAP_NET => "use the internet",
+        CAP_MIC => "use the microphone",
+        CAP_CAMERA => "use the camera",
+        CAP_BLUETOOTH => "use Bluetooth",
+        CAP_JIT => "run code it writes",
+        CAP_LLM => "use the paired agent",
+        CAP_LOCATION => "use where you are",
+        CAP_SCREEN_ONCE => "share this screen once",
+        CAP_SCREEN_APP => "share this app's screen",
         _ => return None,
     })
 }
@@ -252,8 +255,9 @@ pub fn snapshot_rect(button: u8) -> [u32; 4] {
     [if button == ALLOW { 80 } else { 380 }, PROMPT_Y + 160, 260, 75]
 }
 
-pub fn snapshot_hit(x: i32, y: i32) -> Option<u8> {
-    [DENY, ALLOW].into_iter().find(|&b| inside(snapshot_rect(b), x, y))
+/// `studio`: the confirmation is Studio's card, its keys where an Allow prompt's are.
+pub fn snapshot_hit(x: i32, y: i32, studio: bool) -> Option<u8> {
+    [DENY, ALLOW].into_iter().find(|&b| inside(if studio { studio_rect(b, false) } else { snapshot_rect(b) }, x, y))
 }
 
 // ---- the passcode ----

@@ -1793,3 +1793,42 @@ fn studio_s_battery_is_round_at_its_ends_and_its_number_white() {
     assert!(whites(&studio) > whites(&old) + 40, "the figures in white");
 }
 
+// ---- the system's questions (Faceplate 7be4554: os/system.js `allow`) ----
+
+#[test]
+fn every_question_is_a_sentence_as_the_design_asks_it() {
+    use trusted::*;
+    for (cap, words) in [
+        (CAP_LOCATION, "use where you are"),
+        (CAP_NET, "use the internet"),
+        (CAP_MIC, "use the microphone"),
+        (CAP_CAMERA, "use the camera"),
+        (CAP_BLUETOOTH, "use Bluetooth"),
+        (CAP_INSTALL_APPS, "install apps"),
+        (CAP_JIT, "run code it writes"),
+        (CAP_LLM, "use the paired agent"),
+    ] {
+        assert_eq!(cap_words(cap), Some(words));
+    }
+    // no word in capitals, in any question the trusted UI asks
+    for bit in 0..32 {
+        if let Some(w) = cap_words(1 << bit) {
+            assert!(w.split(' ').all(|word| word.len() < 2 || word.bytes().any(|b| b.is_ascii_lowercase())), "{w}");
+            assert!(w.as_bytes()[0].is_ascii_lowercase(), "{w}: it follows \"Allow Compass to\"");
+        }
+    }
+}
+
+#[test]
+fn in_studio_the_screenshots_keys_are_where_its_card_draws_them() {
+    use trusted::*;
+    for b in [ALLOW, DENY] {
+        let [x, y, w, h] = studio_rect(b, false);
+        assert_eq!(snapshot_hit((x + w / 2) as i32, (y + h / 2) as i32, true), Some(b));
+        let [x, y, w, h] = snapshot_rect(b);
+        assert_eq!(snapshot_hit((x + w / 2) as i32, (y + h / 2) as i32, false), Some(b));
+    }
+    // the old look's Share is not a key of Studio's card
+    let [x, y, w, h] = snapshot_rect(ALLOW);
+    assert_eq!(snapshot_hit((x + w / 2) as i32, (y + h / 2) as i32, true), None);
+}

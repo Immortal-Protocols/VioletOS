@@ -586,8 +586,18 @@ pub fn overlay<B: Hardware>(p: &mut Pen<B>, ui: &Ui, mode: Mode, wait: u64, note
     }
 }
 
-/// Local confirmation for a still image of the screen that preceded this sheet.
-pub fn snapshot_prompt<B: Hardware>(p: &mut Pen<B>, ongoing: bool) {
+/// Local confirmation for a still image of the screen that preceded this sheet. `studio`: in
+/// Studio, and whether the scrim is still to be laid over what is under it (Some(true) once):
+/// Studio's card, as an Allow prompt's (trusted.rs `snapshot_hit` judges its keys there).
+pub fn snapshot_prompt<B: Hardware>(p: &mut Pen<B>, ongoing: bool, studio: Option<bool>) {
+    if let Some(scrim) = studio {
+        let (ask, why, keys): (&[&[u8]], &[&[u8]], [&[u8]; 2]) = if ongoing {
+            (&[b"Allow the paired agent", b"to take screenshots?"], &[b"Turn it off in Settings."], [b"Allow", b"Don't allow"])
+        } else {
+            (&[b"Share one screenshot?"], &[b"Send the screen you just saw", b"to your paired Violet agent."], [b"Share", b"Cancel"])
+        };
+        return studio_card(p, scrim, ask, why, keys);
+    }
     let y = PROMPT_Y;
     p.rect(40, y, 640, PROMPT_H, ACCENT);
     p.rect(46, y + 6, 628, PROMPT_H - 12, PANEL);
@@ -683,13 +693,7 @@ const SOFT: u32 = 0xff5c_5c5c;
 /// black (trusted.rs `studio_rect`). The app's picture is not drawn: Display has none.
 fn studio_prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask, scrim: bool) {
     if scrim {
-        for y in BAND_H..H {
-            if let Some((_, d)) = p.span(y, 0, W) {
-                for px in d {
-                    *px = status_band::mix(*px, BLACK, 0.18);
-                }
-            }
-        }
+        lay_scrim(p);
     }
     let pair = ask.cap == trusted::CAP_PAIR;
     let title: &[u8] = if ask.len == 0 { if pair { b"a device" } else { b"an app" } } else { ask.title() };
@@ -714,31 +718,65 @@ fn studio_prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask, scrim: bool) {
             code[4..].copy_from_slice(&ask.code[3..]);
             p.centered(1161, &code, 10, BLACK);
         }
-    } else {
-        // "Allow Compass to / use where you are?" (17/22, centred, two lines), why in the soft
-        // ink (here: that the agent installed it) and, in the card, Allow and Don't allow
-        let why = ask.installed || ask.len == 0;
-        let y = if why { 1036 } else { 1092 };
-        round_rect(p, 24, y, 672, 1576 - y, PAPER);
-        let n = join(&mut line, &[b"Allow ", title, b" to"]);
-        p.middle(y + 72, &line[..n], if n > 26 { 3 } else { 4 }, BLACK, false);
-        let n = if ask.cap == trusted::CAP_LOCATION {
-            join(&mut more, &[b"use where you are?"])
-        } else {
-            sentence(&mut more, &[trusted::cap_words(ask.cap).unwrap_or("").as_bytes(), b"?"], 0)
-        };
-        p.middle(y + 116, &more[..n], 4, BLACK, false);
-        if why {
-            p.middle(y + 178, b"Installed by the Violet agent", 3, SOFT, false);
+        let keys: [&[u8]; 2] = [b"Pair", b"Cancel"];
+        for (b, label) in [trusted::ALLOW, trusted::DENY].into_iter().zip(keys) {
+            studio_key(p, b, true, label);
         }
+        return;
     }
-    let keys: [&[u8]; 2] = if pair { [b"Pair", b"Cancel"] } else { [b"Allow", b"Don't allow"] };
+    // "Allow Compass to / use where you are?" (the design's sentence, trusted.rs `cap_words`), why
+    // in the soft ink (here: that the agent installed it) and Allow and Don't allow; the agent's
+    // screen shares are asked of the agent
+    let share = trusted::is_screen_share_cap(ask.cap);
+    let n = if share { join(&mut line, &[b"Allow the paired agent to"]) } else { join(&mut line, &[b"Allow ", title, b" to"]) };
+    let m = join(&mut more, &[trusted::cap_words(ask.cap).unwrap_or("").as_bytes(), b"?"]);
+    let why: &[&[u8]] = if ask.installed || ask.len == 0 { &[b"Installed by the Violet agent"] } else { &[] };
+    studio_card(p, false, &[&line[..n], &more[..m]], why, [b"Allow", b"Don't allow"]);
+}
+
+/// Studio's card for a question (Faceplate os/looks.css `.sy-ask`, the settled sheet): white,
+/// 24 from the sides, round by 27, standing 12 above the foot; in it the question (17/22,
+/// centred, a line each of `ask`), why in the soft ink (14/20, 8 under it), and 28 under that
+/// the two keys (trusted.rs `studio_rect`), the first black. The app's picture that heads the
+/// design's card is not drawn (Display has none): the card is that much lower. `scrim`: lay
+/// black at 18 % over what is under it first.
+fn studio_card<B: Hardware>(p: &mut Pen<B>, scrim: bool, ask: &[&[u8]], why: &[&[u8]], keys: [&[u8]; 2]) {
+    if scrim {
+        lay_scrim(p);
+    }
+    let [_, key_y, _, _] = trusted::studio_rect(trusted::ALLOW, false);
+    let why_y = key_y - 56 - why.len() as u32 * 40;
+    let ask_y = why_y - if why.is_empty() { 0 } else { 16 } - ask.len() as u32 * 44;
+    round_rect(p, 24, ask_y - 64, 672, 1576 - (ask_y - 64), PAPER);
+    for (i, l) in ask.iter().enumerate() {
+        let scale = if l.len() > 26 { 3 } else { 4 };
+        p.middle(ask_y + i as u32 * 44 + (44 - 7 * scale) / 2, l, scale, BLACK, false);
+    }
+    for (i, l) in why.iter().enumerate() {
+        p.middle(why_y + i as u32 * 40 + 10, l, 3, SOFT, false);
+    }
     for (b, label) in [trusted::ALLOW, trusted::DENY].into_iter().zip(keys) {
-        let [x, y, w, h] = trusted::studio_rect(b, pair);
-        let allow = b == trusted::ALLOW;
-        round_rect(p, x, y, w, h, if allow { BLACK } else { GREY });
-        let tw = label.len() as u32 * 18 - 3;
-        p.print(x + (w - tw) / 2, y + (h - 21) / 2, label, 3, if allow { PAPER } else { BLACK }, false);
+        studio_key(p, b, false, label);
+    }
+}
+
+/// One of Studio's keys (63 high, round by 19): Allow's black with white print, the other grey.
+fn studio_key<B: Hardware>(p: &mut Pen<B>, b: u8, pair: bool, label: &[u8]) {
+    let [x, y, w, h] = trusted::studio_rect(b, pair);
+    let allow = b == trusted::ALLOW;
+    round_rect(p, x, y, w, h, if allow { BLACK } else { GREY });
+    let tw = label.len() as u32 * 18 - 3;
+    p.print(x + (w - tw) / 2, y + (h - 21) / 2, label, 3, if allow { PAPER } else { BLACK }, false);
+}
+
+/// Black at 18 % over the app (Studio's `--fp-scrim`), below the band.
+fn lay_scrim<B: Hardware>(p: &mut Pen<B>) {
+    for y in BAND_H..H {
+        if let Some((_, d)) = p.span(y, 0, W) {
+            for px in d {
+                *px = status_band::mix(*px, BLACK, 0.18);
+            }
+        }
     }
 }
 

@@ -1351,8 +1351,9 @@ impl Display {
         self.voice.update(m.tail[4], m.tail[5], m.tail[6]);
         self.island.update([m.data[28], m.data[29], m.data[30], m.data[31]], m.tail[4] & VOICE_ACTIVE != 0);
         self.drop_top = m.tail[7] & 1 != 0;
-        // (never while a prompt is up: its keys stay where they were drawn)
-        if self.ui.prompt.is_none() {
+        // (never while a prompt or the screenshot's confirmation is up: its keys stay where
+        // they were drawn)
+        if self.ui.prompt.is_none() && !self.ui.snapshot_prompt {
             self.ui.studio = m.tail[7] & 2 != 0;
         }
         self.work(hw, now);
@@ -1645,7 +1646,7 @@ impl Display {
     fn system_touch(&mut self, x: i32, y: i32, down: bool, now: u64) {
         if self.ui.snapshot_prompt {
             if self.snapshot.state == SnapshotState::Waiting && self.snapshot.armed && now < self.snapshot.until {
-                if let Some(button) = self.ui.taps.touch(trusted::snapshot_hit(x, y), down, now) {
+                if let Some(button) = self.ui.taps.touch(trusted::snapshot_hit(x, y, self.ui.studio), down, now) {
                     if button == trusted::ALLOW {
                         self.snapshot.state = SnapshotState::Approved;
                         self.snapshot.until = now + SNAPSHOT_READ_NS;
@@ -2592,7 +2593,7 @@ impl Display {
                     let clear = core::mem::take(&mut self.clear);
                     let scrim = core::mem::take(&mut self.scrim);
                     if self.ui.snapshot_prompt {
-                        ui::snapshot_prompt(&mut pen, self.snapshot.grant_prompt);
+                        ui::snapshot_prompt(&mut pen, self.snapshot.grant_prompt, studio.then_some(scrim));
                         self.ui.arm(now, self.down);
                         self.snapshot.armed = true;
                     } else if let Some(ask) = self.ui.prompt.as_ref() {
