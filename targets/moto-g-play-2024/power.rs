@@ -52,7 +52,9 @@ pub fn prepare_bootloader() -> Message {
 }
 
 // ---------- The vibration motor: PM6125 GPIO9 switches its LDO ----------
-// The decisions (the gate, the steps) are services/power/motor.rs's.
+// The decisions (the gate, the set-up, the level, the steps as this motor
+// plays them) are services/power/motor.rs's. Once set up, the motor is
+// switched by one write: GPIO9's level (DIG_OUT_SOURCE_CTL bit 7).
 
 /// APID 0x80's observer channel; each APID's is 0x80 bytes on (PON 0x8e at
 /// 0x0900_0700, GPIO5 0x98 at 0x0900_0c00), APIDs 0x80..=0x9f in this page.
@@ -103,8 +105,9 @@ struct Motor {
 }
 
 impl Motor {
-    /// Every boot: the reads, the gate, and only then the motor set off and
-    /// enabled, each register read back (motor.rs `bring_up`).
+    /// Every boot: the reads, the gate, and only then GPIO9 set up as the
+    /// stock kernel leaves it (level low, a digital output, enabled), each
+    /// register read back before the next is written (motor.rs `bring_up`).
     fn start() -> Self {
         let s = motor::bring_up(observer_apid, motor_write);
         Self { survey: s.survey, refusal: s.refusal, state: s.state, player: motor::Player::new(), stuck: 0 }
@@ -151,12 +154,14 @@ impl Motor {
 
 impl Hardware {
     /// EXECUTE POWER_HAPTIC|count (protocol.rs): the pattern starts before
-    /// the reply. `live`: the timekeeper wakes Power for each step's end;
+    /// the reply, as this phone's eccentric-mass motor plays it (motor::ERM:
+    /// each pulse long enough to spin it up, each pause long enough for it
+    /// to run down). `live`: the timekeeper wakes Power for each step's end;
     /// without it the pattern is played here with busy waits, cut to
     /// motor::SYNC_MAX_MS. The reply is the power key's reading (`key`).
     pub fn haptic(&mut self, count: u32, data: &[u8], now_us: u64, live: bool) -> Message {
         if self.motor.state == motor::STATE_READY {
-            if let Some(p) = motor::Pattern::decode(count, data) {
+            if let Some(p) = motor::Pattern::decode(count, data).map(|p| p.rendered(motor::ERM)) {
                 if live {
                     let on = self.motor.player.start(p, now_us);
                     self.motor.set(on);

@@ -1,10 +1,12 @@
 //! The phone's motor, played for "haptic KIND" in /dev/violet/sys (apps/lib/violet/src/haptic.rs)
 //! and for the system's own moments (an application landing in its tile).
 //!
-//! The patterns are the design's (tokens::haptic: ms on, off, on ...). Power plays them
-//! (services/power/motor.rs, PM6125 GPIO9 on the handset) once it has checked, every boot, that
-//! the PMIC peripheral it would switch is that GPIO; where it is not, or there is no motor, this
-//! does nothing.
+//! The patterns are the design's (tokens::haptic: ms on, off, on ...), sent as they are. Power
+//! plays them (services/power/motor.rs, PM6125 GPIO9 on the handset) once it has checked, every
+//! boot, that the PMIC peripheral it would switch is that GPIO, and as its motor can (motor.rs
+//! `ERM`: the handset's eccentric-mass motor needs each pulse longer and each pause longer than
+//! the design's, which assume a motor that starts and stops at once); where it is not, or there
+//! is no motor, this does nothing.
 //!
 //! Nothing waits on the motor. The request goes out on Power's lane like the power key's
 //! question (power.rs `power_tick`), and stands in for it: Power answers it with a reading of the

@@ -1,37 +1,80 @@
-//! The vibration motor's decisions: which PMIC peripheral may be driven, and
-//! when a pattern's steps begin and end. Nothing here touches hardware: the
-//! board (targets/moto-g-play-2024/power.rs) reads and writes the registers
-//! and Power's loop (process.rs) asks for the next deadline. Host-tested:
-//! `rustc --edition=2021 --test -O services/power/motor.rs`.
+//! The vibration motor's decisions: which PMIC peripheral may be driven, how
+//! it is switched, and when a pattern's steps begin and end. Nothing here
+//! touches hardware: the board (targets/moto-g-play-2024/power.rs) reads and
+//! writes the registers and Power's loop (process.rs) asks for the next
+//! deadline. Host-tested: `rustc --edition=2021 --test -O services/power/motor.rs`.
 //!
-//! The handset's motor (stock device tree: `ldo_vib`, "moto,vibrator-ldo",
-//! `moto,vib-ldo-gpio = <&pm6125_gpios 9 0>`, pin function "normal",
-//! input disabled) is a plain on/off motor whose supply is switched by
-//! PM6125 GPIO9. GPIO1 is APID 0x94 (the camera drives it) and GPIO5 APID
-//! 0x98 (volume up), so GPIO9 should be APID 0x9c. That is not known from
+//! The handset's motor (stock device tree, dtbo of U1TFS34.100-35-14-1-21:
+//! `ldo_vib`, "moto,vibrator-ldo", `moto,vib-ldo-gpio = <&pm6125_gpios 9 0>`,
+//! pinctrl `vib_ldo_en_default`: gpio9, function "normal", input-disable) is
+//! an eccentric-mass motor whose LDO is enabled by PM6125 GPIO9, active high.
+//! Motorola's driver for it (drivers/misc/ldo_vibrator_mmi/moto_ldo_vibrator.c)
+//! does nothing but `gpio_direction_output(gpio, 1)` and `(gpio, 0)`, and
+//! never plays less than 50 ms (MOTO_VIB_MIN_PLAY_MS). No voltage, current or
+//! drive setting is declared for the pin, so none is written here: only the
+//! three registers Linux's pinctrl-spmi-gpio writes to make an LV/MV GPIO a
+//! push-pull output at a level (below), with the values it writes.
+//!
+//! GPIO1 is APID 0x94 (the camera drives it) and GPIO5 APID 0x98 (volume up,
+//! read on the phone), so GPIO9 should be APID 0x9c. That is not known from
 //! the arbiter's APID-to-PPID table (not mapped into Power), so before the
 //! first write, every boot, the nine APIDs 0x94..=0x9c are read through the
 //! observer and must all be GPIO peripherals of the LV/MV kind (TYPE 0x10,
-//! SUBTYPE 0x10..=0x13): nine GPIOs in a row from GPIO1, as the PM6125 has
-//! nine. Anything else, and the motor is never written.
+//! SUBTYPE 0x10..=0x15): nine GPIOs in a row from GPIO1, as the PM6125 has
+//! nine and is the only PMIC with GPIOs on this bus. Anything else, and the
+//! motor is never written.
 
 /// A pattern has at most this many steps: ms on, off, on ... (the design's
 /// longest, `error`, has five).
 pub const MAX_STEPS: usize = 8;
-/// No step lasts longer than this (a pattern from Runtime is clamped).
+/// No step lasts longer than this (a pattern from Runtime is clamped, and
+/// so is a step as the motor plays it, `Render`).
 pub const MAX_STEP_MS: u16 = 500;
-/// The shortest time the motor is on. An eccentric-mass motor takes time to
-/// spin up: the design's `tick` is 4 ms, which may not be felt on this motor.
-/// The design's values stand (4 ms changes nothing); if a tick cannot be
-/// felt on the phone, 15 ms is the value to try (Android's own click on
-/// such motors is 10-20 ms). Raising it lengthens every short pulse alike.
+/// The shortest on-step accepted from Runtime (a step of 0 ms would not be
+/// a step). What the motor needs to be felt is `Render`'s.
 pub const MIN_ON_MS: u16 = 4;
 /// Where no timekeeper wakes Power (an older supervisor), a pattern is
 /// played at once with busy waits, and cut to this many ms (ending off) so
 /// Power, and the Open Runtime's next request on its lane, is not held
-/// longer than a frame (16.7 ms). Only `tick`, `press` and `commit` fit
-/// whole; the others are shortened to their first pulse (at most 16 ms).
+/// longer than a frame (16.7 ms). Every pattern is then its first pulse,
+/// at most 16 ms; with the timekeeper (the handset) it plays whole.
 pub const SYNC_MAX_MS: u32 = 16;
+
+/// How a motor plays the design's steps. The design's patterns
+/// (tokens::haptic) are written for a motor that starts and stops at once:
+/// a 4 ms tick. An eccentric-mass motor on a switched supply has neither a
+/// drive level nor a brake: it takes tens of milliseconds to spin up, and
+/// coasts on after the supply is cut. So each on-step is played
+/// `kick + scale * ms` (a start-up the motor spends before it can be felt,
+/// and the design's differences between tick, press and commit made large
+/// enough to feel), each off-step `coast + ms` (the motor running down, so
+/// two pulses stay two). Every step at most MAX_STEP_MS.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Render {
+    pub kick: u16,
+    pub scale: u16,
+    pub coast: u16,
+}
+
+/// The Moto G Play 2024's motor. Played: tick 26, press 34, commit 42 ms;
+/// success 38 · 80 · 38; warning 58 · 100 · 58; error 78 · 80 · 78 · 80 · 78.
+/// The stock system never runs it under 50 ms (Motorola's floor), so commit
+/// is just under what Android's lightest touch feels like on this phone and
+/// tick a little more than half of it. Too faint on the phone: raise `kick`
+/// (every pulse alike); too heavy or buzzy: lower it or `scale`.
+pub const ERM: Render = Render { kick: 18, scale: 2, coast: 40 };
+
+impl Render {
+    /// Played as given (a motor that starts and stops at once).
+    pub const EXACT: Render = Render { kick: 0, scale: 1, coast: 0 };
+
+    pub fn on(&self, ms: u16) -> u16 {
+        self.kick.saturating_add(self.scale.saturating_mul(ms)).min(MAX_STEP_MS)
+    }
+    pub fn off(&self, ms: u16) -> u16 {
+        self.coast.saturating_add(ms).min(MAX_STEP_MS)
+    }
+}
 
 // The PMIC peripherals (SPMI APIDs) and GPIO registers.
 /// GPIO1, the first of the PM6125's nine GPIOs.
@@ -42,33 +85,46 @@ pub const MOTOR: u8 = 0x9c;
 pub const SURVEY_FIRST: u8 = 0x93;
 pub const SURVEY_LAST: u8 = 0x9d;
 const SURVEYED: usize = (SURVEY_LAST - SURVEY_FIRST) as usize + 1;
+// The registers, as Linux names them (drivers/pinctrl/qcom/pinctrl-spmi-gpio.c,
+// PMIC_GPIO_REG_*); U-Boot's drivers/gpio/qcom_pmic_gpio.c agrees.
 pub const REG_TYPE: u8 = 0x04;
 pub const REG_SUBTYPE: u8 = 0x05;
 pub const REG_MODE: u8 = 0x40;
 pub const REG_VIN: u8 = 0x41;
 /// DIG_PULL_CTL and DIG_OUT_CTL (output buffer and drive strength): read
-/// for the report only. A strength of 0 drives nothing, whatever the level.
+/// for the report only, never written (the stock pinctrl declares neither,
+/// and Linux writes back what it found). A strength of 0 drives nothing.
 pub const REG_PULL: u8 = 0x42;
 pub const REG_SOURCE: u8 = 0x44;
 pub const REG_OUT: u8 = 0x45;
 pub const REG_ENABLE: u8 = 0x46;
 pub const TYPE_GPIO: u8 = 0x10;
-/// MODE_CTL: digital output, low (0x10) and high (0x90, as the camera drives
-/// GPIO1, targets/moto-g-play-2024/camera.rs `pmic_gpio1_set`).
-pub const MODE_OFF: u8 = 0x10;
-pub const MODE_ON: u8 = 0x90;
-/// DIG_OUT_SOURCE_CTL of an LV/MV GPIO: source 0 ("normal"), bit 7 inverts
-/// it. Linux's pinctrl-spmi-gpio sets an LV/MV output's level here (its
-/// MODE_CTL only says output), so the motor is switched in both registers.
+/// MODE_CTL of an LV/MV GPIO: bits 1:0 are the direction (0 input, 1
+/// output, 2 both, 3 analog pass-through; PMIC_GPIO_REG_LV_MV_MODE_DIR_MASK).
+/// The stock pin ("input-disable", then `gpio_direction_output`) is a
+/// digital output: 0x01, as Linux writes it. Nothing else is in this
+/// register for LV/MV, and it is never written otherwise.
+///
+/// (Until 9 December this wrote 0x10 and 0x90, the older GPIO layout's
+/// "output" in bits 6:4 with a level guessed in bit 7: on an LV/MV GPIO
+/// both are direction 0, an INPUT, so the pin never drove the motor.)
+pub const MODE_OUTPUT: u8 = 0x01;
+pub const MODE_MASK: u8 = 0x03;
+/// DIG_OUT_SOURCE_CTL of an LV/MV GPIO: bit 7 inverts the source, bits 3:0
+/// select it (0, "normal": a constant low). The level of an output in
+/// function "normal" is therefore bit 7: 0x80 high (the motor on), 0x00 low.
+/// Linux writes `out_value << 7 | function` here and nothing else.
 pub const SOURCE_OFF: u8 = 0x00;
 pub const SOURCE_ON: u8 = 0x80;
-/// EN_CTL: the peripheral enabled.
+pub const SOURCE_MASK: u8 = 0x8f;
+/// EN_CTL: bit 7, the peripheral enabled (Linux: `is_enabled << 7`).
 pub const ENABLE: u8 = 0x80;
 
-/// An LV/MV GPIO (GPIO_LV, GPIO_MV, GPIO_LV_VIN2, GPIO_MV_VIN3): the
-/// register layout above. Other GPIO subtypes keep the level elsewhere.
+/// An LV/MV GPIO (GPIO_LV, GPIO_MV, GPIO_LV_VIN2, GPIO_MV_VIN3 and their
+/// _CLK kinds, 0x10..=0x15, as Linux's `lv_mv_type`): the register layout
+/// above. The older subtypes keep the direction and level in MODE_CTL.
 pub fn lv_mv(subtype: u8) -> bool {
-    (0x10..=0x13).contains(&subtype)
+    (0x10..=0x15).contains(&subtype)
 }
 
 // The motor's state, as Power reports it (protocol.rs POWER_HAPTIC).
@@ -98,16 +154,21 @@ pub const WHY_WRITE: u8 = 4;
 /// register, `value` the byte read, 0xff unread).
 pub const WHY_READBACK: u8 = 5;
 
-/// The writes that switch the motor, in order, on APID 0x9c's channel.
-/// On: MODE_CTL output high, then the LV/MV source inverted (high). Off: the
-/// other way round, so the pin never goes high on the way off.
-pub fn level_writes(on: bool) -> [(u8, u8); 2] {
-    if on {
-        [(REG_MODE, MODE_ON), (REG_SOURCE, SOURCE_ON)]
-    } else {
-        [(REG_SOURCE, SOURCE_OFF), (REG_MODE, MODE_OFF)]
-    }
+/// The one write that switches the motor once it is set up: the output's
+/// level (on APID 0x9c's channel). The pin's direction stays an output.
+pub fn level_writes(on: bool) -> [(u8, u8); 1] {
+    [(REG_SOURCE, if on { SOURCE_ON } else { SOURCE_OFF })]
 }
+
+/// The set-up, in order, each with the bits read back: the level low first,
+/// then the pin an output, then the peripheral enabled. So the pin is never
+/// an output at a level it had before (Linux writes MODE_CTL before the
+/// level: a pin found high would be driven high for a moment).
+pub const SET_UP: [(u8, u8, u8); 3] = [
+    (REG_SOURCE, SOURCE_OFF, SOURCE_MASK),
+    (REG_MODE, MODE_OUTPUT, MODE_MASK),
+    (REG_ENABLE, ENABLE, ENABLE),
+];
 
 /// Make every write (each is tried whatever the others did): the first one
 /// the arbiter did not complete, if any. `write(register, byte)` returns
@@ -132,31 +193,35 @@ pub struct Start {
     pub refusal: Option<Refusal>,
 }
 
-/// Every boot: the reads, the gate, and only once it passed the motor set
-/// off and enabled, each register read back. `read(apid, register)` is the
-/// observer; `write(register, byte)` is APID 0x9c's write channel and is
-/// never called unless the gate passed. A write or read-back that fails
-/// leaves the motor not driven (state 3), with the off writes tried again.
+/// Every boot: the reads, the gate, and only once it passed the set-up
+/// (SET_UP), one register at a time, each read back before the next is
+/// written. `read(apid, register)` is the observer; `write(register, byte)`
+/// is APID 0x9c's write channel and is never called unless the gate passed.
+/// A write or read-back that fails stops the set-up there (the pin is not
+/// made an output unless its level reads back low) and leaves the motor not
+/// driven (state 3), with the level set low again.
 pub fn bring_up(mut read: impl FnMut(u8, u8) -> Option<u8>, mut write: impl FnMut(u8, u8) -> u8) -> Start {
     let survey = Survey::take(&mut read);
     if let Err(refusal) = survey.check() {
         return Start { survey, state: STATE_NO_MOTOR, refusal: Some(refusal) };
     }
-    let off = level_writes(false);
-    let mut done = apply(&off, &mut write).and_then(|()| apply(&[(REG_ENABLE, ENABLE)], &mut write));
-    if done.is_ok() {
-        for (reg, byte) in [off[0], off[1], (REG_ENABLE, ENABLE)] {
-            let got = read(MOTOR, reg);
-            if got != Some(byte) {
-                done = Err(Refusal { why: WHY_READBACK, apid: reg, value: got.unwrap_or(0xff) });
-                break;
-            }
+    let mut failed = None;
+    for (reg, byte, mask) in SET_UP {
+        let status = write(reg, byte);
+        if status != 1 {
+            failed = Some(Refusal { why: WHY_WRITE, apid: reg, value: status });
+            break;
+        }
+        let got = read(MOTOR, reg);
+        if got.map(|g| g & mask) != Some(byte & mask) {
+            failed = Some(Refusal { why: WHY_READBACK, apid: reg, value: got.unwrap_or(0xff) });
+            break;
         }
     }
-    match done {
-        Ok(()) => Start { survey, state: STATE_READY, refusal: None },
-        Err(refusal) => {
-            let _ = apply(&off, &mut write);
+    match failed {
+        None => Start { survey, state: STATE_READY, refusal: None },
+        Some(refusal) => {
+            let _ = apply(&level_writes(false), &mut write);
             Start { survey, state: STATE_WRITE_FAILED, refusal: Some(refusal) }
         }
     }
@@ -313,6 +378,17 @@ impl Pattern {
         &self.steps[..usize::from(self.len)]
     }
 
+    /// The pattern as motor `r` plays it: on-steps (even) and off-steps
+    /// (odd) each lengthened by its rule. The number of steps is kept.
+    pub fn rendered(&self, r: Render) -> Self {
+        let mut p = *self;
+        let len = usize::from(p.len);
+        for (i, ms) in p.steps[..len].iter_mut().enumerate() {
+            *ms = if i % 2 == 0 { r.on(*ms) } else { r.off(*ms) };
+        }
+        p
+    }
+
     /// The first steps that fit in `max_ms`, ending on an on-step (the
     /// motor goes off after it): for playing without the timekeeper.
     pub fn cut(&self, max_ms: u32) -> Self {
@@ -416,6 +492,32 @@ mod tests {
             let p = Pattern::decode(steps.len() as u32, &le(steps)).unwrap();
             assert_eq!(p.steps(), steps, "{name}");
         }
+    }
+
+    #[test]
+    fn the_handset_plays_them_long_enough_to_feel() {
+        let played: Vec<Vec<u16>> = DESIGN
+            .iter()
+            .map(|(_, s)| Pattern::decode(s.len() as u32, &le(s)).unwrap().rendered(ERM).steps().to_vec())
+            .collect();
+        assert_eq!(
+            played,
+            [vec![26], vec![34], vec![42], vec![38, 80, 38], vec![58, 100, 58], vec![78, 80, 78, 80, 78]]
+        );
+        // Three strengths, each clearly more than the last, commit near Motorola's 50 ms
+        // floor and not over it; every pause long enough for the motor to run down; the
+        // longest (error) under 400 ms.
+        assert!(played[0][0] < played[1][0] && played[1][0] < played[2][0]);
+        assert!(played[2][0] <= 50 && played[2][0] >= 40);
+        for p in &played {
+            assert!(p.iter().skip(1).step_by(2).all(|&off| off >= 80), "{p:?}");
+            assert!(p.iter().map(|&m| u32::from(m)).sum::<u32>() < 400, "{p:?}");
+        }
+        // Played exactly where the motor needs nothing (EXACT), and never past a step's limit.
+        let e = Pattern::decode(5, &le(&[30, 40, 30, 40, 30])).unwrap();
+        assert_eq!(e.rendered(Render::EXACT), e);
+        let long = Pattern::decode(3, &le(&[400, 490, 400])).unwrap().rendered(ERM);
+        assert_eq!(long.steps(), [MAX_STEP_MS; 3]);
     }
 
     #[test]
@@ -551,6 +653,11 @@ mod tests {
         assert_eq!(with(FIRST_GPIO, REG_TYPE, Some(0x01)), Err(Refusal { why: WHY_NOT_GPIO, apid: FIRST_GPIO, value: 0x01 }));
         // A GPIO of another layout: its level is not where these writes put it.
         assert_eq!(with(MOTOR, REG_SUBTYPE, Some(0x09)), Err(Refusal { why: WHY_SUBTYPE, apid: MOTOR, value: 0x09 }));
+        assert_eq!(with(MOTOR, REG_SUBTYPE, Some(0x16)), Err(Refusal { why: WHY_SUBTYPE, apid: MOTOR, value: 0x16 }));
+        // Every LV/MV kind Linux knows passes (the _CLK ones too).
+        for sub in 0x10..=0x15 {
+            assert_eq!(with(MOTOR, REG_SUBTYPE, Some(sub)), Ok(()), "{sub:#x}");
+        }
         // The observer silent for any of them.
         assert_eq!(with(0x97, REG_TYPE, None), Err(Refusal { why: WHY_UNREAD, apid: 0x97, value: REG_TYPE }));
         assert_eq!(with(0x97, REG_SUBTYPE, None), Err(Refusal { why: WHY_UNREAD, apid: 0x97, value: REG_SUBTYPE }));
@@ -579,16 +686,27 @@ mod tests {
         refuse: Option<(u8, u8)>,
         /// A register that does not keep what is written to it.
         sticky: Option<u8>,
+        /// Bits a register reads with beyond those written (reserved bits).
+        extra: Option<(u8, u8)>,
     }
 
     impl Pmic {
+        /// GPIO9 as it might be found: an output at a high level, disabled.
         fn new() -> Self {
-            Pmic { regs: [(REG_MODE, 0x01), (REG_SOURCE, 0x80), (REG_ENABLE, 0x00)].into(), writes: Vec::new(), refuse: None, sticky: None }
+            Pmic { regs: [(REG_MODE, 0x01), (REG_SOURCE, 0x80), (REG_ENABLE, 0x00)].into(), writes: Vec::new(), refuse: None, sticky: None, extra: None }
         }
         fn start(&mut self, survey: impl Fn(u8, u8) -> Option<u8>) -> Start {
             let regs = std::cell::RefCell::new(&mut *self);
             bring_up(
-                |a, r| if a == MOTOR && matches!(r, REG_MODE | REG_SOURCE | REG_ENABLE) { regs.borrow().regs.get(&r).copied() } else { survey(a, r) },
+                |a, r| {
+                    if a == MOTOR && matches!(r, REG_MODE | REG_SOURCE | REG_ENABLE) {
+                        let p = regs.borrow();
+                        let extra = p.extra.filter(|&(reg, _)| reg == r).map_or(0, |(_, bits)| bits);
+                        p.regs.get(&r).map(|v| v | extra)
+                    } else {
+                        survey(a, r)
+                    }
+                },
                 |r, b| {
                     let mut p = regs.borrow_mut();
                     p.writes.push((r, b));
@@ -629,48 +747,84 @@ mod tests {
     }
 
     #[test]
-    fn bring_up_sets_off_then_enables_and_reads_back() {
+    fn bring_up_is_what_linux_writes_for_the_stock_pin() {
         let mut p = Pmic::new();
         let s = p.start(pm6125);
         assert_eq!((s.state, s.refusal), (STATE_READY, None));
-        assert_eq!(p.writes, [(REG_SOURCE, SOURCE_OFF), (REG_MODE, MODE_OFF), (REG_ENABLE, ENABLE)], "the level low before the mode is output");
+        // pinctrl-spmi-gpio for `gpio_direction_output(gpio, 0)` on an LV/MV pin in function
+        // "normal": DIG_OUT_SOURCE_CTL 0 << 7 | 0, MODE_CTL DIGITAL_OUTPUT (1), EN_CTL 1 << 7.
+        // The level low before the pin is an output.
+        assert_eq!(p.writes, [(REG_SOURCE, 0x00), (REG_MODE, 0x01), (REG_ENABLE, 0x80)]);
+        assert_eq!(p.regs, [(REG_MODE, 0x01), (REG_SOURCE, 0x00), (REG_ENABLE, 0x80)].into());
         // The report keeps what was found before the writes.
         assert_eq!((s.survey.mode, s.survey.source, s.survey.enable), (Some(0x01), Some(0x80), Some(0x00)));
+        // Never anything but these three registers, and never MODE_CTL's other bits.
+        for (r, b) in &p.writes {
+            assert!(matches!(*r, REG_SOURCE | REG_MODE | REG_ENABLE));
+            if *r == REG_MODE {
+                assert_eq!(b & !MODE_MASK, 0);
+            }
+        }
+        // Reserved bits that read back set are not a failure: only the bits Linux reads count.
+        let mut p = Pmic::new();
+        p.extra = Some((REG_MODE, 0x30));
+        assert_eq!(p.start(pm6125).state, STATE_READY);
     }
 
     #[test]
-    fn a_failed_write_or_read_back_leaves_it_not_driven_and_off() {
-        // The arbiter denies EE0 this channel (status 4): no enable, off tried again.
+    fn the_old_mode_values_were_an_input() {
+        // 0x10 and 0x90 (written until 9 December) on an LV/MV GPIO: direction 0, an input.
+        assert_eq!(0x10 & MODE_MASK, 0);
+        assert_eq!(0x90 & MODE_MASK, 0);
+        assert_eq!(MODE_OUTPUT & MODE_MASK, 1);
+    }
+
+    #[test]
+    fn a_failed_write_or_read_back_stops_there_and_leaves_it_off() {
+        // The arbiter denies EE0 this channel (status 4): nothing more, the level tried low again.
         let mut p = Pmic::new();
         p.refuse = Some((REG_SOURCE, 4));
         let s = p.start(pm6125);
         assert_eq!((s.state, s.refusal), (STATE_WRITE_FAILED, Some(Refusal { why: WHY_WRITE, apid: REG_SOURCE, value: 4 })));
-        assert_eq!(p.writes, [(REG_SOURCE, 0), (REG_MODE, MODE_OFF), (REG_SOURCE, 0), (REG_MODE, MODE_OFF)]);
-        assert!(!p.writes.iter().any(|&w| w == (REG_MODE, MODE_ON) || w == (REG_SOURCE, SOURCE_ON)), "never on");
-        // MODE_CTL does not keep 0x10 (another layout than assumed): not driven.
+        assert_eq!(p.writes, [(REG_SOURCE, SOURCE_OFF), (REG_SOURCE, SOURCE_OFF)]);
+        // The level does not read back low (found high): the pin is never made an output.
         let mut p = Pmic::new();
+        p.sticky = Some(REG_SOURCE);
+        let s = p.start(pm6125);
+        assert_eq!((s.state, s.refusal), (STATE_WRITE_FAILED, Some(Refusal { why: WHY_READBACK, apid: REG_SOURCE, value: 0x80 })));
+        assert!(!p.writes.iter().any(|&(r, _)| r == REG_MODE), "never an output at a level that is not low: {:?}", p.writes);
+        // MODE_CTL does not keep the output (found an input): not driven, not enabled.
+        let mut p = Pmic::new();
+        p.regs.insert(REG_MODE, 0x00);
         p.sticky = Some(REG_MODE);
         let s = p.start(pm6125);
-        assert_eq!((s.state, s.refusal), (STATE_WRITE_FAILED, Some(Refusal { why: WHY_READBACK, apid: REG_MODE, value: 0x01 })));
-        assert_eq!(&p.writes[3..], [(REG_SOURCE, SOURCE_OFF), (REG_MODE, MODE_OFF)], "off tried again");
-        // No answer from the arbiter at all (status 0).
+        assert_eq!((s.state, s.refusal), (STATE_WRITE_FAILED, Some(Refusal { why: WHY_READBACK, apid: REG_MODE, value: 0x00 })));
+        assert_eq!(p.writes, [(REG_SOURCE, SOURCE_OFF), (REG_MODE, MODE_OUTPUT), (REG_SOURCE, SOURCE_OFF)]);
+        // No answer from the arbiter at all (status 0) for the enable.
         let mut p = Pmic::new();
         p.refuse = Some((REG_ENABLE, 0));
         assert_eq!(p.start(pm6125).refusal, Some(Refusal { why: WHY_WRITE, apid: REG_ENABLE, value: 0 }));
+        // In none of them is the motor ever switched on.
+        for refuse in [None, Some((REG_SOURCE, 2)), Some((REG_MODE, 8)), Some((REG_ENABLE, 4))] {
+            let mut p = Pmic::new();
+            p.refuse = refuse;
+            p.start(pm6125);
+            assert!(!p.writes.contains(&(REG_SOURCE, SOURCE_ON)), "on at bring-up: {:?}", p.writes);
+        }
     }
 
     #[test]
-    fn level_writes_never_pass_through_high_on_the_way_off() {
-        assert_eq!(level_writes(true), [(REG_MODE, MODE_ON), (REG_SOURCE, SOURCE_ON)]);
-        assert_eq!(level_writes(false), [(REG_SOURCE, SOURCE_OFF), (REG_MODE, MODE_OFF)]);
-        // apply tries every write and names the first refused.
+    fn the_motor_is_switched_by_its_level_alone() {
+        assert_eq!(level_writes(true), [(REG_SOURCE, 0x80)]);
+        assert_eq!(level_writes(false), [(REG_SOURCE, 0x00)]);
+        // apply names the first write refused.
         let mut seen = Vec::new();
-        let r = apply(&level_writes(false), &mut |r, b| {
+        let r = apply(&[(REG_SOURCE, 0), (REG_MODE, 1)], &mut |r, b| {
             seen.push((r, b));
             if r == REG_SOURCE { 2 } else { 1 }
         });
         assert_eq!(r, Err(Refusal { why: WHY_WRITE, apid: REG_SOURCE, value: 2 }));
-        assert_eq!(seen.len(), 2, "MODE_CTL off tried even so");
+        assert_eq!(seen.len(), 2, "the others tried even so");
     }
 
     #[test]
