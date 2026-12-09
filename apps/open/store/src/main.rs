@@ -792,7 +792,10 @@ impl Store {
     /// Where the rows of a list begin in Studio (a search, or a list opened from the first page,
     /// under its line back).
     fn list_top(&self) -> f32 {
-        let top = self.field_top() + fp::studio::FIELD_H + studio::BELOW_FIELD;
+        // (9 Dec, night, the owner: "the results should have the same top padding as the All, Games,
+        // Tools, Media switch") a search's results stand where the switch stands, 12 under the field
+        let under = if self.query.trim().is_empty() { studio::BELOW_FIELD } else { studio::SWITCH_UNDER_FIELD };
+        let top = self.field_top() + fp::studio::FIELD_H + under;
         if self.drill.is_some() && self.query.trim().is_empty() { top + studio::BACK_H } else { top }
     }
 
@@ -2035,7 +2038,16 @@ impl Store {
             // a search that found nothing offers to build it (os.offer, the system's bar)
             let frame = self.film_step();
             self.film_drawn.set(frame);
-            parts::offer(cv, f, studio::X, self.row_top(0), studio::W, "Build", self.query.trim(), frame, false, self.pressed == Some(Target::Build));
+            // (9 Dec, night, the owner: "that should be the Build with Violet thing, that's always there
+            // when you search something and there are no results") Studio's black key with the agent's
+            // ring, as search's Ask Violet: the words it builds from in it
+            let _ = frame;
+            let style = fp::Style { mono: false, size: 15.0, line: 20.0, weight: 400, tracking_em: 0.0, uppercase: false };
+            let words = fp::parts::one_line_text(f, style, &format!("Build with Violet: {}", self.query.trim()), studio::W - 48.0 - 38.0);
+            let t = 0.0;
+            fp::studio::key(cv, f, studio::X, self.row_top(0), studio::W, 63.0, &words, true, self.pressed == Some(Target::Build), 28.0, |cv, x, top, side, ink| {
+                fp::ring::draw(cv, x + side / 2.0, top + side / 2.0, side, fp::ring::Mode::Hand, t, ink);
+            });
         } else {
             self.draw_studio_rows(cv, f, low);
         }
