@@ -73,7 +73,7 @@ class Session:
     # every session not yet closed: a scene that fails half-way is cleaned up by the runner
     live = []
 
-    def __init__(self, app, settings=None, data=None, catalog=None, env=None, files=None):
+    def __init__(self, app, settings=None, data=None, catalog=None, env=None, files=None, answers=None):
         self.dir = Path(tempfile.mkdtemp(prefix="fph-", dir="/tmp"))
         self.child = None
         Session.live.append(self)
@@ -85,6 +85,8 @@ class Session:
         (self.dir / "apps").mkdir()
         (self.dir / "tmp").mkdir()
         self.settings = dict(settings or {})
+        # what /dev/violet/sys answers to a line beyond the fixed answers (a scene's own radio, its consents)
+        self.answers = dict(answers or {})
         # what one application leaves for another in /tmp (a request to open, a draft for the
         # agent) is not part of a session: an earlier run must not reach into this one
         for left in ("/tmp/.faceplate-ask", "/tmp/.faceplate-open", "/tmp/.faceplate-suggestion", "/tmp/.faceplate-suggestion.dismiss"):
@@ -205,7 +207,7 @@ class Session:
             "notifications": "", "passcode": "set=0", "shield": "", "installed": "", "memory": "",
             "power accel": "x=0 y=0 z=980", "frames": "",
         }
-        return fixed.get(line, "ok") + "\n"
+        return self.answers.get(line, fixed.get(line, "ok")) + "\n"
 
     def send(self, kind, x=0, y=0, value=0, code=0):
         self.events.sendall(struct.pack("<QHHiii", 0, kind, code, int(x), int(y), int(value)))

@@ -10,8 +10,8 @@ ORDER = ["missions", "music", "recorder", "compass", "calculator", "notes", "arc
          "settings", "browser", "camera", "messages"]
 
 
-def owner_app(name, then=None):
-    return app(name, settings={f"fp.{k}": v for k, v in OWNER.items()}, then=then)
+def owner_app(name, then=None, **more):
+    return app(name, settings={f"fp.{k}": v for k, v in OWNER.items()}, then=then, **more)
 
 
 SCENES = {
