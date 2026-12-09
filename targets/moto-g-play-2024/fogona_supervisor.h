@@ -1268,6 +1268,8 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
   if (fg_disp_status_mapped && fg_disp_status) {
     p = fg_append_kv(dst, p, cap, "disp_flips   ", fg_disp_status[13]);
     p = fg_append_kv(dst, p, cap, "disp_irqs    ", fg_disp_status[14]);
+    p = fg_append_kv(dst, p, cap, "disp_bl      ",
+                     ((unsigned long)fg_disp_status[443] << 32) | fg_disp_status[444]);
     p = fg_append_kv(dst, p, cap, "mdss_zc      ",
                      ((unsigned long)fg_disp_status[441] << 32) | fg_disp_status[442]);
   }
