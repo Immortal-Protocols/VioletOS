@@ -19,6 +19,11 @@ use std::time::Instant;
 
 use super::pages::{self, Section, Status};
 use super::studio;
+/// (9 Dec) The page of what is not built yet is the Store's (store/src/studio.rs `ask_layout`,
+/// `ring_key`), taken in here as it is, as Health takes it.
+#[allow(dead_code)]
+#[path = "../../store/src/studio.rs"]
+mod ask;
 use violet::{
     faceplate::{
         self as fp,
@@ -98,6 +103,9 @@ pub enum Page {
     Spacing,
     /// (8 Dec, Studio) Hotspot: the phone cannot share its connection yet.
     Hotspot,
+    /// (9 Dec, Studio) Bluetooth, which the phone does not have yet: the page of what is not built
+    /// (the system's own form keeps its own Bluetooth, `Section::Bluetooth`).
+    Bluetooth,
     /// (9 Dec) Mobile data › Access point: the APN and the IP version.
     Apn,
     /// (9 Dec) Mobile data › Test the connection.
@@ -108,9 +116,10 @@ pub enum Page {
 
 /// The pages a search looks through, in the reference's order (settings.js `PAGES`, then the
 /// pages handset.js adds: its own pages keep the place of the ones they replace).
-const PAGES: [Page; 20] = [
+const PAGES: [Page; 21] = [
     Page::Type,
     Page::Spacing,
+    Page::Bluetooth,
     Page::Hotspot,
     Page::Cellular,
     Page::Apn,
@@ -162,6 +171,8 @@ enum Act {
     AskPowerOff,
     /// "Build one": the agent is asked for an application.
     Build,
+    /// (9 Dec, Studio) Build with Violet on the page of a part of Settings not built yet.
+    BuildPart(&'static str),
     /// The page of application `i` of the list.
     OpenApp(usize),
     /// A switch of "It may use": the capability (a place in `pages::MAY`), on or off.
@@ -320,6 +331,7 @@ fn title(page: Page) -> &'static str {
         Page::Type => "Type",
         Page::Spacing => "Spacing",
         Page::Hotspot => "Hotspot",
+        Page::Bluetooth => "Bluetooth",
         Page::Apn => "Access point",
         Page::NetTest => "Connection test",
         Page::Privacy => "Privacy",
@@ -328,9 +340,30 @@ fn title(page: Page) -> &'static str {
 
 /// The name of a page as its head says it: one application's page is called by its name.
 fn heading(page: Page, st: &Status) -> String {
+    if let Some((name, _)) = not_built(page) {
+        return format!("{name} is not built yet.");
+    }
     match (page, the_app(st)) {
         (Page::App, Some((_, a))) => a.title.clone(),
         _ => title(page).into(),
+    }
+}
+
+/// (9 Dec, faceplate 8332971, the owner: "on the settings that don't work, like Bluetooth (we don't
+/// have Bluetooth yet) and Hotspot, show the same screen we get when we open an app we don't have
+/// yet, like Camera: it animates the icon and has Build with Violet at the bottom") In Studio
+/// these pages are the page of an application not built yet (settings.js `notBuilt`, the Store's
+/// `ask_page`): "<Name> is not built yet." as the page's name, its picture large in the middle,
+/// drawing itself, what to say, and Build with Violet with the agent's ring at the foot. Bluetooth
+/// has its own picture; Hotspot, which shares the phone's internet, the globe.
+fn not_built(page: Page) -> Option<(&'static str, &'static str)> {
+    if !studio::on() {
+        return None;
+    }
+    match page {
+        Page::Bluetooth => Some(("Bluetooth", "bluetooth")),
+        Page::Hotspot => Some(("Hotspot", "browser")),
+        _ => None,
     }
 }
 
@@ -373,7 +406,8 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                 }
                 rows.extend([
                         nav("Wi-Fi", "wifi", st.wifi.clone(), Act::System(Section::Wifi)),
-                        nav("Bluetooth", "bluetooth", if st.bt_on { "On" } else { "Off" }.into(), Act::System(Section::Bluetooth)),
+                        // (9 Dec) the phone has no Bluetooth yet: its page is what is not built
+                        nav("Bluetooth", "bluetooth", "Off".into(), Act::Open(Page::Bluetooth)),
                         // VioletOS has no hotspot and no flight mode yet: Hotspot is off (its page
                         // says why), and Flight mode's switch stays off and says so when touched
                         nav("Hotspot", "link", "Off".into(), Act::Open(Page::Hotspot)),
@@ -639,6 +673,9 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
             Part::Spacing { key: "homePad", label: "Padding round Home", max: 32.0 },
             rows(None, vec![(Row::new("As the design has it"), Act::Respace)]),
         ],
+        // (Studio) the page of what is not built yet is drawn whole (`not_built`)
+        Page::Hotspot | Page::Bluetooth if not_built(page).is_some() => Vec::new(),
+        Page::Bluetooth => Vec::new(),
         // (settings.js `hotspot`) the switch, and why it cannot be turned
         Page::Hotspot => vec![
             rows(None, vec![(disabled(Row::new("Hotspot").caption("Other devices join through this phone").trail(Trail::Switch(0.0)), true), Act::None)]),
@@ -681,23 +718,31 @@ fn root_rest(st: &Status) -> Vec<Part> {
         Part::Rows {
             lamps: Vec::new(),
             label: None,
-            rows: vec![
+            // (9 Dec, faceplate 8332971, the owner: "remove the Look setting and the Colour setting
+            // for now, because they're not working yet; and Applications too") not in Studio
+            rows: [
                 // (settings.js: the agent On or Off; on the phone it always answers the power key)
-                nav("Agent", "mic", "On".into(), Act::Open(Page::Agent)),
-                nav("Applications", "grid", st.installed.len().to_string(), Act::Open(Page::Apps)),
-            ],
+                Some(nav("Agent", "mic", "On".into(), Act::Open(Page::Agent))),
+                (!studio::on()).then(|| nav("Applications", "grid", st.installed.len().to_string(), Act::Open(Page::Apps))),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
         },
         // (settings.js `root`: Look, Colours, Display, Home screen, Sound and touch)
         Part::Rows {
             lamps: Vec::new(),
             label: None,
-            rows: vec![
-                nav("Look", "sliders", look_name(s), Act::Open(Page::Look)),
-                nav("Colours", "contrast", preset_name(s), Act::Open(Page::Colours)),
-                nav("Display", "sun", String::new(), Act::Open(Page::Display)),
-                nav("Home screen", "home", s.get("home").into(), Act::Open(Page::Home)),
-                nav("Sound and touch", "volume", String::new(), Act::Open(Page::Sound)),
-            ],
+            rows: [
+                (!studio::on()).then(|| nav("Look", "sliders", look_name(s), Act::Open(Page::Look))),
+                (!studio::on()).then(|| nav("Colours", "contrast", preset_name(s), Act::Open(Page::Colours))),
+                Some(nav("Display", "sun", String::new(), Act::Open(Page::Display))),
+                Some(nav("Home screen", "home", s.get("home").into(), Act::Open(Page::Home))),
+                Some(nav("Sound and touch", "volume", String::new(), Act::Open(Page::Sound))),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
         },
         // (handset.js: Phone Link after Battery, with what it shares; Passcode On or Off;
         // Date and time with the city; Updates and Power beside About)
@@ -1149,7 +1194,7 @@ fn names(st: &Status) -> Vec<(String, Page)> {
     let mut out = Vec::new();
     let studio = studio::on();
     for at in PAGES {
-        if !studio && matches!(at, Page::Type | Page::Spacing | Page::Hotspot) {
+        if !studio && matches!(at, Page::Type | Page::Spacing | Page::Hotspot | Page::Bluetooth) {
             continue;
         }
         out.push((title(at).to_string(), at));
@@ -1183,6 +1228,8 @@ fn names(st: &Status) -> Vec<(String, Page)> {
 
 const GAP: f32 = layout::STACK_LG;
 const LABEL_GAP: f32 = space::S8;
+/// (9 Dec) Studio's slider: 56 high (interactions.studioSlider, fp::studio::slider).
+const SLIDER_H: f32 = violet::faceplate::interactions::studio_slider::HEIGHT;
 const RAMP_COLS: usize = 7;
 const CHIP_COLS: usize = 3;
 
@@ -1581,6 +1628,9 @@ pub struct Menu {
     /// letter going, no lamp blinking, no notice, no list or keyboard on its way): its next
     /// frame may be drawn in the film's rows alone (`film_rows`).
     film_alone: bool,
+    /// (9 Dec, Studio) The page of what is not built yet that is shown, and since when: its
+    /// picture draws itself from then, and the ring in its key turns.
+    unbuilt: Cell<Option<(Page, Instant)>>,
 }
 
 struct Down {
@@ -1630,6 +1680,7 @@ impl Menu {
             app: None,
             notches: fp::feel::Notches::default(),
             film_alone: false,
+            unbuilt: Cell::new(None),
         }
     }
 
@@ -1846,6 +1897,38 @@ impl Menu {
             || self.dialog.as_ref().is_some_and(|(d, _)| d.moving())
             || self.closing.is_some()
             || self.notice.as_ref().is_some_and(Notice::moving)
+            || (not_built(self.page()).is_some() && !fp::look().settings.is("reduce", "on"))
+    }
+
+    /// (9 Dec, Studio) Milliseconds since the page of what is not built yet in view was opened.
+    fn unbuilt_ms(&self) -> f64 {
+        let page = self.page();
+        let at = match self.unbuilt.get() {
+            Some((p, at)) if p == page => at,
+            _ => {
+                let now = Instant::now();
+                self.unbuilt.set(Some((page, now)));
+                now
+            }
+        };
+        at.elapsed().as_secs_f64() * 1000.0
+    }
+
+    /// (9 Dec, Studio, settings.js `notBuilt` over `.st-ask`) Under the page's name and its back
+    /// key: the picture (96, drawing itself) in the middle between the page's top and the line,
+    /// the line in the tile's grey, and Build with Violet (the agent's ring) 8 in, 24 over the
+    /// foot, as the page of an application not built yet has them.
+    fn draw_not_built(&self, cv: &mut Canvas, f: &Typography, picture: &str) {
+        let ms = self.unbuilt_ms();
+        let frame = fp::film_frame_with(picture, ms, false, 0.0);
+        let (tops, line_top, _) = ask::ask_layout(1);
+        let middle = ((studio::PAGE_TOP + line_top) / 2.0).round();
+        let ink = violet::faceplate::studio::INK;
+        fp::picture(cv, picture, frame, 132.0, middle - 48.0, 96.0, (fp::Hold::Grid, fp::Hold::Grid), ink, None);
+        let st = violet::faceplate::studio::text_style();
+        f.label_mid(cv, st, "Say what it should do; Violet builds it.", 8.0, 352.0, line_top, violet::faceplate::studio::TILE_INK);
+        let t = if fp::look().settings.is("reduce", "on") { 0.0 } else { ms / 1000.0 };
+        ask::ring_key(cv, f, tops[0], self.pressed == Some((0, 0)), t);
     }
 
     /// The keyboard's own time: delete repeats while held, the letter above the finger goes.
@@ -2001,12 +2084,12 @@ impl Menu {
                 // (9 Dec) a choice's or a bar's name stands as a list's name, its note 28 in
                 Part::Seg { caption, .. } => return studio::label_height() + studio::SEG_H + caption.map_or(0.0, |c| LABEL_GAP + studio::note_height(f, c)),
                 Part::Choice { caption, .. } => return studio::label_height() + studio::SEG_H + LABEL_GAP + studio::note_height(f, caption),
-                Part::Spacing { .. } => return studio::label_height() + studio::BAR_H,
+                Part::Spacing { .. } => return studio::label_height() + SLIDER_H,
                 Part::Code { .. } => return studio::label_height() + studio::ROW,
                 Part::Empty(_) => return studio::LINE,
                 Part::Note(text) => return studio::note_height(f, text),
                 Part::Readout { .. } => return studio::FIGURE_H,
-                Part::Slider { .. } => return studio::BAR_H,
+                Part::Slider { .. } => return SLIDER_H,
                 Part::Themes { .. } => return studio::label_height() + THEMES.len() as f32 * (studio::ROW + studio::seam()) - studio::seam(),
                 Part::Key { .. } => return studio::KEY_H,
                 Part::Offer => return studio::OFFER_H,
@@ -2284,7 +2367,12 @@ impl Menu {
                     let y = if studio { studio::part_name(cv, f, label, y) } else { y + parts::note(cv, f, label, x, y, FULL) + LABEL_GAP };
                     let value = s.get(key);
                     let (shown, shift) = self.bar_at(key, value.parse::<f32>().unwrap_or(0.0) / max);
-                    studio::bar(cv, f, x + shift, y, FULL, shown, value, "pt", None);
+                    if studio {
+                        // (9 Dec) Studio's slider: held, it greys and grows; past an end, it stretches
+                        violet::faceplate::studio::slider(cv, f, x, y, FULL, shown, &format!("{value}pt"), None, self.held_at(key), shift);
+                    } else {
+                        studio::bar(cv, f, x + shift, y, FULL, shown, value, "pt", None);
+                    }
                 }
                 Part::Seg { key, label, options, caption } => {
                     let chosen = options.iter().position(|o| *o == s.get(key)).unwrap_or(0);
@@ -2395,7 +2483,8 @@ impl Menu {
                     let value = ((share * 100.0).round() as u32).to_string();
                     let (shown, shift) = self.bar_at(key, share);
                     if studio {
-                        studio::bar(cv, f, x + shift, y, FULL, shown, &value, "%", Some(parts::following(glyph, shown)));
+                        // (9 Dec) Studio's slider (fp::studio::slider): the picture in the fill's disc
+                        violet::faceplate::studio::slider(cv, f, x, y, FULL, shown, &format!("{value}%"), Some(parts::following(glyph, shown)), self.held_at(key), shift);
                     } else {
                         parts::slider(cv, f, x + shift, y, FULL, shown, &value, "%", glyph);
                     }
@@ -2446,6 +2535,9 @@ impl Menu {
             let (ky, kh) = self.add_key();
             parts::large_key_moving(cv, f, (layout::MARGIN, ky, FULL, kh), "Add a setting", "plus", Tone::Accent, self.adding_pressed, self.travel(PressKey::Add, self.adding_pressed));
         }
+        if let Some((_, picture)) = not_built(self.page()) {
+            self.draw_not_built(cv, f, picture);
+        }
         if self.typing || self.keys.moving() {
             self.keys.draw(cv, old)
         } else {
@@ -2472,6 +2564,11 @@ impl Menu {
 
     /// What is under a point of the window: the part, a row or field of it, and what it does.
     fn hit(&self, st: &Status, x: f32, y: f32) -> Option<(usize, usize, Act)> {
+        if let Some((name, _)) = not_built(self.page()) {
+            // (Studio) the page of what is not built yet: Build with Violet, 8 in across
+            let key = ask::ask_layout(1).0[0];
+            return ((8.0..352.0).contains(&x) && (key..key + ask::KEY_H).contains(&y)).then_some((0, 0, Act::BuildPart(name)));
+        }
         let (top, bottom) = self.window(st);
         if y < self.reach(st) || y >= bottom || !(layout::MARGIN..layout::MARGIN + FULL).contains(&x) {
             return None;
@@ -2554,8 +2651,8 @@ impl Menu {
         let cy = y - top + self.scroll();
         let label = parts::caption_style().line + LABEL_GAP;
         list.iter().zip(&tops).find_map(|(part, at)| match part {
-            Part::Slider { key, .. } if cy >= *at && cy < at + size::CONTROL_LG => Some(*key),
-            Part::Spacing { key, .. } if cy >= at + label && cy < at + label + studio::BAR_H => Some(*key),
+            Part::Slider { key, .. } if cy >= *at && cy < at + if studio::on() { SLIDER_H } else { size::CONTROL_LG } => Some(*key),
+            Part::Spacing { key, .. } if cy >= at + label && cy < at + label + if studio::on() { SLIDER_H } else { studio::BAR_H } => Some(*key),
             _ => None,
         })
     }
@@ -2716,7 +2813,9 @@ impl Menu {
                     // the finger's travel over the bar's width; past an end it gives a little
                     let raw = start + (dx - ox) / FULL;
                     let over = if raw < 0.0 { raw } else if raw > 1.0 { raw - 1.0 } else { 0.0 };
-                    self.shift(key).set(rubberband(over * FULL, FULL) / 10.0);
+                    // (9 Dec) Studio's slider stretches toward the pull (fp::studio::slider_stretch);
+                    // the system's own bar gives a little at its ends, no more
+                    self.shift(key).set(if studio::on() { violet::faceplate::studio::slider_stretch(over * FULL) } else { rubberband(over * FULL, FULL) / 10.0 });
                     self.set_share(key, raw.clamp(0.0, 1.0))
                 }
                 (TOUCH_UP, Some(_)) => {
@@ -2899,6 +2998,10 @@ impl Menu {
                 let _ = fp::ask_agent("Build an application");
                 None
             }
+            Act::BuildPart(name) => {
+                let _ = fp::ask_agent(&format!("Build {name} for this phone"));
+                None
+            }
             Act::OpenApp(i) => {
                 let a = st.installed.get(i)?;
                 self.app = Some(a.name.clone());
@@ -3005,6 +3108,24 @@ impl Menu {
         let s = moving.entry(shift).or_insert_with(|| Motion::at(0.0));
         s.advance(now, &spring::SNAP, 0.05);
         (shown, s.value)
+    }
+
+    /// (9 Dec, Studio's slider) How far the bar `key` is held (0 to 1, on the press spring): from
+    /// the finger's coming down on it until it lifts, or the list takes the finger.
+    fn held_at(&self, key: &'static str) -> f32 {
+        let held = self.down.as_ref().is_some_and(|d| d.slider.is_some_and(|(k, _)| k == key));
+        let name = match key {
+            "brightness" => "held:brightness",
+            "seam" => "held:seam",
+            "homeGap" => "held:homeGap",
+            "homePad" => "held:homePad",
+            _ => "held:volume",
+        };
+        let mut moving = self.moving.borrow_mut();
+        let m = moving.entry(name).or_insert_with(|| Motion::at(0.0));
+        m.aim(if held { 1.0 } else { 0.0 });
+        m.advance(Instant::now(), &spring::PRESS, 0.01);
+        m.value
     }
 
     /// The bar `key` set to `share` (0 to 1).
@@ -4462,5 +4583,71 @@ mod tests {
             })
             .expect("Device row in Settings -> About");
         assert_eq!(dev, "Violet phone");
+    }
+
+    /// (9 Dec, faceplate 8332971, the owner's item 50) In Studio the first page has no Look,
+    /// Colours or Applications; Bluetooth and Hotspot open the page of what is not built yet, whose
+    /// name says so and whose one key hands it to the agent.
+    #[test]
+    fn studio_leaves_out_what_does_not_work_yet() {
+        let _held = look::hold_worn();
+        look::wear(look::settings_from(&[("form", "studio"), ("look", "Studio"), ("theme", "studio")]));
+        let st = Status::default();
+        let acts: Vec<Act> = page(Page::Root, &st).into_iter().flat_map(|p| match p { Part::Rows { rows, .. } => rows.into_iter().map(|(_, a)| a).collect(), _ => Vec::new() }).collect();
+        for gone in [Page::Look, Page::Colours, Page::Apps] {
+            assert!(!acts.contains(&Act::Open(gone)), "{gone:?} is not on Studio's first page");
+        }
+        assert!(acts.contains(&Act::Open(Page::Bluetooth)) && acts.contains(&Act::Open(Page::Hotspot)));
+        for (at, name) in [(Page::Bluetooth, "Bluetooth"), (Page::Hotspot, "Hotspot")] {
+            assert_eq!(heading(at, &st), format!("{name} is not built yet."));
+            let mut menu = Menu::new();
+            menu.stack.push((at, 0.0));
+            assert!(menu.parts(&st).is_empty() && menu.animating(), "{name}: drawn whole, its picture and ring moving");
+            // Build with Violet: the Store's key, 8 in, 24 over the foot
+            let key = ask::ask_layout(1).0[0];
+            assert_eq!(menu.hit(&st, 180.0, key + 30.0), Some((0, 0, Act::BuildPart(name))));
+            assert_eq!(menu.hit(&st, 180.0, key - 30.0), None);
+            let mut cv = Canvas::new(violet::W, violet::H);
+            menu.draw(&mut cv, &st, &Fonts::faceplate());
+            // the key is black in the middle of its foot
+            assert_eq!(cv.px[fp::px(key + 5.0) as usize * violet::W + fp::px(180.0) as usize] & 0xFFFFFF, 0);
+        }
+        // the system's own form keeps them all, and its Bluetooth
+        look::wear(Settings::default());
+        assert_eq!(heading(Page::Hotspot, &st), "Hotspot");
+        let acts: Vec<Act> = page(Page::Root, &st).into_iter().flat_map(|p| match p { Part::Rows { rows, .. } => rows.into_iter().map(|(_, a)| a).collect(), _ => Vec::new() }).collect();
+        assert!(acts.contains(&Act::Open(Page::Look)) && acts.contains(&Act::Open(Page::Apps)) && acts.contains(&Act::System(Section::Bluetooth)));
+    }
+
+    /// (9 Dec, faceplate 8332971, item 49) Studio's slider: 56 high; pulled past an end it
+    /// stretches toward the pull, 10 at the most; held, it greys and grows on the press spring.
+    #[test]
+    fn studio_s_slider_stretches_and_is_held() {
+        use violet::faceplate::studio::{slider_stretch, PRESSED, TILE};
+        assert_eq!(SLIDER_H, 56.0);
+        assert_eq!(slider_stretch(0.0), 0.0);
+        assert!(slider_stretch(60.0) > 6.0 && slider_stretch(60.0) < 6.4 && slider_stretch(-6000.0) > -10.001 && slider_stretch(-6000.0) < -9.99);
+        let _held = look::hold_worn();
+        look::wear(look::settings_from(&[("form", "studio"), ("look", "Studio"), ("theme", "studio")]));
+        let st = Status { brightness: 50, ..Status::default() };
+        let fonts = Fonts::faceplate();
+        let mut menu = Menu::new();
+        menu.open("display");
+        let y = (0..800).map(|y| y as f32).find(|&y| menu.slider_under(&st, y).is_some()).expect("the brightness") + 28.0;
+        let tone = |menu: &Menu| {
+            let mut c = Canvas::new(violet::W, violet::H);
+            menu.draw(&mut c, &st, &fonts);
+            // the track at the right end, beside the value
+            c.px[fp::px(y) as usize * violet::W + fp::px(340.0) as usize]
+        };
+        assert_eq!(tone(&menu), TILE);
+        touch_at(&mut menu, &st, violet::device::TOUCH_DOWN, 300.0, y);
+        let t0 = Instant::now();
+        // (it grows on the press spring as it is drawn: frames for 0.4 s)
+        while t0.elapsed() < std::time::Duration::from_millis(400) {
+            let _ = tone(&menu);
+        }
+        assert_eq!(tone(&menu), PRESSED, "held, the finger's grey");
+        touch_at(&mut menu, &st, violet::device::TOUCH_UP, 300.0, y);
     }
 }

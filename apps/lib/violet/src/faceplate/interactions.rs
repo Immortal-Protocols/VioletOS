@@ -504,6 +504,30 @@ pub mod pair_sheet {
     pub const PAIRING: f32 = 2.2;
     pub const PAIRED: f32 = 1.2;
 }
+pub mod studio_slider {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const HEIGHT: f32 = 56.0;
+    pub const CORNER: f32 = 23.0;
+    pub const INSET: f32 = 4.0;
+    pub const FILL_CORNER: f32 = 19.0;
+    pub const LEAST: f32 = 48.0;
+    pub const ICON: f32 = 20.0;
+    pub const VALUE_IN: f32 = 22.0;
+    pub mod held {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const GROW: f32 = 4.0;
+    }
+    pub mod stretch {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const MOST: f32 = 10.0;
+        pub const REACH: f32 = 60.0;
+        pub const THIN: f32 = 3.0;
+    }
+    pub const TICKS: f32 = 20.0;
+}
 pub mod soft_edge2 {
     #[allow(unused_imports)]
     use super::*;
