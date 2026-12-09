@@ -238,7 +238,7 @@ fn devices_and_commands() {
     assert_eq!(device_cap("/dev/null"), Ok(None));
     assert_eq!(device_cap("/data/mic"), Ok(None));
     assert_eq!(sys_cap("install-app x abc Title"), Some(Cap::InstallApps));
-    for line in ["open /apps/x", "launch /apps/x", "install x X", "uninstall x", "shield-agent pull", "shield-mode strict", "shield-release x", "update info", "update write 8", "update apply"] {
+    for line in ["open /apps/x", "launch /apps/x", "install x X", "uninstall x", "shield-agent pull", "shield-mode strict", "shield-release x", "update info", "update write 8", "update apply", "consents", "consents maps", "consent-set maps net deny"] {
         assert_eq!(sys_cap(line), Some(Cap::System), "{line}");
     }
     assert_eq!(sys_cap("wifi join 3 abcd"), Some(Cap::WifiAdmin));

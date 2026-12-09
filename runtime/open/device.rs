@@ -2873,6 +2873,14 @@ impl Runtime {
                 }
             }
             Some("installed") => self.store.list(),
+            // Settings › Privacy: what every app was answered when the system asked for one of its
+            // powers (manifest.rs `consents`), and an answer taken back. Settings only
+            // (the system capability: policy.rs `sys_cap`).
+            Some("consents") => self.consents(words.next()),
+            Some("consent-set") => match (words.next(), words.next().and_then(Cap::parse), words.next()) {
+                (Some(name), Some(cap), Some(to)) => self.consent_set(name, cap, to),
+                _ => String::from("error usage: consent-set NAME CAP deny|ask\n"),
+            },
             // Full-system updates into the inactive boot slot (update.rs), for Settings and the agent.
             Some("update") => {
                 let path = self.apps[i].as_ref().map_or(String::new(), |a| a.path.clone());
