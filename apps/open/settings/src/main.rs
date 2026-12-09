@@ -978,6 +978,24 @@ mod swipe_back {
         assert!(!app.menu.deep(), "back on the first page");
     }
 
+    /// CI's QEMU test (targets/qemu/test_open_apps.py `back`): a tap at (100, 113), the press and
+    /// the release queued together, takes Wi-Fi back to the menu, in either look.
+    #[test]
+    fn the_back_key_tapped_takes_wifi_back_to_the_menu() {
+        let fonts = Fonts::faceplate();
+        for studio in [false, true] {
+            let _look = violet::faceplate::look::hold_worn();
+            violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[("form", if studio { "studio" } else { "classic" })]));
+            let mut app = app();
+            app.go(Section::Wifi);
+            app.wifi.show(&["SugarCat", "Harbour", "Low sun"]);
+            let mut lp = Lp::new(&app);
+            let down = lp.touch(&mut app, &fonts, TOUCH_DOWN, 100, 113, 0);
+            let up = lp.touch(&mut app, &fonts, TOUCH_UP, 100, 113, 0);
+            assert_eq!(app.section, Section::Menu, "studio {studio}: {down:?} {up:?}");
+        }
+    }
+
     #[test]
     fn outside_the_strip_or_on_the_menu_itself_it_is_the_apps_touch() {
         let fonts = Fonts::faceplate();

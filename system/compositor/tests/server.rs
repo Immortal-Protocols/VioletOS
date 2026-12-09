@@ -614,8 +614,8 @@ fn a_prompt_owns_the_screen_and_only_the_users_answer_comes_back_on(layer: bool)
     assert_eq!(d.call(&mut p, OPEN, Message::new(EXECUTE, SCREEN_PROMPT, trusted::CAP_MIC).with_arg(3)).op, DENIED);
 }
 
-/// (9 Dec) A prompt in Studio (Faceplate handoff/screens/owner-ask-location): the band's line in
-/// ink with the time, "System" and the battery, not the old purple band; the app's picture and
+/// (9 Dec) A prompt in Studio (Faceplate handoff/screens/owner-ask-location): the band as it stands
+/// (no "System" strip since the owner's word of 9 Dec), not the old purple band; the app's picture and
 /// why it asks (SCREEN_PROMPT_WHY, sent just before the prompt) in the card.
 #[cfg(band_over_app)] // (Studio's prompts are only in the phone's Display)
     #[test]
@@ -648,13 +648,13 @@ fn in_studio_a_prompt_has_the_band_in_ink_and_says_why_it_asks() {
         let ask = d.ui.prompt.expect("the prompt");
         assert_eq!(ask.why(), &why[..]);
         assert_eq!(ask.picture(), Some(&b"compass"[..]));
-        // the band's line in ink, the old purple nowhere in the band
-        assert_eq!(p.pixel(2, 30), 0xff17_1717, "layer {layer}");
+        // (9 Dec, the owner: "this black bar at the top that says System: delete that") no strip:
+        // the band as it stands, the time and the battery in its own ink over the app under the scrim
+        assert_eq!((0..W).filter(|&x| p.pixel(x, 30) == 0xff17_1717).count(), 0, "no strip, layer {layer}");
+        let dark = |x0: u32, x1: u32, y0: u32, y1: u32| (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| p.pixel(x, y) & 0xff < 0x30 && (p.pixel(x, y) >> 16) & 0xff < 0x30).count();
+        assert!(dark(48, 110, 16, 48) > 200, "the time in ink, layer {layer}");
+        assert!(dark(618, 668, 20, 44) > 600, "the battery in ink");
         assert!((0..trusted::BAND_H).all(|y| p.pixel(2, y) != ui::ACCENT));
-        let light = |x0: u32, x1: u32, y0: u32, y1: u32| (y0..y1).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| p.pixel(x, y) & 0xff > 0x90).count();
-        assert!(light(48, 110, 16, 48) > 60, "the time");
-        assert!(light(126, 224, 16, 48) > 100, "System");
-        assert!(light(620, 668, 20, 44) > 300, "the battery");
         // the picture (#3a3a3a, 64 square 20 over the question) and why, grey, under the question
         assert!((892..1020).any(|y| (296..424).any(|x| p.pixel(x, y) == 0xff3a_3a3a)), "the picture");
         let grey = (1164..1244).flat_map(|y| (60..660).map(move |x| (x, y))).filter(|&(x, y)| matches!(p.pixel(x, y) & 0xff, 0x60..=0x80)).count();

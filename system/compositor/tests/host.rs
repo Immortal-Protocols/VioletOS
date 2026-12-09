@@ -1728,27 +1728,27 @@ fn the_band_status_bits_are_the_protocols() {
 
 #[test]
 fn lte_stands_after_the_bars_only_while_the_data_goes_over_the_mobile_network() {
-    // owner-band-cell (e5e53c9, the battery 28 wide): the bars from 519 to 552, "LTE" from 560
-    // to 596, the battery at 612
+    // owner-band-cell (e5e53c9) with Studio's battery 25 wide (9 Dec, the owner: "more sleek"):
+    // the bars from 525 to 558, "LTE" from 566 to 602, the battery at 618
     let lte = band_over_white(band_word(false, 5, 91, ui::ST_LTE), true);
-    assert!(inked(&lte, 562, 596, 20, 44) > 100, "LTE printed");
-    assert!(inked(&lte, 519, 552, 22, 42) > 300, "the four bars");
-    assert_eq!(inked(&lte, 472, 519, 0, 64), 0, "nothing left of the bars");
+    assert!(inked(&lte, 568, 602, 20, 44) > 100, "LTE printed");
+    assert!(inked(&lte, 525, 558, 22, 42) > 300, "the four bars");
+    assert_eq!(inked(&lte, 478, 525, 0, 64), 0, "nothing left of the bars");
     let bars_only = band_over_white(band_word(false, 5, 91, 0), true);
-    assert_eq!(inked(&bars_only, 519, 552, 0, 64), 0, "without LTE the bars move to its place");
-    assert!(inked(&bars_only, 563, 596, 22, 42) > 300, "the bars end 8 left of the battery");
+    assert_eq!(inked(&bars_only, 525, 558, 0, 64), 0, "without LTE the bars move to its place");
+    assert!(inked(&bars_only, 569, 602, 22, 42) > 300, "the bars end 8 left of the battery");
     // the bars stand on row 42, the tallest 20 high, each 6 wide, crisp at whole logical px
-    assert_eq!(lte.screen[(41 * W + 548) as usize], ui::STUDIO_INK);
-    assert_eq!(lte.screen[(42 * W + 548) as usize], 0xffff_ffff);
-    assert_eq!(lte.screen[(30 * W + 519) as usize], 0xffff_ffff);
-    assert_eq!(lte.screen[(30 * W + 545) as usize], 0xffff_ffff);
+    assert_eq!(lte.screen[(41 * W + 554) as usize], ui::STUDIO_INK);
+    assert_eq!(lte.screen[(42 * W + 554) as usize], 0xffff_ffff);
+    assert_eq!(lte.screen[(30 * W + 525) as usize], 0xffff_ffff);
+    assert_eq!(lte.screen[(30 * W + 551) as usize], 0xffff_ffff);
 }
 
 #[test]
 fn unlit_bars_are_a_quarter_of_the_ink() {
     let one = band_over_white(band_word(false, 2, 50, ui::ST_LTE), true);
-    let lit = one.screen[(38 * W + 522) as usize] & 0xff;
-    let ghost = one.screen[(38 * W + 548) as usize] & 0xff;
+    let lit = one.screen[(38 * W + 528) as usize] & 0xff;
+    let ghost = one.screen[(38 * W + 554) as usize] & 0xff;
     assert_eq!(lit, 0x0f);
     assert!((185..=200).contains(&ghost), "ghost {ghost}");
 }
@@ -1770,8 +1770,8 @@ fn no_sim_is_said_in_words_where_the_bars_stand_and_wifi_stands_beside_it() {
 #[test]
 fn a_low_battery_fills_in_the_red_and_a_charging_one_shows_its_bolt() {
     let red = 0xffb8_402f;
-    // (a pill of two figures stands at ui::BATTERY: 28 wide)
-    let at = ui::BATTERY.0 + 2;
+    // (Studio's battery, 25 wide whatever the figure: ui::battery_box_in)
+    let at = ui::battery_box_in(ui::LOW, false, true).0 as u32 + 2;
     let low = band_over_white(band_word(false, 0, ui::LOW, 0), true);
     assert_eq!(low.screen[(32 * W + at) as usize], red, "15 % fills in red");
     let ok = band_over_white(band_word(false, 0, ui::LOW + 1, 0), true);
@@ -1779,7 +1779,7 @@ fn a_low_battery_fills_in_the_red_and_a_charging_one_shows_its_bolt() {
     // (9 Dec, the owner: charging shows the charging icon only, not the percentage) the bolt alone,
     // in the middle of the pill, in the number's white; no figures beside it
     let bolt = band_over_white(band_word(false, 0, 45, ui::ST_CHARGING), true);
-    let (left, _, w, _) = ui::battery_box(45, true);
+    let (left, _, w, _) = ui::battery_box_in(45, true, true);
     let mid = (left + w / 2.0).round() as u32;
     let white = |hw: &Fake, x0: u32, x1: u32| (26..40).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| hw.screen[(y * W + x) as usize] == 0xffff_ffff).count();
     assert!(white(&bolt, mid - 6, mid + 6) > 12, "the bolt in the middle");
