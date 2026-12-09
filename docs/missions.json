@@ -1,9 +1,22 @@
 {
   "schema_version": "1.0.0",
   "repo": "Immortal-Protocols/VioletOS",
-  "count": 27,
-  "generated_at": "2026-12-09T02:03:18Z",
+  "count": 28,
+  "generated_at": "2026-12-09T02:31:46Z",
   "missions": [
+    {
+      "number": 221,
+      "title": "[Mission] Keep live voice sessions active while the screen is off",
+      "state": "open",
+      "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/221",
+      "updated_at": "2026-12-09T02:31:36Z",
+      "labels": [
+        "mission",
+        "mission:os",
+        "tier:medium"
+      ],
+      "body": "## Summary\nKeep an active live voice session listening when the display turns off.\n\n## Points\n300\n\n## Goal\nKeep a VioletOS live voice session active when someone presses the power button to turn off the display or when the display times out. Screen-off by itself must not stop microphone capture, audio streaming, or the session connection; waking the display should return to the same conversation. Let the display sleep normally and preserve existing microphone permission and privacy boundaries. Audio capture must not begin or continue outside an explicitly active voice session.\n\n## Acceptance Criteria\n- [ ] During an active live voice session, power-button screen-off and ordinary display timeout leave microphone capture and the conversation connection active; the user can continue speaking while the display is dark\n- [ ] Waking the display returns to the same live session without a second wake/start action, reconnection, duplicate session, lost input, or forced UI reload\n- [ ] Screen-off handling keeps only the services, audio focus, and power resources needed by an active session; it does not keep the display lit or hold the system fully awake unnecessarily\n- [ ] Ending the conversation, microphone-permission revocation, transport loss, and audio-focus or device-route changes produce accurate session state; ending stops capture, and wake does not silently restart it\n- [ ] Host integration tests cover screen-off/on lifecycle during live audio, explicit session end, and disconnect or permission-loss behavior\n- [ ] Document and verify on a Fogona handset that both the power-button and display-timeout paths preserve an active session\n\n## Hints\n- Inspect live voice capture, session lifecycle/audio focus, display power, and sleep services before choosing a keepalive mechanism\n- Reuse existing background-agent and audio-permission patterns; do not weaken microphone protections or prevent normal display sleep\n"
+    },
     {
       "number": 220,
       "title": "Adaptive Night Light",
