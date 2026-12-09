@@ -10,6 +10,14 @@
 //!   make a game   the key at the foot, in the accent: the agent is asked
 //!
 //! Home's tiles, its tremble and the list of games are Home's files, taken in here as they are.
+//!
+//! (9 Dec, faceplate 04ab946, the owner: "the Arcade app is still looking weird, redesign it";
+//! owner-arcade, owner-arcade-held) In Studio the Arcade is built as Music and the Store are: its
+//! name, the number of games as the page's figure and the one played last under it; that game as
+//! one card 172 high (Last played, its name, its picture at the bottom left, a black Play); "All
+//! games" and their count; every game a row of the list's size (86, 4 apart): its picture, its
+//! name, a line about it and a grey Play capsule. Held, the rows tremble and the capsule says Add
+//! to Home (grey) or On Home (black). All of it scrolls, under the foot's soft edge.
 #[path = "../../home/src/games.rs"]
 mod games;
 #[path = "../../home/src/tile.rs"]
@@ -48,11 +56,11 @@ const STEP: f32 = (FULL + layout::SEAM) / 4.0;
 
 // ---------------------------------------------------------------- where everything stands
 
-/// Where the tiles begin: 16 under the title (`fp-display flush`).
+/// Where the tiles begin: 16 under the title (`fp-display flush`). In Studio the whole page
+/// scrolls, its name and figure with it: the window is the screen down to the foot.
 fn top() -> f32 {
     if studio_on() {
-        // (owner-arcade) under the page's name, where the Store's search field stands
-        return studio::FIELD_TOP;
+        return 0.0;
     }
     parts::head_foot(false, 0.0)
 }
@@ -90,8 +98,77 @@ fn cell(i: usize) -> (usize, usize, usize, usize) {
     }
 }
 
+// ---------------------------------------------------------------- Studio's page (owner-arcade)
+
+/// The card of the game played last (`.ag-last`): 172 high under the head; its words 20 down and
+/// 24 in, its picture 64 at the bottom left, its Play (44 high, at least 76 wide, 20 round its
+/// word, black) 20 in from its bottom right corner.
+const LAST_TOP: f32 = 276.0;
+const LAST_H: f32 = 172.0;
+const LAST_PIC: f32 = 64.0;
+const PLAY_H: f32 = 44.0;
+const PLAY_MIN: f32 = 76.0;
+const PLAY_PAD: f32 = 20.0;
+/// A game's row (`.ag-row`): 86 high, 4 apart; its picture 32 at 20 in, its words 80 from the
+/// screen's edge (the picture's column of 34 and 14), its capsule 16 from the row's end.
+const ROW_H: f32 = 86.0;
+const ROW_PIC: f32 = 32.0;
+const ROW_WORDS: f32 = 80.0;
+const ROW_GAP: f32 = 14.0;
+const CAP_TOP: f32 = (ROW_H - studio::PILL_H) / 2.0;
+/// Under the last row: the list's own 24, `fp-display`'s 24 and the window's 32 in Studio (the
+/// design's page of two games scrolls by 38: measured in the browser, 9 Dec).
+const PAGE_END: f32 = 24.0 + 24.0 + 32.0;
+/// Inks as they stand on their ground (the canvas prints words opaque): black at 56 % on the
+/// tile, black at 44 % on the white.
+const SOFT_ON_TILE: violet::Color = 0xFF6A6A6A;
+const FAINT_ON_WHITE: violet::Color = 0xFF8F8F8F;
+/// What each game is, in a line (arcade.js `ABOUT`); a game the agent made says so.
+fn about(id: &str) -> &'static str {
+    match id {
+        "chess" => "Against a friend or the phone",
+        "meld" => "Drop the spheres, meld them",
+        _ => "Made by the agent",
+    }
+}
+
+/// "All games" and its count: 20 under the card (or under the head when there is no game).
+fn group_top(n: usize) -> f32 {
+    if n > 0 { LAST_TOP + LAST_H + studio::GAP + studio::GROUP_ABOVE } else { LAST_TOP + studio::GROUP_ABOVE }
+}
+
+/// Game `i`'s row with the page scrolled by `scroll` (x, y, width, height).
+fn row_frame(n: usize, i: usize, scroll: f32) -> (f32, f32, f32, f32) {
+    let first = group_top(n) + studio::LINE + studio::GROUP_BELOW + studio::GAP;
+    (studio::X, first + i as f32 * (ROW_H + studio::GAP) - scroll, studio::W, ROW_H)
+}
+
+/// The card of the game played last.
+fn last_frame(scroll: f32) -> (f32, f32, f32, f32) {
+    (studio::X, LAST_TOP - scroll, studio::W, LAST_H)
+}
+
+/// The capsule of a row: Play at rest; held, Add to Home or On Home. Its right end 16 from the
+/// row's, as wide as its word and 14 round it (the Store's `pill`).
+fn cap_word(editing: bool, on: bool) -> &'static str {
+    match (editing, on) {
+        (false, _) => "Play",
+        (true, false) => "Add to Home",
+        (true, true) => "On Home",
+    }
+}
+
+/// How high the page of `n` games is.
+fn studio_content(n: usize) -> f32 {
+    let (_, y, _, h) = row_frame(n, n.saturating_sub(1), 0.0);
+    if n == 0 { group_top(0) + studio::LINE + PAGE_END } else { y + h + PAGE_END }
+}
+
 /// How high the tiles of `n` games are, with the 24 under them.
 fn content(n: usize) -> f32 {
+    if studio_on() {
+        return studio_content(n);
+    }
     if n == 0 {
         return 0.0;
     }
@@ -116,13 +193,26 @@ fn key_frame(i: usize, scroll: f32) -> (f32, f32, f32, f32) {
 /// `alternate-reverse` over 0.16 s).
 const EVEN_WAY_S: f64 = 0.16;
 
-/// The turn of game `i`'s tile `t_ms` after edit mode began, in radians.
+/// The turn of game `i`'s tile `t_ms` after edit mode began, in radians. In Studio every row
+/// turns the same way (`.ar-editing .ag-row`, no rule for every second one); with motion reduced
+/// nothing turns (`prefers-reduced-motion: reduce`).
 fn turn(i: usize, t_ms: f64) -> f64 {
+    if reduced() {
+        return 0.0;
+    }
+    if studio_on() {
+        return tremble::angle(i, t_ms);
+    }
     if i % 2 == 1 {
         tremble::turn(i, t_ms, EVEN_WAY_S, true)
     } else {
         tremble::angle(i, t_ms)
     }
+}
+
+/// Motion reduced (Settings): the held rows stand still.
+fn reduced() -> bool {
+    fp::look().settings.is("reduce", "on")
 }
 
 fn inside((x, y, w, h): (f32, f32, f32, f32), px: f32, py: f32, grow: f32) -> bool {
@@ -166,6 +256,8 @@ fn read_recent() -> Vec<String> {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Hit {
     Game(usize),
+    /// (Studio) the card of the game played last: it plays it
+    Last,
     /// the key in a tile's corner (edit mode)
     Key(usize),
     /// the key at the foot: Make a game, or Done
@@ -263,6 +355,14 @@ impl Arcade {
         (content(self.games.len()) - (b - a)).max(0.0)
     }
 
+    /// (Studio) The capsule of game `i`'s row with the page scrolled by `scroll`.
+    fn cap_frame(&self, i: usize, scroll: f32) -> (f32, f32, f32, f32) {
+        let (x, y, w, _) = row_frame(self.games.len(), i, scroll);
+        let on = self.games.get(i).is_some_and(|g| self.on_home.contains(&g.id));
+        let cw = studio::pill_w(&self.f, cap_word(self.editing, on));
+        (x + w - studio::PILL_END - cw, y + CAP_TOP, cw, studio::PILL_H)
+    }
+
     fn hit(&self, x: f32, y: f32) -> Option<Hit> {
         let (dy, dh) = deck();
         if inside((layout::MARGIN, dy, FULL, dh), x, y, 0.0) {
@@ -273,6 +373,19 @@ impl Arcade {
             return None;
         }
         let at = self.scroll.offset();
+        if studio_on() {
+            let n = self.games.len();
+            if self.editing {
+                // the capsule's touch reaches 8 further on every side
+                if let Some(i) = (0..n).find(|&i| inside(self.cap_frame(i, at), x, y, space::S8)) {
+                    return Some(Hit::Key(i));
+                }
+            }
+            if n > 0 && inside(last_frame(at), x, y, 0.0) {
+                return Some(Hit::Last);
+            }
+            return (0..n).find(|&i| inside(row_frame(n, i, at), x, y, 0.0)).map(Hit::Game);
+        }
         if self.editing {
             // the key's touch reaches 8 further on every side
             if let Some(i) = (0..self.games.len()).find(|&i| inside(key_frame(i, at), x, y, space::S8)) {
@@ -326,7 +439,8 @@ impl Arcade {
                     println!("arcade: the agent: {err}");
                 }
             }
-            Hit::Game(_) if self.editing => {}
+            Hit::Game(_) | Hit::Last if self.editing => {}
+            Hit::Last => self.act(Hit::Game(0)),
             Hit::Game(i) => {
                 let Some(game) = self.games.get(i) else { return };
                 // the game played last is the wide one, the next time the Arcade is shown
@@ -360,7 +474,7 @@ impl Arcade {
                 let caught = on_list && self.scroll.down(y, t_us, now);
                 self.down = Some(Down { x, y, at: now, dragging: caught, held: false, on_list });
                 // (in edit mode a touch on a tile does not open it, nor press it)
-                self.pressed = if caught { None } else { self.hit(x, y).filter(|h| !(self.editing && matches!(h, Hit::Game(_)))) };
+                self.pressed = if caught { None } else { self.hit(x, y).filter(|h| !(self.editing && matches!(h, Hit::Game(_) | Hit::Last))) };
                 // the key at the foot (Done, strong; Make a game, accent) is felt as it goes down
                 if self.pressed == Some(Hit::Foot) {
                     fp::feel::key_down(if self.editing { Tone::Strong } else { Tone::Accent }, false);
@@ -416,6 +530,9 @@ impl Arcade {
                     (Some(p), Some(h)) if p == h => self.act(p),
                     // a touch beside the tiles ends edit mode
                     (None, None) if self.editing => self.edit(false),
+                    // (Studio, arcade.js) held, a touch on a row or on the card (anything but a
+                    // capsule or Done) ends it as well
+                    (None, Some(Hit::Game(_) | Hit::Last)) if self.editing && studio_on() => self.edit(false),
                     _ => {}
                 }
                 true
@@ -451,14 +568,14 @@ impl Arcade {
     }
 
     fn moving(&self) -> bool {
-        self.presses.moving() || self.editing || self.scroll.moving() || self.notice.is_some() || self.shown.elapsed() < Duration::from_secs(4)
+        self.presses.moving() || (self.editing && !reduced()) || self.scroll.moving() || self.notice.is_some() || self.shown.elapsed() < Duration::from_secs(4)
     }
 
     /// One frame of what moves by itself. True when the screen changed.
     fn advance(&mut self, drawn: &[usize]) -> bool {
         // the instant of the frame to be drawn, on the panel's grid (diag-perf M1)
         let now = violet::frame::time();
-        let mut changed = self.editing;
+        let mut changed = self.editing && !reduced();
         if self.presses.moving() {
             // the key at the foot on its way down or back (in edit mode the still screen it
             // stands on is drawn again)
@@ -497,16 +614,13 @@ impl Arcade {
     // ------------------------------------------------------------ drawing
 
     /// The ground, the title and the tiles, each with its key in edit mode: what trembles, and
-    /// what stands still round it.
+    /// what stands still round it. (In Studio: the page without its edges, `studio_edges`.)
     fn draw_tiles(&self, cv: &mut Canvas, frames: &[usize]) {
-        parts::ground(cv);
-        let studio = studio_on();
-        if studio {
-            fp::studio::page(cv);
-            self.f.label_mid(cv, studio::name_style(), "Arcade", 0.0, parts::W, studio::NAME_TOP, studio::INK);
-        } else {
-            parts::title(cv, &self.f, "Arcade", false);
+        if studio_on() {
+            return self.draw_studio(cv, frames);
         }
+        parts::ground(cv);
+        parts::title(cv, &self.f, "Arcade", false);
         let (a, b) = window();
         let clip = cv.clip();
         let visible = clip.intersect(fp::bounds(0.0, a, parts::W, b - a));
@@ -521,19 +635,6 @@ impl Arcade {
                 continue;
             }
             let (_, _, cols, rows) = cell(i);
-            if studio {
-                // (owner-arcade) a tile with the key's corner, its name 24 in (the wide one in the
-                // name size), its rough picture 48 in the bottom left 24 in, both in the tile's grey
-                cv.set_clip(visible);
-                let pressed = self.pressed == Some(Hit::Game(i));
-                cv.round_rect(fp::bounds(x, y, w, h), fp::studio::KEY_RADIUS * fp::SCALE, if pressed { fp::studio::PRESSED } else { fp::studio::TILE });
-                let style = if cols > 2 { fp::Style { tracking_em: -0.022, ..fp::t().title } } else { studio::row_style() };
-                cv.set_clip(visible.intersect(fp::bounds(x, y, w - 24.0, h)));
-                self.f.label(cv, style, &game.name, x + 24.0, y + 24.0, fp::studio::TILE_INK);
-                cv.set_clip(visible.intersect(fp::bounds(x, y, w, h)));
-                fp::picture(cv, &game.id, frames.get(i).copied().unwrap_or(0), x + 24.0, y + h - 24.0 - 48.0, 48.0, (fp::Hold::Start, fp::Hold::End), fp::studio::TILE_INK, None);
-                cv.set_clip(visible);
-            } else {
             tile::draw(
                 cv,
                 &self.f,
@@ -553,7 +654,6 @@ impl Arcade {
                 },
                 visible,
             );
-            }
             if self.editing {
                 // the key: a plus on the ground's tone; a check on the strong tone once the
                 // game is on Home; pressed, a step deeper
@@ -573,17 +673,84 @@ impl Arcade {
         }
         cv.set_shift_y(shift);
         cv.set_clip(clip);
-        if studio {
-            // in Studio what scrolls dissolves into the page above the key
-            studio::fade_above(cv, b);
-            return;
-        }
         // the window is cut by its round corners and nothing else (round 27: no blurred edge)
         parts::round_window(cv, layout::MARGIN, a, FULL, b - a);
     }
 
-    /// What stands over the tiles: the key at the foot, a notice, the mark at the foot.
-    fn draw_over(&self, cv: &mut Canvas) {
+    /// (Studio, owner-arcade) The page as it scrolls: its name, the figure and what it counts, the
+    /// card of the game played last, All games and every game's row. No edge is drawn here: what
+    /// trembles is turned from this picture, and the edges go over it once (`studio_edges`).
+    fn draw_studio(&self, cv: &mut Canvas, frames: &[usize]) {
+        fp::studio::page(cv);
+        let (a, b) = window();
+        let clip = cv.clip();
+        cv.set_clip(clip.intersect(fp::bounds(0.0, a, parts::W, b - a)));
+        let at = fp::snap(self.scroll.offset());
+        // (its words move with it by whole device pixels)
+        let shift = cv.shift_by(-fp::px(at));
+        let f = &self.f;
+        let n = self.games.len();
+        f.label_mid(cv, studio::name_style(), "Arcade", 0.0, parts::W, studio::NAME_TOP - at, studio::INK);
+        let counts = match self.games.first() {
+            Some(last) => format!("{} · last played {}", if n == 1 { "game" } else { "games" }, last.name),
+            None => "games".to_string(),
+        };
+        studio::figure(cv, f, &n.to_string(), &counts, at);
+        let body = studio::row_style();
+        if let Some(last) = self.games.first() {
+            let (x, y, w, h) = last_frame(at);
+            if y + h > a && y < b {
+                let pressed = self.pressed == Some(Hit::Last);
+                fp::studio::tile(cv, x, y, w, h, if pressed { fp::studio::PRESSED } else { fp::studio::TILE });
+                let room = w - 24.0 - 20.0;
+                parts::one_line(cv, f, body, "Last played", x + 24.0, y + 20.0, room, SOFT_ON_TILE);
+                parts::one_line(cv, f, studio::name_style(), &last.name, x + 24.0, y + 40.0, room, studio::INK);
+                fp::picture(cv, &last.id, frames.first().copied().unwrap_or(0), x + 24.0, y + h - 20.0 - LAST_PIC, LAST_PIC, (fp::Hold::Start, fp::Hold::End), fp::studio::INK, None);
+                // its Play: black, 44 high, 20 in from the card's bottom right corner
+                let pw = (f.width(body, "Play") + 2.0 * PLAY_PAD).max(PLAY_MIN);
+                let (px, py) = (x + w - 20.0 - pw, y + h - 20.0 - PLAY_H);
+                cv.round_rect(fp::studio::rect(px, py, pw, PLAY_H), PLAY_H / 2.0 * fp::SCALE, if pressed { fp::studio::KEY_PRESSED } else { fp::studio::KEY });
+                f.label_mid(cv, body, "Play", px, px + pw, py + (PLAY_H - 20.0) / 2.0, fp::studio::ON_KEY);
+            }
+        }
+        // All games, and how many
+        let g = group_top(n) - at;
+        f.label(cv, body, "All games", studio::X + studio::GROUP_IN, g, FAINT_ON_WHITE);
+        f.label_end(cv, body, &n.to_string(), studio::X + studio::W - studio::GROUP_IN, g, FAINT_ON_WHITE);
+        for (i, game) in self.games.iter().enumerate() {
+            let (x, y, w, h) = row_frame(n, i, at);
+            if y + h <= a || y >= b {
+                continue;
+            }
+            let pressed = self.pressed == Some(Hit::Game(i));
+            fp::studio::tile(cv, x, y, w, h, if pressed { fp::studio::PRESSED } else { fp::studio::TILE });
+            fp::picture(cv, &game.id, frames.get(i).copied().unwrap_or(0), x + 20.0, y + (h - ROW_PIC) / 2.0, ROW_PIC, (fp::Hold::Centre, fp::Hold::Centre), studio::INK, None);
+            let on = self.on_home.contains(&game.id);
+            let (cx, cy, _, _) = self.cap_frame(i, at);
+            let room = cx - ROW_GAP - ROW_WORDS;
+            parts::one_line(cv, f, body, &game.name, ROW_WORDS, y + 23.0, room, studio::INK);
+            parts::one_line(cv, f, body, about(&game.id), ROW_WORDS, y + 43.0, room, SOFT_ON_TILE);
+            // the capsule: Play on grey; held, Add to Home on grey or On Home in black
+            let key = self.editing && self.pressed == Some(Hit::Key(i));
+            studio::pill(cv, f, x + w - studio::PILL_END, cy, cap_word(self.editing, on), self.editing && on, key);
+        }
+        cv.set_shift_y(shift);
+        cv.set_clip(clip);
+    }
+
+    /// (Studio) The page's edges, once over whatever is drawn under them: what scrolls dissolves
+    /// into the page above the foot (the one rule of every foot, fp::studio::foot_edge), and what
+    /// has scrolled up under the status bar fades under it.
+    fn studio_edges(&self, cv: &mut Canvas) {
+        let (_, b) = window();
+        studio::fade_above(cv, b);
+        if self.scroll.offset() > 0.0 {
+            studio::fade_below(cv, studio::BAND, studio::BAND_FADE);
+        }
+    }
+
+    /// What stands over the tiles: the key at the foot, a notice (when `notice`), the mark at the foot.
+    fn draw_over(&self, cv: &mut Canvas, notice: bool) {
         let (y, h) = deck();
         let pressed = self.pressed == Some(Hit::Foot);
         // down and back on the spring `press` (one key at the foot, whichever word it has)
@@ -610,16 +777,41 @@ impl Arcade {
             // Make a game: the accent, as everything that leads to the agent
             parts::large_key_moving(cv, &self.f, (layout::MARGIN, y, FULL, h), "Make a game", "plus", Tone::Accent, pressed, travel);
         }
+        if notice {
+            self.draw_notice(cv);
+        }
+        fp::home_indicator(cv);
+    }
+
+    fn draw_notice(&self, cv: &mut Canvas) {
         if let Some(n) = &self.notice {
             parts::notice(cv, &self.f, &n.heading, n.message, None, false, n.top());
         }
-        fp::home_indicator(cv);
     }
 
     /// Draw the screen; returns the films' frames it shows.
     fn draw(&mut self, cv: &mut Canvas) -> Vec<usize> {
         let frames = self.frames();
-        if self.editing {
+        if self.editing && !reduced() {
+            // (the tremble at the frame's own instant, on the panel's grid: diag-perf M1)
+            let t_ms = violet::frame::time().saturating_duration_since(self.edit_began).as_secs_f64() * 1000.0;
+            self.draw_held(cv, &frames, |i| turn(i, t_ms));
+        } else {
+            self.stale = true;
+            self.flat = None;
+            self.draw_tiles(cv, &frames);
+            if studio_on() {
+                self.studio_edges(cv);
+            }
+            self.draw_over(cv, true);
+        }
+        frames
+    }
+
+    /// Edit mode's frame: the still picture, every row (tile) turned by `angle` of its index.
+    fn draw_held(&mut self, cv: &mut Canvas, frames: &[usize], angle: impl Fn(usize) -> f64) {
+        let studio = studio_on();
+        {
             // edit mode: the screen drawn once still (what stands over the tiles too), every
             // tile turned on its middle each frame. (The canvas is the screen's own surface:
             // only the tiles' window is drawn again each frame, so nothing over or under it is
@@ -634,40 +826,40 @@ impl Arcade {
                 }
             };
             if self.stale {
-                self.draw_tiles(&mut flat, &frames);
-                self.draw_over(&mut flat);
+                // (9 Dec, the owner: "the Arcade still glitches") in Studio the still picture has
+                // no edges and no notice: they were turned with the rows (a notice over a row
+                // trembled with it) and the foot's soft edge went over itself a second time each
+                // frame. They are laid over the turned picture, once, below
+                self.draw_tiles(&mut flat, frames);
+                self.draw_over(&mut flat, !studio);
                 cv.px.copy_from_slice(&flat.px);
                 self.stale = false;
             }
             let (a, b) = window();
             let area = fp::bounds(0.0, a, parts::W, b - a).intersect(cv.bounds());
             let at = fp::snap(self.scroll.offset());
-            let rects: Vec<Rect> = (0..self.games.len())
+            let n = self.games.len();
+            let rects: Vec<Rect> = (0..n)
                 .map(|i| {
-                    let (x, y, w, h) = tile_frame(i, at);
+                    let (x, y, w, h) = if studio { row_frame(n, i, at) } else { tile_frame(i, at) };
                     fp::bounds(x, y, w, h)
                 })
                 .collect();
-            // (the tremble at the frame's own instant, on the panel's grid: diag-perf M1)
-            let t_ms = violet::frame::time().saturating_duration_since(self.edit_began).as_secs_f64() * 1000.0;
-            tremble::compose_with(cv, &flat, &rects, area, look().ground.chassis, |i| turn(i, t_ms));
+            // what a turn uncovers is the ground the rows stand on: Studio's white page
+            let ground = if studio { fp::studio::GROUND } else { look().ground.chassis };
+            tremble::compose_with(cv, &flat, &rects, area, ground, angle);
             self.flat = Some(flat);
-            if studio_on() {
-                // (in Studio the turning tiles dissolve into the page above the key)
+            if studio {
                 let clip = cv.clip();
                 cv.set_clip(clip.intersect(area));
-                studio::fade_above(cv, b);
+                self.studio_edges(cv);
+                self.draw_notice(cv);
                 cv.set_clip(clip);
             } else {
                 // (the window's corners stay round over the turning tiles)
                 parts::round_window(cv, layout::MARGIN, a, FULL, b - a);
             }
-        } else {
-            self.stale = true;
-            self.draw_tiles(cv, &frames);
-            self.draw_over(cv);
         }
-        frames
     }
 }
 
@@ -743,6 +935,12 @@ mod tests {
     use super::*;
     use violet::faceplate::look::{settings_from, wear};
 
+    /// The look is one for the whole process: a test that wears one holds it meanwhile (the
+    /// library's own hold, which Home's tile tests taken in here hold too).
+    fn hold_look() -> std::sync::MutexGuard<'static, ()> {
+        violet::faceplate::look::hold_worn()
+    }
+
     fn ids(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
     }
@@ -751,6 +949,7 @@ mod tests {
     /// Meld half as wide under it (12, 276, 166 × 166), "Make a game" (12, 707, 336 × 81).
     #[test]
     fn the_arcade_is_laid_out_as_the_reference_measures_it() {
+        let _look = hold_look();
         wear(settings_from(&[]));
         assert_eq!(top(), 106.0);
         assert_eq!(deck(), (707.0, 81.0));
@@ -784,6 +983,7 @@ mod tests {
 
     #[test]
     fn held_the_tiles_carry_their_key_and_a_touch_on_it_is_the_key_not_the_tile() {
+        let _look = hold_look();
         wear(settings_from(&[]));
         let mut arcade = Arcade::new();
         arcade.games = games_of("chess\tChess\nmeld\tMeld\n", &[]);
@@ -804,6 +1004,7 @@ mod tests {
     /// drawn again for it), none once it rests (the films of the tiles played out).
     #[test]
     fn the_key_at_the_foot_goes_down_and_back_on_the_press_spring_and_then_rests() {
+        let _look = hold_look();
         wear(settings_from(&[]));
         let mut arcade = Arcade::new();
         arcade.games = games_of("chess\tChess\nmeld\tMeld\n", &[]);
@@ -839,6 +1040,7 @@ mod tests {
     /// in the window moves the list as before.
     #[test]
     fn a_drag_that_begins_on_the_key_at_the_foot_never_moves_the_list() {
+        let _look = hold_look();
         wear(settings_from(&[]));
         let mut arcade = Arcade::new();
         arcade.games = (0..9).map(|i| Game { id: format!("g{i}"), name: format!("Game {i}") }).collect();
@@ -893,6 +1095,7 @@ mod tests {
 
     #[test]
     fn a_long_hold_on_a_game_begins_edit_mode_and_a_touch_beside_the_tiles_ends_it() {
+        let _look = hold_look();
         wear(settings_from(&[]));
         let mut arcade = Arcade::new();
         arcade.games = games_of("chess\tChess\nmeld\tMeld\n", &[]);
@@ -937,6 +1140,7 @@ mod tests {
     /// that has to draw it again (a scroll, a touch) does not make a new one.
     #[test]
     fn edit_mode_keeps_one_still_buffer_and_lets_it_go_when_it_ends() {
+        let _look = hold_look();
         wear(settings_from(&[]));
         let mut arcade = Arcade::new();
         arcade.games = games_of("chess\tChess\nmeld\tMeld\n", &[]);
@@ -957,6 +1161,7 @@ mod tests {
     /// each tile carries its key on the ground's tone, and a game on Home has it strong.
     #[test]
     fn the_foot_is_the_accent_at_rest_and_done_while_held() {
+        let _look = hold_look();
         wear(settings_from(&[]));
         let mut arcade = Arcade::new();
         arcade.games = games_of("chess\tChess\nmeld\tMeld\n", &[]);
@@ -984,6 +1189,7 @@ mod tests {
     /// never past its place.
     #[test]
     fn the_notice_comes_and_goes_on_the_glide() {
+        let _look = hold_look();
         use violet::faceplate::spring::{GLIDE_CLOSE, GLIDE_OPEN};
         wear(settings_from(&[]));
         let mut arcade = Arcade::new();
@@ -1009,7 +1215,9 @@ mod tests {
         assert_eq!(arcade.notice.as_ref().unwrap().top(), parts::NOTICE_TOP);
         // its time up, it leaves closing, from where it stands, and is gone once it is back in
         // the island
-        arcade.notice.as_mut().unwrap().until = now;
+        // (as of the frame being drawn: violet::frame::time() is on the panel's grid, and may
+        // stand up to a period before the clock this test read when it began)
+        arcade.notice.as_mut().unwrap().until = violet::frame::time();
         assert!(arcade.advance(&[]));
         let t1 = Instant::now();
         let n = arcade.notice.as_ref().unwrap();
@@ -1022,8 +1230,127 @@ mod tests {
         assert!(arcade.notice.is_none());
     }
 
+    fn studio_arcade() -> Arcade {
+        wear(settings_from(&[("form", "studio"), ("look", "Studio"), ("theme", "studio"), ("seam", "4")]));
+        let mut arcade = Arcade::new();
+        arcade.games = games_of("chess\tChess\nmeld\tMeld\n", &[]);
+        arcade.shown -= Duration::from_secs(10);
+        arcade
+    }
+
+    /// (9 Dec, faceplate 04ab946) owner-arcade.json: the card of the game played last at
+    /// (12, 276) 336 × 172, its Play 76 × 44 at (252, 384); All games at 472; the rows 86 high
+    /// from 504, 4 apart, their Play capsule 58 × 36 16 from the row's end (274, 529); Make a game
+    /// 63 high, 12 over the foot (725), what scrolls ending 4 over it. owner-arcade-held: the
+    /// capsule says Add to Home (113.52 wide at 218.48).
+    #[test]
+    fn studio_s_arcade_stands_where_owner_arcade_measures_it() {
+        let _look = hold_look();
+        let mut arcade = studio_arcade();
+        assert_eq!(deck(), (725.0, 63.0));
+        assert_eq!(window(), (0.0, 721.0));
+        assert_eq!(last_frame(0.0), (12.0, 276.0, 336.0, 172.0));
+        assert_eq!(group_top(2), 472.0);
+        assert_eq!(row_frame(2, 0, 0.0), (12.0, 504.0, 336.0, 86.0));
+        assert_eq!(row_frame(2, 1, 0.0), (12.0, 594.0, 336.0, 86.0));
+        assert_eq!(arcade.cap_frame(0, 0.0), (274.0, 529.0, 58.0, 36.0));
+        arcade.edit(true);
+        let (x, y, w, h) = arcade.cap_frame(1, 0.0);
+        assert!((x - 218.48).abs() < 1.5 && (w - 113.52).abs() < 1.5 && (y, h) == (619.0, 36.0), "Add to Home: {x} {w}");
+        arcade.edit(false);
+        // two games scroll by what their page's end (24, 24 and the window's 32) leaves over the
+        // foot (the design: 38 of a window 1 lower); nine scroll, and end 80 under the last row
+        assert_eq!(arcade.reach(), 680.0 + 80.0 - 721.0);
+        arcade.games = (0..9).map(|i| Game { id: format!("g{i}"), name: format!("Game {i}") }).collect();
+        assert_eq!(studio_content(9), 504.0 + 9.0 * 90.0 - 4.0 + 80.0);
+        assert_eq!(arcade.reach(), studio_content(9) - 721.0);
+    }
+
+    /// A touch on the card plays the game played last, on a row that game; held, a row's capsule
+    /// is its key, and a touch on a row or the card (anything but a capsule or Done) ends it.
+    #[test]
+    fn studio_s_arcade_answers_where_it_is_touched() {
+        let _look = hold_look();
+        let mut arcade = studio_arcade();
+        assert_eq!(arcade.hit(180.0, 360.0), Some(Hit::Last));
+        assert_eq!(arcade.hit(180.0, 547.0), Some(Hit::Game(0)));
+        assert_eq!(arcade.hit(300.0, 637.0), Some(Hit::Game(1)), "the capsule at rest is the row's");
+        assert_eq!(arcade.hit(180.0, 470.0), None, "All games");
+        assert_eq!(arcade.hit(180.0, 747.0), Some(Hit::Foot));
+        // held: a long hold on a row (not the card)
+        let (x, y) = (fp::px(180.0), fp::px(547.0));
+        arcade.touch(device::TOUCH_DOWN, x, y);
+        arcade.down.as_mut().unwrap().at -= Duration::from_millis(gesture::LONG_PRESS as u64);
+        assert!(arcade.hold() && arcade.editing);
+        arcade.touch(device::TOUCH_UP, x, y);
+        assert!(arcade.editing, "the lift of the hold ends nothing");
+        assert_eq!(arcade.hit(300.0, 637.0), Some(Hit::Key(1)));
+        assert_eq!(arcade.hit(215.0, 547.0), Some(Hit::Key(0)), "its touch reaches 8 further");
+        arcade.touch(device::TOUCH_DOWN, fp::px(100.0), fp::px(637.0));
+        arcade.touch(device::TOUCH_UP, fp::px(100.0), fp::px(637.0));
+        assert!(!arcade.editing, "a touch on a row ends it");
+        // the card is not held
+        arcade.touch(device::TOUCH_DOWN, fp::px(180.0), fp::px(360.0));
+        assert_eq!(arcade.hold_due(), None);
+        arcade.touch(device::TOUCH_UP, fp::px(180.0), fp::px(360.0));
+    }
+
+    /// (9 Dec, the owner: "the Arcade still glitches") Held, the rows are turned from the still
+    /// page and the page's edges and the notice are laid over the turned picture once: a frame
+    /// with every row at rest is the held page drawn still, pixel for pixel (before, the foot's
+    /// soft edge went over itself and a notice turned with the rows under it).
+    #[test]
+    fn studio_s_held_frame_at_rest_is_the_still_page() {
+        let _look = hold_look();
+        let mut arcade = studio_arcade();
+        arcade.games = (0..9).map(|i| Game { id: if i == 0 { "chess".into() } else { format!("g{i}") }, name: format!("Game {i}") }).collect();
+        let (a, b) = window();
+        arcade.scroll.resize(b - a, arcade.reach());
+        arcade.scroll.set(120.0);
+        arcade.edit(true);
+        let now = Instant::now();
+        let mut drop = Glide::at(1.0);
+        drop.set(1.0);
+        arcade.notice = Some(Notice { heading: "Game 3".into(), message: "is on Home as well", until: now + NOTICE, drop, leaving: false });
+        let frames = arcade.frames();
+        let mut held = Canvas::new(violet::W, violet::H);
+        arcade.stale = true;
+        arcade.draw_held(&mut held, &frames, |_| 0.0);
+        let mut still = Canvas::new(violet::W, violet::H);
+        arcade.draw_tiles(&mut still, &frames);
+        arcade.studio_edges(&mut still);
+        arcade.draw_over(&mut still, true);
+        let differ = held.px.iter().zip(&still.px).filter(|(a, b)| (*a | 0xff00_0000) != (*b | 0xff00_0000)).count();
+        assert_eq!(differ, 0, "{differ} pixels differ");
+        // and turned, only the rows' rooms change: the head and the foot's key stand still
+        let mut turned = Canvas::new(violet::W, violet::H);
+        arcade.stale = true;
+        arcade.draw_held(&mut turned, &frames, |_| 0.7f64.to_radians());
+        let row = |y: f32| fp::px(y) as usize * violet::W;
+        assert_eq!(turned.px[row(60.0)..row(100.0)], still.px[row(60.0)..row(100.0)], "the head");
+        assert_eq!(turned.px[row(730.0)..row(780.0)], still.px[row(730.0)..row(780.0)], "the key at the foot");
+    }
+
+    /// Motion reduced: held, the rows stand still (`prefers-reduced-motion`): no frame is asked
+    /// for, and the page is drawn as it stands.
+    #[test]
+    fn studio_s_rows_stand_still_with_motion_reduced() {
+        let _look = hold_look();
+        wear(settings_from(&[("form", "studio"), ("look", "Studio"), ("theme", "studio"), ("reduce", "on")]));
+        let mut arcade = Arcade::new();
+        arcade.games = games_of("chess\tChess\nmeld\tMeld\n", &[]);
+        arcade.shown -= Duration::from_secs(10);
+        arcade.edit(true);
+        let mut cv = Canvas::new(violet::W, violet::H);
+        let drawn = arcade.draw(&mut cv);
+        assert!(!arcade.moving() && !arcade.advance(&drawn), "nothing moves");
+        assert!(arcade.flat.is_none());
+        assert_eq!(turn(1, 50.0), 0.0);
+    }
+
     #[test]
     fn store_installed_games_appear_in_arcade_and_render_cleanly() {
+        let _look = hold_look();
         wear(settings_from(&[]));
         let listing = "music\tMusic\nkino\tKino\nhypernova\tHypernova\nbastion\tBastion\nstack\tStack\norbit\tOrbit\nmeld\tMeld\nmoonlander\tMoon Lander\nskybreak\tSkybreak\nvioletcity\tViolet City\n";
         let mut arcade = Arcade::new();
