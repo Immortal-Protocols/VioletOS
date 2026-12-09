@@ -3514,7 +3514,6 @@ mod preview {
                 let off = |a: u32, b: u32| [0, 8, 16].iter().any(|&k| (((a >> k) & 0xff) as i32 - ((b >> k) & 0xff) as i32).abs() > 2);
                 let rows: Vec<usize> = (band..H).filter(|&y| (0..W).any(|x| off(c.px[y * W + x], fresh.px[y * W + x]))).collect();
                 println!("studio coast, {setup:?}, {step} pt a frame: {} rows differ {:?} .. {:?}; card {:?}", rows.len(), rows.first(), rows.last(), super::bento::Home::setup_card_rect());
-                }
                 assert!(rows.len() <= 2, "{setup:?} {step} pt a frame: {} rows differ, first {:?}", rows.len(), &rows[..rows.len().min(12)]);
             }
         }

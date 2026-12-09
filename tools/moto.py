@@ -194,10 +194,18 @@ def cmd_build(name=None):
     if code != 0 or not image.exists():
         tail = "\n".join(text.splitlines()[-30:])
         raise SystemExit(f"build failed:\n{tail}")
+    # (9 Dec) a build once came out with the applications missing (initfs 1.4 MB of 13.4): it
+    # started, and Home never came. An image whose applications shrank by more than a third
+    # against the last good build is refused here, before it reaches the phone
+    initfs = out / "initfs.cpio"
+    last = state().get("built", {}).get("initfs", 0)
+    size = initfs.stat().st_size if initfs.exists() else 0
+    if last and size < last * 2 // 3:
+        raise SystemExit(f"build incomplete: its applications are {size:,} bytes, the last good build's {last:,}; build again")
     commit = run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"])[1].strip()
     dirty = bool(run(["git", "-C", str(ROOT), "status", "--porcelain", "--untracked-files=no"])[1].strip())
     digest = sha256(image)
-    remember(built={"image": str(image), "sha256": digest, "commit": commit + ("+changes" if dirty else ""), "seconds": round(time.time() - t)})
+    remember(built={"image": str(image), "sha256": digest, "commit": commit + ("+changes" if dirty else ""), "seconds": round(time.time() - t), "initfs": size})
     say(f"built {image.relative_to(ROOT)}: {image.stat().st_size:,} bytes, sha256 {digest}, from {commit}{' with uncommitted changes' if dirty else ''}, {round(time.time() - t)} s")
     return image
 
