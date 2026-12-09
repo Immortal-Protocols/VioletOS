@@ -23,11 +23,19 @@ const TILES: [Tile; 4] = [
     Tile { x: 368, y: 1100, w: 160, h: 160 },
 ];
 
+/// Studio's tiles are 23 round (46 device px), and Home says so in its list (land.rs `list`).
+const CORNER: i32 = 46;
+
 fn home() -> Vec<u32> {
     let mut px = vec![GROUND; W * H];
     for (n, t) in TILES.iter().enumerate() {
         for y in t.y.max(0)..(t.y + t.h).min(H as i32) {
             for x in t.x..t.x + t.w {
+                // (round corners: the ground outside them)
+                let (dx, dy) = ((x - t.x).min(t.x + t.w - 1 - x), (y - t.y).min(t.y + t.h - 1 - y));
+                if dx < CORNER && dy < CORNER && (CORNER - dx).pow(2) + (CORNER - dy).pow(2) > CORNER * CORNER {
+                    continue;
+                }
                 // every tile its own pattern (its name, its picture)
                 let v = ((x * 7 + y * 13 + n as i32 * 61) & 0xff) as u32;
                 px[y as usize * W + x as usize] = 0xff00_0000 | (v << 16) | ((n as u32 * 40) << 8) | 0x55;
@@ -48,7 +56,8 @@ fn compose(dst: &mut [u32], m: &Motion, app: &[u32], home: &[u32]) -> Plan {
 
 /// `compose`, the app's frame there or not yet (a cold app).
 fn compose_with(dst: &mut [u32], m: &Motion, app: Option<&[u32]>, home: &[u32]) -> Plan {
-    let look = m.look(16);
+    // (the tile's corner as device.rs reads it from Home's list)
+    let look = m.look(m.corner.unwrap_or(16));
     let rect = |t: Tile| Rect { x: t.x, y: t.y, w: t.w, h: t.h };
     let plan = Plan {
         rect: rect(look.rect),
@@ -119,6 +128,7 @@ fn swipe(tile: Tile, steps: u64, stride: i32, what: &str) -> usize {
     let mut m = Motion::opened(1, tile, 0);
     m.at_home = true;
     m.ground = Some(GROUND);
+    m.corner = Some(CORNER);
     let frame = 16_666_667u64;
     m.grab(360, 1590, 0);
     let mut dst = vec![0u32; W * H];
@@ -131,6 +141,7 @@ fn swipe(tile: Tile, steps: u64, stride: i32, what: &str) -> usize {
     }
     let at = steps * frame + 2_000_000;
     m.release(at);
+    let mut corners = Vec::new();
     assert_eq!(m.goal, 0.0, "{what}: let go home");
     let mut t = at;
     for n in 1..=120 {
@@ -138,12 +149,16 @@ fn swipe(tile: Tile, steps: u64, stride: i32, what: &str) -> usize {
         let done = m.advance(t);
         let plan = compose(&mut dst, &m, &app, &home);
         check(&dst, &plan, &home, tile, &format!("{what}: let go, frame {n}"));
+        corners.push(plan.corner);
         let look = m.look(16);
         let k = (look.rect.w as f32 / tile.w as f32).max(look.rect.h as f32 / tile.h as f32);
         assert!(plan.cover + plan.plain == 0 || k <= 1.45 + 1e-3, "{what}: the face only on the last stretch: {} at {k}", plan.cover);
         assert_eq!((plan.cover, plan.plain), home_face(tile, look.rect));
         frames += 1;
         if done {
+            // the corner goes from the glass's to the tile's own with the size, never at once
+            assert!(corners.windows(2).all(|w| (w[1] - w[0]).abs() <= 2), "{what}: corners {corners:?}");
+            assert_eq!(plan.corner, CORNER, "{what}: in its tile, the tile's own corner");
             // the last frame is the tile itself: Home at rest, all of it
             assert_eq!(plan.rect, Rect { x: tile.x, y: tile.y, w: tile.w, h: tile.h }, "{what}");
             assert_eq!(plan.cover, 256, "{what}");
@@ -172,6 +187,7 @@ fn a_window_sent_home_without_a_finger_is_the_app_alone_until_it_lands() {
         let mut m = Motion::closing(1, *tile, 0);
         m.at_home = true;
         m.ground = Some(GROUND);
+        m.corner = Some(CORNER);
         let mut dst = vec![0u32; W * H];
         let mut t = 0;
         for f in 1..=120 {
@@ -196,8 +212,10 @@ fn tap_open(tile: Tile, cold: u64, what: &str) {
     let mut m = Motion::opening(1, tile, 0);
     m.at_home = true;
     m.ground = Some(GROUND);
+    m.corner = Some(CORNER);
     let mut dst = vec![0u32; W * H];
     let (mut t, mut last) = (0u64, (256u32, 0u32, 0u32));
+    let mut corner = CORNER;
     for f in 1..=120u64 {
         t += 16_666_667;
         let ready = f > cold;
@@ -208,6 +226,16 @@ fn tap_open(tile: Tile, cold: u64, what: &str) {
         let what = format!("{what}, frame {f}");
         check(&dst, &plan, &home, tile, &what);
         let shares = (plan.cover, plan.plain, 256 - plan.cover - plan.plain);
+        // the corner from the tile's own to the glass's with the size, never at once (none at
+        // full size: the app at rest is not cut, and the glass rounds it as much)
+        if f == 1 {
+            assert!(plan.corner >= CORNER && plan.corner <= CORNER + 2, "{what}: from the tile's own corner: {}", plan.corner);
+        } else if !done {
+            assert!((plan.corner - corner).abs() <= 2, "{what}: corner {corner} then {}", plan.corner);
+        } else {
+            assert_eq!(plan.corner, 0);
+        }
+        corner = plan.corner;
         if !ready {
             assert_eq!(shares.2, 0, "{what}: no app before it has drawn: {shares:?}");
         }

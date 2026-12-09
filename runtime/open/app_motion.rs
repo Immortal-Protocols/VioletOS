@@ -438,13 +438,20 @@ impl Tile {
         }
     }
 
-    /// The corner of the cut at `rect` (device px), the tile's `corner` grown with the app, as
-    /// os/shell.js place() does, but never rounder than the glass itself; none at full size.
+    /// The corner of the cut at `p` on the path (device px): the tile's own `corner` at the tile,
+    /// the glass's own (SCREEN_CORNER, the corner of the panel, which Display's liquid runs round
+    /// too) at full size, between them by the same part of the way as the window's size (its
+    /// width goes from the tile's to the glass's by `p`): no frame changes its shape at once
+    /// (9 December: the runtime cut every tile's window at 16 where Studio's tiles are 46 round,
+    /// and grew it by its width). None at full size: the app at rest is not cut, and the glass
+    /// rounds it as much.
     pub fn cut_corner(self, rect: Self, p: f32, corner: i32) -> i32 {
+        let _ = rect;
         if p >= 0.999 {
             return 0;
         }
-        self.grown_corner(rect, corner)
+        let t = p.clamp(0.0, 1.0);
+        round(corner as f32 + (SCREEN_CORNER - corner) as f32 * t).max(0)
     }
 
     /// The tile's corner grown with the app at `rect`, no rounder than the glass.
@@ -502,6 +509,15 @@ pub fn open_shares(p: f32) -> (u32, u32) {
     let face = round((1.0 - ease((p - FACE_ONLY) / (OPEN_BOX - FACE_ONLY))) * 256.0) as u32;
     let app = round(ease((p - OPEN_BOX) / (FACE_GONE - OPEN_BOX)) * 256.0) as u32;
     (face, app)
+}
+
+/// The corner of Home's tiles (device px), from its list's line "corner N" (an older Home's list
+/// has none).
+pub fn corner_of(list: &str) -> Option<i32> {
+    list.lines().find_map(|line| {
+        let mut words = line.split_whitespace();
+        (words.next()? == "corner").then(|| words.next()?.parse().ok()).flatten().filter(|c: &i32| (0..=200).contains(c))
+    })
 }
 
 /// Home's ground (0xAARRGGBB), from the first line of its list of tiles: "ground 0xAARRGGBB".
@@ -1043,6 +1059,8 @@ pub struct Motion {
     pub under: Option<u32>,
     /// Home's ground (0xAARRGGBB): the tile's place is filled with it while the window is away.
     pub ground: Option<u32>,
+    /// The corner of Home's tiles (device px), from its list (`corner_of`).
+    pub corner: Option<i32>,
     /// How the last release was decided (for the log).
     pub decided: Option<Decision>,
 }
@@ -1074,6 +1092,7 @@ impl Motion {
             reveal: None,
             under: None,
             ground: None,
+            corner: None,
             decided: None,
         }
     }
@@ -2339,6 +2358,30 @@ mod tests {
             assert_eq!(Card::of(tile).rect(tile), tile);
             assert_eq!(Card::FULL.rect(tile), Tile { x: 0, y: 0, w: W, h: H });
         }
+    }
+
+    /// Home's list says how round its tiles are; the window is cut from that corner at the tile
+    /// to the glass's at full size, by the same part of the way as its size.
+    #[test]
+    fn the_cut_goes_from_the_tiles_own_corner_to_the_glasss_with_the_size() {
+        let list = "ground 0xFFFFFFFF\ncorner 46\n/apps/settings 24 1270 332 162\n";
+        assert_eq!(corner_of(list), Some(46));
+        assert_eq!(corner_of("ground 0xFFFFFFFF\n/apps/settings 24 1270 332 162\n"), None, "an older Home's list");
+        assert_eq!(Tile::from_home(list, |p| p == "/apps/settings"), Some(Tile { x: 24, y: 1270, w: 332, h: 162 }));
+        let tile = Tile { x: 24, y: 1270, w: 332, h: 162 };
+        let mut was = tile.cut_corner(tile.at(0.0), 0.0, 46);
+        assert_eq!(was, 46);
+        for k in 1..999 {
+            let p = k as f32 / 1000.0;
+            let c = tile.cut_corner(tile.at(p), p, 46);
+            assert!(c >= was && c - was <= 1 && c <= SCREEN_CORNER, "{p}: {was} then {c}");
+            was = c;
+        }
+        assert_eq!(was, SCREEN_CORNER);
+        assert_eq!(tile.cut_corner(tile.at(1.0), 1.0, 46), 0, "at rest the app is not cut");
+        // a tile rounder than the glass goes down to it as smoothly
+        assert_eq!(tile.cut_corner(tile.at(0.0), 0.0, 60), 60);
+        assert_eq!(tile.cut_corner(tile.at(0.5), 0.5, 60), 54);
     }
 
     #[test]

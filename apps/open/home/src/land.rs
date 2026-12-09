@@ -103,6 +103,10 @@ pub fn landed_at(now: Instant, clock_us: Option<u64>, t_us: u64) -> Instant {
 /// know it.
 pub fn list(home: &Home, s: &State) -> String {
     let mut out = format!("ground 0x{:08X}\n", violet::faceplate::look().ground.chassis | 0xff00_0000);
+    // (9 Dec) the tiles' corner as Home draws them (fp::tile: the look's `corner.tile`, 23 in
+    // Studio), device px: the window opening out of a tile and closing into it is cut round
+    // from it to the glass's own (app_motion `cut_corner`, `corner_of`)
+    out.push_str(&format!("corner {}\n", corner()));
     for (i, app) in s.apps.iter().enumerate() {
         if app.name.starts_with(crate::edit::SUGGEST) || home.gone.as_deref() == Some(app.name.as_str()) {
             continue;
@@ -112,6 +116,11 @@ pub fn list(home: &Home, s: &State) -> String {
         }
     }
     out
+}
+
+/// The corner of Home's tiles, device px.
+pub fn corner() -> i32 {
+    (violet::faceplate::look().corner.tile * violet::faceplate::SCALE).round() as i32
 }
 
 /// Tell the runtime where every tile stands now.
@@ -544,7 +553,8 @@ mod tests {
         assert_eq!(text.lines().next(), Some(ground.as_str()));
         let hex = ground.strip_prefix("ground 0x").unwrap();
         assert_eq!(u32::from_str_radix(hex, 16).ok(), Some(violet::faceplate::look().ground.chassis | 0xff00_0000));
-        let lines: Vec<&str> = text.lines().skip(1).collect();
+        assert_eq!(text.lines().nth(1), Some(format!("corner {}", corner()).as_str()), "the tiles' corner second");
+        let lines: Vec<&str> = text.lines().skip(2).collect();
         assert_eq!(lines.len(), s.apps.len() - 1, "no line for a suggestion: {text}");
         for (i, line) in lines.iter().enumerate() {
             let r = home.tile_rect(i).unwrap();
@@ -554,7 +564,7 @@ mod tests {
         home.scroll = 40.0;
         let moved = list(&home, &s);
         let first = home.tile_rect(0).unwrap();
-        assert!(moved.lines().nth(1).unwrap().ends_with(&format!("{} {} {} {}", first.x0, first.y0, first.width(), first.height())));
+        assert!(moved.lines().nth(2).unwrap().ends_with(&format!("{} {} {} {}", first.x0, first.y0, first.width(), first.height())));
         assert_ne!(moved, text);
     }
 }

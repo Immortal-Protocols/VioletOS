@@ -1022,6 +1022,7 @@ impl Runtime {
                 let mut motion = Motion::opened(owner, tile.unwrap_or(Tile::fallback()), now);
                 motion.at_home = tile.is_some();
                 motion.ground = self.home_ground();
+                motion.corner = self.home_corner();
                 self.shell.motion = Some(motion);
             }
             self.shell.motion.as_mut().unwrap().grab(x, y, now);
@@ -1353,6 +1354,11 @@ impl Runtime {
         self.fs.with(HOME_TILES, |d| super::app_motion::ground_of(core::str::from_utf8(d).unwrap_or(""))).flatten()
     }
 
+    /// The corner of Home's tiles (device px), from its list of tiles ("corner N").
+    fn home_corner(&self) -> Option<i32> {
+        self.fs.with(HOME_TILES, |d| super::app_motion::corner_of(core::str::from_utf8(d).unwrap_or(""))).flatten()
+    }
+
     /// Home's surface, once it has drawn.
     fn home_surface(&self) -> Option<&Surface> {
         self.home.and_then(|i| self.apps[i].as_ref()).and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame)
@@ -1384,11 +1390,12 @@ impl Runtime {
             Some(m) => m.retarget(0.0, true, now),
             None => {
                 let tile = self.home_tile(i, owner);
-                let ground = self.home_ground();
+                let (ground, corner) = (self.home_ground(), self.home_corner());
                 self.shell.motion = Some(Motion::closing(owner, tile.unwrap_or(Tile::fallback()), now));
                 if let Some(m) = self.shell.motion.as_mut() {
                     m.at_home = tile.is_some();
                     m.ground = ground;
+                    m.corner = corner;
                 }
             }
         }
@@ -1521,8 +1528,9 @@ impl Runtime {
                 self.shell.motion.as_mut().unwrap().retry_at(now);
                 return;
             };
-            // the tile's corner: 8 in every look (os/shell.js uses 8 / s0 whatever the look says)
-            let corner = 16;
+            // the tile's own corner, as Home draws its tiles (its list's "corner"); 8 logical
+            // from a Home that does not say (os/shell.js uses 8 / s0 whatever the look says)
+            let corner = motion.corner.unwrap_or(16);
             let t0 = sys::now_ns();
             // the app's frame made half size, a part a frame, while its window is on its way to
             // small (app_motion SMALL_SOON); drawn from once it is whole
@@ -1680,13 +1688,14 @@ impl Runtime {
             None if self.shell.origin.is_some_and(|(p, _)| p == pid) => self.shell.origin = None,
             None => {}
         }
-        let ground = self.home_ground();
+        let (ground, corner) = (self.home_ground(), self.home_corner());
         self.shell.motion = Some(Motion::opening(pid, tile.unwrap_or(Tile::fallback()), sys::now_ns()));
         if let Some(m) = self.shell.motion.as_mut() {
             // (Home's own tile: caught while it opens and swiped home, it lands back in it)
             m.at_home = tile.is_some();
             m.under = if tile.is_some() { None } else { under };
             m.ground = ground;
+            m.corner = corner;
         }
         self.shell.meter = MotionMeter::default();
         true
