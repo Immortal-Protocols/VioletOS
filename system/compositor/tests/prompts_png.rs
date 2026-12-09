@@ -139,6 +139,26 @@ fn pictures() {
             assert_eq!(s.px[((y + h - 4) * W + x + w - 60) as usize], want);
         }
     }
+    // the eight questions (owner-ask-*), the agent's screen share, and the screenshot's
+    // confirmation in Studio's card (its keys where `snapshot_hit` judges them)
+    for (cap, name) in [(trusted::CAP_NET, "net"), (trusted::CAP_MIC, "microphone"), (trusted::CAP_CAMERA, "camera"), (trusted::CAP_BLUETOOTH, "bluetooth"), (trusted::CAP_INSTALL_APPS, "install"), (trusted::CAP_JIT, "jit"), (trusted::CAP_LLM, "agent"), (trusted::CAP_SCREEN_ONCE, "screen-once")] {
+        draw(&Ask::new(7, cap, b"Notes", false), Some(true), &format!("studio-ask-{name}"));
+    }
+    for (ongoing, name) in [(false, "studio-snapshot"), (true, "studio-snapshot-ongoing"), (false, "old-snapshot")] {
+        let mut s = Screen::home();
+        {
+            let mut pen = ui::Pen::new(&mut s, Rect::new(0, trusted::BAND_H, W, H));
+            ui::snapshot_prompt(&mut pen, ongoing, (name != "old-snapshot").then_some(true));
+        }
+        s.save(name);
+        if name != "old-snapshot" {
+            for (b, want) in [(ALLOW, 0xff00_0000u32), (DENY, 0xfff0_f0f0)] {
+                let [x, y, w, _] = trusted::studio_rect(b, false);
+                assert!(trusted::snapshot_hit((x + w / 2) as i32, (y + 4) as i32, true) == Some(b));
+                assert_eq!(s.px[((y + 4) * W + x + 60) as usize], want, "{name} key {b}");
+            }
+        }
+    }
     // the scrim lies over the app once: the white Home under it is 18 % darker
     assert_eq!(a.px[(300 * W + 4) as usize], ui_mix_check());
     assert_eq!(CAP_PAIR, trusted::CAP_PAIR);
@@ -148,4 +168,37 @@ fn pictures() {
 fn ui_mix_check() -> u32 {
     let c = (255 * (256 - 46)) >> 8;
     0xff00_0000 | c << 16 | c << 8 | c
+}
+
+/// The band's status word (runtime/open/trusted_ui.rs `band_status`).
+fn status(minute: u32, wifi: bool, cell: u32, percent: Option<u32>, extra: u32) -> u32 {
+    (1 << 31) | minute | (wifi as u32) << 16 | (percent.is_some() as u32) << 17 | percent.unwrap_or(0) << 18 | (cell & 7) << 25 | extra
+}
+
+/// The band over Studio's white Home, as Display prints it (ui.rs `band_over_app`), for a
+/// comparison with handoff/screens/owner-band-*.png (their top 64 rows).
+fn band(word: u32, studio: bool, name: &str) -> Screen {
+    let mut s = Screen::home();
+    {
+        let ink = ui::band_ink(|_, _| 0xffff_ffff, 0);
+        let mut pen = ui::Pen::new(&mut s, Rect::new(0, 0, W, trusted::BAND_H));
+        ui::paint_over(&mut pen, word, 0, &ui::VoiceRender::ZERO, ink, studio);
+    }
+    s.save(name);
+    s
+}
+
+#[test]
+#[ignore]
+fn band_pictures() {
+    // owner-band-cell: mobile data, full signal, 91 %; owner-band-low: one bar, 12 %;
+    // owner-band-nosim: Wi-Fi, no SIM, 45 % and charging
+    use ui::{ST_CHARGING, ST_LTE, ST_NO_SIM};
+    band(status(46, false, 5, Some(91), ST_LTE), true, "band-cell");
+    band(status(46, false, 2, Some(12), ST_LTE), true, "band-low");
+    band(status(46, true, 0, Some(45), ST_NO_SIM | ST_CHARGING), true, "band-nosim");
+    // both: Wi-Fi carries the data, the signal still shows; the old look
+    band(status(46, true, 4, Some(100), 0), true, "band-both");
+    band(status(46, false, 5, Some(91), ST_LTE), false, "band-cell-old");
+    band(status(46, false, 0, Some(45), 0), true, "band-45");
 }

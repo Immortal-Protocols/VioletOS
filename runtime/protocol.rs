@@ -341,6 +341,10 @@ pub const CELL_FLAG_WDS_V6: u32 = 1 << 12;
 pub const CELL_FLAG_CLAT: u32 = 1 << 13;
 pub const CELL_FLAG_DEFAULT: u32 = 1 << 14;
 pub const CELL_FLAG_PROBE_ONLY: u32 = 1 << 15;
+/// (page 0, beside the state 18..22, radio technology 22..26, roaming 26 and the card in its
+/// slot 27) The modem has answered UIM's card status at least once: an absent SIM (state 0)
+/// means there is none, not that the card has not been read yet.
+pub const CELL_FLAG_SIM_KNOWN: u32 = 1 << 28;
 
 /// Phone internet: Radio hosts a Wi-Fi network for a phone running Violet Relay.
 /// GET: value is RELAY_OFF..=RELAY_ONLINE, arg the last failure code.
@@ -566,6 +570,14 @@ pub const SYNC_INSTALLED: u32 = 4;
 pub const SYNC_MIC: u32 = 8;
 pub const SYNC_CAM: u32 = 16;
 pub const SYNC_ASLEEP: u32 = 32;
+/// The band's status word (SYNC data[24..28]; system/compositor/status_band.rs `paint_over`,
+/// runtime/open/trusted_ui.rs `band_status`), past the minute (0..16), Wi-Fi (16), the battery
+/// (17, its charge 18..25) and the mobile signal (25..28): the data goes over the mobile network,
+/// LTE ("LTE" after the bars); the battery is charging (the bolt); the radio has no SIM ("No
+/// SIM" where the bars stand). Bit 31: the word is valid.
+pub const BAND_LTE: u32 = 1 << 28;
+pub const BAND_CHARGING: u32 = 1 << 29;
+pub const BAND_NO_SIM: u32 = 1 << 30;
 pub const SCREEN_MODE: u32 = 3;
 pub const ST_LOCKED: u32 = 1 << 8;
 pub const ST_OPENED: u32 = 1 << 9;

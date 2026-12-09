@@ -133,7 +133,7 @@ struct FgCellQmiStatus {
     lte_dl_bw_tenths: u8,
     rf_band_valid: u8,
     chan_rate_valid: u8,
-    reserved_rf: u8,
+    card_known: u8,
     wds_cur_tx_bps: u32,
     wds_cur_rx_bps: u32,
     wds_max_tx_bps: u32,
@@ -464,7 +464,8 @@ impl Radio {
                     | (u32::from(st.state & 0xf) << 18)
                     | (u32::from(st.rat & 0xf) << 22)
                     | if st.roaming != 0 { 1 << 26 } else { 0 }
-                    | if st.slot_present != 0 { 1 << 27 } else { 0 };
+                    | if st.slot_present != 0 { 1 << 27 } else { 0 }
+                    | if st.card_known != 0 { CELL_FLAG_SIM_KNOWN } else { 0 };
                 let mut r = Message::result(flags);
                 r.arg = u32::from(st.rsrp_dbm as u16) | (u32::from(st.mtu) << 16);
                 r.data[0..3].copy_from_slice(&st.mcc[0..3]);
