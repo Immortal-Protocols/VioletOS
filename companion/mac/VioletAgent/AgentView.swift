@@ -233,23 +233,25 @@ struct AgentScreen: View {
                     }
                     .padding(.trailing, 14)
                 }
+                // scrolled up: one key over the bar that brings you back to the latest. While the agent is at work it
+                // carries the ring at work; when it is done the ring gives way to an arrow.
                 .overlay(alignment: .bottom) {
                     if !atEnd {
-                        Button {
+                        BackToLatestKey(working: agentWorking) {
                             withAnimation(Violet.glide) { proxy.scrollTo("end", anchor: .bottom) }
-                        } label: { Image(systemName: "arrow.down") }
-                            .buttonStyle(RoundKey(dark: false, size: 32))
-                            .background(Violet.round.fill(Violet.raised))
-                            .shadow(color: .black.opacity(Look.current == .liquid ? 0.08 : 0), radius: 6, y: 2)
-                            .padding(.bottom, 10)
-                            .help("Jump to the latest")
+                        }
+                            .padding(.bottom, 12)
                             .transition(.scale(scale: 0.7).combined(with: .opacity))
                     }
                 }
-                .onChange(of: state.items.count) { _, _ in withAnimation(Violet.spring) { proxy.scrollTo("end", anchor: .bottom) } }
-                .onChange(of: state.streaming) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
-                .onChange(of: saying) { _, _ in proxy.scrollTo("end", anchor: .bottom) }
-                .onChange(of: state.live) { _, _ in withAnimation(Violet.spring) { proxy.scrollTo("end", anchor: .bottom) } }
+                // the chat follows new words only while you are at the end: scrolled up to read, it stays where you
+                // are (the key above says there is more); your own message always brings you down to it
+                .onChange(of: state.items.count) { _, _ in
+                    if atEnd || Self.isUserMessage(state.items.last) { withAnimation(Violet.spring) { proxy.scrollTo("end", anchor: .bottom) } }
+                }
+                .onChange(of: state.streaming) { _, _ in if atEnd { proxy.scrollTo("end", anchor: .bottom) } }
+                .onChange(of: saying) { _, _ in if atEnd { proxy.scrollTo("end", anchor: .bottom) } }
+                .onChange(of: state.live) { _, _ in if atEnd { withAnimation(Violet.spring) { proxy.scrollTo("end", anchor: .bottom) } } }
                 .onAppear { proxy.scrollTo("end", anchor: .bottom) }
             }
             VStack(spacing: 10) {
@@ -332,6 +334,14 @@ struct AgentScreen: View {
         if case .message(let user, _, _, _)? = item?.kind { return !user }
         return false
     }
+
+    static func isUserMessage(_ item: ConversationItem?) -> Bool {
+        if case .message(let user, _, _, _)? = item?.kind { return user }
+        return false
+    }
+
+    /// the agent is thinking, answering or building: the key back to the latest carries the ring at work
+    private var agentWorking: Bool { state.live != nil || state.streaming != nil || building }
 
     /// One of the agent's turns, with the ring where the chosen placement puts it (when it stands here).
     @ViewBuilder
@@ -947,6 +957,30 @@ extension PlanCard where Detail == EmptyView {
 }
 
 /// A build: its name, the steps it has taken as pills, the one it is on live, and the one thing to do next.
+/// The key over the bar when you have scrolled up: the ring at work while the agent works, an arrow once it is
+/// done; either way a tap glides back to the latest.
+struct BackToLatestKey: View {
+    let working: Bool
+    let action: () -> Void
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                if working {
+                    AgentRing(mode: .think).frame(width: 22, height: 22).transition(.opacity.combined(with: .scale(scale: 0.6)))
+                } else {
+                    Image(systemName: "arrow.down").transition(.opacity.combined(with: .scale(scale: 0.6)))
+                }
+            }
+            .animation(Violet.spring, value: working)
+        }
+        .buttonStyle(RoundKey(dark: false, size: 36))
+        .background(Violet.round.fill(Violet.raised))
+        .shadow(color: .black.opacity(Look.current == .liquid ? 0.08 : 0), radius: 6, y: 2)
+        .help(working ? "Your agent is working: back to the latest" : "Back to the latest")
+        .accessibilityLabel(working ? "Agent working. Back to the latest" : "Back to the latest")
+    }
+}
+
 /// "Share with a friend": the app itself (the file the Mac built) through the Mac's share sheet, with a line saying
 /// what it is. Shown only when there is a file to send.
 struct ShareWithFriend: View {

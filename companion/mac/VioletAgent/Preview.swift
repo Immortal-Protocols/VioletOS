@@ -459,6 +459,11 @@ private struct MenusPreview: View {
                 panel { ModelMenu(models: providers, choices: options, inChat: true, pick: { _ in }, folded: $folded) }
                 panel { ThinkingMenu(thinking: thinking) }
             }
+            // the key back to the latest, while the agent works and once it is done
+            HStack(spacing: 24) {
+                BackToLatestKey(working: true) {}
+                BackToLatestKey(working: false) {}
+            }
             // the composer's row, as it reads under them
             HStack(spacing: 6) {
                 Spacer()
