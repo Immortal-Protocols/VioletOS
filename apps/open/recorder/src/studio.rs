@@ -22,9 +22,6 @@ pub const LIST_TOP: f32 = SEARCH_TOP + st::FIELD_H + 16.0;
 pub const KEY_FOOT: f32 = 21.0;
 /// A row's words stand 24 in from its sides (`--fp-pad-lg` in Studio).
 pub const ROW_IN: f32 = 24.0;
-/// How far over the foot of the list's window the rows fade into the page (studio's window:
-/// `mask-image … calc(100% − 40px)`).
-pub const FADE: f32 = 40.0;
 
 /// The time recorded, minutes and seconds of two figures each (os/pane.js `mmss`).
 pub fn mmss(seconds: f32) -> String {

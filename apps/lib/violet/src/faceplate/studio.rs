@@ -184,6 +184,40 @@ pub fn search(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, placehold
     self::words(cv, f, words_, x + 46.0, y + 16.0, w - 60.0, ink);
 }
 
+/// (9 Dec, faceplate e5e53c9: `interactions.footEdge`, os/looks.css `--studio-foot-mask`) One rule
+/// for every foot in Studio, a switcher or a key at the bottom of a page: what scrolls in a
+/// window whose foot is at `bottom` (the scrolling part's own foot, the mask's `100%`) stays
+/// whole until `gap + fade` over it, dissolves into the page over `fade`
+/// (`linear-gradient(to bottom, #000 calc(100% - 28px), transparent calc(100% - 12px))`), and the
+/// last `gap` is the plain page. Before: 40 to 48 of fade reaching into the page. Within the
+/// canvas's clip.
+pub fn foot_edge(cv: &mut Canvas, bottom: f32) {
+    use super::interactions::foot_edge::{FADE, GAP};
+    let (y0, y1, y2) = (d(bottom - GAP - FADE), d(bottom - GAP), d(bottom));
+    let clip = cv.clip();
+    let span = (y1 - y0).max(1) as f32;
+    let w = cv.w;
+    for y in y0.max(clip.y0)..y1.min(clip.y1) {
+        // (per channel, rounded as the browser's mask rounds it)
+        let t = ((y - y0) as f32 + 0.5) / span;
+        let k = (t * 65536.0) as u32;
+        let row = y as usize * w;
+        for px in &mut cv.px[row + clip.x0 as usize..row + clip.x1 as usize] {
+            let c = *px;
+            let ch = |s: u32| {
+                let v = (c >> s) & 0xFF;
+                ((v * 65536 + (255 - v) * k + 32768) >> 16).min(255) << s
+            };
+            *px = 0xFF00_0000 | ch(16) | ch(8) | ch(0);
+        }
+    }
+    cv.fill(Rect::new(clip.x0, y1.max(clip.y0), clip.x1, y2.min(clip.y1)), GROUND);
+}
+
+/// How far over the foot of what scrolls the foot's edge reaches (`foot_edge`): above it nothing
+/// is touched.
+pub const FOOT_EDGE: f32 = super::interactions::foot_edge::GAP + super::interactions::foot_edge::FADE;
+
 /// A fade from the page into what stands at the foot (`fp-screen window`: no hard edge above a
 /// bottom bar): the rows above `y` dissolve into white over `h` points.
 pub fn fade_above(cv: &mut Canvas, y: f32, h: f32) {

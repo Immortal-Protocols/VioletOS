@@ -6,7 +6,7 @@
 //! it counts, then rows of grey tiles 4 apart (both lines in full ink, a line picture or the
 //! person's picture at the right). The three places are one grey container at the foot with a
 //! white tile inside that slides to the chosen place on a spring (a tap, or the finger carries
-//! it along). What scrolls fades into the white over the last 48 above the foot. A mission's
+//! it along). What scrolls fades into the white above the foot (fp::studio::foot_edge). A mission's
 //! page comes from the right (the one movement, as Settings' pages) and goes back with Not now
 //! or the finger from the left edge; Build with Violet takes the mission on and hands it to
 //! the agent.
@@ -43,8 +43,8 @@ const FOOT: f32 = 800.0 - 24.0 - studio::PLACES_H;
 /// A page with keys at its foot: two keys 63 high a point apart, 24 over the bottom edge.
 const KEYS_TOP: f32 = 800.0 - 24.0 - 63.0 - 1.0 - 63.0;
 const KEY_H: f32 = 63.0;
-/// What scrolls fades out over its last 48 (`mask-image`, round 42).
-const FADE: f32 = 48.0;
+/// How far over its foot what scrolls fades (`--studio-foot-mask`, faceplate e5e53c9).
+const FADE: f32 = fp::studio::FOOT_EDGE;
 // Studio's translucent inks (black at 56 % and 44 %, the join row's dash at 32 %) as they stand
 // on the white and on a tile: the canvas prints text in an opaque colour (its alpha is not
 // read), so the shared studio::SOFT and FAINT would print black.
@@ -940,27 +940,10 @@ fn places(cv: &mut Canvas, f: &Typography, y: f32, names: &[&str], at: f32, chos
     }
 }
 
-/// What scrolls dissolves into the white over its last 48 points (a linear mask, as the
-/// design's `mask-image: linear-gradient(to bottom, #000 calc(100% - 48px), transparent)`).
+/// What scrolls dissolves into the white above the foot by the one rule of every foot
+/// (fp::studio::foot_edge: whole until 28 over it, faded over 16, the last 12 plain).
 fn fade(cv: &mut Canvas, view: f32) {
-    let (y0, y1) = (fp::px(view - FADE), fp::px(view));
-    let span = (y1 - y0).max(1) as f32;
-    let clip = cv.clip();
-    let w = cv.w;
-    for y in y0.max(clip.y0)..y1.min(clip.y1) {
-        // (per channel, rounded as the browser's mask rounds it)
-        let t = ((y - y0) as f32 + 0.5) / span;
-        let k = (t * 65536.0) as u32;
-        let row = y as usize * w;
-        for px in &mut cv.px[row + clip.x0 as usize..row + clip.x1 as usize] {
-            let c = *px;
-            let ch = |s: u32| {
-                let v = (c >> s) & 0xFF;
-                ((v * 65536 + (255 - v) * k + 32768) >> 16).min(255) << s
-            };
-            *px = 0xFF00_0000 | ch(16) | ch(8) | ch(0);
-        }
-    }
+    fp::studio::foot_edge(cv, view);
 }
 
 // ---------------------------------------------------------------- a page from the right

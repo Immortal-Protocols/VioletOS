@@ -719,7 +719,7 @@ impl Notes {
         if studio {
             // in Studio what scrolls dissolves into the page above the key
             cv.set_clip(clip);
-            studio::fade_above(cv, foot, studio::FADE_H);
+            studio::fade_above(cv, foot);
             let (kx, ky, kw, kh) = at.key;
             studio::plus_key(cv, &self.fonts, kx, ky, kw, kh, "New note", self.pressed == Some(Press::New));
             return;

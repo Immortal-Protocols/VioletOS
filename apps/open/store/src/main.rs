@@ -1785,7 +1785,7 @@ impl Store {
         }
         cv.set_shift_y(shift);
         cv.set_clip(outer);
-        studio::fade_above(cv, foot, studio::FADE_H);
+        studio::fade_above(cv, foot);
         if lift > 0.0 {
             studio::fade_below(cv, studio::BAND, studio::BAND_FADE);
         }

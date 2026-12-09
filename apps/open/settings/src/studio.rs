@@ -55,8 +55,7 @@ pub const PAGE_TOP: f32 = 146.0;
 const BACK: (f32, f32, f32) = (12.0, 38.0, 44.0);
 /// The key at the foot: 63 high, 19 corner, black.
 pub const KEY_H: f32 = 63.0;
-/// What scrolls fades out over its last 40 (`mask-image` on the display), 4 above the key.
-pub const FADE: f32 = 40.0;
+/// The window's foot stands 4 above the key (what scrolls fades over it by fp::studio::foot_edge).
 pub const FADE_GAP: f32 = 4.0;
 /// A page without a key at its foot: its window ends 16 above the bottom edge.
 pub const PAGE_FOOT: f32 = 16.0;
@@ -360,20 +359,10 @@ pub fn foot_key(cv: &mut Canvas, f: &Typography, y: f32, word: &str, pressed: bo
     });
 }
 
-/// What scrolls fades out into the page over the `FADE` above `bottom` (linear, as the
-/// design's mask), and nothing of it shows under `bottom`.
+/// What scrolls fades out into the page above `bottom` by the one rule of every foot
+/// (fp::studio::foot_edge: whole until 28 over it, faded over 16, the last 12 plain).
 pub fn fade(cv: &mut Canvas, bottom: f32) {
-    let s = fp::SCALE;
-    let (y0, y1) = (((bottom - FADE) * s).round() as i32, (bottom * s).round() as i32);
-    let ground = st::GROUND;
-    let w = cv.w as i32;
-    for row in y0.max(0)..y1.min(cv.h as i32) {
-        let a = ((row - y0) as f32 + 0.5) / (y1 - y0).max(1) as f32;
-        let a = (a * 255.0).round().clamp(0.0, 255.0) as u8;
-        for x in 0..w {
-            cv.blend8(x, row, ground, a);
-        }
-    }
+    fp::studio::foot_edge(cv, bottom);
 }
 
 // ------------------------------------------------ the pages drawn on their own (Wi-Fi, Bluetooth, Updates)

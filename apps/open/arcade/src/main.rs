@@ -575,7 +575,7 @@ impl Arcade {
         cv.set_clip(clip);
         if studio {
             // in Studio what scrolls dissolves into the page above the key
-            studio::fade_above(cv, b, studio::FADE_H);
+            studio::fade_above(cv, b);
             return;
         }
         // the window is cut by its round corners and nothing else (round 27: no blurred edge)
@@ -656,7 +656,7 @@ impl Arcade {
                 // (in Studio the turning tiles dissolve into the page above the key)
                 let clip = cv.clip();
                 cv.set_clip(clip.intersect(area));
-                studio::fade_above(cv, b, studio::FADE_H);
+                studio::fade_above(cv, b);
                 cv.set_clip(clip);
             } else {
                 // (the window's corners stay round over the turning tiles)
