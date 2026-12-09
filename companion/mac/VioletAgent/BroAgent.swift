@@ -88,6 +88,11 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
     private var lastModelLabel = "Bro"
     private var suppressDownlinkUntilNextTurn = false
     private var suppressedSilentChunks = 0
+    private var speakMacReplies = false
+    private var currentTurnOrigin: TurnOrigin = .phone
+    private var suppressDownlinkForMacText = false
+    private var buildOrigins: [Int: TurnOrigin] = [:]
+    private var silentTranscriptFlushWork: DispatchWorkItem?
 
     static func defaultEndpointString() -> String {
         ProcessInfo.processInfo.environment["BRO_VOICE_URL"] ?? "wss://127.0.0.1:9443/violet/voice"
@@ -137,7 +142,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
     func start() -> Bool {
         stopped = false
         ready = true
-        enterStandby(cooldown: 0, note: "Standby — tap Moto orb to start")
+        enterStandby(cooldown: 0, note: "Standby — tap Violet orb to start")
         return true
     }
 
@@ -146,7 +151,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         wakeCooldownUntil = Date().addingTimeInterval(cooldown)
         ready = !stopped
         onBus(["kind": "ready", "seconds": "0", "backend": "bro", "model": note,
-               "stateLabel": "Bro is in standby — tap Moto orb to talk"])
+               "stateLabel": "Bro is in standby — tap Violet orb to talk"])
         onBus(["kind": "status", "state": "listening"])
         onStateChange()
     }
@@ -225,6 +230,9 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         resetDownlinkDSP()
         suppressDownlinkUntilNextTurn = false
         suppressedSilentChunks = 0
+        suppressDownlinkForMacText = false
+        silentTranscriptFlushWork?.cancel()
+        silentTranscriptFlushWork = nil
         onStateChange()
     }
 
@@ -583,6 +591,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
     }
 
     private func enqueueDownlinkAudio(_ pcm24k: Data) {
+        if suppressDownlinkForMacText { return }
         let peak = rawPeakPCM(pcm24k)
         let isAudible = peak >= downlinkSpeechThreshold
         if suppressDownlinkUntilNextTurn {
@@ -614,7 +623,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
             speakerReleaseWork?.cancel()
             speakerReleaseWork = nil
             speaking = true
-            onBus(["kind": "assistant_audio_start"])
+            onBus(["kind": "assistant_audio_start", "origin": currentTurnOrigin.rawValue])
             onStateChange()
         }
 
@@ -641,7 +650,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.45, execute: work)
     }
 
-    private func handleMessage(_ text: String) {
+    func handleMessage(_ text: String) {
         guard let data = text.data(using: .utf8),
               let e = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = e["type"] as? String else { return }
@@ -662,7 +671,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
             if isMuted {
                 sendJSON(["type": "session.input_audio.mute"])
                 onBus(["kind": "ready", "seconds": elapsed, "backend": "bro", "model": "Muted",
-                       "stateLabel": "Bro is muted — tap Moto orb to unmute"])
+                       "stateLabel": "Bro is muted — tap Violet orb to unmute"])
             }
             if !pendingTexts.isEmpty {
                 textStatus("sending")
@@ -679,6 +688,10 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
 
         case "session.input_transcript.delta":
             let delta = e["delta"] as? String ?? ""
+            currentTurnOrigin = .phone
+            suppressDownlinkForMacText = false
+            silentTranscriptFlushWork?.cancel()
+            silentTranscriptFlushWork = nil
             if suppressDownlinkUntilNextTurn {
                 suppressDownlinkUntilNextTurn = false
                 suppressedSilentChunks = 0
@@ -724,6 +737,16 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
                 lastPartialSentAt = now
                 onBus(["kind": "assistant_partial", "id": currentReplyId, "text": assistantBuffer])
             }
+            if suppressDownlinkForMacText {
+                silentTranscriptFlushWork?.cancel()
+                let flush = DispatchWorkItem { [weak self] in
+                    guard let self, self.suppressDownlinkForMacText else { return }
+                    self.flushAssistantTurnIfNeeded(interrupted: false)
+                    self.emitStatus("listening")
+                }
+                silentTranscriptFlushWork = flush
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: flush)
+            }
 
         case "watch.progress":
             flushUserTurnIfNeeded()
@@ -733,6 +756,8 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
             }
 
         case "watch.result":
+            silentTranscriptFlushWork?.cancel()
+            silentTranscriptFlushWork = nil
             let state = e["state"] as? String ?? "completed"
             if let text = e["text"] as? String, !text.isEmpty {
                 if e["delivery"] as? String == "text", let id = e["requestId"] as? String {
@@ -758,6 +783,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         case "violet.build":
             let id = e["id"] as? Int ?? 0
             let request = e["request"] as? String ?? ""
+            buildOrigins[id] = currentTurnOrigin
             onBuild(id, request)
 
         case "watch.error":
@@ -861,10 +887,12 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
                     sendJSON(["type": "session.input_audio.mute"])
                 }
                 onBus(["kind": "ready", "seconds": "0", "backend": "bro", "model": "Muted",
-                       "stateLabel": "Bro is muted — tap Moto orb to unmute"])
+                       "stateLabel": "Bro is muted — tap Violet orb to unmute"])
                 onStateChange()
             }
         } else {
+            currentTurnOrigin = .phone
+            suppressDownlinkForMacText = false
             let wasMuted = isMuted
             isMuted = false
             if task == nil && !connecting {
@@ -880,6 +908,29 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         }
     }
 
+    func setSpeakMacReplies(_ enabled: Bool) {
+        speakMacReplies = enabled
+        if currentTurnOrigin == .macText {
+            suppressDownlinkForMacText = !enabled
+            if !enabled && (speaking || !downlinkBuffer.isEmpty) {
+                downlinkFlushWork?.cancel()
+                downlinkFlushWork = nil
+                speakerReleaseWork?.cancel()
+                speakerReleaseWork = nil
+                downlinkBuffer.removeAll(keepingCapacity: true)
+                downlinkPrebuffered = false
+                downlinkHangover = 0
+                resetDownlinkDSP()
+                speaking = false
+                segment &+= 1
+                flushAssistantTurnIfNeeded(interrupted: true)
+                onControl(["type": "stop"])
+                emitStatus("listening")
+                onStateChange()
+            }
+        }
+    }
+
     func client(_ msg: [String: Any]) {
         if msg["type"] as? String == "stopped" || msg["type"] as? String == "drained" {
             if speaking {
@@ -890,16 +941,20 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         }
     }
 
-    func text(_ t: String) {
+    func text(_ t: String, origin: TurnOrigin) {
         guard !stopped else { return }
         let trimmed = t.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        silentTranscriptFlushWork?.cancel()
+        silentTranscriptFlushWork = nil
         flushAssistantTurnIfNeeded()
         lastRole = "user"
         userBuffer = ""
+        currentTurnOrigin = origin
+        suppressDownlinkForMacText = (origin == .macText && !speakMacReplies)
         suppressDownlinkUntilNextTurn = false
         suppressedSilentChunks = 0
-        onBus(["kind": "user_turn", "text": trimmed])
+        onBus(["kind": "user_turn", "text": trimmed, "origin": origin.rawValue])
         onBus(["kind": "status", "state": "thinking"])
         onStateChange()
         textRepliesPending += 1
@@ -947,6 +1002,9 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
     }
 
     func buildDone(_ task: Int, status: String, result: String) {
+        let origin = buildOrigins.removeValue(forKey: task) ?? currentTurnOrigin
+        currentTurnOrigin = origin
+        suppressDownlinkForMacText = (origin == .macText && !speakMacReplies)
         sendJSON(["type": "violet.build_done", "id": task, "status": status, "result": result])
     }
 

@@ -61,6 +61,16 @@ struct AppExecutionCapability {
 enum PhoneAppCatalog {
     /// Exact built-in ordering from `apps/open/home/src/ui.rs`.
     static let builtInOrder = ["ladybird", "agent", "music", "bitchat", "settings"]
+    /// Internal/system packages that are not user-launchable custom apps.
+    static let internalPackages: Set<String> = ["python", "home", "bitchat", "violetfont"]
+
+    /// Whether a `PhoneApp` entry represents a dynamically installed custom app from the phone's package store
+    /// (as opposed to a built-in ROM app or an internal runtime package such as `python` or `violetfont`).
+    static func isInstalledCustomApp(_ app: PhoneApp) -> Bool {
+        let name = app.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !name.isEmpty, !app.builtIn, !internalPackages.contains(name) else { return false }
+        return app.bytes != nil
+    }
 
     static func displayLabel(for app: PhoneApp) -> String {
         switch app.name {
@@ -158,13 +168,15 @@ enum PhoneAppCatalog {
     }
 
     /// Combine `/apps/.home` listing (`list_apps`) and `installed` catalog (`apps`).
+    /// When `installedKnown` is true, any app present in `homeApps` but absent from `installed` is a built-in ROM app.
     static func merge(
         homeApps: [(package: String, label: String)],
         installed: [(name: String, title: String, bytes: Int)],
-        running: Set<String>
+        running: Set<String>,
+        installedKnown: Bool = true
     ) -> [PhoneApp] {
         var installedByName: [String: (title: String, bytes: Int)] = [:]
-        for item in installed where item.name != "python" && item.name != "home" && item.name != "bitchat" {
+        for item in installed where !internalPackages.contains(item.name.lowercased()) {
             installedByName[item.name] = (item.title, item.bytes)
         }
 
@@ -173,15 +185,15 @@ enum PhoneAppCatalog {
 
         for (pkg, label) in homeApps {
             let name = pkg.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !name.isEmpty, name != "home", name != "bitchat", seen.insert(name).inserted else { continue }
+            guard !name.isEmpty, !internalPackages.contains(name.lowercased()), seen.insert(name).inserted else { continue }
             let inst = installedByName[name]
             let title = label.isEmpty ? (inst?.title ?? name) : label
-            let isBuiltIn = inst == nil && builtInOrder.contains(name)
+            let isBuiltIn = inst == nil && (installedKnown || builtInOrder.contains(name))
             ordered.append((name, title, inst?.bytes, isBuiltIn))
         }
 
         for item in installed {
-            guard item.name != "python", item.name != "home", item.name != "bitchat",
+            guard !internalPackages.contains(item.name.lowercased()),
                   seen.insert(item.name).inserted else { continue }
             ordered.append((item.name, item.title.isEmpty ? item.name : item.title, item.bytes, false))
         }

@@ -16,19 +16,30 @@ final class Emulator: ObservableObject {
     /// where the frame sits in guest RAM (0x79450000 in the guest, RAM from 0x40000000)
     private static let frameOffset: off_t = 0x7945_0000 - 0x4000_0000
 
+    private static let ramSize: off_t = 1024 * 1024 * 1024
+
     @Published private(set) var state: State = .off
     @Published private(set) var frame: CGImage?
 
     private var process: Process?
     private var folder: URL?
+    private var ramPath: String?
     private var touches: FileHandle?
+    private var netRelay: EmulatorNetRelay?
     private var map: UnsafeMutableRawPointer?
     private var mapLength = 0
     private var timer: Timer?
     private var lastSeq: UInt32 = .max
     private var lastFull = Date.distantPast
     private var stopping = false
+    private var awaitingProvisioning = false
+    private var launchGeneration = 0
     private var lastWritten = Date.distantPast
+
+    /// Bundled read-only emulator shipped inside the app (`Contents/Resources/Emulator` + `Contents/Helpers/emulator`).
+    var bundled: BundledEmulatorSource? {
+        BundledEmulatorSource.discover()
+    }
 
     /// A VioletOS checkout with the emulator built (build/sel4/qemu-aarch64): VIOLET_EMULATOR_ROOT, the one you chose,
     /// or the local checkout if this app is running from one.
@@ -57,7 +68,144 @@ final class Emulator: ObservableObject {
 
     func start() {
         guard !on else { return }
+        if let source = bundled {
+            startBundled(source)
+            return
+        }
         guard let root else { state = .missing; return }
+        startFromCheckout(root)
+    }
+
+    /// Launch the self-contained bundled QEMU + VioletOS image directly (zero Python, zero Homebrew,
+    /// zero repo checkout; bundle resources stay strictly read-only, writable disk lives in Application Support).
+    private func startBundled(_ source: BundledEmulatorSource) {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("violet-emulator-\(UUID().uuidString.prefix(8))")
+        do {
+            let storage = try EmulatorStorage(supportDirectory: AppDelegate.shared.support).prepare()
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+
+            let macPubHex = AppDelegate.shared.identity.publicKey.rawRepresentation.hex
+            let existingState = EmulatorProvisioner.loadState(in: storage.directory)
+            let needsProvisioning = AppDelegate.shared.pairingKeysAvailable
+                && (existingState == nil || existingState?.macPublicKeyHex != macPubHex)
+            if !needsProvisioning, let existingState {
+                AppDelegate.shared.registerProvisionedEmulator(publicKeyHex: existingState.emulatorPublicKeyHex)
+            }
+
+            let ramURL = dir.appendingPathComponent("guest.ram")
+            let ramFD = open(ramURL.path, O_RDWR | O_CREAT | O_EXCL, 0o600)
+            guard ramFD >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            let truncRes = ftruncate(ramFD, Self.ramSize)
+            close(ramFD)
+            guard truncRes == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+
+            let relay = EmulatorNetRelay(ramURL: ramURL, localCompanionDirectory: AppDelegate.shared.localCompanionDirectory)
+            try relay.start()
+            netRelay = relay
+
+            let qmpURL = dir.appendingPathComponent("power.sock")
+            let stdinPipe = Pipe()
+            touches = stdinPipe.fileHandleForWriting
+
+            let p = Process()
+            p.executableURL = source.qemuBinary
+            p.arguments = BundledEmulatorCommand.arguments(
+                source: source,
+                storage: storage,
+                ramURL: ramURL,
+                qmpSocketURL: qmpURL
+            )
+            p.currentDirectoryURL = storage.directory
+            p.environment = [
+                "HOME": NSHomeDirectory(),
+                "TMPDIR": fm.temporaryDirectory.path,
+                "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            ]
+            p.standardInput = stdinPipe
+            let log = dir.appendingPathComponent("log")
+            fm.createFile(atPath: log.path, contents: nil, attributes: [.posixPermissions: 0o600])
+            p.standardError = try FileHandle(forWritingTo: log)
+            p.standardOutput = FileHandle.nullDevice
+            p.terminationHandler = { [weak self] _ in
+                DispatchQueue.main.async {
+                    guard let self, self.process === p else { return }
+                    let said = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
+                    let last = said.split(separator: "\n").suffix(2).joined(separator: " ")
+                    self.teardown()
+                    self.state = self.stopping ? .off : .failed(last.isEmpty ? "The emulator stopped." : String(last.prefix(200)))
+                    self.stopping = false
+                }
+            }
+            try p.run()
+            launchGeneration += 1
+            let gen = launchGeneration
+            process = p
+            folder = dir
+            ramPath = ramURL.path
+            awaitingProvisioning = needsProvisioning
+            state = .starting
+            stopping = false
+            AppDelegate.shared.setEmulatorActive(true)
+            timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] _ in self?.tick() }
+
+            if needsProvisioning {
+                let desired = EmulatorProvisioner.makeState(existing: existingState, macPublicKeyHex: macPubHex)
+                let macName = Host.current().localizedName ?? "Mac"
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    let isCancelled: () -> Bool = {
+                        guard let self else { return true }
+                        return DispatchQueue.main.sync { self.launchGeneration != gen || self.stopping }
+                    }
+                    NSLog("Violet emulator: provisioning virtual Wi-Fi (%@) and local Mac pairing", desired.wifiSSID)
+                    let wifiOK = EmulatorProvisioner.pushData(
+                        ramURL: ramURL,
+                        name: "data/networks",
+                        data: EmulatorProvisioner.networksPayload(ssid: desired.wifiSSID),
+                        cancelled: isCancelled
+                    )
+                    let agentOK = wifiOK && EmulatorProvisioner.pushData(
+                        ramURL: ramURL,
+                        name: "data/agent",
+                        data: EmulatorProvisioner.agentPayload(state: desired, macName: macName),
+                        cancelled: isCancelled
+                    )
+                    if wifiOK && agentOK {
+                        // Allow runtime/open/data.rs async flush to commit /data/networks and /data/agent to disk.
+                        Thread.sleep(forTimeInterval: 1.5)
+                        try? EmulatorProvisioner.saveState(desired, in: storage.directory)
+                        DispatchQueue.main.async {
+                            guard let self, self.launchGeneration == gen, !self.stopping else { return }
+                            NSLog("Violet emulator: provisioning saved; rebooting into paired session")
+                            AppDelegate.shared.registerProvisionedEmulator(publicKeyHex: desired.emulatorPublicKeyHex)
+                            let oldProcess = self.process
+                            self.process = nil
+                            oldProcess?.terminationHandler = nil
+                            try? self.touches?.close()
+                            self.touches = nil
+                            if oldProcess?.isRunning == true {
+                                oldProcess?.terminate()
+                                oldProcess?.waitUntilExit()
+                            }
+                            self.teardown(deactivateHost: false)
+                            self.startBundled(source)
+                        }
+                    } else {
+                        NSLog("Violet emulator: first-boot provisioning skipped or timed out (wifi=%d agent=%d)", wifiOK ? 1 : 0, agentOK ? 1 : 0)
+                        DispatchQueue.main.async {
+                            guard let self, self.launchGeneration == gen else { return }
+                            self.awaitingProvisioning = false
+                        }
+                    }
+                }
+            }
+        } catch {
+            teardown()
+            state = .failed("The emulator couldn’t start: \(error.localizedDescription)")
+        }
+    }
+
+    private func startFromCheckout(_ root: URL) {
         let fm = FileManager.default
         // the emulator finds this app through build/local-companion in its own checkout (tools/net_relay.py): when
         // it runs from another checkout (or clean-Mac Application Support), point that folder at this app's.
@@ -120,10 +268,14 @@ final class Emulator: ObservableObject {
                 }
             }
             try p.run()
+            launchGeneration += 1
             process = p
             folder = dir
+            ramPath = nil
+            awaitingProvisioning = false
             state = .starting
             stopping = false
+            AppDelegate.shared.setEmulatorActive(true)
             timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] _ in self?.tick() }
         } catch {
             teardown()
@@ -132,7 +284,11 @@ final class Emulator: ObservableObject {
     }
 
     func stop() {
-        guard let process else { state = .off; return }
+        guard let process else {
+            teardown()
+            state = .off
+            return
+        }
         stopping = true
         try? touches?.close()
         touches = nil
@@ -148,7 +304,7 @@ final class Emulator: ObservableObject {
             let py = max(0, min(Self.height - 1, Int(y * Double(Self.height))))
             report = [9, UInt8(px >> 4), UInt8(py >> 4), UInt8(((px & 15) << 4) | (py & 15)), 1, 1]
         }
-        touches.write(Data(report))
+        try? touches.write(contentsOf: Data(report))
     }
 
     /// Choose a VioletOS checkout that has the emulator built.
@@ -179,10 +335,15 @@ final class Emulator: ObservableObject {
     // MARK: the frame
 
     private func tick() {
+        if awaitingProvisioning { return }
         if map == nil { attach() }
         guard let map else { return }
         let dirty = map.advanced(by: Self.pitch * Self.height).assumingMemoryBound(to: UInt32.self)
-        let seq = dirty[0] == 0x5452_4944 ? dirty[3] : 0
+        let hasDirtyMagic = dirty[0] == 0x5452_4944
+        if state == .starting && !hasDirtyMagic && !hasVisiblePixels(in: map) {
+            return
+        }
+        let seq = hasDirtyMagic ? dirty[3] : 0
         // a frame when the guest says rows changed, and every half second anyway
         guard seq != lastSeq || Date().timeIntervalSince(lastFull) > 0.5 else { return }
         lastSeq = seq
@@ -203,10 +364,30 @@ final class Emulator: ObservableObject {
         }
     }
 
-    /// Maps the frame once the viewer script has said where the guest's RAM is.
+    private func hasVisiblePixels(in map: UnsafeMutableRawPointer) -> Bool {
+        let totalWords = (Self.pitch * Self.height) / MemoryLayout<UInt32>.size
+        let words = map.assumingMemoryBound(to: UInt32.self)
+        // Sample across the framebuffer in O(1) (~1100 words) to detect first drawn content.
+        var i = 0
+        while i < totalWords {
+            if (words[i] & 0x00FF_FFFF) != 0 { return true }
+            i += 1024
+        }
+        return false
+    }
+
+    /// Maps the frame once the RAM file path is known (immediately for bundled, or once the viewer script reports it).
     private func attach() {
-        guard let folder, let path = try? String(contentsOf: folder.appendingPathComponent("ram-path"), encoding: .utf8),
-              !path.isEmpty else { return }
+        let path: String
+        if let direct = ramPath {
+            path = direct
+        } else if let folder,
+                  let reported = try? String(contentsOf: folder.appendingPathComponent("ram-path"), encoding: .utf8),
+                  !reported.isEmpty {
+            path = reported
+        } else {
+            return
+        }
         let fd = open(path, O_RDWR)
         guard fd >= 0 else { return }
         defer { close(fd) }
@@ -217,17 +398,25 @@ final class Emulator: ObservableObject {
         mapLength = length
     }
 
-    private func teardown() {
+    private func teardown(deactivateHost: Bool = true) {
         timer?.invalidate()
         timer = nil
+        netRelay?.stop()
+        netRelay = nil
         if let map { munmap(map, mapLength) }
         map = nil
+        frame = nil
         try? touches?.close()
         touches = nil
         process = nil
+        ramPath = nil
+        awaitingProvisioning = false
         if let folder { try? FileManager.default.removeItem(at: folder) }
         folder = nil
         lastSeq = .max
+        if deactivateHost {
+            AppDelegate.shared.setEmulatorActive(false)
+        }
     }
 }
 
@@ -243,7 +432,7 @@ struct PhonePanel: View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Phone").font(Violet.text(14).weight(.medium)).foregroundStyle(Violet.ink)
+                    Text("Violet").font(Violet.text(14).weight(.medium)).foregroundStyle(Violet.ink)
                     Text(line).font(Violet.text(12)).foregroundStyle(Violet.inkSoft).lineLimit(1)
                 }
                 Spacer()

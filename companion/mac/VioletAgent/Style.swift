@@ -56,15 +56,9 @@ enum Violet {
         pair(rgb(p.ink.0).withAlphaComponent(light), rgb(p.ink.1).withAlphaComponent(dark))
     }
     /// one colour, only for the talk key and where something is live: black (the default), the brand's red, or orange
-    static var live: Color {
-        switch KeyTone.current {
-        case .black: return key
-        case .red: return Color(red: 0.722, green: 0.161, blue: 0.122)      // #b8291f
-        case .orange: return Color(red: 0.925, green: 0.357, blue: 0.141)   // #ec5b24
-        }
-    }
+    static var live: Color { KeyTone.current.fill }
     /// what stands on the talk key
-    static var onLive: Color { KeyTone.current == .black ? onKey : .white }
+    static var onLive: Color { KeyTone.current.onFill }
 
     // shapes: the liquid look rounds them (neo cards 24, ChatGPT's composer 28); the Violet look keeps them tight
     static var card: CGFloat { Look.current == .violet ? 8 : 24 }
@@ -288,6 +282,16 @@ enum KeyTone: String, CaseIterable, Identifiable {
     case black, red, orange
     var id: String { rawValue }
     var name: String { rawValue.capitalized }
+    /// the key in this colour (settings show all three)
+    var fill: Color {
+        switch self {
+        case .black: return Violet.key
+        case .red: return Color(red: 0.722, green: 0.161, blue: 0.122)      // #b8291f
+        case .orange: return Color(red: 0.925, green: 0.357, blue: 0.141)   // #ec5b24
+        }
+    }
+    /// what stands on it
+    var onFill: Color { self == .black ? Violet.onKey : .white }
     static var current: KeyTone { KeyTone(rawValue: UserDefaults.standard.string(forKey: "keyTone") ?? "") ?? .black }
 }
 

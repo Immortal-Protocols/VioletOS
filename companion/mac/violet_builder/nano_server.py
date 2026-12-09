@@ -2,9 +2,18 @@
 (default 'none' for <10s app builds and low-latency voice) and per-request reasoning_effort."""
 from __future__ import annotations
 
+import json
 import os
 import sys
 from pathlib import Path
+
+
+def _is_quantized_checkpoint(checkpoint) -> bool:
+    try:
+        config = json.loads((Path(checkpoint) / "config.json").read_text())
+    except Exception:
+        return False
+    return bool(config.get("quantization") or config.get("quantization_config"))
 
 
 def main() -> int:
@@ -30,6 +39,22 @@ def main() -> int:
     import inkling_adapter  # type: ignore
 
     inkling_adapter.EFFORT = effort
+
+    orig_native_command = inkling_adapter.native_command
+
+    def patched_native_command(binary, checkpoint, context, **kwargs):
+        command = orig_native_command(binary, checkpoint, context, **kwargs)
+        if _is_quantized_checkpoint(checkpoint):
+            has_override = any(
+                arg.startswith("bf16_linear_tile=")
+                for i, arg in enumerate(command)
+                if i > 0 and command[i - 1] == "--knob"
+            )
+            if not has_override:
+                command = [*command, "--knob", "bf16_linear_tile=false"]
+        return command
+
+    inkling_adapter.native_command = patched_native_command
 
     # When EFFORT == "none" and no tools are declared (pure chat or single-shot codegen),
     # force-prefill `<|message_model|><|content_text|>` so Inkling skips `<|content_thinking|>`

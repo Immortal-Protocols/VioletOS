@@ -59,6 +59,32 @@ enum MultiPhoneStoreHost {
         try fm.createSymbolicLink(at: iconsB.appendingPathComponent("portrait.jpg"),
                                   withDestinationURL: iconsA.appendingPathComponent("portrait.jpg"))
         precondition(PhoneAppCatalog.customIconURL(for: app.name, in: iconsB) == nil)
+        // Legacy Moto model names in existing pairings migrate in place without re-pairing.
+        let charlie = String(repeating: "c", count: 64)
+        let dave = String(repeating: "d", count: 64)
+        let legacyModels: [String: Any] = [
+            "seed": alice,
+            "phones": [
+                ["key": alice, "name": "Moto G Pure", "relay": "https://relay.chariots.sh"],
+                ["key": bob, "name": "Moto G Play (2024)", "relay": "https://relay.chariots.sh", "label": "Jordan"],
+                ["key": charlie, "name": "Motorola XT2413-2", "relay": "https://relay.chariots.sh"],
+                ["key": dave, "name": "VioletOS emulator", "relay": "http://127.0.0.1:8787"],
+            ],
+        ]
+        var migrated = try JSONDecoder().decode(Saved.self, from: JSONSerialization.data(withJSONObject: legacyModels))
+        precondition(migrated.migrateLegacyNames() == true)
+        precondition(migrated.migrateLegacyNames() == false)
+        precondition(migrated.phones[0].name == "Violet phone" && migrated.phones[0].displayName == "Violet phone")
+        precondition(migrated.phones[1].name == "Violet phone" && migrated.phones[1].displayName == "Jordan")
+        precondition(migrated.phones[2].name == "Violet phone" && migrated.phones[2].displayName == "Violet phone")
+        precondition(migrated.phones[3].name == "VioletOS emulator" && migrated.phones[3].displayName == "VioletOS emulator")
+        // Normalized names also hold on incoming legacy handshakes / pairings.
+        precondition(PairedPhone.normalizedName("Moto") == "Violet phone")
+        precondition(PairedPhone.normalizedName("Moto G Pure (XT2163DL)") == "Violet phone")
+        precondition(PairedPhone.normalizedName("Moto G Play 2024") == "Violet phone")
+        precondition(PairedPhone.normalizedName("Violet phone") == "Violet phone")
+        let updatedExisting = migrated.paired(PairedPhone(key: alice, name: "Moto G Pure", relay: "https://relay.chariots.sh"))
+        precondition(updatedExisting.name == "Violet phone" && updatedExisting.displayName == "Violet phone")
         print("Multi-phone store, preferences and private profile migration passed")
     }
 }

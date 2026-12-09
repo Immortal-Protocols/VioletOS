@@ -107,7 +107,10 @@ enum LocalModelsStatusHost {
         precondition(inkling.submodels.count == 2)
 
         let vad = entry("voice-vad", in: models)
-        precondition(vad.state == .running && vad.isLoaded && vad.identifier == "mlx-community/silero-vad")
+        precondition(vad.state == .ready && vad.isLoaded && vad.identifier == "mlx-community/silero-vad")
+        input.speech.hearingSpeech = true
+        let detecting = entry("voice-vad", in: LocalModelInventory.build(input))
+        precondition(detecting.state == .running && detecting.activeTask == "Speech detected")
 
         let streamASR = entry("voice-asr-stream", in: models)
         precondition(streamASR.state == .ready && streamASR.isLoaded && streamASR.identifier == "mlx-community/nemotron-3.5-asr-streaming-0.6b")
@@ -246,7 +249,7 @@ enum LocalModelsStatusHost {
     }
 
     private static func testModelActionsAndInklingInstaller() throws {
-        // 1. Missing voice models + missing Inkling + missing Locomo -> Install / Import actions
+        // 1. Missing voice models + missing Inkling + missing Locomo -> Install actions
         var missing = LocalModelsInput()
         missing.speech.modelsDownloaded = false
         missing.speech.modelSetupEnabled = true
@@ -255,8 +258,8 @@ enum LocalModelsStatusHost {
         missing.inkling.runtimeInstalled = false
         missing.locomo.appInstalled = false
         let missingEntries = LocalModelInventory.build(missing)
-        precondition(entry("inkling-llm", in: missingEntries).action == .importInkling)
-        precondition(entry("inkling-llm", in: missingEntries).secondaryAction == .openInklingFolder)
+        precondition(entry("inkling-llm", in: missingEntries).action == .installInkling)
+        precondition(entry("inkling-llm", in: missingEntries).secondaryAction == nil)
         precondition(entry("voice-vad", in: missingEntries).action == .installVoiceModels)
         precondition(entry("voice-asr-stream", in: missingEntries).action == .installVoiceModels)
         precondition(entry("voice-asr-final", in: missingEntries).action == .installVoiceModels)
@@ -325,7 +328,7 @@ enum LocalModelsStatusHost {
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: nanoBin.path)
         try Data("# adapter".utf8).write(to: srcRuntime.appendingPathComponent("tools/inkling_adapter.py"))
         let part2 = try InklingAssetInstaller.install(from: srcRuntime, appSupport: appSupport)
-        precondition(part2.importedComponents == ["nanoattention-0.3.4"])
+        precondition(part2.importedComponents == [InklingAssetProbe.runtimeDirectoryName])
         precondition(part2.isComplete && part2.inspection.checkpointLabel == "inkling-2-mini-test")
     }
 
@@ -339,7 +342,7 @@ enum LocalModelsStatusHost {
         let inklingDir = root.appendingPathComponent("Violet Agent/Inkling", isDirectory: true)
         let ckpt = inklingDir.appendingPathComponent("checkpoint", isDirectory: true)
         let draft = inklingDir.appendingPathComponent("draft", isDirectory: true)
-        let runtimeTools = inklingDir.appendingPathComponent("nanoattention-0.3.4/tools", isDirectory: true)
+        let runtimeTools = inklingDir.appendingPathComponent("\(InklingAssetProbe.runtimeDirectoryName)/tools", isDirectory: true)
         try fm.createDirectory(at: ckpt, withIntermediateDirectories: true)
         try fm.createDirectory(at: draft, withIntermediateDirectories: true)
         try fm.createDirectory(at: runtimeTools, withIntermediateDirectories: true)
@@ -347,7 +350,7 @@ enum LocalModelsStatusHost {
             .write(to: ckpt.appendingPathComponent("config.json"))
         try Data("stub".utf8).write(to: draft.appendingPathComponent("model.safetensors"))
         try Data("# adapter".utf8).write(to: runtimeTools.appendingPathComponent("inkling_adapter.py"))
-        let nanoBin = inklingDir.appendingPathComponent("nanoattention-0.3.4/nano")
+        let nanoBin = inklingDir.appendingPathComponent("\(InklingAssetProbe.runtimeDirectoryName)/nano")
         try Data("#!/bin/sh\n".utf8).write(to: nanoBin)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: nanoBin.path)
 
@@ -404,15 +407,13 @@ enum LocalModelsStatusHost {
         ])
         precondition(entry("voice-tts", in: merged).state == .running)
         precondition(entry("violet-shield", in: merged).state == .running)
-        precondition(entry("voice-vad", in: merged).state == .running)
+        precondition(entry("voice-vad", in: merged).state == .ready)
 
         let summary = LocalModelsSummary(entries: merged)
-        // Inkling (running) + Silero VAD (running) + Phonon TTS (running) + Shield (running) = 4 running;
-        // Nemotron + Parakeet + Smart-Turn are loaded & ready -> 7 loaded total.
-        precondition(summary.runningCount == 4, "expected 4 running, got \(summary.runningCount)")
+        // Inkling, Phonon TTS, and Shield are running. The other speech models are loaded and ready.
+        precondition(summary.runningCount == 3, "expected 3 running, got \(summary.runningCount)")
         precondition(summary.loadedCount == 7, "expected 7 loaded, got \(summary.loadedCount)")
-        precondition(summary.shortLabel == "4 running · 7 loaded", "got \(summary.shortLabel)")
-        precondition(summary.runningNamesSummary?.contains("+1") == true, "got \(String(describing: summary.runningNamesSummary))")
+        precondition(summary.shortLabel == "3 running · 7 loaded", "got \(summary.shortLabel)")
     }
 
     private static func testPurposeGrouping() throws {

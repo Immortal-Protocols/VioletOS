@@ -26,6 +26,11 @@ final class MacChat: ObservableObject {
     @Published private(set) var streaming: String?
     @Published private(set) var thinking: Date?
     @Published private(set) var status: Status = .off
+    /// The sign-in opened from here: open in the browser, or ended without signing in.
+    enum SignInPhase: Equatable { case idle, waiting, failed }
+    @Published private(set) var signInPhase: SignInPhase = .idle
+    /// ChatGPT made up for previews and tests: nothing is started and no Terminal opens
+    private let fixture = ChatGPTFixture.from(ProcessInfo.processInfo.environment)
     @Published var queued: [QueuedMessage] = []
     /// the line whose stream just ended, so it takes the streamed words' place without a transition
     @Published private(set) var settledID: String?
@@ -164,6 +169,14 @@ final class MacChat: ObservableObject {
         case .starting, .ready: return
         default: break
         }
+        if let fixture {
+            switch fixture {
+            case .signedIn: account = "you@example.com"; status = .ready
+            case .missing: status = .failed("Codex isn’t on this Mac, so ChatGPT can’t answer here.")
+            default: if status != .ready { account = nil; status = .signIn }
+            }
+            return
+        }
         guard let binary = Codex.cloudBinary() else {
             status = .failed("Codex isn’t on this Mac, so ChatGPT can’t answer here.")
             return
@@ -260,7 +273,10 @@ final class MacChat: ObservableObject {
     }
 
     /// whether ChatGPT can answer here (Codex is on this Mac)
-    static var available: Bool { Codex.cloudBinary() != nil }
+    static var available: Bool {
+        if let fixture = ChatGPTFixture.from(ProcessInfo.processInfo.environment) { return fixture != .missing }
+        return Codex.cloudBinary() != nil
+    }
 
     func send(_ text: String) {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -317,6 +333,7 @@ final class MacChat: ObservableObject {
     func signOut() {
         codex?.stop()
         codex = nil
+        if fixture != nil { account = nil; status = .signIn; return }
         guard let binary = Codex.cloudBinary() else { return }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: binary)
@@ -332,19 +349,66 @@ final class MacChat: ObservableObject {
 
     /// `codex login` in Terminal, with the app's Codex home; when it ends well, ChatGPT starts.
     func signIn() {
-        guard let binary = Codex.cloudBinary() else { return }
+        // asked again while one is open (its browser tab was lost): that one ends and a new one starts
+        if signInPhase == .waiting { cancelSignIn() }
+        if let fixture {
+            signInPhase = .waiting
+            guard [.succeeds, .cancels, .fails].contains(fixture) else { return }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                guard let self, self.signInPhase == .waiting else { return }
+                if fixture == .succeeds {
+                    AppDelegate.shared.onboarding.connectedChatGPT()
+                    self.signInPhase = .idle
+                    self.account = "you@example.com"
+                    self.status = .ready
+                } else {
+                    self.signInPhase = fixture == .fails ? .failed : .idle
+                }
+            }
+            return
+        }
+        guard let binary = Codex.cloudBinary() else { signInPhase = .failed; return }
         let login = CodexLogin(home: codexHome, binary: binary)
-        guard let command = try? login.terminalCommand() else { return }
+        try? login.prepare()
+        guard let command = try? login.terminalCommand() else { signInPhase = .failed; return }
         signingIn = command
+        signInPhase = .waiting
         NSWorkspace.shared.open(command.script)
         poll?.invalidate()
+        // a sign-in nobody finishes (the Terminal window closed, the browser tab left) does not wait for ever
+        let deadline = Date().addingTimeInterval(15 * 60)
         poll = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] t in
-            guard let self, let command = self.signingIn, let status = command.exitStatus else { return }
+            guard let self, let command = self.signingIn else { t.invalidate(); return }
+            guard let status = command.exitStatus else {
+                if Date() > deadline { self.cancelSignIn(); self.signInPhase = .failed }
+                return
+            }
             t.invalidate()
             command.cleanUp()
             self.signingIn = nil
-            if status == 0 { self.status = .off; self.start() }
+            if status == 0 {
+                self.signInPhase = .idle
+                self.status = .off
+                AppDelegate.shared.onboarding.connectedChatGPT()
+                self.start()
+            } else {
+                // 130: the user stopped it (here or in Terminal), which is not a failure to report
+                self.signInPhase = status == 130 ? .idle : .failed
+            }
         }
+    }
+
+    /// Stops a sign-in that is open (its Terminal script ends when it sees the cancel file).
+    func cancelSignIn() {
+        poll?.invalidate()
+        poll = nil
+        if let command = signingIn {
+            try? command.cancel()
+            // the script reads the cancel file within a second or two; then its folder goes
+            DispatchQueue.main.asyncAfter(deadline: .now() + 5) { command.cleanUp() }
+        }
+        signingIn = nil
+        signInPhase = .idle
     }
 
     // MARK: building without a phone
@@ -370,6 +434,8 @@ final class MacChat: ObservableObject {
         var fixes = 0
         /// on a phone at the end
         var installed = false
+        /// paired phone key this build belongs to (nil when started before a phone was paired)
+        var phoneKey: String? = nil
     }
 
     @Published private(set) var builds: [MacBuild] = []
@@ -378,7 +444,7 @@ final class MacChat: ObservableObject {
     /// installs a checked app on a paired phone: name, title, the folder it was written in, and the answer
     typealias Installer = (_ name: String, _ title: String, _ folder: URL, _ done: @escaping (Bool, String) -> Void) -> Void
 
-    func build(title: String, brief: String, install: Installer? = nil) {
+    func build(title: String, brief: String, phoneKey: String? = nil, install: Installer? = nil) {
         guard !builds.contains(where: { $0.title == title && $0.status == .running }) else { return }
         guard let binary = Codex.cloudBinary() else { status = .failed("Codex isn’t on this Mac, so nothing can be written here."); return }
         let id = UUID().uuidString
@@ -400,6 +466,7 @@ final class MacChat: ObservableObject {
         }
         var b = MacBuild(id: id, title: title, brief: brief, started: Date(), folder: folder)
         b.name = name
+        b.phoneKey = phoneKey
         builds.append(b)
         installers[id] = install
         let login = CodexLogin(home: codexHome, binary: binary)
@@ -586,11 +653,17 @@ final class MacChat: ObservableObject {
     private var handed: Set<String> = []
 
     /// Installs the apps checked here before a phone was paired, once each.
-    func handOff(_ install: @escaping Installer) {
-        for b in builds where b.status == .done && !b.installed && !handed.contains(b.id) {
+    func handOff(_ install: @escaping Installer, phoneKey: String? = nil) {
+        for b in builds where b.status == .done && !b.installed && !handed.contains(b.id)
+            && (b.phoneKey == nil || b.phoneKey == phoneKey) {
             handed.insert(b.id)
             let id = b.id
-            updateBuild(id) { $0.detail = "Putting it on your phone"; $0.status = .running; $0.position = 3.6 }
+            updateBuild(id) {
+                $0.detail = "Putting it on your phone"
+                $0.status = .running
+                $0.position = 3.6
+                if let phoneKey { $0.phoneKey = phoneKey }
+            }
             install(b.name, b.title, b.folder) { [weak self] ok, text in
                 DispatchQueue.main.async {
                     self?.updateBuild(id) { b in
@@ -626,10 +699,17 @@ final class MacChat: ObservableObject {
     }
 
     /// The conversation's items, for the view.
-    var items: [ConversationItem] {
+    var items: [ConversationItem] { items(forPhoneKey: nil) }
+
+    /// The conversation's items scoped to a selected paired phone (or unpaired when `phoneKey == nil`).
+    func items(forPhoneKey phoneKey: String?) -> [ConversationItem] {
+        let scopedBuilds = builds.filter { b in
+            guard let key = b.phoneKey else { return true }
+            return key == phoneKey
+        }
         // only the latest proposal of each app stands in the chat, and none once that app is being built
         let latest = Dictionary(lines.compactMap { l in l.proposal.map { ($0, l.id) } }, uniquingKeysWith: { _, b in b })
-        let building = Set(builds.map(\.title))
+        let building = Set(scopedBuilds.map(\.title))
         var out: [ConversationItem] = []
         for l in lines {
             out.append(ConversationItem(id: l.id, at: l.at, kind: .message(user: l.user, text: l.text, linkURL: nil, linkLabel: nil)))
@@ -640,7 +720,7 @@ final class MacChat: ObservableObject {
                 out.append(ConversationItem(id: l.id + "-build", at: l.at.addingTimeInterval(0.001), kind: .proposal(title: title, brief: l.brief ?? title)))
             }
         }
-        for b in builds {
+        for b in scopedBuilds {
             var card = BuildCardState(title: b.title, status: b.status, position: b.position, detail: b.detail, steps: b.steps,
                                       seconds: b.status == .running ? nil : Date().timeIntervalSince(b.started),
                                       started: b.status == .running ? b.started : nil, canStop: b.status == .running,
@@ -648,6 +728,7 @@ final class MacChat: ObservableObject {
             card.code = b.code.isEmpty ? nil : Self.unfenced(b.code)
             card.installed = b.installed
             card.appName = b.name
+            card.deviceID = b.phoneKey
             // the checked app, as ./build wrote it (the program with its manifest): one file a friend can install
             let built = b.folder.appendingPathComponent("target/python/\(b.name)")
             if b.status == .done, FileManager.default.fileExists(atPath: built.path) { card.file = built }
@@ -661,8 +742,21 @@ final class MacChat: ObservableObject {
 struct MacConversation: View {
     @ObservedObject var chat: MacChat
     @StateObject private var chats = ChatStore(folder: AppDelegate.shared.support.appendingPathComponent("mac-chat"))
+    @ObservedObject private var onboarding = AppDelegate.shared.onboarding
+    @ObservedObject private var host = AppDelegate.shared
     @State private var draft = ""
     let pair: () -> Void
+
+    /// Local models alone were chosen at setup: ChatGPT does not answer here, and nothing asks for it. What stands
+    /// in the chat's place is the wait: the download, then a phone (or the emulator) for the local chat to run through.
+    private var localWait: (hint: String, fix: (label: String, run: () -> Void))? {
+        guard onboarding.record.path == .local else { return nil }
+        if host.modelInstallSnapshot.localVoiceGroup.phase.isTerminalReady {
+            return (LocalWait.needsPhone, (LocalWait.startEmulator, { ShellRouter.shared.pending = .emulator }))
+        }
+        let wait = LocalWait.waiting(host.modelInstallSnapshot)
+        return (wait.hint, (wait.label, { ShellRouter.shared.pending = .models }))
+    }
 
     var body: some View {
         AgentShell(state: state, actions: actions, chats: chats, draft: $draft, phone: nil, pair: pair) {
@@ -676,8 +770,28 @@ struct MacConversation: View {
         var s = ConversationState()
         s.phoneName = "this Mac"
         s.online = true
-        s.canCompose = chat.status != .signIn
-        s.composeHint = "Sign in to ChatGPT to talk here."
+        if !MacChat.available {
+            s.canCompose = false
+            s.composeHint = "ChatGPT is unavailable on this Mac. Set up local models in Settings → Models."
+        } else if case .failed(let why) = chat.status {
+            s.canCompose = false
+            s.composeHint = why
+        } else if chat.status == .ready {
+            s.canCompose = true
+            s.composeHint = ""
+        } else if chat.status == .signIn {
+            s.canCompose = false
+            s.composeHint = "Sign in to ChatGPT to talk here."
+        } else {
+            s.canCompose = false
+            s.composeHint = "Connecting to ChatGPT…"
+        }
+        s.chatReady = chat.status == .ready
+        if let localWait {
+            s.canCompose = false
+            s.chatReady = false
+            s.composeHint = localWait.hint
+        }
         s.items = chat.items
         s.streaming = chat.streaming
         s.live = chat.thinking.map { LiveRun(detail: "Thinking", started: $0, steps: []) }
@@ -689,6 +803,12 @@ struct MacConversation: View {
         s.models = [ModelChoice(id: "chatgpt", name: "ChatGPT", line: "Answers on your ChatGPT plan.", selected: true)]
         s.modelOptions = ModelOptions(models: chat.pickerModels, pick: { chat.choose(model: $0) })
         s.thinking = chat.thinkingChoice
+        if localWait != nil {
+            // local models alone were chosen: the picker names them, not ChatGPT
+            s.models = [ModelChoice(id: "local", name: "Local", line: "Runs on this Mac.", selected: true)]
+            s.modelOptions = nil
+            s.thinking = nil
+        }
         return s
     }
 
@@ -713,6 +833,7 @@ struct MacConversation: View {
         a.retryBuild = { id in if let b = chat.builds.first(where: { $0.id == id }) { chat.build(title: b.title, brief: b.brief) } }
         a.addModel = { if chat.status == .signIn { chat.signIn() } else { pair() } }
         if chat.status == .signIn { a.fix = ("Sign in to ChatGPT", { chat.signIn() }) }
+        if let localWait { a.fix = localWait.fix }
         return a
     }
 }

@@ -1,0 +1,1724 @@
+// Pure-Foundation local model installer state machine, structured telemetry,
+// cancellation/resume handling, Install All scope reconciliation, and injectable
+// executors for offline tests and dev previews.
+import Foundation
+
+// MARK: - Public Contract Types
+
+enum ModelInstallUnit: String, CaseIterable, Codable, Sendable {
+    case speechStack
+    case inkling
+
+    var modelIDs: [String] {
+        switch self {
+        case .inkling:
+            return ["inkling-llm"]
+        case .speechStack:
+            return ["voice-vad", "voice-asr-stream", "voice-asr-final", "voice-turn", "voice-tts"]
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case .inkling:
+            return "Inkling 2 Mini"
+        case .speechStack:
+            return "Local voice models"
+        }
+    }
+
+    static func unit(for modelID: String) -> ModelInstallUnit? {
+        switch modelID {
+        case "inkling-llm", "local-builder":
+            return .inkling
+        case "voice-vad", "voice-asr-stream", "voice-asr-final", "voice-turn", "voice-tts":
+            return .speechStack
+        default:
+            return nil
+        }
+    }
+}
+
+enum ModelInstallPhase: Equatable, Codable, Sendable {
+    case idle
+    case queued
+    case preparing
+    case downloading
+    case verifying
+    case installing
+    case readyToStart
+    case readyToUse
+    case cancelling
+    case cancelled
+    case failed(String)
+
+    var isActive: Bool {
+        switch self {
+        case .queued, .preparing, .downloading, .verifying, .installing, .cancelling:
+            return true
+        case .idle, .readyToStart, .readyToUse, .cancelled, .failed:
+            return false
+        }
+    }
+
+    var isTerminalReady: Bool {
+        switch self {
+        case .readyToStart, .readyToUse:
+            return true
+        default:
+            return false
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .idle: return "Not installed"
+        case .queued: return "Queued"
+        case .preparing: return "Preparing"
+        case .downloading: return "Downloading"
+        case .verifying: return "Verifying"
+        case .installing: return "Installing"
+        case .readyToStart: return "Ready to start"
+        case .readyToUse: return "Ready to use"
+        case .cancelling: return "Cancelling"
+        case .cancelled: return "Cancelled"
+        case .failed: return "Failed"
+        }
+    }
+
+    var failureReason: String? {
+        if case .failed(let reason) = self { return reason }
+        return nil
+    }
+}
+
+struct ModelInstallProgress: Equatable, Codable, Sendable {
+    var downloadedBytes: Int64?
+    var totalBytes: Int64?
+    var bytesPerSecond: Double?
+    var currentItem: String?
+    var completedItems: Int?
+    var totalItems: Int?
+
+    /// Non-nil only when both downloadedBytes and totalBytes (> 0) are measured.
+    /// A nil fraction signals honest indeterminate progress.
+    var fraction: Double? {
+        guard let downloadedBytes, let totalBytes, totalBytes > 0 else { return nil }
+        return min(1.0, max(0.0, Double(downloadedBytes) / Double(totalBytes)))
+    }
+
+    var percent: Int? {
+        fraction.map { Int(($0 * 100.0).rounded()) }
+    }
+
+    var formattedBytes: String? {
+        if let downloadedBytes, let totalBytes, totalBytes > 0 {
+            let clamped = min(max(0, downloadedBytes), totalBytes)
+            let doneStr = ByteCountFormatter.string(fromByteCount: clamped, countStyle: .file)
+            let totalStr = ByteCountFormatter.string(fromByteCount: totalBytes, countStyle: .file)
+            return "\(doneStr) of \(totalStr)"
+        }
+        if let downloadedBytes, downloadedBytes > 0 {
+            return ByteCountFormatter.string(fromByteCount: downloadedBytes, countStyle: .file)
+        }
+        return nil
+    }
+
+    var formattedSpeed: String? {
+        guard let bytesPerSecond, bytesPerSecond >= 1024 else { return nil }
+        let rate = ByteCountFormatter.string(fromByteCount: Int64(bytesPerSecond.rounded()), countStyle: .file)
+        return "\(rate)/s"
+    }
+}
+
+struct ModelInstallState: Equatable, Sendable {
+    let modelID: String
+    var phase: ModelInstallPhase
+    var progress: ModelInstallProgress?
+    var detail: String?
+    var errorMessage: String?
+    var hasResumableData: Bool
+    var canCancel: Bool
+    var canResume: Bool
+    var canRetry: Bool
+
+    init(
+        modelID: String,
+        phase: ModelInstallPhase = .idle,
+        progress: ModelInstallProgress? = nil,
+        detail: String? = nil,
+        errorMessage: String? = nil,
+        hasResumableData: Bool = false,
+        canCancel: Bool = false,
+        canResume: Bool = false,
+        canRetry: Bool = false
+    ) {
+        self.modelID = modelID
+        self.phase = phase
+        self.progress = progress
+        self.detail = detail
+        self.errorMessage = errorMessage
+        self.hasResumableData = hasResumableData
+        self.canCancel = canCancel
+        self.canResume = canResume
+        self.canRetry = canRetry
+    }
+}
+
+struct ModelGroupInstallState: Equatable, Sendable {
+    var phase: ModelInstallPhase = .idle
+    var activeModelID: String? = nil
+    var activeModelName: String? = nil
+    var completedCount: Int = 0
+    var totalCount: Int = 6
+    var progress: ModelInstallProgress? = nil
+    var detail: String? = nil
+    var errorMessage: String? = nil
+    var canCancel: Bool = false
+    var canResume: Bool = false
+    var canRetry: Bool = false
+}
+
+struct InstallAllScope: Equatable, Sendable {
+    static let localVoiceRequiredIDs: [String] = [
+        "inkling-llm",
+        "voice-vad",
+        "voice-asr-stream",
+        "voice-asr-final",
+        "voice-turn",
+        "voice-tts",
+    ]
+
+    static let optionalExcludedNames: [String] = ["Locomo Music"]
+
+    var requiredModelIDs: [String] = InstallAllScope.localVoiceRequiredIDs
+    var missingModelIDs: [String] = []
+    var missingModelNames: [String] = []
+    var includesInkling: Bool = false
+    var includesSpeechStack: Bool = false
+    var buttonTitle: String = "Install All"
+    var scopeSubtitle: String = ""
+    var excludedOptionalNames: [String] = InstallAllScope.optionalExcludedNames
+    var isInstalling: Bool = false
+    var canInstall: Bool = false
+    var canCancel: Bool = false
+    var canResume: Bool = false
+}
+
+struct ModelInstallAnnouncement: Equatable, Sendable {
+    let id: UUID
+    let message: String
+    let phase: ModelInstallPhase
+
+    init(id: UUID = UUID(), message: String, phase: ModelInstallPhase) {
+        self.id = id
+        self.message = message
+        self.phase = phase
+    }
+}
+
+struct ModelInstallSnapshot: Equatable, Sendable {
+    var byModelID: [String: ModelInstallState] = [:]
+    var localVoiceGroup = ModelGroupInstallState()
+    var installAllScope = InstallAllScope()
+    var activeUnit: ModelInstallUnit? = nil
+    var queuedUnits: [ModelInstallUnit] = []
+    var lastAnnouncement: ModelInstallAnnouncement? = nil
+
+    func state(for modelID: String) -> ModelInstallState? {
+        byModelID[modelID]
+    }
+}
+
+// MARK: - Runtime Inputs & Display Metadata
+
+struct ModelInstallRuntimeState: Equatable, Sendable {
+    var inklingInstalled: Bool = false
+    var inklingReady: Bool = false
+    var inklingStarting: Bool = false
+    var speechInstalled: Bool = false
+    var speechReady: Bool = false
+    var speechStarting: Bool = false
+    var speechEnabled: Bool = true
+    var modelSetupEnabled: Bool = true
+    var voiceBackendIsBro: Bool = false
+    var inklingHasPartialDownload: Bool = false
+    var speechHasPartialDownload: Bool = false
+}
+
+enum ModelInstallCatalog {
+    static let displayNames: [String: String] = [
+        "inkling-llm": "Inkling 2 Mini",
+        "voice-vad": "Silero VAD",
+        "voice-asr-stream": "Nemotron Streaming ASR",
+        "voice-asr-final": "Parakeet TDT 0.6B v3",
+        "voice-turn": "Smart-Turn v3",
+        "voice-tts": "Phonon 31M TTS",
+        "local-builder": "Local App Builder",
+        "locomo-music": "Locomo Music",
+    ]
+
+    static func displayName(for modelID: String) -> String {
+        displayNames[modelID] ?? modelID
+    }
+}
+
+// MARK: - Structured Progress Payload & Error Classification
+
+struct InstallerProgressPayload: Decodable, Equatable, Sendable {
+    var phase: String?
+    var title: String?
+    var detail: String?
+    var modelId: String?
+    var bytes: Int64?
+    var downloadedBytes: Int64?
+    var totalBytes: Int64?
+    var bytesPerSecond: Double?
+    var currentFile: String?
+    var completedFiles: Int?
+    var totalFiles: Int?
+    var completedItems: Int?
+    var totalItems: Int?
+    var step: Int?
+    var stages: Int?
+    var resumable: Bool?
+    var error: String?
+    var errorCode: String?
+
+    var effectiveDownloadedBytes: Int64? {
+        downloadedBytes ?? bytes
+    }
+
+    var effectiveCompletedItems: Int? {
+        completedItems ?? completedFiles
+    }
+
+    var effectiveTotalItems: Int? {
+        totalItems ?? totalFiles
+    }
+}
+
+enum ModelInstallErrorClassifier {
+    static func classify(
+        unit: ModelInstallUnit,
+        payload: InstallerProgressPayload?,
+        exitCode: Int32,
+        logTail: String?
+    ) -> (message: String, resumable: Bool) {
+        let resumable = payload?.resumable ?? (unit == .inkling)
+        if let msg = payload?.error?.trimmingCharacters(in: .whitespacesAndNewlines), !msg.isEmpty {
+            return (msg, resumable)
+        }
+        if let code = payload?.errorCode?.lowercased() {
+            switch code {
+            case "offline":
+                return ("Unable to reach the download server. Check your internet connection and retry.", resumable)
+            case "disk_full":
+                return ("Not enough free disk space to finish installing \(unit.displayName). Free up space and retry.", resumable)
+            case "http_error":
+                return ("The download server returned an error while fetching \(unit.displayName). Retry in a moment.", resumable)
+            case "checksum":
+                return ("A downloaded file failed verification. Retry to download it again.", resumable)
+            case "incomplete_dir":
+                return ("An incomplete \(unit.displayName) folder is already present. Remove it and retry.", false)
+            case "locked":
+                return ("Another installation for \(unit.displayName) is already running.", resumable)
+            case "missing_tool":
+                return ("Python 3.12 is required to install local voice models. Install Python 3.12 and retry.", false)
+            case "cancelled":
+                return ("Installation was cancelled.", resumable)
+            default:
+                break
+            }
+        }
+        let lower = (logTail ?? "").lowercased()
+        if lower.contains("no space left on device") || lower.contains("enospc") || lower.contains("not enough free space") {
+            return ("Not enough free disk space to install \(unit.displayName). Free up space and retry.", resumable)
+        }
+        if lower.contains("could not resolve host")
+            || lower.contains("failed to connect")
+            || lower.contains("nodename nor servname")
+            || lower.contains("connection reset")
+            || lower.contains("timed out")
+            || lower.contains("offline") {
+            return ("Unable to reach the download server. Check your internet connection and retry.", resumable)
+        }
+        if lower.contains("checksum") || lower.contains("verification failed") {
+            return ("A downloaded file failed verification. Retry to download it again.", resumable)
+        }
+        if lower.contains("python 3.12 not found") || lower.contains("python3.12: command not found") {
+            return ("Python 3.12 is required to install local voice models. Install Python 3.12 and retry.", false)
+        }
+        if lower.contains("401") || lower.contains("403") || lower.contains("404") || lower.contains("500") || lower.contains("502") || lower.contains("503") {
+            return ("The download server returned an error while fetching \(unit.displayName). Retry in a moment.", resumable)
+        }
+        if exitCode == 130 || exitCode == 143 {
+            return ("Installation was cancelled.", resumable)
+        }
+        return ("Couldn’t finish installing \(unit.displayName). Check your connection and retry.", resumable)
+    }
+}
+
+// MARK: - Injectable Executor Protocol & Events
+
+protocol ModelInstallCancelToken: AnyObject, Sendable {
+    func cancel()
+}
+
+struct ModelInstallEvent: Equatable, Sendable {
+    var phase: ModelInstallPhase
+    var targetModelID: String?
+    var completedModelIDs: Set<String>
+    var progress: ModelInstallProgress?
+    var detail: String?
+    var hasResumableData: Bool
+
+    init(
+        phase: ModelInstallPhase,
+        targetModelID: String? = nil,
+        completedModelIDs: Set<String> = [],
+        progress: ModelInstallProgress? = nil,
+        detail: String? = nil,
+        hasResumableData: Bool = false
+    ) {
+        self.phase = phase
+        self.targetModelID = targetModelID
+        self.completedModelIDs = completedModelIDs
+        self.progress = progress
+        self.detail = detail
+        self.hasResumableData = hasResumableData
+    }
+}
+
+enum ModelInstallOutcome: Equatable, Sendable {
+    case completed
+    case cancelled(resumable: Bool)
+    case failed(message: String, resumable: Bool)
+}
+
+protocol ModelInstallExecutor: Sendable {
+    func start(
+        unit: ModelInstallUnit,
+        onEvent: @escaping @Sendable (ModelInstallEvent) -> Void,
+        onFinish: @escaping @Sendable (ModelInstallOutcome) -> Void
+    ) -> any ModelInstallCancelToken
+
+    func verifyInstalled(unit: ModelInstallUnit) -> Bool
+    func hasResumablePartialData(unit: ModelInstallUnit) -> Bool
+}
+
+// MARK: - Live Process Executor
+
+final class LiveModelInstallExecutor: ModelInstallExecutor, @unchecked Sendable {
+    struct Configuration: Sendable {
+        let repo: URL
+        let support: URL
+        let voiceEnvironmentTarget: URL
+        let inklingAssetsDirectory: URL
+        let environment: [String: String]
+        let pollIntervalSeconds: TimeInterval
+
+        init(
+            repo: URL,
+            support: URL,
+            voiceEnvironmentTarget: URL,
+            inklingAssetsDirectory: URL,
+            environment: [String: String] = ProcessInfo.processInfo.environment,
+            pollIntervalSeconds: TimeInterval = 0.2
+        ) {
+            self.repo = repo
+            self.support = support
+            self.voiceEnvironmentTarget = voiceEnvironmentTarget
+            self.inklingAssetsDirectory = inklingAssetsDirectory
+            self.environment = environment
+            self.pollIntervalSeconds = pollIntervalSeconds
+        }
+    }
+
+    private final class ProcessCancelToken: ModelInstallCancelToken, @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+        private var process: Process?
+
+        var isCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return cancelled
+        }
+
+        func attach(_ proc: Process) {
+            lock.lock()
+            process = proc
+            let shouldKill = cancelled
+            lock.unlock()
+            if shouldKill {
+                terminate(proc)
+            }
+        }
+
+        func cancel() {
+            lock.lock()
+            cancelled = true
+            let proc = process
+            lock.unlock()
+            if let proc {
+                terminate(proc)
+            }
+        }
+
+        private func terminate(_ proc: Process) {
+            guard proc.isRunning else { return }
+            proc.terminate()
+            let pid = proc.processIdentifier
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 2.5) {
+                if proc.isRunning && pid > 0 {
+                    kill(pid, SIGKILL)
+                }
+            }
+        }
+    }
+
+    private let config: Configuration
+    private static let searchPaths = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"]
+
+    init(config: Configuration) {
+        self.config = config
+    }
+
+    func verifyInstalled(unit: ModelInstallUnit) -> Bool {
+        let fm = FileManager.default
+        switch unit {
+        case .inkling:
+            let assets = config.inklingAssetsDirectory
+            let runtime = assets.appendingPathComponent(InklingAssetProbe.runtimeDirectoryName, isDirectory: true)
+            let adapterPath = config.environment["VIOLET_NANO_ADAPTER"]
+                ?? runtime.appendingPathComponent("tools/inkling_adapter.py").path
+            let binaryPath = config.environment["VIOLET_NANO_BINARY"]
+                ?? runtime.appendingPathComponent("nano").path
+            let checkpointPath = config.environment["VIOLET_INKLING_SNAPSHOT"]
+                ?? assets.appendingPathComponent("checkpoint").path
+            let checkpointURL = URL(fileURLWithPath: checkpointPath, isDirectory: true)
+            let configOK = fm.isReadableFile(atPath: checkpointURL.appendingPathComponent("config.json").path)
+            let runtimeOK = fm.isReadableFile(atPath: adapterPath) && fm.isExecutableFile(atPath: binaryPath)
+            return configOK && runtimeOK
+        case .speechStack:
+            let candidates = [
+                config.voiceEnvironmentTarget,
+                config.repo.appendingPathComponent("build/voice-env", isDirectory: true),
+                config.support.appendingPathComponent("voice-env", isDirectory: true),
+            ]
+            for envDir in candidates {
+                let pythonOK = fm.isExecutableFile(atPath: envDir.appendingPathComponent("bin/python").path)
+                let markerOK = fm.fileExists(atPath: envDir.appendingPathComponent(".violet-voice-models-ready").path)
+                if pythonOK && markerOK {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+
+    func hasResumablePartialData(unit: ModelInstallUnit) -> Bool {
+        let fm = FileManager.default
+        switch unit {
+        case .inkling:
+            let stage = config.inklingAssetsDirectory.appendingPathComponent(".checkpoint-download", isDirectory: true)
+            guard let items = try? fm.contentsOfDirectory(at: stage, includingPropertiesForKeys: [.fileSizeKey]) else {
+                return false
+            }
+            return items.contains { url in
+                (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0) ?? 0 > 0
+            }
+        case .speechStack:
+            // HuggingFace cache preserves downloaded blobs automatically when interrupted.
+            return fm.isExecutableFile(atPath: config.voiceEnvironmentTarget.appendingPathComponent("bin/python").path)
+        }
+    }
+
+    func start(
+        unit: ModelInstallUnit,
+        onEvent: @escaping @Sendable (ModelInstallEvent) -> Void,
+        onFinish: @escaping @Sendable (ModelInstallOutcome) -> Void
+    ) -> any ModelInstallCancelToken {
+        let token = ProcessCancelToken()
+        let config = self.config
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            let outcome = self.execute(unit: unit, config: config, token: token, onEvent: onEvent)
+            onFinish(outcome)
+        }
+        return token
+    }
+
+    private func sanitizedEnvironment(overrides: [String: String]) -> [String: String] {
+        var env = config.environment.filter { key, _ in
+            !key.hasPrefix("CHARIOT_") && !key.hasPrefix("VIOLET_CHARIOT") && !key.hasPrefix("VIOLET_TRIAL_")
+        }
+        env["PATH"] = (Self.searchPaths + [env["PATH"] ?? ""]).joined(separator: ":")
+        for (k, v) in overrides { env[k] = v }
+        return env
+    }
+
+    private func executable(_ name: String, in env: [String: String]) -> String? {
+        env["PATH"]?.split(separator: ":").map { "\($0)/\(name)" }.first {
+            $0.hasPrefix("/") && FileManager.default.isExecutableFile(atPath: $0)
+        }
+    }
+
+    private func execute(
+        unit: ModelInstallUnit,
+        config: Configuration,
+        token: ProcessCancelToken,
+        onEvent: @escaping @Sendable (ModelInstallEvent) -> Void
+    ) -> ModelInstallOutcome {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: config.support, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let progressFile = config.support.appendingPathComponent("model-progress-\(unit.rawValue)-\(UUID().uuidString).json")
+        let logFile = config.support.appendingPathComponent(unit == .inkling ? "inkling-install.log" : "model-setup.log")
+        defer {
+            try? fm.removeItem(at: progressFile)
+            try? fm.removeItem(at: progressFile.appendingPathExtension("tmp"))
+        }
+
+        if unit == .speechStack {
+            let env = sanitizedEnvironment(overrides: [:])
+            if env["VOICE_PYTHON"] == nil && env["ROSE_PYTHON"] == nil && executable("python3.12", in: env) == nil {
+                guard let brew = executable("brew", in: env) else {
+                    return .failed(
+                        message: "Python 3.12 is required to install local voice models. Install Homebrew and Python 3.12, then retry.",
+                        resumable: false
+                    )
+                }
+                onEvent(ModelInstallEvent(
+                    phase: .preparing,
+                    detail: "Installing Python 3.12 prerequisite via Homebrew…",
+                    hasResumableData: false
+                ))
+                let brewResult = runProcess(
+                    executable: brew,
+                    arguments: ["install", "python@3.12"],
+                    logFile: logFile,
+                    append: false,
+                    environment: env,
+                    progressFile: nil,
+                    unit: unit,
+                    token: token,
+                    onEvent: onEvent
+                )
+                if token.isCancelled {
+                    return .cancelled(resumable: false)
+                }
+                if brewResult.exitCode != 0 {
+                    return .failed(
+                        message: "Couldn’t install Python 3.12 prerequisite. See model-setup.log and retry.",
+                        resumable: false
+                    )
+                }
+            }
+        }
+
+        let executablePath: String
+        let arguments: [String]
+        let overrides: [String: String]
+        switch unit {
+        case .inkling:
+            let script = config.repo.appendingPathComponent("companion/mac/voice/install_inkling.py")
+            executablePath = "/usr/bin/python3"
+            arguments = [script.path, config.inklingAssetsDirectory.path, "--progress-file", progressFile.path]
+            overrides = ["VIOLET_INKLING_PROGRESS_PATH": progressFile.path]
+        case .speechStack:
+            let script = config.repo.appendingPathComponent("companion/mac/voice/setup.sh")
+            executablePath = "/bin/bash"
+            arguments = [script.path]
+            overrides = [
+                "VIOLET_MODEL_PROGRESS_PATH": progressFile.path,
+                "VOICE_ENV": config.voiceEnvironmentTarget.path,
+            ]
+        }
+
+        let runResult = runProcess(
+            executable: executablePath,
+            arguments: arguments,
+            logFile: logFile,
+            append: false,
+            environment: sanitizedEnvironment(overrides: overrides),
+            progressFile: progressFile,
+            unit: unit,
+            token: token,
+            onEvent: onEvent
+        )
+
+        let lastPayload = readPayload(from: progressFile)
+        if token.isCancelled || lastPayload?.phase == "cancelled" || runResult.exitCode == 130 || runResult.exitCode == 143 {
+            let resumable = lastPayload?.resumable ?? hasResumablePartialData(unit: unit)
+            return .cancelled(resumable: resumable)
+        }
+        if runResult.exitCode == 0 {
+            return .completed
+        }
+        let logTail = readLogTail(from: logFile)
+        let classified = ModelInstallErrorClassifier.classify(
+            unit: unit,
+            payload: lastPayload,
+            exitCode: runResult.exitCode,
+            logTail: logTail
+        )
+        return .failed(message: classified.message, resumable: classified.resumable || hasResumablePartialData(unit: unit))
+    }
+
+    private func runProcess(
+        executable: String,
+        arguments: [String],
+        logFile: URL,
+        append: Bool,
+        environment: [String: String],
+        progressFile: URL?,
+        unit: ModelInstallUnit,
+        token: ProcessCancelToken,
+        onEvent: @escaping @Sendable (ModelInstallEvent) -> Void
+    ) -> (exitCode: Int32, lastPayload: InstallerProgressPayload?) {
+        do {
+            if !append || !FileManager.default.fileExists(atPath: logFile.path) {
+                try Data().write(to: logFile)
+            }
+            let output = try FileHandle(forWritingTo: logFile)
+            defer { try? output.close() }
+            if append { try output.seekToEnd() }
+
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: executable)
+            process.arguments = arguments
+            process.environment = environment
+            process.standardInput = FileHandle.nullDevice
+            process.standardOutput = output
+            process.standardError = output
+
+            let doneSemaphore = DispatchSemaphore(value: 0)
+            process.terminationHandler = { _ in doneSemaphore.signal() }
+            try process.run()
+            token.attach(process)
+
+            var lastPayload: InstallerProgressPayload?
+            var completedSpeechIDs: Set<String> = []
+            var lastActiveSpeechID: String?
+
+            while doneSemaphore.wait(timeout: .now() + config.pollIntervalSeconds) == .timedOut {
+                if let progressFile, let payload = readPayload(from: progressFile), payload != lastPayload {
+                    lastPayload = payload
+                    if let event = translatePayload(
+                        payload,
+                        unit: unit,
+                        completedSpeechIDs: &completedSpeechIDs,
+                        lastActiveSpeechID: &lastActiveSpeechID
+                    ) {
+                        onEvent(event)
+                    }
+                }
+            }
+            if let progressFile, let payload = readPayload(from: progressFile), payload != lastPayload {
+                lastPayload = payload
+                if let event = translatePayload(
+                    payload,
+                    unit: unit,
+                    completedSpeechIDs: &completedSpeechIDs,
+                    lastActiveSpeechID: &lastActiveSpeechID
+                ) {
+                    onEvent(event)
+                }
+            }
+            return (process.terminationStatus, lastPayload)
+        } catch {
+            return (1, nil)
+        }
+    }
+
+    private func translatePayload(
+        _ payload: InstallerProgressPayload,
+        unit: ModelInstallUnit,
+        completedSpeechIDs: inout Set<String>,
+        lastActiveSpeechID: inout String?
+    ) -> ModelInstallEvent? {
+        let phase: ModelInstallPhase
+        switch payload.phase?.lowercased() {
+        case "preparing": phase = .preparing
+        case "downloading": phase = .downloading
+        case "verifying": phase = .verifying
+        case "installing": phase = .installing
+        case "cancelling": phase = .cancelling
+        case "cancelled": phase = .cancelled
+        case "failed":
+            phase = .failed(payload.error ?? payload.detail ?? "Installation failed.")
+        case "completed":
+            phase = .verifying
+        default:
+            phase = .downloading
+        }
+
+        let targetID: String?
+        if unit == .inkling {
+            targetID = "inkling-llm"
+        } else {
+            let inferred = payload.modelId ?? inferSpeechModelID(from: payload.title)
+            if let prev = lastActiveSpeechID, let inferred, prev != inferred {
+                completedSpeechIDs.insert(prev)
+            }
+            if let inferred { lastActiveSpeechID = inferred }
+            targetID = inferred
+        }
+
+        let hasAnyProgress = payload.effectiveDownloadedBytes != nil
+            || payload.totalBytes != nil
+            || payload.currentFile != nil
+            || payload.effectiveTotalItems != nil
+        let progress: ModelInstallProgress? = hasAnyProgress
+            ? ModelInstallProgress(
+                downloadedBytes: payload.effectiveDownloadedBytes,
+                totalBytes: payload.totalBytes,
+                bytesPerSecond: payload.bytesPerSecond,
+                currentItem: payload.currentFile ?? payload.title,
+                completedItems: payload.effectiveCompletedItems,
+                totalItems: payload.effectiveTotalItems
+            )
+            : nil
+
+        return ModelInstallEvent(
+            phase: phase,
+            targetModelID: targetID,
+            completedModelIDs: completedSpeechIDs,
+            progress: progress,
+            detail: payload.detail ?? payload.title,
+            hasResumableData: payload.resumable ?? (unit == .inkling)
+        )
+    }
+
+    private func inferSpeechModelID(from title: String?) -> String? {
+        guard let lower = title?.lowercased(), !lower.isEmpty else { return nil }
+        if lower.contains("speech detection") || lower.contains("silero") || lower.contains("vad") { return "voice-vad" }
+        if lower.contains("conversation timing") || lower.contains("smart-turn") || lower.contains("turn") { return "voice-turn" }
+        if lower.contains("speech recognition") || lower.contains("nemotron") { return "voice-asr-stream" }
+        if lower.contains("transcription") || lower.contains("parakeet") { return "voice-asr-final" }
+        if lower.contains("voice") || lower.contains("phonon") || lower.contains("tts") { return "voice-tts" }
+        return nil
+    }
+
+    private func readPayload(from url: URL) -> InstallerProgressPayload? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(InstallerProgressPayload.self, from: data)
+    }
+
+    private func readLogTail(from url: URL, maxBytes: Int = 4096) -> String? {
+        guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
+        let slice = data.count > maxBytes ? data.suffix(maxBytes) : data
+        return String(data: slice, encoding: .utf8)
+    }
+}
+
+// MARK: - Fixture Mode Support (Tests & Dev Preview)
+
+enum ModelInstallFixtureMode: String, CaseIterable, Sendable {
+    case idle
+    case downloading
+    case failed
+    case resumable
+    case cancelled
+    case stopped
+    case ready
+
+    static func fromEnvironment(_ env: [String: String] = ProcessInfo.processInfo.environment) -> ModelInstallFixtureMode? {
+        let raw = (env["VIOLET_MODELS_FIXTURE"] ?? env["VIOLET_MODELS_FIXTURE_MODE"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        guard !raw.isEmpty else { return nil }
+        return ModelInstallFixtureMode(rawValue: raw)
+    }
+}
+
+final class FixtureModelInstallExecutor: ModelInstallExecutor, @unchecked Sendable {
+    final class Token: ModelInstallCancelToken, @unchecked Sendable {
+        var onCancel: (() -> Void)?
+        private(set) var cancelled = false
+        func cancel() {
+            cancelled = true
+            onCancel?()
+        }
+    }
+
+    var installedUnits: Set<ModelInstallUnit>
+    var resumableUnits: Set<ModelInstallUnit>
+    var failUnits: [ModelInstallUnit: String]
+    var stepDelaySeconds: TimeInterval
+
+    init(
+        installedUnits: Set<ModelInstallUnit> = [],
+        resumableUnits: Set<ModelInstallUnit> = [],
+        failUnits: [ModelInstallUnit: String] = [:],
+        stepDelaySeconds: TimeInterval = 0.25
+    ) {
+        self.installedUnits = installedUnits
+        self.resumableUnits = resumableUnits
+        self.failUnits = failUnits
+        self.stepDelaySeconds = stepDelaySeconds
+    }
+
+    func verifyInstalled(unit: ModelInstallUnit) -> Bool {
+        installedUnits.contains(unit)
+    }
+
+    func hasResumablePartialData(unit: ModelInstallUnit) -> Bool {
+        resumableUnits.contains(unit)
+    }
+
+    func start(
+        unit: ModelInstallUnit,
+        onEvent: @escaping @Sendable (ModelInstallEvent) -> Void,
+        onFinish: @escaping @Sendable (ModelInstallOutcome) -> Void
+    ) -> any ModelInstallCancelToken {
+        let token = Token()
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            let delay = self.stepDelaySeconds
+            func waitStep() -> Bool {
+                if delay > 0 { Thread.sleep(forTimeInterval: delay) }
+                return !token.cancelled
+            }
+
+            onEvent(ModelInstallEvent(phase: .preparing, detail: "Checking files and disk space…", hasResumableData: self.resumableUnits.contains(unit)))
+            guard waitStep() else {
+                self.resumableUnits.insert(unit)
+                onFinish(.cancelled(resumable: true))
+                return
+            }
+
+            let total: Int64 = unit == .inkling ? 17_100_000_000 : 1_400_000_000
+            let startBytes: Int64 = self.resumableUnits.contains(unit) ? total / 3 : 0
+            let targetID = unit == .inkling ? "inkling-llm" : "voice-asr-final"
+            for frac in [0.35, 0.72, 1.0] {
+                let bytes = max(startBytes, Int64(Double(total) * frac))
+                onEvent(ModelInstallEvent(
+                    phase: .downloading,
+                    targetModelID: targetID,
+                    progress: ModelInstallProgress(
+                        downloadedBytes: bytes,
+                        totalBytes: total,
+                        bytesPerSecond: 68_000_000,
+                        currentItem: unit == .inkling ? "model-00001-of-00004.safetensors" : "parakeet-tdt-0.6b-v3",
+                        completedItems: frac >= 1.0 ? 4 : 2,
+                        totalItems: 4
+                    ),
+                    detail: "Downloading \(unit.displayName)…",
+                    hasResumableData: true
+                ))
+                guard waitStep() else {
+                    self.resumableUnits.insert(unit)
+                    onFinish(.cancelled(resumable: true))
+                    return
+                }
+                if let failure = self.failUnits[unit] {
+                    self.resumableUnits.insert(unit)
+                    onFinish(.failed(message: failure, resumable: true))
+                    return
+                }
+            }
+
+            onEvent(ModelInstallEvent(
+                phase: .verifying,
+                targetModelID: targetID,
+                progress: ModelInstallProgress(downloadedBytes: total, totalBytes: total),
+                detail: "Verifying checksums…",
+                hasResumableData: true
+            ))
+            guard waitStep() else {
+                self.resumableUnits.insert(unit)
+                onFinish(.cancelled(resumable: true))
+                return
+            }
+
+            onEvent(ModelInstallEvent(
+                phase: .installing,
+                targetModelID: targetID,
+                progress: ModelInstallProgress(downloadedBytes: total, totalBytes: total),
+                detail: "Finalizing installation…",
+                hasResumableData: false
+            ))
+            guard waitStep() else {
+                onFinish(.cancelled(resumable: false))
+                return
+            }
+
+            self.installedUnits.insert(unit)
+            self.resumableUnits.remove(unit)
+            onFinish(.completed)
+        }
+        return token
+    }
+}
+
+// MARK: - Pure-Foundation Installer State Machine
+
+final class ModelInstallCoordinator {
+    private struct UnitState {
+        var phase: ModelInstallPhase = .idle
+        var targetModelID: String? = nil
+        var completedModelIDs: Set<String> = []
+        var progress: ModelInstallProgress? = nil
+        var detail: String? = nil
+        var errorMessage: String? = nil
+        var hasResumableData: Bool = false
+    }
+
+    private let executor: any ModelInstallExecutor
+    private let dispatchToMain: (@escaping () -> Void) -> Void
+    private var runtime = ModelInstallRuntimeState()
+    private var units: [ModelInstallUnit: UnitState] = [
+        .speechStack: UnitState(),
+        .inkling: UnitState(),
+    ]
+    private var activeUnit: ModelInstallUnit? = nil
+    private var queuedUnits: [ModelInstallUnit] = []
+    private var activeToken: (any ModelInstallCancelToken)? = nil
+    private var activeRunID: UUID? = nil
+    private var lastAnnouncement: ModelInstallAnnouncement? = nil
+    private var lastAnnouncedPhaseByUnit: [ModelInstallUnit: String] = [:]
+
+    private(set) var snapshot = ModelInstallSnapshot()
+    var onChange: ((ModelInstallSnapshot) -> Void)?
+    var onUnitInstalled: ((ModelInstallUnit) -> Void)?
+
+    init(
+        executor: any ModelInstallExecutor,
+        dispatchToMain: @escaping (@escaping () -> Void) -> Void = { block in
+            if Thread.isMainThread { block() }
+            else { DispatchQueue.main.async(execute: block) }
+        }
+    ) {
+        self.executor = executor
+        self.dispatchToMain = dispatchToMain
+        rebuildSnapshot()
+    }
+
+    func applyFixture(_ mode: ModelInstallFixtureMode) {
+        activeToken?.cancel()
+        activeToken = nil
+        activeRunID = nil
+        activeUnit = nil
+        queuedUnits = []
+        lastAnnouncedPhaseByUnit = [:]
+
+        switch mode {
+        case .idle:
+            runtime = ModelInstallRuntimeState(
+                inklingInstalled: false,
+                inklingReady: false,
+                speechInstalled: false,
+                speechReady: false
+            )
+            units[.inkling] = UnitState()
+            units[.speechStack] = UnitState()
+        case .downloading:
+            runtime = ModelInstallRuntimeState(
+                inklingInstalled: false,
+                inklingReady: false,
+                speechInstalled: false,
+                speechReady: false,
+                inklingHasPartialDownload: true
+            )
+            activeUnit = .inkling
+            queuedUnits = [.speechStack]
+            units[.inkling] = UnitState(
+                phase: .downloading,
+                targetModelID: "inkling-llm",
+                progress: ModelInstallProgress(
+                    downloadedBytes: 6_840_000_000,
+                    totalBytes: 17_100_000_000,
+                    bytesPerSecond: 54_200_000,
+                    currentItem: "model-00002-of-00004.safetensors",
+                    completedItems: 1,
+                    totalItems: 4
+                ),
+                detail: "Downloading model-00002-of-00004.safetensors (2 of 4)",
+                hasResumableData: true
+            )
+            units[.speechStack] = UnitState(
+                phase: .queued,
+                detail: "Queued after Inkling 2 Mini"
+            )
+        case .failed:
+            runtime = ModelInstallRuntimeState(
+                inklingInstalled: false,
+                inklingReady: false,
+                speechInstalled: true,
+                speechReady: false,
+                inklingHasPartialDownload: true
+            )
+            units[.inkling] = UnitState(
+                phase: .failed("Unable to reach the download server. Check your internet connection and retry."),
+                progress: ModelInstallProgress(downloadedBytes: 4_100_000_000, totalBytes: 17_100_000_000),
+                detail: "Partial download preserved (4.1 GB of 17.1 GB).",
+                errorMessage: "Unable to reach the download server. Check your internet connection and retry.",
+                hasResumableData: true
+            )
+            units[.speechStack] = UnitState(phase: .readyToStart)
+        case .resumable, .cancelled:
+            runtime = ModelInstallRuntimeState(
+                inklingInstalled: false,
+                inklingReady: false,
+                speechInstalled: true,
+                speechReady: false,
+                inklingHasPartialDownload: true
+            )
+            units[.inkling] = UnitState(
+                phase: .cancelled,
+                progress: ModelInstallProgress(downloadedBytes: 5_200_000_000, totalBytes: 17_100_000_000),
+                detail: "Download paused. Partial files were kept so you can resume.",
+                hasResumableData: true
+            )
+            units[.speechStack] = UnitState(phase: .readyToStart)
+        case .stopped:
+            runtime = ModelInstallRuntimeState(
+                inklingInstalled: true,
+                inklingReady: false,
+                speechInstalled: true,
+                speechReady: false
+            )
+            units[.inkling] = UnitState(phase: .readyToStart)
+            units[.speechStack] = UnitState(phase: .readyToStart)
+        case .ready:
+            runtime = ModelInstallRuntimeState(
+                inklingInstalled: true,
+                inklingReady: true,
+                speechInstalled: true,
+                speechReady: true
+            )
+            units[.inkling] = UnitState(phase: .readyToUse)
+            units[.speechStack] = UnitState(phase: .readyToUse)
+        }
+        rebuildSnapshot()
+    }
+
+    func reconcileRuntime(_ newRuntime: ModelInstallRuntimeState) {
+        runtime = newRuntime
+        // Clear stale failed/cancelled states if the user imported or installed assets externally.
+        if runtime.inklingInstalled && activeUnit != .inkling && !queuedUnits.contains(.inkling) {
+            units[.inkling] = UnitState(phase: runtime.inklingReady ? .readyToUse : .readyToStart)
+        } else if !runtime.inklingInstalled && units[.inkling]?.phase.isTerminalReady == true {
+            units[.inkling] = UnitState(phase: .idle, hasResumableData: runtime.inklingHasPartialDownload)
+        } else if !runtime.inklingInstalled && units[.inkling]?.phase == .idle {
+            units[.inkling]?.hasResumableData = runtime.inklingHasPartialDownload || executor.hasResumablePartialData(unit: .inkling)
+        }
+
+        if runtime.speechInstalled && activeUnit != .speechStack && !queuedUnits.contains(.speechStack) {
+            units[.speechStack] = UnitState(phase: runtime.speechReady ? .readyToUse : .readyToStart)
+        } else if !runtime.speechInstalled && units[.speechStack]?.phase.isTerminalReady == true {
+            units[.speechStack] = UnitState(phase: .idle, hasResumableData: runtime.speechHasPartialDownload)
+        }
+
+        rebuildSnapshot()
+    }
+
+    func install(modelID: String) {
+        guard let unit = ModelInstallUnit.unit(for: modelID) else { return }
+        enqueue(units: [unit])
+    }
+
+    func installAllLocalVoice() {
+        guard runtime.modelSetupEnabled, !runtime.voiceBackendIsBro else { return }
+        var toInstall: [ModelInstallUnit] = []
+        if !runtime.speechInstalled {
+            toInstall.append(.speechStack)
+        }
+        if !runtime.inklingInstalled {
+            toInstall.append(.inkling)
+        }
+        guard !toInstall.isEmpty else { return }
+        enqueue(units: toInstall)
+    }
+
+    func resume(modelID: String) {
+        guard let unit = ModelInstallUnit.unit(for: modelID) else { return }
+        enqueue(units: [unit])
+    }
+
+    func retry(modelID: String) {
+        guard let unit = ModelInstallUnit.unit(for: modelID) else { return }
+        enqueue(units: [unit])
+    }
+
+    func cancel(modelID: String? = nil) {
+        if let modelID, let target = ModelInstallUnit.unit(for: modelID) {
+            if activeUnit == target {
+                if units[target]?.phase == .cancelling { return }
+                units[target]?.phase = .cancelling
+                units[target]?.detail = "Stopping \(target.displayName) download…"
+                announce("Cancelling \(target.displayName) installation.", phase: .cancelling)
+                rebuildSnapshot()
+                activeToken?.cancel()
+                return
+            }
+            if let idx = queuedUnits.firstIndex(of: target) {
+                queuedUnits.remove(at: idx)
+                let resumable = executor.hasResumablePartialData(unit: target)
+                units[target] = UnitState(
+                    phase: .cancelled,
+                    detail: resumable ? "Cancelled. Partial files kept for resume." : "Cancelled.",
+                    hasResumableData: resumable
+                )
+                announce("Cancelled queued \(target.displayName) installation.", phase: .cancelled)
+                rebuildSnapshot()
+            }
+            return
+        }
+
+        // Cancel everything active + queued.
+        let hadQueued = !queuedUnits.isEmpty
+        for queued in queuedUnits {
+            let resumable = executor.hasResumablePartialData(unit: queued)
+            units[queued] = UnitState(
+                phase: .cancelled,
+                detail: resumable ? "Cancelled. Partial files kept for resume." : "Cancelled.",
+                hasResumableData: resumable
+            )
+        }
+        queuedUnits.removeAll()
+
+        if let active = activeUnit {
+            if units[active]?.phase != .cancelling {
+                units[active]?.phase = .cancelling
+                units[active]?.detail = "Stopping \(active.displayName) download…"
+                announce("Cancelling model installation.", phase: .cancelling)
+                rebuildSnapshot()
+                activeToken?.cancel()
+            } else if hadQueued {
+                rebuildSnapshot()
+            }
+        } else if hadQueued {
+            rebuildSnapshot()
+        }
+    }
+
+    // MARK: - Internal Queue & Execution
+
+    private func enqueue(units requested: [ModelInstallUnit]) {
+        var addedAny = false
+        for unit in requested {
+            // Idempotent duplicate-click protection.
+            if activeUnit == unit || queuedUnits.contains(unit) {
+                continue
+            }
+            if isUnitAlreadyInstalled(unit) {
+                continue
+            }
+            let resumable = (units[unit]?.hasResumableData ?? false) || executor.hasResumablePartialData(unit: unit)
+            if activeUnit == nil {
+                activeUnit = unit
+                units[unit] = UnitState(
+                    phase: .preparing,
+                    targetModelID: unit.modelIDs.first,
+                    detail: resumable ? "Resuming \(unit.displayName)…" : "Preparing \(unit.displayName)…",
+                    hasResumableData: resumable
+                )
+                addedAny = true
+            } else {
+                queuedUnits.append(unit)
+                units[unit] = UnitState(
+                    phase: .queued,
+                    detail: "Queued for installation",
+                    hasResumableData: resumable
+                )
+                addedAny = true
+            }
+        }
+        guard addedAny else { return }
+
+        if let active = activeUnit, activeToken == nil {
+            startActiveUnit(active)
+        } else {
+            rebuildSnapshot()
+        }
+    }
+
+    private func isUnitAlreadyInstalled(_ unit: ModelInstallUnit) -> Bool {
+        switch unit {
+        case .inkling: return runtime.inklingInstalled
+        case .speechStack: return runtime.speechInstalled
+        }
+    }
+
+    private func startActiveUnit(_ unit: ModelInstallUnit) {
+        let runID = UUID()
+        activeRunID = runID
+        lastAnnouncedPhaseByUnit[unit] = "preparing"
+        announce("Preparing \(unit.displayName) installation.", phase: .preparing)
+        rebuildSnapshot()
+
+        activeToken = executor.start(
+            unit: unit,
+            onEvent: { [weak self] event in
+                self?.dispatchToMain {
+                    self?.handleEvent(event, for: unit, runID: runID)
+                }
+            },
+            onFinish: { [weak self] outcome in
+                self?.dispatchToMain {
+                    self?.handleFinish(outcome, for: unit, runID: runID)
+                }
+            }
+        )
+    }
+
+    private func handleEvent(_ event: ModelInstallEvent, for unit: ModelInstallUnit, runID: UUID) {
+        guard activeUnit == unit, activeRunID == runID else { return }
+        if units[unit]?.phase == .cancelling && event.phase != .cancelled {
+            return
+        }
+        units[unit] = UnitState(
+            phase: event.phase,
+            targetModelID: event.targetModelID ?? units[unit]?.targetModelID,
+            completedModelIDs: event.completedModelIDs,
+            progress: event.progress ?? units[unit]?.progress,
+            detail: event.detail ?? units[unit]?.detail,
+            errorMessage: event.phase.failureReason,
+            hasResumableData: event.hasResumableData
+        )
+        let phaseKey = event.phase.label
+        if lastAnnouncedPhaseByUnit[unit] != phaseKey {
+            lastAnnouncedPhaseByUnit[unit] = phaseKey
+            switch event.phase {
+            case .downloading:
+                announce("Downloading \(unit.displayName).", phase: .downloading)
+            case .verifying:
+                announce("Verifying \(unit.displayName).", phase: .verifying)
+            case .installing:
+                announce("Installing \(unit.displayName).", phase: .installing)
+            default:
+                break
+            }
+        }
+        rebuildSnapshot()
+    }
+
+    private func handleFinish(_ outcome: ModelInstallOutcome, for unit: ModelInstallUnit, runID: UUID) {
+        guard activeUnit == unit, activeRunID == runID else { return }
+        activeToken = nil
+        activeRunID = nil
+        activeUnit = nil
+        lastAnnouncedPhaseByUnit.removeValue(forKey: unit)
+
+        switch outcome {
+        case .completed:
+            // Never report readyToStart / readyToUse until actual requirements are verified met.
+            let verified = executor.verifyInstalled(unit: unit)
+            if verified {
+                switch unit {
+                case .inkling: runtime.inklingInstalled = true
+                case .speechStack: runtime.speechInstalled = true
+                }
+                let readyPhase: ModelInstallPhase = {
+                    switch unit {
+                    case .inkling: return runtime.inklingReady ? .readyToUse : .readyToStart
+                    case .speechStack: return runtime.speechReady ? .readyToUse : .readyToStart
+                    }
+                }()
+                units[unit] = UnitState(
+                    phase: readyPhase,
+                    detail: readyPhase == .readyToUse ? "Ready to use." : "Installed and verified. Ready to start.",
+                    hasResumableData: false
+                )
+                announce("\(unit.displayName) installed and ready.", phase: readyPhase)
+                onUnitInstalled?(unit)
+            } else {
+                let reason = "\(unit.displayName) finished, but required model files could not be verified. Retry to reinstall."
+                let resumable = executor.hasResumablePartialData(unit: unit)
+                units[unit] = UnitState(
+                    phase: .failed(reason),
+                    detail: reason,
+                    errorMessage: reason,
+                    hasResumableData: resumable
+                )
+                announce("\(unit.displayName) verification failed.", phase: .failed(reason))
+            }
+
+        case .cancelled(let resumable):
+            let hasPartial = resumable || executor.hasResumablePartialData(unit: unit)
+            units[unit] = UnitState(
+                phase: .cancelled,
+                progress: units[unit]?.progress,
+                detail: hasPartial ? "Download cancelled. Partial files kept so you can resume." : "Installation cancelled.",
+                hasResumableData: hasPartial
+            )
+            announce("\(unit.displayName) installation cancelled.", phase: .cancelled)
+
+        case .failed(let message, let resumable):
+            let hasPartial = resumable || executor.hasResumablePartialData(unit: unit)
+            units[unit] = UnitState(
+                phase: .failed(message),
+                progress: units[unit]?.progress,
+                detail: message,
+                errorMessage: message,
+                hasResumableData: hasPartial
+            )
+            announce("\(unit.displayName) installation failed: \(message)", phase: .failed(message))
+        }
+
+        // Advance queue unless user cancelled.
+        if case .cancelled = outcome {
+            queuedUnits.removeAll()
+        } else if let next = queuedUnits.first {
+            queuedUnits.removeFirst()
+            let resumable = (units[next]?.hasResumableData ?? false) || executor.hasResumablePartialData(unit: next)
+            activeUnit = next
+            units[next] = UnitState(
+                phase: .preparing,
+                targetModelID: next.modelIDs.first,
+                detail: resumable ? "Resuming \(next.displayName)…" : "Preparing \(next.displayName)…",
+                hasResumableData: resumable
+            )
+            startActiveUnit(next)
+            return
+        }
+
+        rebuildSnapshot()
+    }
+
+    private func announce(_ message: String, phase: ModelInstallPhase) {
+        lastAnnouncement = ModelInstallAnnouncement(message: message, phase: phase)
+    }
+
+    // MARK: - Snapshot Synthesis
+
+    private func rebuildSnapshot() {
+        var byModelID: [String: ModelInstallState] = [:]
+
+        // 1. Inkling 2 Mini
+        let inklingUnit = units[.inkling] ?? UnitState()
+        let inklingState = buildInklingState(inklingUnit)
+        byModelID["inkling-llm"] = inklingState
+
+        // 2. Speech Stack (5 models)
+        let speechUnit = units[.speechStack] ?? UnitState()
+        for modelID in ModelInstallUnit.speechStack.modelIDs {
+            byModelID[modelID] = buildSpeechModelState(modelID: modelID, unitState: speechUnit)
+        }
+
+        // 3. Aggregated Local Voice & Chat group state
+        let group = buildLocalVoiceGroupState(byModelID: byModelID, inklingUnit: inklingUnit, speechUnit: speechUnit)
+
+        // 4. Explicit Install All scope (excludes optional models like Locomo Music)
+        let scope = buildInstallAllScope(byModelID: byModelID)
+
+        let next = ModelInstallSnapshot(
+            byModelID: byModelID,
+            localVoiceGroup: group,
+            installAllScope: scope,
+            activeUnit: activeUnit,
+            queuedUnits: queuedUnits,
+            lastAnnouncement: lastAnnouncement
+        )
+        if next != snapshot {
+            snapshot = next
+            onChange?(next)
+        }
+    }
+
+    private func buildInklingState(_ unit: UnitState) -> ModelInstallState {
+        if activeUnit == .inkling || queuedUnits.contains(.inkling) {
+            return ModelInstallState(
+                modelID: "inkling-llm",
+                phase: unit.phase,
+                progress: unit.progress,
+                detail: unit.detail,
+                errorMessage: unit.errorMessage,
+                hasResumableData: unit.hasResumableData,
+                canCancel: unit.phase != .cancelling,
+                canResume: false,
+                canRetry: false
+            )
+        }
+        if runtime.inklingInstalled {
+            let phase: ModelInstallPhase = runtime.inklingReady ? .readyToUse : .readyToStart
+            return ModelInstallState(
+                modelID: "inkling-llm",
+                phase: phase,
+                detail: runtime.inklingReady ? "Running and ready to use" : (runtime.inklingStarting ? "Starting…" : "Installed · ready to start"),
+                hasResumableData: false,
+                canCancel: false,
+                canResume: false,
+                canRetry: false
+            )
+        }
+        switch unit.phase {
+        case .failed(let reason):
+            return ModelInstallState(
+                modelID: "inkling-llm",
+                phase: .failed(reason),
+                progress: unit.progress,
+                detail: unit.detail ?? reason,
+                errorMessage: reason,
+                hasResumableData: unit.hasResumableData,
+                canCancel: false,
+                canResume: unit.hasResumableData,
+                canRetry: true
+            )
+        case .cancelled:
+            return ModelInstallState(
+                modelID: "inkling-llm",
+                phase: .cancelled,
+                progress: unit.progress,
+                detail: unit.detail ?? (unit.hasResumableData ? "Download paused. Resume to continue." : "Cancelled."),
+                hasResumableData: unit.hasResumableData,
+                canCancel: false,
+                canResume: unit.hasResumableData,
+                canRetry: !unit.hasResumableData
+            )
+        default:
+            let hasPartial = unit.hasResumableData || runtime.inklingHasPartialDownload
+            return ModelInstallState(
+                modelID: "inkling-llm",
+                phase: .idle,
+                progress: unit.progress,
+                detail: hasPartial ? "Partial download found · resume to finish" : "Not installed (~17 GB download)",
+                hasResumableData: hasPartial,
+                canCancel: false,
+                canResume: hasPartial,
+                canRetry: false
+            )
+        }
+    }
+
+    private func buildSpeechModelState(modelID: String, unitState: UnitState) -> ModelInstallState {
+        if activeUnit == .speechStack {
+            if unitState.phase == .cancelling {
+                return ModelInstallState(
+                    modelID: modelID,
+                    phase: .cancelling,
+                    detail: "Stopping download…",
+                    hasResumableData: unitState.hasResumableData,
+                    canCancel: false
+                )
+            }
+            if unitState.phase == .preparing || unitState.phase == .installing || unitState.phase == .verifying {
+                return ModelInstallState(
+                    modelID: modelID,
+                    phase: unitState.phase,
+                    progress: unitState.progress,
+                    detail: unitState.detail,
+                    hasResumableData: unitState.hasResumableData,
+                    canCancel: true
+                )
+            }
+            if unitState.targetModelID == modelID {
+                return ModelInstallState(
+                    modelID: modelID,
+                    phase: unitState.phase,
+                    progress: unitState.progress,
+                    detail: unitState.detail,
+                    hasResumableData: unitState.hasResumableData,
+                    canCancel: true
+                )
+            }
+            if unitState.completedModelIDs.contains(modelID) {
+                // Downloaded, but stack isn't verified ready until all 5 models + marker complete.
+                return ModelInstallState(
+                    modelID: modelID,
+                    phase: .verifying,
+                    detail: "Downloaded · waiting for voice stack verification",
+                    hasResumableData: true,
+                    canCancel: true
+                )
+            }
+            return ModelInstallState(
+                modelID: modelID,
+                phase: .queued,
+                detail: "Queued in voice stack",
+                hasResumableData: unitState.hasResumableData,
+                canCancel: true
+            )
+        }
+
+        if queuedUnits.contains(.speechStack) {
+            return ModelInstallState(
+                modelID: modelID,
+                phase: .queued,
+                detail: "Queued for installation",
+                hasResumableData: unitState.hasResumableData,
+                canCancel: true
+            )
+        }
+
+        if runtime.speechInstalled {
+            let phase: ModelInstallPhase = runtime.speechReady ? .readyToUse : .readyToStart
+            return ModelInstallState(
+                modelID: modelID,
+                phase: phase,
+                detail: runtime.speechReady ? "Loaded and ready to use" : (runtime.speechStarting ? "Starting…" : "Installed · ready to start")
+            )
+        }
+
+        switch unitState.phase {
+        case .failed(let reason):
+            return ModelInstallState(
+                modelID: modelID,
+                phase: .failed(reason),
+                detail: reason,
+                errorMessage: reason,
+                hasResumableData: unitState.hasResumableData,
+                canResume: unitState.hasResumableData,
+                canRetry: true
+            )
+        case .cancelled:
+            return ModelInstallState(
+                modelID: modelID,
+                phase: .cancelled,
+                detail: unitState.detail ?? "Download cancelled.",
+                hasResumableData: unitState.hasResumableData,
+                canResume: unitState.hasResumableData,
+                canRetry: !unitState.hasResumableData
+            )
+        default:
+            return ModelInstallState(
+                modelID: modelID,
+                phase: .idle,
+                detail: "Not installed",
+                hasResumableData: unitState.hasResumableData,
+                canResume: unitState.hasResumableData
+            )
+        }
+    }
+
+    private func buildLocalVoiceGroupState(
+        byModelID: [String: ModelInstallState],
+        inklingUnit: UnitState,
+        speechUnit: UnitState
+    ) -> ModelGroupInstallState {
+        let requiredIDs = InstallAllScope.localVoiceRequiredIDs
+        let states = requiredIDs.compactMap { byModelID[$0] }
+        let readyCount = states.filter { $0.phase.isTerminalReady }.count
+        let readyToUseCount = states.filter { $0.phase == .readyToUse }.count
+
+        if let active = activeUnit {
+            let unitState = active == .inkling ? inklingUnit : speechUnit
+            let activeID = unitState.targetModelID ?? active.modelIDs.first
+            let activeName = activeID.map(ModelInstallCatalog.displayName(for:))
+            return ModelGroupInstallState(
+                phase: unitState.phase,
+                activeModelID: activeID,
+                activeModelName: activeName,
+                completedCount: readyCount,
+                totalCount: requiredIDs.count,
+                progress: unitState.progress,
+                detail: unitState.detail ?? "\(unitState.phase.label) \(activeName ?? active.displayName)…",
+                errorMessage: nil,
+                canCancel: unitState.phase != .cancelling,
+                canResume: false,
+                canRetry: false
+            )
+        }
+
+        if let failed = states.first(where: { $0.phase.failureReason != nil && $0.canResume })
+            ?? states.first(where: { $0.phase.failureReason != nil }) {
+            let anyResumable = states.contains { $0.canResume }
+            return ModelGroupInstallState(
+                phase: failed.phase,
+                activeModelID: failed.modelID,
+                activeModelName: ModelInstallCatalog.displayName(for: failed.modelID),
+                completedCount: readyCount,
+                totalCount: requiredIDs.count,
+                progress: failed.progress,
+                detail: failed.errorMessage ?? failed.detail,
+                errorMessage: failed.errorMessage,
+                canCancel: false,
+                canResume: anyResumable,
+                canRetry: true
+            )
+        }
+
+        if let cancelled = states.first(where: { $0.phase == .cancelled && $0.canResume })
+            ?? states.first(where: { $0.phase == .cancelled }) {
+            let anyResumable = states.contains { $0.canResume }
+            return ModelGroupInstallState(
+                phase: .cancelled,
+                activeModelID: cancelled.modelID,
+                activeModelName: ModelInstallCatalog.displayName(for: cancelled.modelID),
+                completedCount: readyCount,
+                totalCount: requiredIDs.count,
+                progress: cancelled.progress,
+                detail: cancelled.detail,
+                errorMessage: nil,
+                canCancel: false,
+                canResume: anyResumable,
+                canRetry: !anyResumable && states.contains { $0.canRetry }
+            )
+        }
+
+        if readyToUseCount == requiredIDs.count {
+            return ModelGroupInstallState(
+                phase: .readyToUse,
+                completedCount: readyCount,
+                totalCount: requiredIDs.count,
+                detail: "All \(requiredIDs.count) local voice models ready to use"
+            )
+        }
+
+        if readyCount == requiredIDs.count {
+            return ModelGroupInstallState(
+                phase: .readyToStart,
+                completedCount: readyCount,
+                totalCount: requiredIDs.count,
+                detail: "All \(requiredIDs.count) local voice models installed · ready to start"
+            )
+        }
+
+        let resumable = states.contains { $0.hasResumableData }
+        return ModelGroupInstallState(
+            phase: .idle,
+            completedCount: readyCount,
+            totalCount: requiredIDs.count,
+            detail: "\(readyCount) of \(requiredIDs.count) installed",
+            canResume: resumable
+        )
+    }
+
+    private func buildInstallAllScope(byModelID: [String: ModelInstallState]) -> InstallAllScope {
+        let requiredIDs = InstallAllScope.localVoiceRequiredIDs
+        let missingIDs = requiredIDs.filter { id in
+            guard let state = byModelID[id] else { return true }
+            return !state.phase.isTerminalReady
+        }
+        let missingNames = missingIDs.map(ModelInstallCatalog.displayName(for:))
+        let includesInkling = missingIDs.contains("inkling-llm")
+        let speechMissingCount = ModelInstallUnit.speechStack.modelIDs.filter { missingIDs.contains($0) }.count
+        let includesSpeech = speechMissingCount > 0
+        let isInstalling = activeUnit != nil || !queuedUnits.isEmpty
+        let canResume = !isInstalling && missingIDs.contains { byModelID[$0]?.hasResumableData == true }
+
+        let buttonTitle: String
+        let scopeSubtitle: String
+        if missingIDs.isEmpty {
+            buttonTitle = "Installed"
+            scopeSubtitle = "All \(requiredIDs.count) required Local Voice and Chat models are installed."
+        } else if includesInkling && includesSpeech {
+            buttonTitle = canResume ? "Resume All (\(missingIDs.count))" : "Install All (\(missingIDs.count))"
+            scopeSubtitle = "Installs Inkling 2 Mini and \(speechMissingCount) speech models (~18.5 GB). Optional plugins like Locomo Music stay separate."
+        } else if includesSpeech {
+            buttonTitle = canResume ? "Resume Voice Models (\(speechMissingCount))" : "Install All (\(speechMissingCount))"
+            scopeSubtitle = "Installs \(speechMissingCount) speech models (VAD, ASR, Smart-Turn, TTS). Inkling 2 Mini is installed; optional plugins stay separate."
+        } else {
+            buttonTitle = canResume ? "Resume Inkling" : "Install Inkling"
+            scopeSubtitle = "Installs Inkling 2 Mini (~17 GB). Speech models are installed; optional plugins like Locomo Music stay separate."
+        }
+
+        return InstallAllScope(
+            requiredModelIDs: requiredIDs,
+            missingModelIDs: missingIDs,
+            missingModelNames: missingNames,
+            includesInkling: includesInkling,
+            includesSpeechStack: includesSpeech,
+            buttonTitle: buttonTitle,
+            scopeSubtitle: scopeSubtitle,
+            excludedOptionalNames: InstallAllScope.optionalExcludedNames,
+            isInstalling: isInstalling,
+            canInstall: !missingIDs.isEmpty && !isInstalling && runtime.modelSetupEnabled && !runtime.voiceBackendIsBro,
+            canCancel: isInstalling && activeUnit.map { units[$0]?.phase != .cancelling } ?? true,
+            canResume: canResume
+        )
+    }
+}

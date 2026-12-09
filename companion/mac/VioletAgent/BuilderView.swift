@@ -4,12 +4,23 @@ import SwiftUI
 
 struct BuilderView: View {
     let builder: BuilderSummary
+    var canOpenOnPhone: Bool = true
+    var phoneName: String = "your phone"
+    var openOnPhone: (() -> Void)? = nil
+    var canSendToViolet: Bool = false
+    var physicalVioletName: String? = nil
+    var physicalVioletOnline: Bool = false
+    var sendToViolet: ((@escaping (Bool, String) -> Void) -> Void)? = nil
     let stop: () -> Void
     let retry: () -> Void
     let share: () -> Void
 
+    @State private var sendingToViolet = false
+    @State private var sendNotice: String?
+
     private var build: BuildCardState { builder.build }
     private var running: Bool { build.status == .running || build.status == .queued }
+    private var originLabel: String { builder.origin.displayLabel }
     @Environment(\.showPhone) private var showPhone
 
     var body: some View {
@@ -20,7 +31,12 @@ struct BuilderView: View {
                         .frame(width: 84, height: 84)
                         .opacity(running ? 1 : 0.55)
                     VStack(alignment: .leading, spacing: 6) {
-                        Caps(builder.stage, color: running ? Violet.live : Violet.inkSoft)
+                        HStack(spacing: 8) {
+                            Caps(builder.stage, color: running ? Violet.live : Violet.inkSoft)
+                            Text("· \(originLabel)")
+                                .font(Violet.text(12).weight(.medium))
+                                .foregroundStyle(Violet.inkSoft)
+                        }
                         Text(build.title).font(Violet.display(36)).foregroundStyle(Violet.ink)
                         time
                     }
@@ -34,7 +50,10 @@ struct BuilderView: View {
                         StepPill(text: build.detail.isEmpty ? "Working" : build.detail, done: false).transition(.resolve)
                     }
                     if build.status == .done {
-                        StepPill(text: "On your phone, with its own tile on Home", done: true)
+                        StepPill(text: builder.isOfflineCached
+                                 ? "Installed on \(originLabel) (currently offline)"
+                                 : "On \(originLabel), with its own tile on Home",
+                                 done: true)
                     }
                 }
                 .animation(Violet.spring, value: build)
@@ -45,7 +64,32 @@ struct BuilderView: View {
                 HStack(spacing: 8) {
                     switch build.status {
                     case .done:
-                        Button(action: showPhone) { Label("Test it", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark, height: 40))
+                        if build.installed, let openOnPhone {
+                            Button(action: openOnPhone) {
+                                Label(canOpenOnPhone ? "Open on \(originLabel)" : "\(originLabel) is offline", systemImage: "iphone")
+                            }
+                            .buttonStyle(Pill(kind: .dark, height: 40))
+                            .disabled(!canOpenOnPhone)
+                        } else {
+                            Button(action: showPhone) { Label("Test it", systemImage: "iphone") }.buttonStyle(Pill(kind: .dark, height: 40))
+                        }
+                        if canSendToViolet, let sendToViolet {
+                            let targetName = physicalVioletName ?? "Violet"
+                            Button {
+                                sendingToViolet = true
+                                sendNotice = nil
+                                sendToViolet { ok, msg in
+                                    sendingToViolet = false
+                                    sendNotice = ok ? "Sent to \(targetName)." : msg
+                                }
+                            } label: {
+                                Label(sendingToViolet ? "Sending…" : (physicalVioletOnline ? "Send to Violet" : "\(targetName) is offline"),
+                                      systemImage: "arrow.up.forward.app")
+                            }
+                            .buttonStyle(Pill(kind: .raised, height: 40))
+                            .disabled(!physicalVioletOnline || sendingToViolet)
+                            .help(physicalVioletOnline ? "Install \(build.title) on \(targetName)" : "Connect \(targetName) to send this app to it")
+                        }
                         Button(action: share) { Label("Share to the store", systemImage: "bag") }.buttonStyle(Pill(kind: .raised, height: 40))
                         ShareWithFriend(build: build)
                     case .failed, .stopped:
@@ -56,6 +100,12 @@ struct BuilderView: View {
                     }
                 }
                 .padding(.top, 18)
+                if let sendNotice {
+                    Text(sendNotice)
+                        .font(Violet.text(13))
+                        .foregroundStyle(Violet.inkSoft)
+                        .padding(.top, 10)
+                }
             }
             .padding(.top, 64)
             .padding(.horizontal, textInset)
@@ -81,7 +131,16 @@ struct BuilderView: View {
 /// Your apps: everything your agent made or is making for your phone, as tiles; open one for its page.
 struct AppsPage: View {
     let builders: [BuilderSummary]
+    var emptyState: YourAppsCatalog.EmptyState = .nothingYet
+    var isOfflineCached: Bool = false
+    var canOpenOnPhone: Bool = true
+    var phoneName: String = "your phone"
+    var physicalVioletName: String? = nil
+    var physicalVioletOnline: Bool = false
     let open: (String) -> Void
+    var openApp: ((String) -> Void)? = nil
+    var openBuilderApp: ((BuilderSummary) -> Void)? = nil
+    var sendBuilderToViolet: ((BuilderSummary) -> Void)? = nil
     let missions: () -> Void
     @Environment(\.showPhone) private var showPhone
 
@@ -93,17 +152,53 @@ struct AppsPage: View {
                     .font(Violet.text(14.5)).foregroundStyle(Violet.inkSoft).lineSpacing(3)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 8).padding(.bottom, 24)
-                Text("Made by your agent").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft).padding(.bottom, 10)
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text("Made by your agent").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
+                    if isOfflineCached && !builders.isEmpty {
+                        Text("· Showing last synced apps (\(phoneName) is offline)")
+                            .font(Violet.text(12)).foregroundStyle(Violet.inkFaint)
+                    }
+                }
+                .padding(.bottom, 10)
                 if builders.isEmpty {
                     VStack(alignment: .leading, spacing: 12) {
-                        Text("Nothing yet. Ask your agent for an app, or take on a mission and earn points for it.")
-                            .font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
-                        Button("See the missions", action: missions).buttonStyle(Pill(kind: .dark, height: 34))
+                        switch emptyState {
+                        case .syncing:
+                            HStack(spacing: 8) {
+                                ProgressView().controlSize(.small)
+                                Text("Checking apps on \(phoneName)…")
+                                    .font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
+                            }
+                        case .unavailable:
+                            Text("Connect \(phoneName) to see the apps installed on it.")
+                                .font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
+                            Button("See the missions", action: missions).buttonStyle(Pill(kind: .dark, height: 34))
+                        case .nothingYet, .none:
+                            Text("Nothing yet. Ask your agent for an app, or take on a mission and earn points for it.")
+                                .font(Violet.text(14)).foregroundStyle(Violet.inkSoft)
+                            Button("See the missions", action: missions).buttonStyle(Pill(kind: .dark, height: 34))
+                        }
                     }
                 } else {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 196), spacing: 12)], alignment: .leading, spacing: 12) {
                         ForEach(builders) { b in
-                            Button { open(b.id) } label: { AppCard(builder: b) }.buttonStyle(CardPress())
+                            Button { open(b.id) } label: { AppCard(builder: b) }
+                                .buttonStyle(CardPress())
+                                .contextMenu {
+                                    if b.build.installed, let pkg = b.build.appName {
+                                        if let openBuilderApp {
+                                            Button("Open on \(b.origin.displayLabel)") { openBuilderApp(b) }
+                                                .disabled(!b.canOpen)
+                                        } else if let openApp {
+                                            Button("Open on \(phoneName)") { openApp(pkg) }
+                                                .disabled(!canOpenOnPhone)
+                                        }
+                                        if b.origin.isEmulator, let sendBuilderToViolet, physicalVioletName != nil {
+                                            Button("Send to Violet") { sendBuilderToViolet(b) }
+                                                .disabled(!physicalVioletOnline)
+                                        }
+                                    }
+                                }
                         }
                     }
                 }
@@ -112,9 +207,15 @@ struct AppsPage: View {
                 // the phone's apps as its Home draws them: a tile each, the name at top left, the mark at bottom left
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 6), count: 4), spacing: 6) {
                     ForEach(BuiltInApp.all) { app in
-                        Button(action: showPhone) { HomeTile(app: app) }
+                        Button {
+                            if canOpenOnPhone, let openApp {
+                                openApp(app.packageName)
+                            } else {
+                                showPhone()
+                            }
+                        } label: { HomeTile(app: app) }
                             .buttonStyle(PressScale())
-                            .help("Open the phone to try \(app.name)")
+                            .help(canOpenOnPhone ? "Open \(app.name) on \(phoneName)" : "Open the phone to try \(app.name)")
                     }
                 }
             }
@@ -153,7 +254,18 @@ private struct AppCard: View {
             }
             VStack(alignment: .leading, spacing: 3) {
                 Text(build.title).font(Violet.text(15)).foregroundStyle(Violet.ink).lineLimit(1)
-                Text(running ? builder.stage : builder.line).font(Violet.text(12.5)).foregroundStyle(Violet.inkSoft).lineLimit(1)
+                HStack(spacing: 4) {
+                    Text(builder.origin.displayLabel)
+                        .font(Violet.text(11.5).weight(.medium))
+                        .foregroundStyle(Violet.inkSoft)
+                    Text("·")
+                        .font(Violet.text(11.5))
+                        .foregroundStyle(Violet.inkFaint)
+                    Text(running ? builder.stage : (builder.isOfflineCached ? "Offline cache" : builder.line))
+                        .font(Violet.text(12))
+                        .foregroundStyle(Violet.inkSoft)
+                        .lineLimit(1)
+                }
             }
         }
         // the same space at the top and the sides; at the foot a lane for a build's progress, the same on every card
@@ -196,6 +308,7 @@ struct BuiltInApp: Identifiable {
     let name: String
     let symbol: String
     var id: String { name }
+    var packageName: String { name == "Browser" ? "ladybird" : name.lowercased() }
 
     static let all: [BuiltInApp] = [
         // (the agent is not a tile: it is the Ask the agent bar on Home)

@@ -56,7 +56,10 @@ final class ShieldSigner {
 
     /// The Secure Enclave key, created on first use and kept in the keychain as an opaque blob.
     private static func enclaveKey() -> SecureEnclave.P256.Signing.PrivateKey? {
-        let tag = "com.immortal.violet.shield.p256"
+        let baseTag = "com.immortal.violet.shield.p256"
+        let profile = (Bundle.main.object(forInfoDictionaryKey: "VioletAgentProfile") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let tag = profile == "Dev" ? "\(baseTag).dev" : baseTag
         let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrAccount as String: tag, kSecReturnData as String: true]
         var item: CFTypeRef?
         if SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess, let data = item as? Data,

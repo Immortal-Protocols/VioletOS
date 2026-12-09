@@ -27,31 +27,7 @@ fi
 
 if [[ -n "$XCODEGEN" ]]; then
   echo "Generating VioletAgent.xcodeproj with $XCODEGEN..."
-  if [[ -d "$REPO_ROOT/build/shield/VioletShieldEmbedder.mlpackage" && -d "$REPO_ROOT/build/shield/VioletShieldHead.mlpackage" ]]; then
-    (cd "$MAC_DIR" && "$XCODEGEN" generate)
-  else
-    echo "Optional build/shield Core ML models not present; generating project without them (built-in Shield rules remain active)."
-    TMP_SPEC="$MAC_DIR/.project.release.tmp.yml"
-    trap 'rm -f "$TMP_SPEC"' EXIT
-    /usr/bin/python3 - "$MAC_DIR/project.yml" "$TMP_SPEC" <<'PY'
-import sys
-from pathlib import Path
-src, dst = Path(sys.argv[1]).read_text().splitlines(True), Path(sys.argv[2])
-out = []
-skip = False
-for line in src:
-    if "../../build/shield/" in line:
-        skip = True
-        continue
-    if skip:
-        if line.startswith("        "):
-            continue
-        skip = False
-    out.append(line)
-dst.write_text("".join(out))
-PY
-    (cd "$MAC_DIR" && "$XCODEGEN" generate --spec "$TMP_SPEC")
-  fi
+  (cd "$MAC_DIR" && "$XCODEGEN" generate)
 else
   echo "Using existing $MAC_DIR/VioletAgent.xcodeproj (xcodegen not found)"
 fi
@@ -86,5 +62,23 @@ echo "Embedding Sparkle 2 release configuration..."
   --public-ed-key "$SPARKLE_PUBLIC_ED_KEY" \
   --sign-identity -
 /usr/bin/python3 "$SCRIPT_DIR/sparkle_framework.py" verify "$OUT_APP" --skip-codesign
+
+EMULATOR_CACHE="${VIOLET_EMULATOR_CACHE:-$REPO_ROOT/build/emulator-cache}"
+EMULATOR_IMAGE_DIR="${VIOLET_EMULATOR_IMAGE_DIR:-$REPO_ROOT/build/sel4/qemu-aarch64}"
+if [[ "${VIOLET_BUNDLE_EMULATOR:-1}" != "0" ]]; then
+  if [[ -f "$EMULATOR_IMAGE_DIR/qemu64.json" ]]; then
+    echo "Bundling self-contained VioletOS emulator from $EMULATOR_IMAGE_DIR..."
+    /usr/bin/python3 "$SCRIPT_DIR/bundle_emulator.py" bundle \
+      "$OUT_APP" \
+      --cache-dir "$EMULATOR_CACHE" \
+      --image-dir "$EMULATOR_IMAGE_DIR" \
+      --fetch \
+      --sign-identity -
+    /usr/bin/python3 "$SCRIPT_DIR/bundle_emulator.py" verify "$OUT_APP"
+  else
+    echo "ERROR: Missing bundled emulator image ($EMULATOR_IMAGE_DIR/qemu64.json). Run 'make qemu-image' or set VIOLET_EMULATOR_IMAGE_DIR (or pass VIOLET_BUNDLE_EMULATOR=0 to opt out)." >&2
+    exit 1
+  fi
+fi
 
 echo "Staged clean Release app at: $OUT_APP"

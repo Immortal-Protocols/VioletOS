@@ -300,18 +300,16 @@ private struct UpdateProgressBar: View {
     }
 }
 
-/// Compact Updates section inside SettingsSheet.
+/// Update controls and status on the Settings page.
 struct UpdateSettingsSection: View {
     @ObservedObject var updater: AppUpdater
     let onOpenUpdate: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text("Updates")
-                .font(Violet.text(14).weight(.medium))
-                .foregroundStyle(Violet.ink)
             Toggle("Check for updates automatically", isOn: $updater.automaticChecksEnabled)
                 .toggleStyle(.switch)
+                .disabled(Store.profile == "Dev")
                 .font(Violet.text(13))
                 .foregroundStyle(Violet.ink)
             HStack(alignment: .center, spacing: 12) {

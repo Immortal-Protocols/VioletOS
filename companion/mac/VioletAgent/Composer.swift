@@ -11,6 +11,7 @@ let textInset: CGFloat = 18
 
 struct Composer: View {
     let state: ConversationState
+    var acceptsDraftWhileStarting: Bool = true
     @Binding var draft: String
     var focused: FocusState<Bool>.Binding
     @ObservedObject var dictation: Dictation
@@ -50,17 +51,19 @@ struct Composer: View {
                         .onTapGesture { voice.interrupt() }
                 }
                 TextField("", text: $draft,
-                          prompt: Text(dictation.listening ? "Listening" : (state.canCompose ? "Ask \(state.agentName)" : "")).italic(dictation.listening),
+                          prompt: Text(dictation.listening ? "Listening" : "").italic(dictation.listening),
                           axis: .vertical)
                     .textFieldStyle(.plain)
+                    .accessibilityLabel("Message")
                     .font(Violet.text(15.5))
                     .italic(dictation.listening)
                     .foregroundStyle(dictation.listening ? Violet.inkSoft : Violet.ink)
                     .lineLimit(1...10)
                     .focused(focused)
-                    .disabled(!state.canCompose || voice.on)
+                    .disabled((!state.canCompose && !acceptsDraftWhileStarting) || voice.on)
                     .opacity(voice.on ? 0 : 1)
-                    // Return sends; Cmd-Return queues it for when the agent is done; Shift-Return starts a new line
+                    // Return sends (or visibly explains why sending is blocked while preserving the draft);
+                    // Cmd-Return queues it for when the agent is done; Shift-Return starts a new line.
                     .onKeyPress(.return, phases: .down) { press in
                         if press.modifiers.contains(.shift) || press.modifiers.contains(.option) {
                             draft.append("\n")
@@ -148,7 +151,7 @@ struct Composer: View {
                 if empty { VoiceBars().transition(.opacity) } else { Image(systemName: "arrow.up").transition(.opacity) }
             }
             .buttonStyle(ActionKey(tone: empty ? .live : .ink))
-            .disabled(!state.canCompose || dictation.listening && empty)
+            .disabled(empty && (!state.canCompose || dictation.listening))
             .help(empty ? "Voice chat" : "Send (Return) · queue it for after (⌘Return)")
             .accessibilityLabel(empty ? "Voice chat" : "Send")
             .animation(Violet.spring, value: empty)
@@ -292,6 +295,15 @@ struct ModelMenu: View {
     /// the provider tapped while a chat is open: it waits for Switch, said under its row
     @State private var confirming: String?
 
+    /// where a provider answers from, shown next to its name
+    private static func place(of provider: String) -> String {
+        switch provider {
+        case "local": return "local"
+        case "codex", "chatgpt", "bro": return "cloud"
+        default: return ""
+        }
+    }
+
     var body: some View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Answered by").font(Violet.text(12).weight(.medium)).foregroundStyle(Violet.inkSoft)
@@ -311,7 +323,7 @@ struct ModelMenu: View {
                             close()
                         }
                     } label: {
-                        MenuLine(name: m.name, line: m.line, on: m.selected)
+                        MenuLine(name: m.name, line: m.line, on: m.selected, trail: Self.place(of: m.id))
                     }
                     .buttonStyle(MenuRow())
                     if confirming == m.id {
@@ -435,17 +447,27 @@ private struct MenuLine: View {
     let line: String
     let on: Bool
     var small = false
+    /// a quiet word beside the name (a provider's "local" or "cloud")
+    var trail = ""
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
             VStack(alignment: .leading, spacing: 2) {
-                Text(name).font(Violet.text(small ? 13.5 : 14)).foregroundStyle(Violet.ink)
+                // the word shares the name's line, so the line under it keeps the row's whole width
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(name).font(Violet.text(small ? 13.5 : 14)).foregroundStyle(Violet.ink)
+                    if !trail.isEmpty {
+                        Text(trail).font(Violet.text(12)).foregroundStyle(Violet.inkSoft)
+                            .lineLimit(1).fixedSize()
+                    }
+                }
                 if !line.isEmpty {
                     Text(line).font(Violet.text(small ? 11.5 : 12)).foregroundStyle(Violet.inkSoft)
                         .lineLimit(1)
                 }
             }
-            Spacer(minLength: 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.trailing, 8)
             Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(Violet.ink).opacity(on ? 1 : 0).padding(.top, small ? 1 : 3)
         }

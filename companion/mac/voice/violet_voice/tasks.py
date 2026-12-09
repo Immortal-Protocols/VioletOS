@@ -24,6 +24,7 @@ class Task:
     background: bool = False
     ready_to_send: dict | None = None
     approved: dict | None = field(default=None, repr=False)
+    turn_origin: str = "phone"  # "phone" | "mac_text"
 
     def to_dict(self) -> dict:
         end = self.finished or time.time()

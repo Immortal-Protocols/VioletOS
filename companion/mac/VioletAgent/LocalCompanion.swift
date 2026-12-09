@@ -14,22 +14,18 @@ final class LocalCompanion {
         let password: String
     }
 
-    private let repo: URL
     private let directory: URL
     private let invitation: () -> String?
     private let status: (UInt16?) -> Void
     private let password = UUID().uuidString + UUID().uuidString
     private var server: RelayServer?
-    private var relay: Process?
-    private var pipe: Pipe?
-    private var readyBuffer = Data()
+    private var relayServer: LocalRelayServer?
     private var lockFD: Int32 = -1
     private var observer: NSObjectProtocol?
 
     private var manifest: URL { directory.appendingPathComponent("connection.json") }
 
     init(repo: URL, directory: URL, invitation: @escaping () -> String?, status: @escaping (UInt16?) -> Void) {
-        self.repo = repo
         self.directory = directory
         self.invitation = invitation
         self.status = status
@@ -49,24 +45,19 @@ final class LocalCompanion {
             lockFD = fd
             try? FileManager.default.removeItem(at: manifest)
 
-            let output = Pipe()
-            let child = Process()
-            child.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-            child.arguments = [repo.appendingPathComponent("tools/chariot-relay/relay.py").path,
-                               "--host", "127.0.0.1", "--port", "0"]
-            child.standardOutput = output
-            child.standardError = FileHandle.nullDevice
-            pipe = output
-            relay = child
-            output.fileHandleForReading.readabilityHandler = { [weak self] handle in
-                let bytes = handle.availableData
-                if bytes.isEmpty { handle.readabilityHandler = nil; return }
-                DispatchQueue.main.async { self?.relayOutput(bytes) }
+            let localRelay = LocalRelayServer()
+            let relayPort = try localRelay.start()
+            relayServer = localRelay
+
+            let listener = RelayServer(port: 0, username: "violet", password: password, loopbackOnly: true) { [weak self] respond in
+                DispatchQueue.main.async { respond(self?.invitation()) }
             }
-            child.terminationHandler = { [weak self] _ in
-                DispatchQueue.main.async { self?.stop() }
+            listener.onReady = { [weak self] socksPort in
+                DispatchQueue.main.async { self?.publish(relayPort: relayPort, socksPort: socksPort) }
             }
-            try child.run()
+            server = listener
+            listener.start()
+
             observer = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification,
                                                                object: nil, queue: .main) { [weak self] _ in
                 self?.stop()
@@ -77,26 +68,8 @@ final class LocalCompanion {
         }
     }
 
-    private func relayOutput(_ bytes: Data) {
-        guard lockFD >= 0, server == nil else { return }
-        readyBuffer.append(bytes)
-        guard let newline = readyBuffer.firstIndex(of: 10) else { return }
-        let line = String(decoding: readyBuffer.prefix(upTo: newline), as: UTF8.self)
-        guard line.contains("Violet Agent relay on 127.0.0.1:"),
-              let field = line.split(separator: ":").last, let port = UInt16(field) else { return }
-
-        let listener = RelayServer(port: 0, username: "violet", password: password, loopbackOnly: true) { [weak self] respond in
-            DispatchQueue.main.async { respond(self?.invitation()) }
-        }
-        listener.onReady = { [weak self] socksPort in
-            DispatchQueue.main.async { self?.publish(relayPort: port, socksPort: socksPort) }
-        }
-        server = listener
-        listener.start()
-    }
-
     private func publish(relayPort: UInt16, socksPort: UInt16) {
-        guard lockFD >= 0, relay?.isRunning == true, socksPort != 0 else { return }
+        guard lockFD >= 0, relayServer != nil, socksPort != 0 else { return }
         let temporary = directory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: temporary) }
         do {
@@ -114,11 +87,8 @@ final class LocalCompanion {
 
     func stop() {
         if let observer { NotificationCenter.default.removeObserver(observer); self.observer = nil }
-        pipe?.fileHandleForReading.readabilityHandler = nil
-        pipe = nil
-        relay?.terminationHandler = nil
-        if relay?.isRunning == true { relay?.terminate() }
-        relay = nil
+        relayServer?.stop()
+        relayServer = nil
         server?.stop()
         server = nil
         if lockFD >= 0 {

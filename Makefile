@@ -294,6 +294,8 @@ ifeq ($(shell uname -s),Darwin)
 	@mkdir -p build/tests/companion-store
 	swiftc $(addprefix companion/mac/VioletAgent/,Secure.swift Store.swift PhoneApps.swift) companion/mac/Tests/MultiPhoneStoreHost.swift -o build/tests/companion-store/host
 	build/tests/companion-store/host
+	swiftc $(addprefix companion/mac/VioletAgent/,PhoneApps.swift YourAppsCatalog.swift) companion/mac/Tests/YourAppsCatalogHost.swift -o build/tests/companion-store/your-apps
+	build/tests/companion-store/your-apps
 	swiftc $(addprefix companion/mac/VioletAgent/,Secure.swift Store.swift PhoneLink.swift Direct.swift Relay.swift) companion/mac/Tests/MultiPhoneRoutingHost.swift -o build/tests/companion-store/routing
 	build/tests/companion-store/routing
 	@mkdir -p build/tests/companion-publisher
@@ -305,10 +307,20 @@ ifeq ($(shell uname -s),Darwin)
 	@mkdir -p build/tests/companion-local-models
 	swiftc companion/mac/VioletAgent/LocalModelsStatus.swift companion/mac/Tests/LocalModelsStatusHost.swift -o build/tests/companion-local-models/host
 	build/tests/companion-local-models/host
+	@mkdir -p build/tests/companion-onboarding
+	swiftc companion/mac/VioletAgent/ModelInstaller.swift companion/mac/VioletAgent/LocalModelsStatus.swift companion/mac/VioletAgent/Onboarding.swift companion/mac/Tests/OnboardingHost.swift -o build/tests/companion-onboarding/host
+	build/tests/companion-onboarding/host
+	@mkdir -p build/tests/companion-mac-typed-audio
+	swiftc $(addprefix companion/mac/VioletAgent/,LocalModelsStatus.swift VoiceBackend.swift BroAgent.swift) companion/mac/Tests/MacTypedAudioHost.swift -o build/tests/companion-mac-typed-audio/host
+	build/tests/companion-mac-typed-audio/host
 endif
 	python3 companion/mac/scripts/test_share.py
 	python3 companion/mac/scripts/test_companion_accounts.py
+	python3 companion/mac/scripts/test_shield_models.py
+	python3 companion/mac/scripts/test_bundle_emulator.py
+	python3 companion/mac/voice/violet_voice/tests/test_install_inkling.py
 	python3 companion/mac/voice/violet_voice/tests/test_local_inkling.py
+	python3 companion/mac/voice/violet_voice/tests/test_mac_typed_audio.py
 	python3 companion/mac/voice/violet_voice/tests/test_model_daemon.py
 	python3 tools/test_chariot_app.py
 	python3 tools/chariot-host/test_host.py

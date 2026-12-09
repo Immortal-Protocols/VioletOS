@@ -61,6 +61,28 @@ this file in Contents/Resources/ of the application bundle.
     - License: MIT License
     - Full text bundled as: Contents/Resources/LICENSE-Sparkle.txt
 
+14. QEMU (v11.1.4) and Bundled Emulator Runtime Libraries
+    - Source: https://www.qemu.org/
+    - License: GNU General Public License v2.0 only (GPL-2.0-only)
+    - Bundled runtime libraries include: capstone (BSD-3-Clause), dtc/libfdt
+      (GPL-2.0-or-later OR BSD-2-Clause), gettext/libintl (GPL-3.0-or-later AND
+      LGPL-2.1-or-later), glib (LGPL-2.1-or-later), gmp (LGPL-3.0-or-later OR
+      GPL-2.0-or-later), gnutls (LGPL-2.1-or-later AND GPL-3.0-only),
+      jpeg-turbo (IJG / Zlib / BSD-3-Clause), libidn2 (GPL-2.0-or-later /
+      LGPL-3.0-or-later / Unicode), libpng (libpng-2.0), libslirp (BSD-3-Clause),
+      libssh (LGPL-2.1-or-later), libtasn1 (LGPL-2.1-or-later), libunistring
+      (GPL-2.0-or-later OR LGPL-3.0-or-later), libusb (LGPL-2.1-or-later),
+      lzo (GPL-2.0-or-later), ncurses (X11), nettle (GPL-2.0-or-later OR
+      LGPL-3.0-or-later), openssl@4 (Apache-2.0), p11-kit (BSD-3-Clause),
+      pcre2 (BSD-3-Clause), pixman (MIT), snappy (BSD-3-Clause), vde
+      (GPL-2.0-or-later AND LGPL-2.1-or-later), and zstd (BSD-3-Clause / MIT).
+    - Full license texts and component inventory bundled under:
+      Contents/Resources/Emulator/LICENSES/
+    - GPL / LGPL Source Availability: Corresponding source code for QEMU and
+      all GPL/LGPL-licensed runtime libraries is available from each project's
+      upstream homepage and will be provided upon written request to Immortal
+      Company for at least three years following distribution.
+
 --------------------------------------------------------------------------------
 Apache License 2.0 (summary notice)
 Licensed under the Apache License, Version 2.0 (the "License"); you may not use

@@ -150,7 +150,7 @@ final class PhoneLink {
             let o = Offer(identity: identity, role: Wire.mac, mode: Wire.pairing, room: room, answering: h.x)
             relay?.send(o.message)
             guard Session(ours: o, theirs: h, role: Wire.mac, room: room, phone: h.ed, mac: macKey) != nil else { return }
-            let name = inv.relay == Self.emulatorRelay ? "VioletOS emulator" : "VioletOS phone"
+            let name = inv.relay == Self.emulatorRelay ? "VioletOS emulator" : PairedPhone.defaultHandsetName
             let p = PairedPhone(key: h.ed.hex, name: name, relay: inv.relay)
             inviting = nil
             onEvent(.note(inv.relay == Self.emulatorRelay ? "paired with the local emulator" : "paired: the phone read this Mac's code"))
@@ -172,7 +172,7 @@ final class PhoneLink {
         guard let s = Session(ours: o, theirs: h, role: Wire.mac, room: room, phone: h.ed, mac: macKey) else { return }
         if let inv = pairing {
             pairing = nil
-            let p = PairedPhone(key: inv.phoneKey.hex, name: inv.name, relay: inv.relay)
+            let p = PairedPhone(key: inv.phoneKey.hex, name: PairedPhone.normalizedName(inv.name), relay: inv.relay)
             onEvent(.paired(p))
             return
         }
