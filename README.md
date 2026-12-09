@@ -107,7 +107,7 @@ Radio carries the Bluetooth controller's HCI on the handset, since the controlle
 
 | | QEMU on a Mac | Moto G Pure | Moto G Play 2024 |
 | --- | --- | --- | --- |
-| Boot, supervisor, recovery and rollback | Yes | Yes, from slot B, with Android kept on slot A | Slot B boot with Android on A. Slot-success marking is unverified. |
+| Boot, supervisor, recovery and rollback | Yes | Dedicated VioletOS on both slots (fallback on A, active on B), or optional dual-boot on B | Dedicated VioletOS on slot A (default) or A/B VioletOS across slots A and B; slot-success marking verified (`mark_result 0x2`). Optional bring-up dual-boot on B. |
 | Touch and display | Mouse clicks become touch reports | Novatek touch on either DJN panel | Chipone ICNL9916C touch, 720 × 1600 display |
 | Storage | Virtual disks | eMMC volume inside boot B; app data survives reboot | Dedicated install: 10 GB for apps, remaining userdata for encrypted files; 500 MiB dual boot |
 | Wi-Fi | Virtual access points, open and WPA2; HTTPS through the Mac | Scan, choose and type the password in Settings › Wi-Fi (WPA2-Personal; WPA3-Personal and Enterprise are host-tested only, never tried on a real access point), or provision over USB; HTTPS UUID | WPA2-Personal in Settings. Saved profile, scan and DHCP verified on the handset. |
@@ -206,7 +206,7 @@ The Moto G Pure runs it too: `make moto64` builds a boot image whose header asks
 
 ### Moto G Play 2024
 
-The supported model is the **XT2413-2** (board **fogona**, RETUS). The daily image plays Music through the built-in speakers while connected to Wi-Fi. Get the [factory ZIP or cached firmware](targets/moto-g-play-2024/README.md#factory-zip-and-extracted-firmware) for touch, WLAN, audio DSP and speaker calibration. VioletOS uses a dedicated 500 MiB UFS logical partition. In a dual-boot install, VioletOS boots from slot B and Android boots from slot A. A VioletOS-only first install uses that partition and physical `userdata` together to provide 10 GB for installed apps and approximately 45.5 GB for encrypted files on the tested 64 GB model. See the [large-storage install procedure](targets/moto-g-play-2024/README.md#violetos-only-first-install-on-a-64-gb-g-play). See the [build instructions](targets/moto-g-play-2024/README.md) and the [migration procedure for existing files and saved Wi-Fi](targets/moto-g-play-2024/storage-migration.md).
+The supported model is the **XT2413-2** (board **fogona**, RETUS). The daily image plays Music through the built-in speakers while connected to Wi-Fi. Get the [factory ZIP or cached firmware](targets/moto-g-play-2024/README.md#factory-zip-and-extracted-firmware) for touch, WLAN, audio DSP and speaker calibration. A dedicated VioletOS install replaces Android on slot A (or runs VioletOS on both slots A and B for A/B OTA once slot B's bootloader firmware is populated) and combines the 500 MiB `violetdata` UFS logical partition with physical `userdata` to provide 10 GB for installed apps and approximately 45.5 GB for encrypted files on the tested 64 GB model. Optional bring-up dual-boot keeps stock Android on slot A and boots VioletOS from slot B inside `violetdata`. See the [large-storage install procedure](targets/moto-g-play-2024/README.md#violetos-only-first-install-on-a-64-gb-g-play). See the [build instructions](targets/moto-g-play-2024/README.md) and the [migration procedure for existing files and saved Wi-Fi](targets/moto-g-play-2024/storage-migration.md).
 
 #### Build and flash with `violet-moto`
 
