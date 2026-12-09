@@ -839,6 +839,9 @@ mod studio_tests {
     /// under the last; all of it moves with the scroll, nothing stands still over the networks.
     #[test]
     fn the_list_page_scrolls_as_one_page() {
+        // (the look is the process's: Studio worn under the lock, or a test of the default look
+        // running beside it sees Studio)
+        let _l = fp::look::hold_worn();
         studio_worn();
         assert_eq!(window(), (292, 1568));
         assert_eq!(state_rect(0), Rect::new(24, 292, 696, 464));
