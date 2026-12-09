@@ -1,9 +1,35 @@
 {
   "schema_version": "1.0.0",
   "repo": "Immortal-Protocols/VioletOS",
-  "count": 26,
-  "generated_at": "2026-12-08T23:13:32Z",
+  "count": 28,
+  "generated_at": "2026-12-09T03:29:57Z",
   "missions": [
+    {
+      "number": 221,
+      "title": "[Mission] Keep live voice sessions active while the screen is off",
+      "state": "closed",
+      "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/221",
+      "updated_at": "2026-12-09T03:29:39Z",
+      "labels": [
+        "mission",
+        "mission:os",
+        "tier:medium"
+      ],
+      "body": "## Summary\nKeep an active live voice session listening when the display turns off.\n\n## Points\n300\n\n## Goal\nKeep a VioletOS live voice session active when someone presses the power button to turn off the display or when the display times out. Screen-off by itself must not stop microphone capture, audio streaming, or the session connection; waking the display should return to the same conversation. Let the display sleep normally and preserve existing microphone permission and privacy boundaries. Audio capture must not begin or continue outside an explicitly active voice session.\n\n## Acceptance Criteria\n- [ ] During an active live voice session, power-button screen-off and ordinary display timeout leave microphone capture and the conversation connection active; the user can continue speaking while the display is dark\n- [ ] Waking the display returns to the same live session without a second wake/start action, reconnection, duplicate session, lost input, or forced UI reload\n- [ ] Screen-off handling keeps only the services, audio focus, and power resources needed by an active session; it does not keep the display lit or hold the system fully awake unnecessarily\n- [ ] Ending the conversation, microphone-permission revocation, transport loss, and audio-focus or device-route changes produce accurate session state; ending stops capture, and wake does not silently restart it\n- [ ] Host integration tests cover screen-off/on lifecycle during live audio, explicit session end, and disconnect or permission-loss behavior\n- [ ] Document and verify on a Fogona handset that both the power-button and display-timeout paths preserve an active session\n\n## Hints\n- Inspect live voice capture, session lifecycle/audio focus, display power, and sleep services before choosing a keepalive mechanism\n- Reuse existing background-agent and audio-permission patterns; do not weaken microphone protections or prevent normal display sleep\n"
+    },
+    {
+      "number": 220,
+      "title": "Adaptive Night Light",
+      "state": "open",
+      "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/220",
+      "updated_at": "2026-12-09T02:02:59Z",
+      "labels": [
+        "mission",
+        "mission:os",
+        "tier:medium"
+      ],
+      "body": "## Summary\nWarm Violet’s display after dark, adapting gently to time and ambient light.\n\n## Points\n300\n\n## Goal\nAdd an optional, system-wide adaptive night-light setting for VioletOS. Let people schedule warmer screen colors for the evening and, when supported, adjust the effect to ambient light. First establish which ambient-light sensors VioletOS exposes. Prefer a dedicated light sensor; if camera-based light estimation is considered as a fallback, make it explicitly opt-in, permission-gated, processed on-device, and never save or transmit camera frames. The scheduled mode should still work when no light sensor is available.\n\n## Acceptance Criteria\n- [ ] Settings provides Off, Scheduled, and Adaptive modes, with adjustable evening schedule and warmth strength plus a clear manual override\n- [ ] The effect transitions smoothly at schedule boundaries and responds steadily to ambient-light changes without flicker\n- [ ] The system applies a display-only color transform across VioletOS surfaces without rewriting app content\n- [ ] Adaptive mode uses an available ambient-light sensor; missing or unavailable sensor data falls back cleanly to the selected schedule\n- [ ] Any camera-derived sensing is optional, requires explicit permission and visible user control, analyzes frames only on-device, stores/transmits no images, and stops when disabled\n- [ ] Settings persist across reboot and expose an easy way to pause or disable automatic changes\n- [ ] Host tests cover schedule boundaries, noisy or missing sensor readings, manual override, and disabled state; verify the final appearance on a Fogona device\n\n## Hints\n- Inspect the existing VioletOS sensor interfaces and compositor/display pipeline before choosing the implementation path\n- Keep sensor collection separate from the display-tone transform so schedule-only operation works on hardware without an ambient-light sensor\n"
+    },
     {
       "number": 207,
       "title": "Screen Privacy",

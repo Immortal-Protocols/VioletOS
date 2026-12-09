@@ -254,3 +254,201 @@ impl Updater {
         self.metadata(m, |c| c.mark_successful(running))
     }
 }
+
+/// Backend for Fogona A<->B inactive-slot GPT OTA across UFS LUN 3 (`boot_a`)
+/// and LUN 5 (`boot_b`). The running slot is never touched during staging or
+/// read-back hashing; only `switch_to_target()` demotes it to proven fallback.
+pub trait FogonaSlotMedium {
+    /// Whether the currently running slot is active and marked successful (read live from its GPT).
+    fn running_proven(&mut self) -> Result<bool, ()>;
+    /// Mark the INACTIVE target slot unbootable (`0x80`, backup GPT then primary GPT)
+    /// before writing any image sector. Must never touch the running slot.
+    fn guard_target_unbootable(&mut self) -> Result<(), ()>;
+    /// Commit the A<->B switch after manifest write + flush:
+    /// re-verify staged v4/`ARM\x64`/`FGIMAGE1` head on target, arm target as active
+    /// counted trial (`0x37`), demote proven running slot to rollback fallback
+    /// (`priority=2`, `active=0`, `successful=1` preserved), swap Qualcomm Type GUIDs
+    /// if applicable, and switch UFS `bBootLunEn` to the target XBL LUN.
+    fn switch_to_target(&mut self) -> Result<(), ()>;
+    /// Write whole 512-byte sectors to the INACTIVE target slot from offset `first` (64 KiB DMA runs).
+    fn write_target_run(&mut self, first: u32, buf: &[u8]) -> Result<(), ()>;
+    /// Read whole 512-byte sectors from the INACTIVE target slot from offset `first` (64 KiB DMA runs).
+    fn read_target_run(&mut self, first: u32, buf: &mut [u8]) -> Result<(), ()>;
+    /// Flush the INACTIVE target slot's UFS LUN (`SYNCHRONIZE CACHE(10)`).
+    fn flush_target(&mut self) -> Result<(), ()>;
+    /// Validate Android boot v4 + `ARM\x64` + `FGIMAGE1` image head before touching flash.
+    fn validate_head(&self, sector0: &Sector, kernel_head: &Sector) -> Result<(), ()>;
+}
+
+/// Fogona A<->B inactive-slot ping-pong OTA state machine:
+/// - Unavailable (`capacity == 0`) on RAM `fastboot boot` trials, ambiguous GPTs,
+///   or unpopulated inactive-slot bootloader firmware (`slot == None`).
+/// - Refuses writes and switches while the running slot is still an unproven trial
+///   (`Error::Trial`), keeping the inactive slot intact as rollback.
+/// - Validates the Android boot v4 + `ARM\x64` + `FGIMAGE1` header before touching flash.
+/// - Marks the INACTIVE target slot unbootable (`0x80`) before the first image write,
+///   never touching the running slot during download, retry, or read-back SHA-256.
+/// - Holds the manifest sector in memory until `switch()`, reads back and hashes
+///   with multi-block UFS DMA runs, then writes manifest + flushes + switches active
+///   slot to the target as a counted trial while keeping the running slot proven.
+pub struct FogonaAbUpdater {
+    slot: Option<(usize, u32)>,
+    guarded: bool,
+    sha: Sha256,
+    hashed: u32,
+    pending: Option<Sector>,
+}
+
+impl FogonaAbUpdater {
+    /// `slot` is `Some((running_slot_index, target_sectors))` (`0` = A, `1` = B).
+    pub fn new(slot: Option<(usize, u32)>) -> Self {
+        Self {
+            slot: slot.filter(|&(r, n)| r < 2 && n >= 16),
+            guarded: false,
+            sha: Sha256::new(),
+            hashed: 0,
+            pending: None,
+        }
+    }
+    pub fn running(&self) -> Option<usize> {
+        self.slot.map(|(r, _)| r)
+    }
+    pub fn target(&self) -> Option<usize> {
+        self.slot.map(|(r, _)| 1 - r)
+    }
+    pub fn capacity(&self) -> u32 {
+        self.slot.map_or(0, |(_, n)| n)
+    }
+    pub fn proven(&self, m: &mut impl FogonaSlotMedium) -> Result<bool, Error> {
+        self.slot.ok_or(Error::Unavailable)?;
+        m.running_proven().map_err(|_| Error::Io)
+    }
+    fn check_v4_sector0(sector0: &[u8]) -> bool {
+        if sector0.len() < 512 || &sector0[..8] != b"ANDROID!" {
+            return false;
+        }
+        let u32le = |off: usize| u32::from_le_bytes(sector0[off..off + 4].try_into().unwrap());
+        u32le(40) == 4 && u32le(20) == 1584 && u32le(12) == 0 && u32le(8) >= 104
+    }
+    fn validate_incoming_head(m: &impl FogonaSlotMedium, data: &[u8]) -> Result<(), Error> {
+        if data.len() >= 9 * 512 {
+            let s0: &Sector = data[..512].try_into().unwrap();
+            let s8: &Sector = data[8 * 512..9 * 512].try_into().unwrap();
+            m.validate_head(s0, s8).map_err(|_| Error::Metadata(slot::Error::Magic))
+        } else if Self::check_v4_sector0(&data[..512]) {
+            Ok(())
+        } else {
+            Err(Error::Metadata(slot::Error::Magic))
+        }
+    }
+    pub fn write_bytes(&mut self, m: &mut impl FogonaSlotMedium, first: u32, data: &[u8]) -> Result<(), Error> {
+        let (_, cap) = self.slot.ok_or(Error::Unavailable)?;
+        if data.is_empty() || data.len() % 512 != 0 {
+            return Err(Error::Bounds);
+        }
+        let count = (data.len() / 512) as u32;
+        if first.checked_add(count).map_or(true, |end| end > cap) {
+            return Err(Error::Bounds);
+        }
+        let last = cap - 1;
+        self.sha = Sha256::new();
+        self.hashed = 0;
+        if first == last && count == 1 {
+            let mut s = [0u8; 512];
+            s.copy_from_slice(data);
+            self.pending = Some(s);
+            return Ok(());
+        }
+        if first + count > last {
+            return Err(Error::Bounds);
+        }
+        if !self.guarded {
+            if !self.proven(m)? {
+                return Err(Error::Trial);
+            }
+            if first != 0 {
+                return Err(Error::Order);
+            }
+            Self::validate_incoming_head(m, data)?;
+            m.guard_target_unbootable().map_err(|_| Error::Io)?;
+            self.guarded = true;
+        } else if first == 0 {
+            Self::validate_incoming_head(m, data)?;
+        }
+        m.write_target_run(first, data).map_err(|_| Error::Io)
+    }
+    pub fn read_bytes(&self, m: &mut impl FogonaSlotMedium, first: u32, out: &mut [u8]) -> Result<(), Error> {
+        let (_, cap) = self.slot.ok_or(Error::Unavailable)?;
+        if out.is_empty() || out.len() % 512 != 0 {
+            return Err(Error::Bounds);
+        }
+        let count = (out.len() / 512) as u32;
+        if first.checked_add(count).map_or(true, |end| end > cap) {
+            return Err(Error::Bounds);
+        }
+        m.read_target_run(first, out).map_err(|_| Error::Io)
+    }
+    pub fn hash(&mut self, m: &mut impl FogonaSlotMedium, first: u32, count: u32) -> Result<u32, Error> {
+        let cap = self.capacity();
+        if first != self.hashed {
+            return Err(Error::Order);
+        }
+        if count == 0 || count > HASH_STEP || cap < 16 || first.saturating_add(count) > cap - 1 {
+            return Err(Error::Bounds);
+        }
+        m.flush_target().map_err(|_| Error::Io)?;
+        let mut buf = [0u8; 32 * 512];
+        let mut done = 0u32;
+        while done < count {
+            let n = (count - done).min(32);
+            let bytes = n as usize * 512;
+            if m.read_target_run(first + done, &mut buf[..bytes]).is_err() {
+                self.sha = Sha256::new();
+                self.hashed = 0;
+                return Err(Error::Io);
+            }
+            self.sha.update(&buf[..bytes]);
+            done += n;
+        }
+        self.hashed += count;
+        Ok(self.hashed)
+    }
+    pub fn manifest(&self, m: &mut impl FogonaSlotMedium) -> Result<Sector, Error> {
+        let (_, cap) = self.slot.ok_or(Error::Unavailable)?;
+        if let Some(p) = self.pending {
+            return Ok(p);
+        }
+        let mut out = [0u8; 512];
+        m.read_target_run(cap - 1, &mut out).map_err(|_| Error::Io)?;
+        Ok(out)
+    }
+    pub fn digest(&self, sectors: u32) -> Result<[u8; 32], Error> {
+        if sectors == 0 || self.hashed != sectors {
+            return Err(Error::Digest);
+        }
+        Ok(self.sha.clone().finish())
+    }
+    pub fn switch(&mut self, m: &mut impl FogonaSlotMedium, sectors: u32, expect: &[u8; 32]) -> Result<(), Error> {
+        let (_, cap) = self.slot.ok_or(Error::Unavailable)?;
+        if &self.digest(sectors)? != expect {
+            return Err(Error::Digest);
+        }
+        if !self.proven(m)? {
+            return Err(Error::Trial);
+        }
+        if !self.guarded {
+            m.guard_target_unbootable().map_err(|_| Error::Io)?;
+            self.guarded = true;
+        }
+        if let Some(p) = self.pending {
+            m.write_target_run(cap - 1, &p).map_err(|_| Error::Io)?;
+        }
+        m.flush_target().map_err(|_| Error::Io)?;
+        m.switch_to_target().map_err(|_| Error::Io)?;
+        self.guarded = false;
+        self.pending = None;
+        self.sha = Sha256::new();
+        self.hashed = 0;
+        Ok(())
+    }
+}

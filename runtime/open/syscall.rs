@@ -769,21 +769,41 @@ impl Runtime {
             }
             8 => self.open(i, AT_FDCWD, v[0], O_CREAT | O_TRUNC | 1),
             6 => {
-                let app = self.apps[i].as_mut().unwrap();
-                match app.fds.get_mut(a[0] as usize) {
-                    Some(f @ Some(_)) => {
-                        *f = None;
+                let closed_mic = {
+                    let app = self.apps[i].as_mut().unwrap();
+                    match app.fds.get_mut(a[0] as usize) {
+                        Some(f @ Some(_)) => {
+                            let was_mic = f.as_ref().is_some_and(|fd| matches!(fd.borrow().kind, Kind::Mic { .. }));
+                            *f = None;
+                            Some(was_mic)
+                        }
+                        _ => None,
+                    }
+                };
+                match closed_mic {
+                    Some(true) => {
+                        self.sync_mic_keep_asleep();
                         Done(0)
                     }
-                    _ => Done(EBADF),
+                    Some(false) => Done(0),
+                    None => Done(EBADF),
                 }
             }
             436 => {
-                let app = self.apps[i].as_mut().unwrap();
-                for fd in a[0]..=a[1].min(app.fds.len() as u32) {
-                    if let Some(f) = app.fds.get_mut(fd as usize) {
-                        *f = None;
+                let mut closed_mic = false;
+                {
+                    let app = self.apps[i].as_mut().unwrap();
+                    for fd in a[0]..=a[1].min(app.fds.len() as u32) {
+                        if let Some(f) = app.fds.get_mut(fd as usize) {
+                            if f.as_ref().is_some_and(|file| matches!(file.borrow().kind, Kind::Mic { .. })) {
+                                closed_mic = true;
+                            }
+                            *f = None;
+                        }
                     }
+                }
+                if closed_mic {
+                    self.sync_mic_keep_asleep();
                 }
                 Done(0)
             }
@@ -927,11 +947,18 @@ impl Runtime {
                 if target >= 1024 {
                     return Done(EBADF);
                 }
-                let app = self.apps[i].as_mut().unwrap();
-                while app.fds.len() <= target {
-                    app.fds.push(None);
+                let replaced_mic = {
+                    let app = self.apps[i].as_mut().unwrap();
+                    while app.fds.len() <= target {
+                        app.fds.push(None);
+                    }
+                    let was_mic = app.fds[target].as_ref().is_some_and(|old| matches!(old.borrow().kind, Kind::Mic { .. }));
+                    app.fds[target] = Some(f);
+                    was_mic
+                };
+                if replaced_mic {
+                    self.sync_mic_keep_asleep();
                 }
-                app.fds[target] = Some(f);
                 Done(target as i32)
             }
             55 | 221 => self.fcntl(i, a[0] as i32, a[1], a[2], v[2]),
@@ -1496,7 +1523,11 @@ impl Runtime {
                 if !super::device::audio_present(self.audio) {
                     return Done(ENODEV);
                 }
-                Kind::Mic { seen: super::device::mic::open() }
+                let keep_asleep = super::mic_policy::allow_background_mic(
+                    self.holds(i, super::policy::Cap::System),
+                    self.holds(i, super::policy::Cap::Mic),
+                ) || self.background_listener().is_some();
+                Kind::Mic { seen: super::device::mic::open(keep_asleep), revoked: false }
             }
             "/dev/violet/hci" => {
                 // Shared (hcimux.rs): core apps from the boot image may send any command.

@@ -346,6 +346,38 @@ fn wakelock_command() {
     assert!(!powerctl::holds(7, sys::now_ns()));
     assert_eq!(locks(), 0);
 
+    // Live voice session keepalive: Agent's app wakelock + Audio service (22)
+    // KIND_AUDIO lock defer suspend across screen-off; explicit hangup releases
+    // both immediately so suspend proceeds, and idle screen-off suspends at once.
+    let vt = on + 2 * policy::APP_LOCK_MS;
+    at(vt);
+    assert_eq!(powerctl::command(11, "/apps/agent", "wakelock 1"), "ok\n");
+    SERVICE.with(|p| {
+        let (m, board) = &mut *p.borrow_mut();
+        m.lock(board, 22, policy::KIND_AUDIO, true, vt).unwrap();
+        assert_eq!(m.sleep(board, vt + 500), Ok((1 << policy::KIND_CPU) | (1 << policy::KIND_AUDIO)));
+        assert!(m.sleep.deferred());
+    });
+    assert_eq!(locks(), 2);
+    assert!(powerctl::holds(11, sys::now_ns()));
+    // Hangup while screen is off: releasing wakelock 0 is always allowed even
+    // while asleep, and once Audio releases KIND_AUDIO the deferred suspend completes.
+    at(vt + 60_000);
+    assert_eq!(powerctl::command(11, "/apps/agent", "wakelock 0"), "ok\n");
+    assert!(!powerctl::holds(11, sys::now_ns()));
+    SERVICE.with(|p| {
+        let (m, board) = &mut *p.borrow_mut();
+        assert!(m.sleep.deferred(), "Audio lock still held until mic/playback stop");
+        m.lock(board, 22, policy::KIND_AUDIO, false, vt + 60_100).unwrap();
+        assert!(!m.sleep.deferred(), "both locks released -> deferred suspend completes");
+        assert_eq!(m.locks.count(), 0);
+        assert!(m.wake(board));
+        // Idle after wake: zero locks held -> next screen-off suspends immediately.
+        assert_eq!(m.sleep(board, vt + 120_000), Ok(0));
+        assert!(!m.sleep.deferred());
+        assert!(m.wake(board));
+    });
+
     // Accelerometer read via /dev/violet/sys power accel (offline then live).
     assert_eq!(powerctl::command(7, "/apps/sensor", "power accel"), "accel offline\n");
     ACCEL.with(|a| {

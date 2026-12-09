@@ -4,7 +4,7 @@
 //! made) and what it counts, then your applications as rows (the rough picture, the name, how it
 //! stands), the black "Build with Violet" key with the agent's ring, and the places Yours and
 //! Open source at the foot in one grey container with a white tile that slides on a spring.
-//! What scrolls fades into the white over the last 48 above the foot.
+//! What scrolls fades into the white above the foot (fp::studio::foot_edge).
 //!
 //! A row opens the application's own page from the right (the one movement, as Missions'
 //! pages; back with the round key or the finger from the left edge): its picture large, its
@@ -45,8 +45,6 @@ const FOOT: f32 = 800.0 - 24.0 - studio::PLACES_H;
 const KEY_H: f32 = 63.0;
 /// A page's keys: their foot 24 over the bottom edge (or over the keyboard), a seam apart.
 const KEYS_FOOT: f32 = 24.0;
-/// What scrolls fades out over its last 48 (`.mv-scroll`'s mask).
-const FADE: f32 = 48.0;
 /// The scroll's padding at its foot.
 const PAD_FOOT: f32 = 56.0;
 // Studio's translucent inks as they stand on the white and on a tile, mixed opaque (the canvas
@@ -68,6 +66,9 @@ const NOTICE: Duration = Duration::from_millis(2000);
 
 /// The one plain size, 14/20 (as Missions sets it: -0.0095 lands the lines' ends where the
 /// reference's variable Inter has them).
+// (9 Dec, the owner: every first page's name at the Recorder's and Notes' height; faceplate c77c259 interactions.studioTitle)
+const NAME_TOP: f32 = 60.0;
+
 fn body() -> Style {
     Style { tracking_em: -0.0095, ..studio::text_style() }
 }
@@ -333,7 +334,7 @@ impl App {
         let yours = self.place == 0;
         let list: Vec<usize> = (0..MINE.len()).filter(|&i| yours || self.state.open(i)).collect();
         let mut parts = vec![
-            Part::Centred(if yours { "My Violet" } else { "Open source" }.into(), title(), studio::NAME_TOP, INK),
+            Part::Centred(if yours { "My Violet" } else { "Open source" }.into(), title(), NAME_TOP, INK),
             Part::Figure(list.len().to_string(), 126.0),
         ];
         let say = if yours { format!("apps you made with Violet, {} of them open source", self.state.open_count()) } else { "of your apps are public on GitHub".into() };
@@ -401,7 +402,7 @@ impl App {
 
     /// The name, what it says, and below it the parts of a sheet; its two keys at the foot.
     fn sheet(&self, f: &Typography, name: String, say: &str, first: (&str, Hit), second: (&str, Hit), typing: bool) -> (Vec<Part>, f32, Vec<Key_>) {
-        let mut parts = vec![Part::Centred(name, title(), studio::NAME_TOP, INK)];
+        let mut parts = vec![Part::Centred(name, title(), NAME_TOP, INK)];
         let mut y = 110.0;
         for line in wrap(f, body(), say, 280.0) {
             parts.push(Part::Centred(line, body(), y, SOFT_ON_WHITE));
@@ -904,25 +905,10 @@ fn places(cv: &mut Canvas, f: &Typography, y: f32, names: &[&str], at: f32, chos
     }
 }
 
-/// What scrolls dissolves into the white over its last 48 points (a linear mask).
+/// What scrolls dissolves into the white above the foot by the one rule of every foot
+/// (fp::studio::foot_edge: whole until 28 over it, faded over 16, the last 12 plain).
 fn fade(cv: &mut Canvas, view: f32) {
-    let (y0, y1) = (fp::px(view - FADE), fp::px(view));
-    let span = (y1 - y0).max(1) as f32;
-    let clip = cv.clip();
-    let w = cv.w;
-    for y in y0.max(clip.y0)..y1.min(clip.y1) {
-        let t = ((y - y0) as f32 + 0.5) / span;
-        let k = (t * 65536.0) as u32;
-        let row = y as usize * w;
-        for px in &mut cv.px[row + clip.x0 as usize..row + clip.x1 as usize] {
-            let c = *px;
-            let ch = |s: u32| {
-                let v = (c >> s) & 0xFF;
-                ((v * 65536 + (255 - v) * k + 32768) >> 16).min(255) << s
-            };
-            *px = 0xFF00_0000 | ch(16) | ch(8) | ch(0);
-        }
-    }
+    fp::studio::foot_edge(cv, view);
 }
 
 // ---------------------------------------------------------------- pages and sheets on their way

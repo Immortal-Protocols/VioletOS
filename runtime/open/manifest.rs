@@ -179,6 +179,7 @@ impl Runtime {
     /// calls this): kept in /data/.grants for the next time.
     pub fn record_consent(&mut self, owner: &str, cap: Cap, allow: bool) {
         if cap == Cap::Location && !allow { self.cancel_location(); }
+        if cap == Cap::Mic && !allow { self.revoke_mic(owner); }
         self.book.grants.record(owner, cap, allow);
         self.book.told.retain(|t| t.1 != cap.bit());
         self.save_grants();
@@ -282,6 +283,7 @@ impl Runtime {
     /// neither those kept in /data/.grants nor this boot's in the trusted UI.
     pub fn forget_consent(&mut self, name: &str) {
         self.cancel_location();
+        self.revoke_mic(name);
         super::trusted_ui::forget_consent(name);
         self.book.grants.forget(name);
         self.save_grants();

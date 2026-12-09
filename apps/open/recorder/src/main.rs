@@ -1229,9 +1229,10 @@ impl Recorder {
         if let Some(row) = self.swiped.filter(|_| self.swipe.committed().is_none()) {
             kit::round_corners(cv, row);
         }
-        if studio::on() && self.layout(k).2 - off > bottom - top - studio::FADE {
-            // (Studio: what runs on under the foot of the window fades into the page)
-            fp::studio::fade_above(cv, bottom, studio::FADE);
+        if studio::on() && self.layout(k).2 - off > bottom - top - fp::studio::FOOT_EDGE {
+            // (Studio: what runs on under the foot of the window fades into the page, by the
+            // one rule of every foot)
+            fp::studio::foot_edge(cv, bottom);
         }
         cv.set_clip(clip);
         parts::round_window(cv, layout::MARGIN, top, FULL, bottom - top);

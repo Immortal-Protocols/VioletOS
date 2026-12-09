@@ -217,8 +217,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
     manifest = json.loads((repo / "image/catalog/components.json").read_text())
     from sign import config as signing_config
 
-    # Preserve the signing domain of existing Fogona development images.
-    package_signer = signing_config(repo, "qemu" if target == "fogona" else target)
+    package_signer = signing_config(repo, target)
     from sign import version_overrides
     test_versions = version_overrides(package_signer)
     unknown = set(test_versions) - {item.get("name") for item in manifest}
@@ -384,6 +383,8 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 # The Open Runtime's CSpace is its own small one (pages.rs
                 # RUNTIME_CNODE_BITS); the process manager's holds the pool.
                 *(["--cfg", "open_runtime"] if name == "open" else []),
+                # (9 Dec) the 32-bit QEMU image's catalog has one 1 MiB window: what only the phone's Studio uses is left out
+                *(["--cfg", "small_catalog"] if target == "qemu" and arch == "aarch32" and name in ("open", "display") else []),
                 # The serve loop's meter (runtime/open/meter.rs): tools/loop_bench.py's images only.
                 *(["--cfg", "loop_meter"] if name == "open" and os.environ.get("VIOLET_LOOP_METER") == "1" else []),
                 # The process manager counts its heap's free bytes (heap.rs

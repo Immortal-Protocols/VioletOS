@@ -426,7 +426,7 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
     run(common + ["-c", out / "catalog.S", "-o", "catalog.o"])
 
     from sign import config as signing_config, write_keys, summary as sign_summary
-    signer = signing_config(REPO, "qemu")
+    signer = signing_config(REPO, "fogona")
     os.environ["VIOLET_PACKAGE_KEYS_RS"] = str(write_keys(signer, out))
     sys.path.insert(0, str(REPO / "services/radio"))
     from build_tls import build as build_crypto

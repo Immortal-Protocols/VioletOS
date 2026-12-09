@@ -2201,11 +2201,7 @@ impl Agent {
             return;
         }
         let token = u32::from_le_bytes(super::secure::random());
-        self.muted = true;
-        self.home_session = false;
-        self.pending_mic_wake = false;
-        self.update_mic();
-        self.send_json(serde_json::json!({"t":"mic","listening":false,"end":true}));
+        self.end_voice_session(true);
         self.composer.typing = false;
         self.composer.message.clear();
         self.composer.dictation = Some(Dictation {
@@ -2390,6 +2386,16 @@ impl Agent {
         self.partial = None
     }
 
+    /// Handle a tap on the orange voice/stop key when no draft or attachments are queued.
+    /// Returns true when starting a new voice session from an idle Agent screen so the
+    /// screen collapses to Home's compact edge/droplet surface; barge-in, unmuting, and
+    /// stopping an already-active session stay in Liquid Agent view.
+    pub(crate) fn orange_voice_tap(&mut self) -> bool {
+        let was_active = self.home_session;
+        self.toggle_voice();
+        !was_active && self.home_session
+    }
+
     pub fn compose_tap(&mut self, x: i32, y: i32, f: &Typography) {
         let edit = &mut self.composer;
         let (lx, ly) = (x as f32 / 2., y as f32 / 2.);
@@ -2491,8 +2497,7 @@ impl Agent {
             {
                 self.send_draft()
             } else if ly >= tools_y && lx >= 306. && edit.dictation.is_none() {
-                self.toggle_voice();
-                if self.home_session {
+                if self.orange_voice_tap() {
                     violet::home();
                 }
             } else if ly >= tools_y && lx >= 268. {
@@ -2569,6 +2574,9 @@ mod tests {
 
     #[test]
     fn the_first_ring_rides_on_the_text_box() {
+        // (the classic look, worn here: what a machine has stored must not decide it)
+        let _look = violet::faceplate::look::hold_worn();
+        violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[]));
         let f = Typography::load();
         let mut c = Composer::new();
         // the text box's keys 12 + 8 over the bottom edge, or over the keyboard
@@ -2580,17 +2588,18 @@ mod tests {
         assert_eq!(first.tips, 494.);
         assert_eq!(first.ring, 254.);
         assert_eq!(first.heading - first.ring, 147.5);
+        // (the keyboard is Studio's everywhere since 8 Dec: 224 high, so the text box rides at 524, not 516)
         c.typing = true;
         // the keyboard glides up; once there, the text box rides on it
         let now = Instant::now();
         assert_eq!(c.keyboard_at(now), 0.);
         let rising = c.keyboard_at(now + std::time::Duration::from_millis(16));
-        assert!(rising > 0. && rising < 0.1 && c.tool_y() < 748. && c.tool_y() > 516., "{rising}");
+        assert!(rising > 0. && rising < 0.1 && c.tool_y() < 748. && c.tool_y() > 524., "{rising}");
         // nine tenths of the way or more after one response, not yet at rest
         let most = c.keyboard_at(now + std::time::Duration::from_secs_f32(fp::spring::GLIDE_OPEN));
-        assert!(most >= 0.9 && most < 1. && c.tool_y() < 748. && c.tool_y() > 516., "{most}");
+        assert!(most >= 0.9 && most < 1. && c.tool_y() < 748. && c.tool_y() > 524., "{most}");
         c.keyboard_at(now + std::time::Duration::from_secs(2));
-        assert_eq!(c.tool_y(), 516.);
+        assert_eq!(c.tool_y(), 524.);
         let up = c.first(&f);
         // the keyboard up, it no longer fits: it starts at the window's top (agent-app-typing;
         // round 35, no row of keys over it: the ring at 64)

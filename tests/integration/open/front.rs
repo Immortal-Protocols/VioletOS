@@ -192,10 +192,17 @@ impl Runtime {
             5 => self.open(i, AT_FDCWD, a[0], a[1]),
             322 => self.open(i, a[0] as i32, a[1], a[2]),
             6 => {
-                let fds = &mut self.apps[i].as_mut().unwrap().fds;
-                match fds.get_mut(a[0] as usize).and_then(|f| f.take()) {
+                let closed = {
+                    let fds = &mut self.apps[i].as_mut().unwrap().fds;
+                    fds.get_mut(a[0] as usize).and_then(|f| f.take())
+                };
+                match closed {
                     Some(File::Socket { kind }) => {
                         self.slots.free(kind.slot);
+                        0
+                    }
+                    Some(File::Device { .. }) => {
+                        self.refresh_reason(i);
                         0
                     }
                     Some(_) => 0,
@@ -444,7 +451,7 @@ impl Runtime {
             if matches!(node, "mic" | "camera" | "hci" | "bluetooth" | "audio") {
                 self.apps[i].as_mut().unwrap().reason = true;
             }
-            return self.new_fd(i, File::Device { node: String::from(node), answer: Vec::new() });
+            return self.new_fd(i, File::Device { node: String::from(node), answer: Vec::new(), revoked: false });
         }
         let st = self.fs.stat(&path);
         if st.is_some_and(|s| s.mode & super::fs::S_IFMT == super::fs::S_IFDIR) {
@@ -464,6 +471,15 @@ impl Runtime {
     }
 
     fn read(&mut self, i: usize, fd: i32, buf: u32, len: u32) -> i32 {
+        let mic_revoked = match self.apps[i].as_ref().unwrap().fds.get(fd as usize) {
+            Some(Some(File::Device { node, revoked, .. })) if node == "mic" => Some(*revoked),
+            _ => None,
+        };
+        if let Some(revoked) = mic_revoked {
+            if super::mic_policy::mic_fd_revoked(revoked, self.holds(i, Cap::Mic)) {
+                return EACCES;
+            }
+        }
         let Some(Some(f)) = self.apps[i].as_mut().unwrap().fds.get_mut(fd as usize) else { return EBADF };
         let data = match f {
             File::Regular { path, flags, pos } => {

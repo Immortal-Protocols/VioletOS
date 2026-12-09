@@ -170,7 +170,11 @@ impl Host {
         let capacity = self.capacity;
         self.cached = None;
         self.lun = lun;
-        let result = self.read_capacity().and_then(|n| {
+        // Untouched UFS LUNs (e.g. LUN 1/2 XBL) may answer their first SCSI command
+        // with CHECK CONDITION (UNIT ATTENTION: Power-On Reset); a single retry
+        // clears UA cleanly without mutating device state.
+        let cap = self.read_capacity().or_else(|_| self.read_capacity());
+        let result = cap.and_then(|n| {
             self.capacity = n;
             operation(self)
         });
@@ -347,6 +351,77 @@ impl Host {
         let mut cdb = [0; 16];
         cdb[0] = 0x35; // SYNCHRONIZE CACHE(10)
         self.command(&cdb, 0, false)
+    }
+
+    /// JEDEC UFS 3.0 Query Attribute UPIU (`OP_READ_ATTR = 0x03`, `OP_WRITE_ATTR = 0x04`).
+    fn query_attr(&mut self, write_attr: bool, idn: u8, value: u32) -> Result<u32, ()> {
+        if !self.usable || read(HCI + 0x58) != 0 {
+            return Err(());
+        }
+        let req = UCD as *mut u8;
+        for off in (0..32).step_by(4) {
+            write(DMA + off, 0);
+            write(UCD + off, 0);
+            write(RESPONSE + off, 0);
+        }
+        write(DMA, (1 << 28) | (1 << 24)); // CT=1 (UFS), DD=0, INT=1
+        write(DMA + 8, 15);
+        write(DMA + 16, DMA_PA + 1024);
+        write(DMA + 24, (128 << 16) | 128);
+        write(DMA + 28, 256 << 16); // prdt_len = 0
+        let val_be = value.to_be_bytes();
+        unsafe {
+            req.write_volatile(0x16); // UPIU_TRANSACTION_QUERY_REQ
+            req.add(5).write_volatile(if write_attr { 0x81 } else { 0x01 }); // STD_WRITE / STD_READ
+            req.add(12).write_volatile(if write_attr { 0x04 } else { 0x03 }); // OP_WRITE_ATTR / OP_READ_ATTR
+            req.add(13).write_volatile(idn);
+            req.add(14).write_volatile(0); // index
+            req.add(15).write_volatile(0); // selector
+            if write_attr {
+                req.add(20).write_volatile(val_be[0]);
+                req.add(21).write_volatile(val_be[1]);
+                req.add(22).write_volatile(val_be[2]);
+                req.add(23).write_volatile(val_be[3]);
+            }
+        }
+        barrier();
+        write(HCI + 0x58, 1);
+        let start = counter();
+        while read(HCI + 0x58) & 1 != 0 {
+            if counter().wrapping_sub(start) > 2 * 19_200_000 {
+                self.usable = false;
+                self.cached = None;
+                return Err(());
+            }
+        }
+        barrier();
+        if (read(DMA + 8) & 15) != 0
+            || (read(RESPONSE) & 0xff) != 0x36
+            || ((read(RESPONSE + 4) >> 16) & 0xff) != 0
+        {
+            return Err(());
+        }
+        Ok(read(RESPONSE + 20).swap_bytes())
+    }
+
+    /// Read UFS `bBootLunEn` (attribute IDN `0x00`): `1` = Boot LUN A (LUN 1), `2` = Boot LUN B (LUN 2).
+    pub fn read_boot_lun_en(&mut self) -> Result<u8, ()> {
+        let v = self.query_attr(false, 0x00, 0)?;
+        u8::try_from(v).map_err(|_| ())
+    }
+
+    /// Switch UFS `bBootLunEn` (attribute IDN `0x00`) to `1` (Boot LUN A / LUN 1) or
+    /// `2` (Boot LUN B / LUN 2) and read back to verify. Hard-rejects `0` (boot disabled)
+    /// or any other value.
+    pub fn set_boot_lun_en(&mut self, boot_lun_en: u8) -> Result<(), ()> {
+        if boot_lun_en != 1 && boot_lun_en != 2 {
+            return Err(());
+        }
+        self.query_attr(true, 0x00, u32::from(boot_lun_en))?;
+        if self.read_boot_lun_en()? != boot_lun_en {
+            return Err(());
+        }
+        Ok(())
     }
 
     // ---- Isolated UFS W-LUN 0xC4 RPMB courier (strictly KEY_PROG-blocked) ----

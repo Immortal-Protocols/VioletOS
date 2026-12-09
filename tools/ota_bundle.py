@@ -9,6 +9,8 @@ build directory's developer key and a release image only release-signed ones.
 
 The slot image is what the bootloader starts:
 
+- fogona: the Android v4 boot image VioletOS's build writes (build/sel4/fogona/
+  boot.img), validated for its v4 header, ARM64 magic, and FGIMAGE1 stamp.
 - moto: the Android v2 boot image VioletOS's build writes (build/sel4/moto/
   boot.img) up to the end of its payload. The storage volume, boot history
   and catalog banks that follow it in boot_b are not part of a slot.
@@ -46,10 +48,13 @@ SIGNED = 64
 MAGIC = b"VOT1"
 LAYOUT_QEMU = 1
 LAYOUT_ANDROID = 2
+LAYOUT_ANDROID_V4 = 3
+LAYOUTS = (LAYOUT_QEMU, LAYOUT_ANDROID, LAYOUT_ANDROID_V4)
 QEMU_FILES = ("zImage", "entry.bin", "handoff.dtb", "initfs.cpio")
 CONTAINER = b"VSL1"
 # ota.rs version_note: magic, version and its complement (u32 LE).
 VERSION_NOTE = b"VIOLETSYSVER"
+FGIMAGE_MAGIC = b"FGIMAGE1"
 
 
 def pad(data):
@@ -109,6 +114,22 @@ def moto_image(boot):
     return data[:v2_payload_length(data)]
 
 
+def fogona_image(boot):
+    """Validate and return a Fogona Android boot v4 slot image."""
+    sys.path.insert(0, str(ROOT / "tools"))
+    from phone_image import V4_PAGE_SIZE, v4_payload_length
+    data = Path(boot).read_bytes()
+    payload = data[:v4_payload_length(data)]
+    if len(payload) < V4_PAGE_SIZE + 104:
+        raise ValueError("Fogona boot image kernel is truncated")
+    kernel = payload[V4_PAGE_SIZE:]
+    if kernel[0x38:0x3c] != b"ARM\x64":
+        raise ValueError("Fogona boot image kernel is missing ARM64 magic")
+    if kernel[64:72] != FGIMAGE_MAGIC or kernel[72:104] == bytes(32):
+        raise ValueError("Fogona boot image kernel is missing a valid FGIMAGE1 stamp")
+    return payload
+
+
 def image_version(image):
     """The system version the image's supervisor was built with (its version
     notes, which must all agree); ValueError if it carries none."""
@@ -136,8 +157,10 @@ def manifest(signer, version, layout, image, check_version=True):
     if check_version and image_version(bytes(image)) != version:
         raise ValueError(f"version {version} is not the image's own (built with VIOLET_SYSTEM_VERSION="
                          f"{image_version(bytes(image))})")
-    if layout not in (LAYOUT_QEMU, LAYOUT_ANDROID) or not image or len(image) >= 1 << 32:
+    if layout not in LAYOUTS or not image or len(image) >= 1 << 32:
         raise ValueError("bad layout or image")
+    if (signer.target == sign.TARGETS["fogona"]) != (layout == LAYOUT_ANDROID_V4):
+        raise ValueError("manifest layout does not match target")
     digest = hashlib.sha256(pad(image)).digest()
     signed = MAGIC + struct.pack("<2I", signer.key_id, version) + signer.target + struct.pack(
         "<4I", layout, len(image), 0, 0) + digest
@@ -162,8 +185,12 @@ def fields(sector):
 def verify(data, keys, target):
     """Check a bundle as the phone will (signature, target, digest); returns its version."""
     key_id, version, tag, layout, length, digest = fields(data[:SECTOR])
+    if layout not in LAYOUTS:
+        raise ValueError("unsupported bundle layout")
     if tag != sign.TARGETS[target]:
         raise ValueError("bundle was signed for another target")
+    if (tag == sign.TARGETS["fogona"]) != (layout == LAYOUT_ANDROID_V4):
+        raise ValueError("bundle layout does not match target")
     if key_id not in keys:
         raise ValueError("bundle is signed by a key this image does not trust")
     if not sign.openssl_verify(keys[key_id], bytes(data[:SIGNED]), bytes(data[SIGNED:MANIFEST])):
@@ -178,15 +205,19 @@ def verify(data, keys, target):
 
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    p.add_argument("target", choices=("qemu", "moto"))
+    p.add_argument("target", choices=("qemu", "moto", "fogona"))
     p.add_argument("--version", type=int, help="security version of this system; must be the VIOLET_SYSTEM_VERSION "
                    "the image was built with (the default: read from the image)")
-    p.add_argument("--image", help="QEMU image directory (default build/sel4/qemu) or Moto boot.img (default build/sel4/moto/boot.img)")
+    p.add_argument("--image", help="QEMU image directory (default build/sel4/qemu), Moto boot.img (default build/sel4/moto/boot.img), "
+                   "or Fogona boot.img (default build/sel4/fogona/boot.img)")
     p.add_argument("-o", "--output", required=True)
     a = p.parse_args(argv)
     if a.target == "qemu":
         image = qemu_image(a.image or ROOT / "build/sel4/qemu")
         layout = LAYOUT_QEMU
+    elif a.target == "fogona":
+        image = fogona_image(a.image or ROOT / "build/sel4/fogona/boot.img")
+        layout = LAYOUT_ANDROID_V4
     else:
         image = moto_image(a.image or ROOT / "build/sel4/moto/boot.img")
         layout = LAYOUT_ANDROID

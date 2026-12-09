@@ -35,12 +35,10 @@ const GENRE: f32 = 170.0;
 const GENRE_PAD: f32 = 18.0;
 const DRAWING: f32 = 88.0;
 /// The page's name (`.mx-name`): its line's top, then 24 to what follows (`.mx-scroll` 48).
-const NAME_TOP: f32 = 48.0;
+const NAME_TOP: f32 = 60.0; // (9 Dec, the owner: every first page's name at the Recorder's and Notes' height; faceplate c77c259 interactions.studioTitle)
 const FIRST: f32 = 94.0;
 /// The tops of the pages over the root (`.mxp-top`: 44 down, a round key of 44).
 const PAGE_TOP: f32 = 88.0;
-/// The fade above the foot (`mask-image`: the last 48 of what scrolls).
-const FADE: f32 = 48.0;
 /// The places: 56 high, 24 over the screen's foot; the mini player 64 over them, 4 apart.
 const PLACES_Y: f32 = 720.0;
 const MINI_H: f32 = 64.0;
@@ -593,19 +591,10 @@ impl Music {
         self.st.boiling = !still();
     }
 
-    /// The fade above the foot: what scrolls goes to white over the last 48 of its window (a
-    /// mask, linear), within the canvas's clip.
+    /// The fade above the foot, by the one rule of every foot (fp::studio::foot_edge: whole
+    /// until 28 over the window's foot, faded over 16, the last 12 plain), within the clip.
     fn s_fade(cv: &mut Canvas, bottom: f32) {
-        let (y0, y1) = (fp::px(bottom - FADE), fp::px(bottom));
-        let clip = cv.clip();
-        let (r0, r1) = (y0.max(clip.y0), y1.min(clip.y1));
-        for row in r0..r1 {
-            let t = (row - y0) as f32 + 0.5;
-            let a = ((t / (y1 - y0) as f32) * 255.0).round().clamp(0.0, 255.0) as u8;
-            for x in clip.x0..clip.x1 {
-                cv.blend8(x, row, st::GROUND, a);
-            }
-        }
+        fp::studio::foot_edge(cv, bottom);
     }
 
     /// The root: the place in view, its name scrolling with it, the mini player, the places.

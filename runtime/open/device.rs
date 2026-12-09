@@ -35,7 +35,8 @@ pub enum Kind {
     /// Frames from the Camera service; `seen` is the last frame returned.
     Camera { seen: u32 },
     /// The microphone stream (16 kHz s16 mono); `seen` counts samples read.
-    Mic { seen: u32 },
+    /// `revoked`: mic capability was revoked while open (capture already stopped).
+    Mic { seen: u32, revoked: bool },
     /// The Bluetooth controller's HCI (hci.rs): one H4 packet per read or
     /// write; `client` is this app's place in the multiplexer (hcimux.rs).
     Hci { client: u8 },
@@ -106,7 +107,7 @@ impl Drop for OpenFile {
         if let Kind::Camera { .. } = self.kind {
             camera::want(false);
         }
-        if let Kind::Mic { .. } = self.kind {
+        if let Kind::Mic { revoked: false, .. } = self.kind {
             mic::close();
         }
         if let Kind::Hci { client } = self.kind {
@@ -698,9 +699,10 @@ pub mod fp {
 /// (services/audio/process.rs, mod stream). Audio copies samples while
 /// CAPTURE_WANTED is 1, which it is while any app has /dev/violet/mic open.
 pub mod mic {
-    use super::super::request;
+    use super::super::{mic_policy, request, request_with};
     use crate::protocol::*;
     use core::sync::atomic::{AtomicU32, Ordering};
+    const _: () = assert!(mic_policy::MIC_KEEP_ASLEEP == MIC_KEEP_ASLEEP);
     const HEADER: *mut u32 = 0x0910_0000 as *mut u32;
     const RING: *const i16 = 0x0911_1000 as *const i16;
     pub const SAMPLES: u32 = 8 * 4096 / 2;
@@ -709,13 +711,13 @@ pub mod mic {
         unsafe { HEADER.add(17).read_volatile() }
     }
     /// Start (or keep) the microphone for one more reader.
-    pub fn open() -> u32 {
+    pub fn open(keep_asleep: bool) -> u32 {
         READERS.fetch_add(1, Ordering::Relaxed);
         unsafe { HEADER.add(16).write_volatile(1) };
         // Not under system UI (a prompt, the passcode pad, the lock screen):
         // it resumes when that goes (trusted_ui.rs ui_switch).
         if !super::super::trusted_ui::covers() {
-            request(EXECUTE, MICROPHONE, MIC_LISTEN);
+            request_with(EXECUTE, MICROPHONE, MIC_LISTEN, mic_policy::mic_listen_arg(keep_asleep));
         }
         written()
     }
@@ -724,9 +726,22 @@ pub mod mic {
         READERS.load(Ordering::Relaxed) > 0
     }
     /// The microphone again after the app in front changed (it turns off then).
-    pub fn resume() {
-        if READERS.load(Ordering::Relaxed) > 0 && !super::super::trusted_ui::covers() {
-            request(EXECUTE, MICROPHONE, MIC_LISTEN);
+    pub fn resume(keep_asleep: bool) {
+        let mode = super::super::trusted_ui::word() & SCREEN_MODE;
+        if mic_policy::may_resume_mic(READERS.load(Ordering::Relaxed), mode, keep_asleep) {
+            request_with(EXECUTE, MICROPHONE, MIC_LISTEN, mic_policy::mic_listen_arg(keep_asleep));
+        }
+    }
+    /// Re-sync Runtime's `MIC_KEEP_ASLEEP` flag after a reader closes/exits/revokes
+    /// while other readers remain, so a non-system app cannot inherit screen-off capture.
+    pub fn sync_keep_asleep(keep_asleep: bool, stop_if_unprivileged: bool) {
+        if READERS.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        if !keep_asleep && stop_if_unprivileged {
+            request(EXECUTE, MICROPHONE, MIC_OFF);
+        } else if !super::super::trusted_ui::covers() {
+            request_with(EXECUTE, MICROPHONE, MIC_LISTEN, mic_policy::mic_listen_arg(keep_asleep));
         }
     }
     pub fn close() {
@@ -1932,13 +1947,55 @@ impl Runtime {
         self.lifecycle_report((!self.holds(i, Cap::System)).then_some(i))
     }
     fn holds_mic(&self, i: usize) -> bool {
-        self.apps[i].as_ref().is_some_and(|a| a.fds.iter().flatten().any(|f| matches!(f.borrow().kind, Kind::Mic { .. })))
+        self.apps[i].as_ref().is_some_and(|a| {
+            a.fds.iter().flatten().any(|f| matches!(f.borrow().kind, Kind::Mic { revoked: false, .. }))
+        })
     }
     /// The app allowed to keep the microphone when it is not in front (the
     /// voice agent), while it holds it.
     pub fn background_listener(&self) -> Option<usize> {
         // The microphone from behind other apps takes the system capability too (policy.rs).
-        (0..MAX_APPS).find(|&n| self.apps[n].is_some() && self.holds(n, Cap::System) && self.holds(n, Cap::Mic) && self.holds_mic(n))
+        (0..MAX_APPS).find(|&n| {
+            self.apps[n].is_some()
+                && super::mic_policy::allow_background_mic(self.holds(n, Cap::System), self.holds(n, Cap::Mic))
+                && self.holds_mic(n)
+        })
+    }
+    /// Keep Runtime's `MIC_KEEP_ASLEEP` aligned with whether an authorized
+    /// background listener still holds `/dev/violet/mic`.
+    pub fn sync_mic_keep_asleep(&self) {
+        if !self.audio {
+            return;
+        }
+        let bg = self.background_listener().is_some();
+        let stop = self.power.asleep || super::trusted_ui::covers() || !self.focused;
+        mic::sync_keep_asleep(bg, stop);
+    }
+    /// Revoke all open microphone descriptors for `owner`: stops hardware
+    /// capture immediately when no authorized reader remains and wakes any
+    /// thread blocked reading or polling them.
+    pub fn revoke_mic(&mut self, owner: &str) {
+        let mut revoked_any = false;
+        for app in self.apps.iter().flatten() {
+            if app.owner != owner {
+                continue;
+            }
+            for f in app.fds.iter().flatten() {
+                if let Ok(mut b) = f.try_borrow_mut() {
+                    if let Kind::Mic { revoked, .. } = &mut b.kind {
+                        if !*revoked {
+                            *revoked = true;
+                            mic::close();
+                            revoked_any = true;
+                        }
+                    }
+                }
+            }
+        }
+        if revoked_any {
+            self.sync_mic_keep_asleep();
+            self.waits.full();
+        }
     }
     pub(super) fn apps_changed(&mut self) {
         self.shell.dirty = true;
@@ -1967,7 +2024,7 @@ impl Runtime {
         if value == LIFECYCLE_FOCUS_GAINED && self.audio {
             // An app back in front that still holds the microphone hears again.
             if self.holds_mic(i) {
-                mic::resume();
+                mic::resume(self.background_listener().is_some());
             }
         }
         if value == LIFECYCLE_FOCUS_LOST && self.camera {
@@ -2239,7 +2296,13 @@ impl Runtime {
             }
             Kind::Audio { at, .. } => if pcm_room(*at) > 0 { 4 } else { 0 },
             Kind::Camera { seen } => (camera::frames() != *seen && self.focused && self.foreground == Some(i) && !super::trusted_ui::covers()) as u32,
-            Kind::Mic { seen } => (mic::written() != *seen) as u32,
+            Kind::Mic { seen, revoked } => {
+                if super::mic_policy::mic_fd_revoked(*revoked, self.holds(i, Cap::Mic)) {
+                    0x18
+                } else {
+                    (mic::written() != *seen) as u32
+                }
+            }
             Kind::Hci { client } => super::hci::readable(*client) as u32 | if super::hci::writable(*client) { 4 } else { 0 },
             Kind::Bluetooth { client } => super::btlink::readable(*client) as u32 | 4,
             Kind::Udp { replies, slot, .. } => 4 | (!replies.is_empty() || slot.is_some_and(|s| self.net.rx_ready(s) > 0)) as u32,
@@ -2460,7 +2523,19 @@ impl Runtime {
                 Some(v) => v,
                 None => return EAGAIN,
             },
-            Kind::Mic { seen } => {
+            Kind::Mic { seen, revoked } => {
+                if super::mic_policy::mic_fd_revoked(*revoked, self.holds(i, Cap::Mic)) {
+                    let newly_revoked = !*revoked;
+                    if newly_revoked {
+                        *revoked = true;
+                        mic::close();
+                    }
+                    drop(f);
+                    if newly_revoked {
+                        self.sync_mic_keep_asleep();
+                    }
+                    return EACCES;
+                }
                 let v = mic::take(seen, len as usize / 2);
                 if v.is_empty() {
                     return if len < 2 { EINVAL } else { EAGAIN };
@@ -2876,7 +2951,10 @@ impl Runtime {
             // Settings › Privacy: what every app was answered when the system asked for one of its
             // powers (manifest.rs `consents`), and an answer taken back. Settings only
             // (the system capability: policy.rs `sys_cap`).
+            // (not in the 32-bit QEMU image, whose catalog has one 1 MiB window: its look has no Privacy page)
+            #[cfg(not(small_catalog))]
             Some("consents") => self.consents(words.next()),
+            #[cfg(not(small_catalog))]
             Some("consent-set") => match (words.next(), words.next().and_then(Cap::parse), words.next()) {
                 (Some(name), Some(cap), Some(to)) => self.consent_set(name, cap, to),
                 _ => String::from("error usage: consent-set NAME CAP deny|ask\n"),

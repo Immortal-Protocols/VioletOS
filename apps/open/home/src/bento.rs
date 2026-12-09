@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 use violet::faceplate::{
     self as fp,
-    interactions::edit_foot,
+    interactions::{edit_foot, first_run},
     tokens::{device, layout, size, space},
     Typography,
 };
@@ -259,7 +259,6 @@ pub struct Home {
     /// Draw edit mode without each tile's own movement (tremble.rs turns them afterwards).
     pub still: bool,
     pub lifted: Option<(String, i32, i32)>,
-    pub over_remove: bool,
     pub index: bool,
     pub scroll: f32,
     pub searching: bool,
@@ -297,7 +296,6 @@ impl Home {
             editing: false,
             still: false,
             lifted: None,
-            over_remove: false,
             index: false,
             scroll: 0.0,
             searching: false,
@@ -450,11 +448,6 @@ impl Home {
         let c = self.cells.get(i)?;
         Some(key_rect(c.rect(self.scroll), *c))
     }
-    pub fn over_remove_key(x: i32, y: i32) -> bool {
-        let r = Self::done();
-        let extra = fp::px(20.);
-        x >= r.x0 - extra && x <= r.x1 + extra && y >= r.y0 - extra
-    }
     pub fn done() -> Rect {
         let w = 1.5 * (STEP - layout::SEAM);
         fp::bounds(
@@ -478,7 +471,7 @@ impl Home {
 
     pub fn max_scroll_for(&self, state: &State) -> f32 {
         let extra = if !self.searching && !self.editing && state.setup_shown() {
-            Self::SETUP_CLEARANCE
+            Self::setup_clearance()
         } else {
             0.0
         };
@@ -496,19 +489,41 @@ impl Home {
             .max(0.0)
     }
 
-    /// Logical vertical room added below the bento grid while the onboarding card is up.
-    pub const SETUP_CLEARANCE: f32 = 178.0;
+    /// Logical vertical room added below the bento grid while the onboarding card is up (in
+    /// Studio `firstRun.room`: Home keeps 104 free under its last tile).
+    pub fn setup_clearance() -> f32 {
+        if fp::studio::on() { first_run::ROOM } else { 178.0 }
+    }
 
-    /// Onboarding card bounds at the foot of Home (Faceplate logical grid -> px).
+    /// (9 Dec, faceplate e5e53c9 `firstRun`, os/looks.css `.os-setup`) In Studio the first run
+    /// stands at Home's foot as every foot does: no card; from the top of its 16 of fade (the
+    /// tiles go into the page there) to the bottom of the glass: 16 of padding, the line 14/20,
+    /// 12, the key 63 high, 24 under it.
+    const SETUP_KEY_H: f32 = 63.0;
+    const SETUP_UNDER: f32 = 24.0;
+    const SETUP_GAP: f32 = 12.0;
+    const SETUP_FADE: f32 = 16.0;
+
+    /// Onboarding card bounds at the foot of Home (Faceplate logical grid -> px); in Studio the
+    /// whole foot (its fade, the line and the key).
     pub fn setup_card_rect() -> Rect {
+        if fp::studio::on() {
+            let top = device::HANDSET.height - Self::SETUP_UNDER - Self::SETUP_KEY_H - Self::SETUP_GAP - 20.0 - Self::SETUP_FADE;
+            return fp::bounds(0.0, top, WIDTH, device::HANDSET.height - top);
+        }
         let w = WIDTH - 2.0 * layout::MARGIN;
         let h = 154.0;
         let y = device::HANDSET.height - 16.0 - h;
         fp::bounds(layout::MARGIN, y, w, h)
     }
 
-    /// Accent button inside the onboarding card.
+    /// Accent button inside the onboarding card; in Studio the black key at the foot (Home's
+    /// padding from each side, 63 high, 24 over the bottom of the glass).
     pub fn setup_button_rect() -> Rect {
+        if fp::studio::on() {
+            let pad = layout::MARGIN;
+            return fp::bounds(pad, device::HANDSET.height - Self::SETUP_UNDER - Self::SETUP_KEY_H, WIDTH - 2.0 * pad, Self::SETUP_KEY_H);
+        }
         let card = Self::setup_card_rect();
         let pad = layout::PAD_LG;
         let btn_h = 48.0;
@@ -534,6 +549,11 @@ impl Home {
             && state.setup_shown()
             && Self::setup_card_rect().contains(x, y)
         {
+            // (in Studio only the key: the plain page round it takes the touch, as the foot's
+            // own box does, and nothing under it)
+            if fp::studio::on() && !Self::setup_button_rect().contains(x, y) {
+                return None;
+            }
             return Some(crate::ui::SETUP);
         }
         self.hit(&state.apps, x, y)
@@ -1037,29 +1057,20 @@ impl Home {
         }
     }
 
-    /// Does the key at the foot say Delete: a tile that can be taken off Home is carried, or
-    /// has just gone into the bin.
-    pub fn deleting(&self) -> bool {
-        self.lifted.as_ref().is_some_and(|(id, _, _)| !crate::edit::protected(id)) || self.foot.dropped()
-    }
-
-    /// The key at the foot as it stands now: its frame (logical x, y, width, height before it
-    /// grows), how far it has grown, its word and where the word and the bin begin.
-    fn foot_frame(&self, now: Instant) -> FootFrame {
-        let delete = self.deleting();
-        let word = if delete { edit_foot::CARRYING } else { edit_foot::REST };
-        let bin = self.foot.bin(now);
-        let bin_w = edit_foot::bin::COLS * edit_foot::bin::PITCH;
-        let content = (bin_w + space::S12) * bin + self.fonts.width(fp::t().label, word);
-        let base = Self::done();
+    /// The key at the foot as it stands now: its frame (logical x, y, width, height). It says
+    /// "Done" alone (faceplate e5e53c9: no bin, no "Delete"; a tile is taken off with its own
+    /// key, and one carried onto the foot is only carried).
+    fn foot_frame(&self, _now: Instant) -> FootFrame {
+        let word = edit_foot::REST;
         let h = size::CONTROL_MD;
         // .os-done: at least one module and a half wide, 32 of padding either side
-        let w = (1.5 * (STEP - layout::SEAM)).max(2.0 * space::S32 + content);
+        let w = (1.5 * (STEP - layout::SEAM)).max(2.0 * space::S32 + self.fonts.width(fp::t().label, word));
         let x = (WIDTH - w) / 2.0;
+        let base = Self::done();
         // (it comes up from its height and 32 below its place, os.css `.os-done`)
         let y = base.y0 as f32 / fp::SCALE + self.foot.rise() * (h + space::S32);
-        let left = WIDTH / 2.0 - content / 2.0;
-        FootFrame { x, y, w, h, scale: 1.0 + (edit_foot::OVER - 1.0) * self.foot.grown(now), word, tone: self.foot.tone(now), bin, bin_left: left, word_left: left + (bin_w + space::S12) * bin }
+        let word_left = WIDTH / 2.0 - self.fonts.width(fp::t().label, word) / 2.0;
+        FootFrame { x, y, w, h, word, word_left }
     }
 
     /// First-run onboarding card at the foot of Home (Faceplate tokens: Elfenbein/dark/etc.).
@@ -1069,6 +1080,12 @@ impl Home {
         let card = Self::setup_card_rect();
         let btn = Self::setup_button_rect();
         let pressed = state.pressed == Some(crate::ui::SETUP);
+        if fp::studio::on() {
+            if state.setup != crate::ui::Setup::Ready {
+                self.draw_studio_setup(canvas, state, pressed);
+            }
+            return;
+        }
 
         // Soft backdrop strip below the card top so scrolling tiles never fight the card edge.
         let scrim = Rect::new(0, card.y0 - fp::px(8.0), violet::W as i32, violet::H as i32);
@@ -1104,11 +1121,6 @@ impl Home {
             ),
             crate::ui::Setup::Ready => return,
         };
-        if fp::studio::on() {
-            self.draw_studio_setup(canvas, card, btn, pressed, (heading, detail, action, icon_name), state.setup == crate::ui::Setup::Pair);
-            return;
-        }
-
         // Left icon well inside the card header.
         let well_sz = 40.0;
         let well = fp::bounds(x + pad, y + pad + 4.0, well_sz, well_sz);
@@ -1162,71 +1174,100 @@ impl Home {
         );
     }
 
-    /// The onboarding card in Studio's parts, in the same place (its touch is the same): the
-    /// white under it, one grey tile, its picture and words in the plain size (the step and the
-    /// line under the name in the tile's grey), and the black key with its word centred.
-    fn draw_studio_setup(&self, canvas: &mut Canvas, card: Rect, btn: Rect, pressed: bool, words: (&str, &str, &str, &str), pair: bool) {
+    /// (9 Dec, faceplate e5e53c9 `firstRun`, os/shell.js `setupFoot`, os/looks.css `.os-setup`)
+    /// The first run in Studio, at Home's foot as every foot is: no card; the tiles go into the
+    /// page over 16, then the plain page; one line centred in the soft ink, 12 over the key
+    /// (where you are of the two steps); the key, black, 63 high, 23 round, Home's padding from
+    /// each side and 24 over the bottom: the Wi-Fi picture and "Connect to Wi-Fi"; while it
+    /// joins, grey, the ring turning and the network's name; then a QR picture and "Pair with
+    /// your Mac". Its touch is the whole key.
+    fn draw_studio_setup(&self, canvas: &mut Canvas, state: &State, pressed: bool) {
         use fp::studio as st;
-        let (heading, detail, action, icon_name) = words;
-        canvas.fill(Rect::new(0, card.y0 - fp::px(8.0), violet::W as i32, violet::H as i32), st::GROUND);
-        canvas.round_rect(card, st::ROW_RADIUS * fp::SCALE, st::TILE);
-        let (x, y) = (card.x0 as f32 / fp::SCALE, card.y0 as f32 / fp::SCALE);
-        let style = st::text_style();
-        let pad = 24.0;
-        fp::icon(canvas, icon_name, x + pad, y + pad, size::ICON_MD, st::INK);
-        let text_x = x + pad + size::ICON_MD + space::S12;
-        let step = if pair { "Step 2 of 2" } else { "Step 1 of 2" };
-        self.fonts.label(canvas, style, step, text_x, y + pad - 2.0, st::TILE_INK);
-        self.fonts.label(canvas, style, heading, text_x, y + pad - 2.0 + style.line, st::INK);
-        let room = card.x1 as f32 / fp::SCALE - pad - text_x;
-        self.fonts.label(canvas, style, &self.fonts.fit(style, detail, room), text_x, y + pad - 2.0 + 2.0 * style.line, st::TILE_INK);
-        canvas.round_rect(btn, st::KEY_RADIUS * fp::SCALE, if pressed { st::KEY_PRESSED } else { st::KEY });
-        let w = self.fonts.width(style, action);
-        let (bx, by) = (btn.x0 as f32 / fp::SCALE, btn.y0 as f32 / fp::SCALE);
-        let (bw, bh) = (btn.width() as f32 / fp::SCALE, btn.height() as f32 / fp::SCALE);
-        self.fonts.label(canvas, style, action, (bx + (bw - w) / 2.0).round(), by + ((bh - style.line) / 2.0).round(), st::ON_KEY);
+        let foot = Self::setup_card_rect();
+        let key = Self::setup_button_rect();
+        let joining = Self::setup_joining(state);
+        let name = if state.wifi_name.is_empty() { "Wi-Fi" } else { state.wifi_name.as_str() };
+        let (line, word) = match state.setup {
+            crate::ui::Setup::Pair => (first_run::lines::PAIR, first_run::keys::PAIR),
+            _ if joining => (first_run::lines::JOINING, name),
+            _ => (first_run::lines::WIFI, first_run::keys::WIFI),
+        };
+        // the page: from nothing to whole over the first 16, whole under that
+        let clip = canvas.clip();
+        let solid = foot.y0 + fp::px(Self::SETUP_FADE);
+        let span = (solid - foot.y0).max(1) as f32;
+        for y in foot.y0.max(clip.y0)..solid.min(clip.y1) {
+            let a = ((((y - foot.y0) as f32 + 0.5) / span) * 255.0).round() as u8;
+            for x in clip.x0..clip.x1 {
+                canvas.blend8(x, y, st::GROUND, a);
+            }
+        }
+        canvas.fill(Rect::new(0, solid, violet::W as i32, foot.y1).intersect(clip), st::GROUND);
+        let (kx, ky) = (key.x0 as f32 / fp::SCALE, key.y0 as f32 / fp::SCALE);
+        let (kw, kh) = (key.width() as f32 / fp::SCALE, key.height() as f32 / fp::SCALE);
+        // the line: 14/20, black at 56 %, centred, 12 over the key
+        let small = fp::Style { size: 14.0, line: 20.0, tracking_em: -0.112 / 14.0, ..st::text_style() };
+        let lw = self.fonts.width(small, line);
+        self.fonts.label(canvas, small, line, half_px((WIDTH - lw) / 2.0), ky - Self::SETUP_GAP - small.line, st::SOFT);
+        // the key
+        let (fill, ink) = match (joining, pressed) {
+            (true, false) => (st::TILE, st::INK),
+            (true, true) => (st::PRESSED, st::INK),
+            (false, false) => (st::KEY, st::ON_KEY),
+            (false, true) => (st::KEY_PRESSED, st::ON_KEY),
+        };
+        canvas.round_rect(key, st::ROW_RADIUS * fp::SCALE, fill);
+        let words = fp::Style { size: 15.0, line: 20.0, tracking_em: -0.112 / 15.0, ..st::text_style() };
+        let tw = self.fonts.width(words, word);
+        let mark = if joining { 24.0 } else { 20.0 };
+        let left = half_px(kx + (kw - tw - mark - 10.0) / 2.0);
+        let top = ky + (kh - mark) / 2.0;
+        if joining {
+            let (cx, cy) = (left + mark / 2.0, top + mark / 2.0);
+            let previous = canvas.clip();
+            canvas.set_clip(previous.intersect(fp::bounds(left, top, mark, mark)));
+            if fp::look().settings.is("reduce", "on") {
+                fp::ring::Ring::settled(fp::ring::POINTS, fp::ring::Mode::Load, 0.0).draw(canvas, cx, cy, mark, st::INK);
+            } else {
+                fp::ring::draw(canvas, cx, cy, mark, fp::ring::Mode::Load, self.motion_ms / 1000.0, st::INK);
+            }
+            canvas.set_clip(previous);
+        } else if state.setup == crate::ui::Setup::Pair {
+            qr_mark(canvas, left, top, mark, ink);
+        } else {
+            wifi_mark(canvas, left, top, mark, ink);
+        }
+        self.fonts.label(canvas, words, word, left + mark + 10.0, ky + (kh - words.line) / 2.0, ink);
     }
 
-    /// Edit mode's key at the foot, over the tiles (interactions.editFoot): "Done"; red
-    /// "Delete" for as long as a tile is carried; with the tile over it it grows and a bin of
-    /// nine by nine dots comes in beside the word, its lid open; let go there and the lid
-    /// shuts on the tile. It does not tremble.
+    /// The first run waits for the network the radio joins (the key turns its ring).
+    pub fn setup_joining(state: &State) -> bool {
+        state.setup == crate::ui::Setup::Wifi && state.wifi_joining
+    }
+
+    /// (9 Dec) Where the first run's ring shows another frame than it did at `before` (ms):
+    /// while it joins, in Studio, at the ring's pace.
+    pub fn changed_setup(&self, state: &State, before: f64) -> Option<Rect> {
+        if !fp::studio::on() || self.searching || self.editing || self.foot.shown() || !state.setup_shown() || !Self::setup_joining(state) {
+            return None;
+        }
+        if fp::look().settings.is("reduce", "on") || (before / crate::key::RING_EVERY).floor() == (self.motion_ms / crate::key::RING_EVERY).floor() {
+            return None;
+        }
+        Some(Self::setup_button_rect())
+    }
+
+    /// Edit mode's key at the foot, over the tiles (interactions.editFoot): "Done". It does not
+    /// tremble.
     pub fn draw_done(&self, canvas: &mut Canvas) {
         let ground = &fp::look().ground;
-        let now = Instant::now();
-        let f = self.foot_frame(now);
+        let f = self.foot_frame(Instant::now());
         if f.y >= device::HANDSET.height {
             return;
         }
-        // (the word changes at once; the tone goes from Done's to Delete's and back)
-        let (fill, ink) = (violet::mix(ground.strong, ground.fault, f.tone), violet::mix(ground.on_strong, ground.on_fault, f.tone));
-        // everything about the key's middle, `scale` times its size (CSS `scale`)
-        let (cx, cy) = (f.x + f.w / 2.0, f.y + f.h / 2.0);
-        let k = f.scale;
-        let at = |px: f32, py: f32| (cx + (px - cx) * k, cy + (py - cy) * k);
-        let (x0, y0) = at(f.x, f.y);
-        fp::plate(canvas, fp::bounds(x0, y0, f.w * k, f.h * k), fill);
+        fp::plate(canvas, fp::bounds(f.x, f.y, f.w, f.h), ground.strong);
         let label = fp::t().label;
-        let style = fp::Style { size: label.size * k, line: label.line * k, ..label };
-        let (wx, wy) = at(f.word_left, f.y + (f.h - label.line) / 2.0);
-        self.fonts.label(canvas, style, f.word, wx, wy, ink);
-        if f.bin > 0.0 {
-            let colour = violet::mix(fill, ink, f.bin);
-            let top = cy - edit_foot::bin::ROWS * edit_foot::bin::PITCH / 2.0;
-            let lid = (edit_foot::bin::LID_OPEN * self.foot.lid(now)).to_radians();
-            for (c, r, on_lid) in crate::foot::BIN {
-                let (mut px, mut py) = (f.bin_left + c * edit_foot::bin::PITCH + edit_foot::bin::DOT / 2.0, top + r * edit_foot::bin::PITCH + edit_foot::bin::DOT / 2.0);
-                if on_lid {
-                    // the lid turns about its left end (the middle of its first dot)
-                    let (ox, oy) = (f.bin_left + edit_foot::bin::DOT / 2.0, top + edit_foot::bin::PITCH + edit_foot::bin::DOT / 2.0);
-                    let (dx, dy) = (px - ox, py - oy);
-                    px = ox + dx * lid.cos() - dy * lid.sin();
-                    py = oy + dx * lid.sin() + dy * lid.cos();
-                }
-                let (sx, sy) = at(px, py);
-                canvas.circle(sx * fp::SCALE, sy * fp::SCALE, edit_foot::bin::DOT / 2.0 * k * fp::SCALE, colour);
-            }
-        }
+        self.fonts.label(canvas, label, f.word, f.word_left, f.y + (f.h - label.line) / 2.0, ground.on_strong);
     }
 
     /// Where the key at the foot can be drawn, at its largest (for a frame of the bin alone).
@@ -1241,12 +1282,6 @@ impl Home {
     pub fn foot_sweep() -> Rect {
         let r = Self::foot_area();
         Rect::new(0, r.y0, violet::W as i32, violet::H as i32)
-    }
-
-    /// The middle of the key at the foot (device pixels): where a tile goes into the bin.
-    pub fn foot_middle() -> (f32, f32) {
-        let key = Self::done();
-        ((key.x0 + key.x1) as f32 / 2.0, (key.y0 + key.y1) as f32 / 2.0)
     }
 
     /// Search's caret, after what was typed in the field at rest (device px).
@@ -1362,6 +1397,11 @@ impl Home {
         }
         // (9 Dec) the agent's key's ring, while it moves
         if self.key_stands(state) && !fp::look().settings.is("reduce", "on") {
+            let ms = crate::key::RING_EVERY - motion_ms.rem_euclid(crate::key::RING_EVERY);
+            next = Some(next.map_or(ms, |n: f64| n.min(ms)));
+        }
+        // (9 Dec) the first run's ring while the phone joins a network
+        if fp::studio::on() && state.setup_shown() && Self::setup_joining(state) && !self.searching && !self.editing && !fp::look().settings.is("reduce", "on") {
             let ms = crate::key::RING_EVERY - motion_ms.rem_euclid(crate::key::RING_EVERY);
             next = Some(next.map_or(ms, |n: f64| n.min(ms)));
         }
@@ -1546,11 +1586,7 @@ struct FootFrame {
     y: f32,
     w: f32,
     h: f32,
-    scale: f32,
     word: &'static str,
-    tone: f32,
-    bin: f32,
-    bin_left: f32,
     word_left: f32,
 }
 
@@ -1580,6 +1616,29 @@ fn picture(id: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// (9 Dec, owner-setup-wifi.json) In Studio the first run is Home's foot: the key 12, 713,
+    /// 336 × 63, the line 12 over it, the foot's fade from 665; only the key takes a touch, and
+    /// Home keeps 104 free under its last tile.
+    #[test]
+    fn studio_s_first_run_stands_at_home_s_foot() {
+        let _look = violet::faceplate::look::hold_worn();
+        violet::faceplate::look::wear(violet::faceplate::look::settings_from(violet::faceplate::look::PHONE_BASE));
+        assert!(fp::studio::on());
+        assert_eq!(Home::setup_button_rect(), fp::bounds(12.0, 713.0, 336.0, 63.0));
+        assert_eq!(Home::setup_card_rect(), fp::bounds(0.0, 665.0, 360.0, 135.0));
+        assert_eq!(Home::setup_clearance(), 104.0);
+        let mut s = crate::pull::tests::state();
+        s.setup = crate::ui::Setup::Wifi;
+        let mut home = Home::new();
+        home.arrange(&s.apps);
+        assert_eq!(home.hit_with(&s, fp::px(180.0), fp::px(740.0)), Some(crate::ui::SETUP));
+        assert_eq!(home.hit_with(&s, fp::px(180.0), fp::px(690.0)), None, "the line is no key, nor a tile under it");
+        s.wifi_joining = true;
+        assert!(Home::setup_joining(&s));
+        s.setup = crate::ui::Setup::Pair;
+        assert!(!Home::setup_joining(&s));
+    }
 
     #[test]
     fn the_cross_in_the_field_clears_it_and_the_rest_of_the_field_is_the_field() {
@@ -1752,4 +1811,49 @@ mod phone_tests {
         assert_eq!((half, quarter), (6, 3), "{sizes:?}");
         assert_eq!(sizes[0], TileSize::Full);
     }
+}
+
+/// A length on the device's pixel grid (logical, halves of a point on the handset).
+fn half_px(v: f32) -> f32 {
+    (v * fp::SCALE).round() / fp::SCALE
+}
+
+/// A stroked path of the 24-unit box (os/shell.js's key pictures: a line 1.6 wide, round ends
+/// and joins) drawn `side` across at (x, y): the segments given.
+fn stroke(canvas: &mut Canvas, x: f32, y: f32, side: f32, ink: u32, segs: &[((f32, f32), (f32, f32))]) {
+    let k = side / 24.0 * fp::SCALE;
+    let w = 1.6 * k;
+    for &((x0, y0), (x1, y1)) in segs {
+        canvas.line(x * fp::SCALE + x0 * k, y * fp::SCALE + y0 * k, x * fp::SCALE + x1 * k, y * fp::SCALE + y1 * k, w, ink);
+    }
+}
+
+/// The Wi-Fi picture (`firstRun.wifiPath`): three arcs over a point, each an arc of a circle
+/// through its two ends (`a r r 0 0 1`), drawn as short segments.
+fn wifi_mark(canvas: &mut Canvas, x: f32, y: f32, side: f32, ink: u32) {
+    let mut segs = Vec::new();
+    for (x0, y0, r, chord) in [(3.0f32, 9.0f32, 13.0f32, 18.0f32), (6.0, 12.5, 8.5, 12.0), (9.0, 16.0, 4.0, 6.0)] {
+        let (cx, cy) = (x0 + chord / 2.0, y0 + (r * r - chord * chord / 4.0).sqrt());
+        let (a0, a1) = ((y0 - cy).atan2(x0 - cx), (y0 - cy).atan2(x0 + chord - cx));
+        let n = 16;
+        let at = |i: usize| {
+            let a = a0 + (a1 - a0) * i as f32 / n as f32;
+            (cx + r * a.cos(), cy + r * a.sin())
+        };
+        for i in 0..n {
+            segs.push((at(i), at(i + 1)));
+        }
+    }
+    segs.push(((12.0, 19.5), (12.01, 19.5)));
+    stroke(canvas, x, y, side, ink, &segs);
+}
+
+/// The QR picture (`firstRun.pairPath`): three squares of 6, two of 2 and a dash.
+fn qr_mark(canvas: &mut Canvas, x: f32, y: f32, side: f32, ink: u32) {
+    let mut segs = Vec::new();
+    for (sx, sy, s) in [(4.0f32, 4.0f32, 6.0f32), (14.0, 4.0, 6.0), (4.0, 14.0, 6.0), (14.0, 14.0, 2.0), (18.0, 18.0, 2.0)] {
+        segs.extend([((sx, sy), (sx + s, sy)), ((sx + s, sy), (sx + s, sy + s)), ((sx + s, sy + s), (sx, sy + s)), ((sx, sy + s), (sx, sy))]);
+    }
+    segs.push(((14.0, 18.0), (16.0, 18.0)));
+    stroke(canvas, x, y, side, ink, &segs);
 }

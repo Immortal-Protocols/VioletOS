@@ -1346,7 +1346,7 @@ impl Display {
             self.revoke_screen_share(true);
         }
         let text = m.text();
-        let mut band = Band { status: u32::from_le_bytes(m.data[24..28].try_into().unwrap()), studio: m.tail[7] & 2 != 0, title: [0; TITLE], len: 0, app: m.value & SYNC_APP != 0, installed: m.value & SYNC_INSTALLED != 0, indicators: 0 };
+        let mut band = Band { status: u32::from_le_bytes(m.data[24..28].try_into().unwrap()), studio: m.tail[7] & 2 != 0 && cfg!(band_over_app), title: [0; TITLE], len: 0, app: m.value & SYNC_APP != 0, installed: m.value & SYNC_INSTALLED != 0, indicators: 0 };
         band.indicators = (m.value & SYNC_MIC != 0) as u32 | ((m.value & SYNC_CAM != 0) as u32) << 1 | ((self.screen_share.is_some() as u32) << 2);
         for &b in text[..TITLE].iter().take_while(|&&b| b != 0) {
             band.title[band.len] = trusted::clean(b);
@@ -1371,7 +1371,8 @@ impl Display {
         // (never while a prompt or the screenshot's confirmation is up: its keys stay where
         // they were drawn)
         if self.ui.prompt.is_none() && !self.ui.snapshot_prompt {
-            self.ui.studio = m.tail[7] & 2 != 0;
+            // (Studio's prompts are only in the phone's Display: elsewhere the plain ones, and their keys)
+            self.ui.studio = m.tail[7] & 2 != 0 && cfg!(band_over_app);
         }
         self.work(hw, now);
         let _ = self.idle(now);
@@ -2572,6 +2573,12 @@ impl Display {
     /// as the reference hides "9:…" under the pour; not while the agent's edge is there), the
     /// liquid round the screen, then the droplet and its dots over it (one black: one liquid).
     fn lay<H: super::display::Hardware>(&self, pen: &mut Pen<H>, y: u32, j: &Job, cols: Option<&[f32]>) {
+        // (9 Dec) only the phone's Display lays the band over an app (`over_app` is cfg!(band_over_app) && …): said
+        // where the compiler sees it, so elsewhere the liquid's and the droplet's drawing is not built at all (the
+        // 32-bit QEMU image's catalog has one 1 MiB window)
+        if !cfg!(band_over_app) {
+            return;
+        }
         let band_row = y < j.band_rows;
         if band_row && !self.edge_on {
             ui::paint_over(pen, self.band.status, self.band.indicators, &j.voice, j.ink, self.band.studio);

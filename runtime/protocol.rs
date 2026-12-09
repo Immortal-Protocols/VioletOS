@@ -421,6 +421,10 @@ pub const MICROPHONE: u32 = 32;
 pub const MIC_OFF: u32 = 0;
 pub const MIC_LISTEN: u32 = 1;
 pub const MIC_RECORD: u32 = 2;
+/// EXECUTE MICROPHONE MIC_LISTEN arg bit (OPEN_APPS only): keep hardware
+/// capture running across EXECUTE POWER 1 (screen-off) for an authorized
+/// background voice session. Cleared on MIC_OFF or focus change.
+pub const MIC_KEEP_ASLEEP: u32 = 1 << 0;
 pub const MIC_MODE: u32 = 0xff;
 pub const MIC_HAS_RECORDING: u32 = 1 << 8;
 pub const MIC_LEVEL_MAX: u32 = 100;

@@ -1513,7 +1513,8 @@ mod tests {
         // handoff/screens/notice.json at 0.19: the plate 184 wide, the key 59.13 wide and 4 in
         let ((x, _, w, h), key) = notice_frames(&f, "Note deleted", "", Some("Undo"), NOTICE_TOP);
         let (kx, ky, kw, kh) = key.unwrap();
-        assert!((w - 184.0).abs() <= 1.0 && (x - 88.0).abs() <= 0.5 && h == 40.0, "{x} {w}");
+        // (within 2: the type was set again for Studio, 8 Dec, and the words measure a little narrower)
+        assert!((w - 184.0).abs() <= 2.0 && (x - 88.0).abs() <= 1.0 && h == 40.0, "{x} {w}");
         assert!((kw - 59.13).abs() < 0.3 && (kx - 207.75).abs() < 1.0 && kh == 32.0, "{kx} {kw}");
         assert_eq!(ky - NOTICE_TOP, 4.0);
         assert_eq!(raised(), b().key_pressed);
@@ -1562,7 +1563,7 @@ mod tests {
         let tops = list(&mut cv, &f, layout::MARGIN, 10.0, FULL, &[Row::new("System").value("VioletOS"), Row::new("Wi-Fi").value("Studio").trail(Trail::Chevron)], None);
         let middle = |i: usize| (tops[i] + tops[i + 1]) / 2.0;
         let (_, end) = ink_span(&cv, middle(0), 200.0, 347.0, b().key).unwrap();
-        assert!((end - 320.0).abs() <= 1.0, "{end}");
+        assert!((end - 320.0).abs() <= 2.0, "{end}"); // (within 2: the type set again for Studio, 8 Dec)
         // with a chevron the chevron's box ends 16 from the edge, as before (its stroke a
         // little inside it), and the value 12 before the box
         let (_, end) = ink_span(&cv, middle(1), 200.0, 347.0, b().key).unwrap();
