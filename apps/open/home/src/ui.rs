@@ -18,6 +18,8 @@ pub const MIC_END: usize = usize::MAX - 3;
 pub const MIC_OPEN: usize = usize::MAX - 4;
 pub const WIFI: usize = usize::MAX - 5;
 pub const SETUP: usize = usize::MAX - 9;
+/// (9 Dec) The build on Home: the black tile first on Home while the Mac builds an app (build.rs).
+pub const BUILD: usize = usize::MAX - 10;
 
 /// Apps that ship in /apps (kept for test compatibility).
 pub const BUILT_IN: [(&str, &str); 5] = [
@@ -146,6 +148,8 @@ pub struct State {
     pub anim_tick: u32,
     pub row_scroll: [i32; CATEGORY_COUNT],
     pub sheet: Option<crate::sheet::Sheet>,
+    /// (9 Dec) The app the Mac is building for the phone, as the agent tells it (build.rs).
+    pub build: Option<violet::faceplate::building::Build>,
 }
 
 impl State {

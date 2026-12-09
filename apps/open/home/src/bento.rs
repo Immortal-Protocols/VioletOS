@@ -19,9 +19,15 @@ pub fn bar_always() -> bool {
     fp::look().is("searchBar", "always")
 }
 
-/// Where the tiles begin: 4 under the band, or under the search field when it is always there.
-pub fn grid_y() -> f32 {
+/// Where Home's first thing begins: 4 under the band, or under the search field when it is
+/// always there.
+pub fn top_y() -> f32 {
     if bar_always() { RESULTS_Y } else { FIELD_Y }
+}
+
+/// Where the tiles begin: at Home's top, or under the build on Home while it is there (build.rs).
+pub fn grid_y() -> f32 {
+    top_y() + crate::build::room()
 }
 const WIDTH: f32 = device::HANDSET.width;
 const DECK: f32 = WIDTH - 2.0 * layout::MARGIN;
@@ -278,6 +284,8 @@ pub struct Home {
     /// Each tile's place in the tremble, by name, kept for as long as Home is edited: a tile
     /// that changes its place or size trembles on as it did (os.css: `--i` stays with the cell).
     pub phases: Vec<String>,
+    /// (9 Dec) When the build on Home appeared (`motion_ms`): its picture draws itself from there.
+    pub build_began: f64,
 }
 
 impl Home {
@@ -303,6 +311,7 @@ impl Home {
             apart: Vec::new(),
             foot: Default::default(),
             phases: Vec::new(),
+            build_began: 0.0,
         }
     }
 
@@ -610,10 +619,30 @@ impl Home {
                 .enumerate()
                 .find_map(|(row, i)| Self::result_rect(row).contains(x, y).then_some(i));
         }
+        // (9 Dec) the build on Home, first (not in edit mode, where only the tiles are moved)
+        if !self.editing && self.build_rect().is_some_and(|r| r.contains(x, y)) {
+            return Some(crate::ui::BUILD);
+        }
         self.cells
             .iter()
             .enumerate()
             .position(|(i, t)| t.rect(self.scroll).contains(x, y) && apps.get(i).is_none_or(|a| self.gone.as_deref() != Some(a.name.as_str())))
+    }
+
+    /// (9 Dec) The build on Home's box on the glass, while it is there (build.rs).
+    pub fn build_rect(&self) -> Option<Rect> {
+        crate::build::shown().then(|| crate::build::rest(top_y()).offset(0, -fp::px(self.scroll)))
+    }
+
+    /// Where the build on Home's picture shows another frame than it did at `before` (ms).
+    pub fn changed_build(&self, state: &State, before: f64) -> Option<Rect> {
+        let b = state.build.as_ref()?;
+        let r = self.build_rect()?;
+        if crate::build::frame(b, before - self.build_began) == crate::build::frame(b, self.motion_ms - self.build_began) {
+            return None;
+        }
+        let area = crate::build::picture_area(r).intersect(r).intersect(Rect::new(0, 0, violet::W as i32, violet::H as i32));
+        (!area.is_empty()).then_some(area)
     }
 
     pub fn draw(
@@ -709,6 +738,13 @@ impl Home {
                 .lifted
                 .as_ref()
                 .and_then(|(id, _, _)| state.apps.iter().position(|a| a.name == *id));
+            // (9 Dec) the build on Home, first, scrolling with the tiles
+            if let (Some(b), Some(r)) = (&state.build, self.build_rect()) {
+                if r.touches(visible) {
+                    crate::build::draw(canvas, &self.fonts, b, r, visible, state.pressed == Some(crate::ui::BUILD), self.motion_ms - self.build_began);
+                    canvas.set_clip(visible);
+                }
+            }
             for i in (0..self.cells.len())
                 .filter(|i| Some(*i) != lifted)
                 .chain(lifted)
@@ -1275,6 +1311,12 @@ impl Home {
                 next = Some(next.map_or(ms, |n: f64| n.min(ms)));
             }
         }
+        // (9 Dec) the build on Home's picture, while it is in sight
+        if let (Some(b), Some(r)) = (&state.build, self.build_rect()) {
+            if let Some(ms) = crate::build::next(b, motion_ms - self.build_began).filter(|_| r.touches(screen)) {
+                next = Some(next.map_or(ms, |n: f64| n.min(ms)));
+            }
+        }
         next
     }
 
@@ -1335,6 +1377,9 @@ impl Home {
     pub fn tile_rect(&self, i: usize) -> Option<Rect> {
         if i == crate::ui::SETUP {
             return Some(Self::setup_card_rect());
+        }
+        if i == crate::ui::BUILD {
+            return self.build_rect();
         }
         self.cells.get(i).map(|cell| cell.rect(self.scroll))
     }

@@ -418,6 +418,7 @@ mod tests {
             anim_tick: 0,
             row_scroll: [0; crate::ui::CATEGORY_COUNT],
             sheet: None,
+            build: None,
         };
         s.apps.push(crate::ui::App { name: format!("{}community", crate::edit::SUGGEST), title: "Community".into() });
         home.arrange(&s.apps);
