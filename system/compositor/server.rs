@@ -63,6 +63,8 @@ const FRAME_NS: u64 = 16_666_667;
 const ASK_OMEGA: f32 = core::f32::consts::TAU / 0.344;
 const ASK_REST: f32 = 9.23;
 const ASK_SCRIM: f32 = 0.18;
+/// The agent's liquid poured round the whole screen (edgeSpan scoop): off, the droplet alone.
+const POUR_ROUND: bool = false;
 /// (9 Dec, the owner: "pop-ups should ... ease out") answered, the question goes as a sheet goes
 /// (Faceplate fp-sheet): back under the foot on the OS's closing glide, 0.32 s, critically damped.
 const ASK_OUT_OMEGA: f32 = core::f32::consts::TAU / 0.32;
@@ -1921,7 +1923,10 @@ impl Display {
         }
         // the edge: the agent is there with it as its form, on a board whose band is printed over
         // the app (the band's time and charge give way to it)
-        let edge_on = self.over_app && self.island.edged && self.focused && !self.off;
+        // (9 Dec, night, the owner: "get rid of the agent scooping around the phone; I just want the agent
+        // sitting there like we had it, just a liquid thing on the side"; faceplate edgeSpan 'drop') the
+        // droplet alone: nothing is poured round the screen
+        let edge_on = POUR_ROUND && self.over_app && self.island.edged && self.focused && !self.off;
         self.band_dirty |= edge_on != self.edge_on;
         self.edge_on = edge_on;
         self.settle_droplet(mode, now, fresh);
