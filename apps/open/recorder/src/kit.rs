@@ -526,11 +526,13 @@ mod tests {
     #[test]
     fn keys_and_decks_measure_as_the_reference_s() {
         wear(settings_from(&[]));
-        // handoff/screens/recorder-detail.json: "0:00.0" in readout-lg is 116.52 wide
+        // handoff/screens/recorder-detail.json: "0:00.0" in readout-lg is 116.52 wide in the
+        // design's Space Grotesk; the phone carries Inter alone since Studio came to it
+        // (552178de: Typography::load), where the same figures in Inter Light 44 are 120.76
         let f = Typography::load();
         let style = fp::t().readout_lg;
         let width = 4.0 * tabular(style) + f.width(style, ":") + f.width(style, ".");
-        assert!((width - 116.52).abs() < 0.1, "{width}");
+        assert!((width - 120.76).abs() < 0.1, "{width}");
         assert_eq!(module(), 81.0);
         assert_eq!(columns(0, 3), (12.0, 251.0));
         assert_eq!(columns(3, 1), (267.0, 81.0));

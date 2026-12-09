@@ -2729,10 +2729,11 @@ mod tests {
         app.act(Hit::Search);
         app.keyboard.stand();
         assert!(app.typing);
-        // (handoff/screens/notes-typing.json, 2 December: the key at 512, 48 high, 8 above the keyboard)
-        assert_eq!(violet::keyboard::HEIGHT, 232.);
-        assert_eq!((app.deck_row(), app.record_frame()), (512., (512., 48.)));
-        assert_eq!(app.window().1, 508.);
+        // (handoff/screens/notes-typing.json, 2 December: the key 48 high, 8 above the keyboard, the
+        // window 4 above the key; the keyboard is the iPhone's since 9 December, 229.55 high)
+        let key = 800.0 - violet::keyboard::HEIGHT - 8.0 - 48.0;
+        assert_eq!((app.deck_row(), app.record_frame()), (key, (key, 48.)));
+        assert_eq!(app.window().1, key - 4.0);
         // typing writes into the field, and the action key puts the keyboard away
         app.search.clear();
         app.type_key(Key::Char('2'));
