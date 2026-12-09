@@ -152,9 +152,7 @@ fn draw_tile(canvas: &mut Canvas, fonts: &Typography, r: Rect, (width, height): 
     let pic_ink = if studio && !face.lead { violet::canvas::mix(ink, boxes.ink_1, 0.5) } else { ink };
     // optical alignment: on a tile the picture meets the left and the bottom edge of
     // the padding box by what is lit in it; in a row the right edge and the middle
-    // (9 Dec: in Studio a row's picture is centred on a device pixel, as the page centres it: 404.5
-    // on Home, not 405)
-    let middle = if studio { ((h - side) / 2.0 * fp::SCALE).round() / fp::SCALE } else { ((h - side) / 2.0).round() };
+    let middle = ((h - side) / 2.0).round();
     let (pic_x, pic_y, hold) = if bar {
         (x + w - pad - side, y + middle, (fp::Hold::End, fp::Hold::Centre))
     } else {
