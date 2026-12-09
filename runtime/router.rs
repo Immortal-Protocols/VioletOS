@@ -157,6 +157,19 @@ pub struct Job {
     pub result: Out,
 }
 
+#[cfg(any(kani, test))]
+const EMPTY_ORIGIN: Origin = Origin::Runtime;
+#[cfg(not(any(kani, test)))]
+const EMPTY_ORIGIN: Origin = Origin;
+
+const EMPTY_MESSAGE: Message =
+    Message { op: 0, key: 0, value: 0, arg: 0, data: [0; 32], tail: [0; 8] };
+const EMPTY_OUT: Out = Out { m: EMPTY_MESSAGE, origin: EMPTY_ORIGIN };
+const EMPTY_JOB: Job = Job { ticket: 0, lane: 0, result: EMPTY_OUT };
+const EMPTY_STREAM: Stream = Stream { id: 0, last: None };
+const EMPTY_CLIENT: Client =
+    Client { serial: 0, jobs: [EMPTY_JOB; 7], streams: [EMPTY_STREAM; STREAMS] };
+
 pub fn service(key: u32) -> u32 {
     match key {
         SAVE | FILE_LIST..=FILE_DELETE | APPSTORE => STORAGE_LANE,
@@ -261,6 +274,7 @@ pub fn busy_poll(who: u32, key: u32, job: &Job, sampled_ticket: &mut u32, io: &m
     Out::local(Message::error(BUSY))
 }
 
+#[derive(Default)]
 pub struct Runtime {
     pub inventory: u32,
     pub focus: u32,
@@ -306,7 +320,7 @@ impl Runtime {
             sampled_ticket: 0,
             ready,
             startup,
-            clients: [Client::default(); 15],
+            clients: [EMPTY_CLIENT; 15],
         };
         rt.refresh_presenter(io);
         rt
@@ -359,20 +373,22 @@ impl Runtime {
     }
     /// A built-in client's present is still with Display (lane 5). Finished
     /// ones are collected here for the client's POLL, as `run` would.
-    fn presenting(&mut self, io: &mut impl Io) -> bool {
+    pub(crate) fn presenting(&mut self, io: &mut impl Io) -> bool {
         let mut busy = false;
-        for (who, c) in self.clients.iter_mut().enumerate() {
-            let job = &mut c.jobs[job_slot(PRESENT)];
-            if who as u32 == OPEN_APPS || job.lane != DISPLAY_LANE {
-                continue;
-            }
-            match io.take(DISPLAY_LANE, who as u32) {
-                Some(r) => {
-                    job.result = r;
-                    job.lane = 0;
+        let pslot = job_slot(PRESENT);
+        let mut who: usize = 0;
+        while who < 15 {
+            let job = &mut self.clients[who].jobs[pslot];
+            if who as u32 != OPEN_APPS && job.lane == DISPLAY_LANE {
+                match io.take(DISPLAY_LANE, who as u32) {
+                    Some(r) => {
+                        job.result = r;
+                        job.lane = 0;
+                    }
+                    None => busy = true,
                 }
-                None => busy = true,
             }
+            who += 1;
         }
         busy
     }
@@ -511,9 +527,11 @@ impl Runtime {
                     self.set_focus(LAUNCHER, io);
                     self.mic_off(io);
                     let client = &mut self.clients[who as usize];
-                    client.streams = [Stream::default(); STREAMS];
-                    for job in &mut client.jobs {
-                        job.ticket = 0;
+                    client.streams = [EMPTY_STREAM; STREAMS];
+                    let mut slot = 0;
+                    while slot < 7 {
+                        client.jobs[slot].ticket = 0;
+                        slot += 1;
                     }
                 }
                 r
@@ -650,109 +668,130 @@ impl Runtime {
     }
     pub fn serve_admitted(&mut self, who: u32, m: Message, io: &mut impl Io) {
         io.heartbeat(who, self.focus);
-        let i = who as usize;
         match m.op {
-            SUBSCRIBE if STREAM_KEYS.contains(&m.key) => {
-                let index = STREAM_KEYS.iter().position(|&key| key == m.key).unwrap();
-                if m.key != CONTACT && self.inventory & (1 << component(m.key)) == 0 {
-                    io.reply(Out::local(Message::error(OFFLINE)));
-                } else {
-                    let c = &mut self.clients[i];
-                    if c.streams[index].id == 0 {
-                        let id = ticket(c);
-                        c.streams[index] = Stream { id, last: None };
-                    }
-                    io.reply(Out::local(Message::result(c.streams[index].id)));
-                }
-            }
-            POLL | FORGET
-                if m.value != 0 && self.clients[i].streams.iter().any(|s| s.id == m.value) =>
-            {
-                let index = self.clients[i].streams.iter().position(|s| s.id == m.value).unwrap();
-                if m.op == FORGET {
-                    self.clients[i].streams[index] = Stream::default();
-                    io.reply(Out::local(Message::result(0)));
-                    return;
-                }
-                let key = STREAM_KEYS[index];
-                if key == CONTACT {
-                    let out = self.contact(who, io);
-                    io.reply(out);
-                    return;
-                }
-                let state = if matches!(key, VOLUME | PLAYBACK | MICROPHONE) {
-                    Out::local(io.audio(Message::new(GET, key, 0)))
-                } else {
-                    self.sample(
-                        if key == RADIO { RADIO_LANE } else { POWER_LANE },
-                        who,
-                        key,
-                        io,
-                    )
-                };
-                let stream = &mut self.clients[i].streams[index];
-                if state.m.op != OK {
-                    io.reply(state);
-                } else if stream.last == Some((state.m.value, state.m.arg)) {
-                    io.reply(Out::local(Message::error(EMPTY)));
-                } else {
-                    stream.last = Some((state.m.value, state.m.arg));
-                    io.reply(state);
-                }
-            }
-            POLL | FORGET if m.value != 0 => {
-                let Some(slot) = self.clients[i].jobs.iter().position(|j| j.ticket == m.value) else {
-                    io.reply(Out::local(Message::error(INVALID)));
-                    return;
-                };
-                if who == OPEN_APPS
-                    && self.clients[i].jobs[slot].lane == RADIO_LANE
-                    && m.op == POLL
-                    && m.key == RADIO_CANCEL
-                {
-                    io.cancel_auto_join();
-                }
-                let lane = self.clients[i].jobs[slot].lane;
-                if lane != 0 {
-                    if let Some(r) = io.take(lane, who) {
-                        self.clients[i].jobs[slot].result = r;
-                        self.clients[i].jobs[slot].lane = 0;
-                    } else if m.op == POLL {
-                        let out = busy_poll(
-                            who,
-                            m.key,
-                            &self.clients[i].jobs[slot],
-                            &mut self.sampled_ticket,
-                            io,
-                        );
-                        io.reply(out);
-                        return;
-                    }
-                }
-                let result = self.clients[i].jobs[slot].result;
-                self.clients[i].jobs[slot].ticket = 0;
-                if m.op == POLL {
-                    io.reply(result);
-                } else {
-                    io.reply(Out::local(Message::result(0)));
-                }
-            }
-            GET | EXECUTE => {
-                let slot = job_slot(m.key);
-                let job = &mut self.clients[i].jobs[slot];
-                if job.ticket != 0 || (job.lane != 0 && io.take(job.lane, who).is_none()) {
-                    io.reply(Out::local(Message::error(BUSY)));
-                    return;
-                }
-                job.lane = 0;
-                let id = ticket(&mut self.clients[i]);
-                self.clients[i].jobs[slot].ticket = id;
-                io.reply(Out::local(Message::result(id)));
-                let r = self.dispatch(who, m, io);
-                self.clients[i].jobs[slot].result = Out::local(r);
-            }
+            SUBSCRIBE => self.serve_subscribe(who, m, io),
+            POLL | FORGET => self.serve_poll_or_forget(who, m, io),
+            GET | EXECUTE => self.serve_request(who, m, io),
             _ => io.reply(Out::local(Message::error(INVALID))),
         }
+    }
+    pub(crate) fn serve_subscribe(&mut self, who: u32, m: Message, io: &mut impl Io) {
+        let mut index = 0;
+        while index < STREAMS && STREAM_KEYS[index] != m.key {
+            index += 1;
+        }
+        if index == STREAMS {
+            io.reply(Out::local(Message::error(INVALID)));
+            return;
+        }
+        if m.key != CONTACT && self.inventory & (1 << component(m.key)) == 0 {
+            io.reply(Out::local(Message::error(OFFLINE)));
+        } else {
+            let c = &mut self.clients[who as usize];
+            if c.streams[index].id == 0 {
+                let id = ticket(c);
+                c.streams[index] = Stream { id, last: None };
+            }
+            io.reply(Out::local(Message::result(c.streams[index].id)));
+        }
+    }
+    pub(crate) fn serve_poll_or_forget(&mut self, who: u32, m: Message, io: &mut impl Io) {
+        if m.value == 0 {
+            io.reply(Out::local(Message::error(INVALID)));
+            return;
+        }
+        let i = who as usize;
+        let mut index = 0;
+        while index < STREAMS && self.clients[i].streams[index].id != m.value {
+            index += 1;
+        }
+        if index < STREAMS {
+            if m.op == FORGET {
+                self.clients[i].streams[index] = EMPTY_STREAM;
+                io.reply(Out::local(Message::result(0)));
+                return;
+            }
+            let key = STREAM_KEYS[index];
+            if key == CONTACT {
+                let out = self.contact(who, io);
+                io.reply(out);
+                return;
+            }
+            let state = if matches!(key, VOLUME | PLAYBACK | MICROPHONE) {
+                Out::local(io.audio(Message::new(GET, key, 0)))
+            } else {
+                self.sample(
+                    if key == RADIO { RADIO_LANE } else { POWER_LANE },
+                    who,
+                    key,
+                    io,
+                )
+            };
+            let stream = &mut self.clients[i].streams[index];
+            if state.m.op != OK {
+                io.reply(state);
+            } else if stream.last == Some((state.m.value, state.m.arg)) {
+                io.reply(Out::local(Message::error(EMPTY)));
+            } else {
+                stream.last = Some((state.m.value, state.m.arg));
+                io.reply(state);
+            }
+            return;
+        }
+        let mut slot = 0;
+        while slot < 7 && self.clients[i].jobs[slot].ticket != m.value {
+            slot += 1;
+        }
+        if slot == 7 {
+            io.reply(Out::local(Message::error(INVALID)));
+            return;
+        }
+        if who == OPEN_APPS
+            && self.clients[i].jobs[slot].lane == RADIO_LANE
+            && m.op == POLL
+            && m.key == RADIO_CANCEL
+        {
+            io.cancel_auto_join();
+        }
+        let lane = self.clients[i].jobs[slot].lane;
+        if lane != 0 {
+            if let Some(r) = io.take(lane, who) {
+                self.clients[i].jobs[slot].result = r;
+                self.clients[i].jobs[slot].lane = 0;
+            } else if m.op == POLL {
+                let out = busy_poll(
+                    who,
+                    m.key,
+                    &self.clients[i].jobs[slot],
+                    &mut self.sampled_ticket,
+                    io,
+                );
+                io.reply(out);
+                return;
+            }
+        }
+        let result = self.clients[i].jobs[slot].result;
+        self.clients[i].jobs[slot].ticket = 0;
+        if m.op == POLL {
+            io.reply(result);
+        } else {
+            io.reply(Out::local(Message::result(0)));
+        }
+    }
+    pub(crate) fn serve_request(&mut self, who: u32, m: Message, io: &mut impl Io) {
+        let i = who as usize;
+        let slot = job_slot(m.key);
+        let job = &mut self.clients[i].jobs[slot];
+        if job.ticket != 0 || (job.lane != 0 && io.take(job.lane, who).is_none()) {
+            io.reply(Out::local(Message::error(BUSY)));
+            return;
+        }
+        job.lane = 0;
+        let id = ticket(&mut self.clients[i]);
+        self.clients[i].jobs[slot].ticket = id;
+        io.reply(Out::local(Message::result(id)));
+        let r = self.dispatch(who, m, io);
+        self.clients[i].jobs[slot].result = Out::local(r);
     }
 }
 
