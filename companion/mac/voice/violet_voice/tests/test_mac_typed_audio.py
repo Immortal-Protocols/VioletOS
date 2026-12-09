@@ -5,10 +5,15 @@ import sys
 import threading
 import tempfile
 import time
+import types
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+try:
+    import numpy  # noqa: F401
+except ModuleNotFoundError:
+    sys.modules["numpy"] = types.SimpleNamespace(ndarray=object)
 
 from violet_voice.bus import Bus
 from violet_voice.conductor import LocalInklingConductor, VioletConductor
