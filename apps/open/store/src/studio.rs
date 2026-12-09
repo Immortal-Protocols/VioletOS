@@ -17,6 +17,8 @@ use violet::{
 /// row of six kinds under the field is gone from Studio: the first page is mix.)
 pub const NAME_TOP: f32 = 60.0;
 pub const FIELD_TOP: f32 = 114.0;
+/// Where the kinds stood under the field (Notes' list begins there: notes/src/main.rs).
+pub const KINDS_TOP: f32 = 182.0;
 /// The head and the rows: 12 in, 336 wide.
 pub const X: f32 = 12.0;
 pub const W: f32 = 336.0;
