@@ -129,7 +129,8 @@ fn picture(cv: &mut Canvas, name: &str, frame: usize, x: f32, y: f32, side: f32,
 
 /// What a touch on `target` scrolls: the list (and in Studio the head, which scrolls with it).
 fn scrolls(target: Target) -> bool {
-    matches!(target, Target::List | Target::Row(_) | Target::RowKey(_) | Target::Build) || (studio_on() && matches!(target, Target::Search | Target::Kind(_)))
+    matches!(target, Target::List | Target::Row(_) | Target::RowKey(_) | Target::Build)
+        || (studio_on() && matches!(target, Target::Search | Target::Kind(_) | Target::Yours | Target::SeeAll | Target::Switch(_) | Target::Back))
 }
 
 /// (8 Dec) What a row's capsule says in Studio, and whether it is the black one: Get, nothing
@@ -405,6 +406,12 @@ enum Target {
     Dismiss,
     /// One of the kinds under the search field.
     Kind(usize),
+    /// (9 Dec, Studio's first page, mix) the tile Yours, Most fetched's "See all", one of the
+    /// switch of four, and the line that leads back from a list opened from the page.
+    Yours,
+    SeeAll,
+    Switch(usize),
+    Back,
     /// On a page: its back key, Get, the agent's key, the strip at its left edge that draws
     /// it back, and the rest of it.
     PageBack,
@@ -499,6 +506,10 @@ struct Store {
     /// The kind chosen under the search field (`KINDS`), and where its thumb stands.
     kind: usize,
     thumb: Motion,
+    /// (9 Dec) Studio's first page (mix): the list opened from it (Most fetched's See all: Top;
+    /// the tile Yours: Mine), None on the page itself; and which of its switch of four is chosen.
+    drill: Option<usize>,
+    kind2: usize,
     /// The page of one application, if one is open or on its way.
     page: Option<Page>,
     /// Where the page is drawn while it moves over the list.
@@ -552,6 +563,8 @@ impl Store {
             built_for: String::new(),
             kind: catalogue::TOP,
             thumb: Motion::at(catalogue::TOP as f32),
+            drill: None,
+            kind2: 0,
             page: None,
             shot: None,
             notice: None,
@@ -706,8 +719,12 @@ impl Store {
         self.on_keys = false;
     }
 
-    /// What the list shows: the search's finds, or the chosen kind.
+    /// What the list shows: the search's finds, or the chosen kind; on Studio's first page the
+    /// three most fetched and then every application of the kind its switch has chosen.
     fn results(&self) -> Vec<&Entry> {
+        if self.mix_page() {
+            return self.mix_rows().0;
+        }
         let (list, ranked) = catalogue::shown(&self.entries, &self.query, self.kind);
         // (Studio's Top ranks by how often each was fetched, as the design's does)
         if ranked && studio_on() { catalogue::by_fetched(list) } else { list }
@@ -715,7 +732,67 @@ impl Store {
 
     /// The bars carry their place (Top, not searching).
     fn ranked(&self) -> bool {
-        catalogue::shown(&self.entries, &self.query, self.kind).1
+        !self.mix_page() && catalogue::shown(&self.entries, &self.query, self.kind).1
+    }
+
+    // ---------------------------------------------------------------- Studio's first page (mix)
+
+    /// (9 Dec, store.js `alt('mix')`) In Studio the first page is mix: its head has the figure
+    /// while no list is opened from it (searching too).
+    fn mix(&self) -> bool {
+        studio_on() && self.drill.is_none()
+    }
+
+    /// The first page's own parts are shown: it is the first page and nothing is searched for.
+    fn mix_page(&self) -> bool {
+        self.mix() && self.query.trim().is_empty()
+    }
+
+    /// The rows of the first page: the most fetched (three) and then every application of the
+    /// switch's kind (Everything: the most fetched first; a kind: in the catalogue's order); and
+    /// how many of them are the most fetched.
+    fn mix_rows(&self) -> (Vec<&Entry>, usize) {
+        let theirs: Vec<&Entry> = self.entries.iter().filter(|e| !e.mine()).collect();
+        let top = catalogue::by_fetched(theirs.clone());
+        let most: Vec<&Entry> = top.iter().take(studio::MOST).copied().collect();
+        let n = most.len();
+        let kind = match self.kind2 {
+            1 => Some(catalogue::Kind::Games),
+            2 => Some(catalogue::Kind::Tools),
+            3 => Some(catalogue::Kind::Media),
+            _ => None,
+        };
+        let shown: Vec<&Entry> = match kind {
+            Some(k) => theirs.into_iter().filter(|e| e.kind == Some(k)).collect(),
+            None => top,
+        };
+        (most.into_iter().chain(shown).collect(), n)
+    }
+
+    fn mix_layout(&self) -> studio::Mix {
+        studio::mix(self.mix_rows().1)
+    }
+
+    /// Where the search field stands in Studio: under the figure on the first page.
+    fn field_top(&self) -> f32 {
+        if self.mix() { studio::MIX_FIELD_TOP } else { studio::FIELD_TOP }
+    }
+
+    /// Where the rows of a list begin in Studio (a search, or a list opened from the first page,
+    /// under its line back).
+    fn list_top(&self) -> f32 {
+        let top = self.field_top() + fp::studio::FIELD_H + studio::BELOW_FIELD;
+        if self.drill.is_some() && self.query.trim().is_empty() { top + studio::BACK_H } else { top }
+    }
+
+    /// Open a list from the first page (Top or Mine), or go back to it (None).
+    fn drill_to(&mut self, to: Option<usize>) {
+        fp::feel::haptic("tick");
+        self.drill = to;
+        self.kind = to.unwrap_or(catalogue::TOP);
+        self.scroll = 0.0;
+        self.list.set(0.0);
+        self.mark_build();
     }
 
     /// The entry whose page is open.
@@ -840,7 +917,13 @@ impl Store {
         let (top, foot) = self.window();
         let n = self.rows() as f32;
         if studio_on() {
-            let end = studio::LIST_TOP + n * studio::ROW_H + (n - 1.0).max(0.0) * studio::GAP + space::S24;
+            // under the last row (on the first page at least under the switch, when its kind has
+            // none) 24 of the page
+            let rows = self.rows();
+            let last = if rows > 0 { self.row_top(rows - 1) + self.lift() + studio::ROW_H } else { self.list_top() };
+            let switch = if self.mix_page() { self.mix_layout().switch + studio::SWITCH_H } else { 0.0 };
+            let end = last.max(switch) + studio::MIX_FOOT;
+            let _ = n;
             return (end - foot).max(0.0);
         }
         let content = n * row_h() + (n - 1.0).max(0.0) * layout::SEAM + LIST_FOOT;
@@ -849,7 +932,13 @@ impl Store {
 
     fn row_top(&self, i: usize) -> f32 {
         if studio_on() {
-            return studio::LIST_TOP + i as f32 * (studio::ROW_H + studio::GAP) - self.lift();
+            let pitch = studio::ROW_H + studio::GAP;
+            if self.mix_page() {
+                let (m, most) = (self.mix_layout(), self.mix_rows().1);
+                let at = if i < most { m.most + i as f32 * pitch } else { m.list + (i - most) as f32 * pitch };
+                return at - self.lift();
+            }
+            return self.list_top() + i as f32 * pitch - self.lift();
         }
         // (at the list's offset on whole device pixels, as it is drawn)
         self.window().0 + i as f32 * (row_h() + layout::SEAM) - fp::snap(self.scroll)
@@ -972,23 +1061,33 @@ impl Store {
             return Target::Nothing;
         }
         let lift = self.lift();
-        let field = studio::FIELD_TOP - lift;
+        let field = self.field_top() - lift;
         if (field..field + fp::studio::FIELD_H).contains(&y) {
             return if !self.query.is_empty() && x >= studio::X + studio::W - 48.0 { Target::Clear } else { Target::Search };
         }
-        let kinds = studio::KINDS_TOP - lift;
-        if (kinds..kinds + studio::KINDS_H).contains(&y) {
-            return Target::Kind(studio::kind_at(x, KINDS.len()));
+        if self.mix_page() {
+            let m = self.mix_layout();
+            if (m.yours - lift..m.yours - lift + studio::YOURS_H).contains(&y) {
+                return Target::Yours;
+            }
+            if studio::see_all_hit(x, y, m.most_name - lift) {
+                return Target::SeeAll;
+            }
+            if (m.switch - lift..m.switch - lift + studio::SWITCH_H).contains(&y) {
+                return Target::Switch(studio::switch_at(x));
+            }
+        } else if self.drill.is_some() && self.query.trim().is_empty() {
+            let back = self.list_top() - studio::BACK_H - lift;
+            if (back - 12.0..back + studio::LINE + 8.0).contains(&y) && x < studio::X + studio::W / 2.0 {
+                return Target::Back;
+            }
         }
-        let pitch = studio::ROW_H + studio::GAP;
-        let within = y - (studio::LIST_TOP - lift);
-        if within < 0.0 {
+        let Some(i) = (0..self.rows()).find(|&i| {
+            let top = self.row_top(i);
+            (top..top + studio::ROW_H).contains(&y)
+        }) else {
             return Target::List;
-        }
-        let i = (within / pitch) as usize;
-        if within - i as f32 * pitch >= studio::ROW_H || i >= self.rows() {
-            return Target::List;
-        }
+        };
         if self.offers_build() {
             return Target::Build;
         }
@@ -1221,6 +1320,16 @@ impl Store {
                     self.mark_build();
                 }
             }
+            Target::Yours => self.drill_to(Some(catalogue::MINE)),
+            Target::SeeAll => self.drill_to(Some(catalogue::TOP)),
+            Target::Back => self.drill_to(None),
+            Target::Switch(k) => {
+                if k != self.kind2 {
+                    // a choice in the switch (index's `.sx-seg`)
+                    fp::feel::haptic("tick");
+                    self.kind2 = k;
+                }
+            }
             Target::PageBack => self.close_page(0.0),
             Target::PageGet => {
                 let Some(entry) = self.page_entry().cloned() else { return };
@@ -1285,7 +1394,7 @@ impl Store {
                 let target = self.hit(x, y);
                 // (in Studio a row is pressed too: its tile a step deeper)
                 self.pressed = (matches!(target, Target::RowKey(_) | Target::Build | Target::Add | Target::SheetKey | Target::Ask | Target::Dismiss | Target::PageBack | Target::PageGet | Target::PageAsk)
-                    || (studio_on() && matches!(target, Target::Row(_))))
+                    || (studio_on() && matches!(target, Target::Row(_) | Target::Yours)))
                 .then_some(target);
                 // only a key that does something answers a touch
                 let busy = match target {
@@ -1766,7 +1875,12 @@ impl Store {
         // (its words move with it by whole device pixels)
         let shift = cv.shift_by(-fp::px(lift));
         f.label_mid(cv, studio::name_style(), "Store", 0.0, W, studio::NAME_TOP - lift, studio::INK);
-        let field = studio::FIELD_TOP - lift;
+        if self.mix() {
+            // (9 Dec, mix) the number of applications the Store lists as the page's figure
+            let yours = self.entries.iter().filter(|e| e.mine()).count();
+            studio::figure(cv, f, &self.entries.len().to_string(), &format!("apps \u{b7} {yours} made by you"), lift);
+        }
+        let field = self.field_top() - lift;
         studio::search(cv, f, field, "Search applications", &self.query);
         if self.typing == Some(Field::Search) {
             studio::caret(cv, f, field, &self.query);
@@ -1774,7 +1888,17 @@ impl Store {
         if !self.query.is_empty() {
             studio::clear_disc(cv, field);
         }
-        studio::kinds(cv, f, studio::KINDS_TOP - lift, &KINDS, self.thumb.value, self.kind);
+        if self.mix_page() {
+            let m = self.mix_layout();
+            let mine: Vec<String> = self.entries.iter().filter(|e| e.mine()).map(|e| e.picture.clone()).collect();
+            studio::group(cv, f, "Yours", &mine.len().to_string(), false, m.yours_name - lift);
+            studio::yours(cv, f, m.yours - lift, &mine, self.pressed == Some(Target::Yours), |cv, name, x, y| picture(cv, name, 0, x, y, studio::PIC, studio::INK));
+            studio::group(cv, f, "Most fetched", "See all", true, m.most_name - lift);
+            studio::switch(cv, f, m.switch - lift, self.kind2);
+        } else if self.drill.is_some() && self.query.trim().is_empty() {
+            let name = if self.kind == catalogue::MINE { "Yours" } else { "Most fetched" };
+            studio::back(cv, f, self.list_top() - studio::BACK_H - lift, name);
+        }
         if self.offers_build() {
             // a search that found nothing offers to build it (os.offer, the system's bar)
             let frame = self.film_step();
@@ -1798,6 +1922,9 @@ impl Store {
     fn draw_studio_rows(&self, cv: &mut Canvas, f: &Typography, foot: f32) {
         let (x, w, h) = (studio::X, studio::W, studio::ROW_H);
         let ranked = self.ranked();
+        // (9 Dec) the first page's rows (`.sx-row`): every picture in ink, what it is in the
+        // soft ink with the plain tracking, its kind and how often it was fetched
+        let mix = self.mix_page();
         // in Top: its place, then its picture's column; otherwise the picture 20 in
         let column = x + if ranked { studio::RANK_X + 22.0 + BETWEEN } else { 20.0 };
         let name_x = column + studio::PIC_COL + BETWEEN;
@@ -1828,6 +1955,7 @@ impl Store {
             }
             // what is here is told by its picture: in ink, or in the tile's grey
             let ink = match (entry.installed, landing) {
+                _ if mix => studio::INK,
                 (true, Some(ms)) => violet::mix(fp::studio::TILE_INK, fp::studio::INK, motion::tint(ms)),
                 (true, None) => fp::studio::INK,
                 _ => fp::studio::TILE_INK,
@@ -1847,6 +1975,10 @@ impl Store {
             // in a kind or a search who made it
             let second = if let Some((made, open)) = entry.made {
                 Some(format!("Made {made} \u{b7} {}", if open { "open source" } else { "private" }))
+            } else if mix && entry.fetched > 0 {
+                // (one the catalogue has no count for, an application of the system's own, says
+                // who made it, as in a kind)
+                Some(format!("{} \u{b7} {} fetched", entry.kind.map_or("App", |k| k.name()), catalogue::count(entry.fetched)))
             } else if ranked && entry.fetched > 0 {
                 Some(match entry.kind {
                     Some(kind) => format!("{} · {} fetched", kind.name(), catalogue::count(entry.fetched)),
@@ -1856,11 +1988,12 @@ impl Store {
                 entry.maker.as_ref().map(|m| format!("by {m}"))
             };
             let room = left - BETWEEN - name_x;
+            let (style, soft) = if mix { (fp::studio::text_style(), fp::studio::SOFT) } else { (style, fp::studio::INK) };
             match second {
                 Some(line) => {
                     let top = y + ((h - 40.0) / 2.0).floor();
                     parts::clip(cv, f, style, &entry.title, name_x, top, room, studio::INK);
-                    parts::clip(cv, f, style, &line, name_x, top + 20.0, room, fp::studio::INK);
+                    parts::clip(cv, f, style, &line, name_x, top + 20.0, room, soft);
                 }
                 None => parts::clip(cv, f, style, &entry.title, name_x, y + (h - 20.0) / 2.0, room, studio::INK),
             }
