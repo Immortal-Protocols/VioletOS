@@ -217,7 +217,7 @@ The Moto G Pure runs it too: `make moto64` builds a boot image whose header asks
 
 ### Moto G Play 2024
 
-The supported model is the **XT2413-2** (board **fogona**, RETUS). The daily image plays Music through the built-in speakers while connected to Wi-Fi. Get the [factory ZIP or cached firmware](targets/moto-g-play-2024/README.md#factory-zip-and-extracted-firmware) for touch, WLAN, audio DSP and speaker calibration. A dedicated VioletOS install replaces Android on slot A (or runs VioletOS on both slots A and B for A/B OTA once slot B's bootloader firmware is populated) and combines the 500 MiB `violetdata` UFS logical partition with physical `userdata` to provide 10 GB for installed apps and approximately 45.5 GB for encrypted files on the tested 64 GB model. Optional bring-up dual-boot keeps stock Android on slot A and boots VioletOS from slot B inside `violetdata`. See the [large-storage install procedure](targets/moto-g-play-2024/README.md#violetos-only-first-install-on-a-64-gb-g-play). See the [build instructions](targets/moto-g-play-2024/README.md) and the [migration procedure for existing files and saved Wi-Fi](targets/moto-g-play-2024/storage-migration.md).
+The supported model is the **XT2413-2** (board **fogona**, RETUS). The daily image plays Music through the built-in speakers while connected to Wi-Fi. Get the [factory ZIP or cached firmware](targets/moto-g-play-2024/README.md#factory-zip-and-extracted-firmware) for touch, WLAN, audio DSP and speaker calibration. A dedicated VioletOS install replaces Android on slot A (or runs VioletOS on both slots A and B for A/B OTA once slot B's bootloader firmware is populated) and combines the 500 MiB `violetdata` UFS logical partition with physical `userdata` to provide 10 GB for installed apps and approximately 45.5 GB for encrypted files on the tested 64 GB model. Optional bring-up dual-boot keeps stock Android on slot A and boots VioletOS from slot B inside `violetdata`. See the [large-storage install procedure](targets/moto-g-play-2024/README.md#violetos-only-first-install-on-a-64-gb-g-play). See the [build instructions](targets/moto-g-play-2024/README.md), the [migration procedure for existing files and saved Wi-Fi](targets/moto-g-play-2024/storage-migration.md), and [Developing on your Violet](docs/developing-on-your-violet.md) (release vs. local dev builds, key pinning, and OTA channels).
 
 #### Build and flash with `violet-moto`
 
@@ -329,6 +329,7 @@ The handset image and handset tests need the factory files and run locally. The 
 
 ## Design documents
 
+- [Developing on your Violet](docs/developing-on-your-violet.md): official release vs. local dev builds, key pinning (Key ID 1 vs. Key ID 2), A/B OTA channels, and returning to production OTAs.
 - [Open app model RFC](docs/open-app-model-rfc.md), with its implementation status.
 - [Cellular relay plan](docs/cellular-relay-plan.md) for Phone Internet.
 - [Cellular](docs/cellular.md), [Biometrics](docs/biometrics.md) and [GPU, video and the display engine](docs/gpu-video.md): what the device has, what VioletOS drives of it, and why the rest is not done.
