@@ -5,8 +5,9 @@
 //!
 //! (9 Dec, the owner: Music's genre pictures "don't look like localhost") The drawings are the
 //! browser's own pixels: tools/render_marks.mjs renders every genre at every seed from the
-//! design's sketchIcon and SKETCH_FILTER (the seed set in place of the <animate>) at the two sizes
-//! Music draws them (`.mx-gi` 88, `.mx-gbig` 112), kept in /etc/marks/pixels-176.bin and -224.bin
+//! design's sketchIcon and SKETCH_FILTER (the seed set in place of the <animate>) at the sizes Music
+//! draws them (`.mx-gs` 56 in a genre's pill, `.mx-gi` 88 on its tile, `.mx-gbig` 112 on its page),
+//! kept in /etc/marks/pixels-112.bin, -176.bin and -224.bin
 //! and laid by violet's marks::pixels. A genre the design has no drawing of is House's, as there.
 use violet::{
     faceplate::{interactions::genre_sketch, marks::pixels, SCALE},
@@ -54,7 +55,7 @@ mod tests {
     #[test]
     fn every_genre_has_the_browsers_drawing_at_both_sizes() {
         for name in DRAWN {
-            for side in [88.0, 112.0] {
+            for side in [56.0, 88.0, 112.0] {
                 assert!(pixels::has(name, side * SCALE), "{name} at {side}");
             }
         }

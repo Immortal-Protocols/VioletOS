@@ -19,7 +19,7 @@
 //
 // The design's dev server (Faceplate's tools/serve.mjs) must be running: the page imports /src/icons/art.js from it, so
 // the markup is the one <fp-dots> plays (artFilm(name, set): the same strokes, the same feTurbulence/feDisplacementMap
-// tear), set in the same element (<svg class="art" viewBox="0 0 100 100" width=S height=S>, overflow visible), in black
+// tear), in the same element (an <fp-dots> with its own styles, its <svg class="art"> showing the frame), in black
 // on white at 2 device pixels a logical one, as the handset's screen is. The coverage of a pixel is 255 less its value.
 //
 // Format (little endian): b"MKP2", u16 films; per film: u8 name length, name, u16 side (device px of the picture's box),
@@ -45,6 +45,7 @@ const JOBS = [
 ];
 const SIZES = [...new Set(JOBS.map((j) => j.size))];
 const GENRE_JOBS = [
+  { size: 56, out: 'apps/lib/violet/marks/pixels-112.bin', genre: true }, // (.mx-gs: a genre's pill, faceplate 8157a77)
   { size: 88, out: 'apps/lib/violet/marks/pixels-176.bin', genre: true },
   { size: 112, out: 'apps/lib/violet/marks/pixels-224.bin', genre: true },
 ];
@@ -62,7 +63,8 @@ const run = async (expression) => { const r = await send('Runtime.evaluate', { e
 await send('Page.enable'); await send('Runtime.enable');
 // a page of the design's own origin (so its modules load), emptied: white, nothing else on it
 await send('Page.navigate', { url: `${ORIGIN}/render-marks-blank` }); await sleep(800);
-await run(`document.open(); document.write('<!doctype html><html><body style="margin:0;background:#fff"><div id="stage"></div></body></html>'); document.close(); 1`);
+// (the page itself emptied in place: elements made in a document.open()ed page are never upgraded)
+await run(`document.documentElement.innerHTML = '<head></head><body style="margin:0;background:#fff"><div id="stage"></div></body>'; 1`);
 const films = await run(`(async () => { const { artFilm, ART_NAMES } = await import('/src/icons/art.js'); const out = {};
   for (const n of ART_NAMES) { const f = artFilm(n, ${JSON.stringify(SET)}); if (f && f.vb[0] === 100 && f.vb[1] === 100) out[n] = [f.frames.length, f.from || 1]; } return out; })()`);
 console.log(`${Object.keys(films).length} films in ${SET}: ${Object.entries(films).map(([n, [k]]) => `${n} ${k}`).join(', ')}`);
@@ -88,10 +90,16 @@ for (const S of SIZES) {
   for (const [name, [count, from]] of Object.entries(films)) {
     const W = cell * count, H = cell;
     await send('Emulation.setDeviceMetricsOverride', { width: W, height: H, deviceScaleFactor: DPR, mobile: false });
-    // each frame in its own <svg class="art">, as dots.js renders it (display block, overflow visible), on whole device pixels
-    await run(`(async () => { const { artFilm } = await import('/src/icons/art.js'); const f = artFilm(${JSON.stringify(name)}, ${JSON.stringify(SET)});
-      document.getElementById('stage').innerHTML = f.frames.map((m, i) => '<svg class="art" data-set="${SET}" viewBox="0 0 ' + f.vb[0] + ' ' + f.vb[1] + '" width="${S}" height="${S}" style="position:absolute;left:' + (${M} + i * ${cell}) + 'px;top:${M}px;display:block;overflow:visible;color:#000">' + m + '</svg>').join('');
-      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); return 1; })()`);
+    // each frame in an <fp-dots> of its own, its svg showing that frame as play() sets it (svg.innerHTML = frames[i]):
+    // the element's own styles apply (9 Dec: they scale every <circle> in a picture to 0, so a picture's dots, the dice's
+    // pips, the record's middle, never show in the page; drawn bare, they did here)
+    await run(`(async () => { const { artFilm } = await import('/src/icons/art.js'); await import('/src/components/dots.js'); const f = artFilm(${JSON.stringify(name)}, ${JSON.stringify(SET)});
+      const size = { 32: 'sm', 48: 'md', 64: 'lg', 96: 'xl' }[${S}];
+      document.getElementById('stage').innerHTML = f.frames.map((m, i) => '<fp-dots theme="${SET}" name="${name}" size="' + size + '" style="position:absolute;left:' + (${M} + i * ${cell}) + 'px;top:${M}px;color:#000"></fp-dots>').join('');
+      await customElements.whenDefined('fp-dots'); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      const els = [...document.querySelectorAll('#stage fp-dots')];
+      els.forEach((el, i) => { const svg = el.shadowRoot.querySelector('svg.art'); if (!svg || svg.getAttribute('width') !== '${S}') throw new Error('no svg.art at ${S} for ${name}'); el._stop?.(); svg.innerHTML = f.frames[i]; });
+      await new Promise((r) => setTimeout(r, 400)); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); return 1; })()`);
     const shot = await send('Page.captureScreenshot', { format: 'png', clip: { x: 0, y: 0, width: W, height: H, scale: 1 } });
     const img = png(Buffer.from(shot.result.data, 'base64'));
     if (img.w !== W * DPR || img.h !== H * DPR) throw new Error(`${name} ${S}: a shot of ${img.w} x ${img.h}`);
@@ -109,8 +117,8 @@ for (const S of SIZES) {
 }
 // ---- Music's genres (os/genre-sketch.js, sketchIcon): one drawing each on 64 under the turbulence filter whose seed
 // steps through genreSketch.seeds seeds (an <animate> of discrete values 4, 9, 14 …): a frame a seed, the filter's own
-// markup (SKETCH_FILTER) with the seed set in place of the animation. `.mx-gi` 88 on a genre's tile, `.mx-gbig` 112
-// at the head of its page; overflow hidden, as an inline <svg> is.
+// markup (SKETCH_FILTER) with the seed set in place of the animation. `.mx-gs` 56 in a genre's pill (faceplate 8157a77),
+// `.mx-gi` 88 on a genre's tile, `.mx-gbig` 112 at the head of its page; overflow hidden, as an inline <svg> is.
 const genres = await run(`(async () => { const { GENRES } = await import('/os/genres.js'); const { INTERACTIONS } = await import('/os/interactions.js'); return { names: GENRES.map((g) => g.name), seeds: INTERACTIONS.genreSketch.seeds }; })()`);
 for (const job of GENRE_JOBS) {
   const S = job.size, M = 8, cell = S + 2 * M, count = genres.seeds;

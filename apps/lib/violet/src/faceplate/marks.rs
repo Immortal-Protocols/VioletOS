@@ -313,8 +313,8 @@ pub mod pixels {
     use std::cell::RefCell;
 
     /// The sizes there are pixels for (device px): the app pictures at 32 and 48 a side, Music's
-    /// genres at 88 (a genre's tile) and 112 (its page).
-    pub const SIDES: [u16; 4] = [64, 96, 176, 224];
+    /// genres at 56 (a genre's pill, faceplate 8157a77), 88 (a genre's tile) and 112 (its page).
+    pub const SIDES: [u16; 5] = [64, 96, 112, 176, 224];
 
     struct Film {
         /// where its name, its frames' table and its stream are in the file
@@ -350,6 +350,7 @@ pub mod pixels {
         let file = match side {
             64 => std::fs::read("/etc/marks/pixels-64.bin"),
             96 => std::fs::read("/etc/marks/pixels-96.bin"),
+            112 => std::fs::read("/etc/marks/pixels-112.bin"),
             176 => std::fs::read("/etc/marks/pixels-176.bin"),
             224 => std::fs::read("/etc/marks/pixels-224.bin"),
             _ => return Vec::new(),
@@ -358,6 +359,7 @@ pub mod pixels {
         let file: std::io::Result<Vec<u8>> = Ok(match side {
             64 => include_bytes!("../../marks/pixels-64.bin").to_vec(),
             96 => include_bytes!("../../marks/pixels-96.bin").to_vec(),
+            112 => include_bytes!("../../marks/pixels-112.bin").to_vec(),
             176 => include_bytes!("../../marks/pixels-176.bin").to_vec(),
             224 => include_bytes!("../../marks/pixels-224.bin").to_vec(),
             _ => return Vec::new(),
@@ -601,7 +603,8 @@ mod tests {
 
     #[test]
     fn the_browsers_pixels_are_there_for_the_sizes_the_handset_draws_and_lay_ink() {
-        for side in pixels::SIDES {
+        // (the app pictures at 32 and 48; the other sizes are Music's genres)
+        for side in [64u16, 96] {
             assert!(pixels::has("missions", side as f32), "missions at {side}");
             assert!(pixels::has("compass", side as f32), "compass at {side}");
         }
@@ -612,7 +615,7 @@ mod tests {
         let inked = (0..200).flat_map(|y| (0..200).map(move |x| (x, y))).filter(|&(x, y)| cv.get(x, y) & 0xff < 0x60).count();
         assert!(inked > 300, "{inked} pixels inked");
         // every film of every size inflates whole, to the byte, frame by frame as Chrome drew it
-        for side in pixels::SIDES {
+        for side in [64u16, 96] {
             for name in ["missions", "music", "compass", "health", "calculator", "browser", "settings", "myviolet"] {
                 for frame in 0..40 {
                     let mut cv = Canvas::new(200, 200);
