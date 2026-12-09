@@ -30,7 +30,6 @@ use violet::{
 };
 
 mod sketch;
-mod sketch_data;
 mod studio;
 
 /// The screen in view is a list of tracks (a tape, or one of the older look's lists).

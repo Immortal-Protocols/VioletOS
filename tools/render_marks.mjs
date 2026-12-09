@@ -44,6 +44,10 @@ const JOBS = [
   { size: 64, out: 'system/compositor/prompt-pictures.mkp', only: ['compass', 'maps', 'bluetooth'] },
 ];
 const SIZES = [...new Set(JOBS.map((j) => j.size))];
+const GENRE_JOBS = [
+  { size: 88, out: 'apps/lib/violet/marks/pixels-176.bin', genre: true },
+  { size: 112, out: 'apps/lib/violet/marks/pixels-224.bin', genre: true },
+];
 const DPR = 2, PORT = 9361, CHROME = process.env.CHROME || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -103,10 +107,36 @@ for (const S of SIZES) {
   }
   console.log(`  ${S} (${S * DPR} device px): ${entries.filter((e) => e.side === S * DPR).length} films`);
 }
+// ---- Music's genres (os/genre-sketch.js, sketchIcon): one drawing each on 64 under the turbulence filter whose seed
+// steps through genreSketch.seeds seeds (an <animate> of discrete values 4, 9, 14 …): a frame a seed, the filter's own
+// markup (SKETCH_FILTER) with the seed set in place of the animation. `.mx-gi` 88 on a genre's tile, `.mx-gbig` 112
+// at the head of its page; overflow hidden, as an inline <svg> is.
+const genres = await run(`(async () => { const { GENRES } = await import('/os/genres.js'); const { INTERACTIONS } = await import('/os/interactions.js'); return { names: GENRES.map((g) => g.name), seeds: INTERACTIONS.genreSketch.seeds }; })()`);
+for (const job of GENRE_JOBS) {
+  const S = job.size, M = 8, cell = S + 2 * M, count = genres.seeds;
+  for (const name of genres.names) {
+    await send('Emulation.setDeviceMetricsOverride', { width: cell * count, height: cell, deviceScaleFactor: DPR, mobile: false });
+    // each frame its own filters (ids made its own), the seed set in place of the <animate>
+    await run(`(async () => { const { sketchIcon, SKETCH_FILTER } = await import('/os/genre-sketch.js'); const n = ${JSON.stringify(name)};
+      const still = SKETCH_FILTER.split('<animate').map((part, k) => (k ? part.slice(part.indexOf('/>') + 2) : part)).join('');
+      const own = (markup, i) => markup.split('mx-rough').join('mx-rough-s' + i + 'x');
+      document.getElementById('stage').innerHTML = Array.from({ length: ${count} }, (_, i) => '<div style="position:absolute;left:' + (${M} + i * ${cell}) + 'px;top:${M}px;width:${S}px;height:${S}px;color:#000">'
+        + own(still.split('seed="4"').join('seed="' + (4 + i * 5) + '"'), i) + own(sketchIcon(n, ''), i).replace('<svg class=""', '<svg style="display:block;width:${S}px;height:${S}px"') + '</div>').join('');
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))); return document.querySelectorAll('#stage filter').length; })()`);
+    const shot = await send('Page.captureScreenshot', { format: 'png', clip: { x: 0, y: 0, width: cell * count, height: cell, scale: 1 } });
+    const img = png(Buffer.from(shot.result.data, 'base64')), C = cell * DPR, frames = []; let x0 = C, y0 = C, x1 = -1, y1 = -1;
+    for (let f = 0; f < count; f++) { const cov = new Uint8Array(C * C);
+      for (let y = 0; y < C; y++) for (let x = 0; x < C; x++) { const v = 255 - img.grey[y * img.w + f * C + x]; cov[y * C + x] = v; if (v) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; } }
+      frames.push(cov); }
+    const w = x1 - x0 + 1, h = y1 - y0 + 1, cut = frames.map((cov) => { const b = Buffer.alloc(w * h); for (let y = 0; y < h; y++) b.set(cov.subarray((y0 + y) * C + x0, (y0 + y) * C + x0 + w), y * w); return b; });
+    entries.push({ name, side: S * DPR, ox: x0 - M * DPR, oy: y0 - M * DPR, w, h, frames: cut, from: 1, genre: true });
+  }
+  console.log(`  genres at ${S} (${S * DPR} device px): ${genres.names.length} drawings, ${count} seeds`);
+}
 ws.close(); chrome.kill();
 
-for (const job of JOBS) {
-  const list = entries.filter((e) => e.side === job.size * DPR && (!job.only || job.only.includes(e.name)) && !(job.skip || []).includes(e.name));
+for (const job of [...JOBS, ...GENRE_JOBS]) {
+  const list = entries.filter((e) => !!e.genre === !!job.genre && e.side === job.size * DPR && (!job.only || job.only.includes(e.name)) && !(job.skip || []).includes(e.name));
   const parts = [Buffer.from('MKP2'), Buffer.from(new Uint16Array([list.length]).buffer)];
   for (const e of list) {
     // the frames that differ, each kept once (a film's rest copy, a drawing that is whole already)

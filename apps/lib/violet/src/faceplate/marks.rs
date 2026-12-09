@@ -312,8 +312,9 @@ pub mod pixels {
     use crate::canvas::{Canvas, Color};
     use std::cell::RefCell;
 
-    /// The sizes there are pixels for (device px): 32 and 48 a side.
-    pub const SIDES: [u16; 2] = [64, 96];
+    /// The sizes there are pixels for (device px): the app pictures at 32 and 48 a side, Music's
+    /// genres at 88 (a genre's tile) and 112 (its page).
+    pub const SIDES: [u16; 4] = [64, 96, 176, 224];
 
     struct Film {
         /// where its name, its frames' table and its stream are in the file
@@ -349,12 +350,16 @@ pub mod pixels {
         let file = match side {
             64 => std::fs::read("/etc/marks/pixels-64.bin"),
             96 => std::fs::read("/etc/marks/pixels-96.bin"),
+            176 => std::fs::read("/etc/marks/pixels-176.bin"),
+            224 => std::fs::read("/etc/marks/pixels-224.bin"),
             _ => return Vec::new(),
         };
         #[cfg(not(feature = "image-fonts"))]
         let file: std::io::Result<Vec<u8>> = Ok(match side {
             64 => include_bytes!("../../marks/pixels-64.bin").to_vec(),
             96 => include_bytes!("../../marks/pixels-96.bin").to_vec(),
+            176 => include_bytes!("../../marks/pixels-176.bin").to_vec(),
+            224 => include_bytes!("../../marks/pixels-224.bin").to_vec(),
             _ => return Vec::new(),
         });
         file.unwrap_or_default()
