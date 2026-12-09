@@ -397,18 +397,6 @@ fn main() {
                         face.rest();
                     }
                 }
-                Action::PlayFavourites => {
-                    // (Studio) Favourites' heart key: the favourites from the first
-                    let favs: Vec<String> = tapes::favorite_indices(&tracks).into_iter().map(|i| tracks[i].id.clone()).collect();
-                    if let Some(first) = favs.first().cloned() {
-                        queue = favs;
-                        held = None;
-                        play_track(first, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
-                        prev_view = view.clone();
-                        view = View::NowPlaying;
-                        face.rest();
-                    }
-                }
                 Action::ToggleFavorite(id) => {
                     if library::toggle_favorite(&mut tracks, &id).is_some() {
                         library::save_index(&tracks);
@@ -1247,7 +1235,7 @@ fn main() {
                             shot.resize(was.len(), 0);
                             shot.copy_from_slice(was);
                             let mut pos = violet::faceplate::spring::Glide::at(if opening { far } else { carried_to.clamp(0., far) });
-                            pos.to(if opening { 0. } else { far }, opening, if opening { 0. } else { speed }, now);
+                            pos.release(if opening { 0. } else { far }, opening, if opening { 0. } else { speed }, now);
                             sliding = Some(Slide { pos, from_right, opening, from: before.clone() });
                         }
                     }

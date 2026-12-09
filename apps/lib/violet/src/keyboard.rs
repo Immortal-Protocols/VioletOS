@@ -7,7 +7,7 @@ use std::cell::OnceCell;
 use std::time::{Duration, Instant};
 
 use crate::device::{TOUCH_DOWN, TOUCH_MOVE, TOUCH_UP};
-use crate::faceplate::{self as fp, tokens::{device, layout as grid, size, space}, Typography};
+use crate::faceplate::{self as fp, interactions::keyboard as ik, tokens::{device, layout as grid, size, space}, Typography};
 use crate::{Canvas, Fonts, Rect, W};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -72,6 +72,9 @@ pub struct Keyboard {
     sunk: fp::spring::Glide,
     /// `show` or `hide` has been called: the application moves it.
     shown_once: bool,
+    /// What rides on the tray's top edge, logical px (`carrying`): the tray travels that much
+    /// further, so what stands on it comes up from under the bottom edge with it.
+    carry: f32,
 }
 
 // The proportions (the reference's keyboard.js): the gap is a fifth of a key, rows are twice
@@ -83,23 +86,24 @@ pub struct Keyboard {
 // tapping; more top padding") the iPhone 17's keyboard measured in the iOS 27 simulator and scaled to
 // 360 (faceplate os/interactions.js › keyboard): keys 30 x 38.5, 5.4 apart, rows 9.85 apart, 6 at the
 // sides, 20 above the keys and 14 under them; shift and delete 41 wide, 12.2 from the letters
-const GAP: f32 = 5.4;
-const SIDE: f32 = 6.0;
+// (the numbers are the generated `fp::interactions::keyboard`)
+const GAP: f32 = ik::GAP;
+const SIDE: f32 = ik::SIDE;
 const KEY_W: f32 = (device::HANDSET.width - 2.0 * SIDE - 9.0 * GAP) / 10.0;
-const KEY_H: f32 = 38.5;
-const ROW_GAP: f32 = 9.85;
-const PAD_TOP: f32 = 20.0;
-const PAD_BOTTOM: f32 = 14.0;
-const SIDE_KEY: f32 = 41.0;
-const SIDE_GAP: f32 = 12.2;
+const KEY_H: f32 = ik::KEY[1];
+const ROW_GAP: f32 = ik::ROW_GAP;
+const PAD_TOP: f32 = ik::TOP;
+const PAD_BOTTOM: f32 = ik::BOTTOM;
+const SIDE_KEY: f32 = ik::SIDE_KEY;
+const SIDE_GAP: f32 = ik::SIDE_GAP;
 /// The callout joined to its key (the iPhone's balloon): its head `BALLOON` wide and high, flaring out
 /// of the key over `NECK`, its corner `BALLOON_R`, the letter `BALLOON_LETTER` px; it keeps `EDGE` from
 /// the screen's sides
-const BALLOON: (f32, f32) = (51.0, 50.0);
-const NECK: f32 = 10.0;
-const BALLOON_R: f32 = 10.0;
-const BALLOON_LETTER: f32 = 34.0;
-const EDGE: f32 = 2.0;
+const BALLOON: (f32, f32) = (ik::balloon::WIDTH, ik::balloon::HEIGHT);
+const NECK: f32 = ik::balloon::NECK;
+const BALLOON_R: f32 = ik::balloon::CORNER;
+const BALLOON_LETTER: f32 = ik::balloon::LETTER;
+const EDGE: f32 = ik::balloon::EDGE;
 pub const HEIGHT: f32 = PAD_TOP + 4.0 * KEY_H + 3.0 * ROW_GAP + PAD_BOTTOM + device::HANDSET.safe_bottom;
 pub const TOP: i32 = ((device::HANDSET.height - HEIGHT) * fp::SCALE) as i32;
 /// The tray's two top corners (device px): a key's corner plus the room between the keys and
@@ -241,7 +245,7 @@ fn meant(keys: &[(Key, f32, f32, f32, f32)], x: f32, y: f32, prior: Option<&[f32
 // tau 0.085 s up and 0.07 s down; full speed at once, a long soft end, never past its place.
 // (Round 18's springs, 0.4 up and 0.32 down from standstill, are gone.)
 /// The keys keep their own corner whatever the look says: "round" does not reach the keyboard.
-const CORNER: f32 = 8.0; // (9 Dec: the iPhone's, ~9 pt at 402)
+const CORNER: f32 = ik::CORNER; // (9 Dec: the iPhone's, ~9 pt at 402)
 
 /// The room under a screen's deck while the keyboard is `up` (0 to 1): the bottom safe area
 /// closes to one small step, so the large key rides on the keyboard's top edge.
@@ -280,6 +284,22 @@ impl Keyboard {
         }
     }
 
+    /// (9 Dec) A part `px` high (logical) rides on the tray's top edge, as Settings › Wi-Fi's
+    /// password card does 12 over the keys: the tray rises from that much further under the
+    /// bottom edge and falls as far, on its own movement (the glide, 0.35 s up and 0.32 down),
+    /// so the part comes and goes with it and never stands on the screen before the tray comes
+    /// (iOS: the card and the keyboard rise together). `up` is the share of that way.
+    pub fn carrying(mut self, px: f32) -> Self {
+        self.carry = px.max(0.0);
+        self
+    }
+
+    /// Where the tray's top edge is drawn now, logical px from the top of the screen, on whole
+    /// device pixels as it is drawn: `TOP` when it is up, lower while it rises or falls.
+    pub fn top(&self) -> f32 {
+        TOP as f32 / fp::SCALE + fp::snap(self.drop())
+    }
+
     /// Stand up at once, with no movement.
     pub fn stand(&mut self) {
         self.shown_once = true;
@@ -307,7 +327,7 @@ impl Keyboard {
 
     /// How far it is drawn below its place, in logical pixels.
     fn drop(&self) -> f32 {
-        self.sunk.value.max(0.0) * HEIGHT
+        self.sunk.value.max(0.0) * (HEIGHT + self.carry)
     }
 
     pub fn address() -> Self {
@@ -586,7 +606,7 @@ impl Keyboard {
                 _ => continue,
             };
             // a letter stands in the middle of its key by its body, not by its line: 1 px up
-            let (style, lift) = if studio { (fp::Style { mono: false, size: if function { 16.0 } else { 20.0 }, line: 24.0, weight: 400, tracking_em: 0.0, uppercase: false }, if function { 0.0 } else { 2.0 }) } // (letters' line box 5.25 under the key's top, as owner-wifi-password measures)
+            let (style, lift) = if studio { (fp::Style { mono: false, size: if function { ik::FN_LETTER } else { ik::LETTER }, line: 24.0, weight: 400, tracking_em: 0.0, uppercase: false }, if function { 0.0 } else { 2.0 }) } // (letters' line box 5.25 under the key's top, as owner-wifi-password measures)
                 else if function { (fp::t().caption.into(), 0.0) } else { (fp::t().heading.into(), grid::SEAM_TIGHT / 2.0) };
             fonts.label_mid(c, style, label, x, x + w, my - style.line / 2.0 - lift, ink);
         }

@@ -36,8 +36,8 @@ pub const KEY_H: f32 = 63.0;
 /// (9 Dec, the owner: "the bottom padding from buttons is not the same as the left and right";
 /// faceplate interactions.foot) every foot: its keys or places 12 from the screen's sides and 12
 /// from its bottom; keys 4 apart, corner 19 (concentric with the screen's ~31), places 23.
-pub const FOOT_SIDE: f32 = 12.0;
-pub const FOOT_BOTTOM: f32 = 12.0;
+pub const FOOT_SIDE: f32 = super::interactions::foot::SIDE;
+pub const FOOT_BOTTOM: f32 = super::interactions::foot::BOTTOM;
 pub const PLACES_H: f32 = 56.0;
 pub const FIELD_H: f32 = 52.0;
 /// a page's name: its line box's top
@@ -328,6 +328,54 @@ pub fn picture_ink() -> Color {
 /// A whole-device-pixel position for a part carried by a spring.
 pub fn at(v: f32) -> f32 {
     snap(v)
+}
+
+// ---------------------------------------------------------------- the slider
+
+/// (9 Dec, faceplate 8332971, the owner: "redesign the sliders: Sound and touch, the display
+/// brightness, the volume, all of that is in our old design") Studio's slider, after iOS's Control
+/// Center slider in the places' language (interactions.studioSlider; src/components/slider.js in
+/// Studio's form; reference owner-settings-display, owner-settings-sound, owner-settings-display-held):
+/// the container 56 high and 23 round in the tiles' grey; inside it, 4 in, the fill in black (the
+/// one dark, as a switch that is on), 19 round, never narrower than the 48 disc that carries the
+/// picture (20, white, 18 in, following the value); the value at the right, 22 from the end, in the
+/// second ink over the track and white where the fill runs under it. No thumb: the fill's end is
+/// what the finger moves, by its travel. `held` (0 to 1, on the press spring) greys the container
+/// to the finger's grey and grows it 4 in height, half above and half below; `stretch` (logical px,
+/// signed: past the right end positive) lengthens it toward the pull and thins it by up to 3.
+#[allow(clippy::too_many_arguments)]
+pub fn slider(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, share: f32, value: &str, glyph: Option<&str>, held: f32, stretch: f32) {
+    use super::interactions::studio_slider as sl;
+    let held = held.clamp(0.0, 1.0);
+    let pull = stretch.clamp(-sl::stretch::MOST, sl::stretch::MOST);
+    let thin = pull.abs() / sl::stretch::MOST * sl::stretch::THIN;
+    let grow = held * sl::held::GROW - thin;
+    let (bx, by, bw, bh) = (x + pull.min(0.0), y - grow / 2.0, w + pull.abs(), sl::HEIGHT + grow);
+    cv.round_rect(rect(bx, by, bw, bh), sl::CORNER * SCALE, mix(TILE, PRESSED, held));
+    // the fill: from 4 in to 52 + share of what is left, 4 from the top and the foot
+    let fill_w = sl::LEAST + share.clamp(0.0, 1.0) * (bw - 2.0 * sl::INSET - sl::LEAST);
+    let fill = rect(bx + sl::INSET, by + sl::INSET, fill_w, bh - 2.0 * sl::INSET);
+    cv.round_rect(fill, sl::FILL_CORNER * SCALE, KEY);
+    if let Some(name) = glyph {
+        super::icon(cv, name, bx + sl::INSET + (sl::LEAST - sl::ICON) / 2.0, by + (bh - sl::ICON) / 2.0, sl::ICON, ON_KEY);
+    }
+    // the value: in the second ink over the track, white over the fill
+    let style = text_style();
+    let vw = f.width(style, value);
+    let (vx, vy) = (bx + bw - sl::VALUE_IN - vw, (by + (bh - 20.0) / 2.0).round());
+    let clip = cv.clip();
+    let edge = super::px(bx + sl::INSET + fill_w);
+    cv.set_clip(clip.intersect(Rect::new(edge, clip.y0, clip.x1, clip.y1)));
+    f.label(cv, style, value, vx, vy, SOFT);
+    cv.set_clip(clip.intersect(Rect::new(clip.x0, clip.y0, edge, clip.y1)));
+    f.label(cv, style, value, vx, vy, ON_KEY);
+    cv.set_clip(clip);
+}
+
+/// The stretch of a slider pulled `over` px past an end (signed): most · (1 − e^(−|over| / reach)).
+pub fn slider_stretch(over: f32) -> f32 {
+    use super::interactions::studio_slider::stretch as s;
+    over.signum() * s::MOST * (1.0 - (-over.abs() / s::REACH).exp())
 }
 
 #[cfg(test)]

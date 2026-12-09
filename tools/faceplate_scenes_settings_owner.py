@@ -81,3 +81,21 @@ def password(session):
 
 
 SCENES["owner-wifi-password"] = owner_app("settings", then=password, answers=WIFI)
+
+
+# (9 Dec, faceplate 8332971, item 49) Studio's slider: Sound and touch; Display's brightness held and
+# drawn on to the screen's right edge (as far as a finger goes), not let go
+def held_bar(session):
+    session.tap(180, 148)
+    session.settle()
+    session.text("Display")
+    session.settle()
+    session.tap(180, 230)
+    session.settle(quiet=.8)
+    y = 146 + 28
+    session.drag([(212 + 12.25 * i, y) for i in range(13)], step=.03, lift=False)
+    session.settle(quiet=.8)
+
+
+SCENES["owner-settings-sound"] = found("Sound and touch")
+SCENES["owner-settings-display-held"] = owner_app("settings", then=held_bar, answers=WIFI)

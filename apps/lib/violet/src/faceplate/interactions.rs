@@ -16,8 +16,6 @@ pub mod push {
     pub const UNDER: f32 = 0.3;
     pub const DISMISS: f32 = 0.5;
 }
-/// (9 Dec, faceplate interactions.swipeBack: iOS's interactive pop, measured on the iOS 27 simulator and read
-/// out of UIKitCore; faceplate tools/ios-pop) the swipe back from the left edge
 pub mod swipe_back {
     #[allow(unused_imports)]
     use super::*;
@@ -38,7 +36,6 @@ pub mod swipe_back {
     pub const RUBBER_BAND: f32 = 0.5;
     pub const UNDER: f32 = 0.3;
     pub const DIM: f32 = 0.1;
-    /// (9 Dec, faceplate interactions.swipeBack.shadow) iOS's shadow left of the page's edge
     pub mod shadow {
         #[allow(unused_imports)]
         use super::*;
@@ -47,11 +44,56 @@ pub mod swipe_back {
         pub const TO: f32 = 0.071;
     }
 }
+pub mod system_ask {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const SPRING: Spring = spring(0.344, 1.0);
+    pub const SCRIM: f32 = 0.18;
+    pub const FROM: &str = "below";
+    pub mod ios {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const RESPONSE: f32 = 0.27;
+        pub const DAMPING_RATIO: f32 = 1.0;
+        pub const DIMMING: f32 = 0.2;
+        pub const SCALE_FROM: f32 = 1.2;
+        pub const REST: f32 = 0.42;
+    }
+    pub const MEASURED: [[f32; 2]; 17] = [[0.0, 0.0], [17.0, 0.067], [33.0, 0.192], [50.0, 0.331], [67.0, 0.465], [83.0, 0.579], [100.0, 0.675], [117.0, 0.753], [133.0, 0.813], [150.0, 0.861], [167.0, 0.897], [183.0, 0.924], [200.0, 0.944], [250.0, 0.979], [300.0, 0.992], [350.0, 0.997], [417.0, 1.0]];
+}
+pub mod pair_mac {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const SAY: f32 = 4.0;
+    pub const FADE: f32 = 0.25;
+    pub mod page {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const CLOSE: f32 = 44.0;
+        pub const CLOSE_AT: [f32; 2] = [12.0, 38.0];
+        pub const NAME: f32 = 92.0;
+        pub const CODE: f32 = 288.0;
+        pub const CODE_TOP: f32 = 236.0;
+        pub const STATUS: f32 = 16.0;
+        pub const VIEW_IN: f32 = 22.0;
+    }
+    pub mod card {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const PAD: [f32; 3] = [28.0, 8.0, 8.0];
+        pub const CODE: f32 = 216.0;
+        pub const CODE_TOP: f32 = 12.0;
+        pub const STATUS: f32 = 12.0;
+        pub const KEYS: f32 = 24.0;
+        pub const VIEW_IN: f32 = 16.0;
+    }
+}
 pub mod power_key {
     #[allow(unused_imports)]
     use super::*;
     pub const HOLD: f32 = 0.42;
     pub const DOUBLE: f32 = 0.32;
+    pub const PRESS_WHILE_AGENT: &str = "dismiss";
 }
 pub mod power {
     #[allow(unused_imports)]
@@ -202,9 +244,68 @@ pub mod meld {
 pub mod glide {
     #[allow(unused_imports)]
     use super::*;
-    pub const OPEN: f32 = 0.085;
-    pub const CLOSE: f32 = 0.07;
+    pub const OPEN: Spring = spring(0.35, 1.0);
+    pub const CLOSE: Spring = spring(0.32, 1.0);
     pub const LEAST: f32 = 0.04;
+}
+pub mod close_to_tile {
+    #[allow(unused_imports)]
+    use super::*;
+    pub mod hold {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const TRAVEL: f32 = 0.7;
+        pub const RISE: f32 = 0.2;
+        pub const LEAST: f32 = 0.4;
+        pub const LEAST_BAND: f32 = 0.4;
+        pub const MOST_BAND: f32 = 0.05;
+    }
+    pub const HOME: f32 = 0.6;
+    pub const RESPONSE: f32 = 0.75;
+    pub const POSITION: Spring = spring(0.45, 0.88);
+    pub const SCALE: Spring = spring(0.54, 0.96);
+    pub mod layout {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const FULL: Spring = spring(0.32, 0.96);
+        pub const HALF: Spring = spring(0.425, 1.1);
+        pub const QUARTER: Spring = spring(0.425, 1.1);
+        pub const LARGE: Spring = spring(0.4, 0.96);
+    }
+    pub mod dip {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const SECONDS: f32 = 0.1;
+        pub const SLOW: f32 = 0.8;
+        pub const FAST: f32 = 0.7;
+        pub const FROM: f32 = 3000.0;
+        pub const TO: f32 = 5000.0;
+        pub const PT_PER_PX: f32 = 1.1167;
+    }
+    pub const KEY: Spring = spring(0.336, 1.0);
+    pub const BACK: Spring = spring(0.3, 1.1);
+    pub mod face {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const FROM: f32 = 0.4;
+        pub const TO: f32 = 0.85;
+        pub const EASE: [f32; 4] = [0.25, 0.1, 0.25, 1.0];
+        pub const APP_UNDER: f32 = 0.9;
+    }
+    pub mod behind {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const DIM: [f32; 2] = [0.5, 0.2];
+        pub const SCALE: f32 = 0.95;
+        pub const BLUR: f32 = 0.0;
+    }
+    pub mod precision {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const PX: f32 = 0.3;
+        pub const SCALE: f32 = 0.0008;
+        pub const SHAPE: f32 = 0.5;
+    }
 }
 pub mod agent_open {
     #[allow(unused_imports)]
@@ -327,6 +428,11 @@ pub mod resize {
     pub const KEY: &str = "press";
     pub const PULSE: f32 = 1.3;
 }
+pub mod studio_title {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const TOP: f32 = 60.0;
+}
 pub mod updates {
     #[allow(unused_imports)]
     use super::*;
@@ -363,10 +469,78 @@ pub mod first_run {
     pub const WIFI_PATH: &str = "M3 9a13 13 0 0 1 18 0M6 12.5a8.5 8.5 0 0 1 12 0M9 16a4 4 0 0 1 6 0M12 19.5h.01";
     pub const PAIR_PATH: &str = "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h2v2h-2zM18 18h2v2h-2zM14 18h2";
 }
-/// (9 Dec, faceplate interactions.pairSheet, os/pairsheet.js) the first run's card that pairs the
-/// phone with a Mac, over Home: the code's plate (its side and corner, the code `CODE_IN` in), and
-/// how long the pairing and the tick stand (s) before the card goes
+pub mod foot_edge {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const GAP: f32 = 12.0;
+    pub const FADE: f32 = 16.0;
+}
+pub mod wifi_password {
+    #[allow(unused_imports)]
+    use super::*;
+    pub mod card {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const CORNER: f32 = 27.0;
+        pub const TOP: f32 = 24.0;
+        pub const INSET: f32 = 8.0;
+    }
+    pub const LOCK: f32 = 34.0;
+    pub mod field {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const H: f32 = 52.0;
+        pub const CORNER: f32 = 19.0;
+        pub const TEXT_IN: f32 = 20.0;
+        pub const SHOW_IN: f32 = 16.0;
+    }
+    pub const NOTE_GAP: f32 = 8.0;
+    pub const KEYS_GAP: f32 = 20.0;
+    pub mod key {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const H: f32 = 63.0;
+        pub const CORNER: f32 = 19.0;
+        pub const GAP: f32 = 4.0;
+    }
+}
+pub mod foot {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const SIDE: f32 = 12.0;
+    pub const BOTTOM: f32 = 12.0;
+    pub const GAP: f32 = 4.0;
+    pub const KEY_CORNER: f32 = 19.0;
+    pub const PLACES_CORNER: f32 = 23.0;
+}
+pub mod messages {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const TIME_GAP: f32 = 5.0;
+    pub const MAX: f32 = 240.0;
+    pub mod bubble {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const CORNER: f32 = 19.0;
+        pub const PAD_Y: f32 = 12.0;
+        pub const PAD_X: f32 = 16.0;
+        pub const WIDEST: f32 = 0.76;
+        pub const RUN: f32 = 4.0;
+        pub const BETWEEN: f32 = 16.0;
+    }
+    pub const FIELD: f32 = 52.0;
+    pub const SEND: f32 = 44.0;
+}
+pub mod browser {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const BAR: f32 = 52.0;
+    pub const ROUND: f32 = 52.0;
+    pub const RELOAD: f32 = 0.35;
+}
 pub mod pair_sheet {
+    #[allow(unused_imports)]
+    use super::*;
     pub const PLATE: f32 = 216.0;
     pub const PLATE_CORNER: f32 = 23.0;
     pub const CODE_IN: f32 = 20.0;
@@ -374,18 +548,63 @@ pub mod pair_sheet {
     pub const PAIRING: f32 = 2.2;
     pub const PAIRED: f32 = 1.2;
 }
-/// (9 Dec, faceplate interactions.softEdge2) the iPhone's soft scroll edge over every foot
-pub mod soft_edge2 {
-    pub const HEIGHT: f32 = 44.0;
-    pub const BLUR: f32 = 6.0;
-    pub const MIX: [f32; 4] = [1.0, 0.72, 0.3, 0.0];
-    pub const TINT: [f32; 4] = [0.2, 0.08, 0.02, 0.0]; // (9 Dec, the owner: "still this white light gradient reaching into the screen": blur first, little tint)
-}
-pub mod foot_edge {
+pub mod studio_slider {
     #[allow(unused_imports)]
     use super::*;
-    pub const GAP: f32 = 12.0;
-    pub const FADE: f32 = 16.0;
+    pub const HEIGHT: f32 = 56.0;
+    pub const CORNER: f32 = 23.0;
+    pub const INSET: f32 = 4.0;
+    pub const FILL_CORNER: f32 = 19.0;
+    pub const LEAST: f32 = 48.0;
+    pub const ICON: f32 = 20.0;
+    pub const VALUE_IN: f32 = 22.0;
+    pub mod held {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const GROW: f32 = 4.0;
+    }
+    pub mod stretch {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const MOST: f32 = 10.0;
+        pub const REACH: f32 = 60.0;
+        pub const THIN: f32 = 3.0;
+    }
+    pub const TICKS: f32 = 20.0;
+}
+pub mod soft_edge2 {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const HEIGHT: f32 = 44.0;
+    pub const BLUR: f32 = 6.0;
+    pub const CURVE: [f32; 4] = [1.0, 0.72, 0.3, 0.0];
+    pub const TINT: [f32; 4] = [0.2, 0.08, 0.02, 0.0];
+}
+pub mod keyboard {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const KEY: [f32; 2] = [30.0, 38.5];
+    pub const GAP: f32 = 5.4;
+    pub const ROW_GAP: f32 = 9.85;
+    pub const SIDE: f32 = 6.0;
+    pub const TOP: f32 = 20.0;
+    pub const BOTTOM: f32 = 14.0;
+    pub const CORNER: f32 = 8.0;
+    pub const SIDE_KEY: f32 = 41.0;
+    pub const SIDE_GAP: f32 = 12.2;
+    pub const LETTER: f32 = 20.0;
+    pub const FN_LETTER: f32 = 16.0;
+    pub mod balloon {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const WIDTH: f32 = 51.0;
+        pub const HEIGHT: f32 = 50.0;
+        pub const NECK: f32 = 10.0;
+        pub const CORNER: f32 = 10.0;
+        pub const LETTER: f32 = 34.0;
+        pub const EDGE: f32 = 2.0;
+        pub const STAYS: f32 = 0.04;
+    }
 }
 /// (9 Dec, evening, items 40, 23, 8; faceplate 3b48da0 interactions.scrollEdge) THE SCROLL EDGE,
 /// iOS 27's soft scroll edge (UIScrollEdgeEffect.Style.soft), measured in the iOS 27.0 simulator on

@@ -11,6 +11,13 @@
 //! or the finger from the left edge; Build with Violet takes the mission on and hands it to
 //! the agent.
 //!
+//! (9 Dec, the owner: "how it looks when you tap on a person in the leaderboard ... I want that
+//! screen we designed in the OS there"; faceplate missions.js `personPage`, owner-missions-person
+//! and owner-missions-person-you) A person on the leaderboard opens their page the same way: their
+//! picture 96 across, their name, their place, their points as the figure, and what they shipped
+//! (the leaderboard's own record of each, `made`), each a row with the black tick; Back to the
+//! leaderboard at the foot, and on your own page Change your GitHub name over it.
+//!
 //! Drawn once per change: a frame is drawn only while something moves (a scroll, the thumb, a
 //! page on its way, the agent's ring in a key, in its own box only).
 //!
@@ -70,6 +77,17 @@ const ROWS_TOP: f32 = 284.0;
 const PAD_FOOT: f32 = 56.0;
 /// The right of a row: its picture 30 in from the row's edge.
 const PIC_X: f32 = 360.0 - studio::EDGE - 30.0;
+/// (9 Dec) A person's page (owner-missions-person): their picture 96 across at the top, 60 down
+/// (the page's name's own place); their name 10 + 6 under it (`.ms-who-top`: the picture's 10
+/// below it, the grid's gap of 6), their place 6 under that; the figure 40 under the place
+/// (`margin-top: 40px`). All under the name stands this much lower than on a first page.
+const PERSON_PIC: f32 = 96.0;
+const PERSON_PIC_TOP: f32 = 60.0;
+const PERSON_NAME_TOP: f32 = PERSON_PIC_TOP + PERSON_PIC + 10.0 + 6.0;
+const PERSON_LINE_TOP: f32 = PERSON_NAME_TOP + 22.0 + 6.0;
+const PERSON_DROP: f32 = PERSON_LINE_TOP + 20.0 + 40.0 - FIGURE_TOP;
+/// The one key at the foot of a page that has one (Back to the leaderboard, Back to Missions).
+const KEY_TOP: f32 = 800.0 - studio::FOOT_BOTTOM - KEY_H;
 
 /// The one plain size, 14/20. The reference sets it at -0.008 em in Inter Variable (whose
 /// text cut is a little narrower than the static Inter here); -0.0095 lands its lines' ends
@@ -164,6 +182,10 @@ enum Hit {
     Join,
     Take(u64),
     NotNow,
+    /// (9 Dec) A person on the leaderboard (their place in it): their page.
+    Person(usize),
+    /// On your own page: Change your GitHub name.
+    ChangeName,
 }
 
 enum Body {
@@ -177,6 +199,8 @@ enum Body {
     Join(Vec<String>),
     /// What is built: its name (one line) and kind.
     Done(String, &'static str),
+    /// (9 Dec) What a person shipped, on their page: its name (one line), "Completed", both in ink.
+    Made(String),
     /// A mission taken on, in progress: the agent's ring.
     Going(u64),
     /// A mission's box: its label in its colour, its words, and the mission's picture.
@@ -208,6 +232,8 @@ struct Key {
 
 /// One page laid out, in points from the top of what scrolls.
 struct Page {
+    /// (9 Dec) A person's page: whose picture stands over the name, and their place under it.
+    person: Option<(String, String)>,
     name: String,
     figure: (String, &'static str),
     /// What the figure counts, in lines no wider than the page (344).
@@ -226,7 +252,18 @@ impl Page {
     fn new(f: &Typography, name: String, figure: (String, &'static str), say: String, view: f32) -> Self {
         let say = wrap(f, body(), &say, 360.0 - 2.0 * studio::EDGE);
         let height = ROWS_TOP + 20.0 * (say.len().max(1) - 1) as f32;
-        Page { name, figure, say, groups: Vec::new(), rows: Vec::new(), height, view, keys: Vec::new(), fresh: true }
+        Page { person: None, name, figure, say, groups: Vec::new(), rows: Vec::new(), height, view, keys: Vec::new(), fresh: true }
+    }
+    /// A person's page: `who`'s picture over the name and `place` under it, and all else lower.
+    fn of_person(f: &Typography, who: &str, place: String, name: String, figure: (String, &'static str), say: String, view: f32) -> Self {
+        let mut p = Page::new(f, name, figure, say, view);
+        p.person = Some((who.to_string(), place));
+        p.height += PERSON_DROP;
+        p
+    }
+    /// How much lower than on a first page the figure and all under it stand.
+    fn drop(&self) -> f32 {
+        if self.person.is_some() { PERSON_DROP } else { 0.0 }
     }
     /// A group's name (and See all) after the last row; the rows that follow begin under it.
     fn group(&mut self, text: &'static str, see_all: Option<usize>) -> f32 {
@@ -258,6 +295,8 @@ enum Scr {
     Main,
     Mission(u64),
     Kind(usize),
+    /// (9 Dec) A person's page (their place on the leaderboard).
+    Person(usize),
 }
 
 struct Over {
@@ -291,6 +330,8 @@ pub struct App {
     /// fetches say while there is nothing to show (main.rs's AppState).
     missions: Vec<Mission>,
     people: Vec<(String, u32)>,
+    /// What each of them shipped (the leaderboard's `made`), in the order of `people`.
+    made: Vec<Vec<String>>,
     started: BTreeSet<u64>,
     loading: bool,
     board_loading: bool,
@@ -323,6 +364,7 @@ impl App {
             github: String::new(),
             missions: Vec::new(),
             people: Vec::new(),
+            made: Vec::new(),
             started: BTreeSet::new(),
             loading: false,
             board_loading: false,
@@ -351,8 +393,22 @@ impl App {
         let people = data::people(&state.contributors);
         if people != self.people {
             self.faces = pic::Faces::new(people.iter().map(|(n, _)| n.as_str()));
+            // a person's page open stays on that person, wherever the board now has them (gone
+            // from it, their page closes)
+            let (old, new) = (&self.people, &people);
+            self.stack.retain_mut(|o| match o.scr {
+                Scr::Person(i) => match old.get(i).and_then(|(n, _)| new.iter().position(|(m, _)| m == n)) {
+                    Some(at) => {
+                        o.scr = Scr::Person(at);
+                        true
+                    }
+                    None => false,
+                },
+                _ => true,
+            });
             self.people = people;
         }
+        self.made = self.people.iter().map(|(n, _)| state.contributors.iter().find(|c| &c.handle == n).map(|c| c.made.clone()).unwrap_or_default()).collect();
         self.started = state.started.clone();
         self.loading = state.loading;
         self.board_loading = state.board_loading;
@@ -406,6 +462,7 @@ impl App {
             },
             Scr::Mission(i) => self.mission(f, i),
             Scr::Kind(k) => self.kind(f, k),
+            Scr::Person(i) => self.person(f, i),
         }
     }
 
@@ -455,7 +512,7 @@ impl App {
             let say = format!("@{} leads · {} people have built Violet", people[0].0, people.len());
             let mut p = Page::new(f, "Leaderboard".into(), (data::pts(people[0].1), "pt"), say, FOOT);
             for i in 0..people.len().min(3) {
-                p.row(h, Body::Person(i, false), None, TILE);
+                p.row(h, Body::Person(i, false), Some(Hit::Person(i)), TILE);
             }
             // the words beside the field: 282 in the row, less the place (46), the picture (34: the
             // row's own size for a picture wins over the field's 44) and two gaps
@@ -463,7 +520,7 @@ impl App {
             let jh = h.max(20.0 * (lines.len() + 1) as f32);
             p.row(jh, Body::Join(lines), Some(Hit::Join), TILE);
             for i in 3..people.len() {
-                p.row(h, Body::Person(i, false), None, TILE);
+                p.row(h, Body::Person(i, false), Some(Hit::Person(i)), TILE);
             }
             return p.end();
         }
@@ -472,7 +529,7 @@ impl App {
             None => ("0".into(), "you lead".into()),
         };
         let mut p = Page::new(f, "Leaderboard".into(), (figure, "pt"), say, FOOT);
-        let you = |p: &mut Page, i: usize| p.row(h, Body::Person(i, Some(i) == st.at), None, if Some(i) == st.at { studio::CHOSEN } else { TILE });
+        let you = |p: &mut Page, i: usize| p.row(h, Body::Person(i, Some(i) == st.at), Some(Hit::Person(i)), if Some(i) == st.at { studio::CHOSEN } else { TILE });
         match st.at {
             Some(at) if at <= 2 => (0..people.len()).for_each(|i| you(&mut p, i)),
             // (8 Dec, the owner: "1, 2, 3, and then the 4th position is you with your place
@@ -553,12 +610,36 @@ impl App {
         let mut list: Vec<&Mission> = self.open_of(KINDS[k]).collect();
         list.sort_by_key(|m| std::cmp::Reverse(m.points.unwrap_or(0)));
         let total: u32 = list.iter().filter_map(|m| m.points).sum();
-        let top = 800.0 - studio::FOOT_BOTTOM - KEY_H;
+        let top = KEY_TOP;
         let mut p = Page::new(f, KINDS[k].into(), (data::pts(total), "pt"), format!("points open in {} missions", list.len()), top);
         for m in list {
             p.row(studio::ROW_H, Body::Mission(m.number), Some(Hit::Mission(m.number)), TILE);
         }
         p.keys.push(Key { y: top, word: "Back to Missions", dark: true, ring: false, hit: Hit::NotNow });
+        p.end()
+    }
+
+    /// (9 Dec, missions.js `personPage`) A person's page: their picture, their name (and "· you"
+    /// on yours), their place on the board; their points as the figure and how many missions they
+    /// completed; then what they shipped, each a row with the black tick. Back to the leaderboard
+    /// is the dark key at the foot; on your own page Change your GitHub name stands over it.
+    fn person(&self, f: &Typography, i: usize) -> Page {
+        let Some((name, points)) = self.people.get(i) else {
+            return Page::new(f, String::new(), (String::new(), ""), String::new(), KEY_TOP).end();
+        };
+        let me = data::standing(&self.people, &self.github).at == Some(i);
+        let done = self.made.get(i).map_or(&[][..], |m| &m[..]);
+        let view = if me { KEYS_TOP } else { KEY_TOP };
+        let title = if me { format!("@{name} · you") } else { format!("@{name}") };
+        let say = format!("{} {} completed", done.len(), if done.len() == 1 { "mission" } else { "missions" });
+        let mut p = Page::of_person(f, name, format!("{} on the leaderboard", place(i)), title, (data::pts(*points), "pt"), say, view);
+        for what in done {
+            p.row(studio::ROW_H, Body::Made(what.clone()), None, TILE);
+        }
+        if me {
+            p.keys.push(Key { y: KEYS_TOP, word: "Change your GitHub name", dark: false, ring: false, hit: Hit::ChangeName });
+        }
+        p.keys.push(Key { y: KEY_TOP, word: "Back to the leaderboard", dark: true, ring: false, hit: Hit::NotNow });
         p.end()
     }
 
@@ -613,12 +694,19 @@ impl App {
     /// edge (under the foot).
     fn content(&self, cv: &mut Canvas, f: &Typography, p: &Page, o: f32, tone: &dyn Fn(Hit) -> f32) {
         let view = 800.0;
+        let (name_top, drop) = (if p.person.is_some() { PERSON_NAME_TOP } else { NAME_TOP }, p.drop());
+        if let Some((who, place)) = &p.person {
+            // (a person's page) their picture, and their place under their name
+            self.faces.draw_big(cv, who, (360.0 - PERSON_PIC) / 2.0, PERSON_PIC_TOP + o);
+            let w = f.width(body(), place);
+            f.label(cv, body(), place, (180.0 - w / 2.0).round(), PERSON_LINE_TOP + o, SOFT_ON_WHITE);
+        }
         let w = f.width(title(), &p.name);
-        f.label(cv, title(), &p.name, ((360.0 - w) / 2.0).round(), NAME_TOP + o, INK);
-        figure(cv, f, &p.figure.0, p.figure.1, FIGURE_TOP + o);
+        f.label(cv, title(), &p.name, ((360.0 - w) / 2.0).round(), name_top + o, INK);
+        figure(cv, f, &p.figure.0, p.figure.1, FIGURE_TOP + drop + o);
         for (n, line) in p.say.iter().enumerate() {
             let w = f.width(body(), line);
-            f.label(cv, body(), line, (180.0 - w / 2.0).round(), SAY_TOP + 20.0 * n as f32 + o, SOFT_ON_WHITE);
+            f.label(cv, body(), line, (180.0 - w / 2.0).round(), SAY_TOP + drop + 20.0 * n as f32 + o, SOFT_ON_WHITE);
         }
         for g in &p.groups {
             let y = g.top + o;
@@ -685,6 +773,11 @@ impl App {
                 list.extend(words.iter().map(|w| (w.as_str(), SOFT_ON_TILE)));
                 lines(cv, &list, left + 62.0, room(34.0) - 62.0);
                 pic::icon(cv, "user", PIC_X - 34.0, mid(34.0), 34.0, INK);
+            }
+            Body::Made(name) => {
+                // (a person's page: both lines in ink, `.ms-row` without `.ms-soft`)
+                lines(cv, &[(name.as_str(), INK), ("Completed", INK)], left, room(44.0));
+                pic::done(cv, PIC_X - 44.0, mid(44.0));
             }
             Body::Done(name, kind) => {
                 let second = format!("Completed · {kind}");
@@ -879,6 +972,7 @@ impl App {
     fn act(&mut self, hit: Hit) -> Option<Ask> {
         match hit {
             Hit::Mission(i) => Some(Ask::Open(Scr::Mission(i))),
+            Hit::Person(i) => Some(Ask::Open(Scr::Person(i))),
             Hit::SeeAll(k) => Some(Ask::Open(Scr::Kind(k))),
             Hit::NotNow => Some(Ask::Close),
             // already being built: back to the agent, where it is being built; nothing asked
@@ -893,8 +987,9 @@ impl App {
                 fp::feel::haptic("success");
                 Some(Ask::Agent(n))
             }
-            // (the invitation sheet and the field you type your name in are not built yet)
-            Hit::Join => {
+            // (the invitation sheet and the field you type your name in are not built yet: the
+            // design's Change your GitHub name opens that field's sheet, `askName`)
+            Hit::Join | Hit::ChangeName => {
                 fp::feel::haptic("tick");
                 None
             }
@@ -924,6 +1019,16 @@ enum Ask {
     Agent(u64),
     /// Open Violet: the agent, as it is (a mission already being built).
     OpenAgent,
+}
+
+/// A place on the board as words (missions.js `place2`): first, second, third, then 4th, 5th …
+fn place(i: usize) -> String {
+    match i {
+        0 => "first".into(),
+        1 => "second".into(),
+        2 => "third".into(),
+        _ => format!("{}th", i + 1),
+    }
 }
 
 /// The big thin figure with its unit after it at the same size in the faint ink ("630pt"),
@@ -1256,5 +1361,114 @@ pub fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, live: &mut
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use violet::faceplate::look::{hold_worn, settings_from, wear};
+
+    /// The live app's state from the repository's own records: the missions and the leaderboard
+    /// (nskpaun 26,176 with four things shipped, wonderdawg, Leanderlorenzo third with two).
+    fn state() -> crate::faceplate::AppState {
+        let missions = crate::github::parse_issues_json(include_bytes!("../../../../docs/missions.json")).unwrap();
+        let contributors = crate::github::parse_leaderboard_json(include_bytes!("../../../../docs/leaderboard.json")).unwrap();
+        crate::faceplate::AppState { missions, started: BTreeSet::new(), loading: false, error: None, contributors, board_loading: false, board_error: None, notice: None }
+    }
+
+    fn studio() -> (App, Typography) {
+        wear(settings_from(&[("form", "studio"), ("look", "Studio"), ("theme", "studio"), ("seam", "4")]));
+        let mut app = App::new(&state());
+        app.github = "Leanderlorenzo".into();
+        (app, Typography::load())
+    }
+
+    /// A touch on a row of the leaderboard asks for that person's page.
+    fn tap(app: &mut App, f: &Typography, x: f32, y: f32) -> Option<Ask> {
+        app.touch(f, TOUCH_DOWN, x, y, 1_000);
+        app.touch(f, TOUCH_UP, x, y, 60_000)
+    }
+
+    /// (9 Dec, the owner: "if you tap on a profile I want that screen we designed in the OS
+    /// there") Every person's row on the leaderboard opens their page, you among them; Back to the
+    /// leaderboard closes it.
+    #[test]
+    fn a_person_on_the_leaderboard_opens_their_page() {
+        let _look = hold_worn();
+        let (mut app, f) = studio();
+        app.go_place(1);
+        app.fit(&f);
+        // the board's rows from 284, 86 high, 4 apart: nskpaun, wonderdawg, you
+        assert_eq!(app.hit(&f, 180.0, 327.0), Some((Hit::Person(0), true)));
+        assert_eq!(app.hit(&f, 180.0, 507.0), Some((Hit::Person(2), true)));
+        assert!(matches!(tap(&mut app, &f, 180.0, 327.0), Some(Ask::Open(Scr::Person(0)))));
+        app.open(&f, Scr::Person(0));
+        assert_eq!(app.scr(), Scr::Person(0));
+        // Back to the leaderboard: the dark key at the foot
+        assert_eq!(app.hit(&f, 180.0, 756.0), Some((Hit::NotNow, false)));
+        assert!(matches!(tap(&mut app, &f, 180.0, 756.0), Some(Ask::Close)));
+    }
+
+    /// owner-missions-person.json and -you (faceplate 3c69650): the picture 96 at (132, 60); the
+    /// name's line at 172, the place's at 200; the figure's at 260, what it counts at 330; the rows
+    /// from 406, 86 high; Back to the leaderboard 63 high at 725, and on your page Change your
+    /// GitHub name, grey, at 658 over it.
+    #[test]
+    fn a_persons_page_stands_where_the_design_measures_it() {
+        let _look = hold_worn();
+        let (app, f) = studio();
+        assert_eq!((PERSON_PIC_TOP, PERSON_NAME_TOP, PERSON_LINE_TOP), (60.0, 172.0, 200.0));
+        assert_eq!((FIGURE_TOP + PERSON_DROP, SAY_TOP + PERSON_DROP, ROWS_TOP + PERSON_DROP), (260.0, 330.0, 406.0));
+        let p = app.person(&f, 0);
+        assert_eq!(p.person, Some(("nskpaun".to_string(), "first on the leaderboard".to_string())));
+        assert_eq!((p.name.as_str(), p.figure.0.as_str(), p.figure.1), ("@nskpaun", "26,176", "pt"));
+        assert_eq!(p.say, ["4 missions completed"]);
+        assert_eq!(p.rows.len(), 4);
+        assert_eq!((p.rows[0].top, p.rows[0].h, p.rows[1].top), (406.0, 86.0, 496.0));
+        assert!(matches!(&p.rows[0].body, Body::Made(n) if n.starts_with("Handset SMP")));
+        assert_eq!(p.keys.iter().map(|k| (k.y, k.word, k.dark)).collect::<Vec<_>>(), [(725.0, "Back to the leaderboard", true)]);
+        assert_eq!(p.view, 725.0);
+        let me = app.person(&f, 2);
+        assert_eq!((me.name.as_str(), me.person.as_ref().unwrap().1.as_str()), ("@Leanderlorenzo · you", "third on the leaderboard"));
+        assert_eq!(me.say, ["2 missions completed"]);
+        assert_eq!(me.keys.iter().map(|k| (k.y, k.word, k.dark)).collect::<Vec<_>>(), [(658.0, "Change your GitHub name", false), (725.0, "Back to the leaderboard", true)]);
+        assert_eq!(me.view, 658.0);
+        assert_eq!(place(3), "4th");
+    }
+
+    /// Drawn: the person's own picture in its circle (the white page round it), the black tick of
+    /// each row, the dark key at the foot.
+    #[test]
+    fn a_persons_page_is_drawn_with_their_picture() {
+        let _look = hold_worn();
+        let (mut app, f) = studio();
+        app.go_place(1);
+        app.open(&f, Scr::Person(0));
+        let mut cv = Canvas::new(violet::W, violet::H);
+        app.draw(&mut cv, &f);
+        let at = |x: f32, y: f32| cv.px[fp::px(y) as usize * violet::W + fp::px(x) as usize] & 0xffffff;
+        assert_ne!(at(180.0, 108.0), 0xffffff, "the picture");
+        assert_eq!((at(134.0, 62.0), at(226.0, 154.0)), (0xffffff, 0xffffff), "round: its corners are the page");
+        assert_eq!(at(288.0, 440.0), 0x000000, "the tick's disc");
+        assert_eq!(at(60.0, 756.0), 0x000000, "Back to the leaderboard");
+    }
+
+    /// The board fetched again (a new order): the page open stays on its person; gone from the
+    /// board, it closes.
+    #[test]
+    fn a_persons_page_follows_them_when_the_board_changes() {
+        let _look = hold_worn();
+        let (mut app, f) = studio();
+        app.go_place(1);
+        app.open(&f, Scr::Person(2));
+        let mut s = state();
+        s.contributors.iter_mut().find(|c| c.handle == "Leanderlorenzo").unwrap().points = 99_999;
+        app.sync(&s);
+        assert_eq!(app.people[0].0, "Leanderlorenzo");
+        assert_eq!(app.scr(), Scr::Person(0));
+        s.contributors.retain(|c| c.handle != "Leanderlorenzo");
+        app.sync(&s);
+        assert_eq!(app.scr(), Scr::Main);
     }
 }

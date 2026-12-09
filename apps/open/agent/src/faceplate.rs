@@ -250,10 +250,14 @@ pub struct PairView {
     /// Where the screen's moving parts stood when it was last drawn whole on the screen (None:
     /// it was not, or something else was drawn since): what a frame that draws only them needs.
     drawn: Cell<Option<PairDrawn>>,
+    /// (Studio, item 45) the step on the screen and its crossing over, and where its turning rings
+    /// stood when it was last drawn whole (pairsheet.rs).
+    steps: pairsheet::Steps,
+    studio_drawn: Cell<Option<pairsheet::Drawn>>,
 }
 impl PairView {
     fn new() -> Self {
-        PairView { ring: std::cell::RefCell::new(Ring::new(dust::PAIRING_POINTS)), code_shown: std::cell::Cell::new(None), code: RefCell::new(None), drawn: Cell::new(None) }
+        PairView { ring: std::cell::RefCell::new(Ring::new(dust::PAIRING_POINTS)), code_shown: std::cell::Cell::new(None), code: RefCell::new(None), drawn: Cell::new(None), steps: pairsheet::Steps::new(), studio_drawn: Cell::new(None) }
     }
     /// The code for `url`, made again only when the address changes.
     fn code(&self, url: &str) -> std::cell::Ref<'_, Option<super::code::Code>> {
@@ -1134,6 +1138,21 @@ fn local_word(a: &Agent) -> &'static str {
 /// What a finger on the pairing screen is on.
 pub fn pair_hit(a: &Agent, f: &Typography, x: f32, y: f32) -> Option<Press> {
     let mode = pair_mode(a);
+    if studio::on() {
+        // (Studio, item 45: the close key where Settings has its back key; the grey key at the
+        // foot while there is one)
+        let (kx, ky, kw, kh) = studio_foot_key();
+        let (lx, ly, lw, lh) = local_key(f, a);
+        return if in_box(studio_close_key(), x, y) {
+            Some(Press::Close)
+        } else if mode != Pairing::Pairing && x >= kx && x < kx + kw && y >= ky && y < ky + kh {
+            Some(Press::Foot)
+        } else if a.emulator && mode == Pairing::Code && x >= lx && x < lx + lw && y >= ly && y < ly + lh {
+            Some(Press::Local)
+        } else {
+            None
+        };
+    }
     let (kx, ky, kw, kh) = foot_key();
     let (lx, ly, lw, lh) = local_key(f, a);
     if in_key(HEAD_KEY, x, y) {
@@ -1224,6 +1243,9 @@ const PAIRING_RING: f32 = tokens::space::S96;
 /// asks for it whole.
 fn pairing_motion(a: &Agent) -> Motion {
     let edit = &a.composer;
+    if studio::on() {
+        return pairing_studio_motion(a);
+    }
     if !edit.sides_off.get() && edit.sides.borrow().edge.phase != fp::edge::Phase::Idle {
         return Motion::Whole;
     }
@@ -1247,6 +1269,14 @@ fn pairing_motion(a: &Agent) -> Motion {
 /// a part).
 fn pairing_parts(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> Option<Vec<violet::Rect>> {
     let view = &a.composer.pair;
+    if studio::on() {
+        let d = view.studio_drawn.get()?;
+        let rects: Vec<violet::Rect> = [d.ring, d.big].iter().flatten().map(|&(cx, cy)| fp::bounds(cx - 30., cy - 30., 60., 60.)).collect();
+        if notice_over(a, f, &rects) {
+            return None;
+        }
+        return Some(pairsheet::ring_parts(cv, d.ring, d.big, now));
+    }
     let mut laid = view.drawn.get()?;
     let d = pair_dress();
     let clip = laid.clip();
@@ -1487,12 +1517,106 @@ fn corner_marks(cv: &mut Canvas, x: f32, y: f32, side: f32, ink: u32) {
     }
 }
 
+/// (Studio, item 45) The close key (interactions.pairMac.page: 44 square at (12, 38), as
+/// Settings' back key) and the grey key at the foot (12 from the screen's sides and foot, 63).
+fn studio_close_key() -> (f32, f32, f32, f32) {
+    use violet::faceplate::interactions::pair_mac::page;
+    (page::CLOSE_AT[0], page::CLOSE_AT[1], page::CLOSE, page::CLOSE)
+}
+fn studio_foot_key() -> (f32, f32, f32, f32) {
+    let h = fp::studio::KEY_H;
+    (fp::studio::FOOT_SIDE, tokens::device::HANDSET.height - fp::studio::FOOT_BOTTOM - h, tokens::device::HANDSET.width - 2. * fp::studio::FOOT_SIDE, h)
+}
+fn in_box((x0, y0, w, h): (f32, f32, f32, f32), x: f32, y: f32) -> bool {
+    x >= x0 && x < x0 + w && y >= y0 && y < y0 + h
+}
+
+/// The agent's pairing step as the shared parts name it.
+fn studio_step(mode: Pairing) -> pairsheet::Mode {
+    match mode {
+        Pairing::Code => pairsheet::Mode::Code,
+        Pairing::Scan => pairsheet::Mode::Scan,
+        Pairing::NoCamera => pairsheet::Mode::NoCamera,
+        Pairing::Pairing => pairsheet::Mode::Pairing,
+    }
+}
+
+/// Pair with your Mac in Studio (item 45; Faceplate os/apps/handset.js `pairPage`, `.pm` of
+/// os/looks.css, interactions.pairMac; handoff/screens/studio-pair, -scan, -pairing): a white page
+/// of the system's own in the order of every Studio page. The close key where Settings has its back
+/// key; the name on one line 92 from the top and 4 under it one sentence at 56 %; the code itself,
+/// 288 across, black on the white with its quiet zone (no plate, and it does not arrive on its
+/// own), 236 from the top; 16 under it how it stands in words with the small turning ring (no
+/// lamp); one grey key at the foot, the other way round. Code, scan and pairing fill the same
+/// slots: the square's content crosses over in 0.25 s and the key fades where it stood.
+fn pairing_studio(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> PairDrawn {
+    use violet::faceplate::interactions::pair_mac::page;
+    let d = pair_dress();
+    let mode = pair_mode(a);
+    let step = studio_step(mode);
+    let view = &a.composer.pair;
+    cv.fill(cv.bounds(), fp::studio::GROUND);
+    let press = a.composer.press;
+    studio::pair_close(cv, (page::CLOSE_AT[0], page::CLOSE_AT[1], page::CLOSE), &d, press == Some(Press::Close));
+    if a.emulator && mode == Pairing::Code {
+        let (x, y, w, h) = local_key(f, a);
+        fp::plate(cv, fp::bounds(x, y, w, h), if press == Some(Press::Local) { d.key_pressed } else { d.key });
+        f.label_mid(cv, fp::t().label, local_word(a), x, x + w, y + (h - fp::t().label.line) / 2., d.ink_1);
+    }
+    let mac = pairsheet::mac_of(a);
+    let up = a.relay_shown();
+    let w = pairsheet::words(step, &mac, up);
+    pairsheet::head(cv, f, page::NAME, &w);
+    let from = view.steps.at(step, now);
+    let sq = ((360. - page::CODE) / 2., page::CODE_TOP, page::CODE);
+    let big = match from {
+        Some((was, k)) => {
+            pairsheet::crossed(cv, fp::bounds(sq.0, sq.1, sq.2, sq.2), k, |cv| { pairsheet::square(a, f, cv, was, sq, page::VIEW_IN, now); }, |cv| { pairsheet::square(a, f, cv, step, sq, page::VIEW_IN, now); });
+            None
+        }
+        None => pairsheet::square(a, f, cv, step, sq, page::VIEW_IN, now),
+    };
+    let ring = pairsheet::status(cv, f, page::CODE_TOP + page::CODE + page::STATUS, &w, now);
+    // the key: there while it waits, fading where it stands when it pairs
+    let keyed = |m: pairsheet::Mode| if pairsheet::keyed(m) { 1. } else { 0. };
+    let seen = from.map_or(keyed(step), |(was, k)| keyed(was) + (keyed(step) - keyed(was)) * k);
+    let word = if w.swap.is_empty() { from.map_or("", |(was, _)| pairsheet::words(was, &mac, up).swap) } else { w.swap };
+    pairsheet::grey_key(cv, f, studio_foot_key(), word, press == Some(Press::Foot), seen);
+    draw_sides(a, cv, &d);
+    draw_notice(a, cv, f, &d, !fp::look().dark);
+    view.studio_drawn.set(from.is_none().then_some(pairsheet::Drawn { mode: step, relay: up, press: None, ring, big }));
+    PairDrawn { mode, plate: 0., high: 0., relay: 0., row: 0., cut: None, spinning: !up, code_whole: true }
+}
+
+/// What moves on the Studio page now: a step crossing over and news it has not drawn yet move it
+/// whole; its turning rings are its parts.
+fn pairing_studio_motion(a: &Agent) -> Motion {
+    let edit = &a.composer;
+    if !edit.sides_off.get() && edit.sides.borrow().edge.phase != fp::edge::Phase::Idle {
+        return Motion::Whole;
+    }
+    if edit.pair.steps.crossing(Instant::now()) {
+        return Motion::Whole;
+    }
+    let (Some(d), Some(_)) = (edit.pair.studio_drawn.get(), edit.pair.drawn.get()) else { return Motion::Whole };
+    if d.mode != studio_step(pair_mode(a)) || d.relay != a.relay_shown() {
+        return Motion::Whole;
+    }
+    if fp::look().is("reduce", "on") {
+        return Motion::Still;
+    }
+    if d.ring.is_some() || d.big.is_some() { Motion::Parts } else { Motion::Still }
+}
+
 /// Pairing the agent with a Mac (HANDOFF round 26, os/apps/handset.js `pairing`): the key that
 /// closes, a two-line heading, the plate (the code in dots on a light plate 3.6 modules high,
 /// the camera's view, or the agent's ring while it pairs), the steps counted in a box, the
 /// relay's state in a list of one row, and at the foot one key. Drawn whole at `now`; what it
 /// drew where is returned for the frames that draw only its moving parts (`pairing_parts`).
 fn pairing_at(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> PairDrawn {
+    if studio::on() {
+        return pairing_studio(a, cv, f, now);
+    }
     let d = pair_dress();
     let theme = pair_theme();
     let mode = pair_mode(a);
@@ -1947,8 +2071,9 @@ fn frame_at(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Inst
                 *edit.pane_under.borrow_mut() = Some(last);
             }
             if !paired {
-                // a new pane: its code arrives anew, ring by ring
+                // a new pane: its code arrives anew, ring by ring (Studio: its first step whole)
                 edit.pair.code_shown.set(None);
+                edit.pair.steps.reset();
             }
             pane.go(!paired, now);
         }
@@ -1976,6 +2101,9 @@ fn frame_at(a: &Agent, cv: &mut Canvas, f: &Typography, fonts: &Fonts, now: Inst
         let mut s = edit.scratch(cv.w, cv.h);
         pairing_at(a, &mut s, f, now);
         motion::lowered(cv, &s, 0, down);
+    }
+    if drawn.is_none() {
+        edit.pair.studio_drawn.set(None);
     }
     edit.pair.drawn.set(drawn);
     if !(alone && paired) {

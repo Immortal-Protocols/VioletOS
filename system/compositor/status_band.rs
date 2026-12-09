@@ -4,6 +4,8 @@ use super::{Hardware, Pen, VoiceRender, BAND_H, W};
 #[path = "../../apps/lib/violet/src/faceplate/tokens.rs"]
 mod tokens;
 pub use self::tokens::theme::ash::light as colors;
+/// The droplet's three dots outside Studio: the accent (in Studio they are white).
+pub const DOTS_ACCENT: u32 = colors::ACCENT;
 
 /// tools/build_faceplate_band.py: a 24-byte header, then the time's figures and colon, the Wi-Fi
 /// arcs, the battery's figures, the words "LTE" and "No SIM" and the charging bolt (see the tool
@@ -1108,6 +1110,8 @@ pub mod droplet {
     const WOBBLE: (f32, f32) = (0.5, 0.42);
     /// Its own shape's spring (it comes, it returns).
     const SHAPE: (f32, f32) = (0.34, 0.62);
+    /// With the liquid edge as its form (interactions `droplet.calm`): critically damped.
+    const CALM: (f32, f32) = (0.6, 1.0);
     /// Pulled: its middle follows the finger along the edge by FOLLOWS, the plateau grows by a
     /// quarter of the pull.
     const FOLLOWS: f32 = 0.5;
@@ -1304,8 +1308,14 @@ pub mod droplet {
         beckon_in: f32,
         /// The tone of the agent's screen, which the droplet's black gives way to as it pours.
         pub tone: u32,
-        /// The liquid edge is out of it: it does not beckon (interactions `drop.calm`).
+        /// The liquid edge is its form (it pours out of it, or is out): it does not beckon, and it
+        /// comes out and settles on the critically damped CALM spring, at its own length, never
+        /// past its place and back (interactions `drop.calm`, os/agent.js `show`: `out.to(G().out,
+        /// { spring: N.calm })`).
         pub calm: bool,
+        /// Its three dots' ink: the accent, or white in Studio (os/looks.css `[data-form="studio"]
+        /// .os-drop circle { fill: #ffffff }`).
+        pub dots_ink: u32,
     }
 
     /// One shoulder's curve at parameter `u` (0 at the edge, 1 at the plateau): how far out it
@@ -1377,7 +1387,7 @@ pub mod droplet {
                 pour: Spr::at(0.0), from: (0.0, 0.0, KEY_Y, SIDE.shoulder), alpha: 1.0, arrived: false, fade_t: 0.0, late: false,
                 close_t: 0.0, going: false, waiting: false, close_p: 1.0, close_tau: CLOSE_TAU, lip_base: 1.0, page_wait: false, leaving: false, leave_t: 0.0, leave_tau: CLOSE_TAU, leave_from: (0.0, 0.0),
                 hint: Spr::at(0.0), answered: false, start: (0.0, 0.0), held_cy: KEY_Y,
-                pull: 0.0, moved: 0.0, last: (0.0, 0.0), speed: 0.0, t: 0.0, beckon_in: BECKON_EVERY, tone: 0xff00_0000, calm: false,
+                pull: 0.0, moved: 0.0, last: (0.0, 0.0), speed: 0.0, t: 0.0, beckon_in: BECKON_EVERY, tone: 0xff00_0000, calm: false, dots_ink: super::DOTS_ACCENT,
             }
         }
 
@@ -1400,7 +1410,7 @@ pub mod droplet {
         /// its clock and whether the agent had answered.
         fn fresh(&self) -> Droplet {
             let mut d = Droplet::new();
-            (d.tone, d.top, d.t, d.answered) = (self.tone, self.top, self.t, self.answered);
+            (d.tone, d.top, d.t, d.answered, d.calm, d.dots_ink) = (self.tone, self.top, self.t, self.answered, self.calm, self.dots_ink);
             d
         }
 
@@ -1449,7 +1459,10 @@ pub mod droplet {
             self.phase = SHOWN;
             self.cy = Spr::at(g.mid);
             self.held_cy = g.mid;
-            self.plateau = Spr { x: g.plateau * 1.7, v: 0.0, to: g.plateau };
+            // (9 Dec, the owner: "when it goes down from inactive to active ... at the end it just
+            // goes back into the edge, not smoothly") with the liquid edge it comes out at its own
+            // length on the calm spring: no bulge gathering in, no going past its place and back
+            self.plateau = if self.calm { Spr::at(g.plateau) } else { Spr { x: g.plateau * 1.7, v: 0.0, to: g.plateau } };
             self.out.to = g.out;
             self.beckon_in = FIRST_BECKON;
         }
@@ -1875,8 +1888,9 @@ pub mod droplet {
                     self.fade_t = 0.0;
                 }
             } else {
-                moving |= self.out.step(dt, SHAPE, PX);
-                moving |= self.plateau.step(dt, SHAPE, PX);
+                let shape = if self.calm { CALM } else { SHAPE };
+                moving |= self.out.step(dt, shape, PX);
+                moving |= self.plateau.step(dt, shape, PX);
                 moving |= self.cy.step(dt, SHAPE, PX);
                 moving |= self.wobble.step(dt, WOBBLE, PX);
                 moving |= self.hint.step(dt, HINT, PX);
@@ -2080,8 +2094,8 @@ pub fn paint_droplet(p: &mut Pen<impl Hardware>, d: &droplet::Droplet, o: &dropl
         }
     }
     if dots {
-        let accent = colors::ACCENT & 0x00ff_ffff;
-        d.dots(|cx, cy, r| disc_rows(p, cx, cy, r, accent, 1.0, super::H as i32));
+        let ink = d.dots_ink & 0x00ff_ffff;
+        d.dots(|cx, cy, r| disc_rows(p, cx, cy, r, ink, 1.0, super::H as i32));
     }
 }
 

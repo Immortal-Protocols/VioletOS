@@ -213,6 +213,9 @@ pub struct App {
     keyboard: Keyboard,
     /// When the backspace key went down, for repeating while held.
     held_back: Option<Instant>,
+    /// (Studio) the password card is going down with the keyboard: the list is shown once they
+    /// have gone (`advance`).
+    closing: bool,
 }
 
 impl App {
@@ -233,6 +236,7 @@ impl App {
             presses: violet::faceplate::parts::Presses::default(),
             keyboard: Keyboard::default(),
             held_back: None,
+            closing: false,
         };
         println!("wifi: ready, {} saved networks", app.saved.0.len());
         app
@@ -242,6 +246,7 @@ impl App {
     pub fn enter(&mut self) {
         self.exit = false;
         self.page = Page::List;
+        self.closing = false;
         self.pressed = None;
         // (the page is seen anew: a key held as it went is at rest)
         self.presses.clear();
@@ -259,9 +264,36 @@ impl App {
         ui::draw(c, f, &self.view());
     }
 
-    /// A key on its way down or back: it needs every frame until it rests.
+    /// A key on its way down or back, or the keyboard (and the password card on it) on its way
+    /// up or down: it needs every frame until it rests.
     pub fn moving(&self) -> bool {
-        self.presses.moving()
+        self.presses.moving() || self.keyboard.moving()
+    }
+
+    /// Move what moves on to the frame at `now` (the keyboard, and the password card riding on
+    /// it); once the card has gone down with the keyboard, the list.
+    pub fn advance(&mut self, now: Instant) {
+        self.keyboard.advance(now);
+        if self.closing && !self.keyboard.moving() {
+            self.closing = false;
+            self.page = Page::List;
+            self.keyboard = Keyboard::default();
+        }
+    }
+
+    /// Back to the list from the password page: in Studio the card goes down with the keyboard
+    /// first (the page changes once they have gone); otherwise at once.
+    fn leave_password(&mut self) {
+        if matches!(self.page, Page::Password { .. }) && super::studio::on() && self.keyboard.in_view() {
+            self.keyboard.hide();
+            self.closing = true;
+            self.pressed = None;
+            self.keyboard.pressed = None;
+            self.held_back = None;
+        } else {
+            self.closing = false;
+            self.page = Page::List;
+        }
     }
 
     /// Wants frequent redraws: a spinner turns or backspace repeats.
@@ -379,7 +411,17 @@ impl App {
 
     fn ask_password(&mut self, net: Network, text: String, error: Option<String>) {
         // (Studio, faceplate owner-wifi-password: the keyboard's key at the foot says "done")
-        self.keyboard = if super::studio::on() { Keyboard::with_action("done") } else { Keyboard::default() };
+        // (9 Dec) and the card rides on it, 12 over its keys: the two rise together from under the
+        // bottom edge on the keyboard's own movement, the scrim darkening with them (they appeared
+        // in one frame)
+        self.closing = false;
+        self.keyboard = if super::studio::on() {
+            let mut kb = Keyboard::with_action("done").carrying(ui::PW_CARRY);
+            kb.show();
+            kb
+        } else {
+            Keyboard::default()
+        };
         self.page = Page::Password { net, text, show: false, error };
     }
 
@@ -465,7 +507,8 @@ impl App {
                 self.saved.put_first(&j.net.ssid, key);
                 self.saved.store();
                 self.message = None;
-                self.page = Page::List;
+                // (the card goes down with the keyboard, then the list)
+                self.leave_password();
             } else {
                 let code = self.state.last.as_ref().map_or(0, |l| l.2);
                 println!("wifi: joining {} failed ({code})", j.net.name());
@@ -525,7 +568,7 @@ impl App {
                 }
                 (0..ui::FIELDS.len()).find(|&i| ui::field_rect(i).contains(x, y)).map(Hit::Field)
             }
-            Page::Password { .. } if super::studio::on() => ui::pw_hit(x, y),
+            Page::Password { .. } if super::studio::on() => ui::pw_hit(x, y, self.keyboard.top()),
             Page::Password { .. } => {
                 if ui::SHOW.contains(x, y) {
                     Some(Hit::Show)
@@ -553,6 +596,7 @@ impl App {
         match hit {
             Hit::Home => match self.page {
                 Page::List => self.exit = true,
+                Page::Password { .. } => self.leave_password(),
                 _ => self.page = Page::List,
             },
             Hit::Scan => {
@@ -561,7 +605,7 @@ impl App {
             }
             // (Studio) the radio stays on: its switch says so
             Hit::Switch => self.message = Some("Wi-Fi stays on on this phone".into()),
-            Hit::Cancel => self.page = Page::List,
+            Hit::Cancel => self.leave_password(),
             Hit::Row(i) => self.choose(i),
             Hit::Show => {
                 if let Page::Password { show, .. } = &mut self.page {
@@ -652,6 +696,9 @@ impl App {
 
     /// A Bluetooth keyboard's key, into the field being typed (the same as a tap).
     pub fn hardware_key(&mut self, key: Key) {
+        if self.closing {
+            return;
+        }
         if key == Key::Go {
             if matches!(self.page, Page::Password { .. }) {
                 self.activate(Hit::Connect);
@@ -705,6 +752,11 @@ impl App {
     }
 
     pub fn touch(&mut self, kind: u16, x: i32, y: i32) {
+        // (the card on its way down with the keyboard takes no touch)
+        if self.closing {
+            self.cancel_touch();
+            return;
+        }
         let typing = matches!(self.page, Page::Password { .. }) || matches!(&self.page, Page::Enterprise { form, .. } if form.focus.is_some());
         let on_keys = typing && y >= keyboard::TOP;
         match kind {
@@ -781,6 +833,103 @@ mod tests {
 
     fn net(security: Security) -> Network {
         Network { id: 7, channel: 6, rssi: None, security, ssid: b"Home".to_vec() }
+    }
+
+    /// (9 Dec, Studio) The password card rides on the keyboard: it rises from under the bottom
+    /// edge with it on the keyboard's own movement (the glide, 0.35 s) and goes down with it on
+    /// Cancel (0.32 s), the list shown once they have gone; they appeared and went in one frame.
+    /// In every frame, as drawn: the card's foot (8 under Cancel) is 12 over the keyboard's top,
+    /// and the scrim over the list is 0.68 times the share of the way they are up.
+    #[test]
+    fn the_password_card_rises_and_falls_with_the_keyboard() {
+        use violet::faceplate as fp;
+        let _l = fp::look::hold_worn();
+        fp::look::wear(fp::look::settings_from(&[("form", "studio"), ("look", "Studio"), ("theme", "studio"), ("seam", "4"), ("switchStyle", "soft")]));
+        let fonts = Fonts::faceplate();
+        let mut app = App::new();
+        app.show(&["Harbour", "Low sun", "Glass"]);
+        let mut c = Canvas::new(violet::W, violet::H);
+        let at = |c: &Canvas, x: i32, y: i32| c.px[y as usize * violet::W + x as usize] & 0xFF_FFFF;
+        let channel = |p: u32| (p & 0xFF) as f32;
+        // the page's ground beside the head (4, 100), with nothing over it
+        app.draw(&mut c, &fonts);
+        let ground = channel(at(&c, 8, 200));
+        let h = violet::H as i32;
+        // one frame as drawn: the keyboard's tray where `top` says, the card's foot 12 over it,
+        // the scrim as the share up says; the share up
+        let frame = |app: &App, c: &mut Canvas| -> f32 {
+            app.draw(c, &fonts);
+            let (top, up) = (app.keyboard.top(), app.keyboard.up());
+            let (_, y, _, ch) = ui::pw_card(top);
+            assert!((top - (y + ch) - 12.0).abs() < 1e-3, "the card's foot {} under the keyboard's top {top}", y + ch);
+            let (tray, foot) = (fp::px(top), fp::px(y + ch));
+            assert_eq!(tray - foot, 24, "12 logical px between them");
+            if tray < h {
+                assert_eq!(at(c, 360, tray), 0xE8E8E8, "the tray's top at {tray}");
+            }
+            // the card's last 8 (16 device rows) white, Cancel's grey over them
+            for r in foot - 16..foot {
+                if (0..h).contains(&r) {
+                    assert_eq!(at(c, 360, r), 0xFFFFFF, "the card's foot at row {r} (foot {foot})");
+                }
+            }
+            if (0..h).contains(&(foot - 17)) {
+                assert_eq!(at(c, 360, foot - 17), 0xF0F0F0, "Cancel's foot at {}", foot - 17);
+            }
+            let want = ground * (1.0 - ui::pw_scrim(up));
+            assert!((channel(at(c, 8, 200)) - want).abs() <= 2.0, "scrim {} against {want} at {up}", channel(at(c, 8, 200)));
+            up
+        };
+        // asked for the password: at the first instant the card is under the bottom edge, no scrim
+        let t0 = violet::frame::time();
+        let net = app.nets[0].clone();
+        app.ask_password(net, String::new(), None);
+        assert!(ui::pw_card(app.keyboard.top()).1 >= violet::H as f32 / fp::SCALE - 0.5);
+        assert!(frame(&app, &mut c) < 0.01);
+        let (mut last, mut frames) = (0.0, 0);
+        for k in 1..=120 {
+            app.advance(t0 + Duration::from_secs_f32(k as f32 / 60.0));
+            let up = frame(&app, &mut c);
+            assert!(up >= last, "it rose without a bounce");
+            last = up;
+            frames += 1;
+            if !app.moving() {
+                break;
+            }
+        }
+        // risen over frames, not at once: up within the glide's response or so, with the card where
+        // the design has it (its top 186) and the scrim at .68
+        assert!((10..=40).contains(&frames), "{frames}");
+        assert_eq!(app.keyboard.up(), 1.0);
+        assert!((ui::pw_card(app.keyboard.top()).1 - 186.0).abs() < 1.0);
+        // Cancel: they go down together, the page still the card's until they have gone
+        app.activate(Hit::Cancel);
+        assert!(matches!(app.page, Page::Password { .. }) && app.moving());
+        let t1 = violet::frame::time();
+        let (mut last, mut frames) = (1.0, 0);
+        for k in 1..=120 {
+            let was = matches!(app.page, Page::Password { .. });
+            app.advance(t1 + Duration::from_secs_f32(k as f32 / 60.0));
+            if !matches!(app.page, Page::Password { .. }) {
+                assert!(was && !app.moving(), "the list once they have gone");
+                break;
+            }
+            let up = frame(&app, &mut c);
+            assert!(up <= last, "it fell without a bounce");
+            last = up;
+            frames += 1;
+        }
+        assert!(matches!(app.page, Page::List) && (8..=40).contains(&frames), "{frames}");
+        // a touch while they go down does nothing
+        let net = app.nets[1].clone();
+        let t2 = violet::frame::time();
+        app.ask_password(net, String::new(), None);
+        app.advance(t2 + Duration::from_millis(150));
+        app.activate(Hit::Cancel);
+        assert!(app.closing);
+        app.touch(TOUCH_DOWN, 360, 1500);
+        app.touch(TOUCH_UP, 360, 1500);
+        assert!(matches!(app.page, Page::Password { .. }));
     }
 
     #[test]

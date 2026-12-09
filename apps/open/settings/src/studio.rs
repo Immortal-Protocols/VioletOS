@@ -178,7 +178,7 @@ pub fn row(cv: &mut Canvas, f: &Typography, y: f32, r: &Row, pressed: impl Into<
                 fp::icon(cv, "check", right - CHECK, y + (h - CHECK) / 2.0, CHECK, first);
             }
         }
-        Trail::Switch(on) => switch(cv, right - SWITCH.0, y + (h - SWITCH.1) / 2.0, on),
+        Trail::Switch(on) => switch(cv, right - SWITCH.0, y + (h - SWITCH.1) / 2.0, on, r.held),
     }
     let right = right - trail_width(r.trail) - VALUE_GAP;
     let mut room = right - left;
@@ -197,8 +197,10 @@ pub fn row(cv: &mut Canvas, f: &Typography, y: f32, r: &Row, pressed: impl Into<
 }
 
 /// The soft switch: a round slot, grey when off and black when on (`on` runs from 0 to 1 with
-/// the knob), a round light knob of 20 in it.
-pub fn switch(cv: &mut Canvas, x: f32, y: f32, on: f32) {
+/// the knob), a round light knob of 20 in it. Held (`held` 0 to 1, on the spring `press`) the
+/// knob widens toward its travel into a capsule, its far end where it will be, and takes the
+/// pressed tone (switch.js, press.stretch).
+pub fn switch(cv: &mut Canvas, x: f32, y: f32, on: f32, held: f32) {
     let on = on.clamp(0.0, 1.0);
     let s = fp::SCALE;
     let slot = st::rect(x, y, SWITCH.0, SWITCH.1);
@@ -206,7 +208,13 @@ pub fn switch(cv: &mut Canvas, x: f32, y: f32, on: f32) {
     if on > 0.0 {
         cv.round_rect_alpha(slot, SWITCH.1 / 2.0 * s, SLOT_ON, on);
     }
-    cv.circle((x + 14.0 + 20.0 * on) * s, (y + 14.0) * s, 10.0 * s, fp::b().key);
+    let fill = if held > 0.5 { st::PRESSED } else { fp::b().key };
+    let grow = parts::knob_stretch(held, 20.0);
+    if grow < 0.05 {
+        cv.circle((x + 14.0 + 20.0 * on) * s, (y + 14.0) * s, 10.0 * s, fill);
+    } else {
+        cv.round_rect(st::rect(x + 4.0 + (20.0 - grow) * on, y + 4.0, 20.0 + grow, 20.0), 10.0 * s, fill);
+    }
 }
 
 /// A choice of a few as the places' container: #F0F0F0, 56 high, the chosen one a white tile

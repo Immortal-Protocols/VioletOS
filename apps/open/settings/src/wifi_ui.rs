@@ -545,38 +545,51 @@ fn connect(c: &mut Canvas, f: &Typography, r: Rect, v: &View, ready: bool) {
 // (the hint, or the fault in the one red); 20 under, Join (black; #F0F0F0 with the faint ink
 // until the password can be right) over Cancel, 63 high, 4 apart, 8 in from the card's sides and
 // foot (corner 19, concentric with the card's 27).
-const PW_CORNER: f32 = 27.0;
-const PW_TOP: f32 = 24.0;
-const PW_IN: f32 = 8.0;
-const PW_LOCK: f32 = 34.0;
-const PW_FIELD_H: f32 = 52.0;
-const PW_TEXT_IN: f32 = 20.0;
-const PW_SHOW_IN: f32 = 16.0;
-const PW_NOTE_GAP: f32 = 8.0;
-const PW_KEYS_GAP: f32 = 20.0;
-const PW_KEY_H: f32 = 63.0;
-const PW_KEY_GAP: f32 = 4.0;
+use violet::faceplate::interactions::wifi_password as wp;
+const PW_CORNER: f32 = wp::card::CORNER;
+const PW_TOP: f32 = wp::card::TOP;
+const PW_IN: f32 = wp::card::INSET;
+const PW_LOCK: f32 = wp::LOCK;
+const PW_FIELD_H: f32 = wp::field::H;
+const PW_TEXT_IN: f32 = wp::field::TEXT_IN;
+const PW_SHOW_IN: f32 = wp::field::SHOW_IN;
+const PW_NOTE_GAP: f32 = wp::NOTE_GAP;
+const PW_KEYS_GAP: f32 = wp::KEYS_GAP;
+const PW_KEY_H: f32 = wp::key::H;
+const PW_KEY_GAP: f32 = wp::key::GAP;
 /// The head: 24, the lock, 10, the name (22), 2, the line (20), 2 between them.
 const PW_HEAD: f32 = PW_TOP + PW_LOCK + 10.0 + 2.0 + 22.0 + 2.0 + 20.0;
 const PW_H: f32 = PW_HEAD + 20.0 + PW_FIELD_H + PW_NOTE_GAP + 20.0 + PW_KEYS_GAP + 2.0 * PW_KEY_H + PW_KEY_GAP + PW_IN;
-/// The page behind the card: black at .68 over it (#FFFFFF reads #525252, 82).
+/// The page behind the card: black at .68 over it (#FFFFFF reads #525252, 82), once the card
+/// and the keyboard are up; on their way, that times the share of the way they are up.
 const PW_SCRIM: f32 = 0.68;
 const PW_FAULT: u32 = 0xFFB04A3C;
+/// The card's foot over the keyboard's top.
+const PW_GAP: f32 = 12.0;
+/// What the keyboard carries on its top edge (`Keyboard::carrying`): the card and the room under
+/// it, so the card rises from under the bottom edge with the keyboard and falls with it.
+pub const PW_CARRY: f32 = PW_H + PW_GAP;
 
-/// The card: 12 from the screen's sides, 12 over the keyboard's top.
-fn pw_card() -> (f32, f32, f32, f32) {
+/// The scrim's darkness over the list while the card and the keyboard are `up` (0 to 1).
+pub fn pw_scrim(up: f32) -> f32 {
+    PW_SCRIM * up.clamp(0.0, 1.0)
+}
+
+/// The card: 12 from the screen's sides, its foot 12 over the keyboard's top edge where it is
+/// now (`kb_top`, logical px: `Keyboard::top`), so it rises and falls with the keyboard.
+pub fn pw_card(kb_top: f32) -> (f32, f32, f32, f32) {
     let (x, w) = (studio::X, studio::W);
-    (x, keyboard::TOP as f32 / fp::SCALE - 12.0 - PW_H, w, PW_H)
+    (x, kb_top - PW_GAP - PW_H, w, PW_H)
 }
 
 /// The field, Join and Cancel, in logical px.
-fn pw_field() -> (f32, f32, f32, f32) {
-    let (x, y, w, _) = pw_card();
+fn pw_field(kb_top: f32) -> (f32, f32, f32, f32) {
+    let (x, y, w, _) = pw_card(kb_top);
     (x + PW_IN, y + PW_HEAD + 20.0, w - 2.0 * PW_IN, PW_FIELD_H)
 }
 
-fn pw_key(i: usize) -> (f32, f32, f32, f32) {
-    let (x, y, w, _) = pw_card();
+fn pw_key(i: usize, kb_top: f32) -> (f32, f32, f32, f32) {
+    let (x, y, w, _) = pw_card(kb_top);
     let top = y + PW_HEAD + 20.0 + PW_FIELD_H + PW_NOTE_GAP + 20.0 + PW_KEYS_GAP + i as f32 * (PW_KEY_H + PW_KEY_GAP);
     (x + PW_IN, top, w - 2.0 * PW_IN, PW_KEY_H)
 }
@@ -585,14 +598,15 @@ fn device((x, y, w, h): (f32, f32, f32, f32)) -> Rect {
     Rect::new(px(x), px(y), px(x + w), px(y + h))
 }
 
-/// Where a touch on the card lands (Studio): Show (the field's last 76), Join, Cancel.
-pub fn pw_hit(x: i32, y: i32) -> Option<Hit> {
-    let (fx, fy, fw, fh) = pw_field();
+/// Where a touch on the card lands (Studio): Show (the field's last 76), Join, Cancel; the card
+/// where it is drawn, over the keyboard's top edge `kb_top`.
+pub fn pw_hit(x: i32, y: i32, kb_top: f32) -> Option<Hit> {
+    let (fx, fy, fw, fh) = pw_field(kb_top);
     if device((fx + fw - 76.0, fy, 76.0, fh)).contains(x, y) {
         Some(Hit::Show)
-    } else if device(pw_key(0)).contains(x, y) {
+    } else if device(pw_key(0, kb_top)).contains(x, y) {
         Some(Hit::Connect)
-    } else if device(pw_key(1)).contains(x, y) {
+    } else if device(pw_key(1, kb_top)).contains(x, y) {
         Some(Hit::Cancel)
     } else {
         None
@@ -632,8 +646,12 @@ fn password_studio(c: &mut Canvas, f: &Typography, old: &Fonts, v: &View, net: &
     let s = fp::SCALE;
     list_studio(c, f, v);
     let all = c.bounds();
-    c.round_rect_alpha(all, 0.0, 0xFF000000, PW_SCRIM);
-    let (x, y, w, h) = pw_card();
+    // (9 Dec) the card rides on the keyboard, 12 over its top, and comes and goes with it on the
+    // keyboard's own movement; the scrim darkens with the share of the way they are up (they
+    // appeared and went in one frame)
+    let kb_top = v.keyboard.top();
+    c.round_rect_alpha(all, 0.0, 0xFF000000, pw_scrim(v.keyboard.up()));
+    let (x, y, w, h) = pw_card(kb_top);
     // the sheet's grabber, 12 over the card
     c.round_rect(fp::bounds(x + w / 2.0 - 16.0, y - 12.0, 32.0, 4.0), 2.0 * s, st::TILE);
     c.round_rect(fp::bounds(x, y, w, h), PW_CORNER * s, st::GROUND);
@@ -643,7 +661,7 @@ fn password_studio(c: &mut Canvas, f: &Typography, old: &Fonts, v: &View, net: &
     parts::one_line_mid(c, f, name, &net.name(), x + 20.0, x + w - 20.0, top, st::INK);
     parts::one_line_mid(c, f, st::text_style(), "Enter the network\u{2019}s password", x + 20.0, x + w - 20.0, top + 22.0 + 2.0, st::SOFT);
     // the field: its grey while typed in, the password 20 in (dots, or the words when shown), the caret, Show at its end
-    let (fx, fy, fw, fh) = pw_field();
+    let (fx, fy, fw, fh) = pw_field(kb_top);
     c.round_rect(fp::bounds(fx, fy, fw, fh), st::KEY_RADIUS * s, st::FIELD);
     let word = if show { "Hide" } else { "Show" };
     let body = st::text_style();
@@ -669,7 +687,7 @@ fn password_studio(c: &mut Canvas, f: &Typography, old: &Fonts, v: &View, net: &
     parts::one_line(c, f, body, &hint, fx + 20.0, fy + fh + PW_NOTE_GAP, fw - 40.0, if fault { PW_FAULT } else { st::SOFT });
     // Join over Cancel
     let ready = if net.security == Security::Wpa3 { violet::wifi::valid_sae_password(text) } else { violet::wifi::valid_passphrase(text) };
-    let (kx, ky, kw, kh) = pw_key(0);
+    let (kx, ky, kw, kh) = pw_key(0, kb_top);
     if v.joining.is_some() {
         st::key(c, f, kx, ky, kw, kh, "Joining\u{2026}", true, false, 0.0, |_, _, _, _, _| {});
     } else if ready {
@@ -679,7 +697,7 @@ fn password_studio(c: &mut Canvas, f: &Typography, old: &Fonts, v: &View, net: &
         let style = fp::Style { size: 15.0, line: 20.0, ..body };
         f.label_mid(c, style, "Join", kx, kx + kw, ky + (kh - 20.0) / 2.0, 0x52000000);
     }
-    let (kx, ky, kw, kh) = pw_key(1);
+    let (kx, ky, kw, kh) = pw_key(1, kb_top);
     st::key(c, f, kx, ky, kw, kh, "Cancel", false, v.pressed == Some(Hit::Cancel), 0.0, |_, _, _, _, _| {});
     v.keyboard.draw(c, old);
 }
@@ -798,8 +816,12 @@ mod studio_tests {
     /// and Cancel 63 high, 4 apart, 8 from the card's sides and foot.
     #[test]
     fn the_password_card_stands_where_the_design_has_it() {
+        let _l = fp::look::hold_worn();
         studio_worn();
-        let (x, y, w, h) = pw_card();
+        let top = Keyboard::default().top();
+        assert_eq!(top, keyboard::TOP as f32 / fp::SCALE);
+        let (pw_field, pw_key, pw_hit) = (|| pw_field(top), |i| pw_key(i, top), |x, y| pw_hit(x, y, top));
+        let (x, y, w, h) = pw_card(top);
         assert_eq!((x, w, h), (12.0, 336.0, 372.0));
         assert!((y + h + 12.0 - keyboard::TOP as f32 / fp::SCALE).abs() < 0.01, "{y}");
         assert!((y - 186.0).abs() < 1.0, "{y}");
@@ -821,6 +843,9 @@ mod studio_tests {
     /// under the last; all of it moves with the scroll, nothing stands still over the networks.
     #[test]
     fn the_list_page_scrolls_as_one_page() {
+        // (the look is the process's: Studio worn under the lock, or a test of the default look
+        // running beside it sees Studio)
+        let _l = fp::look::hold_worn();
         studio_worn();
         assert_eq!(window(), (292, 1568));
         assert_eq!(state_rect(0), Rect::new(24, 292, 696, 464));

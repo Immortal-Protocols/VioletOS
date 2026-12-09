@@ -501,6 +501,127 @@ pub fn crossing(s0: f32, u0: f32, t: f32) -> f32 {
     hi
 }
 
+/// A press on something in a list that scrolls, held back as UIScrollView holds one
+/// (`delaysContentTouches`; Faceplate gesture.js `pressable`, 9 Dec). A finger that comes down
+/// in a list may be the start of a scroll, so what it came down on shows its press only once it
+/// has stayed still for `gesture::SCROLL_TOUCH_DELAY` (150 ms, measured on iOS 27): a touch that
+/// becomes a scroll before then never shows one (no grey flash at the start of every scroll).
+/// A quick tap, lifted before then, shows its press as it lifts, for `duration::FLASH` (80 ms),
+/// and is acted on once that has passed, so the press is seen (and a page that opens slides over
+/// the row as it was pressed). What is not in a list (the back key, a key at the foot) is not
+/// held back: it shows its press on the frame the finger lands.
+///
+/// `T` is what can be pressed (a row, a key); the caller draws `shown()` and acts on what
+/// `lift` or `due` hands back.
+#[derive(Clone, Copy, Debug)]
+pub struct Held<T> {
+    /// what the finger came down on in a list, not shown yet, and when it came down
+    waiting: Option<(T, Instant)>,
+    /// what is shown pressed now
+    shown: Option<T>,
+    /// a quick tap shown pressed as it lifted: acted on at this instant
+    tap: Option<Instant>,
+}
+
+impl<T> Default for Held<T> {
+    fn default() -> Self {
+        Self { waiting: None, shown: None, tap: None }
+    }
+}
+
+/// What a lift asks of the one who drew the press.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lift<T> {
+    /// Nothing was pressed.
+    Nothing,
+    /// It was shown pressed: act on it now.
+    Now(T),
+    /// A quick tap: it is shown pressed now, and acted on when `due` hands it back.
+    Flash(T),
+}
+
+/// How long a finger stays still in a list before its press is shown.
+pub const HOLD_BACK: Duration = Duration::from_millis(gesture::SCROLL_TOUCH_DELAY as u64);
+/// How long a quick tap in a list shows its press before it is acted on.
+pub const FLASH: Duration = Duration::from_millis(super::tokens::duration::FLASH as u64);
+
+impl<T: Copy> Held<T> {
+    /// The finger comes down on `what` (None: on nothing that presses). In a list it waits;
+    /// elsewhere it is shown at once, and handed back so a key felt as it goes down is felt now.
+    /// A quick tap still showing its flash is forgotten: act on it first (`due` with `force`).
+    pub fn down(&mut self, what: Option<T>, in_list: bool, now: Instant) -> Option<T> {
+        *self = Self::default();
+        let what = what?;
+        if in_list {
+            self.waiting = Some((what, now));
+            None
+        } else {
+            self.shown = Some(what);
+            Some(what)
+        }
+    }
+
+    /// What is drawn pressed now.
+    pub fn shown(&self) -> Option<T> {
+        self.shown
+    }
+
+    /// The finger has stayed still long enough: what it came down on is shown pressed from now,
+    /// handed back once (the caller draws it, and fires its signal).
+    pub fn step(&mut self, now: Instant) -> Option<T> {
+        let (what, since) = self.waiting?;
+        if now.saturating_duration_since(since) < HOLD_BACK {
+            return None;
+        }
+        self.waiting = None;
+        self.shown = Some(what);
+        Some(what)
+    }
+
+    /// The touch became a scroll, or slid off: nothing is pressed. True when a press that was
+    /// shown is taken away (a frame is needed).
+    pub fn cancel(&mut self) -> bool {
+        let shown = self.shown.is_some();
+        *self = Self::default();
+        shown
+    }
+
+    /// The finger lifts as a tap (still within the slop of where it came down).
+    pub fn lift(&mut self, now: Instant) -> Lift<T> {
+        if let Some((what, _)) = self.waiting.take() {
+            self.shown = Some(what);
+            self.tap = Some(now + FLASH);
+            return Lift::Flash(what);
+        }
+        match self.shown.take() {
+            Some(what) => Lift::Now(what),
+            None => Lift::Nothing,
+        }
+    }
+
+    /// A quick tap whose flash is over (or, with `force`, at once): its press is let go and
+    /// it is handed back to be acted on, once.
+    pub fn due(&mut self, now: Instant, force: bool) -> Option<T> {
+        let at = self.tap?;
+        if now < at && !force {
+            return None;
+        }
+        self.tap = None;
+        self.shown.take()
+    }
+
+    /// Something waits on the clock: a press to be shown, or a tap to be acted on.
+    pub fn pending(&self) -> bool {
+        self.waiting.is_some() || self.tap.is_some()
+    }
+
+    /// How long until it changes by itself (to wake for), if it will.
+    pub fn wait(&self, now: Instant) -> Option<Duration> {
+        let at = self.waiting.map(|(_, since)| since + HOLD_BACK).or(self.tap)?;
+        Some(at.saturating_duration_since(now))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -798,5 +919,41 @@ mod tests {
         assert!(!s.down(300.0, 1_000_000, t0));
         s.up(1_050_000, t0 + Duration::from_millis(50));
         assert!(!s.moving() && s.offset() == 0.0);
+    }
+
+    /// A touch in a list that moves past the slop within 150 ms never shows its press; a still
+    /// one shows it at 150 ms and is acted on at the lift; a quick tap shows it as it lifts and
+    /// is acted on after the flash; outside a list it is shown at once.
+    #[test]
+    fn a_press_in_a_list_waits_for_a_still_finger() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut h: Held<u8> = Held::default();
+        // a scroll: moved past the slop at 60 ms, nothing ever shown
+        assert_eq!(h.down(Some(1), true, t0), None);
+        assert_eq!(h.step(ms(60)), None);
+        assert!(!h.cancel(), "nothing had been shown");
+        assert_eq!(h.step(ms(400)), None);
+        assert_eq!(h.shown(), None);
+        // still: shown at 150, acted on as it lifts
+        h.down(Some(2), true, t0);
+        assert_eq!(h.step(ms(149)), None);
+        assert_eq!(h.wait(ms(100)), Some(Duration::from_millis(50)));
+        assert_eq!(h.step(ms(150)), Some(2));
+        assert_eq!(h.shown(), Some(2));
+        assert_eq!(h.lift(ms(300)), Lift::Now(2));
+        assert_eq!(h.shown(), None);
+        // a quick tap: shown as it lifts, acted on after the flash
+        h.down(Some(3), true, t0);
+        assert_eq!(h.lift(ms(40)), Lift::Flash(3));
+        assert_eq!(h.shown(), Some(3));
+        assert_eq!(h.due(ms(40) + FLASH - Duration::from_millis(1), false), None);
+        assert_eq!(h.due(ms(40) + FLASH, false), Some(3));
+        assert_eq!(h.shown(), None);
+        assert!(!h.pending());
+        // outside a list: at once
+        assert_eq!(h.down(Some(4), false, t0), Some(4));
+        assert_eq!(h.shown(), Some(4));
+        assert_eq!(h.lift(ms(10)), Lift::Now(4));
     }
 }

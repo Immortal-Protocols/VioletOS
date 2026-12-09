@@ -56,6 +56,14 @@ const VOICE_ANIM_MS: u32 = 50;
 const ISLAND_ANIM_MS: u32 = 16;
 /// A panel frame (60 Hz) until the beam says otherwise (Board::scan_line).
 const FRAME_NS: u64 = 16_666_667;
+/// Studio's question coming in (Faceplate os/interactions.js `systemAsk`): the OS's glide, a
+/// critically damped spring of response 0.344 s (its ω, 2π / 0.344), at rest once (1 + ωt)e^(−ωt)
+/// is under 1/2000 of the way (ωt 9.23, 0.505 s); its scrim black at 18 % (`--fp-scrim` in
+/// Studio); drawn ASK_STRIP rows at a time.
+const ASK_OMEGA: f32 = core::f32::consts::TAU / 0.344;
+const ASK_REST: f32 = 9.23;
+const ASK_SCRIM: f32 = 0.18;
+const ASK_STRIP: u32 = 16;
 /// A paced print whose rows the beam is on waits for it this long at most, there and then;
 /// longer, Display comes back when the beam will have left them (its timer).
 const SPIN_NS: u64 = 500_000;
@@ -641,6 +649,12 @@ pub struct Display {
     clear: bool,
     /// A prompt over the app, not drawn yet: Studio lays its scrim over the app first (once).
     scrim: bool,
+    /// (9 Dec, the owner: "this weird grey screen that doesn't appear smoothly but appears all
+    /// janky, wiping or glitching on ... a nice ease out") Studio's question coming in over the
+    /// app: when it began to (0: at its place, or not coming), and when a frame of it was last
+    /// drawn (`ask_frame`).
+    ask_ns: u64,
+    ask_drawn: u64,
     /// Seconds of back-off last drawn.
     wait: u64,
     /// For the Open Runtime's next SYNC: EV_* bits, and the pid answered.
@@ -738,6 +752,8 @@ impl Display {
             dirty: true,
             clear: false,
             scrim: false,
+            ask_ns: 0,
+            ask_drawn: 0,
             wait: 0,
             events: 0,
             answered: 0,
@@ -1207,6 +1223,11 @@ impl Display {
         }
         if covered {
             at(if ring { COVERED_RING_MS } else { COVERED_SAMPLE_MS });
+            // Studio's question coming in: back at the next panel frame (or when the beam lets it)
+            if self.ask_ns != 0 {
+                let next = if self.print_at > now { self.print_at } else { self.ask_drawn + self.pace.period };
+                at((next.saturating_sub(now).div_ceil(1_000_000) as u32).clamp(1, ISLAND_ANIM_MS));
+            }
         } else if self.focused && !self.off && self.voice.animating() {
             at(VOICE_ANIM_MS);
         }
@@ -1848,6 +1869,10 @@ impl Display {
             self.dirty = true;
             self.clear = mode == Mode::Prompt && from != Mode::App && !self.ui.snapshot_prompt;
             self.scrim = mode == Mode::Prompt && from == Mode::App;
+            // Studio's question over the app comes in on one movement (`ask_frame`); over the
+            // lock screen or the pad it stands at once, as before
+            self.ask_ns = if self.scrim && self.ui.studio && cfg!(band_over_app) { now.max(1) } else { 0 };
+            self.ask_drawn = 0;
             self.band_press = None;
         }
         let wait = self.ui.pass.not_before.saturating_sub(now).div_ceil(1_000_000_000);
@@ -1982,6 +2007,10 @@ impl Display {
         if !self.voice.active {
             self.droplet.go_too();
         }
+        // (the liquid edge its form: calm from its first frame out, os/agent.js `show`; Studio's
+        // dots white)
+        self.droplet.calm = self.edge_on || self.edge.visible();
+        self.droplet.dots_ink = if self.band.studio { 0xffff_ffff } else { ui::DOTS_ACCENT };
         if want {
             self.droplet.show();
         } else if !self.droplet.covers() {
@@ -2383,6 +2412,13 @@ impl Display {
             },
             y1 - y0,
         );
+        self.beam_fits(hw, (line, lines), t, y0, y1, need)
+    }
+
+    /// Rows y0..y1, whose print needs `need` ns of lead on the beam (`display::beam_need`), may
+    /// be printed now (`beam_ready`'s rule; `line` as read at `t`).
+    fn beam_fits<B: Board>(&mut self, hw: &mut B, (line, lines): (u32, u32), t: u64, y0: u32, y1: u32, need: u64) -> bool {
+        let line_ns = self.pace.line_ns();
         let Some(wait) = display::beam_fit(line, lines, line_ns, y0, y1, need) else { return true };
         if wait > SPIN_NS {
             self.print_at = t + wait - SPIN_NS / 2;
@@ -2598,11 +2634,121 @@ impl Display {
         }
     }
 
+    /// A frame of Studio's question coming in over the app (Faceplate interactions.systemAsk, os/
+    /// system.js `allow`): ONE movement, the OS's glide (a critically damped spring of 0.344 s),
+    /// on which the card rises from under the screen's foot to its place and the scrim deepens to
+    /// its 18 % of black; as iOS brings an alert in, its dimming and its scale on one critically
+    /// damped spring (iOS 27, measured frame by frame: Faceplate tools/ios-alert). Every row is
+    /// composed once a panel frame from the app's own surface (never from what scanout shows: the
+    /// scrim is never laid twice), the scrim, the band's ink, then the card, sixteen rows at a
+    /// time, written top down from the moment the beam leaves the screen's last row, so the panel
+    /// never shows a row half done. (Before: the scrim laid over scanout's rows in one pass that
+    /// took several of the panel's frames, its rows reaching the panel as the cache let them go,
+    /// and then the card at once: the "wiping" the owner saw.) False: the app's surface cannot be
+    /// read here; the question stands at once.
+    #[cfg(band_over_app)]
+    #[inline(never)]
+    fn ask_frame<B: Board>(&mut self, hw: &mut B, now: u64) -> bool {
+        if !self.focused || self.off {
+            return false;
+        }
+        let Some(buf) = self.comp.shown_buf() else { return false };
+        if hw.open_surface(buf).is_none() {
+            return false;
+        }
+        if !hw.scanout_ready() {
+            return true;
+        }
+        // once a panel frame: the next one, or when the beam lets the whole screen be written
+        if self.ask_drawn != 0 && now < self.ask_drawn + self.pace.period / 2 && !(self.print_at != 0 && now >= self.print_at) {
+            return true;
+        }
+        if let Some(line) = hw.scan_line() {
+            let t = hw.now_ns();
+            if let Some(line) = self.pace.read(Some(line), t) {
+                // every row: copied, its scrim, a strip's share of the card (half again a plain
+                // print's cost a pixel)
+                let row = (self.row_ns as u64 + W as u64 * self.px_ps as u64 / 1000) * 3 / 2;
+                let need = display::beam_need(self.pace.line_ns(), |_| row, H);
+                if !self.beam_fits(hw, line, t, 0, H, need) {
+                    return true;
+                }
+            }
+        }
+        self.print_at = 0;
+        let t = hw.now_ns().max(now);
+        let wt = ASK_OMEGA * (t.saturating_sub(self.ask_ns) as f32 * 1e-9);
+        let still = wt >= ASK_REST;
+        let p = if still { 1.0 } else { 1.0 - (1.0 + wt) * ui::expf(-wt) };
+        let ask = if self.ui.snapshot_prompt { None } else { self.ui.prompt };
+        let ongoing = self.snapshot.grant_prompt;
+        if ask.is_none() && !self.ui.snapshot_prompt {
+            return false;
+        }
+        // where the card stands at its place, and so how far under it it stands now: at 0 wholly
+        // under the screen's foot
+        let top = ui::studio_ask(&mut Pen::new(&mut *hw, Rect::new(0, 0, 0, 0)), ask.as_ref(), ongoing, 0);
+        let lift = ((1.0 - p) * H.saturating_sub(top) as f32 + 0.5) as u32;
+        // the scrim: black at 18 % of the way there, as an integer weight of 256
+        let dim = (p * ASK_SCRIM * 256.0 + 0.5) as u32;
+        let (status, indicators) = (self.band.status, self.band.indicators);
+        let t0 = hw.ticks();
+        let mut y = 0;
+        while y < H {
+            let y1 = (y + ASK_STRIP).min(H);
+            for r in y..y1 {
+                let row = row_buf();
+                let at = (r * W) as usize;
+                match hw.open_surface(buf).and_then(|s| s.get(at..at + W as usize)) {
+                    Some(s) => row.copy_from_slice(s),
+                    None => row.fill(0xff00_0000),
+                }
+                if dim > 0 {
+                    for px in row.iter_mut() {
+                        let ch = |s: u32| ((((*px >> s) & 255) * (256 - dim)) >> 8) << s;
+                        *px = 0xff00_0000 | ch(16) | ch(8) | ch(0);
+                    }
+                }
+                if r < BAND_H {
+                    // the band as it stands while the system asks, in its own ink over the scrim
+                    let mut pen = Pen { hw: &mut *hw, clip: Rect::new(0, r, W, r + 1), row: Some((r, &mut row[..])) };
+                    ui::band_system(&mut pen, Mode::Prompt, indicators, status, true);
+                }
+                hw.put_row(r, 0, &row[..]);
+            }
+            ui::studio_ask(&mut Pen::new(&mut *hw, Rect::new(0, y, W, y1)), ask.as_ref(), ongoing, lift);
+            hw.clean(y, y1);
+            y = y1;
+        }
+        hw.scanout_wrote(Rect::new(0, 0, W, H));
+        self.comp.noted(hw, t0, (W * H) as u64, 0, H);
+        self.ask_drawn = now;
+        self.dirty = false;
+        self.drawn_band = Some((Mode::Prompt, self.band));
+        if still {
+            self.ask_ns = 0;
+        }
+        true
+    }
+
+    /// (only the phone's Display draws Studio's prompts: elsewhere they are never coming in)
+    #[cfg(not(band_over_app))]
+    fn ask_frame<B: Board>(&mut self, _hw: &mut B, _now: u64) -> bool {
+        false
+    }
+
     fn draw<B: Board>(&mut self, hw: &mut B, mode: Mode, now: u64) {
         if !self.focused || self.off || !hw.scanout_ready() {
             return;
         }
         let clip = self.comp.scene.system_region();
+        if mode == Mode::Prompt && self.ask_ns != 0 {
+            if self.ask_frame(hw, now) {
+                return;
+            }
+            // (no surface to read the app's rows from: it stands at once, as before)
+            self.ask_ns = 0;
+        }
         if mode != Mode::App && self.dirty {
             self.dirty = false;
             let t0 = hw.ticks();

@@ -52,7 +52,6 @@ NEAR = 2
 # shows another): their scores say nothing about the handset. Re-shoot them on the design side.
 REFERENCE_DEFECTS = {
     "store-games": "the picture's own 'about' says one kind, Games, but it shows the Top tab and a ranked list",
-    "owner-store-mix-games": "the browser scrolled the switch into view by moving the whole application 52 up (div.os-app at y -52, the key at the foot at 673 for 725): the phone shows the same page with everything 52 lower",
 }
 
 

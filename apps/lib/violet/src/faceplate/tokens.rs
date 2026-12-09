@@ -5553,6 +5553,7 @@ pub mod press {
     pub const SCALE_MAX: f32 = 0.99;
     pub const CANCEL_DISTANCE: f32 = 10.0;
     pub const GRAB_SCALE: f32 = 1.25;
+    pub const STRETCH: f32 = 0.4;
 }
 
 /// Gesture thresholds (px, ms, px/s, ratios).

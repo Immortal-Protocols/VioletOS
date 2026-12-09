@@ -7,7 +7,8 @@
 //!                 game also has a tile on Home (`homeGames`, home/src/games.rs), the key is
 //!                 strong with a check and a notice says so; touched again it is taken off
 //!                 Home. Done, or a touch beside the tiles, ends it
-//!   make a game   the key at the foot, in the accent: the agent is asked
+//!   make a game   the key at the foot, in the accent: the agent is asked (in Studio the key that
+//!                 hands work to the agent: black, the agent's ring turning beside its word)
 //!
 //! Home's tiles, its tremble and the list of games are Home's files, taken in here as they are.
 //!
@@ -18,13 +19,24 @@
 //! games" and their count; every game a row of the list's size (86, 4 apart): its picture, its
 //! name, a line about it and a grey Play capsule. Held, the rows tremble and the capsule says Add
 //! to Home (grey) or On Home (black). All of it scrolls, under the foot's soft edge.
+//!
+//! (9 Dec, the owner: "if you open the Arcade there's a glitch where the Make a game button
+//! glitches and flashes, and some of the stuff on screen also flashes") The runtime reads an
+//! app's surface at any moment: every frame of the opening movement samples it
+//! (runtime/open/device.rs `render_motion`), and a present waiting for the panel copies it later.
+//! The Arcade drew straight into it, the page's white laid over everything first and the key at
+//! the foot last, and in Studio it drew the whole page again on every frame of its first second
+//! for the pictures' films: the opening caught frames with no key and pictures half there. Now
+//! the screen is drawn apart and put into the surface only where it changed (as Home does, its
+//! land.rs `settle`), and in Studio the pictures stand at rest as the design's do (bare
+//! `fp-dots`: they play only under a finger), so the first frame is the final one.
 #[path = "../../home/src/games.rs"]
 mod games;
 #[path = "../../home/src/tile.rs"]
 mod tile;
 #[path = "../../home/src/tremble.rs"]
 mod tremble;
-// (8 Dec) Studio's parts of the Store's first page (a page's name, the dark key with a plus, the fade
+// (8 Dec) Studio's parts of the Store's first page (a page's name, the figure, the capsules, the fade
 // above the foot), taken in here as they are.
 #[allow(dead_code)]
 #[path = "../../store/src/studio.rs"]
@@ -49,6 +61,13 @@ const RECENT: &str = "/data/arcade.recent";
 const RECENT_MAX: usize = 8;
 /// What the agent is asked by "Make a game".
 const MAKE: &str = "Make me a new game";
+/// (9 Dec, faceplate 3c69650) In Studio Make a game hands work to the agent: the agent's ring turns
+/// calmly at the left of its word (os-ring mode hand, 28 across, 10 from the word), as in Build with
+/// Violet; drawn again in its own box a few times a second less than the panel (as Missions' key).
+const RING: f32 = 28.0;
+const RING_EVERY: Duration = Duration::from_millis(33);
+/// The word of the key at the foot.
+const MAKE_WORD: &str = "Make a game";
 /// How long the notice "is on Home as well" stands.
 const NOTICE: Duration = Duration::from_millis(1800);
 /// A column of the grid (Home's: four columns, 4 apart).
@@ -311,6 +330,9 @@ struct Arcade {
     notice: Option<Notice>,
     /// when the Arcade came to the front: the pictures' films play once from then
     shown: Instant,
+    /// when the Arcade started: the time Make a game's ring turns on, which goes on unbroken when
+    /// it comes to the front again (its arc does not jump back to where it began)
+    began: Instant,
     stamp: u64,
     /// edit mode's screen without the tremble (each frame turns its tiles): one buffer for as
     /// long as edit mode lasts, drawn again only when `stale`
@@ -334,6 +356,7 @@ impl Arcade {
             down: None,
             notice: None,
             shown: Instant::now(),
+            began: Instant::now(),
             stamp: 0,
             flat: None,
             stale: true,
@@ -562,13 +585,20 @@ impl Arcade {
     }
 
     /// The pictures' films play once after the Arcade is shown, a tile 60 ms after the one before.
+    /// (9 Dec) In Studio the pictures are the design's bare `fp-dots` (arcade.js `.ag`), which stand
+    /// at rest: their film plays only under a finger on the picture itself, never as the page opens.
+    /// (They played here as Home's tiles do: each picture went from whole to its first stroke and drew
+    /// itself again, the page drawn whole on every step of it while the Arcade opened.)
     fn frames(&self) -> Vec<usize> {
+        if studio_on() {
+            return vec![0; self.games.len()];
+        }
         let ms = self.shown.elapsed().as_secs_f64() * 1000.0;
         self.games.iter().enumerate().map(|(i, g)| fp::film_frame_with(&g.id, ms - 60.0 * i as f64, false, 0.0)).collect()
     }
 
     fn moving(&self) -> bool {
-        self.presses.moving() || (self.editing && !reduced()) || self.scroll.moving() || self.notice.is_some() || self.shown.elapsed() < Duration::from_secs(4)
+        self.presses.moving() || (self.editing && !reduced()) || self.scroll.moving() || self.notice.is_some() || (!studio_on() && self.shown.elapsed() < Duration::from_secs(4))
     }
 
     /// One frame of what moves by itself. True when the screen changed.
@@ -763,7 +793,7 @@ impl Arcade {
                 let style = fp::Style { size: 15.0, line: 20.0, tracking_em: -0.022, ..fp::studio::text_style() };
                 self.f.label_mid(cv, style, "Done", layout::MARGIN, layout::MARGIN + FULL, y + (h - 20.0) / 2.0, fp::studio::ON_KEY);
             } else {
-                studio::plus_key(cv, &self.f, layout::MARGIN, y, FULL, h, "Make a game", self.presses.tone(1, pressed));
+                self.make_key(cv, pressed);
             }
         } else if self.editing {
             // Done: the strong key, its word set as a large key sets it; pressed, the word
@@ -782,6 +812,50 @@ impl Arcade {
             self.draw_notice(cv);
         }
         fp::home_indicator(cv);
+    }
+
+    /// (Studio) Make a game: black, the agent's ring at the left of its word (fp::studio::key, as
+    /// Settings' Add a setting), turning on the time since the Arcade started.
+    fn make_key(&self, cv: &mut Canvas, pressed: bool) {
+        let (y, h) = deck();
+        let t = self.ring_t();
+        // (9 Dec, item 38) its pressed black at once, fading back once let go (`Presses::tone`)
+        fp::studio::key(cv, &self.f, layout::MARGIN, y, FULL, h, MAKE_WORD, true, self.presses.tone(1, pressed), RING, |cv, x, top, side, ink| {
+            fp::ring::draw(cv, x + side / 2.0, top + side / 2.0, side, fp::ring::Mode::Hand, t, ink);
+        });
+    }
+
+    /// The ring's time: still with motion reduced.
+    fn ring_t(&self) -> f64 {
+        if reduced() {
+            0.0
+        } else {
+            self.began.elapsed().as_secs_f64()
+        }
+    }
+
+    /// (Studio) Where Make a game's ring turns (device px), while it is shown and turns: the box
+    /// the ring is cut to (fp::studio::key puts it 10 left of the word, the two centred), wholly
+    /// inside the key's flat black, so the key drawn again in it alone is the key exactly.
+    fn ring_box(&self) -> Option<Rect> {
+        if !studio_on() || self.editing || reduced() {
+            return None;
+        }
+        let (y, h) = deck();
+        let style = fp::Style { size: 15.0, line: 20.0, ..fp::studio::text_style() };
+        let tw = self.f.width(style, MAKE_WORD);
+        let left = (layout::MARGIN + (FULL - tw - RING - 10.0) / 2.0).round();
+        Some(fp::bounds(left, y + (h - RING) / 2.0, RING, RING))
+    }
+
+    /// (Studio) The ring's next turn: the key drawn again in the ring's box only.
+    fn draw_ring(&self, cv: &mut Canvas) -> Option<Rect> {
+        let r = self.ring_box()?.intersect(cv.bounds());
+        let clip = cv.clip();
+        cv.set_clip(r);
+        self.make_key(cv, self.pressed == Some(Hit::Foot));
+        cv.set_clip(clip);
+        Some(r)
     }
 
     fn draw_notice(&self, cv: &mut Canvas) {
@@ -868,15 +942,38 @@ impl Arcade {
     }
 }
 
+/// The rows of `r` where `from` differs from `c`, put into `c` (home/src/land.rs `settle`): the
+/// rectangle of full rows from the first changed to the last, or None when nothing changed.
+fn settle(c: &mut Canvas, from: &Canvas, r: Rect) -> Option<Rect> {
+    let r = r.intersect(c.bounds()).intersect(from.bounds());
+    let mut rows: Option<(i32, i32)> = None;
+    for y in r.y0..r.y1 {
+        let at = y as usize * c.w;
+        let (a, b) = (at + r.x0 as usize, at + r.x1 as usize);
+        if c.px[a..b] != from.px[a..b] {
+            c.px[a..b].copy_from_slice(&from.px[a..b]);
+            rows = Some(rows.map_or((y, y + 1), |(y0, _)| (y0, y + 1)));
+        }
+    }
+    rows.map(|(y0, y1)| Rect::new(r.x0, y0, r.x1, y1))
+}
+
 fn main() {
     let mut screen = Screen::open().expect("display");
-    let mut cv = screen.canvas();
+    // the surface the runtime reads (the opening movement samples it at any moment) and the
+    // canvas the screen is drawn in apart: only finished rows ever go into the surface
+    let mut surface = screen.canvas();
+    let mut cv = Canvas::new(violet::W, violet::H);
     let events = violet::events().expect("input");
     let mut app = Arcade::new();
     app.read();
     let mut active = true;
     let mut dirty = true;
+    // the whole screen presented (the first frame, and each time the Arcade is seen again):
+    // then the surface is shown even where it holds the same pixels
+    let mut whole = true;
     let mut drawn: Vec<usize> = Vec::new();
+    let mut ring_due = Instant::now() + RING_EVERY;
     println!("arcade: ready");
     loop {
         if active {
@@ -885,15 +982,35 @@ fn main() {
         }
         if active && dirty {
             drawn = app.draw(&mut cv);
-            screen.show_all(&cv);
+            let all = cv.bounds();
+            let changed = settle(&mut surface, &cv, all);
+            if whole {
+                screen.show_all(&surface);
+                whole = false;
+            } else if let Some(r) = changed {
+                screen.show(&surface, r);
+            }
             dirty = false;
+            ring_due = Instant::now() + RING_EVERY;
+        } else if active && Instant::now() >= ring_due {
+            if let Some(r) = app.draw_ring(&mut cv) {
+                if let Some(r) = settle(&mut surface, &cv, r) {
+                    violet::frame::paced();
+                    screen.show(&surface, r);
+                }
+            }
+            ring_due = Instant::now() + RING_EVERY;
         }
+        let ring = app.ring_box().map(|_| ring_due.saturating_duration_since(Instant::now()));
         let timeout = if !active {
             None
         } else if app.moving() {
             Some(violet::frame::due())
         } else {
-            app.hold_due()
+            match (app.hold_due(), ring) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
         };
         let first = match timeout {
             Some(wait) => match events.recv_timeout(wait) {
@@ -922,6 +1039,7 @@ fn main() {
                 app.read();
                 app.shown = Instant::now();
                 dirty = true;
+                whole = true;
             } else if e.kind == device::LIFECYCLE && e.value == device::APPS_CHANGED {
                 // a game fetched from the Store comes to the Arcade
                 app.read();
@@ -1132,6 +1250,11 @@ mod tests {
     /// second, fourth ... game) `alternate-reverse` over 0.16 s.
     #[test]
     fn every_second_tile_trembles_the_other_way_first_and_slower() {
+        // (the turn reads the look: Studio's rows all turn one way, and motion reduced none. Read
+        // unheld it raced the tests that wear one: the first read of the process put the stored
+        // look in place under a test that had just worn Studio, 1 run in 5)
+        let _look = hold_look();
+        wear(settings_from(&[]));
         assert_eq!(turn(0, 50.0), tremble::angle(0, 50.0));
         assert_eq!(turn(2, 50.0), tremble::angle(2, 50.0));
         let deg = |i, t: f64| turn(i, t).to_degrees();
@@ -1269,6 +1392,95 @@ mod tests {
         arcade.games = (0..9).map(|i| Game { id: format!("g{i}"), name: format!("Game {i}") }).collect();
         assert_eq!(studio_content(9), 504.0 + 9.0 * 90.0 - 4.0 + 80.0);
         assert_eq!(arcade.reach(), studio_content(9) - 721.0);
+    }
+
+    /// (9 Dec, the owner: "if you open the Arcade ... the Make a game button glitches and flashes,
+    /// and some of the stuff on screen also flashes") In Studio the pictures stand at rest from the
+    /// first frame (the design's bare fp-dots), so nothing is drawn again while the Arcade opens:
+    /// the frame drawn as it starts is the frame a second later but for the ring in Make a game,
+    /// which turns in its own box, inside the key.
+    #[test]
+    fn studio_s_first_frame_is_its_final_frame() {
+        let _look = hold_look();
+        let mut arcade = studio_arcade();
+        arcade.shown = Instant::now();
+        arcade.began = Instant::now();
+        assert!(arcade.frames().iter().all(|&f| f == 0), "the pictures at rest as it opens");
+        assert!(!arcade.moving(), "nothing plays: no frame is asked for");
+        let mut first = Canvas::new(violet::W, violet::H);
+        arcade.draw(&mut first);
+        for ms in [100u64, 400, 900, 1600, 3200] {
+            arcade.shown = Instant::now() - Duration::from_millis(ms);
+            arcade.began = Instant::now() - Duration::from_millis(ms);
+            assert!(arcade.frames().iter().all(|&f| f == 0));
+            assert!(!arcade.advance(&[0, 0]), "{ms} ms in nothing has changed");
+            let mut later = Canvas::new(violet::W, violet::H);
+            arcade.draw(&mut later);
+            let ring = arcade.ring_box().expect("the ring turns");
+            let mut changed = 0;
+            for y in 0..violet::H {
+                for x in 0..violet::W {
+                    let i = y * violet::W + x;
+                    if first.px[i] != later.px[i] {
+                        assert!(ring.contains(x as i32, y as i32), "{ms} ms: ({x}, {y}) changed outside the ring");
+                        changed += 1;
+                    }
+                }
+            }
+            assert!(changed > 0 || ms == 0, "the ring turns");
+            // the ring's own turn, drawn in its box alone, is the whole frame drawn at that time
+            let mut turned = Canvas::new(violet::W, violet::H);
+            turned.px.copy_from_slice(&first.px);
+            let r = arcade.draw_ring(&mut turned).unwrap();
+            assert_eq!(r, ring);
+            // (the ring's time runs on between the two: they agree but for a grain's faint edge)
+            let mut most = 0u32;
+            for i in 0..turned.px.len() {
+                let (a, b) = (turned.px[i], later.px[i]);
+                for k in [0, 8, 16] {
+                    most = most.max(((a >> k) & 0xff).abs_diff((b >> k) & 0xff));
+                }
+            }
+            assert!(most <= 48, "{ms} ms: the ring drawn alone is the frame (most {most})");
+        }
+        // with motion reduced the ring stands still and nothing is drawn again
+        wear(settings_from(&[("form", "studio"), ("look", "Studio"), ("theme", "studio"), ("seam", "4"), ("reduce", "on")]));
+        assert_eq!(arcade.ring_box(), None);
+    }
+
+    /// owner-arcade.json (faceplate 3c69650): Make a game, its ring 28 at (114.31, 742.5), the
+    /// word 10 to its right; held, Done has no ring.
+    #[test]
+    fn studio_s_make_a_game_carries_the_agents_ring_where_the_design_has_it() {
+        let _look = hold_look();
+        let mut arcade = studio_arcade();
+        let r = arcade.ring_box().unwrap();
+        assert_eq!((r.y0, r.y1), (fp::px(742.5), fp::px(770.5)));
+        assert!((r.x0 as f32 / fp::SCALE - 114.31).abs() <= 1.0, "the ring at {}", r.x0 as f32 / fp::SCALE);
+        assert_eq!(r.width(), fp::px(28.0));
+        let mut cv = Canvas::new(violet::W, violet::H);
+        arcade.draw(&mut cv);
+        // the ring is light on the black key: some of its grains in the box are lit
+        let lit = (r.y0..r.y1).flat_map(|y| (r.x0..r.x1).map(move |x| (x, y))).filter(|&(x, y)| cv.px[y as usize * violet::W + x as usize] & 0xff > 0x40).count();
+        assert!(lit > 20, "the ring's grains: {lit}");
+        arcade.edit(true);
+        assert_eq!(arcade.ring_box(), None, "Done has no ring");
+    }
+
+    /// The surface is only ever given finished rows: `settle` writes the rows that changed and
+    /// says where; with nothing changed, nothing is written.
+    #[test]
+    fn the_surface_takes_only_finished_rows_where_they_changed() {
+        let (w, h) = (8, 6);
+        let mut surface = Canvas::new(w, h);
+        let mut apart = Canvas::new(w, h);
+        let all = Rect::new(0, 0, w as i32, h as i32);
+        assert_eq!(settle(&mut surface, &apart, all), None);
+        apart.px[2 * w + 3] = 0xffff_ffff;
+        apart.px[4 * w + 1] = 0xffff_ffff;
+        assert_eq!(settle(&mut surface, &apart, all), Some(Rect::new(0, 2, w as i32, 5)));
+        assert!(surface.px[..] == apart.px[..]);
+        assert_eq!(settle(&mut surface, &apart, all), None);
     }
 
     /// A touch on the card plays the game played last, on a row that game; held, a row's capsule

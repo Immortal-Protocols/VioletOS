@@ -2,23 +2,20 @@
 the design's default) and Settings › Updates as the build, on the owner's phone.
 
 owner-store-mix: the Store as it opens (the reference's phone has Browser, Camera and Messages
-installed, as owner-store). owner-store-mix-games: the page scrolled until the switch of four
-stands at the top, then Games touched. (The reference's own picture of it was taken after the
-browser scrolled the switch into view: everything in it, the key at the foot too, stands 52
-higher than the phone can show it. Here the switch stands where the phone shows it at the top,
-under the status bar and its fade, 52 lower than in that picture: tools/faceplate_host.py
-REFERENCE_DEFECTS says so.)
+installed, as owner-store). owner-store-mix-games: Games touched in the switch of four, which
+stands 12 under the search field (faceplate 8332971; nothing to scroll to any more).
+owner-store-add, owner-store-add-typed (faceplate 8332971): Add an app touched, its card over the
+keyboard; then an address typed.
 owner-settings-updates: Settings' first page drawn to its end and its row Updates touched; the
 Mac has no update server (VIOLET_UPDATE_URL), which the design shows as up to date."""
 from faceplate_scenes_owner import owner_app
 from faceplate_scenes_store_owner import INSTALLED, SETTINGS
 
 # where the switch of four stands on the first page (logical px, its top) and its keys' middles
-SWITCH_TOP = 820
+SWITCH_TOP = 178
 KEYS_X = (55, 138, 221, 304)
-# the switch is drawn up to just under the status bar and its fade (52): the page scrolled 768
-UNDER_BAND = 52
-SLOP = 10
+# the key at the foot, Add an app (its middle)
+ADD = (180, 756)
 
 
 def store(then=None):
@@ -33,17 +30,20 @@ def store(then=None):
     return make
 
 
-def scrolled_to_switch(then_x):
+def chose(then_x):
     def then(session):
-        # two slow drags, each held before it lets go (no throw); the slop is taken out of each
-        each = (SWITCH_TOP - UNDER_BAND) / 2 + SLOP
-        for _ in range(2):
-            session.drag([(180, 700 - each * i / 30) for i in range(31)], step=.02, lift=False)
-            session.wait(.3)
-            session.up(180, 700 - each)
-            session.settle(quiet=.6)
-        session.tap(then_x, UNDER_BAND + 26)
+        session.tap(then_x, SWITCH_TOP + 26)
         session.settle(quiet=.8)
+    return then
+
+
+def added(typed=None):
+    def then(session):
+        session.tap(*ADD)
+        session.settle(quiet=.8)
+        if typed:
+            session.text(typed)
+            session.settle(quiet=.8)
     return then
 
 
@@ -60,6 +60,8 @@ def to_updates(session):
 
 SCENES = {
     "owner-store-mix": store(),
-    "owner-store-mix-games": store(then=scrolled_to_switch(KEYS_X[1])),
+    "owner-store-mix-games": store(then=chose(KEYS_X[1])),
+    "owner-store-add": store(then=added()),
+    "owner-store-add-typed": store(then=added("wonderdawg/violetos-moonlander")),
     "owner-settings-updates": owner_app("settings", then=to_updates),
 }
