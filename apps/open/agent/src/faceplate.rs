@@ -2526,12 +2526,28 @@ impl Agent {
     }
 }
 
+/// The bare defaults ("the classic look"), worn for the whole of a test and held until the guard
+/// is dropped. The look is one for the whole process: a test that reads it (draws, or lays out)
+/// must not see another test's look come in between. (9 Dec, CI on Linux: a test machine reads
+/// the classic phone's defaults, keys split; `the_first_ring_rides_on_the_text_box` wore the bare
+/// defaults, keys centred, between the two frames of
+/// `the_code_arrives_in_its_square_and_then_stands`, whose foot key then differed, device px
+/// (74, 1467)-(641, 1523). On the Mac both are the bare defaults.) Every test of this crate that
+/// reads the look takes it, so Linux and the Mac test the same look.
+#[cfg(test)]
+pub(crate) fn classic() -> std::sync::MutexGuard<'static, ()> {
+    let held = violet::faceplate::look::hold_worn();
+    violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[]));
+    held
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn the_square_keys_and_the_orange_key_press_as_they_go_down_and_the_plain_ones_do_not() {
+        let _look = classic();
         for p in [Press::Close, Press::New, Press::Plus, Press::Mic, Press::Send] {
             assert_eq!(p.feel(), Some("press"), "{p:?}");
         }
@@ -2541,6 +2557,7 @@ mod tests {
 
     #[test]
     fn the_ring_stands_where_the_answer_will_be() {
+        let _look = classic();
         let asked = [(true, "Build a weather application")];
         // thinking: alone, after everything
         assert_eq!(pending_index(true, false, &asked), Some(1));
@@ -2556,6 +2573,7 @@ mod tests {
 
     #[test]
     fn an_item_is_as_high_as_its_ring_and_words() {
+        let _look = classic();
         let line = fp::t().body.line;
         assert_eq!(item_height(false, true, 0), PENDING_SIDE);
         assert_eq!(item_height(false, true, 2), PENDING_SIDE + tokens::space::S8 + 2. * line);
@@ -2565,6 +2583,7 @@ mod tests {
 
     #[test]
     fn a_still_grain_asks_for_no_frames() {
+        let _look = classic();
         // the grain moves only when it is live: otherwise the key alone never wakes the screen
         let c = Composer::new();
         assert_eq!(c.grain_due(), fp::parts::grain_live() && fp::parts::grain_step() != 0);
@@ -2612,18 +2631,6 @@ mod tests {
     // ------------------------------------------------------------ the agent's own screens, round 4
 
     use std::time::Duration;
-
-    /// The classic look, worn for the whole of a test that draws: the look is one for the whole
-    /// process, and a test that draws twice and compares must not see another test's look come
-    /// between its two frames. (9 Dec, CI on Linux: a test machine reads the classic phone's
-    /// defaults, keys split; `the_first_ring_rides_on_the_text_box` wore the bare defaults, keys
-    /// centred, between the two frames of `the_code_arrives_in_its_square_and_then_stands`, whose
-    /// foot key then differed, device px (74, 1467)–(641, 1523).) Held until the guard is dropped.
-    fn classic() -> std::sync::MutexGuard<'static, ()> {
-        let held = violet::faceplate::look::hold_worn();
-        violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[]));
-        held
-    }
 
     fn screen() -> Canvas {
         Canvas::new(720, 1600)
@@ -2685,6 +2692,7 @@ mod tests {
     /// where the picture (no gap set) has 294.3; everything under it is 2.7 higher.
     #[test]
     fn the_studio_pairing_page_stands_where_the_design_has_it() {
+        let _look = classic();
         let f = Typography::load();
         let (primary, secondary, list) = pair_words(Pairing::Code, "Studio Mac");
         let laid = pair_layout_in(true, &f, Pairing::Code, &secondary, &[list[0].as_str(), list[1].as_str()]);
@@ -2731,6 +2739,7 @@ mod tests {
 
     #[test]
     fn the_pairing_screen_stands_where_the_design_has_it() {
+        let _look = classic();
         let f = Typography::load();
         // (scene, mode, heading, plate top and height, steps, relay) as handoff/screens has them
         let scenes = [
@@ -3182,6 +3191,7 @@ mod tests {
 
     #[test]
     fn the_small_ring_turns_only_where_it_can_be_seen() {
+        let _look = classic();
         // its square, not its row's top, decides: a row that begins over the cut but whose ring
         // stands under it asks for no frames
         let at = |relay: f32| PairDrawn { mode: Pairing::Code, plate: 204., high: 291.59, relay, row: 56., cut: Some(703.), spinning: true, code_whole: true };
@@ -3248,6 +3258,7 @@ mod tests {
 
     #[test]
     fn ask_handoff_populates_editable_draft_without_sending() {
+        let _look = classic();
         let mut a = crate::test_agent();
         let (phone_s, _mac_s) = paired_sessions();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -3296,6 +3307,7 @@ mod tests {
     /// (9 Dec) Home's tile follows the stage the Mac reports; installed takes it away.
     #[test]
     fn the_build_on_home_follows_the_macs_stages() {
+        let _look = classic();
         let mut a = crate::test_agent();
         assert_eq!(a.home_build, None);
         for (stage, home) in [
@@ -3320,6 +3332,7 @@ mod tests {
 
     #[test]
     fn durable_mission_status_updates_a_single_card() {
+        let _look = classic();
         let mut a = crate::test_agent();
         for (stage, label) in [
             ("queued", "App build queued"),
@@ -3340,6 +3353,7 @@ mod tests {
 
     #[test]
     fn send_handoff_submits_immediately_when_session_is_ready() {
+        let _look = classic();
         let mut a = crate::test_agent();
         let (phone_s, mut mac_s) = paired_sessions();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -3366,6 +3380,7 @@ mod tests {
 
     #[test]
     fn send_handoff_queues_while_connecting_and_flushes_when_session_comes_up() {
+        let _look = classic();
         let mut a = crate::test_agent();
         let (phone_s, mut mac_s) = paired_sessions();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -3394,6 +3409,7 @@ mod tests {
 
     #[test]
     fn send_handoff_ignores_empty_and_oversized_files() {
+        let _look = classic();
         let mut a = crate::test_agent();
         let (phone_s, _mac_s) = paired_sessions();
         let (tx, rx) = std::sync::mpsc::channel();
