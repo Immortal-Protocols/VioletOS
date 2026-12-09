@@ -788,6 +788,18 @@ impl Board {
         put(443, self.lit);
         // Word 444: the G Play's last backlight command: its level, done, the panel's ack/error.
         put(444, self.lit_dsi);
+        // Words 445-447: what the beam did to writes (display.rs BEAM_NONE, BEAM_LATE, BEAM_FORCED)
+        {
+            use core::sync::atomic::Ordering::Relaxed;
+            put(445, display::BEAM_NONE.load(Relaxed));
+            put(446, display::BEAM_LATE.load(Relaxed));
+            put(447, display::BEAM_FORCED.load(Relaxed));
+            #[cfg(fogona_beam)]
+            put(448, scan().code());
+            #[cfg(fogona_beam)]
+            #[cfg(fogona_beam)]
+            put(449, scan().regs.count_en << 16 | (mdss_r32(FG_INTF_1 + INTF_FRAME_LINE_COUNT_EN) & 0xffff));
+        }
         for (i, w) in d.comp.budget.words().iter().enumerate() {
             put(5 + i, *w);
         }

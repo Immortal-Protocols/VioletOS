@@ -178,9 +178,11 @@ pub fn timing(g: &Regs) -> Result<Timing, Refused> {
     if g.en & 1 == 0 {
         return Err(Refused::Off { en: g.en });
     }
-    if g.count_en & 2 == 0 {
-        return Err(Refused::NotCounting { count_en: g.count_en });
-    }
+    // (10 Dec, on the phone: FRAME_LINE_COUNT_EN reads 0 before and after it is written with 3, the
+    // supervisor's write at boot and Display's alike, so every write went out with no beam to race and
+    // fast scrolling tore) the enable is not read back on this engine: whether the line counter counts
+    // is what the burst and the probing find out (Stuck, Rate, Drift), not this bit
+    let _ = Refused::NotCounting { count_en: g.count_en };
     let htotal = g.hsync >> 16;
     if htotal <= 720 || htotal > 8192 || g.hsync & 0xffff >= htotal {
         return Err(Refused::Hsync { ctl: g.hsync });
@@ -458,6 +460,8 @@ pub struct Scanner {
     line: u32,
     moved: u64,
     anomalies: u32,
+    /// Why it was refused (`code`), 0 while it is not.
+    why: u8,
 }
 
 impl Default for Scanner {
@@ -474,7 +478,16 @@ impl Scanner {
             line: u32::MAX,
             moved: 0,
             anomalies: 0,
+            why: 0,
         }
+    }
+
+    /// For the phone's status page: 0 unprobed, 1 probing, 2 believed, 3 refused, and why it was
+    /// refused above (1 Off, 2 NotCounting, 3 Hsync, 4 Vsync, 5 Rows, 6 Stuck, 7 Range, 8 Backwards,
+    /// 9 Rate, 10 Drift, 11 Clock).
+    pub fn code(&self) -> u32 {
+        let state = match self.state { State::Unprobed { .. } => 0, State::Probing { .. } => 1, State::On { .. } => 2, State::Off => 3 };
+        state | (self.why as u32) << 8
     }
 
     pub fn on(&self) -> bool {
@@ -570,6 +583,19 @@ impl Scanner {
     }
 
     fn refuse(&mut self, e: Refused) -> (Option<Pos>, Event) {
+        self.why = match e {
+            Refused::Off { .. } => 1,
+            Refused::NotCounting { .. } => 2,
+            Refused::Hsync { .. } => 3,
+            Refused::Vsync { .. } => 4,
+            Refused::Rows { .. } => 5,
+            Refused::Stuck { .. } => 6,
+            Refused::Range { .. } => 7,
+            Refused::Backwards { .. } => 8,
+            Refused::Rate { .. } => 9,
+            Refused::Drift { .. } => 10,
+            Refused::Clock => 11,
+        };
         self.state = State::Off;
         (None, Event::Off(e))
     }

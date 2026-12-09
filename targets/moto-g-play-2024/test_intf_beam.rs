@@ -218,12 +218,12 @@ fn the_next_frame_is_fetched_from_where_the_registers_say() {
 }
 
 #[test]
-fn an_engine_that_is_off_not_counting_or_not_this_panel_is_refused() {
+fn an_engine_that_is_off_or_not_this_panel_is_refused() {
     let ok = Panel::icnl(60);
     assert!(matches!(timing(&Panel { en: 0, ..ok }.regs()), Err(Refused::Off { .. })));
-    assert!(matches!(timing(&Panel { count_en: 0, ..ok }.regs()), Err(Refused::NotCounting { .. })));
-    // Frames counted but not lines: no line counter.
-    assert!(matches!(timing(&Panel { count_en: 1, ..ok }.regs()), Err(Refused::NotCounting { .. })));
+    // (10 Dec, on the phone) FRAME_LINE_COUNT_EN reads 0 while the line counter counts: the bit is not
+    // what refuses it (a counter that does not move is Stuck in the probing)
+    assert!(timing(&Panel { count_en: 0, ..ok }.regs()).is_ok());
     let mut g = ok.regs();
     g.hsync = 0;
     assert!(matches!(timing(&g), Err(Refused::Hsync { .. })));

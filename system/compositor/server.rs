@@ -2442,7 +2442,11 @@ impl Display {
         }
         loop {
             let Some((l, _)) = hw.scan_line() else { return true };
-            if display::beam_fit(l, lines, line_ns, y0, y1, need).is_none() || hw.now_ns().saturating_sub(t) >= 2 * SPIN_NS {
+            if display::beam_fit(l, lines, line_ns, y0, y1, need).is_none() {
+                return true;
+            }
+            if hw.now_ns().saturating_sub(t) >= 2 * SPIN_NS {
+                display::BEAM_FORCED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                 return true;
             }
         }
