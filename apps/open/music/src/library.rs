@@ -92,6 +92,35 @@ pub fn toggle_favorite(tracks: &mut [Track], id: &str) -> Option<bool> {
     Some(tr.favorite)
 }
 
+/// (9 Dec, faceplate 8157a77) Favourites are kept as each title's `favorite`, in the library's
+/// index; this file says the owner has changed them (a heart touched in the player or on a row).
+pub const FAVOURITES_KEPT: &str = "/data/music/favourites.kept";
+
+/// Until the owner has touched a heart, Favourites holds what the design's first start holds
+/// (music.js `favs`: every thirteenth title of the library from its fifth, twelve titles).
+pub fn seed_favourites(tracks: &mut [Track]) {
+    if fs::metadata(FAVOURITES_KEPT).is_ok() {
+        return;
+    }
+    seed_favourites_into(tracks);
+}
+
+pub fn seed_favourites_into(tracks: &mut [Track]) {
+    for (n, song) in crate::synth::all().iter().enumerate() {
+        if n % 13 == 4 {
+            if let Some(t) = tracks.iter_mut().find(|t| t.id == song.id) {
+                t.favorite = true;
+            }
+        }
+    }
+}
+
+/// A heart was touched: from now on Favourites is the owner's own.
+pub fn keep_favourites() {
+    ensure_dirs();
+    let _ = fs::write(FAVOURITES_KEPT, b"kept\n");
+}
+
 pub fn scan_local_ids() -> HashSet<String> {
     let mut set = HashSet::new();
     let Ok(entries) = fs::read_dir(TRACKS_DIR) else { return set; };

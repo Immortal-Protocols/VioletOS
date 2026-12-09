@@ -1407,14 +1407,13 @@ impl Home {
                     canvas.round_rect(r, 16.0 * fp::SCALE, PRESSED);
                 }
                 crate::tile::draw_picture(canvas, &title, picture(&state.apps[i].name), 0, x + (w - 32.0) / 2.0, y + 6.0, 32.0, (fp::Hold::Centre, fp::Hold::Grid), INK, None);
-                canvas.set_clip(visible.intersect(r));
-                let tw = self.fonts.width(body, &title).min(w - 8.0);
-                self.fonts.label(canvas, body, &title, x + (w - tw) / 2.0, y + 6.0 + 32.0 + 10.0, INK);
-                canvas.set_clip(visible);
+                // (9 Dec, the owner: "long names … add … at the end") one line, cut with "…"
+                fp::parts::one_line_mid(canvas, &self.fonts, body, &title, x + 4.0, x + w - 4.0, y + 6.0 + 32.0 + 10.0, INK);
             } else {
                 canvas.round_rect(r, 23.0 * fp::SCALE, if pressed { 0xFFE8E8E8 } else { TILE });
                 crate::tile::draw_picture(canvas, &title, picture(&state.apps[i].name), 0, x + 20.0, y + (S_ROW_H - 32.0) / 2.0, 32.0, (fp::Hold::Centre, fp::Hold::Grid), INK, None);
-                self.fonts.label(canvas, body, &title, x + 20.0 + 32.0 + 14.0, y + (S_ROW_H - 20.0) / 2.0, INK);
+                // (one line, cut with "…" 12 before the chevron)
+                fp::parts::one_line(canvas, &self.fonts, body, &title, x + 20.0 + 32.0 + 14.0, y + (S_ROW_H - 20.0) / 2.0, w - 66.0 - 22.0 - 10.0 - 12.0, INK);
                 // the chevron, 10 x 16, 22 from the right
                 let (cx, cy) = (x + w - 22.0 - 10.0, y + S_ROW_H / 2.0);
                 canvas.line((cx + 2.0) * fp::SCALE, (cy - 6.0) * fp::SCALE, (cx + 8.0) * fp::SCALE, cy * fp::SCALE, 1.6 * fp::SCALE, CHEVRON);
@@ -1427,8 +1426,8 @@ impl Home {
             canvas.round_rect(k, 19.0 * fp::SCALE, if asked { 0xFF262626 } else { INK });
             let (x, y) = (k.x0 as f32 / fp::SCALE, k.y0 as f32 / fp::SCALE);
             let key_style = fp::Style { mono: false, size: 15.0, line: 20.0, weight: 400, tracking_em: 0.0, uppercase: false };
-            let words = format!("Ask the agent: {}", self.query.trim());
-            let tw = self.fonts.width(key_style, &words).min(DECK - 48.0 - 38.0);
+            let words = fp::parts::one_line_text(&self.fonts, key_style, &format!("Ask the agent: {}", self.query.trim()), DECK - 48.0 - 38.0);
+            let tw = self.fonts.width(key_style, &words);
             let left = x + (DECK - 28.0 - 10.0 - tw) / 2.0;
             fp::ring::draw(canvas, left + 14.0, y + S_KEY_H / 2.0, 28.0, fp::ring::Mode::Hand, self.motion_ms / 1000.0, 0xFFFFFFFF);
             canvas.set_clip(visible.intersect(k.inset(fp::px(20.0))));

@@ -130,6 +130,10 @@ pub enum Action {
     Back,
     /// Play a track of the list in view (its place in the list) and open the player.
     PlayRow(usize),
+    /// (Studio) Play a track found by the search (its id), its genre after it, and open the player.
+    PlayTrack(String),
+    /// (Studio) Play the favourites from the first, and open the player (Favourites' heart key).
+    PlayFavourites,
     /// Toggle favorite on a specific track ID (persisted + synced to Mac Locomo).
     ToggleFavorite(String),
     /// Toggle favorite on the currently playing track.
@@ -1329,7 +1333,7 @@ impl Music {
                     }
                     _ => self.set_typing(false),
                 }
-                if Self::studio() && *s.view != View::Generate && !matches!(hit, Hit::Row(_) | Hit::Back | Hit::Close | Hit::Mini | Hit::MiniKey | Hit::Play | Hit::Prev | Hit::Next) {
+                if Self::studio() && *s.view != View::Generate && !matches!(hit, Hit::Row(_) | Hit::Back | Hit::Close | Hit::Mini | Hit::MiniKey | Hit::Play | Hit::Prev | Hit::Next | Hit::PlayerHeart) {
                     asked.extend(self.s_action(hit, s));
                     return asked;
                 }
@@ -2422,9 +2426,11 @@ mod tests {
         // (it starts from under the edge: nothing has moved yet)
         assert_eq!((face.deck_row(), face.key_frame()), (707., (707., 81.)));
         face.keys.stand();
-        // (handoff/screens/notes-typing.json, 2 December: the key at 512, 48 high, 8 above the keyboard)
-        assert_eq!((keyboard::HEIGHT, face.deck_row(), face.key_frame()), (232., 512., (512., 48.)));
-        assert_eq!(face.list_frame(&scene(&first, &tracks, &[], None)).2 .1, 508.);
+        // (handoff/screens/notes-typing.json, 2 December: the key 48 high, 8 above the keyboard, at
+        // 512 then; 9 Dec the iPhone's keyboard (studio-port 5c9579f1) is lower, and the key with it)
+        let over = H - keyboard::HEIGHT - 8. - 48.;
+        assert_eq!((face.deck_row(), face.key_frame()), (over, (over, 48.)));
+        assert_eq!(face.list_frame(&scene(&first, &tracks, &[], None)).2 .1, over - 4.);
         let p = player();
         assert_eq!((p.plate, p.scale, p.keys, p.bar), (535., 603., 655., 740.));
         // the grille: 80 % of the smaller of the face's width less 24 and its height, in the middle
