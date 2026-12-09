@@ -27,7 +27,7 @@ mod prompt_type;
 pub use status_band::droplet::{self, Droplet};
 pub use status_band::edge::{self, Edge};
 pub use status_band::{paint_droplet, DOTS_ACCENT};
-pub use status_band::{band_ink, dots_box, droplet_row, paint_edge, paint_over, reach_columns, regrow, screen_share_lamp, LIGHT_INK, SCREEN_SHARE_PILL, SCREEN_SHARE_X0, SCREEN_SHARE_X1};
+pub use status_band::{luma, band_ink, dots_box, droplet_row, paint_edge, paint_over, reach_columns, regrow, screen_share_lamp, LIGHT_INK, SCREEN_SHARE_PILL, SCREEN_SHARE_X0, SCREEN_SHARE_X1};
 pub use status_band::{IslandView, PHASE_SPEAKING, PHASE_THINKING};
 #[allow(unused_imports)]
 pub use status_band::{battery_box, battery_box_in, BATTERY, LOW, ST_CHARGING, ST_LTE, ST_NO_SIM, STUDIO_INK};
@@ -492,6 +492,11 @@ pub fn band_system<B: Hardware>(p: &mut Pen<B>, mode: Mode, indicators: u32, sta
 fn band_studio<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32) {
     status_band::paint_over(p, status, indicators, &VoiceRender::ZERO, status_band::colors::INK_1, true);
     status_band::screen_share_lamp(p, indicators);
+}
+
+/// The soft edge under the band over a Studio app on a light ground (status_band::head_fade).
+pub fn head_fade<B: Hardware>(p: &mut Pen<B>, y: u32) {
+    status_band::head_fade(p, y);
 }
 
 /// The band over the app's own pixels: the time, the charge and the lamps in `ink`, an ink that

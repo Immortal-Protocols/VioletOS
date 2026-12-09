@@ -2632,6 +2632,10 @@ impl Display {
             return;
         }
         let band_row = y < j.band_rows;
+        // (a dark band ink: a light ground under it) the soft edge what scrolls goes under
+        if band_row && !self.edge_on && self.band.studio && ui::luma(j.ink) < 128 {
+            ui::head_fade(pen, y);
+        }
         if band_row && !self.edge_on {
             ui::paint_over(pen, self.band.status, self.band.indicators, &j.voice, j.ink, self.band.studio);
         } else if band_row {

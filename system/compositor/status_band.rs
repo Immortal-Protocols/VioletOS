@@ -447,7 +447,7 @@ fn ceil(v: f32) -> i32 {
     if (i as f32) < v { i + 1 } else { i }
 }
 
-fn luma(c: u32) -> u32 {
+pub fn luma(c: u32) -> u32 {
     (((c >> 16) & 255) * 3 + ((c >> 8) & 255) * 6 + (c & 255)) / 10
 }
 
@@ -455,6 +455,23 @@ pub(super) fn mix(a: u32, b: u32, t: f32) -> u32 {
     let t = (t.clamp(0.0, 1.0) * 256.0) as u32;
     let ch = |s: u32| ((((a >> s) & 255) * (256 - t) + ((b >> s) & 255) * t) >> 8) << s;
     0xff00_0000 | ch(16) | ch(8) | ch(0)
+}
+
+/// (9 Dec, night, the owner: "soft edges on the operating system level, so it works for all the apps,
+/// whatever new app is added"; "only on the top, slightly") what scrolls under the band fades into the
+/// ground before it reaches the screen's edge, in every Studio app on a light ground: row `y` of the band
+/// laid towards white, all of it at the top, nothing at the band's foot (an app's own head edge is white
+/// there already, so it shows no change). Laid each time the row is composed from the app's surface, so it
+/// is never laid twice.
+pub fn head_fade(p: &mut Pen<impl Hardware>, y: u32) {
+    let u = (y as f32 + 0.5) / BAND_H as f32;
+    if u >= 1.0 {
+        return;
+    }
+    let a = 0.94 * (1.0 - u) * (1.0 - u) * (1.0 + 2.0 * u); // eased out to nothing at the foot
+    for x in 0..W as i32 {
+        over(p, x, y as i32, 0x00ff_ffff, a);
+    }
 }
 
 /// Lay `color` over the pixel at (x, y) by `alpha`, inside the band.
