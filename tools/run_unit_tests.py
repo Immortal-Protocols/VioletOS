@@ -1315,7 +1315,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
         p = subprocess.run(
             [str(cargo_bin), "test", "--profile", "host-test", "--locked", *extra_args,
              "--target-dir", "../build/host-tests", "--no-run", "--message-format=json"],
-            cwd=REPO / "apps", env=dict(os.environ, RUSTC=str(rustc_bin.resolve())),
+            cwd=REPO / "apps", env=dict(os.environ, RUSTC=os.path.abspath(rustc_bin)),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         if p.returncode != 0:
@@ -1375,12 +1375,14 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
     dag.deferred_agent_exes = deferred_agent_exes
 
     # Other Cargo packages (`runtime/verify` and `tests/formal`).
-    rust_bin_dir = str(rustc_bin.resolve().parent)
+    # Use abspath (not resolve) so a rustup proxy symlink named `rustc` keeps its basename.
+    rustc_abs = Path(os.path.abspath(rustc_bin))
+    rust_bin_dir = str(rustc_abs.parent)
     cargo_env = {
-        "RUSTC": str(rustc_bin.resolve()),
+        "RUSTC": str(rustc_abs),
         "PATH": f"{rust_bin_dir}{os.pathsep}{os.environ.get('PATH', '')}",
     }
-    rustdoc_bin = rustc_bin.resolve().with_name("rustdoc")
+    rustdoc_bin = rustc_abs.with_name("rustdoc")
     if rustdoc_bin.exists():
         cargo_env["RUSTDOC"] = str(rustdoc_bin)
     dag.add(
@@ -1403,7 +1405,7 @@ def build_dag(jobs: int, rustc_bin: Path, cargo_bin: Path, cc_bin: str, cas: Com
     # AArch64 service cross-compilation & size checks.
     dag.add(
         "py:check_aarch64",
-        lambda: run_cmd([py, "services/check_aarch64.py", "--if-available"], env={"HOST_RUSTC": str(rustc_bin.resolve())}),
+        lambda: run_cmd([py, "services/check_aarch64.py", "--if-available"], env={"HOST_RUSTC": os.path.abspath(rustc_bin)}),
         priority=2,
     )
 
