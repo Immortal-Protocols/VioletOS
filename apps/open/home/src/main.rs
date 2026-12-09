@@ -455,9 +455,11 @@ fn move_tiles(c: &mut Canvas, home: &bento::Home, s: &ui::State, fonts: &Fonts, 
         // was in were copied up (or down) with the tiles, and showed it again and again on the
         // phone as Home scrolled. Its rows, and those it was copied into, are drawn anew
         if s.setup_shown() {
+            // (from the top of its backdrop, 8 pt over the card: the tiles come into view there)
             let card = bento::Home::setup_card_rect();
             let n = shift.abs();
-            foot = foot.union(Rect::new(0, (card.y0 - n).max(r.y0), r.x1, (card.y1 + n).min(r.y1)));
+            let top = card.y0 - violet::faceplate::px(8.0) - n;
+            foot = foot.union(Rect::new(0, top.max(r.y0), r.x1, r.y1));
         }
         for part in [strip, foot] {
             c.set_clip(part);
@@ -3476,6 +3478,45 @@ mod preview {
             let exact = c.px[band * W..].iter().zip(&fresh.px[band * W..]).filter(|(a, b)| a != b).count();
             println!("coast at {step} pt a frame: {exact} pixels differ, {differ} by more than two levels");
             assert!(differ <= 8 && exact <= 64, "{step} pt a frame: {exact} pixels differ, {differ} by more than two levels");
+        }
+    }
+
+    /// (9 Dec, on the phone: white bands through the tiles and the first-run card copied up the
+    /// screen as Home scrolled) the same coast in the phone's own look, Studio, with and without
+    /// the card at the foot: strip by strip it is Home drawn whole.
+    #[test]
+    fn a_coast_in_studio_on_the_phone_is_home_drawn_whole() {
+        use violet::{Canvas, Fonts, Rect, H, W};
+        let _look = violet::faceplate::look::hold_worn();
+        violet::faceplate::look::wear(violet::faceplate::look::settings_from(violet::faceplate::look::PHONE_BASE));
+        let fonts = Fonts::faceplate();
+        for setup in [ui::Setup::Ready, ui::Setup::Wifi] {
+            let mut s = many();
+            s.setup = setup;
+            let mut home = super::bento::Home::new();
+            home.arrange(&s.apps);
+            let max = home.max_scroll();
+            let whole = Rect::new(0, 0, W as i32, H as i32);
+            let band = violet::faceplate::px(violet::faceplate::tokens::device::HANDSET.safe_top) as usize;
+            for step in [4.0f32, 7.3, 12.5, -3.75, -9.0] {
+                let mut exact = if step > 0.0 { 0.0 } else { max };
+                home.scroll = super::bento::snap_within(exact, max);
+                let mut c = Canvas::new(W, H);
+                home.draw(&mut c, &fonts, &s, whole);
+                for _ in 0..40 {
+                    let was = home.scroll;
+                    exact = (exact + step).clamp(0.0, max);
+                    home.scroll = super::bento::snap_within(exact, max);
+                    super::move_tiles(&mut c, &home, &s, &fonts, was, false);
+                }
+                let mut fresh = Canvas::new(W, H);
+                home.draw(&mut fresh, &fonts, &s, whole);
+                let off = |a: u32, b: u32| [0, 8, 16].iter().any(|&k| (((a >> k) & 0xff) as i32 - ((b >> k) & 0xff) as i32).abs() > 2);
+                let rows: Vec<usize> = (band..H).filter(|&y| (0..W).any(|x| off(c.px[y * W + x], fresh.px[y * W + x]))).collect();
+                println!("studio coast, {setup:?}, {step} pt a frame: {} rows differ {:?} .. {:?}; card {:?}", rows.len(), rows.first(), rows.last(), super::bento::Home::setup_card_rect());
+                }
+                assert!(rows.len() <= 2, "{setup:?} {step} pt a frame: {} rows differ, first {:?}", rows.len(), &rows[..rows.len().min(12)]);
+            }
         }
     }
 
