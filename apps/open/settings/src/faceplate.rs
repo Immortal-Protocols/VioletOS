@@ -410,6 +410,8 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                 // (the review panel's, HANDOFF section 0: no page of the reference has them)
                 seg("agentShade", "The tone of its screen", None),
                 seg("recKeys", "Recorder keys", None),
+                // (9 Dec, the review panel's Status › Its picture) the build on Home
+                seg("buildIcon", "The build on Home", Some("While the Mac builds an app, the first tile on Home moves. Ring: the agent\u{2019}s ring drawn by a pen. Plant: a plant that grows.")),
             ]
         }
         // settings.js `colours`: the presets, the two ramps, what they are, keep and remove
@@ -2792,7 +2794,7 @@ mod tests {
         look::wear(Settings::default());
         let st = Status::default();
         let table: &[(Page, &[&str])] = &[
-            (Page::Look, &["look", "corner", "typeScale", "keys", "density", "tones", "fullIcon", "depth", "iconTheme", "pixelGrid", "notesIcon", "switchStyle", "agentForm", "agentDrop", "edgeRows", "agentShade", "recKeys"]),
+            (Page::Look, &["look", "corner", "typeScale", "keys", "density", "tones", "fullIcon", "depth", "iconTheme", "pixelGrid", "notesIcon", "switchStyle", "agentForm", "agentDrop", "edgeRows", "agentShade", "recKeys", "buildIcon"]),
             (Page::Colours, &["presets", "ground", "box"]),
             (Page::Display, &["appearance", "theme"]),
             (Page::Home, &["home", "searchBar", "topEdge", "dots", "join", "icons", "motion", "searchMove"]),
