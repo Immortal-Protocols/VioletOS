@@ -480,7 +480,7 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                 ]
             };
             vec![
-                rows(None, vec![(Row::new("Agent").caption("Answers when the power key is pressed twice"), Act::None)]),
+                rows(None, vec![(Row::new("Agent").caption("Answers when the power key is held"), Act::None)]),
                 lit(Some("Your Mac"), mac),
                 rows(Some("Screen sharing"), vec![(
                     Row::new("Allow screen access")
@@ -495,7 +495,7 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
                 Part::Rows {
                     lamps: Vec::new(),
                     label: Some("Summon"),
-                    rows: vec![info("Power key", "press twice"), info("Send it away", "press twice again"), (Row::new("Try it now"), Act::TryAgent)],
+                    rows: vec![info("Power key", "hold"), info("Send it away", "swipe up from the foot"), info("Power off", "press twice"), (Row::new("Try it now"), Act::TryAgent)],
                 },
                 seg("agentLook", "Its voice is drawn as", Some("The agent is orange, at the left of the band. Your own voice is ink, at the right.")),
             ]

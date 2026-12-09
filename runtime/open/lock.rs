@@ -7,20 +7,21 @@
 pub enum Press {
     /// Turn the screen off (and lock), or back on.
     Short,
-    /// Two quick presses: start or end the live Agent voice call.
+    /// Two quick presses: show the power sheet (9 Dec; before, the Agent call).
     Double,
-    /// Held: show the power sheet.
+    /// Held LONG_NS: start the live Agent voice call, at that moment (9 Dec; before, the power sheet).
     Long,
 }
 
-pub const DOUBLE_NS: u64 = 350_000_000;
-pub const LONG_NS: u64 = 800_000_000;
+/// os/interactions.js powerKey: `double` 0.32 s, `hold` 0.42 s.
+pub const DOUBLE_NS: u64 = 320_000_000;
+pub const LONG_NS: u64 = 420_000_000;
 
 /// The power key, from polled samples. With the screen off a press acts as
 /// the key goes down, so the screen wakes at once; with it on, a short press
 /// waits briefly (DOUBLE_NS) after release so a second press triggers Double
-/// (toggling the Agent call) instead of sleeping, while holding the key shows
-/// the power sheet.
+/// (the power sheet) instead of sleeping, while holding the key starts the
+/// Agent call.
 #[derive(Default)]
 pub struct Key {
     seen: bool,
@@ -141,9 +142,9 @@ mod tests {
         assert_eq!(k.update(true, 0, 40 * MS, true), None);
         assert_eq!(k.update(true, 0, 80 * MS, true), None);
         assert_eq!(k.update(false, 0, 120 * MS, true), None);
-        assert_eq!(k.update(false, 0, 440 * MS, true), None);
-        assert_eq!(k.update(false, 0, 480 * MS, true), Some(Press::Short));
-        assert_eq!(k.update(false, 0, 520 * MS, true), None);
+        assert_eq!(k.update(false, 0, 430 * MS, true), None);
+        assert_eq!(k.update(false, 0, 440 * MS, true), Some(Press::Short));
+        assert_eq!(k.update(false, 0, 480 * MS, true), None);
     }
 
     #[test]
@@ -185,11 +186,11 @@ mod tests {
         let mut k = Key::default();
         k.update(false, 0, 0, true);
         assert_eq!(k.update(true, 0, 0, true), None);
-        assert_eq!(k.update(true, 0, 799 * MS, true), None);
-        assert_eq!(k.update(true, 0, 800 * MS, true), Some(Press::Long));
+        assert_eq!(k.update(true, 0, 419 * MS, true), None);
+        assert_eq!(k.update(true, 0, 420 * MS, true), Some(Press::Long));
         assert_eq!(k.update(true, 0, 3000 * MS, true), None);
         assert_eq!(k.update(false, 0, 3100 * MS, true), None);
-        // Held from off: wake, then the sheet.
+        // Held from off: wake, then the agent.
         assert_eq!(k.update(true, 0, 4000 * MS, false), Some(Press::Short));
         assert_eq!(k.update(true, 0, 4900 * MS, true), Some(Press::Long));
         assert_eq!(k.update(false, 0, 5000 * MS, true), None);

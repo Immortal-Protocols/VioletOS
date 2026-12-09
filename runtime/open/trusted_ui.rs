@@ -753,6 +753,14 @@ impl Runtime {
         self.dispatch_voice_action(now, VoiceAction::ToggleStop, "power double")
     }
 
+    /// The power key held: start the live Agent voice call; if it is on already, leave it on.
+    pub fn summon_agent_voice_call(&mut self, now: u64) -> &'static str {
+        if st().voice.active {
+            return "talk";
+        }
+        self.dispatch_voice_action(now, VoiceAction::ToggleStop, "power hold")
+    }
+
     /// The island in Display's band (Faceplate 0.22): its tone r, g, b and a byte of its
     /// version (bits 3-5: 1 word, 2 tab, 3 hidden, 4 line; 0 none), whether the agent has
     /// answered (bit 2) and its phase (bits 0-1: listening, thinking, speaking). The agent's
