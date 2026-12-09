@@ -296,6 +296,16 @@ pub mod resize {
     pub const KEY: &str = "press";
     pub const PULSE: f32 = 1.3;
 }
+pub mod calculator {
+    #[allow(unused_imports)]
+    use super::*;
+    pub mod signs {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const OPERATORS: f32 = 24.0;
+        pub const MODIFIERS: f32 = 20.0;
+    }
+}
 pub mod first_run {
     #[allow(unused_imports)]
     use super::*;
