@@ -1180,32 +1180,7 @@ fn main() {
                 violet::haptic("tick");
                 let name = m.name.clone();
                 match hit {
-                    // another size: the tile keeps its place, the others are pushed down or let
-                    // up, and all of them glide there under the menu, which closes a moment after
-                    hold::Hit::Size(size) if size != m.size => {
-                        m.size = size;
-                        m.paint(&home.fonts);
-                        let from = home.rects(&s.apps);
-                        let top = m.tile.y0;
-                        home.resize_in_place(&s.apps, &name, size);
-                        if let Err(err) = home.layout.save() { println!("home: layout save: {err}") }
-                        s.apps = home.layout.visible(&installed, visit);
-                        home.arrange(&s.apps);
-                        if let Some(r) = s.apps.iter().position(|a| a.name == name).and_then(|j| home.tile_rect(j)) {
-                            if r.y0 != top {
-                                home.scroll = bento::snap_within(home.scroll + (r.y0 - top) as f32 / violet::faceplate::SCALE, home.max_scroll());
-                                grid.set(home.scroll);
-                            }
-                        }
-                        m.tile_shown = false;
-                        let mut still = stage.screen();
-                        still.copy_rows(&m.base, tiles.y0, tiles.y1);
-                        let rects = from.clone();
-                        resized = Some(glide::Glide::start(&home, &s, &fonts, &mut stage, tiles, from, None, Some(glide::Still { canvas: still, rects }), None, now));
-                        m.close_after(now, 0.26);
-                    }
-                    hold::Hit::Size(_) => m.close(now),
-                    hold::Hit::Rename | hold::Hit::Edit | hold::Hit::Remove => {
+                    hold::Hit::Rename | hold::Hit::Edit => {
                         // the menu goes at once: Home as it stood, the tile at rest
                         let Some(m) = hold.take() else { continue };
                         c.copy_rows(&m.base, 0, c.h as i32);
@@ -1226,21 +1201,6 @@ fn main() {
                                 renaming = Some(r);
                             }
                             hold::Hit::Edit => edit_now = true,
-                            _ => {
-                                let from = home.rects(&s.apps);
-                                home.layout.take_off(&name);
-                                if let Err(err) = home.layout.save() { println!("home: layout save: {err}") }
-                                s.apps = home.layout.visible(&installed, visit);
-                                home.arrange(&s.apps);
-                                if s.apps.iter().any(|a| a.name == name) {
-                                    show(&mut c, &mut screen, m.tile, &home, &s);
-                                } else {
-                                    let mut still = stage.screen();
-                                    still.copy_rows(&c, tiles.y0, tiles.y1);
-                                    let rects = from.clone();
-                                    resized = Some(glide::Glide::start(&home, &s, &fonts, &mut stage, tiles, from, None, Some(glide::Still { canvas: still, rects }), None, now));
-                                }
-                            }
                         }
                         let all = c.bounds();
                         show(&mut c, &mut screen, all, &home, &s);
