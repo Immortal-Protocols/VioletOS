@@ -155,6 +155,8 @@ struct Cellular {
     ps_attached: bool,
     roaming: bool,
     slot_present: bool,
+    /// The modem has read the card's status (CELL_FLAG_SIM_KNOWN): sim_state 0 is then no SIM.
+    sim_known: bool,
     sim_state: u8,
     state: u8,
     rat: u8,
@@ -198,6 +200,7 @@ impl Default for Cellular {
             ps_attached: false,
             roaming: false,
             slot_present: false,
+            sim_known: false,
             sim_state: 0,
             state: 0,
             rat: 0,
@@ -905,6 +908,10 @@ impl Wifi {
     #[cfg(all(not(test), target_arch = "arm"))]
     pub(super) fn cell_band_bits(&self) -> u32 { 0 }
 
+    /// The band's "LTE" and "No SIM" (status_band.rs): no cellular on this system.
+    #[cfg(all(not(test), target_arch = "arm"))]
+    pub(super) fn cell_band_words(&self) -> u32 { 0 }
+
     #[cfg(all(not(test), target_arch = "arm"))]
     fn tick_cellular(&mut self, _fs: &Files, _now: u64) {}
 
@@ -934,6 +941,22 @@ impl Wifi {
         } else {
             0
         }
+    }
+
+    /// The band's words for the mobile network (protocol.rs BAND_*, status_band.rs): "LTE" while
+    /// the data goes over it (a bearer up on LTE and no Wi-Fi linked: Faceplate bars.js `net`),
+    /// "No SIM" when the radio is on, has read the card's status and found none (`nosim`).
+    pub(super) fn cell_band_words(&self) -> u32 {
+        if !self.cell.available || !self.cell.enabled {
+            return 0;
+        }
+        if self.cell.sim_known && self.cell.sim_state == 0 {
+            return BAND_NO_SIM;
+        }
+        if self.cell.wds_up != 0 && self.cell.rat == 8 && !self.linked() {
+            return BAND_LTE;
+        }
+        0
     }
 
     fn apply_cell_page0(&mut self, r0: &Message) -> bool {
@@ -968,6 +991,7 @@ impl Wifi {
         self.cell.rat = ((r0.value >> 22) & 0xf) as u8;
         self.cell.roaming = r0.value & (1 << 26) != 0;
         self.cell.slot_present = r0.value & (1 << 27) != 0;
+        self.cell.sim_known = r0.value & CELL_FLAG_SIM_KNOWN != 0;
         self.cell.rsrp_dbm = (r0.arg & 0xffff) as i16;
         self.cell.mtu = (r0.arg >> 16) as u16;
         self.cell.mcc = [r0.data[0], r0.data[1], r0.data[2], 0];
@@ -1464,6 +1488,38 @@ mod cell_tests {
         assert_eq!(w.cell_band_bits(), 5);
         w.cell.enabled = false;
         assert_eq!(w.cell_band_bits(), 0);
+    }
+
+    #[test]
+    fn cell_band_words_say_lte_only_over_mobile_data_and_no_sim_only_once_the_card_is_read() {
+        let mut w = Wifi::default();
+        // the radio on, no card read yet: nothing (not "No SIM" while the modem starts)
+        let mut page = Message::result(CELL_FLAG_AVAILABLE | CELL_FLAG_ENABLED);
+        assert!(w.apply_cell_page0(&page));
+        assert_eq!(w.cell_band_words(), 0);
+        // the card's status read, none in the slot
+        page.value |= CELL_FLAG_SIM_KNOWN;
+        assert!(w.apply_cell_page0(&page));
+        assert_eq!(w.cell_band_words(), BAND_NO_SIM);
+        // cellular turned off: the band says nothing of it
+        w.cell.enabled = false;
+        assert_eq!(w.cell_band_words(), 0);
+        // a SIM, registered on LTE, its bearer up: LTE
+        let page = Message::result(CELL_FLAG_AVAILABLE | CELL_FLAG_ENABLED | CELL_FLAG_SIM_KNOWN | CELL_FLAG_NAS_REG | CELL_FLAG_WDS_V4 | (8 << 22) | (4 << 4) | 4);
+        assert!(w.apply_cell_page0(&page));
+        assert_eq!(w.cell_band_words(), BAND_LTE);
+        assert_eq!(w.cell_band_bits(), 5);
+        // Wi-Fi carries the data: the bars stay, the word goes
+        w.connected = 1;
+        assert_eq!(w.cell_band_words(), 0);
+        assert_eq!(w.cell_band_bits(), 5);
+        // no bearer, or not LTE: no word
+        w.connected = 0;
+        w.cell.wds_up = 0;
+        assert_eq!(w.cell_band_words(), 0);
+        w.cell.wds_up = 1;
+        w.cell.rat = 5;
+        assert_eq!(w.cell_band_words(), 0);
     }
 
     #[test]

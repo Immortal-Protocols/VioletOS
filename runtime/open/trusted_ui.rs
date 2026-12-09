@@ -93,6 +93,10 @@ struct State {
     battery_present: bool,
     /// Its charge, percent (the band's battery pill prints it: bars.js `.bat`).
     battery_percent: u32,
+    /// The charger's state (Power's POWER_INFO), read every CHARGE_EVERY_NS: on a charger,
+    /// charging or full, the band's battery has its bolt.
+    charge_checked: Option<u64>,
+    charging: bool,
     synced_ns: u64,
     /// The screen is off (power.rs): Display locks.
     asleep: bool,
@@ -128,6 +132,8 @@ fn st() -> &'static mut State {
             battery_checked: None,
             battery_present: false,
             battery_percent: 0,
+            charge_checked: None,
+            charging: false,
             synced_ns: 0,
             asleep: false,
             usb: false,
@@ -343,11 +349,17 @@ fn demo_wave(ms: u64, period: u64) -> f32 {
 
 /// The band's status word (system/compositor/status_band.rs `paint_over`): bit 31 valid, bits
 /// 0..16 the minute of the day, 16 Wi-Fi linked, 17 a battery, 18..25 its charge in percent,
-/// 25..28 cellular signal state/bars (`0` hidden, `1..=5` = 0..4 bars lit).
-fn band_status(minute: u32, wifi: bool, cell: u32, battery: bool, percent: u32) -> u32 {
+/// 25..28 cellular signal state/bars (`0` hidden, `1..=5` = 0..4 bars lit), and `words`: BAND_LTE,
+/// BAND_NO_SIM (wifi.rs `cell_band_words`) and BAND_CHARGING (protocol.rs).
+fn band_status(minute: u32, wifi: bool, cell: u32, battery: bool, percent: u32, words: u32) -> u32 {
     let charge = if battery { percent.min(100) << 18 } else { 0 };
-    (1 << 31) | (minute & 0xffff) | (wifi as u32) << 16 | (battery as u32) << 17 | charge | ((cell & 7) << 25)
+    let words = words & (BAND_LTE | BAND_NO_SIM | if battery { BAND_CHARGING } else { 0 });
+    (1 << 31) | (minute & 0xffff) | (wifi as u32) << 16 | (battery as u32) << 17 | charge | ((cell & 7) << 25) | words
 }
+
+/// How often the band asks Power whether the phone is on its charger: a cable put in shows its
+/// bolt within this long.
+const CHARGE_EVERY_NS: u64 = 5_000_000_000;
 
 /// Pack `(VOICE_* flags, out_u8, in_u8)` for `SCREEN_SYNC` request `tail[4..7]`.
 fn voice_pack(now: u64) -> (u8, u8, u8) {
@@ -531,6 +543,13 @@ impl Runtime {
             st().battery_present = battery.op == OK && battery.value <= 100;
             st().battery_percent = if st().battery_present { battery.value } else { 0 };
         }
+        if st().charge_checked.is_none_or(|t| now.saturating_sub(t) >= CHARGE_EVERY_NS) {
+            // POWER_INFO's tail word 0: the charger's state in its low four bits
+            let info = super::request_with(GET, POWER, POWER_INFO, 0);
+            let state = u32::from_le_bytes([info.tail[0], info.tail[1], info.tail[2], info.tail[3]]) & 0xf;
+            st().charge_checked = Some(now);
+            st().charging = info.op == OK && matches!(state, POWER_CHARGE_CHARGING | POWER_CHARGE_FULL);
+        }
         if st().time_city.is_none() {
             st().time_city = Some(self.setting("time.city").and_then(|v| v.trim().parse().ok()).unwrap_or(0));
         }
@@ -539,7 +558,8 @@ impl Runtime {
         }
         let utc_secs = (super::timesync::wall_ns(now) / 1_000_000_000) as i64;
         let minute = super::tz::band_minute(utc_secs, st().time_city.unwrap_or(0), st().time_24h.unwrap_or(false));
-        let status = band_status(minute, self.wifi.linked(), self.wifi.cell_band_bits(), st().battery_present, st().battery_percent);
+        let words = self.wifi.cell_band_words() | if st().charging { BAND_CHARGING } else { 0 };
+        let status = band_status(minute, self.wifi.linked(), self.wifi.cell_band_bits(), st().battery_present, st().battery_percent, words);
         let island = self.island_word(now, v_flags & VOICE_ACTIVE != 0);
         if st().drop_top.is_none() {
             let is = |key, value| self.setting(key).is_some_and(|v| v.trim() == value) as u8;
