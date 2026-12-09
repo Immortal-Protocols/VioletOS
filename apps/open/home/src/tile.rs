@@ -44,6 +44,11 @@ pub fn picture_side(width: usize, height: usize) -> f32 {
     }
 }
 
+/// How far in a tile's name and picture stand: Studio sets them 24 in (`--fp-pad-lg: 24px`).
+pub fn pad() -> f32 {
+    if fp::look().settings.studio() { 24.0 } else { layout::PAD_LG }
+}
+
 /// The fill and the print of a tile.
 pub fn tones(lead: bool, pressed: bool) -> (Color, Color) {
     let boxes = &fp::look().boxes;
@@ -143,12 +148,15 @@ fn draw_tile(canvas: &mut Canvas, fonts: &Typography, r: Rect, (width, height): 
     // (8 Dec) Studio sets a tile's name and picture 24 in (`--fp-pad-lg: 24px`), and its picture half
     // way from the name's grey to the ink (faceplate os/looks.css, the owner: "slightly darker")
     let studio = fp::look().settings.studio();
-    let pad = if studio { 24.0 } else { layout::PAD_LG };
+    let pad = pad();
     let pic_ink = if studio && !face.lead { violet::canvas::mix(ink, boxes.ink_1, 0.5) } else { ink };
     // optical alignment: on a tile the picture meets the left and the bottom edge of
     // the padding box by what is lit in it; in a row the right edge and the middle
+    // (9 Dec: in Studio a row's picture is centred on a device pixel, as the page centres it: 404.5
+    // on Home, not 405)
+    let middle = if studio { ((h - side) / 2.0 * fp::SCALE).round() / fp::SCALE } else { ((h - side) / 2.0).round() };
     let (pic_x, pic_y, hold) = if bar {
-        (x + w - pad - side, y + ((h - side) / 2.0).round(), (fp::Hold::End, fp::Hold::Centre))
+        (x + w - pad - side, y + middle, (fp::Hold::End, fp::Hold::Centre))
     } else {
         (x + pad, y + h - pad - side, (fp::Hold::Start, fp::Hold::End))
     };
