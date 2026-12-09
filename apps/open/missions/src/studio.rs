@@ -88,6 +88,8 @@ const PERSON_LINE_TOP: f32 = PERSON_NAME_TOP + 22.0 + 6.0;
 const PERSON_DROP: f32 = PERSON_LINE_TOP + 20.0 + 40.0 - FIGURE_TOP;
 /// The one key at the foot of a page that has one (Back to the leaderboard, Back to Missions).
 const KEY_TOP: f32 = 800.0 - studio::FOOT_BOTTOM - KEY_H;
+/// (9 Dec) The leaderboard's Retry: under its words (the figure's place and the line under it).
+const RETRY_TOP: f32 = 262.0;
 
 /// The one plain size, 14/20. The reference sets it at -0.008 em in Inter Variable (whose
 /// text cut is a little narrower than the static Inter here); -0.0095 lands its lines' ends
@@ -186,6 +188,8 @@ enum Hit {
     Person(usize),
     /// On your own page: Change your GitHub name.
     ChangeName,
+    /// (9 Dec) The leaderboard could not be fetched: fetch it again.
+    Retry,
 }
 
 enum Body {
@@ -505,7 +509,14 @@ impl App {
                 (Some(e), false) => e.clone(),
                 (None, false) => "no one is on the leaderboard yet".to_string(),
             };
-            return Page::new(f, "Leaderboard".into(), ("\u{2013}".into(), ""), say, FOOT).end();
+            let failed = self.board_error.is_some() && !self.board_loading;
+            let mut p = Page::new(f, "Leaderboard".into(), ("\u{2013}".into(), ""), say, FOOT);
+            if failed {
+                // (9 Dec, the owner's phone: the words said "tap Retry" and there was nothing to
+                // tap) the key the words ask for, under them, a white one as Not now
+                p.keys.push(Key { y: RETRY_TOP, word: "Retry", dark: false, ring: false, hit: Hit::Retry });
+            }
+            return p.end();
         }
         if self.github.is_empty() {
             // (8 Dec) without your GitHub name: the leader at the top, and the fourth row a field
@@ -989,6 +1000,10 @@ impl App {
             }
             // (the invitation sheet and the field you type your name in are not built yet: the
             // design's Change your GitHub name opens that field's sheet, `askName`)
+            Hit::Retry => {
+                fp::feel::haptic("tick");
+                Some(Ask::Retry)
+            }
             Hit::Join | Hit::ChangeName => {
                 fp::feel::haptic("tick");
                 None
@@ -1019,6 +1034,8 @@ enum Ask {
     Agent(u64),
     /// Open Violet: the agent, as it is (a mission already being built).
     OpenAgent,
+    /// Fetch the leaderboard again.
+    Retry,
 }
 
 /// A place on the board as words (missions.js `place2`): first, second, third, then 4th, 5th …
@@ -1342,6 +1359,11 @@ pub fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, live: &mut
                             app.sync(&live.state);
                             app.fit(&f);
                         }
+                    }
+                    Some(Ask::Retry) => {
+                        live.handle_action(Action::RefreshBoard);
+                        app.sync(&live.state);
+                        app.fit(&f);
                     }
                     Some(Ask::OpenAgent) => {
                         // (as the build on Home opens it: `open /apps/agent`)
