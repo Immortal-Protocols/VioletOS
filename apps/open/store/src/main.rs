@@ -537,7 +537,8 @@ struct Store {
     shot: Option<Canvas>,
     /// A game that has arrived is in the Arcade, and a notice says so: its name, and its way
     /// in and out (it drops in on the glide and goes back up, as every notice does).
-    notice: Option<(String, parts::Dropping)>,
+    /// a notice from the top: its first words (strong), the rest, and its movement
+    notice: Option<(String, String, parts::Dropping)>,
 }
 
 impl Store {
@@ -725,8 +726,8 @@ impl Store {
             self.downloading.remove(&key);
             // a game goes to the Arcade (round 25); the Arcade holds it from here
             if let Some(game) = self.entries.iter().find(|e| e.key == key && e.game()) {
-                let was = self.notice.take().map(|(_, n)| n);
-                self.notice = Some((game.title.clone(), parts::Dropping::new(NOTICE, was, Instant::now())));
+                let was = self.notice.take().map(|(_, _, n)| n);
+                self.notice = Some((game.title.clone(), "is in the Arcade".into(), parts::Dropping::new(NOTICE, was, Instant::now())));
             }
             self.landed.insert(key, Instant::now());
         }
@@ -1163,7 +1164,7 @@ impl Store {
         match fp::ask_agent(request) {
             Ok(()) => true,
             Err(_) => {
-                self.message = "Couldn’t open the agent".into();
+                self.tell("Couldn’t open the agent");
                 false
             }
         }
@@ -1172,7 +1173,7 @@ impl Store {
     fn open(&mut self, id: &str) {
         let _ = violet::sys(&format!("set home.restore {id}"));
         if fp::request_open(id).is_err() {
-            self.message = "Couldn’t open this application".into()
+            self.tell("Couldn’t open this application")
         }
     }
 
@@ -1358,7 +1359,7 @@ impl Store {
                             self.entries = catalog(&self.remote);
                         }
                     } else if !mine_page(&entry.id) {
-                        self.message = "Couldn’t open My Violet".into();
+                        self.tell("Couldn’t open My Violet");
                     }
                     return;
                 }
@@ -1751,15 +1752,15 @@ impl Store {
             self.page = None;
         }
         // the notice moves only on its way in and out: standing, it asks for no frames
-        if let Some((_, notice)) = self.notice.as_mut() {
+        if let Some((_, _, notice)) = self.notice.as_mut() {
             notice.step(now, held_ms().is_some());
         }
-        let gone = self.notice.as_ref().is_some_and(|(_, n)| n.gone());
+        let gone = self.notice.as_ref().is_some_and(|(_, _, n)| n.gone());
         if gone {
             self.notice = None;
         }
         // (and the frame it has gone in, drawn without it)
-        let noticing = gone || self.notice.as_ref().is_some_and(|(_, n)| n.moving());
+        let noticing = gone || self.notice.as_ref().is_some_and(|(_, _, n)| n.moving());
         let clocks = held_ms().is_none() && (!self.fetching.is_empty() || !self.landed.is_empty() || self.building.is_some());
         // (a key on its way down or back, drawn where its spring has it)
         let pressing = self.presses.moving();
@@ -1894,7 +1895,7 @@ impl Store {
         let now = Instant::now();
         let keys = self.keyboard.next_tick().filter(|_| self.typing.is_some()).map(|at| at.saturating_duration_since(now));
         // a notice that stands wakes the screen when it is time for it to go
-        let notice = self.notice.as_ref().and_then(|(_, n)| n.due(now)).filter(|_| held_ms().is_none());
+        let notice = self.notice.as_ref().and_then(|(_, _, n)| n.due(now)).filter(|_| held_ms().is_none());
         let worker = (self.refreshing || !self.downloading.is_empty()).then_some(Duration::from_millis(60));
         // a press held back in the list, or a quick tap waiting for its flash to be over
         let held = self.held.wait(now);
@@ -2375,6 +2376,18 @@ impl Store {
         reach
     }
 
+    /// (9 Dec, night, the owner: "redesign the Couldn't open My Violet pop-up") in Studio what could not
+    /// be done comes down from the top as the system's notice and leaves again (the Arcade's notice,
+    /// parts::notice); the classic look keeps its line at the foot.
+    fn tell(&mut self, words: &str) {
+        if fp::studio::on() {
+            let was = self.notice.take().map(|(_, _, n)| n);
+            self.notice = Some((words.to_string(), String::new(), parts::Dropping::new(NOTICE, was, Instant::now())));
+        } else {
+            self.message = words.into();
+        }
+    }
+
     /// Something could not be done: said on the strong surface, its foot at `foot`.
     fn draw_message(&self, cv: &mut Canvas, f: &Typography, foot: f32) {
         let (h, label) = (size::CONTROL_MD, fp::t().label);
@@ -2392,8 +2405,8 @@ impl Store {
             self.presses.let_go();
         }
         self.draw_screen(cv, f, old);
-        if let Some((name, n)) = &self.notice {
-            parts::notice(cv, f, name, "is in the Arcade", None, false, n.top());
+        if let Some((name, rest, n)) = &self.notice {
+            parts::notice(cv, f, name, rest, None, false, n.top());
         }
     }
 
@@ -3093,9 +3106,9 @@ mod tests {
             s.entries[i].installed = true;
         }
         s.arrivals();
-        assert_eq!(s.notice.as_ref().map(|(name, _)| name.as_str()), Some("Moon Lander"));
+        assert_eq!(s.notice.as_ref().map(|(name, _, _)| name.as_str()), Some("Moon Lander"));
         // it drops in from above on the glide, and standing it asks for no frames
-        let n = s.notice.as_ref().unwrap().1;
+        let n = s.notice.as_ref().unwrap().2;
         assert!(n.moving() && n.top() < parts::NOTICE_TOP);
         // nothing is said of Weather: on the handset Home shows only what is built for it
         s.notice = None;
