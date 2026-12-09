@@ -278,6 +278,8 @@ pub fn run() -> ! {
             #[cfg(fogona_power)]
             (3,POWER,GET) if m.value == POWER_HAPTIC => board.motor_status(),
             #[cfg(fogona_power)]
+            (3,POWER,GET) if m.value == POWER_HAPTIC | 1 => board.motor_table(),
+            #[cfg(fogona_power)]
             (0,0x4062,EXECUTE) if m.value == 1 => power_backend::prepare_bootloader(),
             #[cfg(moto_board)]
             (21,0x4057,EXECUTE) => power_backend::usb_supply(),

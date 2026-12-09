@@ -52,22 +52,43 @@ pub fn prepare_bootloader() -> Message {
 }
 
 // ---------- The vibration motor: PM6125 GPIO9 switches its LDO ----------
-// The decisions (the gate, the steps) are services/power/motor.rs's.
+// The decisions (the gate, the set-up, the level, the steps as this motor
+// plays them) are services/power/motor.rs's. Once set up, the motor is
+// switched by one write: GPIO9's level (DIG_OUT_SOURCE_CTL bit 7).
 
 /// APID 0x80's observer channel; each APID's is 0x80 bytes on (PON 0x8e at
 /// 0x0900_0700, GPIO5 0x98 at 0x0900_0c00), APIDs 0x80..=0x9f in this page.
 const OBSERVER: usize = 0x0900_0000;
-/// EE0's write channel for APID 0x9c (phys 0x027c0000, fogona_supervisor.h).
+/// APID 0x20's observer channel, the same way: APIDs 0x20..=0x3f, PM6125
+/// GPIO9 (motor::MOTOR, 0x2f) at 0x0901_d780 (phys 0x03e01000, read-only,
+/// fogona_supervisor.h).
+const OBSERVER_20: usize = 0x0901_d000;
+/// EE0's write channel for motor::MOTOR, APID 0x2f (phys 0x01e00000 +
+/// 0x10000 * 0x2f = 0x020f0000, fogona_supervisor.h).
 const MOTOR_WRITE: usize = 0x0901_b000;
+const _: () = assert!(motor::MOTOR == 0x2f, "the pages mapped (fogona_supervisor.h) are APID 0x2f's");
+/// The SPMI arbiter's core page, mapped read-only (phys 0x01c40000,
+/// fogona_supervisor.h): its version, its APID count and the APID-to-PPID
+/// table (motor.rs `Arbiter`).
+const ARBITER_CORE: usize = 0x0901_c000;
 
-fn observer_apid(apid: u8, register: u8) -> Option<u8> {
-    if !(0x80..=0x9f).contains(&apid) {
+/// A word of the arbiter's core page (offsets in the page, whole words).
+fn arbiter_read(offset: u16) -> Option<u32> {
+    if offset >= 0x1000 || offset % 4 != 0 {
         return None;
     }
-    observer_read(OBSERVER + usize::from(apid - 0x80) * 0x80, register)
+    Some(unsafe { ((ARBITER_CORE + usize::from(offset)) as *const u32).read_volatile() })
 }
 
-/// EXT_WRITEL of one byte on APID 0x9c's channel (as `pon_write`): the
+fn observer_apid(apid: u8, register: u8) -> Option<u8> {
+    match apid {
+        0x80..=0x9f => observer_read(OBSERVER + usize::from(apid - 0x80) * 0x80, register),
+        0x20..=0x3f => observer_read(OBSERVER_20 + usize::from(apid - 0x20) * 0x80, register),
+        _ => None,
+    }
+}
+
+/// EXT_WRITEL of one byte on motor::MOTOR's channel (as `pon_write`): the
 /// arbiter's status (1 done, 2 failed, 4 denied, 8 dropped; 0 no answer).
 /// Only ever called through motor.rs `bring_up` (behind its gate) and,
 /// once that found the motor ready, by `Motor::set`.
@@ -103,10 +124,12 @@ struct Motor {
 }
 
 impl Motor {
-    /// Every boot: the reads, the gate, and only then the motor set off and
-    /// enabled, each register read back (motor.rs `bring_up`).
+    /// Every boot: the reads (the arbiter's table among them), the gate, and
+    /// only then GPIO9 set up as the
+    /// stock kernel leaves it (level low, a digital output, enabled), each
+    /// register read back before the next is written (motor.rs `bring_up`).
     fn start() -> Self {
-        let s = motor::bring_up(observer_apid, motor_write);
+        let s = motor::bring_up(observer_apid, arbiter_read, motor_write);
         Self { survey: s.survey, refusal: s.refusal, state: s.state, player: motor::Player::new(), stuck: 0 }
     }
 
@@ -151,12 +174,14 @@ impl Motor {
 
 impl Hardware {
     /// EXECUTE POWER_HAPTIC|count (protocol.rs): the pattern starts before
-    /// the reply. `live`: the timekeeper wakes Power for each step's end;
+    /// the reply, as this phone's eccentric-mass motor plays it (motor::ERM:
+    /// each pulse long enough to spin it up, each pause long enough for it
+    /// to run down). `live`: the timekeeper wakes Power for each step's end;
     /// without it the pattern is played here with busy waits, cut to
     /// motor::SYNC_MAX_MS. The reply is the power key's reading (`key`).
     pub fn haptic(&mut self, count: u32, data: &[u8], now_us: u64, live: bool) -> Message {
         if self.motor.state == motor::STATE_READY {
-            if let Some(p) = motor::Pattern::decode(count, data) {
+            if let Some(p) = motor::Pattern::decode(count, data).map(|p| p.rendered(motor::ERM)) {
                 if live {
                     let on = self.motor.player.start(p, now_us);
                     self.motor.set(on);
@@ -184,6 +209,17 @@ impl Hardware {
     pub fn motor_status(&self) -> Message {
         let mut reply = Message::result(0);
         self.motor.report(&mut reply);
+        reply
+    }
+
+    /// GET POWER_HAPTIC|1: the arbiter's table as the gate searched it (the
+    /// version in value, the features word in arg, every APID of a PM6125
+    /// GPIO in data and tail; motor.rs `Arbiter::report`).
+    pub fn motor_table(&self) -> Message {
+        let (version, features, r) = self.motor.survey.arbiter.report();
+        let mut reply = Message::result(version).with_arg(features);
+        reply.data.copy_from_slice(&r[..32]);
+        reply.tail.copy_from_slice(&r[32..]);
         reply
     }
 
