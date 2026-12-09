@@ -2575,8 +2575,7 @@ mod tests {
     #[test]
     fn the_first_ring_rides_on_the_text_box() {
         // (the classic look, worn here: what a machine has stored must not decide it)
-        let _look = violet::faceplate::look::hold_worn();
-        violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[]));
+        let _look = classic();
         let f = Typography::load();
         let mut c = Composer::new();
         // the text box's keys 12 + 8 over the bottom edge, or over the keyboard
@@ -2613,6 +2612,18 @@ mod tests {
     // ------------------------------------------------------------ the agent's own screens, round 4
 
     use std::time::Duration;
+
+    /// The classic look, worn for the whole of a test that draws: the look is one for the whole
+    /// process, and a test that draws twice and compares must not see another test's look come
+    /// between its two frames. (9 Dec, CI on Linux: a test machine reads the classic phone's
+    /// defaults, keys split; `the_first_ring_rides_on_the_text_box` wore the bare defaults, keys
+    /// centred, between the two frames of `the_code_arrives_in_its_square_and_then_stands`, whose
+    /// foot key then differed, device px (74, 1467)–(641, 1523).) Held until the guard is dropped.
+    fn classic() -> std::sync::MutexGuard<'static, ()> {
+        let held = violet::faceplate::look::hold_worn();
+        violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[]));
+        held
+    }
 
     fn screen() -> Canvas {
         Canvas::new(720, 1600)
@@ -2798,6 +2809,7 @@ mod tests {
 
     #[test]
     fn nothing_of_the_heading_stands_on_the_key_that_closes() {
+        let _look = classic();
         let f = Typography::load();
         let fonts = Fonts::load();
         let a = crate::test_agent();
@@ -2822,6 +2834,7 @@ mod tests {
     /// whole; the casing shows round every part and the deck's key stands at 707.
     #[test]
     fn pictures_of_the_pairing_screen() {
+        let _look = classic();
         let f = Typography::load();
         let fonts = Fonts::load();
         let long_ago = Instant::now() - Duration::from_secs(5);
@@ -2874,6 +2887,7 @@ mod tests {
 
     #[test]
     fn the_waiting_pairing_screen_draws_only_its_small_ring_and_idle_draws_nothing() {
+        let _look = classic();
         let f = Typography::load();
         let fonts = Fonts::load();
         let mut a = crate::test_agent();
@@ -2914,6 +2928,7 @@ mod tests {
 
     #[test]
     fn the_code_arrives_in_its_square_and_then_stands() {
+        let _look = classic();
         let f = Typography::load();
         let fonts = Fonts::load();
         let mut a = crate::test_agent();
@@ -2942,6 +2957,7 @@ mod tests {
 
     #[test]
     fn while_it_pairs_only_the_ring_moves() {
+        let _look = classic();
         let f = Typography::load();
         let fonts = Fonts::load();
         let mut a = crate::test_agent();
@@ -2966,6 +2982,7 @@ mod tests {
 
     #[test]
     fn while_it_thinks_only_the_ring_where_the_answer_will_stand_is_drawn() {
+        let _look = classic();
         // perf-7: the conversation was drawn whole at every frame while the agent thought (its
         // comet); with Display's edge over the screen (a voice is live) only the ring moves
         let f = Typography::load();
@@ -3013,6 +3030,7 @@ mod tests {
 
     #[test]
     fn the_pages_ground_is_what_the_liquid_pours_in() {
+        let _look = classic();
         // the liquid gives way to the agent's page's own casing (main.rs `island_word`)
         let f = Typography::load();
         let fonts = Fonts::load();
@@ -3028,6 +3046,7 @@ mod tests {
 
     #[test]
     fn the_ring_of_dust_stays_while_the_keyboard_is_up() {
+        let _look = classic();
         // agent-app-typing: the ring at 16, 64, 128 across over "Ask," with the keyboard up
         // (design-parity-6: it was hidden, under room for keys round 35 took away)
         let f = Typography::load();
@@ -3054,6 +3073,7 @@ mod tests {
     /// stand). `cargo test --release -p agent alone_cost -- --nocapture`.
     #[test]
     fn the_moving_parts_alone_cost_a_fraction_of_the_whole_screen() {
+        let _look = classic();
         let f = Typography::load();
         let fonts = Fonts::load();
         let waiting = crate::test_agent();
@@ -3099,6 +3119,7 @@ mod tests {
 
     #[test]
     fn while_it_speaks_over_the_first_words_only_that_ring_is_drawn() {
+        let _look = classic();
         // the ring over the first words with the agent's voice in it (it speaks before anything
         // was asked here): its own 128 square, exactly as a whole frame draws it
         let f = Typography::load();
@@ -3128,6 +3149,7 @@ mod tests {
 
     #[test]
     fn a_finger_taken_away_leaves_no_key_down_and_nothing_held() {
+        let _look = classic();
         // focus lost with a finger on the screen (Home's gesture took the touch): no lift comes
         let f = Typography::load();
         let mut a = crate::test_agent();
@@ -3171,6 +3193,7 @@ mod tests {
 
     #[test]
     fn a_ring_put_away_while_its_voice_still_falls_asks_for_no_frames() {
+        let _look = classic();
         // round 4 review: the ring where the answer will stand, put away the moment the agent
         // has said it, kept its voice's last level (nothing moved it on while it was away) and
         // with it `lively`: the conversation was drawn whole at every frame from then on
@@ -3244,6 +3267,7 @@ mod tests {
 
     #[test]
     fn missions_display_as_cards_without_affecting_plain_chat() {
+        let _look = classic();
         let brief = "VioletOS Mission #178: Focus Timer\nCategory: Apps | Tier: Medium\nIssue: https://github.com/Immortal-Protocols/VioletOS/issues/178\n\nGoal:\nBuild a timer.";
         let card = MissionCard::from_brief(brief).unwrap();
         assert_eq!(card.title, "Focus Timer");
