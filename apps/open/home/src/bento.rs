@@ -298,6 +298,9 @@ pub struct Home {
     pub phases: Vec<String>,
     /// (9 Dec) When the build on Home appeared (`motion_ms`): its picture draws itself from there.
     pub build_began: f64,
+    /// (9 Dec) How the agent's key moves (key.rs `Motion`): told what the agent does and each
+    /// press; drawn as it stands at the frame's time.
+    pub key_motion: crate::key::Motion,
 }
 
 impl Home {
@@ -323,6 +326,7 @@ impl Home {
             foot: Default::default(),
             phases: Vec::new(),
             build_began: 0.0,
+            key_motion: Default::default(),
         }
     }
 
@@ -700,14 +704,21 @@ impl Home {
     /// after something drew over Home's foot by itself (a tile pressed or landing there).
     pub fn draw_agent_key(&self, canvas: &mut Canvas, state: &State) {
         if let Some(l) = self.key_layout(state) {
-            let press = match state.pressed {
-                Some(crate::ui::AGENT_KEY) => crate::key::Press::Key,
-                Some(crate::ui::AGENT_MIC) => crate::key::Press::Mic,
-                _ => crate::key::Press::None,
-            };
+            // (a press shows as the key's pulse, key.rs `Motion::press`, told by main.rs)
             let doing = crate::key::doing(state, std::time::Instant::now());
-            crate::key::draw(canvas, &self.fonts, &l, &doing, press, self.motion_ms / 1000.0);
+            crate::key::draw(canvas, &self.fonts, &l, &doing, &self.key_motion, violet::frame::time(), self.motion_ms / 1000.0);
         }
+    }
+
+    /// (9 Dec) Where the agent's key is drawn while it moves (its width, words, line or pulse):
+    /// the rows it stands in, across the screen, with room for its pulse.
+    pub fn key_moving(&self, state: &State) -> Option<Rect> {
+        let l = self.key_layout(state)?;
+        if !self.key_motion.moving(violet::frame::time()) {
+            return None;
+        }
+        let (_, y, _, h) = l.key;
+        Some(fp::bounds(0.0, y - 14.0, crate::key::SCREEN_W, h + 28.0).intersect(crate::key::area()))
     }
 
     /// Where the key's ring shows another frame than it did at `before` (ms): every
@@ -1485,9 +1496,10 @@ impl Home {
                 next = Some(next.map_or(ms, |n: f64| n.min(ms)));
             }
         }
-        // (9 Dec) the agent's key's ring, while it moves
+        // (9 Dec) the agent's key's ring, while it moves; every frame while the key itself moves
         if self.key_stands(state) && !fp::look().settings.is("reduce", "on") {
-            let ms = crate::key::RING_EVERY - motion_ms.rem_euclid(crate::key::RING_EVERY);
+            let every = if self.key_motion.moving(violet::frame::time()) { crate::key::FRAME_EVERY } else { crate::key::RING_EVERY };
+            let ms = every - motion_ms.rem_euclid(every);
             next = Some(next.map_or(ms, |n: f64| n.min(ms)));
         }
         // (9 Dec) the first run's ring while the phone joins a network

@@ -10,20 +10,29 @@
 //!   a white microphone key 40 at the right.
 //!
 //! All stand over a fade 120 high, from nothing to the ground in its first 62 %. Home keeps 96
-//! more free under its last tile while the look has a key. A tap opens the agent; the bar's
-//! microphone talks at once. What the agent does comes from the runtime's shared settings the
+//! more free under its last tile while the look has a key. A tap opens the agent out of the
+//! key (the runtime grows its app from the key's box); a hold talks at once, as the bar's
+//! microphone does.
+//!
+//! (9 Dec, refined from iOS 27's Dynamic Island: `interactions.agentKey.motion`, os/agentkey.js)
+//! It moves as the browser's key does, frame for frame, every number a function of the clock
+//! (`Motion`, `Seg`, `pulse_at`): the capsule's width (the thumb's label) on ONE spring, from
+//! where it is with the speed it has; the words crossing inside the moving shape (the old
+//! leaving quickly and squishing toward the ring, the new coming a moment later); pressed, it
+//! grows as the island does under a finger and settles back; a build landing on Home gets the
+//! island's pulse once. What the agent does comes from the runtime's shared settings the
 //! agent writes (agent.ui: its voice; agent.isle: thinking; agent.build: the Mac's build, which
 //! Home also shows as the tile first on Home, build.rs), see `doing`.
 use std::time::{Duration, Instant};
 
-use violet::faceplate::{self as fp, building::Build, interactions::{agent_key as K, building}, ring, Typography};
-use violet::{Canvas, Color, Rect};
+use violet::faceplate::{self as fp, building::Build, interactions::{agent_key as K, agent_key::motion as MV, building}, ring, Typography};
+use violet::{mix, Canvas, Color, Rect};
 
 use crate::ui::{AgentPhase, State};
 
-/// The key at rest and pressed (os/agentkey.js `:active`), and what is printed on it.
+/// The key (black; pressed it grows, os/agentkey.js `pulseAt`, it no longer darkens), and what
+/// is printed on it.
 const BLACK: Color = 0xFF00_0000;
-const PRESSED: Color = 0xFF26_2626;
 const WHITE: Color = 0xFFFF_FFFF;
 /// White at 56 % on black (`.ak-of`, the bar's words at rest), at 22 % (the line's track).
 const SOFT: Color = 0xFF8F_8F8F;
@@ -38,6 +47,9 @@ const ARC_TRACK: Color = 0xFFE0_E0E0;
 pub const DONE_FOR: Duration = Duration::from_secs(building::STEP_SECONDS as u64);
 /// The ring's frames: as the other rings in keys are drawn (missions, My Violet).
 pub const RING_EVERY: f64 = 33.0;
+/// While the key itself moves (its width, its words, its pulse): every frame of the screen.
+pub const FRAME_EVERY: f64 = 1000.0 / 60.0;
+pub const SCREEN_W: f32 = SCREEN.0;
 
 const SCREEN: (f32, f32) = (fp::tokens::device::HANDSET.width, fp::tokens::device::HANDSET.height);
 
@@ -208,11 +220,7 @@ pub fn layout(form: Form, doing: &Doing, f: &Typography) -> Layout {
             let (cx, cy) = (x + size / 2.0, y + size / 2.0);
             // the label: 40 high, its right 10 from the key, padding 0 16, a gap of 8; none at rest
             let label = (*doing != Doing::Rest).then(|| {
-                let style = words_style(14.0);
-                let of_w = of.as_ref().map_or(0.0, |o| 8.0 + f.width(style, o));
-                let most = w - (K::thumb::SIDE + size + 34.0);
-                let words = f.fit(style, &says, (most - 32.0 - of_w).max(0.0));
-                let width = 16.0 + f.width(style, &words) + of_w + 16.0;
+                let (width, words) = thumb_label(doing, f);
                 let right = x - 10.0;
                 ((right - width, cy - 20.0, width, 40.0), words)
             });
@@ -256,6 +264,233 @@ pub fn layout(form: Form, doing: &Doing, f: &Typography) -> Layout {
     }
 }
 
+/// The thumb's label for what the agent does: its width and its words (cut to the room beside
+/// the key), as it stands when it is out (at rest too: it grows out of the key to that width).
+fn thumb_label(doing: &Doing, f: &Typography) -> (f32, String) {
+    let style = words_style(14.0);
+    let of_w = doing.of().as_ref().map_or(0.0, |o| 8.0 + f.width(style, o));
+    let most = SCREEN.0 - (K::thumb::SIDE + K::thumb::SIZE + 34.0);
+    let words = f.fit(style, &doing.says(), (most - 32.0 - of_w).max(0.0));
+    (16.0 + f.width(style, &words) + of_w + 16.0, words)
+}
+
+/// The width the moving shape comes to rest at for `doing`: the capsule's, or the thumb's
+/// label's (os/agentkey.js `target`); the bar does not change its width.
+pub fn shape_width(form: Form, doing: &Doing, f: &Typography) -> f32 {
+    match form {
+        Form::Capsule => layout(form, doing, f).key.2,
+        Form::Thumb => thumb_label(doing, f).0,
+        Form::Bar => layout(form, doing, f).key.2,
+    }
+}
+
+// ---------- motion: every number a function of the clock (os/agentkey.js)
+
+/// The closed-form damped spring (src/motion/spring.js `springAt`): where it is and how fast it
+/// goes `t` s after it set off from `x0` with speed `v0` toward `to`. The design's springs here
+/// are never over-damped; a ratio of 1 or more is taken as critical.
+pub fn spring_at(response: f32, zeta: f32, x0: f32, to: f32, v0: f32, t: f32) -> (f32, f32) {
+    let w0 = std::f32::consts::TAU / response;
+    let d = x0 - to;
+    if zeta < 1.0 {
+        let wd = w0 * (1.0 - zeta * zeta).sqrt();
+        let a = zeta * w0;
+        let c2 = (v0 + a * d) / wd;
+        let e = (-a * t).exp();
+        let (s, c) = (wd * t).sin_cos();
+        (to + e * (d * c + c2 * s), e * ((c2 * wd - a * d) * c - (a * c2 + d * wd) * s))
+    } else {
+        let c2 = v0 + w0 * d;
+        let e = (-w0 * t).exp();
+        (to + e * (d + c2 * t), e * (c2 - w0 * (d + c2 * t)))
+    }
+}
+
+/// One value on a spring, as a function of the clock alone: the browser's SpringValue, which
+/// starts each movement from where the value is with the speed it has. A movement may wait
+/// (`go_after`); waiting, it stands where it was.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Seg {
+    pub x0: f32,
+    pub v0: f32,
+    pub to: f32,
+    pub at: Option<Instant>,
+    pub spring: [f32; 2],
+}
+
+impl Seg {
+    pub fn still(x: f32) -> Self {
+        Seg { x0: x, v0: 0.0, to: x, at: None, spring: [1.0, 1.0] }
+    }
+    /// Where it is and its speed at `now`.
+    pub fn value(&self, now: Instant) -> (f32, f32) {
+        match self.at {
+            None => (self.to, 0.0),
+            Some(at) if now < at => (self.x0, self.v0),
+            Some(at) => spring_at(self.spring[0], self.spring[1], self.x0, self.to, self.v0, now.duration_since(at).as_secs_f32()),
+        }
+    }
+    pub fn x(&self, now: Instant) -> f32 {
+        self.value(now).0
+    }
+    pub fn go(&mut self, to: f32, spring: [f32; 2], now: Instant) {
+        self.go_after(to, spring, 0.0, now);
+    }
+    pub fn go_after(&mut self, to: f32, spring: [f32; 2], delay: f32, now: Instant) {
+        let (x, v) = self.value(now);
+        *self = Seg { x0: x, v0: v, to, at: Some(now + Duration::from_secs_f32(delay.max(0.0))), spring };
+    }
+    /// Within `eps` of its place and all but still.
+    pub fn settled(&self, now: Instant, eps: f32) -> bool {
+        let (x, v) = self.value(now);
+        self.at.is_none() || (self.at.is_some_and(|at| now >= at) && (x - self.to).abs() < eps && v.abs() < eps * 20.0)
+    }
+}
+
+/// The island's pulse (os/agentkey.js `pulseAt`): its scale `t` s after the finger came down,
+/// the finger up after `up` s (f32::INFINITY while it is down): toward `toward` on the press's
+/// `out` spring for as long as the finger is down but at most out[2] s, then back to 1 on its
+/// `back` spring from where it is, with the speed it has.
+pub fn pulse_at(t: f32, up: f32, toward: f32) -> f32 {
+    let (o, b) = (MV::press::OUT, MV::press::BACK);
+    let out = up.min(o[2]).max(0.0);
+    if t <= out {
+        return spring_at(o[0], o[1], 1.0, toward, 0.0, t.max(0.0)).0;
+    }
+    let (x, v) = spring_at(o[0], o[1], 1.0, toward, 0.0, out);
+    spring_at(b[0], b[1], x, 1.0, v, t - out).0
+}
+
+/// What a part `width` px wide is pulled toward when pressed: the island's own pull, or for a
+/// wider part the island's pixels (os/agentkey.js `pressScale`).
+pub fn press_toward(width: f32) -> f32 {
+    1.0 + (MV::press::TOWARD - 1.0) * (MV::press::ISLAND / width.max(1.0)).min(1.0)
+}
+
+/// A press of the key (or the bar's microphone) and its pulse.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pulse {
+    pub at: Instant,
+    /// how long the finger was down (s); None while it is
+    pub up: Option<f32>,
+    pub toward: f32,
+    pub part: Press,
+}
+
+impl Pulse {
+    pub fn scale(&self, now: Instant) -> f32 {
+        pulse_at(now.saturating_duration_since(self.at).as_secs_f32(), self.up.unwrap_or(f32::INFINITY), self.toward)
+    }
+    pub fn over(&self, now: Instant) -> bool {
+        self.up.is_some_and(|up| now.saturating_duration_since(self.at).as_secs_f32() > up + MV::press::SETTLE)
+    }
+}
+
+/// How the key moves: kept by Home, told each new thing the agent does (`go`) and each press;
+/// what is drawn is read from it at the frame's time (`draw`).
+#[derive(Clone, Debug, Default)]
+pub struct Motion {
+    pub form: Option<Form>,
+    pub doing: Option<Doing>,
+    /// the capsule's width, or the thumb's label's
+    pub width: Option<Seg>,
+    /// the thumb's label: 1 out, 0 gone into the key
+    pub shown: Option<Seg>,
+    /// the build's share (the line, the thumb's arc), and its track's light
+    pub share: Option<Seg>,
+    pub track: Option<Seg>,
+    /// the light of the words now, and the words leaving with theirs
+    pub words: Option<Seg>,
+    pub old: Option<(Doing, Seg)>,
+    pub pulse: Option<Pulse>,
+}
+
+impl Motion {
+    /// Stand at `doing` at once (Home appearing, another form): nothing moves.
+    pub fn set(&mut self, form: Form, doing: &Doing, f: &Typography) {
+        let build = matches!(doing, Doing::Build { .. });
+        *self = Motion {
+            form: Some(form),
+            doing: Some(doing.clone()),
+            width: Some(Seg::still(shape_width(form, doing, f))),
+            shown: Some(Seg::still(if *doing == Doing::Rest { 0.0 } else { 1.0 })),
+            share: Some(Seg::still(doing.filled().unwrap_or(0.0))),
+            track: Some(Seg::still(if build { 1.0 } else { 0.0 })),
+            words: Some(Seg::still(1.0)),
+            old: None,
+            pulse: self.pulse,
+        };
+    }
+
+    /// Go to `doing` from where everything stands at `now` (os/agentkey.js `move`): the shape
+    /// on the island's spring, the old words out on the quick spring, the new ones in after a
+    /// moment, the build's line on its own; a build that landed gets the island's pulse.
+    pub fn go(&mut self, form: Form, doing: &Doing, f: &Typography, now: Instant) {
+        let Some(was) = self.doing.clone().filter(|_| self.form == Some(form)) else {
+            self.set(form, doing, f);
+            return;
+        };
+        if was == *doing {
+            return;
+        }
+        let mut old = self.words.unwrap_or(Seg::still(1.0));
+        old.go(0.0, MV::words::OUT, now);
+        self.old = Some((was.clone(), old));
+        let mut words = Seg::still(0.0);
+        words.go_after(1.0, MV::words::IN, MV::words::DELAY, now);
+        self.words = Some(words);
+        let seg = |s: &mut Option<Seg>, x: f32, to: f32, spring: [f32; 2]| s.get_or_insert(Seg::still(x)).go(to, spring, now);
+        seg(&mut self.width, shape_width(form, &was, f), shape_width(form, doing, f), MV::MORPH);
+        seg(&mut self.share, was.filled().unwrap_or(0.0), doing.filled().unwrap_or(0.0), MV::LINE);
+        let (build, was_build) = (matches!(doing, Doing::Build { .. }), matches!(was, Doing::Build { .. }));
+        if build != was_build {
+            let spring = if build { MV::words::IN } else { MV::words::OUT };
+            seg(&mut self.track, if was_build { 1.0 } else { 0.0 }, if build { 1.0 } else { 0.0 }, spring);
+        }
+        if form == Form::Thumb {
+            seg(&mut self.shown, if was == Doing::Rest { 0.0 } else { 1.0 }, if *doing == Doing::Rest { 0.0 } else { 1.0 }, MV::MORPH);
+        }
+        if matches!(doing, Doing::Done { .. }) && was_build {
+            self.ack(shape_width(form, doing, f).max(if form == Form::Thumb { K::thumb::SIZE } else { 0.0 }), now);
+        }
+        self.doing = Some(doing.clone());
+    }
+
+    /// The finger came down on the key (or the microphone) `width` px wide.
+    pub fn press(&mut self, part: Press, width: f32, now: Instant) {
+        self.pulse = Some(Pulse { at: now, up: None, toward: press_toward(width), part });
+    }
+
+    /// The finger went up.
+    pub fn lift(&mut self, now: Instant) {
+        if let Some(p) = self.pulse.as_mut().filter(|p| p.up.is_none()) {
+            p.up = Some(now.saturating_duration_since(p.at).as_secs_f32());
+        }
+    }
+
+    /// The island's acknowledging pulse: a tap's (`press.tap`).
+    pub fn ack(&mut self, width: f32, now: Instant) {
+        self.pulse = Some(Pulse { at: now, up: Some(MV::press::TAP), toward: press_toward(width), part: Press::Key });
+    }
+
+    /// How long the finger has been down on the key (s), while it is.
+    pub fn held(&self, now: Instant) -> Option<f32> {
+        self.pulse.filter(|p| p.up.is_none() && p.part == Press::Key).map(|p| now.saturating_duration_since(p.at).as_secs_f32())
+    }
+
+    /// Whether anything of it still moves at `now` (Home draws it every frame until it rests).
+    pub fn moving(&self, now: Instant) -> bool {
+        let segs = [(self.width, 0.05), (self.shown, 0.002), (self.share, 0.001), (self.track, 0.002), (self.words, 0.002)];
+        segs.iter().any(|(s, eps)| s.is_some_and(|s| !s.settled(now, *eps)))
+            || self.old.as_ref().is_some_and(|(_, s)| !s.settled(now, 0.002))
+            || self.pulse.is_some_and(|p| !p.over(now))
+    }
+
+    fn val(s: Option<Seg>, now: Instant, or: f32) -> f32 {
+        s.map_or(or, |s| s.x(now))
+    }
+}
+
 impl Layout {
     /// The key's box on the glass (what opens the agent; for the bar, all of it but the
     /// microphone, `mic_rect`).
@@ -275,9 +510,10 @@ impl Layout {
     }
 }
 
-/// The ring at `t` seconds; with reduced motion it stands, settled in its mode.
-fn draw_ring(canvas: &mut Canvas, l: &Layout, mode: ring::Mode, t: f64) {
-    let (cx, cy, size) = l.ring;
+/// The ring at `t` seconds centred at (cx, cy), `size` across; with reduced motion it stands,
+/// settled in its mode. (It keeps its size while the key is pressed: ring.rs knows a ring again
+/// by its size, and a ring at a new size each frame would start afresh and lose its blend.)
+fn draw_ring(canvas: &mut Canvas, (cx, cy, size): (f32, f32, f32), mode: ring::Mode, t: f64) {
     let previous = canvas.clip();
     canvas.set_clip(previous.intersect(fp::bounds(cx - size / 2.0, cy - size / 2.0, size, size)));
     if fp::look().settings.is("reduce", "on") {
@@ -351,72 +587,180 @@ fn mic_mark(canvas: &mut Canvas, cx: f32, cy: f32, c: Color) {
     canvas.line(a.0, a.1, b.0, b.1, w, c);
 }
 
+/// Held this long (s) the key talks at once.
+pub const HOLD: f32 = MV::HOLD;
+
+/// The key's box on the glass as it stands at `now` (its width and its pulse): what the agent's
+/// app grows out of when the key is tapped.
+pub fn grown(l: &Layout, m: &Motion, now: Instant) -> Rect {
+    let (x, y, w, h) = l.key;
+    let ours = m.form == Some(l.form);
+    let k = m.pulse.filter(|p| ours && p.part == Press::Key).map_or(1.0, |p| p.scale(now));
+    let width = if ours && l.form == Form::Capsule { Motion::val(m.width, now, w) } else { w };
+    let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+    fp::bounds(cx - width * k / 2.0, cy - h * k / 2.0, width * k, h * k)
+}
+
 /// What is pressed of the key.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Press {
-    None,
     Key,
     Mic,
 }
 
-/// The key over what Home drew, within the canvas's clip: the fade, then the form; `t` the
-/// ring's time (s).
-pub fn draw(canvas: &mut Canvas, f: &Typography, l: &Layout, doing: &Doing, pressed: Press, t: f64) {
+/// Text at a size the glyph cache keeps (by the quarter point: parts.rs does the same for a key
+/// going down).
+fn quarter(size: f32) -> f32 {
+    (size * 4.0).round() / 4.0
+}
+
+/// One layer of words: what `doing` says (and its "2 of 3") from `left`, its line's middle at
+/// `mid`, cut to `room`, at `alpha` of its light over `ground` and squished toward its left as it
+/// fades (os/agentkey.js `fade`); `k` the key's own pulse; `of_at` where its "2 of 3" stands when
+/// not right after the words (the bar's, before the microphone).
+#[allow(clippy::too_many_arguments)]
+fn words_layer(canvas: &mut Canvas, f: &Typography, doing: &Doing, size: f32, gap: f32, (left, mid, room): (f32, f32, f32), alpha: f32, k: f32, (ink, soft, ground): (Color, Color, Color), of_at: Option<f32>) {
+    if alpha <= 0.004 {
+        return;
+    }
+    let squish = MV::words::SQUISH + (1.0 - MV::words::SQUISH) * alpha.clamp(0.0, 1.0);
+    let base = words_style(size);
+    let of = doing.of();
+    let of_w = of.as_ref().map_or(0.0, |o| gap + f.width(base, o));
+    // (half a pixel to spare: the room was measured from these very words, and a rounding must
+    // not cut them)
+    let says = f.fit(base, &doing.says(), (room - if of_at.is_some() { 0.0 } else { of_w }).max(0.0) + 0.5);
+    let z = quarter(size * squish * k);
+    let style = fp::Style { line: 20.0 * z / size, ..words_style(z) };
+    let a = alpha.clamp(0.0, 1.0);
+    f.label(canvas, style, &says, left, mid - style.line / 2.0, mix(ground, ink, a));
+    if let Some(o) = of {
+        let x = of_at.unwrap_or(left + f.width(style, &says) + gap * squish * k);
+        f.label(canvas, style, &o, x, mid - style.line / 2.0, mix(ground, soft, a));
+    }
+}
+
+/// The key over what Home drew, within the canvas's clip: the fade, then the form as it stands
+/// at `now` (`m`: its width, its words, its pulse); `t` the ring's time (s). `l` is where the
+/// key comes to rest for what the agent does now.
+pub fn draw(canvas: &mut Canvas, f: &Typography, l: &Layout, doing: &Doing, m: &Motion, now: Instant, t: f64) {
     let ground = fp::g().chassis;
     fade(canvas, ground);
     let clip = canvas.clip();
     let (x, y, w, h) = l.key;
-    if l.key_rect().intersect(clip).is_empty() && l.label.is_none_or(|(lx, ly, lw, lh)| fp::bounds(lx, ly, lw, lh).intersect(clip).is_empty()) && l.arc.is_none() {
+    if l.key_rect().inset(-fp::px(12.0)).intersect(clip).is_empty() && l.label.is_none_or(|(lx, ly, lw, lh)| fp::bounds(lx, ly, lw, lh).intersect(clip).is_empty()) && l.arc.is_none() && m.form != Some(Form::Thumb) {
         return;
     }
-    let fill = if pressed == Press::Key { PRESSED } else { BLACK };
+    let ours = m.form == Some(l.form);
+    let pulse = m.pulse.filter(|_| ours && !fp::look().settings.is("reduce", "on"));
+    let k_of = |part: Press| pulse.filter(|p| p.part == part).map_or(1.0, |p| p.scale(now));
+    let (kk, km) = (k_of(Press::Key), k_of(Press::Mic));
+    let words = if ours { Motion::val(m.words, now, 1.0) } else { 1.0 };
+    let old = m.old.as_ref().filter(|_| ours).map(|(d, s)| (d, s.x(now)));
+    let share = if ours { Motion::val(m.share, now, l.line.map_or(0.0, |v| v.3)) } else { doing.filled().unwrap_or(0.0) };
+    let track = if ours { Motion::val(m.track, now, 0.0) } else if doing.filled().is_some() { 1.0 } else { 0.0 };
+    let line = |canvas: &mut Canvas, lx: f32, ly: f32, lw: f32| {
+        if track <= 0.004 && share <= 0.001 {
+            return;
+        }
+        let r = fp::bounds(lx, ly, lw.max(0.0), 2.0);
+        canvas.round_rect(r, fp::SCALE, mix(BLACK, TRACK, track.clamp(0.0, 1.0)));
+        let filled = Rect::new(r.x0, r.y0, r.x0 + (r.width() as f32 * share.clamp(0.0, 1.0)).round() as i32, r.y1);
+        canvas.round_rect(filled, fp::SCALE, mix(BLACK, WHITE, track.clamp(0.0, 1.0)));
+    };
     match l.form {
+        Form::Capsule => {
+            // its width on the island's spring, round its middle; pressed, all of it grows
+            let width = if ours { Motion::val(m.width, now, w) } else { w };
+            let (cx, cy) = (SCREEN.0 / 2.0, y + h / 2.0);
+            let (kw, kh) = (width * kk, h * kk);
+            let (kx, ky) = (cx - kw / 2.0, cy - kh / 2.0);
+            canvas.round_rect(fp::bounds(kx, ky, kw, kh), kh / 2.0 * fp::SCALE, BLACK);
+            let ring = K::capsule::RING;
+            let wx = kx + (12.0 + ring + 10.0) * kk;
+            // the words are laid out at the size they rest at, and the moving shape cuts them
+            let previous = canvas.clip();
+            canvas.set_clip(previous.intersect(fp::bounds(kx + 12.0 * kk, ky, (kw - 22.0 * kk).max(0.0), kh)));
+            if let Some((d, a)) = old {
+                let room = shape_width(Form::Capsule, d, f) - (12.0 + ring + 10.0 + 22.0);
+                words_layer(canvas, f, d, 15.0, 10.0, (wx, cy, room), a, kk, (WHITE, SOFT, BLACK), None);
+            }
+            let room = shape_width(Form::Capsule, doing, f) - (12.0 + ring + 10.0 + 22.0);
+            words_layer(canvas, f, doing, 15.0, 10.0, (wx, cy, room), words, kk, (WHITE, SOFT, BLACK), None);
+            canvas.set_clip(previous);
+            line(canvas, kx + 20.0 * kk, ky + kh - 9.0 * kk, kw - 40.0 * kk);
+            if !l.ring_rect().inset(-fp::px(width.max(w))).intersect(clip).is_empty() {
+                draw_ring(canvas, (kx + (12.0 + ring / 2.0) * kk, cy, ring), doing.ring(), t);
+            }
+        }
         Form::Thumb => {
-            canvas.circle((x + w / 2.0) * fp::SCALE, (y + h / 2.0) * fp::SCALE, w / 2.0 * fp::SCALE, fill);
-            if let Some(share) = l.arc {
+            let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+            canvas.circle(cx * fp::SCALE, cy * fp::SCALE, w / 2.0 * kk * fp::SCALE, BLACK);
+            if share > 0.001 || track > 0.004 {
                 // a circle of 35 on a 76 box laid 7 outside the key (78 across), a line of 3
                 let k = (w + 2.0 * (K::thumb::ARC_GAP + 3.0)) / 76.0;
-                let (cx, cy) = ((x + w / 2.0) * fp::SCALE, (y + h / 2.0) * fp::SCALE);
                 let (r, width) = (35.0 * k * fp::SCALE, 3.0 * k * fp::SCALE);
-                canvas.ring(cx, cy, r, width, ARC_TRACK);
-                arc_from_top(canvas, cx, cy, r, width, share, BLACK);
+                let ground_line = mix(ground, ARC_TRACK, track.clamp(0.0, 1.0));
+                canvas.ring(cx * fp::SCALE, cy * fp::SCALE, r, width, ground_line);
+                if share > 0.002 {
+                    arc_from_top(canvas, cx * fp::SCALE, cy * fp::SCALE, r, width, share, BLACK);
+                }
             }
-            if let Some((lx, ly, lw, lh)) = l.label {
-                canvas.round_rect(fp::bounds(lx, ly, lw, lh), lh / 2.0 * fp::SCALE, LABEL);
+            // the label grows out of the key to the left, its light with it
+            let shown = if ours { Motion::val(m.shown, now, if l.label.is_some() { 1.0 } else { 0.0 }) } else if l.label.is_some() { 1.0 } else { 0.0 };
+            let full = if ours { Motion::val(m.width, now, thumb_label(doing, f).0) } else { thumb_label(doing, f).0 };
+            let lw = (full * shown.max(0.0)).max(0.0);
+            let light = (shown * 1.6).clamp(0.0, 1.0);
+            if lw > 0.5 && light > 0.004 {
+                let right = x - 10.0;
+                let label = fp::bounds(right - lw, cy - 20.0, lw, 40.0);
+                let fill = mix(ground, LABEL, light);
+                canvas.round_rect(label, 20.0 * fp::SCALE, fill);
+                let previous = canvas.clip();
+                canvas.set_clip(previous.intersect(label));
+                let wx = right - lw + 16.0;
+                // (the words of rest are never in the label: it is out only while the agent does something)
+                if let Some((d, a)) = old.filter(|(d, _)| **d != Doing::Rest) {
+                    words_layer(canvas, f, d, 14.0, 8.0, (wx, cy, thumb_label(d, f).0 - 32.0), a * light, 1.0, (BLACK, LABEL_SOFT, fill), None);
+                }
+                words_layer(canvas, f, doing, 14.0, 8.0, (wx, cy, thumb_label(doing, f).0 - 32.0), words * light, 1.0, (BLACK, LABEL_SOFT, fill), None);
+                canvas.set_clip(previous);
+            }
+            if !l.ring_rect().intersect(clip).is_empty() {
+                // (inside the round key, its box is all black)
+                let (rx, ry, size) = l.ring;
+                canvas.fill(fp::bounds(rx - size / 2.0, ry - size / 2.0, size, size).intersect(clip).intersect(fp::bounds(cx - w / 2.0, cy - h / 2.0, w, h)), BLACK);
+                draw_ring(canvas, l.ring, doing.ring(), t);
             }
         }
-        _ => canvas.round_rect(l.key_rect(), h / 2.0 * fp::SCALE, fill),
-    }
-    let on_label = l.form == Form::Thumb;
-    if let Some((wx, top, words, size)) = &l.words {
-        let soft = l.form == Form::Bar && *doing == Doing::Rest;
-        let ink = if on_label { BLACK } else if soft { SOFT } else { WHITE };
-        f.label(canvas, words_style(*size), words, *wx, *top, ink);
-    }
-    if let Some((ox, top, of)) = &l.of {
-        let size = if on_label { 14.0 } else { 15.0 };
-        f.label(canvas, words_style(size), of, *ox, *top, if on_label { LABEL_SOFT } else { SOFT });
-    }
-    if let Some((lx, ly, lw, share)) = l.line {
-        let line = fp::bounds(lx, ly, lw, 2.0);
-        canvas.round_rect(line, fp::SCALE, TRACK);
-        let filled = Rect::new(line.x0, line.y0, line.x0 + (line.width() as f32 * share).round() as i32, line.y1);
-        canvas.round_rect(filled, fp::SCALE, WHITE);
-    }
-    if let Some((cx, cy, size)) = l.mic {
-        // pressed, it is smaller (`.ak-mic:active { scale: .92 }`)
-        let r = size / 2.0 * if pressed == Press::Mic { 0.92 } else { 1.0 };
-        canvas.circle(cx * fp::SCALE, cy * fp::SCALE, r * fp::SCALE, WHITE);
-        mic_mark(canvas, cx, cy, BLACK);
-    }
-    // the ring last, on the key's own black (pressed: its pressed black under it)
-    if !l.ring_rect().intersect(clip).is_empty() {
-        let (cx, cy, size) = l.ring;
-        if l.form == Form::Thumb {
-            // (inside the round key, its box is all black)
-            canvas.fill(fp::bounds(cx - size / 2.0, cy - size / 2.0, size, size).intersect(clip), fill);
+        Form::Bar => {
+            let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+            let (kw, kh) = (w * kk, h * kk);
+            let (kx, ky) = (cx - kw / 2.0, cy - kh / 2.0);
+            canvas.round_rect(fp::bounds(kx, ky, kw, kh), kh / 2.0 * fp::SCALE, BLACK);
+            let at = |px: f32| cx + (px - cx) * kk;
+            let (mx, my, ms) = l.mic.unwrap_or((x + w - 28.0, cy, 40.0));
+            let wx = at(x + 14.0 + K::bar::RING + 12.0);
+            let previous = canvas.clip();
+            let style = words_style(15.0);
+            let of_x = |d: &Doing| d.of().map(|o| at(mx - ms / 2.0 - 12.0 - 4.0 - f.width(style, &o)));
+            let room = |d: &Doing| (mx - ms / 2.0 - 12.0 - d.of().map_or(0.0, |o| 4.0 + f.width(style, &o) + 12.0)) - (x + 14.0 + K::bar::RING + 12.0);
+            let ink = |d: &Doing| if *d == Doing::Rest { SOFT } else { WHITE };
+            canvas.set_clip(previous.intersect(fp::bounds(kx, ky, kw, kh)));
+            if let Some((d, a)) = old {
+                words_layer(canvas, f, d, 15.0, 4.0, (wx, cy, room(d)), a, kk, (ink(d), SOFT, BLACK), of_x(d));
+            }
+            words_layer(canvas, f, doing, 15.0, 4.0, (wx, cy, room(doing)), words, kk, (ink(doing), SOFT, BLACK), of_x(doing));
+            canvas.set_clip(previous);
+            line(canvas, kx + 26.0 * kk, ky + kh - 7.0 * kk, kw - 52.0 * kk);
+            // the microphone: its own pulse when it is what was pressed
+            let (mcx, mcy) = (at(mx), my);
+            canvas.circle(mcx * fp::SCALE, mcy * fp::SCALE, ms / 2.0 * kk * km * fp::SCALE, WHITE);
+            mic_mark(canvas, mcx, mcy, BLACK);
+            if !l.ring_rect().intersect(clip).is_empty() {
+                draw_ring(canvas, (at(l.ring.0), l.ring.1, l.ring.2), doing.ring(), t);
+            }
         }
-        draw_ring(canvas, l, doing.ring(), t);
     }
 }
 
@@ -541,6 +885,224 @@ mod tests {
         }
         fp::look::wear(fp::look::Settings::default());
         assert_eq!(area(), fp::bounds(0.0, 680.0, 360.0, 120.0));
+    }
+
+    // ---------- the motion (os/agentkey.js; interactions.agentKey.motion; tools/akey-rig.mjs in
+    // Faceplate measures the browser's key the same way)
+
+    fn at(t0: Instant, s: f32) -> Instant {
+        t0 + Duration::from_secs_f32(s)
+    }
+
+    /// The island's spring (0.512 / 0.816): it passes its place by e^(−πζ/√(1−ζ²)) = 1.2 % of
+    /// the way, once, and rests within a pixel of a capsule's change by 0.6 s; critically damped,
+    /// it never passes.
+    #[test]
+    fn the_springs_are_the_islands() {
+        let [r, z] = MV::MORPH;
+        let peak = (0..2000).map(|i| spring_at(r, z, 0.0, 1.0, 0.0, i as f32 / 1000.0).0).fold(0.0f32, f32::max);
+        assert!((peak - 1.012).abs() < 0.001, "{peak}");
+        assert!((spring_at(r, z, 132.0, 235.0, 0.0, 0.6).0 - 235.0).abs() < 1.0);
+        let [r, z] = MV::LINE;
+        assert!((0..2000).all(|i| spring_at(r, z, 0.0, 1.0, 0.0, i as f32 / 1000.0).0 <= 1.0));
+        // a speed it already has is kept: the first instant it moves the way it was going
+        let (x, v) = spring_at(r, z, 0.0, 1.0, -3.0, 0.001);
+        assert!(x < 0.0 && v < 0.0);
+    }
+
+    /// The pulse as measured on the island (iPhone 17 simulator, 9 Dec): held, ×1.122 wide at
+    /// 222 ms; a tap of 100 ms, ×1.069 at 142 ms. Here for the island's own width (toward 1.157),
+    /// within the fit's 0.7 pt on 125.3.
+    #[test]
+    fn a_press_grows_as_the_island_does() {
+        let peak = |up: f32| (0..1500).map(|i| (i as f32 / 1000.0, pulse_at(i as f32 / 1000.0, up, press_toward(125.3)))).fold((0.0, 0.0f32), |a, b| if b.1 > a.1 { b } else { a });
+        let (t, k) = peak(f32::INFINITY);
+        assert!((k - 1.122).abs() < 0.008 && (0.19..0.26).contains(&t), "held: {k} at {t}");
+        let (t, k) = peak(0.1);
+        assert!((k - 1.069).abs() < 0.012 && (0.1..0.2).contains(&t), "tap: {k} at {t}");
+        // and it settles back to the key's own size
+        assert!((pulse_at(1.2, 0.1, press_toward(125.3)) - 1.0).abs() < 0.001);
+        assert!((pulse_at(0.0, f32::INFINITY, 1.157) - 1.0).abs() < 1e-6);
+        // a wider part grows by the island's pixels, not its share; a smaller one as the island
+        assert!((press_toward(125.3) - 1.157).abs() < 1e-5 && press_toward(64.0) == press_toward(125.3));
+        assert!((press_toward(336.0) - (1.0 + 0.157 * 125.3 / 336.0)).abs() < 1e-5);
+    }
+
+    /// Time-based, not frame-based: what is drawn is a function of the clock alone, however many
+    /// frames were drawn on the way (a slow frame, or none at all, changes nothing).
+    #[test]
+    fn the_key_moves_by_the_clock_not_the_frames() {
+        let _look = fp::look::hold_worn();
+        let f = fonts();
+        let t0 = Instant::now();
+        let build = Doing::Build { title: "Rounds".into(), step: 1 };
+        let mut a = Motion::default();
+        a.set(Form::Capsule, &Doing::Rest, &f);
+        let mut b = a.clone();
+        a.go(Form::Capsule, &build, &f, t0);
+        b.go(Form::Capsule, &build, &f, t0);
+        // `a` is looked at every frame, `b` once
+        let mut seen = 0.0;
+        for i in 0..20 {
+            seen = Motion::val(a.width, at(t0, i as f32 / 60.0), 0.0);
+        }
+        let _ = seen;
+        let t = at(t0, 19.0 / 60.0);
+        assert_eq!(Motion::val(a.width, t, 0.0), Motion::val(b.width, t, 0.0));
+        assert_eq!(a.words.unwrap().x(t), b.words.unwrap().x(t));
+    }
+
+    /// Rest → build on the capsule: from 141.55 to 234.67 on the island's spring, never a jump
+    /// (no frame of 60 moves it more than the spring's fastest), past its place by about 1.2 %
+    /// once, at rest by 0.7 s; the words cross: the old gone quickly, the new after 0.1 s.
+    #[test]
+    fn the_capsule_widens_on_one_spring_and_its_words_cross() {
+        let _look = fp::look::hold_worn();
+        let f = fonts();
+        let t0 = Instant::now();
+        let build = Doing::Build { title: "Rounds".into(), step: 1 };
+        let mut m = Motion::default();
+        m.set(Form::Capsule, &Doing::Rest, &f);
+        let (from, to) = (layout(Form::Capsule, &Doing::Rest, &f).key.2, layout(Form::Capsule, &build, &f).key.2);
+        m.go(Form::Capsule, &build, &f, t0);
+        let w = |s: f32| Motion::val(m.width, at(t0, s), 0.0);
+        assert!((w(0.0) - from).abs() < 1e-3);
+        let frames: Vec<f32> = (0..60).map(|i| w(i as f32 / 60.0)).collect();
+        let most = frames.windows(2).map(|p| (p[1] - p[0]).abs()).fold(0.0f32, f32::max);
+        assert!(most < 0.2 * (to - from), "a frame moved {most}");
+        let over = frames.iter().fold(0.0f32, |a, &x| a.max(x - to));
+        assert!((over / (to - from) - 0.012).abs() < 0.003, "past its place {over}");
+        assert!((w(0.7) - to).abs() < 0.5);
+        assert!(m.moving(at(t0, 0.3)) && !m.moving(at(t0, 2.0)));
+        // the words: the old at full light, all but gone (5 %) by 0.15 s; the new dark until 0.1 s
+        let old = m.old.as_ref().unwrap().1;
+        assert!((old.x(t0) - 1.0).abs() < 1e-4 && old.x(at(t0, 0.15)) < 0.06 && old.x(at(t0, 0.3)) < 0.002);
+        let new = m.words.unwrap();
+        assert!(new.x(at(t0, 0.099)) == 0.0 && new.x(at(t0, 0.3)) > 0.5 && new.x(at(t0, 0.9)) > 0.97);
+        // the build's line comes with it, on its own spring, never past its share
+        assert!((0..120).all(|i| Motion::val(m.share, at(t0, i as f32 / 60.0), 0.0) <= 0.5 + 1e-4));
+    }
+
+    /// Sent elsewhere mid-way, it goes on from where it is with the speed it has: no jump in
+    /// where it is, none in how fast it goes.
+    #[test]
+    fn caught_mid_way_it_turns_without_a_jump() {
+        let _look = fp::look::hold_worn();
+        let f = fonts();
+        let t0 = Instant::now();
+        let mut m = Motion::default();
+        m.set(Form::Capsule, &Doing::Rest, &f);
+        m.go(Form::Capsule, &Doing::Build { title: "Rounds".into(), step: 1 }, &f, t0);
+        let mid = at(t0, 0.12);
+        let before = m.width.unwrap().value(mid);
+        m.go(Form::Capsule, &Doing::Listen, &f, mid);
+        let after = m.width.unwrap().value(mid);
+        assert!((before.0 - after.0).abs() < 1e-3 && (before.1 - after.1).abs() < 1e-2, "{before:?} {after:?}");
+        // the words that were coming leave from the light they had
+        let (_, old) = m.old.as_ref().unwrap();
+        assert!((old.x(mid) - before_words(t0, mid)).abs() < 1e-4);
+    }
+
+    fn before_words(t0: Instant, t: Instant) -> f32 {
+        let mut s = Seg::still(0.0);
+        s.go_after(1.0, MV::words::IN, MV::words::DELAY, t0);
+        s.x(t)
+    }
+
+    /// The thumb's label grows out of the key and goes back into it at rest; a build that lands
+    /// on Home gets the island's pulse once, a tap's.
+    #[test]
+    fn the_thumbs_label_grows_out_of_the_key_and_a_landed_build_pulses() {
+        let _look = fp::look::hold_worn();
+        let f = fonts();
+        let t0 = Instant::now();
+        let mut m = Motion::default();
+        m.set(Form::Thumb, &Doing::Rest, &f);
+        assert_eq!(m.shown.unwrap().x(t0), 0.0);
+        m.go(Form::Thumb, &Doing::Listen, &f, t0);
+        let shown = |s: f32| m.shown.unwrap().x(at(t0, s));
+        assert!(shown(0.0) == 0.0 && shown(0.1) > 0.2 && (shown(0.8) - 1.0).abs() < 0.01);
+        let t1 = at(t0, 1.0);
+        let build = Doing::Build { title: "Rounds".into(), step: 2 };
+        m.go(Form::Thumb, &build, &f, t1);
+        let t2 = at(t1, 1.0);
+        m.go(Form::Thumb, &Doing::Done { title: "Rounds".into() }, &f, t2);
+        let p = m.pulse.expect("a landed build pulses");
+        let most = (0..60).map(|i| p.scale(at(t2, i as f32 / 60.0))).fold(0.0f32, f32::max);
+        assert!(most > 1.05 && most < 1.09, "{most}");
+        assert!(!m.moving(at(t2, 2.0)));
+        m.go(Form::Thumb, &Doing::Rest, &f, at(t2, 2.0));
+        assert!(m.shown.unwrap().x(at(t2, 3.0)) < 0.01);
+    }
+
+    /// Held, the key says how long; let go, its pulse settles; the box the agent's app grows out
+    /// of is the key as it stands, pulse and all.
+    #[test]
+    fn a_hold_is_timed_and_a_tap_opens_out_of_the_key() {
+        let _look = fp::look::hold_worn();
+        let f = fonts();
+        let t0 = Instant::now();
+        let mut m = Motion::default();
+        m.set(Form::Capsule, &Doing::Rest, &f);
+        let l = layout(Form::Capsule, &Doing::Rest, &f);
+        m.press(Press::Key, l.key.2, t0);
+        assert!((m.held(at(t0, 0.5)).unwrap() - 0.5).abs() < 1e-4);
+        assert!(HOLD > 0.3 && HOLD < 0.6);
+        let r = grown(&l, &m, at(t0, 0.2));
+        assert!(r.width() > fp::px(l.key.2) && r.height() > fp::px(l.key.3));
+        m.lift(at(t0, 0.07));
+        assert!(m.held(at(t0, 0.5)).is_none());
+        assert!(m.moving(at(t0, 0.5)) && !m.moving(at(t0, 2.0)));
+        assert_eq!(grown(&l, &m, at(t0, 3.0)), l.key_rect());
+    }
+
+    /// Stills of the key moving, for the eye (PPM, the foot of the screen only):
+    /// `FILM_DIR=/abs/path cargo test -p home --release -- --ignored --nocapture key_film`.
+    /// capsule rest → build, build → done (its pulse), and a press held 0.3 s; thumb rest → build.
+    #[test]
+    #[ignore]
+    fn key_film() {
+        let Ok(dir) = std::env::var("FILM_DIR") else { return };
+        let _look = fp::look::hold_worn();
+        let f = fonts();
+        let build = Doing::Build { title: "Rounds".into(), step: 1 };
+        let done = Doing::Done { title: "Rounds".into() };
+        let save = |name: &str, i: usize, c: &Canvas| {
+            let top = fp::px(SCREEN.1 - 140.0);
+            let mut out = format!("P6\n{} {}\n255\n", violet::W, violet::H as i32 - top).into_bytes();
+            for y in top..violet::H as i32 {
+                for x in 0..violet::W as i32 {
+                    let p = c.get(x, y);
+                    out.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8]);
+                }
+            }
+            std::fs::write(format!("{dir}/{name}-{i:02}.ppm"), out).unwrap();
+        };
+        for (form, name) in [(Form::Capsule, "capsule"), (Form::Thumb, "thumb")] {
+            fp::look::wear(fp::look::settings_from(&[("form", "studio"), ("theme", "studio"), ("agentKey", if form == Form::Thumb { "thumb" } else { "capsule" })]));
+            let t0 = Instant::now();
+            for (scene, from, to, press) in [("build", Doing::Rest, build.clone(), false), ("done", build.clone(), done.clone(), false), ("press", Doing::Rest, Doing::Rest, true)] {
+                if form == Form::Thumb && scene != "build" {
+                    continue;
+                }
+                let mut m = Motion::default();
+                m.set(form, &from, &f);
+                if press {
+                    m.press(Press::Key, layout(form, &from, &f).key.2, t0);
+                    m.lift(at(t0, 0.3));
+                } else {
+                    m.go(form, &to, &f, t0);
+                }
+                let l = layout(form, &to, &f);
+                for i in 0..14 {
+                    let now = at(t0, i as f32 * 0.04);
+                    let mut c = Canvas::new(violet::W, violet::H);
+                    c.fill(c.bounds(), fp::g().chassis);
+                    draw(&mut c, &f, &l, &to, &m, now, 10.0 + i as f64 * 0.04);
+                    save(&format!("{name}-{scene}"), i, &c);
+                }
+            }
+        }
     }
 
     /// The fade: nothing at its top, the ground from 62 % of its height down.
