@@ -219,9 +219,9 @@ fn round_cover(x: f32, y: f32, w: f32, h: f32, rl: f32, rr: f32, cx: f32, cy: f3
 /// the figures). `corner`: Studio's battery is round at its ends.
 pub(super) fn battery(p: &mut Pen<impl Hardware>, pct: u32, ink: u32, number: u32, charging: bool, corner: f32) {
     let (x, y, w, h) = battery_box(pct, charging);
-    let (bx, by, bh) = (x.floor() as u32, y as u32, h as u32);
+    let (bx, by, bh) = (x as u32, y as u32, h as u32);
     // (`.bat i::before { width: var(--lvl) }`: Chrome ends it on a whole logical px)
-    let level = x + ((w / SCALE) * pct.min(100) as f32 / 100.0).round() * SCALE;
+    let level = x + (((w / SCALE) * pct.min(100) as f32 / 100.0 + 0.5) as u32) as f32 * SCALE;
     let ink = ink & 0x00ff_ffff;
     let fill = if pct <= LOW { tokens::color::RED_BASE } else { ink };
     let (nx, ny, nw, nh) = (x + w + SCALE, y + h / 2.0 - 2.0 * SCALE, 2.0 * SCALE, 4.0 * SCALE);
@@ -249,7 +249,7 @@ pub(super) fn battery(p: &mut Pen<impl Hardware>, pct: u32, ink: u32, number: u3
         v /= 10;
     }
     let bolt = if charging { (BOLT_W as u32 + SCALE as u32) * 16 } else { 0 };
-    let mut pen = ((x + w / 2.0) * 16.0).round() as u32 - (n as u32 * FINE_ADV + bolt) / 2;
+    let mut pen = ((x + w / 2.0) * 16.0 + 0.5) as u32 - (n as u32 * FINE_ADV + bolt) / 2;
     if charging {
         glyph_over(p, BOLT_AT, BOLT_W, BOLT_H, (pen + 8) / 16, by + BOLT_Y, number, 256);
         pen += bolt;
@@ -303,9 +303,9 @@ pub fn paint_over(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, voic
         // each thing 8 left of the one after it (the band's gap), from the battery's left end
         // (as wide as its figure)
         let (bat_x, ..) = battery_box((status >> 18) & 0x7f, status & ST_CHARGING != 0);
-        let mut end = (bat_x - GAP as f32).round() as u32;
+        let mut end = (bat_x - GAP as f32 + 0.5) as u32;
         if status & (1 << 16) != 0 {
-            let wifi_x = (bat_x - GAP as f32 - WIFI_W as f32).round() as u32;
+            let wifi_x = (bat_x - GAP as f32 - WIFI_W as f32 + 0.5) as u32;
             glyph_over(p, WIFI_AT, WIFI_W, WIFI_H, wifi_x, WIFI_Y, ink, 256);
             end = wifi_x - GAP;
         }
