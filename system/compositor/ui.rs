@@ -26,7 +26,7 @@ mod status_band;
 mod prompt_type;
 pub use status_band::droplet::{self, Droplet};
 pub use status_band::edge::{self, Edge};
-pub use status_band::paint_droplet;
+pub use status_band::{paint_droplet, DOTS_ACCENT};
 pub use status_band::{band_ink, dots_box, droplet_row, paint_edge, paint_over, reach_columns, regrow, screen_share_lamp, LIGHT_INK, SCREEN_SHARE_PILL, SCREEN_SHARE_X0, SCREEN_SHARE_X1};
 pub use status_band::{IslandView, PHASE_SPEAKING, PHASE_THINKING};
 #[allow(unused_imports)]
@@ -596,12 +596,9 @@ pub fn overlay<B: Hardware>(p: &mut Pen<B>, ui: &Ui, mode: Mode, wait: u64, note
 pub fn snapshot_prompt<B: Hardware>(p: &mut Pen<B>, ongoing: bool, studio: Option<bool>) {
     #[cfg(band_over_app)]
     if let Some(scrim) = studio {
-        let (ask, why, keys): (&[u8], &[u8], [&[u8]; 2]) = if ongoing {
-            (b"Allow the paired agent to take screenshots?", b"Turn it off in Settings.", [b"Allow", DONT_ALLOW])
-        } else {
-            (b"Share one screenshot?", b"Send the screen you just saw to your paired Violet agent.", [b"Share", b"Cancel"])
-        };
-        return studio_card(p, scrim, ask, why, None, None, keys);
+        let (ask, why, keys) = snapshot_words(ongoing);
+        studio_card(p, scrim, ask, why, None, None, keys, 0);
+        return;
     }
     #[cfg(not(band_over_app))]
     let _ = studio;
@@ -633,7 +630,8 @@ pub fn prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask, clear: bool, studio: Optio
     }
     #[cfg(band_over_app)]
     if let Some(scrim) = studio {
-        return studio_prompt(p, ask, scrim && !clear);
+        studio_prompt(p, ask, scrim && !clear, 0);
+        return;
     }
     let _ = studio;
     let (y, h) = (PROMPT_Y, PROMPT_H);
@@ -728,7 +726,7 @@ const FIGURES: prompt_type::Face = prompt_type::face(3).track(32);
 /// (trusted.rs `studio_rect`). A pairing's is the same card: the Bluetooth rune, "Pair with Braun
 /// LE 1?", why, the figures in two threes, Pair and Cancel.
 #[cfg(band_over_app)]
-fn studio_prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask, scrim: bool) {
+fn studio_prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask, scrim: bool, lift: u32) -> u32 {
     if scrim {
         lay_scrim(p);
     }
@@ -740,8 +738,7 @@ fn studio_prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask, scrim: bool) {
         // pills, but two")
         let shown = ask.kind != trusted::PAIR_JUST_WORKS && ask.code.iter().all(|c| c.is_ascii_digit());
         let n = join(&mut line, &[b"Pair with ", title, b"?"]);
-        studio_card(p, false, &line[..n], pair_why(ask.kind), prompt_type::picture(b"bluetooth"), shown.then_some(&ask.code), [b"Pair", b"Cancel"]);
-        return;
+        return studio_card(p, false, &line[..n], pair_why(ask.kind), prompt_type::picture(b"bluetooth"), shown.then_some(&ask.code), [b"Pair", b"Cancel"], lift);
     }
     // "Allow Compass to use where you are?" (the design's sentence, trusted.rs `cap_words`); the
     // agent's screen shares are asked of the agent
@@ -749,7 +746,33 @@ fn studio_prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask, scrim: bool) {
     let n = if trusted::is_screen_share_cap(ask.cap) { join(&mut line, &[b"Allow the paired agent to ", words, b"?"]) } else { join(&mut line, &[b"Allow ", title, b" to ", words, b"?"]) };
     let why: &[u8] = if ask.installed || ask.len == 0 { b"Installed by the Violet agent." } else { ask.why() };
     let picture = if ask.installed { None } else { ask.picture().and_then(prompt_type::picture) };
-    studio_card(p, false, &line[..n], why, picture, None, [b"Allow", DONT_ALLOW]);
+    studio_card(p, false, &line[..n], why, picture, None, [b"Allow", DONT_ALLOW], lift)
+}
+
+/// What the screenshot's confirmation asks in Studio: the question, why, and its two keys.
+#[cfg(band_over_app)]
+fn snapshot_words(ongoing: bool) -> (&'static [u8], &'static [u8], [&'static [u8]; 2]) {
+    if ongoing {
+        (b"Allow the paired agent to take screenshots?", b"Turn it off in Settings.", [b"Allow", DONT_ALLOW])
+    } else {
+        (b"Share one screenshot?", b"Send the screen you just saw to your paired Violet agent.", [b"Share", b"Cancel"])
+    }
+}
+
+/// Studio's card for the question that is up, standing `lift` device px under its place, with no
+/// scrim and nothing under it cleared: a prompt (`ask`), or with None the screenshot's confirmation
+/// (`ongoing` as `snapshot_prompt`'s). Returns the card's top at its place. Display draws it strip
+/// by strip as it comes in (server.rs `ask_frame`): each piece of it is drawn only into the rows of
+/// the pen's clip.
+#[cfg(band_over_app)]
+pub fn studio_ask<B: Hardware>(p: &mut Pen<B>, ask: Option<&Ask>, ongoing: bool, lift: u32) -> u32 {
+    match ask {
+        Some(ask) => studio_prompt(p, ask, false, lift),
+        None => {
+            let (ask, why, keys) = snapshot_words(ongoing);
+            studio_card(p, false, ask, why, None, None, keys, lift)
+        }
+    }
 }
 
 /// Why a pairing is asked, in the design's words (os/system.js `pairPrompt`).
@@ -773,8 +796,11 @@ const PICTURE_INK: u32 = 0xff3a_3a3a;
 /// why (14/20, in black at 56 %, 264 wide), 8 over that the question (17/22, 272 wide), each line
 /// centred, and 20 over it the picture (64). `scrim`: lay black at 18 % over what is under it
 /// first.
+/// `lift`: the card and all on it stand this far under their place (coming in: Display's
+/// `ask_frame`). Returns the card's top at its place.
 #[cfg(band_over_app)]
-fn studio_card<B: Hardware>(p: &mut Pen<B>, scrim: bool, ask: &[u8], why: &[u8], picture: Option<usize>, code: Option<&[u8; 6]>, keys: [&[u8]; 2]) {
+#[allow(clippy::too_many_arguments)]
+fn studio_card<B: Hardware>(p: &mut Pen<B>, scrim: bool, ask: &[u8], why: &[u8], picture: Option<usize>, code: Option<&[u8; 6]>, keys: [&[u8]; 2], lift: u32) -> u32 {
     if scrim {
         lay_scrim(p);
     }
@@ -797,7 +823,13 @@ fn studio_card<B: Hardware>(p: &mut Pen<B>, scrim: bool, ask: &[u8], why: &[u8],
         bottom = picture_y;
     }
     let top = bottom - 64;
-    round_rect(p, 24, top, 672, 1576 - top, PAPER);
+    if lift >= H - top {
+        return top;
+    }
+    // (lowered: everything on the card stands `lift` further down; the pen clips what is past
+    // the screen's foot)
+    let (picture_y, ask_y, why_y, code_y) = (picture_y + lift, ask_y + lift, why_y + lift, code_y + lift);
+    round_rect(p, 24, top + lift, 672, 1576 - top, PAPER);
     if let Some(at) = picture {
         prompt_type::draw_picture(p, at, (W - PICTURE) / 2, picture_y, PICTURE, PICTURE_INK);
     }
@@ -816,16 +848,21 @@ fn studio_card<B: Hardware>(p: &mut Pen<B>, scrim: bool, ask: &[u8], why: &[u8],
         FIGURES.print(p, x + w1 + 48 * 16, code_y, two, FIGURE_INK, 256);
     }
     for (b, label) in [trusted::ALLOW, trusted::DENY].into_iter().zip(keys) {
-        studio_key(p, b, label);
+        studio_key(p, b, label, lift);
     }
+    top
 }
 
 /// One of Studio's keys (63 high, round by 19): Allow's black with white print, the other grey;
 /// its word 15/20 in the middle, its line box half a px down from the key's 21.5 (the reference
 /// prints it there: owner-ask-location's Allow inked from 1352 to 1374, its key from 1300).
 #[cfg(band_over_app)]
-fn studio_key<B: Hardware>(p: &mut Pen<B>, b: u8, label: &[u8]) {
+fn studio_key<B: Hardware>(p: &mut Pen<B>, b: u8, label: &[u8], lift: u32) {
     let [x, y, w, h] = trusted::studio_rect(b);
+    let y = y + lift;
+    if y >= H {
+        return;
+    }
     let allow = b == trusted::ALLOW;
     round_rect(p, x, y, w, h, if allow { BLACK } else { GREY });
     KEY.centre(p, y + (h - KEY.line) / 2 + 1, label, if allow { PAPER } else { BLACK }, 256);
@@ -849,7 +886,12 @@ fn lay_scrim<B: Hardware>(p: &mut Pen<B>) {
 #[cfg(band_over_app)]
 fn round_rect<B: Hardware>(p: &mut Pen<B>, x: u32, y: u32, w: u32, h: u32, color: u32) {
     let r = if h > 128 { 54 } else { 38 };
+    let c = p.clip;
     for k in 0..h {
+        // (only the rows of the pen's clip: a card coming in is drawn a strip at a time)
+        if y + k < c.y0 || y + k >= c.y1 {
+            continue;
+        }
         let m = k.min(h - 1 - k);
         let d = if m < r { (r - m) as f32 - 0.5 } else { 0.0 };
         let inset = r as f32 - sqrtf((r * r) as f32 - d * d);

@@ -199,6 +199,11 @@ fn blend(under: u32, ink: u32, a: u32) -> u32 {
 
 /// A glyph's runs, its ink's top left corner at (x, y).
 fn draw<B: Hardware>(p: &mut Pen<B>, g: &Glyph, x: i32, y: i32, ink: u32, share: u32) {
+    // (none of its rows in the pen's clip: nothing to decode; Display draws a card coming in a
+    // strip of rows at a time)
+    if y >= p.clip.y1 as i32 || y + g.h <= p.clip.y0 as i32 {
+        return;
+    }
     let (total, mut i, mut at) = (g.w * g.h, 0, g.at);
     while i < total {
         let b = ATLAS[at];
@@ -251,6 +256,9 @@ pub fn draw_picture<B: Hardware>(p: &mut Pen<B>, at: usize, x: u32, y: u32, side
     let (ox, oy) = (u16_at(at) as u16 as i16 as i32, u16_at(at + 2) as u16 as i16 as i32);
     let (w, h) = (u16_at(at + 4) as i32, u16_at(at + 6) as i32);
     let (x0, y0) = (x as i32 + ox, y as i32 + oy);
+    if y0 >= p.clip.y1 as i32 || y0 + h <= p.clip.y0 as i32 {
+        return;
+    }
     let (total, mut i, mut at) = (w * h, 0, at + 8);
     let mut lay = |p: &mut Pen<B>, k: i32, a: u32| {
         if a != 0 {
