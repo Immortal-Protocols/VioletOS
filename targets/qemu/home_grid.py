@@ -188,6 +188,12 @@ def settings_open(label):
 _home_setup_settled = False
 _home_opened_app = False
 _home_shown_seen = 0
+def cancel_home_open():
+    """Clear the pending app-open flag when a tile tap did not leave Home."""
+    global _home_opened_app
+    _home_opened_app = False
+
+
 def open_icon(name):
     global _home_scroll, _home_setup_settled, _home_opened_app, _home_shown_seen
     if name == "agent":
