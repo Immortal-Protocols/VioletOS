@@ -1,0 +1,3154 @@
+{
+ "push": {
+  "spring": {
+   "response": 0.35,
+   "dampingRatio": 1
+  },
+  "thrown": {
+   "response": 0.4,
+   "dampingRatio": 0.8
+  },
+  "flick": 300,
+  "under": 0.3,
+  "dismiss": 0.5
+ },
+ "powerKey": {
+  "hold": 0.42,
+  "double": 0.32
+ },
+ "power": {
+  "height": 81,
+  "key": "fault",
+  "bar": "fault-level",
+  "print": "on-fault",
+  "holdAtEnd": 0.35
+ },
+ "hold": {
+  "seconds": 3,
+  "back": 0.2,
+  "ticks": [
+   1,
+   2
+  ],
+  "words": [
+   "Hold to power off",
+   "Keep holding",
+   "Powering off"
+  ]
+ },
+ "slide": {
+  "complete": 0.5,
+  "flick": {
+   "share": 0.3,
+   "speed": 150
+  },
+  "home": {
+   "response": 0.3,
+   "dampingRatio": 1
+  },
+  "through": {
+   "response": 0.28,
+   "dampingRatio": 1
+  },
+  "words": [
+   "Slide to power off",
+   "Let go",
+   "Powering off"
+  ]
+ },
+ "softEdge": {
+  "height": 64,
+  "rest": 36,
+  "appears": 24,
+  "layers": [
+   {
+    "blur": 1.5,
+    "solidTo": 0.62,
+    "goneAt": 1
+   },
+   {
+    "blur": 4,
+    "solidTo": 0.44,
+    "goneAt": 0.82
+   },
+   {
+    "blur": 10,
+    "solidTo": 0.28,
+    "goneAt": 0.64
+   },
+   {
+    "blur": 22,
+    "solidTo": 0.12,
+    "goneAt": 0.46,
+    "saturate": 1.1
+   }
+  ],
+  "radiusAt": [
+   [
+    0,
+    24
+   ],
+   [
+    8,
+    24
+   ],
+   [
+    18,
+    16
+   ],
+   [
+    29,
+    6.5
+   ],
+   [
+    41,
+    2.4
+   ],
+   [
+    52,
+    0.7
+   ],
+   [
+    64,
+    0
+   ]
+  ],
+  "saturate": 1.1,
+  "tint": [
+   [
+    0,
+    0.46
+   ],
+   [
+    0.36,
+    0.3
+   ],
+   [
+    0.78,
+    0
+   ]
+  ]
+ },
+ "meld": {
+  "vessel": {
+   "width": 314,
+   "height": 526,
+   "line": 41,
+   "hold": 25
+  },
+  "tiers": [
+   [
+    "Seed",
+    12,
+    2
+   ],
+   [
+    "Berry",
+    16,
+    6
+   ],
+   [
+    "Apricot",
+    20.5,
+    12
+   ],
+   [
+    "Citron",
+    25.5,
+    20
+   ],
+   [
+    "Matcha",
+    31,
+    30
+   ],
+   [
+    "Lagoon",
+    37,
+    45
+   ],
+   [
+    "Cobalt",
+    43.5,
+    65
+   ],
+   [
+    "Iris",
+    51,
+    90
+   ],
+   [
+    "Rose",
+    59,
+    120
+   ],
+   [
+    "Moonstone",
+    68,
+    160
+   ],
+   [
+    "Solaris",
+    78,
+    250
+   ]
+  ],
+  "hands": [
+   [
+    0,
+    [
+     39,
+     36,
+     25
+    ]
+   ],
+   [
+    3,
+    [
+     33,
+     30,
+     23,
+     14
+    ]
+   ],
+   [
+    5,
+    [
+     28,
+     27,
+     22,
+     15,
+     8
+    ]
+   ]
+  ],
+  "gravity": 890,
+  "restitution": 0.2,
+  "damp": 0.9975,
+  "substeps": 4,
+  "iterations": 6,
+  "cooldown": 0.36,
+  "chain": {
+   "time": 1.15,
+   "most": 6
+  },
+  "supernova": 1000,
+  "line": {
+   "settle": 0.9,
+   "ends": 2.2,
+   "forgives": 2.5
+  },
+  "colours": [
+   [
+    "#F6F1E6",
+    "#E6DDCB",
+    "#D2C7B0",
+    0
+   ],
+   [
+    "#F6D3C8",
+    "#EBAE9B",
+    "#DC8B74",
+    0
+   ],
+   [
+    "#FFC59A",
+    "#FF9A57",
+    "#F47A2C",
+    0
+   ],
+   [
+    "#F6E59A",
+    "#EBCB52",
+    "#D9AE22",
+    0
+   ],
+   [
+    "#D5DDA6",
+    "#AEBE72",
+    "#879C4C",
+    0
+   ],
+   [
+    "#B9DCD5",
+    "#7DB9B1",
+    "#4C968E",
+    0
+   ],
+   [
+    "#9DB6F8",
+    "#5C84EE",
+    "#2F5BDD",
+    0
+   ],
+   [
+    "#C8BEEF",
+    "#9684DA",
+    "#6C57C2",
+    0
+   ],
+   [
+    "#E3A9BB",
+    "#C46C89",
+    "#9C3F60",
+    0
+   ],
+   [
+    "#F2F3F4",
+    "#D5DAE0",
+    "#B1B9C4",
+    0.12
+   ],
+   [
+    "#FFE08A",
+    "#FFA838",
+    "#FF5A14",
+    0.3
+   ]
+  ],
+  "look": {
+   "across": 0.85,
+   "grain": {
+    "cell": 0.6,
+    "light": 0.06,
+    "dark": 0.05
+   },
+   "glow": 1.3
+  },
+  "impact": {
+   "gather": 0.07,
+   "hold": [
+    0,
+    0,
+    0,
+    0
+   ],
+   "pop": {
+    "from": 0.5,
+    "speed": 7,
+    "stiffness": 320,
+    "damping": 19
+   },
+   "flash": 0,
+   "ring": {
+    "from": 0.85,
+    "to": 1.95,
+    "time": 0.38,
+    "width": 0.2
+   },
+   "nudge": {
+    "reach": 2.8,
+    "speed": [
+     110,
+     22,
+     30
+    ],
+    "stiffness": 340,
+    "damping": 24
+   },
+   "shake": [
+    1.4,
+    0.9,
+    1.2,
+    8
+   ],
+   "drops": [
+    8,
+    2,
+    3,
+    28
+   ]
+  },
+  "sound": {
+   "high": 392,
+   "steps": [
+    0,
+    2,
+    4,
+    7,
+    9,
+    12
+   ],
+   "from": 1.7,
+   "falls": 0.05,
+   "time": 0.26,
+   "gain": 0.16
+  },
+  "feel": {
+   "drop": "press",
+   "land": "tick",
+   "meld": "commit",
+   "chain": "success",
+   "fresh": "success",
+   "line": "warning",
+   "end": "error"
+  }
+ },
+ "glide": {
+  "open": 0.085,
+  "close": 0.07,
+  "least": 0.04
+ },
+ "agentOpen": {
+  "spring": {
+   "response": 0.344,
+   "dampingRatio": 1
+  },
+  "closeTau": 0.075,
+  "seenFrom": 0.88,
+  "wholeAt": 0.995,
+  "scaleFrom": 0.96,
+  "measured": [
+   [
+    0,
+    0.08
+   ],
+   [
+    17,
+    0.19
+   ],
+   [
+    33,
+    0.3
+   ],
+   [
+    50,
+    0.42
+   ],
+   [
+    67,
+    0.52
+   ],
+   [
+    83,
+    0.6
+   ],
+   [
+    100,
+    0.68
+   ],
+   [
+    133,
+    0.79
+   ],
+   [
+    167,
+    0.87
+   ],
+   [
+    200,
+    0.92
+   ],
+   [
+    250,
+    0.962
+   ],
+   [
+    300,
+    0.983
+   ],
+   [
+    350,
+    0.992
+   ],
+   [
+    400,
+    0.996
+   ],
+   [
+    483,
+    1
+   ]
+  ]
+ },
+ "agentHome": {
+  "foot": {
+   "above": 8,
+   "clear": 16,
+   "swap": "snap"
+  },
+  "rest": {
+   "out": 10,
+   "dots": 0.8,
+   "hit": 30
+  },
+  "talk": {
+   "high": 64,
+   "hold": 0.35,
+   "words": {
+    "rest": "Talk to build",
+    "listening": "Listening",
+    "holding": "Let go to send",
+    "thinking": "Thinking",
+    "speaking": "Answering"
+   }
+  },
+  "voice": {
+   "wordEvery": 0.16,
+   "heard": 0.2,
+   "rest": "Say what to build",
+   "stand": [
+    "Build a tea timer that rings twice",
+    "Build a weather application for Berlin",
+    "Make a habit tracker with a dot for each day"
+   ]
+  }
+ },
+ "droplet": {
+  "calm": {
+   "response": 0.6,
+   "dampingRatio": 1
+  },
+  "voice": {
+   "response": 0.16,
+   "dampingRatio": 1
+  },
+  "keyY": 297.5,
+  "keyLen": 72,
+  "out": 15,
+  "plateau": 46,
+  "shoulder": 30,
+  "shoulderGrows": 0.9,
+  "ease": [
+   0.42,
+   0.62
+  ],
+  "swell": 0.25,
+  "follows": 0.5,
+  "commit": 96,
+  "flick": 550,
+  "pushAway": 14,
+  "shape": {
+   "response": 0.34,
+   "dampingRatio": 0.62
+  },
+  "wobble": {
+   "response": 0.5,
+   "dampingRatio": 0.42
+  },
+  "breath": 1.6,
+  "breathRate": 2.1,
+  "beckonEvery": 3.2,
+  "beckon": 150,
+  "hint": {
+   "response": 0.4,
+   "dampingRatio": 1
+  },
+  "hintBy": 10,
+  "sweep": 60,
+  "wave": 150,
+  "melts": 0.25,
+  "dots": {
+   "r": 1.7,
+   "gap": 7,
+   "low": 0.5,
+   "period": 1.2,
+   "goneAt": 22
+  },
+  "top": {
+   "centre": 180,
+   "camera": {
+    "y": 18,
+    "r": 10
+   },
+   "out": 39,
+   "plateau": 34,
+   "shoulder": 12,
+   "shoulderGrows": 0.55,
+   "dotsAt": 33.5
+  }
+ },
+ "chess": {
+  "depth": 3,
+  "pause": 0.26,
+  "least": 0.52,
+  "grid": 9
+ },
+ "resize": {
+  "tau": 0.085,
+  "duration": 0.6,
+  "key": "press",
+  "pulse": 1.3
+ },
+ "editFoot": {
+  "rest": "Done",
+  "carrying": "Delete",
+  "over": 1.12,
+  "bin": {
+   "cols": 9,
+   "rows": 9,
+   "pitch": 2.5,
+   "dot": 2,
+   "appears": 0.18,
+   "lidOpen": -34,
+   "lidShuts": 0.3,
+   "shutAfter": 0.1,
+   "clack": "press",
+   "stays": 0.75
+  },
+  "swallow": 0.2
+ },
+ "windowEdge": {
+  "height": 24,
+  "appears": 24,
+  "thin": 16,
+  "layers": [
+   {
+    "blur": 1,
+    "solidTo": 0.7,
+    "goneAt": 1
+   },
+   {
+    "blur": 2,
+    "solidTo": 0.45,
+    "goneAt": 0.8
+   },
+   {
+    "blur": 4,
+    "solidTo": 0.22,
+    "goneAt": 0.58
+   },
+   {
+    "blur": 8,
+    "solidTo": 0.06,
+    "goneAt": 0.36
+   }
+  ]
+ },
+ "haptics": {
+  "gap": 40,
+  "compass": {
+   "every": 30,
+   "mark": "tick",
+   "cardinal": "press",
+   "past": 1.5,
+   "facing": "commit",
+   "facingWithin": 8
+  },
+  "scrub": {
+   "second": "tick",
+   "long": 15,
+   "longMark": "press",
+   "end": "commit"
+  },
+  "scrubLine": {
+   "rest": 6,
+   "held": 12,
+   "knob": 22,
+   "settle": 220
+  },
+  "table": [
+   [
+    "tick",
+    "a step that is one of many",
+    "a key of the keyboard · a step of a slider, a dial, a stepper · a choice in a segmented control, a menu, a checkbox · a dot drawn in Icons · a second on the tape scale · a mark of the compass · a tile changing its size · a piece lifted in Chess · letting go of something that then goes back (the key that powers off, a row swiped aside) · the agent hearing that you stopped"
+   ],
+   [
+    "press",
+    "a key that does something at once",
+    "every strong, accent and square key · a digit on the passcode keypad · taking hold of the key that powers off · a long mark on the tape scale · a point of the compass · handing words to the agent"
+   ],
+   [
+    "commit",
+    "a state that is now different",
+    "a switch thrown · a sheet or the agent coming up · an application closing to Home · Home entering its edit mode · a tile dropped in its new place · a row swiped far enough to delete when let go · a slider at its end · a marker chosen on the map · facing the point you are guided to · a move made in Chess · the end of the tape while winding"
+   ],
+   [
+    "success",
+    "something finished as asked",
+    "the passcode accepted · a fingerprint learnt · a device paired · a picture given to an application · a recording kept · an application installed · the phone powering off"
+   ],
+   [
+    "warning",
+    "this cannot be left yet",
+    "a touch beside a sheet that must be answered"
+   ],
+   [
+    "error",
+    "refused",
+    "a wrong passcode · a password a network refused · a sum that cannot be worked out"
+   ]
+  ],
+  "none": [
+   "scrolling, and reaching the end of a list",
+   "a page arriving from the right or a sheet settling (its key already answered)",
+   "the agent speaking, its voices and its edge",
+   "a notice arriving while the phone is in the hand (the island moves; a notice that arrives while the screen is off is the one case with a pattern of its own, to come)",
+   "typing a letter into a field beyond the key itself",
+   "anything that repeats faster than twenty times a second"
+  ]
+ },
+ "edgeListening": {
+  "bright": 0.94,
+  "reach": 0.8,
+  "soft": 0.3,
+  "breath": 0.045,
+  "period": 5.03,
+  "rows": 3,
+  "rowBright": [
+   1,
+   0.84,
+   0.68
+  ],
+  "inner": 0.82,
+  "marked": [
+   0.2,
+   0.14,
+   0.1
+  ],
+  "you": {
+   "bright": 0.8,
+   "reach": 0.8,
+   "marked": [
+    0.2,
+    0.14,
+    0.1
+   ]
+  }
+ },
+ "edgeAround": {
+  "spread": 0.6,
+  "curve": [
+   0.2,
+   0,
+   0,
+   1
+  ],
+  "soft": 0.06,
+  "crest": 0.6,
+  "crestWidth": 0.07,
+  "listen": 0.62,
+  "marked": 0.22,
+  "breath": 0.08,
+  "breathRate": 1.25,
+  "speed": 900,
+  "fades": 0.35,
+  "beads": 2,
+  "beadSpeed": 0.32,
+  "beadWidth": 14,
+  "leave": 0.3,
+  "closeTau": 0.075,
+  "styles": {
+   "swell": {
+    "form": "liquid",
+    "mode": "swell",
+    "rows": 1,
+    "gap": 0,
+    "first": 0,
+    "pitch": 2,
+    "drop": {
+     "out": 22,
+     "half": 18,
+     "dots": 1.6,
+     "spring": {
+      "response": 0.22,
+      "dampingRatio": 0.45
+     }
+    }
+   },
+   "spill": {
+    "form": "liquid",
+    "mode": "spill",
+    "rows": 1,
+    "gap": 0,
+    "first": 0,
+    "pitch": 2,
+    "reach": [
+     34,
+     300
+    ],
+    "thick": [
+     3.2,
+     6
+    ],
+    "sh": 80,
+    "up": 5,
+    "down": 1.6,
+    "flowDots": 3,
+    "dotSpeed": 70
+   },
+   "beads": {
+    "form": "liquid",
+    "mode": "beads",
+    "rows": 1,
+    "gap": 0,
+    "first": 0,
+    "pitch": 2,
+    "rate": [
+     0.5,
+     4
+    ],
+    "size": [
+     5,
+     10
+    ],
+    "v0": 240,
+    "drag": 0.5,
+    "pull": 5
+   },
+   "ripple": {
+    "form": "liquid",
+    "mode": "ripple",
+    "rows": 1,
+    "gap": 0,
+    "first": 0,
+    "pitch": 2,
+    "film": [
+     2.4,
+     3.4
+    ],
+    "span": 360,
+    "onset": 0.07,
+    "gaps": [
+     0.45,
+     0.9
+    ],
+    "think": 1.1,
+    "height": [
+     6,
+     15
+    ],
+    "width": [
+     30,
+     36
+    ],
+    "speed": 165,
+    "slow": 0.25,
+    "decay": 1.8,
+    "birth": 0.22,
+    "dots": true,
+    "drop": {
+     "out": 7,
+     "half": 6,
+     "dots": 1.3
+    }
+   },
+   "round": {
+    "form": "liquid",
+    "mode": "ripple",
+    "loop": true,
+    "rows": 1,
+    "gap": 0,
+    "first": 0,
+    "pitch": 2,
+    "film": [
+     1.8,
+     2.4
+    ],
+    "onset": 0.08,
+    "gaps": [
+     0.55,
+     1.1
+    ],
+    "think": 1.4,
+    "height": [
+     6,
+     13
+    ],
+    "width": [
+     30,
+     10
+    ],
+    "speed": 330,
+    "slow": 0,
+    "decay": 5,
+    "birth": 0.2,
+    "dots": true,
+    "drop": {
+     "out": 6,
+     "half": 5,
+     "dots": 1.3
+    }
+   },
+   "sea": {
+    "form": "liquid",
+    "mode": "pour",
+    "pour": true,
+    "rows": 1,
+    "gap": 0,
+    "first": 0,
+    "pitch": 2,
+    "spread": 1.9,
+    "curve": [
+     0.42,
+     0,
+     0.18,
+     1
+    ],
+    "leave": 1.4,
+    "leaveCurve": [
+     0.25,
+     0.05,
+     0.2,
+     1
+    ],
+    "film": 6,
+    "tip": 240,
+    "reachMax": 0.62,
+    "neck": [
+     56,
+     130
+    ],
+    "floor": 0.2,
+    "blur": 30,
+    "travel": 320,
+    "speedGain": 1.8,
+    "up": 22,
+    "down": 9,
+    "envUp": 30,
+    "envDown": 10,
+    "stretch": 1.6,
+    "fillet": 24,
+    "filletGrow": 1.5,
+    "ease": 3,
+    "easeR": 4,
+    "amp": 4.8,
+    "wave": [
+     380,
+     250
+    ],
+    "speed": 58,
+    "fall": 650,
+    "drop": {
+     "calm": true,
+     "out": 3.5,
+     "half": 4,
+     "dots": 1.25
+    }
+   },
+   "scoop": {
+    "form": "liquid",
+    "mode": "pour",
+    "pour": true,
+    "rows": 1,
+    "gap": 0,
+    "first": 0,
+    "pitch": 2,
+    "spread": 1.9,
+    "curve": [
+     0.42,
+     0,
+     0.18,
+     1
+    ],
+    "leave": 1.4,
+    "leaveCurve": [
+     0.25,
+     0.05,
+     0.2,
+     1
+    ],
+    "film": 6,
+    "tip": 240,
+    "reachMax": 1,
+    "neck": [
+     56,
+     130
+    ],
+    "floor": 0.2,
+    "blur": 30,
+    "travel": 320,
+    "speedGain": 1.8,
+    "up": 22,
+    "down": 9,
+    "envUp": 30,
+    "envDown": 10,
+    "stretch": 1.6,
+    "fillet": 24,
+    "filletGrow": 1.5,
+    "ease": 3,
+    "easeR": 4,
+    "amp": 4.5,
+    "wave": [
+     460,
+     300
+    ],
+    "speed": 62,
+    "fall": 0,
+    "drop": {
+     "calm": true,
+     "out": 3.5,
+     "half": 4,
+     "dots": 1.25
+    },
+    "lead": 2.4
+   },
+   "current": {
+    "form": "liquid",
+    "mode": "pour",
+    "pour": true,
+    "rows": 1,
+    "gap": 0,
+    "first": 0,
+    "pitch": 2,
+    "spread": 1.9,
+    "curve": [
+     0.42,
+     0,
+     0.18,
+     1
+    ],
+    "leave": 1.4,
+    "leaveCurve": [
+     0.25,
+     0.05,
+     0.2,
+     1
+    ],
+    "film": 6,
+    "tip": 240,
+    "reachMax": 1,
+    "neck": [
+     56,
+     130
+    ],
+    "floor": 0.2,
+    "blur": 30,
+    "travel": 320,
+    "speedGain": 2.2,
+    "up": 22,
+    "down": 9,
+    "envUp": 30,
+    "envDown": 10,
+    "stretch": 1.6,
+    "fillet": 24,
+    "filletGrow": 1.5,
+    "ease": 3,
+    "easeR": 4,
+    "amp": 4.2,
+    "wave": [
+     520,
+     340
+    ],
+    "speed": 45,
+    "fall": 0,
+    "drop": {
+     "calm": true,
+     "out": 3.5,
+     "half": 4,
+     "dots": 1.25
+    },
+    "current": true,
+    "weights": [
+     0.55,
+     0.45
+    ]
+   },
+   "surge": {
+    "form": "liquid",
+    "mode": "pour",
+    "pour": true,
+    "rows": 1,
+    "gap": 0,
+    "first": 0,
+    "pitch": 2,
+    "spread": 1.9,
+    "curve": [
+     0.42,
+     0,
+     0.18,
+     1
+    ],
+    "leave": 1.4,
+    "leaveCurve": [
+     0.25,
+     0.05,
+     0.2,
+     1
+    ],
+    "film": 6,
+    "tip": 240,
+    "reachMax": 1,
+    "neck": [
+     40,
+     90
+    ],
+    "floor": 0.2,
+    "blur": 30,
+    "travel": 320,
+    "speedGain": 1.8,
+    "up": 22,
+    "down": 9,
+    "envUp": 30,
+    "envDown": 10,
+    "stretch": 1.6,
+    "fillet": 24,
+    "filletGrow": 1.5,
+    "ease": 3,
+    "easeR": 4,
+    "amp": 0,
+    "wave": [],
+    "speed": 70,
+    "fall": 0,
+    "drop": {
+     "calm": true,
+     "out": 3.5,
+     "half": 4,
+     "dots": 1.25
+    },
+    "swell": {
+     "onset": 0.06,
+     "gaps": [
+      0.45,
+      1.2
+     ],
+     "height": [
+      2.5,
+      4.8
+     ],
+     "width": 130,
+     "speed": 260,
+     "decay": 3
+    }
+   },
+   "sea1": {
+    "form": "liquid",
+    "mode": "sea",
+    "rows": 1,
+    "gap": 0,
+    "first": 0,
+    "pitch": 2,
+    "film": 2.6,
+    "span": 520,
+    "amp": 15,
+    "wave": [
+     640,
+     410
+    ],
+    "weights": [
+     0.62,
+     0.38
+    ],
+    "speed": 60,
+    "travel": 300,
+    "blur": 70,
+    "clear": [
+     24,
+     60
+    ]
+   },
+   "bow": {
+    "form": "liquid",
+    "mode": "sea",
+    "rows": 1,
+    "gap": 0,
+    "first": 0,
+    "pitch": 2,
+    "film": 2.6,
+    "span": 700,
+    "amp": 17,
+    "wave": [
+     1150
+    ],
+    "weights": [
+     1
+    ],
+    "speed": 45,
+    "travel": 300,
+    "blur": 110,
+    "clear": [
+     24,
+     70
+    ]
+   },
+   "rim": {
+    "form": "liquid",
+    "mode": "rim",
+    "rows": 1,
+    "gap": 0,
+    "first": 0,
+    "pitch": 2,
+    "film": 2.4,
+    "near": 5,
+    "swell": 7,
+    "travel": 700,
+    "freq": 0.006,
+    "rate": 0.4
+   },
+   "light": {
+    "form": "light",
+    "rows": 1,
+    "gap": 0,
+    "first": 0,
+    "pitch": 2,
+    "core": [
+     1.2,
+     2.6
+    ],
+    "body": [
+     3,
+     10
+    ],
+    "bloom": [
+     8,
+     28
+    ],
+    "bodyAlpha": 0.55,
+    "bloomAlpha": 0.26,
+    "hot": 0.3,
+    "hues": [
+     -18,
+     0,
+     22
+    ],
+    "lights": [
+     -0.06,
+     0,
+     0.1
+    ],
+    "cfreq": 0.0032,
+    "flow": 0.05,
+    "flowGain": 0.3,
+    "attack": 30,
+    "release": 7,
+    "gain": 1.2,
+    "global": 0.35,
+    "travelAmt": 0.45,
+    "travel": 900,
+    "fade": 0.15,
+    "restAll": 0.12,
+    "rest": 0.25,
+    "breath": 0.12,
+    "up": 28,
+    "down": 6,
+    "envUp": 30,
+    "envDown": 6,
+    "dark": [
+     1.6,
+     0.1
+    ]
+   },
+   "ember": {
+    "form": "light",
+    "rows": 1,
+    "gap": 0,
+    "first": 0,
+    "pitch": 2,
+    "core": [
+     1.2,
+     2.6
+    ],
+    "body": [
+     3,
+     10
+    ],
+    "bloom": [
+     10,
+     34
+    ],
+    "bodyAlpha": 0.6,
+    "bloomAlpha": 0.3,
+    "hot": 0.3,
+    "hues": [
+     -26,
+     -4,
+     16
+    ],
+    "lights": [
+     -0.12,
+     0,
+     0.06
+    ],
+    "cfreq": 0.0032,
+    "flow": 0.03,
+    "flowGain": 0.3,
+    "attack": 30,
+    "release": 5,
+    "gain": 1.2,
+    "global": 0.35,
+    "travelAmt": 0.45,
+    "travel": 900,
+    "fade": 0.15,
+    "restAll": 0.12,
+    "rest": 0.25,
+    "breath": 0.12,
+    "up": 28,
+    "down": 6,
+    "envUp": 30,
+    "envDown": 6,
+    "dark": [
+     1.6,
+     0.1
+    ]
+   },
+   "veil": {
+    "form": "light",
+    "rows": 1,
+    "gap": 0,
+    "first": 0,
+    "pitch": 2,
+    "core": [
+     1,
+     2
+    ],
+    "body": [
+     2.5,
+     8
+    ],
+    "bloom": [
+     12,
+     34
+    ],
+    "bodyAlpha": 0.55,
+    "bloomAlpha": 0.2,
+    "hot": 0.15,
+    "hues": [
+     0,
+     0,
+     0
+    ],
+    "lights": [
+     0,
+     0,
+     0
+    ],
+    "cfreq": 0.0032,
+    "flow": 0.05,
+    "flowGain": 0.3,
+    "attack": 30,
+    "release": 7,
+    "gain": 1.2,
+    "global": 0.35,
+    "travelAmt": 0.45,
+    "travel": 900,
+    "fade": 0.15,
+    "restAll": 0.12,
+    "rest": 0.25,
+    "breath": 0.12,
+    "up": 28,
+    "down": 6,
+    "envUp": 30,
+    "envDown": 6,
+    "dark": [
+     1.6,
+     0.1
+    ]
+   },
+   "throb": {
+    "form": "light",
+    "rows": 1,
+    "gap": 0,
+    "first": 0,
+    "pitch": 2,
+    "core": [
+     1.2,
+     2.6
+    ],
+    "body": [
+     3,
+     12
+    ],
+    "bloom": [
+     8,
+     32
+    ],
+    "bodyAlpha": 0.55,
+    "bloomAlpha": 0.26,
+    "hot": 0.3,
+    "hues": [
+     -18,
+     0,
+     22
+    ],
+    "lights": [
+     -0.06,
+     0,
+     0.1
+    ],
+    "cfreq": 0.0032,
+    "flow": 0.05,
+    "flowGain": 0.3,
+    "attack": 40,
+    "release": 9,
+    "gain": 1.2,
+    "global": 0.8,
+    "travelAmt": 0,
+    "travel": 900,
+    "fade": 0.15,
+    "restAll": 0.12,
+    "rest": 0.25,
+    "breath": 0.12,
+    "up": 28,
+    "down": 6,
+    "envUp": 30,
+    "envDown": 6,
+    "dark": [
+     1.6,
+     0.1
+    ]
+   },
+   "waves": {
+    "form": "light",
+    "rows": 1,
+    "gap": 0,
+    "first": 0,
+    "pitch": 2,
+    "core": [
+     1.2,
+     2.6
+    ],
+    "body": [
+     3,
+     10
+    ],
+    "bloom": [
+     8,
+     28
+    ],
+    "bodyAlpha": 0.55,
+    "bloomAlpha": 0.26,
+    "hot": 0.3,
+    "hues": [
+     -18,
+     0,
+     22
+    ],
+    "lights": [
+     -0.06,
+     0,
+     0.1
+    ],
+    "cfreq": 0.0032,
+    "flow": 0.05,
+    "flowGain": 0.3,
+    "attack": 30,
+    "release": 7,
+    "gain": 1.2,
+    "global": 0.25,
+    "travelAmt": 0.2,
+    "travel": 900,
+    "fade": 0.15,
+    "restAll": 0.12,
+    "rest": 0.25,
+    "breath": 0.12,
+    "up": 28,
+    "down": 6,
+    "envUp": 30,
+    "envDown": 6,
+    "dark": [
+     1.6,
+     0.1
+    ],
+    "lobes": [
+     [
+      260,
+      0.35,
+      0.9,
+      3
+     ],
+     [
+      410,
+      -0.22,
+      0.7,
+      3
+     ],
+     [
+      170,
+      0.6,
+      0.5,
+      4
+     ]
+    ]
+   },
+   "pour": {
+    "form": "light",
+    "rows": 1,
+    "gap": 0,
+    "first": 0,
+    "pitch": 2,
+    "core": [
+     1.2,
+     2.6
+    ],
+    "body": [
+     3,
+     10
+    ],
+    "bloom": [
+     8,
+     28
+    ],
+    "bodyAlpha": 0.55,
+    "bloomAlpha": 0.26,
+    "hot": 0.3,
+    "hues": [
+     -18,
+     0,
+     22
+    ],
+    "lights": [
+     -0.06,
+     0,
+     0.1
+    ],
+    "cfreq": 0.0032,
+    "flow": 0.05,
+    "flowGain": 0.3,
+    "attack": 30,
+    "release": 7,
+    "gain": 1.2,
+    "global": 0.15,
+    "travelAmt": 0,
+    "travel": 900,
+    "fade": 0.15,
+    "restAll": 0,
+    "rest": 0.35,
+    "breath": 0.12,
+    "up": 28,
+    "down": 6,
+    "envUp": 30,
+    "envDown": 6,
+    "dark": [
+     1.6,
+     0.1
+    ],
+    "tide": [
+     0.12,
+     10,
+     2.2
+    ],
+    "tideAmt": 0.85
+   },
+   "orbit": {
+    "form": "light",
+    "rows": 1,
+    "gap": 0,
+    "first": 0,
+    "pitch": 2,
+    "core": [
+     1.2,
+     2.6
+    ],
+    "body": [
+     3,
+     10
+    ],
+    "bloom": [
+     8,
+     28
+    ],
+    "bodyAlpha": 0.55,
+    "bloomAlpha": 0.26,
+    "hot": 0.3,
+    "hues": [
+     -18,
+     0,
+     22
+    ],
+    "lights": [
+     -0.06,
+     0,
+     0.1
+    ],
+    "cfreq": 0.0032,
+    "flow": 0.05,
+    "flowGain": 0.3,
+    "attack": 30,
+    "release": 7,
+    "gain": 1.2,
+    "global": 0.15,
+    "travelAmt": 0.2,
+    "travel": 900,
+    "fade": 0.15,
+    "restAll": 0.08,
+    "rest": 0.15,
+    "breath": 0.12,
+    "up": 28,
+    "down": 6,
+    "envUp": 30,
+    "envDown": 6,
+    "dark": [
+     1.6,
+     0.1
+    ],
+    "orbit": {
+     "count": 2,
+     "speed": 260,
+     "width": 70,
+     "base": 0.45,
+     "amp": 0.8
+    }
+   },
+   "rays": {
+    "form": "light",
+    "rows": 1,
+    "gap": 0,
+    "first": 0,
+    "pitch": 2,
+    "core": [
+     1.2,
+     2.6
+    ],
+    "body": [
+     3,
+     10
+    ],
+    "bloom": [
+     9,
+     36
+    ],
+    "bodyAlpha": 0.55,
+    "bloomAlpha": 0.3,
+    "hot": 0.3,
+    "hues": [
+     -18,
+     0,
+     22
+    ],
+    "lights": [
+     -0.06,
+     0,
+     0.1
+    ],
+    "cfreq": 0.0032,
+    "flow": 0.05,
+    "flowGain": 0.3,
+    "attack": 30,
+    "release": 7,
+    "gain": 1.2,
+    "global": 0.35,
+    "travelAmt": 0.45,
+    "travel": 900,
+    "fade": 0.15,
+    "restAll": 0.12,
+    "rest": 0.25,
+    "breath": 0.12,
+    "up": 28,
+    "down": 6,
+    "envUp": 30,
+    "envDown": 6,
+    "dark": [
+     1.6,
+     0.1
+    ],
+    "mod": 0.85,
+    "mfreq": 0.11,
+    "mspeed": 0.6
+   },
+   "caustic": {
+    "form": "light",
+    "rows": 1,
+    "gap": 0,
+    "first": 0,
+    "pitch": 2,
+    "core": [
+     1.2,
+     2.6
+    ],
+    "body": [
+     3,
+     10
+    ],
+    "bloom": [
+     9,
+     32
+    ],
+    "bodyAlpha": 0.55,
+    "bloomAlpha": 0.32,
+    "hot": 0.3,
+    "hues": [
+     -18,
+     0,
+     22
+    ],
+    "lights": [
+     -0.06,
+     0,
+     0.1
+    ],
+    "cfreq": 0.0032,
+    "flow": 0.05,
+    "flowGain": 0.3,
+    "attack": 30,
+    "release": 7,
+    "gain": 1.2,
+    "global": 0.35,
+    "travelAmt": 0.45,
+    "travel": 900,
+    "fade": 0.15,
+    "restAll": 0.12,
+    "rest": 0.25,
+    "breath": 0.12,
+    "up": 28,
+    "down": 6,
+    "envUp": 30,
+    "envDown": 6,
+    "dark": [
+     1.6,
+     0.1
+    ],
+    "caustic": 0.6
+   },
+   "aurora": {
+    "form": "light",
+    "rows": 1,
+    "gap": 0,
+    "first": 0,
+    "pitch": 2,
+    "core": [
+     0.8,
+     1.6
+    ],
+    "body": [
+     3,
+     10
+    ],
+    "bloom": [
+     8,
+     40
+    ],
+    "bodyAlpha": 0.55,
+    "bloomAlpha": 0.28,
+    "hot": 0.3,
+    "hues": [
+     -18,
+     0,
+     22
+    ],
+    "lights": [
+     -0.06,
+     0,
+     0.1
+    ],
+    "cfreq": 0.0032,
+    "flow": 0.03,
+    "flowGain": 0.3,
+    "attack": 30,
+    "release": 7,
+    "gain": 1.2,
+    "global": 0.35,
+    "travelAmt": 0.45,
+    "travel": 900,
+    "fade": 0.15,
+    "restAll": 0.12,
+    "rest": 0.25,
+    "breath": 0.12,
+    "up": 28,
+    "down": 6,
+    "envUp": 30,
+    "envDown": 6,
+    "dark": [
+     1.6,
+     0.1
+    ],
+    "mod": 0.9,
+    "mfreq": 0.012,
+    "mspeed": 0.25
+   },
+   "prism": {
+    "form": "light",
+    "rows": 1,
+    "gap": 0,
+    "first": 0,
+    "pitch": 2,
+    "core": [
+     1.2,
+     2.6
+    ],
+    "body": [
+     3,
+     10
+    ],
+    "bloom": [
+     8,
+     28
+    ],
+    "bodyAlpha": 0.55,
+    "bloomAlpha": 0.26,
+    "hot": 0.3,
+    "hues": [
+     -32,
+     0,
+     32
+    ],
+    "lights": [
+     -0.08,
+     0,
+     0.12
+    ],
+    "cfreq": 0.006,
+    "flow": 0.12,
+    "flowGain": 1.4,
+    "attack": 30,
+    "release": 7,
+    "gain": 1.2,
+    "global": 0.35,
+    "travelAmt": 0.45,
+    "travel": 900,
+    "fade": 0.15,
+    "restAll": 0.12,
+    "rest": 0.25,
+    "breath": 0.12,
+    "up": 28,
+    "down": 6,
+    "envUp": 30,
+    "envDown": 6,
+    "dark": [
+     1.6,
+     0.1
+    ]
+   },
+   "halo": {
+    "form": "light",
+    "rows": 1,
+    "gap": 0,
+    "first": 0,
+    "pitch": 2,
+    "core": [
+     0,
+     0
+    ],
+    "body": [
+     0,
+     0
+    ],
+    "bloom": [
+     12,
+     40
+    ],
+    "bodyAlpha": 0,
+    "bloomAlpha": 0.34,
+    "hot": 0.3,
+    "hues": [
+     -18,
+     0,
+     22
+    ],
+    "lights": [
+     -0.06,
+     0,
+     0.1
+    ],
+    "cfreq": 0.0032,
+    "flow": 0.05,
+    "flowGain": 0.3,
+    "attack": 30,
+    "release": 7,
+    "gain": 1.2,
+    "global": 0.6,
+    "travelAmt": 0.45,
+    "travel": 900,
+    "fade": 0.15,
+    "restAll": 0.12,
+    "rest": 0.25,
+    "breath": 0.12,
+    "up": 28,
+    "down": 6,
+    "envUp": 30,
+    "envDown": 6,
+    "dark": [
+     1.6,
+     0.1
+    ]
+   },
+   "aura": {
+    "form": "aura",
+    "rows": 1,
+    "gap": 0,
+    "first": 0,
+    "pitch": 2,
+    "grid": 2.4,
+    "band": 34,
+    "rmax": 0.95,
+    "gamma": 0.8,
+    "rest": 0.55,
+    "d0": 2.5,
+    "dGain": 14,
+    "wf": 0.018,
+    "wd": 0.09,
+    "ws": 1.1,
+    "wisp": 0.9,
+    "travel": 700,
+    "gain": 1.5,
+    "fade": 0.25,
+    "depth": 0.45,
+    "freq": 0.006,
+    "rate": 0.35,
+    "up": 9,
+    "down": 2.6,
+    "envUp": 14,
+    "envDown": 3
+   },
+   "mercury": {
+    "form": "mercury",
+    "rows": 1,
+    "gap": 0,
+    "first": 0,
+    "pitch": 2,
+    "grid": 2.4,
+    "band": 26,
+    "rmax": 1,
+    "soft": 0.4,
+    "rest": 6,
+    "skin": 1.8,
+    "grow": 34,
+    "split": 11,
+    "v0": 300,
+    "drag": 1,
+    "creep": 18,
+    "evap": 0.7,
+    "sink": 0.05,
+    "envUp": 16,
+    "envDown": 3
+   },
+   "contour": {
+    "form": "contour",
+    "rows": 1,
+    "gap": 0,
+    "first": 0,
+    "pitch": 2,
+    "levels": [
+     0.06,
+     0.13,
+     0.22,
+     0.34,
+     0.5,
+     0.7
+    ],
+    "lw": 0.7,
+    "rest": 0.55,
+    "d0": 2,
+    "dGain": 8,
+    "wf": 0.012,
+    "ws": 0.9,
+    "wisp": 0.3,
+    "travel": 700,
+    "gain": 1.5,
+    "fade": 0.25,
+    "depth": 0.45,
+    "freq": 0.006,
+    "rate": 0.35,
+    "up": 9,
+    "down": 2.6,
+    "envUp": 14,
+    "envDown": 3
+   },
+   "flow": {
+    "form": "flow",
+    "rows": 1,
+    "gap": 0,
+    "first": 0,
+    "pitch": 2,
+    "rest": 1.8,
+    "far": 0.45,
+    "thick": 6,
+    "travel": 700,
+    "gain": 1.6,
+    "fade": 0.25,
+    "depth": 0.7,
+    "freq": 0.006,
+    "rate": 0.5,
+    "up": 14,
+    "down": 4,
+    "envUp": 14,
+    "envDown": 3.2
+   },
+   "ink": {
+    "form": "flow",
+    "rows": 1,
+    "gap": 0,
+    "first": 0,
+    "pitch": 2,
+    "rest": 2.2,
+    "far": 0.5,
+    "thick": 8,
+    "travel": 700,
+    "gain": 1.7,
+    "fade": 0.2,
+    "depth": 0.35,
+    "freq": 0.004,
+    "rate": 0.4,
+    "lumps": [
+     70,
+     150
+    ],
+    "up": 16,
+    "down": 4,
+    "envUp": 16,
+    "envDown": 3.2
+   },
+   "wire": {
+    "form": "beads",
+    "rows": 1,
+    "gap": 0,
+    "first": 5,
+    "pitch": 13,
+    "r0": 1.05,
+    "rGain": 0.35,
+    "press": 1.1,
+    "amp": 6,
+    "wave": 96,
+    "cps": 1.5,
+    "travel": 700,
+    "gain": 1.6,
+    "fade": 0.2,
+    "depth": 0.3,
+    "freq": 0.01,
+    "rate": 0.6,
+    "up": 12,
+    "down": 3.5,
+    "envUp": 14,
+    "envDown": 3
+   },
+   "comet": {
+    "form": "comet",
+    "rows": 1,
+    "gap": 0,
+    "first": 4,
+    "pitch": 2,
+    "count": 1,
+    "speed": 160,
+    "speedGain": 1100,
+    "len": 70,
+    "lenGain": 380,
+    "width": 3.4,
+    "up": 10,
+    "down": 2.5,
+    "envUp": 12,
+    "envDown": 2.5
+   },
+   "dashes": {
+    "form": "dashes",
+    "rows": 1,
+    "gap": 0,
+    "first": 4,
+    "pitch": 14,
+    "fill": 0.28,
+    "lw": 1.7,
+    "lwGain": 0.9,
+    "flow": 22,
+    "flowGain": 90,
+    "travel": 700,
+    "gain": 1.6,
+    "fade": 0.2,
+    "depth": 0.5,
+    "freq": 0.008,
+    "rate": 0.6,
+    "up": 10,
+    "down": 3,
+    "envUp": 14,
+    "envDown": 3
+   },
+   "drops": {
+    "form": "drops",
+    "rows": 1,
+    "gap": 0,
+    "first": 4.5,
+    "pitch": 4,
+    "rate": 34,
+    "idleRate": 4,
+    "r0": 0.9,
+    "rGain": 1.8,
+    "v0": 320,
+    "vGain": 520,
+    "drag": 1.1,
+    "life": 2.8,
+    "spread": 2.5,
+    "envUp": 18,
+    "envDown": 3
+   },
+   "spray": {
+    "form": "drops",
+    "rows": 1,
+    "gap": 0,
+    "first": 4,
+    "pitch": 4,
+    "rate": 140,
+    "idleRate": 12,
+    "r0": 0.55,
+    "rGain": 0.8,
+    "v0": 420,
+    "vGain": 900,
+    "drag": 0.7,
+    "life": 1.5,
+    "spread": 6,
+    "envUp": 20,
+    "envDown": 4
+   },
+   "halftone": {
+    "form": "halftone",
+    "rows": 1,
+    "gap": 0,
+    "first": 0,
+    "pitch": 3,
+    "grid": 4.2,
+    "band": 30,
+    "rmax": 1.55,
+    "d0": 3.5,
+    "dGain": 13,
+    "base": 0.75,
+    "travel": 700,
+    "gain": 1.5,
+    "fade": 0.25,
+    "depth": 0.75,
+    "freq": 0.007,
+    "rate": 0.5,
+    "up": 12,
+    "down": 3.5,
+    "envUp": 14,
+    "envDown": 3
+   },
+   "pen": {
+    "form": "pen",
+    "rows": 1,
+    "gap": 0,
+    "first": 7,
+    "pitch": 1.4,
+    "speed": 520,
+    "amp": 5,
+    "cycle": 11,
+    "keep": 2.6,
+    "lw": 0.7,
+    "lwNew": 1.5,
+    "headR": 1.7,
+    "envUp": 30,
+    "envDown": 7
+   },
+   "hairline": {
+    "rows": 1,
+    "pitch": 3,
+    "first": 3,
+    "gap": 0,
+    "min": 0.3,
+    "max": 1,
+    "listen": 0.45,
+    "marked": 0,
+    "breath": 0.05,
+    "crest": 0,
+    "fades": 0.2,
+    "beads": 1,
+    "beadWidth": 30,
+    "beadSpeed": 0.28,
+    "ripple": {
+     "travel": 700,
+     "wave": 240,
+     "flow": 90,
+     "carrier": 0.3,
+     "size": 0.55,
+     "lift": 2,
+     "idle": 0.05,
+     "idleFlow": 26,
+     "up": 8,
+     "down": 2.5
+    }
+   },
+   "bold": {
+    "rows": 3,
+    "pitch": 4,
+    "first": 3,
+    "gap": 2.8,
+    "min": 0.45,
+    "max": 1.15,
+    "listen": 0.5,
+    "marked": 0,
+    "breath": 0.05,
+    "crest": 0,
+    "fades": 0.2,
+    "beads": 1,
+    "beadWidth": 30,
+    "beadSpeed": 0.28,
+    "rowRest": [
+     0.5,
+     0.26,
+     0.1
+    ],
+    "rowGain": [
+     1,
+     0.8,
+     0.55
+    ],
+    "rowScale": 0.9,
+    "ripple": {
+     "travel": 700,
+     "wave": 240,
+     "flow": 90,
+     "carrier": 0.3,
+     "size": 0.6,
+     "lift": 1.4,
+     "idle": 0.05,
+     "idleFlow": 26,
+     "up": 8,
+     "down": 2.5
+    }
+   },
+   "meter": {
+    "columns": true,
+    "rows": 4,
+    "pitch": 3,
+    "first": 2.5,
+    "gap": 2.1,
+    "min": 0.3,
+    "max": 0.85,
+    "rest": 1,
+    "rowRest": [
+     0.5,
+     0.05,
+     0,
+     0
+    ],
+    "rowScale": 0.94,
+    "freq": 0.22,
+    "rate": 2.4,
+    "sharp": 1.4,
+    "depth": 0.85,
+    "gain": 1.05,
+    "up": 30,
+    "down": 6,
+    "soft": 0.6,
+    "idle": 0.08
+   },
+   "spikes": {
+    "columns": true,
+    "rows": 4,
+    "pitch": 4.5,
+    "first": 2.5,
+    "gap": 2.3,
+    "min": 0.35,
+    "max": 0.95,
+    "rest": 1,
+    "rowRest": [
+     0.5,
+     0,
+     0,
+     0
+    ],
+    "rowScale": 0.94,
+    "freq": 0.35,
+    "rate": 3.2,
+    "sharp": 3,
+    "depth": 0.95,
+    "gain": 1.5,
+    "up": 40,
+    "down": 5,
+    "soft": 0.5,
+    "idle": 0.05
+   },
+   "pulse": {
+    "columns": true,
+    "rows": 4,
+    "pitch": 3,
+    "first": 2.5,
+    "gap": 2.1,
+    "min": 0.3,
+    "max": 0.85,
+    "rest": 1,
+    "rowRest": [
+     0.5,
+     0.05,
+     0,
+     0
+    ],
+    "rowScale": 0.94,
+    "freq": 0.08,
+    "rate": 1.2,
+    "sharp": 1,
+    "depth": 0.3,
+    "gain": 1.1,
+    "up": 16,
+    "down": 4,
+    "soft": 0.8,
+    "idle": 0.06
+   },
+   "fine": {
+    "rows": 4,
+    "pitch": 2,
+    "first": 2.5,
+    "gap": 1.8,
+    "min": 0.3,
+    "max": 0.75,
+    "listen": 0.5,
+    "marked": 0,
+    "breath": 0.05,
+    "crest": 0,
+    "fades": 0.2,
+    "beads": 1,
+    "beadWidth": 30,
+    "beadSpeed": 0.28,
+    "rowRest": [
+     0.5,
+     0.28,
+     0.14,
+     0.06
+    ],
+    "rowGain": [
+     1,
+     0.85,
+     0.65,
+     0.45
+    ],
+    "rowScale": 0.88,
+    "ripple": {
+     "travel": 700,
+     "wave": 240,
+     "flow": 90,
+     "carrier": 0.3,
+     "size": 0.6,
+     "lift": 1.4,
+     "idle": 0.05,
+     "idleFlow": 26,
+     "up": 8,
+     "down": 2.5
+    }
+   },
+   "stretch": {
+    "kind": "stretch",
+    "rows": 1,
+    "gap": 0,
+    "pitch": 4,
+    "first": 3,
+    "rest": 0.7,
+    "base": 0.95,
+    "tip": 0.32,
+    "reach": 13,
+    "travel": 700,
+    "gain": 1.5,
+    "freq": 0.16,
+    "rate": 1.4,
+    "sharp": 2.2,
+    "depth": 0.85,
+    "fade": 0.2,
+    "idle": 0.04,
+    "up": 28,
+    "down": 7,
+    "envUp": 20,
+    "envDown": 4
+   },
+   "fur": {
+    "kind": "stretch",
+    "rows": 1,
+    "gap": 0,
+    "pitch": 2.2,
+    "first": 2.5,
+    "rest": 0.42,
+    "base": 0.58,
+    "tip": 0.2,
+    "reach": 10,
+    "travel": 700,
+    "gain": 1.4,
+    "freq": 0.08,
+    "rate": 1.1,
+    "sharp": 1.5,
+    "depth": 0.75,
+    "fade": 0.2,
+    "idle": 0.05,
+    "up": 22,
+    "down": 6,
+    "envUp": 16,
+    "envDown": 3.5
+   },
+   "tall": {
+    "kind": "stretch",
+    "rows": 1,
+    "gap": 0,
+    "pitch": 5,
+    "first": 3,
+    "rest": 0.8,
+    "base": 1.1,
+    "tip": 0.35,
+    "reach": 26,
+    "travel": 700,
+    "gain": 1.5,
+    "freq": 0.2,
+    "rate": 1.5,
+    "sharp": 2.6,
+    "depth": 0.9,
+    "fade": 0.2,
+    "idle": 0.03,
+    "up": 26,
+    "down": 6,
+    "envUp": 20,
+    "envDown": 4
+   },
+   "bars": {
+    "kind": "stretch",
+    "rows": 1,
+    "gap": 0,
+    "pitch": 5,
+    "first": 3,
+    "rest": 0.8,
+    "base": 0.8,
+    "tip": 0.8,
+    "reach": 12,
+    "travel": 700,
+    "gain": 1.4,
+    "freq": 0.18,
+    "rate": 1.6,
+    "sharp": 1.6,
+    "depth": 0.8,
+    "fade": 0.2,
+    "idle": 0.04,
+    "up": 30,
+    "down": 7,
+    "envUp": 20,
+    "envDown": 4
+   },
+   "peaks": {
+    "kind": "stretch",
+    "rows": 1,
+    "gap": 0,
+    "pitch": 4,
+    "first": 3,
+    "rest": 0.7,
+    "base": 0.95,
+    "tip": 0.32,
+    "reach": 13,
+    "travel": 700,
+    "gain": 1.5,
+    "freq": 0.16,
+    "rate": 1.4,
+    "sharp": 2.2,
+    "depth": 0.85,
+    "fade": 0.2,
+    "idle": 0.04,
+    "up": 28,
+    "down": 7,
+    "envUp": 20,
+    "envDown": 4,
+    "peak": {
+     "r": 0.6,
+     "above": 2.5,
+     "hold": 0.35,
+     "fall": 3
+    }
+   },
+   "springs": {
+    "kind": "springs",
+    "rows": 4,
+    "gap": 2.1,
+    "pitch": 3.5,
+    "first": 2.5,
+    "n": 4,
+    "radii": [
+     0.75,
+     0.55,
+     0.42,
+     0.32
+    ],
+    "full": 0.95,
+    "reach": 11,
+    "travel": 700,
+    "gain": 1.5,
+    "freq": 0.17,
+    "rate": 1.5,
+    "sharp": 2,
+    "depth": 0.85,
+    "fade": 0.2,
+    "idle": 0.04,
+    "up": 26,
+    "down": 6,
+    "envUp": 20,
+    "envDown": 4
+   },
+   "dunes": {
+    "kind": "springs",
+    "rows": 4,
+    "gap": 2.1,
+    "pitch": 3,
+    "first": 2.5,
+    "n": 4,
+    "radii": [
+     0.7,
+     0.5,
+     0.38,
+     0.28
+    ],
+    "full": 0.9,
+    "reach": 11,
+    "travel": 700,
+    "gain": 1.4,
+    "freq": 0.035,
+    "rate": 0.7,
+    "sharp": 1.2,
+    "depth": 0.7,
+    "fade": 0.2,
+    "idle": 0.05,
+    "up": 18,
+    "down": 5,
+    "envUp": 14,
+    "envDown": 3
+   },
+   "trace": {
+    "kind": "trace",
+    "rows": 1,
+    "gap": 0,
+    "pitch": 1.6,
+    "first": 3,
+    "line": 7,
+    "in": 8,
+    "out": 5,
+    "r": 0.42,
+    "rFull": 0.8,
+    "waves": [
+     [
+      28,
+      1.3,
+      0.6
+     ],
+     [
+      67,
+      -0.8,
+      0.4
+     ]
+    ],
+    "travel": 700,
+    "gain": 1.6,
+    "freq": 0.012,
+    "rate": 0.9,
+    "sharp": 1,
+    "depth": 0.5,
+    "fade": 0.2,
+    "idle": 0.06,
+    "up": 20,
+    "down": 5,
+    "envUp": 14,
+    "envDown": 3.5
+   },
+   "wave": {
+    "kind": "trace",
+    "rows": 1,
+    "gap": 0,
+    "pitch": 1.6,
+    "first": 3,
+    "line": 3,
+    "in": 13,
+    "out": 0,
+    "one": true,
+    "r": 0.42,
+    "rFull": 0.85,
+    "waves": [
+     [
+      34,
+      1.1,
+      0.6
+     ],
+     [
+      79,
+      -0.6,
+      0.4
+     ]
+    ],
+    "travel": 700,
+    "gain": 1.6,
+    "freq": 0.012,
+    "rate": 0.9,
+    "sharp": 1,
+    "depth": 0.5,
+    "fade": 0.2,
+    "idle": 0.04,
+    "up": 20,
+    "down": 5,
+    "envUp": 14,
+    "envDown": 3.5
+   },
+   "tide": {
+    "rows": 1,
+    "pitch": 3,
+    "first": 3,
+    "gap": 0,
+    "min": 0.3,
+    "max": 1.05,
+    "spread": 0.5,
+    "rest": 0.14,
+    "gain": 1.6,
+    "up": 10,
+    "down": 2.2,
+    "base": 0.3,
+    "soft": 0.08,
+    "comet": 0.12,
+    "orbit": 0.35
+   }
+  }
+ },
+ "edgeAppears": {
+  "duration": 0.45,
+  "curve": [
+   0.2,
+   0,
+   0,
+   1
+  ],
+  "from": 0.35
+ },
+ "edgeRows": {
+  "two": {
+   "rows": 2,
+   "pitch": 5,
+   "first": 4,
+   "gap": 4.6,
+   "min": 0.5,
+   "max": 1.3,
+   "reach": [
+    1,
+    1
+   ]
+  },
+  "ramp": {
+   "rows": 3,
+   "pitch": 4.6,
+   "first": 3.8,
+   "gap": 3.9,
+   "min": 0.46,
+   "max": 1.2,
+   "reach": [
+    1,
+    0.68,
+    0.4
+   ]
+  }
+ },
+ "menu": {
+  "title": "violet",
+  "agent": "talk",
+  "agentNote": "say what you need",
+  "running": "on",
+  "openAfter": 0.16,
+  "hints": [
+   [
+    "tap",
+    "open"
+   ],
+   [
+    "hold power",
+    "talk"
+   ],
+   [
+    "pull down",
+    "search"
+   ]
+  ]
+ },
+ "genreSketch": {
+  "fps": 8,
+  "seeds": 4
+ },
+ "playIcons": {
+  "grid": 24,
+  "idleFps": 12,
+  "fidget": [
+   3,
+   9
+  ],
+  "hop": {
+   "fps": 15,
+   "frames": [
+    [
+     0,
+     1,
+     1
+    ],
+    [
+     0,
+     1.12,
+     0.84
+    ],
+    [
+     -2,
+     0.9,
+     1.12
+    ],
+    [
+     -4,
+     0.95,
+     1.05
+    ],
+    [
+     -5,
+     1,
+     1
+    ],
+    [
+     -5,
+     1,
+     1
+    ],
+    [
+     -4,
+     1,
+     1
+    ],
+    [
+     -2,
+     1,
+     1.04
+    ],
+    [
+     0,
+     1.14,
+     0.82
+    ],
+    [
+     0,
+     0.95,
+     1.06
+    ],
+    [
+     0,
+     1.03,
+     0.98
+    ],
+    [
+     0,
+     1,
+     1
+    ],
+    [
+     0,
+     1,
+     1
+    ],
+    [
+     0,
+     1,
+     1
+    ]
+   ]
+  }
+ },
+ "bitIcons": {
+  "fidget": [
+   3,
+   9
+  ],
+  "films": {
+   "music": [
+    12,
+    24
+   ],
+   "recorder": [
+    12,
+    24
+   ],
+   "calculator": [
+    6,
+    13
+   ],
+   "compass": [
+    12,
+    22
+   ],
+   "notes": [
+    10,
+    22
+   ],
+   "maps": [
+    8,
+    16
+   ],
+   "arcade": [
+    8,
+    12
+   ],
+   "health": [
+    10,
+    14
+   ],
+   "pixels": [
+    10,
+    56
+   ],
+   "community": [
+    8,
+    24
+   ],
+   "settings": [
+    10,
+    12
+   ],
+   "browser": [
+    8,
+    16
+   ],
+   "store": [
+    12,
+    14
+   ],
+   "chess": [
+    8,
+    12
+   ],
+   "meld": [
+    8,
+    20
+   ],
+   "weather": [
+    6,
+    16
+   ],
+   "camera": [
+    10,
+    12
+   ],
+   "clock": [
+    8,
+    12
+   ],
+   "messages": [
+    6,
+    12
+   ],
+   "calendar": [
+    4,
+    8
+   ],
+   "dice": [
+    10,
+    18
+   ],
+   "missions": [
+    5,
+    30
+   ]
+  },
+  "heart": [
+   1,
+   1.08,
+   1.12,
+   1.04,
+   1,
+   1,
+   1.06,
+   1.08,
+   1.02,
+   1,
+   1,
+   1,
+   1,
+   1
+  ],
+  "needle": [
+   70,
+   0.62,
+   45
+  ],
+  "pixels": {
+   "hold": 9,
+   "turn": 5
+  }
+ },
+ "stampIcons": {
+  "bow": 0.024,
+  "edge": 1.15,
+  "spread": 0.42,
+  "grain": 0.64,
+  "zone": 0.5,
+  "rim": 3.2,
+  "fps": 8,
+  "live": 8
+ },
+ "markFilms": {
+  "build": [
+   24,
+   10
+  ],
+  "plant": [
+   40,
+   10
+  ],
+  "arc": 0.62,
+  "hold": 0.25,
+  "music": [
+   24,
+   8
+  ],
+  "recorder": [
+   24,
+   8
+  ],
+  "health": [
+   16,
+   9
+  ],
+  "weather": [
+   16,
+   8
+  ],
+  "maps": [
+   24,
+   10
+  ],
+  "browser": [
+   12,
+   8
+  ],
+  "store": [
+   12,
+   9
+  ],
+  "drift": 3,
+  "fold": 0.4,
+  "dip": 7,
+  "swell": 0.22
+ },
+ "building": {
+  "steps": [
+   "Waiting its turn",
+   "Creating the app",
+   "Installing it"
+  ],
+  "failed": "Did not build · see Builds on your Mac",
+  "stepSeconds": 6,
+  "height": 84,
+  "line": 3
+ },
+ "agentKey": {
+  "bottom": 28,
+  "room": 96,
+  "fade": 120,
+  "capsule": {
+   "height": 52,
+   "ring": 28
+  },
+  "thumb": {
+   "size": 64,
+   "side": 24,
+   "ring": 40,
+   "arcGap": 4
+  },
+  "bar": {
+   "height": 56,
+   "side": 12,
+   "ring": 30
+  }
+ },
+ "holdMenu": {
+  "width": 268,
+  "from": 0.92,
+  "spring": {
+   "response": 0.32,
+   "dampingRatio": 0.78
+  },
+  "scrim": 0.14,
+  "gap": 8
+ },
+ "editKey": {
+  "size": [
+   56,
+   36
+  ],
+  "inset": 14,
+  "cell": 5,
+  "pitch": 8,
+  "reach": 12
+ },
+ "artIcons": {
+  "fidget": [
+   3,
+   9
+  ],
+  "drawOnce": true,
+  "press": [
+   1,
+   0.88,
+   1.04,
+   1
+  ],
+  "lcd": {
+   "gap": 0.14,
+   "ghost": 0.08,
+   "fps": 8
+  },
+  "slit": {
+   "bar": 0.5,
+   "ghost": 0.14,
+   "fps": 8
+  },
+  "lit": {
+   "bar": 0.5,
+   "fps": 8
+  },
+  "sketch": {
+   "width": 2.2,
+   "passes": [
+    [
+     2.6,
+     1
+    ],
+    [
+     3.2,
+     0.94
+    ],
+    [
+     2.4,
+     0.82
+    ]
+   ]
+  },
+  "rough": {
+   "width": 6.6,
+   "edge": 3.4,
+   "grain": 0.07,
+   "again": [
+    3.4,
+    2.2
+   ]
+  },
+  "scrawl": {
+   "width": 4.4,
+   "passes": [
+    [
+     3.8,
+     1
+    ],
+    [
+     4.6,
+     0.66
+    ]
+   ]
+  },
+  "stencil": {
+   "width": 2,
+   "fps": 8
+  },
+  "pressed": {
+   "shade": 0.5,
+   "light": 0.9,
+   "hole": 0.07,
+   "shift": [
+    0.34,
+    0.4
+   ]
+  },
+  "marker": {
+   "width": 5.2,
+   "draw": 7,
+   "boil": [
+    4,
+    0.9
+   ],
+   "fps": 9
+  },
+  "ascii": {
+   "advance": 0.6,
+   "line": 1.12,
+   "fps": 5
+  }
+ },
+ "island": {
+  "word": [
+   96,
+   24,
+   6
+  ],
+  "line": [
+   72,
+   24,
+   6
+  ],
+  "tab": [
+   48,
+   22,
+   -8
+  ],
+  "tabAnswered": 10,
+  "hidden": [
+   48,
+   32,
+   -8
+  ]
+ },
+ "islandLine": {
+  "short": 20,
+  "long": 46,
+  "thick": 2.5,
+  "thinking": 32,
+  "bead": 10,
+  "follow": 16,
+  "voiceGain": 1.6
+ },
+ "ring": {
+  "blend": 5,
+  "join": [
+   3,
+   2
+  ],
+  "breathe": [
+   [
+    0.82,
+    0.028
+   ],
+   [
+    1.93,
+    0.011
+   ]
+  ],
+  "voice": {
+   "up": 14,
+   "down": 4.5,
+   "decay": 2.6
+  },
+  "comets": 2.6,
+  "size": {
+   "home": 216,
+   "beside": 40,
+   "key": 28
+  },
+  "grain": {
+   "small": 2.1,
+   "large": 1.45,
+   "smallAt": 48
+  }
+ },
+ "flag": {
+  "period": 1.8,
+  "phases": 12,
+  "film": {
+   "frames": 8,
+   "fps": 8
+  },
+  "amp": 1.3,
+  "wavelengths": 1.1
+ },
+ "spacing": {
+  "live": true,
+  "seamClearsHomeGap": true
+ },
+ "ringHand": {
+  "period": 2.6,
+  "arc": 2.1,
+  "fade": 2.094,
+  "rest": 0.25,
+  "spin": 0.12
+ },
+ "edgeShow": {
+  "voice": 3.2,
+  "away": 9,
+  "again": 0.45
+ },
+ "notesTray": {
+  "duration": 0.38,
+  "ease": [
+   0.16,
+   1,
+   0.3,
+   1
+  ],
+  "sizes": {
+   "s": [
+    15,
+    22
+   ],
+   "m": [
+    17,
+    25
+   ],
+   "l": [
+    20,
+    29
+   ],
+   "xl": [
+    24,
+    34
+   ]
+  }
+ },
+ "dropTap": {
+  "opens": true,
+  "arrow": {
+   "half": 3.6,
+   "stroke": 1.8
+  }
+ },
+ "homePull": {
+  "search": false
+ }
+}
