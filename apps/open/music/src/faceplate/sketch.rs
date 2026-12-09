@@ -6,8 +6,9 @@
 //! (9 Dec, the owner: Music's genre pictures "don't look like localhost") The drawings are the
 //! browser's own pixels: tools/render_marks.mjs renders every genre at every seed from the
 //! design's sketchIcon and SKETCH_FILTER (the seed set in place of the <animate>) at the sizes Music
-//! draws them (`.mx-gs` 56 in a genre's pill, `.mx-gi` 88 on its tile, `.mx-gbig` 112 on its page),
-//! kept in /etc/marks/pixels-112.bin, -176.bin and -224.bin
+//! draws them (`.mx-gs` 56 in a genre's pill), kept in /etc/marks/pixels-112.bin. (The design's genre
+//! tile at 88 and its page at 112 are gone since faceplate 8157a77: until the pills are ported, those
+//! are these pixels scaled.)
 //! and laid by violet's marks::pixels. A genre the design has no drawing of is House's, as there.
 use violet::{
     faceplate::{interactions::genre_sketch, marks::pixels, SCALE},
@@ -46,7 +47,11 @@ pub fn seed_at(t: f64, phase: usize) -> usize {
 /// there are no pixels for that size.
 pub fn draw(cv: &mut Canvas, name: &str, seed: usize, x: f32, y: f32, side: f32, ink: Color) -> bool {
     pixels::draw(cv, drawing(name), seed, x * SCALE, y * SCALE, side * SCALE, ink)
+        || pixels::draw_scaled(cv, drawing(name), seed, x * SCALE, y * SCALE, side * SCALE, PILL, ink)
 }
+
+/// The size the genres are made at (device px): `.mx-gs`, 56 in a genre's pill.
+const PILL: u16 = 112;
 
 #[cfg(test)]
 mod tests {
@@ -55,7 +60,7 @@ mod tests {
     #[test]
     fn every_genre_has_the_browsers_drawing_at_both_sizes() {
         for name in DRAWN {
-            for side in [56.0, 88.0, 112.0] {
+            for side in [56.0] {
                 assert!(pixels::has(name, side * SCALE), "{name} at {side}");
             }
         }
@@ -78,7 +83,14 @@ mod tests {
     #[test]
     fn a_drawing_lays_ink() {
         let mut cv = Canvas::new(400, 400);
-        assert!(draw(&mut cv, "Techno", 2, 10.0, 10.0, 88.0, 0xff00_0000));
-        assert!(!draw(&mut cv, "Techno", 2, 10.0, 10.0, 90.0, 0xff00_0000));
+        assert!(draw(&mut cv, "Techno", 2, 10.0, 10.0, 56.0, 0xff00_0000));
+        // (the old tiles' 88: the pill's pixels, scaled)
+        let mut big = Canvas::new(400, 400);
+        big.fill(big.bounds(), 0xffff_ffff);
+        cv.fill(cv.bounds(), 0xffff_ffff);
+        assert!(draw(&mut cv, "Techno", 2, 10.0, 10.0, 56.0, 0xff00_0000));
+        assert!(draw(&mut big, "Techno", 2, 10.0, 10.0, 88.0, 0xff00_0000));
+        let ink = |c: &Canvas| (0..400).flat_map(|y| (0..400).map(move |x| (x, y))).filter(|&(x, y)| c.get(x, y) & 0xff < 0x80).count();
+        assert!(ink(&big) > ink(&cv) * 2, "{} {}", ink(&big), ink(&cv));
     }
 }

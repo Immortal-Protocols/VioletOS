@@ -307,8 +307,9 @@ pub mod pixels {
     use std::cell::RefCell;
 
     /// The sizes there are pixels for (device px): the app pictures at 32 and 48 a side, Music's
-    /// genres at 56 (a genre's pill, faceplate 8157a77), 88 (a genre's tile) and 112 (its page).
-    pub const SIDES: [u16; 5] = [64, 96, 112, 176, 224];
+    /// genres at 56 (a genre's pill, faceplate 8157a77; its tile at 88 and its page at 112 are gone
+    /// from the design).
+    pub const SIDES: [u16; 3] = [64, 96, 112];
 
     struct Film {
         /// where its name, its frames' table and its stream are in the file
@@ -345,8 +346,6 @@ pub mod pixels {
             64 => std::fs::read("/etc/marks/pixels-64.bin"),
             96 => std::fs::read("/etc/marks/pixels-96.bin"),
             112 => std::fs::read("/etc/marks/pixels-112.bin"),
-            176 => std::fs::read("/etc/marks/pixels-176.bin"),
-            224 => std::fs::read("/etc/marks/pixels-224.bin"),
             _ => return Vec::new(),
         };
         #[cfg(not(feature = "image-fonts"))]
@@ -354,8 +353,6 @@ pub mod pixels {
             64 => include_bytes!("../../marks/pixels-64.bin").to_vec(),
             96 => include_bytes!("../../marks/pixels-96.bin").to_vec(),
             112 => include_bytes!("../../marks/pixels-112.bin").to_vec(),
-            176 => include_bytes!("../../marks/pixels-176.bin").to_vec(),
-            224 => include_bytes!("../../marks/pixels-224.bin").to_vec(),
             _ => return Vec::new(),
         });
         file.unwrap_or_default()
@@ -411,30 +408,27 @@ pub mod pixels {
         &mut sizes[k]
     }
 
-    /// Lay `color` with the browser's coverage of frame `frame` of `name`, its box `side` device
-    /// px across at (x, y) (on whole device pixels, as the page puts it). False when there are no
-    /// pixels for this picture at this size.
-    pub fn draw(cv: &mut Canvas, name: &str, frame: usize, x: f32, y: f32, side: f32, color: Color) -> bool {
-        let Some(side) = whole(side) else { return false };
+    /// Frame `frame` of `name` at `side` (device px) as `(x, y, w, h, coverage)`, handed to `then`.
+    fn with_frame<R>(name: &str, frame: usize, side: u16, then: impl FnOnce(i32, i32, usize, usize, &[u8]) -> R) -> Option<R> {
         SIZES.with(|cell| {
             let mut sizes = cell.borrow_mut();
             let held: usize = sizes.iter().flat_map(|z| &z.films).filter_map(|f| f.open.as_ref()).map(Vec::len).sum();
             let z = size(&mut sizes, side);
-            let Some(fi) = z.films.iter().position(|f| &z.data[f.name.0..f.name.1] == name.as_bytes()) else { return false };
+            let fi = z.films.iter().position(|f| &z.data[f.name.0..f.name.1] == name.as_bytes())?;
             let f = &z.films[fi];
-            let (w, n) = (f.w, f.w * f.h);
+            let n = f.w * f.h;
             if f.frames == 0 || n == 0 {
-                return false;
+                return None;
             }
             let t = f.table + 2 * (frame % f.frames);
             let at = u16::from_le_bytes([z.data[t], z.data[t + 1]]) as usize;
             if at >= f.kept {
-                return false;
+                return None;
             }
             if f.open.is_none() {
                 let mut all = vec![0u8; n * f.kept];
                 if inflate::into(&z.data[f.stream.0..f.stream.1], &mut all) != Some(all.len()) {
-                    return false;
+                    return None;
                 }
                 if held + all.len() > KEPT {
                     // (the films inflated before are let go; they are inflated again when drawn)
@@ -443,13 +437,49 @@ pub mod pixels {
                 z.films[fi].open = Some(all);
             }
             let f = &z.films[fi];
-            let Some(all) = f.open.as_ref() else { return false };
-            let (x0, y0) = (x.round() as i32 + f.ox, y.round() as i32 + f.oy);
-            for (row, line) in all[at * n..(at + 1) * n].chunks_exact(w).enumerate() {
+            let all = f.open.as_ref()?;
+            Some(then(f.ox, f.oy, f.w, f.h, &all[at * n..(at + 1) * n]))
+        })
+    }
+
+    /// Lay `color` with the browser's coverage of frame `frame` of `name`, its box `side` device
+    /// px across at (x, y) (on whole device pixels, as the page puts it). False when there are no
+    /// pixels for this picture at this size.
+    pub fn draw(cv: &mut Canvas, name: &str, frame: usize, x: f32, y: f32, side: f32, color: Color) -> bool {
+        let Some(side) = whole(side) else { return false };
+        with_frame(name, frame, side, |ox, oy, w, _, cov| {
+            let (x0, y0) = (x.round() as i32 + ox, y.round() as i32 + oy);
+            for (row, line) in cov.chunks_exact(w).enumerate() {
                 cv.blend_row(x0, y0 + row as i32, line, color);
             }
-            true
         })
+        .is_some()
+    }
+
+    /// The pixels of `name` made at `from` (device px) laid over a box `side` across, scaled
+    /// (bilinear): for a size the design no longer has (Music's old genre tiles, until its pills
+    /// are ported). False when there are none.
+    pub fn draw_scaled(cv: &mut Canvas, name: &str, frame: usize, x: f32, y: f32, side: f32, from: u16, color: Color) -> bool {
+        let k = side / from as f32;
+        with_frame(name, frame, from, |ox, oy, w, h, cov| {
+            let (x0, y0) = ((x + ox as f32 * k).floor() as i32, (y + oy as f32 * k).floor() as i32);
+            let (tw, th) = ((w as f32 * k).ceil() as i32 + 2, (h as f32 * k).ceil() as i32 + 2);
+            let at = |px: i32, py: i32| if px < 0 || py < 0 || px >= w as i32 || py >= h as i32 { 0.0 } else { cov[py as usize * w + px as usize] as f32 };
+            let mut line = vec![0u8; tw as usize];
+            for ty in 0..th {
+                let sy = ((y0 + ty) as f32 + 0.5 - y) / k - oy as f32 - 0.5;
+                let (fy, py) = (sy - sy.floor(), sy.floor() as i32);
+                for (tx, v) in line.iter_mut().enumerate() {
+                    let sx = ((x0 + tx as i32) as f32 + 0.5 - x) / k - ox as f32 - 0.5;
+                    let (fx, px) = (sx - sx.floor(), sx.floor() as i32);
+                    let top = at(px, py) * (1.0 - fx) + at(px + 1, py) * fx;
+                    let bottom = at(px, py + 1) * (1.0 - fx) + at(px + 1, py + 1) * fx;
+                    *v = (top * (1.0 - fy) + bottom * fy + 0.5) as u8;
+                }
+                cv.blend_row(x0, y0 + ty, &line, color);
+            }
+        })
+        .is_some()
     }
 }
 

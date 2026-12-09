@@ -46,8 +46,6 @@ const JOBS = [
 const SIZES = [...new Set(JOBS.map((j) => j.size))];
 const GENRE_JOBS = [
   { size: 56, out: 'apps/lib/violet/marks/pixels-112.bin', genre: true }, // (.mx-gs: a genre's pill, faceplate 8157a77)
-  { size: 88, out: 'apps/lib/violet/marks/pixels-176.bin', genre: true },
-  { size: 112, out: 'apps/lib/violet/marks/pixels-224.bin', genre: true },
 ];
 const DPR = 2, PORT = 9361, CHROME = process.env.CHROME || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 
@@ -117,8 +115,8 @@ for (const S of SIZES) {
 }
 // ---- Music's genres (os/genre-sketch.js, sketchIcon): one drawing each on 64 under the turbulence filter whose seed
 // steps through genreSketch.seeds seeds (an <animate> of discrete values 4, 9, 14 …): a frame a seed, the filter's own
-// markup (SKETCH_FILTER) with the seed set in place of the animation. `.mx-gs` 56 in a genre's pill (faceplate 8157a77),
-// `.mx-gi` 88 on a genre's tile, `.mx-gbig` 112 at the head of its page; overflow hidden, as an inline <svg> is.
+// markup (SKETCH_FILTER) with the seed set in place of the animation, at `.mx-gs`, 56 in a genre's pill (faceplate
+// 8157a77; the genre tile's 88 and the page's 112 are gone from the design, so they are not made); overflow hidden, as an inline <svg> is.
 const genres = await run(`(async () => { const { GENRES } = await import('/os/genres.js'); const { INTERACTIONS } = await import('/os/interactions.js'); return { names: GENRES.map((g) => g.name), seeds: INTERACTIONS.genreSketch.seeds }; })()`);
 for (const job of GENRE_JOBS) {
   const S = job.size, M = 8, cell = S + 2 * M, count = genres.seeds;
