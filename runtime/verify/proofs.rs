@@ -75,6 +75,7 @@ fn any_runtime_for(who: u32, include_presents: bool) -> Runtime {
         focus: kani::any(),
         held: kani::any(),
         asleep: kani::any(),
+        mic_keep_asleep: kani::any(),
         locked: kani::any(),
         slept: kani::any(),
         contact_fresh: kani::any(),

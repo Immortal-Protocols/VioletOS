@@ -94,7 +94,7 @@ fn wake_locks_and_governors() {
             _ => Err(power::LockError::BadKind),
         };
         match result {
-            Ok(()) => Message::result(manager.locks.blockers(now)),
+            Ok(()) => Message::result(manager.locks.blockers(now)).with_arg(if action == 1 { manager.locks.remaining(owner, kind, now) } else { 0 }),
             Err(e) => {
                 let (op, arg) = e.reply();
                 Message::error(op).with_arg(arg)
@@ -195,6 +195,41 @@ fn wake_locks_and_governors() {
     assert_eq!(w.app(app).syscall(248, [0; 6]), 0);
     assert_eq!(locks(), 0, "the lock outlived its app");
     assert_eq!(w.logged(&format!("wakelock: pid {pid} ended holding its lock")), 1);
+
+    // ---- live voice keepalive across screen-off, hangup release, and idle suspend ----
+    let agent = w.open_app("agent");
+    let agent_pid = w.app(agent).pid();
+    assert_eq!(w.app(agent).sys("wakelock 1"), "ok");
+    {
+        let now = clock::now_ns() / 1_000_000;
+        let (manager, board) = &mut *service.borrow_mut();
+        manager.lock(board, AUDIO_COMPONENT, power::KIND_AUDIO, true, now).unwrap();
+        assert_eq!(
+            manager.sleep(board, now + 10),
+            Ok((1 << power::KIND_CPU) | (1 << power::KIND_AUDIO)),
+            "screen-off defers suspend while voice app + Audio locks are held"
+        );
+    }
+    assert!(hw.borrow().power.is_empty(), "active voice must not suspend on screen-off");
+    assert!(crate::open::powerctl::holds(agent_pid, clock::now_ns()));
+    // Explicit hangup / disconnect while screen is off releases Agent's lock and
+    // Audio's KIND_AUDIO lock, immediately allowing the deferred suspend to run.
+    assert_eq!(w.app(agent).sys("wakelock 0"), "ok");
+    assert!(!crate::open::powerctl::holds(agent_pid, clock::now_ns()));
+    assert!(hw.borrow().power.is_empty(), "Audio service lock still defers suspend until mic/playback stop");
+    {
+        let now = clock::now_ns() / 1_000_000;
+        let (manager, board) = &mut *service.borrow_mut();
+        manager.lock(board, AUDIO_COMPONENT, power::KIND_AUDIO, false, now + 20).unwrap();
+        assert_eq!(hw.borrow().power, [1], "deferred suspend fires once both voice locks release");
+        assert!(manager.wake(board));
+        // Idle after hangup: zero wake locks -> next screen-off suspends immediately.
+        assert_eq!(manager.locks.count(), 0);
+        assert_eq!(manager.sleep(board, now + 100), Ok(0));
+        assert_eq!(hw.borrow().power, [1, 0, 1]);
+        assert!(manager.wake(board));
+    }
+    hw.borrow_mut().power.clear();
 
     // ---- a critical temperature powers the machine off, once ----
     hw.borrow_mut().temperature = Some(Reading::Ok(96_000));

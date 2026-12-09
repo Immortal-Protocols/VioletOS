@@ -15,7 +15,14 @@ pub const MIC_CHUNK: usize = 640;
 pub enum Mic {
     /// 16 kHz s16le samples, and the chunk's peak.
     Samples(Vec<u8>, u16),
+    /// Microphone capability or user consent was revoked (`EACCES` / `EPERM`).
+    PermissionDenied(String),
     Failed(String),
+}
+
+pub fn is_permission_denied(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(e.raw_os_error(), Some(libc::EACCES | libc::EPERM))
 }
 
 /// Read the microphone while `on` is set; reopened after each pause (the
@@ -30,8 +37,16 @@ pub fn microphone(on: Arc<AtomicBool>, out: SyncSender<Mic>) {
         let mut f = match File::open("/dev/violet/mic") {
             Ok(f) => f,
             Err(e) => {
-                let _ = out.try_send(Mic::Failed(format!("microphone: {e}")));
-                std::thread::sleep(Duration::from_secs(5));
+                if is_permission_denied(&e) {
+                    on.store(false, Ordering::Relaxed);
+                    if out.send(Mic::PermissionDenied(format!("microphone: {e}"))).is_err() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                } else {
+                    let _ = out.try_send(Mic::Failed(format!("microphone: {e}")));
+                    std::thread::sleep(Duration::from_secs(5));
+                }
                 continue;
             }
         };
@@ -39,8 +54,20 @@ pub fn microphone(on: Arc<AtomicBool>, out: SyncSender<Mic>) {
         let mut buf = [0u8; 2048];
         while on.load(Ordering::Relaxed) {
             let n = match f.read(&mut buf) {
+                Ok(0) => break,
                 Ok(n) => n,
-                Err(_) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    if is_permission_denied(&e) {
+                        on.store(false, Ordering::Relaxed);
+                        if out.send(Mic::PermissionDenied(format!("microphone: {e}"))).is_err() {
+                            return;
+                        }
+                    } else if out.send(Mic::Failed(format!("microphone: {e}"))).is_err() {
+                        return;
+                    }
+                    break;
+                }
             };
             chunk.extend_from_slice(&buf[..n & !1]);
             while chunk.len() >= MIC_CHUNK * 2 {
@@ -470,5 +497,15 @@ mod tests {
         let v: Vec<i16> = out.chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]])).collect();
         assert_eq!(v, vec![50, 100, 150, 200]);
         assert_eq!(last, 200);
+    }
+
+    #[test]
+    fn permission_denied_detection_catches_kind_eacces_and_eperm() {
+        use std::io::{Error, ErrorKind};
+        assert!(super::is_permission_denied(&Error::new(ErrorKind::PermissionDenied, "denied")));
+        assert!(super::is_permission_denied(&Error::from_raw_os_error(libc::EACCES)));
+        assert!(super::is_permission_denied(&Error::from_raw_os_error(libc::EPERM)));
+        assert!(!super::is_permission_denied(&Error::new(ErrorKind::BrokenPipe, "pipe")));
+        assert!(!super::is_permission_denied(&Error::new(ErrorKind::NotFound, "missing")));
     }
 }

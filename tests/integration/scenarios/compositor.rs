@@ -274,3 +274,67 @@ fn multi_touch_slots_respect_prompt_and_lock_screen_boundaries() {
     assert!(read_slots().is_empty());
     display::with(|_, b| b.mt_sample = None);
 }
+
+#[test]
+fn active_voice_screen_off_and_idle_lock_keep_mic_while_prompts_and_entry_stop_it() {
+    use crate::open::mic_policy;
+    use crate::open::policy::Cap;
+    use crate::open::sysui::Mode;
+
+    let mut w = phone();
+    set_passcode(&mut w, "1357");
+    let agent = w.open_app("agent");
+    assert!(w.app(agent).open("/dev/violet/mic", O_RDONLY).is_ok());
+    let agent_bg = mic_policy::allow_background_mic(w.app(agent).holds(Cap::System), w.app(agent).holds(Cap::Mic));
+    assert!(agent_bg, "shipped Agent has system + mic");
+    assert_eq!(mic_policy::mic_listen_arg(agent_bg), MIC_KEEP_ASLEEP);
+
+    // An ordinary installed app with mic consent has no system capability and
+    // must never receive MIC_KEEP_ASLEEP or survive lock/screen-off.
+    w.install("recorder", "caps: mic\n");
+    let rec = w.open_app("recorder");
+    assert_eq!(w.app(rec).sys("consent mic"), "pending");
+    w.settle();
+    assert_eq!(w.mode(), Mode::Prompt);
+    // Permission prompt stops even an authorized background listener.
+    assert!(!mic_policy::keep_mic_on_ui_switch(w.mode() as u32, agent_bg));
+    assert!(!mic_policy::may_resume_mic(1, w.mode() as u32, agent_bg));
+    w.answer_prompt(true);
+    let rec_bg = mic_policy::allow_background_mic(w.app(rec).holds(Cap::System), w.app(rec).holds(Cap::Mic));
+    assert!(!rec_bg);
+    assert_eq!(mic_policy::mic_listen_arg(rec_bg), 0);
+
+    // Power-button screen-off locks Display while Agent's active voice keeps mic running.
+    w.front(Some(agent));
+    crate::open::trusted_ui::screen_off();
+    assert!(w.locked());
+    assert_eq!(w.mode(), Mode::Lock);
+    assert!(mic_policy::keep_mic_on_ui_switch(w.mode() as u32, agent_bg));
+    assert!(mic_policy::may_resume_mic(1, w.mode() as u32, agent_bg));
+    assert!(!mic_policy::keep_mic_on_ui_switch(w.mode() as u32, rec_bg));
+    assert_eq!(w.present(agent, RED), DENIED, "blanked screen refuses app presents while voice is active");
+    crate::open::trusted_ui::screen_on();
+    w.settle();
+    assert_eq!(w.mode(), Mode::Lock);
+    assert_eq!(w.present(agent, RED), BUSY, "lock screen protects pixels while voice is active");
+    w.enter("1357");
+    assert_eq!(w.mode(), Mode::App);
+
+    // Idle auto-lock on Display's own timer also keeps Agent's voice alive while locking.
+    crate::kernel::clock::advance_ns(display::trusted::AUTO_LOCK_NS + 1);
+    display::with(|d, b| d.tick(b));
+    w.settle();
+    assert!(w.locked());
+    assert_eq!(w.mode(), Mode::Lock);
+    assert!(mic_policy::keep_mic_on_ui_switch(w.mode() as u32, agent_bg));
+    w.enter("1357");
+    assert_eq!(w.mode(), Mode::App);
+
+    // Passcode entry (Mode::Entry) always stops capture, even for Agent.
+    let settings = w.open_app("settings");
+    assert_eq!(w.app(settings).sys("passcode off"), "ok");
+    w.settle();
+    assert_eq!(w.mode(), Mode::Entry);
+    assert!(!mic_policy::keep_mic_on_ui_switch(w.mode() as u32, agent_bg));
+    assert!(!mic_policy::may_resume_mic(1, w.mode() as u32, agent_bg));
+}

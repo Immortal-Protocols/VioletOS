@@ -51,6 +51,7 @@ shipped! {
     scorer_model = "../../../runtime/open/scorer_model.rs";
     scorer = "../../../runtime/open/scorer.rs";
     sysui = "../../../runtime/open/sysui.rs";
+    mic_policy = "../../../runtime/open/mic_policy.rs";
     snapshot = "../../../runtime/open/snapshot.rs";
     lifecycle = "../../../runtime/open/lifecycle.rs";
     signal = "../../../runtime/open/signal.rs";
@@ -157,7 +158,7 @@ pub struct Store {
 pub enum File {
     Regular { path: String, flags: u32, pos: usize },
     Dir { path: String, entries: Vec<(String, bool)> },
-    Device { node: String, answer: Vec<u8> },
+    Device { node: String, answer: Vec<u8>, revoked: bool },
     Socket { kind: front::Sock },
 }
 
@@ -224,6 +225,36 @@ pub struct Runtime {
 impl Runtime {
     // This host runtime has no Radio service or outstanding location request.
     fn cancel_location(&mut self) {}
+
+    /// Recompute `app.reason` from open, non-revoked hardware descriptors.
+    pub fn refresh_reason(&mut self, i: usize) {
+        if let Some(app) = self.apps[i].as_mut() {
+            app.reason = app.fds.iter().flatten().any(|f| {
+                matches!(f, File::Device { node, revoked: false, .. } if matches!(node.as_str(), "mic" | "camera" | "hci" | "bluetooth" | "audio"))
+            });
+        }
+    }
+
+    /// device.rs `revoke_mic`: mark open mic descriptors for `owner` revoked and
+    /// drop their background execution reason immediately.
+    pub fn revoke_mic(&mut self, owner: &str) {
+        for i in 0..MAX_APPS {
+            let matches_owner = self.apps[i].as_ref().is_some_and(|a| a.owner == owner);
+            if !matches_owner {
+                continue;
+            }
+            if let Some(app) = self.apps[i].as_mut() {
+                for f in app.fds.iter_mut().flatten() {
+                    if let File::Device { node, revoked, .. } = f {
+                        if node == "mic" {
+                            *revoked = true;
+                        }
+                    }
+                }
+            }
+            self.refresh_reason(i);
+        }
+    }
 
     /// Who app `i` is to the Shield (guard.rs `subject`, as written there).
     pub fn subject(&self, i: usize) -> Subject {
