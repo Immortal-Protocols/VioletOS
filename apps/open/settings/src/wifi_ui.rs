@@ -554,8 +554,8 @@ const PW_KEY_GAP: f32 = 4.0;
 /// The head: 24, the lock, 10, the name (22), 2, the line (20), 2 between them.
 const PW_HEAD: f32 = PW_TOP + PW_LOCK + 10.0 + 2.0 + 22.0 + 2.0 + 20.0;
 const PW_H: f32 = PW_HEAD + 20.0 + PW_FIELD_H + PW_NOTE_GAP + 20.0 + PW_KEYS_GAP + 2.0 * PW_KEY_H + PW_KEY_GAP + PW_IN;
-/// The page behind the card: black at .68 over it (#FFFFFF reads #525252).
-const PW_SCRIM: f32 = 173.0 / 255.0;
+/// The page behind the card: black at .68 over it (#FFFFFF reads #525252, 82).
+const PW_SCRIM: f32 = 0.68;
 const PW_FAULT: u32 = 0xFFB04A3C;
 
 /// The card: 12 from the screen's sides, 12 over the keyboard's top.
