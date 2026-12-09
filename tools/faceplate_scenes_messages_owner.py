@@ -49,7 +49,8 @@ def typing(session):
 
 SCENES = {
     "owner-messages": owner_messages(),
-    # (the design has no picture with the keyboard up: drawn beside owner-messages, for a look at the foot over it)
-    "owner-messages-typing": owner_messages(then=typing),
+    # (the design has no picture with the keyboard up: drawn beside owner-messages, for a look at the foot over it;
+    # not an owner-* scene, so tools/owner_sync.py does not count it)
+    "messages-typing": owner_messages(then=typing),
 }
-REFERENCE = {"owner-messages-typing": "owner-messages"}
+REFERENCE = {"messages-typing": "owner-messages"}

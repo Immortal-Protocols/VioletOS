@@ -29,7 +29,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DESIGN = Path(os.environ.get("FACEPLATE_REPO", Path.home() / "Desktop/CLAUDE CODE/faceplate"))
 APPS = ["home", "missions", "music", "recorder", "compass", "calculator", "faceplate-notes", "arcade", "health", "store",
-        "settings", "agent", "myviolet"]
+        "settings", "agent", "myviolet", "bitchat"]
 THRESHOLD = 97.0
 # only the packages this checkout has (an application merged later joins by itself)
 APPS = [a for a in APPS if any(f'name = "{a}"' in c.read_text() for c in (ROOT / "apps/open").glob("*/Cargo.toml"))]
