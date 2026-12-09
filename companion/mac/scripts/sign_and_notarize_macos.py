@@ -438,6 +438,7 @@ def verify_dmg_and_inside_app(
             expected_arch=expected_arch,
             team_id=team_id,
             verify_signed=True,
+            allow_guest_image_paths=True,
             allow_resource_macho=allow_resource_macho,
             extra_forbidden_terms=[],
         )
@@ -543,6 +544,7 @@ def main() -> int:
         expected_arch=args.arch,
         team_id=args.team_id,
         verify_signed=True,
+        allow_guest_image_paths=True,
         allow_resource_macho=args.allow_resource_macho,
         extra_forbidden_terms=[],
     )

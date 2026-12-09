@@ -151,6 +151,7 @@ def build_rust(source, out, arch="aarch32"):
     a = ARCHES[arch]
     rustc, lld = toolchain(a["target"])
     subprocess.run([rustc, "--edition=2021", "-O", "-C", "strip=symbols", "--target", a["target"], *a["cpu"],
+                    f"--remap-path-prefix={ROOT}=/violet", f"--remap-path-prefix={Path.home()}=/src",
                     *pie_flags(rustc, arch=arch), "-C", f"linker={lld}", "-C", "linker-flavor=ld.lld", source, "-o", out], check=True)
 
 
@@ -178,7 +179,10 @@ def cargo_build_env(arch):
         # files' paths may have some; the encoded form is split on \x1f only.
         # With --target (every caller passes it) it applies to the target's
         # crates alone, not to build scripts.
-        "CARGO_ENCODED_RUSTFLAGS": "\x1f".join(map(str, ["-C", "linker-flavor=ld.lld", *a["cpu"], *pie_flags(rustc, arch=arch)])),
+        "CARGO_ENCODED_RUSTFLAGS": "\x1f".join(map(str, [
+            "-C", "linker-flavor=ld.lld", *a["cpu"], *pie_flags(rustc, arch=arch),
+            f"--remap-path-prefix={ROOT}=/violet", f"--remap-path-prefix={Path.home()}=/src",
+        ])),
         "CARGO_TARGET_DIR": str(ROOT / "build/open-cargo"),
         "RUSTC": str(rustc),
     })
