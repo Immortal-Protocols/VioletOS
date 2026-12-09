@@ -207,6 +207,10 @@ struct Agent {
     out_level: f32,
     lines: Vec<(bool, String)>,
     mission_builds: std::collections::HashMap<u64, faceplate::MissionStage>,
+    /// (9 Dec) The build Home shows as its first tile, as the shared setting `agent.build` says it
+    /// (violet::faceplate::building): the last stage the Mac reported, "-" once installed. None
+    /// until a build is heard of (a restarted agent leaves what Home was told alone).
+    home_build: Option<String>,
     /// The agent's words so far this turn, shown as they arrive.
     partial: Option<String>,
     install: Option<Install>,
@@ -283,6 +287,7 @@ pub(crate) fn test_agent() -> Agent {
         out_level: 0.0,
         lines: Vec::new(),
         mission_builds: Default::default(),
+        home_build: None,
         partial: None,
         install: None,
         python_requested: None,
@@ -1393,6 +1398,7 @@ fn main() {
         out_level: 0.0,
         lines: Vec::new(),
         mission_builds: Default::default(),
+        home_build: None,
         partial: None,
         install: None,
         python_requested: None,
@@ -1447,6 +1453,7 @@ fn main() {
     let mut last_cmd = String::new();
     let mut last_ui_pub = String::new();
     let mut last_isle = String::new();
+    let mut last_home_build: Option<String> = None;
     let mut last_line_pub = String::new();
     // How long the loop may wait for news: 20 ms, or less when a frame is due sooner on the
     // panel's grid (violet::frame::due); and a finger's news, drawn on the next frame of the
@@ -1710,6 +1717,13 @@ fn main() {
             if isle != last_isle {
                 last_isle = isle.clone();
                 let _ = violet::sys(&format!("set agent.isle {isle}"));
+            }
+            // (9 Dec) the build on Home: the stage the Mac reported last (faceplate::building)
+            if a.home_build.is_some() && a.home_build != last_home_build {
+                last_home_build = a.home_build.clone();
+                if let Some(value) = &a.home_build {
+                    let _ = violet::sys(&format!("set {} {value}", violet::faceplate::building::KEY));
+                }
             }
             if ui_pub != last_ui_pub {
                 last_ui_pub = ui_pub.clone();

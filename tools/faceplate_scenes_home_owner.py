@@ -3,7 +3,12 @@ menu by it (owner-hold-menu), its Edit Home is the old edit mode with Studio's s
 (owner-edit), its Rename is a sheet from the bottom (owner-rename, made on the design side from
 My Violet's "Rounds": here a tile of that name on Home), and the held power key's sheet
 (owner-power). The tile held is Recorder, 40 in from its top left corner, as the design's export
-holds it (tools/export-handoff.mjs)."""
+holds it (tools/export-handoff.mjs).
+
+(9 Dec, Faceplate 138bc58) The build on Home: while the Mac builds an app, a black tile first on
+Home with its picture, "Building Rounds" and the stage (owner-building-ring: waiting its turn, the
+agent's ring; owner-building-plant: installing it, the plant). The agent tells Home through the
+shared setting agent.build (violet::faceplate::building), set here as the agent would."""
 import json
 
 from faceplate_scenes import CATALOG
@@ -20,10 +25,10 @@ SQUARE, RENAME, EDIT_HOME = (214, 423), (214, 489), (214, 541)
 OWNED = [(n, t) for n, t in CATALOG if n != "myviolet"] + [("missions", "Missions")]
 
 
-def owner_home(then=None, catalog=OWNED, order=ORDER):
+def owner_home(then=None, catalog=OWNED, order=ORDER, extra=None):
     def make(Session):
         layout = {"order": order, "hidden": [], "sizes": {}}
-        session = Session("home", settings={"fp.reduce": "on", **{f"fp.{k}": v for k, v in OWNER.items()}},
+        session = Session("home", settings={"fp.reduce": "on", **{f"fp.{k}": v for k, v in OWNER.items()}, **(extra or {})},
                           catalog=catalog, files={"home.layout": json.dumps(layout)})
         session.settle()
         if then:
@@ -68,4 +73,6 @@ SCENES = {
 # under that name)
     "owner-rename-home": owner_home(rename, catalog=ROUNDS),
     "owner-power": owner_home(power),
+    "owner-building-ring": owner_home(extra={"agent.build": "queued|Rounds", "fp.buildIcon": "ring"}),
+    "owner-building-plant": owner_home(extra={"agent.build": "installing|Rounds", "fp.buildIcon": "plant"}),
 }

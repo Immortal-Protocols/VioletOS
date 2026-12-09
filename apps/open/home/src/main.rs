@@ -1,5 +1,6 @@
 //! Home: installed applications, search, and the voice agent on the Faceplate tile grid.
 mod bento;
+mod build;
 mod carry;
 #[cfg(test)]
 mod carrysim;
@@ -539,6 +540,21 @@ fn send_agent_cmd(seq: &mut u32, cmd: &str) {
     let _ = violet::sys(&format!("set agent.cmd {}:{cmd}", *seq));
 }
 
+/// (9 Dec) Home is told of the build on Home (build.rs): kept in its state, its picture begins
+/// drawing itself when it appears. True when the tiles moved (it came or went): Home is arranged
+/// anew.
+fn take_build(home: &mut bento::Home, s: &mut ui::State, build: Option<violet::faceplate::building::Build>, boot_at: Instant) -> bool {
+    if s.build.is_none() && build.is_some() {
+        home.build_began = boot_at.elapsed().as_secs_f64() * 1000.0;
+    }
+    s.build = build;
+    let moved = build::show(s.build.as_ref());
+    if moved {
+        home.arrange(&s.apps);
+    }
+    moved
+}
+
 fn main() {
     let mut screen = Screen::open().expect("no screen");
     let events = violet::events().expect("no events");
@@ -563,6 +579,7 @@ fn main() {
         anim_tick: 0,
         row_scroll: [0; ui::CATEGORY_COUNT],
         sheet: None,
+        build: None,
     };
     let mut drag: Option<Drag> = None;
     let mut home = bento::Home::new();
@@ -634,6 +651,8 @@ fn main() {
             ui::WifiStatus::Off
         };
         s.setup = ui::Setup::needed(&w, st.get("paired").map(|v| v == "1"));
+        // (9 Dec) the build on Home, as the agent tells it (build.rs)
+        s.build = violet::faceplate::building::read();
         poll_agent(s, true);
     };
     let draw = |c: &mut Canvas, s: &mut ui::State, home: &bento::Home, glance: &Option<Glance>, screen: &mut Screen| {
@@ -645,6 +664,7 @@ fn main() {
         show(c, screen, all, home, s);
     };
     status(&mut s);
+    build::show(s.build.as_ref());
     let mut installed=s.apps.clone();
     home.layout.record_installations(&installed);
     let mut visit=0usize;
@@ -846,6 +866,8 @@ fn main() {
                     }
                 }
                 installed = ui::apps(&std::fs::read_to_string("/apps/.home").unwrap_or_default());
+                // (9 Dec) the build on Home as it is now (the tiles stand under it)
+                take_build(&mut home, &mut s, violet::faceplate::building::read(), boot_at);
                 // the games their owner put on Home in the Arcade (or took off) since
                 home.layout.games=games::read();
                 install_arrival_pending |= home.layout.record_installations(&installed);
@@ -942,13 +964,16 @@ fn main() {
             Ok(e) if e.kind == violet::device::LIFECYCLE && e.value == violet::device::APPS_CHANGED => {
                 installed = ui::apps(&std::fs::read_to_string("/apps/.home").unwrap_or_default());
                 let prev = s.apps.clone();
+                // (9 Dec) an app installed: the build on Home goes as the app arrives, read now
+                // rather than at the next poll (the tiles would jump up under the landing)
+                let moved = take_build(&mut home, &mut s, violet::faceplate::building::read(), boot_at);
                 install_arrival_pending |= home.layout.record_installations(&installed);
                 if install_arrival_pending && !home.editing && !home.searching && drag.is_none() {
                     home.scroll = 0.0;
                     grid.set(0.0);
                 }
                 s.apps = home.layout.visible(&installed, visit);
-                if prev != s.apps {
+                if prev != s.apps || moved {
                     art.prepare(&fonts, &s.apps);
                     home.arrange(&s.apps);
                     landing = None;
@@ -1887,6 +1912,15 @@ fn main() {
                         println!("home: lock -> {}", violet::sys("lock").trim());
                         continue;
                     }
+                    // (9 Dec) the build on Home opens the agent (os/shell.js: haptic tick, os.agent.open)
+                    if i == ui::BUILD {
+                        violet::haptic("tick");
+                        println!("home: build -> agent");
+                        if violet::sys("open /apps/agent") != "ok" {
+                            s.launch_error = Some("Couldn’t open Agent".into());
+                        }
+                        continue;
+                    }
                     if i == ui::MIC {
                         match s.agent.phase {
                             ui::AgentPhase::Idle => {
@@ -2610,6 +2644,11 @@ fn main() {
                     dirty = dirty.union(r);
                 }
             }
+            // (9 Dec) the build on Home's picture, drawn by a pen round and round, or growing
+            if let Some(r) = home.changed_build(&s, before) {
+                home.draw(&mut c, &fonts, &s, r);
+                dirty = dirty.union(r);
+            }
             // the pictures' films go at their own pace (12 to 20 a second): not a movement for
             // the meter, whose "home: movement" lines are for the tiles under a finger
             if !dirty.is_empty() && !grid.moving() && drag.as_ref().is_none_or(|d| !d.moved) {
@@ -2640,7 +2679,10 @@ fn main() {
                 s.can_lock,
             );
             s.agent = update.agent;
+            let build = s.build.clone();
+            let mut moved = false;
             if full {
+                moved = take_build(&mut home, &mut s, update.build, boot_at);
                 installed=update.apps;
                 s.apps=home.layout.visible(&installed,visit);
                 s.running = update.running;
@@ -2654,7 +2696,7 @@ fn main() {
                 s.setup = update.setup;
                 if apps != s.apps { art.prepare(&fonts, &s.apps); }
             }
-            if apps != s.apps {
+            if apps != s.apps || moved {
                 home.arrange(&s.apps);
                 // the tiles moved: a landing's box is not its tile's any more, and while
                 // something else is in front the runtime is told where they stand now (land.rs)
@@ -2677,6 +2719,7 @@ fn main() {
                 || notice != s.notice
                 || can_lock != s.can_lock
                 || setup != s.setup
+                || build != s.build
             {
                 // (not the agent's state: Home shows nothing of it, and while the agent spoke its
                 // level changed at every poll, eight times a second, and Home was drawn whole
@@ -2690,7 +2733,7 @@ fn main() {
                     // and its still picture anew only if the tiles show something else now (Home
                     // drawn whole, every minute as the clock turned, was 50 ms on the phone)
                     s.now = glance.as_ref().and_then(|g| g.now());
-                    if apps != s.apps || running != s.running {
+                    if apps != s.apps || running != s.running || moved {
                         drop_still(&mut flat, &mut stage);
                     }
                     let band = Rect::new(0, 0, violet::W as i32, violet::faceplate::px(bento::FIELD_Y));
@@ -3090,7 +3133,69 @@ mod preview {
             anim_tick: 0,
             row_scroll: [0; ui::CATEGORY_COUNT],
             sheet: None,
+            build: None,
         }
+    }
+
+    /// (9 Dec) The build on Home (owner-building-ring.json): the black tile 12, 40, 336 × 84 first
+    /// on Home, the tiles from 128 under it; it scrolls with them, a touch on it is the build's,
+    /// and when it goes the tiles stand where they did.
+    #[test]
+    fn the_build_on_home_stands_first_and_the_tiles_under_it() {
+        use violet::faceplate::{self as fp, building::{Build, Stage}};
+        use violet::{Canvas, Fonts, Rect, H, W};
+        let _look = violet::faceplate::look::hold_worn();
+        let mut s = state(0);
+        let mut home = super::bento::Home::new();
+        let _ = super::build::show(None);
+        home.arrange(&s.apps);
+        let first = home.tile_rect(0).unwrap();
+        assert_eq!(first.y0, fp::px(40.0));
+        assert_eq!(home.build_rect(), None);
+        assert_eq!(home.tile_rect(ui::BUILD), None);
+        let at = std::time::Instant::now();
+        assert!(super::take_build(&mut home, &mut s, Some(Build { title: "Rounds".into(), stage: Stage::Queued }), at));
+        let tile = fp::bounds(12.0, 40.0, 336.0, 84.0);
+        assert_eq!(home.build_rect(), Some(tile));
+        assert_eq!(home.tile_rect(ui::BUILD), Some(tile));
+        assert_eq!(home.tile_rect(0).unwrap(), first.offset(0, fp::px(88.0)));
+        let mid = |r: Rect| ((r.x0 + r.x1) / 2, (r.y0 + r.y1) / 2);
+        let (x, y) = mid(tile);
+        assert_eq!(home.hit_with(&s, x, y), Some(ui::BUILD));
+        let (x0, y0) = mid(home.tile_rect(0).unwrap());
+        assert_eq!(home.hit_with(&s, x0, y0), Some(0));
+        // the stage moves on: nothing moves
+        assert!(!super::take_build(&mut home, &mut s, Some(Build { title: "Rounds".into(), stage: Stage::Installing }), at));
+        // drawn: black, its words white, its line at its foot a sixth white at the first stage
+        let fonts = Fonts::faceplate();
+        let mut cv = Canvas::new(W, H);
+        let whole = Rect::new(0, 0, W as i32, H as i32);
+        s.build = Some(Build { title: "Rounds".into(), stage: Stage::Queued });
+        home.draw(&mut cv, &fonts, &s, whole);
+        assert_eq!(cv.get(fp::px(300.0), fp::px(50.0)) & 0xFFFFFF, 0x000000);
+        assert_eq!(cv.get(fp::px(40.0), fp::px(110.0)) & 0xFFFFFF, 0xFFFFFF, "the line filled");
+        assert_eq!(cv.get(fp::px(300.0), fp::px(110.0)) & 0xFFFFFF, 0x383838, "the line still to come");
+        // pressed, it is the pressed black
+        s.pressed = Some(ui::BUILD);
+        home.draw(&mut cv, &fonts, &s, tile);
+        assert_eq!(cv.get(fp::px(300.0), fp::px(50.0)) & 0xFFFFFF, 0x262626);
+        s.pressed = None;
+        // failed: no line
+        s.build = Some(Build { title: "Rounds".into(), stage: Stage::Failed });
+        home.draw(&mut cv, &fonts, &s, tile);
+        assert_eq!(cv.get(fp::px(40.0), fp::px(110.0)) & 0xFFFFFF, 0x000000);
+        // it scrolls with the tiles
+        home.scroll = 20.0;
+        assert_eq!(home.build_rect(), Some(tile.offset(0, -fp::px(20.0))));
+        home.scroll = 0.0;
+        // in edit mode only the tiles are touched
+        home.editing = true;
+        assert_ne!(home.hit_with(&s, x, y), Some(ui::BUILD));
+        home.editing = false;
+        // installed: the tile goes and the tiles stand where they did
+        assert!(super::take_build(&mut home, &mut s, None, at));
+        assert_eq!(home.build_rect(), None);
+        assert_eq!(home.tile_rect(0).unwrap(), first);
     }
 
     #[test]

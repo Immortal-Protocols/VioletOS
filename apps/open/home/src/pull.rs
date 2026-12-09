@@ -2203,6 +2203,7 @@ pub(crate) mod tests {
             anim_tick: 0,
             row_scroll: [0; crate::ui::CATEGORY_COUNT],
             sheet: None,
+            build: None,
         }
     }
 }
