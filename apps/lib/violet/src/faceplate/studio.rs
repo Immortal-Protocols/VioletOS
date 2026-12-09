@@ -36,8 +36,8 @@ pub const KEY_H: f32 = 63.0;
 /// (9 Dec, the owner: "the bottom padding from buttons is not the same as the left and right";
 /// faceplate interactions.foot) every foot: its keys or places 12 from the screen's sides and 12
 /// from its bottom; keys 4 apart, corner 19 (concentric with the screen's ~31), places 23.
-pub const FOOT_SIDE: f32 = 12.0;
-pub const FOOT_BOTTOM: f32 = 12.0;
+pub const FOOT_SIDE: f32 = super::interactions::foot::SIDE;
+pub const FOOT_BOTTOM: f32 = super::interactions::foot::BOTTOM;
 pub const PLACES_H: f32 = 56.0;
 pub const FIELD_H: f32 = 52.0;
 /// a page's name: its line box's top
@@ -193,11 +193,11 @@ pub fn search(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, placehold
 /// white gradient overlay, which sucks"; faceplate 452dbc0 `interactions.softEdge2`, os/looks.css)
 /// One rule for every foot in Studio: the iPhone's soft scroll edge. What scrolls in a window whose
 /// foot is at `bottom` is not washed out; over its last `HEIGHT` px it is blurred (a 6 px blur, as
-/// two box passes of 15 device px each way), the blur mixed in more the nearer the foot (`MIX` at 0,
+/// two box passes of 15 device px each way), the blur mixed in more the nearer the foot (`CURVE` at 0,
 /// 1/3, 2/3 and all of the way up), under a light tint of the ground (`TINT`). What lies under
 /// `bottom` is read as the ground, so the content's own end is soft. Within the canvas's clip.
 pub fn foot_edge(cv: &mut Canvas, bottom: f32) {
-    use super::interactions::soft_edge2::{HEIGHT, MIX, TINT};
+    use super::interactions::soft_edge2::{CURVE, HEIGHT, TINT};
     const R: i32 = 15; // device px, each box pass
     let clip = cv.clip();
     let (y0, y2) = (d(bottom - HEIGHT).max(clip.y0), d(bottom).min(clip.y1));
@@ -256,7 +256,7 @@ pub fn foot_edge(cv: &mut Canvas, bottom: f32) {
     let g = [((GROUND >> 16) & 255) as f32, ((GROUND >> 8) & 255) as f32, (GROUND & 255) as f32];
     for y in y0..y2 {
         let t = ((d(bottom) - y) as f32 - 0.5) / span;
-        let (m, tint) = (ramp(&MIX, t), ramp(&TINT, t));
+        let (m, tint) = (ramp(&CURVE, t), ramp(&TINT, t));
         let r = (y - s0) as usize;
         let row = y as usize * cv.w;
         for x in cx0..cx1 {

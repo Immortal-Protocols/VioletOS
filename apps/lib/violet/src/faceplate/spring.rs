@@ -105,9 +105,10 @@ pub struct Glide {
     at: Option<Instant>,
 }
 
-/// The response of the glide, seconds: opening and closing.
-pub const GLIDE_OPEN: f32 = 0.35;
-pub const GLIDE_CLOSE: f32 = 0.32;
+/// The response of the glide, seconds: opening and closing (the design's interactions.glide, the
+/// owner's choice on the phone, 3 December).
+pub const GLIDE_OPEN: f32 = super::interactions::glide::OPEN.response;
+pub const GLIDE_CLOSE: f32 = super::interactions::glide::CLOSE.response;
 
 /// The tau a hand's throw would give round 27's exponential (kept for callers that time
 /// something else by it): the base `tau`, shortened when the hand is faster than the curve
@@ -195,8 +196,8 @@ impl Glide {
             if along > w * way {
                 // faster than the spring takes without passing its place: shorten the response
                 // for this movement so the curve begins at that speed (x = d·e^(−w·t)), with
-                // the design's floor on tau (glideTo: tau ≥ glide::LEAST)
-                w = (along / way).min(1.0 / super::tokens::glide::LEAST).max(w);
+                // the design's floor (glideTo: ω ≤ 1 / interactions.glide.least)
+                w = (along / way).min(1.0 / super::interactions::glide::LEAST).max(w);
                 along = along.min(w * way);
             }
             along * toward
@@ -533,7 +534,7 @@ mod tests {
         // faster than the floor allows, it sets off at the floor's speed (tau 0.04 s), no more
         let mut g = Glide::at(300.0);
         g.to(360.0, false, 4000.0, t0);
-        assert!((g.speed_now(t0) - 60.0 / crate::faceplate::tokens::glide::LEAST).abs() < 1.0);
+        assert!((g.speed_now(t0) - 60.0 / crate::faceplate::interactions::glide::LEAST).abs() < 1.0);
         // a hand slower than the spring's limit is kept as it is
         let mut g = Glide::at(0.0);
         g.to(360.0, true, 900.0, t0);

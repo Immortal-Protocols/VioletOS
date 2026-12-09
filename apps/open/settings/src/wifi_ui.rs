@@ -541,17 +541,18 @@ fn connect(c: &mut Canvas, f: &Typography, r: Rect, v: &View, ready: bool) {
 // (the hint, or the fault in the one red); 20 under, Join (black; #F0F0F0 with the faint ink
 // until the password can be right) over Cancel, 63 high, 4 apart, 8 in from the card's sides and
 // foot (corner 19, concentric with the card's 27).
-const PW_CORNER: f32 = 27.0;
-const PW_TOP: f32 = 24.0;
-const PW_IN: f32 = 8.0;
-const PW_LOCK: f32 = 34.0;
-const PW_FIELD_H: f32 = 52.0;
-const PW_TEXT_IN: f32 = 20.0;
-const PW_SHOW_IN: f32 = 16.0;
-const PW_NOTE_GAP: f32 = 8.0;
-const PW_KEYS_GAP: f32 = 20.0;
-const PW_KEY_H: f32 = 63.0;
-const PW_KEY_GAP: f32 = 4.0;
+use violet::faceplate::interactions::wifi_password as wp;
+const PW_CORNER: f32 = wp::card::CORNER;
+const PW_TOP: f32 = wp::card::TOP;
+const PW_IN: f32 = wp::card::INSET;
+const PW_LOCK: f32 = wp::LOCK;
+const PW_FIELD_H: f32 = wp::field::H;
+const PW_TEXT_IN: f32 = wp::field::TEXT_IN;
+const PW_SHOW_IN: f32 = wp::field::SHOW_IN;
+const PW_NOTE_GAP: f32 = wp::NOTE_GAP;
+const PW_KEYS_GAP: f32 = wp::KEYS_GAP;
+const PW_KEY_H: f32 = wp::key::H;
+const PW_KEY_GAP: f32 = wp::key::GAP;
 /// The head: 24, the lock, 10, the name (22), 2, the line (20), 2 between them.
 const PW_HEAD: f32 = PW_TOP + PW_LOCK + 10.0 + 2.0 + 22.0 + 2.0 + 20.0;
 const PW_H: f32 = PW_HEAD + 20.0 + PW_FIELD_H + PW_NOTE_GAP + 20.0 + PW_KEYS_GAP + 2.0 * PW_KEY_H + PW_KEY_GAP + PW_IN;

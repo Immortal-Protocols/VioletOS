@@ -8,29 +8,29 @@
 //!
 //! Every length is a logical point (360 × 800) measured on the reference; the canvas is in device
 //! pixels (× SCALE). The page scrolls as one (`.mg-scroll`) and stands at its end.
-use violet::faceplate::{self as fp, studio as st, Style, Typography};
+use violet::faceplate::{self as fp, interactions::messages as im, studio as st, Style, Typography};
 use violet::{Canvas, Color, Rect};
 
 // ---------------------------------------------------------------- interactions.messages
 
 /// A new time line between runs more than this apart (seconds; `timeGap` 5 minutes).
-pub const TIME_GAP: i64 = 5 * 60;
+pub const TIME_GAP: i64 = im::TIME_GAP as i64 * 60;
 /// Bubbles: corner 19, 12 over and under their words, 16 at their sides, at most 76 % of the
 /// conversation's width, 4 apart in a run and 16 between runs.
-pub const CORNER: f32 = 19.0;
-pub const PAD_Y: f32 = 12.0;
-pub const PAD_X: f32 = 16.0;
-pub const WIDEST: f32 = 0.76;
-pub const RUN: f32 = 4.0;
-pub const BETWEEN: f32 = 16.0;
+pub const CORNER: f32 = im::bubble::CORNER;
+pub const PAD_Y: f32 = im::bubble::PAD_Y;
+pub const PAD_X: f32 = im::bubble::PAD_X;
+pub const WIDEST: f32 = im::bubble::WIDEST;
+pub const RUN: f32 = im::bubble::RUN;
+pub const BETWEEN: f32 = im::bubble::BETWEEN;
 /// The field 52 high (corner 26) with the send key 44 inside its end (4 from it).
-pub const FIELD: f32 = 52.0;
-pub const SEND: f32 = 44.0;
+pub const FIELD: f32 = im::FIELD;
+pub const SEND: f32 = im::SEND;
 
 // ---------------------------------------------------------------- the page (`.mg-scroll`, `.mg-head`)
 
 /// The name's line top (interactions.studioTitle: every first page's name 60 under the top).
-pub const TOP: f32 = 60.0;
+pub const TOP: f32 = violet::faceplate::interactions::studio_title::TOP;
 /// The page and the foot stand 12 in from the screen's sides (fp::studio::FOOT_SIDE).
 pub const SIDE: f32 = st::FOOT_SIDE;
 /// What scrolls ends 24 under the last bubble.
