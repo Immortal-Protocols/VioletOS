@@ -19,6 +19,9 @@ pub const FACE_ONLY: f32 = 0.2;
 /// From here on the face is gone and the app alone is drawn (the end of os/shell.js place()'s
 /// `1 - smooth(0.2, 0.7, p)`).
 const FACE_GONE: f32 = 0.7;
+/// Opening out of its own tile, the face has gone into the tile's plain box here, and the app
+/// comes out of the box from here to FACE_GONE (`open_shares`).
+const OPEN_BOX: f32 = 0.45;
 pub const W: i32 = 720;
 pub const H: i32 = 1600;
 /// The glass's own corner (device px): the cut's corner grows with the app no further than it,
@@ -452,6 +455,9 @@ impl Tile {
     /// The tile face grows without stretching its contents: rows center the
     /// label and icon, while taller tiles pin the label and icon to their edges.
     /// Translate the two halves apart across the empty center of the tile.
+    /// A row of the window the tile has none for is outside the tile's own rows: motion_draw
+    /// shows the tile's plain box there (its top or bottom row repeated drew the ground of its
+    /// round corners down the window's sides, 9 December).
     pub fn face_row(self, rect: Self, row: i32) -> i32 {
         let y = (row - rect.y) * self.w / rect.w.max(1);
         let height = (rect.h * self.w / rect.w.max(1)).max(1);
@@ -463,7 +469,7 @@ impl Tile {
         } else {
             y
         };
-        self.y + source.clamp(0, self.h - 1)
+        self.y + source
     }
 }
 
@@ -481,6 +487,21 @@ pub fn home_face(tile: Tile, rect: Tile) -> (u32, u32) {
     let face = round(ease(2.0 * u - 1.0) * 256.0) as u32;
     let app = round((1.0 - ease(2.0 * u)) * 256.0) as u32;
     (face, 256 - face - app)
+}
+
+/// A tap's opening out of its own tile at `p` on its way: how much of the window is the tile's
+/// face and how much the app (0 to 256; the tile's plain box has the rest). The face alone to
+/// FACE_ONLY, as before (it can run before the app has drawn); the face into the box to OPEN_BOX;
+/// the app out of the box to FACE_GONE; eased. (A frame or two each: the opening goes fastest
+/// at its start, a fifth of its way in its first frame.)
+pub fn open_shares(p: f32) -> (u32, u32) {
+    let ease = |t: f32| {
+        let t = t.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let face = round((1.0 - ease((p - FACE_ONLY) / (OPEN_BOX - FACE_ONLY))) * 256.0) as u32;
+    let app = round(ease((p - OPEN_BOX) / (FACE_GONE - OPEN_BOX)) * 256.0) as u32;
+    (face, app)
 }
 
 /// Home's ground (0xAARRGGBB), from the first line of its list of tiles: "ground 0xAARRGGBB".
@@ -1174,7 +1195,13 @@ impl Motion {
             self.face_only |= self.goal == 1.0;
             return;
         }
-        if core::mem::take(&mut self.face_only) && matches!(self.mode, Mode::Path) && self.p > FACE_ONLY && self.reveal.is_none() {
+        // (into its own tile's box: once the app's share of the window has begun, `home_face`)
+        let late = if self.at_home {
+            open_shares(self.p).1 > 0
+        } else {
+            self.p > FACE_ONLY
+        };
+        if core::mem::take(&mut self.face_only) && matches!(self.mode, Mode::Path) && late && self.reveal.is_none() {
             self.reveal = Some((0.0, FACE_ONLY));
             self.dirty = true;
         }
@@ -1658,7 +1685,7 @@ impl Motion {
     }
 
     /// The window began from the app shown, not from a tap on its tile: held by the finger, let
-    /// go (home or back), or sent home. Its face comes over it only as it lands (`home_face`).
+    /// go (home or back), or sent home.
     fn from_shown(&self) -> bool {
         match self.mode {
             Mode::Follow { .. } => true,
@@ -1689,14 +1716,33 @@ impl Motion {
         // On its path (an opening, the morning's window held and let go) Home stays lit; round
         // four's card dims Home.
         let on_path = matches!(self.mode, Mode::Path | Mode::Follow { .. });
-        // Going home into its own tile on that path, the window is the app alone until it is
-        // nearly the tile (`home_face`), and the tile's place is Home's ground while the window
-        // is away: the window does not always cover it (a low, short tile's foot shows under a
-        // window cut to the screen's shape), and the tile was seen twice, beside the window and
-        // in it (9 December).
-        let going_home = on_path && self.at_home && self.from_shown();
-        let (cover, plain) = if going_home {
-            home_face(tile, rect)
+        // On that path between its own tile and the glass, either way (a tap's opening, the window
+        // held, let go or sent home), it is one picture at a time: the tile's face, the tile's
+        // plain box, the app, never two of them over each other (the owner, 9 December: a clone
+        // of the tile over the app). The tile's place is Home's ground while the window is away:
+        // the window does not always cover it (a low, short tile's foot shows under a window cut
+        // to the screen's shape), and the tile was seen twice, beside the window and in it.
+        let own_tile = on_path && self.at_home;
+        let (cover, plain) = if own_tile {
+            let (face, app) = if self.from_shown() {
+                // going home: by how near the tile it is (`home_face`), over its slow last frames
+                let (face, plain) = home_face(tile, rect);
+                (face, 256 - face - plain)
+            } else {
+                // a tap's opening: by its way, as its first frames go fastest (`open_shares`)
+                open_shares(self.p)
+            };
+            // An app that has not drawn yet leaves its share to the box, and one that drew late
+            // comes out of the box on the reveal's spring, never at once.
+            let app = if self.face_only {
+                0
+            } else if let Some((_, r)) = self.reveal {
+                let v = ((r - FACE_ONLY) / (FACE_GONE - FACE_ONLY)).clamp(0.0, 1.0);
+                app.min(round(v * v * (3.0 - 2.0 * v) * 256.0) as u32)
+            } else {
+                app
+            };
+            (face, 256 - face - app)
         } else {
             let u = ((self.cover_p() - FACE_ONLY) / (FACE_GONE - FACE_ONLY)).clamp(0.0, 1.0);
             (((1.0 - u * u * (3.0 - 2.0 * u)) * 256.0) as u32, 0)
@@ -1704,7 +1750,7 @@ impl Motion {
         let a = card.a.clamp(0.0, 1.0);
         let dim = if on_path { 0.0 } else { a * (DIM * card.s.min(1.0)).max(DIM_LEAST) };
         let keep = 32 - round(dim * 32.0).clamp(0, 32) as u32;
-        let away = rect != tile && (!on_path || going_home);
+        let away = rect != tile && (!on_path || own_tile);
         // (round four's card only: an opening grows out of the face, and the app it shows is
         // still drawing its first frames; the morning's window is sampled between pixels from
         // the app's own frame, motion_draw SMOOTH_BELOW: making the half frame during its
