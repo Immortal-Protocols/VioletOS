@@ -196,6 +196,15 @@ fn enter_edit(c: &mut Canvas, home: &mut bento::Home, s: &ui::State, fonts: &Fon
         home.draw(c, fonts, s, r);
     }
     home.still = false;
+    // (9 Dec, on the phone: the first-run foot stayed under edit mode's Done with a size key laid on it) edit mode has no
+    // foot: its rows are drawn as edit mode draws them, the tiles under it, before the marks are laid
+    if s.setup_shown() {
+        let foot = setup_rows(c);
+        home.editing = true;
+        home.draw(c, fonts, s, foot);
+        home.editing = false;
+        c.reset_clip();
+    }
     let all = c.bounds();
     still::mark(c, home, s, fonts, all);
     let mut canvas = stage.screen();
@@ -229,6 +238,21 @@ fn leave_edit(c: &mut Canvas, home: &mut bento::Home, s: &ui::State, fonts: &Fon
         home.still = false;
         c.reset_clip();
     }
+    // (9 Dec) the first-run foot comes back at Done: edit mode's still picture had none
+    if s.setup_shown() {
+        let was = home.editing;
+        home.editing = false;
+        let foot = setup_rows(c);
+        home.draw(c, fonts, s, foot);
+        home.editing = was;
+        c.reset_clip();
+    }
+}
+
+/// The rows of Home's first-run foot, from the top of its fade to the screen's foot.
+fn setup_rows(c: &Canvas) -> Rect {
+    let card = bento::Home::setup_card_rect();
+    Rect::new(0, (card.y0 - violet::faceplate::px(8.0)).max(0), c.w as i32, c.h as i32)
 }
 
 /// Each tile's width and height (device px), for the canvases edit mode wants.
@@ -352,7 +376,7 @@ fn over_key_only(c: &mut Canvas, home: &bento::Home, s: &ui::State, r: Rect) {
 /// with the tile's own pixels through it).
 fn over_key(c: &mut Canvas, home: &bento::Home, s: &ui::State, r: Rect) {
     over_key_only(c, home, s, r);
-    if s.setup_shown() {
+    if s.setup_shown() && !home.editing {
         let part = r.intersect(bento::Home::setup_card_rect());
         if !part.is_empty() {
             let previous = c.clip();
@@ -455,7 +479,7 @@ fn move_tiles(c: &mut Canvas, home: &bento::Home, s: &ui::State, fonts: &Fonts, 
         // (9 Dec) the first-run card ("Connect Wi-Fi") stands still at the foot too: the rows it
         // was in were copied up (or down) with the tiles, and showed it again and again on the
         // phone as Home scrolled. Its rows, and those it was copied into, are drawn anew
-        if s.setup_shown() {
+        if s.setup_shown() && !home.editing {
             // (from the top of its backdrop, 8 pt over the card: the tiles come into view there)
             let card = bento::Home::setup_card_rect();
             let n = shift.abs();
