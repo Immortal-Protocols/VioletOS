@@ -206,13 +206,12 @@ impl Download {
         Err(io::Error::other("too many redirects"))
     }
 
-    /// The same over a connection already made (tests reach a local server).
-    #[cfg(test)]
+    /// The same over a connection already made (tests reach a local server; Settings' connection
+    /// test, nettest.rs, times the connection itself before the page is asked for).
     pub fn over(sock: TcpStream, host: &str, path: &str) -> io::Result<Download> {
         Download::over_with_config(sock, host, path, config()?, MAX_BUNDLE)
     }
 
-    #[cfg(test)]
     pub fn over_with_config(
         sock: TcpStream,
         host: &str,
