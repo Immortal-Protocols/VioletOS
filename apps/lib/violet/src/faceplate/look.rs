@@ -82,6 +82,10 @@ pub const OPTIONS: &[(&str, &[&str])] = &[
     // (9 Dec) the picture of the build on Home (faceplate `buildIcon`): the agent's ring drawn by
     // a pen round and round, or a plant that grows (marks `build`, `plant`)
     ("buildIcon", &["ring", "plant"]),
+    // (9 Dec) the agent's key at the foot of Home (faceplate `agentKey`, os/agentkey.js): none, a
+    // black capsule in the middle, a round key under the right thumb, or a bar the width of Home
+    // (Home's key.rs)
+    ("agentKey", &["off", "capsule", "thumb", "bar"]),
 ];
 
 /// The settings whose default is not their first option: the reference lists the options in
