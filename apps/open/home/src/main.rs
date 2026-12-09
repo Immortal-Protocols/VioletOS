@@ -1110,6 +1110,14 @@ fn main() {
                     told = Some(t);
                 } else if focused && !home.editing && !home.searching && s.sheet.is_none() && drag.is_none() && pull.is_none() {
                     told = None;
+                    // (a tile still taking an earlier landing is whole first: it stayed smaller and softened;
+                    // drawn apart, as a window may be closing over Home, land.rs `draw_apart`)
+                    if let Some(l) = landing.take() {
+                        let mut apart = stage.screen();
+                        land::draw_apart(&mut c, &mut apart, l.rect, |cv, r| home.draw(cv, &fonts, &s, r));
+                        stage.keep_screen(apart);
+                        show(&mut c, &mut screen, l.rect, &home, &s);
+                    }
                     landing = land::Landing::start_at(&home, &s, e.x, e.y, e.code, t.began);
                     if let Some(l) = landing.as_mut() {
                         let r = l.rect;
@@ -2661,6 +2669,14 @@ fn main() {
         if let Some(t) = told.filter(|t| Instant::now() >= t.due()) {
             told = None;
             if focused && !home.editing && !home.searching && s.sheet.is_none() && drag.is_none() && pull.is_none() {
+                // (a tile still taking an earlier landing is whole first: it stayed smaller and softened;
+                // drawn apart, as a window may be closing over Home, land.rs `draw_apart`)
+                if let Some(l) = landing.take() {
+                    let mut apart = stage.screen();
+                    land::draw_apart(&mut c, &mut apart, l.rect, |cv, r| home.draw(cv, &fonts, &s, r));
+                    stage.keep_screen(apart);
+                    show(&mut c, &mut screen, l.rect, &home, &s);
+                }
                 landing = land::Landing::start_at(&home, &s, t.x, t.y, t.code, t.began);
                 if let Some(l) = landing.as_mut() {
                     let r = l.rect;
