@@ -424,6 +424,9 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
                 # runtime checks installed bundles' chunks with them
                 # (runtime/open/bundle.rs chunk_digest).
                 *(["--cfg", "sha2_instructions"] if target=="fogona" and name == "open" else []),
+                # Openings and closings twelve times slower (runtime/open/app_motion.rs SLOW): an
+                # image only for looking at their frames over the cable, never one to install.
+                *(["--cfg", "motion_slow"] if name == "open" and os.environ.get("VIOLET_MOTION_SLOW") == "1" else []),
                 # QEMU's Mac install window (runtime/open/mod.rs usb_installs):
                 # 0x09500000 is a socket page on the Moto G Play 2024.
                 *(["--cfg", "qemu_board"] if target=="qemu" and name == "open" else []),

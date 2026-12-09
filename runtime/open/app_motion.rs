@@ -692,6 +692,11 @@ fn unband(y: f32, d: f32) -> f32 {
     d / 0.55 * (1.0 / (1.0 - y / d) - 1.0)
 }
 
+/// How many times slower than the glass's own time the openings and closings run: 1 on every
+/// phone; 12 in an image built with VIOLET_MOTION_SLOW=1 (image/packages/build.py), only to look
+/// at their frames one by one over the cable, whose screenshot reads a row at a time.
+const SLOW: f32 = if cfg!(motion_slow) { 12.0 } else { 1.0 };
+
 /// The window's scale at progress `p` (the finger's rise over TRAVEL): SpringBoard's
 /// `_scaleForTranslation:` from an app.
 pub fn scale_for(p: f32) -> f32 {
@@ -1949,6 +1954,7 @@ impl Motion {
         // (never back in time: a frame read before the release or the tap does not move it)
         let now = now.max(self.stepped);
         let dt = ((now - self.stepped) as f32 * 1e-9).min(0.064);
+        let dt = dt / SLOW;
         self.elapsed += dt;
         self.stepped = now;
         if let Some((t, _)) = self.reveal {
@@ -1991,7 +1997,7 @@ impl Motion {
             f.prev = self.card;
             f.prev_dt = dt;
         }
-        f.t += dt;
+        f.t += dt / SLOW;
         let (card, rest) = f.at(f.t);
         let tile = self.tile;
         if f.home && rest {
