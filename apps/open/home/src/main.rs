@@ -459,7 +459,9 @@ fn move_tiles(c: &mut Canvas, home: &bento::Home, s: &ui::State, fonts: &Fonts, 
             // (from the top of its backdrop, 8 pt over the card: the tiles come into view there)
             let card = bento::Home::setup_card_rect();
             let n = shift.abs();
-            let top = card.y0 - violet::faceplate::px(8.0) - n;
+            // (in Studio the foot's box begins where its fade does: faceplate e5e53c9)
+            let over = if violet::faceplate::studio::on() { 0 } else { violet::faceplate::px(8.0) };
+            let top = card.y0 - over - n;
             foot = foot.union(Rect::new(0, top.max(r.y0), r.x1, r.y1));
         }
         for part in [strip, foot] {
@@ -621,6 +623,8 @@ fn main() {
         can_lock: false,
         shield: Default::default(),
         wifi: ui::WifiStatus::Loading,
+        wifi_name: String::new(),
+        wifi_joining: false,
         battery: -1,
         charging: false,
         listening: false,
@@ -706,6 +710,8 @@ fn main() {
         } else {
             ui::WifiStatus::Off
         };
+        s.wifi_name = String::from_utf8_lossy(&w.ssid).trim().to_string();
+        s.wifi_joining = w.busy.as_deref() == Some("joining");
         s.setup = ui::Setup::needed(&w, st.get("paired").map(|v| v == "1"));
         // (9 Dec) the build on Home, as the agent tells it (build.rs)
         s.build = violet::faceplate::building::read();
@@ -2723,6 +2729,11 @@ fn main() {
                 home.draw(&mut c, &fonts, &s, r);
                 dirty = dirty.union(r);
             }
+            // (9 Dec) the first run's key while the phone joins a network: its ring turns
+            if let Some(r) = home.changed_setup(&s, before) {
+                home.draw(&mut c, &fonts, &s, r);
+                dirty = dirty.union(r);
+            }
             // the pictures' films go at their own pace (12 to 20 a second): not a movement for
             // the meter, whose "home: movement" lines are for the tiles under a finger
             if !dirty.is_empty() && !grid.moving() && drag.as_ref().is_none_or(|d| !d.moved) {
@@ -2741,6 +2752,7 @@ fn main() {
         if let Ok((full, update)) = snapshots.try_recv() {
             polling = false;
             let setup = s.setup;
+            let (wifi_name, wifi_joining) = (s.wifi_name.clone(), s.wifi_joining);
             let (apps, running, shield, wifi, battery, charging, listening, notice, can_lock) = (
                 s.apps.clone(),
                 s.running.clone(),
@@ -2762,6 +2774,8 @@ fn main() {
                 s.running = update.running;
                 s.shield = update.shield;
                 s.wifi = update.wifi;
+                s.wifi_name = update.wifi_name;
+                s.wifi_joining = update.wifi_joining;
                 s.battery = update.battery;
                 s.charging = update.charging;
                 s.listening = update.listening;
@@ -2787,6 +2801,8 @@ fn main() {
                 || running != s.running
                 || shield != s.shield
                 || wifi != s.wifi
+                || wifi_name != s.wifi_name
+                || wifi_joining != s.wifi_joining
                 || battery != s.battery
                 || charging != s.charging
                 || listening != s.listening
@@ -3200,6 +3216,8 @@ mod preview {
             can_lock: true,
             shield: ui::Shield { known: true, on: true, linked: true, warnings: 0 },
             wifi: ui::WifiStatus::Connected,
+            wifi_name: String::new(),
+            wifi_joining: false,
             battery: 84,
             charging: true,
             listening: true,

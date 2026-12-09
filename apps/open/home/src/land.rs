@@ -410,6 +410,8 @@ mod tests {
             can_lock: false,
             shield: Default::default(),
             wifi: crate::ui::WifiStatus::Off,
+            wifi_name: String::new(),
+            wifi_joining: false,
             battery: -1,
             charging: false,
             listening: false,
