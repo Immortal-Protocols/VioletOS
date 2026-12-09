@@ -2749,6 +2749,17 @@ impl Display {
             // (no surface to read the app's rows from: it stands at once, as before)
             self.ask_ns = 0;
         }
+        // (9 Dec, the owner's phone: the time printed over the last minute's while a question stood)
+        // The band changed under Studio's question (the minute, the charge): its rows lie over the
+        // scrim, so the question is composed again, at rest, from the app's own rows
+        #[cfg(band_over_app)]
+        if mode == Mode::Prompt && self.ui.studio && self.ask_ns == 0 && self.drawn_band.is_some() && self.drawn_band != Some((mode, self.band)) {
+            self.ask_ns = 1;
+            if self.ask_frame(hw, now) {
+                return;
+            }
+            self.ask_ns = 0;
+        }
         if mode != Mode::App && self.dirty {
             self.dirty = false;
             let t0 = hw.ticks();
