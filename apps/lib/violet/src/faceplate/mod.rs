@@ -24,6 +24,8 @@ pub mod studio;
 pub mod ring;
 pub mod themes;
 pub mod tokens;
+/// (9 Dec) Home's picture, handed to the agent for the first run's card over it (os/pairsheet.js).
+pub mod under;
 pub mod voice;
 /// Round 23: the soft edge at the top of a scrolling window (`fp-screen window`).
 pub mod window;

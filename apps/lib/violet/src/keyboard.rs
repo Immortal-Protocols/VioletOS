@@ -717,7 +717,8 @@ mod tests {
         // an application that never moves it has it standing
         assert_eq!((kb.up(), kb.in_view()), (1.0, true));
         let mut kb = Keyboard::default();
-        let t0 = Instant::now();
+        // (from the instant the glide begins at: the frame clock's, as below)
+        let t0 = crate::frame::time();
         kb.show();
         assert!(kb.up() < 0.01);
         let (open, close) = (fp::spring::GLIDE_OPEN, fp::spring::GLIDE_CLOSE);
@@ -740,8 +741,10 @@ mod tests {
         assert!(first.is_some_and(|v| v < 0.1), "{first:?}");
         assert!(at_response.is_some_and(|v| v >= 0.9), "{at_response:?}");
         assert!(kb.up() == 1.0 && t < 2.0 * open, "{t}");
-        // down on the closing glide, on its own response (0.32 s)
-        let t1 = Instant::now();
+        // down on the closing glide, on its own response (0.32 s); from the instant the glide
+        // begins at, the frame clock's (it is on the panel's grid, up to a frame before now: from
+        // `Instant::now()` the first 16 ms were up to 32 and it was under 0.9 now and then)
+        let t1 = crate::frame::time();
         kb.hide();
         kb.advance(t1 + Duration::from_millis(16));
         assert!(kb.up() > 0.9 && kb.up() < 1.0, "{}", kb.up());
