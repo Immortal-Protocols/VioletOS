@@ -8,11 +8,35 @@ mod layout;
 #[path = "ufs.rs"]
 mod ufs;
 #[path = "slot_health.rs"]
-mod slot_health;
+pub mod slot_health;
+
+/// Loader handoff address of the 40-byte `FGIMAGE1` + SHA-256 build stamp.
+const STAMP_VA: usize = 0x0b004080;
 
 impl slot_health::Media for ufs::Host {
     fn get(&mut self, s: u64) -> Result<Sector, ()> { self.sector(s) }
     fn save(&mut self, s: u64, b: &Sector) -> Result<(), ()> { self.save_verified(s, b) }
+}
+
+impl slot_health::LunMedia for ufs::Host {
+    fn with_lun<T>(
+        &mut self,
+        lun: u8,
+        f: impl FnOnce(&mut dyn slot_health::Media, u32) -> Result<T, ()>,
+    ) -> Result<T, ()> {
+        self.on_boot_lun(lun, |host| {
+            let cap = host.capacity();
+            f(host, cap)
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FogonaAbSlot {
+    running: slot_health::BootSlot,
+    target: slot_health::BootSlot,
+    target_first_sector: u64,
+    target_sectors: u32,
 }
 
 use layout::{APP_FIRST, DATA_FIRST};
@@ -22,6 +46,10 @@ pub struct Disk {
     host: ufs::Host,
     map: layout::Allocation,
     data: extent::Place,
+    /// Validated A<->B inactive-slot OTA target (LUN 5 `boot_b` when running A;
+    /// LUN 3 `boot_a` when running B); `None` on RAM trials, ambiguous GPT, or
+    /// unpopulated inactive-slot bootloader firmware.
+    ab_ota: Option<FogonaAbSlot>,
     /// Sectors the runs read and wrote, and the counter ticks they took.
     moved: [u32; 2],
     spent: [u64; 2],
@@ -52,6 +80,7 @@ impl Disk {
             host,
             map,
             data: extent::NOWHERE,
+            ab_ota: None,
             moved: [0; 2],
             spent: [0; 2],
         })
@@ -243,10 +272,10 @@ impl Disk {
         b"NO USERDATA"
     }
     pub fn mark_healthy_b(&mut self) -> Result<bool, ()> {
-        let stamp = unsafe { &*(0x0b004080 as *const [u8;40]) };
+        let stamp = unsafe { &*(STAMP_VA as *const [u8; 40]) };
         // RETUS places boot_b on LUN 5 and boot_a on LUN 3. mark checks
         // the active flag and installed image stamp before changing either GPT.
-        for lun in [5, 3] {
+        for lun in [slot_health::BOOT_B_LUN, slot_health::BOOT_A_LUN] {
             if let Ok(changed) = self.host.on_boot_lun(lun, |host| {
                 slot_health::mark(host, host.capacity(), stamp)
             }) {
@@ -254,6 +283,116 @@ impl Disk {
             }
         }
         Err(())
+    }
+    /// Detect the active running VioletOS slot (LUN 3 `boot_a` or LUN 5 `boot_b`)
+    /// by matching its `FGIMAGE1` stamp, verify UFS `bBootLunEn` is readable, and
+    /// run the brick-prevention gate verifying that the inactive target slot's
+    /// bootloader firmware (XBL LUN 1/2 + Boot LUN 3/5) is genuinely populated.
+    ///
+    /// Returns `Some((running_slot_index, target_sectors))` when real A<->B OTA
+    /// is safe; returns `None` on RAM `fastboot boot` trials, ambiguous GPTs, or
+    /// unpopulated factory slot B so OTA staging is refused (`slot = 0`).
+    pub fn open_ab_ota(&mut self) -> Option<(usize, u32)> {
+        let stamp = unsafe { &*(STAMP_VA as *const [u8; 40]) };
+        let info = slot_health::detect_running_slot_luns(&mut self.host, stamp).ok()?;
+        if !matches!(self.host.read_boot_lun_en(), Ok(1 | 2)) {
+            return None;
+        }
+        slot_health::verify_slot_firmware_luns(&mut self.host, info.target.slot).ok()?;
+        self.ab_ota = Some(FogonaAbSlot {
+            running: info.running.slot,
+            target: info.target.slot,
+            target_first_sector: info.target.first_sector,
+            target_sectors: info.target.sectors,
+        });
+        Some((info.running.slot.index(), info.target.sectors))
+    }
+    pub fn ab_running_proven(&mut self) -> Result<bool, ()> {
+        let slot = self.ab_ota.ok_or(())?;
+        self.host.on_boot_lun(slot.running.boot_lun(), |host| {
+            let state = slot_health::read_slot_state(host, host.capacity(), slot.running)?;
+            Ok(state.active && state.successful && !state.unbootable)
+        })
+    }
+    pub fn ab_guard_target_unbootable(&mut self) -> Result<(), ()> {
+        let slot = self.ab_ota.ok_or(())?;
+        self.host.on_boot_lun(slot.target.boot_lun(), |host| {
+            slot_health::guard_slot_unbootable(host, host.capacity(), slot.target).map(|_| ())
+        })
+    }
+    pub fn ab_switch_to_target(&mut self) -> Result<(), ()> {
+        let slot = self.ab_ota.ok_or(())?;
+        slot_health::switch_active_slot_luns(&mut self.host, slot.running)?;
+        self.host.set_boot_lun_en(slot.target.ufs_boot_lun_en())
+    }
+    pub fn ab_write_target_run(&mut self, first: u32, buf: &[u8]) -> Result<(), ()> {
+        let slot = self.ab_ota.ok_or(())?;
+        if buf.is_empty() || buf.len() % 512 != 0 {
+            return Err(());
+        }
+        let total = (buf.len() / 512) as u32;
+        if first.checked_add(total).map_or(true, |end| end > slot.target_sectors) {
+            return Err(());
+        }
+        let base = slot.target_first_sector;
+        self.host.on_boot_lun(slot.target.boot_lun(), |host| {
+            let mut done = 0usize;
+            let count = total as usize;
+            while done < count {
+                let sec = base + u64::from(first) + done as u64;
+                let left = count - done;
+                if sec % 8 == 0 && left >= 8 {
+                    let n = (left & !7).min(ufs::RUN_BLOCKS * 8);
+                    let lba = u32::try_from(sec / 8).map_err(|_| ())?;
+                    host.write_blocks(lba, &buf[done * 512..(done + n) * 512])?;
+                    done += n;
+                } else {
+                    let sector: &Sector = buf[done * 512..done * 512 + 512]
+                        .try_into()
+                        .map_err(|_| ())?;
+                    host.put_sector(sec, sector)?;
+                    done += 1;
+                }
+            }
+            Ok(())
+        })
+    }
+    pub fn ab_read_target_run(&mut self, first: u32, out: &mut [u8]) -> Result<(), ()> {
+        let slot = self.ab_ota.ok_or(())?;
+        if out.is_empty() || out.len() % 512 != 0 {
+            return Err(());
+        }
+        let total = (out.len() / 512) as u32;
+        if first.checked_add(total).map_or(true, |end| end > slot.target_sectors) {
+            return Err(());
+        }
+        let base = slot.target_first_sector;
+        self.host.on_boot_lun(slot.target.boot_lun(), |host| {
+            let mut done = 0usize;
+            let count = total as usize;
+            while done < count {
+                let sec = base + u64::from(first) + done as u64;
+                let left = count - done;
+                if sec % 8 == 0 && left >= 8 {
+                    let n = (left & !7).min(ufs::RUN_BLOCKS * 8);
+                    let lba = u32::try_from(sec / 8).map_err(|_| ())?;
+                    host.read_blocks(lba, &mut out[done * 512..(done + n) * 512])?;
+                    done += n;
+                } else {
+                    let sector = host.sector(sec)?;
+                    out[done * 512..done * 512 + 512].copy_from_slice(&sector);
+                    done += 1;
+                }
+            }
+            Ok(())
+        })
+    }
+    pub fn ab_flush_target(&mut self) -> Result<(), ()> {
+        let slot = self.ab_ota.ok_or(())?;
+        self.host.on_boot_lun(slot.target.boot_lun(), |host| host.flush())
+    }
+    pub fn ab_validate_head(&self, sector0: &Sector, kernel_head: &Sector) -> Result<(), ()> {
+        slot_health::validate_v4_image_head(sector0, kernel_head).map(|_| ())
     }
     pub fn slot_geometry(&self) -> Option<(u32, [u32; 2], u32)> {
         None

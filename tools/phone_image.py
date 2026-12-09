@@ -8,6 +8,8 @@ import struct
 V2_SECTIONS = (("kernel", 8), ("ramdisk", 16), ("second", 24),
                ("recovery_dtbo", 1632), ("dtb", 1648))
 V2_HEADER_SIZE = 1660
+V4_HEADER_SIZE = 1584
+V4_PAGE_SIZE = 4096
 
 
 def rebuild_v2(stock, replacement=None, *, kernel=None):
@@ -80,6 +82,29 @@ def v2_payload_length(image):
     for _, size_field in V2_SECTIONS:
         size, = struct.unpack_from("<I", image, size_field)
         cursor += size + (-size % page)
+    if cursor > len(image):
+        raise ValueError("Boot image sections run past its end")
+    return cursor
+
+
+def v4_payload_length(image):
+    """Bytes of an Android v4 boot image up to the end of its last section.
+
+    Android boot_img_hdr_v4 uses a fixed 4096-byte page size with:
+      header (1584 bytes, padded to 4096) | kernel | ramdisk | boot signature.
+    """
+    if len(image) < V4_PAGE_SIZE or image[:8] != b"ANDROID!":
+        raise ValueError("Expected a complete Android v4 header")
+    kernel_size, ramdisk_size, _os_version, header_size = struct.unpack_from("<4I", image, 8)
+    header_version, = struct.unpack_from("<I", image, 40)
+    signature_size, = struct.unpack_from("<I", image, 1580)
+    if header_version != 4 or header_size != V4_HEADER_SIZE:
+        raise ValueError("Expected boot header version 4 and size 1584")
+    if kernel_size == 0:
+        raise ValueError("Android v4 boot image has an empty kernel")
+    cursor = V4_PAGE_SIZE
+    for size in (kernel_size, ramdisk_size, signature_size):
+        cursor += size + (-size % V4_PAGE_SIZE)
     if cursor > len(image):
         raise ValueError("Boot image sections run past its end")
     return cursor

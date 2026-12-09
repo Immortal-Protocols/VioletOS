@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT / "image/packages"))
 import ota_boot  # noqa: E402
 import ota_bundle  # noqa: E402
+import ota_feed  # noqa: E402
 import phone_image  # noqa: E402
 import sign  # noqa: E402
 
@@ -73,6 +74,16 @@ def fixtures(directory):
         "layout.manifest": raw_manifest(keys.dev, {**base, "layout": 3}, digest),
         "empty.manifest": raw_manifest(keys.dev, {**base, "length": 0}, digest),
         "huge.manifest": raw_manifest(keys.dev, {**base, "length": 0xffffffff}, digest),
+        "fogona.manifest": raw_manifest(keys.dev, {**base, "target": b"FOGO", "layout": ota_bundle.LAYOUT_ANDROID_V4}, digest),
+        "fogona-release.manifest": raw_manifest(
+            keys.root,
+            {"version": 7, "target": b"FOGO", "layout": ota_bundle.LAYOUT_ANDROID_V4, "length": len(IMAGE)},
+            digest,
+        ),
+        "fogona-bad-layout.manifest": raw_manifest(keys.dev, {**base, "target": b"FOGO", "layout": ota_bundle.LAYOUT_ANDROID}, digest),
+        "moto-v4-layout.manifest": raw_manifest(keys.dev, {**base, "target": b"MOTO", "layout": ota_bundle.LAYOUT_ANDROID_V4}, digest),
+        "fogona-wrong-key.manifest": raw_manifest(keys.other, {**base, "target": b"FOGO", "layout": ota_bundle.LAYOUT_ANDROID_V4}, digest),
+        "fogona-unknown-key.manifest": raw_manifest(keys.other, {**base, "target": b"FOGO", "layout": ota_bundle.LAYOUT_ANDROID_V4}, digest, key_id=5),
     }
     for name, data in files.items():
         (out / name).write_bytes(data)
@@ -197,6 +208,173 @@ class Bundle(unittest.TestCase):
             phone_image.v2_payload_length(image[:5000])
         with self.assertRaises(ValueError):
             phone_image.v2_payload_length(b"NOTANDRO" + image[8:])
+
+    def _make_fogona_boot_v4(self, version=3, stamp=None, arm64=True, trailing=b""):
+        kernel = bytearray(4096)
+        if arm64:
+            kernel[0x38:0x3C] = b"ARM\x64"
+        kernel[64:104] = (b"FGIMAGE1" + bytes([0x42] * 32)) if stamp is None else stamp
+        if version is not None:
+            note = ota_bundle.VERSION_NOTE + struct.pack("<2I", version, version ^ 0xFFFFFFFF)
+            kernel[256:256 + len(note)] = note
+        hdr = bytearray(phone_image.V4_PAGE_SIZE)
+        hdr[:8] = b"ANDROID!"
+        struct.pack_into("<I", hdr, 8, len(kernel))
+        struct.pack_into("<I", hdr, 12, 0)
+        struct.pack_into("<I", hdr, 20, phone_image.V4_HEADER_SIZE)
+        struct.pack_into("<I", hdr, 40, 4)
+        return bytes(hdr) + bytes(kernel) + trailing
+
+    def test_fogona_v4_bundle_and_cross_target_refusals(self):
+        v4 = self._make_fogona_boot_v4(version=5, trailing=b"\x00" * 4096)
+        self.assertEqual(phone_image.v4_payload_length(v4), 2 * phone_image.V4_PAGE_SIZE)
+        with self.assertRaises(ValueError):
+            phone_image.v4_payload_length(v4[:4096])
+        with self.assertRaises(ValueError):
+            phone_image.v4_payload_length(b"BADMAGIC" + v4[8:])
+        bad_ver = bytearray(v4)
+        struct.pack_into("<I", bad_ver, 40, 2)
+        with self.assertRaises(ValueError):
+            phone_image.v4_payload_length(bytes(bad_ver))
+
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            boot = d / "boot.img"
+            boot.write_bytes(v4)
+            payload = ota_bundle.fogona_image(boot)
+            self.assertEqual(len(payload), 2 * phone_image.V4_PAGE_SIZE)
+            self.assertEqual(ota_bundle.image_version(payload), 5)
+
+            fogo_keys = Keys(d, target="fogona")
+            data = ota_bundle.bundle(fogo_keys.dev, 5, ota_bundle.LAYOUT_ANDROID_V4, payload)
+            self.assertEqual(ota_bundle.verify(data, fogo_keys.points, "fogona"), 5)
+            # Cross-target & cross-layout refusals.
+            for other in ("qemu", "moto"):
+                with self.assertRaises(ValueError, msg=other):
+                    ota_bundle.verify(data, fogo_keys.points, other)
+            with self.assertRaises(ValueError):
+                ota_bundle.manifest(fogo_keys.dev, 5, ota_bundle.LAYOUT_ANDROID, payload)
+            with self.assertRaises(ValueError):
+                ota_bundle.manifest(self.keys.dev, 5, ota_bundle.LAYOUT_ANDROID_V4, payload, check_version=False)
+            # Version mismatch against VIOLETSYSVER note is refused.
+            with self.assertRaises(ValueError):
+                ota_bundle.bundle(fogo_keys.dev, 6, ota_bundle.LAYOUT_ANDROID_V4, payload)
+            # Bad ARM64 magic or zeroed FGIMAGE1 stamp is refused by fogona_image().
+            for bad_img in (
+                self._make_fogona_boot_v4(arm64=False),
+                self._make_fogona_boot_v4(stamp=b"FGIMAGE1" + bytes(32)),
+                self._make_fogona_boot_v4(stamp=b"NOTSTAMP" + bytes([1] * 32)),
+            ):
+                bad_path = d / "bad.img"
+                bad_path.write_bytes(bad_img)
+                with self.assertRaises(ValueError):
+                    ota_bundle.fogona_image(bad_path)
+
+
+class Feed(unittest.TestCase):
+    """Tests for tools/ota_feed.py: signed feed build, verify, fault injection, and local HTTPS server."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.directory = tempfile.TemporaryDirectory()
+        cls.d = Path(cls.directory.name)
+        cls.keys = Keys(cls.d, target="fogona")
+        kernel = bytearray(4096)
+        kernel[0x38:0x3C] = b"ARM\x64"
+        kernel[64:104] = b"FGIMAGE1" + bytes([0x33] * 32)
+        note = ota_bundle.VERSION_NOTE + struct.pack("<2I", 4, 4 ^ 0xFFFFFFFF)
+        kernel[256:256 + len(note)] = note
+        hdr = bytearray(phone_image.V4_PAGE_SIZE)
+        hdr[:8] = b"ANDROID!"
+        struct.pack_into("<I", hdr, 8, len(kernel))
+        struct.pack_into("<I", hdr, 20, phone_image.V4_HEADER_SIZE)
+        struct.pack_into("<I", hdr, 40, 4)
+        cls.payload = bytes(hdr) + bytes(kernel)
+        cls.bundle = ota_bundle.bundle(cls.keys.dev, 4, ota_bundle.LAYOUT_ANDROID_V4, cls.payload)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.directory.cleanup()
+
+    def test_build_and_verify_feed_round_trip(self):
+        feed = ota_feed.build_feed(self.bundle, "https://updates.violet.test/fogona-v4.vota", board="fogona")
+        self.assertEqual((feed["schema"], feed["board"], feed["version"]), (ota_feed.FEED_SCHEMA, "fogona", 4))
+        self.assertEqual(feed["bundle_size"], len(self.bundle))
+        info = ota_feed.verify_feed(feed, self.keys.points, expected_board="fogona", bundle_bytes=self.bundle)
+        self.assertEqual((info["board"], info["version"], info["layout"]), ("fogona", 4, ota_bundle.LAYOUT_ANDROID_V4))
+
+    def test_feed_refuses_tampering_wrong_board_downgrade_and_malformed(self):
+        feed = ota_feed.build_feed(self.bundle, "https://updates.violet.test/fogona-v4.vota")
+        # Wrong expected board, tampered version, bad URL, bad schema, truncated manifest_hex.
+        with self.assertRaises(ValueError):
+            ota_feed.verify_feed(feed, self.keys.points, expected_board="moto")
+        for patch in (
+            {"schema": 99},
+            {"version": 5},
+            {"version": 0},
+            {"board": "qemu"},
+            {"bundle_url": "http://updates.violet.test/fogona-v4.vota"},
+            {"bundle_size": len(self.bundle) - 512},
+            {"bundle_sha256": "0" * 64},
+            {"manifest_hex": feed["manifest_hex"][:-2]},
+            {"manifest_hex": "zz" * ota_bundle.MANIFEST},
+        ):
+            bad = dict(feed, **patch)
+            with self.assertRaises(ValueError, msg=f"patch {patch}"):
+                ota_feed.verify_feed(bad, self.keys.points, expected_board="fogona", bundle_bytes=self.bundle)
+        # Flipped signature bit in manifest_hex.
+        raw_m = bytearray.fromhex(feed["manifest_hex"])
+        raw_m[ota_bundle.SIGNED + 3] ^= 1
+        with self.assertRaises(ValueError):
+            ota_feed.verify_feed(dict(feed, manifest_hex=raw_m.hex()), self.keys.points, expected_board="fogona")
+        # Fault injection helpers: corrupt payload, downgrade (signed & unsigned), truncate.
+        wire_c, _, _ = ota_feed.apply_fault(self.bundle, corrupt=True)
+        with self.assertRaises(ValueError):
+            ota_feed.verify_feed(feed, self.keys.points, expected_board="fogona", bundle_bytes=wire_c)
+        wire_d, _, _ = ota_feed.apply_fault(self.bundle, downgrade=True, signing_key=self.keys.developer)
+        self.assertEqual(ota_bundle.fields(wire_d[:512])[1], 3)
+        self.assertEqual(ota_bundle.verify(wire_d, self.keys.points, "fogona"), 3)
+        wire_u, _, _ = ota_feed.apply_fault(self.bundle, downgrade=True)
+        with self.assertRaises(ValueError):
+            ota_bundle.verify(wire_u, self.keys.points, "fogona")
+        wire_t, declared_len, _ = ota_feed.apply_fault(self.bundle, truncate=1024)
+        self.assertEqual((len(wire_t), declared_len), (1024, len(self.bundle)))
+
+    def test_local_https_feed_server_serves_feed_and_bundle(self):
+        import json
+        import ssl
+        import threading
+        import urllib.request
+
+        with tempfile.TemporaryDirectory() as td:
+            cert_dir = Path(td) / "tls"
+            server, tls_info = ota_feed.make_https_server(
+                "127.0.0.1", 0, cert_dir, b"{}", "fogona.vota", self.bundle, len(self.bundle)
+            )
+            port = server.server_address[1]
+            bundle_url = f"https://127.0.0.1:{port}/fogona.vota"
+            feed = ota_feed.build_feed(self.bundle, bundle_url, board="fogona")
+            server.server_close()
+
+            server, tls_info = ota_feed.make_https_server(
+                "127.0.0.1", 0, cert_dir, (json.dumps(feed) + "\n").encode(), "fogona.vota", self.bundle, len(self.bundle)
+            )
+            port = server.server_address[1]
+            # Update feed_bytes isn't needed for URL check if we bind same port or fetch bundle directly.
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                ctx = ssl.create_default_context(cafile=str(tls_info["ca_pem"]))
+                with urllib.request.urlopen(f"https://127.0.0.1:{port}/feed.json", context=ctx, timeout=5) as r:
+                    got_feed = json.loads(r.read().decode())
+                with urllib.request.urlopen(f"https://127.0.0.1:{port}/fogona.vota", context=ctx, timeout=5) as r:
+                    got_bundle = r.read()
+                self.assertEqual(got_bundle, self.bundle)
+                info = ota_feed.verify_feed(got_feed, self.keys.points, expected_board="fogona", bundle_bytes=got_bundle)
+                self.assertEqual(info["version"], 4)
+            finally:
+                server.shutdown()
+                server.server_close()
 
 
 class Bootloader(unittest.TestCase):
