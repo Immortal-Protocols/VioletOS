@@ -23,7 +23,7 @@ class BundleEmulatorTests(unittest.TestCase):
             fake_class.write_bytes(b"\xca\xfe\xba\xbe\x00\x00\x00\x3d" + b"\x00" * 64)
             self.assertIsNone(mbu.inspect_macho(fake_class))
         sys_bin = Path("/usr/bin/true")
-        if sys_bin.is_file():
+        if sys.platform == "darwin" and sys_bin.is_file():
             import re, subprocess
             got = mbu.inspect_macho(sys_bin)
             self.assertIsNotNone(got)

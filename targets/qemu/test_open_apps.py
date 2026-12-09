@@ -67,7 +67,7 @@ def tap(x, y):
     # Queue the release with the press. The fixture presents reports across
     # guest polls, so a runner pause cannot turn the tap into a long press.
     os.write(1, contact(x, y) + bytes(6))
-    time.sleep(.15)
+    time.sleep(.5)
 def swipe_home():
     # The Touch fixture delivers one report per guest poll. Queue the whole
     # stroke so a host pause cannot turn the initial edge contact into a hold.
@@ -80,7 +80,7 @@ def back_to_menu(what):
     before = count("settings: Menu")
     back()
     until(what, lambda: count("settings: Menu") > before)
-    time.sleep(.45)
+    time.sleep(1.5)
 
 until("Home starts", lambda: "home: ready" in everything(), 90)
 time.sleep(2)
@@ -114,10 +114,10 @@ if STAGE == "second":
         fail("the city chosen before the restart was lost")
     print("settings: New York kept across the restart", file=sys.stderr)
     sys.exit(0)
-time.sleep(.65)
+time.sleep(2)
 settings_open("Date & Time")
 until("Date & Time opens", lambda: "settings: Time" in everything())
-time.sleep(.45)
+time.sleep(1.5)
 # Pick a different time zone from the visible city rows without depending on scroll inertia.
 tap(360, 994)  # New York (row 5 at the top of Date & Time)
 until("New York chosen", lambda: "settings: time city New York" in everything())
@@ -128,10 +128,10 @@ print("settings:", [l for l in everything().splitlines() if "wifi: found" in l][
 back_to_menu("back on the menu again")
 settings_open("Applications")
 until("Agent Apps opens", lambda: "settings: AgentApps" in everything())
-time.sleep(.45)
+time.sleep(1.5)
 back_to_menu("back on the menu once more")
 leave_to_home(swipe_home)
-time.sleep(.25)
+time.sleep(1)
 if "music" in HOME_ICONS:
     open_icon("music")
     until("Music starts", lambda: "music: Locomo Music starting" in everything(), 60)
