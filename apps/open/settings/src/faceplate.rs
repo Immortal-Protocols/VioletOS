@@ -1916,6 +1916,7 @@ impl Menu {
                 Part::Choice { caption, .. } => return studio::label_height() + studio::SEG_H + LABEL_GAP + studio::note_height(f, caption),
                 Part::Spacing { .. } => return studio::label_height() + studio::BAR_H,
                 Part::Code { .. } => return studio::label_height() + studio::ROW,
+                Part::Empty(_) => return studio::LINE,
                 Part::Note(text) => return studio::note_height(f, text),
                 Part::Readout { .. } => return studio::FIGURE_H,
                 Part::Slider { .. } => return studio::BAR_H,
@@ -2135,6 +2136,10 @@ impl Menu {
                         }
                         f.label(cv, micro, word, vx + space::S8 + size::LAMP_SM + space::S4, yy + (TAG - micro.line) / 2.0, fp::b().ink_1);
                     }
+                }
+                // (9 Dec) in Studio a page with nothing to list says so in one soft line, 28 in
+                Part::Empty(text) if studio => {
+                    studio::note(cv, f, text, y);
                 }
                 Part::Empty(text) => {
                     f.label(cv, fp::t().readout_sm, text, x + layout::PAD, y, fp::g().ink_1);

@@ -271,7 +271,8 @@ fn head(c: &mut Canvas, f: &Typography, v: &View, title: &str) {
 
 /// A row's value at the left of its lamp (the row has no value of its own then).
 fn value_by_lamp(c: &mut Canvas, f: &Typography, top: f32, h: f32, value: &str) {
-    let right = if studio::on() { studio::X + studio::W - 26.0 } else { layout::MARGIN + FULL - layout::PAD_LG } - size::LAMP_MD - space::S12;
+    // (in Studio no lamp stands at the right: the value ends where a row's words end, 26 in)
+    let right = if studio::on() { studio::X + studio::W - 26.0 } else { layout::MARGIN + FULL - layout::PAD_LG - size::LAMP_MD - space::S12 };
     f.label_end(c, fp::t().label, value, right, top + (h - fp::t().label.line) / 2.0, fp::b().ink_2);
 }
 
