@@ -1,9 +1,22 @@
 {
   "schema_version": "1.0.0",
   "repo": "Immortal-Protocols/VioletOS",
-  "count": 26,
-  "generated_at": "2026-12-08T23:13:32Z",
+  "count": 27,
+  "generated_at": "2026-12-09T02:03:08Z",
   "missions": [
+    {
+      "number": 220,
+      "title": "Adaptive Night Light",
+      "state": "open",
+      "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/220",
+      "updated_at": "2026-12-09T02:02:59Z",
+      "labels": [
+        "mission",
+        "mission:os",
+        "tier:medium"
+      ],
+      "body": "## Summary\nWarm Violet’s display after dark, adapting gently to time and ambient light.\n\n## Points\n300\n\n## Goal\nAdd an optional, system-wide adaptive night-light setting for VioletOS. Let people schedule warmer screen colors for the evening and, when supported, adjust the effect to ambient light. First establish which ambient-light sensors VioletOS exposes. Prefer a dedicated light sensor; if camera-based light estimation is considered as a fallback, make it explicitly opt-in, permission-gated, processed on-device, and never save or transmit camera frames. The scheduled mode should still work when no light sensor is available.\n\n## Acceptance Criteria\n- [ ] Settings provides Off, Scheduled, and Adaptive modes, with adjustable evening schedule and warmth strength plus a clear manual override\n- [ ] The effect transitions smoothly at schedule boundaries and responds steadily to ambient-light changes without flicker\n- [ ] The system applies a display-only color transform across VioletOS surfaces without rewriting app content\n- [ ] Adaptive mode uses an available ambient-light sensor; missing or unavailable sensor data falls back cleanly to the selected schedule\n- [ ] Any camera-derived sensing is optional, requires explicit permission and visible user control, analyzes frames only on-device, stores/transmits no images, and stops when disabled\n- [ ] Settings persist across reboot and expose an easy way to pause or disable automatic changes\n- [ ] Host tests cover schedule boundaries, noisy or missing sensor readings, manual override, and disabled state; verify the final appearance on a Fogona device\n\n## Hints\n- Inspect the existing VioletOS sensor interfaces and compositor/display pipeline before choosing the implementation path\n- Keep sensor collection separate from the display-tone transform so schedule-only operation works on hardware without an ambient-light sensor\n"
+    },
     {
       "number": 207,
       "title": "Screen Privacy",
