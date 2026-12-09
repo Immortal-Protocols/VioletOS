@@ -238,12 +238,32 @@ impl Glide {
 /// `gesture::VELOCITY_WINDOW` ms (always at least two), stamped with the touch's own time
 /// (`scroll::stamp(e.t_us, now)`, microseconds), and the speed is (last − first) / time
 /// between them. It keeps a fixed number of samples and never allocates.
+///
+/// (9 Dec) It also keeps what iOS keeps of a swipe to decide on it (faceplate os/pane.js ›
+/// backStats; `back::release` reads it): the last samples along x with the speed at each, and
+/// the slowest the finger went since it got going, for the swipe back's flick.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Tracker {
     s: [(u64, f32, f32); 32],
     first: usize,
     len: usize,
+    /// (time µs, x, speed along x) of the last `HIST` samples that moved, oldest first in the ring
+    hist: [(u64, f32, f32); HIST],
+    hist_first: usize,
+    hist_len: usize,
+    /// when the finger came down (µs), and the slowest mean speed along x (of the last three
+    /// samples) since `GOING` after that; None until then
+    began: u64,
+    slowest: Option<f32>,
 }
+
+/// How many samples along x a Tracker keeps for the swipe back's decision.
+pub const HIST: usize = 8;
+/// After touch-down, how long (µs) before the speed counts for the flick (the speed of the first
+/// samples is still being found; iOS recognises its swipe about this far in).
+const GOING: u64 = 40_000;
+/// The span (µs) a sample's own speed is measured over (interactions::swipe_back::RECENT).
+const RECENT: u64 = (super::interactions::swipe_back::RECENT * 1e6) as u64;
 
 impl Tracker {
     /// Start over at a touch-down.
@@ -258,6 +278,60 @@ impl Tracker {
     }
 
     pub fn add(&mut self, t_us: u64, x: f32, y: f32) {
+        if self.len == 0 {
+            self.hist_len = 0;
+            self.hist_first = 0;
+            self.began = t_us;
+            self.slowest = None;
+        }
+        self.add_sample(t_us, x, y);
+        self.note(t_us, x);
+    }
+
+    /// The samples along x as iOS counts them (UIKit _updateStatistics): one that did not move,
+    /// or came within a millisecond of the last, is not counted; nor is the first, whose speed
+    /// is not yet known.
+    fn note(&mut self, t_us: u64, x: f32) {
+        if self.len < 3 {
+            return;
+        }
+        if self.hist_len > 0 {
+            let (lt, lx, _) = self.hist[(self.hist_first + self.hist_len - 1) % HIST];
+            if x == lx || t_us.saturating_sub(lt) < (super::interactions::swipe_back::GAP * 1e6) as u64 {
+                return;
+            }
+        }
+        // the speed at this sample over the last `RECENT` (at least the sample before): what
+        // UIKit's pan reports at each touch, near the finger's speed of the moment, where the
+        // velocity window's 100 ms would still remember a run the finger has ended
+        let v = match (0..self.hist_len).map(|i| self.hist[(self.hist_first + i) % HIST]).find(|h| t_us.saturating_sub(h.0) <= RECENT).or_else(|| (self.hist_len > 0).then(|| self.hist[(self.hist_first + self.hist_len - 1) % HIST])) {
+            Some((pt, px, _)) if t_us > pt => (x - px) / (t_us - pt) as f32 * 1e6,
+            _ => self.velocity().0,
+        };
+        if self.hist_len == HIST {
+            self.hist_first = (self.hist_first + 1) % HIST;
+            self.hist_len -= 1;
+        }
+        self.hist[(self.hist_first + self.hist_len) % HIST] = (t_us, x, v);
+        self.hist_len += 1;
+        if t_us.saturating_sub(self.began) >= GOING {
+            let n = self.hist_len.min(3);
+            let mean = (0..n).map(|i| self.hist[(self.hist_first + self.hist_len - 1 - i) % HIST].2).sum::<f32>() / n as f32;
+            self.slowest = Some(self.slowest.map_or(mean.abs(), |s| s.min(mean.abs())));
+        }
+    }
+
+    /// The counted samples along x, oldest first: (time µs, x, speed along x).
+    pub fn history(&self) -> impl Iterator<Item = (u64, f32, f32)> + '_ {
+        (0..self.hist_len).map(move |i| self.hist[(self.hist_first + i) % HIST])
+    }
+
+    /// The slowest mean speed along x since the finger got going (None before then).
+    pub fn slowest(&self) -> Option<f32> {
+        self.slowest
+    }
+
+    fn add_sample(&mut self, t_us: u64, x: f32, y: f32) {
         const N: usize = 32;
         let window = (super::tokens::gesture::VELOCITY_WINDOW * 1000.0) as u64;
         if self.len == N {

@@ -1085,7 +1085,7 @@ impl Music {
                 let mut drag = self.drag_at(s, x, y);
                 // a page from the right is drawn back by the strip at its left edge
                 if (matches!(s.view, View::Playlist(_)) || (*s.view == View::Generate && s.gen_picker.is_none()))
-                    && x < gesture::EDGE_WIDTH
+                    && x < fp::back::edge()
                     && y >= parts::TOP
                     && matches!(drag, Drag::Scroll | Drag::None)
                 {
@@ -1294,8 +1294,10 @@ impl Music {
                         }
                         Drag::Edge(_) => {
                             let at = self.carry.value;
-                            if at + project(vx, gesture::DECELERATION_FAST) > W * fp::interactions::push::DISMISS {
-                                self.thrown = (vx.max(0.), at.max(0.));
+                            // (9 Dec) iOS's rule (faceplate interactions.swipeBack, fp::back)
+                            let (leaves, thrown) = fp::back::release(&down.trail, at / W, W);
+                            if leaves {
+                                self.thrown = (thrown.max(0.), at.max(0.));
                                 fp::feel::haptic("tick");
                                 asked.push(Action::Back);
                             } else {

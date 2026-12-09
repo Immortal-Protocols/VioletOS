@@ -984,7 +984,7 @@ impl Icons {
                     // gone back to the list, and a finger there does not catch it (unfrozen it
                     // would run on under the finger and jump back as the drag began)
                     let leaving = self.slide.moving() && self.slide.target > 0.0;
-                    let strip = !leaving && x >= self.slide.value && x < self.slide.value + gesture::EDGE_WIDTH;
+                    let strip = !leaving && x >= self.slide.value && x < self.slide.value + fp::back::edge();
                     if let Some(e) = self.editor.as_mut().filter(|_| !(strip && self.slide.value >= 1.0)) {
                         // a stroke on the board is never the gesture that draws the pane back
                         if e.begin(&at, x, y) {
@@ -1117,12 +1117,13 @@ impl Icons {
                         // round 21 (interactions.push): it leaves if where it would come to rest
                         // is past half the width; either way it goes on the glide (round 27),
                         // leaving at the finger's speed when that is the faster
-                        let push = &fp::interactions::push::DISMISS;
-                        let k = (self.slide.value + project(speed, gesture::DECELERATION_FAST)) / W;
-                        if k > *push {
+                        // (9 Dec) iOS's rule (faceplate interactions.swipeBack, fp::back): where
+                        // it is + 0.35 s of its speed and acceleration past half the width
+                        let (leaves, thrown) = fp::back::release(&self.trail, self.slide.value / W, W);
+                        if leaves {
                             // let go far enough: the builder goes (pane.js)
                             fp::feel::haptic("tick");
-                            self.close_at(speed);
+                            self.close_at(thrown);
                         } else {
                             self.slide.to(0.0, true, speed, Instant::now());
                         }
