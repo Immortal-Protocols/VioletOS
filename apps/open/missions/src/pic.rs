@@ -197,10 +197,40 @@ pub fn done(cv: &mut Canvas, x: f32, y: f32) {
 const FACES: [&str; 3] = ["nskpaun", "wonderdawg", "leanderlorenzo"];
 const SIDE: usize = 88;
 static FACE_PIXELS: &[u8] = include_bytes!("faces.rgb");
+/// (9 Dec) The picture at the top of a person's page, 96 points (`.ms-who-top img`): 192 device
+/// pixels, made from the same pictures (make_faces.py), so it is not the row's picture enlarged.
+const BIG: usize = 192;
+static FACE_PIXELS_BIG: &[u8] = include_bytes!("faces96.rgb");
+
+/// Builder `i`'s own picture, `side` pixels square, from `pixels`.
+fn own(pixels: &[u8], i: usize, side: usize) -> Vec<u32> {
+    pixels[i * side * side * 3..(i + 1) * side * side * 3].chunks(3).map(|c| 0xFF00_0000 | (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32).collect()
+}
+
+/// `pic` (`side` pixels square) in a circle as wide at (x, y) (logical; `border-radius: 50%`).
+fn disc(cv: &mut Canvas, pic: &[u32], side: usize, x: f32, y: f32) {
+    let (x0, y0) = ((x * SCALE).round() as i32, (y * SCALE).round() as i32);
+    let r = side as f32 / 2.0;
+    for j in 0..side {
+        let dy = j as f32 + 0.5 - r;
+        for i in 0..side {
+            let dx = i as f32 + 0.5 - r;
+            let cover = (r - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0);
+            if cover > 0.0 {
+                cv.blend(x0 + i as i32, y0 + j as i32, pic[j * side + i], cover);
+            }
+        }
+    }
+}
 
 /// GitHub's picture for an account without one (`identicon()`): five by five squares, mirrored,
 /// in one colour of its own, on #f2f2f2, as an SVG with the view -1 … 6 drawn 88 pixels across.
 fn identicon(name: &str) -> Vec<u32> {
+    identicon_sized(name, SIDE)
+}
+
+/// The same, `side` pixels across.
+fn identicon_sized(name: &str, side: usize) -> Vec<u32> {
     let mut h: u32 = 0;
     for ch in name.encode_utf16() {
         h = h.wrapping_mul(31).wrapping_add(ch as u32);
@@ -218,10 +248,10 @@ fn identicon(name: &str) -> Vec<u32> {
             }
         }
     }
-    let unit = SIDE as f32 / 7.0;
-    let mut out = vec![0u32; SIDE * SIDE];
-    for py in 0..SIDE {
-        for px in 0..SIDE {
+    let unit = side as f32 / 7.0;
+    let mut out = vec![0u32; side * side];
+    for py in 0..side {
+        for px in 0..side {
             // how much of this pixel the squares cover (each 1.02 wide, from its corner)
             let (u0, v0) = (px as f32 / unit - 1.0, py as f32 / unit - 1.0);
             let (u1, v1) = (u0 + 1.0 / unit, v0 + 1.0 / unit);
@@ -231,7 +261,7 @@ fn identicon(name: &str) -> Vec<u32> {
                 let oh = (v1.min(cy + 1.02) - v0.max(cy)).max(0.0);
                 cover += ow * oh * unit * unit;
             }
-            out[py * SIDE + px] = violet::mix(0xFFF2F2F2, fill, cover.min(1.0));
+            out[py * side + px] = violet::mix(0xFFF2F2F2, fill, cover.min(1.0));
         }
     }
     out
@@ -254,9 +284,11 @@ fn hsl(h: f32, s: f32, l: f32) -> Color {
     0xFF00_0000 | (v(r) << 16) | (v(g) << 8) | v(b)
 }
 
-/// Every person's picture, made once (13 × 88 × 88).
+/// Every person's picture, made once (13 × 88 × 88); and the large one of the person whose page
+/// is open, made when it is first drawn.
 pub struct Faces {
     pics: Vec<(String, Vec<u32>)>,
+    big: std::cell::RefCell<Option<(String, Vec<u32>)>>,
 }
 
 impl Faces {
@@ -265,32 +297,34 @@ impl Faces {
             .map(|n| {
                 let lower = n.to_ascii_lowercase();
                 let pic = match FACES.iter().position(|f| *f == lower) {
-                    Some(i) => FACE_PIXELS[i * SIDE * SIDE * 3..(i + 1) * SIDE * SIDE * 3]
-                        .chunks(3)
-                        .map(|c| 0xFF00_0000 | (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32)
-                        .collect(),
+                    Some(i) => own(FACE_PIXELS, i, SIDE),
                     None => identicon(n),
                 };
                 (n.to_string(), pic)
             })
             .collect();
-        Faces { pics }
+        Faces { pics, big: std::cell::RefCell::new(None) }
     }
 
     /// The person's picture in a circle 44 across at (x, y) (`border-radius: 50%`).
     pub fn draw(&self, cv: &mut Canvas, name: &str, x: f32, y: f32) {
         let Some((_, pic)) = self.pics.iter().find(|(n, _)| n == name) else { return };
-        let (x0, y0) = ((x * SCALE).round() as i32, (y * SCALE).round() as i32);
-        let r = SIDE as f32 / 2.0;
-        for j in 0..SIDE {
-            let dy = j as f32 + 0.5 - r;
-            for i in 0..SIDE {
-                let dx = i as f32 + 0.5 - r;
-                let cover = (r - (dx * dx + dy * dy).sqrt() + 0.5).clamp(0.0, 1.0);
-                if cover > 0.0 {
-                    cv.blend(x0 + i as i32, y0 + j as i32, pic[j * SIDE + i], cover);
-                }
-            }
+        disc(cv, pic, SIDE, x, y);
+    }
+
+    /// (9 Dec) The person's picture in a circle 96 across at (x, y): the top of their page.
+    pub fn draw_big(&self, cv: &mut Canvas, name: &str, x: f32, y: f32) {
+        let mut big = self.big.borrow_mut();
+        if big.as_ref().is_none_or(|(n, _)| n != name) {
+            let lower = name.to_ascii_lowercase();
+            let pic = match FACES.iter().position(|f| *f == lower) {
+                Some(i) => own(FACE_PIXELS_BIG, i, BIG),
+                None => identicon_sized(name, BIG),
+            };
+            *big = Some((name.to_string(), pic));
+        }
+        if let Some((_, pic)) = big.as_ref() {
+            disc(cv, pic, BIG, x, y);
         }
     }
 }
