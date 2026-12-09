@@ -327,18 +327,21 @@ fn network_rows(v: &View) -> Vec<Row> {
 /// round where it meets the window's top and soft under the name (fp::studio::head_edge), on to
 /// the screen's bottom edge.
 fn list_studio(c: &mut Canvas, f: &Typography, v: &View) {
-    head(c, f, v, "Wi-Fi");
+    // (9 Dec, night, the owner: "content should scroll past the edge of the phone") the rows run on
+    // up under the band, the name scrolls with them, the back key floats over them (after them)
     let (top, _) = window();
     let top = top as f32 / fp::SCALE;
     // (9 Dec, evening, the scroll edge: faceplate 3b48da0) what scrolls runs on to the screen's
     // bottom edge; the ground comes in under the name once the page is scrolled
     let bottom = fp::tokens::device::HANDSET.height;
     let clip = c.clip();
-    c.set_clip(clip.intersect(fp::bounds(0.0, top, fp::tokens::device::HANDSET.width, bottom - top)));
+    let reach = 0.0;
+    c.set_clip(clip.intersect(fp::bounds(0.0, reach, fp::tokens::device::HANDSET.width, bottom - reach)));
     let pressed = v.pressed;
     // (the boxes are drawn where the scroll puts them, the words moved with them: Canvas::shifted)
     let off = v.scroll as f32 / fp::SCALE;
     c.shifted(-v.scroll, |c| {
+        studio::name(c, f, "Wi-Fi", false);
         studio::list(c, f, top - off, None, &[Row::new("Wi-Fi").caption(status(v)).trail(Trail::Switch(1.0))], (pressed == Some(Hit::Switch)).then_some(0));
         let list_top = list_top() as f32 / fp::SCALE - off;
         if v.nets.is_empty() {
@@ -365,8 +368,9 @@ fn list_studio(c: &mut Canvas, f: &Typography, v: &View) {
         }
     });
     c.set_clip(clip);
-    parts::round_window(c, studio::X, top, studio::W, bottom - top);
-    studio::edges(c, top, None, off, max_scroll(v.nets.len()) as f32 / fp::SCALE);
+    let max = max_scroll(v.nets.len()) as f32 / fp::SCALE;
+    studio::edges(c, reach, None, off, max);
+    studio::back_over(c, v.pressed == Some(Hit::Home), v.travel(Hit::Home), fp::studio::edges(off, max).0);
     fp::home_indicator(c);
 }
 

@@ -2047,8 +2047,13 @@ impl Menu {
     /// first page the band's foot (os/studio.js `head`: the name and the search field are the
     /// top of the page and scroll with it, "so the page reads top to bottom as one thing").
     fn reach(&self, st: &Status) -> f32 {
-        if studio::on() && self.page() == Page::Root {
-            studio::BAND_FOOT
+        // (9 Dec, night, the owner: "content should scroll past the edge of the phone ... as in the Store
+        // and Missions") in Studio every page's rows run on up under the band; a page's name scrolls
+        // with them and its back key floats over them
+        if studio::on() {
+            // (from the screen's top: the slight edge, head_edge, fades what passes under the band, as
+            // the Store's and Missions' do)
+            0.0
         } else {
             self.window(st).0
         }
@@ -2207,12 +2212,7 @@ impl Menu {
         if studio {
             // (8 Dec) Studio: the name small and centred, the grey back key, the search field
             // with its magnifier
-            if !root {
-                studio::back(cv, self.back_pressed, self.travel(PressKey::Back(self.page()), self.back_pressed));
-            }
-            if !root {
-                studio::name(cv, f, &heading(self.page(), st), false);
-            }
+            // (the back key is drawn over the rows, after them; the name scrolls with them)
         } else {
             if !root {
                 parts::back_moving(cv, self.back_pressed, self.travel(PressKey::Back(self.page()), self.back_pressed));
@@ -2239,6 +2239,9 @@ impl Menu {
         cv.shifted(-fp::px(off), |cv| {
         if studio && root {
             studio::root_head(cv, f, &self.search, self.typing, -off);
+        }
+        if studio && !root {
+            studio::name(cv, f, &heading(self.page(), st), false);
         }
         for (n, (part, at)) in list.iter().zip(&tops).enumerate() {
             let y = top + at - off;
@@ -2538,13 +2541,15 @@ impl Menu {
         self.blinking.set(blinking);
         self.blink_drawn.set(blink_lit());
         if studio {
-            // what scrolls is cut round (round 27) where it meets the window's top
-            parts::round_window(cv, x, reach, FULL, low - reach);
             // (9 Dec, evening) the ground comes in under the band or the name once the page is
             // scrolled, and over the last of what runs under the key at the foot; the key is always
             // there on the first page: the agent writes the setting you ask for
             let foot = self.has_foot(st).then(|| self.add_key().0);
             studio::edges(cv, reach, foot, off, self.range(st).1);
+            if !root {
+                let over = fp::studio::edges(off, self.range(st).1).0;
+                studio::back_over(cv, self.back_pressed, self.travel(PressKey::Back(self.page()), self.back_pressed), over);
+            }
             if self.has_foot(st) {
                 let (ky, _) = self.add_key();
                 let word = if self.adding(st) { format!("Add \u{201c}{}\u{201d}", self.search.trim()) } else { "Add a setting".into() };
