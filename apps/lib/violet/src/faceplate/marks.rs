@@ -146,15 +146,9 @@ pub fn strokes(cv: &mut Canvas, name: &str, frame: usize, x: f32, y: f32, side: 
                 last = p;
             }
         }
-        for _ in 0..dots {
-            let (cx, cy, r, filled) = (x + coord(d[i]) * k, y + coord(d[i + 1]) * k, d[i + 2] as f32 / 10.0 * k, d[i + 3] == 1);
-            if filled {
-                cv.circle(cx, cy, r, color);
-            } else {
-                cv.ring(cx, cy, r, (2.2 * k).max(1.0), color);
-            }
-            i += 4;
-        }
+        // (9 Dec) a picture's dots are not drawn: in the page every <circle> of an <fp-dots> is scaled
+        // to 0 by its own styles, so the browser never shows them
+        let _ = (dots, i);
         true
     })
 }
