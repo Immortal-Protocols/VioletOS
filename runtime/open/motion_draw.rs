@@ -64,6 +64,11 @@ pub struct Plan {
     pub band: usize,
     /// Sample the app from its half-size frame (`small` given to `draw`).
     pub small: bool,
+    /// Home behind the window at this part of its size, in 1024ths, about the glass's middle
+    /// (closeToTile.behind.scale: 0.95 behind a held window, whole as it lands); 1024: as it is.
+    pub zoom: u32,
+    /// Home's ground: what is round Home made smaller.
+    pub ground: u32,
 }
 
 /// `a` toward `b` by `w` 256ths (0xff alpha).
@@ -107,6 +112,18 @@ fn between(d: i32, src: i32, rw: i32) -> (usize, u32) {
     let f = ((2 * d + 1) as i64 * src as i64 * 128 / rw as i64 - 128).max(0) as i32;
     let i = (f >> 8).min(src - 2);
     let w = if f >> 8 > src - 2 { 255 } else { (f & 255) as u32 };
+    (i as usize, w)
+}
+
+/// `between` for rows: the window's row `d` falls in the frame's rows by the same scale as its
+/// columns (the window is the app at one scale), up to its last row but one (`src_h` − 2). (9
+/// December: rows were held at the frame's width, 718: the lower half of every window drawn
+/// between pixels repeated one row of the app, a grey box with two lines down it on the phone.)
+#[inline(always)]
+fn between_rows(d: i32, src_w: i32, rw: i32, src_h: i32) -> (usize, u32) {
+    let f = ((2 * d + 1) as i64 * src_w as i64 * 128 / rw as i64 - 128).max(0) as i32;
+    let i = (f >> 8).min(src_h - 2);
+    let w = if f >> 8 > src_h - 2 { 255 } else { (f & 255) as u32 };
     (i as usize, w)
 }
 
@@ -177,6 +194,78 @@ impl HalfState {
     /// is whole for that use (made again if the app drew since; at once if it did not).
     pub fn rest(&mut self) {
         self.whole = false;
+    }
+}
+
+/// Home made smaller behind the window: for each column of the glass the column of Home's frame
+/// it shows (−1: round Home, the ground), and the row Home's frame last read for it.
+struct Behind {
+    k: f32,
+    cols: [i16; W],
+    row: [u32; W],
+    held: usize,
+    ground: u32,
+}
+
+impl Behind {
+    fn new(zoom: u32, ground: u32) -> Behind {
+        let k = zoom.clamp(512, 1024) as f32 / 1024.0;
+        let mut cols = [0i16; W];
+        let c = W as f32 / 2.0;
+        for (x, col) in cols.iter_mut().enumerate() {
+            let sx = c + (x as f32 + 0.5 - c) / k;
+            *col = if sx < 0.0 || sx >= W as f32 { -1 } else { sx as i16 };
+        }
+        Behind { k, cols, row: [0; W], held: usize::MAX, ground }
+    }
+
+    /// The row of Home's frame row `y` of the glass shows (None: round Home).
+    fn source_row(&self, y: usize) -> Option<usize> {
+        let c = H as f32 / 2.0;
+        let sy = c + (y as f32 + 0.5 - c) / self.k;
+        (sy >= 0.0 && sy < H as f32).then_some(sy as usize)
+    }
+
+    /// `home_span`, of Home made smaller: nearest pixels (a scale this near whole moves no
+    /// more than a pixel's width at its edges), the hole where its place falls, then darkened.
+    fn span<F: Frame + ?Sized>(&mut self, home: &F, row: &mut [u32], y: usize, x0: usize, x1: usize, keep: u32, hole: Option<(Rect, u32)>) {
+        if x0 >= x1 {
+            return;
+        }
+        match self.source_row(y) {
+            None => row[x0..x1].fill(self.ground),
+            Some(sy) => {
+                if self.held != sy {
+                    home.read(sy, 0, &mut self.row);
+                    self.held = sy;
+                }
+                let in_hole = hole.filter(|(h, _)| (sy as i32) >= h.y && (sy as i32) < h.y + h.h);
+                for x in x0..x1 {
+                    let c = self.cols[x];
+                    row[x] = match in_hole {
+                        Some((h, g)) if c >= 0 && (c as i32) >= h.x && (c as i32) < h.x + h.w => g,
+                        _ if c < 0 => self.ground,
+                        _ => self.row[c as usize],
+                    };
+                }
+            }
+        }
+        if keep < 32 {
+            for p in row[x0..x1].iter_mut() {
+                *p = dim(*p, keep);
+            }
+        }
+    }
+}
+
+/// What the glass shows of Home on row `y` round a window drawn by `plan`, into `row` (for the
+/// tests: the same rule as `draw`).
+pub fn behind_row<F: Frame + ?Sized>(home: &F, plan: &Plan, y: usize, row: &mut [u32]) {
+    let keep = plan.keep.min(32);
+    if plan.zoom < 1024 {
+        Behind::new(plan.zoom, plan.ground).span(home, row, y, 0, W, keep, plan.hole);
+    } else {
+        home_span(home, row, y, 0, W, keep, plan.hole.map(|(h, g)| (h, dim(g, keep))));
     }
 }
 
@@ -257,6 +346,9 @@ pub fn draw<A: Frame + ?Sized, B: Frame + ?Sized>(
     let tone = if plain > 0 || clean.is_some() { box_tone(home, tile) } else { 0 };
     let keep = plan.keep.min(32);
     let hole = plan.hole.map(|(h, g)| (h, dim(g, keep)));
+    // (Home made smaller behind the window: a column map for the frame; never inlined into the
+    // rows' loop, Home's own rows read once a row)
+    let mut behind = (plan.zoom < 1024 && !plan.over).then(|| Behind::new(plan.zoom, plan.ground));
     // What is under the window in place is its face: darkened as what is round it, or the window
     // would fade into a lighter box than what is round it. (Drawn over a closing below, what is
     // under it is that drawing, darkened already; a tile's face is the tile, which Home keeps
@@ -306,7 +398,10 @@ pub fn draw<A: Frame + ?Sized, B: Frame + ?Sized>(
         let row = &mut dst[y as usize * W..(y as usize + 1) * W];
         if y < r.y || y >= r.y + r.h || start >= end {
             if !plan.over {
-                home_span(home, row, y as usize, 0, W, keep, hole);
+                match behind.as_mut() {
+                    Some(b) => b.span(home, row, y as usize, 0, W, keep, plan.hole),
+                    None => home_span(home, row, y as usize, 0, W, keep, hole),
+                }
             }
             continue;
         }
@@ -320,8 +415,16 @@ pub fn draw<A: Frame + ?Sized, B: Frame + ?Sized>(
         let left = (r.x + inset).clamp(start, end) as usize;
         let right = (r.x + r.w - inset).clamp(left as i32, end) as usize;
         if !plan.over {
-            home_span(home, row, y as usize, 0, left, keep, hole);
-            home_span(home, row, y as usize, right, W, keep, hole);
+            match behind.as_mut() {
+                Some(b) => {
+                    b.span(home, row, y as usize, 0, left, keep, plan.hole);
+                    b.span(home, row, y as usize, right, W, keep, plan.hole);
+                }
+                None => {
+                    home_span(home, row, y as usize, 0, left, keep, hole);
+                    home_span(home, row, y as usize, right, W, keep, hole);
+                }
+            }
         }
         if left >= right {
             continue;
@@ -348,8 +451,7 @@ pub fn draw<A: Frame + ?Sized, B: Frame + ?Sized>(
         }
         // The two rows the window's row falls between, mixed by how far it lies toward the
         // second, over the columns sampled only (from the first to one past the last).
-        let (sy, wy) = between(y - r.y, src_w, rw);
-        let (sy, wy) = if sy as i32 > src_h - 2 { ((src_h - 2) as usize, 255) } else { (sy, wy) };
+        let (sy, wy) = between_rows(y - r.y, src_w, rw, src_h);
         if smooth && cover < 256 {
             let (a0, a1) = (span0, span1);
             // rows sy and sy + 1 in `rows`, each read at most once while it is needed
@@ -461,7 +563,7 @@ mod tests {
         (0..W * H).map(|i| 0xff00_0000 | ((i as u32).wrapping_mul(2_654_435_761).wrapping_add(seed) & 0x00ff_ffff)).collect()
     }
     fn plan(rect: Rect) -> Plan {
-        Plan { rect, tile: Rect { x: 24, y: 700, w: 328, h: 330 }, corner: 0, cover: 0, plain: 0, keep: 32, hole: None, in_place: false, over: false, band: 0, small: false }
+        Plan { rect, tile: Rect { x: 24, y: 700, w: 328, h: 330 }, corner: 0, cover: 0, plain: 0, keep: 32, hole: None, in_place: false, over: false, band: 0, small: false, zoom: 1024, ground: 0xff00_0000 }
     }
 
     #[test]
@@ -483,7 +585,7 @@ mod tests {
                     if inside {
                         // between the four pixels round where its middle falls
                         let (sx, wx) = between(x - rect.x, W as i32, rect.w);
-                        let (sy, wy) = between(y - rect.y, W as i32, rect.w);
+                        let (sy, wy) = between_rows(y - rect.y, W as i32, rect.w, H as i32);
                         let a = |c: usize, r: usize| app[r * W + c];
                         let left = mix(a(sx, sy), a(sx, sy + 1), wy);
                         let right = mix(a(sx + 1, sy), a(sx + 1, sy + 1), wy);

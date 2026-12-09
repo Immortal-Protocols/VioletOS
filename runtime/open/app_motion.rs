@@ -111,7 +111,7 @@ const CARRY: f32 = 0.099;
 /// path carrying the finger's speed into the tile. That is the window again (`Mode::Follow`),
 /// with round four's recognition (`touch`, `decide`). Built with `--cfg swipe_card`: round
 /// four's card (SBHomeGestureSwitcherModifier, below), kept to compare.
-const SWIPE_CARD: bool = cfg!(swipe_card);
+const SWIPE_CARD: bool = !cfg!(morning_window);
 /// The morning's window at its smallest on its path: about its tile.
 const SMALLEST: f32 = 0.02;
 /// Held, the window follows the finger one to one down to HELD_SOFT of its way, and from there
@@ -191,6 +191,8 @@ const IMPULSE: f32 = 0.2;
 /// button), as the window shrinks no less than 0.2 (`homeScreenDimmingAlpha`), and to nothing as
 /// it lands.
 const DIM: f32 = 0.5;
+/// ... and made smaller by this part (homeScreenScaleInApplication 0.95).
+const HOME_SMALLER: f32 = 0.05;
 const DIM_LEAST: f32 = 0.2;
 /// Below this scale the window is sampled from the app's frame made half size (device.rs): a
 /// small window's text and lines do not crawl. From SMALL_SOON the half frame is made.
@@ -205,6 +207,49 @@ pub const SMALL_SOON: f32 = 0.8;
 /// Settings' name twice, offset, and its gear twice, "a clone of the other app".)
 const FACE_LATE: f32 = 1.45;
 const FACE_WHOLE: f32 = 1.03;
+
+// ---- closing into the tile as iOS 27 closes an app into its widget (Faceplate
+// os/interactions.js `closeToTile`, 9 December; read out of SpringBoard's
+// _setHomeGestureAnimationDefaultValues, SBGestureInitiatedIconZoomAnimationAttributesSwitcherModifier
+// and SBFluidSwitcherIconOverlayView). Let go home, three springs at once, each from the speed the
+// window had: its middle, its scale (the app's picture, one scale) and its shape (how much of the
+// app's picture is shown, its top kept; the corner goes with it). Responses are iOS's times 0.75
+// on a phone (homeGestureZoomDownScaleMultiplierWidgets).
+/// (response s, damping ratio)
+const TO_TILE_POSITION: (f32, f32) = (0.45 * 0.75, 0.88);
+const TO_TILE_SCALE: (f32, f32) = (0.54 * 0.75, 0.96);
+/// The shape's, by the tile's size: a full tile (4 x 2) is iOS's medium widget, a half (2 x 2) its
+/// small one, a quarter (2 x 1) takes the small one's, a tile 4 x 4 its large one.
+const TO_TILE_LAYOUT_FULL: (f32, f32) = (0.32 * 0.75, 0.96);
+const TO_TILE_LAYOUT_HALF: (f32, f32) = (0.425 * 0.75, 1.1);
+const TO_TILE_LAYOUT_LARGE: (f32, f32) = (0.4 * 0.75, 0.96);
+/// Sent home without a finger (the band held, `home`): one critically damped spring for all
+/// three, no dip (iconZoomDownSettings 1 / 0.336 s).
+const TO_TILE_KEY: (f32, f32) = (0.336, 1.0);
+/// Let go before home: back to the app, over-damped (homeGestureCenterRowZoomUpSettings).
+const TO_APP_BACK: (f32, f32) = (0.3, 1.1);
+/// The dip: for its first DIP_SECONDS after a hand let go the scale aims at the tile's times
+/// DIP_SLOW (let go at DIP_FROM iOS points a second or slower) to DIP_FAST (DIP_TO or faster),
+/// then at the tile itself: the window goes a touch smaller than its tile and eases back out
+/// into it (zoomDownWidgetScaleOvershoot{Min,Max}Multiplier, Duration 0.1, ...VelocityY{Min,Max}).
+const DIP_SECONDS: f32 = 0.1;
+const DIP_SLOW: f32 = 0.8;
+const DIP_FAST: f32 = 0.7;
+const DIP_FROM: f32 = 3000.0;
+const DIP_TO: f32 = 5000.0;
+/// iOS points a device px (402 points across where the handset has 720 px).
+const PT_PER_PX: f32 = 402.0 / 720.0;
+/// The tile's face comes over the window as its shape turns into the tile's: m, from 0 (the
+/// app's shape) to 1 (the tile's). The face from FACE_FROM to FACE_TO on CSS's `ease`
+/// (_setUpIconCrossfadeAnimatableProperty), the app under it whole until the face is 0.9 there
+/// (`card_face`).
+const FACE_FROM: f32 = 0.4;
+const FACE_TO: f32 = 0.85;
+/// Where a part is close enough to stop: device px for the middle, the scale, device px of the
+/// app's picture for the shape.
+const STOP_PX: f32 = 0.6;
+const STOP_SCALE: f32 = 0.0008;
+const STOP_SHAPE: f32 = 1.0;
 
 /// The app goes home on iPhone's own springs for it (iOS 27.0 simulator runtime,
 /// SpringBoard.framework, -[SBFluidSwitcherAnimationSettings _setHomeGestureAnimationDefaultValues]
@@ -496,6 +541,49 @@ pub fn home_face(tile: Tile, rect: Tile) -> (u32, u32) {
     (face, 256 - face - app)
 }
 
+/// The card going into its tile, its shape `m` of the way from the app's to the tile's (by width
+/// over shown height, `_currentFadeValue`): how much of it is the tile's face and how much the
+/// tile's plain box (0 to 256; the app has the rest). The face 1 − E((FACE_TO − m) / (FACE_TO −
+/// FACE_FROM)), E CSS's `ease`: none until m = 0.40, whole at 0.85; the app under it whole until
+/// the face is 0.9 there and gone with it, min(1, 10 · (1 − face)) (closeToTile.face). What the
+/// two leave (at most a tenth, as the face comes whole) is the tile's box, Home's tile's tone.
+pub fn card_face(m: f32) -> (u32, u32) {
+    let face = (1.0 - css_ease((FACE_TO - m) / (FACE_TO - FACE_FROM))).clamp(0.0, 1.0);
+    let app = (1.0 - face) * (10.0 * (1.0 - face)).min(1.0);
+    let face = round(face * 256.0) as u32;
+    let app = (round(app * 256.0) as u32).min(256 - face);
+    (face, 256 - face - app)
+}
+
+/// How far a window of `rect` has turned from the app's shape (0) into `tile`'s (1), by width
+/// over the height shown (`_currentFadeValue`); 1 if the two shapes are one.
+pub fn shape_way(tile: Tile, rect: Tile) -> f32 {
+    let a0 = W as f32 / H as f32;
+    let a1 = tile.w as f32 / tile.h.max(1) as f32;
+    if (a1 - a0).abs() < 1e-4 {
+        return 1.0;
+    }
+    ((rect.w as f32 / rect.h.max(1) as f32 - a0) / (a1 - a0)).clamp(0.0, 1.0)
+}
+
+/// CSS's `ease`, cubic-bezier(0.25, 0.1, 0.25, 1), at `x` (0 to 1).
+fn css_ease(x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    let (x1, y1, x2, y2) = (0.25f32, 0.1f32, 0.25f32, 1.0f32);
+    let bez = |t: f32, a: f32, b: f32| 3.0 * (1.0 - t) * (1.0 - t) * t * a + 3.0 * (1.0 - t) * t * t * b + t * t * t;
+    // the t whose x is `x`, by halving
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    for _ in 0..24 {
+        let mid = (lo + hi) / 2.0;
+        if bez(mid, x1, x2) < x {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    bez((lo + hi) / 2.0, y1, y2)
+}
+
 /// A tap's opening out of its own tile at `p` on its way: how much of the window is the tile's
 /// face and how much the app (0 to 256; the tile's plain box has the rest). The face alone to
 /// FACE_ONLY, as before (it can run before the app has drawn); the face into the box to OPEN_BOX;
@@ -603,6 +691,11 @@ fn unband(y: f32, d: f32) -> f32 {
     let y = y.clamp(0.0, d * 0.999);
     d / 0.55 * (1.0 / (1.0 - y / d) - 1.0)
 }
+
+/// How many times slower than the glass's own time the openings and closings run: 1 on every
+/// phone; 12 in an image built with VIOLET_MOTION_SLOW=1 (image/packages/build.py), only to look
+/// at their frames one by one over the cable, whose screenshot reads a row at a time.
+const SLOW: f32 = if cfg!(motion_slow) { 12.0 } else { 1.0 };
 
 /// The window's scale at progress `p` (the finger's rise over TRAVEL): SpringBoard's
 /// `_scaleForTranslation:` from an app.
@@ -933,17 +1026,18 @@ impl Card {
     }
 }
 
-/// The window let go: from where it was to the tile (home) or the glass (back), on one clock.
+/// The window let go: from where it was to the tile (home) or the glass (back), its middle, its
+/// scale and its shape each on a spring of its own from the speed it had (`closeToTile`).
 #[derive(Clone, Copy)]
 struct Flight {
     from: Card,
     to: Card,
-    /// The clock's spring: response (s) and damping ratio (tokens::Spring is not Copy).
-    spring: (f32, f32),
-    /// The clock's speed at the start (1 a second is the whole way in a second).
-    q0v: f32,
-    /// What the clock does not carry of each part's speed: an impulse that dies out (IMPULSE).
-    rest: Card,
+    /// Each part's speed when it was let go (a second).
+    v: Card,
+    /// The springs (response s, damping ratio) of the middle, the scale and the shape.
+    springs: [(f32, f32); 3],
+    /// The dip: for how long, and to what part of the tile's scale (home only).
+    dip: Option<(f32, f32)>,
     t: f32,
     home: bool,
     /// The window drawn before the last frame, and the time between them (s).
@@ -952,31 +1046,42 @@ struct Flight {
 }
 
 impl Flight {
-    /// The window `t` s after the release, and the clock then (q, and its speed).
-    fn at(&self, t: f32) -> (Card, f32, f32) {
-        let spring = tokens::Spring { response: self.spring.0, damping_ratio: self.spring.1, stiffness: 0.0, damping: 0.0 };
-        let (q, qv) = spring_at(&spring, 1.0, self.q0v, t);
-        let qc = q.max(0.0);
-        let m = t * math::expf(-core::f32::consts::TAU / IMPULSE * t);
-        let d = self.from.less(self.to);
-        // never past where it is going
-        let part = |to: f32, d: f32, f: f32, rest: f32| {
-            let v = to + d * f + rest * m;
-            if d > 0.0 {
-                v.max(to)
-            } else if d < 0.0 {
-                v.min(to)
-            } else {
-                to
+    /// The window `t` s after the release, and whether every part has come to rest.
+    fn at(&self, t: f32) -> (Card, bool) {
+        let part = |from: f32, to: f32, v: f32, sp: (f32, f32), t: f32| {
+            let spring = tokens::Spring { response: sp.0, damping_ratio: sp.1, stiffness: 0.0, damping: 0.0 };
+            let (x, xv) = spring_at(&spring, from - to, v, t);
+            (to + x, xv)
+        };
+        let (cx, vx) = part(self.from.cx, self.to.cx, self.v.cx, self.springs[0], t);
+        let (cy, vy) = part(self.from.cy, self.to.cy, self.v.cy, self.springs[0], t);
+        let (s, vs) = match self.dip {
+            Some((seconds, k)) if t < seconds => part(self.from.s, self.to.s * k, self.v.s, self.springs[1], t),
+            Some((seconds, k)) => {
+                let (s1, v1) = part(self.from.s, self.to.s * k, self.v.s, self.springs[1], seconds);
+                part(s1, self.to.s, v1, self.springs[1], t - seconds)
             }
+            None => part(self.from.s, self.to.s, self.v.s, self.springs[1], t),
         };
-        let card = Card {
-            cx: part(self.to.cx, d.cx, qc, self.rest.cx),
-            cy: part(self.to.cy, d.cy, qc, self.rest.cy),
-            s: part(self.to.s, d.s, by_scale(qc), self.rest.s).max(0.05),
-            a: part(self.to.a, d.a, by_shape(qc), self.rest.a).clamp(0.0, 1.0),
-        };
-        (card, q, qv)
+        let (a, va) = part(self.from.a, self.to.a, self.v.a, self.springs[2], t);
+        // (back to the glass: never past it, however fast it was let go; the over-damped spring
+        // passes its place only when thrown toward it)
+        let keep = |v: f32, from: f32, to: f32| if self.home { v } else if from > to { v.max(to) } else { v.min(to) };
+        let (cx, cy) = (keep(cx, self.from.cx, self.to.cx), keep(cy, self.from.cy, self.to.cy));
+        let (s, a) = (keep(s, self.from.s, self.to.s), keep(a, self.from.a, self.to.a));
+        let card = Card { cx, cy, s: s.max(0.05), a: a.clamp(0.0, 1.0) };
+        // (the shape in px of the app's picture: what is shown of its height)
+        let span = H as f32 * self.to.s.max(0.05);
+        let rest = (cx - self.to.cx).abs() < STOP_PX
+            && (cy - self.to.cy).abs() < STOP_PX
+            && vx.abs() < STOP_PX * 30.0
+            && vy.abs() < STOP_PX * 30.0
+            && (s - self.to.s).abs() < STOP_SCALE
+            && vs.abs() < STOP_SCALE * 30.0
+            && ((a - self.to.a) * span).abs() < STOP_SHAPE
+            && (va * span).abs() < STOP_SHAPE * 30.0
+            && self.dip.is_none_or(|(seconds, _)| t >= seconds);
+        (card, rest)
     }
 }
 
@@ -1011,6 +1116,8 @@ pub struct Look {
     pub small: bool,
     /// It soon will be: the half frame is made now.
     pub small_soon: bool,
+    /// Home behind it at this part of its size, in 1024ths (motion_draw `Plan::zoom`).
+    pub zoom: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -1061,6 +1168,8 @@ pub struct Motion {
     pub ground: Option<u32>,
     /// The corner of Home's tiles (device px), from its list (`corner_of`).
     pub corner: Option<i32>,
+    /// The window dipped into its tile itself (a hand's throw): Home's tile does not give way.
+    window_dip: bool,
     /// How the last release was decided (for the log).
     pub decided: Option<Decision>,
 }
@@ -1093,6 +1202,7 @@ impl Motion {
             under: None,
             ground: None,
             corner: None,
+            window_dip: false,
             decided: None,
         }
     }
@@ -1127,6 +1237,15 @@ impl Motion {
             self.initial_velocity = 0.0;
             self.elapsed = 0.0;
         }
+        if SWIPE_CARD && goal == 0.0 && matches!(self.mode, Mode::Path) && self.p >= 0.999 && self.velocity() == 0.0 {
+            // (the app at rest sent home, the band held or `home`: the whole app on one critically
+            // damped spring into its tile, as a hand's close but without the dip)
+            self.contact = None;
+            self.goal = 0.0;
+            self.released = released;
+            self.fly(Card::FULL, Card::ZERO, Card::of(self.tile), [TO_TILE_KEY; 3], None, true, now);
+            return;
+        }
         if let Mode::Path = self.mode {
             let velocity = self.velocity();
             self.contact = None;
@@ -1150,14 +1269,14 @@ impl Motion {
         self.contact = None;
         self.goal = goal;
         self.released = released;
-        let (to, spring) = if goal == 0.0 {
-            (Card::of(self.tile), self.tile.close_spring())
+        let (to, springs) = if goal == 0.0 {
+            (Card::of(self.tile), [TO_TILE_KEY; 3])
         } else if released {
-            (Card::FULL, self.tile.back_spring())
+            (Card::FULL, [TO_APP_BACK; 3])
         } else {
-            (Card::FULL, spring::MOVE)
+            (Card::FULL, [(spring::MOVE.response, spring::MOVE.damping_ratio); 3])
         };
-        self.fly(from, v, to, spring, goal == 0.0, now);
+        self.fly(from, v, to, springs, None, goal == 0.0, now);
     }
 
     /// How fast it goes now on its path (p a second).
@@ -1495,8 +1614,12 @@ impl Motion {
         let v = t.speed(now, (d.vx, d.vy));
         self.goal = if d.home { 0.0 } else { 1.0 };
         self.released = true;
-        let (to, spring) = if d.home { (Card::of(self.tile), self.tile.close_spring()) } else { (Card::FULL, self.tile.back_spring()) };
-        self.fly(from, v, to, spring, d.home, now);
+        if d.home {
+            let (springs, dip) = self.to_tile(d.vy);
+            self.fly(from, v, Card::of(self.tile), springs, dip, true, now);
+        } else {
+            self.fly(from, v, Card::FULL, [TO_APP_BACK; 3], None, false, now);
+        }
         // the movement after the finger has its own grid, from the release's frame: the drag's
         // frames came only as the finger moved, and on their grid the first frames after the
         // release stood up to a refresh and a half apart (25 ms on the phone)
@@ -1547,42 +1670,11 @@ impl Motion {
         d.home
     }
 
-    /// Fly from `from` going `v` to `to` on `spring`'s clock. The clock starts at the speed of
-    /// the window's height (most of its way), so that keeps the finger's speed exactly; what the
-    /// clock does not carry of each other part's speed is an impulse that dies out (IMPULSE), so
-    /// nothing jumps and nothing stops. A part's impulse toward where it goes is kept short of
-    /// it: it never passes its place and comes back.
-    fn fly(&mut self, from: Card, v: Card, to: Card, spring: tokens::Spring, home: bool, now: u64) {
-        let d = from.less(to);
-        let px = |c: Card| [c.cx, c.cy, c.s * W as f32];
-        let slopes = [1.0f32, 1.0, 0.85];
-        let (dp, vp) = (px(d), px(v));
-        let k = if dp[1].abs() >= 24.0 {
-            1
-        } else {
-            (0..3).max_by(|&i, &j| dp[i].abs().partial_cmp(&dp[j].abs()).unwrap_or(core::cmp::Ordering::Equal)).unwrap_or(1)
-        };
-        let q0v = if dp[k].abs() < 0.5 { 0.0 } else { (vp[k] / (dp[k] * slopes[k])).clamp(-12.0, 3.0) };
-        let reach = 0.25 * core::f32::consts::TAU / IMPULSE * core::f32::consts::E;
-        let rest = |v: f32, d: f32, slope: f32| {
-            let r = v - d * slope * q0v;
-            if r * d < 0.0 {
-                r.clamp(-reach * d.abs(), reach * d.abs())
-            } else {
-                r
-            }
-        };
-        let f = Flight {
-            from,
-            to,
-            spring: (spring.response, spring.damping_ratio),
-            q0v,
-            rest: Card { cx: rest(v.cx, d.cx, 1.0), cy: rest(v.cy, d.cy, 1.0), s: rest(v.s, d.s, 0.85), a: rest(v.a, d.a, 1.4) },
-            t: 0.0,
-            home,
-            prev: from,
-            prev_dt: 0.0,
-        };
+    /// Fly from `from` going `v` to `to`, each part on its own spring (`Flight`), with the dip
+    /// into the tile when a hand threw it home.
+    fn fly(&mut self, from: Card, v: Card, to: Card, springs: [(f32, f32); 3], dip: Option<(f32, f32)>, home: bool, now: u64) {
+        let f = Flight { from, to, v, springs, dip, t: 0.0, home, prev: from, prev_dt: 0.0 };
+        self.window_dip = home && dip.is_some();
         self.mode = Mode::Flight(f);
         self.card = from;
         self.p = from.a;
@@ -1593,6 +1685,32 @@ impl Motion {
         self.thrown = 0.0;
         self.glide = 0.0;
         self.dirty = true;
+    }
+
+    /// The springs into the tile for a hand's throw (its middle, its scale, its shape by the
+    /// tile's size) and the dip for the hand's speed (`speed`, device px a second).
+    fn to_tile(&self, speed: f32) -> ([(f32, f32); 3], Option<(f32, f32)>) {
+        let t = self.tile;
+        let layout = if 2 * t.w <= W {
+            TO_TILE_LAYOUT_HALF
+        } else if 4 * t.h >= 3 * t.w {
+            TO_TILE_LAYOUT_LARGE
+        } else {
+            TO_TILE_LAYOUT_FULL
+        };
+        let pt = speed.abs() * PT_PER_PX;
+        let k = ((pt - DIP_FROM) / (DIP_TO - DIP_FROM)).clamp(0.0, 1.0);
+        ([TO_TILE_POSITION, TO_TILE_SCALE, layout], Some((DIP_SECONDS, DIP_SLOW + (DIP_FAST - DIP_SLOW) * k)))
+    }
+
+    /// The landing as Home is told it: how far its tile gives way, and on what spring. A window
+    /// that dipped into its tile has given way itself: the tile does not again.
+    pub fn landing_code_for(&self, rate: f32) -> u16 {
+        if self.window_dip {
+            (omega_for(rate) as u16).min(127) << 9
+        } else {
+            landing_code(rate)
+        }
     }
 
     /// The swipe let go and the app is going back to fill the glass (for the log: "back").
@@ -1620,7 +1738,7 @@ impl Motion {
 
     /// The landing as Home is told it (`landing_code`).
     pub fn landed_code(&self) -> u16 {
-        landing_code(self.hit())
+        self.landing_code_for(self.hit())
     }
 
     /// How fast the tile gives way (1/s): the one at which it starts at the app's own rate,
@@ -1635,6 +1753,23 @@ impl Motion {
     /// the window arrives (not a frame or two after Home hears of it). None while a finger
     /// holds it, on its way back, or on round four's flight.
     pub fn landing_ahead(&self) -> Option<(f32, f32)> {
+        if let Mode::Flight(f) = self.mode {
+            // (let go into the tile: when every part comes to rest there, and how fast its size
+            // was changing a frame before)
+            if !f.home || self.has_contact() {
+                return None;
+            }
+            let mut t = f.t;
+            while t < f.t + 1.5 {
+                t += 0.004;
+                if f.at(t).1 {
+                    let (a, b) = (f.at((t - 1.0 / 60.0).max(0.0)).0, f.at(t).0);
+                    let rate = ((a.s - b.s).abs() / b.s.max(0.05)) * 60.0;
+                    return Some((t - f.t, rate));
+                }
+            }
+            return None;
+        }
         if !matches!(self.mode, Mode::Path) || self.goal != 0.0 || self.has_contact() || self.landing > 0.0 {
             return None;
         }
@@ -1723,13 +1858,13 @@ impl Motion {
             }
             _ => {
                 let rect = self.card.rect(tile);
-                // held: the glass's own corner made small with it, from none at full size; let go
-                // into a tile, the tile's corner grown with it, by its shape
+                // held: the glass's own corner (from none at full size, where the app at rest is
+                // not cut, to all of it a few percent smaller); let go into its tile, from that to
+                // the tile's own with its shape (closeToTile: the corner goes with the layout)
                 let s = self.card.s.min(1.0);
-                let glass = SCREEN_CORNER as f32 * s * ((1.0 - s) / 0.03).min(1.0);
-                let own = tile.grown_corner(rect, corner) as f32;
+                let glass = SCREEN_CORNER as f32 * ((1.0 - s) / 0.03).clamp(0.0, 1.0);
                 let a = self.card.a.clamp(0.0, 1.0);
-                (self.card, rect, round(own + (glass - own) * a).max(0))
+                (self.card, rect, round(corner as f32 + (glass - corner as f32) * a).max(0))
             }
         };
         // On its path (an opening, the morning's window held and let go) Home stays lit; round
@@ -1762,6 +1897,13 @@ impl Motion {
                 app
             };
             (face, 256 - face - app)
+        } else if !on_path && self.at_home && self.goal == 0.0 {
+            // the card going into its own tile: by how far its shape has turned into the tile's
+            // (closeToTile.face), the app into the box first, then the face out of it
+            card_face(shape_way(tile, rect))
+        } else if !on_path && self.at_home {
+            // held, or going back to the glass: the app alone
+            (0, 0)
         } else {
             let u = ((self.cover_p() - FACE_ONLY) / (FACE_GONE - FACE_ONLY)).clamp(0.0, 1.0);
             (((1.0 - u * u * (3.0 - 2.0 * u)) * 256.0) as u32, 0)
@@ -1769,6 +1911,9 @@ impl Motion {
         let a = card.a.clamp(0.0, 1.0);
         let dim = if on_path { 0.0 } else { a * (DIM * card.s.min(1.0)).max(DIM_LEAST) };
         let keep = 32 - round(dim * 32.0).clamp(0, 32) as u32;
+        // and a little smaller, as it is dimmed (closeToTile.behind.scale), whole again as the
+        // window turns into its tile
+        let zoom = if on_path { 1024 } else { 1024 - round(HOME_SMALLER * a * 1024.0).clamp(0, 512) as u32 };
         let away = rect != tile && (!on_path || own_tile);
         // (round four's card only: an opening grows out of the face, and the app it shows is
         // still drawing its first frames; the morning's window is sampled between pixels from
@@ -1785,6 +1930,7 @@ impl Motion {
             hole: (self.at_home && self.ground.is_some() && away).then_some(tile),
             small: swiped && s < SMALL,
             small_soon: swiped && s < SMALL_SOON,
+            zoom,
         }
     }
 
@@ -1808,6 +1954,7 @@ impl Motion {
         // (never back in time: a frame read before the release or the tap does not move it)
         let now = now.max(self.stepped);
         let dt = ((now - self.stepped) as f32 * 1e-9).min(0.064);
+        let dt = dt / SLOW;
         self.elapsed += dt;
         self.stepped = now;
         if let Some((t, _)) = self.reveal {
@@ -1850,10 +1997,10 @@ impl Motion {
             f.prev = self.card;
             f.prev_dt = dt;
         }
-        f.t += dt;
-        let (card, q, qv) = f.at(f.t);
+        f.t += dt / SLOW;
+        let (card, rest) = f.at(f.t);
         let tile = self.tile;
-        if f.home && (q <= 0.0 || card.rect(tile) == tile) {
+        if f.home && rest {
             // landed: how hard it came in on its last frame (its size changing, or the whole of it
             // arriving, a part of the tile's size a second) goes on into the tile
             let (tw, th) = (f.to.s, f.to.height(tile));
@@ -1876,7 +2023,7 @@ impl Motion {
             return !self.has_contact();
         }
         let full = Card::FULL.rect(tile);
-        let settled = !f.home && ((q.abs() < PRECISION && qv.abs() < PRECISION * 20.0) || card.rect(tile) == full);
+        let settled = !f.home && (rest || card.rect(tile) == full);
         if settled {
             self.card = Card::FULL;
             self.mode = Mode::Path;
@@ -2562,7 +2709,7 @@ mod tests {
         assert_eq!(m.goal, 1.0, "a slow short drag goes back");
     }
 
-    #[cfg(swipe_card)]
+    #[cfg(not(morning_window))]
     #[test]
     fn the_foot_is_under_the_finger_wherever_the_tile_is() {
         // (was the_app_follows_the_finger_one_to_one_wherever_its_tile_is, which let a tile low
@@ -2607,7 +2754,7 @@ mod tests {
         }
     }
 
-    #[cfg(swipe_card)]
+    #[cfg(not(morning_window))]
     #[test]
     fn the_point_under_the_finger_stays_under_it() {
         for x0 in [60, 360, 660] {
@@ -2625,7 +2772,7 @@ mod tests {
         }
     }
 
-    #[cfg(swipe_card)]
+    #[cfg(not(morning_window))]
     #[test]
     fn the_card_follows_the_finger_sideways() {
         // slowly: one to one
@@ -2658,7 +2805,7 @@ mod tests {
         assert!((m.card.cx - was - 30.0).abs() <= 2.0, "{}", m.card.cx - was);
     }
 
-    #[cfg(swipe_card)]
+    #[cfg(not(morning_window))]
     #[test]
     fn pushing_down_grows_the_card_about_its_centre() {
         let mut m = opened();
@@ -2754,7 +2901,7 @@ mod tests {
     ];
     // ---- the morning's window (the default; round four's card: --cfg swipe_card)
 
-    #[cfg(not(swipe_card))]
+    #[cfg(morning_window)]
     #[test]
     fn the_window_follows_the_finger_one_to_one_wherever_its_tile_is() {
         for tile in [Tile { x: 24, y: 160, w: 672, h: 330 }, Tile { x: 368, y: 1300, w: 328, h: 160 }, Tile::fallback()] {
@@ -2775,7 +2922,7 @@ mod tests {
             }
         }
     }
-    #[cfg(not(swipe_card))]
+    #[cfg(morning_window)]
     #[test]
     fn the_window_lands_exactly_in_its_tile_and_never_past_it() {
         for tile in TILES {
@@ -2795,7 +2942,7 @@ mod tests {
             }
         }
     }
-    #[cfg(not(swipe_card))]
+    #[cfg(morning_window)]
     #[test]
     fn the_window_keeps_the_fingers_speed_into_its_tile_without_a_leap() {
         for tile in TILES {
@@ -2817,7 +2964,7 @@ mod tests {
             assert!(first > 0.0 && first < (step * 2.0 + 0.01).max(most * 1.1), "the first frame after the release goes on as the finger did: {first} after {step}");
         }
     }
-    #[cfg(not(swipe_card))]
+    #[cfg(morning_window)]
     #[test]
     fn under_the_window_home_stays_lit_its_tile_away_and_the_window_is_the_app_alone() {
         // the morning's window: no dimming; the tile's place Home's ground while the window is
@@ -2863,7 +3010,7 @@ mod tests {
         o.ground = Some(0xffe0_dfd8);
         assert_eq!((o.look(16).cover, o.look(16).plain, o.look(16).hole), (256, 0, None));
     }
-    #[cfg(not(swipe_card))]
+    #[cfg(morning_window)]
     #[test]
     fn a_window_dragged_back_down_glides_back_without_a_jump_or_a_swing() {
         for tile in TILES {
@@ -2895,7 +3042,7 @@ mod tests {
             assert!(m.shows_app());
         }
     }
-    #[cfg(not(swipe_card))]
+    #[cfg(morning_window)]
     #[test]
     fn a_flick_flies_into_its_tile_and_is_seen_going() {
         // a fast flick: the window is short of its tile under the finger, and let go it flies
@@ -2922,7 +3069,7 @@ mod tests {
             }
         }
     }
-    #[cfg(not(swipe_card))]
+    #[cfg(morning_window)]
     #[test]
     fn the_landing_is_known_as_the_window_is_let_go() {
         let mut codes = Vec::new();
@@ -2956,7 +3103,7 @@ mod tests {
         m.grab(360, 900, at + 20_000_000);
         assert!(m.landing_ahead().is_none());
     }
-    #[cfg(not(swipe_card))]
+    #[cfg(morning_window)]
     #[test]
     fn a_window_pushed_down_comes_back_up_to_its_place() {
         let mut m = opened();
@@ -2975,9 +3122,11 @@ mod tests {
         TILES.iter().copied().chain([Tile { x: 24, y: 1420, w: 328, h: 160 }, Tile { x: 368, y: 1100, w: 328, h: 330 }, Tile::fallback()]).collect()
     }
 
-    #[cfg(swipe_card)]
+    #[cfg(not(morning_window))]
     #[test]
-    fn the_app_lands_exactly_in_its_tile_on_contact_and_never_past_it() {
+    fn the_app_lands_exactly_in_its_tile_on_iphones_three_springs() {
+        // (was the_app_lands_exactly_in_its_tile_on_contact_and_never_past_it: one clock; since 9
+        // December its middle, scale and shape each on a spring of its own, closeToTile)
         for tile in all_tiles() {
             for (steps, dy, dt) in [(4u64, 60, 12_000_000u64), (20, 14, 16_000_000), (40, 12, 30_000_000), (10, 30, 8_000_000)] {
                 let mut m = Motion::opened(1, tile, 0);
@@ -2987,28 +3136,32 @@ mod tests {
                 let fr = rects(&mut m, at);
                 let (last, done) = *fr.last().unwrap();
                 assert!(done && last == tile && m.landed(), "lands: {tile:?} {fr:?}");
-                // the frame it lands on is the first at its tile
-                assert_eq!(fr.iter().position(|&(r, _)| r == tile), Some(fr.len() - 1), "{tile:?} {fr:?}");
-                // never past its place: no part goes beyond where it is going
+                // its middle passes its place by a hair at most (damping 0.88); its scale dips into
+                // the tile by no more than DIP_FAST of it and comes back out to it
                 let mut g = f;
-                let d = f.from.less(f.to);
                 for k in 1..fr.len() {
                     g.t = k as f32 / 60.0;
-                    let (c, q, _) = g.at(g.t);
-                    if q <= 0.0 {
-                        break;
-                    }
-                    let past = |v: f32, to: f32, d: f32| (v - to) * d < -1e-3;
-                    assert!(!past(c.cx, f.to.cx, d.cx) && !past(c.cy, f.to.cy, d.cy) && !past(c.s, f.to.s, d.s) && !past(c.a, f.to.a, d.a), "{tile:?} frame {k}: {c:?}");
+                    let (c, _) = g.at(g.t);
+                    let over = |v: f32, to: f32, from: f32| ((v - to) * (from - to).signum()).min(0.0).abs();
+                    let way = |a: f32, b: f32| (a - b).abs().max(1.0);
+                    assert!(over(c.cx, f.to.cx, f.from.cx) <= 0.01 * way(f.from.cx, f.to.cx) + 0.6, "{tile:?} frame {k}: {c:?}");
+                    assert!(over(c.cy, f.to.cy, f.from.cy) <= 0.01 * way(f.from.cy, f.to.cy) + 0.6, "{tile:?} frame {k}: {c:?}");
+                    // (a window let go smaller than that goes on a little from its own speed)
+                    assert!(c.s >= (f.to.s * DIP_FAST).min(f.from.s) * 0.9 - 1e-3, "{tile:?} frame {k}: {c:?}");
                 }
-                // a close takes about as long as iPhone's: under half a second from the release
-                assert!(fr.len() <= 30, "{tile:?}: {} frames", fr.len());
-                assert!((NUDGE_LEAST..=NUDGE_MOST).contains(&m.nudge()));
+                // within a few pixels of its tile in half a second (iOS: the widget's edges within 2 pt
+                // by about 370 ms; a window let go smaller than a wide tile grows back out to it on
+                // the scale's spring, 0.405 s)
+                let near = fr.iter().position(|&(r, _)| (r.x - tile.x).abs() <= 2 && (r.y - tile.y).abs() <= 2 && (r.w - tile.w).abs() <= 3 && (r.h - tile.h).abs() <= 3).unwrap();
+                assert!(near <= 30, "{tile:?}: near its tile at frame {near}: {fr:?}");
+                assert!(fr.len() <= 60, "{tile:?}: {} frames", fr.len());
+                // a hand's throw dips the window: Home's tile does not give way again
+                assert_eq!(m.landed_code() & 511, 0);
             }
         }
     }
 
-    #[cfg(swipe_card)]
+    #[cfg(not(morning_window))]
     #[test]
     fn the_release_keeps_every_parts_speed() {
         for tile in all_tiles() {
@@ -3033,7 +3186,7 @@ mod tests {
         }
     }
 
-    #[cfg(swipe_card)]
+    #[cfg(not(morning_window))]
     #[test]
     fn a_cancelled_swipe_glides_back_without_a_jump_or_a_swing() {
         for tile in all_tiles() {
@@ -3067,7 +3220,7 @@ mod tests {
         }
     }
 
-    #[cfg(swipe_card)]
+    #[cfg(not(morning_window))]
     #[test]
     fn a_flick_into_a_low_tile_flies_without_a_jump() {
         // (was a_flick_past_a_low_tile_keeps_its_speed_and_lands_at_once, where the window had
@@ -3091,7 +3244,8 @@ mod tests {
                 was = r;
             }
             assert!(m.landed() && fr.last().unwrap().0 == tile);
-            assert!(most <= 110, "{tile:?}: the largest step {most}: {fr:?}");
+            // (each part from the speed it had: the flick's own steps go on, 9 December's springs)
+            assert!(most <= 180, "{tile:?}: the largest step {most}: {fr:?}");
         }
     }
 
@@ -3163,7 +3317,7 @@ mod tests {
         assert!(m.p == 1.0 && !m.went_back() && !m.landed());
     }
 
-    #[cfg(swipe_card)]
+    #[cfg(not(morning_window))]
     #[test]
     fn catching_an_opening_does_not_jump() {
         for tile in all_tiles() {
@@ -3194,7 +3348,7 @@ mod tests {
         }
     }
 
-    #[cfg(swipe_card)]
+    #[cfg(not(morning_window))]
     #[test]
     fn the_card_has_the_glass_corner_while_held() {
         let mut m = opened();
@@ -3205,7 +3359,8 @@ mod tests {
             m.moved(360, y, t);
             m.advance(t);
             let s = m.card.s.min(1.0);
-            let want = round(48.0 * s * ((1.0 - s) / 0.03).min(1.0));
+            // the glass's own corner (closeToTile: the display's), from none at full size
+            let want = round(48.0 * ((1.0 - s) / 0.03).clamp(0.0, 1.0));
             assert_eq!(m.look(16).corner, want, "at scale {s}");
         }
         // none at full size: nothing pops on the first frame of a drag
@@ -3235,7 +3390,7 @@ mod tests {
         }
     }
 
-    #[cfg(swipe_card)]
+    #[cfg(not(morning_window))]
     #[test]
     fn home_is_dimmed_by_the_windows_scale_and_lit_as_it_lands() {
         let mut m = opened();
@@ -3260,14 +3415,15 @@ mod tests {
             assert!(l.keep >= keep, "lighter as it goes home: {} then {}", keep, l.keep);
             keep = l.keep;
             if done {
-                assert_eq!((l.keep, l.hole), (32, None), "landed: Home as it is");
+                assert_eq!((l.keep, l.hole, l.zoom), (32, None, 1024), "landed: Home as it is");
                 break;
             }
-            assert_eq!(l.hole, Some(m.tile));
+            // (its tile's place the ground while it is away; settling in it, it covers it)
+            assert!(l.hole == Some(m.tile) || l.rect == m.tile, "{l:?}");
         }
     }
 
-    #[cfg(swipe_card)]
+    #[cfg(not(morning_window))]
     #[test]
     fn the_window_is_drawn_where_the_finger_is_at_the_refresh() {
         // a finger at a steady 2000 px a second, its reports 4 ms apart give or take a ms and a
@@ -3297,7 +3453,7 @@ mod tests {
         assert!(steps.iter().all(|s| (s - mean).abs() <= 1.5), "{steps:?}");
     }
 
-    #[cfg(swipe_card)]
+    #[cfg(not(morning_window))]
     #[test]
     fn a_window_drawn_ahead_comes_back_under_a_finger_that_stopped() {
         // a finger at 2000 px a second stops dead (the controller then reports nothing): the
