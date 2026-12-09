@@ -471,11 +471,46 @@ pub fn group_label_height(f: &Typography, text: &str, w: f32) -> f32 {
     wrap(f, style, text, w - 2.0 * layout::PAD).len() as f32 * style.line + space::S8
 }
 
-/// A name on one line (Round 23, `.clip`): it never wraps, and too long it ends in an ellipsis.
+/// (9 Dec, the owner: "long names: instead of wrapping and the pill getting larger, add … at the
+/// end, so we don't need text wraps on pills") The one rule for words in a pill, a row, a key or a
+/// place: one line, never wrapped, never growing what holds it. Line breaks and runs of spaces
+/// become one space; a line wider than `w` is cut and ends in "…". Returns the line as set.
+pub fn one_line_text(f: &Typography, style: Style, text: &str, w: f32) -> String {
+    let line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    f.fit(style, &line, w.max(0.0))
+}
+
+/// `one_line_text` drawn: its left at `x`, its line box's top at `top`, no wider than `w`.
+/// Returns the width it took.
+#[allow(clippy::too_many_arguments)]
+pub fn one_line(cv: &mut Canvas, f: &Typography, style: Style, text: &str, x: f32, top: f32, w: f32, ink: Color) -> f32 {
+    let line = one_line_text(f, style, text, w);
+    f.label(cv, style, &line, x, top, ink);
+    f.width(style, &line)
+}
+
+/// The same, ending at `right` (a value at the right of its row).
+#[allow(clippy::too_many_arguments)]
+pub fn one_line_end(cv: &mut Canvas, f: &Typography, style: Style, text: &str, right: f32, top: f32, w: f32, ink: Color) -> f32 {
+    let line = one_line_text(f, style, text, w);
+    let lw = f.width(style, &line);
+    f.label(cv, style, &line, right - lw, top, ink);
+    lw
+}
+
+/// The same, centred between `left` and `right` (a key's word, a place's name).
+#[allow(clippy::too_many_arguments)]
+pub fn one_line_mid(cv: &mut Canvas, f: &Typography, style: Style, text: &str, left: f32, right: f32, top: f32, ink: Color) -> f32 {
+    let line = one_line_text(f, style, text, right - left);
+    let lw = f.width(style, &line);
+    f.label(cv, style, &line, ((left + right - lw) / 2.0).round(), top, ink);
+    lw
+}
+
+/// A name on one line (Round 23, `.clip`): `one_line` under its first name.
 #[allow(clippy::too_many_arguments)]
 pub fn clip(cv: &mut Canvas, f: &Typography, style: Style, text: &str, x: f32, top: f32, w: f32, ink: Color) {
-    let line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    f.label(cv, style, &f.fit(style, &line, w), x, top, ink);
+    one_line(cv, f, style, text, x, top, w, ink);
 }
 
 // ---------------------------------------------------------------- the switch (HANDOFF 5.6)
@@ -1857,5 +1892,25 @@ mod tests {
         assert_eq!(segment_at(20.0, 12.0, 336.0, 5), 0);
         assert_eq!(segment_at(340.0, 12.0, 336.0, 5), 4);
         assert_eq!(segment_at(181.0, 12.0, 336.0, 2), 1);
+    }
+
+    /// (9 Dec) Words in a pill never wrap and never grow it: one line, cut with "…" to the room.
+    #[test]
+    fn words_in_a_pill_stand_on_one_line_cut_with_an_ellipsis() {
+        let _look = hold_look();
+        wear(settings_from(&[]));
+        let f = Typography::load();
+        let style = t().label;
+        let long = "Tide table for the Elbe at Hamburg,\nwith the moon";
+        for w in [40.0, 120.0, 200.0, 336.0] {
+            let line = one_line_text(&f, style, long, w);
+            assert!(!line.contains('\n') && !line.contains("  "), "{line:?}");
+            assert!(f.width(style, &line) <= w, "{line:?} wider than {w}");
+            let whole = f.width(style, "Tide table for the Elbe at Hamburg, with the moon");
+            assert_eq!(line.ends_with('\u{2026}'), whole > w, "{line:?}");
+        }
+        // what fits is left alone (its spaces made one)
+        assert_eq!(one_line_text(&f, style, "Hotspot", 200.0), "Hotspot");
+        assert_eq!(one_line_text(&f, style, "Phone\n  Link", 200.0), "Phone Link");
     }
 }
