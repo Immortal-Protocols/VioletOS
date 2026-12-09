@@ -643,6 +643,15 @@ impl Music {
         self.scroll.moving() || self.swing.moving() || self.keys.moving() || self.offer.changed() || self.carry.moving() || self.presses.moving() || self.s_moving()
     }
 
+    /// (9 Dec, item 38) How much of its pressed tone a key shows now (`Presses::tone`: at once
+    /// under the finger, fading back once let go).
+    fn tone(&self, hit: Hit) -> f32 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (hit, "tone").hash(&mut h);
+        self.presses.tone(h.finish(), self.pressed == Some(hit))
+    }
+
     /// How far a key stands down now, held or not (on the spring `press`).
     fn travel(&self, hit: Hit) -> f32 {
         use std::hash::{Hash, Hasher};

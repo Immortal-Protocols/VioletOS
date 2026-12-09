@@ -382,6 +382,23 @@ pub fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+/// A CSS cubic-bezier(x1, y1, x2, y2) at `t` (0 to 1): the curve's x solved by bisection.
+pub fn bezier(c: [f32; 4], t: f32) -> f32 {
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let bez = |s: f32, a: f32, b: f32| 3.0 * (1.0 - s) * (1.0 - s) * s * a + 3.0 * (1.0 - s) * s * s * b + s * s * s;
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    for _ in 0..24 {
+        let mid = (lo + hi) / 2.0;
+        if bez(mid, c[0], c[2]) < t { lo = mid } else { hi = mid }
+    }
+    bez((lo + hi) / 2.0, c[1], c[3])
+}
+
 /// The standard easing of the design, cubic-bezier(0.2, 0, 0, 1), for colour and opacity.
 pub fn ease(t: f32) -> f32 {
     // (its ends exactly: nothing at the start, all at the end)

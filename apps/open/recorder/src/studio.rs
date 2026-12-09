@@ -85,9 +85,10 @@ pub fn row(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, titl
 /// The black key across the foot: the white dot of the record icon (a box of 32 drawn at 0.8,
 /// `--fp-keys-icon-scale`), 8, and the word in 15/20, the two centred together.
 #[allow(clippy::too_many_arguments)]
-pub fn record_key(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, word: &str, travel: f32, pressed: bool) {
+pub fn record_key(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, word: &str, travel: f32, pressed: impl Into<f32>) {
     let t = travel;
-    cv.round_rect(st::rect(x + t, y + t, w - 2.0 * t, h - 2.0 * t), st::KEY_RADIUS * fp::SCALE, if pressed { st::KEY_PRESSED } else { st::KEY });
+    // (9 Dec, item 38) its pressed black at once, fading back once let go (`Presses::tone`)
+    cv.round_rect(st::rect(x + t, y + t, w - 2.0 * t, h - 2.0 * t), st::KEY_RADIUS * fp::SCALE, st::pressed_fill(st::KEY, st::KEY_PRESSED, pressed));
     let style = Style { size: 15.0, line: 20.0, ..st::text_style() };
     let (side, gap) = (32.0, 8.0);
     let tw = if word.is_empty() { 0.0 } else { gap + f.width(style, word) };

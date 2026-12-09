@@ -788,15 +788,16 @@ impl Music {
 
     /// A dark key of a page (`.mx-key.is-dark`): 63 high, its mark and its words (14/20) centred.
     #[allow(clippy::too_many_arguments)]
-    fn s_key(&self, cv: &mut Canvas, x: f32, y: f32, w: f32, word: &str, mark: f32, pressed: bool, draw_mark: impl FnOnce(&mut Canvas, f32, f32, f32)) {
-        cv.round_rect(st::rect(x, y, w, KEY_H), KEY_RADIUS * SCALE, if pressed { KEY_PRESSED } else { KEY });
+    fn s_key(&self, cv: &mut Canvas, x: f32, y: f32, w: f32, word: &str, mark: f32, pressed: f32, draw_mark: impl FnOnce(&mut Canvas, f32, f32, f32)) {
+        // (9 Dec, item 38) its pressed black at once, fading back once let go (`tone`)
+        cv.round_rect(st::rect(x, y, w, KEY_H), KEY_RADIUS * SCALE, st::pressed_fill(KEY, KEY_PRESSED, pressed));
         let tw = self.k.f.width(body(), word);
         let left = x + (w - mark - 10.0 - tw) / 2.0;
         draw_mark(cv, left, y + (KEY_H - mark) / 2.0, mark);
         self.k.f.label(cv, body(), word, left + mark + 10.0, y + ((KEY_H - 20.0) / 2.0).round(), ON_KEY);
     }
 
-    fn s_ring_key(&self, cv: &mut Canvas, x: f32, y: f32, w: f32, word: &str, pressed: bool) {
+    fn s_ring_key(&self, cv: &mut Canvas, x: f32, y: f32, w: f32, word: &str, pressed: f32) {
         let t = self.seconds();
         self.s_key(cv, x, y, w, word, RING, pressed, |cv, left, top, side| {
             ring::draw(cv, left + side / 2.0, top + side / 2.0, side, ring::Mode::Hand, t, ON_KEY);
@@ -810,15 +811,27 @@ impl Music {
         self.st.boiling = !still();
     }
 
-    /// The fade above the foot, by the one rule of every foot (fp::studio::foot_edge: whole
-    /// until 28 over the window's foot, faded over 16, the last 12 plain), within the clip.
-    fn s_fade(cv: &mut Canvas, bottom: f32) {
-        fp::studio::foot_edge(cv, bottom);
+    /// (9 Dec, evening, the scroll edge: faceplate 3b48da0) the top of the highest thing at the
+    /// foot: the mini player, else the places; while the search's keyboard is up, the window's foot.
+    fn s_foot_top(&self, s: &Scene) -> f32 {
+        if self.up() > 0.0 {
+            self.s_window(s).1
+        } else if s.current.is_some() {
+            PLACES_Y - 4.0 - MINI_H
+        } else {
+            PLACES_Y
+        }
+    }
+
+    /// How far what scrolls runs down: on under the foot to the screen's bottom edge (the places
+    /// and the player float over it), but never under the search's keyboard.
+    fn s_low(&self, s: &Scene) -> f32 {
+        if self.up() > 0.0 { self.s_window(s).1 } else { 800.0 }
     }
 
     /// The root: the place in view, its name scrolling with it, the mini player, the places.
     fn s_root(&mut self, cv: &mut Canvas, s: &Scene) {
-        let (top, bottom) = self.s_window(s);
+        let (top, _) = self.s_window(s);
         // a pill shutting near the page's end leaves it shorter: the page keeps to its end as it
         // shrinks (as the browser keeps its scroll inside what there is), unless a finger or a
         // throw carries it
@@ -828,7 +841,8 @@ impl Music {
         }
         let off = fp::snap(self.scroll.offset());
         let clip = cv.clip();
-        cv.set_clip(clip.intersect(fp::bounds(0.0, top, 360.0, bottom - top)));
+        let low = self.s_low(s);
+        cv.set_clip(clip.intersect(fp::bounds(0.0, top, 360.0, low - top)));
         let shift = cv.shift_by(-fp::px(off));
         let f = &self.k.f;
         let name = if self.st.place == 0 { "Music" } else { "Tapes" };
@@ -842,13 +856,13 @@ impl Music {
         for (n, &(spot, x, y, w, h)) in page.spots.iter().enumerate() {
             let y = top + y - off;
             // (a pill's rows stand in its own box, drawn with it)
-            if y + h <= top || y >= bottom || matches!(spot, Spot::MakeGenre(_)) || (self.st.place == 0 && matches!(spot, Spot::Tape(_))) {
+            if y + h <= top || y >= low || matches!(spot, Spot::MakeGenre(_)) || (self.st.place == 0 && matches!(spot, Spot::Tape(_))) {
                 continue;
             }
-            let held = self.pressed == Some(Hit::Item(n));
+            let held = self.tone(Hit::Item(n));
             match spot {
                 Spot::Tape(t) => self.s_tape_row(cv, s, &all[t], x, y, held),
-                Spot::Make => self.s_ring_key(cv, x, y, w, "Make a mixtape", self.pressed == Some(Hit::Generate)),
+                Spot::Make => self.s_ring_key(cv, x, y, w, "Make a mixtape", self.tone(Hit::Generate)),
                 Spot::Favs => {
                     let key = page.spots.iter().position(|p| p.0 == Spot::FavPlay).is_some_and(|k| self.pressed == Some(Hit::Item(k)));
                     self.s_favs_row(cv, s, y, held, key);
@@ -877,8 +891,12 @@ impl Music {
             f.label_end(cv, body(), &genres.len().to_string(), X + W - GROUP_END, g, faint());
         }
         cv.set_shift_y(shift);
-        Self::s_fade(cv, bottom);
         cv.set_clip(clip);
+        // (the scroll edge) the ground under the status band once the page is scrolled, and over
+        // the last of what runs under the foot
+        let (head, foot) = st::edges(off, most);
+        st::head_edge(cv, top, st::HEAD_EDGE, head);
+        st::foot_edge(cv, self.s_foot_top(s), foot);
         if s.current.is_some() {
             self.s_mini(cv, s, PLACES_Y - 4.0 - MINI_H);
         }
@@ -918,8 +936,8 @@ impl Music {
 
     /// Favourites (`.mx-fav`): a row of the list, how many and how long, and the black heart key
     /// that plays them.
-    fn s_favs_row(&self, cv: &mut Canvas, s: &Scene, y: f32, held: bool, key: bool) {
-        let fill = if held { PRESSED } else { TILE };
+    fn s_favs_row(&self, cv: &mut Canvas, s: &Scene, y: f32, held: f32, key: bool) {
+        let fill = st::pressed_fill(TILE, PRESSED, held);
         cv.round_rect(st::rect(X, y, W, ROW_H), ROW_RADIUS * SCALE, fill);
         let favs = tapes::favorite_indices(s.tracks);
         let ms: u64 = favs.iter().map(|&i| s.tracks[i].duration_ms).sum();
@@ -935,12 +953,12 @@ impl Music {
     /// the name and how many tapes and titles, its sketch boiling, the chevron turned as far as
     /// it is open; under its head the tapes, a hairline between, and the agent's row.
     #[allow(clippy::too_many_arguments)]
-    fn s_pill(&mut self, cv: &mut Canvas, s: &Scene, page: &Page, g: usize, name: &str, all: &[tapes::Tape], y: f32, h: f32, open: f32, held: bool) {
+    fn s_pill(&mut self, cv: &mut Canvas, s: &Scene, page: &Page, g: usize, name: &str, all: &[tapes::Tape], y: f32, h: f32, open: f32, held: f32) {
         cv.round_rect(st::rect(X, y, W, h), ROW_RADIUS * SCALE, TILE);
-        if held {
-            cv.round_rect(st::rect(X, y, W, ROW_H), ROW_RADIUS * SCALE, PRESSED);
+        let fill = st::pressed_fill(TILE, PRESSED, held);
+        if held > 0.0 {
+            cv.round_rect(st::rect(X, y, W, ROW_H), ROW_RADIUS * SCALE, fill);
         }
-        let fill = if held { PRESSED } else { TILE };
         let mine: Vec<&tapes::Tape> = all.iter().filter(|t| t.genre == name).collect();
         let titles: usize = mine.iter().map(|t| t.tracks.len()).sum();
         let room = SKETCH_X - 14.0 - X - ROW_IN;
@@ -1000,8 +1018,8 @@ impl Music {
     }
 
     /// A title the search found (`.mx-row`, 64 high): its name over its tape, its length at the right.
-    fn s_found_row(&self, cv: &mut Canvas, t: &Track, y: f32, held: bool) {
-        let fill = if held { PRESSED } else { TILE };
+    fn s_found_row(&self, cv: &mut Canvas, t: &Track, y: f32, held: f32) {
+        let fill = st::pressed_fill(TILE, PRESSED, held);
         cv.round_rect(st::rect(X, y, W, FOUND_H), ROW_RADIUS * SCALE, fill);
         let length = time(t.duration_ms);
         let right = X + W - ROW_END;
@@ -1013,9 +1031,9 @@ impl Music {
     }
 
     /// A tape (`.mx-row`): its name, "genre · N tracks · M min", its picture at the right.
-    fn s_tape_row(&mut self, cv: &mut Canvas, s: &Scene, t: &tapes::Tape, x: f32, y: f32, held: bool) {
+    fn s_tape_row(&mut self, cv: &mut Canvas, s: &Scene, t: &tapes::Tape, x: f32, y: f32, held: f32) {
         let here = s.current.filter(|c| t.holds(c));
-        let fill = if held { PRESSED } else if here.is_some() { NOW } else { TILE };
+        let fill = st::pressed_fill(if here.is_some() { NOW } else { TILE }, PRESSED, held);
         cv.round_rect(st::rect(x, y, 360.0 - 2.0 * EDGE, ROW_H), ROW_RADIUS * SCALE, fill);
         let room = 360.0 - 2.0 * EDGE - IN - 21.0 - 44.0 - 16.0;
         words(&self.k.f, cv, &t.name, x + IN, y + 23.0, room, INK);
@@ -1118,20 +1136,20 @@ impl Music {
                 continue;
             }
             match spot {
-                Spot::Tape(t) => self.s_tape_row(cv, s, &all[t], x, y, self.pressed == Some(Hit::Item(n))),
+                Spot::Tape(t) => self.s_tape_row(cv, s, &all[t], x, y, self.tone(Hit::Item(n))),
                 Spot::Make => {
                     let word = self.s_make_word(s);
-                    self.s_ring_key(cv, x, y, w, &word, self.pressed == Some(Hit::Generate));
+                    self.s_ring_key(cv, x, y, w, &word, self.tone(Hit::Generate));
                     self.st.ringing = !still();
                 }
                 Spot::PlayAll => {
-                    self.s_key(cv, x, y, w, "Play", 20.0, self.pressed == Some(Hit::PlayAll), |cv, left, top, side| fp::icon(cv, "play", left, top, side, ON_KEY));
+                    self.s_key(cv, x, y, w, "Play", 20.0, self.tone(Hit::PlayAll), |cv, left, top, side| fp::icon(cv, "play", left, top, side, ON_KEY));
                 }
                 Spot::Track(row) => {
                     let Some(&i) = s.filtered.get(row) else { continue };
                     let t = &s.tracks[i];
                     let now = s.current.is_some_and(|c| c.id == t.id);
-                    let fill = if self.pressed == Some(Hit::Row(row)) { PRESSED } else if now { NOW } else { TILE };
+                    let fill = st::pressed_fill(if now { NOW } else { TILE }, PRESSED, self.tone(Hit::Row(row)));
                     cv.round_rect(st::rect(x, y, w, h), ROW_RADIUS * SCALE, fill);
                     let length = time(t.duration_ms);
                     let right = x + w - 21.0;
@@ -1149,8 +1167,10 @@ impl Music {
             }
         }
         cv.set_shift_y(shift);
-        Self::s_fade(cv, bottom);
         cv.set_clip(clip);
+        // (the scroll edge) under the pinned back key's band once the page is scrolled; no foot
+        let (head, _) = st::edges(off, self.s_most_scroll(s));
+        st::head_edge(cv, top, fp::interactions::scroll_edge::head::UNDER, head);
         self.s_round(cv, "chevron-left", Hit::Back);
     }
 

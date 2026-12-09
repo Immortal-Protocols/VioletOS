@@ -57,7 +57,7 @@ pub const PAGE_TOP: f32 = 146.0;
 const BACK: (f32, f32, f32) = (12.0, 38.0, 44.0);
 /// The key at the foot: 63 high, 19 corner, black.
 pub const KEY_H: f32 = 63.0;
-/// The window's foot stands 4 above the key (what scrolls fades over it by fp::studio::foot_edge).
+/// The window's foot stands 4 above the key (what scrolls runs on under it: fp::studio::foot_edge).
 pub const FADE_GAP: f32 = 4.0;
 /// A page without a key at its foot: its window ends 16 above the bottom edge.
 pub const PAGE_FOOT: f32 = 16.0;
@@ -124,12 +124,18 @@ pub fn list_height(f: &Typography, label: bool, rows: &[Row]) -> f32 {
 /// Draw a list at `y`: its name, its rows. Returns the top of each row and the foot of the
 /// last; `pressed` is the row under the finger.
 pub fn list(cv: &mut Canvas, f: &Typography, y: f32, label: Option<&str>, rows: &[Row], pressed: Option<usize>) -> Vec<f32> {
+    list_toned(cv, f, y, label, rows, |i| if pressed == Some(i) { 1.0 } else { 0.0 })
+}
+
+/// The same with each row's press as it stands (9 Dec, item 38: `tone(i)` how much of its
+/// pressed grey row `i` shows: all at once under the finger, fading back once let go).
+pub fn list_toned(cv: &mut Canvas, f: &Typography, y: f32, label: Option<&str>, rows: &[Row], tone: impl Fn(usize) -> f32) -> Vec<f32> {
     if let Some(label) = label {
         st::words(cv, f, label, X + LABEL_IN, y + LABEL_TOP, W - 2.0 * LABEL_IN, ink_2());
     }
     let tops = row_tops(f, y, label.is_some(), rows);
     for (i, r) in rows.iter().enumerate() {
-        row(cv, f, tops[i], r, pressed == Some(i));
+        row(cv, f, tops[i], r, tone(i));
     }
     tops
 }
@@ -151,9 +157,9 @@ pub fn row_tops(f: &Typography, y: f32, label: bool, rows: &[Row]) -> Vec<f32> {
 
 /// One row: a tile, its icon and words 26 in, its caption under its name, its value and what
 /// ends it (a chevron, a check, the soft switch) at its right. Returns its height.
-pub fn row(cv: &mut Canvas, f: &Typography, y: f32, r: &Row, pressed: bool) -> f32 {
+pub fn row(cv: &mut Canvas, f: &Typography, y: f32, r: &Row, pressed: impl Into<f32>) -> f32 {
     let h = row_height(f, r);
-    st::tile(cv, X, y, W, h, if pressed { st::PRESSED } else { fp::b().key });
+    st::tile(cv, X, y, W, h, st::pressed_fill(fp::b().key, st::PRESSED, pressed));
     let (first, second) = if r.disabled { (fp::b().ink_4, fp::b().ink_4) } else { (ink(), ink_2()) };
     let mut left = X + IN;
     if let Some(name) = r.icon {
@@ -379,16 +385,22 @@ pub fn quiet(cv: &mut Canvas, f: &Typography, y: f32, label: &str, line: &str) {
 }
 
 /// The dark key at the foot, "Add a setting", the agent's ring before its word.
-pub fn foot_key(cv: &mut Canvas, f: &Typography, y: f32, word: &str, pressed: bool, t: f64) {
+pub fn foot_key(cv: &mut Canvas, f: &Typography, y: f32, word: &str, pressed: impl Into<f32>, t: f64) {
     st::key(cv, f, X, y, W, KEY_H, word, true, pressed, RING, |cv, x, top, side, ink| {
         fp::ring::draw(cv, x + side / 2.0, top + side / 2.0, side, fp::ring::Mode::Hand, t, ink);
     });
 }
 
-/// What scrolls fades out into the page above `bottom` by the one rule of every foot
-/// (fp::studio::foot_edge: whole until 28 over it, faded over 16, the last 12 plain).
-pub fn fade(cv: &mut Canvas, bottom: f32) {
-    fp::studio::foot_edge(cv, bottom);
+/// (9 Dec, evening, items 40 and 8; faceplate 3b48da0 interactions.scrollEdge) the scroll edges of
+/// a page scrolled `off` of `max`: the ground under the band or the pinned head where what scrolls
+/// is first seen (`reach`), and over the last of what runs on under the key at the foot (`foot`: its
+/// top), each only while something is under it.
+pub fn edges(cv: &mut Canvas, reach: f32, foot: Option<f32>, off: f32, max: f32) {
+    let (head, low) = st::edges(off, max);
+    st::head_edge_at(cv, reach, head);
+    if let Some(top) = foot {
+        st::foot_edge(cv, top, low);
+    }
 }
 
 // ------------------------------------------------ the pages drawn on their own (Wi-Fi, Bluetooth, Updates)

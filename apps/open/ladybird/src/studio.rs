@@ -235,10 +235,13 @@ pub fn page_rect() -> Rect {
 /// The status bar's rows over the page's first (device px).
 pub const INSET: i32 = 72;
 
-/// The soft edge over the bar, drawn by the compositor over the page's view `r` each frame it
-/// shows it (fp::studio::foot_edge: the iPhone's, 44 over the bar).
+/// The scroll edge over the bar, drawn by the compositor over the page's view `r` each frame it
+/// shows it (faceplate 3b48da0 interactions.scrollEdge): the page cannot run on under the bar, so
+/// the ground comes in along the foot's profile over the 96 over the view's foot, full there (the
+/// span the edge has over the places: 28 over them to the screen's bottom edge).
 pub fn edge(c: &mut Canvas, r: Rect) {
-    st::foot_edge(c, r.y1 as f32 / fp::SCALE);
+    let foot = r.y1 as f32 / fp::SCALE;
+    st::foot_edge_between(c, foot - (st::FOOT_EDGE + st::FOOT_BOTTOM + st::PLACES_H), foot, 1.0);
 }
 
 // ---------------------------------------------------------------- drawing

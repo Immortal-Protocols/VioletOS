@@ -122,9 +122,9 @@ pub fn group(cv: &mut Canvas, f: &Typography, text: &str, see_all: bool, top: f3
 /// A row: a tile 344 × `h` at (8, y), its first line 24 below its top, its second under it in
 /// `second_ink`; the right `trail` points kept free for what stands there (a picture, a key).
 #[allow(clippy::too_many_arguments)]
-pub fn row(cv: &mut Canvas, f: &Typography, y: f32, h: f32, first: &str, second: &str, second_ink: Color, trail: f32, pressed: bool) {
+pub fn row(cv: &mut Canvas, f: &Typography, y: f32, h: f32, first: &str, second: &str, second_ink: Color, trail: f32, pressed: impl Into<f32>) {
     let w = 360.0 - 2.0 * EDGE;
-    tile(cv, EDGE, y, w, h, if pressed { PRESSED } else { TILE });
+    tile(cv, EDGE, y, w, h, pressed_fill(TILE, PRESSED, pressed));
     let lines = if second.is_empty() { 1.0 } else { 2.0 };
     let top = y + ((h - 20.0 * lines) / 2.0).round();
     let room = w - IN - trail - 8.0;
@@ -137,13 +137,8 @@ pub fn row(cv: &mut Canvas, f: &Typography, y: f32, h: f32, first: &str, second:
 /// A key: the dark one (the key that does it) or a tile; its word centred, after a mark of
 /// `mark` points when there is one (`draw_mark` draws it in the box given).
 #[allow(clippy::too_many_arguments)]
-pub fn key(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, word: &str, dark: bool, pressed: bool, mark: f32, draw_mark: impl FnOnce(&mut Canvas, f32, f32, f32, Color)) {
-    let (fill, ink) = match (dark, pressed) {
-        (true, false) => (KEY, ON_KEY),
-        (true, true) => (KEY_PRESSED, ON_KEY),
-        (false, false) => (TILE, INK),
-        (false, true) => (PRESSED, INK),
-    };
+pub fn key(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, word: &str, dark: bool, pressed: impl Into<f32>, mark: f32, draw_mark: impl FnOnce(&mut Canvas, f32, f32, f32, Color)) {
+    let (fill, ink) = if dark { (pressed_fill(KEY, KEY_PRESSED, pressed), ON_KEY) } else { (pressed_fill(TILE, PRESSED, pressed), INK) };
     cv.round_rect(rect(x, y, w, h), KEY_RADIUS * SCALE, fill);
     let style = super::Style { size: 15.0, line: 20.0, ..text_style() };
     let tw = f.width(style, word);
@@ -189,94 +184,106 @@ pub fn search(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, placehold
     self::words(cv, f, words_, x + 46.0, y + 16.0, w - 60.0, ink);
 }
 
-/// (9 Dec, the owner: "the edge above the Genres/Tapes still reaches into the screen as a linear
-/// white gradient overlay, which sucks"; faceplate 452dbc0 `interactions.softEdge2`, os/looks.css)
-/// One rule for every foot in Studio: the iPhone's soft scroll edge. What scrolls in a window whose
-/// foot is at `bottom` is not washed out; over its last `HEIGHT` px it is blurred (a 6 px blur, as
-/// two box passes of 15 device px each way), the blur mixed in more the nearer the foot (`MIX` at 0,
-/// 1/3, 2/3 and all of the way up), under a light tint of the ground (`TINT`). What lies under
-/// `bottom` is read as the ground, so the content's own end is soft. Within the canvas's clip.
-pub fn foot_edge(cv: &mut Canvas, bottom: f32) {
-    use super::interactions::soft_edge2::{HEIGHT, MIX, TINT};
-    const R: i32 = 15; // device px, each box pass
-    let clip = cv.clip();
-    let (y0, y2) = (d(bottom - HEIGHT).max(clip.y0), d(bottom).min(clip.y1));
-    if y2 <= y0 || clip.x1 <= clip.x0 {
+/// (9 Dec, evening, items 40, 23 and 8; the owner: "a white background edge, then a gradient that
+/// blurs only very slightly … we still got the hard edge. What I want: the Leaderboard/Built thing at
+/// the bottom, and below that a progressive blur or a progressive fade … look at Apple"; faceplate
+/// 3b48da0 interactions.scrollEdge, os/scrolledge.js) THE SCROLL EDGE, iOS 27's soft scroll edge.
+/// What scrolls runs on under the foot to the screen's bottom edge (an application draws it there,
+/// unclipped by its foot) and the places, the player and the keys float over it, nothing behind
+/// them. Over the last of it the page's ground comes in along iOS's own profile
+/// (`scroll_edge::foot::CURVE`, flat where it begins and at the edge: no row shows either), from
+/// `OVER` over `top` (the top of the highest thing at the foot) down to the screen's bottom edge, by
+/// `k` (0 when nothing more is under it: `edges`). A blend a pixel, no blur; within the canvas's
+/// clip. Draw it after what scrolls and before the foot.
+pub fn foot_edge(cv: &mut Canvas, top: f32, k: f32) {
+    use super::interactions::scroll_edge::foot::OVER;
+    let bottom = cv.h as f32 / SCALE;
+    foot_edge_between(cv, top - OVER, bottom, k);
+}
+
+/// The foot's edge over a view that cannot run on under its foot (a web page that ends at the
+/// bar): the same profile from `from` to `to`, the ground full at `to`.
+pub fn foot_edge_between(cv: &mut Canvas, from: f32, to: f32, k: f32) {
+    use super::interactions::scroll_edge::foot::{CURVE, DEPTH};
+    ground_band(cv, from, to, &CURVE, DEPTH * k);
+}
+
+/// The same at the top of what scrolls, under the status band (`top` 0, `height`
+/// `scroll_edge::head::HEIGHT`) or under a pinned head (`top` its foot, `height` `UNDER`): the
+/// ground full at `top`, gone `height` under it, by `k` (0 at rest, at the top of the page).
+pub fn head_edge(cv: &mut Canvas, top: f32, height: f32, k: f32) {
+    use super::interactions::scroll_edge::head::{CURVE, DEPTH};
+    ground_band(cv, top + height, top, &CURVE, DEPTH * k);
+}
+
+/// The head's edge where what scrolls is first seen, `reach` down the screen: under the status
+/// band alone (a page that scrolls as one) it runs on to `HEAD_EDGE`; under a pinned head (a name,
+/// a search field, a back key) `scroll_edge::head::UNDER` past its foot. Full at `reach`, so the
+/// cut there is never seen.
+pub fn head_edge_at(cv: &mut Canvas, reach: f32, k: f32) {
+    use super::interactions::scroll_edge::head::{HEIGHT, UNDER};
+    head_edge(cv, reach, if reach < HEIGHT - UNDER { HEIGHT - reach } else { UNDER }, k);
+}
+
+/// How much each edge shows for a page scrolled `off` of `max`: (the head's, the foot's). An edge
+/// shows only while something is under it, coming in over `scroll_edge::APPEARS` of scrolling.
+pub fn edges(off: f32, max: f32) -> (f32, f32) {
+    use super::interactions::scroll_edge::APPEARS;
+    ((off / APPEARS).clamp(0.0, 1.0), ((max - off) / APPEARS).clamp(0.0, 1.0))
+}
+
+/// The share of the ground at `u` along a curve of stops, straight lines between them.
+pub fn edge_share(curve: &[(f32, f32)], u: f32) -> f32 {
+    let u = u.clamp(0.0, 1.0);
+    for w in curve.windows(2) {
+        let ((a, va), (b, vb)) = (w[0], w[1]);
+        if u <= b {
+            return va + (vb - va) * (u - a) / (b - a).max(1e-6);
+        }
+    }
+    curve.last().map_or(0.0, |c| c.1)
+}
+
+/// The ground laid over the rows from `from` (u = 0, logical) to `to` (u = 1, the edge), a row's
+/// share `depth` × the curve at its middle; within the clip.
+fn ground_band(cv: &mut Canvas, from: f32, to: f32, curve: &[(f32, f32)], depth: f32) {
+    if depth <= 0.0 {
         return;
     }
-    // (9 Dec, "a random blurred square sometimes appears") the blur reads the whole width of the
-    // canvas, whatever the clip: read only within a partial redraw's clip it clamped at the clip's
-    // sides and differed from the rows round it, a square. It writes only within the clip.
-    let (x0, x1) = (0usize, cv.w);
-    let (cx0, cx1) = (clip.x0.max(0) as usize, (clip.x1.max(0) as usize).min(cv.w));
-    let w = x1 - x0;
-    // the source: the rows the blur reads, 2R over and under, the ground under `bottom`
-    let (s0, s1) = (y0 - 2 * R, y2 + 2 * R);
-    let rows = (s1 - s0) as usize;
-    let mut buf = vec![[0f32; 3]; rows * w];
-    for r in 0..rows {
-        let y = s0 + r as i32;
-        for x in 0..w {
-            let c = if y >= d(bottom) || y < 0 || y >= cv.h as i32 { GROUND } else { cv.px[y as usize * cv.w + x0 + x] };
-            buf[r * w + x] = [((c >> 16) & 255) as f32, ((c >> 8) & 255) as f32, (c & 255) as f32];
-        }
+    let clip = cv.clip();
+    let (a, b) = (from * SCALE, to * SCALE);
+    let (y0, y1) = ((a.min(b).floor() as i32).max(clip.y0).max(0), (a.max(b).ceil() as i32).min(clip.y1).min(cv.h as i32));
+    let (x0, x1) = (clip.x0.max(0) as usize, (clip.x1.max(0) as usize).min(cv.w));
+    if y1 <= y0 || x1 <= x0 {
+        return;
     }
-    let mut tmp = buf.clone();
-    let boxh = |src: &Vec<[f32; 3]>, dst: &mut Vec<[f32; 3]>| {
-        for r in 0..rows {
-            let mut acc = [0f32; 3];
-            let at = |x: i32| src[r * w + x.clamp(0, w as i32 - 1) as usize];
-            for k in -R..=R { let p = at(k); for c in 0..3 { acc[c] += p[c]; } }
-            for x in 0..w as i32 {
-                for c in 0..3 { dst[r * w + x as usize][c] = acc[c] / (2 * R + 1) as f32; }
-                let (a, b) = (at(x + R + 1), at(x - R));
-                for c in 0..3 { acc[c] += a[c] - b[c]; }
-            }
+    let g = [((GROUND >> 16) & 255) as i32, ((GROUND >> 8) & 255) as i32, (GROUND & 255) as i32];
+    for y in y0..y1 {
+        let u = (y as f32 + 0.5 - a) / (b - a);
+        let w = (depth * edge_share(curve, u) * 256.0).round() as i32;
+        if w <= 0 {
+            continue;
         }
-    };
-    let boxv = |src: &Vec<[f32; 3]>, dst: &mut Vec<[f32; 3]>| {
-        for x in 0..w {
-            let mut acc = [0f32; 3];
-            let at = |r: i32| src[r.clamp(0, rows as i32 - 1) as usize * w + x];
-            for k in -R..=R { let p = at(k); for c in 0..3 { acc[c] += p[c]; } }
-            for r in 0..rows as i32 {
-                for c in 0..3 { dst[r as usize * w + x][c] = acc[c] / (2 * R + 1) as f32; }
-                let (a, b) = (at(r + R + 1), at(r - R));
-                for c in 0..3 { acc[c] += a[c] - b[c]; }
-            }
+        let row = &mut cv.px[y as usize * cv.w + x0..y as usize * cv.w + x1];
+        if w >= 256 {
+            row.fill(GROUND);
+            continue;
         }
-    };
-    boxh(&buf, &mut tmp); boxh(&tmp, &mut buf); boxv(&buf, &mut tmp); boxv(&tmp, &mut buf);
-    let span = HEIGHT * super::SCALE;
-    let ramp = |stops: &[f32; 4], t: f32| { // t: 0 at the foot, 1 at the top of the edge
-        let u = (t * 3.0).clamp(0.0, 3.0);
-        let i = (u as usize).min(2);
-        stops[i] + (stops[i + 1] - stops[i]) * (u - i as f32)
-    };
-    let g = [((GROUND >> 16) & 255) as f32, ((GROUND >> 8) & 255) as f32, (GROUND & 255) as f32];
-    for y in y0..y2 {
-        let t = ((d(bottom) - y) as f32 - 0.5) / span;
-        let (m, tint) = (ramp(&MIX, t), ramp(&TINT, t));
-        let r = (y - s0) as usize;
-        let row = y as usize * cv.w;
-        for x in cx0..cx1 {
-            let c = cv.px[row + x];
-            let src = [((c >> 16) & 255) as f32, ((c >> 8) & 255) as f32, (c & 255) as f32];
-            let bl = buf[r * w + x];
-            let mut out = 0xFF00_0000u32;
-            for (k, sh) in [16u32, 8, 0].iter().enumerate() {
-                let v = src[k] + (bl[k] - src[k]) * m;
-                let v = v + (g[k] - v) * tint;
-                out |= (v.round().clamp(0.0, 255.0) as u32) << sh;
-            }
-            cv.px[row + x] = out;
+        for p in row.iter_mut() {
+            let c = *p;
+            let (r, gg, bb) = (((c >> 16) & 255) as i32, ((c >> 8) & 255) as i32, (c & 255) as i32);
+            let r = r + (((g[0] - r) * w) >> 8);
+            let gg = gg + (((g[1] - gg) * w) >> 8);
+            let bb = bb + (((g[2] - bb) * w) >> 8);
+            *p = 0xFF00_0000 | ((r as u32) << 16) | ((gg as u32) << 8) | bb as u32;
         }
     }
 }
 
-/// How far over the foot of what scrolls the foot's edge reaches (`foot_edge`): above it nothing
-/// is touched.
-pub const FOOT_EDGE: f32 = super::interactions::soft_edge2::HEIGHT;
+/// How far over the top of the foot its edge reaches (`foot_edge`): above it nothing is touched.
+pub const FOOT_EDGE: f32 = super::interactions::scroll_edge::foot::OVER;
+/// How far under the screen's top the head's edge reaches (`head_edge`).
+pub const HEAD_EDGE: f32 = super::interactions::scroll_edge::head::HEIGHT;
 
 /// A fade from the page into what stands at the foot (`fp-screen window`: no hard edge above a
 /// bottom bar): the rows above `y` dissolve into white over `h` points.
@@ -302,8 +309,15 @@ pub fn check(cv: &mut Canvas, cx: f32, cy: f32) {
 }
 
 /// A round key 44 across (back, a tool): grey, its picture in ink.
-pub fn round_key(cv: &mut Canvas, x: f32, y: f32, pressed: bool) {
-    cv.circle((x + 22.0) * SCALE, (y + 22.0) * SCALE, 22.0 * SCALE, if pressed { PRESSED } else { TILE });
+pub fn round_key(cv: &mut Canvas, x: f32, y: f32, pressed: impl Into<f32>) {
+    cv.circle((x + 22.0) * SCALE, (y + 22.0) * SCALE, 22.0 * SCALE, pressed_fill(TILE, PRESSED, pressed));
+}
+
+/// (9 Dec, item 38; faceplate 3b48da0 interactions.press) A part's fill under a finger: `pressed`
+/// is held or not (a bool), or how much of its press still shows as it fades back
+/// (`parts::Presses::tone`, `parts::Fading::tone`: all of it at once, back over 0.25 s).
+pub fn pressed_fill(rest: Color, pressed: Color, tone: impl Into<f32>) -> Color {
+    super::parts::toned(rest, pressed, tone.into())
 }
 
 /// Ink at a share between the tile's name grey and black (Home's pictures in Studio).
@@ -314,4 +328,55 @@ pub fn picture_ink() -> Color {
 /// A whole-device-pixel position for a part carried by a spring.
 pub fn at(v: f32) -> f32 {
     snap(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The column down a page of black under each edge, at full strength.
+    fn column(head: bool) -> Vec<u32> {
+        let mut cv = Canvas::new(720, 1600);
+        cv.fill(Rect::new(0, 0, 720, 1600), INK);
+        if head {
+            head_edge(&mut cv, 0.0, HEAD_EDGE, 1.0);
+        } else {
+            foot_edge(&mut cv, 732.0, 1.0); // the places' top
+        }
+        (0..1600).map(|y| cv.px[y * 720 + 360] & 255).collect()
+    }
+
+    /// (items 40 and 8: "no hard edge") On black, the worst case, no row of the scroll edge stands
+    /// out from its neighbours: the ground comes in by at most a few levels a device row, and the
+    /// rows where an edge begins differ from the untouched page by at most one level.
+    #[test]
+    fn scroll_edges_have_no_line() {
+        let foot = column(false);
+        let start = ((732.0 - FOOT_EDGE) * SCALE) as usize;
+        assert!(foot[..start].iter().all(|&v| v == 0), "nothing above the edge is touched");
+        assert!(foot[start] <= 1 && foot[start + 1] <= 1, "where the foot's edge begins: {:?}", &foot[start..start + 4]);
+        assert!(foot[1599] >= 254, "the ground at the screen's bottom edge: {}", foot[1599]);
+        let steps = foot.windows(2).map(|w| w[1] as i32 - w[0] as i32).collect::<Vec<_>>();
+        assert!(steps.iter().all(|&s| (0..=3).contains(&s)), "the foot rises smoothly: {:?}", steps.iter().max());
+        // the slope itself never jumps (a jump in slope is the line the eye finds in a gradient)
+        let bends = steps.windows(9).map(|w| (w[8] - w[0]).abs()).max().unwrap();
+        assert!(bends <= 2, "the foot's slope bends softly: {bends}");
+        let head = column(true);
+        let end = (HEAD_EDGE * SCALE) as usize;
+        assert!(head[end..].iter().all(|&v| v == 0), "nothing under the head's edge is touched");
+        assert!(head[end - 1] <= 1 && head[end - 2] <= 1, "where the head's edge ends: {:?}", &head[end - 4..end]);
+        assert!(head[0] >= 254, "the ground at the screen's top edge: {}", head[0]);
+        let steps = head.windows(2).map(|w| w[0] as i32 - w[1] as i32).collect::<Vec<_>>();
+        assert!(steps.iter().all(|&s| (0..=5).contains(&s)), "the head falls smoothly: {:?}", steps.iter().max());
+    }
+
+    /// An edge shows only while something is under it, and comes in over `APPEARS` of scrolling.
+    #[test]
+    fn edges_show_only_with_something_under_them() {
+        assert_eq!(edges(0.0, 400.0), (0.0, 1.0));
+        assert_eq!(edges(400.0, 400.0), (1.0, 0.0));
+        assert_eq!(edges(12.0, 400.0).0, 0.5);
+        assert_eq!(edges(0.0, 0.0), (0.0, 0.0));
+        assert_eq!(edges(-30.0, 400.0).0, 0.0); // pulled past the top
+    }
 }

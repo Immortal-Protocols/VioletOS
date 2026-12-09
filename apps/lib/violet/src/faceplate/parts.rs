@@ -87,6 +87,85 @@ pub fn back_moving(cv: &mut Canvas, pressed: bool, travel: f32) {
 #[derive(Default, Debug)]
 pub struct Presses {
     keys: std::cell::RefCell<Vec<(u64, super::spring::Motion)>>,
+    /// (9 Dec, item 38) each key's pressed tone: held (None), or let go at that instant
+    tones: std::cell::RefCell<Vec<(u64, Option<std::time::Instant>)>>,
+}
+
+/// (9 Dec, item 38; the owner: "add to buttons a nice physical feel when you press them, like
+/// Apple's iOS buttons"; faceplate 3b48da0 interactions.press) How much of its pressed tone a key
+/// let go `since` ago still shows: UIButton's release, 0.25 s on ease-in-out (iOS 27.0 UIKitCore:
+/// -[UIButtonConfigurationVisualProvider _animateContentIfNeededWithBlock:], never on touch-down).
+pub fn released(since: std::time::Duration) -> f32 {
+    use super::interactions::press::{CURVE, UP};
+    1.0 - super::spring::bezier(CURVE, since.as_secs_f32() / UP)
+}
+
+/// (9 Dec, item 38) The press of a screen that keeps the key under the finger as
+/// `pressed: Option<H>` (Studio's pages): shown its key each time it draws (`see`), it gives each
+/// key its tone (`tone`: 1 held, fading back over `press::UP` once let go, as `Presses::tone`), and
+/// asks for frames while one fades (`moving`).
+pub struct Fading<H> {
+    held: std::cell::Cell<Option<H>>,
+    gone: std::cell::Cell<Option<(H, std::time::Instant)>>,
+}
+
+impl<H: Copy + std::fmt::Debug> std::fmt::Debug for Fading<H> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Fading").field("held", &self.held.get()).field("gone", &self.gone.get()).finish()
+    }
+}
+
+impl<H: Copy> Default for Fading<H> {
+    fn default() -> Self {
+        Fading { held: std::cell::Cell::new(None), gone: std::cell::Cell::new(None) }
+    }
+}
+
+impl<H: Copy + PartialEq> Fading<H> {
+    /// The key held now (None: no finger on a key). A key let go since the last time begins to
+    /// fade from this frame.
+    pub fn see(&self, held: Option<H>) {
+        let was = self.held.get();
+        if was != held {
+            if let Some(was) = was {
+                self.gone.set(Some((was, crate::frame::time())));
+            }
+            self.held.set(held);
+        }
+    }
+
+    /// How much of its pressed tone key `h` shows now, 0 to 1.
+    pub fn tone(&self, h: H) -> f32 {
+        if self.held.get() == Some(h) {
+            return 1.0;
+        }
+        match self.gone.get() {
+            Some((g, at)) if g == h => released(crate::frame::time().saturating_duration_since(at)).max(0.0),
+            _ => 0.0,
+        }
+    }
+
+    /// A key is still fading back.
+    pub fn moving(&self) -> bool {
+        self.gone.get().is_some_and(|(_, at)| released(crate::frame::time().saturating_duration_since(at)) > 0.0)
+    }
+
+    /// Nothing fades (the screen went, or was entered anew).
+    pub fn clear(&self) {
+        self.held.set(None);
+        self.gone.set(None);
+    }
+}
+
+/// A colour `tone` of the way from `rest` to `pressed` (a key's fill as its press fades).
+pub fn toned(rest: Color, pressed: Color, tone: f32) -> Color {
+    if tone <= 0.0 {
+        rest
+    } else if tone >= 1.0 {
+        pressed
+    } else {
+        crate::mix(rest, pressed, tone)
+    }
 }
 
 impl Presses {
@@ -120,6 +199,35 @@ impl Presses {
         press::TRAVEL * at.clamp(0.0, 1.2)
     }
 
+    /// How much of its pressed tone key `id` shows now, 0 to 1 (its fill is `toned(rest,
+    /// pressed, tone)`): all of it at once while held (no fade on the way down: the finger must
+    /// see it under it); let go, it fades back over `press::UP` on `press::CURVE`, as UIButton's.
+    /// Asked for while drawing, with `travel`; `moving` asks for frames while it fades.
+    pub fn tone(&self, id: u64, held: bool) -> f32 {
+        let now = crate::frame::time();
+        let mut tones = self.tones.borrow_mut();
+        let at = tones.iter().position(|(k, _)| *k == id);
+        match (held, at) {
+            (true, Some(i)) => {
+                tones[i].1 = None;
+                1.0
+            }
+            (true, None) => {
+                tones.push((id, None));
+                1.0
+            }
+            (false, Some(i)) => {
+                let since = now.saturating_duration_since(*tones[i].1.get_or_insert(now));
+                let v = released(since);
+                if v <= 0.0 {
+                    tones.remove(i);
+                }
+                v.max(0.0)
+            }
+            (false, None) => 0.0,
+        }
+    }
+
     /// A key is still on its way down or back. Each is stepped here too, so a key that is no
     /// longer drawn (its page went while it moved) still comes to rest and stops asking for
     /// frames.
@@ -132,7 +240,10 @@ impl Presses {
             m.advance(now, &spring::PRESS, 0.001);
         }
         keys.retain(|(_, m)| m.moving() || m.value != 0.0);
-        keys.iter().any(|(_, m)| m.moving())
+        // (a tone fading back asks for frames until it is gone)
+        let mut tones = self.tones.borrow_mut();
+        tones.retain(|(_, at)| at.is_none_or(|at| released(now.saturating_duration_since(at)) > 0.0));
+        keys.iter().any(|(_, m)| m.moving()) || tones.iter().any(|(_, at)| at.is_some())
     }
 
     /// No finger holds a key: every key still down, drawn or not, comes back from where it is
@@ -152,6 +263,10 @@ impl Presses {
             }
         }
         keys.retain(|(_, m)| m.moving() || m.value != 0.0);
+        // every tone still held fades back from now
+        for (_, at) in self.tones.borrow_mut().iter_mut() {
+            at.get_or_insert(now);
+        }
     }
 
     /// Every key at rest at once: for keys no one will see come back (the application went
@@ -159,6 +274,7 @@ impl Presses {
     /// already shows the key at rest.
     pub fn clear(&self) {
         self.keys.borrow_mut().clear();
+        self.tones.borrow_mut().clear();
     }
 
     /// Each key still on its way down or back, by its id (for a screen that draws only what
@@ -186,9 +302,9 @@ pub fn square_key(cv: &mut Canvas, x: f32, y: f32, name: &str, pressed: bool) {
 }
 
 /// The same key gone down `travel` (from `Presses::travel`: on the spring `press`).
-pub fn square_key_moving(cv: &mut Canvas, x: f32, y: f32, name: &str, pressed: bool, travel: f32) {
+pub fn square_key_moving(cv: &mut Canvas, x: f32, y: f32, name: &str, pressed: impl Into<f32>, travel: f32) {
     let side = size::CONTROL_SM;
-    super::plate(cv, bounds(x + travel, y + travel, side - 2.0 * travel, side - 2.0 * travel), if pressed { b().key_pressed } else { b().key });
+    super::plate(cv, bounds(x + travel, y + travel, side - 2.0 * travel, side - 2.0 * travel), toned(b().key, b().key_pressed, pressed.into()));
     let small = size::ICON_XS * (side - 2.0 * travel) / side;
     icon(cv, name, x + (side - small) / 2.0, y + (side - small) / 2.0, small, b().ink_1);
 }
@@ -746,7 +862,20 @@ pub enum Tone {
 }
 
 /// The fill and the print of a key in a tone.
-pub fn key_tones(tone: Tone, pressed: bool) -> (Option<Color>, Color) {
+pub fn key_tones(tone: Tone, pressed: impl Into<f32>) -> (Option<Color>, Color) {
+    // (9 Dec, item 38) `pressed` held or not, or how much of the press still shows as it fades
+    // back (`Presses::tone`): the fill on the way between the two
+    let p: f32 = pressed.into();
+    let (rest, down) = (key_tones_at(tone, false), key_tones_at(tone, true));
+    let fill = match (rest.0, down.0) {
+        (Some(a), Some(b)) => Some(toned(a, b, p)),
+        (None, Some(b)) if p > 0.0 => Some(toned(g().chassis, b, p)),
+        (a, _) => a,
+    };
+    (fill, if p >= 0.5 { down.1 } else { rest.1 })
+}
+
+fn key_tones_at(tone: Tone, pressed: bool) -> (Option<Color>, Color) {
     let bx = b();
     match (tone, pressed) {
         (Tone::Key, false) => (Some(bx.key), bx.ink_1),
@@ -1061,7 +1190,7 @@ pub fn grain_surface(cv: &mut Canvas, frame: Rect, radius: f32, accent: Color, s
 /// `accent_surface`, pressed or not (in the reference the grain lies over the pressed tone too:
 /// a pressed accent key shows its travel). An application that draws its own key with
 /// `key_tones` takes its plate from here.
-pub fn key_plate(cv: &mut Canvas, frame: Rect, tone: Tone, pressed: bool) {
+pub fn key_plate(cv: &mut Canvas, frame: Rect, tone: Tone, pressed: impl Into<f32>) {
     let (fill, _) = key_tones(tone, pressed);
     match (tone, fill) {
         (Tone::Accent, _) if grained() => accent_surface(cv, frame, look().corner.key * SCALE, grain_step()),
@@ -1083,7 +1212,8 @@ pub fn key(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, word
 /// The same key gone down `travel` (from `Presses::travel`: on the spring `press`), what is
 /// on it shrinking with it.
 #[allow(clippy::too_many_arguments)]
-pub fn key_moving(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, word: &str, glyph: Option<&str>, tone: Tone, pressed: bool, travel: f32) {
+pub fn key_moving(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, word: &str, glyph: Option<&str>, tone: Tone, pressed: impl Into<f32>, travel: f32) {
+    let pressed: f32 = pressed.into();
     let ink = key_tones(tone, pressed).1;
     key_plate(cv, bounds(x + travel, y + travel, w - 2.0 * travel, h - 2.0 * travel), tone, pressed);
     // what the key is (its style, its icon's size) is decided at rest; pressed, all of it is
@@ -1138,7 +1268,8 @@ pub fn large_key(cv: &mut Canvas, f: &Typography, frame: (f32, f32, f32, f32), w
 /// The same large key gone down `travel` (from `Presses::travel`: on the spring `press`), its
 /// picture and its word shrinking with it; the tone is the pressed one at once.
 #[allow(clippy::too_many_arguments)]
-pub fn large_key_moving(cv: &mut Canvas, f: &Typography, (x, y, w, h): (f32, f32, f32, f32), word: &str, glyph: &str, tone: Tone, pressed: bool, travel: f32) {
+pub fn large_key_moving(cv: &mut Canvas, f: &Typography, (x, y, w, h): (f32, f32, f32, f32), word: &str, glyph: &str, tone: Tone, pressed: impl Into<f32>, travel: f32) {
+    let pressed: f32 = pressed.into();
     key_moving(cv, f, x, y, w, h, "", None, tone, pressed, travel);
     let ink = key_tones(tone, pressed).1;
     let look = look();
@@ -1912,5 +2043,38 @@ mod tests {
         // what fits is left alone (its spaces made one)
         assert_eq!(one_line_text(&f, style, "Hotspot", 200.0), "Hotspot");
         assert_eq!(one_line_text(&f, style, "Phone\n  Link", 200.0), "Phone Link");
+    }
+}
+
+#[cfg(test)]
+mod press_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// (item 38) UIButton's press: all of the pressed tone at once while held, back over 0.25 s on
+    /// ease-in-out once let go, never faded on the way down.
+    #[test]
+    fn a_press_shows_at_once_and_fades_back_over_a_quarter_second() {
+        assert_eq!(released(Duration::ZERO), 1.0);
+        assert!((released(Duration::from_millis(125)) - 0.5).abs() < 0.01, "half way at half the time (ease-in-out)");
+        assert!(released(Duration::from_millis(25)) > 0.97, "it leaves gently");
+        assert_eq!(released(Duration::from_millis(250)), 0.0);
+        assert_eq!(toned(0xFFF0F0F0, 0xFFE8E8E8, 0.0), 0xFFF0F0F0);
+        assert_eq!(toned(0xFFF0F0F0, 0xFFE8E8E8, 1.0), 0xFFE8E8E8);
+        let presses = Presses::default();
+        assert_eq!(presses.tone(7, true), 1.0, "under the finger: at once");
+        assert_eq!(presses.tone(7, false), 1.0, "let go: it begins to fade from here");
+        assert!(presses.moving(), "frames are asked for while it fades");
+        std::thread::sleep(Duration::from_millis(280));
+        assert_eq!(presses.tone(7, false), 0.0);
+        assert!(!presses.moving());
+        let fading = Fading::default();
+        fading.see(Some(3));
+        assert_eq!((fading.tone(3), fading.tone(4)), (1.0, 0.0));
+        fading.see(None);
+        assert!(fading.tone(3) > 0.9 && fading.moving());
+        std::thread::sleep(Duration::from_millis(280));
+        assert_eq!(fading.tone(3), 0.0);
+        assert!(!fading.moving());
     }
 }

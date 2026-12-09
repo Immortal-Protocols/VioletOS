@@ -757,6 +757,14 @@ impl Recorder {
     }
 
     /// How far a key stands down now, held or not (on the spring `press`).
+    /// (9 Dec, item 38) How much of its pressed tone a key shows now (`Presses::tone`).
+    fn tone(&self, hit: Hit) -> f32 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (hit, "tone").hash(&mut h);
+        self.presses.tone(h.finish(), self.pressed == Some(hit))
+    }
+
     fn travel(&self, hit: Hit) -> f32 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -1196,7 +1204,10 @@ impl Recorder {
         }
         let (top, bottom) = self.window();
         let clip = cv.clip();
-        cv.set_clip(clip.intersect(fp::bounds(layout::MARGIN, top, FULL, bottom - top)));
+        // (9 Dec, evening, the scroll edge: faceplate 3b48da0) in Studio what scrolls runs on under
+        // Record to the screen's bottom edge (never under the keyboard); the key floats over it
+        let low = if studio::on() && self.lifted() <= 0. { H } else { bottom };
+        cv.set_clip(clip.intersect(fp::bounds(layout::MARGIN, top, FULL, low - top)));
         let (count, deleted, _) = self.layout(k);
         // the list stands at its offset on whole device pixels, its words moved with it
         // (diag-look: they stepped a logical pixel at a time against their bars)
@@ -1216,7 +1227,7 @@ impl Recorder {
             for (n, &i) in shown.iter().enumerate() {
                 let y = origin + n as f32 * step;
                 let r = fp::bounds(layout::MARGIN, y, FULL, bar_height());
-                if y < bottom && y + bar_height() > top && r.touches(seen) {
+                if y < low && y + bar_height() > top && r.touches(seen) {
                     self.bar(cv, k, i, y, self.pressed == Some(Hit::Bar(i)));
                 }
             }
@@ -1229,17 +1240,19 @@ impl Recorder {
         if let Some(row) = self.swiped.filter(|_| self.swipe.committed().is_none()) {
             kit::round_corners(cv, row);
         }
-        if studio::on() && self.layout(k).2 - off > bottom - top - fp::studio::FOOT_EDGE {
-            // (Studio: what runs on under the foot of the window fades into the page, by the
-            // one rule of every foot)
-            fp::studio::foot_edge(cv, bottom);
-        }
         cv.set_clip(clip);
-        parts::round_window(cv, layout::MARGIN, top, FULL, bottom - top);
+        parts::round_window(cv, layout::MARGIN, top, FULL, low - top);
+        if studio::on() {
+            // the ground under the pinned head once the list is scrolled, and over the last of
+            // what runs on under Record, each only while something is under it
+            let (head, foot) = fp::studio::edges(off, (self.layout(k).2 - (bottom - top)).max(0.));
+            fp::studio::head_edge_at(cv, top, head);
+            fp::studio::foot_edge(cv, if self.lifted() > 0. { bottom } else { self.record_frame().0 }, foot);
+        }
         let ((y, h), held) = (self.record_frame(), self.pressed == Some(Hit::Record));
         if studio::on() {
             // (Studio: the key always carries its word, recKeys is the system's own form's)
-            studio::record_key(cv, f, layout::MARGIN, y, FULL, h, "Record", if held { press::TRAVEL } else { 0. }, held);
+            studio::record_key(cv, f, layout::MARGIN, y, FULL, h, "Record", if held { press::TRAVEL } else { 0. }, self.tone(Hit::Record));
             return;
         }
         // the accent key: lit from its corner and grained (round 25, `parts::key_plate`)

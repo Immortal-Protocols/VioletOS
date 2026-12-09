@@ -1730,6 +1730,14 @@ impl Store {
     }
 
     /// How far a key stands down now, held or not (on the spring `press`).
+    /// (9 Dec, item 38) How much of its pressed tone a key shows now (`Presses::tone`).
+    fn tone(&self, key: Target) -> f32 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (key, "tone").hash(&mut h);
+        self.presses.tone(h.finish(), self.pressed == Some(key))
+    }
+
     fn travel(&self, key: Target) -> f32 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -1866,13 +1874,16 @@ impl Store {
         parts::round_window(cv, x, top, FULL, foot - top);
     }
 
-    /// (8 Dec) The Store in Studio (owner-store): the page scrolls whole under the foot's fade.
+    /// (8 Dec) The Store in Studio (owner-store): the page scrolls whole, on under the key at its foot.
     fn draw_studio(&self, cv: &mut Canvas, f: &Typography) {
         fp::studio::page(cv);
         let (_, foot) = self.window();
         let lift = self.lift();
         let outer = cv.clip();
-        let window = outer.intersect(fp::bounds(0.0, 0.0, W, foot));
+        // (9 Dec, evening, the scroll edge: faceplate 3b48da0) what scrolls runs on under the key at
+        // the foot to the screen's bottom edge (never under the keyboard); the key floats over it
+        let low = if self.up() > 0.0 { foot } else { H };
+        let window = outer.intersect(fp::bounds(0.0, 0.0, W, low));
         cv.set_clip(window);
         // (its words move with it by whole device pixels)
         let shift = cv.shift_by(-fp::px(lift));
@@ -1907,17 +1918,18 @@ impl Store {
             self.film_drawn.set(frame);
             parts::offer(cv, f, studio::X, self.row_top(0), studio::W, "Build", self.query.trim(), frame, false, self.pressed == Some(Target::Build));
         } else {
-            self.draw_studio_rows(cv, f, foot);
+            self.draw_studio_rows(cv, f, low);
         }
         cv.set_shift_y(shift);
         cv.set_clip(outer);
-        studio::fade_above(cv, foot);
-        if lift > 0.0 {
-            studio::fade_below(cv, studio::BAND, studio::BAND_FADE);
-        }
+        // the ground under the status band once the page is scrolled, and over the last of what
+        // runs under the key, each only while something is under it
+        let (head, low) = fp::studio::edges(lift, self.most_scroll());
+        fp::studio::head_edge(cv, 0.0, fp::studio::HEAD_EDGE, head);
+        fp::studio::foot_edge(cv, self.add_key().0, low);
         if !self.sheet_open {
             let (top, h) = self.add_key();
-            studio::plus_key(cv, f, studio::X, top, studio::W, h, "Add an app", self.pressed == Some(Target::Add));
+            studio::plus_key(cv, f, studio::X, top, studio::W, h, "Add an app", self.tone(Target::Add));
         }
     }
 

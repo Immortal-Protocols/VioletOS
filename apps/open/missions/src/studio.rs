@@ -6,7 +6,7 @@
 //! it counts, then rows of grey tiles 4 apart (both lines in full ink, a line picture or the
 //! person's picture at the right). The three places are one grey container at the foot with a
 //! white tile inside that slides to the chosen place on a spring (a tap, or the finger carries
-//! it along). What scrolls fades into the white above the foot (fp::studio::foot_edge). A mission's
+//! it along). What scrolls runs on under the foot and the ground comes in over its last (fp::studio::foot_edge, head_edge). A mission's
 //! page comes from the right (the one movement, as Settings' pages) and goes back with Not now
 //! or the finger from the left edge; Build with Violet takes the mission on and hands it to
 //! the agent.
@@ -283,6 +283,8 @@ pub struct App {
     lists: [Scroller; 3],
     stack: Vec<Over>,
     pressed: Option<Hit>,
+    /// (9 Dec, item 38) the key let go, fading back from its pressed tone (interactions.press)
+    fading: fp::parts::Fading<Hit>,
     down: Option<Down>,
     github: String,
     /// The live missions, the leaderboard (name, points), the missions taken on, and what the
@@ -316,6 +318,7 @@ impl App {
             lists: [Scroller::new(FOOT, 0.0), Scroller::new(FOOT, 0.0), Scroller::new(FOOT, 0.0)],
             stack: Vec::new(),
             pressed: None,
+            fading: Default::default(),
             down: None,
             github: String::new(),
             missions: Vec::new(),
@@ -571,7 +574,9 @@ impl App {
 
     /// The screen in front.
     fn draw(&self, cv: &mut Canvas, f: &Typography) {
-        self.draw_scr(cv, f, self.scr(), self.list_ref().shown(), self.pressed);
+        // (the key under the finger shows its press at once; let go, it fades back: Fading)
+        self.fading.see(self.pressed);
+        self.draw_scr(cv, f, self.scr(), self.list_ref().shown(), Some(&self.fading));
     }
 
     /// The page under the one in front, as it stands (for a page drawn back by the edge).
@@ -581,18 +586,22 @@ impl App {
         self.draw_scr(cv, f, scr, off, None);
     }
 
-    fn draw_scr(&self, cv: &mut Canvas, f: &Typography, scr: Scr, off: f32, pressed: Option<Hit>) {
+    fn draw_scr(&self, cv: &mut Canvas, f: &Typography, scr: Scr, off: f32, pressed: Option<&fp::parts::Fading<Hit>>) {
+        // how much of its press key `h` shows (the page under the one in front shows none)
+        let tone = |h: Hit| pressed.map_or(0.0, |p| p.tone(h));
         let p = self.page(f, scr);
         studio::page(cv);
-        let clip = cv.clip();
-        cv.set_clip(clip.intersect(Rect::new(0, 0, violet::W as i32, fp::px(p.view))));
+        // (9 Dec, evening, the scroll edge: faceplate 3b48da0) what scrolls runs on under the foot to
+        // the screen's bottom edge, the places and the keys float over it; the ground comes in over
+        // the last of it, and under the status band once the page is scrolled
         let dy = -fp::px(off);
         let o = dy as f32 / SCALE;
-        cv.shifted(dy, |cv| self.content(cv, f, &p, o, pressed));
-        cv.set_clip(clip);
-        fade(cv, p.view);
+        cv.shifted(dy, |cv| self.content(cv, f, &p, o, &tone));
+        let (head, foot) = studio::edges(off, p.max());
+        studio::head_edge(cv, 0.0, studio::HEAD_EDGE, head);
+        studio::foot_edge(cv, p.view, foot);
         for k in &p.keys {
-            self.key(cv, f, k, pressed == Some(k.hit));
+            self.key(cv, f, k, tone(k.hit));
         }
         if scr == Scr::Main {
             places(cv, f, FOOT, &NAMES, self.thumb.value, self.place);
@@ -600,9 +609,10 @@ impl App {
         fp::home_indicator(cv);
     }
 
-    /// What scrolls, moved by `o` (whole device pixels, in points).
-    fn content(&self, cv: &mut Canvas, f: &Typography, p: &Page, o: f32, pressed: Option<Hit>) {
-        let view = p.view;
+    /// What scrolls, moved by `o` (whole device pixels, in points), down to the screen's bottom
+    /// edge (under the foot).
+    fn content(&self, cv: &mut Canvas, f: &Typography, p: &Page, o: f32, tone: &dyn Fn(Hit) -> f32) {
+        let view = 800.0;
         let w = f.width(title(), &p.name);
         f.label(cv, title(), &p.name, ((360.0 - w) / 2.0).round(), NAME_TOP + o, INK);
         figure(cv, f, &p.figure.0, p.figure.1, FIGURE_TOP + o);
@@ -617,9 +627,10 @@ impl App {
             }
             match g.see_all {
                 Some(k) => {
-                    if pressed == Some(Hit::SeeAll(k)) {
+                    let t = tone(Hit::SeeAll(k));
+                    if t > 0.0 {
                         let w = f.width(body(), "See all") + 24.0;
-                        cv.round_rect(studio::rect(360.0 - studio::EDGE - 20.0 - w, y, w, 36.0), studio::KEY_RADIUS * SCALE, TILE);
+                        cv.round_rect(studio::rect(360.0 - studio::EDGE - 20.0 - w, y, w, 36.0), studio::KEY_RADIUS * SCALE, studio::pressed_fill(GROUND, TILE, t));
                     }
                     group(cv, f, g.text, true, y + 8.0);
                 }
@@ -631,14 +642,13 @@ impl App {
             if y > view || y + r.h < 0.0 {
                 continue;
             }
-            let on = r.hit.is_some() && r.hit == pressed;
-            self.row(cv, f, r, y, on);
+            self.row(cv, f, r, y, r.hit.map_or(0.0, tone));
         }
     }
 
-    fn row(&self, cv: &mut Canvas, f: &Typography, r: &Row, y: f32, pressed: bool) {
+    fn row(&self, cv: &mut Canvas, f: &Typography, r: &Row, y: f32, pressed: f32) {
         let (x, w, h) = (studio::EDGE, 360.0 - 2.0 * studio::EDGE, r.h);
-        studio::tile(cv, x, y, w, h, if pressed { PRESSED } else { r.fill });
+        studio::tile(cv, x, y, w, h, studio::pressed_fill(r.fill, PRESSED, pressed));
         let left = x + studio::IN;
         let lines = |cv: &mut Canvas, list: &[(&str, Color)], at: f32, w: f32| {
             let top = y + ((h - 20.0 * list.len() as f32) / 2.0).round();
@@ -709,12 +719,10 @@ impl App {
 
     /// A key at the foot: the dark one (with the agent's ring when it hands over to it) or a
     /// tile; its word in the plain size, centred.
-    fn key(&self, cv: &mut Canvas, f: &Typography, k: &Key, pressed: bool) {
-        let (fill, ink) = match (k.dark, pressed) {
-            (true, false) => (studio::KEY, studio::ON_KEY),
-            (true, true) => (studio::KEY_PRESSED, studio::ON_KEY),
-            (false, false) => (TILE, INK),
-            (false, true) => (PRESSED, INK),
+    fn key(&self, cv: &mut Canvas, f: &Typography, k: &Key, pressed: f32) {
+        let (fill, ink) = match k.dark {
+            true => (studio::pressed_fill(studio::KEY, studio::KEY_PRESSED, pressed), studio::ON_KEY),
+            false => (studio::pressed_fill(TILE, PRESSED, pressed), INK),
         };
         let (x, w) = (SIDE, 360.0 - 2.0 * SIDE);
         cv.round_rect(studio::rect(x, k.y, w, KEY_H), studio::KEY_RADIUS * SCALE, fill);
@@ -953,11 +961,6 @@ fn places(cv: &mut Canvas, f: &Typography, y: f32, names: &[&str], at: f32, chos
     }
 }
 
-/// What scrolls dissolves into the white above the foot by the one rule of every foot
-/// (fp::studio::foot_edge: whole until 28 over it, faded over 16, the last 12 plain).
-fn fade(cv: &mut Canvas, view: f32) {
-    fp::studio::foot_edge(cv, view);
-}
 
 // ---------------------------------------------------------------- a page from the right
 // (as Settings' pages: apps/open/settings/src/main.rs, pane.js in the design)
@@ -1084,6 +1087,9 @@ pub fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, live: &mut
                 app.list().step(now);
                 dirty = true;
             }
+            if app.fading.moving() {
+                dirty = true;
+            }
             if let Some(s) = slide.as_mut() {
                 s.x.advance(now);
                 compose(&mut c, &top, &under, s.x.value.clamp(0.0, violet::W as f32));
@@ -1109,7 +1115,7 @@ pub fn run(scr: &mut Screen, events: &violet::Events, f: &Typography, live: &mut
                 ring_due = Instant::now() + Duration::from_millis(33);
             }
         }
-        let moving = slide.is_some() || dirty || app.thumb.moving() || app.list_ref().moving();
+        let moving = slide.is_some() || dirty || app.thumb.moving() || app.list_ref().moving() || app.fading.moving();
         let timeout = if !active {
             None
         } else if moving {

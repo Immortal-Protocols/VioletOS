@@ -324,11 +324,15 @@ fn network_rows(v: &View) -> Vec<Row> {
 /// (9 Dec, faceplate owner-settings-wifi) The list page in Studio: one page that scrolls under
 /// the name, as every page of Settings: the Wi-Fi row (its switch on: the radio stays on), 24,
 /// "Networks" over the networks (or one soft line when there are none), 24, Scan again; cut
-/// round where it meets the window's top, soft over its foot (fp::studio::foot_edge).
+/// round where it meets the window's top and soft under the name (fp::studio::head_edge), on to
+/// the screen's bottom edge.
 fn list_studio(c: &mut Canvas, f: &Typography, v: &View) {
     head(c, f, v, "Wi-Fi");
-    let (top, bottom) = window();
-    let (top, bottom) = (top as f32 / fp::SCALE, bottom as f32 / fp::SCALE);
+    let (top, _) = window();
+    let top = top as f32 / fp::SCALE;
+    // (9 Dec, evening, the scroll edge: faceplate 3b48da0) what scrolls runs on to the screen's
+    // bottom edge; the ground comes in under the name once the page is scrolled
+    let bottom = fp::tokens::device::HANDSET.height;
     let clip = c.clip();
     c.set_clip(clip.intersect(fp::bounds(0.0, top, fp::tokens::device::HANDSET.width, bottom - top)));
     let pressed = v.pressed;
@@ -362,7 +366,7 @@ fn list_studio(c: &mut Canvas, f: &Typography, v: &View) {
     });
     c.set_clip(clip);
     parts::round_window(c, studio::X, top, studio::W, bottom - top);
-    studio::fade(c, bottom);
+    studio::edges(c, top, None, off, max_scroll(v.nets.len()) as f32 / fp::SCALE);
     fp::home_indicator(c);
 }
 

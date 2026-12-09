@@ -463,6 +463,14 @@ impl Notes {
     }
 
     /// How far a key stands down now, held or not (on the spring `press`).
+    /// (9 Dec, item 38) How much of its pressed tone a key shows now (`Presses::tone`).
+    fn tone(&self, key: Press) -> f32 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (key, "tone").hash(&mut h);
+        self.presses.tone(h.finish(), self.pressed == Some(key))
+    }
+
     fn travel(&self, key: Press) -> f32 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -667,8 +675,11 @@ impl Notes {
         }
         let (top, foot) = at.window;
         let window = fp::bounds(layout::MARGIN, top, FULL, foot - top);
+        // (9 Dec, evening, the scroll edge: faceplate 3b48da0) in Studio what scrolls runs on under
+        // New note to the screen's bottom edge (never under the keyboard); touches stay in the window
+        let shown = if studio && !typing { fp::bounds(layout::MARGIN, top, FULL, H - top) } else { window };
         let clip = cv.clip();
-        cv.set_clip(clip.intersect(window));
+        cv.set_clip(clip.intersect(shown));
         let bars = self.bars();
         // the list stands at its offset on whole device pixels, its words moved with it
         // (diag-look: they stepped a logical pixel at a time against their bars)
@@ -677,8 +688,10 @@ impl Notes {
         cv.shifted(-fp::px(off), |cv| {
             for bar in &bars {
                 let plate = fp::bounds(layout::MARGIN, y, FULL, bar.height);
-                if plate.touches(window) {
+                if plate.touches(shown) {
                     self.draw_bar(cv, bar, y);
+                }
+                if plate.touches(window) {
                     self.hits.push((bar.index, plate.intersect(window)));
                 }
                 y += bar.height + layout::SEAM;
@@ -714,11 +727,14 @@ impl Notes {
             }
         }
         if studio {
-            // in Studio what scrolls dissolves into the page above the key
+            // in Studio the ground comes in under the pinned head once the list is scrolled, and
+            // over the last of what runs on under the key, each only while something is under it
             cv.set_clip(clip);
-            studio::fade_above(cv, foot);
+            let (head, low) = fp::studio::edges(off, self.most_scroll());
+            fp::studio::head_edge_at(cv, top, head);
+            fp::studio::foot_edge(cv, if typing { foot } else { at.key.1 }, low);
             let (kx, ky, kw, kh) = at.key;
-            studio::plus_key(cv, &self.fonts, kx, ky, kw, kh, "New note", self.pressed == Some(Press::New));
+            studio::plus_key(cv, &self.fonts, kx, ky, kw, kh, "New note", self.tone(Press::New));
             return;
         }
         // what scrolls is cut round where the window cuts it, and by nothing else (round 27:

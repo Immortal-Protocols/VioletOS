@@ -254,7 +254,10 @@ pub fn draw(cv: &mut Canvas, f: &Typography, p: &Page) {
     let foot = field_top(p.floor);
     let s = fp::snap(p.scroll);
     let full = cv.bounds();
-    cv.set_clip(Rect::new(0, 0, full.x1, fp::px(foot)).intersect(full));
+    // (9 Dec, evening, the scroll edge: faceplate 3b48da0) what is said runs on under the field to
+    // the screen's bottom edge, or to the keyboard's top; the field floats over it
+    let low = p.floor;
+    cv.set_clip(Rect::new(0, 0, full.x1, fp::px(low)).intersect(full));
     let was = cv.shift_by(-fp::px(s));
     let style = body();
     // the head: the name, how many are near, what that counts
@@ -263,7 +266,7 @@ pub fn draw(cv: &mut Canvas, f: &Typography, p: &Page) {
     let counts = format!("{} nearby · over Bluetooth", if p.near == 1 { "phone" } else { "phones" });
     f.label_mid(cv, style, &counts, 0.0, 360.0, COUNTS_TOP - s, st::SOFT);
     // what is said: only what can be seen is drawn
-    let seen = |top: f32, h: f32| top - s < foot && top - s + h > 0.0;
+    let seen = |top: f32, h: f32| top - s < low && top - s + h > 0.0;
     for part in &p.laid.parts {
         match part {
             Part::Time { top, label } if seen(*top, 20.0) => f.label_mid(cv, style, label, 0.0, 360.0, top - s, st::FAINT),
@@ -286,38 +289,22 @@ pub fn draw(cv: &mut Canvas, f: &Typography, p: &Page) {
         }
     }
     cv.set_shift_y(was);
-    // the soft edge over the foot (the iPhone's: what scrolls blurred over its last 44, more the
-    // nearer the foot) while words pass under the foot; at the page's end, where the design's
-    // picture has the last bubble whole and crisp 24 over the field, it has faded out
+    // the ground over the last of what runs under the field, while words pass under it (at the
+    // page's end, where the design's picture has the last bubble whole and crisp 24 over the
+    // field, it has gone), and under the status band once the page is scrolled
     let (_, most) = room(p.laid, p.floor);
-    soft_edge(cv, foot, ((most - p.scroll) / END).clamp(0.0, 1.0));
+    let (head, low) = st::edges(p.scroll, most);
+    cv.set_clip(Rect::new(0, 0, full.x1, fp::px(p.floor)).intersect(full));
+    st::head_edge(cv, 0.0, st::HEAD_EDGE, head);
+    st::foot_edge(cv, foot, low);
     cv.set_clip(full);
     draw_foot(cv, f, foot, p.text, p.typing, p.can_send, p.send_down);
 }
 
-/// `fp::studio::foot_edge` over the foot at `bottom`, by `amount` (0: none, 1: all of it), within
-/// the canvas's clip.
-pub fn soft_edge(cv: &mut Canvas, bottom: f32, amount: f32) {
-    if amount <= 0.0 {
-        return;
-    }
-    if amount >= 1.0 {
-        return st::foot_edge(cv, bottom);
-    }
-    let clip = cv.clip();
-    let (y0, y1) = (fp::px(bottom - st::FOOT_EDGE).max(clip.y0).max(0), fp::px(bottom).min(clip.y1).min(cv.h as i32));
-    if y1 <= y0 {
-        return;
-    }
-    let (a, b) = (y0 as usize * cv.w, y1 as usize * cv.w);
-    let before: Vec<Color> = cv.px[a..b].to_vec();
-    st::foot_edge(cv, bottom);
-    let k = (amount * 256.0) as u32;
-    for (i, was) in before.into_iter().enumerate() {
-        let now = cv.px[a + i];
-        let mixed = |sh: u32| ((((was >> sh) & 255) * (256 - k) + ((now >> sh) & 255) * k) >> 8) << sh;
-        cv.px[a + i] = 0xFF00_0000 | mixed(16) | mixed(8) | mixed(0);
-    }
+/// `fp::studio::foot_edge` over the foot whose top is `top`, by `amount` (0: none, 1: all of it),
+/// within the canvas's clip.
+pub fn soft_edge(cv: &mut Canvas, top: f32, amount: f32) {
+    st::foot_edge(cv, top, amount);
 }
 
 /// The foot: the field (52, corner 26) with the words 20 in, and the send key inside its end.

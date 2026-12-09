@@ -387,6 +387,40 @@ pub mod foot_edge {
     pub const GAP: f32 = 12.0;
     pub const FADE: f32 = 16.0;
 }
+/// (9 Dec, evening, items 40, 23, 8; faceplate 3b48da0 interactions.scrollEdge) THE SCROLL EDGE,
+/// iOS 27's soft scroll edge (UIScrollEdgeEffect.Style.soft), measured in the iOS 27.0 simulator on
+/// black under a floating tab bar and under the status bar alone, and read out of UIKitCore
+/// (UIKit.PocketSettings: gradient 120, start −60 from the last floating element, blur 1.5). What
+/// scrolls runs on under the foot to the screen's bottom edge; the share of the ground at a point is
+/// DEPTH × CURVE(u) × k, u from 0 where an edge begins to 1 at the screen's edge, straight lines
+/// between the stops. A fade, no blur.
+pub mod scroll_edge {
+    /// the foot: from OVER over the top of the highest thing at the foot to the screen's bottom edge
+    pub mod foot {
+        pub const OVER: f32 = 28.0;
+        pub const DEPTH: f32 = 1.0;
+        pub const CURVE: [(f32, f32); 9] = [(0.0, 0.0), (0.03, 0.017), (0.15, 0.11), (0.3, 0.3), (0.45, 0.52), (0.6, 0.73), (0.74, 0.88), (0.89, 0.965), (1.0, 1.0)];
+    }
+    /// the head: from the screen's top HEIGHT down (under the status band), or UNDER below a
+    /// pinned head
+    pub mod head {
+        pub const HEIGHT: f32 = 88.0;
+        pub const UNDER: f32 = 32.0;
+        pub const DEPTH: f32 = 1.0;
+        pub const CURVE: [(f32, f32); 12] = [(0.0, 0.0), (0.065, 0.065), (0.13, 0.18), (0.19, 0.32), (0.26, 0.48), (0.32, 0.6), (0.39, 0.73), (0.45, 0.82), (0.52, 0.89), (0.68, 0.96), (0.84, 0.99), (1.0, 1.0)];
+    }
+    /// each edge shows only while something is under it, over this many px of scrolling
+    pub const APPEARS: f32 = 24.0;
+}
+/// (9 Dec, item 38; faceplate 3b48da0 interactions.press) THE PRESS, as UIButton does it (iOS 27.0
+/// UIKitCore: -[UIButtonConfigurationVisualProvider setControlEvent:] animates every event but
+/// touch-down; _animateContentIfNeededWithBlock: animateWithDuration 0.25, ease-in-out): the
+/// pressed tone at once (DOWN s), back over UP s on CURVE (a cubic Bézier, x1 y1 x2 y2).
+pub mod press {
+    pub const DOWN: f32 = 0.0;
+    pub const UP: f32 = 0.25;
+    pub const CURVE: [f32; 4] = [0.42, 0.0, 0.58, 1.0];
+}
 pub mod edit_remove {
     #[allow(unused_imports)]
     use super::*;

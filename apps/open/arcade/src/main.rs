@@ -682,7 +682,9 @@ impl Arcade {
     /// trembles is turned from this picture, and the edges go over it once (`studio_edges`).
     fn draw_studio(&self, cv: &mut Canvas, frames: &[usize]) {
         fp::studio::page(cv);
-        let (a, b) = window();
+        // (9 Dec, evening, the scroll edge: faceplate 3b48da0) what scrolls runs on under the key
+        // at the foot to the screen's bottom edge; the key floats over it
+        let (a, b) = (window().0, H);
         let clip = cv.clip();
         cv.set_clip(clip.intersect(fp::bounds(0.0, a, parts::W, b - a)));
         let at = fp::snap(self.scroll.offset());
@@ -738,15 +740,14 @@ impl Arcade {
         cv.set_clip(clip);
     }
 
-    /// (Studio) The page's edges, once over whatever is drawn under them: what scrolls dissolves
-    /// into the page above the foot (the one rule of every foot, fp::studio::foot_edge), and what
-    /// has scrolled up under the status bar fades under it.
+    /// (Studio) The page's edges, once over whatever is drawn under them (faceplate 3b48da0
+    /// interactions.scrollEdge): the ground over the last of what runs on under the key at the
+    /// foot, and under the status band once the page is scrolled, each only while something is
+    /// under it.
     fn studio_edges(&self, cv: &mut Canvas) {
-        let (_, b) = window();
-        studio::fade_above(cv, b);
-        if self.scroll.offset() > 0.0 {
-            studio::fade_below(cv, studio::BAND, studio::BAND_FADE);
-        }
+        let (head, foot) = fp::studio::edges(fp::snap(self.scroll.offset()), self.reach());
+        fp::studio::head_edge(cv, 0.0, fp::studio::HEAD_EDGE, head);
+        fp::studio::foot_edge(cv, deck().0, foot);
     }
 
     /// What stands over the tiles: the key at the foot, a notice (when `notice`), the mark at the foot.
@@ -758,11 +759,11 @@ impl Arcade {
         if studio_on() {
             // Studio's dark key: Make a game with its plus; Done while the tiles are held
             if self.editing {
-                cv.round_rect(fp::studio::rect(layout::MARGIN, y, FULL, h), fp::studio::KEY_RADIUS * fp::SCALE, if pressed { fp::studio::KEY_PRESSED } else { fp::studio::KEY });
+                cv.round_rect(fp::studio::rect(layout::MARGIN, y, FULL, h), fp::studio::KEY_RADIUS * fp::SCALE, fp::studio::pressed_fill(fp::studio::KEY, fp::studio::KEY_PRESSED, self.presses.tone(1, pressed)));
                 let style = fp::Style { size: 15.0, line: 20.0, tracking_em: -0.022, ..fp::studio::text_style() };
                 self.f.label_mid(cv, style, "Done", layout::MARGIN, layout::MARGIN + FULL, y + (h - 20.0) / 2.0, fp::studio::ON_KEY);
             } else {
-                studio::plus_key(cv, &self.f, layout::MARGIN, y, FULL, h, "Make a game", pressed);
+                studio::plus_key(cv, &self.f, layout::MARGIN, y, FULL, h, "Make a game", self.presses.tone(1, pressed));
             }
         } else if self.editing {
             // Done: the strong key, its word set as a large key sets it; pressed, the word
@@ -831,11 +832,15 @@ impl Arcade {
                 // trembled with it) and the foot's soft edge went over itself a second time each
                 // frame. They are laid over the turned picture, once, below
                 self.draw_tiles(&mut flat, frames);
-                self.draw_over(&mut flat, !studio);
+                if !studio {
+                    self.draw_over(&mut flat, true);
+                }
                 cv.px.copy_from_slice(&flat.px);
                 self.stale = false;
             }
-            let (a, b) = window();
+            // (Studio: the rows run on under the key at the foot, so they turn there too; the key
+            // is laid over them after, below)
+            let (a, b) = if studio { (window().0, H) } else { window() };
             let area = fp::bounds(0.0, a, parts::W, b - a).intersect(cv.bounds());
             let at = fp::snap(self.scroll.offset());
             let n = self.games.len();
@@ -853,8 +858,8 @@ impl Arcade {
                 let clip = cv.clip();
                 cv.set_clip(clip.intersect(area));
                 self.studio_edges(cv);
-                self.draw_notice(cv);
                 cv.set_clip(clip);
+                self.draw_over(cv, true);
             } else {
                 // (the window's corners stay round over the turning tiles)
                 parts::round_window(cv, layout::MARGIN, a, FULL, b - a);
@@ -1328,7 +1333,12 @@ mod tests {
         arcade.draw_held(&mut turned, &frames, |_| 0.7f64.to_radians());
         let row = |y: f32| fp::px(y) as usize * violet::W;
         assert_eq!(turned.px[row(60.0)..row(100.0)], still.px[row(60.0)..row(100.0)], "the head");
-        assert_eq!(turned.px[row(730.0)..row(780.0)], still.px[row(730.0)..row(780.0)], "the key at the foot");
+        // (9 Dec, evening: the rows run on under the key at the foot and turn there too, so what
+        // its round corners let through moves; the key itself, inside its corners, stands still)
+        let (x0, x1) = (fp::px(layout::MARGIN + fp::studio::KEY_RADIUS) as usize, fp::px(layout::MARGIN + FULL - fp::studio::KEY_RADIUS) as usize);
+        for y in fp::px(730.0) as usize..fp::px(780.0) as usize {
+            assert_eq!(turned.px[y * violet::W + x0..y * violet::W + x1], still.px[y * violet::W + x0..y * violet::W + x1], "the key at the foot, row {y}");
+        }
     }
 
     /// Motion reduced: held, the rows stand still (`prefers-reduced-motion`): no frame is asked

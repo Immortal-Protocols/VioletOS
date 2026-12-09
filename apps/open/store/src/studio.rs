@@ -44,30 +44,6 @@ pub const FOOT: f32 = 12.0;
 /// The foot of what scrolls stands a seam above the key.
 pub const FADE_GAP: f32 = 4.0;
 
-/// What scrolls dissolves into the page above `y`, the foot of its window, by the one rule of
-/// every foot (fp::studio::foot_edge, faceplate e5e53c9: whole until 28 over it, faded over 16,
-/// the last 12 plain). Before: an even ramp over the 40 above it.
-pub fn fade_above(cv: &mut Canvas, y: f32) {
-    fp::studio::foot_edge(cv, y);
-}
-
-/// What has scrolled up under the status bar: the page over it, and under it a fade of `h`
-/// from the page into what scrolls (so nothing stands against the system's time and charge).
-pub fn fade_below(cv: &mut Canvas, y: f32, h: f32) {
-    let clip = cv.clip();
-    cv.fill(clip.intersect(st::rect(0.0, 0.0, 360.0, y)), st::GROUND);
-    let (y0, y1) = (fp::px(y), fp::px(y + h));
-    for row in y0.max(clip.y0)..y1.min(clip.y1) {
-        let a = 255 - (((row - y0) as f32 + 0.5) / (y1 - y0).max(1) as f32 * 255.0).round() as u8;
-        for x in clip.x0..clip.x1 {
-            cv.blend8(x, row, st::GROUND, a);
-        }
-    }
-}
-
-/// Where the status bar ends and how far under it what scrolls dissolves.
-pub const BAND: f32 = 36.0;
-pub const BAND_FADE: f32 = 16.0;
 
 /// A page's name (17/22; the reference sets -0.085 px, which its variable Inter draws as
 /// wide as this static Inter does at -0.011 em).
@@ -99,8 +75,9 @@ pub fn plus(cv: &mut Canvas, cx: f32, cy: f32, ink: Color) {
 
 /// A dark key at the foot with a plus before its word (fp-button strong with `icon="plus"`): the
 /// plus in a box of 25.6, 11.2 before the word, the two centred together.
-pub fn plus_key(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, word: &str, pressed: bool) {
-    cv.round_rect(st::rect(x, y, w, h), st::KEY_RADIUS * fp::SCALE, if pressed { st::KEY_PRESSED } else { st::KEY });
+pub fn plus_key(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, word: &str, pressed: impl Into<f32>) {
+    // (9 Dec, item 38) its pressed black at once, fading back once let go (`Presses::tone`)
+    cv.round_rect(st::rect(x, y, w, h), st::KEY_RADIUS * fp::SCALE, st::pressed_fill(st::KEY, st::KEY_PRESSED, pressed));
     let style = key_style();
     let tw = f.width(style, word);
     let left = x + (w - tw - 33.6) / 2.0;

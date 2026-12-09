@@ -1509,6 +1509,8 @@ enum PressKey {
     Back(Page),
     Part(Page, usize),
     Add,
+    /// (9 Dec, item 38) a row of a list in Studio: its page, its part, its place
+    Row(Page, usize, usize),
 }
 
 pub struct Menu {
@@ -1742,6 +1744,14 @@ impl Menu {
         if let Some(at) = PAGES.into_iter().find(|p| format!("{p:?}").eq_ignore_ascii_case(name)) {
             self.stack.push((at, 0.0));
         }
+    }
+
+    /// (9 Dec, item 38) How much of its pressed tone a key of the menu shows now (`Presses::tone`).
+    fn tone(&self, key: PressKey, held: bool) -> f32 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (key, "tone").hash(&mut h);
+        self.presses.tone(h.finish(), held)
     }
 
     /// How far a key of the menu stands down now, held or not (on the spring `press`).
@@ -2040,7 +2050,10 @@ impl Menu {
         let (tops, _) = self.place(&list);
         let clip = cv.clip();
         let reach = self.reach(st);
-        cv.set_clip(clip.intersect(fp::bounds(x, reach, FULL, bottom - reach)));
+        // (9 Dec, evening, the scroll edge: faceplate 3b48da0) in Studio what scrolls runs on under
+        // the key at the foot to the screen's bottom edge (never under the keyboard)
+        let low = if studio && self.kb_up() <= 0.0 { H } else { bottom };
+        cv.set_clip(clip.intersect(fp::bounds(x, reach, FULL, low - reach)));
         // the list stands at its offset on whole device pixels, its words moved with it
         // (diag-look: they stepped a logical pixel at a time against their boxes)
         let off = fp::snap(self.scroll());
@@ -2050,7 +2063,7 @@ impl Menu {
         }
         for (n, (part, at)) in list.iter().zip(&tops).enumerate() {
             let y = top + at - off;
-            if y > bottom || y + self.height(part) < reach {
+            if y > low || y + self.height(part) < reach {
                 if matches!(part, Part::Offer) {
                     // (out of sight its film's frame counts as drawn: it asks for no frames)
                     let mut clock = self.offer.borrow_mut();
@@ -2062,7 +2075,9 @@ impl Menu {
             match part {
                 Part::Rows { label, rows, lamps } if studio => {
                     let rows: Vec<Row> = rows.iter().map(|(r, act)| self.gliding(r, act)).collect();
-                    let tops = studio::list(cv, f, y, *label, &rows, self.pressed.filter(|(p, _)| *p == n).map(|(_, r)| r));
+                    // (9 Dec, item 38) a row takes its pressed grey at once and fades back once let go
+                    let page = self.page();
+                    let tops = studio::list_toned(cv, f, y, *label, &rows, |i| self.tone(PressKey::Row(page, n, i), self.pressed == Some((n, i))));
                     for (i, lamp) in lamps.iter().enumerate() {
                         row_lamp(cv, x, FULL, tops[i], studio::row_height(f, &rows[i]), *lamp);
                         blinking |= *lamp == Lamp::Busy;
@@ -2267,7 +2282,8 @@ impl Menu {
                 Part::Themes { label } if studio => {
                     let y = studio::part_name(cv, f, label, y);
                     let rows: Vec<Row> = THEMES.iter().map(|t| Row::new(capital(t.name)).trail(Trail::Check(false))).collect();
-                    let tops = studio::list(cv, f, y, None, &rows, self.pressed.filter(|(p, _)| *p == n).map(|(_, r)| r));
+                    let page = self.page();
+                    let tops = studio::list_toned(cv, f, y, None, &rows, |i| self.tone(PressKey::Row(page, n, i), self.pressed == Some((n, i))));
                     for (i, theme) in THEMES.iter().enumerate() {
                         let roles = if look.dark { &theme.dark } else { &theme.light };
                         let row = studio::row_height(f, &rows[i]);
@@ -2338,14 +2354,16 @@ impl Menu {
         self.blink_drawn.set(blink_lit());
         if studio {
             // what scrolls is cut round (round 27) where it meets the window's top
-            parts::round_window(cv, x, reach, FULL, bottom - reach);
-            // (round 42) what scrolls fades out over its last 40 above the key at the foot; the
-            // key is always there on the first page: the agent writes the setting you ask for
-            studio::fade(cv, bottom);
+            parts::round_window(cv, x, reach, FULL, low - reach);
+            // (9 Dec, evening) the ground comes in under the band or the name once the page is
+            // scrolled, and over the last of what runs under the key at the foot; the key is always
+            // there on the first page: the agent writes the setting you ask for
+            let foot = self.has_foot(st).then(|| self.add_key().0);
+            studio::edges(cv, reach, foot, off, self.range(st).1);
             if self.has_foot(st) {
                 let (ky, _) = self.add_key();
                 let word = if self.adding(st) { format!("Add \u{201c}{}\u{201d}", self.search.trim()) } else { "Add a setting".into() };
-                studio::foot_key(cv, f, ky, &word, self.adding_pressed, 0.0);
+                studio::foot_key(cv, f, ky, &word, self.tone(PressKey::Add, self.adding_pressed), 0.0);
             }
         } else {
             // round 27: what scrolls is cut by the window's round corners and nothing else (no

@@ -4,7 +4,7 @@
 //! made) and what it counts, then your applications as rows (the rough picture, the name, how it
 //! stands), the black "Build with Violet" key with the agent's ring, and the places Yours and
 //! Open source at the foot in one grey container with a white tile that slides on a spring.
-//! What scrolls fades into the white above the foot (fp::studio::foot_edge).
+//! What scrolls runs on under the foot and the ground comes in over its last (fp::studio::foot_edge, head_edge).
 //!
 //! A row opens the application's own page from the right (the one movement, as Missions'
 //! pages; back with the round key or the finger from the left edge): its picture large, its
@@ -466,13 +466,21 @@ impl App {
     fn draw_scr(&self, cv: &mut Canvas, f: &Typography, old: &Fonts, scr: Scr, off: f32, pressed: Option<Hit>) {
         let p = self.page(f, scr);
         studio::page(cv);
+        // (9 Dec, evening, the scroll edge: faceplate 3b48da0) what scrolls runs on under the foot to
+        // the screen's bottom edge (never under the keyboard), the places and the keys float over it;
+        // the ground comes in over its last, and under the status band once the page is scrolled
+        let typing = matches!(scr, Scr::Rename(_));
         let clip = cv.clip();
-        cv.set_clip(clip.intersect(Rect::new(0, 0, violet::W as i32, fp::px(p.view))));
+        if typing {
+            cv.set_clip(clip.intersect(Rect::new(0, 0, violet::W as i32, fp::px(p.view))));
+        }
         let dy = -fp::px(off);
         let o = dy as f32 / SCALE;
-        cv.shifted(dy, |cv| self.content(cv, f, &p, o, pressed));
+        cv.shifted(dy, |cv| self.content(cv, f, &p, o, pressed, if typing { p.view } else { 800.0 }));
         cv.set_clip(clip);
-        fade(cv, p.view);
+        let (head, foot) = studio::edges(off, p.max());
+        studio::head_edge(cv, 0.0, studio::HEAD_EDGE, head);
+        studio::foot_edge(cv, p.view, foot);
         for k in &p.keys {
             self.key(cv, f, k, pressed == Some(k.hit));
         }
@@ -491,9 +499,8 @@ impl App {
         }
     }
 
-    /// What scrolls, moved by `o` (whole device pixels, in points).
-    fn content(&self, cv: &mut Canvas, f: &Typography, p: &Page, o: f32, pressed: Option<Hit>) {
-        let view = p.view;
+    /// What scrolls, moved by `o` (whole device pixels, in points), down to `view`.
+    fn content(&self, cv: &mut Canvas, f: &Typography, p: &Page, o: f32, pressed: Option<Hit>, view: f32) {
         let seen = |top: f32, h: f32| top + o < view && top + o + h > 0.0;
         for part in &p.parts {
             match part {
@@ -908,11 +915,6 @@ fn places(cv: &mut Canvas, f: &Typography, y: f32, names: &[&str], at: f32, chos
     }
 }
 
-/// What scrolls dissolves into the white above the foot by the one rule of every foot
-/// (fp::studio::foot_edge: whole until 28 over it, faded over 16, the last 12 plain).
-fn fade(cv: &mut Canvas, view: f32) {
-    fp::studio::foot_edge(cv, view);
-}
 
 // ---------------------------------------------------------------- pages and sheets on their way
 // (a page from the right as Missions' and Settings' pages; a sheet from the bottom, pane.js)
