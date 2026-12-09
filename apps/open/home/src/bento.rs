@@ -259,7 +259,6 @@ pub struct Home {
     /// Draw edit mode without each tile's own movement (tremble.rs turns them afterwards).
     pub still: bool,
     pub lifted: Option<(String, i32, i32)>,
-    pub over_remove: bool,
     pub index: bool,
     pub scroll: f32,
     pub searching: bool,
@@ -297,7 +296,6 @@ impl Home {
             editing: false,
             still: false,
             lifted: None,
-            over_remove: false,
             index: false,
             scroll: 0.0,
             searching: false,
@@ -449,11 +447,6 @@ impl Home {
     pub fn size_key(&self, i: usize) -> Option<Rect> {
         let c = self.cells.get(i)?;
         Some(key_rect(c.rect(self.scroll), *c))
-    }
-    pub fn over_remove_key(x: i32, y: i32) -> bool {
-        let r = Self::done();
-        let extra = fp::px(20.);
-        x >= r.x0 - extra && x <= r.x1 + extra && y >= r.y0 - extra
     }
     pub fn done() -> Rect {
         let w = 1.5 * (STEP - layout::SEAM);
@@ -1037,29 +1030,20 @@ impl Home {
         }
     }
 
-    /// Does the key at the foot say Delete: a tile that can be taken off Home is carried, or
-    /// has just gone into the bin.
-    pub fn deleting(&self) -> bool {
-        self.lifted.as_ref().is_some_and(|(id, _, _)| !crate::edit::protected(id)) || self.foot.dropped()
-    }
-
-    /// The key at the foot as it stands now: its frame (logical x, y, width, height before it
-    /// grows), how far it has grown, its word and where the word and the bin begin.
-    fn foot_frame(&self, now: Instant) -> FootFrame {
-        let delete = self.deleting();
-        let word = if delete { edit_foot::CARRYING } else { edit_foot::REST };
-        let bin = self.foot.bin(now);
-        let bin_w = edit_foot::bin::COLS * edit_foot::bin::PITCH;
-        let content = (bin_w + space::S12) * bin + self.fonts.width(fp::t().label, word);
-        let base = Self::done();
+    /// The key at the foot as it stands now: its frame (logical x, y, width, height). It says
+    /// "Done" alone (faceplate e5e53c9: no bin, no "Delete"; a tile is taken off with its own
+    /// key, and one carried onto the foot is only carried).
+    fn foot_frame(&self, _now: Instant) -> FootFrame {
+        let word = edit_foot::REST;
         let h = size::CONTROL_MD;
         // .os-done: at least one module and a half wide, 32 of padding either side
-        let w = (1.5 * (STEP - layout::SEAM)).max(2.0 * space::S32 + content);
+        let w = (1.5 * (STEP - layout::SEAM)).max(2.0 * space::S32 + self.fonts.width(fp::t().label, word));
         let x = (WIDTH - w) / 2.0;
+        let base = Self::done();
         // (it comes up from its height and 32 below its place, os.css `.os-done`)
         let y = base.y0 as f32 / fp::SCALE + self.foot.rise() * (h + space::S32);
-        let left = WIDTH / 2.0 - content / 2.0;
-        FootFrame { x, y, w, h, scale: 1.0 + (edit_foot::OVER - 1.0) * self.foot.grown(now), word, tone: self.foot.tone(now), bin, bin_left: left, word_left: left + (bin_w + space::S12) * bin }
+        let word_left = WIDTH / 2.0 - self.fonts.width(fp::t().label, word) / 2.0;
+        FootFrame { x, y, w, h, word, word_left }
     }
 
     /// First-run onboarding card at the foot of Home (Faceplate tokens: Elfenbein/dark/etc.).
@@ -1187,46 +1171,17 @@ impl Home {
         self.fonts.label(canvas, style, action, (bx + (bw - w) / 2.0).round(), by + ((bh - style.line) / 2.0).round(), st::ON_KEY);
     }
 
-    /// Edit mode's key at the foot, over the tiles (interactions.editFoot): "Done"; red
-    /// "Delete" for as long as a tile is carried; with the tile over it it grows and a bin of
-    /// nine by nine dots comes in beside the word, its lid open; let go there and the lid
-    /// shuts on the tile. It does not tremble.
+    /// Edit mode's key at the foot, over the tiles (interactions.editFoot): "Done". It does not
+    /// tremble.
     pub fn draw_done(&self, canvas: &mut Canvas) {
         let ground = &fp::look().ground;
-        let now = Instant::now();
-        let f = self.foot_frame(now);
+        let f = self.foot_frame(Instant::now());
         if f.y >= device::HANDSET.height {
             return;
         }
-        // (the word changes at once; the tone goes from Done's to Delete's and back)
-        let (fill, ink) = (violet::mix(ground.strong, ground.fault, f.tone), violet::mix(ground.on_strong, ground.on_fault, f.tone));
-        // everything about the key's middle, `scale` times its size (CSS `scale`)
-        let (cx, cy) = (f.x + f.w / 2.0, f.y + f.h / 2.0);
-        let k = f.scale;
-        let at = |px: f32, py: f32| (cx + (px - cx) * k, cy + (py - cy) * k);
-        let (x0, y0) = at(f.x, f.y);
-        fp::plate(canvas, fp::bounds(x0, y0, f.w * k, f.h * k), fill);
+        fp::plate(canvas, fp::bounds(f.x, f.y, f.w, f.h), ground.strong);
         let label = fp::t().label;
-        let style = fp::Style { size: label.size * k, line: label.line * k, ..label };
-        let (wx, wy) = at(f.word_left, f.y + (f.h - label.line) / 2.0);
-        self.fonts.label(canvas, style, f.word, wx, wy, ink);
-        if f.bin > 0.0 {
-            let colour = violet::mix(fill, ink, f.bin);
-            let top = cy - edit_foot::bin::ROWS * edit_foot::bin::PITCH / 2.0;
-            let lid = (edit_foot::bin::LID_OPEN * self.foot.lid(now)).to_radians();
-            for (c, r, on_lid) in crate::foot::BIN {
-                let (mut px, mut py) = (f.bin_left + c * edit_foot::bin::PITCH + edit_foot::bin::DOT / 2.0, top + r * edit_foot::bin::PITCH + edit_foot::bin::DOT / 2.0);
-                if on_lid {
-                    // the lid turns about its left end (the middle of its first dot)
-                    let (ox, oy) = (f.bin_left + edit_foot::bin::DOT / 2.0, top + edit_foot::bin::PITCH + edit_foot::bin::DOT / 2.0);
-                    let (dx, dy) = (px - ox, py - oy);
-                    px = ox + dx * lid.cos() - dy * lid.sin();
-                    py = oy + dx * lid.sin() + dy * lid.cos();
-                }
-                let (sx, sy) = at(px, py);
-                canvas.circle(sx * fp::SCALE, sy * fp::SCALE, edit_foot::bin::DOT / 2.0 * k * fp::SCALE, colour);
-            }
-        }
+        self.fonts.label(canvas, label, f.word, f.word_left, f.y + (f.h - label.line) / 2.0, ground.on_strong);
     }
 
     /// Where the key at the foot can be drawn, at its largest (for a frame of the bin alone).
@@ -1241,12 +1196,6 @@ impl Home {
     pub fn foot_sweep() -> Rect {
         let r = Self::foot_area();
         Rect::new(0, r.y0, violet::W as i32, violet::H as i32)
-    }
-
-    /// The middle of the key at the foot (device pixels): where a tile goes into the bin.
-    pub fn foot_middle() -> (f32, f32) {
-        let key = Self::done();
-        ((key.x0 + key.x1) as f32 / 2.0, (key.y0 + key.y1) as f32 / 2.0)
     }
 
     /// Search's caret, after what was typed in the field at rest (device px).
@@ -1540,11 +1489,7 @@ struct FootFrame {
     y: f32,
     w: f32,
     h: f32,
-    scale: f32,
     word: &'static str,
-    tone: f32,
-    bin: f32,
-    bin_left: f32,
     word_left: f32,
 }
 

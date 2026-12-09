@@ -14,6 +14,7 @@ mod key;
 mod land;
 mod press;
 mod pull;
+mod remove;
 mod rename;
 mod sheet;
 mod still;
@@ -808,8 +809,6 @@ fn main() {
     let mut sheet_drawn = Instant::now();
     // Home under the key at the foot while the key goes down after edit mode, without it
     let mut foot_under: Option<Canvas> = None;
-    // a tile let go into the bin: whether its lid has been felt landing yet
-    let mut clacked = true;
     // the exact way edit mode has scrolled Home under a carried tile (Home is drawn at it on
     // a whole device pixel)
     let mut auto_scroll: Option<f32> = None;
@@ -940,7 +939,7 @@ fn main() {
                 // (the names given in the hold menu's Rename or in My Violet)
                 home.layout.read_names(s.apps.iter().map(|a| a.name.as_str()));
                 art.prepare(&fonts, &s.apps);
-                home.lifted=None;home.over_remove=false;
+                home.lifted=None;
                 gliding = None;
                 carry = None;
                 settling.clear();
@@ -1128,8 +1127,6 @@ fn main() {
                 // a tile carried in edit mode is let go where it is: it comes down in its place
                 // (the finger's touch is the sheet's from here on)
                 if let Some((id, _, _)) = home.lifted.take() {
-                    home.over_remove = false;
-                    home.foot.hover(false, now);
                     if let Err(err) = home.layout.save() { println!("home: layout save: {err}") }
                     match (carry.as_mut().filter(|cr| cr.name == id), s.apps.iter().position(|a| a.name == id).and_then(|i| home.tile_rect(i))) {
                         (Some(cr), Some(cell)) => cr.land(cell, (0.0, 0.0), now),
@@ -1566,17 +1563,9 @@ fn main() {
                                 d.grab_offset = Some(grab);
                                 let id=s.apps[i].name.clone();
                                 home.lifted=Some((id.clone(),e.x-grab.0,e.y-grab.1));
-                                let was_over = home.over_remove && !edit::protected(&id);
-                                home.over_remove=bento::Home::over_remove_key(e.x,e.y);
-                                // the bin opens under it: felt; and felt when it is taken away again
-                                if (home.over_remove && !edit::protected(&id)) != was_over {
-                                    violet::haptic(if was_over { "tick" } else { "commit" });
-                                }
-                                // over the key at the foot the bin comes in, its lid open
-                                home.foot.hover(home.over_remove && !edit::protected(&id), Instant::now());
-                                if !home.over_remove {
-                                    exchange(&mut home, &mut s, d, grab, &fonts, &mut stage, &mut gliding, &mut flat, &mut was_flat, Instant::now());
-                                }
+                                // (faceplate e5e53c9: carried onto the key at the foot it is only
+                                // carried; a tile is taken off Home with its own key)
+                                exchange(&mut home, &mut s, d, grab, &fonts, &mut stage, &mut gliding, &mut flat, &mut was_flat, Instant::now());
                                 // (edit mode's frames draw it where the finger is: nothing of Home
                                 // is drawn here)
                             }
@@ -1692,44 +1681,6 @@ fn main() {
                 let mut d=drag.take();
                 let tiles=Rect::new(0,violet::faceplate::px(bento::FIELD_Y),violet::W as i32,violet::H as i32);
                 if let Some((id,lx,ly))=lifted {
-                    if bento::Home::over_remove_key(e.x,e.y)&&!edit::protected(&id){
-                        // into the bin (Round 24): the tile goes small toward the middle of the
-                        // key, the lid shuts on it, then the others close up; edit mode's frames
-                        // draw all of it (from the size it was carried at)
-                        home.foot.drop(Instant::now());
-                        violet::haptic("commit");
-                        clacked = false;
-                        home.over_remove=false;
-                        if let Some(i)=s.apps.iter().position(|a|a.name==id) {
-                            let r=home.tile_rect(i).unwrap();
-                            let sprite = match carry.take().filter(|cr| cr.name == id) {
-                                Some(cr) => {
-                                    let (sprite, grown) = cr.into_canvases();
-                                    if let Some(g) = grown {
-                                        stage.keep(g);
-                                    }
-                                    Some(sprite)
-                                }
-                                None => glide::draw_alone(&home,&s,i,r.width(),r.height()),
-                            };
-                            if let Some(sprite)=sprite {
-                                let (w, h) = (sprite.w as i32, sprite.h as i32);
-                                swallow=Some(glide::Swallow { id:id.clone(), sprite, from:((lx+w/2) as f32,(ly+h/2) as f32), closed:false });
-                            }
-                        }
-                        carry = None;
-                        home.apart.retain(|n| *n != id);
-                        home.gone=Some(id);
-                        // (tiles still gliding to their places go on: the glide leaves out the
-                        // one going into the bin; cut off, they were drawn whole in their places,
-                        // 50 ms on the phone, and jumped there)
-                        s.pressed=None;
-                        continue;
-                    }
-                    home.foot.hover(false, Instant::now());
-                    // (and the bin is not left open under the next tile picked up: its first move
-                    // would be felt as taken away from it)
-                    home.over_remove=false;
                     violet::haptic("commit");
                     if let Err(err)=home.layout.save(){println!("home: layout save: {err}")}
                     // it comes down where it belongs at the speed it was let go (os/shell.js:
@@ -1746,6 +1697,41 @@ fn main() {
                     s.pressed=None;
                     continue;
                 }else if let Some(d)=d.filter(|d|!d.moved) {
+                    // a tile's remove key (faceplate e5e53c9, `[data-rm]`): over its tile and the
+                    // gap, so it is found before the tile under the finger; Done is over it
+                    let rm = (!home.index && !bento::Home::done().contains(e.x, e.y))
+                        .then(|| {
+                            (0..s.apps.len()).rev().find(|&i| {
+                                !edit::protected(&s.apps[i].name)
+                                    && home.gone.as_deref() != Some(s.apps[i].name.as_str())
+                                    && home.tile_rect(i).map(remove::reach).is_some_and(|r| r.contains(e.x, e.y) && r.contains(d.start_x, d.start_y))
+                            })
+                        })
+                        .flatten();
+                    if let Some(i) = rm {
+                        let now = Instant::now();
+                        let id = s.apps[i].name.clone();
+                        // (one still shrinking is taken off now, and the others begin to close up)
+                        if swallow.is_some() {
+                            bin_before_pick(&mut home, &mut s, &installed, visit, &mut swallow, &mut gliding, &mut flat, &mut was_flat, &mut stage, &fonts, tiles, None, now);
+                        }
+                        let Some(i) = s.apps.iter().position(|a| a.name == id) else { continue };
+                        let Some(r) = home.tile_rect(i) else { continue };
+                        violet::haptic("commit");
+                        // it shrinks away where it stands, its key with it; then the others close
+                        // up (edit mode's frames: the gap closes `seconds` after the press)
+                        if let Some(sprite) = glide::draw_alone(&home, &s, i, r.width(), r.height()) {
+                            if let Some(st) = flat.as_mut() {
+                                st.canvas.reset_clip();
+                                st.canvas.fill(r.intersect(tiles), violet::faceplate::g().chassis);
+                            }
+                            swallow = Some(glide::Swallow { id: id.clone(), sprite, from: ((r.x0 + r.x1) as f32 / 2.0, (r.y0 + r.y1) as f32 / 2.0), closed: false });
+                            home.gone = Some(id);
+                            home.foot.drop(now);
+                        }
+                        s.pressed = None;
+                        continue;
+                    }
                     if bento::Home::done().contains(e.x,e.y)||d.tile.is_none(){home.editing=false;violet::haptic("tick");}
                     else if !home.index && d.began.elapsed()<Duration::from_millis(violet::faceplate::tokens::gesture::LONG_PRESS as u64){
                         let i=d.tile.unwrap();
@@ -1794,7 +1780,7 @@ fn main() {
                     home.apart.clear();
                     bin_now(&mut home, &mut s, &installed, visit, &mut swallow, &mut stage);
                 }
-                home.arrange(&s.apps);s.pressed=None;home.over_remove=false;
+                home.arrange(&s.apps);s.pressed=None;
                 // (still in edit mode nothing has changed: its frames go on; ended, Home at rest
                 // is made from the still picture, if every tile stands in it where it stands now
                 // (else Home is drawn whole), and the key at the foot goes down over it)
@@ -2260,12 +2246,11 @@ fn main() {
             if home.lifted.is_none() || drag.is_none() {
                 auto_scroll = None;
             }
-            let deleting = home.deleting();
-            home.foot.step(deleting, now);
+            home.foot.step(false, now);
             // a tile held at the top or the foot: Home scrolls under it, at a speed that comes
             // and goes on a spring, a little every frame (not twelve a move of the finger)
             if let (Some(cr), Some(d)) = (carry.as_mut().filter(|_| home.lifted.is_some()), drag.as_mut()) {
-                let depth = if home.over_remove { 0.0 } else { carry::scroll_depth(d.at.1) };
+                let depth = carry::scroll_depth(d.at.1);
                 let by = cr.scroll_by(depth, dt, now);
                 if by != 0.0 {
                     let was = home.scroll;
@@ -2299,17 +2284,11 @@ fn main() {
                     }
                 }
             }
-            // a tile let go into the bin: once the lid is shut the others close up, on the
-            // curve of edit mode; `stays` after the drop the key says Done again
+            // a tile taken off with its remove key: once it has shrunk away the others close up,
+            // on the curve of edit mode (os/shell.js: `.finished.then(() => glide(...))`)
             if let Some(t) = home.foot.since_drop(now) {
-                use violet::faceplate::interactions::edit_foot;
-                // (os/shell.js: the gap closes 0.05 s after the lid has landed, 0.45 s after the drop)
-                let close = edit_foot::SWALLOW + (edit_foot::bin::SHUT_AFTER + edit_foot::bin::LID_SHUTS + 0.05 - edit_foot::SWALLOW).max(0.0);
-                // the lid lands (os/shell.js: at shutAfter + lidShuts × 0.55 after the drop)
-                if !clacked && t >= edit_foot::bin::SHUT_AFTER + edit_foot::bin::LID_SHUTS * 0.55 {
-                    clacked = true;
-                    violet::haptic(edit_foot::bin::CLACK);
-                }
+                use violet::faceplate::interactions::{edit_foot, edit_remove};
+                let close = edit_remove::SECONDS;
                 if let Some(sw) = swallow.as_mut().filter(|sw| !sw.closed && t >= close) {
                     sw.closed = true;
                     let from = gliding.as_ref().map_or_else(|| home.rects(&s.apps), |g| g.rects(&home, &s, now));
@@ -2391,6 +2370,32 @@ fn main() {
                     }
                     tremble::compose(&mut c, &still.canvas, &rects, tiles, home.motion_ms, violet::faceplate::g().chassis);
                 }
+            }
+            // edit mode's remove keys, over the tiles and the gaps, each turned with its tile (none
+            // while a tile is carried: os.css `.os-carrying .os-edit`). The first row's reach
+            // over the tiles' top: that strip is ground while Home is at its top
+            if home.lifted.is_none() && !home.index {
+                let over = violet::faceplate::px(violet::faceplate::interactions::edit_remove::OUT);
+                let clip = if home.scroll <= 0.0 && tiles.y0 > over {
+                    let strip = Rect::new(0, tiles.y0 - over, violet::W as i32, tiles.y0);
+                    c.reset_clip();
+                    c.fill(strip, violet::faceplate::g().chassis);
+                    shown = shown.union(strip);
+                    Rect::new(0, strip.y0, violet::W as i32, tiles.y1)
+                } else {
+                    tiles
+                };
+                let moving = gliding.as_ref().map(|g| g.rects(&home, &s, now));
+                let at = |i: usize| match &moving {
+                    Some(m) => m.get(&s.apps[i].name).copied(),
+                    None => home.tile_rect(i),
+                };
+                let turn = |i: usize| phases.get(i).map_or(0.0, |&p| tremble::angle(p, home.motion_ms));
+                let skip = |i: usize| {
+                    let n = s.apps[i].name.as_str();
+                    edit::protected(n) || home.gone.as_deref() == Some(n) || home.is_apart(n)
+                };
+                remove::draw_all(&mut c, s.apps.len().min(home.cells.len()), at, turn, skip, clip);
             }
             if let (Some(sw), Some(t)) = (swallow.as_ref(), home.foot.since_drop(now)) {
                 sw.draw(&mut c, t, tiles);
