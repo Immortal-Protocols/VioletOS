@@ -355,7 +355,7 @@ def marks(repo, sets=("rough",)):
     import math, struct
     # the pictures whose film never stops (MARK[name].wave in src/icons/art.js: the flag, the tree, and
     # those of 8 Dec: the record, the voice, the lifter, weather, the map, the globe, the download)
-    TURNS = {"missions", "tree", "music", "recorder", "health", "weather", "maps", "browser", "store", "build", "plant", "bluetooth"}
+    TURNS = {"missions", "tree", "music", "recorder", "health", "weather", "maps", "browser", "store", "build", "plant"}
     src = repo / "handoff/data/art.json"
     if not src.exists():
         return
