@@ -2,14 +2,14 @@
   "schema_version": "1.0.0",
   "repo": "Immortal-Protocols/VioletOS",
   "count": 28,
-  "generated_at": "2026-12-09T02:31:58Z",
+  "generated_at": "2026-12-09T03:29:47Z",
   "missions": [
     {
       "number": 221,
       "title": "[Mission] Keep live voice sessions active while the screen is off",
-      "state": "open",
+      "state": "closed",
       "html_url": "https://github.com/Immortal-Protocols/VioletOS/issues/221",
-      "updated_at": "2026-12-09T02:31:36Z",
+      "updated_at": "2026-12-09T03:29:39Z",
       "labels": [
         "mission",
         "mission:os",
