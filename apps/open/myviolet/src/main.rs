@@ -40,11 +40,14 @@ use violet::{
 };
 
 const PLACES: [&str; 2] = ["Yours", "Open source"];
-/// The places' container: 56 high, 24 over the bottom edge; what scrolls stands above it.
-const FOOT: f32 = 800.0 - 24.0 - studio::PLACES_H;
+/// (9 Dec, faceplate interactions.foot: every foot 12 from the sides and 12 from the bottom) My
+/// Violet's page, its keys and its places 12 in from the sides; the places 12 over the bottom edge.
+const SIDE: f32 = 12.0;
+/// The places' container: 56 high, 12 over the bottom edge; what scrolls stands above it.
+const FOOT: f32 = 800.0 - 12.0 - studio::PLACES_H;
 const KEY_H: f32 = 63.0;
-/// A page's keys: their foot 24 over the bottom edge (or over the keyboard), a seam apart.
-const KEYS_FOOT: f32 = 24.0;
+/// A page's keys: their foot 12 over the bottom edge (or over the keyboard), a seam apart.
+const KEYS_FOOT: f32 = 12.0;
 /// The scroll's padding at its foot.
 const PAD_FOOT: f32 = 56.0;
 // Studio's translucent inks as they stand on the white and on a tile, mixed opaque (the canvas
@@ -505,9 +508,9 @@ impl App {
                 }
                 Part::Tile(t) if seen(t.top, t.h) => self.tile(cv, f, t, t.top + o, t.hit.is_some() && t.hit == pressed),
                 Part::Facts(top, facts) if seen(*top, 84.0) => {
-                    let w = (344.0 - 2.0 * studio::gap()) / 3.0;
+                    let w = (336.0 - 2.0 * studio::gap()) / 3.0;
                     for (n, (value, label)) in facts.iter().enumerate() {
-                        let x = studio::EDGE + n as f32 * (w + studio::gap());
+                        let x = SIDE + n as f32 * (w + studio::gap());
                         studio::tile(cv, x, top + o, w, 84.0, TILE);
                         // (`.mv-facts b`: no tabular figures; the reference's rounded face is narrower
                         // than Inter, -0.06 em sets the words as wide as it does)
@@ -515,7 +518,7 @@ impl App {
                         f.label(cv, body(), label, x + 20.0, top + o + 46.0, SOFT_ON_TILE);
                     }
                 }
-                Part::Group(text, top) if seen(*top, 20.0) => f.label(cv, body(), text, studio::EDGE + studio::IN, top + o, FAINT_ON_WHITE),
+                Part::Group(text, top) if seen(*top, 20.0) => f.label(cv, body(), text, SIDE + studio::IN, top + o, FAINT_ON_WHITE),
                 Part::Key(k) if seen(k.y, KEY_H) => self.key(cv, f, &Key_ { y: k.y + o, ..k.clone() }, pressed == Some(k.hit)),
                 Part::Field(top) if seen(*top, 56.0) => self.field(cv, f, top + o),
                 _ => {}
@@ -524,19 +527,19 @@ impl App {
     }
 
     fn tile(&self, cv: &mut Canvas, f: &Typography, t: &Tile, y: f32, pressed: bool) {
-        studio::tile(cv, studio::EDGE, y, 344.0, t.h, if pressed { PRESSED } else { TILE });
+        studio::tile(cv, SIDE, y, 336.0, t.h, if pressed { PRESSED } else { TILE });
         let left = match t.pic {
             Some(name) => {
-                fp::picture(cv, name, film_frame(name, self.began), studio::EDGE + 20.0, y + ((t.h - 48.0) / 2.0).round(), 48.0, (Hold::Grid, Hold::Grid), PIC_INK, None);
-                studio::EDGE + 84.0
+                fp::picture(cv, name, film_frame(name, self.began), SIDE + 20.0, y + ((t.h - 48.0) / 2.0).round(), 48.0, (Hold::Grid, Hold::Grid), PIC_INK, None);
+                SIDE + 84.0
             }
-            None => studio::EDGE + studio::IN,
+            None => SIDE + studio::IN,
         };
-        let mut room = 352.0 - 22.0 - left;
+        let mut room = 348.0 - 22.0 - left;
         if let Some(tag) = t.tag {
             let style = Style { size: 13.0, ..body() };
             let w = f.width(style, tag) + 24.0;
-            let (x, ty) = (352.0 - 22.0 - w, y + ((t.h - 28.0) / 2.0).round());
+            let (x, ty) = (348.0 - 22.0 - w, y + ((t.h - 28.0) / 2.0).round());
             cv.round_rect(studio::rect(x, ty, w, 28.0), 14.0 * SCALE, if pressed { TAG_PRESSED } else { TAG });
             f.label(cv, style, tag, x + 12.0, ty + 4.0, INK);
             room = x - 8.0 - left;
@@ -549,9 +552,9 @@ impl App {
 
     /// The field of the Rename sheet: what is typed, selected or with the caret after it.
     fn field(&self, cv: &mut Canvas, f: &Typography, y: f32) {
-        cv.round_rect(studio::rect(studio::EDGE, y, 344.0, 56.0), studio::KEY_RADIUS * SCALE, studio::FIELD);
+        cv.round_rect(studio::rect(SIDE, y, 336.0, 56.0), studio::KEY_RADIUS * SCALE, studio::FIELD);
         // (the words a point under the middle, as the browser sets an input's line)
-        let (x, top) = (studio::EDGE + 24.0, y + 19.0);
+        let (x, top) = (SIDE + 24.0, y + 19.0);
         let text = f.fit(body(), &self.typed, 296.0);
         let w = f.width(body(), &text);
         if self.selected && !text.is_empty() {
@@ -572,10 +575,10 @@ impl App {
             (false, false) => (TILE, INK),
             (false, true) => (PRESSED, INK),
         };
-        cv.round_rect(studio::rect(studio::EDGE, k.y, 344.0, KEY_H), studio::KEY_RADIUS * SCALE, fill);
+        cv.round_rect(studio::rect(SIDE, k.y, 336.0, KEY_H), studio::KEY_RADIUS * SCALE, fill);
         let tw = f.width(key_style(), &k.word);
         let mark = if k.ring { 38.0 } else { 0.0 };
-        let left = studio::EDGE + (344.0 - tw - mark) / 2.0;
+        let left = SIDE + (336.0 - tw - mark) / 2.0;
         if k.ring {
             ring::draw(cv, left + 14.0, k.y + KEY_H / 2.0, 28.0, Mode::Hand, self.ring_t(), ink);
         }
@@ -600,7 +603,7 @@ impl App {
         };
         for part in &p.parts {
             match part {
-                Part::Key(k) if k.ring => add(studio::rect(studio::EDGE, k.y - off, 344.0, KEY_H)),
+                Part::Key(k) if k.ring => add(studio::rect(SIDE, k.y - off, 336.0, KEY_H)),
                 Part::Picture(name, x, top, side) if fp::marks::film(name).is_some_and(|(_, n, _, _)| n > 1) => add(studio::rect(x - 4.0, top - off - 4.0, side + 8.0, side + 8.0)),
                 _ => {}
             }
@@ -616,7 +619,7 @@ impl App {
             return Some((Hit::Back, false));
         }
         for k in &p.keys {
-            if (studio::EDGE..352.0).contains(&x) && (k.y..k.y + KEY_H).contains(&y) {
+            if (SIDE..348.0).contains(&x) && (k.y..k.y + KEY_H).contains(&y) {
                 return Some((k.hit, false));
             }
         }
@@ -624,7 +627,7 @@ impl App {
             return None;
         }
         let cy = y + self.list_ref().shown();
-        if !(studio::EDGE..352.0).contains(&x) {
+        if !(SIDE..348.0).contains(&x) {
             return None;
         }
         for part in &p.parts {
@@ -639,8 +642,8 @@ impl App {
     }
 
     fn thumb_at(x: f32) -> f32 {
-        let cell = (344.0 - 8.0) / 2.0;
-        (x - studio::EDGE - 4.0 - cell / 2.0).clamp(0.0, cell) / cell
+        let cell = (336.0 - 8.0) / 2.0;
+        (x - SIDE - 4.0 - cell / 2.0).clamp(0.0, cell) / cell
     }
 
     fn go_place(&mut self, place: usize) {
@@ -677,7 +680,7 @@ impl App {
         match kind {
             TOUCH_DOWN => {
                 self.pressed = None;
-                if self.scr() == Scr::Main && (FOOT..FOOT + studio::PLACES_H).contains(&y) && (studio::EDGE..352.0).contains(&x) {
+                if self.scr() == Scr::Main && (FOOT..FOOT + studio::PLACES_H).contains(&y) && (SIDE..348.0).contains(&x) {
                     self.down = Some(Down { at: (x, y), on_places: true, ..Down::default() });
                     return None;
                 }
@@ -893,7 +896,7 @@ fn back_key(cv: &mut Canvas, pressed: bool) {
 /// The places at the foot: the grey container, the white tile 4 in standing at `at`, the chosen
 /// word in ink.
 fn places(cv: &mut Canvas, f: &Typography, y: f32, names: &[&str], at: f32, chosen: usize) {
-    let (x, w) = (studio::EDGE, 344.0);
+    let (x, w) = (SIDE, 336.0);
     studio::tile(cv, x, y, w, studio::PLACES_H, TILE);
     let cell = (w - 8.0) / names.len() as f32;
     cv.round_rect(studio::rect(studio::at(x + 4.0 + cell * at), y + 4.0, cell, studio::PLACES_H - 8.0), studio::KEY_RADIUS * SCALE, GROUND);
