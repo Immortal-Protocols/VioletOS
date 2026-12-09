@@ -33,6 +33,11 @@ pub const EDGE: f32 = 8.0;
 pub const IN: f32 = 32.0;
 pub const ROW_H: f32 = 86.0;
 pub const KEY_H: f32 = 63.0;
+/// (9 Dec, the owner: "the bottom padding from buttons is not the same as the left and right";
+/// faceplate interactions.foot) every foot: its keys or places 12 from the screen's sides and 12
+/// from its bottom; keys 4 apart, corner 19 (concentric with the screen's ~31), places 23.
+pub const FOOT_SIDE: f32 = 12.0;
+pub const FOOT_BOTTOM: f32 = 12.0;
 pub const PLACES_H: f32 = 56.0;
 pub const FIELD_H: f32 = 52.0;
 /// a page's name: its line box's top
@@ -154,7 +159,7 @@ pub fn key(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, h: f32, word
 /// chosen one a white tile 4 in, sliding; `at` is where the white tile stands (0 … n − 1, a
 /// fraction while it slides), `chosen` the one whose word is ink.
 pub fn places(cv: &mut Canvas, f: &Typography, y: f32, names: &[&str], at: f32, chosen: usize) {
-    let (x, w) = (EDGE, 360.0 - 2.0 * EDGE);
+    let (x, w) = (FOOT_SIDE, 360.0 - 2.0 * FOOT_SIDE);
     tile(cv, x, y, w, PLACES_H, TILE);
     let n = names.len().max(1) as f32;
     let cell = (w - 8.0) / n;
@@ -169,8 +174,8 @@ pub fn places(cv: &mut Canvas, f: &Typography, y: f32, names: &[&str], at: f32, 
 
 /// Which place a touch at `tx` chose.
 pub fn place_at(tx: f32, count: usize) -> usize {
-    let cell = (360.0 - 2.0 * EDGE - 8.0) / count.max(1) as f32;
-    (((tx - EDGE - 4.0) / cell).floor().max(0.0) as usize).min(count.saturating_sub(1))
+    let cell = (360.0 - 2.0 * FOOT_SIDE - 8.0) / count.max(1) as f32;
+    (((tx - FOOT_SIDE - 4.0) / cell).floor().max(0.0) as usize).min(count.saturating_sub(1))
 }
 
 /// The search field: 52 high, the field's grey, a magnifier 22 in and the words after it.
@@ -199,7 +204,11 @@ pub fn foot_edge(cv: &mut Canvas, bottom: f32) {
     if y2 <= y0 || clip.x1 <= clip.x0 {
         return;
     }
-    let (x0, x1) = (clip.x0 as usize, clip.x1 as usize);
+    // (9 Dec, "a random blurred square sometimes appears") the blur reads the whole width of the
+    // canvas, whatever the clip: read only within a partial redraw's clip it clamped at the clip's
+    // sides and differed from the rows round it, a square. It writes only within the clip.
+    let (x0, x1) = (0usize, cv.w);
+    let (cx0, cx1) = (clip.x0.max(0) as usize, (clip.x1.max(0) as usize).min(cv.w));
     let w = x1 - x0;
     // the source: the rows the blur reads, 2R over and under, the ground under `bottom`
     let (s0, s1) = (y0 - 2 * R, y2 + 2 * R);
@@ -250,8 +259,8 @@ pub fn foot_edge(cv: &mut Canvas, bottom: f32) {
         let (m, tint) = (ramp(&MIX, t), ramp(&TINT, t));
         let r = (y - s0) as usize;
         let row = y as usize * cv.w;
-        for x in 0..w {
-            let c = cv.px[row + x0 + x];
+        for x in cx0..cx1 {
+            let c = cv.px[row + x];
             let src = [((c >> 16) & 255) as f32, ((c >> 8) & 255) as f32, (c & 255) as f32];
             let bl = buf[r * w + x];
             let mut out = 0xFF00_0000u32;
@@ -260,7 +269,7 @@ pub fn foot_edge(cv: &mut Canvas, bottom: f32) {
                 let v = v + (g[k] - v) * tint;
                 out |= (v.round().clamp(0.0, 255.0) as u32) << sh;
             }
-            cv.px[row + x0 + x] = out;
+            cv.px[row + x] = out;
         }
     }
 }

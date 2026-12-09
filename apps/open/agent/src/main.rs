@@ -2343,6 +2343,7 @@ mod tests {
 
     #[test]
     fn the_liquid_pours_in_the_tone_of_the_agents_own_page() {
+        let _look = super::faceplate::classic();
         // Display's liquid gives way to this tone as the agent's screen pours out; it is the
         // page's own ground, paired or not (round 4: it was the island's light stone over the
         // dark page, a light flash over the whole screen)
