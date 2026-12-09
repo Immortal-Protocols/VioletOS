@@ -1706,7 +1706,7 @@ fn picture(id: &str) -> &str {
         "ladybird" => "browser",
         "violet-repos" => "store",
         "obskura" => "camera",
-        "buzz" => "messages",
+        "buzz" | "bitchat" => "messages",
         other => other,
     }
 }

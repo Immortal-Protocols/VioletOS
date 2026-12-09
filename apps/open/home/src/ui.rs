@@ -179,7 +179,8 @@ pub fn apps(listing: &str) -> Vec<App> {
         let Some((name, title)) = line.split_once('\t') else { continue };
         let name = name.trim();
         let title = title.trim();
-        if name.is_empty() || name == "home" || name == "bitchat" || !seen.insert(name.to_string()) {
+        // (9 Dec) in Studio bitchat is Messages, designed (faceplate os/apps/messages.js): it is on Home
+        if name.is_empty() || name == "home" || (name == "bitchat" && !violet::faceplate::studio::on()) || !seen.insert(name.to_string()) {
             continue;
         }
         found.push(App { name: name.to_string(), title: title.to_string() });
@@ -226,6 +227,7 @@ pub fn display_label(a: &App) -> &str {
         "agent" => "Agent",
         "obskura" => "Camera",
         "buzz" => "Chat",
+        "bitchat" => "Messages",
         "settings" => "Settings",
         "missions" => "Missions",
         // the games' names, as the Arcade prints them (games.rs)

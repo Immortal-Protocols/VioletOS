@@ -223,7 +223,7 @@ impl Layout {
             for (id, title) in [("browser", "Browser"), ("camera", "Camera"), ("messages", "Messages")] {
                 // (not once the real one is on Home, from the Store: Camera as obskura, and so on)
                 let alias = CATALOG.iter().find(|(c, ..)| *c == id).map_or(id, |(_, _, a)| *a);
-                let here = apps.iter().any(|a| a.name == id || a.name == alias || a.title.eq_ignore_ascii_case(title));
+                let here = apps.iter().any(|a| a.name == id || a.name == alias || a.title.eq_ignore_ascii_case(title) || (id == "messages" && a.name == "bitchat"));
                 if !here && !self.hidden.contains(&format!("{SUGGEST}{id}")) {
                     apps.push(App { name: format!("{SUGGEST}{id}"), title: title.to_string() });
                 }
@@ -299,6 +299,8 @@ pub fn on_home(name: &str) -> bool {
         // (9 Dec) My Violet, your applications (faceplate os/shell.js CORE)
         "missions" | "music" | "locomo" | "recorder" | "calculator" | "compass" | "notes" | "faceplate-notes" | "arcade"
             | "health" | "store" | "violet-repos" | "settings" | "myviolet"
+            // (9 Dec) Messages is built (bitchat in Studio): its real tile, not the page of one not built
+            | "bitchat"
     )
 }
 pub fn protected(id: &str) -> bool {
@@ -361,7 +363,7 @@ mod tests {
         let installed = listed(&["music", "meld", "moonlander", "hypernova", "orbit", "ladybird", "bitchat", "fingerid", "chess", "arcade", "community", "missions"]);
         let mut names: Vec<_> = installed.iter().filter(|a| on_home(&a.name)).map(|a| a.name.clone()).collect();
         names.sort();
-        assert_eq!(names, ["arcade", "missions", "music"]);
+        assert_eq!(names, ["arcade", "bitchat", "missions", "music"]);
     }
 
     /// Round 25: a game is on Home only once its owner put it there (the Arcade's key), even if
@@ -400,7 +402,7 @@ mod tests {
             names(&layout),
             // (8 Dec) the tiles not built yet are Browser, Camera and Messages, not Community; Camera
             // is here already (obskura)
-            ["music", "store", "settings", "kino", "afterglow", "obskura", "wifispeed", "customapp", "suggest-browser", "suggest-messages"]
+            ["music", "store", "settings", "bitchat", "kino", "afterglow", "obskura", "wifispeed", "customapp", "suggest-browser"] /* (9 Dec: Messages is bitchat, designed, on Home) */
         );
 
         // User-hidden installed app stays hidden until restored via home.restore.
