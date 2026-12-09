@@ -19,7 +19,7 @@ pub const COUNTS_TOP: f32 = 199.5;
 pub const SEARCH_TOP: f32 = 276.0;
 pub const LIST_TOP: f32 = SEARCH_TOP + st::FIELD_H + 16.0;
 /// The Record key: 63 high, its foot 21 over the bottom edge (716 … 779).
-pub const KEY_FOOT: f32 = 21.0;
+pub const KEY_FOOT: f32 = 12.0; // (9 Dec, interactions.foot: 12 under the key, as at its sides)
 /// A row's words stand 24 in from its sides (`--fp-pad-lg` in Studio).
 pub const ROW_IN: f32 = 24.0;
 

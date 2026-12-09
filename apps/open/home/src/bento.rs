@@ -241,7 +241,9 @@ pub fn field() -> Rect {
 
 pub fn mic() -> Rect {
     if fp::studio::on() {
-        return fp::bounds(WIDTH - layout::MARGIN - 4.0 - STUDIO_MIC, FIELD_Y + 4.0, STUDIO_MIC, STUDIO_MIC);
+        // (9 Dec, the owner: "for the search function I want to remove the dictate icon up top") no
+        // microphone key in Studio's field: nowhere to touch
+        return Rect::new(0, 0, 0, 0);
     }
     fp::bounds(
         WIDTH - layout::MARGIN - size::CONTROL_MD,
@@ -257,7 +259,7 @@ const STUDIO_FIELD_H: f32 = 52.0;
 const STUDIO_FIELD_R: f32 = 23.0;
 const STUDIO_MIC: f32 = 44.0;
 const STUDIO_WORDS_X: f32 = 62.0;
-const STUDIO_CLEAR: (f32, f32) = (281.0, 11.0);
+const STUDIO_CLEAR: (f32, f32) = (322.0, 11.0); // (9 Dec: where the microphone was, its centre 26 from the field's end)
 /// The applications search offers before anything is typed, after the ones used last
 /// (os/shell.js `CORE`).
 const CORE: [&str; 15] = ["music", "recorder", "calculator", "compass", "notes", "maps", "arcade", "chess", "meld", "health", "pixels", "missions", "myviolet", "store", "settings"];
@@ -511,7 +513,7 @@ impl Home {
     /// tiles go into the page there) to the bottom of the glass: 16 of padding, the line 14/20,
     /// 12, the key 63 high, 24 under it.
     const SETUP_KEY_H: f32 = 63.0;
-    const SETUP_UNDER: f32 = 24.0;
+    const SETUP_UNDER: f32 = 12.0; // (9 Dec, interactions.foot: 12 under, as at its sides)
     const SETUP_GAP: f32 = 12.0;
     const SETUP_FADE: f32 = 16.0;
 
@@ -642,7 +644,7 @@ impl Home {
                     return Some(crate::ui::MIC);
                 }
                 let c = fp::px(STUDIO_CLEAR.0);
-                if !self.query.is_empty() && f.contains(x, y) && (c - fp::px(22.0)..mic().x0).contains(&x) {
+                if !self.query.is_empty() && f.contains(x, y) && (c - fp::px(22.0)..f.x1).contains(&x) {
                     return Some(CLEAR);
                 }
             } else if !self.query.is_empty() && f.contains(x, y) && x >= f.x1 - fp::px(size::CONTROL_MD) {
@@ -1342,11 +1344,7 @@ impl Home {
                 canvas.fill(self.caret().offset(0, dy), st::INK);
             }
         }
-        let mic = mic().offset(0, dy);
-        let pressed = state.pressed == Some(crate::ui::MIC);
-        let (mx, my) = ((mic.x0 + mic.x1) as f32 / 2.0, (mic.y0 + mic.y1) as f32 / 2.0);
-        canvas.round_rect(mic, STUDIO_MIC / 2.0 * fp::SCALE, if pressed { st::KEY_PRESSED } else { st::KEY });
-        fp::icon(canvas, "mic", mx / fp::SCALE - 10.0, my / fp::SCALE - 10.0, 20.0, st::ON_KEY);
+        // (9 Dec: no microphone key in Studio's field)
     }
 
     pub fn caret(&self) -> Rect {
@@ -1706,8 +1704,9 @@ mod tests {
         let _look = violet::faceplate::look::hold_worn();
         violet::faceplate::look::wear(violet::faceplate::look::settings_from(violet::faceplate::look::PHONE_BASE));
         assert!(fp::studio::on());
-        assert_eq!(Home::setup_button_rect(), fp::bounds(12.0, 713.0, 336.0, 63.0));
-        assert_eq!(Home::setup_card_rect(), fp::bounds(0.0, 665.0, 360.0, 135.0));
+        // (9 Dec, interactions.foot: the key 12 over the foot, as at its sides; it stood 24 over it)
+        assert_eq!(Home::setup_button_rect(), fp::bounds(12.0, 725.0, 336.0, 63.0));
+        assert_eq!(Home::setup_card_rect(), fp::bounds(0.0, 677.0, 360.0, 123.0));
         assert_eq!(Home::setup_clearance(), 104.0);
         let mut s = crate::pull::tests::state();
         s.setup = crate::ui::Setup::Wifi;
