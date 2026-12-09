@@ -272,6 +272,10 @@ struct Board {
     zc_flips: u32,
     gpu_blits: u32,
     fg_boot_layer0: u32,
+    /// (9 Dec) The backlight Settings asked for last (percent, bits 0-7), whether this board
+    /// drove the panel with it (bit 8: the G Pure's DCS 0x51; the G Play does not yet), and how
+    /// often it was asked (bits 16-31): status word 443.
+    lit: u32,
 }
 
 fn mdss_r32(addr: usize) -> u32 {
@@ -708,6 +712,8 @@ impl Board {
         // Words 441-442: Fogona zero-copy VSync flips and GPU 2D blit count.
         put(441, self.zc_flips);
         put(442, self.gpu_blits);
+        // Word 443: the backlight asked for (`set_brightness`).
+        put(443, self.lit);
         for (i, w) in d.comp.budget.words().iter().enumerate() {
             put(5 + i, *w);
         }
@@ -1108,6 +1114,23 @@ impl Hardware for Board {
         }
     }
     fn set_brightness(&mut self, percent: u8) {
+        // (9 Dec, the owner: "we have a slider but you can't control the display brightness on
+        // the phone yet") Settings' slider reaches here on every board (Settings › Display, sys
+        // `brightness N`, SCREEN_BRIGHTNESS, the compositor's `set_brightness`; also 0 when the
+        // screen goes off and the kept value when it comes on): what was asked is kept for the
+        // status page, word 443, read over USB (`moto-package display-status`).
+        let asks = (self.lit >> 16).wrapping_add(1) & 0xffff;
+        self.lit = percent.min(100) as u32 | (cfg!(moto_board) as u32) << 8 | asks << 16;
+        if cfg!(fogona_board) {
+            // Moto G Play 2024: NOT DRIVEN YET. Its panel (icnl9916c, nt36528 or ili9883c, as the
+            // loader's `mmi,panel_name` says) is behind Qualcomm's DSI0 (FG_DSI0, mapped here), not
+            // the MediaTek DSI the G Pure's write below assumes. Its backlight is set either by
+            // DCS 0x51 (WRDISBV) through that controller's command DMA, or by the PMIC's WLED or
+            // an I2C LED driver, as the panel's dtbo says (`qcom,mdss-dsi-bl-pmic-control-type`,
+            // `qcom,mdss-dsi-bl-max-level`). Nothing is written until the phone has shown which
+            // (README › The backlight).
+            return;
+        }
         if !cfg!(moto_board) {
             return;
         }
@@ -1549,6 +1572,7 @@ pub fn run() -> ! {
         zc_flips: 0,
         gpu_blits: 0,
         fg_boot_layer0: (1 << 24) | (2 << 0),
+        lit: 0,
     };
     board.probe();
     // The beam's registers and its burst (4 ms), once, before anything is

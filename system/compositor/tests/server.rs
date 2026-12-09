@@ -70,6 +70,8 @@ struct Phone {
     /// The Display call now (`call`), and the call that last wrote each row.
     gen: u32,
     row_gen: Vec<u32>,
+    /// (9 Dec) The backlight levels Display asked the board for, in order (`set_brightness`).
+    lit: Vec<u8>,
 }
 
 /// A panel that scans scanout top to bottom LINES lines a frame (the last 40 blanking), and
@@ -113,6 +115,7 @@ impl Phone {
             layer_buf: 0,
             frame_wanted: false,
             cleaned_open: Vec::new(),
+            lit: Vec::new(),
             layer_switches: 0,
             cached: true,
             scanout_calls: 0,
@@ -251,6 +254,9 @@ impl Hardware for Phone {
     }
     fn want_frame_done(&mut self, on: bool) {
         self.frame_wanted = on;
+    }
+    fn set_brightness(&mut self, percent: u8) {
+        self.lit.push(percent);
     }
 }
 
@@ -3345,4 +3351,21 @@ fn film_of_the_liquid_edge() {
             k += 1;
         }
     }
+}
+
+/// (9 Dec, the owner: "we have a slider but you can't control the display brightness on the phone
+/// yet") Settings' slider reaches the board: the trusted UI's `brightness N` is SCREEN_BRIGHTNESS,
+/// which Display hands to the board's `set_brightness` and keeps; asked with u32::MAX it says what
+/// it keeps and asks the board nothing; a value past 100 changes nothing. (Whether the board's
+/// call lights the panel is the board's: services/display/process.rs.)
+#[test]
+fn the_brightness_asked_for_reaches_the_board() {
+    let (mut d, mut p) = phone(None);
+    let r = d.call(&mut p, OPEN, Message::new(EXECUTE, SCREEN_BRIGHTNESS, 40));
+    assert_eq!((r.op, r.arg), (Message::result(0).op, 40));
+    assert_eq!(p.lit.last(), Some(&40));
+    let asked = p.lit.len();
+    assert_eq!(d.call(&mut p, OPEN, Message::new(EXECUTE, SCREEN_BRIGHTNESS, u32::MAX)).arg, 40);
+    assert_eq!(d.call(&mut p, OPEN, Message::new(EXECUTE, SCREEN_BRIGHTNESS, 150)).arg, 40);
+    assert_eq!(p.lit.len(), asked, "a question or a value past 100 asks the board nothing");
 }
