@@ -2573,6 +2573,12 @@ impl Display {
     /// as the reference hides "9:…" under the pour; not while the agent's edge is there), the
     /// liquid round the screen, then the droplet and its dots over it (one black: one liquid).
     fn lay<H: super::display::Hardware>(&self, pen: &mut Pen<H>, y: u32, j: &Job, cols: Option<&[f32]>) {
+        // (9 Dec) only the phone's Display lays the band over an app (`over_app` is cfg!(band_over_app) && …): said
+        // where the compiler sees it, so elsewhere the liquid's and the droplet's drawing is not built at all (the
+        // 32-bit QEMU image's catalog has one 1 MiB window)
+        if !cfg!(band_over_app) {
+            return;
+        }
         let band_row = y < j.band_rows;
         if band_row && !self.edge_on {
             ui::paint_over(pen, self.band.status, self.band.indicators, &j.voice, j.ink, self.band.studio);

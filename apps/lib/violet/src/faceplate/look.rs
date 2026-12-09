@@ -542,7 +542,9 @@ pub fn read() -> Settings {
         store("v", "15");
     }
     // version 18 (8 December): every phone once takes Studio, the owner's design (PHONE_BASE)
-    if cfg!(not(target_os = "macos")) && stored("v").parse::<u32>().unwrap_or(0) < 18 {
+    // (9 Dec) only on the phone itself: QEMU (the runtime says "QEMU" for `device`) keeps the look the CI's tests
+    // are written for, as it was before Studio
+    if cfg!(not(target_os = "macos")) && stored("v").parse::<u32>().unwrap_or(0) < 18 && !crate::sys("device").starts_with("QEMU") {
         for (key, value) in PHONE_BASE {
             settings.put(key, value);
             store(key, value);

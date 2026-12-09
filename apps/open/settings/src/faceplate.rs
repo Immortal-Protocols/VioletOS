@@ -684,12 +684,15 @@ fn root_rest(st: &Status) -> Vec<Part> {
         Part::Rows {
             lamps: Vec::new(),
             label: None,
-            rows: vec![
-                // (9 Dec, settings.js `root`: Privacy first in its group)
-                nav("Privacy", "eye", String::new(), Act::Open(Page::Privacy)),
-                nav("Passcode", "lock", if st.passcode { "On" } else { "Off" }.into(), Act::Open(Page::Passcode)),
-                nav("Date and time", "clock", CITIES[st.city.min(CITIES.len() - 1)].into(), Act::Open(Page::Time)),
-            ],
+            // (9 Dec, settings.js `root`: Privacy first in its group, in Studio; the classic root is as it was)
+            rows: [
+                studio::on().then(|| nav("Privacy", "eye", String::new(), Act::Open(Page::Privacy))),
+                Some(nav("Passcode", "lock", if st.passcode { "On" } else { "Off" }.into(), Act::Open(Page::Passcode))),
+                Some(nav("Date and time", "clock", CITIES[st.city.min(CITIES.len() - 1)].into(), Act::Open(Page::Time))),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
         },
         Part::Rows {
             lamps: Vec::new(),

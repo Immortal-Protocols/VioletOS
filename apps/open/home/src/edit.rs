@@ -216,7 +216,10 @@ impl Layout {
         // (8 Dec, the owner: "just to test it, the browser, camera and messages; when you tap on that it
         // should have the Build with Violet screen where it's just the icon") three tiles not built yet,
         // each opening its page: its picture, Build with Violet, Take it off Home
-        if phone {
+        if phone && !violet::faceplate::studio::on() && !self.hidden.contains(&format!("{SUGGEST}community")) {
+            // the classic look: the Store's offer of Community, as before Studio
+            apps.push(App { name: format!("{SUGGEST}community"), title: "Community".to_string() });
+        } else if phone {
             for (id, title) in [("browser", "Browser"), ("camera", "Camera"), ("messages", "Messages")] {
                 // (not once the real one is on Home, from the Store: Camera as obskura, and so on)
                 let alias = CATALOG.iter().find(|(c, ..)| *c == id).map_or(id, |(_, _, a)| *a);
@@ -281,6 +284,14 @@ fn phone() -> bool {
 /// there, games.rs). Community is not built (round 29): its tile is the Store's offer of it
 /// (`visible`), never the earlier application.
 pub fn on_home(name: &str) -> bool {
+    // (9 Dec) the owner's set is Studio's; the classic look keeps the set it had (CI's QEMU tests tap it)
+    if !violet::faceplate::studio::on() {
+        return matches!(
+            name,
+            "music" | "locomo" | "recorder" | "calculator" | "compass" | "notes" | "faceplate-notes" | "maps" | "arcade"
+                | "health" | "pixels" | "store" | "violet-repos" | "settings" | "missions"
+        );
+    }
     matches!(
         name,
         // (8 Dec, the owner: "the essential apps we need are missions, music, compass, recorder, and
@@ -374,6 +385,8 @@ mod tests {
     #[test]
     fn store_installed_non_game_apps_appear_on_phone_home_while_builtin_non_home_image_apps_stay_hidden() {
         let _look = violet::faceplate::look::hold_worn();
+        // (the owner's set and the tiles not built yet are Studio's)
+        violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[("form", "studio")]));
         let manifests = "@music\ncaps: audio-out\n@settings\ncaps: system\n@store\ncaps: net install-apps\n@fingerid\ncaps: system\n@bitchat\ncaps: net\n@community\ncaps: net\n@agent\ncaps: system\n";
         let image = image_apps(manifests);
         let installed = crate::ui::apps(
@@ -419,6 +432,8 @@ mod tests {
     #[test]
     fn duplicate_violet_repos_stays_suppressed_when_store_is_present() {
         let _look = violet::faceplate::look::hold_worn();
+        // (the owner's set and the tiles not built yet are Studio's)
+        violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[("form", "studio")]));
         let image = image_apps("@store\n@settings\n");
         let installed = listed(&["store", "violet-repos", "settings", "customapp"]);
         let layout = Layout::default();

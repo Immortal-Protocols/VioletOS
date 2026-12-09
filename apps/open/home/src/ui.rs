@@ -199,8 +199,13 @@ pub fn apps(listing: &str) -> Vec<App> {
     let mut out = Vec::with_capacity(found.len());
     // (8 Dec) the owner's Home: Missions first, Music and Recorder, then Compass, Calculator, Notes, the
     // Arcade, Health, the Store and Settings (faceplate owner-home)
-    for name in ["missions", "locomo", "music", "recorder", "compass", "calculator", "notes", "faceplate-notes", "arcade", "health",
-        "violet-repos", "store", "settings", "myviolet", "maps", "chess", "meld", "pixels", "community", "ladybird"] {
+    // (9 Dec) the owner's order is Studio's; the classic look keeps the order it had
+    const STUDIO_ORDER: [&str; 20] = ["missions", "locomo", "music", "recorder", "compass", "calculator", "notes", "faceplate-notes", "arcade", "health",
+        "violet-repos", "store", "settings", "myviolet", "maps", "chess", "meld", "pixels", "community", "ladybird"];
+    const CLASSIC_ORDER: [&str; 18] = ["music", "locomo", "recorder", "calculator", "compass", "notes", "maps", "arcade", "chess", "meld", "health", "pixels",
+        "violet-repos", "store", "settings", "community", "ladybird", "missions"];
+    let order: &[&str] = if violet::faceplate::studio::on() { &STUDIO_ORDER } else { &CLASSIC_ORDER };
+    for &name in order {
         if let Some(pos) = found.iter().position(|a| a.name == name) {
             out.push(found.remove(pos));
         }

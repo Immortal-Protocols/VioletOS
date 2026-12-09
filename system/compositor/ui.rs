@@ -517,6 +517,9 @@ fn band_studio<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32) {
 /// The band over the app's own pixels: the time, the charge and the lamps in `ink`, an ink that
 /// reads on what lies under them (`band_ink`), and no ground.
 pub fn band_over_app<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32, voice: &VoiceRender, island: &IslandView, edge: Option<&Edge>, ink: u32, studio: bool) {
+    if !cfg!(band_over_app) {
+        return; // (only the phone's Display draws over an app: server.rs `lay`)
+    }
     match edge {
         // the agent's liquid edge round the screen, and the screen-share lamp Display alone sets
         Some(e) => {
