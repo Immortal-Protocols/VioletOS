@@ -917,15 +917,12 @@ impl Store {
         let (top, foot) = self.window();
         let n = self.rows() as f32;
         if studio_on() {
-            // under the last row (or the switch, when its kind has none) 24 of the page
+            // under the last row (on the first page at least under the switch, when its kind has
+            // none) 24 of the page
             let rows = self.rows();
-            let end = if rows > 0 {
-                self.row_top(rows - 1) + self.lift() + studio::ROW_H
-            } else if self.mix_page() {
-                self.mix_layout().switch + studio::SWITCH_H
-            } else {
-                self.list_top()
-            } + studio::MIX_FOOT;
+            let last = if rows > 0 { self.row_top(rows - 1) + self.lift() + studio::ROW_H } else { self.list_top() };
+            let switch = if self.mix_page() { self.mix_layout().switch + studio::SWITCH_H } else { 0.0 };
+            let end = last.max(switch) + studio::MIX_FOOT;
             let _ = n;
             return (end - foot).max(0.0);
         }
