@@ -19,6 +19,10 @@ pub const AMBER: u32 = 0xffeeb264;
 #[path="status_band.rs"]
 mod status_band;
 #[path = "prompt_type.rs"]
+// (9 Dec) Studio's prompts in Inter (the type and the apps' pictures, ~43 KB) only where the band is drawn over
+// the app: the phone, and QEMU built as the phone. The 32-bit QEMU image has one 1 MiB catalog window and
+// keeps the plain prompts (CI: "catalog exceeds boot window").
+#[cfg(band_over_app)]
 mod prompt_type;
 pub use status_band::droplet::{self, Droplet};
 pub use status_band::edge::{self, Edge};
@@ -454,9 +458,11 @@ fn lamps<B: Hardware>(p: &mut Pen<B>, indicators: u32, mic_x: u32, cam_x: u32) {
 /// (no app's pixels reach these rows at all), and still MIC, CAM and SCR. `studio`: a prompt in
 /// Studio, whose band is ink (`band_studio`); `status` the band's status word.
 pub fn band_system<B: Hardware>(p: &mut Pen<B>, mode: Mode, indicators: u32, status: u32, studio: bool) {
+    #[cfg(band_over_app)]
     if studio && mode == Mode::Prompt {
         return band_studio(p, status, indicators);
     }
+    let _ = (studio, status);
     p.rect(0, 0, W, BAND_H, ACCENT);
     p.text(16, 44, b"VIOLET SYSTEM", 3, BG);
     let what: &[u8] = match mode {
@@ -478,6 +484,7 @@ pub fn band_system<B: Hardware>(p: &mut Pen<B>, mode: Mode, indicators: u32, sta
 /// are the app's, under the prompt's scrim), the time at the inset and "System" 8 after it (14/20,
 /// the time's figures tabular), the lamps 8 after that, and the battery, round at its ends, its
 /// number in the strip's ink. No Wi-Fi, no signal (`if (sys) return ''`).
+#[cfg(band_over_app)]
 fn band_studio<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32) {
     p.rect(0, 16, W, 32, SYSTEM_INK);
     let mut x = 48 * 16;
@@ -604,6 +611,7 @@ pub fn overlay<B: Hardware>(p: &mut Pen<B>, ui: &Ui, mode: Mode, wait: u64, note
 /// Studio, and whether the scrim is still to be laid over what is under it (Some(true) once):
 /// Studio's card, as an Allow prompt's (trusted.rs `snapshot_hit` judges its keys there).
 pub fn snapshot_prompt<B: Hardware>(p: &mut Pen<B>, ongoing: bool, studio: Option<bool>) {
+    #[cfg(band_over_app)]
     if let Some(scrim) = studio {
         let (ask, why, keys): (&[u8], &[u8], [&[u8]; 2]) = if ongoing {
             (b"Allow the paired agent to take screenshots?", b"Turn it off in Settings.", [b"Allow", DONT_ALLOW])
@@ -612,6 +620,8 @@ pub fn snapshot_prompt<B: Hardware>(p: &mut Pen<B>, ongoing: bool, studio: Optio
         };
         return studio_card(p, scrim, ask, why, None, None, keys);
     }
+    #[cfg(not(band_over_app))]
+    let _ = studio;
     let y = PROMPT_Y;
     p.rect(40, y, 640, PROMPT_H, ACCENT);
     p.rect(46, y + 6, 628, PROMPT_H - 12, PANEL);
@@ -638,9 +648,11 @@ pub fn prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask, clear: bool, studio: Optio
     if clear {
         p.rect(0, BAND_H, W, H - BAND_H, BG);
     }
+    #[cfg(band_over_app)]
     if let Some(scrim) = studio {
         return studio_prompt(p, ask, scrim && !clear);
     }
+    let _ = studio;
     let (y, h) = (PROMPT_Y, PROMPT_H);
     p.rect(40, y, 640, h, ACCENT);
     p.rect(46, y + 6, 628, h - 12, PANEL);
@@ -713,10 +725,15 @@ const DONT_ALLOW: &[u8] = b"Don\x92t allow";
 /// word, `System` 49.11 both): the pen's steps are narrowed to the widths it measures
 /// (owner-ask-location, owner-ask-install, owner-pair: the question's lines 2.7 % narrower, why's
 /// 1.7 %, the keys' words 2.0 %).
+#[cfg(band_over_app)]
 const QUESTION: prompt_type::Face = prompt_type::face(0).narrow(973);
+#[cfg(band_over_app)]
 const WHY: prompt_type::Face = prompt_type::face(1).narrow(983);
+#[cfg(band_over_app)]
 const KEY: prompt_type::Face = prompt_type::face(2).narrow(980);
+#[cfg(band_over_app)]
 const BAND: prompt_type::Face = prompt_type::face(1);
+#[cfg(band_over_app)]
 const FIGURES: prompt_type::Face = prompt_type::face(3).track(32);
 
 /// A prompt in Studio (Faceplate os/system.js `allow` and `pairPrompt`, os/looks.css `.sy-ask`;
@@ -727,6 +744,7 @@ const FIGURES: prompt_type::Face = prompt_type::face(3).track(32);
 /// agent installed, that it did), and the keys one under the other, the one that allows black
 /// (trusted.rs `studio_rect`). A pairing's is the same card: the Bluetooth rune, "Pair with Braun
 /// LE 1?", why, the figures in two threes, Pair and Cancel.
+#[cfg(band_over_app)]
 fn studio_prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask, scrim: bool) {
     if scrim {
         lay_scrim(p);
@@ -752,6 +770,7 @@ fn studio_prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask, scrim: bool) {
 }
 
 /// Why a pairing is asked, in the design's words (os/system.js `pairPrompt`).
+#[cfg(band_over_app)]
 fn pair_why(kind: u8) -> &'static [u8] {
     match kind {
         trusted::PAIR_NUMERIC => b"Pair only if the other device shows these figures.",
@@ -771,6 +790,7 @@ const PICTURE_INK: u32 = 0xff3a_3a3a;
 /// why (14/20, in black at 56 %, 264 wide), 8 over that the question (17/22, 272 wide), each line
 /// centred, and 20 over it the picture (64). `scrim`: lay black at 18 % over what is under it
 /// first.
+#[cfg(band_over_app)]
 fn studio_card<B: Hardware>(p: &mut Pen<B>, scrim: bool, ask: &[u8], why: &[u8], picture: Option<usize>, code: Option<&[u8; 6]>, keys: [&[u8]; 2]) {
     if scrim {
         lay_scrim(p);
@@ -820,6 +840,7 @@ fn studio_card<B: Hardware>(p: &mut Pen<B>, scrim: bool, ask: &[u8], why: &[u8],
 /// One of Studio's keys (63 high, round by 19): Allow's black with white print, the other grey;
 /// its word 15/20 in the middle, its line box half a px down from the key's 21.5 (the reference
 /// prints it there: owner-ask-location's Allow inked from 1352 to 1374, its key from 1300).
+#[cfg(band_over_app)]
 fn studio_key<B: Hardware>(p: &mut Pen<B>, b: u8, label: &[u8]) {
     let [x, y, w, h] = trusted::studio_rect(b);
     let allow = b == trusted::ALLOW;
@@ -829,6 +850,7 @@ fn studio_key<B: Hardware>(p: &mut Pen<B>, b: u8, label: &[u8]) {
 
 /// Black at 18 % over the app (Studio's `--fp-scrim`), the band's rows too: its line is drawn
 /// over it in ink (`band_studio`), and the rows over and under that line are the app's.
+#[cfg(band_over_app)]
 fn lay_scrim<B: Hardware>(p: &mut Pen<B>) {
     for y in 0..H {
         if let Some((_, d)) = p.span(y, 0, W) {
@@ -841,6 +863,7 @@ fn lay_scrim<B: Hardware>(p: &mut Pen<B>) {
 
 /// A box with Studio's corners, 27 for a card and 19 for a key (device px 54 and 38; a box over
 /// 128 high is a card), each row's ends smoothed by how much of their pixel the curve covers.
+#[cfg(band_over_app)]
 fn round_rect<B: Hardware>(p: &mut Pen<B>, x: u32, y: u32, w: u32, h: u32, color: u32) {
     let r = if h > 128 { 54 } else { 38 };
     for k in 0..h {

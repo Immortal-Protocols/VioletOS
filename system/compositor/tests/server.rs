@@ -617,7 +617,8 @@ fn a_prompt_owns_the_screen_and_only_the_users_answer_comes_back_on(layer: bool)
 /// (9 Dec) A prompt in Studio (Faceplate handoff/screens/owner-ask-location): the band's line in
 /// ink with the time, "System" and the battery, not the old purple band; the app's picture and
 /// why it asks (SCREEN_PROMPT_WHY, sent just before the prompt) in the card.
-#[test]
+#[cfg(band_over_app)] // (Studio's prompts are only in the phone's Display)
+    #[test]
 fn in_studio_a_prompt_has_the_band_in_ink_and_says_why_it_asks() {
     for layer in [false, true] {
         let (mut d, mut p) = phone_with(None, layer);
