@@ -493,10 +493,11 @@ impl App {
         }
         p.group("Completed", None);
         let mut row = |name: &str, kind: &'static str| {
-            // the words beside the disc: 282 less the disc (44) and the gap (16)
-            let lines = wrap(f, body(), name, 282.0 - 44.0 - 16.0);
-            let h = studio::ROW_H.max(20.0 * (lines.len() + 1) as f32);
-            p.row(h, Body::Done(lines, kind), None, TILE);
+            // the words beside the disc: 282 less the disc (44) and the gap (16). (9 Dec, the owner:
+            // "long names: instead of wrapping and the pill getting larger, add … at the end") one
+            // line, cut with "…"; every row 86
+            let lines = vec![violet::faceplate::parts::one_line_text(f, body(), name, 282.0 - 44.0 - 16.0)];
+            p.row(studio::ROW_H, Body::Done(lines, kind), None, TILE);
         };
         for m in &done {
             row(&m.name, m.kind);
@@ -638,7 +639,9 @@ impl App {
         let lines = |cv: &mut Canvas, list: &[(&str, Color)], at: f32| {
             let top = y + ((h - 20.0 * list.len() as f32) / 2.0).round();
             for (n, (text, ink)) in list.iter().enumerate() {
-                words(cv, f, text, at, top + 20.0 * n as f32, 360.0 - at - 50.0, *ink);
+                // (9 Dec) one line each, cut with "…" 16 before the picture at the right (a 44 disc
+                // or a 34 line picture): a long name never runs under it, never wraps
+                words(cv, f, text, at, top + 20.0 * n as f32, PIC_X - 44.0 - 16.0 - at, *ink);
             }
         };
         let mid = |side: f32| y + ((h - side) / 2.0).round();
