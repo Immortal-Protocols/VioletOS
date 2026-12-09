@@ -959,15 +959,16 @@ fn square_tone(g: &Game, sq: usize, king: Option<usize>) -> Color {
     let studio = fp::studio::on();
     let dark_square = (sq % 8 + sq / 8) % 2 == 1;
     if studio {
-        // (round 41, chess.js in Studio: the picked square's grey and the dark squares' outweigh
-        // the last move's tones, `[data-form="studio"] .ch-sq[data-from]` and `[data-dark]`
-        // against `.ch-sq[data-last]`: the last move shows on the light squares only)
-        return match g.last.filter(|_| king != Some(sq)) {
-            _ if g.picked == Some(sq) => studio_look::PICKED,
-            _ if dark_square => studio_look::DARK,
-            Some(m) if m.to == sq => blend(bx.key, bx.accent, LAST_TO),
-            Some(m) if m.from == sq => blend(bx.key, bx.accent, LAST_FROM),
-            _ => studio_look::LIGHT,
+        // (9 Dec, the owner: "I don't like that when you move a piece the last move gets
+        // greyish; I don't want that"; faceplate 3c69650, `[data-form="studio"] .ch-sq[data-last]`)
+        // in Studio the last move leaves no mark: its squares keep their own grey; only the
+        // square of a piece picked up darkens
+        return if g.picked == Some(sq) {
+            studio_look::PICKED
+        } else if dark_square {
+            studio_look::DARK
+        } else {
+            studio_look::LIGHT
         };
     }
     let (light, dark, picked) = (bx.key, bx.level_soft, bx.level);
@@ -1820,23 +1821,22 @@ mod tests {
     }
 
     #[test]
-    fn studio_squares_are_two_greys_and_the_dark_ones_keep_their_grey() {
-        // chess.js in Studio: the light squares #F4F4F4, the dark #DCDCDC, the picked #C4C4C4; the
-        // last move's squares black at 20 % and 46 % over #F0F0F0, but a dark square keeps its grey
-        // (`[data-form="studio"] .ch-sq[data-dark]` outweighs `.ch-sq[data-last]`), and the picked
-        // square is grey whatever else it is
+    fn studio_squares_are_two_greys_and_the_last_move_leaves_no_mark() {
+        // chess.js in Studio: the light squares #F4F4F4, the dark #DCDCDC, the picked #C4C4C4;
+        // (9 Dec, faceplate 3c69650) the last move's squares keep their own grey, light or dark
         let (mut g, _worn) = studio_game();
         let tone = |g: &Game, name: &str| square_tone(g, at(name), None) & 0xffffff;
         assert_eq!((tone(&g, "a8"), tone(&g, "b8")), (0xF4F4F4, 0xDCDCDC));
         g.select(at("e2"));
         assert_eq!(tone(&g, "e2"), 0xC4C4C4);
         g.select(at("e4"));
-        // e2 and e4 are light squares: the square left black at 20 %, the one reached at 46 %
-        assert_eq!((tone(&g, "e2"), tone(&g, "e4")), (0xC0C0C0, 0x828282));
+        assert!(g.last.is_some());
+        // e2 and e4 are light squares: both as they were
+        assert_eq!((tone(&g, "e2"), tone(&g, "e4")), (0xF4F4F4, 0xF4F4F4));
         g.select(at("g8"));
         g.select(at("f6"));
-        // g8 is light, f6 is dark: the square left is black at 20 %, the one reached keeps its grey
-        assert_eq!((tone(&g, "g8"), tone(&g, "f6")), (0xC0C0C0, 0xDCDCDC));
+        // g8 is light, f6 is dark
+        assert_eq!((tone(&g, "g8"), tone(&g, "f6")), (0xF4F4F4, 0xDCDCDC));
         // the knight picked again on its dark square is the picked grey
         g.select(at("g1"));
         assert_eq!(tone(&g, "g1"), 0xC4C4C4);
