@@ -15,6 +15,8 @@ use crate::github::{self, RemoteRepo, RepoKind};
 /// applications made with Violet, second).
 pub const KINDS: [&str; 6] = ["Top", "Mine", "Games", "Tools", "Media", "All"];
 pub const TOP: usize = 0;
+/// Your own applications (the kind Mine), opened from the first page's tile Yours in Studio.
+pub const MINE: usize = 1;
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Kind {

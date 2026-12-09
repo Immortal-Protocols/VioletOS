@@ -12,19 +12,16 @@ use violet::{
     Canvas, Color,
 };
 
-/// The head (the page's name, the search field, the kinds) and where the list begins. All of it
-/// scrolls with the list (`head()` in os/studio.js puts the head into what scrolls).
+/// The head (the page's name, the search field) of a list opened from the first page. All of it
+/// scrolls with the list (`head()` in os/studio.js puts the head into what scrolls). (9 Dec: the
+/// row of six kinds under the field is gone from Studio: the first page is mix.)
 pub const NAME_TOP: f32 = 60.0;
 pub const FIELD_TOP: f32 = 114.0;
-pub const KINDS_TOP: f32 = 182.0;
-pub const LIST_TOP: f32 = 254.0;
 /// The head and the rows: 12 in, 336 wide.
 pub const X: f32 = 12.0;
 pub const W: f32 = 336.0;
 pub const ROW_H: f32 = 86.0;
 pub const GAP: f32 = 4.0;
-/// The kinds' container and its white tile, 4 in.
-pub const KINDS_H: f32 = 56.0;
 /// The capsule of a row: 36 high, 14 round its word, at least 58 wide, 16 from the row's end.
 pub const PILL_H: f32 = 36.0;
 const PILL_PAD: f32 = 14.0;
@@ -136,25 +133,6 @@ pub fn pill_w(f: &Typography, word: &str) -> f32 {
     (f.width(row_style(), word) + 2.0 * PILL_PAD).max(PILL_MIN)
 }
 
-/// The kinds: one grey container, the chosen one a white tile 4 in that slides (`at`, a fraction
-/// while it moves), its word in ink, the others in the tile's grey.
-pub fn kinds(cv: &mut Canvas, f: &Typography, y: f32, names: &[&str], at: f32, chosen: usize) {
-    st::tile(cv, X, y, W, KINDS_H, st::TILE);
-    let cell = (W - 8.0) / names.len().max(1) as f32;
-    cv.round_rect(st::rect(X + 4.0 + cell * at, y + 4.0, cell, KINDS_H - 8.0), st::KEY_RADIUS * fp::SCALE, st::GROUND);
-    let style = st::text_style();
-    for (i, word) in names.iter().enumerate() {
-        let left = X + 4.0 + cell * i as f32;
-        f.label_mid(cv, style, word, left, left + cell, y + (KINDS_H - 20.0) / 2.0, if i == chosen { INK } else { st::TILE_INK });
-    }
-}
-
-/// Which kind a touch at `x` chose.
-pub fn kind_at(x: f32, count: usize) -> usize {
-    let cell = (W - 8.0) / count.max(1) as f32;
-    (((x - X - 4.0) / cell).floor().max(0.0) as usize).min(count.saturating_sub(1))
-}
-
 /// The ink of names and words on tiles as the reference prints them (#0F0F0F).
 pub const INK: Color = 0xFF0F0F0F;
 
@@ -233,4 +211,158 @@ pub fn ring_key(cv: &mut Canvas, f: &Typography, y: f32, pressed: bool, t: f64) 
     let left = 8.0 + (344.0 - tw - 38.0) / 2.0;
     fp::ring::draw(cv, left + 14.0, y + KEY_H / 2.0, 28.0, fp::ring::Mode::Hand, t, st::ON_KEY);
     f.label(cv, body, word, left + 38.0, y + (KEY_H - 20.0) / 2.0, st::ON_KEY);
+}
+
+// ---------------------------------------------------------------- the first page: mix
+
+/// (9 Dec, faceplate 7858068: store.js `alt('mix')`, `row()`, `yoursStrip()`, `.sx*`; reference
+/// owner-store-mix, owner-store-mix-games) The Store's first page as count and index together:
+/// the number of applications the Store lists as the page's figure, the search field, Yours (one
+/// tile of their pictures), Most fetched (its first three rows), the switch of four kinds and
+/// every application of the chosen kind as its own row at the list's size.
+///
+/// The figure's line (64 thin) and what it counts (14/20 in the tile's grey) under it.
+pub const FIGURE_TOP: f32 = 130.0;
+pub const COUNTS_TOP: f32 = 200.0;
+/// The search field under the figure, and where what follows it begins (12 under the field's
+/// head, 16 of the display's gap: `.st-head-search` and `fp-display`).
+pub const MIX_FIELD_TOP: f32 = 276.0;
+pub const BELOW_FIELD: f32 = 28.0;
+/// A group's name (`.sx-group`): 20 in from the tiles (32 from the screen's edge), 20 above it,
+/// 8 under it; the column's gap (`.sx`) 4 between everything.
+pub const GROUP_IN: f32 = 20.0;
+pub const GROUP_ABOVE: f32 = 20.0;
+pub const GROUP_BELOW: f32 = 8.0;
+pub const LINE: f32 = 20.0;
+/// Yours: one tile 86 high, up to five pictures 32 across, 10 apart, 20 in; "See all" at its end.
+pub const YOURS_H: f32 = 86.0;
+pub const YOURS_SHOWN: usize = 5;
+const YOURS_PICS_GAP: f32 = 10.0;
+/// The switch of four (`.sx-seg.sx-seg4`): 4 in, keys 44 high and 23 round in a container 27
+/// round, 20 above it and 4 under it.
+pub const SWITCH_H: f32 = 52.0;
+pub const SWITCH_ABOVE: f32 = 20.0;
+pub const SWITCH_BELOW: f32 = 4.0;
+const SWITCH_RADIUS: f32 = 27.0;
+const SWITCH_KEY: f32 = 44.0;
+const SWITCH_KEY_RADIUS: f32 = 23.0;
+pub const SWITCH: [&str; 4] = ["Everything", "Games", "Tools", "Media"];
+/// How many of the most fetched stand on the first page.
+pub const MOST: usize = 3;
+/// What the page leaves under its last row (`.sx` padding-bottom).
+pub const MIX_FOOT: f32 = 24.0;
+/// The tile Yours is pressed: a step deeper (`.sx-yours:active`).
+pub const PRESSED: Color = 0xFFE8E8E8;
+
+/// Where the parts of the first page stand, from its top (before it is scrolled): the names of
+/// Yours and of Most fetched, the tile Yours, the first of the most fetched, the switch, and the
+/// first row of the chosen kind. `most` is how many of the most fetched there are (3).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mix {
+    pub yours_name: f32,
+    pub yours: f32,
+    pub most_name: f32,
+    pub most: f32,
+    pub switch: f32,
+    pub list: f32,
+}
+
+pub fn mix(most: usize) -> Mix {
+    let yours_name = MIX_FIELD_TOP + fp::studio::FIELD_H + BELOW_FIELD;
+    let yours = yours_name + LINE + GROUP_BELOW + GAP;
+    let most_name = yours + YOURS_H + GAP + GROUP_ABOVE;
+    let rows = most_name + LINE + GROUP_BELOW + GAP;
+    let after = rows + most as f32 * (ROW_H + GAP);
+    let switch = after + SWITCH_ABOVE;
+    Mix { yours_name, yours, most_name, most: rows, switch, list: switch + SWITCH_H + GAP + SWITCH_BELOW }
+}
+
+/// The page's figure and what it counts, centred.
+pub fn figure(cv: &mut Canvas, f: &Typography, value: &str, counts: &str, lift: f32) {
+    let style = Style { tracking_em: -0.01, ..fp::t().readout_xl };
+    f.label_mid(cv, style, value, 0.0, 360.0, FIGURE_TOP - lift, INK);
+    f.label_mid(cv, st::text_style(), counts, 0.0, 360.0, COUNTS_TOP - lift, st::TILE_INK);
+}
+
+/// A group's name in the soft ink and, at its right, its count (soft) or "See all" (black).
+pub fn group(cv: &mut Canvas, f: &Typography, name: &str, right: &str, see_all: bool, top: f32) {
+    let style = st::text_style();
+    f.label(cv, style, name, X + GROUP_IN, top, st::FAINT);
+    let w = f.width(style, right);
+    f.label(cv, style, right, X + W - GROUP_IN - w, top, if see_all { st::INK } else { st::FAINT });
+}
+
+/// Whether a touch at (x, y) is on a group's "See all" (its line, and room round it to be touched).
+pub fn see_all_hit(x: f32, y: f32, top: f32) -> bool {
+    x >= X + W - GROUP_IN - 80.0 && (top - 12.0..top + LINE + 8.0).contains(&y)
+}
+
+/// Yours: one tile, the pictures of your applications side by side (drawn by `picture`), and at
+/// its end "See all", or how many more there are.
+pub fn yours(cv: &mut Canvas, f: &Typography, y: f32, pictures: &[String], pressed: bool, mut picture: impl FnMut(&mut Canvas, &str, f32, f32)) {
+    st::tile(cv, X, y, W, YOURS_H, if pressed { PRESSED } else { st::TILE });
+    for (i, name) in pictures.iter().take(YOURS_SHOWN).enumerate() {
+        picture(cv, name, X + GROUP_IN + i as f32 * (PIC + YOURS_PICS_GAP), y + (YOURS_H - PIC) / 2.0);
+    }
+    let more = if pictures.len() > YOURS_SHOWN { format!("+{}", pictures.len() - YOURS_SHOWN) } else { "See all".into() };
+    let style = st::text_style();
+    let w = f.width(style, &more);
+    f.label(cv, style, &more, X + W - GROUP_IN - w, y + (YOURS_H - LINE) / 2.0, st::SOFT);
+}
+
+/// The switch of four kinds: the grey container, the chosen key white, its word black, the
+/// others' in the soft ink.
+pub fn switch(cv: &mut Canvas, f: &Typography, y: f32, chosen: usize) {
+    let s = fp::SCALE;
+    cv.round_rect(st::rect(X, y, W, SWITCH_H), SWITCH_RADIUS * s, st::TILE);
+    let cell = switch_cell();
+    let style = st::text_style();
+    for (i, word) in SWITCH.iter().enumerate() {
+        let left = X + 4.0 + i as f32 * (cell + GAP);
+        if i == chosen {
+            cv.round_rect(st::rect(left, y + 4.0, cell, SWITCH_KEY), SWITCH_KEY_RADIUS * s, st::GROUND);
+        }
+        f.label_mid(cv, style, word, left, left + cell, y + 4.0 + (SWITCH_KEY - LINE) / 2.0, if i == chosen { st::INK } else { st::SOFT });
+    }
+}
+
+fn switch_cell() -> f32 {
+    (W - 8.0 - 3.0 * GAP) / SWITCH.len() as f32
+}
+
+/// Which of the four a touch at `x` chose.
+pub fn switch_at(x: f32) -> usize {
+    (((x - X - 4.0 + GAP / 2.0) / (switch_cell() + GAP)).floor().max(0.0) as usize).min(SWITCH.len() - 1)
+}
+
+/// The line that leads back from a list opened from the first page (`.sx-back`): a chevron 8 × 13
+/// and the list's name, 20 in; 12 under it.
+pub const BACK_H: f32 = LINE + 12.0 + GAP;
+
+pub fn back(cv: &mut Canvas, f: &Typography, y: f32, name: &str) {
+    let s = fp::SCALE;
+    let (x, top) = (X + GROUP_IN, y + (LINE - 13.0) / 2.0);
+    // (the design's path M8 2 2 8l6 6 in a box of 10 × 16, drawn 8 × 13, 1.6 thick)
+    let (kx, ky) = (0.8, 13.0 / 16.0);
+    let p = |px: f32, py: f32| ((x + px * kx) * s, (top + py * ky) * s);
+    let (a, b, c) = (p(8.0, 2.0), p(2.0, 8.0), p(8.0, 14.0));
+    cv.line(a.0, a.1, b.0, b.1, 1.6 * s, INK);
+    cv.line(b.0, b.1, c.0, c.1, 1.6 * s, INK);
+    f.label(cv, st::text_style(), name, x + 16.0, y, INK);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// owner-store-mix: Yours' name 356 (its text 357), its tile 388, Most fetched 498, its rows
+    /// 530 · 620 · 710; owner-store-mix-games: the switch 52 high, its first row 60 under its top.
+    #[test]
+    fn the_first_page_stands_where_the_design_measures_it() {
+        assert_eq!(mix(3), Mix { yours_name: 356.0, yours: 388.0, most_name: 498.0, most: 530.0, switch: 820.0, list: 880.0 });
+        // the switch's keys: 79 wide, 4 apart, 4 in (Games at 99 in owner-store-mix-games)
+        assert_eq!([55.0, 138.0, 221.0, 304.0].map(switch_at), [0, 1, 2, 3]);
+        assert_eq!(X + 4.0 + switch_cell() + GAP, 99.0);
+        assert!(see_all_hit(300.0, 508.0, 498.0) && !see_all_hit(100.0, 508.0, 498.0) && !see_all_hit(300.0, 540.0, 498.0));
+    }
 }
