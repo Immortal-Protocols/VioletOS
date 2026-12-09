@@ -25,6 +25,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from plain_path import plain
+import violet_build_cas as cas
 
 ROOT = Path(__file__).resolve().parents[1]
 WORK = ROOT / "build/open-toolchain"
@@ -102,16 +103,45 @@ def fetch(package, work=WORK):
 
 
 def build_musl(t=None):
-    t = (t or target()).plain()
-    source = fetch(MUSL, t.work)
+    t_orig = t or target()
+    t = t_orig.plain()
     b = plain(ndk_bin())
-    env = dict(os.environ, CC=f"{b / 'clang'} {t.flags}", AR=str(b / "llvm-ar"), RANLIB=str(b / "llvm-ranlib"))
-    subprocess.run(["./configure", "--prefix=/", f"--target={t.triple}", "--disable-shared"],
-                   cwd=source, env=env, check=True, stdout=subprocess.DEVNULL)
-    subprocess.run(["make", f"-j{os.cpu_count()}", f"AR={env['AR']}", f"RANLIB={env['RANLIB']}"],
-                   cwd=source, check=True, stdout=subprocess.DEVNULL)
-    subprocess.run(["make", f"DESTDIR={t.sysroot}", "install"], cwd=source, check=True, stdout=subprocess.DEVNULL)
-    print("musl sysroot:", t.sysroot)
+    archive = ROOT / "build/downloads" / Path(MUSL[1]).name
+    if not archive.exists():
+        fetch(MUSL, t.work)
+    key = hashlib.sha256("\0".join([
+        "musl-v1", t.arch, t.triple, t.flags, cas.sha256_file(archive),
+        cas.tool_version(b / "clang", "--version"), cas.sha256_file(__file__),
+    ]).encode()).hexdigest()[:16]
+    cas_sysroot = cas.cas_dir(ROOT, "musl", key, "sysroot")
+    cas_sha = cas.cas_dir(ROOT, "musl", key) / "manifest.json"
+    if cas_sha.is_file() and (cas_sysroot / "lib/libc.a").is_file():
+        import json
+        meta = json.loads(cas_sha.read_text())
+        if cas.sha256_file(cas_sysroot / "lib/libc.a") == meta.get("libc"):
+            if not (t_orig.sysroot / ".violet-musl-key").is_file() or (t_orig.sysroot / ".violet-musl-key").read_text() != key:
+                cas.apfs_clone_tree(cas_sysroot, t_orig.sysroot)
+                (t_orig.sysroot / ".violet-musl-key").write_text(key)
+            print("musl sysroot (cached):", t_orig.sysroot)
+            return
+    with cas.cas_lock(cas_sysroot.parent / ".lock"):
+        if cas_sha.is_file() and (cas_sysroot / "lib/libc.a").is_file():
+            cas.apfs_clone_tree(cas_sysroot, t_orig.sysroot)
+            (t_orig.sysroot / ".violet-musl-key").write_text(key)
+            print("musl sysroot (cached):", t_orig.sysroot)
+            return
+        source = fetch(MUSL, t.work)
+        env = dict(os.environ, CC=f"{b / 'clang'} {t.flags}", AR=str(b / "llvm-ar"), RANLIB=str(b / "llvm-ranlib"))
+        subprocess.run(["./configure", "--prefix=/", f"--target={t.triple}", "--disable-shared"],
+                       cwd=source, env=env, check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["make", f"-j{os.cpu_count()}", f"AR={env['AR']}", f"RANLIB={env['RANLIB']}"],
+                       cwd=source, check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["make", f"DESTDIR={t.sysroot}", "install"], cwd=source, check=True, stdout=subprocess.DEVNULL)
+        cas.apfs_clone_tree(t_orig.sysroot, cas_sysroot)
+        (t_orig.sysroot / ".violet-musl-key").write_text(key)
+        import json
+        cas_sha.write_text(json.dumps({"libc": cas.sha256_file(cas_sysroot / "lib/libc.a")}))
+        print("musl sysroot:", t_orig.sysroot)
 
 
 def compiler_wrapper(t=None):

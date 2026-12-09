@@ -24,7 +24,9 @@ Keys
   signatures it gets do not verify under the pinned release key.
 """
 
+from functools import lru_cache
 import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
@@ -42,6 +44,165 @@ DEVELOPER_KEY_ID = 2
 TARGETS = {"qemu": b"QEMU", "moto": b"MOTO", "fogona": b"FOGO"}
 SPKI = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d030107034200")
 ORDER = 0xFFFFFFFF00000000FFFFFFFFFFFFFFFFBCE6FAADA7179E84F3B9CAC2FC632551
+_P256_P = 0xFFFFFFFF00000001000000000000000000000000FFFFFFFFFFFFFFFFFFFFFFFF
+_P256_GX = 0x6B17D1F2E12C4247F8BCE6E563A440F277037D812DEB33A0F4A13945D898C296
+_P256_GY = 0x4FE342E2FE1A7F9B8EE7EB4A7C0F9E162BCE33576B315ECECBB6406837BF51F5
+_REPO = Path(__file__).resolve().parents[2]
+
+
+def _p256_double(pt):
+    X1, Y1, Z1 = pt
+    if Z1 == 0 or Y1 == 0:
+        return (0, 1, 0)
+    P = _P256_P
+    Y2 = (Y1 * Y1) % P
+    S = (4 * X1 * Y2) % P
+    Z2 = (Z1 * Z1) % P
+    M = (3 * (X1 - Z2) * (X1 + Z2)) % P
+    X3 = (M * M - 2 * S) % P
+    Y4 = (Y2 * Y2) % P
+    Y3 = (M * (S - X3) - 8 * Y4) % P
+    Z3 = (2 * Y1 * Z1) % P
+    return (X3, Y3, Z3)
+
+
+def _p256_add(p1, p2):
+    X1, Y1, Z1 = p1
+    X2, Y2, Z2 = p2
+    if Z1 == 0:
+        return p2
+    if Z2 == 0:
+        return p1
+    P = _P256_P
+    Z1Z1 = (Z1 * Z1) % P
+    Z2Z2 = (Z2 * Z2) % P
+    U1 = (X1 * Z2Z2) % P
+    U2 = (X2 * Z1Z1) % P
+    S1 = (Y1 * Z2 * Z2Z2) % P
+    S2 = (Y2 * Z1 * Z1Z1) % P
+    if U1 == U2:
+        if S1 != S2:
+            return (0, 1, 0)
+        return _p256_double(p1)
+    H = (U2 - U1) % P
+    I = (4 * H * H) % P
+    J = (H * I) % P
+    r = (2 * (S2 - S1)) % P
+    V = (U1 * I) % P
+    X3 = (r * r - J - 2 * V) % P
+    Y3 = (r * (V - X3) - 2 * S1 * J) % P
+    Z3 = (2 * Z1 * Z2 * H) % P
+    return (X3, Y3, Z3)
+
+
+def _p256_mul(k, point=(_P256_GX, _P256_GY)):
+    acc = (0, 1, 0)
+    cur = (point[0] % _P256_P, point[1] % _P256_P, 1)
+    while k:
+        if k & 1:
+            acc = _p256_add(acc, cur)
+        cur = _p256_double(cur)
+        k >>= 1
+    X, Y, Z = acc
+    if Z == 0:
+        return (0, 0)
+    zi = pow(Z, _P256_P - 2, _P256_P)
+    zi2 = (zi * zi) % _P256_P
+    zi3 = (zi2 * zi) % _P256_P
+    return ((X * zi2) % _P256_P, (Y * zi3) % _P256_P)
+
+
+def _rfc6979_p256_sign_digest(priv_scalar, h1_bytes):
+    """RFC 6979 Section 3.2 deterministic ECDSA P-256 over a 32-byte SHA-256 digest."""
+    if not 0 < priv_scalar < ORDER or len(h1_bytes) != 32:
+        raise ValueError("invalid P-256 scalar or digest")
+    z1 = int.from_bytes(h1_bytes, "big")
+    if z1 >= ORDER:
+        z1 -= ORDER
+    bx = priv_scalar.to_bytes(32, "big") + z1.to_bytes(32, "big")
+    v = b"\x01" * 32
+    k_mac = b"\x00" * 32
+    k_mac = hmac.new(k_mac, v + b"\x00" + bx, hashlib.sha256).digest()
+    v = hmac.new(k_mac, v, hashlib.sha256).digest()
+    k_mac = hmac.new(k_mac, v + b"\x01" + bx, hashlib.sha256).digest()
+    v = hmac.new(k_mac, v, hashlib.sha256).digest()
+    h_int = int.from_bytes(h1_bytes, "big")
+    while True:
+        v = hmac.new(k_mac, v, hashlib.sha256).digest()
+        k = int.from_bytes(v, "big")
+        if 1 <= k < ORDER:
+            rx, _ = _p256_mul(k)
+            r = rx % ORDER
+            if r != 0:
+                s = (pow(k, -1, ORDER) * (h_int + r * priv_scalar)) % ORDER
+                if s != 0:
+                    return r.to_bytes(32, "big") + s.to_bytes(32, "big")
+        k_mac = hmac.new(k_mac, v + b"\x00", hashlib.sha256).digest()
+        v = hmac.new(k_mac, v, hashlib.sha256).digest()
+
+
+def _der_read_len(der, pos):
+    if pos >= len(der):
+        raise ValueError("truncated DER")
+    first = der[pos]
+    if first < 0x80:
+        return first, pos + 1
+    n = first & 0x7F
+    if n == 0 or pos + 1 + n > len(der):
+        raise ValueError("invalid DER length")
+    return int.from_bytes(der[pos + 1 : pos + 1 + n], "big"), pos + 1 + n
+
+
+@lru_cache(maxsize=64)
+def _private_scalar(pem_str, pem_sha):
+    der = subprocess.run(["openssl", "ec", "-in", pem_str, "-outform", "DER"],
+                         capture_output=True, check=True).stdout
+    if not der or der[0] != 0x30:
+        raise ValueError(f"{pem_str} is not SEC1 ECPrivateKey DER")
+    seq_len, pos = _der_read_len(der, 1)
+    if pos + seq_len > len(der) or der[pos : pos + 3] != b"\x02\x01\x01":
+        raise ValueError(f"{pem_str} unsupported ECPrivateKey version")
+    pos += 3
+    if der[pos] != 0x04:
+        raise ValueError(f"{pem_str} missing private octet string")
+    plen, pos = _der_read_len(der, pos + 1)
+    scalar = int.from_bytes(der[pos : pos + plen], "big")
+    if not 0 < scalar < ORDER:
+        raise ValueError(f"{pem_str} private scalar out of range")
+    return scalar
+
+
+def _pem_sha(pem):
+    return hashlib.sha256(Path(pem).read_bytes()).hexdigest()
+
+
+def _seed_sec1_pem(seed_bytes):
+    """Derive a valid P-256 key PEM deterministically from seed_bytes (dev builds only)."""
+    import base64
+    counter = 0
+    while True:
+        digest = hashlib.sha256(seed_bytes + struct.pack("<I", counter)).digest()
+        d = int.from_bytes(digest, "big")
+        if 1 <= d < ORDER:
+            break
+        counter += 1
+    px, py = _p256_mul(d)
+    pub = b"\x04" + px.to_bytes(32, "big") + py.to_bytes(32, "big")
+    # SEC1 ECPrivateKey for prime256v1 (OID 1.2.840.10045.3.1.7 = 06 08 2a 86 48 ce 3d 03 01 07)
+    oid = bytes.fromhex("a00a06082a8648ce3d030107")
+    bit_pub = bytes([0xA1, 2 + 1 + len(pub), 0x03, len(pub) + 1, 0x00]) + pub
+    body = b"\x02\x01\x01\x04\x20" + d.to_bytes(32, "big") + oid + bit_pub
+    der = bytes([0x30, len(body)]) + body
+    b64 = base64.encodebytes(der).decode("ascii")
+    return "-----BEGIN EC PRIVATE KEY-----\n" + b64 + "-----END EC PRIVATE KEY-----\n"
+
+
+def _sig_cache_path(priv_sha, point, message):
+    if os.environ.get("VIOLET_DISABLE_SIG_CACHE") == "1":
+        return None
+    base = Path(os.environ.get("VIOLET_CAS_DIR") or (_REPO / "build/cas")) / "sigs"
+    key = hashlib.sha256(b"VSG-RFC6979-v1\0" + priv_sha.encode() + b"\0" + point + hashlib.sha256(message).digest()).hexdigest()
+    return base / (key + ".sig")
 
 
 def der_to_raw(der):
@@ -76,16 +237,22 @@ def raw_to_der(raw):
     return bytes([0x30, len(body)]) + body
 
 
-def public_point(pem):
-    """The 65-byte uncompressed point of a P-256 key in a PEM file (private or public)."""
-    text = Path(pem).read_text()
-    command = ["openssl", "ec", "-in", str(pem), "-pubout", "-outform", "DER", "-conv_form", "uncompressed"]
+@lru_cache(maxsize=64)
+def _public_point_cached(pem_str, pem_sha):
+    text = Path(pem_str).read_text()
+    command = ["openssl", "ec", "-in", pem_str, "-pubout", "-outform", "DER", "-conv_form", "uncompressed"]
     if "PRIVATE KEY" not in text:
         command.insert(2, "-pubin")
     der = subprocess.run(command, capture_output=True, check=True).stdout
     if len(der) != len(SPKI) + 65 or not der.startswith(SPKI + b"\x04"):
-        raise SystemExit(f"{pem} is not a P-256 key")
+        raise SystemExit(f"{pem_str} is not a P-256 key")
     return der[len(SPKI) :]
+
+
+def public_point(pem):
+    """The 65-byte uncompressed point of a P-256 key in a PEM file (private or public)."""
+    p = Path(pem)
+    return _public_point_cached(str(p), _pem_sha(p))
 
 
 def openssl_verify(point, message, raw):
@@ -113,18 +280,32 @@ class Signer:
         self.private, self.command, self.release = private, command, release
 
     def signature(self, message):
+        pinned = self.keys[self.key_id]
         if self.command:
             der = subprocess.run(shlex.split(self.command), input=message, capture_output=True, check=True).stdout
+            raw = der_to_raw(der)
         else:
-            with tempfile.TemporaryDirectory() as directory:
-                path = Path(directory) / "message"
-                path.write_bytes(message)
-                der = subprocess.run(
-                    ["openssl", "dgst", "-sha256", "-sign", self.private, path], capture_output=True, check=True
-                ).stdout
-        raw = der_to_raw(der)
+            pem_sha = _pem_sha(self.private)
+            cache = _sig_cache_path(pem_sha, pinned, message)
+            if cache and cache.is_file() and cache.stat().st_size == 64:
+                raw = cache.read_bytes()
+                if openssl_verify(pinned, message, raw):
+                    return raw
+            scalar = _private_scalar(str(self.private), pem_sha)
+            digest = hashlib.sha256(message).digest()
+            raw = _rfc6979_p256_sign_digest(scalar, digest)
+            if cache:
+                try:
+                    if openssl_verify(pinned, message, raw):
+                        cache.parent.mkdir(parents=True, exist_ok=True)
+                        tmp = cache.with_name(f".{cache.name}.{os.getpid()}.tmp")
+                        tmp.write_bytes(raw)
+                        os.replace(tmp, cache)
+                        return raw
+                except OSError:
+                    pass
         # Never ship a package the pinned key would refuse.
-        if not openssl_verify(self.keys[self.key_id], message, raw):
+        if not openssl_verify(pinned, message, raw):
             raise SystemExit("The package signature does not verify under the pinned key (wrong signing key?)")
         return raw
 
@@ -177,9 +358,13 @@ def developer_key(directory):
     key = Path(directory) / "developer-signing.pem"
     if not key.exists():
         key.parent.mkdir(parents=True, exist_ok=True)
+        seed = os.environ.get("VIOLET_DEV_KEY_SEED")
         with tempfile.TemporaryDirectory(dir=key.parent) as temporary:
             new = Path(temporary) / "key.pem"
-            subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", new], check=True)
+            if seed:
+                new.write_text(_seed_sec1_pem(b"violet-dev-key\0" + seed.encode()))
+            else:
+                subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", new], check=True)
             new.chmod(0o600)
             new.replace(key)
     return key

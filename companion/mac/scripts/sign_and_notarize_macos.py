@@ -23,6 +23,7 @@ Mirrors the established Immortal Company / Lastbook macOS release sequence:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import datetime
 import hashlib
 import json
@@ -35,9 +36,9 @@ import tempfile
 import time
 from pathlib import Path
 
+from mac_build_utils import clone_dir, inspect_macho, sha256_file
 from scan_macos_bundle import (
     BUNDLE_SUFFIXES,
-    is_macho,
     scan_bundle,
 )
 from bundle_emulator import (
@@ -69,31 +70,37 @@ CODEX_ENTITLEMENTS_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
 """
 
 
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
 class Runner:
     def __init__(self, log_dir: Path):
         self.log_dir = log_dir
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self.steps: list[dict] = []
+        import threading
+        self._io_lock = threading.Lock()
 
-    def run(self, name: str, cmd: list[str], *, check: bool = True, env=None) -> subprocess.CompletedProcess:
+    def run(self, name: str, cmd: list[str], *, check: bool = True, env=None, cwd: Path | None = None, retries: int = 1) -> subprocess.CompletedProcess:
         t0 = time.time()
-        r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, env=env)
+        delay = 0.25
+        r = None
+        for attempt in range(retries):
+            r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, env=env, cwd=str(cwd) if cwd else None)
+            if r.returncode == 0 or attempt + 1 == retries:
+                break
+            err = ((r.stderr or "") + (r.stdout or "")).lower()
+            if not any(tok in err for tok in ("timestamp", "timed out", "connection", "503", "429", "temporarily unavailable")):
+                break
+            time.sleep(delay)
+            delay *= 2
+        assert r is not None
         elapsed = round(time.time() - t0, 2)
         log_file = self.log_dir / f"{name}.log"
-        with log_file.open("a", encoding="utf-8") as fh:
-            fh.write(f"$ {' '.join(map(str, cmd))}\n")
-            fh.write(f"exit={r.returncode} elapsed={elapsed}s\n")
-            fh.write(f"--- stdout ---\n{r.stdout}\n--- stderr ---\n{r.stderr}\n\n")
-        self.steps.append({"step": name, "returncode": r.returncode, "seconds": elapsed})
-        (self.log_dir / "steps.json").write_text(json.dumps(self.steps, indent=2) + "\n", encoding="utf-8")
+        with self._io_lock:
+            with log_file.open("a", encoding="utf-8") as fh:
+                fh.write(f"$ {' '.join(map(str, cmd))}\n")
+                fh.write(f"exit={r.returncode} elapsed={elapsed}s\n")
+                fh.write(f"--- stdout ---\n{r.stdout}\n--- stderr ---\n{r.stderr}\n\n")
+            self.steps.append({"step": name, "returncode": r.returncode, "seconds": elapsed})
+            (self.log_dir / "steps.json").write_text(json.dumps(self.steps, indent=2) + "\n", encoding="utf-8")
         if check and r.returncode != 0:
             raise SystemExit(
                 f"Step '{name}' failed (exit {r.returncode}). See {log_file}\n"
@@ -172,6 +179,7 @@ def create_dmg(
     dmg_path: Path,
     out_dir: Path,
     dmgbuild_bin: Path | None,
+    dmg_format: str = "ULFO",
 ) -> str:
     if dmg_path.exists():
         dmg_path.unlink()
@@ -193,8 +201,10 @@ def create_dmg(
             "show_tab_view = False",
             "default_view = 'icon-view'",
             "include_icon_view_settings = True",
-            "format = 'UDZO'",
+            f"format = {dmg_format!r}",
         ]
+        if dmg_format == "UDZO":
+            settings_lines.append("compression_level = 1")
         if icon_path.is_file():
             settings_lines.append(f"icon = {str(icon_path)!r}")
         settings_file = out_dir / "dmg-settings.py"
@@ -203,13 +213,14 @@ def create_dmg(
             "create-dmg",
             [str(dmgbuild_bin), "-s", str(settings_file), "Violet Agent", str(dmg_path)],
         )
-        return f"dmgbuild ({dmgbuild_bin})"
+        return f"dmgbuild ({dmgbuild_bin}, {dmg_format})"
 
-    # Clean fallback using built-in hdiutil
+    # Clean fallback using built-in hdiutil + APFS clone staging
     with tempfile.TemporaryDirectory(prefix="violet-dmg-stage-") as stage:
         stage_dir = Path(stage)
-        runner.run("dmg-stage-copy", ["ditto", str(app), str(stage_dir / app.name)])
+        clone_dir(app, stage_dir / app.name)
         (stage_dir / "Applications").symlink_to("/Applications")
+        extra_args = ["-imagekey", "zlib-level=1"] if dmg_format == "UDZO" else []
         runner.run(
             "create-dmg",
             [
@@ -221,11 +232,12 @@ def create_dmg(
                 str(stage_dir),
                 "-ov",
                 "-format",
-                "UDZO",
+                dmg_format,
+                *extra_args,
                 str(dmg_path),
             ],
         )
-    return "hdiutil"
+    return f"hdiutil ({dmg_format})"
 
 
 def git_head_commit(repo_dir: Path) -> str:
@@ -248,15 +260,17 @@ def sign_bundle_inside_out(
     # 2. Remove extended attributes, Finder info, quarantine flags, resource forks
     runner.run("xattr-clear", ["xattr", "-cr", str(app)])
 
-    # 3. Collect all Mach-O files inside the app EXCEPT the main executable (which gets signed with the top-level app)
-    machos = [
+    # 3. Collect all Mach-O files inside the app EXCEPT the main executable and Sparkle.framework/**
+    # (Sparkle.framework has nested executables/bundles that must be signed strictly bottom-up).
+    all_machos = [
         p
         for p in app.rglob("*")
-        if not p.is_symlink() and p.is_file() and p != main_exec and is_macho(p)
+        if not p.is_symlink() and p.is_file() and p != main_exec and inspect_macho(p) is not None
     ]
-    machos.sort(key=lambda p: (len(p.parts), str(p)), reverse=True)
+    all_machos.sort(key=lambda p: (len(p.parts), str(p)), reverse=True)
+    leaf_machos = [p for p in all_machos if "Contents/Frameworks/Sparkle.framework/" not in p.as_posix()]
 
-    for p in machos:
+    def _sign_leaf(p: Path) -> None:
         cmd = [
             "codesign",
             "--force",
@@ -271,7 +285,12 @@ def sign_bundle_inside_out(
         elif p.name == "qemu-system-aarch64":
             cmd += ["--entitlements", str(QEMU_ENTITLEMENTS_PATH)]
         cmd.append(str(p))
-        runner.run("sign-machos", cmd)
+        runner.run("sign-machos", cmd, retries=4)
+
+    if leaf_machos:
+        # Cap TSA concurrent timestamp calls at 6 workers with retry/backoff to avoid Apple TSA 429/503
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(leaf_machos))) as pool:
+            list(pool.map(_sign_leaf, leaf_machos))
 
     # 3b. If the bundled emulator is present, refresh manifest.json SHA-256 digests
     # now that qemu-system-aarch64 has its final Developer ID signature, BEFORE
@@ -279,45 +298,52 @@ def sign_bundle_inside_out(
     if (app / "Contents" / "Resources" / "Emulator" / "manifest.json").is_file():
         refresh_emulator_manifest(app)
 
-    # 4. Sign all nested bundles/frameworks/apps/xpc deepest-first
+    # 4. Sign non-Sparkle nested bundles strictly deepest-depth-first (same depth runs in parallel)
     nested_bundles = [
         p
         for p in app.rglob("*")
         if not p.is_symlink() and p.is_dir() and p.name.endswith(BUNDLE_SUFFIXES)
     ]
     nested_bundles.sort(key=lambda p: (len(p.parts), str(p)), reverse=True)
-    for b in nested_bundles:
-        runner.run(
-            "sign-nested-bundles",
-            [
-                "codesign",
-                "--force",
-                "--sign",
-                identity,
-                "--timestamp",
-                "--options",
-                "runtime",
-                str(b),
-            ],
-        )
+    non_sparkle_bundles = [b for b in nested_bundles if "Contents/Frameworks/Sparkle.framework" not in b.as_posix()]
+    if non_sparkle_bundles:
+        from itertools import groupby
 
-    # 4b. Explicit Sparkle 2 bottom-up sequence if Sparkle.framework is present
-    # (Autoupdate -> Updater.app -> Sparkle.framework, all with --options runtime --timestamp, no --deep)
+        for _depth, group_iter in groupby(non_sparkle_bundles, key=lambda p: len(p.parts)):
+            depth_group = list(group_iter)
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(depth_group))) as pool:
+                list(
+                    pool.map(
+                        lambda b: runner.run(
+                            "sign-nested-bundles",
+                            ["codesign", "--force", "--sign", identity, "--timestamp", "--options", "runtime", str(b)],
+                            retries=4,
+                        ),
+                        depth_group,
+                    )
+                )
+
+    # 4b. Explicit strict bottom-up Sparkle 2 signing (no parallel races, no duplicate signs, no --deep)
     sparkle_fw = app / "Contents" / "Frameworks" / "Sparkle.framework"
+    sparkle_signed_machos: list[Path] = []
+    sparkle_signed_bundles: list[Path] = []
     if sparkle_fw.is_dir():
         sparkle_ver = sparkle_fw / "Versions" / "B"
-        sparkle_targets = []
+        sparkle_targets: list[tuple[str, Path, bool]] = []
         for xpc in sorted(sparkle_ver.glob("XPCServices/*.xpc")):
             if xpc.is_dir() and not xpc.is_symlink():
-                sparkle_targets.append(("sign-sparkle-xpc", xpc))
+                sparkle_targets.append(("sign-sparkle-xpc", xpc, True))
         autoupdate = sparkle_ver / "Autoupdate"
         if autoupdate.is_file() and not autoupdate.is_symlink():
-            sparkle_targets.append(("sign-sparkle-autoupdate", autoupdate))
+            sparkle_targets.append(("sign-sparkle-autoupdate", autoupdate, False))
+        updater_exec = sparkle_ver / "Updater.app" / "Contents" / "MacOS" / "Updater"
+        if updater_exec.is_file() and not updater_exec.is_symlink():
+            sparkle_targets.append(("sign-sparkle-updater-exec", updater_exec, False))
         updater_app = sparkle_ver / "Updater.app"
         if updater_app.is_dir() and not updater_app.is_symlink():
-            sparkle_targets.append(("sign-sparkle-updater", updater_app))
-        sparkle_targets.append(("sign-sparkle-framework", sparkle_fw))
-        for step_name, target in sparkle_targets:
+            sparkle_targets.append(("sign-sparkle-updater", updater_app, True))
+        sparkle_targets.append(("sign-sparkle-framework", sparkle_fw, True))
+        for step_name, target, is_bundle in sparkle_targets:
             runner.run(
                 step_name,
                 [
@@ -330,7 +356,12 @@ def sign_bundle_inside_out(
                     "runtime",
                     str(target),
                 ],
+                retries=4,
             )
+            if is_bundle:
+                sparkle_signed_bundles.append(target)
+            else:
+                sparkle_signed_machos.append(target)
 
     # 5. Sign top-level app bundle with clean release entitlements (NO --deep)
     runner.run(
@@ -347,35 +378,43 @@ def sign_bundle_inside_out(
             str(app_entitlements),
             str(app),
         ],
+        retries=4,
     )
 
     return {
-        "nested_machos_signed": [p.relative_to(app).as_posix() for p in machos],
-        "nested_bundles_signed": [b.relative_to(app).as_posix() for b in nested_bundles],
+        "nested_machos_signed": [p.relative_to(app).as_posix() for p in [*leaf_machos, *sparkle_signed_machos]],
+        "nested_bundles_signed": [b.relative_to(app).as_posix() for b in [*non_sparkle_bundles, *sparkle_signed_bundles]],
     }
 
 
 def smoke_test_helpers(runner: Runner, app: Path) -> list[dict]:
-    results = []
-    for p in sorted(app.rglob("*")):
-        if p.is_symlink() or not p.is_file() or not is_macho(p):
-            continue
-        if (
+    targets = [
+        p
+        for p in sorted(app.rglob("*"))
+        if not p.is_symlink()
+        and p.is_file()
+        and (
             p.name.startswith("codex")
             or p.name.startswith("gh-")
             or p.name == "gh"
             or p.name == "qemu-system-aarch64"
-        ):
-            r = runner.run(f"smoke-{p.name}", [str(p), "--version"])
-            results.append(
-                {
-                    "binary": p.relative_to(app).as_posix(),
-                    "version_output": (r.stdout or r.stderr).strip().splitlines()[0]
-                    if (r.stdout or r.stderr).strip()
-                    else "",
-                }
-            )
-    return results
+        )
+        and inspect_macho(p) is not None
+    ]
+    if not targets:
+        return []
+
+    def _run_smoke(p: Path) -> dict:
+        r = runner.run(f"smoke-{p.name}", [str(p), "--version"])
+        return {
+            "binary": p.relative_to(app).as_posix(),
+            "version_output": (r.stdout or r.stderr).strip().splitlines()[0]
+            if (r.stdout or r.stderr).strip()
+            else "",
+        }
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(targets))) as pool:
+        return list(pool.map(_run_smoke, targets))
 
 
 def verify_dmg_and_inside_app(
@@ -386,14 +425,21 @@ def verify_dmg_and_inside_app(
     team_id: str,
     allow_resource_macho: bool,
     out_dir: Path,
+    *,
+    single_notarize: bool = False,
 ) -> dict:
-    # Verify DMG itself
-    runner.run("verify-codesign-dmg", ["codesign", "--verify", "--strict", "--verbose=4", str(dmg_path)])
-    stapler_dmg = runner.run("verify-stapler-dmg", ["xcrun", "stapler", "validate", str(dmg_path)])
-    spctl_dmg = runner.run(
-        "verify-spctl-dmg",
-        ["spctl", "-a", "-vvv", "-t", "open", "--context", "context:primary-signature", str(dmg_path)],
-    )
+    # Verify DMG itself concurrently with mounting
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        f_cs = pool.submit(runner.run, "verify-codesign-dmg", ["codesign", "--verify", "--strict", "--verbose=4", str(dmg_path)])
+        f_st = pool.submit(runner.run, "verify-stapler-dmg", ["xcrun", "stapler", "validate", str(dmg_path)])
+        f_sp = pool.submit(
+            runner.run,
+            "verify-spctl-dmg",
+            ["spctl", "-a", "-vvv", "-t", "open", "--context", "context:primary-signature", str(dmg_path)],
+        )
+        f_cs.result()
+        stapler_dmg = f_st.result()
+        spctl_dmg = f_sp.result()
     dmg_spctl_out = spctl_dmg.stdout + spctl_dmg.stderr
     if "source=Notarized Developer ID" not in dmg_spctl_out:
         raise SystemExit(f"spctl on DMG did not report Notarized Developer ID:\n{dmg_spctl_out}")
@@ -419,39 +465,55 @@ def verify_dmg_and_inside_app(
         finally:
             runner.run("verify-dmg-detach", ["hdiutil", "detach", str(mount_point), "-force"], check=False)
 
-        runner.run(
-            "verify-codesign-inside-app",
-            ["codesign", "--verify", "--deep", "--strict", "--verbose=4", str(staged_app)],
-        )
-        stapler_app = runner.run("verify-stapler-inside-app", ["xcrun", "stapler", "validate", str(staged_app)])
-        spctl_app = runner.run(
-            "verify-spctl-inside-app",
-            ["spctl", "-a", "-vvv", "-t", "execute", str(staged_app)],
-        )
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            f_cs_in = pool.submit(
+                runner.run,
+                "verify-codesign-inside-app",
+                ["codesign", "--verify", "--deep", "--strict", "--verbose=4", str(staged_app)],
+            )
+            f_sp_in = pool.submit(
+                runner.run,
+                "verify-spctl-inside-app",
+                ["spctl", "-a", "-vvv", "-t", "execute", str(staged_app)],
+            )
+            f_st_in = None if single_notarize else pool.submit(
+                runner.run, "verify-stapler-inside-app", ["xcrun", "stapler", "validate", str(staged_app)]
+            )
+            f_scan = pool.submit(
+                scan_bundle,
+                staged_app,
+                expected_bundle_id=expected_bundle_id,
+                expected_arch=expected_arch,
+                team_id=team_id,
+                verify_signed=True,
+                allow_guest_image_paths=True,
+                allow_resource_macho=allow_resource_macho,
+                extra_forbidden_terms=[],
+            )
+            f_smoke = pool.submit(smoke_test_helpers, runner, staged_app)
+
+            f_cs_in.result()
+            spctl_app = f_sp_in.result()
+            stapler_app = f_st_in.result() if f_st_in is not None else None
+            scan = f_scan.result()
+            helper_smoke = f_smoke.result()
+
         app_spctl_out = spctl_app.stdout + spctl_app.stderr
         if "source=Notarized Developer ID" not in app_spctl_out:
             raise SystemExit(f"spctl on inside-DMG app did not report Notarized Developer ID:\n{app_spctl_out}")
 
-        scan = scan_bundle(
-            staged_app,
-            expected_bundle_id=expected_bundle_id,
-            expected_arch=expected_arch,
-            team_id=team_id,
-            verify_signed=True,
-            allow_guest_image_paths=True,
-            allow_resource_macho=allow_resource_macho,
-            extra_forbidden_terms=[],
-        )
         (out_dir / "post-dmg-scan.json").write_text(json.dumps(scan, indent=2) + "\n", encoding="utf-8")
         if not scan["passed"]:
             raise SystemExit(f"Post-DMG bundle scan failed: {scan['problems']}")
 
-        helper_smoke = smoke_test_helpers(runner, staged_app)
-
     return {
         "dmg_stapler": (stapler_dmg.stdout + stapler_dmg.stderr).strip(),
         "dmg_spctl": dmg_spctl_out.strip(),
-        "inside_app_stapler": (stapler_app.stdout + stapler_app.stderr).strip(),
+        "inside_app_stapler": (
+            "skipped (--single-notarize; notarized via DMG container)"
+            if stapler_app is None
+            else (stapler_app.stdout + stapler_app.stderr).strip()
+        ),
         "inside_app_spctl": app_spctl_out.strip(),
         "post_dmg_scan_passed": scan["passed"],
         "machos_verified": scan["macho_count"],
@@ -475,7 +537,11 @@ def main() -> int:
     ap.add_argument("--api-key-id", default=DEFAULT_KEY_ID)
     ap.add_argument("--api-issuer", default=DEFAULT_ISSUER_ID)
     ap.add_argument("--dmgbuild", help="Optional path to dmgbuild binary")
+    ap.add_argument("--dmg-format", choices=("ULFO", "UDZO"), default="ULFO", help="DMG compression format (default ULFO)")
+    ap.add_argument("--notary-zip", choices=("zip1", "ditto"), default="zip1", help="Archiver for notary-app zip")
+    ap.add_argument("--single-notarize", action="store_true", help="Notarize DMG container only (skips notary-app + inside-app staple)")
     ap.add_argument("--allow-resource-macho", action="store_true")
+    ap.add_argument("--allow-guest-image-paths", action="store_true", help="Allow build-machine paths in Emulator/image (local dry-run only)")
     ap.add_argument("--skip-notarize", action="store_true", help="Sign and package only (local dry-run)")
     ap.add_argument("--clean-out", action="store_true", help="Remove existing --out-dir before running")
     args = ap.parse_args()
@@ -519,8 +585,11 @@ def main() -> int:
     sha_path = out_dir / f"{dmg_name}.sha256"
     meta_path = out_dir / "release-metadata.json"
 
-    print(f"[release] Copying {src_app} -> {work_app}")
-    runner.run("copy-app", ["ditto", str(src_app), str(work_app)])
+    print(f"[release] Cloning {src_app} -> {work_app}")
+    t_cp = time.time()
+    clone_dir(src_app, work_app)
+    runner.steps.append({"step": "copy-app", "returncode": 0, "seconds": round(time.time() - t_cp, 2)})
+    (logs_dir / "steps.json").write_text(json.dumps(runner.steps, indent=2) + "\n", encoding="utf-8")
 
     # Write deterministic codex helper entitlements to logs_dir for full auditability
     codex_ent_path = logs_dir / "codex-helper.entitlements"
@@ -544,9 +613,9 @@ def main() -> int:
         expected_arch=args.arch,
         team_id=args.team_id,
         verify_signed=True,
-        allow_guest_image_paths=True,
         allow_resource_macho=args.allow_resource_macho,
         extra_forbidden_terms=[],
+        allow_guest_image_paths=args.allow_guest_image_paths,
     )
     (logs_dir / "signed-scan.json").write_text(json.dumps(signed_scan, indent=2) + "\n", encoding="utf-8")
     if not signed_scan["passed"]:
@@ -566,11 +635,14 @@ def main() -> int:
     notary_app_issues = []
     notary_dmg_issues = []
 
-    if not args.skip_notarize:
+    if not args.skip_notarize and not args.single_notarize:
         auth_args = build_auth_args(args)
         app_zip = out_dir / f"Violet-Agent-{version}-notary-upload.zip"
         print(f"[release] Archiving app for notarization: {app_zip.name}")
-        runner.run("zip-app", ["ditto", "-c", "-k", "--keepParent", str(work_app), str(app_zip)])
+        if args.notary_zip == "zip1":
+            runner.run("zip-app", ["zip", "-1", "-r", "-q", "-y", str(app_zip), work_app.name], cwd=work_app.parent)
+        else:
+            runner.run("zip-app", ["ditto", "-c", "-k", "--keepParent", str(work_app), str(app_zip)])
         app_sub, app_log = notarize_and_fetch_log(runner, "notary-app", app_zip, auth_args, logs_dir)
         notary_app_id = app_sub.get("id")
         notary_app_issues = app_log.get("issues") or []
@@ -579,16 +651,18 @@ def main() -> int:
         print("[release] Stapling notarization ticket to Violet Agent.app...")
         runner.run("staple-app", ["xcrun", "stapler", "staple", str(work_app)])
         runner.run("validate-staple-app", ["xcrun", "stapler", "validate", str(work_app)])
+    elif not args.skip_notarize:
+        auth_args = build_auth_args(args)
 
-    # Package DMG containing the stapled Violet Agent.app + Applications drop link
+    # Package DMG containing the Violet Agent.app + Applications drop link
     dmgbuild_bin = find_dmgbuild(args.dmgbuild)
-    print(f"[release] Building DMG {dmg_name}...")
-    dmg_tool_used = create_dmg(runner, work_app, dmg_path, out_dir, dmgbuild_bin)
+    print(f"[release] Building DMG {dmg_name} ({args.dmg_format})...")
+    dmg_tool_used = create_dmg(runner, work_app, dmg_path, out_dir, dmgbuild_bin, dmg_format=args.dmg_format)
     print(f"[release] DMG built via {dmg_tool_used}: {dmg_path.stat().st_size / (1024*1024):.2f} MiB")
 
     # Sign DMG
     print("[release] Signing DMG with Developer ID...")
-    runner.run("sign-dmg", ["codesign", "--force", "--sign", args.identity, "--timestamp", str(dmg_path)])
+    runner.run("sign-dmg", ["codesign", "--force", "--sign", args.identity, "--timestamp", str(dmg_path)], retries=4)
 
     verify_summary = {}
     if not args.skip_notarize:
@@ -608,6 +682,7 @@ def main() -> int:
             args.team_id,
             args.allow_resource_macho,
             logs_dir,
+            single_notarize=args.single_notarize,
         )
 
     dmg_sha = sha256_file(dmg_path)
@@ -626,6 +701,7 @@ def main() -> int:
         "filename": dmg_name,
         "sha256": dmg_sha,
         "size_bytes": dmg_size,
+        "notarization_mode": "skipped" if args.skip_notarize else ("single-dmg" if args.single_notarize else "dual-app-and-dmg"),
         "notarization_id": notary_dmg_id,
         "notary_app_id": notary_app_id,
         "notary_dmg_id": notary_dmg_id,
@@ -633,6 +709,7 @@ def main() -> int:
         "notary_dmg_issues": notary_dmg_issues,
         "team_id": args.team_id,
         "signing_identity_sha1": args.identity,
+        "dmg_format": args.dmg_format,
         "dmg_tool": dmg_tool_used,
         "signed_nested_machos": sign_info["nested_machos_signed"],
         "signed_nested_bundles": sign_info["nested_bundles_signed"],

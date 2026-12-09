@@ -20,31 +20,46 @@ DTC = ("dtc-1.7.2", "https://codeload.github.com/dgibson/dtc/tar.gz/refs/tags/v1
 BEARSSL = ("bearssl-0.6", "https://bearssl.org/bearssl-0.6.tar.gz",
            "6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14")
 
+def ensure_archive(package):
+    name, url, digest = package
+    cache = BUILD / "downloads"
+    cache.mkdir(parents=True, exist_ok=True)
+    archive = cache / (name + ".tar.gz")
+    with (cache / ".lock").open("a+") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        if not archive.exists():
+            with tempfile.TemporaryDirectory(dir=cache) as tmp:
+                download = Path(tmp) / "download"
+                subprocess.run(["curl", "-fLsS", "--retry", "2", url, "-o", download], check=True)
+                if hashlib.sha256(download.read_bytes()).hexdigest() != digest:
+                    sys.exit("Unexpected download checksum for " + name)
+                download.replace(archive)
+        if hashlib.sha256(archive.read_bytes()).hexdigest() != digest:
+            sys.exit("Invalid cached archive: " + str(archive))
+    return archive
+
 def source(package, destination):
-    name,url,digest = package
+    name, url, digest = package
     if destination.is_dir():
         return
-    cache = BUILD / "downloads"
-    cache.mkdir(parents=True,exist_ok=True)
-    archive = cache / (name+".tar.gz")
-    with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
-        if not archive.exists():
-            download = Path(tmp)/"download"
-            subprocess.run(["curl","-fLsS","--retry","2",url,"-o",download],check=True)
-            if hashlib.sha256(download.read_bytes()).hexdigest()!=digest:
-                sys.exit("Unexpected download checksum for "+name)
-            download.replace(archive)
-        if hashlib.sha256(archive.read_bytes()).hexdigest()!=digest:
-            sys.exit("Invalid cached archive: "+str(archive))
-        subprocess.run(["tar","xf",archive,"-C",tmp],check=True)
-        (Path(tmp)/name).rename(destination)
+    archive = ensure_archive(package)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with (destination.parent / f".unpack-{name}.lock").open("a+") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        if destination.is_dir():
+            return
+        with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
+            subprocess.run(["tar", "xf", archive, "-C", tmp], check=True)
+            (Path(tmp) / name).rename(destination)
 
 def fetch_shared():
     """The pinned sources every target compiles against (dtc's libfdt, BearSSL),
     for the AArch64 builds, which do not run build_target."""
     BUILD.mkdir(parents=True,exist_ok=True)
-    source(DTC,BUILD/DTC[0])
-    source(BEARSSL,BUILD/BEARSSL[0])
+    with (BUILD / ".shared.lock").open("a+") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        source(DTC, BUILD / DTC[0])
+        source(BEARSSL, BUILD / BEARSSL[0])
 
 def update(path, data):
     if not path.exists() or path.read_bytes()!=data:

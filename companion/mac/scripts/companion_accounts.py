@@ -1,5 +1,7 @@
 """Bundle and manage the companion's Chariot CLI. Stdout carries only UI fields."""
+import concurrent.futures
 import contextlib
+import ctypes
 import fcntl
 import hashlib
 import io
@@ -66,17 +68,68 @@ def checked(data, digest):
     return data
 
 
-def bundle(resources, archs, helpers=None):
+def bundle(resources, archs, helpers=None, cache_dir=None):
     resources.mkdir(parents=True, exist_ok=True)
     helpers = helpers or resources
     helpers.mkdir(parents=True, exist_ok=True)
+    tasks = []
     for architecture in archs:
         arch = {"x86_64": "amd64", "arm64": "arm64"}[architecture]
-        bundle_github(resources, arch, helpers=helpers)
-        bundle_codex(resources, {"arm64": "aarch64", "x86_64": "x86_64"}[architecture], helpers=helpers)
+        codex_arch = {"arm64": "aarch64", "x86_64": "x86_64"}[architecture]
+        tasks.append((bundle_github, (resources, arch, helpers, cache_dir)))
+        tasks.append((bundle_codex, (resources, codex_arch, helpers, cache_dir)))
+    if len(tasks) > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(tasks)) as pool:
+            futs = [pool.submit(fn, *a) for fn, a in tasks]
+            for fut in futs:
+                fut.result()
+    else:
+        for fn, a in tasks:
+            fn(*a)
 
 
-def _archive_cache_dir():
+_clonefile_fn = None
+if sys.platform == "darwin":
+    try:
+        _libc = ctypes.CDLL("libc.dylib", use_errno=True)
+        _cf = _libc.clonefile
+        _cf.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32]
+        _cf.restype = ctypes.c_int
+        _clonefile_fn = _cf
+    except OSError:
+        _clonefile_fn = None
+
+
+def _digest_file(path):
+    result = hashlib.sha256()
+    with path.open("rb") as data:
+        for chunk in iter(lambda: data.read(1 << 20), b""):
+            result.update(chunk)
+    return result.hexdigest()
+
+
+def _clone_atomic(src, dst, mode):
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=dst.parent, delete=False) as tmp:
+        tmp_path = Path(tmp.name)
+    tmp_path.unlink(missing_ok=True)
+    try:
+        if _clonefile_fn is not None and _clonefile_fn(os.fsencode(src), os.fsencode(tmp_path), 0) == 0:
+            tmp_path.chmod(mode)
+        else:
+            shutil.copyfile(src, tmp_path)
+            tmp_path.chmod(mode)
+        os.replace(tmp_path, dst)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _archive_cache_dir(explicit=None):
+    if explicit is not None:
+        path = Path(explicit)
+        path.mkdir(parents=True, exist_ok=True)
+        return path
     configured = os.environ.get("VIOLET_CLI_ARCHIVES")
     if configured:
         path = Path(configured)
@@ -85,65 +138,141 @@ def _archive_cache_dir():
     return None
 
 
-def bundle_codex(resources, arch, helpers=None):
+def bundle_codex(resources, arch, helpers=None, cache_dir=None):
     helpers = helpers or resources
     tag = f"rust-v{CODEX_VERSION}"
     stem = f"codex-{arch}-apple-darwin"
     name = stem + ".tar.gz"
-    cache_dir = _archive_cache_dir()
+    cache_dir = _archive_cache_dir(cache_dir)
     if cache_dir is None:
         raise KeyError("VIOLET_CLI_ARCHIVES")
     cache = cache_dir / name
+    pin = CODEX_PIN[arch]
+    unpacked_dir = cache_dir / "unpacked"
+    unpacked_bin = unpacked_dir / f"codex-{arch}-{pin}"
+    unpacked_meta = unpacked_dir / f"codex-{arch}-{pin}.json"
+    dst_bin = helpers / ("codex-" + arch)
 
-    def digest(path):
-        result = hashlib.sha256()
-        with path.open("rb") as data:
-            for chunk in iter(lambda: data.read(1 << 20), b""):
-                result.update(chunk)
-        return result.hexdigest()
+    # Fast path: verified unpacked binary + verified archive digest -> instant APFS clone
+    unpacked_sha = None
+    if unpacked_meta.is_file() and unpacked_bin.is_file() and cache.is_file():
+        try:
+            meta = json.loads(unpacked_meta.read_text(encoding="utf-8"))
+            if meta.get("archive_sha256") == pin and _digest_file(cache) == pin:
+                expected_bin_sha = meta.get("binary_sha256")
+                if expected_bin_sha and _digest_file(unpacked_bin) == expected_bin_sha:
+                    unpacked_sha = expected_bin_sha
+        except (ValueError, OSError):
+            unpacked_sha = None
 
-    if not cache.is_file() or digest(cache) != CODEX_PIN[arch]:
-        url = f"https://github.com/openai/codex/releases/download/{tag}/{name}"
-        atomic(cache, checked(download(url, 128 << 20), CODEX_PIN[arch]))
-    with tarfile.open(cache) as archive:
-        member = archive.getmember(stem)
-        if not member.isfile() or member.size > 512 << 20:
-            raise ValueError("Invalid Codex CLI binary")
-        with archive.extractfile(member) as source, tempfile.TemporaryDirectory(dir=helpers) as temporary:
-            staged = Path(temporary) / stem
-            with staged.open("wb") as output:
-                shutil.copyfileobj(source, output)
-            staged.chmod(0o755)
-            os.replace(staged, helpers / ("codex-" + arch))
+    if unpacked_sha is None:
+        if not cache.is_file() or _digest_file(cache) != pin:
+            url = f"https://github.com/openai/codex/releases/download/{tag}/{name}"
+            atomic(cache, checked(download(url, 128 << 20), pin))
+        unpacked_dir.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(cache) as archive:
+            member = archive.getmember(stem)
+            if not member.isfile() or member.size > 512 << 20:
+                raise ValueError("Invalid Codex CLI binary")
+            with archive.extractfile(member) as source, tempfile.TemporaryDirectory(dir=unpacked_dir) as temporary:
+                staged = Path(temporary) / stem
+                h = hashlib.sha256()
+                with staged.open("wb") as output:
+                    while True:
+                        chunk = source.read(1 << 20)
+                        if not chunk:
+                            break
+                        output.write(chunk)
+                        h.update(chunk)
+                staged.chmod(0o755)
+                unpacked_sha = h.hexdigest()
+                os.replace(staged, unpacked_bin)
+        if sys.platform == "darwin":
+            subprocess.run(["/usr/bin/xattr", "-cr", str(unpacked_bin)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        atomic(unpacked_meta, (json.dumps({"archive_sha256": pin, "binary_sha256": unpacked_sha}) + "\n").encode("utf-8"), mode=0o644)
+
+    if not dst_bin.is_file() or _digest_file(dst_bin) != unpacked_sha:
+        _clone_atomic(unpacked_bin, dst_bin, 0o755)
+
     for filename, expected in CODEX_NOTICES.items():
         cached = cache.parent / ("codex-" + tag + "-" + filename)
-        if not cached.is_file() or digest(cached) != expected:
+        if not cached.is_file() or _digest_file(cached) != expected:
             url = f"https://raw.githubusercontent.com/openai/codex/{tag}/{filename}"
             atomic(cached, checked(download(url, 1 << 20), expected))
-        atomic(resources / ("Codex-" + filename), cached.read_bytes(), mode=0o644)
+        dst_notice = resources / ("Codex-" + filename)
+        if not dst_notice.is_file() or _digest_file(dst_notice) != expected:
+            atomic(dst_notice, cached.read_bytes(), mode=0o644)
 
 
-def bundle_github(resources, arch, helpers=None):
+def bundle_github(resources, arch, helpers=None, cache_dir=None):
     helpers = helpers or resources
     stem = f"gh_{GH_VERSION}_macOS_{arch}"
     name = stem + ".zip"
-    cache_dir = _archive_cache_dir()
+    cache_dir = _archive_cache_dir(cache_dir)
     dest = (cache_dir / name) if cache_dir is not None else None
-    if dest is not None and dest.is_file() and hashlib.sha256(dest.read_bytes()).hexdigest() == GH_PIN[arch]:
+    pin = GH_PIN[arch]
+    dst_bin = helpers / ("gh-" + arch)
+    dst_lic = resources / "GitHub-CLI-LICENSE"
+    # Remove any legacy zip previously cached directly in Resources/.
+    (resources / name).unlink(missing_ok=True)
+
+    if cache_dir is not None:
+        unpacked_dir = cache_dir / "unpacked"
+        unpacked_bin = unpacked_dir / f"gh-{arch}-{pin}"
+        unpacked_lic = unpacked_dir / f"gh-{arch}-{pin}.LICENSE"
+        unpacked_meta = unpacked_dir / f"gh-{arch}-{pin}.json"
+        if dest is not None and dest.is_file() and unpacked_meta.is_file() and unpacked_bin.is_file() and unpacked_lic.is_file():
+            try:
+                meta = json.loads(unpacked_meta.read_text(encoding="utf-8"))
+                if meta.get("archive_sha256") == pin and _digest_file(dest) == pin:
+                    exp_bin = meta.get("binary_sha256")
+                    exp_lic = meta.get("license_sha256")
+                    if exp_bin and exp_lic and _digest_file(unpacked_bin) == exp_bin and _digest_file(unpacked_lic) == exp_lic:
+                        if not dst_bin.is_file() or _digest_file(dst_bin) != exp_bin:
+                            _clone_atomic(unpacked_bin, dst_bin, 0o755)
+                        if not dst_lic.is_file() or _digest_file(dst_lic) != exp_lic:
+                            _clone_atomic(unpacked_lic, dst_lic, 0o644)
+                        return
+            except (ValueError, OSError):
+                pass
+
+    if dest is not None and dest.is_file() and _digest_file(dest) == pin:
         data = dest.read_bytes()
     else:
         url = f"https://github.com/cli/cli/releases/download/v{GH_VERSION}/{name}"
-        data = checked(download(url), GH_PIN[arch])
+        data = checked(download(url), pin)
         if dest is not None:
             atomic(dest, data)
-    # Remove any legacy zip previously cached directly in Resources/.
-    (resources / name).unlink(missing_ok=True)
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         binary = archive.getinfo(f"{stem}/bin/gh")
         if binary.is_dir() or binary.file_size > LIMIT:
             raise ValueError("Invalid GitHub CLI binary")
-        atomic(helpers / ("gh-" + arch), archive.read(binary), mode=0o755)
-        atomic(resources / "GitHub-CLI-LICENSE", archive.read(f"{stem}/LICENSE"), mode=0o644)
+        bin_bytes = archive.read(binary)
+        lic_bytes = archive.read(f"{stem}/LICENSE")
+    if cache_dir is not None:
+        unpacked_dir = cache_dir / "unpacked"
+        unpacked_dir.mkdir(parents=True, exist_ok=True)
+        unpacked_bin = unpacked_dir / f"gh-{arch}-{pin}"
+        unpacked_lic = unpacked_dir / f"gh-{arch}-{pin}.LICENSE"
+        unpacked_meta = unpacked_dir / f"gh-{arch}-{pin}.json"
+        atomic(unpacked_bin, bin_bytes, mode=0o755)
+        atomic(unpacked_lic, lic_bytes, mode=0o644)
+        if sys.platform == "darwin":
+            subprocess.run(["/usr/bin/xattr", "-cr", str(unpacked_bin)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        atomic(
+            unpacked_meta,
+            (json.dumps({
+                "archive_sha256": pin,
+                "binary_sha256": hashlib.sha256(bin_bytes).hexdigest(),
+                "license_sha256": hashlib.sha256(lic_bytes).hexdigest(),
+            }) + "\n").encode("utf-8"),
+            mode=0o644,
+        )
+        _clone_atomic(unpacked_bin, dst_bin, 0o755)
+        _clone_atomic(unpacked_lic, dst_lic, 0o644)
+    else:
+        atomic(dst_bin, bin_bytes, mode=0o755)
+        atomic(dst_lic, lic_bytes, mode=0o644)
 
 
 def atomic(path, data, mode=None):

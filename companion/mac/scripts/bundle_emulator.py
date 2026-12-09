@@ -27,6 +27,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
+import fcntl
 import hashlib
 import json
 import os
@@ -35,8 +37,18 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import time
 import urllib.request
 from pathlib import Path
+
+from mac_build_utils import (
+    clear_xattrs,
+    clone_dir,
+    clone_file,
+    inspect_macho,
+    scan_user_paths,
+    sha256_file,
+)
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 LOCKFILE_PATH = SCRIPT_DIR / "qemu_emulator.lock.json"
@@ -55,14 +67,6 @@ FORBIDDEN_LINK_PREFIXES = (
     "@@HOMEBREW",
 )
 USER_PATH_RE = re.compile(rb"/Users/([A-Za-z0-9._-]+)")
-
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def load_lockfile(path: Path = LOCKFILE_PATH) -> dict:
@@ -120,11 +124,17 @@ def _extract_member_following_symlinks(
 
 
 def otool_deps(path: Path) -> list[str]:
+    info = inspect_macho(path)
+    if info is not None:
+        return info["libs"]
     out = subprocess.check_output(["otool", "-L", str(path)], text=True).splitlines()[1:]
     return [line.strip().split(" (")[0] for line in out if line.strip()]
 
 
 def otool_rpaths(path: Path) -> list[str]:
+    info = inspect_macho(path)
+    if info is not None:
+        return info["rpaths"]
     out = subprocess.check_output(["otool", "-l", str(path)], text=True)
     rpaths: list[str] = []
     lines = out.splitlines()
@@ -199,133 +209,189 @@ def _write_emulator_notices(lock: dict, licenses_dir: Path) -> None:
     )
 
 
+def _codesign_with_retry(cmd: list[str], *, retries: int = 4) -> None:
+    delay = 0.25
+    for attempt in range(retries):
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode == 0:
+            return
+        err = (proc.stderr or proc.stdout or "").lower()
+        transient = "--timestamp" in cmd and any(
+            tok in err for tok in ("timestamp", "timed out", "connection", "503", "429", "temporarily unavailable")
+        )
+        if not transient or attempt + 1 == retries:
+            raise subprocess.CalledProcessError(proc.returncode, cmd, output=proc.stdout, stderr=proc.stderr)
+        time.sleep(delay)
+        delay *= 2
+
+
+def _ensure_bottle(formula: str, info: dict, bottles_dir: Path, fetch: bool) -> tuple[str, Path]:
+    ver = info["version"]
+    tag = info["bottle_tag"]
+    expected = info["sha256"]
+    dst = bottles_dir / f"{formula}-{ver}.{tag}.bottle.tar.gz"
+    if not dst.is_file():
+        if not fetch:
+            raise SystemExit(
+                f"Missing cached bottle {dst}. Re-run with --fetch to download pinned bottles."
+            )
+        print(f"[emulator] Fetching {formula} {ver} ({tag})...")
+        _download_bottle(info["url"], dst, expected)
+    else:
+        got = sha256_file(dst)
+        if got != expected:
+            if not fetch:
+                raise SystemExit(
+                    f"Cached bottle {dst.name} SHA-256 mismatch ({got} != {expected})"
+                )
+            print(f"[emulator] Re-fetching {formula} {ver} (cache checksum mismatch)...")
+            _download_bottle(info["url"], dst, expected)
+    return formula, dst
+
+
 def stage_qemu(cache_dir: Path, *, fetch: bool, lockfile: Path = LOCKFILE_PATH) -> Path:
     cache_dir = cache_dir.resolve()
+    cache_dir.mkdir(parents=True, exist_ok=True)
     lock = load_lockfile(lockfile)
     lock_sha = sha256_file(lockfile)
+    ent_sha = sha256_file(QEMU_ENTITLEMENTS_PATH)
     staged_dir = cache_dir / "staged"
     stage_info_path = staged_dir / "stage-info.json"
 
-    if stage_info_path.is_file():
-        try:
-            info = json.loads(stage_info_path.read_text(encoding="utf-8"))
-            if (
-                info.get("lockfile_sha256") == lock_sha
-                and (staged_dir / "bin" / "qemu-system-aarch64").is_file()
-                and (staged_dir / "LICENSES" / "THIRD_PARTY_EMULATOR_NOTICES.txt").is_file()
-            ):
-                return staged_dir
-        except Exception:
-            pass
+    with (cache_dir / ".stage.lock").open("a+") as stage_lock:
+        fcntl.flock(stage_lock, fcntl.LOCK_EX)
+        if stage_info_path.is_file():
+            try:
+                info = json.loads(stage_info_path.read_text(encoding="utf-8"))
+                if (
+                    info.get("stage_schema") == 2
+                    and info.get("lockfile_sha256") == lock_sha
+                    and info.get("entitlements_sha256") == ent_sha
+                    and (staged_dir / "bin" / "qemu-system-aarch64").is_file()
+                    and (staged_dir / "bin" / "lib").is_symlink()
+                    and (staged_dir / "LICENSES" / "THIRD_PARTY_EMULATOR_NOTICES.txt").is_file()
+                ):
+                    return staged_dir
+            except Exception:
+                pass
 
-    bottles_dir = cache_dir / "bottles"
-    bottles_dir.mkdir(parents=True, exist_ok=True)
+        bottles_dir = cache_dir / "bottles"
+        bottles_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Ensure all pinned bottles exist and match SHA-256
-    bottle_paths: dict[str, Path] = {}
-    for formula, info in sorted(lock["bottles"].items()):
-        ver = info["version"]
-        tag = info["bottle_tag"]
-        expected = info["sha256"]
-        dst = bottles_dir / f"{formula}-{ver}.{tag}.bottle.tar.gz"
-        if not dst.is_file():
-            if not fetch:
-                raise SystemExit(
-                    f"Missing cached bottle {dst}. Re-run with --fetch to download pinned bottles."
-                )
-            print(f"[emulator] Fetching {formula} {ver} ({tag})...")
-            _download_bottle(info["url"], dst, expected)
-        else:
-            got = sha256_file(dst)
-            if got != expected:
-                if not fetch:
-                    raise SystemExit(
-                        f"Cached bottle {dst.name} SHA-256 mismatch ({got} != {expected})"
-                    )
-                print(f"[emulator] Re-fetching {formula} {ver} (cache checksum mismatch)...")
-                _download_bottle(info["url"], dst, expected)
-        bottle_paths[formula] = dst
+        # 1. Ensure all pinned bottles exist and match SHA-256 (in parallel)
+        items = sorted(lock["bottles"].items())
+        bottle_paths: dict[str, Path] = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            for formula, dst in pool.map(lambda kv: _ensure_bottle(kv[0], kv[1], bottles_dir, fetch), items):
+                bottle_paths[formula] = dst
 
-    # 2. Extract qemu-system-aarch64, dylibs, and license texts into clean staging dir
-    tmp_staged = cache_dir / "staged.tmp"
-    if tmp_staged.exists():
-        shutil.rmtree(tmp_staged)
-    bin_dir = tmp_staged / "bin"
-    lib_dir = tmp_staged / "lib"
-    licenses_dir = tmp_staged / "LICENSES"
-    bin_dir.mkdir(parents=True)
-    lib_dir.mkdir(parents=True)
-    licenses_dir.mkdir(parents=True)
+        # 2. Extract qemu-system-aarch64, dylibs, and license texts into clean staging dir
+        tmp_staged = cache_dir / "staged.tmp"
+        if tmp_staged.exists():
+            shutil.rmtree(tmp_staged)
+        bin_dir = tmp_staged / "bin"
+        lib_dir = tmp_staged / "lib"
+        licenses_dir = tmp_staged / "LICENSES"
+        bin_dir.mkdir(parents=True)
+        lib_dir.mkdir(parents=True)
+        licenses_dir.mkdir(parents=True)
 
-    # Extract qemu-system-aarch64
-    qemu_bottle = bottle_paths[lock["qemu_formula"]]
-    qemu_member = lock["qemu_binary_member"]
-    qemu_out = bin_dir / "qemu-system-aarch64"
-    with tarfile.open(qemu_bottle) as tf:
-        members = {m.name: m for m in tf.getmembers()}
-        if qemu_member not in members:
-            raise SystemExit(f"Expected {qemu_member} in {qemu_bottle}")
-        qemu_out.write_bytes(_extract_member_following_symlinks(tf, members, qemu_member))
-        qemu_out.chmod(0o755)
-
-    # Extract dylibs and license files from every bottle
-    for formula, info in sorted(lock["bottles"].items()):
-        bpath = bottle_paths[formula]
-        with tarfile.open(bpath) as tf:
+        # Extract qemu-system-aarch64
+        qemu_bottle = bottle_paths[lock["qemu_formula"]]
+        qemu_member = lock["qemu_binary_member"]
+        qemu_out = bin_dir / "qemu-system-aarch64"
+        with tarfile.open(qemu_bottle) as tf:
             members = {m.name: m for m in tf.getmembers()}
-            for libname in info.get("dylibs", []):
-                target = next((n for n in members if n.endswith(f"/lib/{libname}")), None)
-                if target is None:
-                    raise SystemExit(f"Expected lib/{libname} in {bpath}")
-                out_lib = lib_dir / libname
-                out_lib.write_bytes(_extract_member_following_symlinks(tf, members, target))
-                out_lib.chmod(0o755)
-            for lic_member in info.get("license_members", []):
-                if lic_member not in members:
-                    continue
-                out_lic = licenses_dir / formula / Path(lic_member).name
-                out_lic.parent.mkdir(parents=True, exist_ok=True)
-                data = _extract_member_following_symlinks(tf, members, lic_member)
-                out_lic.write_bytes(data)
-                out_lic.chmod(0o644)
+            if qemu_member not in members:
+                raise SystemExit(f"Expected {qemu_member} in {qemu_bottle}")
+            qemu_out.write_bytes(_extract_member_following_symlinks(tf, members, qemu_member))
+            qemu_out.chmod(0o755)
 
-    _write_emulator_notices(lock, licenses_dir)
+        # Extract dylibs and license files from every bottle
+        for formula, info in items:
+            bpath = bottle_paths[formula]
+            with tarfile.open(bpath) as tf:
+                members = {m.name: m for m in tf.getmembers()}
+                for libname in info.get("dylibs", []):
+                    target = next((n for n in members if n.endswith(f"/lib/{libname}")), None)
+                    if target is None:
+                        raise SystemExit(f"Expected lib/{libname} in {bpath}")
+                    out_lib = lib_dir / libname
+                    out_lib.write_bytes(_extract_member_following_symlinks(tf, members, target))
+                    out_lib.chmod(0o755)
+                for lic_member in info.get("license_members", []):
+                    if lic_member not in members:
+                        continue
+                    out_lic = licenses_dir / formula / Path(lic_member).name
+                    out_lic.parent.mkdir(parents=True, exist_ok=True)
+                    data = _extract_member_following_symlinks(tf, members, lic_member)
+                    out_lic.write_bytes(data)
+                    out_lic.chmod(0o644)
 
-    # 3. Relocate all Mach-O binaries
-    for dylib in sorted(lib_dir.glob("*.dylib")):
-        relocate_macho(dylib, is_executable=False)
-    relocate_macho(qemu_out, is_executable=True)
+        _write_emulator_notices(lock, licenses_dir)
 
-    # 4. Verify relocation before promoting staged dir
-    for macho in [qemu_out, *sorted(lib_dir.glob("*.dylib"))]:
-        bad = [d for d in otool_deps(macho) if not d.startswith(ALLOWED_DYLIB_PREFIXES)]
-        if bad:
-            raise SystemExit(f"Relocation failed for {macho.name}: remaining bad deps {bad}")
-        bad_rpaths = [rp for rp in otool_rpaths(macho) if not rp.startswith("@")]
-        if bad_rpaths:
-            raise SystemExit(f"Relocation failed for {macho.name}: remaining rpaths {bad_rpaths}")
+        # 3. Relocate all Mach-O binaries in parallel + create bin/lib -> ../lib symlink
+        dylibs = sorted(lib_dir.glob("*.dylib"))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            futs = [pool.submit(relocate_macho, d, is_executable=False) for d in dylibs]
+            futs.append(pool.submit(relocate_macho, qemu_out, is_executable=True))
+            for fut in futs:
+                fut.result()
 
-    (tmp_staged / "stage-info.json").write_text(
-        json.dumps(
-            {
-                "lockfile_sha256": lock_sha,
-                "qemu_version": lock["qemu_version"],
-                "dylib_count": len(list(lib_dir.glob("*.dylib"))),
-            },
-            indent=2,
+        bin_lib_link = bin_dir / "lib"
+        if bin_lib_link.exists() or bin_lib_link.is_symlink():
+            bin_lib_link.unlink()
+        bin_lib_link.symlink_to("../lib")
+
+        # 4. Verify relocation in-process before signing & promoting staged dir
+        machos = [qemu_out, *dylibs]
+        for macho in machos:
+            minfo = inspect_macho(macho)
+            if minfo is None:
+                raise SystemExit(f"Expected Mach-O at {macho}")
+            bad = [d for d in minfo["libs"] if not d.startswith(ALLOWED_DYLIB_PREFIXES)]
+            if bad:
+                raise SystemExit(f"Relocation failed for {macho.name}: remaining bad deps {bad}")
+            bad_rpaths = [rp for rp in minfo["rpaths"] if not rp.startswith("@")]
+            if bad_rpaths:
+                raise SystemExit(f"Relocation failed for {macho.name}: remaining rpaths {bad_rpaths}")
+
+        # 5. Clear xattrs & ad-hoc sign staged dylibs and qemu-system-aarch64 so staged binary is runnable directly
+        clear_xattrs(tmp_staged)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(lambda d: _codesign_with_retry(["codesign", "--force", "--sign", "-", str(d)]), dylibs))
+        _codesign_with_retry([
+            "codesign", "--force", "--sign", "-", "--entitlements", str(QEMU_ENTITLEMENTS_PATH), str(qemu_out)
+        ])
+
+        clean_env = {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "HOME": "/tmp"}
+        ver_chk = subprocess.run([str(qemu_out), "--version"], env=clean_env, capture_output=True, text=True, timeout=15)
+        if ver_chk.returncode != 0:
+            raise SystemExit(f"Staged qemu-system-aarch64 --version failed (rc={ver_chk.returncode}): {ver_chk.stderr.strip()}")
+
+        (tmp_staged / "stage-info.json").write_text(
+            json.dumps(
+                {
+                    "stage_schema": 2,
+                    "lockfile_sha256": lock_sha,
+                    "entitlements_sha256": ent_sha,
+                    "qemu_version": lock["qemu_version"],
+                    "dylib_count": len(dylibs),
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
         )
-        + "\n",
-        encoding="utf-8",
-    )
 
-    if staged_dir.exists():
-        shutil.rmtree(staged_dir)
-    tmp_staged.replace(staged_dir)
-    print(
-        f"[emulator] Staged QEMU {lock['qemu_version']} + "
-        f"{len(list((staged_dir / 'lib').glob('*.dylib')))} dylibs at {staged_dir}"
-    )
-    return staged_dir
+        if staged_dir.exists():
+            shutil.rmtree(staged_dir)
+        tmp_staged.replace(staged_dir)
+        print(
+            f"[emulator] Staged QEMU {lock['qemu_version']} + "
+            f"{len(list((staged_dir / 'lib').glob('*.dylib')))} dylibs at {staged_dir}"
+        )
+        return staged_dir
 
 
 def sign_emulator_binaries(
@@ -335,6 +401,7 @@ def sign_emulator_binaries(
     hardened_runtime: bool,
     timestamp: bool,
     entitlements: Path = QEMU_ENTITLEMENTS_PATH,
+    max_workers: int = 6,
 ) -> None:
     helpers_dir = app_bundle / "Contents" / "Helpers" / "emulator"
     qemu_bin = helpers_dir / "qemu-system-aarch64"
@@ -348,15 +415,11 @@ def sign_emulator_binaries(
     if timestamp and identity != "-":
         base_cmd += ["--timestamp"]
 
-    for dylib in sorted(lib_dir.glob("*.dylib")):
-        subprocess.check_call(
-            [*base_cmd, str(dylib)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-        )
-    subprocess.check_call(
-        [*base_cmd, "--entitlements", str(entitlements), str(qemu_bin)],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    dylibs = sorted(lib_dir.glob("*.dylib"))
+    workers = 1 if identity == "-" and len(dylibs) <= 2 else max(1, min(max_workers, len(dylibs)))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        list(pool.map(lambda d: _codesign_with_retry([*base_cmd, str(d)]), dylibs))
+    _codesign_with_retry([*base_cmd, "--entitlements", str(entitlements), str(qemu_bin)])
 
 
 def _git_short_rev(repo_dir: Path) -> str:
@@ -465,36 +528,36 @@ def bundle_emulator(
         if d.exists():
             shutil.rmtree(d)
 
-    # 1. Copy Mach-O binaries into Contents/Helpers/emulator/
+    # 1. Clone Mach-O binaries into Contents/Helpers/emulator/
     (helpers_dir / "lib").mkdir(parents=True)
-    shutil.copyfile(
+    clone_file(
         staged_dir / "bin" / "qemu-system-aarch64",
         helpers_dir / "qemu-system-aarch64",
+        mode=0o755,
     )
-    (helpers_dir / "qemu-system-aarch64").chmod(0o755)
     for dylib in sorted((staged_dir / "lib").glob("*.dylib")):
         dst = helpers_dir / "lib" / dylib.name
-        shutil.copyfile(dylib, dst)
-        dst.chmod(0o755)
+        clone_file(dylib, dst, mode=0o755)
 
-    # 2. Copy read-only VioletOS image files into Contents/Resources/Emulator/image/
+    # 2. Clone read-only VioletOS image files into Contents/Resources/Emulator/image/
     img_out = res_dir / "image"
     img_out.mkdir(parents=True)
     for src in (plan_src, image_src, initfs_src):
         dst = img_out / src.name
-        shutil.copyfile(src, dst)
-        dst.chmod(0o644)
+        clone_file(src, dst, mode=0o644)
     rollback_src = image_dir / "rollback-floor"
     if rollback_src.is_file():
         dst = img_out / "rollback-floor"
-        shutil.copyfile(rollback_src, dst)
-        dst.chmod(0o644)
+        clone_file(rollback_src, dst, mode=0o644)
 
-    # 3. Copy licenses into Contents/Resources/Emulator/LICENSES/
-    shutil.copytree(staged_dir / "LICENSES", res_dir / "LICENSES")
+    # 3. Clone licenses into Contents/Resources/Emulator/LICENSES/
+    clone_dir(staged_dir / "LICENSES", res_dir / "LICENSES")
+    clear_xattrs(helpers_dir)
+    clear_xattrs(res_dir)
 
-    # 4. Sign before hashing manifest so sha256.qemuBinary matches final binary
-    if sign_identity:
+    # 4. Sign before hashing manifest so sha256.qemuBinary matches final binary.
+    # Staged binaries already carry clean ad-hoc signatures + entitlements, so skip redundant '-' re-sign.
+    if sign_identity and sign_identity != "-":
         sign_emulator_binaries(
             app_bundle,
             identity=sign_identity,
@@ -558,7 +621,7 @@ def verify_bundled_emulator(app_bundle: Path, *, skip_codesign: bool = False) ->
     if not initfs_path.is_file():
         problems.append(f"Missing initfs: {initfs_path}")
 
-    # Verify SHA-256 digests
+    # Verify SHA-256 digests (in parallel)
     sha_map = manifest.get("sha256", {})
     digest_targets = {
         "qemuBinary": qemu_bin,
@@ -566,39 +629,43 @@ def verify_bundled_emulator(app_bundle: Path, *, skip_codesign: bool = False) ->
         "image": image_path,
         "initfs": initfs_path,
     }
-    for key, target in digest_targets.items():
-        if target is None or not target.is_file():
-            continue
+    digest_items = [(k, t) for k, t in digest_targets.items() if t is not None and t.is_file()]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        actual_digests = dict(zip([k for k, _ in digest_items], pool.map(sha256_file, [t for _, t in digest_items])))
+    for key, _target in digest_items:
         expected = sha_map.get(key)
-        actual = sha256_file(target)
+        actual = actual_digests[key]
         if not expected:
             problems.append(f"Missing sha256.{key} in manifest.json")
         elif actual != expected:
             problems.append(f"SHA-256 mismatch for {key}: got {actual}, expected {expected}")
 
-    # Verify Mach-O linkage, architecture, minos, and zero external paths
+    # Verify Mach-O linkage, architecture, minos, and zero external paths (in-process Mach-O + parallel codesign)
     machos = [qemu_bin, *sorted((helpers_dir / "lib").glob("*.dylib"))] if qemu_bin.is_file() else []
-    for macho in machos:
+
+    def _check_macho(macho: Path) -> list[str]:
+        local_probs: list[str] = []
         rel = macho.relative_to(app_bundle).as_posix()
-        archs = subprocess.check_output(["lipo", "-archs", str(macho)], text=True).split()
+        minfo = inspect_macho(macho)
+        if minfo is None:
+            archs = subprocess.check_output(["lipo", "-archs", str(macho)], text=True).split()
+            deps = otool_deps(macho)
+            rpaths = otool_rpaths(macho)
+        else:
+            archs = minfo["archs"]
+            deps = minfo["libs"]
+            rpaths = minfo["rpaths"]
         if "arm64" not in archs:
-            problems.append(f"Mach-O missing arm64 slice ({archs}): {rel}")
-        deps = otool_deps(macho)
+            local_probs.append(f"Mach-O missing arm64 slice ({archs}): {rel}")
         bad_deps = [d for d in deps if not d.startswith(ALLOWED_DYLIB_PREFIXES)]
         if bad_deps:
-            problems.append(f"External dylib deps in {rel}: {bad_deps}")
-        bad_rpaths = [rp for rp in otool_rpaths(macho) if not rp.startswith("@")]
+            local_probs.append(f"External dylib deps in {rel}: {bad_deps}")
+        bad_rpaths = [rp for rp in rpaths if not rp.startswith("@")]
         if bad_rpaths:
-            problems.append(f"Non-relative LC_RPATH in {rel}: {bad_rpaths}")
-        data = macho.read_bytes()
-        for prefix in FORBIDDEN_LINK_PREFIXES:
-            if prefix.encode("utf-8") in data:
-                # Only fail if it appears in load commands (already checked above),
-                # but report if /Users/ leaks anywhere in the binary
-                pass
-        users = sorted({m.decode("ascii", "replace") for m in USER_PATH_RE.findall(data)})
+            local_probs.append(f"Non-relative LC_RPATH in {rel}: {bad_rpaths}")
+        users = scan_user_paths(macho, USER_PATH_RE)
         if users:
-            problems.append(f"Developer path /Users/{users[0]} found in {rel}")
+            local_probs.append(f"Developer path /Users/{users[0]} found in {rel}")
         if not skip_codesign:
             v = subprocess.run(
                 ["codesign", "--verify", "--strict", str(macho)],
@@ -606,7 +673,13 @@ def verify_bundled_emulator(app_bundle: Path, *, skip_codesign: bool = False) ->
                 text=True,
             )
             if v.returncode != 0:
-                problems.append(f"codesign --verify failed on {rel}: {v.stderr.strip()}")
+                local_probs.append(f"codesign --verify failed on {rel}: {v.stderr.strip()}")
+        return local_probs
+
+    if machos:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            for mprobs in pool.map(_check_macho, machos):
+                problems.extend(mprobs)
 
     # Verify licenses
     lic_dir = res_dir / manifest.get("licensesDir", "LICENSES")

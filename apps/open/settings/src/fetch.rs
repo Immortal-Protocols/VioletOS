@@ -335,6 +335,22 @@ mod tests {
         assert!(out.status.success(), "openssl {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
     }
 
+    fn try_server_config(cert_der: Vec<u8>, key_der: Vec<u8>) -> Option<Arc<rustls::ServerConfig>> {
+        let cert = rustls::pki_types::CertificateDer::from(cert_der);
+        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(key_der));
+        rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .ok()?
+            .with_no_client_auth()
+            .with_single_cert(vec![cert], key)
+            .ok()
+            .map(Arc::new)
+    }
+
+    fn server_config(cert_der: Vec<u8>, key_der: Vec<u8>) -> Arc<rustls::ServerConfig> {
+        try_server_config(cert_der, key_der).expect("valid test server cert/key")
+    }
+
     fn mint_ca_and_leaf(dir: &Path, san: &str) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         let ca_key = dir.join("ca-key.pem");
         let ca_pem = dir.join("ca.pem");
@@ -355,32 +371,50 @@ mod tests {
             "-out", ca_pem.to_str().unwrap(),
         ]);
         openssl(&["x509", "-in", ca_pem.to_str().unwrap(), "-outform", "DER", "-out", ca_der.to_str().unwrap()]);
-
-        openssl(&["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", srv_key.to_str().unwrap()]);
-        openssl(&["pkcs8", "-topk8", "-nocrypt", "-in", srv_key.to_str().unwrap(), "-outform", "DER", "-out", srv_key_der.to_str().unwrap()]);
-        openssl(&["req", "-new", "-key", srv_key.to_str().unwrap(), "-subj", "/CN=127.0.0.1", "-out", srv_csr.to_str().unwrap()]);
         std::fs::write(&srv_ext, format!("subjectAltName={san}\nbasicConstraints=CA:FALSE\nextendedKeyUsage=serverAuth\n")).unwrap();
-        openssl(&[
-            "x509", "-req", "-sha256", "-in", srv_csr.to_str().unwrap(),
-            "-CA", ca_pem.to_str().unwrap(), "-CAkey", ca_key.to_str().unwrap(), "-CAcreateserial",
-            "-days", "365", "-extfile", srv_ext.to_str().unwrap(), "-out", srv_pem.to_str().unwrap(),
-        ]);
-        openssl(&["x509", "-in", srv_pem.to_str().unwrap(), "-outform", "DER", "-out", srv_der.to_str().unwrap()]);
 
-        (std::fs::read(&ca_der).unwrap(), std::fs::read(&srv_der).unwrap(), std::fs::read(&srv_key_der).unwrap())
+        // LibreSSL 3.3.6 omits leading 0x00 in ~1/256 P-256 PKCS#8 keys, which ring rejects; retry until valid.
+        for attempt in 0..8 {
+            openssl(&["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", srv_key.to_str().unwrap()]);
+            openssl(&["pkcs8", "-topk8", "-nocrypt", "-in", srv_key.to_str().unwrap(), "-outform", "DER", "-out", srv_key_der.to_str().unwrap()]);
+            openssl(&["req", "-new", "-key", srv_key.to_str().unwrap(), "-subj", "/CN=127.0.0.1", "-out", srv_csr.to_str().unwrap()]);
+            openssl(&[
+                "x509", "-req", "-sha256", "-in", srv_csr.to_str().unwrap(),
+                "-CA", ca_pem.to_str().unwrap(), "-CAkey", ca_key.to_str().unwrap(), "-CAcreateserial",
+                "-days", "365", "-extfile", srv_ext.to_str().unwrap(), "-out", srv_pem.to_str().unwrap(),
+            ]);
+            openssl(&["x509", "-in", srv_pem.to_str().unwrap(), "-outform", "DER", "-out", srv_der.to_str().unwrap()]);
+            let cert_bytes = std::fs::read(&srv_der).unwrap();
+            let key_bytes = std::fs::read(&srv_key_der).unwrap();
+            if try_server_config(cert_bytes.clone(), key_bytes.clone()).is_some() {
+                return (std::fs::read(&ca_der).unwrap(), cert_bytes, key_bytes);
+            }
+            assert!(attempt < 7, "failed to mint ring-compatible P-256 test key after retries");
+        }
+        unreachable!()
     }
 
-    fn server_config(cert_der: Vec<u8>, key_der: Vec<u8>) -> Arc<rustls::ServerConfig> {
-        let cert = rustls::pki_types::CertificateDer::from(cert_der);
-        let key = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(key_der));
-        Arc::new(
-            rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(vec![cert], key)
-                .unwrap(),
-        )
+    struct CachedTestCerts {
+        ip: (Vec<u8>, Vec<u8>, Vec<u8>),
+        other_ca_der: Vec<u8>,
+        wrong_san: (Vec<u8>, Vec<u8>, Vec<u8>),
+    }
+
+    fn test_certs() -> &'static CachedTestCerts {
+        static CERTS: std::sync::OnceLock<CachedTestCerts> = std::sync::OnceLock::new();
+        CERTS.get_or_init(|| {
+            let tmp = TempDir::new("cached-certs");
+            let d1 = tmp.0.join("ip");
+            let d2 = tmp.0.join("other");
+            let d3 = tmp.0.join("san");
+            std::fs::create_dir_all(&d1).unwrap();
+            std::fs::create_dir_all(&d2).unwrap();
+            std::fs::create_dir_all(&d3).unwrap();
+            let ip = mint_ca_and_leaf(&d1, "IP:127.0.0.1");
+            let (other_ca_der, _, _) = mint_ca_and_leaf(&d2, "IP:127.0.0.1");
+            let wrong_san = mint_ca_and_leaf(&d3, "DNS:other.example");
+            CachedTestCerts { ip, other_ca_der, wrong_san }
+        })
     }
 
     fn spawn_tls_server<F>(srv_cfg: Arc<rustls::ServerConfig>, accepts: usize, handler: F) -> (u16, std::thread::JoinHandle<()>)
@@ -437,8 +471,7 @@ mod tests {
 
     #[test]
     fn loopback_tls_download_and_negative_cases() {
-        let tmp = TempDir::new("ok");
-        let (ca_der, srv_der, srv_key) = mint_ca_and_leaf(&tmp.0, "IP:127.0.0.1");
+        let (ca_der, srv_der, srv_key) = test_certs().ip.clone();
         let srv_cfg = server_config(srv_der, srv_key);
         let cli_cfg = client_config_with_extra_root(Some(&ca_der)).unwrap();
 
@@ -520,10 +553,9 @@ mod tests {
 
     #[test]
     fn loopback_tls_rejects_untrusted_ca_and_wrong_san() {
-        let tmp_ok = TempDir::new("ca1");
-        let (ca1_der, srv1_der, srv1_key) = mint_ca_and_leaf(&tmp_ok.0, "IP:127.0.0.1");
-        let tmp_other = TempDir::new("ca2");
-        let (ca2_der, _, _) = mint_ca_and_leaf(&tmp_other.0, "IP:127.0.0.1");
+        let certs = test_certs();
+        let (ca1_der, srv1_der, srv1_key) = certs.ip.clone();
+        let ca2_der = certs.other_ca_der.clone();
 
         // Untrusted CA: server uses ca1, client trusts only ca2.
         let (port, th) = spawn_tls_server(server_config(srv1_der, srv1_key), 1, |_, s| {
@@ -534,8 +566,7 @@ mod tests {
         let _ = th.join();
 
         // Wrong SAN: server cert only has DNS:other.example, client connects to 127.0.0.1.
-        let tmp_san = TempDir::new("san");
-        let (ca_san_der, srv_san_der, srv_san_key) = mint_ca_and_leaf(&tmp_san.0, "DNS:other.example");
+        let (ca_san_der, srv_san_der, srv_san_key) = certs.wrong_san.clone();
         let (port2, th2) = spawn_tls_server(server_config(srv_san_der, srv_san_key), 1, |_, s| {
             let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
         });
@@ -547,8 +578,7 @@ mod tests {
 
     #[test]
     fn loopback_tls_redirects_follow_https_and_refuse_http_or_loops() {
-        let tmp = TempDir::new("redir");
-        let (ca_der, srv_der, srv_key) = mint_ca_and_leaf(&tmp.0, "IP:127.0.0.1");
+        let (ca_der, srv_der, srv_key) = test_certs().ip.clone();
         let srv_cfg = server_config(srv_der, srv_key);
         let cli_cfg = client_config_with_extra_root(Some(&ca_der)).unwrap();
 

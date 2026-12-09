@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import fcntl
 import hashlib
 import json
 import os
@@ -27,6 +28,14 @@ import tempfile
 import urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
+
+from mac_build_utils import (
+    clear_xattrs,
+    clone_dir,
+    clone_file,
+    inspect_macho,
+    sha256_file,
+)
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 LOCK_PATH = SCRIPT_DIR / "sparkle.lock.json"
@@ -57,14 +66,6 @@ FORBIDDEN_INFO_KEYS = (
 
 def load_lock() -> dict:
     return json.loads(LOCK_PATH.read_text(encoding="utf-8"))
-
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def public_key_ok(value: object) -> bool:
@@ -203,7 +204,7 @@ def extract_sparkle(archive: Path, into: Path, include_tools: bool = False) -> P
     return into / "Sparkle.framework"
 
 
-def prepare_framework(fw: Path, sign_identity: str = "-") -> None:
+def prepare_framework(fw: Path, sign_identity: str | None = "-") -> None:
     version = fw / "Versions" / "Current"
     xpc = version / "XPCServices"
     if xpc.exists():
@@ -218,23 +219,20 @@ def prepare_framework(fw: Path, sign_identity: str = "-") -> None:
     for p in sorted(fw.rglob("*")):
         if not p.is_file() or p.is_symlink():
             continue
-        magic = p.read_bytes()[:4]
-        if magic in (b"\xca\xfe\xba\xbe", b"\xcf\xfa\xed\xfe"):
-            archs = subprocess.run(
-                ["/usr/bin/lipo", "-archs", str(p)],
-                capture_output=True,
-                text=True,
-                check=True,
-            ).stdout.split()
+        minfo = inspect_macho(p)
+        if minfo is not None:
+            archs = minfo["archs"]
             if "arm64" not in archs:
                 raise SystemExit(f"arm64 slice missing in {p}")
-            if magic == b"\xca\xfe\xba\xbe":
+            if len(archs) > 1:
                 thin = p.with_name(p.name + ".arm64")
                 run("/usr/bin/lipo", str(p), "-thin", "arm64", "-output", str(thin))
                 thin.chmod(p.stat().st_mode)
                 thin.replace(p)
 
-    sign_sparkle_framework(fw, sign_identity)
+    clear_xattrs(fw)
+    if sign_identity:
+        sign_sparkle_framework(fw, sign_identity)
 
 
 def sign_sparkle_framework(fw: Path, sign_identity: str = "-") -> None:
@@ -325,13 +323,9 @@ def validate_app_bundle(app: Path, allow_staging: bool = False, require_sparkle:
     for p in sorted(fw.rglob("*")):
         if not p.is_file() or p.is_symlink():
             continue
-        if p.read_bytes()[:4] in (b"\xca\xfe\xba\xbe", b"\xcf\xfa\xed\xfe"):
-            archs = subprocess.run(
-                ["/usr/bin/lipo", "-archs", str(p)],
-                capture_output=True,
-                text=True,
-                check=True,
-            ).stdout.split()
+        minfo = inspect_macho(p)
+        if minfo is not None:
+            archs = minfo["archs"]
             if archs != ["arm64"]:
                 problems.append(f"Sparkle binary not thinned to arm64: {p.relative_to(app)} ({archs})")
 
@@ -342,51 +336,67 @@ def validate_app_bundle(app: Path, allow_staging: bool = False, require_sparkle:
     return problems
 
 
+def _staged_framework_valid(dest: Path, lock: dict) -> bool:
+    stamp = dest / ".sparkle-staged.json"
+    fw_dest = dest / "Sparkle.framework"
+    lic_dest = dest / LICENSE_NAME
+    if not (stamp.is_file() and fw_dest.is_dir() and lic_dest.is_file()):
+        return False
+    try:
+        meta = json.loads(stamp.read_text(encoding="utf-8"))
+        if meta.get("sha256") != lock["sha256"].lower() or meta.get("version") != lock["version"]:
+            return False
+    except ValueError:
+        return False
+    if any(fw_dest.rglob("*.xpc")):
+        return False
+    for p in fw_dest.rglob("*"):
+        if p.is_file() and not p.is_symlink():
+            minfo = inspect_macho(p)
+            if minfo is not None and minfo["archs"] != ["arm64"]:
+                return False
+    return True
+
+
 def cmd_stage(args: argparse.Namespace) -> int:
     dest: Path = args.dest.resolve()
-    archive = resolve_archive(args.archive, dest, allow_fetch=args.fetch)
+    dest.mkdir(parents=True, exist_ok=True)
     lock = load_lock()
     stamp = dest / ".sparkle-staged.json"
     fw_dest = dest / "Sparkle.framework"
     lic_dest = dest / LICENSE_NAME
     bin_dest = dest / "bin"
 
-    if (
-        not args.force
-        and stamp.is_file()
-        and fw_dest.is_dir()
-        and lic_dest.is_file()
-        and (not args.tools or (bin_dest / "sign_update").is_file())
-    ):
-        try:
-            meta = json.loads(stamp.read_text(encoding="utf-8"))
-            if meta.get("sha256") == lock["sha256"].lower() and meta.get("version") == lock["version"]:
-                print(f"Sparkle {lock['version']} already staged at {dest}")
-                return 0
-        except ValueError:
-            pass
+    with (dest / ".stage.lock").open("a+") as lock_fh:
+        fcntl.flock(lock_fh, fcntl.LOCK_EX)
+        if (
+            not args.force
+            and _staged_framework_valid(dest, lock)
+            and (not args.tools or (bin_dest / "sign_update").is_file())
+        ):
+            print(f"Sparkle {lock['version']} already staged at {dest}")
+            return 0
 
-    dest.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=dest) as tmp:
-        tmp_path = Path(tmp)
-        fw = extract_sparkle(archive, tmp_path, include_tools=args.tools)
-        prepare_framework(fw, sign_identity="-")
-        if fw_dest.exists():
-            shutil.rmtree(fw_dest)
-        run("/usr/bin/ditto", str(fw), str(fw_dest))
-        lic_dest.write_bytes((tmp_path / "LICENSE").read_bytes())
-        lic_dest.chmod(0o644)
-        if args.tools and (tmp_path / "bin").is_dir():
-            if bin_dest.exists():
-                shutil.rmtree(bin_dest)
-            run("/usr/bin/ditto", str(tmp_path / "bin"), str(bin_dest))
+        archive = resolve_archive(args.archive, dest, allow_fetch=args.fetch)
+        with tempfile.TemporaryDirectory(dir=dest) as tmp:
+            tmp_path = Path(tmp)
+            fw = extract_sparkle(archive, tmp_path, include_tools=args.tools)
+            prepare_framework(fw, sign_identity="-")
+            clone_dir(fw, fw_dest)
+            lic_dest.write_bytes((tmp_path / "LICENSE").read_bytes())
+            lic_dest.chmod(0o644)
+            clear_xattrs(fw_dest)
+            clear_xattrs(lic_dest)
+            if args.tools and (tmp_path / "bin").is_dir():
+                clone_dir(tmp_path / "bin", bin_dest)
+                clear_xattrs(bin_dest)
 
-    stamp.write_text(
-        json.dumps({"version": lock["version"], "sha256": lock["sha256"].lower()}, indent=2) + "\n",
-        encoding="utf-8",
-    )
-    print(f"Staged Sparkle {lock['version']} at {dest}")
-    return 0
+        stamp.write_text(
+            json.dumps({"version": lock["version"], "sha256": lock["sha256"].lower()}, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        print(f"Staged Sparkle {lock['version']} at {dest}")
+        return 0
 
 
 def cmd_embed(args: argparse.Namespace) -> int:
@@ -395,22 +405,32 @@ def cmd_embed(args: argparse.Namespace) -> int:
         raise SystemExit(f"Not an app bundle: {app}")
 
     cache_dir = args.cache_dir.resolve()
-    archive = resolve_archive(args.archive, cache_dir, allow_fetch=args.fetch)
+    lock = load_lock()
     fw_dest = app / "Contents" / "Frameworks" / "Sparkle.framework"
     res_dir = app / "Contents" / "Resources"
+    fw_dest.parent.mkdir(parents=True, exist_ok=True)
+    res_dir.mkdir(parents=True, exist_ok=True)
 
-    with tempfile.TemporaryDirectory() as tmp:
-        tmp_path = Path(tmp)
-        fw = extract_sparkle(archive, tmp_path, include_tools=False)
-        prepare_framework(fw, sign_identity=args.sign_identity)
-        fw_dest.parent.mkdir(parents=True, exist_ok=True)
-        if fw_dest.exists():
-            shutil.rmtree(fw_dest)
-        run("/usr/bin/ditto", str(fw), str(fw_dest))
-        res_dir.mkdir(parents=True, exist_ok=True)
-        lic = res_dir / LICENSE_NAME
-        lic.write_bytes((tmp_path / "LICENSE").read_bytes())
-        lic.chmod(0o644)
+    # Fast path: reuse verified staged Sparkle.framework via instant APFS clone when no custom archive passed
+    if args.archive is None and _staged_framework_valid(cache_dir, lock):
+        clone_dir(cache_dir / "Sparkle.framework", fw_dest)
+        clone_file(cache_dir / LICENSE_NAME, res_dir / LICENSE_NAME, mode=0o644)
+        clear_xattrs(fw_dest)
+        clear_xattrs(res_dir / LICENSE_NAME)
+        if not args.skip_codesign and args.sign_identity != "-":
+            sign_sparkle_framework(fw_dest, sign_identity=args.sign_identity)
+    else:
+        archive = resolve_archive(args.archive, cache_dir, allow_fetch=args.fetch)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fw = extract_sparkle(archive, tmp_path, include_tools=False)
+            prepare_framework(fw, sign_identity=None if args.skip_codesign else args.sign_identity)
+            clone_dir(fw, fw_dest)
+            lic = res_dir / LICENSE_NAME
+            lic.write_bytes((tmp_path / "LICENSE").read_bytes())
+            lic.chmod(0o644)
+            clear_xattrs(fw_dest)
+            clear_xattrs(lic)
 
     if args.public_ed_key:
         configure_info_plist(
@@ -420,27 +440,27 @@ def cmd_embed(args: argparse.Namespace) -> int:
             allow_staging=args.allow_staging,
         )
 
-    sign_sparkle_framework(fw_dest, sign_identity=args.sign_identity)
-    extra = ["--timestamp"] if args.sign_identity != "-" else []
-    entitlements = args.entitlements
-    ent_args = ["--entitlements", str(entitlements)] if entitlements else []
-    run(
-        "/usr/bin/codesign",
-        "--force",
-        "--sign",
-        args.sign_identity,
-        "--options",
-        "runtime",
-        *extra,
-        *ent_args,
-        str(app),
-    )
+    if not args.skip_codesign:
+        extra = ["--timestamp"] if args.sign_identity != "-" else []
+        entitlements = args.entitlements
+        ent_args = ["--entitlements", str(entitlements)] if entitlements else []
+        run(
+            "/usr/bin/codesign",
+            "--force",
+            "--sign",
+            args.sign_identity,
+            "--options",
+            "runtime",
+            *extra,
+            *ent_args,
+            str(app),
+        )
 
     if args.public_ed_key:
         problems = validate_app_bundle(app, allow_staging=args.allow_staging, require_sparkle=True)
         if problems:
             raise SystemExit("Validation failed after embed:\n  - " + "\n  - ".join(problems))
-    print(f"Embedded Sparkle {load_lock()['version']} into {app}")
+    print(f"Embedded Sparkle {lock['version']} into {app}")
     return 0
 
 
@@ -489,6 +509,7 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("--allow-staging", action="store_true", help="Allow localhost/127.0.0.1 staging feed URL (never for release)")
     e.add_argument("--sign-identity", default="-", help="codesign identity (SHA-1 for Developer ID, or '-' for ad-hoc)")
     e.add_argument("--entitlements", type=Path, default=None, help="Entitlements plist for signing Violet Agent.app")
+    e.add_argument("--skip-codesign", action="store_true", help="Skip codesign during embed (when a later release signing pass runs)")
     e.set_defaults(func=cmd_embed)
 
     v = sub.add_parser("verify", help="Verify Sparkle.framework, license, Info.plist security keys, and code signature")

@@ -46,6 +46,7 @@ class FixtureServer:
         self.tree_json: bytes = b"[]"
         self.corrupt_once: set[str] = set()
         self.throttle_paths: dict[str, tuple[int, float]] = {}
+        self.pause_paths: dict[str, tuple[int, threading.Event, threading.Event]] = {}
         self.range_requests: list[tuple[str, str]] = []
         self.lock = threading.Lock()
 
@@ -74,6 +75,7 @@ class FixtureServer:
                         fixture.corrupt_once.remove(self.path)
                         data = b"X" * len(data)
                     throttle = fixture.throttle_paths.get(self.path)
+                    pause_gate = fixture.pause_paths.get(self.path)
 
                 range_hdr = self.headers.get("Range")
                 start = 0
@@ -103,7 +105,16 @@ class FixtureServer:
                     self.end_headers()
 
                 try:
-                    if throttle is None:
+                    if pause_gate is not None:
+                        burst_size, first_sent, release = pause_gate
+                        self.wfile.write(slice_data[:burst_size])
+                        self.wfile.flush()
+                        first_sent.set()
+                        release.wait(timeout=10.0)
+                        if len(slice_data) > burst_size:
+                            self.wfile.write(slice_data[burst_size:])
+                            self.wfile.flush()
+                    elif throttle is None:
                         self.wfile.write(slice_data)
                     else:
                         chunk_size, sleep_s = throttle
@@ -172,6 +183,8 @@ class TestInstallInkling(unittest.TestCase):
         self.srv.tree_json = json.dumps(tree).encode("utf-8")
 
     def tearDown(self):
+        for _, _, release in self.srv.pause_paths.values():
+            release.set()
         self.srv.close()
         self.tmp.cleanup()
 
@@ -235,8 +248,10 @@ class TestInstallInkling(unittest.TestCase):
 
     def test_cancel_preserves_partial_and_resumes_with_range(self):
         weights_path = f"/model/resolve/{MODEL_REVISION}/model-00001-of-00001.safetensors"
-        # Stream 16 KB every 0.08s (~1.3s total) so we can reliably SIGTERM mid-download
-        self.srv.throttle_paths[weights_path] = (16 * 1024, 0.08)
+        # Send 32 KB immediately and block on release event so SIGTERM deterministically hits mid-download.
+        first_sent = threading.Event()
+        release = threading.Event()
+        self.srv.pause_paths[weights_path] = (32 * 1024, first_sent, release)
 
         proc = subprocess.Popen(
             [sys.executable, str(SCRIPT_PATH), str(self.assets), "--progress-file", str(self.progress)],
@@ -246,17 +261,21 @@ class TestInstallInkling(unittest.TestCase):
             text=True,
         )
         partial_file = self.assets / ".checkpoint-download" / "model-00001-of-00001.safetensors"
+        self.assertTrue(first_sent.wait(timeout=10.0), "Timed out waiting for server burst")
         deadline = time.time() + 10.0
         saw_partial = False
         while time.time() < deadline:
             if partial_file.is_file() and partial_file.stat().st_size >= 16 * 1024:
                 saw_partial = True
                 break
-            time.sleep(0.05)
+            time.sleep(0.01)
         self.assertTrue(saw_partial, "Timed out waiting for partial safetensors download")
 
         proc.send_signal(signal.SIGTERM)
-        _, stderr = proc.communicate(timeout=10)
+        try:
+            _, stderr = proc.communicate(timeout=10)
+        finally:
+            release.set()
         self.assertEqual(proc.returncode, 130, stderr)
         payload = json.loads(self.progress.read_text(encoding="utf-8"))
         self.assertEqual(payload["phase"], "cancelled")
@@ -264,8 +283,8 @@ class TestInstallInkling(unittest.TestCase):
         self.assertTrue(partial_file.is_file() and partial_file.stat().st_size > 0)
         self.assertLess(partial_file.stat().st_size, len(self.ckpt_files["model-00001-of-00001.safetensors"]))
 
-        # Resume without throttling and verify HTTP Range request was used
-        self.srv.throttle_paths.pop(weights_path, None)
+        # Resume without gate and verify HTTP Range request was used
+        self.srv.pause_paths.pop(weights_path, None)
         resumed = subprocess.run(
             [sys.executable, str(SCRIPT_PATH), str(self.assets), "--progress-file", str(self.progress)],
             env=self.base_env(),

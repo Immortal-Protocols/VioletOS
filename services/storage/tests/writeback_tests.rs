@@ -442,8 +442,8 @@ fn power_cut_during_the_runtime_s_saves_and_renames() {
     settle(&mut s, &mut f, &mut w);
     assert_eq!(w.tree(), f.kept());
     let state = dev.0.borrow();
-    let mut ends = BTreeSet::new();
-    let images = sweep(&state.base, &state.log, |cut, image| {
+    let ends = std::sync::Mutex::new(BTreeSet::new());
+    let images = sweep_par(&state.base, &state.log, |cut, image| {
         let mut c = Client::open(&TestDisk::from_image(image)).unwrap_or_else(|e| panic!("cut {cut}: {e}"));
         let t = c.tree();
         let a = t[".a"].as_ref().unwrap();
@@ -457,11 +457,12 @@ fn power_cut_during_the_runtime_s_saves_and_renames() {
         if let Some(d) = t.get("dir/in") {
             assert_eq!((d, &t["dir"]), (&Some(bytes(6, 4097)), &None), "cut {cut}");
         }
-        ends.insert(t.keys().cloned().collect::<Vec<_>>());
+        ends.lock().unwrap().insert(t.keys().cloned().collect::<Vec<_>>());
         c.fsck();
         // A runtime starting on it loads it whole and can go on saving.
         drop(c);
     });
+    let ends = ends.into_inner().unwrap();
     assert!(images > 100 && ends.len() > 1, "{images} images, {} outcomes", ends.len());
 }
 
