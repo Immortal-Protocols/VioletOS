@@ -193,6 +193,15 @@ const DIM_LEAST: f32 = 0.2;
 /// small window's text and lines do not crawl. From SMALL_SOON the half frame is made.
 pub const SMALL: f32 = 0.6;
 pub const SMALL_SOON: f32 = 0.8;
+/// A window going home into its tile (held by the finger, let go, or sent home) is the app alone,
+/// one picture, until its last stretch: from FACE_LATE times the tile's size (the larger of the
+/// two sides) it goes into the tile's plain box, and from there the tile's name and picture come
+/// in, whole at FACE_WHOLE, where the face IS the tile Home draws (os/shell.js: "the last frame
+/// of closing IS the tile"). The app and the face are never seen over each other. (The owner, 8
+/// and 9 December: the face laid over the whole close, enlarged to twice the tile and more, drew
+/// Settings' name twice, offset, and its gear twice, "a clone of the other app".)
+const FACE_LATE: f32 = 1.45;
+const FACE_WHOLE: f32 = 1.03;
 
 /// The app goes home on iPhone's own springs for it (iOS 27.0 simulator runtime,
 /// SpringBoard.framework, -[SBFluidSwitcherAnimationSettings _setHomeGestureAnimationDefaultValues]
@@ -456,6 +465,22 @@ impl Tile {
         };
         self.y + source.clamp(0, self.h - 1)
     }
+}
+
+/// A window at `rect` going into `tile`: how much of the tile's face lies over it and how much of
+/// its plain box (each 0 to 256; the app has the rest). The app alone while it is FACE_LATE times
+/// the tile or more (in width or height); over the first half of the way from there to FACE_WHOLE
+/// the app goes into the box, over the second the face comes out of it, eased.
+pub fn home_face(tile: Tile, rect: Tile) -> (u32, u32) {
+    let k = (rect.w as f32 / tile.w.max(1) as f32).max(rect.h as f32 / tile.h.max(1) as f32);
+    let u = ((FACE_LATE - k) / (FACE_LATE - FACE_WHOLE)).clamp(0.0, 1.0);
+    let ease = |t: f32| {
+        let t = t.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let face = round(ease(2.0 * u - 1.0) * 256.0) as u32;
+    let app = round((1.0 - ease(2.0 * u)) * 256.0) as u32;
+    (face, 256 - face - app)
 }
 
 /// Home's ground (0xAARRGGBB), from the first line of its list of tiles: "ground 0xAARRGGBB".
@@ -939,6 +964,8 @@ pub struct Look {
     pub corner: i32,
     /// The tile's face over the app (256: the face alone).
     pub cover: u32,
+    /// The tile's plain box between the app and the face (motion_draw `Plan::plain`).
+    pub plain: u32,
     /// How much of Home's light is kept round the window, in 32nds.
     pub keep: u32,
     /// The tile's place on Home, filled with Home's ground while the window is away.
@@ -1630,6 +1657,16 @@ impl Motion {
         (v.abs() * ((w1 - w) / w).max((h1 - h) / h) / 0.01).max(1e-3)
     }
 
+    /// The window began from the app shown, not from a tap on its tile: held by the finger, let
+    /// go (home or back), or sent home. Its face comes over it only as it lands (`home_face`).
+    fn from_shown(&self) -> bool {
+        match self.mode {
+            Mode::Follow { .. } => true,
+            Mode::Path => self.goal == 0.0 || self.released,
+            _ => false,
+        }
+    }
+
     /// What is drawn now; `corner`: the tile's own corner (device px).
     pub fn look(&self, corner: i32) -> Look {
         let tile = self.tile;
@@ -1649,15 +1686,25 @@ impl Motion {
                 (self.card, rect, round(own + (glass - own) * a).max(0))
             }
         };
-        let u = ((self.cover_p() - FACE_ONLY) / (FACE_GONE - FACE_ONLY)).clamp(0.0, 1.0);
-        let cover = ((1.0 - u * u * (3.0 - 2.0 * u)) * 256.0) as u32;
-        // On its path (an opening, the morning's window held and let go) Home stays lit and the
-        // tile stays where it is to land on; round four's card dims Home and leaves a hole.
+        // On its path (an opening, the morning's window held and let go) Home stays lit; round
+        // four's card dims Home.
         let on_path = matches!(self.mode, Mode::Path | Mode::Follow { .. });
+        // Going home into its own tile on that path, the window is the app alone until it is
+        // nearly the tile (`home_face`), and the tile's place is Home's ground while the window
+        // is away: the window does not always cover it (a low, short tile's foot shows under a
+        // window cut to the screen's shape), and the tile was seen twice, beside the window and
+        // in it (9 December).
+        let going_home = on_path && self.at_home && self.from_shown();
+        let (cover, plain) = if going_home {
+            home_face(tile, rect)
+        } else {
+            let u = ((self.cover_p() - FACE_ONLY) / (FACE_GONE - FACE_ONLY)).clamp(0.0, 1.0);
+            (((1.0 - u * u * (3.0 - 2.0 * u)) * 256.0) as u32, 0)
+        };
         let a = card.a.clamp(0.0, 1.0);
         let dim = if on_path { 0.0 } else { a * (DIM * card.s.min(1.0)).max(DIM_LEAST) };
         let keep = 32 - round(dim * 32.0).clamp(0, 32) as u32;
-        let away = rect != tile && !on_path;
+        let away = rect != tile && (!on_path || going_home);
         // (round four's card only: an opening grows out of the face, and the app it shows is
         // still drawing its first frames; the morning's window is sampled between pixels from
         // the app's own frame, motion_draw SMOOTH_BELOW: making the half frame during its
@@ -1668,6 +1715,7 @@ impl Motion {
             rect,
             corner: rounded,
             cover,
+            plain,
             keep,
             hole: (self.at_home && self.ground.is_some() && away).then_some(tile),
             small: swiped && s < SMALL,
@@ -2682,26 +2730,49 @@ mod tests {
     }
     #[cfg(not(swipe_card))]
     #[test]
-    fn under_the_window_home_stays_lit_and_its_tile_in_place() {
-        // the morning's window: no dimming, no hole, the tile's face coming in; sampled from
-        // the app's own frame (between pixels once small, motion_draw), never the half frame
+    fn under_the_window_home_stays_lit_its_tile_away_and_the_window_is_the_app_alone() {
+        // the morning's window: no dimming; the tile's place Home's ground while the window is
+        // away (9 December: it showed under a short tile's window, the tile seen twice); the app
+        // alone in it while it is held, no face over it; sampled from the app's own frame
+        // (between pixels once small, motion_draw), never the half frame
         let tile = TILES[1];
         let mut m = Motion::opened(1, tile, 0);
         m.ground = Some(0xffe0_dfd8);
         m.at_home = true;
         m.grab(360, 1590, 0);
-        let mut faces = Vec::new();
         for k in 1..=24u64 {
             m.moved(360, 1590 - k as i32 * 30, k * 16_666_667);
             let look = m.look(16);
             assert_eq!(look.keep, 32, "Home lit");
-            assert_eq!(look.hole, None, "the tile stays to land on");
+            assert_eq!(look.hole, (look.rect != tile).then_some(tile), "the tile's place is the ground while the window is away");
             assert!(!look.small && !look.small_soon, "sampled whole");
-            faces.push(look.cover);
+            assert_eq!(look.cover, 0, "held, the window is the app alone");
         }
-        // (most of the way in under the finger, whole once it flies home)
-        assert!(faces.first() == Some(&0) && *faces.last().unwrap() >= 200, "the face comes in as it shrinks: {faces:?}");
-        assert!(faces.windows(2).all(|w| w[1] >= w[0]), "{faces:?}");
+        // let go home: the face comes over it only as it lands, and the last frame is the tile
+        let at = 25 * 16_666_667;
+        m.release(at);
+        assert_eq!(m.goal, 0.0);
+        let mut t = at;
+        let mut covers = Vec::new();
+        loop {
+            t += 16_666_667;
+            let done = m.advance(t);
+            let look = m.look(16);
+            let k = (look.rect.w as f32 / tile.w as f32).max(look.rect.h as f32 / tile.h as f32);
+            assert!(look.cover == 0 || k <= FACE_LATE, "the face only as it lands: {} at {k}", look.cover);
+            assert!(look.cover == 0 || look.cover + look.plain == 256, "never the app and the face over each other: {look:?}");
+            covers.push(look.cover);
+            if done || covers.len() > 120 {
+                assert_eq!((look.rect, look.cover, look.hole), (tile, 256, None), "it lands as the tile itself");
+                break;
+            }
+        }
+        assert!(covers.windows(2).all(|w| w[1] >= w[0]), "{covers:?}");
+        // a tap's opening still grows out of the tile's face
+        let mut o = Motion::opening(1, tile, 0);
+        o.at_home = true;
+        o.ground = Some(0xffe0_dfd8);
+        assert_eq!((o.look(16).cover, o.look(16).plain, o.look(16).hole), (256, 0, None));
     }
     #[cfg(not(swipe_card))]
     #[test]

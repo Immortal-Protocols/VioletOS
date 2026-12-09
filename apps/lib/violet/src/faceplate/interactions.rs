@@ -332,12 +332,23 @@ pub mod first_run {
     pub const WIFI_PATH: &str = "M3 9a13 13 0 0 1 18 0M6 12.5a8.5 8.5 0 0 1 12 0M9 16a4 4 0 0 1 6 0M12 19.5h.01";
     pub const PAIR_PATH: &str = "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h2v2h-2zM18 18h2v2h-2zM14 18h2";
 }
+/// (9 Dec, faceplate interactions.pairSheet, os/pairsheet.js) the first run's card that pairs the
+/// phone with a Mac, over Home: the code's plate (its side and corner, the code `CODE_IN` in), and
+/// how long the pairing and the tick stand (s) before the card goes
+pub mod pair_sheet {
+    pub const PLATE: f32 = 216.0;
+    pub const PLATE_CORNER: f32 = 23.0;
+    pub const CODE_IN: f32 = 20.0;
+    pub const SCAN: f32 = 2.6;
+    pub const PAIRING: f32 = 2.2;
+    pub const PAIRED: f32 = 1.2;
+}
 /// (9 Dec, faceplate interactions.softEdge2) the iPhone's soft scroll edge over every foot
 pub mod soft_edge2 {
     pub const HEIGHT: f32 = 44.0;
     pub const BLUR: f32 = 6.0;
     pub const MIX: [f32; 4] = [1.0, 0.72, 0.3, 0.0];
-    pub const TINT: [f32; 4] = [0.5, 0.22, 0.06, 0.0];
+    pub const TINT: [f32; 4] = [0.2, 0.08, 0.02, 0.0]; // (9 Dec, the owner: "still this white light gradient reaching into the screen": blur first, little tint)
 }
 pub mod foot_edge {
     #[allow(unused_imports)]

@@ -501,7 +501,9 @@ impl Keyboard {
         // (8 Dec) in Studio the keyboard is the same light tray everywhere, under the agent's black
         // screen too (faceplate owner-agent-typing): #E8E8E8, white letters, flat function keys,
         // the key that sends near black
-        let studio = look.settings.studio();
+        // (9 Dec, the owner: "some screens have the updated keyboard, other search bars don't") the
+        // phone's keyboard is the iPhone's in every app, whatever look an app has read
+        let studio = look.settings.studio() || crate::faceplate::look::on_phone();
         // (9 Dec) under the agent's black screen the light tray (#E8E8E8, white keys); on a white page the
         // grey one (#C8C8C8, keys in the tiles' #F0F0F0, function keys #D4D4D4): both as the design draws them
         // (owner-agent-typing, owner-keyboard)
@@ -655,9 +657,13 @@ fn balloon(c: &mut Canvas, fonts: &Typography, kx: f32, ky: f32, kw: f32, kh: f3
     let hb = ky - NECK;
     let ht = hb - bh;
     let white = 0xFFFFFFFFu32;
-    // the shadow: three soft rounds of ink at low alpha, under the head and the key
-    for (grow, a) in [(3.0, 0.03), (1.5, 0.05), (0.5, 0.10)] {
-        c.round_rect_alpha(fp::bounds(hx - grow, ht - grow + 1.0, bw + 2.0 * grow, bh + NECK + kh + 2.0 * grow), (BALLOON_R + grow) * s, 0xFF000000, a);
+    // (9 Dec, the owner: "the keyboard has this weird grey box around the typing thing") the shadow
+    // only round the head, as soft as the browser's drop-shadow: one device px at a time out to 5 px,
+    // each a little fainter, so no edge of it can be seen (the key's own part casts none)
+    for step in (1..=10).rev() {
+        let grow = step as f32 / s;
+        let a = 0.016 * (1.0 - step as f32 / 11.0);
+        c.round_rect_alpha(fp::bounds(hx - grow, ht - grow + 1.0, bw + 2.0 * grow, bh + 2.0 * grow), (BALLOON_R + grow) * s, 0xFF000000, a);
     }
     // the head (its bottom corners square: the neck runs on from them) and the key (its top corners square)
     c.round_rect(fp::bounds(hx, ht, bw, bh), BALLOON_R * s, white);
@@ -711,7 +717,8 @@ mod tests {
         // an application that never moves it has it standing
         assert_eq!((kb.up(), kb.in_view()), (1.0, true));
         let mut kb = Keyboard::default();
-        let t0 = Instant::now();
+        // (from the instant the glide begins at: the frame clock's, as below)
+        let t0 = crate::frame::time();
         kb.show();
         assert!(kb.up() < 0.01);
         let (open, close) = (fp::spring::GLIDE_OPEN, fp::spring::GLIDE_CLOSE);
@@ -734,8 +741,10 @@ mod tests {
         assert!(first.is_some_and(|v| v < 0.1), "{first:?}");
         assert!(at_response.is_some_and(|v| v >= 0.9), "{at_response:?}");
         assert!(kb.up() == 1.0 && t < 2.0 * open, "{t}");
-        // down on the closing glide, on its own response (0.32 s)
-        let t1 = Instant::now();
+        // down on the closing glide, on its own response (0.32 s); from the instant the glide
+        // begins at, the frame clock's (it is on the panel's grid, up to a frame before now: from
+        // `Instant::now()` the first 16 ms were up to 32 and it was under 0.9 now and then)
+        let t1 = crate::frame::time();
         kb.hide();
         kb.advance(t1 + Duration::from_millis(16));
         assert!(kb.up() > 0.9 && kb.up() < 1.0, "{}", kb.up());
