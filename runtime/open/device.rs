@@ -479,6 +479,8 @@ fn lip_call(value: u32, x: f32, under: bool, now: bool) -> Option<f32> {
     (r.op == OK).then(|| f32::from_bits(r.arg))
 }
 
+pub(super) const LAUNCH_GROUND: u32 = 0xffffffff;
+
 pub(super) fn fill(x: usize, y: usize, w: usize, h: usize, color: u32) {
     // Into the back surface (scanout.rs), cached ordinary memory: a row is
     // one fill. Display shows the rows drawn once a pass (scanout.rs
@@ -1017,7 +1019,7 @@ impl Runtime {
             Ok(i) => {
                 self.shell.message.clear();
                 self.set_foreground(Some(i));
-                fill(0, 0, WIDTH, HEIGHT, 0xfff6f5f1);
+                fill(0, 0, WIDTH, HEIGHT, LAUNCH_GROUND);
             }
             Err(e) => {
                 crate::log!("could not start {}: {}", path, e);
@@ -2078,12 +2080,15 @@ impl Runtime {
         self.event(i, InputEvent { timestamp_us: now, kind: EVENT_LIFECYCLE, code: 0, x: 0, y: 0, value });
     }
 
+    // (9 Dec, night, the owner: the agent opens with "a hard top edge") what stands on the screen before an
+    // app's first frame: Studio's white ground, which every app is drawn on (was the old ivory, which stood
+    // as a band over the top wherever the first frame did not reach)
     /// Show the buffer an app presented last, after it comes back to the front.
     pub fn refresh(&mut self, i: usize) {
         let shown = self.apps[i].as_ref().and_then(|a| a.surface.as_ref()).map(|s| s.shown);
         match shown {
             Some(b) => self.present(i, PresentRect { x: 0, y: 0, width: WIDTH as u32, height: HEIGHT as u32, buffer_index: b, flags: 0 }),
-            None => fill(0, 0, WIDTH, HEIGHT, 0xfff6f5f1),
+            None => fill(0, 0, WIDTH, HEIGHT, LAUNCH_GROUND),
         }
     }
 
@@ -2752,7 +2757,7 @@ impl Runtime {
                     match self.launch(path, &[], Some(i)) {
                         Ok(n) => {
                             // in front, with Violet Shield told who put it there
-                            if !self.bring_moving(i, n, tile) { fill(0, 0, WIDTH, HEIGHT, 0xfff6f5f1); }
+                            if !self.bring_moving(i, n, tile) { fill(0, 0, WIDTH, HEIGHT, LAUNCH_GROUND); }
                             String::from("ok\n")
                         }
                         Err(e) => alloc::format!("error {}\n", e),

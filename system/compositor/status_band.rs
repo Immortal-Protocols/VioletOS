@@ -307,7 +307,9 @@ fn signal(p: &mut Pen<impl Hardware>, right: f32, lit: u32, ink: u32) {
 /// with a white number.
 pub fn paint_over(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, voice: &VoiceRender, ink: u32, studio: bool) {
     let ink = if studio && ink == colors::INK_1 { STUDIO_INK } else { ink };
-    if voice.active {
+    // (9 Dec, night, the owner: "on the agent view remove the orange and white lines at the top"; faceplate
+    // e684639) in Studio the voice bars are not drawn: the time, the signal and the charge stay
+    if voice.active && !studio {
         voice_bars(p, INSET, &voice.out_history, colors::ACCENT);
         if !voice.muted {
             voice_bars(p, W - INSET - 116, &voice.in_history, ink);
