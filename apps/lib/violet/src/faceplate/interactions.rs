@@ -296,6 +296,11 @@ pub mod resize {
     pub const KEY: &str = "press";
     pub const PULSE: f32 = 1.3;
 }
+pub mod updates {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const STEPS: [[&str; 2]; 4] = [["seL4 kernel", "verified"], ["Violet OS", "system and services"], ["Apps", "{apps} open source"], ["Image", "signed for your phone"]];
+}
 pub mod calculator {
     #[allow(unused_imports)]
     use super::*;

@@ -462,6 +462,10 @@ pub struct App {
     /// back key, 1 Download and install.
     presses: parts::Presses,
     fonts: Typography,
+    /// (9 Dec) How many applications the image carries (/apps/.home), for the build's third part.
+    apps: usize,
+    /// The clock the ring turns on while a part of the build is fetched.
+    born: std::time::Instant,
 }
 
 impl App {
@@ -476,6 +480,8 @@ impl App {
             back: false,
             presses: parts::Presses::default(),
             fonts: Typography::load(),
+            apps: 0,
+            born: std::time::Instant::now(),
         }
     }
     /// An update is staged: the next start runs it.
@@ -501,6 +507,7 @@ impl App {
             _ => String::new(),
         };
         self.trial = fields.get("trial").map(String::as_str) == Some("1");
+        self.apps = std::fs::read_to_string("/apps/.home").unwrap_or_default().lines().filter(|l| !l.split('\t').next().unwrap_or("").trim().is_empty()).count();
         // A check with no update staged still says which version runs.
         self.system = field(&violet::sys("update check"), "system");
         println!("settings: updates, system={:?} {}", self.system, self.slot);
@@ -580,6 +587,11 @@ impl App {
     }
 
     fn on_key(&self, x: f32, y: f32) -> bool {
+        if studio::on() {
+            let phase = self.phase();
+            let (top, h) = build::card(&self.fonts, &build::card_words(&phase, URL.is_some()).1);
+            return build::pressable(&phase, URL.is_some()) && (studio::X..studio::X + studio::W).contains(&x) && (top..top + h).contains(&y);
+        }
         let Some(top) = self.plan(&self.phase()).4 else { return false };
         (layout::MARGIN..layout::MARGIN + FULL).contains(&x) && y >= top && y < top + key_h()
     }
@@ -615,6 +627,14 @@ impl App {
     pub fn draw(&self, c: &mut Canvas, _old: &Fonts) {
         let f = &self.fonts;
         let phase = self.phase();
+        if studio::on() {
+            // (9 Dec) in Studio the page is the build of the system the phone runs
+            parts::ground(c);
+            studio::head(c, f, "Updates", self.back, self.presses.travel(0, self.back));
+            build::draw(c, f, &phase, self.system, self.apps, URL.is_some(), self.pressed, self.born.elapsed().as_secs_f64());
+            fp::home_indicator(c);
+            return;
+        }
         parts::ground(c);
         studio::head(c, f, "Updates", self.back, self.presses.travel(0, self.back));
         let x = layout::MARGIN;
@@ -692,6 +712,211 @@ fn line_of(phase: &Phase) -> (String, bool) {
         // (the phone has no restart and is to have none: it is powered off and on)
         Phase::Ready(v) => (format!("Version {v} is ready. Power the phone off and on to start it."), false),
         Phase::Failed(e) => (e.clone(), true),
+    }
+}
+
+/// (9 Dec, faceplate 7858068: handset.js `updates` in Studio, os/looks.css `.hs-build`, `.hs-step`,
+/// `.hs-done`, `interactions.updates`; reference owner-settings-updates) Settings › Updates in
+/// Studio, the website's Build screen made the phone's page: the version as the page's figure,
+/// the four parts of a build as tiles 78 high, each a black disc with a white tick when done, a
+/// turning ring while it is fetched, a grey disc while it waits; at the foot the black card that
+/// says where the phone stands. What it shows is the update's own state (`Phase`): a download
+/// fills the first four fifths of the parts, the check of what came the last fifth.
+mod build {
+    use super::{line_of, Phase};
+    use crate::studio;
+    use violet::faceplate::{self as fp, interactions, studio as st, Style, Typography};
+    use violet::{Canvas, Color};
+
+    /// The figure's block (`.st-cellfig`), then 24, the parts, 24, the card.
+    const STEP_H: f32 = 78.0;
+    const CARD_H: f32 = 72.0;
+    const STACK: f32 = 24.0;
+    /// A part's words 26 in, its disc 22 from its end; the card's disc 24 in, its words 18 after it.
+    const STEP_IN: f32 = 26.0;
+    const STEP_END: f32 = 22.0;
+    const DISC: f32 = 32.0;
+    const CARD_IN: f32 = 24.0;
+    const CARD_DISC: f32 = 40.0;
+    const CARD_GAP: f32 = 18.0;
+    const RING: f32 = 28.0;
+    /// The grey of a part that waits (#E0E0E0), the card's second line (white at .64).
+    const WAITS: Color = 0xFFE0E0E0;
+    const CARD_SOFT: Color = 0xA3FFFFFF;
+
+    fn steps_top() -> f32 {
+        studio::PAGE_TOP + studio::FIGURE_H + STACK
+    }
+
+    fn card_top() -> f32 {
+        steps_top() + 4.0 * STEP_H + 3.0 * studio::seam() + STACK
+    }
+
+    /// A part's name (15/20) and what it is (14/20, the soft ink): -0.12 px of tracking.
+    fn name_style() -> Style {
+        Style { size: 15.0, line: 20.0, tracking_em: -0.12 / 15.0, ..st::text_style() }
+    }
+
+    fn what_style() -> Style {
+        Style { tracking_em: -0.12 / 14.0, ..st::text_style() }
+    }
+
+    /// The card's first line (17/22) and its second (14/20).
+    fn title_style() -> Style {
+        Style { size: 17.0, line: 22.0, tracking_em: -0.112 / 17.0, ..st::text_style() }
+    }
+
+    fn card_w() -> f32 {
+        studio::W - 2.0 * CARD_IN - CARD_DISC - CARD_GAP
+    }
+
+    /// How far the build has come, 0 to 1, and whether something is being fetched.
+    fn progress(phase: &Phase) -> (f32, bool) {
+        match phase {
+            Phase::Checking => (0.0, true),
+            Phase::Downloading { done, total } => (*done as f32 / (*total).max(1) as f32 * 0.8, true),
+            Phase::Verifying { done, total } => (0.8 + *done as f32 / (*total).max(1) as f32 * 0.2, true),
+            Phase::Ready(_) => (1.0, false),
+            _ => (0.0, false),
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    pub enum Step {
+        Done,
+        Busy,
+        Waits,
+    }
+
+    /// Each part's state: all done when nothing is fetched (the system on the phone was built
+    /// whole), else done up to the one being fetched, which turns, the rest waiting.
+    pub fn steps(phase: &Phase) -> [Step; 4] {
+        let (k, busy) = progress(phase);
+        let at = ((k * 4.0).floor() as usize).min(3);
+        std::array::from_fn(|j| if !busy || j < at { Step::Done } else if j == at { Step::Busy } else { Step::Waits })
+    }
+
+    /// The card's two lines, and its disc: a tick (done or ready), the ring (fetching), the
+    /// download arrow (nothing asked yet: the card is the key that asks).
+    pub fn card_words(phase: &Phase, server: bool) -> (&'static str, String, &'static str) {
+        match phase {
+            Phase::Ready(v) => ("Ready", format!("Version {v}: power the phone off and on"), "tick"),
+            Phase::Checking | Phase::Downloading { .. } | Phase::Verifying { .. } => ("", "the phone keeps working meanwhile".into(), "ring"),
+            Phase::Failed(e) => ("Not updated", e.clone(), "download"),
+            Phase::Idle if server => ("Download and install", "Violet OS, installed on this phone".into(), "download"),
+            _ => ("Up to date", "Violet OS, installed on this phone".into(), "tick"),
+        }
+    }
+
+    /// The card is the key that asks for an update when there is a server and nothing is on its way.
+    pub fn pressable(phase: &Phase, server: bool) -> bool {
+        server && !matches!(phase, Phase::Checking | Phase::Downloading { .. } | Phase::Verifying { .. } | Phase::Ready(_))
+    }
+
+    fn lines(f: &Typography, second: &str) -> Vec<String> {
+        let mut lines = fp::parts::wrap(f, what_style(), second, card_w());
+        lines.truncate(5);
+        lines
+    }
+
+    /// The card's top and height (72, or more for a long second line).
+    pub fn card(f: &Typography, second: &str) -> (f32, f32) {
+        let n = lines(f, second).len().max(1) as f32;
+        (card_top(), CARD_H.max(22.0 + 20.0 * n + 2.0 * 15.0))
+    }
+
+    /// The tick of a done part: the design's path M6.5 12.5 l3.5 3.5 7.5-8 in a box of 18 (of 24),
+    /// 2.2 of the box's units thick.
+    fn tick(cv: &mut Canvas, cx: f32, cy: f32, ink: Color) {
+        let s = fp::SCALE;
+        let k = 18.0 / 24.0;
+        let p = |x: f32, y: f32| ((cx - 9.0 + x * k) * s, (cy - 9.0 + y * k) * s);
+        let (a, b, c) = (p(6.5, 12.5), p(10.0, 16.0), p(17.5, 8.0));
+        let w = 2.2 * k * s;
+        cv.line(a.0, a.1, b.0, b.1, w, ink);
+        cv.line(b.0, b.1, c.0, c.1, w, ink);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(cv: &mut Canvas, f: &Typography, phase: &Phase, system: Option<u32>, apps: usize, server: bool, pressed: bool, t: f64) {
+        let s = fp::SCALE;
+        let busy = progress(phase).1;
+        let version = match phase {
+            Phase::Ready(v) | Phase::UpToDate(v) => v.to_string(),
+            _ => system.map_or("\u{2013}".into(), |v| v.to_string()),
+        };
+        let say = if busy { "building the next Violet OS from its source" } else { "Violet OS, built from its source" };
+        studio::figure(cv, f, studio::PAGE_TOP, &version, "", say);
+        // the four parts
+        let states = steps(phase);
+        let (x, w) = (studio::X, studio::W);
+        for (j, [name, what]) in interactions::updates::STEPS.iter().enumerate() {
+            let top = steps_top() + j as f32 * (STEP_H + studio::seam());
+            st::tile(cv, x, top, w, STEP_H, st::TILE);
+            let what = what.replace("{apps}", &apps.to_string());
+            let words = top + (STEP_H - 40.0) / 2.0;
+            f.label(cv, name_style(), name, x + STEP_IN, words, st::INK);
+            f.label(cv, what_style(), &what, x + STEP_IN, words + 20.0, st::SOFT);
+            let (cx, cy) = (x + w - STEP_END - DISC / 2.0, top + STEP_H / 2.0);
+            match states[j] {
+                Step::Done => {
+                    cv.circle(cx * s, cy * s, DISC / 2.0 * s, st::KEY);
+                    tick(cv, cx, cy, st::ON_KEY);
+                }
+                Step::Busy => fp::ring::draw(cv, cx, cy, RING, fp::ring::Mode::Load, t, st::INK),
+                Step::Waits => cv.circle(cx * s, cy * s, DISC / 2.0 * s, WAITS),
+            }
+        }
+        // the card at the foot
+        let (first, second, mark) = card_words(phase, server);
+        let first = if first.is_empty() { line_of(phase).0 } else { first.to_string() };
+        let (top, h) = card(f, &second);
+        let down = pressed && pressable(phase, server);
+        cv.round_rect(st::rect(x, top, w, h), st::ROW_RADIUS * s, if down { st::KEY_PRESSED } else { st::KEY });
+        let (cx, cy) = (x + CARD_IN + CARD_DISC / 2.0, top + h / 2.0);
+        match mark {
+            "ring" => fp::ring::draw(cv, cx, cy, RING, fp::ring::Mode::Load, t, st::ON_KEY),
+            _ => {
+                cv.circle(cx * s, cy * s, CARD_DISC / 2.0 * s, st::ON_KEY);
+                if mark == "tick" {
+                    tick(cv, cx, cy, st::INK);
+                } else {
+                    fp::icon(cv, "download", cx - 9.0, cy - 9.0, 18.0, st::INK);
+                }
+            }
+        }
+        let tx = x + CARD_IN + CARD_DISC + CARD_GAP;
+        let rows = lines(f, &second);
+        let words = top + (h - 22.0 - 20.0 * rows.len() as f32) / 2.0;
+        fp::parts::clip(cv, f, title_style(), &first, tx, words, card_w(), st::ON_KEY);
+        for (i, line) in rows.iter().enumerate() {
+            f.label(cv, what_style(), line, tx, words + 22.0 + 20.0 * i as f32, CARD_SOFT);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_parts_follow_the_update() {
+            use Step::*;
+            assert_eq!(steps(&Phase::Idle), [Done; 4]);
+            assert_eq!(steps(&Phase::Checking), [Busy, Waits, Waits, Waits]);
+            assert_eq!(steps(&Phase::Downloading { done: 1, total: 2 }), [Done, Busy, Waits, Waits]);
+            assert_eq!(steps(&Phase::Verifying { done: 1, total: 2 }), [Done, Done, Done, Busy]);
+            assert_eq!(steps(&Phase::Ready(3)), [Done; 4]);
+        }
+
+        #[test]
+        fn the_card_says_where_the_phone_stands() {
+            assert_eq!(card_words(&Phase::Idle, false).0, "Up to date");
+            assert_eq!(card_words(&Phase::UpToDate(2), true).0, "Up to date");
+            assert_eq!(card_words(&Phase::Idle, true).0, "Download and install");
+            assert_eq!(card_words(&Phase::Ready(3), true).1, "Version 3: power the phone off and on");
+            assert!(pressable(&Phase::Idle, true) && pressable(&Phase::Failed("x".into()), true) && pressable(&Phase::UpToDate(2), true));
+            assert!(!pressable(&Phase::Idle, false) && !pressable(&Phase::Ready(3), true) && !pressable(&Phase::Checking, true));
+        }
     }
 }
 
