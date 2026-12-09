@@ -184,7 +184,7 @@ struct FgCellQmiStatus {
     uint8_t lte_dl_bw_tenths; /* DL bandwidth in 0.1 MHz units (e.g. 200 = 20.0 MHz) */
     uint8_t rf_band_valid;    /* 1 after QMI_NAS_GET_RF_BAND_INFO succeeded */
     uint8_t chan_rate_valid;  /* 1 after QMI_WDS_GET_CURRENT_CHANNEL_RATE succeeded */
-    uint8_t reserved_rf;
+    uint8_t card_known;       /* 1 once UIM's card status has been read (a SIM absent is then known) */
     uint32_t wds_cur_tx_bps;  /* QMI_WDS_GET_CURRENT_CHANNEL_RATE (0x0023) */
     uint32_t wds_cur_rx_bps;
     uint32_t wds_max_tx_bps;

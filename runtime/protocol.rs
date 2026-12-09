@@ -341,6 +341,10 @@ pub const CELL_FLAG_WDS_V6: u32 = 1 << 12;
 pub const CELL_FLAG_CLAT: u32 = 1 << 13;
 pub const CELL_FLAG_DEFAULT: u32 = 1 << 14;
 pub const CELL_FLAG_PROBE_ONLY: u32 = 1 << 15;
+/// (page 0, beside the state 18..22, radio technology 22..26, roaming 26 and the card in its
+/// slot 27) The modem has answered UIM's card status at least once: an absent SIM (state 0)
+/// means there is none, not that the card has not been read yet.
+pub const CELL_FLAG_SIM_KNOWN: u32 = 1 << 28;
 
 /// Phone internet: Radio hosts a Wi-Fi network for a phone running Violet Relay.
 /// GET: value is RELAY_OFF..=RELAY_ONLINE, arg the last failure code.
