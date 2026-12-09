@@ -441,6 +441,14 @@ pub const PMIC_ACCESS: u32 = 0x4070;
 pub const CAMERA_COMPONENT: u32 = 25;
 /// Internal: Camera -> supervisor (lifecycle slot 7): camera power, clocks and pins.
 pub const CAMERA_PLATFORM: u32 = 0x4043;
+/// Internal: Camera -> Power (Moto G Play 2024): EXECUTE value 1 or 0 turns
+/// the front sensor's 1.2 V DVDD on or off (stock `camera_ldo_8m_dvdd`,
+/// enabled by PM6125 GPIO1, which Power drives once the SPMI arbiter's table
+/// gives it APID 0x95 alone: services/power/motor.rs DVDD_PIN). Answered OK
+/// with value 1 switched and read back, 2 refused (never written), 3 a write
+/// or read-back failed; the pin's report in data and tail (motor.rs
+/// `Survey::report`, b"VIB2"). Any other value, or another board: INVALID.
+pub const CAMERA_DVDD: u32 = 0x4071;
 
 // Open Runtime. It hosts Linux-ABI apps (see runtime/open) and is Runtime's
 // client 9, an identity no catalog app uses. The launcher brings it to the

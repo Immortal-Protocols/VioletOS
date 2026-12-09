@@ -90,6 +90,29 @@ impl Render {
 /// SPMI channel table (entry 0x2f: SID 0, peripheral 0xc8, owner EE0) and
 /// confirmed in the live table every boot (`Arbiter::check`).
 pub const MOTOR: u8 = 0x2f;
+
+/// A PM6125 pin Power drives: its PPID, and the APID whose write channel the
+/// supervisor maps into Power for it (its observer channel is in a page
+/// Power has too). Every boot the live table must give the PPID that APID,
+/// and only that one (`Arbiter::check_pin`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Pin {
+    pub ppid: u16,
+    pub apid: u8,
+}
+/// The vibration motor's LDO enable: PM6125 GPIO9.
+pub const MOTOR_PIN: Pin = Pin { ppid: PPID_GPIO9, apid: MOTOR };
+/// PM6125 GPIO1's APID (the stock bootloader's table and the live table of
+/// 9 December: 95>0c0): the enable of the front sensor's 1.2 V DVDD (stock
+/// `camera_ldo_8m_dvdd`, regulator-fixed, `gpio = <&pm6125_gpios 1 0>`,
+/// enable-active-high; pinctrl output, input-disable, function normal),
+/// switched for Camera (protocol.rs CAMERA_DVDD). Write channel phys
+/// 0x01e00000 + 0x10000 * 0x95 = 0x02750000; observer in Power's page of
+/// APIDs 0x80..=0x9f.
+pub const DVDD: u8 = 0x95;
+pub const DVDD_PIN: Pin = Pin { ppid: PPID_GPIO1, apid: DVDD };
+/// The pins the table is searched for, in `Arbiter::finds` order.
+pub const PINS: [Pin; 2] = [MOTOR_PIN, DVDD_PIN];
 // The registers, as Linux names them (drivers/pinctrl/qcom/pinctrl-spmi-gpio.c,
 // PMIC_GPIO_REG_*); U-Boot's drivers/gpio/qcom_pmic_gpio.c agrees.
 pub const REG_TYPE: u8 = 0x04;
@@ -192,6 +215,8 @@ pub const TABLE_MAX: u16 = (0x1000 - ARB_APID_MAP) / 4;
 /// PM6125 GPIO9's PPID: SID 0 (pm6125@0), peripheral 0xc8 (pinctrl@c000, a
 /// GPIO every 0x100 from GPIO1; GPIO5 is 0xc4, the volume-up key).
 pub const PPID_GPIO9: u16 = 0x0c8;
+/// PM6125 GPIO1's PPID: SID 0, peripheral 0xc0.
+pub const PPID_GPIO1: u16 = 0x0c0;
 /// The PM6125's GPIOs, for the log: GPIO1 0x0c0 to GPIO9 0x0c8.
 pub const PPID_GPIOS: core::ops::RangeInclusive<u16> = 0x0c0..=0x0c8;
 /// How many APIDs of the GPIOs Power keeps for the report.
@@ -200,6 +225,15 @@ pub const BLOCK: usize = 12;
 /// The PPID in an APID's table entry.
 pub fn ppid(entry: u32) -> u16 {
     ((entry >> 8) & 0xfff) as u16
+}
+
+/// The APIDs whose entry names a pin's PPID: how many, the first, and the
+/// entry of the APID mapped for it, as read.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Find {
+    pub matches: u16,
+    pub first: Option<u16>,
+    pub entry: Option<u32>,
 }
 
 /// What the arbiter's core says. `None`: not read (no core page).
@@ -211,11 +245,8 @@ pub struct Arbiter {
     pub searched: u16,
     /// The first APID whose entry could not be read.
     pub unread: Option<u16>,
-    /// The APIDs whose entry names GPIO9: how many, and the first.
-    pub matches: u16,
-    pub found: Option<u16>,
-    /// MOTOR's entry, as read.
-    pub motor_entry: Option<u32>,
+    /// For each of PINS: the APIDs whose entry names its PPID.
+    pub finds: [Find; PINS.len()],
     /// Every APID of a PM6125 GPIO, in APID order: (APID, PPID), the first
     /// BLOCK of them, and how many there were.
     pub block: [(u16, u16); BLOCK],
@@ -238,16 +269,20 @@ impl Arbiter {
                 a.unread.get_or_insert(n);
                 continue;
             };
-            if n == u16::from(MOTOR) {
-                a.motor_entry = Some(e);
+            for (f, pin) in a.finds.iter_mut().zip(PINS) {
+                if n == u16::from(pin.apid) {
+                    f.entry = Some(e);
+                }
             }
             if e == 0 {
                 continue;
             }
             let p = ppid(e);
-            if p == PPID_GPIO9 {
-                a.matches += 1;
-                a.found.get_or_insert(n);
+            for (f, pin) in a.finds.iter_mut().zip(PINS) {
+                if p == pin.ppid {
+                    f.matches += 1;
+                    f.first.get_or_insert(n);
+                }
             }
             if PPID_GPIOS.contains(&p) {
                 if usize::from(a.block_len) < BLOCK {
@@ -260,9 +295,19 @@ impl Arbiter {
         a
     }
 
-    /// Ok only when the whole table was read, exactly one APID names PM6125
-    /// GPIO9, and it is MOTOR.
+    /// What the search found for `pin` (nothing for a pin not in PINS).
+    pub fn find(&self, pin: Pin) -> Find {
+        PINS.iter().position(|&p| p == pin).map_or(Find::default(), |i| self.finds[i])
+    }
+
+    /// The motor's gate: `check_pin(MOTOR_PIN)`.
     pub fn check(&self) -> Result<(), Refusal> {
+        self.check_pin(MOTOR_PIN)
+    }
+
+    /// Ok only when the whole table was read, exactly one APID names the
+    /// pin's PPID, and it is the pin's APID (the one whose pages are mapped).
+    pub fn check_pin(&self, pin: Pin) -> Result<(), Refusal> {
         let version = self.version.ok_or(Refusal { why: WHY_ARBITER, apid: 0, value: 0xff })?;
         if !(ARB_V5_MIN..ARB_V7_MIN).contains(&version) {
             return Err(Refusal { why: WHY_ARBITER, apid: 0, value: (version >> 24) as u8 });
@@ -274,8 +319,12 @@ impl Arbiter {
         if let Some(n) = self.unread {
             return Err(Refusal { why: WHY_ARBITER, apid: 2, value: n as u8 });
         }
-        match (self.matches, self.found) {
-            (1, Some(n)) if n == u16::from(MOTOR) => Ok(()),
+        if !PINS.contains(&pin) {
+            return Err(Refusal { why: WHY_ABSENT, apid: 0, value: 0 });
+        }
+        let f = self.find(pin);
+        match (f.matches, f.first) {
+            (1, Some(n)) if n == u16::from(pin.apid) => Ok(()),
             (1, Some(n)) => Err(Refusal { why: WHY_ELSEWHERE, apid: n as u8, value: (n >> 8) as u8 }),
             (0, _) | (_, None) => Err(Refusal { why: WHY_ABSENT, apid: 0, value: 0 }),
             (m, Some(n)) => Err(Refusal { why: WHY_TWICE, apid: n as u8, value: m.min(0xff) as u8 }),
@@ -347,12 +396,23 @@ pub struct Start {
 /// made an output unless its level reads back low) and leaves the motor not
 /// driven (state 3), with the level set low again.
 pub fn bring_up(
-    mut read: impl FnMut(u8, u8) -> Option<u8>,
+    read: impl FnMut(u8, u8) -> Option<u8>,
     table: impl FnMut(u16) -> Option<u32>,
+    write: impl FnMut(u8, u8) -> u8,
+) -> Start {
+    bring_up_pin(MOTOR_PIN, Arbiter::take(table), read, write)
+}
+
+/// The same for any of PINS, with the table already read (`arbiter`):
+/// `write(register, byte)` is that pin's write channel.
+pub fn bring_up_pin(
+    pin: Pin,
+    arbiter: Arbiter,
+    mut read: impl FnMut(u8, u8) -> Option<u8>,
     mut write: impl FnMut(u8, u8) -> u8,
 ) -> Start {
-    let mut survey = Survey::take(&mut read);
-    survey.arbiter = Arbiter::take(table);
+    let mut survey = Survey::take_pin(pin, &mut read);
+    survey.arbiter = arbiter;
     if let Err(refusal) = survey.check() {
         return Start { survey, state: STATE_NO_MOTOR, refusal: Some(refusal) };
     }
@@ -363,7 +423,7 @@ pub fn bring_up(
             failed = Some(Refusal { why: WHY_WRITE, apid: reg, value: status });
             break;
         }
-        let got = read(MOTOR, reg);
+        let got = read(pin.apid, reg);
         if got.map(|g| g & mask) != Some(byte & mask) {
             failed = Some(Refusal { why: WHY_READBACK, apid: reg, value: got.unwrap_or(0xff) });
             break;
@@ -378,10 +438,39 @@ pub fn bring_up(
     }
 }
 
+/// Set a pin that came up (STATE_READY) high or low, and read the level
+/// back: the byte read, or why not (WHY_WRITE with the arbiter's status,
+/// WHY_READBACK with the byte read). A level that does not read back as
+/// asked is set low again. For a pin switched now and then (the camera's
+/// supply); the motor's steps are not read back (each would wait on the bus).
+pub fn switch(
+    pin: Pin,
+    on: bool,
+    mut read: impl FnMut(u8, u8) -> Option<u8>,
+    mut write: impl FnMut(u8, u8) -> u8,
+) -> Result<u8, Refusal> {
+    let [(reg, byte)] = level_writes(on);
+    let status = write(reg, byte);
+    let result = if status != 1 {
+        Err(Refusal { why: WHY_WRITE, apid: reg, value: status })
+    } else {
+        match read(pin.apid, reg) {
+            Some(g) if g & SOURCE_MASK == byte & SOURCE_MASK => Ok(g),
+            got => Err(Refusal { why: WHY_READBACK, apid: reg, value: got.unwrap_or(0xff) }),
+        }
+    };
+    if result.is_err() && on {
+        let _ = apply(&level_writes(false), &mut write);
+    }
+    result
+}
+
 /// What the reads found. `None`: the observer did not answer.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Survey {
-    /// MOTOR's TYPE and SUBTYPE.
+    /// The pin surveyed.
+    pub pin: Pin,
+    /// Its TYPE and SUBTYPE.
     pub kind: Option<u8>,
     pub subtype: Option<u8>,
     /// Its MODE_CTL, DIG_VIN_CTL, DIG_OUT_SOURCE_CTL and EN_CTL as found.
@@ -394,6 +483,8 @@ pub struct Survey {
     pub pull: Option<u8>,
     /// The arbiter's table (`bring_up` reads it; `take` leaves it unread).
     pub arbiter: Arbiter,
+    /// The level last read back after a `switch` (the report only).
+    pub level: Option<u8>,
 }
 
 /// A failed check: why, which APID, the value read.
@@ -406,36 +497,45 @@ pub struct Refusal {
 
 impl Survey {
     /// MOTOR's registers through its observer, reads only: `read(apid, register)`.
-    pub fn take(mut read: impl FnMut(u8, u8) -> Option<u8>) -> Self {
+    pub fn take(read: impl FnMut(u8, u8) -> Option<u8>) -> Self {
+        Self::take_pin(MOTOR_PIN, read)
+    }
+
+    /// The same for `pin`.
+    pub fn take_pin(pin: Pin, mut read: impl FnMut(u8, u8) -> Option<u8>) -> Self {
+        let a = pin.apid;
         Survey {
-            kind: read(MOTOR, REG_TYPE),
-            subtype: read(MOTOR, REG_SUBTYPE),
-            mode: read(MOTOR, REG_MODE),
-            vin: read(MOTOR, REG_VIN),
-            source: read(MOTOR, REG_SOURCE),
-            enable: read(MOTOR, REG_ENABLE),
-            out: read(MOTOR, REG_OUT),
-            pull: read(MOTOR, REG_PULL),
+            pin,
+            kind: read(a, REG_TYPE),
+            subtype: read(a, REG_SUBTYPE),
+            mode: read(a, REG_MODE),
+            vin: read(a, REG_VIN),
+            source: read(a, REG_SOURCE),
+            enable: read(a, REG_ENABLE),
+            out: read(a, REG_OUT),
+            pull: read(a, REG_PULL),
             arbiter: Arbiter::default(),
+            level: None,
         }
     }
 
-    /// The gate: the arbiter's table says MOTOR, and only MOTOR, is PM6125
-    /// GPIO9; MOTOR is an LV/MV GPIO; its registers are readable. Ok means
-    /// MOTOR may be written.
+    /// The gate: the arbiter's table says the pin's APID, and only that
+    /// APID, is its PPID; it is an LV/MV GPIO; its registers are readable.
+    /// Ok means the pin's APID may be written.
     pub fn check(&self) -> Result<(), Refusal> {
-        self.arbiter.check()?;
-        let t = self.kind.ok_or(Refusal { why: WHY_UNREAD, apid: MOTOR, value: REG_TYPE })?;
+        self.arbiter.check_pin(self.pin)?;
+        let apid = self.pin.apid;
+        let t = self.kind.ok_or(Refusal { why: WHY_UNREAD, apid, value: REG_TYPE })?;
         if t != TYPE_GPIO {
-            return Err(Refusal { why: WHY_NOT_GPIO, apid: MOTOR, value: t });
+            return Err(Refusal { why: WHY_NOT_GPIO, apid, value: t });
         }
-        let s = self.subtype.ok_or(Refusal { why: WHY_UNREAD, apid: MOTOR, value: REG_SUBTYPE })?;
+        let s = self.subtype.ok_or(Refusal { why: WHY_UNREAD, apid, value: REG_SUBTYPE })?;
         if !lv_mv(s) {
-            return Err(Refusal { why: WHY_SUBTYPE, apid: MOTOR, value: s });
+            return Err(Refusal { why: WHY_SUBTYPE, apid, value: s });
         }
         for (reg, v) in [(REG_MODE, self.mode), (REG_SOURCE, self.source), (REG_ENABLE, self.enable)] {
             if v.is_none() {
-                return Err(Refusal { why: WHY_UNREAD, apid: MOTOR, value: reg });
+                return Err(Refusal { why: WHY_UNREAD, apid, value: reg });
             }
         }
         Ok(())
@@ -444,12 +544,13 @@ impl Survey {
     /// The report Power sends (protocol.rs POWER_HAPTIC): 40 bytes, data
     /// then tail. 0xff stands for a byte that could not be read.
     ///   0..4   magic b"VIB2"     4 state   5 why   6 why's APID   7 why's value
-    ///   8 MOTOR (the APID driven)   9..11 the APID the table gives GPIO9
-    ///   (0xffff none)   11..13 how many APIDs it gives GPIO9
-    ///   13..17 MOTOR's table entry (0xffffffff not read)
-    ///   17 MOTOR's TYPE  18 SUBTYPE  19 MODE_CTL  20 DIG_VIN_CTL
+    ///   8 the pin's APID (the one driven)   9..11 the first APID the table
+    ///   gives its PPID (0xffff none)   11..13 how many APIDs it gives it
+    ///   13..17 the pin's APID's table entry (0xffffffff not read)
+    ///   17 its TYPE  18 SUBTYPE  19 MODE_CTL  20 DIG_VIN_CTL
     ///   21 DIG_PULL_CTL  22 DIG_OUT_SOURCE_CTL  23 DIG_OUT_CTL  24 EN_CTL
-    /// All as found at boot, before any write. For state 3, `why` is
+    ///   25..27 the pin's PPID   27 the level last read back (`switch`)
+    /// The registers as found, before any write. For state 3, `why` is
     /// WHY_WRITE or WHY_READBACK with the register in 6 and the arbiter's
     /// status or the byte read back in 7.
     pub fn report(&self, state: u8, refusal: Option<Refusal>) -> [u8; 40] {
@@ -462,13 +563,16 @@ impl Survey {
         r[5] = f.why;
         r[6] = f.apid;
         r[7] = f.value;
-        r[8] = MOTOR;
-        r[9..11].copy_from_slice(&a.found.unwrap_or(u16::MAX).to_le_bytes());
-        r[11..13].copy_from_slice(&a.matches.to_le_bytes());
-        r[13..17].copy_from_slice(&a.motor_entry.unwrap_or(u32::MAX).to_le_bytes());
+        let found = a.find(self.pin);
+        r[8] = self.pin.apid;
+        r[9..11].copy_from_slice(&found.first.unwrap_or(u16::MAX).to_le_bytes());
+        r[11..13].copy_from_slice(&found.matches.to_le_bytes());
+        r[13..17].copy_from_slice(&found.entry.unwrap_or(u32::MAX).to_le_bytes());
         for (i, v) in [self.kind, self.subtype, self.mode, self.vin, self.pull, self.source, self.out, self.enable].into_iter().enumerate() {
             r[17 + i] = b(v);
         }
+        r[25..27].copy_from_slice(&self.pin.ppid.to_le_bytes());
+        r[27] = b(self.level);
         r
     }
 }
@@ -805,8 +909,9 @@ mod tests {
     fn the_table_gives_gpio9_apid_0x2f_alone() {
         assert_eq!(khaje(ARB_APID_MAP + 4 * 0x9c), Some(0x0002_0400), "the entry the phone logged");
         let a = Arbiter::take(khaje);
-        assert_eq!((a.searched, a.unread, a.matches, a.found), (256, None, 1, Some(0x2f)));
-        assert_eq!(a.motor_entry, Some(0x0000_c800));
+        assert_eq!((a.searched, a.unread), (256, None));
+        assert_eq!(a.find(MOTOR_PIN), Find { matches: 1, first: Some(0x2f), entry: Some(0x0000_c800) });
+        assert_eq!(a.find(DVDD_PIN), Find { matches: 1, first: Some(0x95), entry: Some(0x0000_c000) });
         assert_eq!(
             a.block[..usize::from(a.block_len)],
             [(0x2d, 0x0c1), (0x2e, 0x0c5), (0x2f, 0x0c8), (0x8a, 0x0c6), (0x95, 0x0c0), (0x96, 0x0c2), (0x97, 0x0c3), (0x98, 0x0c4), (0x99, 0x0c6), (0x9a, 0x0c7)]
@@ -1103,7 +1208,8 @@ mod tests {
         assert_eq!(&r[9..13], &[0x2f, 0, 1, 0], "the APID the table gives GPIO9, once");
         assert_eq!(&r[13..17], &0x0000_c800u32.to_le_bytes(), "its entry");
         assert_eq!(&r[17..25], &[TYPE_GPIO, 0x10, 0x00, 0x01, 0x05, 0x00, 0x01, 0x80], "type subtype mode vin pull source out en");
-        assert_eq!(&r[25..], &[0xff; 15]);
+        assert_eq!(&r[25..28], &[0xc8, 0x00, 0xff], "the pin's PPID; no level read back");
+        assert_eq!(&r[28..], &[0xff; 12]);
         let r = s.report(STATE_WRITE_FAILED, Some(Refusal { why: WHY_READBACK, apid: REG_MODE, value: 0x01 }));
         assert_eq!(&r[4..8], &[STATE_WRITE_FAILED, WHY_READBACK, REG_MODE, 0x01]);
         let none = Survey::take(|_, _| None);
@@ -1111,5 +1217,125 @@ mod tests {
         assert_eq!(&r[4..8], &[STATE_NO_MOTOR, WHY_ARBITER, 0, 0xff]);
         assert_eq!(&r[9..17], &[0xff, 0xff, 0, 0, 0xff, 0xff, 0xff, 0xff]);
         assert!(r[17..25].iter().all(|&b| b == 0xff));
+    }
+
+    /// GPIO1's registers through its observer, as the camera's might be found.
+    fn gpio1(apid: u8, reg: u8) -> Option<u8> {
+        match (apid, reg) {
+            (DVDD, REG_TYPE) => Some(TYPE_GPIO),
+            (DVDD, REG_SUBTYPE) => Some(0x11),
+            (DVDD, REG_MODE) => Some(0x00),
+            (DVDD, REG_VIN) => Some(0x01),
+            (DVDD, REG_SOURCE) => Some(0x00),
+            (DVDD, REG_ENABLE) => Some(0x00),
+            (DVDD, REG_OUT) => Some(0x01),
+            (DVDD, REG_PULL) => Some(0x04),
+            _ => None,
+        }
+    }
+
+    /// GPIO1's write channel and its observer: what was written, in order.
+    struct Pin1 {
+        regs: std::collections::BTreeMap<u8, u8>,
+        writes: Vec<(u8, u8)>,
+        refuse: Option<(u8, u8)>,
+        sticky: Option<u8>,
+    }
+    impl Pin1 {
+        fn new() -> Self {
+            Pin1 { regs: [(REG_MODE, 0x00), (REG_SOURCE, 0x00), (REG_ENABLE, 0x00)].into(), writes: Vec::new(), refuse: None, sticky: None }
+        }
+        fn read(&self, a: u8, r: u8) -> Option<u8> {
+            if a == DVDD && matches!(r, REG_MODE | REG_SOURCE | REG_ENABLE) { self.regs.get(&r).copied() } else { gpio1(a, r) }
+        }
+        fn write(&mut self, r: u8, b: u8) -> u8 {
+            self.writes.push((r, b));
+            match self.refuse {
+                Some((reg, status)) if reg == r => status,
+                _ => {
+                    if self.sticky != Some(r) {
+                        self.regs.insert(r, b);
+                    }
+                    1
+                }
+            }
+        }
+        fn start(&mut self, table: impl Fn(u16) -> Option<u32>) -> Start {
+            let p = std::cell::RefCell::new(&mut *self);
+            bring_up_pin(DVDD_PIN, Arbiter::take(table), |a, r| p.borrow().read(a, r), |r, b| p.borrow_mut().write(r, b))
+        }
+        fn switch(&mut self, on: bool) -> Result<u8, Refusal> {
+            let p = std::cell::RefCell::new(&mut *self);
+            switch(DVDD_PIN, on, |a, r| p.borrow().read(a, r), |r, b| p.borrow_mut().write(r, b))
+        }
+    }
+
+    #[test]
+    fn the_cameras_dvdd_is_gpio1_at_0x95_and_only_there() {
+        // The table and GPIO1's reads as on the phone: set up as Linux would, then switched.
+        let mut p = Pin1::new();
+        let s = p.start(khaje);
+        assert_eq!((s.state, s.refusal), (STATE_READY, None));
+        assert_eq!(p.writes, [(REG_SOURCE, 0x00), (REG_MODE, 0x01), (REG_ENABLE, 0x80)]);
+        assert_eq!(p.switch(true), Ok(0x80));
+        assert_eq!(p.switch(false), Ok(0x00));
+        assert_eq!(&p.writes[3..], [(REG_SOURCE, 0x80), (REG_SOURCE, 0x00)], "the level alone");
+        assert!(p.writes.iter().all(|&(r, _)| matches!(r, REG_SOURCE | REG_MODE | REG_ENABLE)));
+        // The table disagreeing: GPIO1 at 0x94 (where the camera used to write: PPID 0x062 there),
+        // twice, absent; another arbiter. Nothing written.
+        for (table, why) in [
+            (khaje_with(0x95, 0x0c2), WHY_ABSENT),
+            (khaje_with(0x94, 0x0c0), WHY_TWICE),
+            (khaje_with(0x10, 0x0c0), WHY_TWICE),
+        ] {
+            let mut p = Pin1::new();
+            let s = p.start(table);
+            assert_eq!(s.state, STATE_NO_MOTOR);
+            assert_eq!(s.refusal.map(|r| r.why), Some(why));
+            assert!(p.writes.is_empty(), "{:?}", p.writes);
+        }
+        let moved = |o| if o == ARB_APID_MAP + 4 * 0x95 { Some(0x0000_c200) } else if o == ARB_APID_MAP + 4 * 0x94 { Some(0x0000_c000) } else { khaje(o) };
+        let mut p = Pin1::new();
+        assert_eq!(p.start(moved).refusal, Some(Refusal { why: WHY_ELSEWHERE, apid: 0x94, value: 0 }));
+        assert!(p.writes.is_empty());
+        // GPIO1 not an LV/MV GPIO at 0x95: nothing written.
+        let mut s = Survey::take_pin(DVDD_PIN, |a, r| if (a, r) == (DVDD, REG_SUBTYPE) { Some(0x01) } else { gpio1(a, r) });
+        s.arbiter = Arbiter::take(khaje);
+        assert_eq!(s.check(), Err(Refusal { why: WHY_SUBTYPE, apid: DVDD, value: 0x01 }));
+        // The motor's gate and the camera's are each their own pin's.
+        let a = Arbiter::take(khaje_with(0x95, 0x0c2));
+        assert_eq!(a.check(), Ok(()), "GPIO1 missing does not stop the motor");
+        assert!(a.check_pin(DVDD_PIN).is_err());
+        let a = Arbiter::take(khaje_with(0x2f, 0x0c7));
+        assert!(a.check().is_err());
+        assert_eq!(a.check_pin(DVDD_PIN), Ok(()), "GPIO9 missing does not stop the camera");
+        assert!(Arbiter::take(khaje).check_pin(Pin { ppid: 0x0c3, apid: 0x97 }).is_err(), "only PINS");
+    }
+
+    #[test]
+    fn a_switch_reads_its_level_back() {
+        // Refused by the arbiter: nothing more for off; for on, the level set low again.
+        let mut p = Pin1::new();
+        p.start(khaje);
+        p.refuse = Some((REG_SOURCE, 4));
+        let before = p.writes.len();
+        assert_eq!(p.switch(true), Err(Refusal { why: WHY_WRITE, apid: REG_SOURCE, value: 4 }));
+        assert_eq!(&p.writes[before..], [(REG_SOURCE, 0x80), (REG_SOURCE, 0x00)]);
+        // The level does not read back as written.
+        let mut p = Pin1::new();
+        p.start(khaje);
+        p.sticky = Some(REG_SOURCE);
+        assert_eq!(p.switch(true), Err(Refusal { why: WHY_READBACK, apid: REG_SOURCE, value: 0x00 }));
+        // Reserved bits (6:4) are not the level: they do not fail the read-back.
+        let ok = switch(DVDD_PIN, true, |_, _| Some(0xb0), |_, _| 1);
+        assert_eq!(ok, Ok(0xb0));
+        let mut p = Pin1::new();
+        p.start(khaje);
+        // The report carries the pin, its PPID and the level read back.
+        let mut s = p.start(khaje).survey;
+        s.level = Some(0x80);
+        let r = s.report(STATE_READY, None);
+        assert_eq!((r[8], &r[9..13], &r[25..28]), (0x95, &[0x95, 0, 1, 0][..], &[0xc0, 0x00, 0x80][..]));
+        assert_eq!(&r[13..17], &0x0000_c000u32.to_le_bytes());
     }
 }
