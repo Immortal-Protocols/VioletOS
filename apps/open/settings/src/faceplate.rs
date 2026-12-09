@@ -503,6 +503,11 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
         // settings.js `display`: the brightness, dark appearance, the theme. "Adapt to the light"
         // is left out (VioletOS reads no light sensor), as are the typeface (the handset
         // carries one) and the status bar (Display draws the band, not an application).
+        // (9 Dec, settings.js `display` in Studio: no theme to pick, Studio has no colour)
+        Page::Display if studio::on() => vec![
+            Part::Slider { key: "brightness", glyph: "sun" },
+            rows(None, vec![switch("Dark appearance", None, "appearance", "dark", "light")]),
+        ],
         Page::Display => vec![
             Part::Slider { key: "brightness", glyph: "sun" },
             rows(None, vec![switch("Dark appearance", None, "appearance", "dark", "light")]),
@@ -525,6 +530,16 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
         Page::Apn => apn_page(st),
         Page::NetTest => nettest_page(st),
         Page::Privacy => privacy_page(st),
+        // (9 Dec, settings.js `battery` in Studio: the charge is the page's figure, centred)
+        Page::Battery if studio::on() => {
+            let state = pages::charge_label(&st.charge).unwrap_or("on battery");
+            let figure = if st.battery >= 0 {
+                Part::Figure { value: st.battery.to_string(), unit: "%".into(), say: format!("charge, {state}") }
+            } else {
+                Part::Figure { value: "\u{2013}".into(), unit: "%".into(), say: "the charge cannot be read".into() }
+            };
+            vec![figure]
+        }
         Page::Battery => {
             let charge = if st.battery >= 0 { format!("{}%", st.battery) } else { "Unavailable".into() };
             let source = if st.charge.is_empty() || st.charge == "none" { "Battery".to_string() } else { st.charge.clone() };
@@ -553,7 +568,11 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
             ]
         }
         Page::Time => {
+            // (9 Dec, handset.js `time` in Studio: the time is the page's figure, centred, and what
+            // the tag said is in the line under it)
             let readout = match pages::clock(st) {
+                Some((time, line)) if studio::on() => Part::Readout { big: Big::Lg, value: time, muted: false, unit: "", caption: format!("{line}, set from the network"), bar: None, tag: None },
+                None if studio::on() => Part::Readout { big: Big::Lg, value: "\u{2013}:\u{2013}\u{2013}".into(), muted: true, unit: "", caption: "join Wi-Fi and the network sets the clock".into(), bar: None, tag: None },
                 Some((time, line)) => Part::Readout { big: Big::Lg, value: time, muted: false, unit: "", caption: line, bar: None, tag: Some((Lamp::On, "set from the network")) },
                 None => Part::Readout { big: Big::Lg, value: "\u{2013}:\u{2013}\u{2013}".into(), muted: true, unit: "", caption: "clock not set".into(), bar: None, tag: Some((Lamp::Off, "join Wi-Fi and the network sets it")) },
             };
@@ -1887,10 +1906,14 @@ impl Menu {
                     let rows: Vec<Row> = rows.iter().map(|(r, _)| r.clone()).collect();
                     return studio::list_height(f, label.is_some(), &rows);
                 }
-                Part::Seg { caption, .. } => return labelled(studio::SEG_H) + caption.map_or(0.0, |c| LABEL_GAP + parts::note_height(f, c, FULL)),
-                Part::Choice { caption, .. } => return labelled(studio::SEG_H) + LABEL_GAP + parts::note_height(f, caption, FULL),
+                // (9 Dec) a choice's or a bar's name stands as a list's name, its note 28 in
+                Part::Seg { caption, .. } => return studio::label_height() + studio::SEG_H + caption.map_or(0.0, |c| LABEL_GAP + studio::note_height(f, c)),
+                Part::Choice { caption, .. } => return studio::label_height() + studio::SEG_H + LABEL_GAP + studio::note_height(f, caption),
+                Part::Spacing { .. } => return studio::label_height() + studio::BAR_H,
+                Part::Note(text) => return studio::note_height(f, text),
+                Part::Readout { .. } => return studio::FIGURE_H,
                 Part::Slider { .. } => return studio::BAR_H,
-                Part::Themes { .. } => return labelled(THEMES.len() as f32 * (fp::look().row + studio::seam()) - studio::seam()),
+                Part::Themes { .. } => return studio::label_height() + THEMES.len() as f32 * (studio::ROW + studio::seam()) - studio::seam(),
                 Part::Key { .. } => return studio::KEY_H,
                 Part::Offer => return studio::OFFER_H,
                 Part::Figure { .. } => return studio::FIGURE_H,
@@ -2056,6 +2079,9 @@ impl Menu {
                         gx += f.width(style, &group) + space::S16;
                     }
                 }
+                // (9 Dec) in Studio a page's readout is its one figure, centred (faceplate st-cellfig):
+                // Battery, Power, Date and time; no bar, no tag with a lamp
+                Part::Readout { value, unit, caption, .. } if studio => studio::figure(cv, f, y, value, unit, caption),
                 Part::Readout { big, value, muted, unit, caption, bar, tag } => {
                     let g = fp::g();
                     let style = if *big == Big::Xl { fp::t().readout_xl } else { fp::t().readout_lg };
@@ -2119,21 +2145,21 @@ impl Menu {
                 }
                 Part::Seg { key, label, options, caption } if studio => {
                     let chosen = options.iter().position(|o| *o == s.get(key)).unwrap_or(0);
-                    let mut y = y + parts::note(cv, f, label, x, y, FULL) + LABEL_GAP;
+                    let mut y = studio::part_name(cv, f, label, y);
                     studio::seg(cv, f, x, y, FULL, options, self.seg_at(key, chosen), chosen);
                     y += studio::SEG_H + LABEL_GAP;
                     if let Some(caption) = caption {
-                        parts::note(cv, f, caption, x, y, FULL);
+                        studio::note(cv, f, caption, y);
                     }
                 }
                 Part::Choice { id, label, options, chosen, caption } if studio => {
-                    let mut y = y + parts::note(cv, f, label, x, y, FULL) + LABEL_GAP;
+                    let mut y = studio::part_name(cv, f, label, y);
                     studio::seg(cv, f, x, y, FULL, options, self.seg_at(id, *chosen), *chosen);
                     y += studio::SEG_H + LABEL_GAP;
-                    parts::note(cv, f, caption, x, y, FULL);
+                    studio::note(cv, f, caption, y);
                 }
                 Part::Spacing { key, label, max } => {
-                    let y = y + parts::note(cv, f, label, x, y, FULL) + LABEL_GAP;
+                    let y = if studio { studio::part_name(cv, f, label, y) } else { y + parts::note(cv, f, label, x, y, FULL) + LABEL_GAP };
                     let value = s.get(key);
                     let (shown, shift) = self.bar_at(key, value.parse::<f32>().unwrap_or(0.0) / max);
                     studio::bar(cv, f, x + shift, y, FULL, shown, value, "pt", None);
@@ -2206,7 +2232,7 @@ impl Menu {
                     }
                 }
                 Part::Themes { label } if studio => {
-                    let y = y + parts::note(cv, f, label, x, y, FULL) + LABEL_GAP;
+                    let y = studio::part_name(cv, f, label, y);
                     let rows: Vec<Row> = THEMES.iter().map(|t| Row::new(capital(t.name)).trail(Trail::Check(false))).collect();
                     let tops = studio::list(cv, f, y, None, &rows, self.pressed.filter(|(p, _)| *p == n).map(|(_, r)| r));
                     for (i, theme) in THEMES.iter().enumerate() {
@@ -2251,6 +2277,9 @@ impl Menu {
                     } else {
                         parts::slider(cv, f, x + shift, y, FULL, shown, &value, "%", glyph);
                     }
+                }
+                Part::Note(text) if studio => {
+                    studio::note(cv, f, text, y);
                 }
                 Part::Note(text) => {
                     parts::note(cv, f, text, x, y, FULL);
