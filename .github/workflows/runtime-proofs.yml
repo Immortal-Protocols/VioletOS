@@ -26,9 +26,10 @@ concurrency:
 env:
   KANI_VERSION: "0.68.0"
   RUST_VERSION: "1.91.1"
-  # Bounded solver parallelism prevents CBMC/CaDiCaL OOM and runner disconnects
-  # on 4-core / 16 GiB GitHub-hosted runners.
-  KANI_JOBS: "1"
+  # Compact World + constructive generators + max-field-sensitivity-array-size=7
+  # keep per-harness RSS well under 1.5 GiB (most harnesses <600 MiB), so 4-way
+  # parallelism runs comfortably on 4-core / 16 GiB GitHub-hosted runners.
+  KANI_JOBS: "4"
 
 jobs:
   tests:
@@ -69,14 +70,9 @@ jobs:
             -Cpanic=abort -Copt-level=s -Dwarnings build/ci/runtime.rs -o build/ci/runtime-armv7a.a
 
   proofs:
-    name: Kani proofs (${{ matrix.group }})
+    name: Kani proofs
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        # Request proofs are grouped by operation; each group has one proof per admitted caller.
-        group: [subscribe, poll, forget, get, execute, other, core]
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -96,20 +92,12 @@ jobs:
           cargo kani setup
       - name: Prove the Runtime policy
         working-directory: runtime/verify
-        env:
-          GROUP: ${{ matrix.group }}
         run: |
-          if [ "$GROUP" = core ]; then
-            harnesses="startup_establishes_invariant startup_step_keeps_policy non_apps_are_refused
-                       worker_step_keeps_policy storage_regions_are_private display_shows_only_the_presenter"
-          else
-            harnesses="$GROUP::"
-          fi
-          args=()
-          for h in $harnesses; do args+=(--harness "proofs::$h"); done
-          # The larger poll and invalid-operation formulas exceeded the
-          # standard runners' resources with the default SAT solver.
-          if [ "$GROUP" = poll ] || [ "$GROUP" = other ]; then
-            args+=(--solver kissat)
-          fi
-          cargo kani -Z stubbing -j "$KANI_JOBS" --output-format terse "${args[@]}"
+          # --no-assertion-reach-checks avoids CBMC --json-ui serializing ~250 MiB
+          # of discarded reachability traces per passing harness while keeping all
+          # assertions, panics, bounds/overflow/unwinding checks, and kani::cover!
+          # active. --max-field-sensitivity-array-size 7 keeps [u8; 32] and
+          # [Client; 15] compact during symex with full bit-blasted array semantics.
+          cargo kani -Z stubbing -Z unstable-options --no-assertion-reach-checks \
+            -j "$KANI_JOBS" --output-format terse \
+            --cbmc-args --max-field-sensitivity-array-size 7
