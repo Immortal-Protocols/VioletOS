@@ -219,6 +219,7 @@ fn render_motion(dst: usize, app: Option<&Surface>, small: Option<&[u32]>, home:
         tile: rect(motion.tile),
         corner: look.corner,
         cover: look.cover,
+        plain: look.plain,
         keep: look.keep,
         hole: look.hole.zip(motion.ground).map(|(t, g)| (rect(t), g)),
         in_place: !motion.at_home,

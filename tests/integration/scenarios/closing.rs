@@ -1,0 +1,229 @@
+//! An application swiped home, frame by frame, composed as the phone composes it: the runtime's
+//! movement (runtime/open/app_motion.rs) read into a plan as device.rs `render_motion` reads it,
+//! and drawn by runtime/open/motion_draw.rs over Home's frame. The owner, 8 and 9 December:
+//! closing Settings showed its name twice, offset, its gear twice at two sizes, and Home's tiles
+//! half drawn at the window's edges, "a clone of the other app". Every frame must be one picture
+//! of the app, in its window, over Home at rest, with the tile's place Home's ground while the
+//! window is away; the tile's face only on the last stretch, and the last frame the tile itself.
+use crate::open::app_motion::{home_face, Motion, Tile};
+use crate::open::motion_draw::{draw, Plan, Rect, H, W};
+
+/// Home's ground: blue 0x11. Home's tiles: blue 0x55. The app: blue 0xAA. A pixel mixed from
+/// the app's alone keeps its blue; one with Home or a tile in it does not.
+const GROUND: u32 = 0xff20_2011;
+const APP_BLUE: u32 = 0xaa;
+
+/// The tiles of Studio's Home (owner-home-native: Missions across, Music and Recorder halves,
+/// Settings a row at the foot) and a classic quarter, each closed into in turn.
+const TILES: [Tile; 4] = [
+    Tile { x: 24, y: 80, w: 672, h: 330 },
+    Tile { x: 24, y: 420, w: 332, h: 330 },
+    Tile { x: 24, y: 1270, w: 332, h: 160 },
+    Tile { x: 368, y: 1100, w: 160, h: 160 },
+];
+
+fn home() -> Vec<u32> {
+    let mut px = vec![GROUND; W * H];
+    for (n, t) in TILES.iter().enumerate() {
+        for y in t.y.max(0)..(t.y + t.h).min(H as i32) {
+            for x in t.x..t.x + t.w {
+                // every tile its own pattern (its name, its picture)
+                let v = ((x * 7 + y * 13 + n as i32 * 61) & 0xff) as u32;
+                px[y as usize * W + x as usize] = 0xff00_0000 | (v << 16) | ((n as u32 * 40) << 8) | 0x55;
+            }
+        }
+    }
+    px
+}
+
+fn app() -> Vec<u32> {
+    (0..W * H).map(|i| 0xff00_0000 | (((i * 31) & 0xff) as u32) << 16 | (((i / W * 3) & 0xff) as u32) << 8 | APP_BLUE).collect()
+}
+
+/// One frame as render_motion draws it (Display's band rows are its own: none here).
+fn compose(dst: &mut [u32], m: &Motion, app: &[u32], home: &[u32]) -> Plan {
+    let look = m.look(16);
+    let rect = |t: Tile| Rect { x: t.x, y: t.y, w: t.w, h: t.h };
+    let plan = Plan {
+        rect: rect(look.rect),
+        tile: rect(m.tile),
+        corner: look.corner,
+        cover: look.cover,
+        plain: look.plain,
+        keep: look.keep,
+        hole: look.hole.zip(m.ground).map(|(t, g)| (rect(t), g)),
+        in_place: !m.at_home,
+        over: false,
+        band: 0,
+        small: look.small,
+    };
+    draw(dst, &plan, Some(app), home, None, |y| m.tile.face_row(look.rect, y));
+    plan
+}
+
+/// Home at rest as a closing shows it round the window: the tile's place the ground while the
+/// window is away from it.
+fn at_rest(home: &[u32], plan: &Plan, i: usize) -> u32 {
+    let (x, y) = ((i % W) as i32, (i / W) as i32);
+    match plan.hole {
+        Some((h, g)) if x >= h.x && x < h.x + h.w && y >= h.y && y < h.y + h.h => g,
+        _ => home[i],
+    }
+}
+
+/// Every pixel of one frame checked: what is round the window is Home at rest; what is in it,
+/// while no face lies over it, is the app's alone; the tile is never seen beside the window.
+fn check(dst: &[u32], plan: &Plan, home: &[u32], tile: Tile, what: &str) {
+    let r = plan.rect;
+    let c = plan.corner.max(0);
+    for (i, &px) in dst.iter().enumerate() {
+        let (x, y) = ((i % W) as i32, (i / W) as i32);
+        let inside = x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+        let rest = at_rest(home, plan, i);
+        if !inside {
+            assert_eq!(px, rest, "{what}: Home at rest round the window at {x},{y} (window {r:?})");
+            continue;
+        }
+        // (the window's rounded corners show Home there)
+        let in_corner = (x < r.x + c || x >= r.x + r.w - c) && (y < r.y + c || y >= r.y + r.h - c);
+        let from_app = px & 0xff == APP_BLUE;
+        if plan.cover == 0 && plan.plain == 0 {
+            assert!(from_app || (in_corner && px == rest), "{what}: only the app in its window at {x},{y}: {px:08x} (window {r:?})");
+        }
+    }
+    // the app and the tile's face are never seen over each other: the face comes only once the
+    // app has gone into the tile's plain box
+    assert!(plan.cover == 0 || plan.cover + plan.plain == 256, "{what}: the app under the face: {} {}", plan.cover, plan.plain);
+    // the tile's own pixels are nowhere beside the window
+    if plan.rect != (Rect { x: tile.x, y: tile.y, w: tile.w, h: tile.h }) {
+        assert!(plan.hole.is_some(), "{what}: the tile's place is the ground while the window is away");
+    }
+}
+
+fn swipe(tile: Tile, steps: u64, stride: i32, what: &str) -> usize {
+    let (home, app) = (home(), app());
+    let mut m = Motion::opened(1, tile, 0);
+    m.at_home = true;
+    m.ground = Some(GROUND);
+    let frame = 16_666_667u64;
+    m.grab(360, 1590, 0);
+    let mut dst = vec![0u32; W * H];
+    let mut frames = 0;
+    for k in 1..=steps {
+        m.moved(360, 1590 - k as i32 * stride, k * frame);
+        let plan = compose(&mut dst, &m, &app, &home);
+        check(&dst, &plan, &home, tile, &format!("{what}: held, frame {k}"));
+        frames += 1;
+    }
+    let at = steps * frame + 2_000_000;
+    m.release(at);
+    assert_eq!(m.goal, 0.0, "{what}: let go home");
+    let mut t = at;
+    for n in 1..=120 {
+        t += frame;
+        let done = m.advance(t);
+        let plan = compose(&mut dst, &m, &app, &home);
+        check(&dst, &plan, &home, tile, &format!("{what}: let go, frame {n}"));
+        let look = m.look(16);
+        let k = (look.rect.w as f32 / tile.w as f32).max(look.rect.h as f32 / tile.h as f32);
+        assert!(plan.cover + plan.plain == 0 || k <= 1.45 + 1e-3, "{what}: the face only on the last stretch: {} at {k}", plan.cover);
+        assert_eq!((plan.cover, plan.plain), home_face(tile, look.rect));
+        frames += 1;
+        if done {
+            // the last frame is the tile itself: Home at rest, all of it
+            assert_eq!(plan.rect, Rect { x: tile.x, y: tile.y, w: tile.w, h: tile.h }, "{what}");
+            assert_eq!(plan.cover, 256, "{what}");
+            assert!(dst == home, "{what}: the last frame is Home at rest, the tile in its place");
+            return frames;
+        }
+    }
+    panic!("{what}: never landed");
+}
+
+#[test]
+fn a_window_swiped_home_is_one_picture_of_the_app_over_home_at_rest() {
+    for (n, tile) in TILES.iter().enumerate() {
+        // a slow drag and a flick, each into every tile
+        let slow = swipe(*tile, 24, 30, &format!("tile {n}, slow"));
+        let flick = swipe(*tile, 6, 70, &format!("tile {n}, flick"));
+        assert!(slow > 24 && flick > 6);
+    }
+}
+
+#[test]
+fn a_window_sent_home_without_a_finger_is_the_app_alone_until_it_lands() {
+    // the band held for a second: os/shell.js close(), from rest
+    let (home, app) = (home(), app());
+    for (n, tile) in TILES.iter().enumerate() {
+        let mut m = Motion::closing(1, *tile, 0);
+        m.at_home = true;
+        m.ground = Some(GROUND);
+        let mut dst = vec![0u32; W * H];
+        let mut t = 0;
+        for f in 1..=120 {
+            t += 16_666_667;
+            let done = m.advance(t);
+            let plan = compose(&mut dst, &m, &app, &home);
+            check(&dst, &plan, &home, *tile, &format!("tile {n}, sent home, frame {f}"));
+            if done {
+                assert!(dst == home, "tile {n}: lands as the tile itself");
+                break;
+            }
+            assert!(f < 120);
+        }
+    }
+}
+
+/// The frames of a close as pictures, for the eye: with CLOSE_FRAMES set to a folder, and
+/// CLOSE_HOME and CLOSE_APP to raw 720 x 1600 0xAARRGGBB frames (little-endian), each frame of
+/// a swipe into the tile CLOSE_TILE ("x y w h") is written there as a PPM.
+#[test]
+#[ignore]
+fn close_frames_for_the_eye() {
+    let read = |var: &str| -> Option<Vec<u32>> {
+        let bytes = std::fs::read(std::env::var(var).ok()?).ok()?;
+        Some(bytes.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
+    };
+    let (Ok(out), Some(home), Some(app)) = (std::env::var("CLOSE_FRAMES"), read("CLOSE_HOME"), read("CLOSE_APP")) else { return };
+    let t: Vec<i32> = std::env::var("CLOSE_TILE").unwrap_or_default().split_whitespace().filter_map(|w| w.parse().ok()).collect();
+    let tile = Tile { x: t[0], y: t[1], w: t[2], h: t[3] };
+    let ground = home[(tile.y as usize - 4) * W + tile.x as usize + tile.w as usize / 2];
+    let mut m = Motion::opened(1, tile, 0);
+    m.at_home = true;
+    m.ground = Some(ground);
+    let frame = 16_666_667u64;
+    m.grab(360, 1590, 0);
+    let mut dst = vec![0u32; W * H];
+    let mut n = 0;
+    let mut write = |dst: &[u32], n: usize| {
+        let mut ppm = format!("P6 {W} {H} 255\n").into_bytes();
+        for p in dst {
+            ppm.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, *p as u8]);
+        }
+        std::fs::write(format!("{out}/close-{n:03}.ppm"), ppm).unwrap();
+    };
+    let say = |m: &Motion, n: usize| {
+        let l = m.look(16);
+        std::eprintln!("frame {n}: p {:.3} window {:?} cover {} plain {} hole {}", m.p, l.rect, l.cover, l.plain, l.hole.is_some());
+    };
+    for k in 1..=12u64 {
+        m.moved(360, 1590 - k as i32 * 45, k * frame);
+        compose(&mut dst, &m, &app, &home);
+        n += 1;
+        say(&m, n);
+        write(&dst, n);
+    }
+    let mut t = 12 * frame + 2_000_000;
+    m.release(t);
+    loop {
+        t += frame;
+        let done = m.advance(t);
+        compose(&mut dst, &m, &app, &home);
+        n += 1;
+        say(&m, n);
+        write(&dst, n);
+        if done || n > 80 {
+            break;
+        }
+    }
+}

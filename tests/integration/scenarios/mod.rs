@@ -4,6 +4,7 @@ mod audio;
 mod bluetooth;
 mod btservice;
 mod classic;
+mod closing;
 mod compositor;
 mod corewait;
 mod lifecycle;

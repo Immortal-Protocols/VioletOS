@@ -274,6 +274,44 @@ impl Landing {
     }
 }
 
+/// Home's surface is read by the runtime at any moment: round an application opening or closing
+/// over Home, and for the face of the tile it goes into (runtime/open/device.rs `render_motion`).
+/// Home drawn whole straight into it (the ground over everything first, then tile by tile: 50 to
+/// 85 ms on the phone) was seen half drawn there, its tiles missing or half there round the window
+/// and in its face (the owner, 9 December). So Home is drawn whole apart, into `apart` (a canvas
+/// of the screen's size, `glide::Stage::screen`), and only then put into the surface `c`, row by
+/// row and only where it changed: every row the runtime reads is Home as it was or as it is.
+/// `draw` draws what is within the rectangle it is given. The rows that changed.
+pub fn draw_apart(c: &mut Canvas, apart: &mut Canvas, r: Rect, draw: impl FnOnce(&mut Canvas, Rect)) -> u32 {
+    let r = r.intersect(c.bounds());
+    if r.is_empty() {
+        return 0;
+    }
+    if (apart.w, apart.h) != (c.w, c.h) {
+        // (no canvas apart: drawn in place, as it was)
+        draw(c, r);
+        return r.height() as u32;
+    }
+    apart.reset_clip();
+    draw(apart, r);
+    settle(c, apart, r)
+}
+
+/// The rows of `r` where `from` differs from `c`, put into `c`. How many.
+pub fn settle(c: &mut Canvas, from: &Canvas, r: Rect) -> u32 {
+    let r = r.intersect(c.bounds()).intersect(from.bounds());
+    let mut changed = 0;
+    for y in r.y0..r.y1 {
+        let at = y as usize * c.w;
+        let (a, b) = (at + r.x0 as usize, at + r.x1 as usize);
+        if c.px[a..b] != from.px[a..b] {
+            c.px[a..b].copy_from_slice(&from.px[a..b]);
+            changed += 1;
+        }
+    }
+    changed
+}
+
 /// `sprite` (the size of `rect`) into `out` at `rect`, `k` times its size about its middle,
 /// sampled between pixels; the rest of the box is `ground`.
 pub fn scaled(out: &mut Canvas, sprite: &Canvas, rect: Rect, k: f32, ground: u32) {
@@ -393,6 +431,81 @@ mod tests {
         assert_eq!(out.px[30 * 80 + 10], ground);
         assert_eq!(out.px[40 * 80 + 30], 0xffff_ffff);
         assert_eq!(out.px[29 * 80 + 10], 0xff00_0000);
+    }
+
+    /// Home drawn whole while a window closes over it: what the runtime may read from its surface
+    /// at any moment is never a half-drawn Home (the ground laid over everything first, the tiles
+    /// coming one by one), only Home as it was or as it is; unchanged, nothing is written.
+    #[test]
+    fn home_drawn_whole_under_a_window_is_never_seen_half_drawn() {
+        let _look = violet::faceplate::look::hold_worn();
+        let fonts = violet::Fonts::load();
+        let mut home = Home::new();
+        let listing: String = crate::ui::BUILT_IN.iter().map(|(n, t)| format!("{n}\t{t}\n")).collect();
+        let mut s = state(crate::ui::apps(&listing));
+        home.arrange(&s.apps);
+        let (w, h) = (violet::W, violet::H);
+        let all = Rect::new(0, 0, w as i32, h as i32);
+        // Home at rest, as its surface holds it while the app is in front
+        let mut surface = Canvas::new(w, h);
+        home.draw(&mut surface, &fonts, &s, all);
+        let rest = surface.px.to_vec();
+        // drawn whole again (the hand-over at the release): never into the surface itself, and
+        // with nothing changed, not one row of it is written
+        let mut apart = Canvas::new(w, h);
+        let at = surface.px.as_ptr() as usize;
+        let changed = draw_apart(&mut surface, &mut apart, all, |cv, r| {
+            assert_ne!(cv.px.as_ptr() as usize, at, "drawn apart, not in the surface the runtime reads");
+            home.draw(cv, &fonts, &s, r);
+        });
+        assert_eq!(changed, 0, "nothing changed: nothing written");
+        assert!(surface.px[..] == rest[..]);
+        // something changed (an app opened: its tile's lamp): only those rows, each whole
+        s.running.insert(s.apps[2].path());
+        let mut fresh = Canvas::new(w, h);
+        home.draw(&mut fresh, &fonts, &s, all);
+        let changed = draw_apart(&mut surface, &mut apart, all, |cv, r| home.draw(cv, &fonts, &s, r));
+        assert!(surface.px[..] == fresh.px[..], "Home as it is now");
+        let differ = (0..h).filter(|&y| rest[y * w..(y + 1) * w] != fresh.px[y * w..(y + 1) * w]).count() as u32;
+        assert_eq!(changed, differ, "only the rows that changed");
+        // one tile's rectangle alone (a landing cut short): nothing outside it touched
+        let r = home.tile_rect(1).unwrap();
+        let before = surface.px.to_vec();
+        s.running.clear();
+        draw_apart(&mut surface, &mut apart, r, |cv, r| home.draw(cv, &fonts, &s, r));
+        for y in 0..h {
+            for x in 0..w {
+                if !r.contains(x as i32, y as i32) {
+                    assert_eq!(surface.px[y * w + x], before[y * w + x]);
+                }
+            }
+        }
+    }
+
+    fn state(apps: Vec<crate::ui::App>) -> crate::ui::State {
+        crate::ui::State {
+            now: None,
+            apps,
+            running: Default::default(),
+            pressed: None,
+            launch_error: None,
+            notice: None,
+            can_lock: false,
+            shield: Default::default(),
+            wifi: crate::ui::WifiStatus::Off,
+            wifi_name: String::new(),
+            wifi_joining: false,
+            battery: -1,
+            charging: false,
+            listening: false,
+            agent: Default::default(),
+            setup: crate::ui::Setup::Ready,
+            anim_tick: 0,
+            row_scroll: [0; crate::ui::CATEGORY_COUNT],
+            sheet: None,
+            build: None,
+            built: None,
+        }
     }
 
     #[test]

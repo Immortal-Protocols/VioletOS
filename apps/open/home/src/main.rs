@@ -749,6 +749,18 @@ fn main() {
         home.draw(c, &fonts, s, all);
         show(c, screen, all, home, s);
     };
+    // Home drawn whole apart and put into its surface only where it changed, a row at a time
+    // (land.rs `draw_apart`): wherever an application may be opening or closing over it, which
+    // reads Home's surface at any moment (its hand-over to Home as a window is let go, a status
+    // that changed while it is behind)
+    let draw_settled = |c: &mut Canvas, s: &mut ui::State, home: &bento::Home, glance: &Option<Glance>, screen: &mut Screen, stage: &mut glide::Stage| {
+        s.now = glance.as_ref().and_then(|g| g.now());
+        let all = c.bounds();
+        let mut apart = stage.screen();
+        land::draw_apart(c, &mut apart, all, |cv, r| home.draw(cv, &fonts, s, r));
+        stage.keep_screen(apart);
+        show(c, screen, all, home, s);
+    };
     status(&mut s);
     build::show(s.build.as_ref());
     let mut installed=s.apps.clone();
@@ -1008,7 +1020,8 @@ fn main() {
                     home.draw_done(&mut c);
                     show(&mut c, &mut screen, all, &home, &s);
                 } else {
-                    draw(&mut c, &mut s, &home, &glance, &mut screen);
+                    // (the window let go is still on its way into its tile over Home)
+                    draw_settled(&mut c, &mut s, &home, &glance, &mut screen, &mut stage);
                     if std::mem::take(&mut install_arrival_pending) {
                         landing = land::Landing::install_arrival(&home, &s);
                     }
@@ -1028,7 +1041,14 @@ fn main() {
                 renaming = None;
                 resized = None;
                 rename_keys = false;
-                landing = None;
+                // (a tile still taking its landing is whole again in Home's surface, which the
+                // runtime shows round what is opening now: it stayed there smaller and sampled
+                // between its pixels, a soft square among the tiles until Home was shown again)
+                if let Some(l) = landing.take() {
+                    let mut apart = stage.screen();
+                    land::draw_apart(&mut c, &mut apart, l.rect, |cv, r| home.draw(cv, &fonts, &s, r));
+                    stage.keep_screen(apart);
+                }
                 press = None;
                 // something came in front: the runtime is told where every tile stands now, so
                 // that whatever it is goes back into its own tile as Home shows it (land.rs)
@@ -1069,7 +1089,7 @@ fn main() {
                         drop_still(&mut flat, &mut stage);
                         drop_still(&mut was_flat, &mut stage);
                     } else if !home.searching && s.sheet.is_none() {
-                        draw(&mut c, &mut s, &home, &glance, &mut screen);
+                        draw_settled(&mut c, &mut s, &home, &glance, &mut screen, &mut stage);
                         if drag.is_none() && std::mem::take(&mut install_arrival_pending) {
                             landing = land::Landing::install_arrival(&home, &s);
                         }
@@ -2856,7 +2876,8 @@ fn main() {
                     home.still = false;
                     show(&mut c, &mut screen, band, &home, &s);
                 } else {
-                    draw(&mut c, &mut s, &home, &glance, &mut screen);
+                    // (behind an application, or under one closing over it)
+                    draw_settled(&mut c, &mut s, &home, &glance, &mut screen, &mut stage);
                 }
                 // (a tile still taking its landing is drawn at its size of the moment again)
                 if let Some(l) = landing.as_mut() {

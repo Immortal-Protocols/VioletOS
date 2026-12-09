@@ -9,7 +9,8 @@
 //! window is small, from that frame made half size by `halve`), so its text and lines move
 //! smoothly with it instead of jumping a pixel from frame to frame as nearest sampling made
 //! them (the owner, 4 December: "we still have pixel shift"); at its own size it is copied.
-//! The tile's face is laid over it by `cover`.
+//! The tile's face is laid over it by `cover`; going home the app goes first into the tile's
+//! plain box (`plain`, its tone `box_tone`), never under the face's name and picture.
 pub const W: usize = 720;
 pub const H: usize = 1600;
 /// The half-size frame: `halve` makes it, `draw` samples it.
@@ -47,6 +48,10 @@ pub struct Plan {
     pub corner: i32,
     /// The face over the app, 0 to 256 (256: the face alone).
     pub cover: u32,
+    /// The tile's plain box between the app and the face, 0 to 256 (a closing: the app goes
+    /// into the box's tone before the tile's name and picture come, so the two are never seen
+    /// over each other). The app's share is what `cover` and `plain` leave.
+    pub plain: u32,
     /// How much of Home's light is kept round the window, in 32nds.
     pub keep: u32,
     /// The tile's place on Home, and Home's ground to fill it with.
@@ -200,6 +205,29 @@ fn home_span<F: Frame + ?Sized>(home: &F, row: &mut [u32], y: usize, x0: usize, 
     }
 }
 
+/// The tone of the tile's own box: the commonest of 49 points inside it (a tile is its box
+/// with a name and a picture on it), read from Home's frame.
+pub fn box_tone<F: Frame + ?Sized>(home: &F, tile: Rect) -> u32 {
+    let mut seen = [(0u32, 0u32); 49];
+    let mut kinds = 0;
+    let mut px = [0u32; 1];
+    for j in 1..=7 {
+        for i in 1..=7 {
+            let x = (tile.x + tile.w * i / 8).clamp(0, W as i32 - 1) as usize;
+            let y = (tile.y + tile.h * j / 8).clamp(0, H as i32 - 1) as usize;
+            home.read(y, x, &mut px);
+            match seen[..kinds].iter_mut().find(|(c, _)| *c == px[0]) {
+                Some((_, n)) => *n += 1,
+                None => {
+                    seen[kinds] = (px[0], 1);
+                    kinds += 1;
+                }
+            }
+        }
+    }
+    seen[..kinds].iter().max_by_key(|(_, n)| *n).map_or(0xff00_0000, |(c, _)| *c | 0xff00_0000)
+}
+
 /// Draw one frame into `dst` (W x H). `app`: the app's frame, None before it has drawn (the face
 /// alone); `small`: its half-size frame, when made; `face_row`: the tile's row the face shows at
 /// a row of the window.
@@ -219,6 +247,9 @@ pub fn draw<A: Frame + ?Sized, B: Frame + ?Sized>(
     let start = r.x.clamp(0, wi);
     let end = (r.x + r.w).clamp(start, wi);
     let cover = if app.is_none() { 256 } else { plan.cover.min(256) };
+    let plain = if app.is_none() { 0 } else { plan.plain.min(256 - cover) };
+    // (the box's tone, its share of a pixel weighed once for the frame)
+    let tone = if plain > 0 { box_tone(home, tile) } else { 0 };
     let keep = plan.keep.min(32);
     let hole = plan.hole.map(|(h, g)| (h, dim(g, keep)));
     // What is under the window in place is its face: darkened as what is round it, or the window
@@ -248,7 +279,7 @@ pub fn draw<A: Frame + ?Sized, B: Frame + ?Sized>(
     }
     // At the beginning of a swipe, most adjacent output pixels sample adjacent source pixels:
     // those runs are found once per frame and each row copied in runs.
-    let bulk = cover == 0 && !smooth && r.w >= wi * 7 / 8;
+    let bulk = cover == 0 && plain == 0 && !smooth && r.w >= wi * 7 / 8;
     let mut run_end = [0u16; W];
     if bulk {
         for x in (start as usize..end as usize).rev() {
@@ -367,7 +398,7 @@ pub fn draw<A: Frame + ?Sized, B: Frame + ?Sized>(
                 app_samples[c]
             }
         };
-        if cover == 0 {
+        if cover == 0 && plain == 0 {
             for x in left..right {
                 row[x] = pixel(x);
             }
@@ -382,15 +413,18 @@ pub fn draw<A: Frame + ?Sized, B: Frame + ?Sized>(
                 }
             }
         } else {
-            let inv = 256 - cover;
-            // (the face's weight takes its darkening with it: one pass)
+            let inv = 256 - cover - plain;
+            // (the face's weight takes its darkening with it: one pass; the box's share is the
+            // same for every pixel)
             let fw = cover * face_keep / 32;
+            let (trb, tg) = ((tone & 0x00ff_00ff) * plain, (tone & 0x0000_ff00) * plain);
             for x in left..right {
                 let p = pixel(x);
-                let face = face_samples[cover_x[x] as usize];
+                // (no face yet: its samples are not read, and weigh nothing)
+                let face = if cover > 0 { face_samples[cover_x[x] as usize] } else { 0 };
                 // The two eight-bit channels have a gap for each weighted sum.
-                let rb = (((face & 0x00ff_00ff) * fw + (p & 0x00ff_00ff) * inv) >> 8) & 0x00ff_00ff;
-                let g = (((face & 0x0000_ff00) * fw + (p & 0x0000_ff00) * inv) >> 8) & 0x0000_ff00;
+                let rb = (((face & 0x00ff_00ff) * fw + (p & 0x00ff_00ff) * inv + trb) >> 8) & 0x00ff_00ff;
+                let g = (((face & 0x0000_ff00) * fw + (p & 0x0000_ff00) * inv + tg) >> 8) & 0x0000_ff00;
                 row[x] = 0xff00_0000 | rb | g;
             }
         }
@@ -406,7 +440,7 @@ mod tests {
         (0..W * H).map(|i| 0xff00_0000 | ((i as u32).wrapping_mul(2_654_435_761).wrapping_add(seed) & 0x00ff_ffff)).collect()
     }
     fn plan(rect: Rect) -> Plan {
-        Plan { rect, tile: Rect { x: 24, y: 700, w: 328, h: 330 }, corner: 0, cover: 0, keep: 32, hole: None, in_place: false, over: false, band: 0, small: false }
+        Plan { rect, tile: Rect { x: 24, y: 700, w: 328, h: 330 }, corner: 0, cover: 0, plain: 0, keep: 32, hole: None, in_place: false, over: false, band: 0, small: false }
     }
 
     #[test]
@@ -517,6 +551,36 @@ mod tests {
         let mut a = vec![0u32; W * H];
         draw(&mut a, &Plan { cover: 0, ..plan(rect) }, None::<&[u32]>, &home[..], None, |y| y);
         assert!(a == home);
+    }
+
+    /// Going home the app goes into the tile's plain box, and the face comes out of the box: the
+    /// app is never under the face (9 December: Settings' name twice, offset, as it closed).
+    #[test]
+    fn the_app_goes_into_the_tiles_box_before_its_face_comes() {
+        let tile = Rect { x: 24, y: 700, w: 328, h: 330 };
+        // Home: the ground, the tile's box in its tone with a name on it; the app: blue 0xaa
+        let tone = 0xffef_efef;
+        let mut home = vec![0xffff_ffffu32; W * H];
+        for y in tile.y..tile.y + tile.h {
+            for x in tile.x..tile.x + tile.w {
+                let name = y < tile.y + 40 && x < tile.x + 120 && (x + y) % 3 == 0;
+                home[y as usize * W + x as usize] = if name { 0xff30_3030 } else { tone };
+            }
+        }
+        assert_eq!(box_tone(&home[..], tile), tone);
+        let app: Vec<u32> = (0..W * H).map(|i| 0xff00_0000 | ((i as u32 * 7) & 0xff) << 16 | 0xaa).collect();
+        let rect = Rect { x: 20, y: 690, w: 340, h: 350 };
+        let mut dst = vec![0u32; W * H];
+        let at = |d: &[u32]| d[(rect.y + 100) as usize * W + (rect.x + 100) as usize];
+        // all the box: its tone, nothing of the app nor the face
+        draw(&mut dst, &Plan { cover: 0, plain: 256, ..plan(rect) }, Some(&app[..]), &home[..], None, |y| y);
+        assert!((rect.y..rect.y + rect.h).all(|y| (rect.x..rect.x + rect.w).all(|x| dst[y as usize * W + x as usize] == tone)));
+        // half the box, half the app: the app's blue goes toward the box's
+        draw(&mut dst, &Plan { cover: 0, plain: 128, ..plan(rect) }, Some(&app[..]), &home[..], None, |y| y);
+        assert_eq!(at(&dst) & 0xff, (0xaa + 0xef) / 2);
+        // the face out of the box: what is not the name is the box's tone exactly
+        draw(&mut dst, &Plan { cover: 128, plain: 128, ..plan(tile) }, Some(&app[..]), &home[..], None, |y| y);
+        assert_eq!(dst[(tile.y + 200) as usize * W + (tile.x + 200) as usize], tone, "no app under the face");
     }
 
     #[test]

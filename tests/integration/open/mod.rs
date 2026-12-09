@@ -36,6 +36,8 @@ macro_rules! shipped {
 shipped! {
     abi = "../../../runtime/open/abi.rs";
     app_motion = "../../../runtime/open/app_motion.rs";
+    // How an opening or closing is drawn over Home (scenarios/closing.rs).
+    motion_draw = "../../../runtime/open/motion_draw.rs";
     // The serve loop's cost report (the `loop` command).
     meter = "../../../runtime/open/meter.rs";
     // Which waiting threads a pass looks at.
