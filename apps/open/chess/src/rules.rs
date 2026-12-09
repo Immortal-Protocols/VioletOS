@@ -234,6 +234,14 @@ impl Position {
     pub fn of(board: &str, turn: i8) -> Self {
         Self { board: board.as_bytes().try_into().expect("64 squares"), turn, castle: 0, ep: None }
     }
+
+    /// A position as chess.js keeps one: the board, the side to move, castling as `KQkq` (any
+    /// of them), the square that may be taken in passing.
+    #[cfg(test)]
+    pub fn of_parts(board: &str, turn: i8, castle: &str, ep: Option<usize>) -> Self {
+        let castle = castle.bytes().map(|c| match c { b'K' => 1, b'Q' => 2, b'k' => 4, b'q' => 8, _ => 0 }).sum();
+        Self { board: board.as_bytes().try_into().expect("64 squares"), turn, castle, ep }
+    }
     pub fn play(&self, m: Move, promotion: u8) -> Self {
         let mut next = self.clone();
         let c = next.board[m.from];

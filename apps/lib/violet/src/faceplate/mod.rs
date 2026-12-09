@@ -2,6 +2,7 @@
 //! Colours, type sizes and corners are those of the look in use (look.rs), never constants:
 //! `g()` gives the roles of the ground, `b()` those of a box, `t()` the text styles.
 pub mod art;
+pub mod back;
 /// (9 Dec) the build on Home: what the agent tells Home of the Mac's build (`agent.build`).
 pub mod building;
 pub mod colours;
@@ -24,6 +25,8 @@ pub mod studio;
 pub mod ring;
 pub mod themes;
 pub mod tokens;
+/// (9 Dec) Home's picture, handed to the agent for the first run's card over it (os/pairsheet.js).
+pub mod under;
 pub mod voice;
 /// Round 23: the soft edge at the top of a scrolling window (`fp-screen window`).
 pub mod window;

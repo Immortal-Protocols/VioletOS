@@ -1,10 +1,11 @@
-//! An application swiped home, frame by frame, composed as the phone composes it: the runtime's
-//! movement (runtime/open/app_motion.rs) read into a plan as device.rs `render_motion` reads it,
-//! and drawn by runtime/open/motion_draw.rs over Home's frame. The owner, 8 and 9 December:
-//! closing Settings showed its name twice, offset, its gear twice at two sizes, and Home's tiles
-//! half drawn at the window's edges, "a clone of the other app". Every frame must be one picture
-//! of the app, in its window, over Home at rest, with the tile's place Home's ground while the
-//! window is away; the tile's face only on the last stretch, and the last frame the tile itself.
+//! An application swiped home, or opened from its tile, frame by frame, composed as the phone
+//! composes it: the runtime's movement (runtime/open/app_motion.rs) read into a plan as device.rs
+//! `render_motion` reads it, and drawn by runtime/open/motion_draw.rs over Home's frame. The
+//! owner, 8 and 9 December: closing Settings showed its name twice, offset, its gear twice at two
+//! sizes, and Home's tiles half drawn at the window's edges, "a clone of the other app"; an
+//! opening drew the same twice. Every frame must be one picture at a time in the window (the
+//! tile's face, its plain box, or the app) over Home at rest, with the tile's place Home's ground
+//! while the window is away; closing ends as the tile itself, opening as the app itself.
 use crate::open::app_motion::{home_face, Motion, Tile};
 use crate::open::motion_draw::{draw, Plan, Rect, H, W};
 
@@ -22,11 +23,19 @@ const TILES: [Tile; 4] = [
     Tile { x: 368, y: 1100, w: 160, h: 160 },
 ];
 
+/// Studio's tiles are 23 round (46 device px), and Home says so in its list (land.rs `list`).
+const CORNER: i32 = 46;
+
 fn home() -> Vec<u32> {
     let mut px = vec![GROUND; W * H];
     for (n, t) in TILES.iter().enumerate() {
         for y in t.y.max(0)..(t.y + t.h).min(H as i32) {
             for x in t.x..t.x + t.w {
+                // (round corners: the ground outside them)
+                let (dx, dy) = ((x - t.x).min(t.x + t.w - 1 - x), (y - t.y).min(t.y + t.h - 1 - y));
+                if dx < CORNER && dy < CORNER && (CORNER - dx).pow(2) + (CORNER - dy).pow(2) > CORNER * CORNER {
+                    continue;
+                }
                 // every tile its own pattern (its name, its picture)
                 let v = ((x * 7 + y * 13 + n as i32 * 61) & 0xff) as u32;
                 px[y as usize * W + x as usize] = 0xff00_0000 | (v << 16) | ((n as u32 * 40) << 8) | 0x55;
@@ -42,7 +51,13 @@ fn app() -> Vec<u32> {
 
 /// One frame as render_motion draws it (Display's band rows are its own: none here).
 fn compose(dst: &mut [u32], m: &Motion, app: &[u32], home: &[u32]) -> Plan {
-    let look = m.look(16);
+    compose_with(dst, m, Some(app), home)
+}
+
+/// `compose`, the app's frame there or not yet (a cold app).
+fn compose_with(dst: &mut [u32], m: &Motion, app: Option<&[u32]>, home: &[u32]) -> Plan {
+    // (the tile's corner as device.rs reads it from Home's list)
+    let look = m.look(m.corner.unwrap_or(16));
     let rect = |t: Tile| Rect { x: t.x, y: t.y, w: t.w, h: t.h };
     let plan = Plan {
         rect: rect(look.rect),
@@ -57,7 +72,7 @@ fn compose(dst: &mut [u32], m: &Motion, app: &[u32], home: &[u32]) -> Plan {
         band: 0,
         small: look.small,
     };
-    draw(dst, &plan, Some(app), home, None, |y| m.tile.face_row(look.rect, y));
+    draw(dst, &plan, app, home, None, |y| m.tile.face_row(look.rect, y));
     plan
 }
 
@@ -90,6 +105,10 @@ fn check(dst: &[u32], plan: &Plan, home: &[u32], tile: Tile, what: &str) {
         if plan.cover == 0 && plan.plain == 0 {
             assert!(from_app || (in_corner && px == rest), "{what}: only the app in its window at {x},{y}: {px:08x} (window {r:?})");
         }
+        // the face (with or without the box): nothing of the app in it, the tile's alone
+        if plan.cover > 0 && !in_corner {
+            assert_eq!(px & 0xff, 0x55, "{what}: the face and the app over each other at {x},{y}: {px:08x} ({} {})", plan.cover, plain_of(plan));
+        }
     }
     // the app and the tile's face are never seen over each other: the face comes only once the
     // app has gone into the tile's plain box
@@ -100,11 +119,16 @@ fn check(dst: &[u32], plan: &Plan, home: &[u32], tile: Tile, what: &str) {
     }
 }
 
+fn plain_of(plan: &Plan) -> u32 {
+    plan.plain
+}
+
 fn swipe(tile: Tile, steps: u64, stride: i32, what: &str) -> usize {
     let (home, app) = (home(), app());
     let mut m = Motion::opened(1, tile, 0);
     m.at_home = true;
     m.ground = Some(GROUND);
+    m.corner = Some(CORNER);
     let frame = 16_666_667u64;
     m.grab(360, 1590, 0);
     let mut dst = vec![0u32; W * H];
@@ -117,6 +141,7 @@ fn swipe(tile: Tile, steps: u64, stride: i32, what: &str) -> usize {
     }
     let at = steps * frame + 2_000_000;
     m.release(at);
+    let mut corners = Vec::new();
     assert_eq!(m.goal, 0.0, "{what}: let go home");
     let mut t = at;
     for n in 1..=120 {
@@ -124,12 +149,16 @@ fn swipe(tile: Tile, steps: u64, stride: i32, what: &str) -> usize {
         let done = m.advance(t);
         let plan = compose(&mut dst, &m, &app, &home);
         check(&dst, &plan, &home, tile, &format!("{what}: let go, frame {n}"));
+        corners.push(plan.corner);
         let look = m.look(16);
         let k = (look.rect.w as f32 / tile.w as f32).max(look.rect.h as f32 / tile.h as f32);
         assert!(plan.cover + plan.plain == 0 || k <= 1.45 + 1e-3, "{what}: the face only on the last stretch: {} at {k}", plan.cover);
         assert_eq!((plan.cover, plan.plain), home_face(tile, look.rect));
         frames += 1;
         if done {
+            // the corner goes from the glass's to the tile's own with the size, never at once
+            assert!(corners.windows(2).all(|w| (w[1] - w[0]).abs() <= 2), "{what}: corners {corners:?}");
+            assert_eq!(plan.corner, CORNER, "{what}: in its tile, the tile's own corner");
             // the last frame is the tile itself: Home at rest, all of it
             assert_eq!(plan.rect, Rect { x: tile.x, y: tile.y, w: tile.w, h: tile.h }, "{what}");
             assert_eq!(plan.cover, 256, "{what}");
@@ -158,6 +187,7 @@ fn a_window_sent_home_without_a_finger_is_the_app_alone_until_it_lands() {
         let mut m = Motion::closing(1, *tile, 0);
         m.at_home = true;
         m.ground = Some(GROUND);
+        m.corner = Some(CORNER);
         let mut dst = vec![0u32; W * H];
         let mut t = 0;
         for f in 1..=120 {
@@ -171,6 +201,63 @@ fn a_window_sent_home_without_a_finger_is_the_app_alone_until_it_lands() {
             }
             assert!(f < 120);
         }
+    }
+}
+
+/// A tap's opening: `cold` frames before the app has drawn its first. Each frame checked as a
+/// close's; the shares go face, box, app and never back; the app comes out of the box, never at
+/// once, however late it drew; the last frame is the app itself.
+fn tap_open(tile: Tile, cold: u64, what: &str) {
+    let (home, app) = (home(), app());
+    let mut m = Motion::opening(1, tile, 0);
+    m.at_home = true;
+    m.ground = Some(GROUND);
+    m.corner = Some(CORNER);
+    let mut dst = vec![0u32; W * H];
+    let (mut t, mut last) = (0u64, (256u32, 0u32, 0u32));
+    let mut corner = CORNER;
+    for f in 1..=120u64 {
+        t += 16_666_667;
+        let ready = f > cold;
+        // (as device.rs motion_tick: whether the app has a frame, then the movement on)
+        m.surface(ready);
+        let done = m.advance(t);
+        let plan = compose_with(&mut dst, &m, ready.then_some(&app[..]), &home);
+        let what = format!("{what}, frame {f}");
+        check(&dst, &plan, &home, tile, &what);
+        let shares = (plan.cover, plan.plain, 256 - plan.cover - plan.plain);
+        // the corner from the tile's own to the glass's with the size, never at once (none at
+        // full size: the app at rest is not cut, and the glass rounds it as much)
+        if f == 1 {
+            assert!(plan.corner >= CORNER && plan.corner <= CORNER + 2, "{what}: from the tile's own corner: {}", plan.corner);
+        } else if !done {
+            assert!((plan.corner - corner).abs() <= 2, "{what}: corner {corner} then {}", plan.corner);
+        } else {
+            assert_eq!(plan.corner, 0);
+        }
+        corner = plan.corner;
+        if !ready {
+            assert_eq!(shares.2, 0, "{what}: no app before it has drawn: {shares:?}");
+        }
+        assert!(shares.0 <= last.0 && shares.2 >= last.2, "{what}: face, box, app, never back: {last:?} then {shares:?}");
+        assert!(shares.2 <= last.2 + 192, "{what}: the app comes out of the box, never at once: {last:?} then {shares:?}");
+        last = shares;
+        if done {
+            assert_eq!(shares, (0, 0, 256), "{what}");
+            assert!(dst == app, "{what}: the last frame is the app itself");
+            return;
+        }
+    }
+    panic!("{what}: never opened");
+}
+
+#[test]
+fn a_tap_opens_out_of_the_tile_one_picture_at_a_time() {
+    for (n, tile) in TILES.iter().enumerate() {
+        tap_open(*tile, 0, &format!("tile {n}, warm"));
+        // a cold app: its first frame after two frames, and after the window has grown far
+        tap_open(*tile, 2, &format!("tile {n}, first frame late"));
+        tap_open(*tile, 14, &format!("tile {n}, first frame very late"));
     }
 }
 
@@ -206,6 +293,25 @@ fn close_frames_for_the_eye() {
         let l = m.look(16);
         std::eprintln!("frame {n}: p {:.3} window {:?} cover {} plain {} hole {}", m.p, l.rect, l.cover, l.plain, l.hole.is_some());
     };
+    // (CLOSE_OPEN set: a tap's opening out of the tile instead)
+    if std::env::var("CLOSE_OPEN").is_ok() {
+        let mut m = Motion::opening(1, tile, 0);
+        m.at_home = true;
+        m.ground = Some(ground);
+        let mut t = 0;
+        loop {
+            t += frame;
+            m.surface(true);
+            let done = m.advance(t);
+            compose(&mut dst, &m, &app, &home);
+            n += 1;
+            say(&m, n);
+            write(&dst, n);
+            if done || n > 60 {
+                return;
+            }
+        }
+    }
     for k in 1..=12u64 {
         m.moved(360, 1590 - k as i32 * 45, k * frame);
         compose(&mut dst, &m, &app, &home);

@@ -902,8 +902,9 @@ impl Store {
                 return Target::PageAsk;
             }
         }
-        // the strip at the left edge draws the page back (os/pane.js, the grip)
-        if x < space::S20 {
+        // the strip at the left edge draws the page back (os/pane.js, the grip; a tenth of the
+        // width, iOS's, since 9 Dec: fp::back::edge)
+        if x < fp::back::edge() {
             return Target::PageGrip;
         }
         Target::PageBody
@@ -1552,13 +1553,14 @@ impl Store {
                     return true;
                 }
                 if down.target == Target::PageGrip {
-                    // let go: the page leaves if where its momentum points is past half the screen
+                    // let go: the page leaves on iOS's rule (9 Dec, faceplate interactions.swipeBack,
+                    // fp::back: where it is + 0.35 s of its speed and acceleration past half the width)
                     let velocity = down.speed().0;
-                    let gone = self.page.as_ref().is_some_and(|p| p.at.value + springs::project(velocity, gesture::DECELERATION_FAST) > W * interactions::push::DISMISS);
+                    let (gone, thrown) = self.page.as_ref().map_or((false, velocity), |p| fp::back::release(&down.trail, p.at.value / W, W));
                     if gone {
                         // let go far enough: the page goes (pane.js)
                         fp::feel::haptic("tick");
-                        self.close_page(velocity);
+                        self.close_page(thrown);
                     } else if let Some(page) = self.page.as_mut() {
                         page.send(0.0, velocity);
                     }
@@ -2227,11 +2229,15 @@ impl Store {
             page.content = reach;
         }
         let shift = ((cv.w - off) as f32 * interactions::push::UNDER).round() as usize;
+        let shade = fp::back::Shade::new(off, cv.w);
         for row in 0..cv.h.min(shot.h) {
             let (to, from) = (row * cv.w, row * shot.w);
             if shift > 0 {
                 cv.px.copy_within(to + shift..to + shift + off, to);
             }
+            // (9 Dec) dimmed, with the page's shadow, as iOS (fp::back::Shade): the store is
+            // drawn anew each frame, so it is shaded once
+            shade.row(&mut cv.px[to..to + off]);
             cv.px[to + off..to + cv.w].copy_from_slice(&shot.px[from..from + cv.w - off]);
         }
         self.shot = Some(shot);

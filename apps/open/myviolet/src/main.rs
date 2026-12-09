@@ -959,10 +959,15 @@ impl Drag {
         if self.caught && !self.moved {
             return (false, 0.0);
         }
-        let (vx, vy) = self.trail.velocity();
-        let speed = if self.down { vy } else { vx };
-        let size = if self.down { violet::H } else { violet::W } as f32 / SCALE;
-        (at / SCALE + project(speed, gesture::DECELERATION_FAST) > size * push::DISMISS, speed)
+        let vy = self.trail.velocity().1;
+        if !self.down {
+            // (9 Dec) a page from the right: iOS's rule (faceplate interactions.swipeBack,
+            // violet::faceplate::back)
+            let w = violet::W as f32 / SCALE;
+            return violet::faceplate::back::release(&self.trail, at / SCALE / w, w);
+        }
+        let size = violet::H as f32 / SCALE;
+        (at / SCALE + project(vy, gesture::DECELERATION_FAST) > size * push::DISMISS, vy)
     }
 }
 
@@ -989,7 +994,7 @@ impl Slide {
     }
     fn catch(&mut self, lx: f32, ly: f32) -> Option<f32> {
         let edge = self.x.value / SCALE;
-        let inside = if self.down { ly >= edge && ly < edge + 96.0 } else { lx >= edge && lx < edge + gesture::EDGE_WIDTH };
+        let inside = if self.down { ly >= edge && ly < edge + 96.0 } else { lx >= edge && lx < edge + violet::faceplate::back::edge() };
         (self.on_top && inside).then(|| {
             self.x.set(self.x.value);
             self.x.value
@@ -1009,9 +1014,12 @@ fn compose(c: &mut Canvas, page: &Canvas, under: &Canvas, split: f32, down: bool
     }
     let split = (split.round().max(0.0) as usize).min(w);
     let shift = ((w - split) as f32 * violet::faceplate::interactions::push::UNDER).round() as usize;
+    // (9 Dec) the page under it dimmed and the shadow at the edge, as iOS (fp::back::Shade),
+    // in the same pass as the copy
+    let shade = violet::faceplate::back::Shade::new(split, w);
     for y in 0..h {
         let row = y * w;
-        c.px[row..row + split].copy_from_slice(&under.px[row + shift..row + shift + split]);
+        shade.copy(&mut c.px[row..row + split], &under.px[row + shift..row + shift + split]);
         c.px[row + split..row + w].copy_from_slice(&page.px[row..row + w - split]);
     }
 }
@@ -1136,7 +1144,7 @@ fn main() {
                 let sheet = app.scr().sheet();
                 if e.kind == TOUCH_DOWN {
                     drag = Drag::default();
-                    let grip = if sheet { ly < 96.0 } else { lx < gesture::EDGE_WIDTH };
+                    let grip = if sheet { ly < 96.0 } else { lx < violet::faceplate::back::edge() };
                     match slide.as_mut() {
                         Some(s) if deep => {
                             if let Some(x) = s.catch(lx, ly) {

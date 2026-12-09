@@ -51,9 +51,34 @@ fn pitch() -> i32 {
 fn rows_h(rows: usize) -> i32 {
     (rows as i32 * pitch() - (pitch() - row_h())).max(0)
 }
-pub fn scan_rect(count: usize) -> Rect {
+/// Scan again, under the list (in Studio it scrolls with the page: `scroll` device px).
+pub fn scan_rect(count: usize, scroll: i32) -> Rect {
+    if studio::on() {
+        let y = list_top() + if count == 0 { px(studio::LINE) } else { rows_h(count) } + px(layout::STACK_LG) - scroll;
+        return Rect::new(px(studio::X), y, px(studio::X + studio::W), y + px(studio::ROW));
+    }
     let y = (list_top() + rows_h(count.max(1))).min(LIST_BOTTOM) + px(layout::STACK_LG);
     Rect::new(px(layout::MARGIN), y, px(layout::MARGIN + FULL), y + row_h())
+}
+
+/// (9 Dec, the owner: "weird edges at the top of the scrolling like in Settings › Wi-Fi") Where
+/// the list page's rows can be seen and touched, in the panel's pixels. In Studio the whole page
+/// scrolls as every Settings page does (faceplate owner-settings-wifi: the Wi-Fi row, "Networks",
+/// the networks and Scan again move together under the name, cut round at the window's top, soft
+/// at its foot); nothing stands still over the networks, so no row is cut straight under
+/// "Networks". Else the networks alone scroll in their window.
+pub fn window() -> (i32, i32) {
+    if studio::on() {
+        (px(studio::PAGE_TOP), px(fp::tokens::device::HANDSET.height - studio::PAGE_FOOT))
+    } else {
+        (list_top(), LIST_BOTTOM)
+    }
+}
+
+/// (Studio) The Wi-Fi row at the top of the page, scrolled `scroll` device px.
+pub fn state_rect(scroll: i32) -> Rect {
+    let y = px(window_top()) - scroll;
+    Rect::new(px(studio::X), y, px(studio::X + studio::W), y + px(studio::ROW_TWO))
 }
 // The password page: the field, the line under it (its own part), Show, and Connect, 2 apart
 // as the parts of a sheet are.
@@ -140,6 +165,10 @@ pub enum Hit {
     Disconnect,
     Forget,
     Field(usize),
+    /// (Studio) The Wi-Fi row's switch: the radio stays on, and the row says so.
+    Switch,
+    /// (Studio) The password card's Cancel.
+    Cancel,
 }
 
 pub struct View<'a> {
@@ -184,6 +213,11 @@ pub fn row_rect(i: usize, scroll: i32) -> Rect {
 }
 
 pub fn max_scroll(rows: usize) -> i32 {
+    if studio::on() {
+        // the page's foot: Scan again, then 32 (as a Settings page ends)
+        let (top, bottom) = window();
+        return (scan_rect(rows, 0).y1 + px(32.0) - top - (bottom - top)).max(0);
+    }
     (rows_h(rows) - (LIST_BOTTOM - list_top())).max(0)
 }
 
@@ -222,7 +256,9 @@ thread_local! { static TYPE: Typography = Typography::load(); }
 pub fn draw(c: &mut Canvas, f: &Fonts, v: &View) {
     parts::ground(c);
     TYPE.with(|t| match v.page {
+        Page::List if studio::on() => list_studio(c, t, v),
         Page::List => list(c, t, v),
+        Page::Password { net, text, show, error } if studio::on() => password_studio(c, t, f, v, net, text, *show, error.as_deref()),
         Page::Password { net, text, show, error } => password(c, t, f, v, net, text, *show, error.as_deref()),
         Page::Enterprise { net, form, error } => enterprise(c, t, f, v, net, form, error.as_deref()),
         Page::Details { net } => details(c, t, v, net),
@@ -235,8 +271,99 @@ fn head(c: &mut Canvas, f: &Typography, v: &View, title: &str) {
 
 /// A row's value at the left of its lamp (the row has no value of its own then).
 fn value_by_lamp(c: &mut Canvas, f: &Typography, top: f32, h: f32, value: &str) {
-    let right = if studio::on() { studio::X + studio::W - 26.0 } else { layout::MARGIN + FULL - layout::PAD_LG } - size::LAMP_MD - space::S12;
+    // (in Studio no lamp stands at the right: the value ends where a row's words end, 26 in)
+    let right = if studio::on() { studio::X + studio::W - 26.0 } else { layout::MARGIN + FULL - layout::PAD_LG - size::LAMP_MD - space::S12 };
     f.label_end(c, fp::t().label, value, right, top + (h - fp::t().label.line) / 2.0, fp::b().ink_2);
+}
+
+/// What the Wi-Fi row says under its name: the joined network, or what is going on.
+fn status<'a>(v: &'a View) -> &'a str {
+    if let Some(message) = v.message {
+        message
+    } else if v.busy == Some("leaving") {
+        "Disconnecting\u{2026}"
+    } else if v.joining.is_some() {
+        "Connecting\u{2026}"
+    } else if v.hosting {
+        "Phone internet"
+    } else if v.state.connected != 0 {
+        if v.connected_name.is_empty() { "Connected" } else { &v.connected_name }
+    } else {
+        "Not connected"
+    }
+}
+
+/// The networks as rows: the lock (or the open wave), the name, what it is, a check on the one joined.
+fn network_rows(v: &View) -> Vec<Row> {
+    v.nets
+        .iter()
+        .map(|net| {
+            let joined = v.state.is_joined(net);
+            let joining = v.joining == Some(net.id);
+            let no = net.security == Security::Other;
+            let word = if joined {
+                "connected"
+            } else if joining {
+                "joining\u{2026}"
+            } else if no {
+                "not supported"
+            } else if v.is_saved(&net.ssid) {
+                "saved"
+            } else if net.security == Security::Open {
+                "open"
+            } else {
+                "secured"
+            };
+            let trail = if joined { Trail::Check(true) } else if joining { Trail::Check(false) } else { Trail::Chevron };
+            let row = Row::new(net.name()).icon(if net.security == Security::Open { "wifi" } else { "lock" }).value(word).trail(trail);
+            Row { disabled: no, ..row }
+        })
+        .collect()
+}
+
+/// (9 Dec, faceplate owner-settings-wifi) The list page in Studio: one page that scrolls under
+/// the name, as every page of Settings: the Wi-Fi row (its switch on: the radio stays on), 24,
+/// "Networks" over the networks (or one soft line when there are none), 24, Scan again; cut
+/// round where it meets the window's top, soft over its foot (fp::studio::foot_edge).
+fn list_studio(c: &mut Canvas, f: &Typography, v: &View) {
+    head(c, f, v, "Wi-Fi");
+    let (top, bottom) = window();
+    let (top, bottom) = (top as f32 / fp::SCALE, bottom as f32 / fp::SCALE);
+    let clip = c.clip();
+    c.set_clip(clip.intersect(fp::bounds(0.0, top, fp::tokens::device::HANDSET.width, bottom - top)));
+    let pressed = v.pressed;
+    // (the boxes are drawn where the scroll puts them, the words moved with them: Canvas::shifted)
+    let off = v.scroll as f32 / fp::SCALE;
+    c.shifted(-v.scroll, |c| {
+        studio::list(c, f, top - off, None, &[Row::new("Wi-Fi").caption(status(v)).trail(Trail::Switch(1.0))], (pressed == Some(Hit::Switch)).then_some(0));
+        let list_top = list_top() as f32 / fp::SCALE - off;
+        if v.nets.is_empty() {
+            let line = if v.busy == Some("scanning") { "Looking for networks\u{2026}" } else { "No networks found" };
+            studio::quiet(c, f, list_top - studio::label_height(), "Networks", line);
+        } else {
+            let rows = network_rows(v);
+            let row = match pressed {
+                Some(Hit::Row(i)) => Some(i),
+                _ => None,
+            };
+            let tops = studio::list(c, f, list_top - studio::label_height(), Some("Networks"), &rows, row);
+            for (i, net) in v.nets.iter().enumerate() {
+                if v.joining == Some(net.id) {
+                    fpage::row_spinner(c, studio::X, studio::W, tops[i], studio::row_span(&tops, i));
+                }
+            }
+        }
+        let scanning = v.busy == Some("scanning");
+        let sy = scan_rect(v.nets.len(), v.scroll).y0 as f32 / fp::SCALE;
+        let tops = studio::list(c, f, sy, None, &[Row::new(if scanning { "Scanning\u{2026}" } else { "Scan again" }).icon("refresh")], (pressed == Some(Hit::Scan)).then_some(0));
+        if scanning {
+            fpage::row_spinner(c, studio::X, studio::W, tops[0], tops[1] - tops[0]);
+        }
+    });
+    c.set_clip(clip);
+    parts::round_window(c, studio::X, top, studio::W, bottom - top);
+    studio::fade(c, bottom);
+    fp::home_indicator(c);
 }
 
 fn list(c: &mut Canvas, f: &Typography, v: &View) {
@@ -317,7 +444,7 @@ fn list(c: &mut Canvas, f: &Typography, v: &View) {
             parts::round_window(c, x, list_top, FULL, bottom - list_top);
         }
     }
-    let scan = scan_rect(v.nets.len());
+    let scan = scan_rect(v.nets.len(), 0);
     let scanning = v.busy == Some("scanning");
     let sy = scan.y0 as f32 / fp::SCALE;
     let tops = studio::list_any(c, f, x, sy, &[Row::new(if scanning { "Scanning\u{2026}" } else { "Scan again" }).icon("refresh")], (v.pressed == Some(Hit::Scan)).then_some(0));
@@ -401,6 +528,156 @@ fn connect(c: &mut Canvas, f: &Typography, r: Rect, v: &View, ready: bool) {
         let style = fp::Style { size: base.size * k, line: base.line * k, ..base };
         f.label_mid(c, style, "Connect", x, x + w, y + (h - style.line) / 2.0, ink);
     }
+}
+
+// ---------------------------------------------------------------- the password card (Studio)
+//
+// (9 Dec, the owner: "typing in the password has weird spacing"; faceplate 240f3f0: handset.js
+// `studioPassword`, os/looks.css `.wp-*`, interactions.wifiPassword; reference owner-wifi-password)
+// One white card like the Allow card, on the sheet's 12 margins, 12 over the keyboard, the list
+// page dimmed behind it: the lock (34), the network's name (17/22) and one line of what to do
+// (14/20, the soft ink), centred; 20 under, the field (52, corner 19, the field's grey, the
+// password 20 in, Show or Hide as a word 16 from its end, inside it); 8 under, the line under it
+// (the hint, or the fault in the one red); 20 under, Join (black; #F0F0F0 with the faint ink
+// until the password can be right) over Cancel, 63 high, 4 apart, 8 in from the card's sides and
+// foot (corner 19, concentric with the card's 27).
+const PW_CORNER: f32 = 27.0;
+const PW_TOP: f32 = 24.0;
+const PW_IN: f32 = 8.0;
+const PW_LOCK: f32 = 34.0;
+const PW_FIELD_H: f32 = 52.0;
+const PW_TEXT_IN: f32 = 20.0;
+const PW_SHOW_IN: f32 = 16.0;
+const PW_NOTE_GAP: f32 = 8.0;
+const PW_KEYS_GAP: f32 = 20.0;
+const PW_KEY_H: f32 = 63.0;
+const PW_KEY_GAP: f32 = 4.0;
+/// The head: 24, the lock, 10, the name (22), 2, the line (20), 2 between them.
+const PW_HEAD: f32 = PW_TOP + PW_LOCK + 10.0 + 2.0 + 22.0 + 2.0 + 20.0;
+const PW_H: f32 = PW_HEAD + 20.0 + PW_FIELD_H + PW_NOTE_GAP + 20.0 + PW_KEYS_GAP + 2.0 * PW_KEY_H + PW_KEY_GAP + PW_IN;
+/// The page behind the card: black at .68 over it (#FFFFFF reads #525252, 82).
+const PW_SCRIM: f32 = 0.68;
+const PW_FAULT: u32 = 0xFFB04A3C;
+
+/// The card: 12 from the screen's sides, 12 over the keyboard's top.
+fn pw_card() -> (f32, f32, f32, f32) {
+    let (x, w) = (studio::X, studio::W);
+    (x, keyboard::TOP as f32 / fp::SCALE - 12.0 - PW_H, w, PW_H)
+}
+
+/// The field, Join and Cancel, in logical px.
+fn pw_field() -> (f32, f32, f32, f32) {
+    let (x, y, w, _) = pw_card();
+    (x + PW_IN, y + PW_HEAD + 20.0, w - 2.0 * PW_IN, PW_FIELD_H)
+}
+
+fn pw_key(i: usize) -> (f32, f32, f32, f32) {
+    let (x, y, w, _) = pw_card();
+    let top = y + PW_HEAD + 20.0 + PW_FIELD_H + PW_NOTE_GAP + 20.0 + PW_KEYS_GAP + i as f32 * (PW_KEY_H + PW_KEY_GAP);
+    (x + PW_IN, top, w - 2.0 * PW_IN, PW_KEY_H)
+}
+
+fn device((x, y, w, h): (f32, f32, f32, f32)) -> Rect {
+    Rect::new(px(x), px(y), px(x + w), px(y + h))
+}
+
+/// Where a touch on the card lands (Studio): Show (the field's last 76), Join, Cancel.
+pub fn pw_hit(x: i32, y: i32) -> Option<Hit> {
+    let (fx, fy, fw, fh) = pw_field();
+    if device((fx + fw - 76.0, fy, 76.0, fh)).contains(x, y) {
+        Some(Hit::Show)
+    } else if device(pw_key(0)).contains(x, y) {
+        Some(Hit::Connect)
+    } else if device(pw_key(1)).contains(x, y) {
+        Some(Hit::Cancel)
+    } else {
+        None
+    }
+}
+
+/// The hint under the field, and whether it is a fault.
+fn pw_hint(net: &Network, text: &str, error: Option<&str>) -> (String, bool) {
+    let n = text.chars().count();
+    // WPA3-only networks take shorter passwords; WPA2 (and transition mode, which WPA2 devices
+    // join too) at least 8.
+    let least = if net.security == Security::Wpa3 { 1 } else { 8 };
+    match error {
+        Some(e) => (e.to_string(), true),
+        None if n < least => (format!("{} more {} at least", least - n, if least - n == 1 { "character" } else { "characters" }), false),
+        None if net.security == Security::Wpa3 => ("A WPA3 network: up to 63 characters".to_string(), false),
+        None => ("8 to 63 characters".to_string(), false),
+    }
+}
+
+/// The card's lock: the design's 34 drawing (a body 18 x 14 with a corner of 3.5 at 8, 15; the
+/// shackle a half ring of 5 on two posts 4 high), 1.5 thick, in ink on the card's white.
+fn pw_lock(c: &mut Canvas, x: f32, y: f32) {
+    let s = fp::SCALE;
+    let w = 1.5;
+    c.round_rect(fp::bounds(x + 8.0 - w / 2.0, y + 15.0 - w / 2.0, 18.0 + w, 14.0 + w), (3.5 + w / 2.0) * s, violet::faceplate::studio::INK);
+    c.round_rect(fp::bounds(x + 8.0 + w / 2.0, y + 15.0 + w / 2.0, 18.0 - w, 14.0 - w), (3.5 - w / 2.0) * s, 0xFFFFFFFF);
+    let ink = violet::faceplate::studio::INK;
+    c.line((x + 12.0) * s, (y + 15.0) * s, (x + 12.0) * s, (y + 11.0) * s, w * s, ink);
+    c.line((x + 22.0) * s, (y + 15.0) * s, (x + 22.0) * s, (y + 11.0) * s, w * s, ink);
+    c.arc((x + 17.0) * s, (y + 11.0) * s, 5.0 * s, w * s, 0.0, std::f32::consts::PI, ink);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn password_studio(c: &mut Canvas, f: &Typography, old: &Fonts, v: &View, net: &Network, text: &str, show: bool, error: Option<&str>) {
+    use violet::faceplate::studio as st;
+    let s = fp::SCALE;
+    list_studio(c, f, v);
+    let all = c.bounds();
+    c.round_rect_alpha(all, 0.0, 0xFF000000, PW_SCRIM);
+    let (x, y, w, h) = pw_card();
+    // the sheet's grabber, 12 over the card
+    c.round_rect(fp::bounds(x + w / 2.0 - 16.0, y - 12.0, 32.0, 4.0), 2.0 * s, st::TILE);
+    c.round_rect(fp::bounds(x, y, w, h), PW_CORNER * s, st::GROUND);
+    pw_lock(c, x + (w - PW_LOCK) / 2.0, y + PW_TOP);
+    let name = fp::t().title;
+    let top = y + PW_TOP + PW_LOCK + 10.0 + 2.0;
+    parts::one_line_mid(c, f, name, &net.name(), x + 20.0, x + w - 20.0, top, st::INK);
+    parts::one_line_mid(c, f, st::text_style(), "Enter the network\u{2019}s password", x + 20.0, x + w - 20.0, top + 22.0 + 2.0, st::SOFT);
+    // the field: its grey while typed in, the password 20 in (dots, or the words when shown), the caret, Show at its end
+    let (fx, fy, fw, fh) = pw_field();
+    c.round_rect(fp::bounds(fx, fy, fw, fh), st::KEY_RADIUS * s, st::FIELD);
+    let word = if show { "Hide" } else { "Show" };
+    let body = st::text_style();
+    let ww = f.width(body, word);
+    f.label(c, body, word, fx + fw - PW_SHOW_IN - ww, fy + (fh - 20.0) / 2.0, st::INK);
+    let typed = fp::Style { size: 15.0, line: 20.0, tracking_em: 0.04, ..body };
+    let shown: String = if show { text.to_string() } else { "\u{2022}".repeat(text.chars().count()) };
+    let room = fw - PW_TEXT_IN - PW_SHOW_IN - ww - 12.0;
+    // keep the end (where the caret is) in view
+    let mut chars: Vec<char> = shown.chars().collect();
+    while !chars.is_empty() && f.width(typed, &chars.iter().collect::<String>()) > room {
+        chars.remove(0);
+    }
+    let shown: String = chars.into_iter().collect();
+    let ty = fy + (fh - 20.0) / 2.0;
+    f.label(c, typed, &shown, fx + PW_TEXT_IN, ty, st::INK);
+    if v.joining.is_none() {
+        let at = fx + PW_TEXT_IN + if shown.is_empty() { 0.0 } else { f.width(typed, &shown) + 1.0 };
+        c.fill(fp::bounds(at, ty - 1.0, 1.5, 22.0), st::INK);
+    }
+    // the line under it
+    let (hint, fault) = pw_hint(net, text, error);
+    parts::one_line(c, f, body, &hint, fx + 20.0, fy + fh + PW_NOTE_GAP, fw - 40.0, if fault { PW_FAULT } else { st::SOFT });
+    // Join over Cancel
+    let ready = if net.security == Security::Wpa3 { violet::wifi::valid_sae_password(text) } else { violet::wifi::valid_passphrase(text) };
+    let (kx, ky, kw, kh) = pw_key(0);
+    if v.joining.is_some() {
+        st::key(c, f, kx, ky, kw, kh, "Joining\u{2026}", true, false, 0.0, |_, _, _, _, _| {});
+    } else if ready {
+        st::key(c, f, kx, ky, kw, kh, "Join", true, v.pressed == Some(Hit::Connect), 0.0, |_, _, _, _, _| {});
+    } else {
+        c.round_rect(fp::bounds(kx, ky, kw, kh), st::KEY_RADIUS * s, st::TILE);
+        let style = fp::Style { size: 15.0, line: 20.0, ..body };
+        f.label_mid(c, style, "Join", kx, kx + kw, ky + (kh - 20.0) / 2.0, 0x52000000);
+    }
+    let (kx, ky, kw, kh) = pw_key(1);
+    st::key(c, f, kx, ky, kw, kh, "Cancel", false, v.pressed == Some(Hit::Cancel), 0.0, |_, _, _, _, _| {});
+    v.keyboard.draw(c, old);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -501,5 +778,58 @@ fn enterprise(c: &mut Canvas, f: &Typography, old: &Fonts, v: &View, net: &Netwo
     connect(c, f, form_connect(), v, form.ready());
     if form.focus.is_some() {
         v.keyboard.draw(c, old);
+    }
+}
+
+#[cfg(test)]
+mod studio_tests {
+    use super::*;
+
+    fn studio_worn() {
+        fp::look::wear(fp::look::settings_from(&[("form", "studio"), ("look", "Studio"), ("theme", "studio"), ("seam", "4"), ("switchStyle", "soft")]));
+    }
+
+    /// (faceplate owner-wifi-password, interactions.wifiPassword) The card 12 from the sides and
+    /// 12 over the keyboard, 372 high (top 186); the field 8 in and 134 under the card's top; Join
+    /// and Cancel 63 high, 4 apart, 8 from the card's sides and foot.
+    #[test]
+    fn the_password_card_stands_where_the_design_has_it() {
+        studio_worn();
+        let (x, y, w, h) = pw_card();
+        assert_eq!((x, w, h), (12.0, 336.0, 372.0));
+        assert!((y + h + 12.0 - keyboard::TOP as f32 / fp::SCALE).abs() < 0.01, "{y}");
+        assert!((y - 186.0).abs() < 1.0, "{y}");
+        let (fx, fy, fw, fh) = pw_field();
+        assert_eq!((fx, fw, fh, fy - y), (20.0, 320.0, 52.0, 134.0));
+        let ((jx, jy, jw, jh), (_, cy, _, ch)) = (pw_key(0), pw_key(1));
+        assert_eq!((jx, jw, jh, ch, jy - y), (20.0, 320.0, 63.0, 63.0, 234.0));
+        assert_eq!((cy - (jy + jh), y + h - (cy + ch)), (4.0, 8.0));
+        // a touch: Show at the field's end, Join, Cancel; nothing on the card's words
+        assert_eq!(pw_hit(px(fx + fw - 20.0), px(fy + 26.0)), Some(Hit::Show));
+        assert_eq!(pw_hit(px(180.0), px(jy + 30.0)), Some(Hit::Connect));
+        assert_eq!(pw_hit(px(180.0), px(cy + 30.0)), Some(Hit::Cancel));
+        assert_eq!(pw_hit(px(180.0), px(y + 60.0)), None);
+    }
+
+    /// (faceplate owner-settings-wifi; the owner: "weird edges at the top of the scrolling like in
+    /// Settings › Wi-Fi") The list page is one page in one window, 146 to 784: the Wi-Fi row 86 at
+    /// its top, the first network 24 + 40 under it at 296, 64 high and 4 apart, Scan again 24
+    /// under the last; all of it moves with the scroll, nothing stands still over the networks.
+    #[test]
+    fn the_list_page_scrolls_as_one_page() {
+        studio_worn();
+        assert_eq!(window(), (292, 1568));
+        assert_eq!(state_rect(0), Rect::new(24, 292, 696, 464));
+        assert_eq!(list_top(), 592);
+        assert_eq!((row_rect(1, 0).y0, row_rect(1, 0).y1), (592 + 136, 592 + 136 + 128));
+        assert_eq!(scan_rect(5, 0).y0, 592 + 5 * 136 - 8 + 48);
+        for scroll in [0, 100, 300] {
+            assert_eq!(state_rect(scroll).y0, 292 - scroll);
+            assert_eq!(row_rect(0, scroll).y0, 592 - scroll);
+            assert_eq!(scan_rect(5, scroll).y0, scan_rect(5, 0).y0 - scroll);
+        }
+        assert_eq!(max_scroll(5), 0, "five networks fit");
+        // ten: the page goes as far as Scan again and 32 under it
+        assert_eq!(scan_rect(10, max_scroll(10)).y1 + 64, 1568);
     }
 }

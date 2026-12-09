@@ -124,6 +124,8 @@ fn main() {
     let mut tracks = library::load_index();
     let mut local_ids: HashSet<String> = library::scan_local_ids();
     synth::include(&mut tracks,&mut local_ids);
+    // (9 Dec, faceplate 8157a77) until a heart is touched, Favourites holds the design's own picks
+    library::seed_favourites(&mut tracks);
     println!("music: loaded {} indexed tracks ({} local on Moto)", tracks.len(), local_ids.len());
 
     let (sync_tx, sync_rx) = sync::spawn();
@@ -384,9 +386,33 @@ fn main() {
                         face.rest();
                     }
                 }
+                Action::PlayTrack(id) => {
+                    // (Studio, music.js `playId`) a title found plays, then the rest of its genre
+                    if let Some(t) = tracks.iter().find(|t| t.id == id) {
+                        queue = tapes::genre_queue(&tracks, tapes::genre_of(t));
+                        held = None;
+                        play_track(id, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
+                        prev_view = view.clone();
+                        view = View::NowPlaying;
+                        face.rest();
+                    }
+                }
+                Action::PlayFavourites => {
+                    // (Studio) Favourites' heart key: the favourites from the first
+                    let favs: Vec<String> = tapes::favorite_indices(&tracks).into_iter().map(|i| tracks[i].id.clone()).collect();
+                    if let Some(first) = favs.first().cloned() {
+                        queue = favs;
+                        held = None;
+                        play_track(first, &mut tracks, &local_ids, &mut player, &mut current_id, &mut downloading_id, &sync_tx, &mut sync_msg, &mut sync_msg_until);
+                        prev_view = view.clone();
+                        view = View::NowPlaying;
+                        face.rest();
+                    }
+                }
                 Action::ToggleFavorite(id) => {
                     if library::toggle_favorite(&mut tracks, &id).is_some() {
                         library::save_index(&tracks);
+                        library::keep_favourites();
                         let list_view = if view == View::NowPlaying { &prev_view } else { &view };
                         filtered = compute_filtered(&tracks, list_view, &query);
                     }
@@ -396,6 +422,7 @@ fn main() {
                     if let Some(cid) = current_id.clone() {
                         if library::toggle_favorite(&mut tracks, &cid).is_some() {
                             library::save_index(&tracks);
+                            library::keep_favourites();
                             let list_view = if view == View::NowPlaying { &prev_view } else { &view };
                             filtered = compute_filtered(&tracks, list_view, &query);
                         }

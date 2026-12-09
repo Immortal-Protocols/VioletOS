@@ -785,6 +785,7 @@ fn main() {
     home.arrange(&s.apps);
     refresh();
     draw(&mut c, &mut s, &home, &glance, &mut screen);
+    land::publish(&home, &s);
     println!("home: ready");
     let mut online = false;
     let mut last_fetch = Instant::now();
@@ -990,6 +991,9 @@ fn main() {
                 home.foot.place(home.editing);
                 bin_now(&mut home, &mut s, &installed, visit, &mut swallow, &mut stage);
                 home.arrange(&s.apps);
+                // (the runtime reads the tiles' corner for the next opening from the list too:
+                // told in the look Home is shown in now)
+                land::publish(&home, &s);
                 let open_request = violet::faceplate::OPEN_REQUEST;
                 if let Ok(name) = std::fs::read_to_string(open_request) {
                     if std::fs::remove_file(open_request).is_ok() {
@@ -1960,7 +1964,19 @@ fn main() {
                                 let _ = violet::sys("set ui.settings wifi");
                                 "/apps/settings"
                             }
-                            _ => "/apps/agent",
+                            _ => {
+                                // (9 Dec, os/pairsheet.js) in Studio the agent pairs in a card over
+                                // Home: Home leaves the picture it shows (its key at rest) for the
+                                // agent to draw the card over (violet::faceplate::under)
+                                if violet::faceplate::studio::on() {
+                                    s.pressed = None;
+                                    draw(&mut c, &mut s, &home, &glance, &mut screen);
+                                    if violet::faceplate::under::leave(&c) {
+                                        let _ = violet::sys(&format!("set {} {}", violet::faceplate::under::HINT, violet::faceplate::under::SHEET));
+                                    }
+                                }
+                                "/apps/agent"
+                            }
                         };
                         println!("home: setup {:?} -> {path}", s.setup);
                         let answer = violet::sys(&format!("open {path}"));

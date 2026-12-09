@@ -1,6 +1,8 @@
 //! (8 Dec) Settings in Studio, the design system the owner chose for the whole phone (faceplate
 //! os/apps/settings.js with os/looks.css `[data-form="studio"]`, docs/studio.md): every list is
-//! rows of tiles a seam apart, the words 26 in, a group's name 28 in and 12 above it, a page's
+//! rows of tiles a seam apart, 64 high and 86 with a second line (9 Dec: one rule for every page;
+//! every line of words one line, cut with "…"), the words 26 in, a group's name, a note and the
+//! name of a bar or a choice 28 in and 12 above it, a page's
 //! name 17 and centred, the back key a grey key of 44, the choices the places' container, the
 //! bars thick with a thin figure, and on the first page the dark key "Add a setting" with the
 //! agent's ring, what scrolls fading out over its last 40 above it. Measured on the design's
@@ -17,13 +19,13 @@ pub const X: f32 = 12.0;
 pub const W: f32 = 336.0;
 /// A row's words (and its icon) stand 26 in from its edges (`--fp-row-pad-x`).
 const IN: f32 = 26.0;
-/// A row's words have 18 above and below them (`--fp-row-pad-y`); a row of one of several 4.
-const PAD_Y: f32 = 18.0;
-const PAD_Y_SM: f32 = 4.0;
-const ROW: f32 = 64.0;
-const ROW_SM: f32 = 44.0;
+/// (9 Dec, the owner: "the containers don't follow consistent padding") A row is 64 high, 86 with
+/// its second line (faceplate os/looks.css: `fp-row[caption]` 86): every row of every page, a row
+/// of a choice too (no small rows in Studio).
+pub const ROW: f32 = 64.0;
+pub const ROW_TWO: f32 = 86.0;
 /// A group's name: 28 in, 12 above it, 8 over its rows (`--fp-list-label-in`, `-top`).
-const LABEL_IN: f32 = 28.0;
+pub const LABEL_IN: f32 = 28.0;
 const LABEL_TOP: f32 = 12.0;
 const LABEL_GAP: f32 = 8.0;
 pub const LINE: f32 = 20.0;
@@ -99,13 +101,13 @@ fn trail_width(trail: Trail) -> f32 {
     }
 }
 
+/// A row's second line: one line, cut with "…" at the room its row leaves it (never wrapped).
 fn caption_lines(f: &Typography, row: &Row) -> Vec<String> {
-    row.caption.as_ref().map(|c| parts::wrap(f, fp::t().caption, c, text_width(f, row))).unwrap_or_default()
+    row.caption.as_ref().filter(|c| !c.trim().is_empty()).map(|c| vec![parts::one_line_text(f, fp::t().caption, c, text_width(f, row))]).unwrap_or_default()
 }
 
-pub fn row_height(f: &Typography, row: &Row) -> f32 {
-    let (min, pad) = if row.small { (ROW_SM, PAD_Y_SM) } else { (ROW, PAD_Y) };
-    min.max(2.0 * pad + LINE * (1 + caption_lines(f, row).len()) as f32)
+pub fn row_height(_f: &Typography, row: &Row) -> f32 {
+    if row.caption.as_ref().is_some_and(|c| !c.trim().is_empty()) { ROW_TWO } else { ROW }
 }
 
 /// The room a group's name takes over its rows.
@@ -220,7 +222,7 @@ pub fn seg_at(x: f32, left: f32, w: f32, count: usize) -> usize {
 }
 
 /// A bar: a tile 64 high, the share filled in the level grey (its right end round by 12),
-/// the figure thin at the left with its unit after it, a picture at the right when it has one.
+/// the figure thin 26 in with its unit after it, a picture 26 from the right when it has one.
 #[allow(clippy::too_many_arguments)]
 pub fn bar(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, share: f32, value: &str, unit: &str, glyph: Option<&'static str>) {
     let s = fp::SCALE;
@@ -240,12 +242,13 @@ pub fn bar(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, share: f32, 
     }
     let big = fp::t().readout_sm;
     let top = y + (BAR_H - big.line) / 2.0;
-    f.label(cv, big, value, x + 12.0, top, ink());
+    // (9 Dec) the figure and the picture 26 in, as a row's words (faceplate os/looks.css: fp-slider's pads 26)
+    f.label(cv, big, value, x + IN, top, ink());
     let micro = fp::t().micro;
     let unit_top = top + (big.line - micro.line) / 2.0 + (big.size - micro.size) * 0.36;
-    f.label(cv, micro, unit, x + 12.0 + f.width(big, value) + 2.0, unit_top, ink());
+    f.label(cv, micro, unit, x + IN + f.width(big, value) + 2.0, unit_top, ink());
     if let Some(g) = glyph {
-        fp::icon(cv, g, x + w - 24.0 - ICON, y + (BAR_H - ICON) / 2.0, ICON, ink());
+        fp::icon(cv, g, x + w - IN - ICON, y + (BAR_H - ICON) / 2.0, ICON, ink());
     }
 }
 
@@ -343,7 +346,30 @@ pub const FIGURE_H: f32 = 24.0 + 64.0 + 6.0 + LINE + 32.0;
 
 pub fn figure(cv: &mut Canvas, f: &Typography, y: f32, value: &str, unit: &str, say: &str) {
     st::figure(cv, f, value, unit, y + 24.0);
-    st::words_centred(cv, f, say, X + W / 2.0, y + 24.0 + 64.0 + 6.0, st::SOFT);
+    // (one line, cut with "…" at the column's width: never two)
+    parts::one_line_mid(cv, f, st::text_style(), say, X + 12.0, X + W - 12.0, y + 24.0 + 64.0 + 6.0, st::SOFT);
+}
+
+/// (9 Dec) Words on the page, not in a tile (a note under a list, what a choice does): the caption
+/// in the second ink, 28 in from the column's sides as a group's name, wrapped. Returns its height.
+pub fn note(cv: &mut Canvas, f: &Typography, text: &str, y: f32) -> f32 {
+    let style = parts::caption_style();
+    let lines = parts::wrap(f, style, text, W - 2.0 * LABEL_IN);
+    for (i, line) in lines.iter().enumerate() {
+        f.label(cv, style, line, X + LABEL_IN, y + i as f32 * style.line, ink_2());
+    }
+    lines.len() as f32 * style.line
+}
+
+pub fn note_height(f: &Typography, text: &str) -> f32 {
+    parts::wrap(f, parts::caption_style(), text, W - 2.0 * LABEL_IN).len() as f32 * parts::caption_style().line
+}
+
+/// (9 Dec) The name of a part that is not a list (a bar, a choice): where a list's name stands,
+/// 12 under what is above it, 28 in; returns where the part itself begins (8 under the name).
+pub fn part_name(cv: &mut Canvas, f: &Typography, text: &str, y: f32) -> f32 {
+    st::words(cv, f, text, X + LABEL_IN, y + LABEL_TOP, W - 2.0 * LABEL_IN, ink_2());
+    y + label_height()
 }
 
 /// A group nothing stands in: its name where a list's name stands, one soft line under it.

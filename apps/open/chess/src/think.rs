@@ -127,14 +127,24 @@ pub fn think(pos: &Position, depth: i32, chance: &mut impl FnMut() -> f32) -> Op
     best
 }
 
-/// A small generator of chances (xorshift64*), enough for choosing among equal moves.
+/// A small generator of chances (xorshift64*), enough for choosing among equal moves. Seeded
+/// with nought it is held still: every chance is nought, and among moves it thinks as good it
+/// plays the first it looked at, as the reference does with `Math.random` held at 0 (the
+/// owner-chess-violet scenes of tools/export-handoff.mjs; CHESS_SEED=0 on the Mac).
 pub struct Chance(u64);
 
 impl Chance {
     pub fn new(seed: u64) -> Self {
-        Self(seed.max(1))
+        Self(seed)
+    }
+    /// Held still: every chance nought.
+    pub fn still(&self) -> bool {
+        self.0 == 0
     }
     pub fn next(&mut self) -> f32 {
+        if self.0 == 0 {
+            return 0.0;
+        }
         let mut x = self.0;
         x ^= x >> 12;
         x ^= x << 25;
