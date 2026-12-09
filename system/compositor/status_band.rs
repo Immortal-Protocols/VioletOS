@@ -74,8 +74,9 @@ fn figures(pct: u32) -> u32 {
 /// never under 28, its right end where it always is (owner-band-nosim: 305.64, 28.36 wide, at
 /// 45 % charging).
 pub fn battery_box(pct: u32, charging: bool) -> (f32, f32, f32, f32) {
-    let bolt = if charging { (BOLT_W as u32 + SCALE as u32) * 16 } else { 0 };
-    let content = (figures(pct) * FINE_ADV + bolt) as f32 / 16.0;
+    // (9 Dec, the owner: "when the phone is charging it should only show the charging icon, not
+    // the percentage"; faceplate b81749f) charging: the bolt alone in it
+    let content = if charging { BOLT_W as f32 } else { (figures(pct) * FINE_ADV) as f32 / 16.0 };
     let w = (content + 2.0 * BATTERY_PAD).max(BATTERY_LEAST as f32);
     (BATTERY_RIGHT as f32 - w, BATTERY.1 as f32, w, BATTERY.3 as f32)
 }
@@ -248,12 +249,13 @@ pub(super) fn battery(p: &mut Pen<impl Hardware>, pct: u32, ink: u32, number: u3
         digits[k] = (v % 10) as u8;
         v /= 10;
     }
-    let bolt = if charging { (BOLT_W as u32 + SCALE as u32) * 16 } else { 0 };
-    let mut pen = ((x + w / 2.0) * 16.0 + 0.5) as u32 - (n as u32 * FINE_ADV + bolt) / 2;
     if charging {
-        glyph_over(p, BOLT_AT, BOLT_W, BOLT_H, (pen + 8) / 16, by + BOLT_Y, number, 256);
-        pen += bolt;
+        // the bolt alone, in the middle (no figures while it charges)
+        let at = ((x + w / 2.0) * 16.0 + 0.5) as u32 - (BOLT_W as u32 * 16) / 2;
+        glyph_over(p, BOLT_AT, BOLT_W, BOLT_H, (at + 8) / 16, by + BOLT_Y, number, 256);
+        return;
     }
+    let mut pen = ((x + w / 2.0) * 16.0 + 0.5) as u32 - (n as u32 * FINE_ADV) / 2;
     for &c in &digits[..n] {
         glyph_over(p, FINE_AT + c as usize * FINE_W * FINE_H, FINE_W, FINE_H, (pen + 8) / 16, by, number, 256);
         pen += FINE_ADV;

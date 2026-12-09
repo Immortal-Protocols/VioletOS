@@ -1776,25 +1776,27 @@ fn a_low_battery_fills_in_the_red_and_a_charging_one_shows_its_bolt() {
     assert_eq!(low.screen[(32 * W + at) as usize], red, "15 % fills in red");
     let ok = band_over_white(band_word(false, 0, ui::LOW + 1, 0), true);
     assert_eq!(ok.screen[(32 * W + at) as usize], ui::STUDIO_INK, "16 % in the ink");
-    // the bolt: 12 x 16 left of the figures, 4 in from the pill's left end, in the number's white
-    // over the fill
-    let plain = band_over_white(band_word(false, 0, 45, 0), true);
+    // (9 Dec, the owner: charging shows the charging icon only, not the percentage) the bolt alone,
+    // in the middle of the pill, in the number's white; no figures beside it
     let bolt = band_over_white(band_word(false, 0, 45, ui::ST_CHARGING), true);
-    let (left, ..) = ui::battery_box(45, true);
-    let x0 = (left + 8.0).round() as u32;
-    let white = |hw: &Fake| (26..40).flat_map(|y| (x0 + 2..x0 + 9).map(move |x| (x, y))).filter(|&(x, y)| hw.screen[(y * W + x) as usize] == 0xffff_ffff).count();
-    assert!(white(&bolt) > white(&plain) + 12, "the bolt");
+    let (left, _, w, _) = ui::battery_box(45, true);
+    let mid = (left + w / 2.0).round() as u32;
+    let white = |hw: &Fake, x0: u32, x1: u32| (26..40).flat_map(|y| (x0..x1).map(move |x| (x, y))).filter(|&(x, y)| hw.screen[(y * W + x) as usize] == 0xffff_ffff).count();
+    assert!(white(&bolt, mid - 6, mid + 6) > 12, "the bolt in the middle");
+    let edge = left.round() as u32;
+    assert_eq!(white(&bolt, edge + 2, mid - 8) + white(&bolt, mid + 8, edge + w as u32 - 2), 0, "no figures while it charges");
 }
 
 /// (9 Dec, faceplate e5e53c9: owner-band-cell, owner-band-nosim) the pill is as wide as its
 /// figure and 4 each side, never under 28, its right end where it stands: two figures 28, three
-/// wider, two after the bolt 28.36.
+/// wider, the bolt alone 28.
 #[test]
 fn the_battery_is_as_wide_as_its_figure_and_room_each_side() {
     let (x, _, w, _) = ui::battery_box(91, false);
     assert_eq!((x, w), (612.0, 56.0), "owner-band-cell: 306, 28 wide");
+    // charging: the bolt alone, so the least pill (owner-band-nosim, 9 Dec b81749f)
     let (x, _, w, _) = ui::battery_box(45, true);
-    assert!((w - 56.72).abs() < 0.2 && (x + w - 668.0).abs() < 0.01, "owner-band-nosim: 305.64, 28.36 wide: {x} {w}");
+    assert!((w - 56.0).abs() < 0.01 && (x + w - 668.0).abs() < 0.01, "charging: 28 wide: {x} {w}");
     let (x, _, w, _) = ui::battery_box(100, false);
     assert!(w > 56.0 && x + w == 668.0, "three figures: {w}");
     let (_, _, w, _) = ui::battery_box(7, false);
