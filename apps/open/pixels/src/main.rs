@@ -1265,9 +1265,11 @@ impl Icons {
                 let off = (off as usize).min(w);
                 // what lies under gives way: it moves the other way by 0.3 of the page's travel
                 let shift = ((w - off) as f32 * fp::interactions::push::UNDER).round() as usize;
+                // (9 Dec) dimmed, with the page's shadow, as iOS (fp::back::Shade)
+                let shade = fp::back::Shade::new(off, w);
                 for y in 0..h {
                     let row = y * w;
-                    cv.px[row..row + off].copy_from_slice(&under.px[row + shift..row + shift + off]);
+                    shade.copy(&mut cv.px[row..row + off], &under.px[row + shift..row + shift + off]);
                     cv.px[row + off..row + w].copy_from_slice(&pane.px[row..row + w - off]);
                 }
             }

@@ -61,6 +61,95 @@ pub fn release(trail: &Tracker, share: f32, width: f32) -> (bool, f32) {
     (leaves, speed * if flick { sb::FLICK_BOOST } else { 1.0 })
 }
 
+/// How many device columns iOS's shadow left of the page takes (9 logical px).
+pub const SHADOW_COLUMNS: usize = (sb::shadow::WIDTH * super::SCALE) as usize;
+
+/// The shadow's alpha column by column, outer side first (a straight line from `FROM` to `TO`
+/// against the page), in 1/65536: worked out once, when the system is built.
+const SHADOW_RAMP: [u32; SHADOW_COLUMNS] = {
+    let mut r = [0u32; SHADOW_COLUMNS];
+    let mut i = 0;
+    while i < SHADOW_COLUMNS {
+        let a = sb::shadow::FROM + (sb::shadow::TO - sb::shadow::FROM) * (i as f32 + 0.5) / SHADOW_COLUMNS as f32;
+        r[i] = (a * 65536.0) as u32;
+        i += 1;
+    }
+    r
+};
+
+/// What iOS lays over the page under one from the right (9 Dec, faceplate os/pane.js and
+/// interactions.swipeBack): black at `DIM` × the share still covered, and the shadow left of
+/// the page's edge at the share uncovered. Both are straight lines in where the page is. One
+/// pass over the uncovered part, a multiply a pixel (a factor in 1/256 for the dimming and one
+/// a column for the shadow's band), fused into the copy where the apps copy the page under.
+#[derive(Clone, Copy, Debug)]
+pub struct Shade {
+    /// the dimming's factor (256: none) and the factor of each of the shadow's columns
+    body: u32,
+    edge: [u32; SHADOW_COLUMNS],
+}
+
+impl Shade {
+    /// The page's left edge at `split` device px on a screen `w` wide.
+    pub fn new(split: usize, w: usize) -> Self {
+        let share = (split as f32 / w.max(1) as f32).clamp(0.0, 1.0);
+        let keep = 1.0 - sb::DIM * (1.0 - share);
+        let body = (256.0 * keep).round() as u32;
+        let mut edge = [0u32; SHADOW_COLUMNS];
+        let op = (share * 65536.0) as u32;
+        for (e, a) in edge.iter_mut().zip(SHADOW_RAMP) {
+            // (1 − share·alpha) of what the dimming left, in 1/256
+            *e = (body * (65536 - ((op as u64 * a as u64) >> 16) as u32)) >> 16;
+        }
+        Shade { body, edge }
+    }
+
+    /// Nothing to do: the page covers the screen (no part uncovered), or it has gone.
+    pub fn none(&self) -> bool {
+        self.body >= 256 && self.edge.iter().all(|&e| e >= 256)
+    }
+
+    /// The uncovered part of one row (columns 0 to the page's edge), shaded where it stands.
+    pub fn row(&self, under: &mut [u32]) {
+        let n = under.len();
+        let s = n.min(SHADOW_COLUMNS);
+        let (body, edge) = under.split_at_mut(n - s);
+        if self.body < 256 {
+            for p in body {
+                *p = mul(*p, self.body);
+            }
+        }
+        for (p, &f) in edge.iter_mut().zip(&self.edge[SHADOW_COLUMNS - s..]) {
+            *p = mul(*p, f);
+        }
+    }
+
+    /// Copy the uncovered part of one row from the page under (`src`) to the screen (`dst`),
+    /// shaded on the way: the one pass the copy already was.
+    pub fn copy(&self, dst: &mut [u32], src: &[u32]) {
+        let n = dst.len().min(src.len());
+        let s = n.min(SHADOW_COLUMNS);
+        if self.body < 256 {
+            for (d, &p) in dst[..n - s].iter_mut().zip(&src[..n - s]) {
+                *d = mul(p, self.body);
+            }
+        } else {
+            dst[..n - s].copy_from_slice(&src[..n - s]);
+        }
+        for ((d, &p), &f) in dst[n - s..n].iter_mut().zip(&src[n - s..n]).zip(&self.edge[SHADOW_COLUMNS - s..]) {
+            *d = mul(p, f);
+        }
+    }
+}
+
+/// A pixel's colour times f / 256 (f at most 256), its alpha kept: two multiplies.
+#[inline(always)]
+fn mul(p: u32, f: u32) -> u32 {
+    let rb = (((p & 0x00ff_00ff) * f) >> 8) & 0x00ff_00ff;
+    let g = (((p & 0x0000_ff00) * f) >> 8) & 0x0000_ff00;
+    (p & 0xff00_0000) | rb | g
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,5 +232,67 @@ mod tests {
             t.add(us, x, 800.0);
         }
         assert!(release(&t, x / w, w).0);
+    }
+    #[test]
+    fn the_page_under_is_dimmed_in_a_straight_line_and_the_shadow_rides_at_the_edge() {
+        let w = 720;
+        let white = 0xffff_ffffu32;
+        // the page covering everything: nothing to do; gone: nothing either but the shadow
+        assert!(Shade::new(0, w).body == 230 || Shade::new(0, w).body == 231);
+        let half = Shade::new(360, w);
+        // half uncovered: black at 0.05 over the page under it (256 · 0.95 = 243)
+        assert_eq!(half.body, 243);
+        let mut row = vec![white; 360];
+        half.row(&mut row);
+        assert_eq!(row[0] & 0xff, (255 * 243) >> 8);
+        // the band: 18 columns against the page, darker towards it, at half its alpha
+        assert_eq!(SHADOW_COLUMNS, 18);
+        let band: Vec<u32> = row[360 - 18..].iter().map(|p| p & 0xff).collect();
+        assert!(band.windows(2).all(|p| p[0] >= p[1]), "{band:?}");
+        let inner = 255.0 * 0.95 * (1.0 - 0.5 * 0.071);
+        assert!(((band[17] as f32) - inner).abs() <= 1.5, "{} {inner}", band[17]);
+        assert_eq!(row[0] >> 24, 0xff, "its alpha is kept");
+        // the fused copy does the same
+        let src = vec![white; 360];
+        let mut dst = vec![0u32; 360];
+        half.copy(&mut dst, &src);
+        assert_eq!(dst, row);
+        // the page all but gone: no dimming, the whole band
+        let gone = Shade::new(719, w);
+        assert_eq!(gone.body, 256);
+        assert!(!gone.none());
+    }
+
+    /// The cost of the shading on the host: a full screen composed (the page under copied and
+    /// shaded, the page over it copied) against the plain copy it was.
+    /// `cargo test --release -p violet -- --ignored shading_cost --nocapture`
+    #[test]
+    #[ignore]
+    fn shading_cost() {
+        let (w, h) = (720usize, 1600usize);
+        let under: Vec<u32> = (0..w * h).map(|i| 0xff00_0000 | (i as u32).wrapping_mul(2654435761) >> 8).collect();
+        let page = under.clone();
+        let mut out = vec![0u32; w * h];
+        let frames = 200;
+        for (name, shaded) in [("plain copy", false), ("copy and shade", true)] {
+            let t = std::time::Instant::now();
+            for k in 0..frames {
+                let split = 40 + (k * 3) % 640;
+                let shift = ((w - split) as f32 * 0.3).round() as usize;
+                let shade = Shade::new(split, w);
+                for y in 0..h {
+                    let row = y * w;
+                    if shaded {
+                        shade.copy(&mut out[row..row + split], &under[row + shift..row + shift + split]);
+                    } else {
+                        out[row..row + split].copy_from_slice(&under[row + shift..row + shift + split]);
+                    }
+                    out[row + split..row + w].copy_from_slice(&page[row..row + w - split]);
+                }
+            }
+            let ms = t.elapsed().as_secs_f64() * 1000.0 / frames as f64;
+            println!("{name}: {ms:.3} ms a frame (720 x 1600, the page anywhere)");
+            std::hint::black_box(&out);
+        }
     }
 }

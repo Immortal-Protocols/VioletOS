@@ -220,9 +220,11 @@ pub fn slide(cv: &mut Canvas, under: &[Color], pane: &[Color], offset: i32, from
     if from_right {
         let off = offset.clamp(0, w as i32) as usize;
         let give = ((w - off) as f32 * 0.3).round() as usize;
+        // (9 Dec) the page under it dimmed, with the page's shadow, as iOS (fp::back::Shade)
+        let shade = violet::faceplate::back::Shade::new(off, w);
         for y in 0..h {
             let row = y * w;
-            cv.px[row..row + off].copy_from_slice(&under[row + give..row + give + off]);
+            shade.copy(&mut cv.px[row..row + off], &under[row + give..row + give + off]);
             cv.px[row + off..row + w].copy_from_slice(&pane[row..row + w - off]);
         }
     } else {

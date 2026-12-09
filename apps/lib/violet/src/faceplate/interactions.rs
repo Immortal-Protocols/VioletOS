@@ -38,6 +38,14 @@ pub mod swipe_back {
     pub const RUBBER_BAND: f32 = 0.5;
     pub const UNDER: f32 = 0.3;
     pub const DIM: f32 = 0.1;
+    /// (9 Dec, faceplate interactions.swipeBack.shadow) iOS's shadow left of the page's edge
+    pub mod shadow {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const WIDTH: f32 = 9.0;
+        pub const FROM: f32 = 0.047;
+        pub const TO: f32 = 0.071;
+    }
 }
 pub mod power_key {
     #[allow(unused_imports)]
