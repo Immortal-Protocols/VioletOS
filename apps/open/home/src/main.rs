@@ -1259,6 +1259,13 @@ fn main() {
                 violet::haptic("tick");
                 let name = m.name.clone();
                 match hit {
+                    // (your own application) its source opened, or made private: the menu closes
+                    hold::Hit::Source => {
+                        hold::set_open_source(&name, !hold::open_source(&name));
+                        if let Some(m) = hold.as_mut() {
+                            m.close(Instant::now());
+                        }
+                    }
                     hold::Hit::Rename | hold::Hit::Edit => {
                         // the menu goes at once: Home as it stood, the tile at rest
                         let Some(m) = hold.take() else { continue };
@@ -1280,6 +1287,7 @@ fn main() {
                                 renaming = Some(r);
                             }
                             hold::Hit::Edit => edit_now = true,
+                            hold::Hit::Source => {}
                         }
                         let all = c.bounds();
                         show(&mut c, &mut screen, all, &home, &s);

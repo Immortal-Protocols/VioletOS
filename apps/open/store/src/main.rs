@@ -46,6 +46,18 @@ const SHEET_KEY: &str = "__sheet__";
 
 /// The catalogue as the handset has it now: what is here, what the image's manifests say,
 /// and the cached/live `topic:violetos` GitHub apps.
+/// Put `pkg_id` on the list of your own applications (`fp.mineApps`, comma separated).
+fn mark_mine(pkg_id: &str) {
+    let now = violet::sys("get fp.mineApps");
+    let now = now.trim();
+    let mut names: Vec<&str> = if now.starts_with("error") { Vec::new() } else { now.split(',').filter(|n| !n.is_empty() && *n != "-").collect() };
+    if pkg_id.is_empty() || pkg_id.contains([',', ' ']) || names.contains(&pkg_id) {
+        return;
+    }
+    names.push(pkg_id);
+    violet::sys(&format!("set fp.mineApps {}", names.join(",")));
+}
+
 fn catalog(remote: &[github::RemoteRepo]) -> Vec<Entry> {
     let read = |path: &str| fs::read_to_string(path).unwrap_or_default();
     let mut all = catalogue::build_with_remote(&read("/apps/.home"), &read("/apps/.manifests"), remote);
@@ -619,6 +631,11 @@ impl Store {
                 }
                 github::WorkerMsg::InstallDone(outcome) => match outcome {
                     github::InstallOutcome::Ok { key, pkg_id } => {
+                        // (9 Dec, night) one of your own applications: Home's hold menu then offers its
+                        // Open source (hold.rs `rows_for` reads `fp.mineApps`)
+                        if self.entries.iter().any(|e| e.key == key && e.mine()) {
+                            mark_mine(&pkg_id);
+                        }
                         self.fetching.remove(&key);
                         self.downloading.remove(&key);
                         self.no_release.remove(&key);

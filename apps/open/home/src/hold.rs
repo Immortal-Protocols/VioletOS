@@ -47,14 +47,58 @@ const ROW_ICON: Color = 0xFFCCCCCC;
 pub enum Hit {
     Rename,
     Edit,
+    /// (your own applications) Open source, or Make it private
+    Source,
 }
 
 // (9 Dec, evening, the owner: "first the Edit Home and then the Rename below that"; faceplate e096896)
 const ROWS: [(Hit, &str); 2] = [(Hit::Edit, "Edit Home"), (Hit::Rename, "Rename")];
 
+/// (9 Dec, night, the owner: "the hold menu should have Open source for the apps I created"; faceplate
+/// os/shell.js `holdMenu`) the rows for the application `name`: Open source, or Make it private, after
+/// them when it is one of yours (`fp.mineApps`, the Store's list of what it put here from your own
+/// catalogue entries)
+pub fn rows_for(name: &str) -> Vec<(Hit, &'static str)> {
+    let mut rows = ROWS.to_vec();
+    if list("fp.mineApps").iter().any(|n| n == name) {
+        rows.push((Hit::Source, if open_source(name) { "Make it private" } else { "Open source" }));
+    }
+    rows
+}
+
+/// Whether your application `name` is open source (My Violet's lists: `fp.openSource`, `fp.closedSource`).
+pub fn open_source(name: &str) -> bool {
+    list("fp.openSource").iter().any(|n| n == name)
+}
+
+/// Open your application `name`'s source, or make it private (the lists My Violet keeps too).
+pub fn set_open_source(name: &str, on: bool) {
+    let mut opened: Vec<String> = list("fp.openSource").into_iter().filter(|n| n != name).collect();
+    let mut closed: Vec<String> = list("fp.closedSource").into_iter().filter(|n| n != name).collect();
+    if on { opened.push(name.to_string()) } else { closed.push(name.to_string()) }
+    set_list("fp.openSource", &opened);
+    set_list("fp.closedSource", &closed);
+}
+
+fn list(key: &str) -> Vec<String> {
+    let v = violet::sys(&format!("get {key}"));
+    let v = v.trim();
+    if v.starts_with("error") {
+        return Vec::new();
+    }
+    v.split(',').filter(|s| !s.is_empty() && *s != "-").map(String::from).collect()
+}
+
+fn set_list(key: &str, ids: &[String]) {
+    let v = ids.join(",");
+    violet::sys(&format!("set {key} {}", if v.is_empty() { "-" } else { &v }));
+}
+
 pub struct Menu {
     /// the application held, and the tile's index in Home's list when it was held
     pub name: String,
+    /// its rows (Open source after the two for your own applications)
+    pub rows: Vec<(Hit, &'static str)>,
     pub index: usize,
     /// the tile's box on the glass (device px)
     pub tile: Rect,
@@ -110,7 +154,8 @@ impl Menu {
     /// its press as it is now (size and speed).
     pub fn open(home: &Home, s: &State, c: &Canvas, i: usize, press: (f32, f32), now: Instant) -> Option<Menu> {
         let tile = home.tile_rect(i)?;
-        let (at, below) = place(tile, ROWS.len());
+        let rows = rows_for(&s.apps[i].name);
+        let (at, below) = place(tile, rows.len());
         let origin = ((tile.x0 + tile.x1) as f32 / 2.0, if below { at.y0 as f32 } else { at.y1 as f32 });
         let mut base = Canvas::new(c.w, c.h);
         base.copy_rows(c, 0, c.h as i32);
@@ -123,6 +168,7 @@ impl Menu {
         grow.to(GROW, 0.0);
         let mut m = Menu {
             name: s.apps[i].name.clone(),
+            rows,
             index: i,
             tile,
             at,
@@ -151,7 +197,7 @@ impl Menu {
 
     /// The menu drawn anew into its picture (a size chosen, a row pressed).
     pub fn paint(&mut self, f: &Typography) {
-        draw_menu(&mut self.sprite, f, self.pressed);
+        draw_menu(&mut self.sprite, f, self.pressed, &self.rows);
     }
 
     /// What a touch at (x, y) is on: a size, a row, or nothing of the menu (None).
@@ -164,7 +210,7 @@ impl Menu {
         let top = PAD;
         if ly >= top {
             let k = ((ly - top) / ROW_H).floor() as usize;
-            return ROWS.get(k).map(|r| r.0);
+            return self.rows.get(k).map(|r| r.0);
         }
         None
     }
@@ -425,19 +471,26 @@ fn row_icon(c: &mut Canvas, hit: Hit, x: f32, y: f32) {
             seg((4.0, 8.0), (20.0, 8.0));
             seg((4.0, 16.0), (20.0, 16.0));
         }
+        Hit::Source => {
+            // (os/shell.js: M9 18l-6-6 6-6 M15 6l6 6-6 6)
+            seg((9.0, 18.0), (3.0, 12.0));
+            seg((3.0, 12.0), (9.0, 6.0));
+            seg((15.0, 6.0), (21.0, 12.0));
+            seg((21.0, 12.0), (15.0, 18.0));
+        }
     }
 }
 
 /// The menu at rest into `c` (its own picture, the menu's size, black where the menu is):
 /// `pressed` what a finger is on.
-pub fn draw_menu(c: &mut Canvas, f: &Typography, pressed: Option<Hit>) {
+pub fn draw_menu(c: &mut Canvas, f: &Typography, pressed: Option<Hit>, rows: &[(Hit, &str)]) {
     let all = c.bounds();
     c.reset_clip();
     c.fill(all, 0xFF00_0000);
     let inner = WIDTH - 2.0 * PAD;
     let words = fp::Style { size: 15.0, line: 20.0, tracking_em: -0.112 / 15.0, ..fp::t().body };
     let mut y = PAD;
-    for (hit, word) in ROWS {
+    for &(hit, word) in rows {
         if pressed == Some(hit) {
             c.round_rect(fp::bounds(PAD, y, inner, ROW_H), INNER_RADIUS * fp::SCALE, PRESSED);
         }
