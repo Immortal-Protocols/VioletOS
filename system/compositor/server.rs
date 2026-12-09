@@ -620,6 +620,8 @@ pub struct Display {
     /// The agent's liquid at the top edge (`agentDrop`: top, round 34), and whether the agent's
     /// page was in front at the last pass (its leaving runs the liquid's closing).
     drop_top: bool,
+    /// What the Open Runtime said of the next prompt besides its title (SCREEN_PROMPT_WHY).
+    pub words: trusted::Words,
     /// (9 Dec) The agent's key stands at the foot of Home and Home is in front (SYNC tail[7] bit
     /// 2): no droplet there.
     key_home: bool,
@@ -725,6 +727,7 @@ impl Display {
             front_since: 0,
             droplet_cover: false,
             drop_top: false,
+            words: trusted::Words::NONE,
             key_home: false,
             agent_was_front: false,
             counts: (0, 0),
@@ -997,11 +1000,20 @@ impl Display {
                     let ask = if m.value == trusted::CAP_PAIR {
                         Ask::pair(m.arg, &name[..TITLE], &name[24..30], name[30])
                     } else {
-                        Ask::new(m.arg, m.value, &name[..TITLE], m.tail[0] == 1)
+                        let mut ask = Ask::new(m.arg, m.value, &name[..TITLE], m.tail[0] == 1);
+                        // what the Open Runtime said of this app's prompt just before it
+                        if self.words.pid == m.arg {
+                            ask.words = self.words;
+                        }
+                        ask
                     };
+                    self.words = trusted::Words::NONE;
                     self.ui.ask(ask)
                 };
                 if ok { Message::result(0) } else { Message::error(DENIED) }
+            }
+            SCREEN_PROMPT_WHY => {
+                if self.words.take(m.arg, m.value, &m.data) { Message::result(0) } else { Message::error(DENIED) }
             }
             SCREEN_SHARE => match m.value {
                 SHARE_REVOKE => {

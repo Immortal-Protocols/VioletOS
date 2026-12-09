@@ -361,6 +361,40 @@ fn keypad_layout() {
     assert_eq!(prompt_hit(360, 600), None);
 }
 
+/// (9 Dec) Why an app asks, from its manifest's `why:` line, as Studio's prompt prints it, and
+/// Display's words (trusted.rs `Words`) taking it in pieces of 32 for that app alone.
+#[test]
+fn why_an_app_asks_comes_from_its_manifest() {
+    let text = "caps: location\ndata: lastbook-map.vmap\nwhy: It shows the way to water and to places near you.\n";
+    let (why, n) = manifest_why(text);
+    assert_eq!(&why[..n], b"It shows the way to water and to places near you.");
+    assert_eq!(manifest_why("caps: net\n").1, 0);
+    // ’ and · as the prompt's type has them; anything else left out; at most WHY
+    let (why, n) = manifest_why("why: It\u{2019}s on \u{b7} caf\u{e9}");
+    assert_eq!(&why[..n], b"It\x92s on \xb7 caf");
+    assert_eq!(manifest_why(&format!("why: {}", "a".repeat(200))).1, WHY);
+    // Display takes the pieces in turn, for the app the name piece began
+    let (why, n) = manifest_why(text);
+    let mut words = Words::NONE;
+    let mut piece = [0u8; 32];
+    piece[..7].copy_from_slice(b"compass");
+    assert!(words.take(9, 0, &piece));
+    for (k, chunk) in why[..n].chunks(32).enumerate() {
+        let mut piece = [0u8; 32];
+        piece[..chunk.len()].copy_from_slice(chunk);
+        assert!(!words.take(8, k as u32 + 1, &piece), "another app's");
+        assert!(words.take(9, k as u32 + 1, &piece));
+    }
+    assert!(!words.take(9, 1, &piece), "out of turn");
+    let mut ask = trusted::Ask::new(9, CAP_LOCATION, b"Compass", false);
+    ask.words = words;
+    assert_eq!(ask.why(), &why[..n]);
+    assert_eq!(ask.picture(), Some(&b"compass"[..]));
+    // a picture's name is a folder's: nothing else of it is kept
+    assert!(words.take(9, 0, b"../x Y\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0"));
+    assert_eq!(&words.picture[..words.picture_len], b"x");
+}
+
 #[test]
 fn consent_rules() {
     let mut c = Consent::default();

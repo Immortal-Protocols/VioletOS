@@ -461,12 +461,15 @@ def root_certificates():
 
 
 # An app's manifest: what it may use (runtime/open/policy.rs). "caps:" names
-# capabilities, "data:" files directly in /data it shares; '#' starts a comment.
+# capabilities, "data:" files directly in /data it shares, "why:" why it asks
+# for them in its own words (a sentence Studio's prompt prints under the
+# question: runtime/open/sysui.rs `manifest_why`); '#' starts a comment.
 # An app without one gets only its own /data, the screen and touch.
 MANIFEST = "manifest.txt"
 CAPS = ("net", "audio-out", "mic", "bluetooth", "camera", "hci", "wifi-admin", "system", "install-apps", "biometrics", "location", "llm")
 SHARE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,22}")
 SERVE = ("apps", "lan")
+WHY = 96
 
 
 def read_manifest(text, where, others=()):
@@ -479,8 +482,16 @@ def read_manifest(text, where, others=()):
             continue
         key, sep, rest = line.partition(":")
         words = rest.replace(",", " ").split()
-        if not sep or key.strip() not in ("caps", "data", "tmp", "serve"):
-            raise SystemExit(f"{where}:{n}: expected 'caps: ...', 'data: ...', 'tmp: ...' or 'serve: ...'")
+        if not sep or key.strip() not in ("caps", "data", "tmp", "serve", "why"):
+            raise SystemExit(f"{where}:{n}: expected 'caps: ...', 'data: ...', 'tmp: ...', 'serve: ...' or 'why: ...'")
+        if key.strip() == "why":
+            # as written (its commas too): what Display's prompt type has, ASCII, ’ and ·
+            why = " ".join(rest.split())
+            bad = sorted({c for c in why if not (" " <= c <= "~" or c in "\u2019\u00b7")})
+            if not why or bad or len(why) > WHY:
+                raise SystemExit(f"{where}:{n}: why: is one sentence of at most {WHY} characters in ASCII, ’ and · (got {bad or len(why)})")
+            out.append(f"why: {why}")
+            continue
         if key.strip() == "serve":
             # Who its sockets serve (runtime/open/loopback.rs serve_words):
             # other apps over loopback, and the network on the wildcard.

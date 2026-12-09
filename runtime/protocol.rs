@@ -491,6 +491,12 @@ pub const SCREEN_PASSCODE: u32 = 0x5c04;
 /// A prompt for the app in front: value the capability (one bit, 0 to
 /// withdraw), arg its pid, data[0..24] its title, tail[0] 1 if installed.
 pub const SCREEN_PROMPT: u32 = 0x5c05;
+/// What the next prompt for app `arg` says besides its title (Studio's,
+/// system/compositor/trusted.rs `Words`), sent just before its SCREEN_PROMPT:
+/// value 0, data the name of its picture (its folder's name, zero-padded; the
+/// words start afresh); value 1, 2, 3, data the next 32 bytes of why it asks
+/// (runtime/open/sysui.rs `manifest_why`). DENIED for a piece out of turn.
+pub const SCREEN_PROMPT_WHY: u32 = 0x5c0d;
 /// The Bluetooth service (component 23, AArch64; services/bluetooth/server.rs)
 /// asks Display for the pairing prompt itself, on its own capability badged
 /// BLUETOOTH_COMPONENT: SCREEN_PROMPT with value CAP_PAIR (trusted.rs) and

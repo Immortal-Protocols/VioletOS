@@ -159,6 +159,29 @@ impl Notes {
     }
 }
 
+/// Why an app asks, as its manifest says it (a `why:` line, tools/build_initfs.py) and as Studio's
+/// prompt prints it (trusted.rs `Words`): printable ASCII, ’ and · as 0x92 and 0xb7, anything
+/// else left out, at most WHY bytes. Nothing (0 bytes) when the manifest gives no reason.
+pub fn manifest_why(text: &str) -> ([u8; WHY], usize) {
+    let mut out = [0u8; WHY];
+    let mut n = 0;
+    let Some(line) = text.lines().find_map(|l| l.trim_start().strip_prefix("why:")) else { return (out, 0) };
+    for c in line.split('#').next().unwrap_or("").trim().chars() {
+        let b = match c {
+            '\u{2019}' => 0x92,
+            '\u{b7}' => 0xb7,
+            ' '..='~' => c as u8,
+            _ => continue,
+        };
+        if n == WHY {
+            break;
+        }
+        out[n] = b;
+        n += 1;
+    }
+    (out, n)
+}
+
 /// A number in decimal (smaller than formatting it).
 pub fn dec(mut n: u64) -> String {
     let mut b = [0u8; 20];

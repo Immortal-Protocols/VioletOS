@@ -1,2 +1,4 @@
 caps:
 tmp: .faceplate-ask .faceplate-open .faceplate-mine
+# Why it asks, under the question of Studio's prompt (Faceplate os/shell.js PROMPTS).
+why: The apps it builds for you go on Home.

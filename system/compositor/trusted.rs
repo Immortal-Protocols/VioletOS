@@ -714,6 +714,53 @@ impl Pass {
 
 /// The longest app name a prompt or the band shows.
 pub const TITLE: usize = 24;
+/// The longest reason a prompt gives, and the longest name of a picture (runtime/open/sysui.rs
+/// `manifest_why`, protocol SCREEN_PROMPT_WHY).
+pub const WHY: usize = 96;
+pub const PICTURE_NAME: usize = 16;
+
+/// What a prompt says besides its title, as the Open Runtime gives it just before the prompt
+/// (SCREEN_PROMPT_WHY): the name of the app's picture and why it asks, in Studio's type's codes
+/// (printable ASCII, 0x92 ’ and 0xb7 ·; anything else is left out).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Words {
+    pub pid: u32,
+    pub picture: [u8; PICTURE_NAME],
+    pub picture_len: usize,
+    pub why: [u8; WHY],
+    pub why_len: usize,
+}
+impl Words {
+    pub const NONE: Words = Words { pid: 0, picture: [0; PICTURE_NAME], picture_len: 0, why: [0; WHY], why_len: 0 };
+    /// Piece `k` of SCREEN_PROMPT_WHY for app `pid`: 0 the picture's name (and the words start
+    /// afresh), 1, 2 and 3 why's 32-byte pieces in turn; a piece for another app, or out of
+    /// turn, is not taken.
+    pub fn take(&mut self, pid: u32, k: u32, data: &[u8; 32]) -> bool {
+        let text = &data[..data.iter().position(|&b| b == 0).unwrap_or(32)];
+        if k == 0 {
+            *self = Words::NONE;
+            self.pid = pid;
+            for &b in text.iter().take(PICTURE_NAME) {
+                if b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_' {
+                    self.picture[self.picture_len] = b;
+                    self.picture_len += 1;
+                }
+            }
+            return true;
+        }
+        if pid == 0 || pid != self.pid || k > 3 || self.why_len > (k as usize - 1) * 32 {
+            return false;
+        }
+        self.why_len = self.why_len.max((k as usize - 1) * 32).min(WHY);
+        for &b in text {
+            if self.why_len < WHY && ((0x20..0x7f).contains(&b) || b == 0x92 || b == 0xb7) {
+                self.why[self.why_len] = b;
+                self.why_len += 1;
+            }
+        }
+        true
+    }
+}
 
 /// A prompt as Display shows it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -732,6 +779,8 @@ pub struct Ask {
     /// did (the Bluetooth service's pairing prompt). Only the asker may
     /// withdraw it, and its answer goes to the asker alone.
     pub by: u32,
+    /// The app's picture and why it asks (Studio's prompts).
+    pub words: Words,
 }
 impl Ask {
     /// The app's name as it may be drawn: the system font's letters only.
@@ -743,7 +792,7 @@ impl Ask {
             title[len] = if b.is_ascii_lowercase() { b } else { clean(b) };
             len += 1;
         }
-        Ask { pid, cap, title, len, installed, code: [0; 6], kind: 0, by: 0 }
+        Ask { pid, cap, title, len, installed, code: [0; 6], kind: 0, by: 0, words: Words::NONE }
     }
     /// A pairing prompt: the device's name, the digits and which prompt.
     pub fn pair(pid: u32, name: &[u8], code: &[u8], kind: u8) -> Ask {
@@ -756,6 +805,14 @@ impl Ask {
     }
     pub fn title(&self) -> &[u8] {
         &self.title[..self.len.min(TITLE)]
+    }
+    /// Why the app asks, in its own words (empty: it gave none).
+    pub fn why(&self) -> &[u8] {
+        &self.words.why[..self.words.why_len.min(WHY)]
+    }
+    /// The name of the app's picture, if it was given one.
+    pub fn picture(&self) -> Option<&[u8]> {
+        (self.words.picture_len > 0).then(|| &self.words.picture[..self.words.picture_len.min(PICTURE_NAME)])
     }
 }
 /// A byte as the trusted UI draws it: capitals, digits, space and `-./:`.
