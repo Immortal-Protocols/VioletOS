@@ -35,12 +35,126 @@ extern "C" {
 }
 
 // Full-system updates into the inactive boot slot (slotwrite.rs). Built for
-// QEMU (no package_catalog) and, only with --cfg slot_ota, for the handset,
-// which no build enables yet (targets/moto-g-pure/emmc.rs says why).
+// QEMU (no package_catalog), Fogona (`fogona_slot_health`: real A<->B
+// inactive-slot GPT ping-pong across LUN 3 `boot_a` and LUN 5 `boot_b`), and,
+// only with `--cfg slot_ota`, for Ellis (targets/moto-g-pure/emmc.rs).
 #[cfg(any(slot_ota, not(package_catalog)))]
 #[path = "slotwrite.rs"]
 mod slotwrite;
-#[cfg(any(slot_ota, not(package_catalog)))]
+#[cfg(all(fogona_slot_health, any(slot_ota, not(package_catalog))))]
+mod ota {
+    use super::slotwrite::{Error, FogonaAbUpdater, FogonaSlotMedium, Sector, HASH_STEP};
+    use super::{APP_WINDOW, APP_WINDOW_SECTORS};
+    use crate::block::Disk;
+    use crate::protocol::*;
+    /// In APPSTORE's `value`: the inactive OTA boot slot instead of the app extent.
+    pub const SLOT: u32 = 1 << 31;
+    /// With SLOT on EXECUTE: hash `arg` sectors (at most HASH_STEP) from `value`.
+    pub const HASH: u32 = 1 << 30;
+    /// The supervisor's requests (badge 0). `OTAK` is handled by `mark_healthy_b`.
+    pub const INFO: u32 = 0x4f54_4149; // "OTAI"
+    pub const MANIFEST: u32 = 0x4f54_414d; // "OTAM"
+    pub const DIGEST: u32 = 0x4f54_4144; // "OTAD"
+    pub const SWITCH: u32 = 0x4f54_4153; // "OTAS"
+    pub struct Raw<'a>(pub &'a mut Disk);
+    impl FogonaSlotMedium for Raw<'_> {
+        fn running_proven(&mut self) -> Result<bool, ()> { self.0.ab_running_proven() }
+        fn guard_target_unbootable(&mut self) -> Result<(), ()> { self.0.ab_guard_target_unbootable() }
+        fn switch_to_target(&mut self) -> Result<(), ()> { self.0.ab_switch_to_target() }
+        fn write_target_run(&mut self, first: u32, buf: &[u8]) -> Result<(), ()> { self.0.ab_write_target_run(first, buf) }
+        fn read_target_run(&mut self, first: u32, buf: &mut [u8]) -> Result<(), ()> { self.0.ab_read_target_run(first, buf) }
+        fn flush_target(&mut self) -> Result<(), ()> { self.0.ab_flush_target() }
+        fn validate_head(&self, s0: &Sector, s8: &Sector) -> Result<(), ()> { self.0.ab_validate_head(s0, s8) }
+    }
+    pub fn open(d: Option<&mut Disk>) -> FogonaAbUpdater {
+        FogonaAbUpdater::new(d.and_then(|disk| disk.open_ab_ota()))
+    }
+    fn answer(r: Result<u32, Error>) -> Message {
+        match r {
+            Ok(v) => Message::result(v),
+            Err(Error::Bounds | Error::Order | Error::Trial) => Message::error(DENIED),
+            Err(Error::Digest | Error::Metadata(_)) => Message::error(INVALID),
+            Err(Error::Unavailable | Error::Io) => Message::error(OFFLINE),
+        }
+    }
+    /// The Open Runtime / File Bridge requests (badge 3), through the 64 KiB app window.
+    pub fn serve(d: &mut Disk, u: &mut FogonaAbUpdater, write: bool, value: u32, count: u32) -> Message {
+        let mut m = Raw(d);
+        if !write && value == 0 && count == 0 {
+            let cap = u.capacity();
+            let trial = matches!(u.proven(&mut m), Ok(false)) as u32;
+            return Message::result(if cap == 0 { 0 } else { cap | ((u.running().unwrap_or(0) as u32) << 31) | (trial << 30) });
+        }
+        if write && value & HASH != 0 {
+            if count == 0 || count > HASH_STEP {
+                return Message::error(DENIED);
+            }
+            return answer(u.hash(&mut m, value & !HASH, count));
+        }
+        if write && count == 0 {
+            return answer(m.flush_target().map(|_| 0).map_err(|_| Error::Io));
+        }
+        if count == 0 || count as usize > APP_WINDOW_SECTORS {
+            return Message::error(DENIED);
+        }
+        // 16 KiB (32 sectors = 4 UFS blocks) batches fit comfortably on Storage's
+        // 128 KiB stack, keep sector 0 + sector 8 together for v4 head validation,
+        // and use multi-block UFS DMA runs on the inactive target LUN.
+        let mut buf = [0u8; 32 * 512];
+        let mut done = 0u32;
+        while done < count {
+            let n = (count - done).min(32);
+            let bytes = n as usize * 512;
+            let window = unsafe { APP_WINDOW.add(done as usize * 512) };
+            let r = if write {
+                unsafe { core::ptr::copy_nonoverlapping(window, buf.as_mut_ptr(), bytes) };
+                u.write_bytes(&mut m, value + done, &buf[..bytes])
+            } else {
+                u.read_bytes(&mut m, value + done, &mut buf[..bytes]).map(|_| {
+                    unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), window, bytes) };
+                })
+            };
+            if let Err(e) = r {
+                return answer(Err(e));
+            }
+            done += n;
+        }
+        Message::result(count)
+    }
+    /// The supervisor's requests (badge 0): info, manifest, read-back digest, switch.
+    pub fn supervisor(d: &mut Disk, u: &mut FogonaAbUpdater, m: &Message) -> Option<Message> {
+        let mut raw = Raw(d);
+        let mut r = match m.op {
+            INFO => Message::result(u.capacity()),
+            MANIFEST => match u.manifest(&mut raw) {
+                Ok(s) if m.value as usize <= 512 - 40 => {
+                    let at = m.value as usize;
+                    let mut r = Message::result(0);
+                    r.data.copy_from_slice(&s[at..at + 32]);
+                    r.tail.copy_from_slice(&s[at + 32..at + 40]);
+                    r
+                }
+                Ok(_) => Message::error(DENIED),
+                Err(e) => answer(Err(e)),
+            },
+            DIGEST => match u.digest(m.value) {
+                Ok(digest) => {
+                    let mut r = Message::result(m.value);
+                    r.data = digest;
+                    r
+                }
+                Err(e) => answer(Err(e)),
+            },
+            SWITCH => answer(u.switch(&mut raw, m.value, &m.data).map(|_| 0)),
+            _ => return None,
+        };
+        if r.op == OK {
+            r.arg = u.running().unwrap_or(0) as u32;
+        }
+        Some(r)
+    }
+}
+#[cfg(all(not(fogona_slot_health), any(slot_ota, not(package_catalog))))]
 mod ota {
     use super::slotwrite::{Error, Geometry, Medium, Sector, Updater, HASH_STEP};
     use super::{APP_WINDOW, APP_WINDOW_SECTORS};

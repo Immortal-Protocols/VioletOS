@@ -289,3 +289,508 @@ fn the_supervisors_own_check_applies_the_builds_floor_and_the_read_back_digest()
         assert_eq!(shipped_verify(&bytes, None).2, why);
     }
 }
+
+/// RAII guard so every test clears its thread-local slot handler on exit.
+struct SlotHandlerGuard;
+impl Drop for SlotHandlerGuard {
+    fn drop(&mut self) {
+        crate::filebridge::bridge::host_storage::set_slot_handler(None);
+    }
+}
+
+/// Mirror `services/storage/storage.rs` `ota::serve` over a shared `(Disk, Updater)`
+/// so AArch64 `filebridge` (`services/files/server.rs` `UPDATE_*`) drives the shipped
+/// `slotwrite::Updater` end-to-end.
+fn attach_slot_handler(state: std::rc::Rc<std::cell::RefCell<(Disk, Updater)>>) -> SlotHandlerGuard {
+    use crate::filebridge::bridge::proto;
+    use crate::protocol::{Message, DENIED, INVALID, OFFLINE};
+    let answer = |r: Result<u32, Error>| match r {
+        Ok(v) => Message::result(v),
+        Err(Error::Bounds | Error::Order | Error::Trial) => Message::error(DENIED),
+        Err(Error::Digest | Error::Metadata(_)) => Message::error(INVALID),
+        Err(Error::Unavailable | Error::Io) => Message::error(OFFLINE),
+    };
+    crate::filebridge::bridge::host_storage::set_slot_handler(Some(Box::new(move |write, value, count, win| {
+        let mut guard = state.borrow_mut();
+        let (disk, updater) = &mut *guard;
+        if !write && value == 0 && count == 0 {
+            let cap = updater.capacity();
+            let trial = matches!(updater.proven(disk), Ok(false)) as u32;
+            return Message::result(if cap == 0 { 0 } else { cap | ((updater.running().unwrap_or(0) as u32) << 31) | (trial << 30) });
+        }
+        if write && value & proto::HASH != 0 {
+            if count == 0 || count > HASH_STEP {
+                return Message::error(DENIED);
+            }
+            return answer(updater.hash(disk, value & !proto::HASH, count));
+        }
+        if write && count == 0 {
+            return answer(disk.flush().map(|_| 0).map_err(|_| Error::Io));
+        }
+        if count == 0 || count as usize > 128 {
+            return Message::error(DENIED);
+        }
+        let mut sectors: Vec<Sector> = (0..count as usize)
+            .map(|k| {
+                let mut s = [0u8; 512];
+                if write {
+                    s.copy_from_slice(&win[k * 512..(k + 1) * 512]);
+                }
+                s
+            })
+            .collect();
+        let r = if write {
+            updater.write(disk, value, &mut sectors)
+        } else {
+            updater.read(disk, value, &mut sectors).map(|_| {
+                for (k, s) in sectors.iter().enumerate() {
+                    win[k * 512..(k + 1) * 512].copy_from_slice(s);
+                }
+            })
+        };
+        match r {
+            Ok(()) => Message::result(count),
+            Err(e) => answer(Err(e)),
+        }
+    })));
+    SlotHandlerGuard
+}
+
+/// Stage a chunk via Settings' `/data/settings.ota-staging` through the shipped AArch64 File Bridge.
+fn bridge_stage_write(
+    rt: &mut crate::filebridge::Runtime,
+    who_settings: &crate::filebridge::Who,
+    sector: u32,
+    exact: u32,
+    bytes: &[u8],
+) -> Result<(crate::protocol::Message, u32), i32> {
+    use crate::filebridge::{self as fb, bridge::proto};
+    let path = "/data/settings.ota-staging";
+    assert!(rt.fs.create_as(who_settings, path, true, true, 10));
+    assert_eq!(rt.fs.write_as(who_settings, path, 0, false, bytes, 10), Ok(bytes.len() as u64));
+    fb::data::update(proto::UPDATE_WRITE, path, &[sector, exact])
+}
+
+#[test]
+fn aarch64_file_bridge_stages_verifies_switches_and_marks_update() {
+    use crate::filebridge::{self as fb, bridge::proto, App};
+    use crate::protocol::{DENIED, OK};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let settings = Some(App { owner: "settings".into(), origin: 0, manifest: "caps: net system\n".into() });
+    let notes = Some(App { owner: "notes".into(), origin: 2, manifest: String::new() });
+    let (mut rt, bridge) = fb::phone(vec![settings, notes]);
+    let who_settings = rt.who(0, "/data/settings.ota-staging");
+    let who_notes = rt.who(1, "/data/notes");
+    // Save ordinary user data to verify it survives the full OTA lifecycle untouched.
+    assert!(rt.fs.create_as(&who_notes, "/data/notes", true, true, 1));
+    assert_eq!(rt.fs.write_as(&who_notes, "/data/notes", 0, false, b"keep-across-ota", 1), Ok(15));
+    assert!(fb::data::sync(&mut rt.fs));
+
+    let mut disk = Disk::factory();
+    assert_eq!(disk.bootloader(), Some(0));
+    let updater = Updater::from_control(Some(GEO), &mut disk);
+    let slot_state = Rc::new(RefCell::new((disk, updater)));
+    let _guard = attach_slot_handler(slot_state.clone());
+
+    // UPDATE_INFO reports slot capacity, running slot A, and trial=0.
+    let (info, _) = fb::data::update(proto::UPDATE_INFO, "", &[]).unwrap();
+    assert_eq!(info.op, OK);
+    assert_eq!(info.value & !(3 << 30), GEO.sectors);
+    assert_eq!(info.value >> 31, 0, "running slot A");
+    assert_eq!((info.value >> 30) & 1, 0, "slot A is proven");
+
+    // Stage signed release v7 manifest via Settings' staging file and verify via supervisor `ota_verify` (floor 4).
+    let manifest = fixture("release.manifest");
+    let image = fixture("image.bin");
+    let (r, written) = bridge_stage_write(&mut rt, &who_settings, GEO.sectors - 1, 512, &manifest).unwrap();
+    assert_eq!((r.op, written), (OK, 1));
+    assert!(rt.fs.absent("/data/settings.ota-staging"), "bridge unlinks staging file after write");
+    let staged_manifest = {
+        let mut s = slot_state.borrow_mut();
+        let (d, u) = &mut *s;
+        u.manifest(d).unwrap()
+    };
+    let (version, expected_sectors, why) = shipped_verify(&staged_manifest, None);
+    assert_eq!((version, why), (7, 0));
+
+    // Stream image in 4-sector (2 KiB) pieces through the File Bridge.
+    let mut sector = 0u32;
+    for chunk in image.chunks(4 * 512) {
+        let (r, n) = bridge_stage_write(&mut rt, &who_settings, sector, 0, chunk).unwrap();
+        assert_eq!(r.op, OK);
+        assert_eq!(n, chunk.len().div_ceil(512) as u32);
+        assert!(rt.fs.absent("/data/settings.ota-staging"));
+        sector += n;
+    }
+    assert_eq!(sector, expected_sectors);
+
+    // Read-back hash in two steps through the File Bridge.
+    let (h1, _) = fb::data::update(proto::UPDATE_HASH, "", &[0, 5]).unwrap();
+    assert_eq!((h1.op, h1.value), (OK, 5));
+    let (h2, _) = fb::data::update(proto::UPDATE_HASH, "", &[5, expected_sectors - 5]).unwrap();
+    assert_eq!((h2.op, h2.value), (OK, expected_sectors));
+
+    // Supervisor `ota_verify` checks read-back digest and switches to slot B.
+    {
+        let mut s = slot_state.borrow_mut();
+        let (d, u) = &mut *s;
+        let digest = u.digest(expected_sectors).unwrap();
+        assert_eq!(shipped_verify(&staged_manifest, Some(digest)), (7, expected_sectors, 0));
+        u.switch(d, expected_sectors, &digest).unwrap();
+    }
+
+    // Reboot into trial slot B; restart File Bridge on the same Storage.
+    fb::restart(&bridge, &mut rt);
+    let who_settings = rt.who(0, "/data/settings.ota-staging");
+    let who_notes = rt.who(1, "/data/notes");
+    {
+        let mut s = slot_state.borrow_mut();
+        let (d, u) = &mut *s;
+        assert_eq!(d.bootloader(), Some(1), "trial boots slot B");
+        *u = Updater::from_control(Some(GEO), d);
+    }
+
+    // During trial, UPDATE_INFO reports running=b, trial=1, and UPDATE_WRITE is refused with DENIED.
+    let (info, _) = fb::data::update(proto::UPDATE_INFO, "", &[]).unwrap();
+    assert_eq!((info.op, info.value >> 31, (info.value >> 30) & 1), (OK, 1, 1));
+    let (r, _) = bridge_stage_write(&mut rt, &who_settings, 0, 0, &[9u8; 512]).unwrap();
+    assert_eq!(r.op, DENIED, "writes refused while running slot is a trial");
+
+    // Supervisor marks slot B successful after healthy period; UPDATE_INFO now reports trial=0.
+    {
+        let mut s = slot_state.borrow_mut();
+        let (d, u) = &mut *s;
+        let mut mark = Mark::new();
+        assert!(!mark.due(false, 0));
+        assert!(mark.due(true, 20));
+        assert_eq!(u.mark_successful(d), Ok(true));
+        mark.result(true, 20, 1);
+        assert!(mark.done());
+        for _ in 0..5 {
+            assert_eq!(d.bootloader(), Some(1));
+        }
+    }
+    let (info, _) = fb::data::update(proto::UPDATE_INFO, "", &[]).unwrap();
+    assert_eq!((info.op, info.value >> 31, (info.value >> 30) & 1), (OK, 1, 0));
+    assert_eq!(rt.fs.read_at_as(&who_notes, "/data/notes", 0, 64).as_deref(), Some(&b"keep-across-ota"[..]));
+}
+
+/// `Medium` adapter over `services/storage/tests/testdisk.rs` for torn-sector & reorder power-cut sweeps.
+struct TestDiskMedium(crate::testdisk::TestDisk);
+impl Medium for TestDiskMedium {
+    fn read(&mut self, lba: u32) -> Result<Sector, ()> {
+        use crate::blockdev::BlockDev;
+        let mut s = [0u8; 512];
+        self.0.read(u64::from(lba), &mut s)?;
+        Ok(s)
+    }
+    fn write(&mut self, lba: u32, s: &mut Sector) -> Result<(), ()> {
+        use crate::blockdev::BlockDev;
+        self.0.write(u64::from(lba), s)
+    }
+    fn flush(&mut self) -> Result<(), ()> {
+        use crate::blockdev::BlockDev;
+        self.0.flush()
+    }
+}
+
+#[test]
+fn power_cut_sweep_over_slotwrite_preserves_bootable_slot_and_recovers() {
+    let manifest = fixture("release.manifest");
+    let image = fixture("image.bin");
+    let total_sectors = (GEO.first[1] + GEO.sectors + 4) as usize;
+    let mut raw = vec![0u8; total_sectors * 512];
+    // Populate slot A with recognizable factory bytes so we verify zero corruption across every cut.
+    for s in 0..GEO.sectors as usize {
+        raw[(GEO.first[0] as usize + s) * 512..(GEO.first[0] as usize + s + 1) * 512].fill((0xa0 + (s % 13)) as u8);
+    }
+    let slot_a_snapshot = raw[GEO.first[0] as usize * 512..(GEO.first[0] + GEO.sectors) as usize * 512].to_vec();
+    let mut c = Control::initial(0);
+    c.set_unbootable(1).unwrap();
+    c.set_suffix(0);
+    raw[GEO.control as usize * 512..GEO.control as usize * 512 + 32].copy_from_slice(&c.encode());
+
+    let td = crate::testdisk::TestDisk::from_image(raw);
+    td.record();
+    let mut med = TestDiskMedium(td.clone());
+    let mut u = Updater::from_control(Some(GEO), &mut med);
+    let mut sectors: Vec<Sector> = image.chunks(512).map(|ch| {
+        let mut s = [0u8; 512];
+        s[..ch.len()].copy_from_slice(ch);
+        s
+    }).collect();
+    let n_sectors = sectors.len() as u32;
+    u.write(&mut med, 0, &mut sectors).unwrap();
+    let mut m_sec = [[0u8; 512]];
+    m_sec[0][..manifest.len()].copy_from_slice(&manifest);
+    u.write(&mut med, GEO.sectors - 1, &mut m_sec).unwrap();
+    assert_eq!(u.hash(&mut med, 0, n_sectors), Ok(n_sectors));
+    let digest = u.digest(n_sectors).unwrap();
+    u.switch(&mut med, n_sectors, &digest).unwrap();
+
+    let (base, log_len) = {
+        let st = td.0.borrow();
+        (st.base.clone(), st.log.len())
+    };
+    assert!(log_len > 10, "expected write+flush log entries");
+    let st = td.0.borrow();
+    let mut intact_a = 0usize;
+    let mut intact_b = 0usize;
+    let mut torn_control = 0usize;
+    let images = crate::testdisk::sweep(&base, &st.log, |cut, cut_img| {
+        // Slot A is NEVER modified by any cut.
+        assert_eq!(
+            &cut_img[GEO.first[0] as usize * 512..(GEO.first[0] + GEO.sectors) as usize * 512],
+            &slot_a_snapshot[..],
+            "cut {cut}: slot A was modified"
+        );
+        let ctrl_sector = &cut_img[GEO.control as usize * 512..(GEO.control as usize + 1) * 512];
+        match Control::decode(ctrl_sector) {
+            Err(_) => {
+                // Single-sector AOSP bootloader_control torn mid-write fails closed (CRC/magic).
+                torn_control += 1;
+            }
+            Ok(mut ctrl) => match ctrl.choose() {
+                Some(0) => {
+                    intact_a += 1;
+                    // Rebooting on A after any pre-switch cut allows a clean full retry.
+                    let mut retry_img = cut_img.clone();
+                    retry_img[GEO.control as usize * 512..GEO.control as usize * 512 + 32].copy_from_slice(&ctrl.encode());
+                    let mut retry_med = TestDiskMedium(crate::testdisk::TestDisk::from_image(retry_img));
+                    let mut retry_u = Updater::from_control(Some(GEO), &mut retry_med);
+                    let mut s_copy = sectors.clone();
+                    retry_u.write(&mut retry_med, 0, &mut s_copy).unwrap();
+                    let mut m_copy = m_sec;
+                    retry_u.write(&mut retry_med, GEO.sectors - 1, &mut m_copy).unwrap();
+                    assert_eq!(retry_u.hash(&mut retry_med, 0, n_sectors), Ok(n_sectors));
+                    let d = retry_u.digest(n_sectors).unwrap();
+                    assert_eq!(d, digest);
+                    retry_u.switch(&mut retry_med, n_sectors, &d).unwrap();
+                }
+                Some(1) => {
+                    intact_b += 1;
+                    // Whenever slot B is chosen, its full image AND manifest MUST already be durable and valid!
+                    let b_start = GEO.first[1] as usize * 512;
+                    let b_img = &cut_img[b_start..b_start + n_sectors as usize * 512];
+                    let b_man = &cut_img[(GEO.first[1] + GEO.sectors - 1) as usize * 512..(GEO.first[1] + GEO.sectors) as usize * 512];
+                    let parsed = ota::check(b_man, TARGET, KEYS, 4, GEO.sectors, crate::open::sha256, p256)
+                        .expect("cut {cut}: switched slot B manifest must be valid");
+                    assert_eq!(ota::matches(&parsed, &crate::open::sha256(b_img)), Ok(()), "cut {cut}: switched slot B image must be durable");
+                }
+                other => panic!("cut {cut}: unexpected chosen slot {other:?}"),
+            },
+        }
+    });
+    assert!(images > 20 && intact_a > 0 && intact_b > 0, "images={images} a={intact_a} b={intact_b} torn={torn_control}");
+}
+
+#[test]
+fn file_bridge_fault_mid_staging_fails_cleanly_and_recovers_on_retry() {
+    use crate::filebridge::{self as fb, bridge::proto, App};
+    use crate::protocol::OK;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let settings = Some(App { owner: "settings".into(), origin: 0, manifest: "caps: net system\n".into() });
+    let notes = Some(App { owner: "notes".into(), origin: 2, manifest: String::new() });
+    let (mut rt, bridge) = fb::phone(vec![settings, notes]);
+    let who_settings = rt.who(0, "/data/settings.ota-staging");
+    let who_notes = rt.who(1, "/data/notes");
+    assert!(rt.fs.create_as(&who_notes, "/data/notes", true, true, 1));
+    assert_eq!(rt.fs.write_as(&who_notes, "/data/notes", 0, false, b"important-user-file", 1), Ok(19));
+    assert!(fb::data::sync(&mut rt.fs));
+
+    let mut disk = Disk::factory();
+    assert_eq!(disk.bootloader(), Some(0));
+    let updater = Updater::from_control(Some(GEO), &mut disk);
+    let slot_state = Rc::new(RefCell::new((disk, updater)));
+    let _guard = attach_slot_handler(slot_state.clone());
+
+    let manifest = fixture("release.manifest");
+    let image = fixture("image.bin");
+    let n_sectors = image.len().div_ceil(512) as u32;
+
+    // Stage manifest + first 4 sectors, then inject a File Bridge fault mid-staging write!
+    assert_eq!(bridge_stage_write(&mut rt, &who_settings, GEO.sectors - 1, 512, &manifest).unwrap().0.op, OK);
+    assert_eq!(bridge_stage_write(&mut rt, &who_settings, 0, 0, &image[..4 * 512]).unwrap().0.op, OK);
+    assert!(rt.fs.create_as(&who_settings, "/data/settings.ota-staging", true, true, 11));
+    assert_eq!(rt.fs.write_as(&who_settings, "/data/settings.ota-staging", 0, false, &image[4 * 512..8 * 512], 11), Ok(4 * 512));
+    bridge.borrow_mut().fault_next = true;
+    assert_eq!(fb::data::update(proto::UPDATE_WRITE, "/data/settings.ota-staging", &[4, 0]).err(), Some(proto::EIO));
+    assert_eq!(fb::data::restarts(), 1);
+    // Staging file was never persisted to /data; user data is intact; slot A still boots.
+    assert!(rt.fs.absent("/data/settings.ota-staging"));
+    assert_eq!(rt.fs.read_at_as(&who_notes, "/data/notes", 0, 64).as_deref(), Some(&b"important-user-file"[..]));
+    {
+        let s = slot_state.borrow();
+        let mut copy = s.0.clone();
+        assert_eq!(copy.bootloader(), Some(0));
+        assert!(!copy.control().bootable(1));
+    }
+
+    // Retry: stage everything cleanly, then fault once during UPDATE_HASH and retry hash + apply.
+    assert_eq!(bridge_stage_write(&mut rt, &who_settings, GEO.sectors - 1, 512, &manifest).unwrap().0.op, OK);
+    let mut sector = 0u32;
+    for chunk in image.chunks(4 * 512) {
+        let (r, n) = bridge_stage_write(&mut rt, &who_settings, sector, 0, chunk).unwrap();
+        assert_eq!(r.op, OK);
+        sector += n;
+    }
+    bridge.borrow_mut().fault_next = true;
+    assert_eq!(fb::data::update(proto::UPDATE_HASH, "", &[0, n_sectors]).err(), Some(proto::EIO));
+    assert_eq!(fb::data::restarts(), 2);
+
+    // Retry hash cleanly and switch.
+    let (h, _) = fb::data::update(proto::UPDATE_HASH, "", &[0, n_sectors]).unwrap();
+    assert_eq!((h.op, h.value), (OK, n_sectors));
+    {
+        let mut s = slot_state.borrow_mut();
+        let (d, u) = &mut *s;
+        let digest = u.digest(n_sectors).unwrap();
+        assert_eq!(shipped_verify(&u.manifest(d).unwrap(), Some(digest)), (7, n_sectors, 0));
+        u.switch(d, n_sectors, &digest).unwrap();
+        assert_eq!(d.bootloader(), Some(1));
+        for (k, chunk) in image.chunks(512).enumerate() {
+            assert_eq!(&d.read(GEO.first[1] + k as u32).unwrap()[..chunk.len()], chunk);
+        }
+    }
+    assert_eq!(rt.fs.read_at_as(&who_notes, "/data/notes", 0, 64).as_deref(), Some(&b"important-user-file"[..]));
+}
+
+#[test]
+fn unhealthy_trial_boot_restarts_never_marks_and_rolls_back_preserving_data() {
+    use crate::filebridge::{self as fb, bridge::proto, App};
+    use crate::protocol::OK;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let settings = Some(App { owner: "settings".into(), origin: 0, manifest: "caps: net system\n".into() });
+    let notes = Some(App { owner: "notes".into(), origin: 2, manifest: String::new() });
+    let (mut rt, bridge) = fb::phone(vec![settings, notes]);
+    let who_settings = rt.who(0, "/data/settings.ota-staging");
+    let who_notes = rt.who(1, "/data/notes");
+    assert!(rt.fs.create_as(&who_notes, "/data/notes", true, true, 1));
+    assert_eq!(rt.fs.write_as(&who_notes, "/data/notes", 0, false, b"survives-rollback", 1), Ok(17));
+    assert!(fb::data::sync(&mut rt.fs));
+
+    let mut disk = Disk::factory();
+    assert_eq!(disk.bootloader(), Some(0));
+    let updater = Updater::from_control(Some(GEO), &mut disk);
+    let slot_state = Rc::new(RefCell::new((disk, updater)));
+    let _guard = attach_slot_handler(slot_state.clone());
+
+    let manifest = fixture("release.manifest");
+    let image = fixture("image.bin");
+    let n_sectors = image.len().div_ceil(512) as u32;
+
+    assert_eq!(bridge_stage_write(&mut rt, &who_settings, GEO.sectors - 1, 512, &manifest).unwrap().0.op, OK);
+    assert_eq!(bridge_stage_write(&mut rt, &who_settings, 0, 0, &image).unwrap().0.op, OK);
+    assert_eq!(fb::data::update(proto::UPDATE_HASH, "", &[0, n_sectors]).unwrap().0.op, OK);
+    {
+        let mut s = slot_state.borrow_mut();
+        let (d, u) = &mut *s;
+        let digest = u.digest(n_sectors).unwrap();
+        u.switch(d, n_sectors, &digest).unwrap();
+    }
+
+    // Boot B ACTIVE_TRIES times; each boot runs components that fault before health -> Mark never marks.
+    for attempt in 1..=ACTIVE_TRIES {
+        fb::restart(&bridge, &mut rt);
+        let mut s = slot_state.borrow_mut();
+        let (d, u) = &mut *s;
+        assert_eq!(d.bootloader(), Some(1), "trial attempt {attempt}");
+        *u = Updater::from_control(Some(GEO), d);
+        assert_eq!(u.proven(d), Ok(false));
+        let mut mark = Mark::new();
+        assert!(!mark.due(false, 15));
+        mark.restart(); // component fault before 20 s health gate
+        assert!(!mark.due(false, 19));
+        assert!(!mark.done());
+        let c = d.control();
+        assert!(!c.slot(1).successful);
+        assert_eq!(c.slot(1).tries, ACTIVE_TRIES - attempt);
+    }
+
+    // Next boot: B's tries are exhausted -> bootloader rolls back to proven slot A, /data intact.
+    fb::restart(&bridge, &mut rt);
+    let who_settings = rt.who(0, "/data/settings.ota-staging");
+    let who_notes = rt.who(1, "/data/notes");
+    {
+        let mut s = slot_state.borrow_mut();
+        let (d, u) = &mut *s;
+        assert_eq!(d.bootloader(), Some(0), "fallback to slot A");
+        let c = d.control();
+        assert!(!c.bootable(1) && c.slot(0).successful);
+        *u = Updater::from_control(Some(GEO), d);
+        assert_eq!(u.proven(d), Ok(true));
+    }
+    assert_eq!(rt.fs.read_at_as(&who_notes, "/data/notes", 0, 64).as_deref(), Some(&b"survives-rollback"[..]));
+
+    // Back on proven slot A, a fixed signed update can be cleanly staged, switched, booted, and marked.
+    assert_eq!(bridge_stage_write(&mut rt, &who_settings, GEO.sectors - 1, 512, &manifest).unwrap().0.op, OK);
+    assert_eq!(bridge_stage_write(&mut rt, &who_settings, 0, 0, &image).unwrap().0.op, OK);
+    assert_eq!(fb::data::update(proto::UPDATE_HASH, "", &[0, n_sectors]).unwrap().0.op, OK);
+    {
+        let mut s = slot_state.borrow_mut();
+        let (d, u) = &mut *s;
+        let digest = u.digest(n_sectors).unwrap();
+        u.switch(d, n_sectors, &digest).unwrap();
+        assert_eq!(d.bootloader(), Some(1));
+        *u = Updater::from_control(Some(GEO), d);
+        assert_eq!(u.mark_successful(d), Ok(true));
+        assert!(d.control().slot(1).successful);
+    }
+}
+
+#[test]
+fn cross_board_and_layout_refusal_matrix() {
+    const TARGET_MOTO: u32 = 0x4f54_4f4d; // "MOTO"
+    let image = fixture("image.bin");
+    let good_digest = crate::open::sha256(&image);
+    let mut bad_digest = good_digest;
+    bad_digest[15] ^= 0x80;
+
+    // 1. Fogona (FOGO) accepts valid LAYOUT_ANDROID_V4 manifests (dev v3 & release v7) with matching digest.
+    let fogo_dev = fixture("fogona.manifest");
+    let m = ota::check(&fogo_dev, ota::TARGET_FOGONA, KEYS, 3, GEO.sectors, crate::open::sha256, p256)
+        .expect("FOGO + LAYOUT_ANDROID_V4 accepted");
+    assert_eq!((m.version, m.layout, m.key_id), (3, ota::LAYOUT_ANDROID_V4, 2));
+    assert_eq!(ota::matches(&m, &good_digest), Ok(()));
+    assert_eq!(ota::matches(&m, &bad_digest), Err(Refusal::Digest));
+
+    let fogo_rel = fixture("fogona-release.manifest");
+    let mr = ota::check(&fogo_rel, ota::TARGET_FOGONA, KEYS, 7, GEO.sectors, crate::open::sha256, p256)
+        .expect("FOGO release v7 accepted");
+    assert_eq!((mr.version, mr.layout, mr.key_id), (7, ota::LAYOUT_ANDROID_V4, 1));
+
+    // 2. Fogona refuses QEMU & MOTO bundles (Target), non-V4 layouts (Format), bad/unknown keys, forged sig, downgrade, malformed.
+    let mut fogo_forged = fogo_dev.clone();
+    fogo_forged[ota::SIGNED + 7] ^= 1;
+    let fogo_refusals: [(&[u8], u32, Refusal); 9] = [
+        (&fixture("good.manifest"), 1, Refusal::Target),
+        (&fixture("other-target.manifest"), 1, Refusal::Target),
+        (&fixture("fogona-bad-layout.manifest"), 1, Refusal::Format),
+        (&fixture("fogona-wrong-key.manifest"), 1, Refusal::Signature),
+        (&fixture("fogona-unknown-key.manifest"), 1, Refusal::Key),
+        (&fogo_forged, 1, Refusal::Signature),
+        (&fogo_dev, 4, Refusal::Version),
+        (&fixture("huge.manifest"), 1, Refusal::Target),
+        (&[0u8; 512], 1, Refusal::Format),
+    ];
+    for (bytes, floor, why) in fogo_refusals {
+        assert_eq!(ota::check(bytes, ota::TARGET_FOGONA, KEYS, floor, GEO.sectors, crate::open::sha256, p256), Err(why));
+    }
+
+    // 3. QEMU refuses Fogona bundles (Target) and LAYOUT_ANDROID_V4 on QEMU (Format), both in ota::check and shipped ota_verify.
+    assert_eq!(ota::check(&fogo_dev, TARGET, KEYS, 1, GEO.sectors, crate::open::sha256, p256), Err(Refusal::Target));
+    assert_eq!(ota::check(&fixture("layout.manifest"), TARGET, KEYS, 1, GEO.sectors, crate::open::sha256, p256), Err(Refusal::Format));
+    assert_eq!(shipped_verify(&fogo_rel, None).2, 2, "ota_verify rejects FOGO target on QEMU build");
+    assert_eq!(shipped_verify(&fixture("layout.manifest"), None).2, 1, "ota_verify rejects LAYOUT_ANDROID_V4 on QEMU build");
+
+    // 4. Ellis (MOTO) refuses Fogona bundles (Target), QEMU bundles (Target), and LAYOUT_ANDROID_V4 on MOTO (Format).
+    assert_eq!(ota::check(&fogo_dev, TARGET_MOTO, KEYS, 1, GEO.sectors, crate::open::sha256, p256), Err(Refusal::Target));
+    assert_eq!(ota::check(&fixture("good.manifest"), TARGET_MOTO, KEYS, 1, GEO.sectors, crate::open::sha256, p256), Err(Refusal::Target));
+    assert_eq!(ota::check(&fixture("moto-v4-layout.manifest"), TARGET_MOTO, KEYS, 1, GEO.sectors, crate::open::sha256, p256), Err(Refusal::Format));
+}

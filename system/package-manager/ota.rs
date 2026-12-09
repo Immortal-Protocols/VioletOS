@@ -12,8 +12,8 @@
 //!    0  "VOT1"
 //!    4  key_id      u32   the VPK2 signing key IDs (image/keys/README.md)
 //!    8  version     u32   security version of the system, 1 or more
-//!   12  target      u32   "QEMU" or "MOTO", as in VPK2
-//!   16  layout      u32   1: QEMU slot container, 2: Android boot image v2
+//!   12  target      u32   "QEMU", "MOTO" or "FOGO", as in VPK2
+//!   16  layout      u32   1: QEMU slot container, 2: Android boot image v2, 3: Android boot image v4
 //!   20  image_len   u32   bytes of slot image
 //!   24  reserved    u32   0
 //!   28  reserved    u32   0
@@ -35,6 +35,8 @@ pub const SIGNED: usize = 64;
 const VOT1: u32 = 0x3154_4f56;
 pub const LAYOUT_QEMU: u32 = 1;
 pub const LAYOUT_ANDROID: u32 = 2;
+pub const LAYOUT_ANDROID_V4: u32 = 3;
+pub const TARGET_FOGONA: u32 = 0x4f47_4f46; // "FOGO"
 
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum Refusal {
@@ -191,11 +193,14 @@ pub fn check(
         return Err(Refusal::Format);
     }
     let layout = word(bytes, 16);
-    if layout != LAYOUT_QEMU && layout != LAYOUT_ANDROID {
+    if !matches!(layout, LAYOUT_QEMU | LAYOUT_ANDROID | LAYOUT_ANDROID_V4) {
         return Err(Refusal::Format);
     }
     if word(bytes, 12) != target {
         return Err(Refusal::Target);
+    }
+    if (target == TARGET_FOGONA) != (layout == LAYOUT_ANDROID_V4) {
+        return Err(Refusal::Format);
     }
     let key_id = word(bytes, 4);
     let Some((_, key)) = keys.iter().find(|k| k.0 == key_id) else {

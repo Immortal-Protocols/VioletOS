@@ -91,3 +91,965 @@ fn refuse_a_different_image_or_divergent_metadata() {
     assert_eq!(slot_health::mark(&mut disk, 64, &stamp), Err(()));
     assert!(disk.writes.is_empty());
 }
+
+/// Build a valid Android boot v4 + ARM64 + FGIMAGE1 image head (`sector0` and `kernel_head` at sector 8).
+fn v4_head(kernel_size: u32, stamp_seed: u8) -> (Sector, Sector, [u8; 40]) {
+    let mut s0 = [0u8; 512];
+    s0[..8].copy_from_slice(b"ANDROID!");
+    s0[8..12].copy_from_slice(&kernel_size.to_le_bytes());
+    s0[12..16].copy_from_slice(&0u32.to_le_bytes());
+    s0[20..24].copy_from_slice(&1584u32.to_le_bytes());
+    s0[40..44].copy_from_slice(&4u32.to_le_bytes());
+    let mut s8 = [0u8; 512];
+    let mut stamp = [stamp_seed; 40];
+    stamp[..8].copy_from_slice(b"FGIMAGE1");
+    s8[56..60].copy_from_slice(b"ARM\x64");
+    s8[64..104].copy_from_slice(&stamp);
+    (s0, s8, stamp)
+}
+
+fn make_v4_image(sectors: usize, stamp_seed: u8) -> (Vec<u8>, [u8; 40]) {
+    assert!(sectors >= 10);
+    let kernel_size = ((sectors - 8) * 512) as u32;
+    let (s0, s8, stamp) = v4_head(kernel_size, stamp_seed);
+    let mut img = vec![0u8; sectors * 512];
+    img[..512].copy_from_slice(&s0);
+    img[8 * 512..9 * 512].copy_from_slice(&s8);
+    for (i, b) in img[9 * 512..].iter_mut().enumerate() {
+        *b = stamp_seed.wrapping_add(i as u8);
+    }
+    (img, stamp)
+}
+
+fn magic_sector(magic: slot_health::PartMagic) -> Sector {
+    let mut s = [0u8; 512];
+    match magic {
+        slot_health::PartMagic::Elf => s[..4].copy_from_slice(b"\x7fELF"),
+        slot_health::PartMagic::Dtbo => s[..4].copy_from_slice(b"\xd7\xb7\xab\x1e"),
+        slot_health::PartMagic::VendorBoot => s[..8].copy_from_slice(b"VNDRBOOT"),
+        slot_health::PartMagic::Vbmeta => s[..4].copy_from_slice(b"AVB0"),
+    }
+    s
+}
+
+fn active_guid_for(index: usize) -> [u8; 16] {
+    let mut g = [0x20u8; 16];
+    g[0] = 0x10 + (index as u8);
+    g[15] = 0xa0 + (index as u8);
+    g
+}
+
+fn encode_utf16_name(dst: &mut [u8], name: &str) {
+    dst.fill(0);
+    for (i, b) in name.bytes().enumerate() {
+        dst[i * 2] = b;
+        dst[i * 2 + 1] = 0;
+    }
+}
+
+/// Partition descriptor for building realistic multi-entry GPT LUN fixtures.
+struct PartSpec<'a> {
+    name: &'a str,
+    guid: [u8; 16],
+    first_blk: u64,
+    last_blk: u64,
+    attr: u8,
+}
+
+/// Build a 4 KiB-block UFS LUN with primary & backup GPT (supporting up to 32 entries across 8 sectors).
+fn build_gpt_lun(capacity: u32, parts: &[PartSpec<'_>]) -> Disk {
+    let mut disk = Disk {
+        budget: 100_000,
+        ..Disk::default()
+    };
+    let count: u32 = 32; // 32 * 128 = 4096 bytes = 1 UFS block = 8 sectors
+    assert!(parts.len() <= count as usize);
+    let mut entries = [0u8; 4096];
+    for (idx, p) in parts.iter().enumerate() {
+        let e = &mut entries[idx * 128..(idx + 1) * 128];
+        e[..16].copy_from_slice(&p.guid);
+        e[16] = 0x80 + idx as u8;
+        e[32..40].copy_from_slice(&p.first_blk.to_le_bytes());
+        e[40..48].copy_from_slice(&p.last_blk.to_le_bytes());
+        e[54] = p.attr;
+        encode_utf16_name(&mut e[56..128], p.name);
+    }
+    let e_crc = crc32(&entries);
+    let last = u64::from(capacity - 1);
+    let first_usable = 3u64;
+    let last_usable = last - 2;
+    for (at, peer, table) in [(1u64, last, 2u64), (last, 1, last - 1)] {
+        let mut h = [0u8; 512];
+        h[..8].copy_from_slice(b"EFI PART");
+        for (off, value) in [
+            (8, 0x10000u32),
+            (12, 92),
+            (80, count),
+            (84, 128),
+            (88, e_crc),
+        ] {
+            h[off..off + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        for (off, value) in [
+            (24, at),
+            (32, peer),
+            (40, first_usable),
+            (48, last_usable),
+            (72, table),
+        ] {
+            h[off..off + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        h[56..72].fill(3);
+        let h_crc = crc32(&h[..92]);
+        h[16..20].copy_from_slice(&h_crc.to_le_bytes());
+        disk.sectors.insert(at * 8, h);
+        for (sec_i, chunk) in entries.chunks_exact(512).enumerate() {
+            disk.sectors.insert(table * 8 + sec_i as u64, chunk.try_into().unwrap());
+        }
+    }
+    disk
+}
+
+/// Build an XBL LUN (LUN 1 for A, LUN 2 for B) with `xbl_{a,b}` and `xbl_config_{a,b}`.
+fn build_xbl_lun(slot: slot_health::BootSlot, populated: bool) -> (Disk, u32) {
+    let suf = match slot {
+        slot_health::BootSlot::A => "a",
+        slot_health::BootSlot::B => "b",
+    };
+    let cap = 32u32;
+    let names: Vec<String> = slot_health::REQUIRED_XBL_PARTS
+        .iter()
+        .map(|(base, _)| format!("{base}_{suf}"))
+        .collect();
+    let specs: Vec<PartSpec<'_>> = names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| PartSpec {
+            name: n,
+            guid: active_guid_for(i),
+            first_blk: 4 + (i as u64) * 4,
+            last_blk: 7 + (i as u64) * 4,
+            attr: 0,
+        })
+        .collect();
+    let mut disk = build_gpt_lun(cap, &specs);
+    for (i, &(_, magic)) in slot_health::REQUIRED_XBL_PARTS.iter().enumerate() {
+        let blk = 4 + (i as u64) * 4;
+        disk.sectors.insert(blk * 8, if populated { magic_sector(magic) } else { [0u8; 512] });
+    }
+    (disk, cap)
+}
+
+/// Build a Boot LUN (LUN 3 for A, LUN 5 for B) with all 13 required firmware partitions + `boot_{a,b}`.
+fn build_boot_lun(
+    slot: slot_health::BootSlot,
+    boot_attr: u8,
+    use_inactive_guids: bool,
+    firmware_populated: bool,
+    stamp_seed: u8,
+) -> (Disk, u32, [u8; 40], u64) {
+    let suf = match slot {
+        slot_health::BootSlot::A => "a",
+        slot_health::BootSlot::B => "b",
+    };
+    let cap = 128u32;
+    let mut names: Vec<String> = slot_health::REQUIRED_BOOT_LUN_PARTS
+        .iter()
+        .map(|(base, _)| format!("{base}_{suf}"))
+        .collect();
+    names.push(format!("boot_{suf}"));
+
+    let mut specs = Vec::new();
+    let mut next_blk = 4u64;
+    for (i, n) in names.iter().enumerate() {
+        let is_boot = i == names.len() - 1;
+        let len_blks = if is_boot { 32u64 } else { 2u64 }; // 32 * 8 = 256 sectors for boot_{a,b}
+        let guid = if use_inactive_guids {
+            slot_health::INACTIVE_TYPE_GUID
+        } else {
+            active_guid_for(i)
+        };
+        specs.push(PartSpec {
+            name: n,
+            guid,
+            first_blk: next_blk,
+            last_blk: next_blk + len_blks - 1,
+            attr: if is_boot { boot_attr } else { 0 },
+        });
+        next_blk += len_blks;
+    }
+    let boot_start_blk = specs.last().unwrap().first_blk;
+    let mut disk = build_gpt_lun(cap, &specs);
+    for (i, &(_, magic)) in slot_health::REQUIRED_BOOT_LUN_PARTS.iter().enumerate() {
+        let blk = specs[i].first_blk;
+        disk.sectors.insert(blk * 8, if firmware_populated { magic_sector(magic) } else { [0u8; 512] });
+    }
+    let (s0, s8, stamp) = v4_head(4096, stamp_seed);
+    disk.sectors.insert(boot_start_blk * 8, s0);
+    disk.sectors.insert(boot_start_blk * 8 + 8, s8);
+    (disk, cap, stamp, boot_start_blk * 8)
+}
+
+/// Complete multi-LUN Fogona UFS test device (LUNs 1, 2, 3, 5 + `bBootLunEn`).
+struct FogonaUfs {
+    lun1: Disk,
+    cap1: u32,
+    lun2: Disk,
+    cap2: u32,
+    lun3: Disk,
+    cap3: u32,
+    lun5: Disk,
+    cap5: u32,
+    boot_lun_en: u8,
+    flushes: u32,
+    running: slot_health::BootSlot,
+    target_first_sector: u64,
+}
+
+impl FogonaUfs {
+    fn new(running: slot_health::BootSlot, stamp_a: u8, stamp_b: u8) -> (Self, [u8; 40], [u8; 40]) {
+        let (lun1, cap1) = build_xbl_lun(slot_health::BootSlot::A, true);
+        let (lun2, cap2) = build_xbl_lun(slot_health::BootSlot::B, true);
+        let (a_attr, a_inact, b_attr, b_inact) = match running {
+            slot_health::BootSlot::A => (0x47u8, false, 0x42u8, true),
+            slot_health::BootSlot::B => (0x42u8, true, 0x47u8, false),
+        };
+        let (lun3, cap3, sa, first_a) = build_boot_lun(slot_health::BootSlot::A, a_attr, a_inact, true, stamp_a);
+        let (lun5, cap5, sb, first_b) = build_boot_lun(slot_health::BootSlot::B, b_attr, b_inact, true, stamp_b);
+        let target_first = match running {
+            slot_health::BootSlot::A => first_b,
+            slot_health::BootSlot::B => first_a,
+        };
+        let dev = Self {
+            lun1,
+            cap1,
+            lun2,
+            cap2,
+            lun3,
+            cap3,
+            lun5,
+            cap5,
+            boot_lun_en: running.ufs_boot_lun_en(),
+            flushes: 0,
+            running,
+            target_first_sector: target_first,
+        };
+        (dev, sa, sb)
+    }
+    fn lun_mut(&mut self, lun: u8) -> Option<(&mut Disk, u32)> {
+        match lun {
+            slot_health::XBL_A_LUN => Some((&mut self.lun1, self.cap1)),
+            slot_health::XBL_B_LUN => Some((&mut self.lun2, self.cap2)),
+            slot_health::BOOT_A_LUN => Some((&mut self.lun3, self.cap3)),
+            slot_health::BOOT_B_LUN => Some((&mut self.lun5, self.cap5)),
+            _ => None,
+        }
+    }
+    fn boot_guid(&self, slot: slot_health::BootSlot) -> [u8; 16] {
+        let disk = match slot {
+            slot_health::BootSlot::A => &self.lun3,
+            slot_health::BootSlot::B => &self.lun5,
+        };
+        // Entry index 13 (after 13 required firmware parts): sector 16 + 13/4 = 19, offset (13%4)*128 = 128.
+        let s = disk.sectors.get(&19).unwrap();
+        s[128..144].try_into().unwrap()
+    }
+    fn open_ab(&mut self, stamp: &[u8; 40]) -> Result<slot_health::AbSlotInfo, ()> {
+        let info = slot_health::detect_running_slot_luns(self, stamp)?;
+        slot_health::verify_slot_firmware_luns(self, info.target.slot).map_err(|_| ())?;
+        self.running = info.running.slot;
+        self.target_first_sector = info.target.first_sector;
+        Ok(info)
+    }
+    fn clear_writes(&mut self) {
+        self.lun1.writes.clear();
+        self.lun2.writes.clear();
+        self.lun3.writes.clear();
+        self.lun5.writes.clear();
+    }
+}
+
+impl slot_health::LunMedia for FogonaUfs {
+    fn with_lun<T>(&mut self, lun: u8, f: impl FnOnce(&mut dyn slot_health::Media, u32) -> Result<T, ()>) -> Result<T, ()> {
+        let (d, cap) = self.lun_mut(lun).ok_or(())?;
+        f(d, cap)
+    }
+}
+
+impl super::slotwrite::FogonaSlotMedium for FogonaUfs {
+    fn running_proven(&mut self) -> Result<bool, ()> {
+        let running = self.running;
+        let (d, cap) = self.lun_mut(running.boot_lun()).ok_or(())?;
+        let info = slot_health::read_slot_state(d, cap, running)?;
+        Ok(info.active && info.successful)
+    }
+    fn guard_target_unbootable(&mut self) -> Result<(), ()> {
+        let target = self.running.other();
+        let (d, cap) = self.lun_mut(target.boot_lun()).ok_or(())?;
+        slot_health::guard_slot_unbootable(d, cap, target).map(|_| ())
+    }
+    fn switch_to_target(&mut self) -> Result<(), ()> {
+        let running = self.running;
+        slot_health::switch_active_slot_luns(self, running)?;
+        self.boot_lun_en = running.other().ufs_boot_lun_en();
+        Ok(())
+    }
+    fn write_target_run(&mut self, first: u32, buf: &[u8]) -> Result<(), ()> {
+        let target = self.running.other();
+        let base = self.target_first_sector + u64::from(first);
+        let (d, _) = self.lun_mut(target.boot_lun()).ok_or(())?;
+        for (k, chunk) in buf.chunks_exact(512).enumerate() {
+            let s: Sector = chunk.try_into().unwrap();
+            slot_health::Media::save(d, base + k as u64, &s)?;
+        }
+        Ok(())
+    }
+    fn read_target_run(&mut self, first: u32, buf: &mut [u8]) -> Result<(), ()> {
+        let target = self.running.other();
+        let base = self.target_first_sector + u64::from(first);
+        let (d, _) = self.lun_mut(target.boot_lun()).ok_or(())?;
+        for (k, chunk) in buf.chunks_exact_mut(512).enumerate() {
+            let s = d.sectors.get(&(base + k as u64)).copied().unwrap_or([0; 512]);
+            chunk.copy_from_slice(&s);
+        }
+        Ok(())
+    }
+    fn flush_target(&mut self) -> Result<(), ()> {
+        self.flushes += 1;
+        Ok(())
+    }
+    fn validate_head(&self, sector0: &Sector, kernel_head: &Sector) -> Result<(), ()> {
+        slot_health::validate_v4_image_head(sector0, kernel_head).map(|_| ())
+    }
+}
+
+#[test]
+fn detect_running_slot_identifies_a_or_b_and_refuses_ram_trial_or_dual_active() {
+    use slot_health::{detect_running_slot, validate_v4_image_head, BootSlot};
+
+    // 1. Active A on LUN 3 with matching FGIMAGE1 stamp -> running=A, target=B.
+    let (mut dev_a, stamp_a, stamp_b) = FogonaUfs::new(BootSlot::A, 0x11, 0x22);
+    let ab = detect_running_slot(&mut dev_a.lun3, dev_a.cap3, &mut dev_a.lun5, dev_a.cap5, &stamp_a)
+        .expect("detects active A");
+    assert_eq!((ab.running.slot, ab.target.slot), (BootSlot::A, BootSlot::B));
+    assert!(ab.running.active && ab.running.successful && !ab.running.trial);
+    assert_eq!(ab.target.sectors, 32 * 8);
+
+    // 2. Active B on LUN 5 with matching FGIMAGE1 stamp -> running=B, target=A.
+    let (mut dev_b, _, stamp_b2) = FogonaUfs::new(BootSlot::B, 0x11, 0x33);
+    let ba = detect_running_slot(&mut dev_b.lun3, dev_b.cap3, &mut dev_b.lun5, dev_b.cap5, &stamp_b2)
+        .expect("detects active B");
+    assert_eq!((ba.running.slot, ba.target.slot), (BootSlot::B, BootSlot::A));
+    assert!(ba.running.active && ba.running.successful && !ba.running.trial);
+
+    // 3. RAM `fastboot boot` trial (mismatched stamp or stamp of inactive slot) -> refused with 0 writes.
+    let mut ram_stamp = stamp_a;
+    ram_stamp[8] ^= 0xff;
+    dev_a.clear_writes();
+    assert_eq!(detect_running_slot(&mut dev_a.lun3, dev_a.cap3, &mut dev_a.lun5, dev_a.cap5, &ram_stamp), Err(()));
+    assert_eq!(detect_running_slot(&mut dev_a.lun3, dev_a.cap3, &mut dev_a.lun5, dev_a.cap5, &stamp_b), Err(()));
+    assert!(dev_a.lun3.writes.is_empty() && dev_a.lun5.writes.is_empty());
+
+    // 4. Ambiguous dual-active GPT state (both A and B marked active) -> refused!
+    let (mut lun3_both, cap3, sa_both, _) = build_boot_lun(BootSlot::A, 0x47, false, true, 0x44);
+    let (mut lun5_both, cap5, _, _) = build_boot_lun(BootSlot::B, 0x47, false, true, 0x55);
+    assert_eq!(detect_running_slot(&mut lun3_both, cap3, &mut lun5_both, cap5, &sa_both), Err(()));
+
+    // 5. validate_v4_image_head checks Android boot v4 + ARM64 + FGIMAGE1 exact fields.
+    let (s0, s8, _) = v4_head(4096, 0x7a);
+    assert_eq!(validate_v4_image_head(&s0, &s8), Ok(4096));
+    let mut bad_magic = s0;
+    bad_magic[7] = b'?';
+    assert_eq!(validate_v4_image_head(&bad_magic, &s8), Err(()));
+    let mut v2 = s0;
+    v2[40..44].copy_from_slice(&2u32.to_le_bytes());
+    assert_eq!(validate_v4_image_head(&v2, &s8), Err(()));
+    let mut bad_hsz = s0;
+    bad_hsz[20..24].copy_from_slice(&1660u32.to_le_bytes());
+    assert_eq!(validate_v4_image_head(&bad_hsz, &s8), Err(()));
+    let mut ramdisk = s0;
+    ramdisk[12..16].copy_from_slice(&4096u32.to_le_bytes());
+    assert_eq!(validate_v4_image_head(&ramdisk, &s8), Err(()));
+    let mut tiny = s0;
+    tiny[8..12].copy_from_slice(&100u32.to_le_bytes());
+    assert_eq!(validate_v4_image_head(&tiny, &s8), Err(()));
+    let mut no_arm64 = s8;
+    no_arm64[56..60].copy_from_slice(b"ARM\x32");
+    assert_eq!(validate_v4_image_head(&s0, &no_arm64), Err(()));
+    let mut no_fg = s8;
+    no_fg[64..72].copy_from_slice(b"NOTIMAGE");
+    assert_eq!(validate_v4_image_head(&s0, &no_fg), Err(()));
+    let mut zero_digest = s8;
+    zero_digest[72..104].fill(0);
+    assert_eq!(validate_v4_image_head(&s0, &zero_digest), Err(()));
+}
+
+#[test]
+fn verify_slot_firmware_gate_blocks_missing_zeroed_or_corrupt_firmware_both_directions() {
+    use slot_health::{
+        verify_slot_firmware, verify_slot_firmware_luns, BootSlot, FirmwareCheckError,
+        REQUIRED_BOOT_LUN_PARTS, REQUIRED_XBL_PARTS,
+    };
+
+    for target in [BootSlot::B, BootSlot::A] {
+        // Populated target passes both direct and multi-LUN verification.
+        let (mut dev, _, _) = FogonaUfs::new(target.other(), 0x11, 0x22);
+        assert_eq!(verify_slot_firmware_luns(&mut dev, target), Ok(()));
+
+        // Zeroed/bad magic on EACH of the 2 XBL partitions is deterministically rejected.
+        for (idx, &(base_name, _)) in REQUIRED_XBL_PARTS.iter().enumerate() {
+            let (mut xbl, xcap) = build_xbl_lun(target, true);
+            let (mut boot, bcap, _, _) = build_boot_lun(target, 0x80, true, true, 0x22);
+            let first_sec = (4 + (idx as u64) * 4) * 8;
+            xbl.sectors.insert(first_sec, [0u8; 512]);
+            assert_eq!(
+                verify_slot_firmware(&mut xbl, xcap, &mut boot, bcap, target),
+                Err(FirmwareCheckError::BadMagic(base_name)),
+                "target={target:?} xbl part={base_name}"
+            );
+        }
+
+        // Zeroed/bad magic on EACH of the 13 Boot LUN firmware/ABL-chain partitions is rejected.
+        for (idx, &(base_name, _)) in REQUIRED_BOOT_LUN_PARTS.iter().enumerate() {
+            let (mut xbl, xcap) = build_xbl_lun(target, true);
+            let (mut boot, bcap, _, _) = build_boot_lun(target, 0x80, true, true, 0x22);
+            let first_sec = (4 + (idx as u64) * 2) * 8;
+            boot.sectors.insert(first_sec, [0u8; 512]);
+            assert_eq!(
+                verify_slot_firmware(&mut xbl, xcap, &mut boot, bcap, target),
+                Err(FirmwareCheckError::BadMagic(base_name)),
+                "target={target:?} boot-lun part={base_name}"
+            );
+        }
+
+        // Factory-unpopulated slot (all firmware zeroed) fails immediately at xbl.
+        let (mut xbl_empty, xcap) = build_xbl_lun(target, false);
+        let (mut boot_empty, bcap, _, _) = build_boot_lun(target, 0x80, true, false, 0x22);
+        assert_eq!(
+            verify_slot_firmware(&mut xbl_empty, xcap, &mut boot_empty, bcap, target),
+            Err(FirmwareCheckError::BadMagic("xbl"))
+        );
+        // Unreadable partition sector fails closed with ReadFailed("xbl").
+        xbl_empty.sectors.remove(&(4 * 8));
+        assert_eq!(
+            verify_slot_firmware(&mut xbl_empty, xcap, &mut boot_empty, bcap, target),
+            Err(FirmwareCheckError::ReadFailed("xbl"))
+        );
+
+        // Missing partition in XBL GPT -> MissingPartition("xbl_config").
+        let suf = if target == BootSlot::A { "a" } else { "b" };
+        let only_xbl_name = format!("xbl_{suf}");
+        let mut xbl_missing = build_gpt_lun(
+            32,
+            &[PartSpec { name: &only_xbl_name, guid: active_guid_for(0), first_blk: 4, last_blk: 7, attr: 0 }],
+        );
+        xbl_missing.sectors.insert(4 * 8, magic_sector(slot_health::PartMagic::Elf));
+        let (mut boot_ok, bcap, _, _) = build_boot_lun(target, 0x80, true, true, 0x22);
+        assert_eq!(
+            verify_slot_firmware(&mut xbl_missing, 32, &mut boot_ok, bcap, target),
+            Err(FirmwareCheckError::MissingPartition("xbl_config"))
+        );
+
+        // Missing partition in Boot LUN GPT -> MissingPartition("tz").
+        let boot_only_name = format!("boot_{suf}");
+        let mut boot_missing = build_gpt_lun(
+            128,
+            &[PartSpec { name: &boot_only_name, guid: active_guid_for(0), first_blk: 4, last_blk: 35, attr: 0x80 }],
+        );
+        let (mut xbl_ok, xcap) = build_xbl_lun(target, true);
+        assert_eq!(
+            verify_slot_firmware(&mut xbl_ok, xcap, &mut boot_missing, 128, target),
+            Err(FirmwareCheckError::MissingPartition("tz"))
+        );
+
+        // Corrupt XBL GPT or Boot LUN GPT header -> XblGptInvalid / BootGptInvalid.
+        let (mut xbl_bad, xcap) = build_xbl_lun(target, true);
+        let (mut boot_ok, bcap, _, _) = build_boot_lun(target, 0x80, true, true, 0x22);
+        xbl_bad.sectors.get_mut(&8).unwrap()[0] = b'X';
+        assert_eq!(
+            verify_slot_firmware(&mut xbl_bad, xcap, &mut boot_ok, bcap, target),
+            Err(FirmwareCheckError::XblGptInvalid)
+        );
+        let (mut xbl_ok, xcap) = build_xbl_lun(target, true);
+        let (mut boot_bad, bcap, _, _) = build_boot_lun(target, 0x80, true, true, 0x22);
+        boot_bad.sectors.get_mut(&8).unwrap()[0] = b'X';
+        assert_eq!(
+            verify_slot_firmware(&mut xbl_ok, xcap, &mut boot_bad, bcap, target),
+            Err(FirmwareCheckError::BootGptInvalid)
+        );
+    }
+}
+
+#[test]
+fn fogona_ab_full_ping_pong_a_to_b_to_a_with_guid_swap_and_trial_lock() {
+    use super::slotwrite::{sha256::Sha256, Error, FogonaAbUpdater};
+    use slot_health::{
+        mark, read_slot_attr, BootSlot, GptBootModel, FALLBACK_PRIORITY, INACTIVE_TYPE_GUID,
+        TRIAL_ATTR, TRIAL_TRIES, UNBOOTABLE_ATTR,
+    };
+
+    let (mut dev, stamp_v1, _) = FogonaUfs::new(BootSlot::A, 0x11, 0x09);
+    let active_boot_guid = dev.boot_guid(BootSlot::A);
+    assert_ne!(active_boot_guid, INACTIVE_TYPE_GUID);
+    assert_eq!(dev.boot_guid(BootSlot::B), INACTIVE_TYPE_GUID);
+
+    // RAM trial (`FogonaAbUpdater::new(None)`) refuses all writes and switches.
+    let mut ram_u = FogonaAbUpdater::new(None);
+    assert_eq!(ram_u.capacity(), 0);
+    assert_eq!(ram_u.write_bytes(&mut dev, 0, &[0u8; 512]), Err(Error::Unavailable));
+
+    // ---- Cycle 1: Proven Slot A (v1) -> Inactive Slot B (v2) ----
+    let ab = dev.open_ab(&stamp_v1).expect("proven A opens A->B OTA");
+    let mut u = FogonaAbUpdater::new(Some((ab.running.slot.index(), ab.target.sectors)));
+    assert_eq!((u.running(), u.target(), u.capacity()), (Some(0), Some(1), ab.target.sectors));
+    assert_eq!(u.proven(&mut dev), Ok(true));
+
+    // Bad v4 head rejected BEFORE guarding B unbootable (0 writes on either LUN).
+    dev.clear_writes();
+    assert_eq!(
+        u.write_bytes(&mut dev, 0, &[0xde; 10 * 512]),
+        Err(Error::Metadata(super::slotwrite::slot::Error::Magic))
+    );
+    assert!(dev.lun3.writes.is_empty() && dev.lun5.writes.is_empty());
+
+    // Manifest is held in RAM until switch (0 LUN writes).
+    let manifest_v2 = [0x4du8; 512];
+    u.write_bytes(&mut dev, ab.target.sectors - 1, &manifest_v2).unwrap();
+    assert!(dev.lun3.writes.is_empty() && dev.lun5.writes.is_empty());
+    assert_eq!(u.manifest(&mut dev), Ok(manifest_v2));
+
+    // Stage v2 image into inactive B: B marked unbootable first; running A (LUN 3) has ZERO writes!
+    let (v2_img, stamp_v2) = make_v4_image(16, 0x22);
+    u.write_bytes(&mut dev, 0, &v2_img).unwrap();
+    assert!(dev.lun3.writes.is_empty(), "running slot A must never be written during staging");
+    assert_eq!(read_slot_attr(&mut dev.lun5, dev.cap5, BootSlot::B).unwrap().0, UNBOOTABLE_ATTR);
+
+    // Read-back SHA-256 hash on B; wrong digest refused without switching.
+    assert_eq!(u.hash(&mut dev, 0, 16), Ok(16));
+    assert!(dev.lun3.writes.is_empty());
+    let mut h = Sha256::new();
+    h.update(&v2_img);
+    let digest_v2 = h.finish();
+    let mut wrong_d = digest_v2;
+    wrong_d[0] ^= 1;
+    assert_eq!(u.switch(&mut dev, 16, &wrong_d), Err(Error::Digest));
+    assert_eq!(read_slot_attr(&mut dev.lun5, dev.cap5, BootSlot::B).unwrap().0, UNBOOTABLE_ATTR);
+
+    // Switch A -> B: B armed as counted trial (`0x37`) + active Type GUIDs; A demoted to proven fallback + INACTIVE_TYPE_GUID; bBootLunEn=2.
+    u.switch(&mut dev, 16, &digest_v2).unwrap();
+    assert_eq!(dev.boot_lun_en, 2);
+    let attr_b = read_slot_attr(&mut dev.lun5, dev.cap5, BootSlot::B).unwrap();
+    let attr_a = read_slot_attr(&mut dev.lun3, dev.cap3, BootSlot::A).unwrap();
+    assert_eq!(attr_b.0, TRIAL_ATTR);
+    assert!(attr_a.successful() && !attr_a.active() && !attr_a.unbootable() && attr_a.priority() == FALLBACK_PRIORITY);
+    assert_eq!(dev.boot_guid(BootSlot::B), active_boot_guid);
+    assert_eq!(dev.boot_guid(BootSlot::A), INACTIVE_TYPE_GUID);
+    assert_eq!(dev.lun5.sectors.get(&(ab.target.first_sector + u64::from(ab.target.sectors) - 1)), Some(&manifest_v2));
+
+    // ABL boots trial B (tries 6 -> 5); during trial, writes & switch return Error::Trial!
+    assert_eq!(GptBootModel::choose_slot(&mut dev.lun3, dev.cap3, &mut dev.lun5, dev.cap5), Ok(Some(BootSlot::B)));
+    assert_eq!(read_slot_attr(&mut dev.lun5, dev.cap5, BootSlot::B).unwrap().tries(), TRIAL_TRIES - 1);
+    let trial_b = dev.open_ab(&stamp_v2).expect("trial B detected");
+    assert_eq!(trial_b.running.slot, BootSlot::B);
+    assert!(trial_b.running.trial && !trial_b.running.successful);
+    let mut trial_u = FogonaAbUpdater::new(Some((trial_b.running.slot.index(), trial_b.target.sectors)));
+    assert_eq!(trial_u.write_bytes(&mut dev, 0, &v2_img), Err(Error::Trial));
+
+    // Healthy boot marks B successful; subsequent boots stay on B without spending tries.
+    assert_eq!(mark(&mut dev.lun5, dev.cap5, &stamp_v2), Ok(true));
+    assert_eq!(mark(&mut dev.lun5, dev.cap5, &stamp_v2), Ok(false));
+    let tries_b = read_slot_attr(&mut dev.lun5, dev.cap5, BootSlot::B).unwrap().tries();
+    for _ in 0..5 {
+        assert_eq!(GptBootModel::choose_slot(&mut dev.lun3, dev.cap3, &mut dev.lun5, dev.cap5), Ok(Some(BootSlot::B)));
+    }
+    assert_eq!(read_slot_attr(&mut dev.lun5, dev.cap5, BootSlot::B).unwrap().tries(), tries_b);
+
+    // ---- Cycle 2 (Ping-Pong Return): Proven Slot B (v2) -> Inactive Slot A (v3) ----
+    let ba = dev.open_ab(&stamp_v2).expect("proven B opens B->A OTA");
+    assert_eq!((ba.running.slot, ba.target.slot), (BootSlot::B, BootSlot::A));
+    let mut u2 = FogonaAbUpdater::new(Some((ba.running.slot.index(), ba.target.sectors)));
+    assert_eq!((u2.running(), u2.target()), (Some(1), Some(0)));
+
+    let (v3_img, stamp_v3) = make_v4_image(16, 0x33);
+    let manifest_v3 = [0x5eu8; 512];
+    dev.clear_writes();
+    u2.write_bytes(&mut dev, ba.target.sectors - 1, &manifest_v3).unwrap();
+    u2.write_bytes(&mut dev, 0, &v3_img).unwrap();
+    assert!(dev.lun5.writes.is_empty(), "running slot B must never be written during B->A staging");
+    assert_eq!(read_slot_attr(&mut dev.lun3, dev.cap3, BootSlot::A).unwrap().0, UNBOOTABLE_ATTR);
+    assert_eq!(u2.hash(&mut dev, 0, 16), Ok(16));
+    let mut h3 = Sha256::new();
+    h3.update(&v3_img);
+    let digest_v3 = h3.finish();
+    u2.switch(&mut dev, 16, &digest_v3).unwrap();
+
+    // A armed as trial with active GUIDs restored; B demoted to proven fallback + INACTIVE_TYPE_GUID; bBootLunEn=1.
+    assert_eq!(dev.boot_lun_en, 1);
+    assert_eq!(read_slot_attr(&mut dev.lun3, dev.cap3, BootSlot::A).unwrap().0, TRIAL_ATTR);
+    let attr_b2 = read_slot_attr(&mut dev.lun5, dev.cap5, BootSlot::B).unwrap();
+    assert!(attr_b2.successful() && !attr_b2.active() && attr_b2.priority() == FALLBACK_PRIORITY);
+    assert_eq!(dev.boot_guid(BootSlot::A), active_boot_guid);
+    assert_eq!(dev.boot_guid(BootSlot::B), INACTIVE_TYPE_GUID);
+
+    assert_eq!(GptBootModel::choose_slot(&mut dev.lun3, dev.cap3, &mut dev.lun5, dev.cap5), Ok(Some(BootSlot::A)));
+    assert_eq!(mark(&mut dev.lun3, dev.cap3, &stamp_v3), Ok(true));
+    for _ in 0..5 {
+        assert_eq!(GptBootModel::choose_slot(&mut dev.lun3, dev.cap3, &mut dev.lun5, dev.cap5), Ok(Some(BootSlot::A)));
+    }
+}
+
+#[test]
+fn fogona_interrupted_write_recovery_both_directions_preserves_running_slot() {
+    use super::slotwrite::{sha256::Sha256, FogonaAbUpdater};
+    use slot_health::{mark, read_slot_attr, BootSlot, GptBootModel, UNBOOTABLE_ATTR};
+
+    for start_slot in [BootSlot::A, BootSlot::B] {
+        let (mut dev, stamp_a, stamp_b) = FogonaUfs::new(start_slot, 0x11, 0x22);
+        let run_stamp = if start_slot == BootSlot::A { stamp_a } else { stamp_b };
+        let run_lun_before = if start_slot == BootSlot::A { dev.lun3.sectors.clone() } else { dev.lun5.sectors.clone() };
+
+        let info = dev.open_ab(&run_stamp).unwrap();
+        let mut u = FogonaAbUpdater::new(Some((info.running.slot.index(), info.target.sectors)));
+        let (new_img, new_stamp) = make_v4_image(16, 0x66);
+        let manifest = [0x77u8; 512];
+
+        // Interrupt mid-write after 10 of 16 sectors (no hash, no switch).
+        u.write_bytes(&mut dev, info.target.sectors - 1, &manifest).unwrap();
+        u.write_bytes(&mut dev, 0, &new_img[..10 * 512]).unwrap();
+
+        // Running slot is 100% bit-for-bit untouched & proven; inactive slot is unbootable (`0x80`).
+        let run_lun_now = if start_slot == BootSlot::A { &dev.lun3.sectors } else { &dev.lun5.sectors };
+        assert_eq!(run_lun_now, &run_lun_before, "{start_slot:?}: running slot modified mid-write");
+        let target_attr = {
+            let (d, cap) = dev.lun_mut(start_slot.other().boot_lun()).unwrap();
+            read_slot_attr(d, cap, start_slot.other()).unwrap()
+        };
+        assert_eq!(target_attr.0, UNBOOTABLE_ATTR);
+
+        // If power drops and device reboots now, ABL cleanly boots the untouched running slot!
+        assert_eq!(GptBootModel::choose_slot(&mut dev.lun3, dev.cap3, &mut dev.lun5, dev.cap5), Ok(Some(start_slot)));
+
+        // Clean retry from sector 0 on a fresh updater after reboot succeeds end-to-end.
+        let info2 = dev.open_ab(&run_stamp).unwrap();
+        let mut u2 = FogonaAbUpdater::new(Some((info2.running.slot.index(), info2.target.sectors)));
+        u2.write_bytes(&mut dev, info2.target.sectors - 1, &manifest).unwrap();
+        u2.write_bytes(&mut dev, 0, &new_img).unwrap();
+        assert_eq!(u2.hash(&mut dev, 0, 16), Ok(16));
+        let mut h = Sha256::new();
+        h.update(&new_img);
+        let d = h.finish();
+        u2.switch(&mut dev, 16, &d).unwrap();
+        assert_eq!(
+            GptBootModel::choose_slot(&mut dev.lun3, dev.cap3, &mut dev.lun5, dev.cap5),
+            Ok(Some(start_slot.other()))
+        );
+        let (td, tcap) = dev.lun_mut(start_slot.other().boot_lun()).unwrap();
+        assert_eq!(mark(td, tcap, &new_stamp), Ok(true));
+    }
+}
+
+#[test]
+fn fogona_bidirectional_rollback_a_b_a_and_b_a_b_restores_proven_slot_and_guids() {
+    use super::slotwrite::{sha256::Sha256, FogonaAbUpdater};
+    use slot_health::{
+        mark, read_slot_attr, BootSlot, GptBootModel, INACTIVE_TYPE_GUID, TRIAL_TRIES, UNBOOTABLE_ATTR,
+    };
+
+    for start_slot in [BootSlot::A, BootSlot::B] {
+        let target_slot = start_slot.other();
+        let (mut dev, stamp_a, stamp_b) = FogonaUfs::new(start_slot, 0x11, 0x22);
+        let run_stamp = if start_slot == BootSlot::A { stamp_a } else { stamp_b };
+        let active_boot_guid = dev.boot_guid(start_slot);
+
+        // Stage & switch to broken trial image on `target_slot`.
+        let info = dev.open_ab(&run_stamp).unwrap();
+        let mut u = FogonaAbUpdater::new(Some((info.running.slot.index(), info.target.sectors)));
+        let (bad_img, _) = make_v4_image(16, 0x99);
+        u.write_bytes(&mut dev, info.target.sectors - 1, &[0x4du8; 512]).unwrap();
+        u.write_bytes(&mut dev, 0, &bad_img).unwrap();
+        assert_eq!(u.hash(&mut dev, 0, 16), Ok(16));
+        let mut h = Sha256::new();
+        h.update(&bad_img);
+        u.switch(&mut dev, 16, &h.finish()).unwrap();
+
+        // Active Type GUIDs are now on `target_slot`, `INACTIVE_TYPE_GUID` on `start_slot`.
+        assert_eq!(dev.boot_guid(target_slot), active_boot_guid);
+        assert_eq!(dev.boot_guid(start_slot), INACTIVE_TYPE_GUID);
+
+        // Six unconfirmed trial boots decrement tries on `target_slot` without writing `start_slot`'s LUN.
+        dev.clear_writes();
+        for attempt in 1..=TRIAL_TRIES {
+            assert_eq!(
+                GptBootModel::choose_slot(&mut dev.lun3, dev.cap3, &mut dev.lun5, dev.cap5),
+                Ok(Some(target_slot)),
+                "{start_slot:?}->{target_slot:?} attempt {attempt}"
+            );
+            let t_attr = {
+                let (d, cap) = dev.lun_mut(target_slot.boot_lun()).unwrap();
+                read_slot_attr(d, cap, target_slot).unwrap()
+            };
+            assert!(!t_attr.successful() && t_attr.tries() == TRIAL_TRIES - attempt);
+            let run_writes = if start_slot == BootSlot::A { &dev.lun3.writes } else { &dev.lun5.writes };
+            assert!(run_writes.is_empty());
+        }
+
+        // Boot 7: tries exhausted -> `target_slot` marked unbootable (`0x80`), automatic rollback to `start_slot`
+        // promoting `active=1` (preserving `successful=1`) AND restoring Qualcomm active Type GUIDs!
+        assert_eq!(
+            GptBootModel::choose_slot(&mut dev.lun3, dev.cap3, &mut dev.lun5, dev.cap5),
+            Ok(Some(start_slot))
+        );
+        let t_attr = {
+            let (d, cap) = dev.lun_mut(target_slot.boot_lun()).unwrap();
+            read_slot_attr(d, cap, target_slot).unwrap()
+        };
+        let r_attr = {
+            let (d, cap) = dev.lun_mut(start_slot.boot_lun()).unwrap();
+            read_slot_attr(d, cap, start_slot).unwrap()
+        };
+        assert_eq!(t_attr.0, UNBOOTABLE_ATTR);
+        assert!(r_attr.active() && r_attr.successful() && !r_attr.unbootable());
+        assert_eq!(dev.boot_guid(start_slot), active_boot_guid, "{start_slot:?}: rollback restores active Type GUIDs");
+        assert_eq!(dev.boot_guid(target_slot), INACTIVE_TYPE_GUID);
+
+        // Back on proven `start_slot`: `detect_running_slot` succeeds and a fixed update installs cleanly!
+        let info_ok = dev.open_ab(&run_stamp).expect("rolled-back slot is detected & OTA-capable");
+        assert_eq!((info_ok.running.slot, info_ok.target.slot), (start_slot, target_slot));
+        let mut u_fix = FogonaAbUpdater::new(Some((info_ok.running.slot.index(), info_ok.target.sectors)));
+        let (fix_img, fix_stamp) = make_v4_image(16, 0xaa);
+        u_fix.write_bytes(&mut dev, info_ok.target.sectors - 1, &[0x4eu8; 512]).unwrap();
+        u_fix.write_bytes(&mut dev, 0, &fix_img).unwrap();
+        assert_eq!(u_fix.hash(&mut dev, 0, 16), Ok(16));
+        let mut hf = Sha256::new();
+        hf.update(&fix_img);
+        u_fix.switch(&mut dev, 16, &hf.finish()).unwrap();
+        assert_eq!(
+            GptBootModel::choose_slot(&mut dev.lun3, dev.cap3, &mut dev.lun5, dev.cap5),
+            Ok(Some(target_slot))
+        );
+        let (td, tcap) = dev.lun_mut(target_slot.boot_lun()).unwrap();
+        assert_eq!(mark(td, tcap, &fix_stamp), Ok(true));
+    }
+}
+
+/// `slot_health::Media` over a slice of `crate::testdisk::TestDisk` with per-write flush
+/// (matching `ufs.rs::save_verified`). `base_sector` allows packing LUN 3, LUN 5, and a
+/// `violetdata` sentinel onto one `TestDisk` for atomic cross-LUN power-cut sweeps.
+struct TestDiskRegion {
+    td: crate::testdisk::TestDisk,
+    base_sector: u64,
+}
+impl slot_health::Media for TestDiskRegion {
+    fn get(&mut self, sector: u64) -> Result<Sector, ()> {
+        use crate::blockdev::BlockDev;
+        let mut s = [0u8; 512];
+        self.td.read(self.base_sector + sector, &mut s)?;
+        Ok(s)
+    }
+    fn save(&mut self, sector: u64, bytes: &Sector) -> Result<(), ()> {
+        use crate::blockdev::BlockDev;
+        self.td.write(self.base_sector + sector, bytes)?;
+        self.td.flush()
+    }
+}
+
+/// Independent header-CRC check for one GPT header (ignoring entry-array CRC).
+fn gpt_header_valid_region(img: &[u8], base_sec: usize, hdr_blk: usize) -> bool {
+    let h_off = (base_sec + hdr_blk * 8) * 512;
+    let mut h = [0u8; 512];
+    h.copy_from_slice(&img[h_off..h_off + 512]);
+    if &h[..8] != b"EFI PART" {
+        return false;
+    }
+    let h_crc = u32::from_le_bytes(h[16..20].try_into().unwrap());
+    h[16..20].fill(0);
+    crc32(&h[..92]) == h_crc
+}
+
+/// Independent CRC check for one GPT copy (32 entries = 8 sectors = 4096 bytes).
+fn gpt_copy_valid_region(img: &[u8], base_sec: usize, hdr_blk: usize, tbl_blk: usize) -> bool {
+    if !gpt_header_valid_region(img, base_sec, hdr_blk) {
+        return false;
+    }
+    let h_off = (base_sec + hdr_blk * 8) * 512;
+    let count = u32::from_le_bytes(img[h_off + 80..h_off + 84].try_into().unwrap()) as usize;
+    let e_crc = u32::from_le_bytes(img[h_off + 88..h_off + 92].try_into().unwrap());
+    let e_off = (base_sec + tbl_blk * 8) * 512;
+    crc32(&img[e_off..e_off + count * 128]) == e_crc
+}
+
+#[test]
+fn fogona_ab_gpt_power_cut_sweep_preserves_valid_gpt_bootable_slot_and_converges() {
+    use slot_health::{
+        guard_slot_unbootable, mark, read_slot_attr, switch_active_slot, BootSlot, GptBootModel,
+        TRIAL_ATTR, UNBOOTABLE_ATTR,
+    };
+
+    let cap: u32 = 128;
+    let lun_secs = (cap as usize) * 8;
+    let lun3_base = 0usize;
+    let lun5_base = lun_secs;
+    let violetdata_base = 2 * lun_secs;
+    let total_secs = 2 * lun_secs + 16;
+
+    let pack_luns = |d3: &Disk, d5: &Disk| -> Vec<u8> {
+        let mut raw = vec![0u8; total_secs * 512];
+        for (&sec, bytes) in &d3.sectors {
+            let off = (lun3_base + sec as usize) * 512;
+            raw[off..off + 512].copy_from_slice(bytes);
+        }
+        for (&sec, bytes) in &d5.sectors {
+            let off = (lun5_base + sec as usize) * 512;
+            raw[off..off + 512].copy_from_slice(bytes);
+        }
+        raw[violetdata_base * 512..].fill(0x5c); // violetdata sentinel
+        raw
+    };
+
+    // 1. Single-LUN sweeps: `guard_slot_unbootable` on B and `mark` on B (while A stays proven fallback).
+    for (name, b_start_attr, is_mark) in [("guard_slot_unbootable", 0x42u8, false), ("mark", TRIAL_ATTR, true)] {
+        let (d3, _, _, _) = build_boot_lun(BootSlot::A, 0x47, false, true, 0x11);
+        let (d5, _, stamp_b, _) = build_boot_lun(BootSlot::B, b_start_attr, !is_mark, true, 0x22);
+        let raw = pack_luns(&d3, &d5);
+        let td = crate::testdisk::TestDisk::from_image(raw);
+        td.record();
+        let mut r5 = TestDiskRegion { td: td.clone(), base_sector: lun5_base as u64 };
+        if is_mark {
+            assert_eq!(mark(&mut r5, cap, &stamp_b), Ok(true));
+        } else {
+            assert_eq!(guard_slot_unbootable(&mut r5, cap, BootSlot::B), Ok(true));
+        }
+        let completed = td.image();
+
+        let st = td.0.borrow();
+        let mut converged = 0usize;
+        let images = crate::testdisk::sweep(&st.base, &st.log, |cut, cut_img| {
+            assert!(cut_img[violetdata_base * 512..].iter().all(|&b| b == 0x5c), "{name} cut {cut}: violetdata touched");
+            let p5 = gpt_copy_valid_region(&cut_img, lun5_base, 1, 2);
+            let b5 = gpt_copy_valid_region(&cut_img, lun5_base, (cap - 1) as usize, (cap - 2) as usize);
+            assert!(p5 || b5, "{name} cut {cut}: BOTH LUN 5 GPT copies damaged");
+            assert!(gpt_copy_valid_region(&cut_img, lun3_base, 1, 2), "{name} cut {cut}: LUN 3 damaged");
+            let retry_td = crate::testdisk::TestDisk::from_image(cut_img);
+            let mut rr5 = TestDiskRegion { td: retry_td.clone(), base_sector: lun5_base as u64 };
+            if p5 && b5 {
+                let res = if is_mark {
+                    mark(&mut rr5, cap, &stamp_b)
+                } else {
+                    guard_slot_unbootable(&mut rr5, cap, BootSlot::B)
+                };
+                assert!(res.is_ok(), "{name} cut {cut}: retry failed");
+                assert_eq!(retry_td.image(), completed, "{name} cut {cut}: retry did not converge");
+                converged += 1;
+            }
+        });
+        assert!(images > 10 && converged > 0, "{name}: images={images} converged={converged}");
+    }
+
+    // 2. Cross-LUN `switch_active_slot` sweep (A proven 0x47 -> B unbootable 0x80 with valid v4 head + GUID swap):
+    //    Assert EVERY cut keeps `violetdata` untouched, >=1 CRC-valid GPT on BOTH LUNs,
+    //    NEVER creates a dual-active window, ALWAYS leaves >=1 bootable VioletOS slot,
+    //    and converges bit-for-bit on retry across every intact-header cut (including mid-GUID-swap)!
+    let (d3, _, _, _) = build_boot_lun(BootSlot::A, 0x47, false, true, 0x11);
+    let (d5, _, _, _) = build_boot_lun(BootSlot::B, UNBOOTABLE_ATTR, true, true, 0x22);
+    let td = crate::testdisk::TestDisk::from_image(pack_luns(&d3, &d5));
+    td.record();
+    {
+        let mut r3 = TestDiskRegion { td: td.clone(), base_sector: lun3_base as u64 };
+        let mut r5 = TestDiskRegion { td: td.clone(), base_sector: lun5_base as u64 };
+        switch_active_slot(&mut r3, cap, &mut r5, cap, BootSlot::A).unwrap();
+    }
+    let completed_switch = td.image();
+    let st = td.0.borrow();
+    // 2a. Every exact sector-write / flush boundary (0..=log.len(), UFS block-atomic model):
+    //     100% of cuts MUST decode cleanly, NEVER create a dual-active window, ALWAYS keep >=1
+    //     bootable slot, and converge bit-for-bit when `switch_active_slot` is retried!
+    let mut exact_a = 0usize;
+    let mut exact_b = 0usize;
+    let mut replay = st.base.clone();
+    for cut in 0..=st.log.len() {
+        assert!(replay[violetdata_base * 512..].iter().all(|&b| b == 0x5c), "exact cut {cut}: violetdata touched");
+        let p3 = gpt_copy_valid_region(&replay, lun3_base, 1, 2);
+        let b3 = gpt_copy_valid_region(&replay, lun3_base, (cap - 1) as usize, (cap - 2) as usize);
+        let p5 = gpt_copy_valid_region(&replay, lun5_base, 1, 2);
+        let b5 = gpt_copy_valid_region(&replay, lun5_base, (cap - 1) as usize, (cap - 2) as usize);
+        assert!(p3 || b3, "exact cut {cut}: BOTH LUN 3 GPT copies damaged");
+        assert!(p5 || b5, "exact cut {cut}: BOTH LUN 5 GPT copies damaged");
+
+        let cut_td = crate::testdisk::TestDisk::from_image(replay.clone());
+        let mut r3 = TestDiskRegion { td: cut_td.clone(), base_sector: lun3_base as u64 };
+        let mut r5 = TestDiskRegion { td: cut_td, base_sector: lun5_base as u64 };
+        let a = read_slot_attr(&mut r3, cap, BootSlot::A).unwrap_or_else(|_| panic!("exact cut {cut}: LUN 3 attr"));
+        let b = read_slot_attr(&mut r5, cap, BootSlot::B).unwrap_or_else(|_| panic!("exact cut {cut}: LUN 5 attr"));
+        assert!(!(a.active() && b.active()), "exact cut {cut}: dual-active window!");
+        assert!(a.bootable() || b.bootable(), "exact cut {cut}: zero bootable slots!");
+        match GptBootModel::choose_slot(&mut r3, cap, &mut r5, cap).unwrap() {
+            Some(BootSlot::A) => exact_a += 1,
+            Some(BootSlot::B) => exact_b += 1,
+            None => panic!("exact cut {cut}: choose_slot returned None"),
+        }
+        let retry_td = crate::testdisk::TestDisk::from_image(replay.clone());
+        let mut rr3 = TestDiskRegion { td: retry_td.clone(), base_sector: lun3_base as u64 };
+        let mut rr5 = TestDiskRegion { td: retry_td.clone(), base_sector: lun5_base as u64 };
+        switch_active_slot(&mut rr3, cap, &mut rr5, cap, BootSlot::A)
+            .unwrap_or_else(|_| panic!("exact cut {cut}: retry failed"));
+        assert_eq!(retry_td.image(), completed_switch, "exact cut {cut}: retry did not converge");
+
+        if let Some(crate::testdisk::Op::Write { lba, data }) = st.log.get(cut) {
+            let at = *lba as usize * 512;
+            replay[at..at + data.len()].copy_from_slice(data);
+        }
+    }
+    assert!(exact_a > 0 && exact_b > 0, "exact cuts should span both A ({exact_a}) and B ({exact_b})");
+
+    // 2b. Randomized sub-sector tear & unflushed-reorder sweep (`testdisk::sweep`):
+    //     Every cut keeps `violetdata` untouched and >=1 CRC-valid GPT on BOTH LUNs;
+    //     whenever both copies decode, no dual-active window exists and retry converges bit-for-bit;
+    //     on a sub-sector tear mid-16B-GUID or mid-header, `switch_active_slot` fails closed without damaging peers.
+    let mut bootable_a = 0usize;
+    let mut bootable_b = 0usize;
+    let mut switch_converged = 0usize;
+    let images = crate::testdisk::sweep(&st.base, &st.log, |cut, cut_img| {
+        assert!(cut_img[violetdata_base * 512..].iter().all(|&b| b == 0x5c), "switch cut {cut}: violetdata touched");
+        let p3 = gpt_copy_valid_region(&cut_img, lun3_base, 1, 2);
+        let b3 = gpt_copy_valid_region(&cut_img, lun3_base, (cap - 1) as usize, (cap - 2) as usize);
+        let p5 = gpt_copy_valid_region(&cut_img, lun5_base, 1, 2);
+        let b5 = gpt_copy_valid_region(&cut_img, lun5_base, (cap - 1) as usize, (cap - 2) as usize);
+        assert!(p3 || b3, "switch cut {cut}: BOTH LUN 3 GPT copies damaged");
+        assert!(p5 || b5, "switch cut {cut}: BOTH LUN 5 GPT copies damaged");
+        let cut_td = crate::testdisk::TestDisk::from_image(cut_img.clone());
+        let mut r3 = TestDiskRegion { td: cut_td.clone(), base_sector: lun3_base as u64 };
+        let mut r5 = TestDiskRegion { td: cut_td, base_sector: lun5_base as u64 };
+        if let (Ok(a), Ok(b)) = (read_slot_attr(&mut r3, cap, BootSlot::A), read_slot_attr(&mut r5, cap, BootSlot::B)) {
+            assert!(!(a.active() && b.active()), "switch cut {cut}: dual-active window!");
+            assert!(a.bootable() || b.bootable(), "switch cut {cut}: zero bootable slots!");
+            match GptBootModel::choose_slot(&mut r3, cap, &mut r5, cap).unwrap() {
+                Some(BootSlot::A) => bootable_a += 1,
+                Some(BootSlot::B) => bootable_b += 1,
+                None => panic!("switch cut {cut}: choose_slot returned None"),
+            }
+            let retry_td = crate::testdisk::TestDisk::from_image(cut_img);
+            let mut rr3 = TestDiskRegion { td: retry_td.clone(), base_sector: lun3_base as u64 };
+            let mut rr5 = TestDiskRegion { td: retry_td.clone(), base_sector: lun5_base as u64 };
+            if switch_active_slot(&mut rr3, cap, &mut rr5, cap, BootSlot::A).is_ok() {
+                assert_eq!(retry_td.image(), completed_switch, "switch cut {cut}: retry did not converge");
+                switch_converged += 1;
+            } else {
+                let after = retry_td.image();
+                assert!(
+                    gpt_copy_valid_region(&after, lun3_base, 1, 2)
+                        || gpt_copy_valid_region(&after, lun3_base, (cap - 1) as usize, (cap - 2) as usize),
+                    "switch cut {cut}: LUN 3 peer damaged on failed retry"
+                );
+                assert!(
+                    gpt_copy_valid_region(&after, lun5_base, 1, 2)
+                        || gpt_copy_valid_region(&after, lun5_base, (cap - 1) as usize, (cap - 2) as usize),
+                    "switch cut {cut}: LUN 5 peer damaged on failed retry"
+                );
+            }
+        }
+    });
+    assert!(
+        images > 20 && bootable_a > 0 && bootable_b > 0 && switch_converged > 20,
+        "images={images} a={bootable_a} b={bootable_b} converged={switch_converged}"
+    );
+}
