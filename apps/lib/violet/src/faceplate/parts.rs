@@ -307,11 +307,14 @@ pub struct Row {
     /// A low row (44): one of several options.
     pub small: bool,
     pub disabled: bool,
+    /// How far the knob of its switch is stretched toward its travel while held, 0 at rest to
+    /// 1 (× `press::STRETCH` of the travel; switch.js), on the spring `press`.
+    pub held: f32,
 }
 
 impl Row {
     pub fn new(label: impl Into<String>) -> Self {
-        Self { label: label.into(), icon: None, caption: None, value: None, trail: Trail::None, small: false, disabled: false }
+        Self { label: label.into(), icon: None, caption: None, value: None, trail: Trail::None, small: false, disabled: false, held: 0.0 }
     }
     pub fn icon(mut self, name: &'static str) -> Self {
         self.icon = Some(name);
@@ -418,7 +421,7 @@ pub fn list(cv: &mut Canvas, f: &Typography, x: f32, y: f32, w: f32, rows: &[Row
             }
             Trail::Switch(on) => {
                 let (sw, sh) = switch_size();
-                switch(cv, right - sw, top + (h - sh) / 2.0, on, false, true);
+                switch(cv, right - sw, top + (h - sh) / 2.0, on, row.held, true);
                 right -= sw + space::S12;
             }
         }
@@ -532,8 +535,11 @@ pub fn switch_size() -> (f32, f32) {
 }
 
 /// A slot that turns black when on, with a light knob in it. `on` runs from 0 to 1 with the
-/// knob; `on_box` says whether it sits in a box (a row) or on the ground.
-pub fn switch(cv: &mut Canvas, x: f32, y: f32, on: f32, held: bool, on_box: bool) {
+/// knob; `held` how far the knob is stretched toward its travel, 0 at rest to 1 (switch.js: it
+/// widens by `press::STRETCH` of the travel while a finger holds it, its far end where it
+/// will be, and takes the pressed tone); `on_box` says whether it sits in a box (a row) or on
+/// the ground.
+pub fn switch(cv: &mut Canvas, x: f32, y: f32, on: f32, held: f32, on_box: bool) {
     let (tw, thumb, inset, travel, share) = switch_cut();
     let (w, h) = switch_size();
     let r = look().corner.key * share;
@@ -541,8 +547,15 @@ pub fn switch(cv: &mut Canvas, x: f32, y: f32, on: f32, held: bool, on_box: bool
     let slot = bounds(x, y, w, h);
     cv.round_rect(slot, r * SCALE, well(on_box));
     cv.round_rect_alpha(slot, r * SCALE, bx.strong, on.clamp(0.0, 1.0));
-    let knob = bounds(x + inset + on.clamp(0.0, 1.0) * travel, y + inset, tw, thumb);
-    cv.round_rect(knob, (r - inset).max(size::STROKE_HAIR) * SCALE, if held { bx.key_pressed } else { bx.key });
+    let grow = knob_stretch(held, travel);
+    let knob = bounds(x + inset + on.clamp(0.0, 1.0) * (travel - grow), y + inset, tw + grow, thumb);
+    cv.round_rect(knob, (r - inset).max(size::STROKE_HAIR) * SCALE, if held > 0.5 { bx.key_pressed } else { bx.key });
+}
+
+/// How much wider a switch's knob is, held `held` (0 to 1, a little over while its spring
+/// overshoots), for a travel of `travel`: `press::STRETCH` of the travel at most.
+pub fn knob_stretch(held: f32, travel: f32) -> f32 {
+    held.clamp(0.0, 1.2) * super::tokens::press::STRETCH * travel
 }
 
 // ---------------------------------------------------------------- one of a few (fp-segmented)
