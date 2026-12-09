@@ -550,6 +550,7 @@ pub mod camera {
     /// Power's last answer to Camera about the front sensor's DVDD (PM6125
     /// GPIO1; targets/moto-g-play-2024/camera.rs `pmic_gpio1_set`), logged when
     /// it changes: words 24..34 the pin's report, 34 the reply's op << 8 | state.
+    #[cfg(not(small_catalog))]
     fn dvdd() {
         static LAST: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
         let answer = get(34);
@@ -588,6 +589,7 @@ pub mod camera {
                 "camera: state={} err=0x{:x} sensor=0x{:x} frames={} aux=0x{:x}",
                 state, error, get(17), frames, get(23)
             ));
+            #[cfg(not(small_catalog))]
             dvdd();
         }
         (h, frame)
