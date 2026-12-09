@@ -166,7 +166,17 @@ def main(argv: list[str] | None = None) -> int:
     # 3. Build and cryptographically verify feed.json
     feed = ota_feed.build_feed(bundle_bytes, bundle_url, board=args.board)
     feed_path.write_text(json.dumps(feed, indent=2) + "\n")
-    ota_feed.verify_feed(feed, keys_path, bundle_bytes=bundle_bytes)
+    subprocess.run(
+        [
+            sys.executable,
+            str(ROOT / "tools/ota_feed.py"),
+            "verify",
+            str(feed_path),
+            "--keys", str(keys_path),
+            "--bundle", str(bundle_path),
+        ],
+        check=True,
+    )
 
     summary = {
         "board": args.board,
