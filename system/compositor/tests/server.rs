@@ -2906,8 +2906,9 @@ fn near(a: u32, b: u32, d: u32) -> bool {
 #[test]
 fn round4_the_band_prints_the_time_wifi_and_battery_as_the_reference() {
     // look-1 and look-5 (handoff/screens/home-search.png, measured there): the time '8:14' in
-    // tabular figures at 12 px, ink 49..98 x 23..40; Wi-Fi 572..603 x 20..43 (dots 0.72 of their
-    // pitch); the battery a pill 620..668 x 20..44 (corner 6) in the ink at 46 %, filled in the
+    // tabular figures at 12 px, ink 49..98 x 23..40; Wi-Fi's three arcs 574..604 x 23..44 (since
+    // Faceplate 7be4554: owner-band-nosim, 575..603 with its outer arc a ghost); the battery a
+    // pill 620..668 x 20..44 (corner 6) in the ink at 46 %, filled in the
     // whole ink as far as the charge, a nub 4 x 8 at 670, and '91' in the ground in its middle
     if !cfg!(band_over_app) {
         return;
@@ -2915,8 +2916,9 @@ fn round4_the_band_prints_the_time_wifi_and_battery_as_the_reference() {
     let ground = 0xffe0_dfd8;
     let ink = 0xff1f_1d1c;
     let (_d, p) = band_over(ground, 8 * 60 + 14, 91);
-    assert_eq!(ink_box(&p, 0, 200, ground), (49, 23, 99, 41), "the time");
-    assert_eq!(ink_box(&p, 560, 610, ground), (572, 20, 604, 44), "Wi-Fi");
+    // (Inter since the Studio port, 552178de: 49..101; Space Grotesk's was 49..99)
+    assert_eq!(ink_box(&p, 0, 200, ground), (49, 23, 101, 41), "the time");
+    assert_eq!(ink_box(&p, 560, 610, ground), (574, 23, 604, 44), "Wi-Fi");
     assert_eq!(ink_box(&p, 610, W, ground), (620, 20, 674, 44), "the battery and its nub");
     assert!(near(p.pixel(624, 32), ink, 2), "filled: {:08x}", p.pixel(624, 32));
     let soft = 0xff00_0000 | (0..3).fold(0, |a, k| {
@@ -3174,7 +3176,8 @@ fn round4_the_band_draws_cellular_signal_bars_with_and_without_wifi() {
     let empty = paint_status(0);
     assert_eq!(ink_box(&empty, 520, 615, ground), (W, H, 0, 0));
 
-    // Cellular only: occupies the Wi-Fi slot (~572..604), leaving x < 565 untouched.
+    // Cellular only: four bars where Wi-Fi would stand, ending 8 left of the battery (571..604),
+    // leaving x < 565 untouched (Faceplate bars.js `.cell`).
     let cell_0 = paint_status(1 << 25);
     let cell_4 = paint_status(5 << 25);
     assert_eq!(ink_box(&cell_4, 520, 565, ground), (W, H, 0, 0));
@@ -3189,9 +3192,9 @@ fn round4_the_band_draws_cellular_signal_bars_with_and_without_wifi() {
     assert!(count_ink(&cell_4, 570, 606) > count_ink(&cell_0, 570, 606),
         "4 active bars should paint more full-ink pixels than 0 bars");
 
-    // Wi-Fi + Cellular: Wi-Fi stays in 572..604 and cellular shifts left into 520..568.
+    // Wi-Fi + Cellular: Wi-Fi stays in 574..604 and cellular shifts left into 520..568.
     let both = paint_status((1 << 16) | (5 << 25));
-    assert_eq!(ink_box(&both, 570, 612, ground), (572, 20, 604, 44));
+    assert_eq!(ink_box(&both, 570, 612, ground), (574, 23, 604, 44));
     let left = ink_box(&both, 520, 568, ground);
     assert!(left.0 < left.2 && left.2 <= 568 && left.1 >= 20 && left.3 <= 46,
         "cellular icon left of Wi-Fi: {left:?}");

@@ -380,6 +380,8 @@ fn job_buf() -> &'static mut Job {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Band {
     status: u32,
+    /// In Studio's print (the Open Runtime's SYNC: the look's `form`, tail[7] bit 1).
+    studio: bool,
     title: [u8; TITLE],
     len: usize,
     app: bool,
@@ -683,7 +685,7 @@ pub struct Display {
 impl Display {
     pub fn new() -> Display {
         *printed() = ui::Droplet::new();
-        let band = Band { status: 0, title: [0; TITLE], len: 0, app: false, installed: false, indicators: 0 };
+        let band = Band { status: 0, studio: false, title: [0; TITLE], len: 0, app: false, installed: false, indicators: 0 };
         Display {
             comp: Compositor::new(),
             ui: Ui::new(),
@@ -1328,7 +1330,7 @@ impl Display {
             self.revoke_screen_share(true);
         }
         let text = m.text();
-        let mut band = Band { status: u32::from_le_bytes(m.data[24..28].try_into().unwrap()), title: [0; TITLE], len: 0, app: m.value & SYNC_APP != 0, installed: m.value & SYNC_INSTALLED != 0, indicators: 0 };
+        let mut band = Band { status: u32::from_le_bytes(m.data[24..28].try_into().unwrap()), studio: m.tail[7] & 2 != 0, title: [0; TITLE], len: 0, app: m.value & SYNC_APP != 0, installed: m.value & SYNC_INSTALLED != 0, indicators: 0 };
         band.indicators = (m.value & SYNC_MIC != 0) as u32 | ((m.value & SYNC_CAM != 0) as u32) << 1 | ((self.screen_share.is_some() as u32) << 2);
         for &b in text[..TITLE].iter().take_while(|&&b| b != 0) {
             band.title[band.len] = trusted::clean(b);
@@ -2552,7 +2554,7 @@ impl Display {
     fn lay<H: super::display::Hardware>(&self, pen: &mut Pen<H>, y: u32, j: &Job, cols: Option<&[f32]>) {
         let band_row = y < j.band_rows;
         if band_row && !self.edge_on {
-            ui::paint_over(pen, self.band.status, self.band.indicators, &j.voice, j.ink);
+            ui::paint_over(pen, self.band.status, self.band.indicators, &j.voice, j.ink, self.band.studio);
         } else if band_row {
             ui::screen_share_lamp(pen, self.band.indicators);
         }
@@ -2630,7 +2632,7 @@ impl Display {
                 if mode != Mode::App {
                     ui::band_system(&mut pen, mode, self.band.indicators);
                 } else {
-                    ui::band_app(&mut pen, self.band.status, self.band.indicators, &self.voice.render());
+                    ui::band_app(&mut pen, self.band.status, self.band.indicators, &self.voice.render(), self.band.studio);
                 }
             }
             hw.scanout_wrote(Rect::new(0, 0, W, BAND_H));

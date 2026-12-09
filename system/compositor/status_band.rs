@@ -5,20 +5,20 @@ use super::{Hardware, Pen, VoiceRender, BAND_H, W};
 mod tokens;
 pub use self::tokens::theme::ash::light as colors;
 
-/// tools/build_faceplate_band.py: a 16-byte header, then the time's figures and colon, the Wi-Fi
-/// icon and the battery's figures (see the tool for the layout).
+/// tools/build_faceplate_band.py: a 24-byte header, then the time's figures and colon, the Wi-Fi
+/// arcs, the battery's figures, the words "LTE" and "No SIM" and the charging bolt (see the tool
+/// for the layout).
 const ATLAS: &[u8] = include_bytes!("faceplate-band.alpha");
 const SCALE: f32 = tokens::device::HANDSET.scale;
 const INSET: u32 = (tokens::layout::INSET * SCALE) as u32;
 const GAP: u32 = (tokens::space::S8 * SCALE) as u32;
-const ICON: u32 = (tokens::size::ICON_XS * SCALE) as u32;
 const fn byte(i: usize) -> usize {
     ATLAS[i] as usize
 }
 const fn half(i: usize) -> u32 {
     ATLAS[i] as u32 | (ATLAS[i + 1] as u32) << 8
 }
-const _: () = assert!(ATLAS[0] == b'F' && ATLAS[1] == b'B' && ATLAS[2] == b'A' && ATLAS[3] == b'2', "faceplate-band.alpha: run tools/build_faceplate_band.py");
+const _: () = assert!(ATLAS[0] == b'F' && ATLAS[1] == b'B' && ATLAS[2] == b'A' && ATLAS[3] == b'3', "faceplate-band.alpha: run tools/build_faceplate_band.py");
 /// The time (bars.js: caption at the scale 'small', 12/16, tabular figures): each figure's cell
 /// and the advance of a figure and of the colon, in sixteenths of a device px.
 const TIME_W: usize = byte(4);
@@ -29,18 +29,45 @@ const COLON_ADV: u32 = half(8);
 const FINE_W: usize = byte(10);
 const FINE_H: usize = byte(11);
 const FINE_ADV: u32 = half(12);
-const WIFI: usize = byte(14);
-const TIME_AT: usize = 16;
+/// Wi-Fi's three arcs (bars.js `.wifi`, 15 x 11), the words in the fine type (their strips end
+/// where their advance ends; "LTE"'s advance in sixteenths), and the bolt (6 x 8, its cell's top
+/// BOLT_Y rows under the fine line box's).
+const WIFI_W: usize = byte(14);
+const WIFI_H: usize = byte(15);
+const LTE_W: usize = byte(16);
+const NOSIM_W: usize = byte(17);
+const BOLT_W: usize = byte(18);
+const BOLT_H: usize = byte(19);
+const BOLT_Y: u32 = byte(20) as u32;
+const LTE_ADV: u32 = half(21);
+const TIME_AT: usize = 24;
 const WIFI_AT: usize = TIME_AT + 11 * TIME_W * TIME_H;
-const FINE_AT: usize = WIFI_AT + WIFI * WIFI;
+const FINE_AT: usize = WIFI_AT + WIFI_W * WIFI_H;
+const LTE_AT: usize = FINE_AT + 10 * FINE_W * FINE_H;
+const NOSIM_AT: usize = LTE_AT + LTE_W * FINE_H;
+const BOLT_AT: usize = NOSIM_AT + NOSIM_W * FINE_H;
+const _: () = assert!(BOLT_AT + BOLT_W * BOLT_H == ATLAS.len(), "faceplate-band.alpha: run tools/build_faceplate_band.py");
 /// The battery (bars.js `.bat`, handoff/screens/home-search.json 'fp-band' box 310,10 24x12 r 3):
 /// its body in device px, the nub 1 px right of it (2x4, its right corners round by 1), and the
 /// share of the ink its body and nub are printed in (`color-mix(currentColor 46%)`).
 pub const BATTERY: (u32, u32, u32, u32) = (W - INSET - (tokens::space::S2 * SCALE) as u32 - (tokens::space::S24 * SCALE) as u32, 20, (tokens::space::S24 * SCALE) as u32, (tokens::space::S12 * SCALE) as u32);
 const BATTERY_CORNER: f32 = tokens::radius::INNER * SCALE;
 const BATTERY_SOFT: f32 = 0.46;
-/// The Wi-Fi icon's left edge: 8 left of the battery (handoff: 286).
-pub const WIFI_X: u32 = BATTERY.0 - GAP - ICON;
+/// Wi-Fi's left edge, 8 left of the battery (Faceplate handoff/screens/owner-band-nosim: 287),
+/// and its top row (the svg's 11 in the middle of the band's 32, at 10.5: Chrome draws it from 11).
+pub const WIFI_X: u32 = BATTERY.0 - GAP - WIFI_W as u32;
+const WIFI_Y: u32 = 22;
+/// The band's status word past the minute, Wi-Fi, the battery and the signal (runtime/open/
+/// trusted_ui.rs `band_status`): the data goes over the mobile network, LTE (bars.js `net`); the
+/// battery is charging (`charging`: the bolt); the radio has no SIM (`nosim`: the words).
+pub const ST_LTE: u32 = 1 << 28;
+pub const ST_CHARGING: u32 = 1 << 29;
+pub const ST_NO_SIM: u32 = 1 << 30;
+/// A charge this low or lower fills in the one red (bars.js `low`, --fp-color-red-base).
+pub const LOW: u32 = 15;
+/// Studio's print (rgb 15 15 15) and its battery's number, white as its ground.
+pub const STUDIO_INK: u32 = 0xff0f_0f0f;
+const STUDIO_NUMBER: u32 = 0xffff_ffff;
 /// The light print, over what is dark.
 pub const LIGHT_INK: u32 = 0xfff2_f1ec;
 
@@ -75,16 +102,16 @@ fn blend(under: u32, ink: u32, a: u32) -> u32 {
     0xff00_0000 | ch(16) | ch(8) | ch(0)
 }
 
-/// The atlas cell at `at` (w x h) laid over what is under it in `ink`, its first row at screen
-/// row y and its first column at x, as far as the pen's clip lets it.
-fn glyph_over(p: &mut Pen<impl Hardware>, at: usize, w: usize, h: usize, x: u32, y: u32, ink: u32) {
+/// The atlas cell at `at` (w x h) laid over what is under it in `ink` at `share` (of 256), its
+/// first row at screen row y and its first column at x, as far as the pen's clip lets it.
+fn glyph_over(p: &mut Pen<impl Hardware>, at: usize, w: usize, h: usize, x: u32, y: u32, ink: u32, share: u32) {
     let (y0, y1) = (y.max(p.clip.y0), (y + h as u32).min(p.clip.y1));
     for sy in y0..y1 {
         let row = at + (sy - y) as usize * w;
         let Some((first, d)) = p.span(sy, x, x + w as u32) else { continue };
         let skip = (first - x) as usize;
         for (i, px) in d.iter_mut().enumerate() {
-            let a = ATLAS.get(row + skip + i).copied().unwrap_or(0) as u32;
+            let a = ATLAS.get(row + skip + i).copied().unwrap_or(0) as u32 * share >> 8;
             if a != 0 {
                 *px = blend(*px, ink, a);
             }
@@ -146,7 +173,7 @@ fn time(p: &mut Pen<impl Hardware>, minute: u32, ink: u32) {
     let chars = [(hour / 10) as u8, (hour % 10) as u8, 10, (minute / 10) as u8, (minute % 10) as u8];
     let mut pen = INSET * 16;
     for &c in &chars[if hour >= 10 { 0 } else { 1 }..] {
-        glyph_over(p, TIME_AT + c as usize * TIME_W * TIME_H, TIME_W, TIME_H, (pen + 8) / 16, GAP, ink);
+        glyph_over(p, TIME_AT + c as usize * TIME_W * TIME_H, TIME_W, TIME_H, (pen + 8) / 16, GAP, ink, 256);
         pen += if c == 10 { COLON_ADV } else { TIME_ADV };
     }
 }
@@ -154,7 +181,8 @@ fn time(p: &mut Pen<impl Hardware>, minute: u32, ink: u32) {
 /// How much of the pixel whose middle is (cx, cy) lies inside the box (x, y, w, h) whose left
 /// corners are round by `rl` and right ones by `rr`.
 fn round_cover(x: f32, y: f32, w: f32, h: f32, rl: f32, rr: f32, cx: f32, cy: f32) -> f32 {
-    let r = if cx < x + w / 2.0 { rl } else { rr }.min(w / 2.0).min(h / 2.0);
+    // (a square corner is taken as round by half a px: at 0 a pixel inside covered only half)
+    let r = if cx < x + w / 2.0 { rl } else { rr }.min(w / 2.0).min(h / 2.0).max(0.5);
     let qx = (x + r - cx).max(cx - (x + w - r)).max(0.0);
     let qy = (y + r - cy).max(cy - (y + h - r)).max(0.0);
     let outside = super::sqrtf(qx * qx + qy * qy) - r;
@@ -163,27 +191,31 @@ fn round_cover(x: f32, y: f32, w: f32, h: f32, rl: f32, rr: f32, cx: f32, cy: f3
 }
 
 /// The battery (bars.js `.bat`): its body in the ink at 46 %, the charge filled in the whole
-/// ink as far as it goes (cut by the body's round corners: `.bat i { overflow: hidden }`), the
-/// nub 1 px right of it in the ink at 46 %, and the number in `number`, in the middle.
-fn battery(p: &mut Pen<impl Hardware>, pct: u32, ink: u32, number: u32) {
+/// ink as far as it goes (cut by the body's round corners: `.bat i { overflow: hidden }`), or at
+/// LOW and under in the one red (`low`), the nub 1 px right of it in the ink at 46 %, and the
+/// number in `number`, in the middle, after the bolt while charging (`.bat b svg`, 1 px before
+/// the figures). `corner`: Studio's battery is round at its ends.
+fn battery(p: &mut Pen<impl Hardware>, pct: u32, ink: u32, number: u32, charging: bool, corner: f32) {
     let (bx, by, bw, bh) = BATTERY;
     let (x, y, w, h) = (bx as f32, by as f32, bw as f32, bh as f32);
-    let level = x + w * pct.min(100) as f32 / 100.0;
+    // (`.bat i::before { width: var(--lvl) }`: Chrome ends it on a whole logical px)
+    let level = x + ((bw / SCALE as u32 * pct.min(100) + 50) / 100 * SCALE as u32) as f32;
     let ink = ink & 0x00ff_ffff;
+    let fill = if pct <= LOW { tokens::color::RED_BASE } else { ink };
     let (nx, ny, nw, nh) = (x + w + SCALE, y + h / 2.0 - 2.0 * SCALE, 2.0 * SCALE, 4.0 * SCALE);
     for py in by.max(p.clip.y0)..(by + bh).min(p.clip.y1) {
         let Some((first, d)) = p.span(py, bx, (nx + nw) as u32 + 1) else { continue };
         for (i, px) in d.iter_mut().enumerate() {
             let (cx, cy) = ((first + i as u32) as f32 + 0.5, py as f32 + 0.5);
-            let body = round_cover(x, y, w, h, BATTERY_CORNER, BATTERY_CORNER, cx, cy);
-            let a = if body > 0.0 {
+            let body = round_cover(x, y, w, h, corner, corner, cx, cy);
+            if body > 0.0 {
                 let lit = (level - (cx - 0.5)).clamp(0.0, 1.0);
-                body * (BATTERY_SOFT + (1.0 - BATTERY_SOFT) * lit)
+                *px = mix(mix(*px, ink, body * BATTERY_SOFT), fill, body * lit);
             } else {
-                BATTERY_SOFT * round_cover(nx, ny, nw, nh, 0.0, SCALE, cx, cy)
-            };
-            if a > 0.0 {
-                *px = mix(*px, ink, a);
+                let a = BATTERY_SOFT * round_cover(nx, ny, nw, nh, 0.0, SCALE, cx, cy);
+                if a > 0.0 {
+                    *px = mix(*px, ink, a);
+                }
             }
         }
     }
@@ -194,35 +226,34 @@ fn battery(p: &mut Pen<impl Hardware>, pct: u32, ink: u32, number: u32) {
         digits[k] = (v % 10) as u8;
         v /= 10;
     }
-    let mut pen = (bx + bw / 2) * 16 - n as u32 * FINE_ADV / 2;
+    let bolt = if charging { (BOLT_W as u32 + SCALE as u32) * 16 } else { 0 };
+    let mut pen = (bx + bw / 2) * 16 - (n as u32 * FINE_ADV + bolt) / 2;
+    if charging {
+        glyph_over(p, BOLT_AT, BOLT_W, BOLT_H, (pen + 8) / 16, by + BOLT_Y, number, 256);
+        pen += bolt;
+    }
     for &c in &digits[..n] {
-        glyph_over(p, FINE_AT + c as usize * FINE_W * FINE_H, FINE_W, FINE_H, (pen + 8) / 16, by, number);
+        glyph_over(p, FINE_AT + c as usize * FINE_W * FINE_H, FINE_W, FINE_H, (pen + 8) / 16, by, number, 256);
         pen += FINE_ADV;
     }
 }
 
-/// Draw the four cellular signal bars (`apps/lib/violet/src/faceplate/art.rs` "signal" 24x24 box).
-fn signal(p: &mut Pen<impl Hardware>, x0: u32, y0: u32, lit: u32, ink: u32) {
-    const BARS: [(f32, f32, f32, f32); 4] = [
-        (4.0, 15.0, 3.0, 5.0),
-        (8.5, 11.5, 3.0, 8.5),
-        (13.0, 8.0, 3.0, 12.0),
-        (17.5, 4.0, 3.0, 16.0),
-    ];
-    let s = WIFI as f32 / 24.0;
-    let r = s;
+/// The mobile signal (bars.js `.cell`): four bars 3 wide and 1.5 apart, 4, 6, 8 and 10 high,
+/// standing on the band's row 21 (logical), round by 1; `lit` of them in the ink, the others at
+/// 25 %. `right`: where the last bar ends (device px). Each bar starts at the whole logical px
+/// nearest its place, as Chrome draws them (owner-band-cell: 264, 268, 273, 277).
+fn signal(p: &mut Pen<impl Hardware>, right: f32, lit: u32, ink: u32) {
     let ink = ink & 0x00ff_ffff;
-    for (idx, &(bx, by, bw, bh)) in BARS.iter().enumerate() {
-        let (rx, ry, rw, rh) = (x0 as f32 + bx * s, y0 as f32 + by * s, bw * s, bh * s);
-        let scale = if (idx as u32) < lit { 1.0 } else { 97.0 / 255.0 };
-        let y_start = (ry as u32).max(p.clip.y0);
-        let y_end = ((ry + rh) as u32 + 1).min(p.clip.y1);
-        for py in y_start..y_end {
-            let Some((first, d)) = p.span(py, rx as u32, (rx + rw) as u32 + 1) else { continue };
-            let cy = py as f32 + 0.5;
+    let foot = 21 * SCALE as u32;
+    for k in 0..4u32 {
+        let at = right / SCALE - (4.0 * 3.0 + 3.0 * 1.5) + k as f32 * 4.5;
+        let x = (at + 0.5) as u32 * SCALE as u32;
+        let (w, h) = (3 * SCALE as u32, (4 + 2 * k) * SCALE as u32);
+        let share = if k < lit { 1.0 } else { 0.25 };
+        for py in (foot - h).max(p.clip.y0)..foot.min(p.clip.y1) {
+            let Some((first, d)) = p.span(py, x, x + w) else { continue };
             for (i, px) in d.iter_mut().enumerate() {
-                let cx = (first + i as u32) as f32 + 0.5;
-                let a = round_cover(rx, ry, rw, rh, r, r, cx, cy) * scale;
+                let a = round_cover(x as f32, (foot - h) as f32, w as f32, h as f32, SCALE, SCALE, (first + i as u32) as f32 + 0.5, py as f32 + 0.5) * share;
                 if a > 0.0 {
                     *px = mix(*px, ink, a);
                 }
@@ -231,11 +262,15 @@ fn signal(p: &mut Pen<impl Hardware>, x0: u32, y0: u32, lit: u32, ink: u32) {
     }
 }
 
-/// The band over the app's own pixels (no ground of its own): the time, Wi-Fi, cellular signal
+/// The band over the app's own pixels (no ground of its own): the time, then from the battery
+/// leftwards Wi-Fi, the mobile signal and "LTE" or "No SIM" (Faceplate bars.js FpBand, 9 December),
 /// and the battery (status bits 0..16 the minute of the day, 16 Wi-Fi linked, 17 a battery,
-/// 18..25 its charge, 25..28 cellular signal/bars [0=hidden, 1..5=0..4 bars], 31 valid;
-/// runtime/open/trusted_ui.rs), the lamps, or while the agent's voice is live its bars, in `ink`.
-pub fn paint_over(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, voice: &VoiceRender, ink: u32) {
+/// 18..25 its charge, 25..28 cellular signal/bars [0=hidden, 1..5=0..4 bars], 28 LTE, 29
+/// charging, 30 no SIM, 31 valid; runtime/open/trusted_ui.rs), the lamps, or while the agent's
+/// voice is live its bars, in `ink`. `studio`: in Studio's print, its battery round at its ends
+/// with a white number.
+pub fn paint_over(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, voice: &VoiceRender, ink: u32, studio: bool) {
+    let ink = if studio && ink == colors::INK_1 { STUDIO_INK } else { ink };
     if voice.active {
         voice_bars(p, INSET, &voice.out_history, colors::ACCENT);
         if !voice.muted {
@@ -243,17 +278,29 @@ pub fn paint_over(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, voic
         }
     } else if status & (1 << 31) != 0 {
         time(p, (status & 0xffff).min(1439), ink);
-        let wifi = status & (1 << 16) != 0;
-        let cell = (status >> 25) & 7;
-        if wifi {
-            glyph_over(p, WIFI_AT, WIFI, WIFI, WIFI_X, GAP, ink);
+        // each thing 8 left of the one after it (the band's gap)
+        let mut end = BATTERY.0 - GAP;
+        if status & (1 << 16) != 0 {
+            glyph_over(p, WIFI_AT, WIFI_W, WIFI_H, WIFI_X, WIFI_Y, ink, 256);
+            end = WIFI_X - GAP;
         }
-        if cell != 0 {
-            let signal_x = if wifi { WIFI_X - GAP - WIFI as u32 } else { WIFI_X };
-            signal(p, signal_x, GAP, cell.saturating_sub(1).min(4), ink);
+        let cell = (status >> 25) & 7;
+        if status & ST_NO_SIM != 0 {
+            // `.nosim`: the words at 56 %
+            glyph_over(p, NOSIM_AT, NOSIM_W, FINE_H, end - NOSIM_W as u32, BATTERY.1, ink, 143);
+        } else if cell != 0 {
+            let mut right = end as f32;
+            if status & ST_LTE != 0 {
+                // `.net`: 4 after the bars (the gap less its margin of -4)
+                glyph_over(p, LTE_AT, LTE_W, FINE_H, end - LTE_W as u32, BATTERY.1, ink, 256);
+                right -= LTE_ADV as f32 / 16.0 + 4.0 * SCALE;
+            }
+            signal(p, right, cell - 1, ink);
         }
         if status & (1 << 17) != 0 {
-            battery(p, (status >> 18) & 0x7f, ink, number_ink(ink));
+            let number = if studio && luma(ink) < 128 { STUDIO_NUMBER } else { number_ink(ink) };
+            let corner = if studio { BATTERY.3 as f32 / 2.0 } else { BATTERY_CORNER };
+            battery(p, (status >> 18) & 0x7f, ink, number, status & ST_CHARGING != 0, corner);
         }
     }
     for (bit, x) in [(1, 184), (2, 204)] {
@@ -293,10 +340,11 @@ pub fn screen_share_lamp(p: &mut Pen<impl Hardware>, indicators: u32) {
     p.text(SCREEN_SHARE_X0 + 16, 25, b"SCR", 2, 0xff19_1620);
 }
 
-/// The band on its own ground (a board with the hardware layer: the app's rows start below it).
-pub fn paint(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, voice: &VoiceRender) {
-    p.rect(0, 0, W, BAND_H, colors::CHASSIS);
-    paint_over(p, status, indicators, voice, colors::INK_1);
+/// The band on its own ground (a board with the hardware layer: the app's rows start below it),
+/// Studio's white in Studio.
+pub fn paint(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, voice: &VoiceRender, studio: bool) {
+    p.rect(0, 0, W, BAND_H, if studio { STUDIO_NUMBER } else { colors::CHASSIS });
+    paint_over(p, status, indicators, voice, colors::INK_1, studio);
 }
 
 // ---------------------------------------------------------------- the island (round 22)

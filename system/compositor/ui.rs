@@ -22,6 +22,8 @@ pub use status_band::edge::{self, Edge};
 pub use status_band::paint_droplet;
 pub use status_band::{band_ink, dots_box, droplet_row, paint_edge, paint_over, reach_columns, regrow, screen_share_lamp, LIGHT_INK, SCREEN_SHARE_PILL, SCREEN_SHARE_X0, SCREEN_SHARE_X1};
 pub use status_band::{IslandView, PHASE_SPEAKING, PHASE_THINKING};
+#[allow(unused_imports)]
+pub use status_band::{BATTERY, LOW, ST_CHARGING, ST_LTE, ST_NO_SIM, STUDIO_INK};
 pub const BAND_BG: u32 = status_band::colors::CHASSIS;
 pub const HOME_BAND_BG: u32 = BAND_BG;
 pub const HOME_MIC_GREEN: u32 = 0xff1f7a4c;
@@ -493,21 +495,21 @@ pub fn band_system<B: Hardware>(p: &mut Pen<B>, mode: Mode, indicators: u32) {
 
 /// The band over the app's own pixels: the time, the charge and the lamps in `ink`, an ink that
 /// reads on what lies under them (`band_ink`), and no ground.
-pub fn band_over_app<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32, voice: &VoiceRender, island: &IslandView, edge: Option<&Edge>, ink: u32) {
+pub fn band_over_app<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32, voice: &VoiceRender, island: &IslandView, edge: Option<&Edge>, ink: u32, studio: bool) {
     match edge {
         // the agent's liquid edge round the screen, and the screen-share lamp Display alone sets
         Some(e) => {
             status_band::paint_edge(p, e);
             status_band::screen_share_lamp(p, indicators);
         }
-        None => status_band::paint_over(p, status, indicators, voice, ink),
+        None => status_band::paint_over(p, status, indicators, voice, ink, studio),
     }
     status_band::island(p, island);
 }
 
 /// The app's name and origin are also retained for system permission prompts.
-pub fn band_app<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32, voice: &VoiceRender) {
-    status_band::paint(p, status, indicators, voice);
+pub fn band_app<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32, voice: &VoiceRender, studio: bool) {
+    status_band::paint(p, status, indicators, voice, studio);
 }
 
 /// The lock screen or the passcode pad, below the band. `wait`: seconds of

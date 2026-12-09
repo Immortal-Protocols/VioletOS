@@ -149,3 +149,36 @@ fn ui_mix_check() -> u32 {
     let c = (255 * (256 - 46)) >> 8;
     0xff00_0000 | c << 16 | c << 8 | c
 }
+
+/// The band's status word (runtime/open/trusted_ui.rs `band_status`).
+fn status(minute: u32, wifi: bool, cell: u32, percent: Option<u32>, extra: u32) -> u32 {
+    (1 << 31) | minute | (wifi as u32) << 16 | (percent.is_some() as u32) << 17 | percent.unwrap_or(0) << 18 | (cell & 7) << 25 | extra
+}
+
+/// The band over Studio's white Home, as Display prints it (ui.rs `band_over_app`), for a
+/// comparison with handoff/screens/owner-band-*.png (their top 64 rows).
+fn band(word: u32, studio: bool, name: &str) -> Screen {
+    let mut s = Screen::home();
+    {
+        let ink = ui::band_ink(|_, _| 0xffff_ffff, 0);
+        let mut pen = ui::Pen::new(&mut s, Rect::new(0, 0, W, trusted::BAND_H));
+        ui::paint_over(&mut pen, word, 0, &ui::VoiceRender::ZERO, ink, studio);
+    }
+    s.save(name);
+    s
+}
+
+#[test]
+#[ignore]
+fn band_pictures() {
+    // owner-band-cell: mobile data, full signal, 91 %; owner-band-low: one bar, 12 %;
+    // owner-band-nosim: Wi-Fi, no SIM, 45 % and charging
+    use ui::{ST_CHARGING, ST_LTE, ST_NO_SIM};
+    band(status(46, false, 5, Some(91), ST_LTE), true, "band-cell");
+    band(status(46, false, 2, Some(12), ST_LTE), true, "band-low");
+    band(status(46, true, 0, Some(45), ST_NO_SIM | ST_CHARGING), true, "band-nosim");
+    // both: Wi-Fi carries the data, the signal still shows; the old look
+    band(status(46, true, 4, Some(100), 0), true, "band-both");
+    band(status(46, false, 5, Some(91), ST_LTE), false, "band-cell-old");
+    band(status(46, false, 0, Some(45), 0), true, "band-45");
+}
