@@ -1243,7 +1243,12 @@ impl Music {
 
     /// The round key at the top left of a page (`.mxp-round`) with its chevron.
     fn s_round(&self, cv: &mut Canvas, glyph: &str, hit: Hit) {
-        st::round_key(cv, 12.0, 44.0, self.pressed == Some(hit));
+        self.s_round_over(cv, glyph, hit, 0.0);
+    }
+
+    /// The round key with the page's rows going on up under it (`over`: how much is under it).
+    fn s_round_over(&self, cv: &mut Canvas, glyph: &str, hit: Hit, over: f32) {
+        st::round_key_over(cv, 12.0, 44.0, self.pressed == Some(hit), over);
         fp::icon(cv, glyph, 24.0, 56.0, 20.0, INK);
     }
 
@@ -1253,7 +1258,11 @@ impl Music {
         let (top, bottom) = self.s_window(s);
         let off = fp::snap(self.scroll.offset());
         let clip = cv.clip();
-        cv.set_clip(clip.intersect(fp::bounds(0.0, top, 360.0, bottom - top)));
+        // (9 Dec, evening, the owner: the picture at the head of Favourites or a genre "glitchy", the top
+        // edge "covering too much") what scrolls goes on up under the back key, which floats over it
+        // as the places float at the foot; only the slight edge under the status band hides it
+        let _ = top;
+        cv.set_clip(clip.intersect(fp::bounds(0.0, 0.0, 360.0, bottom)));
         let shift = cv.shift_by(-fp::px(off));
         let all = tapes::tapes(s.tracks);
         let head = top - off;
@@ -1338,11 +1347,10 @@ impl Music {
         }
         cv.set_shift_y(shift);
         cv.set_clip(clip);
-        // (9 Dec, evening, the scroll edge) under the pinned back key's band once the page is
-        // scrolled; no foot
+        // (the scroll edge: the slight one under the status band, once the page is scrolled; no foot)
         let (head, _) = st::edges(off, self.s_most_scroll(s));
-        st::head_edge(cv, top, fp::interactions::scroll_edge::head::UNDER, head);
-        self.s_round(cv, "chevron-left", Hit::Back);
+        st::head_edge(cv, 0.0, st::HEAD_EDGE, head);
+        self.s_round_over(cv, "chevron-left", Hit::Back, head);
     }
 
     /// The player (`.mxp`): close, where it plays from, the grille, the title, the tape line,

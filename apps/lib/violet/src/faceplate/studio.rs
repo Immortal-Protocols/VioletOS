@@ -313,6 +313,18 @@ pub fn round_key(cv: &mut Canvas, x: f32, y: f32, pressed: impl Into<f32>) {
     cv.circle((x + 22.0) * SCALE, (y + 22.0) * SCALE, 22.0 * SCALE, pressed_fill(TILE, PRESSED, pressed));
 }
 
+/// (9 Dec, evening) The round key floating over what scrolls under it (a page whose rows go on up
+/// under its back key, iOS 26's floating buttons): `over` (0 to 1, the head edge's share) turns its
+/// tile grey to white with a one-point ring of 8 % ink, so it stands on the grey rows passing under
+/// it; at rest (0) it is `round_key`.
+pub fn round_key_over(cv: &mut Canvas, x: f32, y: f32, pressed: impl Into<f32>, over: f32) {
+    let over = over.clamp(0.0, 1.0);
+    if over > 0.0 {
+        cv.circle((x + 22.0) * SCALE, (y + 22.0) * SCALE, 23.0 * SCALE, mix(GROUND, mix(GROUND, INK, 0.08), over));
+    }
+    cv.circle((x + 22.0) * SCALE, (y + 22.0) * SCALE, 22.0 * SCALE, pressed_fill(mix(TILE, GROUND, over), PRESSED, pressed));
+}
+
 /// (9 Dec, item 38; faceplate 3b48da0 interactions.press) A part's fill under a finger: `pressed`
 /// is held or not (a bool), or how much of its press still shows as it fades back
 /// (`parts::Presses::tone`, `parts::Fading::tone`: all of it at once, back over 0.25 s).
@@ -412,10 +424,12 @@ mod tests {
         let head = column(true);
         let end = (HEAD_EDGE * SCALE) as usize;
         assert!(head[end..].iter().all(|&v| v == 0), "nothing under the head's edge is touched");
-        assert!(head[end - 1] <= 1 && head[end - 2] <= 1, "where the head's edge ends: {:?}", &head[end - 4..end]);
+        // (9 Dec, evening: the head's edge a slight one, 52 instead of 88: its last rows step by up to
+        // 3 levels on black, the worst case; on the white page none of it is seen)
+        assert!(head[end - 1] <= 3 && head[end - 2] <= 5, "where the head's edge ends: {:?}", &head[end - 4..end]);
         assert!(head[0] >= 254, "the ground at the screen's top edge: {}", head[0]);
         let steps = head.windows(2).map(|w| w[0] as i32 - w[1] as i32).collect::<Vec<_>>();
-        assert!(steps.iter().all(|&s| (0..=5).contains(&s)), "the head falls smoothly: {:?}", steps.iter().max());
+        assert!(steps.iter().all(|&s| (0..=9).contains(&s)), "the head falls smoothly: {:?}", steps.iter().max());
     }
 
     /// An edge shows only while something is under it, and comes in over `APPEARS` of scrolling.

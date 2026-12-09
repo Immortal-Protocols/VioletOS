@@ -623,8 +623,8 @@ pub mod scroll_edge {
     /// the head: from the screen's top HEIGHT down (under the status band), or UNDER below a
     /// pinned head
     pub mod head {
-        pub const HEIGHT: f32 = 88.0;
-        pub const UNDER: f32 = 32.0;
+        pub const HEIGHT: f32 = 52.0;
+        pub const UNDER: f32 = 12.0;
         pub const DEPTH: f32 = 1.0;
         pub const CURVE: [(f32, f32); 12] = [(0.0, 0.0), (0.065, 0.065), (0.13, 0.18), (0.19, 0.32), (0.26, 0.48), (0.32, 0.6), (0.39, 0.73), (0.45, 0.82), (0.52, 0.89), (0.68, 0.96), (0.84, 0.99), (1.0, 1.0)];
     }

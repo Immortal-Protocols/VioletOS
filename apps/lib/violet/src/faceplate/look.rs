@@ -570,6 +570,18 @@ pub fn read() -> Settings {
         }
         store("v", "18");
     }
+    // version 19 (9 December, evening): Studio's own colours back on a phone whose theme an unseen
+    // list in Settings › Display had changed (Ivory under Studio's parts); a phone not in Studio keeps
+    // what it has
+    if cfg!(not(target_os = "macos")) && stored("v").parse::<u32>().unwrap_or(0) < 19 && !qemu {
+        if settings.get("form") == "studio" {
+            for (key, value) in [("theme", "studio"), ("ground", "theme"), ("box", "theme")] {
+                settings.put(key, value);
+                store(key, value);
+            }
+        }
+        store("v", "19");
+    }
     for slot in 1..=OWN_PRESETS {
         let value = stored(&format!("preset{slot}"));
         let mut parts = value.split('.');

@@ -551,6 +551,13 @@ fn page(page: Page, st: &Status) -> Vec<Part> {
             Part::Slider { key: "brightness", glyph: "sun" },
             rows(None, vec![switch("Dark appearance", None, "appearance", "dark", "light")]),
         ],
+        // (9 Dec, settings.js `display`: "in Studio no theme to pick, Studio has no colour") the
+        // owner's phone: the themes' list stood unseen under Dark appearance in Studio, and a touch
+        // there put Ivory on every app
+        Page::Display if studio::on() => vec![
+            Part::Slider { key: "brightness", glyph: "sun" },
+            rows(None, vec![switch("Dark appearance", None, "appearance", "dark", "light")]),
+        ],
         Page::Display => vec![
             Part::Slider { key: "brightness", glyph: "sun" },
             rows(None, vec![switch("Dark appearance", None, "appearance", "dark", "light")]),
