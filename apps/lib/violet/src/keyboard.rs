@@ -524,7 +524,7 @@ impl Keyboard {
         let top = TOP + (drop * fp::SCALE) as i32;
         let r = TRAY_CORNER;
         let _ = under_agent;
-        let tray = if studio { 0xFFE6E6E6 } else { ground.recess };
+        let tray = if studio { 0xFFE8E8E8 } else { ground.recess }; // (as the design renders it: owner-wifi-password's tray rgb 232)
         c.round_rect(Rect::new(0, top, W as i32, top + 2 * r), r as f32, tray);
         c.fill(Rect::new(0, top + r, W as i32, c.bounds().y1), tray);
         let upper = self.page == Page::Letters && self.shift != Shift::Off;
@@ -538,8 +538,8 @@ impl Keyboard {
             let bg = if studio {
                 // (9 Dec) the iPhone's: every key white on the grey tray, pressed #D4D4D4, the one black key
                 match (strong, down) {
-                    (true, true) => 0xFF262626,
-                    (true, false) => 0xFF000000,
+                    (true, true) => 0xFF424242,
+                    (true, false) => 0xFF1C1C1C, // (the design's black key renders rgb 28)
                     (false, true) => 0xFFD4D4D4,
                     (false, false) => 0xFFFFFFFF,
                 }
@@ -586,7 +586,7 @@ impl Keyboard {
                 _ => continue,
             };
             // a letter stands in the middle of its key by its body, not by its line: 1 px up
-            let (style, lift) = if studio { (fp::Style { mono: false, size: if function { 16.0 } else { 20.0 }, line: 24.0, weight: 400, tracking_em: 0.0, uppercase: false }, if function { 0.0 } else { 1.0 }) }
+            let (style, lift) = if studio { (fp::Style { mono: false, size: if function { 16.0 } else { 20.0 }, line: 24.0, weight: 400, tracking_em: 0.0, uppercase: false }, if function { 0.0 } else { 2.0 }) } // (letters' line box 5.25 under the key's top, as owner-wifi-password measures)
                 else if function { (fp::t().caption.into(), 0.0) } else { (fp::t().heading.into(), grid::SEAM_TIGHT / 2.0) };
             fonts.label_mid(c, style, label, x, x + w, my - style.line / 2.0 - lift, ink);
         }
