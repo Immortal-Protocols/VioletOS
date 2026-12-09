@@ -363,6 +363,40 @@ pub mod first_run {
     pub const WIFI_PATH: &str = "M3 9a13 13 0 0 1 18 0M6 12.5a8.5 8.5 0 0 1 12 0M9 16a4 4 0 0 1 6 0M12 19.5h.01";
     pub const PAIR_PATH: &str = "M4 4h6v6H4zM14 4h6v6h-6zM4 14h6v6H4zM14 14h2v2h-2zM18 18h2v2h-2zM14 18h2";
 }
+/// (9 Dec, item 45, faceplate interactions.pairMac, os/pairsheet.js `pairSteps`) Pair with your Mac,
+/// one design for the agent's page and the first run's card: the sentence SAY under the name, the
+/// square's content crossing over in FADE s; the page's close key (CLOSE at CLOSE_AT), the name's
+/// line at NAME, the code CODE across at CODE_TOP, the status STATUS under it, the camera's view
+/// VIEW_IN inside the square; the card's padding (top, sides, foot), its code, the code CODE_TOP
+/// under the sentence, the status STATUS under the code, the keys KEYS under the status
+pub mod pair_mac {
+    pub const SAY: f32 = 4.0;
+    pub const FADE: f32 = 0.25;
+    pub mod page {
+        pub const CLOSE: f32 = 44.0;
+        pub const CLOSE_AT: [f32; 2] = [12.0, 38.0];
+        pub const NAME: f32 = 92.0;
+        pub const CODE: f32 = 288.0;
+        pub const CODE_TOP: f32 = 236.0;
+        pub const STATUS: f32 = 16.0;
+        pub const VIEW_IN: f32 = 22.0;
+    }
+    pub mod card {
+        pub const PAD: [f32; 3] = [28.0, 8.0, 8.0];
+        pub const CODE: f32 = 216.0;
+        pub const CODE_TOP: f32 = 12.0;
+        pub const STATUS: f32 = 12.0;
+        pub const KEYS: f32 = 24.0;
+        pub const VIEW_IN: f32 = 16.0;
+    }
+}
+/// (9 Dec, item 37, faceplate interactions.systemAsk) the system's question comes in on one
+/// movement: the glide (critically damped, RESPONSE s), its scrim SCRIM of black (Display draws it:
+/// system/compositor server.rs `ask_frame`)
+pub mod system_ask {
+    pub const RESPONSE: f32 = 0.344;
+    pub const SCRIM: f32 = 0.18;
+}
 /// (9 Dec, faceplate interactions.pairSheet, os/pairsheet.js) the first run's card that pairs the
 /// phone with a Mac, over Home: the code's plate (its side and corner, the code `CODE_IN` in), and
 /// how long the pairing and the tick stand (s) before the card goes
