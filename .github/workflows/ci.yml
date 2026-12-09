@@ -66,7 +66,7 @@ jobs:
       # The QEMU test needs Home and Settings; leave out
       # the apps that are slow to build, and skip whole-program optimisation.
       NDK_VERSION: "28.2.13676358"
-      VIOLET_OPEN_SKIP: ladybird,music,agent,bitchat,recorder,calculator,compass,notes,maps,arcade,chess,meld,health,pixels,store,community
+      VIOLET_OPEN_SKIP: ladybird,music,agent,bitchat,recorder,calculator,compass,notes,maps,arcade,chess,meld,health,pixels,store,community,chopper
       CARGO_PROFILE_RELEASE_LTO: "false"
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:

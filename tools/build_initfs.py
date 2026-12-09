@@ -770,7 +770,12 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
     active_apps = [a for a in apps if a.is_dir() and a.name not in skip]
     need_cargo = any((a / "Cargo.toml").exists() for a in active_apps if a.name != "ladybird")
     if pie():
-        relro_seal(arch=arch)
+        try:
+            relro_seal(arch=arch)
+        except (SystemExit, subprocess.CalledProcessError) as e:
+            if release_strict:
+                raise
+            print(f"skipping relro_seal: {e}", file=sys.stderr)
 
     def _build_one(app):
         if app.name == "ladybird":

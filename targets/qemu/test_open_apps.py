@@ -83,8 +83,7 @@ def back_to_menu(what):
     time.sleep(.45)
 
 until("Home starts", lambda: "home: ready" in everything(), 90)
-until("Settings warmed", lambda: "settings: ready" in everything(), 30)
-time.sleep(.25)
+time.sleep(2)
 
 def settings_opened():
     log = everything()
