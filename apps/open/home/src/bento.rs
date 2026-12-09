@@ -492,7 +492,7 @@ impl Home {
             .map(|t| t.row + t.height)
             .max()
             .unwrap_or(0);
-        (grid_y() + STEP * rows as f32 - layout::SEAM + Self::foot() + Self::room() + extra - device::HANDSET.height)
+        (grid_y() + STEP * rows as f32 - layout::SEAM + Self::foot() + Self::room() + crate::key::room() + extra - device::HANDSET.height)
             .max(0.0)
     }
 
@@ -519,6 +519,15 @@ impl Home {
     }
 
     pub fn hit_with(&self, state: &State, x: i32, y: i32) -> Option<usize> {
+        // (9 Dec) the agent's key over Home's foot: the bar's microphone, the key
+        if let Some(l) = self.key_layout(state) {
+            if l.mic_rect().is_some_and(|r| r.contains(x, y)) {
+                return Some(crate::ui::AGENT_MIC);
+            }
+            if l.key_rect().contains(x, y) {
+                return Some(crate::ui::AGENT_KEY);
+            }
+        }
         if !self.searching
             && !self.editing
             && !self.foot.shown()
@@ -627,6 +636,43 @@ impl Home {
             .iter()
             .enumerate()
             .position(|(i, t)| t.rect(self.scroll).contains(x, y) && apps.get(i).is_none_or(|a| self.gone.as_deref() != Some(a.name.as_str())))
+    }
+
+    /// (9 Dec) Whether the agent's key stands at Home's foot (key.rs): the look has one, and
+    /// Home is at rest (not searching, not in edit mode, no key Done at the foot, no first-run
+    /// card there).
+    pub fn key_stands(&self, state: &State) -> bool {
+        crate::key::form().is_some() && !self.searching && !self.editing && !self.still && !self.foot.shown() && !state.setup_shown()
+    }
+
+    /// The agent's key as it stands now, saying what the agent does.
+    pub fn key_layout(&self, state: &State) -> Option<crate::key::Layout> {
+        let form = crate::key::form().filter(|_| self.key_stands(state))?;
+        Some(crate::key::layout(form, &crate::key::doing(state, std::time::Instant::now()), &self.fonts))
+    }
+
+    /// The key over what is drawn in `canvas` within its clip (its fade blended over it once):
+    /// after something drew over Home's foot by itself (a tile pressed or landing there).
+    pub fn draw_agent_key(&self, canvas: &mut Canvas, state: &State) {
+        if let Some(l) = self.key_layout(state) {
+            let press = match state.pressed {
+                Some(crate::ui::AGENT_KEY) => crate::key::Press::Key,
+                Some(crate::ui::AGENT_MIC) => crate::key::Press::Mic,
+                _ => crate::key::Press::None,
+            };
+            let doing = crate::key::doing(state, std::time::Instant::now());
+            crate::key::draw(canvas, &self.fonts, &l, &doing, press, self.motion_ms / 1000.0);
+        }
+    }
+
+    /// Where the key's ring shows another frame than it did at `before` (ms): every
+    /// `key::RING_EVERY` while it moves (not with reduced motion: it stands then).
+    pub fn changed_key(&self, state: &State, before: f64) -> Option<Rect> {
+        let l = self.key_layout(state)?;
+        if fp::look().settings.is("reduce", "on") || (before / crate::key::RING_EVERY).floor() == (self.motion_ms / crate::key::RING_EVERY).floor() {
+            return None;
+        }
+        Some(l.ring_rect())
     }
 
     /// (9 Dec) The build on Home's box on the glass, while it is there (build.rs).
@@ -772,6 +818,9 @@ impl Home {
         }
         canvas.set_clip(previous.intersect(clip));
         self.draw_own_status(canvas, state);
+        // (9 Dec) the agent's key over Home's foot, under the field, the key Done and the sheet
+        self.draw_agent_key(canvas, state);
+        canvas.set_clip(previous.intersect(clip));
         // the field with the agent's key: in search, or above the tiles when it is always there
         let bar_at = if self.searching {
             Some(0)
@@ -1311,6 +1360,11 @@ impl Home {
                 next = Some(next.map_or(ms, |n: f64| n.min(ms)));
             }
         }
+        // (9 Dec) the agent's key's ring, while it moves
+        if self.key_stands(state) && !fp::look().settings.is("reduce", "on") {
+            let ms = crate::key::RING_EVERY - motion_ms.rem_euclid(crate::key::RING_EVERY);
+            next = Some(next.map_or(ms, |n: f64| n.min(ms)));
+        }
         // (9 Dec) the build on Home's picture, while it is in sight
         if let (Some(b), Some(r)) = (&state.build, self.build_rect()) {
             if let Some(ms) = crate::build::next(b, motion_ms - self.build_began).filter(|_| r.touches(screen)) {
@@ -1380,6 +1434,9 @@ impl Home {
         }
         if i == crate::ui::BUILD {
             return self.build_rect();
+        }
+        if i == crate::ui::AGENT_KEY || i == crate::ui::AGENT_MIC {
+            return Some(crate::key::area());
         }
         self.cells.get(i).map(|cell| cell.rect(self.scroll))
     }

@@ -20,6 +20,9 @@ pub const WIFI: usize = usize::MAX - 5;
 pub const SETUP: usize = usize::MAX - 9;
 /// (9 Dec) The build on Home: the black tile first on Home while the Mac builds an app (build.rs).
 pub const BUILD: usize = usize::MAX - 10;
+/// (9 Dec) The agent's key at the foot of Home (key.rs), and the bar's microphone in it.
+pub const AGENT_KEY: usize = usize::MAX - 11;
+pub const AGENT_MIC: usize = usize::MAX - 12;
 
 /// Apps that ship in /apps (kept for test compatibility).
 pub const BUILT_IN: [(&str, &str); 5] = [
@@ -75,6 +78,8 @@ pub struct AgentUi {
     pub phase: AgentPhase,
     pub level: u8,
     pub line: String,
+    /// (9 Dec) It thinks (agent.isle's third word, as the island has it): the agent's key says so.
+    pub thinking: bool,
 }
 
 impl AgentUi {
@@ -100,7 +105,7 @@ impl AgentUi {
         };
         let level = level_s.parse::<u8>().unwrap_or(0).min(100);
         let line = line_val.trim().replace('~', " ");
-        Self { paired, phase, level, line }
+        Self { paired, phase, level, line, thinking: false }
     }
 }
 
@@ -150,6 +155,8 @@ pub struct State {
     pub sheet: Option<crate::sheet::Sheet>,
     /// (9 Dec) The app the Mac is building for the phone, as the agent tells it (build.rs).
     pub build: Option<violet::faceplate::building::Build>,
+    /// (9 Dec) The app last built and installed, and when Home heard it was (key.rs `installed`).
+    pub built: Option<(String, std::time::Instant)>,
 }
 
 impl State {

@@ -10,6 +10,7 @@ mod foot;
 mod games;
 mod glide;
 mod hold;
+mod key;
 mod land;
 mod press;
 mod pull;
@@ -332,6 +333,19 @@ fn close_search(pull: &mut Option<pull::Pull>, c: &mut Canvas, home: &mut bento:
     home.searching = false;
 }
 
+/// (9 Dec) The agent's key laid again over what a tile pressed or landing drew into `r` by itself
+/// at Home's foot (key.rs: its fade blended once over what is there).
+fn over_key(c: &mut Canvas, home: &bento::Home, s: &ui::State, r: Rect) {
+    let part = r.intersect(key::area());
+    if part.is_empty() || !home.key_stands(s) {
+        return;
+    }
+    let previous = c.clip();
+    c.set_clip(previous.intersect(part));
+    home.draw_agent_key(c, s);
+    c.set_clip(previous);
+}
+
 /// Present `r`, with the glass over the top as Home has it now.
 fn show(c: &mut Canvas, screen: &mut Screen, r: Rect, home: &bento::Home, s: &ui::State) {
     let r = glaze(c, r, home, s);
@@ -415,7 +429,12 @@ fn move_tiles(c: &mut Canvas, home: &bento::Home, s: &ui::State, fonts: &Fonts, 
             c.px.copy_within(y0 * w..(y1 - n) * w, (y0 + n) * w);
         }
         let strip = if shift > 0 { Rect::new(0, r.y1 - n as i32, r.x1, r.y1) } else { Rect::new(0, r.y0, r.x1, r.y0 + n as i32) };
-        let foot = Rect::new(0, r.y1 - violet::faceplate::px(violet::faceplate::tokens::gesture::EDGE_WIDTH + 4.), r.x1, r.y1);
+        let mut foot = Rect::new(0, r.y1 - violet::faceplate::px(violet::faceplate::tokens::gesture::EDGE_WIDTH + 4.), r.x1, r.y1);
+        // (9 Dec) the agent's key stands still over the foot while the tiles move under it: its
+        // fade is drawn anew, and the rows it was blended into that moved up out of it
+        if home.key_stands(s) {
+            foot = foot.union(Rect::new(0, (key::area().y0 - shift.max(0)).max(0), r.x1, r.y1));
+        }
         for part in [strip, foot] {
             c.set_clip(part);
             home.draw(c, fonts, s, part);
@@ -547,6 +566,10 @@ fn take_build(home: &mut bento::Home, s: &mut ui::State, build: Option<violet::f
     if s.build.is_none() && build.is_some() {
         home.build_began = boot_at.elapsed().as_secs_f64() * 1000.0;
     }
+    // (9 Dec) installed: for a moment the agent's key says the app is on Home (key.rs)
+    if let Some(title) = key::installed(s.build.as_ref(), build.as_ref()) {
+        s.built = Some((title, Instant::now()));
+    }
     s.build = build;
     let moved = build::show(s.build.as_ref());
     if moved {
@@ -580,6 +603,7 @@ fn main() {
         row_scroll: [0; ui::CATEGORY_COUNT],
         sheet: None,
         build: None,
+        built: None,
     };
     let mut drag: Option<Drag> = None;
     let mut home = bento::Home::new();
@@ -613,7 +637,12 @@ fn main() {
         } else {
             s.agent.line.replace(' ', "~")
         };
-        let parsed = ui::AgentUi::parse(&ui_val, &line_val, s.shield.linked);
+        let mut parsed = ui::AgentUi::parse(&ui_val, &line_val, s.shield.linked);
+        // (9 Dec) whether it thinks, for the agent's key (key.rs): agent.isle's third word, as the
+        // island has it; asked only while the look has a key
+        if key::form().is_some() {
+            parsed.thinking = violet::sys("get agent.isle").split('|').nth(2) == Some("1");
+        }
         s.agent = parsed;
     };
     let boot_at = Instant::now();
@@ -691,6 +720,8 @@ fn main() {
     let mut online = false;
     let mut last_fetch = Instant::now();
     let mut last_status = Instant::now();
+    // (9 Dec) what the agent's key said when it was last drawn (key.rs)
+    let mut key_said: Option<key::Doing> = None;
     let mut last_agent = Instant::now();
     let mut shown_tick = None;
     let mut focused = true;
@@ -1008,6 +1039,7 @@ fn main() {
                     if let Some(l) = landing.as_mut() {
                         let r = l.rect;
                         l.frame(&mut c, Instant::now());
+                        over_key(&mut c, &home, &s, r);
                         show(&mut c, &mut screen, r, &home, &s);
                     }
                 }
@@ -1436,6 +1468,7 @@ fn main() {
                     if let Some(p) = press.as_mut() {
                         let r = p.rect;
                         p.frame(&mut c, Instant::now());
+                        over_key(&mut c, &home, &s, r);
                         show(&mut c, &mut screen, r, &home, &s);
                     }
                 } else if let Some(r) = s.pressed.and_then(|i| home.tile_rect(i)).filter(|_| !home.searching) {
@@ -1919,6 +1952,41 @@ fn main() {
                         if violet::sys("open /apps/agent") != "ok" {
                             s.launch_error = Some("Couldn’t open Agent".into());
                         }
+                        continue;
+                    }
+                    // (9 Dec) the agent's key at Home's foot opens the agent (os/agentkey.js: haptic
+                    // commit), as the build on Home does
+                    if i == ui::AGENT_KEY {
+                        violet::haptic("commit");
+                        println!("home: agent key -> agent");
+                        if violet::sys("open /apps/agent") != "ok" {
+                            s.launch_error = Some("Couldn’t open Agent".into());
+                        }
+                        continue;
+                    }
+                    // the bar's microphone talks at once (unpaired, the agent's page asks to pair)
+                    if i == ui::AGENT_MIC {
+                        violet::haptic("commit");
+                        match s.agent.phase {
+                            ui::AgentPhase::Idle if !s.agent.paired && !s.shield.linked => {
+                                let _ = violet::sys("open /apps/agent");
+                            }
+                            ui::AgentPhase::Idle | ui::AgentPhase::Muted => {
+                                send_agent_cmd(&mut cmd_seq, "talk");
+                                s.agent.phase = ui::AgentPhase::Connecting;
+                            }
+                            ui::AgentPhase::Speaking => {
+                                send_agent_cmd(&mut cmd_seq, "barge");
+                                s.agent.phase = ui::AgentPhase::Listening;
+                            }
+                            ui::AgentPhase::Listening | ui::AgentPhase::Connecting => {
+                                send_agent_cmd(&mut cmd_seq, "end");
+                                s.agent.phase = ui::AgentPhase::Idle;
+                            }
+                        }
+                        let r = key::area();
+                        home.draw(&mut c, &fonts, &s, r);
+                        show(&mut c, &mut screen, r, &home, &s);
                         continue;
                     }
                     if i == ui::MIC {
@@ -2529,6 +2597,7 @@ fn main() {
             } else if p.moving() && now.saturating_duration_since(p.drawn) >= DISPLAY_PERIOD - Duration::from_millis(4) {
                 let r = p.rect;
                 p.frame(&mut c, now);
+                over_key(&mut c, &home, &s, r);
                 show(&mut c, &mut screen, r, &home, &s);
                 if p.over() {
                     // back at its size: the tile as Home draws it
@@ -2555,6 +2624,7 @@ fn main() {
                 if let Some(l) = landing.as_mut() {
                     let r = l.rect;
                     l.frame(&mut c, Instant::now());
+                    over_key(&mut c, &home, &s, r);
                     show(&mut c, &mut screen, r, &home, &s);
                 }
             }
@@ -2571,6 +2641,7 @@ fn main() {
             } else if now.saturating_duration_since(l.drawn) >= DISPLAY_PERIOD - Duration::from_millis(4) {
                 let r = l.rect;
                 l.frame(&mut c, now);
+                over_key(&mut c, &home, &s, r);
                 show(&mut c, &mut screen, r, &home, &s);
             }
         }
@@ -2646,6 +2717,18 @@ fn main() {
             }
             // (9 Dec) the build on Home's picture, drawn by a pen round and round, or growing
             if let Some(r) = home.changed_build(&s, before) {
+                home.draw(&mut c, &fonts, &s, r);
+                dirty = dirty.union(r);
+            }
+            // (9 Dec) the agent's key: all of it when what it says changed (the agent's voice,
+            // a build, an app built a moment ago), else its ring while it moves
+            let says = home.key_stands(&s).then(|| key::doing(&s, Instant::now()));
+            if says != key_said {
+                key_said = says;
+                let r = key::area();
+                home.draw(&mut c, &fonts, &s, r);
+                dirty = dirty.union(r);
+            } else if let Some(r) = home.changed_key(&s, before) {
                 home.draw(&mut c, &fonts, &s, r);
                 dirty = dirty.union(r);
             }
@@ -2748,6 +2831,7 @@ fn main() {
                 if let Some(l) = landing.as_mut() {
                     let r = l.rect;
                     l.frame(&mut c, Instant::now());
+                    over_key(&mut c, &home, &s, r);
                     show(&mut c, &mut screen, r, &home, &s);
                 }
             }
@@ -3134,6 +3218,7 @@ mod preview {
             row_scroll: [0; ui::CATEGORY_COUNT],
             sheet: None,
             build: None,
+            built: None,
         }
     }
 

@@ -8,7 +8,13 @@ holds it (tools/export-handoff.mjs).
 (9 Dec, Faceplate 138bc58) The build on Home: while the Mac builds an app, a black tile first on
 Home with its picture, "Building Rounds" and the stage (owner-building-ring: waiting its turn, the
 agent's ring; owner-building-plant: installing it, the plant). The agent tells Home through the
-shared setting agent.build (violet::faceplate::building), set here as the agent would."""
+shared setting agent.build (violet::faceplate::building), set here as the agent would.
+
+(9 Dec, Faceplate f82231a) The agent's key at the foot of Home (key.rs), in its three forms (the
+look's agentKey: capsule, thumb, bar), each saying what the agent does as the agent tells Home:
+at rest; listening (agent.ui); building Rounds, the second of three steps (agent.build; Home shows
+the build's tile first on Home too, which the design's pictures, made with that tile off, do not
+have); and Rounds on Home a moment after it was installed (agent.build going to "-")."""
 import json
 
 from faceplate_scenes import CATALOG
@@ -65,6 +71,24 @@ def power(session):
 # phone's Home shows only the applications built for it)
 ROUNDS = [(n, "Rounds" if n == "recorder" else t) for n, t in OWNED]
 
+def installed(session):
+    """The build was being installed; then the agent says "-": the key says Rounds is on Home."""
+    session.wait(2.6)
+    session.settings["agent.build"] = "-"
+    session.wait(2.6)
+
+
+def agent_key(form, doing):
+    extra = {"fp.agentKey": form}
+    if doing == "listen":
+        extra["agent.ui"] = "1|listening|40"
+    elif doing == "build":
+        extra["agent.build"] = "building|Rounds"
+    elif doing == "done":
+        extra["agent.build"] = "installing|Rounds"
+    return owner_home(installed if doing == "done" else None, extra=extra)
+
+
 SCENES = {
     "owner-hold-menu": owner_home(hold_menu),
     "owner-edit": owner_home(edit_home),
@@ -75,4 +99,5 @@ SCENES = {
     "owner-power": owner_home(power),
     "owner-building-ring": owner_home(extra={"agent.build": "queued|Rounds", "fp.buildIcon": "ring"}),
     "owner-building-plant": owner_home(extra={"agent.build": "installing|Rounds", "fp.buildIcon": "plant"}),
+    **{f"owner-akey-{form}-{doing}": agent_key(form, doing) for form in ("capsule", "thumb", "bar") for doing in ("rest", "listen", "build", "done")},
 }

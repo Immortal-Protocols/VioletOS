@@ -2204,6 +2204,7 @@ pub(crate) mod tests {
             row_scroll: [0; crate::ui::CATEGORY_COUNT],
             sheet: None,
             build: None,
+            built: None,
         }
     }
 }
