@@ -2035,6 +2035,34 @@ pub mod building {
     pub const HEIGHT: f32 = 84.0;
     pub const LINE: f32 = 3.0;
 }
+pub mod agent_key {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const BOTTOM: f32 = 28.0;
+    pub const ROOM: f32 = 96.0;
+    pub const FADE: f32 = 120.0;
+    pub mod capsule {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const HEIGHT: f32 = 52.0;
+        pub const RING: f32 = 28.0;
+    }
+    pub mod thumb {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const SIZE: f32 = 64.0;
+        pub const SIDE: f32 = 24.0;
+        pub const RING: f32 = 40.0;
+        pub const ARC_GAP: f32 = 4.0;
+    }
+    pub mod bar {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const HEIGHT: f32 = 56.0;
+        pub const SIDE: f32 = 12.0;
+        pub const RING: f32 = 30.0;
+    }
+}
 pub mod hold_menu {
     #[allow(unused_imports)]
     use super::*;
