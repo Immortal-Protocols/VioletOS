@@ -198,7 +198,7 @@ fn draw_tile(canvas: &mut Canvas, fonts: &Typography, r: Rect, (width, height): 
         } else {
             fonts.label(canvas, badge_style, "New", badge_x, badge_top, boxes.accent);
         }
-    } else if face.running && !bar {
+    } else if face.running && !bar && !fp::look().settings.studio() { // (9 Dec, the owner: "remove the dot that's on Home next to the apps": no lamp on a tile in Studio)
         let lamp = size::LAMP_MD / 2.0;
         canvas.circle(
             (x + w - layout::PAD_LG - lamp) * fp::SCALE,

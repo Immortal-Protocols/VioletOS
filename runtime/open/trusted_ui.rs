@@ -782,6 +782,12 @@ impl Runtime {
         }
     }
 
+    /// (9 Dec) Whether the agent is on (its live voice call): a press of the power key then sends it
+    /// away instead of putting the screen out.
+    pub fn agent_on(&self) -> bool {
+        st().voice.active
+    }
+
     /// Start or end the live Agent voice call (used by Power double-press).
     pub fn toggle_agent_voice_call(&mut self, now: u64) -> &'static str {
         self.dispatch_voice_action(now, VoiceAction::ToggleStop, "power double")

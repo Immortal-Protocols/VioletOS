@@ -73,6 +73,16 @@ fn figures(pct: u32) -> u32 {
 /// the width puts it): the figures (after the bolt and 1 px while charging) and 4 each side,
 /// never under 28, its right end where it always is (owner-band-nosim: 305.64, 28.36 wide, at
 /// 45 % charging).
+/// (9 Dec, the owner: "the battery icon should look more sleek, kinda stretched right now"; faceplate
+/// os/looks.css `--bat-*`) Studio's battery: the iPhone's shape, a fixed 25 x 12 with a 4 corner.
+pub const STUDIO_BATTERY_W: f32 = 25.0 * SCALE;
+pub const STUDIO_BATTERY_CORNER: f32 = 4.0 * SCALE;
+pub fn battery_box_in(pct: u32, charging: bool, studio: bool) -> (f32, f32, f32, f32) {
+    if studio {
+        return (BATTERY_RIGHT as f32 - STUDIO_BATTERY_W, BATTERY.1 as f32, STUDIO_BATTERY_W, BATTERY.3 as f32);
+    }
+    battery_box(pct, charging)
+}
 pub fn battery_box(pct: u32, charging: bool) -> (f32, f32, f32, f32) {
     // (9 Dec, the owner: "when the phone is charging it should only show the charging icon, not
     // the percentage"; faceplate b81749f) charging: the bolt alone in it
@@ -218,8 +228,8 @@ fn round_cover(x: f32, y: f32, w: f32, h: f32, rl: f32, rr: f32, cx: f32, cy: f3
 /// LOW and under in the one red (`low`), the nub 1 px right of it in the ink at 46 %, and the
 /// number in `number`, in the middle, after the bolt while charging (`.bat b svg`, 1 px before
 /// the figures). `corner`: Studio's battery is round at its ends.
-pub(super) fn battery(p: &mut Pen<impl Hardware>, pct: u32, ink: u32, number: u32, charging: bool, corner: f32) {
-    let (x, y, w, h) = battery_box(pct, charging);
+pub(super) fn battery(p: &mut Pen<impl Hardware>, pct: u32, ink: u32, number: u32, charging: bool, corner: f32, studio: bool) {
+    let (x, y, w, h) = battery_box_in(pct, charging, studio);
     let (bx, by, bh) = (x as u32, y as u32, h as u32);
     // (`.bat i::before { width: var(--lvl) }`: Chrome ends it on a whole logical px)
     let level = x + (((w / SCALE) * pct.min(100) as f32 / 100.0 + 0.5) as u32) as f32 * SCALE;
@@ -304,7 +314,7 @@ pub fn paint_over(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, voic
         time(p, (status & 0xffff).min(1439), ink);
         // each thing 8 left of the one after it (the band's gap), from the battery's left end
         // (as wide as its figure)
-        let (bat_x, ..) = battery_box((status >> 18) & 0x7f, status & ST_CHARGING != 0);
+        let (bat_x, ..) = battery_box_in((status >> 18) & 0x7f, status & ST_CHARGING != 0, studio);
         let mut end = (bat_x - GAP as f32 + 0.5) as u32;
         if status & (1 << 16) != 0 {
             let wifi_x = (bat_x - GAP as f32 - WIFI_W as f32 + 0.5) as u32;
@@ -326,8 +336,8 @@ pub fn paint_over(p: &mut Pen<impl Hardware>, status: u32, indicators: u32, voic
         }
         if status & (1 << 17) != 0 {
             let number = if studio && luma(ink) < 128 { STUDIO_NUMBER } else { number_ink(ink) };
-            let corner = if studio { BATTERY.3 as f32 / 2.0 } else { BATTERY_CORNER };
-            battery(p, (status >> 18) & 0x7f, ink, number, status & ST_CHARGING != 0, corner);
+            let corner = if studio { STUDIO_BATTERY_CORNER } else { BATTERY_CORNER };
+            battery(p, (status >> 18) & 0x7f, ink, number, status & ST_CHARGING != 0, corner, studio);
         }
     }
     for (bit, x) in [(1, 184), (2, 204)] {

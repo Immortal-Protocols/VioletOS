@@ -484,33 +484,13 @@ pub fn band_system<B: Hardware>(p: &mut Pen<B>, mode: Mode, indicators: u32, sta
 /// are the app's, under the prompt's scrim), the time at the inset and "System" 8 after it (14/20,
 /// the time's figures tabular), the lamps 8 after that, and the battery, round at its ends, its
 /// number in the strip's ink. No Wi-Fi, no signal (`if (sys) return ''`).
+/// (9 Dec, the owner: "when asked to allow something there is this black bar at the top over the
+/// charging that says System: delete that"; Faceplate system.js `trusted`) in Studio the band stays as
+/// it is while the system asks: no strip, no word; the time, the signal, the charge and the lamps in
+/// the band's own ink over what lies under them (the app's rows under the prompt's scrim).
 #[cfg(band_over_app)]
 fn band_studio<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32) {
-    p.rect(0, 16, W, 32, SYSTEM_INK);
-    let mut x = 48 * 16;
-    if status & (1 << 31) != 0 {
-        let minute = (status & 0xffff).min(1439);
-        let (h, m) = (minute / 60, minute % 60);
-        let all = [prompt_type::TABULAR + (h / 10) as u8, prompt_type::TABULAR + (h % 10) as u8, b':', prompt_type::TABULAR + (m / 10) as u8, prompt_type::TABULAR + (m % 10) as u8];
-        let time = &all[if h >= 10 { 0 } else { 1 }..];
-        BAND.print(p, x as i32, 12, time, SYSTEM_PRINT, 256);
-        x += BAND.width(time) + 8 * 2 * 16;
-    }
-    BAND.print(p, x as i32, 12, b"System", SYSTEM_PRINT, 256);
-    x += BAND.width(b"System") + 8 * 2 * 16;
-    // the microphone's and the camera's lamps (bars.js `flag`: a small lamp, the gap after it)
-    for bit in [1, 2] {
-        if indicators & bit != 0 {
-            for dy in 0..12u32 {
-                let inset = [4, 2, 1, 1, 0, 0, 0, 0, 1, 1, 2, 4][dy as usize];
-                p.rect((x + 8) / 16 + inset, 26 + dy, 12 - 2 * inset, 1, status_band::colors::ACCENT);
-            }
-            x += (12 + 16) * 16;
-        }
-    }
-    if status & (1 << 31) != 0 && status & (1 << 17) != 0 {
-        status_band::battery(p, (status >> 18) & 0x7f, SYSTEM_PRINT, SYSTEM_INK, status & ST_CHARGING != 0, BATTERY.3 as f32 / 2.0);
-    }
+    status_band::paint_over(p, status, indicators, &VoiceRender::ZERO, status_band::colors::INK_1, true);
     status_band::screen_share_lamp(p, indicators);
 }
 
