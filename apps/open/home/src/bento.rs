@@ -32,6 +32,17 @@ pub fn grid_y() -> f32 {
 const WIDTH: f32 = device::HANDSET.width;
 const DECK: f32 = WIDTH - 2.0 * layout::MARGIN;
 const STEP: f32 = (DECK + layout::SEAM) / layout::COLS_COMPACT;
+/// (9 Dec, the owner: "redesign the top bar to search stuff with the suggested apps, cleaner and in our
+/// style"; faceplate 735a42b os/looks.css `.os-sgroup`, `.os-sugg`, `.os-srow`, `.os-saskkey`) search in
+/// Studio: 20 under the 52 field the group's line (14/20, 44 % ink), 8 under it one card of four
+/// applications (picture over name) or the rows that match (64 high, 4 apart), and the agent's black key
+/// 16 under them (63 high, corner 19)
+const S_LABEL_Y: f32 = FIELD_Y + 52.0 + 20.0;
+const S_BODY_Y: f32 = S_LABEL_Y + 28.0;
+const S_CARD_H: f32 = 98.0;
+const S_ROW_H: f32 = 64.0;
+const S_ROWS: usize = 5;
+const S_KEY_H: f32 = 63.0;
 pub const ASK: usize = usize::MAX - 7;
 pub const SEARCH: usize = usize::MAX - 6;
 /// The quiet key at the field's right end that empties it (search stays open).
@@ -594,9 +605,21 @@ impl Home {
             .collect();
         hits.sort();
         hits.into_iter()
-            .take(if query.is_empty() { 4 } else { 8 })
+            .take(if query.is_empty() { 4 } else if fp::studio::on() { S_ROWS } else { 8 })
             .map(|(_, i)| i)
             .collect()
+    }
+
+    /// Where result `row` stands: in Studio a column of the card (nothing written) or a row.
+    fn result_at(&self, row: usize) -> Rect {
+        if fp::studio::on() {
+            return if self.query.trim().is_empty() {
+                fp::bounds(layout::MARGIN + 8.0 + row as f32 * (DECK - 16.0) / 4.0, S_BODY_Y + 8.0, (DECK - 16.0) / 4.0, S_CARD_H - 16.0)
+            } else {
+                fp::bounds(layout::MARGIN, S_BODY_Y + row as f32 * (S_ROW_H + 4.0), DECK, S_ROW_H)
+            };
+        }
+        Self::result_rect(row)
     }
 
     fn result_rect(row: usize) -> Rect {
@@ -646,7 +669,7 @@ impl Home {
             return results
                 .into_iter()
                 .enumerate()
-                .find_map(|(row, i)| Self::result_rect(row).contains(x, y).then_some(i));
+                .find_map(|(row, i)| self.result_at(row).contains(x, y).then_some(i));
         }
         // (9 Dec) the build on Home, first (not in edit mode, where only the tiles are moved)
         if !self.editing && self.build_rect().is_some_and(|r| r.contains(x, y)) {
@@ -733,7 +756,10 @@ impl Home {
             violet::H as i32,
         ));
         canvas.set_clip(visible);
-        if self.searching {
+        if self.searching && fp::studio::on() {
+            self.draw_studio_found(canvas, state, visible);
+            self.keyboard.draw_grey(canvas, legacy_fonts);
+        } else if self.searching {
             for (row, i) in self.results(&state.apps).into_iter().enumerate() {
                 let r = Self::result_rect(row);
                 if !r.touches(visible) {
@@ -1350,7 +1376,74 @@ impl Home {
         r
     }
 
+    /// Search's page in Studio (faceplate 735a42b): Suggested and the card of four, or the rows that
+    /// match and the agent's black key.
+    fn draw_studio_found(&self, canvas: &mut Canvas, state: &State, visible: Rect) {
+        const TILE: u32 = 0xFFF0F0F0;
+        const PRESSED: u32 = 0xFFE4E4E4;
+        const INK: u32 = 0xFF000000;
+        const FAINT: u32 = 0xFF8F8F8F; // rgb(0 0 0 / .44) on white
+        const CHEVRON: u32 = 0xFFADADAD; // rgb(0 0 0 / .32) on #F0F0F0
+        let body = fp::Style { mono: false, size: 14.0, line: 20.0, weight: 400, tracking_em: 0.0, uppercase: false };
+        let results = self.results(&state.apps);
+        let written = !self.query.trim().is_empty();
+        let label = if !written { "Suggested".to_string() } else if results.is_empty() { "No application is called that".to_string() } else { "Applications".to_string() };
+        self.fonts.label(canvas, body, &label, layout::MARGIN + 20.0, S_LABEL_Y, FAINT);
+        if written && !results.is_empty() {
+            let n = results.len().to_string();
+            self.fonts.label(canvas, body, &n, WIDTH - layout::MARGIN - 20.0 - self.fonts.width(body, &n), S_LABEL_Y, FAINT);
+        }
+        if !written {
+            canvas.round_rect(fp::bounds(layout::MARGIN, S_BODY_Y, DECK, S_CARD_H), 23.0 * fp::SCALE, TILE);
+        }
+        for (row, i) in results.iter().copied().enumerate() {
+            let r = self.result_at(row);
+            if !r.touches(visible) {
+                continue;
+            }
+            let pressed = state.pressed == Some(i);
+            let title = crate::edit::renamed(&state.apps[i].name).unwrap_or_else(|| crate::ui::display_label(&state.apps[i]).to_string());
+            let (x, y, w) = (r.x0 as f32 / fp::SCALE, r.y0 as f32 / fp::SCALE, r.width() as f32 / fp::SCALE);
+            if !written {
+                if pressed {
+                    canvas.round_rect(r, 16.0 * fp::SCALE, PRESSED);
+                }
+                crate::tile::draw_picture(canvas, &title, picture(&state.apps[i].name), 0, x + (w - 32.0) / 2.0, y + 6.0, 32.0, (fp::Hold::Centre, fp::Hold::Grid), INK, None);
+                canvas.set_clip(visible.intersect(r));
+                let tw = self.fonts.width(body, &title).min(w - 8.0);
+                self.fonts.label(canvas, body, &title, x + (w - tw) / 2.0, y + 6.0 + 32.0 + 10.0, INK);
+                canvas.set_clip(visible);
+            } else {
+                canvas.round_rect(r, 23.0 * fp::SCALE, if pressed { 0xFFE8E8E8 } else { TILE });
+                crate::tile::draw_picture(canvas, &title, picture(&state.apps[i].name), 0, x + 20.0, y + (S_ROW_H - 32.0) / 2.0, 32.0, (fp::Hold::Centre, fp::Hold::Grid), INK, None);
+                self.fonts.label(canvas, body, &title, x + 20.0 + 32.0 + 14.0, y + (S_ROW_H - 20.0) / 2.0, INK);
+                // the chevron, 10 x 16, 22 from the right
+                let (cx, cy) = (x + w - 22.0 - 10.0, y + S_ROW_H / 2.0);
+                canvas.line((cx + 2.0) * fp::SCALE, (cy - 6.0) * fp::SCALE, (cx + 8.0) * fp::SCALE, cy * fp::SCALE, 1.6 * fp::SCALE, CHEVRON);
+                canvas.line((cx + 8.0) * fp::SCALE, cy * fp::SCALE, (cx + 2.0) * fp::SCALE, (cy + 6.0) * fp::SCALE, 1.6 * fp::SCALE, CHEVRON);
+            }
+        }
+        if written {
+            let k = self.ask(results.len());
+            let asked = state.pressed == Some(ASK);
+            canvas.round_rect(k, 19.0 * fp::SCALE, if asked { 0xFF262626 } else { INK });
+            let (x, y) = (k.x0 as f32 / fp::SCALE, k.y0 as f32 / fp::SCALE);
+            let key_style = fp::Style { mono: false, size: 15.0, line: 20.0, weight: 400, tracking_em: 0.0, uppercase: false };
+            let words = format!("Ask the agent: {}", self.query.trim());
+            let tw = self.fonts.width(key_style, &words).min(DECK - 48.0 - 38.0);
+            let left = x + (DECK - 28.0 - 10.0 - tw) / 2.0;
+            fp::ring::draw(canvas, left + 14.0, y + S_KEY_H / 2.0, 28.0, fp::ring::Mode::Hand, self.motion_ms / 1000.0, 0xFFFFFFFF);
+            canvas.set_clip(visible.intersect(k.inset(fp::px(20.0))));
+            self.fonts.label(canvas, key_style, &words, left + 38.0, y + (S_KEY_H - 20.0) / 2.0, 0xFFFFFFFF);
+            canvas.set_clip(visible);
+        }
+    }
+
     fn ask(&self, count: usize) -> Rect {
+        if fp::studio::on() {
+            let top = if count == 0 { S_BODY_Y } else { S_BODY_Y + count as f32 * (S_ROW_H + 4.0) - 4.0 + 16.0 };
+            return fp::bounds(layout::MARGIN, top, DECK, S_KEY_H);
+        }
         fp::bounds(
             layout::MARGIN,
             RESULTS_Y + count.div_ceil(4) as f32 * STEP,
