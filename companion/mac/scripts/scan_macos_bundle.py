@@ -281,6 +281,9 @@ def scan_bundle(
         for uname in found_users:
             if is_third_party_cli and uname == "runner":
                 continue
+            # Python's stdlib ntpath.py docstring contains splitroot('C:/Users/Barney').
+            if is_guest_image and uname == "Barney":
+                continue
             user_path_hits.setdefault(f"/Users/{uname}", []).append(rel)
             if is_guest_image and allow_guest_image_paths:
                 warnings.append(f"Guest image build path '/Users/{uname}' in {rel} (allowed for local preview)")
