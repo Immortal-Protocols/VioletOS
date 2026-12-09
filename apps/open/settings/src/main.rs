@@ -8,6 +8,7 @@ mod faceplate;
 mod wifi;
 mod wifi_ui;
 mod fetch;
+mod nettest;
 mod updates;
 mod studio;
 
@@ -84,6 +85,7 @@ fn status() -> Status {
         screen_pair_ready: screen.get("paired").is_some_and(|v| v == "1"),
         screen_save_failed: screen.get("save_failed").is_some_and(|v| v == "1"),
         relay_at: faceplate::relay_host(&violet::sys("get relay")),
+        wifi_up: violet::wifi::state().connected != 0,
         ..Status::default()
     };
     pages::cellular_status_parse(&mut out, &violet::sys("cellular"));
@@ -108,6 +110,8 @@ struct App {
     /// The system's keypad was asked to set or remove the passcode: what it was before.
     passcode_asked: Option<(&'static str, bool)>,
     screen_access_asked: bool,
+    /// The connection test (Settings › Mobile data › Test the connection).
+    test: nettest::Test,
 }
 
 impl App {
@@ -156,6 +160,11 @@ impl App {
         self.status.relay_on = self.relay_on;
         self.status.code = self.code.clone();
         self.status.update_ready = self.updates.ready();
+        self.status.net = self.test.outcome();
+        // Privacy open: every application's answers (runtime/open/manifest.rs `consents`)
+        if self.menu.on_privacy() {
+            self.status.consents = pages::parse_consents(&violet::sys("consents"), &self.status.installed);
+        }
     }
 
     /// What a touch on the menu asked for.
@@ -301,6 +310,25 @@ impl App {
                 } else {
                     self.menu.tell("Could not start", "try again");
                 }
+            }
+            Action::NetTest => {
+                // (without a network there is nothing to test: the page says what to turn on)
+                self.refresh();
+                if faceplate::has_network(&self.status) {
+                    self.test.start();
+                    self.refresh();
+                }
+            }
+            Action::Consent(name, cap, allow) => {
+                let answer = violet::sys(&pages::may_command(&name, cap, allow));
+                println!("settings: {name} {cap}: {} -> {answer}", if allow { "asks again" } else { "taken back" });
+                let title = pages::app_title(&name, &self.status.installed);
+                if answer != "ok" {
+                    self.menu.tell(format!("Could not change {title}"), "");
+                } else if allow {
+                    self.menu.tell(title, "asks the next time it needs it");
+                }
+                self.refresh();
             }
             Action::PowerOff => {
                 println!("settings: powering off");
@@ -488,6 +516,7 @@ fn main() {
         relay_on,
         passcode_asked: None,
         screen_access_asked: false,
+        test: nettest::Test::default(),
     };
     if saved.is_empty() {
         app.keep_relay();
