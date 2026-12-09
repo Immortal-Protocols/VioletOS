@@ -360,6 +360,8 @@ mod tests {
     #[test]
     fn on_the_phone_home_keeps_the_designs_apps_and_the_arcade_and_no_game() {
         let _look = violet::faceplate::look::hold_worn();
+        // (Studio's set: the look is worn here, not left to whichever test ran before)
+        violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[("form", "studio")]));
         let installed = listed(&["music", "meld", "moonlander", "hypernova", "orbit", "ladybird", "bitchat", "fingerid", "chess", "arcade", "community", "missions"]);
         let mut names: Vec<_> = installed.iter().filter(|a| on_home(&a.name)).map(|a| a.name.clone()).collect();
         names.sort();
