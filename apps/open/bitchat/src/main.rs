@@ -100,8 +100,8 @@ struct App {
     finger: Option<Finger>,
     send_down: bool,
     laid: studio::Laid,
-    /// Which lines and how many near `laid` was laid out for.
-    laid_for: (usize, usize, bool),
+    /// Which lines, how many near and which quiet line `laid` was laid out for.
+    laid_for: Option<(usize, usize, Option<String>)>,
     /// The city whose clock writes the times (the shared setting time.city).
     city: usize,
 }
@@ -434,8 +434,8 @@ impl App {
     /// the page at its end while it stands there.
     fn relayout(&mut self, t: &Typography) {
         let quiet = self.quiet();
-        let key = (self.lines.len(), self.peers.len(), quiet.is_some());
-        if key != self.laid_for || self.laid.height == 0.0 {
+        let key = Some((self.lines.len(), self.peers.len(), quiet.clone()));
+        if key != self.laid_for {
             let city = self.city;
             let clock = move |at: i64| match violet::time::local(violet::time::zone(city), at) {
                 Some(l) => l.time(),
@@ -863,7 +863,7 @@ fn main() {
         finger: None,
         send_down: false,
         laid: studio::Laid::default(),
-        laid_for: (0, 0, false),
+        laid_for: None,
         city: violet::sys("get time.city").trim().parse().unwrap_or(0),
     };
     println!("bitchat: starting");
@@ -919,7 +919,7 @@ fn main() {
                     // a setting of Design may have changed while another application was in front
                     fp::refresh();
                     app.studio = fp::studio::on();
-                    app.laid_for = (usize::MAX, 0, false);
+                    app.laid_for = None;
                     dirty = true;
                 }
                 Input::Hci(p) => {
