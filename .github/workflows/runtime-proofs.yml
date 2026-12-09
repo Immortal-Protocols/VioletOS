@@ -45,6 +45,15 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal \
             --target aarch64-unknown-none --target armv7a-none-eabi
           rustup default "$RUST_VERSION"
+      - name: Cache Runtime verification crate
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            runtime/verify/target
+          key: runtime-verify-${{ runner.os }}-${{ env.RUST_VERSION }}-${{ hashFiles('runtime/verify/Cargo.lock', 'runtime/verify/Cargo.toml') }}
+          restore-keys: runtime-verify-${{ runner.os }}-${{ env.RUST_VERSION }}-
       - name: Regression scenarios
         working-directory: runtime/verify
         run: cargo test --locked
@@ -65,9 +74,13 @@ jobs:
           }
           RS
           rustc --edition=2021 --crate-type=staticlib --target=aarch64-unknown-none \
-            -Cpanic=abort -Copt-level=s -Dwarnings build/ci/runtime.rs -o build/ci/runtime-aarch64.a
+            -Cpanic=abort -Copt-level=s -Dwarnings build/ci/runtime.rs -o build/ci/runtime-aarch64.a &
+          p64=$!
           rustc --edition=2021 --crate-type=staticlib --target=armv7a-none-eabi \
-            -Cpanic=abort -Copt-level=s -Dwarnings build/ci/runtime.rs -o build/ci/runtime-armv7a.a
+            -Cpanic=abort -Copt-level=s -Dwarnings build/ci/runtime.rs -o build/ci/runtime-armv7a.a &
+          p32=$!
+          wait "$p64"
+          wait "$p32"
 
   proofs:
     name: Kani proofs (${{ matrix.shard }})

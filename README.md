@@ -40,6 +40,17 @@ The look is dark layered paper with cream icons pressed into it ([paper.rs](apps
 | `make moto-debug` | Reads handset status over USB. See [USB Diagnostics](services/usb-diagnostics/README.md). |
 | `make bitchat-peer` | A Mac bitchat peer for testing the handset's [bitchat](apps/open/bitchat/README.md) app over Bluetooth. |
 
+### Fast local iteration
+
+[`tools/violet_dev.py`](tools/violet_dev.py) provides fast local loops for open apps and the Moto G Play 2024 (`fogona`) using only the Python 3 standard library:
+
+| Command | What you get |
+| --- | --- |
+| `tools/violet_dev.py mac <app>` | Native Mac preview (~2 s incremental) via `VIOLET_MAC_HOST=1 cargo run --manifest-path apps/Cargo.toml -p <app>` in a managed `VIOLET_HOST_SESSION` (supports `--scene` and `--screenshot`). |
+| `tools/violet_dev.py push <app> [--location 0x...]` | Cross-compiles `<app>` for `aarch64-unknown-linux-musl` (`--release --features violet/image-fonts`), builds its `VMF1` envelope when `manifest.txt` exists, and hot-pushes over USB via `fogona-host` (`bundle-push` or `--mode data`) with zero reboot. Warns when `manifest.txt` declares `tmp:` dot-files that require an `Origin::Image` `boot.img` flash. |
+| `tools/violet_dev.py handset [--branches b1,b2] [--serial SERIAL] [--build-only]` | Merges branches in a detached integration worktree, runs a warm incremental `targets/moto-g-play-2024/build.py` (~35 s), verifies the exact `fastboot devices` serial + `fogona` / `current-slot: a`, flashes only `boot_a` (never `misc`/`xbl`/`abl`/`tz`/`userdata`/`boot_b` or `set_active`), and checks `fogona-host status`. |
+| `tools/violet_dev.py list-devices` | Lists connected `VioletOS Fogona` USB devices and their IOKit `location=0x...` IDs via macOS `ioreg`. |
+
 ### Prerequisites
 
 On an Apple Silicon Mac, install the Xcode command-line tools, Python 3 and these Homebrew packages. The native simulator needs only the host C toolchain, Make and SDL2.
@@ -206,7 +217,7 @@ The Moto G Pure runs it too: `make moto64` builds a boot image whose header asks
 
 ### Moto G Play 2024
 
-The supported model is the **XT2413-2** (board **fogona**, RETUS). The daily image plays Music through the built-in speakers while connected to Wi-Fi. Get the [factory ZIP or cached firmware](targets/moto-g-play-2024/README.md#factory-zip-and-extracted-firmware) for touch, WLAN, audio DSP and speaker calibration. A dedicated VioletOS install replaces Android on slot A (or runs VioletOS on both slots A and B for A/B OTA once slot B's bootloader firmware is populated) and combines the 500 MiB `violetdata` UFS logical partition with physical `userdata` to provide 10 GB for installed apps and approximately 45.5 GB for encrypted files on the tested 64 GB model. Optional bring-up dual-boot keeps stock Android on slot A and boots VioletOS from slot B inside `violetdata`. See the [large-storage install procedure](targets/moto-g-play-2024/README.md#violetos-only-first-install-on-a-64-gb-g-play). See the [build instructions](targets/moto-g-play-2024/README.md) and the [migration procedure for existing files and saved Wi-Fi](targets/moto-g-play-2024/storage-migration.md).
+The supported model is the **XT2413-2** (board **fogona**, RETUS). The daily image plays Music through the built-in speakers while connected to Wi-Fi. Get the [factory ZIP or cached firmware](targets/moto-g-play-2024/README.md#factory-zip-and-extracted-firmware) for touch, WLAN, audio DSP and speaker calibration. A dedicated VioletOS install replaces Android on slot A (or runs VioletOS on both slots A and B for A/B OTA once slot B's bootloader firmware is populated) and combines the 500 MiB `violetdata` UFS logical partition with physical `userdata` to provide 10 GB for installed apps and approximately 45.5 GB for encrypted files on the tested 64 GB model. Optional bring-up dual-boot keeps stock Android on slot A and boots VioletOS from slot B inside `violetdata`. See the [large-storage install procedure](targets/moto-g-play-2024/README.md#violetos-only-first-install-on-a-64-gb-g-play). See the [build instructions](targets/moto-g-play-2024/README.md), the [migration procedure for existing files and saved Wi-Fi](targets/moto-g-play-2024/storage-migration.md), and [Developing on your Violet](docs/developing-on-your-violet.md) (release vs. local dev builds, key pinning, and OTA channels).
 
 #### Build and flash with `violet-moto`
 
@@ -318,6 +329,7 @@ The handset image and handset tests need the factory files and run locally. The 
 
 ## Design documents
 
+- [Developing on your Violet](docs/developing-on-your-violet.md): official release vs. local dev builds, key pinning (Key ID 1 vs. Key ID 2), A/B OTA channels, and returning to production OTAs.
 - [Open app model RFC](docs/open-app-model-rfc.md), with its implementation status.
 - [Cellular relay plan](docs/cellular-relay-plan.md) for Phone Internet.
 - [Cellular](docs/cellular.md), [Biometrics](docs/biometrics.md) and [GPU, video and the display engine](docs/gpu-video.md): what the device has, what VioletOS drives of it, and why the rest is not done.

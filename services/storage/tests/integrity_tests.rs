@@ -432,13 +432,13 @@ fn every_power_cut_leaves_a_volume_whose_record_and_tag_agree() {
     c.commit().unwrap();
     drop(c);
     let s = dev.0.borrow();
-    let mut seen = [0usize; 2];
-    let images = sweep(&s.base, &s.log, |cut, image| {
+    let seen = [std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0)];
+    let images = sweep_par(&s.base, &s.log, |cut, image| {
         let d = TestDisk::from_image(image);
         let mut c = Client::open(&d).unwrap_or_else(|e| panic!("cut {cut}: {e}"));
         let t = c.tree();
         let done = t.contains_key("after");
-        seen[done as usize] += 1;
+        seen[done as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // The work spans transactions (the journal fills): a prefix of it.
         let big = t[".big"].as_ref().map(|b| b.len());
         assert!(big == Some(20_000) || !done && big == Some(70_000), "cut {cut}: {big:?}");
@@ -450,6 +450,7 @@ fn every_power_cut_leaves_a_volume_whose_record_and_tag_agree() {
         let mut c = Client::open(&d).unwrap_or_else(|e| panic!("cut {cut}, mounted again: {e}"));
         assert_eq!(c.read("x"), Ok(b"y".to_vec()));
     });
+    let seen = [seen[0].load(std::sync::atomic::Ordering::Relaxed), seen[1].load(std::sync::atomic::Ordering::Relaxed)];
     assert!(images > 100 && seen[0] > 0 && seen[1] > 0, "{images} images, {seen:?}");
 }
 

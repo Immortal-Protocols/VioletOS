@@ -482,6 +482,14 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
         saved_ldso = os.environ.get("VIOLET_OPEN_LDSO")
         if saved_ldso is None:
             os.environ["VIOLET_OPEN_LDSO"] = "1"
+        # Every Fogona handset image points Settings › Updates at the signed
+        # production feed by default; override with VIOLET_UPDATE_URL=... or
+        # pass VIOLET_UPDATE_URL="" to omit the update server.
+        saved_update_url = os.environ.get("VIOLET_UPDATE_URL")
+        if saved_update_url is None:
+            os.environ["VIOLET_UPDATE_URL"] = "https://downloads.tellviolet.com/os/fogona/feed.json"
+        elif saved_update_url == "":
+            os.environ.pop("VIOLET_UPDATE_URL", None)
         try:
             from build_initfs import main as build_initfs
             build_initfs(initfs_path, arch=ARCH, bundle_python=True, compress=True)
@@ -495,6 +503,10 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
                     os.environ["VIOLET_OPEN_EXTRA_APPS"] = saved_extra
             if saved_ldso is None:
                 os.environ.pop("VIOLET_OPEN_LDSO", None)
+            if saved_update_url is None:
+                os.environ.pop("VIOLET_UPDATE_URL", None)
+            elif saved_update_url == "":
+                os.environ["VIOLET_UPDATE_URL"] = ""
         if gpu_firmware is not None:
             built_gputest = out / "initfs-build/gputest"
             if built_gputest.exists():

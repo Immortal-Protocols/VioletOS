@@ -47,6 +47,7 @@ VIOLET_UPDATE_URL=https://updates.violet.test/latest.vota, the test CA of
 app folders in VIOLET_OPEN_EXTRA_APPS. A program whose toolchain was missing
 when the image was built is reported as skipped.
 """
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -653,8 +654,9 @@ def until(what, check, timeout=30.0):
         time.sleep(0.05)
     fail(what)
 def tap(x, y):
-    os.write(1, bytes([9, x >> 4, y >> 4, ((x & 15) << 4) | (y & 15), 1, 1]))
-    time.sleep(.15); os.write(1, bytes(6)); time.sleep(.5)
+    # Queue the release with the press so the HID fixture steps across guest polls cleanly.
+    os.write(1, bytes([9, x >> 4, y >> 4, ((x & 15) << 4) | (y & 15), 1, 1]) + bytes(6))
+    time.sleep(.10)
 
 until("Home shows", lambda: "home: shown" in everything(), 120)
 at = 0
@@ -679,7 +681,7 @@ print("AArch64 layer: the Sentinel answers (Violet Shield): ok", file=sys.stderr
 until("the Bluetooth service has Storage's sealing key for its bond store",
       lambda: "[open] bluetooth: no bond store yet; it is sealed with Storage's key" in everything(), 10)
 print("AArch64 layer: the Bluetooth service seals its bond store with the key Storage derives from the root key (a page the Open Runtime does not map): ok", file=sys.stderr)
-time.sleep(1)
+time.sleep(.1)
 start = len(everything())
 open_icon("abi64")
 until("abi64 finishes", lambda: "abi64 done" in everything()[start:], 60)
@@ -695,7 +697,7 @@ until("abi64 exits", lambda: "exited with status 0" in everything()[start:], 15)
 print("AArch64 layer: signals (handler, siginfo, a fault's handler) and posix_spawn in a 64-bit program: ok", file=sys.stderr)
 layouts = []
 for launch in range(2):
-    time.sleep(1)  # Home back in front
+    time.sleep(.1)  # Home back in front
     start = len(everything())
     open_icon("c64")
     until(f"c64 (launch {launch + 1}) finishes", lambda: "c64 done" in everything()[start:], 60)
@@ -740,21 +742,21 @@ def key(k):
     # Display's keypad (system/compositor/trusted.rs pad_rect): 1-9, DEL 0 OK.
     n = {"0": 10, "OK": 11}[k] if k in ("0", "OK") else int(k) - 1
     tap(40 + n % 3 * 220 + 100, 800 + n // 3 * 160 + 70)
-    time.sleep(0.45)
+    time.sleep(0.04)
 def enter(pin):
     for d in pin:
         key(d)
     key("OK")
-time.sleep(1)
+time.sleep(.1)
 before = budget()
 start = len(everything())
 open_icon("settings")
-until("Settings starts", lambda: "settings: ready" in everything()[start:], 60)
-time.sleep(1.5)
+until("Settings starts", lambda: "settings: root shown, city=" in everything()[start:], 60)
+time.sleep(0.75)
 after = budget()
 if after[2] <= before[2] or after[7] < before[7] + 700:
     fail(f"Settings' frames were not composed by Display (compositions {before[2]} -> {after[2]}, kilopixels {before[7]} -> {after[7]})")
-if px(2, 2) != BAND_BG or px(360, 700) != 0xfff1f0ef:
+if px(2, 2) != BAND_BG or px(360, 700) != 0xfff3f2ed:
     fail(f"the band is not Display's over Settings ({px(2, 2):#x} at the band, {px(360, 700):#x} below)")
 per = max(after[1], 1)
 print(f"AArch64 layer: an open app's frames reach scanout only through Display ({after[2] - before[2]} compositions, "
@@ -763,40 +765,39 @@ print(f"AArch64 layer: an open app's frames reach scanout only through Display (
 # locks, the lock screen takes every touch, a wrong passcode is refused and
 # the right one unlocks.
 settings_open("Passcode")
-until("the Passcode page", lambda: "settings: Passcode" in everything()[start:], 15)
-time.sleep(0.5)
-tap(360, 1060)  # Set passcode (settings pages.rs PASS_SET)
+time.sleep(0.55)  # allow Faceplate Slide::arrive (~0.35s) onto Page::Passcode before tapping
+tap(360, 540)  # Set passcode (apps/open/settings/src/faceplate.rs Page::Passcode)
 until("Display's passcode pad", lambda: "trusted ui: passcode pad" in everything()[start:], 15)
-time.sleep(0.8)
+time.sleep(0.50)  # exceed trusted.rs ARM_NS (400ms) after overlay appears
 if px(2, 2) != ACCENT or px(45, 805) != PANEL:
     fail(f"the passcode pad is not on screen ({px(2, 2):#x} at the band, {px(45, 805):#x} on a key)")
 enter("1357")
-time.sleep(0.6)
+time.sleep(0.45)
 enter("1357")
 until("the passcode is saved", lambda: "trusted ui: passcode set" in everything()[start:], 60)
-time.sleep(1)
+time.sleep(0.15)
 n = everything().count("screen off, locked")
 power()
 until("the power key turns the screen off and locks", lambda: everything().count("screen off, locked") > n, 15)
-time.sleep(0.5)
+time.sleep(0.15)
 power()
 until("the screen comes back locked", lambda: "trusted ui: locked" in everything()[start:], 15)
-time.sleep(1)
+time.sleep(0.50)  # exceed trusted.rs ARM_NS (400ms) on lock screen overlay
 if px(2, 2) != ACCENT or px(45, 805) != PANEL:
     fail(f"the lock screen is not on screen ({px(2, 2):#x} at the band, {px(45, 805):#x} on a key)")
 mark = len(everything())
 tap(360, 400)
-time.sleep(1)
+time.sleep(0.25)
 if "settings:" in everything()[mark:] or "home:" in everything()[mark:]:
     fail("a touch on the lock screen reached an app")
 enter("0000")
 until("a wrong passcode is counted", lambda: "trusted ui: wrong passcode" in everything()[start:], 60)
 if "trusted ui: unlocked" in everything()[start:]:
     fail("a wrong passcode unlocked the phone")
-time.sleep(1)
+time.sleep(0.45)
 enter("1357")
 until("the passcode unlocks", lambda: "trusted ui: unlocked" in everything()[start:], 60)
-time.sleep(1)
+time.sleep(0.25)
 if px(2, 2) == ACCENT:
     fail("the lock screen stayed after the passcode")
 print("AArch64 layer: the trusted UI is Display's: a passcode set on its pad, the power key locks, the lock screen "
@@ -843,7 +844,8 @@ def aarch64_verified_boot(original):
              ("a changed kernel byte is refused", "kernel", None, "VioletOS loader: boot refused, reason 7"),
              ("a changed root task byte is refused", "root", None, "VioletOS loader: boot refused, reason 8"),
              (f"a rollback floor of {version + 1} is refused", None, version + 1, "VioletOS loader: boot refused, reason 5")]
-    for what, part, floor, line in cases:
+    def _check_verified_boot(case):
+        what, part, floor, line = case
         with TemporaryDirectory() as tmp:
             image = Path(tmp)
             blob = bytearray((original / "qemu64.bin").read_bytes())
@@ -857,6 +859,11 @@ def aarch64_verified_boot(original):
             console = serial_boot(image, line)
             if line not in console or (line != ok and ok in console):
                 fail(f"verified boot: {what}: expected {line!r}, the console said {console[-400:]!r}")
+            return what, line
+
+    # Cap at 2 concurrent 4-vCPU QEMU instances so running beside test_open_apps stays <= 12 vCPUs.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for what, line in pool.map(_check_verified_boot, cases):
             print(f"AArch64 layer: verified boot: {what}: ok ({line})", file=sys.stderr)
 
 

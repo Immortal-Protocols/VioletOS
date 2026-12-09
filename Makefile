@@ -32,8 +32,15 @@ qemu64: qemu64-image
 	$(PYTHON) targets/qemu64/run.py --expect
 setup: $(VENV)/.deps
 $(VENV)/.deps: tools/requirements-sel4.txt
-	$(PYTHON) -m venv $(VENV)
-	$(VENV)/bin/python -m pip install -r $<
+	@PY=$$( $(PYTHON) -c 'import glob, os, shutil, subprocess, sys; cands = [sys.executable] + [shutil.which(n) for n in ("python3.13","python3.12","python3.11","python3.10")] + sorted(glob.glob("/opt/homebrew/opt/python@3.*/bin/python3.*")) + sorted(glob.glob(os.path.expanduser("~/.local/share/uv/python/cpython-3.1*/bin/python3.*"))); \
+ok = next((c for c in cands if c and os.path.exists(c) and subprocess.run([c,"-c","import sys; raise SystemExit(0 if sys.version_info >= (3,10) else 1)"]).returncode == 0), ""); \
+print(ok)' ); \
+	test -n "$$PY" || { echo "Error: Python >= 3.10 is required for tools/requirements-sel4.txt (zopfli>=0.4.0)" >&2; exit 1; }; \
+	if ! $(VENV)/bin/python -c 'import sys, zopfli, yaml, jinja2, jsonschema, lxml, pyfdt; raise SystemExit(0 if sys.version_info >= (3,10) else 1)' 2>/dev/null; then \
+		rm -rf $(VENV); \
+		"$$PY" -m venv $(VENV); \
+		$(VENV)/bin/python -m pip install -q -r $<; \
+	fi
 	touch $@
 build/sel4/viewer: tools/emulator/viewer.c
 	mkdir -p $(@D)
@@ -156,219 +163,7 @@ HOST_CARGO ?= $(or $(shell command -v cargo),$(dir $(HOST_RUSTC))cargo)
 .PHONY: test-unit
 test-unit:
 	@mkdir -p build/tests
-	@# The integration tests (tests/integration) first. They also run the unit
-	@# tests inside inflate.rs, slots.rs, names.rs, loopback.rs, sockaddr.rs,
-	@# sntp.rs, lifecycle.rs and the other modules open/mod.rs there builds.
-	HOST_RUSTC="$(HOST_RUSTC)" tests/integration/run.sh
-	"$(HOST_RUSTC)" --edition=2021 --test -O targets/moto-g-play-2024/wlan/service_host.rs -o build/tests/fogona-radio
-	build/tests/fogona-radio
-	cc -std=c11 -Wall -Wextra -O2 targets/moto-g-play-2024/wlan/test_scan_timing.c -o build/tests/fogona-scan-timing
-	build/tests/fogona-scan-timing
-	cc -std=c11 -Wall -Wextra -O2 targets/moto-g-play-2024/wlan/test_scan_request.c -o build/tests/fogona-scan-request
-	build/tests/fogona-scan-request
-	$(PYTHON) targets/moto-g-play-2024/test_wifi_soak.py
-	cc -std=c11 -Wall -Wextra -O2 targets/moto-g-play-2024/wlan/test_htt_tx.c -o build/tests/fogona-htt-tx
-	build/tests/fogona-htt-tx
-	cc -std=c11 -Wall -Wextra -O2 targets/moto-g-play-2024/wlan/test_htt_rx.c -o build/tests/fogona-htt-rx
-	build/tests/fogona-htt-rx
-	cc -std=c11 -Wall -Wextra -O2 targets/moto-g-play-2024/wlan/test_gtk_witness.c -o build/tests/fogona-gtk-witness
-	build/tests/fogona-gtk-witness
-	cc -std=c11 -Wall -Wextra -O2 targets/moto-g-play-2024/wlan/test_ce_rx.c -o build/tests/fogona-ce-rx
-	build/tests/fogona-ce-rx
-	"$(HOST_RUSTC)" --edition=2021 --test -O services/audio/mic.rs -o build/tests/mic
-	build/tests/mic
-	"$(HOST_RUSTC)" --edition=2021 --test -O services/audio/protect.rs -o build/tests/protect
-	build/tests/protect
-	python3 targets/moto-g-play-2024/test_speaker_graph.py
-	@mkdir -p build/tests/netcaps
-	cc -std=gnu11 -O1 -Wall -Wextra -Wno-unused-parameter -I targets/moto-g-pure/ip/test targets/moto-g-pure/ip/test/test_sockets.c -o build/tests/netcaps/sockets_c
-	build/tests/netcaps/sockets_c
-	@# The AArch64 Moto G Pure's wide rings (VIOLET_WIDE_SOCKETS), and Fogona's (VIOLET_FOGONA_WIDE_SOCKETS).
-	cc -DVIOLET_WIDE_SOCKETS -std=gnu11 -O1 -Wall -Wextra -Wno-unused-parameter -I targets/moto-g-pure/ip/test targets/moto-g-pure/ip/test/test_sockets.c -o build/tests/netcaps/sockets_c_wide
-	build/tests/netcaps/sockets_c_wide
-	cc -DVIOLET_WIDE_SOCKETS -DVIOLET_FOGONA_WIDE_SOCKETS -std=gnu11 -O1 -Wall -Wextra -Wno-unused-parameter -I targets/moto-g-pure/ip/test targets/moto-g-pure/ip/test/test_sockets.c -o build/tests/netcaps/sockets_c_fogona
-	build/tests/netcaps/sockets_c_fogona
-	python3 tools/test_net_layout.py
-	python3 tools/test_net_relay.py
-	"$(HOST_RUSTC)" --edition=2021 --test -O services/power/policy.rs -o build/tests/power_policy
-	build/tests/power_policy
-	@# The vibration motor (PM6125 GPIO9, behind its read-only check) and the runtime's haptics.
-	"$(HOST_RUSTC)" --edition=2021 --test -O services/power/motor.rs -o build/tests/power_motor
-	build/tests/power_motor
-	"$(HOST_RUSTC)" --edition=2021 --test -O runtime/open/haptic.rs -o build/tests/haptic_host
-	build/tests/haptic_host
-	@# How an opening or closing app is drawn, and the fogona scan-line beam and scanout caching.
-	"$(HOST_RUSTC)" --edition=2021 --test -O runtime/open/motion_draw.rs -o build/tests/motion_draw
-	build/tests/motion_draw
-	"$(HOST_RUSTC)" --edition=2021 --test -O targets/moto-g-play-2024/test_intf_beam.rs -o build/tests/intf_beam
-	build/tests/intf_beam
-	"$(HOST_RUSTC)" --edition=2021 --test -O -A dead_code runtime/open/tests/powerctl_host.rs -o build/tests/powerctl_host
-	build/tests/powerctl_host
-	@mkdir -p build/tests/power2
-	cc -std=gnu11 -O1 -Wall -Wextra -I platform/sel4/include system/supervisor/tests/timekeeper_test.c -o build/tests/power2/timekeeper_test
-	build/tests/power2/timekeeper_test
-	@# The supervisor's half of suspend to RAM on the handset (suspend.h).
-	cc -std=gnu11 -O1 -Wall -Wextra -Werror system/supervisor/tests/suspend_test.c -o build/tests/power2/suspend_test
-	build/tests/power2/suspend_test
-	@# The supervisor's AArch64 allocator (memory.h), against a model kernel.
-	@mkdir -p build/tests/aarch64-supervisor
-	cc -std=gnu11 -O1 -Wall -Wextra -I system/supervisor/tests/model -I platform/sel4/include system/supervisor/tests/memory_test.c -o build/tests/aarch64-supervisor/memory_test
-	build/tests/aarch64-supervisor/memory_test
-	@# Which core Storage and Radio run on (service_core.h).
-	cc -std=gnu11 -O1 -Wall -Wextra system/supervisor/tests/service_core_test.c -o build/tests/aarch64-supervisor/service_core_test
-	build/tests/aarch64-supervisor/service_core_test
-	cc -std=gnu11 -O1 -Wall -Wextra -DVIOLET_FOGONA system/supervisor/tests/service_core_test.c -o build/tests/aarch64-supervisor/service_core_fogona_test
-	build/tests/aarch64-supervisor/service_core_fogona_test
-	"$(HOST_RUSTC)" --edition=2021 --test -O targets/moto-g-pure/test_power_tables.rs -o build/tests/power2/power_tables_test
-	build/tests/power2/power_tables_test
-	python3 tools/test_power_tables.py
-	@# The handset's CPU clocks and supply against a model of its PLLs and regulators.
-	"$(HOST_RUSTC)" --edition=2021 --test -O targets/moto-g-pure/test_cpufreq.rs -o build/tests/power2/cpufreq_test
-	build/tests/power2/cpufreq_test
-	@# The external bq25601 charger's policy against a model of its registers.
-	"$(HOST_RUSTC)" --edition=2021 --test -O targets/moto-g-pure/test_charger.rs -o build/tests/power2/charger_test
-	build/tests/power2/charger_test
-	"$(HOST_RUSTC)" --edition=2021 --test -O targets/moto-g-play-2024/test_accel.rs -o build/tests/power2/accel_fogona_test
-	build/tests/power2/accel_fogona_test
-	cc -std=gnu11 -O1 -Wall -Wextra -Werror targets/moto-g-play-2024/ssc_wire.c targets/moto-g-play-2024/test_ssc_wire.c -o build/tests/power2/ssc_wire_test
-	build/tests/power2/ssc_wire_test
-	cc -std=gnu11 -O1 -Wall -Wextra -Werror targets/moto-g-play-2024/fastrpc_vfs.c targets/moto-g-play-2024/test_fastrpc_vfs.c -o build/tests/power2/fastrpc_vfs_test
-	build/tests/power2/fastrpc_vfs_test
-	cc -std=gnu11 -O1 -Wall -Wextra -Werror targets/moto-g-play-2024/test_gpu_pm4.c -o build/tests/power2/gpu_pm4_test
-	build/tests/power2/gpu_pm4_test
-	python3 tools/test_cpu_dvfs_tables.py
-	@mkdir -p build/tests/memprot
-	"$(HOST_RUSTC)" --edition=2021 --test -O runtime/open/tests/memprot_host.rs -o build/tests/memprot/host
-	build/tests/memprot/host
-	@mkdir -p build/tests/scale
-	"$(HOST_RUSTC)" --edition=2021 --test -O runtime/open/tests/paging_host.rs -o build/tests/scale/paging4
-	build/tests/scale/paging4
-	"$(HOST_RUSTC)" --edition=2021 --test -O --cfg page64 runtime/open/tests/paging_host.rs -o build/tests/scale/paging64
-	build/tests/scale/paging64
-	@printf '#![no_std]\nextern crate alloc;\nextern crate std;\n#[path = "../../../runtime/open/cores.rs"]\nmod cores;\n' > build/tests/scale/cores_test.rs
-	"$(HOST_RUSTC)" --edition=2021 --test -O build/tests/scale/cores_test.rs -o build/tests/scale/cores
-	build/tests/scale/cores
-	"$(HOST_RUSTC)" --edition=2021 --test -O runtime/open/tests/iov_host.rs -o build/tests/scale/iov
-	build/tests/scale/iov
-	"$(HOST_RUSTC)" --edition=2021 --test -O runtime/open/tests/memres_host.rs -o build/tests/memprot/memres_host
-	build/tests/memprot/memres_host
-	python3 runtime/open/tests/test_page_rights.py
-	@mkdir -p build/tests/tcbsplit
-	"$(HOST_RUSTC)" --edition=2021 --test -O runtime/open/tests/tcb_host.rs -o build/tests/tcbsplit/tcb_host
-	build/tests/tcbsplit/tcb_host
-	"$(HOST_RUSTC)" --edition=2021 --test -O -A non_upper_case_globals runtime/open/tests/broker_host.rs -o build/tests/tcbsplit/broker_host
-	build/tests/tcbsplit/broker_host
-	RUSTC="$(abspath $(HOST_RUSTC))" "$(abspath $(HOST_CARGO))" test --locked --manifest-path runtime/verify/Cargo.toml --target-dir build/tests/runtime-verify
-	cc -std=gnu11 -O1 -Wall -Wextra system/supervisor/test_open_recover.c -o build/tests/tcbsplit/open_recover
-	build/tests/tcbsplit/open_recover
-	python3 tools/test_open_contain.py
-	python3 tools/test_plain_path.py
-	@mkdir -p build/tests/abi
-	"$(HOST_RUSTC)" --edition=2021 --test -O runtime/open/tests/abi_host.rs -o build/tests/abi/host
-	build/tests/abi/host
-	python3 tools/test_elf_check.py
-	"$(HOST_RUSTC)" --edition=2021 --test -O targets/moto-g-pure/test_pmf.rs -o build/tests/wifi-pmf
-	build/tests/wifi-pmf
-	@mkdir -p build/tests/bt-wifi
-	"$(HOST_RUSTC)" --edition=2021 --test -O runtime/open/tests/hci_host.rs -o build/tests/bt-wifi/hci_host
-	build/tests/bt-wifi/hci_host
-	"$(HOST_RUSTC)" --edition=2021 --test -O targets/moto-g-pure/test_sae.rs -o build/tests/bt-wifi/sae
-	build/tests/bt-wifi/sae
-	@mkdir -p build/tests/trustedui
-	"$(HOST_RUSTC)" --edition=2021 --test -O runtime/open/tests/sysui_host.rs -o build/tests/trustedui/sysui_host
-	build/tests/trustedui/sysui_host
-	@mkdir -p build/tests/display
-	"$(HOST_RUSTC)" --edition=2021 --test -O system/compositor/tests/host.rs -o build/tests/display/host
-	build/tests/display/host
-	"$(HOST_RUSTC)" --edition=2021 --test -O --cfg band_over_app system/compositor/tests/host.rs -o build/tests/display/host-phone-band
-	build/tests/display/host-phone-band
-	@mkdir -p build/tests/power-key
-	@printf '#![no_std]\nextern crate alloc;\nextern crate std;\n#[path = "../../../runtime/open/lock.rs"]\nmod lock;\n' > build/tests/power-key/lock_test.rs
-	"$(HOST_RUSTC)" --edition=2021 --test -O -A dead_code build/tests/power-key/lock_test.rs -o build/tests/power-key/lock
-	build/tests/power-key/lock
-	python3 apps/lib/python/test_violet.py
-	HOST_RUSTC="$(HOST_RUSTC)" targets/qemu/test_shield_host.sh
-	HOST_RUSTC="$(HOST_RUSTC)" tools/shield-trainer/test_shield_data.sh
-	companion/mac/Tests/shield_host.sh
-ifeq ($(shell uname -s),Darwin)
-	@mkdir -p build/tests/companion-store
-	swiftc $(addprefix companion/mac/VioletAgent/,Secure.swift Store.swift PhoneApps.swift) companion/mac/Tests/MultiPhoneStoreHost.swift -o build/tests/companion-store/host
-	build/tests/companion-store/host
-	swiftc $(addprefix companion/mac/VioletAgent/,PhoneApps.swift YourAppsCatalog.swift) companion/mac/Tests/YourAppsCatalogHost.swift -o build/tests/companion-store/your-apps
-	build/tests/companion-store/your-apps
-	swiftc $(addprefix companion/mac/VioletAgent/,Secure.swift Store.swift BuyViolet.swift PhoneApps.swift YourAppsCatalog.swift DeviceCoexistence.swift) companion/mac/Tests/DeviceCoexistenceHost.swift -o build/tests/companion-store/coexistence
-	build/tests/companion-store/coexistence
-	swiftc $(addprefix companion/mac/VioletAgent/,Secure.swift Store.swift PhoneLink.swift Direct.swift Relay.swift) companion/mac/Tests/MultiPhoneRoutingHost.swift -o build/tests/companion-store/routing
-	build/tests/companion-store/routing
-	@mkdir -p build/tests/companion-publisher
-	swiftc companion/mac/VioletAgent/HostJobQueue.swift companion/mac/VioletAgent/Publisher.swift companion/mac/Tests/PublisherHost.swift -o build/tests/companion-publisher/host
-	build/tests/companion-publisher/host
-	@mkdir -p build/tests/companion-app-model
-	swiftc $(addprefix companion/mac/VioletAgent/,AppModel.swift AppModelCodex.swift Codex.swift CodexLogin.swift) $(addprefix companion/mac/Tests/,AppModelHost.swift AppModelCodexHost.swift) -o build/tests/companion-app-model/host
-	build/tests/companion-app-model/host
-	@mkdir -p build/tests/companion-local-models
-	swiftc companion/mac/VioletAgent/LocalModelsStatus.swift companion/mac/Tests/LocalModelsStatusHost.swift -o build/tests/companion-local-models/host
-	build/tests/companion-local-models/host
-	@mkdir -p build/tests/companion-onboarding
-	swiftc companion/mac/VioletAgent/ModelInstaller.swift companion/mac/VioletAgent/LocalModelsStatus.swift companion/mac/VioletAgent/Onboarding.swift companion/mac/Tests/OnboardingHost.swift -o build/tests/companion-onboarding/host
-	build/tests/companion-onboarding/host
-	@mkdir -p build/tests/companion-mac-typed-audio
-	swiftc $(addprefix companion/mac/VioletAgent/,LocalModelsStatus.swift VoiceBackend.swift BroAgent.swift) companion/mac/Tests/MacTypedAudioHost.swift -o build/tests/companion-mac-typed-audio/host
-	build/tests/companion-mac-typed-audio/host
-endif
-	python3 companion/mac/scripts/test_share.py
-	python3 companion/mac/scripts/test_companion_accounts.py
-	python3 companion/mac/scripts/test_shield_models.py
-	python3 companion/mac/scripts/test_bundle_emulator.py
-	python3 companion/mac/voice/violet_voice/tests/test_install_inkling.py
-	python3 companion/mac/voice/violet_voice/tests/test_local_inkling.py
-	python3 companion/mac/voice/violet_voice/tests/test_mac_typed_audio.py
-	python3 companion/mac/voice/violet_voice/tests/test_model_daemon.py
-	python3 tools/test_chariot_app.py
-	python3 tools/chariot-host/test_host.py
-	HOST_RUSTC="$(HOST_RUSTC)" tools/shield-trainer/test_pairing.sh
-	HOST_RUSTC="$(HOST_RUSTC)" targets/moto-g-pure/test_eap.sh
-	python3 image/packages/test_package_format.py
-	HOST_RUSTC="$(HOST_RUSTC)" system/package-manager/test_verify.sh
-	HOST_RUSTC="$(HOST_RUSTC)" system/package-manager/test_ota.sh
-	python3 kernel/sel4/test_delta.py
-	HOST_RUSTC="$(HOST_RUSTC)" runtime/arch/test_host.sh
-	@# Every service package compiles and links for AArch64 (3 s; skipped without the target).
-	HOST_RUSTC="$(HOST_RUSTC)" python3 services/check_aarch64.py --if-available
-	@mkdir -p build/tests/bootchain
-	HOST_RUSTC="$(HOST_RUSTC)" boot/loader/test_verified.sh
-	python3 tools/test_phone_image.py
-	@# The boot history's stages, the AArch64 loader's 21-23 included (a second).
-	"$(HOST_RUSTC)" --edition=2021 --test targets/moto-g-pure/test_history.rs -o build/tests/test-history
-	build/tests/test-history
-	$(CC) -std=gnu11 -O1 -Wall -Wextra -Werror targets/moto-g-pure/test_ellis_smc.c targets/moto-g-pure/test_ellis_reference.c -o build/tests/bootchain/ellis-smc
-	build/tests/bootchain/ellis-smc
-	$(CC) -std=gnu11 -O1 -Wall -Wextra -Werror -pthread targets/moto-g-pure/test_ellis_park.c -o build/tests/bootchain/ellis-park
-	build/tests/bootchain/ellis-park
-	$(CC) -std=c11 -Wall -Wextra -Werror targets/moto-g-pure/test_radio_memory.c -o build/tests/bootchain/radio-memory
-	build/tests/bootchain/radio-memory
-	@mkdir -p build/tests/storage
-	"$(HOST_RUSTC)" --edition=2021 --test -O --cfg fogona_migration services/storage/tests/host.rs -o build/tests/storage/host
-	build/tests/storage/host
-	@mkdir -p build/tests/crypt
-	"$(HOST_RUSTC)" --edition=2021 --test -O services/storage/crypt/tests/host.rs -o build/tests/crypt/host
-	build/tests/crypt/host
-	python3 tools/test_root_key.py
-	@mkdir -p build/tests/policy
-	"$(HOST_RUSTC)" --edition=2021 --test -O runtime/open/tests/policy_host.rs -o build/tests/policy/host
-	build/tests/policy/host
-	@mkdir -p build/tests/sentinel
-	"$(HOST_RUSTC)" --edition=2021 --test -O -A dead_code system/sentinel/tests/sentinel_host.rs -o build/tests/sentinel/sentinel_host
-	build/tests/sentinel/sentinel_host
-	python3 tools/test_manifests.py
-	@# Formal verification suite (<5s, zero external dependencies):
-	@# seL4 Fogona capability-confinement proofs + live C-source mutation tests
-	@# (tools/cap_verify/) and pure-Rust exhaustive/BFS boundary proofs (tests/formal/).
-	$(PYTHON) -m tools.cap_verify --profile full
-	$(PYTHON) -m unittest discover -s tools/cap_verify -p 'test_*.py'
-	RUSTC="$(abspath $(HOST_RUSTC))" "$(abspath $(HOST_CARGO))" test --release --tests --manifest-path tests/formal/Cargo.toml
-	cd apps && CARGO_PROFILE_RELEASE_LTO=false RUSTC="$(abspath $(HOST_RUSTC))" "$(abspath $(HOST_CARGO))" test --release --locked --lib --bins -p violet -p home -p settings -p bitchat -p agent --target-dir ../build/host-tests
-	cd apps && RUSTC="$(abspath $(HOST_RUSTC))" "$(abspath $(HOST_CARGO))" test --release --locked --no-default-features --lib -p violet --target-dir ../build/host-tests -- wifi::tests::pmk_matches_ieee_test_vector
+	HOST_RUSTC="$(HOST_RUSTC)" HOST_CARGO="$(HOST_CARGO)" PYTHON="$(PYTHON)" CC="$(CC)" $(PYTHON) tools/run_unit_tests.py
 
 # Storage on the host, longer than CI's run (local, about a minute): more
 # power-cut images per cut point and more random operations against the model.
@@ -428,7 +223,7 @@ test-system32: setup
 # and hardware edges. See tests/integration/README.md.
 .PHONY: test-integration
 test-integration:
-	HOST_RUSTC="$(HOST_RUSTC)" tests/integration/run.sh
+	HOST_RUSTC="$(HOST_RUSTC)" PYTHON="$(PYTHON)" tests/integration/run.sh
 
 # The local loop, everything to run before pushing: the host unit tests
 # (with the integration tests), the AArch64 end-to-end test, the two QEMU

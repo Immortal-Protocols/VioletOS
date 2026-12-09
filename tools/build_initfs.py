@@ -12,15 +12,23 @@ system's image (targets/qemu64/stack.py). ARCHES below holds every
 architecture-specific choice; the AArch32 ones are the build's original values.
 """
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 import glob
+import hashlib
+import json
 import os
 import re
 import shutil
 import stat
 import subprocess
 import sys
+import threading
 
 ROOT = Path(__file__).resolve().parents[1]
+_TOOLS_DIR = str(Path(__file__).resolve().parent)
+if _TOOLS_DIR not in sys.path:
+    sys.path.insert(0, _TOOLS_DIR)
+import violet_build_cas as cas
 LIMIT = 0x06000000
 TARGET = "armv7-unknown-linux-musleabihf"
 
@@ -79,20 +87,28 @@ def toolchain(target=TARGET):
                      + (" (or python3 targets/qemu64/toolchain.py)" if target != TARGET else ""))
 
 
-def lld_for(sysroot, host):
+def lld_for(sysroot, host, env=None):
     """The toolchain's rust-lld. Newer toolchains link it against the
     libLLVM.dylib in the sysroot's lib folder, which only rustc's own
     invocations find, so add that folder to the dynamic loader's fallback path."""
     lib = str(sysroot / "lib")
-    paths = [p for p in os.environ.get("DYLD_FALLBACK_LIBRARY_PATH", "").split(":") if p]
+    target_env = os.environ if env is None else env
+    paths = [p for p in target_env.get("DYLD_FALLBACK_LIBRARY_PATH", "").split(":") if p]
     if lib not in paths:
-        os.environ["DYLD_FALLBACK_LIBRARY_PATH"] = ":".join(paths + [lib])
+        target_env["DYLD_FALLBACK_LIBRARY_PATH"] = ":".join(paths + [lib])
     return sysroot / "lib/rustlib" / host / "bin/rust-lld"
 
 
 def pie():
     """Whether programs are built position-independent (the default; VIOLET_OPEN_PIE=0 turns it off)."""
     return os.environ.get("VIOLET_OPEN_PIE") != "0"
+
+
+def _cargo_dev_profile_env(env):
+    """In non-release builds, allow faster thin-LTO / multi-CGU codegen while preserving VIOLET_RELEASE=1 parity."""
+    if env.get("VIOLET_RELEASE") != "1" and env.get("VIOLET_RELEASE_PARITY") != "1":
+        env.setdefault("CARGO_PROFILE_RELEASE_LTO", "thin")
+        env.setdefault("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "4")
 
 
 def relro_seal(out=None, arch="aarch32"):
@@ -103,18 +119,37 @@ def relro_seal(out=None, arch="aarch32"):
     a = ARCHES[arch]
     source = ROOT / "tools/relro_seal.rs"
     out = Path(out or a["seal"])
-    if not out.exists() or out.stat().st_mtime < source.stat().st_mtime:
-        rustc, _ = toolchain(a["target"])
+    rustc, _ = toolchain(a["target"])
+    rustc_ver = cas.tool_version(rustc, "-vV")
+    rustc_sys = cas.rust_sysroot(rustc)
+    key = hashlib.sha256("\0".join([
+        "relro-seal-v1", arch, a["target"], rustc_ver, cas.sha256_file(source),
+    ]).encode()).hexdigest()[:16]
+    cas_dir_p = cas.cas_dir(ROOT, "initfs")
+    cas_obj = cas_dir_p / f"relro-{key}.o"
+    cas_sha = cas_dir_p / f"relro-{key}.sha256"
+    if cas_obj.is_file() and cas_sha.is_file() and cas.sha256_file(cas_obj) == cas_sha.read_text().strip():
+        expected = cas_sha.read_text().strip()
+        if not out.is_file() or cas.sha256_file(out) != expected:
+            cas.apfs_clone_file(cas_obj, out)
+        return out
+    with cas.cas_lock(cas_obj.with_suffix(".lock")):
+        if cas_obj.is_file() and cas_sha.is_file() and cas.sha256_file(cas_obj) == cas_sha.read_text().strip():
+            cas.apfs_clone_file(cas_obj, out)
+            return out
         out.parent.mkdir(parents=True, exist_ok=True)
         part = out.with_name(f"{out.name}.{os.getpid()}")
         subprocess.run([rustc, "--edition=2021", "--crate-type=lib", "--emit=obj", "-C", "opt-level=2",
                         "-C", "panic=abort", "-C", "relocation-model=pic", "-C", "codegen-units=1",
-                        "--target", a["target"], source, "-o", part], check=True)
+                        "--target", a["target"], *cas.rust_remap_flags(ROOT, sysroot=rustc_sys),
+                        source, "-o", part], check=True)
         if arch != "aarch32" and not seals(part.read_bytes()):
             part.unlink()
             raise SystemExit(f"tools/relro_seal.rs built for {a['target']} has no .init_array entry: "
                              "it would leave every program's RELRO writable. Port its seal to this architecture first.")
         part.replace(out)
+        cas.apfs_clone_file(out, cas_obj)
+        cas_sha.write_text(cas.sha256_file(cas_obj))
     return out
 
 
@@ -137,7 +172,7 @@ def pie_flags(rustc, seal=None, arch="aarch32"):
     build: the image build says so)."""
     if not pie():
         return []
-    sysroot = Path(subprocess.run([rustc, "--print", "sysroot"], capture_output=True, text=True).stdout.strip())
+    sysroot = Path(cas.rust_sysroot(rustc))
     crt = sysroot / "lib/rustlib" / ARCHES[arch]["target"] / "lib/self-contained"
     # -z relro: constant pointer tables in PT_GNU_RELRO, which relro_seal.o
     # makes read-only once rcrt1 has relocated them (tools/relro_seal.rs).
@@ -150,9 +185,36 @@ def pie_flags(rustc, seal=None, arch="aarch32"):
 def build_rust(source, out, arch="aarch32"):
     a = ARCHES[arch]
     rustc, lld = toolchain(a["target"])
-    subprocess.run([rustc, "--edition=2021", "-O", "-C", "strip=symbols", "--target", a["target"], *a["cpu"],
-                    f"--remap-path-prefix={ROOT}=/violet", f"--remap-path-prefix={Path.home()}=/src",
-                    *pie_flags(rustc, arch=arch), "-C", f"linker={lld}", "-C", "linker-flavor=ld.lld", source, "-o", out], check=True)
+    rustc_sys = cas.rust_sysroot(rustc)
+    seal = relro_seal(arch=arch) if pie() else None
+    cmd = [
+        rustc, "--edition=2021", "-O", "-C", "strip=symbols", "--target", a["target"], *a["cpu"],
+        *pie_flags(rustc, seal=seal, arch=arch), *cas.rust_remap_flags(ROOT, out.parent, sysroot=rustc_sys),
+        "-C", f"linker={lld}", "-C", "linker-flavor=ld.lld",
+    ]
+    key = hashlib.sha256(json.dumps({
+        "v": 1, "arch": arch, "rustc": cas.tool_version(rustc, "-vV"),
+        "pie": pie(), "seal": cas.sha256_file(seal) if seal else "",
+        "flags": [str(x).replace(str(ROOT), "/violet") for x in cmd],
+        "src": cas.sha256_file(source),
+    }, sort_keys=True).encode()).hexdigest()[:16]
+    cas_dir = cas.cas_dir(ROOT, "initfs", f"rust-{Path(out).name}-{key}")
+    meta_p = cas_dir / "meta.json"
+    cas_bin = cas_dir / Path(out).name
+    if meta_p.is_file() and cas_bin.is_file():
+        meta = json.loads(meta_p.read_text())
+        if cas.verify_closure(meta["deps"], ROOT, out.parent) and cas.sha256_file(cas_bin) == meta["sha256"]:
+            cas.apfs_clone_file(cas_bin, out)
+            return
+    with cas.cas_lock(cas_dir / ".lock"):
+        dep = Path(out).with_suffix(".d")
+        env = os.environ.copy()
+        lld_for(Path(rustc_sys), next(l.split()[1] for l in cas.tool_version(rustc, "-vV").splitlines() if l.startswith("host:")), env=env)
+        subprocess.run([*cmd, f"--emit=dep-info={dep},link", source, "-o", out], env=env, check=True)
+        closure = cas.encode_closure(cas.parse_dep_info(dep), ROOT, out.parent)
+        if closure is not None:
+            cas.apfs_clone_file(out, cas_bin)
+            meta_p.write_text(json.dumps({"sha256": cas.sha256_file(cas_bin), "deps": closure}))
 
 
 def cargo_build_env(arch):
@@ -161,7 +223,11 @@ def cargo_build_env(arch):
     import shutil
     a = ARCHES[arch]
     TARGET = a["target"]
-    rustc, lld = toolchain(TARGET)
+    rustc, _ = toolchain(TARGET)
+    sysroot = Path(cas.rust_sysroot(rustc))
+    host = next(l.split()[1] for l in cas.tool_version(rustc, "-vV").splitlines() if l.startswith("host:"))
+    env = dict(os.environ)
+    lld = lld_for(sysroot, host, env=env)
     cargo = rustc.parent / "cargo"
     if not cargo.exists():
         cargo = Path(shutil.which("cargo") or "cargo")
@@ -170,25 +236,25 @@ def cargo_build_env(arch):
     if not bins:
         raise SystemExit("Install the Android NDK (its clang builds ring for the Rust apps)")
     key = TARGET.replace("-", "_")
-    env = dict(os.environ, **{
+    from plain_path import plain
+    cargo_home = env.setdefault("CARGO_HOME", str(ROOT / "build/cargo-home"))
+    remap_rust = cas.rust_remap_flags(ROOT, ROOT / "build/open-cargo", cargo_home=cargo_home, sysroot=str(sysroot))
+    remap_c = " ".join(cas.c_remap_flags(plain(ROOT), plain(ROOT / "build/open-cargo"), cargo_home=str(plain(cargo_home))))
+    seal = relro_seal(arch=arch) if pie() else None
+    env.update({
         f"CC_{key}": str(bins[0] / "clang"),
         f"AR_{key}": str(bins[0] / "llvm-ar"),
-        f"CFLAGS_{key}": a["cflags"],
+        f"CFLAGS_{key}": f"{a['cflags']} {remap_c}".strip(),
         f"CARGO_TARGET_{key.upper()}_LINKER": str(lld),
-        # Cargo splits CARGO_TARGET_<triple>_RUSTFLAGS on spaces, and the start
-        # files' paths may have some; the encoded form is split on \x1f only.
-        # With --target (every caller passes it) it applies to the target's
-        # crates alone, not to build scripts.
         # (9 Dec) no unwind tables: the apps abort on a panic (tools/no-unwind.ld)
         "CARGO_ENCODED_RUSTFLAGS": "\x1f".join(map(str, [
-            "-C", "linker-flavor=ld.lld", *a["cpu"], *pie_flags(rustc, arch=arch),
-            f"--remap-path-prefix={ROOT}=/violet", f"--remap-path-prefix={Path.home()}=/src",
-            "-C", f"link-arg=-T{ROOT / 'tools/no-unwind.ld'}",
+            "-C", "linker-flavor=ld.lld", *a["cpu"], *pie_flags(rustc, seal=seal, arch=arch),
+            *remap_rust, "-C", f"link-arg=-T{ROOT / 'tools/no-unwind.ld'}",
         ])),
         "CARGO_TARGET_DIR": str(ROOT / "build/open-cargo"),
         "RUSTC": str(rustc),
     })
-    env.setdefault("CARGO_HOME", str(ROOT / "build/cargo-home"))
+    _cargo_dev_profile_env(env)
     return cargo, env
 
 
@@ -202,7 +268,6 @@ def cargo_package(folder):
 def build_cargo(work, arch="aarch32"):
     cargo, env = cargo_build_env(arch)
     TARGET = ARCHES[arch]["target"]
-    # Only the apps the image takes (VIOLET_OPEN_SKIP leaves some out: CI skips the slow ones).
     skip = {n for n in os.environ.get("VIOLET_OPEN_SKIP", "").split(",") if n}
     listed = re.search(r"members\s*=\s*\[(.*?)\]", (ROOT / "apps/Cargo.toml").read_text(), re.S).group(1)
     members = [ROOT / "apps" / m for m in re.findall(r'"([^"]+)"', listed)]
@@ -214,24 +279,26 @@ def build_cargo(work, arch="aarch32"):
 def ladybird_toolchain(version, TARGET=TARGET):
     """A rustc at least as new as Ladybird's pinned Rust, with the musl target.
     VIOLET_LADYBIRD_RUSTC names one; otherwise rustup's toolchain of that
-    version (in ~/.rustup or in a RUSTUP_HOME under build/), or rustc on PATH."""
+    version or newer (in ~/.rustup or in a RUSTUP_HOME under build/), or rustc on PATH."""
     import glob
     import shutil
     wanted = tuple(int(n) for n in version.split("."))
-    candidates = [os.environ.get("VIOLET_LADYBIRD_RUSTC")]
-    candidates += sorted(glob.glob(str(Path.home() / f".rustup/toolchains/{version}-*/bin/rustc")))
-    candidates += sorted(glob.glob(str(ROOT / f"build/*/rustup/toolchains/{version}-*/bin/rustc")))
-    candidates += [shutil.which("rustc")]
+    exact = sorted(glob.glob(str(Path.home() / f".rustup/toolchains/{version}-*/bin/rustc")))
+    all_home = sorted(glob.glob(str(Path.home() / ".rustup/toolchains/*/bin/rustc")))
+    all_build = sorted(glob.glob(str(ROOT / "build/*/rustup/toolchains/*/bin/rustc")))
+    candidates = [os.environ.get("VIOLET_LADYBIRD_RUSTC"), *exact, *all_home, *all_build, shutil.which("rustc")]
+    seen = set()
     for rustc in filter(None, candidates):
-        if not Path(rustc).exists():
+        if rustc in seen or not Path(rustc).exists():
             continue
-        info = subprocess.run([rustc, "-vV"], capture_output=True, text=True).stdout
+        seen.add(rustc)
+        info = cas.tool_version(rustc, "-vV")
         release = next((line.split()[1] for line in info.splitlines() if line.startswith("release:")), "0")
         have = tuple(int(n) for n in release.split("-")[0].split(".") if n.isdigit())
         host = next((line.split()[1] for line in info.splitlines() if line.startswith("host:")), "")
-        sysroot = Path(subprocess.run([rustc, "--print", "sysroot"], capture_output=True, text=True).stdout.strip())
+        sysroot = Path(cas.rust_sysroot(rustc))
         if have >= wanted and (sysroot / "lib/rustlib" / TARGET).is_dir():
-            return Path(rustc), lld_for(sysroot, host)
+            return Path(rustc), sysroot, host
     raise SystemExit(f"Ladybird needs Rust {version} with the musl target: "
                      f"rustup toolchain install {version} --target {TARGET}")
 
@@ -247,30 +314,49 @@ def build_ladybird(folder, arch="aarch32"):
     checkout = fetch_ladybird.main()
     version = next(line.split('"')[1] for line in (checkout / "rust-toolchain.toml").read_text().splitlines()
                    if line.strip().startswith("channel"))
-    rustc, lld = ladybird_toolchain(version, TARGET)
+    rustc, sysroot, host = ladybird_toolchain(version, TARGET)
     cargo = rustc.parent / "cargo"
     if not cargo.exists():
         cargo = Path(shutil.which("cargo") or "cargo")
     key = TARGET.replace("-", "_")
-    # No target RUSTFLAGS: the parser's build script runs cargo metadata for the
-    # host, which would inherit them. rustc infers the lld flavor from rust-lld.
-    env = dict(os.environ, **{
+    env = dict(os.environ)
+    env.pop("RUSTFLAGS", None)
+    env.pop("CARGO_ENCODED_RUSTFLAGS", None)
+    lld = lld_for(sysroot, host, env=env)
+    from plain_path import plain
+    cargo_home = env.setdefault("CARGO_HOME", str(ROOT / "build/cargo-home"))
+    p_root = plain(ROOT)
+    p_lb = plain(ROOT / "build/ladybird-cargo")
+    p_ch = plain(Path(cargo_home))
+    p_sys = plain(sysroot)
+    remap_c = " ".join(cas.c_remap_flags(p_root, p_lb, cargo_home=str(p_ch)))
+    seal = relro_seal(arch=arch) if pie() else None
+    env.update({
         f"CARGO_TARGET_{key.upper()}_LINKER": str(lld),
         "CARGO_TARGET_DIR": str(ROOT / "build/ladybird-cargo"),
         "RUSTC": str(rustc),
-        # rust-lld finds libLLVM through rustup's proxy, which is bypassed here.
-        "DYLD_FALLBACK_LIBRARY_PATH": str(lld.parents[3]),
         "LD_LIBRARY_PATH": str(lld.parents[3]),
     })
-    env.setdefault("CARGO_HOME", str(ROOT / "build/cargo-home"))
+    # Pass --remap-path-prefix and canonical local crate metadata through RUSTC_WRAPPER so Cargo
+    # does not fold checkout-specific paths into `-C metadata` / v0 symbol order.
+    target_remap = [f"--remap-path-prefix={s}={dst}" for s, dst in cas.prefix_mappings(p_root, p_lb, p_ch, p_sys)]
+    for raw, dst in cas.prefix_mappings(ROOT, ROOT / "build/ladybird-cargo", Path(cargo_home), sysroot):
+        flag = f"--remap-path-prefix={raw}={dst}"
+        if flag not in target_remap:
+            target_remap.append(flag)
+    env.pop(f"CARGO_TARGET_{key.upper()}_RUSTFLAGS", None)
+    env["RUSTC_WRAPPER"] = str(ROOT / "tools/rustc_wrapper.py")
+    env["VIOLET_RUSTC_REMAP"] = "\x1f".join(target_remap)
+    env["VIOLET_RUSTC_CANONICAL_CRATES"] = "ak,libweb_html_tokenizer,violet,ladybird"
+    if "DYLD_FALLBACK_LIBRARY_PATH" in env:
+        env["VIOLET_RUSTC_DYLD"] = env["DYLD_FALLBACK_LIBRARY_PATH"]
     ndk = Path(os.environ.get("ANDROID_NDK_HOME", Path.home() / "Library/Android/sdk/ndk/28.2.13676358"))
     bins = list(ndk.glob("toolchains/llvm/prebuilt/*/bin"))
     if bins:
         env.update({f"CC_{key}": str(bins[0] / "clang"), f"AR_{key}": str(bins[0] / "llvm-ar"),
-                    f"CFLAGS_{key}": a["cflags"]})
-    # The static-PIE link goes to the program's own rustc call only (cargo
-    # rustc), not into RUSTFLAGS; the crates under it are position-independent as built.
-    build = ["rustc", "--release", "--locked", "--target", TARGET, "--bin", "ladybird", "--", *map(str, pie_flags(rustc, arch=arch))] if pie() \
+                    f"CFLAGS_{key}": f"{a['cflags']} {remap_c}".strip()})
+    _cargo_dev_profile_env(env)
+    build = ["rustc", "--release", "--locked", "--target", TARGET, "--bin", "ladybird", "--", *map(str, pie_flags(rustc, seal=seal, arch=arch))] if pie() \
         else ["build", "--release", "--locked", "--target", TARGET]
     subprocess.run([cargo, *build], cwd=folder, env=env, check=True)
     return ROOT / "build/ladybird-cargo" / TARGET / "release/ladybird"
@@ -316,8 +402,31 @@ def c_toolchain(arch="aarch32"):
 def build_c(folder, out, arch="aarch32"):
     """A static C program against musl, from every .c file in the folder."""
     clang, flags, link, tail = c_toolchain(arch)
-    sources = sorted(str(p) for p in folder.glob("*.c"))
-    subprocess.run([clang, *flags, "-O2", *link, *sources, "-lm", *tail, "-o", out], check=True)
+    flags = [*flags, *cas.c_remap_flags(ROOT, out.parent)]
+    sources = sorted(Path(p) for p in folder.glob("*.c"))
+    src_hashes = [cas.sha256_file(p) for p in sources]
+    sysroot_libc = Path(next(f[10:] for f in flags if str(f).startswith("--sysroot="))) / "lib/libc.a"
+    key = hashlib.sha256(json.dumps({
+        "v": 1, "arch": arch, "cc": cas.tool_version(clang, "--version"),
+        "libc": cas.sha256_file(sysroot_libc),
+        "flags": [str(x).replace(str(ROOT), "/violet") for x in flags + link],
+        "srcs": src_hashes,
+    }, sort_keys=True).encode()).hexdigest()[:16]
+    cas_dir = cas.cas_dir(ROOT, "initfs", f"c-{Path(out).name}-{key}")
+    meta_p = cas_dir / "meta.json"
+    cas_bin = cas_dir / Path(out).name
+    if meta_p.is_file() and cas_bin.is_file():
+        meta = json.loads(meta_p.read_text())
+        if cas.verify_closure(meta["deps"], ROOT, out.parent) and cas.sha256_file(cas_bin) == meta["sha256"]:
+            cas.apfs_clone_file(cas_bin, out)
+            return
+    with cas.cas_lock(cas_dir / ".lock"):
+        dep = Path(out).with_suffix(".d")
+        subprocess.run([clang, *flags, "-O2", *link, "-MMD", "-MF", dep, *map(str, sources), "-lm", *tail, "-o", out], check=True)
+        closure = cas.encode_closure(cas.parse_dep_info(dep), ROOT, out.parent)
+        if closure is not None:
+            cas.apfs_clone_file(out, cas_bin)
+            meta_p.write_text(json.dumps({"sha256": cas.sha256_file(cas_bin), "deps": closure}))
 
 
 # The dynamic loader the Open Runtime runs (runtime/open/elf.rs): musl's libc.so.
@@ -464,18 +573,52 @@ def build_c_dynamic(folder, out, arch="aarch32"):
 
 
 def root_certificates():
-    """The build machine's trusted roots: the macOS system store (its
-    /etc/ssl/cert.pem is a smaller, older set) or the Linux bundle."""
-    keychain = "/System/Library/Keychains/SystemRootCertificates.keychain"
-    if Path(keychain).exists():
-        pem = subprocess.run(["security", "find-certificate", "-a", "-p", keychain],
-                             capture_output=True, check=True).stdout
-        if pem.count(b"BEGIN CERTIFICATE") > 50:
-            return pem
-    for bundle in ("/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/cert.pem"):
-        if Path(bundle).is_file():
-            return Path(bundle).read_bytes()
-    return b""
+    """The build machine's trusted roots, extracted canonically for determinism."""
+    override = os.environ.get("VIOLET_SSL_CERTS")
+    if override:
+        p = Path(override)
+        if not p.is_file():
+            raise SystemExit(f"VIOLET_SSL_CERTS: {p} not found")
+        raw = p.read_bytes()
+    else:
+        keychain = Path("/System/Library/Keychains/SystemRootCertificates.keychain")
+        if keychain.exists():
+            st = keychain.stat()
+            cache_key = hashlib.sha256(f"macos-kc-v1\0{st.st_size}\0{st.st_mtime_ns}".encode()).hexdigest()[:16]
+            cached = cas.cas_dir(ROOT, "initfs") / f"ca-{cache_key}.crt"
+            if cached.is_file():
+                return cached.read_bytes()
+            pem = subprocess.run(["security", "find-certificate", "-a", "-p", str(keychain)],
+                                 capture_output=True, check=True).stdout
+            if pem.count(b"BEGIN CERTIFICATE") > 50:
+                raw = pem
+            else:
+                raw = b""
+        else:
+            raw = b""
+            for bundle in ("/etc/ssl/certs/ca-certificates.crt", "/etc/ssl/cert.pem"):
+                if Path(bundle).is_file():
+                    raw = Path(bundle).read_bytes()
+                    break
+    # Canonicalize by sorting unique PEM blocks so iteration order never varies.
+    blocks = sorted(set(re.findall(
+        rb"-----BEGIN CERTIFICATE-----\s+.*?-----END CERTIFICATE-----\s*",
+        raw, re.S,
+    )))
+    out = b"".join(b.rstrip() + b"\n" for b in blocks) if blocks else raw
+    if not override:
+        keychain = Path("/System/Library/Keychains/SystemRootCertificates.keychain")
+        if keychain.exists():
+            st = keychain.stat()
+            cache_key = hashlib.sha256(f"macos-kc-v1\0{st.st_size}\0{st.st_mtime_ns}".encode()).hexdigest()[:16]
+            cached = cas.cas_dir(ROOT, "initfs") / f"ca-{cache_key}.crt"
+            tmp = cached.with_name(f".{cached.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            try:
+                tmp.write_bytes(out)
+                os.replace(tmp, cached)
+            finally:
+                tmp.unlink(missing_ok=True)
+    return out
 
 
 # An app's manifest: what it may use (runtime/open/policy.rs). "caps:" names
@@ -624,15 +767,130 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
     # application parses the outlines of the fonts it draws with when it starts
     sys.path.insert(0, str(ROOT / "tools"))
     from font_trim import trim as trim_font
-    for asset in sorted(fonts.rglob("*")):
-        if asset.is_file():
-            data = asset.read_bytes()
-            if asset.suffix == ".ttf":
+    font_trim_sha = cas.sha256_file(ROOT / "tools/font_trim.py")
+    glyphs_h_sha = cas.sha256_file(ROOT / "src/glyphs.h") if (ROOT / "src/glyphs.h").is_file() else ""
+    font_assets = [asset for asset in sorted(fonts.rglob("*")) if asset.is_file()]
+
+    def _load_asset(asset):
+        data = asset.read_bytes()
+        if asset.suffix == ".ttf":
+            fkey = hashlib.sha256(f"{font_trim_sha}\0{glyphs_h_sha}\0{cas.sha256_bytes(data)}".encode()).hexdigest()[:16]
+            cf = cas.cas_dir(ROOT, "initfs") / f"font-{fkey}.ttf"
+            if cf.is_file():
+                data = cf.read_bytes()
+            else:
                 data = trim_font(data)
-            files[f"etc/fonts/{asset.relative_to(fonts)}"] = (data, 0o100444)
-    # (8 Dec) the marker pictures, flattened (tools/import_faceplate.py marks): read at start, as the fonts
-    for asset in sorted((ROOT / "apps/lib/violet/marks").glob("*.bin")):
-        files[f"etc/marks/{asset.name}"] = (asset.read_bytes(), 0o100444)
+                tmp = cf.with_name(f".{cf.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+                try:
+                    tmp.write_bytes(data)
+                    os.replace(tmp, cf)
+                finally:
+                    tmp.unlink(missing_ok=True)
+        return f"etc/fonts/{asset.relative_to(fonts)}", (data, 0o100444)
+
+    allow_fixed = __import__("elf_check").fixed_allowed() if "elf_check" in sys.modules else None
+    sys.path.insert(0, str(ROOT / "tools"))
+    import elf_check
+    allow_fixed = elf_check.fixed_allowed()
+    release_strict = os.environ.get("VIOLET_RELEASE") == "1"
+
+    active_apps = [a for a in apps if a.is_dir() and a.name not in skip]
+    need_cargo = any((a / "Cargo.toml").exists() for a in active_apps if a.name != "ladybird")
+    if pie():
+        try:
+            relro_seal(arch=arch)
+        except (SystemExit, subprocess.CalledProcessError) as e:
+            if release_strict:
+                raise
+            print(f"skipping relro_seal: {e}", file=sys.stderr)
+
+    def _build_one(app):
+        if app.name == "ladybird":
+            try:
+                return ("bin", app.name, build_ladybird(app, arch).read_bytes(), False)
+            except (SystemExit, subprocess.CalledProcessError) as e:
+                if release_strict:
+                    raise
+                print(f"skipping ladybird: {e}", file=sys.stderr)
+                return None
+        if (app / "main.go").exists():
+            binary = work / app.name
+            try:
+                build_go(app, binary, arch)
+            except (SystemExit, subprocess.CalledProcessError) as e:
+                if release_strict:
+                    raise
+                print(f"skipping {app.name}: {e}", file=sys.stderr)
+                return None
+            return ("bin", app.name, binary.read_bytes(), elf_check.fixed_test_program(ROOT, app))
+        if (app / "main.c").exists():
+            binary = work / app.name
+            try:
+                (build_c_dynamic if (app / "dynamic").exists() else build_c)(app, binary, arch)
+            except (SystemExit, StopIteration, subprocess.CalledProcessError) as e:
+                if release_strict:
+                    raise
+                print(f"skipping {app.name}: {e}", file=sys.stderr)
+                return None
+            return ("bin", app.name, binary.read_bytes(), False)
+        if (app / "main.rs").exists():
+            binary = work / app.name
+            try:
+                build_rust(app / "main.rs", binary, arch)
+            except (SystemExit, subprocess.CalledProcessError) as e:
+                if release_strict:
+                    raise
+                print(f"skipping {app.name}: {e}", file=sys.stderr)
+                return None
+            return ("bin", app.name, binary.read_bytes(), False)
+        if (app / "Cargo.toml").exists():
+            return ("cargo", app, None, False)
+        tree = []
+        for path in sorted(app.rglob("*")):
+            if path.is_file() and path != app / MANIFEST:
+                rel = f"apps/{app.name}/{path.relative_to(app)}"
+                tree.append((rel, path.read_bytes(), 0o100755 if os.access(path, os.X_OK) else 0o100644))
+        return ("dir", app.name, tree, False)
+
+    with ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
+        certs_fut = pool.submit(root_certificates)
+        font_futs = [pool.submit(_load_asset, asset) for asset in font_assets]
+        cargo_fut = pool.submit(build_cargo, work, arch) if need_cargo else None
+        app_futs = [(app, pool.submit(_build_one, app)) for app in active_apps if not (app / "Cargo.toml").exists() or app.name == "ladybird"]
+
+        for ff in font_futs:
+            k, v = ff.result()
+            files[k] = v
+        # (8 Dec) the marker pictures, flattened (tools/import_faceplate.py marks): read at start, as the fonts
+        for asset in sorted((ROOT / "apps/lib/violet/marks").glob("*.bin")):
+            files[f"etc/marks/{asset.name}"] = (asset.read_bytes(), 0o100444)
+
+        fixed_ok = set()
+        for _, af in app_futs:
+            res = af.result()
+            if res is None:
+                continue
+            kind, name, payload, is_fixed = res
+            if kind == "bin":
+                files[f"apps/{name}"] = (payload, 0o100755)
+                if is_fixed:
+                    fixed_ok.add(f"apps/{name}")
+            elif kind == "dir":
+                for rel, data, mode in payload:
+                    files[rel] = (data, mode)
+
+        if cargo_fut is not None:
+            try:
+                cargo_out = cargo_fut.result()
+            except (SystemExit, subprocess.CalledProcessError) as e:
+                if release_strict:
+                    raise
+                print(f"skipping the Rust apps: {e}", file=sys.stderr)
+                cargo_out = None
+            if cargo_out:
+                for app in active_apps:
+                    if app.name != "ladybird" and (app / "Cargo.toml").exists():
+                        files[f"apps/{app.name}"] = ((cargo_out / cargo_package(app)).read_bytes(), 0o100755)
     # Ship the handoff's offline region by default: Lastbook's own map set, the centre of
     # Berlin (Faceplate round 23). A regional Lastbook import can replace it without changing
     # the apps (VIOLET_LASTBOOK_MAP: a .vmap, or a Lastbook map database that is packed here;
@@ -651,82 +909,16 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
             raise SystemExit(f"{notice} is missing: a map is never shipped without its notice")
         files["etc/lastbook-map.vmap"] = (src.read_bytes(), 0o100444)
         files["etc/lastbook-map-notice"] = (notice.read_bytes(), 0o100444)
-    cargo_out = None
-    fixed_ok = set()
-    sys.path.insert(0, str(ROOT / "tools"))
-    import elf_check
-    allow_fixed = elf_check.fixed_allowed()   # before minutes of building: VIOLET_RELEASE=1 refuses VIOLET_OPEN_PIE=0
-    for app in apps:
-        if not app.is_dir() or app.name in skip:
-            continue
-        if app.name == "ladybird":
-            try:
-                binary = build_ladybird(app, arch)
-            except (SystemExit, subprocess.CalledProcessError) as e:
-                print(f"skipping ladybird: {e}", file=sys.stderr)
-                continue
-            files[f"apps/{app.name}"] = (binary.read_bytes(), 0o100755)
-            continue
-        if (app / "Cargo.toml").exists():
-            if cargo_out is None:
-                try:
-                    cargo_out = build_cargo(work, arch)
-                except (SystemExit, subprocess.CalledProcessError) as e:
-                    print(f"skipping the Rust apps: {e}", file=sys.stderr)
-                    cargo_out = False
-            if cargo_out:
-                files[f"apps/{app.name}"] = ((cargo_out / cargo_package(app)).read_bytes(), 0o100755)
-            continue
-        if (app / "main.go").exists():
-            binary = work / app.name
-            try:
-                build_go(app, binary, arch)
-            except SystemExit as e:
-                print(f"skipping {app.name}: {e}", file=sys.stderr)
-                continue
-            files[f"apps/{app.name}"] = (binary.read_bytes(), 0o100755)
-            # Go links a PIE for linux/arm only through cgo, which these builds
-            # do not use: a Go test program keeps a fixed code address. Only the
-            # named QEMU test folders get that pass (elf_check.FIXED_TEST_PROGRAMS),
-            # and none in a release; any other Go app is refused by the gate.
-            if elf_check.fixed_test_program(ROOT, app):
-                fixed_ok.add(f"apps/{app.name}")
-            continue
-        if (app / "main.c").exists():
-            binary = work / app.name
-            try:
-                (build_c_dynamic if (app / "dynamic").exists() else build_c)(app, binary, arch)
-            except (SystemExit, StopIteration) as e:
-                print(f"skipping {app.name}: {e}", file=sys.stderr)
-                continue
-            files[f"apps/{app.name}"] = (binary.read_bytes(), 0o100755)
-            continue
-        if (app / "main.rs").exists():
-            binary = work / app.name
-            try:
-                build_rust(app / "main.rs", binary, arch)
-            except SystemExit as e:
-                print(f"skipping {app.name}: {e}", file=sys.stderr)
-                continue
-            files[f"apps/{app.name}"] = (binary.read_bytes(), 0o100755)
-            continue
-        for path in sorted(app.rglob("*")):
-            if path.is_file() and path != app / MANIFEST:
-                rel = f"apps/{app.name}/{path.relative_to(app)}"
-                files[rel] = (path.read_bytes(), 0o100755 if os.access(path, os.X_OK) else 0o100644)
-    # Apps with an app.txt get an icon on Home under their titles (a script
-    # app is a folder: /apps/NAME/main.py).
-    built = lambda name: f"apps/{name}" in files or any(k.startswith(f"apps/{name}/") for k in files)
-    titles = [f"{a.name}\t{(a / 'app.txt').read_text().strip()}" for a in apps
-              if (a / "app.txt").exists() and built(a.name)]
-    files["apps/.home"] = ("\n".join(titles).encode() + b"\n", 0o100644)
-    # What each app may use (its manifest.txt), in one file only the image provides.
-    files["apps/.manifests"] = (pack_manifests([a for a in apps if a.is_dir() and built(a.name)]).encode(), 0o100644)
     # Name lookups go to the Open Runtime's own DNS answerer; certificates for TLS.
     files["etc/resolv.conf"] = (b"nameserver 10.0.0.53\noptions attempts:2 timeout:2\n", 0o100644)
     files["etc/hosts"] = (b"127.0.0.1 localhost\n", 0o100644)
     files["etc/nsswitch.conf"] = (b"hosts: files dns\n", 0o100644)
-    files["etc/ssl/certs/ca-certificates.crt"] = (root_certificates(), 0o100644)
+    files["etc/ssl/certs/ca-certificates.crt"] = (certs_fut.result(), 0o100644)
+    built = lambda name: f"apps/{name}" in files or any(k.startswith(f"apps/{name}/") for k in files)
+    titles = [f"{a.name}\t{(a / 'app.txt').read_text().strip()}" for a in apps
+              if (a / "app.txt").exists() and built(a.name)]
+    files["apps/.home"] = ("\n".join(titles).encode() + b"\n", 0o100644)
+    files["apps/.manifests"] = (pack_manifests([a for a in apps if a.is_dir() and built(a.name)]).encode(), 0o100644)
     # Python from tools/build_python.py, when it has been built.
     extra = os.environ.get("VIOLET_INITFS_EXTRA")
     # VIOLET_OPEN_NO_PYTHON=1 leaves Python out, as on the handset (make test-agent installs it as a package).
@@ -784,11 +976,21 @@ def main(out, python=True, compress=False, skip=(), arch=None, bundle_python=Fal
         except ModuleNotFoundError:
             packed = gzip.compress(bytes(blob), compresslevel=9, mtime=0)
         blob = b"VGZ1" + struct.pack("<I", len(packed)) + packed
-    out.write_bytes(blob)
-    print(f"open apps image: {len(files)} files, {len(blob)} bytes -> {out}")
+    out_bytes = bytes(blob)
+    if not out.is_file() or out.read_bytes() != out_bytes:
+        tmp_out = out.with_name(f".{out.name}.{os.getpid()}.tmp")
+        tmp_out.write_bytes(out_bytes)
+        os.replace(tmp_out, out)
+    print(f"open apps image: {len(files)} files, {len(out_bytes)} bytes -> {out}")
 
 
 if __name__ == "__main__":
-    default = ROOT / ("build/sel4/qemu/initfs.cpio" if arch_of() == "aarch32" else "build/sel4/qemu-aarch64/initfs.cpio")
-    main(sys.argv[1] if len(sys.argv) > 1 else default,
-         compress="--gzip" in sys.argv)
+    import argparse
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("out", nargs="?")
+    ap.add_argument("--arch")
+    ap.add_argument("--gzip", action="store_true")
+    args = ap.parse_args()
+    sel_arch = arch_of(args.arch)
+    default = ROOT / ("build/sel4/qemu/initfs.cpio" if sel_arch == "aarch32" else "build/sel4/qemu-aarch64/initfs.cpio")
+    main(Path(args.out) if args.out else default, compress=args.gzip, arch=sel_arch)

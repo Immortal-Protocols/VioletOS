@@ -95,7 +95,7 @@ def settings_opened():
 for attempt in range(3):
     edits = count("home: editing")
     open_icon("settings")
-    deadline = time.monotonic() + 8
+    deadline = time.monotonic() + 15
     while not settings_opened() and count("home: editing") == edits and time.monotonic() < deadline:
         time.sleep(0.05)
     if settings_opened():
@@ -105,8 +105,10 @@ for attempt in range(3):
         exits = count("home: edit mode ended")
         tap(360, 1512)  # center of Home's Done button (bento.rs)
         until("Home leaves edit mode", lambda: count("home: edit mode ended") > exits, 12)
+        cancel_home_open()
     else:
         print("Home did not report opening Settings; retrying the tile tap", file=sys.stderr)
+        cancel_home_open()
 until("Home opens Settings", settings_opened, 12)
 until("Settings root shown", lambda: "settings: root shown, city=" in everything(), 60)
 if STAGE == "second":

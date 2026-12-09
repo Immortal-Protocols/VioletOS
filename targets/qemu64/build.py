@@ -21,6 +21,7 @@ REPO = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(REPO / "targets/board"))
 sys.path.insert(0, str(REPO / "tools"))
+import violet_build_cas as cas
 # The open apps' image, where tools/run.py loads it (as on AArch32), and the
 # most a bound manifest may cover there.
 APPS_PA = 0x4a000000
@@ -64,6 +65,13 @@ def build_kernel(board, out):
 
 def kernel_tools(kernel):
     """(cc, libsel4 include flags) from the kernel build's own compile command for libsel4."""
+    kernel = Path(kernel)
+    tools_meta = kernel / "violet-kernel-tools.json"
+    if tools_meta.is_file():
+        data = json.loads(tools_meta.read_text())
+        incs = data.get("incs", [])
+        if incs and all(Path(a[2:]).is_dir() for a in incs):
+            return Path(data["cc"]), incs
     line = next(s for s in subprocess.check_output(["ninja", "-C", kernel, "-t", "commands", "sel4"], text=True).splitlines()
                 if " -c " in s and s.endswith("/sel4_bootinfo.c"))
     args = shlex.split(line)
@@ -76,7 +84,7 @@ def c_flags(cc, board):
     arch = boards.ARCHES[board["arch"]]
     return [cc, "--target=" + arch["clang_triple"], "-mcpu=" + board["cpu"], "-mgeneral-regs-only", "-Oz", "-ffreestanding",
             "-fno-builtin", "-fno-stack-protector", "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-fno-pic",
-            "-ffunction-sections", "-fdata-sections"]
+            "-ffunction-sections", "-fdata-sections", *cas.c_remap_flags(REPO)]
 
 
 # The verifier's place in the loader region: after the stub's page and the
@@ -200,7 +208,7 @@ def build(out):
     rustc = find_rustc()
     rust = [rustc, "--edition=2021", "--target=" + arch["rust_target"], "-Cpanic=abort", "-Copt-level=s", "-Ccodegen-units=1",
             "-Crelocation-model=static", "-Ctarget-cpu=" + board["cpu"],
-            f"--remap-path-prefix={REPO}=/violet", f"--remap-path-prefix={Path.home()}=/src"]
+            *cas.rust_remap_flags(REPO, out, sysroot=cas.rust_sysroot(rustc))]
 
     # The test program: a static ELF64 with its code, constants and data on separate pages.
     (out / "app.ld").write_text("""ENTRY(_start)
@@ -231,7 +239,7 @@ SECTIONS {
                "space": HERE / "space.rs", "entropy": REPO / "runtime/open/entropy.rs", "sha": REPO / "services/storage/crypt/sha.rs",
                "board": out / "board.rs", "root": HERE / "root.rs"}
     (out / "root-crate.rs").write_text("#![no_std]\n#![allow(dead_code)]\n" + "".join(
-        f"#[path={json.dumps(str(path))}] mod {name};\n" for name, path in modules.items()))
+        f"#[path={json.dumps(cas.rel_module_path(path, out, REPO))}] mod {name};\n" for name, path in modules.items()))
     run(rust + ["--crate-type=staticlib", "root-crate.rs", "-o", "root.a"], env={**os.environ, "VIOLET_QEMU64_APP": str(out / "hello.elf"), "VIOLET_QEMU64_C_APP": str(out / "hello-c.elf")})
     run(common + incs + ["-DNDEBUG", "-std=gnu11", "-c", HERE / "sel4.c", "-o", "root-sel4.o"])
     root_va = address("root", "va")

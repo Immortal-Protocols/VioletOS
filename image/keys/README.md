@@ -23,7 +23,7 @@ A release build pins only the release root's public key, read from `image/keys/r
 
 `VIOLET_RELEASE` must be exactly `1` for a release. Any other value except unset, empty or `0` stops the build (`VIOLET_RELEASE=true` is an error, not a developer build), and so does `VIOLET_SIGNING_KEY` or `VIOLET_SIGN_COMMAND` without `VIOLET_RELEASE=1`. The image build ends with a line that says which it made, for example `Package signing: DEVELOPER image, not for release. Trusts: developer (ID 2); ...`, and `package-keys.json` beside the image records the same.
 
-**No release root key has been created yet**, so `image/keys/release-root.pub.pem` does not exist and `VIOLET_RELEASE=1` fails until someone generates the key pair and commits the public half:
+The Release Root public key is committed at `image/keys/release-root.pub.pem`; its private half is held outside this repository. To rotate or generate a fresh key pair:
 
 ```sh
 openssl ecparam -name prime256v1 -genkey -noout -out release-root.pem   # keep offline

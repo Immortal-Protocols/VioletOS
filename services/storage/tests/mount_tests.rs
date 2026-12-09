@@ -231,7 +231,7 @@ fn a_cut_during_the_first_boot_leaves_the_old_files_or_nothing_yet() {
     drop(Boot::new(&dev, None));
     let s = dev.0.borrow();
     let want = BTreeMap::from([(".lock", b"old passcode".to_vec()), (".grants", b"camera=notes".to_vec())]);
-    let images = sweep(&s.base, &s.log, |cut, image| {
+    let images = sweep_par(&s.base, &s.log, |cut, image| {
         let dev = TestDisk::from_image(image);
         let (mut b, why) = Boot::new(&dev, None);
         assert_eq!(why, "", "cut {cut}");
@@ -503,19 +503,28 @@ fn an_earlier_plaintext_volume_is_made_again_from_any_cut_and_never_mounted() {
         assert!(!image.windows(12).any(|w| w == b"old passcode"), "{what}: the old slots are erased");
         remade_and_kept(&clean, offer, p, root, what);
         // Cut that boot anywhere: the next boot makes it again.
-        for cut in cuts {
-            let d = TestDisk::from_image(base.clone());
-            d.fail_at(Some(cut));
-            drop(Boot::start(&d, offer, root()));
-            d.fail_at(None);
-            let (mut b, why) = Boot::start(&d, offer, root());
-            assert_eq!(why, "", "{what}: cut at {cut} of {ops}");
-            assert_eq!(b.read(".lock"), Err(ENOENT), "{what}: cut at {cut}");
-            if cut % 97 == 0 {
-                drop(b);
-                remade_and_kept(&d, offer, p, root, what);
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16).min(cuts.len()).max(1);
+        let chunk = (cuts.len() + workers - 1) / workers;
+        std::thread::scope(|s| {
+            for part in cuts.chunks(chunk) {
+                let base_ref = &base;
+                s.spawn(move || {
+                    for &cut in part {
+                        let d = TestDisk::from_image(base_ref.clone());
+                        d.fail_at(Some(cut));
+                        drop(Boot::start(&d, offer, root()));
+                        d.fail_at(None);
+                        let (mut b, why) = Boot::start(&d, offer, root());
+                        assert_eq!(why, "", "{what}: cut at {cut} of {ops}");
+                        assert_eq!(b.read(".lock"), Err(ENOENT), "{what}: cut at {cut}");
+                        if cut % 97 == 0 {
+                            drop(b);
+                            remade_and_kept(&d, offer, p, root, what);
+                        }
+                    }
+                });
             }
-        }
+        });
     }
 }
 
@@ -538,19 +547,28 @@ fn a_volume_under_a_lost_root_key_is_made_again_from_any_cut() {
     ENTROPY_SEED.with(|s| s.set(5));
     drop(Boot::start(&clean, Some(PART), mount::Root::OnDisk));
     let (ops, cuts) = (clean.log_len(), cut_points(&clean));
-    for cut in cuts {
-        let d = TestDisk::from_image(base.clone());
-        d.fail_at(Some(cut));
-        ENTROPY_SEED.with(|s| s.set(5));
-        drop(Boot::start(&d, Some(PART), mount::Root::OnDisk));
-        d.fail_at(None);
-        ENTROPY_SEED.with(|s| s.set(7));
-        let (mut b, why) = Boot::start(&d, Some(PART), mount::Root::OnDisk);
-        assert_eq!(why, "", "cut at {cut} of {ops}");
-        assert_eq!(b.read("old"), Err(ENOENT), "cut at {cut}");
-        assert!(d.image()[mount::ROOT_SECTOR * 512..].starts_with(b"VioletOS root key v1\n"), "cut at {cut}: a key kept");
-        assert_eq!(record(&d), Some((PART, true)), "cut at {cut}");
-    }
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16).min(cuts.len()).max(1);
+    let chunk = (cuts.len() + workers - 1) / workers;
+    std::thread::scope(|s| {
+        for part in cuts.chunks(chunk) {
+            let base_ref = &base;
+            s.spawn(move || {
+                for &cut in part {
+                    let d = TestDisk::from_image(base_ref.clone());
+                    d.fail_at(Some(cut));
+                    ENTROPY_SEED.with(|s| s.set(5));
+                    drop(Boot::start(&d, Some(PART), mount::Root::OnDisk));
+                    d.fail_at(None);
+                    ENTROPY_SEED.with(|s| s.set(7));
+                    let (mut b, why) = Boot::start(&d, Some(PART), mount::Root::OnDisk);
+                    assert_eq!(why, "", "cut at {cut} of {ops}");
+                    assert_eq!(b.read("old"), Err(ENOENT), "cut at {cut}");
+                    assert!(d.image()[mount::ROOT_SECTOR * 512..].starts_with(b"VioletOS root key v1\n"), "cut at {cut}: a key kept");
+                    assert_eq!(record(&d), Some((PART, true)), "cut at {cut}");
+                }
+            });
+        }
+    });
 }
 
 #[test]

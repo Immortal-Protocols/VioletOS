@@ -1,0 +1,83 @@
+# Developing on Your Violet (Release vs. Local Dev & OTA)
+
+Violet is built for people who both **use** their phone every day and **modify** it. Because every Violet owner can hack on the OS and submit pull requests, VioletOS uses a clean two-track signing and update model so you can develop freely without breaking production security or losing your data.
+
+## Quick Summary: Which Track Do You Need?
+
+| What you want to change | Track | USB flash needed? | Stays on official OTAs? |
+| --- | --- | --- | --- |
+| **Apps** (new or modified apps via Violet Agent Mac app, Store, or GitHub) | **Official Release OS** (`VIOLET_RELEASE=1`) | **No** | **Yes** |
+| **OS** (seL4 kernel, supervisor, system services, drivers, Home/Settings/system apps) | **Local Dev OS** (`VIOLET_RELEASE=0`) | **Yes** (trial in RAM or flash a boot slot) | **No** (isolated on your local dev key until you flash back to Release) |
+
+---
+
+## Track 1: Building & Testing Apps (Stay on Official Release OS)
+
+If you are building or modifying apps through the **Violet Agent** Mac app, the **Store**, or your own GitHub repo:
+
+- You do **not** need to flash your handset or leave the official release channel.
+- Your phone keeps running the signed **Release** image (`VIOLET_RELEASE=1`), stays paired with your Mac, and continues receiving official over-the-air updates automatically from `https://downloads.tellviolet.com/os/fogona/feed.json`.
+- Test your changes in the bundled QEMU emulator first, then send or install them to your physical Violet when ready.
+
+---
+
+## Track 2: Modifying VioletOS Itself (Local Dev Builds)
+
+If you are changing the kernel, supervisor, drivers, compositor, runtime, or built-in system apps:
+
+1. **Build locally (`VIOLET_RELEASE=0`, the default):**
+   - Standard local builds (`targets/moto-g-play-2024/build.py`, `./violet-moto`, or `tools/violet_dev.py`) automatically generate a machine-local ECDSA P-256 **developer signing key (Key ID 2)** at `build/sel4/<target>/developer-signing.pem`.
+   - You never need the production private key to build, test, flash your own phone, or open pull requests.
+2. **Test safely in RAM first (optional):**
+   ```sh
+   ./violet-moto trial
+   ```
+   This boots your image in RAM over Fastboot without modifying either boot slot. A reboot returns cleanly to whatever was already installed.
+3. **Flash your local dev build over USB:**
+   ```sh
+   ./violet-moto flash --apply
+   ```
+   Flashing `boot_a` (or `--slot b` for `boot_b`) **preserves your `/data`, installed apps, saved Wi-Fi, and Mac pairing**.
+4. **Iterate quickly:**
+   - Local dev builds enable USB diagnostics (`fogona-host` status, logs, screenshots) and signed USB component hot-push using your local Key ID 2.
+   - See `tools/violet_dev.py` for the fast local preview + handset loop.
+
+---
+
+## Key Pinning & Security Model
+
+VioletOS pins its trusted signing keys inside the boot image (`image/packages/sign.py`) and enforces them in the seL4 supervisor (`system/package-manager/verify.rs`):
+
+| Property | Official Release / RC (`VIOLET_RELEASE=1`) | Local Dev (`VIOLET_RELEASE=0`) |
+| --- | --- | --- |
+| **Pinned signing key** | Release Root public key (**Key ID 1**, `image/keys/release-root.pub.pem`) only | Local developer key (**Key ID 2**, `build/sel4/<target>/developer-signing.pem`) **plus** Release Root (**Key ID 1**) |
+| **Private key location** | Held offline by Immortal Protocols (never committed to git) | Local to your build directory (gitignored) |
+| **Accepts official OTAs?** | **Yes** (`downloads.tellviolet.com/os/fogona/feed.json` or RC channel) | **Yes, if you tap Install** on a higher-version official release (because Key ID 1 is also pinned), letting you return to official OTAs without USB; to keep a dev phone offline from official feeds, set `VIOLET_UPDATE_URL=""` |
+| **USB diagnostics hot-push** | Disabled | Enabled (requires matching local Key ID 2 signature) |
+| **System version floor** | Explicit `VIOLET_SYSTEM_VERSION=N` required; anti-rollback enforced | Defaults to `1`; override with `VIOLET_SYSTEM_VERSION=N` when testing OTA |
+
+### Why this separation matters
+
+- **Only official releases can ping every phone:** Because `image/keys/release-root.pub.pem` contains only the public key, anyone can clone the repository and verify or build everything, while only Immortal Protocols can sign a Key ID 1 OTA bundle accepted by production Violets.
+- **Easy round-trip for builders:** A production phone (`VIOLET_RELEASE=1`) never accepts developer-signed packages, while a local dev build (`VIOLET_RELEASE=0`) trusts your local Key ID 2 *and* the Release Root Key ID 1 — so you can iterate freely locally and still jump straight back to an official OTA release whenever you want.
+
+---
+
+## A/B Slots, Rollback Protection, and Testing Your Own OTAs
+
+Dedicated Fogona handsets run VioletOS across two boot slots (`boot_a` and `boot_b`):
+
+- **Atomic A/B updates:** **Settings › Updates** streams the signed `.vota` bundle over HTTPS (Wi-Fi or cellular LTE) into the **inactive** boot slot, verifies the `VOT1` signature and read-back SHA-256 in the supervisor, and only then switches the active boot slot (`A ↔ B`).
+- **Trial boot & automatic rollback:** On first boot of a newly staged slot, the supervisor waits for the system to settle before marking the slot healthy (`mark_result = 0x2`). If a new image crashes before marking healthy, the bootloader rolls back to the known-good slot. OTA staging is refused while a slot is still on trial.
+- **Default OTA feed URL:** `targets/moto-g-play-2024/build.py` bakes `https://downloads.tellviolet.com/os/fogona/feed.json` into `VIOLET_UPDATE_URL` by default.
+  - To test your own local OTA server or staging bucket, override `VIOLET_UPDATE_URL=https://.../feed.json` and bump `VIOLET_SYSTEM_VERSION` (e.g. `1` → `2`) while keeping the same `build/sel4/<target>/package-keys.json`, then package with `tools/ota_bundle.py` and `tools/ota_feed.py`.
+  - To omit the update server entirely in an offline dev build, pass `VIOLET_UPDATE_URL=""`.
+
+---
+
+## Submitting PRs & Returning to Official OTAs
+
+1. **Upstream your changes:** Open a pull request against `Immortal-Protocols/VioletOS` just like any standard open-source repo. Once merged and included in the next signed `VIOLET_RELEASE=1` release, every production Violet receives your improvement over the air.
+2. **Return a dev phone to official production OTAs:**
+   - **Fastest (if your other slot still holds the Release image):** Switch active slot in Fastboot (`fastboot set_active a` or `b`) and reboot.
+   - **Otherwise:** Flash an official signed Release `boot.img` over USB (`fastboot flash boot_a <release-boot.img>`). Your `/data`, apps, and pairings stay intact, and your handset is immediately back on Key ID 1 official OTAs.

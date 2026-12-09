@@ -295,11 +295,11 @@ fn a_cut_while_the_volume_is_first_made_leaves_one_that_opens() {
 }
 
 /// Record what `work` writes, then check every image a power cut could leave.
-fn cuts(dev: &TestDisk, work: impl FnOnce(), mut check: impl FnMut(usize, &mut Client)) -> usize {
+fn cuts(dev: &TestDisk, work: impl FnOnce(), check: impl Fn(usize, &mut Client) + Sync) -> usize {
     dev.record();
     work();
     let s = dev.0.borrow();
-    sweep(&s.base, &s.log, |cut, image| {
+    sweep_par(&s.base, &s.log, |cut, image| {
         let mut c = Client::open(&TestDisk::from_image(image)).unwrap_or_else(|e| panic!("cut {cut}: {e}"));
         check(cut, &mut c);
         c.fsck();
@@ -314,7 +314,7 @@ fn a_replaced_file_is_the_old_one_or_the_new_one_after_any_cut() {
     c.mkdir("app").unwrap();
     c.put("app/state", &v1).unwrap();
     c.commit().unwrap();
-    let mut seen = [0; 2];
+    let seen = [std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0)];
     let images = cuts(
         &dev,
         || {
@@ -326,12 +326,13 @@ fn a_replaced_file_is_the_old_one_or_the_new_one_after_any_cut() {
             assert_eq!(t.len(), 2, "cut {cut}: nothing of a replacement in progress shows: {:?}", t.keys());
             let got = t["app/state"].clone().unwrap();
             assert!(got == v1 || got == v2, "cut {cut}: a file that is neither the old nor the new one");
-            seen[(got == v2) as usize] += 1;
+            seen[(got == v2) as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // The volume takes new work.
             c.put("app/state", b"after").unwrap();
             c.commit().unwrap();
         },
     );
+    let seen = [seen[0].load(std::sync::atomic::Ordering::Relaxed), seen[1].load(std::sync::atomic::Ordering::Relaxed)];
     assert!(images > 100 && seen[0] > 0 && seen[1] > 0, "{images} images, {seen:?}");
 }
 

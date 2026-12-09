@@ -30,6 +30,7 @@ with build.py's; a component added there and not here is reported.
 """
 from concurrent.futures import ThreadPoolExecutor
 import argparse
+import fcntl
 import glob
 import json
 import os
@@ -45,8 +46,10 @@ OUT = REPO / "build/tests/aarch64-services"
 TARGET = "aarch64-unknown-none"
 KERNEL = REPO / "build/tests/aarch64/qemu64/kernel"
 sys.path.insert(0, str(REPO / "image/packages"))
+sys.path.insert(0, str(REPO / "tools"))
 import violet_arch  # noqa: E402
 from package_format import package_window  # noqa: E402
+from run_unit_tests import CompileCAS, write_if_changed  # noqa: E402
 
 # The AArch64 form of build.py's component.ld. The same layout (.entry first
 # at 0x100000, code and constants, then data, then zeroed data) plus the
@@ -93,16 +96,21 @@ def generated(out):
     glyphs = (REPO / "src/glyphs.h").read_text()
     alphabet = re.search(r'alphabet\[\] = "([^"]+)"', glyphs)[1]
     rows = re.findall(r"\{([\d, ]+)\}", glyphs)
-    (out / "glyphs.rs").write_text('const ALPHABET:&[u8]=b"' + alphabet + '";\nconst GLYPHS:&[[u8;5]]=&['
-                                   + ",".join("[" + row + "]" for row in rows) + "];")
+    write_if_changed(
+        out / "glyphs.rs",
+        ('const ALPHABET:&[u8]=b"' + alphabet + '";\nconst GLYPHS:&[[u8;5]]=&['
+         + ",".join("[" + row + "]" for row in rows) + "];").encode(),
+    )
     sys.path.insert(0, str(REPO / "services/touch"))
     from firmware import prepare
     # The QEMU fixture firmware stands in on both sets: the crate's code is
     # the same, only the bytes it carries differ.
     prepare(out, "qemu", None)
     # No key is trusted by these builds; they are never loaded.
-    (out / "package_keys.rs").write_text("pub const TARGET: u32 = 0;\npub const RELEASE: bool = false;\n"
-                                         "pub const KEYS: &[(u32, [u8; 65])] = &[];\n")
+    write_if_changed(
+        out / "package_keys.rs",
+        b"pub const TARGET: u32 = 0;\npub const RELEASE: bool = false;\npub const KEYS: &[(u32, [u8; 65])] = &[];\n",
+    )
     env = dict(os.environ, VIOLET_GLYPHS_RS=str(out / "glyphs.rs"), VIOLET_FIRMWARE_RS=str(out / "firmware.rs"),
                VIOLET_CATALOG_VOLUME_RS=str(REPO / "system/package-manager/catalog_volume.rs"),
                VIOLET_PACKAGE_KEYS_RS=str(out / "package_keys.rs"))
@@ -167,11 +175,11 @@ def crates(target, out, with_open):
         if name == "open":
             # The real key is the companion's; a fixed test point is enough to compile.
             key = out / "companion_key.rs"
-            key.write_text("pub const COMPANION_KEY: [u8; 65] = [4" + ",0" * 64 + "];\n")
+            write_if_changed(key, b"pub const COMPANION_KEY: [u8; 65] = [4" + b",0" * 64 + b"];\n")
             modules["companion_key"] = key
         if name == "sentinel" and target == "moto":
             seal = out / "sentinel_key.rs"
-            seal.write_text("pub const SEAL_SECRET: [u8; 32] = [0; 32];\n")
+            write_if_changed(seal, b"pub const SEAL_SECRET: [u8; 32] = [0; 32];\n")
             modules["sentinel_key"] = seal
         body = "process::run()"
         if name == "runtime":
@@ -189,7 +197,7 @@ def crates(target, out, with_open):
             body = "storage::storage_task()"
         prelude = "extern crate alloc;\n" if name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files") else ""
         text = ("#![no_std]\n#![allow(dead_code)]\n" + prelude
-                + "".join(f"#[path={json.dumps(str(v))}] mod {k};\n" for k, v in modules.items())
+                + "".join(f"#[path={json.dumps(os.path.relpath(v, out))}] mod {k};\n" for k, v in modules.items())
                 + '#[panic_handler] fn panic(_: &core::panic::PanicInfo)->!{unsafe{core::arch::asm!("udf #1",options(noreturn))}}\n'
                 + '#[no_mangle] pub extern "C" fn component_main(identity:u32){let _=identity;' + body + "}\n")
         small = name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files")
@@ -212,20 +220,37 @@ def crates(target, out, with_open):
     return result
 
 
-def compile_rust(tool, env, target, out, crate):
+def compile_rust(cas, tool, env, target, out, crate):
     name, _, text, flags = crate
     source = out / (name + ".rs")
-    source.write_text(text)
+    write_if_changed(source, text.encode("utf-8"))
     lib = out / (name + ".a")
-    run = subprocess.run([tool, "--edition=2021", "--crate-type=staticlib", "--target=" + TARGET, "-Cpanic=abort",
-                          *flags, source, "-o", lib], env=env, capture_output=True, text=True)
-    (out / (name + ".log")).write_text(run.stderr)
-    errors = len(re.findall(r"^error", run.stderr, re.M))
-    return name, run.returncode == 0, errors
+    log = out / (name + ".log")
+    rel_src = os.path.relpath(source, REPO)
+    compile_env = {
+        k: env[k]
+        for k in ("VIOLET_GLYPHS_RS", "VIOLET_FIRMWARE_RS", "VIOLET_CATALOG_VOLUME_RS",
+                  "VIOLET_PACKAGE_KEYS_RS", "VIOLET_BUILD_EPOCH")
+        if k in env
+    }
+    ok, stderr, _ = cas.compile_rustc(
+        tool,
+        ["--edition=2021", "--crate-type=staticlib", "--target=" + TARGET, "-Cpanic=abort", *flags, rel_src],
+        lib, cwd=REPO, extra_env=compile_env, log_path=log, mode=0o644,
+    )
+    errors = len(re.findall(r"^error", stderr, re.M))
+    return target, name, ok, errors
 
 
 def kernel_compiler():
     """clang and the AArch64 libsel4 include flags, from the AArch64 kernel's own build commands."""
+    tools_meta = KERNEL / "violet-kernel-tools.json"
+    if tools_meta.is_file():
+        data = json.loads(tools_meta.read_text())
+        cc = Path(data.get("cc", ""))
+        incs = data.get("incs", [])
+        if cc.exists() and incs and all(a.startswith("-I") and Path(a[2:]).is_dir() for a in incs):
+            return cc, incs
     if not (KERNEL / "build.ninja").exists() or not shutil.which("ninja"):
         return None
     commands = subprocess.run(["ninja", "-C", KERNEL, "-t", "commands", "sel4"], capture_output=True, text=True).stdout
@@ -248,56 +273,81 @@ def c_flags(cc):
             "-Werror=implicit-function-declaration", "-Werror=int-conversion"]
 
 
-def compile_c(common, incs, out, with_open):
+def compile_c(cas, common, incs, out, with_open):
     """Compile every C file the QEMU packages link; return (component objects, per-package extras, failures)."""
     include = REPO / "platform/sel4/include"
     defines = ["-DNDEBUG", "-DROOT_BYTES=0x180000", "-DVIOLET_CORES=1", "-DVIOLET_QEMU"]
     sys.path.insert(0, str(REPO / "services/touch"))
     from firmware import prepare
     prepare(out, "qemu", None)  # firmware.h, for events.c
-    failures = []
+    c_flags_rest = [str(f) for f in common[1:]]
+    cc_bin = str(common[0])
 
-    def cc(source, extra, name=None):
+    def cc_job(spec):
+        source, extra, name = spec
         obj = out / ((name or source.name) + ".o")
-        run = subprocess.run([*common, *extra, "-c", source, "-o", obj], capture_output=True, text=True)
-        (out / ((name or source.name) + ".log")).write_text(run.stderr)
-        if run.returncode:
-            failures.append(f"{source.relative_to(REPO)}: {run.stderr.strip().splitlines()[0] if run.stderr else 'failed'}")
-        return obj
+        log = out / ((name or source.name) + ".log")
+        ok, err, _ = cas.compile_cc(cc_bin, [*c_flags_rest, *extra, "-c", str(source)], obj, cwd=REPO, mode=0o644, log_path=log)
+        if not ok:
+            first = err.strip().splitlines()[0] if err and err.strip() else "failed"
+            return obj, f"{source.relative_to(REPO)}: {first}"
+        return obj, None
 
-    transport = cc(REPO / "runtime/transport.c", [*incs, "-I", include])
-    shims = [cc(s, [*incs, *defines, "-DVIOLET_COMPONENT", "-I", out, "-I", include, "-std=gnu11"], "component-" + s.name)
-             for s in (REPO / "services/touch/events.c", REPO / "services/storage/storage_ipc.c",
-                       REPO / "platform/sel4/board/watchdog.c", REPO / "targets/qemu/fixture.c",
-                       REPO / "platform/sel4/loader/strings.c")]
-    extras = {}
+    base_specs = [(REPO / "runtime/transport.c", [*incs, "-I", include], None)]
+    for s in (REPO / "services/touch/events.c", REPO / "services/storage/storage_ipc.c",
+              REPO / "platform/sel4/board/watchdog.c", REPO / "targets/qemu/fixture.c",
+              REPO / "platform/sel4/loader/strings.c"):
+        base_specs.append((s, [*incs, *defines, "-DVIOLET_COMPONENT", "-I", out, "-I", include, "-std=gnu11"], "component-" + s.name))
+
     bearssl = REPO / "build/sel4/bearssl-0.6"
-    if (bearssl / "src").exists():
+    free = ["-I", REPO / "services/radio/freestanding"]
+    has_bearssl = (bearssl / "src").exists()
+    if has_bearssl:
+        base_specs.extend([
+            (REPO / "targets/qemu/tls_platform.c", free, None),
+            (REPO / "services/sentinel/crypto.c", ["-I", bearssl / "inc", *free], None),
+            (REPO / "system/package-manager/verify_crypto.c", ["-I", bearssl / "inc", *free], None),
+            (REPO / "system/procmgr/sel4.c", [*incs, "-DNDEBUG", "-std=gnu11", "-I", include], "procmgr-sel4.c"),
+            (REPO / "services/bluetooth/crypto.c", ["-I", bearssl / "inc", *free], "bluetooth-crypto.c"),
+        ])
+        if with_open:
+            base_specs.append((REPO / "runtime/open/sel4.c", [*incs, "-DNDEBUG", "-std=gnu11", "-I", include], None))
+
+    failures = []
+    with ThreadPoolExecutor(min(len(base_specs), os.cpu_count() or 4)) as pool:
+        c_results = list(pool.map(cc_job, base_specs))
+    objs = []
+    for obj, fail in c_results:
+        objs.append(obj)
+        if fail:
+            failures.append(fail)
+
+    extras = {}
+    if has_bearssl:
         sys.path.insert(0, str(REPO / "services/radio"))
         from build_tls import build as build_tls
         try:
-            # Kept across runs (build_tls caches by its flags) beside the per-target folders.
-            tls = build_tls(REPO, OUT, list(common))
+            OUT.mkdir(parents=True, exist_ok=True)
+            with (OUT / ".build_tls.lock").open("a+") as lk:
+                fcntl.flock(lk, fcntl.LOCK_EX)
+                tls = build_tls(REPO, OUT, list(common))
         except subprocess.CalledProcessError as error:
             failures.append(f"BearSSL / services/radio/tls.c: {error}")
             tls = []
-        free = ["-I", REPO / "services/radio/freestanding"]
-        platform = cc(REPO / "targets/qemu/tls_platform.c", free)
-        crypto = cc(REPO / "services/sentinel/crypto.c", ["-I", bearssl / "inc", *free])
-        verify = cc(REPO / "system/package-manager/verify_crypto.c", ["-I", bearssl / "inc", *free])
-        # verify_crypto.c is compiled to prove it builds; the supervisor links it, not a package.
-        del verify
-        extras = {"radio": [*tls, platform],
-                  # The process manager's own seL4 shim (system/procmgr/sel4.c).
-                  "procmgr": [cc(REPO / "system/procmgr/sel4.c", [*incs, "-DNDEBUG", "-std=gnu11", "-I", include], "procmgr-sel4.c")],
-                  # The Bluetooth service's AES-128 and P-256 (services/bluetooth/crypto.c) on BearSSL.
-                  "bluetooth": [cc(REPO / "services/bluetooth/crypto.c", ["-I", bearssl / "inc", *free], "bluetooth-crypto.c"), *tls[1:]]}
+        platform_obj = objs[6]
+        crypto_obj = objs[7]
+        procmgr_obj = objs[9]
+        bt_obj = objs[10]
+        extras = {
+            "radio": [*tls, platform_obj],
+            "procmgr": [procmgr_obj],
+            "bluetooth": [bt_obj, *tls[1:]],
+        }
         if with_open:
-            shim = cc(REPO / "runtime/open/sel4.c", [*incs, "-DNDEBUG", "-std=gnu11", "-I", include])
-            extras["open"] = [shim, crypto, *tls[1:]]
+            extras["open"] = [objs[11], crypto_obj, *tls[1:]]
     else:
         print("C: BearSSL sources absent (build/sel4/bearssl-0.6): radio, the Sentinel's crypto and the verifier not compiled")
-    return [transport, *shims], extras, failures
+    return objs[:6], extras, failures
 
 
 def link(cc, out, name, identity, objects, extras):
@@ -343,42 +393,58 @@ def main():
             print("aarch64 services: skipped,", message)
             return
         raise SystemExit(message)
-    failed = []
-    for target in options.targets.split(","):
+    cas = CompileCAS()
+    targets = options.targets.split(",")
+    target_data = {}
+    all_jobs = []
+    for target in targets:
         out = OUT / target
-        if out.exists():
-            shutil.rmtree(out)
+        out.mkdir(parents=True, exist_ok=True)
         env = generated(out)
         table = crates(target, out, options.open)
-        with ThreadPoolExecutor(os.cpu_count() or 4) as pool:
-            results = list(pool.map(lambda c: compile_rust(tool, env, target, out, c), table))
-        for name, ok, errors in results:
-            log = out / (name + ".log")
-            print(f"{target} {name}: " + ("ok" if ok else f"FAILED ({errors} errors, {log})"))
-            if not ok:
-                failed.append(f"{target} {name}")
-        if target != "qemu":
-            continue
+        expected = {c[0] for c in table}
+        for old_a in out.glob("*.a"):
+            if old_a.stem not in expected:
+                old_a.unlink(missing_ok=True)
+        target_data[target] = (out, table)
+        for c in table:
+            all_jobs.append((target, out, env, c))
+
+    with ThreadPoolExecutor(os.cpu_count() or 4) as pool:
+        results = list(pool.map(lambda j: compile_rust(cas, tool, j[2], j[0], j[1], j[3]), all_jobs))
+
+    failed = []
+    for target, name, ok, errors in results:
+        out = target_data[target][0]
+        log = out / (name + ".log")
+        print(f"{target} {name}: " + ("ok" if ok else f"FAILED ({errors} errors, {log})"))
+        if not ok:
+            failed.append(f"{target} {name}")
+
+    if "qemu" in target_data:
+        out, table = target_data["qemu"]
         compiler = kernel_compiler()
         if compiler is None:
             print(f"C: skipped, no AArch64 kernel build at {KERNEL.relative_to(REPO)} (make qemu64-image makes one)")
-            continue
-        cc, incs = compiler
-        objects, extras, failures = compile_c(c_flags(cc), incs, out, options.open)
-        for failure in failures:
-            print("C FAILED:", failure)
-        failed += failures
-        print(f"C: {'ok' if not failures else f'{len(failures)} failed'} (transport, touch and storage shims, board shims, BearSSL and its glue, Sentinel and verifier crypto)")
-        if options.no_link or failures:
-            continue
-        (out / "component.ld").write_text(LINK_SCRIPT)
-        for name, identity, _, _ in table:
-            if not (out / (name + ".a")).exists():
-                continue
-            verdict = link(cc, out, name, identity, objects, extras.get(name, []))
-            print(f"link {name}: {verdict}")
-            if verdict.startswith(("link failed", "not", ".text", "OVER")):
-                failed.append(f"link {name}")
+        else:
+            cc, incs = compiler
+            objects, extras, failures = compile_c(cas, c_flags(cc), incs, out, options.open)
+            for failure in failures:
+                print("C FAILED:", failure)
+            failed += failures
+            print(f"C: {'ok' if not failures else f'{len(failures)} failed'} (transport, touch and storage shims, board shims, BearSSL and its glue, Sentinel and verifier crypto)")
+            if not options.no_link and not failures:
+                write_if_changed(out / "component.ld", LINK_SCRIPT.encode())
+                link_items = [(n, i) for n, i, _, _ in table if (out / (n + ".a")).exists()]
+                with ThreadPoolExecutor(min(len(link_items), os.cpu_count() or 4)) as pool:
+                    verdicts = list(pool.map(
+                        lambda item: (item[0], link(cc, out, item[0], item[1], objects, extras.get(item[0], []))),
+                        link_items,
+                    ))
+                for name, verdict in verdicts:
+                    print(f"link {name}: {verdict}")
+                    if verdict.startswith(("link failed", "not", ".text", "OVER")):
+                        failed.append(f"link {name}")
     if failed:
         raise SystemExit("aarch64 services: " + ", ".join(failed))
     print("aarch64 services: all compiled")

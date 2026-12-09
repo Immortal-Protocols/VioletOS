@@ -183,8 +183,9 @@ fn cut_everywhere(blocks: usize, inodes: u32, slots: u32, fault: u8, work: impl 
     mark(&mut fs);
     let base = disk.0.borrow().base.clone();
     let log = std::mem::take(&mut disk.0.borrow_mut().log);
-    let mut failure = None;
-    let mut extra = 0;
+    let failure = std::sync::Mutex::new(None::<String>);
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let extra = std::sync::atomic::AtomicUsize::new(0);
     let verify = |cut: usize, image: Vec<u8>| -> Result<(), String> {
         let done = states.iter().skip(1).filter(|s| s.0 < cut).count();
         {
@@ -211,26 +212,30 @@ fn cut_everywhere(blocks: usize, inodes: u32, slots: u32, fault: u8, work: impl 
             Ok(())
         }
     };
-    let images = sweep(&base, &log, |cut, image| {
-        if failure.is_some() {
+    let images = sweep_par(&base, &log, |cut, image| {
+        if failed.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
         let mut r = Ok(());
         if cut % (if seeds() > 2 { 31 } else { 61 }) == 0 {
             cut_during_recovery(image.clone(), &mut |image| {
-                extra += 1;
+                extra.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if r.is_ok() {
                     r = verify(cut, image).map_err(|e| format!("{e} (after a second cut, during recovery)"));
                 }
             });
         }
         if let Err(e) = r.and_then(|_| verify(cut, image)) {
-            failure = Some(format!("cut at device operation {cut} of {}: {e}", log.len()));
+            let mut guard = failure.lock().unwrap();
+            if guard.is_none() {
+                *guard = Some(format!("cut at device operation {cut} of {}: {e}", log.len()));
+            }
+            failed.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     });
-    match failure {
+    match failure.into_inner().unwrap() {
         Some(e) => Err(e),
-        None => Ok(images + extra),
+        None => Ok(images + extra.into_inner()),
     }
 }
 
@@ -377,8 +382,8 @@ fn power_cut_during_operations_that_span_transactions() {
     fs.commit().unwrap();
     let base = disk.0.borrow().base.clone();
     let log = std::mem::take(&mut disk.0.borrow_mut().log);
-    let mut sizes = std::collections::BTreeSet::new();
-    let mut verify = |cut: usize, image: Vec<u8>| {
+    let sizes = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let verify = |cut: usize, image: Vec<u8>| {
         let disk = TestDisk::from_image(image);
         let mut fs = open(&disk);
         fs.mount().unwrap_or_else(|e| panic!("cut {cut}: mount {e:?} line {}", fs.why));
@@ -387,7 +392,7 @@ fn power_cut_during_operations_that_span_transactions() {
             Ok(f) => {
                 let data = slurp(&mut fs, f).unwrap();
                 assert!(data[..] == whole[..data.len()], "cut {cut}: not a prefix of what was written");
-                sizes.insert(data.len());
+                sizes.lock().unwrap().insert(data.len());
                 // Whatever the size, no block is held past it.
                 assert_eq!(fs.usage(4).unwrap().blocks as usize, data.len().div_ceil(4096) + (data.len() > 12 * 4096) as usize, "cut {cut}");
                 if cut > written && cut <= truncated {
@@ -404,24 +409,26 @@ fn power_cut_during_operations_that_span_transactions() {
             Err(e) => panic!("cut {cut}: {e:?}"),
         }
     };
-    let mut extra = 0;
-    let images = extra_images(&base, &log, &mut verify, &mut extra);
+    let images = extra_images(&base, &log, &verify);
+    let sizes = sizes.into_inner().unwrap();
     assert!(sizes.len() > 40, "{} sizes", sizes.len());
     println!("{images} power-cut images, {} distinct sizes of the big file", sizes.len());
 }
 
 /// The sweep, and at some cuts a second cut while mount finishes the big
 /// delete or truncate (which itself takes several transactions).
-fn extra_images(base: &[u8], log: &[Op], verify: &mut dyn FnMut(usize, Vec<u8>), extra: &mut usize) -> usize {
-    sweep(base, log, |cut, image| {
+fn extra_images(base: &[u8], log: &[Op], verify: &(impl Fn(usize, Vec<u8>) + Sync)) -> usize {
+    let extra = std::sync::atomic::AtomicUsize::new(0);
+    let base_images = sweep_par(base, log, |cut, image| {
         if cut % (if seeds() > 2 { 43 } else { 97 }) == 0 {
             cut_during_recovery(image.clone(), &mut |image| {
-                *extra += 1;
-                verify(cut, image)
+                extra.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                verify(cut, image);
             });
         }
-        verify(cut, image)
-    }) + *extra
+        verify(cut, image);
+    });
+    base_images + extra.into_inner()
 }
 
 // ---- a model to compare against ----
@@ -897,7 +904,7 @@ fn allocation_goes_round_the_volume_and_free_blocks_are_discarded() {
 /// again: mount would replay a transaction it had rolled back. Cut during
 /// `first`, mount, run `second` and cut again at every write: the tree is
 /// always what the first recovery showed or what `second` made of it.
-fn cut_twice(first: &dyn Fn(&mut F), second: &dyn Fn(&mut F)) -> Result<(usize, usize), String> {
+fn cut_twice(first: &dyn Fn(&mut F), second: &(dyn Fn(&mut F) + Sync)) -> Result<(usize, usize), String> {
     let (mut fs, disk) = fresh(48, 31, 16);
     let f = fs.create(ROOT, b"f", S_FILE | 0o600, 1).unwrap();
     fs.write(f, 0, &pat(1, 0, 4096)).unwrap();
@@ -907,10 +914,11 @@ fn cut_twice(first: &dyn Fn(&mut F), second: &dyn Fn(&mut F)) -> Result<(usize, 
     fs.commit().unwrap();
     let base = disk.0.borrow().base.clone();
     let log = std::mem::take(&mut disk.0.borrow_mut().log);
-    let mut failure = None;
-    let mut images2 = 0;
-    let images = sweep(&base, &log, |cut, image| {
-        if failure.is_some() {
+    let failure = std::sync::Mutex::new(None::<String>);
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let images2 = std::sync::atomic::AtomicUsize::new(0);
+    let images = sweep_par(&base, &log, |cut, image| {
+        if failed.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
         let disk = TestDisk::from_image(image);
@@ -923,8 +931,8 @@ fn cut_twice(first: &dyn Fn(&mut F), second: &dyn Fn(&mut F)) -> Result<(usize, 
         let after = dump(&mut fs).unwrap();
         let base = disk.0.borrow().base.clone();
         let log = std::mem::take(&mut disk.0.borrow_mut().log);
-        images2 += sweep(&base, &log, |cut2, image| {
-            if failure.is_some() {
+        let n2 = sweep(&base, &log, |cut2, image| {
+            if failed.load(std::sync::atomic::Ordering::Relaxed) {
                 return;
             }
             let disk = TestDisk::from_image(image);
@@ -932,14 +940,27 @@ fn cut_twice(first: &dyn Fn(&mut F), second: &dyn Fn(&mut F)) -> Result<(usize, 
             let r = fs.mount().map_err(|e| format!("mount: {e:?}")).and_then(|_| fsck(&mut fs)).and_then(|_| dump(&mut fs).map_err(|e| format!("{e:?}")));
             match r {
                 Ok(tree) if tree == before || tree == after => {}
-                Ok(_) => failure = Some(format!("cuts at {cut} then {cut2}: the tree is neither what the first recovery showed nor what the second transaction made")),
-                Err(e) => failure = Some(format!("cuts at {cut} then {cut2}: {e}")),
+                Ok(_) => {
+                    let mut guard = failure.lock().unwrap();
+                    if guard.is_none() {
+                        *guard = Some(format!("cuts at {cut} then {cut2}: the tree is neither what the first recovery showed nor what the second transaction made"));
+                    }
+                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                Err(e) => {
+                    let mut guard = failure.lock().unwrap();
+                    if guard.is_none() {
+                        *guard = Some(format!("cuts at {cut} then {cut2}: {e}"));
+                    }
+                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
             }
         });
+        images2.fetch_add(n2, std::sync::atomic::Ordering::Relaxed);
     });
-    match failure {
+    match failure.into_inner().unwrap() {
         Some(e) => Err(e),
-        None => Ok((images, images2)),
+        None => Ok((images, images2.into_inner())),
     }
 }
 

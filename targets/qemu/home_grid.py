@@ -1,13 +1,19 @@
 """Tap locations for the vertical Faceplate bento Home, in output pixels."""
 
-ORDER = ["music", "locomo", "music", "recorder", "calculator", "compass", "notes", "maps",
+ORDER = ["music", "locomo", "recorder", "calculator", "compass", "notes", "maps",
          "arcade", "chess", "meld", "health", "pixels",
          "violet-repos", "store", "settings", "community", "ladybird", "missions"]
 STEP, LEFT, TOP, SEAM = 170, 24, 80, 8
 
+ON_HOME = {
+    "music", "locomo", "recorder", "calculator", "compass", "notes",
+    "faceplate-notes", "maps", "arcade", "health", "pixels", "store",
+    "violet-repos", "settings", "missions", "abi64", "sounds",
+}
+GAMES = {"chess", "meld", "hypernova", "moonlander", "orbit", "stack", "bastion", "skybreak", "violetcity"}
 
-def titled(cpio):
-    """The names in the image's apps/.home, in order."""
+
+def _cpio_file(cpio, target):
     at = 0
     while cpio[at:at + 6] == b"070701":
         size, namesize = int(cpio[at + 54:at + 62], 16), int(cpio[at + 94:at + 102], 16)
@@ -15,15 +21,26 @@ def titled(cpio):
         data = (at + 110 + namesize + 3) & ~3
         if name == "TRAILER!!!":
             break
-        if name == "apps/.home":
-            return [l.split("\t")[0] for l in cpio[data:data + size].decode().splitlines() if "\t" in l]
+        if name == target:
+            return cpio[data:data + size].decode()
         at = (data + size + 3) & ~3
-    return []
+    return ""
 
 
-def apps(cpio):
-    """Home's apps in its order (ui.rs `apps`): built-in order then installed;
-    hides the system Agent and internal apps, and prefers `music` over `locomo`."""
+def titled(cpio):
+    """The names in the image's apps/.home, in order."""
+    text = _cpio_file(cpio, "apps/.home")
+    return [l.split("\t")[0] for l in text.splitlines() if "\t" in l]
+
+
+def manifests(cpio):
+    """Built-in image app names (`@<name>` headers) from apps/.manifests."""
+    text = _cpio_file(cpio, "apps/.manifests")
+    return {l[1:].strip() for l in text.splitlines() if l.startswith("@") and l[1:].strip()}
+
+
+def _ui_apps(cpio):
+    """Home's installed apps in ui.rs::apps order (unique, prefers music/store)."""
     listed = []
     seen = set()
     for n in titled(cpio):
@@ -39,12 +56,17 @@ def apps(cpio):
     return [n for n in ORDER if n in listed] + [n for n in listed if n not in ORDER]
 
 
+def apps(cpio):
+    """Visible tiles on Home matching edit.rs::Layout::visible_on on phone."""
+    image = manifests(cpio) | {"community"}
+    visible = [n for n in _ui_apps(cpio)
+               if n not in GAMES and (n not in image or n in ON_HOME)]
+    return visible + ["suggest-community"]
+
+
 def fresh_phone_apps(cpio):
-    """Tiles on Home before any installs or edits (home/src/edit.rs)."""
-    core = {"music", "locomo", "recorder", "calculator", "compass", "notes",
-            "faceplate-notes", "maps", "arcade", "health", "pixels", "store",
-            "violet-repos", "settings", "missions"}
-    return [n for n in apps(cpio) if n in core] + ["suggest-community"]
+    """Tiles on Home before any installs or edits (home/src/edit.rs::visible_on)."""
+    return apps(cpio)
 
 
 def _phone_size(i, n):
@@ -128,38 +150,52 @@ def leave_to_home(press=lambda: tap(100, 113), timeout=10):
     until("back on Home", lambda: home_shown() > n, timeout)
 HOME_SCROLL_LIMIT = int(_os.environ.get("HOME_SCROLL_LIMIT", "0"))
 _home_scroll = 0
-def _drag(y0, y1):
+def _drag(y0, y1, settle=0.11):
     import time as _t
     x = 360
-    for k in range(9):
-        y = y0 + (y1 - y0) * k // 8
-        _os.write(1, bytes([9, x >> 4, y >> 4, ((x & 15) << 4) | (y & 15), 1, 1]))
-        _t.sleep(.05)
+    pkt = lambda yy: bytes([9, x >> 4, yy >> 4, ((x & 15) << 4) | (yy & 15), 1, 1])
+    for k in range(7):
+        _os.write(1, pkt(y0 + (y1 - y0) * k // 6))
+        _t.sleep(.03)
+    # Wait past Scroller::STALE_US (40ms) with a stationary repeat at y1 so guest stalls
+    # (~160ms max poll gap under warm app startup) never leave non-zero fling velocity.
+    _t.sleep(.08)
+    _os.write(1, pkt(y1))
+    _t.sleep(settle)
     _os.write(1, bytes(6))
-    _t.sleep(.3)
+    _t.sleep(.03)
 _settings_at_bottom = False
 def settings_open(label):
     global _settings_at_bottom
     import time as _t
-    # Geometry of the Faceplate Settings root page, in scanout pixels (max_scroll = 1068).
-    centers = {"Wi-Fi": 388, "Bluetooth": 518, "Applications": 1014,
-               "Phone Link": 1894, "Passcode": 2036, "Date & Time": 2166, "Updates": 2308}
+    # Geometry of the Faceplate Settings root page, in scanout pixels (ROW_MD = 112, GAP = 48, max_scroll = 1088).
+    centers = {"Wi-Fi": 400, "Bluetooth": 512, "Applications": 1008,
+               "Phone Link": 1888, "Passcode": 2048, "Date & Time": 2160, "Updates": 2320}
     y = centers[label]
     if y >= 1450:
         if not _settings_at_bottom:
-            _drag(1250, 400)
-            _drag(1250, 400)
-            _t.sleep(1.5)
+            _drag(1200, 646)
+            _drag(1200, 646)
+            _t.sleep(0.15)
             _settings_at_bottom = True
         y -= 1068
     elif _settings_at_bottom:
-        _drag(450, 1300)
-        _drag(450, 1300)
-        _t.sleep(1.5)
+        _drag(450, 1004)
+        _drag(450, 1004)
+        _t.sleep(0.15)
         _settings_at_bottom = False
     tap(360, y)
+_home_setup_settled = False
+_home_opened_app = False
+_home_shown_seen = 0
+def cancel_home_open():
+    """Clear the pending app-open flag when a tile tap did not leave Home."""
+    global _home_opened_app
+    _home_opened_app = False
+
+
 def open_icon(name):
-    global _home_scroll
+    global _home_scroll, _home_setup_settled, _home_opened_app, _home_shown_seen
     if name == "agent":
         import time as _t
         open_icon("settings")
@@ -170,12 +206,35 @@ def open_icon(name):
         return
     if name not in HOME_ICONS:
         fail(f"{name} is not on Home")
+    if _home_opened_app:
+        # When an app closes back to Home, focus_gained() -> home.arrange() clamps
+        # home.scroll to Bento's setup-less max_scroll() (HOME_SCROLL_LIMIT + 32).
+        import time as _t
+        until("Home back in front", lambda: home_shown() > _home_shown_seen, 15)
+        _t.sleep(.05)
+        _home_scroll = min(_home_scroll, HOME_SCROLL_LIMIT + 32)
+        _home_opened_app = False
     x, y = HOME_ICONS[name]
-    wanted = min(HOME_SCROLL_LIMIT, max(0, y - 800))
+    limit = HOME_SCROLL_LIMIT + (356 if y - HOME_SCROLL_LIMIT >= 1220 else 0)
+    wanted = min(limit, max(0, y - 800))
+    if wanted > HOME_SCROLL_LIMIT and not _home_setup_settled:
+        # Home's initial status() runs before wifi is ready, so Setup::Wifi (and its
+        # +356px SETUP_CLEARANCE) activates on the first STATUS_PERIOD (2s) refresh.
+        import time as _t
+        until("Wi-Fi ready for Home", lambda: "wifi: ready" in everything(), 15)
+        _t.sleep(2.3)
+        _home_setup_settled = True
+    # Home's Scroller::moved absorbs gesture::SLOP (10 logical = 20 output px) before scrolling.
+    SLOP_PX = 20
     while abs(wanted - _home_scroll) >= 20:
-        step = max(-500, min(500, wanted - _home_scroll))
-        _drag(900, 900-step)
+        step = max(-480, min(480, wanted - _home_scroll))
+        if step > 0:
+            _drag(900, 900 - (step + SLOP_PX))
+        else:
+            _drag(400, 400 + (-step + SLOP_PX))
         _home_scroll += step
+    _home_shown_seen = home_shown()
+    _home_opened_app = True
     tap(x, y - _home_scroll)
 '''
 

@@ -19,3 +19,10 @@ panic = "abort"
 
 [profile.release.package.violet]
 opt-level = 3
+
+[profile.host-test]
+inherits = "release"
+opt-level = 1
+lto = false
+codegen-units = 16
+strip = false

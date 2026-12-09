@@ -1,6 +1,6 @@
 # Notes for coding agents
 
-Start with [README.md](README.md): how to build, run and test, the architecture, and where to change the code.
+Start with [README.md](README.md): how to build, run and test, the architecture, and where to change the code. For how customer release handsets (`VIOLET_RELEASE=1`, Key ID 1) transition to/from local developer builds (`VIOLET_RELEASE=0`, Key ID 2) and OTA channels, read [docs/developing-on-your-violet.md](docs/developing-on-your-violet.md).
 
 - **Keep CI under 5 minutes.** CI runs only `make test-unit` and `make test-ci` (one QEMU test, two boots). Don't add QEMU suites to `test-ci` or new jobs to `.github/workflows/ci.yml`. If CI must cover something, extend an existing test or add a host test that takes seconds. Leave apps CI doesn't need out of its build (`VIOLET_OPEN_SKIP`).
 - **Keep the local loop under 10 minutes.** `make test-local` is the loop: `test-unit`, `test-system` (the AArch64 end-to-end test), `test-ci` (on the AArch64 image) and `test-system32` (the 32-bit end-to-end test, two boots); 362 s measured as one command (November 28, 2026, with all the architecture-gap work merged, the AArch64 boot on four QEMU cores). Run it before pushing.
