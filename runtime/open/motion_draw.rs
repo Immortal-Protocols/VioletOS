@@ -115,6 +115,18 @@ fn between(d: i32, src: i32, rw: i32) -> (usize, u32) {
     (i as usize, w)
 }
 
+/// `between` for rows: the window's row `d` falls in the frame's rows by the same scale as its
+/// columns (the window is the app at one scale), up to its last row but one (`src_h` − 2). (9
+/// December: rows were held at the frame's width, 718: the lower half of every window drawn
+/// between pixels repeated one row of the app, a grey box with two lines down it on the phone.)
+#[inline(always)]
+fn between_rows(d: i32, src_w: i32, rw: i32, src_h: i32) -> (usize, u32) {
+    let f = ((2 * d + 1) as i64 * src_w as i64 * 128 / rw as i64 - 128).max(0) as i32;
+    let i = (f >> 8).min(src_h - 2);
+    let w = if f >> 8 > src_h - 2 { 255 } else { (f & 255) as u32 };
+    (i as usize, w)
+}
+
 /// A pixel with `keep` 32nds of its light (0xff alpha).
 #[inline(always)]
 pub fn dim(px: u32, keep: u32) -> u32 {
@@ -439,8 +451,7 @@ pub fn draw<A: Frame + ?Sized, B: Frame + ?Sized>(
         }
         // The two rows the window's row falls between, mixed by how far it lies toward the
         // second, over the columns sampled only (from the first to one past the last).
-        let (sy, wy) = between(y - r.y, src_w, rw);
-        let (sy, wy) = if sy as i32 > src_h - 2 { ((src_h - 2) as usize, 255) } else { (sy, wy) };
+        let (sy, wy) = between_rows(y - r.y, src_w, rw, src_h);
         if smooth && cover < 256 {
             let (a0, a1) = (span0, span1);
             // rows sy and sy + 1 in `rows`, each read at most once while it is needed
@@ -574,7 +585,7 @@ mod tests {
                     if inside {
                         // between the four pixels round where its middle falls
                         let (sx, wx) = between(x - rect.x, W as i32, rect.w);
-                        let (sy, wy) = between(y - rect.y, W as i32, rect.w);
+                        let (sy, wy) = between_rows(y - rect.y, W as i32, rect.w, H as i32);
                         let a = |c: usize, r: usize| app[r * W + c];
                         let left = mix(a(sx, sy), a(sx, sy + 1), wy);
                         let right = mix(a(sx + 1, sy), a(sx + 1, sy + 1), wy);

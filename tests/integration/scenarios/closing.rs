@@ -45,8 +45,14 @@ fn home() -> Vec<u32> {
     px
 }
 
+/// The app: its foot (the last tenth of its rows) all red 0xFF, every other row's red under 0x80.
 fn app() -> Vec<u32> {
-    (0..W * H).map(|i| 0xff00_0000 | (((i * 31) & 0xff) as u32) << 16 | (((i / W * 3) & 0xff) as u32) << 8 | APP_BLUE).collect()
+    (0..W * H)
+        .map(|i| {
+            let red = if i / W >= H * 9 / 10 { 0xff } else { ((i * 31) & 0x7f) as u32 };
+            0xff00_0000 | red << 16 | (((i / W * 3) & 0xff) as u32) << 8 | APP_BLUE
+        })
+        .collect()
 }
 
 /// One frame as render_motion draws it (Display's band rows are its own: none here).
@@ -114,6 +120,16 @@ fn check(dst: &[u32], plan: &Plan, home: &[u32], tile: Tile, what: &str) {
             assert_eq!(px & 0xff, 0x55, "{what}: the face and the app over each other at {x},{y}: {px:08x} ({} {})", plan.cover, plain_of(plan));
         }
     }
+    // the whole app shown (the window the glass's shape): its foot at the window's foot, every row
+    // of it there, none held at another (9 December: rows were held at the frame's width, a grey
+    // box with two lines down the window's lower half on the phone)
+    if plan.cover == 0 && plan.plain == 0 && (r.h * W as i32 - r.w * H as i32).abs() <= 2 * W as i32 && r.h >= 60 {
+        let row = (r.y + r.h - 3).clamp(0, H as i32 - 1) as usize;
+        let mid = (r.x + r.w / 2).clamp(0, W as i32 - 1) as usize;
+        assert!((dst[row * W + mid] >> 16) & 0xff >= 0xe0, "{what}: the app's foot at the window's foot: {:08x} (window {r:?})", dst[row * W + mid]);
+        let above = (r.y + r.h * 8 / 10).clamp(0, H as i32 - 1) as usize;
+        assert!((dst[above * W + mid] >> 16) & 0xff < 0xa0, "{what}: the app's rows above its foot: {:08x} (window {r:?})", dst[above * W + mid]);
+    }
     // the app under the face only while the face comes (closeToTile.face: the app whole under it
     // until it is 0.9 there, gone with it), never the face under the app
     let app_share = 256 - plan.cover - plan.plain;
@@ -140,6 +156,8 @@ fn swipe(tile: Tile, steps: u64, stride: i32, what: &str) -> usize {
     let mut frames = 0;
     for k in 1..=steps {
         m.moved(360, 1590 - k as i32 * stride, k * frame);
+        // (as device.rs motion_tick: the window drawn where the finger is at the refresh)
+        m.advance(k * frame);
         let plan = compose(&mut dst, &m, &app, &home);
         check(&dst, &plan, &home, tile, &format!("{what}: held, frame {k}"));
         frames += 1;
@@ -322,6 +340,7 @@ fn close_frames_for_the_eye() {
     }
     for k in 1..=12u64 {
         m.moved(360, 1590 - k as i32 * 45, k * frame);
+        m.advance(k * frame);
         compose(&mut dst, &m, &app, &home);
         n += 1;
         say(&m, n);
