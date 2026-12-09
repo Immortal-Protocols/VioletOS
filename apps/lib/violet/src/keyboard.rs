@@ -528,6 +528,8 @@ impl Keyboard {
         // grey one (#C8C8C8, keys in the tiles' #F0F0F0, function keys #D4D4D4): both as the design draws them
         // (owner-agent-typing, owner-keyboard)
         let under_agent = !grey;
+        // (the dark keyboard: asked for, `draw_dark`, under the agent's screen)
+        let asked_dark = opposite;
         let opposite = opposite && !studio;
         let (ground, boxes) = if opposite { (&look.opposite_part, &look.opposite_part) } else { (&look.boxes, &look.boxes) };
         #[cfg(all(target_os = "macos", violet_mac_host))]
@@ -543,8 +545,10 @@ impl Keyboard {
         // are concentric
         let top = TOP + (drop * fp::SCALE) as i32;
         let r = TRAY_CORNER;
-        let _ = under_agent;
-        let tray = if studio { 0xFFE8E8E8 } else { ground.recess }; // (as the design renders it: owner-wifi-password's tray rgb 232)
+        // (9 Dec, night, the owner: "on the agent screen the keyboard should have a darker tone, because the
+        // agent is dark"; faceplate a9811ff) under the agent's screen, the iPhone's dark keyboard
+        let dark = studio && asked_dark;
+        let tray = if dark { DARK.tray } else if studio { 0xFFE8E8E8 } else { ground.recess }; // (as the design renders it: owner-wifi-password's tray rgb 232)
         c.round_rect(Rect::new(0, top, W as i32, top + 2 * r), r as f32, tray);
         c.fill(Rect::new(0, top + r, W as i32, c.bounds().y1), tray);
         let upper = self.page == Page::Letters && self.shift != Shift::Off;
@@ -557,11 +561,16 @@ impl Keyboard {
             let function = !matches!(key, Key::Char(_) | Key::Space);
             let bg = if studio {
                 // (9 Dec) the iPhone's: every key white on the grey tray, pressed #D4D4D4, the one black key
-                match (strong, down) {
-                    (true, true) => 0xFF424242,
-                    (true, false) => 0xFF1C1C1C, // (the design's black key renders rgb 28)
-                    (false, true) => 0xFFD4D4D4,
-                    (false, false) => 0xFFFFFFFF,
+                match (strong, down, dark) {
+                    (true, true, true) => 0xFFD4D4D4,
+                    (true, false, true) => 0xFFFFFFFF,
+                    (false, true, true) => DARK.pressed,
+                    (false, false, true) if function => DARK.function,
+                    (false, false, true) => DARK.key,
+                    (true, true, _) => 0xFF424242,
+                    (true, false, _) => 0xFF1C1C1C, // (the design's black key renders rgb 28)
+                    (false, true, _) => 0xFFD4D4D4,
+                    (false, false, _) => 0xFFFFFFFF,
                 }
             } else {
                 match (strong, function, down) {
@@ -575,7 +584,7 @@ impl Keyboard {
                     _ => boxes.key,
                 }
             };
-            let ink = if studio { if strong { 0xFFFFFFFF } else { 0xFF0F0F0F } } else if strong { ground.on_strong } else if function && down { boxes.on_level } else { boxes.ink_1 };
+            let ink = if dark { if strong { 0xFF000000 } else { 0xFFFFFFFF } } else if studio { if strong { 0xFFFFFFFF } else { 0xFF0F0F0F } } else if strong { ground.on_strong } else if function && down { boxes.on_level } else { boxes.ink_1 };
             // a pressed key is drawn a little smaller and is still the same target
             let k = if down && !studio { 0.94 } else { 1.0 }; // (Studio: no shrink, the callout says it)
             c.round_rect(fp::bounds(x + w * (1.0 - k) / 2.0, y + h * (1.0 - k) / 2.0, w * k, h * k), CORNER * fp::SCALE, bg);
@@ -615,7 +624,7 @@ impl Keyboard {
             if studio {
                 if let (Some(&(_, x, y, w, h)), Key::Char(ch)) = (all.iter().find(|k| k.0 == key), key) {
                     let text = if upper { ch.to_ascii_uppercase().to_string() } else { ch.to_string() };
-                    balloon(c, fonts, x, y + drop, w, h, &text);
+                    balloon(c, fonts, x, y + drop, w, h, &text, studio && asked_dark);
                 }
                 c.set_shift_y(shift);
                 return;
@@ -670,13 +679,18 @@ fn delete_glyph(c: &mut Canvas, mx: f32, my: f32, ink: crate::canvas::Color) {
 /// The callout joined to its key (faceplate keyboard.js `.balloon`): one white shape, the key, a neck
 /// that flares out of its top over `NECK`, and the head above it with the letter large; a soft shadow
 /// round it. Keys at the edges lean their head inward.
-fn balloon(c: &mut Canvas, fonts: &Typography, kx: f32, ky: f32, kw: f32, kh: f32, text: &str) {
+/// (9 Dec, night) The iPhone's dark keyboard under the agent's screen (faceplate a9811ff).
+struct Dark { tray: u32, key: u32, function: u32, pressed: u32 }
+const DARK: Dark = Dark { tray: 0xFF1C1C1E, key: 0xFF4A4A4C, function: 0xFF333335, pressed: 0xFF6C6C6E };
+
+fn balloon(c: &mut Canvas, fonts: &Typography, kx: f32, ky: f32, kw: f32, kh: f32, text: &str, dark: bool) {
     let s = fp::SCALE;
     let (bw, bh) = BALLOON;
     let hx = (kx + kw / 2.0 - bw / 2.0).clamp(EDGE, device::HANDSET.width - EDGE - bw);
     let hb = ky - NECK;
     let ht = hb - bh;
-    let white = 0xFFFFFFFFu32;
+    // (under the agent's dark screen the callout is the dark keyboard's pressed grey, its letter white)
+    let white = if dark { DARK.pressed } else { 0xFFFFFFFFu32 };
     // (9 Dec, the owner: "the keyboard has this weird grey box around the typing thing") the shadow
     // only round the head, as soft as the browser's drop-shadow: one device px at a time out to 5 px,
     // each a little fainter, so no edge of it can be seen (the key's own part casts none)
@@ -702,7 +716,7 @@ fn balloon(c: &mut Canvas, fonts: &Typography, kx: f32, ky: f32, kw: f32, kh: f3
         c.blend(ri, y, white, r - ri as f32);
     }
     let style = fp::Style { mono: false, size: BALLOON_LETTER, line: 40.0, weight: 400, tracking_em: 0.0, uppercase: false };
-    fonts.label_mid(c, style, text, hx, hx + bw, ht + (bh - style.line) / 2.0 - 1.0, 0xFF000000);
+    fonts.label_mid(c, style, text, hx, hx + bw, ht + (bh - style.line) / 2.0 - 1.0, if dark { 0xFFFFFFFF } else { 0xFF000000 });
 }
 
 #[cfg(test)]

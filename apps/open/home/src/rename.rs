@@ -182,7 +182,8 @@ impl Rename {
         if self.keyboard.in_view() {
             // (the light dress, #E8E8E8 with white keys, as the reference has it under this sheet:
             // the keyboard's `draw_dark` is that dress in Studio)
-            self.keyboard.draw_dark(c, fonts);
+            // (Studio: the rename card is white, its keyboard the light one; the dark one is the agent's)
+            if violet::faceplate::studio::on() { self.keyboard.draw(c, fonts) } else { self.keyboard.draw_dark(c, fonts) }
         }
         c.reset_clip();
     }
