@@ -513,7 +513,7 @@ impl Home {
     /// tiles go into the page there) to the bottom of the glass: 16 of padding, the line 14/20,
     /// 12, the key 63 high, 24 under it.
     const SETUP_KEY_H: f32 = 63.0;
-    const SETUP_UNDER: f32 = 24.0;
+    const SETUP_UNDER: f32 = 12.0; // (9 Dec, interactions.foot: 12 under, as at its sides)
     const SETUP_GAP: f32 = 12.0;
     const SETUP_FADE: f32 = 16.0;
 
@@ -1704,8 +1704,9 @@ mod tests {
         let _look = violet::faceplate::look::hold_worn();
         violet::faceplate::look::wear(violet::faceplate::look::settings_from(violet::faceplate::look::PHONE_BASE));
         assert!(fp::studio::on());
-        assert_eq!(Home::setup_button_rect(), fp::bounds(12.0, 713.0, 336.0, 63.0));
-        assert_eq!(Home::setup_card_rect(), fp::bounds(0.0, 665.0, 360.0, 135.0));
+        // (9 Dec, interactions.foot: the key 12 over the foot, as at its sides; it stood 24 over it)
+        assert_eq!(Home::setup_button_rect(), fp::bounds(12.0, 725.0, 336.0, 63.0));
+        assert_eq!(Home::setup_card_rect(), fp::bounds(0.0, 677.0, 360.0, 123.0));
         assert_eq!(Home::setup_clearance(), 104.0);
         let mut s = crate::pull::tests::state();
         s.setup = crate::ui::Setup::Wifi;
