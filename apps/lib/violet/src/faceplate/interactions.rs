@@ -2167,6 +2167,38 @@ pub mod agent_key {
         pub const SIDE: f32 = 12.0;
         pub const RING: f32 = 30.0;
     }
+    pub mod motion {
+        #[allow(unused_imports)]
+        use super::*;
+        pub const MORPH: [f32; 2] = [0.512, 0.816];
+        pub const LINE: [f32; 2] = [0.512, 1.0];
+        pub mod words {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const OUT: [f32; 2] = [0.2, 1.0];
+            pub const IN: [f32; 2] = [0.6, 1.0];
+            pub const DELAY: f32 = 0.1;
+            pub const SQUISH: f32 = 0.9;
+        }
+        pub mod press {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const TOWARD: f32 = 1.157;
+            pub const ISLAND: f32 = 125.3;
+            pub const OUT: [f32; 3] = [0.525, 0.85, 0.2];
+            pub const BACK: [f32; 2] = [0.5, 1.0];
+            pub const TAP: f32 = 0.12;
+            pub const SETTLE: f32 = 1.2;
+        }
+        pub mod open {
+            #[allow(unused_imports)]
+            use super::*;
+            pub const SPRING: [f32; 2] = [0.35, 1.0];
+            pub const FACE: [f32; 2] = [0.2, 0.7];
+            pub const REVEAL: [f32; 2] = [0.3, 1.0];
+        }
+        pub const HOLD: f32 = 0.42;
+    }
 }
 pub mod hold_menu {
     #[allow(unused_imports)]

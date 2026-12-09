@@ -1488,6 +1488,12 @@ fn main() {
                 // was a flash)
                 if home.editing || caught || pull.is_some() {s.pressed=None;continue;}
                 s.pressed = home.hit_with(&s, e.x, e.y);
+                // (9 Dec) the agent's key (or the bar's microphone) pressed: it grows as the
+                // island does under a finger and settles back when it is let go (key.rs `pulse_at`)
+                if let Some(l) = home.key_layout(&s).filter(|_| matches!(s.pressed, Some(ui::AGENT_KEY) | Some(ui::AGENT_MIC))) {
+                    let (part, width) = if s.pressed == Some(ui::AGENT_MIC) { (key::Press::Mic, l.mic.map_or(40.0, |m| m.2)) } else { (key::Press::Key, l.key.2) };
+                    home.key_motion.press(part, width, violet::frame::time());
+                }
                 if let Some(i) = s.pressed.filter(|&i| i < s.apps.len() && !home.searching) {
                     // pressed: the tile goes down on the press spring (press.rs); a tile still
                     // taking its landing hands over its size and the way it is going
@@ -1877,6 +1883,8 @@ fn main() {
                 continue;
             }
             Ok(e) if e.kind == TOUCH_UP => {
+                // (9 Dec) a press of the agent's key ends: its pulse settles back from where it is
+                home.key_motion.lift(violet::frame::time());
                 if let Some(d) = drag.as_ref() {
                     // let go: the tiles go on with the finger's speed (not when it pulled search)
                     let now = Instant::now();
@@ -2001,11 +2009,17 @@ fn main() {
                         continue;
                     }
                     // (9 Dec) the agent's key at Home's foot opens the agent (os/agentkey.js: haptic
-                    // commit), as the build on Home does
+                    // commit) out of the key itself: the runtime grows the agent's app from the
+                    // key's box as an app grows out of its tile (os/agentkey.js handOver, the
+                    // island launching its app)
                     if i == ui::AGENT_KEY {
                         violet::haptic("commit");
                         println!("home: agent key -> agent");
-                        if violet::sys("open /apps/agent") != "ok" {
+                        let command = home.key_layout(&s).map_or_else(|| "open /apps/agent".to_string(), |l| {
+                            let r = key::grown(&l, &home.key_motion, violet::frame::time());
+                            format!("open /apps/agent {} {} {} {}", r.x0, r.y0, r.width(), r.height())
+                        });
+                        if violet::sys(&command) != "ok" {
                             s.launch_error = Some("Couldn’t open Agent".into());
                         }
                         continue;
@@ -2236,6 +2250,25 @@ fn main() {
         }
         if !focused {
             continue;
+        }
+        // (9 Dec) the agent's key held (interactions.agentKey.motion.hold): it talks at once, as
+        // the bar's microphone does (unpaired, the agent's page asks to pair); let go, it opens
+        // nothing more
+        if s.pressed == Some(ui::AGENT_KEY) && home.key_motion.held(violet::frame::time()).is_some_and(|h| h >= key::HOLD) && drag.as_ref().is_none_or(|d| !d.moved) {
+            s.pressed = None;
+            violet::haptic("commit");
+            println!("home: agent key held -> talk");
+            match s.agent.phase {
+                ui::AgentPhase::Idle if !s.agent.paired && !s.shield.linked => {
+                    let _ = violet::sys("open /apps/agent");
+                }
+                ui::AgentPhase::Idle | ui::AgentPhase::Muted => {
+                    send_agent_cmd(&mut cmd_seq, "talk");
+                    s.agent.phase = ui::AgentPhase::Connecting;
+                }
+                _ => {}
+            }
+            home.key_motion.lift(violet::frame::time());
         }
         // Poll handset services on the worker, away from finger tracking.
         let long = !home.editing && !home.searching && hold.is_none() && renaming.is_none() && drag.as_ref().is_some_and(|d| !d.moved && d.tile.is_some() && d.began.elapsed()>=Duration::from_millis(violet::faceplate::tokens::gesture::LONG_PRESS as u64));
@@ -2797,8 +2830,16 @@ fn main() {
             // a build, an app built a moment ago), else its ring while it moves
             let says = home.key_stands(&s).then(|| key::doing(&s, Instant::now()));
             if says != key_said {
+                // what it says changed: it moves there from where it stands (key.rs `Motion`)
+                if let (Some(d), Some(form)) = (says.as_ref(), key::form()) {
+                    home.key_motion.go(form, d, &home.fonts, violet::frame::time());
+                }
                 key_said = says;
                 let r = key::area();
+                home.draw(&mut c, &fonts, &s, r);
+                dirty = dirty.union(r);
+            } else if let Some(r) = home.key_moving(&s) {
+                // while it moves (its width, its words, its line, its pulse): every frame
                 home.draw(&mut c, &fonts, &s, r);
                 dirty = dirty.union(r);
             } else if let Some(r) = home.changed_key(&s, before) {
