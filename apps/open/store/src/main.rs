@@ -464,6 +464,9 @@ struct Store {
     message: String,
     down: Option<Down>,
     pressed: Option<Target>,
+    /// What the finger in the list came down on, held back until it stays still or lifts
+    /// (9 Dec, the iOS audit: rows flashed grey at the start of every scroll; fp::scroll::Held).
+    held: fp::scroll::Held<Target>,
     /// How far each key that was touched has gone down: on the spring `press`, down under the
     /// finger and back after it (fp-button, gesture.js `pressable`), not in one frame.
     presses: parts::Presses,
@@ -539,6 +542,7 @@ impl Store {
             message: String::new(),
             down: None,
             pressed: None,
+            held: fp::scroll::Held::default(),
             presses: parts::Presses::default(),
             kb_on: false,
             sheet_open: false,
@@ -713,6 +717,7 @@ impl Store {
         self.fetching.retain(|k, _| self.downloading.contains_key(k));
         self.down = None;
         self.pressed = None;
+        self.held.cancel();
         // (a key held as the Store went behind, Ask the agent among them, is at rest when the
         // Store is seen again)
         self.presses.clear();
@@ -1392,6 +1397,11 @@ impl Store {
         let now = Instant::now();
         match kind {
             TOUCH_DOWN => {
+                // a quick tap still showing its press is acted on before this touch is taken
+                let overtaken = self.held.due(now, true);
+                if let Some(target) = overtaken {
+                    self.tap(target);
+                }
                 let target = self.hit(x, y);
                 // (in Studio a row is pressed too: its tile a step deeper)
                 self.pressed = (matches!(target, Target::RowKey(_) | Target::Build | Target::Add | Target::SheetKey | Target::Ask | Target::Dismiss | Target::PageBack | Target::PageGet | Target::PageAsk)
@@ -1406,6 +1416,9 @@ impl Store {
                 if busy {
                     self.pressed = None;
                 }
+                // what is in the list waits until the finger stays still or lifts, as it may be
+                // the start of a scroll; a key outside it is pressed at once
+                self.pressed = self.held.down(self.pressed, scrolls(target), now);
                 // the strong, accent and square keys are felt as they go down (fp-button)
                 if let Some(feel) = self.pressed.and_then(key_feel) {
                     fp::feel::haptic(feel);
@@ -1422,6 +1435,7 @@ impl Store {
                     caught = self.list.down(y, t_us, now);
                     if caught {
                         self.scroll = self.list.offset();
+                        self.held.cancel();
                         self.pressed = None;
                     }
                 }
@@ -1462,7 +1476,7 @@ impl Store {
                 let mut trail = springs::Tracker::default();
                 trail.start(t_us, x, y);
                 self.down = Some(Down { target, x, y, sheet: from, dragged: caught, ox: 0.0, resume, trail });
-                self.pressed.is_some() || caught
+                self.pressed.is_some() || caught || overtaken.is_some()
             }
             TOUCH_MOVE => {
                 let travel = self.sheet_travel();
@@ -1478,8 +1492,12 @@ impl Store {
                 }
                 let away = (x - down.x).hypot(y - down.y) > tokens::press::CANCEL_DISTANCE;
                 let mut redraw = false;
-                if (down.dragged || away) && self.pressed.take().is_some() {
-                    redraw = true;
+                if down.dragged || away {
+                    // (a press still held back is forgotten: a scroll presses nothing)
+                    self.held.cancel();
+                    if self.pressed.take().is_some() {
+                        redraw = true;
+                    }
                 }
                 if !down.dragged {
                     // only what scrolls under the finger keeps its samples (not the page's grip)
@@ -1527,6 +1545,16 @@ impl Store {
                 let Some(mut down) = self.down.take() else { return false };
                 down.trail.add(fp::scroll::stamp(self.stamp, now), x, y);
                 self.pressed = None;
+                // a tap lifted within the slop, its press still held back: shown now, for a
+                // flash, and acted on once it has been seen (`tick`)
+                let tapped = !down.dragged && (x - down.x).hypot(y - down.y) <= gesture::SLOP;
+                let flash = match tapped.then(|| self.held.lift(now)) {
+                    Some(fp::scroll::Lift::Flash(target)) => Some(target),
+                    _ => {
+                        self.held.cancel();
+                        None
+                    }
+                };
                 if !down.dragged {
                     // caught on its way and let go without moving it: it goes on where it was going
                     match (down.resume, down.target) {
@@ -1547,7 +1575,12 @@ impl Store {
                     page.list.up(fp::scroll::stamp(self.stamp, now), now);
                 }
                 if !down.dragged {
-                    if (x - down.x).hypot(y - down.y) <= gesture::SLOP {
+                    if let Some(target) = flash {
+                        self.pressed = Some(target);
+                        if let Some(feel) = key_feel(target) {
+                            fp::feel::haptic(feel);
+                        }
+                    } else if tapped {
                         self.tap(down.target);
                     }
                     return true;
@@ -1739,15 +1772,31 @@ impl Store {
 
     /// The keyboard's own time: delete repeats while it is held, the letter above the finger goes.
     fn tick(&mut self) -> bool {
+        // a finger still in the list for long enough shows its press; a quick tap whose press
+        // has been seen for its flash is acted on (fp::scroll::Held)
+        let now = Instant::now();
+        let mut held = false;
+        if let Some(target) = self.held.step(now) {
+            self.pressed = Some(target);
+            if let Some(feel) = key_feel(target) {
+                fp::feel::haptic(feel);
+            }
+            held = true;
+        }
+        if let Some(target) = self.held.due(now, false) {
+            self.pressed = None;
+            self.tap(target);
+            held = true;
+        }
         if self.typing.is_none() {
-            return false;
+            return held;
         }
         let (keys, redraw) = self.keyboard.tick();
         let typed = !keys.is_empty();
         for key in keys {
             self.input(key);
         }
-        typed || redraw
+        typed || redraw || held
     }
 
     fn wait(&self) -> Option<Duration> {
@@ -1756,7 +1805,9 @@ impl Store {
         // a notice that stands wakes the screen when it is time for it to go
         let notice = self.notice.as_ref().and_then(|(_, n)| n.due(now)).filter(|_| held_ms().is_none());
         let worker = (self.refreshing || !self.downloading.is_empty()).then_some(Duration::from_millis(60));
-        [keys, notice, worker].into_iter().flatten().min()
+        // a press held back in the list, or a quick tap waiting for its flash to be over
+        let held = self.held.wait(now);
+        [keys, notice, worker, held].into_iter().flatten().min()
     }
 
     // ---------------------------------------------------------------- drawing
@@ -2431,6 +2482,54 @@ mod tests {
     fn store() -> Store {
         wear(settings_from(&[]));
         Store { entries: catalogue::build("", ""), ..Store::new() }
+    }
+
+    /// (9 Dec, the iOS audit: rows flashed grey at the start of every scroll) In the list a
+    /// press waits as UIScrollView's does (a row's key here; in Studio the row too): a touch
+    /// that moves past the slop within 150 ms never draws it; a still touch shows it at 150 ms
+    /// and is acted on as it lifts; a quick tap shows it as it lifts and is handed back to be
+    /// acted on once the flash is over (`tick`). The key at the foot is pressed at once. (The
+    /// default look, as every test here wears it; nothing is fetched.)
+    #[test]
+    fn a_press_in_the_list_waits_for_the_finger_to_stay_still() {
+        let at = |v: f32| fp::px(v);
+        let (x, y) = (316.0, 250.0);
+        // a scroll: past the slop at 60 ms, nothing pressed before or after 150 ms
+        let mut s = store();
+        assert_eq!(s.hit(x, y), Target::RowKey(0));
+        s.touch(device::TOUCH_DOWN, at(x), at(y));
+        assert_eq!(s.pressed, None, "nothing on the touch-down");
+        std::thread::sleep(Duration::from_millis(60));
+        s.touch(device::TOUCH_MOVE, at(x), at(y - 16.0));
+        std::thread::sleep(Duration::from_millis(120));
+        s.tick();
+        assert_eq!(s.pressed, None, "a scroll presses nothing");
+        assert!(!s.held.pending());
+        // still: shown at 150 ms (a frame, and the loop wakes for it); let go, it is acted on then
+        let mut s = store();
+        s.touch(device::TOUCH_DOWN, at(x), at(y));
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!s.tick() && s.pressed.is_none(), "not yet at 100 ms");
+        assert!(s.wait().is_some_and(|w| w <= Duration::from_millis(50)), "the loop wakes for it");
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(s.tick(), "a frame for the press");
+        assert_eq!(s.pressed, Some(Target::RowKey(0)));
+        assert_eq!(s.held.lift(Instant::now()), fp::scroll::Lift::Now(Target::RowKey(0)), "a lift now acts at once");
+        // a quick tap: shown as it lifts, acted on once the flash is over
+        let mut s = store();
+        s.touch(device::TOUCH_DOWN, at(x), at(y));
+        s.touch(device::TOUCH_UP, at(x), at(y));
+        assert_eq!(s.pressed, Some(Target::RowKey(0)), "shown as it lifts");
+        assert!(s.fetching.is_empty(), "not acted on before its press is seen");
+        assert_eq!(s.held.due(Instant::now(), false), None);
+        assert!(s.wait().is_some_and(|w| w <= fp::scroll::FLASH));
+        std::thread::sleep(fp::scroll::FLASH + Duration::from_millis(5));
+        assert_eq!(s.held.due(Instant::now(), false), Some(Target::RowKey(0)), "then handed back to be acted on");
+        // the key at the foot is not in the list: pressed at once
+        let mut s = store();
+        let (ky, kh) = s.add_key();
+        s.touch(device::TOUCH_DOWN, at(180.0), at(ky + kh / 2.0));
+        assert_eq!(s.pressed, Some(Target::Add));
     }
 
     fn index(s: &Store, id: &str) -> usize {
