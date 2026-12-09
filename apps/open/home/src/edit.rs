@@ -313,7 +313,9 @@ pub fn on_home(name: &str) -> bool {
     )
 }
 pub fn protected(id: &str) -> bool {
-    matches!(id, "settings" | "store" | "violet-repos")
+    // (9 Dec, night, the owner: "Recorder should be a system app") Recorder stays on Home with Settings and
+    // the Store; it is in the image, so it cannot be uninstalled either (runtime: "a built-in app")
+    matches!(id, "settings" | "store" | "violet-repos" | "recorder")
 }
 pub fn open_suggestion(app: &App) -> bool {
     if app.name.starts_with(SUGGEST) {
