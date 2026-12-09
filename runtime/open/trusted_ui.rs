@@ -564,7 +564,12 @@ impl Runtime {
         if st().drop_top.is_none() {
             let is = |key, value| self.setting(key).is_some_and(|v| v.trim() == value) as u8;
             let keyed = self.setting("fp.agentKey").is_some_and(|v| !matches!(v.trim(), "" | "off")) as u8;
-            st().drop_top = Some(is("fp.agentDrop", "top") | is("fp.form", "studio") << 1 | keyed << 2);
+            // Studio's prompts: `fp.form` studio, or on the phone with no form set at all, where the
+            // applications draw Studio too (apps/lib/violet faceplate/look.rs PHONE_BASE). (9 Dec: the
+            // phone had no fp.form, its apps were Studio and its prompts were still the old ones)
+            let form = self.setting("fp.form");
+            let studio = form.as_deref().map_or(cfg!(band_over_app), |v| v.trim() == "studio") as u8;
+            st().drop_top = Some(is("fp.agentDrop", "top") | studio << 1 | keyed << 2);
         }
         // tail[7]: bit 0, the agent's liquid at the top edge (round 34); bit 1, Studio's prompts;
         // bit 2 (9 Dec), the agent's key stands at the foot of Home and Home is in front: the
@@ -921,7 +926,7 @@ impl Runtime {
 
     /// The app's name for the band and prompts: the image's title for an
     /// app from the boot image, its file name for anything installed (whose
-    /// title the installer chose). Upper case, at most 20 letters.
+    /// title the installer chose). At most 20 letters; upper case unless Studio's prompts are on.
     fn app_title(&self, i: usize) -> (String, bool) {
         let Some(a) = self.apps[i].as_ref() else { return (String::new(), false) };
         // The app's own name: an installed bundle runs as /apps/NAME/bin/....
@@ -929,7 +934,9 @@ impl Runtime {
         let installed = self.fs.from_layer(&a.path) || a.new_hash;
         let listed = core::str::from_utf8(self.fs.contents("/apps/.home").unwrap_or(&[])).unwrap_or("");
         let title = listed.lines().filter(|_| !installed).find_map(|l| l.strip_prefix(name)?.strip_prefix('\t')).unwrap_or(name);
-        (title.bytes().take(20).map(|b| b.to_ascii_uppercase() as char).collect(), installed)
+        // in Studio the name as it is written ("Allow Compass to"); the old prompts print capitals
+        let studio = st().drop_top.is_some_and(|d| d & 2 != 0);
+        (title.bytes().take(20).map(|b| if studio { b as char } else { b.to_ascii_uppercase() as char }).collect(), installed)
     }
 
     /// What `may` needs to know about the caller of a /dev/violet/sys command.
