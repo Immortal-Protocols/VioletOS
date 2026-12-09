@@ -204,7 +204,11 @@ pub fn foot_edge(cv: &mut Canvas, bottom: f32) {
     if y2 <= y0 || clip.x1 <= clip.x0 {
         return;
     }
-    let (x0, x1) = (clip.x0 as usize, clip.x1 as usize);
+    // (9 Dec, "a random blurred square sometimes appears") the blur reads the whole width of the
+    // canvas, whatever the clip: read only within a partial redraw's clip it clamped at the clip's
+    // sides and differed from the rows round it, a square. It writes only within the clip.
+    let (x0, x1) = (0usize, cv.w);
+    let (cx0, cx1) = (clip.x0.max(0) as usize, (clip.x1.max(0) as usize).min(cv.w));
     let w = x1 - x0;
     // the source: the rows the blur reads, 2R over and under, the ground under `bottom`
     let (s0, s1) = (y0 - 2 * R, y2 + 2 * R);
@@ -255,8 +259,8 @@ pub fn foot_edge(cv: &mut Canvas, bottom: f32) {
         let (m, tint) = (ramp(&MIX, t), ramp(&TINT, t));
         let r = (y - s0) as usize;
         let row = y as usize * cv.w;
-        for x in 0..w {
-            let c = cv.px[row + x0 + x];
+        for x in cx0..cx1 {
+            let c = cv.px[row + x];
             let src = [((c >> 16) & 255) as f32, ((c >> 8) & 255) as f32, (c & 255) as f32];
             let bl = buf[r * w + x];
             let mut out = 0xFF00_0000u32;
@@ -265,7 +269,7 @@ pub fn foot_edge(cv: &mut Canvas, bottom: f32) {
                 let v = v + (g[k] - v) * tint;
                 out |= (v.round().clamp(0.0, 255.0) as u32) << sh;
             }
-            cv.px[row + x0 + x] = out;
+            cv.px[row + x] = out;
         }
     }
 }
