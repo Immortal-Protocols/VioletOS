@@ -562,6 +562,19 @@ fn latest_notice(lines: &str) -> Option<String> {
 }
 
 fn open_agent_draft(request: &str) -> std::io::Result<()> {
+    open_agent_draft_from(request, None)
+}
+
+/// (9 Dec, night, the owner: "when I tap Ask Violet it just opens instantly") the agent grows out
+/// of the key it was asked from, as an app out of its tile: the key is told to the runtime as the
+/// agent's tile in Home's list of tiles (land.rs TILES), which Home writes whole again when it is
+/// shown, so the line goes with the search.
+fn open_agent_draft_from(request: &str, from: Option<violet::Rect>) -> std::io::Result<()> {
+    if let Some(r) = from {
+        let list = std::fs::read_to_string(land::TILES).unwrap_or_default();
+        let list: String = list.lines().filter(|l| !l.starts_with("/apps/agent ")).map(|l| format!("{l}\n")).collect();
+        let _ = std::fs::write(land::TILES, format!("{list}/apps/agent {} {} {} {}\n", r.x0, r.y0, r.width(), r.height()));
+    }
     violet::faceplate::write_agent_draft(request)?;
     if violet::sys("open /apps/agent") != "ok" {
         return Err(std::io::Error::other("Couldn’t open Agent"));
@@ -1969,7 +1982,7 @@ fn main() {
                         show(&mut c, &mut screen, r, &home, &s);
                     }
                     if i == bento::ASK {
-                        if open_agent_draft(&home.query).is_err(){ s.launch_error=Some("Couldn’t open Agent".into()); }
+                        if open_agent_draft_from(&home.query, Some(home.ask_key(&s.apps))).is_err(){ s.launch_error=Some("Couldn’t open Agent".into()); }
                         continue;
                     }
                     if i == ui::SETUP {
