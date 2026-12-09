@@ -6,8 +6,8 @@
 //! opening drew the same twice. Every frame must be one picture at a time in the window (the
 //! tile's face, its plain box, or the app) over Home at rest, with the tile's place Home's ground
 //! while the window is away; closing ends as the tile itself, opening as the app itself.
-use crate::open::app_motion::{home_face, Motion, Tile};
-use crate::open::motion_draw::{draw, Plan, Rect, H, W};
+use crate::open::app_motion::{card_face, home_face, shape_way, Motion, Tile};
+use crate::open::motion_draw::{behind_row, draw, Plan, Rect, H, W};
 
 /// Home's ground: blue 0x11. Home's tiles: blue 0x55. The app: blue 0xAA. A pixel mixed from
 /// the app's alone keeps its blue; one with Home or a tile in it does not.
@@ -71,19 +71,22 @@ fn compose_with(dst: &mut [u32], m: &Motion, app: Option<&[u32]>, home: &[u32]) 
         over: false,
         band: 0,
         small: look.small,
+        zoom: look.zoom,
+        ground: m.ground.unwrap_or(0xff00_0000),
     };
     draw(dst, &plan, app, home, None, |y| m.tile.face_row(look.rect, y));
     plan
 }
 
-/// Home at rest as a closing shows it round the window: the tile's place the ground while the
+/// Home as a closing shows it round the window (darkened and made a little smaller behind a
+/// held window, closeToTile.behind; whole as it lands), the tile's place the ground while the
 /// window is away from it.
-fn at_rest(home: &[u32], plan: &Plan, i: usize) -> u32 {
-    let (x, y) = ((i % W) as i32, (i / W) as i32);
-    match plan.hole {
-        Some((h, g)) if x >= h.x && x < h.x + h.w && y >= h.y && y < h.y + h.h => g,
-        _ => home[i],
+fn behind(home: &[u32], plan: &Plan) -> Vec<u32> {
+    let mut out = vec![0u32; W * H];
+    for y in 0..H {
+        behind_row(home, plan, y, &mut out[y * W..(y + 1) * W]);
     }
+    out
 }
 
 /// Every pixel of one frame checked: what is round the window is Home at rest; what is in it,
@@ -91,10 +94,11 @@ fn at_rest(home: &[u32], plan: &Plan, i: usize) -> u32 {
 fn check(dst: &[u32], plan: &Plan, home: &[u32], tile: Tile, what: &str) {
     let r = plan.rect;
     let c = plan.corner.max(0);
+    let round = behind(home, plan);
     for (i, &px) in dst.iter().enumerate() {
         let (x, y) = ((i % W) as i32, (i / W) as i32);
         let inside = x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
-        let rest = at_rest(home, plan, i);
+        let rest = round[i];
         if !inside {
             assert_eq!(px, rest, "{what}: Home at rest round the window at {x},{y} (window {r:?})");
             continue;
@@ -105,14 +109,15 @@ fn check(dst: &[u32], plan: &Plan, home: &[u32], tile: Tile, what: &str) {
         if plan.cover == 0 && plan.plain == 0 {
             assert!(from_app || (in_corner && px == rest), "{what}: only the app in its window at {x},{y}: {px:08x} (window {r:?})");
         }
-        // the face (with or without the box): nothing of the app in it, the tile's alone
-        if plan.cover > 0 && !in_corner {
+        // the face whole (with what is left of the box): nothing of the app in it, the tile's alone
+        if plan.cover > 0 && plan.cover + plan.plain == 256 && !in_corner {
             assert_eq!(px & 0xff, 0x55, "{what}: the face and the app over each other at {x},{y}: {px:08x} ({} {})", plan.cover, plain_of(plan));
         }
     }
-    // the app and the tile's face are never seen over each other: the face comes only once the
-    // app has gone into the tile's plain box
-    assert!(plan.cover == 0 || plan.cover + plan.plain == 256, "{what}: the app under the face: {} {}", plan.cover, plan.plain);
+    // the app under the face only while the face comes (closeToTile.face: the app whole under it
+    // until it is 0.9 there, gone with it), never the face under the app
+    let app_share = 256 - plan.cover - plan.plain;
+    assert!(plan.cover < 230 || app_share <= 26, "{what}: the app over a face nearly whole: {} {}", plan.cover, plan.plain);
     // the tile's own pixels are nowhere beside the window
     if plan.rect != (Rect { x: tile.x, y: tile.y, w: tile.w, h: tile.h }) {
         assert!(plan.hole.is_some(), "{what}: the tile's place is the ground while the window is away");
@@ -151,9 +156,12 @@ fn swipe(tile: Tile, steps: u64, stride: i32, what: &str) -> usize {
         check(&dst, &plan, &home, tile, &format!("{what}: let go, frame {n}"));
         corners.push(plan.corner);
         let look = m.look(16);
-        let k = (look.rect.w as f32 / tile.w as f32).max(look.rect.h as f32 / tile.h as f32);
-        assert!(plan.cover + plan.plain == 0 || k <= 1.45 + 1e-3, "{what}: the face only on the last stretch: {} at {k}", plan.cover);
-        assert_eq!((plan.cover, plan.plain), home_face(tile, look.rect));
+        if !done {
+            // the face by how far the window's shape has turned into the tile's
+            let way = shape_way(tile, look.rect);
+            assert_eq!((plan.cover, plan.plain), card_face(way), "{what}: the face by the shape, at {way}");
+            assert!(plan.cover == 0 || way >= 0.4, "{what}: no face before the shape is 0.4 of the way: {way}");
+        }
         frames += 1;
         if done {
             // the corner goes from the glass's to the tile's own with the size, never at once

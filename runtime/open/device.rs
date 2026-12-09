@@ -226,6 +226,8 @@ fn render_motion(dst: usize, app: Option<&Surface>, small: Option<&[u32]>, home:
         over,
         band: band as usize,
         small: look.small,
+        zoom: look.zoom,
+        ground: motion.ground.unwrap_or(0xff00_0000),
     };
     // the writable back buffer, all of it (scanout `target`)
     let dst = unsafe { core::slice::from_raw_parts_mut(dst as *mut u32, WIDTH * HEIGHT) };
@@ -1631,7 +1633,7 @@ impl Runtime {
         let (x, y) = m.tile.centre();
         let when = at + (ahead * 1e9) as u64;
         self.shell.told = Some(m.owner);
-        let code = super::app_motion::landing_code(rate);
+        let code = m.landing_code_for(rate);
         self.event(h, InputEvent { timestamp_us: when / 1000, kind: EVENT_LIFECYCLE, code, x, y, value: LIFECYCLE_LANDED });
     }
 
