@@ -79,6 +79,9 @@ pub const OPTIONS: &[(&str, &[&str])] = &[
     // Settings › Sound and touch › Touch signals (os/shell.js `haptics: true`): off, nothing
     // asks the motor for a signal (`crate::haptic`).
     ("haptics", &["on", "off"]),
+    // (9 Dec) the picture of the build on Home (faceplate `buildIcon`): the agent's ring drawn by
+    // a pen round and round, or a plant that grows (marks `build`, `plant`)
+    ("buildIcon", &["ring", "plant"]),
 ];
 
 /// The settings whose default is not their first option: the reference lists the options in

@@ -2010,6 +2010,10 @@ pub mod stamp_icons {
 pub mod mark_films {
     #[allow(unused_imports)]
     use super::*;
+    pub const BUILD: [f32; 2] = [24.0, 10.0];
+    pub const PLANT: [f32; 2] = [40.0, 10.0];
+    pub const ARC: f32 = 0.62;
+    pub const HOLD: f32 = 0.25;
     pub const MUSIC: [f32; 2] = [24.0, 8.0];
     pub const RECORDER: [f32; 2] = [24.0, 8.0];
     pub const HEALTH: [f32; 2] = [16.0, 9.0];
@@ -2021,6 +2025,33 @@ pub mod mark_films {
     pub const FOLD: f32 = 0.4;
     pub const DIP: f32 = 7.0;
     pub const SWELL: f32 = 0.22;
+}
+pub mod building {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const STEPS: [&str; 3] = ["Waiting its turn", "Creating the app", "Installing it"];
+    pub const FAILED: &str = "Did not build · see Builds on your Mac";
+    pub const STEP_SECONDS: f32 = 6.0;
+    pub const HEIGHT: f32 = 84.0;
+    pub const LINE: f32 = 3.0;
+}
+pub mod hold_menu {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const WIDTH: f32 = 268.0;
+    pub const FROM: f32 = 0.92;
+    pub const SPRING: Spring = spring(0.32, 0.78);
+    pub const SCRIM: f32 = 0.14;
+    pub const GAP: f32 = 8.0;
+}
+pub mod edit_key {
+    #[allow(unused_imports)]
+    use super::*;
+    pub const SIZE: [f32; 2] = [56.0, 36.0];
+    pub const INSET: f32 = 14.0;
+    pub const CELL: f32 = 5.0;
+    pub const PITCH: f32 = 8.0;
+    pub const REACH: f32 = 12.0;
 }
 pub mod art_icons {
     #[allow(unused_imports)]
