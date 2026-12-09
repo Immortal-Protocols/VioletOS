@@ -296,6 +296,8 @@ ifeq ($(shell uname -s),Darwin)
 	build/tests/companion-store/host
 	swiftc $(addprefix companion/mac/VioletAgent/,PhoneApps.swift YourAppsCatalog.swift) companion/mac/Tests/YourAppsCatalogHost.swift -o build/tests/companion-store/your-apps
 	build/tests/companion-store/your-apps
+	swiftc $(addprefix companion/mac/VioletAgent/,Secure.swift Store.swift BuyViolet.swift PhoneApps.swift YourAppsCatalog.swift DeviceCoexistence.swift) companion/mac/Tests/DeviceCoexistenceHost.swift -o build/tests/companion-store/coexistence
+	build/tests/companion-store/coexistence
 	swiftc $(addprefix companion/mac/VioletAgent/,Secure.swift Store.swift PhoneLink.swift Direct.swift Relay.swift) companion/mac/Tests/MultiPhoneRoutingHost.swift -o build/tests/companion-store/routing
 	build/tests/companion-store/routing
 	@mkdir -p build/tests/companion-publisher

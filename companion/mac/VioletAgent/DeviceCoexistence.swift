@@ -107,6 +107,52 @@ enum DeviceCoexistence {
     static func explicitSendToVioletTarget(phones: [PairedPhone]) -> PairedPhone? {
         physicalPhone(in: phones)
     }
+
+    /// True when an incoming turn on the paired physical Violet should automatically focus
+    /// that phone's live chat view on the Mac. Focuses only when the user is sitting in an
+    /// empty, idle default (emulator) chat so active emulator work is never interrupted.
+    static func shouldAutoFocusIncomingPhysicalChat(
+        currentPlaceIsDefault: Bool,
+        defaultChatIsEmpty: Bool,
+        defaultDraftIsEmpty: Bool,
+        hasRunningDefaultBuild: Bool
+    ) -> Bool {
+        currentPlaceIsDefault && defaultChatIsEmpty && defaultDraftIsEmpty && !hasRunningDefaultBuild
+    }
+
+    /// Whether a non-default device group (such as the paired physical Violet while the emulator
+    /// is the default target) should display a live conversation row at the top of its chat group.
+    static func hasLiveDeviceConversation(
+        liveLineCount: Int,
+        heard: String,
+        streaming: String?,
+        isWorking: Bool,
+        hasPersistedLive: Bool
+    ) -> Bool {
+        liveLineCount > 0
+            || !heard.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !(streaming?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            || isWorking
+            || hasPersistedLive
+    }
+
+    /// Sidebar title for a live device conversation row.
+    static func liveDeviceConversationTitle(
+        firstUserText: String?,
+        firstAnyText: String?,
+        heard: String,
+        fallbackDeviceName: String
+    ) -> String {
+        for raw in [firstUserText, firstAnyText, heard] {
+            guard let raw else { continue }
+            let words = raw.split(separator: " ").prefix(7).joined(separator: " ")
+            let trimmed = words.trimmingCharacters(in: .punctuationCharacters.union(.whitespacesAndNewlines))
+            if !trimmed.isEmpty {
+                return trimmed.prefix(1).uppercased() + trimmed.dropFirst()
+            }
+        }
+        return "Live on \(fallbackDeviceName)"
+    }
 }
 
 /// Unified Your Apps catalog reconciling both emulator and physical Violet inventories

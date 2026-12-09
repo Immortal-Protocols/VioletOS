@@ -775,6 +775,10 @@ final class HostModel: ObservableObject {
             let directory = try PhoneFiles.prepare(key: p.key, support: support, legacyOwner: legacyWorkspaceOwner)
             let tenant = AgentModel(host: self, phone: p, directory: directory)
             tenants[p.key] = tenant
+            // Eagerly attach ledger & chat store so phone-originated turns on non-default devices
+            // (e.g. a paired physical Violet while the emulator is shown) are tracked and persisted live.
+            _ = ChatStore.of(tenant)
+            _ = ConversationLedger.of(tenant)
             configureCommands(for: tenant)
             tenant.connect(localPort: localPort)
             refreshLocalModels()
