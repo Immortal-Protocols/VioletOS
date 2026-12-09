@@ -197,7 +197,9 @@ impl Layout {
                 // Image apps follow `on_home` (keeping unbuilt/internal image apps like fingerid,
                 // bitchat, community off Home); user-installed apps (present in `/apps/.home` and
                 // not in `/apps/.manifests`) appear on Home unless hidden by the user.
-                let is_image = image.contains(&a.name) || a.name == "community";
+                // (no manifests to read, as on the Mac that draws the owner's scenes: everything is
+                // the image's, and Home shows only what is built for this design)
+                let is_image = image.is_empty() || image.contains(&a.name) || a.name == "community";
                 (!phone || !is_image || on_home(&a.name)) && (!self.hidden.contains(&a.name) || protected(&a.name))
             })
             .cloned()
@@ -216,9 +218,9 @@ impl Layout {
         // each opening its page: its picture, Build with Violet, Take it off Home
         if phone {
             for (id, title) in [("browser", "Browser"), ("camera", "Camera"), ("messages", "Messages")] {
-                // (not once the real one has come from the Store: Camera as obskura, and so on)
+                // (not once the real one is on Home, from the Store: Camera as obskura, and so on)
                 let alias = CATALOG.iter().find(|(c, ..)| *c == id).map_or(id, |(_, _, a)| *a);
-                let here = installed.iter().any(|a| a.name == id || a.name == alias || a.title.eq_ignore_ascii_case(title));
+                let here = apps.iter().any(|a| a.name == id || a.name == alias || a.title.eq_ignore_ascii_case(title));
                 if !here && !self.hidden.contains(&format!("{SUGGEST}{id}")) {
                     apps.push(App { name: format!("{SUGGEST}{id}"), title: title.to_string() });
                 }
