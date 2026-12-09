@@ -2618,7 +2618,8 @@ impl Display {
                     } else if let Some(ask) = self.ui.prompt.as_ref() {
                         ui::prompt(&mut pen, ask, clear, studio.then_some(scrim));
                     }
-                    if was_clear { (BAND_H, H) } else { (trusted::PROMPT_Y, trusted::PROMPT_Y + trusted::PROMPT_H) }
+                    // (Studio's scrim lies over the band's rows too: ui.rs `lay_scrim`)
+                    if studio { (0, H) } else if was_clear { (BAND_H, H) } else { (trusted::PROMPT_Y, trusted::PROMPT_Y + trusted::PROMPT_H) }
                 } else {
                     ui::overlay(&mut pen, &self.ui, mode, self.wait, self.counts.0, self.counts.1);
                     (BAND_H, H)
@@ -2650,7 +2651,7 @@ impl Display {
             {
                 let mut pen = Pen::new(&mut *hw, clip);
                 if mode != Mode::App {
-                    ui::band_system(&mut pen, mode, self.band.indicators);
+                    ui::band_system(&mut pen, mode, self.band.indicators, self.band.status, self.ui.studio);
                 } else {
                     ui::band_app(&mut pen, self.band.status, self.band.indicators, &self.voice.render(), self.band.studio);
                 }

@@ -106,21 +106,44 @@ impl Hardware for Screen {
     }
 }
 
+/// The band's status word the references show: 1:31, 91 %, Wi-Fi (not drawn while the system
+/// asks).
+const AT_1_31: u32 = (1 << 31) | 91 | 1 << 16 | 1 << 17 | 91 << 18;
+
+/// A prompt as Display draws it over Studio's Home: the scrim, the card, then the band (server.rs
+/// `draw`: the prompt over the screen, then the band in the system's dress).
 fn draw(ask: &Ask, studio: Option<bool>, name: &str) -> Screen {
     let mut s = Screen::home();
     {
-        let mut pen = ui::Pen::new(&mut s, Rect::new(0, trusted::BAND_H, W, H));
+        let mut pen = ui::Pen::new(&mut s, Rect::new(0, 0, W, H));
         ui::prompt(&mut pen, ask, false, studio);
+        ui::band_system(&mut pen, trusted::Mode::Prompt, 0, AT_1_31, studio.is_some());
     }
     s.save(name);
     s
 }
 
+/// An image app's prompt with its picture and why (the runtime's SCREEN_PROMPT_WHY pieces).
+fn worded(pid: u32, cap: u32, title: &[u8], picture: &[u8], why: &[u8]) -> Ask {
+    let mut ask = Ask::new(pid, cap, title, false);
+    let mut piece = [0u8; 32];
+    piece[..picture.len()].copy_from_slice(picture);
+    assert!(ask.words.take(pid, 0, &piece));
+    for (k, chunk) in why.chunks(32).enumerate() {
+        let mut piece = [0u8; 32];
+        piece[..chunk.len()].copy_from_slice(chunk);
+        assert!(ask.words.take(pid, k as u32 + 1, &piece));
+    }
+    ask
+}
+
 #[test]
 #[ignore]
 fn pictures() {
-    let allow = Ask::new(7, CAP_LOCATION, b"Compass", false);
-    let mut installed = allow;
+    // owner-ask-location and owner-allow: Compass, with its picture and its words
+    let allow = worded(7, CAP_LOCATION, b"Compass", b"compass", b"It shows the way to water and to places near you.");
+    draw(&worded(7, CAP_LOCATION, b"Maps", b"maps", b""), Some(true), "studio-allow-maps");
+    let mut installed = Ask::new(7, CAP_LOCATION, b"Compass", false);
     installed.installed = true;
     let pair = Ask::pair(7, b"Braun LE 1", b"482913", PAIR_NUMERIC);
     let mut works = Ask::pair(7, b"Braun LE 1", b"", trusted::PAIR_JUST_WORKS);
@@ -146,14 +169,26 @@ fn pictures() {
     assert_eq!(p.px[(850 * W + 360) as usize] & 0xff, 0x3a, "the rune's stem");
     // the eight questions (owner-ask-*), the agent's screen share, and the screenshot's
     // confirmation in Studio's card (its keys where `snapshot_hit` judges them)
-    for (cap, name) in [(trusted::CAP_NET, "net"), (trusted::CAP_MIC, "microphone"), (trusted::CAP_CAMERA, "camera"), (trusted::CAP_BLUETOOTH, "bluetooth"), (trusted::CAP_INSTALL_APPS, "install"), (trusted::CAP_JIT, "jit"), (trusted::CAP_LLM, "agent"), (trusted::CAP_SCREEN_ONCE, "screen-once")] {
-        draw(&Ask::new(7, cap, b"Notes", false), Some(true), &format!("studio-ask-{name}"));
+    // the design's apps and words for each (Faceplate os/shell.js PROMPTS); only those the
+    // atlas has a picture of are drawn with one (the phone's apps that ask: Compass and Maps)
+    for (cap, name, app, why) in [
+        (trusted::CAP_NET, "net", &b"Tide Table"[..], &b"It fetches the tides for the harbour."[..]),
+        (trusted::CAP_MIC, "microphone", b"Recorder", b"It listens only while you hold Record."),
+        (trusted::CAP_CAMERA, "camera", b"Camera", b"It takes pictures when you press the key."),
+        (trusted::CAP_BLUETOOTH, "bluetooth", b"Music", b"To play through your headphones."),
+        (trusted::CAP_INSTALL_APPS, "install", b"Violet", b"The apps it builds for you go on Home."),
+        (trusted::CAP_JIT, "jit", b"Rounds", b"It can change how it works while it runs."),
+        (trusted::CAP_LLM, "agent", b"Notes", b"It asks the agent on your Mac to write with you."),
+        (trusted::CAP_SCREEN_ONCE, "screen-once", b"Notes", b""),
+    ] {
+        draw(&worded(7, cap, app, b"", why), Some(true), &format!("studio-ask-{name}"));
     }
     for (ongoing, name) in [(false, "studio-snapshot"), (true, "studio-snapshot-ongoing"), (false, "old-snapshot")] {
         let mut s = Screen::home();
         {
-            let mut pen = ui::Pen::new(&mut s, Rect::new(0, trusted::BAND_H, W, H));
+            let mut pen = ui::Pen::new(&mut s, Rect::new(0, 0, W, H));
             ui::snapshot_prompt(&mut pen, ongoing, (name != "old-snapshot").then_some(true));
+            ui::band_system(&mut pen, trusted::Mode::Prompt, 0, AT_1_31, name != "old-snapshot");
         }
         s.save(name);
         if name != "old-snapshot" {
