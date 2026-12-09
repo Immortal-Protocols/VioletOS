@@ -1,6 +1,12 @@
 //! An on-screen keyboard for passwords: every printable ASCII character, on
-//! three pages (letters, numbers and symbols, more symbols).
+//! three pages (letters, numbers and symbols, more symbols). The classic look's.
+//!
+//! (9 Dec) In Studio, Messages types on the system's own keyboard (violet::keyboard: the
+//! iPhone's measures, the touch model that weighs a touch, its rise and fall), its return key
+//! saying "send".
 use violet::{colors::*, rgb, Canvas, Color, Fonts, Rect, W};
+
+pub use violet::keyboard::Keyboard as SystemKeyboard;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Key {
