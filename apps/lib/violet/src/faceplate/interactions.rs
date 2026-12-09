@@ -337,7 +337,7 @@ pub mod soft_edge2 {
     pub const HEIGHT: f32 = 44.0;
     pub const BLUR: f32 = 6.0;
     pub const MIX: [f32; 4] = [1.0, 0.72, 0.3, 0.0];
-    pub const TINT: [f32; 4] = [0.5, 0.22, 0.06, 0.0];
+    pub const TINT: [f32; 4] = [0.2, 0.08, 0.02, 0.0]; // (9 Dec, the owner: "still this white light gradient reaching into the screen": blur first, little tint)
 }
 pub mod foot_edge {
     #[allow(unused_imports)]

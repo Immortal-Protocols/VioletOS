@@ -511,6 +511,13 @@ fn revision() -> u32 {
     stored("rev").parse().unwrap_or(0)
 }
 
+/// (9 Dec) Whether this is the phone (the runtime says "Moto …"): there the keyboard and the other
+/// parts the owner wants alike everywhere follow Studio whatever an app has read.
+pub fn on_phone() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(not(target_os = "macos")) && crate::sys("device").starts_with("Moto"))
+}
+
 /// Read every setting from the shared settings.
 pub fn read() -> Settings {
     let mut settings = Settings::default();
