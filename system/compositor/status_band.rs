@@ -195,7 +195,7 @@ fn round_cover(x: f32, y: f32, w: f32, h: f32, rl: f32, rr: f32, cx: f32, cy: f3
 /// LOW and under in the one red (`low`), the nub 1 px right of it in the ink at 46 %, and the
 /// number in `number`, in the middle, after the bolt while charging (`.bat b svg`, 1 px before
 /// the figures). `corner`: Studio's battery is round at its ends.
-fn battery(p: &mut Pen<impl Hardware>, pct: u32, ink: u32, number: u32, charging: bool, corner: f32) {
+pub(super) fn battery(p: &mut Pen<impl Hardware>, pct: u32, ink: u32, number: u32, charging: bool, corner: f32) {
     let (bx, by, bw, bh) = BATTERY;
     let (x, y, w, h) = (bx as f32, by as f32, bw as f32, bh as f32);
     // (`.bat i::before { width: var(--lvl) }`: Chrome ends it on a whole logical px)

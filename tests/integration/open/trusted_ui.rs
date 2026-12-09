@@ -314,6 +314,22 @@ impl Runtime {
         let Some(verb) = w.next() else { return Ok(()) };
         sysui::may(verb, w.next(), &self.caller(i))
     }
+    /// trusted_ui.rs `prompt_words`, as written there.
+    fn prompt_words(&self, i: Option<usize>, pid: u32) {
+        let image = i.map(|i| (i, self.profile(i))).filter(|(i, p)| p.origin == super::policy::Origin::Image && !self.apps[*i].as_ref().is_some_and(|a| a.new_hash));
+        let (why, n) = image.as_ref().map_or(([0; sysui::WHY], 0), |(_, p)| sysui::manifest_why(p.text()));
+        let name = image.and_then(|(i, _)| self.apps[i].as_ref().map(|a| a.owner.clone())).unwrap_or_default();
+        let mut m = Message::new(EXECUTE, SCREEN_PROMPT_WHY, 0).with_arg(pid);
+        for (d, b) in m.data.iter_mut().zip(name.bytes().take(sysui::PICTURE_NAME)) {
+            *d = b;
+        }
+        call(m);
+        for (k, piece) in why[..n].chunks(32).enumerate() {
+            let mut m = Message::new(EXECUTE, SCREEN_PROMPT_WHY, k as u32 + 1).with_arg(pid);
+            m.data[..piece.len()].copy_from_slice(piece);
+            call(m);
+        }
+    }
     /// trusted_ui.rs `app_title` (the stand-in's apps keep their name).
     fn app_title(&self, i: usize) -> (String, bool) {
         self.apps[i].as_ref().map_or((String::new(), false), |a| (a.name.to_ascii_uppercase(), a.new_hash))
@@ -418,6 +434,7 @@ impl Runtime {
             if let Some((pid, cap)) = want {
                 let i = self.index_of(pid);
                 let (title, installed) = i.map_or((String::new(), true), |i| self.app_title(i));
+                self.prompt_words(i, pid);
                 let mut m = Message::new(EXECUTE, SCREEN_PROMPT, cap).with_arg(pid);
                 put_title(&mut m, &title);
                 m.tail[0] = installed as u8;

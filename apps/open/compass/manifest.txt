@@ -1,3 +1,5 @@
 caps: location
 data: lastbook-map.vmap
 tmp: .faceplate-target .faceplate-open
+# Why it asks, under the question of Studio's prompt (Faceplate os/shell.js PROMPTS).
+why: It shows the way to water and to places near you.

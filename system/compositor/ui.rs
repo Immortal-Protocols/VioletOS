@@ -3,7 +3,8 @@
 //! is clipped to the rows that are the system's (scene.rs `system_region`),
 //! so nothing here can reach the client's rows while an app is shown, and
 //! nothing a client presents can reach these: Display alone writes scanout.
-//! The font is the system's 5 x 7 one (src/glyphs.h), from the board.
+//! The font is the system's 5 x 7 one (src/glyphs.h), from the board; Studio's prompts print
+//! in Inter (prompt_type.rs).
 use super::display::Hardware;
 use super::scene::{Rect, H, W};
 use super::trusted::{self, Ask, Mode, Ui, BAND_H, PROMPT_H, PROMPT_Y};
@@ -17,6 +18,8 @@ pub const OK_GREEN: u32 = 0xff6ee7a8;
 pub const AMBER: u32 = 0xffeeb264;
 #[path="status_band.rs"]
 mod status_band;
+#[path = "prompt_type.rs"]
+mod prompt_type;
 pub use status_band::droplet::{self, Droplet};
 pub use status_band::edge::{self, Edge};
 pub use status_band::paint_droplet;
@@ -417,14 +420,8 @@ impl<'a, B: Hardware> Pen<'a, B> {
         }
     }
     pub fn text(&mut self, x: u32, y: u32, s: &[u8], scale: u32, color: u32) {
-        self.print(x, y, s, scale, color, true)
-    }
-    /// `s` in capitals (`upper`: as every system screen but Studio's prompts prints), or as it
-    /// is written, with the small letters, "?" and "'" (`SMALL`).
-    pub fn print(&mut self, x: u32, y: u32, s: &[u8], scale: u32, color: u32, upper: bool) {
         for (n, &c) in s.iter().enumerate() {
-            let g = if upper { self.hw.glyph(c.to_ascii_uppercase()) } else { small(c).or_else(|| self.hw.glyph(c)) };
-            let Some(g) = g else { continue };
+            let Some(g) = self.hw.glyph(c.to_ascii_uppercase()) else { continue };
             for (col, &bits) in g.iter().enumerate() {
                 for bit in 0..7 {
                     if bits & (1 << bit) != 0 {
@@ -435,31 +432,8 @@ impl<'a, B: Hardware> Pen<'a, B> {
         }
     }
     pub fn centered(&mut self, y: u32, s: &[u8], scale: u32, color: u32) {
-        self.middle(y, s, scale, color, true)
-    }
-    pub fn middle(&mut self, y: u32, s: &[u8], scale: u32, color: u32, upper: bool) {
         let w = (s.len() as u32 * 6 * scale).min(W);
-        self.print((W - w) / 2, y, s, scale, color, upper);
-    }
-}
-
-/// The system font's small letters g to z, "?", "'" and "," in its own style (src/glyphs.h has
-/// a to f already): five columns, bit 0 the top row. Display's alone (Studio's prompts).
-const SMALL: [[u8; 5]; 23] = [
-    [12, 82, 82, 82, 62], [127, 8, 4, 4, 120], [0, 68, 125, 64, 0], [32, 64, 68, 61, 0],
-    [127, 16, 40, 68, 0], [0, 65, 127, 64, 0], [124, 4, 24, 4, 120], [124, 8, 4, 4, 120],
-    [56, 68, 68, 68, 56], [124, 20, 20, 20, 8], [8, 20, 20, 24, 124], [124, 8, 4, 4, 8],
-    [72, 84, 84, 84, 32], [4, 63, 68, 64, 32], [60, 64, 64, 32, 124], [28, 32, 64, 32, 28],
-    [60, 64, 48, 64, 60], [68, 40, 16, 40, 68], [12, 80, 80, 80, 60], [68, 100, 84, 76, 68],
-    [2, 1, 81, 9, 6], [0, 5, 3, 0, 0], [0, 80, 48, 0, 0],
-];
-fn small(c: u8) -> Option<[u8; 5]> {
-    match c {
-        b'g'..=b'z' => Some(SMALL[(c - b'g') as usize]),
-        b'?' => Some(SMALL[20]),
-        b'\'' => Some(SMALL[21]),
-        b',' => Some(SMALL[22]),
-        _ => None,
+        self.text((W - w) / 2, y, s, scale, color);
     }
 }
 
@@ -477,8 +451,12 @@ fn lamps<B: Hardware>(p: &mut Pen<B>, indicators: u32, mic_x: u32, cam_x: u32) {
 }
 
 /// The band while system UI is up: the accent colour no app can put there
-/// (no app's pixels reach these rows at all), and still MIC, CAM and SCR.
-pub fn band_system<B: Hardware>(p: &mut Pen<B>, mode: Mode, indicators: u32) {
+/// (no app's pixels reach these rows at all), and still MIC, CAM and SCR. `studio`: a prompt in
+/// Studio, whose band is ink (`band_studio`); `status` the band's status word.
+pub fn band_system<B: Hardware>(p: &mut Pen<B>, mode: Mode, indicators: u32, status: u32, studio: bool) {
+    if studio && mode == Mode::Prompt {
+        return band_studio(p, status, indicators);
+    }
     p.rect(0, 0, W, BAND_H, ACCENT);
     p.text(16, 44, b"VIOLET SYSTEM", 3, BG);
     let what: &[u8] = match mode {
@@ -492,6 +470,41 @@ pub fn band_system<B: Hardware>(p: &mut Pen<B>, mode: Mode, indicators: u32) {
         p.rect(282, 40, w, 28, BG);
     }
     lamps(p, indicators, 290, 362);
+}
+
+/// Studio's band while the system asks (Faceplate bars.js `fp-band[system]`, handoff/screens/
+/// owner-ask-*: `.band` 0,8 360x16 in --fp-system, the print in --fp-on-system, both under the
+/// sheet's scrim): a strip of ink over the band's line (rows 16 to 48; the rows above and under it
+/// are the app's, under the prompt's scrim), the time at the inset and "System" 8 after it (14/20,
+/// the time's figures tabular), the lamps 8 after that, and the battery, round at its ends, its
+/// number in the strip's ink. No Wi-Fi, no signal (`if (sys) return ''`).
+fn band_studio<B: Hardware>(p: &mut Pen<B>, status: u32, indicators: u32) {
+    p.rect(0, 16, W, 32, SYSTEM_INK);
+    let mut x = 48 * 16;
+    if status & (1 << 31) != 0 {
+        let minute = (status & 0xffff).min(1439);
+        let (h, m) = (minute / 60, minute % 60);
+        let all = [prompt_type::TABULAR + (h / 10) as u8, prompt_type::TABULAR + (h % 10) as u8, b':', prompt_type::TABULAR + (m / 10) as u8, prompt_type::TABULAR + (m % 10) as u8];
+        let time = &all[if h >= 10 { 0 } else { 1 }..];
+        BAND.print(p, x as i32, 12, time, SYSTEM_PRINT, 256);
+        x += BAND.width(time) + 8 * 2 * 16;
+    }
+    BAND.print(p, x as i32, 12, b"System", SYSTEM_PRINT, 256);
+    x += BAND.width(b"System") + 8 * 2 * 16;
+    // the microphone's and the camera's lamps (bars.js `flag`: a small lamp, the gap after it)
+    for bit in [1, 2] {
+        if indicators & bit != 0 {
+            for dy in 0..12u32 {
+                let inset = [4, 2, 1, 1, 0, 0, 0, 0, 1, 1, 2, 4][dy as usize];
+                p.rect((x + 8) / 16 + inset, 26 + dy, 12 - 2 * inset, 1, status_band::colors::ACCENT);
+            }
+            x += (12 + 16) * 16;
+        }
+    }
+    if status & (1 << 31) != 0 && status & (1 << 17) != 0 {
+        status_band::battery(p, (status >> 18) & 0x7f, SYSTEM_PRINT, SYSTEM_INK, status & ST_CHARGING != 0, BATTERY.3 as f32 / 2.0);
+    }
+    status_band::screen_share_lamp(p, indicators);
 }
 
 /// The band over the app's own pixels: the time, the charge and the lamps in `ink`, an ink that
@@ -592,10 +605,10 @@ pub fn overlay<B: Hardware>(p: &mut Pen<B>, ui: &Ui, mode: Mode, wait: u64, note
 /// Studio's card, as an Allow prompt's (trusted.rs `snapshot_hit` judges its keys there).
 pub fn snapshot_prompt<B: Hardware>(p: &mut Pen<B>, ongoing: bool, studio: Option<bool>) {
     if let Some(scrim) = studio {
-        let (ask, why, keys): (&[&[u8]], &[&[u8]], [&[u8]; 2]) = if ongoing {
-            (&[b"Allow the paired agent", b"to take screenshots?"], &[b"Turn it off in Settings."], [b"Allow", b"Don't allow"])
+        let (ask, why, keys): (&[u8], &[u8], [&[u8]; 2]) = if ongoing {
+            (b"Allow the paired agent to take screenshots?", b"Turn it off in Settings.", [b"Allow", DONT_ALLOW])
         } else {
-            (&[b"Share one screenshot?"], &[b"Send the screen you just saw", b"to your paired Violet agent."], [b"Share", b"Cancel"])
+            (b"Share one screenshot?", b"Send the screen you just saw to your paired Violet agent.", [b"Share", b"Cancel"])
         };
         return studio_card(p, scrim, ask, why, None, None, keys);
     }
@@ -681,165 +694,149 @@ fn pair_lines(kind: u8) -> (&'static [u8], &'static [u8]) {
     }
 }
 
-/// Studio's card and keys (black and #f0f0f0) and its print.
+/// Studio's card and keys (black and #f0f0f0) and its print; a pairing's figures in rgb(15 15 15).
 const PAPER: u32 = 0xffff_ffff;
 const BLACK: u32 = 0xff00_0000;
 const GREY: u32 = 0xfff0_f0f0;
-const SOFT: u32 = 0xff5c_5c5c;
+const FIGURE_INK: u32 = 0xff0f_0f0f;
+/// Why it asks, in black at 56 % (`.sy-ask-why`: rgb(0 0 0 / .56)).
+const WHY_SHARE: u32 = 143;
+/// The band while the system asks: --fp-system rgb(28 28 28) and --fp-on-system rgb(240 240 240)
+/// as the reference shows them, under the sheet's scrim (black at 18 %): 23 and 197.
+const SYSTEM_INK: u32 = 0xff17_1717;
+const SYSTEM_PRINT: u32 = 0xffc5_c5c5;
+const DONT_ALLOW: &[u8] = b"Don\x92t allow";
+
+/// The type (prompt_type.rs): the question 17/22, why 14/20, the keys 15/20, the band's 14/20,
+/// a pairing's figures 50/52 (tracked 0.02 em, 2 px). The reference's Inter Variable sets its
+/// optical size to the type's, which is narrower than the phone's Inter (the same at 14 for one
+/// word, `System` 49.11 both): the pen's steps are narrowed to the widths it measures
+/// (owner-ask-location, owner-ask-install, owner-pair: the question's lines 2.7 % narrower, why's
+/// 1.7 %, the keys' words 2.0 %).
+const QUESTION: prompt_type::Face = prompt_type::face(0).narrow(973);
+const WHY: prompt_type::Face = prompt_type::face(1).narrow(983);
+const KEY: prompt_type::Face = prompt_type::face(2).narrow(980);
+const BAND: prompt_type::Face = prompt_type::face(1);
+const FIGURES: prompt_type::Face = prompt_type::face(3).track(32);
 
 /// A prompt in Studio (Faceplate os/system.js `allow` and `pairPrompt`, os/looks.css `.sy-ask`;
-/// handoff/screens/owner-ask-location and owner-pair), in the system's font: the app under a
-/// scrim of black at 18 % (`scrim`: laid once, as the prompt comes), a white card with corners of
-/// 27 at the foot, and in it the keys one under the other, the one that allows black (trusted.rs
-/// `studio_rect`). An app's picture is not drawn: Display has none (a pairing's Bluetooth rune is
-/// Display's own).
+/// handoff/screens/owner-ask-* and owner-pair): the app under a scrim of black at 18 % (`scrim`:
+/// laid once, as the prompt comes), a white card with corners of 27 at the foot, in it the app's
+/// picture (the rough marker's, at rest: prompt_type.rs; none for an app the atlas has none of),
+/// the question, why the app asks (its manifest's `why:`, given with the prompt; for an app the
+/// agent installed, that it did), and the keys one under the other, the one that allows black
+/// (trusted.rs `studio_rect`). A pairing's is the same card: the Bluetooth rune, "Pair with Braun
+/// LE 1?", why, the figures in two threes, Pair and Cancel.
 fn studio_prompt<B: Hardware>(p: &mut Pen<B>, ask: &Ask, scrim: bool) {
     if scrim {
         lay_scrim(p);
     }
     let pair = ask.cap == trusted::CAP_PAIR;
     let title: &[u8] = if ask.len == 0 { if pair { b"a device" } else { b"an app" } } else { ask.title() };
-    let (mut line, mut more) = ([0u8; 40], [0u8; 40]);
+    let mut line = [0u8; 96];
     if pair {
         // (9 Dec, the owner: "the pair screen should look like the allow screen ... not three
-        // pills, but two") the Allow card: the rune, "Pair with Braun LE 1?", why in the soft
-        // ink, the figures in two threes, then Pair (black) and Cancel (grey) in the card
+        // pills, but two")
         let shown = ask.kind != trusted::PAIR_JUST_WORKS && ask.code.iter().all(|c| c.is_ascii_digit());
-        let mut code = [b' '; 7];
-        code[..3].copy_from_slice(&ask.code[..3]);
-        code[4..].copy_from_slice(&ask.code[3..]);
         let n = join(&mut line, &[b"Pair with ", title, b"?"]);
-        studio_card(p, false, &[&line[..n]], pair_why(ask.kind), Some(&BLUETOOTH), shown.then_some(&code), [b"Pair", b"Cancel"]);
+        studio_card(p, false, &line[..n], pair_why(ask.kind), prompt_type::picture(b"bluetooth"), shown.then_some(&ask.code), [b"Pair", b"Cancel"]);
         return;
     }
-    // "Allow Compass to / use where you are?" (the design's sentence, trusted.rs `cap_words`), why
-    // in the soft ink (here: that the agent installed it) and Allow and Don't allow; the agent's
-    // screen shares are asked of the agent
-    let share = trusted::is_screen_share_cap(ask.cap);
-    let n = if share { join(&mut line, &[b"Allow the paired agent to"]) } else { join(&mut line, &[b"Allow ", title, b" to"]) };
-    let m = join(&mut more, &[trusted::cap_words(ask.cap).unwrap_or("").as_bytes(), b"?"]);
-    let why: &[&[u8]] = if ask.installed || ask.len == 0 { &[b"Installed by the Violet agent"] } else { &[] };
-    studio_card(p, false, &[&line[..n], &more[..m]], why, None, None, [b"Allow", b"Don't allow"]);
+    // "Allow Compass to use where you are?" (the design's sentence, trusted.rs `cap_words`); the
+    // agent's screen shares are asked of the agent
+    let words = trusted::cap_words(ask.cap).unwrap_or("").as_bytes();
+    let n = if trusted::is_screen_share_cap(ask.cap) { join(&mut line, &[b"Allow the paired agent to ", words, b"?"]) } else { join(&mut line, &[b"Allow ", title, b" to ", words, b"?"]) };
+    let why: &[u8] = if ask.installed || ask.len == 0 { b"Installed by the Violet agent." } else { ask.why() };
+    let picture = if ask.installed { None } else { ask.picture().and_then(prompt_type::picture) };
+    studio_card(p, false, &line[..n], why, picture, None, [b"Allow", DONT_ALLOW]);
 }
 
-/// Why a pairing is asked, in the design's words (os/system.js `pairPrompt`), in two lines as
-/// the card's width breaks them for the system's font.
-fn pair_why(kind: u8) -> &'static [&'static [u8]] {
+/// Why a pairing is asked, in the design's words (os/system.js `pairPrompt`).
+fn pair_why(kind: u8) -> &'static [u8] {
     match kind {
-        trusted::PAIR_NUMERIC => &[b"Pair only if the other device", b"shows these figures."],
-        trusted::PAIR_PASSKEY => &[b"Type these figures on it,", b"then press its Enter key."],
-        _ => &[b"It shows no figures. Pair only", b"if you are pairing it now."],
+        trusted::PAIR_NUMERIC => b"Pair only if the other device shows these figures.",
+        trusted::PAIR_PASSKEY => b"Type these figures on it, then press its Enter key.",
+        _ => b"It shows no figures. Pair only if you are pairing it now.",
     }
 }
 
-/// A picture in strokes on the design's 100 grid: (width, points) each, round at the ends and
-/// the joins.
-type Strokes = [(f32, &'static [(f32, f32)]); 2];
-
-/// The rough Bluetooth rune at rest (Faceplate src/icons/art.js MARK.bluetooth, handoff/data/
-/// art.json set rough, frame 0, as tools/import_faceplate.py flattens it into marks.bin): the line
-/// 6.6 on 100, and the hand's second thin pass over 0.9 of its length.
-const BLUETOOTH: Strokes = [
-    (6.6, &[(27.07, 33.72), (71.33, 67.16), (49.53, 86.4), (49.29, 13.6), (71.27, 32.42), (28.37, 66.21)]),
-    (2.2, &[(26.72, 31.68), (71.73, 67.8), (47.62, 87.5), (51.39, 12.44), (70.95, 33.83), (48.36, 51.96)]),
-];
 /// The card's picture: 64 square (os/looks.css `.sy-ask fp-dots` size lg), in #3a3a3a.
 const PICTURE: u32 = 128;
 const PICTURE_INK: u32 = 0xff3a_3a3a;
 
-/// `strokes` drawn into the square at (x, y), `side` across: each pixel covered by how near it
-/// lies to the nearest line (its half width, smoothed over one pixel).
-fn draw_strokes<B: Hardware>(p: &mut Pen<B>, strokes: &Strokes, x: u32, y: u32, side: u32, ink: u32) {
-    let k = side as f32 / 100.0;
-    for row in y..y + side {
-        let Some((x0, d)) = p.span(row, x, x + side) else { continue };
-        let py = row as f32 + 0.5;
-        for (i, px) in d.iter_mut().enumerate() {
-            let qx = (x0 as usize + i) as f32 + 0.5;
-            let mut cover = 0.0f32;
-            for (width, pts) in strokes.iter() {
-                let half = width * k / 2.0;
-                for w in pts.windows(2) {
-                    let (ax, ay, bx, by) = (x as f32 + w[0].0 * k, y as f32 + w[0].1 * k, x as f32 + w[1].0 * k, y as f32 + w[1].1 * k);
-                    let (vx, vy) = (bx - ax, by - ay);
-                    let len = vx * vx + vy * vy;
-                    let t = if len > 0.0 { (((qx - ax) * vx + (py - ay) * vy) / len).clamp(0.0, 1.0) } else { 0.0 };
-                    let (dx, dy) = (qx - ax - t * vx, py - ay - t * vy);
-                    cover = cover.max((half + 0.5 - sqrtf(dx * dx + dy * dy)).clamp(0.0, 1.0));
-                }
-            }
-            if cover > 0.0 {
-                *px = status_band::mix(*px, ink, cover);
-            }
-        }
-    }
-}
-
-/// Studio's card for a question (Faceplate os/looks.css `.sy-ask`, the settled sheet): white,
-/// 24 from the sides, round by 27, standing 12 above the foot; in it, from the foot up: the two
-/// keys (trusted.rs `studio_rect`, the first black), 28 over them a pairing's figures (50/52, in
-/// two threes, 20 under what is above them), why in the soft ink (14/20), 8 over that the
-/// question (17/22, centred, a line each of `ask`), and over it, 21 apart, the picture (64, 32
-/// under the card's top). An Allow prompt's app picture is not drawn (Display has none): its card
-/// is that much lower. `scrim`: lay black at 18 % over what is under it first.
-#[allow(clippy::too_many_arguments)]
-fn studio_card<B: Hardware>(p: &mut Pen<B>, scrim: bool, ask: &[&[u8]], why: &[&[u8]], picture: Option<&Strokes>, code: Option<&[u8; 7]>, keys: [&[u8]; 2]) {
+/// Studio's card for a question (Faceplate os/looks.css `.sy-ask`, the settled sheet): white, 24
+/// from the sides, round by 27, standing 12 above the foot, 32 over what is in it (device px
+/// twice these). From the foot up: the two keys (trusted.rs `studio_rect`, the first black), 28
+/// over them a pairing's figures (50/52, in two threes 12 + 12 apart, `.sy-code`), 20 over those
+/// why (14/20, in black at 56 %, 264 wide), 8 over that the question (17/22, 272 wide), each line
+/// centred, and 20 over it the picture (64). `scrim`: lay black at 18 % over what is under it
+/// first.
+fn studio_card<B: Hardware>(p: &mut Pen<B>, scrim: bool, ask: &[u8], why: &[u8], picture: Option<usize>, code: Option<&[u8; 6]>, keys: [&[u8]; 2]) {
     if scrim {
         lay_scrim(p);
     }
+    let (asked, nq) = QUESTION.wrap(ask, 544);
+    let (said, nw) = WHY.wrap(why, 528);
     let [_, key_y, _, _] = trusted::studio_rect(trusted::ALLOW);
-    // the figures' line, 52 high, 28 over the keys; what is above stands 20 over it
-    let code_y = key_y - 56 - 104;
-    let why_y = if code.is_some() { code_y - 38 } else { key_y - 56 } - why.len() as u32 * 40;
-    let ask_y = why_y - if why.is_empty() { 0 } else { 16 } - ask.len() as u32 * 44;
-    let top = if picture.is_some() { ask_y - 42 - PICTURE - 64 } else { ask_y - 64 };
+    let mut bottom = key_y - 56;
+    let code_y = bottom - FIGURES.line;
+    if code.is_some() {
+        bottom = code_y - 40;
+    }
+    let why_y = bottom - nw as u32 * WHY.line;
+    if nw > 0 {
+        bottom = why_y - 16;
+    }
+    let ask_y = bottom - nq as u32 * QUESTION.line;
+    bottom = ask_y;
+    let picture_y = bottom - 40 - PICTURE;
+    if picture.is_some() {
+        bottom = picture_y;
+    }
+    let top = bottom - 64;
     round_rect(p, 24, top, 672, 1576 - top, PAPER);
-    if let Some(strokes) = picture {
-        draw_strokes(p, strokes, (W - PICTURE) / 2, top + 64, PICTURE, PICTURE_INK);
+    if let Some(at) = picture {
+        prompt_type::draw_picture(p, at, (W - PICTURE) / 2, picture_y, PICTURE, PICTURE_INK);
     }
-    for (i, l) in ask.iter().enumerate() {
-        let scale = if l.len() > 26 { 3 } else { 4 };
-        p.middle(ask_y + i as u32 * 44 + (44 - 7 * scale) / 2, l, scale, BLACK, false);
+    for (i, &(a, b)) in asked[..nq].iter().enumerate() {
+        QUESTION.centre(p, ask_y + i as u32 * QUESTION.line, &ask[a..b], BLACK, 256);
     }
-    for (i, l) in why.iter().enumerate() {
-        p.middle(why_y + i as u32 * 40 + 10, l, 3, SOFT, false);
+    for (i, &(a, b)) in said[..nw].iter().enumerate() {
+        WHY.centre(p, why_y + i as u32 * WHY.line, &why[a..b], BLACK, WHY_SHARE);
     }
     if let Some(code) = code {
-        // the figures' glyphs 70 high in the line's middle (owner-pair: 1156 to 1228)
-        p.middle(code_y + 17, code, 10, BLACK, false);
+        // the two threes, 24 apart (the flex gap 12 on each side of the empty span)
+        let (one, two) = (&code[..3], &code[3..]);
+        let (w1, w2) = (FIGURES.width(one) as i32, FIGURES.width(two) as i32);
+        let x = (W * 16) as i32 / 2 - (w1 + 48 * 16 + w2) / 2;
+        FIGURES.print(p, x, code_y, one, FIGURE_INK, 256);
+        FIGURES.print(p, x + w1 + 48 * 16, code_y, two, FIGURE_INK, 256);
     }
     for (b, label) in [trusted::ALLOW, trusted::DENY].into_iter().zip(keys) {
         studio_key(p, b, label);
     }
 }
 
-/// One of Studio's keys (63 high, round by 19): Allow's black with white print, the other grey.
+/// One of Studio's keys (63 high, round by 19): Allow's black with white print, the other grey;
+/// its word 15/20 in the middle, its line box half a px down from the key's 21.5 (the reference
+/// prints it there: owner-ask-location's Allow inked from 1352 to 1374, its key from 1300).
 fn studio_key<B: Hardware>(p: &mut Pen<B>, b: u8, label: &[u8]) {
     let [x, y, w, h] = trusted::studio_rect(b);
     let allow = b == trusted::ALLOW;
     round_rect(p, x, y, w, h, if allow { BLACK } else { GREY });
-    let tw = label.len() as u32 * 18 - 3;
-    p.print(x + (w - tw) / 2, y + (h - 21) / 2, label, 3, if allow { PAPER } else { BLACK }, false);
+    KEY.centre(p, y + (h - KEY.line) / 2 + 1, label, if allow { PAPER } else { BLACK }, 256);
 }
 
-/// Black at 18 % over the app (Studio's `--fp-scrim`), below the band.
+/// Black at 18 % over the app (Studio's `--fp-scrim`), the band's rows too: its line is drawn
+/// over it in ink (`band_studio`), and the rows over and under that line are the app's.
 fn lay_scrim<B: Hardware>(p: &mut Pen<B>) {
-    for y in BAND_H..H {
+    for y in 0..H {
         if let Some((_, d)) = p.span(y, 0, W) {
             for px in d {
                 *px = status_band::mix(*px, BLACK, 0.18);
             }
         }
     }
-}
-
-/// `parts` one after another into `out`, every letter from `from` on small; how many bytes.
-fn sentence(out: &mut [u8], parts: &[&[u8]], from: usize) -> usize {
-    let n = join(out, parts);
-    for b in out[from.min(n)..n].iter_mut() {
-        b.make_ascii_lowercase();
-    }
-    n
 }
 
 /// A box with Studio's corners, 27 for a card and 19 for a key (device px 54 and 38; a box over
