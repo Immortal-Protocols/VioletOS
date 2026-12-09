@@ -279,6 +279,9 @@ pub fn run() -> ! {
             (3,POWER,GET) if m.value == POWER_HAPTIC => board.motor_status(),
             #[cfg(fogona_power)]
             (3,POWER,GET) if m.value == POWER_HAPTIC | 1 => board.motor_table(),
+            // The front camera's DVDD (PM6125 GPIO1), for Camera alone.
+            #[cfg(fogona_power)]
+            (CAMERA_COMPONENT,CAMERA_DVDD,EXECUTE) if m.value <= 1 => board.camera_dvdd(m.value == 1),
             #[cfg(fogona_power)]
             (0,0x4062,EXECUTE) if m.value == 1 => power_backend::prepare_bootloader(),
             #[cfg(moto_board)]

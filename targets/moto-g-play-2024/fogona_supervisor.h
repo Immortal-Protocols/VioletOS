@@ -159,9 +159,13 @@ static struct device_page fg_low_devices[] = {
      * verified (services/power/motor.rs). */
     {POWER, 0x020f0000u,             0x0901b000u, 0},
     {POWER, 0x026e0000u,             0x09001000u, 0}, /* PON write channel */
-    /* (APID 0x94 is PPID 0x062 in the arbiter's table, not GPIO1, which is
-     * APID 0x95: services/power/README.md "The vibration motor".) */
-    {CAMERA, 0x02740000u,            0x0901a000u, 0}, /* PM6125 GPIO1 (APID 0x94): camera_ldo_8m_dvdd */
+    /* PM6125 GPIO1 (PPID 0x0c0) is APID 0x95: its write channel, 0x01e00000 +
+     * 0x10000 * 0x95, the front camera's DVDD enable (camera_ldo_8m_dvdd).
+     * Power switches it for Camera (protocol.rs CAMERA_DVDD) once the live
+     * table gives GPIO1 APID 0x95 alone (services/power/motor.rs DVDD_PIN).
+     * Until 9 December Camera had APID 0x94's channel here, which is PPID
+     * 0x062, not GPIO1. */
+    {POWER, 0x02750000u,             0x0901e000u, 0},
     /* SPMI observer, EE0, APIDs 0x20..0x3f (0x03e00000 + 0x80 n): GPIO9's
      * reads (APID 0x2f at +0x780). An observer channel only reads the PMIC,
      * but a read is begun by writing its command register. */

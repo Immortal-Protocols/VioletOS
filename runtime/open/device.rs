@@ -545,6 +545,33 @@ pub mod camera {
     pub fn frames() -> u32 {
         get(10)
     }
+    /// Power's last answer to Camera about the front sensor's DVDD (PM6125
+    /// GPIO1; targets/moto-g-play-2024/camera.rs `pmic_gpio1_set`), logged when
+    /// it changes: words 24..34 the pin's report, 34 the reply's op << 8 | state.
+    fn dvdd() {
+        static LAST: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+        let answer = get(34);
+        if answer == 0 {
+            return;
+        }
+        let mut report = [0u8; 40];
+        let mut sig = answer;
+        for i in 0..10 {
+            let w = get(24 + i);
+            report[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
+            sig = sig.rotate_left(5) ^ w;
+        }
+        if LAST.swap(sig, core::sync::atomic::Ordering::Relaxed) == sig {
+            return;
+        }
+        let report = super::super::haptic::Report(report);
+        if answer >> 8 == 0 && report.known() {
+            super::super::Log::line(format_args!("camera: front DVDD {}", report));
+        } else {
+            super::super::Log::line(format_args!("camera: front DVDD not switched: Power answered op {}", answer >> 8));
+        }
+    }
+
     /// The CameraFrame header (runtime/open/abi.rs) for the newest frame, its
     /// offset in the window and its length, or the header alone after a failure.
     pub fn newest() -> ([u32; 8], Option<(usize, usize)>) {
@@ -559,6 +586,7 @@ pub mod camera {
                 "camera: state={} err=0x{:x} sensor=0x{:x} frames={} aux=0x{:x}",
                 state, error, get(17), frames, get(23)
             ));
+            dvdd();
         }
         (h, frame)
     }
