@@ -2951,7 +2951,10 @@ impl Runtime {
             // Settings › Privacy: what every app was answered when the system asked for one of its
             // powers (manifest.rs `consents`), and an answer taken back. Settings only
             // (the system capability: policy.rs `sys_cap`).
+            // (not in the 32-bit QEMU image, whose catalog has one 1 MiB window: its look has no Privacy page)
+            #[cfg(not(small_catalog))]
             Some("consents") => self.consents(words.next()),
+            #[cfg(not(small_catalog))]
             Some("consent-set") => match (words.next(), words.next().and_then(Cap::parse), words.next()) {
                 (Some(name), Some(cap), Some(to)) => self.consent_set(name, cap, to),
                 _ => String::from("error usage: consent-set NAME CAP deny|ask\n"),

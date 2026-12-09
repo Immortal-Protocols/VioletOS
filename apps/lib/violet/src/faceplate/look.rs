@@ -146,6 +146,8 @@ impl Default for Settings {
 // (8 Dec, the owner: "load that exact new design, the Studio design, with the settings I have on the
 // localhost") Studio: white page, #f0f0f0 tiles, Inter, the rough marker pictures, gaps 4 and 4, Home
 // 12 in, the agent's liquid edge
+/// The phone's defaults before Studio (origin/main's PHONE_BASE): QEMU's, for the tests that tap it.
+pub const CLASSIC_PHONE_BASE: &[(&str, &str)] = &[("appearance", "light"), ("theme", "ivory"), ("ground", "100"), ("box", "0"), ("keys", "split"), ("typeScale", "small"), ("agentForm", "edge"), ("agentIsle", "word")];
 pub const PHONE_BASE: &[(&str, &str)] = &[("look", "Studio"), ("form", "studio"), ("appearance", "light"), ("theme", "studio"), ("ground", "theme"), ("box", "theme"), ("iconTheme", "rough"), ("icons", "line"), ("switchStyle", "soft"), ("missionsLook", "studio"), ("typeScale", "small"), ("keys", "centre"), ("agentForm", "edge"), ("seam", "4"), ("homeGap", "4"), ("homePad", "12")];
 
 /// The light preset of the phone, "Elfenbein": the ivory theme on its own ground and boxes, as
@@ -534,8 +536,11 @@ pub fn read() -> Settings {
     // version 15 (3 December): a new phone, and every phone once, takes the phone's defaults
     // (PHONE_BASE: Elfenbein, light, the agent's edge; version 13 was the dark one, 14 had no
     // edge). The Mac build, which draws the reference's scenes, keeps the design's.
+    // (9 Dec) QEMU takes the phone's defaults as they were before Studio (CI's tests tap that look); the phone
+    // takes Studio's
+    let qemu = cfg!(not(target_os = "macos")) && crate::sys("device").starts_with("QEMU");
     if cfg!(not(target_os = "macos")) && stored("v").parse::<u32>().unwrap_or(0) < 15 {
-        for (key, value) in PHONE_BASE {
+        for (key, value) in if qemu { CLASSIC_PHONE_BASE } else { PHONE_BASE } {
             settings.put(key, value);
             store(key, value);
         }
@@ -544,7 +549,7 @@ pub fn read() -> Settings {
     // version 18 (8 December): every phone once takes Studio, the owner's design (PHONE_BASE)
     // (9 Dec) only on the phone itself: QEMU (the runtime says "QEMU" for `device`) keeps the look the CI's tests
     // are written for, as it was before Studio
-    if cfg!(not(target_os = "macos")) && stored("v").parse::<u32>().unwrap_or(0) < 18 && !crate::sys("device").starts_with("QEMU") {
+    if cfg!(not(target_os = "macos")) && stored("v").parse::<u32>().unwrap_or(0) < 18 && !qemu {
         for (key, value) in PHONE_BASE {
             settings.put(key, value);
             store(key, value);
