@@ -1070,6 +1070,9 @@ fn pair_theme() -> &'static fp::themes::Theme {
 /// The pairing screen's dress (os/apps/handset.js `pairing`): the other appearance of the
 /// agent's theme, as a pane of its own (no grey shade over it).
 fn pair_dress() -> fp::Roles {
+    if studio::on() {
+        return studio::pair_dress();
+    }
     let theme = pair_theme();
     if fp::look().dark { theme.light } else { theme.dark }
 }
@@ -1095,6 +1098,14 @@ fn pair_mode(a: &Agent) -> Pairing {
 /// The key at the foot (`fp-button shape="block" size="key"`): the margin at the sides, a
 /// module high, 12 above the bottom edge.
 fn foot_key() -> (f32, f32, f32, f32) {
+    foot_key_in(studio::on())
+}
+fn foot_key_in(in_studio: bool) -> (f32, f32, f32, f32) {
+    if in_studio {
+        // (Studio: the black key, 63 high)
+        let h = studio::FOOT_H;
+        return (tokens::layout::MARGIN, tokens::device::HANDSET.height - tokens::layout::MARGIN - h, FULL, h);
+    }
     let h = tokens::module(tokens::device::HANDSET.width, tokens::layout::COLS_COMPACT);
     (tokens::layout::MARGIN, tokens::device::HANDSET.height - tokens::layout::MARGIN - h, FULL, h)
 }
@@ -1159,7 +1170,11 @@ impl PairDrawn {
     /// The small ring's own square in the relay's row: fp-spinner sm, 20 across, centred 16 in
     /// from the row's right edge, with a point of room round its stroke's caps.
     fn spinner(&self) -> (f32, f32, violet::Rect) {
-        let (cx, cy) = (tokens::layout::MARGIN + FULL - tokens::layout::PAD_LG - SPINNER / 2., self.relay + self.row / 2.);
+        let (cx, cy) = if studio::on() {
+            studio::relay_trail(self.relay, SPINNER)
+        } else {
+            (tokens::layout::MARGIN + FULL - tokens::layout::PAD_LG - SPINNER / 2., self.relay + self.row / 2.)
+        };
         let half = SPINNER / 2. + 1.;
         (cx, cy, fp::bounds(cx - half, cy - half, 2. * half, 2. * half))
     }
@@ -1245,13 +1260,13 @@ fn pairing_parts(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> Op
         dust.dust.draw(cv, x, y, PAIRING_RING, d.accent);
     }
     if let Some((x, y, side)) = code {
-        let light = pair_theme().light;
+        let (ink, paper) = code_tones(pair_theme());
         let square = fp::bounds(x, y, side, side);
         cv.set_clip(square.intersect(clip));
-        cv.fill(square, light.key);
+        cv.fill(square, paper);
         let shown = view.code_age(now);
         if let Some(code) = view.code(&a.pairing_url()).as_ref() {
-            code.draw(cv, x, y, side, light.ink_1, light.key, shown);
+            code.draw(cv, x, y, side, ink, paper, shown);
         }
         laid.code_whole = shown.is_none_or(|t| t >= super::code::arrival());
     }
@@ -1380,20 +1395,27 @@ struct PairLayout {
 }
 
 fn pair_layout(f: &Typography, mode: Pairing, secondary: &str, list: &[&str]) -> PairLayout {
-    let head = fp::t().readout_md;
+    pair_layout_in(studio::on(), f, mode, secondary, list)
+}
+/// `pair_layout` in Studio (`in_studio`) or not, whichever look is in use.
+fn pair_layout_in(in_studio: bool, f: &Typography, mode: Pairing, secondary: &str, list: &[&str]) -> PairLayout {
+    let head = if in_studio { studio::pair_head() } else { fp::t().readout_md };
     let top = PAIR_TOP + tokens::layout::STACK_MD;
     let rows = balanced(f, head, secondary, tokens::device::HANDSET.width - 2. * tokens::layout::INSET);
     let plate = top + head.line * (1 + rows.len()) as f32 + tokens::layout::STACK_MD;
     // square, but for the code: 3.6 modules high
-    let high = if mode == Pairing::Code { tokens::module(tokens::device::HANDSET.width, tokens::layout::COLS_COMPACT) * super::code::PLATE_MODULES } else { FULL };
+    // (Studio: the tiles are 344 across, so the square plates too)
+    let square = if in_studio { studio::PAIR_W } else { FULL };
+    let high = if mode == Pairing::Code { tokens::module(tokens::device::HANDSET.width, tokens::layout::COLS_COMPACT) * super::code::PLATE_MODULES } else { square };
     let steps = plate + high + tokens::layout::STACK_MD;
-    let step_rows = step_rows(f, list);
-    let steps_high = step_rows.iter().map(|r| step_height(r)).sum::<f32>();
+    let step_rows = if in_studio { studio::step_rows(f, list) } else { step_rows(f, list) };
+    let steps_high = step_rows.iter().map(|r| if in_studio { studio::step_height(r) } else { step_height(r) }).sum::<f32>();
     let relay = steps + steps_high + tokens::layout::STACK_MD;
     // the display ends a seam over the deck's key (fp-screen no-scroll: what does not fit is cut
     // there, as the relay's row is while the camera's view stands)
-    let cut = (mode != Pairing::Pairing).then(|| foot_key().1 - tokens::layout::SEAM);
-    PairLayout { head: top, rows, plate, high, steps, step_rows, steps_high, relay, row: fp::look().row, cut }
+    let cut = (mode != Pairing::Pairing).then(|| foot_key_in(in_studio).1 - tokens::layout::SEAM);
+    let row = if in_studio { studio::RELAY_H } else { fp::look().row };
+    PairLayout { head: top, rows, plate, high, steps, step_rows, steps_high, relay, row, cut }
 }
 
 /// What the pairing screen says in `mode`: its heading's two tones and its two steps.
@@ -1464,10 +1486,16 @@ fn pairing_at(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> PairD
     let d = pair_dress();
     let theme = pair_theme();
     let mode = pair_mode(a);
+    // (9 Dec) in Studio a white page of the system's own (round 42, studio.rs)
+    let in_studio = studio::on();
     cv.fill(cv.bounds(), d.chassis);
     let press = a.composer.press;
     let tone = |p: Press| if press == Some(p) { d.key_pressed } else { d.key };
-    square(cv, HEAD_KEY.0, HEAD_KEY.1, HEAD_KEY.2, "chevron-down", tone(Press::Close), d.ink_1, press == Some(Press::Close));
+    if in_studio {
+        studio::pair_close(cv, HEAD_KEY, &d, press == Some(Press::Close));
+    } else {
+        square(cv, HEAD_KEY.0, HEAD_KEY.1, HEAD_KEY.2, "chevron-down", tone(Press::Close), d.ink_1, press == Some(Press::Close));
+    }
     if a.emulator && mode == Pairing::Code {
         let (x, y, w, h) = local_key(f, a);
         fp::plate(cv, fp::bounds(x, y, w, h), tone(Press::Local));
@@ -1477,14 +1505,23 @@ fn pairing_at(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> PairD
     let (primary, secondary, list) = pair_words(mode, &name);
     let laid = pair_layout(f, mode, &secondary, &[list[0].as_str(), list[1].as_str()]);
     // the heading (fp-heading size lg) 16 under the key, at the inset
-    let head = fp::t().readout_md;
-    f.label(cv, head, primary, tokens::layout::INSET, laid.head, d.ink_1);
-    for (i, row) in laid.rows.iter().enumerate() {
-        f.label(cv, head, row, tokens::layout::INSET, laid.head + head.line * (i + 1) as f32, d.ink_3);
+    if in_studio {
+        // (Studio: centred, 17/22)
+        studio::pair_heading(cv, f, &d, primary, &laid.rows, laid.head);
+    } else {
+        let head = fp::t().readout_md;
+        f.label(cv, head, primary, tokens::layout::INSET, laid.head, d.ink_1);
+        for (i, row) in laid.rows.iter().enumerate() {
+            f.label(cv, head, row, tokens::layout::INSET, laid.head + head.line * (i + 1) as f32, d.ink_3);
+        }
     }
     // the plate: as wide as the boxes, corner 8; square, but for the code 3.6 modules high
-    let (px, py, side) = (tokens::layout::MARGIN, laid.plate, FULL);
-    let corner = fp::look().corner.tile;
+    // (Studio: a grey tile 8 in, 344 across, corner 23)
+    let (px, py, side) = if in_studio { (studio::PAIR_X, laid.plate, studio::PAIR_W) } else { (tokens::layout::MARGIN, laid.plate, FULL) };
+    let corner = if in_studio { fp::studio::ROW_RADIUS } else { fp::look().corner.tile };
+    let plate = |cv: &mut Canvas, h: f32, fill: u32| {
+        if in_studio { fp::studio::tile(cv, px, py, side, h, fill) } else { fp::tile(cv, fp::bounds(px, py, side, h), fill) }
+    };
     let view = &a.composer.pair;
     if mode == Pairing::Code {
         if view.code_shown.get().is_none() {
@@ -1503,18 +1540,19 @@ fn pairing_at(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> PairD
     match mode {
         Pairing::Code => {
             // always light, whatever the screen's colours: a scanner needs dark on light
-            let light = theme.light;
-            fp::tile(cv, fp::bounds(px, py, side, laid.high), light.key);
+            let (ink, paper) = code_tones(theme);
+            plate(cv, laid.high, paper);
             let shown = view.code_age(now);
             if let Some(code) = view.code(&a.pairing_url()).as_ref() {
                 let (x, y, high) = drawn.code();
-                code.draw(cv, x, y, high, light.ink_1, light.key, shown);
+                code.draw(cv, x, y, high, ink, paper, shown);
             }
             drawn.code_whole = shown.is_none_or(|t| t >= super::code::arrival());
         }
         Pairing::Scan | Pairing::NoCamera => {
-            let dark = theme.dark;
-            fp::tile(cv, fp::bounds(px, py, side, side), dark.recess);
+            // (Studio: the camera's view on the grey tile, the marks and the words in its inks)
+            let dark = if in_studio { d } else { theme.dark };
+            plate(cv, side, if in_studio { d.key } else { dark.recess });
             if mode == Pairing::Scan {
                 draw_camera(cv, a.preview.as_ref(), px, py, side);
                 round_corners(cv, px, py, side, side, corner, d.chassis);
@@ -1525,7 +1563,7 @@ fn pairing_at(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> PairD
             corner_marks(cv, px, py, side, dark.ink_1);
         }
         Pairing::Pairing => {
-            fp::tile(cv, fp::bounds(px, py, side, side), d.key);
+            plate(cv, side, d.key);
             // the agent's ring of fine dust, 96 across, in the accent, its brighter part
             // running round (`createOrb(…, { points: 640, form: 'ring', fine: true })`, think)
             let (x, y) = drawn.ring_at();
@@ -1535,16 +1573,26 @@ fn pairing_at(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> PairD
     }
     drop(ring);
     // the steps, counted
-    steps(cv, f, &d, laid.steps, &laid.step_rows);
+    if in_studio {
+        studio::pair_steps(cv, f, &d, laid.steps, &laid.step_rows);
+    } else {
+        steps(cv, f, &d, laid.steps, &laid.step_rows);
+    }
     // the relay's state: a list of one row with a lamp, or a small ring while it is reached
     let label = fp::t().label;
     let (ry, rh) = (laid.relay, laid.row);
-    fp::tile(cv, fp::bounds(tokens::layout::MARGIN, ry, FULL, rh), d.key);
-    f.label(cv, label, if up { "Relay connected" } else { "Connecting to the relay" }, tokens::layout::MARGIN + tokens::layout::PAD_LG, ry + (rh - label.line) / 2., d.ink_1);
-    let right = tokens::layout::MARGIN + FULL - tokens::layout::PAD_LG;
+    let said = if up { "Relay connected" } else { "Connecting to the relay" };
+    let lamp = tokens::size::LAMP_MD;
+    let lamp_at = if in_studio {
+        studio::pair_relay(cv, f, &d, ry, said);
+        studio::relay_trail(ry, lamp)
+    } else {
+        fp::tile(cv, fp::bounds(tokens::layout::MARGIN, ry, FULL, rh), d.key);
+        f.label(cv, label, said, tokens::layout::MARGIN + tokens::layout::PAD_LG, ry + (rh - label.line) / 2., d.ink_1);
+        (tokens::layout::MARGIN + FULL - tokens::layout::PAD_LG - lamp / 2., ry + rh / 2.)
+    };
     if up {
-        let lamp = tokens::size::LAMP_MD;
-        fp::parts::lamp(cv, right - lamp / 2., ry + rh / 2., lamp, d.active);
+        fp::parts::lamp(cv, lamp_at.0, lamp_at.1, lamp, d.active);
     } else {
         let (cx, cy, _) = drawn.spinner();
         spinner_at(cv, cx, cy, &d, spin_time(now));
@@ -1552,11 +1600,21 @@ fn pairing_at(a: &Agent, cv: &mut Canvas, f: &Typography, now: Instant) -> PairD
     cv.reset_clip();
     if laid.cut.is_some() {
         let (word, glyph) = if mode == Pairing::Code { ("Scan the Mac’s code", "camera") } else { ("Show my code instead", "qr") };
-        large_key(cv, f, foot_key(), word, glyph, press == Some(Press::Foot), &d);
+        if in_studio {
+            studio::pair_key(cv, f, foot_key(), word, glyph, press == Some(Press::Foot));
+        } else {
+            large_key(cv, f, foot_key(), word, glyph, press == Some(Press::Foot), &d);
+        }
     }
     draw_sides(a, cv, &d);
     draw_notice(a, cv, f, &d, !fp::look().dark);
     drawn
+}
+
+/// The code's dots and its paper: always dark on light, whatever the screen's colours (a scanner
+/// needs dark on light); in Studio black on the grey tile (looks.css `.hs-plate`: #F0F0F0, #000).
+fn code_tones(theme: &fp::themes::Theme) -> (u32, u32) {
+    if studio::on() { (fp::studio::INK, fp::studio::TILE) } else { (theme.light.ink_1, theme.light.key) }
 }
 
 /// The large key of a deck in a dress of its own (parts::large_key takes the phone's boxes):
@@ -2600,6 +2658,55 @@ mod tests {
 
     fn near(port: f32, design: f32, what: &str) {
         assert!((port - design).abs() <= 0.501, "{what}: the port has {port}, the design {design}");
+    }
+
+    /// (9 Dec) Studio's white pairing page (studio.rs) where the design has it: studio-pair.json,
+    /// but for the code's tile 291.6 high, as the owner's settings (gaps 4) make it on localhost,
+    /// where the picture (no gap set) has 294.3; everything under it is 2.7 higher.
+    #[test]
+    fn the_studio_pairing_page_stands_where_the_design_has_it() {
+        let f = Typography::load();
+        let (primary, secondary, list) = pair_words(Pairing::Code, "Studio Mac");
+        let laid = pair_layout_in(true, &f, Pairing::Code, &secondary, &[list[0].as_str(), list[1].as_str()]);
+        let lower = 294.3 - 291.6;
+        near(laid.head, 112., "Pair");
+        assert_eq!(laid.rows, ["with your Mac"]);
+        near(laid.plate, 172., "the code's tile");
+        near(laid.high, 291.6, "its height");
+        near(laid.steps, 482.3 - lower, "the steps");
+        near(laid.steps_high, 112., "their height");
+        near(laid.relay, 610.3 - lower, "the relay's row");
+        near(laid.row, 64., "its height");
+        assert_eq!(foot_key_in(true), (12., 725., 336., 63.));
+        let (lx, ly) = studio::relay_trail(laid.relay, tokens::size::LAMP_MD);
+        near(lx - 5., 312., "the lamp");
+        near(ly - 5., 637.3 - lower, "the lamp");
+        let Some(design) = reference("studio-pair") else { return };
+        let (x, y, w, h) = part(&design, "div.hs-plate", None);
+        assert_eq!((x, w), (studio::PAIR_X, studio::PAIR_W));
+        near(laid.plate, y, "the code's tile");
+        near(laid.high + lower, h, "its height");
+        let (x, y, w, h) = part(&design, "div.hs-steps", None);
+        assert_eq!((x, w), (studio::PAIR_X, studio::PAIR_W));
+        near(laid.steps + lower, y, "the steps");
+        near(laid.steps_high, h, "their height");
+        let (x, y, w, h) = part(&design, "fp-row.row", None);
+        assert_eq!((x, w, h), (studio::RELAY_X, studio::RELAY_W, studio::RELAY_H));
+        near(laid.relay + lower, y, "the relay's row");
+        // (a text's box in Studio's pictures is its glyphs' 20 or 17, inside its line: the line's
+        // top is half the difference over it)
+        let top = |text: &str| {
+            let p = design["parts"].as_array().unwrap().iter().find(|p| p["text"] == text).unwrap();
+            let n = |k: &str| p[k].as_f64().unwrap() as f32;
+            (n("x"), n("y") - (n("line") - n("h")) / 2.)
+        };
+        near(laid.head, top(primary).1, primary);
+        near(laid.head + studio::pair_head().line, top(&secondary).1, &secondary);
+        let (x, y) = top(&list[0]);
+        near(studio::STEP_WORDS_X, x, &list[0]);
+        near(laid.steps + lower + (studio::STEP_H - 20.) / 2., y, &list[0]);
+        let (x, y, w, h) = part(&design, "fp-button.press", Some(336.));
+        assert_eq!((x, y, w, h), foot_key_in(true));
     }
 
     #[test]
