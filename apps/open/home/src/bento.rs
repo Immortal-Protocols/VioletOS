@@ -1224,7 +1224,7 @@ impl Home {
     /// (9 Dec, faceplate e5e53c9 `firstRun`, os/shell.js `setupFoot`, os/looks.css `.os-setup`)
     /// The first run in Studio, at Home's foot as every foot is: no card; the tiles go into the
     /// page over 16, then the plain page; one line centred in the soft ink, 12 over the key
-    /// (where you are of the two steps); the key, black, 63 high, 23 round, Home's padding from
+    /// (where you are of the two steps); the key, black, 63 high, 19 round, Home's padding from
     /// each side and 24 over the bottom: the Wi-Fi picture and "Connect to Wi-Fi"; while it
     /// joins, grey, the ring turning and the network's name; then a QR picture and "Pair with
     /// your Mac". Its touch is the whole key.
@@ -1263,7 +1263,10 @@ impl Home {
             (false, false) => (st::KEY, st::ON_KEY),
             (false, true) => (st::KEY_PRESSED, st::ON_KEY),
         };
-        canvas.round_rect(key, st::ROW_RADIUS * fp::SCALE, fill);
+        // (9 Dec, item 52; the owner: "some of the buttons at the bottom don't have consistent rounded
+        // corners") every key at a foot has the key's corner, 19 (interactions.foot.keyCorner), not
+        // the row's 23
+        canvas.round_rect(key, st::KEY_RADIUS * fp::SCALE, fill);
         let words = fp::Style { size: 15.0, line: 20.0, tracking_em: -0.112 / 15.0, ..st::text_style() };
         let tw = self.fonts.width(words, word);
         let mark = if joining { 24.0 } else { 20.0 };
