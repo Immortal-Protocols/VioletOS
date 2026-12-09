@@ -718,7 +718,7 @@ fn line_of(phase: &Phase) -> (String, bool) {
 /// (9 Dec, faceplate 7858068: handset.js `updates` in Studio, os/looks.css `.hs-build`, `.hs-step`,
 /// `.hs-done`, `interactions.updates`; reference owner-settings-updates) Settings › Updates in
 /// Studio, the website's Build screen made the phone's page: the version as the page's figure,
-/// the four parts of a build as tiles 78 high, each a black disc with a white tick when done, a
+/// the four parts of a build as rows 86 high (9 Dec: Settings' one rule, 14/20, 26 in), each a black disc with a white tick when done, a
 /// turning ring while it is fetched, a grey disc while it waits; at the foot the black card that
 /// says where the phone stands. What it shows is the update's own state (`Phase`): a download
 /// fills the first four fifths of the parts, the check of what came the last fifth.
@@ -728,15 +728,17 @@ mod build {
     use violet::faceplate::{self as fp, interactions, studio as st, Style, Typography};
     use violet::{Canvas, Color};
 
-    /// The figure's block (`.st-cellfig`), then 24, the parts, 24, the card.
-    const STEP_H: f32 = 78.0;
-    const CARD_H: f32 = 72.0;
+    /// The figure's block (`.st-cellfig`), then 24, the parts, 24, the card. (9 Dec, the owner:
+    /// "the containers don't follow consistent padding": a part and the card are rows of
+    /// Settings, 86 high with their two lines, every line one line.)
+    const STEP_H: f32 = studio::ROW_TWO;
+    const CARD_H: f32 = studio::ROW_TWO;
     const STACK: f32 = 24.0;
-    /// A part's words 26 in, its disc 22 from its end; the card's disc 24 in, its words 18 after it.
+    /// A part's words 26 in, its disc 26 from its end; the card's disc 26 in, its words 18 after it.
     const STEP_IN: f32 = 26.0;
-    const STEP_END: f32 = 22.0;
+    const STEP_END: f32 = 26.0;
     const DISC: f32 = 32.0;
-    const CARD_IN: f32 = 24.0;
+    const CARD_IN: f32 = 26.0;
     const CARD_DISC: f32 = 40.0;
     const CARD_GAP: f32 = 18.0;
     const RING: f32 = 28.0;
@@ -752,18 +754,18 @@ mod build {
         steps_top() + 4.0 * STEP_H + 3.0 * studio::seam() + STACK
     }
 
-    /// A part's name (15/20) and what it is (14/20, the soft ink): -0.12 px of tracking.
+    /// A part's name and what it is (14/20, the soft ink): -0.12 px of tracking.
     fn name_style() -> Style {
-        Style { size: 15.0, line: 20.0, tracking_em: -0.12 / 15.0, ..st::text_style() }
+        Style { tracking_em: -0.12 / 14.0, ..st::text_style() }
     }
 
     fn what_style() -> Style {
         Style { tracking_em: -0.12 / 14.0, ..st::text_style() }
     }
 
-    /// The card's first line (17/22) and its second (14/20).
+    /// The card's first line and its second (14/20: one size of type, as every row).
     fn title_style() -> Style {
-        Style { size: 17.0, line: 22.0, tracking_em: -0.112 / 17.0, ..st::text_style() }
+        Style { tracking_em: -0.12 / 14.0, ..st::text_style() }
     }
 
     fn card_w() -> f32 {
@@ -813,16 +815,14 @@ mod build {
         server && !matches!(phase, Phase::Checking | Phase::Downloading { .. } | Phase::Verifying { .. } | Phase::Ready(_))
     }
 
+    /// The card's second line: one line, cut with "…" (a pill never grows).
     fn lines(f: &Typography, second: &str) -> Vec<String> {
-        let mut lines = fp::parts::wrap(f, what_style(), second, card_w());
-        lines.truncate(5);
-        lines
+        vec![fp::parts::one_line_text(f, what_style(), second, card_w())]
     }
 
-    /// The card's top and height (72, or more for a long second line).
-    pub fn card(f: &Typography, second: &str) -> (f32, f32) {
-        let n = lines(f, second).len().max(1) as f32;
-        (card_top(), CARD_H.max(22.0 + 20.0 * n + 2.0 * 15.0))
+    /// The card's top and height: a row's, 86.
+    pub fn card(_f: &Typography, _second: &str) -> (f32, f32) {
+        (card_top(), CARD_H)
     }
 
     /// The tick of a done part: the design's path M6.5 12.5 l3.5 3.5 7.5-8 in a box of 18 (of 24),
@@ -855,8 +855,9 @@ mod build {
             st::tile(cv, x, top, w, STEP_H, st::TILE);
             let what = what.replace("{apps}", &apps.to_string());
             let words = top + (STEP_H - 40.0) / 2.0;
-            f.label(cv, name_style(), name, x + STEP_IN, words, st::INK);
-            f.label(cv, what_style(), &what, x + STEP_IN, words + 20.0, st::SOFT);
+            let room = w - STEP_IN - STEP_END - DISC - 12.0;
+            fp::parts::one_line(cv, f, name_style(), name, x + STEP_IN, words, room, st::INK);
+            fp::parts::one_line(cv, f, what_style(), &what, x + STEP_IN, words + 20.0, room, st::SOFT);
             let (cx, cy) = (x + w - STEP_END - DISC / 2.0, top + STEP_H / 2.0);
             match states[j] {
                 Step::Done => {
@@ -887,10 +888,10 @@ mod build {
         }
         let tx = x + CARD_IN + CARD_DISC + CARD_GAP;
         let rows = lines(f, &second);
-        let words = top + (h - 22.0 - 20.0 * rows.len() as f32) / 2.0;
+        let words = top + (h - 20.0 - 20.0 * rows.len() as f32) / 2.0;
         fp::parts::clip(cv, f, title_style(), &first, tx, words, card_w(), st::ON_KEY);
         for (i, line) in rows.iter().enumerate() {
-            f.label(cv, what_style(), line, tx, words + 22.0 + 20.0 * i as f32, CARD_SOFT);
+            f.label(cv, what_style(), line, tx, words + 20.0 + 20.0 * i as f32, CARD_SOFT);
         }
     }
 

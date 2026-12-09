@@ -14,8 +14,12 @@ cities), so a page whose words differ from the design's is compared for its layo
 """
 from faceplate_scenes_owner import owner_app
 
+# (9 Dec) the handset in the design's situation (os/apps/handset.js): a radio on T-Mobile's LTE, so Mobile data stands
+# first in the connections, and the design's five networks with Studio joined (faceplate_scenes_settings_pages.WIFI)
+from faceplate_scenes_settings_pages import WIFI
+
 # where the rows of the first page stand in Studio (logical px, their middles)
-ROOT = {"Type": 270, "Spacing": 338, "Wi-Fi": 426, "Bluetooth": 494, "Hotspot": 562}
+ROOT = {"Type": 270, "Spacing": 338, "Mobile data": 426, "Wi-Fi": 494, "Bluetooth": 562, "Hotspot": 630}
 
 
 def opened(name):
@@ -23,7 +27,7 @@ def opened(name):
     def then(session):
         session.tap(180, ROOT[name])
         session.settle(quiet=.6)
-    return owner_app("settings", then=then)
+    return owner_app("settings", then=then, answers=WIFI)
 
 
 def found(words):
@@ -35,10 +39,11 @@ def found(words):
         session.settle()
         session.tap(180, 230)
         session.settle(quiet=.8)
-    return owner_app("settings", then=then)
+    return owner_app("settings", then=then, answers=WIFI)
 
 
 SCENES = {
+    "owner-settings": owner_app("settings", answers=WIFI),
     "owner-settings-type": opened("Type"),
     "owner-settings-spacing": opened("Spacing"),
     "owner-settings-hotspot": opened("Hotspot"),
@@ -62,7 +67,17 @@ def searched(words):
         session.settle()
         session.tap(335, 758)
         session.settle(quiet=.8)
-    return owner_app("settings", then=then)
+    return owner_app("settings", then=then, answers=WIFI)
 
 
 SCENES["owner-settings-none"] = searched("Night light")
+
+# (9 Dec, faceplate 240f3f0) Wi-Fi › a secured network: the password card over the list
+def password(session):
+    session.tap(180, ROOT["Wi-Fi"])
+    session.settle(quiet=.6)
+    session.tap(180, 397)
+    session.settle(quiet=.8)
+
+
+SCENES["owner-wifi-password"] = owner_app("settings", then=password, answers=WIFI)
