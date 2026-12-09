@@ -6,7 +6,9 @@
 //   node tools/render_marks.mjs [--origin http://localhost:4410] [--set rough]
 //
 // What is made (JOBS below):
-//   apps/lib/violet/marks/pixels-64.bin    32 logical: Home's rows (ICON_LG), the Store's and Music's rows
+//   apps/lib/violet/marks/pixels-64.bin    32 logical: Home's rows (ICON_LG), the Store's and Music's rows; their
+//                                          drawing (frames 1 … from − 1) is the picture at rest (a row draws
+//                                          itself only on Home's first showing after the phone starts)
 //   apps/lib/violet/marks/pixels-96.bin    48 logical: Home's tiles, the build's, My Violet's rows, the Arcade's games
 //   system/compositor/prompt-pictures.mkp  64 logical: the prompts' picture (.sy-ask, size lg; Compass, Maps, the
 //                                          pairing rune), for tools/build_faceplate_prompt.py (Display's atlas)
@@ -37,7 +39,7 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const ORIGIN = opt('origin', 'http://localhost:4410'), SET = opt('set', 'rough');
 const NOT_IN_ROWS = ['build', 'plant', 'tree', 'bluetooth'];
 const JOBS = [
-  { size: 32, out: 'apps/lib/violet/marks/pixels-64.bin', skip: NOT_IN_ROWS },
+  { size: 32, out: 'apps/lib/violet/marks/pixels-64.bin', skip: NOT_IN_ROWS, drawnAtRest: true },
   { size: 48, out: 'apps/lib/violet/marks/pixels-96.bin', skip: ['tree', 'bluetooth'] },
   { size: 64, out: 'system/compositor/prompt-pictures.mkp', only: ['compass', 'maps', 'bluetooth'] },
 ];
@@ -58,8 +60,8 @@ await send('Page.enable'); await send('Runtime.enable');
 await send('Page.navigate', { url: `${ORIGIN}/render-marks-blank` }); await sleep(800);
 await run(`document.open(); document.write('<!doctype html><html><body style="margin:0;background:#fff"><div id="stage"></div></body></html>'); document.close(); 1`);
 const films = await run(`(async () => { const { artFilm, ART_NAMES } = await import('/src/icons/art.js'); const out = {};
-  for (const n of ART_NAMES) { const f = artFilm(n, ${JSON.stringify(SET)}); if (f && f.vb[0] === 100 && f.vb[1] === 100) out[n] = f.frames.length; } return out; })()`);
-console.log(`${Object.keys(films).length} films in ${SET}: ${Object.entries(films).map(([n, k]) => `${n} ${k}`).join(', ')}`);
+  for (const n of ART_NAMES) { const f = artFilm(n, ${JSON.stringify(SET)}); if (f && f.vb[0] === 100 && f.vb[1] === 100) out[n] = [f.frames.length, f.from || 1]; } return out; })()`);
+console.log(`${Object.keys(films).length} films in ${SET}: ${Object.entries(films).map(([n, [k]]) => `${n} ${k}`).join(', ')}`);
 
 // ---- PNG (8-bit RGB or RGBA, as Chrome writes it) to grey values
 function png(buf) {
@@ -79,7 +81,7 @@ function png(buf) {
 const entries = [];
 for (const S of SIZES) {
   const M = Math.ceil(S * 0.3), cell = S + 2 * M; // room round the box: the strokes and the tear reach past it (overflow visible)
-  for (const [name, count] of Object.entries(films)) {
+  for (const [name, [count, from]] of Object.entries(films)) {
     const W = cell * count, H = cell;
     await send('Emulation.setDeviceMetricsOverride', { width: W, height: H, deviceScaleFactor: DPR, mobile: false });
     // each frame in its own <svg class="art">, as dots.js renders it (display block, overflow visible), on whole device pixels
@@ -97,7 +99,7 @@ for (const S of SIZES) {
     if (x1 < 0) { console.log(`  ${name} at ${S}: nothing drawn, left to the strokes`); continue; }
     if (x0 === 0 || y0 === 0 || x1 === C - 1 || y1 === C - 1) throw new Error(`${name} at ${S}: the drawing reaches the edge of its room`);
     const w = x1 - x0 + 1, h = y1 - y0 + 1, cut = frames.map((cov) => { const b = Buffer.alloc(w * h); for (let y = 0; y < h; y++) b.set(cov.subarray((y0 + y) * C + x0, (y0 + y) * C + x0 + w), y * w); return b; });
-    entries.push({ name, side: S * DPR, ox: x0 - M * DPR, oy: y0 - M * DPR, w, h, frames: cut });
+    entries.push({ name, side: S * DPR, ox: x0 - M * DPR, oy: y0 - M * DPR, w, h, frames: cut, from });
   }
   console.log(`  ${S} (${S * DPR} device px): ${entries.filter((e) => e.side === S * DPR).length} films`);
 }
@@ -108,7 +110,9 @@ for (const job of JOBS) {
   const parts = [Buffer.from('MKP2'), Buffer.from(new Uint16Array([list.length]).buffer)];
   for (const e of list) {
     // the frames that differ, each kept once (a film's rest copy, a drawing that is whole already)
-    const kept = [], at = e.frames.map((f) => { const k = kept.findIndex((g) => Buffer.compare(g, f) === 0); if (k >= 0) return k; kept.push(f); return kept.length - 1; });
+    // drawnAtRest: the drawing (frames 1 … from − 1) shown as the picture at rest
+    const frames = job.drawnAtRest ? e.frames.map((f, i) => (i > 0 && i < e.from ? e.frames[0] : f)) : e.frames;
+    const kept = [], at = frames.map((f) => { const k = kept.findIndex((g) => Buffer.compare(g, f) === 0); if (k >= 0) return k; kept.push(f); return kept.length - 1; });
     const stream = zlib.deflateRawSync(Buffer.concat(kept), { level: 9, memLevel: 9 });
     const head = Buffer.alloc(1 + e.name.length + 14 + 2 * at.length + 4); let o = 0;
     head[o++] = e.name.length; head.write(e.name, o, 'ascii'); o += e.name.length;

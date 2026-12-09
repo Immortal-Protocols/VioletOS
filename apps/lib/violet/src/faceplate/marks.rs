@@ -1,5 +1,6 @@
 //! (8 Dec) The marker pictures: the design's rough marker icons (src/icons/art.js in Faceplate), every
-//! frame of every film flattened into polylines on a 100 grid by tools/import_faceplate.py (marks).
+//! frame of every film flattened into polylines on a 100 grid by tools/import_faceplate.py (marks; 9 Dec:
+//! MRK2, each point a step from the last).
 //! Read once from /etc/marks/marks.bin in the image (the host build carries its own copy), drawn as
 //! round-capped lines. A picture draws itself once (frames 1 … from − 1), then boils, or, for the
 //! ones that turn (the flag, the record, the voice …), plays its film for as long as it is shown.
@@ -45,7 +46,7 @@ fn load() -> Vec<u8> {
 fn parse(data: Vec<u8>) -> Marks {
     let mut films = Vec::new();
     let rd16 = |d: &[u8], i: usize| u16::from_le_bytes([d[i], d[i + 1]]) as usize;
-    if data.len() < 6 || &data[..4] != b"MRK1" {
+    if data.len() < 6 || &data[..4] != b"MRK2" {
         return Marks { data, films };
     }
     let count = rd16(&data, 4);
@@ -67,7 +68,10 @@ fn parse(data: Vec<u8>) -> Marks {
             i += 4;
             for _ in 0..strokes {
                 let pts = rd16(&data, i + 1);
-                i += 3 + pts * 2;
+                i += if pts > 0 { 3 + 2 } else { 3 };
+                for _ in 1..pts {
+                    i += if data[i] == 0x80 { 4 } else { 2 };
+                }
             }
             i += dots * 4;
             frames.push((start, i));
@@ -121,14 +125,25 @@ pub fn strokes(cv: &mut Canvas, name: &str, frame: usize, x: f32, y: f32, side: 
             let w = (d[i] as f32 / 10.0 * k).max(1.0);
             let pts = rd16(i + 1);
             i += 3;
-            let mut last: Option<(f32, f32)> = None;
-            for _ in 0..pts {
-                let p = (x + coord(d[i]) * k, y + coord(d[i + 1]) * k);
-                if let Some(a) = last {
-                    cv.line(a.0, a.1, p.0, p.1, w, color);
+            if pts == 0 {
+                continue;
+            }
+            // (MRK2: the first point where it is, each next as a step from the last, or after -128, 0
+            // where it is)
+            let (mut qx, mut qy) = (d[i], d[i + 1]);
+            i += 2;
+            let mut last = (x + coord(qx) * k, y + coord(qy) * k);
+            for _ in 1..pts {
+                if d[i] == 0x80 {
+                    (qx, qy) = (d[i + 2], d[i + 3]);
+                    i += 4;
+                } else {
+                    (qx, qy) = (qx.wrapping_add(d[i]), qy.wrapping_add(d[i + 1]));
+                    i += 2;
                 }
-                last = Some(p);
-                i += 2;
+                let p = (x + coord(qx) * k, y + coord(qy) * k);
+                cv.line(last.0, last.1, p.0, p.1, w, color);
+                last = p;
             }
         }
         for _ in 0..dots {
@@ -152,30 +167,167 @@ pub fn strokes(cv: &mut Canvas, name: &str, frame: usize, x: f32, y: f32, side: 
 /// Format (little endian): b"MKP2", u16 films; per film: u8 name length, name, u16 side (device
 /// px), i16 x, i16 y (the bitmap's top left from the box's), u16 w, u16 h, u16 frames, u16 kept,
 /// per frame u16 (its kept frame), u32 length, the kept frames' w × h coverage as raw DEFLATE.
-/// The handset's DEFLATE decoder (the boot image's ramdisk is inflated with it), so the
-/// applications that draw pictures carry no other.
-#[allow(dead_code)]
-#[path = "../../../../../runtime/open/inflate.rs"]
-mod inflate;
+/// Raw DEFLATE (RFC 1951) into a buffer that holds all of it, as runtime/open/inflate.rs decodes
+/// the boot image's ramdisk, kept small: every application that draws a picture carries it (the
+/// loader's room under the ABL's FDT is a few KiB).
+mod inflate {
+    struct Bits<'a> {
+        src: &'a [u8],
+        at: usize,
+        bits: u32,
+        n: u32,
+    }
+
+    impl Bits<'_> {
+        fn take(&mut self, k: u32) -> Option<u32> {
+            while self.n < k {
+                self.bits |= (*self.src.get(self.at)? as u32) << self.n;
+                self.at += 1;
+                self.n += 8;
+            }
+            let v = self.bits & ((1 << k) - 1);
+            self.bits >>= k;
+            self.n -= k;
+            Some(v)
+        }
+    }
+
+    /// A canonical Huffman code: how many codes of each length, the symbols in code order.
+    struct Code {
+        count: [u16; 16],
+        sym: [u16; 320],
+    }
+
+    fn code(lengths: &[u8]) -> Code {
+        let mut c = Code { count: [0; 16], sym: [0; 320] };
+        let mut next = [0u16; 16];
+        for &l in lengths {
+            c.count[l as usize & 15] += 1;
+        }
+        c.count[0] = 0;
+        for l in 1..16 {
+            next[l] = next[l - 1] + c.count[l - 1];
+        }
+        for (s, &l) in lengths.iter().enumerate() {
+            if l != 0 {
+                c.sym[next[l as usize & 15] as usize] = s as u16;
+                next[l as usize & 15] += 1;
+            }
+        }
+        c
+    }
+
+    fn decode(c: &Code, b: &mut Bits) -> Option<usize> {
+        let (mut code, mut first, mut index) = (0i32, 0i32, 0i32);
+        for l in 1..16 {
+            code |= b.take(1)? as i32;
+            let n = c.count[l] as i32;
+            if code - n < first {
+                return Some(*c.sym.get((index + code - first) as usize)? as usize);
+            }
+            index += n;
+            first = (first + n) << 1;
+            code <<= 1;
+        }
+        None
+    }
+
+    /// Decode `src` into `out`; the bytes written.
+    pub fn into(src: &[u8], out: &mut [u8]) -> Option<usize> {
+        let mut b = Bits { src, at: 0, bits: 0, n: 0 };
+        let mut o = 0;
+        loop {
+            let last = b.take(1)?;
+            let kind = b.take(2)?;
+            if kind == 0 {
+                b.bits = 0;
+                b.n = 0;
+                let len = b.take(16)? as usize;
+                b.take(16)?;
+                out.get_mut(o..o + len)?.copy_from_slice(src.get(b.at..b.at + len)?);
+                b.at += len;
+                o += len;
+            } else {
+                let mut lengths = [0u8; 320];
+                let (lit, dist) = if kind == 1 {
+                    for (i, l) in lengths.iter_mut().enumerate() {
+                        *l = if i < 144 { 8 } else if i < 256 { 9 } else if i < 280 { 7 } else if i < 288 { 8 } else { 5 };
+                    }
+                    (288, 30)
+                } else {
+                    let (hlit, hdist, hclen) = (b.take(5)? as usize + 257, b.take(5)? as usize + 1, b.take(4)? as usize + 4);
+                    let mut cl = [0u8; 19];
+                    for &k in [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15].iter().take(hclen) {
+                        cl[k] = b.take(3)? as u8;
+                    }
+                    let cl = code(&cl);
+                    let mut i = 0;
+                    while i < hlit + hdist {
+                        let s = decode(&cl, &mut b)?;
+                        let (v, r) = match s {
+                            0..=15 => (s as u8, 1),
+                            16 => (*lengths.get(i.checked_sub(1)?)?, 3 + b.take(2)? as usize),
+                            17 => (0, 3 + b.take(3)? as usize),
+                            _ => (0, 11 + b.take(7)? as usize),
+                        };
+                        lengths.get_mut(i..i + r)?.fill(v);
+                        i += r;
+                    }
+                    lengths.copy_within(hlit..hlit + hdist, 288);
+                    lengths[hlit..288].fill(0);
+                    (288, hdist)
+                };
+                let (lc, dc) = (code(&lengths[..lit]), code(&lengths[288..288 + dist]));
+                loop {
+                    let s = decode(&lc, &mut b)?;
+                    if s < 256 {
+                        *out.get_mut(o)? = s as u8;
+                        o += 1;
+                    } else if s == 256 {
+                        break;
+                    } else {
+                        const LEN: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+                        const DIST: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+                        let i = s - 257;
+                        let len = *LEN.get(i)? as usize + b.take(if (8..28).contains(&i) { (i as u32 - 4) / 4 } else { 0 })? as usize;
+                        let d = decode(&dc, &mut b)?;
+                        let back = *DIST.get(d)? as usize + b.take(if d >= 4 { (d as u32 - 2) / 2 } else { 0 })? as usize;
+                        let from = o.checked_sub(back)?;
+                        for k in 0..len {
+                            *out.get_mut(o + k)? = out[from + k];
+                        }
+                        o += len;
+                    }
+                }
+            }
+            if last == 1 {
+                return Some(o);
+            }
+        }
+    }
+}
 
 pub mod pixels {
+    use super::inflate;
     use crate::canvas::{Canvas, Color};
     use std::cell::RefCell;
-
-    use super::inflate;
 
     /// The sizes there are pixels for (device px): 32 and 48 a side.
     pub const SIDES: [u16; 2] = [64, 96];
 
     struct Film {
-        name: String,
+        /// where its name, its frames' table and its stream are in the file
+        name: (usize, usize),
+        table: usize,
+        frames: usize,
+        stream: (usize, usize),
         ox: i32,
         oy: i32,
         w: usize,
         h: usize,
-        frames: Vec<u16>,
         kept: usize,
-        stream: (usize, usize),
+        /// its kept frames inflated, once drawn
+        open: Option<Vec<u8>>,
     }
 
     struct Size {
@@ -184,76 +336,51 @@ pub mod pixels {
         films: Vec<Film>,
     }
 
-    #[derive(Default)]
-    struct Store {
-        sizes: Vec<Size>,
-        /// films inflated: (side, film), their kept frames one after another, when last drawn
-        open: Vec<((u16, usize), Vec<u8>, u64)>,
-        clock: u64,
-    }
-
     thread_local! {
-        static STORE: RefCell<Store> = RefCell::new(Store::default());
+        static SIZES: RefCell<Vec<Size>> = const { RefCell::new(Vec::new()) };
     }
 
-    /// Bytes of inflated films kept at most.
+    /// Bytes of inflated films kept at most (Home's pictures are some 1.3 MB); past it the others
+    /// are let go.
     const KEPT: usize = 4 << 20;
 
     fn load(side: u16) -> Vec<u8> {
         #[cfg(feature = "image-fonts")]
-        {
-            std::fs::read(format!("/etc/marks/pixels-{side}.bin")).unwrap_or_default()
-        }
+        let file = match side {
+            64 => std::fs::read("/etc/marks/pixels-64.bin"),
+            96 => std::fs::read("/etc/marks/pixels-96.bin"),
+            _ => return Vec::new(),
+        };
         #[cfg(not(feature = "image-fonts"))]
-        {
-            match side {
-                64 => include_bytes!("../../marks/pixels-64.bin").to_vec(),
-                96 => include_bytes!("../../marks/pixels-96.bin").to_vec(),
-                _ => Vec::new(),
-            }
-        }
+        let file: std::io::Result<Vec<u8>> = Ok(match side {
+            64 => include_bytes!("../../marks/pixels-64.bin").to_vec(),
+            96 => include_bytes!("../../marks/pixels-96.bin").to_vec(),
+            _ => return Vec::new(),
+        });
+        file.unwrap_or_default()
     }
 
     fn parse(side: u16, data: Vec<u8>) -> Size {
         let mut films = Vec::new();
-        let u16_at = |d: &[u8], i: usize| u16::from_le_bytes([d[i], d[i + 1]]);
-        let count = if data.len() >= 6 && &data[..4] == b"MKP2" { u16_at(&data, 4) as usize } else { 0 };
+        let at = |i: usize| data.get(i..i + 2).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]) as usize);
+        let count = if data.starts_with(b"MKP2") { at(4) } else { 0 };
         let mut i = 6;
         for _ in 0..count {
-            let Some(&n) = data.get(i) else { break };
-            let n = n as usize;
-            if i + 1 + n + 14 > data.len() {
-                break;
-            }
-            let name = String::from_utf8_lossy(&data[i + 1..i + 1 + n]).into_owned();
+            let n = data.get(i).copied().unwrap_or(0) as usize;
+            let name = (i + 1, i + 1 + n);
             i += 1 + n;
-            let at = |k: usize| u16_at(&data, i + k);
-            let (s, ox, oy, w, h, frames_n, kept) = (at(0), at(2) as i16, at(4) as i16, at(6) as usize, at(8) as usize, at(10) as usize, at(12) as usize);
-            i += 14;
-            if i + 2 * frames_n + 4 > data.len() {
+            let (s, frames, kept) = (at(i), at(i + 10), at(i + 12));
+            let film = Film { name, table: i + 14, frames, stream: (0, 0), ox: at(i + 2) as i16 as i32, oy: at(i + 4) as i16 as i32, w: at(i + 6), h: at(i + 8), kept, open: None };
+            i += 14 + 2 * frames;
+            let len = at(i) | at(i + 2) << 16;
+            let stream = (i + 4, i + 4 + len);
+            i = stream.1;
+            if i > data.len() || s != side as usize {
                 break;
             }
-            let frames: Vec<u16> = (0..frames_n).map(|k| u16_at(&data, i + 2 * k)).collect();
-            i += 2 * frames_n;
-            let len = u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]) as usize;
-            i += 4;
-            let stream = (i, (i + len).min(data.len()));
-            i += len;
-            if s == side && frames.iter().all(|&k| (k as usize) < kept) {
-                films.push(Film { name, ox: ox as i32, oy: oy as i32, w, h, frames, kept, stream });
-            }
+            films.push(Film { stream, ..film });
         }
         Size { side, data, films }
-    }
-
-    /// Whether there are pixels of `name` for a box `side` device px across.
-    pub fn has(name: &str, side: f32) -> bool {
-        let Some(side) = whole(side) else { return false };
-        STORE.with(|s| {
-            let mut s = s.borrow_mut();
-            let k = size(&mut s, side);
-            s.sizes[k].films.iter().any(|f| f.name == name)
-        })
     }
 
     /// The size a box `side` device px across is, if there are pixels for it.
@@ -262,12 +389,25 @@ pub mod pixels {
         SIDES.iter().copied().find(|&s| s as f32 == r && (side - r).abs() < 0.01)
     }
 
-    fn size(s: &mut Store, side: u16) -> usize {
-        if let Some(k) = s.sizes.iter().position(|z| z.side == side) {
-            return k;
-        }
-        s.sizes.push(parse(side, load(side)));
-        s.sizes.len() - 1
+    /// Whether there are pixels of `name` for a box `side` device px across.
+    pub fn has(name: &str, side: f32) -> bool {
+        let Some(side) = whole(side) else { return false };
+        SIZES.with(|cell| {
+            let mut sizes = cell.borrow_mut();
+            let z = size(&mut sizes, side);
+            z.films.iter().any(|f| &z.data[f.name.0..f.name.1] == name.as_bytes())
+        })
+    }
+
+    fn size(sizes: &mut Vec<Size>, side: u16) -> &mut Size {
+        let k = match sizes.iter().position(|z| z.side == side) {
+            Some(k) => k,
+            None => {
+                sizes.push(parse(side, load(side)));
+                sizes.len() - 1
+            }
+        };
+        &mut sizes[k]
     }
 
     /// Lay `color` with the browser's coverage of frame `frame` of `name`, its box `side` device
@@ -275,43 +415,37 @@ pub mod pixels {
     /// pixels for this picture at this size.
     pub fn draw(cv: &mut Canvas, name: &str, frame: usize, x: f32, y: f32, side: f32, color: Color) -> bool {
         let Some(side) = whole(side) else { return false };
-        STORE.with(|cell| {
-            let mut s = cell.borrow_mut();
-            let k = size(&mut s, side);
-            let Some(fi) = s.sizes[k].films.iter().position(|f| f.name == name) else { return false };
-            let (ox, oy, w, h, kept, at) = {
-                let f = &s.sizes[k].films[fi];
-                (f.ox, f.oy, f.w, f.h, f.kept, f.frames.get(frame % f.frames.len().max(1)).copied())
-            };
-            let Some(at) = at else { return false };
-            if w == 0 || h == 0 {
+        SIZES.with(|cell| {
+            let mut sizes = cell.borrow_mut();
+            let held: usize = sizes.iter().flat_map(|z| &z.films).filter_map(|f| f.open.as_ref()).map(Vec::len).sum();
+            let z = size(&mut sizes, side);
+            let Some(fi) = z.films.iter().position(|f| &z.data[f.name.0..f.name.1] == name.as_bytes()) else { return false };
+            let f = &z.films[fi];
+            let (w, n) = (f.w, f.w * f.h);
+            if f.frames == 0 || n == 0 {
                 return false;
             }
-            s.clock += 1;
-            let now = s.clock;
-            let key = (side, fi);
-            let open = match s.open.iter().position(|(k2, _, _)| *k2 == key) {
-                Some(open) => open,
-                None => {
-                    let (a, b) = s.sizes[k].films[fi].stream;
-                    let mut all = vec![0u8; w * h * kept];
-                    if inflate::inflate_into(&s.sizes[k].data[a..b], &mut all) != Ok(w * h * kept) {
-                        return false;
-                    }
-                    // (past KEPT, the films drawn longest ago are let go)
-                    while !s.open.is_empty() && s.open.iter().map(|o| o.1.len()).sum::<usize>() + all.len() > KEPT {
-                        let oldest = s.open.iter().enumerate().min_by_key(|(_, o)| o.2).map_or(0, |(i, _)| i);
-                        s.open.swap_remove(oldest);
-                    }
-                    s.open.push((key, all, now));
-                    s.open.len() - 1
+            let t = f.table + 2 * (frame % f.frames);
+            let at = u16::from_le_bytes([z.data[t], z.data[t + 1]]) as usize;
+            if at >= f.kept {
+                return false;
+            }
+            if f.open.is_none() {
+                let mut all = vec![0u8; n * f.kept];
+                if inflate::into(&z.data[f.stream.0..f.stream.1], &mut all) != Some(all.len()) {
+                    return false;
                 }
-            };
-            s.open[open].2 = now;
-            let (x0, y0) = (x.round() as i32 + ox, y.round() as i32 + oy);
-            let cov = &s.open[open].1[at as usize * w * h..(at as usize + 1) * w * h];
-            for row in 0..h {
-                cv.blend_row(x0, y0 + row as i32, &cov[row * w..(row + 1) * w], color);
+                if held + all.len() > KEPT {
+                    // (the films inflated before are let go; they are inflated again when drawn)
+                    z.films.iter_mut().for_each(|f| f.open = None);
+                }
+                z.films[fi].open = Some(all);
+            }
+            let f = &z.films[fi];
+            let Some(all) = f.open.as_ref() else { return false };
+            let (x0, y0) = (x.round() as i32 + f.ox, y.round() as i32 + f.oy);
+            for (row, line) in all[at * n..(at + 1) * n].chunks_exact(w).enumerate() {
+                cv.blend_row(x0, y0 + row as i32, line, color);
             }
             true
         })
@@ -472,6 +606,15 @@ mod tests {
         assert!(draw(&mut cv, "missions", 0, 50.0, 50.0, 96.0, 0xff35_3535));
         let inked = (0..200).flat_map(|y| (0..200).map(move |x| (x, y))).filter(|&(x, y)| cv.get(x, y) & 0xff < 0x60).count();
         assert!(inked > 300, "{inked} pixels inked");
+        // every film of every size inflates whole, to the byte, frame by frame as Chrome drew it
+        for side in pixels::SIDES {
+            for name in ["missions", "music", "compass", "health", "calculator", "browser", "settings", "myviolet"] {
+                for frame in 0..40 {
+                    let mut cv = Canvas::new(200, 200);
+                    assert!(pixels::draw(&mut cv, name, frame, 50.0, 50.0, side as f32, 0xff00_0000), "{name} {frame} at {side}");
+                }
+            }
+        }
         // a size without pixels is drawn as strokes
         assert!(draw(&mut cv, "missions", 0, 50.0, 50.0, 90.0, 0xff35_3535));
     }
