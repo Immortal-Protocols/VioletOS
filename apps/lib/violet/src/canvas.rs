@@ -309,15 +309,26 @@ impl Canvas {
         }
         let ri = (radius.ceil() as i32).min(r.width() / 2).min(r.height() / 2).max(0);
         let radius = radius.min(ri as f32);
+        let solid_c = c | 0xff00_0000;
+        let alpha_w = if alpha >= 1.0 { 256 } else { (alpha * 256.0) as u32 };
         let solid = |s: &mut Canvas, q: Rect| {
             if alpha >= 1.0 {
-                s.fill(q, c)
+                s.fill(q, c);
             } else {
-                let w = (alpha * 256.0) as u32;
                 let q = q.intersect(s.clip);
+                if q.is_empty() {
+                    return;
+                }
+                let (stride, x0, x1) = (s.w, q.x0 as usize, q.x1 as usize);
                 for y in q.y0..q.y1 {
-                    for x in q.x0..q.x1 {
-                        s.blend_w(x, y, c, w);
+                    let row = y as usize * stride;
+                    let dst = &mut s.px[row + x0..row + x1];
+                    if alpha_w >= 256 {
+                        dst.fill(solid_c);
+                    } else {
+                        for p in dst {
+                            *p = mix_w(*p, c, alpha_w);
+                        }
                     }
                 }
             }
@@ -327,6 +338,7 @@ impl Canvas {
         solid(self, Rect::new(r.x1 - ri, r.y0 + ri, r.x1, r.y1 - ri));
         // The four corners: per row, the pixels well inside the arc are solid
         // and only the edge pixels need their distance to the centre.
+        let stride = self.w;
         for (cx, cy, xs, ys) in [
             (r.x0 as f32 + radius, r.y0 as f32 + radius, r.x0, r.y0),
             (r.x1 as f32 - radius, r.y0 as f32 + radius, r.x1 - ri, r.y0),
@@ -341,19 +353,29 @@ impl Canvas {
                 let dy = y as f32 + 0.5 - cy;
                 let (in0, in1) = span(cx, inner_half(radius, dy));
                 let (in0, in1) = (in0.clamp(corner.x0, corner.x1), in1.clamp(corner.x0, corner.x1));
+                let row = &mut self.px[y as usize * stride..y as usize * stride + stride];
                 if in0 < in1 {
-                    if alpha >= 1.0 {
-                        self.fill(Rect::new(in0, y, in1, y + 1), c | 0xff00_0000);
+                    let dst = &mut row[in0 as usize..in1 as usize];
+                    if alpha >= 1.0 || alpha_w >= 256 {
+                        dst.fill(solid_c);
                     } else {
-                        let w = (alpha * 256.0) as u32;
-                        for x in in0..in1 {
-                            self.blend_w(x, y, c, w);
+                        for p in dst {
+                            *p = mix_w(*p, c, alpha_w);
                         }
                     }
                 }
                 for x in (corner.x0..in0.max(corner.x0)).chain(in1.max(in0)..corner.x1) {
                     let d = ((x as f32 + 0.5 - cx).powi(2) + dy.powi(2)).sqrt() - radius;
-                    self.blend(x, y, c, alpha * coverage(d));
+                    let a = alpha * coverage(d);
+                    if a > 0.0 {
+                        let p = &mut row[x as usize];
+                        if a >= 1.0 {
+                            *p = solid_c;
+                        } else {
+                            let w = (a * 256.0) as u32;
+                            *p = if w >= 256 { solid_c } else { mix_w(*p, c, w) };
+                        }
+                    }
                 }
             }
         }
@@ -591,13 +613,41 @@ mod tests {
         for &(r, radius, alpha) in &[
             (Rect::new(10, 20, 180, 150), 30.0, 1.0),
             (Rect::new(10, 20, 180, 150), 22.0, 0.5),
+            (Rect::new(0, 0, 200, 200), 0.0, 0.18),
             (Rect::new(40, 40, 50, 46), 9.0, 1.0),
             (Rect::new(-10, -5, 60, 70), 38.0, 1.0),
+            (Rect::new(-10, -5, 60, 70), 38.0, 0.42),
         ] {
             let (mut a, mut b) = pair();
             a.round_rect_alpha(r, radius, rgb(90, 80, 200), alpha);
             reference_round_rect(&mut b, r, radius, rgb(90, 80, 200), alpha);
             assert!(a.px[..] == b.px[..], "round rect {r:?} {radius} {alpha}");
+        }
+    }
+
+    #[test]
+    fn round_rect_alpha_clipped_matches_reference() {
+        let clips = [
+            Rect::new(0, 0, 200, 200),
+            Rect::new(15, 25, 160, 130),
+            Rect::new(10, 20, 35, 45),
+            Rect::new(155, 125, 195, 175),
+            Rect::new(185, 185, 200, 200),
+        ];
+        for &clip in &clips {
+            for &(r, radius, alpha) in &[
+                (Rect::new(10, 20, 180, 150), 26.0, 0.37),
+                (Rect::new(10, 20, 180, 150), 0.0, 0.18),
+                (Rect::new(-12, 8, 170, 210), 34.0, 0.73),
+                (Rect::new(10, 20, 180, 150), 26.0, 1.0),
+            ] {
+                let (mut a, mut b) = pair();
+                a.set_clip(clip);
+                b.set_clip(clip);
+                a.round_rect_alpha(r, radius, rgb(90, 80, 200), alpha);
+                reference_round_rect(&mut b, r, radius, rgb(90, 80, 200), alpha);
+                assert!(a.px[..] == b.px[..], "clipped round rect clip={clip:?} r={r:?} radius={radius} alpha={alpha}");
+            }
         }
     }
 
