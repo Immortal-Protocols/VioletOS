@@ -541,7 +541,7 @@ impl App {
                     Phase::Verifying { done, total } => {
                         let pct = (80 + (u64::from(*done) * 20) / u64::from(*total).max(1)).min(99) as u8;
                         if last_pct.swap(pct, std::sync::atomic::Ordering::Relaxed) != pct {
-                            let _ = violet::sys(&format!("set ui.update dl|0|{pct}"));
+                            let _ = violet::sys(&format!("set ui.update ver|0|{pct}"));
                         }
                     }
                     Phase::Ready(v) => {
@@ -743,8 +743,8 @@ fn line_of(phase: &Phase) -> (String, bool) {
         Phase::Idle if URL.is_none() => ("This build has no update server".into(), false),
         Phase::Idle => ("Updates come signed by the system\u{2019}s own key".into(), false),
         Phase::Checking => ("Checking the update\u{2026}".into(), false),
-        Phase::Downloading { done, total } => (format!("Downloading\u{2026} {}%", done * 100 / (*total).max(1)), false),
-        Phase::Verifying { done, total } => (format!("Verifying\u{2026} {}%", u64::from(*done) * 100 / u64::from(*total).max(1)), false),
+        Phase::Downloading { done, total } => (format!("Downloading\u{2026} {}%", (done * 80 / (*total).max(1)).min(80)), false),
+        Phase::Verifying { done, total } => (format!("Verifying\u{2026} {}%", (80 + u64::from(*done) * 20 / u64::from(*total).max(1)).min(99)), false),
         Phase::UpToDate(v) => (format!("VioletOS version {v} is up to date"), false),
         // (the phone has no restart and is to have none: it is powered off and on)
         Phase::Ready(v) => (format!("Version {v} is ready. Power the phone off and on to start it."), false),
