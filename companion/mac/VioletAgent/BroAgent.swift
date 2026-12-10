@@ -98,15 +98,37 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         ProcessInfo.processInfo.environment["BRO_VOICE_URL"] ?? "wss://127.0.0.1:9443/violet/voice"
     }
 
-    static func defaultTokenPath() -> URL {
-        if let env = ProcessInfo.processInfo.environment["BRO_PAIR_TOKEN_PATH"] {
-            return URL(fileURLWithPath: env)
-        }
-        return URL(fileURLWithPath: NSHomeDirectory() + "/.config/pixel-voice/pair-token")
+    private static let maxPairTokenBytes = 65_536
+
+    private static var fallbackTokenPath: URL {
+        URL(fileURLWithPath: NSHomeDirectory() + "/.config/pixel-voice/pair-token")
     }
 
-    static func hasPairToken() -> Bool {
-        FileManager.default.isReadableFile(atPath: defaultTokenPath().path)
+    static func resolvedTokenPath(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL? {
+        if let raw = environment["BRO_PAIR_TOKEN_PATH"] {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { return nil }
+            let expanded = (trimmed as NSString).expandingTildeInPath
+            return URL(fileURLWithPath: expanded)
+        }
+        return fallbackTokenPath
+    }
+
+    static func readPairToken(at url: URL?) -> String? {
+        guard let url else { return nil }
+        let resolved = url.resolvingSymlinksInPath()
+        guard let values = try? resolved.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true,
+              (values.fileSize ?? 0) <= maxPairTokenBytes,
+              let raw = try? String(contentsOf: resolved, encoding: .utf8) else {
+            return nil
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    static func hasPairToken(environment: [String: String] = ProcessInfo.processInfo.environment) -> Bool {
+        readPairToken(at: resolvedTokenPath(environment: environment)) != nil
     }
 
     private let endpointURL: URL = {
@@ -114,7 +136,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         return URL(string: raw) ?? URL(string: "wss://127.0.0.1:9443/violet/voice")!
     }()
 
-    private let tokenPath: URL = BroAgent.defaultTokenPath()
+    private var tokenPath: URL? { Self.resolvedTokenPath() }
 
     private let buildReceipt: URL
     var hasActiveCall: Bool { task != nil }
@@ -126,7 +148,7 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
     func telemetrySnapshot(selected: Bool, activity: String, error: String? = nil) -> BroRuntimeSnapshot {
         BroRuntimeSnapshot(
             selected: selected,
-            hasPairToken: FileManager.default.isReadableFile(atPath: tokenPath.path),
+            hasPairToken: Self.readPairToken(at: tokenPath) != nil,
             endpoint: endpointURL.absoluteString,
             connecting: connecting,
             connected: wsReady,
@@ -156,17 +178,13 @@ final class BroAgent: NSObject, VoiceBackend, URLSessionDelegate, URLSessionWebS
         onStateChange()
     }
 
-    private func readPairToken() -> String? {
-        guard let raw = try? String(contentsOf: tokenPath, encoding: .utf8) else { return nil }
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
-    }
-
     private func connect() {
         guard !stopped, !connecting, task == nil else { return }
-        guard let token = readPairToken() else {
+        let resolvedPath = tokenPath
+        guard let token = Self.readPairToken(at: resolvedPath) else {
             finishInterruptedTextTurns()
-            onFailed("Missing pixel-voice pair token at \(tokenPath.path)")
+            let pathNote = resolvedPath?.path ?? "BRO_PAIR_TOKEN_PATH (empty)"
+            onFailed("Missing pixel-voice pair token at \(pathNote)")
             return
         }
 

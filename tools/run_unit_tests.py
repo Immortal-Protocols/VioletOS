@@ -1649,6 +1649,7 @@ def register_swift_tests(dag: DAGRunner, cas: CompileCAS) -> None:
         ("LocalModelsStatusHost", [va / "LocalModelsStatus.swift", ts / "LocalModelsStatusHost.swift"], REPO / "build/tests/companion-local-models/host", 10),
         ("OnboardingHost", [va / "ModelInstaller.swift", va / "LocalModelsStatus.swift", va / "Onboarding.swift", ts / "OnboardingHost.swift"], REPO / "build/tests/companion-onboarding/host", 10),
         ("MacTypedAudioHost", [va / "LocalModelsStatus.swift", va / "VoiceBackend.swift", va / "BroAgent.swift", ts / "MacTypedAudioHost.swift"], REPO / "build/tests/companion-mac-typed-audio/host", 8),
+        ("BroGatingHost", [va / "LocalModelsStatus.swift", va / "VoiceBackend.swift", va / "BroAgent.swift", ts / "BroGatingHost.swift"], REPO / "build/tests/companion-bro-gating/host", 8),
         # 9 newly wired pure-Foundation standalone host tests:
         ("BundledEmulatorHost", [va / "Secure.swift", va / "Store.swift", va / "PhoneApps.swift", va / "BuyViolet.swift", va / "Direct.swift", va / "Relay.swift", va / "PhoneLink.swift", va / "LocalRelayServer.swift", va / "EmulatorNetRelay.swift", va / "BundledEmulator.swift", ts / "BundledEmulatorHost.swift"], REPO / "build/tests/companion-emulator/bundled", 1),
         ("DeviceCoexistenceHost", [va / "Secure.swift", va / "Store.swift", va / "PhoneApps.swift", va / "YourAppsCatalog.swift", va / "BuyViolet.swift", va / "DeviceCoexistence.swift", ts / "DeviceCoexistenceHost.swift"], REPO / "build/tests/companion-store/coexistence", 8),

@@ -229,6 +229,46 @@ enum LocalModelsStatusHost {
         input.bro.selected = false
         let standbyHidden = LocalModelInventory.build(input)
         precondition(entry("bro-voice", in: standbyHidden).state == .off)
+
+        // Stale voiceBackendIsBro == true when hasPairToken == false -> bro-voice hidden and local models NOT marked "Bro selected"
+        var staleBro = LocalModelsInput()
+        staleBro.voiceBackendIsBro = true
+        staleBro.bro = BroRuntimeSnapshot(
+            selected: true,
+            hasPairToken: false,
+            endpoint: "wss://127.0.0.1:9443/violet/voice",
+            connecting: false,
+            connected: false,
+            ready: false
+        )
+        staleBro.inkling.checkpointInstalled = true
+        staleBro.inkling.runtimeInstalled = true
+        staleBro.speech.modelsDownloaded = true
+        staleBro.speech.speechEnabled = true
+        staleBro.speech.modelSetupEnabled = true
+        let staleStopped = LocalModelInventory.build(staleBro)
+        precondition(!staleStopped.contains(where: { $0.id == "bro-voice" }))
+        let staleInkling = entry("inkling-llm", in: staleStopped)
+        precondition(staleInkling.detail == "Installed · not started")
+        precondition(staleInkling.detail?.localizedCaseInsensitiveContains("bro") == false)
+        precondition(staleInkling.action == .retryInkling)
+        let staleVad = entry("voice-vad", in: staleStopped)
+        precondition(staleVad.detail == "Downloaded · not running")
+        precondition(staleVad.detail?.localizedCaseInsensitiveContains("bro") == false)
+        precondition(staleVad.action == .startVoiceModels)
+        let staleTts = entry("voice-tts", in: staleStopped)
+        precondition(staleTts.detail == "Downloaded · not running")
+        precondition(staleTts.detail?.localizedCaseInsensitiveContains("bro") == false)
+        precondition(staleTts.action == .startVoiceModels)
+
+        staleBro.inkling.ready = true
+        staleBro.speech.voiceReady = true
+        staleBro.speech.activity = "speaking"
+        let staleRunning = LocalModelInventory.build(staleBro)
+        precondition(!staleRunning.contains(where: { $0.id == "bro-voice" }))
+        precondition(entry("inkling-llm", in: staleRunning).state == .running)
+        precondition(entry("voice-tts", in: staleRunning).state == .running)
+        precondition(entry("voice-tts", in: staleRunning).activeTask == "Speaking (zoey)")
     }
 
     private static func testShieldAndLocomoAndDictationMappings() throws {

@@ -46,14 +46,6 @@ struct ConversationState {
     var appsWorkspace: URL? = nil
 }
 
-/// One mind the agent can use: a name and one plain line (as ChatGPT's picker sets them out, read with REA).
-struct ModelChoice: Identifiable, Equatable {
-    let id: String
-    let name: String
-    let line: String
-    var selected = false
-}
-
 /// A provider's own models, for the menu under it, and what picking one does.
 struct ModelOptions {
     let models: [ModelChoice]
@@ -302,15 +294,11 @@ struct LiveConversation: View {
     }
 
     private var models: [ModelChoice] {
-        let signedIn = model.codexSignIn == .signedIn
-        return [
-            ModelChoice(id: "local", name: "Violet", line: "On this Mac. Private, no account.",
-                        selected: model.backendKind == .local && !signedIn),
-            ModelChoice(id: "codex", name: "ChatGPT", line: "Harder turns and builds on your plan.",
-                        selected: model.backendKind == .local && signedIn),
-            ModelChoice(id: "bro", name: "Bro", line: "The Pixel Voice server on this Mac.",
-                        selected: model.backendKind == .bro),
-        ]
+        AgentModelChoices.liveChoices(
+            backendKind: model.backendKind,
+            signedIn: model.codexSignIn == .signedIn,
+            hasBroPairToken: BroAgent.hasPairToken()
+        )
     }
 
     private var state: ConversationState {
@@ -447,7 +435,7 @@ struct LiveConversation: View {
         a.pickModel = { id in
             if useMac && id == "codex" { return }
             switch id {
-            case "bro": model.setBackend(.bro)
+            case "bro": model.setBackend(AgentModelChoices.pickActionBackend(for: "bro"))
             case "codex":
                 model.setBackend(.local)
                 if model.codexSignIn != .signedIn { model.signInToCodex() }
