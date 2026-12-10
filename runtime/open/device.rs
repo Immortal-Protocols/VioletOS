@@ -146,11 +146,51 @@ impl Surface {
         let page = self.pages[offset / PAGE];
         (super::pool::page_va(page) + offset % PAGE) as *mut u8
     }
-    fn copy_span(&self, mut offset:usize, mut dest:usize, mut bytes:usize){
-        while bytes!=0{
-            let chunk=(PAGE-offset%PAGE).min(bytes);
-            sys::copy_words(dest as *mut u8,self.byte(offset),chunk);
-            offset+=chunk;dest+=chunk;bytes-=chunk;
+    fn copy_span(&self, mut offset: usize, mut dest: usize, mut bytes: usize) {
+        while bytes != 0 {
+            let chunk = (PAGE - offset % PAGE).min(bytes);
+            let src = self.byte(offset);
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            unsafe {
+                let blocks = chunk / 64;
+                let mut d = dest as *mut u8;
+                let mut s = src as *const u8;
+                if blocks != 0 {
+                    core::arch::asm!(
+                        "2:",
+                        "prfm pldl1keep, [{s}, #256]",
+                        "ld1 {{v0.4s, v1.4s, v2.4s, v3.4s}}, [{s}], #64",
+                        "st1 {{v0.4s, v1.4s, v2.4s, v3.4s}}, [{d}], #64",
+                        "subs {n}, {n}, #1",
+                        "b.ne 2b",
+                        d = inout(reg) d,
+                        s = inout(reg) s,
+                        n = inout(reg) blocks => _,
+                        out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+                        options(nostack),
+                    );
+                }
+                let rem = chunk & 63;
+                if rem != 0 {
+                    sys::copy_words(d, s, rem);
+                }
+            }
+            #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+            sys::copy_words(dest as *mut u8, src, chunk);
+            offset += chunk;
+            dest += chunk;
+            bytes -= chunk;
+        }
+    }
+    fn dim_span(&self, mut offset: usize, out: &mut [u32], keep: u32) {
+        let mut pos = 0usize;
+        while pos < out.len() {
+            let chunk_bytes = (PAGE - offset % PAGE).min((out.len() - pos) * 4);
+            let n = chunk_bytes / 4;
+            let src = unsafe { core::slice::from_raw_parts(self.byte(offset) as *const u32, n) };
+            super::motion_draw::dim_copy(&mut out[pos..pos + n], src, keep);
+            offset += n * 4;
+            pos += n;
         }
     }
 }
@@ -161,6 +201,15 @@ impl super::motion_draw::Frame for Shown<'_> {
     fn read(&self, y: usize, x0: usize, out: &mut [u32]) {
         let s = self.0;
         s.copy_span(s.shown as usize * BUFFER_BYTES + y * STRIDE + x0 * 4, out.as_mut_ptr() as usize, out.len() * 4);
+    }
+    fn read_dim(&self, y: usize, x0: usize, out: &mut [u32], keep: u32) {
+        let s = self.0;
+        let off = s.shown as usize * BUFFER_BYTES + y * STRIDE + x0 * 4;
+        if keep < 32 {
+            s.dim_span(off, out, keep);
+        } else {
+            s.copy_span(off, out.as_mut_ptr() as usize, out.len() * 4);
+        }
     }
 }
 
