@@ -268,16 +268,18 @@ impl Screen {
         let sub = format!("VioletOS {} \u{00B7} {}", self.notes.version, self.notes.date);
         f.label(cv, st::text_style(), &sub, PAD_X, SUB_Y + dy, st::SOFT);
 
-        // Up to 3 features
+        // Up to 3 features (each description wraps up to 3 lines cleanly).
+        const MAX_DESC_LINES: usize = 3;
         let title_style = fp::t().title;
         let body_style = st::text_style();
         let mut y = LIST_TOP + dy;
         for item in self.notes.features.iter().take(MAX_ITEMS) {
             let mut lines = parts::wrap(f, body_style, &item.line, ITEM_TEXT_W);
-            if lines.len() > 2 {
-                lines.truncate(2);
+            if lines.len() > MAX_DESC_LINES {
+                lines.truncate(MAX_DESC_LINES);
                 if let Some(last) = lines.last_mut() {
-                    *last = parts::one_line_text(f, body_style, last, ITEM_TEXT_W);
+                    let trimmed = last.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '.' | ',' | ';' | ':'));
+                    *last = parts::one_line_text(f, body_style, &format!("{trimmed}\u{2026}"), ITEM_TEXT_W);
                 }
             }
             let text_h = 22.0 + 4.0 + (lines.len().max(1) as f32) * 20.0;
