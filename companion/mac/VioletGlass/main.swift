@@ -6,6 +6,7 @@ struct GlassConfig {
     var port: UInt16 = 7842
     var token: String? = ProcessInfo.processInfo.environment["VIOLET_GLASS_TOKEN"]
     var allowTestPorts: Set<UInt16> = []
+    var watchStdin: Bool = false
 }
 
 private func printUsage() {
@@ -35,6 +36,11 @@ private func parseArgs() -> GlassConfig {
         case "-h", "--help":
             printUsage()
             exit(0)
+        case "-v", "--version":
+            print("violet-glass 1.0.0")
+            exit(0)
+        case "--watch-stdin":
+            config.watchStdin = true
         case "--bind":
             i += 1
             guard i < args.count else {
@@ -113,6 +119,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         installSignalHandlers()
+
+        if config.watchStdin {
+            DispatchQueue.global(qos: .utility).async {
+                var buf = [UInt8](repeating: 0, count: 64)
+                while read(STDIN_FILENO, &buf, buf.count) > 0 {}
+                DispatchQueue.main.async {
+                    self.server?.stop()
+                    self.sessionManager?.closeAll()
+                    NSApplication.shared.terminate(nil)
+                    exit(0)
+                }
+            }
+        }
 
         let authStatus = (config.token != nil) ? "bearer-required" : "open-loopback"
         let testPorts = config.allowTestPorts.isEmpty ? "none" : config.allowTestPorts.sorted().map(String.init).joined(separator: ",")

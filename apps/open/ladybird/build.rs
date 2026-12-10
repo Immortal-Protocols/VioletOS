@@ -45,16 +45,36 @@ fn configure_ffmpeg_video(manifest: &Path, out_dir: &Path) {
     let ff_inc = ff_root.join("out/include");
     let sysroot = ff_root.join("sysroot");
     if !ff_lib.join("libavcodec.a").exists() {
+        if env::var("VIOLET_LADYBIRD_REQUIRE_VIDEO").as_deref() == Ok("1") {
+            panic!(
+                "VIOLET_LADYBIRD_REQUIRE_VIDEO=1 but {} is missing (populate build/ffmpeg-aarch64)",
+                ff_lib.join("libavcodec.a").display()
+            );
+        }
         return;
     }
 
+    let ndk_bin = env::var("ANDROID_NDK_HOME")
+        .ok()
+        .map(PathBuf::from)
+        .and_then(|ndk| {
+            let prebuilt = ndk.join("toolchains/llvm/prebuilt");
+            ["darwin-arm64", "darwin-x86_64", "linux-x86_64"]
+                .iter()
+                .map(|host| prebuilt.join(host).join("bin"))
+                .find(|d| d.join("clang").is_file())
+        });
     let cc = env::var("CC_aarch64_unknown_linux_musl").unwrap_or_else(|_| {
-        "/Users/bigdaddy/Library/Android/sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/darwin-x86_64/bin/clang"
-            .to_string()
+        ndk_bin
+            .as_ref()
+            .map(|d| d.join("clang").display().to_string())
+            .unwrap_or_else(|| "clang".to_string())
     });
     let ar = env::var("AR_aarch64_unknown_linux_musl").unwrap_or_else(|_| {
-        "/Users/bigdaddy/Library/Android/sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-ar"
-            .to_string()
+        ndk_bin
+            .as_ref()
+            .map(|d| d.join("llvm-ar").display().to_string())
+            .unwrap_or_else(|| "llvm-ar".to_string())
     });
 
     let obj = out_dir.join("ffshim.o");

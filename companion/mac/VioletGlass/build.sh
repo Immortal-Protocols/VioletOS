@@ -3,8 +3,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
-OUT_DIR="$REPO_ROOT/build"
-OUT_BIN="$OUT_DIR/violet-glass"
+OUT_BIN="${1:-$REPO_ROOT/build/violet-glass}"
+OUT_DIR="$(dirname "$OUT_BIN")"
 ENTITLEMENTS="$SCRIPT_DIR/VioletGlass.entitlements"
 INFO_PLIST="$SCRIPT_DIR/Info.plist"
 
@@ -29,6 +29,8 @@ swiftc -O \
   "$SCRIPT_DIR/GlassServer.swift" \
   "$SCRIPT_DIR/main.swift" \
   -o "$OUT_BIN"
+
+strip -S "$OUT_BIN" 2>/dev/null || true
 
 # Ad-hoc codesign with real macOS App-Sandbox entitlements (network.client + network.server only; zero $HOME / Keychain)
 codesign --force --sign - --entitlements "$ENTITLEMENTS" "$OUT_BIN"
