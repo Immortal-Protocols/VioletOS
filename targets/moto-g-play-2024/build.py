@@ -359,7 +359,7 @@ def make_vrk(path):
     path.write_bytes(blob)
 
 
-def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmware=None, speaker_acdb=None, speaker_profile=None, audio_bench=False, cores=8, fp_probe=False, fp_service=False, fp_radio_raw=None, gpu_firmware=None, gpu_zap_dir=None, ipa_firmware=None, firmware_source="ufs", allow_any_signed_modem=False, initfs_layout="auto"):
+def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmware=None, speaker_acdb=None, speaker_profile=None, audio_bench=False, cores=8, fp_probe=False, fp_service=False, fp_radio_raw=None, gpu_firmware=None, gpu_zap_dir=None, ipa_firmware=None, firmware_source="ufs", allow_any_signed_modem=True, initfs_layout="auto"):
     if firmware_source not in ("ufs", "embed"):
         raise ValueError(f"unsupported firmware_source: {firmware_source!r}")
     if initfs_layout not in ("auto", "image", "ramdisk"):
@@ -924,8 +924,10 @@ def main():
     p.add_argument("--gpu-zap-dir", type=Path, help="optional directory containing Motorola-signed a610_zap.{mdt,b02} (defaults to --gpu-firmware)")
     p.add_argument("--firmware-source", choices=("ufs", "embed"), default="ufs",
                    help="load modem/adsp/wlanmdsp verified from UFS modem_{a,b} (default: ufs) or embed FGZ4 blobs")
-    p.add_argument("--allow-any-signed-modem", action="store_true",
-                   help="opt-in override allowing non-allowlisted PAS-signed modem/adsp builds from UFS")
+    p.add_argument("--strict-fw-manifest", dest="allow_any_signed_modem", action="store_false", default=True,
+                   help="require UFS modem/adsp/wlanmdsp to match a pinned FGFW1 SHA-256 entry (default: allow any Qualcomm TrustZone PAS-signed factory build, checking pinned entries first)")
+    p.add_argument("--allow-any-signed-modem", dest="allow_any_signed_modem", action="store_true",
+                   help=argparse.SUPPRESS)
     p.add_argument("--initfs-layout", choices=("auto", "image", "ramdisk"), default="auto",
                    help="place initfs.cpio in Image when below 0x44bdf000 (auto, default), force image, or boot v4 ramdisk (for OTA / stubbed init_boot)")
     args = p.parse_args()
