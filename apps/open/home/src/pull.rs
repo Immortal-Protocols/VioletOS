@@ -434,11 +434,12 @@ fn give_back(cv: Canvas) {
 }
 
 /// Home's tiles as a pull draws them: taken as they are on the screen when it shows exactly
-/// that (Home at rest, no field over the tiles, nothing over them), else drawn anew. A notice
-/// or a failed launch is not drawn by Home, so it does not count (it sent every pull to the
-/// whole drawing while any notification was kept).
+/// that (Home at rest, nothing over the tiles; with `bar_always()`, the bar rect is cleared
+/// to `chassis` in place), else drawn anew. A notice or a failed launch is not drawn by Home,
+/// so it does not count (it sent every pull to the whole drawing while any notification was
+/// kept).
 pub fn plain(home: &Home, state: &State, opened: bool) -> bool {
-    !opened && !crate::bento::bar_always() && !home.editing && state.sheet.is_none()
+    !opened && !home.editing && state.sheet.is_none()
 }
 
 thread_local! {
@@ -462,16 +463,18 @@ pub fn forget() {
 }
 
 /// Home drawn as search, as a pull moves it: no caret (the field is focused once search has
-/// come to rest open, diag-look look-6) and nothing pressed.
-fn draw_search(home: &mut Home, cv: &mut Canvas, fonts: &Fonts, state: &State, area: Rect) {
-    let (searching, caret) = (home.searching, home.no_caret);
+/// come to rest open, diag-look look-6), and optionally nothing pressed (without cloning `State`).
+fn draw_search(home: &mut Home, cv: &mut Canvas, fonts: &Fonts, state: &State, area: Rect, unpressed: bool) {
+    let (searching, caret, was_unpressed) = (home.searching, home.no_caret, home.unpressed);
     home.searching = true;
     home.no_caret = true;
+    home.unpressed = unpressed;
     cv.set_clip(area);
     home.draw(cv, fonts, state, area);
     cv.set_clip(cv.bounds());
     home.searching = searching;
     home.no_caret = caret;
+    home.unpressed = was_unpressed;
 }
 
 /// Draw the next strip of search's picture. True once all of it is there.
@@ -492,9 +495,7 @@ pub fn prepare(home: &mut Home, state: &State, fonts: &Fonts) -> bool {
         let strip = Rect::new(0, y0, W as i32, (y0 + ROWS).min(r.y1));
         // (a spare's pixels are whatever they were: Home's drawing fills what it draws)
         let cv = a.cv.get_or_insert_with(spare);
-        let mut released = state.clone();
-        released.pressed = None;
-        draw_search(home, cv, fonts, &released, strip);
+        draw_search(home, cv, fonts, state, strip, true);
         a.next = strip.y1;
         a.next >= r.y1
     })
@@ -530,30 +531,38 @@ fn give_ahead(cv: Canvas, query: String, sig: u64) {
     })
 }
 
-/// Rows of a picture that are not all `ground`, found out as they are asked for (a pull's
-/// field and found are laid only from the rows that have ink: most of search's picture is
-/// ground). 0: not known yet, 1: ground only, 2: ink.
+/// Horizontal ink span `(x0, x1)` of rows that are not all `ground`, found out as they are
+/// asked for (a pull's field and found are laid only across the columns that have ink: most of
+/// search's picture is ground). `(0, 0)`: not known yet, `(u16::MAX, 0)`: ground only.
 struct Ink {
-    rows: Vec<u8>,
+    rows: Vec<(u16, u16)>,
 }
 
 impl Ink {
     fn new() -> Self {
-        Ink { rows: vec![0; H] }
+        Ink { rows: vec![(0, 0); H] }
     }
 
-    fn has(&mut self, pic: &Canvas, y: usize, ground: u32) -> bool {
-        if self.rows[y] == 0 {
+    fn span(&mut self, pic: &Canvas, y: usize, ground: u32) -> Option<(usize, usize)> {
+        let mut s = self.rows[y];
+        if s == (0, 0) {
             let row = &pic.px[y * W..(y + 1) * W];
-            self.rows[y] = if fp::soft::plain(row) && row[0] == ground { 1 } else { 2 };
+            s = match row.iter().position(|&p| p != ground) {
+                Some(x0) => {
+                    let x1 = x0 + row[x0..].iter().rposition(|&p| p != ground).unwrap_or(0) + 1;
+                    (x0 as u16, x1 as u16)
+                }
+                None => (u16::MAX, 0),
+            };
+            self.rows[y] = s;
         }
-        self.rows[y] == 2
+        (s.0 < s.1).then_some((s.0 as usize, s.1 as usize))
     }
 
     /// Rows `y0..y1` were drawn anew.
     fn forget(&mut self, y0: i32, y1: i32) {
         for y in y0.max(0)..y1.min(H as i32) {
-            self.rows[y as usize] = 0;
+            self.rows[y as usize] = (0, 0);
         }
     }
 }
@@ -611,7 +620,9 @@ pub struct Pull {
     /// the left one of two with the right one's weight in 256ths), and the scale they were made
     /// for (made again only when the scale changes, not every frame).
     xmap: Vec<usize>,
+    xmap_range: (usize, usize),
     xpair: Vec<(usize, u32)>,
+    xpair_range: (usize, usize),
     xmap_scale: f32,
     /// Search open, its field and what was found stretched by a finger and coming back: the
     /// lists' own physics, its offset the field's (logical, up positive).
@@ -662,7 +673,9 @@ impl Pull {
             since: None,
             sig,
             xmap: Vec::new(),
+            xmap_range: (0, 0),
             xpair: Vec::new(),
+            xpair_range: (0, 0),
             xmap_scale: f32::NAN,
             stretch: None,
             floor: 0.0,
@@ -688,32 +701,47 @@ impl Pull {
         let sig = tiles_sig(home, state);
         let kept = if opened { take_kept(sig) } else { None };
         let mut tiles = kept.as_ref().map_or_else(spare, |_| Canvas::new(0, 0));
-        let mut released = state.clone();
-        released.pressed = None;
         let band = band_rows();
         // the tiles as they stand on Home, without the field: the field is a layer of its own.
-        // When the screen shows exactly that already (Home at rest, no field above the tiles,
-        // nothing over them) it is taken as it is and only a pressed tile is drawn again: the
-        // whole drawing took 70 to 85 ms on the phone, a stall at the start of every pull.
+        // When the screen shows exactly that already (Home at rest, nothing over the tiles; with
+        // `bar_always()`, the bar rect is cleared to `chassis` in place) it is taken as it is
+        // and only a pressed tile is drawn again: the whole drawing took 70 to 85 ms on the
+        // phone, a stall at the start of every pull.
         // Closing search, the picture the opening pull had is taken back when it is still Home.
         // (Under the band, at rest, there is only ground: on the phone Display prints the
         // status there; on the Mac Home's own status would slide down with the tiles.)
         if let Some(cv) = kept {
             tiles = cv;
         } else if plain(home, state, opened) {
-            tiles.copy_rows(presented, band, H as i32);
+            let from_y = if home.scroll > 0.0 { 0 } else { band };
+            tiles.copy_rows(presented, from_y, H as i32);
+            if crate::bento::bar_always() {
+                let bar = crate::bento::field()
+                    .union(crate::bento::mic())
+                    .offset(0, -fp::px(home.scroll))
+                    .intersect(Rect::new(0, from_y, W as i32, H as i32));
+                if !bar.is_empty() {
+                    tiles.fill(bar, fp::look().ground.chassis);
+                }
+            }
             if let Some(r) = state.pressed.and_then(|i| home.tile_rect(i)) {
                 let r = r.inset(-fp::px(fp::tokens::press::TRAVEL) - 1).intersect(Rect::new(0, band, W as i32, H as i32));
+                let was = home.unpressed;
+                home.unpressed = true;
                 tiles.set_clip(r);
-                home.draw(&mut tiles, fonts, &released, r);
+                home.draw(&mut tiles, fonts, state, r);
                 tiles.set_clip(tiles.bounds());
+                home.unpressed = was;
             }
         } else {
+            let was = home.unpressed;
+            home.unpressed = true;
             home.searching = false;
             home.bar_hidden = true;
-            home.draw(&mut tiles, fonts, &released, area());
+            home.draw(&mut tiles, fonts, state, area());
             home.bar_hidden = false;
             home.searching = opened;
+            home.unpressed = was;
         }
         if tiles.w == W && home.scroll <= 0.0 {
             let chassis = fp::look().ground.chassis;
@@ -734,9 +762,7 @@ impl Pull {
         // (the field's rows drawn again without the caret, not a box painted over it: the
         // last letter's edge may touch it)
         let field = crate::bento::field().union(crate::bento::mic());
-        let mut released = state.clone();
-        released.pressed = None;
-        draw_search(home, &mut results, fonts, &released, Rect::new(0, field.y0, W as i32, field.y1));
+        draw_search(home, &mut results, fonts, state, Rect::new(0, field.y0, W as i32, field.y1), true);
         results
     }
 
@@ -801,14 +827,14 @@ impl Pull {
         let sig = tiles_sig(home, state);
         let tiles = take_kept(sig).unwrap_or_else(|| {
             let mut tiles = spare();
-            let mut released = state.clone();
-            released.pressed = None;
-            let (searching, hidden) = (home.searching, home.bar_hidden);
+            let (searching, hidden, unpressed) = (home.searching, home.bar_hidden, home.unpressed);
             home.searching = false;
             home.bar_hidden = true;
-            home.draw(&mut tiles, fonts, &released, area());
+            home.unpressed = true;
+            home.draw(&mut tiles, fonts, state, area());
             home.searching = searching;
             home.bar_hidden = hidden;
+            home.unpressed = unpressed;
             if home.scroll <= 0.0 {
                 let chassis = fp::look().ground.chassis;
                 tiles.px[..band_rows() as usize * W].fill(chassis);
@@ -870,7 +896,7 @@ impl Pull {
     pub fn redraw_results(&mut self, home: &mut Home, state: &State, fonts: &Fonts, area: Rect) {
         let Some(results) = self.results.as_mut() else { return };
         let area = area.intersect(self::area());
-        draw_search(home, results, fonts, state, area);
+        draw_search(home, results, fonts, state, area, false);
         self.ink.forget(area.y0, area.y1);
         self.kb_was = None;
         // (not the picture drawn ahead any more)
@@ -1054,7 +1080,7 @@ impl Pull {
                 None => {
                     let mut results = spare();
                     results.fill(results.bounds(), chassis);
-                    draw_search(home, &mut results, fonts, state, area());
+                    draw_search(home, &mut results, fonts, state, area(), false);
                     results
                 }
             });
@@ -1099,6 +1125,9 @@ impl Pull {
                     if sx >= 0.0 && sx < W as f32 { sx as usize } else { W }
                 })
                 .collect();
+            let xm_lo = self.xmap.iter().position(|&x| x < W).unwrap_or(W);
+            let xm_hi = self.xmap.iter().rposition(|&x| x < W).map_or(xm_lo, |i| i + 1);
+            self.xmap_range = (xm_lo, xm_hi);
             self.xpair = (0..W)
                 .map(|x| {
                     let sx = (x as f32 + 0.5 - W as f32 * 0.5) / scale + W as f32 * 0.5 - 0.5;
@@ -1107,12 +1136,17 @@ impl Pull {
                     if f >= 0.0 && f < W as f32 - 1.0 { (f as usize, w) } else { (W, 0) }
                 })
                 .collect();
+            let xp_lo = self.xpair.iter().position(|&(x, _)| x < W).unwrap_or(W);
+            let xp_hi = self.xpair.iter().rposition(|&(x, _)| x < W).map_or(xp_lo, |i| i + 1);
+            self.xpair_range = (xp_lo, xp_hi);
         }
         let opt = self.opt;
         // (the keyboard where it stood a frame ago, unchanged since: its rows on the glass are
         // already these; copied again they were a megabyte and a half a frame for nothing, all
         // through a stretch and the end of every opening)
         let keys_there = opt && self.kb_was == Some(kb_top + kb_shift);
+        let (xm_lo, xm_hi) = self.xmap_range;
+        let (xp_lo, xp_hi) = self.xpair_range;
         let Pull { xmap, xpair, tiles, results, runs, ink, row: made_row, .. } = self;
         let results = results.as_ref().unwrap();
         let mut made = Made::None;
@@ -1131,6 +1165,7 @@ impl Pull {
             let fy = (row_y as f32 + 0.5 - anchor - tiles_shift as f32) / scale + anchor;
             let sy = fy.floor();
             let by = (fy - 0.5).floor();
+            let mut row_is_chassis = false;
             if tile_alpha >= SMOOTH_FROM && scale < 1.0 && by >= 0.0 && by < H as f32 - 1.0 {
                 // stepping back, well seen: between pixels (tremble.rs's way, two channels at once)
                 let by = by as usize;
@@ -1138,6 +1173,61 @@ impl Pull {
                 if opt && r0 == r1 && made == Made::Smooth(r0) {
                     // (its two source rows are the rows the row before was made from: that row)
                     row.copy_from_slice(made_row);
+                } else if opt {
+                    let (s0, wy) = (by * W, ((fy - 0.5 - by as f32) * 256.0) as u32);
+                    let row0 = &tiles.px[s0..s0 + W];
+                    row[..xp_lo].fill(chassis);
+                    row[xp_hi..].fill(chassis);
+                    if r0 == r1 {
+                        // both source rows are identical: skip vertical mix and fast-fill flat runs
+                        let mut n = xp_lo;
+                        while n < xp_hi {
+                            let (x, wx) = xpair[n];
+                            let p00 = row0[x];
+                            let p10 = row0[x + 1];
+                            if p00 == p10 {
+                                let mut last = x + 1;
+                                while last + 1 < W && row0[last + 1] == p00 {
+                                    last += 1;
+                                }
+                                let mut m = n + 1;
+                                while m < xp_hi && xpair[m].0 + 1 <= last {
+                                    m += 1;
+                                }
+                                let out_px = if tile_alpha == 256 || p00 == chassis { p00 } else { mix_w(chassis, p00, tile_alpha) };
+                                row[n..m].fill(out_px);
+                                n = m;
+                            } else {
+                                let p = mix_w(p00, p10, wx);
+                                row[n] = if tile_alpha == 256 { p } else { mix_w(chassis, p, tile_alpha) };
+                                n += 1;
+                            }
+                        }
+                        made_row.copy_from_slice(row);
+                        made = Made::Smooth(r0);
+                    } else {
+                        let row1 = &tiles.px[s0 + W..s0 + 2 * W];
+                        let mut n = xp_lo;
+                        while n < xp_hi {
+                            let (x, wx) = xpair[n];
+                            let (p00, p10, p01, p11) = (row0[x], row0[x + 1], row1[x], row1[x + 1]);
+                            if p00 == p10 && p00 == p01 && p00 == p11 {
+                                let last = x + 1 + crate::tremble::same_run(&row0[x + 2..], &row1[x + 2..], p00);
+                                let mut m = n + 1;
+                                while m < xp_hi && xpair[m].0 + 1 <= last {
+                                    m += 1;
+                                }
+                                let out_px = if tile_alpha == 256 || p00 == chassis { p00 } else { mix_w(chassis, p00, tile_alpha) };
+                                row[n..m].fill(out_px);
+                                n = m;
+                            } else {
+                                let p = mix_w(mix_w(p00, p10, wx), mix_w(p01, p11, wx), wy);
+                                row[n] = if tile_alpha == 256 { p } else { mix_w(chassis, p, tile_alpha) };
+                                n += 1;
+                            }
+                        }
+                        made = Made::None;
+                    }
                 } else {
                     let (s0, wy) = (by * W, ((fy - 0.5 - by as f32) * 256.0) as u32);
                     let px = &tiles.px;
@@ -1146,7 +1236,6 @@ impl Pull {
                             chassis
                         } else {
                             let (p00, p10, p01, p11) = (px[s0 + x], px[s0 + x + 1], px[s0 + W + x], px[s0 + W + x + 1]);
-                            // (most of a tile is its plate: four equal neighbours need no mixing)
                             if p00 == p10 && p00 == p01 && p00 == p11 {
                                 p00
                             } else {
@@ -1155,12 +1244,7 @@ impl Pull {
                         };
                         *dest = if tile_alpha == 256 { p } else { mix_w(chassis, p, tile_alpha) };
                     }
-                    made = if r0 == r1 {
-                        made_row.copy_from_slice(row);
-                        Made::Smooth(r0)
-                    } else {
-                        Made::None
-                    };
+                    made = Made::None;
                 }
             } else if tile_alpha > 0 && sy >= 0.0 && sy < H as f32 {
                 let start = sy as usize * W;
@@ -1170,6 +1254,39 @@ impl Pull {
                     let r = runs.of(tiles, sy as usize);
                     if opt && made == Made::Nearest(r) {
                         row.copy_from_slice(made_row);
+                    } else if opt && scale == 1.0 {
+                        let src = &tiles.px[start..start + W];
+                        let (mut prev_s, mut prev_o) = (chassis, chassis);
+                        for (dest, &s) in row.iter_mut().zip(src.iter()) {
+                            if s != prev_s {
+                                prev_s = s;
+                                prev_o = if s == chassis { chassis } else { mix_w(chassis, s, tile_alpha) };
+                            }
+                            *dest = prev_o;
+                        }
+                        made_row.copy_from_slice(row);
+                        made = Made::Nearest(r);
+                    } else if opt {
+                        let src = &tiles.px[start..start + W];
+                        row[..xm_lo].fill(chassis);
+                        row[xm_hi..].fill(chassis);
+                        if tile_alpha == 256 {
+                            for (dest, &x) in row[xm_lo..xm_hi].iter_mut().zip(&xmap[xm_lo..xm_hi]) {
+                                *dest = src[x];
+                            }
+                        } else {
+                            let (mut prev_s, mut prev_o) = (chassis, chassis);
+                            for (dest, &x) in row[xm_lo..xm_hi].iter_mut().zip(&xmap[xm_lo..xm_hi]) {
+                                let s = src[x];
+                                if s != prev_s {
+                                    prev_s = s;
+                                    prev_o = if s == chassis { chassis } else { mix_w(chassis, s, tile_alpha) };
+                                }
+                                *dest = prev_o;
+                            }
+                        }
+                        made_row.copy_from_slice(row);
+                        made = Made::Nearest(r);
                     } else {
                         for (dest, &x) in row.iter_mut().zip(xmap.iter()) {
                             *dest = if x >= W {
@@ -1180,32 +1297,59 @@ impl Pull {
                                 mix_w(chassis, tiles.px[start + x], tile_alpha)
                             };
                         }
-                        made_row.copy_from_slice(row);
-                        made = Made::Nearest(r);
+                        made = Made::None;
                     }
                 }
             } else {
-                row.fill(chassis);
+                row_is_chassis = true;
             }
             let from_bar = yi - bar_shift;
-            if bar_alpha > 0 && from_bar >= bar_top && from_bar < bar_bottom && (!opt || ink.has(results, from_bar as usize, chassis)) {
-                upper |= yi < band;
-                let start = from_bar as usize * W;
-                for (dest, &src) in row.iter_mut().zip(&results.px[start..start + W]) {
-                    if src != chassis {
-                        *dest = if bar_alpha == 256 { src } else { mix_w(*dest, src, bar_alpha) };
+            let from_found = yi - found_shift;
+            let overlay = if bar_alpha > 0 && from_bar >= bar_top && from_bar < bar_bottom {
+                Some((from_bar as usize, bar_alpha))
+            } else if found_alpha > 0 && from_found >= bar_bottom && from_found < kb_top && from_bar >= bar_bottom {
+                Some((from_found as usize, found_alpha))
+            } else {
+                None
+            };
+            if let Some((src_y, alpha)) = overlay {
+                let span = if opt { ink.span(results, src_y, chassis) } else { Some((0, W)) };
+                if let Some((x0, x1)) = span {
+                    upper |= yi < band;
+                    let start = src_y * W;
+                    if row_is_chassis {
+                        if alpha == 256 {
+                            row.copy_from_slice(&results.px[start..start + W]);
+                        } else {
+                            row[..x0].fill(chassis);
+                            row[x1..].fill(chassis);
+                            let (mut prev_s, mut prev_o) = (chassis, chassis);
+                            for (dest, &src) in row[x0..x1].iter_mut().zip(&results.px[start + x0..start + x1]) {
+                                if src != prev_s {
+                                    prev_s = src;
+                                    prev_o = if src == chassis { chassis } else { mix_w(chassis, src, alpha) };
+                                }
+                                *dest = prev_o;
+                            }
+                        }
+                    } else if alpha == 256 {
+                        for (dest, &src) in row[x0..x1].iter_mut().zip(&results.px[start + x0..start + x1]) {
+                            if src != chassis {
+                                *dest = src;
+                            }
+                        }
+                    } else {
+                        for (dest, &src) in row[x0..x1].iter_mut().zip(&results.px[start + x0..start + x1]) {
+                            if src != chassis {
+                                *dest = mix_w(*dest, src, alpha);
+                            }
+                        }
                     }
+                    row_is_chassis = false;
                 }
             }
-            let from_found = yi - found_shift;
-            if found_alpha > 0 && from_found >= bar_bottom && from_found < kb_top && from_bar >= bar_bottom && (!opt || ink.has(results, from_found as usize, chassis)) {
-                upper |= yi < band;
-                let start = from_found as usize * W;
-                for (dest, &src) in row.iter_mut().zip(&results.px[start..start + W]) {
-                    if src != chassis {
-                        *dest = if found_alpha == 256 { src } else { mix_w(*dest, src, found_alpha) };
-                    }
-                }
+            if row_is_chassis {
+                row.fill(chassis);
             }
         }
         // (on the Mac Home prints its own status there, as the band does over the frames on
@@ -2164,6 +2308,29 @@ pub(crate) mod tests {
         drop(p);
         home.query.clear();
         assert!(!prepare(&mut home, &s, &fonts), "drawn again from the top");
+    }
+
+    #[test]
+    fn bar_always_plain_copies_screen_and_clears_bar_rect() {
+        let _look = violet::faceplate::look::hold_worn();
+        wear(settings_from(&[("searchBar", "always")]));
+        let mut home = Home::new();
+        let s = state();
+        home.arrange(&s.apps);
+        let fonts = Fonts::faceplate();
+        assert!(plain(&home, &s, false), "bar_always uses fast plain path");
+        let mut presented = Canvas::new(W, H);
+        home.draw(&mut presented, &fonts, &s, area());
+        let p = Pull::begin(&mut home, &s, &fonts, &presented);
+        let mut expected = Canvas::new(W, H);
+        home.bar_hidden = true;
+        home.draw(&mut expected, &fonts, &s, area());
+        home.bar_hidden = false;
+        let band = band_rows() as usize;
+        let chassis = fp::look().ground.chassis;
+        expected.px[..band * W].fill(chassis);
+        assert_eq!(p.tiles.px[band * W..], expected.px[band * W..], "bar_always plain tiles match full bar_hidden draw");
+        wear(settings_from(&[]));
     }
 
     pub(crate) fn state() -> State {

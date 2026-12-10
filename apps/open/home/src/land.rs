@@ -196,12 +196,26 @@ impl Landing {
 
     /// `start`, the app arriving at `began`.
     pub fn start_at(home: &Home, s: &State, x: i32, y: i32, code: u16, began: Instant) -> Option<Landing> {
+        Self::start_at_with(home, s, x, y, code, began, None)
+    }
+
+    /// `start_at`, taking its tile canvas from `stage` instead of allocating fresh memory.
+    pub fn start_at_in(home: &Home, s: &State, x: i32, y: i32, code: u16, began: Instant, stage: &mut crate::glide::Stage) -> Option<Landing> {
+        Self::start_at_with(home, s, x, y, code, began, Some(stage))
+    }
+
+    fn start_at_with(home: &Home, s: &State, x: i32, y: i32, code: u16, began: Instant, stage: Option<&mut crate::glide::Stage>) -> Option<Landing> {
         let i = home.hit(&s.apps, x, y).filter(|&i| i < s.apps.len())?;
         let rect = home.tile_rect(i)?;
         if ((rect.x0 + rect.x1) / 2 - x).abs() > 2 || ((rect.y0 + rect.y1) / 2 - y).abs() > 2 {
             return None;
         }
-        let sprite = crate::glide::draw_alone(home, s, i, rect.width(), rect.height())?;
+        let (w, h) = (rect.width().max(1) as usize, rect.height().max(1) as usize);
+        let canvas = match stage {
+            Some(st) => st.canvas(w, h),
+            None => Canvas::new(w, h),
+        };
+        let sprite = crate::glide::draw_alone_in(home, s, i, canvas)?;
         let now = Instant::now();
         let (depth, omega) = unpack(code);
         Some(Landing { name: s.apps[i].name.clone(), rect, sprite, began, depth: depth.clamp(0.0, MOST), omega, new_install: false, drawn: now, frames: 0, drawing: Default::default(), longest: Default::default() })
@@ -209,17 +223,22 @@ impl Landing {
 
     /// Give the newly installed top tile a brief entrance. It uses the same
     /// cached tile and partial-frame renderer as an app returning to Home.
-    pub fn install_arrival(home: &Home, s: &State) -> Option<Self> {
+    pub fn install_arrival_in(home: &Home, s: &State, stage: &mut crate::glide::Stage) -> Option<Self> {
         let app = s.apps.first()?;
         if !home.layout.new_apps.contains(&app.name) {
             return None;
         }
         let rect = home.tile_rect(0)?;
-        let mut landing = Self::start_at(
-            home, s, (rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2, 0, Instant::now(),
+        let mut landing = Self::start_at_in(
+            home, s, (rect.x0 + rect.x1) / 2, (rect.y0 + rect.y1) / 2, 0, Instant::now(), stage,
         )?;
         landing.new_install = true;
         Some(landing)
+    }
+
+    /// Return the pooled tile canvas when the landing finishes.
+    pub fn into_canvas(self) -> Canvas {
+        self.sprite
     }
 
     /// Seconds into the landing for a frame drawn at `now`: the time it will be on the glass.
@@ -340,23 +359,66 @@ pub fn scaled_in(out: &mut Canvas, sprite: &Canvas, rect: Rect, k: f32, ground: 
         let c = size as f32 / 2.0;
         (((d as f32 + 0.5 - c) / k + c - 0.5) * 256.0).round() as i32
     };
-    let cols: Vec<i32> = (area.x0..area.x1).map(|x| at(x - rect.x0, w)).collect();
-    // a sample outside the sprite is the ground (its edge is then softened into it)
-    let px = |sx: i32, sy: i32| -> u32 {
-        if sx < 0 || sy < 0 || sx >= w || sy >= h { ground } else { sprite.px[(sy * w + sx) as usize] }
-    };
-    for y in area.y0..area.y1 {
-        let fy = at(y - rect.y0, h);
-        let (sy, wy) = (fy >> 8, (fy & 255) as u32);
-        let row = y as usize * out.w;
-        for (n, x) in (area.x0..area.x1).enumerate() {
-            let fx = cols[n];
-            let (sx, wx) = (fx >> 8, (fx & 255) as u32);
-            let top = violet::canvas::mix_w(px(sx, sy), px(sx + 1, sy), wx);
-            let bottom = violet::canvas::mix_w(px(sx, sy + 1), px(sx + 1, sy + 1), wx);
-            out.px[row + x as usize] = violet::canvas::mix_w(top, bottom, wy);
-        }
+    thread_local! {
+        static COLS: std::cell::RefCell<Vec<i32>> = const { std::cell::RefCell::new(Vec::new()) };
     }
+    COLS.with(|buf| {
+        let mut cols = buf.borrow_mut();
+        cols.clear();
+        cols.extend((area.x0..area.x1).map(|x| at(x - rect.x0, w)));
+        let len = cols.len();
+        let sw = sprite.w;
+        // a sample outside the sprite is the ground (its edge is then softened into it)
+        let px = |sx: i32, sy: i32| -> u32 {
+            if sx < 0 || sy < 0 || sx >= w || sy >= h { ground } else { sprite.px[(sy * w + sx) as usize] }
+        };
+        let ground_opaque = 0xff00_0000 | ground;
+        let row_of = |sy: i32| (sy >= 0 && sy < h).then(|| &sprite.px[sy as usize * sw..(sy as usize + 1) * sw]);
+        for y in area.y0..area.y1 {
+            let fy = at(y - rect.y0, h);
+            let (sy, wy) = (fy >> 8, (fy & 255) as u32);
+            let row = y as usize * out.w + area.x0 as usize;
+            if sy < -1 || sy >= h {
+                out.px[row..row + len].fill(ground_opaque);
+                continue;
+            }
+            let rows = row_of(sy).zip(row_of(sy + 1));
+            let mut n = 0;
+            while n < len {
+                let fx = cols[n];
+                let (sx, wx) = (fx >> 8, (fx & 255) as u32);
+                if let Some((top, bottom)) = rows.filter(|_| sx >= 0 && sx + 1 < w) {
+                    let (sxu, c) = (sx as usize, top[sx as usize]);
+                    if top[sxu + 1] == c && bottom[sxu] == c && bottom[sxu + 1] == c {
+                        let last = sxu + 1 + crate::tremble::same_run(&top[sxu + 2..], &bottom[sxu + 2..], c);
+                        let mut m = n + 1;
+                        while m < len && (cols[m] >> 8) as usize + 1 <= last {
+                            m += 1;
+                        }
+                        out.px[row + n..row + m].fill(0xff00_0000 | c);
+                        n = m;
+                        continue;
+                    }
+                } else if sx < -1 || sx >= w {
+                    let mut m = n + 1;
+                    while m < len {
+                        let msx = cols[m] >> 8;
+                        if msx >= -1 && msx < w {
+                            break;
+                        }
+                        m += 1;
+                    }
+                    out.px[row + n..row + m].fill(ground_opaque);
+                    n = m;
+                    continue;
+                }
+                let top = violet::canvas::mix_w(px(sx, sy), px(sx + 1, sy), wx);
+                let bottom = violet::canvas::mix_w(px(sx, sy + 1), px(sx + 1, sy + 1), wx);
+                out.px[row + n] = violet::canvas::mix_w(top, bottom, wy);
+                n += 1;
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -568,5 +630,53 @@ mod tests {
         let first = home.tile_rect(0).unwrap();
         assert!(moved.lines().nth(2).unwrap().ends_with(&format!("{} {} {} {}", first.x0, first.y0, first.width(), first.height())));
         assert_ne!(moved, text);
+    }
+
+    #[test]
+    fn scaled_in_same_run_matches_reference_pixel_by_pixel() {
+        let ground = 0xff18_1818;
+        let mut sprite = Canvas::new(120, 80);
+        sprite.fill(sprite.bounds(), ground);
+        sprite.round_rect(Rect::new(0, 0, 120, 80), 18.0, 0xffe8_e4dc);
+        for y in 20..50 {
+            for x in 30..90 {
+                if (x + y) % 7 == 0 {
+                    sprite.px[y * 120 + x] = 0xff22_55aa;
+                }
+            }
+        }
+        let rect = Rect::new(20, 30, 140, 110);
+        let reference = |out: &mut Canvas, k: f32, clip: Rect| {
+            let area = rect.intersect(out.bounds()).intersect(clip);
+            let (w, h) = (sprite.w as i32, sprite.h as i32);
+            let k = k.clamp(0.5, 1.0);
+            let at = |d: i32, size: i32| -> i32 {
+                let c = size as f32 / 2.0;
+                (((d as f32 + 0.5 - c) / k + c - 0.5) * 256.0).round() as i32
+            };
+            let px = |sx: i32, sy: i32| -> u32 {
+                if sx < 0 || sy < 0 || sx >= w || sy >= h { ground } else { sprite.px[(sy * w + sx) as usize] }
+            };
+            for y in area.y0..area.y1 {
+                let fy = at(y - rect.y0, h);
+                let (sy, wy) = (fy >> 8, (fy & 255) as u32);
+                for x in area.x0..area.x1 {
+                    let fx = at(x - rect.x0, w);
+                    let (sx, wx) = (fx >> 8, (fx & 255) as u32);
+                    let top = violet::canvas::mix_w(px(sx, sy), px(sx + 1, sy), wx);
+                    let bot = violet::canvas::mix_w(px(sx, sy + 1), px(sx + 1, sy + 1), wx);
+                    out.px[y as usize * out.w + x as usize] = violet::canvas::mix_w(top, bot, wy);
+                }
+            }
+        };
+        for k in [0.55, 0.85, 0.94, 0.975, 1.0] {
+            for clip in [Rect::new(0, 0, 180, 160), Rect::new(35, 45, 125, 95)] {
+                let mut fast = Canvas::new(180, 160);
+                let mut ref_cv = Canvas::new(180, 160);
+                scaled_in(&mut fast, &sprite, rect, k, ground, clip);
+                reference(&mut ref_cv, k, clip);
+                assert!(fast.px[..] == ref_cv.px[..], "mismatch at k={k} clip={clip:?}");
+            }
+        }
     }
 }

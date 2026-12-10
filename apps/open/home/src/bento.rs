@@ -310,6 +310,8 @@ pub struct Home {
     /// Draw search's field without its caret: the picture a pull moves (the field is focused
     /// only once search has come to rest open; a caret riding a moving field, diag-look look-6).
     pub no_caret: bool,
+    /// Draw Home without any pressed highlight (used by pull.rs without cloning `State`).
+    pub unpressed: bool,
     /// Tiles whose application makes or hears sound move with it (by the application's name).
     pub live: HashMap<String, fp::Live>,
     /// A tile on its way into the bin: not drawn in its place (its movement is drawn apart).
@@ -347,6 +349,7 @@ impl Home {
             motion_ms: 0.0,
             bar_hidden: false,
             no_caret: false,
+            unpressed: false,
             live: HashMap::new(),
             gone: None,
             apart: Vec::new(),
@@ -794,6 +797,11 @@ impl Home {
         (!area.is_empty()).then_some(area)
     }
 
+    #[inline]
+    fn is_pressed(&self, state: &State, id: usize) -> bool {
+        !self.unpressed && state.pressed == Some(id)
+    }
+
     pub fn draw(
         &self,
         canvas: &mut Canvas,
@@ -825,7 +833,7 @@ impl Home {
                 if !r.touches(visible) {
                     continue;
                 }
-                let pressed = state.pressed == Some(i);
+                let pressed = self.is_pressed(state, i);
                 fp::tile(canvas, r, if pressed { boxes.key_pressed } else { boxes.key });
                 let top = r.y0 as f32 / fp::SCALE;
                 let center = (r.x0 + r.x1) as f32 / (2.0 * fp::SCALE);
@@ -858,7 +866,7 @@ impl Home {
                 let rect = self.ask(self.results(&state.apps).len());
                 let y = rect.y0 as f32 / fp::SCALE;
                 // one bar like the tiles above it, a light grey: the agent's mark, the words, what was typed
-                let asked = state.pressed == Some(ASK);
+                let asked = self.is_pressed(state, ASK);
                 fp::tile(canvas, rect, if asked { boxes.level_soft } else if look.settings.dressed() { boxes.key_pressed } else { boxes.level });
                 let left = layout::MARGIN + layout::PAD_LG;
                 let mid = y + size::CONTROL_LG / 2.0;
@@ -893,14 +901,14 @@ impl Home {
             // Compact Studio update card right under the header, scrolling with the tiles
             if let (Some(u), Some(r)) = (&state.update, self.update_rect()) {
                 if r.touches(visible) {
-                    crate::update_card::draw(canvas, &self.fonts, u, r, visible, state.pressed == Some(crate::ui::UPDATE), self.motion_ms);
+                    crate::update_card::draw(canvas, &self.fonts, u, r, visible, self.is_pressed(state, crate::ui::UPDATE), self.motion_ms);
                     canvas.set_clip(visible);
                 }
             }
             // (9 Dec) the build on Home, first, scrolling with the tiles
             if let (Some(b), Some(r)) = (&state.build, self.build_rect()) {
                 if r.touches(visible) {
-                    crate::build::draw(canvas, &self.fonts, b, r, visible, state.pressed == Some(crate::ui::BUILD), self.motion_ms - self.build_began);
+                    crate::build::draw(canvas, &self.fonts, b, r, visible, self.is_pressed(state, crate::ui::BUILD), self.motion_ms - self.build_began);
                     canvas.set_clip(visible);
                 }
             }
@@ -982,7 +990,7 @@ impl Home {
                 // pressed `line-strong`)
                 let well = fp::parts::well(true);
                 let deeper = violet::mix(field_fill(), ground.line_strong, (ground.line_strong >> 24) as f32 / 255.);
-                fp::plate(canvas, key, if state.pressed == Some(CLEAR) { deeper } else { well });
+                fp::plate(canvas, key, if self.is_pressed(state, CLEAR) { deeper } else { well });
                 fp::icon(canvas, "close", key.x0 as f32 / fp::SCALE + (size::CONTROL_SM - size::ICON_XS) / 2.0, top + (size::CONTROL_MD - size::ICON_XS) / 2.0, size::ICON_XS, boxes.ink_1);
             }
             if self.searching && !self.no_caret {
@@ -990,7 +998,7 @@ impl Home {
             }
             let mic = mic().offset(0, dy);
             // the accent key, lit and grained as the look has it (round 25 `accentKey`)
-            fp::parts::key_plate(canvas, mic, fp::parts::Tone::Accent, state.pressed == Some(crate::ui::MIC));
+            fp::parts::key_plate(canvas, mic, fp::parts::Tone::Accent, self.is_pressed(state, crate::ui::MIC));
             fp::icon(
                 canvas,
                 "mic",
@@ -1055,7 +1063,7 @@ impl Home {
     /// corners. `key_scale`: the size key's own size (it starts larger when it is touched).
     #[allow(clippy::too_many_arguments)]
     pub fn draw_tile(&self, canvas: &mut Canvas, state: &State, i: usize, r: Rect, cell: Cell, visible: Rect, key_scale: f32) {
-        self.tile_in(canvas, state, i, r, cell, visible, key_scale, state.pressed == Some(i), true)
+        self.tile_in(canvas, state, i, r, cell, visible, key_scale, self.is_pressed(state, i), true)
     }
 
     /// The tile in its full box, in its pressed tones or not (press.rs draws it smaller).
@@ -1172,7 +1180,7 @@ impl Home {
         let (ground, boxes) = (&look.ground, &look.boxes);
         let card = Self::setup_card_rect();
         let btn = Self::setup_button_rect();
-        let pressed = state.pressed == Some(crate::ui::SETUP);
+        let pressed = self.is_pressed(state, crate::ui::SETUP);
         if fp::studio::on() {
             if state.setup != crate::ui::Setup::Ready {
                 self.draw_studio_setup(canvas, state, pressed);
@@ -1402,7 +1410,7 @@ impl Home {
         canvas.set_clip(was);
         if !placeholder {
             let (x, r) = STUDIO_CLEAR;
-            let pressed = state.pressed == Some(CLEAR);
+            let pressed = self.is_pressed(state, CLEAR);
             let (ccx, ccy) = (x * fp::SCALE, (top + STUDIO_FIELD_H / 2.0) * fp::SCALE);
             canvas.circle(ccx, ccy, r * fp::SCALE, if pressed { 0xFF8C8C8C } else { 0xFFA8A8A8 });
             let a = 3.5 * fp::SCALE;
