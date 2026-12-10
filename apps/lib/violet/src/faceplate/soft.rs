@@ -165,13 +165,15 @@ impl Glass {
         }
         if let Some(c) = tint {
             let fade = grown(scroll);
+            let solid = c | 0xff00_0000;
             for y in 0..n {
                 let a = fade * frost((y as f32 + 0.5) / n as f32);
                 if a <= 0.0 {
                     continue;
                 }
+                let wt = (a.clamp(0.0, 1.0) * 256.0) as u32;
                 for p in &mut dst[y * w..(y + 1) * w] {
-                    *p = crate::mix(*p, c | 0xff00_0000, a);
+                    *p = crate::canvas::mix_w(*p, solid, wt);
                 }
             }
         }
@@ -267,7 +269,9 @@ impl Glass {
             p.resize(qw, 0);
         }
         let layers = soft_edge::LAYERS;
-        self.sums(src, w, n, 0);
+        let fine_sigma = layers[0].blur * SCALE;
+        let fine_pad = box_half(fine_sigma.max(0.0)).ceil() as usize;
+        let mut sat_top: Option<usize> = None;
         self.fine.resize(w, 0);
         // a small pixel holds 16 pixels' sum and the weight between two rows is in 256ths
         let shift = 4 + 8;
@@ -286,7 +290,12 @@ impl Glass {
             // the strongest layer that covers the row whole: nothing under it is seen
             let from = (0..4).rev().find(|&k| a[k] >= 256).unwrap_or(0);
             if from == 0 && a[0] > 0 {
-                self.fine_row(w, n, 0, y, layers[0].blur * SCALE);
+                let top = *sat_top.get_or_insert_with(|| {
+                    let top = y.saturating_sub(fine_pad);
+                    self.sums(src, w, n, top);
+                    top
+                });
+                self.fine_row(w, n, top, y, fine_sigma);
             }
             let fy = ((y as f32 + 0.5) / QUARTER as f32 - 0.5).max(0.0);
             let j0 = (fy as usize).min(qh - 1);
@@ -617,6 +626,128 @@ mod tests {
         // and next to none at the foot
         let foot = dst[(n - 1) * w + 360];
         assert!(((foot >> 16) & 0xff) >= 0xbf && ((foot >> 8) & 0xff) <= 0x81, "{foot:08x}");
+    }
+
+    /// Reference implementation using full-strip `sums(..., 0)` and per-pixel `crate::mix` frost.
+    fn reference_draw(src: &[u32], dst: &mut [u32], w: usize, scroll: f32, tint: Option<Color>) -> usize {
+        let mut glass = Glass::new();
+        let n = rows_at(scroll).min(src.len() / w.max(1)).min(dst.len() / w.max(1));
+        if n == 0 || w < QUARTER {
+            return 0;
+        }
+        let h = height(scroll);
+        if plain(&src[..n * w]) {
+            dst[..n * w].copy_from_slice(&src[..n * w]);
+        } else {
+            glass.shrink(src, w, n);
+            glass.blur(w / QUARTER, n.div_ceil(QUARTER));
+            glass.saturate();
+            // Reference compose with full-strip SAT (top = 0).
+            let (qw, qh) = (w / QUARTER, n.div_ceil(QUARTER));
+            const TOWARD: [u32; QUARTER] = [160, 224, 32, 96];
+            for p in glass.packed.iter_mut() {
+                p.resize(qw, 0);
+            }
+            let layers = soft_edge::LAYERS;
+            glass.sums(src, w, n, 0);
+            glass.fine.resize(w, 0);
+            let shift = 4 + 8;
+            for y in 0..n {
+                let line = y * w;
+                let t = (y as f32 + 0.5) / SCALE / h.max(1.0);
+                let weight = |l: &soft_edge::Layer| -> u32 {
+                    let a = if t <= l.solid_to { 1.0 } else if t >= l.gone_at { 0.0 } else { (l.gone_at - t) / (l.gone_at - l.solid_to) };
+                    (a * 256.0).round() as u32
+                };
+                let a = [weight(&layers[0]), weight(&layers[1]), weight(&layers[2]), weight(&layers[3])];
+                if a == [0; 4] {
+                    dst[line..line + w].copy_from_slice(&src[line..line + w]);
+                    continue;
+                }
+                let from = (0..4).rev().find(|&k| a[k] >= 256).unwrap_or(0);
+                if from == 0 && a[0] > 0 {
+                    glass.fine_row(w, n, 0, y, layers[0].blur * SCALE);
+                }
+                let fy = ((y as f32 + 0.5) / QUARTER as f32 - 0.5).max(0.0);
+                let j0 = (fy as usize).min(qh - 1);
+                let j1 = (j0 + 1).min(qh - 1);
+                let wy = ((fy - j0 as f32) * 256.0) as u32;
+                for k in 1..4 {
+                    if k < from || a[k] == 0 {
+                        continue;
+                    }
+                    let [pr, pg, pb] = &glass.levels[k - 1];
+                    let (ja, jb) = (j0 * qw, j1 * qw);
+                    let between = |p: &[u32], i: usize| ((p[ja + i] * (256 - wy) + p[jb + i] * wy + (1 << (shift - 1))) >> shift).min(255);
+                    for (i, out) in glass.packed[k - 1].iter_mut().enumerate() {
+                        *out = (between(pr, i) << 16) | (between(pg, i) << 8) | between(pb, i);
+                    }
+                }
+                let fine = &glass.fine;
+                let packed = &glass.packed;
+                let (row_out, row_in) = (&mut dst[line..line + qw * QUARTER], &src[line..line + qw * QUARTER]);
+                for (i, (outs, sharps)) in row_out.chunks_exact_mut(QUARTER).zip(row_in.chunks_exact(QUARTER)).enumerate() {
+                    let (before, after) = (i.saturating_sub(1), (i + 1).min(qw - 1));
+                    for d in 0..QUARTER {
+                        let (pa, pb) = if d < QUARTER / 2 { (before, i) } else { (i, after) };
+                        let mut px = if from == 0 {
+                            let sharp = sharps[d] & 0x00ff_ffff;
+                            if a[0] > 0 { lerp(sharp, fine[i * QUARTER + d], a[0].min(256)) } else { sharp }
+                        } else {
+                            0
+                        };
+                        for k in from.max(1)..4 {
+                            if a[k] == 0 {
+                                continue;
+                            }
+                            let up = lerp(packed[k - 1][pa], packed[k - 1][pb], TOWARD[d]);
+                            px = if a[k] >= 256 { up } else { lerp(px, up, a[k]) };
+                        }
+                        outs[d] = 0xff00_0000 | px;
+                    }
+                }
+                dst[line + qw * QUARTER..line + w].copy_from_slice(&src[line + qw * QUARTER..line + w]);
+            }
+        }
+        if let Some(c) = tint {
+            let fade = grown(scroll);
+            for y in 0..n {
+                let a = fade * frost((y as f32 + 0.5) / n as f32);
+                if a <= 0.0 {
+                    continue;
+                }
+                for p in &mut dst[y * w..(y + 1) * w] {
+                    *p = crate::mix(*p, c | 0xff00_0000, a);
+                }
+            }
+        }
+        n
+    }
+
+    /// Partial-strip SAT (`from == 0` rows only) and hoisted frost `mix_w` must be pixel-exact
+    /// with the full-strip SAT + per-pixel `crate::mix` reference across scroll heights and tints.
+    #[test]
+    fn partial_sat_and_hoisted_frost_match_reference_pixel_exact() {
+        let mut glass = Glass::new();
+        for &(w, scroll, tint) in &[
+            (720, 0.0, None),
+            (720, 12.0, None),
+            (720, 96.0, None),
+            (720, 96.0, Some(0xffe0_dfd8)),
+            (720, 14.0, Some(0xff1f_1d1c)),
+            (131, 96.0, Some(0xff80_40c0)),
+        ] {
+            let n = rows();
+            let src: Vec<u32> = (0..w * n)
+                .map(|k| 0xff00_0000 | ((k as u32).wrapping_mul(2654435761) >> 8))
+                .collect();
+            let mut got = vec![0xdead_beef; w * n];
+            let mut want = vec![0xdead_beef; w * n];
+            let n_got = glass.draw(&src, &mut got, w, scroll, tint);
+            let n_want = reference_draw(&src, &mut want, w, scroll, tint);
+            assert_eq!(n_got, n_want, "rows w={w} scroll={scroll}");
+            assert!(got == want, "pixel mismatch w={w} scroll={scroll} tint={tint:?}");
+        }
     }
 }
 

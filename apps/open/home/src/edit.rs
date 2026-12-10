@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     fs, io,
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Condvar, Mutex, OnceLock},
 };
 
 const FILE: &str = "/data/home.layout";
@@ -175,9 +175,45 @@ impl Layout {
             self.hidden.insert(id.to_string());
         }
     }
+    /// Serialize the layout in memory and hand the write+rename to a single background
+    /// writer thread (coalescing back-to-back saves) so flash I/O never stalls the UI thread.
     pub fn save(&self) -> io::Result<()> {
-        fs::write(TEMP, serde_json::to_vec(self)?)?;
-        fs::rename(TEMP, FILE)
+        let bytes = serde_json::to_vec(self)?;
+        static SAVER: OnceLock<Arc<(Mutex<Option<Vec<u8>>>, Condvar)>> = OnceLock::new();
+        let slot = SAVER.get_or_init(|| {
+            let pair = Arc::new((Mutex::new(None::<Vec<u8>>), Condvar::new()));
+            let bg = Arc::clone(&pair);
+            let _ = std::thread::Builder::new().name("home-layout-save".into()).spawn(move || {
+                let (lock, cvar) = &*bg;
+                loop {
+                    let data = {
+                        let mut guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(e) => e.into_inner(),
+                        };
+                        while guard.is_none() {
+                            guard = match cvar.wait(guard) {
+                                Ok(g) => g,
+                                Err(e) => e.into_inner(),
+                            };
+                        }
+                        guard.take().unwrap()
+                    };
+                    if let Err(err) = fs::write(TEMP, &data).and_then(|()| fs::rename(TEMP, FILE)) {
+                        println!("home: layout save: {err}");
+                    }
+                }
+            });
+            pair
+        });
+        let (lock, cvar) = &**slot;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        *guard = Some(bytes);
+        cvar.notify_one();
+        Ok(())
     }
     pub fn visible(&self, installed: &[App], visit: usize) -> Vec<App> {
         self.visible_on(installed, visit, read_image_apps(), phone())

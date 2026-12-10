@@ -146,11 +146,51 @@ impl Surface {
         let page = self.pages[offset / PAGE];
         (super::pool::page_va(page) + offset % PAGE) as *mut u8
     }
-    fn copy_span(&self, mut offset:usize, mut dest:usize, mut bytes:usize){
-        while bytes!=0{
-            let chunk=(PAGE-offset%PAGE).min(bytes);
-            sys::copy_words(dest as *mut u8,self.byte(offset),chunk);
-            offset+=chunk;dest+=chunk;bytes-=chunk;
+    fn copy_span(&self, mut offset: usize, mut dest: usize, mut bytes: usize) {
+        while bytes != 0 {
+            let chunk = (PAGE - offset % PAGE).min(bytes);
+            let src = self.byte(offset);
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            unsafe {
+                let blocks = chunk / 64;
+                let mut d = dest as *mut u8;
+                let mut s = src as *const u8;
+                if blocks != 0 {
+                    core::arch::asm!(
+                        "2:",
+                        "prfm pldl1keep, [{s}, #256]",
+                        "ld1 {{v0.4s, v1.4s, v2.4s, v3.4s}}, [{s}], #64",
+                        "st1 {{v0.4s, v1.4s, v2.4s, v3.4s}}, [{d}], #64",
+                        "subs {n}, {n}, #1",
+                        "b.ne 2b",
+                        d = inout(reg) d,
+                        s = inout(reg) s,
+                        n = inout(reg) blocks => _,
+                        out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+                        options(nostack),
+                    );
+                }
+                let rem = chunk & 63;
+                if rem != 0 {
+                    sys::copy_words(d, s, rem);
+                }
+            }
+            #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+            sys::copy_words(dest as *mut u8, src, chunk);
+            offset += chunk;
+            dest += chunk;
+            bytes -= chunk;
+        }
+    }
+    fn dim_span(&self, mut offset: usize, out: &mut [u32], keep: u32) {
+        let mut pos = 0usize;
+        while pos < out.len() {
+            let chunk_bytes = (PAGE - offset % PAGE).min((out.len() - pos) * 4);
+            let n = chunk_bytes / 4;
+            let src = unsafe { core::slice::from_raw_parts(self.byte(offset) as *const u32, n) };
+            super::motion_draw::dim_copy(&mut out[pos..pos + n], src, keep);
+            offset += n * 4;
+            pos += n;
         }
     }
 }
@@ -161,6 +201,15 @@ impl super::motion_draw::Frame for Shown<'_> {
     fn read(&self, y: usize, x0: usize, out: &mut [u32]) {
         let s = self.0;
         s.copy_span(s.shown as usize * BUFFER_BYTES + y * STRIDE + x0 * 4, out.as_mut_ptr() as usize, out.len() * 4);
+    }
+    fn read_dim(&self, y: usize, x0: usize, out: &mut [u32], keep: u32) {
+        let s = self.0;
+        let off = s.shown as usize * BUFFER_BYTES + y * STRIDE + x0 * 4;
+        if keep < 32 {
+            s.dim_span(off, out, keep);
+        } else {
+            s.copy_span(off, out.as_mut_ptr() as usize, out.len() * 4);
+        }
     }
 }
 
@@ -173,8 +222,8 @@ struct Half {
     state: super::motion_draw::HalfState,
 }
 
-/// Half rows made a frame (about a millisecond on the phone for all of them).
-const HALF_ROWS: usize = super::motion_draw::HH / 2;
+/// Half rows made a frame (spread over 4 frames so no single close frame spikes).
+const HALF_ROWS: usize = super::motion_draw::HH / 4;
 
 /// The next part of `app`'s frame made half size (`Half`), and the whole of it once it may be
 /// drawn from. None also when there is no room for it: the window is then sampled as it was,
@@ -203,8 +252,8 @@ fn half_step<'h>(half: &'h mut Option<Half>, owner: u32, app: &Surface) -> Optio
 // app still closing under this one), and only the cut is drawn. `small`: the app's frame made
 // half size, when it is made.
 #[inline(never)]
-fn render_motion(dst: usize, app: Option<&Surface>, small: Option<&[u32]>, home: &Surface, motion: &super::app_motion::Motion, band: u32, corner: i32, over: bool) {
-    use super::motion_draw::{draw, Plan, Rect};
+fn render_motion(dst: usize, app: Option<&Surface>, small: Option<&[u32]>, home: &Surface, motion: &super::app_motion::Motion, band: u32, corner: i32, over: bool, clip: Option<super::motion_draw::Rect>) {
+    use super::motion_draw::{draw_clipped, Plan, Rect};
     let look = motion.look(corner);
     let rect = |t: super::app_motion::Tile| Rect { x: t.x, y: t.y, w: t.w, h: t.h };
     // With no tile of its own on the glass (the middle: an app opened from search, the agent or
@@ -232,7 +281,7 @@ fn render_motion(dst: usize, app: Option<&Surface>, small: Option<&[u32]>, home:
     // the writable back buffer, all of it (scanout `target`)
     let dst = unsafe { core::slice::from_raw_parts_mut(dst as *mut u32, WIDTH * HEIGHT) };
     let face = |y: i32| motion.tile.face_row(look.rect, y);
-    draw(dst, &plan, app.map(Shown).as_ref(), &Shown(home), small, face);
+    draw_clipped(dst, &plan, clip, app.map(Shown).as_ref(), &Shown(home), small, face);
 }
 
 
@@ -422,9 +471,84 @@ const LIP_PAGE_FROM: f32 = 0.88;
 /// stands while what the surface holds changes.
 const LIP_COVER: f32 = 0.872;
 
+/// Last drawn motion rectangle and background parameters (`keep`, `zoom`, `hole`), enabling
+/// pixel-exact dirty-rect updates whenever Home behind the window is unchanged between frames.
+#[derive(Clone, Copy)]
+struct MotionDirty {
+    rect: super::motion_draw::Rect,
+    home_pid: u32,
+    home_presents: u32,
+    band: u32,
+    keep: u32,
+    zoom: u32,
+    hole: Option<(super::motion_draw::Rect, u32)>,
+}
+
+/// Cached parsed contents of `/tmp/.home-tiles`, refreshed only when the raw bytes change.
+#[derive(Default)]
+struct HomeTilesCache {
+    raw: Vec<u8>,
+    valid: bool,
+    ground: Option<u32>,
+    corner: Option<i32>,
+    tiles: Vec<(String, super::app_motion::Tile)>,
+}
+
+impl HomeTilesCache {
+    fn sync(&mut self, data: Option<&[u8]>) {
+        match data {
+            None => {
+                if self.valid {
+                    self.raw.clear();
+                    self.tiles.clear();
+                    self.ground = None;
+                    self.corner = None;
+                    self.valid = false;
+                }
+            }
+            Some(bytes) => {
+                if self.valid && self.raw.as_slice() == bytes {
+                    return;
+                }
+                self.raw.clear();
+                self.raw.extend_from_slice(bytes);
+                self.tiles.clear();
+                let text = core::str::from_utf8(bytes).unwrap_or("");
+                self.ground = super::app_motion::ground_of(text);
+                self.corner = super::app_motion::corner_of(text);
+                for line in text.lines() {
+                    let mut words = line.split_whitespace();
+                    let Some(path) = words.next() else { continue };
+                    if path == "ground" || path == "corner" {
+                        continue;
+                    }
+                    if let Some(t) = super::app_motion::Tile::read(&mut words).filter(|t| t.on_glass()) {
+                        self.tiles.push((String::from(path), t));
+                    }
+                }
+                self.valid = true;
+            }
+        }
+    }
+}
+
+/// A cold `open` whose `Motion::opening()` frame 0 has already started while `launch()`
+/// is deferred until frame 0 is presented.
+struct PendingOpen {
+    caller: usize,
+    path: String,
+    pid: u32,
+}
+
 #[derive(Default)]
 pub struct Shell {
     motion: Option<super::app_motion::Motion>,
+    /// Dirty-rect state for the previous motion frame when Home behind it is static.
+    motion_dirty: Option<MotionDirty>,
+    /// Cached parsed `/tmp/.home-tiles`.
+    home_tiles: HomeTilesCache,
+    /// Cold app open deferred until frame 0 of `Motion::opening()` has been shown.
+    pending_open: Option<PendingOpen>,
     /// A finger holding the agent's screen from the bottom edge.
     lip: Option<LipHold>,
     /// Let go short, the agent's screen goes back to 1 over Home's frame: whose, and when its
@@ -983,7 +1107,7 @@ impl Runtime {
         fill(42, HOME_Y, WIDTH - 84, 150, PANEL);
         text(78, HOME_Y + 54, "HOME", 7, INK);
         self.draw_shield_status();
-        super::scanout::show_drawn();
+        super::scanout::show_drawn(&mut self.beam, super::trusted_ui::covers());
     }
 
     /// One line under the title: the companion link and the live Shields.
@@ -1380,26 +1504,36 @@ impl Runtime {
         true
     }
 
+    /// Refresh the cached parsed `/tmp/.home-tiles` if its raw contents changed.
+    fn sync_home_tiles(&mut self) {
+        let cache = &mut self.shell.home_tiles;
+        if self.fs.with(HOME_TILES, |d| cache.sync(Some(d))).is_none() {
+            cache.sync(None);
+        }
+    }
+
     /// The tile an app goes home into: the one Home shows for it now (its list, written whenever
     /// something came in front of it: after a scroll, a resize in edit mode, for an app opened
     /// from search, the agent or another app); else the tile it was opened from; None: the
     /// middle of the glass.
-    fn home_tile(&self, i: usize, owner: u32) -> Option<super::app_motion::Tile> {
-        use super::app_motion::Tile;
-        let listed = self.fs.with(HOME_TILES, |d| Tile::from_home(core::str::from_utf8(d).unwrap_or(""), |path| self.started_from(i, path))).flatten();
+    fn home_tile(&mut self, i: usize, owner: u32) -> Option<super::app_motion::Tile> {
+        self.sync_home_tiles();
+        let listed = self.shell.home_tiles.tiles.iter().find_map(|(path, t)| self.started_from(i, path).then_some(*t));
         let opened_from = self.shell.origin.filter(|&(pid, t)| pid == owner && t.on_glass()).map(|(_, t)| t);
         listed.or(opened_from)
     }
 
     /// Home's ground (0xAARRGGBB), the first line of its list of tiles ("ground 0x..."): the
     /// tile's place is filled with it while the app's window is away from it.
-    fn home_ground(&self) -> Option<u32> {
-        self.fs.with(HOME_TILES, |d| super::app_motion::ground_of(core::str::from_utf8(d).unwrap_or(""))).flatten()
+    fn home_ground(&mut self) -> Option<u32> {
+        self.sync_home_tiles();
+        self.shell.home_tiles.ground
     }
 
     /// The corner of Home's tiles (device px), from its list of tiles ("corner N").
-    fn home_corner(&self) -> Option<i32> {
-        self.fs.with(HOME_TILES, |d| super::app_motion::corner_of(core::str::from_utf8(d).unwrap_or(""))).flatten()
+    fn home_corner(&mut self) -> Option<i32> {
+        self.sync_home_tiles();
+        self.shell.home_tiles.corner
     }
 
     /// Home's surface, once it has drawn.
@@ -1443,6 +1577,7 @@ impl Runtime {
             }
         }
         self.shell.meter = MotionMeter::default();
+        self.shell.motion_dirty = None;
         self.hand_to_home();
         true
     }
@@ -1468,6 +1603,54 @@ impl Runtime {
         self.shell.motion.is_none_or(|m| m.shows_app()) && self.shell.lip.is_none() && self.shell.lip_back.is_none()
     }
 
+    /// Whether a deferred cold `open` is ready to launch (frame 0 has been drawn and shown).
+    pub(super) fn pending_open_ready(&self) -> bool {
+        self.shell.pending_open.is_some()
+            && (self.shell.meter.frames >= 1 || self.shell.motion.is_none())
+            && super::scanout::drawn_pending().is_none()
+    }
+
+    /// Complete a deferred cold `open` once frame 0 of `Motion::opening()` has been presented.
+    pub(super) fn pending_open_tick(&mut self) {
+        if !self.pending_open_ready() {
+            return;
+        }
+        let Some(p) = self.shell.pending_open.take() else { return };
+        if let Some(n) = (0..MAX_APPS).find(|&n| self.started_from(n, &p.path)) {
+            if let Some(pid) = self.apps[n].as_ref().map(|a| a.pid) {
+                if let Some(m) = self.shell.motion.as_mut().filter(|m| m.owner == p.pid) {
+                    m.owner = pid;
+                }
+            }
+            if self.foreground != Some(n) {
+                self.front(Some(n), true);
+                self.shield_fronted(p.caller, n);
+                self.lifecycle(n, LIFECYCLE_FOCUS_GAINED);
+            }
+            return;
+        }
+        match self.launch_with_pid(&p.path, &[], Some(p.caller), Some(p.pid)) {
+            Ok(n) => {
+                self.front(Some(n), true);
+                self.shield_fronted(p.caller, n);
+                if self.shell.motion.is_none_or(|m| m.owner != p.pid) {
+                    fill(0, 0, WIDTH, HEIGHT, LAUNCH_GROUND);
+                }
+            }
+            Err(e) => {
+                crate::log!("deferred open {} failed: {}", p.path, e);
+                if self.shell.motion.is_some_and(|m| m.owner == p.pid) {
+                    self.shell.motion = None;
+                    self.shell.closing = None;
+                    self.shell.motion_dirty = None;
+                    if let Some(h) = self.home {
+                        self.refresh(h);
+                    }
+                }
+            }
+        }
+    }
+
     // Never inlined: its movements (a KiB each, the finger's samples) stay out of the event
     // loop's own frame (see render_motion).
     #[inline(never)]
@@ -1476,6 +1659,7 @@ impl Runtime {
         self.lip_tick(now);
         let Some(mut motion) = self.shell.motion else {
             self.shell.closing = None;
+            self.shell.motion_dirty = None;
             // (no window: the next small one draws from the half frame once it is its own)
             if let Some(h) = self.shell.half.as_mut() {
                 h.state.rest();
@@ -1484,10 +1668,11 @@ impl Runtime {
         };
         // The app the movement is about: in front while it opens or is dragged, behind Home
         // once its closing is decided (hand_to_home).
-        let alive = self.apps.iter().flatten().any(|a| a.pid == motion.owner);
+        let pending_owner = self.shell.pending_open.as_ref().is_some_and(|p| p.pid == motion.owner);
+        let alive = pending_owner || self.apps.iter().flatten().any(|a| a.pid == motion.owner);
         let front_pid = self.foreground.and_then(|i| self.apps[i].as_ref()).map(|a| a.pid);
         let home_pid = self.home.and_then(|i| self.apps[i].as_ref()).map(|a| a.pid);
-        let in_place = front_pid == Some(motion.owner) || (motion.goal == 0.0 && front_pid.is_some() && front_pid == home_pid);
+        let in_place = pending_owner || front_pid == Some(motion.owner) || (motion.goal == 0.0 && front_pid.is_some() && front_pid == home_pid);
         if !self.focused || super::trusted_ui::covers() || !alive || !in_place {
             // (a finger the edge strip held: the rest of its contact is no one's until it lifts)
             if motion.has_contact() && self.shell.held {
@@ -1496,6 +1681,7 @@ impl Runtime {
             }
             self.shell.motion = None;
             self.shell.closing = None;
+            self.shell.motion_dirty = None;
             return;
         }
         // A finger resting undecided in the edge strip has become a press: the app's, from where
@@ -1503,6 +1689,9 @@ impl Runtime {
         if let Some(((ox, oy), (x, y))) = motion.press_due(now) {
             let shows = motion.shows_app();
             self.shell.motion = (!shows).then_some(motion);
+            if shows {
+                self.shell.motion_dirty = None;
+            }
             if let Some(i) = self.foreground.filter(|_| self.shell.held) {
                 let t = now / 1000;
                 self.event(i, InputEvent { timestamp_us: t, kind: EVENT_TOUCH_DOWN, code: 0, x: ox, y: oy, value: 0 });
@@ -1518,27 +1707,23 @@ impl Runtime {
         if motion.draw_deadline(now).is_none_or(|due| now < due) { return; }
         let owner = self.apps.iter().flatten().find(|a| a.pid == motion.owner);
         let period = (u64::from(self.beam.period_us()) * 1000).max(1_000_000);
-        // The movement is read at the refresh its frame is shown on, on the panel's own grid, not
-        // whenever the loop reaches this (after the poll, the touches and the band, which wander
-        // by milliseconds from frame to frame): it wakes half a refresh ahead to draw (budget),
-        // and a frame begun with less than an eighth of one left is the next refresh's (a frame
-        // draws in 3 to 8 ms: with a quarter a wake 5 ms late gave up a whole refresh, a 24 to
-        // 28 ms gap at the start of a cold open on the phone). The grid is the movement's own,
-        // from its first frame: the beam's frame_ns is when the loop noticed the scan line wrap,
-        // which after an idle can sit anywhere in the frame, and anchored there the first
-        // frames of a movement lost a refresh.
-        // With page-flipped scanout (Display's two buffers and the layer's surfaces, flipped on
-        // the panel's VSync) a frame shows from the VSync after its present, and the surface it
-        // was drawn in is free again only at the VSync after that: the grid is the panel's, so
-        // each frame is drawn half a refresh before its VSync and never waits for its surface.
-        let vsync = if super::scanout::double_buffered() { self.beam.vsync_at(now) } else { None };
-        let budget = period / 2;
+        // Lock motion frames to the panel's VSync on both double-buffered scanout and
+        // `fogona_beam` (where `Beam::vsync_at` returns `INTF_1` `Pos::frame_start()`).
+        // On `fogona_beam`, active scanout is rows 0..1600 (~9.2 ms) followed by VBlank (~7.5 ms):
+        // waking 3/4 of a period ahead (~4.2 ms after VSync) draws into the back buffer during
+        // active scanout so `clean_back()` finishes BEFORE VBlank starts and `show_drawn()`
+        // commits cleanly at `leave_row` instead of missing VBlank and stalling 33 ms.
+        let vsync = if super::scanout::double_buffered() || cfg!(fogona_beam) { self.beam.vsync_at(now) } else { None };
+        let budget = if cfg!(fogona_beam) { period * 3 / 4 } else { period / 2 };
         let at = motion.frame_at(now, period, period / 8, vsync);
         let drawn = |pid: u32| self.apps.iter().flatten().find(|a| a.pid == pid).and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame);
         let app = owner.and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame);
         let home_surface = self.home.and_then(|i| self.apps[i].as_ref()).and_then(|a| a.surface.as_ref()).filter(|s| s.has_frame);
         // round it: Home, or the app that opened it while that one is still there to draw
-        let home = motion.under.and_then(|pid| drawn(pid)).or(home_surface);
+        let (home_id, home) = match motion.under.and_then(|pid| drawn(pid).map(|s| (pid, s))) {
+            Some(pair) => (pair.0, Some(pair.1)),
+            None => (home_pid.unwrap_or(0), home_surface),
+        };
         // (counted from when the movement shows: a finger resting in the edge strip, a tap there
         // that goes to the app, is not a movement; it once read as a close begun 35 s early)
         if self.shell.meter.began == 0 && !motion.shows_app() {
@@ -1551,7 +1736,7 @@ impl Runtime {
         if motion.goal == 1.0 {
             self.shell.meter.app_drawn(app.is_some(), now);
         }
-        let done = motion.advance(at);
+        let done = motion.advance(at) && !pending_owner;
         // An app still closing under this one goes on into its tile, read at the same refresh
         // (in place: read twice at one refresh, as after a retry, it does not move).
         let closing_app = self.shell.closing.as_ref().and_then(|c| drawn(c.owner));
@@ -1560,42 +1745,91 @@ impl Runtime {
         }
         let closing_done = self.shell.closing.as_mut().is_some_and(|c| c.advance(at));
         let under = self.shell.closing.as_ref().filter(|_| !closing_done).zip(closing_app);
-        if let (Some(home), true) = (home, motion.dirty || under.is_some()) {
-            // (on the Moto G Play the app's top rows are its own, under the band drawn over them)
-            let band = if cfg!(band_over_app) { 0 } else { super::sysui::BAND_H };
-            let Some(dst) = super::scanout::target(0, band, W as u32, H as u32) else {
-                // Leave the last visible position and spring time intact while Display owns the buffer.
-                if self.shell.meter.busy_from == 0 {
-                    self.shell.meter.busy_from = now;
-                }
-                self.shell.motion.as_mut().unwrap().retry_at(now);
-                return;
-            };
-            // the tile's own corner, as Home draws its tiles (its list's "corner"); 8 logical
-            // from a Home that does not say (os/shell.js uses 8 / s0 whatever the look says)
-            let corner = motion.corner.unwrap_or(16);
-            let t0 = sys::now_ns();
-            // the app's frame made half size, a part a frame, while its window is on its way to
-            // small (app_motion SMALL_SOON); drawn from once it is whole
-            let small = match (app, motion.look(corner).small_soon) {
-                (Some(a), true) => half_step(&mut self.shell.half, motion.owner, a),
-                _ => {
-                    // (not small: the next small window draws from it once it is its own again)
-                    if let Some(h) = self.shell.half.as_mut() {
-                        h.state.rest();
-                    }
+        // When `done == true`, the landing path below calls `refresh()` / `show_home()` in this
+        // same tick, which copies the final full-screen frame; skip `render_motion` here so we
+        // never overwrite 4.6 MB twice on the landing frame.
+        if !done {
+            if let (Some(home), true) = (home, motion.dirty || under.is_some()) {
+                // (on the Moto G Play the app's top rows are its own, under the band drawn over them)
+                let band = if cfg!(band_over_app) { 0 } else { super::sysui::BAND_H };
+                // the tile's own corner, as Home draws its tiles (its list's "corner"); 8 logical
+                // from a Home that does not say (os/shell.js uses 8 / s0 whatever the look says)
+                let corner = motion.corner.unwrap_or(16);
+                let look = motion.look(corner);
+                let curr_rect = super::motion_draw::Rect { x: look.rect.x, y: look.rect.y, w: look.rect.w, h: look.rect.h };
+                let look_hole = look.hole.zip(motion.ground).map(|(t, g)| (super::motion_draw::Rect { x: t.x, y: t.y, w: t.w, h: t.h }, g));
+                let can_dirty = under.is_none();
+                let dirty_clip = if can_dirty && !self.shell.dirty {
+                    self.shell.motion_dirty
+                        .filter(|d| {
+                            d.home_pid == home_id
+                                && d.home_presents == home.presents
+                                && d.band == band
+                                && d.keep == look.keep
+                                && d.zoom == look.zoom
+                                && d.hole == look_hole
+                        })
+                        .map(|prev| {
+                            let x0 = prev.rect.x.min(curr_rect.x).clamp(0, W);
+                            let y0 = prev.rect.y.min(curr_rect.y).max(band as i32).clamp(0, H);
+                            let x1 = (prev.rect.x + prev.rect.w).max(curr_rect.x + curr_rect.w).clamp(x0, W);
+                            let y1 = (prev.rect.y + prev.rect.h).max(curr_rect.y + curr_rect.h).clamp(y0, H);
+                            super::motion_draw::Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+                        })
+                        .filter(|c| c.w > 0 && c.h > 0)
+                } else {
                     None
+                };
+                let (tx0, ty0, tx1, ty1) = match dirty_clip {
+                    Some(c) => (c.x as u32, c.y as u32, (c.x + c.w) as u32, (c.y + c.h) as u32),
+                    None => (0, band, W as u32, H as u32),
+                };
+                let Some(dst) = super::scanout::target(tx0, ty0, tx1, ty1) else {
+                    // Leave the last visible position and spring time intact while Display owns the buffer.
+                    if self.shell.meter.busy_from == 0 {
+                        self.shell.meter.busy_from = now;
+                    }
+                    self.shell.motion.as_mut().unwrap().retry_at(now);
+                    return;
+                };
+                let t0 = sys::now_ns();
+                // the app's frame made half size, a part a frame, while its window is on its way to
+                // small (app_motion SMALL_SOON); drawn from once it is whole
+                let small = match (app, look.small_soon) {
+                    (Some(a), true) => half_step(&mut self.shell.half, motion.owner, a),
+                    _ => {
+                        // (not small: the next small window draws from it once it is its own again)
+                        if let Some(h) = self.shell.half.as_mut() {
+                            h.state.rest();
+                        }
+                        None
+                    }
+                };
+                match (under, home_surface) {
+                    (Some((c, c_app)), Some(h)) => {
+                        render_motion(dst, Some(c_app), None, h, c, band, corner, false, None);
+                        render_motion(dst, app, small, home, &motion, band, corner, true, None);
+                    }
+                    _ => render_motion(dst, app, small, home, &motion, band, corner, false, dirty_clip),
                 }
-            };
-            match (under, home_surface) {
-                (Some((c, c_app)), Some(h)) => {
-                    render_motion(dst, Some(c_app), None, h, c, band, corner, false);
-                    render_motion(dst, app, small, home, &motion, band, corner, true);
+                // Keep dirty strips >= 64 rows full-width so Display uses GPU A2D blit + `clean_back()`
+                // on `fogona_beam`; `Flip::begin` already carried any stale side strips into `back`.
+                if ty1 >= ty0 + 64 {
+                    super::scanout::mark_dirty(0, ty0, W as u32, ty1);
+                } else {
+                    super::scanout::mark_dirty(tx0, ty0, tx1, ty1);
                 }
-                _ => render_motion(dst, app, small, home, &motion, band, corner, false),
+                self.shell.motion_dirty = can_dirty.then_some(MotionDirty {
+                    rect: curr_rect,
+                    home_pid: home_id,
+                    home_presents: home.presents,
+                    band,
+                    keep: look.keep,
+                    zoom: look.zoom,
+                    hole: look_hole,
+                });
+                self.shell.meter.frame(now, sys::now_ns().saturating_sub(t0));
             }
-            super::scanout::mark_dirty(0, band, W as u32, H as u32);
-            self.shell.meter.frame(now, sys::now_ns().saturating_sub(t0));
         }
         motion.dirty = false;
         motion.painted(at, period, budget);
@@ -1616,6 +1850,8 @@ impl Runtime {
             self.shell.motion = None;
             // (an app closing under it is covered now)
             self.shell.closing = None;
+            self.shell.motion_dirty = None;
+            super::scanout::clear_drawn();
             if motion.landed() {
                 self.shell.meter.nudge = if motion.at_home { motion.nudge() } else { 0.0 };
                 self.landed_in_tile(motion.at_home, motion.tile, motion.landed_code(), motion.owner, now);
@@ -1737,6 +1973,7 @@ impl Runtime {
             m.corner = corner;
         }
         self.shell.meter = MotionMeter::default();
+        self.shell.motion_dirty = None;
         true
     }
 
@@ -2122,6 +2359,7 @@ impl Runtime {
             None => ([x0, y0, x1, y1], sys::now_ns(), 0),
         });
         s.copy = Some(s.copy.map_or([x0, y0, x1, y1], union));
+        self.shell.motion_dirty = None;
         self.flush_present(i);
     }
 
@@ -2749,12 +2987,52 @@ impl Runtime {
             Some("open") => match words.next() {
                 Some(path) => {
                     let tile = if self.home == Some(i) && self.foreground == Some(i) && self.focused { super::app_motion::Tile::read(&mut words) } else { None };
+                    if self.shell.pending_open.as_ref().is_some_and(|p| p.path == path) {
+                        return String::from("ok\n");
+                    }
                     if let Some(n) = (0..MAX_APPS).find(|&n| self.started_from(n, path)) {
                         if self.foreground != Some(n) {
                             // in front, with Violet Shield told who put it there
                             if !self.bring_moving(i, n, tile) { self.refresh(n); }
                             self.lifecycle(n, LIFECYCLE_FOCUS_GAINED);
                         }
+                        return String::from("ok\n");
+                    }
+                    // Fast synchronous validation so invalid/missing apps still return "error ...".
+                    if let Err(e) = self.can_launch(path) {
+                        return alloc::format!("error {}\n", e);
+                    }
+                    // When Home is visible, start `Motion::opening()` frame 0 immediately and
+                    // defer the heavy `launch()` until after frame 0 is presented.
+                    let can_animate = self.home_surface().is_some()
+                        && self.focused
+                        && !super::trusted_ui::covers()
+                        && !(path == "/apps/agent" && tile.is_none());
+                    if can_animate {
+                        use super::app_motion::{Motion, Tile};
+                        let opener = self.foreground;
+                        let closing = self.shell.motion.is_some_and(|m| m.goal == 0.0 && !m.has_contact());
+                        let pid = self.next_pid;
+                        self.next_pid += 1;
+                        self.shell.closing = if closing { self.shell.motion.take() } else { None };
+                        let under = opener
+                            .filter(|&o| Some(o) != self.home)
+                            .and_then(|o| self.apps[o].as_ref())
+                            .filter(|a| a.surface.as_ref().is_some_and(|s| s.has_frame))
+                            .map(|a| a.pid);
+                        if let Some(t) = tile {
+                            self.shell.origin = Some((pid, t));
+                        }
+                        let (ground, corner) = (self.home_ground(), self.home_corner());
+                        let mut m = Motion::opening(pid, tile.unwrap_or(Tile::fallback()), sys::now_ns());
+                        m.at_home = tile.is_some();
+                        m.under = if tile.is_some() { None } else { under };
+                        m.ground = ground;
+                        m.corner = corner;
+                        self.shell.motion = Some(m);
+                        self.shell.motion_dirty = None;
+                        self.shell.meter = MotionMeter::default();
+                        self.shell.pending_open = Some(PendingOpen { caller: i, path: String::from(path), pid });
                         return String::from("ok\n");
                     }
                     match self.launch(path, &[], Some(i)) {

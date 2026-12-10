@@ -359,13 +359,14 @@ impl Sp {
 /// (`give_ahead`): the copy was 4.6 MB on the first frame of every pull.
 struct Ahead {
     cv: Option<Canvas>,
+    ink: Option<Ink>,
     next: i32,
     query: String,
     sig: u64,
 }
 
 thread_local! {
-    static AHEAD: std::cell::RefCell<Ahead> = const { std::cell::RefCell::new(Ahead { cv: None, next: 0, query: String::new(), sig: 0 }) };
+    static AHEAD: std::cell::RefCell<Ahead> = const { std::cell::RefCell::new(Ahead { cv: None, ink: None, next: 0, query: String::new(), sig: 0 }) };
 }
 
 /// What search's picture shows besides the query: the applications (their names and titles),
@@ -406,15 +407,17 @@ pub fn tiles_sig(home: &Home, state: &State) -> u64 {
 }
 
 thread_local! {
-    /// The tiles' picture of the pull that opened search, and what it shows (`tiles_sig`).
-    static KEPT: std::cell::RefCell<Option<(u64, Canvas)>> = const { std::cell::RefCell::new(None) };
+    /// The tiles' picture (and precomputed row-runs) of the pull that opened search, and what
+    /// it shows (`tiles_sig`).
+    static KEPT: std::cell::RefCell<Option<(u64, Canvas, Runs)>> = const { std::cell::RefCell::new(None) };
 }
 
-/// The tiles' picture kept from the pull that opened search, if it still shows Home as it is.
-fn take_kept(sig: u64) -> Option<Canvas> {
+/// The tiles' picture (and its `Runs`) kept from the pull that opened search, if it still
+/// shows Home as it is.
+fn take_kept(sig: u64) -> Option<(Canvas, Runs)> {
     KEPT.with(|k| match k.borrow_mut().take() {
-        Some((at, cv)) if at == sig && cv.w == W && cv.h == H => Some(cv),
-        Some((_, cv)) => {
+        Some((at, cv, runs)) if at == sig && cv.w == W && cv.h == H => Some((cv, runs)),
+        Some((_, cv, _)) => {
             give_back(cv);
             None
         }
@@ -434,11 +437,12 @@ fn give_back(cv: Canvas) {
 }
 
 /// Home's tiles as a pull draws them: taken as they are on the screen when it shows exactly
-/// that (Home at rest, no field over the tiles, nothing over them), else drawn anew. A notice
-/// or a failed launch is not drawn by Home, so it does not count (it sent every pull to the
-/// whole drawing while any notification was kept).
+/// that (Home at rest, nothing over the tiles; with `bar_always()`, the bar rect is cleared
+/// to `chassis` in place), else drawn anew. A notice or a failed launch is not drawn by Home,
+/// so it does not count (it sent every pull to the whole drawing while any notification was
+/// kept).
 pub fn plain(home: &Home, state: &State, opened: bool) -> bool {
-    !opened && !crate::bento::bar_always() && !home.editing && state.sheet.is_none()
+    !opened && !home.editing && state.sheet.is_none()
 }
 
 thread_local! {
@@ -458,20 +462,26 @@ const ROWS: i32 = 96;
 /// What Home shows has changed: the picture drawn ahead is drawn again.
 #[allow(dead_code)]
 pub fn forget() {
-    AHEAD.with(|a| a.borrow_mut().next = 0);
+    AHEAD.with(|a| {
+        let mut a = a.borrow_mut();
+        a.next = 0;
+        a.ink = None;
+    });
 }
 
 /// Home drawn as search, as a pull moves it: no caret (the field is focused once search has
-/// come to rest open, diag-look look-6) and nothing pressed.
-fn draw_search(home: &mut Home, cv: &mut Canvas, fonts: &Fonts, state: &State, area: Rect) {
-    let (searching, caret) = (home.searching, home.no_caret);
+/// come to rest open, diag-look look-6), and optionally nothing pressed (without cloning `State`).
+fn draw_search(home: &mut Home, cv: &mut Canvas, fonts: &Fonts, state: &State, area: Rect, unpressed: bool) {
+    let (searching, caret, was_unpressed) = (home.searching, home.no_caret, home.unpressed);
     home.searching = true;
     home.no_caret = true;
+    home.unpressed = unpressed;
     cv.set_clip(area);
     home.draw(cv, fonts, state, area);
     cv.set_clip(cv.bounds());
     home.searching = searching;
     home.no_caret = caret;
+    home.unpressed = was_unpressed;
 }
 
 /// Draw the next strip of search's picture. True once all of it is there.
@@ -484,6 +494,7 @@ pub fn prepare(home: &mut Home, state: &State, fonts: &Fonts) -> bool {
             a.query = home.query.clone();
             a.sig = sig;
             a.next = 0;
+            a.ink = None;
         }
         if a.next >= r.y1 {
             return true;
@@ -492,35 +503,37 @@ pub fn prepare(home: &mut Home, state: &State, fonts: &Fonts) -> bool {
         let strip = Rect::new(0, y0, W as i32, (y0 + ROWS).min(r.y1));
         // (a spare's pixels are whatever they were: Home's drawing fills what it draws)
         let cv = a.cv.get_or_insert_with(spare);
-        let mut released = state.clone();
-        released.pressed = None;
-        draw_search(home, cv, fonts, &released, strip);
+        draw_search(home, cv, fonts, state, strip, true);
         a.next = strip.y1;
         a.next >= r.y1
     })
 }
 
-/// The picture drawn ahead, if all of it is there and it was drawn for this query and `sig`:
-/// taken (it is drawn again from the top unless it is given back, `give_ahead`).
-fn ready(query: &str, sig: u64) -> Option<Canvas> {
+/// The picture drawn ahead (and its cached `Ink` spans if returned from a prior pull), if all
+/// of it is there and it was drawn for this query and `sig`: taken (it is drawn again from
+/// the top unless it is given back, `give_ahead`).
+fn ready(query: &str, sig: u64) -> Option<(Canvas, Option<Ink>)> {
     AHEAD.with(|a| {
         let a = &mut *a.borrow_mut();
         if a.next < area().y1 || a.query != query || a.sig != sig {
             return None;
         }
         let cv = a.cv.take()?;
+        let ink = a.ink.take();
         a.next = 0;
-        Some(cv)
+        Some((cv, ink))
     })
 }
 
-/// Search's picture taken by `ready` for `query` and `sig`, back unchanged: the next pull finds
-/// it there (if nothing has been drawn ahead since; else it goes to the spares).
-fn give_ahead(cv: Canvas, query: String, sig: u64) {
+/// Search's picture (and its `Ink` spans) taken by `ready` for `query` and `sig`, back
+/// unchanged: the next pull finds it there (if nothing has been drawn ahead since; else it
+/// goes to the spares).
+fn give_ahead(cv: Canvas, ink: Ink, query: String, sig: u64) {
     AHEAD.with(|a| {
         let a = &mut *a.borrow_mut();
         if a.cv.is_none() && a.next == 0 && cv.w == W && cv.h == H {
             a.cv = Some(cv);
+            a.ink = Some(ink);
             a.query = query;
             a.sig = sig;
             a.next = area().y1;
@@ -530,52 +543,76 @@ fn give_ahead(cv: Canvas, query: String, sig: u64) {
     })
 }
 
-/// Rows of a picture that are not all `ground`, found out as they are asked for (a pull's
-/// field and found are laid only from the rows that have ink: most of search's picture is
-/// ground). 0: not known yet, 1: ground only, 2: ink.
+/// Horizontal ink span `(x0, x1)` of rows that are not all `ground`, found out as they are
+/// asked for (a pull's field and found are laid only across the columns that have ink: most of
+/// search's picture is ground). `(0, 0)`: not known yet, `(u16::MAX, 0)`: ground only.
 struct Ink {
-    rows: Vec<u8>,
+    rows: Vec<(u16, u16)>,
 }
 
 impl Ink {
     fn new() -> Self {
-        Ink { rows: vec![0; H] }
+        Ink { rows: vec![(0, 0); H] }
     }
 
-    fn has(&mut self, pic: &Canvas, y: usize, ground: u32) -> bool {
-        if self.rows[y] == 0 {
+    fn span(&mut self, pic: &Canvas, y: usize, ground: u32) -> Option<(usize, usize)> {
+        let mut s = self.rows[y];
+        if s == (0, 0) {
             let row = &pic.px[y * W..(y + 1) * W];
-            self.rows[y] = if fp::soft::plain(row) && row[0] == ground { 1 } else { 2 };
+            s = match row.iter().position(|&p| p != ground) {
+                Some(x0) => {
+                    let x1 = x0 + row[x0..].iter().rposition(|&p| p != ground).unwrap_or(0) + 1;
+                    (x0 as u16, x1 as u16)
+                }
+                None => (u16::MAX, 0),
+            };
+            self.rows[y] = s;
         }
-        self.rows[y] == 2
+        (s.0 < s.1).then_some((s.0 as usize, s.1 as usize))
     }
 
     /// Rows `y0..y1` were drawn anew.
     fn forget(&mut self, y0: i32, y1: i32) {
         for y in y0.max(0)..y1.min(H as i32) {
-            self.rows[y as usize] = 0;
+            self.rows[y as usize] = (0, 0);
         }
     }
 }
 
-/// The tiles' picture by runs of equal rows (`run[y]` the first row of the run row `y` is in),
-/// found out as far down as it is asked for: two output rows of the tiles' recede whose source
-/// rows lie in one run are the same row, made once and copied (lossless: Home's picture
-/// repeats row after row, three in four rows equal the one above; diag-pull pull-5).
+/// Sentinel run ID for a row whose pixels are all `chassis` (skips reads/copies/blends).
+const PLAIN: u32 = u32::MAX;
+
+/// The tiles' picture by runs of equal rows (`run[y]` the first row of the run row `y` is in,
+/// or `PLAIN` when the entire row is `chassis`), found out as far down as it is asked for: two
+/// output rows of the tiles' recede whose source rows lie in one run are the same row, made
+/// once and copied (lossless: Home's picture repeats row after row, three in four rows equal
+/// the one above; diag-pull pull-5).
 struct Runs {
     run: Vec<u32>,
     known: usize,
+    chassis: u32,
 }
 
 impl Runs {
-    fn new() -> Self {
-        Runs { run: vec![0; H], known: 0 }
+    fn new(chassis: u32) -> Self {
+        Runs { run: vec![0; H], known: 0, chassis }
     }
 
-    fn of(&mut self, pic: &Canvas, y: usize) -> u32 {
+    fn of(&mut self, pic: &Canvas, y: usize, chassis: u32) -> u32 {
+        if self.chassis != chassis {
+            self.known = 0;
+            self.chassis = chassis;
+        }
         while self.known <= y {
             let k = self.known;
-            self.run[k] = if k > 0 && pic.px[k * W..(k + 1) * W] == pic.px[(k - 1) * W..k * W] { self.run[k - 1] } else { k as u32 };
+            let row = &pic.px[k * W..(k + 1) * W];
+            self.run[k] = if fp::soft::plain(row) && row[0] == chassis {
+                PLAIN
+            } else if k > 0 && self.run[k - 1] != PLAIN && row == &pic.px[(k - 1) * W..k * W] {
+                self.run[k - 1]
+            } else {
+                k as u32
+            };
             self.known += 1;
         }
         self.run[y]
@@ -584,11 +621,13 @@ impl Runs {
 
 /// The last row of the tiles a frame made (before the field and the found were laid on it),
 /// and the run its source rows lay in: the next output row from the same run is this row.
+/// `Some(src_y)` means the unmodified row lives directly in `cv.px[src_y * W..]` (no copy to
+/// `made_row` needed); `None` means it was saved in `made_row` before an overlay drew over it.
 #[derive(Clone, Copy, PartialEq)]
 enum Made {
     None,
-    Smooth(u32),
-    Nearest(u32),
+    Smooth(u32, Option<usize>),
+    Nearest(u32, Option<usize>),
 }
 
 pub struct Pull {
@@ -607,12 +646,15 @@ pub struct Pull {
     since: Option<Instant>,
     /// What the tiles' picture shows (`tiles_sig`), for keeping it while search is open.
     sig: u64,
-    /// The source column of every column of the glass for the tiles' recede (the nearest, and
-    /// the left one of two with the right one's weight in 256ths), and the scale they were made
+    /// The source column of every column of the glass for the tiles' recede (packed `u16`
+    /// nearest, and packed `u32` `(x << 8) | wx` for bilinear), and the scale they were made
     /// for (made again only when the scale changes, not every frame).
-    xmap: Vec<usize>,
-    xpair: Vec<(usize, u32)>,
+    xmap: Vec<u16>,
+    xmap_range: (usize, usize),
     xmap_scale: f32,
+    xpair: Vec<u32>,
+    xpair_range: (usize, usize),
+    xpair_scale: f32,
     /// Search open, its field and what was found stretched by a finger and coming back: the
     /// lists' own physics, its offset the field's (logical, up positive).
     stretch: Option<Scroller>,
@@ -662,11 +704,14 @@ impl Pull {
             since: None,
             sig,
             xmap: Vec::new(),
-            xpair: Vec::new(),
+            xmap_range: (0, 0),
             xmap_scale: f32::NAN,
+            xpair: Vec::new(),
+            xpair_range: (0, 0),
+            xpair_scale: f32::NAN,
             stretch: None,
             floor: 0.0,
-            runs: Runs::new(),
+            runs: Runs::new(fp::look().ground.chassis),
             ink: Ink::new(),
             row: vec![0; W],
             upper: true,
@@ -688,32 +733,49 @@ impl Pull {
         let sig = tiles_sig(home, state);
         let kept = if opened { take_kept(sig) } else { None };
         let mut tiles = kept.as_ref().map_or_else(spare, |_| Canvas::new(0, 0));
-        let mut released = state.clone();
-        released.pressed = None;
+        let mut kept_runs: Option<Runs> = None;
         let band = band_rows();
         // the tiles as they stand on Home, without the field: the field is a layer of its own.
-        // When the screen shows exactly that already (Home at rest, no field above the tiles,
-        // nothing over them) it is taken as it is and only a pressed tile is drawn again: the
-        // whole drawing took 70 to 85 ms on the phone, a stall at the start of every pull.
+        // When the screen shows exactly that already (Home at rest, nothing over the tiles; with
+        // `bar_always()`, the bar rect is cleared to `chassis` in place) it is taken as it is
+        // and only a pressed tile is drawn again: the whole drawing took 70 to 85 ms on the
+        // phone, a stall at the start of every pull.
         // Closing search, the picture the opening pull had is taken back when it is still Home.
         // (Under the band, at rest, there is only ground: on the phone Display prints the
         // status there; on the Mac Home's own status would slide down with the tiles.)
-        if let Some(cv) = kept {
+        if let Some((cv, runs)) = kept {
             tiles = cv;
+            kept_runs = Some(runs);
         } else if plain(home, state, opened) {
-            tiles.copy_rows(presented, band, H as i32);
+            let from_y = if home.scroll > 0.0 { 0 } else { band };
+            tiles.copy_rows(presented, from_y, H as i32);
+            if crate::bento::bar_always() {
+                let bar = crate::bento::field()
+                    .union(crate::bento::mic())
+                    .offset(0, -fp::px(home.scroll))
+                    .intersect(Rect::new(0, from_y, W as i32, H as i32));
+                if !bar.is_empty() {
+                    tiles.fill(bar, fp::look().ground.chassis);
+                }
+            }
             if let Some(r) = state.pressed.and_then(|i| home.tile_rect(i)) {
                 let r = r.inset(-fp::px(fp::tokens::press::TRAVEL) - 1).intersect(Rect::new(0, band, W as i32, H as i32));
+                let was = home.unpressed;
+                home.unpressed = true;
                 tiles.set_clip(r);
-                home.draw(&mut tiles, fonts, &released, r);
+                home.draw(&mut tiles, fonts, state, r);
                 tiles.set_clip(tiles.bounds());
+                home.unpressed = was;
             }
         } else {
+            let was = home.unpressed;
+            home.unpressed = true;
             home.searching = false;
             home.bar_hidden = true;
-            home.draw(&mut tiles, fonts, &released, area());
+            home.draw(&mut tiles, fonts, state, area());
             home.bar_hidden = false;
             home.searching = opened;
+            home.unpressed = was;
         }
         if tiles.w == W && home.scroll <= 0.0 {
             let chassis = fp::look().ground.chassis;
@@ -723,6 +785,14 @@ impl Pull {
         let p = if opened { 1.0 } else { 0.0 };
         let upper = Self::tiles_under_band(&tiles);
         let mut pull = Self::with(tiles, results, if always() { 0.0 } else { p }, p, sig);
+        if opened && home.query.is_empty() && !home.editing && state.sheet.is_none() {
+            // Taken from search at rest with empty query: return it to `AHEAD` when dismiss ends
+            // so the next pull-down finds search already rendered (no 6 ms frame-1 draw_search).
+            pull.ahead = Some((String::new(), results_sig(home, state)));
+        }
+        if let Some(runs) = kept_runs {
+            pull.runs = runs;
+        }
         pull.tiles_upper = upper;
         pull
     }
@@ -734,9 +804,7 @@ impl Pull {
         // (the field's rows drawn again without the caret, not a box painted over it: the
         // last letter's edge may touch it)
         let field = crate::bento::field().union(crate::bento::mic());
-        let mut released = state.clone();
-        released.pressed = None;
-        draw_search(home, &mut results, fonts, &released, Rect::new(0, field.y0, W as i32, field.y1));
+        draw_search(home, &mut results, fonts, state, Rect::new(0, field.y0, W as i32, field.y1), true);
         results
     }
 
@@ -799,26 +867,26 @@ impl Pull {
             return;
         }
         let sig = tiles_sig(home, state);
-        let tiles = take_kept(sig).unwrap_or_else(|| {
+        let (tiles, runs) = take_kept(sig).unwrap_or_else(|| {
             let mut tiles = spare();
-            let mut released = state.clone();
-            released.pressed = None;
-            let (searching, hidden) = (home.searching, home.bar_hidden);
+            let (searching, hidden, unpressed) = (home.searching, home.bar_hidden, home.unpressed);
             home.searching = false;
             home.bar_hidden = true;
-            home.draw(&mut tiles, fonts, &released, area());
+            home.unpressed = true;
+            home.draw(&mut tiles, fonts, state, area());
             home.searching = searching;
             home.bar_hidden = hidden;
+            home.unpressed = unpressed;
             if home.scroll <= 0.0 {
                 let chassis = fp::look().ground.chassis;
                 tiles.px[..band_rows() as usize * W].fill(chassis);
             }
-            tiles
+            (tiles, Runs::new(fp::look().ground.chassis))
         });
         self.tiles_upper = Self::tiles_under_band(&tiles);
         self.tiles = tiles;
         self.sig = sig;
-        self.runs = Runs::new();
+        self.runs = runs;
     }
 
     /// `sp` moves by itself toward where search is going (not the finger's, not at rest).
@@ -870,7 +938,7 @@ impl Pull {
     pub fn redraw_results(&mut self, home: &mut Home, state: &State, fonts: &Fonts, area: Rect) {
         let Some(results) = self.results.as_mut() else { return };
         let area = area.intersect(self::area());
-        draw_search(home, results, fonts, state, area);
+        draw_search(home, results, fonts, state, area, false);
         self.ink.forget(area.y0, area.y1);
         self.kb_was = None;
         // (not the picture drawn ahead any more)
@@ -1046,19 +1114,20 @@ impl Pull {
             // drawn ahead while Home was idle (`prepare`, taken as it is and given back at the
             // end), or now if it was not ready
             let sig = results_sig(home, state);
-            self.results = Some(match ready(&home.query, sig) {
-                Some(cv) => {
+            match ready(&home.query, sig) {
+                Some((cv, ink)) => {
                     self.ahead = Some((home.query.clone(), sig));
-                    cv
+                    self.results = Some(cv);
+                    self.ink = ink.unwrap_or_else(Ink::new);
                 }
                 None => {
                     let mut results = spare();
                     results.fill(results.bounds(), chassis);
-                    draw_search(home, &mut results, fonts, state, area());
-                    results
+                    draw_search(home, &mut results, fonts, state, area(), false);
+                    self.results = Some(results);
+                    self.ink = Ink::new();
                 }
-            });
-            self.ink = Ink::new();
+            }
         }
         // the field: with "pull" it comes down from under the top edge with the pull
         let pull = !always();
@@ -1091,28 +1160,39 @@ impl Pull {
         let kb_shift = self.kb_shift();
         // the tiles step back about a point a fifth of the way down from the band
         let anchor = (H as f32 - band as f32) * 0.2 + band as f32;
-        if self.xmap_scale != scale || self.xmap.len() != W {
+        let need_smooth = tile_alpha >= SMOOTH_FROM && scale < 1.0;
+        let need_xmap = tile_alpha > 0 && ((!need_smooth && scale < 1.0) || !self.opt);
+        if need_xmap && (self.xmap_scale != scale || self.xmap.len() != W) {
             self.xmap_scale = scale;
-            self.xmap = (0..W)
-                .map(|x| {
-                    let sx = ((x as f32 + 0.5 - W as f32 * 0.5) / scale + W as f32 * 0.5).floor();
-                    if sx >= 0.0 && sx < W as f32 { sx as usize } else { W }
-                })
-                .collect();
-            self.xpair = (0..W)
-                .map(|x| {
-                    let sx = (x as f32 + 0.5 - W as f32 * 0.5) / scale + W as f32 * 0.5 - 0.5;
-                    let f = sx.floor();
-                    let w = ((sx - f) * 256.0) as u32;
-                    if f >= 0.0 && f < W as f32 - 1.0 { (f as usize, w) } else { (W, 0) }
-                })
-                .collect();
+            self.xmap.clear();
+            self.xmap.extend((0..W).map(|x| {
+                let sx = ((x as f32 + 0.5 - W as f32 * 0.5) / scale + W as f32 * 0.5).floor();
+                if sx >= 0.0 && sx < W as f32 { sx as u16 } else { W as u16 }
+            }));
+            let xm_lo = self.xmap.iter().position(|&x| (x as usize) < W).unwrap_or(W);
+            let xm_hi = self.xmap.iter().rposition(|&x| (x as usize) < W).map_or(xm_lo, |i| i + 1);
+            self.xmap_range = (xm_lo, xm_hi);
+        }
+        if need_smooth && (self.xpair_scale != scale || self.xpair.len() != W) {
+            self.xpair_scale = scale;
+            self.xpair.clear();
+            self.xpair.extend((0..W).map(|x| {
+                let sx = (x as f32 + 0.5 - W as f32 * 0.5) / scale + W as f32 * 0.5 - 0.5;
+                let f = sx.floor();
+                let w = ((sx - f) * 256.0) as u32;
+                if f >= 0.0 && f < W as f32 - 1.0 { ((f as u32) << 8) | w } else { (W as u32) << 8 }
+            }));
+            let xp_lo = self.xpair.iter().position(|&p| (p >> 8) < W as u32).unwrap_or(W);
+            let xp_hi = self.xpair.iter().rposition(|&p| (p >> 8) < W as u32).map_or(xp_lo, |i| i + 1);
+            self.xpair_range = (xp_lo, xp_hi);
         }
         let opt = self.opt;
         // (the keyboard where it stood a frame ago, unchanged since: its rows on the glass are
         // already these; copied again they were a megabyte and a half a frame for nothing, all
         // through a stretch and the end of every opening)
         let keys_there = opt && self.kb_was == Some(kb_top + kb_shift);
+        let (xm_lo, xm_hi) = self.xmap_range;
+        let (xp_lo, xp_hi) = self.xpair_range;
         let Pull { xmap, xpair, tiles, results, runs, ink, row: made_row, .. } = self;
         let results = results.as_ref().unwrap();
         let mut made = Made::None;
@@ -1127,26 +1207,62 @@ impl Pull {
                 cv.px[row_y * W..(row_y + 1) * W].copy_from_slice(&results.px[start..start + W]);
                 continue;
             }
-            let row = &mut cv.px[row_y * W..(row_y + 1) * W];
+            let from_bar = yi - bar_shift;
+            let from_found = yi - found_shift;
+            let overlay = if bar_alpha > 0 && from_bar >= bar_top && from_bar < bar_bottom {
+                Some((from_bar as usize, bar_alpha))
+            } else if found_alpha > 0 && from_found >= bar_bottom && from_found < kb_top && from_bar >= bar_bottom {
+                Some((from_found as usize, found_alpha))
+            } else {
+                None
+            };
+            let overlay_span = overlay.and_then(|(src_y, alpha)| {
+                let span = if opt { ink.span(results, src_y, chassis) } else { Some((0, W)) };
+                span.map(|(x0, x1)| (src_y, alpha, x0, x1))
+            });
             let fy = (row_y as f32 + 0.5 - anchor - tiles_shift as f32) / scale + anchor;
             let sy = fy.floor();
             let by = (fy - 0.5).floor();
+            let mut row_is_chassis = false;
             if tile_alpha >= SMOOTH_FROM && scale < 1.0 && by >= 0.0 && by < H as f32 - 1.0 {
                 // stepping back, well seen: between pixels (tremble.rs's way, two channels at once)
                 let by = by as usize;
-                let (r0, r1) = (runs.of(tiles, by), runs.of(tiles, by + 1));
-                if opt && r0 == r1 && made == Made::Smooth(r0) {
-                    // (its two source rows are the rows the row before was made from: that row)
-                    row.copy_from_slice(made_row);
+                let (r0, r1) = (runs.of(tiles, by, chassis), runs.of(tiles, by + 1, chassis));
+                if opt && r0 == PLAIN && r1 == PLAIN {
+                    row_is_chassis = true;
+                } else if opt && r0 == r1 {
+                    match made {
+                        Made::Smooth(mr, src) if mr == r0 => match src {
+                            Some(src_y) => cv.px.copy_within(src_y * W..(src_y + 1) * W, row_y * W),
+                            None => cv.px[row_y * W..(row_y + 1) * W].copy_from_slice(made_row),
+                        },
+                        _ => {
+                            let row = &mut cv.px[row_y * W..(row_y + 1) * W];
+                            let s0 = by * W;
+                            draw_smooth_same_row(row, &tiles.px[s0..s0 + W], xpair, xp_lo, xp_hi, tile_alpha, chassis);
+                            if overlay_span.is_some() {
+                                made_row.copy_from_slice(row);
+                                made = Made::Smooth(r0, None);
+                            } else {
+                                made = Made::Smooth(r0, Some(row_y));
+                            }
+                        }
+                    }
+                } else if opt {
+                    let row = &mut cv.px[row_y * W..(row_y + 1) * W];
+                    let (s0, wy) = (by * W, ((fy - 0.5 - by as f32) * 256.0) as u32);
+                    draw_smooth_diff_row(row, &tiles.px[s0..s0 + W], &tiles.px[s0 + W..s0 + 2 * W], xpair, xp_lo, xp_hi, wy, tile_alpha, chassis);
+                    made = Made::None;
                 } else {
+                    let row = &mut cv.px[row_y * W..(row_y + 1) * W];
                     let (s0, wy) = (by * W, ((fy - 0.5 - by as f32) * 256.0) as u32);
                     let px = &tiles.px;
-                    for (dest, &(x, wx)) in row.iter_mut().zip(xpair.iter()) {
+                    for (dest, &packed) in row.iter_mut().zip(xpair.iter()) {
+                        let (x, wx) = ((packed >> 8) as usize, packed & 255);
                         let p = if x >= W {
                             chassis
                         } else {
                             let (p00, p10, p01, p11) = (px[s0 + x], px[s0 + x + 1], px[s0 + W + x], px[s0 + W + x + 1]);
-                            // (most of a tile is its plate: four equal neighbours need no mixing)
                             if p00 == p10 && p00 == p01 && p00 == p11 {
                                 p00
                             } else {
@@ -1155,23 +1271,82 @@ impl Pull {
                         };
                         *dest = if tile_alpha == 256 { p } else { mix_w(chassis, p, tile_alpha) };
                     }
-                    made = if r0 == r1 {
-                        made_row.copy_from_slice(row);
-                        Made::Smooth(r0)
-                    } else {
-                        Made::None
-                    };
+                    made = Made::None;
                 }
             } else if tile_alpha > 0 && sy >= 0.0 && sy < H as f32 {
                 let start = sy as usize * W;
                 if scale == 1.0 && tile_alpha == 256 {
-                    row.copy_from_slice(&tiles.px[start..start + W]);
+                    cv.px[row_y * W..(row_y + 1) * W].copy_from_slice(&tiles.px[start..start + W]);
                 } else {
-                    let r = runs.of(tiles, sy as usize);
-                    if opt && made == Made::Nearest(r) {
-                        row.copy_from_slice(made_row);
+                    let r = runs.of(tiles, sy as usize, chassis);
+                    if opt && r == PLAIN {
+                        row_is_chassis = true;
+                    } else if opt && need_smooth {
+                        // Boundary row (by < 0 or by >= H - 1) during smooth recede: compute inline
+                        // without building xmap for all 720 columns.
+                        let row = &mut cv.px[row_y * W..(row_y + 1) * W];
+                        let src = &tiles.px[start..start + W];
+                        let half = W as f32 * 0.5;
+                        let inv = 1.0 / scale;
+                        for (col, dest) in row.iter_mut().enumerate() {
+                            let sx = ((col as f32 + 0.5 - half) * inv + half).floor();
+                            *dest = if sx >= 0.0 && sx < W as f32 {
+                                let p = src[sx as usize];
+                                if tile_alpha == 256 || p == chassis { p } else { mix_w(chassis, p, tile_alpha) }
+                            } else {
+                                chassis
+                            };
+                        }
+                        made = Made::None;
+                    } else if opt {
+                        match made {
+                            Made::Nearest(mr, src) if mr == r => match src {
+                                Some(src_y) => cv.px.copy_within(src_y * W..(src_y + 1) * W, row_y * W),
+                                None => cv.px[row_y * W..(row_y + 1) * W].copy_from_slice(made_row),
+                            },
+                            _ => {
+                                let row = &mut cv.px[row_y * W..(row_y + 1) * W];
+                                let src = &tiles.px[start..start + W];
+                                if scale == 1.0 {
+                                    let (mut prev_s, mut prev_o) = (chassis, chassis);
+                                    for (dest, &s) in row.iter_mut().zip(src.iter()) {
+                                        if s != prev_s {
+                                            prev_s = s;
+                                            prev_o = if s == chassis { chassis } else { mix_w(chassis, s, tile_alpha) };
+                                        }
+                                        *dest = prev_o;
+                                    }
+                                } else {
+                                    row[..xm_lo].fill(chassis);
+                                    row[xm_hi..].fill(chassis);
+                                    if tile_alpha == 256 {
+                                        for (dest, &x) in row[xm_lo..xm_hi].iter_mut().zip(&xmap[xm_lo..xm_hi]) {
+                                            *dest = src[x as usize];
+                                        }
+                                    } else {
+                                        let (mut prev_s, mut prev_o) = (chassis, chassis);
+                                        for (dest, &x) in row[xm_lo..xm_hi].iter_mut().zip(&xmap[xm_lo..xm_hi]) {
+                                            let s = src[x as usize];
+                                            if s != prev_s {
+                                                prev_s = s;
+                                                prev_o = if s == chassis { chassis } else { mix_w(chassis, s, tile_alpha) };
+                                            }
+                                            *dest = prev_o;
+                                        }
+                                    }
+                                }
+                                if overlay_span.is_some() {
+                                    made_row.copy_from_slice(row);
+                                    made = Made::Nearest(r, None);
+                                } else {
+                                    made = Made::Nearest(r, Some(row_y));
+                                }
+                            }
+                        }
                     } else {
+                        let row = &mut cv.px[row_y * W..(row_y + 1) * W];
                         for (dest, &x) in row.iter_mut().zip(xmap.iter()) {
+                            let x = x as usize;
                             *dest = if x >= W {
                                 chassis
                             } else if tile_alpha == 256 {
@@ -1180,32 +1355,55 @@ impl Pull {
                                 mix_w(chassis, tiles.px[start + x], tile_alpha)
                             };
                         }
-                        made_row.copy_from_slice(row);
-                        made = Made::Nearest(r);
+                        made = Made::None;
                     }
                 }
             } else {
+                row_is_chassis = true;
+            }
+            let row = &mut cv.px[row_y * W..(row_y + 1) * W];
+            if let Some((src_y, alpha, x0, x1)) = overlay_span {
+                upper |= yi < band;
+                let start = src_y * W;
+                if row_is_chassis {
+                    if alpha == 256 {
+                        row.copy_from_slice(&results.px[start..start + W]);
+                    } else {
+                        row[..x0].fill(chassis);
+                        row[x1..].fill(chassis);
+                        let (mut prev_s, mut prev_o) = (chassis, chassis);
+                        for (dest, &src) in row[x0..x1].iter_mut().zip(&results.px[start + x0..start + x1]) {
+                            if src != prev_s {
+                                prev_s = src;
+                                prev_o = if src == chassis { chassis } else { mix_w(chassis, src, alpha) };
+                            }
+                            *dest = prev_o;
+                        }
+                    }
+                } else if alpha == 256 {
+                    for (dest, &src) in row[x0..x1].iter_mut().zip(&results.px[start + x0..start + x1]) {
+                        if src != chassis {
+                            *dest = src;
+                        }
+                    }
+                } else {
+                    let (mut prev_d, mut prev_s, mut prev_o) = (0u32, chassis, 0u32);
+                    for (dest, &src) in row[x0..x1].iter_mut().zip(&results.px[start + x0..start + x1]) {
+                        if src != chassis {
+                            let d = *dest;
+                            if d != prev_d || src != prev_s {
+                                prev_d = d;
+                                prev_s = src;
+                                prev_o = mix_w(d, src, alpha);
+                            }
+                            *dest = prev_o;
+                        }
+                    }
+                }
+                row_is_chassis = false;
+            }
+            if row_is_chassis {
                 row.fill(chassis);
-            }
-            let from_bar = yi - bar_shift;
-            if bar_alpha > 0 && from_bar >= bar_top && from_bar < bar_bottom && (!opt || ink.has(results, from_bar as usize, chassis)) {
-                upper |= yi < band;
-                let start = from_bar as usize * W;
-                for (dest, &src) in row.iter_mut().zip(&results.px[start..start + W]) {
-                    if src != chassis {
-                        *dest = if bar_alpha == 256 { src } else { mix_w(*dest, src, bar_alpha) };
-                    }
-                }
-            }
-            let from_found = yi - found_shift;
-            if found_alpha > 0 && from_found >= bar_bottom && from_found < kb_top && from_bar >= bar_bottom && (!opt || ink.has(results, from_found as usize, chassis)) {
-                upper |= yi < band;
-                let start = from_found as usize * W;
-                for (dest, &src) in row.iter_mut().zip(&results.px[start..start + W]) {
-                    if src != chassis {
-                        *dest = if found_alpha == 256 { src } else { mix_w(*dest, src, found_alpha) };
-                    }
-                }
             }
         }
         // (on the Mac Home prints its own status there, as the band does over the frames on
@@ -1227,6 +1425,85 @@ impl Pull {
     }
 }
 
+/// Smooth horizontal recede for two identical source rows (`r0 == r1`): skips vertical mix,
+/// hoists `tile_alpha == 256`, and fast-fills uniform runs.
+#[inline(always)]
+fn draw_smooth_same_row(row: &mut [u32], row0: &[u32], xpair: &[u32], xp_lo: usize, xp_hi: usize, tile_alpha: u32, chassis: u32) {
+    row[..xp_lo].fill(chassis);
+    row[xp_hi..].fill(chassis);
+    let opaque = tile_alpha == 256;
+    let mut n = xp_lo;
+    while n < xp_hi {
+        let packed = xpair[n];
+        let x = (packed >> 8) as usize;
+        let wx = packed & 255;
+        let p00 = row0[x];
+        let p10 = row0[x + 1];
+        if p00 == p10 {
+            let mut last = x + 1;
+            while last + 1 < W && row0[last + 1] == p00 {
+                last += 1;
+            }
+            let lim = last as u32;
+            let mut m = n + 1;
+            while m < xp_hi && (xpair[m] >> 8) + 1 <= lim {
+                m += 1;
+            }
+            let out_px = if opaque || p00 == chassis { p00 } else { mix_w(chassis, p00, tile_alpha) };
+            row[n..m].fill(out_px);
+            n = m;
+        } else {
+            let p = mix_w(p00, p10, wx);
+            row[n] = if opaque { p } else { mix_w(chassis, p, tile_alpha) };
+            n += 1;
+        }
+    }
+}
+
+/// Smooth 4-tap bilinear recede for two differing source rows (`r0 != r1`): inline uniform-run
+/// fills, 1-tap vertical/horizontal edge shortcuts, and hoisted `tile_alpha == 256`.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn draw_smooth_diff_row(row: &mut [u32], row0: &[u32], row1: &[u32], xpair: &[u32], xp_lo: usize, xp_hi: usize, wy: u32, tile_alpha: u32, chassis: u32) {
+    row[..xp_lo].fill(chassis);
+    row[xp_hi..].fill(chassis);
+    let opaque = tile_alpha == 256;
+    let mut n = xp_lo;
+    while n < xp_hi {
+        let packed = xpair[n];
+        let x = (packed >> 8) as usize;
+        let wx = packed & 255;
+        let p00 = row0[x];
+        let p10 = row0[x + 1];
+        let p01 = row1[x];
+        let p11 = row1[x + 1];
+        if p00 == p10 && p00 == p01 && p00 == p11 {
+            let mut last = x + 1;
+            while last + 1 < W && row0[last + 1] == p00 && row1[last + 1] == p00 {
+                last += 1;
+            }
+            let lim = last as u32;
+            let mut m = n + 1;
+            while m < xp_hi && (xpair[m] >> 8) + 1 <= lim {
+                m += 1;
+            }
+            let out_px = if opaque || p00 == chassis { p00 } else { mix_w(chassis, p00, tile_alpha) };
+            row[n..m].fill(out_px);
+            n = m;
+        } else {
+            let p = if p00 == p01 && p10 == p11 {
+                mix_w(p00, p10, wx)
+            } else if p00 == p10 && p01 == p11 {
+                mix_w(p00, p01, wy)
+            } else {
+                mix_w(mix_w(p00, p10, wx), mix_w(p01, p11, wx), wy)
+            };
+            row[n] = if opaque { p } else { mix_w(chassis, p, tile_alpha) };
+            n += 1;
+        }
+    }
+}
+
 impl Drop for Pull {
     /// Its canvases go back to the spares for the next pull; the tiles' picture of a pull that
     /// came to rest with search open is kept for the pull that closes it (`KEPT`).
@@ -1234,8 +1511,9 @@ impl Drop for Pull {
         let tiles = std::mem::replace(&mut self.tiles, Canvas::new(0, 0));
         let open = self.target == Some(1.0) && !self.go.moving() && !self.sp_moving();
         if open && tiles.w == W && tiles.h == H {
-            let old = KEPT.with(|k| k.borrow_mut().replace((self.sig, tiles)));
-            if let Some((_, cv)) = old {
+            let runs = std::mem::replace(&mut self.runs, Runs { run: Vec::new(), known: 0, chassis: 0 });
+            let old = KEPT.with(|k| k.borrow_mut().replace((self.sig, tiles, runs)));
+            if let Some((_, cv, _)) = old {
                 give_back(cv);
             }
         } else {
@@ -1243,7 +1521,10 @@ impl Drop for Pull {
         }
         if let Some(r) = self.results.take() {
             match self.ahead.take() {
-                Some((query, sig)) => give_ahead(r, query, sig),
+                Some((query, sig)) => {
+                    let ink = std::mem::replace(&mut self.ink, Ink { rows: Vec::new() });
+                    give_ahead(r, ink, query, sig);
+                }
                 None => give_back(r),
             }
         }
@@ -1423,7 +1704,7 @@ pub(crate) mod tests {
         p.sig = sig;
         p.target = Some(1.0);
         drop(p);
-        let back = take_kept(sig).expect("kept");
+        let (back, _) = take_kept(sig).expect("kept");
         assert_eq!(back.px[12345], 0xff12_3456);
         assert!(take_kept(sig).is_none(), "taken once");
         // a pull let go closed keeps nothing
@@ -1451,8 +1732,8 @@ pub(crate) mod tests {
         forget();
         while !prepare(&mut home, &s, &fonts) {}
         // (round 4: a pull takes the picture itself and gives it back when it ends)
-        let taken = ready("", results_sig(&home, &s)).expect("ready");
-        give_ahead(taken, String::new(), results_sig(&home, &s));
+        let (taken, ink) = ready("", results_sig(&home, &s)).expect("ready");
+        give_ahead(taken, ink.unwrap_or_else(Ink::new), String::new(), results_sig(&home, &s));
         // the status changed (a lamp, the minute): what is found is the same picture
         let mut other = s.clone();
         other.running.insert("/apps/notes".into());
@@ -1490,9 +1771,9 @@ pub(crate) mod tests {
         let row = &cv.px[H / 2 * W..H / 2 * W + W];
         let tones: std::collections::HashSet<u32> = row[40..W - 40].iter().copied().collect();
         assert!(tones.len() > 6, "{} tones", tones.len());
-        let made = p.xmap_scale;
+        let made = p.xpair_scale;
         p.draw(&mut cv, &mut home, &s, &fonts);
-        assert_eq!(p.xmap_scale, made, "made once for a scale");
+        assert_eq!(p.xpair_scale, made, "made once for a scale");
     }
 
     /// A finger let go in the rubber band moving on down: Home sets off at the speed it was
@@ -1870,7 +2151,7 @@ pub(crate) mod tests {
         let fonts = Fonts::faceplate();
         forget();
         while !prepare(&mut home, &s, &fonts) {}
-        let pic = ready("", results_sig(&home, &s)).unwrap();
+        let (pic, _) = ready("", results_sig(&home, &s)).unwrap();
         let caret = home.caret();
         let accent = fp::look().boxes.accent;
         for y in caret.y0..caret.y1 {
@@ -2164,6 +2445,29 @@ pub(crate) mod tests {
         drop(p);
         home.query.clear();
         assert!(!prepare(&mut home, &s, &fonts), "drawn again from the top");
+    }
+
+    #[test]
+    fn bar_always_plain_copies_screen_and_clears_bar_rect() {
+        let _look = violet::faceplate::look::hold_worn();
+        wear(settings_from(&[("searchBar", "always")]));
+        let mut home = Home::new();
+        let s = state();
+        home.arrange(&s.apps);
+        let fonts = Fonts::faceplate();
+        assert!(plain(&home, &s, false), "bar_always uses fast plain path");
+        let mut presented = Canvas::new(W, H);
+        home.draw(&mut presented, &fonts, &s, area());
+        let p = Pull::begin(&mut home, &s, &fonts, &presented);
+        let mut expected = Canvas::new(W, H);
+        home.bar_hidden = true;
+        home.draw(&mut expected, &fonts, &s, area());
+        home.bar_hidden = false;
+        let band = band_rows() as usize;
+        let chassis = fp::look().ground.chassis;
+        expected.px[..band * W].fill(chassis);
+        assert_eq!(p.tiles.px[band * W..], expected.px[band * W..], "bar_always plain tiles match full bar_hidden draw");
+        wear(settings_from(&[]));
     }
 
     pub(crate) fn state() -> State {

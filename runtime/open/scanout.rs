@@ -100,6 +100,9 @@ pub struct Beam {
     lead: u32,
     #[cfg(fogona_beam)]
     clocked: bool,
+    /// Fogona: VSync timestamp (`Pos::frame_start()`) of the last believed beam read.
+    #[cfg(fogona_beam)]
+    last_vsync: Option<u64>,
 }
 
 impl Beam {
@@ -165,6 +168,7 @@ impl Beam {
                 self.line_ps = p.line_ps;
                 self.lead = p.lead;
                 intf::frame_step(&mut self.frame, &mut self.frame_ns, &p, fresh);
+                self.last_vsync = Some(p.frame_start());
                 self.line = p.line;
                 self.moved_ns = p.at;
                 Some(p.line)
@@ -173,6 +177,7 @@ impl Beam {
                 // Not believed (yet), or stopped: the clock keeps VSync going,
                 // at the measured period once there is one.
                 self.clocked = true;
+                self.last_vsync = None;
                 if !self.scan.on() || self.period_ns == 0 {
                     self.period_ns = QEMU_PERIOD_NS;
                 }
@@ -297,6 +302,10 @@ impl Beam {
     /// When the panel's last frame began (its VSync), from the line it is on now: with
     /// page-flipped scanout a frame shows from the VSync after its present, so the movements'
     /// frames are timed on these (device.rs `motion_tick`). None: no line to read.
+    #[cfg(all(fogona_beam, not(moto_board)))]
+    pub fn vsync_at(&self, _now: u64) -> Option<u64> {
+        self.scan.on().then_some(self.last_vsync).flatten()
+    }
     #[cfg(all(fogona_board, not(fogona_beam)))]
     pub fn vsync_at(&self, now: u64) -> Option<u64> {
         let (v_total, seed) = super::display::timings();
@@ -304,7 +313,7 @@ impl Beam {
         let period = if self.period_ns != 0 { self.period_ns } else { seed };
         (raw < v_total).then(|| now.saturating_sub(u64::from(raw) * period / u64::from(v_total)))
     }
-    #[cfg(not(all(fogona_board, not(fogona_beam))))]
+    #[cfg(not(any(all(fogona_board, not(fogona_beam)), all(fogona_beam, not(moto_board)))))]
     pub fn vsync_at(&self, _now: u64) -> Option<u64> {
         None
     }
@@ -327,6 +336,9 @@ static mut FLIP: Flip = Flip::new();
 /// The runtime drew rows itself (the app list, a black screen) since they
 /// were last shown.
 static mut DRAWN: bool = false;
+/// When `DRAWN` was first marked for the current unshown frame (ns), so
+/// `show_drawn` never waits on the beam longer than `MAX_WAIT_NS`.
+static mut DRAWN_SINCE: u64 = 0;
 /// Whether each compositor surface was last written by GPU DMA (`target_gpu`)
 /// rather than the CPU (`target`), so CPU<->GPU transitions clean/invalidate once.
 static mut GPU_OWNED: [bool; 2] = [false, false];
@@ -564,15 +576,59 @@ pub fn drawn() -> Option<[u32; 4]> {
 pub fn mark_dirty(x0: u32, y0: u32, x1: u32, y1: u32) {
     if y0 < y1 {
         wrote(x0, y0, x1, y1);
-        unsafe { *core::ptr::addr_of_mut!(DRAWN) = true };
+        unsafe {
+            let d = &mut *core::ptr::addr_of_mut!(DRAWN);
+            if !*d {
+                *d = true;
+                *core::ptr::addr_of_mut!(DRAWN_SINCE) = sys::now_ns();
+            }
+        }
     }
 }
 
-/// Show what the runtime drew since the last call (once a pass of the loop).
-pub fn show_drawn() {
-    if core::mem::replace(unsafe { &mut *core::ptr::addr_of_mut!(DRAWN) }, false) {
-        show();
+/// Discard any pending `show_drawn` flag (e.g. when `flush_present` takes
+/// over the back surface on a landing frame).
+pub fn clear_drawn() {
+    unsafe {
+        *core::ptr::addr_of_mut!(DRAWN) = false;
+        *core::ptr::addr_of_mut!(DRAWN_SINCE) = 0;
     }
+}
+
+/// What `show_drawn` still has waiting for the beam (x0, y0, x1, y1).
+pub fn drawn_pending() -> Option<[u32; 4]> {
+    if unsafe { *core::ptr::addr_of!(DRAWN) } {
+        drawn()
+    } else {
+        None
+    }
+}
+
+/// Show what the runtime drew since the last call (once a pass of the loop),
+/// routing through `beam.clear_of()` (and `clean_back()` on `fogona_beam`) so
+/// motion frames commit cleanly with `gpu_dma = true` instead of firing into
+/// the active beam uncleaned. Returns `true` when nothing is left waiting.
+pub fn show_drawn(beam: &mut Beam, covered: bool) -> bool {
+    if !unsafe { *core::ptr::addr_of!(DRAWN) } {
+        return true;
+    }
+    let Some([_, wy0, _, wy1]) = drawn() else {
+        clear_drawn();
+        return true;
+    };
+    let rows = super::sysui::app_rows(wy0, wy1, covered);
+    if let Some((ry0, ry1)) = rows {
+        if !layered() && !double_buffered() {
+            let since = unsafe { *core::ptr::addr_of!(DRAWN_SINCE) };
+            let now = sys::now_ns();
+            if !beam.clear_of(ry0, ry1) && now.saturating_sub(since) < MAX_WAIT_NS {
+                return false;
+            }
+        }
+    }
+    clear_drawn();
+    show();
+    true
 }
 
 /// Whether Display double-buffers hardware scanout pages (`SCANOUT[0/1]`).
