@@ -2265,6 +2265,9 @@ static void fogona_map_devices(void) {
   /* seL4 checks a nonzero SMC badge against the requested function ID. */
   check(seL4_CNode_Mint(procs[POWER].task.caps, 14, CAP_BITS, seL4_CapInitThreadCNode,
                         seL4_CapSMC, SEL4_DEPTH, seL4_AllRights, 0xc2000902u));
+  /* PSCI SYSTEM_RESET (0x84000009) for warm reboot (e.g. OTA slot switch). */
+  check(seL4_CNode_Mint(procs[POWER].task.caps, 16, CAP_BITS, seL4_CapInitThreadCNode,
+                        seL4_CapSMC, SEL4_DEPTH, seL4_AllRights, 0x84000009u));
 #ifdef FOGONA_FP_SERVICE
   if (procs[FINGERPRINT].task.pd) {
     /* Least-privilege badged SMC caps for FINGERPRINT (slots 16..27 + 6..8;

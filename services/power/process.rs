@@ -324,7 +324,7 @@ pub fn run() -> ! {
             (3,POWER,EXECUTE) if m.value == 0 => {
                 if manager.wake(&mut board) { Message::result(0) } else { Message::error(OFFLINE) }
             }
-            (3,POWER,EXECUTE) if m.value == 2 => power_backend::command(2),
+            (3,POWER,EXECUTE) if matches!(m.value, 2 | 3) => power_backend::command(m.value),
             // Open apps' locks, through Runtime, which accepts them only from
             // the Open Runtime; their owner IDs never collide with a service's.
             (3,POWER,EXECUTE) if m.value & !0xff == POWER_LOCK =>

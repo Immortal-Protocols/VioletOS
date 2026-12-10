@@ -8,6 +8,7 @@
 //!
 //! In /dev/violet/sys:
 //!   power off               Home and Settings: save /data and power down
+//!   power reboot            Home and Settings: save /data and warm reboot
 use alloc::string::String;
 
 use super::abi::*;
@@ -196,8 +197,8 @@ impl Runtime {
         self.event(home, InputEvent { timestamp_us: sys::now_ns() / 1000, kind: EVENT_KEY_DOWN, code: KEY_POWER, x: 0, y: 0, value: 1 });
     }
 
-    /// "power off" in /dev/violet/sys (Home and Settings; the policy also asks
-    /// for the system capability).
+    /// "power off" and "power reboot" in /dev/violet/sys (Home and Settings;
+    /// the policy also asks for the system capability).
     pub fn power_command(&mut self, i: usize, words: &mut core::str::SplitWhitespace) -> String {
         let path = self.apps[i].as_ref().map_or("", |a| a.path.as_str());
         if path != HOME_APP && path != super::wifi::SETTINGS_APP {
@@ -209,25 +210,27 @@ impl Runtime {
                 self.power_sheet();
                 String::from("ok\n")
             }
-            (Some("off"), None) => {
-                log!("powering off");
-                // Everything apps saved goes to Storage first, and is
-                // committed: the piece on its way is heard, the rest sent
-                // and the commit made before Power cuts (data.rs `sync`).
+            (Some(verb @ ("off" | "reboot")), None) => {
+                let code = if verb.as_bytes()[0] == b'r' { 3 } else { 2 };
+                if code == 3 {
+                    log!("rebooting");
+                } else {
+                    log!("powering off");
+                }
                 if !data::sync(&mut self.fs) && data::kept() {
-                    log!("/data: not every save reached the volume before power off");
+                    log!("/data: unsaved before power");
                 }
                 self.focused = false;
                 super::device::fill(0, 0, super::device::WIDTH, super::device::HEIGHT, 0xff00_0000);
-                let r = request(EXECUTE, POWER, 2);
+                let r = request(EXECUTE, POWER, code);
                 if r.op == OK {
                     String::from("ok\n")
                 } else {
-                    log!("Power refused to power off ({})", r.op);
-                    String::from("error the phone did not power off\n")
+                    log!("Power refused ({})", r.op);
+                    String::from("error power failed\n")
                 }
             }
-            _ => String::from("error usage: power off\n"),
+            _ => String::from("error usage: power off|reboot\n"),
         }
     }
 }

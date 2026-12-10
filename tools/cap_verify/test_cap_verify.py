@@ -122,13 +122,13 @@ class TestRealFogonaExtraction(unittest.TestCase):
         rk_holders = graph.holders_of_object(rks[0].obj_id)
         self.assertEqual(rk_holders, {"STORAGE": Rights.READ, "SENTINEL": Rights.READ})
 
-        # Verify Fingerprint 14 badged SMC caps + Power 1 badged SMC cap
+        # Verify Fingerprint 14 badged SMC caps + Power 2 badged SMC caps (power-off + PSCI SYSTEM_RESET)
         smc_edges = [e for e in graph.edges if e.obj_id == "smc_root" and e.subject != "SUPERVISOR"]
         fp_smcs = [e for e in smc_edges if e.subject == "FINGERPRINT"]
         pwr_smcs = [e for e in smc_edges if e.subject == "POWER"]
         self.assertEqual(len(fp_smcs), 14)
-        self.assertEqual(len(pwr_smcs), 1)
-        self.assertEqual(pwr_smcs[0].badge, 0xC2000902)
+        self.assertEqual(len(pwr_smcs), 2)
+        self.assertEqual({e.badge for e in pwr_smcs}, {0xC2000902, 0x84000009})
 
         # Verify open_surface RW in OPEN_RT and RO in DISPLAY
         surfs = graph.objects_by_tag("open_surface")
