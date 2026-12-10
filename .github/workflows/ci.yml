@@ -120,6 +120,17 @@ jobs:
             build/tests/cas
           key: open-apps-${{ runner.os }}-${{ steps.envkey.outputs.id }}-${{ hashFiles('apps/Cargo.lock', 'apps/Cargo.toml') }}
           restore-keys: open-apps-${{ runner.os }}-${{ steps.envkey.outputs.id }}-
+      - name: Cache pinned seL4 downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/sel4/downloads
+          key: sel4-downloads-${{ hashFiles('kernel/sel4/build.py') }}
+      - name: Cache the AArch64 kernel and guest component CAS
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/cas
+          key: qemu-cas-${{ runner.os }}-${{ steps.envkey.outputs.id }}-${{ hashFiles('kernel/sel4/**', 'platform/sel4/**', 'runtime/**', 'services/**', 'system/**', 'image/**', 'boot/**', 'targets/qemu64/**', 'tools/violet_build_cas.py') }}
+          restore-keys: qemu-cas-${{ runner.os }}-${{ steps.envkey.outputs.id }}-
       - name: Companion Swift host tests
         run: python3 tools/run_unit_tests.py --swift-only
       - name: QEMU tests on AArch64 (supervisor boot, open apps)
