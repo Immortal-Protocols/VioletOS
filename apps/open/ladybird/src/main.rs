@@ -86,8 +86,11 @@ struct LoadResult {
     generation: u64,
     location: Location,
     restore_scroll: Option<f32>,
+    glass_unavailable: bool,
     result: Result<LoadPayload, String>,
 }
+
+const GLASS_OFFLINE_BACKOFF: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NavMode {
@@ -875,6 +878,8 @@ struct Browser {
     glass_tabs: HashMap<u64, GlassTabState>,
     glass_session_seq: u64,
     escalated_hosts: HashSet<String>,
+    native_override_hosts: HashSet<String>,
+    glass_backoff_until: Option<Instant>,
     last_logged_scroll: i32,
     active_player: Option<(VideoPlayer, VideoSource, PlayerUi)>,
     last_video_seq: u64,
@@ -936,6 +941,8 @@ impl Browser {
             glass_tabs: HashMap::new(),
             glass_session_seq: 0,
             escalated_hosts: HashSet::new(),
+            native_override_hosts: HashSet::new(),
+            glass_backoff_until: None,
             last_logged_scroll: 0,
             active_player: None,
             last_video_seq: 0,
@@ -1176,14 +1183,22 @@ impl Browser {
         };
         let glass_cfg = self.glass_config.clone();
         let dark = fp::look().settings.is("appearance", "dark");
-        let saved_live = match &to {
+        let glass_ready = glass_cfg.is_some()
+            && self
+                .glass_backoff_until
+                .is_none_or(|until| Instant::now() >= until);
+        let prefer_live = match &to {
             Location::Web(u) => {
                 let norm = Store::normalize_host(u.host());
-                (self.store.is_live_host(u.host()) || self.escalated_hosts.contains(&norm))
-                    && !vds::is_never_escalate_host(u)
+                let user_pinned_live =
+                    self.store.is_live_host(u.host()) || self.escalated_hosts.contains(&norm);
+                let user_pinned_native = self.native_override_hosts.contains(&norm);
+                vds::should_prefer_live(u, user_pinned_native, user_pinned_live)
             }
             Location::Start => false,
         };
+        let try_glass_first = nav_mode == NavMode::ForceGlass
+            || (nav_mode == NavMode::Auto && glass_ready && prefer_live);
         let was_glass = self.glass_tabs.contains_key(&tab_id);
 
         let Some(tab) = self.tabs.by_id_mut(tab_id) else { return };
@@ -1218,7 +1233,7 @@ impl Browser {
             }
             Location::Web(url) => {
                 tab.loading_gen = Some(load_gen);
-                tab.status = if nav_mode == NavMode::ForceGlass {
+                tab.status = if try_glass_first {
                     format!("Live {}…", url.host())
                 } else {
                     format!("Loading {}…", url.host())
@@ -1230,10 +1245,13 @@ impl Browser {
                 let cancel = is_active.then(|| Arc::clone(&self.cancel_gen));
                 std::thread::spawn(move || {
                     let cancel_ref = cancel.as_ref();
+                    let mut glass_unavailable = false;
 
-                    // 1. Direct VioletGlass open when explicitly requested or saved per-domain Live host.
+                    // 1. Live-First VioletGlass open (when configured, reachable, and preferred,
+                    //    or explicitly requested via ForceGlass). Falls back seamlessly to Native
+                    //    Zero-JS if Mac companion / PhoneLink proxy is offline!
                     if let Some(cfg) = &glass_cfg
-                        && (nav_mode == NavMode::ForceGlass || (nav_mode == NavMode::Auto && saved_live))
+                        && try_glass_first
                     {
                         let started = Instant::now();
                         let client = GlassClient::new(cfg.clone());
@@ -1245,6 +1263,7 @@ impl Browser {
                                     generation: load_gen,
                                     location: loc_clone,
                                     restore_scroll,
+                                    glass_unavailable: false,
                                     result: Ok(LoadPayload::Glass {
                                         page: vds_page,
                                         frame,
@@ -1262,22 +1281,29 @@ impl Browser {
                                         generation: load_gen,
                                         location: loc_clone,
                                         restore_scroll,
+                                        glass_unavailable: vds::is_glass_unavailable_error(&e),
                                         result: Err(e),
                                     }));
                                     return;
                                 }
+                                glass_unavailable = vds::is_glass_unavailable_error(&e);
                                 println!("ladybird: VioletGlass unavailable ({e}), falling back to Native");
                             }
                         }
                     }
 
-                    // 2. Native Zero-JS path (with smart WAF / JS-canvas auto-escalation if Auto & configured).
+                    // 2. Native Zero-JS path (for lite/YouTube/LAN hosts, user-pinned Native hosts,
+                    //    or seamless offline fallback when Mac VioletGlass is unreachable).
                     let fetched = if bypass_cache {
                         net::load_uncached(&url_clone, net::ResourceKind::Html, cancel_ref, load_gen)
                     } else {
                         net::load_with_fallback(&url_clone, upgraded_from_bare, cancel_ref, load_gen)
                     };
-                    let glass_ctx = if nav_mode == NavMode::Auto {
+                    let glass_ctx = if nav_mode == NavMode::Auto
+                        && glass_ready
+                        && !glass_unavailable
+                        && !try_glass_first
+                    {
                         glass_cfg.as_ref().map(|c| (c, session.as_str(), dark))
                     } else {
                         None
@@ -1299,6 +1325,7 @@ impl Browser {
                         generation: load_gen,
                         location: loc_clone,
                         restore_scroll,
+                        glass_unavailable,
                         result,
                     }));
                 });
@@ -1314,6 +1341,10 @@ impl Browser {
         }
         tab.loading_gen = None;
         tab.status.clear();
+
+        if loaded.glass_unavailable {
+            self.glass_backoff_until = Some(Instant::now() + GLASS_OFFLINE_BACKOFF);
+        }
 
         match loaded.result {
             Ok(LoadPayload::Native(fetched)) => {
@@ -1511,6 +1542,7 @@ impl Browser {
                 tab.scroll = scroll;
                 tab.form_values.clear();
 
+                self.glass_backoff_until = None;
                 self.glass_tabs.insert(
                     loaded.tab_id,
                     GlassTabState {
@@ -1817,9 +1849,11 @@ impl Browser {
             return;
         };
         let scroll = self.tabs.current().scroll;
+        let norm = Store::normalize_host(url.host());
         if self.glass_tabs.contains_key(&tab_id) {
             self.store.set_live_host(url.host(), false);
-            self.escalated_hosts.remove(&Store::normalize_host(url.host()));
+            self.escalated_hosts.remove(&norm);
+            self.native_override_hosts.insert(norm);
             self.save_store();
             self.close_glass_session(tab_id);
             println!("ladybird: glass toggle -> native {}", url.document());
@@ -1834,6 +1868,8 @@ impl Browser {
                 NavMode::ForceNative,
             );
         } else {
+            self.native_override_hosts.remove(&norm);
+            self.glass_backoff_until = None;
             self.store.set_live_host(url.host(), true);
             self.save_store();
             println!("ladybird: glass toggle -> live {}", url.document());
@@ -2345,23 +2381,10 @@ impl Browser {
             self.sync_scroller();
             return;
         }
-        let tab_id = self.tabs.current().id;
-        let stay_glass = self.glass_tabs.contains_key(&tab_id)
-            && self.glass_config.is_some()
-            && !vds::is_never_escalate_host(&target);
-        if stay_glass {
-            self.navigate_tab_mode(
-                tab_id,
-                Location::Web(target),
-                true,
-                None,
-                false,
-                false,
-                NavMode::ForceGlass,
-            );
-        } else {
-            self.navigate(Location::Web(target), true, None);
-        }
+        // Live-First `NavMode::Auto` already opens modern sites (including subdomains like
+        // shop.ford.com) directly in `• Live` while keeping YouTube / lite hosts Native and
+        // falling back gracefully to Native if the Mac companion goes offline.
+        self.navigate(Location::Web(target), true, None);
     }
 
     fn open_video(&mut self, source: VideoSource) {
@@ -2488,6 +2511,7 @@ impl Browser {
                     generation: load_gen,
                     location: loc,
                     restore_scroll: None,
+                    glass_unavailable: false,
                     result,
                 }));
             });
@@ -4139,6 +4163,7 @@ fn render_to_file(input: &str, output: &str, scroll: i32) {
         generation: 1,
         location: Location::Web(url),
         restore_scroll: Some(scroll as f32 / fp::SCALE),
+        glass_unavailable: false,
         result: Ok(LoadPayload::Native(fetched)),
     });
     let mut cv = Canvas::new(violet::W, violet::H);
@@ -4353,6 +4378,7 @@ mod tests {
             generation: 1,
             location: Location::Web(url),
             restore_scroll: Some(0.0),
+            glass_unavailable: false,
             result: Ok(LoadPayload::Native(fetched)),
         });
 
@@ -4390,6 +4416,7 @@ mod tests {
             generation: 1,
             location: Location::Web(url),
             restore_scroll: Some(0.0),
+            glass_unavailable: false,
             result: Ok(LoadPayload::Glass {
                 page,
                 frame: None,
@@ -4477,6 +4504,7 @@ mod tests {
             generation: 1,
             location: Location::Web(url),
             restore_scroll: Some(0.0),
+            glass_unavailable: false,
             result: Ok(LoadPayload::Glass {
                 page: page1,
                 frame: None,

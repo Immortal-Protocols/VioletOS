@@ -942,7 +942,7 @@ pub fn vds_to_reader(page: &VdsPage) -> Option<ReaderArticle> {
 // Smart Zero-JS Auto-Escalation Detection
 // ---------------------------------------------------------------------------
 
-/// Hosts that should NEVER auto-escalate to VioletGlass:
+/// Hosts that should NEVER escalate to VioletGlass:
 /// - Private/local hosts (VioletGlass SSRF-blocks them; local QA tests stay Native)
 /// - YouTube (handled natively by `hydrate.rs` + FFmpeg `video.rs`!)
 pub fn is_never_escalate_host(url: &Url) -> bool {
@@ -954,6 +954,65 @@ pub fn is_never_escalate_host(url: &Url) -> bool {
         host.as_str(),
         "youtube.com" | "www.youtube.com" | "m.youtube.com" | "youtu.be"
     )
+}
+
+/// Pure, lightweight, zero-JS-friendly sites that stay on Native Zero-JS by default
+/// even when Mac VioletGlass is available (unless the user explicitly toggles `Live`).
+pub fn is_native_default_host(url: &Url) -> bool {
+    if is_never_escalate_host(url) {
+        return true;
+    }
+    let host = url.host().to_ascii_lowercase();
+    if host == "wikipedia.org" || host.ends_with(".wikipedia.org") {
+        return true;
+    }
+    matches!(
+        host.as_str(),
+        "news.ycombinator.com"
+            | "lobste.rs"
+            | "lite.cnn.com"
+            | "lite.duckduckgo.com"
+            | "info.cern.ch"
+            | "example.com"
+            | "www.example.com"
+            | "ladybird.org"
+            | "www.ladybird.org"
+            | "wttr.in"
+    )
+}
+
+/// Live-First routing policy when Mac `VioletGlass` is configured & reachable:
+/// - Never-escalate hosts (YouTube, private/LAN) always stay Native.
+/// - Explicit per-host overrides (`user_pinned_live` / `user_pinned_native`) win.
+/// - Known pure/lite sites (`is_native_default_host`) default to Native Zero-JS.
+/// - Everything else on the modern web goes straight to `• Live` (eliminating double-fetch!).
+pub fn should_prefer_live(url: &Url, user_pinned_native: bool, user_pinned_live: bool) -> bool {
+    if is_never_escalate_host(url) {
+        return false;
+    }
+    if user_pinned_live {
+        return true;
+    }
+    if user_pinned_native {
+        return false;
+    }
+    !is_native_default_host(url)
+}
+
+/// Returns `true` when an error from `GlassClient::open` means the Mac companion /
+/// PhoneLink Glass proxy itself is unreachable or offline (so `Auto` mode should enter a
+/// short backoff and fall back immediately to standalone Native Zero-JS).
+/// Returns `false` for policy/target rejections (`401`, `403 ssrf_blocked`, etc.).
+pub fn is_glass_unavailable_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("violetglass request failed")
+        || lower.contains("mac companion not connected")
+        || lower.contains("http 502")
+        || lower.contains("http 503")
+        || lower.contains("http 504")
+        || lower.contains("connection refused")
+        || lower.contains("timed out")
+        || lower.contains("unreachable")
 }
 
 /// Inspect a native HTTP response and its RAW parsed DOM (before `hydrate::try_hydrate_spa_fallback`)
@@ -2217,5 +2276,61 @@ mod tests {
             detect_escalation_reason(&tv_url, 200, &tv_doc, tv_html),
             Some("canvas-shell")
         );
+    }
+
+    #[test]
+    fn live_first_routing_and_offline_error_classification() {
+        // Modern web sites go straight to Live-First when Glass is available.
+        for live_url in [
+            "https://www.ford.com/",
+            "https://www.tesla.com/",
+            "https://www.apple.com/",
+            "https://github.com/LadybirdBrowser/ladybird",
+            "https://www.cnn.com/",
+            "https://www.nytimes.com/",
+            "https://tellviolet.com/",
+        ] {
+            let u = Url::parse(live_url).unwrap();
+            assert!(should_prefer_live(&u, false, false), "{live_url} should default to Live");
+            // Explicit user pin to Native overrides Live-First.
+            assert!(!should_prefer_live(&u, true, false), "{live_url} pinned Native should stay Native");
+        }
+
+        // Pure/lite sites stay fast Native by default, unless user explicitly pins Live.
+        for lite_url in [
+            "https://news.ycombinator.com/",
+            "https://lobste.rs/",
+            "https://en.m.wikipedia.org/wiki/Ladybird_(web_browser)",
+            "https://lite.cnn.com/",
+            "https://lite.duckduckgo.com/lite/",
+            "http://info.cern.ch/",
+            "https://example.com/",
+            "https://ladybird.org/",
+            "https://wttr.in/",
+        ] {
+            let u = Url::parse(lite_url).unwrap();
+            assert!(!should_prefer_live(&u, false, false), "{lite_url} should default to Native");
+            assert!(should_prefer_live(&u, false, true), "{lite_url} pinned Live should go Live");
+        }
+
+        // YouTube and private/LAN hosts NEVER escalate even if pinned Live.
+        for never_url in [
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://m.youtube.com/",
+            "https://youtu.be/dQw4w9WgXcQ",
+            "http://127.0.0.1:8080/",
+            "http://192.168.1.5/",
+        ] {
+            let u = Url::parse(never_url).unwrap();
+            assert!(!should_prefer_live(&u, false, false), "{never_url} must stay Native");
+            assert!(!should_prefer_live(&u, false, true), "{never_url} must never escalate");
+        }
+
+        // Offline / proxy-unavailable classification vs policy rejection.
+        assert!(is_glass_unavailable_error("VioletGlass request failed: connection refused"));
+        assert!(is_glass_unavailable_error("VioletGlass HTTP 503: Mac companion not connected"));
+        assert!(is_glass_unavailable_error("VioletGlass returned HTTP 502"));
+        assert!(!is_glass_unavailable_error("VioletGlass rejected token (HTTP 401)"));
+        assert!(!is_glass_unavailable_error("VioletGlass blocked request (ssrf_blocked)"));
     }
 }
