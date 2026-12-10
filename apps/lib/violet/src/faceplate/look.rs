@@ -152,6 +152,8 @@ impl Default for Settings {
 /// The phone's defaults before Studio (origin/main's PHONE_BASE): QEMU's, for the tests that tap it.
 pub const CLASSIC_PHONE_BASE: &[(&str, &str)] = &[("appearance", "light"), ("theme", "ivory"), ("ground", "100"), ("box", "0"), ("keys", "split"), ("typeScale", "small"), ("agentForm", "edge"), ("agentIsle", "word")];
 pub const PHONE_BASE: &[(&str, &str)] = &[("look", "Studio"), ("form", "studio"), ("appearance", "light"), ("theme", "studio"), ("ground", "theme"), ("box", "theme"), ("iconTheme", "rough"), ("icons", "line"), ("switchStyle", "soft"), ("missionsLook", "studio"), ("typeScale", "small"), ("keys", "centre"), ("agentForm", "edge"), ("seam", "4"), ("homeGap", "4"), ("homePad", "12")];
+/// Mac bundled emulator default (when built with `VIOLET_EMULATOR_STUDIO_DEFAULT=1`): Studio + Scrawl icons.
+pub const EMULATOR_STUDIO_BASE: &[(&str, &str)] = &[("look", "Studio"), ("form", "studio"), ("appearance", "light"), ("theme", "studio"), ("ground", "theme"), ("box", "theme"), ("iconTheme", "scrawl"), ("icons", "line"), ("switchStyle", "soft"), ("missionsLook", "studio"), ("typeScale", "small"), ("keys", "centre"), ("agentForm", "edge"), ("seam", "4"), ("homeGap", "4"), ("homePad", "12")];
 
 /// The light preset of the phone, "Elfenbein": the ivory theme on its own ground and boxes, as
 /// the owner's picture of the light phone shows it. Switching Appearance to light dresses the
@@ -553,12 +555,28 @@ pub fn read() -> Settings {
         let device = crate::sys("device");
         device.is_empty() || device.starts_with("QEMU")
     };
+    let emulator_studio = option_env!("VIOLET_EMULATOR_STUDIO_DEFAULT") == Some("1");
     if cfg!(not(target_os = "macos")) && stored("v").parse::<u32>().unwrap_or(0) < 15 {
-        for (key, value) in if qemu { CLASSIC_PHONE_BASE } else { PHONE_BASE } {
+        let base = if qemu && !emulator_studio {
+            CLASSIC_PHONE_BASE
+        } else if qemu && emulator_studio {
+            EMULATOR_STUDIO_BASE
+        } else {
+            PHONE_BASE
+        };
+        for (key, value) in base {
             settings.put(key, value);
             store(key, value);
         }
         store("v", "15");
+    }
+    // version 20 (9 December): Mac bundled emulator default (Studio + Scrawl icons), leaving CI QEMU untouched
+    if cfg!(not(target_os = "macos")) && qemu && emulator_studio && stored("v").parse::<u32>().unwrap_or(0) < 20 {
+        for (key, value) in EMULATOR_STUDIO_BASE {
+            settings.put(key, value);
+            store(key, value);
+        }
+        store("v", "20");
     }
     // version 18 (8 December): every phone once takes Studio, the owner's design (PHONE_BASE)
     // (9 Dec) only on the phone itself: QEMU (the runtime says "QEMU" for `device`) keeps the look the CI's tests
