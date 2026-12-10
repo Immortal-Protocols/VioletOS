@@ -121,7 +121,6 @@ static struct fg_touch_step fg_replay_steps[FG_TOUCH_REPLAY_MAX];
 static volatile unsigned fg_replay_active, fg_replay_idx, fg_replay_count;
 static volatile unsigned fg_replay_max_gap_us, fg_replay_last_err_us;
 static volatile unsigned long long fg_replay_start_tick, fg_replay_end_tick, fg_replay_next_tick;
-static volatile unsigned fg_inject_seq;
 static volatile unsigned long long fg_usb_hot_until, fg_perf_fast_until, fg_perf_reset_tick;
 static volatile unsigned fg_perf_fast_lm;
 
@@ -141,22 +140,6 @@ static inline unsigned long long fg_us_to_ticks(unsigned us) {
 
 static inline unsigned fg_ticks_to_us(unsigned long long dt) {
   return (unsigned)((dt * 1000000ull) / fg_perf_hz());
-}
-
-static void fg_touch_inject_one(unsigned x, unsigned y, unsigned down) {
-  if (!fg_touch_mbox_mapped) return;
-  volatile unsigned *mbox = (volatile unsigned *)FG_VA_TOUCH_MBOX;
-  unsigned seq = fg_inject_seq + 1u;
-  if (!seq) seq = 1u;
-  fg_inject_seq = seq;
-  mbox[2] = (unsigned)vm_counter();
-  mbox[3] = 0x494e4a31u; /* "INJ1" */
-  (void)seq;
-  unsigned sample = (1u << 31) | ((down ? 1u : 0u) << 30) |
-                    ((y & 0x7fffu) << 15) | (x & 0x7fffu);
-  __atomic_store_n((unsigned *)FG_VA_TOUCH_MBOX, sample, __ATOMIC_RELEASE);
-  seL4_CPtr note = fg_touch_inject_note;
-  if (note) seL4_Signal(note);
 }
 
 static void fg_lm_run(unsigned core) {

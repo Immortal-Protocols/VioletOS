@@ -50,6 +50,7 @@ class FogonaConfig:
     fp_service: bool = True
     gpu: bool = True
     audio_bench: bool = False
+    perf_bench: bool = False
     timeout_sec: int = 0
     include_dynamic_open_app: bool = True
     profile_name: str = "fogona-full"
@@ -112,6 +113,8 @@ class FogonaConfig:
             m["FOGONA_GPU"] = 1
         if self.audio_bench:
             m["FOGONA_AUDIO_BENCH"] = 1
+        if self.perf_bench:
+            m["FOGONA_PERF_BENCH"] = 1
         return m
 
 
@@ -446,6 +449,7 @@ def preprocess_c(src: str, macros: Dict[str, int]) -> Tuple[str, Dict[str, int],
                 "FOGONA_FP_SERVICE",
                 "FOGONA_GPU",
                 "FOGONA_AUDIO_BENCH",
+                "FOGONA_PERF_BENCH",
             )
             and v == 0
         )

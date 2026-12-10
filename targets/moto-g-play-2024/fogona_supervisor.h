@@ -1332,7 +1332,21 @@ static unsigned fg_make_str(const char *s, volatile unsigned char *dst) {
   return 2 + 2 * n;
 }
 
-static void fg_touch_inject_one(unsigned x, unsigned y, unsigned down);
+static void fg_touch_inject_one(unsigned x, unsigned y, unsigned down) {
+  if (!fg_touch_mbox_mapped) return;
+#ifdef FOGONA_PERF_BENCH
+  volatile unsigned *mbox = (volatile unsigned *)FG_VA_TOUCH_MBOX;
+  mbox[2] = (unsigned)vm_counter();
+  mbox[3] = 0x494e4a31u; /* "INJ1" */
+#endif
+  unsigned sample = (1u << 31) | ((down ? 1u : 0u) << 30) |
+                    ((y & 0x7fffu) << 15) | (x & 0x7fffu);
+  __atomic_store_n((unsigned *)FG_VA_TOUCH_MBOX, sample, __ATOMIC_RELEASE);
+  seL4_CPtr note = fg_touch_inject_note;
+  if (note) seL4_Signal(note);
+}
+
+#ifdef FOGONA_PERF_BENCH
 static bool fg_handle_perf_setup(unsigned char bmReq, unsigned char bReq,
                                  unsigned short wVal, unsigned short wIdx, unsigned short wLen);
 static bool fg_perf_out_done(void);
@@ -1340,6 +1354,7 @@ static void fg_perf_tk_tick(unsigned long long now);
 static unsigned fg_perf_tk_max_ticks(unsigned long long now, unsigned per_ms);
 static void fg_perf_start(void);
 static void fg_perf_stop(void);
+#endif
 
 static void fg_handle_setup(void) {
   fg_ep0_busy_since = vm_counter();
@@ -1402,7 +1417,9 @@ static void fg_handle_setup(void) {
       return;
     }
 #endif
+#ifdef FOGONA_PERF_BENCH
     if (fg_handle_perf_setup(bmReq, bReq, wVal, wIdx, wLen)) return;
+#endif
     if (bReq == 0x51) {
       /* Status + Open Runtime log summary (snapshot on wVal==0, chunked by wVal * 256). */
       static unsigned char status_buf[8192];
@@ -1719,7 +1736,9 @@ static void fg_dwc3_init(void) {
  * a commit is copied to the control page, and its serial bumped for the Open
  * Runtime (runtime/open/mod.rs `usb_installs`). */
 static void fg_install_out_done(void) {
+#ifdef FOGONA_PERF_BENCH
   if (fg_perf_out_done()) return;
+#endif
   if (fg_out_req == 0x4a) {
     unsigned long va = FG_VA_INSTALL + PAGE + fg_out_at;
     fg_dcache_flush(va, va + ((fg_out_len + 63u) & ~63u));
@@ -1865,7 +1884,9 @@ static volatile unsigned long long fg_boot_start;
 
 void fogona_usb_tick(void) {
   fg_tk_ticks++;
+#ifdef FOGONA_PERF_BENCH
   fg_perf_tk_tick(vm_counter());
+#endif
   fogona_thermal_guard();
   if (fg_log_mapped && !(fg_tk_ticks & 31u)) {
     fg_trace->tk = fg_tk_ticks;
@@ -2778,13 +2799,17 @@ static void fogona_usb_start(void) {
 
   fg_wire_stage = 10;
   fg_trace->wire_stage = 10;
+#ifdef FOGONA_PERF_BENCH
   fg_perf_start();
+#endif
   fg_bar(8, 0xff38df82u);
   check(seL4_TCB_WriteRegisters(fg_usb_thread, 1, 0, sizeof(regs) / sizeof(seL4_Word), &regs));
 }
 
 static void fogona_usb_stop(void) {
+#ifdef FOGONA_PERF_BENCH
   fg_perf_stop();
+#endif
   if (fg_usb_thread) {
     if (fg_usb_ready) {
       fg_wr32(FG_R_DCTL, fg_rd32(FG_R_DCTL) & ~(1u << 31));
@@ -2796,8 +2821,10 @@ static void fogona_usb_stop(void) {
   }
 }
 
+#ifdef FOGONA_PERF_BENCH
 #include "fogona_perf.h"
 
 unsigned fogona_tk_max_ticks(unsigned long long now, unsigned per_ms) {
   return fg_perf_tk_max_ticks(now, per_ms);
 }
+#endif

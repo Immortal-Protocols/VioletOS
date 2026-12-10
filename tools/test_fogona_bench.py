@@ -29,6 +29,12 @@ class TestHardwareSafety(unittest.TestCase):
             with self.assertRaises(ValueError):
                 fb.assert_safe_fastboot_cmd(["fastboot", "-s", "ZL8326SLQF", op, "boot_a", "boot.img"])
 
+    def test_perf_bench_opt_in_build_flag(self) -> None:
+        cmd_on = fb.build_fogona_cmd(Path("/repo"), Path("/out"), perf_bench=True)
+        cmd_off = fb.build_fogona_cmd(Path("/repo"), Path("/out"), perf_bench=False)
+        self.assertIn("--perf-bench", cmd_on)
+        self.assertNotIn("--perf-bench", cmd_off)
+
 
 class TestGestureCadenceAndScaling(unittest.TestCase):
     def test_120hz_drag_cadence_and_bounds(self) -> None:

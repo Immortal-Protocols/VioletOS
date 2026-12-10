@@ -109,17 +109,34 @@ def build_host_tool(repo: Path, out_bin: Path | None = None, libusb_dir: Path = 
     return out_bin
 
 
-def build_fogona_image(repo: Path, output_dir: Path, skip_apps: str = "gputest,ladybird") -> Path:
-    env = os.environ.copy()
-    env.update(DEFAULT_HOST_ENV)
-    env["VIOLET_OPEN_NO_PYTHON"] = "1"
-    env["VIOLET_OPEN_SKIP"] = skip_apps
+def build_fogona_cmd(
+    repo: Path,
+    output_dir: Path,
+    *,
+    perf_bench: bool = True,
+) -> list[str]:
     cmd = [
         sys.executable,
         str(repo / "targets/moto-g-play-2024/build.py"),
         "--out", str(output_dir),
         *CANONICAL_FIRMWARE_ARGS,
     ]
+    if perf_bench:
+        cmd.append("--perf-bench")
+    return cmd
+
+
+def build_fogona_image(
+    repo: Path,
+    output_dir: Path,
+    skip_apps: str = "gputest,ladybird",
+    perf_bench: bool = True,
+) -> Path:
+    env = os.environ.copy()
+    env.update(DEFAULT_HOST_ENV)
+    env["VIOLET_OPEN_NO_PYTHON"] = "1"
+    env["VIOLET_OPEN_SKIP"] = skip_apps
+    cmd = build_fogona_cmd(repo, output_dir, perf_bench=perf_bench)
     subprocess.run(cmd, cwd=repo, env=env, check=True)
     boot_img = output_dir / "boot.img"
     if not boot_img.is_file():
@@ -656,6 +673,12 @@ def main(argv: list[str] | None = None) -> int:
     p_build = sub.add_parser("build", help="Build full-radio+GPU+15-app boot.img + fogona-host")
     p_build.add_argument("--repo", type=Path, default=REPO)
     p_build.add_argument("--out", type=Path, default=None)
+    p_build.add_argument(
+        "--perf-bench",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="enable -DFOGONA_PERF_BENCH (0x53 replay + 0x50 telemetry + load meters; default: enabled)",
+    )
 
     p_boot = sub.add_parser("boot", help=f"RAM-boot ONLY (no flash!) via fastboot -s {ALLOWED_SERIAL} boot")
     p_boot.add_argument("boot_img", type=Path)
@@ -674,7 +697,7 @@ def main(argv: list[str] | None = None) -> int:
         repo = args.repo.resolve()
         h = build_host_tool(repo)
         out = args.out or (repo / "build/sel4/fogona-bench")
-        boot_img = build_fogona_image(repo, out)
+        boot_img = build_fogona_image(repo, out, perf_bench=args.perf_bench)
         print(json.dumps({"host_bin": str(h), "boot_img": str(boot_img), "bytes": boot_img.stat().st_size}))
         return 0
     if args.cmd == "boot":
