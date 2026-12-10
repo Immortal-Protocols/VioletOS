@@ -427,7 +427,7 @@ def components(repo, out, cc, common, incs, rustc, objects, only=None, selected=
             "--crate-type=staticlib",
             "--target=" + violet_arch.rust_target(),
             "-Cpanic=abort",
-            "-Copt-level=s" if name == "open" and arch == "aarch64" and target in ("qemu", "moto") else
+            "-Copt-level=s" if name == "open" and arch == "aarch64" and target == "moto" else
             "-Copt-level=z" if name in ("open", "sentinel", "procmgr", "net", "bluetooth", "files")
             or (arch == "aarch64" and target == "moto")
             or (arch == "aarch32" and name in ("display", "storage", "radio", "audio", "touch", "power", "camera", "launcher"))

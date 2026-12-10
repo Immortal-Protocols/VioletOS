@@ -133,7 +133,6 @@ pub fn dim(px: u32, keep: u32) -> u32 {
 }
 
 /// Fused single-pass copy + dim (`keep` 32nds, 0xff alpha) from `src` into `dst`.
-#[inline(always)]
 pub fn dim_copy(dst: &mut [u32], src: &[u32], keep: u32) {
     if keep < 32 {
         simd::dim_copy(dst, src, keep);
@@ -146,21 +145,21 @@ pub fn dim_copy(dst: &mut [u32], src: &[u32], keep: u32) {
 mod scalar {
     use super::{dim, mix};
 
-    #[inline(always)]
+    #[inline(never)]
     pub fn dim_slice(span: &mut [u32], keep: u32) {
         for p in span.iter_mut() {
             *p = dim(*p, keep);
         }
     }
 
-    #[inline(always)]
+    #[inline(never)]
     pub fn dim_copy(dst: &mut [u32], src: &[u32], keep: u32) {
         for (d, &s) in dst.iter_mut().zip(src) {
             *d = dim(s, keep);
         }
     }
 
-    #[inline(always)]
+    #[inline(never)]
     pub fn halve_row(a: &[u32], b: &[u32], out: &mut [u32]) {
         for (c, o) in out.iter_mut().enumerate() {
             let (p, q, s, t) = (a[2 * c], a[2 * c + 1], b[2 * c], b[2 * c + 1]);
@@ -171,7 +170,7 @@ mod scalar {
     }
 
     /// Mix two packed ARGB rows (`top` toward `below` by `wy` 256ths, `wy` in 1..=255).
-    #[inline(always)]
+    #[inline(never)]
     pub fn mix_rows(top: &[u32], below: &[u32], wy: u32, out: &mut [u32]) {
         for i in 0..out.len() {
             out[i] = mix(top[i], below[i], wy);
@@ -179,7 +178,7 @@ mod scalar {
     }
 
     /// Horizontal bilinear sample of `app_row` at `(app_x[x], app_w[x])` for `x in left..right`.
-    #[inline(always)]
+    #[inline(never)]
     pub fn horiz_smooth(app_row: &[u32], app_x: &[u16], app_w: &[u8], left: usize, right: usize, out: &mut [u32]) {
         for (dst, x) in out.iter_mut().zip(left..right) {
             let c = app_x[x] as usize;
@@ -188,7 +187,7 @@ mod scalar {
     }
 
     /// Blend `app_px` (weight `inv`), `face_px` (weight `fw`), and constant `tone` (weight `plain`).
-    #[inline(always)]
+    #[inline(never)]
     pub fn blend_cover(dst: &mut [u32], app_px: &[u32], face_px: &[u32], fw: u32, inv: u32, plain: u32, tone: u32) {
         let (trb, tg) = ((tone & 0x00ff_00ff) * plain, (tone & 0x0000_ff00) * plain);
         for i in 0..dst.len() {
@@ -205,7 +204,7 @@ mod scalar {
 mod simd {
     use core::arch::aarch64::*;
 
-    #[inline(always)]
+    #[inline(never)]
     pub fn dim_slice(span: &mut [u32], keep: u32) {
         let n = span.len();
         let mut i = 0usize;
@@ -230,7 +229,7 @@ mod simd {
     }
 
     /// Fused single-pass load + dim + store so `dst` is write-only.
-    #[inline(always)]
+    #[inline(never)]
     pub fn dim_copy(dst: &mut [u32], src: &[u32], keep: u32) {
         let n = dst.len().min(src.len());
         let mut i = 0usize;
@@ -255,7 +254,7 @@ mod simd {
         }
     }
 
-    #[inline(always)]
+    #[inline(never)]
     pub fn halve_row(a: &[u32], b: &[u32], out: &mut [u32]) {
         let n = out.len();
         let mut c = 0usize;
@@ -288,7 +287,7 @@ mod simd {
         }
     }
 
-    #[inline(always)]
+    #[inline(never)]
     pub fn mix_rows(top: &[u32], below: &[u32], wy: u32, out: &mut [u32]) {
         let n = out.len();
         let mut i = 0usize;
@@ -316,7 +315,7 @@ mod simd {
         }
     }
 
-    #[inline(always)]
+    #[inline(never)]
     pub fn horiz_smooth(app_row: &[u32], app_x: &[u16], app_w: &[u8], left: usize, right: usize, out: &mut [u32]) {
         let n = right - left;
         let mut i = 0usize;
@@ -365,7 +364,7 @@ mod simd {
         }
     }
 
-    #[inline(always)]
+    #[inline(never)]
     pub fn blend_cover(dst: &mut [u32], app_px: &[u32], face_px: &[u32], fw: u32, inv: u32, plain: u32, tone: u32) {
         let n = dst.len();
         let mut i = 0usize;
@@ -524,6 +523,7 @@ impl Behind {
 
     /// `home_span`, of Home made smaller: nearest pixels dimmed on load into L1-hot `self.row`
     /// and copied in contiguous runs into write-only `row`, with the hole filled pre-dimmed.
+    #[inline(never)]
     fn span<F: Frame + ?Sized>(&mut self, home: &F, row: &mut [u32], y: usize, x0: usize, x1: usize, keep: u32, hole: Option<(Rect, u32)>) {
         if x0 >= x1 {
             return;
@@ -587,7 +587,7 @@ pub fn behind_row<F: Frame + ?Sized>(home: &F, plan: &Plan, y: usize, row: &mut 
 
 /// Home's row `y` from `x0` to `x1` into `row`, with `keep` of its light, and the hole's span of
 /// it filled with the ground (already dimmed).
-#[inline(always)]
+#[inline(never)]
 fn home_span<F: Frame + ?Sized>(home: &F, row: &mut [u32], y: usize, x0: usize, x1: usize, keep: u32, hole: Option<(Rect, u32)>) {
     if x0 >= x1 {
         return;
@@ -645,6 +645,50 @@ pub fn draw<A: Frame + ?Sized, B: Frame + ?Sized>(
 
 /// Draw one frame into `dst` (W x H), optionally restricted to dirty rectangle `clip`.
 // (Its scratch rows are kept out of the caller's frame: never inlined.)
+#[cfg(small_catalog)]
+#[inline(never)]
+pub fn draw_clipped<A: Frame + ?Sized, B: Frame + ?Sized>(
+    dst: &mut [u32],
+    plan: &Plan,
+    clip: Option<Rect>,
+    app: Option<&A>,
+    home: &B,
+    _small: Option<&[u32]>,
+    _face_row: impl Fn(i32) -> i32,
+) {
+    let (wi, hi) = (W as i32, H as i32);
+    let (cy0, cy1) = match clip {
+        Some(c) => (c.y.max(plan.band as i32).clamp(0, hi), (c.y + c.h).clamp(0, hi)),
+        None => (plan.band as i32, hi),
+    };
+    let r = plan.rect;
+    let keep = plan.keep.min(32);
+    let hole = plan.hole.map(|(h, g)| (h, dim(g, keep)));
+    let start = r.x.clamp(0, wi) as usize;
+    let end = (r.x + r.w).clamp(start as i32, wi) as usize;
+    let rw = r.w.max(1);
+    let mut app_row = [0u32; W];
+    for y in cy0..cy1 {
+        let row = &mut dst[y as usize * W..(y as usize + 1) * W];
+        if !plan.over {
+            home_span(home, row, y as usize, 0, W, keep, hole);
+        }
+        if y >= r.y && y < r.y + r.h && start < end {
+            if let Some(app) = app {
+                let sy = ((y - r.y) * wi / rw).clamp(0, hi - 1) as usize;
+                app.read(sy, 0, &mut app_row);
+                for x in start..end {
+                    let sx = ((x as i32 - r.x) * wi / rw).clamp(0, wi - 1) as usize;
+                    row[x] = app_row[sx];
+                }
+            }
+        }
+    }
+}
+
+/// Draw one frame into `dst` (W x H), optionally restricted to dirty rectangle `clip`.
+// (Its scratch rows are kept out of the caller's frame: never inlined.)
+#[cfg(not(small_catalog))]
 #[inline(never)]
 pub fn draw_clipped<A: Frame + ?Sized, B: Frame + ?Sized>(
     dst: &mut [u32],
