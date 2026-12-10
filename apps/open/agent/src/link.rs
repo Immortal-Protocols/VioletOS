@@ -3,9 +3,56 @@
 //! from 1 to 30 seconds, until the app drops its sender.
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
-use std::sync::mpsc::{Receiver, Sender, TryRecvError};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, SendError, Sender, TryRecvError};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+
+/// Relay sender with an atomic in-flight/queued message counter so background
+/// telemetry (Shield) can apply backpressure and never starve interactive
+/// control, voice, or VioletGlass requests behind a multi-minute relay backlog.
+pub struct Outbox {
+    tx: Sender<Vec<u8>>,
+    queued: Arc<AtomicUsize>,
+}
+
+impl Outbox {
+    pub fn send(&self, m: Vec<u8>) -> Result<(), SendError<Vec<u8>>> {
+        let count = !m.is_empty();
+        if count {
+            self.queued.fetch_add(1, Ordering::Relaxed);
+        }
+        match self.tx.send(m) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if count {
+                    self.queued.fetch_sub(1, Ordering::Relaxed);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    pub fn queued(&self) -> usize {
+        self.queued.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub fn from_sender(tx: Sender<Vec<u8>>) -> Self {
+        Self { tx, queued: Arc::new(AtomicUsize::new(0)) }
+    }
+}
+
+fn dec_queued(queued: &AtomicUsize, n: usize) {
+    let mut cur = queued.load(Ordering::Relaxed);
+    loop {
+        let next = cur.saturating_sub(n);
+        match queued.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(observed) => cur = observed,
+        }
+    }
+}
 
 pub enum Net {
     /// Connected to the relay (not yet to the peer).
@@ -210,7 +257,7 @@ impl Frames {
 }
 
 /// One connection, until it fails or the app hangs up (Ok).
-fn session(url: &str, path: &str, events: &Sender<Net>, outgoing: &Receiver<Vec<u8>>) -> io::Result<()> {
+fn session(url: &str, path: &str, events: &Sender<Net>, outgoing: &Receiver<Vec<u8>>, queued: &AtomicUsize) -> io::Result<()> {
     let mut s = connect(url, path)?;
     set_timeout(&s, Duration::from_millis(10));
     if events.send(Net::Connected).is_err() {
@@ -246,15 +293,21 @@ fn session(url: &str, path: &str, events: &Sender<Net>, outgoing: &Receiver<Vec<
             Err(e) => return Err(e),
         }
         let mut wrote = false;
+        let mut drained = 0usize;
         loop {
             match outgoing.try_recv() {
                 Ok(m) if m.is_empty() => continue,
                 Ok(m) => {
-                    s.write_all(&frame(2, &m))?;
+                    drained += 1;
+                    if let Err(e) = s.write_all(&frame(2, &m)) {
+                        dec_queued(queued, drained);
+                        return Err(e);
+                    }
                     wrote = true;
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
+                    dec_queued(queued, drained);
                     let _ = s.write_all(&frame(8, &[]));
                     return Ok(());
                 }
@@ -266,7 +319,11 @@ fn session(url: &str, path: &str, events: &Sender<Net>, outgoing: &Receiver<Vec<
             wrote = true;
         }
         if wrote {
-            s.flush()?;
+            let flush_res = s.flush();
+            dec_queued(queued, drained);
+            flush_res?;
+        } else if drained > 0 {
+            dec_queued(queued, drained);
         }
         if heard.elapsed() > Duration::from_secs(60) {
             return Err(io::Error::other("relay went quiet"));
@@ -374,7 +431,7 @@ const BATCH: Duration = Duration::from_millis(20);
 /// The relay over plain HTTP, for proxies that refuse WebSockets (a Chariot's):
 /// messages go up in POSTs, one at a time with what queued meanwhile, and come down in GETs the relay
 /// holds for up to 8 seconds, on a thread of their own.
-fn poll_session(url: &str, room: &str, role: &str, events: &Sender<Net>, outgoing: &Receiver<Vec<u8>>) -> io::Result<()> {
+fn poll_session(url: &str, room: &str, role: &str, events: &Sender<Net>, outgoing: &Receiver<Vec<u8>>, queued: &AtomicUsize) -> io::Result<()> {
     let id = crate::secure::hex(&crate::secure::random::<8>());
     let send_path = format!("/v1/send/{room}?role={role}&id={id}");
     let recv_path = format!("/v1/recv/{room}?role={role}&id={id}");
@@ -442,15 +499,17 @@ fn poll_session(url: &str, room: &str, role: &str, events: &Sender<Net>, outgoin
             Err(_) => break Ok(()),
         };
         let mut batch = Vec::new();
-        let add = |b: &mut Vec<u8>, m: &[u8]| {
+        let mut batch_msgs = 0usize;
+        let add = |b: &mut Vec<u8>, count: &mut usize, m: &[u8]| {
             if m.is_empty() {
                 return;
             }
+            *count += 1;
             b.push(2);
             b.extend_from_slice(&(m.len() as u32).to_be_bytes());
             b.extend_from_slice(m);
         };
-        add(&mut batch, &first);
+        add(&mut batch, &mut batch_msgs, &first);
         // Everything queued while the last POST was out, and what follows within
         // 20 ms (a play report after a microphone chunk). No longer: a Chariot
         // already costs about a second a request, and one POST is out at a time,
@@ -459,7 +518,7 @@ fn poll_session(url: &str, room: &str, role: &str, events: &Sender<Net>, outgoin
         let until = Instant::now() + BATCH;
         while batch.len() < 256 << 10 {
             match outgoing.recv_timeout(until.saturating_duration_since(Instant::now())) {
-                Ok(m) => add(&mut batch, &m),
+                Ok(m) => add(&mut batch, &mut batch_msgs, &m),
                 Err(_) => break,
             }
         }
@@ -480,6 +539,7 @@ fn poll_session(url: &str, room: &str, role: &str, events: &Sender<Net>, outgoin
             println!("agent: relay: {e}; again");
             std::thread::sleep(Duration::from_millis(300 * tries));
         };
+        dec_queued(queued, batch_msgs);
         if let Err(e) = sent {
             break Err(e);
         }
@@ -489,8 +549,10 @@ fn poll_session(url: &str, room: &str, role: &str, events: &Sender<Net>, outgoin
 }
 
 /// Keep a connection to `url` for `room` as `role` until the returned sender is dropped.
-pub fn spawn(url: String, room: [u8; 16], role: &'static str, events: Sender<Net>) -> Sender<Vec<u8>> {
+pub fn spawn(url: String, room: [u8; 16], role: &'static str, events: Sender<Net>) -> Outbox {
     let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let queued = Arc::new(AtomicUsize::new(0));
+    let queued_bg = Arc::clone(&queued);
     std::thread::spawn(move || {
         let path = format!("/v1/pipe/{}?role={role}", crate::secure::hex(&room));
         let mut wait = Duration::from_secs(1);
@@ -498,9 +560,9 @@ pub fn spawn(url: String, room: [u8; 16], role: &'static str, events: Sender<Net
         loop {
             let started = Instant::now();
             let r = if polling {
-                poll_session(&url, &crate::secure::hex(&room), role, &events, &rx)
+                poll_session(&url, &crate::secure::hex(&room), role, &events, &rx, &queued_bg)
             } else {
-                session(&url, &path, &events, &rx)
+                session(&url, &path, &events, &rx, &queued_bg)
             };
             let net_down = match r {
                 Ok(()) => return,
@@ -532,7 +594,7 @@ pub fn spawn(url: String, room: [u8; 16], role: &'static str, events: Sender<Net
                         nudged = true;
                         break;
                     }
-                    Ok(_) => {} // nothing to send to while offline
+                    Ok(_) => dec_queued(&queued_bg, 1), // nothing to send to while offline
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                     Err(_) => return,
                 }
@@ -546,7 +608,7 @@ pub fn spawn(url: String, room: [u8; 16], role: &'static str, events: Sender<Net
             };
         }
     });
-    tx
+    Outbox { tx, queued }
 }
 
 #[cfg(test)]
@@ -566,6 +628,24 @@ mod tests {
         assert!(f.next().is_none());
         f.buf.extend_from_slice(b"hi");
         assert_eq!(f.next().unwrap(), (1, b"hi".to_vec()));
+    }
+    #[test]
+    fn outbox_tracks_queued_depth_and_ignores_nudges() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let out = Outbox::from_sender(tx);
+        assert_eq!(out.queued(), 0);
+        out.send(Vec::new()).unwrap();
+        assert_eq!(out.queued(), 0);
+        out.send(b"one".to_vec()).unwrap();
+        out.send(b"two".to_vec()).unwrap();
+        assert_eq!(out.queued(), 2);
+        dec_queued(&out.queued, 1);
+        assert_eq!(out.queued(), 1);
+        dec_queued(&out.queued, 5);
+        assert_eq!(out.queued(), 0);
+        drop(rx);
+        assert!(out.send(b"dropped".to_vec()).is_err());
+        assert_eq!(out.queued(), 0);
     }
 }
 
