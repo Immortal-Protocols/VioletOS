@@ -2162,10 +2162,15 @@ fn main() {
                                     let _ = violet::sys("open /apps/settings");
                                 }
                             }
-                            Some(update_card::Banner::Available(v)) => {
+                            Some(update_card::Banner::Available(v)) | Some(update_card::Banner::Failed(v)) => {
                                 println!("home: update available -> starting in-place OTA v{v}");
                                 update_card::start_in_place_update(v);
-                                take_update(&mut home, &mut s, Some(update_card::Banner::Downloading { version: v, pct: 0 }));
+                                if take_update(&mut home, &mut s, Some(update_card::Banner::Starting(v))) {
+                                    drop_still(&mut flat, &mut stage);
+                                    landing = None;
+                                }
+                                s.pressed = None;
+                                draw(&mut c, &mut s, &home, &glance, &mut screen);
                             }
                             _ => {
                                 // Downloading or verifying in place: stay right on Home.
