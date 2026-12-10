@@ -7,7 +7,7 @@
 use crate::display::{Hardware, CLASSIC_W, PIXELS, TAIL_WORDS};
 use crate::protocol::*;
 use crate::scene::{Rect, H, W};
-use crate::server::{self, vfsproto, Board, Display, OPEN, RUNTIME_BADGE};
+use crate::server::{self, vfsproto, Board, Display, FpState, OPEN, RUNTIME_BADGE};
 use crate::trusted::{self, kdf, Mode, BAND_H};
 use crate::ui;
 use std::collections::VecDeque;
@@ -72,6 +72,7 @@ struct Phone {
     row_gen: Vec<u32>,
     /// (9 Dec) The backlight levels Display asked the board for, in order (`set_brightness`).
     lit: Vec<u8>,
+    fp: Option<FpState>,
 }
 
 /// A panel that scans scanout top to bottom LINES lines a frame (the last 40 blanking), and
@@ -128,6 +129,7 @@ impl Phone {
             panel: None,
             gen: 0,
             row_gen: vec![0; H as usize],
+            fp: None,
         }
     }
     /// A panel scanning from now, writes costing `px_ns` a pixel.
@@ -338,6 +340,9 @@ impl Board for Phone {
     }
     fn kdf_iterations(&mut self) -> u32 {
         N
+    }
+    fn fp_state(&mut self) -> Option<FpState> {
+        self.fp
     }
 }
 
@@ -3489,4 +3494,96 @@ fn with_the_liquid_edge_the_droplet_comes_out_without_going_back_and_its_dots_ar
         let seen = (540..660).flat_map(|y| (640..W).map(move |x| (x, y))).filter(|&(x, y)| p.pixel(x, y) == ink).count();
         assert!(seen > 6, "studio {studio}: its dots in {ink:x}: {seen}");
     }
+}
+
+#[test]
+fn fingerprint_unlock_respects_cold_boot_lockout_and_enable_toggle() {
+    const FP_MAGIC: u32 = 0x3130_5046;
+    const FP_IDENTIFY: u32 = 4;
+    const FP_MATCH: u32 = 4;
+    const FP_NOMATCH: u32 = 5;
+
+    let (mut d, mut p) = phone(Some("2468"));
+    p.ring_live = true;
+    // 1. Cold boot with passcode set (volume still unopened): match MUST NOT unlock, SCREEN_FP is DENIED.
+    assert_eq!(mode(&mut d, &mut p), Mode::Lock);
+    assert_eq!(call(&mut d, &mut p, Message::new(EXECUTE, SCREEN_FP, 1)).op, DENIED);
+    p.fp = Some(FpState { magic: FP_MAGIC, enrolled_cnt: 1, op_kind: FP_IDENTIFY, op_status: FP_MATCH, last_id: 1, event_seq: 1 });
+    p.now += 50_000_000;
+    d.tick(&mut p);
+    assert_eq!(mode(&mut d, &mut p), Mode::Lock, "cold boot requires passcode first");
+
+    // 2. Enter passcode once to open volume.
+    for c in "2468".bytes() {
+        ring_key(&mut d, &mut p, (c - b'1') as usize);
+    }
+    ring_key(&mut d, &mut p, 11);
+    for _ in 0..100 {
+        if d.state(&mut p) & ST_CHECKING == 0 {
+            break;
+        }
+        p.now += 8_000_000;
+        d.tick(&mut p);
+    }
+    assert_eq!(mode(&mut d, &mut p), Mode::App);
+
+    // 3. While unlocked, Settings enables fingerprint unlock (`SCREEN_FP(1)`).
+    let r = call(&mut d, &mut p, Message::new(EXECUTE, SCREEN_FP, 1));
+    assert_eq!(r.op, OK);
+    assert_eq!(r.arg, 1);
+
+    // Pre-lock match (same event_seq=1) is already consumed before lock; locking via SCREEN_LOCK ignores it!
+    let l = call(&mut d, &mut p, Message::new(EXECUTE, SCREEN_LOCK, 0));
+    assert_eq!(l.arg, 1);
+    assert_eq!(mode(&mut d, &mut p), Mode::Lock);
+    assert_eq!(d.next_tick_ms(p.now, true), Some(50), "fast 50ms FP polling when locked and armed");
+    p.now += 50_000_000;
+    d.tick(&mut p);
+    assert_eq!(mode(&mut d, &mut p), Mode::Lock, "stale match from before lock must not unlock");
+
+    // 4. Five non-matches trigger lockout (`ST_FP_LOCKOUT`); then even a match is ignored until passcode.
+    for seq in 2..=6u32 {
+        p.fp = Some(FpState { magic: FP_MAGIC, enrolled_cnt: 1, op_kind: FP_IDENTIFY, op_status: FP_NOMATCH, last_id: 0, event_seq: seq });
+        p.now += 50_000_000;
+        d.tick(&mut p);
+        assert_eq!(mode(&mut d, &mut p), Mode::Lock);
+    }
+    assert_ne!(d.state(&mut p) & ST_FP_LOCKOUT, 0);
+    p.fp = Some(FpState { magic: FP_MAGIC, enrolled_cnt: 1, op_kind: FP_IDENTIFY, op_status: FP_MATCH, last_id: 1, event_seq: 7 });
+    p.now += 50_000_000;
+    d.tick(&mut p);
+    assert_eq!(mode(&mut d, &mut p), Mode::Lock, "locked out after 5 failures");
+
+    // Passcode clears lockout.
+    for c in "2468".bytes() {
+        ring_key(&mut d, &mut p, (c - b'1') as usize);
+    }
+    ring_key(&mut d, &mut p, 11);
+    for _ in 0..100 {
+        if d.state(&mut p) & ST_CHECKING == 0 {
+            break;
+        }
+        p.now += 8_000_000;
+        d.tick(&mut p);
+    }
+    assert_eq!(mode(&mut d, &mut p), Mode::App);
+    assert_eq!(d.state(&mut p) & ST_FP_LOCKOUT, 0);
+
+    // 5. Lock again -> fresh match now unlocks immediately!
+    call(&mut d, &mut p, Message::new(EXECUTE, SCREEN_LOCK, 0));
+    assert_eq!(mode(&mut d, &mut p), Mode::Lock);
+    p.fp = Some(FpState { magic: FP_MAGIC, enrolled_cnt: 1, op_kind: FP_IDENTIFY, op_status: FP_MATCH, last_id: 1, event_seq: 8 });
+    p.now += 50_000_000;
+    d.tick(&mut p);
+    assert_eq!(mode(&mut d, &mut p), Mode::App, "fresh biometric match unlocks opened device");
+    assert_eq!(d.state(&mut p) & ST_LOCKED, 0);
+
+    // 6. Disable FP unlock (`SCREEN_FP(0)`) and lock -> match must NOT unlock.
+    assert_eq!(call(&mut d, &mut p, Message::new(EXECUTE, SCREEN_FP, 0)).op, OK);
+    call(&mut d, &mut p, Message::new(EXECUTE, SCREEN_LOCK, 0));
+    assert_eq!(mode(&mut d, &mut p), Mode::Lock);
+    p.fp = Some(FpState { magic: FP_MAGIC, enrolled_cnt: 1, op_kind: FP_IDENTIFY, op_status: FP_MATCH, last_id: 1, event_seq: 9 });
+    p.now += 50_000_000;
+    d.tick(&mut p);
+    assert_eq!(mode(&mut d, &mut p), Mode::Lock, "disabled fingerprint unlock refuses match");
 }

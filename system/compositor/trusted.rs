@@ -510,6 +510,17 @@ impl Pass {
         true
     }
 
+    /// Unlock on verified biometric match (only once the volume has already
+    /// been opened by passcode since boot and no passcode check/entry runs).
+    pub fn biometric_unlock(&mut self) -> bool {
+        if !self.locked || !self.opened || self.step != Some(Step::Unlock) || self.job.is_some() {
+            return false;
+        }
+        self.end();
+        self.locked = false;
+        true
+    }
+
     fn end(&mut self) {
         self.step = None;
         self.job = None;

@@ -51,7 +51,26 @@ const VOICE_TAP_SLOP_SQ: i32 = 48 * 48;
 /// voice glow is animating.
 const COVERED_SAMPLE_MS: u32 = 16;
 const COVERED_RING_MS: u32 = 250;
+const FP_POLL_MS: u32 = 50;
 const CHECKING_MS: u32 = 8;
+
+const FP_MAGIC: u32 = 0x3130_5046;
+const FP_CMD_IDENTIFY: u32 = 4;
+const FP_OS_MATCH: u32 = 4;
+const FP_OS_NOMATCH: u32 = 5;
+const FP_OS_BAD_QUALITY: u32 = 6;
+const FP_MAX_FAILURES: u32 = 5;
+
+/// Snapshot of the Fingerprint service's read-only status page.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct FpState {
+    pub magic: u32,
+    pub enrolled_cnt: u32,
+    pub op_kind: u32,
+    pub op_status: u32,
+    pub last_id: u32,
+    pub event_seq: u32,
+}
 const VOICE_ANIM_MS: u32 = 50;
 const ISLAND_ANIM_MS: u32 = 16;
 /// A panel frame (60 Hz) until the beam says otherwise (Board::scan_line).
@@ -190,6 +209,10 @@ pub trait Board: Hardware {
     /// board can read it (services/display/process.rs). Display then writes the rows the beam
     /// has just passed, never the rows it is about to scan; None: as before, whenever asked.
     fn scan_line(&mut self) -> Option<(u32, u32)> {
+        None
+    }
+    /// Latest read-only snapshot from the Fingerprint service (None if not mapped).
+    fn fp_state(&mut self) -> Option<FpState> {
         None
     }
 }
@@ -708,6 +731,13 @@ pub struct Display {
     /// Ephemeral user-authorized screen share grant bound to a foreground pid.
     screen_share: Option<ScreenShare>,
     snapshot: Snapshot,
+    /// Biometric unlock state (user toggle persisted in Settings, enabled when unlocked).
+    fp_unlock: bool,
+    fp_available: bool,
+    fp_was_locked: bool,
+    fp_seen_seq: u32,
+    fp_failures: u32,
+    fp_note: &'static str,
 }
 
 impl Display {
@@ -789,6 +819,12 @@ impl Display {
             brightness: 100,
             screen_share: None,
             snapshot: Snapshot { id: 0, until: 0, state: SnapshotState::Idle, offset: 0, armed: false, mode: Mode::App, front: 0, requester: 0, grant_prompt: false },
+            fp_unlock: false,
+            fp_available: false,
+            fp_was_locked: false,
+            fp_seen_seq: 0,
+            fp_failures: 0,
+            fp_note: "",
         }
     }
 
@@ -1076,7 +1112,19 @@ impl Display {
                 let mut r = Message::result(0);
                 r.arg = self.ui.pass.lock() as u32;
                 self.revoke_screen_share(true);
+                self.check_fp(hw, now);
                 r
+            }
+            SCREEN_FP => {
+                if self.ui.pass.locked || self.ui.pass.step.is_some() {
+                    Message::error(DENIED)
+                } else {
+                    self.fp_unlock = m.value != 0;
+                    self.fp_failures = 0;
+                    self.fp_note = "";
+                    self.dirty |= self.ui.mode() == Mode::Lock;
+                    Message::result(0).with_arg(self.fp_unlock as u32)
+                }
             }
             SCREEN_LIP => self.lip(&m, now),
             SCREEN_BRIGHTNESS => {
@@ -1148,6 +1196,7 @@ impl Display {
             | (p.busy() as u32) * ST_CHECKING
             | (self.client_multi() as u32) * ST_MULTI
             | (self.screen_share.is_some() as u32) * ST_SCREEN_SHARE
+            | ((self.fp_failures >= FP_MAX_FAILURES) as u32) * ST_FP_LOCKOUT
     }
 
     /// A finger is down, as the Open Runtime may know it: only while nothing
@@ -1187,6 +1236,7 @@ impl Display {
             self.system_touches(hw, now);
         }
         self.work(hw, now);
+        self.check_fp(hw, now);
         self.comp.frame_done(hw, true);
         self.settle(hw, now);
         hw.scanout_commit();
@@ -1233,7 +1283,8 @@ impl Display {
             at(super::display::FLIP_LATE_MS);
         }
         if covered {
-            at(if ring { COVERED_RING_MS } else { COVERED_SAMPLE_MS });
+            let poll = if self.fp_armed(now) { FP_POLL_MS } else { COVERED_RING_MS };
+            at(if ring { poll } else { COVERED_SAMPLE_MS.min(poll) });
             // Studio's question coming in: back at the next panel frame (or when the beam lets it)
             if self.ask_ns != 0 {
                 let next = if self.print_at > now { self.print_at } else { self.ask_drawn + self.pace.period };
@@ -1807,6 +1858,88 @@ impl Display {
         self.apply(acts);
     }
 
+    /// True while lock-screen biometric unlock is actively armed for polling.
+    fn fp_armed(&self, now: u64) -> bool {
+        self.ui.pass.locked
+            && self.ui.pass.opened
+            && self.ui.pass.step == Some(trusted::Step::Unlock)
+            && !self.off
+            && self.fp_unlock
+            && self.fp_available
+            && self.fp_failures < FP_MAX_FAILURES
+            && self.ui.pass.not_before <= now
+            && !self.ui.pass.busy()
+    }
+
+    /// Observe Fingerprint service's read-only status page and unlock on a fresh match
+    /// once the volume is already open from a prior passcode entry since boot.
+    fn check_fp(&mut self, hw: &mut impl Board, now: u64) {
+        let locked = self.ui.pass.locked && self.ui.pass.step == Some(trusted::Step::Unlock);
+        if locked != self.fp_was_locked {
+            self.fp_was_locked = locked;
+            self.fp_failures = 0;
+            self.fp_note = "";
+            if let Some(fp) = hw.fp_state() {
+                self.fp_seen_seq = fp.event_seq;
+            }
+        }
+        let Some(fp) = hw.fp_state() else {
+            self.fp_available = false;
+            return;
+        };
+        if fp.magic != FP_MAGIC {
+            self.fp_available = false;
+            return;
+        }
+        self.fp_available = fp.enrolled_cnt > 0;
+        if !locked || self.off || !self.fp_unlock || !self.ui.pass.opened || !self.fp_available || self.ui.pass.busy() || self.ui.pass.not_before > now || self.fp_failures >= FP_MAX_FAILURES {
+            self.fp_seen_seq = fp.event_seq;
+            let want = if locked && !self.ui.pass.opened && self.fp_unlock && self.fp_available {
+                "PASSCODE REQUIRED"
+            } else if locked && self.fp_failures >= FP_MAX_FAILURES {
+                "USE PASSCODE"
+            } else {
+                ""
+            };
+            if self.fp_note != want && (want.is_empty() || self.fp_note.is_empty() || self.fp_note == "TOUCH SENSOR TO UNLOCK" || self.fp_note == "TRY AGAIN" || self.fp_note == "TOUCH SENSOR FIRMLY") {
+                self.fp_note = want;
+                self.dirty |= locked;
+            }
+            return;
+        }
+        if self.fp_note.is_empty() && self.ui.mode() == Mode::Lock {
+            self.fp_note = "TOUCH SENSOR TO UNLOCK";
+            self.dirty = true;
+        }
+        if fp.event_seq == self.fp_seen_seq {
+            return;
+        }
+        self.fp_seen_seq = fp.event_seq;
+        if fp.op_kind != FP_CMD_IDENTIFY {
+            return;
+        }
+        match fp.op_status {
+            FP_OS_MATCH if fp.last_id != 0 => {
+                if self.ui.pass.biometric_unlock() {
+                    self.fp_failures = 0;
+                    self.fp_was_locked = false;
+                    self.fp_note = "";
+                    self.dirty = true;
+                }
+            }
+            FP_OS_NOMATCH => {
+                self.fp_failures = self.fp_failures.saturating_add(1);
+                self.fp_note = if self.fp_failures >= FP_MAX_FAILURES { "USE PASSCODE" } else { "TRY AGAIN" };
+                self.dirty = true;
+            }
+            FP_OS_BAD_QUALITY => {
+                self.fp_note = "TOUCH SENSOR FIRMLY";
+                self.dirty = true;
+            }
+            _ => {}
+        }
+    }
+
     fn apply(&mut self, acts: u8) {
         if acts & trusted::CHANGED != 0 {
             self.events |= EV_CHANGED;
@@ -1822,6 +1955,7 @@ impl Display {
     /// After every request: overlays coming and going (covering the client
     /// or giving its rows back), an answered prompt, and the drawing.
     fn settle<B: Board>(&mut self, hw: &mut B, now: u64) {
+        self.check_fp(hw, now);
         if self.snapshot.state != SnapshotState::Idle && !self.snapshot_valid(now) {
             self.clear_snapshot();
         }
@@ -2833,7 +2967,7 @@ impl Display {
                     // (Studio's scrim lies over the band's rows too: ui.rs `lay_scrim`)
                     if studio { (0, H) } else if was_clear { (BAND_H, H) } else { (trusted::PROMPT_Y, trusted::PROMPT_Y + trusted::PROMPT_H) }
                 } else {
-                    ui::overlay(&mut pen, &self.ui, mode, self.wait, self.counts.0, self.counts.1);
+                    ui::overlay(&mut pen, &self.ui, mode, self.wait, self.counts.0, self.counts.1, self.fp_note);
                     (BAND_H, H)
                 }
             };

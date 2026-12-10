@@ -1,2 +1,0 @@
-# Finger ID interactive biometric & capacitive sensor button test app.
-caps: biometrics

@@ -514,6 +514,14 @@ fn sys_command_table() {
     assert!(may("set", Some("time.city"), &front).is_ok());
     assert!(may("set", Some("relay"), &front).is_err());
     assert!(may("set", Some("relay"), &usb).is_ok() && may("set", Some("stun"), &system).is_ok());
+    // Biometric unlock toggle: only Settings in front while unlocked, or USB.
+    assert!(may("set", Some("fp.unlock"), &settings).is_ok());
+    assert!(may("set", Some("fp.unlock"), &usb).is_ok());
+    assert!(may("set", Some("fp.unlock"), &app).is_err());
+    assert!(may("set", Some("fp.unlock"), &front).is_err());
+    assert!(may("set", Some("fp.unlock"), &home).is_err());
+    assert!(may("set", Some("fp.unlock"), &Caller { locked: true, ..settings }).is_err());
+    assert!(may("set", Some("fp.unlock"), &Caller { front: false, ..settings }).is_err());
     // The passcode: anyone may ask whether one is set; only Settings in front changes it.
     assert!(may("passcode", None, &app).is_ok());
     assert!(may("passcode", Some("set"), &front).is_err());

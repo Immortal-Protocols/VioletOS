@@ -132,6 +132,14 @@ settings_open("Applications")
 until("Agent Apps opens", lambda: "settings: AgentApps" in everything())
 time.sleep(1.5)
 back_to_menu("back on the menu once more")
+settings_open("Passcode")
+time.sleep(0.6)
+tap(360, 700)  # Fingerprint row (apps/open/settings/src/faceplate.rs Page::Passcode)
+until("Fingerprint opens", lambda: "settings: Fingerprint" in everything(), 15)
+time.sleep(0.5)
+back()
+time.sleep(0.6)
+back_to_menu("back on the menu from Passcode")
 leave_to_home(swipe_home)
 time.sleep(1)
 if "music" in HOME_ICONS:
@@ -174,6 +182,8 @@ with TemporaryDirectory() as tmp:
         run.IMAGES[ARCH] = image
     cpio = (original / "initfs.cpio").read_bytes()
     apps = home_grid.fresh_phone_apps(cpio)
+    if "fingerid" in apps or "fingerid" in home_grid.manifests(cpio):
+        raise SystemExit("fingerid must not ship as a standalone app (integrated into Settings)")
     viewer.write_text(home_grid.viewer(SCRIPT, cpio, apps))
     viewer.chmod(0o755)
     for stage in ("first", "second"):
