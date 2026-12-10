@@ -143,6 +143,12 @@ class TestPerfDeltaAndLogParsing(unittest.TestCase):
         self.assertIn("home_drag_stages", m)
         self.assertIn("stages_line", m["close"])
 
+    def test_diff_log_lines_circular_wrap_with_truncated_head(self) -> None:
+        before = ["old line 1", "home: pull 1", "home: coast 2", "home: shown"]
+        after = ["trunc line 1 tail", "home: coast 2", "home: shown", "home: drag 3"]
+        self.assertEqual(fb.diff_log_lines(before, after), ["home: drag 3"])
+        self.assertEqual(fb.diff_log_lines(before, before), [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -361,6 +361,17 @@ def extract_open_log_lines(status_text: str) -> list[str]:
 
 
 def diff_log_lines(before: list[str], after: list[str]) -> list[str]:
+    if not after:
+        return []
+    if not before:
+        return after
+    # Handle circular open_log ring wraps where after[0] may be a newly truncated head line.
+    max_drop = min(len(after), 16)
+    for drop in range(max_drop):
+        rem = len(after) - drop
+        for k in range(min(len(before), rem), 1, -1):
+            if before[-k:] == after[drop : drop + k]:
+                return after[drop + k :]
     for k in range(min(len(before), len(after)), 0, -1):
         if before[-k:] == after[:k]:
             return after[k:]
