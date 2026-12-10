@@ -156,42 +156,84 @@ enum VdsScripts {
 
       const links = [], inputs = [], reader = [], pendingIds = [];
       const seenReader = new Set();
-      if (body) {
-        const anchors = body.querySelectorAll('a[href]');
-        for (let i = 0; i < anchors.length && links.length < MAX_LINKS; i++) {
-          const a = anchors[i], rc = a.getBoundingClientRect();
-          if (rc.width < 4 || rc.height < 4 || rc.right <= 0 || rc.left >= vw) continue;
-          const dy = rc.top + sy;
-          if (dy + rc.height <= 0 || dy >= totalH) continue;
-          const cs = getComputedStyle(a);
-          if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.05) continue;
-          try {
-            const u = new URL(a.getAttribute('href') || a.href, document.baseURI);
-            if (u.protocol === 'http:' || u.protocol === 'https:') {
-              links.push({ x: r1(Math.max(0, rc.left + sx)), y: r1(Math.max(0, dy)), w: r1(rc.width), h: r1(rc.height), href: u.href.slice(0, 1024) });
-            }
-          } catch (e) {}
+      function isActuallyVisible(el) {
+        let cur = el, depth = 0;
+        while (cur && cur !== docEl && depth < 14) {
+          const cs = getComputedStyle(cur);
+          if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.05) return false;
+          if (cs.pointerEvents === 'none') return false;
+          if (cur !== el && (cs.overflow === 'hidden' || cs.overflow === 'clip' || cs.overflowY === 'hidden' || cs.overflowY === 'clip')) {
+            const pr = cur.getBoundingClientRect();
+            if (pr.width < 2 || pr.height < 2) return false;
+          }
+          const parent = cur.parentElement;
+          if (parent) {
+            cur = parent;
+          } else {
+            const root = cur.getRootNode && cur.getRootNode();
+            cur = (root && root.host) ? root.host : null;
+          }
+          depth++;
         }
+        return true;
+      }
 
-        const fields = body.querySelectorAll('input, textarea');
-        for (let i = 0; i < fields.length && inputs.length < MAX_INPUTS; i++) {
-          const el = fields[i];
-          const rawType = el.tagName === 'TEXTAREA' ? 'textarea' : (el.type || 'text').toLowerCase();
-          if (rawType === 'hidden' || rawType === 'submit' || rawType === 'button' || rawType === 'reset' || rawType === 'checkbox' || rawType === 'radio') continue;
-          const rc = el.getBoundingClientRect();
-          if (rc.width < 16 || rc.height < 12 || rc.right <= 0 || rc.left >= vw) continue;
-          const dy = rc.top + sy;
-          if (dy + rc.height <= 0 || dy >= totalH) continue;
-          const cs = getComputedStyle(el);
-          if (cs.display === 'none' || cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.05) continue;
-          const iid = 'in' + inputs.length;
-          pendingIds.push([el, iid]);
-          const kind = (rawType === 'search' || rawType === 'password' || rawType === 'email' || rawType === 'url' || rawType === 'tel' || rawType === 'number' || rawType === 'textarea') ? rawType : 'text';
-          inputs.push({
-            id: iid, x: r1(Math.max(0, rc.left + sx)), y: r1(Math.max(0, dy)), w: r1(rc.width), h: r1(rc.height),
-            kind: kind, val: rawType === 'password' ? '' : (el.value || '').slice(0, 256), ph: (el.placeholder || '').slice(0, 120)
-          });
-        }
+      if (body) {
+        const collectInteractive = (root, hostBudget) => {
+          if (!root || !root.querySelectorAll) return;
+          if (links.length < MAX_LINKS) {
+            const anchors = root.querySelectorAll('a[href]');
+            for (let i = 0; i < anchors.length && links.length < MAX_LINKS; i++) {
+              const a = anchors[i], rc = a.getBoundingClientRect();
+              if (rc.width < 4 || rc.height < 4 || rc.right <= 0 || rc.left >= vw) continue;
+              const dy = rc.top + sy;
+              if (dy + rc.height <= 0 || dy >= totalH) continue;
+              if (!isActuallyVisible(a)) continue;
+              const x0 = Math.max(0, rc.left + sx);
+              const x1 = Math.min(vw, rc.right + sx);
+              const y0 = Math.max(0, dy);
+              const y1 = Math.min(totalH, dy + rc.height);
+              const lw = x1 - x0, lh = y1 - y0;
+              if (lw < 4 || lh < 4) continue;
+              try {
+                const u = new URL(a.getAttribute('href') || a.href, document.baseURI);
+                if (u.protocol === 'http:' || u.protocol === 'https:') {
+                  links.push({ x: r1(x0), y: r1(y0), w: r1(lw), h: r1(lh), href: u.href.slice(0, 1024) });
+                }
+              } catch (e) {}
+            }
+          }
+
+          if (inputs.length < MAX_INPUTS) {
+            const fields = root.querySelectorAll('input, textarea');
+            for (let i = 0; i < fields.length && inputs.length < MAX_INPUTS; i++) {
+              const el = fields[i];
+              const rawType = el.tagName === 'TEXTAREA' ? 'textarea' : (el.type || 'text').toLowerCase();
+              if (rawType === 'hidden' || rawType === 'submit' || rawType === 'button' || rawType === 'reset' || rawType === 'checkbox' || rawType === 'radio') continue;
+              const rc = el.getBoundingClientRect();
+              if (rc.width < 16 || rc.height < 12 || rc.right <= 0 || rc.left >= vw) continue;
+              const dy = rc.top + sy;
+              if (dy + rc.height <= 0 || dy >= totalH) continue;
+              if (!isActuallyVisible(el)) continue;
+              const iid = 'in' + inputs.length;
+              pendingIds.push([el, iid]);
+              const kind = (rawType === 'search' || rawType === 'password' || rawType === 'email' || rawType === 'url' || rawType === 'tel' || rawType === 'number' || rawType === 'textarea') ? rawType : 'text';
+              inputs.push({
+                id: iid, x: r1(Math.max(0, rc.left + sx)), y: r1(Math.max(0, dy)), w: r1(rc.width), h: r1(rc.height),
+                kind: kind, val: rawType === 'password' ? '' : (el.value || '').slice(0, 256), ph: (el.placeholder || '').slice(0, 120)
+              });
+            }
+          }
+
+          if (hostBudget.left > 0 && (links.length < MAX_LINKS || inputs.length < MAX_INPUTS)) {
+            const all = root.querySelectorAll('*');
+            for (let i = 0; i < all.length && hostBudget.left > 0; i++) {
+              hostBudget.left--;
+              if (all[i].shadowRoot) collectInteractive(all[i].shadowRoot, hostBudget);
+            }
+          }
+        };
+        collectInteractive(body, { left: 1500 });
 
         const blocks = body.querySelectorAll('h1, h2, h3, p, blockquote, li');
         for (let i = 0; i < blocks.length && reader.length < MAX_READER; i++) {
@@ -238,7 +280,31 @@ enum VdsScripts {
         if (bcs.visibility === 'hidden' || parseFloat(bcs.opacity) < 0.05) rootHidden = true;
       }
       if (rootHidden) {
-        return JSON.stringify({ vis_chars: 0, main_chars: 0, main_links: 0, has_prominent_canvas: false, sticky_canvas: false, root_hidden: true });
+        return JSON.stringify({ vis_chars: 0, main_chars: 0, main_links: 0, has_prominent_canvas: false, sticky_canvas: false, root_hidden: true, hero_hidden: false });
+      }
+      const vh = window.innerHeight || 636;
+      function ancestorMinOpacity(el) {
+        let minOp = 1.0, cur = el, depth = 0;
+        while (cur && cur !== htmlEl && depth < 14) {
+          const cs = getComputedStyle(cur);
+          if (cs.display === 'none' || cs.visibility === 'hidden') return -1;
+          const op = parseFloat(cs.opacity);
+          if (op < minOp) minOp = op;
+          cur = cur.parentElement;
+          depth++;
+        }
+        return minOp;
+      }
+      let heroHidden = false;
+      if (body) {
+        const h1s = body.getElementsByTagName('h1');
+        for (let i = 0; i < Math.min(h1s.length, 6); i++) {
+          const h = h1s[i], hr = h.getBoundingClientRect();
+          if (hr.width >= 40 && hr.height >= 16 && hr.top >= 60 && hr.top < vh && (h.textContent || '').trim().length >= 4) {
+            const op = ancestorMinOpacity(h);
+            if (op >= 0 && op < 0.05) { heroHidden = true; break; }
+          }
+        }
       }
       const visChars = (body && body.innerText) ? body.innerText.trim().length : 0;
       let mainChars = 0, mainLinks = 0;
@@ -255,8 +321,7 @@ enum VdsScripts {
           checked++;
           const r = p.getBoundingClientRect();
           if (r.width >= 2 && r.height >= 2 && r.top >= 96 && r.top < 1400) {
-            const cs = getComputedStyle(p);
-            if (cs.display !== 'none' && cs.visibility !== 'hidden' && parseFloat(cs.opacity) >= 0.05) {
+            if (ancestorMinOpacity(p) >= 0.05) {
               mainChars += t.length;
             }
           }
@@ -264,7 +329,7 @@ enum VdsScripts {
         const links = body.getElementsByTagName('a');
         for (let i = 0; i < Math.min(links.length, 200) && mainLinks < 20; i++) {
           const r = links[i].getBoundingClientRect();
-          if (r.width >= 10 && r.height >= 10 && r.top >= 96 && r.top < 1400) mainLinks++;
+          if (r.width >= 10 && r.height >= 10 && r.top >= 96 && r.top < 1400 && ancestorMinOpacity(links[i]) >= 0.05) mainLinks++;
         }
       }
       let hasProminentCanvas = false, stickyCanvas = false;
@@ -281,7 +346,7 @@ enum VdsScripts {
           }
         }
       }
-      return JSON.stringify({ vis_chars: visChars, main_chars: mainChars, main_links: mainLinks, has_prominent_canvas: hasProminentCanvas, sticky_canvas: stickyCanvas, root_hidden: false });
+      return JSON.stringify({ vis_chars: visChars, main_chars: mainChars, main_links: mainLinks, has_prominent_canvas: hasProminentCanvas, sticky_canvas: stickyCanvas, root_hidden: false, hero_hidden: heroHidden });
     })();
     """#
 
@@ -798,13 +863,25 @@ enum VdsScripts {
               });
             }
           }
-          const anchor = el.closest('a[href]');
+          let anchor = null;
+          let cur = el, sdUp = 0;
+          while (cur && !anchor && sdUp < 8) {
+            if (typeof cur.closest === 'function') anchor = cur.closest('a[href]');
+            if (!anchor) {
+              const root = cur.getRootNode && cur.getRootNode();
+              cur = (root && root.host) ? root.host : null;
+              sdUp++;
+            }
+          }
           let likelyNav = false;
           if (anchor) {
             const href = (anchor.getAttribute('href') || '').trim().toLowerCase();
             if (href && !href.startsWith('#') && !href.startsWith('javascript:')) likelyNav = true;
           }
-          const btn = el.closest('button, input');
+          if (!likelyNav && typeof el.closest === 'function' && el.closest('[role="link"]')) {
+            likelyNav = true;
+          }
+          const btn = typeof el.closest === 'function' ? el.closest('button, input') : null;
           if (btn && (btn.type || '').toLowerCase() === 'submit') likelyNav = true;
 
           const common = { bubbles: true, cancelable: true, view: window, clientX: vx, clientY: vy, button: 0 };
@@ -948,6 +1025,12 @@ final class GlassSession: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     private var isNavigating: Bool = false
     private var didFinishCurrentNav: Bool = true
+    private var navGeneration: UInt64 = 0
+    private var loadGeneration: UInt64 = 0
+    private var isClosed: Bool = false
+    private var pendingPolicyCheckCount: Int = 0
+    private var policyCheckWaiters: [() -> Void] = []
+    private var lastInteractionAt: Date = .distantPast
     private var navContinuation: ((Result<Void, GlassSessionError>) -> Void)?
     private var navTimeoutWork: DispatchWorkItem?
     private var earlyCheckWork: DispatchWorkItem?
@@ -988,7 +1071,9 @@ final class GlassSession: NSObject, WKNavigationDelegate, WKUIDelegate {
         config.websiteDataStore = store
         config.defaultWebpagePreferences.preferredContentMode = .mobile
         config.defaultWebpagePreferences.allowsContentJavaScript = true
-        config.preferences.javaScriptCanOpenWindowsAutomatically = false
+        // Allow user-tapped JS window.open() / target="_blank" to reach WKUIDelegate.createWebViewWith,
+        // which strictly gates same-WebView navigation on recent user interaction and never opens popups.
+        config.preferences.javaScriptCanOpenWindowsAutomatically = true
         config.mediaTypesRequiringUserActionForPlayback = []
         config.suppressesIncrementalRendering = false
 
@@ -1081,13 +1166,42 @@ final class GlassSession: NSObject, WKNavigationDelegate, WKUIDelegate {
         }
     }
 
+    func cancelInFlightLoad(reason: String) {
+        loadGeneration &+= 1
+        webView?.stopLoading()
+        earlyCheckWork?.cancel()
+        earlyCheckWork = nil
+        cancelPendingNavigation(with: .navigationFailed(reason))
+        if let pendingOpen = earlyOpenCompletion {
+            earlyOpenCompletion = nil
+            pendingOpen(.failure(.navigationFailed(reason)))
+        }
+        notifyRefreshWaiters()
+        drainPolicyCheckWaiters()
+        let pendingCaptures = captureQueue
+        captureQueue.removeAll()
+        for item in pendingCaptures {
+            item.onCancel?()
+        }
+    }
+
     func teardown() {
+        isClosed = true
+        loadGeneration &+= 1
         cancelPendingNavigation(with: .navigationFailed("Session closed"))
         earlyCheckWork?.cancel()
         earlyCheckWork = nil
-        earlyOpenCompletion = nil
+        if let pendingOpen = earlyOpenCompletion {
+            earlyOpenCompletion = nil
+            pendingOpen(.failure(.navigationFailed("Session closed")))
+        }
         notifyRefreshWaiters()
+        drainPolicyCheckWaiters()
+        let pendingCaptures = captureQueue
         captureQueue.removeAll()
+        for item in pendingCaptures {
+            item.onCancel?()
+        }
         let waiters = inFlightTileWaiters
         inFlightTileWaiters.removeAll()
         for (_, list) in waiters {
@@ -1214,10 +1328,12 @@ final class GlassSession: NSObject, WKNavigationDelegate, WKUIDelegate {
         requestedMode = mode
         lastSSRFError = nil
         didFinishCurrentNav = false
+        loadGeneration &+= 1
+        let openGen = self.loadGeneration
         earlyCheckWork?.cancel()
         earlyCheckWork = nil
 
-        guard let wv = webView else {
+        guard !isClosed, let wv = webView else {
             completion(.failure(.navigationFailed("WebView not initialized")))
             return
         }
@@ -1244,6 +1360,10 @@ final class GlassSession: NSObject, WKNavigationDelegate, WKUIDelegate {
             self.earlyOpenCompletion = nil
             self.earlyCheckWork?.cancel()
             self.earlyCheckWork = nil
+            guard !self.isClosed, self.loadGeneration == openGen else {
+                deliver(.failure(.navigationFailed("Superseded by newer open or close")))
+                return
+            }
             switch navResult {
             case .failure(let err):
                 if case .timeout = err {
@@ -1251,12 +1371,12 @@ final class GlassSession: NSObject, WKNavigationDelegate, WKUIDelegate {
                         deliver(.failure(.ssrfBlocked(ssrf)))
                         return
                     }
-                    self.settleAndExtract(settleMs: 80, settling: false, focusedInput: nil, prewarmTileIdx: 0, completion: deliver)
+                    self.settleAndExtract(settleMs: 80, settling: false, focusedInput: nil, prewarmTileIdx: 0, loadGen: openGen, completion: deliver)
                 } else {
                     deliver(.failure(err))
                 }
             case .success:
-                self.adaptiveOpenSettle(elapsedMs: 0, maxMs: 650, focusedInput: nil, completion: deliver)
+                self.adaptiveOpenSettle(elapsedMs: 0, maxMs: 650, focusedInput: nil, loadGen: openGen, completion: deliver)
             }
         }
         wv.load(req)
@@ -1278,15 +1398,17 @@ final class GlassSession: NSObject, WKNavigationDelegate, WKUIDelegate {
     }
 
     private func attemptEarlyProgressiveExtract(minMainChars: Int, minMainLinks: Int, rescheduleMs: Int?) {
-        guard let deliver = earlyOpenCompletion, !didFinishCurrentNav, let wv = webView else { return }
+        guard !isClosed, let deliver = earlyOpenCompletion, !didFinishCurrentNav, let wv = webView else { return }
+        let openGen = self.loadGeneration
         if let ssrf = lastSSRFError {
             deliver(.failure(.ssrfBlocked(ssrf)))
             return
         }
         wv.evaluateJavaScript(VdsScripts.readinessProbeJS) { [weak self] result, _ in
-            guard let self = self, let deliver = self.earlyOpenCompletion, !self.didFinishCurrentNav else { return }
+            guard let self = self, !self.isClosed, self.loadGeneration == openGen,
+                  let deliver = self.earlyOpenCompletion, !self.didFinishCurrentNav else { return }
             var mainChars = 0, mainLinks = 0
-            var hasCanvas = false, stickyCanvas = false
+            var hasCanvas = false, stickyCanvas = false, rootHidden = false, heroHidden = false
             if let str = result as? String,
                let data = str.data(using: .utf8),
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
@@ -1295,13 +1417,15 @@ final class GlassSession: NSObject, WKNavigationDelegate, WKUIDelegate {
                 mainLinks = obj["main_links"] as? Int ?? 0
                 hasCanvas = obj["has_prominent_canvas"] as? Bool ?? false
                 stickyCanvas = obj["sticky_canvas"] as? Bool ?? false
+                rootHidden = obj["root_hidden"] as? Bool ?? false
+                heroHidden = obj["hero_hidden"] as? Bool ?? false
             }
-            // Wait for didFinish on fixed/sticky <canvas> apps (tellviolet.com), else deliver Tile Frame 1 early!
-            if !(hasCanvas && stickyCanvas) && mainChars >= minMainChars && mainLinks >= minMainLinks {
+            // Wait for didFinish on fixed/sticky <canvas> apps (tellviolet.com) or opacity:0 hero curtains, else deliver Tile Frame 1 early!
+            if !rootHidden && !heroHidden && !(hasCanvas && stickyCanvas) && mainChars >= minMainChars && mainLinks >= minMainLinks {
                 self.earlyOpenCompletion = nil
                 self.earlyCheckWork?.cancel()
                 self.earlyCheckWork = nil
-                self.settleAndExtract(settleMs: 0, settling: !self.didFinishCurrentNav, focusedInput: nil, prewarmTileIdx: 0, completion: deliver)
+                self.settleAndExtract(settleMs: 0, settling: !self.didFinishCurrentNav, focusedInput: nil, prewarmTileIdx: 0, loadGen: openGen, completion: deliver)
             } else if let nextMs = rescheduleMs {
                 self.scheduleEarlyCommitFallback(delayMs: nextMs)
             }
@@ -1677,68 +1801,132 @@ final class GlassSession: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     // MARK: - Universal Tap on Tiles & Canvas
 
+    private static func documentURL(_ url: String) -> String {
+        if let hash = url.firstIndex(of: "#") {
+            return String(url[..<hash])
+        }
+        return url
+    }
+
+    private func waitForPendingPolicyChecks(_ body: @escaping () -> Void) {
+        if pendingPolicyCheckCount == 0 {
+            body()
+        } else {
+            policyCheckWaiters.append(body)
+        }
+    }
+
+    private func drainPolicyCheckWaiters() {
+        let waiters = policyCheckWaiters
+        policyCheckWaiters.removeAll()
+        for w in waiters { w() }
+    }
+
+    private func drainPolicyCheckWaitersIfIdle() {
+        guard pendingPolicyCheckCount == 0 else { return }
+        drainPolicyCheckWaiters()
+    }
+
     func tap(x: Double, y: Double, scrollY: Double?, completion: @escaping (Result<VdsPage, GlassSessionError>) -> Void) {
         lastActivity = Date()
+        lastInteractionAt = Date()
         lastSSRFError = nil
-        guard webView != nil else {
+        guard !isClosed, webView != nil else {
             completion(.failure(.navigationFailed("WebView not initialized")))
             return
         }
 
+        let tapGen = self.loadGeneration
         let effScrollY = scrollY ?? 0.0
         let prewarmIdx = max(0, Int(floor(effScrollY / Double(max(1, self.height)))))
 
         // Serialize tapJS through the per-session capture queue so it never races with an in-flight
         // background Tile prefetch (which temporarily scrolls & hides sticky headers)!
-        enqueueCapture(cancelIfSeqNot: nil) { [weak self] done in
-            guard let self = self, let wv = self.webView else {
+        enqueueCapture(
+            cancelIfSeqNot: nil,
+            onCancel: { completion(.failure(.navigationFailed("Session closed or superseded"))) }
+        ) { [weak self] done in
+            guard let self = self, !self.isClosed, self.loadGeneration == tapGen, let wv = self.webView else {
                 done()
                 completion(.failure(.navigationFailed("WebView not initialized")))
                 return
             }
-            let startNavFlag = self.isNavigating
+            let startNavGen = self.navGeneration
+            let startUrl = wv.url?.absoluteString ?? ""
             wv.evaluateJavaScript(VdsScripts.tapJS(x: x, y: y, scrollY: scrollY)) { [weak self] result, _ in
                 done()
                 guard let self = self else { return }
+                guard !self.isClosed, self.loadGeneration == tapGen else {
+                    completion(.failure(.navigationFailed("Superseded")))
+                    return
+                }
                 var focused: VdsInput? = nil
                 var likelyNav = false
+                var beforeUrl = startUrl
                 if let str = result as? String,
                    let data = str.data(using: .utf8),
                    let parsed = try? JSONDecoder().decode(RawTapResult.self, from: data)
                 {
                     focused = parsed.focused_input
                     likelyNav = parsed.likely_nav ?? false
+                    if !parsed.before_url.isEmpty {
+                        beforeUrl = parsed.before_url
+                    }
                 }
 
                 if focused != nil {
-                    self.runExtraction(settling: false, focusedInput: focused, prewarmTileIdx: prewarmIdx, isInteraction: true, completion: completion)
+                    self.runExtraction(settling: false, focusedInput: focused, prewarmTileIdx: prewarmIdx, isInteraction: true, loadGen: tapGen, completion: completion)
                     return
                 }
 
-                // Give in-place JS menus/drawers/modals 120ms to mount & start transition before finishFiniteTransitions()!
-                let navCheckDelay = likelyNav ? 0.08 : 0.12
+                // Give in-place JS menus/drawers/modals or click-triggered navigations/routers a beat to fire,
+                // then wait for any in-flight async SSRF DNS policy check before deciding whether a nav started!
+                let navCheckDelay = likelyNav ? 0.10 : 0.14
                 DispatchQueue.main.asyncAfter(deadline: .now() + navCheckDelay) { [weak self] in
                     guard let self = self else { return }
-                    if let ssrf = self.lastSSRFError {
-                        completion(.failure(.ssrfBlocked(ssrf)))
-                        return
-                    }
-                    if self.isNavigating && !startNavFlag {
-                        self.beginNavigation(timeoutSeconds: 12.0) { [weak self] navResult in
-                            guard let self = self else { return }
-                            switch navResult {
-                            case .failure(let err):
-                                if case .ssrfBlocked = err {
-                                    completion(.failure(err))
-                                } else {
-                                    self.settleAndExtract(settleMs: 120, settling: false, focusedInput: nil, prewarmTileIdx: 0, completion: completion)
+                    self.waitForPendingPolicyChecks { [weak self] in
+                        guard let self = self else { return }
+                        guard !self.isClosed, self.loadGeneration == tapGen else {
+                            completion(.failure(.navigationFailed("Superseded")))
+                            return
+                        }
+                        if let ssrf = self.lastSSRFError {
+                            completion(.failure(.ssrfBlocked(ssrf)))
+                            return
+                        }
+                        let startedNewNav = (self.navGeneration != startNavGen)
+                        if startedNewNav && self.isNavigating {
+                            self.beginNavigation(timeoutSeconds: 12.0) { [weak self] navResult in
+                                guard let self = self else { return }
+                                guard !self.isClosed, self.loadGeneration == tapGen else {
+                                    completion(.failure(.navigationFailed("Superseded")))
+                                    return
                                 }
-                            case .success:
-                                self.adaptiveOpenSettle(elapsedMs: 0, maxMs: 650, focusedInput: nil, completion: completion)
+                                switch navResult {
+                                case .failure(let err):
+                                    if case .ssrfBlocked = err {
+                                        completion(.failure(err))
+                                    } else {
+                                        self.settleAndExtract(settleMs: 120, settling: false, focusedInput: nil, prewarmTileIdx: 0, loadGen: tapGen, completion: completion)
+                                    }
+                                case .success:
+                                    self.adaptiveOpenSettle(elapsedMs: 0, maxMs: 650, focusedInput: nil, loadGen: tapGen, completion: completion)
+                                }
+                            }
+                        } else if startedNewNav && self.didFinishCurrentNav {
+                            // Fast navigation started AND finished during navCheckDelay -> settle new page from tile 0!
+                            self.adaptiveOpenSettle(elapsedMs: 0, maxMs: 650, focusedInput: nil, loadGen: tapGen, completion: completion)
+                        } else {
+                            let currentUrl = self.webView?.url?.absoluteString ?? ""
+                            let spaRouteChanged = !currentUrl.isEmpty && !beforeUrl.isEmpty &&
+                                Self.documentURL(currentUrl) != Self.documentURL(beforeUrl)
+                            if spaRouteChanged {
+                                // Client-side SPA route change (history.pushState): settle new view & prewarm tile 0!
+                                self.adaptiveOpenSettle(elapsedMs: 0, maxMs: 650, focusedInput: nil, loadGen: tapGen, completion: completion)
+                            } else {
+                                self.runExtraction(settling: false, focusedInput: nil, prewarmTileIdx: prewarmIdx, isInteraction: true, loadGen: tapGen, completion: completion)
                             }
                         }
-                    } else {
-                        self.runExtraction(settling: false, focusedInput: nil, prewarmTileIdx: prewarmIdx, isInteraction: true, completion: completion)
                     }
                 }
             }
@@ -1749,48 +1937,78 @@ final class GlassSession: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     func input(id: String, value: String, submit: Bool, completion: @escaping (Result<VdsPage, GlassSessionError>) -> Void) {
         lastActivity = Date()
+        lastInteractionAt = Date()
         lastSSRFError = nil
-        guard webView != nil else {
+        guard !isClosed, webView != nil else {
             completion(.failure(.navigationFailed("WebView not initialized")))
             return
         }
 
+        let inputGen = self.loadGeneration
         // Serialize inputJS through the per-session capture queue so it never races with Tile prefetch!
-        enqueueCapture(cancelIfSeqNot: nil) { [weak self] done in
-            guard let self = self, let wv = self.webView else {
+        enqueueCapture(
+            cancelIfSeqNot: nil,
+            onCancel: { completion(.failure(.navigationFailed("Session closed or superseded"))) }
+        ) { [weak self] done in
+            guard let self = self, !self.isClosed, self.loadGeneration == inputGen, let wv = self.webView else {
                 done()
                 completion(.failure(.navigationFailed("WebView not initialized")))
                 return
             }
+            let startNavGen = self.navGeneration
+            let startUrl = wv.url?.absoluteString ?? ""
             wv.evaluateJavaScript(VdsScripts.inputJS(id: id, value: value, submit: submit)) { [weak self] _, _ in
                 done()
                 guard let self = self else { return }
-                if !submit {
-                    self.settleAndExtract(settleMs: 0, settling: false, focusedInput: nil, prewarmTileIdx: 0, completion: completion)
+                guard !self.isClosed, self.loadGeneration == inputGen else {
+                    completion(.failure(.navigationFailed("Superseded")))
                     return
                 }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in
+                if !submit {
+                    self.settleAndExtract(settleMs: 0, settling: false, focusedInput: nil, prewarmTileIdx: 0, loadGen: inputGen, completion: completion)
+                    return
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) { [weak self] in
                     guard let self = self else { return }
-                    if let ssrf = self.lastSSRFError {
-                        completion(.failure(.ssrfBlocked(ssrf)))
-                        return
-                    }
-                    if self.isNavigating {
-                        self.beginNavigation(timeoutSeconds: 12.0) { [weak self] navResult in
-                            guard let self = self else { return }
-                            switch navResult {
-                            case .failure(let err):
-                                if case .ssrfBlocked = err {
-                                    completion(.failure(err))
-                                } else {
-                                    self.settleAndExtract(settleMs: 120, settling: false, focusedInput: nil, prewarmTileIdx: 0, completion: completion)
+                    self.waitForPendingPolicyChecks { [weak self] in
+                        guard let self = self else { return }
+                        guard !self.isClosed, self.loadGeneration == inputGen else {
+                            completion(.failure(.navigationFailed("Superseded")))
+                            return
+                        }
+                        if let ssrf = self.lastSSRFError {
+                            completion(.failure(.ssrfBlocked(ssrf)))
+                            return
+                        }
+                        let startedNewNav = (self.navGeneration != startNavGen)
+                        if self.isNavigating && startedNewNav {
+                            self.beginNavigation(timeoutSeconds: 12.0) { [weak self] navResult in
+                                guard let self = self else { return }
+                                guard !self.isClosed, self.loadGeneration == inputGen else {
+                                    completion(.failure(.navigationFailed("Superseded")))
+                                    return
                                 }
-                            case .success:
-                                self.adaptiveOpenSettle(elapsedMs: 0, maxMs: 650, focusedInput: nil, completion: completion)
+                                switch navResult {
+                                case .failure(let err):
+                                    if case .ssrfBlocked = err {
+                                        completion(.failure(err))
+                                    } else {
+                                        self.settleAndExtract(settleMs: 120, settling: false, focusedInput: nil, prewarmTileIdx: 0, loadGen: inputGen, completion: completion)
+                                    }
+                                case .success:
+                                    self.adaptiveOpenSettle(elapsedMs: 0, maxMs: 650, focusedInput: nil, loadGen: inputGen, completion: completion)
+                                }
+                            }
+                        } else if startedNewNav && self.didFinishCurrentNav {
+                            self.adaptiveOpenSettle(elapsedMs: 0, maxMs: 650, focusedInput: nil, loadGen: inputGen, completion: completion)
+                        } else {
+                            let currentUrl = self.webView?.url?.absoluteString ?? ""
+                            if !currentUrl.isEmpty && !startUrl.isEmpty && Self.documentURL(currentUrl) != Self.documentURL(startUrl) {
+                                self.adaptiveOpenSettle(elapsedMs: 0, maxMs: 650, focusedInput: nil, loadGen: inputGen, completion: completion)
+                            } else {
+                                self.settleAndExtract(settleMs: 40, settling: false, focusedInput: nil, prewarmTileIdx: 0, loadGen: inputGen, completion: completion)
                             }
                         }
-                    } else {
-                        self.settleAndExtract(settleMs: 40, settling: false, focusedInput: nil, prewarmTileIdx: 0, completion: completion)
                     }
                 }
             }
@@ -1803,10 +2021,11 @@ final class GlassSession: NSObject, WKNavigationDelegate, WKUIDelegate {
         elapsedMs: Int,
         maxMs: Int,
         focusedInput: VdsInput?,
+        loadGen: UInt64? = nil,
         completion: @escaping (Result<VdsPage, GlassSessionError>) -> Void
     ) {
-        guard let wv = webView else {
-            completion(.failure(.extractionFailed("Session closed during settle")))
+        guard !isClosed, loadGen == nil || self.loadGeneration == loadGen, let wv = webView else {
+            completion(.failure(.extractionFailed("Session closed or superseded during settle")))
             return
         }
         if let ssrf = lastSSRFError {
@@ -1816,8 +2035,12 @@ final class GlassSession: NSObject, WKNavigationDelegate, WKUIDelegate {
 
         wv.evaluateJavaScript(VdsScripts.readinessProbeJS) { [weak self] result, _ in
             guard let self = self else { return }
+            guard !self.isClosed, loadGen == nil || self.loadGeneration == loadGen else {
+                completion(.failure(.extractionFailed("Superseded during settle")))
+                return
+            }
             var visChars = 0, mainChars = 0, mainLinks = 0
-            var hasCanvas = false, stickyCanvas = false, rootHidden = false
+            var hasCanvas = false, stickyCanvas = false, rootHidden = false, heroHidden = false
             if let str = result as? String,
                let data = str.data(using: .utf8),
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
@@ -1828,28 +2051,29 @@ final class GlassSession: NSObject, WKNavigationDelegate, WKUIDelegate {
                 hasCanvas = obj["has_prominent_canvas"] as? Bool ?? false
                 stickyCanvas = obj["sticky_canvas"] as? Bool ?? false
                 rootHidden = obj["root_hidden"] as? Bool ?? false
+                heroHidden = obj["hero_hidden"] as? Bool ?? false
             }
 
             let isCanvasApp = hasCanvas && stickyCanvas
-            let readyTiles = !rootHidden && !isCanvasApp && (mainChars >= 240 || (mainChars >= 100 && mainLinks >= 10))
-            let readyCanvas = !rootHidden && isCanvasApp && elapsedMs >= 240 && visChars >= 12
+            let readyTiles = !rootHidden && !heroHidden && !isCanvasApp && (mainChars >= 240 || (mainChars >= 100 && mainLinks >= 10))
+            let readyCanvas = !rootHidden && !heroHidden && isCanvasApp && elapsedMs >= 240 && visChars >= 12
             if readyTiles || readyCanvas {
-                self.settleAndExtract(settleMs: 0, settling: false, focusedInput: focusedInput, prewarmTileIdx: 0, completion: completion)
+                self.settleAndExtract(settleMs: 0, settling: false, focusedInput: focusedInput, prewarmTileIdx: 0, loadGen: loadGen, completion: completion)
                 return
             }
             // Only when page is a blank SPA root (visChars < 40 && mainLinks == 0, e.g. tesla.com mounting)
-            // OR hidden behind an anti-flicker root opacity curtain (html/body opacity < 0.05, e.g. ford.com),
-            // extend poll up to 2,600ms so we never cache a solid-white Frame 1!
-            let effectiveMaxMs = (rootHidden || (!isCanvasApp && visChars < 40 && mainLinks == 0)) ? 2600 : maxMs
+            // OR hidden behind an anti-flicker root/hero opacity curtain (html/body or above-the-fold h1 ancestor opacity < 0.05),
+            // extend poll up to 2,600ms so we never cache a blank hero Frame 1!
+            let effectiveMaxMs = (rootHidden || heroHidden || (!isCanvasApp && visChars < 40 && mainLinks == 0)) ? 2600 : maxMs
             if elapsedMs >= effectiveMaxMs {
-                let stillHydrating = rootHidden || (!isCanvasApp && !readyTiles)
-                self.settleAndExtract(settleMs: 0, settling: stillHydrating, focusedInput: focusedInput, prewarmTileIdx: 0, completion: completion)
+                let stillHydrating = rootHidden || heroHidden || (!isCanvasApp && !readyTiles)
+                self.settleAndExtract(settleMs: 0, settling: stillHydrating, focusedInput: focusedInput, prewarmTileIdx: 0, loadGen: loadGen, completion: completion)
                 return
             }
 
             let step = (elapsedMs >= maxMs) ? 50 : 40
             DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(step)) { [weak self] in
-                self?.adaptiveOpenSettle(elapsedMs: elapsedMs + step, maxMs: maxMs, focusedInput: focusedInput, completion: completion)
+                self?.adaptiveOpenSettle(elapsedMs: elapsedMs + step, maxMs: maxMs, focusedInput: focusedInput, loadGen: loadGen, completion: completion)
             }
         }
     }
@@ -1859,11 +2083,12 @@ final class GlassSession: NSObject, WKNavigationDelegate, WKUIDelegate {
         settling: Bool,
         focusedInput: VdsInput?,
         prewarmTileIdx: Int,
+        loadGen: UInt64? = nil,
         completion: @escaping (Result<VdsPage, GlassSessionError>) -> Void
     ) {
         let proceed = { [weak self] in
-            guard let self = self, let wv = self.webView else {
-                completion(.failure(.extractionFailed("Session closed during settle")))
+            guard let self = self, !self.isClosed, loadGen == nil || self.loadGeneration == loadGen, let wv = self.webView else {
+                completion(.failure(.extractionFailed("Session closed or superseded during settle")))
                 return
             }
             if let ssrf = self.lastSSRFError {
@@ -1871,7 +2096,7 @@ final class GlassSession: NSObject, WKNavigationDelegate, WKUIDelegate {
                 return
             }
             wv.callAsyncJavaScript("return await \(VdsScripts.waitOneRAFJS);", arguments: [:], in: nil, in: .page) { [weak self] _ in
-                self?.runExtraction(settling: settling, focusedInput: focusedInput, prewarmTileIdx: prewarmTileIdx, completion: completion)
+                self?.runExtraction(settling: settling, focusedInput: focusedInput, prewarmTileIdx: prewarmTileIdx, loadGen: loadGen, completion: completion)
             }
         }
         if settleMs <= 0 {
@@ -1886,15 +2111,20 @@ final class GlassSession: NSObject, WKNavigationDelegate, WKUIDelegate {
         focusedInput: VdsInput?,
         prewarmTileIdx: Int,
         isInteraction: Bool = false,
+        loadGen: UInt64? = nil,
         completion: @escaping (Result<VdsPage, GlassSessionError>) -> Void
     ) {
-        guard let wv = webView else {
-            completion(.failure(.extractionFailed("WebView missing")))
+        guard !isClosed, loadGen == nil || self.loadGeneration == loadGen, let wv = webView else {
+            completion(.failure(.extractionFailed("WebView missing or superseded")))
             return
         }
 
         wv.evaluateJavaScript(VdsScripts.hitMapJS) { [weak self] result, error in
             guard let self = self else { return }
+            guard !self.isClosed, loadGen == nil || self.loadGeneration == loadGen else {
+                completion(.failure(.extractionFailed("Superseded during extraction")))
+                return
+            }
             if let error = error {
                 completion(.failure(.extractionFailed(error.localizedDescription)))
                 return
@@ -1970,14 +2200,25 @@ final class GlassSession: NSObject, WKNavigationDelegate, WKUIDelegate {
             // Tiles mode: pre-warm the visible tile (Tile 0 on open, or current tile on tap) BEFORE returning
             // so the phone's immediate GET /v1/tile hits RAM in <1ms, then prefetch the next tile asynchronously!
             let warmIdx = min(max(0, prewarmTileIdx), tileCount - 1)
-            self.enqueueCapture(cancelIfSeqNot: nil) { [weak self] done in
-                guard let self = self else { done(); return }
+            self.enqueueCapture(
+                cancelIfSeqNot: nil,
+                onCancel: { completion(.failure(.navigationFailed("Session closed or superseded"))) }
+            ) { [weak self] done in
+                guard let self = self, !self.isClosed, loadGen == nil || self.loadGeneration == loadGen else {
+                    done()
+                    completion(.failure(.navigationFailed("Superseded")))
+                    return
+                }
                 self.renderTileSerialized(idx: warmIdx, targetSeq: currentSeq, isInteraction: isInteraction) { [weak self] tileRes in
                     guard let self = self else { done(); return }
-                    if case .success(let tile) = tileRes, self.seq == currentSeq {
+                    if case .success(let tile) = tileRes, self.seq == currentSeq, !tile.hasPendingMedia {
                         self.storeTile(tile)
                     }
                     done()
+                    guard !self.isClosed, loadGen == nil || self.loadGeneration == loadGen else {
+                        completion(.failure(.navigationFailed("Superseded")))
+                        return
+                    }
                     completion(.success(makePage(nil)))
                     if self.seq == currentSeq && warmIdx + 1 < tileCount {
                         self.scheduleBackgroundTilePrefetch(idx: warmIdx + 1, forSeq: currentSeq)
@@ -2103,6 +2344,9 @@ final class GlassSession: NSObject, WKNavigationDelegate, WKUIDelegate {
         }
 
         let guardRef = self.ssrfGuard
+        if isMainFrame {
+            pendingPolicyCheckCount += 1
+        }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let verdict = guardRef.validate(url: url)
             DispatchQueue.main.async {
@@ -2116,11 +2360,20 @@ final class GlassSession: NSObject, WKNavigationDelegate, WKUIDelegate {
                     }
                     decisionHandler(.cancel)
                 }
+                if isMainFrame, let self = self {
+                    self.pendingPolicyCheckCount = max(0, self.pendingPolicyCheckCount - 1)
+                    // Defer waiter drain one runloop turn so WebKit's didStartProvisionalNavigation
+                    // runs first and increments navGeneration / sets isNavigating = true.
+                    DispatchQueue.main.async { [weak self] in
+                        self?.drainPolicyCheckWaitersIfIdle()
+                    }
+                }
             }
         }
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        navGeneration &+= 1
         isNavigating = true
         didFinishCurrentNav = false
     }
@@ -2175,9 +2428,35 @@ final class GlassSession: NSObject, WKNavigationDelegate, WKUIDelegate {
         for navigationAction: WKNavigationAction,
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
-        if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
-            if case .success = ssrfGuard.validate(url: url) {
-                webView.load(navigationAction.request)
+        // Load user-initiated target="_blank" / window.open() links in the SAME WebView instead of
+        // silently dropping the click, while blocking unsolicited background popups!
+        let isNewWindowTarget = (navigationAction.targetFrame == nil) || !(navigationAction.targetFrame?.isMainFrame ?? true)
+        let recentUserAction = Date().timeIntervalSince(lastInteractionAt) < 3.0
+        if isNewWindowTarget, recentUserAction, let url = navigationAction.request.url {
+            let guardRef = self.ssrfGuard
+            let req = navigationAction.request
+            pendingPolicyCheckCount += 1
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let verdict = guardRef.validate(url: url)
+                DispatchQueue.main.async {
+                    guard let self = self else { return }
+                    switch verdict {
+                    case .success:
+                        if !self.isClosed, self.webView === webView {
+                            self.navGeneration &+= 1
+                            self.isNavigating = true
+                            self.didFinishCurrentNav = false
+                            webView.load(req)
+                        }
+                    case .failure(let err):
+                        self.lastSSRFError = err.description
+                        self.finishNavigation(with: .failure(.ssrfBlocked(err.description)))
+                    }
+                    self.pendingPolicyCheckCount = max(0, self.pendingPolicyCheckCount - 1)
+                    DispatchQueue.main.async { [weak self] in
+                        self?.drainPolicyCheckWaitersIfIdle()
+                    }
+                }
             }
         }
         return nil

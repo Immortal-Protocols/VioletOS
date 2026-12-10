@@ -28,6 +28,8 @@ final class RelayLink: NSObject, URLSessionWebSocketDelegate {
     private var pollID = ""
     private var outbox = Data()
     private var sending = false
+    private var flushScheduled = false
+    private var pollMisses = 0
 
     init?(relay: String, room: Data, role: String, onEvent: @escaping (Event) -> Void) {
         base = relay.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -120,6 +122,8 @@ final class RelayLink: NSObject, URLSessionWebSocketDelegate {
         pollID = (0..<8).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined()
         outbox = Data()
         sending = false
+        flushScheduled = false
+        pollMisses = 0
         post(Data(), gen) { [weak self] ok in
             guard let self, gen == self.generation else { return }
             guard ok else { return self.fail("relay unreachable") }
@@ -133,7 +137,9 @@ final class RelayLink: NSObject, URLSessionWebSocketDelegate {
         var req = URLRequest(url: http("/v1/send/\(room)?role=\(role)&id=\(pollID)"))
         req.httpMethod = "POST"
         req.httpBody = body
-        req.timeoutInterval = 15
+        // Chariot's proxy terminates requests around ~12 s; fail fast and retry at 10 s
+        // instead of burning 15 s of an interactive VioletGlass timeout on a wedged socket.
+        req.timeoutInterval = 10
         session.dataTask(with: req) { [weak self] _, resp, _ in
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             DispatchQueue.main.async {
@@ -153,7 +159,9 @@ final class RelayLink: NSObject, URLSessionWebSocketDelegate {
 
     private func poll(_ gen: Int) {
         var req = URLRequest(url: http("/v1/recv/\(room)?role=\(role)&id=\(pollID)"))
-        req.timeoutInterval = 35
+        // Relay holds GET /v1/recv for at most 8 s (Chariot proxy ~12 s); 15 s detects
+        // silently stalled sockets in time instead of wedging incoming glass_req for 35 s.
+        req.timeoutInterval = 15
         session.dataTask(with: req) { [weak self] data, resp, err in
             DispatchQueue.main.async {
                 guard let self, gen == self.generation else { return }
@@ -163,9 +171,19 @@ final class RelayLink: NSObject, URLSessionWebSocketDelegate {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.poll(gen) }
                     return
                 }
+                if code == 0 {
+                    // Transient proxy reset / timeout on long-poll: retry briefly (matching phone link.rs)
+                    // instead of tearing down the whole PhoneLink session and dropping in-flight glass_req!
+                    self.pollMisses += 1
+                    if self.pollMisses < 4 {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self.poll(gen) }
+                        return
+                    }
+                }
                 guard code == 200, let data else {
                     return self.fail(err?.localizedDescription ?? "relay answered \((resp as? HTTPURLResponse)?.statusCode ?? 0)")
                 }
+                self.pollMisses = 0
                 let b = [UInt8](data)
                 var at = 0
                 while at + 5 <= b.count {
@@ -181,6 +199,7 @@ final class RelayLink: NSObject, URLSessionWebSocketDelegate {
     }
 
     private func flush() {
+        flushScheduled = false
         guard polling, !sending, !outbox.isEmpty else { return }
         let gen = generation
         // At most about 512 KB of whole frames a request: the relay refuses a request
@@ -211,6 +230,8 @@ final class RelayLink: NSObject, URLSessionWebSocketDelegate {
         task?.cancel(with: .goingAway, reason: nil)
         task = nil
         generation += 1
+        flushScheduled = false
+        pollMisses = 0
         pinger?.invalidate()
         guard !stopped else { return }
         onEvent(.lost(why))
@@ -227,16 +248,28 @@ final class RelayLink: NSObject, URLSessionWebSocketDelegate {
             outbox.append(2)
             outbox.append(Data(bytes: &n, count: 4))
             outbox.append(d)
-            // Batch what arrives within 30 ms (40 ms microphone chunks, speech).
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in self?.flush() }
+            // Coalesce what arrives within 30 ms (40 ms microphone chunks, speech, chunked tiles).
+            if !flushScheduled && !sending {
+                flushScheduled = true
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) { [weak self] in self?.flush() }
+            }
             return
         }
         task?.send(.data(d)) { _ in }
     }
 
+    /// Flush queued polling frames immediately (used once a complete interactive
+    /// reply such as `glass_resp` or `glass_end` has finished queuing).
+    func flushNow() {
+        guard polling, !outbox.isEmpty else { return }
+        flush()
+    }
+
     func stop() {
         stopped = true
         generation += 1
+        flushScheduled = false
+        pollMisses = 0
         pinger?.invalidate()
         task?.cancel(with: .normalClosure, reason: nil)
         task = nil
