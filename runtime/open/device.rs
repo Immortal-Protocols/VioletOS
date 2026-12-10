@@ -275,6 +275,9 @@ struct MotionMeter {
     /// moves), at or after it the hand-over to Home's.
     gap_at: u32,
     released: u32,
+    /// gaps over 20 ms after the finger let go, and the longest of them (the hand's own frames before)
+    over_free: u32,
+    gap_free: u64,
     /// The longest time the display held the buffer, a frame retried meanwhile.
     busy_from: u64,
     busy_max: u64,
@@ -321,6 +324,10 @@ impl MotionMeter {
             if gap > 20_000_000 {
                 self.over += 1;
             }
+            if self.released != 0 && self.frames > self.released {
+                self.gap_free = self.gap_free.max(gap);
+                self.over_free += (gap > 20_000_000) as u32;
+            }
         }
         self.last = at;
         self.frames += 1;
@@ -346,11 +353,13 @@ impl MotionMeter {
             Tenths::ms(self.draw_max),
         );
         crate::log!(
-            "{what}: longest gap at frame {} of {}, let go at {} after {} ms still, display held {} ms, hand-over {} ms{}",
+            "{what}: longest gap at frame {} of {}, let go at {} after {} ms still (after it: over 20 ms {}, longest {} ms), display held {} ms, hand-over {} ms{}",
             self.gap_at,
             self.frames,
             self.released,
             (self.still + 500_000) / 1_000_000,
+            self.over_free,
+            Tenths::ms(self.gap_free),
             Tenths::ms(self.busy_max),
             Tenths::ms(self.handed),
             match (what, self.nudge) {
@@ -478,6 +487,8 @@ fn lip_call(value: u32, x: f32, under: bool, now: bool) -> Option<f32> {
     super::trusted_ui::note_word(r.value);
     (r.op == OK).then(|| f32::from_bits(r.arg))
 }
+
+pub(super) const LAUNCH_GROUND: u32 = 0xffffffff;
 
 pub(super) fn fill(x: usize, y: usize, w: usize, h: usize, color: u32) {
     // Into the back surface (scanout.rs), cached ordinary memory: a row is
@@ -1017,7 +1028,7 @@ impl Runtime {
             Ok(i) => {
                 self.shell.message.clear();
                 self.set_foreground(Some(i));
-                fill(0, 0, WIDTH, HEIGHT, 0xfff6f5f1);
+                fill(0, 0, WIDTH, HEIGHT, LAUNCH_GROUND);
             }
             Err(e) => {
                 crate::log!("could not start {}: {}", path, e);
@@ -1705,8 +1716,10 @@ impl Runtime {
     fn animate_open(&mut self, i: usize, tile: Option<super::app_motion::Tile>, opener: Option<usize>) -> bool {
         use super::app_motion::{Motion, Tile};
         // (Home is drawn round the movement: without it there is nothing to draw it over; the
-        // agent's own screen comes in on Display's liquid, its one movement)
-        if self.home_surface().is_none() || self.started_from(i, "/apps/agent") {
+        // agent's own screen comes in on Display's liquid, its one movement, unless Home gave it a
+        // tile to grow out of: search's Ask Violet key (9 Dec, night, the owner: "when I tap on it,
+        // it just opens instantly"))
+        if self.home_surface().is_none() || (self.started_from(i, "/apps/agent") && tile.is_none()) {
             return false;
         }
         let Some(pid) = self.apps[i].as_ref().map(|a| a.pid) else { return false };
@@ -2076,12 +2089,15 @@ impl Runtime {
         self.event(i, InputEvent { timestamp_us: now, kind: EVENT_LIFECYCLE, code: 0, x: 0, y: 0, value });
     }
 
+    // (9 Dec, night, the owner: the agent opens with "a hard top edge") what stands on the screen before an
+    // app's first frame: Studio's white ground, which every app is drawn on (was the old ivory, which stood
+    // as a band over the top wherever the first frame did not reach)
     /// Show the buffer an app presented last, after it comes back to the front.
     pub fn refresh(&mut self, i: usize) {
         let shown = self.apps[i].as_ref().and_then(|a| a.surface.as_ref()).map(|s| s.shown);
         match shown {
             Some(b) => self.present(i, PresentRect { x: 0, y: 0, width: WIDTH as u32, height: HEIGHT as u32, buffer_index: b, flags: 0 }),
-            None => fill(0, 0, WIDTH, HEIGHT, 0xfff6f5f1),
+            None => fill(0, 0, WIDTH, HEIGHT, LAUNCH_GROUND),
         }
     }
 
@@ -2750,7 +2766,7 @@ impl Runtime {
                     match self.launch(path, &[], Some(i)) {
                         Ok(n) => {
                             // in front, with Violet Shield told who put it there
-                            if !self.bring_moving(i, n, tile) { fill(0, 0, WIDTH, HEIGHT, 0xfff6f5f1); }
+                            if !self.bring_moving(i, n, tile) { fill(0, 0, WIDTH, HEIGHT, LAUNCH_GROUND); }
                             String::from("ok\n")
                         }
                         Err(e) => alloc::format!("error {}\n", e),

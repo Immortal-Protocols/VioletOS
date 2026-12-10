@@ -307,9 +307,9 @@ pub mod pixels {
     use std::cell::RefCell;
 
     /// The sizes there are pixels for (device px): the app pictures at 32 and 48 a side, Music's
-    /// genres at 56 (a genre's pill, faceplate 8157a77; its tile at 88 and its page at 112 are gone
-    /// from the design).
-    pub const SIDES: [u16; 3] = [64, 96, 112];
+    /// genres at 56 (a genre's pill, faceplate 8157a77) and at 112 (the head of a genre's page and of
+    /// Favourites', 9 Dec night: drawn from the pill's they were blocks).
+    pub const SIDES: [u16; 4] = [64, 96, 112, 224];
 
     struct Film {
         /// where its name, its frames' table and its stream are in the file
@@ -346,6 +346,7 @@ pub mod pixels {
             64 => std::fs::read("/etc/marks/pixels-64.bin"),
             96 => std::fs::read("/etc/marks/pixels-96.bin"),
             112 => std::fs::read("/etc/marks/pixels-112.bin"),
+            224 => std::fs::read("/etc/marks/pixels-224.bin"),
             _ => return Vec::new(),
         };
         #[cfg(not(feature = "image-fonts"))]
@@ -353,6 +354,7 @@ pub mod pixels {
             64 => include_bytes!("../../marks/pixels-64.bin").to_vec(),
             96 => include_bytes!("../../marks/pixels-96.bin").to_vec(),
             112 => include_bytes!("../../marks/pixels-112.bin").to_vec(),
+            224 => include_bytes!("../../marks/pixels-224.bin").to_vec(),
             _ => return Vec::new(),
         });
         file.unwrap_or_default()

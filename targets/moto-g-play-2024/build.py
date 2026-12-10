@@ -465,12 +465,18 @@ def build(out, timeout_sec=0, skip_initfs=False, wlan_firmware=None, audio_firmw
     # 3. Build /apps initfs.cpio (reuse existing if --skip-initfs and present).
     initfs_path = out / "initfs.cpio"
     if not (skip_initfs and initfs_path.exists()):
+        # (9 Dec) the handset's image has a hard edge, ABL's FDT (0x44bdf000): its apps are built as a
+        # release is (fat LTO, one codegen unit), never the quicker development codegen of
+        # tools/build_initfs.py `_cargo_dev_profile_env` (thin LTO, 4 units: +520 KiB of apps, past the FDT)
+        os.environ.setdefault("VIOLET_RELEASE_PARITY", "1")
         saved_skip = os.environ.get("VIOLET_OPEN_SKIP")
         saved_extra = os.environ.get("VIOLET_OPEN_EXTRA_APPS")
         if saved_skip is None:
             # Keep the core Faceplate apps + CPython 3.12 + firmware below ABL's FDT (0x44bdf000);
             # additional apps can be installed from Store or opted in via VIOLET_OPEN_SKIP.
-            os.environ["VIOLET_OPEN_SKIP"] = "ladybird,gputest,community,recorder,maps,notes,pixels,arcade,compass,chess,calculator,health,themes,sounds,photosync,bitchat"
+            # (9 Dec, the owner: "Music, Missions, Compass, Store, Notes and Arcade should come with every
+            # phone and every update", and the Recorder): those (and Chess, the Arcade's game) are in.
+            os.environ["VIOLET_OPEN_SKIP"] = "ladybird,gputest,community,maps,pixels,calculator,health,themes,sounds,photosync,bitchat"
         if gpu_firmware is not None:
             gpu_apps = str(HERE / "gpu-apps")
             os.environ["VIOLET_OPEN_EXTRA_APPS"] = (

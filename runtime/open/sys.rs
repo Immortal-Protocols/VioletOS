@@ -337,6 +337,16 @@ pub fn tier_foreground() -> Tier {
     let priority = if mcs() { 120 } else { PRIORITY };
     Tier { priority, budget_us: 6_000, period_us: 8_000, core: super::cores::front(cores()) }
 }
+/// (10 Dec: Home's Edit mode drew a frame every 25 ms on its one core while the two big cores beside
+/// it stood idle) thread `slot` of an app in `tier`: the app in front's first thread on its core, its
+/// other threads on the big cores of its family (cores.rs `family`), so work it splits runs side by side.
+pub fn tier_thread(tier: Tier, slot: usize) -> Tier {
+    let front = super::cores::front(cores());
+    if slot == 0 || tier.core != front || cores() < 8 {
+        return tier;
+    }
+    Tier { core: super::cores::family(slot - 1, cores()), ..tier }
+}
 /// SchedControl capabilities for cores 1-7 (supervisor.c): slots 20 to 26.
 const SLOT_SCHED_CORES: u32 = 20;
 

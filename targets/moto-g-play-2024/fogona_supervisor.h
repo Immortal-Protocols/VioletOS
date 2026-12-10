@@ -1272,6 +1272,12 @@ static unsigned fg_build_status(unsigned char *dst, unsigned cap) {
                      ((unsigned long)fg_disp_status[443] << 32) | fg_disp_status[444]);
     p = fg_append_kv(dst, p, cap, "mdss_zc      ",
                      ((unsigned long)fg_disp_status[441] << 32) | fg_disp_status[442]);
+    /* (9 Dec, night) the beam: writes with none to read (high), waits for it that ran out (middle), prints
+       let go while it was on their rows (low), 16 bits each */
+    p = fg_append_kv(dst, p, cap, "disp_beam    ",
+                     ((unsigned long)(fg_disp_status[445] & 0xffffu) << 32) | ((fg_disp_status[446] & 0xffffu) << 16) | (fg_disp_status[447] & 0xffffu));
+    p = fg_append_kv(dst, p, cap, "disp_scan    ", fg_disp_status[448]);
+    p = fg_append_kv(dst, p, cap, "disp_cnt_en  ", fg_disp_status[449]);
   }
   if (fg_open_log_mapped) {
     volatile unsigned *ring = (volatile unsigned *)FG_VA_OPEN_LOG;

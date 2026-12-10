@@ -54,7 +54,31 @@ pub fn turn(i: usize, t_ms: f64, way_s: f64, reverse: bool) -> f64 {
 /// (Home's: `angle(i, t_ms)`).
 #[allow(dead_code)]
 pub fn compose(out: &mut Canvas, flat: &Canvas, tiles: &[Rect], area: Rect, t_ms: f64, ground: u32) {
-    compose_with(out, flat, tiles, area, ground, |i| angle(i, t_ms))
+    // (10 Dec: a frame every 25 ms on the phone, all of it this) the rows in three bands, two of them
+    // on threads of their own: the runtime runs the app in front's other threads on the two big cores
+    // beside its own (runtime sys.rs `tier_thread`). Each band writes only its own rows of `out` and
+    // reads `flat`, which nothing writes meanwhile.
+    const BANDS: i32 = 3;
+    let h = area.height();
+    if h < 3 * 64 || out.w != flat.w || out.h != flat.h {
+        return compose_with(out, flat, tiles, area, ground, |i| angle(i, t_ms));
+    }
+    let band = |b: i32| Rect::new(area.x0, area.y0 + h * b / BANDS, area.x1, area.y0 + h * (b + 1) / BANDS);
+    let (w, hh) = (out.w, out.h);
+    let (dst, src) = (out.px.as_mut_ptr() as usize, flat.px.as_ptr() as usize);
+    std::thread::scope(|scope| {
+        for b in 1..BANDS {
+            let r = band(b);
+            scope.spawn(move || {
+                // SAFETY: the bands' rows are disjoint and both buffers outlive the scope
+                let (mut o, f) = unsafe { (Canvas::from_raw(dst as *mut u32, w, hh), Canvas::from_raw(src as *mut u32, w, hh)) };
+                compose_rows(&mut o, &f, tiles, area, r, ground, |i| angle(i, t_ms));
+            });
+        }
+        let mut o = unsafe { Canvas::from_raw(dst as *mut u32, w, hh) };
+        let f = unsafe { Canvas::from_raw(src as *mut u32, w, hh) };
+        compose_rows(&mut o, &f, tiles, area, band(0), ground, |i| angle(i, t_ms));
+    });
 }
 
 /// Draw into `out` the area `area` of `flat` with the tile `i` of `tiles` turned by `angle(i)`.
@@ -65,11 +89,18 @@ pub fn compose(out: &mut Canvas, flat: &Canvas, tiles: &[Rect], area: Rect, t_ms
 /// of the picture under it stay that colour and the sample stays between those two rows; the
 /// pixels laid are the ones a sample each would give.)
 pub fn compose_with(out: &mut Canvas, flat: &Canvas, tiles: &[Rect], area: Rect, ground: u32, angle: impl Fn(usize) -> f64) {
+    compose_rows(out, flat, tiles, area, area, ground, angle)
+}
+
+/// `compose_with`, writing only the rows of `rows` (a band of `area`; the tiles sample as in all of it).
+pub fn compose_rows(out: &mut Canvas, flat: &Canvas, tiles: &[Rect], area: Rect, rows: Rect, ground: u32, angle: impl Fn(usize) -> f64) {
     let w = out.w;
     // the picture as it stands, but where a tile's room is (every pixel of which its turned
     // tile sets below)
     let rooms: Vec<Rect> = tiles.iter().map(|r| r.inset(-ROOM).intersect(area)).filter(|r| !r.is_empty()).collect();
-    copy_around(out, flat, area, &rooms);
+    let band = area.intersect(rows);
+    let rooms: Vec<Rect> = rooms.iter().map(|r| r.intersect(band)).filter(|r| !r.is_empty()).collect();
+    copy_around(out, flat, band, &rooms);
     let src: &[u32] = &flat.px;
     for (i, r) in tiles.iter().enumerate() {
         let room = r.inset(-ROOM).intersect(area);
@@ -96,7 +127,7 @@ pub fn compose_with(out: &mut Canvas, flat: &Canvas, tiles: &[Rect], area: Rect,
             };
             lerp4(get(x0, y0), get(x0 + 1, y0), get(x0, y0 + 1), get(x0 + 1, y0 + 1), wx, wy)
         };
-        for y in room.y0..room.y1 {
+        for y in room.y0.max(band.y0)..room.y1.min(band.y1) {
             let dy = y as f32 + 0.5 - cy;
             let row = y as usize * w;
             let dx0 = room.x0 as f32 + 0.5 - cx;

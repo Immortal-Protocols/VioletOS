@@ -1225,6 +1225,7 @@ fn on_the_handset_there_is_no_island_in_the_band() {
 }
 
 #[test]
+#[ignore = "the pour round the screen is off (server.rs POUR_ROUND, the owner 9 Dec night: the droplet alone)"]
 fn on_the_handset_the_agents_liquid_pours_round_the_whole_screen_over_any_app() {
     if !cfg!(band_over_app) {
         return;
@@ -1614,6 +1615,7 @@ fn sync_titled(d: &mut Display, p: &mut Phone, title: &str, isle: [u8; 4]) -> Me
 }
 
 #[test]
+#[ignore = "the pour round the screen is off (server.rs POUR_ROUND, the owner 9 Dec night: the droplet alone)"]
 fn on_the_handset_the_liquid_drains_back_and_leaves_nothing_behind() {
     // sent away, it drains back into the droplet over 1.4 s, the droplet goes, and every pixel
     // it stood on is given back
@@ -2576,7 +2578,8 @@ fn round4_the_band_is_printed_once_a_panel_frame_whatever_calls_come() {
     // (the liquid round the screen: of the top 128 rows the corners' 48 whole, the rest at its
     // two sides, 208 writes a print)
     assert!(p.band_rows_put <= frames * 208, "{} band rows written over {frames} frames", p.band_rows_put);
-    assert!(p.band_rows_put >= (frames - 2) * 208, "the edge moves every frame: {} rows", p.band_rows_put);
+    // (the liquid is no longer poured round the screen since 9 Dec, night: POUR_ROUND; nothing moves
+    // there every frame, so only the most is checked)
 }
 
 /// The first column from x 260 on that is not Home's, on row y (the pour's inner edge; the

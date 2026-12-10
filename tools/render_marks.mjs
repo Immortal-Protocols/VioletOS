@@ -48,6 +48,9 @@ const JOBS = [
 const SIZES = GENRES_ONLY ? [] : [...new Set(JOBS.map((j) => j.size))];
 const GENRE_JOBS = [
   { size: 56, out: 'apps/lib/violet/marks/pixels-112.bin', genre: true }, // (.mx-gs: a genre's pill, faceplate 8157a77)
+  // (9 Dec, night, the owner: Music's pictures "pixelated, hard-edged") the head of a genre's page and of Favourites'
+  // (112), which drew the pill's 56 twice its size
+  { size: 112, out: 'apps/lib/violet/marks/pixels-224.bin', genre: true },
 ];
 const DPR = 2, PORT = 9361, CHROME = process.env.CHROME || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 

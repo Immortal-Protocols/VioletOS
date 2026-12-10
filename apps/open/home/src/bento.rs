@@ -830,7 +830,7 @@ impl Home {
                         boxes.accent,
                     )
                 }
-                let words = "Ask the agent";
+                let words = "Ask Violet";
                 let text_x = left + 5.0 * space::S2 + 4.0 * layout::SEAM_TIGHT + space::S12;
                 let text_top = mid - fp::t().label.line / 2.0;
                 self.fonts.label(canvas, fp::t().label, words, text_x, text_top, boxes.ink_2);
@@ -1448,7 +1448,7 @@ impl Home {
             canvas.round_rect(k, 19.0 * fp::SCALE, if asked { 0xFF262626 } else { INK });
             let (x, y) = (k.x0 as f32 / fp::SCALE, k.y0 as f32 / fp::SCALE);
             let key_style = fp::Style { mono: false, size: 15.0, line: 20.0, weight: 400, tracking_em: 0.0, uppercase: false };
-            let words = fp::parts::one_line_text(&self.fonts, key_style, &format!("Ask the agent: {}", self.query.trim()), DECK - 48.0 - 38.0);
+            let words = fp::parts::one_line_text(&self.fonts, key_style, &format!("Ask Violet: {}", self.query.trim()), DECK - 48.0 - 38.0);
             let tw = self.fonts.width(key_style, &words);
             let left = x + (DECK - 28.0 - 10.0 - tw) / 2.0;
             fp::ring::draw(canvas, left + 14.0, y + S_KEY_H / 2.0, 28.0, fp::ring::Mode::Hand, self.motion_ms / 1000.0, 0xFFFFFFFF);
@@ -1469,6 +1469,10 @@ impl Home {
             DECK,
             size::CONTROL_LG,
         )
+    }
+    /// (9 Dec, night) The Ask Violet key as search shows it now (device px): the agent opens out of it.
+    pub fn ask_key(&self, apps: &[App]) -> Rect {
+        self.ask(self.results(apps).len())
     }
     pub fn first_result(&self, apps: &[App]) -> Option<usize> {
         self.results(apps).first().copied()
