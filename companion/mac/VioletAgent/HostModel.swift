@@ -323,7 +323,7 @@ final class HostModel: ObservableObject {
         }
     }
 
-    func refreshLocalModels() {
+    func refreshLocalModels(forceProbe: Bool = false) {
         if let fixture = activeFixtureMode {
             let input = fixtureLocalModelsInput(for: fixture)
             let updated = LocalModelInventory.build(input)
@@ -331,6 +331,15 @@ final class HostModel: ObservableObject {
                 localModels = updated
             }
             return
+        }
+
+        let hasBroToken = BroAgent.hasPairToken()
+        for tenant in tenants.values {
+            let needsBroReconcile = tenant.backendKind == .bro && !hasBroToken
+            let broEntryMismatch = hasBroToken != tenant.localModels.contains(where: { $0.id == "bro-voice" })
+            if forceProbe || needsBroReconcile || broEntryMismatch {
+                tenant.refreshLocalModels(forceProbe: forceProbe, notifyHost: false)
+            }
         }
 
         var inventories: [[LocalModelEntry]] = saved.phones.compactMap { tenants[$0.key]?.localModels }
@@ -345,7 +354,7 @@ final class HostModel: ObservableObject {
         let modelSetupEnabled = !CommandLine.arguments.contains("--no-speech")
         let anyVoiceReady = tenants.values.contains(where: \.voiceReady)
         let anyVoiceStarting = tenants.values.contains(where: \.voiceStarting)
-        let anyBroSelected = !tenants.isEmpty && tenants.values.allSatisfy { $0.backendKind == .bro }
+        let anyBroSelected = BroAgent.hasPairToken() && !tenants.isEmpty && tenants.values.allSatisfy { $0.backendKind == .bro }
 
         modelInstaller.reconcileRuntime(ModelInstallRuntimeState(
             inklingInstalled: probe.checkpointInstalled && probe.runtimeInstalled,

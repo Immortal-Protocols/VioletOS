@@ -107,6 +107,14 @@ final class HandsetDictation {
     }
 }
 
+/// One mind the agent can use: a name and one plain line (as ChatGPT's picker sets them out, read with REA).
+struct ModelChoice: Identifiable, Equatable {
+    let id: String
+    let name: String
+    let line: String
+    var selected = false
+}
+
 enum AgentBackendKind: String, Codable, CaseIterable, Identifiable {
     case local
     case bro
@@ -125,6 +133,66 @@ enum AgentBackendKind: String, Codable, CaseIterable, Identifiable {
         case "bro": return .bro
         default: return nil
         }
+    }
+
+    /// Returns the backends exposed in UI pickers given Bro pair-token availability.
+    static func availableCases(hasBroPairToken: Bool = BroAgent.hasPairToken()) -> [AgentBackendKind] {
+        hasBroPairToken ? [.local, .bro] : [.local]
+    }
+
+    /// Resolves a requested backend, falling back to `.local` when `.bro` has no pair token.
+    static func resolved(_ kind: AgentBackendKind, hasBroPairToken: Bool = BroAgent.hasPairToken()) -> AgentBackendKind {
+        (kind == .bro && !hasBroPairToken) ? .local : kind
+    }
+
+    /// Parses a persisted backend identifier and falls back to `.local` when `.bro` is unavailable.
+    static func resolved(fromStored raw: String?, hasBroPairToken: Bool = BroAgent.hasPairToken()) -> AgentBackendKind {
+        resolved(parse(raw) ?? .local, hasBroPairToken: hasBroPairToken)
+    }
+}
+
+/// Pure model-picker choices and selection mapping for live paired conversations.
+enum AgentModelChoices {
+    /// Builds the composer model choices, omitting `"bro"` and falling back selection when no pair token exists.
+    static func liveChoices(
+        backendKind: AgentBackendKind,
+        signedIn: Bool,
+        hasBroPairToken: Bool = BroAgent.hasPairToken()
+    ) -> [ModelChoice] {
+        let effective = AgentBackendKind.resolved(backendKind, hasBroPairToken: hasBroPairToken)
+        var choices = [
+            ModelChoice(
+                id: "local",
+                name: "Violet",
+                line: "On this Mac. Private, no account.",
+                selected: effective == .local && !signedIn
+            ),
+            ModelChoice(
+                id: "codex",
+                name: "ChatGPT",
+                line: "Harder turns and builds on your plan.",
+                selected: effective == .local && signedIn
+            ),
+        ]
+        if hasBroPairToken {
+            choices.append(
+                ModelChoice(
+                    id: "bro",
+                    name: "Bro",
+                    line: "The Pixel Voice server on this Mac.",
+                    selected: effective == .bro
+                )
+            )
+        }
+        return choices
+    }
+
+    /// Maps a composer choice ID to `.bro` only when a Bro pair token is present.
+    static func pickActionBackend(
+        for choiceID: String,
+        hasBroPairToken: Bool = BroAgent.hasPairToken()
+    ) -> AgentBackendKind {
+        (choiceID == "bro" && hasBroPairToken) ? .bro : .local
     }
 }
 

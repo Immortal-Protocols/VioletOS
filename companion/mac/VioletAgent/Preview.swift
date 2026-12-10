@@ -105,11 +105,18 @@ struct PreviewRoot: View {
 
     private func withModels(_ s: ConversationState) -> ConversationState {
         var s = s
-        s.models = [
-            ModelChoice(id: "local", name: "Violet", line: "Inkling 2 Mini on this Mac. Private and quick; no account.", selected: model == "local"),
-            ModelChoice(id: "codex", name: "Violet with ChatGPT", line: "Harder turns and builds go to GPT 6.1 Terra Fast, on your ChatGPT plan.", selected: model == "codex"),
-            ModelChoice(id: "bro", name: "Bro", line: "The Pixel Voice server on this Mac: audio straight through, no local model.", selected: model == "bro"),
+        let hasBro = BroAgent.hasPairToken()
+        let effectiveModel = (model == "bro" && !hasBro) ? "local" : model
+        var choices = [
+            ModelChoice(id: "local", name: "Violet", line: "Inkling 2 Mini on this Mac. Private and quick; no account.", selected: effectiveModel == "local"),
+            ModelChoice(id: "codex", name: "Violet with ChatGPT", line: "Harder turns and builds go to GPT 6.1 Terra Fast, on your ChatGPT plan.", selected: effectiveModel == "codex"),
         ]
+        if hasBro {
+            choices.append(
+                ModelChoice(id: "bro", name: "Bro", line: "The Pixel Voice server on this Mac: audio straight through, no local model.", selected: effectiveModel == "bro")
+            )
+        }
+        s.models = choices
         return s
     }
 
@@ -153,7 +160,9 @@ struct PreviewRoot: View {
         }
         a.approve = { id, _ in state.items.removeAll { $0.id == id } }
         a.deny = { id in state.items.removeAll { $0.id == id } }
-        a.pickModel = { model = $0 }
+        a.pickModel = { picked in
+            model = (picked == "bro" && !BroAgent.hasPairToken()) ? "local" : picked
+        }
         a.addModel = { addingModel = true }
         // the made-up reply that was running belongs to the old chat: the new one starts empty
         a.newChat = { state.streaming = nil; state.live = nil; state.queued = [] }
@@ -449,12 +458,19 @@ private struct MenusPreview: View {
         ("gpt-5.6-luna", "GPT-5.6-Luna", "Legacy fast model for simpler tasks."),
     ]
 
-    var body: some View {
-        let providers = [
+    private var providers: [ModelChoice] {
+        var list = [
             ModelChoice(id: "local", name: "Violet", line: "On this Mac. Private, no account."),
             ModelChoice(id: "codex", name: "ChatGPT", line: "Answers on your ChatGPT plan.", selected: true),
-            ModelChoice(id: "bro", name: "Bro", line: "The Pixel Voice server on this Mac."),
         ]
+        if BroAgent.hasPairToken() {
+            list.append(ModelChoice(id: "bro", name: "Bro", line: "The Pixel Voice server on this Mac."))
+        }
+        return list
+    }
+
+    var body: some View {
+        let providers = self.providers
         let options = ModelOptions(models: names.map { ModelChoice(id: $0.0, name: $0.1, line: $0.2, selected: $0.0 == model) },
                                    pick: { model = $0 })
         let thinking = ThinkingChoice(levels: MacChat.efforts.map { .init(id: $0, name: MacChat.effortName($0), line: MacChat.effortLine($0)) },
