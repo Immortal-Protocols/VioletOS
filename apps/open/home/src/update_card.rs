@@ -40,19 +40,23 @@ pub const SYSTEM_VERSION: Option<&str> = option_env!("VIOLET_SYSTEM_VERSION");
 pub enum Banner {
     /// A newer signed system version is advertised by the OTA feed.
     Available(u32),
-    /// Settings is currently downloading the update (0-80% of the single loader).
+    /// User just tapped install; fetching feed, verifying manifest, and opening stream.
+    Starting(u32),
+    /// Currently downloading the update (0-80% of the single loader).
     Downloading { version: u32, pct: u8 },
-    /// Settings is verifying the staged image (80-99% of the single loader).
+    /// Currently verifying the staged image (80-99% of the single loader).
     Verifying { version: u32, pct: u8 },
-    /// Settings has staged the update into the inactive A/B slot.
+    /// Staged the update into the inactive A/B slot and ready to restart.
     Ready(u32),
+    /// In-place OTA failed (e.g. offline); tapping retries.
+    Failed(u32),
 }
 
 impl Banner {
     pub fn height(&self) -> f32 {
         match self {
-            Banner::Downloading { .. } | Banner::Verifying { .. } => HEIGHT_PROGRESS,
-            Banner::Available(_) | Banner::Ready(_) => HEIGHT,
+            Banner::Starting(_) | Banner::Downloading { .. } | Banner::Verifying { .. } => HEIGHT_PROGRESS,
+            Banner::Available(_) | Banner::Ready(_) | Banner::Failed(_) => HEIGHT,
         }
     }
 
@@ -64,6 +68,7 @@ impl Banner {
         let mut parts = s.split('|');
         match parts.next()? {
             "avail" => Some(Banner::Available(parts.next()?.parse().ok()?)),
+            "start" => Some(Banner::Starting(parts.next()?.parse().ok()?)),
             "dl" => {
                 let version = parts.next()?.parse().ok()?;
                 let pct = parts.next()?.parse::<u8>().ok()?.min(100);
@@ -75,6 +80,7 @@ impl Banner {
                 Some(Banner::Verifying { version, pct })
             }
             "ready" => Some(Banner::Ready(parts.next()?.parse().ok()?)),
+            "err" => Some(Banner::Failed(parts.next()?.parse().ok()?)),
             _ => None,
         }
     }
@@ -83,9 +89,11 @@ impl Banner {
     pub fn format_setting(&self) -> String {
         match *self {
             Banner::Available(v) => format!("avail|{v}"),
+            Banner::Starting(v) => format!("start|{v}"),
             Banner::Downloading { version, pct } => format!("dl|{version}|{}", pct.min(100)),
             Banner::Verifying { version, pct } => format!("ver|{version}|{}", pct.min(100)),
             Banner::Ready(v) => format!("ready|{v}"),
+            Banner::Failed(v) => format!("err|{v}"),
         }
     }
 }
@@ -161,10 +169,10 @@ pub fn current_system_version() -> Option<u32> {
 /// downloading/ready) and the background feed check's discovered version.
 pub fn resolve(setting: &str, discovered: Option<u32>, current: Option<u32>) -> Option<Banner> {
     if let Some(b) = Banner::parse_setting(setting) {
-        // Ignore stale ready/avail banners if the running system already caught up.
+        // Ignore stale ready/avail/failed banners if the running system already caught up.
         if let Some(cur) = current {
             match b {
-                Banner::Available(v) | Banner::Ready(v) if v <= cur => return None,
+                Banner::Available(v) | Banner::Ready(v) | Banner::Failed(v) if v <= cur => return None,
                 _ => {}
             }
         }
@@ -298,7 +306,8 @@ fn run_in_place_ota(url: &str) -> Result<u32, String> {
 
     let mut buf = vec![0u8; PIECE];
     let mut written: u64 = 0;
-    let mut last_pct: u8 = 255;
+    let mut last_pct: u8 = 0;
+    let _ = violet::sys(&format!("set ui.update dl|{version}|0"));
     while written < image_bytes {
         let want = ((image_bytes - written) as usize).min(PIECE);
         let got = read_exact_or_eof(&mut *reader, &mut buf[..want]).map_err(|e| format!("read bundle: {e}"))?;
@@ -353,7 +362,7 @@ pub fn start_in_place_update(version_hint: u32) {
     if IN_FLIGHT.swap(true, Ordering::SeqCst) {
         return;
     }
-    let _ = violet::sys(&format!("set ui.update dl|{version_hint}|0"));
+    let _ = violet::sys(&format!("set ui.update start|{version_hint}"));
     std::thread::spawn(move || {
         let _ = violet::sys("wakelock on");
         let res = run_in_place_ota(url);
@@ -368,7 +377,8 @@ pub fn start_in_place_update(version_hint: u32) {
             }
             Err(e) => {
                 println!("home: in-place OTA failed: {e}");
-                let _ = violet::sys("set ui.update -");
+                let _ = violet::sys(&format!("set ui.update err|{version_hint}"));
+                violet::haptic("error");
             }
         }
     });
@@ -467,9 +477,11 @@ pub fn draw(
 
     let (title, sub, pct): (&str, String, Option<u8>) = match *banner {
         Banner::Available(v) => ("Update available", format!("VioletOS {v} \u{00B7} Tap to install"), None),
+        Banner::Starting(_) => ("Updating VioletOS", "Starting\u{2026}".to_string(), Some(0)),
         Banner::Downloading { pct, .. } => ("Updating VioletOS", format!("Downloading\u{2026} {pct}%"), Some(pct)),
         Banner::Verifying { pct, .. } => ("Updating VioletOS", format!("Verifying\u{2026} {pct}%"), Some(pct)),
         Banner::Ready(_) => ("Tap to restart", "VioletOS Fogona is ready".to_string(), None),
+        Banner::Failed(v) => ("Couldn\u{2019}t start update", format!("VioletOS {v} \u{00B7} Tap to retry"), None),
     };
 
     let icon_y = y0 + (HEIGHT - ICON_SIZE) * 0.5;
@@ -508,9 +520,11 @@ mod tests {
 
         for b in [
             Banner::Available(5),
+            Banner::Starting(5),
             Banner::Downloading { version: 5, pct: 42 },
             Banner::Verifying { version: 5, pct: 88 },
             Banner::Ready(5),
+            Banner::Failed(5),
         ] {
             let s = b.format_setting();
             assert_eq!(Banner::parse_setting(&s), Some(b));
@@ -522,9 +536,12 @@ mod tests {
     fn resolve_prefers_live_settings_state_and_hides_stale() {
         assert_eq!(resolve("", Some(5), Some(4)), Some(Banner::Available(5)));
         assert_eq!(resolve("", Some(4), Some(4)), None);
+        assert_eq!(resolve("start|5", Some(5), Some(4)), Some(Banner::Starting(5)));
         assert_eq!(resolve("dl|5|60", Some(5), Some(4)), Some(Banner::Downloading { version: 5, pct: 60 }));
         assert_eq!(resolve("ready|5", Some(5), Some(4)), Some(Banner::Ready(5)));
-        // Once running version catches up to 5, stale ready|5 hides automatically.
+        assert_eq!(resolve("err|5", Some(5), Some(4)), Some(Banner::Failed(5)));
+        // Once running version catches up to 5, stale ready|5 and err|5 hide automatically.
         assert_eq!(resolve("ready|5", Some(5), Some(5)), None);
+        assert_eq!(resolve("err|5", Some(5), Some(5)), None);
     }
 }
