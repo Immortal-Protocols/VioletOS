@@ -153,6 +153,10 @@ pub trait Board: Hardware {
     fn ring_next_meta(&mut self) -> Option<(i32, i32, bool, u8)> {
         self.ring_next().map(|(x, y, d)| (x, y, d, 0))
     }
+    /// Same as `ring_next_meta`, plus hardware timestamp in monotonic ns (`0` if unavailable).
+    fn ring_next_meta_ns(&mut self) -> Option<(i32, i32, bool, u8, u64)> {
+        self.ring_next_meta().map(|(x, y, d, meta)| (x, y, d, meta, 0))
+    }
     /// Next multi-touch snapshot Touch put in its interrupt ring (Fogona), oldest first.
     fn ring_mt_next(&mut self) -> Option<TouchSample> {
         None
@@ -1607,15 +1611,17 @@ impl Display {
         }
         let mut out = Message::result(0);
         let mut n = 0usize;
+        let mut hw_times_us = [0u64; TOUCH_REPORTS];
         // b[5]: REPORT_CANCELLED, the contact was cancelled under it (a lift Display owes it,
         // not the finger's); 0x80 | slot, the primary contact's multi-touch slot
-        let mut push = |x: i32, y: i32, down: bool, meta: u8, n: &mut usize| {
+        let mut push = |x: i32, y: i32, down: bool, meta: u8, t_ns: u64, n: &mut usize| {
             let mut b = [0u8; 6];
             b[..2].copy_from_slice(&(x.clamp(0, 0xffff) as u16).to_le_bytes());
             b[2..4].copy_from_slice(&(y.clamp(0, 0xffff) as u16).to_le_bytes());
             b[4] = down as u8;
             b[5] = meta;
             Self::put_report(&mut out, *n, b);
+            hw_times_us[*n] = if t_ns != 0 { (t_ns / 1000).max(1) } else { 0 };
             *n += 1;
         };
         // the contact Display cancelled under it ends before anything else is said (swipe
@@ -1623,20 +1629,20 @@ impl Display {
         // press reads as its move, so a swipe from the bottom edge is not seen)
         if core::mem::take(&mut self.lift_owed) {
             let (x, y) = self.last_xy;
-            push(x, y, false, REPORT_CANCELLED, &mut n);
+            push(x, y, false, REPORT_CANCELLED, 0, &mut n);
         }
         // (a press on the band may be handed over: room for it and the move that hands it)
         let room = |n: usize, band: bool| n + (band as usize) < TOUCH_REPORTS;
         let mut ring_primary_seen = false;
         while room(n, self.band_press.is_some()) {
-            let Some((x, y, down, slot_meta)) = hw.ring_next_meta() else { break };
+            let Some((x, y, down, slot_meta, t_ns)) = hw.ring_next_meta_ns() else { break };
             ring_primary_seen = true;
             self.sampled = Some((x, y, down));
             if let Some((x, y, down)) = self.panel(x, y, down, now) {
                 if let Some((bx, by)) = self.band_down.take() {
-                    push(bx, by, true, slot_meta, &mut n);
+                    push(bx, by, true, slot_meta, t_ns, &mut n);
                 }
-                push(x, y, down, slot_meta, &mut n);
+                push(x, y, down, slot_meta, t_ns, &mut n);
             }
         }
         let mut ring_mt_seen = false;
@@ -1656,22 +1662,22 @@ impl Display {
                     if !s.2 && self.down && on_screen && (s.0, s.1) != (0, 0) && (s.0, s.1) != self.last_xy && room(n + 1, self.band_press.is_some()) {
                         if let Some((x, y, down)) = self.panel(s.0, s.1, true, now) {
                             if let Some((bx, by)) = self.band_down.take() {
-                                push(bx, by, true, meta, &mut n);
+                                push(bx, by, true, meta, 0, &mut n);
                             }
-                            push(x, y, down, meta, &mut n);
+                            push(x, y, down, meta, 0, &mut n);
                         }
                     }
                     if let Some((x, y, down)) = self.panel(s.0, s.1, s.2, now) {
                         if let Some((bx, by)) = self.band_down.take() {
-                            push(bx, by, true, meta, &mut n);
+                            push(bx, by, true, meta, 0, &mut n);
                         }
-                        push(x, y, down, meta, &mut n);
+                        push(x, y, down, meta, 0, &mut n);
                     }
                 }
                 self.route_mt_slots(&ms, now);
             }
         }
-        out.arg = n as u32;
+        pack_touch_times(n, &hw_times_us, &mut out.key, &mut out.arg, &mut out.tail[4..8]);
         out
     }
 

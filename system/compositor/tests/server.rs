@@ -31,6 +31,7 @@ struct Phone {
     surfaces: [Vec<u32>; 2],
     now: u64,
     ring: VecDeque<(i32, i32, bool)>,
+    ring_ns: VecDeque<(i32, i32, bool, u8, u64)>,
     ring_live: bool,
     /// The controller's state, as Touch would sample it.
     finger: Option<(i32, i32)>,
@@ -105,6 +106,7 @@ impl Phone {
             surfaces: [vec![0; PIXELS], vec![0; PIXELS]],
             now: 1_000_000_000,
             ring: VecDeque::new(),
+            ring_ns: VecDeque::new(),
             ring_live: false,
             finger: None,
             window: vec![0; 4096],
@@ -266,6 +268,9 @@ impl Board for Phone {
     }
     fn ring_next(&mut self) -> Option<(i32, i32, bool)> {
         self.ring.pop_front()
+    }
+    fn ring_next_meta_ns(&mut self) -> Option<(i32, i32, bool, u8, u64)> {
+        self.ring_ns.pop_front().or_else(|| self.ring_next_meta().map(|(x, y, d, m)| (x, y, d, m, 0)))
     }
     fn ring_live(&mut self) -> bool {
         self.ring_live
@@ -3489,4 +3494,72 @@ fn with_the_liquid_edge_the_droplet_comes_out_without_going_back_and_its_dots_ar
         let seen = (540..660).flat_map(|y| (640..W).map(move |x| (x, y))).filter(|&(x, y)| p.pixel(x, y) == ink).count();
         assert!(seen > 6, "studio {studio}: its dots in {ink:x}: {seen}");
     }
+}
+
+#[test]
+fn screen_touch_packs_and_unwraps_hardware_timestamps_across_wraps() {
+    use crate::protocol::{pack_touch_times, unpack_touch_times, TOUCH_HAS_TIME, TOUCH_REPORTS};
+
+    // 1. Zero hw timestamps keep legacy `arg == n` wire layout for mock callers.
+    let (mut key, mut arg, mut tail) = (99u32, 99u32, [9u8; 4]);
+    pack_touch_times(2, &[0, 0], &mut key, &mut arg, &mut tail);
+    assert_eq!((key, arg, tail), (0, 2, [0; 4]));
+    let mut unpacked = [0u64; TOUCH_REPORTS];
+    assert!(!unpack_touch_times(2, key, arg, &tail, 1_000_000, &mut unpacked));
+
+    // 2. 6-report 120 Hz batch (8333 us intervals) round-trips within <= 64 us.
+    let base = 12_345_678u64;
+    let src = [base, base + 8_333, base + 16_666, base + 25_000, base + 33_333, base + 41_667];
+    pack_touch_times(6, &src, &mut key, &mut arg, &mut tail);
+    assert_eq!(arg & 0xf, 6);
+    assert_ne!(arg & TOUCH_HAS_TIME, 0);
+    assert!(unpack_touch_times(6, key, arg, &tail, src[5] + 4_000, &mut unpacked));
+    assert_eq!(unpacked[5], src[5]);
+    for k in 0..6 {
+        assert!(unpacked[k].abs_diff(src[k]) <= 64, "k={k}: got={} want={}", unpacked[k], src[k]);
+    }
+
+    // 3. 41-bit microsecond wraparound preserves exact timestamps.
+    let wrap = 1u64 << 41;
+    let w_src = [wrap - 25_000, wrap - 16_667, wrap - 8_333, wrap + 400];
+    pack_touch_times(4, &w_src, &mut key, &mut arg, &mut tail);
+    let mut w_out = [0u64; TOUCH_REPORTS];
+    assert!(unpack_touch_times(4, key, arg, &tail, wrap + 2_500, &mut w_out));
+    assert_eq!(w_out[3], w_src[3]);
+    for k in 0..4 {
+        assert!(w_out[k].abs_diff(w_src[k]) <= 64, "wrap k={k}: got={} want={}", w_out[k], w_src[k]);
+    }
+
+    // 4. Display::touches propagates `ring_next_meta_ns` hardware timestamps.
+    let (mut d, mut p) = phone(None);
+    p.now = 500_000_000;
+    p.ring_live = true;
+    p.ring_ns = VecDeque::from([
+        (360, 1200, true, 0x80, 480_000_000),
+        (360, 1140, true, 0x80, 488_333_000),
+        (360, 1080, false, 0x80, 496_666_000),
+    ]);
+    let r = d.call(&mut p, OPEN, Message::new(EXECUTE, SCREEN_TOUCH, 0));
+    assert_eq!(r.op, OK);
+    assert_eq!(r.arg & 0xf, 3);
+    assert_ne!(r.arg & TOUCH_HAS_TIME, 0);
+    let mut got = [0u64; TOUCH_REPORTS];
+    assert!(unpack_touch_times(3, r.key, r.arg, &r.tail[4..8], p.now / 1000, &mut got));
+    assert_eq!(got[2], 496_666);
+    assert!(got[1].abs_diff(488_333) <= 64);
+    assert!(got[0].abs_diff(480_000) <= 64);
+}
+
+#[test]
+fn ring_ticks_32bit_wrap_unwraps_cleanly() {
+    // Same wrap arithmetic used in `services/display/process.rs::ring_ticks_ns`.
+    let unwrap32 = |now_ticks: u64, sample32: u32| -> u64 {
+        let age = (now_ticks as u32).wrapping_sub(sample32);
+        if age < 0x8000_0000 { now_ticks.saturating_sub(u64::from(age)) } else { now_ticks }
+    };
+    let freq = 19_200_000u64; // Fogona 19.2 MHz
+    let now_ticks = (1u64 << 32) + 160_000; // 8.33 ms past 2^32 wrap (223.7s uptime)
+    let prev_ticks = (1u64 << 32) - 320_000; // 16.67 ms before wrap (sample = 25 ms ago)
+    assert_eq!(unwrap32(now_ticks, prev_ticks as u32), prev_ticks);
+    assert_eq!((now_ticks - unwrap32(now_ticks, prev_ticks as u32)) * 1_000 / freq, 25);
 }

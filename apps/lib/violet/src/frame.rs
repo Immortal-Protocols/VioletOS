@@ -651,6 +651,165 @@ mod tests {
         assert_eq!(r.shown(), r.heard());
         assert!(!r.moving());
     }
+
+    #[test]
+    fn vsync_pacer_aligns_before_vsync_and_avoids_double_queueing() {
+        let mut p = VsyncPacer::new();
+        let period = 16_667u32;
+        let v0 = 1_000_000u64;
+        let info0 = crate::device::VsyncInfo { seq: 10, period_us: period, timestamp_us: v0 };
+
+        // Right after VSync 10 (+500 us), pacer delays until V11 - DEFAULT_LEAD_US.
+        let w = p.due(info0, v0 + 500);
+        let expected_start = v0 + u64::from(period) - VsyncPacer::DEFAULT_LEAD_US;
+        assert_eq!(w, Duration::from_micros(expected_start - (v0 + 500)));
+
+        // Draw takes 3.2 ms, OpenRT copy+SHOW takes 4.6 ms -> finishes at v0 + 6167 + 7800 = v0 + 13967 (< V11!).
+        p.begin_draw(expected_start);
+        let show_start = expected_start + 3_200;
+        let end = show_start + 4_600;
+        p.after_show(Some(info0), info0, show_start, end, true);
+        // Lead should tighten to ~8.6 ms? EMA (10500 -> 9825? Wait: work_us starts 9000 -> (9000*3 + 7800)/4 = 8700 -> +1800 = 10500).
+        // Next frame immediately after show() (still before V11) MUST target V12, NOT V11!
+        let w2 = p.due(info0, end + 100);
+        assert!(w2 >= Duration::from_micros(7_000), "must not schedule into already-occupied V11: w2={w2:?}");
+
+        // Overrun: when draw+copy starts at target V2 - lead and finishes past V2 non-blockingly,
+        // queued_vsync_us resets to 0 so V3 is NOT double-skipped into a 33.3 ms gap, and lead bumps up.
+        let prev_lead = p.lead_us;
+        let info1 = crate::device::VsyncInfo { seq: 11, period_us: period, timestamp_us: v0 + u64::from(period) };
+        let v2 = v0 + 2 * u64::from(period);
+        let start2 = v2 - prev_lead;
+        assert_eq!(p.due(info1, start2), Duration::ZERO);
+        p.begin_draw(start2);
+        let over_show_start = v2 - 2_000;
+        let over_end = v2 + 800; // work = prev_lead + 800 > prev_lead, crossed V2!
+        let info2 = crate::device::VsyncInfo { seq: 12, period_us: period, timestamp_us: v2 };
+        p.after_show(Some(info1), info2, over_show_start, over_end, true);
+        assert!(p.lead_us > prev_lead);
+        // After crossing V2 at v2 + 800, V3 MUST NOT be skipped: next frame waits until V3 - lead!
+        let v3 = v0 + 3 * u64::from(period);
+        let w_after_cross = p.due(info2, over_end + 100);
+        assert!(w_after_cross <= Duration::from_micros(v3 - p.lead_us - (over_end + 100)),
+            "must target V3 without 33 ms skip: w={w_after_cross:?}");
+
+        // Skip: when frame_due fires at V3 - lead and show() is skipped (sub-pixel scroll),
+        // skip_frame() advances past V3 so due() waits for V4 - lead instead of spinning at ZERO.
+        let now_spin = v3 - p.lead_us + 200;
+        assert_eq!(p.due(info2, now_spin), Duration::ZERO);
+        p.skip_frame(now_spin);
+        let w_after_skip = p.due(info2, now_spin + 400);
+        assert!(w_after_skip >= Duration::from_micros(10_000), "must not spin at Duration::ZERO after skip: {w_after_skip:?}");
+    }
+}
+
+/// Hardware VSync-aligned frame pacer for `Screen` loops: anchors frame start at
+/// `next_vsync - lead_us` so input coalescing runs as close to VSync as possible while
+/// `draw + present` completes just before scanout starts (avoiding double-buffer stalls).
+pub struct VsyncPacer {
+    queued_vsync_us: u64,
+    work_us: u64,
+    lead_us: u64,
+    draw_start_us: u64,
+    target_vsync_us: u64,
+}
+
+impl Default for VsyncPacer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VsyncPacer {
+    const MIN_LEAD_US: u64 = 5_000;
+    const MAX_LEAD_US: u64 = 13_000;
+    const DEFAULT_WORK_US: u64 = 8_500;
+    const DEFAULT_LEAD_US: u64 = 10_900;
+    const MARGIN_US: u64 = 2_400;
+
+    pub const fn new() -> Self {
+        Self {
+            queued_vsync_us: 0,
+            work_us: Self::DEFAULT_WORK_US,
+            lead_us: Self::DEFAULT_LEAD_US,
+            draw_start_us: 0,
+            target_vsync_us: 0,
+        }
+    }
+
+    pub fn begin_draw(&mut self, now_us: u64) {
+        self.draw_start_us = now_us;
+    }
+
+    /// Consume the currently due VSync slot when a paced frame completes without calling `show()`
+    /// (e.g. coast step moved < 1 device px), preventing `due()` from spinning at `Duration::ZERO`.
+    pub fn skip_frame(&mut self, now_us: u64) {
+        self.draw_start_us = 0;
+        if self.target_vsync_us != 0 && now_us >= self.target_vsync_us.saturating_sub(self.lead_us) {
+            self.queued_vsync_us = self.queued_vsync_us.max(self.target_vsync_us);
+        }
+    }
+
+    fn next_vsync_gt(now_us: u64, info: crate::device::VsyncInfo) -> u64 {
+        let p = u64::from(info.period_us).max(4_000);
+        if now_us < info.timestamp_us {
+            info.timestamp_us
+        } else {
+            let periods = (now_us - info.timestamp_us) / p + 1;
+            info.timestamp_us + periods * p
+        }
+    }
+
+    pub fn due(&mut self, info: crate::device::VsyncInfo, now_us: u64) -> Duration {
+        let p = u64::from(info.period_us).clamp(4_000, 50_000);
+        let next_v = Self::next_vsync_gt(now_us, info);
+        let free_v = if self.queued_vsync_us != 0 && next_v <= self.queued_vsync_us + p / 4 {
+            next_v + p
+        } else {
+            next_v
+        };
+        self.target_vsync_us = free_v;
+        let start_us = free_v.saturating_sub(self.lead_us);
+        Duration::from_micros(start_us.saturating_sub(now_us))
+    }
+
+    pub fn after_show(
+        &mut self,
+        before: Option<crate::device::VsyncInfo>,
+        after: crate::device::VsyncInfo,
+        show_start_us: u64,
+        end_us: u64,
+        large: bool,
+    ) {
+        let p = u64::from(after.period_us).clamp(4_000, 50_000);
+        let draw_start = core::mem::take(&mut self.draw_start_us);
+        let Some(b) = before else {
+            self.queued_vsync_us = 0;
+            return;
+        };
+        let entered_v = Self::next_vsync_gt(show_start_us, b);
+        if after.seq == b.seq {
+            // show() returned before entered_v without blocking: that VSync slot is now occupied.
+            self.queued_vsync_us = entered_v;
+            if large && draw_start != 0 {
+                let work = end_us.saturating_sub(draw_start);
+                if work < p {
+                    self.work_us = (self.work_us * 3 + work) / 4;
+                    self.lead_us = (self.work_us + Self::MARGIN_US).clamp(Self::MIN_LEAD_US, Self::MAX_LEAD_US);
+                }
+            }
+        } else {
+            // show() crossed a VSync boundary (blocked on previous frame or slightly overran):
+            // the upcoming VSync after end_us is free to target, so never skip an extra 16.7 ms.
+            self.queued_vsync_us = 0;
+            if large && draw_start != 0 && self.target_vsync_us != 0 && end_us > self.target_vsync_us {
+                let work = end_us.saturating_sub(draw_start);
+                if work > self.lead_us && end_us.saturating_sub(show_start_us) < p / 2 {
+                    self.lead_us = (self.lead_us + 500).min(Self::MAX_LEAD_US);
+                }
+            }
+        }
+    }
 }
 
 /// How an application's start went, for the log: each step as it ends, counted from the

@@ -1725,6 +1725,18 @@ impl Board {
     }
 }
 
+/// Convert a 32-bit `CNTVCT_EL0` low-word touch sample timestamp to 64-bit monotonic ns.
+fn ring_ticks_ns(sample_ticks32: u32) -> u64 {
+    let (now_ticks, freq) = counter();
+    let age_ticks = (now_ticks as u32).wrapping_sub(sample_ticks32);
+    let ticks64 = if age_ticks < 0x8000_0000 {
+        now_ticks.saturating_sub(u64::from(age_ticks))
+    } else {
+        now_ticks
+    };
+    (ticks64 / freq) * 1_000_000_000 + (ticks64 % freq) * 1_000_000_000 / freq
+}
+
 impl server::Board for Board {
     fn now_ns(&mut self) -> u64 {
         clock_ns()
@@ -1735,7 +1747,7 @@ impl server::Board for Board {
     fn ring_live(&mut self) -> bool {
         ring(1) == RING_LIVE
     }
-    fn ring_next_meta(&mut self) -> Option<(i32, i32, bool, u8)> {
+    fn ring_next_meta_ns(&mut self) -> Option<(i32, i32, bool, u8, u64)> {
         if !self.ring_live() {
             return None;
         }
@@ -1760,7 +1772,11 @@ impl server::Board for Board {
         } else {
             0
         };
-        Some((ring(at) as i32, ring(at + 1) as i32, down, slot_meta))
+        let t_ns = ring_ticks_ns(ring(at + 3));
+        Some((ring(at) as i32, ring(at + 1) as i32, down, slot_meta, t_ns))
+    }
+    fn ring_next_meta(&mut self) -> Option<(i32, i32, bool, u8)> {
+        self.ring_next_meta_ns().map(|(x, y, d, m, _)| (x, y, d, m))
     }
     fn ring_next(&mut self) -> Option<(i32, i32, bool)> {
         self.ring_next_meta().map(|(x, y, d, _)| (x, y, d))

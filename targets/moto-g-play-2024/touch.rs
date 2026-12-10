@@ -345,11 +345,9 @@ static mut IRQ_LO_COUNT: u32 = 0;
 #[cfg(not(test))]
 #[inline(always)]
 fn rd32(addr: usize) -> u32 {
-    unsafe {
-        let v = (addr as *const u32).read_volatile();
-        asm!("dsb sy", options(nostack, preserves_flags));
-        v
-    }
+    // QUPv3 SPI0 and TLMM GPIO80 are mapped Device-nGnRnE (`device_attrs = 0`),
+    // so volatile loads preserve peripheral order without per-poll `dsb sy`.
+    unsafe { (addr as *const u32).read_volatile() }
 }
 
 #[cfg(not(test))]

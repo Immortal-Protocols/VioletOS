@@ -2110,11 +2110,20 @@ impl Runtime {
     fn take_touches(&mut self, sample: bool) {
         // (at most eight batches: drain_reports)
         let mut reports = [(0i32, 0i32, false, false, None); 8 * TOUCH_REPORTS];
+        let mut hw_times_ns = [0u64; 8 * TOUCH_REPORTS];
+        let mut time_len = 0usize;
         let prev = self.ring.last_ns;
-        let (n, all) = app_motion::drain_reports(TOUCH_REPORTS, &mut reports, |first| self.ring.take(sample && first));
         let now = sys::now_ns();
+        let (n, all) = app_motion::drain_reports(TOUCH_REPORTS, &mut reports, |first| {
+            let (batch, times, count) = self.ring.take_timed(sample && first, now);
+            let copy_n = count.min(hw_times_ns.len() - time_len);
+            hw_times_ns[time_len..time_len + copy_n].copy_from_slice(&times[..copy_n]);
+            time_len += copy_n;
+            (batch, count)
+        });
         // the fingers beside the first, for an app that asked for several (violet::enable_multitouch)
         let mt = self.ring.multi.then(|| self.ring.take_slots());
+        let mut last_t = 0u64;
         for (k, &(x, y, down, cancel, slot)) in reports[..n].iter().enumerate() {
             if cancel {
                 // a lift Display owes for a contact it took away: the contact ends, nothing of it
@@ -2122,7 +2131,13 @@ impl Runtime {
                 self.touch_lost("Display took the contact away");
                 continue;
             }
-            self.touch_with_slot(x, y, down, slot, mt.is_none(), app_motion::report_time(prev, now, k, n));
+            let t_ns = if hw_times_ns[k] != 0 {
+                hw_times_ns[k].max(last_t)
+            } else {
+                app_motion::report_time(prev, now, k, n).max(last_t)
+            };
+            last_t = t_ns;
+            self.touch_with_slot(x, y, down, slot, mt.is_none(), t_ns);
         }
         if let Some((slots, m)) = mt {
             self.touch_slots(&slots[..m], now);
