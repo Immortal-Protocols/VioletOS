@@ -289,6 +289,25 @@ class CompileCAS:
 
     def _atomic_copy_blob(self, blob_path: Path, dest: Path, mode: int) -> None:
         dest.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            if dest.exists() and os.path.samefile(blob_path, dest):
+                if (dest.stat().st_mode & 0o777) != mode:
+                    os.chmod(dest, mode)
+                return
+        except OSError:
+            pass
+        # Prefer hardlinking the immutable CAS blob so no writable fd is ever opened
+        # on the target executable (prevents Linux ETXTBSY under concurrent forks).
+        tmp_link = dest.with_name(f".{dest.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            if (blob_path.stat().st_mode & 0o777) != mode:
+                os.chmod(blob_path, mode)
+            tmp_link.unlink(missing_ok=True)
+            os.link(blob_path, tmp_link)
+            os.replace(tmp_link, dest)
+            return
+        except OSError:
+            tmp_link.unlink(missing_ok=True)
         with tempfile.NamedTemporaryFile(dir=dest.parent, delete=False) as tf:
             tmp = Path(tf.name)
         try:
@@ -303,11 +322,12 @@ class CompileCAS:
         digest = file_sha256(src_file)
         blob = self.blobs / digest
         if not blob.exists():
+            src_mode = (src_file.stat().st_mode & 0o777) or 0o644
             with tempfile.NamedTemporaryFile(dir=self.blobs, delete=False) as tf:
                 tmp = Path(tf.name)
             try:
                 shutil.copyfile(src_file, tmp)
-                os.chmod(tmp, 0o644)
+                os.chmod(tmp, src_mode)
                 tmp.replace(blob)
             except Exception:
                 tmp.unlink(missing_ok=True)
