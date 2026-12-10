@@ -955,7 +955,6 @@ fn main() {
     const DISPLAY_PERIOD: Duration = Duration::from_micros(16_667);
     let mut tremble = Instant::now();
     let mut pull_needs_draw = false;
-    let mut drag_scroll_was: Option<f32> = None;
     let mut deferred_event = None;
     let mut on_keys = false;
     // A finger that came down in the bottom edge while searching: where, and whether it has
@@ -1027,16 +1026,15 @@ fn main() {
             && whats_new_screen.is_none()
             && !grid.moving()
             && drag.is_none()
-            && pull.is_none()
-            && drag_scroll_was.is_none();
+            && pull.is_none();
         sync_sound_watch(&sound_watch, pictures_active, &s.apps, &s.running);
         let mut frame_paced_wait = false;
         let timeout = if focused && pull.is_some() && (pull_needs_draw || pull.as_ref().is_some_and(|p| p.gliding() && !p.held())) {
             frame_paced_wait = true;
             violet::frame::due()
-        } else if focused && (grid.moving() || drag_scroll_was.is_some() || home.editing || home.foot.key_moving()) {
-            // a throw, paced drag-scroll, or edit mode (its tremble, a carried tile, the key at
-            // the foot), or that key going down after it: a frame for every frame of the panel
+        } else if focused && (grid.moving() || home.editing || home.foot.key_moving()) {
+            // a throw, or edit mode (its tremble, a carried tile, the key at the foot), or that
+            // key going down after it: a frame for every frame of the panel
             frame_paced_wait = true;
             violet::frame::due()
         } else if let Some(t) = told.filter(|_| focused && landing.is_none()) {
@@ -1107,14 +1105,18 @@ fn main() {
                 show(&mut c, &mut screen, r, &home, &s);
             }
         }
-        if matches!(&event, Ok(e) if e.kind == TOUCH_MOVE) && drag.is_some() && !on_keys && hold.is_none() && renaming.is_none() && s.sheet.is_none() && whats_new_screen.is_none() {
+        if matches!(&event, Ok(e) if e.kind == TOUCH_MOVE) && drag.as_ref().is_some_and(|d| d.moved) && !on_keys && hold.is_none() && renaming.is_none() && s.sheet.is_none() && whats_new_screen.is_none() {
             while let Ok(next) = events.try_recv() {
                 if next.kind != TOUCH_MOVE {
                     deferred_event = Some(next);
                     break;
                 }
                 if let (Ok(prev), Some(d)) = (&event, drag.as_mut()) {
-                    d.trail.push(prev.x, prev.y, stamp(prev));
+                    let t = stamp(prev);
+                    d.trail.push(prev.x, prev.y, t);
+                    if !home.searching && !home.editing && d.search_pull.is_none() {
+                        grid.sample(prev.y as f32 / violet::faceplate::SCALE, t);
+                    }
                 }
                 event = Ok(next);
             }
@@ -1144,7 +1146,6 @@ fn main() {
                 focused = true;
                 ahead = true;
                 pull = None;
-                drag_scroll_was = None;
                 println!("home: shown");
                 s.pressed = None;
                 drag = None;
@@ -1291,7 +1292,6 @@ fn main() {
                 focused = false;
                 pull = None;
                 drag = None;
-                drag_scroll_was = None;
                 s.sheet = None;
                 sheet_under = None;
                 hold = None;
@@ -1427,7 +1427,6 @@ fn main() {
                     rename_keys = false;
                 }
                 drag = None;
-                drag_scroll_was = None;
                 pull = None;
                 let now = Instant::now();
                 match s.sheet.as_mut() {
@@ -2041,10 +2040,9 @@ fn main() {
                                     idx
                                 })
                             });
-                            let drawn_scroll = drag_scroll_was.unwrap_or(was);
-                            if let Some(r) = redo.and_then(|i| { let now = home.scroll; home.scroll = drawn_scroll; let r = home.tile_rect(i); home.scroll = now; r }) {
+                            if let Some(r) = redo.and_then(|i| { let now = home.scroll; home.scroll = was; let r = home.tile_rect(i); home.scroll = now; r }) {
                                 let now = home.scroll;
-                                home.scroll = drawn_scroll;
+                                home.scroll = was;
                                 home.draw(&mut c, &fonts, &s, r);
                                 home.scroll = now;
                             }
@@ -2055,15 +2053,14 @@ fn main() {
                         // reveal the search bar as part of the same continuous gesture"). A drag
                         // that began scrolled, or caught the tiles coasting, was barred from the
                         // pull and stopped dead at the top.
-                        if home.scroll <= 0.0 && drag_scroll_was.unwrap_or(was) > 0.0 && dy > 0. && d.search_pull.is_none() && !home.editing {
+                        if home.scroll <= 0.0 && was > 0.0 && dy > 0. && d.search_pull.is_none() && !home.editing {
                             // the finger's travel past the top, exactly as the tiles' physics has
                             // it (the slop it took out included): the pull starts there, no jump
                             let past = grid.past_start();
                             d.search_pull = Some(dy - past);
                             d.search_pull_blocked = false;
                             grid.set(0.0);
-                            let flush_from = drag_scroll_was.take().unwrap_or(was);
-                            scroll_tiles(&mut c, &home, &s, &fonts, &mut screen, flush_from, false);
+                            scroll_tiles(&mut c, &home, &s, &fonts, &mut screen, was, false);
                             if pull.is_none() {
                                 pull = Some(begin_pull(&mut c, &mut home, &s, &fonts));
                             }
@@ -2073,9 +2070,10 @@ fn main() {
                             pull_needs_draw = true;
                             continue;
                         }
-                        // Pace drag-scroll to 60 Hz: record the starting scroll and present on
-                        // the next frame::due() slot instead of presenting synchronously per event.
-                        drag_scroll_was.get_or_insert(was);
+                        // Present drag-scroll immediately on TOUCH_MOVE (1:1 finger tracking;
+                        // `screen.show()` paces to VSync while queued moves coalesce above).
+                        scroll_tiles(&mut c, &home, &s, &fonts, &mut screen, was, false);
+                        showed_frame = true;
                     } else {
                         grid.sample(e.y as f32 / violet::faceplate::SCALE, stamp(&e));
                     }
@@ -2242,15 +2240,9 @@ fn main() {
             Ok(e) if e.kind == TOUCH_UP => {
                 // (9 Dec) a press of the agent's key ends: its pulse settles back from where it is
                 home.key_motion.lift(violet::frame::time());
-                if let Some(was) = drag_scroll_was.take() {
-                    if !home.searching && home.scroll != was {
-                        scroll_tiles(&mut c, &home, &s, &fonts, &mut screen, was, false);
-                        showed_frame = true;
-                    }
-                }
                 if let Some(d) = drag.as_ref() {
                     // let go: the tiles go on with the finger's speed (not when it pulled search)
-                    let now = violet::frame::time();
+                    let now = Instant::now();
                     if d.moved && d.search_pull.is_none() && !home.searching {
                         grid.up(violet::faceplate::scroll::stamp(e.t_us, now), now);
                     } else {
@@ -2598,14 +2590,6 @@ fn main() {
         }
         pull_needs_draw = false;
         let frame_now = if frame_due { violet::frame::time() } else { Instant::now() };
-        if frame_due {
-            if let Some(was) = drag_scroll_was.take() {
-                if !home.searching && home.scroll != was {
-                    scroll_tiles(&mut c, &home, &s, &fonts, &mut screen, was, false);
-                    showed_frame = true;
-                }
-            }
-        }
         if frame_due && grid.moving() && drag.is_none() {
             let was = home.scroll;
             grid.step(frame_now);
@@ -3180,7 +3164,7 @@ fn main() {
         // while a finger or a throw moves the tiles, nothing else is drawn or asked for;
         // keep motion_ms current so post-coast doesn't trigger a simultaneous burst of stale
         // film frames across every tile on screen.
-        if drag.is_some() || on_keys || grid.moving() || drag_scroll_was.is_some() {
+        if drag.is_some() || on_keys || grid.moving() {
             home.motion_ms = boot_at.elapsed().as_secs_f64() * 1000.0;
             continue;
         }
