@@ -211,13 +211,14 @@ impl Runtime {
                 String::from("ok\n")
             }
             (Some(verb @ ("off" | "reboot")), None) => {
-                let code = if verb == "reboot" { 3 } else { 2 };
-                log!("power {verb}");
-                // Everything apps saved goes to Storage first, and is
-                // committed: the piece on its way is heard, the rest sent
-                // and the commit made before Power cuts (data.rs `sync`).
+                let code = if verb.as_bytes()[0] == b'r' { 3 } else { 2 };
+                if code == 3 {
+                    log!("rebooting");
+                } else {
+                    log!("powering off");
+                }
                 if !data::sync(&mut self.fs) && data::kept() {
-                    log!("/data: not every save reached the volume before power {verb}");
+                    log!("/data: unsaved before power");
                 }
                 self.focused = false;
                 super::device::fill(0, 0, super::device::WIDTH, super::device::HEIGHT, 0xff00_0000);
@@ -225,8 +226,8 @@ impl Runtime {
                 if r.op == OK {
                     String::from("ok\n")
                 } else {
-                    log!("Power refused {verb} ({})", r.op);
-                    String::from("error the phone did not power off\n")
+                    log!("Power refused ({})", r.op);
+                    String::from("error power failed\n")
                 }
             }
             _ => String::from("error usage: power off|reboot\n"),

@@ -616,7 +616,7 @@ impl Runtime {
             // Sleep (1), wake (0) and power off (2): the launcher, or the Open
             // Runtime when the power key is pressed or Home's power sheet is
             // confirmed (runtime/open/power.rs). Warm reboot (3): Open Runtime only.
-            (EXECUTE, POWER) if ((who == LAUNCHER || who == OPEN_APPS) && m.value <= 2) || (who == OPEN_APPS && m.value == 3) => {
+            (EXECUTE, POWER) if (who == OPEN_APPS && m.value <= 3) || (who == LAUNCHER && m.value <= 2) => {
                 if m.value == 1 {
                     self.sleep(io);
                 } else {
