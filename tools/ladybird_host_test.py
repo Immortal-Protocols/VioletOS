@@ -1247,43 +1247,36 @@ def cmd_glass(args, bin_dir: Path, out_dir: Path):
                 f"ops={nyt.get('elements')} links={nyt.get('links')} bytes={nyt.get('bytes')} wall={nyt.get('wall_ms')}ms"
             )
 
-            # F. github.com/LadybirdBrowser/ladybird -> Native first, then toggle Live pill at (282, 62) logical!
+            # F. github.com/LadybirdBrowser/ladybird -> Live-First directly, toggle to Native, then back to Live!
             gh = drv.navigate("github.com/LadybirdBrowser/ladybird", timeout=30.0)
-            drv.capture(out_dir / "glass-github-native-elfenbein.png", wait_async=1.2)
+            drv.capture(out_dir / "glass-github-live-elfenbein.png", wait_async=1.2)
+            gh["live_screenshot"] = str(out_dir / "glass-github-live-elfenbein.png")
+            gh["initial_was_live"] = gh.get("glass") in ("tiles", "vds")
+            gh["live_mode"] = gh.get("glass")
+            gh["live_bytes"] = gh.get("bytes")
+            gh["live_scroll"] = drv.scroll_benchmark(drags=2)
+            # Tap Live pill at (282, 62) logical = (564, 124) dev -> toggle to Native
+            back_idx = drv.log_count()
+            drv.tap_log(282, 62)
+            m_back = drv.wait_log(r"ladybird: glass toggle -> native", since_idx=back_idx, timeout=5.0)
+            m_nat = drv.wait_log(r"ladybird: loaded ", since_idx=back_idx, timeout=20.0)
+            gh["toggled_native"] = bool(m_back and m_nat)
+            drv.capture(out_dir / "glass-github-native-elfenbein.png", wait_async=1.0)
             gh["native_screenshot"] = str(out_dir / "glass-github-native-elfenbein.png")
-            gh["initial_was_native"] = gh.get("glass") is None
-            # Tap Live/Native pill at (282, 62) logical = (564, 124) dev
+            # Toggle back to Live and verify clean return
             tog_idx = drv.log_count()
             t_tog = time.perf_counter()
             drv.tap_log(282, 62)
             m_tog = drv.wait_log(r"ladybird: glass toggle -> live", since_idx=tog_idx, timeout=5.0)
             m_live = drv.wait_log(r"ladybird: loaded .* glass=", since_idx=tog_idx, timeout=25.0)
-            gh["toggled_live"] = bool(m_tog and m_live)
+            gh["toggled_back_live"] = bool(m_tog and m_live)
             gh["live_toggle_ms"] = round((time.perf_counter() - t_tog) * 1000.0, 1)
-            if m_live:
-                live_line = drv.session.log[tog_idx:]
-                loaded_live = next((l for l in live_line if "ladybird: loaded " in l and "glass=" in l), "")
-                gh["live_loaded_line"] = loaded_live
-                bm = re.search(r"bytes=(\d+)", loaded_live)
-                if bm:
-                    gh["live_bytes"] = int(bm.group(1))
-                gm = re.search(r"glass=([a-zA-Z0-9_-]+)", loaded_live)
-                if gm:
-                    gh["live_mode"] = gm.group(1)
-            drv.capture(out_dir / "glass-github-live-elfenbein.png", wait_async=1.2)
-            gh["live_screenshot"] = str(out_dir / "glass-github-live-elfenbein.png")
-            gh["live_scroll"] = drv.scroll_benchmark(drags=2)
-            # Toggle back to Native and verify clean return
-            back_idx = drv.log_count()
-            drv.tap_log(282, 62)
-            m_back = drv.wait_log(r"ladybird: glass toggle -> native", since_idx=back_idx, timeout=5.0)
-            drv.wait_log(r"ladybird: loaded ", since_idx=back_idx, timeout=20.0)
-            gh["toggled_back_native"] = bool(m_back)
             elf["github"] = gh
             print(
-                f"[glass-e2e] github (light): initial_native={gh['initial_was_native']} "
-                f"toggled_live={gh['toggled_live']} mode={gh.get('live_mode')} bytes={gh.get('live_bytes')} "
-                f"scroll_px={gh['live_scroll']['scrolled_px']} back_native={gh['toggled_back_native']}"
+                f"[glass-e2e] github (light): initial_live={gh['initial_was_live']} "
+                f"toggled_native={gh['toggled_native']} toggled_back_live={gh['toggled_back_live']} "
+                f"mode={gh.get('live_mode')} bytes={gh.get('live_bytes')} "
+                f"scroll_px={gh['live_scroll']['scrolled_px']}"
             )
 
             # E. news.ycombinator.com -> MUST stay 100% Native Zero-JS
@@ -1360,17 +1353,15 @@ def cmd_glass(args, bin_dir: Path, out_dir: Path):
         elf.get("tellviolet", {}).get("scroll_diff_pct", 0) > 5.0,
         elf.get("npmjs", {}).get("ok"),
         elf.get("npmjs", {}).get("glass") in ("tiles", "vds"),
-        elf.get("npmjs", {}).get("escalated"),
         elf.get("reddit", {}).get("ok"),
         elf.get("reddit", {}).get("glass") in ("tiles", "vds", "canvas"),
-        elf.get("reddit", {}).get("escalated"),
         elf.get("text_npr", {}).get("ok"),
         elf.get("text_npr", {}).get("glass") in ("tiles", "vds"),
         elf.get("nytimes", {}).get("ok"),
         elf.get("nytimes", {}).get("glass") in ("tiles", "vds"),
-        elf.get("github", {}).get("initial_was_native"),
-        elf.get("github", {}).get("toggled_live"),
-        elf.get("github", {}).get("toggled_back_native"),
+        elf.get("github", {}).get("initial_was_live"),
+        elf.get("github", {}).get("toggled_native"),
+        elf.get("github", {}).get("toggled_back_live"),
         elf.get("hn", {}).get("stayed_native"),
         elf.get("youtube", {}).get("stayed_native"),
     ])
