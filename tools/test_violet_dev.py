@@ -245,6 +245,9 @@ class TestManifestWarningsAndPackaging(unittest.TestCase):
         app = vd.discover_app(ROOT, "notes")
         self.assertEqual(app.name, "notes")
         self.assertEqual(app.package, "faceplate-notes")
+        self.assertIsNotNone(app.manifest)
+        assert app.manifest is not None
+        self.assertEqual(app.manifest.why, "It asks the agent on your Mac to write with you.")
 
     def test_clean_manifest_has_no_image_only_warnings(self) -> None:
         info = vd.parse_manifest_text("caps: net audio-out\n")
@@ -273,6 +276,16 @@ class TestManifestWarningsAndPackaging(unittest.TestCase):
         self.assertTrue(got.endswith(b"VMF1"))
         mlen = struct.unpack("<H", got[-6:-4])[0]
         self.assertEqual(got[-6 - mlen : -6], b"caps: net audio-out\ntmp: .faceplate-ask\n")
+
+    def test_why_line_validation_matches_build_initfs(self) -> None:
+        prog = b"\x7fELFdummy-aarch64-binary"
+        manifest = "caps: location\nwhy: Shows places, friends\u2019 picks \u00b7 near you.\n"
+        info = vd.parse_manifest_text(manifest)
+        self.assertEqual(info.why, "Shows places, friends\u2019 picks \u00b7 near you.")
+        self.assertEqual(vd.build_vmf1_envelope(prog, manifest), build_initfs.envelope(manifest, prog))
+        for bad in ("why:\n", f"why: {'a' * 97}\n", "why: emoji \U0001f680\n"):
+            with self.assertRaises(vd.DevToolError):
+                vd.parse_manifest_text(bad)
 
     def test_vbdl1_bundle_matches_vbundle_tool(self) -> None:
         elf = b"\x7fELF" + b"\xAB" * 1024
@@ -505,12 +518,62 @@ class TestBootASafetyInvariants(unittest.TestCase):
             "persist",
             "modem_a",
         ]
-        for part in forbidden:
+        for part in [*forbidden, "init_boot", "init_boot_b", "init_boot_a"]:
             with self.subTest(partition=part):
                 with self.assertRaises(vd.SafetyError):
                     vd.validate_fastboot_command(
                         ["fastboot", "-s", "ZL8326V44M", "flash", part, "/tmp/boot.img"]
                     )
+
+    def test_init_boot_a_stub_safety_gate(self) -> None:
+        import struct
+
+        hdr = bytearray(4096)
+        hdr[:8] = b"ANDROID!"
+        struct.pack_into("<I", hdr, 20, 1584)
+        struct.pack_into("<I", hdr, 40, 4)
+
+        with tempfile.TemporaryDirectory() as td:
+            valid_stub = Path(td) / "empty_init_boot.img"
+            valid_stub.write_bytes(hdr)
+
+            bad_ramdisk = bytearray(hdr)
+            struct.pack_into("<I", bad_ramdisk, 12, 4096)
+            bad_rd_path = Path(td) / "nonempty_init_boot.img"
+            bad_rd_path.write_bytes(bad_ramdisk)
+
+            too_long = Path(td) / "too_long.img"
+            too_long.write_bytes(bytes(hdr) + b"\0")
+
+            # Valid empty stub allowed ONLY when allow_init_boot_a_stub=True on init_boot_a.
+            vd.validate_fastboot_command(
+                ["fastboot", "-s", "ZL8326V44M", "flash", "init_boot_a", str(valid_stub)],
+                allow_init_boot_a_stub=True,
+            )
+            # Without explicit opt-in, even the valid empty stub is refused.
+            with self.assertRaises(vd.SafetyError):
+                vd.validate_fastboot_command(
+                    ["fastboot", "-s", "ZL8326V44M", "flash", "init_boot_a", str(valid_stub)],
+                )
+            # Non-empty ramdisk, wrong length, or init_boot_b ALWAYS refused even with opt-in.
+            for cmd in (
+                ["fastboot", "-s", "ZL8326V44M", "flash", "init_boot_a", str(bad_rd_path)],
+                ["fastboot", "-s", "ZL8326V44M", "flash", "init_boot_a", str(too_long)],
+                ["fastboot", "-s", "ZL8326V44M", "flash", "init_boot_b", str(valid_stub)],
+            ):
+                with self.assertRaises(vd.SafetyError, msg=cmd):
+                    vd.validate_fastboot_command(cmd, allow_init_boot_a_stub=True)
+
+            plan = vd.build_handset_plan(
+                ROOT,
+                serial="ZL8326V44M",
+                out_dir=Path(td),
+                stub_init_boot_a=True,
+            )
+            self.assertEqual(
+                plan["flash_steps"][3],
+                ["fastboot", "-s", "ZL8326V44M", "flash", "init_boot_a", str(Path(td).resolve() / "empty_init_boot.img")],
+            )
 
     def test_forbidden_verbs_and_missing_serial_raise_safety_error(self) -> None:
         bad_cmds = [

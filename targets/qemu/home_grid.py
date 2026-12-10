@@ -3,6 +3,11 @@
 ORDER = ["music", "locomo", "recorder", "calculator", "compass", "notes", "maps",
          "arcade", "chess", "meld", "health", "pixels",
          "violet-repos", "store", "settings", "community", "ladybird", "missions"]
+STUDIO_ORDER = [
+    "missions", "locomo", "music", "recorder", "compass", "calculator",
+    "notes", "faceplate-notes", "arcade", "health", "violet-repos", "store",
+    "settings", "myviolet", "maps", "chess", "meld", "pixels", "community", "ladybird",
+]
 STEP, LEFT, TOP, SEAM = 170, 24, 80, 8
 
 ON_HOME = {
@@ -10,7 +15,17 @@ ON_HOME = {
     "faceplate-notes", "maps", "arcade", "health", "pixels", "store",
     "violet-repos", "settings", "missions", "abi64", "sounds",
 }
+STUDIO_ON_HOME = {
+    "missions", "music", "locomo", "recorder", "calculator", "compass", "notes",
+    "faceplate-notes", "arcade", "health", "store", "violet-repos", "settings",
+    "myviolet", "bitchat", "abi64", "sounds",
+}
 GAMES = {"chess", "meld", "hypernova", "moonlander", "orbit", "stack", "bastion", "skybreak", "violetcity"}
+STUDIO_CATALOG = [
+    ("browser", "Browser", "ladybird"),
+    ("camera", "Camera", "obskura"),
+    ("messages", "Messages", "buzz"),
+]
 
 
 def _cpio_file(cpio, target):
@@ -27,10 +42,20 @@ def _cpio_file(cpio, target):
     return ""
 
 
+def _titled_pairs(cpio):
+    """The (name, title) pairs in the image's apps/.home, in order."""
+    text = _cpio_file(cpio, "apps/.home")
+    pairs = []
+    for l in text.splitlines():
+        if "\t" in l:
+            name, title = l.split("\t", 1)
+            pairs.append((name.strip(), title.strip()))
+    return pairs
+
+
 def titled(cpio):
     """The names in the image's apps/.home, in order."""
-    text = _cpio_file(cpio, "apps/.home")
-    return [l.split("\t")[0] for l in text.splitlines() if "\t" in l]
+    return [n for n, _ in _titled_pairs(cpio)]
 
 
 def manifests(cpio):
@@ -39,13 +64,13 @@ def manifests(cpio):
     return {l[1:].strip() for l in text.splitlines() if l.startswith("@") and l[1:].strip()}
 
 
-def _ui_apps(cpio):
+def _ui_apps(cpio, studio=False):
     """Home's installed apps in ui.rs::apps order (unique, prefers music/store)."""
     listed = []
     seen = set()
     for n in titled(cpio):
         n = n.strip()
-        if not n or n in ("home", "bitchat", "agent") or n in seen:
+        if not n or n in ("home", "agent") or (n == "bitchat" and not studio) or n in seen:
             continue
         seen.add(n)
         listed.append(n)
@@ -53,20 +78,41 @@ def _ui_apps(cpio):
         listed = [n for n in listed if n != "locomo"]
     if "store" in listed:
         listed = [n for n in listed if n != "violet-repos"]
-    return [n for n in ORDER if n in listed] + [n for n in listed if n not in ORDER]
+    order = STUDIO_ORDER if studio else ORDER
+    return [n for n in order if n in listed] + [n for n in listed if n not in order]
 
 
-def apps(cpio):
+def apps(cpio, studio=False):
     """Visible tiles on Home matching edit.rs::Layout::visible_on on phone."""
     image = manifests(cpio) | {"community"}
-    visible = [n for n in _ui_apps(cpio)
-               if n not in GAMES and (n not in image or n in ON_HOME)]
-    return visible + ["suggest-community"]
+    on_home = STUDIO_ON_HOME if studio else ON_HOME
+    titles = {n: t for n, t in _titled_pairs(cpio)}
+    visible = [n for n in _ui_apps(cpio, studio=studio)
+               if n not in GAMES and (n not in image or n in on_home)]
+    if not studio:
+        return visible + ["suggest-community"]
+    if "missions" in visible and visible[0] != "missions":
+        visible.remove("missions")
+        visible.insert(0, "missions")
+    if "myviolet" in visible:
+        visible.remove("myviolet")
+        visible.append("myviolet")
+    for cid, label, alias in STUDIO_CATALOG:
+        here = any(
+            n == cid
+            or n == alias
+            or titles.get(n, "").lower() == label.lower()
+            or (cid == "messages" and n == "bitchat")
+            for n in visible
+        )
+        if not here:
+            visible.append(f"suggest-{cid}")
+    return visible
 
 
-def fresh_phone_apps(cpio):
+def fresh_phone_apps(cpio, studio=False):
     """Tiles on Home before any installs or edits (home/src/edit.rs::visible_on)."""
-    return apps(cpio)
+    return apps(cpio, studio=studio)
 
 
 def _phone_size(i, n):

@@ -44,10 +44,11 @@ pub struct BundleBacking {
 pub struct Fs {
     image: BTreeMap<String, ImageEntry>,
     layer: BTreeMap<String, Layer>,
-    /// Demand-paged read-only files from installed VBDL1 app bundles (`/apps/<name>/...`).
-    bundles: BTreeMap<String, BundleBacking>,
+    /// Demand-paged read-only files from installed VBDL1 app bundles (`/apps/<name>/...`),
+    /// kept sorted by path for binary search without extra BTreeMap monomorphizations.
+    bundles: Vec<(String, BundleBacking)>,
     /// Maps `/apps/<name>` to `/apps/<name>/<entrypoint>` for installed bundles.
-    bundle_entries: BTreeMap<String, String>,
+    bundle_entries: Vec<(String, String)>,
     hidden: BTreeSet<String>,
     /// Paths under /data written, made, removed or renamed since the last save.
     pub changed: BTreeSet<String>,
@@ -133,8 +134,8 @@ impl Fs {
         let mut fs = Fs {
             image: BTreeMap::new(),
             layer: BTreeMap::new(),
-            bundles: BTreeMap::new(),
-            bundle_entries: BTreeMap::new(),
+            bundles: Vec::new(),
+            bundle_entries: Vec::new(),
             hidden: BTreeSet::new(),
             changed: BTreeSet::new(),
             stored: BTreeMap::new(),
@@ -209,6 +210,20 @@ impl Fs {
     pub fn image_contents(&self, path: &str) -> Option<&'static [u8]> {
         self.image.get(path).map(|e| e.data)
     }
+    /// True when app `name` is built into the boot `initfs` image (`/apps/<name>`).
+    pub fn has_image_app(&self, name: &str) -> bool {
+        self.image.keys().any(|k| {
+            k.strip_prefix("/apps/")
+                .and_then(|rest| rest.strip_prefix(name))
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with('/'))
+        })
+    }
+    /// Drop any writable overlay/tombstone for `path` so a built-in `self.image`
+    /// entry underneath becomes directly visible again.
+    pub fn unshadow(&mut self, path: &str) {
+        self.layer.remove(path);
+        self.hidden.remove(path);
+    }
 
     pub fn stat(&self, path: &str) -> Option<Stat> {
         if path.starts_with("/dev/violet/") || matches!(path, "/dev/null" | "/dev/urandom" | "/dev/random" | "/dev/tty") {
@@ -224,7 +239,7 @@ impl Fs {
         if let Some(e) = self.image.get(path) {
             return Some(Stat { mode: e.mode, size: e.data.len() as u64, mtime: e.mtime, inode: inode(path) });
         }
-        if let Some(b) = self.bundles.get(path) {
+        if let Some(b) = self.bundle_backing(path) {
             return Some(Stat { mode: b.mode, size: u64::from(b.len), mtime: 0, inode: inode(path) });
         }
         if self.dirs.contains(path) {
@@ -318,7 +333,12 @@ impl Fs {
         if path == from {
             return Some(String::from(to));
         }
-        path.strip_prefix(from).filter(|r| r.starts_with('/')).map(|rest| alloc::format!("{}{}", to, rest))
+        path.strip_prefix(from).filter(|r| r.starts_with('/')).map(|rest| {
+            let mut s = String::with_capacity(to.len() + rest.len());
+            s.push_str(to);
+            s.push_str(rest);
+            s
+        })
     }
 
     pub fn rename(&mut self, from: &str, to: &str) -> Result<(), i32> {
@@ -373,7 +393,7 @@ impl Fs {
         for p in self.image.keys() {
             consider(p, false);
         }
-        for p in self.bundles.keys() {
+        for (p, _) in &self.bundles {
             consider(p, false);
         }
         for (p, l) in self.layer.iter() {
@@ -415,31 +435,47 @@ impl Fs {
             }
         }
     }
+    fn bundle_backing(&self, path: &str) -> Option<&BundleBacking> {
+        self.bundles
+            .binary_search_by(|(k, _)| k.as_str().cmp(path))
+            .ok()
+            .map(|i| &self.bundles[i].1)
+    }
+    fn clear_override(&mut self, path: &str) {
+        self.hidden.remove(path);
+        self.layer.remove(path);
+    }
     /// Mount a validated VBDL1 bundle read-only under `/apps/<name>/...`.
     /// Each entry is `(relative_path, offset, len, mode)`.
     pub fn mount_bundle(&mut self, name: &str, first_sector: u32, entrypoint: &str, files: &[(&str, u32, u32, u32)]) {
         self.unmount_bundle(name);
-        let root = alloc::format!("/apps/{}", name);
-        self.hidden.remove(&root);
-        self.layer.remove(&root);
+        let root = slash_join("/apps", name);
+        self.clear_override(&root);
         self.add_dir(&root);
         for &(rel, offset, len, mode) in files {
-            let full = alloc::format!("{}/{}", root, rel);
+            let full = slash_join(&root, rel);
             self.add_dir(parent(&full));
-            self.hidden.remove(&full);
-            self.layer.remove(&full);
-            self.bundles.insert(full, BundleBacking { first_sector, offset, len, mode });
+            self.clear_override(&full);
+            let backing = BundleBacking { first_sector, offset, len, mode };
+            match self.bundles.binary_search_by(|(k, _)| k.as_str().cmp(&full)) {
+                Ok(i) => self.bundles[i].1 = backing,
+                Err(i) => self.bundles.insert(i, (full, backing)),
+            }
         }
-        let ep = alloc::format!("{}/{}", root, entrypoint);
-        self.bundle_entries.insert(root, ep);
+        let ep = slash_join(&root, entrypoint);
+        self.bundle_entries.retain(|(k, _)| k != &root);
+        self.bundle_entries.push((root, ep));
     }
     /// Unmount a previously mounted VBDL1 bundle under `/apps/<name>/...`.
     pub fn unmount_bundle(&mut self, name: &str) {
-        let root = alloc::format!("/apps/{}", name);
-        let prefix = alloc::format!("{}/", root);
-        self.bundle_entries.remove(&root);
-        self.bundles.retain(|k, _| !k.starts_with(&prefix));
-        self.dirs.retain(|d| d != &root && !d.starts_with(&prefix));
+        let root = slash_join("/apps", name);
+        let prefix = slash_join(&root, "");
+        self.bundle_entries.retain(|(k, _)| k != &root);
+        self.bundles.retain(|(k, _)| !k.starts_with(&prefix));
+        let drop_dirs: Vec<String> = self.dirs.iter().filter(|d| *d == &root || d.starts_with(&prefix)).cloned().collect();
+        for d in drop_dirs {
+            self.dirs.remove(&d);
+        }
     }
     /// True if `path` is backed by an immutable boot-image/package file or a
     /// sealed VBDL1 bundle (never `/tmp`, `/data`, or a writable layer copy).
@@ -447,7 +483,7 @@ impl Fs {
         if self.hidden.contains(path) || self.layer.contains_key(path) {
             return false;
         }
-        self.image.contains_key(path) || self.bundles.contains_key(path)
+        self.image.contains_key(path) || self.bundle_backing(path).is_some()
     }
     /// The bytes of an immutable file of the system image (never a writable
     /// layer copy), which live as long as this process: what a demand-paged
@@ -463,12 +499,12 @@ impl Fs {
         if self.hidden.contains(path) || self.layer.contains_key(path) {
             return None;
         }
-        self.bundles.get(path)
+        self.bundle_backing(path)
     }
     /// If `path` is a mounted bundle root (`/apps/<name>`), return its entrypoint path
     /// (`/apps/<name>/<entrypoint>`).
     pub fn resolve_app_entry(&self, path: &str) -> Option<&str> {
-        self.bundle_entries.get(path).map(|s| s.as_str())
+        self.bundle_entries.iter().find(|(k, _)| k == path).map(|(_, s)| s.as_str())
     }
     /// Is a program running as `app_path` (App::path) the one started from
     /// `path` (the /apps/NAME a tap or "open" names)? A bundle's app runs as
@@ -485,4 +521,12 @@ impl Fs {
             _ => app_path,
         }
     }
+}
+
+fn slash_join(a: &str, b: &str) -> String {
+    let mut s = String::with_capacity(a.len() + 1 + b.len());
+    s.push_str(a);
+    s.push('/');
+    s.push_str(b);
+    s
 }

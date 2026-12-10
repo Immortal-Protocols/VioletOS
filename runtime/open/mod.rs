@@ -140,6 +140,8 @@ pub const PAGE_RESUME: i32 = i32::MIN;
 const PER_APP_PAGES: usize = 2 * device::BUFFER_BYTES / sys::PAGE + 2 * sys::MIB_PAGES;
 /// The Home app: started at boot and shown whenever no other app is in front.
 pub const HOME_APP: &str = "/apps/home";
+/// The built-in Store app, allowed to update/uninstall Store-installed apps.
+pub const STORE_APP: &str = "/apps/store";
 
 const APP_CNODE_BITS: u32 = 8;
 /// Pages of the pool kept for the runtime's own heap.

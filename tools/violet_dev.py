@@ -68,6 +68,7 @@ KNOWN_CAPS = (
 IMAGE_ONLY_CAPS = frozenset({"hci", "wifi-admin", "system", "install-apps"})
 KNOWN_SERVE = ("apps", "lan")
 SHARE_NAME_RE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]{0,22}")
+WHY_MAX = 96
 
 # VBDL1 bundle constants (matching tools/vbundle.py)
 VBDL_MAGIC = b"VBDL1\0\0\0"
@@ -107,6 +108,8 @@ FORBIDDEN_FASTBOOT_PARTITIONS = frozenset(
         "userdata",
         "boot_b",
         "boot",
+        "init_boot",
+        "init_boot_b",
         "vbmeta",
         "vbmeta_a",
         "vbmeta_b",
@@ -191,6 +194,7 @@ class ManifestInfo:
     data: Tuple[str, ...] = ()
     tmp: Tuple[str, ...] = ()
     serve: Tuple[str, ...] = ()
+    why: str = ""
     normalized_lines: Tuple[str, ...] = ()
 
     @property
@@ -258,6 +262,7 @@ def parse_manifest_text(text: str, where: str = "manifest.txt") -> ManifestInfo:
     data: List[str] = []
     tmp: List[str] = []
     serve: List[str] = []
+    why = ""
     normalized: List[str] = []
 
     for lineno, raw in enumerate(text.splitlines(), 1):
@@ -266,11 +271,24 @@ def parse_manifest_text(text: str, where: str = "manifest.txt") -> ManifestInfo:
             continue
         key, sep, rest = line.partition(":")
         k = key.strip()
-        words = rest.replace(",", " ").split()
-        if not sep or k not in ("caps", "data", "tmp", "serve"):
+        if not sep or k not in ("caps", "data", "tmp", "serve", "why"):
             raise DevToolError(
-                f"{where}:{lineno}: expected 'caps:', 'data:', 'tmp:' or 'serve:'"
+                f"{where}:{lineno}: expected 'caps:', 'data:', 'tmp:', 'serve:' or 'why:'"
             )
+        if k == "why":
+            why_line = " ".join(rest.split())
+            bad_chars = sorted(
+                {c for c in why_line if not (" " <= c <= "~" or c in "\u2019\u00b7")}
+            )
+            if not why_line or bad_chars or len(why_line) > WHY_MAX:
+                raise DevToolError(
+                    f"{where}:{lineno}: why: is one sentence of at most {WHY_MAX} characters "
+                    f"in ASCII, ’ and · (got {bad_chars or len(why_line)})"
+                )
+            why = why_line
+            normalized.append(f"why: {why_line}")
+            continue
+        words = rest.replace(",", " ").split()
         if k == "caps":
             bad = [w for w in words if w not in KNOWN_CAPS]
             if bad:
@@ -308,6 +326,7 @@ def parse_manifest_text(text: str, where: str = "manifest.txt") -> ManifestInfo:
         data=tuple(data),
         tmp=tuple(tmp),
         serve=tuple(serve),
+        why=why,
         normalized_lines=tuple(normalized),
     )
 
@@ -1429,7 +1448,46 @@ def run_push(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------
 
 
-def validate_fastboot_command(argv: Sequence[str]) -> None:
+def is_empty_init_boot_v4_image(data: bytes) -> bool:
+    """Return True iff *data* is strictly a 4 KiB empty Android boot v4 header stub (ramdisk_size == 0)."""
+    import struct
+
+    if len(data) != 4096 or data[:8] != b"ANDROID!":
+        return False
+    kernel_size, ramdisk_size, os_version, header_size = struct.unpack_from("<4I", data, 8)
+    header_version, = struct.unpack_from("<I", data, 40)
+    signature_size, = struct.unpack_from("<I", data, 1580)
+    return (
+        kernel_size == 0
+        and ramdisk_size == 0
+        and os_version == 0
+        and header_size == 1584
+        and header_version == 4
+        and signature_size == 0
+        and data[1584:] == b"\0" * (4096 - 1584)
+    )
+
+
+def validate_empty_init_boot_v4_file(path: Path) -> None:
+    """Refuse unless *path* is an existing 4 KiB empty Android boot v4 stub for `init_boot_a`."""
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise SafetyError(
+            f"Refusing to flash init_boot_a without readable 4 KiB empty boot v4 stub {path}: {exc}"
+        ) from exc
+    if not is_empty_init_boot_v4_image(data):
+        raise SafetyError(
+            f"Refusing to flash non-empty or invalid image to init_boot_a: {path} "
+            "(expected 4096-byte empty Android boot v4 header with kernel_size=0, ramdisk_size=0)"
+        )
+
+
+def validate_fastboot_command(
+    argv: Sequence[str],
+    *,
+    allow_init_boot_a_stub: bool = False,
+) -> None:
     """Enforce hard safety invariants on every fastboot invocation.
 
     Invariants:
@@ -1492,10 +1550,18 @@ def validate_fastboot_command(argv: Sequence[str]) -> None:
         if len(rest) != 3:
             raise SafetyError(f"Invalid `fastboot flash` arguments: {argv!r}")
         partition = rest[1].lower()
+        if partition == "init_boot_a":
+            if not allow_init_boot_a_stub:
+                raise SafetyError(
+                    "Refusing to flash `init_boot_a` without explicit empty-stub opt-in "
+                    "(`--stub-init-boot-a` with a validated 4 KiB empty v4 stub)."
+                )
+            validate_empty_init_boot_v4_file(Path(rest[2]))
+            return
         if partition in FORBIDDEN_FASTBOOT_PARTITIONS or partition not in ALLOWED_FASTBOOT_FLASH_PARTITIONS:
             raise SafetyError(
-                f"Refusing to flash partition {rest[1]!r}: ONLY `boot_a` may be flashed "
-                "(never misc/xbl/abl/tz/userdata/boot_b)."
+                f"Refusing to flash partition {rest[1]!r}: ONLY `boot_a` (or validated empty "
+                "`init_boot_a` stub) may be flashed (never misc/xbl/abl/tz/userdata/boot_b/init_boot_b)."
             )
         return
 
@@ -1618,6 +1684,7 @@ def build_handset_plan(
     build_only: bool = False,
     no_radio: bool = False,
     skip_initfs: bool = False,
+    stub_init_boot_a: bool = False,
     fogona_host_path: Optional[str] = None,
     fastboot_path: Optional[str] = None,
 ) -> Dict[str, Any]:
@@ -1625,6 +1692,7 @@ def build_handset_plan(
     effective_base = base_ref or ("origin/main" if branches else "HEAD")
     effective_out = (out_dir.resolve() if out_dir else (wt / "build" / "sel4" / "fogona"))
     boot_img = effective_out / "boot.img"
+    empty_init_boot_img = effective_out / "empty_init_boot.img"
 
     build_cmd = [
         sys.executable,
@@ -1650,12 +1718,19 @@ def build_handset_plan(
             [fb_bin, "devices"],
             [fb_bin, "-s", s_tok, "getvar", "product"],
             [fb_bin, "-s", s_tok, "getvar", "current-slot"],
+        ]
+        if stub_init_boot_a:
+            flash_steps.append([fb_bin, "-s", s_tok, "flash", "init_boot_a", str(empty_init_boot_img)])
+        flash_steps.extend([
             [fb_bin, "-s", s_tok, "flash", "boot_a", str(boot_img)],
             [fb_bin, "-s", s_tok, "reboot"],
-        ]
+        ])
         # Validate every planned fastboot command through the safety gate!
         for step in flash_steps:
-            validate_fastboot_command(step)
+            # Planned stub path may not exist until build completes; real execution validates the stub bytes.
+            is_planned_stub = stub_init_boot_a and len(step) >= 5 and step[-3:-1] == ["flash", "init_boot_a"]
+            if not is_planned_stub:
+                validate_fastboot_command(step)
 
     status_cmd = [fh_bin]
     if loc_hex:
@@ -1669,6 +1744,8 @@ def build_handset_plan(
         "branches": list(branches),
         "out_dir": effective_out,
         "boot_img": boot_img,
+        "empty_init_boot_img": empty_init_boot_img,
+        "stub_init_boot_a": stub_init_boot_a,
         "build_cmd": build_cmd,
         "build_only": build_only,
         "serial": serial,
@@ -1745,9 +1822,14 @@ def prepare_integration_worktree(
     return head
 
 
-def _run_safe_fastboot(argv: Sequence[str], *, timeout: int = 180) -> subprocess.CompletedProcess[str]:
+def _run_safe_fastboot(
+    argv: Sequence[str],
+    *,
+    timeout: int = 180,
+    allow_init_boot_a_stub: bool = False,
+) -> subprocess.CompletedProcess[str]:
     """Single choke point for every fastboot subprocess call."""
-    validate_fastboot_command(argv)
+    validate_fastboot_command(argv, allow_init_boot_a_stub=allow_init_boot_a_stub)
     return subprocess.run(
         list(argv),
         capture_output=True,
@@ -1778,6 +1860,7 @@ def run_handset(args: argparse.Namespace) -> int:
         build_only=args.build_only,
         no_radio=args.no_radio,
         skip_initfs=args.skip_initfs,
+        stub_init_boot_a=args.stub_init_boot_a,
         fogona_host_path=args.fogona_host,
         fastboot_path=args.fastboot,
     )
@@ -1841,6 +1924,22 @@ def run_handset(args: argparse.Namespace) -> int:
         (prod_proc.stdout or "") + "\n" + (prod_proc.stderr or ""),
         (slot_proc.stdout or "") + "\n" + (slot_proc.stderr or ""),
     )
+
+    if plan["stub_init_boot_a"]:
+        stub_img: Path = plan["empty_init_boot_img"]
+        validate_empty_init_boot_v4_file(stub_img)
+        print(
+            f"violet-dev handset: stubbing init_boot_a with 4 KiB empty v4 header ({stub_img.name})...",
+            flush=True,
+        )
+        stub_proc = _run_safe_fastboot(
+            [str(fb), "-s", serial, "flash", "init_boot_a", str(stub_img)],
+            timeout=60,
+            allow_init_boot_a_stub=True,
+        )
+        stub_out = (stub_proc.stdout or "") + (stub_proc.stderr or "")
+        if stub_proc.returncode != 0 or "OKAY" not in stub_out:
+            raise DevToolError(f"fastboot flash init_boot_a failed:\n{stub_out}")
 
     print(
         f"violet-dev handset: verified fogona serial={serial} current-slot=a; "
@@ -2018,6 +2117,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_hs.add_argument("--build-only", action="store_true", help="Stop after building boot.img (skip fastboot flash)")
     p_hs.add_argument("--no-radio", action="store_true", help="Pass --no-radio to targets/moto-g-play-2024/build.py")
     p_hs.add_argument("--skip-initfs", action="store_true", help="Pass --skip-initfs to targets/moto-g-play-2024/build.py")
+    p_hs.add_argument(
+        "--stub-init-boot-a",
+        action="store_true",
+        help="Also flash the 4 KiB empty v4 header stub to init_boot_a once so ABL uses boot_a's ramdisk",
+    )
     p_hs.add_argument("--fogona-host", default=None, help="Explicit path to fogona-host binary")
     p_hs.add_argument("--fastboot", default=None, help="Explicit path to fastboot binary")
     p_hs.add_argument(
