@@ -3937,6 +3937,7 @@ mod preview {
     #[test]
     fn community_comes_after_the_store_and_settings() {
         let _look = violet::faceplate::look::hold_worn();
+        violet::faceplate::look::wear(violet::faceplate::look::Settings::default());
         let apps = ui::apps("community\tCommunity\nsettings\tSettings\nstore\tStore\nmusic\tMusic\nladybird\tBrowser\n");
         let names: Vec<&str> = apps.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, ["music", "store", "settings", "community", "ladybird"]);
@@ -3973,9 +3974,26 @@ mod preview {
     #[test]
     fn grid_order() {
         let _look = violet::faceplate::look::hold_worn();
+        violet::faceplate::look::wear(violet::faceplate::look::Settings::default());
         let apps = ui::apps("scorekeeper\tScorekeeper\nsettings\tSettings\nhome\tHome\nmusic\tMusic\nladybird\tLadybird\n");
         let names: Vec<&str> = apps.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, ["music", "settings", "ladybird", "scorekeeper"]);
         assert_eq!(apps[1].title, "Settings");
+    }
+
+    #[test]
+    fn studio_starter_layout_matches_owner_spec() {
+        let _look = violet::faceplate::look::hold_worn();
+        violet::faceplate::look::wear(violet::faceplate::look::settings_from(&[("form", "studio")]));
+        let apps = ui::apps("settings\tSettings\narcade\tArcade\nstore\tStore\nmissions\tMissions\n");
+        let names: Vec<&str> = apps.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["missions", "store", "arcade", "settings"]);
+        assert_eq!(ui::display_label(&apps[1]), "Apps");
+        let cells = super::bento::pack(&apps, &std::collections::HashMap::new(), false);
+        assert_eq!(cells[0], super::bento::Cell { column: 0, row: 0, width: 4, height: 2 });
+        assert_eq!(cells[1], super::bento::Cell { column: 0, row: 2, width: 2, height: 2 });
+        assert_eq!(cells[2], super::bento::Cell { column: 2, row: 2, width: 2, height: 2 });
+        assert_eq!(cells[3], super::bento::Cell { column: 2, row: 4, width: 2, height: 2 });
+        violet::faceplate::look::wear(violet::faceplate::look::Settings::default());
     }
 }
