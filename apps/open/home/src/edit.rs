@@ -290,6 +290,7 @@ pub fn on_home(name: &str) -> bool {
             name,
             "music" | "locomo" | "recorder" | "calculator" | "compass" | "notes" | "faceplate-notes" | "maps" | "arcade"
                 | "health" | "pixels" | "store" | "violet-repos" | "settings" | "missions"
+                | "abi64" | "sounds"
         );
     }
     matches!(
