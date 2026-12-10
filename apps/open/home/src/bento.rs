@@ -25,9 +25,9 @@ pub fn top_y() -> f32 {
     if bar_always() { RESULTS_Y } else { FIELD_Y }
 }
 
-/// Where the tiles begin: at Home's top, or under the build on Home while it is there (build.rs).
+/// Where the tiles begin: at Home's top, or under the update / build banners while they are there.
 pub fn grid_y() -> f32 {
-    top_y() + crate::build::room()
+    top_y() + crate::update_card::room() + crate::build::room()
 }
 const WIDTH: f32 = device::HANDSET.width;
 const DECK: f32 = WIDTH - 2.0 * layout::MARGIN;
@@ -685,6 +685,10 @@ impl Home {
                 .enumerate()
                 .find_map(|(row, i)| self.result_at(row).contains(x, y).then_some(i));
         }
+        // Compact Studio update card right under the header (not in edit mode)
+        if !self.editing && self.update_rect().is_some_and(|r| r.contains(x, y)) {
+            return Some(crate::ui::UPDATE);
+        }
         // (9 Dec) the build on Home, first (not in edit mode, where only the tiles are moved)
         if !self.editing && self.build_rect().is_some_and(|r| r.contains(x, y)) {
             return Some(crate::ui::BUILD);
@@ -739,9 +743,25 @@ impl Home {
         Some(l.ring_rect())
     }
 
+    /// Compact Studio update card box on the glass, while it is there (update_card.rs).
+    pub fn update_rect(&self) -> Option<Rect> {
+        crate::update_card::shown().then(|| crate::update_card::rest(top_y()).offset(0, -fp::px(self.scroll)))
+    }
+
+    /// Where the update card's squiggly icon shows another boil frame than it did at `before` (ms).
+    pub fn changed_update(&self, state: &State, before: f64) -> Option<Rect> {
+        state.update.as_ref()?;
+        let r = self.update_rect()?;
+        if crate::update_card::frame(before) == crate::update_card::frame(self.motion_ms) {
+            return None;
+        }
+        let area = crate::update_card::icon_area(r).intersect(r).intersect(Rect::new(0, 0, violet::W as i32, violet::H as i32));
+        (!area.is_empty()).then_some(area)
+    }
+
     /// (9 Dec) The build on Home's box on the glass, while it is there (build.rs).
     pub fn build_rect(&self) -> Option<Rect> {
-        crate::build::shown().then(|| crate::build::rest(top_y()).offset(0, -fp::px(self.scroll)))
+        crate::build::shown().then(|| crate::build::rest(top_y() + crate::update_card::room()).offset(0, -fp::px(self.scroll)))
     }
 
     /// Where the build on Home's picture shows another frame than it did at `before` (ms).
@@ -851,6 +871,13 @@ impl Home {
                 .lifted
                 .as_ref()
                 .and_then(|(id, _, _)| state.apps.iter().position(|a| a.name == *id));
+            // Compact Studio update card right under the header, scrolling with the tiles
+            if let (Some(u), Some(r)) = (&state.update, self.update_rect()) {
+                if r.touches(visible) {
+                    crate::update_card::draw(canvas, &self.fonts, u, r, visible, state.pressed == Some(crate::ui::UPDATE), self.motion_ms);
+                    canvas.set_clip(visible);
+                }
+            }
             // (9 Dec) the build on Home, first, scrolling with the tiles
             if let (Some(b), Some(r)) = (&state.build, self.build_rect()) {
                 if r.touches(visible) {
@@ -1522,6 +1549,12 @@ impl Home {
             let ms = crate::key::RING_EVERY - motion_ms.rem_euclid(crate::key::RING_EVERY);
             next = Some(next.map_or(ms, |n: f64| n.min(ms)));
         }
+        // Update card's subtle squiggly boil while in sight
+        if let (Some(_), Some(r)) = (&state.update, self.update_rect()) {
+            if let Some(ms) = crate::update_card::next(motion_ms).filter(|_| r.touches(screen)) {
+                next = Some(next.map_or(ms, |n: f64| n.min(ms)));
+            }
+        }
         // (9 Dec) the build on Home's picture, while it is in sight
         if let (Some(b), Some(r)) = (&state.build, self.build_rect()) {
             if let Some(ms) = crate::build::next(b, motion_ms - self.build_began).filter(|_| r.touches(screen)) {
@@ -1590,6 +1623,9 @@ impl Home {
     pub fn tile_rect(&self, i: usize) -> Option<Rect> {
         if i == crate::ui::SETUP {
             return Some(Self::setup_card_rect());
+        }
+        if i == crate::ui::UPDATE {
+            return self.update_rect();
         }
         if i == crate::ui::BUILD {
             return self.build_rect();

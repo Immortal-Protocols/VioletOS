@@ -519,16 +519,41 @@ impl App {
     pub fn moving(&self) -> bool {
         self.presses.moving()
     }
-    fn start(&mut self) {
+    pub fn start(&mut self) {
         let Some(url) = URL else { return };
         if self.busy() {
             return;
         }
         *self.phase.lock().unwrap() = Phase::Checking;
+        let _ = violet::sys("set ui.update dl|0|0");
         let phase = self.phase.clone();
+        let last_pct = std::sync::atomic::AtomicU8::new(255);
         std::thread::spawn(move || {
             println!("settings: update from {url}");
-            let set = |p: Phase| *phase.lock().unwrap() = p;
+            let set = |p: Phase| {
+                match &p {
+                    Phase::Downloading { done, total } => {
+                        let pct = ((*done * 80) / (*total).max(1)).min(80) as u8;
+                        if last_pct.swap(pct, std::sync::atomic::Ordering::Relaxed) != pct {
+                            let _ = violet::sys(&format!("set ui.update dl|0|{pct}"));
+                        }
+                    }
+                    Phase::Verifying { done, total } => {
+                        let pct = (80 + (u64::from(*done) * 20) / u64::from(*total).max(1)).min(99) as u8;
+                        if last_pct.swap(pct, std::sync::atomic::Ordering::Relaxed) != pct {
+                            let _ = violet::sys(&format!("set ui.update dl|0|{pct}"));
+                        }
+                    }
+                    Phase::Ready(v) => {
+                        let _ = violet::sys(&format!("set ui.update ready|{v}"));
+                    }
+                    Phase::UpToDate(_) | Phase::Failed(_) => {
+                        let _ = violet::sys("set ui.update -");
+                    }
+                    _ => {}
+                }
+                *phase.lock().unwrap() = p;
+            };
             let clock_set = || violet::time::network_time().is_some();
             let result = run_update(
                 url,

@@ -2190,6 +2190,7 @@ pub(crate) mod tests {
             sheet: None,
             build: None,
             built: None,
+            update: None,
         }
     }
 }

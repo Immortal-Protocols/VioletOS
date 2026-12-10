@@ -514,6 +514,7 @@ mod tests {
             sheet: None,
             build: None,
             built: None,
+            update: None,
         }
     }
 
@@ -544,6 +545,7 @@ mod tests {
             sheet: None,
             build: None,
             built: None,
+            update: None,
         };
         s.apps.push(crate::ui::App { name: format!("{}community", crate::edit::SUGGEST), title: "Community".into() });
         home.arrange(&s.apps);
